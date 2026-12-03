@@ -269,16 +269,6 @@ function scalars(error: unknown): ErrorScalars {
   };
 }
 
-export function installContinuityLockDiagnostic(
-  jobs: () => { activeJobs: number[]; activeJobCount: number },
-): void {
-  try {
-    window.__continuityLocks = observeContinuityLocks(navigator.locks, jobs);
-  } catch {
-    window.__continuityLocks = { snapshot: () => emptyContinuityDiagnostic() };
-  }
-}
-
 export function continuityDiagnosticSnapshot(): ContinuityLockDiagnostic {
   try {
     return projectContinuityDiagnostic(window.__continuityLocks?.snapshot());

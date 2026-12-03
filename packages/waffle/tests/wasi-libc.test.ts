@@ -4,16 +4,22 @@ import { join } from "node:path";
 import { Wasi } from "../core/wasi.ts";
 import { RIGHTS_SET_MODE } from "../core/rights.ts";
 import { DescriptorTable, type Stream } from "../core/descriptors.ts";
-import { MemFS } from "../fs/memory.ts";
+import {
+  connectTestVfsIdentity,
+  createTestVfsIdentity,
+  createTestVfsPair as createFilesystemConnection,
+  TestVfs as MemFS,
+} from "./vfs-test-fs.js";
 import { bootstrap, type RuntimeWorkerMessage } from "../browser/worker.ts";
-import { createFilesystemConnection } from "../fs/protocol.ts";
+import { revokeVfsIdentity, VfsRuntimeClient } from "../vfs/runtime-bridge.js";
 import { createWorkerProcessTransport } from "../proc/worker-client.ts";
 import { ProcessABI } from "../proc/abi.ts";
 import { ProcessSupervisor } from "../proc/supervisor.ts";
 import { ExecutableRegistry } from "../proc/registry.ts";
 import { pipeWriteRights } from "./fixtures/pipe-filestat-guest.ts";
-import { openVfsBackend, VFS_BACKEND_KINDS } from "./fixtures/vfs-backends.js";
 import { runCommandCwdIntegration } from "./fixtures/command-cwd-integration.js";
+
+const VFS_BACKEND_KINDS = ["tmpfs", "diskfs"] as const;
 
 const fixtures = process.env.WAFFLE_LIBC_FIXTURES;
 const all = (1n << 29n) - 1n;
@@ -23,6 +29,15 @@ async function guest(flavor: "patched" | "stock", start = false): Promise<WebAss
   return new WebAssembly.Module(
     await Bun.file(join(fixtures!, `${flavor}${start ? "-start" : ""}.wasm`)).arrayBuffer(),
   );
+}
+/** The libc fixture preopens /tmp; the shared test root starts empty, so seed it per case. */
+function createTmpDirectory(fs: VfsRuntimeClient): void {
+  const root = fs.preopen("/");
+  const resolved = fs.resolve(root, "tmp", false);
+  if (typeof resolved === "number") throw new Error(`resolve /tmp failed: ${resolved}`);
+  const created = fs.create(resolved, "directory", false);
+  if (typeof created !== "number") throw new Error(`mkdir /tmp failed: ${created.error}`);
+  fs.release(created);
 }
 function sink(output: string[]): Stream {
   return {
@@ -56,10 +71,14 @@ describe.skipIf(!fixtures)("real wasi-sdk 34 libc preopen discovery (bun run tes
           probes: number[] = [];
         let retained = 0,
           released = 0;
-        fs.retain = () => {
+        const origRetain = fs.retain.bind(fs);
+        const origRelease = fs.release.bind(fs);
+        fs.retain = (handle, intent) => {
+          origRetain(handle, intent);
           retained++;
         };
-        fs.release = () => {
+        fs.release = (handle) => {
+          origRelease(handle);
           released++;
         };
         const memory = new WebAssembly.Memory({ initial: 4, maximum: 256 });
@@ -231,10 +250,14 @@ describe.skipIf(!fixtures)("real wasi-sdk 34 libc preopen discovery (bun run tes
           setup({ fs: client }) {
             for (const name of ["preopen", "resolve", "stat", "read", "write", "resize"] as const)
               Object.assign(client, { [name]: fs[name].bind(fs) });
-            client.retain = () => {
+            const origRetain = fs.retain.bind(fs);
+            const origRelease = fs.release.bind(fs);
+            client.retain = (handle, intent) => {
+              origRetain(handle, intent);
               retained++;
             };
-            client.release = () => {
+            client.release = (handle) => {
+              origRelease(handle);
               released++;
             };
           },
@@ -275,33 +298,33 @@ describe.skipIf(!fixtures)("real wasi-sdk 34 libc preopen discovery (bun run tes
 
   for (const kind of VFS_BACKEND_KINDS) {
     test(`patched libc reads /fixture and writes inherited fd3 across ${kind}`, async () => {
-      const env = await openVfsBackend(kind);
+      const rootId = createTestVfsIdentity();
+      const seedConn = connectTestVfsIdentity(rootId, kind);
+      const seedClient = new VfsRuntimeClient(seedConn.client);
       try {
-        await env.client.asyncCall(
-          "writeFile",
-          ["/fixture", false, false],
-          new TextEncoder().encode("fixture"),
-        );
+        seedClient.writeFile("/fixture", new TextEncoder().encode("fixture"));
+        createTmpDirectory(seedClient);
         const module = await guest("patched", true);
-        const connection = env.forkConnection();
+        const childConn = connectTestVfsIdentity(createTestVfsIdentity(rootId), kind);
         const worker = new Worker(new URL("./fixtures/wasi-libc-worker.ts", import.meta.url).href);
         try {
           const result = await new Promise<{ exit?: number; output?: string; error?: string }>(
             (resolve, reject) => {
               worker.onmessage = ({ data }) => resolve(data);
               worker.onerror = (event) => reject(new Error(event.message || "libc worker error"));
-              worker.postMessage({ connection, module }, [connection.port]);
+              worker.postMessage({ connection: childConn.client, module }, [childConn.client.port]);
             },
           );
           if (result.error) throw new Error(result.error);
           expect(result).toEqual({ exit: 0, output: "early\nmain\n" });
         } finally {
           worker.terminate();
-          const { reapFilesystem } = await import("../fs/protocol.js");
-          reapFilesystem(connection);
+          revokeVfsIdentity(childConn.client);
+          childConn.dispose();
         }
       } finally {
-        await env.close();
+        seedClient.dispose();
+        seedConn.dispose();
       }
     });
   }

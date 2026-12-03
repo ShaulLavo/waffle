@@ -10,7 +10,7 @@ const STORE_CHUNK_BYTES = 64 * 1024;
 const GENERATION_ID_RE = /^[A-Za-z0-9._-]{1,128}$/;
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 
-export interface PackageFileSpec {
+interface PackageFileSpec {
   /** Generation-relative path, e.g. `bin/app.wasm` or `usr/share/app/theme.txt`. */
   readonly path: string;
   readonly bytes: Uint8Array;

@@ -2,7 +2,7 @@ import { testReservations } from "./fixtures/shared-memory-platform.js";
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { Worker } from "node:worker_threads";
 import { DescriptorTable, OpenDescription } from "../core/descriptors.js";
-import { MemFS } from "../fs/memory.js";
+import { TestVfs, createTestVfsIdentity } from "./vfs-test-fs.js";
 import { ProcessABI, ProcessSignalExit } from "../proc/abi.js";
 import { BrowserProcessBroker } from "../browser/process-broker.js";
 import { ProcessIdentityAllocator } from "../proc/identity.js";
@@ -29,13 +29,12 @@ import {
   helpDirectoryJobs,
 } from "../proc/directory.js";
 import {
-  createFilesystemIdentity,
-  FilesystemSection,
-  revokeFilesystem,
-  waitForFilesystemQuiescence,
-  createProcessFilesystemIdentity,
-  reapFilesystem,
-} from "../fs/protocol.js";
+  revokeVfsIdentity,
+  waitForVfsQuiescence,
+  createProcessVfsIdentity,
+  reapVfsIdentity,
+} from "../vfs/runtime-bridge.js";
+import { FilesystemSection } from "../core/filesystem-section.js";
 import { filesystemFileFixture } from "./fixtures/filesystem-file.js";
 import {
   createFilesystemDescriptorCodec,
@@ -46,6 +45,11 @@ const cleanups: (() => void | Promise<void>)[] = [];
 afterEach(async () => {
   while (cleanups.length) await cleanups.pop()!();
 });
+function testFilesystem() {
+  const fs = new TestVfs();
+  cleanups.push(() => fs.close());
+  return fs;
+}
 const turn = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 const module = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
 const spec = (owned = false, job = 0): SpawnRequest => ({
@@ -178,7 +182,7 @@ test("CLEANUP wait preserves pending handled signals and validates output before
   const abi = new ProcessABI({
     processIdentity: s.get(root)!.processIdentity,
     memory,
-    fs: new MemFS(),
+    fs: testFilesystem(),
     descriptors: signals.image.descriptors,
     service: s,
     pid: root,
@@ -382,7 +386,7 @@ test("guest JSON cannot supply another process as lifetime owner", () => {
     processIdentity: s.get(root)!.processIdentity,
     memory,
     descriptors: s.get(root)!.image.descriptors,
-    fs: new MemFS(),
+    fs: testFilesystem(),
     service: s,
     pid: root,
     signals: s.get(root)!,
@@ -431,7 +435,7 @@ test("CLEANUP waits on a notification despite handled TERM, but fatal outcome un
   const abi = new ProcessABI({
     processIdentity: s.get(root)!.processIdentity,
     memory,
-    fs: new MemFS(),
+    fs: testFilesystem(),
     descriptors: signals.image.descriptors,
     service: s,
     pid: root,
@@ -460,7 +464,7 @@ test("CLEANUP rejects unsupported notification routes, foreign jobs and repeated
   const options = {
     processIdentity: signals.processIdentity,
     memory,
-    fs: new MemFS(),
+    fs: testFilesystem(),
     descriptors: signals.image.descriptors,
     service: s,
     pid: root,
@@ -509,7 +513,7 @@ test("CLEANUP reacquires growing guest memory before consuming the job", async (
       if (++views === 2) memory.grow(1);
       return memory;
     },
-    fs: new MemFS(),
+    fs: testFilesystem(),
     descriptors: s.get(root)!.image.descriptors,
     service: s,
     pid: root,
@@ -535,7 +539,7 @@ test("shared CLEANUP reports physical-retirement error without collecting the jo
   const abi = new ProcessABI({
     processIdentity: f.root.processIdentity,
     memory: new WebAssembly.Memory({ initial: 1 }),
-    fs: new MemFS(),
+    fs: testFilesystem(),
     descriptors: f.root.options.descriptors,
     service: f.root,
     pid: f.root.pid,
@@ -568,7 +572,7 @@ test("a failed filesystem fence reports an error but never confirms or physicall
   const abi = new ProcessABI({
     processIdentity: s.get(root)!.processIdentity,
     memory: new WebAssembly.Memory({ initial: 1 }),
-    fs: new MemFS(),
+    fs: testFilesystem(),
     descriptors: s.get(root)!.image.descriptors,
     service: s,
     pid: root,
@@ -582,12 +586,12 @@ test("a failed filesystem fence reports an error but never confirms or physicall
   expect(errors).toContain(failure);
 });
 test("a real filesystem section fences owner cleanup before physical retirement", async () => {
-  const identity = createFilesystemIdentity();
+  const identity = createTestVfsIdentity();
   const section = new FilesystemSection(identity);
   let child = 0,
     stopped = false;
   const { supervisor: s, root } = fixture({
-    quiesce: (pid) => (pid === child ? waitForFilesystemQuiescence(identity) : undefined),
+    quiesce: (pid) => (pid === child ? waitForVfsQuiescence(identity) : undefined),
     launch: () => ({
       terminate() {
         expect(Atomics.load(new Int32Array(identity.sections), 0)).toBe(0);
@@ -602,7 +606,7 @@ test("a real filesystem section fences owner cleanup before physical retirement"
   cleanups.push(() => {
     section.exit();
   });
-  s.registerRevocation(child, () => revokeFilesystem(identity));
+  s.registerRevocation(child, () => revokeVfsIdentity(identity));
   s.kill(owner, 9);
   expect(stopped).toBe(false);
   expect(s.get(owner)?.result).toBeNull();
@@ -646,18 +650,20 @@ function cleanupWorker(f: ReturnType<typeof sharedFixture>, job: number) {
   return { ready: ready.promise, finished: finished.promise, notices };
 }
 test("shared owned cleanup releases a real sparse filesystem token only through its section fence", async () => {
-  const filesystemCleanups: (() => void)[] = [];
-  cleanups.push(() => {
-    while (filesystemCleanups.length) filesystemCleanups.pop()!();
+  const filesystemCleanups: (() => void | Promise<void>)[] = [];
+  cleanups.push(async () => {
+    while (filesystemCleanups.length) await filesystemCleanups.pop()!();
   });
   const fs = await filesystemFileFixture(filesystemCleanups);
-  const identity = createProcessFilesystemIdentity(fs.client.connection);
+  const identity = createProcessVfsIdentity(fs.client.connection);
   cleanups.push(() => {
-    revokeFilesystem(identity);
-    reapFilesystem(identity);
+    revokeVfsIdentity(identity);
+    reapVfsIdentity(identity);
   });
   const exporter = createFilesystemDescriptorCodec(fs.client, identity);
-  const importer = createFilesystemDescriptorCodec(identity, undefined, () => fs.client.sweep());
+  const importer = createFilesystemDescriptorCodec(identity, undefined, (transferId) =>
+    fs.client.discardHandle(transferId),
+  );
   const codec: WorkerDescriptorCodec = {
     export: exporter.export,
     import: importer.import,
@@ -668,9 +674,9 @@ test("shared owned cleanup releases a real sparse filesystem token only through 
     stopped = false;
   const f = sharedFixture(
     {
-      quiesce: (pid) => (pid === child ? waitForFilesystemQuiescence(identity) : undefined),
+      quiesce: (pid) => (pid === child ? waitForVfsQuiescence(identity) : undefined),
       launch(context) {
-        context.registerRevocation(() => revokeFilesystem(identity));
+        context.registerRevocation(() => revokeVfsIdentity(identity));
         return {
           terminate() {
             expect(Atomics.load(new Int32Array(identity.sections), 0)).toBe(0);
@@ -705,10 +711,9 @@ test("shared owned cleanup releases a real sparse filesystem token only through 
   cleanups.pop();
   await f.s.waitForExit(0, f.root.pid);
   expect(stopped).toBe(true);
-  expect(new Int32Array(identity.capabilities)[token.reservation.targetKey + 1]).toBe(0);
-  expect(await fs.client.asyncCall("readFile", ["/file"])).toEqual(
-    new TextEncoder().encode("abcdef"),
-  );
+  // The retired descriptor discards its kernel transfer token.
+  expect(() => fs.client.importHandle(token.transferId, "file")).toThrow();
+  expect(await fs.page.readFile("/file")).toEqual(new TextEncoder().encode("abcdef"));
 });
 test("global shutdown retains shared owned dependencies until fences and physical stops settle", async () => {
   const { f, fence, physical, job } = await sharedRetirementFixture();
@@ -870,7 +875,7 @@ function adoptedShellRoot(fatal: boolean) {
     job: identities.job(),
     identity: identities.buffer,
   });
-  transport.data = { filesystem: createFilesystemIdentity() };
+  transport.data = { filesystem: createTestVfsIdentity() };
   const rootPid = workerProcessState(transport).pid;
   const gate = new Int32Array(new SharedArrayBuffer(4));
   const events: { kind: string; [key: string]: unknown }[] = [];

@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { bootstrap, type RuntimeWorkerMessage } from "../browser/worker.ts";
 import { admitProcessObservation, captureNativeReturn } from "../proc/observation.ts";
 import { outcomeWord, serializeOutcome, claimOutcome, readOutcome } from "../proc/outcome.ts";
-import { createFilesystemConnection } from "../fs/protocol.ts";
+import { createTestVfsPair as createFilesystemConnection } from "./vfs-test-fs.js";
 import { observationModule } from "./fixtures/process-observation-controls.ts";
 import { createWorkerProcessTransport, workerProcessState } from "../proc/worker-client.ts";
 

@@ -29,7 +29,6 @@ type NotificationControl = (typeof notificationControlModes)[number];
 
 export const commandControlModes = [
   "objectResult",
-  "arrayResult",
   "throwingBody",
   "cyclicResult",
   "bigintResult",
@@ -43,7 +42,7 @@ export const commandControlModes = [
 ].concat(notificationControlModes.map((mode) => `notification-${mode}`));
 const fixtureArgs = ["/guest.js?mode=sample", "/helper.js", "/writer.js"];
 function fixtureAdapter(mode: string): SuiteAdapter<CommandRequest> {
-  const adapter = commandAdapter(mode === "arrayResult" ? "fs-socket-attachment" : "guest-watch");
+  const adapter = commandAdapter("guest-watch");
   const original = adapter.inventory()[0];
   if (!original) throw new Error("Missing command control inventory");
   const request: CommandRequest = {
@@ -81,8 +80,6 @@ function checkedSuccess(result: SuiteResult, mode: string): void {
     !result.documents.every((doc) => doc.doc && doc.cutoff !== null)
   )
     throw new Error(`Incomplete command control: ${JSON.stringify(result)}`);
-  if (mode === "arrayResult" && (!Array.isArray(actual) || actual.length !== 3))
-    throw new Error("Actual command array was not retained");
   if (
     mode === "objectResult" &&
     (!record(actual) ||
@@ -112,7 +109,7 @@ export async function commandControl(
     scratchRoot: process.env.STORAGE_SCRATCH_ROOT,
     budgets: { hello: 8000, heartbeat: 3000, case: 5000, group: 10_000, run: 45_000 },
   });
-  const success = ["objectResult", "arrayResult", "snapshotResult"].includes(mode);
+  const success = ["objectResult", "snapshotResult"].includes(mode);
   const listFailure = mode === "missing-export" || mode === "import-failure";
   if (success) {
     checkedResult(result, 0);
@@ -154,7 +151,7 @@ export async function storagePageLabelControl(
   const result = await runStorage((scratch) => new PlaywrightDriver(engine, scratch), {
     resultPath: join(root, `production-storage-${label}-label.json`),
     scratchRoot: process.env.STORAGE_SCRATCH_ROOT,
-    filter: "IndexedDB persists format",
+    filter: "IndexedDB diskfs commit survives",
     assets: {
       "/page.js": await browserBundle(
         join(import.meta.dir, "../../testing/page-runner/storage-page.ts"),

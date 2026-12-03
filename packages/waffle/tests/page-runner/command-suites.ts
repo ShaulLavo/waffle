@@ -8,16 +8,11 @@ import type { SuiteAdapter } from "../../testing/page-runner/suite-host.js";
 export type CommandRequest = { entry: string; exportName: string; args: readonly string[] };
 export type CommandDescriptor = CommandRequest & { id: string };
 type Command = CommandRequest & {
-  suite: "search-executor" | "fs-socket-attachment" | "guest-watch" | "notification";
+  suite: "guest-watch" | "notification";
   sources: Readonly<Record<string, string>>;
   caseMs: number;
   check(result: unknown): void;
 };
-const socketLabels = [
-  "success/error owner replies survive sender handoff",
-  "unreceived admitted scope retires root and transport on runtime shutdown",
-  "late forwarded reply cannot revive scope or page guard",
-];
 export const commands = [
   {
     suite: "notification",
@@ -27,42 +22,6 @@ export const commands = [
     sources: notificationSources,
     caseMs: 60_000,
     check: checkNotificationResult,
-  },
-  {
-    suite: "search-executor",
-    entry: "/tests.js",
-    exportName: "searchExecutorBrowserCases",
-    args: [],
-    sources: {
-      "/tests.js": "search-executor-browser.ts",
-      "/search-worker.js": "fixtures/search-count-worker.ts",
-      "/shard-worker.js": "../search/shard-worker.ts",
-      "/fault-shard.js": "fixtures/search-fault-shard.ts",
-      "/fs-worker.js": "../browser/fs-worker.ts",
-    },
-    caseMs: 600_000,
-    check(result: unknown) {
-      if (!record(result)) throw new Error("Search executor did not return a record");
-    },
-  },
-  {
-    suite: "fs-socket-attachment",
-    entry: "/socket-attachment.js",
-    exportName: "socketAttachmentCases",
-    args: [],
-    sources: {
-      "/socket-attachment.js": "fs-socket-attachment-browser.ts",
-      "/fs-worker.js": "../browser/fs-worker.ts",
-    },
-    caseMs: 60_000,
-    check(result: unknown) {
-      if (
-        !Array.isArray(result) ||
-        result.length !== socketLabels.length ||
-        result.some((label, index) => label !== socketLabels[index])
-      )
-        throw new Error("Wrong filesystem socket attachment labels");
-    },
   },
   {
     suite: "guest-watch",
@@ -76,6 +35,8 @@ export const commands = [
       "/guest.js": "fixtures/guest-watch-runtime-worker.ts",
       "/helper.js": "../browser/notification-worker.ts",
       "/writer.js": "fixtures/guest-watch-writer-worker.ts",
+      "/vfs-test-fs-worker.ts": "vfs-test-fs-worker.ts",
+      "/vfs-kernel.js": "../browser/fs-worker.ts",
     },
     caseMs: 120_000,
     check(result: unknown) {

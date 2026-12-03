@@ -1,6 +1,17 @@
-import { expect, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 import { Wasi } from "../core/index";
-import { MemFS } from "../fs/memory";
+import { TestVfs } from "./vfs-test-fs.js";
+
+const filesystems: TestVfs[] = [];
+class MemFS extends TestVfs {
+  constructor() {
+    super();
+    filesystems.push(this);
+  }
+}
+afterEach(() => {
+  for (const fs of filesystems.splice(0)) fs.close();
+});
 
 const enc = new TextEncoder();
 const name = (text: string) => [text.length].concat(Array.from(enc.encode(text)));

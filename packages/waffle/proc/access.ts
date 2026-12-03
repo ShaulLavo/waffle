@@ -1,4 +1,4 @@
-import { errno } from "../fs/protocol.js";
+import { fsErrno as errno } from "../vfs/runtime-bridge.js";
 import { ProcessError } from "./types.js";
 
 /** Live pending or completed-but-untaken executable queries per process. */

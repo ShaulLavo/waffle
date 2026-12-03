@@ -6,12 +6,13 @@ import {
   type Runtime,
 } from "@waffle-os/runtime";
 import type { ProcessExit } from "@waffle-os/runtime/adapter/host";
+import { FilesystemClient } from "@waffle-os/runtime/adapter/worker";
 import { withProgramAcceptance, type FamilyAcceptanceSession } from "./family-acceptance.ts";
 import assert, { ok } from "./test-assert.ts";
 
 const workerUrl = new URL("/preview1-worker.js", location.href);
 const filesystem = {
-  mode: "fast",
+  storage: "indexeddb",
   name: "binary-workload",
 } as const;
 const programs = ["/usr/bin/cat", "/usr/bin/sha256sum"];
@@ -105,6 +106,30 @@ function pipeStorage({
   };
 }
 
+/** Seeds the input in `chunkBytes` appends through one O_APPEND descriptor on a forked lane. */
+async function appendChunks(fs: Runtime["filesystem"]) {
+  const files = new FilesystemClient(fs.fork());
+  try {
+    const lane = files.client;
+    const fd = await lane.open(inputPath, {
+      access: "write",
+      create: true,
+      truncate: true,
+      append: true,
+    });
+    try {
+      for (let offset = 0; offset < payload.byteLength; offset += chunkBytes) {
+        const chunk = payload.subarray(offset, offset + chunkBytes);
+        assert.equal(await lane.writev(fd, [chunk]), chunk.byteLength);
+      }
+    } finally {
+      await lane.closeFd(fd);
+    }
+  } finally {
+    files.dispose();
+  }
+}
+
 async function prepareInput(fs: Runtime["filesystem"]) {
   const small = await time(async () => {
     for (let index = 0; index < 16; index++) {
@@ -115,12 +140,7 @@ async function prepareInput(fs: Runtime["filesystem"]) {
       ok(await fs.remove(path));
     }
   });
-  const append = await time(async () => {
-    await fs.writeFile(inputPath, new Uint8Array());
-    for (let offset = 0; offset < payload.byteLength; offset += chunkBytes) {
-      await fs.writeFile(inputPath, payload.subarray(offset, offset + chunkBytes), true);
-    }
-  });
+  const append = await time(() => appendChunks(fs));
   const reread = await time(() => fs.readFile(inputPath));
   ok(reread.value);
   ok(reread.value.every((byte, index) => byte === payload[index]));
@@ -301,8 +321,8 @@ async function round(digest: Uint8Array, reopened: boolean) {
   const runtime = createRuntime({
     workers: { fs: new URL("/fs-worker.js", location.href) },
     filesystem,
-    onStartupStage: (stage, timestamp) => {
-      startup.push({ stage, at: timestamp - performance.timeOrigin });
+    onStartupStage: (stage) => {
+      startup.push({ stage, at: performance.now() });
     },
   });
   try {
@@ -361,7 +381,7 @@ async function run() {
     name: "packed-coreutils-cat-sha256sum",
     inputBytes: payload.byteLength,
     inputSha256: hex,
-    filesystem: filesystem.mode,
+    filesystem: filesystem.storage,
     isolated: crossOriginIsolated,
     userAgent: navigator.userAgent,
     visibility,

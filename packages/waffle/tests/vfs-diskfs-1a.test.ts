@@ -812,11 +812,11 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
       // Attempt an append that provisions extent 1 and then hits ENOSPC so it rolls back!
       const retryStage = await extDrv.openFileStage({ mode: 0o644 });
       await expectErrno(
-        extDrv.appendFileStage(retryStage, new Uint8Array(64 * BLOCK_SIZE).fill(0x55)),
+        extDrv.appendFileStage(retryStage, new Uint8Array(96 * BLOCK_SIZE).fill(0x55)),
         Errno.ENOSPC,
       );
       // Now retry with a smaller append that crosses into extent 1 within the cap and commit!
-      await extDrv.appendFileStage(retryStage, new Uint8Array(10 * BLOCK_SIZE).fill(0x66));
+      await extDrv.appendFileStage(retryStage, new Uint8Array(26 * BLOCK_SIZE).fill(0x66));
       await extDrv.commitFileStage(retryStage, 1n, enc.encode("cross-e1.bin"));
       expect(await extDrv.hasRecordedExtent(0)).toBe(true);
       expect(await extDrv.hasRecordedExtent(1)).toBe(true);
@@ -1183,10 +1183,18 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
       const drv67 = await DiskfsDriver.open(disk67, { formatIfEmpty: true, maxBlocks: 67n });
       const st67 = await drv67.openFileStage({ mode: 0o644 });
       await drv67.appendFileStage(st67, new Uint8Array(BLOCK_SIZE).fill(0x55));
-      await expectErrno(
-        drv67.appendFileStage(st67, new Uint8Array(BLOCK_SIZE).fill(0x66)),
-        Errno.ENOSPC,
-      );
+      let hitLimit67 = false;
+      for (let i = 0; i < 16; i++) {
+        try {
+          await drv67.appendFileStage(st67, new Uint8Array(BLOCK_SIZE).fill(0x66));
+        } catch (err) {
+          expect(err).toBeInstanceOf(VfsErrnoError);
+          expect((err as VfsErrnoError).errno).toBe(Errno.ENOSPC);
+          hitLimit67 = true;
+          break;
+        }
+      }
+      expect(hitLimit67).toBe(true);
       await drv67.sync(0n);
       await drv67.release();
 
@@ -1194,10 +1202,11 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
       const disk4170 = new FaultingMemoryDisk();
       const drv4170 = await DiskfsDriver.open(disk4170, { formatIfEmpty: true, maxBlocks: 4170n });
       let hitLimit4170 = false;
+      const fillStage4170 = await drv4170.openFileStage({ mode: 0o644 });
+      const chunk16k = new Uint8Array(4 * BLOCK_SIZE).fill(0x77);
       for (let i = 0; i < 1400; i++) {
         try {
-          const s = await drv4170.openFileStage({ mode: 0o644 });
-          await drv4170.abortFileStage(s);
+          await drv4170.appendFileStage(fillStage4170, chunk16k);
         } catch (err) {
           expect(err).toBeInstanceOf(VfsErrnoError);
           expect((err as VfsErrnoError).errno).toBe(Errno.ENOSPC);

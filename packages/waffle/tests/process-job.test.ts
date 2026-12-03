@@ -6,7 +6,7 @@ import { ProcessABI } from "../proc/abi.js";
 import { ProcessSupervisor } from "../proc/supervisor.js";
 import { ExecutableRegistry } from "../proc/registry.js";
 import { DescriptorTable } from "../core/descriptors.js";
-import { MemFS } from "../fs/memory.js";
+import { TestVfs as MemFS } from "./vfs-test-fs.js";
 import type { SpawnRequest } from "../proc/types.js";
 
 const request = (job = 0): SpawnRequest => ({

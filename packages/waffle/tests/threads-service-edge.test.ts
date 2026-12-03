@@ -36,7 +36,7 @@ for (const spans of [[], [{ address: 64, length: 0 }]]) {
         await value.service.submit(value.call(), { kind: "write", fd: value.fd, spans }),
       ).toEqual({ kind: "ok", value: 0 });
       expect(value.resource.offset).toBe(0);
-      expect((await value.client.asyncCall("stat", [value.resource.handle])).size).toBe(65536);
+      expect((await value.client.statAsync(value.resource.handle)).size).toBe(65536);
     } finally {
       await value.dispose();
     }
@@ -88,6 +88,13 @@ test("explicit close failure remains in final cleanup without repeating release"
     await expect(value.service.quiesce()).rejects.toThrow("thread service drain failed");
     expect(releases).toBe(1);
   } finally {
-    await expect(value.dispose()).rejects.toThrow("thread fixture teardown failed");
+    // Await teardown directly. Under Bun 1.4.4, `expect(teardown).rejects` stalls here while
+    // teardown waits for the host Worker's "stopped" event, which then never arrives.
+    const teardown = await value.dispose().then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+    expect(teardown).toBeInstanceOf(AggregateError);
+    expect((teardown as AggregateError).message).toBe("thread fixture teardown failed");
   }
 });

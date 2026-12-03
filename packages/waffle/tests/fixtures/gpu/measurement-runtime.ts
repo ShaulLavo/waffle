@@ -45,7 +45,6 @@ export async function closeMeasuredTriangle() {
   opened = false;
   return closeIntegration();
 }
-/** @browserEntry */
 export async function observeTriangleScreenshot(base64: string, slot = 0, colour = "red") {
   const canvas = document.querySelector(`#triangle-${slot}`);
   if (!(canvas instanceof HTMLCanvasElement)) throw new Error("Triangle canvas missing");

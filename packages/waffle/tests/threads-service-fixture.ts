@@ -1,16 +1,19 @@
 import { Wasi } from "../core/wasi.ts";
 import { RIGHTS_ALL } from "../core/rights.ts";
 import { ThreadService } from "../thread/service.ts";
-import { FilesystemClient } from "../fs/client.ts";
-import { createFilesystemConnection } from "../fs/protocol.ts";
 import { PipeController } from "../proc/pipes.ts";
+import { VfsRuntimeClient, type VfsConnection } from "../vfs/runtime-bridge.ts";
+import { createTestIdentity } from "./fixtures/vfs-test-identity.ts";
 import type { HostCommand, HostEvent } from "./threads-service-host.ts";
 
+/** A thread service over a real kernel lane whose host can hold reads (`cold`) or a write. */
 export async function serviceFixture(
-  mode: "cold" | "growth" | "dirty" = "cold",
+  mode: "cold" | "growth" = "cold",
   memory = new WebAssembly.Memory({ initial: 2, maximum: 2, shared: true }),
 ) {
-  const pair = createFilesystemConnection();
+  const identity = createTestIdentity();
+  const lane = new MessageChannel();
+  const connection: VfsConnection = { ...identity, port: lane.port2 };
   const worker = new Worker(new URL("./threads-service-host.ts", import.meta.url).href);
   const events: HostEvent[] = [];
   const waits = new Map<HostEvent["kind"], ReturnType<typeof Promise.withResolvers<void>>>();
@@ -33,7 +36,7 @@ export async function serviceFixture(
   };
   const pipe = new PipeController({ relay: "manual" });
   const reader = pipe.retain(2, "read");
-  const client = new FilesystemClient(pair.client);
+  const client = new VfsRuntimeClient(connection);
   const wasi = new Wasi({
     args: [],
     env: {},
@@ -65,16 +68,29 @@ export async function serviceFixture(
       reader.close();
       pipe.dispose();
       worker.terminate();
-      pair.client.port.close();
-      pair.server.port.close();
+      lane.port1.close();
+      lane.port2.close();
     }
     if (errors.length) throw new AggregateError(errors, "thread fixture teardown failed");
   };
   try {
-    send({ kind: "start", connection: pair.server, mode }, [pair.server.port]);
+    send(
+      {
+        kind: "start",
+        mode,
+        laneId: identity.laneId,
+        pid: identity.pid,
+        sab: identity.sab,
+        port: lane.port1,
+      },
+      [lane.port1],
+    );
     await event("ready");
-    const root: number = await client.asyncCall("preopen", ["/"]);
-    const { node: handle }: { node: number } = await client.asyncCall("resolve", [root, "file"]);
+    const root = client.preopen("/");
+    const resolved = client.resolve(root, "file");
+    if (typeof resolved === "number" || resolved.node === undefined)
+      throw new Error(`thread fixture file is missing: ${String(resolved)}`);
+    const handle = resolved.node;
     client.retain(handle);
     const resource = { kind: "file" as const, handle, offset: 0, append: false };
     const fd = descriptors.open(resource, RIGHTS_ALL, RIGHTS_ALL, () => client.release(handle));
@@ -108,7 +124,6 @@ export async function serviceFixture(
       writerFd,
       writer,
       reader,
-      pair,
     };
   } catch (error) {
     await dispose();

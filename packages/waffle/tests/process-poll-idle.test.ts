@@ -4,7 +4,7 @@ import { Worker } from "node:worker_threads";
 import { controlLoad } from "../proc/control.js";
 import { WorkerProcessBroker } from "../proc/worker-broker.js";
 import { DescriptorTable, type Stream } from "../core/descriptors.js";
-import { MemFS } from "../fs/memory.js";
+import { TestVfs as MemFS } from "./vfs-test-fs.js";
 import { ProcessABI } from "../proc/abi.js";
 import { PipeController } from "../proc/pipes.js";
 import { claimOutcome } from "../proc/outcome.js";

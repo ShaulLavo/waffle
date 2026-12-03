@@ -1,79 +1,88 @@
-import { FilesystemClient, type FilesystemConnection } from "../../fs";
-import { PAGE } from "../../fs/protocol";
+import { VfsRuntimeClient, type VfsConnection } from "../../vfs/runtime-bridge.js";
 import { atomicHost } from "./wasi-atomic-host";
 
+interface GuestRequest {
+  readonly connection: VfsConnection;
+  readonly scenario?: "append" | "create" | "enospc" | "parkwrite";
+  readonly racer?: VfsConnection;
+  readonly exclusive?: boolean;
+  readonly byte?: number;
+  readonly sizes?: readonly number[];
+  readonly gate?: SharedArrayBuffer;
+}
+
+const encoder = new TextEncoder();
 let run: (() => void) | undefined;
-self.onmessage = (event) => {
-  if (event.data === "write") {
-    run!();
-    return;
-  }
-  const { connection, byte, scenario, exclusive } = event.data as {
-    connection: FilesystemConnection;
-    byte: number;
-    scenario?: string;
-    exclusive?: boolean;
-  };
-  const fs = new FilesystemClient(connection);
+
+/** Race a second process's create between this guest's path resolve and its create. */
+function raceCreate(fs: VfsRuntimeClient, racer: VfsRuntimeClient, exclusive: boolean): void {
   const host = atomicHost(fs);
-  if (scenario === "create") {
-    try {
-      self.postMessage({ ...host.open("raced", exclusive ? 5 : 1), errors: host.errors });
-    } finally {
-      host.wasi.descriptors.dispose();
-      fs.dispose();
+  const rival = atomicHost(racer);
+  const resolve = fs.resolve.bind(fs);
+  let competing = -1;
+  fs.resolve = (directory, path, followFinal, rooted) => {
+    const snapshot = resolve(directory, path, followFinal, rooted);
+    if (path === "raced" && typeof snapshot !== "number" && snapshot.node === undefined) {
+      fs.resolve = resolve;
+      const opened = rival.open("raced", 1);
+      if (opened.error !== 0) throw new Error(`competing create failed: ${opened.error}`);
+      competing = opened.fd;
+      racer.writeFile("/raced", encoder.encode("winner"));
     }
-    return;
+    return snapshot;
+  };
+  try {
+    const opened = host.open("raced", exclusive ? 5 : 1);
+    const sameInode =
+      opened.error === 0 && competing >= 0
+        ? inodeOf(host, fs, opened.fd) === inodeOf(rival, racer, competing)
+        : undefined;
+    self.postMessage({ ...opened, sameInode, errors: host.errors.concat(rival.errors) });
+  } finally {
+    host.wasi.descriptors.dispose();
+    rival.wasi.descriptors.dispose();
   }
-  if (scenario === "killwrite" || scenario === "epochwrite") {
-    const opened = host.open("shared");
-    if (opened.error) throw new Error(`open failed: ${opened.error}`);
-    host.iovecs([new Uint8Array([90])]);
-    const original = fs.shared.directWrite.bind(fs.shared);
-    fs.shared.directWrite = (...args) => {
-      // The write timestamps the file while both of its locks are held: park there.
-      const now = Date.now;
-      Date.now = () => {
-        Date.now = now;
-        self.postMessage({ writing: true, owner: Atomics.load(fs.shared.cells, 1) });
-        Atomics.wait(
-          new Int32Array(new SharedArrayBuffer(4)),
-          0,
-          0,
-          scenario === "epochwrite" ? 80 : undefined,
-        );
-        return now();
-      };
-      try {
-        return original(...args);
-      } finally {
-        Date.now = now;
-      }
-    };
-    host.calls.fd_write!(opened.fd, 0, 1, 1024);
-    if (scenario === "epochwrite") {
-      host.wasi.descriptors.dispose();
-      fs.dispose();
-      return;
+}
+
+function inodeOf(host: ReturnType<typeof atomicHost>, fs: VfsRuntimeClient, fd: number): number {
+  const resource = host.wasi.descriptors.get(fd)!.resource as { readonly handle: number };
+  return fs.stat(resource.handle).ino;
+}
+
+/**
+ * Park this guest inside a multi-frame write: after the kernel accepts the first frame the guest
+ * stops before sending the next one until `gate` is released (or the Worker is killed).
+ */
+function parkInsideWrite(fs: VfsRuntimeClient, size: number, gate: Int32Array): void {
+  const host = atomicHost(fs);
+  const opened = host.open("shared");
+  if (opened.error) throw new Error(`open failed: ${opened.error}`);
+  host.iovecs([new Uint8Array(size).fill(90)]);
+  const wait = Atomics.wait;
+  let waits = 0;
+  Atomics.wait = ((array: Int32Array, index: number, value: number, timeout?: number) => {
+    waits++;
+    if (waits === 2) {
+      Atomics.wait = wait;
+      self.postMessage({ writing: true });
+      wait(gate, 0, 0);
     }
-    throw new Error("parked writer unexpectedly returned");
+    return wait(array, index, value, timeout);
+  }) as typeof Atomics.wait;
+  try {
+    const error = host.calls.fd_write!(opened.fd, 0, 1, 1024);
+    self.postMessage({ error, written: host.view().getUint32(1024, true), errors: host.errors });
+  } finally {
+    Atomics.wait = wait;
+    host.wasi.descriptors.dispose();
   }
-  if (scenario === "enospc") {
-    try {
-      const opened = host.open("shared");
-      if (opened.error) throw new Error(`open failed: ${opened.error}`);
-      host.iovecs([new Uint8Array(PAGE + 20).fill(90)]);
-      const error = host.calls.fd_write!(opened.fd, 0, 1, 1024);
-      self.postMessage({ error, errors: host.errors });
-    } finally {
-      host.wasi.descriptors.dispose();
-      fs.dispose();
-    }
-    return;
-  }
+}
+
+function appendOnRequest(fs: VfsRuntimeClient, byte: number, sizes: readonly number[]): void {
+  const host = atomicHost(fs);
   const opened = host.open("shared", 0, 1);
   if (opened.error) throw new Error(`open failed: ${opened.error}`);
-  const chunks = [new Uint8Array(PAGE + 7).fill(byte), new Uint8Array(13).fill(byte)];
+  const chunks = sizes.map((size) => new Uint8Array(size).fill(byte));
   host.iovecs(chunks);
   run = () => {
     try {
@@ -91,4 +100,49 @@ self.onmessage = (event) => {
     }
   };
   self.postMessage({ ready: true });
+}
+
+function writeUntilFull(fs: VfsRuntimeClient, size: number): void {
+  const host = atomicHost(fs);
+  try {
+    const opened = host.open("shared");
+    if (opened.error) throw new Error(`open failed: ${opened.error}`);
+    host.iovecs([new Uint8Array(size).fill(90)]);
+    const error = host.calls.fd_write!(opened.fd, 0, 1, 1024);
+    self.postMessage({ error, errors: host.errors });
+  } finally {
+    host.wasi.descriptors.dispose();
+  }
+}
+
+self.onmessage = (event: MessageEvent<GuestRequest | "write">) => {
+  if (event.data === "write") {
+    run!();
+    return;
+  }
+  const request = event.data;
+  const fs = new VfsRuntimeClient(request.connection);
+  const sizes = request.sizes ?? [];
+  switch (request.scenario) {
+    case "create": {
+      const racer = new VfsRuntimeClient(request.racer!);
+      try {
+        raceCreate(fs, racer, request.exclusive ?? false);
+      } finally {
+        racer.dispose();
+        fs.dispose();
+      }
+      return;
+    }
+    case "enospc":
+      writeUntilFull(fs, sizes[0]!);
+      fs.dispose();
+      return;
+    case "parkwrite":
+      parkInsideWrite(fs, sizes[0]!, new Int32Array(request.gate!));
+      fs.dispose();
+      return;
+    default:
+      appendOnRequest(fs, request.byte ?? 0, sizes);
+  }
 };

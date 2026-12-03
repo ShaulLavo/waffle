@@ -33,8 +33,8 @@ import { serverRole } from "../support/role.ts";
 import { newSeed } from "../support/payload.ts";
 import { mint } from "../support/token.ts";
 import { endpointLoads, MIN_HEADROOM_SECONDS, type Cpu, type Load } from "./load.ts";
-import { benchDigest, FRAME, processCpu } from "./stream.ts";
-import { workload } from "./workload.ts";
+import { benchDigest, processCpu } from "./stream.ts";
+import { perStreamBytes, workload } from "./workload.ts";
 import { describe } from "../support/describe.ts";
 
 const HOST = "bench.conformance.test";
@@ -178,7 +178,7 @@ async function transfer(
   direction: "up" | "down",
   streams: number,
 ): Promise<Measured> {
-  const perStream = Math.floor(totalBytes / streams / FRAME) * FRAME;
+  const perStream = perStreamBytes(totalBytes, streams);
   const seeds = Array.from({ length: streams }, () => newSeed());
   // Expected digests come before the measured interval.
   const expected = seeds.map((seed) => benchDigest(seed, perStream));

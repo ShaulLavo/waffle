@@ -211,7 +211,12 @@ row(
     });
     context.carrier("webtransport");
     const first = await opened(page, { ...stream(server, token), session: "shared", text: true });
-    const excess = await page.open({ ...stream(server, token), session: "shared" });
+    // Reset on arrival: the reset can beat the header write out of the browser.
+    const excess = await page.open({
+      ...stream(server, token),
+      session: "shared",
+      resetOnWriteFailure: true,
+    });
     expect(excess).toMatchObject({ ok: false, code: "reset", error: "3" });
     await page.writeText(first, "still-open");
     expect((await page.until(first, "s.text === 'still-open'", 10_000)).text).toBe("still-open");

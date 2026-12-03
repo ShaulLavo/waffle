@@ -42,10 +42,10 @@ async function bundleFromPackage(
 
 test("adapter barrels tree-shake process services in browser and node builds", async () => {
   const host = await bundleFromPackage(
-    'import { FilesystemClient } from "@waffle-os/runtime/adapter/host"; console.log(FilesystemClient);\n',
+    'import { createNotificationBridge } from "@waffle-os/runtime/adapter/host"; console.log(createNotificationBridge);\n',
     "browser",
   );
-  expect(host.inputs).toContain("fs/client.ts");
+  expect(host.inputs).toContain("browser/notification-relay.ts");
   for (const heavy of [
     "proc/supervisor.ts",
     "proc/registry.ts",
@@ -72,10 +72,10 @@ test("adapter barrels tree-shake process services in browser and node builds", a
   }
 
   const hostNode = await bundleFromPackage(
-    'import { FilesystemClient } from "@waffle-os/runtime/adapter/host"; console.log(FilesystemClient);\n',
+    'import { createNotificationBridge } from "@waffle-os/runtime/adapter/host"; console.log(createNotificationBridge);\n',
     "node",
   );
-  expect(hostNode.inputs).toContain("dist/fs/client.js");
+  expect(hostNode.inputs).toContain("dist/browser/notification-relay.js");
   for (const heavy of [
     "dist/proc/supervisor.js",
     "dist/proc/registry.js",
@@ -103,17 +103,11 @@ test("sideEffects lists existing source and dist targets and preserves worker/bo
     ["@waffle-os/runtime/workers/fs", /addEventListener\(["']message["']|\.onmessage\s*=/],
     ["@waffle-os/runtime/workers/preview1", /\.onmessage\s*=/],
     ["@waffle-os/runtime/workers/notification", /\.onmessage\s*=/],
-    [resolve(packageRoot, "testing/fixtures/storage-lifecycle-fs-worker.ts"), /filesystem-service/],
     [resolve(packageRoot, "dist/testing/page-runner/framework-bootstrap.js"), /__waffle/i],
-    [resolve(packageRoot, "tests/fixtures/recovery-r42-owner.ts"), /r42-arm/],
   ];
 
   for (const [specifier, marker] of expectedRegistrations) {
     const bundled = await bundleFromPackage(`import ${JSON.stringify(specifier)};\n`);
     expect(bundled.code).toMatch(marker);
   }
-  const recovery = await bundleFromPackage(
-    `import ${JSON.stringify(resolve(packageRoot, "tests/fixtures/recovery-r42-owner.ts"))};\n`,
-  );
-  expect(recovery.inputs).toContain("tests/fixtures/persistent-lifecycle-r2-owner.ts");
 });

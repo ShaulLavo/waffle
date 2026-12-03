@@ -16,7 +16,7 @@ export async function linkedRelayBrowser() {
   const diagnostics: unknown[] = [];
   const runtime = createRuntime({
     workers: { fs: "/fs-worker.js" },
-    filesystem: { mode: "memory" },
+    filesystem: { storage: "memory" },
     processHost: (options) =>
       new BrowserProcessBroker({ ...options, onError: (error) => diagnostics.push(error) }),
   });

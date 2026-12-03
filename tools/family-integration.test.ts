@@ -15,7 +15,7 @@ test("every real base program installs lazily, run on one generic runtime, and r
   const runtime = createRuntime({
     workers: { fs: new URL("../packages/waffle/browser/fs-worker.ts", import.meta.url) },
     filesystem: {
-      mode: "memory",
+      storage: "memory",
     },
   });
   try {

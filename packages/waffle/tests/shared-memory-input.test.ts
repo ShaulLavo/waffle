@@ -28,18 +28,17 @@ test("only omission selects the default; recovered, null and foreign inputs are 
     import assert from "node:assert/strict";
     import {createRuntime} from ${url("../runtime.ts")};
     import {declareSharedMemoryPlatform} from ${url("../memory/index.ts")};
-    import {FilesystemService} from ${url("../fs/service.ts")};
-    import {MemoryBackend} from ${url("../fs/backend.ts")};
     Object.defineProperty(globalThis, "navigator", {
       configurable: true,
       get() { throw new Error("shared-memory selection read navigator"); },
     });
-    const ports=[];
     globalThis.Worker=class {
-      service=new FilesystemService(new MemoryBackend());
-      addEventListener(){}
-      postMessage({connect}){ports.push(connect.port);this.service.connect(connect)}
-      terminate(){this.service.dispose()}
+      onmessage;
+      onerror;
+      postMessage(message){
+        queueMicrotask(()=>this.onmessage?.({data:{id:message.id,ok:true}}));
+      }
+      terminate(){}
     };
     const workers={fs:"fixture"};
     const omitted=createRuntime({workers});
@@ -67,7 +66,6 @@ test("only omission selects the default; recovered, null and foreign inputs are 
     const again=createRuntime({sharedMemory:undefined,workers});
     assert.equal(again.sharedMemory.snapshot().platform,recovered);
     await again.dispose();
-    for(const port of ports)port.close();
   `;
   const result = spawnSync(process.execPath, ["--eval", source], {
     encoding: "utf8",

@@ -1,0 +1,296 @@
+import type { BytePath, CallerContext, DirectoryEntry, MountInfo, RootOptions } from "../types.js";
+import type { MountSpec } from "../public/types.js";
+
+export class UnsupportedFormatError extends Error {
+  override readonly name = "UnsupportedFormatError";
+  readonly code = "UNSUPPORTED_FORMAT" as const;
+
+  constructor(message = "Workspace uses an unsupported legacy storage format") {
+    super(message);
+  }
+}
+
+export interface KernelWorkerMountConfig {
+  readonly at: string;
+  readonly type: "tmpfs" | "diskfs" | "procfs" | "devfs";
+  readonly workspace?: string;
+  readonly backend?: "opfs" | "indexeddb";
+  readonly readOnly?: boolean;
+  readonly maxBytes?: number;
+  readonly rootMode?: number;
+  readonly createMountPoint?: boolean;
+  readonly allowSharedMapping?: boolean;
+  readonly noexec?: boolean;
+  readonly nodev?: boolean;
+  readonly opfsPort?: MessagePort;
+}
+
+export interface KernelWorkerInitConfig {
+  readonly mounts: readonly KernelWorkerMountConfig[];
+  readonly opfsIoWorkerUrl?: string;
+  readonly onBusy?: "error" | "wait";
+  /**
+   * With `onBusy: "error"`, how long a busy workspace lock is awaited before failing, so a
+   * reloading page's previous owner can finish releasing it.
+   */
+  readonly reloadGraceMs?: number;
+  /** Aggregate tmpfs memory budget in bytes (default 512 MiB). */
+  readonly tmpfsBytes?: number;
+  /** Backend for diskfs volumes mounted later through `runtime.mounts.mount()`. */
+  readonly diskBackend?: "opfs" | "indexeddb";
+}
+
+/** A kernel object the page reaches only through its table handle (Spec §12 proxies). */
+export interface RemoteObjectRef {
+  readonly handle: number;
+  /** The object's data members (`volume`, `version`, `size`, `identity`, `root`). */
+  readonly props: Readonly<Record<string, RemoteValue>>;
+  /** An async iterator (`readdir`, `watch`), driven with `next` and `return`. */
+  readonly iterator: boolean;
+}
+
+/** One value crossing the kernel boundary: plain data, a kernel object, or read bytes. */
+export type RemoteValue =
+  | { readonly kind: "value"; readonly value: unknown }
+  | { readonly kind: "remote"; readonly ref: RemoteObjectRef }
+  | { readonly kind: "read"; readonly bytes: Uint8Array };
+
+/** Marks an argument that names a page-held proxy, resolved back to its kernel object. */
+export interface RemoteHandleArg {
+  readonly remoteHandle: number;
+}
+
+/** Replaces a caller-owned read buffer: the kernel reads into its own buffer of this length. */
+export interface RemoteReadArg {
+  readonly remoteReadLength: number;
+}
+
+export interface AdmittedGuestLane {
+  readonly laneId: number;
+  readonly pid: number;
+  readonly sab: SharedArrayBuffer;
+  readonly doorbellPort: MessagePort;
+  readonly ownerEpoch: number;
+  readonly caller: CallerContext;
+}
+
+export type KernelWorkerRequest =
+  | { readonly id: number; readonly type: "init"; readonly config: KernelWorkerInitConfig }
+  | {
+      readonly id: number;
+      readonly type: "admitLane";
+      readonly pid: number;
+      readonly caller?: CallerContext;
+    }
+  | {
+      readonly id: number;
+      readonly type: "attachLane";
+      readonly laneId: number;
+      readonly pid: number;
+      readonly sab: SharedArrayBuffer;
+      readonly doorbellPort: MessagePort;
+      readonly caller?: CallerContext;
+    }
+  | { readonly id: number; readonly type: "detachLane"; readonly laneId: number }
+  | { readonly id: number; readonly type: "exitProcess"; readonly pid: number }
+  | { readonly id: number; readonly type: "stat"; readonly path: string; readonly follow?: boolean }
+  | {
+      readonly id: number;
+      readonly type: "readFile";
+      readonly path: string;
+      readonly maxBytes?: number;
+    }
+  | {
+      readonly id: number;
+      readonly type: "writeFile";
+      readonly path: string;
+      readonly bytes: Uint8Array;
+      readonly durable?: boolean;
+      readonly exclusive?: boolean;
+      readonly mode?: number;
+    }
+  | {
+      readonly id: number;
+      readonly type: "mkdir";
+      readonly path: string;
+      readonly recursive?: boolean;
+      readonly mode?: number;
+    }
+  | { readonly id: number; readonly type: "unlink"; readonly path: string }
+  | { readonly id: number; readonly type: "rmdir"; readonly path: string }
+  | {
+      readonly id: number;
+      readonly type: "remove";
+      readonly path: string;
+      readonly recursive?: boolean;
+      readonly ifContent?: Uint8Array;
+    }
+  | { readonly id: number; readonly type: "rename"; readonly from: string; readonly to: string }
+  | { readonly id: number; readonly type: "readdir"; readonly path: string }
+  | { readonly id: number; readonly type: "listFiles"; readonly path: string }
+  | { readonly id: number; readonly type: "readlink"; readonly path: string }
+  | { readonly id: number; readonly type: "resolvePath"; readonly path: string }
+  | {
+      readonly id: number;
+      readonly type: "symlink";
+      readonly target: string;
+      readonly path: string;
+    }
+  | {
+      readonly id: number;
+      readonly type: "watchOpen";
+      readonly path: string;
+      readonly recursive?: boolean;
+    }
+  | { readonly id: number; readonly type: "watchClose"; readonly watchId: number }
+  | { readonly id: number; readonly type: "discardFd"; readonly transferId: bigint }
+  | {
+      readonly id: number;
+      readonly type: "readExportedFd";
+      readonly transferId: bigint;
+      readonly offset: bigint;
+      readonly length: number;
+    }
+  | {
+      readonly id: number;
+      readonly type: "writeExportedFd";
+      readonly transferId: bigint;
+      readonly offset: bigint;
+      readonly bytes: Uint8Array;
+      readonly append: boolean;
+    }
+  | { readonly id: number; readonly type: "bindSocketPath"; readonly path: string }
+  | { readonly id: number; readonly type: "connectSocketPath"; readonly path: string }
+  | {
+      readonly id: number;
+      readonly type: "unbindSocketPath";
+      readonly path: string;
+      readonly expectedIno?: number;
+    }
+  | { readonly id: number; readonly type: "openDirHandle"; readonly path: string }
+  | { readonly id: number; readonly type: "closeDirHandle"; readonly handle: number }
+  | {
+      readonly id: number;
+      readonly type: "openSocketScope";
+      readonly pid: number;
+      readonly dirHandle: number;
+      readonly caller: CallerContext;
+    }
+  | {
+      readonly id: number;
+      readonly type: "scopeBindSocket";
+      readonly scopeId: number;
+      readonly path: string;
+    }
+  | {
+      readonly id: number;
+      readonly type: "scopeConnectSocket";
+      readonly scopeId: number;
+      readonly path: string;
+    }
+  | {
+      readonly id: number;
+      readonly type: "scopeUnbindSocket";
+      readonly scopeId: number;
+      readonly bindingId: number;
+      readonly unlink: boolean;
+    }
+  | { readonly id: number; readonly type: "closeSocketScope"; readonly scopeId: number }
+  | { readonly id: number; readonly type: "sync" }
+  | { readonly id: number; readonly type: "drain" }
+  | {
+      readonly id: number;
+      readonly type: "rootOpen";
+      readonly path: BytePath;
+      readonly options?: RootOptions;
+    }
+  | {
+      readonly id: number;
+      readonly type: "objectCall";
+      readonly handle: number;
+      readonly method: string;
+      readonly args: readonly unknown[];
+    }
+  | { readonly id: number; readonly type: "objectRelease"; readonly handle: number }
+  | {
+      readonly id: number;
+      readonly type: "reconcile";
+      readonly volume: string;
+      readonly operation: string;
+    }
+  | { readonly id: number; readonly type: "mountAdd"; readonly spec: MountSpec }
+  | {
+      readonly id: number;
+      readonly type: "mountBind";
+      readonly source: number;
+      readonly at: BytePath;
+      readonly readOnly: boolean;
+    }
+  | {
+      readonly id: number;
+      readonly type: "mountRemove";
+      readonly mountId: string;
+      readonly detach?: boolean;
+    }
+  | {
+      readonly id: number;
+      readonly type: "viewPort";
+      readonly port: MessagePort;
+      readonly root?: number;
+      readonly writable: boolean;
+      readonly terminals: readonly { readonly id: string }[];
+      readonly surfaces: readonly { readonly id: string }[];
+    }
+  /** Answered at once, never joined: cancels every waiting workspace lock before a drain. */
+  | { readonly id: number; readonly type: "cancelLockWaits" }
+  | { readonly id: number; readonly type: "dispose" };
+
+/** Results that change the namespace carry the new mount table for `MountManager.list()`. */
+export interface MountTableResult<T> {
+  readonly value: T;
+  readonly mounts: readonly MountInfo[];
+}
+
+export interface HostWatchNotification {
+  readonly type: "watch-event";
+  readonly watchId: number;
+  readonly kind: "events" | "overflow" | "closed";
+  readonly events: readonly {
+    readonly type: "change" | "rename";
+    readonly name: string | null;
+  }[];
+}
+
+/**
+ * The kernel lost its authority (a storage Worker died, or another owner took the workspace
+ * over). The page fences the runtime as for a kernel Worker crash.
+ */
+interface HostOwnerLostNotification {
+  readonly type: "owner-lost";
+  readonly message: string;
+}
+
+/** Unsolicited kernel-to-page messages. */
+export type KernelWorkerNotification = HostWatchNotification | HostOwnerLostNotification;
+
+export type KernelWorkerResponse =
+  | { readonly id: number; readonly ok: true; readonly result?: unknown }
+  | {
+      readonly id: number;
+      readonly ok: false;
+      readonly errno?: number;
+      readonly code?: string;
+      readonly message: string;
+    };
+
+/** Canonical name of an absolute path, walked without following its final symlink. */
+export type HostResolvedPath = { readonly path: string } & (
+  | { readonly kind: "file" | "dir" | "socket" }
+  | { readonly kind: "symlink"; readonly target: string }
+);
+
+export interface SerializedDirectoryEntry {
+  readonly name: string;
+  readonly ino: bigint;
+  readonly kind: DirectoryEntry["kind"];
+}

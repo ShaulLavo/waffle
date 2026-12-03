@@ -227,7 +227,7 @@ for (const name of ["browser", "libc"]) {
     for (const path of [
       "packages/waffle/core/wasi.ts",
       "packages/waffle/core/memory-views.ts",
-      "packages/waffle/fs/persistent.ts",
+      "packages/waffle/vfs/engine.ts",
       "packages/waffle/proc/abi.ts",
       "packages/waffle/interrupt/rewriter.ts",
       "packages/waffle/browser/net/host.ts",
@@ -266,7 +266,6 @@ test("browser relay inputs select the normal gate and native prebuild runs befor
     "packages/waffle-relay/package.json",
     "packages/waffle-relay/scripts/prepare-native.ts",
     "packages/waffle-relay/tests/prepare-native.test.ts",
-    "packages/waffle/tooling/workspace-safari-runner.ts",
   ])
     expect(selected("browser", path), path).toBe(true);
   const install = coreSteps.findIndex(
@@ -490,10 +489,9 @@ test("reusable threads-fixture workflow keeps its standalone producer contract",
   );
 });
 
-const recoveryReportPath = "${{ runner.temp }}/recovery-r42-report.json";
 const browserProtocolPath = "${{ runner.temp }}/waffle-browser-protocol.log";
 
-test("browser runs the complete suite once, preserves publication checks and retains evidence", () => {
+test("browser runs the complete suite once and retains evidence", () => {
   const browserTest = browserSteps.find(
     (step) =>
       step.run === 'bun run test:browser 2>&1 | tee "$RUNNER_TEMP/waffle-browser-protocol.log"',
@@ -504,7 +502,6 @@ test("browser runs the complete suite once, preserves publication checks and ret
   expect(browserTest?.["continue-on-error"]).toBeUndefined();
   expect(record(browserTest?.env).DEBUG).toBeUndefined();
   expect(record(browserTest?.env).WAFFLE_BROWSER_GROUP).toBeUndefined();
-  expect(record(browserTest?.env).RECOVERY_R42_REPORT).toBe(recoveryReportPath);
   expect(record(browserTest?.env).GPU_FIXTURE_DIR).toBe("${{ runner.temp }}/gpu-fixture");
   expect(record(browserTest?.env).MEMORY_GROUP_FIXTURE_DIR).toBe(
     "${{ runner.temp }}/memory-group-fixture",
@@ -513,23 +510,12 @@ test("browser runs the complete suite once, preserves publication checks and ret
   const result = "${{ runner.temp }}/browser-controls-results.json";
   expect(record(browserTest?.env).BROWSER_CONTROLS_RESULT).toBe(result);
 
-  const publication = browserSteps.find(
-    (step) =>
-      step.run === "bun packages/waffle/tests/publication-browser-runner.ts --workspace chromium",
-  );
-  expect(publication?.if).toBe(
-    "${{ !cancelled() && steps.select.outputs.browser == 'true' && (steps.browser-tests.outcome == 'success' || steps.browser-tests.outcome == 'failure') }}",
-  );
-
-  const recoveryUpload = artifactStep(browserSteps, recoveryReportPath);
   const controlsUpload = artifactStep(browserSteps, `${result}*`);
   const protocolUpload = artifactStep(browserSteps, browserProtocolPath);
-  expect(recoveryUpload.if).toBe("failure() && steps.select.outputs.browser == 'true'");
-  expect(record(recoveryUpload.with)["if-no-files-found"]).toBe("ignore");
   expect(controlsUpload.if).toBe("always() && steps.select.outputs.browser == 'true'");
   expect(record(controlsUpload.with)["if-no-files-found"]).toBe("warn");
   expect(protocolUpload.if).toBe("failure() && steps.select.outputs.browser == 'true'");
-  expect(browserSteps.indexOf(recoveryUpload)).toBeLessThan(browserSteps.indexOf(protocolUpload));
+  expect(browserSteps.indexOf(controlsUpload)).toBeLessThan(browserSteps.indexOf(protocolUpload));
 });
 
 test("site runs independently before network preparation and blocks Complete CI gate on failure", () => {

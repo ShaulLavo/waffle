@@ -35,10 +35,10 @@ function request(stdin: number, args: string[], executable = "/usr/bin/tee"): La
 async function setMode(session: FamilyAcceptanceSession, path: string, mode: number) {
   const client = new FilesystemClient(session.filesystem.fork());
   try {
-    const root = await client.asyncCall("preopen", ["/"]);
-    const resolved = await client.asyncCall("resolve", [root, path.replace(/^\//, "")]);
-    assert.ok(resolved && typeof resolved === "object" && typeof resolved.node === "number");
-    assert.equal(await client.asyncCall("setMode", [resolved.node, mode]), 0);
+    const root = client.preopen("/");
+    const resolved = client.resolve(root, path.replace(/^\//, ""));
+    assert.ok(typeof resolved === "object" && resolved.node !== undefined);
+    assert.equal(client.setMode(resolved.node, mode), 0);
   } finally {
     client.dispose();
   }
@@ -289,7 +289,7 @@ test("pinned tee streams through actual Waffle workers, matches GNU fixtures, an
   const runtime = createRuntime({
     workers: { fs: new URL("../../waffle/browser/fs-worker.ts", import.meta.url) },
     filesystem: {
-      mode: "memory",
+      storage: "memory",
     },
     programs: { onDemand: [selection] },
   });

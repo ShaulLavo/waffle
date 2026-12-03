@@ -2,7 +2,11 @@ import { testReservations } from "./fixtures/shared-memory-platform.js";
 import { afterEach, expect, test } from "bun:test";
 import { BrowserProcessBroker } from "../browser/process-broker.js";
 import { DescriptorTable } from "../core/descriptors.js";
-import { createFilesystemIdentity, isRevoked, revokeFilesystem } from "../fs/protocol.js";
+import { createTestVfsIdentity as createFilesystemIdentity } from "./vfs-test-fs.js";
+import {
+  isVfsIdentityRevoked as isRevoked,
+  revokeVfsIdentity as revokeFilesystem,
+} from "../vfs/runtime-bridge.js";
 import { ProcessIdentityAllocator } from "../proc/identity.js";
 import { PipeEndpoint, PipeErrno } from "../proc/pipes.js";
 import { ExecutableRegistry } from "../proc/registry.js";

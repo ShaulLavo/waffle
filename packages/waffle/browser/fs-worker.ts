@@ -1,16 +1,14 @@
-import { installFilesystemWorker } from "../fs/service.js";
-import { openFilesystemWorkerBackend } from "./filesystem-worker-backend.js";
+import { installOpfsIoWorker } from "../vfs/diskfs/opfs-io-worker.js";
+import { installVfsKernelWorker } from "../vfs/worker/kernel-worker.js";
 
-installFilesystemWorker(self, (options, onStartupStage, signal, onWaiting, callbacks) =>
-  openFilesystemWorkerBackend(options, {
-    onStartupStage,
-    signal,
-    onWaiting,
-    onState: callbacks?.onState,
-    onFatalError: callbacks?.onFatalError,
-    onOwnershipLost() {
-      if (callbacks?.onOwnershipLost) callbacks.onOwnershipLost();
-      else self.postMessage({ type: "filesystem-ownership-lost" });
-    },
-  }),
-);
+const scope = self as unknown as {
+  location?: { readonly hash?: string };
+  onmessage: ((event: MessageEvent) => void) | null;
+  postMessage(message: unknown, transfer?: Transferable[]): void;
+};
+
+if (scope.location?.hash === "#opfs-io") {
+  installOpfsIoWorker(scope);
+} else {
+  installVfsKernelWorker(scope);
+}

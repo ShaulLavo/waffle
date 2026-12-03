@@ -9,7 +9,7 @@ import {
   type TerminalResult,
 } from "../browser/runtime-terminals.js";
 import type { RuntimeWorkerMessage } from "../browser/worker.js";
-import { createFilesystemConnection } from "../fs/protocol.js";
+import { createTestVfsPair as createFilesystemConnection } from "./vfs-test-fs.js";
 import { PipeController } from "../proc/pipes.js";
 import { createWorkerProcessTransport } from "../proc/worker-client.js";
 import type {

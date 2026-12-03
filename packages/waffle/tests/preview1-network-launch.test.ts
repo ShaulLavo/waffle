@@ -1,4 +1,10 @@
-import { processFilesystem } from "./fixtures/process-filesystem.js";
+import { connectTestVfsIdentity, createTestVfsIdentity } from "./vfs-test-fs.js";
+import {
+  createProcessVfsIdentity,
+  reapVfsIdentity,
+  revokeVfsIdentity,
+  waitForVfsQuiescence,
+} from "../vfs/runtime-bridge.js";
 import { expect, test } from "bun:test";
 import { Worker as NodeWorker } from "node:worker_threads";
 import { BrowserProcessBroker } from "../browser/process-broker.js";
@@ -9,9 +15,6 @@ import { RIGHTS_ALL } from "../core/rights.js";
 import { DescriptorTable } from "../core/descriptors.js";
 import { testReservations } from "./fixtures/shared-memory-platform.js";
 import { SharedMemoryLedger, declareSharedMemoryPlatform, bytes } from "../memory/reservations.js";
-import { MemoryBackend } from "../fs/backend.js";
-import { FilesystemService } from "../fs/service.js";
-import { createFilesystemIdentity } from "../fs/protocol.js";
 import { ProcessIdentityAllocator } from "../proc/identity.js";
 import { ExecutableRegistry } from "../proc/registry.js";
 import { ProcessTable } from "../proc/table.js";
@@ -40,7 +43,7 @@ for (const failure of [false, "post", "link", "host-call", "budget"] as const)
   test(`broker-owned generic launch transfers only cloneable socket data, startup failure=${failure}`, async () => {
     const originalWorker = globalThis.Worker;
     const workers: NodeWorker[] = [];
-    const ports: MessagePort[] = [];
+    const lanes: ReturnType<typeof connectTestVfsIdentity>[] = [];
     const requests: RuntimeWorkerRequest[] = [];
     const diagnostics: unknown[] = [];
     const output: Uint8Array[] = [];
@@ -68,7 +71,6 @@ for (const failure of [false, "post", "link", "host-call", "budget"] as const)
     };
     const reservations = launchReservations(failure === "budget");
 
-    const filesystem = new FilesystemService(new MemoryBackend());
     const identities = new ProcessIdentityAllocator();
     const table = new ProcessTable(identities);
     const registry = new ExecutableRegistry();
@@ -80,14 +82,22 @@ for (const failure of [false, "post", "link", "host-call", "budget"] as const)
       onmessage: ((event: { data: RuntimeWorkerMessage }) => void) | null = null;
       onerror: ((event: { preventDefault(): void; message: string; error: Error }) => void) | null =
         null;
-      private readonly native = new NodeWorker(
-        new URL(
-          failure === "host-call"
-            ? "./fixtures/preview1-socket-worker.ts"
-            : "./fixtures/generic-memory-node-worker.ts",
-          import.meta.url,
-        ),
-      );
+      private readonly native =
+        failure === "host-call"
+          ? new NodeWorker(new URL("./fixtures/preview1-socket-worker.ts", import.meta.url))
+          : new NodeWorker(
+              `
+          const { parentPort } = require("node:worker_threads");
+          (async () => {
+            const { nodeWorkerTransfers } = await import(${JSON.stringify(new URL("./fixtures/node-worker-transfers.ts", import.meta.url).href)});
+            globalThis.crossOriginIsolated = true;
+            globalThis.postMessage = (message, transfer) => parentPort.postMessage(message, nodeWorkerTransfers(transfer));
+            await import(${JSON.stringify(new URL("../browser/preview1-worker.ts", import.meta.url).href)});
+            parentPort.on("message", data => void globalThis.onmessage({ data }));
+          })().catch(error => { throw error; });
+        `,
+              { eval: true },
+            );
       constructor() {
         workers.push(this.native);
         this.native.on("message", (data) => this.onmessage?.({ data }));
@@ -112,7 +122,16 @@ for (const failure of [false, "post", "link", "host-call", "budget"] as const)
       table,
       registry,
       onError: (error) => diagnostics.push(error),
-      filesystem: processFilesystem(filesystem, reservations, ports),
+      filesystem: {
+        connect(identity) {
+          const lane = connectTestVfsIdentity(identity);
+          lanes.push(lane);
+          return lane.client;
+        },
+        revoke: revokeVfsIdentity,
+        reap: reapVfsIdentity,
+        quiesce: waitForVfsQuiescence,
+      },
       launch: (context) =>
         broker.launchWorker(context, {
           worker: "generic",
@@ -126,7 +145,8 @@ for (const failure of [false, "post", "link", "host-call", "budget"] as const)
       identity: identities.buffer,
       capacity: 3,
     });
-    const rootFilesystem = createFilesystemIdentity();
+    const rootFilesystem = createTestVfsIdentity();
+    lanes.push(connectTestVfsIdentity(rootFilesystem));
     root.data = { filesystem: rootFilesystem };
     const descriptors = new DescriptorTable();
     descriptors.openAt(
@@ -151,7 +171,7 @@ for (const failure of [false, "post", "link", "host-call", "budget"] as const)
         descriptors,
         fallback: { export: unavailable, import: unavailable, discard: unavailable },
       }),
-      prepareSpawn: () => ({ data: { filesystem: createFilesystemIdentity(rootFilesystem) } }),
+      prepareSpawn: () => ({ data: { filesystem: createProcessVfsIdentity(rootFilesystem) } }),
       postMessage: (message) => notices.push(message),
     });
     globalThis.Worker = EmbeddingWorker as unknown as typeof Worker;
@@ -168,7 +188,8 @@ for (const failure of [false, "post", "link", "host-call", "budget"] as const)
       });
       for (const message of notices) await broker.runtimeMessage(message, root.pid);
       await service.start(pid);
-      expect(await service.waitForExit(root.pid, pid)).toMatchObject(
+      const result = await service.waitForExit(root.pid, pid);
+      expect(result).toMatchObject(
         failure
           ? { kind: "start-failed", error: startError[failure] }
           : { kind: "exited", code: 0 },
@@ -189,9 +210,8 @@ for (const failure of [false, "post", "link", "host-call", "budget"] as const)
       await Promise.all(workers.map((worker) => worker.terminate()));
       network.dispose();
       await networkOwner.dispose();
-      filesystem.dispose();
       descriptors.dispose();
-      ports.forEach((port) => port.close());
+      lanes.forEach((lane) => lane.dispose());
       reservations.dispose();
       globalThis.Worker = originalWorker;
     }

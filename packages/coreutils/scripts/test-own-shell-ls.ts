@@ -33,7 +33,7 @@ async function run(script: string) {
   installNodeWorkers();
   const runtime = waffle.createRuntime({
     workers: { fs: new URL("../.build/node/fs.mjs", import.meta.url) },
-    filesystem: { mode: "memory" },
+    filesystem: { storage: "memory" },
   });
   const stderr: Buffer[] = [];
   let loads = 0;

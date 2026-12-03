@@ -2,7 +2,10 @@ import { testReservations } from "./fixtures/shared-memory-platform.js";
 import type { StartupDiagnosticRequest } from "./fixtures/startup-diagnostic-request.js";
 import { BrowserProcessBroker } from "../browser/process-broker.js";
 import { DescriptorTable } from "../core/descriptors.js";
-import { connectFilesystemIdentity, createFilesystemIdentity } from "../fs/protocol.js";
+import {
+  connectTestIdentity as connectFilesystemIdentity,
+  createTestIdentity as createFilesystemIdentity,
+} from "./fixtures/vfs-test-identity.js";
 import { ProcessIdentityAllocator } from "../proc/identity.js";
 import { PipeController } from "../proc/pipes.js";
 import { ExecutableRegistry } from "../proc/registry.js";

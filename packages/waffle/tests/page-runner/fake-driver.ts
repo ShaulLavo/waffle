@@ -98,7 +98,7 @@ export class FakeDriver implements Driver {
       }
     } else if (role === "list") {
       const cases = {
-        indexeddb: storageTests("/fs-worker.js", "/open-fs-worker.js").map((item) => item.label),
+        indexeddb: storageTests("/fs-worker.js").map((item) => item.label),
         opfs: opfsStorageTests("/fs-worker.js").map((item) => item.label),
       };
       if (!this.command) listIds(cases);

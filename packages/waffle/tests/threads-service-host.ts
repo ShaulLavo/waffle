@@ -1,103 +1,120 @@
-import { DATA_PAGE_BYTES } from "../fs/storage/storage-geometry.ts";
-import { storedTimes } from "../testing/fixtures/file-times.ts";
-import { PersistentBackend } from "../fs/persistent.ts";
-import { FilesystemService } from "../fs/service.ts";
-import { PAGE, type FilesystemConnection } from "../fs/protocol.ts";
-import { fixturePayloadHooks } from "./fixtures/publication-storage.ts";
-import { MetadataStore } from "./fixtures/metadata-enumeration-r173-store.ts";
+import { encodeBytePath } from "../vfs/bytes.js";
+import { VfsEngine } from "../vfs/engine.js";
+import { KernelProcessTable } from "../vfs/kernel/process-table.js";
+import { TmpfsBudget, TmpfsDriver } from "../vfs/tmpfs.js";
+import { VfsKernelDispatcher } from "../vfs/transport/kernel-dispatcher.js";
+import { LaneSupervisor } from "../vfs/transport/supervisor.js";
+import type {
+  AppliedMutation,
+  CallerContext,
+  ContentRoot,
+  InodeId,
+  PreparedMutation,
+} from "../vfs/types.js";
 
-export type HostCommand =
-  | { kind: "start"; connection: FilesystemConnection; mode: "cold" | "growth" | "dirty" }
-  | { kind: "dirty"; handle: number }
-  | { kind: "release" | "stop" };
-export type HostEvent =
-  | { kind: "ready" | "held" | "dirty-wait" | "stopped" }
-  | { kind: "error"; message: string };
-let backend: PersistentBackend;
-let service: FilesystemService;
-class ThreadStore extends MetadataStore {
-  readBarrier: (() => Promise<void>) | undefined;
-  override readonly readRange = async (...args: Parameters<MetadataStore["readRange"]>) => {
-    await this.readBarrier?.();
-    return fixturePayloadHooks(this.payloads).readRange(...args);
-  };
+/** The legacy shared page: one 64 KiB file the guest reads and grows. */
+const FILE_BYTES = 65536;
+
+export interface HostStart {
+  readonly kind: "start";
+  readonly mode: "cold" | "growth";
+  readonly laneId: number;
+  readonly pid: number;
+  readonly sab: SharedArrayBuffer;
+  readonly port: MessagePort;
 }
-const store = new ThreadStore();
-const released = Promise.withResolvers<void>();
-let checkpoint: Promise<void> | undefined;
+export type HostCommand = HostStart | { kind: "release" | "stop" };
+export type HostEvent = { kind: "ready" | "held" | "stopped" } | { kind: "error"; message: string };
+
 const send = (event: HostEvent) => self.postMessage(event);
+const released = Promise.withResolvers<void>();
 async function hold() {
   send({ kind: "held" });
   await released.promise;
 }
 
-async function start({ connection, mode }: Extract<HostCommand, { kind: "start" }>) {
-  const size = mode === "dirty" ? 4 : PAGE;
-  await store.persist({
-    generation: 1,
-    root: 100,
-    removes: [],
-    data: new Map([["payload", new Uint8Array(size).fill(65)]]),
-    upserts: [
-      { ino: 100, kind: "dir", mode: 0o700, size: 0, ...storedTimes(1), children: [["file", 101]] },
-      { ino: 101, kind: "file", mode: 0o600, size, ...storedTimes(1), data: "payload" },
-    ],
-  });
-  backend = await PersistentBackend.open(store, {
-    intervalMs: 0,
-    ...(mode === "dirty" ? { dirtyLimits: { maxBytes: DATA_PAGE_BYTES + 40, maxWaiters: 8 } } : {}),
-  });
-  if (mode === "cold") store.readBarrier = hold;
-  if (mode === "growth") {
-    const prepare = backend.prepare.bind(backend);
-    let armed = true;
-    backend.prepare = (operation, args) => {
-      if (operation !== "write" || !armed) return prepare(operation, args);
-      armed = false;
-      return hold().then(() => prepare(operation, args));
-    };
+/**
+ * Holds kernel data I/O the way a slow persistent store would: every file read in `cold` mode,
+ * and the first file write in `growth` mode, wait for the page's `release`.
+ */
+class HeldTmpfsDriver extends TmpfsDriver {
+  holdReads = false;
+  holdNextWrite = false;
+
+  override async readRange(
+    context: CallerContext,
+    inode: InodeId,
+    offset: bigint,
+    into: Uint8Array,
+  ): Promise<number> {
+    if (this.holdReads) await hold();
+    return super.readRange(context, inode, offset, into);
   }
-  const wait = backend.waitForDirtyCapacity.bind(backend);
-  backend.waitForDirtyCapacity = async (changed, cancelled) => {
-    send({ kind: "dirty-wait" });
-    await wait(changed, cancelled);
-  };
-  service = new FilesystemService(backend);
-  service.connect(connection);
+
+  override async readPages(
+    revision: ContentRoot,
+    startPage: bigint,
+    pageCount: number,
+  ): Promise<readonly Uint8Array[]> {
+    if (this.holdReads) await hold();
+    return super.readPages(revision, startPage, pageCount);
+  }
+
+  override async apply(context: CallerContext, tx: PreparedMutation): Promise<AppliedMutation> {
+    if (tx.kind === "write" && this.holdNextWrite) {
+      this.holdNextWrite = false;
+      await hold();
+    }
+    return super.apply(context, tx);
+  }
+}
+
+let dispatcher: VfsKernelDispatcher | undefined;
+
+async function start(message: HostStart) {
+  const caller: CallerContext = { uid: 1000, gid: 1000, groups: [], pid: message.pid, umask: 0 };
+  const budget = new TmpfsBudget(64 * 1024 * 1024);
+  const engine = new VfsEngine({ tmpfsBudget: budget });
+  const driver = new HeldTmpfsDriver({
+    volumeId: "threads-service",
+    budget,
+    rootMode: 0o700,
+    uid: 1000,
+    gid: 1000,
+  });
+  await engine.mount({ at: "/", driver, type: "tmpfs" });
+  const file = await engine.openPath(
+    encodeBytePath("/file"),
+    { access: "write", create: true, exclusive: true, mode: 0o600 },
+    caller,
+  );
+  try {
+    await file.write(new Uint8Array(FILE_BYTES).fill(65), { offset: 0n });
+  } finally {
+    await file.close();
+  }
+  driver.holdReads = message.mode === "cold";
+  driver.holdNextWrite = message.mode === "growth";
+  const supervisor = new LaneSupervisor();
+  dispatcher = new VfsKernelDispatcher(engine, supervisor, {
+    processTable: new KernelProcessTable(engine),
+    useWaitAsyncDoorbell: true,
+  });
+  const admitted = supervisor.registerExternalLane(message.laneId, message.sab);
+  dispatcher.attachLane(admitted.view, message.port, { caller });
   send({ kind: "ready" });
 }
 
 async function command(message: HostCommand) {
   if (message.kind === "start") return start(message);
   if (message.kind === "release") return released.resolve();
-  if (message.kind === "dirty") {
-    const persist = store.persist.bind(store);
-    store.persist = async (batch) => {
-      await hold();
-      await persist(batch);
-    };
-    checkpoint = backend.checkpoint(true, message.handle);
-    void checkpoint.catch((error) =>
-      send({
-        kind: "error",
-        message: error instanceof Error ? (error.stack ?? error.message) : String(error),
-      }),
-    );
-    return;
-  }
   released.resolve();
-  await checkpoint;
-  await service.drainForOwner();
-  service.dispose();
-  await backend.close();
-  backend.dispose();
+  await dispatcher?.close();
   send({ kind: "stopped" });
 }
+
 self.onmessage = ({ data }: MessageEvent<HostCommand>) => {
-  void command(data).catch((error) =>
-    send({
-      kind: "error",
-      message: error instanceof Error ? (error.stack ?? error.message) : String(error),
-    }),
+  void command(data).catch((error: unknown) =>
+    send({ kind: "error", message: error instanceof Error ? error.message : String(error) }),
   );
 };

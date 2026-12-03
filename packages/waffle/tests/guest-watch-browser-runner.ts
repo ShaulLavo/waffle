@@ -46,6 +46,10 @@ try {
   const origin = lifecycle.serve({
     "/": "<!doctype html><title>Guest filesystem watch</title>",
     "/cases.js": await browserBundle(resolve(import.meta.dir, "guest-watch-browser-cases.ts")),
+    "/vfs-test-fs-worker.ts": await browserBundle(
+      resolve(import.meta.dir, "vfs-test-fs-worker.ts"),
+    ),
+    "/vfs-kernel.js": await browserBundle(resolve(import.meta.dir, "../browser/fs-worker.ts")),
     "/race.js": await browserBundle(resolve(import.meta.dir, "notification-race-cases.ts")),
     "/guest.js": await browserBundle(
       resolve(import.meta.dir, "fixtures/guest-watch-runtime-worker.ts"),

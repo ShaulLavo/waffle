@@ -21,13 +21,7 @@ test("the full core keeps all exports without loading the process service", asyn
   if (!build.metafile) throw new Error("missing full-core build metadata");
   const outputs = Object.values(build.metafile.outputs);
   expect(outputs).toHaveLength(1);
-  expect(outputs[0]?.exports.toSorted()).toEqual([
-    "Wasi",
-    "WasiExit",
-    "basename",
-    "dirname",
-    "normalize",
-  ]);
+  expect(outputs[0]?.exports.toSorted()).toEqual(["Wasi", "WasiExit", "dirname", "normalize"]);
   const processInputs = Object.keys(build.metafile.inputs)
     .map((path) => relative(root, resolve(path)))
     .filter((path) => path.startsWith("proc/"));

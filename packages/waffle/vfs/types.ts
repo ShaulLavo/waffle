@@ -76,7 +76,7 @@ export interface CommitReceipt {
   readonly throughMutation: bigint;
 }
 
-export interface VolatileBarrier {
+interface VolatileBarrier {
   readonly kind: "volatile";
   readonly throughMutation: bigint;
 }
@@ -442,6 +442,9 @@ export interface FilesystemDriver {
 
   /** Parent-link queries for dot-dot climbing and bounded recursive watch alias fanout. */
   getDirectoryParent(inode: InodeId): Promise<ParentLink | undefined>;
+  /** The parent a removed directory had, while it is still open, so `..` climbs there as on
+   * Linux. `getDirectoryParent` stays undefined for it: the directory is detached. */
+  getRemovedDirectoryParent?(inode: InodeId): InodeId | undefined;
   getParentLinks(
     inode: InodeId,
     limit?: number,

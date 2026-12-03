@@ -8,7 +8,7 @@ import { ProcessTable } from "../../proc/table.ts";
 import { ExecutableRegistry } from "../../proc/registry.ts";
 import { createWorkerProcessTransport } from "../../proc/worker-client.ts";
 import { captureNativeReturn, captureProcessObserver } from "../../proc/observation.ts";
-import { createFilesystemIdentity } from "../../fs/protocol.ts";
+import { createTestIdentity as createFilesystemIdentity } from "./vfs-test-identity.ts";
 import { testReservations } from "./shared-memory-platform.ts";
 
 function fixture() {

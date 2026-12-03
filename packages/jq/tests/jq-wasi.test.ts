@@ -282,7 +282,7 @@ test("optional jq catalog loads lazily and runs through the prepared runtime", a
   const runtime = createRuntime({
     workers: { fs: new URL("../../waffle/browser/fs-worker.ts", import.meta.url) },
     filesystem: {
-      mode: "memory",
+      storage: "memory",
     },
     programs: { onDemand: [jq.pick("jq")] },
   });

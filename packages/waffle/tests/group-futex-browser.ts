@@ -1,5 +1,5 @@
 import { BrowserProcessBroker } from "../browser/process-broker.ts";
-import { createFilesystemIdentity } from "../fs/protocol.ts";
+import { createTestIdentity as createFilesystemIdentity } from "./fixtures/vfs-test-identity.ts";
 import { ProcessIdentityAllocator } from "../proc/identity.ts";
 import { ProcessTable } from "../proc/table.ts";
 import { ExecutableRegistry } from "../proc/registry.ts";

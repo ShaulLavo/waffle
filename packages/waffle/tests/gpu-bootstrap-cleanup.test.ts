@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { FilesystemService, MemoryBackend, createFilesystemConnection } from "../fs/index.js";
+import { createTestVfsConnection } from "./vfs-test-fs.js";
 import { CompletionOwner } from "../browser/gpu/completions.js";
 import { RecordRing } from "../browser/gpu/ring.js";
 import type { GraphicsOpen } from "../browser/display/protocol.js";
@@ -27,8 +27,7 @@ function controls(open: GraphicsOpen) {
   };
 }
 async function cleanup(mode: CleanupMode, prior?: number, signal = 9) {
-  const filesystem = new FilesystemService(new MemoryBackend());
-  const connection = createFilesystemConnection();
+  const connection = createTestVfsConnection();
   const graphics = new MessageChannel();
   const barrier = new Int32Array(new SharedArrayBuffer(8));
   const revocation = new SharedArrayBuffer(64);
@@ -88,7 +87,6 @@ async function cleanup(mode: CleanupMode, prior?: number, signal = 9) {
     release(barrier, 0);
   };
   try {
-    filesystem.connect(connection.server);
     const request: CleanupRequest = {
       mode,
       barrier,
@@ -131,9 +129,7 @@ async function cleanup(mode: CleanupMode, prior?: number, signal = 9) {
     release(barrier, 1);
     await worker.terminate();
     completion?.finishRetirement(4);
-    filesystem.dispose();
-    connection.client.port.close();
-    connection.server.port.close();
+    connection.dispose();
     graphics.port1.close();
     graphics.port2.close();
   }

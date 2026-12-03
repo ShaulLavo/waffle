@@ -34,10 +34,10 @@ import {
 } from "../proc/worker-client.js";
 import { DescriptorTable } from "../core/descriptors.js";
 import {
-  connectFilesystemIdentity,
-  createFilesystemIdentity,
-  revokeFilesystem,
-} from "../fs/protocol.js";
+  connectTestVfsPair as connectFilesystemIdentity,
+  createTestVfsIdentity as createFilesystemIdentity,
+} from "./vfs-test-fs.js";
+import { revokeVfsIdentity as revokeFilesystem, type VfsIdentity } from "../vfs/runtime-bridge.js";
 import { createSignalState, type SignalTransport } from "../proc/signals.js";
 import {
   OutcomeCell,
@@ -1979,7 +1979,7 @@ for (const activation of ["lazy", "eager"] as const)
         revokeFilesystem(
           (
             broker.transportFor(parentPid)!.data as {
-              filesystem: import("../fs/protocol.js").FilesystemIdentity;
+              filesystem: VfsIdentity;
             }
           ).filesystem,
         );
@@ -2729,7 +2729,7 @@ for (const activation of ["lazy", "eager"] as const)
   for (const signalAt of ["reserved", "admitted"] as const)
     test(`Bun inherited job reservations survive ${activation} activation and ${signalAt} kill/reap`, async () => {
       const { ProcessABI } = await import("../proc/abi");
-      const { MemFS } = await import("../fs/memory");
+      const { TestVfs: MemFS } = await import("./vfs-test-fs.js");
       const identities = new ProcessIdentityAllocator(),
         table = new ProcessTable(identities),
         registry = new ExecutableRegistry();
@@ -2936,7 +2936,7 @@ test("startup diagnostics reject write-only stderr without calling its blocking 
 
 async function admissionFixture(
   options: {
-    quiesce?(identity: import("../fs/protocol.js").FilesystemIdentity): Promise<void>;
+    quiesce?(identity: VfsIdentity): Promise<void>;
     activate?: ConstructorParameters<typeof BrowserProcessBroker>[0]["activate"];
     allowDisposalFailure?: boolean;
     prepareSpawn?(pid: number, broker: BrowserProcessBroker): void;
@@ -3516,7 +3516,7 @@ test("admission review r1: valid metadata waits for an acquired controller and i
   await new Promise<void>((resolve) => setTimeout(resolve, 0));
   const observed = {
     entered,
-    revoked: Atomics.load(new Int32Array(separateIdentity.revocations[0]!), 0),
+    revoked: Atomics.load(new Int32Array(separateIdentity.revocations.at(-1)!), 0),
     ...admissionObservation(fixture),
   };
   console.info("repair r1 controller fence", observed);
@@ -3569,7 +3569,7 @@ for (const [path, fence] of [
       closed: 1,
       launches: 0,
     });
-    expect(Atomics.load(new Int32Array(separateIdentity.revocations[0]!), 0)).toBe(1);
+    expect(Atomics.load(new Int32Array(separateIdentity.revocations.at(-1)!), 0)).toBe(1);
   });
 
 for (const metadata of ["valid", "missing"] as const)

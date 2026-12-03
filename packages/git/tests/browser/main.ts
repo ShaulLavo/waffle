@@ -172,7 +172,7 @@ async function program(runtime: Runtime) {
 Reflect.set(globalThis, "gitSix", async () => {
   const runtime = createRuntime({
     workers: { fs: new URL("./fs-worker.js", location.href) },
-    filesystem: { mode: "memory" },
+    filesystem: { storage: "memory" },
   });
   const started = performance.now();
   await runtime.filesystem.writeFile("/caller-data", "keep Git caller data");

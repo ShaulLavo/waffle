@@ -14,7 +14,7 @@ import {
 } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { build } from "esbuild";
+import { build, type BuildOptions } from "esbuild";
 import { gzipSync } from "node:zlib";
 import { auditWaffleSource } from "./waffle-source.ts";
 import {
@@ -42,6 +42,7 @@ export const familyTargetRoot = resolve(root, ".build/python");
 const waffleSourceRoot = resolve(repositoryRoot, "packages/waffle");
 export const pythonStartupRouteId = "python-cpython-c" as const;
 export const commandHarness = resolve(repositoryRoot, "tools/program-wasi-command.ts");
+export const nodeWorkerHost = resolve(root, "test/node-worker-host.ts");
 export const familyRecipe = {
   root: repositoryRoot,
   waffle: waffleSourceRoot,
@@ -286,26 +287,36 @@ export function stagePythonArtifact(source: string, output: string, sdk?: string
   return manifest;
 }
 
+export interface PythonAuditBundle {
+  readonly api: string;
+  readonly filesystemWorker: string;
+}
+
 export function pythonAuditScript(
-  api: string,
+  bundle: PythonAuditBundle,
   runtimeIdentity: ReturnType<typeof auditWaffleSource>,
 ) {
   return `
 import assert from "node:assert/strict";
-import {dirname,resolve} from "node:path";
+import {resolve} from "node:path";
 import {readFileSync} from "node:fs";
-import {Wasi,MemFS} from ${JSON.stringify(pathToFileURL(api).href)};
+import {Wasi,SharedFilesystem,VfsRuntimeClient} from ${JSON.stringify(pathToFileURL(bundle.api).href)};
+import {installNodeWorkers,liveNodeWorkers,stopNodeWorkers} from ${JSON.stringify(pathToFileURL(nodeWorkerHost).href)};
 import {commandCwdImport} from ${JSON.stringify(pathToFileURL(commandHarness).href)};
 const output=process.argv[1];
 const module=new WebAssembly.Module(readFileSync(resolve(output,"python.wasm")));
-const fs=new MemFS();
+installNodeWorkers();
+const host=new SharedFilesystem({storage:"memory",worker:new URL(${JSON.stringify(pathToFileURL(bundle.filesystemWorker).href)})});
+let fs;
+try {
+await host.ready();
 for(const file of JSON.parse(readFileSync(resolve(output,"python-stdlib.json"))).files) {
-  fs.mkdirp(dirname(file.path));
-  fs.writeFile(file.path,readFileSync(resolve(output,file.url)));
+  await host.writeFile(file.path,readFileSync(resolve(output,file.url)));
 }
 for(const [path,text] of Object.entries(${JSON.stringify(pythonGuestFiles)})) {
-  fs.mkdirp(dirname(path)); fs.writeFile(path,text);
+  await host.writeFile(path,text);
 }
+fs=new VfsRuntimeClient(host.fork());
 function run(fixture) {
   const out=[],err=[];
   let input=Buffer.from(fixture.input??"");
@@ -333,27 +344,53 @@ function run(fixture) {
   } finally {wasi.descriptors.dispose();}
 }
 const qualification=${JSON.stringify(pythonUsageCases())}.map(run);
-assert.equal(new TextDecoder().decode(fs.readFile("/home/guest/result.txt")),"PAYLOAD INPUT\\n");
+assert.equal(new TextDecoder().decode(await host.readFile("/home/guest/result.txt")),"PAYLOAD INPUT\\n");
 console.log(JSON.stringify({imports:WebAssembly.Module.imports(module),exports:WebAssembly.Module.exports(module),nameSectionBytes:WebAssembly.Module.customSections(module,"name").map(section=>section.byteLength),preopens:{"/":"/"},waffle:${JSON.stringify(runtimeIdentity)},qualification}));
+} finally {
+  fs?.dispose();
+  await host.dispose();
+  await stopNodeWorkers();
+}
+assert.equal(liveNodeWorkers(),0);
 `;
 }
 
-async function auditWaffle(work: string, output: string) {
-  const runtimeIdentity = auditWaffleSource(repositoryRoot);
-  const api = resolve(work, "waffle-api.mjs");
-  await build({
+/** Bundles the Waffle source the audit runs: `Wasi` over the real VFS kernel worker. */
+export async function bundlePythonAudit(work: string): Promise<PythonAuditBundle> {
+  const bundle = {
+    api: resolve(work, "waffle-api.mjs"),
+    filesystemWorker: resolve(work, "waffle-fs-worker.mjs"),
+  };
+  const options: BuildOptions = {
     absWorkingDir: root,
-    stdin: {
-      contents: `export { Wasi } from ${JSON.stringify(resolve(waffleSourceRoot, "core/wasi.ts"))}; export { MemFS } from ${JSON.stringify(resolve(waffleSourceRoot, "fs/memory.ts"))};`,
-      resolveDir: root,
-    },
     bundle: true,
     format: "esm",
     platform: "neutral",
     conditions: ["browser"],
-    outfile: api,
+  };
+  await build({
+    ...options,
+    stdin: {
+      contents: [
+        `export { Wasi } from ${JSON.stringify(resolve(waffleSourceRoot, "core/wasi.ts"))};`,
+        `export { SharedFilesystem } from ${JSON.stringify(resolve(waffleSourceRoot, "browser/shared-fs.ts"))};`,
+        `export { VfsRuntimeClient } from ${JSON.stringify(resolve(waffleSourceRoot, "vfs/runtime-bridge.ts"))};`,
+      ].join("\n"),
+      resolveDir: root,
+    },
+    outfile: bundle.api,
   });
-  const script = pythonAuditScript(api, runtimeIdentity);
+  await build({
+    ...options,
+    entryPoints: [resolve(waffleSourceRoot, "browser/fs-worker.ts")],
+    outfile: bundle.filesystemWorker,
+  });
+  return bundle;
+}
+
+async function auditWaffle(work: string, output: string) {
+  const runtimeIdentity = auditWaffleSource(repositoryRoot);
+  const script = pythonAuditScript(await bundlePythonAudit(work), runtimeIdentity);
   return object(
     JSON.parse(
       execFileSync(

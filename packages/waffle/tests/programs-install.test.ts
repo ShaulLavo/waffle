@@ -57,7 +57,7 @@ beforeEach(() => {
   launches = [];
   runtime = createRuntime({
     workers: { fs: new URL("../browser/fs-worker.ts", import.meta.url) },
-    filesystem: { mode: "memory" },
+    filesystem: { storage: "memory" },
   });
 });
 afterEach(async () => {
@@ -195,9 +195,10 @@ test("dispose removes what it created, keeps reused markers, and is idempotent",
 });
 
 test("runtime disposal during install rejects without leaving work behind", async () => {
-  const pending = installPrograms(runtime, [textutils, extras], options);
+  // Observe the install before disposal: it can reject while disposal is still joining.
+  const pending = failure(installPrograms(runtime, [textutils, extras], options));
   await runtime.dispose();
-  expect(await failure(pending)).toThrow();
+  expect(await pending).toThrow();
   expect(await failure(installPrograms(runtime, [textutils], options))).toThrow(/disposed/);
 });
 

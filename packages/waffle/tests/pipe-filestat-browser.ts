@@ -5,8 +5,10 @@ import {
   assertPipeStdio,
 } from "./fixtures/fd-kind-cases.js";
 import { Wasi } from "../core/wasi.js";
-import { createFilesystemConnection } from "../fs/protocol.js";
-import { MemFS } from "../fs/memory.js";
+import {
+  createTestVfsPair as createFilesystemConnection,
+  TestVfs as MemFS,
+} from "./vfs-test-fs.js";
 import { ProcessABI } from "../proc/abi.js";
 import {
   createWorkerProcessTransport,

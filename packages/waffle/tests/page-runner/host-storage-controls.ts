@@ -7,6 +7,8 @@ import {
 } from "@waffle-os/runtime/testing/page-runner";
 import { PlaywrightDriver } from "@waffle-os/runtime/testing/page-runner/playwright";
 import { record } from "../../testing/page-runner/protocol.js";
+/** The kernel Worker stores workspace `<name>` in database `waffle-diskfs-<name>`. */
+const ownedPrefix = "waffle-diskfs-host-storage";
 
 export const hostStorageControlModes = [
   "pass",
@@ -47,7 +49,7 @@ async function waitingAllocation(host: HostCase, mode: string): Promise<string> 
   await host.script(`const receiver=window.__hostCase, allocate=receiver.allocateDatabase.bind(receiver), task=receiver.task.bind(receiver);
 receiver.allocateDatabase=(operation,name)=>{allocate(operation,name); window.__storageControl.operation=operation;};
 receiver.task=(operation,source)=>{task(operation,source); window.__storageControl.operation=operation;};`);
-  const allocation = host.allocateDatabase("host-storage");
+  const allocation = host.allocateDatabase(ownedPrefix);
   let settled = false;
   void allocation.then(
     () => {
@@ -111,14 +113,14 @@ async function ordinarySlot(host: HostCase): Promise<void> {
 async function drive(host: HostCase, mode: string): Promise<unknown> {
   const name = ["delayed", "slot"].includes(mode)
     ? await waitingAllocation(host, mode)
-    : await host.allocateDatabase("host-storage");
+    : await host.allocateDatabase(ownedPrefix);
   await host.script(
     "window.__storageControl.returned = true; window.__storageControl.returnedAt=performance.timeOrigin+performance.now();",
   );
   if (mode === "slot") await ordinarySlot(host);
   if (mode === "live") await host.task("await new Promise(() => {});");
   await host.task(`await window.__storageControl.exercise(${JSON.stringify(name)});`);
-  const reused = await host.allocateDatabase("host-storage");
+  const reused = await host.allocateDatabase(ownedPrefix);
   check(reused === name, "Allocation changed exact name");
   await host.task(`await window.__storageControl.exercise(${JSON.stringify(reused)});`);
   const actual = await host.script(
@@ -126,7 +128,7 @@ async function drive(host: HostCase, mode: string): Promise<unknown> {
   );
   check(
     record(actual) && actual.constructors === 2 && actual.workers === 2,
-    "FAST constructors missing",
+    "IndexedDB runtime constructors missing",
   );
   check(
     record(actual) &&
@@ -214,7 +216,7 @@ export async function hostStorageControl(
     policy: {
       listIds: () => ["storage"],
       requireResult: true,
-      allocation: ownedDatabase(mode === "policy" ? "not-host-storage" : "host-storage"),
+      allocation: ownedDatabase(mode === "policy" ? "not-host-storage" : ownedPrefix),
       check() {},
     },
     assets: async () => ({ "/page.js": page, "/storage-worker.js": worker }),

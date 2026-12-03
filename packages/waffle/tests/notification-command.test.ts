@@ -102,6 +102,8 @@ test("stock and hosted commands use the shared complete function and original se
     "/stalled.js": "fixtures/notification-stalled-worker.ts",
     "/reject.js": "fixtures/notification-reject-worker.ts",
     "/helper.js": "../browser/notification-worker.ts",
+    "/vfs-test-fs-worker.ts": "vfs-test-fs-worker.ts",
+    "/vfs-kernel.js": "../browser/fs-worker.ts",
   });
 });
 

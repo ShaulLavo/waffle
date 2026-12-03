@@ -5,18 +5,18 @@ import { BrowserProcessBroker } from "../browser/process-broker.js";
 import { NotificationWaitScope } from "../browser/notification-wait.js";
 import { NetHost } from "../browser/net/host.js";
 import { createRing } from "../browser/net/ring.js";
-import { FilesystemClient } from "../fs/client.js";
 import { createNotificationBridge } from "../browser/notification-relay.js";
-import { FilesystemService } from "../fs/service.js";
-import { MemoryBackend } from "../fs/backend.js";
 import {
-  connectFilesystemIdentity,
-  createFilesystemIdentity,
-  createFilesystemConnection,
-  revokeFilesystem,
-  reapFilesystem,
-  waitForFilesystemQuiescence,
-} from "../fs/protocol.js";
+  VfsRuntimeClient,
+  reapVfsIdentity,
+  revokeVfsIdentity,
+  waitForVfsQuiescence,
+} from "../vfs/runtime-bridge.js";
+import {
+  createTestVfsConnection,
+  createTestVfsIdentity,
+  createTestVfsPair,
+} from "./vfs-test-fs.js";
 import { ProcessIdentityAllocator } from "../proc/identity.js";
 import { ProcessTable } from "../proc/table.js";
 import { ExecutableRegistry } from "../proc/registry.js";
@@ -63,8 +63,8 @@ export async function bootstrapNotificationCase(
   helperUrl: string,
   mode: "arm" | "reject" | "relay",
 ) {
-  const service = new FilesystemService(new MemoryBackend());
-  const pair = createFilesystemConnection();
+  const host = createTestVfsConnection();
+  const pair = { client: host.client };
   const bridge = createNotificationBridge(helperUrl);
   const outcome = outcomeWord();
   const observation = admitProcessObservation(1, outcome);
@@ -72,7 +72,6 @@ export async function bootstrapNotificationCase(
   const worker = new Worker(workerUrl, { type: "module" });
   const notices = new Notices();
   const marker = new Int32Array(new SharedArrayBuffer(16));
-  service.connect(pair.server);
   worker.onmessage = ({ data }) => notices.accept(data);
   try {
     worker.postMessage(
@@ -105,7 +104,7 @@ export async function bootstrapNotificationCase(
     const pending = native.terminate();
     if (pending) await pending;
     returned();
-    await service.shutdown();
+    host.dispose();
   }
 }
 
@@ -188,8 +187,10 @@ export async function brokerNotificationCase(
   revoke: boolean,
   relayFailure = false,
 ) {
+  const warmup = createTestVfsConnection();
+  warmup.dispose();
   const termination = controlTermination(helperUrl, relayFailure);
-  const service = new FilesystemService(new MemoryBackend());
+  const connections: ReturnType<typeof createTestVfsConnection>[] = [];
   const identities = new ProcessIdentityAllocator();
   const registry = new ExecutableRegistry();
   registry.register("notification", {
@@ -201,20 +202,20 @@ export async function brokerNotificationCase(
   const notices = new Notices();
   const diagnostics: unknown[] = [];
   let hostCleanups = 0;
-  const broker = new BrowserProcessBroker({
+  const broker: BrowserProcessBroker = new BrowserProcessBroker({
     reservations: testReservations(),
     identities,
     table: new ProcessTable(identities),
     registry,
     filesystem: {
       connect(identity) {
-        const pair = connectFilesystemIdentity(identity);
-        service.connect(pair.server);
-        return pair.client;
+        const connection = createTestVfsConnection(identity);
+        connections.push(connection);
+        return connection.client;
       },
-      revoke: revokeFilesystem,
-      reap: reapFilesystem,
-      quiesce: waitForFilesystemQuiescence,
+      revoke: revokeVfsIdentity,
+      reap: reapVfsIdentity,
+      quiesce: waitForVfsQuiescence,
     },
     launch(context) {
       return broker.launchWorker<NotificationRuntimeRequest>(context, {
@@ -234,7 +235,7 @@ export async function brokerNotificationCase(
     job: identities.job(),
     identity: identities.buffer,
   });
-  transport.data = { filesystem: createFilesystemIdentity() };
+  transport.data = { filesystem: createTestVfsIdentity() };
   const descriptors = new DescriptorTable();
   const messages: WorkerProcessMessage[] = [];
   const client = new WorkerProcessClient({
@@ -250,7 +251,7 @@ export async function brokerNotificationCase(
       discard() {},
     },
     postMessage: (message) => messages.push(message),
-    prepareSpawn: () => ({ data: { filesystem: createFilesystemIdentity() } }),
+    prepareSpawn: () => ({ data: { filesystem: createTestVfsIdentity() } }),
   });
   try {
     await broker.adoptRuntimeRoot(transport, { memory: [] });
@@ -336,7 +337,7 @@ export async function brokerNotificationCase(
       termination.release();
       await broker.dispose().catch(() => {});
       descriptors.dispose();
-      await service.shutdown();
+      for (const connection of connections) connection.dispose();
     } finally {
       termination.restore();
     }
@@ -362,10 +363,8 @@ export async function scopeDisposalFailureCase(
   Scope = NotificationWaitScope,
   failRelease = true,
 ) {
-  const service = new FilesystemService(new MemoryBackend());
-  const pair = createFilesystemConnection();
-  service.connect(pair.server);
-  const fs = new FilesystemClient(pair.client);
+  const pair = createTestVfsPair();
+  const fs = new VfsRuntimeClient(pair.client);
   const bridge = createNotificationBridge(helperUrl);
   const network = new ThrowingReleaseNetwork(createRing(), () => {});
   network.failRelease = failRelease;
@@ -413,14 +412,12 @@ export async function scopeDisposalFailureCase(
     await bridge.dispose();
     network.dispose();
     fs.dispose();
-    await service.shutdown();
+    pair.server.port.close();
   }
 }
 
 export async function scopeSendFailureCase(workerUrl: string, helperUrl: string) {
-  const service = new FilesystemService(new MemoryBackend());
-  const pair = createFilesystemConnection();
-  service.connect(pair.server);
+  const pair = createTestVfsPair();
   const bridge = createNotificationBridge(helperUrl);
   const worker = new Worker(workerUrl, { type: "module" });
   const notices = new Notices();
@@ -455,6 +452,6 @@ export async function scopeSendFailureCase(workerUrl: string, helperUrl: string)
   } finally {
     await bridge.dispose();
     await worker.terminate();
-    await service.shutdown();
+    pair.server.port.close();
   }
 }

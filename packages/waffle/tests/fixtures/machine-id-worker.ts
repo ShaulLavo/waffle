@@ -5,8 +5,7 @@ import {
   RIGHT_FD_SEEK,
   RIGHT_FD_TELL,
 } from "../../core/rights.js";
-import { FilesystemClient } from "../../fs/client.js";
-import type { FilesystemConnection } from "../../fs/protocol.js";
+import { VfsRuntimeClient, type VfsConnection } from "../../vfs/runtime-bridge.js";
 import { guestModule } from "./publication-wasm.js";
 
 const wasiMod = guestModule("wasi_snapshot_preview1", [
@@ -17,8 +16,8 @@ const wasiMod = guestModule("wasi_snapshot_preview1", [
   { name: "fd_read", parameters: ["i32", "i32", "i32", "i32"] },
 ]);
 
-self.onmessage = ({ data }: MessageEvent<{ connection: FilesystemConnection }>) => {
-  const client = new FilesystemClient(data.connection);
+self.onmessage = ({ data }: MessageEvent<{ connection: VfsConnection }>) => {
+  const client = new VfsRuntimeClient(data.connection);
   try {
     const memory = new WebAssembly.Memory({ initial: 4 });
     const wasi = new Wasi({
@@ -34,7 +33,10 @@ self.onmessage = ({ data }: MessageEvent<{ connection: FilesystemConnection }>) 
     const imports = wasi.imports(wasiMod);
     const instance = new WebAssembly.Instance(wasiMod, imports);
     wasi.start(instance);
-    const exports = imports.wasi_snapshot_preview1 as Record<string, (...args: any[]) => number>;
+    const exports = imports.wasi_snapshot_preview1 as Record<
+      string,
+      (...args: (number | bigint)[]) => number
+    >;
     const bytes = new Uint8Array(memory.buffer);
     const view = new DataView(memory.buffer);
     const encoded = new TextEncoder().encode("etc/machine-id");

@@ -1,5 +1,7 @@
 # Internal local publication contract
 
+This note describes the legacy `packages/waffle/fs/` filesystem, which the VFS kernel cutover deleted. The code survives only in git history, and nothing here describes `packages/waffle/vfs/`.
+
 This opt-in capability is internal and not accepted for consumer use. It changes
 no public API, default storage behavior, descriptor or persisted format.
 
@@ -299,4 +301,5 @@ A failed joined filesystem disposal must retain the runtime's stable page guard;
 that terminal runtime ownership is separate from this reader implementation.
 Private resident authority owners keep their existing disposal rejection and
 checkpoint behavior. FAST memory ACK, explicit flush, and untracked durability
-are unchanged. See [WorkspaceVfs](../docs/workspace-vfs.md) for API and budget details.
+are unchanged. The WorkspaceVfs API and budget page (`docs/workspace-vfs.md`) was deleted
+with the legacy filesystem in the VFS kernel cutover; git history keeps it.

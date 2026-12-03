@@ -11,7 +11,7 @@ import { interruptLoopFixture } from "./fixtures/interrupt-browser-loops.js";
 import { cancellation } from "./interrupt-browser.js";
 import { cleanInterruptWorkers, until } from "./interrupt-browser-control.js";
 import { Wasi } from "../core/wasi.js";
-import { MemFS } from "../fs/memory.js";
+import { TestVfs as MemFS } from "./vfs-test-fs.js";
 
 function check(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(message);

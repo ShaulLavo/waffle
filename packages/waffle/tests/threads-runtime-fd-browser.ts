@@ -1,8 +1,13 @@
-import type { DescriptorTable } from "../core/descriptors.js";
+import type { Descriptor, DescriptorTable } from "../core/descriptors.js";
+import { shareFileResource } from "../core/open-file.js";
+import { encodePathBytes } from "../core/path-bytes.js";
 import { RIGHTS_ALL } from "../core/rights.js";
-import { FilesystemClient } from "../fs/client.js";
-import type { FilesystemIdentity } from "../fs/protocol.js";
-import { createFilesystemDescriptorCodec } from "../proc/filesystem-codec.js";
+import {
+  createFilesystemDescriptorCodec,
+  type FilesystemDescriptorToken,
+} from "../proc/filesystem-codec.js";
+import type { WorkerDescriptorCodec } from "../proc/worker-client.js";
+import { VfsRuntimeClient, type VfsIdentity } from "../vfs/runtime-bridge.js";
 import type { PipeEndpoint } from "../proc/pipes.js";
 import type { ThreadServiceEvent } from "../thread/runtime-protocol.js";
 import type { createThreadRuntime } from "./threads-runtime-host.js";
@@ -29,9 +34,12 @@ export class RuntimeDescriptorCase {
   readonly host: NonNullable<Parameters<typeof createThreadRuntime>[2]>;
   private readonly events: (FdServiceEvent | FsEvent | ThreadServiceEvent)[] = [];
   private filesystemWorker: Worker | undefined;
-  private files: FilesystemClient | undefined;
-  private originalHandle: number | undefined;
-  private connect: ((identity: FilesystemIdentity) => FilesystemClient) | undefined;
+  private files: VfsRuntimeClient | undefined;
+  // The page main thread may not Atomics.wait, so setup exports each descriptor asynchronously
+  // ahead of the spawn and the codec hands out these tokens instead of a synchronous EXPORT_FD.
+  private readonly exported = new Map<number, bigint>();
+  private readonly closing: Promise<void>[] = [];
+  private connect: ((identity: VfsIdentity) => VfsRuntimeClient) | undefined;
   private released = false;
   private serviceInitializations = 0;
 
@@ -44,7 +52,7 @@ export class RuntimeDescriptorCase {
         ? new URL("./threads-runtime-fd-filesystem.ts", import.meta.url)
         : "/thread-fd-filesystem.js",
       connect: (filesystem) => {
-        this.connect = (identity) => new FilesystemClient(filesystem.connect(identity));
+        this.connect = (identity) => new VfsRuntimeClient(filesystem.connect(identity));
       },
     };
   }
@@ -71,33 +79,58 @@ export class RuntimeDescriptorCase {
   async setup(
     runtime: ReturnType<typeof createThreadRuntime>,
     descriptors: DescriptorTable,
-    identity: FilesystemIdentity,
+    identity: VfsIdentity,
   ): Promise<void> {
     await runtime.filesystem.writeFile("/original", "ABCDEFGHIJ");
     await runtime.filesystem.writeFile("/replacement", "1234567890");
     check(this.connect, "descriptor filesystem connection");
-    const files = (this.files = this.connect(identity));
-    const preopen = await files.asyncCall("preopen", ["/"]);
+    const { client } = (this.files = this.connect(identity));
     for (const [fd, name] of [
       [4, "original"],
       [5, "replacement"],
     ] as const) {
-      const { node: handle } = await files.asyncCall("resolve", [preopen, name]);
-      if (fd === 4) this.originalHandle = handle;
-      files.retain(handle);
+      const handle = await client.open(encodePathBytes(`/${name}`), { access: "readwrite" });
+      this.exported.set(handle, await client.exportFd(handle));
       descriptors.openAt(
         fd,
         { kind: "file", handle, offset: 0, append: false },
         RIGHTS_ALL,
         RIGHTS_ALL,
-        () => files.release(handle),
+        () => this.closing.push(client.closeFd(handle).catch(() => {})),
       );
     }
   }
 
-  codec(target: FilesystemIdentity) {
-    check(this.files, "descriptor filesystem client");
-    return createFilesystemDescriptorCodec(this.files, target);
+  codec(target: VfsIdentity): WorkerDescriptorCodec {
+    const files = this.files;
+    check(files, "descriptor filesystem client");
+    const discardTransfer = (transferId: bigint) =>
+      void files.client.discardFd(transferId).catch(() => {});
+    const base = createFilesystemDescriptorCodec(files.connection, target, discardTransfer);
+    return {
+      export: (descriptor) => this.exportPrepared(descriptor, files, target),
+      import: base.import,
+      discard: base.discard,
+    };
+  }
+
+  private exportPrepared(
+    descriptor: Descriptor,
+    files: VfsRuntimeClient,
+    target: VfsIdentity,
+  ): FilesystemDescriptorToken {
+    const resource = descriptor.resource;
+    check(resource.kind === "file", "descriptor file resource");
+    const transferId = this.exported.get(resource.handle);
+    check(transferId !== undefined, `prepared export for descriptor handle ${resource.handle}`);
+    this.exported.delete(resource.handle);
+    return {
+      kind: "filesystem",
+      resource: "file",
+      transferId,
+      targetOwner: target.owner,
+      offset: shareFileResource(resource, files.connection),
+    };
   }
 
   async arm(): Promise<void> {
@@ -113,7 +146,13 @@ export class RuntimeDescriptorCase {
   }
 
   dispose(): void {
-    this.files?.dispose();
+    const files = this.files;
+    if (!files) return;
+    for (const transferId of this.exported.values()) {
+      this.closing.push(files.client.discardFd(transferId).catch(() => {}));
+    }
+    this.exported.clear();
+    void Promise.all(this.closing).then(() => files.dispose());
   }
 
   async run(input: {
@@ -160,10 +199,8 @@ export class RuntimeDescriptorCase {
     await until(() => this.events.some((event) => event.kind === "fd-held"), "file operation held");
     const heldEvent = this.events.find((event) => event.kind === "fd-held");
     same(heldEvent?.operation, this.selected);
-    same(
-      heldEvent?.args,
-      this.selected === "read" ? [this.originalHandle, 2, 0] : [this.originalHandle, 0],
-    );
+    // Kernel dispatch args: [length, offset] for the positioned read, [offset] for the write.
+    same(heldEvent?.args, this.selected === "read" ? [2, 0] : [0]);
     same(
       [
         text(288, 2),

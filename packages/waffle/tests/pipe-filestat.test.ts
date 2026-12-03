@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { Wasi } from "../core/wasi.js";
-import { MemFS } from "../fs/memory.js";
+import { TestVfs as MemFS } from "./vfs-test-fs.js";
 import { ProcessABI } from "../proc/abi.js";
 import { PipeController } from "../proc/pipes.js";
 import { ExecutableRegistry } from "../proc/registry.js";

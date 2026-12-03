@@ -65,23 +65,60 @@ async function relay(
   await down.close();
 }
 
-/** A fresh page client whose WebTransport is a stand-in running `relay` for each stream. */
-function client(ending: Ending) {
+type Bidirectional = { readable: ReadableStream<Uint8Array>; writable: WritableStream<Uint8Array> };
+
+/** A fresh page client whose WebTransport hands out the streams `stream` makes. */
+function pageWith(stream: () => Bidirectional) {
   class StandIn {
     readonly ready = Promise.resolve();
     readonly closed = new Promise(() => {});
     close() {}
     async createBidirectionalStream() {
-      const up = new TransformStream<Uint8Array, Uint8Array>();
-      const down = new TransformStream<Uint8Array, Uint8Array>();
-      void relay(up.readable.getReader(), down.writable.getWriter(), ending);
-      return { readable: down.readable, writable: up.writable };
+      return stream();
     }
   }
   const page: { fillPayload: typeof fillPayload; relay?: any } = { fillPayload };
   new Function("window", "WebTransport", pageClient)(page, StandIn);
   return page.relay;
 }
+
+/** A page client whose WebTransport is a stand-in running `relay` for each stream. */
+function client(ending: Ending) {
+  return pageWith(() => {
+    const up = new TransformStream<Uint8Array, Uint8Array>();
+    const down = new TransformStream<Uint8Array, Uint8Array>();
+    void relay(up.readable.getReader(), down.writable.getWriter(), ending);
+    return { readable: down.readable, writable: up.writable };
+  });
+}
+
+/**
+ * A stream the server reset on arrival, as Chromium shows it when the reset beat the header
+ * write: the write rejects with a generic abort and no code, and the readable side carries the
+ * RESET_STREAM code when `code` is given.
+ */
+function resetOnArrival(code?: number): Bidirectional {
+  const reset = Object.assign(
+    new Error("reset"),
+    code === undefined ? {} : { streamErrorCode: code },
+  );
+  return {
+    readable: new ReadableStream({ start: (controller) => controller.error(reset) }),
+    writable: new WritableStream({
+      write() {
+        throw new Error("NetworkError: The stream was aborted by the remote server");
+      },
+    }),
+  };
+}
+
+const OPEN = {
+  endpoint: "https://relay.invalid/",
+  token: "t",
+  host: "relay.conformance.test",
+  port: 9000,
+  discovered: { webtransport: { url: "https://relay.invalid/wt", certificateHashes: [] } },
+};
 
 async function end(ending: Ending): Promise<string> {
   const relay = client(ending);
@@ -112,4 +149,38 @@ test("EOF before the relay returned credit is not graceful", async () => {
 
 test("EOF partway through a frame is not graceful, even after FIN and full credit", async () => {
   expect(await end("truncated")).toBe("eof:mid-frame");
+});
+
+test("a limit open reads the reset code when its header write fails, not the write", async () => {
+  expect(
+    await pageWith(() => resetOnArrival(3)).open({ ...OPEN, resetOnWriteFailure: true }),
+  ).toEqual({
+    ok: false,
+    code: "reset",
+    error: "3",
+  });
+});
+
+test("a failed header write without a reset code stays a write failure", async () => {
+  expect(
+    await pageWith(() => resetOnArrival()).open({ ...OPEN, resetOnWriteFailure: true }),
+  ).toEqual({
+    ok: false,
+    code: "write",
+    error: "Error: NetworkError: The stream was aborted by the remote server",
+  });
+});
+
+test("an early-input open whose writes fail stays a write failure, not the row's reset", async () => {
+  // g2.wt.early-input expects reset 2 after its delayed input. A reset on arrival that fails the
+  // header write must not read as that outcome, since the delayed write never ran.
+  const result = await pageWith(() => resetOnArrival(2)).open({
+    ...OPEN,
+    after: { ms: 10, bytes: [0, 0, 0, 0, 1, 7] },
+  });
+  expect(result).toEqual({
+    ok: false,
+    code: "write",
+    error: "Error: NetworkError: The stream was aborted by the remote server",
+  });
 });

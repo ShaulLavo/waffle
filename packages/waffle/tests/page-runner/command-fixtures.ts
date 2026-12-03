@@ -4,14 +4,6 @@ export function objectResult(...args: string[]) {
   return { early: 110, late: 90, args, relay: { iterations: 200_000 } };
 }
 /** @browserEntry Called only by the production command page through its module URL. */
-export function arrayResult() {
-  return [
-    "success/error owner replies survive sender handoff",
-    "unreceived admitted scope retires root and transport on runtime shutdown",
-    "late forwarded reply cannot revive scope or page guard",
-  ];
-}
-/** @browserEntry Called only by the production command page through its module URL. */
 export function throwingBody(): never {
   throw new Error("ACTUAL_COMMAND_BODY_FAILURE");
 }

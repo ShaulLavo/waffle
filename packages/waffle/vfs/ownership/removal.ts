@@ -17,7 +17,7 @@ export interface TombstoneRemovalBackend {
   openExclusiveExisting(volumeId: VolumeId): Promise<TombstoneVolumeSession>;
 }
 
-export interface TombstoneVolumeSession {
+interface TombstoneVolumeSession {
   readonly volumeId: VolumeId;
   /** Durable lifecycle states of BOTH meta slots `[slot0, slot1]`. */
   readLifecycleSlots(): Promise<RemovalSlotStates>;

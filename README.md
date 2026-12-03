@@ -20,13 +20,13 @@
 
 Waffle is a browser kernel written directly for WebAssembly programs. A page creates one runtime with `createRuntime()`. Every guest process borrows its shared filesystem, process table, pipes, sockets, terminal control, and loopback network instead of bringing its own isolated sandbox.
 
-Most "OS in the browser" runtimes take one of two paths. Whole-machine emulators (v86, QEMU) emulate a full PC and pay for every instruction. Linux-in-Wasm kernels (such as unkernel) compile Linux itself to WebAssembly and emulate an ARM64 CPU on top, which gives real Linux syscalls at the cost of a ~10 MB browser boot (kernel plus Alpine image) and an emulated user space. Waffle takes the native WebAssembly path: an 18.7 KB gzipped WASI core with lazy VFS and process services and zero CPU emulation, running compiled WebAssembly programs at native browser engine speed.
+Most "OS in the browser" runtimes take one of two paths. Whole-machine emulators (v86, QEMU) emulate a full PC and pay for every instruction. Linux-in-Wasm kernels (such as unkernel) compile Linux itself to WebAssembly and emulate an ARM64 CPU on top, which gives real Linux syscalls at the cost of a ~10 MB browser boot (kernel plus Alpine image) and an emulated user space. Waffle takes the native WebAssembly path: an 18.6 KB gzipped WASI core with lazy VFS and process services and zero CPU emulation, running compiled WebAssembly programs at native browser engine speed.
 
 Shells ([Bash Web](https://github.com/ShaulLavo/bash-web)), languages (CPython 3.15, [Bun in the browser](https://bun.shaulavo.dev/)), developer tools (Git, ripgrep, jq, bsdtar, coreutils), and WASI ports of C/Rust applications run as ordinary processes on the same Waffle kernel, hosted inside applications such as [Sprockt](https://sprockt.dev/).
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/waffle-overview.dark.svg">
-  <img alt="The page owns a filesystem worker, a process supervisor, and a loopback network. Guest workers borrow the filesystem and process services, talk through shared-memory pipes and Unix sockets, and reach the network through shared rings. The filesystem checkpoints to IndexedDB, OPFS, or memory." src="docs/assets/waffle-overview.light.svg">
+  <img alt="The page owns a filesystem worker, a process supervisor, and a loopback network. Guest workers borrow the filesystem and process services, talk through shared-memory pipes and Unix sockets, and reach the network through shared rings. The filesystem keeps its tree in memory, IndexedDB, or OPFS." src="docs/assets/waffle-overview.light.svg">
 </picture>
 
 ## Why native WebAssembly
@@ -36,7 +36,7 @@ Shells ([Bash Web](https://github.com/ShaulLavo/bash-web)), languages (CPython 3
 | Whole-machine emulators (v86, QEMU) | Linux, emulated | Unmodified x86/ARM, emulated | 10+ MB | Emulated kernel and user CPU | Slow syscalls and compute |
 | Linux-in-Wasm + CPU emulator (unkernel) | Linux, native Wasm | Unmodified ARM64, emulated + JIT | ~10 MB (kernel + Alpine) | Fast syscalls, emulated user code | CPU-heavy userland lags native |
 | Per-tool WASI shims | None | Rebuilt for Wasm | Per-tool shim only | Native Wasm | No shared PIDs, pipes, signals, or VFS |
-| **Waffle** | **Native browser OS kernel** | **Native Wasm / WASI** | **18.7 KB core (+151 KB VFS, +103 KB lazy proc)** | **Native Wasm speed, zero CPU emulation** | **Programs target WASI; `fork()` is upcoming** |
+| **Waffle** | **Native browser OS kernel** | **Native Wasm / WASI** | **18.6 KB core (+104 KB VFS worker, +71 KB lazy proc)** | **Native Wasm speed, zero CPU emulation** | **Programs target WASI; `fork()` is upcoming** |
 
 Waffle skips hardware emulation completely. Guest code executes directly on V8, SpiderMonkey, or JavaScriptCore. Blocking POSIX and WASI calls stay synchronous inside guest workers via `Atomics.wait` on shared memory, so unmodified WASI Preview 1 binaries using supported imports run without Asyncify or JSPI today.
 
@@ -44,22 +44,22 @@ Waffle skips hardware emulation completely. Guest code executes directly on V8, 
 
 Every service loads on first use. A page that only opens the filesystem never downloads or parses the process supervisor, the Rust network module, or the GPU bridge.
 
-Measured on 2026-11-29 (Bun 1.4.4, Linux x64, `bun run size` and `bun run size:gpu`):
+Measured on 2026-12-02 (Bun 1.4.4, Linux x64, `bun run size` and `bun run size:gpu`):
 
 | Component | Measured gzip size | Notes |
 | --- | ---: | --- |
-| WASI core (`core/index.ts`) | 18,720 B | Budget-gated at 19,500 B in CI (`bun run size`) |
+| WASI core (`core/index.ts`) | 18,631 B | Budget-gated at 19,500 B in CI (`bun run size`) |
 | Preview service worker (`preview/sw.ts`) | 1,391 B | Standalone service worker entry, zero runtime-owner imports |
-| `@waffle-os/runtime/workspaces` | 99,291 B | Standalone idle-workspace admin bundle, zero `runtime.ts` imports |
-| Process supervisor (`proc/index.ts`) | 103,352 B | Loaded only on the first spawn |
-| Shared VFS (`fs/index.ts`) | 151,469 B | Dedicated worker managing 16 MiB lazy SAB segments |
+| `@waffle-os/runtime/workspaces` | 79,208 B | Standalone workspace admin bundle, zero `runtime.ts` imports, budget 81,920 B |
+| Process supervisor (`proc/index.ts`) | 70,662 B | Loaded only on the first spawn |
+| VFS kernel worker (`browser/fs-worker.ts`) | 103,679 B | One worker owning every volume; not budget-gated |
+| VFS guest adapter (`vfs/wasi/adapter.ts`) | 10,294 B | Guest side of the 68 KiB lanes, budget 12,288 B |
+| OPFS I/O worker (`vfs/diskfs/opfs-io-worker.ts`) | 3,679 B | Loaded only for OPFS roots, budget 10,240 B |
 | Rust TCP/IP stack (`network.wasm`) | <= 28,000 B | Budget-gated `wasm32-unknown-unknown` module, loaded at `runtime.network()` |
-| Display bridge (`display` / `guest`) | 4,774 B / 5,883 B | Loaded only on `runtime.display()` |
+| Display bridge (`display` / `guest`) | 4,652 B / 5,881 B | Loaded only on `runtime.display()` |
 
-Core kernel operations measured on 2026-11-29 (Bun 1.4.4, Linux x64, in-process `MemFS`, `PipeController`, and `Wasi`):
+Core kernel operations measured on 2026-11-29 (Bun 1.4.4, Linux x64, in-process `PipeController` and `Wasi`):
 
-- **Filesystem initialization:** 13.6 us (`MemFS` cold init).
-- **VFS operations:** 4.91 us per `writeFile` (20 B), 1.49 us per `readFile`, 2.55 us per path lookup.
 - **Shared-memory pipe roundtrip (64 B):** 1.63 us (1,627 ns) write plus read across a 64 KiB ring buffer.
 - **Minimal WASI `_start` lifecycle:** 199 us per fresh `Wasi` + `WebAssembly.Instance` + exit.
 
@@ -110,17 +110,17 @@ Every program in `base` installs as a lightweight marker and fetches or compiles
 
 ## Kernel subsystems
 
-### Shared VFS and multi-tab storage
+### Kernel-owned VFS and persistent workspaces
 
-A dedicated filesystem worker owns one tree in shared memory, growing in 4 KiB pages inside lazy 16 MiB `SharedArrayBuffer` segments (1.5 GiB resident pool by default). Guests read and write allocated segments directly without messaging the worker.
+One VFS kernel worker owns every mounted volume: a tmpfs or diskfs root, tmpfs at `/run`, procfs at `/proc` and devfs at `/dev`. Each guest process or thread reaches it through its own fixed 68 KiB shared-memory lane (4 KiB control, 64 KiB payload) and blocks in `Atomics.wait` until the reply lands. Nothing about a lane grows, which keeps Safari's up-front reservations small.
 
-- **Storage modes:** `"memory"` (default, volatile) and `"fast"` (IndexedDB checkpoint engine; internal OPFS checkpoint backend in conformance tests). `"safe"` is reserved and throws `UNSUPPORTED_VFS`.
-- **Multi-tab coordination:** `whenBusy` supports `"takeover"` (epoch-fenced lock steal), `"wait"` (FIFO queue), and `"attach"` (one elected Host tab serving same-origin Peer tabs over `BroadcastChannel` with automatic failover).
-- **Durability and safety:** `flush()` commits pending memory writes; `writeFileDurable()` returns a generation-bound `DurableWriteReceipt` after storage commits; rooted atomic edits check paths, versions, and rename targets inside the filesystem owner.
+- **Storage:** `filesystem.storage` picks `"memory"` (default), `"indexeddb"`, `"opfs"` or `"auto"`. Persistent roots use the `waffle-diskfs-v1` format; older Waffle workspaces fail with `UNSUPPORTED_FORMAT` and are never migrated.
+- **One owner per workspace:** A runtime holds an exclusive lease on its workspace. `onBusy: "error"` fails a second owner with `WORKSPACE_BUSY`; on IndexedDB, `"wait"` queues it instead. Tabs never share a live workspace.
+- **Durability:** `flush()` syncs the root; `writeFileDurable()` writes one file and syncs before it returns.
 - **POSIX semantics:** Recursive watches (`runtime.filesystem.watch()`), POSIX mode bits (`0777` files, `01777` directories), umask, effective access checks, hard links, symlinks, lossless raw-byte pathnames (WTF-8 safe), and `flock` / `fcntl` advisory and open-file-description (OFD) byte-range locks.
-- **Zero-boot administration:** `@waffle-os/runtime/workspaces` lists, inspects, seeds, exports, and deletes idle or unreadable workspaces without importing `runtime.ts`.
+- **Workspace administration:** `createWorkspacesApi` from `@waffle-os/runtime/workspaces` creates, lists, opens, removes, exports and imports workspaces, and asks a current owner to release one, without importing `runtime.ts`. Export and import stream the `WAFDA001` archive format.
 
-Read [Filesystem modes](docs/vfs.md) and [Storage ownership](docs/storage.md).
+Read [Filesystem storage](docs/vfs.md) and [Storage ownership](docs/storage.md).
 
 ### Processes, signals, IPC, and terminals
 
@@ -179,13 +179,12 @@ Read [Programs and userland](docs/programs.md).
 
 Waffle is pre-1.0 and ships on npm as `@waffle-os/runtime` (`0.0.x` patch releases). CI runs browser suites in Chromium, Firefox, and WebKit on Linux, plus separate macOS runs for desktop Safari and iPhone Simulator Safari.
 
-**Shipped today:** Shared-memory VFS (memory, IndexedDB, internal OPFS), multi-tab leader/failover, durable write receipts, recursive watches, POSIX modes/umask/permissions, lossless byte filenames, `flock`/`fcntl` advisory and OFD locks, processes, jobs, signals, cooperative interrupt rewriting, pipes, `AF_UNIX` sockets, guest PTYs, loopback TCP, Service Worker previews, `@waffle-os/relay`, WASI threads, memory groups, dynamic linking, display/GPU bridge, and the 15 packages above.
+**Shipped today:** Kernel-owned VFS (memory, IndexedDB, OPFS) with exclusive workspace leases and `WAFDA001` export and import, durable write receipts, recursive watches, POSIX modes/umask/permissions, lossless byte filenames, `flock`/`fcntl` advisory and OFD locks, processes, jobs, signals, cooperative interrupt rewriting, pipes, `AF_UNIX` sockets, guest PTYs, loopback TCP, Service Worker previews, `@waffle-os/relay`, WASI threads, memory groups, dynamic linking, display/GPU bridge, and the 15 packages above.
 
 **Planned and upcoming:**
 
 - **Wafflify (`fork()` via cloneable Wasm continuations):** A standalone Rust Wasm pass (`wasmparser` / `wasm-encoder`) targeting stock Clang with standard Wasm Exception Handling, enabling POSIX `fork()` for unmodified GNU Bash 5.2/5.3, upstream C Git, and CPython `os.fork()`.
 - **JSPI integration:** Optional suspension paths where browsers ship `WebAssembly.Suspending`, alongside the existing `Atomics.wait` worker path that works across all current browsers.
-- **SAFE filesystem mode:** Synchronous durable-ACK storage engine (`mode: "safe"` currently throws `UNSUPPORTED_VFS`).
 
 See [Status and roadmap](docs/status.md) for the complete compatibility table and known limits.
 
@@ -193,7 +192,7 @@ See [Status and roadmap](docs/status.md) for the complete compatibility table an
 
 - [Getting started](docs/getting-started.md) and [Troubleshooting](docs/troubleshooting.md)
 - [How Waffle works](docs/concepts.md) and [Architecture and package map](docs/architecture.md)
-- [Filesystem modes](docs/vfs.md), [Storage ownership](docs/storage.md), and [Workspace search](docs/workspace-search.md)
+- [Filesystem storage](docs/vfs.md) and [Storage ownership](docs/storage.md)
 - [Processes and IPC](docs/processes.md), [Networking](docs/network.md), and [Programs and userland](docs/programs.md)
 - [Host ABI](docs/host-abi.md), [Private process authority](docs/private-authority.md), and [Status and roadmap](docs/status.md)
 - [Full docs index](docs/README.md) · [Development](docs/development.md) · [ADRs](docs/adr)

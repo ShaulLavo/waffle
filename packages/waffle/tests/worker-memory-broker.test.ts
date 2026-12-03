@@ -1,4 +1,5 @@
-import { processFilesystem } from "./fixtures/process-filesystem.js";
+import { connectTestVfsIdentity, createTestVfsIdentity } from "./vfs-test-fs.js";
+import { reapVfsIdentity, revokeVfsIdentity, waitForVfsQuiescence } from "../vfs/runtime-bridge.js";
 import { groupLinkProgram } from "./fixtures/group-link-program.js";
 import { pieCore } from "./fixtures/memory-group-pie.js";
 import { adoptLinkPlan, prepareLinkPlan, type SharedLinkPlan } from "../link/index.js";
@@ -20,9 +21,6 @@ import { createWorkerMemorySampler } from "../browser/worker/memory.js";
 import type { ProcessContext } from "../proc/types.js";
 import type { RuntimeWorkerRequest, RuntimeWorkerMessage } from "../browser/worker.js";
 import { DescriptorTable } from "../core/descriptors.js";
-import { MemoryBackend } from "../fs/backend.js";
-import { FilesystemService } from "../fs/service.js";
-import { createFilesystemIdentity } from "../fs/protocol.js";
 import { ProcessIdentityAllocator } from "../proc/identity.js";
 import { ExecutableRegistry } from "../proc/registry.js";
 import { markStarted } from "../proc/outcome.js";
@@ -62,8 +60,7 @@ async function fixture(
 ) {
   const previousWorker = globalThis.Worker;
   const workers: EmbeddingWorker[] = [];
-  const filesystem = new FilesystemService(new MemoryBackend());
-  const ports: MessagePort[] = [];
+  const connections: ReturnType<typeof connectTestVfsIdentity>[] = [];
 
   const errors: unknown[] = [];
   class EmbeddingWorker {
@@ -125,7 +122,16 @@ async function fixture(
     table,
     registry,
     onError: (error) => errors.push(error),
-    filesystem: processFilesystem(filesystem, reservations, ports),
+    filesystem: {
+      connect(identity) {
+        const connection = connectTestVfsIdentity(identity);
+        connections.push(connection);
+        return connection.client;
+      },
+      revoke: revokeVfsIdentity,
+      reap: reapVfsIdentity,
+      quiesce: waitForVfsQuiescence,
+    },
     launch: (context) => {
       const gate = launchGate?.();
       return gate ? gate.then(() => launch(context)) : launch(context);
@@ -137,8 +143,9 @@ async function fixture(
     identity: identities.buffer,
     capacity: 3,
   });
-  const rootFilesystem = createFilesystemIdentity();
+  const rootFilesystem = createTestVfsIdentity();
   root.data = { filesystem: rootFilesystem };
+  connections.push(connectTestVfsIdentity(rootFilesystem));
   const descriptors = new DescriptorTable(),
     notices: WorkerProcessMessage[] = [];
   const parent = new WorkerProcessClient({
@@ -156,16 +163,15 @@ async function fixture(
     postMessage: (message) => {
       notices.push(message);
     },
-    prepareSpawn: () => ({ data: { filesystem: createFilesystemIdentity(rootFilesystem) } }),
+    prepareSpawn: () => ({ data: { filesystem: createTestVfsIdentity(rootFilesystem) } }),
   });
   const dispose = async () => {
     try {
       await broker.dispose().catch((error) => errors.push(error));
     } finally {
       await terminateNativeWorkers(workers);
-      filesystem.dispose();
+      for (const connection of connections) connection.dispose();
       descriptors.dispose();
-      for (const port of ports) port.close();
       globalThis.Worker = previousWorker;
     }
   };

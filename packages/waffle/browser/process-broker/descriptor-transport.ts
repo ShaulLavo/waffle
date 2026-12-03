@@ -3,7 +3,10 @@ import { readOutcome } from "../../proc/outcome.js";
 import type { ProcessContext } from "../../proc/types.js";
 import type { WorkerProcessBroker } from "../../proc/worker-broker.js";
 import type { RuntimeNetworkPathScope } from "../net/runtime.js";
-import { isRevoked, type FilesystemIdentity } from "../../fs/protocol.js";
+import {
+  isVfsIdentityRevoked as isRevoked,
+  type VfsIdentity as FilesystemIdentity,
+} from "../../vfs/runtime-bridge.js";
 import { createFilesystemDescriptorCodec } from "../../proc/filesystem-codec.js";
 import {
   workerProcessState,
@@ -23,25 +26,15 @@ export function filesystemIdentity(transport: WorkerProcessTransport): Filesyste
     typeof identity !== "object" ||
     !Number.isSafeInteger(identity.owner) ||
     identity.owner <= 0 ||
-    ![
-      identity.epoch,
-      identity.signal,
-      identity.shared,
-      identity.capabilities,
-      identity.sections,
-      identity.ownerStates,
-      identity.requestBudget,
-    ].every((buffer) => buffer instanceof SharedArrayBuffer && buffer.byteLength >= 4) ||
-    identity.ownerStates.byteLength < (identity.owner + 1) * 4 ||
+    !(identity.sab instanceof SharedArrayBuffer) ||
+    !(identity.ownerStates instanceof SharedArrayBuffer) ||
+    !(identity.sections instanceof SharedArrayBuffer) ||
+    !(identity.allocator instanceof SharedArrayBuffer) ||
     !Array.isArray(identity.revocations) ||
     !identity.revocations.length ||
     !identity.revocations.every(
       (buffer) => buffer instanceof SharedArrayBuffer && buffer.byteLength >= 4,
-    ) ||
-    !Array.isArray(identity.segments) ||
-    !identity.segments.every((buffer) => buffer instanceof SharedArrayBuffer) ||
-    !Array.isArray(identity.reservations) ||
-    !Number.isFinite(identity.maxBytes)
+    )
   )
     throw new TypeError("runtime process has no valid filesystem identity");
   return identity;
@@ -60,8 +53,10 @@ export class DescriptorTransport {
   forProcess(transport: WorkerProcessTransport) {
     return this.pipes.codec(
       createRuntimeTerminalCodec({
-        fallback: createFilesystemDescriptorCodec(filesystemIdentity(transport), undefined, () =>
-          this.options.filesystem.sweep?.(),
+        fallback: createFilesystemDescriptorCodec(
+          filesystemIdentity(transport),
+          undefined,
+          (transferId) => this.options.filesystem.discardFd?.(transferId),
         ),
         output: deliveredTerminalOutput((target, data) => {
           const destination = this.terminalOutputs.forProcess(workerProcessState(transport).pid);
@@ -73,8 +68,8 @@ export class DescriptorTransport {
   discard() {
     return (this.cleanupCodec ??= this.pipes.codec(
       createRuntimeTerminalCodec({
-        fallback: createFilesystemDescriptorCodec(undefined, undefined, () =>
-          this.options.filesystem.sweep?.(),
+        fallback: createFilesystemDescriptorCodec(undefined, undefined, (transferId) =>
+          this.options.filesystem.discardFd?.(transferId),
         ),
       }),
     ));

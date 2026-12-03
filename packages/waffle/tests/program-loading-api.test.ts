@@ -20,7 +20,7 @@ let releases: Array<() => void> = [];
 function create(options: RuntimeOptions = {}): Runtime {
   runtime = createRuntime({
     workers: { fs: new URL("../browser/fs-worker.ts", import.meta.url) },
-    filesystem: { mode: "memory" },
+    filesystem: { storage: "memory" },
     ...options,
   });
   return runtime;
@@ -506,7 +506,7 @@ test("S8: startup foreign file conflict rolls back cleanly without poisoning pro
     mode,
   ) {
     if (path === "/usr/bin/pre-conflict") {
-      await originalWrite.call(this, "/bin/cat", new TextEncoder().encode("foreign"), false);
+      await originalWrite.call(this, "/bin/cat", new TextEncoder().encode("foreign"));
       conflictGate.resolve();
     }
     return originalWrite.call(this, path, bytes, mode);

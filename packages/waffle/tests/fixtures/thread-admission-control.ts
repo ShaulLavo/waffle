@@ -3,12 +3,14 @@ import { BrowserProcessBroker } from "../../browser/process-broker.js";
 import type { RuntimeWorkerRequest } from "../../browser/worker.js";
 import { DescriptorTable } from "../../core/descriptors.js";
 import {
-  connectFilesystemIdentity,
-  createFilesystemIdentity,
-  revokeFilesystem,
-  reapFilesystem,
-  waitForFilesystemQuiescence,
-} from "../../fs/protocol.js";
+  connectTestIdentity as connectFilesystemIdentity,
+  createTestIdentity as createFilesystemIdentity,
+} from "./vfs-test-identity.js";
+import {
+  reapVfsIdentity as reapFilesystem,
+  revokeVfsIdentity as revokeFilesystem,
+  waitForVfsQuiescence as waitForFilesystemQuiescence,
+} from "../../vfs/runtime-bridge.js";
 import { ProcessIdentityAllocator } from "../../proc/identity.js";
 import { ExecutableRegistry } from "../../proc/registry.js";
 import { ProcessTable } from "../../proc/table.js";

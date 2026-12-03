@@ -2,7 +2,7 @@ import { SharedMemoryLedger } from "../memory/reservations.js";
 import { createSharedControlAllocator } from "../memory/control.js";
 import { BrowserProcessBroker } from "../browser/process-broker.js";
 import { ProcessIdentityAllocator } from "../proc/identity.js";
-import { createFilesystemIdentity } from "../fs/protocol.js";
+import { createTestIdentity } from "./fixtures/vfs-test-identity.js";
 import { createWorkerProcessTransport, workerProcessPipeRegistry } from "../proc/worker-client.js";
 import { PipePublicationRegistry } from "../proc/pipes.js";
 import { ProcessTable } from "../proc/table.js";
@@ -113,7 +113,7 @@ test("root adoption refuses an uncharged registry before publishing root authori
     cellsPerProcess: 1,
     maxCells: 2,
   });
-  root.data = { filesystem: createFilesystemIdentity(), pipeRegistry: registry.handle() };
+  root.data = { filesystem: createTestIdentity(), pipeRegistry: registry.handle() };
   const before = reservations.snapshot().reservedBytes;
   try {
     await expect(broker.adoptRuntimeRoot(root, { memory: [] })).rejects.toThrow(/charged registry/);
@@ -131,7 +131,7 @@ test("root adoption publishes a ledger-charged registry before bootstrap can rea
     job: identities.job(),
     identity: identities.buffer,
   });
-  const oldData = { filesystem: createFilesystemIdentity() };
+  const oldData = { filesystem: createTestIdentity() };
   root.data = oldData;
   try {
     expect(() => workerProcessPipeRegistry(root)).toThrow(/admitted root pipe registry/);
@@ -168,7 +168,7 @@ test("root adoption accepts a registry constructed by its own reservation author
       }),
   });
   const handle = registry.handle();
-  root.data = { filesystem: createFilesystemIdentity(), pipeRegistry: handle };
+  root.data = { filesystem: createTestIdentity(), pipeRegistry: handle };
   try {
     await broker.adoptRuntimeRoot(root, { memory: [] });
     expect(workerProcessPipeRegistry(root).buffer).toBe(handle.buffer);

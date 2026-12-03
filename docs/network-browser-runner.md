@@ -34,7 +34,7 @@ The owner selected the production WebSocket relay path for Safari on November 10
 
 Safari's WebTransport-only selected and bad-certificate branches are deferred by that decision, not passed. The adapter logs this deferral explicitly. The pinned fails-components relay libraries remain at 1.6.11. Their native peer supports draft 02/07, while the saved desktop Safari observation identifies draft 6-9 and a zero session-credit wait. This is an interoperability mismatch, not a proved build-matched platform root cause. A native upgrade is estimated at 4 to 7 agent hours before additional platform qualification. No library upgrade is included, and the upstream draft remains unposted.
 
-Safari does not need the optional native WebTransport peers for this WebSocket profile. Reachable loopback, the prepared network artifact, the normal Worker assets, and the native host's Darwin and simulator prerequisites remain required. This source entry and desktop Playwright profile parity are not native Safari acceptance evidence. The older manual WebSocket-only preparation in [Development](development.md) remains narrower than the complete command.
+Safari does not need the optional native WebTransport peers for this WebSocket profile. Reachable loopback, the prepared network artifact, the normal Worker assets, and the native host's Darwin and simulator prerequisites remain required. This source entry and desktop Playwright profile parity are not native Safari acceptance evidence.
 
 ## Failure controls
 

@@ -9,6 +9,8 @@ export const notificationSources = {
   "/stalled.js": "fixtures/notification-stalled-worker.ts",
   "/reject.js": "fixtures/notification-reject-worker.ts",
   "/helper.js": "../browser/notification-worker.ts",
+  "/vfs-test-fs-worker.ts": "vfs-test-fs-worker.ts",
+  "/vfs-kernel.js": "../browser/fs-worker.ts",
 };
 
 export async function notificationCommand() {
@@ -136,10 +138,10 @@ function checkSources(value: unknown): void {
   )
     throw new Error("Incomplete mixed notification result");
   const stages = [
-    "fs-service",
-    "fs-service-parked",
-    "fs-direct",
-    "fs-direct-parked",
+    "fs-create",
+    "fs-create-parked",
+    "fs-update",
+    "fs-update-parked",
     "network",
     "network-parked",
     "process",

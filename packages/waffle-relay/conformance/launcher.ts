@@ -65,6 +65,10 @@ export const ORIGIN = "http://127.0.0.1:43912";
 const READY_MS = 20_000;
 /** Drain (5 s) plus the WebTransport close budget (12 s) plus margin. */
 const STOP_MS = 25_000;
+/** How long a SIGKILLed server may take to exit. */
+const KILL_MS = 5_000;
+/** How long a server's output may take to drain after it exited. */
+const DRAIN_MS = 5_000;
 
 export interface RunningServer {
   readonly kind: ServerKind;
@@ -197,11 +201,13 @@ function attach(
   // A server created after its row ended is killed at registration, before anyone awaits this.
   void readyLine.promise.catch(() => {});
   const status = plan.status ?? ((exit: ExitStatus) => exit);
-  // `close`, not `exit`: it fires after the server's output has drained, so a stopped server's log
-  // is complete.
+  // The server process's own exit, and the end of its output: `close` fires once every pipe it
+  // shared has closed, so a stopped server's log is complete. A process it started can hold the
+  // pipes past its exit, so the two are waited for, and bounded, apart.
   const exited = new Promise<ExitStatus>((resolve) =>
-    child.once("close", (code, signal) => resolve(status({ code, signal }))),
+    child.once("exit", (code, signal) => resolve(status({ code, signal }))),
   );
+  const drained = new Promise<true>((resolve) => child.once("close", () => resolve(true)));
   void exited.then((status) =>
     readyLine.reject(
       new Error(`server exited before ready (${JSON.stringify(status)}): ${err.trim()}`),
@@ -290,11 +296,11 @@ function attach(
       stopped ??= (async () => {
         clearTimeout(timer);
         running.delete(server);
-        // Cleanup runs however the halt ended, and its own failure is reported with the halt's.
+        // Cleanup runs however the stop ended, and its own failure is reported with the stop's.
         let status: ExitStatus | undefined;
         const failures: unknown[] = [];
         try {
-          status = await halt(signal);
+          status = await settle(signal, expected);
         } catch (error) {
           failures.push(error);
         }
@@ -308,30 +314,53 @@ function attach(
           throw failures.length === 1
             ? failures[0]
             : new AggregateError(failures, "server stop failed");
-        if (status.code !== expected.code || status.signal !== expected.signal)
-          throw new Error(
-            `server stopped with ${signal} ended ${status.signal ? `by ${status.signal}` : `with exit ${status.code}`}`,
-          );
         if (server.ready) await portsReleased(server.ready);
         return status;
       })();
       return stopped;
     },
   };
-  /** Delivers `signal` and waits for the exit under the stop cap; a failed delivery or a hang kills the process. */
-  async function halt(signal: NodeJS.Signals): Promise<ExitStatus> {
+  /** Waits for the server's output to end after its exit; on timeout, releases the pipes. */
+  async function drain(): Promise<void> {
+    if (await within(drained, DRAIN_MS)) return;
+    child.stdin?.destroy();
+    child.stdout?.destroy();
+    child.stderr?.destroy();
+    throw new Error(
+      `server output not drained within ${DRAIN_MS} ms of its exit: a process it started holds its pipes`,
+    );
+  }
+  /** Kills the process, then waits for its exit and output under their caps. */
+  async function kill(): Promise<boolean> {
+    child.kill("SIGKILL");
+    const killed = await within(exited, KILL_MS);
+    await drain().catch(() => {});
+    return Boolean(killed);
+  }
+  /**
+   * Delivers `signal` and waits for the exit under the stop cap and the output under its own. A
+   * failed delivery or a hang kills the process. Returns the exit status when it is `expected`.
+   */
+  async function settle(signal: NodeJS.Signals, expected: ExitStatus): Promise<ExitStatus> {
     try {
       if (child.exitCode === null && child.signalCode === null) deliver(signal);
     } catch (error) {
-      child.kill("SIGKILL");
-      await exited;
+      await kill();
       throw error;
     }
-    const status = await Promise.race([exited, Bun.sleep(STOP_MS).then(() => undefined)]);
-    if (status) return status;
-    child.kill("SIGKILL");
-    await exited;
-    throw new Error(`server did not exit within ${STOP_MS} ms of ${signal}`);
+    const status = await within(exited, STOP_MS);
+    if (!status) {
+      const killed = await kill();
+      throw new Error(
+        `server did not exit within ${STOP_MS} ms of ${signal}${killed ? "" : `, nor within ${KILL_MS} ms of SIGKILL`}`,
+      );
+    }
+    await drain();
+    if (status.code !== expected.code || status.signal !== expected.signal)
+      throw new Error(
+        `server stopped with ${signal} ended ${status.signal ? `by ${status.signal}` : `with exit ${status.code}`}`,
+      );
+    return status;
   }
   running.add(server);
   return readyLine.promise.then(
@@ -389,5 +418,18 @@ async function freeUdpPort(): Promise<number> {
     return socket.address().port;
   } finally {
     await new Promise<void>((resolve) => socket.close(() => resolve()));
+  }
+}
+
+/** `promise`'s value, or undefined if it has not settled within `ms`. */
+async function within<T>(promise: Promise<T>, ms: number): Promise<T | undefined> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<undefined>((resolve) => {
+    timer = setTimeout(() => resolve(undefined), ms);
+  });
+  try {
+    return await Promise.race([promise, late]);
+  } finally {
+    clearTimeout(timer);
   }
 }

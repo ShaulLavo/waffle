@@ -10,7 +10,7 @@ import {
 import { DescriptorTable } from "../core/descriptors.ts";
 import { createWorkerPipeCodec } from "../proc/worker-pipes.ts";
 import { guestModule, store, i32, call } from "./threads-guest-module.ts";
-import { FilesystemClient } from "../fs/client.ts";
+import { VfsRuntimeClient } from "../vfs/runtime-bridge.ts";
 import { createFilesystemDescriptorCodec } from "../proc/filesystem-codec.ts";
 import { RIGHTS_ALL } from "../core/rights.ts";
 import { bytes, declareSharedMemoryPlatform } from "../memory/index.ts";
@@ -73,7 +73,7 @@ globalThis.Worker = class extends NativeWorker {
 };
 const errors: string[] = [];
 let filesystem: ConstructorParameters<typeof BrowserProcessBroker>[0]["filesystem"] | undefined;
-let fileClient: FilesystemClient | undefined;
+let fileClient: VfsRuntimeClient | undefined;
 const runtime = createRuntime({
   sharedMemory: declareSharedMemoryPlatform({
     kind: "bounded",
@@ -81,7 +81,7 @@ const runtime = createRuntime({
     counts: { fixedBuffer: true, sharedMemory: true, privateMemory: false },
   }),
   workers: { fs: new URL("../browser/fs-worker.ts", import.meta.url) },
-  filesystem: { mode: "memory" },
+  filesystem: { storage: "memory" },
   processHost: (options) => {
     filesystem = options.filesystem;
     return new BrowserProcessBroker({ ...options, onError: (error) => errors.push(String(error)) });
@@ -236,12 +236,11 @@ try {
   if (selected === "late-read") {
     if (!filesystem) throw new Error("process host did not receive its filesystem owner");
     await runtime.filesystem.writeFile("/payload", "A");
-    fileClient = new FilesystemClient(filesystem.connect(rootFilesystem));
-    const preopen: number = await fileClient.asyncCall("preopen", ["/"]);
-    const { node: handle }: { node: number } = await fileClient.asyncCall("resolve", [
-      preopen,
-      "payload",
-    ]);
+    fileClient = new VfsRuntimeClient(filesystem.connect(rootFilesystem));
+    const resolved = fileClient.resolve(fileClient.preopen("/"), "payload");
+    if (typeof resolved === "number" || resolved.node === undefined)
+      throw new Error("late-read payload is missing");
+    const handle = resolved.node;
     fileClient.retain(handle);
     descriptors.openAt(
       0,

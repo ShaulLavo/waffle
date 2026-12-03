@@ -1,4 +1,4 @@
-import type { FilesystemClient } from "../fs/client.js";
+import type { VfsRuntimeClient } from "../vfs/runtime-bridge.js";
 import type { ProcessABI, PollSubscription } from "../proc/abi.js";
 import type { NetHost } from "./net/host.js";
 import type {
@@ -58,8 +58,8 @@ function generation(source: NotificationWord | undefined): number | undefined {
   return source ? atomicsLoad(source.cells, source.index) : undefined;
 }
 
-function filesystemWord(fs: FilesystemClient): NotificationWord {
-  return word(fs.shared.watch.cells, 3);
+function filesystemWord(fs: VfsRuntimeClient): NotificationWord {
+  return word(fs.watches.cells, 3);
 }
 
 function sequenceView(state: Int32Array): Int32Array {
@@ -79,7 +79,7 @@ export class NotificationWaitScope {
 
   constructor(
     private readonly connection: NotificationConnection,
-    private readonly fs: FilesystemClient,
+    private readonly fs: VfsRuntimeClient,
   ) {
     this.wake = sequenceView(connection.state);
     this.send = (request) => reflectApply(post, connection.port, [request]);

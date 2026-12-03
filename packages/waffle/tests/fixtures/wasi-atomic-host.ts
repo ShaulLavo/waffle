@@ -11,6 +11,7 @@ const signatures: Record<string, string> = {
   fd_tell: "ii",
   fd_readdir: "iiiji",
   fd_fdstat_set_flags: "ii",
+  poll_oneoff: "iiii",
 };
 function leb(value: number): number[] {
   const bytes: number[] = [];

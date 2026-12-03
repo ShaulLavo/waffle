@@ -1,4 +1,9 @@
-import { clampDirPageLimit, encodeBytePath, parseBytePath } from "./bytes.js";
+import {
+  clampDirPageLimit,
+  encodeBytePath,
+  parseBytePath,
+  validateSymlinkTarget,
+} from "./bytes.js";
 import { Sha256Hasher } from "./diskfs/crc32.js";
 import { Errno, VfsErrnoError, isVfsErrnoError } from "./errno.js";
 import {
@@ -226,7 +231,7 @@ export async function followPublishFinalSymlinks<
   }
 }
 
-export interface RootedParentAndLeaf {
+interface RootedParentAndLeaf {
   readonly mountId: MountId;
   readonly parent: InodeRecord;
   readonly leaf: Uint8Array;
@@ -425,6 +430,10 @@ export function createRootedHandle(
       await commitMutation(async () => {
         await srcReg.assertLive();
         const srcStat = await source.stat(existing, { follow: false });
+        // A socket name is its listener's address, so it has exactly one (docs/unix-sockets.md).
+        if (srcStat.kind === "socket") {
+          throw new VfsErrnoError(Errno.ENOTSUP, "Hard links to sockets are not supported");
+        }
         const { parent, leaf, trailingSlash } = await resolveParent(destination);
         if (trailingSlash) {
           throw new VfsErrnoError(Errno.ENOTDIR, "Hardlink destination cannot have trailing slash");
@@ -453,9 +462,7 @@ export function createRootedHandle(
     symlink: async (target, destination) => {
       assertWritableMount(mount.flags);
       const targetBytes = encodeBytePath(target);
-      if (targetBytes.byteLength === 0) {
-        throw new VfsErrnoError(Errno.ENOENT, "Empty symlink target");
-      }
+      validateSymlinkTarget(targetBytes);
       await commitMutation(() =>
         applySymlink(host, mount, resolveParent, targetBytes, destination, caller),
       );
@@ -499,9 +506,7 @@ export function createRootedHandle(
         throw new VfsErrnoError(Errno.EINVAL, "ifVersion and exclusive are mutually exclusive");
       }
       const targetBytes = encodeBytePath(target);
-      if (targetBytes.byteLength === 0) {
-        throw new VfsErrnoError(Errno.ENOENT, "Empty symlink target");
-      }
+      validateSymlinkTarget(targetBytes);
       return commitMutation(() =>
         applyReplaceSymlink(host, mount, resolveParent, path, targetBytes, options, caller),
       );
@@ -748,7 +753,7 @@ export async function openFusedRevisionStream(
   }
 }
 
-export async function readFileAtomically(
+async function readFileAtomically(
   mount: RootedMountView,
   target: RootedResolvedTarget,
   maxBytes: number,

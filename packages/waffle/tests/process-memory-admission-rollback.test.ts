@@ -1,7 +1,7 @@
 import { groupLinkProgram } from "./fixtures/group-link-program.js";
 import { expect, test } from "bun:test";
 import { BrowserProcessBroker } from "../browser/process-broker.js";
-import { createFilesystemIdentity } from "../fs/protocol.js";
+import { createTestVfsIdentity as createFilesystemIdentity } from "./vfs-test-fs.js";
 import {
   bytes,
   declareSharedMemoryPlatform,

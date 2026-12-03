@@ -17,7 +17,7 @@ const VALID_ROLES = new Set<OfflineAssetDescriptor["role"]>([
 ]);
 const MANDATORY_ROLES: readonly OfflineAssetDescriptor["role"][] = ["shell", "runtime", "worker"];
 
-export interface OfflineAssetDescriptor {
+interface OfflineAssetDescriptor {
   readonly url: string;
   readonly role: "shell" | "runtime" | "worker" | "wasm" | "asset";
   readonly sha256: string;

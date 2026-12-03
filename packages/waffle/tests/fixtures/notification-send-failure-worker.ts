@@ -1,6 +1,5 @@
 import type { NotificationConnection } from "../../browser/notification-relay.js";
-import type { FilesystemConnection } from "../../fs/protocol.js";
-import { FilesystemClient } from "../../fs/client.js";
+import { VfsRuntimeClient, type VfsConnection } from "../../vfs/runtime-bridge.js";
 
 const post = MessagePort.prototype.postMessage;
 const close = MessagePort.prototype.close;
@@ -20,18 +19,18 @@ MessagePort.prototype.close = function (): void {
 
 globalThis.onmessage = ({
   data,
-}: MessageEvent<{ filesystem: FilesystemConnection; notifications: NotificationConnection }>) => {
+}: MessageEvent<{ filesystem: VfsConnection; notifications: NotificationConnection }>) => {
   void run(data).catch((error) =>
     globalThis.postMessage({ type: "send-failure", error: String(error) }),
   );
 };
 
 async function run(data: {
-  filesystem: FilesystemConnection;
+  filesystem: VfsConnection;
   notifications: NotificationConnection;
 }): Promise<void> {
   const { NotificationWaitScope } = await import("../../browser/notification-wait.js");
-  const fs = new FilesystemClient(data.filesystem);
+  const fs = new VfsRuntimeClient(data.filesystem);
   const scope = new NotificationWaitScope(data.notifications, fs);
   const arm = scope.arm().then(
     () => "armed",

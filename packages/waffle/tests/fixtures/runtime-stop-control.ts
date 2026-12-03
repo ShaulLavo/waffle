@@ -1,8 +1,6 @@
 import { createRuntime, type Runtime, type RuntimeOptions } from "../../runtime.js";
 import { ProcessSupervisor } from "../../proc/supervisor.js";
-import { MemoryBackend } from "../../fs/backend.js";
-import { FilesystemService } from "../../fs/service.js";
-import type { FilesystemConnection } from "../../fs/protocol.js";
+import { kernelWorkerClass } from "./runtime-kernel-worker.js";
 
 export const runtimeStopControlPath = import.meta.filename;
 
@@ -87,29 +85,18 @@ async function launchAdapter(runtime: Runtime, stop: () => Promise<void>, late: 
 
 async function run(mode: string, failure: unknown) {
   const events: string[] = [];
-  const ports: MessagePort[] = [];
-  const backend = new MemoryBackend();
-  backend.fs.writeFile("/app", new Uint8Array());
-  const filesystem = new FilesystemService(backend);
   const originalWorker = globalThis.Worker;
-  globalThis.Worker = class {
-    addEventListener() {}
-    postMessage(message: { connect: FilesystemConnection }) {
-      ports.push(message.connect.port);
-      filesystem.connect(message.connect);
-    }
-    terminate() {
+  globalThis.Worker = kernelWorkerClass({
+    seed: ["/app"],
+    onStop() {
       if (Reflect.get(globalThis, Symbol.for("waffle.runtime.owner")) === undefined)
         throw new Error("Page ownership released before filesystem stop");
       events.push("filesystem:stop");
-      filesystem.dispose();
-    }
-  } as unknown as typeof Worker;
+    },
+  }) as unknown as typeof Worker;
   try {
     return await exercise(mode, failure, events);
   } finally {
-    filesystem.dispose();
-    for (const port of ports) port.close();
     globalThis.Worker = originalWorker;
   }
 }
@@ -123,7 +110,7 @@ async function exercise(mode: string, failure: unknown, events: string[]) {
   const hostJoin = mode === "host" ? originalStop.promise : Promise.resolve();
   const runtime = createRuntime({
     workers: { fs: "https://example.test/fs.js" },
-    filesystem: { mode: "memory" },
+    filesystem: { storage: "memory" },
     processHost: hostFactory(events, hostJoin, mode === "host" ? stopStarted.resolve : () => {}),
   });
   const token = Reflect.get(globalThis, Symbol.for("waffle.runtime.owner"));
@@ -196,7 +183,7 @@ async function exercise(mode: string, failure: unknown, events: string[]) {
   try {
     next = createRuntime({
       workers: { fs: "https://example.test/fs.js" },
-      filesystem: { mode: "memory" },
+      filesystem: { storage: "memory" },
     });
   } catch (error) {
     guardHeld = error instanceof Error && /live page runtime/.test(error.message);

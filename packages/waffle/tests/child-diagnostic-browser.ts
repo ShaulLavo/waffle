@@ -1,7 +1,7 @@
 import { standaloneRuntimeProcess } from "./fixtures/standalone-runtime-process.js";
 import { type RuntimeWorkerMessage } from "../browser/worker.js";
 import { DIAGNOSTIC_STALL_TIMEOUT_MS } from "../browser/diagnostic.js";
-import { createFilesystemConnection } from "../fs/index.js";
+import { createTestConnection as createFilesystemConnection } from "./fixtures/vfs-test-identity.js";
 import { readOutcome } from "../proc/outcome.js";
 import { PipeController } from "../proc/pipes.js";
 import { createWorkerProcessTransport, workerProcessState } from "../proc/worker-client.js";
@@ -17,7 +17,7 @@ function check(condition: unknown, message: string): asserts condition {
 }
 export type DiagnosticReader = "draining" | "slow" | "stalled" | "closed";
 
-export async function diagnosticDeadline<T>(
+async function diagnosticDeadline<T>(
   operation: Promise<T>,
   label: string,
   timeoutMs = 12_000,

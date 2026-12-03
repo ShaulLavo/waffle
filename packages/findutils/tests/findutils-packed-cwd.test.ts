@@ -131,7 +131,7 @@ test("packed find and xargs perform relative worker operations with absent and f
     const runtime = createRuntime({
       workers: { fs: new URL("../../waffle/browser/fs-worker.ts", import.meta.url) },
       filesystem: {
-        mode: "memory",
+        storage: "memory",
       },
     });
     try {

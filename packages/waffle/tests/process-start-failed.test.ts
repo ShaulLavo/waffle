@@ -1,12 +1,23 @@
 import { standaloneRuntimeProcess } from "./fixtures/standalone-runtime-process.js";
 import { readOutcome, claimOutcome, outcomeWord, serializeOutcome } from "../proc/outcome.js";
-import { expect, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 import { ProcessABI } from "../proc/abi.js";
 import { ExecutableRegistry } from "../proc/registry.js";
 import { ProcessSupervisor } from "../proc/supervisor.js";
 
-import { MemoryBackend } from "../fs/backend.js";
+import { TestVfs, createTestVfsPair } from "./vfs-test-fs.js";
+import { normalize } from "../core/path.js";
 import { ProcessError } from "../proc/types.js";
+
+const filesystems: TestVfs[] = [];
+afterEach(() => {
+  for (const fs of filesystems.splice(0)) fs.close();
+});
+function testFilesystem(): TestVfs {
+  const fs = new TestVfs();
+  filesystems.push(fs);
+  return fs;
+}
 
 const module = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
 const failures = [
@@ -20,21 +31,14 @@ const failures = [
 ] as const;
 for (const [error, code, wasi] of failures) {
   test(`${error} stays typed through consuming process and job ABI waits`, async () => {
-    const backend = new MemoryBackend();
-    backend.fs.writeFile("/bin/fixture", "");
+    const fs = testFilesystem();
+    fs.writeFile("/bin/fixture", "");
     const registry = new ExecutableRegistry((path) => {
-      const result: unknown = backend.execute("resolvePath", [path], new Uint8Array());
-      if (result === undefined) return undefined;
-      if (
-        typeof result !== "object" ||
-        result === null ||
-        !("path" in result) ||
-        typeof result.path !== "string" ||
-        !("kind" in result) ||
-        (result.kind !== "file" && result.kind !== "dir")
-      )
-        throw new Error("invalid executable lookup result");
-      return { path: result.path, kind: result.kind };
+      const result = fs.resolveAbsolute(path);
+      if (result.node === undefined) return undefined;
+      const kind = fs.stat(result.node).kind;
+      if (kind === "directory") return { path: normalize(path), kind: "dir" };
+      return { path: normalize(path), kind };
     });
     registry.register("/bin/fixture", {
       adapter: "preview1",
@@ -61,7 +65,7 @@ for (const [error, code, wasi] of failures) {
       processIdentity: supervisor.get(shell)!.processIdentity,
       memory,
       descriptors: supervisor.get(shell)!.image.descriptors,
-      fs: backend.fs,
+      fs,
       pid: shell,
       service: supervisor,
       signals: supervisor.get(shell)!,
@@ -125,7 +129,7 @@ for (const status of [126, 127])
         processIdentity: supervisor.get(shell)!.processIdentity,
         memory,
         descriptors: supervisor.get(shell)!.image.descriptors,
-        fs: new MemoryBackend().fs,
+        fs: testFilesystem(),
         pid: shell,
         service: supervisor,
         signals: supervisor.get(shell)!,
@@ -212,10 +216,9 @@ test("typed startup failure becomes observable only after descriptor release and
 test("a generic root retains typed EIO when its first process import fails", async () => {
   const { createWorkerProcessTransport, workerProcessState } =
     await import("../proc/worker-client.js");
-  const { createFilesystemConnection } = await import("../fs/protocol.js");
   const { failFirstWorkerImport } = await import("./first-worker-import.js");
   const transport = createWorkerProcessTransport();
-  const connection = createFilesystemConnection();
+  const connection = createTestVfsPair();
   const state = workerProcessState(transport);
   try {
     const messages: unknown[] = [];
@@ -263,7 +266,7 @@ test("signals use a tagged signal number rather than a shell status in both wait
     processIdentity: supervisor.get(shell)!.processIdentity,
     memory,
     descriptors: supervisor.get(shell)!.image.descriptors,
-    fs: new MemoryBackend().fs,
+    fs: testFilesystem(),
     pid: shell,
     service: supervisor,
     signals: supervisor.get(shell)!,
@@ -295,7 +298,7 @@ for (const [errno, name, code] of [
   [54, "ENOTDIR", 20],
 ] as const) {
   test(`loader filesystem errno ${errno} retains explicit ${name}`, async () => {
-    const { FilesystemError } = await import("../fs/protocol.js");
+    const { FilesystemError } = await import("../core/filesystem.js");
     const registry = new ExecutableRegistry();
     registry.register("fixture", {
       adapter: "fixture",

@@ -1,7 +1,7 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import { Wasi } from "../core/wasi";
 import { RIGHT_FD_SEEK, RIGHT_FD_TELL } from "../core/rights";
-import { MemFS } from "../fs/memory";
+import { TestVfs } from "./vfs-test-fs.js";
 import { ProcessABI } from "../proc/abi";
 import { ProcessErrno } from "../core/control/errors";
 import { PtyEndpoint, PTY_GEOMETRY_BYTES, attachPtyEndpoint } from "../proc/pty";
@@ -26,7 +26,8 @@ const wasiMod = guestModule("wasi_snapshot_preview1", [
 
 function createPtyFixture() {
   const memory = new WebAssembly.Memory({ initial: 4 });
-  const fs = new MemFS();
+  const fs = new TestVfs();
+  filesystems.push(fs);
   const wake = new Int32Array(new SharedArrayBuffer(4));
   const wasi = new Wasi({
     args: ["pty-test"],
@@ -456,4 +457,9 @@ describe("guest PTY host primitive (runtime_proc.pty_*)", () => {
       broker.dispose();
     }
   }, 20_000);
+});
+
+const filesystems: TestVfs[] = [];
+afterEach(() => {
+  for (const fs of filesystems.splice(0)) fs.close();
 });

@@ -98,7 +98,7 @@ test("packed ripgrep performs relative worker searches with absent and forged PW
     const runtime = createRuntime({
       workers: { fs: new URL("../../waffle/browser/fs-worker.ts", import.meta.url) },
       filesystem: {
-        mode: "memory",
+        storage: "memory",
       },
     });
     try {

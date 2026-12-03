@@ -23,11 +23,6 @@ import {
   declareModuleMemory,
   moduleMemoryDeclarations,
 } from "../memory/declarations.js";
-import {
-  FilesystemRequestPool,
-  createRequestBudget,
-  retireRequestMemory,
-} from "../fs/request-memory.js";
 import { startFailure } from "../proc/start-failure.js";
 import { ProcessError } from "../core/control/errors.js";
 import { MemoryGroups } from "../group/state.js";
@@ -123,60 +118,7 @@ test("atomic admission reserves guest plus real arena headroom without construct
   expect(runtime.snapshot().reservedBytes).toBe(0);
 });
 
-test("abort after actual request pool reuse retains the arena charge", () => {
-  const runtime = new SharedMemoryLedger(bounded()).openRuntime(bounded());
-  const pool = new FilesystemRequestPool(createRequestBudget(), undefined, runtime.arenas);
-  const revoked = new SharedArrayBuffer(4);
-  const first = pool.take(revoked);
-  retireRequestMemory(first);
-  Atomics.store(new Int32Array(revoked), 0, 2);
-  const ticket = runtime.admit({ ...plan(0), connection: true });
-  const second = pool.take(new SharedArrayBuffer(4), undefined, ticket.arena);
-  expect(second.data).toBe(first.data);
-  ticket.abort();
-  expect(runtime.snapshot().reservedBytes).toBe(BOUNDED_ARENA_BYTES);
-});
-
-test("request pool release waits for collection receipts and never refunds stranded debt", () => {
-  const registered: { target: WeakRef<object>; id: number }[] = [];
-  let collect: (id: number) => void = () => {};
-  const platform = bounded();
-  const runtime = new SharedMemoryLedger(platform, allocations, (receive) => {
-    collect = receive;
-    return {
-      register: (target, id) => registered.push({ target: new WeakRef(target), id }),
-    };
-  }).openRuntime(platform);
-  const pool = new FilesystemRequestPool(createRequestBudget(), undefined, runtime.arenas);
-  const peers = Array.from({ length: 4 }, () => {
-    const revocation = new SharedArrayBuffer(4);
-    return { revocation, memory: pool.take(revocation) };
-  });
-  for (let index = 0; index < peers.length; index++) {
-    const peer = peers[index]!;
-    retireRequestMemory(peer.memory, index === 3 ? 29 : 0);
-    Atomics.store(new Int32Array(peer.revocation), 0, 2);
-  }
-  const reused = pool.take(new SharedArrayBuffer(4));
-  expect(reused.data).toBe(peers[0]!.memory.data);
-  expect(Reflect.get(pool, "arenas")).toHaveLength(2);
-  expect(runtime.snapshot()).toMatchObject({
-    reservedBytes: 4 * BOUNDED_ARENA_BYTES,
-    debtBytes: BOUNDED_ARENA_BYTES,
-  });
-  expect(registered).toHaveLength(4);
-  // Explicit receipt delivery tests accounting without claiming these test-held aliases were GC'd.
-  collect(registered[1]!.id);
-  collect(registered[2]!.id);
-  expect(runtime.snapshot().reservedBytes).toBe(2 * BOUNDED_ARENA_BYTES);
-  collect(registered[3]!.id);
-  collect(registered[3]!.id);
-  expect(runtime.snapshot()).toMatchObject({
-    reservedBytes: 2 * BOUNDED_ARENA_BYTES,
-    debtBytes: BOUNDED_ARENA_BYTES,
-  });
-  expect(registered[0]!.target.deref()).toBe(reused.data);
-});
+// Phase 5 removed the legacy filesystem request pool and its arena reuse contract.
 
 test("exact group shapes are distinct and all addressable dirty pages are scrubbed on reuse", () => {
   const runtime = new SharedMemoryLedger(bounded()).openRuntime(bounded());
@@ -328,13 +270,10 @@ test("a simulated 6 GiB pool admits concurrent guests, requests, and active fixe
   const declaredBeforePromise = declared;
   runtime.dataCapacity(root, bytes(SEGMENT_CAPACITY));
   expect(declared).toBe(declaredBeforePromise);
-  const pool = new FilesystemRequestPool(createRequestBudget(), undefined, runtime.arenas);
   const tickets = Array.from({ length: 4 }, (_, pid) =>
     runtime.admit({ ...plan(8192), pid, controls: true, connection: true }),
   );
-  const requests = tickets.map((ticket) =>
-    pool.take(new SharedArrayBuffer(4), undefined, ticket.arena),
-  );
+  const requests = tickets.map((ticket) => runtime.arenas.create(ticket.arena));
   const running = tickets.map((ticket) => ticket.launched());
   const groups = new MemoryGroups({ maximumPages: 256 }, runtime.groups, runtime.sizing);
   const first = groups.admit(20, "a", "new"),

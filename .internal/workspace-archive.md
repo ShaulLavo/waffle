@@ -1,6 +1,8 @@
 # Workspace archive format
 
-The internal codec backs the public [workspace exporter](workspace-export.md).
+This note describes the legacy `packages/waffle/fs/` filesystem, which the VFS kernel cutover deleted. The code survives only in git history, and nothing here describes `packages/waffle/vfs/`.
+
+The internal codec backed the legacy workspace exporter. [Workspace archive export](workspace-export.md) covers the `WAFDA001` exporter that replaced it.
 The package does not expose its encoder, parser, import driver, or staging sink.
 No durable import adapter, storage migration, staged-root publication, or SAFE
 guarantee is implemented by this format module.

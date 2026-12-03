@@ -4,7 +4,7 @@ Waffle is an operating-system kernel built directly for WebAssembly programs run
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="assets/waffle-overview.dark.svg">
-  <img alt="The page owns a filesystem worker, a process supervisor, and a loopback network. Guest workers borrow the filesystem and process services, talk through shared-memory pipes and Unix sockets, and reach the network through shared rings. The filesystem checkpoints to IndexedDB, OPFS, or memory." src="assets/waffle-overview.light.svg">
+  <img alt="The page owns a filesystem worker, a process supervisor, and a loopback network. Guest workers borrow the filesystem and process services, talk through shared-memory pipes and Unix sockets, and reach the network through shared rings. The filesystem uses memory, IndexedDB, or OPFS." src="assets/waffle-overview.light.svg">
 </picture>
 
 Arrows from the page mean "owns and disposes." Arrows from guests mean "borrows."
@@ -16,7 +16,7 @@ Browser OS projects typically make one of two compromises. Whole-machine emulato
 Waffle builds the kernel directly for WebAssembly userland:
 
 - **Zero CPU emulation.** Every program runs straight on the browser's WebAssembly compiler (V8, SpiderMonkey, JavaScriptCore).
-- **Small, pay-for-use footprint.** The WASI core is 18,720 bytes gzipped (measured 2026-11-29). The process supervisor, Rust network module, display bridge, and individual userland commands load only when first used.
+- **Small, pay-for-use footprint.** The WASI core is 18,631 bytes gzipped (measured 2026-12-02). The process supervisor, Rust network module, display bridge, and individual userland commands load only when first used.
 - **No JSPI requirement today.** Guest workers block synchronously in `Atomics.wait` on shared memory while the page or filesystem worker serves their call, so unmodified WASI Preview 1 binaries work in Chrome, Firefox, and Safari (including iOS) today.
 
 The trade-off is that programs compile to `wasm32-wasip1` rather than running raw ARM64 Linux binaries, and POSIX `fork()` is planned via Wafflify continuations rather than shipped today (see [Status and roadmap](status.md)).
@@ -29,7 +29,7 @@ This rule guarantees one filesystem tree, one PID table, one signal space, and o
 
 ## Services the runtime owns
 
-**Filesystem service.** A dedicated worker owns one file tree in shared memory, growing in 4 KiB storage pages inside lazy 16 MiB `SharedArrayBuffer` segments (1.5 GiB resident pool by default). An empty tree allocates only its root metadata and first data segment (33,813,544 bytes plus 512 control bytes). Once a guest holds a segment, reads and writes inside allocated capacity run directly in shared memory without messaging the worker. Path changes, locks, watches, and persistence go through the worker. See [Filesystem modes](vfs.md) and [Storage ownership](storage.md).
+**Filesystem service.** A kernel worker owns the VFS engine and mounted drivers. The default root uses tmpfs; persistent roots use diskfs backed by IndexedDB or OPFS. Guest calls use shared-memory lanes, while page calls use an asynchronous worker client. See [Filesystem storage](vfs.md).
 
 **Process supervisor.** Tracks PIDs, process groups, jobs, signals, exit outcomes, and the executable registry mapping absolute paths (such as `/usr/bin/rg`) to compiled Wasm modules, scripts, or host commands. Each guest process runs in its own worker. The supervisor loads lazily on the first spawn. See [Processes and IPC](processes.md).
 
@@ -76,6 +76,6 @@ In a worker running JavaScript alongside Wasm (such as a custom JS adapter), gue
 ## Where to go next
 
 - [Processes and IPC](processes.md): signals, pipes, `AF_UNIX`, PTYs, threads, and memory groups.
-- [Architecture and package map](architecture.md): all 19 public entry points and subsystem internals.
+- [Architecture and package map](architecture.md): public entry points and subsystem internals.
 - [Host ABI](host-abi.md): exact guest imports and wire layouts.
 - [Decisions](README.md#decisions): ADRs recording why each boundary is shaped this way.

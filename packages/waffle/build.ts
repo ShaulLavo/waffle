@@ -329,7 +329,7 @@ export async function buildNodeModules(
   for (const directory of [
     "adapter",
     "core",
-    "fs",
+    "vfs",
     "proc",
     "interrupt",
     "browser",
@@ -337,7 +337,6 @@ export async function buildNodeModules(
     "link",
     "memory",
     "thread",
-    "search",
     "programs",
     "preview",
   ])

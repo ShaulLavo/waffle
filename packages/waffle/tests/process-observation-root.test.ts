@@ -10,7 +10,7 @@ import { ProcessTable } from "../proc/table.ts";
 import { ExecutableRegistry } from "../proc/registry.ts";
 import { createWorkerProcessTransport } from "../proc/worker-client.ts";
 import { captureProcessObserver } from "../proc/observation.ts";
-import { createFilesystemIdentity } from "../fs/protocol.ts";
+import { createTestVfsIdentity as createFilesystemIdentity } from "./vfs-test-fs.js";
 import { testReservations } from "./fixtures/shared-memory-platform.ts";
 import { WAIT_ADDR, WAIT_WIDTH, WAIT_EPOCH, WAIT_CLOSED } from "../group/protocol.ts";
 import { beginDirectoryAdmission } from "../proc/directory.ts";

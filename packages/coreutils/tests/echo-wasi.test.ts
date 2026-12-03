@@ -204,7 +204,7 @@ test("real registered echo closes the xargs gap and cleans up a canceled pipelin
   const runtime = createRuntime({
     workers: { fs: new URL("../../waffle/browser/fs-worker.ts", import.meta.url) },
     filesystem: {
-      mode: "memory",
+      storage: "memory",
     },
   });
   const bytes = xargsBytes();

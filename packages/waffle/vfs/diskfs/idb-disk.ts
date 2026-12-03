@@ -7,6 +7,7 @@ import {
   decodeSuperblockSlot,
   type BlockAddress,
 } from "./format.js";
+import { acquireWorkspaceLock } from "./workspace-lock.js";
 
 const STORE_NAME = "disk";
 const ADAPTER_SCHEMA_V1 = 1;
@@ -108,6 +109,8 @@ export interface IdbDiskOpenOptions {
   /** Test-only bypass for simulating split-brain epoch fencing; forbidden for normal opens. */
   readonly unsafeSkipWebLockForTest?: boolean;
   readonly onBusy?: "error" | "wait";
+  /** Cancels a waiting (`onBusy: "wait"`) lock acquisition; open rejects with its reason. */
+  readonly signal?: AbortSignal;
 }
 
 /**
@@ -153,11 +156,9 @@ export class IndexedDbExtentDisk implements ExtentDisk {
       );
     }
     const dbName = options.dbName ?? `waffle-diskfs-${options.workspaceId}`;
-    const releaseLock = await acquireWorkspaceLock(
-      `waffle-diskfs-lock-${options.workspaceId}`,
-      options.unsafeSkipWebLockForTest ?? false,
-      options.onBusy ?? "error",
-    );
+    const releaseLock = options.unsafeSkipWebLockForTest
+      ? undefined
+      : await acquireWorkspaceLock(options.workspaceId, options.onBusy ?? "error", options.signal);
     try {
       const db = await openDatabase(dbName, create);
       try {
@@ -205,6 +206,104 @@ export class IndexedDbExtentDisk implements ExtentDisk {
       throw new CorruptDiskError("CORRUPT_DISK", `Short IDB block (${bytes.byteLength} B)`);
     }
     into.set(bytes, 0);
+  }
+
+  async readBatch(addresses: readonly BlockAddress[]): Promise<readonly Uint8Array[]> {
+    this.assertOpen();
+    if (addresses.length === 0) return [];
+    return runTx<Uint8Array[]>(this.db, "readonly", undefined, (store, setResult, abortWith) => {
+      const out: Uint8Array[] = [];
+      out.length = addresses.length;
+      let remaining = addresses.length;
+      for (let i = 0; i < addresses.length; i++) {
+        const addr = addresses[i]!;
+        const req = store.get(["block", addr.extent, addr.block]);
+        req.onsuccess = () => {
+          const val = req.result as Uint8Array | ArrayBuffer | undefined;
+          if (!val) {
+            abortWith(
+              new CorruptDiskError(
+                "CORRUPT_DISK",
+                `Missing IDB block e${addr.extent}:${addr.block}`,
+              ),
+            );
+            return;
+          }
+          const bytes = val instanceof Uint8Array ? val : new Uint8Array(val);
+          if (bytes.byteLength !== BLOCK_SIZE) {
+            abortWith(
+              new CorruptDiskError("CORRUPT_DISK", `Short IDB block (${bytes.byteLength} B)`),
+            );
+            return;
+          }
+          out[i] = bytes;
+          if (--remaining === 0) setResult(out);
+        };
+      }
+    });
+  }
+
+  async readAhead(
+    address: BlockAddress,
+    maxBlocks: number,
+  ): Promise<readonly { readonly block: number; readonly bytes: Uint8Array }[]> {
+    this.assertOpen();
+    const endBlock = Math.min(BLOCKS_PER_EXTENT - 1, address.block + Math.max(1, maxBlocks) - 1);
+    return runTx<{ readonly block: number; readonly bytes: Uint8Array }[]>(
+      this.db,
+      "readonly",
+      undefined,
+      (store, setResult, abortWith) => {
+        const range = IDBKeyRange.bound(
+          ["block", address.extent, address.block],
+          ["block", address.extent, endBlock],
+        );
+        const keysReq = store.getAllKeys(range);
+        const valsReq = store.getAll(range);
+        let keys: unknown[] | undefined;
+        let vals: unknown[] | undefined;
+        const finish = (): void => {
+          if (!keys || !vals) return;
+          const out: { readonly block: number; readonly bytes: Uint8Array }[] = [];
+          let foundFirst = false;
+          for (let i = 0; i < keys.length && i < vals.length; i++) {
+            const k = keys[i] as [string, number, number];
+            const blk = k[2];
+            const raw = vals[i];
+            const bytes = toBytesOrUndefined(raw);
+            if (!bytes || bytes.byteLength !== BLOCK_SIZE) {
+              if (blk === address.block) {
+                abortWith(
+                  new CorruptDiskError("CORRUPT_DISK", `Short IDB block e${address.extent}:${blk}`),
+                );
+                return;
+              }
+              continue;
+            }
+            if (blk === address.block) foundFirst = true;
+            out.push({ block: blk, bytes });
+          }
+          if (!foundFirst) {
+            abortWith(
+              new CorruptDiskError(
+                "CORRUPT_DISK",
+                `Missing IDB block e${address.extent}:${address.block}`,
+              ),
+            );
+            return;
+          }
+          setResult(out);
+        };
+        keysReq.onsuccess = () => {
+          keys = keysReq.result as unknown[];
+          finish();
+        };
+        valsReq.onsuccess = () => {
+          vals = valsReq.result as unknown[];
+          finish();
+        };
+      },
+    );
   }
 
   async write(address: BlockAddress, bytes: Uint8Array): Promise<void> {
@@ -421,33 +520,4 @@ function maxSlotSequence(raw0: Uint8Array | undefined, raw1: Uint8Array | undefi
   if (s0) return s0.commitSequence;
   if (s1) return s1.commitSequence;
   return 0n;
-}
-
-async function acquireWorkspaceLock(
-  lockName: string,
-  unsafeSkipWebLockForTest: boolean,
-  onBusy: "error" | "wait",
-): Promise<(() => void) | undefined> {
-  if (unsafeSkipWebLockForTest) return undefined;
-  if (typeof navigator === "undefined" || !navigator.locks) {
-    throw new VfsErrnoError(
-      Errno.ENOTSUP,
-      "Web Locks API is required for exclusive IndexedDB workspace ownership",
-    );
-  }
-  return new Promise<() => void>((resolve, reject) => {
-    const reqOpts: LockOptions =
-      onBusy === "error" ? { mode: "exclusive", ifAvailable: true } : { mode: "exclusive" };
-    void navigator.locks
-      .request(lockName, reqOpts, (lock) => {
-        if (!lock) {
-          reject(new VfsErrnoError(Errno.EBUSY, "Workspace is open in another owner"));
-          return;
-        }
-        return new Promise<void>((release) => {
-          resolve(release);
-        });
-      })
-      .catch(reject);
-  });
 }

@@ -1,5 +1,5 @@
 import { DescriptorTable } from "../core/descriptors.js";
-import { MemFS } from "../fs/memory.js";
+import { TestVfs as MemFS } from "./vfs-test-fs.js";
 import { ProcessABI } from "../proc/abi.js";
 import { Worker } from "node:worker_threads";
 import { once } from "node:events";

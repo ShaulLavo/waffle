@@ -33,7 +33,7 @@ const { testSharedMemory } = await import("./shared-memory-platform.js");
 const options = {
   workers: { fs: new URL("browser/fs-worker.js", prepared) },
   filesystem: {
-    mode: "memory" as const,
+    storage: "memory" as const,
   },
 };
 assert.throws(() => api.createRuntime({ ...options, sharedMemory: testSharedMemory }), TypeError);

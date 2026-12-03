@@ -17,7 +17,10 @@
 //     session; too short to judge is not saturated.
 //
 // The session is also rejected, with a non-zero exit, when any bench run is rejected, misses an
-// expected scenario, metric or endpoint, or reports a non-finite value; when it comes from another
+// expected scenario or metric, or reports a non-finite value; when a scenario reports other
+// endpoint roles than it runs (exactly once each), an endpoint without a finite interval and CPU
+// measurement (unjudged, never saturated), or a transfer that moved other than the requested bytes
+// (bench/workload.ts transferBytes); when it comes from another
 // server or runtime than its role selects (support/role.ts, the calculation bench/run.ts reports),
 // or states another window, size or scenario list than the command asked for (bench/workload.ts);
 // and when any row lacks a ratio for every pair. Run it on a held host: a shared host's noise
@@ -33,7 +36,7 @@ import { writeFileSync } from "node:fs";
 import { describe } from "../support/describe.ts";
 import { serverRole } from "../support/role.ts";
 import { HEADROOM, MIN_HEADROOM_SECONDS } from "./load.ts";
-import { endpointCount, workload } from "./workload.ts";
+import { endpointRoles, transferBytes, workload } from "./workload.ts";
 
 interface Endpoint {
   readonly role?: string;
@@ -42,6 +45,7 @@ interface Endpoint {
 }
 interface Row {
   readonly scenario: string;
+  readonly bytes?: number;
   readonly mibPerSecond?: number;
   readonly cpuPerGiB?: number;
   readonly latencyMs?: { p50: number; p99: number };
@@ -109,25 +113,46 @@ const environment = (text: string | undefined) =>
 const candidate = environment(option("--candidate"));
 const baseline = environment(option("--baseline"));
 
+const finite = (value: unknown): value is number =>
+  typeof value === "number" && Number.isFinite(value);
+
 /**
- * A scenario's endpoints: every one it runs must be there and judged over at least
- * MIN_HEADROOM_SECONDS (else this throws), and the ones without headroom are returned.
+ * A scenario's endpoints: exactly the roles it runs, once each, each with a finite interval of at
+ * least MIN_HEADROOM_SECONDS and a finite CPU measurement (else this throws: a missing sample is
+ * unjudged, never saturated); the ones without headroom are returned.
  */
 function saturatedEndpoints(row: Row, label: string): Omit<Saturated, "pair">[] {
   const endpoints = row.endpoints ?? [];
-  const wanted = endpointCount(row.scenario);
-  if (endpoints.length !== wanted)
-    throw new Error(
-      `${label}: ${row.scenario} ${endpoints.length} of ${wanted} endpoints reported`,
-    );
-  const unjudged = endpoints.filter((entry) => !((entry.seconds ?? 0) >= MIN_HEADROOM_SECONDS));
+  const roles = JSON.stringify(endpoints.map((entry) => entry.role).sort());
+  const wanted = JSON.stringify(endpointRoles(row.scenario));
+  if (roles !== wanted)
+    throw new Error(`${label}: ${row.scenario} endpoints ${roles}, expected ${wanted} once each`);
+  const unjudged = endpoints.filter(
+    (entry) => !(finite(entry.seconds) && entry.seconds >= MIN_HEADROOM_SECONDS),
+  );
   if (unjudged.length)
     throw new Error(
       `${label}: ${row.scenario} intervals too short to judge headroom for ${unjudged.map((entry) => `${entry.role} (${entry.seconds} s)`).join(", ")}; use a larger --gib`,
     );
+  const unmeasured = endpoints.filter(
+    (entry) => !(finite(entry.mainCores) && entry.mainCores >= 0),
+  );
+  if (unmeasured.length)
+    throw new Error(
+      `${label}: ${row.scenario} has no CPU measurement for ${unmeasured.map((entry) => `${entry.role} (${entry.mainCores})`).join(", ")}, so its headroom is unjudged`,
+    );
   return endpoints
-    .filter((entry) => !((entry.mainCores ?? Infinity) < HEADROOM))
-    .map((entry) => ({ role: String(entry.role), thread: "main", cores: Number(entry.mainCores) }));
+    .filter((entry) => entry.mainCores! >= HEADROOM)
+    .map((entry) => ({ role: String(entry.role), thread: "main", cores: entry.mainCores! }));
+}
+
+/** Throws unless a transfer row moved exactly the bytes the requested workload runs. */
+function checkBytes(row: Row, label: string): void {
+  const wanted = transferBytes(row.scenario, requested.totalBytes);
+  if (wanted !== undefined && row.bytes !== wanted)
+    throw new Error(
+      `${label}: ${row.scenario} moved ${row.bytes} bytes, the workload is ${wanted}`,
+    );
 }
 
 /** Why a report's identity or workload is not the one this role asked for, or undefined. */
@@ -177,6 +202,7 @@ function bench(env: Record<string, string>, label: string, side: Side): Run {
   for (const scenario of scenarios) {
     const row = result.rows?.find((entry) => entry.scenario === scenario);
     if (!row) throw new Error(`${label}: no ${scenario} row`);
+    checkBytes(row, label);
     const busy = saturatedEndpoints(row, label);
     // A saturated baseline understates the baseline and inflates every ratio against it.
     if (busy.length && side === "baseline")

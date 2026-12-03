@@ -1,5 +1,5 @@
 import { filesystemIdentity } from "./descriptor-transport.js";
-import { isRevoked } from "../../fs/protocol.js";
+import { isVfsIdentityRevoked as isRevoked } from "../../vfs/runtime-bridge.js";
 import {
   reportProcessAdmission,
   type ProcessAdmissionEvent,

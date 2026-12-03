@@ -42,7 +42,7 @@ export interface GcMetrics {
   readonly reclamationDisabled: boolean;
 }
 
-export interface GcPinnedRevision {
+interface GcPinnedRevision {
   readonly fileBlocksRoot: DiskfsRoots["fileBlocks"];
   readonly pinnedPending: ReadonlyMap<bigint, Uint8Array>;
   readonly btree: CowBTree;
@@ -499,6 +499,9 @@ function sweepGcExtents(
 
   let blocksReclaimed = 0n;
   for (const iv of newlyFreed) blocksReclaimed += iv.blockCount;
+  for (const tail of truncatableTails) {
+    blocksReclaimed += BigInt(tail.oldBlockCount - tail.newBlockCount);
+  }
   return { newlyFreed, liveByExtent, truncatableTails, emptyActiveExtents, blocksReclaimed };
 }
 

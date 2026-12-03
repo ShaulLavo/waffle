@@ -157,9 +157,7 @@ async function alias(runtime: Runtime) {
   const connection = runtime.filesystem.fork();
   const client = new FilesystemClient(connection);
   try {
-    const root = await client.asyncCall("preopen", ["/"]);
-    const link = await client.asyncCall("resolve", [root, "test/host-alias", false]);
-    await client.asyncCall("symlink", [link, path("host")]);
+    await client.client.symlink(path("host"), "/test/host-alias");
   } finally {
     client.dispose();
     await runtime.filesystem.quiesce(connection);

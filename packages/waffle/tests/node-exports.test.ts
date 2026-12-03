@@ -17,16 +17,11 @@ test("Node resolves every documented Node package entry to prepared JavaScript",
     "./workers/preview1",
     "./workers/notification",
     "./workers/gpu",
-    "./workers/search",
-    "./workers/search-shard",
     "./testing/page-runner",
     "./testing/page-runner/page",
     "./testing/page-runner/playwright",
     "./testing/interrupt-browser-runner-control",
-    "./testing/storage-browser",
-    "./testing/opfs-storage-browser",
     "./testing/storage-runner",
-    "./testing/vfs-selector",
   ]);
   for (const key of browserOnly) {
     for (const target of Object.values(metadata.exports[key]!)) {
@@ -220,36 +215,13 @@ for (const [command, entry] of [
   });
 }
 
-test("installed workspace entry supports the public workspace stream contract", () => {
+test("installed workspace entry exports the public workspaces API and error classes", () => {
   const script = `
     import assert from "node:assert/strict";
-    import { openWorkspaceRead } from "@waffle-os/runtime/workspaces";
-    import * as fs from "@waffle-os/runtime/adapter/host";
-    import { MemFS } from "@waffle-os/runtime/adapter/node";
-    const seed = new MemFS();
-    seed.writeFile("/file", new Uint8Array([65, 66, 67]));
-    const backend = new fs.MemoryBackend(seed);
-    const pair = fs.createFilesystemConnection(undefined, { workspace: true });
-    const service = new fs.FilesystemService(backend);
-    service.connect(pair.server);
-    const client = new fs.FilesystemClient(pair.client);
-    const workspace = fs.createWorkspaceVfs(client);
-    try {
-      const opened = await openWorkspaceRead(workspace, "/file");
-      assert.equal(opened.kind, "ok");
-      const step = await opened.value.next();
-      assert.equal(step.kind, "chunk");
-      assert.deepEqual(Array.from(step.bytes), [65, 66, 67]);
-      assert.deepEqual(await opened.value.next(), { kind: "end" });
-      await opened.value.close();
-    } finally {
-      await workspace.close();
-      client.dispose();
-      await service.drainForOwner();
-      service.dispose();
-      pair.client.port.close();
-      pair.server.port.close();
-    }
+    import { createWorkspacesApi, UnsupportedFormatError, VfsError } from "@waffle-os/runtime/workspaces";
+    assert.equal(typeof createWorkspacesApi, "function");
+    assert.equal(typeof UnsupportedFormatError, "function");
+    assert.equal(typeof VfsError, "function");
   `;
   expect(() =>
     execFileSync("node", ["--input-type=module", "--eval", script], {

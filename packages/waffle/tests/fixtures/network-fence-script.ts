@@ -2,18 +2,16 @@
 import assert from "node:assert/strict";
 import { createRuntime } from "../../index.js";
 import { createRing } from "../../browser/net/ring.js";
-import { FilesystemClient } from "../../fs/client.js";
+import { VfsRuntimeClient } from "../../vfs/runtime-bridge.js";
 
 const worker = new URL("../../browser/fs-worker.ts", import.meta.url);
-const options = { workers: { fs: worker }, filesystem: { mode: "memory" as const } };
+const options = { workers: { fs: worker }, filesystem: { storage: "memory" as const } };
 const runtime = createRuntime(options);
 await runtime.filesystem.mkdirp("/run/sub");
 const network = await runtime.network();
-const admin = new FilesystemClient(runtime.filesystem.connect(runtime.filesystem.createIdentity()));
-const adminRoot = await admin.asyncCall("preopen", ["/"]);
 const identity = runtime.filesystem.createIdentity();
-const guest = new FilesystemClient(runtime.filesystem.connect(identity));
-await guest.asyncCall("preopen", ["/"]);
+const guest = new VfsRuntimeClient(runtime.filesystem.connect(identity));
+guest.preopen("/");
 const lease = await runtime.filesystem.directoryHandle("/");
 const helper = network.createHelper({
   ring: createRing(),
@@ -33,8 +31,11 @@ helper.handle({
 });
 await Atomics.waitAsync(cells, 0, 0).value;
 assert.equal(Atomics.load(cells, 1), 0);
-const sub = await admin.asyncCall("resolve", [adminRoot, "run/sub", false]);
-assert.equal(await admin.asyncCall("setMode", [sub.node, 0o500]), 0);
+// Remove write permission from the parent directory so scoped unlink-on-close fails with EACCES.
+const root = guest.preopen("/");
+const sub = guest.resolve(root, "run/sub");
+if (typeof sub === "number" || sub.node === undefined) throw Error("missing /run/sub");
+assert.equal(guest.setMode(sub.node, 0o500), 0);
 helper.dispose();
 lease.release();
 let failure: unknown;

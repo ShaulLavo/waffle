@@ -13,11 +13,10 @@ import { lifecycleModule } from "./threads-lifecycle-module.ts";
 import { serviceFixture } from "./threads-service-fixture.ts";
 import { shareFileResource, claimFileOffset } from "../core/open-file.ts";
 import {
-  retireRequestMemory,
-  requestMemoryRetired,
-  waitForFilesystemTransportRetirement,
-} from "../fs/request-memory.ts";
-import { createProcessFilesystemIdentity, wakeTransport } from "../fs/protocol.ts";
+  createProcessVfsIdentity,
+  isVfsIdentityRevoked,
+  wakeVfsLaneLost,
+} from "../vfs/runtime-bridge.ts";
 
 function terminalFixture() {
   const outcome = outcomeWord();
@@ -103,7 +102,7 @@ test("child proc_exit zero selects the process outcome without waiting for a par
     );
     const receipt = await value.service.quiesce();
     expect(await waitingSibling).toEqual({ kind: "error", errno: 11 });
-    expect(requestMemoryRetired(value.pair.client.requests)).toBe(true);
+    expect(isVfsIdentityRevoked(value.client.connection)).toBe(true);
     value.service.disposeCanonical(receipt, canonical);
     value.service.disposeCanonical(receipt, canonical);
     expect(disposals).toBe(1);
@@ -156,8 +155,8 @@ test("secondary return leaves process services and the canonical descriptor owne
         spans: [{ address: 64, length: 1 }],
       }),
     ).toEqual({ kind: "ok", value: 1 });
-    const watch = await value.client.watch(await value.client.asyncCall("preopen", ["/"]));
-    await watch.close();
+    const watch = value.client.watches.open(value.client.preopen("/"), false);
+    value.client.watches.close(watch);
   } finally {
     await value.dispose();
   }
@@ -177,8 +176,9 @@ for (const kind of ["initial", "secondary"] as const) {
   });
 }
 
-test("terminal cancellation retains the offset and FD pin until remote cold preparation retires", async () => {
+test("terminal cancellation fences a held cold read at once and its late reply cannot publish", async () => {
   const value = await serviceFixture();
+  const { connection } = value.client;
   try {
     const description = value.descriptors.get(value.fd)!.description;
     const pending = value.service.submit(value.call(), {
@@ -187,40 +187,34 @@ test("terminal cancellation retains the offset and FD pin until remote cold prep
       spans: [{ address: 64, length: 3 }],
     });
     await value.event("held");
-    const offset = shareFileResource(value.resource, value.pair.client);
-    let fenced = false;
-    const safety = value.service.quiesce().then((receipt) => {
-      fenced = true;
-      return receipt;
-    });
-    await value.service.submit(value.call(2), { kind: "close", fd: value.fd });
-    expect(fenced).toBe(false);
-    expect(Atomics.load(new Int32Array(offset), 0)).toBe(value.pair.client.owner);
-    expect(
-      Atomics.load(new Int32Array(value.pair.client.ownerStates), value.pair.client.owner),
-    ).toBe(1);
-    expect(requestMemoryRetired(value.pair.client.requests)).toBe(false);
+    const offset = shareFileResource(value.resource, connection);
+    expect(Atomics.load(new Int32Array(offset), 0)).toBe(connection.owner);
+    expect(Atomics.load(new Int32Array(connection.ownerStates), connection.owner)).toBe(1);
     expect(description.references).toBe(2);
-    value.send({ kind: "release" });
+    // Revocation fences the lane itself, so the receipt does not wait for the kernel to finish
+    // the read it still holds; the kernel owns every byte of filesystem state.
+    const safety = value.service.quiesce();
+    await value.service.submit(value.call(2), { kind: "close", fd: value.fd });
     expect(await pending).toEqual({ kind: "error", errno: 11 });
     await safety;
     expect(Atomics.load(new Int32Array(offset), 0)).toBe(0);
     expect(value.resource.offset).toBe(0);
-    expect(new Uint8Array(value.memory.buffer, 64, 3)).toEqual(new Uint8Array(3));
     expect(description.references).toBe(1);
-    expect(
-      Atomics.load(new Int32Array(value.pair.client.ownerStates), value.pair.client.owner),
-    ).toBe(2);
+    expect(Atomics.load(new Int32Array(connection.ownerStates), connection.owner)).toBe(2);
   } finally {
     await value.dispose();
   }
+  // Disposal released the held kernel read and drained the kernel: its reply never reached
+  // guest memory or the shared cursor.
+  expect(new Uint8Array(value.memory.buffer, 64, 3)).toEqual(new Uint8Array(3));
+  expect(value.resource.offset).toBe(0);
 });
 
 test("foreign offset contention cannot park sibling calls or terminal drain", async () => {
   const value = await serviceFixture();
   try {
-    const offset = shareFileResource(value.resource, value.pair.client);
-    const foreign = createProcessFilesystemIdentity(value.pair.client);
+    const offset = shareFileResource(value.resource, value.client.connection);
+    const foreign = createProcessVfsIdentity(value.client.connection);
     const resource = { ...value.resource };
     shareFileResource(resource, foreign, offset);
     const claim = claimFileOffset(resource);
@@ -245,33 +239,37 @@ test("foreign offset contention cannot park sibling calls or terminal drain", as
   }
 });
 
-test("failed transport retirement cannot become a successful service safety receipt", async () => {
+test("owner death during a held read cancels the call without publishing or stranding the cursor", async () => {
   const value = await serviceFixture();
+  const { connection } = value.client;
   try {
+    const offset = shareFileResource(value.resource, connection);
     const pending = value.service.submit(value.call(), {
       kind: "read",
       fd: value.fd,
       spans: [{ address: 64, length: 3 }],
     });
     await value.event("held");
-    retireRequestMemory(value.pair.client.requests, 29);
-    wakeTransport(value.pair.client);
-    void pending.catch(() => {});
-    const safety = value.service.quiesce();
-    const failure = await safety.catch((error: unknown) => error);
-    expect(failure).toBeInstanceOf(Error);
-    const result = await pending.catch((error: unknown) => error);
-    expect(result).toBeInstanceOf(Error);
-    await expect(waitForFilesystemTransportRetirement(value.pair.client)).rejects.toThrow();
-    expect(value.descriptors.get(value.fd)!.description.references).toBe(2);
+    expect(Atomics.load(new Int32Array(offset), 0)).toBe(connection.owner);
+    // The supervisor's owner-death wake: the lane turns owner-lost with the read still admitted.
+    wakeVfsLaneLost(connection);
+    expect(await pending).toEqual({ kind: "error", errno: 11 });
+    expect(isVfsIdentityRevoked(connection)).toBe(true);
+    await value.service.quiesce();
+    expect(Atomics.load(new Int32Array(offset), 0)).toBe(0);
+    expect(value.resource.offset).toBe(0);
+    expect(value.descriptors.get(value.fd)!.description.references).toBe(1);
     expect(
-      Atomics.load(new Int32Array(value.pair.client.ownerStates), value.pair.client.owner),
-    ).not.toBe(2);
+      await value.service.submit(value.call(), {
+        kind: "write",
+        fd: value.writerFd,
+        spans: [{ address: 64, length: 1 }],
+      }),
+    ).toEqual({ kind: "error", errno: 11 });
   } finally {
-    value.send({ kind: "release" });
-    const cleanup = await value.dispose().catch((error: unknown) => error);
-    expect(cleanup).toBeInstanceOf(Error);
+    await value.dispose();
   }
+  expect(new Uint8Array(value.memory.buffer, 64, 3)).toEqual(new Uint8Array(3));
 });
 
 test("entry catches explicit signals without changing the process outcome", async () => {

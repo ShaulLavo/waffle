@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { createRuntime, type RuntimeNetworkHelper } from "../index.js";
 import { NetHost } from "../browser/net/host.js";
 import { createRing } from "../browser/net/ring.js";
-import { FilesystemSection } from "../fs/protocol.js";
+import { FilesystemSection } from "../core/filesystem-section.js";
 
 function ignoreData() {}
 
@@ -11,10 +11,6 @@ const noFetch = async () => {
 };
 function create() {
   return createRuntime({
-    workers: { fs: new URL("../browser/fs-worker.ts", import.meta.url) },
-    filesystem: {
-      mode: "memory",
-    },
     processHost() {
       throw Error("Networking activated processes");
     },
@@ -315,6 +311,10 @@ test("runtime retains networking until filesystem quiescence and physical consum
   const stopGate = new Promise<void>((resolve) => {
     releaseStop = resolve;
   });
+  let markStopStarted = () => {};
+  const stopStarted = new Promise<void>((resolve) => {
+    markStopStarted = resolve;
+  });
   const identity = runtime.filesystem.createIdentity();
   const section = new FilesystemSection(identity);
   let entered = false;
@@ -336,6 +336,7 @@ test("runtime retains networking until filesystem quiescence and physical consum
       revoke() {},
       async stop() {
         stopping = true;
+        markStopStarted();
         await stopGate;
       },
     });
@@ -347,7 +348,7 @@ test("runtime retains networking until filesystem quiescence and physical consum
     expect(stopped).toEqual([]);
     section.exit();
     entered = false;
-    await Bun.sleep(10);
+    await stopStarted;
     expect(stopping).toBe(true);
     expect(stopped).toEqual([]);
     releaseStop();

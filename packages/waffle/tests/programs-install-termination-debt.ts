@@ -22,7 +22,7 @@ let drains = 0;
 const runtime = createRuntime({
   workers: { fs: new URL("../browser/fs-worker.ts", import.meta.url) },
   filesystem: {
-    mode: "memory",
+    storage: "memory",
   },
   processHost: (options) => new BrowserProcessBroker({ ...options, onError: stopReported.resolve }),
 });

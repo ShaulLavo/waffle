@@ -3,7 +3,7 @@ import { expect, test } from "bun:test";
 import { ResponseParser, type ResponseHead, serializeRequest } from "../browser/net/http1";
 import { MAX_RECORD } from "../browser/net/protocol";
 import { CAPACITY, RingReader, RingWriter, createRing } from "../browser/net/ring";
-import { MemFS } from "../fs/memory";
+import { TestVfs as MemFS } from "./vfs-test-fs.js";
 
 const encode = (s: string) => new TextEncoder().encode(s);
 const decode = (b: Uint8Array) => new TextDecoder().decode(b);

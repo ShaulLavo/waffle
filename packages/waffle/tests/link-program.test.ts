@@ -1,6 +1,6 @@
-import { expect, spyOn, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { Wasi } from "../core/wasi.js";
-import { MemFS } from "../fs/memory.js";
+import { TestVfs, createTestVfsPair } from "./vfs-test-fs.js";
 import {
   adoptLinkPlan,
   instantiateLinkPlan,
@@ -13,7 +13,6 @@ import {
 import { compileInterruptible } from "../interrupt/loader.js";
 import { bootstrap, type RuntimeWorkerRequest } from "../browser/worker.js";
 import type { ProcessContext } from "../proc/types.js";
-import { createFilesystemConnection } from "../fs/protocol.js";
 import { inspectProfile } from "../link/metadata.js";
 import { nodeWorkerTransfers } from "./fixtures/node-worker-transfers.js";
 
@@ -204,11 +203,18 @@ function source(): LinkPlanSource {
     reserve: "bun_core_alloc",
   };
 }
+const filesystems: TestVfs[] = [];
+afterEach(() => {
+  for (const fs of filesystems.splice(0)) fs.close();
+});
+
 function host(checkActive = () => {}, namespaces: WebAssembly.Imports = {}) {
+  const fs = new TestVfs();
+  filesystems.push(fs);
   const wasi = new Wasi({
     args: [],
     env: {},
-    fs: new MemFS(),
+    fs,
     preopens: {},
     stdout() {},
     stderr() {},
@@ -551,8 +557,8 @@ function linkedNodeWorkerScript(): string {
 (async()=>{
  const {bootstrap}=await import(${url("../browser/worker.ts")});
  const {linkedWorkerHooks}=await import(${url("../link/index.ts")});
- const {createFilesystemConnection}=await import(${url("../fs/protocol.ts")});
- const connection=createFilesystemConnection(), hooks=linkedWorkerHooks();
+ const {createTestVfsPair}=await import(${url("./vfs-test-fs.ts")});
+ const connection=createTestVfsPair(), hooks=linkedWorkerHooks();
  const compile=WebAssembly.compile; let compiles=0;
  WebAssembly.compile=(...args)=>{compiles++;return compile(...args)};
  await WebAssembly.compile(new Uint8Array([0,97,115,109,1,0,0,0]));
@@ -797,7 +803,7 @@ test("finish reentered by the final relocation clears linked table slots", async
       { ...input.libraries[0]!, source: side("errno", "GOT.mem", 4, { relocationCheck: true }) },
     ],
   });
-  const connection = createFilesystemConnection();
+  const connection = createTestVfsPair();
   const hooks = linkedWorkerHooks();
   const messages: unknown[] = [];
   let table: WebAssembly.Table | undefined;
@@ -1553,7 +1559,7 @@ async function rootAdmissionFixture() {
   const { ProcessTable } = await import("../proc/table.js");
   const { ExecutableRegistry } = await import("../proc/registry.js");
   const { createWorkerProcessTransport } = await import("../proc/worker-client.js");
-  const { createFilesystemIdentity } = await import("../fs/protocol.js");
+  const { createTestVfsIdentity } = await import("./vfs-test-fs.js");
   const { testReservations } = await import("./fixtures/shared-memory-platform.js");
   const reservations = testReservations();
   const identities = new ProcessIdentityAllocator();
@@ -1575,7 +1581,7 @@ async function rootAdmissionFixture() {
     },
   });
   const root = createWorkerProcessTransport({ identity: identities.buffer });
-  root.data = { filesystem: createFilesystemIdentity() };
+  root.data = { filesystem: createTestVfsIdentity() };
   try {
     await broker.adoptRuntimeRoot(root, { memory: [], stop() {} });
     return { broker, root, reservations };

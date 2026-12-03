@@ -79,73 +79,102 @@ function window(action: () => unknown): Window & { result: unknown } {
 export const fileTimeScenarios = {
   both(fs: FileSystem) {
     const h = fileTimesGuest(fs);
-    return ["file", "dir"].map((entry) => {
-      const before = h.pathTimes(entry);
-      const set = window(() => h.setPathTimes(entry, ATIME, MTIME, ATIM | MTIM));
-      return { before, set, after: h.pathTimes(entry) };
-    });
+    try {
+      return ["file", "dir"].map((entry) => {
+        const before = h.pathTimes(entry);
+        const set = window(() => h.setPathTimes(entry, ATIME, MTIME, ATIM | MTIM));
+        return { before, set, after: h.pathTimes(entry) };
+      });
+    } finally {
+      h.dispose();
+    }
   },
   alone(fs: FileSystem) {
     const h = fileTimesGuest(fs);
-    const errnos = [h.setPathTimes("file", ATIME, MTIME, ATIM | MTIM)];
-    errnos.push(h.setPathTimes("file", ATIME + 1n, 0n, ATIM));
-    const pathAtime = h.pathTimes("file");
-    errnos.push(h.setPathTimes("file", 0n, MTIME + 1n, MTIM));
-    const pathMtime = h.pathTimes("file");
-    const fd = h.open("file");
-    errnos.push(h.setFdTimes(fd, ATIME + 2n, 0n, ATIM));
-    const fdAtime = h.fdTimes(fd);
-    errnos.push(h.setFdTimes(fd, 0n, MTIME + 2n, MTIM));
-    const fdMtime = h.fdTimes(fd);
-    h.dispose();
-    return { errnos, pathAtime, pathMtime, fdAtime, fdMtime };
+    try {
+      const errnos = [h.setPathTimes("file", ATIME, MTIME, ATIM | MTIM)];
+      errnos.push(h.setPathTimes("file", ATIME + 1n, 0n, ATIM));
+      const pathAtime = h.pathTimes("file");
+      errnos.push(h.setPathTimes("file", 0n, MTIME + 1n, MTIM));
+      const pathMtime = h.pathTimes("file");
+      const fd = h.open("file");
+      errnos.push(h.setFdTimes(fd, ATIME + 2n, 0n, ATIM));
+      const fdAtime = h.fdTimes(fd);
+      errnos.push(h.setFdTimes(fd, 0n, MTIME + 2n, MTIM));
+      const fdMtime = h.fdTimes(fd);
+      return { errnos, pathAtime, pathMtime, fdAtime, fdMtime };
+    } finally {
+      h.dispose();
+    }
   },
   now(fs: FileSystem) {
     const h = fileTimesGuest(fs);
-    const errnos = [h.setPathTimes("file", ATIME, MTIME, ATIM | MTIM)];
-    const mtimeNow = window(() => h.setPathTimes("file", 1n, 1n, MTIM_NOW));
-    const afterMtime = h.pathTimes("file");
-    const fd = h.open("file");
-    const atimeNow = window(() => h.setFdTimes(fd, 1n, 1n, ATIM_NOW));
-    const afterAtime = h.fdTimes(fd);
-    h.dispose();
-    return { errnos, mtimeNow, afterMtime, atimeNow, afterAtime };
+    try {
+      const errnos = [h.setPathTimes("file", ATIME, MTIME, ATIM | MTIM)];
+      const mtimeNow = window(() => h.setPathTimes("file", 1n, 1n, MTIM_NOW));
+      const afterMtime = h.pathTimes("file");
+      const fd = h.open("file");
+      const atimeNow = window(() => h.setFdTimes(fd, 1n, 1n, ATIM_NOW));
+      const afterAtime = h.fdTimes(fd);
+      return { errnos, mtimeNow, afterMtime, atimeNow, afterAtime };
+    } finally {
+      h.dispose();
+    }
   },
   invalid(fs: FileSystem) {
     const h = fileTimesGuest(fs);
-    const set = h.setPathTimes("file", ATIME, MTIME, ATIM | MTIM);
-    const before = h.pathTimes("file");
-    const errnos = [ATIM | ATIM_NOW, MTIM | MTIM_NOW, 16, 0].map((flags) =>
-      h.setPathTimes("file", 1n, 1n, flags),
-    );
-    return { set, before, errnos, after: h.pathTimes("file") };
+    try {
+      const set = h.setPathTimes("file", ATIME, MTIME, ATIM | MTIM);
+      const before = h.pathTimes("file");
+      const errnos = [ATIM | ATIM_NOW, MTIM | MTIM_NOW, 16, 0].map((flags) =>
+        h.setPathTimes("file", 1n, 1n, flags),
+      );
+      return { set, before, errnos, after: h.pathTimes("file") };
+    } finally {
+      h.dispose();
+    }
   },
   largest(fs: FileSystem) {
     const h = fileTimesGuest(fs);
-    // An i64 argument carries the unsigned time; -1n is 2^64 - 1.
-    const errno = h.setPathTimes("file", -1n, -2n, ATIM | MTIM);
-    return { errno, after: h.pathTimes("file") };
+    try {
+      // An i64 argument carries the unsigned time; -1n is 2^64 - 1.
+      const errno = h.setPathTimes("file", -1n, -2n, ATIM | MTIM);
+      return { errno, after: h.pathTimes("file") };
+    } finally {
+      h.dispose();
+    }
   },
   /** Persistence: set nanosecond times on /file and /dir. */
   persist(fs: FileSystem) {
     const h = fileTimesGuest(fs);
-    const fd = h.open("file");
-    const errnos = [
-      h.setFdTimes(fd, ATIME, MTIME, ATIM | MTIM),
-      h.setPathTimes("dir", ATIME + 1n, MTIME + 1n, ATIM | MTIM),
-    ];
-    const seen = { errnos, file: h.pathTimes("file"), dir: h.pathTimes("dir") };
-    h.dispose();
-    return seen;
+    try {
+      const fd = h.open("file");
+      const errnos = [
+        h.setFdTimes(fd, ATIME, MTIME, ATIM | MTIM),
+        h.setPathTimes("dir", ATIME + 1n, MTIME + 1n, ATIM | MTIM),
+      ];
+      const seen = { errnos, file: h.pathTimes("file"), dir: h.pathTimes("dir") };
+      return seen;
+    } finally {
+      h.dispose();
+    }
   },
   /** Persistence: change only the atime of /file. */
   atimeOnly(fs: FileSystem) {
     const h = fileTimesGuest(fs);
-    return { errno: h.setPathTimes("file", ATIME + 5n, 0n, ATIM), file: h.pathTimes("file") };
+    try {
+      return { errno: h.setPathTimes("file", ATIME + 5n, 0n, ATIM), file: h.pathTimes("file") };
+    } finally {
+      h.dispose();
+    }
   },
   read(fs: FileSystem) {
     const h = fileTimesGuest(fs);
-    return { file: h.pathTimes("file"), dir: h.pathTimes("dir") };
+    try {
+      return { file: h.pathTimes("file"), dir: h.pathTimes("dir") };
+    } finally {
+      h.dispose();
+    }
   },
 } satisfies Record<string, (fs: FileSystem) => unknown>;
 export type FileTimeScenario = keyof typeof fileTimeScenarios;

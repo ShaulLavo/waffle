@@ -1,5 +1,5 @@
 import type { SharedControlGrant } from "../memory/control.js";
-import type { FilesystemConnection } from "../fs/protocol.js";
+import type { VfsConnection as FilesystemConnection } from "../vfs/runtime-bridge.js";
 import type { WorkerProcessTransport } from "../proc/worker-client.js";
 import type { CallKey, ThreadOperation, ThreadResult } from "./protocol.js";
 
@@ -14,6 +14,8 @@ export interface ThreadServiceRequest {
 }
 export type ThreadServiceCommand =
   | ThreadServiceRequest
+  | { kind: "thread-lane"; tid: number; filesystem: FilesystemConnection }
+  | { kind: "retire-lane"; tid: number }
   | { kind: "call"; call: CallKey; request: ThreadOperation; id: number }
   | { kind: "drain" | "dispose"; id: number };
 export type ThreadServiceEvent =

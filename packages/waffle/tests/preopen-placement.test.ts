@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { Wasi, type WasiOptions } from "../core/wasi.ts";
 import { RIGHTS_SET_MODE } from "../core/rights.ts";
 import { DescriptorTable, OpenDescription } from "../core/descriptors.ts";
-import { MemFS } from "../fs/memory.ts";
+import { TestVfs as MemFS } from "./vfs-test-fs.js";
 import {
   createWorkerProcessTransport,
   WorkerProcessClient,
@@ -145,11 +145,15 @@ test("moved preopens preserve names, rights and lifetime while inherited files s
   fs.writeFile("/file", "abcd");
   let retained = 0,
     released = 0;
-  fs.retain = () => {
+  const origRetain = fs.retain.bind(fs);
+  const origRelease = fs.release.bind(fs);
+  fs.retain = (handle) => {
     retained++;
+    origRetain(handle);
   };
-  fs.release = () => {
+  fs.release = (handle) => {
     released++;
+    origRelease(handle);
   };
   const parent = new Wasi(options(fs));
   const child = new Wasi({ ...options(fs), reservedFds: [3] });

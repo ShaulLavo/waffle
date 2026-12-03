@@ -15,7 +15,7 @@ import { ripgrep } from "@waffle-os/ripgrep";
 
 const session = new ProgramSession();
 await session.open({
-  filesystem: { mode: "fast", name: "workspace", whenBusy: "wait" },
+  filesystem: { storage: "indexeddb", name: "workspace", onBusy: "wait" },
   programs: { onDemand: [ripgrep] },
 });
 await session.preload("rg");
@@ -73,8 +73,9 @@ Silence leaves pending work pending; it cannot turn an unknown catalog into an e
 one or prove that an operation stopped.
 
 If your application already has startup budgets, retain its phase rules. Waiting for
-the writer lock is ownership contention. Start or rearm the post-lock budget from
-`filesystem-lock-acquired`, not from the beginning of the lock wait. Use actual
+the workspace lease is ownership contention, and the filesystem reports `opening` for
+the whole wait. Start or rearm the post-lease budget from the filesystem's `ready`
+stage, not from the beginning of the wait. Use actual
 preparation progress for a program-loading budget. A reported deadline or no-progress
 notice is separate from disposal completion and must not release ownership. See
 [startup observations](../runtime-startup.md) for each stage's exact meaning.

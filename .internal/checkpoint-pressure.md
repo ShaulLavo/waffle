@@ -1,5 +1,7 @@
 # Bounded checkpoint capture
 
+This note describes the legacy `packages/waffle/fs/` filesystem, which the VFS kernel cutover deleted. The code survives only in git history, and nothing here describes `packages/waffle/vfs/`.
+
 `PersistentBackend` limits retained checkpoint work before copying file bytes or
 namespace entries. This is checkpoint admission, not all-writer dirty admission.
 FAST still acknowledges memory writes before durability, and its public

@@ -152,7 +152,10 @@ test("concurrent running backends validate by backend and deduplicate exact allo
   const send = (body: Body) => collector.receive({ run: "run", doc: "doc", seq: seq++, ...body });
   send({ kind: "hello", token: "token", group: "both" });
   for (const id of ids) send({ kind: "case-start", caseId: id });
-  const database = { kind: "indexeddb", name: "bun-wasm-storage-test-run-x-128" } as const;
+  const database = {
+    kind: "indexeddb",
+    name: "waffle-diskfs-bun-wasm-storage-test-run-x-1",
+  } as const;
   const directory = { kind: "opfs-directory", name: opfs("bun-wasm-opfs-test-run-y") } as const;
   send({ kind: "allocation", entry: database });
   send({ kind: "allocation", entry: directory });
@@ -161,8 +164,9 @@ test("concurrent running backends validate by backend and deduplicate exact allo
   expect(state.messages).toHaveLength(6);
 });
 for (const entry of [
-  { kind: "indexeddb", name: "bun-wasm-storage-test-other-x" },
-  { kind: "indexeddb", name: "bun-wasm-opfs-test-run-x" },
+  { kind: "indexeddb", name: "waffle-diskfs-bun-wasm-storage-test-other-x" },
+  { kind: "indexeddb", name: "waffle-diskfs-bun-wasm-opfs-test-run-x" },
+  { kind: "indexeddb", name: "bun-wasm-storage-test-run-x" },
   { kind: "opfs-directory", name: opfs("bun-wasm-opfs-test-other-x") },
   { kind: "opfs-directory", name: opfs("bun-wasm-storage-test-run-x") },
   { kind: "opfs-directory", name: `${opfs("bun-wasm-opfs-test-run-x")}=` },
@@ -182,8 +186,6 @@ for (const command of commands) {
       budgets = adapter.budgets(1);
     const expected = {
       notification: { case: 60_000, run: 450_000 },
-      "search-executor": { case: 600_000, run: 990_000 },
-      "fs-socket-attachment": { case: 60_000, run: 450_000 },
       "guest-watch": { case: 120_000, run: 510_000 },
     }[command.suite];
     expect(budgets.case).toBe(expected.case);

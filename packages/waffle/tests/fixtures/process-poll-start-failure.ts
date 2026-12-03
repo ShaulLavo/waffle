@@ -1,6 +1,6 @@
 import { parentPort, workerData } from "node:worker_threads";
 import { DescriptorTable } from "../../core/descriptors.js";
-import { MemFS } from "../../fs/memory.js";
+import { noFilesystem } from "./no-filesystem.js";
 import { ProcessABI } from "../../proc/abi.js";
 import { controlLoad, controlWait } from "../../proc/control.js";
 import {
@@ -32,7 +32,7 @@ const abi = new ProcessABI({
   processIdentity: service.processIdentity,
   memory,
   descriptors,
-  fs: new MemFS(),
+  fs: noFilesystem(),
   pid: service.pid,
   service,
   signals: service.signals,

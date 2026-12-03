@@ -12,7 +12,7 @@ test("the default runtime boots its filesystem and runs installed programs", asy
   const runtime = createRuntime();
   try {
     await runtime.filesystem.ready();
-    expect(runtime.filesystem.vfs.mode).toBe("memory");
+    expect(runtime.filesystem.vfs.storage).toBe("memory");
     expect(runtime.filesystem.state.lockGrantedAt).toBeUndefined();
     await runtime.filesystem.writeFile("/hello", "héllo");
     expect(await runtime.filesystem.readText("/hello")).toBe("héllo");
