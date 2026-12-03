@@ -321,3 +321,38 @@ In the same Chromium run, the separate reporter control `page-unresponsive` fail
 `expected page-unresponsive, got [{"group":"list","category":"host","detail":"Error: navigation
 timed out"}]`. It runs through the reporter, not the host-storage controls, so reproducing it
 needs its own control filter.
+
+## Relay WebTransport browser rows, 2026-12-03
+
+Seen in `packages/waffle-relay` `test:conformance:webtransport` (Chromium, TypeScript server) on
+the PC heavy runner, while #785 was in review.
+
+**Generic writable stop after a header rejection.** `g5.wt.negative-not-allowlisted` failed once in
+17 full browser runs, and `g2.wt.missing-window` once in 4 more with the host load average at 40 to
+50. Run alone, `g5.wt.negative-not-allowlisted` passed 25 of 25 and then 20 of 20, while
+`g2.wt.missing-window` failed 1 of 20 with the same signature at a load average near 40. In both, the header write succeeded, the rejection reply
+and FIN arrived (`readable: "fin"`), and the writable side ended with
+`stopped:NetworkError: The stream was aborted by the remote server` instead of `stopped:1`, so the
+shared `expectServerEnded` check failed. In a net log of 11 full runs (no repeat), every
+STOP_SENDING and RESET_STREAM the browser received carried a mapped WebTransport code (1 to 4).
+So the server sends its code, and Chromium sometimes surfaces the stop without it.
+
+`g1.wt.limit` looked similar, but it has a different, confirmed cause, fixed in #785: the stop
+arrived before the header write left the browser, and the readable side's RESET_STREAM carried the
+code. That fallback (`resetOnWriteFailure`) does not apply to these two rows: their write did not
+fail, and their readable side ended with FIN, so it carries no code. The rows are not loosened.
+
+Hypothesis: Chromium delivers the remote stop to the writable as a generic abort when it races the
+stream's teardown after FIN. Next step: run the browser suite with `--log-net-log` until one of
+these rows fails, then compare the failing stream's STREAM, FIN, ACK and STOP_SENDING order with a
+passing one.
+
+**Chromium renderer SIGSEGV.** `g6.client.paused-reader-webtransport` (published client, 1 MiB
+push into a paused 16 KiB reader) ended two of four full runs with `FATAL ... evaluate: Target
+crashed` at a host load average of 40 to 50. It passed in about 20 earlier full runs. systemd
+recorded both crashes as `chrome-headless-shell` 1248 `--type=renderer` SIGSEGV (`SEGV_MAPERR`),
+at 08:55:00 and 08:57:20 on 2026-12-03, with an identical stack whose top frame is
+`chrome-headless-shell+0x787d8a3`. No OOM kill was logged. The earlier renderer crash in the 64 MiB
+WebTransport download has the same signature. Root-causing it is a separate task, required before
+S4. A one-off `Target crashed` in `g1.client.slow-half-close-webtransport` came from the same 11-run
+loop as the net log; no core was kept for it.
