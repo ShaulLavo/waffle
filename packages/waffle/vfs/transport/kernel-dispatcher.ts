@@ -171,6 +171,7 @@ function callersEqual(a: CallerContext, b: CallerContext): boolean {
 }
 
 function decodeOpenAccess(flags: number): OpenOptions["access"] {
+  if ((flags & OpenFlagBit.SEARCH) !== 0) return "search";
   const r = (flags & OpenFlagBit.READ) !== 0;
   const w = (flags & OpenFlagBit.WRITE) !== 0;
   if (r && w) return "readwrite";

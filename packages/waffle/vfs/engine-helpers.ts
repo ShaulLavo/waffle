@@ -786,6 +786,7 @@ export async function resolveParentAndLeafTarget<
 }
 
 function accessMaskFor(access: OpenOptions["access"]): number {
+  if (access === "search") return ACCESS_EXEC;
   if (access === "read") return ACCESS_READ;
   if (access === "write") return ACCESS_WRITE;
   return ACCESS_READ | ACCESS_WRITE;
@@ -804,7 +805,10 @@ export function validateOpenTarget(params: {
   if (params.inode.kind === "symlink") {
     throw new VfsErrnoError(Errno.ELOOP, "Cannot open symlink directly with noFollow");
   }
-  if (params.options.directory && params.inode.kind !== "directory") {
+  if (
+    (params.options.directory || params.options.access === "search") &&
+    params.inode.kind !== "directory"
+  ) {
     throw new VfsErrnoError(Errno.ENOTDIR, "O_DIRECTORY requires a directory target");
   }
   if (params.inode.kind === "directory" && (wantsWrite || params.options.truncate)) {

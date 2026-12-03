@@ -804,16 +804,20 @@ export class VfsKernelWorkerHost {
     const onBootstrapAbort = () => {
       opened.abort?.(abortError(openSignal, "Diskfs bootstrap cancelled"));
     };
-    openSignal.addEventListener("abort", onBootstrapAbort, { once: true });
     try {
-      if (openSignal.aborted) onBootstrapAbort();
-      openingDriver = DiskfsDriver.open(opened.disk, {
-        volumeId: `diskfs:${workspace}`,
-        formatIfEmpty: !spec.readOnly,
-        uid: DEFAULT_GUEST_UID,
-        gid: DEFAULT_GUEST_GID,
-      });
-      driver = await raceAbort(openingDriver, openSignal, "Diskfs bootstrap cancelled");
+      openSignal.addEventListener("abort", onBootstrapAbort, { once: true });
+      try {
+        if (openSignal.aborted) onBootstrapAbort();
+        openingDriver = DiskfsDriver.open(opened.disk, {
+          volumeId: `diskfs:${workspace}`,
+          formatIfEmpty: !spec.readOnly,
+          uid: DEFAULT_GUEST_UID,
+          gid: DEFAULT_GUEST_GID,
+        });
+        driver = await raceAbort(openingDriver, openSignal, "Diskfs bootstrap cancelled");
+      } finally {
+        openSignal.removeEventListener("abort", onBootstrapAbort);
+      }
       if (this.disposed || openSignal.aborted) {
         throw new VfsErrnoError(Errno.ECANCELED, "VFS Kernel Worker disposed");
       }
@@ -822,7 +826,7 @@ export class VfsKernelWorkerHost {
       this.serveTakeover();
       return info;
     } catch (error) {
-      if (openSignal.aborted) onBootstrapAbort();
+      if (!driver && openSignal.aborted) onBootstrapAbort();
       // A refused or cancelled mount releases the workspace lock now, not at runtime disposal.
       if (driver) await driver.release().catch(() => {});
       else
@@ -832,8 +836,6 @@ export class VfsKernelWorkerHost {
         );
       await opened.close().catch(() => {});
       throw error;
-    } finally {
-      openSignal.removeEventListener("abort", onBootstrapAbort);
     }
   }
 

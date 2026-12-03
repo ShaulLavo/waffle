@@ -42,7 +42,8 @@ function decodeOpenAtOptions(flags: number, mode: number): OpenOptions {
   const wantRead = (flags & OpenFlagBit.READ) !== 0;
   const wantWrite = (flags & OpenFlagBit.WRITE) !== 0;
   let access: OpenOptions["access"] = "read";
-  if (wantRead && wantWrite) access = "readwrite";
+  if ((flags & OpenFlagBit.SEARCH) !== 0) access = "search";
+  else if (wantRead && wantWrite) access = "readwrite";
   else if (wantWrite) access = "write";
   return {
     access,
@@ -71,7 +72,7 @@ async function handleOpenAt(
 ): Promise<void> {
   const proc = host.processTable.requireProcess(pid);
   const dirFd = Number(req.arg0);
-  const dirEntry = proc.fds.require(dirFd, FD_RIGHT_READ);
+  const dirEntry = proc.fds.require(dirFd, FD_RIGHT_STAT);
   if (dirEntry.ofd.resource.kind === "dir_cap") {
     await handleOpenAtDirCap(host, proc, dirEntry.ofd, req);
     return;

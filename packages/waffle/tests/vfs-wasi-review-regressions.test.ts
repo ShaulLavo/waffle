@@ -701,7 +701,8 @@ describe("cooperative resolution edge cases", () => {
       readableLease.release();
     }
 
-    // Creating a file inside a write+execute (0o300, no read) parent must also succeed.
+    // Creating a file inside a write+execute (0o300, no read) parent pins the resolved directory
+    // inode across a rename + replacement between lookup and create.
     const createLease = fs.resolveCooperative(root, "wx-only/created.txt", true, {
       expectedAlias: null,
       machineId: false,
@@ -712,9 +713,22 @@ describe("cooperative resolution edge cases", () => {
     try {
       expect(createLease.result.kind).toBe("inode");
       if (createLease.result.kind !== "inode") throw new Error("expected inode result");
+      // Rename the original 0o300 directory away and place a fresh replacement at `/wx-only`.
+      const srcDir = fs.resolve(root, "wx-only", false, true);
+      const dstDir = fs.resolve(root, "wx-moved", false, true);
+      if (typeof srcDir === "number" || typeof dstDir === "number") {
+        throw new Error("resolve rename targets");
+      }
+      expect(fs.rename(srcDir, dstDir)).toBe(0);
+      fs.mkdirp("/wx-only");
       const created = fs.create(createLease.result, "file", true);
       expect(typeof created).toBe("number");
       if (typeof created === "number") fs.release(created);
+      // The new file must land in the original moved directory inode, not the replacement.
+      const inOriginal = fs.resolve(root, "wx-moved/created.txt", false, true);
+      expect(typeof inOriginal !== "number" && inOriginal.node !== undefined).toBe(true);
+      const inReplacement = fs.resolve(root, "wx-only/created.txt", false, true);
+      expect(typeof inReplacement !== "number" && inReplacement.node === undefined).toBe(true);
     } finally {
       createLease.release();
     }
