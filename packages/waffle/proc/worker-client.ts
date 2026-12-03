@@ -31,12 +31,15 @@ import {
 import { spawnError, startFailure } from "./start-failure.js";
 import { describeStartError } from "./start-diagnostic.ts";
 import { MAX_ACCESS_REQUESTS } from "./access.js";
-import { controlCas, controlLoad, controlStore } from "./control.js";
+import { controlCas, controlLoad, controlStore, controlWait } from "./control.js";
+import { OwnerRequest, OwnerRequestLane, OwnerSpawnFlags } from "./owner-request.js";
+import { serveGroupRequest } from "./process-groups.js";
 import {
   createDirectory,
   beginDirectoryAdmission,
   directoryState,
   findDirectoryProcess,
+  directoryLogicalMembers,
   directorySlots,
   directoryJob,
   findDirectoryJob,
@@ -80,6 +83,7 @@ import {
   checkedProcessCwd,
   snapshotSpawnWorker,
   checkedProcessKind,
+  checkedSpawnAttributes,
   type ProcessKind,
   type LogicalProcessIdentity,
   type ProcessExit,
@@ -189,6 +193,14 @@ export type WorkerProcessMessage =
       operation: "access-cancel";
       transport: WorkerProcessTransport;
       request: WorkerAccessRequest;
+    }
+  | {
+      /** One synchronous owner turn; see proc/owner-request.ts. */
+      type: "runtime-proc";
+      operation: "request";
+      transport: WorkerProcessTransport;
+      lane: SharedArrayBuffer;
+      id: number;
     };
 
 export const workerProcessState = directoryState;
@@ -318,6 +330,11 @@ export interface WorkerProcessClientOptions {
   createPipe?(): readonly [Stream, Stream];
   createPty?(cols: number, rows: number): readonly [Stream, Stream];
   onError?(error: unknown): void;
+  /**
+   * A guest Worker blocks on the process wake while the page owner serves its request lane.
+   * A client in the owner's own realm never blocks: it runs the owner's turn directly.
+   */
+  blocking?: boolean;
 }
 function snapshotSpawnRequest(
   request: SpawnRequest,
@@ -335,6 +352,7 @@ function snapshotSpawnRequest(
     ...(jobLifetime === undefined ? {} : { jobLifetime }),
     fds: request.fds.map((binding) => ({ ...binding })),
     ...snapshotSpawnWorker(request.worker),
+    ...checkedSpawnAttributes(request),
   };
 }
 /** Synchronous guest-side process service; only notifications cross the message boundary. */
@@ -349,6 +367,7 @@ export class WorkerProcessClient {
   private readonly initialCwd: string;
   private accesses?: Map<number, Int32Array>;
   private nextAccess = 1;
+  private lane?: OwnerRequestLane;
   constructor(readonly options: WorkerProcessClientOptions) {
     const state = workerProcessState(options.transport);
     this.pid = state.pid;
@@ -625,6 +644,7 @@ export class WorkerProcessClient {
   private reserveSpawnIntent(parentPid: number, request: SpawnRequest): number {
     this.admit();
     const processKind = checkedProcessKind(request.processKind);
+    checkedSpawnAttributes({ ...request, processKind });
     const checkImage = () => {
       const state = workerProcessState(this.options.transport);
       if (
@@ -690,6 +710,9 @@ export class WorkerProcessClient {
       checkImage();
       const group = directoryJob(child.directory, workerProcessState(child).jobSlot);
       checkDirectoryJobAdmission(child.directory, group);
+      // The page owner fixes membership and makes the child a group-signal target before
+      // this spawn can return its pid. Worker launch stays asynchronous.
+      this.reserveMembership(child, snapshot);
       publishing = true;
       this.options.postMessage({
         type: "runtime-proc",
@@ -720,6 +743,92 @@ export class WorkerProcessClient {
       }
     }
     return pid;
+  }
+  private reserveMembership(child: WorkerProcessTransport, request: SpawnRequest): void {
+    let flags = 0;
+    if (request.pgroup !== undefined) flags |= OwnerSpawnFlags.SETPGROUP;
+    if (request.setsid) flags |= OwnerSpawnFlags.SETSID;
+    const result = this.ownerRequest(OwnerRequest.SPAWN, [
+      child.slot,
+      child.pid,
+      flags,
+      request.pgroup ?? 0,
+    ]);
+    if (result < 0) throw new ProcessError(-result, "spawn membership was refused");
+  }
+  /**
+   * One request to the page owner, answered within one owner turn. A Worker waits on the
+   * process wake, which signal publication also notifies, so a fatal signal ends the wait.
+   */
+  private ownerRequest(opcode: number, args: readonly number[]): number {
+    if (!this.options.blocking)
+      return serveGroupRequest(this.options.transport, { id: 0, opcode, args }, (targets, signal) =>
+        this.deliver(targets, signal, true),
+      );
+    const lane = (this.lane ??= new OwnerRequestLane());
+    const id = lane.publish(opcode, args);
+    try {
+      this.options.postMessage({
+        type: "runtime-proc",
+        operation: "request",
+        transport: this.options.transport,
+        lane: lane.buffer,
+        id,
+      });
+    } catch (error) {
+      lane.cancel(id);
+      throw error;
+    }
+    for (;;) {
+      const sequence = atomicsLoad(this.wake, 0);
+      const result = lane.result(id);
+      if (result !== undefined) return result;
+      // A lost cancellation means the owner claimed it and finishes without yielding.
+      if (readOutcome(this.signals.outcome) && lane.cancel(id))
+        throw new ProcessError(ProcessErrno.SRCH, "process has exited");
+      controlWait(this.wake, 0, sequence);
+    }
+  }
+  /** POSIX setpgid(pid, pgid); zero selects the caller. */
+  setpgid(callerPid: number, pid: number, pgid: number): number {
+    this.admit();
+    if (callerPid !== this.pid) throw new ProcessError(ProcessErrno.SRCH, "invalid process");
+    return this.ownerRequest(OwnerRequest.SETPGID, [pid, pgid]);
+  }
+  setsid(callerPid: number): number {
+    this.admit();
+    if (callerPid !== this.pid) throw new ProcessError(ProcessErrno.SRCH, "invalid process");
+    return this.ownerRequest(OwnerRequest.SETSID, []);
+  }
+  /** kill(-pgid, signal); pgid zero is the caller's own group. */
+  killGroup(callerPid: number, pgid: number, signal: number): number {
+    this.admit();
+    if (callerPid !== this.pid) throw new ProcessError(ProcessErrno.SRCH, "invalid process");
+    return this.ownerRequest(OwnerRequest.KILL_GROUP, [pgid, checkedKillSignal(signal)]);
+  }
+  /** Reads the owner-written membership word; zero selects the caller. */
+  private membership(callerPid: number, pid: number, index: 0 | 1): number {
+    this.admit();
+    if (callerPid !== this.pid) throw new ProcessError(ProcessErrno.SRCH, "invalid process");
+    if (pid < 0) throw new ProcessError(ProcessErrno.INVAL, "invalid process id");
+    if (pid === 0 || pid === this.processIdentity.pid)
+      return controlLoad(workerProcessState(this.options.transport).membership, index);
+    const rows = directoryLogicalMembers(this.options.transport.directory, pid);
+    for (let row = 0; row < rows.length; row++) {
+      try {
+        const value = controlLoad(rows[row]!.membership, index);
+        if (value !== 0) return value;
+      } catch (error) {
+        if (!isCollectedProcess(error)) throw error;
+      }
+    }
+    throw new ProcessError(ProcessErrno.SRCH, `unknown process ${pid}`);
+  }
+  getpgid(callerPid: number, pid: number): number {
+    return this.membership(callerPid, pid, 0);
+  }
+  getsid(callerPid: number, pid: number): number {
+    return this.membership(callerPid, pid, 1);
   }
   private releaseUncertainSpawn(transfer: WorkerSpawnTransfer | undefined): void {
     try {
@@ -1009,7 +1118,7 @@ export class WorkerProcessClient {
     this.deliver(targets, sig, true);
   }
   private deliver(
-    targets: { slot: number; pid: number; parentPid: number; signals: SignalTransport }[],
+    targets: readonly { slot: number; pid: number; parentPid: number; signals: SignalTransport }[],
     signal: number,
     collective = false,
   ): void {

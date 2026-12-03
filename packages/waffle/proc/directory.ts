@@ -51,7 +51,11 @@ const PROCESS_ID = 79 + START_DIAGNOSTIC_WORDS;
 const PROCESS_PARENT = PROCESS_ID + 1;
 const PROCESS_KIND = PROCESS_ID + 2;
 const IMAGE_ADMISSION = PROCESS_ID + 3;
-const PROCESS_WORDS = PROCESS_ID + 4;
+// POSIX membership: logical pids of the process group and session leaders. Zero until the
+// page owner's reservation turn fixes them; only the owner writes them (proc/process-groups.ts).
+const PROCESS_PGID = PROCESS_ID + 4;
+const PROCESS_SID = PROCESS_ID + 5;
+const PROCESS_WORDS = PROCESS_ID + 6;
 const JOB_WORDS = 10;
 const INTENT_STEP = 0x100000000n;
 
@@ -239,6 +243,10 @@ export function directoryState(handle: DirectoryHandle, slot = handle.slot) {
     get imageAdmission() {
       return liveCells(raw, pid, IMAGE_ADMISSION);
     },
+    /** [pgid, sid]; zero while the reservation has not passed the owner's turn. */
+    get membership() {
+      return liveCells(raw, pid, PROCESS_PGID, 2);
+    },
     job,
     jobSlot,
     rootPid: data.load(74),
@@ -382,6 +390,41 @@ function peekDirectoryProcessesByLogicalPid(
     if (state) arrayAppend(matches, state);
   }
   return matches;
+}
+/** Live and zombie rows of one logical process, threads included, whose job is unsealed. */
+export function directoryLogicalMembers(
+  directory: SharedArrayBuffer,
+  processId: number,
+): ReturnType<typeof directoryState>[] {
+  return peekDirectoryProcessesByLogicalPid(directory, processId);
+}
+/** Unsealed rows whose owner-written membership word at `offset` equals `value`. */
+function directoryRowsByMembership(
+  directory: SharedArrayBuffer,
+  offset: number,
+  value: number,
+): ReturnType<typeof directoryState>[] {
+  const matches: ReturnType<typeof directoryState>[] = [];
+  if (!Number.isInteger(value) || value <= 0 || value > 0x7fffffff) return matches;
+  const capacity = directoryCapacity(directory);
+  const processes = new BigInt64ArrayConstructor(directory, HEADER_BYTES, capacity * PROCESS_WORDS);
+  for (let slot = 0; slot < capacity; slot++) {
+    const base = slot * PROCESS_WORDS;
+    const token = atomicsLoad(processes, base);
+    if ((token & 0xffffffffn) !== 1n) continue;
+    const pid = Number(token >> 32n);
+    if (atomicsLoad(processes, base + offset) !== packedControl(pid, value)) continue;
+    const state = readUnsealedDirectoryProcess({ directory, slot, pid });
+    if (state) arrayAppend(matches, state);
+  }
+  return matches;
+}
+/** Rows of process group `pgid`, threads and zombies included. */
+export function directoryGroupMembers(
+  directory: SharedArrayBuffer,
+  pgid: number,
+): ReturnType<typeof directoryState>[] {
+  return directoryRowsByMembership(directory, PROCESS_PGID, pgid);
 }
 function readUnsealedDirectoryProcess(
   process: DirectoryHandle,
@@ -689,6 +732,10 @@ function reserveDirectoryProcessIntent(
     atomicsStore(raw, PROCESS_PARENT, packedControl(pid, processIdentity.parentPid));
     atomicsStore(raw, PROCESS_KIND, packedControl(pid, kind === "thread" ? 1 : 0));
     atomicsStore(raw, IMAGE_ADMISSION, packedControl(pid, 1));
+    // A root leads its own session. Descendants stay unassigned until the owner's turn.
+    const leader = parentPid === 0 ? processIdentity.pid : 0;
+    atomicsStore(raw, PROCESS_PGID, packedControl(pid, leader));
+    atomicsStore(raw, PROCESS_SID, packedControl(pid, leader));
     atomicsStore(raw, 5, BigInt(pid) << 3n);
     // A new job stays private until its leader owns an initialized process row.
     // No fallible allocation remains once other workers can join the published job.

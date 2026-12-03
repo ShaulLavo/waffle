@@ -41,9 +41,20 @@ See [Run an installed Wasm command](guides/run-an-installed-command.md) for stdi
 The process directory holds up to 1,024 simultaneously enrolled entries by default (configurable up to 65,536):
 
 - **Reservation before launch.** A parent process reserves a child PID, snapshots `argv`, `env`, `cwd`, and inherited file descriptors synchronously, then lets the page-side broker launch the child worker asynchronously.
-- **Jobs and process groups.** Processes belong to a job. Shells (such as Bash Web) use jobs to deliver foreground interrupts (`SIGINT`) and wait on entire pipelines cleanly.
+- **Jobs.** Processes belong to a job. Shells (such as Bash Web) use jobs to deliver foreground interrupts (`SIGINT`) and wait on entire pipelines cleanly. Jobs are separate from POSIX process groups, described below.
 - **Outcome tracking.** Every process terminates with a typed outcome: `exited` (code 0 to 255), `signaled` (signal number and wait status), or `start-failed` (`ENOENT`, `EACCES`, `ENOEXEC`, `EIO`, `ENOMEM`).
 - **Process observation.** Enabling `observeOperations: true` on `createRuntime()` captures bounded post-entry operation diagnostics, and `(await runtime.processes()).startStates()` inspects stuck launches. See [Process observation](process-observation.md) and [Process identity](process-context.md).
+
+## Process groups
+
+Every process also has a POSIX process group and session. Each process-directory row holds two words, `pgid` and `sid`, beside its job. Only the page owner writes them; guests read them directly for `getpgid` and `getsid`. Threads share their process's words, and a change moves every thread row of the process together.
+
+- **Host launches.** A runtime root leads its own session and group. A command it launches inherits both, so the command can call `setsid()` to start its own session.
+- **Spawn.** A guest spawn fixes the child's group and session in one owner turn before `spawn` returns the pid. The request may carry `pgroup` (`POSIX_SPAWN_SETPGROUP`: `0` makes the child a group leader, a positive id joins that group in the caller's session) or `setsid: true` (`POSIX_SPAWN_SETSID`). The worker still launches asynchronously, and a failed spawn leaves no member.
+- **Changes.** `setpgid` and `setsid` follow POSIX: the caller may move itself or a child in its own session, into its own new group or an existing group of that session. A child that has already exec'd answers `EACCES`, decided in the same owner turn that installs the new image. A session leader cannot change groups, and a group leader cannot start a session (`EPERM`).
+- **Group signals.** `kill(-pgid, sig)`, `kill(0, sig)` and `killpg` reach every live or reserved process of the group once, even when a process has several threads. A reserved child that has not launched yet receives the signal through its existing transport. Any process of the same runtime root may signal a group; the root itself is never a target. Jobs, `wait_job` and job cleanup are unchanged: a process keeps its job while it moves between groups.
+
+The guest side is a synchronous request lane per image: one outstanding request, claimed or cancelled by compare-and-swap on its id, with the result published before the process wake. The page broker authenticates each request against the sending image, the same way it checks other process messages. See [host-abi.md](host-abi.md#process-groups-and-sessions) for the imports and [wasi-libc.md](wasi-libc.md) for the libc wrappers.
 
 ## Signals and cooperative interruption
 

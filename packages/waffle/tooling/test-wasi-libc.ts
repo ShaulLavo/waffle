@@ -131,6 +131,18 @@ async function buildFixtures(): Promise<void> {
     "-o",
     join(root, "command-cwd-rust.wasm"),
   ]);
+  await run([
+    join(sdk, "bin/clang"),
+    "--target=wasm32-wasip1",
+    `--sysroot=${sysroot}`,
+    "-O2",
+    "-D_WASI_EMULATED_SIGNAL",
+    "-D_GNU_SOURCE",
+    "-Wl,--max-memory=268435456",
+    join(repo, "tests/fixtures/process-groups-guest.c"),
+    "-o",
+    join(root, "process-groups.wasm"),
+  ]);
   await proveCommandStaging(sysroot, commandCwdObject);
   // Reactor control linked against the same patched sysroot must not pull runtime_proc.cwd.
   await run([
@@ -249,6 +261,7 @@ const fixtureNames = [
   "command-cwd-rust.wasm",
   "command-cwd-rust-opt.wasm",
   "reactor-cwd.wasm",
+  "process-groups.wasm",
 ];
 try {
   verifyWasiCommandStartupInventory(monorepoRoot);
@@ -275,10 +288,16 @@ try {
     { sdk },
   );
   await runVfsStockRouteProof(join(root, "vfs-guest.wasm"));
-  await run(["bun", "test", "./tests/wasi-libc.test.ts", "./tests/preview1-socket-libc.test.ts"], {
-    ...process.env,
-    WAFFLE_LIBC_FIXTURES: fixtures,
-  });
+  await run(
+    [
+      "bun",
+      "test",
+      "./tests/wasi-libc.test.ts",
+      "./tests/preview1-socket-libc.test.ts",
+      "./tests/process-groups-libc.test.ts",
+    ],
+    { ...process.env, WAFFLE_LIBC_FIXTURES: fixtures },
+  );
   writeFileSync(join(root, "fixture"), "fixture");
   writeFileSync(join(root, "rel.txt"), "root-decoy");
   mkdirSync(join(root, "forged"), { recursive: true });

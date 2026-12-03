@@ -184,6 +184,8 @@ export const enforcedModules = [
   "core/control/cells.ts",
   "proc/control.ts",
   "proc/directory.ts",
+  "proc/owner-request.ts",
+  "proc/process-groups.ts",
   "proc/filesystem-codec.ts",
   "proc/identity.ts",
   "proc/outcome.ts",

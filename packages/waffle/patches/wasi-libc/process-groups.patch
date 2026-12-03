@@ -1,0 +1,125 @@
+diff --git a/libc-bottom-half/CMakeLists.txt b/libc-bottom-half/CMakeLists.txt
+--- a/libc-bottom-half/CMakeLists.txt
++++ b/libc-bottom-half/CMakeLists.txt
+@@ -146,6 +146,8 @@
+     cloudlibc/src/libc/sys/socket/shutdown.c
+     sources/accept-wasip1.c
+     sources/__waffle_command_cwd_default.c
++    sources/__waffle_process_groups.c
++    sources/__waffle_kill.c
+   )
+ else()
+   list(APPEND bottom_half_sources
+diff --git a/libc-bottom-half/sources/__waffle_kill.c b/libc-bottom-half/sources/__waffle_kill.c
+new file mode 100644
+--- /dev/null
++++ b/libc-bottom-half/sources/__waffle_kill.c
+@@ -0,0 +1,35 @@
++// Waffle kill(2) and killpg(3). A positive pid names one process; zero and a negative pid name
++// a process group, which the page owner signals once per logical process. Kept apart from the
++// group identity calls so a program with its own kill links only what it uses.
++#include <errno.h>
++#include <limits.h>
++#include <stdint.h>
++#include <sys/types.h>
++
++// <signal.h> requires -D_WASI_EMULATED_SIGNAL; these definitions need only pid_t.
++int kill(pid_t, int);
++int killpg(pid_t, int);
++
++#define WAFFLE_IMPORT(name) __attribute__((import_module("runtime_proc"), import_name(name)))
++WAFFLE_IMPORT("kill") extern int32_t __waffle_runtime_proc_kill(int32_t, int32_t);
++WAFFLE_IMPORT("kill_group") extern int32_t __waffle_runtime_proc_kill_group(int32_t, int32_t);
++
++static int result(int32_t value) {
++  if (value >= 0) return 0;
++  errno = -value;
++  return -1;
++}
++
++int kill(pid_t pid, int sig) {
++  if (pid > 0) return result(__waffle_runtime_proc_kill(pid, sig));
++  if (pid == 0) return result(__waffle_runtime_proc_kill_group(0, sig));
++  // Signalling every process the caller may signal has no Waffle route yet.
++  if (pid == -1) return result(-ENOSYS);
++  if (pid == INT_MIN) return result(-ESRCH);
++  return result(__waffle_runtime_proc_kill_group(-pid, sig));
++}
++
++int killpg(pid_t pgrp, int sig) {
++  if (pgrp < 0) return result(-EINVAL);
++  return result(__waffle_runtime_proc_kill_group(pgrp, sig));
++}
+diff --git a/libc-bottom-half/sources/__waffle_process_groups.c b/libc-bottom-half/sources/__waffle_process_groups.c
+new file mode 100644
+--- /dev/null
++++ b/libc-bottom-half/sources/__waffle_process_groups.c
+@@ -0,0 +1,24 @@
++// Waffle process groups and sessions (docs/processes.md, "Process groups"). Each call is one
++// runtime_proc import that returns the value or a negative WASI errno; the page owner applies
++// the POSIX rules. Stock WASI hosts never see these imports unless a program calls them.
++#include <errno.h>
++#include <stdint.h>
++#include <unistd.h>
++
++#define WAFFLE_IMPORT(name) __attribute__((import_module("runtime_proc"), import_name(name)))
++WAFFLE_IMPORT("setsid") extern int32_t __waffle_runtime_proc_setsid(void);
++WAFFLE_IMPORT("setpgid") extern int32_t __waffle_runtime_proc_setpgid(int32_t, int32_t);
++WAFFLE_IMPORT("getpgid") extern int32_t __waffle_runtime_proc_getpgid(int32_t);
++WAFFLE_IMPORT("getsid") extern int32_t __waffle_runtime_proc_getsid(int32_t);
++
++static int32_t result(int32_t value) {
++  if (value >= 0) return value;
++  errno = -value;
++  return -1;
++}
++
++pid_t setsid(void) { return result(__waffle_runtime_proc_setsid()); }
++int setpgid(pid_t pid, pid_t pgid) { return result(__waffle_runtime_proc_setpgid(pid, pgid)); }
++pid_t getpgid(pid_t pid) { return result(__waffle_runtime_proc_getpgid(pid)); }
++pid_t getsid(pid_t pid) { return result(__waffle_runtime_proc_getsid(pid)); }
++pid_t getpgrp(void) { return result(__waffle_runtime_proc_getpgid(0)); }
+diff --git a/libc-top-half/musl/include/signal.h b/libc-top-half/musl/include/signal.h
+--- a/libc-top-half/musl/include/signal.h
++++ b/libc-top-half/musl/include/signal.h
+@@ -220,8 +220,11 @@
+ #define SIGRTMAX  (__libc_current_sigrtmax())
+ #endif
+ 
+-#ifdef __wasilibc_unmodified_upstream /* WASI has no signals */
++#if defined(__wasilibc_unmodified_upstream) || defined(__wasip1__)
++/* Waffle: process and process-group signals through runtime_proc. */
+ int kill(pid_t, int);
++#endif
++#ifdef __wasilibc_unmodified_upstream /* WASI has no signals */
+ 
+ int sigemptyset(sigset_t *);
+ int sigfillset(sigset_t *);
+@@ -251,9 +254,13 @@
+ 
+ #endif
+ 
+-#ifdef __wasilibc_unmodified_upstream /* WASI has no signals */
+ #if defined(_XOPEN_SOURCE) || defined(_BSD_SOURCE) || defined(_GNU_SOURCE)
++#if defined(__wasilibc_unmodified_upstream) || defined(__wasip1__)
+ int killpg(pid_t, int);
++#endif
++#endif
++#ifdef __wasilibc_unmodified_upstream /* WASI has no signals */
++#if defined(_XOPEN_SOURCE) || defined(_BSD_SOURCE) || defined(_GNU_SOURCE)
+ int sigaltstack(const stack_t *__restrict, stack_t *__restrict);
+ int sighold(int);
+ int sigignore(int);
+diff --git a/libc-top-half/musl/include/unistd.h b/libc-top-half/musl/include/unistd.h
+--- a/libc-top-half/musl/include/unistd.h
++++ b/libc-top-half/musl/include/unistd.h
+@@ -157,6 +157,9 @@
+ #endif
+ #ifdef __wasilibc_unmodified_upstream /* WASI has no getpid etc. */
+ pid_t getppid(void);
++#endif
++#if defined(__wasilibc_unmodified_upstream) || defined(__wasip1__)
++/* Waffle: process groups and sessions through runtime_proc. */
+ pid_t getpgrp(void);
+ pid_t getpgid(pid_t);
+ int setpgid(pid_t, pid_t);

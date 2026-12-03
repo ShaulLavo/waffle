@@ -207,6 +207,7 @@ export class BrowserProcessBroker {
       transferCleanup: (transport, cleanup) => this.commands.trackTransfer(transport, cleanup),
       retireRejected: (transport) => this.retireRejectedCommand(transport),
       canExec: (transport) => this.images.canExec(transport),
+      revokeProcess: (pid, directoryId) => this.revokeRuntimeProcess(pid, directoryId),
       discardExec: (transport) => {
         const filesystem = filesystemIdentity(transport);
         this.options.filesystem.revoke(filesystem);

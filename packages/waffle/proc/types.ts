@@ -112,8 +112,31 @@ export interface SpawnRequest {
   fds: DescriptorBinding[];
   /** A guest thread started as a process. Waffle gives its contents no meaning. */
   worker?: Readonly<Record<string, unknown>>;
+  /** POSIX_SPAWN_SETPGROUP: 0 makes the child a group leader; a positive id joins that group. */
+  pgroup?: number;
+  /** POSIX_SPAWN_SETSID: the child leads a new session and process group. */
+  setsid?: boolean;
 }
-export type ExecRequest = Omit<SpawnRequest, "job" | "jobLifetime" | "worker" | "processKind">;
+export type ExecRequest = Omit<
+  SpawnRequest,
+  "job" | "jobLifetime" | "worker" | "processKind" | "pgroup" | "setsid"
+>;
+/** Owned copy of the POSIX spawn attributes; threads share their process's membership. */
+export function checkedSpawnAttributes(
+  request: Pick<SpawnRequest, "pgroup" | "setsid" | "processKind">,
+): Pick<SpawnRequest, "pgroup" | "setsid"> {
+  const { pgroup, setsid } = request;
+  if (pgroup !== undefined && (!Number.isInteger(pgroup) || pgroup < 0 || pgroup > 0x7fffffff))
+    throw new ProcessError(ProcessErrno.INVAL, "invalid spawn process group");
+  if (setsid !== undefined && typeof setsid !== "boolean")
+    throw new ProcessError(ProcessErrno.INVAL, "invalid spawn session attribute");
+  if (request.processKind === "thread" && (pgroup !== undefined || setsid))
+    throw new ProcessError(ProcessErrno.INVAL, "threads share their process's group");
+  return {
+    ...(pgroup === undefined ? {} : { pgroup }),
+    ...(setsid ? { setsid } : {}),
+  };
+}
 /** Owned copy of the guest-supplied Worker field. A non-object value is not a Worker. */
 export function snapshotSpawnWorker(worker: unknown): Pick<SpawnRequest, "worker"> {
   return worker !== null && typeof worker === "object" ? { worker: { ...worker } } : {};
