@@ -85,6 +85,10 @@ export default {
         "tests/fixtures/wait-async-{waiter,notifier}.ts",
         // Process start states test (scripts/test-browser.ts). Its runner bundles the page.
         "tests/process-start-browser{,-runner}.ts",
+        // Process group and session test (scripts/test-browser.ts). Its runner bundles the scenarios.
+        "tests/process-groups-browser-runner.ts",
+        // Spawn-latency benchmark, run by hand: bun tests/spawn-latency-benchmark.ts.
+        "tests/spawn-latency-benchmark.ts",
         // Wasm trap frame symbol diagnostics browser test (scripts/test-browser.ts).
         "tests/interrupt-symbols-browser{,-runner}.ts",
         "tests/fixtures/interrupt-symbols-worker.ts",

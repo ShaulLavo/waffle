@@ -1,5 +1,6 @@
 import { captureNativeReturn } from "../proc/observation.js";
 import { standaloneRuntimeProcess } from "./fixtures/standalone-runtime-process.js";
+import { serveOwnerRequestInline } from "./fixtures/inline-owner.js";
 import { controlLoad, controlStore } from "../proc/control.js";
 import { compileInterruptible } from "../interrupt/loader.js";
 import { expect, spyOn, test } from "bun:test";
@@ -222,6 +223,7 @@ async function fixture(
       {
         crossOriginIsolated: options.isolated ?? true,
         postMessage(message) {
+          serveOwnerRequestInline(message);
           messages.push(message);
           if (message.type === "exit" || message.type === "error") order.push("acknowledgement");
         },

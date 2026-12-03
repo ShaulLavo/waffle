@@ -15,10 +15,7 @@ export type ProcessGroupReports = Record<string, readonly number[]>;
  * Runs one scenario as a runtime root through the real broker and Workers. Gated programs
  * launch only after the scenario writes its first stderr marker.
  */
-export async function runScenario(
-  path: string,
-  options: ProcessGroupRunOptions,
-): Promise<number[]> {
+async function runScenario(path: string, options: ProcessGroupRunOptions): Promise<number[]> {
   const runtime = createRuntime({
     workers: { fs: options.fsWorker },
     filesystem: { storage: "memory" },

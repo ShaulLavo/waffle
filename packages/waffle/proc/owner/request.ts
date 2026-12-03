@@ -28,15 +28,15 @@ import { ProcessErrno, ProcessError } from "../types.ts";
  * the lane to its image. Where `Atomics.waitAsync` exists the owner then arms the lane and waits
  * on the state word, so later requests only notify it (./lanes.ts).
  */
-export const OWNER_LANE_BYTES = 65536;
-export const OWNER_LANE_ARGUMENTS = 8;
+const OWNER_LANE_BYTES = 65536;
+const OWNER_LANE_ARGUMENTS = 8;
 const OPCODE = 4;
 const ARGUMENTS = 5;
 const RESULT = ARGUMENTS + OWNER_LANE_ARGUMENTS;
 const ARMED = RESULT + 1;
 const MAX_REQUEST_ID = 0x7fffffff;
 
-export const OwnerLanePhase = objectFreeze({ PENDING: 1, CLAIMED: 2, DONE: 3, CANCELLED: 4 });
+const OwnerLanePhase = objectFreeze({ PENDING: 1, CLAIMED: 2, DONE: 3, CANCELLED: 4 });
 
 /** Opcodes the page owner serves. Slice 2 adds terminal operations. */
 export const OwnerRequest = objectFreeze({

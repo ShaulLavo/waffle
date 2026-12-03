@@ -368,41 +368,17 @@ export function peekDirectoryProcess(
   }
   return undefined;
 }
-/** Read-only logical-PID scan: returns live/zombie members whose job is not sealed. */
-function peekDirectoryProcessesByLogicalPid(
-  directory: SharedArrayBuffer,
-  processId: number,
-  callerSlot?: number,
-  callerPid?: number,
-): ReturnType<typeof directoryState>[] {
-  const matches: ReturnType<typeof directoryState>[] = [];
-  if (!Number.isInteger(processId) || processId <= 0 || processId > 0x7fffffff) return matches;
-  const capacity = directoryCapacity(directory);
-  const processes = new BigInt64ArrayConstructor(directory, HEADER_BYTES, capacity * PROCESS_WORDS);
-  for (let slot = 0; slot < capacity; slot++) {
-    const base = slot * PROCESS_WORDS;
-    const token = atomicsLoad(processes, base);
-    if ((token & 0xffffffffn) !== 1n) continue;
-    const pid = Number(token >> 32n);
-    if (callerSlot !== undefined && slot === callerSlot && pid !== callerPid) continue;
-    if (atomicsLoad(processes, base + PROCESS_ID) !== packedControl(pid, processId)) continue;
-    const state = readUnsealedDirectoryProcess({ directory, slot, pid });
-    if (state) arrayAppend(matches, state);
-  }
-  return matches;
-}
-/** Live and zombie rows of one logical process, threads included, whose job is unsealed. */
-export function directoryLogicalMembers(
-  directory: SharedArrayBuffer,
-  processId: number,
-): ReturnType<typeof directoryState>[] {
-  return peekDirectoryProcessesByLogicalPid(directory, processId);
-}
-/** Unsealed rows whose owner-written membership word at `offset` equals `value`. */
-function directoryRowsByMembership(
+/**
+ * Read-only scan of live/zombie rows whose job is not sealed and whose owner-written word at
+ * `offset` (PROCESS_ID or PROCESS_PGID) packs `value`. A caller slot reused by another pid is
+ * skipped so a recycled row never answers for the caller.
+ */
+function directoryRowsByWord(
   directory: SharedArrayBuffer,
   offset: number,
   value: number,
+  callerSlot?: number,
+  callerPid?: number,
 ): ReturnType<typeof directoryState>[] {
   const matches: ReturnType<typeof directoryState>[] = [];
   if (!Number.isInteger(value) || value <= 0 || value > 0x7fffffff) return matches;
@@ -413,18 +389,26 @@ function directoryRowsByMembership(
     const token = atomicsLoad(processes, base);
     if ((token & 0xffffffffn) !== 1n) continue;
     const pid = Number(token >> 32n);
+    if (callerSlot !== undefined && slot === callerSlot && pid !== callerPid) continue;
     if (atomicsLoad(processes, base + offset) !== packedControl(pid, value)) continue;
     const state = readUnsealedDirectoryProcess({ directory, slot, pid });
     if (state) arrayAppend(matches, state);
   }
   return matches;
 }
+/** Live and zombie rows of one logical process, threads included, whose job is unsealed. */
+export function directoryLogicalMembers(
+  directory: SharedArrayBuffer,
+  processId: number,
+): ReturnType<typeof directoryState>[] {
+  return directoryRowsByWord(directory, PROCESS_ID, processId);
+}
 /** Rows of process group `pgid`, threads and zombies included. */
 export function directoryGroupMembers(
   directory: SharedArrayBuffer,
   pgid: number,
 ): ReturnType<typeof directoryState>[] {
-  return directoryRowsByMembership(directory, PROCESS_PGID, pgid);
+  return directoryRowsByWord(directory, PROCESS_PGID, pgid);
 }
 function readUnsealedDirectoryProcess(
   process: DirectoryHandle,
@@ -467,7 +451,7 @@ export function probeDirectoryLogicalPid(
   processId: number,
   callerSlot?: number,
 ): boolean {
-  const matches = peekDirectoryProcessesByLogicalPid(directory, processId, callerSlot, callerPid);
+  const matches = directoryRowsByWord(directory, PROCESS_ID, processId, callerSlot, callerPid);
   let found = false;
   for (let index = 0; index < matches.length; index++) {
     const controlled = probeDirectoryMember(directory, matches[index]!, callerPid);

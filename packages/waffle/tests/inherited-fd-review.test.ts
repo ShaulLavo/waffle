@@ -1,4 +1,5 @@
 import { standaloneRuntimeProcess } from "./fixtures/standalone-runtime-process.js";
+import { serveOwnerRequestInline } from "./fixtures/inline-owner.js";
 import { afterEach, expect, test } from "bun:test";
 import {
   bootstrap,
@@ -114,7 +115,13 @@ async function launch(transport: WorkerProcessTransport, hooks: Partial<WorkerEx
           hooks.setup?.(context);
         },
       },
-      { crossOriginIsolated: true, postMessage: (message) => messages.push(message) },
+      {
+        crossOriginIsolated: true,
+        postMessage(message) {
+          serveOwnerRequestInline(message);
+          messages.push(message);
+        },
+      },
     );
     return messages;
   } finally {

@@ -82,7 +82,20 @@ new file mode 100644
 diff --git a/libc-top-half/musl/include/signal.h b/libc-top-half/musl/include/signal.h
 --- a/libc-top-half/musl/include/signal.h
 +++ b/libc-top-half/musl/include/signal.h
-@@ -220,8 +220,11 @@
+@@ -51,6 +51,12 @@
+ 
+ #endif
+ 
++#if !defined(__wasilibc_unmodified_upstream) && defined(__wasip1__)
++/* Waffle: kill and killpg take a pid_t. */
++#define __NEED_pid_t
++#include <bits/alltypes.h>
++#endif
++
+ #include <bits/signal.h>
+ 
+ #if defined(_POSIX_SOURCE) || defined(_POSIX_C_SOURCE) \
+@@ -220,8 +226,11 @@
  #define SIGRTMAX  (__libc_current_sigrtmax())
  #endif
  
@@ -95,7 +108,7 @@ diff --git a/libc-top-half/musl/include/signal.h b/libc-top-half/musl/include/si
  
  int sigemptyset(sigset_t *);
  int sigfillset(sigset_t *);
-@@ -251,9 +254,13 @@
+@@ -251,9 +260,13 @@
  
  #endif
  
