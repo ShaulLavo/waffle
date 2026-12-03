@@ -1556,6 +1556,8 @@ function holdAttach(kernel: object, onAttach: (driver: DiskfsDriver) => void = (
 }
 
 const responderOf = (kernel: object) => Reflect.get(kernel, "takeover") as WorkspaceTakeover;
+/** A retirement holds diskfs mounts while it settles the ones attaching. */
+const mountsHeld = (kernel: object) => Reflect.get(kernel, "mountsHeld") === true;
 
 test("R6 P1 #1: a mount that finishes while takeover drains must commit before any disk closes", async () => {
   withBrowserStorage();
@@ -1577,8 +1579,8 @@ test("R6 P1 #1: a mount that finishes while takeover drains must commit before a
   const mounting = fs.mounts.mount(diskMount(late.id, "/late"));
   await held.attaching;
   const takeover = workspaces.requestTakeover(first.id, { timeoutMs: 1_000 });
-  // The retirement has taken its disk snapshot; only now does the mount finish.
-  while (!responderOf(kernel).takenOver) await Bun.sleep(1);
+  // The retirement holds new mounts and waits for this attaching one; only now does it finish.
+  await until(() => mountsHeld(kernel), "the retirement to hold mounts");
   held.resume();
   expect(await takeover).toEqual({ status: "busy", reason: "flush-failed" });
   await mounting;
@@ -1760,7 +1762,7 @@ test("R7 P2 #1: a mount that finishes while takeover quiesces answers a request 
   const blockerMount = fs.mounts.mount(diskMount(blocker.id, "/blocker"));
   await blockerHeld.attaching;
   const takeover = workspaces.requestTakeover(first.id, { timeoutMs: 1_000 });
-  await until(() => responderOf(kernel).takenOver, "the retirement to begin");
+  await until(() => mountsHeld(kernel), "the retirement to hold mounts");
   lateHeld.resume();
   await lateMount;
   const lateTakeover = workspaces.requestTakeover(late.id, { timeoutMs: 500 });
@@ -2026,7 +2028,7 @@ test("R9 P2 #1: a detached disk that finishes closing during quiesce stops claim
       throw new VfsErrnoError(Errno.EIO, "kernel 1 unrelated disk close failed");
     },
   };
-  // Hold an admitted mount so kernel 1's retirement stays in quiesce while the detached disk closes.
+  // Hold an attaching mount so kernel 1's retirement stays open while the detached disk closes.
   const blockerHeld = holdAttach(firstOwner.fake.kernel);
   const blockerMount = firstOwner.fs.mounts.mount(diskMount(blocker.id, "/blocker"));
   await blockerHeld.attaching;
@@ -2049,13 +2051,13 @@ test("R9 P2 #1: a detached disk that finishes closing during quiesce stops claim
   await firstOwner.fs.mounts.unmount(mount!.id, { detach: true });
   const closingDetached = detached.close();
   await until(() => detachedCloseStarted, "detached disk close to start");
-  // Start retiring kernel 1 while `blocker` keeps quiesce open and `detachedWs` is still closing.
+  // Start retiring kernel 1 while `blocker` keeps it waiting and `detachedWs` is still closing.
   const firstTakeover = workspaces.requestTakeover(first.id, { timeoutMs: 2_000 });
-  await until(() => responderOf(firstOwner.fake.kernel).takenOver, "kernel 1 retirement to start");
-  // Now let `detachedWs` finish closing and leave `retiringDisks` during quiesce.
+  await until(() => mountsHeld(firstOwner.fake.kernel), "kernel 1 retirement to start");
+  // Now let `detachedWs` finish closing and leave `retiringDisks` while the retirement waits.
   detachedCloseGate.open();
   await closingDetached;
-  // A successor acquires `detachedWs` while kernel 1 is still quiescing on `blocker`.
+  // A successor acquires `detachedWs` while kernel 1 still waits on `blocker`.
   const successor = await workspaceFilesystem([
     { at: "/", type: "diskfs", workspace: detachedWs.id },
   ]);

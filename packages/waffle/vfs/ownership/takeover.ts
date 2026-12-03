@@ -41,21 +41,26 @@ async function answerOf(
 
 /**
  * Ask `handler` whether `workspace` may go, within `timeoutMs`. Resolves once it answers
- * `"release"`; any other outcome fails with a `"declined"` `TakeoverDeclinedError`. The handler's
- * signal aborts at the deadline.
+ * `"release"` before the deadline; any other outcome fails with a `"declined"`
+ * `TakeoverDeclinedError`. The handler's signal aborts at the deadline, or when a late answer
+ * arrives before the timer could run.
  */
 export async function consentToRelease(
   handler: WorkspaceReleaseHandler,
   workspace: VolumeId,
   timeoutMs: number,
 ): Promise<void> {
+  const expiresAt = Date.now() + timeoutMs;
   const deadline = new AbortController();
   const timer = setTimeout(() => deadline.abort(), timeoutMs);
+  let answer: "release" | "decline";
   try {
-    if ((await answerOf(handler, workspace, deadline.signal)) === "release") return;
+    answer = await answerOf(handler, workspace, deadline.signal);
   } finally {
     clearTimeout(timer);
   }
+  if (answer === "release" && Date.now() < expiresAt) return;
+  if (Date.now() >= expiresAt) deadline.abort();
   throw new TakeoverDeclinedError("declined", `The owner of ${workspace} declined to release it`);
 }
 

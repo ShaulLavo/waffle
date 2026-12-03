@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { createRuntime, type Runtime } from "../index.js";
+import { connectRuntimeView, createRuntime, type Runtime } from "../index.js";
 import type { DiskfsDriver } from "../vfs/diskfs/engine.js";
 import { Errno } from "../vfs/errno.js";
+import { TakeoverDeclinedError, consentToRelease } from "../vfs/ownership/takeover.js";
 import type { WorkspaceReleaseHandler, WorkspaceReleaseRequest } from "../vfs/public/types.js";
 import { createBrowserWorkspacesApi, type WorkspacesApi } from "../workspaces.js";
 import {
@@ -9,6 +10,7 @@ import {
   type FakeBrowserStorage,
 } from "./fixtures/fake-browser-storage.js";
 import { kernelWorkerClass, type KernelWorkerFake } from "./fixtures/runtime-kernel-worker.js";
+import { askPageRelease } from "../vfs/worker/workspace-takeover.js";
 
 let storage: FakeBrowserStorage;
 const cleanup: (() => unknown)[] = [];
@@ -331,4 +333,146 @@ test("the second mounted workspace checkpoints before either disk closes", async
   expect(asked).toEqual([owner.first, owner.second]);
   expect(owner.runtime.filesystem.ownershipLost).toBe(true);
   expect(await readFrom(owner.api, owner.second, "recovery.json")).toBe('{"draft":"second"}');
+});
+
+/** Moves `Date.now` forward by `ms` from here on, without running any timer. */
+function skewClock(ms: number): void {
+  const now = Date.now;
+  Date.now = () => now() + ms;
+  cleanup.push(() => {
+    Date.now = now;
+  });
+}
+
+test("a release answered after its deadline declines even before the timer runs", async () => {
+  let signal: AbortSignal | undefined;
+  const consent = consentToRelease(
+    (request) => {
+      signal = request.signal;
+      skewClock(1_000);
+      return "release";
+    },
+    "late-ws",
+    50,
+  );
+  expect(
+    await consent.then(
+      () => undefined,
+      (error: unknown) => error,
+    ),
+  ).toBeInstanceOf(TakeoverDeclinedError);
+  expect(signal?.aborted).toBe(true);
+});
+
+test("a page answer that reaches the kernel after its deadline declines", async () => {
+  const asking = askPageRelease(
+    (message) => {
+      skewClock(1_000);
+      (message as { readonly reply: MessagePort }).reply.postMessage("release");
+    },
+    ["late-ws"],
+    50,
+  );
+  expect(
+    await asking.then(
+      () => undefined,
+      (error: unknown) => error,
+    ),
+  ).toBeInstanceOf(TakeoverDeclinedError);
+});
+
+type AttachDiskfs = (spec: unknown, driver: DiskfsDriver) => Promise<unknown>;
+
+/** Pause the kernel's next diskfs attach until `resume()`. */
+function holdAttach(kernel: object) {
+  const attach = Reflect.get(kernel, "attachDiskfs") as AttachDiskfs;
+  const attaching = Promise.withResolvers<void>();
+  const resumed = Promise.withResolvers<void>();
+  Reflect.set(kernel, "attachDiskfs", async (spec: unknown, driver: DiskfsDriver) => {
+    Reflect.deleteProperty(kernel, "attachDiskfs");
+    attaching.resolve();
+    await resumed.promise;
+    return attach.call(kernel, spec, driver);
+  });
+  cleanup.push(() => resumed.resolve());
+  return { attaching: attaching.promise, resume: () => resumed.resolve() };
+}
+
+test("a mount that attaches during consent is asked before any view is revoked", async () => {
+  const asked: string[] = [];
+  const owner: Owner = await owningRuntime((request) => {
+    asked.push(request.workspace);
+    return request.workspace === owner.id ? "release" : "decline";
+  }, 5_000);
+  const late = (await owner.api.create({ name: "late" })).id;
+  const root = await owner.runtime.filesystem.root("/");
+  const view = await connectRuntimeView(
+    owner.runtime.createViewPort({ filesystem: { root, writable: true } }),
+  );
+  cleanup.push(() => view.disconnect());
+  const kernel = owner.kernel.kernel;
+  const held = holdAttach(kernel);
+  const mounting = owner.runtime.mounts.mount({
+    at: "/late",
+    type: "diskfs",
+    workspace: late,
+    createMountPoint: true,
+  });
+  await held.attaching;
+  const takeover = owner.api.requestTakeover(owner.id, { timeoutMs: 10_000 });
+  // The late mount attaches only once the retirement has settled its set of workspaces.
+  const settled = () =>
+    Reflect.get(kernel, "mountsHeld") === true ||
+    (Reflect.get(kernel, "takeover") as { readonly takenOver?: boolean } | undefined)?.takenOver;
+  const deadline = Date.now() + 5_000;
+  while (!settled() && Date.now() < deadline) await Bun.sleep(1);
+  held.resume();
+  expect(await takeover).toEqual({ status: "busy", reason: "declined" });
+  await mounting;
+  expect(decoder.decode((await view.filesystem!.readFile("saved.txt")).bytes)).toBe("saved");
+  expect(asked).toEqual([owner.id, late]);
+  expect(storage.locks.held(`waffle-diskfs-lock-${late}`)).toBe(true);
+  await expectStillOwned(owner);
+});
+
+test("a takeover while startup waits on a busy workspace cancels startup without asking", async () => {
+  const api = createBrowserWorkspacesApi();
+  const first = (await api.create({ name: "first" })).id;
+  const busy = (await api.create({ name: "busy" })).id;
+  const blocker = await api.open(busy);
+  cleanup.push(() => blocker.close());
+  let calls = 0;
+  const kernel = new (kernelWorkerClass())();
+  const runtime: Runtime = createRuntime({
+    mounts: [
+      { at: "/", type: "diskfs", workspace: first },
+      { at: "/busy", type: "diskfs", workspace: busy, createMountPoint: true },
+    ],
+    workspaceOwnership: {
+      onBusy: "wait",
+      releaseTimeoutMs: 5_000,
+      onReleaseRequest: async () => {
+        calls += 1;
+        await runtime.filesystem.writeFile("/checkpoint.txt", "never");
+        return "release";
+      },
+    },
+    workers: { fs: () => kernel as unknown as Worker },
+  });
+  cleanup.push(() => runtime.dispose());
+  const ready = runtime.filesystem.ready().then(
+    () => "ready",
+    () => "cancelled",
+  );
+  // The first workspace is mounted and answering takeovers; the second still waits for its lock.
+  const mounted = () => (Reflect.get(kernel.kernel, "mountedDisks") as unknown[]).length;
+  const deadline = Date.now() + 5_000;
+  while (mounted() === 0 && Date.now() < deadline) await Bun.sleep(5);
+  const lock = `waffle-diskfs-lock-${first}`;
+  expect(await api.requestTakeover(first, { timeoutMs: 10_000 })).toMatchObject({
+    status: "released",
+  });
+  expect(calls).toBe(0);
+  expect(storage.locks.held(lock)).toBe(false);
+  expect(await ready).toBe("cancelled");
 });

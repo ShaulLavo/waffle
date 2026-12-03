@@ -351,6 +351,9 @@ export class VfsKernelWorkerHost {
   private initPromise: Promise<void> | undefined;
   /** A startup mount opened its disk over the OPFS port the page gave it. */
   private opfsPortUsed = false;
+  /** A takeover is settling which disks it closes: no further diskfs mount attaches. */
+  private mountsHeld = false;
+  private readonly attachingMounts = new Set<Promise<MountInfo>>();
   private disposed = false;
 
   constructor(emitEvent?: KernelEventSink) {
@@ -855,8 +858,15 @@ export class VfsKernelWorkerHost {
       if (this.disposed || openSignal.aborted) {
         throw new VfsErrnoError(Errno.ECANCELED, "VFS Kernel Worker disposed");
       }
-      const info = await this.attachDiskfs(spec, driver);
-      this.mountedDisks.push({ workspace, driver, closeDisk: opened.close });
+      // A takeover holding mounts refuses one not attached yet, and waits for one attaching now.
+      if (this.mountsHeld) throw new VfsErrnoError(Errno.EBUSY, "Workspaces are being handed over");
+      const mounted = { workspace, driver, closeDisk: opened.close };
+      const attaching = this.attachDiskfs(spec, driver).then((info) => {
+        this.mountedDisks.push(mounted);
+        return info;
+      });
+      this.attachingMounts.add(attaching);
+      const info = await attaching.finally(() => this.attachingMounts.delete(attaching));
       this.serveTakeover();
       return info;
     } catch (error) {
@@ -1019,10 +1029,18 @@ export class VfsKernelWorkerHost {
     if (this.disposed) return;
     this.takeover ??= WorkspaceTakeover.serve({
       ownedDisks: () => this.mountedDisks.concat(Array.from(this.retiringDisks.keys())),
+      // A runtime still starting cannot checkpoint through its filesystem: it is not asked.
       askRelease: (workspaces) =>
-        askPageRelease(this.emitEvent, workspaces, this.config?.releaseTimeoutMs),
+        this.initialized
+          ? askPageRelease(this.emitEvent, workspaces, this.config?.releaseTimeoutMs)
+          : Promise.resolve(false),
+      holdMounts: async () => {
+        this.mountsHeld = true;
+        await Promise.allSettled(this.attachingMounts);
+      },
       quiesce: () => this.quiesceForTakeover(),
       resume: () => {
+        this.mountsHeld = false;
         this.takeoverLockWaits = new AbortController();
         this.dispatcher.sealAdmission(false);
       },

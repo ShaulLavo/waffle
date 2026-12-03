@@ -24,15 +24,21 @@ export interface RetiringKernel {
   /**
    * Ask the page for consent to release each of `workspaces`, one request per workspace, while
    * everything is still open; fails with a `"declined"` `TakeoverDeclinedError` when it keeps any.
-   * False when the page has no release handler, so nothing needs its consent.
+   * False when the page has no release handler, or while the runtime is still starting: an app
+   * whose filesystem is not ready yet has nothing to checkpoint, so startup is cancelled instead.
    */
   askRelease(workspaces: readonly string[]): Promise<boolean>;
+  /**
+   * Refuse every diskfs mount that has not attached yet, and settle the ones attaching now, so
+   * `ownedDisks()` stops growing. Checkpoint I/O keeps running. `resume()` lifts the hold.
+   */
+  holdMounts(): Promise<void>;
   /**
    * Fence every way in (page requests, guest lanes, RuntimeView ports), unwind what waits on
    * others (workspace locks, blocked guest calls) and settle what was admitted.
    */
   quiesce(): Promise<void>;
-  /** A commit failed: reopen admission and keep every workspace. */
+  /** A consent or a commit failed: reopen admission and mounts, and keep every workspace. */
   resume(): void;
   /** Close every disk, mounted or detached. Each closes even when one fails. */
   closeDisks(): Promise<unknown[]>;
@@ -113,7 +119,7 @@ export class WorkspaceTakeover {
    */
   private retire(workspace: string): Retirement {
     const closed = this.consent().then(
-      (consented) => this.commitAndClose(this.kernel.ownedDisks(), consented),
+      () => this.commitAndClose(this.kernel.ownedDisks()),
       (error: unknown) => {
         this.retirement = undefined;
         throw error;
@@ -132,16 +138,31 @@ export class WorkspaceTakeover {
   }
 
   /**
-   * Ask about every owned workspace, then again about any a mount added while the page answered.
-   * Resolves to the workspaces the page let go, or undefined when it has no release handler.
+   * Ask about every owned workspace, then hold new mounts and ask about any that attached while
+   * the page answered, so the set the retirement closes is final before anything is revoked.
    */
-  private async consent(): Promise<ReadonlySet<string> | undefined> {
+  private async consent(): Promise<void> {
     const asked = new Set<string>();
+    const consenting = await this.askUnasked(asked);
+    await this.kernel.holdMounts();
+    try {
+      if (consenting) await this.askUnasked(asked);
+    } catch (error) {
+      this.kernel.resume();
+      throw error;
+    }
+  }
+
+  /**
+   * Ask about each owned workspace not in `asked` until none is left. False when the kernel asks
+   * nothing, so the retirement needs no consent.
+   */
+  private async askUnasked(asked: Set<string>): Promise<boolean> {
     for (;;) {
       const unasked = this.ownedWorkspaces().filter((workspace) => !asked.has(workspace));
-      if (unasked.length === 0) return asked;
+      if (unasked.length === 0) return true;
       for (const workspace of unasked) asked.add(workspace);
-      if (!(await this.kernel.askRelease(unasked))) return undefined;
+      if (!(await this.kernel.askRelease(unasked))) return false;
     }
   }
 
@@ -150,27 +171,18 @@ export class WorkspaceTakeover {
   }
 
   /**
-   * Commit every disk `owned` when the page consented, even one a detached reference closed
-   * meanwhile, and every disk a mount admitted before the retirement finished while it drained.
-   * Only then close them all. A disk for a workspace the page was never asked about, mounted just
-   * as it consented, declines the round instead. The loss stands even when one fails to
-   * close: the runtime already gave its workspaces up.
+   * Commit every disk `owned` once the runtime is quiet, even one a detached reference closed
+   * meanwhile, then close them all. Mounts are held, so no disk joins after consent. The loss
+   * stands even when one fails to close: the runtime already gave its workspaces up.
    */
   private async commitAndClose(
     owned: readonly MountedDiskHandle[],
-    consented: ReadonlySet<string> | undefined,
   ): Promise<{ readonly receipts: Map<string, CommitReceipt>; readonly failures: unknown[] }> {
     this.takenOver = true;
     const receipts = new Map<string, CommitReceipt>();
     try {
       await this.kernel.quiesce();
-      const mountedMeanwhile = this.kernel.ownedDisks().filter((disk) => !owned.includes(disk));
-      const closing = owned.concat(mountedMeanwhile);
-      const unasked = closing.find((disk) => consented && !consented.has(disk.workspace));
-      if (unasked) {
-        throw new TakeoverDeclinedError("declined", `Workspace ${unasked.workspace} was not asked`);
-      }
-      for (const disk of closing) {
+      for (const disk of owned) {
         receipts.set(disk.workspace, await lastCommitOf(disk.driver));
       }
     } catch (error) {
@@ -210,7 +222,10 @@ export async function askPageRelease(
   return true;
 }
 
-/** One release request on its own reply port, closed once decided so a late answer is dropped. */
+/**
+ * One release request on its own reply port, closed once decided so a late answer is dropped. An
+ * answer that arrives after `expiresAt` declines, even when the timer has yet to run.
+ */
 function askReleaseOf(
   post: KernelEventSink | undefined,
   workspace: string,
@@ -218,7 +233,8 @@ function askReleaseOf(
 ): Promise<void> {
   const { port1: answers, port2: reply } = new MessageChannel();
   const answered = Promise.withResolvers<unknown>();
-  answers.onmessage = (event: MessageEvent) => answered.resolve(event.data);
+  answers.onmessage = (event: MessageEvent) =>
+    answered.resolve(Date.now() < expiresAt ? event.data : "decline");
   const timer = setTimeout(() => answered.resolve("decline"), Math.max(0, expiresAt - Date.now()));
   post?.({ type: "release-request", workspace, expiresAt, reply }, [reply]);
   return answered.promise.then((answer) => {
