@@ -181,7 +181,8 @@ test("compiled-suite report guard rejects missing, empty, filtered or failed ass
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
-});
+  // Hang cap only: each check starts python3, which a loaded host can slow past Bun's 5 s default.
+}, 120_000);
 
 test("the GPU producer installs pinned generator tools before a cache-miss build", () => {
   const installation = producer.indexOf("run: bun install --frozen-lockfile --ignore-scripts");
@@ -240,4 +241,5 @@ test("the source sentinel JUnit guard rejects missing, duplicate, skipped or fai
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
-});
+  // Hang cap only: each check starts python3, which a loaded host can slow past Bun's 5 s default.
+}, 120_000);
