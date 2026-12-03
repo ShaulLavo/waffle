@@ -256,3 +256,14 @@ It did not reproduce on the PC: 18 of 18 Firefox runs passed with PR 662, 8 with
 `STORAGE_TEST_FILTER='broker release idle' STORAGE_TEST_REPEAT=50 taskset -c 0 bun packages/waffle/testing/storage-browser-runner.ts firefox`
 and add the trial number and the failing request's stack to the chain's rejection, so the
 request placed on the finished transaction can be found.
+
+## Subprocess tests under Bun's 5 s default, 2026-12-03
+
+Two tests failed on the PC at the 5 s default timeout while the host load average was about 48:
+`packages/waffle/tests/network-lookup-node.test.ts` ("native Bun embedders use lookup through
+prepared Node package exports", 5,013 ms) and the `beforeAll` hook of
+`packages/waffle/tests/preview1-socket-libc.test.ts` ("(unnamed)", 5,002 ms). The first runs
+`bun --eval` through `execFileSync`. The second compiles `socket.wasm` with clang when
+`WAFFLE_LIBC_FIXTURES` is unset. Both ran inside 41 network test files run together under the
+heavy runner, and both passed 3 of 3 when run on their own (about 1 s). Neither checks a duration.
+Next step: give each subprocess a generous explicit hang cap instead of the 5 s default.
