@@ -34,20 +34,22 @@ let scratch: string;
 let artifactDirectory: string;
 let wasm: Uint8Array<ArrayBuffer>;
 let safeToRemove = true;
+// The 120 s caps below are hang caps only: a native compile or fixture-builder subprocess on a
+// loaded host can exceed Bun's 5 s default for tests and hooks. These tests assert outcomes.
 
 beforeAll(async () => {
   scratch = mkdtempSync(join(scratchRoot, "gpu-fixture-"));
   artifactDirectory = fixtureDirectory ?? join(scratch, "artifact");
   if (!fixtureDirectory && sdk) await buildGpuFixture(artifactDirectory);
   if (compiled) wasm = verifiedGpuFixture(artifactDirectory);
-});
+}, 120_000);
 afterAll(() => {
   if (safeToRemove) rmSync(scratch, { recursive: true, force: true });
   else console.error(`Compiler retirement unconfirmed; retained scratch: ${scratch}`);
 });
 
 function run(command: string[]): string {
-  const result = Bun.spawnSync(command, { stdout: "pipe", stderr: "pipe", timeout: 30_000 });
+  const result = Bun.spawnSync(command, { stdout: "pipe", stderr: "pipe", timeout: 60_000 });
   if (result.exitCode !== 0) throw new Error(result.stderr.toString());
   return result.stdout.toString();
 }
@@ -203,7 +205,7 @@ test("the actual C encoders match ten independent vectors and the nested render 
       }),
     ),
   );
-});
+}, 120_000);
 
 test("an explicit pinned SDK is required, with no ambient compiler fallback", async () => {
   const result = Bun.spawnSync(
@@ -213,7 +215,7 @@ test("an explicit pinned SDK is required, with no ambient compiler fallback", as
   expect(result.exitCode).not.toBe(0);
   expect(result.stderr.toString()).toContain("WASI_SDK_PATH must be an absolute path");
   expect(readdirSync(scratch)).not.toContain("no-sdk");
-});
+}, 120_000);
 
 test("a compiler failure removes scratch and never replaces an earlier artifact", async () => {
   const failed = join(scratch, "failed");
@@ -240,7 +242,7 @@ test("a compiler failure removes scratch and never replaces an earlier artifact"
   expect(child.stderr.toString()).toContain("intentional compile failure");
   expect(readdirSync(failed)).toEqual([GPU_FIXTURE_WASM]);
   expect(readFileSync(join(failed, GPU_FIXTURE_WASM), "utf8")).toBe("earlier artifact");
-});
+}, 120_000);
 
 async function retireRecordedCompiler(path: string): Promise<void> {
   if (!existsSync(path)) return;
@@ -274,7 +276,8 @@ test("an interrupted compiler retires its process group before removing scratch"
       stderr: "pipe",
     },
   );
-  const timeout = setTimeout(() => child.kill("SIGKILL"), 8000);
+  // Kill guard for a wedged builder, kept below the test's own hang cap.
+  const timeout = setTimeout(() => child.kill("SIGKILL"), 60_000);
   try {
     const reader = child.stdout.getReader();
     const first = await reader.read();
@@ -289,7 +292,7 @@ test("an interrupted compiler retires its process group before removing scratch"
     await child.exited;
     await retireRecordedCompiler(pidFile);
   }
-}, 10000);
+}, 120_000);
 
 describe.skipIf(!compiled)("compiled Preview 1 C fixture", () => {
   test("has exactly the real custom imports and the expected WASI command imports", () => {
@@ -343,7 +346,7 @@ describe.skipIf(!compiled)("compiled Preview 1 C fixture", () => {
       { env: { ...process.env, WASI_SDK_PATH: "" } },
     );
     expect(result.exitCode).toBe(0);
-  });
+  }, 120_000);
   test("a corrupt scene fails the complete producer verification even when triangle is intact", () => {
     const copy = join(scratch, "corrupt-scene");
     cpSync(artifactDirectory, copy, { recursive: true });
@@ -357,7 +360,7 @@ describe.skipIf(!compiled)("compiled Preview 1 C fixture", () => {
     );
     expect(checked.exitCode).not.toBe(0);
     expect(checked.stderr.toString()).toContain("artifact changed");
-  });
+  }, 120_000);
   test("a second-command compiler failure preserves both previously published artifacts", () => {
     const copy = join(scratch, "second-command-failure");
     cpSync(artifactDirectory, copy, { recursive: true });
@@ -386,7 +389,7 @@ describe.skipIf(!compiled)("compiled Preview 1 C fixture", () => {
     expect(failed.stderr.toString()).toContain("intentional scene compile failure");
     expect(readdirSync(copy)).toEqual(before.map(([name]) => name));
     for (const [name, bytes] of before) expect(readFileSync(join(copy, name))).toEqual(bytes);
-  });
+  }, 120_000);
   test("all compiler, schema, golden and generated layout inputs invalidate the cache", () => {
     const sourceRoot = join(scratch, "source");
     const metadata = record(

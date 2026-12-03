@@ -41,7 +41,8 @@ beforeAll(async () => {
     );
   }
   module = new WebAssembly.Module(await Bun.file(fixture).arrayBuffer());
-});
+  // Hang cap only: the wasm32 C compile on a loaded host can exceed Bun's 5 s hook default.
+}, 120_000);
 
 for (const nonblocking of [false, true])
   test.skipIf(!available)(

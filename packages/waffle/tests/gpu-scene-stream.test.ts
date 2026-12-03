@@ -109,4 +109,5 @@ int main(void) {
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
-});
+  // Hang cap only: a native C compile on a loaded host can exceed Bun's 5 s default.
+}, 120_000);

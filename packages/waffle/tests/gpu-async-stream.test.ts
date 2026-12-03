@@ -151,6 +151,8 @@ int check(void) {
       rmSync(scratch, { recursive: true, force: true });
     }
   },
+  // Hang cap only: a wasm32 C compile on a loaded host can exceed Bun's 5 s default.
+  120_000,
 );
 
 test("production output sizing and direct shared-arena UTF-8 writing match independent C layouts", async () => {

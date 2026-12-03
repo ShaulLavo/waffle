@@ -77,7 +77,9 @@ describe("pinned C schema and generator", () => {
     const manifest = await Bun.file(join(root, "package.json")).json();
     expect(manifest.scripts.quality).toContain("check:gpu-stream");
     expect(manifest.scripts["check:gpu-stream"]).toBe("bun tooling/gpu-stream.ts --check");
-  });
+    // Hang cap only: each generation spawns the oxfmt formatter, which a loaded host can
+    // slow past Bun's 5 s default.
+  }, 120_000);
 
   test("rejects stale TS, C, adapter and independent fixture inputs without rewriting", async () => {
     const path = scratch();
@@ -101,7 +103,9 @@ describe("pinned C schema and generator", () => {
     } finally {
       rmSync(path, { recursive: true, force: true });
     }
-  });
+    // Hang cap only: each generation spawns the oxfmt formatter, which a loaded host can
+    // slow past Bun's 5 s default.
+  }, 120_000);
 
   test("refuses tampered schema/license before writing outputs", async () => {
     const path = scratch();
@@ -306,7 +310,8 @@ int main(void) {
   } finally {
     rmSync(path, { recursive: true, force: true });
   }
-});
+  // Hang cap only: a native C compile on a loaded host can exceed Bun's 5 s default.
+}, 120_000);
 
 for (const vector of expected.completions) {
   test(`independent completion bytes: ${vector.name}`, () => {
