@@ -3,6 +3,7 @@ import {
   BLOCK_SIZE,
   Errno,
   ROOT_CALLER,
+  TmpfsDriver,
   VfsEngine,
   VfsErrnoError,
   type ErrnoCode,
@@ -451,7 +452,7 @@ describe("diskfs pipelined sync: root barriers run off the mutation path", () =>
   });
 
   test("streamed O_SYNC append places its first frame at the surviving EOF", async () => {
-    const disk = new HeldBarrierDisk();
+    const disk = new FaultingMemoryDisk();
     const { driver, root } = await mount(disk);
     await writeText(root, "append.txt", "a");
     await driver.sync(0n);
@@ -462,18 +463,44 @@ describe("diskfs pipelined sync: root barriers run off the mutation path", () =>
     const frames = [enc.encode("x"), enc.encode("y")];
     let frame = 0;
 
+    const pullFrame = async () => {
+      if (frame === 0) {
+        disk.faults.shortWriteNext = true;
+        expect(await errnoOf(driver.sync(0n))).toBe(Errno.EIO);
+      }
+      return frames[frame++];
+    };
+
     try {
-      const count = await file.writeFramed(async () => {
-        if (frame === 0) {
-          disk.faults.shortWriteNext = true;
-          expect(await errnoOf(driver.sync(0n))).toBe(Errno.EIO);
-        }
-        return frames[frame++];
-      });
+      const count = await file.writeFramed(pullFrame);
       expect(count).toBe(2);
       expect(await file.seek(0n, "current")).toBe(3n);
       const reopened = await mount(disk.cloneAfterCrash(), false);
       expect(await readText(reopened.root, "append.txt")).toBe("axy");
+    } finally {
+      await file.close();
+      await driver.release();
+    }
+  });
+
+  test("streamed append resumes at EOF when a mounted driver returns no newOffset", async () => {
+    const engine = new VfsEngine();
+    const driver = new TmpfsDriver({ budget: engine.tmpfsBudget });
+    await engine.mount({ at: "/", driver });
+    const root = await engine.openRoot("/");
+    await writeText(root, "append.txt", "abc");
+    const file = await root.open("append.txt", { access: "write", append: true, sync: true });
+    const apply = driver.apply.bind(driver);
+    driver.apply = async (caller, operation) => ({
+      ...(await apply(caller, operation)),
+      newOffset: undefined,
+    });
+
+    try {
+      const frames = [enc.encode("x"), enc.encode("y")];
+      expect(await file.writeFramed(async () => frames.shift())).toBe(2);
+      expect(await file.seek(0n, "current")).toBe(5n);
+      expect(await readText(root, "append.txt")).toBe("abcxy");
     } finally {
       await file.close();
       await driver.release();
