@@ -1028,6 +1028,11 @@ export class PipeController {
       this.pendingAt + Math.min(destination.budget, 65536),
     );
     pipePause("relay.deliver");
+    // Uncount the piece before Ring.write publishes it. A reader may consume a published
+    // delivery at once; counting those bytes here too would report readiness with nothing
+    // left to read. Undercounting until the store below is safe: it never claims bytes.
+    const remaining = typedArrayLength(pending) - this.pendingAt;
+    atomicsStore(this.state.control, 4, remaining - typedArrayLength(piece));
     const delivered = ring.write(
       [piece],
       () => this.state.readerAlive(ring),
@@ -1038,7 +1043,10 @@ export class PipeController {
     // The outer section also fences demand and delivery bookkeeping after Ring.write leaves.
     // AGAIN means no shared page was free: keep the reader's demand and wait for a release.
     atomicsStore(ring.demand, 0, delivered === -PipeErrno.AGAIN ? destination.budget : 0);
-    if (delivered <= 0) return delivered !== -PipeErrno.AGAIN;
+    if (delivered <= 0) {
+      atomicsStore(this.state.control, 4, remaining);
+      return delivered !== -PipeErrno.AGAIN;
+    }
     this.pendingAt += delivered;
     atomicsStore(this.state.control, 4, typedArrayLength(pending) - this.pendingAt);
     if (this.pendingAt === typedArrayLength(pending)) this.pending = undefined;
