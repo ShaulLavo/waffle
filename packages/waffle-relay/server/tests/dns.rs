@@ -526,22 +526,30 @@ async fn a_closed_udp_port_fails_over_and_exhausted_refusals_are_dns_failed() {
     let host = "closed.relay.test";
     // Reserve the port on a different loopback IP so Hickory cannot bind it on the wildcard.
     let guard = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let closed = SocketAddr::from(([127, 0, 0, 2], guard.local_addr().unwrap().port()));
+    let port = guard.local_addr().unwrap().port();
+    let ip = std::net::Ipv4Addr::new(127, 0, 0, 2);
     let retry = Retry::capped(30, 2);
-    let standby = fixture(zone(&[(host, ips(&["8.8.4.4"]), ips(&[]))])).await;
-    let fallback = SystemResolver::with(vec![closed, standby.address], retry);
-    let refused = SystemResolver::with(vec![closed], retry);
+    for closed in [
+        SocketAddr::from((ip, port)),
+        SocketAddr::from((ip.to_ipv6_mapped(), port)),
+    ] {
+        let standby = fixture(zone(&[(host, ips(&["8.8.4.4"]), ips(&[]))])).await;
+        let fallback = SystemResolver::with(vec![closed, standby.address], retry);
+        let refused = SystemResolver::with(vec![closed], retry);
 
-    // A silent query would spend the open's entire budget before it could fail over.
-    assert_eq!(
-        open(&relay_on(fallback, &[host], 5_000), host).await,
-        Ok("8.8.4.4:5432".into())
-    );
-    assert_eq!(count(&standby), 2);
-    assert_eq!(
-        open(&relay_on(refused, &[host], 5_000), host).await,
-        Err(TcpErrorCode::DnsFailed)
-    );
+        // A silent query would spend the open's entire budget before it could fail over.
+        assert_eq!(
+            open(&relay_on(fallback, &[host], 5_000), host).await,
+            Ok("8.8.4.4:5432".into()),
+            "closed nameserver {closed}"
+        );
+        assert_eq!(count(&standby), 2);
+        assert_eq!(
+            open(&relay_on(refused, &[host], 5_000), host).await,
+            Err(TcpErrorCode::DnsFailed),
+            "closed nameserver {closed}"
+        );
+    }
 }
 
 async fn pair(name: &str, first: Reply, second: Reply) -> (Fixture, Fixture) {

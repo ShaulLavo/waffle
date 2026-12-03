@@ -200,13 +200,13 @@ impl SystemResolver {
 }
 
 /// One nameserver over UDP, with TCP for truncated replies. Its negative answers are trusted, as
-/// the system resolver trusts them.
+/// the system resolver trusts them. IPv4-mapped addresses use IPv4 sockets and error reporting.
 fn config(server: SocketAddr) -> NameServerConfig {
     let mut udp = ConnectionConfig::udp();
     udp.port = server.port();
     let mut tcp = ConnectionConfig::tcp();
     tcp.port = server.port();
-    NameServerConfig::new(server.ip(), true, vec![udp, tcp])
+    NameServerConfig::new(server.ip().to_canonical(), true, vec![udp, tcp])
 }
 
 /// hickory's options for one exchange: `timeout` for each connection and request, no retries,
