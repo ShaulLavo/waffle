@@ -1,5 +1,9 @@
 import { expect, test } from "bun:test";
-import { runStorageCase, StorageCaseTimeout } from "../../testing/storage-case-deadline.js";
+import {
+  runStorageCase,
+  StorageCaseTimeout,
+  withStorageTeardown,
+} from "../../testing/storage-case-deadline.js";
 import { BrowserRunnerLifecycle } from "../../testing/browser-runner-lifecycle.js";
 import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
@@ -40,6 +44,54 @@ test("a stalled browser shutdown retains the case name and cleanup failure", asy
   expect(error.message).toContain("webkit opfs: churn");
   expect(String(error.cause)).toContain("Browser cleanup timed out");
 }, 10_000);
+
+test("a stalled list and browser close retain the named timeout through both teardown scopes", async () => {
+  let outerTeardowns = 0;
+  const stop = () => new Promise<void>(() => {});
+  const run = () =>
+    runStorageCase("firefox storage case list", () => new Promise<never>(() => {}), stop, 20, 20);
+  const teardown = async () => {
+    outerTeardowns++;
+    throw new Error("generic cleanup failure");
+  };
+  const error = await withStorageTeardown(() => withStorageTeardown(run, teardown), teardown).catch(
+    (reason: unknown) => reason,
+  );
+  expect(error).toBeInstanceOf(StorageCaseTimeout);
+  if (!(error instanceof StorageCaseTimeout)) throw new Error("Expected a case timeout");
+  expect(String(error)).toContain("firefox storage case list");
+  expect(String(error.cause)).toContain("Browser cleanup timed out");
+  expect(outerTeardowns).toBe(0);
+}, 10_000);
+
+test("delayed directory removal does not get awaited again after the cleanup margin", async () => {
+  const removal = Promise.withResolvers<void>();
+  let outerTeardowns = 0;
+  const stop = () => removal.promise;
+  const run = () =>
+    runStorageCase("webkit storage case list", () => new Promise<never>(() => {}), stop, 20, 20);
+  const teardown = () => {
+    outerTeardowns++;
+    return stop();
+  };
+  const error = await withStorageTeardown(() => withStorageTeardown(run, teardown), teardown).catch(
+    (reason: unknown) => reason,
+  );
+  expect(String(error)).toContain("webkit storage case list");
+  expect(outerTeardowns).toBe(0);
+  removal.resolve();
+}, 10_000);
+
+test("ordinary completion and failure still run teardown", async () => {
+  let cleanups = 0;
+  const teardown = async () => {
+    cleanups++;
+  };
+  expect(await withStorageTeardown(async () => "done", teardown)).toBe("done");
+  const failure = new Error("ordinary failure");
+  await expect(withStorageTeardown(() => Promise.reject(failure), teardown)).rejects.toBe(failure);
+  expect(cleanups).toBe(2);
+});
 
 const realBrowserTest = process.env.WAFFLE_REAL_BROWSER_CASE_DEADLINE === "1" ? test : test.skip;
 realBrowserTest(

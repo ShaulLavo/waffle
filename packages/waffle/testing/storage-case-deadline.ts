@@ -6,6 +6,21 @@ export class StorageCaseTimeout extends Error {
   }
 }
 
+export async function withStorageTeardown<T>(
+  operation: () => Promise<T>,
+  teardown: () => Promise<void>,
+): Promise<T> {
+  let caseTimedOut = false;
+  try {
+    return await operation();
+  } catch (error) {
+    caseTimedOut = error instanceof StorageCaseTimeout;
+    throw error;
+  } finally {
+    if (!caseTimedOut) await teardown();
+  }
+}
+
 async function stopWithDeadline(stop: () => Promise<void>, timeoutMs: number): Promise<void> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
