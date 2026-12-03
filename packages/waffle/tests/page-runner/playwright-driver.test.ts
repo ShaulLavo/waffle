@@ -3,8 +3,8 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { writeResult } from "../../testing/page-runner/result-file.js";
 import { swiftShaderArgs } from "../gpu-browser-qualification.js";
-import { expect, spyOn, test } from "bun:test";
-import { BrowserRunnerLifecycle } from "../../testing/browser-runner-lifecycle.js";
+import { expect, jest, spyOn, test } from "bun:test";
+import { BrowserRunnerLifecycle, engines } from "../../testing/browser-runner-lifecycle.js";
 import { PlaywrightDriver } from "../../testing/page-runner/playwright-driver.js";
 
 test("browser temporary roots are siblings of host scratch under a CI supervisor", async () => {
@@ -75,6 +75,38 @@ test("embedded driver construction and repeated stop never acquire process inter
     await driver.stop();
   }
   expect([process.listenerCount("SIGINT"), process.listenerCount("SIGTERM")]).toEqual(before);
+});
+
+test("Firefox startup can reject after teardown begins and still release its profile", async () => {
+  const root = await mkdtemp(join(tmpdir(), "w-launch-"));
+  const driver = new PlaywrightDriver("firefox", join(root, "host"));
+  const entered = Promise.withResolvers<void>();
+  const launch = Promise.withResolvers<never>();
+  const launchError = new Error("Firefox startup failed");
+  const launcher = spyOn(engines.firefox, "launchPersistentContext").mockImplementation(() => {
+    entered.resolve();
+    return launch.promise;
+  });
+  const started = driver.start(new AbortController().signal).catch((error: unknown) => error);
+  try {
+    await Promise.race([entered.promise, started.then((error) => Promise.reject(error))]);
+    jest.useFakeTimers();
+    const stopping = driver.stop();
+    await Promise.resolve();
+    jest.advanceTimersByTime(5001);
+    jest.useRealTimers();
+    launch.reject(launchError);
+    expect(await started).toBe(launchError);
+    expect((await stopping).session.status).toBe("confirmed");
+    expect(await readdir(root)).toEqual([]);
+  } finally {
+    jest.useRealTimers();
+    launch.reject(launchError);
+    await driver.stop();
+    await started;
+    launcher.mockRestore();
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
 for (const outcome of ["fulfill", "reject"] as const) {

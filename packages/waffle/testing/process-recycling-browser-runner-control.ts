@@ -5,6 +5,7 @@ type ResourceCloseEvent =
 export type ResourceCloseObserver = { record(event: ResourceCloseEvent): void; errors: unknown[] };
 export type BrowserResourceOwner = {
   creation: Promise<{ close(): Promise<void> }>;
+  launchHasDeadline?: true;
   stopped: boolean;
   observeClose?: ResourceCloseObserver;
   stopping?: Promise<void>;
@@ -54,8 +55,8 @@ function closeResource(
   }
 }
 
-/** Context creation can itself stall. Keep ownership until closure is confirmed;
- * the caller must still close its browser when this bounded attempt fails. */
+/** Keep ownership until closure is confirmed. Bound context requests without
+ * their own launch deadline so the caller can still close the enclosing browser. */
 export function stopBrowserResource<T extends BrowserResourceOwner>(
   owners: Set<T>,
   owner: T,
@@ -72,7 +73,9 @@ export function stopBrowserResource<T extends BrowserResourceOwner>(
     });
     // Observe closure immediately: creation can settle before its own deadline.
     void closure.catch(() => {});
-    await bounded(creation, timeoutMs, "resource creation");
+    // Playwright already bounds launch. Join it before starting the closure deadline.
+    if (owner.launchHasDeadline) await creation;
+    else await bounded(creation, timeoutMs, "resource creation");
     await bounded(closure, timeoutMs, "resource closure");
   })());
 }

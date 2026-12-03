@@ -136,6 +136,8 @@ for (const engine of ["chromium", "firefox", "webkit"] as const) {
           handleSIGTERM: false,
           handleSIGHUP: false,
           headless: true,
+          timeout: 20_000,
+          artifactsDir: lifecycle.scratch,
           downloadsPath: lifecycle.scratch,
           tracesDir: lifecycle.scratch,
         };

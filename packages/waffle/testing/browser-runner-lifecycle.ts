@@ -19,6 +19,7 @@ export const engines = { chromium, firefox, webkit };
 const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
 /** The lifecycle (standalone) or its caller (embedded) owns signals, never Playwright. */
 const PLAYWRIGHT_SIGNALS_OFF = { handleSIGINT: false, handleSIGTERM: false, handleSIGHUP: false };
+const LAUNCH_TIMEOUT_MS = 20_000;
 function launchFailure(engine: keyof typeof engines, error: unknown): never {
   // Control reports can nest the launch error in JSON before printing it.
   if (engine === "webkit") boundWebKitError(error);
@@ -166,6 +167,7 @@ export class BrowserRunnerLifecycle {
     if (keepExistingTmp && (await this.hasShortTmpDir())) return;
     if (Buffer.byteLength(await realpath(this.scratch), "utf8") > 48)
       throw new Error("Use a data-drive scratch root short enough for a <=48-byte browser TMPDIR");
+    this.assertLive();
     this.previousTmp = process.env.TMPDIR;
     this.ownedTmp = true;
     process.env.TMPDIR = this.scratch;
@@ -208,17 +210,23 @@ export class BrowserRunnerLifecycle {
     });
     return `http://127.0.0.1:${this.server.port}`;
   }
+  private launchOptions() {
+    return {
+      ...PLAYWRIGHT_SIGNALS_OFF,
+      headless: true,
+      timeout: LAUNCH_TIMEOUT_MS,
+      artifactsDir: this.scratch,
+      downloadsPath: this.scratch,
+      tracesDir: this.scratch,
+    };
+  }
   async launch(name: keyof typeof engines): Promise<Browser> {
     this.assertLive();
     const owner: Owner<Browser> = {
+      launchHasDeadline: true,
       observeClose: this.observeBrowserClose,
       creation: engines[name]
-        .launch({
-          ...PLAYWRIGHT_SIGNALS_OFF,
-          headless: true,
-          downloadsPath: this.scratch,
-          tracesDir: this.scratch,
-        })
+        .launch(this.launchOptions())
         .catch((error: unknown) => launchFailure(name, error)),
       stopped: false,
     };
@@ -234,13 +242,11 @@ export class BrowserRunnerLifecycle {
   ): Promise<BrowserContext> {
     this.assertLive();
     const owner: Owner<BrowserContext> = {
+      launchHasDeadline: true,
       creation: engines[name]
         .launchPersistentContext(profile, {
+          ...this.launchOptions(),
           ...(args === undefined ? {} : { args: Array.from(args) }),
-          ...PLAYWRIGHT_SIGNALS_OFF,
-          headless: true,
-          downloadsPath: this.scratch,
-          tracesDir: this.scratch,
         })
         .catch((error: unknown) => launchFailure(name, error)),
       stopped: false,
