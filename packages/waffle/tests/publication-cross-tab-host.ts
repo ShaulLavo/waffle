@@ -1,11 +1,13 @@
 import type { Page, Browser } from "playwright";
 import type { BrowserRunnerLifecycle } from "../testing/browser-runner-lifecycle.js";
 import { navigateTestPage } from "../testing/browser-navigation.js";
+import { untilObserved } from "../testing/page-wait.js";
 import { encodeCrossTabValue, decodeCrossTabValue } from "./page-runner/cross-tab-value.js";
 
 export type CrossTabPage = {
   evaluate<R, A = undefined>(body: (arg: A) => R | Promise<R>, arg?: A): Promise<R>;
-  waitForFunction<A = undefined>(body: (arg: A) => unknown, arg?: A): Promise<void>;
+  /** Polls `body` until it returns or resolves to a truthy value, for at most 30 s. */
+  waitForCondition<A = undefined>(body: (arg: A) => unknown, arg?: A): Promise<void>;
   addInitScript(body: () => void): Promise<void>;
   observeDeaths(): Promise<void>;
   navigate(origin: string): Promise<void>;
@@ -27,16 +29,14 @@ export type CrossTabLifecycle = {
 function desktopPage(page: Page): CrossTabPage {
   page.on("console", (message) => console.log(message.text()));
   page.on("pageerror", (error) => console.error(error));
+  const evaluate: CrossTabPage["evaluate"] = (body, arg) =>
+    page.evaluate(
+      `(${body.toString()})((${decodeCrossTabValue.toString()})(${JSON.stringify(encodeCrossTabValue(arg))}))`,
+    );
   return {
-    evaluate: (body, arg) =>
-      page.evaluate(
-        `(${body.toString()})((${decodeCrossTabValue.toString()})(${JSON.stringify(encodeCrossTabValue(arg))}))`,
-      ),
-    waitForFunction: async (body, arg) => {
-      await page.waitForFunction(
-        `(${body.toString()})((${decodeCrossTabValue.toString()})(${JSON.stringify(encodeCrossTabValue(arg))}))`,
-      );
-    },
+    evaluate,
+    waitForCondition: (body, arg) =>
+      untilObserved(async () => Boolean(await evaluate(body, arg)), "cross-tab condition"),
     addInitScript: async (body) => {
       await page.addInitScript(body);
     },

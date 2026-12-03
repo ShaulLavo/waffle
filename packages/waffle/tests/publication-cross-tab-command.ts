@@ -56,7 +56,7 @@ export function crossTabCommand(
     }, action);
   }
   async function heldChannel(page: Page, count = 1): Promise<void> {
-    await page.waitForFunction((count) => {
+    await page.waitForCondition((count) => {
       const state: unknown = Reflect.get(globalThis, "__workspaceChannelCounts");
       return state && typeof state === "object" && Reflect.get(state, "held") === count;
     }, count);
@@ -241,7 +241,7 @@ export function crossTabCommand(
     }
   }
   async function waitForCancellation(page: Page, before: number): Promise<void> {
-    await page.waitForFunction((before) => {
+    await page.waitForCondition((before) => {
       const state: unknown = Reflect.get(globalThis, "__workspaceChannelCounts");
       return state && typeof state === "object" && Number(Reflect.get(state, "cancelled")) > before;
     }, before);
@@ -336,7 +336,7 @@ export function crossTabCommand(
       () => ({ joined: true, error: "" }),
       (error: unknown) => ({ joined: false, error: String(error) }),
     );
-    await page.waitForFunction(() => {
+    await page.waitForCondition(() => {
       const state: unknown = Reflect.get(globalThis, "__workspaceChannelCounts");
       return (
         state &&
@@ -360,7 +360,7 @@ export function crossTabCommand(
       if (typeof release !== "function") throw new Error("missing connect release");
       release();
     });
-    await page.waitForFunction((before) => {
+    await page.waitForCondition((before) => {
       const state: unknown = Reflect.get(globalThis, "__workspaceChannelCounts");
       return (
         state &&
@@ -396,7 +396,7 @@ export function crossTabCommand(
     await control(page, "workspaceDescendantReserve", { parent: "late-parent", key: "late-child" });
     const before = record(await workspaceChannels(page));
     await control(page, "workspaceGuestSignalStop", { key: "late-parent" });
-    await page.waitForFunction((before) => {
+    await page.waitForCondition((before) => {
       const state: unknown = Reflect.get(globalThis, "__workspaceChannelCounts");
       return (
         state && typeof state === "object" && Number(Reflect.get(state, "cleanupStarted")) > before
@@ -702,7 +702,7 @@ export function crossTabCommand(
       lockName,
     );
     void released.catch(() => {});
-    await owner.waitForFunction(async (name) => {
+    await owner.waitForCondition(async (name) => {
       const locks = await navigator.locks.query();
       return (
         locks.held?.some((lock) => lock.name === name && lock.mode === "shared") &&

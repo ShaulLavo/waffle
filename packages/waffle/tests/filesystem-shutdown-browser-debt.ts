@@ -15,6 +15,7 @@ import {
 import { ContextCloseObservation } from "./filesystem-shutdown-close-observation.js";
 import { shutdownDebtPagePath, type DebtCase } from "./fixtures/filesystem-shutdown-debt-page.js";
 import { shutdownDebtWorkerPath } from "./fixtures/filesystem-shutdown-debt-worker.js";
+import { waitForPageCondition } from "../testing/page-wait.js";
 
 type OriginalWorker = {
   worker: Worker;
@@ -87,7 +88,8 @@ async function proveDebt(
 ) {
   if (mode === "runtime-stop-error" || mode === "runtime-late-stop")
     await consumersStopped(page, owners, mode, deadline);
-  await page.waitForFunction(
+  await waitForPageCondition(
+    page,
     () => window.shutdownDebt.state().result.kind !== "pending",
     undefined,
     { timeout: Math.max(1, deadline - Date.now()) },

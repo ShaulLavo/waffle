@@ -10,6 +10,7 @@ import {
 } from "@waffle-os/runtime/testing/page-runner/framework";
 import { writeResult } from "../../testing/page-runner/suite-host.js";
 import { record } from "../../testing/page-runner/protocol.js";
+import { waitForPageCondition } from "../../testing/page-wait.js";
 
 export const frameworkControlModes = [
   "pass",
@@ -657,7 +658,8 @@ export async function frameworkDOMControl(
           state.selected = true;
         }
       });
-      await page.waitForFunction(
+      await waitForPageCondition(
+        page,
         () => Reflect.get(window, "__frameworkControlEnd") === true,
         null,
         { timeout: 14000 },

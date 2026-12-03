@@ -7,6 +7,7 @@ import { homedir, tmpdir } from "node:os";
 import { pathToFileURL } from "node:url";
 import { existsSync } from "node:fs";
 import type { Page, BrowserContext } from "playwright";
+import { waitForPageCondition } from "../testing/page-wait.js";
 
 if (process.argv[2] === "ios-safari") {
   const startedAt = performance.now();
@@ -173,7 +174,7 @@ async function pageFixture(context: BrowserContext, baseURL: string): Promise<Pa
   const page = await storageLockNavigate(context, baseURL, (navigation) =>
     console.error(JSON.stringify({ source, purpose: "fixture", navigation })),
   );
-  await page.waitForFunction(() => (globalThis as any).lockTest !== undefined);
+  await waitForPageCondition(page, () => (globalThis as any).lockTest !== undefined);
   return page;
 }
 async function startPage(
@@ -202,15 +203,19 @@ async function openFilesystem(
   return page;
 }
 async function waitState(page: Page, expected: string): Promise<void> {
-  await page.waitForFunction((status) => {
-    const current = (globalThis as any).lockTest.state().status;
-    return (
-      current === status ||
-      current === "failed" ||
-      current === "disposed" ||
-      ((status === "waiting" || status === "failed") && current === "ready")
-    );
-  }, expected);
+  await waitForPageCondition(
+    page,
+    (status) => {
+      const current = (globalThis as any).lockTest.state().status;
+      return (
+        current === status ||
+        current === "failed" ||
+        current === "disposed" ||
+        ((status === "waiting" || status === "failed") && current === "ready")
+      );
+    },
+    expected,
+  );
   const current = await state(page);
   assert(current.status === expected, `Expected ${expected}, got ${JSON.stringify(current)}`);
 }
@@ -309,7 +314,7 @@ async function earlyReload(
     pageTraces.get(waiter)?.("reload-requested");
     await waiter.reload();
     pageTraces.get(waiter)?.("reload-fulfilled");
-    await waiter.waitForFunction(() => (globalThis as any).lockTest !== undefined);
+    await waitForPageCondition(waiter, () => (globalThis as any).lockTest !== undefined);
     await startPage(waiter, backend, name, "wait");
     await assertReady(waiter, "reloaded waiter");
     assert(
@@ -367,7 +372,8 @@ async function cancelWhileWaiting(
       await (globalThis as any).lockTest.dispose();
       await (globalThis as any).lockTest.dispose();
     });
-    await waiter.waitForFunction(
+    await waitForPageCondition(
+      waiter,
       () => (globalThis as any).lockTest.operation().status === "rejected",
     );
     const cancelled = await waiter.evaluate(() => (globalThis as any).lockTest.operation());
@@ -480,7 +486,8 @@ async function guestWork(
     );
     await dispose(owner);
     await assertReady(waiter, "guest-work waiter ownership");
-    await waiter.waitForFunction(
+    await waitForPageCondition(
+      waiter,
       () => (globalThis as any).lockTest.operation().status === "fulfilled",
     );
     assert(
@@ -507,7 +514,10 @@ async function indexedDBTakeover(
     const contender = await openFilesystem(context, baseURL, "indexeddb", name, policy);
     pages.push(contender);
     await assertReady(contender, "takeover contender");
-    await owner.waitForFunction(() => (globalThis as any).lockTest.state().status === "failed");
+    await waitForPageCondition(
+      owner,
+      () => (globalThis as any).lockTest.state().status === "failed",
+    );
     const ownerState = await state(owner);
     assert(
       ownerState.error?.includes("opened in another tab") === true,
@@ -523,7 +533,8 @@ async function indexedDBTakeover(
 }
 
 async function waitProbe(page: Page, probe: string): Promise<void> {
-  await page.waitForFunction(
+  await waitForPageCondition(
+    page,
     (probe) => (globalThis as any).lockTest.probes().includes(probe),
     probe,
   );
@@ -633,7 +644,8 @@ async function recoveryOwnershipLoss(
       await owner.evaluate(() => (globalThis as any).lockTest.releaseRecovery());
     }
     if (timing === "disposing") {
-      await owner.waitForFunction(
+      await waitForPageCondition(
+        owner,
         () => (globalThis as any).lockTest.disposal().status !== "pending",
       );
       const disposal = await owner.evaluate(() => (globalThis as any).lockTest.disposal());
@@ -650,14 +662,16 @@ async function recoveryOwnershipLoss(
         "ownership loss did not expose its typed failure",
       );
       await owner.evaluate(() => (globalThis as any).lockTest.beginDispose());
-      await owner.waitForFunction(
+      await waitForPageCondition(
+        owner,
         () => (globalThis as any).lockTest.disposal().status !== "pending",
       );
     }
     if (timing !== "ready") await assertStartupOwnerDisposed(owner);
     await assertReady(successor, "takeover successor");
     if (timing !== "ready") {
-      await owner.waitForFunction(
+      await waitForPageCondition(
+        owner,
         () => (globalThis as any).lockTest.operation().status === "rejected",
       );
       const operation = await owner.evaluate(() => (globalThis as any).lockTest.operation());
@@ -719,7 +733,7 @@ async function lateRecoveryPublication(
     await owner.evaluate(() => (globalThis as any).lockTest.releaseRecovery());
     // A terminal startup message is the barrier: merely observing recovery's
     // return would race the production factory's continuation and publication.
-    await owner.waitForFunction(() => {
+    await waitForPageCondition(owner, () => {
       const probes = (globalThis as any).lockTest.probes();
       return probes.includes("filesystem-error") || probes.includes("filesystem-state:ready");
     });
@@ -737,7 +751,8 @@ async function lateRecoveryPublication(
       (globalThis as any).lockTest.beginDirectWrite("new", "new stale mutation"),
     );
     for (const label of ["queued", "new"]) {
-      await owner.waitForFunction(
+      await waitForPageCondition(
+        owner,
         (label) => (globalThis as any).lockTest.directWrite(label).status !== "pending",
         label,
       );

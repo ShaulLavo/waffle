@@ -43,7 +43,7 @@ test("all original cross-tab host assertions and schedules are shared without bo
     "utf8",
   );
   expect(oracleSignature(source)).toBe(
-    "fcd3afaffdc904b1637955d5cde0997f8bda16d13548bc054702b4bc3460c73f",
+    "b6051b4d2ee3b0b41ccc2ad1c1dc28a13bcfc1432fe47101f6320827e556d1d5",
   );
 });
 
