@@ -135,7 +135,8 @@ export async function launch(spec: ServerSpec): Promise<RunningServer> {
   };
   const plan = launcherFor(kind).plan(config, scratch);
   const child = spawn(plan.command, plan.args, {
-    stdio: ["ignore", "pipe", "pipe"],
+    // stdin stays open for the server's lifetime so the TypeScript wrapper can exit with its harness.
+    stdio: ["pipe", "pipe", "pipe"],
     env: { ...process.env, ...plan.env },
   });
   return attach(kind, child, scratch, origins[0]!, secret, issuerCredential);
