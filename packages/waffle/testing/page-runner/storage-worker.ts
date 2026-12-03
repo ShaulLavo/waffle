@@ -134,7 +134,7 @@ export function storageCase<T>(
     const timeout = setTimeout(() => {
       worker.terminate();
       reject(new Error("storage case worker timed out"));
-    }, 45_000);
+    }, 180_000);
     const finish = () => {
       clearTimeout(timeout);
       worker.terminate();

@@ -194,7 +194,7 @@ test("fake monotonic clock separates live-heartbeat case deadline and reporting 
   const f = fixture(),
     budgets = { ...storageBudgets, run: 300_000 };
   f.send({ kind: "case-start", caseId: first });
-  f.clock(59_000);
+  f.clock(budgets.case - 1_000);
   f.collector.heartbeat({
     run: "run",
     doc: "document",
@@ -203,12 +203,12 @@ test("fake monotonic clock separates live-heartbeat case deadline and reporting 
     detail: null,
   });
   expect(f.collector.deadline(budgets, 0)).toBeNull();
-  f.clock(60_000);
+  f.clock(budgets.case);
   expect(f.collector.deadline(budgets, 0)).toBe("case-hang");
   const terminal = passed();
   terminal.clock(10_000);
   expect(terminal.collector.deadline(budgets, 0)).toBe("heartbeat-lost");
-  terminal.clock(90_000);
+  terminal.clock(budgets.group);
   terminal.collector.heartbeat({
     run: "run",
     doc: "document",

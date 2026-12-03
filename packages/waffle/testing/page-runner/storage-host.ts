@@ -44,7 +44,10 @@ export const storageAdapter: SuiteAdapter<Extract<WorkerRequest, { kind: "run" }
     })),
   policy: storagePolicy,
   assets: storageAssets,
-  budgets: (selected) => ({ ...storageBudgets, run: (selected + 2) * 90_000 + 120_000 }),
+  budgets: (selected) => ({
+    ...storageBudgets,
+    run: (selected + 2) * storageBudgets.group + 120_000,
+  }),
 };
 export const runStorage = (factory: (scratch: string) => Driver, options: RunOptions) =>
   runPageSuite(storageAdapter, factory, options);
