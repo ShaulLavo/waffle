@@ -295,6 +295,7 @@ async function fixture(
     processTable,
     supervisor,
     broker,
+    registry,
     root,
     workers,
     diagnostics,
@@ -752,7 +753,8 @@ test("a source killed while its successor's attach is held finishes retiring onl
   await admitted;
   await until(() => f.supervisor.jobRetired(job), "source retirement");
   expect(f.alive(successor)).toBe(false);
-  expect(readExecCompletion(completion)?.result ?? -1).toBeLessThan(0);
+  await until(() => readExecCompletion(completion) !== null, "exec completion");
+  expect(readExecCompletion(completion)!.result).toBeLessThan(0);
   f.hooks.onRequest = undefined;
   await image.exit;
   descriptors.dispose();
@@ -799,4 +801,120 @@ test("disposal empties the spare lanes, and a rollback that settles later does n
   // The facade is still reachable; the spare's buffer is not.
   expect(f.fs).toBeDefined();
   expect(spare.deref()).toBeUndefined();
+});
+
+test("disposal releases an idle spare lane", async () => {
+  const f = await fixture();
+  const { image, descriptors } = await keptSource(f);
+  const claim = f.processTable.claimSpawned;
+  f.processTable.claimSpawned = () => {
+    throw new VfsErrnoError(Errno.ESRCH, "attach refused for the test");
+  };
+  const refused = f.exec(image, descriptors, request("cmd", [{ parent: 5, child: 1 }]));
+  await refused.admitted;
+  f.processTable.claimSpawned = claim;
+  const spares = () => Reflect.get(f.fs, "spareLanes") as SharedArrayBuffer[];
+  expect(spares()).toHaveLength(1);
+  const spare = new WeakRef(spares()[0]!);
+  await f.fs.dispose();
+  expect(spares()).toHaveLength(0);
+  await collect();
+  // The facade is still reachable; the idle spare's buffer is not.
+  expect(f.fs).toBeDefined();
+  expect(spare.deref()).toBeUndefined();
+});
+
+/**
+ * Two exec requests from one source image: the first is held in executable resolution, after
+ * its staging, when the second arrives. A second attach that does arrive is held too.
+ */
+async function overlappingExecs(f: Fixture) {
+  const { image, descriptors } = await keptSource(f);
+  const resolving = Promise.withResolvers<void>();
+  const resolved = Promise.withResolvers<void>();
+  cleanup.push(() => resolved.resolve());
+  const resolve = f.registry.resolve.bind(f.registry);
+  f.registry.resolve = async (...args) => {
+    f.registry.resolve = resolve;
+    resolving.resolve();
+    await resolved.promise;
+    return resolve(...args);
+  };
+  const successors: number[] = [];
+  f.hooks.onRequest = (req) => {
+    if (req.type === "spawnFds") successors.push(req.childPid);
+  };
+  const kept = request("cmd", [{ parent: 5, child: 1 }]);
+  const first = f.exec(image, descriptors, kept);
+  await resolving.promise;
+  const held = Promise.withResolvers<void>();
+  cleanup.push(() => held.resolve());
+  let attachHeld = false;
+  f.hooks.onRequest = (req) => {
+    if (req.type === "spawnFds") successors.push(req.childPid);
+    if (req.type !== "attachSpawnedLane") return;
+    attachHeld = true;
+    return held.promise;
+  };
+  const second = f.exec(image, descriptors, kept);
+  const settled = () => readExecCompletion(second.completion) !== null || attachHeld;
+  await until(settled, "second exec admission");
+  return { image, descriptors, first, second, successors, resolved, held };
+}
+
+test("a second exec from an image whose first exec is resolving is refused before staging", async () => {
+  // Generation 2 runs until the second request has settled.
+  const running = Promise.withResolvers<void>();
+  const finish = Promise.withResolvers<void>();
+  cleanup.push(() => finish.resolve());
+  const f = await fixture(async () => {
+    running.resolve();
+    await finish.promise;
+    return 0;
+  });
+  const run = await overlappingExecs(f);
+  // The first exec commits, and its successor image is installed and running.
+  run.resolved.resolve();
+  await until(() => readExecCompletion(run.first.completion) !== null, "first exec completion");
+  expect(readExecCompletion(run.first.completion)!.result).toBe(0);
+  run.image.worker.emit({ type: "replaced" });
+  await running.promise;
+  run.held.resolve();
+  await until(() => readExecCompletion(run.second.completion) !== null, "second exec completion");
+  // The old image's second request stays refused and staged nothing.
+  expect(readExecCompletion(run.second.completion)!.result).toBe(-ProcessErrno.NOTSUP);
+  expect(run.successors).toHaveLength(1);
+  f.hooks.onRequest = undefined;
+  finish.resolve();
+  await run.second.admitted;
+  await run.image.exit;
+  run.descriptors.dispose();
+  await f.fs.drain();
+  expect(f.alive(run.successors[0]!)).toBe(false);
+  expect(f.lanes()).toBe(0);
+  expect(f.pageLanes()).toBe(0);
+  expect(f.diagnostics).toEqual([]);
+});
+
+test("a source killed while its first exec resolves retires after every staged hold is released", async () => {
+  const f = await fixture();
+  const run = await overlappingExecs(f);
+  const job = f.supervisor.table.require(run.image.pid).job;
+  f.supervisor.kill(run.image.pid, 9);
+  run.image.unwound();
+  run.resolved.resolve();
+  await until(() => f.supervisor.jobRetired(job), "source retirement");
+  // No staged successor outlives the source's retirement.
+  for (const pid of run.successors) expect(f.alive(pid)).toBe(false);
+  run.held.resolve();
+  await run.first.admitted;
+  await run.second.admitted;
+  expect(readExecCompletion(run.first.completion)!.result).toBeLessThan(0);
+  expect(readExecCompletion(run.second.completion)!.result).toBe(-ProcessErrno.NOTSUP);
+  f.hooks.onRequest = undefined;
+  await run.image.exit;
+  run.descriptors.dispose();
+  await f.fs.drain();
+  expect(f.lanes()).toBe(0);
+  expect(f.pageLanes()).toBe(0);
 });

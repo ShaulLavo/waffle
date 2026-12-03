@@ -198,10 +198,11 @@ export class KernelProcessTable {
    * another request already started, so no caller sees the port clean while an OFD drops.
    */
   async reapPending(port: number): Promise<void> {
-    const releases: Promise<void>[] = [];
+    // Each exit registers its release; one sweep then joins every release under the port.
     for (const proc of this.processes.values()) {
-      if (proc.alive && proc.pendingPort === port) releases.push(this.exitProcess(proc.pid));
+      if (proc.alive && proc.pendingPort === port) void this.exitProcess(proc.pid);
     }
+    const releases: Promise<void>[] = [];
     for (const [proc, released] of this.exiting) {
       if (proc.pendingPort === port) releases.push(released);
     }

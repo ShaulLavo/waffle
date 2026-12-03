@@ -68,7 +68,7 @@ export class ExecStaging {
   }
 
   /** A kept kernel fd takes the next clone; a pipe or PTY end gets the successor's own hold. */
-  private successorToken(token: unknown, clones: Iterator<number>, pid: number): unknown {
+  private successorToken(token: unknown, clones: ArrayIterator<number>, pid: number): unknown {
     if (isFilesystemKernelFdToken(token)) return { ...token, kernelFd: clones.next().value };
     return this.pipes.retainSuccessor(token, pid) ?? token;
   }
