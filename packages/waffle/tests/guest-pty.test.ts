@@ -247,7 +247,6 @@ describe("guest PTY host primitive (runtime_proc.pty_*)", () => {
 
       // RuntimeTerminalCodec delegates PtyEndpoint slave to WorkerPipeCodec while still rejecting arbitrary callback terminals
       const codec = createRuntimeTerminalCodec({ fallback: host.codec() });
-      const execCodec = createRuntimeTerminalCodec({ fallback: host.codec(undefined, true) });
       const fakeCallbackTerminal = {
         kind: "terminal" as const,
         read: () => 0,
@@ -283,12 +282,14 @@ describe("guest PTY host primitive (runtime_proc.pty_*)", () => {
       const grandDesc = codec.import(grandToken, 12);
       const grandSlave = grandDesc.resource as PtyEndpoint;
 
-      // Exec successor retains independent lifetime for pid 12
-      const execToken = execCodec.export(
+      // Exec admission on the page gives the successor its own reference for pid 12
+      const described = codec.export(
         { description: grandDesc, resource: grandSlave, rightsBase: 0n, rightsInheriting: 0n },
         12,
       );
-      const execDesc = execCodec.import(execToken, 12);
+      const execToken = broker.retainSuccessor(described, 12);
+      expect(execToken).toMatchObject({ kind: "pty", role: "slave" });
+      const execDesc = codec.import(execToken, 12);
       const execSlave = execDesc.resource as PtyEndpoint;
 
       // Close parent's slave and child's slave and pre-exec slave: master MUST NOT see EOF while execSlave lives!

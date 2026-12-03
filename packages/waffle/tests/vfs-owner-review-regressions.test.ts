@@ -755,33 +755,54 @@ const KERNEL_OPFS_LOST_PROBE = `
 const [sharedFsModule, fixtureModule] = process.argv.slice(1);
 const { SharedFilesystem } = await import(sharedFsModule);
 const { kernelWorkerClass } = await import(fixtureModule);
+const fixtures = "file://" + fixtureModule;
+const { attachOpfsIoWorkerPort } = await import(new URL("../../vfs/diskfs/opfs-io-worker.ts", fixtures).href);
+const { FakeOpfsDirectory } = await import(new URL("./fake-opfs.ts", fixtures).href);
+const opfsRoot = new FakeOpfsDirectory();
+Object.defineProperty(globalThis, "navigator", {
+  configurable: true,
+  value: { ...globalThis.navigator, storage: { getDirectory: async () => opfsRoot } },
+});
 const spawned = [];
+/** Kernel-created OPFS I/O Workers; one built with \`serve\` answers its port in this realm. */
 globalThis.Worker = class {
+  static serve = false;
   listeners = new Map();
   terminated = false;
   constructor() { spawned.push(this); }
   addEventListener(type, listener) { this.listeners.set(type, (this.listeners.get(type) ?? []).concat(listener)); }
   removeEventListener() {}
-  postMessage() {}
+  postMessage(message) { if (globalThis.Worker.serve && message?.port) attachOpfsIoWorkerPort(message.port); }
   terminate() { this.terminated = true; }
+  fail() { for (const listener of this.listeners.get("error") ?? []) listener(new Event("error")); }
 };
-const errorName = (error) => error.constructor.name;
+const outcome = (error) => error.errno ?? error.constructor.name;
 const Kernel = kernelWorkerClass();
-let lost = 0;
-const fs = new SharedFilesystem({ storage: "opfs", name: "lost", worker: () => new Kernel() });
-fs.onOwnershipLost = () => lost++;
-const mounting = fs.ready().then(() => "mounted", errorName);
-while (spawned.length === 0) await new Promise((resolve) => setTimeout(resolve, 1));
-for (const listener of spawned[0].listeners.get("error") ?? []) listener(new Event("error"));
-const mount = await mounting;
-const later = await fs.stat("/").then(() => "resolved", errorName);
-const terminated = spawned[0].terminated;
-await fs.dispose();
-console.log(JSON.stringify({ mount, later, lost, ownershipLost: fs.ownershipLost, terminated }));
+async function probe(name, afterReady) {
+  globalThis.Worker.serve = afterReady;
+  let lost = 0;
+  const fs = new SharedFilesystem({ storage: "opfs", name, worker: () => new Kernel() });
+  fs.onOwnershipLost = () => lost++;
+  const mounting = fs.ready().then(() => "mounted", outcome);
+  while (spawned.length === 0) await new Promise((resolve) => setTimeout(resolve, 1));
+  const io = spawned.pop();
+  if (afterReady) await mounting;
+  io.fail();
+  const mount = await mounting;
+  const deadline = Date.now() + 1000;
+  while (afterReady && !fs.ownershipLost && Date.now() < deadline) await new Promise((r) => setTimeout(r, 5));
+  const later = await fs.stat("/").then(() => "resolved", outcome);
+  const seen = { mount, later, lost, ownershipLost: fs.ownershipLost, terminated: io.terminated };
+  await fs.dispose().catch(() => {});
+  return seen;
+}
+const startup = await probe("lost-at-startup", false);
+const running = await probe("lost-while-running", true);
+console.log(JSON.stringify({ startup, running }));
 process.exit(0);
 `;
 
-test("R2 P1 #4: a lost kernel-created OPFS worker fences the page runtime", async () => {
+test("R2 P1 #4: a lost kernel-created OPFS worker fails startup with EIO, and fences a running runtime", async () => {
   const sharedFs = new URL("../browser/shared-fs.ts", import.meta.url).pathname;
   const fixture = new URL("./fixtures/runtime-kernel-worker.ts", import.meta.url).pathname;
   const probe = Bun.spawn([process.execPath, "-e", KERNEL_OPFS_LOST_PROBE, sharedFs, fixture], {
@@ -791,11 +812,21 @@ test("R2 P1 #4: a lost kernel-created OPFS worker fences the page runtime", asyn
   const output = await new Response(probe.stdout).text();
   expect(await probe.exited).toBe(0);
   expect(JSON.parse(output)).toEqual({
-    mount: "VfsOwnerLostError",
-    later: "VfsOwnerLostError",
-    lost: 1,
-    ownershipLost: true,
-    terminated: true,
+    // Either way the kernel stops the lost I/O Worker; at startup it does so before init answers.
+    startup: {
+      mount: Errno.EIO,
+      later: Errno.EIO,
+      lost: 0,
+      ownershipLost: false,
+      terminated: true,
+    },
+    running: {
+      mount: "mounted",
+      later: "VfsOwnerLostError",
+      lost: 1,
+      ownershipLost: true,
+      terminated: true,
+    },
   });
 });
 

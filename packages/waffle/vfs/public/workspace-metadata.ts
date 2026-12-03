@@ -1,4 +1,4 @@
-import { Errno, VfsErrnoError } from "../errno.js";
+import { Errno, VfsErrnoError, type ErrnoCode } from "../errno.js";
 import type { JsonValue, WorkspaceMetadata } from "./types.js";
 
 /** The most UTF-8 bytes a workspace's metadata may take as JSON. */
@@ -6,9 +6,16 @@ export const MAX_WORKSPACE_METADATA_BYTES = 4096;
 /** The deepest nesting of objects and arrays a workspace's metadata may hold. */
 const MAX_DEPTH = 64;
 
-const invalid = (message: string): VfsErrnoError => new VfsErrnoError(Errno.EINVAL, message);
+/** Errors this validator raised. `has` never runs a Proxy trap, unlike `instanceof`. */
+const raised = new WeakSet<object>();
+const ownError = (errno: ErrnoCode, message: string): VfsErrnoError => {
+  const error = new VfsErrnoError(errno, message);
+  raised.add(error);
+  return error;
+};
+const invalid = (message: string): VfsErrnoError => ownError(Errno.EINVAL, message);
 const tooLarge = (): VfsErrnoError =>
-  new VfsErrnoError(
+  ownError(
     Errno.EFBIG,
     `Workspace metadata exceeds ${MAX_WORKSPACE_METADATA_BYTES} bytes of JSON or ${MAX_DEPTH} levels`,
   );
@@ -120,7 +127,8 @@ function copyValue(value: unknown, depth: number, budget: Budget): JsonValue {
 
 /**
  * A detached copy of `metadata` once it is checked to be a plain JSON object within the bounds.
- * Inspecting an exotic input can throw, for example a revoked Proxy: that fails `EINVAL` too.
+ * Inspecting an exotic input can throw, for example a revoked Proxy or a trap that throws its own
+ * error: that fails `EINVAL` too.
  */
 export function checkedWorkspaceMetadata(metadata: unknown): WorkspaceMetadata {
   try {
@@ -129,7 +137,8 @@ export function checkedWorkspaceMetadata(metadata: unknown): WorkspaceMetadata {
     }
     return copyObject(metadata, 1, new Budget());
   } catch (error) {
-    if (error instanceof VfsErrnoError) throw error;
+    // Only this validator's own errors pass; anything an input's trap throws is invalid input.
+    if (typeof error === "object" && error !== null && raised.has(error)) throw error;
     throw invalid("Workspace metadata could not be read as plain JSON");
   }
 }
