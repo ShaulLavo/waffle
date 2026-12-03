@@ -8,55 +8,120 @@ import {
   publishNetworkTranslator,
 } from "./network-translator.js";
 
-test("pinned translator cold/concurrent/warm publication is immutable and corrupt pins fail", async () => {
-  const scratch = await mkdtemp(join(process.env.TMPDIR ?? tmpdir(), "waffle-translator-"));
-  try {
-    const cache = join(scratch, "tools");
-    const [first, second] = await Promise.all([
-      provisionNetworkTranslator(cache),
-      provisionNetworkTranslator(cache),
-    ]);
-    expect(first).toBe(second);
-    expect(await provisionNetworkTranslator(cache)).toBe(first);
-    expect(
-      (await readdir(cache)).filter((name) => name.startsWith(".network-translator-")),
-    ).toEqual([]);
-    for (const code of ["EEXIST", "ENOTEMPTY", "EPERM", "EACCES"]) {
+// A download that stalls is retried by Bun a bounded number of times, so a cold install can
+// legitimately take over a minute. The deadline cancels work while its test still awaits it:
+// at the cap, bun abandons the test and reports the rejection as unhandled.
+const HANG_CAP = 120_000;
+const deadline = () => AbortSignal.timeout(HANG_CAP - 10_000);
+const NPM_REGISTRY = "https://registry.npmjs.org";
+
+test(
+  "pinned translator cold/concurrent/warm publication is immutable and corrupt pins fail",
+  async () => {
+    const scratch = await mkdtemp(join(process.env.TMPDIR ?? tmpdir(), "waffle-translator-"));
+    try {
+      const cache = join(scratch, "tools");
+      const signal = deadline();
+      const producers = [
+        provisionNetworkTranslator(cache, signal),
+        provisionNetworkTranslator(cache, signal),
+      ] as const;
+      // Both must finish their own cleanup before this test removes the scratch directory.
+      await Promise.allSettled(producers);
+      const [first, second] = await Promise.all(producers);
+      expect(first).toBe(second);
+      expect(await provisionNetworkTranslator(cache, signal)).toBe(first);
+      expect(
+        (await readdir(cache)).filter((name) => name.startsWith(".network-translator-")),
+      ).toEqual([]);
+      for (const code of ["EEXIST", "ENOTEMPTY", "EPERM", "EACCES"]) {
+        const published = join(
+          cache,
+          `network-translator-${(await networkTranslatorPin()).slice(0, 16)}`,
+        );
+        await publishNetworkTranslator("owned-loser", published, async () => {
+          throw Object.assign(Error("winner exists"), { code });
+        });
+        await expect(
+          publishNetworkTranslator("owned-loser", join(cache, "absent"), async () => {
+            throw Object.assign(Error("real filesystem failure"), { code });
+          }),
+        ).rejects.toThrow("real filesystem failure");
+      }
+      const bytes = await readFile(first);
+      await writeFile(first, "corrupt published tool");
+      await expect(provisionNetworkTranslator(cache)).rejects.toThrow("corrupt");
+      expect(await readFile(first, "utf8")).toBe("corrupt published tool");
+      await writeFile(first, bytes);
+      expect(await provisionNetworkTranslator(cache)).toBe(first);
+      // An incomplete published directory is never replaced, on POSIX or Windows.
+      const incomplete = join(scratch, "incomplete");
       const published = join(
-        cache,
+        incomplete,
         `network-translator-${(await networkTranslatorPin()).slice(0, 16)}`,
       );
-      await publishNetworkTranslator("owned-loser", published, async () => {
-        throw Object.assign(Error("winner exists"), { code });
+      await cp(new URL("../tooling/network-translator", import.meta.url), published, {
+        recursive: true,
       });
-      await expect(
-        publishNetworkTranslator("owned-loser", join(cache, "absent"), async () => {
-          throw Object.assign(Error("real filesystem failure"), { code });
-        }),
-      ).rejects.toThrow("real filesystem failure");
+      await expect(provisionNetworkTranslator(incomplete)).rejects.toThrow();
+      expect(await readdir(published)).toContain("bun.lock");
+      console.log("translator cold/concurrent-cold/warm/corrupt/incomplete: pass");
+    } finally {
+      await rm(scratch, { recursive: true, force: true });
     }
-    const bytes = await readFile(first);
-    await writeFile(first, "corrupt published tool");
-    await expect(provisionNetworkTranslator(cache)).rejects.toThrow("corrupt");
-    expect(await readFile(first, "utf8")).toBe("corrupt published tool");
-    await writeFile(first, bytes);
-    expect(await provisionNetworkTranslator(cache)).toBe(first);
-    // An incomplete published directory is never replaced, on POSIX or Windows.
-    const incomplete = join(scratch, "incomplete");
-    const published = join(
-      incomplete,
-      `network-translator-${(await networkTranslatorPin()).slice(0, 16)}`,
-    );
-    await cp(new URL("../tooling/network-translator", import.meta.url), published, {
-      recursive: true,
+  },
+  HANG_CAP,
+);
+
+test(
+  "a translator download that stops sending is dropped and retried",
+  async () => {
+    const scratch = await mkdtemp(join(process.env.TMPDIR ?? tmpdir(), "waffle-translator-stall-"));
+    let downloads = 0;
+    // The first download sends part of a body and then nothing. Later ones reach the real package.
+    const registry = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      idleTimeout: 0,
+      fetch(request) {
+        downloads++;
+        if (downloads > 1)
+          return Response.redirect(new URL(new URL(request.url).pathname, NPM_REGISTRY).href);
+        return new Response(
+          new ReadableStream({ start: (stream) => stream.enqueue(new Uint8Array(16384)) }),
+        );
+      },
     });
-    await expect(provisionNetworkTranslator(incomplete)).rejects.toThrow();
-    expect(await readdir(published)).toContain("bun.lock");
-    console.log("translator cold/concurrent-cold/warm/corrupt/incomplete: pass");
-  } finally {
-    await rm(scratch, { recursive: true, force: true });
-  }
-}, 30000);
+    const module = new URL("../tooling/network-translator.ts", import.meta.url).href;
+    const child = Bun.spawn(
+      [
+        process.execPath,
+        "--eval",
+        `import {provisionNetworkTranslator} from ${JSON.stringify(module)}; await provisionNetworkTranslator(${JSON.stringify(join(scratch, "tools"))});`,
+      ],
+      {
+        env: {
+          ...process.env,
+          BUN_CONFIG_REGISTRY: registry.url.href,
+          BUN_INSTALL_CACHE_DIR: join(scratch, "bun-cache"),
+        },
+        signal: deadline(),
+        stdout: "inherit",
+        stderr: "inherit",
+      },
+    );
+    try {
+      expect(await child.exited).toBe(0);
+      expect(downloads).toBeGreaterThan(1);
+    } finally {
+      child.kill();
+      await child.exited;
+      await registry.stop(true);
+      await rm(scratch, { recursive: true, force: true });
+    }
+  },
+  HANG_CAP,
+);
 
 test("interrupted private installation cleans only its own temporary directory", async () => {
   const scratch = await mkdtemp(join(process.env.TMPDIR ?? tmpdir(), "waffle-translator-abort-"));

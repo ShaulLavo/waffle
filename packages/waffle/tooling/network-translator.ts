@@ -124,6 +124,10 @@ async function install(directory: string, signal?: AbortSignal): Promise<void> {
     [process.execPath, "install", "--frozen-lockfile", "--ignore-scripts", "--backend=copyfile"],
     {
       cwd: directory,
+      // The registry's CDN sometimes stops sending the tarball mid-body. Bun retries a failed
+      // download but waits five idle minutes first. A slow download that still delivers bytes
+      // resets this timer, so it only drops a dead one.
+      env: { ...process.env, BUN_CONFIG_HTTP_IDLE_TIMEOUT: "10" },
       signal,
       stdout: "inherit",
       stderr: "inherit",
