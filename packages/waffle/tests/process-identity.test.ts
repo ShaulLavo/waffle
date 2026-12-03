@@ -3,10 +3,7 @@ import { DescriptorTable } from "../core/descriptors.js";
 import { TestVfs as MemFS } from "./vfs-test-fs.js";
 import { ProcessABI } from "../proc/abi.js";
 import { controlStore } from "../proc/control.js";
-import {
-  collectDirectoryProcess,
-  directoryHasProcessSibling,
-} from "../proc/directory.js";
+import { collectDirectoryProcess, directoryHasProcessSibling } from "../proc/directory.js";
 import { ProcessIdentityAllocator } from "../proc/identity.js";
 import { captureNativeReturn } from "../proc/observation.js";
 import { claimOutcome } from "../proc/outcome.js";
@@ -31,9 +28,7 @@ import {
 } from "../proc/worker-client.js";
 import { createOwnerHarness } from "./owner-harness.js";
 
-const module = new WebAssembly.Module(
-  new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]),
-);
+const module = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
 const cleanups: (() => void)[] = [];
 afterEach(() => {
   while (cleanups.length) cleanups.pop()!();
@@ -56,10 +51,7 @@ const codec = {
   },
   discard() {},
 };
-function fixture(
-  capacity = 16,
-  barrier?: (step: OwnerSpawnStep) => Promise<void> | void,
-) {
+function fixture(capacity = 16, barrier?: (step: OwnerSpawnStep) => Promise<void> | void) {
   const identities = new ProcessIdentityAllocator();
   const root = createWorkerProcessTransport({
     identity: identities.buffer,
@@ -166,9 +158,7 @@ test("automatic shared roots reserve fresh IDs and explicit reservations are pre
     identity: identities.buffer,
     capacity: 1,
   });
-  expect([first.pid, second.pid, explicit.pid, next.pid]).toEqual([
-    1, 2, 71, 72,
-  ]);
+  expect([first.pid, second.pid, explicit.pid, next.pid]).toEqual([1, 2, 71, 72]);
   for (const root of [first, second, explicit, next])
     expect(workerProcessState(root).processIdentity).toEqual({
       pid: root.pid,
@@ -192,19 +182,14 @@ test("actual host reservations keep execution ancestry separate from logical pro
   const first = s.reserveSpawn(root, request({ cgroup: "tree" }));
   const second = s.reserveSpawn(root, request({ worker: { opaque: true } }));
   const thread = s.reserveSpawn(first, request({ processKind: "thread" }));
-  const nested = s.reserveSpawn(
-    thread,
-    request({ processKind: "thread", worker: {} }),
-  );
+  const nested = s.reserveSpawn(thread, request({ processKind: "thread", worker: {} }));
   const child = s.reserveSpawn(thread, request());
   code(
-    () =>
-      s.reserveSpawn(root, request({ processKind: "thread", cgroup: "tree" })),
+    () => s.reserveSpawn(root, request({ processKind: "thread", cgroup: "tree" })),
     ProcessErrno.PERM,
   );
   code(
-    () =>
-      s.reserveSpawn(first, request({ processKind: "thread", cgroup: "x" })),
+    () => s.reserveSpawn(first, request({ processKind: "thread", cgroup: "x" })),
     ProcessErrno.PERM,
   );
   expect([first, second, thread, nested, child]).toEqual([2, 3, 4, 5, 6]);
@@ -224,9 +209,13 @@ test("actual host reservations keep execution ancestry separate from logical pro
   });
   expect(s.get(child)!.parentPid).toBe(thread);
   code(() => s.wait(first, child), ProcessErrno.CHILD);
-  expect(
-    [first, second, thread, nested, child].map((pid) => s.get(pid)!.cgroup),
-  ).toEqual(["tree", undefined, "tree", "tree", "tree"]);
+  expect([first, second, thread, nested, child].map((pid) => s.get(pid)!.cgroup)).toEqual([
+    "tree",
+    undefined,
+    "tree",
+    "tree",
+    "tree",
+  ]);
   await s.start(thread);
   expect(f.contexts[0]!.processIdentity).toEqual({
     pid: first,
@@ -239,30 +228,16 @@ test("actual host reservations keep execution ancestry separate from logical pro
 test("worker and nested-worker admission copies the caller pair before delivery", async () => {
   const f = fixture();
   const child = await f.spawn(f.parent, request({ cgroup: "tree" }));
-  const thread = await f.spawn(
-    child.client,
-    request({ processKind: "thread" }),
-  );
-  const nested = await f.spawn(
-    thread.client,
-    request({ processKind: "thread" }),
-  );
+  const thread = await f.spawn(child.client, request({ processKind: "thread" }));
+  const nested = await f.spawn(thread.client, request({ processKind: "thread" }));
   const grandchild = await f.spawn(thread.client, request());
   for (const member of [child, thread, nested, grandchild]) {
     expect(member.transport.cgroup).toBe("tree");
     expect(f.supervisor.get(member.pid)!.cgroup).toBe("tree");
   }
-  expect(f.contexts.map((context) => context.cgroup)).toEqual([
-    "tree",
-    "tree",
-    "tree",
-    "tree",
-  ]);
+  expect(f.contexts.map((context) => context.cgroup)).toEqual(["tree", "tree", "tree", "tree"]);
   await refused(
-    f.parent.spawnAsync(
-      f.root.pid,
-      request({ processKind: "thread", cgroup: "tree" }),
-    ),
+    f.parent.spawnAsync(f.root.pid, request({ processKind: "thread", cgroup: "tree" })),
     ProcessErrno.PERM,
   );
   expect(thread.client.processIdentity).toEqual({
@@ -275,9 +250,7 @@ test("worker and nested-worker admission copies the caller pair before delivery"
     parentPid: child.pid,
   });
   expect(f.supervisor.get(grandchild.pid)!.parentPid).toBe(thread.pid);
-  expect(f.supervisor.get(thread.pid)!.processIdentity).toEqual(
-    thread.client.processIdentity,
-  );
+  expect(f.supervisor.get(thread.pid)!.processIdentity).toEqual(thread.client.processIdentity);
   expect(Object.isFrozen(thread.client.processIdentity)).toBe(true);
   expect(Reflect.set(thread.client.processIdentity, "pid", 700)).toBe(false);
   const oldPair = thread.client.processIdentity;
@@ -292,10 +265,7 @@ test("worker and nested-worker admission copies the caller pair before delivery"
 test("delayed adoption uses the published pair after creator collection", async () => {
   const f = fixture();
   const thread = await f.spawn(f.parent, request({ processKind: "thread" }));
-  const { pid, payload } = await f.commit(
-    thread.client,
-    request({ cgroup: "tree" }),
-  );
+  const { pid, payload } = await f.commit(thread.client, request({ cgroup: "tree" }));
   const pair = workerProcessState(payload.transport).processIdentity;
   f.supervisor.exit(thread.pid, 0);
   f.supervisor.wait(f.root.pid, thread.pid);
@@ -315,14 +285,8 @@ for (const kind of [null, 0, "unknown", {}, []]) {
       ...request(),
       processKind: kind,
     } as unknown as SpawnRequest;
-    await refused(
-      f.parent.spawnAsync(f.root.pid, malformed),
-      ProcessErrno.INVAL,
-    );
-    code(
-      () => f.supervisor.reserveSpawn(f.root.pid, malformed),
-      ProcessErrno.INVAL,
-    );
+    await refused(f.parent.spawnAsync(f.root.pid, malformed), ProcessErrno.INVAL);
+    code(() => f.supervisor.reserveSpawn(f.root.pid, malformed), ProcessErrno.INVAL);
     expect(f.owner.payloads.size).toBe(0);
     expect(f.identities.pid()).toBe(2);
   });
@@ -373,13 +337,7 @@ for (const collectParent of [false, true]) {
       processIdentity: undefined,
     } as unknown as AdmittedSpawnReservation;
     code(
-      () =>
-        f.supervisor.reserveAdmittedSpawn(
-          creator.pid,
-          notice.request,
-          missing,
-          retained,
-        ),
+      () => f.supervisor.reserveAdmittedSpawn(creator.pid, notice.request, missing, retained),
       ProcessErrno.INVAL,
     );
     code(
@@ -393,13 +351,7 @@ for (const collectParent of [false, true]) {
       ProcessErrno.INVAL,
     );
     code(
-      () =>
-        f.supervisor.reserveAdmittedSpawn(
-          creator.pid,
-          request(),
-          reservation,
-          retained,
-        ),
+      () => f.supervisor.reserveAdmittedSpawn(creator.pid, request(), reservation, retained),
       ProcessErrno.INVAL,
     );
     code(
@@ -409,16 +361,9 @@ for (const collectParent of [false, true]) {
         }),
       ProcessErrno.INVAL,
     );
-    f.supervisor.reserveAdmittedSpawn(
-      creator.pid,
-      notice.request,
-      reservation,
-      retained,
-    );
+    f.supervisor.reserveAdmittedSpawn(creator.pid, notice.request, reservation, retained);
     mutablePair.pid = 700;
-    expect(f.supervisor.get(pid)!.processIdentity).toEqual(
-      state.processIdentity,
-    );
+    expect(f.supervisor.get(pid)!.processIdentity).toEqual(state.processIdentity);
     expect(f.supervisor.get(pid)!.cgroup).toBe("tree");
     await f.supervisor.start(pid);
     expect(f.contexts.at(-1)!.pid).toBe(pid);
@@ -429,10 +374,7 @@ for (const collectParent of [false, true]) {
 
 test("a changed delayed request kind is rejected with owned rollback", async () => {
   const f = fixture();
-  const { pid, payload } = await f.commit(
-    f.parent,
-    request({ processKind: "thread" }),
-  );
+  const { pid, payload } = await f.commit(f.parent, request({ processKind: "thread" }));
   (payload.request as { processKind: string }).processKind = "process";
   f.owner.deliver();
   await f.owner.admitted(pid);
@@ -466,10 +408,7 @@ test("ABI scalar queries capture immutable admission without memory, service or 
 
 test("a collected member blocks through native return but completed unconsumed results do not", async () => {
   const f = fixture();
-  const { payload: notice } = await f.commit(
-    f.parent,
-    request({ processKind: "thread" }),
-  );
+  const { payload: notice } = await f.commit(f.parent, request({ processKind: "thread" }));
   const state = workerProcessState(notice.transport);
   const returned = captureNativeReturn(notice.transport);
   expect(directoryHasProcessSibling(f.root, f.root.pid)).toBe(true);
@@ -511,15 +450,13 @@ test("a request the guest could not post reserves nothing", async () => {
       },
     },
   });
-  await expect(
-    failing.spawnAsync(f.root.pid, request({ processKind: "thread" })),
-  ).rejects.toThrow("post failed");
+  await expect(failing.spawnAsync(f.root.pid, request({ processKind: "thread" }))).rejects.toThrow(
+    "post failed",
+  );
   // The owner never saw the request, so the guest's cancelled lane is the whole outcome.
   expect(directoryHasProcessSibling(f.root, f.root.pid)).toBe(false);
   expect(f.owner.payloads.size).toBe(0);
-  expect(
-    await f.parent.spawnAsync(f.root.pid, request({ processKind: "thread" })),
-  ).toBe(2);
+  expect(await f.parent.spawnAsync(f.root.pid, request({ processKind: "thread" }))).toBe(2);
 });
 
 test("thread publication rejects retiring and stale image generations", async () => {
@@ -527,8 +464,7 @@ test("thread publication rejects retiring and stale image generations", async ()
   const state = workerProcessState(f.root);
   controlStore(state.imageAdmission, 0, -1);
   code(
-    () =>
-      f.supervisor.reserveSpawn(f.root.pid, request({ processKind: "thread" })),
+    () => f.supervisor.reserveSpawn(f.root.pid, request({ processKind: "thread" })),
     ProcessErrno.SRCH,
   );
   await refused(
@@ -537,8 +473,7 @@ test("thread publication rejects retiring and stale image generations", async ()
   );
   controlStore(state.imageAdmission, 0, 2);
   code(
-    () =>
-      f.supervisor.reserveSpawn(f.root.pid, request({ processKind: "thread" })),
+    () => f.supervisor.reserveSpawn(f.root.pid, request({ processKind: "thread" })),
     ProcessErrno.SRCH,
   );
   await refused(
@@ -546,22 +481,15 @@ test("thread publication rejects retiring and stale image generations", async ()
     ProcessErrno.SRCH,
   );
   const successor = f.client({ ...f.root, generation: 2 });
-  expect(
-    await successor.spawnAsync(f.root.pid, request({ processKind: "thread" })),
-  ).toBe(2);
+  expect(await successor.spawnAsync(f.root.pid, request({ processKind: "thread" }))).toBe(2);
 });
 
 test("identity exhaustion burns execution gaps and never wraps", async () => {
   const f = fixture(2);
   f.identities.observePid(0x7ffffffe);
-  const { pid, payload } = await f.commit(
-    f.parent,
-    request({ processKind: "thread" }),
-  );
+  const { pid, payload } = await f.commit(f.parent, request({ processKind: "thread" }));
   expect(pid).toBe(0x7fffffff);
-  expect(workerProcessState(payload.transport).processIdentity.pid).toBe(
-    f.root.pid,
-  );
+  expect(workerProcessState(payload.transport).processIdentity.pid).toBe(f.root.pid);
   await refused(f.parent.spawnAsync(f.root.pid, request()), ProcessErrno.AGAIN);
 });
 
@@ -600,10 +528,7 @@ test("no-consumer rollback frees membership and reuses rows without reusing iden
   controlStore(state.confirmed, 0, 1);
   confirmWorkerProcessJob(notice.transport);
   collectDirectoryProcess(notice.transport);
-  const { pid: next, payload: reused } = await f.commit(
-    f.parent,
-    request({ job: f.parent.job }),
-  );
+  const { pid: next, payload: reused } = await f.commit(f.parent, request({ job: f.parent.job }));
   expect(reused.transport.slot).toBe(notice.transport.slot);
   expect(next).toBeGreaterThan(pid);
   expect(pair).toEqual({ pid: f.root.pid, parentPid: 0 });
@@ -617,8 +542,7 @@ test("no-consumer rollback frees membership and reuses rows without reusing iden
 test("the owner's commit turn rechecks image retirement after its prepare turn", async () => {
   let retire = false;
   const f = fixture(16, (step) => {
-    if (step === "prepared" && retire)
-      controlStore(state.imageAdmission, 0, -1);
+    if (step === "prepared" && retire) controlStore(state.imageAdmission, 0, -1);
   });
   const state = workerProcessState(f.root);
   retire = true;
@@ -630,9 +554,9 @@ test("the owner's commit turn rechecks image retirement after its prepare turn",
   expect(directoryHasProcessSibling(f.root, f.root.pid)).toBe(false);
   retire = false;
   controlStore(state.imageAdmission, 0, 1);
-  expect(
-    await f.parent.spawnAsync(f.root.pid, request({ processKind: "thread" })),
-  ).toBeGreaterThan(2);
+  expect(await f.parent.spawnAsync(f.root.pid, request({ processKind: "thread" }))).toBeGreaterThan(
+    2,
+  );
 });
 
 test("host thread publication rechecks its captured image after descriptor reentry", () => {
@@ -684,9 +608,7 @@ test("the actual ABI validates JSON kinds and exec rejects an identity selection
     return abi.imports[operation]!(0, bytes.length);
   };
   for (const processKind of [null, 1, "other", {}, []])
-    expect(invoke("spawn", { ...request(), processKind })).toBe(
-      -ProcessErrno.INVAL,
-    );
+    expect(invoke("spawn", { ...request(), processKind })).toBe(-ProcessErrno.INVAL);
   const thread = invoke("spawn", request({ processKind: "thread" }));
   expect(f.supervisor.get(thread)!.processIdentity).toEqual({
     pid: f.root.pid,
@@ -698,7 +620,5 @@ test("the actual ABI validates JSON kinds and exec rejects an identity selection
     parentPid: f.root.pid,
   });
   const exec = { executable: "fixture", argv: [], env: {}, cwd: "/", fds: [] };
-  expect(invoke("exec", { ...exec, processKind: "process" })).toBe(
-    -ProcessErrno.INVAL,
-  );
+  expect(invoke("exec", { ...exec, processKind: "process" })).toBe(-ProcessErrno.INVAL);
 });

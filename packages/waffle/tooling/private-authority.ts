@@ -58,6 +58,8 @@ const trustedModules: Readonly<Record<string, string>> = {
   "browser/command-input.ts": "Page-only stream and stdin relay consumer.",
   "proc/command.ts": "Trusted page-command data contract, not imported by the guest bootstrap.",
   "proc/command-runner.ts": "Page-only trusted command execution and physical task ownership.",
+  "proc/owner/service.ts": "Process-owner Worker only: its turns never run guest code.",
+  "proc/owner/spawn.ts": "Process-owner Worker spawn turns; guests import only its request type.",
   "proc/command-stdio.ts": "Page-only asynchronous descriptor I/O for trusted host callbacks.",
   "proc/supervisor.ts": "Page-owned supervisor, not imported by the guest bootstrap.",
   "proc/process-retirement.ts": "Page-owned exit confirmation and physical consumer retirement.",
@@ -204,6 +206,7 @@ export const enforcedModules = [
   "proc/wait-status.ts",
   "proc/worker-access.ts",
   "proc/worker-client.ts",
+  "proc/owner/lane.ts",
   "proc/command-transfer.ts",
   "proc/worker-pipes.ts",
 ];

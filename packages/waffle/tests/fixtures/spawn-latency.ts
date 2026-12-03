@@ -91,3 +91,46 @@ export async function measureSpawnLatency(
     await runtime.dispose();
   }
 }
+
+/** Served paths of one workload's guests. */
+export interface SpawnLatencyWire {
+  readonly parent: string;
+  readonly child: string;
+  readonly chain: string;
+}
+
+type MemorySample = () => Promise<{ bytes: number }>;
+
+/**
+ * The in-page half of a browser run: fetch one workload's guests and measure `runs` times.
+ * The last run samples memory where the engine supports it.
+ */
+export async function measureSpawnLatencyPage(options: {
+  readonly runs: number;
+  readonly spawns: number;
+  readonly wire: SpawnLatencyWire;
+}): Promise<SpawnLatencyReport[]> {
+  const load = async (name: string) => new Uint8Array(await (await fetch(name)).arrayBuffer());
+  const guests = {
+    parent: await load(options.wire.parent),
+    child: await load(options.wire.child),
+    chain: await load(options.wire.chain),
+  };
+  const sample = (performance as { measureUserAgentSpecificMemory?: MemorySample })
+    .measureUserAgentSpecificMemory;
+  const results: SpawnLatencyReport[] = [];
+  for (let run = 0; run < options.runs; run++) {
+    const last = run === options.runs - 1 && sample && crossOriginIsolated;
+    const memory = last ? async () => (await sample.call(performance)).bytes : undefined;
+    results.push(
+      await measureSpawnLatency({
+        ...guests,
+        spawns: options.spawns,
+        fsWorker: "/fs-worker.js",
+        preview1Worker: "/preview1-worker.js",
+        ...(memory ? { memory } : {}),
+      }),
+    );
+  }
+  return results;
+}

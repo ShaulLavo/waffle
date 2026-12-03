@@ -8,6 +8,8 @@ declare const THREAD_RUNTIME_PACKET_IDENTITY: RuntimePacketIdentity | undefined;
 export const runtimeSafariSources = {
   "/runtime-page.js": new URL("./threads-runtime-browser.ts", import.meta.url).pathname,
   "/fs-worker.js": new URL("../browser/fs-worker.ts", import.meta.url).pathname,
+  "/process-owner-worker.js": new URL("../browser/process-owner-worker.ts", import.meta.url)
+    .pathname,
   "/preview1-worker.js": new URL("../browser/preview1-worker.ts", import.meta.url).pathname,
   "/thread-barrier.js": new URL("./threads-runtime-service-barrier.ts", import.meta.url).pathname,
   "/thread-service.js": new URL("../thread/service-worker.ts", import.meta.url).pathname,

@@ -29,6 +29,9 @@ import {
   mapForEach,
   setHas,
   setAdd,
+  WeakMapConstructor,
+  weakMapGet,
+  weakMapSet,
 } from "./intrinsics.ts";
 import { spawnError } from "./start-failure.js";
 import type { OwnerSpawnTicket } from "./abi.js";
@@ -318,12 +321,12 @@ interface OwnerLaneTurns {
   readonly lane: OwnerRequestLane;
   tail: Promise<unknown>;
 }
-const ownerLanes = new WeakMap<SharedArrayBuffer, OwnerLaneTurns>();
+const ownerLanes = new WeakMapConstructor<SharedArrayBuffer, OwnerLaneTurns>();
 function ownerLaneTurns(buffer: SharedArrayBuffer): OwnerLaneTurns {
-  const existing = ownerLanes.get(buffer);
+  const existing = weakMapGet(ownerLanes, buffer);
   if (existing) return existing;
   const created = { lane: new OwnerRequestLane(buffer), tail: Promise.resolve() };
-  ownerLanes.set(buffer, created);
+  weakMapSet(ownerLanes, buffer, created);
   return created;
 }
 function ownerFaulted(fault: SharedArrayBuffer): boolean {
@@ -389,10 +392,7 @@ export class WorkerProcessClient {
   private readonly cgroup: string | undefined;
   private accesses?: Map<number, Int32Array>;
   private nextAccess = 1;
-  /**
-   * Resolved before guest code runs, so a guest's spawn never consults the realm's `WeakMap`.
-   * A page root may attach its owner channel after construction.
-   */
+  /** Resolved at construction; a page root may attach its owner channel later. */
   private ownerLane?: OwnerLaneTurns;
   constructor(readonly options: WorkerProcessClientOptions) {
     if (options.processOwner) this.ownerLane = ownerLaneTurns(options.processOwner.lane);

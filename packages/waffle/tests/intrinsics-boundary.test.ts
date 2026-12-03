@@ -267,9 +267,13 @@ describe("private process authority builtin boundary", () => {
     expect(result).toBe('{"observed":0}');
   });
 
-  test("spawn never hands the private transport or request to an inherited cgroup getter", async () => {
+  test("a spawn request never hands private state to an inherited cgroup getter", async () => {
     const built = await Bun.build({
-      entrypoints: [resolve(root, "proc/worker-client.ts"), resolve(root, "core/descriptors.ts")],
+      entrypoints: [
+        resolve(root, "proc/worker-client.ts"),
+        resolve(root, "core/descriptors.ts"),
+        resolve(root, "proc/owner/lane.ts"),
+      ],
       target: "browser",
       format: "cjs",
     });
@@ -291,8 +295,13 @@ describe("private process authority builtin boundary", () => {
       TextDecoder,
     };
     const modules: Record<string, string> = {};
+    const names: Record<string, string> = {
+      "worker-client.js": "processAPI",
+      "descriptors.js": "descriptorAPI",
+      "lane.js": "laneAPI",
+    };
     for (const output of built.outputs) {
-      const name = output.path.endsWith("worker-client.js") ? "processAPI" : "descriptorAPI";
+      const name = names[output.path.split("/").at(-1)!]!;
       modules[name] =
         `(function(){const module={exports:{}};${await output.text()};return module.exports;})()`;
     }
@@ -301,6 +310,7 @@ describe("private process authority builtin boundary", () => {
       `
       const processAPI = ${modules.processAPI};
       const descriptorAPI = ${modules.descriptorAPI};
+      const laneAPI = ${modules.laneAPI};
       let observed = 0;
       const receivers = [];
       Object.defineProperty(Object.prototype, 'cgroup', {
@@ -311,28 +321,32 @@ describe("private process authority builtin boundary", () => {
       observed = 0;
       receivers.length = 0;
       const transport = processAPI.createWorkerProcessTransport({ capacity: 4 });
-      const notices = [];
+      const posted = [];
       const unavailable = () => { throw Error('unexpected descriptor transfer'); };
       const client = new processAPI.WorkerProcessClient({
         transport,
         descriptors: new descriptorAPI.DescriptorTable(),
         codec: { export: unavailable, import: unavailable, discard() {} },
-        postMessage: (message) => notices.push(message),
+        postMessage() {},
+        processOwner: {
+          port: { postMessage: (message) => posted.push(message) },
+          lane: laneAPI.allocateOwnerLane(),
+          fault: new SharedArrayBuffer(4),
+        },
       });
-      const pid = client.spawn(client.pid, { executable: 'fixture', argv: [], env: {}, cwd: '/', job: -1, fds: [] });
-      const notice = notices[0];
+      // The owner request a spawn publishes; nothing serves it, so it is cancelled unanswered.
+      const ticket = client.requestSpawn(client.pid, { executable: 'fixture', argv: [], env: {}, cwd: '/', job: -1, fds: [] });
+      ticket.cancel();
+      const message = posted[0];
       JSON.stringify({
         observed,
-        spawned: pid > 0 && notice.operation === 'spawn',
-        transportLabel: Object.hasOwn(notice.transport, 'cgroup'),
-        requestLabel: Object.hasOwn(notice.request, 'cgroup'),
+        spawned: posted.length === 1 && message.request.executable === 'fixture',
+        requestLabel: Object.hasOwn(message.request, 'cgroup'),
       });
     `,
       context,
     );
-    expect(result).toBe(
-      '{"observed":0,"spawned":true,"transportLabel":false,"requestLabel":false}',
-    );
+    expect(result).toBe('{"observed":0,"spawned":true,"requestLabel":false}');
   });
 
   test("capturing absent UUID allocation allows core imports but never uses a later replacement", async () => {

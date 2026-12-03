@@ -40,6 +40,7 @@ await runIsolatedPages({
     "/worker.js": "fixtures/fast-exit-worker.ts",
     "/fs-worker.js": "../browser/fs-worker.ts",
     "/notification-worker.js": "../browser/notification-worker.ts",
+    "/process-owner-worker.js": "../browser/process-owner-worker.ts",
   },
   names: process.argv.length > 2 ? process.argv.slice(2) : Object.keys(engines),
   async evaluate(page) {

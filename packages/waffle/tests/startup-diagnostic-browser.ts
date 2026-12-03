@@ -17,6 +17,7 @@ import {
 } from "../proc/worker-client.js";
 import { createWorkerPipeCodec } from "../proc/worker-pipes.js";
 import { preview1CommandModule } from "./fixtures/preview1-command.js";
+import { attachOwner, spawnableFilesystem } from "./owner-page-helpers.js";
 
 function assert(value: unknown, message: string): asserts value {
   if (!value) throw new Error(message);
@@ -52,7 +53,7 @@ export async function browserStartupDiagnostic(
     table,
     registry,
     onError: (error) => errors.push(error),
-    filesystem: {
+    filesystem: spawnableFilesystem({
       connect(identity) {
         const pair = connectFilesystemIdentity(identity);
         ports.push(pair.client.port, pair.server.port);
@@ -61,7 +62,7 @@ export async function browserStartupDiagnostic(
       revoke() {},
       reap() {},
       async quiesce() {},
-    },
+    }),
     launch(context) {
       const writer = context.descriptors.get(2)!.resource;
       assert(writer.kind === "pipe", "inherited stderr must be the transferred pipe");
@@ -109,12 +110,12 @@ export async function browserStartupDiagnostic(
     postMessage(message) {
       notices.push(message);
     },
-    prepareSpawn: () => ({ data: { filesystem: createFilesystemIdentity() } }),
   });
   const reader = pipe.retain(parent.pid, "read");
   try {
     await broker.adoptRuntimeRoot(root, { memory: [] });
-    const pid = parent.spawn(parent.pid, {
+    attachOwner(broker, parent);
+    const pid = await parent.spawnAsync(parent.pid, {
       executable: "fixture",
       argv: [],
       env: {},
@@ -128,6 +129,7 @@ export async function browserStartupDiagnostic(
     supervisor.onChildExit((event) => {
       if (event.pid === pid) ready();
     });
+    await broker.admitted(pid);
     await supervisor.start(pid);
     await pending;
     if (mode === "normal") {

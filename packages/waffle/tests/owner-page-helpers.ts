@@ -87,11 +87,15 @@ export function attachOwner(broker: BrowserProcessBroker, client: WorkerProcessC
 
 /**
  * The shipped process-owner Worker, built with `WorkerCtor`. Tests that swap `globalThis.Worker`
- * to observe guest workers pass the original so the owner stays out of their counts.
+ * to observe guest workers pass the original so the owner stays out of their counts. Bundled
+ * browser pages pass the `url` their runner serves the owner bundle at.
  */
-export function ownerWorker(WorkerCtor: typeof Worker = globalThis.Worker): () => Worker {
+export function ownerWorker(
+  WorkerCtor: typeof Worker = globalThis.Worker,
+  url?: string | URL,
+): () => Worker {
   return () =>
-    new WorkerCtor(new URL("../browser/process-owner-worker.ts", import.meta.url), {
+    new WorkerCtor(url ?? new URL("../browser/process-owner-worker.ts", import.meta.url), {
       type: "module",
       name: "waffle-process-owner",
     });
@@ -116,6 +120,8 @@ export class InProcessOwnerWorker {
   /** Every launch payload the owner posted, by child pid. */
   readonly payloads = new Map<number, OwnerLaunchPayload>();
   private held?: OwnerPageMessage[];
+  /** Ports the owner holds; a Worker's exit would free them, so `terminate` closes them. */
+  private readonly ports: MessagePort[] = [];
 
   constructor(options: InProcessOwnerOptions = {}) {
     this.service = new ProcessOwnerService(
@@ -125,14 +131,23 @@ export class InProcessOwnerWorker {
   }
 
   postMessage(message: OwnerControlMessage): void {
-    if (this.terminated) return;
-    setTimeout(() => {
-      if (!this.terminated) this.service.handle(message);
-    });
+    setTimeout(() => this.handle(message));
+  }
+
+  /** Hand `message` to the service now, as the owner Worker's message handler does. */
+  handle(message: OwnerControlMessage): void {
+    const port = "port" in message ? message.port : undefined;
+    if (this.terminated) {
+      port?.close();
+      return;
+    }
+    if (port) this.ports.push(port);
+    this.service.handle(message);
   }
 
   terminate(): void {
     this.terminated = true;
+    for (const port of this.ports.splice(0)) port.close();
   }
 
   addEventListener(): void {}
@@ -209,7 +224,7 @@ export function guestChannel(
 ): WorkerProcessOwner {
   const lane = allocateOwnerLane((length) => new SharedArrayBuffer(length));
   const { port1, port2 } = new MessageChannel();
-  owner.service.handle({
+  owner.handle({
     type: "image",
     key: nextGuestImage++,
     root,

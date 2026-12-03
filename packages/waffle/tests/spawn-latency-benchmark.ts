@@ -5,13 +5,18 @@ import {
   type SpawnLatencyGuests,
   type SpawnLatencyWorkload,
 } from "./fixtures/spawn-latency-guests.js";
-import { measureSpawnLatency, type SpawnLatencyReport } from "./fixtures/spawn-latency.js";
+import {
+  measureSpawnLatency,
+  type SpawnLatencyReport,
+  type SpawnLatencyWire,
+} from "./fixtures/spawn-latency.js";
 
 // Guest-spawn latency through the real runtime, broker and Workers, per workload (see
 // `SpawnLatencyWorkload`). Bun runs the default Workers in-process; browser engines use one
 // cross-origin-isolated page each. The last run of each workload also samples memory.
 //   bun tests/spawn-latency-benchmark.ts [--runs N] [--spawns N] [--workload none|file|exec]
-//     [bun] [chromium] [firefox] [webkit]
+//     [--serve PORT] [bun] [chromium] [firefox] [webkit]
+// --serve hosts a page that runs on load and reports back, for Safari on an iPhone simulator.
 const args = process.argv.slice(2);
 function take(name: string): string | undefined {
   const index = args.indexOf(name);
@@ -25,6 +30,7 @@ function count(name: string, fallback: number): number {
   if (!Number.isInteger(value) || value < 1) throw new Error(`${name} must be a positive integer`);
   return value;
 }
+const servePort = take("--serve");
 const runs = count("--runs", 5);
 const spawns = count("--spawns", 200);
 const selected = take("--workload");
@@ -32,7 +38,7 @@ const workloads = selected
   ? SPAWN_LATENCY_WORKLOADS.filter((workload) => workload === selected)
   : SPAWN_LATENCY_WORKLOADS;
 if (!workloads.length) throw new Error(`unknown workload ${selected}`);
-const targets = args.length ? args : ["bun"];
+const targets = args.length || servePort !== undefined ? args : ["bun"];
 const guests = new Map<SpawnLatencyWorkload, SpawnLatencyGuests>();
 for (const workload of workloads)
   guests.set(workload, await compileSpawnLatencyGuests(spawns, workload));
@@ -78,8 +84,86 @@ if (targets.includes("bun")) {
   }
 }
 
-type Wire = Record<keyof SpawnLatencyGuests, string>;
-const browsers = targets.filter((target) => target !== "bun");
+function wire(workload: SpawnLatencyWorkload): SpawnLatencyWire {
+  return {
+    parent: `/${workload}/parent.wasm`,
+    child: `/${workload}/child.wasm`,
+    chain: `/${workload}/chain.wasm`,
+  };
+}
+
+const pageSources = {
+  "/tests.js": "fixtures/spawn-latency.ts",
+  "/fs-worker.js": "../browser/fs-worker.ts",
+  "/preview1-worker.js": "../browser/preview1-worker.ts",
+};
+
+function routeGuest(path: string, headers: Record<string, string>): Response | undefined {
+  const [, workload, name] = path.split("/");
+  const set = guests.get(workload as SpawnLatencyWorkload);
+  const bytes = set?.[name?.replace(/\.wasm$/, "") as keyof SpawnLatencyGuests];
+  return bytes ? new Response(bytes, { headers }) : undefined;
+}
+
+/**
+ * A page that measures every selected workload on load and posts each summary back, for an
+ * engine Playwright cannot drive, such as Safari on an iPhone simulator. Exits after the last.
+ */
+async function serve(port: number): Promise<void> {
+  const scripts = new Map<string, Blob>();
+  for (const [path, source] of Object.entries(pageSources)) {
+    const build = await Bun.build({
+      entrypoints: [new URL(source, import.meta.url).pathname],
+      target: "browser",
+    });
+    if (!build.success) throw new AggregateError(build.logs, `Failed to build ${source}`);
+    scripts.set(path, build.outputs[0]!);
+  }
+  const page = `<!doctype html><meta name="viewport" content="width=device-width">
+<title>spawn latency</title><pre id="out">running</pre><script type="module">
+const out = document.getElementById("out");
+const module = await import("/tests.js");
+for (const [workload, wire] of ${JSON.stringify(workloads.map((workload) => [workload, wire(workload)]))}) {
+  const reports = await module.measureSpawnLatencyPage({ runs: ${runs}, spawns: ${spawns}, wire });
+  await fetch("/result", { method: "POST", body: JSON.stringify({ workload, reports, agent: navigator.userAgent }) });
+  out.textContent += "\\n" + workload + " " + JSON.stringify(reports.map((r) => r.spawnMedianUs));
+}
+out.textContent += "\\ndone";
+</script>`;
+  const finished = Promise.withResolvers<void>();
+  let remaining = workloads.length;
+  const server = Bun.serve({
+    port,
+    async fetch(request) {
+      const path = new URL(request.url).pathname;
+      const headers = {
+        "Cross-Origin-Opener-Policy": "same-origin",
+        "Cross-Origin-Embedder-Policy": "require-corp",
+        "Content-Type": path === "/" ? "text/html" : "text/javascript",
+      };
+      if (path === "/") return new Response(page, { headers });
+      if (path === "/result") return received(await request.json());
+      const script = scripts.get(path);
+      if (script) return new Response(script, { headers });
+      return routeGuest(path, headers) ?? new Response("Not found", { status: 404, headers });
+    },
+  });
+  function received(body: { workload: SpawnLatencyWorkload; reports: SpawnLatencyReport[] }) {
+    summarize("page", body.workload, body.reports);
+    if (--remaining === 0) finished.resolve();
+    return new Response("ok");
+  }
+  console.log(JSON.stringify({ serving: server.url.href }));
+  try {
+    await finished.promise;
+  } finally {
+    await server.stop(true);
+  }
+}
+
+if (servePort !== undefined) await serve(Number(servePort));
+
+const browsers = targets.filter((target) => target !== "bun" && target !== "page");
 if (browsers.length) {
   const { runIsolatedPages } = await import("./isolated-page-runner.js");
   await runIsolatedPages({
@@ -87,60 +171,20 @@ if (browsers.length) {
     scratchRoot: resolve(process.env.STORAGE_SCRATCH_ROOT ?? "/work/tmp"),
     scratchPrefix: "wspawn-latency-",
     port: 0,
-    sources: {
-      "/tests.js": "fixtures/spawn-latency.ts",
-      "/fs-worker.js": "../browser/fs-worker.ts",
-      "/preview1-worker.js": "../browser/preview1-worker.ts",
-    },
-    route(path, headers) {
-      const [, workload, name] = path.split("/");
-      const set = guests.get(workload as SpawnLatencyWorkload);
-      const bytes = set?.[name?.replace(/\.wasm$/, "") as keyof SpawnLatencyGuests];
-      return bytes ? new Response(bytes, { headers }) : undefined;
-    },
+    sources: pageSources,
+    route: routeGuest,
     names: browsers,
     async evaluate(page) {
       const target = page.context().browser()?.browserType().name() ?? "browser";
       const all: SpawnLatencyReport[][] = [];
       for (const workload of workloads) {
-        const wire: Wire = {
-          parent: `/${workload}/parent.wasm`,
-          child: `/${workload}/child.wasm`,
-          chain: `/${workload}/chain.wasm`,
-        };
         const reports = await page.evaluate(
-          async ({ runs, spawns, wire }) => {
+          async (options) => {
             const path = "/tests.js";
             const module = (await import(path)) as typeof import("./fixtures/spawn-latency.js");
-            const load = async (name: string) =>
-              new Uint8Array(await (await fetch(name)).arrayBuffer());
-            const bytes = {
-              parent: await load(wire.parent),
-              child: await load(wire.child),
-              chain: await load(wire.chain),
-            };
-            const sample = (
-              performance as { measureUserAgentSpecificMemory?: () => Promise<{ bytes: number }> }
-            ).measureUserAgentSpecificMemory;
-            const results: SpawnLatencyReport[] = [];
-            for (let run = 0; run < runs; run++) {
-              const memory =
-                run === runs - 1 && sample && crossOriginIsolated
-                  ? async () => (await sample.call(performance)).bytes
-                  : undefined;
-              results.push(
-                await module.measureSpawnLatency({
-                  ...bytes,
-                  spawns,
-                  fsWorker: "/fs-worker.js",
-                  preview1Worker: "/preview1-worker.js",
-                  ...(memory ? { memory } : {}),
-                }),
-              );
-            }
-            return results;
+            return module.measureSpawnLatencyPage(options);
           },
-          { runs, spawns, wire },
+          { runs, spawns, wire: wire(workload) },
         );
         summarize(target, workload, reports);
         all.push(reports);

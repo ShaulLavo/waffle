@@ -291,13 +291,17 @@ function kernelPort(kernel: OwnerHarnessKernel, ports: MessagePort[]): MessagePo
 
 /**
  * Commit spawns in the owner and keep every launch payload in flight, for tests that need a
- * reserved directory child but no page admission. `transport(pid)` reads the child's payload.
+ * reserved directory child but no page admission. `transport(pid)` reads the child's payload;
+ * `thread` serves a guest that spawns with the blocking `spawn` (see `OwnerHarnessOptions`).
  */
-export function createOwnerCommits(root: WorkerProcessTransport): OwnerHarness {
+export function createOwnerCommits(
+  root: WorkerProcessTransport,
+  options: { readonly thread?: boolean } = {},
+): OwnerHarness {
   const broker = {
     admitSpawned: () => Promise.reject(new Error("this test has no page admission")),
   } as unknown as WorkerProcessBroker;
-  const owner = createOwnerHarness({ broker, root });
+  const owner = createOwnerHarness({ broker, root, thread: options.thread });
   owner.hold();
   return owner;
 }
