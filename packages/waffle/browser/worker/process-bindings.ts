@@ -30,7 +30,6 @@ import { deliveredTerminalOutput, type TerminalOutputWriter } from "../terminal-
 import type { WorkerExecutor } from "../worker.js";
 
 export interface ExecDescriptorHandoff {
-  readonly successorOwner: number;
   readonly keptFds: ReadonlySet<number>;
 }
 
@@ -83,42 +82,21 @@ export function processBindingOptions(
   });
   const descriptors = wasi.descriptors;
 
-  const prepareExec: NonNullable<WorkerProcessClientOptions["prepareExec"]> = (
-    _pid,
-    cleanupFailed,
-    keptFds,
-  ) => {
+  // Exec describes its descriptors and holds nothing new: the page mints the successor's
+  // identity and lane, clones its kernel fds and retains its pipe ends before the commit.
+  const prepareExec: NonNullable<WorkerProcessClientOptions["prepareExec"]> = (keptFds) => {
     checkActive();
-    const end = fs.beginTransfer();
-    let filesystem: ReturnType<typeof createProcessFilesystemIdentity> | undefined;
-    const cancel = () => releaseTransferFilesystem(filesystem);
-    try {
-      const data = executor.spawnData?.();
-      checkActive();
-      const posixOwner = fs.connection.posixOwner ?? fs.connection.owner;
-      filesystem = createProcessFilesystemIdentity(fs.connection, posixOwner, allocateLane);
-      const keptSet = new SetConstructor<number>();
-      if (keptFds) {
-        for (let i = 0; i < keptFds.length; i++) setAdd(keptSet, keptFds[i]!);
-      }
-      const successorOwner = filesystem.owner;
-      return {
-        cancel,
-        commit: () => options.onExecCommit({ successorOwner, keptFds: keptSet }),
-        release: end,
-        data: { ...data, filesystem, pipeRegistry: pipes.registry.handle() },
-        codec: createRuntimeTerminalCodec({
-          fallback: pipes.codec(createFilesystemDescriptorCodec(fs, filesystem), true),
-        }),
-      };
-    } catch (error) {
-      try {
-        rollbackTransfer(cancel, cleanupFailed);
-      } finally {
-        end();
-      }
-      throw error;
-    }
+    const data = executor.spawnData?.();
+    checkActive();
+    const keptSet = new SetConstructor<number>();
+    for (let i = 0; i < keptFds.length; i++) setAdd(keptSet, keptFds[i]!);
+    return {
+      commit: () => options.onExecCommit({ keptFds: keptSet }),
+      data: { ...data, pipeRegistry: pipes.registry.handle() },
+      codec: createRuntimeTerminalCodec({
+        fallback: pipes.codec(createFilesystemDescriptorCodec(fs)),
+      }),
+    };
   };
 
   const prepareSpawn: NonNullable<WorkerProcessClientOptions["prepareSpawn"]> = (

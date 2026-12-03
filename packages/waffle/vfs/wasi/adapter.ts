@@ -180,6 +180,18 @@ export class VfsWasiFileSystem implements FileSystem {
     }
   }
 
+  /** The kernel fd behind an open handle, for a page-run clone into an exec successor. */
+  kernelFd(handle: FileHandle): number {
+    const fd = this.requireOpenFd(handle);
+    if (fd === null) throw new FilesystemError(8, "Invalid file handle");
+    return fd;
+  }
+
+  /** Take ownership of a kernel fd the page cloned into this process's own table. */
+  adoptKernelFd(fd: number, kind: FileStat["kind"]): FileHandle {
+    return this.registerOpen(this.adoptFd(fd), kind);
+  }
+
   exportHandle(handle: FileHandle): bigint {
     const fd = this.requireOpenFd(handle);
     if (fd === null) throw new FilesystemError(8, "Invalid file handle");

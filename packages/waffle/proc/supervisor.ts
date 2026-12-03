@@ -1098,6 +1098,8 @@ export class ProcessSupervisor {
       if (this.retirement.hasProcessSibling(record.pid))
         throw new ProcessError(ProcessErrno.NOTSUP, "exec requires a sole process leader");
       const signal = resetImageSignals(record.signalState, record.interrupt);
+      // The reset commits the exec: a later cancellation must not reopen source admission.
+      replacement.admission = undefined;
       if (signal) this.defaultSignal(record.pid, signal);
       active();
       replacement.image.phase = "retiring";

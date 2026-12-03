@@ -48,7 +48,7 @@ import {
   type WorkerProcessMessage,
   type WorkerProcessTransport,
 } from "../proc/worker-client.js";
-import { WorkerPipeHost } from "../proc/worker-pipes.js";
+import { WorkerPipeHost, type WorkerPipeBroker } from "../proc/worker-pipes.js";
 import { bytes } from "../memory/reservations.js";
 import { PipePublicationRegistry } from "../proc/pipes.js";
 import { testReservations } from "./fixtures/shared-memory-platform.js";
@@ -83,10 +83,19 @@ function sealed(
   return Reflect.get(f.groups().owner(group)!, "admission") === "sealed";
 }
 
+interface StagedFixture {
+  readonly identity: ReturnType<typeof createFilesystemIdentity>;
+  readonly kept: readonly number[];
+  published: number;
+  rolledBack: number;
+}
+
 async function fixture(
   options: {
     stop?: () => void | Promise<void>;
     quiesce?: () => void | Promise<void>;
+    /** Runs while the page stages an exec successor; a throw refuses the staging. */
+    stageSuccessor?: (successor: StagedFixture) => void | Promise<void>;
     construct?: () => void;
     launch?: (
       context: ProcessContext,
@@ -112,6 +121,7 @@ async function fixture(
   const contexts: ProcessContext[] = [];
   const diagnostics: unknown[] = [];
   const reaped: number[] = [];
+  const successors: StagedFixture[] = [];
   class FakeWorker {
     onmessage: ((event: MessageEvent) => void) | null = null;
     onerror: ((event: ErrorEvent) => void) | null = null;
@@ -176,6 +186,33 @@ async function fixture(
       async quiesce() {
         await options.quiesce?.();
       },
+      async stageSuccessor(_source, keptFds) {
+        const successor: StagedFixture = {
+          identity: createFilesystemIdentity(),
+          kept: keptFds.slice(),
+          published: 0,
+          rolledBack: 0,
+        };
+        successors.push(successor);
+        const rollback = async () => {
+          successor.rolledBack++;
+          revokeFilesystem(successor.identity);
+        };
+        try {
+          await options.stageSuccessor?.(successor);
+        } catch (error) {
+          await rollback();
+          throw error;
+        }
+        return {
+          identity: successor.identity,
+          kernelFds: Array.from(keptFds, (_fd, index) => 100 + index),
+          publish: () => {
+            successor.published++;
+          },
+          rollback,
+        };
+      },
     },
     launch(context) {
       if (context.execution?.kind === "host") return context.execution.launch(context);
@@ -236,10 +273,7 @@ async function fixture(
         };
       },
       prepareExec() {
-        return {
-          data: { filesystem: createFilesystemIdentity(), pipeRegistry: host.registry.handle() },
-          codec: host.codec(undefined, true),
-        };
+        return { data: { pipeRegistry: host.registry.handle() }, codec: host.codec() };
       },
     });
     service.installBindings();
@@ -309,6 +343,7 @@ async function fixture(
       return groups;
     },
     reaped,
+    successors,
     client,
     get caller() {
       return caller;
@@ -696,6 +731,67 @@ test("exec preserves aliases, pipe flags and EOF continuity while closing omitte
   }
 });
 
+for (const failure of ["refused", "killed", "lookup"] as const)
+  test(`a ${failure} successor staging rolls back only its own holds before the commit`, async () => {
+    const waiting = deferred();
+    const staging = deferred();
+    const f = await fixture({
+      async stageSuccessor() {
+        staging.resolve();
+        if (failure === "refused") throw new ProcessError(ProcessErrno.NOMEM, "no lane");
+        if (failure === "killed") await waiting.promise;
+      },
+    });
+    const record = f.table.require(f.pid);
+    try {
+      const retained = spyOn(Reflect.get(f.broker, "pipes") as WorkerPipeBroker, "retainSuccessor");
+      const [reader, writer] = f.caller.host.createPipe();
+      const fd = f.caller.fds.open(writer, 0n, 0n);
+      await f.flush(f.pid);
+      const completion = f.caller.service.exec(
+        f.pid,
+        request({
+          executable: failure === "lookup" ? "missing" : "fixture",
+          fds: [{ parent: fd, child: 1 }],
+        }),
+      );
+      // The page's admission of the exec waits on the staging, so the flush settles after it.
+      const flushing = f.flush(f.pid);
+      await staging.promise;
+      if (failure === "killed") {
+        f.supervisor.kill(f.pid, 9);
+        waiting.resolve();
+      }
+      await flushing;
+      await until(() => readExecCompletion(completion) !== null);
+      // ENOENT (44) for the unregistered target.
+      const errno = { refused: ProcessErrno.NOMEM, killed: ProcessErrno.SRCH, lookup: 44 };
+      expect(readExecCompletion(completion)!.result).toBe(-errno[failure]);
+      // Exactly the staged successor was released, and it never became visible.
+      expect(f.successors.map((s) => [s.rolledBack, s.published])).toEqual([[1, 0]]);
+      expect(f.workers).toHaveLength(1);
+      if (failure !== "killed") {
+        expect(record.result).toBeNull();
+        expect(controlLoad(workerProcessState(f.broker.transportFor(f.pid)!).imageAdmission)).toBe(
+          1,
+        );
+      }
+      // Pipe ends are retained only after the staging succeeds, and a later failure closes the
+      // retained reference: either way the source's close stays the last one.
+      expect(retained).toHaveBeenCalledTimes(failure === "lookup" ? 1 : 0);
+      if (failure !== "killed") {
+        expect(writer.tryWrite([new Uint8Array([5])])).toBe(1);
+        expect(reader.tryRead([new Uint8Array(1)])).toBe(1);
+        f.caller.fds.close(fd);
+        expect(reader.tryRead([new Uint8Array(1)])).toBe(0);
+      }
+      reader.close();
+    } finally {
+      waiting.resolve();
+      await f.close();
+    }
+  });
+
 test("replacement waits for captured physical stop before launching", async () => {
   const stopping = deferred();
   const f = await fixture({ stop: () => stopping.promise });
@@ -776,10 +872,18 @@ test("exec resets handlers, preserves ignore and applies a pending terminating s
     expect(signalDisposition(record.signalState, 12)).toBe(SignalDisposition.IGNORE);
     setSignalDisposition(record.signalState, 15, SignalDisposition.HANDLE, record.interrupt);
     f.supervisor.kill(f.pid, 15);
+    const source = workerProcessState(f.broker.transportFor(f.pid)!);
     await f.stage();
     await until(() => record.result !== null);
     expect(record.result).toMatchObject({ kind: "signaled", code: 15 });
     expect(f.workers.length).toBe(2);
+    // The signal lands after the commit: the source's admission stays closed and the second
+    // successor is rolled back unpublished.
+    expect(controlLoad(source.imageAdmission)).toBe(-2);
+    expect(f.successors.map((s) => [s.rolledBack, s.published])).toEqual([
+      [0, 1],
+      [1, 0],
+    ]);
   } finally {
     await f.close();
   }
@@ -922,7 +1026,11 @@ for (const phase of ["in-flight", "resolving"] as const)
       await record.stopping?.complete;
       expect(readExecCompletion(completion)!.result).toBe(-ProcessErrno.SRCH);
       expect(record.result).toMatchObject({ kind: "signaled", code: 9 });
-      expect(f.reaped).toHaveLength(1);
+      // Cancelled before the page took the request, nothing was staged; cancelled while the
+      // target resolved, the staged successor rolls back once and is never published.
+      expect(f.successors.map((s) => [s.rolledBack, s.published])).toEqual(
+        phase === "in-flight" ? [] : [[1, 0]],
+      );
       loading.resolve(module);
       await Promise.resolve();
       expect(f.workers).toHaveLength(1);
@@ -933,7 +1041,7 @@ for (const phase of ["in-flight", "resolving"] as const)
     }
   });
 
-test("an export failure before post closes only exported successor lifetimes", async () => {
+test("an export failure before post leaves the source's descriptors untouched", async () => {
   const f = await fixture();
   try {
     const [reader, writer] = f.caller.host.createPipe();
@@ -944,19 +1052,7 @@ test("an export failure before post closes only exported successor lifetimes", a
       0n,
     );
     await f.flush(f.pid);
-    const prepare = f.caller.service.options.prepareExec!;
-    let cancelled = 0,
-      released = 0,
-      posted = 0;
-    f.caller.service.options.prepareExec = (pid) => ({
-      ...prepare(pid),
-      cancel() {
-        cancelled++;
-      },
-      release() {
-        released++;
-      },
-    });
+    let posted = 0;
     f.caller.service.options.postMessage = () => {
       posted++;
     };
@@ -971,7 +1067,8 @@ test("an export failure before post closes only exported successor lifetimes", a
         }),
       ),
     ).toThrow();
-    expect([cancelled, released, posted]).toEqual([1, 1, 0]);
+    expect(posted).toBe(0);
+    expect(f.successors).toEqual([]);
     expect(writer.tryWrite([new Uint8Array([7])])).toBe(1);
     expect(reader.tryRead([new Uint8Array(1)])).toBe(1);
     expect(readOutcome(f.table.require(f.pid).outcome)).toBeNull();
@@ -1581,8 +1678,8 @@ test("postcommit old-image threads are rejected and successor admission reopens"
   try {
     const old = f.caller.service;
     expect((await f.stage()).result).toBe(0);
-    const rollback = f.table.require(f.pid).replacement!.admission!.rollback;
-    rollback();
+    // The signal reset commits the exec and drops the precommit rollback with it.
+    expect(f.table.require(f.pid).replacement!.admission).toBeUndefined();
     expect(controlLoad(workerProcessState(f.broker.transportFor(f.pid)!).imageAdmission)).toBe(-1);
     expect(() => old.spawn(f.pid, { ...request(), job: -1, processKind: "thread" })).toThrow(
       expect.objectContaining({ errno: ProcessErrno.SRCH }),
@@ -1593,7 +1690,6 @@ test("postcommit old-image threads are rejected and successor admission reopens"
     f.workers[0]!.emit({ type: "replaced" });
     await until(() => f.workers.length === 2);
     const successor = f.client(f.workers[1]!.request.runtimeProcess!);
-    rollback();
     expect(
       controlLoad(workerProcessState(f.workers[1]!.request.runtimeProcess!).imageAdmission),
     ).toBe(2);

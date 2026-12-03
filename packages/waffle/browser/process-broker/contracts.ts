@@ -28,8 +28,23 @@ import type { RuntimeHostIdentity } from "../process-context.js";
 import type { RootDescendantPreparation } from "../terminal/descendant-preparation.js";
 import type { RuntimeWorkerRequest } from "../worker.js";
 
+/** An exec successor's filesystem, staged during exec admission before the commit. */
+export interface StagedSuccessor {
+  readonly identity: FilesystemIdentity;
+  /** The successor's kernel fd for each kept source kernel fd, in request order. */
+  readonly kernelFds: readonly number[];
+  /** Exec committed: the successor's record becomes visible. */
+  publish(): void;
+  /** Exec failed before its commit: exit the staged record and drop its lane. */
+  rollback(): Promise<void>;
+}
 export interface ProcessFilesystem {
   fork?(): FilesystemConnection;
+  /**
+   * Mint an exec successor's identity, clone the kept kernel fds into its staged record and
+   * attach its lane. A rejection has already undone every step.
+   */
+  stageSuccessor?(source: FilesystemIdentity, keptFds: readonly number[]): Promise<StagedSuccessor>;
   connect(
     identity: FilesystemIdentity,
     headroom?: Headroom | null,

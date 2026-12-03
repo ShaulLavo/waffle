@@ -128,6 +128,7 @@ export type RuntimeFilesystem = Omit<
   | "attachSocketScope"
   | "connectObserved"
   | "connectSibling"
+  | "stageSuccessor"
   | "detachSibling"
   | "beginRuntimeDispose"
   | "stopWatches"
@@ -993,6 +994,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
             revoke: (identity) => filesystem.revoke(identity),
             reap: (identity) => filesystem.reap(identity),
             quiesce: (identity) => filesystem.quiesce(identity),
+            stageSuccessor: (source, keptFds) => filesystem.stageSuccessor(source, keptFds),
             discardFd: (transferId) => filesystem.discardFd(transferId),
           },
           identities,

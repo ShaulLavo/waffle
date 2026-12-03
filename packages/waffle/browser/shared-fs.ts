@@ -21,6 +21,7 @@ import {
   allocateVfsIdentity,
   createIdentityAllocator,
   createOwnerStatesBuffer,
+  createProcessVfsIdentity,
   createSiblingVfsIdentity,
   fsErrno,
   getVfsDescriptor,
@@ -52,6 +53,7 @@ import { VfsOwnerLostError } from "../vfs/transport/lane-layout.js";
 import { VfsWorkerHostClient } from "../vfs/worker/host-client.js";
 import type { HostWatchNotification, KernelWorkerMountConfig } from "../vfs/worker/protocol.js";
 import type { OperationBinding } from "./operations/protocol.js";
+import type { StagedSuccessor } from "./process-broker/contracts.js";
 import { createModuleWorker, type WorkerSource } from "./worker/source.js";
 
 export interface StatOptions {
@@ -322,8 +324,10 @@ export class SharedFilesystem {
   private readonly opfsIoWorker: Worker | undefined;
   private readonly kernelWorker: Worker;
   private readonly activeWatches = new Set<() => void>();
-  /** Primary lanes attached through `connect`, keyed by lane id. */
+  /** Primary lanes attached through `connect` or `stageSuccessor`, keyed by lane id. */
   private readonly lanes = new Map<number, VfsIdentity>();
+  /** Guest doorbells of staged successor lanes, already attached, until `connect` takes them. */
+  private readonly stagedPorts = new Map<number, MessagePort>();
   /** Thread lanes per process, keyed by lane id (callers pass copies, never the original). */
   private readonly siblingLanes = new Map<number, Map<number, VfsIdentity>>();
   /** Admitted host operations; `drain` joins them and sealing refuses new ones. */
@@ -477,6 +481,11 @@ export class SharedFilesystem {
     if (this.disposed || isVfsIdentityRevoked(identity)) {
       throw new FilesystemError(11, "Filesystem is revoked or disposed");
     }
+    const staged = this.stagedPorts.get(identity.laneId);
+    if (staged) {
+      this.stagedPorts.delete(identity.laneId);
+      return { ...identity, port: staged };
+    }
     const channel = new MessageChannel();
     this.lanes.set(identity.laneId, identity);
     if (this.ownershipLost) wakeVfsLaneLost(identity);
@@ -486,6 +495,52 @@ export class SharedFilesystem {
         revokeVfsIdentity(identity);
       });
     return { ...identity, port: channel.port2 };
+  }
+
+  /**
+   * Exec admission: mint the successor's identity with a lane from this page's reservation,
+   * clone the kept kernel fds into its staged record, and attach its lane. The lane belongs to
+   * the page, not the source image. A failure undoes every step before it rejects.
+   */
+  async stageSuccessor(source: VfsIdentity, keptFds: readonly number[]): Promise<StagedSuccessor> {
+    if (this.disposed || isVfsIdentityRevoked(source)) {
+      throw new FilesystemError(11, "Filesystem is revoked or disposed");
+    }
+    const identity = createProcessVfsIdentity(source, source.posixOwner, this.allocateLane);
+    const channel = new MessageChannel();
+    this.lanes.set(identity.laneId, identity);
+    this.stagedPorts.set(identity.laneId, channel.port2);
+    const rollback = async () => {
+      revokeVfsIdentity(identity);
+      this.lanes.delete(identity.laneId);
+      this.dropStagedPort(identity.laneId);
+      await this.released(this.host.exitProcess(identity.pid));
+    };
+    try {
+      const kernelFds = keptFds.length
+        ? await this.host.spawnFds(source.pid, identity.pid, keptFds)
+        : [];
+      await this.host.attachSpawnedLane(
+        identity.laneId,
+        identity.pid,
+        identity.sab,
+        channel.port1,
+        keptFds.length ? "adopt" : "create",
+        source.pid,
+        source.caller,
+      );
+      if (this.ownershipLost) wakeVfsLaneLost(identity);
+      const publish = () => void this.track(this.host.publishProcess(identity.pid)).catch(() => {});
+      return { identity, kernelFds, publish, rollback };
+    } catch (error) {
+      await rollback().catch(() => {});
+      throw error;
+    }
+  }
+
+  private dropStagedPort(laneId: number): void {
+    this.stagedPorts.get(laneId)?.close();
+    this.stagedPorts.delete(laneId);
   }
 
   connectObserved(
@@ -558,6 +613,7 @@ export class SharedFilesystem {
     reapVfsIdentity(identity);
     this.takeSiblings(identity.pid);
     this.lanes.delete(identity.laneId);
+    this.dropStagedPort(identity.laneId);
     void this.track(this.host.exitProcess(identity.pid)).catch(() => {});
   }
 
@@ -569,6 +625,7 @@ export class SharedFilesystem {
     const siblings = this.takeSiblings(identity.pid);
     await waitForVfsQuiescence(identity);
     this.lanes.delete(identity.laneId);
+    this.dropStagedPort(identity.laneId);
     if (this.ownershipLost || this._state.status !== "ready") return;
     await Promise.all(
       Array.from(siblings, (sibling) => this.released(this.host.detachGuestLane(sibling.laneId))),

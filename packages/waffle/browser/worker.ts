@@ -752,9 +752,6 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
         return;
       }
       const handoff = replacing ? execHandoff : undefined;
-      if (handoff && fs.locks.hasActivePosixLocks?.()) {
-        fs.locks.handoffPosix?.(handoff.successorOwner);
-      }
       if (handoff) {
         disposeProcessDescriptors(wasi, discardedStdio, { kind: "exec", keptFds: handoff.keptFds });
         return;

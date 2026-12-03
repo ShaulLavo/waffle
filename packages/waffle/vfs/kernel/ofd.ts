@@ -633,18 +633,45 @@ export class ProcessFdTable {
    * POSIX record locks are NOT inherited, while OFD/flock locks and status flags stay shared).
    */
   cloneForFork(childPid: number): ProcessFdTable {
+    return this.retainInto(childPid, this.listEntries(), false);
+  }
+
+  /**
+   * Spawn: a fresh table holding the listed file and directory descriptors at fds 0..n-1,
+   * keeping each entry's own rights. Every entry is checked before any OFD is retained.
+   */
+  cloneSelected(childPid: number, fds: readonly number[]): ProcessFdTable {
+    if (fds.length > MAX_OPEN_FDS_PER_PROCESS) {
+      throw new VfsErrnoError(Errno.EMFILE, "Process file descriptor limit reached");
+    }
+    const entries = fds.map((fd) => {
+      const entry = this.require(fd);
+      if (entry.ofd.resource.kind !== "vfs") {
+        throw new VfsErrnoError(Errno.EBADF, `Bad file descriptor ${fd}`);
+      }
+      return entry;
+    });
+    return this.retainInto(childPid, entries, true);
+  }
+
+  /** Retain each entry's OFD into a new table: fork keeps fd numbers and flags, spawn renumbers. */
+  private retainInto(
+    childPid: number,
+    entries: readonly ProcessFdEntry[],
+    renumber: boolean,
+  ): ProcessFdTable {
     const child = new ProcessFdTable(childPid, this.locks);
-    const snapshot = this.listEntries();
-    for (const entry of snapshot) {
+    entries.forEach((entry, index) => {
       entry.ofd.retain();
-      child.entries.set(entry.fd, {
-        fd: entry.fd,
+      const fd = renumber ? index : entry.fd;
+      child.entries.set(fd, {
+        fd,
         slotId: allocateFdSlotId(),
         ofd: entry.ofd,
-        cloexec: entry.cloexec,
+        cloexec: !renumber && entry.cloexec,
         rights: entry.rights,
       });
-    }
+    });
     return child;
   }
 

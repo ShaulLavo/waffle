@@ -5,6 +5,7 @@ import { createTestVfsIdentity as createFilesystemIdentity } from "./vfs-test-fs
 import type { VfsIdentity as FilesystemIdentity } from "../vfs/runtime-bridge.js";
 import { commandExecTransfer, commandTransferBytes } from "../proc/command-transfer.js";
 import { controlLoad } from "../proc/control.js";
+import { readExecCompletion } from "../proc/exec.js";
 import {
   directoryAdmissionVersion,
   findDirectoryJob,
@@ -49,6 +50,8 @@ const noDescriptors: WorkerDescriptorCodec = {
 interface FixtureOptions {
   launch?: (context: ProcessContext) => void | Promise<void>;
   quiesce?: (filesystem: FilesystemIdentity) => void | Promise<void>;
+  /** Releases an exec successor the page staged; a rejection is the exact rollback failure. */
+  rollbackSuccessor?: (filesystem: FilesystemIdentity) => void | Promise<void>;
   queued?: (root: WorkerProcessTransport, broker: BrowserProcessBroker) => void;
   capacity?: number;
   programs?: CommandPrograms;
@@ -88,6 +91,17 @@ async function fixture(options: FixtureOptions = {}) {
       reap: ready,
       async quiesce(filesystem) {
         await options.quiesce?.(filesystem);
+      },
+      async stageSuccessor(source) {
+        const identity = createFilesystemIdentity(source);
+        return {
+          identity,
+          kernelFds: [],
+          publish() {},
+          rollback: async () => {
+            await options.rollbackSuccessor?.(identity);
+          },
+        };
       },
     },
     onProcessAdmission(event) {
@@ -336,55 +350,43 @@ test.each(policies)(
 );
 
 test.each(policies)(
-  "a staged exec rejection holds the source and reports the exact failure (%s)",
+  "a rejected exec stages nothing, releases nothing and confirms the source cleanly (%s)",
   async (programs) => {
-    const staged = createFilesystemIdentity();
-    const fence = Promise.withResolvers<void>();
-    const fenced = Promise.withResolvers<void>();
-    const failure = new Error("staged filesystem release failed");
+    const staged: FilesystemIdentity[] = [];
     const f = await fixture({
       programs,
       launch: (context) => {
         context.started();
       },
-      quiesce: (identity) => {
-        if (identity !== staged) return;
-        fenced.resolve();
-        return fence.promise;
+      rollbackSuccessor: (identity) => {
+        staged.push(identity);
       },
     });
     try {
       const child = f.spawn();
       await f.broker.runtimeMessage(child.message, f.root.pid);
       await f.supervisor.start(child.pid);
-      const stagedMessage =
-        Promise.withResolvers<Extract<WorkerProcessMessage, { operation: "exec" }>>();
+      const message = Promise.withResolvers<Extract<WorkerProcessMessage, { operation: "exec" }>>();
       const source = f.client(child.transport, {
-        prepareExec: () => ({ data: { filesystem: staged } }),
+        prepareExec: () => ({}),
         registerRevocation: () => ready,
-        postMessage(message) {
-          if (message.operation !== "exec") throw new Error("expected exec");
-          stagedMessage.resolve(message);
+        postMessage(posted) {
+          if (posted.operation !== "exec") throw new Error("expected exec");
+          message.resolve(posted);
         },
       });
-      source.exec(child.pid, request);
-      const message = await stagedMessage.promise;
-      const state = workerProcessState(child.transport);
+      const completion = source.exec(child.pid, request);
+      const posted = await message.promise;
       const handoff = commandExecTransfer(child.transport);
       if (!handoff) throw new Error("missing scoped exec handoff");
       expect(controlLoad(handoff)).toBe(2);
-      f.broker.rejectRuntimeMessage(message, child.pid);
-      await fenced.promise;
-      f.broker.stopCommandRoot(f.root);
-      expect(f.broker.checkCommandCleanup(f.root, true)).toBe(false);
-      expect(controlLoad(state.confirmed)).toBe(0);
-      fence.reject(failure);
-      await until(() => f.diagnostics.includes(failure));
-      expect(() => f.broker.checkCommandCleanup(f.root, true)).toThrow("transfer cleanup failed");
-      expect(controlLoad(handoff)).toBe(2);
-      expect(controlLoad(state.confirmed)).toBe(0);
+      void f.broker.rejectRuntimeMessage(posted, child.pid);
+      await until(() => readExecCompletion(completion) !== null);
+      expect(readExecCompletion(completion)!.result).toBeLessThan(0);
+      expect(controlLoad(handoff)).toBe(0);
+      expect(staged).toEqual([]);
+      expect(f.diagnostics).toEqual([]);
     } finally {
-      fence.resolve();
       await f.close();
     }
   },

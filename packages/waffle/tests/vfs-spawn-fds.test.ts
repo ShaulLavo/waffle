@@ -1,0 +1,422 @@
+import { afterEach, expect, test } from "bun:test";
+import { encodeBytePath } from "../vfs/bytes.js";
+import type { VfsEngine } from "../vfs/engine.js";
+import { Errno } from "../vfs/errno.js";
+import type { VfsOpenFile } from "../vfs/ofd.js";
+import {
+  CanonicalOfd,
+  FD_RIGHT_READ,
+  FD_RIGHT_STAT,
+  MAX_OPEN_FDS_PER_PROCESS,
+  createKernelPipe,
+} from "../vfs/kernel/ofd.js";
+import type { KernelProcessTable } from "../vfs/kernel/process-table.js";
+import { LaneState, LANE_TOTAL_BYTES, WORD_STATE } from "../vfs/transport/lane-layout.js";
+import { ROOT_CALLER, type CallerContext } from "../vfs/types.js";
+import { VfsKernelWorkerHost } from "../vfs/worker/kernel-worker.js";
+import type { KernelWorkerRequest, KernelWorkerResponse } from "../vfs/worker/protocol.js";
+
+type Body = KernelWorkerRequest extends infer R
+  ? R extends { readonly id: number }
+    ? Omit<R, "id">
+    : never
+  : never;
+
+const PARENT = 10;
+const CHILD = 11;
+const CALLER: CallerContext = { uid: 1000, gid: 1000, groups: [27, 44], pid: PARENT, umask: 0o022 };
+const cleanup: (() => unknown)[] = [];
+
+afterEach(async () => {
+  for (const step of cleanup.splice(0).reverse()) await step();
+});
+
+async function kernel() {
+  const host = new VfsKernelWorkerHost();
+  let next = 1;
+  const call = async (body: Body, port = 0): Promise<KernelWorkerResponse> =>
+    (await host.handleRequest({ ...body, id: next++ } as KernelWorkerRequest, port)).response;
+  const init = await call({
+    type: "init",
+    config: {
+      mounts: [
+        { at: "/", type: "tmpfs", rootMode: 0o755 },
+        { at: "/proc", type: "procfs", createMountPoint: true },
+      ],
+    },
+  });
+  expect(init.ok).toBe(true);
+  cleanup.push(() => host.handleRequest({ id: 0, type: "dispose" }));
+  const table = Reflect.get(host, "processTable") as KernelProcessTable;
+  const engine = Reflect.get(host, "engine") as VfsEngine;
+  table.createProcess({ pid: PARENT, caller: CALLER });
+  const open = async (path: string, rights?: bigint): Promise<number> => {
+    const file = await engine.openPath(
+      encodeBytePath(path),
+      { access: "readwrite", create: true, mode: 0o644 },
+      ROOT_CALLER,
+    );
+    const ofd = new CanonicalOfd({ kind: "vfs", file }, { label: path });
+    return table.requireProcess(PARENT).fds.install(ofd, rights === undefined ? {} : { rights });
+  };
+  return { host, table, engine, call, open };
+}
+
+function errno(response: KernelWorkerResponse): number | undefined {
+  return response.ok ? undefined : response.errno;
+}
+
+function lane(laneId: number) {
+  const sab = new SharedArrayBuffer(LANE_TOTAL_BYTES);
+  const channel = new MessageChannel();
+  cleanup.push(() => channel.port2.close());
+  return { laneId, sab, doorbellPort: channel.port1 };
+}
+
+function laneReleased(sab: SharedArrayBuffer): boolean {
+  return Atomics.load(new Int32Array(sab, 0, 64), WORD_STATE) === LaneState.OWNER_LOST;
+}
+
+async function procNames(call: (body: Body) => Promise<KernelWorkerResponse>): Promise<string[]> {
+  const listed = await call({ type: "readdir", path: "/proc" });
+  if (!listed.ok) throw new Error(listed.message);
+  return (listed.result as { name: string }[]).map((entry) => entry.name);
+}
+
+test("spawnFds clones listed fds in order into a staged record pending under the sender's port", async () => {
+  const k = await kernel();
+  const first = await k.open("/a");
+  const second = await k.open("/b");
+  const response = await k.call({
+    type: "spawnFds",
+    parentPid: PARENT,
+    childPid: CHILD,
+    fds: [second, first],
+  });
+  expect(response).toMatchObject({ ok: true, result: [0, 1] });
+  const parent = k.table.requireProcess(PARENT);
+  const child = k.table.requireProcess(CHILD);
+  expect(child.fds.require(0).ofd).toBe(parent.fds.require(second).ofd);
+  expect(child.fds.require(1).ofd).toBe(parent.fds.require(first).ofd);
+  expect(parent.fds.require(first).ofd.refCount).toBe(2);
+  expect(child.staged).toBe(true);
+  expect(child.pendingPort).toBe(0);
+  expect(child.ppid).toBe(PARENT);
+  expect(child.caller).toEqual({ ...CALLER, pid: CHILD });
+  expect(child.caller.groups).not.toBe(parent.caller.groups);
+});
+
+test("spawnFds copies the kernel entry's rights and ignores any rights the request names", async () => {
+  const k = await kernel();
+  const fd = await k.open("/narrow", FD_RIGHT_READ | FD_RIGHT_STAT);
+  const widened = {
+    type: "spawnFds",
+    parentPid: PARENT,
+    childPid: CHILD,
+    fds: [fd],
+    rights: [-1n],
+  };
+  expect((await k.call(widened as Body)).ok).toBe(true);
+  expect(k.table.requireProcess(CHILD).fds.require(0).rights).toBe(FD_RIGHT_READ | FD_RIGHT_STAT);
+});
+
+test("a refused spawnFds retains nothing and leaves no record, not even a tombstone", async () => {
+  const k = await kernel();
+  const fd = await k.open("/kept");
+  const ofd = k.table.requireProcess(PARENT).fds.require(fd).ofd;
+  const pipe = createKernelPipe();
+  const pipeFd = k.table
+    .requireProcess(PARENT)
+    .fds.install(new CanonicalOfd({ kind: "pipe", end: pipe.write }));
+  const tooMany = Array.from({ length: MAX_OPEN_FDS_PER_PROCESS + 1 }, () => fd);
+  const refusals: [readonly number[], number][] = [
+    [[fd, 99], Errno.EBADF],
+    [[fd, pipeFd], Errno.EBADF],
+    [tooMany, Errno.EMFILE],
+  ];
+  for (const [fds, expected] of refusals) {
+    const response = await k.call({ type: "spawnFds", parentPid: PARENT, childPid: CHILD, fds });
+    expect(errno(response)).toBe(expected);
+    expect(ofd.refCount).toBe(1);
+    expect(k.table.getProcess(CHILD)).toBeUndefined();
+  }
+  // No tombstone: a create-mode attach for the same pid still succeeds.
+  const attach = await k.call({
+    type: "attachSpawnedLane",
+    ...lane(40),
+    pid: CHILD,
+    mode: "create",
+    parentPid: PARENT,
+    parentCaller: CALLER,
+  });
+  expect(attach.ok).toBe(true);
+});
+
+test("spawnFds refuses a pid in use and a parent that already exited", async () => {
+  const k = await kernel();
+  const fd = await k.open("/f");
+  k.table.createProcess({ pid: CHILD });
+  expect(
+    errno(await k.call({ type: "spawnFds", parentPid: PARENT, childPid: CHILD, fds: [fd] })),
+  ).toBe(Errno.EEXIST);
+  expect(k.table.requireProcess(PARENT).fds.require(fd).ofd.refCount).toBe(1);
+  await k.call({ type: "exitProcess", pid: PARENT });
+  expect(
+    errno(await k.call({ type: "spawnFds", parentPid: PARENT, childPid: 12, fds: [fd] })),
+  ).toBe(Errno.ESRCH);
+  expect(k.table.getProcess(12)).toBeUndefined();
+});
+
+test("a committed clone outlives its source's exit and shares its offset", async () => {
+  const k = await kernel();
+  const fd = await k.open("/kept");
+  expect(
+    (await k.call({ type: "spawnFds", parentPid: PARENT, childPid: CHILD, fds: [fd] })).ok,
+  ).toBe(true);
+  const source = k.table.requireProcess(PARENT).fds.require(fd).ofd;
+  if (source.resource.kind !== "vfs") throw new Error("expected a file");
+  await source.resource.file.write(new TextEncoder().encode("still here"));
+  const ofd = k.table.requireProcess(CHILD).fds.require(0).ofd;
+  await k.call({ type: "exitProcess", pid: PARENT });
+  expect(ofd.isClosed).toBe(false);
+  expect(ofd.refCount).toBe(1);
+  if (ofd.resource.kind !== "vfs") throw new Error("expected a file");
+  expect(await ofd.resource.file.seek(0n, "current")).toBe(10n);
+  const bytes = new Uint8Array(10);
+  await ofd.resource.file.read(bytes, { offset: 0n });
+  expect(new TextDecoder().decode(bytes)).toBe("still here");
+});
+
+test("adopt attaches a lane to a pending record, keeps its caller and exit releases the lane", async () => {
+  const k = await kernel();
+  const fd = await k.open("/f");
+  await k.call({ type: "spawnFds", parentPid: PARENT, childPid: CHILD, fds: [fd] });
+  const stranger: CallerContext = { uid: 1, gid: 1, groups: [], pid: PARENT, umask: 0 };
+  const attached = lane(41);
+  const attach = await k.call({
+    type: "attachSpawnedLane",
+    ...attached,
+    pid: CHILD,
+    mode: "adopt",
+    parentPid: PARENT,
+    parentCaller: stranger,
+  });
+  expect(attach.ok).toBe(true);
+  const child = k.table.requireProcess(CHILD);
+  expect(child.pendingPort).toBeUndefined();
+  expect(child.caller).toEqual({ ...CALLER, pid: CHILD });
+  expect(laneReleased(attached.sab)).toBe(false);
+  // The rollback of a staged exec is this exit: it releases the lane registration too.
+  await k.call({ type: "exitProcess", pid: CHILD });
+  expect(laneReleased(attached.sab)).toBe(true);
+});
+
+test("adopt refuses a missing or exited record and releases the lane registration", async () => {
+  const k = await kernel();
+  const fd = await k.open("/f");
+  const missing = lane(42);
+  const refused = await k.call({
+    type: "attachSpawnedLane",
+    ...missing,
+    pid: CHILD,
+    mode: "adopt",
+    parentPid: PARENT,
+    parentCaller: CALLER,
+  });
+  expect(errno(refused)).toBe(Errno.ESRCH);
+  expect(laneReleased(missing.sab)).toBe(true);
+  await k.call({ type: "spawnFds", parentPid: PARENT, childPid: CHILD, fds: [fd] });
+  await k.call({ type: "exitProcess", pid: CHILD });
+  const exited = lane(43);
+  const late = await k.call({
+    type: "attachSpawnedLane",
+    ...exited,
+    pid: CHILD,
+    mode: "adopt",
+    parentPid: PARENT,
+    parentCaller: CALLER,
+  });
+  expect(errno(late)).toBe(Errno.ESRCH);
+  expect(laneReleased(exited.sab)).toBe(true);
+});
+
+test("create keeps the parent's exact caller after the parent exits and refuses a tombstone", async () => {
+  const k = await kernel();
+  await k.call({ type: "exitProcess", pid: PARENT });
+  const first = await k.call({
+    type: "attachSpawnedLane",
+    ...lane(44),
+    pid: CHILD,
+    mode: "create",
+    parentPid: PARENT,
+    parentCaller: CALLER,
+  });
+  expect(first.ok).toBe(true);
+  const child = k.table.requireProcess(CHILD);
+  expect(child.caller).toEqual({
+    uid: 1000,
+    gid: 1000,
+    groups: [27, 44],
+    pid: CHILD,
+    umask: 0o022,
+  });
+  expect(child.staged).toBe(true);
+  expect(child.pendingPort).toBeUndefined();
+  await k.call({ type: "exitProcess", pid: CHILD });
+  const late = lane(45);
+  const revived = await k.call({
+    type: "attachSpawnedLane",
+    ...late,
+    pid: CHILD,
+    mode: "create",
+    parentPid: PARENT,
+    parentCaller: CALLER,
+  });
+  expect(errno(revived)).toBe(Errno.EEXIST);
+  expect(laneReleased(late.sab)).toBe(true);
+  expect(k.table.getProcess(CHILD)).toBeUndefined();
+});
+
+test("procfs hides a staged record from listing, lookup and exe until it is published", async () => {
+  const k = await kernel();
+  const fd = await k.open("/f");
+  const pid = String(CHILD);
+  const hidden = async () => {
+    expect(await procNames(k.call)).not.toContain(pid);
+    expect(errno(await k.call({ type: "stat", path: `/proc/${pid}` }))).toBe(Errno.ENOENT);
+    expect(errno(await k.call({ type: "readlink", path: `/proc/${pid}/exe` }))).toBe(Errno.ENOENT);
+  };
+  await k.call({ type: "spawnFds", parentPid: PARENT, childPid: CHILD, fds: [fd] });
+  await hidden();
+  await k.call({
+    type: "attachSpawnedLane",
+    ...lane(46),
+    pid: CHILD,
+    mode: "adopt",
+    parentPid: PARENT,
+    parentCaller: CALLER,
+  });
+  await hidden();
+  expect((await k.call({ type: "publishProcess", pid: CHILD })).ok).toBe(true);
+  expect(await procNames(k.call)).toContain(pid);
+  expect((await k.call({ type: "stat", path: `/proc/${pid}` })).ok).toBe(true);
+  expect(await k.call({ type: "readlink", path: `/proc/${pid}/exe` })).toMatchObject({ ok: true });
+});
+
+test("a stale publish after exit does not revive the record", async () => {
+  const k = await kernel();
+  const fd = await k.open("/f");
+  await k.call({ type: "spawnFds", parentPid: PARENT, childPid: CHILD, fds: [fd] });
+  await k.call({ type: "exitProcess", pid: CHILD });
+  expect((await k.call({ type: "publishProcess", pid: CHILD })).ok).toBe(true);
+  expect(k.table.getProcess(CHILD)).toBeUndefined();
+  expect(await procNames(k.call)).not.toContain(String(CHILD));
+});
+
+async function boundPort(k: Awaited<ReturnType<typeof kernel>>) {
+  const channel = new MessageChannel();
+  cleanup.push(() => channel.port2.close());
+  const bound = await k.call({ type: "bindSpawnPort", port: channel.port1 });
+  if (!bound.ok) throw new Error(bound.message);
+  const replies = new Map<number, (response: KernelWorkerResponse) => void>();
+  channel.port2.onmessage = (event: MessageEvent) => {
+    const response = event.data as KernelWorkerResponse;
+    replies.get(response.id)?.(response);
+  };
+  let next = 1000;
+  const send = (body: Body): Promise<KernelWorkerResponse> => {
+    const id = next++;
+    const reply = new Promise<KernelWorkerResponse>((resolve) => replies.set(id, resolve));
+    channel.port2.postMessage({ ...body, id });
+    return reply;
+  };
+  return { tag: bound.result as number, send };
+}
+
+test("a spawn port tags its pending records and the fence reaps them", async () => {
+  const k = await kernel();
+  const fd = await k.open("/f");
+  const owner = await boundPort(k);
+  const spawned = await owner.send({
+    type: "spawnFds",
+    parentPid: PARENT,
+    childPid: CHILD,
+    fds: [fd],
+  });
+  expect(spawned.ok).toBe(true);
+  expect(k.table.requireProcess(CHILD).pendingPort).toBe(owner.tag);
+  // The page's own pending record is not the port's to reap.
+  await k.call({ type: "spawnFds", parentPid: PARENT, childPid: 12, fds: [fd] });
+  const ofd = k.table.requireProcess(PARENT).fds.require(fd).ofd;
+  expect(ofd.refCount).toBe(3);
+  expect((await k.call({ type: "fenceSpawnPort", spawnPort: owner.tag })).ok).toBe(true);
+  expect(k.table.getProcess(CHILD)).toBeUndefined();
+  expect(k.table.getProcess(12)).toBeDefined();
+  expect(ofd.refCount).toBe(2);
+});
+
+test("a spawn port refuses requests beyond its own and everything after the fence", async () => {
+  const k = await kernel();
+  const fd = await k.open("/f");
+  const owner = await boundPort(k);
+  expect(errno(await owner.send({ type: "publishProcess", pid: PARENT }))).toBe(Errno.EBADF);
+  await k.call({ type: "fenceSpawnPort", spawnPort: owner.tag });
+  const late = await owner.send({
+    type: "spawnFds",
+    parentPid: PARENT,
+    childPid: CHILD,
+    fds: [fd],
+  });
+  expect(errno(late)).toBe(Errno.EBADF);
+  expect(k.table.getProcess(CHILD)).toBeUndefined();
+  expect(k.table.requireProcess(PARENT).fds.require(fd).ofd.refCount).toBe(1);
+});
+
+test("a spawnFds admitted before the fence lands wholly and is reaped by it", async () => {
+  const k = await kernel();
+  const fd = await k.open("/f");
+  const owner = await boundPort(k);
+  // Admitted on the port but still in flight when the fence arrives.
+  const admitted = k.host.handleRequest(
+    { id: 1, type: "spawnFds", parentPid: PARENT, childPid: CHILD, fds: [fd] },
+    owner.tag,
+  );
+  const fence = k.call({ type: "fenceSpawnPort", spawnPort: owner.tag });
+  expect((await admitted).response.ok).toBe(true);
+  expect((await fence).ok).toBe(true);
+  expect(k.table.getProcess(CHILD)).toBeUndefined();
+  expect(k.table.requireProcess(PARENT).fds.require(fd).ofd.refCount).toBe(1);
+});
+
+test("the fence acknowledges only after the port's in-flight descriptor release finishes", async () => {
+  const k = await kernel();
+  const closing = Promise.withResolvers<void>();
+  let closed = false;
+  const slow = {
+    mountId: "slow",
+    inode: 1n,
+    ptyHandle: undefined,
+    close: async () => {
+      await closing.promise;
+      closed = true;
+    },
+  } as unknown as VfsOpenFile;
+  const parent = k.table.requireProcess(PARENT);
+  const fd = parent.fds.install(new CanonicalOfd({ kind: "vfs", file: slow }));
+  const owner = await boundPort(k);
+  await owner.send({ type: "spawnFds", parentPid: PARENT, childPid: CHILD, fds: [fd] });
+  await parent.fds.close(fd);
+  // The exit is already releasing on the port when the fence arrives.
+  const exiting = k.host.handleRequest({ id: 2, type: "exitProcess", pid: CHILD }, owner.tag);
+  let acknowledged = false;
+  const fence = k.call({ type: "fenceSpawnPort", spawnPort: owner.tag }).then((response) => {
+    acknowledged = true;
+    return response;
+  });
+  for (let turn = 0; turn < 20; turn++) await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(acknowledged).toBe(false);
+  closing.resolve();
+  expect((await fence).ok).toBe(true);
+  expect(closed).toBe(true);
+  expect((await exiting).response.ok).toBe(true);
+});

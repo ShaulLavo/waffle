@@ -92,6 +92,31 @@ export type KernelWorkerRequest =
     }
   | { readonly id: number; readonly type: "detachLane"; readonly laneId: number }
   | { readonly id: number; readonly type: "exitProcess"; readonly pid: number }
+  /** Clone `fds` of live `parentPid` into a new staged record pending under the sending port. */
+  | {
+      readonly id: number;
+      readonly type: "spawnFds";
+      readonly parentPid: number;
+      readonly childPid: number;
+      readonly fds: readonly number[];
+    }
+  /** Attach a spawned lane: `adopt` a pending record, or `create` one for a pid never used. */
+  | {
+      readonly id: number;
+      readonly type: "attachSpawnedLane";
+      readonly laneId: number;
+      readonly pid: number;
+      readonly sab: SharedArrayBuffer;
+      readonly doorbellPort: MessagePort;
+      readonly mode: "adopt" | "create";
+      readonly parentPid: number;
+      readonly parentCaller: CallerContext;
+    }
+  | { readonly id: number; readonly type: "publishProcess"; readonly pid: number }
+  /** Bind another host port to this kernel; the result is the tag its pending records carry. */
+  | { readonly id: number; readonly type: "bindSpawnPort"; readonly port: MessagePort }
+  /** Refuse that port's later requests, join its admitted ones, then reap its pending records. */
+  | { readonly id: number; readonly type: "fenceSpawnPort"; readonly spawnPort: number }
   | { readonly id: number; readonly type: "stat"; readonly path: string; readonly follow?: boolean }
   | {
       readonly id: number;
