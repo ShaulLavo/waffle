@@ -1,8 +1,9 @@
 // Gate B statistic (design: Gates, part B). Runs the bench for a candidate and a baseline in
 // alternating pairs (ABBA order), then an A/A session of the baseline against itself. Each row's
 // statistic is the median of per-pair ratios, oriented so above 1 means the candidate is better.
-// The noise allowance is the largest deviation from 1 in the A/A session; a row passes at
-// 1 - allowance or better. Any rejected bench run rejects the session.
+// A row's noise allowance is the largest deviation from 1 in that row's A/A ratios; the row passes
+// at 1 - allowance or better. A row with no A/A ratios fails. Any rejected bench run rejects the
+// session. Run it on a held host: a shared host's noise widens every allowance.
 //
 //   bun conformance/bench/paired.ts --pairs 5 \
 //     --candidate "WAFFLE_RELAY_CONFORMANCE_SERVER=native WAFFLE_RELAY_SERVER_BIN=/path/to/bin" \
@@ -102,20 +103,28 @@ const median = (values: readonly number[]) => {
 
 const compared = session(candidate, baseline, "candidate/baseline");
 const aa = session(baseline, baseline, "A/A");
-const allowance = Math.max(
-  0,
-  ...Array.from(aa.values(), (values) => Math.max(...values.map((value) => Math.abs(value - 1)))),
-);
+const allowanceFor = (key: string) => {
+  const values = aa.get(key);
+  return values?.length ? Math.max(...values.map((value) => Math.abs(value - 1))) : undefined;
+};
 const rows = Array.from(compared, ([key, values]) => {
   const statistic = median(values);
-  return { row: key, ratios: values, median: statistic, pass: statistic >= 1 - allowance };
+  const allowance = allowanceFor(key);
+  const floor = allowance === undefined ? undefined : 1 - allowance;
+  return {
+    row: key,
+    ratios: values,
+    median: statistic,
+    allowance,
+    floor,
+    pass: floor !== undefined && statistic >= floor,
+  };
 });
 const report = {
   pairs,
   candidate,
   baseline,
   benchArgs,
-  noiseAllowance: allowance,
   aa: Object.fromEntries(aa),
   rows,
 };
@@ -125,6 +134,6 @@ if (output) writeFileSync(output, text);
 process.stdout.write(text);
 for (const row of rows)
   process.stderr.write(
-    `${row.pass ? "pass" : "FAIL"}  ${row.row}: median ${row.median.toFixed(3)} (floor ${(1 - allowance).toFixed(3)})\n`,
+    `${row.pass ? "pass" : "FAIL"}  ${row.row}: median ${row.median.toFixed(3)} (floor ${row.floor?.toFixed(3) ?? "no A/A"})\n`,
   );
 process.exit(rows.every((row) => row.pass) ? 0 : 1);

@@ -33,6 +33,11 @@ const stop = () => {
 };
 process.once("SIGINT", stop);
 process.once("SIGTERM", stop);
+// The harness holds stdin open. If it dies without stopping this server, exit instead of lingering.
+// Unref'd, so the watch never keeps a stopped server alive.
+process.stdin.once("end", () => process.exit(1));
+process.stdin.resume();
+(process.stdin as unknown as { unref?: () => void }).unref?.();
 void relay.tcp?.failure?.then((failure: { manualActionRequired: boolean }) => {
   if (failure.manualActionRequired) return;
   void relay.close().finally(() => process.exit(1));

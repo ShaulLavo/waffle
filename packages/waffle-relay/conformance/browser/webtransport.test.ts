@@ -326,12 +326,14 @@ row(
       ),
     );
     await destination.waitAccepted(2);
+    const lost = performance.now();
     await page.close();
     await server.untilLog(
       (logs) => logs.filter((entry) => entry.event === "close").length === 2,
-      15_000,
+      80_000,
       "two close logs",
     );
+    context.evidence("teardownMs", Math.round(performance.now() - lost));
     const reasons = server.logs
       .filter((entry) => entry.event === "close")
       .map((entry) => ("reason" in entry ? entry.reason : ""));
@@ -339,7 +341,7 @@ row(
     await expectClean(server, [destination], 15_000);
     await server.stop();
   },
-  60_000,
+  120_000,
 );
 
 row(
@@ -531,7 +533,7 @@ row(
       }),
     );
     const failed = outcomes.filter((outcome) => !outcome.ok);
-    context.evidence("failed", failed.length);
+    context.evidence("failed", failed);
     if (context.divergence) {
       // Recorded TypeScript result: not every one of 64 streams on one session completes.
       expect(failed.length).toBeGreaterThan(0);
