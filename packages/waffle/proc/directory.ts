@@ -589,18 +589,28 @@ function initializeDirectoryJob(
   atomicsStore(raw, 7, packedControl(job, rootPid));
   atomicsStore(raw, 8, packedControl(job, jobLifetime === "caller-fatal" ? 1 : 0));
 }
-/** Joining is the reservation's linearization point: readers see the job count only after
- * every fallible step, so a refused or failed spawn never makes the job look occupied. */
+function refuseCompletedDirectoryJob(count: number): void {
+  if (count <= 0) throw new ProcessError(ProcessErrno.CHILD, "job has completed or been collected");
+}
+/** Refuse a closing, completed or collected job before capacity can mask that terminal error. */
+function checkDirectoryJobJoinable(
+  directory: SharedArrayBuffer,
+  existing: ReturnType<typeof directoryJob>,
+): void {
+  checkDirectoryJobAdmission(directory, existing);
+  refuseCompletedDirectoryJob(controlLoad(existing.pending));
+}
+/** The count increment linearizes the join for readers of the published job count. It runs
+ * after every fallible step, so a refused or failed spawn never makes the job look occupied. */
 function joinDirectoryJob(
   directory: SharedArrayBuffer,
   existing: ReturnType<typeof directoryJob>,
 ): void {
-  // Recheck here, after row allocation, so a job that closed meanwhile is still refused.
+  // Check here, after row allocation, so a job that closed meanwhile is still refused.
   checkDirectoryJobAdmission(directory, existing);
   for (;;) {
     const count = controlLoad(existing.pending);
-    if (count <= 0)
-      throw new ProcessError(ProcessErrno.CHILD, "job has completed or been collected");
+    refuseCompletedDirectoryJob(count);
     if (controlCas(existing.pending, 0, count, count + 1) === count) return;
   }
 }
@@ -675,6 +685,7 @@ function reserveDirectoryProcessIntent(
       group = { slot: created.slot, rootPid };
     } else {
       existing = directoryJob(handle.directory, jobSlot, job);
+      checkDirectoryJobJoinable(handle.directory, existing);
       group = existing;
     }
     // Phase-2 rows are invisible to job and process readers until publication below.
