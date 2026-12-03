@@ -7,7 +7,7 @@ export const DEFAULT_TAKEOVER_GRACE_MS = 1_500;
 const DEFAULT_RELEASE_TIMEOUT_MS = 1_000;
 
 /** Why an owner kept its workspace: its final commit failed, or it declined to let go. */
-type Refusal = "flush-failed" | "declined";
+export type Refusal = "flush-failed" | "declined";
 
 export class TakeoverDeclinedError extends VfsErrnoError {
   readonly reason: Refusal | "unresponsive";
