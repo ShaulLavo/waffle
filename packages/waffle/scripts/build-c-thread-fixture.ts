@@ -16,6 +16,7 @@ const root = resolve(import.meta.dir, "../../..");
 const packageRoot = resolve(import.meta.dir, "..");
 const sourcePath = "packages/waffle/tests/fixtures/threads-c.c";
 const source = resolve(root, sourcePath);
+const sourceArgument = relative(packageRoot, source);
 const target = "wasm32-wasip1-threads";
 const sdkVersion = "34.0";
 const sdkLibcRevision = "2e6fb9d8ee0c";
@@ -236,9 +237,9 @@ function compiler(sdk: string, scratch: string): FixtureReceipt["compiler"] {
   const output = join(scratch, "probe.wasm");
   const depfile = join(scratch, "dependencies.d");
   if (!existsSync(depfile))
-    run([clang].concat(compileFlags, ["-MD", "-MF", depfile, "-fsyntax-only", source]));
+    run([clang].concat(compileFlags, ["-MD", "-MF", depfile, "-fsyntax-only", sourceArgument]));
   const command = [clang].concat(compileFlags, ["-MD", "-MF", depfile], linkFlags, [
-    source,
+    sourceArgument,
     "-o",
     output,
   ]);
@@ -265,7 +266,7 @@ function compiler(sdk: string, scratch: string): FixtureReceipt["compiler"] {
     clang,
     linker,
   ].concat(tracedCompilerInputs(tracedPaths, output, depfile), tracedLibraries(tracedPaths));
-  const clangVersion = run([clang, "--version"]);
+  const clangVersion = run([clang, "--version"]).replaceAll(`${sdk}/`, "$WASI_SDK_PATH/");
   const linkerVersion = run([linker, "--version"]);
   const depPaths = cThreadDependencyPaths(readFileSync(depfile, "utf8"), packageRoot).filter(
     (path) => path !== source,
@@ -310,7 +311,7 @@ export function buildCThreadFixtureForTest(directory: string): FixtureReceipt {
       compileFlags,
       ["-MD", "-MF", depfile],
       linkFlags,
-      [source, "-o", wasmPath],
+      [sourceArgument, "-o", wasmPath],
     );
     run(command);
     const wasm = readFileSync(wasmPath);

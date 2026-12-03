@@ -1,4 +1,8 @@
-import { readWaitRegistration, type CapturedWaitRegistration } from "../interrupt/wait.ts";
+import {
+  readWaitRegistration,
+  WAIT_REGISTRATION_WORDS,
+  type CapturedWaitRegistration,
+} from "../interrupt/wait.ts";
 import type { FileStat } from "../core/filesystem.ts";
 import {
   scheduleTimeout,
@@ -31,6 +35,11 @@ const bigint = BigInt;
 const MAX_SEQUENCE = 0x7fffffff;
 // A stat reply ends with three 64-bit times at bytes 48, 56 and 64.
 export const THREAD_LANE_BYTES = 72;
+export const THREAD_GUEST_CONTROL_LAYOUT = {
+  waits: WAIT_REGISTRATION_WORDS * Int32ArrayConstructor.BYTES_PER_ELEMENT,
+  signal: Int32ArrayConstructor.BYTES_PER_ELEMENT,
+  reply: THREAD_LANE_BYTES,
+} as const;
 export type ThreadRequest = ThreadOperation | { kind: "spawn"; startArg: number };
 export interface ThreadLaneTransfer {
   readonly port: MessagePort;

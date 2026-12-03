@@ -412,6 +412,7 @@ jobs:
               - "rust-toolchain.toml"
               - "packages/waffle/scripts/build-thread-fixture.ts"
               - "packages/waffle/scripts/threads-fixture-producer.test.ts"
+              - "packages/waffle/scripts/build-c-thread-fixture.ts"
               - "packages/waffle/scripts/build-memory-group-fixture.ts"
               - "packages/waffle/tooling/build-gpu-fixture.ts"
               - "packages/waffle/scripts/test-browser.ts"
@@ -1316,6 +1317,7 @@ jobs:
               - "rust-toolchain.toml"
               - "packages/waffle/scripts/build-thread-fixture.ts"
               - "packages/waffle/scripts/threads-fixture-producer.test.ts"
+              - "packages/waffle/scripts/build-c-thread-fixture.ts"
               - "packages/waffle/scripts/build-memory-group-fixture.ts"
               - "packages/waffle/tooling/build-gpu-fixture.ts"
               - "packages/waffle/scripts/test-browser.ts"
@@ -1631,6 +1633,18 @@ jobs:
       - name: Install Playwright browsers and system dependencies
         if: steps.select.outputs.browser == 'true'
         run: bunx playwright install --with-deps chromium firefox webkit
+      - name: Verify C pthread control debt in Chromium
+        if: steps.select.outputs.browser == 'true'
+        env:
+          WASI_SDK_PATH: ${{ runner.temp }}/wasi-sdk-34.0-x86_64-linux
+          PROCESS_SCRATCH_ROOT: ${{ runner.temp }}
+          C_THREADS_RUNTIME_PORT: "4189"
+        run: |
+          c_thread_root=$(mktemp -d "$RUNNER_TEMP/c-threads.XXXXXX")
+          trap 'rm -rf -- "$c_thread_root"' EXIT
+          export C_THREAD_FIXTURE_DIR="$c_thread_root/fixture"
+          bun packages/waffle/scripts/build-c-thread-fixture.ts "$C_THREAD_FIXTURE_DIR" >/dev/null
+          bun packages/waffle/tests/c-threads-runtime-browser-runner.ts --case pair chromium
       - name: Run complete browser matrix
         id: browser-tests
         if: steps.select.outputs.browser == 'true'

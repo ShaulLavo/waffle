@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { fileURLToPath } from "node:url";
 import { bytes } from "../memory/index.ts";
-import { cThreadControlDebt } from "./c-threads-runtime-browser.ts";
+import { cThreadControlDebt, threadGuestControlBytes } from "./c-threads-runtime-browser.ts";
 
 const directory = process.env.C_THREAD_FIXTURE_DIR;
 const runner = fileURLToPath(new URL("./c-threads-runtime-browser-runner.ts", import.meta.url));
@@ -47,14 +47,14 @@ for (const mode of ["pair", "repeat", "nested"]) {
 
 test("the C acceptance gate retains exact private control debts", () => {
   const snapshot: Parameters<typeof cThreadControlDebt>[0] = {
-    debtBytes: 240,
+    debtBytes: 3 * threadGuestControlBytes,
     holders: Array.from({ length: 3 }, () => ({
       label: "guest-control",
       scope: "worker",
       state: "debt",
-      declaredBytes: 80,
+      declaredBytes: threadGuestControlBytes,
       grownBytes: null,
-      shape: { kind: "fixed-buffer", length: bytes(80) },
+      shape: { kind: "fixed-buffer", length: bytes(threadGuestControlBytes) },
     })),
   };
   expect(cThreadControlDebt(snapshot, 2).passed).toBe(true);
@@ -62,7 +62,10 @@ test("the C acceptance gate retains exact private control debts", () => {
   expect(cThreadControlDebt({ ...snapshot, holders: snapshot.holders.slice(1) }, 2).passed).toBe(
     false,
   );
-  const changed = snapshot.holders.map((holder) => ({ ...holder, declaredBytes: 64 }));
+  const changed = snapshot.holders.map((holder) => ({
+    ...holder,
+    declaredBytes: threadGuestControlBytes + 1,
+  }));
   expect(cThreadControlDebt({ ...snapshot, holders: changed }, 2).passed).toBe(false);
   expect(cThreadControlDebt(snapshot, 16).passed).toBe(false);
 });

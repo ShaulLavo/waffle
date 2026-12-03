@@ -4,12 +4,17 @@ import { inspectThreadSource } from "../memory/declarations.js";
 import { adoptPipeRuntimeRoot, createThreadRuntime } from "./threads-runtime-host.js";
 import type { SharedMemorySnapshot } from "../memory/reservations.js";
 import { PipeController } from "../proc/pipes.js";
+import { THREAD_GUEST_CONTROL_LAYOUT } from "../thread/lane.js";
 
 export type CThreadsRuntimeMode = "pair" | "repeat" | "nested";
 export const cThreadArtifactSha256 =
-  "07cbf777fee58c8a7e24402cae839dc5fa74795034e1dc3662b1db7b24b59cf6";
+  "3f8429eaf1e1e54fbefb843e9777eff9eb9b4a7653fc14745f96120c5197fee7";
 export const cThreadReceiptSha256 =
-  "bb5f866e9ccd98a8ac5c47e87b64e5102741e64faabcdb7099f18b980608b140";
+  "cb19057a460797faae1b53252e5c2ae303fc699487b7dd76562e22a1a2c1d30d";
+export const threadGuestControlBytes = Object.values(THREAD_GUEST_CONTROL_LAYOUT).reduce(
+  (total, length) => total + length,
+  0,
+);
 
 const documentIdentity = Object.freeze({
   nonce: crypto.randomUUID(),
@@ -163,16 +168,16 @@ export function cThreadControlDebt(
 ) {
   const controlDebts = snapshot.holders.filter((holder) => holder.state === "debt");
   const passed =
-    snapshot.debtBytes === (expectedChildren + 1) * 80 &&
+    snapshot.debtBytes === (expectedChildren + 1) * threadGuestControlBytes &&
     controlDebts.length === expectedChildren + 1 &&
     controlDebts.every(
       (holder) =>
         holder.label === "guest-control" &&
         holder.scope === "worker" &&
-        holder.declaredBytes === 80 &&
+        holder.declaredBytes === threadGuestControlBytes &&
         holder.grownBytes === null &&
         holder.shape.kind === "fixed-buffer" &&
-        holder.shape.length === 80,
+        holder.shape.length === threadGuestControlBytes,
     );
   return { passed, controlDebts };
 }
