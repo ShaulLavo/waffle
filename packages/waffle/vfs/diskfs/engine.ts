@@ -158,18 +158,25 @@ interface Epoch {
   readonly outcome: Promise<CommitReceipt>;
   readonly resolve: (receipt: CommitReceipt) => void;
   readonly reject: (error: unknown) => void;
+  /** Resolves when the epoch stops being the working epoch: frozen or discarded. */
+  readonly retired: Promise<void>;
+  readonly retire: () => void;
 }
 
 function openEpoch(): Epoch {
   let resolve!: (receipt: CommitReceipt) => void;
   let reject!: (error: unknown) => void;
+  let retire!: () => void;
   const outcome = new Promise<CommitReceipt>((res, rej) => {
     resolve = res;
     reject = rej;
   });
+  const retired = new Promise<void>((res) => {
+    retire = res;
+  });
   // A rolled-back epoch nobody synced is not an unhandled failure.
   outcome.catch(() => undefined);
-  return { outcome, resolve, reject };
+  return { outcome, resolve, reject, retired, retire };
 }
 
 /** A frozen epoch whose root barrier is in flight. Mutations keep running while it waits. */
@@ -508,12 +515,26 @@ export class DiskfsDriver implements FilesystemDriver {
     let target: Epoch | undefined;
     for (;;) {
       const pending = target;
-      const step = await this.runSerializedCommit(() => this.syncStep(rollbacksAtCall, pending));
+      const turn = this.runSerializedCommit(() => this.syncStep(rollbacksAtCall, pending));
+      const step = await this.unlessRetired(turn, pending);
       if (step.kind === "done") return step.receipt;
       if (step.kind === "join") return this.awaitEpoch(step.epoch);
       target = step.target;
-      await step.barrier.epoch.outcome.catch(() => undefined);
+      // Wake when the barrier ahead settles, or as soon as another turn freezes the target.
+      await Promise.race([step.barrier.epoch.outcome.catch(() => undefined), step.target.retired]);
     }
+  }
+
+  /**
+   * A target that another turn freezes settles the sync on its own outcome, without waiting for
+   * the sync's queued turn (which may sit behind later publications). That turn then finds the
+   * target frozen and returns at once.
+   */
+  private unlessRetired(turn: Promise<SyncStep>, target: Epoch | undefined): Promise<SyncStep> {
+    if (!target) return turn;
+    turn.catch(() => undefined);
+    const join: SyncStep = { kind: "join", epoch: target };
+    return Promise.race([turn, target.retired.then(() => join)]);
   }
 
   /**
@@ -637,7 +658,6 @@ export class DiskfsDriver implements FilesystemDriver {
       this.openOrphanCount > 0 &&
       !this.readOnlyDriver &&
       !this.released &&
-      !this.closing &&
       !this.publicationFaulted &&
       (this.openRefs.get(inode) ?? 0) === 0 &&
       !this.hasActiveRevision(inode)
@@ -646,7 +666,8 @@ export class DiskfsDriver implements FilesystemDriver {
 
   /** Reclaim an unlinked inode after its last open handle or revision lease goes away. */
   private scheduleOrphanReclaim(inode: InodeId): void {
-    if (!this.canReclaimOrphan(inode)) return;
+    // Release refuses new work; a reclaim admitted earlier still runs before its final sync.
+    if (this.closing || !this.canReclaimOrphan(inode)) return;
     void this.runSerializedCommit(async () => {
       if (!this.canReclaimOrphan(inode)) return;
       await this.withOpRollback(() => this.reclaimOpenOrphanIfDead(inode));
@@ -1176,6 +1197,7 @@ export class DiskfsDriver implements FilesystemDriver {
     this.working.reject(
       new VfsErrnoError(Errno.EIO, "Commit failed; the writes this sync covers rolled back"),
     );
+    this.working.retire();
     this.working = openEpoch();
     for (const pbn of this.frozenAllocatedPbns) this.epochAllocatedPbns.add(pbn);
     this.frozenAllocatedPbns = new Set();
@@ -1364,6 +1386,15 @@ export class DiskfsDriver implements FilesystemDriver {
     return items;
   }
 
+  private sortedAllPendingItems(): ExtentWriteBatchItem[] {
+    const items = Array.from(this.pendingBlocks, ([pbn, bytes]) => ({
+      address: unpackPbn(pbn),
+      bytes,
+    }));
+    items.sort(compareWriteItems);
+    return items;
+  }
+
   private async writeItems(items: readonly ExtentWriteBatchItem[]): Promise<void> {
     if (items.length === 0) return;
     try {
@@ -1452,10 +1483,8 @@ export class DiskfsDriver implements FilesystemDriver {
         roots: this.roots,
       });
       this.pendingBlocks.set(rootPbn, root.rootPage);
-      carried = await writeDiskfsCommitData(
-        this.disk,
-        this.sortedPendingItems(Array.from(this.pendingBlocks.keys())),
-        (items) => this.writeItems(items),
+      carried = await writeDiskfsCommitData(this.disk, this.sortedAllPendingItems(), (items) =>
+        this.writeItems(items),
       );
     } catch (err) {
       this.rollbackToCommitted();
@@ -1488,6 +1517,7 @@ export class DiskfsDriver implements FilesystemDriver {
     };
     this.working = openEpoch();
     this.barrier = barrier;
+    barrier.epoch.retire();
     void this.landBarrier(root, carried, barrier, snapshot, options);
     return barrier;
   }

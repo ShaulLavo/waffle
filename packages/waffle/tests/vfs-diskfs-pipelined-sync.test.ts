@@ -9,6 +9,8 @@ class HeldBarrierDisk extends FaultingMemoryDisk {
   holding = false;
   /** Fail the root write of this numbered `publishRoot` call (1-based), once. */
   failPublishAt = 0;
+  /** Hold this numbered `publishRoot` call (1-based) until `releaseBarriers`. */
+  holdPublishAt = 0;
   /** Fail this numbered block batch write (1-based), once. */
   failBatchAt = 0;
   publishes = 0;
@@ -28,13 +30,13 @@ class HeldBarrierDisk extends FaultingMemoryDisk {
     bytes: Uint8Array,
     finalBatch?: readonly ExtentWriteBatchItem[],
   ): Promise<void> {
-    if (this.holding) {
+    const publish = ++this.publishes;
+    if (this.holding || publish === this.holdPublishAt) {
       const gate = new Promise<void>((resolve) => this.held.push(resolve));
       for (const notify of this.entered.splice(0)) notify();
       await gate;
     }
-    this.publishes++;
-    if (this.publishes === this.failPublishAt) this.faults.failMetaWrite = true;
+    if (publish === this.failPublishAt) this.faults.failMetaWrite = true;
     return super.publishRoot(expectedSequence, slot, bytes, finalBatch);
   }
 
@@ -495,8 +497,8 @@ describe("diskfs pipelined sync: root barriers run off the mutation path", () =>
     await drainMicrotasks();
     const landsB = driver.rotateFallbackSlot();
     const fails = driver.rotateFallbackSlot();
-    // Next publishes: A, B by the first rotation, then the second rotation.
-    disk.failPublishAt = disk.publishes + 3;
+    // A is already in publishRoot; next come B (first rotation) and the second rotation.
+    disk.failPublishAt = disk.publishes + 2;
     disk.releaseBarriers();
     const a = await first;
     await landsB;
@@ -550,5 +552,51 @@ describe("diskfs pipelined sync: root barriers run off the mutation path", () =>
     }
     ac.abort();
     expect(seen).toEqual([3n, 4n]);
+  });
+
+  test("a waiting sync settles when its epoch lands, not after later queued publications", async () => {
+    const disk = new HeldBarrierDisk();
+    const { driver, root } = await mount(disk);
+    await writeText(root, "a.txt", "a1");
+    disk.holding = true;
+    const first = driver.sync(0n);
+    await disk.barrierHeld();
+    await writeText(root, "b.txt", "b1");
+    const second = track(driver.sync(0n));
+    await drainMicrotasks();
+    const landsB = driver.rotateFallbackSlot();
+    const later = driver.rotateFallbackSlot();
+    // A is already in publishRoot; B (first rotation) lands, the second rotation's is held.
+    disk.holdPublishAt = disk.publishes + 2;
+    disk.releaseBarriers();
+    const a = await first;
+    await landsB;
+    await disk.barrierHeld();
+    await drainMicrotasks();
+    expect(second.settled()).toBe(true);
+    expect((await second.promise).commit).toBe(a.commit + 1n);
+    disk.releaseBarriers();
+    await later;
+  });
+
+  test("release still reclaims an orphan whose last reference dropped just before it", async () => {
+    const disk = new HeldBarrierDisk();
+    const { driver, root } = await mount(disk);
+    const fd = await root.open("gone.txt", { access: "write", create: true });
+    await fd.write(enc.encode("x"));
+    const ino = (await root.stat("gone.txt")).ino;
+    await root.unlink("gone.txt");
+    // Keep the chain busy so the reclaim queues behind a freeze, then release right away.
+    disk.holdingWrites = true;
+    const sync = driver.sync(0n);
+    await disk.writeHeld();
+    await fd.close();
+    const release = driver.release();
+    disk.releaseWrites();
+    await sync;
+    await release;
+    const reopened = await DiskfsDriver.open(disk.cloneAfterCrash({ readOnly: true }), {});
+    const caller = { pid: 1, uid: 0, gid: 0, umask: 0 };
+    expect(await errnoOf(reopened.getattr(caller, ino))).toBe(Errno.ENOENT);
   });
 });
