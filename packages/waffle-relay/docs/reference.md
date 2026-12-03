@@ -209,8 +209,9 @@ key names, so a misplaced secret is not echoed. An unknown key is reported by li
 
 **Resolution.** The Node server called `getaddrinfo`. The native server asks the system nameservers
 (or `tcp.resolver`) for A and AAAA together and reads the hosts file. It appends no search domain,
-because grant keys are exact names, and caches nothing between opens. The upstream resolver follows
-CNAMEs, and each family uses the addresses of its own record type from a NOERROR reply. "No records"
+because grant keys are exact names, and caches nothing between opens. A reply that holds only a CNAME
+is followed with a query for its target, and each family uses the addresses of its own record type
+from a NOERROR reply. "No records"
 (NXDOMAIN or NODATA) is an empty family. Any other outcome in either family (SERVFAIL, REFUSED, the
 resolver's own timeout, a malformed reply or another response code) fails the open with
 `dns-failed`, even when the other family answered, and so does an empty answer in both families.

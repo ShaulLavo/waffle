@@ -8,8 +8,8 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 use hickory_proto::op::{Message, OpCode, ResponseCode};
-use hickory_proto::rr::rdata::{A, AAAA};
-use hickory_proto::rr::{RData, Record, RecordType};
+use hickory_proto::rr::rdata::{A, AAAA, CNAME};
+use hickory_proto::rr::{Name, RData, Record, RecordType};
 use serde_json::json;
 use tokio::net::UdpSocket;
 use waffle_relay_server::admission::Admissions;
@@ -31,6 +31,8 @@ enum Reply {
     Slow(Duration, Vec<IpAddr>),
     /// No reply at all.
     Silent,
+    /// Only a CNAME to the given name, after a delay.
+    Alias(Duration, &'static str),
 }
 
 type Zone = HashMap<(String, RecordType), Reply>;
@@ -108,6 +110,16 @@ fn answer(
             addresses
         }
         Reply::Silent => return None,
+        Reply::Alias(wait, target) => {
+            delay = wait;
+            let target = Name::from_ascii(format!("{target}.")).unwrap();
+            message.add_answer(Record::from_rdata(
+                query.name().clone(),
+                60,
+                RData::CNAME(CNAME(target)),
+            ));
+            Vec::new()
+        }
     };
     message.add_answers(addresses.into_iter().map(|address| record(&query, address)));
     Some((message, delay))
@@ -355,6 +367,42 @@ async fn each_family_reads_only_its_own_record_type() {
     );
 }
 
+#[tokio::test]
+async fn a_cname_only_reply_is_followed_under_the_open_deadline() {
+    // The alias's replies hold only a CNAME; the target's address needs a second query. Each reply
+    // takes 150 ms, so both queries fit a 1 s budget but not a 200 ms one.
+    let late = Duration::from_millis(150);
+    let fixture = fixture(zone(&[
+        (
+            "alias.relay.test",
+            Reply::Alias(late, "target.relay.test"),
+            Reply::Alias(late, "target.relay.test"),
+        ),
+        (
+            "target.relay.test",
+            Reply::Slow(late, vec!["8.8.8.8".parse().unwrap()]),
+            Reply::Slow(late, Vec::new()),
+        ),
+    ]))
+    .await;
+    let relay = relay_with(&fixture, &["alias.relay.test"], 1000);
+    assert_eq!(
+        open(&relay, "alias.relay.test").await,
+        Ok("8.8.8.8:5432".into())
+    );
+    let queries = fixture.queries.lock().unwrap().clone();
+    assert!(
+        queries.contains(&("target.relay.test.".into(), RecordType::A)),
+        "the CNAME target was asked: {queries:?}"
+    );
+    let rushed = relay_with(&fixture, &["alias.relay.test"], 200);
+    assert_eq!(
+        open(&rushed, "alias.relay.test").await,
+        Err(TcpErrorCode::TargetTimeout)
+    );
+    assert_eq!(rushed.admissions.counts().active, 0);
+}
+
 /// Two fixture nameservers, both serving `name`'s zone with the given A replies (AAAA is empty).
 async fn pair(name: &str, first: Reply, second: Reply) -> (Fixture, Fixture) {
     let one = fixture(zone(&[(name, first.clone(), first_family(&first))])).await;
@@ -365,7 +413,7 @@ async fn pair(name: &str, first: Reply, second: Reply) -> (Fixture, Fixture) {
 /// The AAAA reply that goes with an A reply: the same failure, or an empty answer.
 fn first_family(reply: &Reply) -> Reply {
     match reply {
-        Reply::Answers(_) | Reply::Slow(..) | Reply::Coded(..) => ips(&[]),
+        Reply::Answers(_) | Reply::Slow(..) | Reply::Coded(..) | Reply::Alias(..) => ips(&[]),
         other => other.clone(),
     }
 }
