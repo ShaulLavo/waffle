@@ -1,11 +1,23 @@
 import { gzipSync } from "node:zlib";
 import { resolve, relative } from "node:path";
 import { expect, test } from "bun:test";
-import { checkCoreBudget, CORE_BUDGET_BYTES } from "../tooling/runtime-size";
+import { checkCoreBudget, CORE_BUDGET_BYTES, kernelWorkerFlows } from "../tooling/runtime-size";
 
 test("core gzip budget rejects every byte beyond its configured limit", () => {
   expect(() => checkCoreBudget(CORE_BUDGET_BYTES)).not.toThrow();
   expect(() => checkCoreBudget(CORE_BUDGET_BYTES + 1)).toThrow("by 1 B");
+});
+
+test("kernel-worker flow rows grow along each flow and stay within the emitted graph", async () => {
+  const flows = await kernelWorkerFlows();
+  for (const backend of [flows.idb, flows.opfs]) {
+    expect(backend.pageOnly).toBeGreaterThan(0);
+    expect(backend.firstRoot).toBeGreaterThanOrEqual(backend.pageOnly);
+    expect(backend.firstGuest).toBeGreaterThanOrEqual(backend.pageOnly);
+    expect(backend.firstGuest).toBeLessThan(flows.totalEmitted);
+    expect(backend.installUnion).toBeGreaterThan(backend.firstGuest);
+  }
+  expect(flows.idb.pageOnly).not.toBe(flows.opfs.pageOnly);
 });
 
 test("the full core keeps all exports without loading the process service", async () => {
