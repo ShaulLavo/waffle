@@ -1,5 +1,5 @@
 import { gzipSync } from "node:zlib";
-import { resolve } from "node:path";
+import { relative, resolve } from "node:path";
 
 // Measured with `bun run size` on Bun 1.4.4 (2026-12-03); KiB is bytes / 1024.
 // path_realpath, watch_next, path_probe, virtual /etc/machine-id, and advisory file locks:
@@ -61,18 +61,32 @@ async function bundle(entrypoint: string, independent = false): Promise<number> 
   return gzipSync(Buffer.from(await output.arrayBuffer()), { level: 9 }).length;
 }
 
-interface SplitGraph {
+// Split builds use the same flags as `bundle()` plus code splitting:
+// `Bun.build({ target: "browser", format: "esm", minify: true, splitting: true, metafile: true })`,
+// and every emitted `.js` chunk is measured with gzip level 9.
+export interface SplitGraph {
+  /** Gzip of every chunk the build emits. */
   readonly totalGzip: number;
   /**
-   * Gzip of every chunk statically reachable from the chunks that hold these source modules,
-   * given relative to the package root.
+   * Chunks loaded by the first entry point plus the named dynamic imports: the static
+   * (`import-statement`) closure of the entry chunk and of each output whose metafile
+   * `entryPoint` is a named module. A module that is already in the entry's static closure adds
+   * nothing. Any other module throws, because the worker never imports it by name.
    */
-  readonly closureGzip: (modules: readonly string[]) => number;
+  readonly flowChunks: (dynamicImports: readonly string[]) => ReadonlySet<string>;
+  /** Gzip of a set of chunks; each chunk counts once. */
+  readonly gzip: (chunks: ReadonlySet<string>) => number;
+  /** Source modules bundled into a chunk, relative to the build root. */
+  readonly inputs: (chunk: string) => readonly string[];
 }
 
-async function splitGraph(entrypoints: readonly string[]): Promise<SplitGraph> {
+/** Build `entrypoints` (relative to `root`) with code splitting and index the metafile. */
+export async function splitGraph(
+  entrypoints: readonly string[],
+  root = PACKAGE_ROOT,
+): Promise<SplitGraph> {
   const result = await Bun.build({
-    entrypoints: entrypoints.map((entry) => resolve(PACKAGE_ROOT, entry)),
+    entrypoints: entrypoints.map((entry) => resolve(root, entry)),
     target: "browser",
     format: "esm",
     minify: true,
@@ -81,28 +95,27 @@ async function splitGraph(entrypoints: readonly string[]): Promise<SplitGraph> {
   });
   if (!result.success || !result.metafile) throw new Error(result.logs.map(String).join("\n"));
   const outputs = result.metafile.outputs;
-  const sizesByKey = new Map<string, number>();
+  const gzipByChunk = new Map<string, number>();
   let totalGzip = 0;
   for (const output of result.outputs) {
     if (!output.path.endsWith(".js")) continue;
     const gz = gzipSync(Buffer.from(await output.arrayBuffer()), { level: 9 }).length;
     totalGzip += gz;
-    sizesByKey.set(output.path, gz);
-    sizesByKey.set(output.path.replace(/^\.\//, ""), gz);
+    gzipByChunk.set(output.path, gz);
+    gzipByChunk.set(output.path.replace(/^\.\//, ""), gz);
   }
+  const relativeToRoot = (path: string) => relative(root, resolve(path));
+  const chunkByEntry = new Map<string, string>();
   const chunkByModule = new Map<string, string>();
   for (const [key, output] of Object.entries(outputs)) {
-    for (const input of Object.keys(output.inputs)) chunkByModule.set(resolve(input), key);
+    if (output.entryPoint) chunkByEntry.set(relativeToRoot(output.entryPoint), key);
+    for (const input of Object.keys(output.inputs)) chunkByModule.set(relativeToRoot(input), key);
   }
-  const closureGzip = (modules: readonly string[]): number => {
-    const queue = modules.map((module) => {
-      const key = chunkByModule.get(resolve(PACKAGE_ROOT, module));
-      if (key === undefined) throw new Error(`${module} is not in the ${entrypoints[0]} build`);
-      return key;
-    });
+  const staticClosure = (seeds: readonly string[]): Set<string> => {
     const seen = new Set<string>();
+    const queue = seeds.slice();
     while (queue.length > 0) {
-      const key = queue.shift()!;
+      const key = queue.pop()!;
       if (seen.has(key)) continue;
       seen.add(key);
       for (const imp of outputs[key]?.imports ?? []) {
@@ -110,11 +123,34 @@ async function splitGraph(entrypoints: readonly string[]): Promise<SplitGraph> {
           queue.push(imp.path);
       }
     }
+    return seen;
+  };
+  const entry = entrypoints[0]!;
+  const entryChunk = chunkByEntry.get(entry);
+  if (entryChunk === undefined) throw new Error(`${entry} has no entry chunk`);
+  const eager = staticClosure([entryChunk]);
+  const flowChunks = (dynamicImports: readonly string[]): ReadonlySet<string> => {
+    const seeds = [entryChunk];
+    for (const module of dynamicImports) {
+      const chunk = chunkByEntry.get(module);
+      if (chunk !== undefined) {
+        seeds.push(chunk);
+        continue;
+      }
+      const holder = chunkByModule.get(module);
+      if (holder === undefined || !eager.has(holder))
+        throw new Error(`${module} is neither eager nor a dynamic entry of the ${entry} build`);
+    }
+    return staticClosure(seeds);
+  };
+  const gzip = (chunks: ReadonlySet<string>): number => {
     let sum = 0;
-    for (const key of seen) sum += sizesByKey.get(key) ?? 0;
+    for (const chunk of chunks) sum += gzipByChunk.get(chunk) ?? 0;
     return sum;
   };
-  return { totalGzip, closureGzip };
+  const inputs = (chunk: string): readonly string[] =>
+    Object.keys(outputs[chunk]?.inputs ?? {}).map(relativeToRoot);
+  return { totalGzip, flowChunks, gzip, inputs };
 }
 
 function checkIndependentBundle(entrypoint: string, metadata: Bun.BuildOutput["metafile"]): void {
@@ -126,14 +162,17 @@ function checkIndependentBundle(entrypoint: string, metadata: Bun.BuildOutput["m
   if (runtime.length) throw new Error(`${entrypoint} loaded runtime owners: ${runtime.join(", ")}`);
 }
 
-// Source modules whose chunks a kernel-worker flow loads. A flow row is the gzip of every chunk
-// statically reachable from those chunks, so moving a module behind `import()` moves its bytes
-// out of the flows that do not load it without editing this table.
+// The modules each kernel-worker request passes to `import()`. A row is the static closure of the
+// worker entry plus those dynamic entries (see `SplitGraph.flowChunks`). A module the worker
+// still bundles eagerly adds nothing, so making it lazy moves its bytes into the rows that load
+// it without editing this table. If a module here stops being an `import()` target, the tool
+// throws until the table names the new target.
 const KERNEL_WORKER = "browser/fs-worker.ts";
 const IDB_DISK = "vfs/diskfs/idb-disk.ts";
 const OPFS_DISK = "vfs/diskfs/opfs-disk.ts";
-// Spec §12 rooted handles and views: Sprockt's `RootedFilesystem` opens one at startup.
-const FIRST_ROOT = ["vfs/public/handles.ts", "vfs/ownership/runtime-view.ts"];
+// The `rootOpen` request: `openPublicRoot` and `PublicRootedHandle`. Scoped views
+// (`RuntimeViewHost`) belong to the separate `viewPort` request and are not in any row.
+const FIRST_ROOT = ["vfs/public/handles.ts"];
 // The guest syscall service, loaded once a process runs.
 const FIRST_GUEST = [
   "vfs/kernel/process-table.ts",
@@ -157,20 +196,19 @@ export interface KernelWorkerFlows {
   readonly totalEmitted: number;
 }
 
-export async function kernelWorkerFlows(): Promise<KernelWorkerFlows> {
-  const [worker, pageGzip, guestAdapterGzip] = await Promise.all([
-    splitGraph([KERNEL_WORKER]),
-    bundle(resolve(PACKAGE_ROOT, "browser/shared-fs.ts")),
-    bundle(resolve(PACKAGE_ROOT, "vfs/wasi/adapter.ts")),
-  ]);
+/** Flow rows from the kernel-worker split build and the single-file page and adapter sizes. */
+export function kernelWorkerFlows(
+  worker: SplitGraph,
+  singleFile: { readonly pageGzip: number; readonly guestAdapterGzip: number },
+): KernelWorkerFlows {
+  const row = (dynamicImports: readonly string[]) => worker.gzip(worker.flowChunks(dynamicImports));
   const backend = (disk: string): KernelWorkerBackendFlows => {
-    const pageOnly = [KERNEL_WORKER, disk];
-    const firstGuest = worker.closureGzip(pageOnly.concat(FIRST_GUEST));
+    const firstGuest = row(FIRST_GUEST.concat(disk));
     return {
-      pageOnly: worker.closureGzip(pageOnly),
-      firstRoot: worker.closureGzip(pageOnly.concat(FIRST_ROOT)),
+      pageOnly: row([disk]),
+      firstRoot: row(FIRST_ROOT.concat(disk)),
       firstGuest,
-      installUnion: firstGuest + pageGzip + guestAdapterGzip,
+      installUnion: firstGuest + singleFile.pageGzip + singleFile.guestAdapterGzip,
     };
   };
   return { idb: backend(IDB_DISK), opfs: backend(OPFS_DISK), totalEmitted: worker.totalGzip };
@@ -196,7 +234,8 @@ export async function runtimeSize(): Promise<{
     fsGzip,
     opfsWorkerGzip,
     kernelWorkerGzip,
-    kernelWorkerFlowsGzip,
+    kernelWorkerGraph,
+    pageGzip,
     persistentUnion,
     procGzip,
     workspacesGraph,
@@ -207,7 +246,8 @@ export async function runtimeSize(): Promise<{
     bundle(resolve(root, "vfs/wasi/adapter.ts")),
     bundle(resolve(root, "vfs/diskfs/opfs-io-worker.ts")),
     bundle(resolve(root, KERNEL_WORKER)),
-    kernelWorkerFlows(),
+    splitGraph([KERNEL_WORKER]),
+    bundle(resolve(root, "browser/shared-fs.ts")),
     splitGraph([
       KERNEL_WORKER,
       "browser/shared-fs.ts",
@@ -219,9 +259,13 @@ export async function runtimeSize(): Promise<{
     bundle(resolve(root, "workspaces.ts"), true),
     bundle(resolve(root, "preview/sw.ts"), true),
   ]);
+  const kernelWorkerFlowsGzip = kernelWorkerFlows(kernelWorkerGraph, {
+    pageGzip,
+    guestAdapterGzip: fsGzip,
+  });
   const persistentRuntimeUnionGzip = persistentUnion.totalGzip;
-  const workspacesEagerGzip = workspacesGraph.closureGzip(["workspaces.ts"]);
-  const workspacesOpenGzip = workspacesGraph.closureGzip(["workspaces.ts", IDB_DISK]);
+  const workspacesEagerGzip = workspacesGraph.gzip(workspacesGraph.flowChunks([]));
+  const workspacesOpenGzip = workspacesGraph.gzip(workspacesGraph.flowChunks([IDB_DISK]));
   const workspacesExportImportGzip = workspacesGraph.totalGzip;
   checkCoreBudget(coreGzip);
   checkBudget("vfs guest adapter", fsGzip, VFS_GUEST_BUDGET_BYTES);
