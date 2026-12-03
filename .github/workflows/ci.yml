@@ -694,7 +694,11 @@ jobs:
               bun "$reporter" reuse-network "$GITHUB_WORKSPACE/packages/waffle" "$PWD/packages/waffle"
               (cd packages/waffle && env -u WAFFLE_NETWORK_PREBUILT bun tooling/build-network.ts)
             )
-            bun "$reporter" measure "$scratch/tree/packages/waffle" > "$output"
+            local package="$scratch/tree/packages/waffle"
+            local source_reporter="$package/tooling/artifact-sizes.ts"
+            # Use the shared measurement recipe for commits before the reporter was introduced.
+            if [[ ! -f "$source_reporter" ]]; then source_reporter="$reporter"; fi
+            bun "$source_reporter" measure "$package" > "$output"
             git worktree remove --force "$scratch/tree"
           }
           bun "$reporter" measure "$GITHUB_WORKSPACE/packages/waffle" > "$current"

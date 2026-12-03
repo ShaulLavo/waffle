@@ -63,11 +63,13 @@ async function report(headPath: string, basePath?: string) {
     "| Artifact | Merge base (B) | PR head (B) | Delta (B) |",
     "| --- | ---: | ---: | ---: |",
   );
-  for (const [name, after] of head) {
-    const before = base.get(name);
-    if (before === undefined) throw new Error(`Missing merge-base measurement for ${name}`);
-    const delta = after - before;
-    lines.push(`| ${name} | ${before} | ${after} | ${delta > 0 ? "+" : ""}${delta} |`);
+  for (const label of new Set(Array.from(base.keys()).concat(Array.from(head.keys())))) {
+    const before = base.get(label);
+    const after = head.get(label);
+    const delta = (after ?? 0) - (before ?? 0);
+    lines.push(
+      `| ${label} | ${before ?? "—"} | ${after ?? "—"} | ${delta > 0 ? "+" : ""}${delta} |`,
+    );
   }
   return lines.join("\n");
 }
