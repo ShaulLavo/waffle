@@ -3,7 +3,7 @@
 import { expect } from "bun:test";
 import { launch } from "../launcher.ts";
 import { expectClean, row, within } from "../support/rows.ts";
-import { echo, refusedPort, silent, stalledAccept, target } from "../support/targets.ts";
+import { echo, refusedPort, silent, sink, stalledAccept, target } from "../support/targets.ts";
 import { mint } from "../support/token.ts";
 import { open } from "../support/websocket.ts";
 
@@ -70,6 +70,41 @@ row(
     } finally {
       await stalled.close();
     }
+  },
+);
+
+row(
+  "g2.ws.early-input-fast-target",
+  "DATA right behind the header on a target that accepts at once: protocol close, nothing delivered",
+  async (context) => {
+    const destination = await target(sink);
+    const server = await launch({ destinations: [destination.destination(HOST)] });
+    context.carrier("websocket");
+    // The payload follows the header in the same tick, so it reaches the relay before its reply
+    // whichever of the dial and the carrier read it polls first.
+    const opens = 8;
+    const closes: unknown[] = [];
+    for (let attempt = 0; attempt < opens; attempt++) {
+      const result = await open(
+        server,
+        { host: HOST, port: 9000 },
+        { afterHeader: (ws) => ws.send(Uint8Array.of(0, 1, 2, 3)) },
+      );
+      closes.push(result.ok ? "opened" : { code: result.code, close: result.close });
+      if (!result.ok) continue;
+      result.stream.terminate();
+      await result.stream.close();
+    }
+    context.evidence("closes", closes);
+    expect(closes).toEqual(
+      Array.from({ length: opens }, () => ({ code: "carrier-closed", close: 1008 })),
+    );
+    await expectClean(server, [destination]);
+    const delivered = destination.accepted.reduce((sum, connection) => sum + connection.bytes, 0);
+    expect(delivered).toBe(0);
+    await server.untilLog((logs) => logs.length === opens);
+    expect(server.logs.filter((entry) => entry.event === "open")).toEqual([]);
+    await server.stop();
   },
 );
 

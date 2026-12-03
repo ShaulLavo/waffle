@@ -24,7 +24,7 @@ use std::sync::atomic::Ordering;
 use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use futures_util::{Sink, SinkExt, Stream, StreamExt};
+use futures_util::{FutureExt, Sink, SinkExt, Stream, StreamExt};
 use http_body_util::Full;
 use hyper::body::{Bytes, Incoming};
 use hyper::header::{self, HeaderMap, HeaderValue};
@@ -318,6 +318,10 @@ async fn stream(ws: &mut Ws, relay: &Relay, logger: &Logger, record: &mut Record
         Err(outcome) => return outcome,
     };
     let (authorized, target) = opened;
+    // Input that arrived while the dial finished is still opening-phase input.
+    if let Err(end) = no_opening_input(ws) {
+        return Outcome::Ended(end);
+    }
     if authorized.remaining().is_none() {
         return Outcome::Refused(TcpErrorCode::TargetTimeout);
     }
@@ -366,6 +370,19 @@ async fn first_text(ws: &mut Ws) -> Result<String, End> {
     }
 }
 
+/// Reads whatever the carrier has ready without waiting. Before the success reply is handed over,
+/// only pings and pongs are allowed.
+fn no_opening_input(ws: &mut Ws) -> Result<(), End> {
+    while let Some(message) = ws.next().now_or_never() {
+        match message {
+            Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+            Some(Ok(Message::Close(_))) => return Err(End::PeerClosed("carrier-loss")),
+            other => return Err(carrier_failure(other)),
+        }
+    }
+    Ok(())
+}
+
 /// A message that is not allowed in its phase, or a failed read.
 fn carrier_failure(message: Option<Result<Message, WsError>>) -> End {
     match message {
@@ -389,11 +406,12 @@ async fn open(
     let mut learned = None;
     let mut opening = Box::pin(admit_and_dial(relay, header, reservation, &mut learned));
     let result = loop {
+        // Carrier input comes before a ready dial: a client sends nothing until the reply.
         let message = tokio::select! {
             biased;
             () = relay.shutdown.cancelled() => break Err(Outcome::Ended(SHUTDOWN)),
-            result = &mut opening => break result.map_err(Outcome::Refused),
             message = ws.next() => message,
+            result = &mut opening => break result.map_err(Outcome::Refused),
         };
         match message {
             Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}

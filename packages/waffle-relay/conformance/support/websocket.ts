@@ -18,6 +18,8 @@ export interface OpenOptions {
   readonly credit?: "auto" | "manual";
   /** Called before the header is sent, with the open socket. */
   readonly beforeHeader?: (ws: WebSocket) => void;
+  /** Called right after the (unfragmented) header is sent, before any reply can arrive. */
+  readonly afterHeader?: (ws: WebSocket) => void;
   readonly ms?: number;
 }
 
@@ -97,6 +99,7 @@ export function open(
       });
       if (!options.fragmented) {
         ws.send(header);
+        options.afterHeader?.(ws);
         return;
       }
       ws.send(header.slice(0, 7), { fin: false });
