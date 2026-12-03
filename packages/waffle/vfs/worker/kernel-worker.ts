@@ -8,7 +8,6 @@ import { validateRenameTrailingSlash } from "../engine-helpers.js";
 import { Errno, VfsErrnoError, isVfsErrnoError } from "../errno.js";
 import { KernelProcessTable } from "../kernel/process-table.js";
 import { RuntimeViewHost } from "../ownership/runtime-view.js";
-import { TakeoverDeclinedError } from "../ownership/takeover.js";
 import { ACCESS_EXEC, ACCESS_WRITE, checkInodeAccess } from "../permissions.js";
 import { ProcfsDriver } from "../procfs.js";
 import {
@@ -57,7 +56,7 @@ import {
   type HostWatchNotification,
   type KernelWorkerInitConfig,
   type KernelWorkerInitResult,
-  type KernelWorkerNotification,
+  type KernelEventSink,
   type KernelWorkerMountConfig,
   type KernelWorkerRequest,
   type KernelWorkerResponse,
@@ -68,7 +67,7 @@ import {
   type RemoteValue,
 } from "./protocol.js";
 import { SocketScopeRegistry, unlinkSocketEntry } from "./socket-scopes.js";
-import { WorkspaceTakeover, type MountedDiskHandle } from "./workspace-takeover.js";
+import { WorkspaceTakeover, askPageRelease, type MountedDiskHandle } from "./workspace-takeover.js";
 
 const DEFAULT_TMPFS_BUDGET_BYTES = 512 * 1024 * 1024;
 const MAX_WRITE_SYMLINK_HOPS = 40;
@@ -102,9 +101,6 @@ const UNJOINED_REQUESTS: ReadonlySet<KernelWorkerRequest["type"]> = new Set([
   "dispose",
   "cancelLockWaits",
 ]);
-
-/** Posts one notification to the page, moving `transfer` with it. */
-type KernelEventSink = (msg: KernelWorkerNotification, transfer?: Transferable[]) => void;
 
 type HandledRequest = {
   readonly response: KernelWorkerResponse;
@@ -1016,7 +1012,8 @@ export class VfsKernelWorkerHost {
     if (this.disposed) return;
     this.takeover ??= WorkspaceTakeover.serve({
       ownedDisks: () => this.mountedDisks.concat(Array.from(this.retiringDisks.keys())),
-      askRelease: (workspaces) => this.askRelease(workspaces),
+      askRelease: (workspaces) =>
+        askPageRelease(this.emitEvent, workspaces, this.config?.releaseTimeoutMs),
       quiesce: () => this.quiesceForTakeover(),
       resume: () => {
         this.takeoverLockWaits = new AbortController();
@@ -1024,42 +1021,6 @@ export class VfsKernelWorkerHost {
       },
       closeDisks: () => this.closeDisks(),
       reportLost: (message) => this.reportOwnerLost(message),
-    });
-  }
-
-  /**
-   * Ask the page, one workspace at a time, whether each of `workspaces` may go, while every disk
-   * stays open for its checkpoint. One deadline, `releaseTimeoutMs` from now, covers the whole
-   * round. A page without a release handler is not asked, and the result is false. The first
-   * answer other than `"release"`, or none by the deadline, declines the round and asks no further
-   * workspace.
-   */
-  private async askRelease(workspaces: readonly string[]): Promise<boolean> {
-    const timeoutMs = this.config?.releaseTimeoutMs;
-    if (timeoutMs === undefined) return false;
-    const expiresAt = Date.now() + timeoutMs;
-    for (const workspace of workspaces) await this.askReleaseOf(workspace, expiresAt);
-    return true;
-  }
-
-  /** One release request on its own reply port, closed once decided so a late answer is dropped. */
-  private askReleaseOf(workspace: string, expiresAt: number): Promise<void> {
-    const { port1: answers, port2: reply } = new MessageChannel();
-    const answered = Promise.withResolvers<unknown>();
-    answers.onmessage = (event: MessageEvent) => answered.resolve(event.data);
-    const timer = setTimeout(
-      () => answered.resolve("decline"),
-      Math.max(0, expiresAt - Date.now()),
-    );
-    this.emitEvent?.({ type: "release-request", workspace, expiresAt, reply }, [reply]);
-    return answered.promise.then((answer) => {
-      clearTimeout(timer);
-      answers.close();
-      if (answer === "release") return;
-      throw new TakeoverDeclinedError(
-        "declined",
-        `The owner of ${workspace} declined to release it`,
-      );
     });
   }
 

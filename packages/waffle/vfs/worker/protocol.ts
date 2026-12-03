@@ -301,6 +301,9 @@ export type KernelWorkerNotification =
   | HostOwnerLostNotification
   | HostReleaseRequestNotification;
 
+/** Posts one notification to the page, moving `transfer` with it. */
+export type KernelEventSink = (msg: KernelWorkerNotification, transfer?: Transferable[]) => void;
+
 export type KernelWorkerResponse =
   | { readonly id: number; readonly ok: true; readonly result?: unknown }
   | {

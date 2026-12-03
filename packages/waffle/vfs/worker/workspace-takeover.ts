@@ -8,6 +8,7 @@ import {
   type CoordinationChannel,
 } from "../ownership/takeover.js";
 import type { CommitReceipt } from "../types.js";
+import type { KernelEventSink } from "./protocol.js";
 
 /** A workspace disk under its exclusive lock, and how to close it and its I/O transport. */
 export interface MountedDiskHandle {
@@ -189,4 +190,41 @@ function lastCommitOf(driver: DiskfsDriver): Promise<CommitReceipt> {
   const receipt = driver.releaseReceipt;
   if (receipt) return Promise.resolve(receipt);
   return Promise.reject(new VfsErrnoError(Errno.EIO, "The volume's final commit failed"));
+}
+
+/**
+ * Ask the page, one workspace at a time, whether each of `workspaces` may go, while every disk
+ * stays open for its checkpoint. One deadline, `timeoutMs` from now, covers the whole round. A page
+ * without a release handler (no `timeoutMs`) is not asked, and the result is false. The first
+ * answer other than `"release"`, or none by the deadline, declines the round and asks no further
+ * workspace.
+ */
+export async function askPageRelease(
+  post: KernelEventSink | undefined,
+  workspaces: readonly string[],
+  timeoutMs: number | undefined,
+): Promise<boolean> {
+  if (timeoutMs === undefined) return false;
+  const expiresAt = Date.now() + timeoutMs;
+  for (const workspace of workspaces) await askReleaseOf(post, workspace, expiresAt);
+  return true;
+}
+
+/** One release request on its own reply port, closed once decided so a late answer is dropped. */
+function askReleaseOf(
+  post: KernelEventSink | undefined,
+  workspace: string,
+  expiresAt: number,
+): Promise<void> {
+  const { port1: answers, port2: reply } = new MessageChannel();
+  const answered = Promise.withResolvers<unknown>();
+  answers.onmessage = (event: MessageEvent) => answered.resolve(event.data);
+  const timer = setTimeout(() => answered.resolve("decline"), Math.max(0, expiresAt - Date.now()));
+  post?.({ type: "release-request", workspace, expiresAt, reply }, [reply]);
+  return answered.promise.then((answer) => {
+    clearTimeout(timer);
+    answers.close();
+    if (answer === "release") return;
+    throw new TakeoverDeclinedError("declined", `The owner of ${workspace} declined to release it`);
+  });
 }
