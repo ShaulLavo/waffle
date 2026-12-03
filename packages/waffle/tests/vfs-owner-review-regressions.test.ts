@@ -282,8 +282,6 @@ test("P1 #4: a kernel Worker crash fences every call, lane and watch", async () 
   await fs.dispose();
 });
 
-// Opening an OPFS disk locks the process-wide OPFS handle budget, which vfs-diskfs-1a configures
-// before its first open, so this probe runs in its own process.
 const OPFS_LOST_PROBE = `
 const { OpfsExtentDisk } = await import(process.argv[1]);
 const settle = (promise) => promise.then(() => "resolved", (error) => error.errno);
