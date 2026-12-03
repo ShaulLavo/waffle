@@ -214,8 +214,11 @@ CNAMEs, and each family uses the addresses of its own record type from a NOERROR
 (NXDOMAIN or NODATA) is an empty family. Any other outcome in either family (SERVFAIL, REFUSED, the
 resolver's own timeout, a malformed reply or another response code) fails the open with
 `dns-failed`, even when the other family answered, and so does an empty answer in both families.
-With the system configuration, the resolver honours the `timeout` and `attempts` options in
-`resolv.conf`, where `attempts` counts every query including the first. The whole resolution also
+After the hosts file, the resolver asks the nameservers one at a time, in order. Each attempt sends
+one query to each nameserver and waits up to `timeout` for it, and moves to the next nameserver only
+after a failure: no reply in time, SERVFAIL, NOTIMP or REFUSED. NXDOMAIN is an answer. With the
+system configuration, `timeout` (capped at 30 seconds), `attempts` (capped at 5) and `edns0` come
+from `resolv.conf`, as resolv.conf(5) defines them; `tcp.resolver` uses 5 seconds and 2 attempts. The whole resolution also
 runs under the open's `connectTimeoutMs` budget: a lookup still unfinished when the budget runs out,
 or finishing at that moment, ends the open with `target-timeout`, and what remains of the budget
 carries over to the dial.

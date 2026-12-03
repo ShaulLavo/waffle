@@ -14,24 +14,25 @@
 //! address is classified, so a broken chain can only lead to an address the relay would accept
 //! anyway, or to a denial.
 //!
-//! The native resolver reads the system nameservers (or `tcp.resolver`) and the hosts file. It
-//! applies no search domains, because grant keys are exact names, and keeps no cache across opens.
-//! With the system configuration it honours `resolv.conf`'s `timeout` and `attempts` with their
-//! resolv.conf(5) meaning: `attempts` counts every query sent to the nameservers, including the
-//! first.
+//! The native resolver reads the hosts file, then asks the system nameservers (or `tcp.resolver`)
+//! in order, as [`Retry`] describes, following resolv.conf(5) for `timeout`, `attempts` and
+//! `edns0`. It applies no search domains, because grant keys are exact names, and keeps no cache
+//! across opens. The open's deadline bounds the whole resolution and wins over any retry.
 
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
+use std::time::Duration;
 
-use hickory_resolver::config::{
-    ConnectionConfig, NameServerConfig, ResolveHosts, ResolverConfig, ResolverOpts,
-};
+use futures_util::{Stream, StreamExt};
+use hickory_resolver::Hosts;
+use hickory_resolver::config::ResolverConfig;
 use hickory_resolver::net::runtime::TokioRuntimeProvider;
-use hickory_resolver::net::{DnsError, NetError};
-use hickory_resolver::proto::op::ResponseCode;
-use hickory_resolver::proto::rr::RecordType;
+use hickory_resolver::net::tcp::TcpClientStream;
+use hickory_resolver::net::udp::UdpClientStream;
+use hickory_resolver::net::{DnsError, DnsHandle, NetError};
+use hickory_resolver::proto::op::{DnsRequestOptions, DnsResponse, Query, ResponseCode};
+use hickory_resolver::proto::rr::{Name, Record, RecordType};
 use hickory_resolver::system_conf::read_system_conf;
-use hickory_resolver::{Resolver, TokioResolver};
 use tokio::time::Instant;
 
 use crate::address::is_public;
@@ -101,52 +102,92 @@ fn classify(answers: Vec<IpAddr>) -> Result<IpAddr, TcpErrorCode> {
     Ok(*first_v4.unwrap_or(&answers[0]))
 }
 
-/// hickory over tokio with the hosts file, no search list and no cache.
-pub struct SystemResolver {
-    inner: TokioResolver,
+/// How the native resolver retries, with resolv.conf(5)'s meaning and caps: each attempt sends one
+/// query to each nameserver in order, waiting up to `timeout` for each, and moves to the next
+/// nameserver only after the previous one failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Retry {
+    pub timeout: Duration,
+    pub attempts: u32,
 }
 
-impl SystemResolver {
-    /// `nameservers` replaces the system list when non-empty.
-    pub fn new(nameservers: &[SocketAddr]) -> Result<SystemResolver, String> {
-        let provider = TokioRuntimeProvider::default();
-        let mut builder = if nameservers.is_empty() {
-            let (config, options) =
-                read_system_conf().map_err(|error| format!("system resolver: {error}"))?;
-            let mut builder = Resolver::builder_with_config(config, provider);
-            *builder.options_mut() = system_options(options);
-            builder
-        } else {
-            let servers = nameservers.iter().map(nameserver).collect();
-            let mut builder =
-                Resolver::builder_with_config(ResolverConfig::from_name_servers(servers), provider);
-            *builder.options_mut() = ResolverOpts::default();
-            builder
-        };
-        let options = builder.options_mut();
-        options.cache_size = 0;
-        options.ndots = 0;
-        options.use_hosts_file = ResolveHosts::Always;
-        let inner = builder
-            .build()
-            .map_err(|error| format!("resolver: {error}"))?;
-        Ok(SystemResolver { inner })
+impl Retry {
+    /// resolv.conf(5)'s defaults, used for `tcp.resolver`.
+    pub const DEFAULT: Retry = Retry {
+        timeout: Duration::from_secs(5),
+        attempts: 2,
+    };
+
+    /// `options timeout:n attempts:n`, capped at 30 seconds and 5 attempts. A zero is raised to
+    /// one, as the system resolver does.
+    pub fn capped(timeout_seconds: u64, attempts: usize) -> Retry {
+        Retry {
+            timeout: Duration::from_secs(timeout_seconds.clamp(1, 30)),
+            attempts: attempts.clamp(1, 5) as u32,
+        }
     }
 }
 
-/// hickory parses `attempts` from resolv.conf as-is but counts it as retries after the first query,
-/// so `attempts:1` would send two. resolv.conf(5) counts every query, so one fewer retry matches it.
-fn system_options(mut options: ResolverOpts) -> ResolverOpts {
-    options.attempts = options.attempts.saturating_sub(1);
-    options
+/// The hosts file, then the nameservers in order, one query at a time, with no search list and no
+/// cache. hickory supplies the wire format and the UDP and TCP transports; its resolver's server
+/// pool is not used, because it queries servers in parallel and retransmits within a timeout.
+pub struct SystemResolver {
+    servers: Vec<SocketAddr>,
+    retry: Retry,
+    /// resolv.conf's `options edns0`.
+    edns0: bool,
+    hosts: Hosts,
 }
 
-fn nameserver(address: &SocketAddr) -> NameServerConfig {
-    let mut udp = ConnectionConfig::udp();
-    udp.port = address.port();
-    let mut tcp = ConnectionConfig::tcp();
-    tcp.port = address.port();
-    NameServerConfig::new(address.ip(), true, vec![udp, tcp])
+impl SystemResolver {
+    /// `nameservers` replaces the system list and its options when non-empty.
+    pub fn new(nameservers: &[SocketAddr]) -> Result<SystemResolver, String> {
+        if !nameservers.is_empty() {
+            return Ok(SystemResolver::with(nameservers.to_vec(), Retry::DEFAULT));
+        }
+        let (config, options) =
+            read_system_conf().map_err(|error| format!("system resolver: {error}"))?;
+        let servers = system_servers(&config);
+        let retry = Retry::capped(options.timeout.as_secs(), options.attempts);
+        let mut resolver = SystemResolver::with(servers, retry);
+        resolver.edns0 = options.edns0;
+        Ok(resolver)
+    }
+
+    /// The given nameservers and retry rule, with the system hosts file.
+    pub fn with(servers: Vec<SocketAddr>, retry: Retry) -> SystemResolver {
+        let hosts = Hosts::from_system().unwrap_or_default();
+        SystemResolver {
+            servers,
+            retry,
+            edns0: false,
+            hosts,
+        }
+    }
+}
+
+/// One address per configured nameserver, in file order. hickory lists a UDP and a TCP connection
+/// for each; both use the same address.
+fn system_servers(config: &ResolverConfig) -> Vec<SocketAddr> {
+    config
+        .name_servers()
+        .iter()
+        .map(|server| {
+            let port = server
+                .connections
+                .first()
+                .map_or(53, |connection| connection.port);
+            SocketAddr::new(server.ip, port)
+        })
+        .collect()
+}
+
+/// What one query to one nameserver decided.
+enum Step {
+    Done(Answer),
+    /// The nameserver failed (no reply in time, SERVFAIL, NOTIMP, REFUSED or a transport error):
+    /// try the next one.
+    Next,
 }
 
 impl Resolve for SystemResolver {
@@ -156,32 +197,97 @@ impl Resolve for SystemResolver {
             Family::V6 => RecordType::AAAA,
         };
         // A trailing dot makes the name fully qualified, so no search domain is appended.
-        let lookup = match self.inner.lookup(format!("{name}."), record_type).await {
-            Ok(lookup) => lookup,
-            Err(error) => return failed(&error),
-        };
-        if lookup.message().metadata.response_code != ResponseCode::NoError {
+        let Ok(name) = Name::from_ascii(format!("{name}.")) else {
             return Answer::Incomplete;
+        };
+        let query = Query::query(name, record_type);
+        if let Some(lookup) = self.hosts.lookup_static_host(&query) {
+            return Answer::Complete(addresses(lookup.answers(), record_type));
         }
-        let addresses = lookup
-            .answers()
-            .iter()
-            .filter(|record| record.record_type() == record_type)
-            .filter_map(|record| record.data.ip_addr())
-            .collect();
-        Answer::Complete(addresses)
+        for _ in 0..self.retry.attempts {
+            for &server in &self.servers {
+                let step = ask(server, &query, self.retry.timeout, self.edns0).await;
+                if let Step::Done(answer) = step {
+                    return answer;
+                }
+            }
+        }
+        Answer::Incomplete
     }
 }
 
-/// "No records" (NXDOMAIN or NODATA) is an empty family. Everything else leaves it unknown.
-fn failed(error: &NetError) -> Answer {
+/// One query over UDP with no retransmission, then over TCP if the reply was truncated, within
+/// `timeout` in all.
+async fn ask(server: SocketAddr, query: &Query, timeout: Duration, edns0: bool) -> Step {
+    let deadline = Instant::now() + timeout;
+    let mut options = DnsRequestOptions::default();
+    options.use_edns = edns0;
+    let provider = TokioRuntimeProvider::default();
+    let udp = UdpClientStream::builder(server, provider.clone())
+        .with_timeout(Some(timeout))
+        .with_max_retries(1)
+        .exchange();
+    let reply = udp.lookup(query.clone(), options);
+    let response = match first(reply, deadline).await {
+        Some(Ok(response)) if response.metadata.truncation => {
+            let tcp = TcpClientStream::exchange(server, None, timeout, None, provider);
+            let Ok(Ok(tcp)) = tokio::time::timeout_at(deadline, tcp).await else {
+                return Step::Next;
+            };
+            first(tcp.lookup(query.clone(), options), deadline).await
+        }
+        other => other,
+    };
+    match response {
+        Some(Ok(response)) => decide(&response, query.query_type()),
+        Some(Err(error)) => failed(&error),
+        None => Step::Next,
+    }
+}
+
+async fn first<S>(mut replies: S, deadline: Instant) -> Option<Result<DnsResponse, NetError>>
+where
+    S: Stream<Item = Result<DnsResponse, NetError>> + Unpin,
+{
+    tokio::time::timeout_at(deadline, replies.next())
+        .await
+        .ok()
+        .flatten()
+}
+
+/// NOERROR answers count, and NXDOMAIN is a definitive empty family. SERVFAIL, NOTIMP and REFUSED
+/// move to the next nameserver, as the system resolver does; any other code fails the lookup.
+fn decide(response: &DnsResponse, record_type: RecordType) -> Step {
+    match response.metadata.response_code {
+        ResponseCode::NoError => {
+            Step::Done(Answer::Complete(addresses(&response.answers, record_type)))
+        }
+        ResponseCode::NXDomain => Step::Done(Answer::Complete(Vec::new())),
+        ResponseCode::ServFail | ResponseCode::NotImp | ResponseCode::Refused => Step::Next,
+        _ => Step::Done(Answer::Incomplete),
+    }
+}
+
+/// hickory reports some replies as errors: "no records" (NXDOMAIN or NODATA) is an empty family,
+/// a refusal or server failure moves on, and anything else (a timeout, a transport error) moves on.
+fn failed(error: &NetError) -> Step {
     let NetError::Dns(DnsError::NoRecordsFound(records)) = error else {
-        return Answer::Incomplete;
+        return Step::Next;
     };
     match records.response_code {
-        ResponseCode::NXDomain | ResponseCode::NoError => Answer::Complete(Vec::new()),
-        _ => Answer::Incomplete,
+        ResponseCode::NXDomain | ResponseCode::NoError => Step::Done(Answer::Complete(Vec::new())),
+        ResponseCode::ServFail | ResponseCode::NotImp | ResponseCode::Refused => Step::Next,
+        _ => Step::Done(Answer::Incomplete),
     }
+}
+
+/// The addresses of the queried type; CNAMEs the upstream followed are skipped.
+fn addresses(records: &[Record], record_type: RecordType) -> Vec<IpAddr> {
+    records
+        .iter()
+        .filter(|record| record.record_type() == record_type)
+        .filter_map(|record| record.data.ip_addr())
+        .collect()
 }
 
 #[cfg(test)]
@@ -276,16 +382,28 @@ mod tests {
     }
 
     #[test]
-    fn resolv_conf_attempts_count_every_query() {
-        let parse = |text: &str| {
-            let (_, options) = hickory_resolver::system_conf::parse_resolv_conf(text).unwrap();
-            system_options(options)
-        };
-        let one = parse("nameserver 192.0.2.53\noptions timeout:2 attempts:1\n");
-        assert_eq!(one.timeout, std::time::Duration::from_secs(2));
-        assert_eq!(one.attempts, 0);
-        // The resolv.conf(5) default of two queries is one retry.
-        assert_eq!(parse("nameserver 192.0.2.53\n").attempts, 1);
+    fn resolv_conf_options_are_capped() {
+        assert_eq!(
+            Retry::capped(2, 1),
+            Retry {
+                timeout: Duration::from_secs(2),
+                attempts: 1
+            }
+        );
+        assert_eq!(
+            Retry::capped(60, 9),
+            Retry {
+                timeout: Duration::from_secs(30),
+                attempts: 5
+            }
+        );
+        assert_eq!(
+            Retry::capped(0, 0),
+            Retry {
+                timeout: Duration::from_secs(1),
+                attempts: 1
+            }
+        );
     }
 
     #[tokio::test]

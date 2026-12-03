@@ -5,6 +5,8 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use tokio::time::Instant;
+
 use hickory_proto::op::{Message, OpCode, ResponseCode};
 use hickory_proto::rr::rdata::{A, AAAA};
 use hickory_proto::rr::{RData, Record, RecordType};
@@ -14,7 +16,7 @@ use waffle_relay_server::admission::Admissions;
 use waffle_relay_server::destination::Target;
 use waffle_relay_server::error::TcpErrorCode;
 use waffle_relay_server::policy::{DestinationEntry, Limits, OpenRequest, Policy};
-use waffle_relay_server::resolver::SystemResolver;
+use waffle_relay_server::resolver::{Retry, SystemResolver};
 use waffle_relay_server::token::{self, TokenKey};
 
 const SECRET: [u8; 32] = [9; 32];
@@ -27,6 +29,8 @@ enum Reply {
     Coded(ResponseCode, Vec<IpAddr>),
     /// Answers sent after a delay shorter than the client's own query timeout.
     Slow(Duration, Vec<IpAddr>),
+    /// No reply at all.
+    Silent,
 }
 
 type Zone = HashMap<(String, RecordType), Reply>;
@@ -34,6 +38,8 @@ type Zone = HashMap<(String, RecordType), Reply>;
 struct Fixture {
     address: SocketAddr,
     queries: Arc<Mutex<Vec<(String, RecordType)>>>,
+    /// When each query arrived, in the same order.
+    arrivals: Arc<Mutex<Vec<Instant>>>,
     zone: Arc<Mutex<Zone>>,
 }
 
@@ -41,14 +47,18 @@ async fn fixture(zone: Zone) -> Fixture {
     let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
     let address = socket.local_addr().unwrap();
     let queries = Arc::new(Mutex::new(Vec::new()));
+    let arrivals = Arc::new(Mutex::new(Vec::new()));
     let zone = Arc::new(Mutex::new(zone));
-    let (log, records) = (queries.clone(), zone.clone());
+    let (log, records, times) = (queries.clone(), zone.clone(), arrivals.clone());
     tokio::spawn(async move {
         let mut buffer = [0u8; 4096];
         loop {
             let (length, peer) = socket.recv_from(&mut buffer).await.unwrap();
             let request = Message::from_vec(&buffer[..length]).unwrap();
-            let (reply, delay) = answer(&request, &log, &records);
+            times.lock().unwrap().push(Instant::now());
+            let Some((reply, delay)) = answer(&request, &log, &records) else {
+                continue;
+            };
             let socket = socket.clone();
             tokio::spawn(async move {
                 tokio::time::sleep(delay).await;
@@ -59,6 +69,7 @@ async fn fixture(zone: Zone) -> Fixture {
     Fixture {
         address,
         queries,
+        arrivals,
         zone,
     }
 }
@@ -67,7 +78,7 @@ fn answer(
     request: &Message,
     log: &Mutex<Vec<(String, RecordType)>>,
     zone: &Mutex<Zone>,
-) -> (Message, Duration) {
+) -> Option<(Message, Duration)> {
     let query = request.queries[0].clone();
     let key = (query.name().to_ascii(), query.query_type());
     log.lock().unwrap().push(key.clone());
@@ -96,9 +107,10 @@ fn answer(
             delay = wait;
             addresses
         }
+        Reply::Silent => return None,
     };
     message.add_answers(addresses.into_iter().map(|address| record(&query, address)));
-    (message, delay)
+    Some((message, delay))
 }
 
 fn record(query: &hickory_proto::op::Query, address: IpAddr) -> Record {
@@ -134,6 +146,11 @@ fn relay(fixture: &Fixture, names: &[&str]) -> Relay {
 }
 
 fn relay_with(fixture: &Fixture, names: &[&str], connect_timeout_ms: u32) -> Relay {
+    let resolver = SystemResolver::new(&[fixture.address]).unwrap();
+    relay_on(resolver, names, connect_timeout_ms)
+}
+
+fn relay_on(resolver: SystemResolver, names: &[&str], connect_timeout_ms: u32) -> Relay {
     let entries = names
         .iter()
         .map(|name| DestinationEntry {
@@ -160,7 +177,7 @@ fn relay_with(fixture: &Fixture, names: &[&str], connect_timeout_ms: u32) -> Rel
     Relay {
         admissions: Admissions::new(&policy.limits),
         policy,
-        resolver: SystemResolver::new(&[fixture.address]).unwrap(),
+        resolver,
         token,
     }
 }
@@ -336,4 +353,126 @@ async fn each_family_reads_only_its_own_record_type() {
         open(&relay, "crossed.relay.test").await,
         Ok("8.8.8.8:5432".into())
     );
+}
+
+/// Two fixture nameservers, both serving `name`'s zone with the given A replies (AAAA is empty).
+async fn pair(name: &str, first: Reply, second: Reply) -> (Fixture, Fixture) {
+    let one = fixture(zone(&[(name, first.clone(), first_family(&first))])).await;
+    let two = fixture(zone(&[(name, second.clone(), first_family(&second))])).await;
+    (one, two)
+}
+
+/// The AAAA reply that goes with an A reply: the same failure, or an empty answer.
+fn first_family(reply: &Reply) -> Reply {
+    match reply {
+        Reply::Answers(_) | Reply::Slow(..) | Reply::Coded(..) => ips(&[]),
+        other => other.clone(),
+    }
+}
+
+fn resolver(servers: &[&Fixture], attempts: u32) -> SystemResolver {
+    let retry = Retry {
+        timeout: Duration::from_secs(1),
+        attempts,
+    };
+    SystemResolver::with(servers.iter().map(|server| server.address).collect(), retry)
+}
+
+fn count(fixture: &Fixture) -> usize {
+    fixture.queries.lock().unwrap().len()
+}
+
+fn first_arrival(fixture: &Fixture) -> Instant {
+    fixture.arrivals.lock().unwrap()[0]
+}
+
+#[tokio::test]
+async fn the_next_nameserver_is_asked_only_after_the_previous_one_fails() {
+    // A silent first server: one query per family, and the second server hears nothing until the
+    // first one's timeout has passed.
+    let (silent, answering) = pair("seq.relay.test", Reply::Silent, ips(&["8.8.8.8"])).await;
+    let relay = relay_on(
+        resolver(&[&silent, &answering], 2),
+        &["seq.relay.test"],
+        10_000,
+    );
+    assert_eq!(
+        open(&relay, "seq.relay.test").await,
+        Ok("8.8.8.8:5432".into())
+    );
+    assert_eq!((count(&silent), count(&answering)), (2, 2));
+    let waited = first_arrival(&answering) - first_arrival(&silent);
+    assert!(
+        waited >= Duration::from_millis(990),
+        "second server asked after {waited:?}"
+    );
+
+    // A first server that refuses: the second is asked at once.
+    let (refusing, answering) = pair(
+        "refused.relay.test",
+        Reply::Code(ResponseCode::Refused),
+        ips(&["8.8.4.4"]),
+    )
+    .await;
+    let relay = relay_on(
+        resolver(&[&refusing, &answering], 2),
+        &["refused.relay.test"],
+        10_000,
+    );
+    assert_eq!(
+        open(&relay, "refused.relay.test").await,
+        Ok("8.8.4.4:5432".into())
+    );
+    assert_eq!((count(&refusing), count(&answering)), (2, 2));
+
+    // NXDOMAIN is an answer: the second server is never asked.
+    let (missing, answering) = pair(
+        "missing.relay.test",
+        Reply::Code(ResponseCode::NXDomain),
+        ips(&["8.8.4.4"]),
+    )
+    .await;
+    let relay = relay_on(
+        resolver(&[&missing, &answering], 2),
+        &["missing.relay.test"],
+        10_000,
+    );
+    assert_eq!(
+        open(&relay, "missing.relay.test").await,
+        Err(TcpErrorCode::DnsFailed)
+    );
+    assert_eq!((count(&missing), count(&answering)), (2, 0));
+}
+
+#[tokio::test]
+async fn every_attempt_asks_each_nameserver_once_and_then_fails() {
+    let (one, two) = pair(
+        "down.relay.test",
+        Reply::Code(ResponseCode::ServFail),
+        Reply::Silent,
+    )
+    .await;
+    let relay = relay_on(resolver(&[&one, &two], 2), &["down.relay.test"], 10_000);
+    let started = Instant::now();
+    assert_eq!(
+        open(&relay, "down.relay.test").await,
+        Err(TcpErrorCode::DnsFailed)
+    );
+    // Two attempts, two families: each server hears four queries, and the silent one costs a
+    // timeout per attempt.
+    assert_eq!((count(&one), count(&two)), (4, 4));
+    assert!(started.elapsed() >= Duration::from_millis(1990));
+}
+
+#[tokio::test]
+async fn the_open_deadline_wins_over_retries() {
+    // Five attempts over two silent servers would take ten seconds; the open's budget is 1.5 s.
+    let (one, two) = pair("slow.relay.test", Reply::Silent, Reply::Silent).await;
+    let relay = relay_on(resolver(&[&one, &two], 5), &["slow.relay.test"], 1500);
+    assert_eq!(
+        open(&relay, "slow.relay.test").await,
+        Err(TcpErrorCode::TargetTimeout)
+    );
+    assert_eq!((count(&one), count(&two)), (2, 2));
+    assert_eq!(relay.admissions.counts().active, 0);
 }
