@@ -4,11 +4,11 @@ import { launch } from "../launcher.ts";
 import { closeCodes } from "../contract.ts";
 import { expectClean, row, within } from "../support/rows.ts";
 import { PayloadCheck, newSeed, payload, payloadDigest } from "../support/payload.ts";
+import { meteredTarget } from "../support/metered.ts";
 import {
   digestAfterFin,
   echo,
   finFirst,
-  meteredTarget,
   push,
   resetAfterFirstByte,
   silent,
@@ -530,26 +530,31 @@ row(
       else await hold.release(1);
       state = await settle();
     }
-    // 2. The target drains the queue and frees a window of room, so each small message the client
-    // sends next is consumed whole. The withheld credit climbs in 8 KiB steps and must be handed
-    // over as soon as it reaches the quarter window, never held past it.
+    // 2. The target drains the queue and frees room, so each small message the client sends next
+    // is consumed whole; if one is not, the target reads again before the next. The withheld
+    // credit climbs in 8 KiB steps and must be handed over as soon as it reaches the quarter
+    // window, never held past it.
     while (state.queued > 0) {
       await hold.release(window);
       state = await settle();
     }
-    await hold.release(window);
-    state = await settle();
     const before = stream.creditFrames.length;
     const small = 8192;
     while (stream.creditFrames.length === before) {
       expect(state.pending).toBeLessThan(threshold);
-      await send(small);
+      if (state.queued > 0) await hold.release(window);
+      else await send(small);
       state = await settle();
     }
     const crossing = stream.creditFrames[before]!.bytes;
-    // 3. Leave a small queue behind the coming FIN, with the withheld credit plus the queue under
-    // the threshold, so nothing but the peer-FIN flush can credit the rest once it drains. The
-    // margin covers one in-flight message.
+    // 3. Fill the socket buffers between the relay and the target again. Then let the target
+    // read in small steps until a small queue is left behind the coming FIN, with the withheld
+    // credit plus the queue under the threshold, so nothing but the peer-FIN flush can credit the
+    // rest once it drains. The margin covers one in-flight message.
+    while (state.queued === 0) {
+      while (stream.sendCredit > 0) await send(Math.min(stream.sendCredit, step));
+      state = await settle();
+    }
     const margin = 16384;
     while (state.queued === 0 || state.pending + state.queued >= threshold - margin) {
       if (state.queued === 0) await send(Math.min(stream.sendCredit, small));

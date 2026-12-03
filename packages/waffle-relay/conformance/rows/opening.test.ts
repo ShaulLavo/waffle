@@ -5,7 +5,7 @@ import { launch } from "../launcher.ts";
 import { expectClean, row, within } from "../support/rows.ts";
 import { echo, refusedPort, silent, sink, stalledAccept, target } from "../support/targets.ts";
 import { mint } from "../support/token.ts";
-import { open } from "../support/websocket.ts";
+import { open, openWithEarlyInput } from "../support/websocket.ts";
 
 const HOST = "relay.conformance.test";
 
@@ -75,33 +75,28 @@ row(
 
 row(
   "g2.ws.early-input-fast-target",
-  "DATA right behind the header on a target that accepts at once: protocol close, nothing delivered",
+  "DATA in the header's socket write, on a target that accepts at once: protocol close, never dialled",
   async (context) => {
     const destination = await target(sink);
     const server = await launch({ destinations: [destination.destination(HOST)] });
     context.carrier("websocket");
-    // The payload follows the header in the same tick, so it reaches the relay before its reply
-    // whichever of the dial and the carrier read it polls first.
+    // The payload shares the header's socket write, so the relay reads it before it can reply,
+    // whichever of the dial and the carrier it polls first.
     const opens = 8;
     const closes: unknown[] = [];
     for (let attempt = 0; attempt < opens; attempt++) {
-      const result = await open(
+      const result = await openWithEarlyInput(
         server,
         { host: HOST, port: 9000 },
-        { afterHeader: (ws) => ws.send(Uint8Array.of(0, 1, 2, 3)) },
+        Uint8Array.of(0, 1, 2, 3),
       );
-      closes.push(result.ok ? "opened" : { code: result.code, close: result.close });
-      if (!result.ok) continue;
-      result.stream.terminate();
-      await result.stream.close();
+      closes.push("reply" in result ? result.reply : result);
     }
     context.evidence("closes", closes);
-    expect(closes).toEqual(
-      Array.from({ length: opens }, () => ({ code: "carrier-closed", close: 1008 })),
-    );
+    expect(closes).toEqual(Array.from({ length: opens }, () => ({ close: 1008 })));
+    // The early input is ready before the dial would start, so the target is never dialled.
     await expectClean(server, [destination]);
-    const delivered = destination.accepted.reduce((sum, connection) => sum + connection.bytes, 0);
-    expect(delivered).toBe(0);
+    expect(destination.accepted).toEqual([]);
     await server.untilLog((logs) => logs.length === opens);
     expect(server.logs.filter((entry) => entry.event === "open")).toEqual([]);
     await server.stop();
