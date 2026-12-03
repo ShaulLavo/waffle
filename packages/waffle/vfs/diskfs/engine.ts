@@ -24,6 +24,7 @@ import { CowBTree, type BTreeStorage } from "./btree.js";
 import {
   EXTENT_GROUP_DATA,
   EXTENT_GROUP_METADATA,
+  EXTENT_STATE_ACTIVE,
   decodeDirEntry,
   digestToHex,
   diskInodeToRecord,
@@ -188,6 +189,9 @@ export class DiskfsDriver implements FilesystemDriver {
   private droppedBlocksTotal = 0n;
   /** Reads holding working roots across awaits; a collection waits for those in flight. */
   private readonly reads = new ReadEpochs();
+  /** Page reads in flight per revision token: a released revision stays pinned until they settle. */
+  private readonly revisionReads = new Map<bigint, number>();
+  private readonly releasedWhileReading = new Set<bigint>();
 
   private activeSlot: 0 | 1;
   private commitSequence: bigint;
@@ -258,6 +262,7 @@ export class DiskfsDriver implements FilesystemDriver {
               usedBlocks: () => this.allocator.liveAllocatedBlocks,
               capacityBlocks: () => this.maxBlocks,
               liveBlocksAtLastGc: () => this.liveBlocksAtLastGc(),
+              hasEmptyExtents: () => this.hasEmptyExtents(),
               droppedBlocks: () => this.droppedBlocksTotal,
               wake: () => void this.runSerializedCommit(() => Promise.resolve()),
             },
@@ -327,6 +332,18 @@ export class DiskfsDriver implements FilesystemDriver {
     let live = 0n;
     for (const ext of this.allocator.listExtents()) live += BigInt(ext.liveBlocks);
     return live;
+  }
+
+  private hasEmptyExtents(): boolean {
+    return this.allocator
+      .listExtents()
+      .some(
+        (ext) =>
+          ext.extentId !== 0 &&
+          ext.state === EXTENT_STATE_ACTIVE &&
+          ext.liveBlocks === 0 &&
+          ext.allocatedBlocks > 0,
+      );
   }
 
   /** Run one bounded tracing GC cycle (§7.4), reclaiming unreachable blocks, tails, and empty extents. */
@@ -451,9 +468,13 @@ export class DiskfsDriver implements FilesystemDriver {
     startPage: bigint,
     pageCount: number,
   ): Promise<readonly Uint8Array[]> {
-    // A reader may release its revision while this read is in flight; the read epoch still holds
-    // the blocks until it settles.
-    const read = this.reads.enter();
+    const token = revision.revisionToken;
+    if (this.releasedWhileReading.has(token)) {
+      throw new VfsErrnoError(Errno.ESTALE, "Revision lease is not active");
+    }
+    // A reader may release its revision while this read is in flight: the pin, which collections
+    // trace and rollback respects, stays until the read settles.
+    this.revisionReads.set(token, (this.revisionReads.get(token) ?? 0) + 1);
     try {
       return await readPinnedRevisionPages(
         this.revisions,
@@ -463,8 +484,18 @@ export class DiskfsDriver implements FilesystemDriver {
         (ref, pinned) => this.readDataBlock(ref, pinned),
       );
     } finally {
-      this.reads.exit(read);
+      this.finishRevisionRead(token);
     }
+  }
+
+  private finishRevisionRead(token: bigint): void {
+    const remaining = (this.revisionReads.get(token) ?? 1) - 1;
+    if (remaining > 0) {
+      this.revisionReads.set(token, remaining);
+      return;
+    }
+    this.revisionReads.delete(token);
+    if (this.releasedWhileReading.delete(token)) this.dropRevision(token);
   }
 
   /** Cold 4 KiB block paging: reads ONLY the blocks touched by [offset, offset + into.length). */
@@ -520,10 +551,42 @@ export class DiskfsDriver implements FilesystemDriver {
 
   async apply(_context: CallerContext, tx: PreparedMutation): Promise<AppliedMutation> {
     this.assertWritable();
-    return this.runSerializedCommit(() => {
+    return this.runSerializedCommit(async () => {
       this.assertWritable();
-      return this.withOpRollback(() => applyDiskfsMutation(this.mutationHost(), tx));
+      const run = () => this.withOpRollback(() => applyDiskfsMutation(this.mutationHost(), tx));
+      try {
+        return await run();
+      } catch (error) {
+        if (!this.canCollectUnderPressure(error)) throw error;
+      }
+      await this.collectUnderPressure();
+      return run();
     });
+  }
+
+  /** An automatically collected volume answers a rolled-back `ENOSPC` with one collection. */
+  private canCollectUnderPressure(error: unknown): boolean {
+    if (!this.gcPacer || !(error instanceof VfsErrnoError) || error.errno !== Errno.ENOSPC) {
+      return false;
+    }
+    this.syncDiskFault();
+    return !this.released && !this.publicationFaulted;
+  }
+
+  /**
+   * Free the garbage below the pacing goals before retrying a write that ran out of space.
+   * Uncommitted work is committed first, exactly as a `sync()` would, so the collection's own
+   * commit carries nothing a failure could roll back.
+   */
+  private async collectUnderPressure(): Promise<void> {
+    const pacer = this.gcPacer!;
+    pacer.collectionStarted();
+    try {
+      if (this.hasUncommittedWork()) await this.commitInternal();
+      await this.runPacedCollection("quiet");
+    } finally {
+      pacer.collectionFinished("quiet");
+    }
   }
 
   private mutationHost(): DiskfsMutationHost {
@@ -618,9 +681,19 @@ export class DiskfsDriver implements FilesystemDriver {
   }
 
   releaseRevision(revision: ContentRoot): void {
-    const pinned = this.revisions.get(revision.revisionToken);
+    const token = revision.revisionToken;
+    if (!this.revisions.has(token) || this.releasedWhileReading.has(token)) return;
+    if (this.revisionReads.has(token)) {
+      this.releasedWhileReading.add(token);
+      return;
+    }
+    this.dropRevision(token);
+  }
+
+  private dropRevision(token: bigint): void {
+    const pinned = this.revisions.get(token);
     if (!pinned) return;
-    this.revisions.delete(revision.revisionToken);
+    this.revisions.delete(token);
     this.scheduleOrphanReclaim(pinned.inode);
   }
 
@@ -1015,6 +1088,8 @@ export class DiskfsDriver implements FilesystemDriver {
     await this.commitChain.catch(() => undefined);
     this.activeStages.clear();
     this.revisions.clear();
+    this.revisionReads.clear();
+    this.releasedWhileReading.clear();
     this.dataCache.clear();
     this.inodeCache.clear();
     this.pendingBlocks.clear();

@@ -173,8 +173,6 @@ class GatedReadDisk extends FaultingMemoryDisk {
 
 interface PausedRead {
   readonly result: Promise<Uint8Array>;
-  /** Runs once the read is held on disk I/O. */
-  readonly paused?: () => void;
 }
 
 /**
@@ -199,7 +197,6 @@ async function expectPausedReadSurvivesCollection(
   const read = start();
   await eventually(() => disk.pausedReads > 0, "the read to reach the disk");
   disk.gate = undefined;
-  read.paused?.();
 
   await writeFile(root, "f0.bin", fileBytes(0, 1));
   await root.sync();
@@ -239,6 +236,37 @@ async function readWholeFile(driver: DiskfsDriver, ino: bigint): Promise<Uint8Ar
   return into;
 }
 
+const HUGE_BLOCKS = 5000;
+
+/**
+ * Fill a whole data extent with one file, delete it, and write a much bigger one: the commit
+ * starts a busy collection, which frees the deleted file's blocks but leaves the extent they
+ * emptied in place.
+ */
+async function leaveEmptyExtentAfterBusyCollection(
+  driver: DiskfsDriver,
+  root: Root,
+): Promise<void> {
+  await writeFile(root, "big.bin", new Uint8Array(2048 * BLOCK_SIZE).fill(0x5c));
+  await root.sync();
+  await churn(root, 0);
+  await root.unlink("big.bin");
+  await writeFile(root, "huge.bin", new Uint8Array(HUGE_BLOCKS * BLOCK_SIZE).fill(0x6d));
+  await root.sync();
+  // The busy collection runs at the tail of that sync's turn; a second sync queues behind it.
+  await driver.sync(driver.currentMutationSeq());
+  const empty = driver
+    .listExtentStates()
+    .filter((ext) => ext.extentId !== 0 && ext.liveBlocks === 0);
+  expect(empty.map((ext) => ext.allocatedBlocks)).toContain(2048);
+}
+
+async function expectHuge(root: Root): Promise<void> {
+  await expectLive(root, 0);
+  const { bytes } = await root.readFile("huge.bin", { maxBytes: HUGE_BLOCKS * BLOCK_SIZE });
+  expect(bytes).toEqual(new Uint8Array(HUGE_BLOCKS * BLOCK_SIZE).fill(0x6d));
+}
+
 function joinPages(pages: readonly Uint8Array[]): Uint8Array {
   const out = new Uint8Array(pages.length * BLOCK_SIZE);
   pages.forEach((page, index) => out.set(page, index * BLOCK_SIZE));
@@ -274,13 +302,44 @@ describe("diskfs GC pacing: safety around writes, reads, capacity and release", 
   });
 
   test("a revision released while its read is in flight keeps its blocks until the read settles", async () => {
-    await expectPausedReadSurvivesCollection(async (driver, ino) => {
-      const revision = await driver.captureRevision(CONTEXT, ino);
-      return () => ({
-        result: driver.readPages(revision, 0n, FILE_BLOCKS).then(joinPages),
-        paused: () => driver.releaseRevision(revision),
-      });
+    const disk = new GatedReadDisk();
+    const { driver, root } = await mount(disk, false, true, {
+      dataCacheLimit: 0,
+      nodeCacheLimit: 0,
     });
+    await writeFile(root, "f0.bin", fileBytes(0, 0));
+    await root.sync();
+    const { inode } = (await driver.lookup(CONTEXT, driver.rootInode, ENCODER.encode("f0.bin")))!;
+    const revision = await driver.captureRevision(CONTEXT, inode.ino);
+
+    const gate = Promise.withResolvers<void>();
+    disk.gate = gate.promise;
+    const read = driver.readPages(revision, 0n, FILE_BLOCKS).then(joinPages);
+    await eventually(() => disk.pausedReads > 0, "the read to reach the disk");
+    disk.gate = undefined;
+    driver.releaseRevision(revision);
+    // The lease is closed for new reads at once.
+    await expect(driver.readPages(revision, 0n, 1)).rejects.toThrow("Revision lease is not active");
+
+    // Supersede, collect, and reuse the freed space while the read stays paused.
+    await writeFile(root, "f0.bin", fileBytes(0, 1));
+    await root.sync();
+    await writeFile(root, "f0.bin", fileBytes(0, 2));
+    await root.sync();
+    await driver.rotateFallbackSlot();
+    await driver.collectGarbage();
+    await writeFile(root, "f1.bin", fileBytes(1, 3));
+    await writeFile(root, "f2.bin", fileBytes(2, 3));
+    await root.sync();
+    gate.resolve();
+    expect(await read).toEqual(fileBytes(0, 0));
+
+    // Once the read settles the revision's blocks become garbage like any other.
+    const free = driver.freeBlockCount;
+    await driver.rotateFallbackSlot();
+    await driver.collectGarbage();
+    expect(driver.freeBlockCount).toBeGreaterThan(free);
+    await driver.release();
   });
 
   test("a quiet collection never invalidates an acknowledged stage append", async () => {
@@ -326,37 +385,56 @@ describe("diskfs GC pacing: safety around writes, reads, capacity and release", 
     await driver.release();
   });
 
-  test("a busy collection still leaves the quiet cleanup of a delete to run once idle", async () => {
-    // Delete a big file and write a bigger one in one epoch: the commit triggers a busy
-    // collection, which keeps empty extents. The quiet collection it owes must still run.
-    const workload = async (root: Root) => {
-      await churn(root, 0);
-      await writeFile(root, "big.bin", new Uint8Array(2100 * BLOCK_SIZE).fill(0x5c));
+  test("a write that needs garbage below the busy goal collects it instead of failing", async () => {
+    const { driver, root } = await mount(new FaultingMemoryDisk(), { idleMs: 60_000 }, true, {
+      maxBlocks: 1600n,
+    });
+    const fill = (blocks: number, value: number) => new Uint8Array(blocks * BLOCK_SIZE).fill(value);
+    for (let generation = 0; generation < 3; generation++) {
+      await writeFile(root, "big.bin", fill(600, generation + 1));
       await root.sync();
-      await root.unlink("big.bin");
-      await writeFile(root, "bigger.bin", new Uint8Array(2600 * BLOCK_SIZE).fill(0x6d));
+    }
+    for (let generation = 0; generation < 4; generation++) {
+      await writeFile(root, "small.bin", fill(70, generation + 10));
       await root.sync();
-    };
-    const referenceDisk = new FaultingMemoryDisk();
-    const reference = await mount(referenceDisk, false);
-    await workload(reference.root);
-    await reference.driver.rotateFallbackSlot();
-    await reference.driver.collectGarbage();
-    const settled = referenceDisk.totalStoredBlocks();
-    await reference.driver.release();
-
-    const disk = new FaultingMemoryDisk();
-    const { driver, root } = await mount(disk, { idleMs: 20 });
-    await workload(root);
-    await eventually(
-      () => disk.totalStoredBlocks() <= settled + 64,
-      `stored blocks to settle near ${settled}`,
+    }
+    await writeFile(root, "big.bin", fill(650, 0x7e));
+    await root.sync();
+    expect((await root.readFile("big.bin", { maxBytes: 650 * BLOCK_SIZE })).bytes).toEqual(
+      fill(650, 0x7e),
     );
-    await expectLive(root, 0);
-    expect((await root.readFile("bigger.bin", { maxBytes: 2600 * BLOCK_SIZE })).bytes).toEqual(
-      new Uint8Array(2600 * BLOCK_SIZE).fill(0x6d),
-    );
+    expect((await root.readFile("small.bin")).bytes).toEqual(fill(70, 13));
     await driver.release();
+  });
+
+  test("a busy collection's empty extents are deleted once idle, on the same mount", async () => {
+    const disk = new FaultingMemoryDisk();
+    const { driver, root } = await mount(disk, { idleMs: 50 });
+    await leaveEmptyExtentAfterBusyCollection(driver, root);
+    const afterBusy = disk.listDurableExtentIds().length;
+    await eventually(
+      () => disk.listDurableExtentIds().length < afterBusy,
+      "the owed quiet collection to delete an empty extent",
+    );
+    await expectHuge(root);
+    await driver.release();
+  });
+
+  test("a busy collection's empty extents are deleted once idle after a remount", async () => {
+    const disk = new FaultingMemoryDisk();
+    const first = await mount(disk, { idleMs: 60_000 });
+    await leaveEmptyExtentAfterBusyCollection(first.driver, first.root);
+    await first.driver.release();
+    const image = disk.cloneAfterCrash();
+    const afterBusy = image.listDurableExtentIds().length;
+
+    const second = await mount(image, { idleMs: 20 }, false);
+    await eventually(
+      () => image.listDurableExtentIds().length < afterBusy,
+      "a mount to delete the empty extent an earlier busy collection left",
+    );
+    await expectHuge(second.root);
+    await second.driver.release();
   });
 
   test("busy pacing keeps a small volume below its capacity", async () => {

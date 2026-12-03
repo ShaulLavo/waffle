@@ -43,6 +43,12 @@ export interface GcPacerHost {
   readonly droppedBlocks: () => bigint;
   /** Live blocks found by the last completed collection (persisted across remounts). */
   readonly liveBlocksAtLastGc: () => bigint;
+  /**
+   * Whether a persisted extent may hold no live blocks: a busy collection before the last
+   * unmount left it for a quiet one. Extents written since the last collection also qualify;
+   * the only cost is one quiet collection after the mount goes idle.
+   */
+  readonly hasEmptyExtents: () => boolean;
   /** A quiet collection came due with no commit chain turn to run it: start an empty turn. */
   readonly wake: () => void;
 }
@@ -74,7 +80,7 @@ export class GcPacer {
   private baseline = 0n;
   private droppedBaseline = 0n;
   private liveBlocks = 0n;
-  /** A quiet collection is owed whatever the growth: a busy one ran, or one was deferred. */
+  /** A quiet collection is owed whatever the growth: a busy one left empty extents, or one was deferred. */
   private quietOwed = false;
   /** A collection the volume should run at its next clean commit chain turn. */
   due: GcMode | undefined;
@@ -90,6 +96,7 @@ export class GcPacer {
     this.liveBlocks = this.host.liveBlocksAtLastGc();
     this.baseline = this.liveBlocks;
     this.droppedBaseline = this.host.droppedBlocks();
+    this.quietOwed = this.host.hasEmptyExtents();
     this.evaluate(false);
   }
 
