@@ -17,13 +17,30 @@ interface EpochControlRecord {
   readonly epoch: number;
 }
 
-function openDatabase(dbName: string, create: boolean): Promise<IDBDatabase> {
+function abortReason(signal: AbortSignal, fallback: string): Error {
+  if (signal.reason instanceof Error) return signal.reason;
+  return new VfsErrnoError(Errno.ECANCELED, fallback);
+}
+
+function openDatabase(dbName: string, create: boolean, signal?: AbortSignal): Promise<IDBDatabase> {
+  if (signal?.aborted) return Promise.reject(abortReason(signal, "IndexedDB open cancelled"));
   return new Promise((resolve, reject) => {
+    let settled = false;
     let rejectedMissing = false;
+    const finish = (cb: () => void) => {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener("abort", onAbort);
+      cb();
+    };
+    const onAbort = () => {
+      finish(() => reject(abortReason(signal!, "IndexedDB open cancelled")));
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
     const req = indexedDB.open(dbName, 1);
     req.onupgradeneeded = () => {
-      if (!create) {
-        rejectedMissing = true;
+      if (settled || !create) {
+        rejectedMissing = !settled && !create;
         req.transaction?.abort();
         return;
       }
@@ -32,13 +49,21 @@ function openDatabase(dbName: string, create: boolean): Promise<IDBDatabase> {
         db.createObjectStore(STORE_NAME);
       }
     };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => {
-      if (rejectedMissing) {
-        reject(new VfsErrnoError(Errno.ENOENT, `IndexedDB workspace "${dbName}" does not exist`));
+    req.onsuccess = () => {
+      if (settled) {
+        req.result.close();
         return;
       }
-      reject(req.error ?? new VfsErrnoError(Errno.EIO, "IndexedDB open failed"));
+      finish(() => resolve(req.result));
+    };
+    req.onerror = () => {
+      finish(() => {
+        if (rejectedMissing) {
+          reject(new VfsErrnoError(Errno.ENOENT, `IndexedDB workspace "${dbName}" does not exist`));
+          return;
+        }
+        reject(req.error ?? new VfsErrnoError(Errno.EIO, "IndexedDB open failed"));
+      });
     };
   });
 }
@@ -69,24 +94,41 @@ function runTx<T>(
     setResult: (value: T) => void,
     abortWith: (err: Error) => void,
   ) => void,
+  signal?: AbortSignal,
 ): Promise<T> {
+  if (signal?.aborted) return Promise.reject(abortReason(signal, "IndexedDB tx cancelled"));
   return new Promise<T>((resolve, reject) => {
     const tx = durability
       ? db.transaction(STORE_NAME, mode, { durability })
       : db.transaction(STORE_NAME, mode);
     let result!: T;
     let customError: Error | undefined;
+    let settled = false;
+    const finish = (cb: () => void) => {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener("abort", onAbort);
+      cb();
+    };
     const abortWith = (err: Error): void => {
       if (!customError) customError = err;
       try {
         tx.abort();
       } catch {}
     };
-    tx.oncomplete = () => resolve(result);
+    const onAbort = () => {
+      const err = abortReason(signal!, "IndexedDB tx cancelled");
+      abortWith(err);
+      finish(() => reject(err));
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+    tx.oncomplete = () => finish(() => resolve(result));
     tx.onerror = () =>
-      reject(customError ?? mapIdbError(tx.error, Errno.EIO, "IndexedDB tx failed"));
+      finish(() => reject(customError ?? mapIdbError(tx.error, Errno.EIO, "IndexedDB tx failed")));
     tx.onabort = () =>
-      reject(customError ?? mapIdbError(tx.error, Errno.ESTALE, "IndexedDB tx aborted"));
+      finish(() =>
+        reject(customError ?? mapIdbError(tx.error, Errno.ESTALE, "IndexedDB tx aborted")),
+      );
     try {
       body(
         tx.objectStore(STORE_NAME),
@@ -109,8 +151,10 @@ export interface IdbDiskOpenOptions {
   /** Test-only bypass for simulating split-brain epoch fencing; forbidden for normal opens. */
   readonly unsafeSkipWebLockForTest?: boolean;
   readonly onBusy?: "error" | "wait";
-  /** Cancels a waiting (`onBusy: "wait"`) lock acquisition; open rejects with its reason. */
+  /** Cancels open stages (lock wait, IndexedDB open, epoch fence); open rejects with its reason. */
   readonly signal?: AbortSignal;
+  /** Optional signal scoped strictly to lock acquisition (e.g. reload grace timeout). */
+  readonly lockSignal?: AbortSignal;
 }
 
 /**
@@ -158,13 +202,17 @@ export class IndexedDbExtentDisk implements ExtentDisk {
     const dbName = options.dbName ?? `waffle-diskfs-${options.workspaceId}`;
     const releaseLock = options.unsafeSkipWebLockForTest
       ? undefined
-      : await acquireWorkspaceLock(options.workspaceId, options.onBusy ?? "error", options.signal);
+      : await acquireWorkspaceLock(
+          options.workspaceId,
+          options.onBusy ?? "error",
+          options.lockSignal ?? options.signal,
+        );
     try {
-      const db = await openDatabase(dbName, create);
+      const db = await openDatabase(dbName, create, options.signal);
       try {
         // Section 8: even read-only sessions execute the adapter's ownership-epoch fence
         // (without changing filesystem data, roots, or lifecycle) and reject unknown control schema.
-        const epoch = await fenceOwnerEpoch(db, create);
+        const epoch = await fenceOwnerEpoch(db, create, options.signal);
         return new IndexedDbExtentDisk(dbName, db, epoch, readOnly, releaseLock);
       } catch (error) {
         db.close();
@@ -443,32 +491,38 @@ export class IndexedDbExtentDisk implements ExtentDisk {
   }
 }
 
-function fenceOwnerEpoch(db: IDBDatabase, create: boolean): Promise<number> {
-  return runTx<number>(db, "readwrite", "strict", (store, setResult, abortWith) => {
-    const req = store.get(["ctrl", "epoch"]);
-    req.onsuccess = () => {
-      const existing = req.result as EpochControlRecord | undefined;
-      if (existing === undefined && !create) {
-        abortWith(new VfsErrnoError(Errno.ENOENT, "IndexedDB workspace does not exist"));
-        return;
-      }
-      if (existing !== undefined && existing.schema !== ADAPTER_SCHEMA_V1) {
-        abortWith(
-          new CorruptDiskError(
-            "UNSUPPORTED_FORMAT",
-            `Unknown IndexedDB adapter control schema: ${String(existing.schema)}`,
-          ),
-        );
-        return;
-      }
-      const nextEpoch = (existing?.epoch ?? 0) + 1;
-      store.put({ schema: ADAPTER_SCHEMA_V1, epoch: nextEpoch } satisfies EpochControlRecord, [
-        "ctrl",
-        "epoch",
-      ]);
-      setResult(nextEpoch);
-    };
-  });
+function fenceOwnerEpoch(db: IDBDatabase, create: boolean, signal?: AbortSignal): Promise<number> {
+  return runTx<number>(
+    db,
+    "readwrite",
+    "strict",
+    (store, setResult, abortWith) => {
+      const req = store.get(["ctrl", "epoch"]);
+      req.onsuccess = () => {
+        const existing = req.result as EpochControlRecord | undefined;
+        if (existing === undefined && !create) {
+          abortWith(new VfsErrnoError(Errno.ENOENT, "IndexedDB workspace does not exist"));
+          return;
+        }
+        if (existing !== undefined && existing.schema !== ADAPTER_SCHEMA_V1) {
+          abortWith(
+            new CorruptDiskError(
+              "UNSUPPORTED_FORMAT",
+              `Unknown IndexedDB adapter control schema: ${String(existing.schema)}`,
+            ),
+          );
+          return;
+        }
+        const nextEpoch = (existing?.epoch ?? 0) + 1;
+        store.put({ schema: ADAPTER_SCHEMA_V1, epoch: nextEpoch } satisfies EpochControlRecord, [
+          "ctrl",
+          "epoch",
+        ]);
+        setResult(nextEpoch);
+      };
+    },
+    signal,
+  );
 }
 
 function verifyMetaAndPutRoot(

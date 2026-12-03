@@ -1,3 +1,4 @@
+import { Errno, VfsErrnoError } from "../errno.js";
 import { UnsupportedFormatError } from "./protocol.js";
 
 /** Object stores of the pre-Phase-5 `packages/waffle/fs/` IndexedDB workspace database. */
@@ -94,16 +95,60 @@ export async function rejectLegacyOpfsWorkspace(
   );
 }
 
+function abortError(signal: AbortSignal): Error {
+  if (signal.reason instanceof Error) return signal.reason;
+  return new VfsErrnoError(Errno.ECANCELED, "Legacy workspace probe cancelled");
+}
+
+function raceAbort<T>(pending: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return pending;
+  if (signal.aborted) {
+    void pending.catch(() => {});
+    return Promise.reject(abortError(signal));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(abortError(signal));
+    signal.addEventListener("abort", onAbort, { once: true });
+    pending.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
 function openExistingDatabase(
   factory: ProbeDatabaseFactory,
   name: string,
+  signal?: AbortSignal,
 ): Promise<ProbeDatabase | null> {
-  return new Promise((resolve) => {
+  if (signal?.aborted) return Promise.reject(abortError(signal));
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const finish = (cb: () => void) => {
+      if (settled) return;
+      settled = true;
+      signal?.removeEventListener("abort", onAbort);
+      cb();
+    };
+    const onAbort = () => finish(() => reject(abortError(signal!)));
+    signal?.addEventListener("abort", onAbort, { once: true });
     const request = factory.open(name);
     // A database that vanished since listing must not be recreated by this probe.
     request.onupgradeneeded = () => request.transaction?.abort();
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => resolve(null);
+    request.onsuccess = () => {
+      if (settled) {
+        request.result.close();
+        return;
+      }
+      finish(() => resolve(request.result));
+    };
+    request.onerror = () => finish(() => resolve(null));
   });
 }
 
@@ -116,12 +161,17 @@ export async function rejectLegacyIndexedDbWorkspace(
   workspace: string,
   diskfsDatabase: string,
   factory: ProbeDatabaseFactory | undefined = globalThis.indexedDB,
+  signal?: AbortSignal,
 ): Promise<void> {
+  if (signal?.aborted) throw abortError(signal);
   if (!factory || typeof factory.databases !== "function") return;
-  const listed = await factory.databases().catch(() => []);
+  const listed = await raceAbort(
+    factory.databases().catch(() => []),
+    signal,
+  );
   const names = new Set(listed.map((entry) => entry.name));
   if (names.has(diskfsDatabase) || !names.has(workspace)) return;
-  const db = await openExistingDatabase(factory, workspace);
+  const db = await openExistingDatabase(factory, workspace, signal);
   if (!db) return;
   try {
     const stores = db.objectStoreNames;

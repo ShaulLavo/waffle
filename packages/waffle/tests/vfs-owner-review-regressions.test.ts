@@ -2250,3 +2250,79 @@ test("R10 P2 #1: concurrent takeover probes share the availability lock and keep
   // Every requester used the owner's receipt: none invalidated it or opened IndexedDB.
   expect(idb.opened.slice(opens)).toEqual([]);
 });
+
+test("mid-open dispose cancels a hung IndexedDB open, closes a late DB, and frees the workspace", async () => {
+  const { idb, locks } = withBrowserStorage();
+  const origOpen = idb.open.bind(idb);
+  let held = false;
+  let deliverLateSuccess: (() => void) | undefined;
+  let lateDbClosed = false;
+  idb.open = (name: string) => {
+    if (held || !name.startsWith("waffle-diskfs-")) return origOpen(name);
+    held = true;
+    const req: {
+      result: { close(): void };
+      error: null;
+      transaction: null;
+      onsuccess: ((event: Event) => void) | null;
+      onerror: ((event: Event) => void) | null;
+      onupgradeneeded: ((event: IDBVersionChangeEvent) => void) | null;
+    } = {
+      result: {
+        close() {
+          lateDbClosed = true;
+        },
+      },
+      error: null,
+      transaction: null,
+      onsuccess: null,
+      onerror: null,
+      onupgradeneeded: null,
+    };
+    deliverLateSuccess = () => req.onsuccess?.(new Event("success"));
+    return req as unknown as ReturnType<typeof origOpen>;
+  };
+  const Kernel = kernelWorkerClass();
+  const runtime = createRuntime({
+    filesystem: { storage: "indexeddb", name: "hung-open-ws" },
+    workers: { fs: () => new Kernel() as unknown as Worker },
+  });
+  cleanup.push(() => runtime.dispose());
+  await until(() => held, "IndexedDB open to stall");
+  expect(runtime.filesystem.state.status).toBe("opening");
+  expect(await settlesWithin(runtime.dispose())).toBe(true);
+  expect(runtime.disposed).toBe(true);
+  expect(locks.held("waffle-diskfs-lock-hung-open-ws")).toBe(false);
+  // A late success arriving after cancellation must close its database immediately.
+  deliverLateSuccess?.();
+  expect(lateDbClosed).toBe(true);
+  // A replacement runtime on the same workspace opens cleanly.
+  const replacement = createRuntime({
+    filesystem: { storage: "indexeddb", name: "hung-open-ws" },
+    workers: { fs: () => new Kernel() as unknown as Worker },
+  });
+  cleanup.push(() => replacement.dispose());
+  await replacement.filesystem.ready();
+  await replacement.filesystem.writeFile("/ok.txt", "restarted");
+  expect(await replacement.filesystem.readText("/ok.txt")).toBe("restarted");
+});
+
+test("page-side readFile enforces file read and directory search modes", async () => {
+  const { fs } = inRealm();
+  await fs.ready();
+  await fs.writeFile("/modes/read-denied", "secret");
+  await fs.writeFile("/modes/read-only", "visible");
+  await fs.writeFile("/modes/no-search/child", "hidden");
+  const root = await fs.root("/");
+  await root.chmod("modes/read-denied", 0o200);
+  await root.chmod("modes/read-only", 0o400);
+  await root.chmod("modes/no-search", 0o600);
+  expect(await rejection(fs.readFile("/modes/read-denied"))).toMatchObject({ errno: Errno.EACCES });
+  expect(await rejection(fs.readFile("/modes/no-search/child"))).toMatchObject({
+    errno: Errno.EACCES,
+  });
+  expect(await fs.readText("/modes/read-only")).toBe("visible");
+  await root.chmod("modes/read-denied", 0o600);
+  expect(await fs.readText("/modes/read-denied")).toBe("secret");
+  await root.close();
+});

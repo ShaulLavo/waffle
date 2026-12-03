@@ -6,8 +6,6 @@ import {
   F_UNLCK,
   PROBE_PATH_LIMIT,
   permissionsFor,
-  retainCooperativePath,
-  type CooperativePath,
   type CooperativePathLease,
   type CooperativeResolveOptions,
   type DirectoryEntry,
@@ -27,7 +25,6 @@ import {
   type WatchFileSystem,
 } from "../../core/filesystem.js";
 import { validateMachineId } from "../../core/devices.js";
-import { normalize } from "../../core/path.js";
 import { atomicsLoad } from "../../proc/intrinsics/core.js";
 import { decodePathBytes, encodePathBytes } from "../../core/path-bytes.js";
 import { Errno } from "../errno.js";
@@ -57,7 +54,6 @@ import {
   joinRel,
   lockErrno,
   mapErrno,
-  matchCooperativeSpecial,
   preopenPath,
   pushDirent,
   ScopedCache,
@@ -65,6 +61,7 @@ import {
   takeDirents,
   type DirCursor,
 } from "./adapter-helpers.js";
+import { resolveCooperativePath } from "./cooperative.js";
 import {
   encodeProbePayload,
   encodeWasiDirents,
@@ -363,44 +360,7 @@ export class VfsWasiFileSystem implements FileSystem {
     followFinal: boolean,
     options: CooperativeResolveOptions,
   ): CooperativePathLease | number {
-    let norm = "";
-    if (path.startsWith("/")) norm = normalize(path);
-    else if (this.preopens.get("/") === directory) norm = normalize(`/${path}`);
-    const special = norm ? matchCooperativeSpecial(norm, options) : null;
-    if (special !== null) return retainCooperativePath(this, special);
-    if (followFinal) {
-      const symlinkSpecial = this.resolveCooperativeViaSymlinks(directory, path, options);
-      if (symlinkSpecial !== null) return retainCooperativePath(this, symlinkSpecial);
-    }
-    const resolved = this.resolve(directory, path, followFinal, true);
-    if (typeof resolved === "number") return resolved;
-    return retainCooperativePath(this, { kind: "inode", ...resolved });
-  }
-
-  private resolveCooperativeViaSymlinks(
-    directory: FileHandle,
-    path: string,
-    options: CooperativeResolveOptions,
-  ): CooperativePath | null {
-    const raw = this.resolve(directory, path, false, true);
-    if (typeof raw !== "number" && raw.node !== undefined) {
-      const st = this.stat(raw.node);
-      if (st.kind === "symlink") {
-        const target = this.readlink(raw.node);
-        const { parent } = splitParentAndLeaf(path);
-        const joined = target.startsWith("/") ? target : joinRel(parent, target);
-        const normTarget = normalize(joined.startsWith("/") ? joined : `/${joined}`);
-        const match = matchCooperativeSpecial(normTarget, options);
-        if (match !== null) return match;
-      }
-      return null;
-    }
-    const { parent, leaf } = splitParentAndLeaf(path);
-    if (!parent || !leaf) return null;
-    const realParent = this.realpath(directory, parent, true);
-    if (typeof realParent !== "string") return null;
-    const normResolved = normalize(`${realParent}/${leaf}`);
-    return matchCooperativeSpecial(normResolved, options);
+    return resolveCooperativePath(this, directory, path, followFinal, options);
   }
 
   realpath(directory: FileHandle, path: string, rooted = false): string | number {

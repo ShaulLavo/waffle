@@ -469,7 +469,7 @@ export class VfsKernelWorkerHost {
         return this.admitLane(req.id, req.pid, req.caller);
       case "attachLane": {
         const admitted = this.supervisor.registerExternalLane(req.laneId, req.sab);
-        const laneCaller: CallerContext = { ...(req.caller ?? ROOT_CALLER), pid: req.pid };
+        const laneCaller: CallerContext = { ...(req.caller ?? HOST_CREATE_CALLER), pid: req.pid };
         this.dispatcher.attachLane(admitted.view, req.doorbellPort, { caller: laneCaller });
         return { response: { id: req.id, ok: true } };
       }
@@ -808,6 +808,9 @@ export class VfsKernelWorkerHost {
         uid: DEFAULT_GUEST_UID,
         gid: DEFAULT_GUEST_GID,
       });
+      if (this.disposed) {
+        throw new VfsErrnoError(Errno.ECANCELED, "VFS Kernel Worker disposed");
+      }
       const info = await this.attachDiskfs(spec, driver);
       this.mountedDisks.push({ workspace, driver, closeDisk: opened.close });
       this.serveTakeover();
@@ -820,21 +823,28 @@ export class VfsKernelWorkerHost {
     }
   }
 
+  private openCancelSignal(): AbortSignal {
+    return AbortSignal.any([this.lifetime.signal, this.takeoverLockWaits.signal]);
+  }
+
   private async openIndexedDbDisk(
     workspace: string,
     spec: KernelWorkerMountConfig,
     config: KernelWorkerInitConfig,
   ): Promise<OpenedDisk> {
     const dbName = `waffle-diskfs-${workspace}`;
-    await rejectLegacyIndexedDbWorkspace(workspace, dbName);
+    const openSignal = this.openCancelSignal();
+    await rejectLegacyIndexedDbWorkspace(workspace, dbName, globalThis.indexedDB, openSignal);
     const { IndexedDbExtentDisk } = await import("../diskfs/idb-disk.js");
-    const disk = await this.withLockWait(config, (wait) =>
+    const disk = await this.withLockWait(config, openSignal, (wait) =>
       IndexedDbExtentDisk.open({
         workspaceId: workspace,
         dbName,
         create: !spec.readOnly,
         ...(spec.readOnly !== undefined ? { readOnly: spec.readOnly } : {}),
-        ...wait,
+        onBusy: wait.onBusy,
+        signal: openSignal,
+        lockSignal: lockSignal(wait) ?? openSignal,
       }),
     );
     return { disk, close: () => disk.close() };
@@ -846,9 +856,9 @@ export class VfsKernelWorkerHost {
    */
   private async withLockWait<T>(
     config: KernelWorkerInitConfig,
+    cancelled: AbortSignal,
     open: (wait: LockWait) => Promise<T>,
   ): Promise<T> {
-    const cancelled = AbortSignal.any([this.lifetime.signal, this.takeoverLockWaits.signal]);
     if (config.onBusy === "wait") return open({ onBusy: "wait", signal: cancelled });
     const grace = config.reloadGraceMs ?? 0;
     if (grace <= 0) return open({ onBusy: "error" });
@@ -871,13 +881,14 @@ export class VfsKernelWorkerHost {
     config: KernelWorkerInitConfig,
   ): Promise<OpenedDisk> {
     await rejectLegacyOpfsWorkspace(workspace);
+    const openSignal = this.openCancelSignal();
     const releaseLock = hasWebLocks()
-      ? await this.withLockWait(config, (wait) =>
-          acquireWorkspaceLock(workspace, wait.onBusy, lockSignal(wait)),
+      ? await this.withLockWait(config, openSignal, (wait) =>
+          acquireWorkspaceLock(workspace, wait.onBusy, lockSignal(wait) ?? openSignal),
         )
       : undefined;
     try {
-      const opened = await this.openOpfsExtentDisk(workspace, spec, config);
+      const opened = await this.openOpfsExtentDisk(workspace, spec, config, openSignal);
       return { disk: opened.disk, close: () => opened.close().finally(releaseLock) };
     } catch (error) {
       releaseLock?.();
@@ -889,7 +900,13 @@ export class VfsKernelWorkerHost {
     workspace: string,
     spec: KernelWorkerMountConfig,
     config: KernelWorkerInitConfig,
+    signal: AbortSignal,
   ): Promise<OpenedDisk> {
+    if (signal.aborted) {
+      throw signal.reason instanceof Error
+        ? signal.reason
+        : new VfsErrnoError(Errno.ECANCELED, "OPFS open cancelled");
+    }
     const { OpfsExtentDisk } = await import("../diskfs/opfs-disk.js");
     const io: { readonly port: MessagePort; readonly worker?: Worker } = spec.opfsPort
       ? { port: spec.opfsPort }
@@ -905,8 +922,16 @@ export class VfsKernelWorkerHost {
       disk?.fail(error);
       this.reportOwnerLost(error.message);
     };
+    const onAbort = () => {
+      lost.reject(
+        signal.reason instanceof Error
+          ? signal.reason
+          : new VfsErrnoError(Errno.ECANCELED, "OPFS open cancelled"),
+      );
+    };
     io.worker?.addEventListener("error", onLost);
     io.worker?.addEventListener("messageerror", onLost);
+    signal.addEventListener("abort", onAbort, { once: true });
     const close = async () => {
       try {
         await disk?.close();
@@ -927,6 +952,8 @@ export class VfsKernelWorkerHost {
     } catch (error) {
       await close().catch(() => {});
       throw error;
+    } finally {
+      signal.removeEventListener("abort", onAbort);
     }
     return { disk, close };
   }
@@ -1026,7 +1053,7 @@ export class VfsKernelWorkerHost {
   private admitLane(
     reqId: number,
     pid: number,
-    caller: CallerContext = { ...ROOT_CALLER, pid },
+    caller: CallerContext = { ...HOST_CREATE_CALLER, pid },
   ): { readonly response: KernelWorkerResponse; readonly transfer: Transferable[] } {
     const laneCaller: CallerContext = { ...caller, pid };
     const admitted = this.supervisor.admitLane();
@@ -1050,7 +1077,11 @@ export class VfsKernelWorkerHost {
   }
 
   private async readWholeFile(path: string, maxBytes = 16 * 1024 * 1024): Promise<Uint8Array> {
-    const file = await this.engine.openPath(encodeBytePath(path), { access: "read" }, ROOT_CALLER);
+    const file = await this.engine.openPath(
+      encodeBytePath(path),
+      { access: "read" },
+      HOST_CREATE_CALLER,
+    );
     try {
       const st = await file.stat();
       if (st.kind === "directory") {
