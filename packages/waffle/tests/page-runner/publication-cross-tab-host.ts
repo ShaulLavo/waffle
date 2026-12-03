@@ -144,7 +144,7 @@ function nativePage(
   }
   return {
     evaluate,
-    async waitForFunction(body, arg) {
+    async waitForCondition(body, arg) {
       const until = performance.now() + 30_000;
       while (!(await evaluate(body, arg, until))) await host.sleep(16);
     },

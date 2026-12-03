@@ -283,11 +283,19 @@ same `0 !== 1` and passed the fixed one 5 of 5. On one CPU core shared with a bu
 unmodified old runner failed 1 of 20 runs and the fixed runner passed 40 of 40.
 
 The same mistake hid in two lock waits on `navigator.locks.query()`, which has no
-synchronous form: `network-listener-browser-runner.ts` and `closePersistentHolder` in
-`publication-cross-tab-command.ts`. Both now poll from the host with `tests/host-poll.ts`,
-one awaited `evaluate` per poll under a 30 s hang cap. With the lock request started 1 s late
-in Chromium, the old waits returned after 7 and 9 ms with no request queued, and the old
-cross-tab control still passed. The new waits returned after about 1,012 ms with the request
-queued. `tests/wait-for-function-predicates.test.ts` parses every test, testing, tooling and
-script file with `oxc-parser` and rejects any `waitForFunction` call whose first argument is
-an async function, so the mistake cannot return.
+synchronous form, and in the VFS benchmark's W5 ownership wait, whose named predicate returned
+a Promise. The listener and benchmark waits now poll from the host with
+`testing/page-wait.ts` `untilObserved`. Each sample races one deadline, and a sample that
+settles at or after the deadline fails. The cross-tab page interface's wait is now
+`waitForCondition`: the desktop driver polls through `untilObserved` with the same 30 s
+default as before, and the native driver keeps its 30 s per-evaluation deadline. With the
+lock request started 1 s late in Chromium, the old waits returned after 7 and 9 ms with no
+request queued, and the old cross-tab control still passed. The fixed waits returned after
+about 1,012 ms with the request queued.
+
+`testing/page-wait.ts` is now the only direct caller of Playwright's `waitForFunction`.
+Its `waitForPageCondition` types the predicate's return as `never` when it is Promise-like,
+so `check:tooling` rejects named async functions, references and Promise-returning arrows
+(`tests/page-wait.test.ts` holds `@ts-expect-error` controls). `tests/wait-for-function-predicates.test.ts`
+parses every test, testing, tooling and script file with `oxc-parser` and rejects any other
+`waitForFunction` member call.

@@ -3,6 +3,7 @@ import { resolve } from "node:path";
 import { cpus, hostname, release, totalmem } from "node:os";
 import type { BrowserContext, Page } from "playwright";
 import { BrowserRunnerLifecycle, browserBundle } from "../testing/browser-runner-lifecycle.js";
+import { untilObserved } from "../testing/page-wait.js";
 import {
   BROWSERS,
   WORKLOADS,
@@ -543,10 +544,10 @@ async function until(
   status: string,
   lost = false,
 ): Promise<void> {
-  await target.waitForFunction(
-    ownershipState,
-    { input, status, lost },
-    { timeout: 15000, polling: 20 },
+  await untilObserved(
+    () => target.evaluate(ownershipState, { input, status, lost }),
+    `benchmark ownership ${lost ? "lost" : status}`,
+    15_000,
   );
 }
 async function verifyWaiters(pages: Page[], input: BrowserRequest, index: number): Promise<void> {

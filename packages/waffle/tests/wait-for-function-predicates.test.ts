@@ -1,107 +1,71 @@
 import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { parseSync, Visitor, type Argument, type Expression } from "oxc-parser";
+import { parseSync, Visitor, type Expression } from "oxc-parser";
 
-// Playwright's waitForFunction never polls an async predicate: it settles the first returned
-// Promise and stops, whatever it resolved to. Poll a synchronous value, or await async page
-// state from the host with tests/host-poll.ts.
+// Playwright's waitForFunction settles a Promise-returning predicate once and never polls it.
+// testing/page-wait.ts owns the only direct call: waitForPageCondition's type rejects such
+// predicates, and untilObserved polls async page state from the host.
 const packageRoot = join(import.meta.dir, "..");
-const wrapperTypes = new Set([
-  "ParenthesizedExpression",
-  "TSAsExpression",
-  "TSSatisfiesExpression",
-  "TSNonNullExpression",
-  "TSTypeAssertion",
-]);
-type Wrapper = Extract<
-  Expression,
-  {
-    type:
-      | "ParenthesizedExpression"
-      | "TSAsExpression"
-      | "TSSatisfiesExpression"
-      | "TSNonNullExpression"
-      | "TSTypeAssertion";
-  }
->;
+const owner = "testing/page-wait.ts";
 
-function wrapper(node: Argument | Expression): node is Wrapper {
-  return wrapperTypes.has(node.type);
+function memberName(node: Expression): string | undefined {
+  if (node.type !== "MemberExpression") return undefined;
+  if (!node.computed) return node.property.name;
+  const key = node.property;
+  if (key.type === "Literal" && typeof key.value === "string") return key.value;
+  if (key.type === "TemplateLiteral" && key.expressions.length === 0)
+    return key.quasis[0]?.value.cooked ?? undefined;
+  return undefined;
 }
 
-function unwrap(node: Argument | Expression): Argument | Expression {
-  let current = node;
-  while (wrapper(current)) current = current.expression;
-  return current;
-}
-
-function calleeName(callee: Expression): string | undefined {
-  const target = unwrap(callee);
-  if (target.type === "Identifier") return target.name;
-  if (target.type !== "MemberExpression") return undefined;
-  if (!target.computed) return target.property.name;
-  const property = unwrap(target.property);
-  return property.type === "Literal" && typeof property.value === "string"
-    ? property.value
-    : undefined;
-}
-
-function asyncPredicate(node: Argument | undefined): boolean {
-  if (!node) return false;
-  const predicate = unwrap(node);
-  return (
-    (predicate.type === "ArrowFunctionExpression" || predicate.type === "FunctionExpression") &&
-    predicate.async
-  );
-}
-
-/** Lines of waitForFunction calls whose first argument is an async function. */
-function asyncWaitLines(file: string, text: string): number[] {
+/** Lines of `<receiver>.waitForFunction(...)` calls, however the member is spelled. */
+function directWaitLines(file: string, text: string): number[] {
   const parsed = parseSync(file, text);
   if (parsed.errors.length) throw new Error(`${file}: ${JSON.stringify(parsed.errors)}`);
   const offsets: number[] = [];
   new Visitor({
     CallExpression(node) {
-      if (calleeName(node.callee) === "waitForFunction" && asyncPredicate(node.arguments[0]))
-        offsets.push(node.start);
+      let callee = node.callee;
+      while (callee.type === "ParenthesizedExpression") callee = callee.expression;
+      if (memberName(callee) === "waitForFunction") offsets.push(node.start);
     },
   }).visit(parsed.program);
   return offsets.map((offset) => text.slice(0, offset).split("\n").length);
 }
 
-test("the guard finds async predicates however the call is written", () => {
+test("the guard finds direct waitForFunction calls however they are spelled", () => {
   const calls = [
-    "page.waitForFunction(async () => true);",
-    "page.waitForFunction((async () => true));",
-    "page.waitForFunction /* wait */ (async function () { return true; });",
-    "page.waitForFunction(\n  // wait\n  async (name) => name, 'x');",
-    "page?.waitForFunction(async () => true);",
-    'page["waitForFunction"](async () => true);',
-    "page.waitForFunction((async () => true) as () => Promise<boolean>);",
-  ];
-  for (const call of calls) expect(asyncWaitLines("fixture.ts", call)).toEqual([1]);
-});
-
-test("the guard ignores comments, strings and synchronous predicates", () => {
-  const source = [
-    "// page.waitForFunction(async () => false);",
-    "/* page.waitForFunction(async () => false); */",
-    'const quoted = "page.waitForFunction(async () => false)";',
-    "const template = `page.waitForFunction(async () => false)`;",
     "page.waitForFunction(() => true);",
-    "page.evaluate(async () => true);",
-    "untilObserved(async () => true, 'label');",
-  ].join("\n");
-  expect(asyncWaitLines("fixture.ts", source)).toEqual([]);
+    "page.waitForFunction /* wait */ (ready);",
+    "page?.waitForFunction(ready);",
+    'page["waitForFunction"](ready);',
+    "page[`waitForFunction`](ready);",
+    "(page.waitForFunction)(ready);",
+    "frames[0].waitForFunction(ready, 1, { timeout: 1 });",
+  ];
+  for (const call of calls) expect(directWaitLines("fixture.ts", call)).toEqual([1]);
 });
 
-test("Playwright waitForFunction predicates are synchronous", () => {
+test("the guard ignores comments, strings and the helper", () => {
+  const source = [
+    "// page.waitForFunction(() => true);",
+    "/* page.waitForFunction(() => true); */",
+    'const quoted = "page.waitForFunction(() => true)";',
+    "const template = `page.waitForFunction(() => true)`;",
+    "waitForPageCondition(page, () => true);",
+    "page.waitForCondition(async () => true);",
+  ].join("\n");
+  expect(directWaitLines("fixture.ts", source)).toEqual([]);
+});
+
+test("only testing/page-wait.ts calls Playwright's waitForFunction directly", () => {
   const found: Record<string, number[]> = {};
   for (const pattern of ["tests/**/*.ts", "testing/**/*.ts", "tooling/**/*.ts", "scripts/**/*.ts"])
     for (const path of new Bun.Glob(pattern).scanSync({ cwd: packageRoot })) {
-      const lines = asyncWaitLines(path, readFileSync(join(packageRoot, path), "utf8"));
-      if (lines.length) found[path] = lines;
+      const lines = directWaitLines(path, readFileSync(join(packageRoot, path), "utf8"));
+      if (path !== owner && lines.length) found[path] = lines;
     }
   expect(found).toEqual({});
+  expect(directWaitLines(owner, readFileSync(join(packageRoot, owner), "utf8"))).toHaveLength(1);
 });

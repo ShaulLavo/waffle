@@ -3,8 +3,8 @@ import { resolve } from "node:path";
 import type { Browser } from "playwright";
 import { navigateTestPage } from "../testing/browser-navigation.js";
 import { BrowserRunnerLifecycle, browserBundle } from "../testing/browser-runner-lifecycle.js";
-import { untilObserved } from "./host-poll.js";
 import { networkTargets } from "./network-command.js";
+import { untilObserved, waitForPageCondition } from "../testing/page-wait.js";
 
 async function takeover(browser: Browser, origin: string) {
   const context = await browser.newContext();
@@ -13,7 +13,7 @@ async function takeover(browser: Browser, origin: string) {
     const peer = await context.newPage();
     for (const page of [owner, peer]) {
       await navigateTestPage(page, origin);
-      await page.waitForFunction(() => Boolean(window.listenerBrowserControl));
+      await waitForPageCondition(page, () => Boolean(window.listenerBrowserControl));
     }
     const original = await owner.evaluate(() => window.listenerBrowserControl.own());
     assert.deepEqual(await peer.evaluate(() => window.listenerBrowserControl.observe()), original);

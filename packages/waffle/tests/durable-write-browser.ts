@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import type { BrowserContext, Page } from "playwright";
 import type { DurableWriteReceipt } from "../index.js";
 import { navigateTestPage } from "../testing/browser-navigation.js";
+import { waitForPageCondition } from "../testing/page-wait.js";
 
 async function openPage(context: BrowserContext, origin: string): Promise<Page> {
   const page = await context.newPage();
@@ -20,7 +21,7 @@ function receipt(
 }
 
 async function captured(owner: Page): Promise<number> {
-  const capture = await owner.waitForFunction(() => window.durableWriteTest.generation());
+  const capture = await waitForPageCondition(owner, () => window.durableWriteTest.generation());
   const generation = await capture.jsonValue();
   assert.ok(generation !== undefined);
   return generation;
@@ -119,7 +120,7 @@ async function crashDuringUpload(context: BrowserContext, origin: string): Promi
       window.durableWriteTest.save("/upload", "x".repeat(1048577)),
     );
     void writing.catch(() => {});
-    await owner.waitForFunction(() => window.durableWriteTest.chunkHeld());
+    await waitForPageCondition(owner, () => window.durableWriteTest.chunkHeld());
     assert.equal(await peer.evaluate(() => window.durableWriteTest.pending()), true);
     await owner.close();
     assert.deepEqual(await writing, { code: "OWNER_LOST", typed: true });

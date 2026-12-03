@@ -2,7 +2,6 @@ import { readyPersistent } from "./fixtures/persistent-ready.js";
 import { workspaceCleanupPostFailure } from "./fixtures/publication-cleanup-failure.js";
 import { INDEXEDDB_FORMAT } from "../fs/vfs-format.js";
 import { installWorkspaceChannelObserver } from "./fixtures/publication-channel-observer.js";
-import { untilObserved } from "./host-poll.js";
 import type {
   CrossTabLifecycle,
   CrossTabBrowser as Browser,
@@ -57,7 +56,7 @@ export function crossTabCommand(
     }, action);
   }
   async function heldChannel(page: Page, count = 1): Promise<void> {
-    await page.waitForFunction((count) => {
+    await page.waitForCondition((count) => {
       const state: unknown = Reflect.get(globalThis, "__workspaceChannelCounts");
       return state && typeof state === "object" && Reflect.get(state, "held") === count;
     }, count);
@@ -242,7 +241,7 @@ export function crossTabCommand(
     }
   }
   async function waitForCancellation(page: Page, before: number): Promise<void> {
-    await page.waitForFunction((before) => {
+    await page.waitForCondition((before) => {
       const state: unknown = Reflect.get(globalThis, "__workspaceChannelCounts");
       return state && typeof state === "object" && Number(Reflect.get(state, "cancelled")) > before;
     }, before);
@@ -337,7 +336,7 @@ export function crossTabCommand(
       () => ({ joined: true, error: "" }),
       (error: unknown) => ({ joined: false, error: String(error) }),
     );
-    await page.waitForFunction(() => {
+    await page.waitForCondition(() => {
       const state: unknown = Reflect.get(globalThis, "__workspaceChannelCounts");
       return (
         state &&
@@ -361,7 +360,7 @@ export function crossTabCommand(
       if (typeof release !== "function") throw new Error("missing connect release");
       release();
     });
-    await page.waitForFunction((before) => {
+    await page.waitForCondition((before) => {
       const state: unknown = Reflect.get(globalThis, "__workspaceChannelCounts");
       return (
         state &&
@@ -397,7 +396,7 @@ export function crossTabCommand(
     await control(page, "workspaceDescendantReserve", { parent: "late-parent", key: "late-child" });
     const before = record(await workspaceChannels(page));
     await control(page, "workspaceGuestSignalStop", { key: "late-parent" });
-    await page.waitForFunction((before) => {
+    await page.waitForCondition((before) => {
       const state: unknown = Reflect.get(globalThis, "__workspaceChannelCounts");
       return (
         state && typeof state === "object" && Number(Reflect.get(state, "cleanupStarted")) > before
@@ -703,17 +702,13 @@ export function crossTabCommand(
       lockName,
     );
     void released.catch(() => {});
-    await untilObserved(
-      () =>
-        owner.evaluate(async (name) => {
-          const locks = await navigator.locks.query();
-          return (
-            locks.held?.some((lock) => lock.name === name && lock.mode === "shared") === true &&
-            locks.pending?.some((lock) => lock.name === name && lock.mode === "exclusive") === true
-          );
-        }, lockName),
-      "shared continuity hold with a queued exclusive release request",
-    );
+    await owner.waitForCondition(async (name) => {
+      const locks = await navigator.locks.query();
+      return (
+        locks.held?.some((lock) => lock.name === name && lock.mode === "shared") &&
+        locks.pending?.some((lock) => lock.name === name && lock.mode === "exclusive")
+      );
+    }, lockName);
     await holder.close();
     await released;
     log("PASS native continuity release acknowledged after surviving holder page closes");

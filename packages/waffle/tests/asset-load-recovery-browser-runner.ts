@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { chromium, type Browser, type Page } from "playwright";
 import { navigateTestPage } from "../testing/browser-navigation.ts";
 import type {} from "./fixtures/asset-load-recovery-page.ts";
+import { waitForPageCondition } from "../testing/page-wait.js";
 
 const scratch = await mkdtemp(
   join(process.env.PROCESS_SCRATCH_ROOT ?? tmpdir(), "waffle-asset-recovery-"),
@@ -53,7 +54,7 @@ async function buildConsumer(): Promise<string> {
 
 async function ready(page: Page, url: string): Promise<void> {
   await navigateTestPage(page, url);
-  await page.waitForFunction(() => window.assetRecovery?.ready, null, { timeout: 60_000 });
+  await waitForPageCondition(page, () => window.assetRecovery?.ready, null, { timeout: 60_000 });
 }
 
 async function run(): Promise<void> {
@@ -132,17 +133,18 @@ async function workerRecovery(
   const page = await context.newPage();
   await ready(page, url);
   await page.evaluate(() => window.assetRecovery.worker("/ready-worker.js"));
-  await page.waitForFunction(() => window.assetRecovery.progress().workerErrors === 1);
+  await waitForPageCondition(page, () => window.assetRecovery.progress().workerErrors === 1);
   assert.equal((await page.evaluate(() => window.assetRecovery.snapshot())).failures.length, 0);
   await page.evaluate(() => window.assetRecovery.worker("/missing-worker.js"));
-  await page.waitForFunction(() => window.assetRecovery.progress().failures === 1);
+  await waitForPageCondition(page, () => window.assetRecovery.progress().failures === 1);
   await page.evaluate(() => window.assetRecovery.worker("/throws-worker.js"));
-  await page.waitForFunction(() => window.assetRecovery.progress().workerErrors === 3);
+  await waitForPageCondition(page, () => window.assetRecovery.progress().workerErrors === 3);
   assert.equal((await page.evaluate(() => window.assetRecovery.snapshot())).failures.length, 1);
   await page.evaluate(() => {
     void window.assetRecovery.reload(false);
   });
-  await page.waitForFunction(
+  await waitForPageCondition(
+    page,
     () => window.assetRecovery?.restored.editor === "unsaved editor buffer",
   );
   assert.deepEqual(await page.evaluate(() => window.assetRecovery.restored), {
@@ -150,7 +152,7 @@ async function workerRecovery(
     file: "unflushed file contents",
   });
   await page.evaluate(() => window.assetRecovery.worker("/throws-worker.js"));
-  await page.waitForFunction(() => window.assetRecovery.progress().failures === 1);
+  await waitForPageCondition(page, () => window.assetRecovery.progress().failures === 1);
   assert.equal(await page.evaluate(() => window.assetRecovery.reload(false)), "blocked");
   await page.evaluate(() => window.assetRecovery.dispose());
   await page.close();

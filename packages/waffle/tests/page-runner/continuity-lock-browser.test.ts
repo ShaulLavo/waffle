@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { join } from "node:path";
 import { BrowserRunnerLifecycle, browserBundle } from "../../testing/browser-runner-lifecycle.js";
 import { navigateTestPage } from "../../testing/browser-navigation.js";
+import { waitForPageCondition } from "../../testing/page-wait.js";
 
 test.skipIf(process.env.CONTINUITY_LOCK_CONTROLS !== "1")(
   "page continuity observer preserves original guard/helper outcomes in Chromium",
@@ -17,7 +18,7 @@ test.skipIf(process.env.CONTINUITY_LOCK_CONTROLS !== "1")(
       const browser = await lifecycle.launch("chromium");
       const page = await browser.newPage();
       await navigateTestPage(page, origin);
-      await page.waitForFunction("typeof window.__runContinuityControls === 'function'");
+      await waitForPageCondition(page, "typeof window.__runContinuityControls === 'function'");
       const labels: unknown = await page.evaluate("window.__runContinuityControls()");
       expect(Array.isArray(labels) && labels.length).toBe(12);
       console.log(JSON.stringify({ continuityControls: labels }));
