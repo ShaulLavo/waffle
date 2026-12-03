@@ -342,6 +342,28 @@ describe("diskfs GC pacing: safety around writes, reads, capacity and release", 
     await driver.release();
   });
 
+  test("an unlinked file is reclaimed when its last revision pin goes away mid-unlink", async () => {
+    const { driver, root } = await mount(new FaultingMemoryDisk(), false);
+    await writeFile(root, "f0.bin", fileBytes(0, 0));
+    await root.sync();
+    const { inode } = (await driver.lookup(CONTEXT, driver.rootInode, ENCODER.encode("f0.bin")))!;
+    const revision = await driver.captureRevision(CONTEXT, inode.ino);
+    // The pin is seen by unlink, then dropped before unlink records the orphan: the moment an
+    // in-flight read of a released revision settles.
+    const internals = driver as unknown as { hasActiveRevision(ino: bigint): boolean };
+    const hasActiveRevision = internals.hasActiveRevision.bind(driver);
+    internals.hasActiveRevision = (ino) => {
+      const active = hasActiveRevision(ino);
+      if (active && ino === inode.ino) driver.releaseRevision(revision);
+      return active;
+    };
+    await root.unlink("f0.bin");
+    await root.sync();
+    await driver.sync(driver.currentMutationSeq());
+    await expect(driver.getattr(CONTEXT, inode.ino)).rejects.toThrow();
+    await driver.release();
+  });
+
   test("a quiet collection never invalidates an acknowledged stage append", async () => {
     const disk = new FaultingMemoryDisk();
     const { driver, root } = await mount(disk, { idleMs: 50 });
@@ -563,6 +585,55 @@ describe("diskfs GC crash consistency", () => {
         await reopened.driver.release();
       } catch (error) {
         throw new Error(`Crash ${image.label}: ${String(error)}`, { cause: error });
+      } finally {
+        await recovered.driver.release().catch(() => undefined);
+      }
+    }
+  });
+
+  test("a crash at any publication of an ENOSPC collection keeps the allocator consistent", async () => {
+    const disk = new CrashPointDisk();
+    const capacity = { maxBlocks: 1600n };
+    const { driver, root } = await mount(disk, { idleMs: 60_000 }, true, capacity);
+    const fill = (blocks: number, value: number) => new Uint8Array(blocks * BLOCK_SIZE).fill(value);
+    for (let generation = 0; generation < 3; generation++) {
+      await writeFile(root, "big.bin", fill(600, generation + 1));
+      await root.sync();
+    }
+    for (let generation = 0; generation < 4; generation++) {
+      await writeFile(root, "small.bin", fill(70, generation + 10));
+      await root.sync();
+    }
+    // Acknowledged but unsynced: the ENOSPC collection commits it first, as sync would.
+    await writeFile(root, "unsynced.bin", fill(32, 0x42));
+    disk.capturing = true;
+    await writeFile(root, "big.bin", fill(650, 0x7e));
+    disk.capturing = false;
+    await root.sync();
+    await driver.release();
+
+    const published = disk.images.filter((image) => image.label === "after publishRoot");
+    expect(published.length).toBeGreaterThan(1);
+    for (const image of published) {
+      const recovered = await mount(image.disk, false, false, capacity);
+      try {
+        expect((await recovered.root.readFile("small.bin")).bytes).toEqual(fill(70, 13));
+        expect((await recovered.root.readFile("unsynced.bin")).bytes).toEqual(fill(32, 0x42));
+        // Space the recovered allocator hands out must never overlap live blocks.
+        await writeFile(recovered.root, "fresh.bin", fill(200, 0x33));
+        await recovered.root.sync();
+        await recovered.driver.rotateFallbackSlot();
+        await recovered.driver.collectGarbage();
+        await writeFile(recovered.root, "fresh2.bin", fill(200, 0x34));
+        await recovered.root.sync();
+        expect((await recovered.root.readFile("small.bin")).bytes).toEqual(fill(70, 13));
+        expect((await recovered.root.readFile("unsynced.bin")).bytes).toEqual(fill(32, 0x42));
+        expect((await recovered.root.readFile("fresh.bin")).bytes).toEqual(fill(200, 0x33));
+        expect((await recovered.root.readFile("fresh2.bin")).bytes).toEqual(fill(200, 0x34));
+      } catch (error) {
+        throw new Error(`Crash ${image.label} #${published.indexOf(image)}: ${String(error)}`, {
+          cause: error,
+        });
       } finally {
         await recovered.driver.release().catch(() => undefined);
       }

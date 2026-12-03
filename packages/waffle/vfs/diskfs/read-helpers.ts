@@ -304,7 +304,8 @@ export interface DiskDirEntryHost {
   requireInode(ino: InodeId): Promise<DiskInode>;
   hasActiveRevision(ino: InodeId): boolean;
   stageHost(): DiskfsStageHost;
-  incrementOpenOrphanCount(): void;
+  /** Count a newly recorded open orphan; reclaim it if its last pin went away meanwhile. */
+  recordOpenOrphan(ino: InodeId): void;
 }
 
 export async function attachDiskDirEntry(
@@ -373,7 +374,7 @@ export async function detachDiskDirEntry(
     orphanKey,
     encodeOrphan({ ownerEpoch: host.ownerEpoch }),
   );
-  if (!alreadyOrphan) host.incrementOpenOrphanCount();
+  if (!alreadyOrphan) host.recordOpenOrphan(child.ino);
   return child;
 }
 

@@ -1616,8 +1616,9 @@ export class DiskfsDriver implements FilesystemDriver {
       requireInode: (ino) => this.requireInode(ino),
       hasActiveRevision: (ino) => this.hasActiveRevision(ino),
       stageHost: () => this.stageHost(),
-      incrementOpenOrphanCount: () => {
+      recordOpenOrphan: (ino) => {
         this.openOrphanCount++;
+        this.scheduleOrphanReclaim(ino);
       },
     };
   }
