@@ -1,7 +1,7 @@
 import type { ProcessObservationTransfer } from "./observation.js";
 import { ProcessError, ProcessErrno } from "../core/control/errors.ts";
 export { ProcessError, ProcessErrno } from "../core/control/errors.ts";
-import { objectFreeze } from "./intrinsics.ts";
+import { objectFreeze, objectHasOwn } from "./intrinsics.ts";
 import type { StartFailure } from "./start-errno.ts";
 import type { ControlCells } from "./control.js";
 import type { OutcomeWord } from "./outcome.js";
@@ -88,17 +88,26 @@ export function checkedCgroup(value: unknown): string | undefined {
     throw new ProcessError(ProcessErrno.INVAL, "invalid cgroup");
   return value;
 }
+/** Reads only an own `cgroup` field, so a guest-installed inherited getter is never invoked. */
+export function ownCgroup(value: object): unknown {
+  return objectHasOwn(value, "cgroup")
+    ? (value as { readonly cgroup?: unknown }).cgroup
+    : undefined;
+}
 /**
- * A child inherits its parent's cgroup. Only a process outside every cgroup may place a
- * child in one, and a member can never move a child out of its own cgroup.
+ * A child inherits its parent's cgroup. Only a process outside every cgroup may place a new
+ * process in one; a thread always shares its process's cgroup, and a member can never move a
+ * child out of its own cgroup.
  */
 export function inheritedCgroup(
   parent: string | undefined,
-  requested: unknown,
+  request: object,
+  kind: ProcessKind,
 ): string | undefined {
-  const cgroup = checkedCgroup(requested);
-  if (parent === undefined || cgroup === undefined || cgroup === parent) return parent ?? cgroup;
-  throw new ProcessError(ProcessErrno.PERM, "a cgroup member cannot leave its cgroup");
+  const cgroup = checkedCgroup(ownCgroup(request));
+  if (cgroup === undefined || cgroup === parent) return parent;
+  if (parent === undefined && kind === "process") return cgroup;
+  throw new ProcessError(ProcessErrno.PERM, "cgroup differs from the spawning process's cgroup");
 }
 export function checkedJobLifetime(job: number, value: unknown): JobLifetime {
   if (value === undefined) return "independent";

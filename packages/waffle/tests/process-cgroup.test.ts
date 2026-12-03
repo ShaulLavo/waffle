@@ -1,5 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
-import { createRuntime } from "../index.js";
+import { createRuntimeNetwork } from "../browser/net/runtime.js";
+import { socketGuest } from "./preview1-socket-support.js";
 import { createRing } from "../browser/net/ring.js";
 import { DescriptorTable } from "../core/descriptors.js";
 import { ProcessABI } from "../proc/abi.js";
@@ -99,54 +100,43 @@ test("every descendant inherits the cgroup across jobs, and members cannot leave
     expectErrno(() => f.reserve(f.root, 0, invalid), ProcessErrno.INVAL);
 });
 
-test("a listener opened by a grandchild reports its cgroup; an unrelated listener does not", async () => {
+test("Preview 1 listeners opened by a labelled grandchild report its cgroup; an unrelated one does not", async () => {
   const f = fixture();
   const leader = await f.spawn(f.root, -1, "submission-1");
   const child = await f.spawn(leader, -1);
   const grandchild = await f.spawn(child, 0);
   const unrelated = await f.spawn(f.root, -1);
-  const runtime = createRuntime({
-    processHost() {
-      throw Error("Networking activated processes");
-    },
-  });
-  cleanups.push(() => runtime.dispose());
-  const network = await runtime.network();
+  const network = await createRuntimeNetwork(() => {});
+  cleanups.push(() => network.dispose());
   for (const [pid, port] of [
-    [grandchild, 32151],
-    [unrelated, 32152],
+    [grandchild, 32171],
+    [unrelated, 32172],
   ] as const) {
-    const helper = network.createHelper({
-      ring: createRing(),
-      fetch: noFetch,
+    const guest = await socketGuest({
+      network: network.network,
       owner: f.launched.get(pid)!,
+      bindings: [{ fd: 3, socket: { listen: { host: "127.0.0.1", port } } }],
     });
-    const reply = new SharedArrayBuffer(12);
-    helper.handle({
-      type: "tcp-listen",
-      id: port,
-      port,
-      host: "localhost",
-      reply,
-    });
-    expect(Atomics.load(new Int32Array(reply), 1)).toBe(0);
+    cleanups.push(() => guest.close());
   }
-  const owners = network.getListenerSnapshot().map(({ owner }) => owner);
-  expect(owners).toEqual([
-    {
-      kind: "process",
-      pid: grandchild,
-      job: f.supervisor.get(grandchild)!.job,
-      cgroup: "submission-1",
-    },
-    { kind: "process", pid: unrelated, job: f.supervisor.get(unrelated)!.job },
+  const listeners = network.network
+    .getListenerSnapshot()
+    .toSorted((left, right) => left.route.port - right.route.port);
+  expect(listeners.map(({ route, owner }) => [route.port, owner])).toEqual([
+    [
+      32171,
+      {
+        kind: "process",
+        pid: grandchild,
+        job: f.supervisor.get(grandchild)!.job,
+        cgroup: "submission-1",
+      },
+    ],
+    [32172, { kind: "process", pid: unrelated, job: f.supervisor.get(unrelated)!.job }],
   ]);
-  expect(Object.isFrozen(owners[0])).toBe(true);
-  expect(
-    owners.filter((owner) => owner.kind === "process" && owner.cgroup === "submission-1"),
-  ).toHaveLength(1);
+  expect(Object.isFrozen(listeners[0]!.owner)).toBe(true);
   expect(() =>
-    network.createHelper({
+    network.network.createHelper({
       ring: createRing(),
       fetch: noFetch,
       owner: { pid: 3, job: 3, cgroup: "", registerRevocation: () => () => {} },
@@ -176,6 +166,24 @@ test("guest exec cannot select a cgroup and guest spawn validates it", () => {
   const base = { executable: "fixture", argv: [], env: {}, cwd: "/", fds: [] };
   expect(abi.imports.exec!(0, write({ ...base, cgroup: "escape" }))).toBe(-ProcessErrno.INVAL);
   expect(abi.imports.spawn!(0, write({ ...base, job: 0, cgroup: 5 }))).toBe(-ProcessErrno.INVAL);
+  let inherited = 0;
+  Object.defineProperty(Object.prototype, "cgroup", {
+    configurable: true,
+    get() {
+      inherited++;
+      return "inherited";
+    },
+  });
+  try {
+    expect(abi.imports.exec!(0, write(base))).not.toBe(-ProcessErrno.INVAL);
+    const plain = abi.imports.spawn!(0, write({ ...base, job: 0 }));
+    expect(plain).toBeGreaterThan(0);
+    expect(Object.hasOwn(f.supervisor.get(plain)!, "cgroup")).toBe(true);
+    expect(inherited).toBe(0);
+    expect(f.supervisor.get(plain)!.cgroup).toBeUndefined();
+  } finally {
+    Reflect.deleteProperty(Object.prototype, "cgroup");
+  }
   const pid = abi.imports.spawn!(0, write({ ...base, job: 0, cgroup: "guest" }));
   expect(pid).toBeGreaterThan(0);
   expect(f.supervisor.get(pid)!.cgroup).toBe("guest");

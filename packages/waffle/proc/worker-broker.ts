@@ -30,6 +30,7 @@ import {
   ProcessErrno,
   ProcessError,
   checkedJobLifetime,
+  ownCgroup,
   checkedProcessCwd,
   checkedProcessKind,
   type ProcessExit,
@@ -598,7 +599,7 @@ export class WorkerProcessBroker {
       throw new ProcessError(ProcessErrno.INVAL, "job lifetime conflicts with shared reservation");
     if (transport.cwd !== request.cwd)
       throw new ProcessError(ProcessErrno.INVAL, "spawn cwd conflicts with process transport");
-    if (transport.cgroup !== request.cgroup)
+    if (ownCgroup(transport) !== ownCgroup(request))
       throw new ProcessError(ProcessErrno.INVAL, "spawn cgroup conflicts with process transport");
   }
   private async spawn(

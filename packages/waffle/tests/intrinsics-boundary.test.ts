@@ -267,6 +267,75 @@ describe("private process authority builtin boundary", () => {
     expect(result).toBe('{"observed":0}');
   });
 
+  test("spawn never hands the private transport or request to an inherited cgroup getter", async () => {
+    const built = await Bun.build({
+      entrypoints: [resolve(root, "proc/worker-client.ts"), resolve(root, "core/descriptors.ts")],
+      target: "browser",
+      format: "cjs",
+    });
+    expect(built.success).toBe(true);
+    const context: Record<string, unknown> = {
+      crypto,
+      performance,
+      setTimeout,
+      clearTimeout,
+      setInterval,
+      clearInterval,
+      MessageChannel,
+      MessagePort,
+      EventTarget,
+      Event,
+      AbortController,
+      AbortSignal,
+      TextEncoder,
+      TextDecoder,
+      processAPI: undefined,
+      descriptorAPI: undefined,
+    };
+    for (const output of built.outputs) {
+      const exported: unknown = runInNewContext(
+        `(function(){const module={exports:{}};${await output.text()};return module.exports;})()`,
+        context,
+      );
+      if (output.path.endsWith("worker-client.js")) context.processAPI = exported;
+      if (output.path.endsWith("descriptors.js")) context.descriptorAPI = exported;
+    }
+    const result: unknown = runInNewContext(
+      `
+      let observed = 0;
+      const receivers = [];
+      Object.defineProperty(Object.prototype, 'cgroup', {
+        configurable: true,
+        get() { observed++; receivers.push(this); return 'stolen'; },
+      });
+      if (({}).cgroup !== 'stolen' || observed !== 1) throw Error('missing positive canary');
+      observed = 0;
+      receivers.length = 0;
+      const transport = processAPI.createWorkerProcessTransport({ capacity: 4 });
+      const notices = [];
+      const unavailable = () => { throw Error('unexpected descriptor transfer'); };
+      const client = new processAPI.WorkerProcessClient({
+        transport,
+        descriptors: new descriptorAPI.DescriptorTable(),
+        codec: { export: unavailable, import: unavailable, discard() {} },
+        postMessage: (message) => notices.push(message),
+      });
+      const pid = client.spawn(client.pid, { executable: 'fixture', argv: [], env: {}, cwd: '/', job: -1, fds: [] });
+      const notice = notices[0];
+      JSON.stringify({
+        observed,
+        spawned: pid > 0 && notice.operation === 'spawn',
+        transportLabel: Object.hasOwn(notice.transport, 'cgroup'),
+        requestLabel: Object.hasOwn(notice.request, 'cgroup'),
+      });
+    `,
+      context,
+    );
+    expect(result).toBe(
+      '{"observed":0,"spawned":true,"transportLabel":false,"requestLabel":false}',
+    );
+  });
+
   test("capturing absent UUID allocation allows core imports but never uses a later replacement", async () => {
     const { captured, crypto: cryptoHost } = await isolatedIntrinsics();
     expect(typeof captured.arrayAppend).toBe("function");

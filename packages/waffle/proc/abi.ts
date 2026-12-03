@@ -23,6 +23,7 @@ import {
   SetConstructor,
   setHas,
   setAdd,
+  objectHasOwn,
 } from "./intrinsics.ts";
 import { ExecutionUnwind } from "../core/unwind.js";
 import { ProcessReplaced, readExecCompletion } from "./exec.js";
@@ -61,6 +62,7 @@ import {
   checkedProcessCwd,
   checkedProcessKind,
   checkedCgroup,
+  ownCgroup,
   snapshotLogicalProcessIdentity,
   type LogicalProcessIdentity,
   type ProcessExit,
@@ -447,11 +449,11 @@ export class ProcessABI {
     }
     if (replacing && request && typeof request === "object") {
       if (
-        "job" in request ||
-        "jobLifetime" in request ||
-        "worker" in request ||
-        "processKind" in request ||
-        "cgroup" in request
+        objectHasOwn(request, "job") ||
+        objectHasOwn(request, "jobLifetime") ||
+        objectHasOwn(request, "worker") ||
+        objectHasOwn(request, "processKind") ||
+        objectHasOwn(request, "cgroup")
       )
         throw new ProcessError(ProcessErrno.INVAL, "exec cannot select a job, worker or cgroup");
       request = { ...request, job: 0 };
@@ -485,7 +487,7 @@ export class ProcessABI {
     checkedJobLifetime(object.job!, object.jobLifetime);
     checkedProcessCwd(object.cwd);
     checkedProcessKind(object.processKind);
-    checkedCgroup(object.cgroup);
+    checkedCgroup(ownCgroup(object));
     return object as SpawnRequest;
   }
   private exec(ptr: number, length: number): number {
