@@ -17,6 +17,7 @@ import {
 import { VfsGuestClient } from "../vfs/transport/guest-client.js";
 import { LANE_TOTAL_BYTES, WORD_OWNER_EPOCH } from "../vfs/transport/lane-layout.js";
 import { VfsWasiFileSystem, type VfsWasiFileSystemOptions } from "../vfs/wasi/adapter.js";
+import type { StagedSuccessor } from "../browser/process-broker/contracts.js";
 
 const utf8Encoder = new TextEncoder();
 
@@ -364,4 +365,78 @@ export function createTestVfsPair(parent?: VfsIdentity): {
   readonly server: VfsConnection;
 } {
   return connectTestVfsPair(createTestVfsIdentity(parent));
+}
+
+/** Ask the shared test filesystem Worker one question over a fresh port. */
+function ask<T>(message: Record<string, unknown>, transfer: Transferable[]): Promise<T> {
+  const reply = new MessageChannel();
+  const answered = new Promise<T>((resolve) => {
+    reply.port1.onmessage = (event) => {
+      reply.port1.close();
+      resolve(event.data as T);
+    };
+  });
+  getSharedWorker().postMessage({ ...message, reply: reply.port2 }, transfer.concat(reply.port2));
+  return answered;
+}
+
+/**
+ * Exec staging against the test filesystem Worker, as `SharedFilesystem.stageSuccessor` does
+ * against the kernel worker: the successor's lane is attached before its image connects, and the
+ * returned connection is the one that image's `connect` must hand out.
+ */
+export async function stageTestVfsSuccessor(
+  source: VfsIdentity,
+  keptFds: readonly number[],
+): Promise<{
+  readonly staged: StagedSuccessor;
+  readonly connection: { readonly client: VfsConnection; dispose(): void };
+}> {
+  const instanceId = Atomics.load(new Int32Array(source.revocations[0]!), 1);
+  const identity = createProcessVfsIdentity(source, source.posixOwner);
+  const channel = new MessageChannel();
+  const answer = await ask<{ kernelFds?: number[]; error?: string }>(
+    {
+      type: "stage-successor",
+      instanceId,
+      sourcePid: source.pid,
+      keptFds,
+      laneId: identity.laneId,
+      pid: identity.pid,
+      sab: identity.sab,
+      port: channel.port1,
+    },
+    [channel.port1],
+  );
+  if (answer.error !== undefined) {
+    channel.port2.close();
+    throw new FilesystemError(29, answer.error);
+  }
+  startedInstances.set(instanceId, (startedInstances.get(instanceId) ?? 0) + 1);
+  let disposed = false;
+  const dispose = () => {
+    if (disposed) return;
+    disposed = true;
+    revokeVfsIdentity(identity);
+    channel.port2.close();
+    const remaining = (startedInstances.get(instanceId) ?? 1) - 1;
+    if (remaining > 0) {
+      startedInstances.set(instanceId, remaining);
+      return;
+    }
+    startedInstances.delete(instanceId);
+    sharedWorker?.postMessage({ type: "dispose-instance", instanceId });
+  };
+  const staged: StagedSuccessor = {
+    identity,
+    kernelFds: answer.kernelFds ?? [],
+    publish: () =>
+      getSharedWorker().postMessage({ type: "publish-process", instanceId, pid: identity.pid }),
+    rollback: async () => {
+      revokeVfsIdentity(identity);
+      await ask({ type: "exit-process", instanceId, pid: identity.pid }, []);
+      dispose();
+    },
+  };
+  return { staged, connection: { client: { ...identity, port: channel.port2 }, dispose } };
 }

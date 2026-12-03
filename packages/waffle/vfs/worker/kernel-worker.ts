@@ -43,6 +43,7 @@ import {
 } from "../types.js";
 import type { ExtentDisk } from "../diskfs/disk.js";
 import type { OpfsExtentDisk as OpfsDisk } from "../diskfs/opfs-disk.js";
+import { SpawnHost } from "./spawn-host.js";
 import {
   abortError,
   raceAbort,
@@ -344,13 +345,16 @@ export class VfsKernelWorkerHost {
   private readonly viewHost: RuntimeViewHost;
   /** Admitted host requests; `drain` and `dispose` join them before they answer. */
   private readonly hostOps = new Set<Promise<void>>();
+  private readonly spawns: SpawnHost;
   private config: KernelWorkerInitConfig = { mounts: [] };
   private nextViewId = 1;
   private bgSyncTimer: ReturnType<typeof setTimeout> | undefined;
   private initialized = false;
   private initPromise: Promise<void> | undefined;
   /** A startup mount opened its disk over the OPFS port the page gave it. */
-  private opfsPortUsed = false;
+  private rootBackend: "opfs" | "indexeddb" | undefined;
+  /** An OPFS I/O Worker lost before startup finished; `init` fails with it. */
+  private startupLoss: VfsErrnoError | undefined;
   private disposed = false;
 
   constructor(emitEvent?: (msg: KernelWorkerNotification) => void) {
@@ -362,6 +366,10 @@ export class VfsKernelWorkerHost {
       processTable: this.processTable,
       useWaitAsyncDoorbell: true,
     });
+    this.spawns = new SpawnHost(
+      { supervisor: this.supervisor, dispatcher: this.dispatcher, processTable: this.processTable },
+      (req, tag) => this.handleRequest(req, tag),
+    );
     this.socketScopes = new SocketScopeRegistry(this.engine, this.processTable);
     this.viewHost = new RuntimeViewHost(this.engine, this.supervisor);
     this.unsubAutoSync = this.engine.onNamespaceChange(() => {
@@ -379,14 +387,15 @@ export class VfsKernelWorkerHost {
     }, 40);
   }
 
-  async handleRequest(req: KernelWorkerRequest): Promise<HandledRequest> {
-    const task = this.dispatchRequest(req);
+  async handleRequest(req: KernelWorkerRequest, port = 0): Promise<HandledRequest> {
+    const task = this.dispatchRequest(req, port);
     if (!UNJOINED_REQUESTS.has(req.type) && !this.remote.parks(req)) {
       const settled = task.then(
         () => {},
         () => {},
       );
       this.hostOps.add(settled);
+      this.spawns.track(port, settled);
       void settled.finally(() => this.hostOps.delete(settled));
     }
     try {
@@ -407,12 +416,13 @@ export class VfsKernelWorkerHost {
     await this.dispatcher.drain();
   }
 
-  private async dispatchRequest(req: KernelWorkerRequest): Promise<HandledRequest> {
+  private async dispatchRequest(req: KernelWorkerRequest, port: number): Promise<HandledRequest> {
+    this.spawns.admit(port, req.type);
     if (req.type === "init") {
       this.initPromise = this.init(req.config);
       await this.initPromise;
       const result: KernelWorkerInitResult = {
-        value: { opfsPortUsed: this.opfsPortUsed },
+        value: this.rootBackend ? { rootBackend: this.rootBackend } : {},
         mounts: this.engine.listMounts(),
       };
       return { response: { id: req.id, ok: true, result } };
@@ -438,7 +448,7 @@ export class VfsKernelWorkerHost {
     }
     const result = await this.dispatchSpecRequest(req);
     if (result) return result;
-    return this.dispatchHostRequest(req);
+    return this.dispatchHostRequest(req, port);
   }
 
   /** Spec §12 runtime surface: roots and their objects, mounts, reconcile, view ports. */
@@ -468,7 +478,10 @@ export class VfsKernelWorkerHost {
     }
   }
 
-  private async dispatchHostRequest(req: KernelWorkerRequest): Promise<HandledRequest> {
+  private async dispatchHostRequest(
+    req: KernelWorkerRequest,
+    port: number,
+  ): Promise<HandledRequest> {
     switch (req.type) {
       case "admitLane":
         return this.admitLane(req.id, req.pid, req.caller);
@@ -481,6 +494,12 @@ export class VfsKernelWorkerHost {
       case "detachLane":
         await this.dispatcher.detachLaneSettled(req.laneId);
         return { response: { id: req.id, ok: true } };
+      case "spawnFds":
+      case "attachSpawnedLane":
+      case "publishProcess":
+      case "bindSpawnPort":
+      case "fenceSpawnPort":
+        return ok(req.id, await this.spawns.handle(req, port));
       case "exitProcess":
         await this.processTable.exitProcess(req.pid);
         return { response: { id: req.id, ok: true } };
@@ -759,6 +778,7 @@ export class VfsKernelWorkerHost {
     if (!mounts.some((m) => m.at === "/tmp")) {
       await this.mkdirPath("/tmp", true, 0o1777).catch(() => {});
     }
+    if (this.startupLoss) throw this.startupLoss;
     this.initialized = true;
   }
 
@@ -822,6 +842,7 @@ export class VfsKernelWorkerHost {
         openSignal,
         "Diskfs open cancelled",
       );
+      if (spec.at === "/") this.rootBackend = target.backend;
       // The page's OPFS I/O Worker serves only a root whose storage resolved to OPFS.
       if (target.backend !== "opfs") {
         spec.opfsPort?.close();
@@ -922,16 +943,18 @@ export class VfsKernelWorkerHost {
     const io: { readonly port: MessagePort; readonly worker?: Worker } = spec.opfsPort
       ? { port: spec.opfsPort }
       : this.spawnOpfsWorker(config);
-    this.opfsPortUsed ||= io.port === spec.opfsPort;
     const lost = new AbortController();
     const signal = AbortSignal.any([openSignal, lost.signal]);
     let disk: OpfsDisk | undefined;
-    // A lost I/O Worker fails the disk terminally and fences the whole runtime.
+    // A lost I/O Worker fails the disk terminally. A running filesystem is fenced; during startup
+    // the mount, or else `init`, fails with the same `EIO`, as any other mount failure does.
     const onLost = () => {
       const error = new VfsErrnoError(Errno.EIO, "OPFS I/O worker failed");
       lost.abort(error);
       disk?.fail(error);
-      this.reportOwnerLost(error.message);
+      this.retireIoWorker(io.worker);
+      if (this.initialized) this.reportOwnerLost(error.message);
+      else this.startupLoss ??= error;
     };
     io.worker?.addEventListener("error", onLost);
     io.worker?.addEventListener("messageerror", onLost);

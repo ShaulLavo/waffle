@@ -26,6 +26,10 @@ export interface KernelProcessState {
   readonly fds: ProcessFdTable;
   readonly threadCancels: Map<number, Set<() => void>>;
   alive: boolean;
+  /** Hidden from procfs until `publishProcess`: a spawn or exec successor that can still fail. */
+  staged?: boolean;
+  /** Host port whose `spawnFds` created this record; cleared when a lane adopts it. */
+  pendingPort?: number;
 }
 
 export interface CreateProcessOptions {
@@ -72,6 +76,16 @@ export class KernelProcessTable {
   readonly sockets = new UnixSocketRegistry();
 
   private readonly processes = new Map<number, KernelProcessState>();
+  /**
+   * Pids retired before any record existed, kept like tombstones: a successor's cleanup can
+   * reach the kernel before its create-mode attach does, and that late attach must refuse.
+   */
+  private readonly retired = new Set<number>();
+  /**
+   * Exits still dropping descriptors, by record: a repeated exit or a fence joins that record's
+   * release, even after its pid is reused by a new record.
+   */
+  private readonly exiting = new Map<KernelProcessState, Promise<void>>();
   private readonly sessionCtty = new Map<number, number>();
   private readonly liveSidCounts = new Map<number, number>();
   private readonly livePgidCounts = new Map<number, number>();
@@ -105,7 +119,7 @@ export class KernelProcessTable {
     };
   }
 
-  createProcess(options: CreateProcessOptions): KernelProcessState {
+  createProcess(options: CreateProcessOptions, fds?: ProcessFdTable): KernelProcessState {
     this.assertPidAvailable(options.pid);
     const caller = cloneCaller(options.caller ?? ROOT_CALLER, options.pid);
     const proc: KernelProcessState = {
@@ -121,17 +135,83 @@ export class KernelProcessTable {
       caller,
       cwdRef: undefined,
       cttyPtyId: options.cttyPtyId,
-      fds: new ProcessFdTable(options.pid, this.engine.locks),
+      fds: fds ?? new ProcessFdTable(options.pid, this.engine.locks),
       threadCancels: new Map(),
       alive: true,
     };
-    this.processes.set(options.pid, proc);
-    this.incrementLiveGroupCounts(proc.sid, proc.pgid);
-    return proc;
+    return this.commitChild(proc);
+  }
+
+  /**
+   * Spawn and exec successors: clone the listed fds of a live parent into a new staged record
+   * pending under `port`. Every entry is checked before any is retained, so a refused request
+   * retains nothing and leaves no record. Returns the child fds, in request order.
+   */
+  spawnProcess(
+    parentPid: number,
+    childPid: number,
+    fds: readonly number[],
+    port: number,
+  ): number[] {
+    const parent = this.requireProcess(parentPid);
+    this.assertUnusedPid(childPid);
+    this.assertPidAvailable(childPid);
+    const table = parent.fds.cloneSelected(childPid, fds);
+    const child = this.createProcess(
+      { pid: childPid, ppid: parentPid, caller: parent.caller },
+      table,
+    );
+    child.staged = true;
+    child.pendingPort = port;
+    return Array.from(fds, (_fd, index) => index);
+  }
+
+  /**
+   * The record a spawned lane attaches to. `adopt` takes a live pending record as it is;
+   * `create` makes a staged one only when the pid has no record at all, not even a tombstone.
+   */
+  claimSpawned(
+    pid: number,
+    mode: "adopt" | "create",
+    ppid: number,
+    caller: CallerContext,
+  ): KernelProcessState {
+    const proc = this.processes.get(pid);
+    if (mode === "adopt") {
+      if (proc?.alive && proc.pendingPort !== undefined) return proc;
+      throw new VfsErrnoError(Errno.ESRCH, `No such process ${pid}`);
+    }
+    this.assertUnusedPid(pid);
+    const created = this.createProcess({ pid, ppid, caller });
+    created.staged = true;
+    return created;
+  }
+
+  /** Make a live staged record visible. A record that already exited stays gone. */
+  publishProcess(pid: number): void {
+    const proc = this.processes.get(pid);
+    if (proc?.alive) proc.staged = false;
+  }
+
+  /**
+   * Exit every record still pending under `port` and join its release, including an exit that
+   * another request already started, so no caller sees the port clean while an OFD drops.
+   */
+  async reapPending(port: number): Promise<void> {
+    // Each exit registers its release; one sweep then joins every release under the port.
+    for (const proc of this.processes.values()) {
+      if (proc.alive && proc.pendingPort === port) void this.exitProcess(proc.pid);
+    }
+    const releases: Promise<void>[] = [];
+    for (const [proc, released] of this.exiting) {
+      if (proc.pendingPort === port) releases.push(released);
+    }
+    await Promise.all(releases);
   }
 
   ensureProcess(caller: CallerContext): KernelProcessState {
     const existing = this.processes.get(caller.pid);
+    if (!existing) this.assertUnusedPid(caller.pid);
     if (existing) {
       if (!existing.alive) {
         throw new VfsErrnoError(Errno.EBADF, `Process ${caller.pid} has already exited`);
@@ -356,9 +436,7 @@ export class KernelProcessTable {
         threadCancels: new Map(),
         alive: true,
       };
-      this.processes.set(childPid, child);
-      this.incrementLiveGroupCounts(child.sid, child.pgid);
-      return child;
+      return this.commitChild(child);
     } catch (err) {
       if (childCwd) await this.engine.releaseRetainedDirectory(childCwd).catch(() => {});
       throw err;
@@ -394,9 +472,19 @@ export class KernelProcessTable {
    * and release session controlling-terminal ownership when the last
    * session member exits — all synchronously BEFORE yielding or admitting PID/SID reuse.
    */
-  async exitProcess(pid: number): Promise<void> {
+  exitProcess(pid: number): Promise<void> {
     const proc = this.processes.get(pid);
-    if (!proc || !proc.alive) return;
+    if (!proc) this.retired.add(pid);
+    if (!proc) return Promise.resolve();
+    const pending = this.exiting.get(proc);
+    if (pending || !proc.alive) return pending ?? Promise.resolve();
+    const released = this.release(proc).finally(() => this.exiting.delete(proc));
+    this.exiting.set(proc, released);
+    return released;
+  }
+
+  private async release(proc: KernelProcessState): Promise<void> {
+    const pid = proc.pid;
     proc.alive = false;
     this.decrementLiveGroupCounts(proc.sid, proc.pgid);
     const detachedFds = proc.fds.detachAllForExit();
@@ -433,13 +521,13 @@ export class KernelProcessTable {
       listPids: () => {
         const pids: number[] = [];
         for (const proc of this.processes.values()) {
-          if (proc.alive) pids.push(proc.pid);
+          if (proc.alive && !proc.staged) pids.push(proc.pid);
         }
         return pids;
       },
       getProcess: (pid: number): ProcfsProcessSnapshot | undefined => {
         const proc = this.processes.get(pid);
-        if (!proc || !proc.alive) return undefined;
+        if (!proc || !proc.alive || proc.staged) return undefined;
         return {
           pid: proc.pid,
           ppid: proc.ppid,
@@ -457,6 +545,19 @@ export class KernelProcessTable {
         };
       },
     };
+  }
+
+  /** Publish a fully built record: shared by create, fork and spawn. */
+  private commitChild(proc: KernelProcessState): KernelProcessState {
+    this.processes.set(proc.pid, proc);
+    this.incrementLiveGroupCounts(proc.sid, proc.pgid);
+    return proc;
+  }
+
+  /** A successor pid is fresh: never retired, and no record for it, not even a tombstone. */
+  private assertUnusedPid(pid: number): void {
+    if (this.retired.has(pid) || this.processes.has(pid))
+      throw new VfsErrnoError(Errno.EEXIST, `Process ${pid} already exists`);
   }
 
   /** Enforce O(1) POSIX PID/PGID/SID reservation: a PID cannot be reused while any live process references it. */

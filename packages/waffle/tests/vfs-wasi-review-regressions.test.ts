@@ -484,7 +484,7 @@ describe("trailing-slash metadata mutations are atomic", () => {
   });
 });
 
-describe("guest spawn and exec lanes are charged to the admitted control grant", () => {
+describe("guest spawn lanes are charged to the admitted control grant", () => {
   function admittedGrant() {
     const platform = declareSharedMemoryPlatform({
       kind: "bounded",
@@ -569,7 +569,7 @@ describe("guest spawn and exec lanes are charged to the admitted control grant",
 
   test("a child's lane comes out of the grant and is reported to the ledger", () => {
     const { reservations, launched, grant, receipts, allocateShared } = admittedGrant();
-    const { options, identities, pid } = guestBindings(allocateShared);
+    const { options, identities } = guestBindings(allocateShared);
     const charged = reservations.snapshot();
     expect(charged.holders).toContainEqual(
       expect.objectContaining({ label: "guest-control", declaredBytes: CONTROL_GRANT_BYTES }),
@@ -579,21 +579,21 @@ describe("guest spawn and exec lanes are charged to the admitted control grant",
     expect(childLane(spawn).byteLength).toBe(VFS_LANE_BYTES);
     expect(receipts).toContain(childLane(spawn));
     expect(consumedControlBytes(grant)).toBe(VFS_LANE_BYTES);
-    const exec = options.prepareExec!(pid);
-    expect(receipts).toContain(childLane(exec));
-    expect(consumedControlBytes(grant)).toBe(2 * VFS_LANE_BYTES);
+    // The page stages an exec successor's lane from its own reservation, never from the grant.
+    const exec = options.prepareExec!([]);
+    expect(exec.data).not.toHaveProperty("filesystem");
+    expect(receipts).toHaveLength(1);
+    expect(consumedControlBytes(grant)).toBe(VFS_LANE_BYTES);
     expect(reservations.snapshot().reservedBytes).toBe(charged.reservedBytes);
     spawn.cancel?.();
-    exec.cancel?.();
-    exec.release?.();
 
     launched.stopped();
-    expect(reservations.snapshot().debtBytes).toBe(2 * VFS_LANE_BYTES);
+    expect(reservations.snapshot().debtBytes).toBe(VFS_LANE_BYTES);
   });
 
-  test("spawn and exec are refused when the grant cannot fit another lane", () => {
+  test("spawn is refused when the grant cannot fit another lane, and exec needs none", () => {
     const { grant, receipts, allocateShared } = admittedGrant();
-    const { fs, options, identities, pid } = guestBindings(allocateShared);
+    const { fs, options, identities } = guestBindings(allocateShared);
     Atomics.store(
       new BigInt64Array(grant.state),
       0,
@@ -609,13 +609,10 @@ describe("guest spawn and exec lanes are charged to the admitted control grant",
       }
       throw new Error("expected a refusal");
     };
-    for (const error of [
-      refused(() => options.prepareSpawn!(identities.pid())),
-      refused(() => options.prepareExec!(pid)),
-    ]) {
-      expect(error).toBeInstanceOf(ProcessError);
-      expect((error as ProcessError).errno).toBe(ProcessErrno.NOMEM);
-    }
+    const error = refused(() => options.prepareSpawn!(identities.pid()));
+    expect(error).toBeInstanceOf(ProcessError);
+    expect((error as ProcessError).errno).toBe(ProcessErrno.NOMEM);
+    expect(options.prepareExec!([]).data).not.toHaveProperty("filesystem");
     expect(receipts).toEqual([]);
     expect(Atomics.load(counter, 0)).toBe(nextLane);
   });
