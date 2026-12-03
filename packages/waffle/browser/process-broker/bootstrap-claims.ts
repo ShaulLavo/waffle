@@ -1,5 +1,7 @@
 import type { PipeEndpointHandle } from "../../proc/pipes.js";
+import type { OutcomeCellTransfer, OutcomeWordTransfer } from "../../proc/outcome.js";
 import type { WorkerProcessTransport } from "../../proc/worker-client.js";
+import { isMachineIdFileTokenRecord } from "../runtime-terminals.js";
 import {
   isWorkerPipeDescriptorToken,
   isWorkerPtyDescriptorToken,
@@ -18,10 +20,14 @@ export interface BootstrapCapabilities<Filesystem extends object, Outcome extend
  * The only builder of the runtime-owned capability records a Worker's bootstrap carries. It
  * puts the image's claim (see core/control/bootstrap-claim) on each one: the transport, the
  * filesystem connection and the identity nested in the transport, the pipe registry handle,
- * inherited pipe and pty tokens with their endpoints' registries, the startup stderr endpoint,
- * and the outcome. User spawn metadata beside them is never copied or changed.
+ * inherited pipe and pty tokens with their endpoints' registries, machine-ID tokens, the
+ * startup stderr endpoint, and the outcome and its diagnostic. User spawn metadata beside
+ * them is never copied or changed.
  */
-export function claimBootstrapCapabilities<Filesystem extends object, Outcome extends object>(
+export function claimBootstrapCapabilities<
+  Filesystem extends object,
+  Outcome extends OutcomeCellTransfer | OutcomeWordTransfer,
+>(
   claim: SharedArrayBuffer,
   records: BootstrapCapabilities<Filesystem, Outcome>,
 ): BootstrapCapabilities<Claimed<Filesystem>, Claimed<Outcome>> {
@@ -32,9 +38,11 @@ export function claimBootstrapCapabilities<Filesystem extends object, Outcome ex
     if (isWorkerPipeDescriptorToken(value)) return { ...value, endpoint: endpoint(value.endpoint) };
     if (isWorkerPtyDescriptorToken(value))
       return stamp({ ...value, read: endpoint(value.read), write: endpoint(value.write) });
+    if (isMachineIdFileTokenRecord(value)) return stamp(value);
     return value;
   };
   const transport = records.runtimeProcess;
+  const outcome = records.outcome;
   return {
     filesystem: stamp(records.filesystem),
     runtimeProcess: stamp({
@@ -42,7 +50,11 @@ export function claimBootstrapCapabilities<Filesystem extends object, Outcome ex
       resources: transport.resources.map(token),
       data: claimedData(transport.data, stamp),
     }),
-    outcome: stamp(records.outcome),
+    outcome: stamp(
+      outcome.type === "outcome-cell" && outcome.diagnostic
+        ? { ...outcome, diagnostic: stamp(outcome.diagnostic) }
+        : outcome,
+    ),
     startupStderr: records.startupStderr && endpoint(records.startupStderr),
   };
 }
