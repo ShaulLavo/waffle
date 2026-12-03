@@ -450,6 +450,36 @@ describe("diskfs pipelined sync: root barriers run off the mutation path", () =>
     }
   });
 
+  test("streamed O_SYNC append places its first frame at the surviving EOF", async () => {
+    const disk = new HeldBarrierDisk();
+    const { driver, root } = await mount(disk);
+    await writeText(root, "append.txt", "a");
+    await driver.sync(0n);
+    const pending = await root.open("append.txt", { access: "write", append: true });
+    await pending.write(enc.encode("zzz"));
+    await pending.close();
+    const file = await root.open("append.txt", { access: "write", append: true, sync: true });
+    const frames = [enc.encode("x"), enc.encode("y")];
+    let frame = 0;
+
+    try {
+      const count = await file.writeFramed(async () => {
+        if (frame === 0) {
+          disk.faults.shortWriteNext = true;
+          expect(await errnoOf(driver.sync(0n))).toBe(Errno.EIO);
+        }
+        return frames[frame++];
+      });
+      expect(count).toBe(2);
+      expect(await file.seek(0n, "current")).toBe(3n);
+      const reopened = await mount(disk.cloneAfterCrash(), false);
+      expect(await readText(reopened.root, "append.txt")).toBe("axy");
+    } finally {
+      await file.close();
+      await driver.release();
+    }
+  });
+
   test("streamed O_SYNC reports a watch change before a rename during its barrier", async () => {
     const disk = new HeldBarrierDisk();
     const { driver, root } = await mount(disk);
