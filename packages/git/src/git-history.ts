@@ -12,6 +12,7 @@ import {
   output,
   revision,
   type GitContext,
+  type Lookup,
 } from "./git-context";
 
 export async function gitCommit(context: GitContext, args: readonly string[]) {
@@ -153,7 +154,8 @@ export async function gitCheckout(context: GitContext, args: readonly string[]) 
     throw new GitFailure("finish or abort the current merge first", 1);
   arity(parsed.paths, parsed.named.has("-b") ? 0 : 1, 1);
   const created = parsed.named.get("-b");
-  const target = await checkoutTarget(context, parsed.paths[0] ?? "HEAD");
+  const lookup = created === undefined ? "branch-first" : "unique";
+  const target = await checkoutTarget(context, parsed.paths[0] ?? "HEAD", lookup);
   await requireUtf8Names(context, [target.commit]);
   await clean(context);
   if (created !== undefined) return createAndCheckout(context, created, target.commit);
@@ -181,8 +183,8 @@ export async function gitSwitch(context: GitContext, args: readonly string[]) {
   return gitCheckout(context, parsed.paths);
 }
 
-async function checkoutTarget(context: GitContext, name: string) {
-  const target = await revision(context, name, true);
+async function checkoutTarget(context: GitContext, name: string, lookup: Lookup) {
+  const target = await revision(context, name, lookup);
   if (!target) throw new GitFailure(`pathspec '${name}' did not match a local revision`, 1);
   return target;
 }

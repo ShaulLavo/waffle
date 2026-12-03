@@ -36,7 +36,7 @@ export async function gitMerge(context: GitContext, args: readonly string[]) {
   // Resolve each side once and pass only these values on. A bare name could resolve
   // differently later: upstream checkout falls back to a remote-tracking branch, writing a
   // branch and config even in a dry run, and a tag named like the current branch wins over it.
-  const target = await revision(context, theirs, false);
+  const target = await revision(context, theirs, "first");
   if (!target) throw new GitFailure(`merge: ${theirs} - not something we can merge`, 1);
   const branch = await git.currentBranch(context);
   if (!branch) throw new GitFailure("merging in detached HEAD is unsupported", 129);

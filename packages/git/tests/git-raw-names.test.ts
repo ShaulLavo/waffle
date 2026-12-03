@@ -531,6 +531,61 @@ test("unstaged diff reads only the index; diff --cached refuses a raw HEAD path"
   });
 });
 
+test("checkout and switch reach a remote's HEAD through its bare name", async () => {
+  await withNativeRepository(async (host, native) => {
+    commitBase(host, native);
+    native(["checkout", "-q", "-b", "release"]);
+    writeFileSync(join(host, "next"), "next\n");
+    native(["add", "next"]);
+    native(["commit", "-q", "-m", "next"]);
+    native(["checkout", "-q", "main"]);
+    native(["update-ref", "refs/remotes/origin/release", "release"]);
+    native(["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/release"]);
+    staleStats(host, ["base"]);
+    const release = oid(native, ["rev-parse", "release"]);
+
+    const cases = [
+      { argv: ["checkout", "origin"], branch: undefined },
+      { argv: ["checkout", "-b", "fresh", "origin"], branch: "refs/heads/fresh" },
+      { argv: ["switch", "-c", "fresh", "origin"], branch: "refs/heads/fresh" },
+    ];
+    for (const { argv, branch } of cases)
+      await withCopy(host, { base: "base\n" }, async (run, runtime) => {
+        const result = await run(argv);
+        const label = argv.join(" ");
+        assert.equal(result.stderr, "", label);
+        assert.equal(result.status, 0, label);
+        assert.equal(await waffleRef(runtime, "HEAD"), release, label);
+        if (branch) assert.equal(await waffleRef(runtime, branch), release, label);
+        assert.equal((await run(["status", "--porcelain"])).stdout, "", label);
+      });
+  });
+});
+
+test("a branch start point that names both a tag and a branch is refused", async () => {
+  await withNativeRepository(async (host, native) => {
+    commitBase(host, native);
+    native(["tag", "incoming"]);
+    writeFileSync(join(host, "two"), "two\n");
+    native(["add", "two"]);
+    native(["commit", "-q", "-m", "two"]);
+    native(["branch", "incoming"]);
+    native(["reset", "-q", "--hard", "refs/tags/incoming"]);
+    staleStats(host, ["base"]);
+
+    for (const argv of [
+      ["checkout", "-b", "fresh", "incoming"],
+      ["switch", "-c", "fresh", "incoming"],
+    ])
+      await expectRefusal(host, {
+        files: { base: "base\n" },
+        argv,
+        status: 128,
+        stderr: "git: ambiguous object name: 'incoming'\n",
+      });
+  });
+});
+
 test("status, commit, add, diff and stash refuse an index entry whose name is not valid UTF-8", async () => {
   await withNativeRepository(async (host, native) => {
     mkdirSync(join(host, "dir"));
