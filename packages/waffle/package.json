@@ -220,6 +220,11 @@
     "./testing/storage-runner": {
       "types": "./testing/storage-browser-runner.ts",
       "bun": "./testing/storage-browser-runner.ts"
+    },
+    "./testing/filesystem": {
+      "types": "./testing/filesystem.ts",
+      "bun": "./testing/filesystem.ts",
+      "node": "./dist/testing/filesystem.js"
     }
   },
   "publishConfig": {

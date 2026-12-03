@@ -1,12 +1,7 @@
 import assert from "node:assert/strict";
 import { createRuntime } from "../runtime.ts";
 import { BrowserProcessBroker, type ProcessFilesystem } from "../browser/process-broker.ts";
-import {
-  createWorkerProcessTransport,
-  WorkerProcessClient,
-  type WorkerProcessMessage,
-} from "../proc/worker-client.ts";
-import { createWorkerPipeCodec } from "../proc/worker-pipes.ts";
+import { adoptPipeRuntimeRoot } from "./threads-runtime-host.ts";
 import { DescriptorTable } from "../core/descriptors.ts";
 import { guestModule, wait32 } from "./threads-guest-module.ts";
 import { bytes, declareSharedMemoryPlatform } from "../memory/index.ts";
@@ -241,24 +236,10 @@ try {
     }),
   });
   await runtime.filesystem.writeFile("/fault", "registered");
-  const service = await runtime.processes();
-  const supervisor = await service.ready();
-  const root = createWorkerProcessTransport({
-    pid: runtime.identities.pid(),
-    job: runtime.identities.job(),
-    identity: runtime.identities.buffer,
-    capacity: 8,
-  });
-  root.data = { filesystem: runtime.filesystem.createIdentity() };
-  const notices: WorkerProcessMessage[] = [];
-  const client = new WorkerProcessClient({
-    transport: root,
+  const { service, supervisor, root, client, notices } = await adoptPipeRuntimeRoot(
+    runtime,
     descriptors,
-    codec: createWorkerPipeCodec(),
-    postMessage: (message) => notices.push(message),
-    prepareSpawn: () => ({ data: { filesystem: runtime.filesystem.createIdentity() } }),
-  });
-  await service.adoptRuntimeRoot(root, { memory: [], stop: () => descriptors.dispose() });
+  );
   const pid = client.spawn(root.pid, {
     executable: "/fault",
     argv: ["fault"],
