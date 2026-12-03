@@ -2133,20 +2133,50 @@ test("R9 P2 #2: stale release before a busy probe waits even if successor ACK ar
 // Sol Round 10.
 
 test("R10 P2 #1: concurrent takeover probes share the availability lock and keep the owner's receipt", async () => {
-  const { idb } = withBrowserStorage();
+  const { idb, locks } = withBrowserStorage();
   const workspaces = createBrowserWorkspacesApi();
   const workspace = await workspaces.create({ name: "concurrent-probes" });
   const { mounted } = await workspaceFilesystem([
     { at: "/", type: "diskfs", workspace: workspace.id },
   ]);
-  const slow = holdClose(mounted, workspace.id, () => Bun.sleep(40));
+  const messages = recordVolumePosts(workspace.id);
+  // Hold the driver's extents close so the workspace lock stays held until both requests join.
+  const extents = Reflect.get(mounted[0]!.driver, "disk") as { close(): Promise<void> };
+  const closeExtents = extents.close.bind(extents);
+  const releaseGate = gate();
+  cleanup.push(() => releaseGate.open());
+  extents.close = async () => {
+    await releaseGate.promise;
+    await closeExtents();
+  };
+  // Hold the first post-release availability probe open until the second probe overlaps it.
+  const origRequest = locks.request.bind(locks);
+  const overlap = gate();
+  cleanup.push(() => overlap.open());
+  let postReleaseProbes = 0;
+  locks.request = (name, options, callback) => {
+    const receiptsPosted = messages.filter((kind) => kind === "takeover-released").length >= 2;
+    if (!options.ifAvailable || !receiptsPosted) return origRequest(name, options, callback);
+    postReleaseProbes += 1;
+    const probeNumber = postReleaseProbes;
+    return origRequest(name, options, async (lock) => {
+      if (probeNumber === 1) await overlap.promise;
+      if (probeNumber === 2) overlap.open();
+      return callback(lock);
+    });
+  };
   const opens = idb.opened.length;
-  const results = await Promise.all([
-    workspaces.requestTakeover(workspace.id, { timeoutMs: 1_500 }),
-    workspaces.requestTakeover(workspace.id, { timeoutMs: 1_500 }),
-    workspaces.requestTakeover(workspace.id, { timeoutMs: 1_500 }),
+  const takeovers = Promise.all([
+    workspaces.requestTakeover(workspace.id, { timeoutMs: 300 }),
+    workspaces.requestTakeover(workspace.id, { timeoutMs: 300 }),
   ]);
-  expect(slow.closed()).toBe(true);
+  await until(
+    () => messages.filter((kind) => kind === "takeover-ack").length >= 2,
+    "both takeover requests to be acknowledged",
+  );
+  releaseGate.open();
+  const results = await takeovers;
+  expect(postReleaseProbes).toBeGreaterThanOrEqual(2);
   for (const result of results) {
     expect(result).toMatchObject({
       status: "released",

@@ -19,16 +19,16 @@ const KERNEL_WORKER_BUDGET_BYTES = 128_000;
 // 142,024 B (138.70 KiB) gzip across all emitted chunks.
 const PERSISTENT_RUNTIME_UNION_BUDGET_BYTES = 155_000;
 // Standalone `@waffle-os/runtime/workspaces` eager split entry (catalog list/inspect, no disk/archive):
-// 73,781 B (72.05 KiB) gzip (Spec §13 ceiling: 80 KiB).
+// 73,783 B (72.05 KiB) gzip (Spec §13 ceiling: 80 KiB).
 const WORKSPACES_EAGER_BUDGET_BYTES = 81_920;
 // Standalone `@waffle-os/runtime/workspaces` split open scenario (eager + lazy idb-disk):
-// 76,153 B (74.37 KiB) gzip (Spec §13 ceiling: 80 KiB).
+// 76,155 B (74.37 KiB) gzip (Spec §13 ceiling: 80 KiB).
 const WORKSPACES_OPEN_BUDGET_BYTES = 81_920;
 // Standalone `@waffle-os/runtime/workspaces` split export/import scenario (eager + idb-disk + archive):
-// 86,085 B (84.07 KiB) gzip; ~9% headroom to catch accidental growth.
+// 86,087 B (84.07 KiB) gzip; ~9% headroom to catch accidental growth.
 const WORKSPACES_EXPORT_IMPORT_BUDGET_BYTES = 94_000;
 // Standalone `@waffle-os/runtime/workspaces` single-file closure (including lazy IDB + archive):
-// 83,137 B (81.19 KiB) gzip; ~9% headroom to catch accidental growth.
+// 83,138 B (81.19 KiB) gzip; ~9% headroom to catch accidental growth.
 const WORKSPACES_BUDGET_BYTES = 90_112;
 
 export function checkCoreBudget(gzipBytes: number): void {
