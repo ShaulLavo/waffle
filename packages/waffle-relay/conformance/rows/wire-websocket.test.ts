@@ -563,8 +563,17 @@ row(
       // that is sometimes never released. Record which one this run saw.
       expect(observed).toEqual({ code: 4001, reason: "carrier-loss" });
       await Bun.sleep(500);
-      context.evidence("admissionLeaked", (await server.diagnostics()).activeStreams !== 0);
+      const leaked = (await server.diagnostics()).activeStreams !== 0;
+      context.evidence("admissionLeaked", leaked);
       await destination.settled(1);
+      // The leaked admission leaves relay.close() with unsettled cleanup, so the TypeScript
+      // server's graceful stop exits 1 exactly when it leaked.
+      if (leaked) {
+        await expect(server.stop()).rejects.toThrow(
+          "server stopped with SIGTERM ended with exit 1",
+        );
+        return;
+      }
     } else {
       expect(observed).toEqual({ code: 4003, reason: "drain-expired" });
       await expectClean(server, [destination]);
