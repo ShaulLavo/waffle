@@ -618,8 +618,9 @@ function recordRetries(driver: DiskfsDriver): boolean[] {
 }
 
 /**
- * Hold root publications while a test checks what happens behind the barrier. `cleanup` opens
- * the gate, settles the work left in flight and releases the volume, whether the test passed.
+ * Hold root publications while a test checks what happens behind the barrier. A passing test
+ * releases the volume itself; `cleanup` opens the gate, settles the work left in flight and
+ * releases a volume a failing test left open.
  */
 function holdBarrier(disk: GatedBarrierDisk, driver: DiskfsDriver) {
   const gate = Promise.withResolvers<void>();
@@ -632,7 +633,7 @@ function holdBarrier(disk: GatedBarrierDisk, driver: DiskfsDriver) {
   const cleanup = async () => {
     open();
     await Promise.allSettled(inFlight);
-    await driver.release().catch(() => undefined);
+    if (!driver.isReleased) await driver.release().catch(() => undefined);
   };
   return { open, inFlight, cleanup };
 }
@@ -662,6 +663,7 @@ describe("diskfs GC pacing with commit barriers in flight", () => {
       );
       await expectLive(root, 2);
       expect((await root.readFile("marker.bin")).bytes).toEqual(fill(4, 1));
+      await driver.release();
     } finally {
       await cleanup();
     }
@@ -680,7 +682,15 @@ describe("diskfs GC pacing with commit barriers in flight", () => {
       await eventually(() => disk.heldBarriers > 0, "the barrier to reach the disk");
       await new Promise((resolve) => setTimeout(resolve, 300));
       // Mutations still run: nothing waits on the chain for the held barrier.
-      await root.mkdir("still-writable");
+      let mkdirSettled = false;
+      const mkdir = root.mkdir("still-writable");
+      inFlight.push(mkdir);
+      const markMkdirSettled = () => {
+        mkdirSettled = true;
+      };
+      void mkdir.then(markMkdirSettled, markMkdirSettled);
+      await eventually(() => mkdirSettled, "a mutation to run behind the held barrier");
+      await mkdir;
       expect(driver.freeBlockCount).toBe(0n);
       open();
       await synced;
@@ -688,6 +698,7 @@ describe("diskfs GC pacing with commit barriers in flight", () => {
       await eventually(() => driver.freeBlockCount >= LIVE_BLOCKS, "the collection after landing");
       await expectLive(root, 2);
       expect((await root.readFile("marker.bin")).bytes).toEqual(fill(4, 1));
+      await driver.release();
     } finally {
       await cleanup();
     }
@@ -725,6 +736,7 @@ describe("diskfs GC pacing with commit barriers in flight", () => {
         fill(650, 0x7e),
       );
       expect((await root.readFile("marker.bin")).bytes).toEqual(fill(4, 2));
+      await driver.release();
     } finally {
       await cleanup();
     }
