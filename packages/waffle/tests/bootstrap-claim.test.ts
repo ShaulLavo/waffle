@@ -34,6 +34,10 @@ test("a Worker's bootstrap claim and the broker's retirement exclude each other"
   expect(() => claimBootstrap({ bootstrapClaim: new SharedArrayBuffer(8) })).toThrow(TypeError);
 });
 
+const unusedCodec = (): never => {
+  throw new Error("unused descriptor codec");
+};
+
 // Every decoder of a bootstrap capability claims first, so custom workers claim without
 // calling anything extra, and a retired image yields no authority at all.
 test("each bootstrap capability claims its image, and refuses once the image is retired", () => {
@@ -49,6 +53,7 @@ test("each bootstrap capability claims its image, and refuses once the image is 
         new WorkerProcessClient({
           transport: { ...root, ...claim },
           descriptors: new DescriptorTable(),
+          codec: { import: unusedCodec, export: unusedCodec, discard: unusedCodec },
           postMessage() {},
         }),
     ],
