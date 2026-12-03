@@ -9,6 +9,7 @@ import { LaneSupervisor } from "../vfs/transport/supervisor.js";
 interface InstanceEntry {
   readonly dispatcher: VfsKernelDispatcher;
   readonly supervisor: LaneSupervisor;
+  readonly processTable: KernelProcessTable;
   readonly ready: Promise<void>;
 }
 
@@ -31,6 +32,23 @@ type WorkerMsg =
       readonly pid: number;
       readonly sab: SharedArrayBuffer;
       readonly port: MessagePort;
+    }
+  | {
+      readonly type: "stage-successor";
+      readonly instanceId: number;
+      readonly sourcePid: number;
+      readonly keptFds: readonly number[];
+      readonly laneId: number;
+      readonly pid: number;
+      readonly sab: SharedArrayBuffer;
+      readonly port: MessagePort;
+      readonly reply: MessagePort;
+    }
+  | {
+      readonly type: "publish-process" | "exit-process";
+      readonly instanceId: number;
+      readonly pid: number;
+      readonly reply?: MessagePort;
     }
   | {
       readonly type: "dispose-instance";
@@ -79,7 +97,48 @@ function startInstance(msg: Extract<WorkerMsg, { type: "create-instance" }>): vo
       caller: { uid: 1000, gid: 1000, groups: [], pid: msg.pid, umask: 0 },
     });
   })();
-  instances.set(msg.instanceId, { dispatcher, supervisor, ready });
+  instances.set(msg.instanceId, { dispatcher, supervisor, processTable, ready });
+}
+
+function testCaller(pid: number) {
+  return { uid: 1000, gid: 1000, groups: [], pid, umask: 0 };
+}
+
+/** Exec staging as the kernel worker does it: clone kept fds, claim the record, attach the lane. */
+async function stageSuccessor(msg: Extract<WorkerMsg, { type: "stage-successor" }>): Promise<void> {
+  const existing = instances.get(msg.instanceId);
+  if (!existing) {
+    msg.reply.postMessage({ error: "test filesystem instance is gone" });
+    return;
+  }
+  await existing.ready;
+  const { processTable, supervisor, dispatcher } = existing;
+  try {
+    const kernelFds = msg.keptFds.length
+      ? processTable.spawnProcess(msg.sourcePid, msg.pid, msg.keptFds, 0)
+      : [];
+    const mode = msg.keptFds.length ? "adopt" : "create";
+    const proc = processTable.claimSpawned(msg.pid, mode, msg.sourcePid, testCaller(msg.sourcePid));
+    const admitted = supervisor.registerExternalLane(msg.laneId, msg.sab);
+    dispatcher.attachLane(admitted.view, msg.port, { caller: proc.caller });
+    proc.pendingPort = undefined;
+    msg.reply.postMessage({ kernelFds });
+  } catch (error) {
+    supervisor.releaseLane(msg.laneId);
+    msg.port.close();
+    await processTable.exitProcess(msg.pid);
+    msg.reply.postMessage({ error: String(error) });
+  }
+}
+
+async function settleProcess(
+  msg: Extract<WorkerMsg, { type: "publish-process" | "exit-process" }>,
+) {
+  const existing = instances.get(msg.instanceId);
+  if (existing) await existing.ready;
+  if (msg.type === "publish-process") existing?.processTable.publishProcess(msg.pid);
+  else await existing?.processTable.exitProcess(msg.pid);
+  msg.reply?.postMessage(null);
 }
 
 async function attachLane(msg: Extract<WorkerMsg, { type: "attach-lane" }>): Promise<void> {
@@ -104,6 +163,14 @@ scope.onmessage = (event: MessageEvent<WorkerMsg>) => {
   }
   if (msg.type === "attach-lane") {
     void attachLane(msg);
+    return;
+  }
+  if (msg.type === "stage-successor") {
+    void stageSuccessor(msg);
+    return;
+  }
+  if (msg.type === "publish-process" || msg.type === "exit-process") {
+    void settleProcess(msg);
     return;
   }
   if (msg.type === "ping") {

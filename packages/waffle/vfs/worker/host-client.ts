@@ -193,6 +193,48 @@ export class VfsWorkerHostClient {
     return this.call({ type: "exitProcess", pid }) as Promise<void>;
   }
 
+  /** Clone `fds` of `parentPid` into new staged record `childPid`; resolves to its fds. */
+  spawnFds(parentPid: number, childPid: number, fds: readonly number[]): Promise<number[]> {
+    return this.call({ type: "spawnFds", parentPid, childPid, fds }) as Promise<number[]>;
+  }
+
+  attachSpawnedLane(
+    laneId: number,
+    pid: number,
+    sab: SharedArrayBuffer,
+    doorbellPort: MessagePort,
+    mode: "adopt" | "create",
+    parentPid: number,
+    parentCaller: CallerContext,
+  ): Promise<void> {
+    return this.call(
+      {
+        type: "attachSpawnedLane",
+        laneId,
+        pid,
+        sab,
+        doorbellPort,
+        mode,
+        parentPid,
+        parentCaller,
+      },
+      [doorbellPort],
+    ) as Promise<void>;
+  }
+
+  publishProcess(pid: number): Promise<void> {
+    return this.call({ type: "publishProcess", pid }) as Promise<void>;
+  }
+
+  /** Bind `port` as another host port of this kernel; resolves to its fence tag. */
+  bindSpawnPort(port: MessagePort): Promise<number> {
+    return this.call({ type: "bindSpawnPort", port }, [port]) as Promise<number>;
+  }
+
+  fenceSpawnPort(spawnPort: number): Promise<void> {
+    return this.call({ type: "fenceSpawnPort", spawnPort }) as Promise<void>;
+  }
+
   stat(path: string, follow = true): Promise<PathStat> {
     return this.call({ type: "stat", path, follow }) as Promise<PathStat>;
   }

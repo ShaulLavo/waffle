@@ -9,7 +9,7 @@ import { TmpfsBudget, TmpfsDriver } from "../../vfs/tmpfs.js";
 import { VfsKernelDispatcher } from "../../vfs/transport/kernel-dispatcher.js";
 import { LaneSupervisor } from "../../vfs/transport/supervisor.js";
 import { ROOT_CALLER } from "../../vfs/types.js";
-import { createTestIdentity, revokeVfsIdentity } from "./vfs-test-identity.js";
+import { createTestIdentity, localProcessFilesystem } from "./vfs-test-identity.js";
 import {
   SharedMemoryLedger,
   declareSharedMemoryPlatform,
@@ -188,18 +188,10 @@ export async function runExecIntegration(options: {
     registry,
     memoryGroups: { maximumPages: 1024, stackBytes: 65536 },
     onError: (error) => errors.push(error),
-    filesystem: {
-      connect(identity) {
-        const channel = new MessageChannel();
-        ports.push(channel.port1, channel.port2);
-        const admitted = laneSupervisor.registerExternalLane(identity.laneId, identity.sab);
-        dispatcher.attachLane(admitted.view, channel.port1, { caller: identity.caller });
-        return { ...identity, port: channel.port2 };
-      },
-      revoke: revokeVfsIdentity,
-      reap: revokeVfsIdentity,
-      async quiesce() {},
-    },
+    filesystem: localProcessFilesystem(
+      { supervisor: laneSupervisor, dispatcher, processTable: kernelProcessTable },
+      ports,
+    ),
     launch(context) {
       launching = `${context.pid}:${context.generation}`;
       events.push(`admitting:${launching}`);

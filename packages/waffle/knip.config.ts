@@ -12,7 +12,6 @@ const publicIssues = Object.fromEntries(
 export default {
   includeEntryExports: true,
   // The schema fixture compiles the generated C header with the host toolchain.
-  ignoreBinaries: ["cc"],
   ignoreIssues: {
     ...publicIssues,
     // Generated factory declaration pairs with ignored JS; both tsc modes check its consumers.

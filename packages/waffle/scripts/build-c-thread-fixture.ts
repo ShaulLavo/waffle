@@ -11,6 +11,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { CommandCleanupError, startOwned } from "./owned-command.ts";
 
 const root = resolve(import.meta.dir, "../../..");
 const packageRoot = resolve(import.meta.dir, "..");
@@ -89,17 +90,23 @@ function fileArray(value: unknown, label: string): CompilerFile[] {
   return Array.from(value, (entry) => inputValue(entry, label));
 }
 
-function run(command: readonly string[], cwd = packageRoot): string {
-  const child = Bun.spawnSync(Array.from(command), {
-    cwd,
+/** Each compiler launch is owned: its deadline stops and retires the driver's whole group. */
+async function owned(command: readonly string[], signal: AbortSignal | undefined) {
+  const child = await startOwned(command, {
+    cwd: packageRoot,
     env: cThreadCompilerEnvironment(process.env),
-    stdout: "pipe",
-    stderr: "pipe",
-    timeout: 120_000,
-  });
-  if (child.exitCode !== 0)
-    throw new Error(`${command.join(" ")} failed\n${child.stderr.toString()}`);
-  return child.stdout.toString().trim();
+    output: "pipe",
+    signal,
+    timeoutMs: 120_000,
+  }).result;
+  if (child.stopped) throw new Error(`${command.join(" ")} stopped before it finished`);
+  return child;
+}
+
+async function run(command: readonly string[], signal: AbortSignal | undefined): Promise<string> {
+  const child = await owned(command, signal);
+  if (child.exitCode !== 0) throw new Error(`${command.join(" ")} failed\n${child.stderr}`);
+  return child.stdout.trim();
 }
 
 function sdkPath(): string {
@@ -229,32 +236,31 @@ function tracedLibraries(args: readonly string[]): string[] {
     });
 }
 
-function compiler(sdk: string, scratch: string): FixtureReceipt["compiler"] {
+async function compiler(
+  sdk: string,
+  scratch: string,
+  signal: AbortSignal | undefined,
+): Promise<FixtureReceipt["compiler"]> {
   const clang = compilerPath(sdk, "clang");
   const linker = compilerPath(sdk, "wasm-ld");
   const version = sdkVersionText(sdk);
   const output = join(scratch, "probe.wasm");
   const depfile = join(scratch, "dependencies.d");
   if (!existsSync(depfile))
-    run([clang].concat(compileFlags, ["-MD", "-MF", depfile, "-fsyntax-only", source]));
+    await run(
+      [clang].concat(compileFlags, ["-MD", "-MF", depfile, "-fsyntax-only", source]),
+      signal,
+    );
   const command = [clang].concat(compileFlags, ["-MD", "-MF", depfile], linkFlags, [
     source,
     "-o",
     output,
   ]);
-  const trace = Bun.spawnSync(command.concat("-###"), {
-    cwd: packageRoot,
-    env: cThreadCompilerEnvironment(process.env),
-    stderr: "pipe",
-    stdout: "pipe",
-    timeout: 120_000,
-  });
-  if (trace.exitCode !== 0)
-    throw new Error(`failed to inspect clang command\n${trace.stderr.toString()}`);
-  const tracedPaths = Array.from(
-    trace.stderr.toString().matchAll(/"([^"]+)"/g),
-    (match) => match[1],
-  ).filter((path): path is string => path !== undefined);
+  const trace = await owned(command.concat("-###"), signal);
+  if (trace.exitCode !== 0) throw new Error(`failed to inspect clang command\n${trace.stderr}`);
+  const tracedPaths = Array.from(trace.stderr.matchAll(/"([^"]+)"/g), (match) => match[1]).filter(
+    (path): path is string => path !== undefined,
+  );
   const sysrootLib = join(sdk, "share/wasi-sysroot/lib/wasm32-wasip1-threads");
   const sdkFiles = [
     join(sdk, "VERSION"),
@@ -265,8 +271,8 @@ function compiler(sdk: string, scratch: string): FixtureReceipt["compiler"] {
     clang,
     linker,
   ].concat(tracedCompilerInputs(tracedPaths, output, depfile), tracedLibraries(tracedPaths));
-  const clangVersion = run([clang, "--version"]);
-  const linkerVersion = run([linker, "--version"]);
+  const clangVersion = await run([clang, "--version"], signal);
+  const linkerVersion = await run([linker, "--version"], signal);
   const depPaths = cThreadDependencyPaths(readFileSync(depfile, "utf8"), packageRoot).filter(
     (path) => path !== source,
   );
@@ -278,7 +284,10 @@ function compiler(sdk: string, scratch: string): FixtureReceipt["compiler"] {
   };
 }
 
-function ensureExternalOutput(directory: string): string {
+async function ensureExternalOutput(
+  directory: string,
+  signal: AbortSignal | undefined,
+): Promise<string> {
   if (!isAbsolute(directory)) throw new Error("C_THREAD_FIXTURE_DIR must be absolute");
   const path = resolve(directory);
   if (existsSync(path)) throw new Error("C_THREAD_FIXTURE_DIR must not already exist");
@@ -286,8 +295,8 @@ function ensureExternalOutput(directory: string): string {
   const parent = realpathSync(dirname(path));
   if (!relative(realpathSync(root), parent).startsWith("../"))
     throw new Error("C_THREAD_FIXTURE_DIR must be outside Git");
-  const git = Bun.spawnSync(["git", "-C", parent, "rev-parse", "--is-inside-work-tree"]);
-  if (git.exitCode === 0 && git.stdout.toString().trim() === "true")
+  const git = await owned(["git", "-C", parent, "rev-parse", "--is-inside-work-tree"], signal);
+  if (git.exitCode === 0 && git.stdout.trim() === "true")
     throw new Error("C_THREAD_FIXTURE_DIR must be outside every Git worktree");
   return path;
 }
@@ -299,8 +308,11 @@ function existingOutput(directory: string): string {
   return path;
 }
 
-export function buildCThreadFixtureForTest(directory: string): FixtureReceipt {
-  const output = ensureExternalOutput(directory);
+export async function buildCThreadFixtureForTest(
+  directory: string,
+  signal?: AbortSignal,
+): Promise<FixtureReceipt> {
+  const output = await ensureExternalOutput(directory, signal);
   const sdk = sdkPath();
   const staged = mkdtempSync(join(dirname(output), ".c-threads-fixture-"));
   try {
@@ -312,9 +324,9 @@ export function buildCThreadFixtureForTest(directory: string): FixtureReceipt {
       linkFlags,
       [source, "-o", wasmPath],
     );
-    run(command);
+    await run(command, signal);
     const wasm = readFileSync(wasmPath);
-    const compilerInfo = compiler(sdk, staged);
+    const compilerInfo = await compiler(sdk, staged, signal);
     const receiptPayload = {
       schema: 1 as const,
       contract: contract(),
@@ -327,7 +339,8 @@ export function buildCThreadFixtureForTest(directory: string): FixtureReceipt {
     renameSync(staged, output);
     return receipt;
   } catch (error) {
-    rmSync(staged, { recursive: true, force: true });
+    // A compiler group that could not be retired may still be writing here.
+    if (!(error instanceof CommandCleanupError)) rmSync(staged, { recursive: true, force: true });
     throw error;
   }
 }
@@ -402,17 +415,23 @@ export function verifiedCThreadFixture(directory: string): Uint8Array<ArrayBuffe
   return new Uint8Array(wasm);
 }
 
-export function verifyCThreadCompiler(directory: string): void {
+export async function verifyCThreadCompiler(
+  directory: string,
+  signal?: AbortSignal,
+): Promise<void> {
   const output = existingOutput(directory);
   const receipt = readReceipt(output);
   const scratch = mkdtempSync(join(dirname(output), ".c-threads-verify-"));
+  let actual: FixtureReceipt["compiler"];
   try {
-    const actual = compiler(sdkPath(), scratch);
-    if (json(receipt.compiler) !== json(actual))
-      throw new Error("C thread fixture compiler inputs changed or are missing");
-  } finally {
-    rmSync(scratch, { recursive: true, force: true });
+    actual = await compiler(sdkPath(), scratch, signal);
+  } catch (error) {
+    if (!(error instanceof CommandCleanupError)) rmSync(scratch, { recursive: true, force: true });
+    throw error;
   }
+  rmSync(scratch, { recursive: true, force: true });
+  if (json(receipt.compiler) !== json(actual))
+    throw new Error("C thread fixture compiler inputs changed or are missing");
 }
 
 if (import.meta.main) {
@@ -420,11 +439,11 @@ if (import.meta.main) {
   const flag = process.argv[3];
   if (!directory)
     throw new Error("usage: build-c-thread-fixture.ts OUTDIR [--verify | --verify-toolchain]");
-  if (!flag) console.log(json(buildCThreadFixtureForTest(directory)));
+  if (!flag) console.log(json(await buildCThreadFixtureForTest(directory)));
   else if (flag === "--verify")
     console.log(json({ verified: true, size: verifiedCThreadFixture(directory).length }));
   else if (flag === "--verify-toolchain") {
-    verifyCThreadCompiler(directory);
+    await verifyCThreadCompiler(directory);
     console.log(json({ verifiedToolchain: true }));
   } else throw new Error("usage: build-c-thread-fixture.ts OUTDIR [--verify | --verify-toolchain]");
 }

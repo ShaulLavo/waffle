@@ -21,6 +21,7 @@ import {
   allocateVfsIdentity,
   createIdentityAllocator,
   createOwnerStatesBuffer,
+  createProcessVfsIdentity,
   createSiblingVfsIdentity,
   fsErrno,
   getVfsDescriptor,
@@ -52,6 +53,8 @@ import { VfsOwnerLostError } from "../vfs/transport/lane-layout.js";
 import { VfsWorkerHostClient } from "../vfs/worker/host-client.js";
 import type { HostWatchNotification, KernelWorkerMountConfig } from "../vfs/worker/protocol.js";
 import type { OperationBinding } from "./operations/protocol.js";
+import { ExecRollbackError } from "./exec-rollback.js";
+import type { StagedSuccessor } from "./process-broker/contracts.js";
 import { createModuleWorker, type WorkerSource } from "./worker/source.js";
 
 export interface StatOptions {
@@ -141,6 +144,8 @@ export type EntryMetadata = LeafEntry | (EntryStat & { kind: "dir" });
 export type Entry = LeafEntry | (EntryStat & { kind: "dir"; children: Map<string, EntryMetadata> });
 
 const textEncoder = new TextEncoder();
+/** Rolled-back lanes kept for reuse; more would hold reservations nothing may ask for again. */
+const SPARE_LANES = 4;
 const textDecoder = new TextDecoder();
 
 const defaultFilesystemWorker = (): Worker =>
@@ -322,8 +327,10 @@ export class SharedFilesystem {
   private readonly opfsIoWorker: Worker | undefined;
   private readonly kernelWorker: Worker;
   private readonly activeWatches = new Set<() => void>();
-  /** Primary lanes attached through `connect`, keyed by lane id. */
+  /** Primary lanes attached through `connect` or `stageSuccessor`, keyed by lane id. */
   private readonly lanes = new Map<number, VfsIdentity>();
+  /** Guest doorbells of staged successor lanes, already attached, until `connect` takes them. */
+  private readonly stagedPorts = new Map<number, MessagePort>();
   /** Thread lanes per process, keyed by lane id (callers pass copies, never the original). */
   private readonly siblingLanes = new Map<number, Map<number, VfsIdentity>>();
   /** Admitted host operations; `drain` joins them and sealing refuses new ones. */
@@ -335,6 +342,8 @@ export class SharedFilesystem {
    * no ledger and lets the bridge allocate.
    */
   private readonly allocateLane: LaneAllocator | undefined;
+  /** Rolled-back successor lanes, reused before the ledger is charged for a new one. */
+  private readonly spareLanes: SharedArrayBuffer[] = [];
   private _state: SharedFilesystemState = Object.freeze({ status: "opening" });
   private disposed = false;
   private sealed = false;
@@ -352,6 +361,7 @@ export class SharedFilesystem {
     const onBusy = ownership?.onBusy ?? options.onBusy;
     this.allocateLane = reservations
       ? () =>
+          this.spareLanes.pop() ??
           reservations.buffer("filesystem-root", {
             kind: "fixed-buffer",
             length: bytes(VFS_LANE_BYTES),
@@ -477,6 +487,11 @@ export class SharedFilesystem {
     if (this.disposed || isVfsIdentityRevoked(identity)) {
       throw new FilesystemError(11, "Filesystem is revoked or disposed");
     }
+    const staged = this.stagedPorts.get(identity.laneId);
+    if (staged) {
+      this.stagedPorts.delete(identity.laneId);
+      return { ...identity, port: staged };
+    }
     const channel = new MessageChannel();
     this.lanes.set(identity.laneId, identity);
     if (this.ownershipLost) wakeVfsLaneLost(identity);
@@ -486,6 +501,76 @@ export class SharedFilesystem {
         revokeVfsIdentity(identity);
       });
     return { ...identity, port: channel.port2 };
+  }
+
+  /**
+   * Exec admission: mint the successor's identity with a lane from this page's reservation,
+   * clone the kept kernel fds into its staged record, and attach its lane. The lane belongs to
+   * the page, not the source image. A failure undoes every step before it rejects.
+   */
+  async stageSuccessor(source: VfsIdentity, keptFds: readonly number[]): Promise<StagedSuccessor> {
+    if (this.disposed || isVfsIdentityRevoked(source)) {
+      throw new FilesystemError(11, "Filesystem is revoked or disposed");
+    }
+    const identity = createProcessVfsIdentity(source, source.posixOwner, this.allocateLane);
+    const channel = new MessageChannel();
+    this.lanes.set(identity.laneId, identity);
+    this.stagedPorts.set(identity.laneId, channel.port2);
+    let attaching = false;
+    const rollback = async () => {
+      revokeVfsIdentity(identity);
+      // A lane no image connected to is reachable only from here and the kernel's released view.
+      const unclaimed = this.stagedPorts.has(identity.laneId);
+      this.dropStagedPort(identity.laneId);
+      if (!attaching) channel.port1.close();
+      // Tracked like a reap, so `drain` joins it; the lane stays ours until the kernel confirms.
+      await this.released(this.track(this.host.exitProcess(identity.pid)));
+      this.lanes.delete(identity.laneId);
+      if (unclaimed) this.spareLane(identity.sab);
+    };
+    try {
+      const kernelFds = keptFds.length
+        ? await this.host.spawnFds(source.pid, identity.pid, keptFds)
+        : [];
+      attaching = true;
+      await this.host.attachSpawnedLane(
+        identity.laneId,
+        identity.pid,
+        identity.sab,
+        channel.port1,
+        keptFds.length ? "adopt" : "create",
+        source.pid,
+        source.caller,
+      );
+      if (this.ownershipLost) wakeVfsLaneLost(identity);
+      const publish = () => void this.track(this.host.publishProcess(identity.pid)).catch(() => {});
+      return { identity, kernelFds, publish, rollback };
+    } catch (error) {
+      // The exec caller sees the kernel's errno, converted at this boundary.
+      const refusal = isVfsErrnoError(error)
+        ? new FilesystemError(fsErrno(error), error.message)
+        : error;
+      await rollback().catch((cleanup: unknown) => {
+        throw new ExecRollbackError(refusal, cleanup);
+      });
+      throw refusal;
+    }
+  }
+
+  /**
+   * Keep a rolled-back lane for the next one, so its reservation is capacity this facade can
+   * use again at once. The ledger still charges it: the buffer stays reachable from here.
+   */
+  private spareLane(sab: SharedArrayBuffer): void {
+    // A rollback that settles after disposal began must not refill the emptied pool.
+    if (!this.allocateLane || this.disposed || this.spareLanes.length >= SPARE_LANES) return;
+    new Uint8Array(sab).fill(0);
+    this.spareLanes.push(sab);
+  }
+
+  private dropStagedPort(laneId: number): void {
+    this.stagedPorts.get(laneId)?.close();
+    this.stagedPorts.delete(laneId);
   }
 
   connectObserved(
@@ -558,6 +643,7 @@ export class SharedFilesystem {
     reapVfsIdentity(identity);
     this.takeSiblings(identity.pid);
     this.lanes.delete(identity.laneId);
+    this.dropStagedPort(identity.laneId);
     void this.track(this.host.exitProcess(identity.pid)).catch(() => {});
   }
 
@@ -569,6 +655,7 @@ export class SharedFilesystem {
     const siblings = this.takeSiblings(identity.pid);
     await waitForVfsQuiescence(identity);
     this.lanes.delete(identity.laneId);
+    this.dropStagedPort(identity.laneId);
     if (this.ownershipLost || this._state.status !== "ready") return;
     await Promise.all(
       Array.from(siblings, (sibling) => this.released(this.host.detachGuestLane(sibling.laneId))),
@@ -619,6 +706,8 @@ export class SharedFilesystem {
 
   private async performDispose(): Promise<void> {
     this.disposed = true;
+    // Spare lanes go with the facade; their charges return on the ledger's collection receipt.
+    this.spareLanes.length = 0;
     this.beginRuntimeDispose();
     try {
       // Admitted operations wait for startup. A persistent startup still waiting on its

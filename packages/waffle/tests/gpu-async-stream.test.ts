@@ -6,6 +6,7 @@ import {
   encodeGpuStruct,
 } from "../tooling/gpu-stream-layout.ts";
 import expected from "./fixtures/gpu/async-expected.json";
+import { SubprocessBudget } from "./owned-subprocess.ts";
 
 function literal(hex: string): Uint8Array {
   return Uint8Array.from(Buffer.from(hex.replaceAll(/\s/g, ""), "hex"));
@@ -95,13 +96,16 @@ test("G2 generator checks mutable outputs, exact returns, callbacks and reserved
   expect(() => compileSchema(changed, selection)).toThrow("Callback signature");
 });
 
+// The SDK sentinel compile: 45 s inside a 60 s share.
+const budget = new SubprocessBudget("gpu-async-stream.test.ts", 90_000);
 test.skipIf(!process.env.WASI_SDK_PATH)(
   "wasm32 C whole-map sentinel normalizes before widening against pinned header",
   async () => {
-    const { mkdtempSync, writeFileSync, rmSync, readFileSync } = await import("node:fs");
+    const { mkdtempSync, writeFileSync, readFileSync } = await import("node:fs");
     const { join, resolve } = await import("node:path");
     const { tmpdir } = await import("node:os");
     const scratch = mkdtempSync(join(tmpdir(), "g2-source-"));
+    const run = budget.child("source sentinel", 60_000);
     try {
       writeFileSync(
         join(scratch, "sentinel.c"),
@@ -121,7 +125,7 @@ int check(void) {
       const clang = process.env.WASI_SDK_PATH
         ? join(process.env.WASI_SDK_PATH, "bin/clang")
         : "clang";
-      const result = Bun.spawnSync(
+      const result = await run.run(
         [
           clang,
           "--target=wasm32-wasip1",
@@ -139,18 +143,19 @@ int check(void) {
           "-o",
           join(scratch, "sentinel.wasm"),
         ],
-        { stderr: "pipe" },
+        { limitMs: 45_000 },
       );
-      expect(result.stderr.toString()).toBe("");
+      expect(result.stderr).toBe("");
       expect(result.exitCode).toBe(0);
       const module = await WebAssembly.instantiate(readFileSync(join(scratch, "sentinel.wasm")));
       const check = module.instance.exports.check;
       if (typeof check !== "function") throw new Error("Missing source sentinel control");
       expect(check()).toBe(1);
     } finally {
-      rmSync(scratch, { recursive: true, force: true });
+      await budget.removeScratch(scratch);
     }
   },
+  75_000,
 );
 
 test("production output sizing and direct shared-arena UTF-8 writing match independent C layouts", async () => {
