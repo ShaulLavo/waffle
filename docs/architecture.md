@@ -497,9 +497,11 @@ unread deliveries can be recovered from an idle, closed or killed reader. Relay 
 between bounded batches so kill and exit messages cannot be starved by continuous traffic.
 A relay reader's readiness sums the writer rings, the relay's staged chunk and the delivery
 rings. The supervisor brackets each move between them (staging, delivery, recovery) with a
-generation word, and a reader's scan retries while one is in progress, so it never counts the
-same bytes twice. If the supervisor stays busy for a few scans, the reader reports no bytes, and
-the handoff in progress wakes it when it ends.
+generation word. A reader that finds a move in progress waits on that word until the move ends,
+then scans again, so it never counts the same bytes twice and a zero-timeout poll still sees a
+delivery it can read. Moves are short, synchronous and never wait on a reader. A thread that
+cannot block (a browser page) spins instead, and a page-side reader shares the supervisor's
+thread, so it never finds a move in progress.
 
 Header byte 44 holds the pipe layout version. A new pipe is stamped with it, and every attach
 (host controller, worker controller or endpoint) refuses a buffer with another version or too

@@ -11,6 +11,7 @@ import {
   atomicsCompareExchange,
   atomicsExchange,
   atomicsLoad,
+  atomicsNotify,
   atomicsOr,
   atomicsStore,
   atomicsWait,
@@ -140,13 +141,21 @@ function ringForEach(rings: readonly Ring[], callback: (ring: Ring) => void): vo
   for (let index = 0; index < rings.length; index++) callback(rings[index]!);
 }
 
-/** Relay handoff generation: bit 0 is set while the supervisor moves bytes between the places
- * `relayAvailable` sums, bits 0-29 count handoffs, and HANDOFF_WAKE asks the supervisor to
- * signal when the current handoff ends. */
-const HANDOFF_WAKE = 1 << 30;
-const HANDOFF_COUNT = HANDOFF_WAKE - 1;
-/** Consistent scans tried before a reader reports nothing and waits for the handoff's wake. */
-const HANDOFF_SCANS = 8;
+/** Longest single sleep, in milliseconds, of a reader waiting for a relay handoff to end. The
+ * handoff's end notifies the generation word, so this only bounds one wait, not the scan. */
+const HANDOFF_WAIT = 1;
+/** False once `Atomics.wait` has refused to block this thread (a browser page): such a reader
+ * spins on the generation word instead. */
+let handoffWaits = true;
+/** Let the relay handoff that left the generation word at `seen` finish. */
+function awaitHandoff(generation: Int32Array, seen: number): void {
+  if (!handoffWaits) return;
+  try {
+    atomicsWait(generation, 0, seen, HANDOFF_WAIT);
+  } catch {
+    handoffWaits = false;
+  }
+}
 
 class PipeState {
   readonly control: Int32Array;
@@ -351,20 +360,21 @@ class PipeState {
       ringReduce(this.readers, 0, (total, ring) => total + (ring.owner !== 0 ? ring.available : 0))
     );
   }
-  /** `relayTotal` for a reader, read as one snapshot: a scan that overlaps a handoff could
-   * count the moving bytes in both places. Retry such scans; if the supervisor stays busy,
-   * report nothing and make the handoff's end wake the reader to scan again. Any partial
-   * read, even of one ring's two cursors, could pair values from either side of a handoff. */
+  /** `relayTotal` for a reader, read as one snapshot. The generation word is odd while the
+   * supervisor moves bytes between the places it sums, and changes with every move. A scan that
+   * overlaps a move could count the moving bytes twice, or pair a ring's cursors from either
+   * side of it, so the reader waits for the move to end and scans again. Moves are short and
+   * synchronous, and the supervisor never waits on a reader inside one. */
   relayAvailable(): number {
-    for (let scan = 0; scan < HANDOFF_SCANS; scan++) {
+    for (;;) {
       const before = atomicsLoad(this.handoff, 0);
-      if (before & 1) continue;
+      if (before & 1) {
+        awaitHandoff(this.handoff, before);
+        continue;
+      }
       const total = this.relayTotal();
-      if (((atomicsLoad(this.handoff, 0) ^ before) & HANDOFF_COUNT) === 0) return total;
+      if (atomicsLoad(this.handoff, 0) === before) return total;
     }
-    // A handoff that already ended will not see the request: wake the caller now instead.
-    if (!(atomicsOr(this.handoff, 0, HANDOFF_WAKE) & 1)) this.signal();
-    return 0;
   }
   nextTicket(): bigint {
     return BigInt.asIntN(64, atomicsAdd(this.sequence, 0, 1n) + 1n);
@@ -1003,23 +1013,15 @@ export class PipeController {
     atomicsStore(this.state.control, 4, typedArrayLength(recovered));
     return count;
   }
-  /** Run one move of bytes between the places `relayAvailable` sums as a handoff: readers'
-   * scans that overlap it retry, and a reader that gave up is woken when it ends. */
+  /** Run one move of bytes between the places `relayAvailable` sums as a handoff. Readers whose
+   * scans overlap it wait on the generation word until it ends. */
   private handoff(move: () => number): number {
     atomicsAdd(this.state.handoff, 0, 1);
     try {
       return move();
     } finally {
-      this.endHandoff();
-    }
-  }
-  private endHandoff(): void {
-    for (;;) {
-      const seen = atomicsLoad(this.state.handoff, 0);
-      const next = (seen + 1) & HANDOFF_COUNT;
-      if (atomicsCompareExchange(this.state.handoff, 0, seen, next) !== seen) continue;
-      if (seen & HANDOFF_WAKE) this.state.signal();
-      return;
+      atomicsAdd(this.state.handoff, 0, 1);
+      atomicsNotify(this.state.handoff, 0);
     }
   }
   private selectDelivery(): { ring: Ring; incarnation: number; budget: number } | undefined {
