@@ -867,6 +867,7 @@ function controlledSession(reply = okReply()) {
     };
   };
   const closed = Promise.withResolvers<void>();
+  const closeCalled = Promise.withResolvers<void>();
   const factory: WebTransportFactory = () => ({
     ready: Promise.resolve(),
     closed: closed.promise,
@@ -879,6 +880,7 @@ function controlledSession(reply = okReply()) {
       state.publishedAtClose = state.published;
       errorStreams();
       closed.resolve();
+      closeCalled.resolve();
     },
   });
   return {
@@ -886,6 +888,7 @@ function controlledSession(reply = okReply()) {
     state,
     submitted: submitted.promise,
     allocated: allocated.promise,
+    closeCalled: closeCalled.promise,
     /** The relay side ends every stream, the transport, or both at once. */
     end(scope: "stream" | "transport" | "both") {
       if (scope !== "transport") errorStreams();
@@ -953,7 +956,11 @@ test("an abort or session end before an accepted reply is published rejects the 
           () => "opened",
           (error: unknown) => (error === reason ? "aborted" : (error as { code?: string }).code),
         );
-        if (event === "end") publishedAtEvent = relay.state.publishedAtClose;
+        // The client closes the transport once the stream resets the session end started settle.
+        if (event === "end") {
+          await relay.closeCalled;
+          publishedAtEvent = relay.state.publishedAtClose;
+        }
         outcomes.add(outcome);
         expect({ event, steps, outcome, headers: relay.state.headers }).toEqual({
           event,
@@ -1071,3 +1078,264 @@ test("a discovery request that never answers fails setup retryably at the probe 
     await carrier.close();
   }
 }, 9000);
+
+// A transport whose stream writes stay in flight until the test releases them, as a browser write
+// is in flight until its promise reaction runs. Sink aborts and transport closes are recorded.
+function handoffTransport(options: {
+  reply: boolean;
+  stallAbort?: boolean;
+  close?: "settles" | "hangs" | "throws";
+}) {
+  const order: string[] = [];
+  const writing = Promise.withResolvers<void>();
+  const closed = Promise.withResolvers<void>();
+  const decoder = new OpenHeaderDecoder();
+  let output!: ReadableByteStreamController;
+  let opened = false;
+  let release = () => {};
+  const factory: WebTransportFactory = () => ({
+    ready: Promise.resolve(),
+    closed: closed.promise,
+    createBidirectionalStream: () =>
+      Promise.resolve({
+        readable: new ReadableStream<Uint8Array>({
+          type: "bytes",
+          start(controller) {
+            if (!("byobRequest" in controller)) throw new Error("Expected byte stream");
+            output = controller;
+          },
+        }),
+        writable: new WritableStream<Uint8Array>({
+          write(bytes) {
+            if (!opened && decoder.push(bytes) && options.reply) {
+              opened = true;
+              output.enqueue(Uint8Array.from(okReply()));
+              return;
+            }
+            const written = Promise.withResolvers<void>();
+            release = written.resolve;
+            writing.resolve();
+            return written.promise;
+          },
+          abort() {
+            order.push("stream abort");
+            if (options.stallAbort) return new Promise<void>(() => {});
+          },
+        }),
+      }),
+    close() {
+      order.push("transport close");
+      if (options.close === "throws") throw new Error("close failed");
+      if ((options.close ?? "settles") === "settles") closed.resolve();
+    },
+  });
+  return { factory, order, writing: writing.promise, release: () => release() };
+}
+
+test("a session closes its transport only after the stream aborts it started reach the sink", async () => {
+  // Chromium needs a send stream's abort to reach the stream before its WebTransport closes.
+  // A write in flight defers that abort, so the session must not close the transport before it.
+  const cases = ["caller abort", "revoke", "close"].map((event) => ({ event, inFlight: "header" }));
+  const orders: Record<string, string[]> = {};
+  for (const { event, inFlight } of cases.concat([{ event: "close", inFlight: "data" }])) {
+    const relay = handoffTransport({ reply: inFlight === "data" });
+    const run = fixture(relay.factory, undefined, { carriers: ["webtransport"] });
+    const abort = new AbortController();
+    const opening = run.relay.connect(target, abort.signal);
+    void opening.catch(() => {});
+    if (inFlight === "data")
+      void (await opening).writable
+        .getWriter()
+        .write(new Uint8Array(16))
+        .catch(() => {});
+    await relay.writing;
+    let closing: Promise<void> | undefined;
+    if (event === "caller abort") abort.abort(new Error("caller stopped"));
+    if (event === "revoke") run.relay.revoke();
+    if (event === "close") closing = run.relay.close();
+    // A browser write in flight settles within the microtasks of the current task.
+    await microtasks(20);
+    relay.release();
+    await opening.catch(() => {});
+    await (closing ?? run.relay.close());
+    orders[`${event} during ${inFlight}`] = relay.order;
+  }
+  const expected = ["stream abort", "transport close"];
+  expect(orders).toEqual({
+    "caller abort during header": expected,
+    "revoke during header": expected,
+    "close during header": expected,
+    "close during data": expected,
+  });
+});
+
+test("a write held past the cleanup deadline keeps the transport open until the abort reaches the sink", async () => {
+  // The public close settles on its own deadline. The physical close still waits for the abort:
+  // closing the transport first is the order Chromium does not handle.
+  const relay = handoffTransport({ reply: false });
+  const run = fixture(relay.factory, undefined, { carriers: ["webtransport"] });
+  const opening = run.relay.connect(target, new AbortController().signal);
+  void opening.catch(() => {});
+  await relay.writing;
+  const closing = run.relay.close();
+  await expect(closing).rejects.toThrow();
+  expect(relay.order).toEqual([]);
+  relay.release();
+  await opening.catch(() => {});
+  await microtasks(20);
+  expect(relay.order).toEqual(["stream abort", "transport close"]);
+}, 15000);
+
+/** Transports whose stream writes stay in flight until `release()`; `later` builds any after `first`. */
+function stuckTransports(options: { first?: number; later?: () => WebTransportLike } = {}) {
+  const order: string[] = [];
+  let constructed = 0;
+  const releases: (() => void)[] = [];
+  let held = Promise.withResolvers<void>();
+  let open = 0;
+  let peak = 0;
+  const factory: WebTransportFactory = () => {
+    constructed++;
+    if (options.later && constructed > (options.first ?? 1)) return options.later();
+    open++;
+    peak = Math.max(peak, open);
+    const closed = Promise.withResolvers<void>();
+    let closing = false;
+    return {
+      ready: Promise.resolve(),
+      closed: closed.promise,
+      createBidirectionalStream: async () => ({
+        readable: new ReadableStream<Uint8Array>(),
+        writable: new WritableStream<Uint8Array>({
+          write() {
+            const written = Promise.withResolvers<void>();
+            releases.push(written.resolve);
+            held.resolve();
+            return written.promise;
+          },
+          abort() {
+            order.push("stream abort");
+          },
+        }),
+      }),
+      close() {
+        if (!closing) open--;
+        closing = true;
+        order.push("transport close");
+        closed.resolve();
+      },
+    };
+  };
+  return {
+    factory,
+    order,
+    open: () => open,
+    peak: () => peak,
+    constructed: () => constructed,
+    nextWrite() {
+      held = Promise.withResolvers<void>();
+      return held.promise;
+    },
+    release: () => releases.splice(0).forEach((resolve) => resolve()),
+  };
+}
+
+test("a connector keeps at most one retired transport open while a stream write never settles", async () => {
+  // Each cycle ends an opening connect while its header write is held, which retires its session.
+  // The next session waits for that transport within its probe deadline, then falls back.
+  const relay = stuckTransports();
+  const run = fixture(relay.factory);
+  for (let cycle = 0; cycle < 3; cycle++) {
+    const writing = relay.nextWrite();
+    const abort = new AbortController();
+    const opening = run.relay.connect(target, abort.signal);
+    const held = await Promise.race([
+      writing.then(() => true),
+      opening.then(
+        () => false,
+        () => false,
+      ),
+    ]);
+    if (held) abort.abort(new Error("caller stopped"));
+    await opening.catch(() => {});
+  }
+  expect({ peak: relay.peak(), websockets: run.sockets() }).toEqual({ peak: 1, websockets: 2 });
+  relay.release();
+  await microtasks(20);
+  expect(relay.open()).toBe(0);
+  expect(relay.order).toEqual(["stream abort", "transport close"]);
+  // The retired transport outlived the cleanup deadline, so the relay reports that debt.
+  await expect(run.relay.close()).rejects.toThrow("cleanup");
+}, 20000);
+
+test("a reconnect blocked by the retired transport leaves WebTransport on for the next connect", async () => {
+  // Waiting for the connector's own retired transport is local congestion: only the blocked
+  // attempt falls back (or fails without WebSocket), and no WebTransport cooldown starts.
+  const outcomes: Record<string, unknown> = {};
+  for (const carriers of [undefined, ["webtransport"] as const]) {
+    const relay = stuckTransports({ later: () => session(mockStream()) });
+    const run = fixture(relay.factory, undefined, carriers ? { carriers: carriers.slice() } : {});
+    const writing = relay.nextWrite();
+    const abort = new AbortController();
+    const first = run.relay.connect(target, abort.signal);
+    void first.catch(() => {});
+    await writing;
+    abort.abort(new Error("caller stopped"));
+    await first.catch(() => {});
+    const blocked = await run.relay.connect(target, new AbortController().signal).then(
+      () => run.relay.carrier,
+      (error: Error) => error.message,
+    );
+    relay.release();
+    await microtasks(20);
+    const next = await run.relay.connect(target, new AbortController().signal).then(
+      () => run.relay.carrier,
+      (error: Error) => error.message,
+    );
+    outcomes[carriers ? "webtransport only" : "both carriers"] = {
+      blocked,
+      next,
+      transports: relay.constructed(),
+    };
+    await run.relay.close();
+  }
+  expect(outcomes).toEqual({
+    "both carriers": { blocked: "websocket", next: "webtransport", transports: 2 },
+    "webtransport only": { blocked: "ENETUNREACH", next: "webtransport", transports: 2 },
+  });
+}, 20000);
+
+test("a stream abort that never settles still lets the session close its transport", async () => {
+  // The session waits for the abort to reach the sink, never for the sink's abort to settle.
+  const settles = handoffTransport({ reply: true, stallAbort: true });
+  const run = fixture(settles.factory, undefined, { carriers: ["webtransport"] });
+  void (await run.relay.connect(target, new AbortController().signal)).writable
+    .getWriter()
+    .write(new Uint8Array(16))
+    .catch(() => {});
+  await settles.writing;
+  const closing = run.relay.close();
+  settles.release();
+  await expect(closing).resolves.toBeUndefined();
+  expect(settles.order).toEqual(["stream abort", "transport close"]);
+
+  const hangs = handoffTransport({ reply: true, stallAbort: true, close: "hangs" });
+  const stuck = fixture(hangs.factory, undefined, { carriers: ["webtransport"] });
+  void (await stuck.relay.connect(target, new AbortController().signal)).writable
+    .getWriter()
+    .write(new Uint8Array(16))
+    .catch(() => {});
+  await hangs.writing;
+  const unsettled = stuck.relay.close();
+  hangs.release();
+  await expect(unsettled).rejects.toThrow();
+  expect(hangs.order).toEqual(["stream abort", "transport close"]);
+}, 15000);
+
+test("a transport close that throws leaves the relay close rejected", async () => {
+  const relay = handoffTransport({ reply: true, close: "throws" });
+  const run = fixture(relay.factory, undefined, { carriers: ["webtransport"] });
+  await run.relay.connect(target, new AbortController().signal);
+  await expect(run.relay.close()).rejects.toThrow();
+  expect(relay.order).toEqual(["stream abort", "transport close"]);
+});
