@@ -105,6 +105,10 @@ export class StreamTransport implements FrameTransport {
   attach(_flow: TcpFlow): void {}
   async handoffHeader(reply: OpenReply, handoff: () => void): Promise<void> {
     this.opened = true;
+    // A refusal stops the client's direction (code 1) before the reply and FIN go out. When a
+    // browser tab handles that STOP_SENDING after the same stream's FIN, Chromium surfaces a
+    // code-less abort, so the stop goes first.
+    if (!reply.ok) this.channel.stopInput(1);
     handoff();
     await this.channel.writer.write(encodeOpenHeader(reply));
     if (!reply.ok) await this.channel.writer.close();

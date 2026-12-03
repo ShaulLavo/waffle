@@ -328,8 +328,8 @@ Seen in `packages/waffle-relay` `test:conformance:webtransport` (Chromium, TypeS
 the PC heavy runner, while #785 was in review.
 
 **Generic writable stop after a header rejection.** `g5.wt.negative-not-allowlisted` failed once in
-17 full browser runs, and `g2.wt.missing-window` once in 4 more with the host load average at 40 to
-50. Run alone, `g5.wt.negative-not-allowlisted` passed 25 of 25 and then 20 of 20, while
+17 full browser runs, and `g2.wt.missing-window` once in 4 more with the host load average at 40
+to 50. Run alone, `g5.wt.negative-not-allowlisted` passed 25 of 25 and then 20 of 20, while
 `g2.wt.missing-window` failed 1 of 20 with the same signature at a load average near 40. In both, the header write succeeded, the rejection reply
 and FIN arrived (`readable: "fin"`), and the writable side ended with
 `stopped:NetworkError: The stream was aborted by the remote server` instead of `stopped:1`, so the
@@ -342,10 +342,16 @@ arrived before the header write left the browser, and the readable side's RESET_
 code. That fallback (`resetOnWriteFailure`) does not apply to these two rows: their write did not
 fail, and their readable side ended with FIN, so it carries no code. The rows are not loosened.
 
-Hypothesis: Chromium delivers the remote stop to the writable as a generic abort when it races the
-stream's teardown after FIN. Next step: run the browser suite with `--log-net-log` until one of
-these rows fails, then compare the failing stream's STREAM, FIN, ACK and STOP_SENDING order with a
-passing one.
+Cause (2026-12-03): Chromium. When the network service receives STOP_SENDING it sends
+`OnReceivedStopSending(id, code)` on the client pipe and closes the stream's outgoing data pipe in
+the same step. If the tab's main thread is busy while the refusal's FIN and the stop both arrive,
+it handles the outgoing pipe's closure before the stop message; `OutgoingStream::OnPeerClosed`
+errors the writable with the generic abort and forgets the stream, and the coded message is then
+dropped. A page that blocks its main thread for 300 ms after the header write turns both rows into
+5 of 5 failures with this exact signature; a server that stops before the reply and FIN passes 5 of
+5 under the same block. The TS server now does that (`StreamTransport.handoffHeader`), the reference
+requires it of the native server, and the rows stay strict. Upstream candidate in
+`/work/reports/upstream-bugs/README.md`.
 
 **Chromium renderer SIGSEGV.** `g6.client.paused-reader-webtransport` (published client, 1 MiB
 push into a paused 16 KiB reader) ended two of four full runs with `FATAL ... evaluate: Target

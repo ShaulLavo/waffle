@@ -52,6 +52,10 @@ export class ByteChannel {
       return result.header;
     }
   }
+  /** Stops the peer's direction (STOP_SENDING on WebTransport) while this side keeps writing. */
+  stopInput(code: ResetCode): void {
+    void this.reader.cancel(this.resetReason(code)).catch(() => {});
+  }
   reset(code: ResetCode): Promise<void> {
     this.cancellation ??= Promise.allSettled([
       this.reader.cancel(this.resetReason(code)),
