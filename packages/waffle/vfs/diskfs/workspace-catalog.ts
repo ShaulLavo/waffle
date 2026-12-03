@@ -19,6 +19,16 @@ export interface CatalogRow {
 export const isVisibleRow = (row: CatalogRow | undefined): row is CatalogRow =>
   row?.state === "active" && !row.slots;
 
+/**
+ * Whether the origin has a catalog, by listing databases rather than opening one, so a mount in
+ * an origin that never made a catalog touches no database but its own volume.
+ */
+async function catalogListed(): Promise<boolean> {
+  if (typeof indexedDB.databases !== "function") return true;
+  const listed = await indexedDB.databases();
+  return listed.some((entry) => entry.name === WORKSPACE_CATALOG_NAME);
+}
+
 /** Open the catalog only if it exists: a reader never creates it. */
 function openExistingCatalog(): Promise<IDBDatabase | undefined> {
   return new Promise((resolve, reject) => {
@@ -54,7 +64,7 @@ function readRow(db: IDBDatabase, id: WorkspaceId): Promise<CatalogRow | undefin
 
 /** `id`'s catalog row, or undefined where the origin has no catalog or the catalog no row. */
 export async function readCatalogRow(id: WorkspaceId): Promise<CatalogRow | undefined> {
-  if (typeof indexedDB === "undefined") return undefined;
+  if (typeof indexedDB === "undefined" || !(await catalogListed())) return undefined;
   const db = await openExistingCatalog();
   if (!db) return undefined;
   try {
