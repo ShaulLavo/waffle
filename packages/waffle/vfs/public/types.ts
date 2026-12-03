@@ -119,7 +119,8 @@ export interface SealedTree {
   release(): Promise<void>;
 }
 
-type EntryCondition =
+/** @public A package entry exports it because public signatures name it. */
+export type EntryCondition =
   | { readonly ifVersion: EntryVersion; readonly exclusive?: never }
   | { readonly exclusive: true; readonly ifVersion?: never }
   | { readonly ifVersion?: never; readonly exclusive?: false };
@@ -153,7 +154,7 @@ export interface TreePublishOptions<D extends Durability> {
   readonly durability: D;
 }
 
-interface PublicationMap {
+export type Publication<D extends Durability = Durability> = {
   readonly visible: {
     readonly durability: "visible";
     readonly version: EntryVersion;
@@ -165,9 +166,7 @@ interface PublicationMap {
     readonly mutation: bigint;
     readonly receipt: DurableReceipt;
   };
-}
-
-export type Publication<D extends Durability = Durability> = PublicationMap[D];
+}[D];
 
 export interface RootedFilesystem extends RootedCommonOperations {
   open(path: BytePath, options: OpenOptions): Promise<OpenFile>;
@@ -217,20 +216,24 @@ export interface MountManager {
   unmount(id: string, options?: { readonly detach?: boolean }): Promise<void>;
 }
 
-/** Opaque subsystem-owned capability markers retained from existing non-FS contracts. */
-interface TerminalCapability {
+// Opaque subsystem-owned capability markers retained from existing non-FS contracts.
+/** @public A package entry exports it because public signatures name it. */
+export interface TerminalCapability {
   readonly id: string;
 }
 
-interface SurfaceCapability {
+/** @public A package entry exports it because public signatures name it. */
+export interface SurfaceCapability {
   readonly id: string;
 }
 
-interface TerminalView {
+/** @public A package entry exports it because public signatures name it. */
+export interface TerminalView {
   readonly id: string;
 }
 
-interface SurfaceView {
+/** @public A package entry exports it because public signatures name it. */
+export interface SurfaceView {
   readonly id: string;
 }
 
