@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { fileURLToPath } from "node:url";
 import { BLOCK_SIZE, Errno, VfsEngine, VfsErrnoError, type ErrnoCode } from "../vfs/index.js";
 import {
   BLOCKS_PER_EXTENT,
@@ -1053,6 +1054,7 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
           incarnation: 3,
           create: true,
           maxHandles: 2,
+          handleBudget: new OpfsHandleBudget(2),
         });
         const opfsDrv = await DiskfsDriver.open(faultDisk, { formatIfEmpty: true });
         await faultDisk.provisionExtent(1);
@@ -1243,11 +1245,13 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
 
       // Configuring the runtime budget requires a fresh process because opening any volume locks it.
       const budgetProbe = new URL("./fixtures/opfs-runtime-budget-probe.ts", import.meta.url);
-      const budgetCheck = Bun.spawnSync([process.execPath, budgetProbe.pathname], {
+      const budgetProbeTimeoutMs = 10_000;
+      const budgetCheck = Bun.spawnSync([process.execPath, fileURLToPath(budgetProbe)], {
         stderr: "pipe",
-        timeout: 10_000,
+        timeout: budgetProbeTimeoutMs,
       });
-      expect(budgetCheck.exitCode, budgetCheck.stderr.toString()).toBe(0);
+      const budgetFailure = `exit ${budgetCheck.exitCode}, signal ${budgetCheck.signalCode ?? "none"} (deadline ${budgetProbeTimeoutMs} ms)\n${budgetCheck.stderr.toString()}`;
+      expect(budgetCheck.exitCode, budgetFailure).toBe(0);
 
       // Opening and closing a volume before any explicit configuration also locks the budget.
       const opfsUrl = new URL("../vfs/diskfs/opfs-disk.ts", import.meta.url).href;
