@@ -67,7 +67,12 @@ import {
   type RemoteValue,
 } from "./protocol.js";
 import { SocketScopeRegistry, unlinkSocketEntry } from "./socket-scopes.js";
-import { WorkspaceTakeover, askPageRelease, type MountedDiskHandle } from "./workspace-takeover.js";
+import {
+  WorkspaceTakeover,
+  askPageRelease,
+  settleBefore,
+  type MountedDiskHandle,
+} from "./workspace-takeover.js";
 
 const DEFAULT_TMPFS_BUDGET_BYTES = 512 * 1024 * 1024;
 const MAX_WRITE_SYMLINK_HOPS = 40;
@@ -395,6 +400,9 @@ export class VfsKernelWorkerHost {
     try {
       return await task;
     } catch (err) {
+      // The page stops this Worker on a failed init: a takeover that cancelled startup commits,
+      // closes and replies first. Waited outside `task`, which the takeover's quiesce joins.
+      if (req.type === "init") await this.takeover?.settled();
       return { response: formatErrorResponse(req.id, err) };
     }
   }
@@ -809,6 +817,7 @@ export class VfsKernelWorkerHost {
     config: KernelWorkerInitConfig,
   ): Promise<MountInfo> {
     const workspace = spec.workspace ?? "waffle-workspace";
+    this.refuseWhileHeld();
     const openSignal = this.openCancelSignal();
     // The catalog is read under the workspace lock, which `workspaces.remove` holds while it
     // tombstones a row, so a removal can never land between the check and the open.
@@ -859,7 +868,8 @@ export class VfsKernelWorkerHost {
         throw new VfsErrnoError(Errno.ECANCELED, "VFS Kernel Worker disposed");
       }
       // A takeover holding mounts refuses one not attached yet, and waits for one attaching now.
-      if (this.mountsHeld) throw new VfsErrnoError(Errno.EBUSY, "Workspaces are being handed over");
+      // An open that started before the hold stops short of attaching.
+      this.refuseWhileHeld();
       const mounted = { workspace, driver, closeDisk: opened.close };
       const attaching = this.attachDiskfs(spec, driver).then((info) => {
         this.mountedDisks.push(mounted);
@@ -882,6 +892,10 @@ export class VfsKernelWorkerHost {
       releaseLock?.();
       throw error;
     }
+  }
+
+  private refuseWhileHeld(): void {
+    if (this.mountsHeld) throw new VfsErrnoError(Errno.EBUSY, "Workspaces are being handed over");
   }
 
   private openCancelSignal(): AbortSignal {
@@ -1020,14 +1034,15 @@ export class VfsKernelWorkerHost {
     this.takeover ??= WorkspaceTakeover.serve({
       ownedDisks: () => this.mountedDisks.concat(Array.from(this.retiringDisks.keys())),
       // A runtime still starting cannot checkpoint through its filesystem: it is not asked.
-      askRelease: (workspaces) =>
-        this.initialized
-          ? askPageRelease(this.emitEvent, workspaces, this.config?.releaseTimeoutMs)
-          : Promise.resolve(false),
-      holdMounts: async () => {
-        this.mountsHeld = true;
-        await Promise.allSettled(this.attachingMounts);
+      releaseDeadline: () => {
+        const timeoutMs = this.config?.releaseTimeoutMs;
+        return this.initialized && timeoutMs !== undefined ? Date.now() + timeoutMs : undefined;
       },
+      holdMounts: (expiresAt) => {
+        this.mountsHeld = true;
+        return settleBefore(Promise.allSettled(this.attachingMounts), expiresAt);
+      },
+      askRelease: (workspaces, expiresAt) => askPageRelease(this.emitEvent, workspaces, expiresAt),
       quiesce: () => this.quiesceForTakeover(),
       resume: () => {
         this.mountsHeld = false;
@@ -1046,6 +1061,8 @@ export class VfsKernelWorkerHost {
     await this.remote.closeWatches();
     this.takeoverLockWaits.abort(new VfsErrnoError(Errno.ECANCELED, "Workspace taken over"));
     this.dispatcher.interruptActiveRequests();
+    // A startup the takeover cancelled settles before anything commits.
+    if (!this.initialized) await this.initPromise?.catch(() => {});
     await this.joinAdmitted();
   }
 

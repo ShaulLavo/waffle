@@ -58,12 +58,13 @@ request asks again. Without a handler, a takeover releases at once. Give `reques
 
 Requests that arrive while the owner is deciding join that decision, so the handler runs once per
 round. A runtime gives up all its workspaces together, so its handler is called once for each
-mounted workspace, in mount order, and one decline keeps them all. A mount that finishes while the
-handler runs is asked about too, and new mounts fail `EBUSY` until the round ends.
-`releaseTimeoutMs` covers the whole round, and a `"release"` that arrives after it declines. A page
+mounted workspace, in mount order, and one decline keeps them all. From the moment a request
+arrives until the round ends, new mounts fail `EBUSY` without waiting for any workspace; a mount
+already attaching finishes first and is asked about too. `releaseTimeoutMs` covers the whole
+round, and a `"release"` that arrives after it declines. A page
 that only gets the request after that deadline, for example a background tab waking up, declines
 without calling the handler. A runtime whose `ready()` has not resolved is not asked: the takeover
-cancels its startup and releases what it had mounted.
+cancels its startup, commits and releases what it had mounted, and only then fails `ready()`.
 
 ```ts
 const runtime = createRuntime({

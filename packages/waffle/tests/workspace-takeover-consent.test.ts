@@ -40,6 +40,7 @@ interface Owner {
 async function owningRuntime(
   handler: WorkspaceReleaseHandler,
   releaseTimeoutMs?: number,
+  onBusy?: "wait",
 ): Promise<Owner> {
   const api = createBrowserWorkspacesApi();
   const { id } = await api.create({ name: "owned" });
@@ -50,6 +51,7 @@ async function owningRuntime(
     workspaceOwnership: {
       onReleaseRequest: handler,
       ...(releaseTimeoutMs !== undefined ? { releaseTimeoutMs } : {}),
+      ...(onBusy ? { onBusy } : {}),
     },
     workers: { fs: () => kernel as unknown as Worker },
   });
@@ -371,7 +373,7 @@ test("a page answer that reaches the kernel after its deadline declines", async 
       (message as { readonly reply: MessagePort }).reply.postMessage("release");
     },
     ["late-ws"],
-    50,
+    Date.now() + 50,
   );
   expect(
     await asking.then(
@@ -435,26 +437,32 @@ test("a mount that attaches during consent is asked before any view is revoked",
   await expectStillOwned(owner);
 });
 
-test("a takeover while startup waits on a busy workspace cancels startup without asking", async () => {
+test("a takeover that cancels startup commits and closes before the page stops the kernel", async () => {
   const api = createBrowserWorkspacesApi();
   const first = (await api.create({ name: "first" })).id;
   const busy = (await api.create({ name: "busy" })).id;
   const blocker = await api.open(busy);
   cleanup.push(() => blocker.close());
+  const lock = `waffle-diskfs-lock-${first}`;
+  // A real page terminates the kernel Worker here; nothing it had not committed survives.
+  const heldAtStop: boolean[] = [];
+  const kernel = new (kernelWorkerClass({
+    onStop: () => heldAtStop.push(storage.locks.held(lock)),
+  }))();
   let calls = 0;
-  const kernel = new (kernelWorkerClass())();
   const runtime: Runtime = createRuntime({
     mounts: [
       { at: "/", type: "diskfs", workspace: first },
+      // Startup writes this mount point on the first workspace, uncommitted until the takeover.
+      { at: "/scratch", type: "tmpfs", createMountPoint: true },
       { at: "/busy", type: "diskfs", workspace: busy, createMountPoint: true },
     ],
     workspaceOwnership: {
       onBusy: "wait",
       releaseTimeoutMs: 5_000,
-      onReleaseRequest: async () => {
+      onReleaseRequest: () => {
         calls += 1;
-        await runtime.filesystem.writeFile("/checkpoint.txt", "never");
-        return "release" as const;
+        return "release";
       },
     },
     workers: { fs: () => kernel as unknown as Worker },
@@ -464,15 +472,93 @@ test("a takeover while startup waits on a busy workspace cancels startup without
     () => "ready",
     () => "cancelled",
   );
-  // The first workspace is mounted and answering takeovers; the second still waits for its lock.
   const mounted = () => (Reflect.get(kernel.kernel, "mountedDisks") as unknown[]).length;
   const deadline = Date.now() + 5_000;
   while (mounted() === 0 && Date.now() < deadline) await Bun.sleep(5);
-  const lock = `waffle-diskfs-lock-${first}`;
   expect(await api.requestTakeover(first, { timeoutMs: 10_000 })).toMatchObject({
     status: "released",
   });
-  expect(calls).toBe(0);
-  expect(storage.locks.held(lock)).toBe(false);
   expect(await ready).toBe("cancelled");
+  expect(calls).toBe(0);
+  expect(heldAtStop[0]).toBe(false);
+  expect(storage.locks.held(lock)).toBe(false);
+  const reopened = await api.open(first, { writable: false });
+  expect((await reopened.filesystem.stat("scratch")).kind).toBe("directory");
+  await reopened.close();
+});
+
+test("a mount started while a takeover holds mounts fails EBUSY at once and never attaches later", async () => {
+  const api = createBrowserWorkspacesApi();
+  const leased = (await api.create({ name: "leased" })).id;
+  const blocker = await api.open(leased);
+  let mounting: Promise<number | string> | undefined;
+  const owner: Owner = await owningRuntime(
+    () => {
+      mounting ??= owner.runtime.mounts
+        .mount({ at: "/leased", type: "diskfs", workspace: leased, createMountPoint: true })
+        .then(
+          () => "mounted",
+          (error: unknown) => (error as { errno?: number }).errno ?? "failed",
+        );
+      return new Promise<never>(() => {});
+    },
+    100,
+    "wait",
+  );
+  expect(await owner.api.requestTakeover(owner.id, { timeoutMs: 2_000 })).toEqual({
+    status: "busy",
+    reason: "declined",
+  });
+  // The other tab lets go only after the hold lifted.
+  await blocker.close();
+  expect(await mounting).toBe(Errno.EBUSY);
+  expect(storage.locks.held(`waffle-diskfs-lock-${leased}`)).toBe(false);
+  await expectStillOwned(owner);
+});
+
+test("a handler that mounts another workspace on every checkpoint is asked once", async () => {
+  const api = createBrowserWorkspacesApi();
+  const extra = [
+    (await api.create({ name: "extra-1" })).id,
+    (await api.create({ name: "extra-2" })).id,
+    (await api.create({ name: "extra-3" })).id,
+  ];
+  const asked: string[] = [];
+  const mounts: (number | string)[] = [];
+  const owner: Owner = await owningRuntime(async ({ workspace }) => {
+    asked.push(workspace);
+    const next = extra[mounts.length];
+    if (!next) return "release" as const;
+    const outcome = await owner.runtime.mounts
+      .mount({ at: `/${next}`, type: "diskfs", workspace: next, createMountPoint: true })
+      .then(
+        () => "mounted",
+        (error: unknown) => (error as { errno?: number }).errno ?? "failed",
+      );
+    mounts.push(outcome);
+    return "release" as const;
+  }, 5_000);
+  expect(await owner.api.requestTakeover(owner.id, { timeoutMs: 10_000 })).toMatchObject({
+    status: "released",
+  });
+  expect(asked).toEqual([owner.id]);
+  expect(mounts).toEqual([Errno.EBUSY]);
+});
+
+test("unmounting a requested workspace during its checkpoint still hands over its final commit", async () => {
+  const owner = await twoMountRuntime(async ({ runtime, second }, workspace) => {
+    if (workspace !== second) return "release";
+    await runtime.filesystem.writeFile("/second/last.txt", "last");
+    const mount = runtime.mounts
+      .list()
+      .find((info) => new TextDecoder().decode(info.at) === "/second");
+    await runtime.mounts.unmount(mount!.id);
+    return "release";
+  });
+  expect(await owner.api.requestTakeover(owner.second, { timeoutMs: 10_000 })).toMatchObject({
+    status: "released",
+    lastCommit: { kind: "durable" },
+  });
+  expect(owner.runtime.filesystem.ownershipLost).toBe(true);
+  expect(await readFrom(owner.api, owner.second, "last.txt")).toBe("last");
 });
