@@ -11,12 +11,15 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { waitForPidFile } from "./pid-file.ts";
 
 const realTest =
   process.platform === "linux" && process.env.WAFFLE_REAL_BROWSER_CLEANUP === "1"
     ? test
     : test.skip;
 function signal(pid: number, kind: NodeJS.Signals): void {
+  // pid 0, -1 and 1 would reach this test's own group, every process, or init.
+  if (!Number.isSafeInteger(pid) || Math.abs(pid) <= 1) throw Error(`refusing to signal ${pid}`);
   try {
     process.kill(pid, kind);
   } catch {}
@@ -28,13 +31,6 @@ function parentAndGroup(pid: number): { parent: number; group: number; state: st
     return { parent: Number(fields[1]), group: Number(fields[2]), state: fields[0]! };
   } catch {
     return undefined;
-  }
-}
-async function waitReady(file: string): Promise<void> {
-  const end = Date.now() + 15_000;
-  while (!existsSync(file)) {
-    if (Date.now() >= end) throw Error("real browser not ready");
-    await Bun.sleep(20);
   }
 }
 for (const forced of [false, true])
@@ -91,8 +87,7 @@ setInterval(() => {}, 1000);
       });
       const result = launcher.exited;
       try {
-        await waitReady(join(root, "ready"));
-        const suitePid = Number(readFileSync(join(root, "ready"), "utf8"));
+        const suitePid = await waitForPidFile(join(root, "ready"), 15_000);
         const browser = readdirSync("/proc")
           .map(Number)
           .filter(Number.isFinite)

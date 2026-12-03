@@ -152,7 +152,9 @@ try {
       );
     } finally {
       process.env.PATH = oldPath;
-      if (existsSync(pidFile)) childPid = Number(readFileSync(pidFile, "utf8"));
+      // An empty file reads as 0, and signalling pid 0 reaches this fixture's own process group.
+      const recorded = existsSync(pidFile) ? Number(readFileSync(pidFile, "utf8")) : 0;
+      if (Number.isSafeInteger(recorded) && recorded > 1) childPid = recorded;
     }
     assert.ok(childPid);
     assert.throws(() => process.kill(childPid!, 0), { code: "ESRCH" });
