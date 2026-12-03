@@ -1557,8 +1557,9 @@ export class VfsKernelWorkerHost {
     await attempt(() => this.dispatcher.close());
     // A runtime taken over already committed and closed every disk.
     if (this.initialized && !this.takeover?.takenOver) await attempt(() => this.engine.syncAll());
+    // A failed sync above can leave a later volume's root barrier in flight; let it land first.
     for (const mounted of this.mountedDisks.splice(0).reverse()) {
-      await attempt(() => mounted.closeDisk());
+      await attempt(() => mounted.driver.whenBarrierSettled().then(() => mounted.closeDisk()));
     }
     for (const [mounted, retired] of Array.from(this.retiringDisks)) {
       await attempt(() => mounted.driver.release().then(() => retired));
