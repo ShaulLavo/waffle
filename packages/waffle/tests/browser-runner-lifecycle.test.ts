@@ -1,5 +1,6 @@
 import { swiftShaderArgs } from "./gpu-browser-qualification.js";
-import { expect, spyOn, test } from "bun:test";
+import { expect, jest, spyOn, test } from "bun:test";
+import * as fsPromises from "node:fs/promises";
 import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
@@ -212,6 +213,58 @@ test("concurrent removal of a profile and its scratch directory removes both", a
     await rm(root, { recursive: true, force: true });
   }
 }, 60_000);
+
+test("a removal that outlives its timeout still holds back the next removal", async () => {
+  const root = await mkdtemp(resolve(tmpdir(), "vfs-slow-remove-"));
+  const lifecycle = new BrowserRunnerLifecycle(60_000, 5000, undefined, "caller");
+  const realRm = fsPromises.rm;
+  const started: string[] = [];
+  let release = () => {};
+  const held = new Promise<void>((done) => (release = done));
+  let entered = () => {};
+  const profileEntered = new Promise<void>((done) => (entered = done));
+  const rm = spyOn(fsPromises, "rm").mockImplementation(async (path, options) => {
+    started.push(String(path));
+    if (String(path).endsWith("vb-held")) {
+      entered();
+      await held;
+    }
+    return realRm(path, options);
+  });
+  try {
+    await lifecycle.init(root);
+    const profile = resolve(lifecycle.scratch, "vb-held");
+    await mkdir(profile);
+    jest.useFakeTimers();
+    const first = lifecycle.removeDirectory(profile).then(
+      () => "removed",
+      (error: Error) => error.message,
+    );
+    await profileEntered;
+    jest.advanceTimersByTime(10_001);
+    expect(await first).toContain("timed out");
+    // The profile's deletion is still running; the enclosing directory must wait.
+    const second = lifecycle.removeDirectory(lifecycle.scratch);
+    for (let turn = 0; turn < 20; turn++) await Promise.resolve();
+    expect(started).toEqual([profile]);
+    jest.useRealTimers();
+    release();
+    await second;
+    expect(started).toEqual([profile, lifecycle.scratch]);
+    expect(
+      await stat(lifecycle.scratch).then(
+        () => "present",
+        () => "gone",
+      ),
+    ).toBe("gone");
+  } finally {
+    jest.useRealTimers();
+    release();
+    rm.mockRestore();
+    await lifecycle.close();
+    await realRm(root, { recursive: true, force: true });
+  }
+});
 
 for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const)
   test(`${signal} exits only after the profile and its scratch directory are removed`, async () => {

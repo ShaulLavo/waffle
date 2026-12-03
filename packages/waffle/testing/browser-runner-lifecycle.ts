@@ -172,10 +172,11 @@ export class BrowserRunnerLifecycle {
   }
   async removeDirectory(path: string): Promise<void> {
     // One removal at a time: a profile and its enclosing scratch directory can be
-    // removed concurrently by the caller's teardown and an interrupted cleanup.
-    const removal = this.removals.then(() => bounded(removeTree(path), `remove ${path}`));
-    this.removals = removal.catch(() => {});
-    await removal;
+    // removed concurrently by the caller's teardown and an interrupted cleanup. The
+    // queue follows the real deletion; the bound applies only to this caller's wait.
+    const deletion = this.removals.then(() => removeTree(path));
+    this.removals = deletion.catch(() => {});
+    await bounded(deletion, `remove ${path}`);
     for (const pending of this.directories)
       if (
         (await bounded(
