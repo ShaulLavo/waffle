@@ -108,6 +108,11 @@ function emitPageCallback(
   const registration = fixture.page.on.mock.calls.find(([name]) => name === event);
   expect(registration).toBeDefined();
   if (!registration) return;
+  // A removed listener hears nothing, as on a real page.
+  const removed = fixture.page.off.mock.calls.some(
+    ([name, listener]) => name === event && listener === registration[1],
+  );
+  if (removed) return;
   Reflect.apply(registration[1], fixture.page, [argument]);
 }
 
@@ -186,8 +191,10 @@ test("successful navigation preserves the target and stays silent", async () => 
 test("a page that crashes under the case reports it before the listeners are removed", async () => {
   const fixture = navigationFixture();
   const closed = new Error("evaluate: Target page, context or browser has been closed");
+  let removedBeforeReport: number | undefined;
+  // The runner swallows reporter errors, so assert on what was captured, after it settles.
   const report = mock<(diagnostic: string) => void>(() => {
-    expect(fixture.page.off).not.toHaveBeenCalled();
+    removedBeforeReport = fixture.page.off.mock.calls.length;
   });
 
   await expect(
@@ -207,9 +214,11 @@ test("a page that crashes under the case reports it before the listeners are rem
   ).rejects.toBe(closed);
 
   expect(report).toHaveBeenCalledTimes(1);
+  expect(removedBeforeReport).toBe(0);
   const diagnostic = report.mock.calls[0]?.[0] ?? "";
-  expect(diagnostic.indexOf("case start")).toBeLessThan(diagnostic.indexOf("page crash"));
+  expect(diagnostic).toContain("case start");
   expect(diagnostic).toContain("page crash");
+  expect(diagnostic.indexOf("case start")).toBeLessThan(diagnostic.indexOf("page crash"));
   expectListenersRemoved(fixture);
 });
 

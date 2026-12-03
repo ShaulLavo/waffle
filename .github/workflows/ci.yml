@@ -1658,10 +1658,10 @@ jobs:
           name: browser-protocol-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/waffle-browser-protocol.log
           retention-days: 7
-      # A browser process killed by a signal or the OOM killer leaves its reason only here.
+      # The kernel records memory faults and its own OOM kills; other process deaths leave nothing here.
       - name: Show kernel crash and out-of-memory records
         if: failure() && steps.select.outputs.browser == 'true'
-        run: sudo dmesg --ctime | grep -i -E 'segfault|trap|general protection|out of memory|killed process' | tail -n 40 || true
+        run: sudo -n dmesg --ctime | grep -i -E 'segfault|general protection|out of memory|killed process' | tail -n 40 || true
 
       - name: Require successful change detection
         if: ${{ !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.draft) }}
