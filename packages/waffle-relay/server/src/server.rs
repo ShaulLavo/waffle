@@ -396,6 +396,8 @@ mod tests {
     use crate::policy::Limits;
     use std::future::{pending, ready};
 
+    use futures_util::FutureExt;
+
     #[test]
     fn budget_sums_every_phase() {
         let policy = Policy::new(&[7; 32], vec![], None, Limits::default(), vec![]).unwrap();
@@ -438,9 +440,16 @@ mod tests {
                 Some((Route::Diagnostics, 2)),
             ]
         );
-        // A turn that prefers diagnostics still serves the relay listener when only it is ready.
+        // Turn five prefers the relay listener and still serves diagnostics when only they are
+        // ready; turn six prefers diagnostics and still serves the relay listener.
         let mut shutdown = pending::<()>();
-        let next = turns.next(&mut shutdown, ready(1), pending()).await;
-        assert_eq!(next, Some((Route::Relay, 1)));
+        let fifth = turns
+            .next(&mut shutdown, pending(), ready(2))
+            .now_or_never();
+        assert_eq!(fifth, Some(Some((Route::Diagnostics, 2))));
+        let sixth = turns
+            .next(&mut shutdown, ready(1), pending())
+            .now_or_never();
+        assert_eq!(sixth, Some(Some((Route::Relay, 1))));
     }
 }
