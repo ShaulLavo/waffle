@@ -6,8 +6,17 @@
 
 `bun run bench:vfs` measures the filesystem kernel alone. It bundles the real kernel Worker
 (`browser/fs-worker.ts`), opens it through `SharedFilesystem` on IndexedDB and on OPFS, and runs a
-stock preview1 guest (`tooling/vfs-guest.ts`) in a guest Worker over a real guest lane. Each run
-uses a fresh browser profile on the scratch disk, so storage writes reach the real disk.
+stock preview1 guest (`tooling/vfs-guest.ts`) in a guest Worker over a real guest lane. Every
+session uses a fresh browser profile on the scratch disk, so storage writes reach the real disk.
+
+Each backend runs five sessions per run, each in its own profile. `project` chains `install`,
+`vite`, `scan` and `reopen`, which build on each other. `edit`, `hot` and `save` each start on an
+empty volume. These isolated cells make up the headline and the comparison gate, because nothing
+one workload leaves in the storage engine (IndexedDB's LevelDB files and their compactions, OPFS
+files) can move another. The fifth session, `mixed`, runs every workload back to back in one
+profile, the way a user session does. Its table is reported but not gated: on IndexedDB, a workload
+that issues fewer reads can shift LevelDB's compaction schedule and stall a later workload's strict
+commit.
 
 | Workload  | What it does                                                                                                                                                      |
 | --------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -23,8 +32,8 @@ Times are the guest's view of each workload, except `reopen`, which the page tim
 start. `settle` is the time a following whole-runtime sync takes to make the workload durable, and
 `+settle` is the median of workload plus settle, so a commit that moves across the workload's end
 stays visible. Neither is part of the headline. `save` also reports its write, fsync, rename and
-directory-sync phases. The headline is the geometric mean of the per-workload medians across both
-backends. An interrupted run (SIGINT, SIGTERM, SIGHUP or the run deadline) closes its browser and
+directory-sync phases. The headline is the geometric mean of the isolated per-workload medians
+across both backends. An interrupted run (SIGINT, SIGTERM, SIGHUP or the run deadline) closes its browser and
 removes its profile and scratch directory before it exits.
 
 Compare two revisions in one session with `--base <checkout>`: the bench builds the kernel Worker

@@ -10,6 +10,7 @@ import { record } from "../../testing/page-runner/protocol.js";
 
 const SEPARATE_HOOK_CASE_MS = 2000;
 const SEPARATE_HOOK_MARGIN_MS = 400;
+const ADMITTED_SETUP_MS = 4000;
 
 function caseBudget(mode: string): number {
   if (mode.startsWith("query-deadline")) return 1000;
@@ -93,9 +94,23 @@ s.finished=true;s.events.push('end');`);
   equal(await host.script("return window.__queryDeadline.count;"), 1);
   return { ok: true };
 }
+/**
+ * The page holds its first case-ready ACK for twice the 150 ms case budget, so
+ * admission outlasts the whole allowance. A body clock started at case-ready
+ * receipt is already spent when the callback is entered. The callback runs in
+ * the same task that starts the clock, so a correct clock still has its full
+ * allowance here, whatever the machine speed. Setup then gets a generous
+ * timeout, measured from the same body start, instead of racing the small budget.
+ */
+function admittedAllowance(host: HostCase): void {
+  if (host.signal.aborted || host.remainingMs() <= 0)
+    throw new Error("Admission consumed original setup allowance");
+  host.setTimeout(ADMITTED_SETUP_MS);
+}
 async function drive(host: HostCase, mode: string): Promise<unknown> {
   if (mode.startsWith("query-deadline")) return queryDeadline(host, mode);
   if (mode === "deadline-teardown") host.setTimeout(100_000);
+  if (mode === "admission-ack") admittedAllowance(host);
   if (host.signal.aborted || host.remainingMs() <= 0) throw new Error("Host clock unavailable");
   if (mode === "setup-fail") await host.task("throw new Error('SETUP_FAILURE');");
   if (mode === "late-init")
@@ -104,10 +119,6 @@ async function drive(host: HostCase, mode: string): Promise<unknown> {
     );
   else
     await host.task("window.__hostFixture = { value: 7, disposed: 0 }; await Promise.resolve();");
-  if (mode === "admission-ack") {
-    if (host.remainingMs() < 120) throw new Error("Admission consumed original setup allowance");
-    await host.sleep(70);
-  }
   if (mode === "disposal-twice") await host.task("window.__hostFixture.disposed++;");
   equal(await host.script("return window.__hostFixture.value;"), 7);
   if (mode === "assertion" || mode === "disposal-fail") throw new Error("PRIMARY_ASSERTION");

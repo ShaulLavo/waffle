@@ -20,8 +20,17 @@ export interface WorkloadSample {
   readonly phases?: Readonly<Record<string, number>>;
 }
 
+/**
+ * What one fresh browser profile runs. `project` chains install, vite, scan and reopen, which
+ * build on each other. `edit`, `hot` and `save` each start on an empty volume. `mixed` replays all
+ * of them back to back in one profile, as a user session would, so storage-engine state from the
+ * earlier workloads carries into the later ones.
+ */
+export type Session = "project" | "edit" | "hot" | "save" | "mixed";
+
 export interface BenchRequest {
   readonly backend: Backend;
+  readonly session: Session;
   /** Unique per run, so no run sees another run's workspace. */
   readonly tag: string;
 }
@@ -120,7 +129,46 @@ async function projectSession(guest: Guest, request: BenchRequest): Promise<Work
   return samples;
 }
 
-/** Edit a huge file the reopened kernel has never read, then hot traffic and durable saves. */
+/** Run `body` over a workspace of its own, disposing it afterwards. */
+async function inWorkspace(
+  request: BenchRequest,
+  suffix: string,
+  body: (fs: SharedFilesystem) => Promise<WorkloadSample[]>,
+): Promise<WorkloadSample[]> {
+  const fs = await reopened(request.backend, `vfs-bench-${request.tag}-${suffix}`);
+  try {
+    return await body(fs);
+  } finally {
+    await fs.dispose();
+  }
+}
+
+/** Write a huge file, then reopen the kernel cold so `edit` starts on blocks it has never read. */
+async function editSession(guest: Guest, request: BenchRequest): Promise<WorkloadSample[]> {
+  await inWorkspace(request, "edit", async (fs) => {
+    await guest.step(fs, "huge-setup");
+    return [];
+  });
+  return inWorkspace(request, "edit", async (fs) => [await timed(guest, fs, "edit")]);
+}
+
+async function hotSession(guest: Guest, request: BenchRequest): Promise<WorkloadSample[]> {
+  return inWorkspace(request, "hot", async (fs) => {
+    await guest.step(fs, "hot-setup");
+    await settle(fs);
+    return [await timed(guest, fs, "hot")];
+  });
+}
+
+async function saveSession(guest: Guest, request: BenchRequest): Promise<WorkloadSample[]> {
+  return inWorkspace(request, "save", async (fs) => {
+    await guest.step(fs, "save-setup");
+    await settle(fs);
+    return [await timed(guest, fs, "save")];
+  });
+}
+
+/** The mixed sequence's second half: edit, hot traffic and durable saves on one kernel. */
 async function dataSession(guest: Guest, request: BenchRequest): Promise<WorkloadSample[]> {
   const name = `vfs-bench-${request.tag}-data`;
   let fs = await reopened(request.backend, name);
@@ -140,6 +188,21 @@ async function dataSession(guest: Guest, request: BenchRequest): Promise<Workloa
   return samples;
 }
 
+async function mixedSession(guest: Guest, request: BenchRequest): Promise<WorkloadSample[]> {
+  return (await projectSession(guest, request)).concat(await dataSession(guest, request));
+}
+
+const SESSIONS: Record<
+  Session,
+  (guest: Guest, request: BenchRequest) => Promise<WorkloadSample[]>
+> = {
+  project: projectSession,
+  edit: editSession,
+  hot: hotSession,
+  save: saveSession,
+  mixed: mixedSession,
+};
+
 /**
  * The runner imports this from the served page bundle and calls it in the page.
  * @browserEntry
@@ -147,7 +210,7 @@ async function dataSession(guest: Guest, request: BenchRequest): Promise<Workloa
 export async function runVfsBench(request: BenchRequest): Promise<WorkloadSample[]> {
   const guest = new Guest();
   try {
-    return (await projectSession(guest, request)).concat(await dataSession(guest, request));
+    return await SESSIONS[request.session](guest, request);
   } finally {
     guest.close();
   }

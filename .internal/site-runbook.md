@@ -108,12 +108,14 @@ has an active review owner.
 
 ## Browser smoke, visibility and performance checks
 
-With the production build served on port 4323, run the smoke check in all three engines:
+With the production build served on port 4323, run the smoke check in all three engines. The
+preview servers run outside the job, so these browser jobs pass `--net host` instead of the
+heavy runner's loopback-only default:
 
 ```sh
 PLAYWRIGHT_BROWSERS_PATH=/work/cache/ms-playwright \
 SITE_URL=http://127.0.0.1:4323/ ENGINES=chromium,firefox,webkit \
-bun /work/heavy-runner/current/run.js --host local --class browser waffle-site-smoke -- bun scripts/smoke.ts
+bun /work/heavy-runner/current/run.js --host local --class browser --net host waffle-site-smoke -- bun scripts/smoke.ts
 ```
 
 It checks phone, tablet and desktop sizes, plus a reduced-motion phone, on three pages:
@@ -144,7 +146,7 @@ OWNER_HTML=/work/tmp/waffle-site-source/waffle-website.html \
 BASELINE_HTML=/work/tmp/waffle-site-reference-run/landing.bundle.html \
 REFERENCE_URL=http://127.0.0.1:4322/ SITE_URL=http://127.0.0.1:4323/old/ \
 PERFORMANCE_OUTPUT=/work/tmp/waffle-site-performance.json \
-bun /work/heavy-runner/current/run.js --host local --class browser waffle-site-performance -- bun scripts/performance.ts
+bun /work/heavy-runner/current/run.js --host local --class browser --net host waffle-site-performance -- bun scripts/performance.ts
 ```
 
 `performance.ts` runs three cold Chromium navigations each for the standalone
@@ -171,7 +173,7 @@ OWNER_HTML=/work/tmp/waffle-site-source/waffle-website.html \
 BASELINE_HTML=/work/tmp/waffle-site-reference-run/landing.bundle.html \
 SITE_URL=http://127.0.0.1:4323/old/ PERF_MODE=abba ABBA_BLOCKS=5 \
 PERFORMANCE_OUTPUT=/work/tmp/waffle-site-performance-abba.json \
-bun /work/heavy-runner/current/run.js --host local --class browser --quiet waffle-site-performance-abba -- bun scripts/performance.ts
+bun /work/heavy-runner/current/run.js --host local --class browser --net host --quiet waffle-site-performance-abba -- bun scripts/performance.ts
 ```
 
 Keep the production output unchanged throughout the run. Report the full spread

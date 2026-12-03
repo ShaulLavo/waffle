@@ -46,7 +46,13 @@ test("fresh host cleanup can retire without reviving the failed execution docume
   expect(collector.reply(true, prior)).toEqual({ kind: "cancelled" });
   expect(collector.reply()).toEqual({ kind: "cancelled" });
   expect(
-    collector.heartbeat({ run: "run", doc: "cleanup-document", kind: "heartbeat", failure: null }),
+    collector.heartbeat({
+      run: "run",
+      doc: "cleanup-document",
+      kind: "heartbeat",
+      failure: null,
+      detail: null,
+    }),
   ).toEqual({ kind: "live", retire: false });
   collector.receive({
     run: "run",

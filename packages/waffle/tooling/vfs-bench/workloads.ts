@@ -16,6 +16,7 @@ export type GuestStep =
   | "edit"
   | "hot-setup"
   | "hot"
+  | "save-setup"
   | "save";
 
 export interface StepResult {
@@ -297,6 +298,12 @@ async function hot(io: GuestIO): Promise<StepResult> {
   return { bytes: bytes + 1000 * 128 };
 }
 
+/** The directory `save` writes under, for a session that starts on an empty volume. */
+async function saveSetup(io: GuestIO): Promise<StepResult> {
+  await ensureDir(io, "/work");
+  return { bytes: 0 };
+}
+
 /**
  * Editor-style durable saves: write a temporary file, fsync it, rename it over the target, then
  * sync the directory so the rename itself is durable before the save counts as done.
@@ -333,5 +340,6 @@ export const STEPS: Record<GuestStep, (io: GuestIO) => Promise<StepResult>> = {
   edit,
   "hot-setup": hotSetup,
   hot,
+  "save-setup": saveSetup,
   save,
 };
