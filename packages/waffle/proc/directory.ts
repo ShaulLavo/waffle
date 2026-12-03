@@ -592,19 +592,92 @@ function initializeDirectoryJob(
   atomicsStore(raw, 7, packedControl(job, rootPid));
   atomicsStore(raw, 8, packedControl(job, jobLifetime === "caller-fatal" ? 1 : 0));
 }
+function refuseCompletedDirectoryJob(count: number): void {
+  if (count <= 0) throw new ProcessError(ProcessErrno.CHILD, "job has completed or been collected");
+}
+/** A known job's header can be collected, or recycled under its captured tag, while a spawn
+ * reserves its row. Report that as spawn's collected-job error, not a stale process tag. */
+function knownDirectoryJob(check: () => void): void {
+  try {
+    check();
+  } catch (error) {
+    if (!(error instanceof ProcessError) || error.errno !== ProcessErrno.SRCH) throw error;
+    throw new ProcessError(ProcessErrno.CHILD, "unknown or collected job", { cause: error });
+  }
+}
+/** Refuse a closing, completed or collected job, so capacity cannot mask that terminal error.
+ * Like every admission check, it first settles caller-fatal job lifetimes, which can close a
+ * job, publish its SIGKILL and wake the directory. It leaves the job's count untouched. */
+function checkDirectoryJobJoinable(
+  directory: SharedArrayBuffer,
+  existing: ReturnType<typeof directoryJob>,
+): void {
+  knownDirectoryJob(() => {
+    checkDirectoryJobAdmission(directory, existing);
+    refuseCompletedDirectoryJob(controlLoad(existing.pending));
+  });
+}
+type DirectoryCaller = ReturnType<typeof directoryState> | undefined;
+function directoryCallerExited(caller: DirectoryCaller): boolean {
+  if (!caller) return false;
+  try {
+    return readOutcome(caller.signals.outcome) !== null;
+  } catch (error) {
+    if (isCollectedProcess(error)) return true;
+    throw error;
+  }
+}
+/** An early join would have pinned the job, so the reservation would have succeeded and the
+ * worker's final admission would have reported a caller that had already died before this
+ * check. Keep that order at the join. */
+function lateDirectoryJobRefusal(caller: DirectoryCaller, check: () => void): void {
+  // Sample first: the check's own lifetime sweep can close a caller-fatal job and kill a
+  // member caller, and that refusal must stay ECHILD as the worker's later check reports it.
+  const exited = directoryCallerExited(caller);
+  try {
+    knownDirectoryJob(check);
+  } catch (error) {
+    const refused = error instanceof ProcessError && error.errno === ProcessErrno.CHILD;
+    if (!refused || !exited) throw error;
+    throw new ProcessError(ProcessErrno.SRCH, "process has exited", { cause: error });
+  }
+}
+/** The target's own terminal state, without a directory-wide lifetime sweep. */
+function refuseTerminalDirectoryJob(existing: ReturnType<typeof directoryJob>): void {
+  refuseClosingDirectoryJob(existing);
+  refuseCompletedDirectoryJob(controlLoad(existing.pending));
+}
+/** Capacity is retryable only while the target job can still accept the member. A job that
+ * became terminal after the first check keeps its ECHILD over a full directory. */
+function allocateDirectoryMember(
+  directory: SharedArrayBuffer,
+  pid: number,
+  existing: ReturnType<typeof directoryJob> | undefined,
+): ReturnType<typeof allocate> {
+  try {
+    return allocate(directory, pid);
+  } catch (error) {
+    const full = error instanceof ProcessError && error.errno === ProcessErrno.AGAIN;
+    if (existing && full) knownDirectoryJob(() => refuseTerminalDirectoryJob(existing));
+    throw error;
+  }
+}
+/** The count increment linearizes the join for readers of the published job count. It runs
+ * after every fallible step, so a refused or failed spawn never makes the job look occupied. */
 function joinDirectoryJob(
   directory: SharedArrayBuffer,
-  slot: number,
-  job: number,
-): ReturnType<typeof directoryJob> {
-  const existing = directoryJob(directory, slot, job);
-  checkDirectoryJobAdmission(directory, existing);
-  for (;;) {
-    const count = controlLoad(existing.pending);
-    if (count <= 0)
-      throw new ProcessError(ProcessErrno.CHILD, "job has completed or been collected");
-    if (controlCas(existing.pending, 0, count, count + 1) === count) return existing;
-  }
+  existing: ReturnType<typeof directoryJob>,
+  caller: DirectoryCaller,
+): void {
+  lateDirectoryJobRefusal(caller, () => {
+    // Check here, after row allocation, so a job that closed meanwhile is still refused.
+    checkDirectoryJobAdmission(directory, existing);
+    for (;;) {
+      const count = controlLoad(existing.pending);
+      refuseCompletedDirectoryJob(count);
+      if (controlCas(existing.pending, 0, count, count + 1) === count) return;
+    }
+  });
 }
 export function reserveDirectoryProcess(
   handle: DirectoryHandle,
@@ -667,20 +740,21 @@ function reserveDirectoryProcessIntent(
   atomicsStore(observation, 1, packedControl(pid, 1));
   let created: ReturnType<typeof allocate> | undefined;
   let reserved: ReturnType<typeof allocate> | undefined;
-  let joined: TaggedCells | undefined;
   try {
     let group: { slot: number; rootPid: number };
+    let existing: ReturnType<typeof directoryJob> | undefined;
     if (jobSlot === undefined) {
       const rootPid = parentPid === 0 ? pid : directoryState(handle).rootPid;
       created = allocate(handle.directory, job, true);
       initializeDirectoryJob(created.raw, job, ownerPid, pid, rootPid, foreground, jobLifetime);
       group = { slot: created.slot, rootPid };
     } else {
-      const existing = joinDirectoryJob(handle.directory, jobSlot, job);
-      joined = existing.pending;
+      existing = directoryJob(handle.directory, jobSlot, job);
+      checkDirectoryJobJoinable(handle.directory, existing);
       group = existing;
     }
-    reserved = allocate(handle.directory, pid);
+    // Phase-2 rows are invisible to job and process readers until publication below.
+    reserved = allocateDirectoryMember(handle.directory, pid, existing);
     const raw = reserved.raw;
     for (let i = 1; i < typedArrayLength(raw); i++) atomicsStore(raw, i, packedControl(pid, 0));
     atomicsStore(raw, 1, packedControl(pid, parentPid));
@@ -693,6 +767,8 @@ function reserveDirectoryProcessIntent(
     atomicsStore(raw, PROCESS_KIND, packedControl(pid, kind === "thread" ? 1 : 0));
     atomicsStore(raw, IMAGE_ADMISSION, packedControl(pid, 1));
     atomicsStore(raw, 5, BigInt(pid) << 3n);
+    // Last fallible step. Nothing after the count increment can throw, so it needs no undo.
+    if (existing) joinDirectoryJob(handle.directory, existing, parent);
     // A new job stays private until its leader owns an initialized process row.
     // No fallible allocation remains once other workers can join the published job.
     if (created) atomicsStore(created.raw, 0, packedControl(job, 1));
@@ -701,7 +777,6 @@ function reserveDirectoryProcessIntent(
   } catch (error) {
     if (reserved) atomicsCompareExchange(reserved.raw, 0, packedControl(pid, 2), 0n);
     if (created) atomicsCompareExchange(created.raw, 0, packedControl(job, 2), 0n);
-    else joined?.add(0, -1);
     throw error;
   }
 }
@@ -731,6 +806,8 @@ function settleJobLifetime(directory: SharedArrayBuffer, slot: number): boolean 
     const group = directoryJob(directory, slot);
     if (controlLoad(group.lifetime) !== 1) return false;
     const owner = find(directory, group.ownerPid);
+    // A concurrent sweep can settle the job and let its owner be collected after our sample.
+    if (!owner && controlLoad(group.lifetime) !== 1) return false;
     if (!owner) throw new Error("owned job lost its owner identity");
     const outcome = readOutcome(directoryState(owner).signals.outcome);
     if (!outcome) return false;
@@ -772,6 +849,9 @@ export function checkDirectoryJobAdmission(
   group: ReturnType<typeof directoryJob>,
 ): void {
   settleDirectoryJobLifetimes(directory);
+  refuseClosingDirectoryJob(group);
+}
+function refuseClosingDirectoryJob(group: ReturnType<typeof directoryJob>): void {
   if (controlLoad(group.lifetime) === 3)
     throw new ProcessError(ProcessErrno.CHILD, "owned job is closing");
 }

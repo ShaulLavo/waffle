@@ -6,7 +6,7 @@ import { gzipSync, brotliCompressSync, constants } from "node:zlib";
 import os from "node:os";
 
 // Run through the shared heavy runner, never alongside an unowned browser job:
-// PLAYWRIGHT_BROWSERS_PATH=/work/cache/ms-playwright bun /work/heavy-runner/current/run.js --class browser waffle-site-performance -- bun site/scripts/performance.ts
+// PLAYWRIGHT_BROWSERS_PATH=/work/cache/ms-playwright bun /work/heavy-runner/current/run.js --class browser --net host waffle-site-performance -- bun site/scripts/performance.ts
 // This is a lab diagnostic, NOT Lighthouse and NOT a Lighthouse performance score.
 const mode = process.env.PERF_MODE ?? "three-way";
 if (!["three-way", "abba"].includes(mode)) throw new Error("PERF_MODE must be three-way or abba");

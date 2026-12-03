@@ -4,6 +4,7 @@ import { claimFileOffset, shareFileResource } from "../core/open-file.js";
 import { fsErrno, type VfsConnection } from "../vfs/runtime-bridge.js";
 import { VfsGuestClient } from "../vfs/transport/guest-client.js";
 import { CommandStdioError, type CommandInput, type CommandOutput } from "./command.js";
+import { isKernelFdResource } from "./filesystem-codec.js";
 
 const READ = 1n << 1n;
 const WRITE = 1n << 6n;
@@ -142,7 +143,9 @@ export class CommandStdio {
     shareFileResource(resource, connection);
     for (;;) {
       this.check();
-      const claim = claimFileOffset(resource, writing);
+      // Every step holds the filesystem section, reads too: quiescence must not release the
+      // connection or the fd record under a pending read. Revocation wakes a parked one.
+      const claim = claimFileOffset(resource, true);
       if (claim.kind === "failed") throw stdioError(-claim.errno);
       if (claim.kind === "busy") {
         await this.wait([claim.word], [claim.observed]);
@@ -150,7 +153,7 @@ export class CommandStdio {
       }
       const lease = claim.lease;
       try {
-        return await this.runFileIoStep(guest, resource.handle, bytes, writing, lease);
+        return await this.runFileIoStep(guest, resource, bytes, writing, lease);
       } catch (error) {
         if (error instanceof CommandStdioError) throw error;
         throw stdioError(-fsErrno(error));
@@ -162,12 +165,16 @@ export class CommandStdio {
 
   private async runFileIoStep(
     guest: VfsGuestClient,
-    handle: number,
+    resource: Extract<Resource, { kind: "file" }>,
     bytes: Uint8Array,
     writing: boolean,
     lease: { readonly append: boolean; readonly position: number; commit(next: number): void },
   ): Promise<number> {
-    const kfd = await this.resolveKernelFd(handle);
+    // An exec successor's fd already sits in its own kernel table, closed by its process
+    // teardown; a spawned command still imports its transfer token.
+    const kfd = isKernelFdResource(resource)
+      ? resource.handle
+      : await this.resolveKernelFd(resource.handle);
     if (writing && lease.append) {
       const appended = await guest.appendFd(kfd, bytes);
       lease.commit(appended.offset);

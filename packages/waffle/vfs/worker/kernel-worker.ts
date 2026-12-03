@@ -44,6 +44,7 @@ import {
 } from "../types.js";
 import type { ExtentDisk } from "../diskfs/disk.js";
 import type { OpfsExtentDisk as OpfsDisk } from "../diskfs/opfs-disk.js";
+import { SpawnHost } from "./spawn-host.js";
 import {
   abortError,
   raceAbort,
@@ -343,6 +344,7 @@ export class VfsKernelWorkerHost {
   private readonly viewHost: RuntimeViewHost;
   /** Admitted host requests; `drain` and `dispose` join them before they answer. */
   private readonly hostOps = new Set<Promise<void>>();
+  private readonly spawns: SpawnHost;
   private config: KernelWorkerInitConfig = { mounts: [] };
   private nextViewId = 1;
   private bgSyncTimer: ReturnType<typeof setTimeout> | undefined;
@@ -359,6 +361,10 @@ export class VfsKernelWorkerHost {
       processTable: this.processTable,
       useWaitAsyncDoorbell: true,
     });
+    this.spawns = new SpawnHost(
+      { supervisor: this.supervisor, dispatcher: this.dispatcher, processTable: this.processTable },
+      (req, tag) => this.handleRequest(req, tag),
+    );
     this.socketScopes = new SocketScopeRegistry(this.engine, this.processTable);
     this.viewHost = new RuntimeViewHost(this.engine, this.supervisor);
     this.unsubAutoSync = this.engine.onNamespaceChange(() => {
@@ -376,14 +382,15 @@ export class VfsKernelWorkerHost {
     }, 40);
   }
 
-  async handleRequest(req: KernelWorkerRequest): Promise<HandledRequest> {
-    const task = this.dispatchRequest(req);
+  async handleRequest(req: KernelWorkerRequest, port = 0): Promise<HandledRequest> {
+    const task = this.dispatchRequest(req, port);
     if (!UNJOINED_REQUESTS.has(req.type) && !this.remote.parks(req)) {
       const settled = task.then(
         () => {},
         () => {},
       );
       this.hostOps.add(settled);
+      this.spawns.track(port, settled);
       void settled.finally(() => this.hostOps.delete(settled));
     }
     try {
@@ -404,7 +411,8 @@ export class VfsKernelWorkerHost {
     await this.dispatcher.drain();
   }
 
-  private async dispatchRequest(req: KernelWorkerRequest): Promise<HandledRequest> {
+  private async dispatchRequest(req: KernelWorkerRequest, port: number): Promise<HandledRequest> {
+    this.spawns.admit(port, req.type);
     if (req.type === "init") {
       this.initPromise = this.init(req.config);
       await this.initPromise;
@@ -431,7 +439,7 @@ export class VfsKernelWorkerHost {
     }
     const result = await this.dispatchSpecRequest(req);
     if (result) return result;
-    return this.dispatchHostRequest(req);
+    return this.dispatchHostRequest(req, port);
   }
 
   /** Spec §12 runtime surface: roots and their objects, mounts, reconcile, view ports. */
@@ -461,7 +469,10 @@ export class VfsKernelWorkerHost {
     }
   }
 
-  private async dispatchHostRequest(req: KernelWorkerRequest): Promise<HandledRequest> {
+  private async dispatchHostRequest(
+    req: KernelWorkerRequest,
+    port: number,
+  ): Promise<HandledRequest> {
     switch (req.type) {
       case "admitLane":
         return this.admitLane(req.id, req.pid, req.caller);
@@ -474,6 +485,12 @@ export class VfsKernelWorkerHost {
       case "detachLane":
         await this.dispatcher.detachLaneSettled(req.laneId);
         return { response: { id: req.id, ok: true } };
+      case "spawnFds":
+      case "attachSpawnedLane":
+      case "publishProcess":
+      case "bindSpawnPort":
+      case "fenceSpawnPort":
+        return ok(req.id, await this.spawns.handle(req, port));
       case "exitProcess":
         await this.processTable.exitProcess(req.pid);
         return { response: { id: req.id, ok: true } };
