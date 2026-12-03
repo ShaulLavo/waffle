@@ -1,6 +1,6 @@
-//! The WebSocket decoder's inbound memory stays within the budget's `INBOUND_BYTES` for the
-//! carrier's configuration. A counting allocator measures the peak while the decoder reads, over a
-//! real loopback socket so no in-memory transport buffer is counted.
+//! The WebSocket decoder's inbound memory stays within what the startup budget charges a lease for
+//! it, for the carrier's configuration. A counting allocator measures the peak while the decoder
+//! reads, over a real loopback socket so no in-memory transport buffer is counted.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -11,7 +11,11 @@ use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpStream};
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::protocol::Role;
-use waffle_relay_server::websocket::{self, INBOUND_BYTES, MAX_MESSAGE_BYTES};
+use waffle_relay_server::destination::Target;
+use waffle_relay_server::policy::{DestinationEntry, Limits, Policy};
+use waffle_relay_server::protocol::MAX_OPEN_BYTES;
+use waffle_relay_server::server::{self, MAX_HEAD_BYTES};
+use waffle_relay_server::websocket::{self, MAX_MESSAGE_BYTES};
 
 struct Counting;
 
@@ -86,8 +90,25 @@ async fn peak(wire: Vec<u8>) -> usize {
     peak
 }
 
+/// The decoder's share of the pre-auth charge `server::budget` reports for a lease: the charge less
+/// the lease's request head, WebSocket write buffer and open reply.
+fn decoder_charge() -> usize {
+    let entry = DestinationEntry {
+        target: Target {
+            host: "db.example".into(),
+            port: 5432,
+        },
+        connect: None,
+        allow_mail: false,
+    };
+    let policy = Policy::new(&[1; 32], vec![entry], None, Limits::default(), Vec::new()).unwrap();
+    let pre_auth = server::budget(&policy).pre_auth_bytes as usize;
+    pre_auth - MAX_HEAD_BYTES - websocket::WRITE_BUFFER_BYTES - MAX_OPEN_BYTES
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn the_decoder_stays_within_its_inbound_budget() {
+    let charge = decoder_charge();
     let full = vec![7; MAX_MESSAGE_BYTES];
     // One maximum message in one frame.
     let single = frame(0x2, true, MAX_MESSAGE_BYTES, &full);
@@ -111,10 +132,7 @@ async fn the_decoder_stays_within_its_inbound_budget() {
         ("collected", collected),
     ] {
         let peak = peak(wire).await;
-        println!("{name}: peak {peak} of {INBOUND_BYTES}");
-        assert!(
-            peak <= INBOUND_BYTES,
-            "{name}: peak {peak} over {INBOUND_BYTES}"
-        );
+        println!("{name}: peak {peak} of {charge}");
+        assert!(peak <= charge, "{name}: peak {peak} over {charge}");
     }
 }
