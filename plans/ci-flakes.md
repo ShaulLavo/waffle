@@ -168,7 +168,7 @@ link runs and another 24 on one CPU core. [Link failure](https://github.com/Shau
 Others were branch-specific or appeared only once: process-recycling
 `stale checks leave the entire directory untouched` (two runs on one branch,
 43672756188 and 43676204297), publication-cross-tab (43609712880, 43203653200),
-storage (43976877773), asset-load-recovery (44712567168), notification-fairness
+storage (43976877773), asset-load-recovery (44712567168, fixed below), notification-fairness
 (44451516070).
 
 The canonical-ownership failure only recorded two expired resource-close waits. The
@@ -267,3 +267,24 @@ prepared Node package exports", 5,013 ms) and the `beforeAll` hook of
 `WAFFLE_LIBC_FIXTURES` is unset. Both ran inside 41 network test files run together under the
 heavy runner, and both passed 3 of 3 when run on their own (about 1 s). Neither checks a duration.
 Next step: give each subprocess a generous explicit hang cap instead of the 5 s default.
+
+## Asset-load recovery worker wait, 2026-12-03
+
+`packages/waffle/tests/asset-load-recovery-browser-runner.ts:147` failed again in run
+47006731820 (Chromium, "Browser and libc"): after the wait for three worker errors,
+`failures.length` was 0, not 1. Fixed. All four of the runner's waits passed an async
+predicate to Playwright's `waitForFunction`. Playwright 1.64 calls the predicate
+synchronously and stops on any truthy result. A Promise is always truthy, so each wait
+returned at once. The missing-worker 404 error could still be in flight when the runner read
+the failure list. The fixture now exposes a synchronous `progress()` and the waits poll it.
+
+Holding the `/missing-worker.js` 404 for 300 ms failed the old runner 5 of 5 times with the
+same `0 !== 1` and passed the fixed one 5 of 5. On one CPU core shared with a busy loop, the
+unmodified old runner failed 1 of 20 runs and the fixed runner passed 40 of 40.
+
+`tests/wait-for-function-predicates.test.ts` now rejects new async `waitForFunction`
+predicates. Its baseline holds two more no-op waits on `navigator.locks.query()`, which has no
+synchronous form: `network-listener-browser-runner.ts:21` and
+`publication-cross-tab-command.ts:705`. The second also runs under the cross-tab host, whose
+`waitForFunction` does await. Next step: wait for each lock state with an in-page `evaluate`
+that polls `navigator.locks.query()` under a hang cap, and remove the baseline entry.

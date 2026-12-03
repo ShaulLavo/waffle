@@ -132,18 +132,12 @@ async function workerRecovery(
   const page = await context.newPage();
   await ready(page, url);
   await page.evaluate(() => window.assetRecovery.worker("/ready-worker.js"));
-  await page.waitForFunction(
-    async () => (await window.assetRecovery.snapshot()).workerErrors === 1,
-  );
+  await page.waitForFunction(() => window.assetRecovery.progress().workerErrors === 1);
   assert.equal((await page.evaluate(() => window.assetRecovery.snapshot())).failures.length, 0);
   await page.evaluate(() => window.assetRecovery.worker("/missing-worker.js"));
-  await page.waitForFunction(
-    async () => (await window.assetRecovery.snapshot()).failures.length === 1,
-  );
+  await page.waitForFunction(() => window.assetRecovery.progress().failures === 1);
   await page.evaluate(() => window.assetRecovery.worker("/throws-worker.js"));
-  await page.waitForFunction(
-    async () => (await window.assetRecovery.snapshot()).workerErrors === 3,
-  );
+  await page.waitForFunction(() => window.assetRecovery.progress().workerErrors === 3);
   assert.equal((await page.evaluate(() => window.assetRecovery.snapshot())).failures.length, 1);
   await page.evaluate(() => {
     void window.assetRecovery.reload(false);
@@ -156,9 +150,7 @@ async function workerRecovery(
     file: "unflushed file contents",
   });
   await page.evaluate(() => window.assetRecovery.worker("/throws-worker.js"));
-  await page.waitForFunction(
-    async () => (await window.assetRecovery.snapshot()).failures.length === 1,
-  );
+  await page.waitForFunction(() => window.assetRecovery.progress().failures === 1);
   assert.equal(await page.evaluate(() => window.assetRecovery.reload(false)), "blocked");
   await page.evaluate(() => window.assetRecovery.dispose());
   await page.close();

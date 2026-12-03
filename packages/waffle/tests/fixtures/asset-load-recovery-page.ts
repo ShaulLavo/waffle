@@ -52,6 +52,10 @@ const controls = {
     });
     worker.postMessage("start");
   },
+  /** Synchronous so Playwright's waitForFunction can poll it; it never awaits a returned Promise. */
+  progress() {
+    return { failures: failures.length, workerErrors };
+  },
   async snapshot() {
     return {
       failures: failures.map(({ kind, resource, cause }) => ({
