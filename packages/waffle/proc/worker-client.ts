@@ -5,7 +5,6 @@ import {
   initializeCommandExec,
   recordCommandTransferFailure,
 } from "./command-transfer.js";
-import { captureNativeReturn } from "./observation.js";
 import { EXEC_COMPLETION_BYTES } from "./exec.js";
 import type { PipePublicationRegistryHandle } from "./pipes.js";
 import { allocateSharedControl } from "../memory/control.ts";
@@ -31,16 +30,14 @@ import {
   setHas,
   setAdd,
 } from "./intrinsics.ts";
-import { spawnError, startFailure } from "./start-failure.js";
+import { spawnError } from "./start-failure.js";
 import type { OwnerSpawnTicket } from "./abi.js";
 import { OwnerRequestLane } from "./owner/lane.js";
 import type { OwnerSpawnRequest } from "./owner/spawn.js";
-import { describeStartError } from "./start-diagnostic.ts";
 import { MAX_ACCESS_REQUESTS } from "./access.js";
-import { controlCas, controlLoad, controlStore } from "./control.js";
+import { controlCas, controlLoad } from "./control.js";
 import {
   createDirectory,
-  beginDirectoryAdmission,
   directoryState,
   findDirectoryProcess,
   directorySlots,
@@ -55,7 +52,6 @@ import {
   collectDirectoryProcess,
   collectDirectoryJob,
   wakeDirectory,
-  checkDirectoryJobAdmission,
   settleDirectoryJobLifetimes,
 } from "./directory.js";
 import {
@@ -467,13 +463,13 @@ export class WorkerProcessClient {
     } catch (error) {
       // Descriptions hold no references, so an unpublished request leaves nothing to undo.
       if (published && handoff)
-        recordCommandTransferFailure(this.options.transport, "exec", staged.generation, error);
+        recordCommandTransferFailure(this.options.transport, staged.generation, error);
       throw error;
     }
     try {
       transfer?.commit?.();
     } catch (error) {
-      recordCommandTransferFailure(this.options.transport, "exec", staged.generation, error);
+      recordCommandTransferFailure(this.options.transport, staged.generation, error);
       this.report(error);
     }
     return completion;

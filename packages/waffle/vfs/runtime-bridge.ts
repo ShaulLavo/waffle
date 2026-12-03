@@ -114,7 +114,6 @@ export interface VfsDescriptor {
  */
 export interface VfsIdentity {
   readonly owner: number;
-  readonly posixOwner: number;
   readonly laneId: number;
   readonly pid: number;
   readonly ownerEpoch: number;
@@ -173,7 +172,6 @@ export function allocateVfsIdentity(options: {
   readonly ownerEpoch: number;
   readonly rootRevocation: SharedArrayBuffer;
   readonly ownerStates?: SharedArrayBuffer;
-  readonly posixOwner?: number;
   readonly machineId?: string;
   readonly caller?: Partial<CallerContext>;
   /** Supplies the 68 KiB lane, e.g. from the runtime's shared-memory ledger. */
@@ -187,7 +185,6 @@ export function allocateVfsIdentity(options: {
   const laneId = Atomics.add(counter, 0, 1);
   const pid = options.pid ?? Atomics.add(counter, 1, 1);
   const owner = ((laneId - 1) % (VFS_OWNER_STATE_SLOTS - 1)) + 1;
-  const posixOwner = options.posixOwner ?? pid;
   const ownerStates = options.ownerStates ?? createOwnerStatesBuffer();
   Atomics.store(new Int32Array(ownerStates), owner, 1);
   const sections = new SharedArrayBuffer(4);
@@ -201,7 +198,6 @@ export function allocateVfsIdentity(options: {
   };
   return {
     owner,
-    posixOwner,
     laneId,
     pid,
     ownerEpoch: options.ownerEpoch,
@@ -216,13 +212,11 @@ export function allocateVfsIdentity(options: {
 }
 
 /**
- * Create a child `VfsIdentity` synchronously inside a guest worker (for spawn/exec). A guest
- * passes its broker-reserved shared control allocator as `allocateLane`, so the child's lane is
- * charged against the control grant the runtime ledger admitted for this process.
+ * Mint an exec successor's `VfsIdentity` from its source's allocator, on the page. The page
+ * passes its own reservation as `allocateLane`, so the lane is charged to the runtime ledger.
  */
 export function createProcessVfsIdentity(
   parent: VfsIdentity,
-  posixOwner?: number,
   allocateLane?: LaneAllocator,
 ): VfsIdentity {
   return allocateVfsIdentity({
@@ -231,7 +225,6 @@ export function createProcessVfsIdentity(
     ownerEpoch: parent.ownerEpoch,
     rootRevocation: parent.revocations[0]!,
     ownerStates: parent.ownerStates,
-    ...(posixOwner !== undefined ? { posixOwner } : {}),
     ...(parent.machineId !== undefined ? { machineId: parent.machineId } : {}),
     caller: parent.caller,
   });
@@ -269,7 +262,6 @@ export function createSiblingVfsIdentity(
   const laneId = Atomics.add(counter, 0, 1);
   return {
     owner: parent.owner,
-    posixOwner: parent.posixOwner,
     laneId,
     pid: parent.pid,
     ownerEpoch: parent.ownerEpoch,

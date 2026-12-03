@@ -29,11 +29,9 @@ import type { ProcessSupervisor } from "./supervisor.js";
 import {
   ProcessErrno,
   ProcessError,
-  checkedJobLifetime,
-  ownCgroup,
   checkedProcessCwd,
-  checkedProcessKind,
   type ProcessExit,
+  type SpawnRequest,
 } from "./types.js";
 import {
   confirmWorkerProcessJob,
@@ -392,7 +390,7 @@ export class WorkerProcessBroker {
    */
   admitSpawned(
     transport: WorkerProcessTransport,
-    request: import("./types.js").SpawnRequest,
+    request: SpawnRequest,
     receipt: SpawnReceipt,
   ): Promise<void> {
     const key = `${workerProcessDirectoryId(transport)}:${transport.pid}`;
@@ -651,7 +649,7 @@ export class WorkerProcessBroker {
   }
   private async spawn(
     transport: WorkerProcessTransport,
-    request: import("./types.js").SpawnRequest,
+    request: SpawnRequest,
     receipt: SpawnReceipt,
   ): Promise<void> {
     const state = workerProcessState(transport);

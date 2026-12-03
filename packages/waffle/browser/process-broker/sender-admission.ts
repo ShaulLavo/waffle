@@ -5,16 +5,12 @@ import {
   type ProcessAdmissionEvent,
   type ProcessAdmissionObserver,
 } from "../../proc/admission.js";
-import { controlStore } from "../../proc/control.js";
 import { isCollectedProcess } from "../../proc/directory.js";
 import { readOutcome } from "../../proc/outcome.js";
-import { requestSignal } from "../../proc/signals.js";
 import { ProcessError, ProcessErrno, type ProcessExit } from "../../proc/types.js";
 import { rejectWorkerAccess, type WorkerExecutableAccess } from "../../proc/worker-access.js";
 import type { WorkerProcessBroker } from "../../proc/worker-broker.js";
 import {
-  confirmWorkerProcessJob,
-  wakeWorkerProcess,
   workerProcessDirectoryId,
   workerProcessState,
   type WorkerDescriptorCodec,

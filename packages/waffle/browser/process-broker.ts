@@ -42,17 +42,17 @@ import {
   type ProcessContext,
   type CommandProcessContext,
   type ProcessHandle,
+  type SpawnRequest,
   ProcessErrno,
   ProcessError,
 } from "../proc/types.js";
 import { type SignalTransport } from "../proc/signals.js";
 import { claimOutcome, readOutcome } from "../proc/outcome.js";
-import { WorkerProcessBroker } from "../proc/worker-broker.js";
+import { WorkerProcessBroker, type SpawnReceipt } from "../proc/worker-broker.js";
 import {
   captureTerminalLifetime,
   type TerminalProcessLifetime,
 } from "../proc/terminal-lifetime.js";
-import { type ProcessAdmissionEvent } from "../proc/admission.js";
 import {
   wakeWorkerProcess,
   workerProcessDirectoryId,
@@ -71,8 +71,6 @@ import { RootDescendantPreparations } from "./terminal/descendant-preparation.js
 import { ProcessOwnerHost, type ProcessOwnerChannel } from "./process-broker/process-owner.js";
 import { SpawnReceipts } from "./process-broker/spawn-receipts.js";
 import type { OwnerSpawnRequest } from "../proc/owner/spawn.js";
-import type { SpawnReceipt } from "../proc/worker-broker.js";
-import type { SpawnRequest } from "../proc/types.js";
 
 export type {
   RootDescendantPreparation,
@@ -993,7 +991,7 @@ export class BrowserProcessBroker {
     this.nativeLaunchReturns.delete(pid);
   }
   private async quiesceUnstarted(transport: WorkerProcessTransport): Promise<void> {
-    // prepareSpawn may register before publication; resolve against our adopted roots.
+    // Page receipt attaches the filesystem before registration; resolve against our adopted roots.
     this.acquireController(transport.pid);
     const acquired = this.acquiredProcesses.get(transport.pid) === this.processLifetime(transport);
     let filesystem: FilesystemIdentity | undefined;

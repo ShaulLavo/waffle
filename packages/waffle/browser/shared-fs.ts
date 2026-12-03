@@ -513,7 +513,7 @@ export class SharedFilesystem {
     if (this.disposed || isVfsIdentityRevoked(source)) {
       throw new FilesystemError(11, "Filesystem is revoked or disposed");
     }
-    const identity = createProcessVfsIdentity(source, source.posixOwner, this.allocateLane);
+    const identity = createProcessVfsIdentity(source, this.allocateLane);
     const channel = new MessageChannel();
     this.lanes.set(identity.laneId, identity);
     this.stagedPorts.set(identity.laneId, channel.port2);

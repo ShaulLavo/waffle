@@ -54,7 +54,6 @@ const EXEC_FAILURE = 2;
 /** Publication stays inside the producer's filesystem fence, even if no message was sent. */
 export function recordCommandTransferFailure(
   source: TransferSource,
-  kind: "exec",
   target: number,
   error: unknown,
 ): void {

@@ -55,7 +55,6 @@ import {
 } from "../../proc/types.js";
 import { readOutcome, startStatus, serializeOutcome } from "../../proc/outcome.js";
 import { WorkerProcessBroker } from "../../proc/worker-broker.js";
-import { type ProcessAdmissionEvent } from "../../proc/admission.js";
 import {
   workerProcessDirectoryId,
   workerProcessState,
@@ -136,6 +135,19 @@ interface RuntimeChild {
 
 /** Page-owned process admission and descriptor transport. Guest adapter policy is injected. */
 const originalGraphicsGrants = new WeakMap<GraphicsGrant, GraphicsGrant>();
+
+/** Bind the graphics launch to the ticket's retained controls; a failure aborts the ticket. */
+function retainGraphicsControls(ticket: Ticket, graphics: GraphicsGrant): void {
+  try {
+    const retention = ticket.retainControlsForGraphics();
+    bindGraphicsLaunch(graphics, retention);
+    const original = originalGraphicsGrants.get(graphics);
+    if (original) bindGraphicsLaunch(original, retention);
+  } catch (error) {
+    ticket.abort();
+    throw error;
+  }
+}
 
 function workerGuestPlan(options: WorkerLaunchOptions): ProcessGuestPlan {
   const memories = moduleMemoryDeclarations(options.request.module);
@@ -678,17 +690,7 @@ export class ProcessImages {
     }
     const state = workerProcessState(transport);
     const ticket = this.options.reservations.admit(this.workerPlan(context, options));
-    if (options.graphics) {
-      try {
-        const retention = ticket.retainControlsForGraphics();
-        bindGraphicsLaunch(options.graphics, retention);
-        const original = originalGraphicsGrants.get(options.graphics);
-        if (original) bindGraphicsLaunch(original, retention);
-      } catch (error) {
-        ticket.abort();
-        throw error;
-      }
-    }
+    if (options.graphics) retainGraphicsControls(ticket, options.graphics);
     let memory: BigInt64Array<SharedArrayBuffer>;
     let claim: Int32Array<SharedArrayBuffer>;
     try {
@@ -787,12 +789,10 @@ export class ProcessImages {
       connection?.port.close();
       throw error;
     }
-    // The image's own owner port: closed to new claims once the image is revoked.
-    const owner = this.host.processOwnerImage(transport, filesystem);
-    if (owner) context.registerRevocation(() => this.host.retireProcessOwnerImage(owner.key));
+    const processOwner = this.registerOwnerImage(context, transport, filesystem);
     const request = {
       ...options.request,
-      ...(owner ? { processOwner: owner.channel } : {}),
+      ...(processOwner ? { processOwner } : {}),
       hostIdentity: this.owners.hostIdentity,
       memoryObservation: memory.buffer,
       controlGrant: ticket.control,
@@ -818,11 +818,22 @@ export class ProcessImages {
         child.failed = true;
         this.disposeNotifications(child);
         request.filesystem.port.close();
-        owner?.channel.port.close();
+        processOwner?.port.close();
         this.disposeNetwork(child);
       },
     });
     return { terminate: () => this.stopWorker(child) };
+  }
+  /** The image's own owner port: closed to new claims once the image is revoked. */
+  private registerOwnerImage(
+    context: ProcessContext,
+    transport: WorkerProcessTransport,
+    filesystem: FilesystemIdentity,
+  ): ProcessOwnerChannel | undefined {
+    const owner = this.host.processOwnerImage(transport, filesystem);
+    if (!owner) return undefined;
+    context.registerRevocation(() => this.host.retireProcessOwnerImage(owner.key));
+    return owner.channel;
   }
   private childMessage<T extends RuntimeWorkerRequest>(
     child: RuntimeChild,
