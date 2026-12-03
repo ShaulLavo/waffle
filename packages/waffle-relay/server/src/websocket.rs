@@ -427,8 +427,8 @@ fn opening_input<C: Messages>(carrier: &mut C, cx: &mut Context<'_>) -> Poll<End
 
 /// Writes the success reply out. Until it is fully written the client cannot have read it, so
 /// carrier input is still opening-phase input, including while the write waits for the client to
-/// read: anything but a ping or pong ends the open. Input already readable when the write finishes
-/// was sent before the reply arrived, and ends it too.
+/// read: anything but a ping or pong ends the open. Once the write finishes, the client may answer
+/// at once, so input after that belongs to the open stream and is left for the pump.
 async fn hand_reply<C: Messages>(carrier: &mut C, reply: Message) -> Result<(), End> {
     let mut reply = Some(reply);
     poll_fn(|cx| {
@@ -441,7 +441,7 @@ async fn hand_reply<C: Messages>(carrier: &mut C, reply: Message) -> Result<(), 
             carrier.start_send_unpin(message).map_err(|_| End::Lost)?;
         }
         ready!(carrier.poll_flush_unpin(cx)).map_err(|_| End::Lost)?;
-        Poll::Ready(no_opening_input(carrier))
+        Poll::Ready(Ok(()))
     })
     .await
 }
@@ -1076,6 +1076,8 @@ mod tests {
         input: std::collections::VecDeque<Message>,
         writable: bool,
         written: Vec<Message>,
+        /// What the client sends as soon as the reply has been written.
+        answer: Option<Message>,
     }
 
     impl Stream for Stalled {
@@ -1102,10 +1104,14 @@ mod tests {
         }
 
         fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), WsError>> {
-            if self.0.lock().unwrap().writable {
-                return Poll::Ready(Ok(()));
+            let mut state = self.0.lock().unwrap();
+            if !state.writable {
+                return Poll::Pending;
             }
-            Poll::Pending
+            if let Some(answer) = state.answer.take() {
+                state.input.push_back(answer);
+            }
+            Poll::Ready(Ok(()))
         }
 
         fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), WsError>> {
@@ -1162,5 +1168,22 @@ mod tests {
             hand_reply(&mut carrier, Message::text("reply")).await,
             Err(PROTOCOL)
         );
+    }
+
+    #[tokio::test]
+    async fn an_answer_to_the_written_reply_is_left_for_the_stream() {
+        let state = Stalled::default();
+        let fin = Message::Binary(Bytes::from_static(&FIN_FRAME));
+        {
+            let mut inner = state.0.lock().unwrap();
+            inner.writable = true;
+            inner.answer = Some(fin.clone());
+        }
+        let mut carrier = state.clone();
+        assert_eq!(
+            hand_reply(&mut carrier, Message::text("reply")).await,
+            Ok(())
+        );
+        assert_eq!(state.0.lock().unwrap().input, [fin]);
     }
 }
