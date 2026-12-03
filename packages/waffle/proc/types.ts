@@ -1,7 +1,7 @@
 import type { ProcessObservationTransfer } from "./observation.js";
 import { ProcessError, ProcessErrno } from "../core/control/errors.ts";
 export { ProcessError, ProcessErrno } from "../core/control/errors.ts";
-import { objectFreeze } from "./intrinsics.ts";
+import { objectFreeze, objectHasOwn } from "./intrinsics.ts";
 import type { StartFailure } from "./start-errno.ts";
 import type { ControlCells } from "./control.js";
 import type { OutcomeWord } from "./outcome.js";
@@ -81,6 +81,34 @@ export function snapshotLogicalProcessIdentity(
     throw new ProcessError(ProcessErrno.INVAL, "invalid logical process identity");
   return objectFreeze({ pid, parentPid });
 }
+/** A process-tree label: an opaque, non-empty string of at most 256 UTF-16 units. */
+export function checkedCgroup(value: unknown): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value !== "string" || value.length === 0 || value.length > 256)
+    throw new ProcessError(ProcessErrno.INVAL, "invalid cgroup");
+  return value;
+}
+/** Reads only an own `cgroup` field, so a guest-installed inherited getter is never invoked. */
+export function ownCgroup(value: object): unknown {
+  return objectHasOwn(value, "cgroup")
+    ? (value as { readonly cgroup?: unknown }).cgroup
+    : undefined;
+}
+/**
+ * A child inherits its parent's cgroup. Only a process outside every cgroup may place a new
+ * process in one; a thread always shares its process's cgroup, and a member can never move a
+ * child out of its own cgroup.
+ */
+export function inheritedCgroup(
+  parent: string | undefined,
+  request: object,
+  kind: ProcessKind,
+): string | undefined {
+  const cgroup = checkedCgroup(ownCgroup(request));
+  if (cgroup === undefined || cgroup === parent) return parent;
+  if (parent === undefined && kind === "process") return cgroup;
+  throw new ProcessError(ProcessErrno.PERM, "cgroup differs from the spawning process's cgroup");
+}
 export function checkedJobLifetime(job: number, value: unknown): JobLifetime {
   if (value === undefined) return "independent";
   if (job !== 0 && job !== -1)
@@ -112,8 +140,13 @@ export interface SpawnRequest {
   fds: DescriptorBinding[];
   /** A guest thread started as a process. Waffle gives its contents no meaning. */
   worker?: Readonly<Record<string, unknown>>;
+  /** Process-tree label, inherited by every descendant. Omit to inherit the parent's. */
+  cgroup?: string;
 }
-export type ExecRequest = Omit<SpawnRequest, "job" | "jobLifetime" | "worker" | "processKind">;
+export type ExecRequest = Omit<
+  SpawnRequest,
+  "job" | "jobLifetime" | "worker" | "processKind" | "cgroup"
+>;
 /** Owned copy of the guest-supplied Worker field. A non-object value is not a Worker. */
 export function snapshotSpawnWorker(worker: unknown): Pick<SpawnRequest, "worker"> {
   return worker !== null && typeof worker === "object" ? { worker: { ...worker } } : {};
@@ -156,6 +189,8 @@ export interface ProcessLifecycle {
   readonly pid: number;
   readonly parentPid: number;
   readonly job: number;
+  /** Inherited process-tree label; absent outside every cgroup. */
+  readonly cgroup?: string;
   readonly request: Readonly<SpawnRequest>;
   readonly descriptors: DescriptorTable;
   /** Wake hint only; signal identity and pending delivery live in signalState. */

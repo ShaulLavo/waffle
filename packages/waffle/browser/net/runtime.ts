@@ -96,13 +96,16 @@ function snapshot(options: Parameters<RuntimeNetwork["createHelper"]>[0]) {
 
 function snapshotOwner(owner: RuntimeNetworkProcessOwner | undefined) {
   if (owner === undefined) return undefined;
-  const { pid, job, registerRevocation } = owner;
+  const { pid, job, cgroup, registerRevocation } = owner;
   if (!Number.isSafeInteger(pid) || pid <= 0 || !Number.isSafeInteger(job) || job <= 0)
     throw new TypeError("Network process owner requires a positive pid and job");
+  if (cgroup !== undefined && (typeof cgroup !== "string" || cgroup.length === 0))
+    throw new TypeError("Network process owner cgroup must be a non-empty string");
   if (typeof registerRevocation !== "function")
     throw new TypeError("Network process owner requires an image revocation hook");
+  const identity: RuntimeNetworkListenerOwner = { kind: "process", pid, job };
   return {
-    identity: Object.freeze({ kind: "process", pid, job } satisfies RuntimeNetworkListenerOwner),
+    identity: Object.freeze(cgroup === undefined ? identity : { ...identity, cgroup }),
     register: registerRevocation.bind(owner),
   };
 }
