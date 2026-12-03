@@ -16,7 +16,7 @@ const EAGAIN = 6;
 export interface GuestWatchHooks {
   /** Runs after a service open returns, before the guest sees the id. */
   afterOpen?(): void;
-  /** Runs after a service read returns, before the guest copies its records. */
+  /** Runs after a service read or drain returns, before the guest copies its records. */
   duringRead?(): void;
 }
 
@@ -45,7 +45,7 @@ export function guestWatches(hooks: GuestWatchHooks = {}) {
   };
   write("/dir/a");
   write("/dir/sub/b");
-  const calls = { open: 0, read: 0, close: 0 };
+  const calls = { open: 0, read: 0, drain: 0, close: 0 };
   const state = { busy: false };
   const busy = () => {
     if (state.busy) throw new FilesystemError(EAGAIN, "filesystem transport busy");
@@ -55,10 +55,10 @@ export function guestWatches(hooks: GuestWatchHooks = {}) {
     get revoked() {
       return real.revoked;
     },
-    open: (handle, recursive) => {
+    open: (handle, recursive, group) => {
       busy();
       calls.open++;
-      const id = real.open(handle, recursive);
+      const id = real.open(handle, recursive, group);
       hooks.afterOpen?.();
       return id;
     },
@@ -69,6 +69,13 @@ export function guestWatches(hooks: GuestWatchHooks = {}) {
       hooks.duringRead?.();
       return batch;
     },
+    drain: (group) => {
+      busy();
+      calls.drain++;
+      const drained = real.drain!(group);
+      hooks.duringRead?.();
+      return drained;
+    },
     close: (id) => {
       busy();
       calls.close++;
@@ -76,28 +83,33 @@ export function guestWatches(hooks: GuestWatchHooks = {}) {
     },
   };
   Object.defineProperty(fs, "watches", { value: source, configurable: true });
-  const wasi = new Wasi({
-    args: [],
-    env: {},
-    fs,
-    preopens: { "/": "/" },
-    stdout() {},
-    stderr() {},
-    sleep() {},
-  });
   const module = watchGuestModule();
-  const instance = new WebAssembly.Instance(module, wasi.imports(module));
-  wasi.start(instance);
-  const descriptor = (path: string) => {
-    const handle = fs.lookupHandle(path, true);
-    if (handle === undefined) throw new Error(`missing fixture node ${path}`);
-    fs.retain(handle);
-    const resource: Resource =
-      fs.stat(handle).kind === "directory"
-        ? { kind: "directory", handle }
-        : { kind: "file", handle, offset: 0, append: false };
-    return wasi.descriptors.open(resource, RIGHTS_ALL, RIGHTS_ALL);
+  /** One WASI instance over `fs`; several share its session as two programs over one client do. */
+  const process = () => {
+    const wasi = new Wasi({
+      args: [],
+      env: {},
+      fs,
+      preopens: { "/": "/" },
+      stdout() {},
+      stderr() {},
+      sleep() {},
+    });
+    const instance = new WebAssembly.Instance(module, wasi.imports(module));
+    wasi.start(instance);
+    const descriptor = (path: string) => {
+      const handle = fs.lookupHandle(path, true);
+      if (handle === undefined) throw new Error(`missing fixture node ${path}`);
+      fs.retain(handle);
+      const resource: Resource =
+        fs.stat(handle).kind === "directory"
+          ? { kind: "directory", handle }
+          : { kind: "file", handle, offset: 0, append: false };
+      return wasi.descriptors.open(resource, RIGHTS_ALL, RIGHTS_ALL);
+    };
+    return { wasi, guest: watchGuest(instance), descriptor };
   };
+  const { wasi, guest, descriptor } = process();
   const revoke = () => {
     const sab = real.cells.buffer;
     if (!(sab instanceof SharedArrayBuffer)) throw new Error("watch cells are not shared");
@@ -109,15 +121,31 @@ export function guestWatches(hooks: GuestWatchHooks = {}) {
     calls,
     state,
     wasi,
-    guest: watchGuest(instance),
+    guest,
     write,
     settle,
     descriptor,
     revoke,
+    process,
   };
 }
 
 export type GuestWatches = ReturnType<typeof guestWatches>;
+
+/** A recursive watch over 50 new files with ~800-byte names: about 85 KB of records, more than one reply. */
+export function longQueue(h: GuestWatches) {
+  const deep = ["w", "x", "y", "z"].map((letter) => letter.repeat(200)).join("/");
+  h.fs.mkdirp(`/dir/${deep}`);
+  const id = h.guest.open(h.descriptor("/dir"), RECURSIVE).id;
+  const files = Array.from({ length: 50 }, (_, index) => `${deep}/f${index}`);
+  for (const file of files) h.write(`/dir/${file}`, 5);
+  // A new file reports its name appearing, then its content changing.
+  const expected = files.flatMap((name) => [
+    { type: RENAME, name },
+    { type: CHANGE, name },
+  ]);
+  return { id, expected };
+}
 
 /** Readiness neither calls the service nor writes guest memory or the commit counter. */
 export function expectReady(h: GuestWatches, value: number): void {

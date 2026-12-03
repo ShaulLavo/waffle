@@ -49,7 +49,7 @@ test("a content commit before rename keeps its old name and later writes use the
   fs.writeFile("/a", new Uint8Array([1]));
   const handle = fs.lookupHandle("/a")!;
   fs.retain(handle);
-  const id = w.open(fs.preopen("/"), true);
+  const id = w.open(fs.preopen("/"), true, 0);
   expect(fs.write(handle, [new Uint8Array([2])], 0)).toBe(1);
   expect(fs.rename(fs.resolveAbsolute("/a"), fs.resolveAbsolute("/b"))).toBe(0);
   settleWatches(w);
@@ -67,7 +67,7 @@ test("a content commit before rename keeps its old name and later writes use the
 test("5000 create and remove cycles of a reused name keep delivering", () => {
   const fs = vfs();
   const w = fs.watches;
-  const id = w.open(fs.preopen("/"), true);
+  const id = w.open(fs.preopen("/"), true, 0);
   for (let turn = 0; turn < 5000; turn++) {
     fs.writeFile("/reused", new Uint8Array([turn & 0xff]));
     settleWatches(w);
@@ -90,7 +90,7 @@ test("moving a populated subtree into and out of scope updates future names", ()
   for (let at = 0; at < 500; at++) fs.writeFile(`/outside/sub/${at}`, new Uint8Array([1]));
   const inside = fs.lookupHandle("/inside")!;
   fs.retain(inside);
-  const id = w.open(inside, true);
+  const id = w.open(inside, true, 0);
   expect(fs.rename(fs.resolveAbsolute("/outside/sub"), fs.resolveAbsolute("/inside/moved"))).toBe(
     0,
   );

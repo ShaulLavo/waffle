@@ -54,6 +54,11 @@ export class DiskInodeCache {
     return decoded;
   }
 
+  /** Cached inode without touching recency or reading the tree. */
+  peek(ino: InodeId): DiskInode | undefined {
+    return this.entries.get(ino);
+  }
+
   delete(ino: InodeId): void {
     this.generation++;
     this.entries.delete(ino);

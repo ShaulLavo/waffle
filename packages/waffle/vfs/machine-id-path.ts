@@ -1,3 +1,4 @@
+import { decodePathBytes, encodePathBytes } from "../core/path-bytes.js";
 import type { VfsEngine } from "./engine.js";
 import type { RetainedDirRef, UnifiedResolveResult, WasiEngineHost } from "./engine-helpers.js";
 import { Errno, isVfsErrnoError } from "./errno.js";
@@ -8,9 +9,6 @@ interface LookupScope {
   readonly cwd?: RetainedDirRef;
   readonly rooted: boolean;
 }
-
-const encoder = new TextEncoder();
-const decoder = new TextDecoder();
 
 /**
  * Whether `path`, walked with every link followed, names the guest-served virtual
@@ -34,11 +32,11 @@ export async function namesVirtualMachineId(
     });
   } catch (err) {
     if (etc !== undefined || !isVfsErrnoError(err) || err.errno !== Errno.ENOENT) return false;
-    return walkWithoutEtc(host, decoder.decode(path), scope);
+    return walkWithoutEtc(host, decodePathBytes(path), scope);
   }
   if (target.kind !== "missing" || target.trailingSlash || etc === undefined) return false;
   return (
-    decoder.decode(target.leaf) === "machine-id" &&
+    decodePathBytes(target.leaf) === "machine-id" &&
     target.mount.id === etc.mount.id &&
     target.parent.ino === etc.inode.ino
   );
@@ -51,7 +49,7 @@ async function lookup(
   follow: boolean,
 ): Promise<UnifiedResolveResult | undefined> {
   try {
-    return await host.resolve(encoder.encode(path), {
+    return await host.resolve(encodePathBytes(path), {
       ...host.policyFor(scope.caller, follow, scope.cwd, scope.rooted),
       allowMissingLeaf: true,
     });
@@ -93,7 +91,7 @@ async function walkWithoutEtc(
       continue;
     }
     if (child.inode.kind !== "symlink" || ++expansions > SYMLOOP_MAX) return false;
-    const target = decoder.decode(
+    const target = decodePathBytes(
       (await child.mount.driver.readlink(scope.caller, child.inode.ino)).target,
     );
     if (!target) return false;
