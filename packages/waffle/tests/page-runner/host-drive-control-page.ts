@@ -40,7 +40,8 @@ if (["retry", "admission-ack", "teardown-report", "final-ack"].includes(HOST_CON
       await new Promise((resolve) => setTimeout(resolve, 200));
     if (HOST_CONTROL === "admission-ack" && !lostTaskAck && body.includes('"kind":"case-ready"')) {
       lostTaskAck = true;
-      await new Promise((resolve) => setTimeout(resolve, 150));
+      // Twice the 150 ms admission-ack case budget: a clock started at receipt expires.
+      await new Promise((resolve) => setTimeout(resolve, 300));
       throw new Error("Lost admission ACK");
     }
     if (

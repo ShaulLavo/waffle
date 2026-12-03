@@ -1,4 +1,5 @@
 import { VfsRuntimeClient, type VfsConnection } from "../../vfs/runtime-bridge.js";
+import { LaneState, WORD_STATE } from "../../vfs/transport/lane-layout.js";
 import { atomicHost } from "./wasi-atomic-host";
 
 interface GuestRequest {
@@ -50,32 +51,43 @@ function inodeOf(host: ReturnType<typeof atomicHost>, fs: VfsRuntimeClient, fd: 
 }
 
 /**
- * Park this guest inside a multi-frame write: after the kernel accepts the first frame the guest
- * stops before sending the next one until `gate` is released (or the Worker is killed).
+ * Park this guest inside a multi-frame write: once the kernel has accepted two frames and asked
+ * for the third, the guest stops before handing it over until `gate` is released (or the Worker
+ * is killed). The hook sits on the guest's frame handoff, which every continuation frame passes
+ * through. Counting `Atomics.wait` calls would not work: the guest skips a wait whenever the
+ * kernel has already answered, so under load the write could finish without parking.
  */
 function parkInsideWrite(fs: VfsRuntimeClient, size: number, gate: Int32Array): void {
   const host = atomicHost(fs);
   const opened = host.open("shared");
   if (opened.error) throw new Error(`open failed: ${opened.error}`);
   host.iovecs([new Uint8Array(size).fill(90)]);
-  const wait = Atomics.wait;
-  let waits = 0;
-  Atomics.wait = ((array: Int32Array, index: number, value: number, timeout?: number) => {
-    waits++;
-    if (waits === 2) {
-      Atomics.wait = wait;
+  const exchange = Atomics.compareExchange;
+  let handoffs = 0;
+  Atomics.compareExchange = ((array: Int32Array, index: number, expected: number, next: number) => {
+    if (isFrameHandoff(index, expected, next) && ++handoffs === 2) {
+      Atomics.compareExchange = exchange;
       self.postMessage({ writing: true });
-      wait(gate, 0, 0);
+      Atomics.wait(gate, 0, 0);
     }
-    return wait(array, index, value, timeout);
-  }) as typeof Atomics.wait;
+    return exchange(array, index, expected, next);
+  }) as typeof Atomics.compareExchange;
   try {
     const error = host.calls.fd_write!(opened.fd, 0, 1, 1024);
     self.postMessage({ error, written: host.view().getUint32(1024, true), errors: host.errors });
   } finally {
-    Atomics.wait = wait;
+    Atomics.compareExchange = exchange;
     host.wasi.descriptors.dispose();
   }
+}
+
+/** The guest's CAS that hands the kernel its next write frame. */
+function isFrameHandoff(index: number, expected: number, next: number): boolean {
+  return (
+    index === WORD_STATE &&
+    expected === LaneState.FRAME_TO_GUEST &&
+    next === LaneState.FRAME_FROM_GUEST
+  );
 }
 
 function appendOnRequest(fs: VfsRuntimeClient, byte: number, sizes: readonly number[]): void {

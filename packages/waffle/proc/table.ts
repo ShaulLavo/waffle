@@ -68,6 +68,8 @@ export interface ProcessRecord {
   image: ProcessImage;
   replacement?: ProcessReplacement;
   replacementCleanup?: Promise<void>;
+  /** The image one exec is staging to replace, until that exec begins or rolls back. */
+  staging?: ProcessImage;
   readonly interrupt: ControlCells;
   readonly requestedSignal: ControlCells;
   readonly signalState: ControlCells;

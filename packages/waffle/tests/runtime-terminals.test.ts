@@ -543,13 +543,13 @@ test("resolver causal control distinguishes active empty input from the default 
   }
 });
 
-test("exec sees pipe-backed terminal provenance before successor pipe retention and failed exec keeps it live", () => {
+test("exec sees pipe-backed terminal provenance and a failed exec keeps it live", () => {
   const pipe = new PipeController({ capacity: 16, relay: "manual" });
   const reader = pipe.retain(1, "read");
   const writer = pipe.retain(2, "write");
   const table = new DescriptorTable();
   const codec = createRuntimeTerminalCodec({
-    fallback: createWorkerPipeCodec({ successor: true }),
+    fallback: createWorkerPipeCodec(),
     resolveTerminal: () => writer,
   });
   try {
