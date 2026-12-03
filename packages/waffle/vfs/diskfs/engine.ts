@@ -28,6 +28,7 @@ import {
   digestToHex,
   diskInodeToRecord,
   encodeInode,
+  noteDataBlockCrc,
   type DiskInode,
   type ExtentLocalityGroup,
   type ExtentStateRecord,
@@ -1329,6 +1330,7 @@ export class DiskfsDriver implements FilesystemDriver {
     const stored = owned ? bytes : new Uint8Array(bytes);
     this.setPendingBlock(pbn, stored);
     const dataCrc = crc32(stored, 0, BLOCK_SIZE);
+    noteDataBlockCrc(stored, dataCrc);
     return { pbn, incarnation: this.allocIncarnation(), crc: dataCrc };
   }
 

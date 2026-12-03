@@ -441,15 +441,29 @@ export function decodeFreeIntervalCount(bytes: Uint8Array): bigint {
   return count;
 }
 
+/**
+ * Admitted block buffers are immutable, so a buffer that already matched a reference CRC matches it
+ * again. Keyed by buffer identity: speculative read-ahead neighbours have no entry until first use.
+ */
+const verifiedCrc = new WeakMap<Uint8Array, number>();
+
+/** Record that this kernel computed `crc` over `bytes` itself, as the block's writer. */
+export function noteDataBlockCrc(bytes: Uint8Array, crc: number): void {
+  verifiedCrc.set(bytes, crc >>> 0);
+}
+
 /** Verify a raw 4 KiB data block against its parent FileBlockRecord CRC-32. */
 export function verifyDataBlock(bytes: Uint8Array, ref: PhysicalRef): void {
   if (bytes.byteLength !== BLOCK_SIZE) {
     throw new CorruptDiskError("CORRUPT_DISK", "Data block is not 4 KiB");
   }
+  const expected = ref.crc >>> 0;
+  if (verifiedCrc.get(bytes) === expected) return;
   const actual = crc32(bytes, 0, BLOCK_SIZE);
-  if (actual !== ref.crc >>> 0) {
+  if (actual !== expected) {
     throw new CorruptDiskError("CORRUPT_DISK", "Data block CRC mismatch");
   }
+  verifiedCrc.set(bytes, expected);
 }
 
 /** Format a 32-byte digest as lowercase hex. */
