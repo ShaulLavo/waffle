@@ -1,5 +1,14 @@
 # @waffle-os/relay
 
+## 0.0.172
+
+### Patch Changes
+
+- ffeaa75: `close()` on a relay with WebTransport no longer fails when it lands as a certificate rotation finishes, and a rejected `close()` can be called again instead of returning the same failure forever.
+- Updated dependencies [77ffda8]
+- Updated dependencies [3d1d633]
+  - @waffle-os/runtime@0.0.172
+
 ## 0.0.171
 
 ### Patch Changes
