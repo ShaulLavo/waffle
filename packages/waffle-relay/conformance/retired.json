@@ -1,5 +1,5 @@
 {
-  "note": "Retirement ledger (design: Retirement ledger). Every retired test, script, workflow step, export or doc maps to replacement rows or to a reason. conformance/meta/ledger.test.ts fails when an entry at or before currentSlice still exists, names a missing row, or is still referenced by code, package scripts, workflows, READMEs or docs. Paths are repository-relative.",
+  "note": "Retirement ledger (design: Retirement ledger). Every retired test, script, workflow step, export or doc maps to replacement rows or to a reason. conformance/meta/ledger.test.ts fails when an entry at or before currentSlice still exists, names a missing row, or is still referenced by code, package scripts, workflows, READMEs or docs: by its path, a relative import that resolves to it, a literal in references, or a whole-identifier use of a name in exports. Paths are repository-relative.",
   "currentSlice": "S1",
   "slices": ["S1", "S2", "S3", "S4", "S5", "S6", "S7"],
   "entries": [
@@ -25,6 +25,7 @@
         "g4.ws.stalled-output",
         "g5.direct.upload-fin-slow-target",
         "g5.direct.restart",
+        "g1.ws.peer-fin-credit-flush",
         "g1.ws.peer-fin-credit-flush-queued"
       ],
       "note": "The CLI flag form (serve --dev) it also drove stays as tests/cli-dev.test.ts until the bin retires at S7.",
@@ -59,6 +60,12 @@
         "g3.wt.discovery",
         "g1.client.echo-webtransport",
         "g1.client.echo-websocket",
+        "g6.client.paused-reader-webtransport",
+        "g6.client.paused-reader-websocket",
+        "g6.client.backpressured-writer-webtransport",
+        "g6.client.backpressured-writer-websocket",
+        "g1.client.slow-half-close-webtransport",
+        "g1.client.slow-half-close-websocket",
         "g3.client.rediscovery",
         "g5.wt.concurrency-64"
       ],
@@ -221,6 +228,7 @@
     },
     {
       "path": "packages/waffle-relay/src/worker.ts",
+      "exports": ["createWorkerRelayHandler"],
       "slice": "S7",
       "reason": "Obsolete: the Worker adapter, its ./worker entry point and miniflare"
     },
@@ -246,11 +254,23 @@
     },
     {
       "path": "packages/waffle-relay/src/client.ts",
+      "exports": ["createRelayFetch"],
       "slice": "S7",
       "reason": "Obsolete: HTTP fetch client (createRelayFetch) deleted, owner decision 2026-12-03"
     },
     {
       "path": "packages/waffle-relay/src/protocol.ts",
+      "exports": [
+        "RelayError",
+        "RelayClientOptions",
+        "RelayServerOptions",
+        "RelayLimits",
+        "RelayDestinationPolicy",
+        "RelayCredentialProfile",
+        "RelayFetchCapability",
+        "RelayHandler",
+        "RelayErrorCode"
+      ],
       "slice": "S7",
       "reason": "Obsolete: HTTP fetch protocol (/v1/fetch, RelayError) deleted, owner decision 2026-12-03"
     },
@@ -286,6 +306,7 @@
     },
     {
       "symbol": "createNodeRelayServer",
+      "exports": ["NodeRelayOptions"],
       "slice": "S7",
       "reason": "Obsolete: ./node keeps only createNodeWebSocket"
     },

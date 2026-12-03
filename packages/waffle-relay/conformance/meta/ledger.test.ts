@@ -4,7 +4,7 @@
 import { expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join, posix } from "node:path";
 import { declaredRows } from "./ids.ts";
 
 interface Allowed {
@@ -17,6 +17,8 @@ interface Entry {
   /** Entry-specific literal matchers for references (import names, package keys). */
   readonly references?: readonly string[];
   readonly symbol?: string;
+  /** Names the package exports from this entry: any whole-identifier use is a reference. */
+  readonly exports?: readonly string[];
   readonly file?: string;
   readonly text?: string;
   readonly slice: string;
@@ -57,8 +59,9 @@ const current = order(ledger.currentSlice);
 
 const SCANNED =
   /\.(ts|tsx|mts|cts|js|mjs|cjs|json|lock|ya?ml|md|astro|sh|toml|service)$|(^|\/)Dockerfile$/;
-// Lockfiles stay in scope: the addon entry retires their package keys too.
-const UNSCANNED = [/^plans\//, /\/plans\//, /^\.internal\//, /CHANGELOG\.md$/];
+// Lockfiles stay in scope: the addon entry retires their package keys too. ADRs, like changelogs,
+// are history: they keep naming what was decided away.
+const UNSCANNED = [/^plans\//, /\/plans\//, /^\.internal\//, /CHANGELOG\.md$/, /^docs\/adr\//];
 
 /** Live files: tracked and new, minus the ledger, this check, plans, working notes and history. */
 function liveFiles(): string[] {
@@ -136,6 +139,39 @@ test("external groups name an owner, a command, their inputs and the gates they 
   }
 });
 
+const CODE = /\.(ts|tsx|mts|cts|js|jsx|mjs|cjs)$/;
+const SPECIFIER =
+  /(?:\bfrom\s*|\bimport\s*\(\s*|\brequire\s*\(\s*|\bimport\s+)["'](\.{1,2}\/[^"']+)["']/g;
+/** A module path without its source or output extension: src/client.ts and src/client.js agree. */
+const moduleKey = (path: string) => path.replace(CODE, "");
+
+/**
+ * Relative import, export and require specifiers in a code file, each resolved against that file
+ * to a repository path without extension. `./client.js` in packages/x/src/index.ts is
+ * packages/x/src/client.
+ */
+export function relativeImports(file: string, body: string): { spec: string; key: string }[] {
+  if (!CODE.test(file)) return [];
+  return Array.from(body.matchAll(SPECIFIER), (match) => ({
+    spec: match[1]!,
+    key: moduleKey(posix.normalize(posix.join(dirname(file), match[1]!))),
+  }));
+}
+
+/** Live files whose relative specifiers resolve to `path`, directly or as its directory index. */
+function importsOf(path: string, live: readonly (readonly [string, string])[]): string[] {
+  const key = moduleKey(path);
+  return live.flatMap(([file, body]) =>
+    relativeImports(file, body)
+      .filter((found) => found.key === key || `${found.key}/index` === key)
+      .map((found) => `${file} imports retired ${path} as ${found.spec}`),
+  );
+}
+
+/** Whether `name` appears in `body` as a whole identifier (RelayError, never RelayConnectError). */
+const usesIdentifier = (body: string, name: string) =>
+  new RegExp(`(?<![\\w$])${name.replace(/[$]/g, "\\$")}(?![\\w$])`).test(body);
+
 /**
  * Ledger problems for `entries` at slice index `currentIndex`, over `text` (live file bodies). Pure,
  * so the meta test can prove it on a synthetic ledger and file set.
@@ -164,9 +200,13 @@ export function audit(
       );
     if (!retired) {
       // A pending entry's own matchers must hit something today, or they would prove nothing.
-      const idle = (entry.references ?? []).filter(
-        (name) => !bodies.some((body) => body.includes(name)),
-      );
+      const idle = (entry.references ?? [])
+        .filter((name) => !bodies.some((body) => body.includes(name)))
+        .concat(
+          (entry.exports ?? []).filter(
+            (name) => !bodies.some((body) => usesIdentifier(body, name)),
+          ),
+        );
       for (const name of idle)
         problems.push(`matcher ${name} for pending ${entry.path ?? entry.symbol} matches nothing`);
       continue;
@@ -179,6 +219,13 @@ export function audit(
           .filter(([, body]) => body.includes(name))
           .map(([file]) => `${file} references retired ${name}`),
       );
+    for (const name of entry.exports ?? [])
+      problems.push(
+        ...live
+          .filter(([, body]) => usesIdentifier(body, name))
+          .map(([file]) => `${file} uses retired export ${name}`),
+      );
+    if (entry.path) problems.push(...importsOf(entry.path, live));
   }
   return problems;
 }
@@ -211,4 +258,40 @@ test("matchers are exact, lockfiles are scanned, and the check never scans itsel
   const live = liveFiles();
   expect(live).toContain("bun.lock");
   expect(live).not.toContain(selfPath);
+});
+
+test("retired exports and relative imports of a retired file are references", () => {
+  // Synthetic files: a stale same-package re-export, a test reaching up a directory, an import of
+  // the retired export from the package root, and near misses that must not match.
+  const gone = {
+    path: "packages/example/src/gone.ts",
+    slice: ledger.slices[0]!,
+    reason: "synthetic",
+    exports: ["createGone"],
+  };
+  const files = new Map([
+    ["packages/example/src/index.ts", 'export { createGone } from "./gone.js";\n'],
+    ["packages/example/tests/gone.test.ts", 'import "../src/gone.ts";\n'],
+    ["packages/app/main.ts", 'import { createGone } from "@example/pkg";\n'],
+    [
+      "packages/example/src/kept.ts",
+      'import { x } from "./gone-not.ts";\nconst createGoneLater = x;\nexport { x as y } from "../src/kept-gone.js";\n',
+    ],
+  ]);
+  const found = audit([gone], order(gone.slice), files, () => false);
+  expect(found.toSorted()).toEqual(
+    [
+      "packages/app/main.ts uses retired export createGone",
+      "packages/example/src/index.ts imports retired packages/example/src/gone.ts as ./gone.js",
+      "packages/example/src/index.ts uses retired export createGone",
+      "packages/example/tests/gone.test.ts imports retired packages/example/src/gone.ts as ../src/gone.ts",
+      // The package-relative literal matcher also sees this one.
+      "packages/example/tests/gone.test.ts references retired src/gone.ts",
+    ].toSorted(),
+  );
+  // A pending entry's export must be in use today, or its matcher proves nothing.
+  const pending = { ...gone, slice: ledger.slices.at(-1)! };
+  expect(audit([pending], order(ledger.slices[0]!), new Map(), () => true)).toEqual([
+    "matcher createGone for pending packages/example/src/gone.ts matches nothing",
+  ]);
 });

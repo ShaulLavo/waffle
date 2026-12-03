@@ -1,9 +1,9 @@
 import { expect, test } from "bun:test";
 import { Reporter } from "../../testing/page-runner/reporter.js";
-import { record } from "../../testing/page-runner/protocol.js";
-async function withWindow(run: () => Promise<void>): Promise<void> {
+import { heartbeatBudgetMs, record } from "../../testing/page-runner/protocol.js";
+async function withWindow(run: () => Promise<void>, page: object = {}): Promise<void> {
   const previous = Object.getOwnPropertyDescriptor(globalThis, "window");
-  Object.defineProperty(globalThis, "window", { configurable: true, value: {} });
+  Object.defineProperty(globalThis, "window", { configurable: true, value: page });
   try {
     await run();
   } finally {
@@ -16,6 +16,17 @@ function acknowledge(init: RequestInit): Response {
   if (!record(body)) throw new Error("Missing report");
   return Response.json({ ackedThrough: body.seq });
 }
+test("suite page reporter waits for control replies as long as the host heartbeat budget", async () => {
+  await withWindow(async () => {
+    expect(new Reporter("r").heartbeatMs).toBe(heartbeatBudgetMs);
+  });
+  await withWindow(
+    async () => {
+      expect(new Reporter("r").heartbeatMs).toBe(1800);
+    },
+    { __suiteConfiguration: { run: "r", heartbeatMs: 1800 } },
+  );
+});
 test("reporter outbox has a fixed bound and overflow remains sticky after draining", () =>
   withWindow(async () => {
     let release!: () => void;

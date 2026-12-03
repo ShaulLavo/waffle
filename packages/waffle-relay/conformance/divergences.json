@@ -5,7 +5,7 @@
       "row": "g1.ws.drain-expiry",
       "server": "typescript",
       "summary": "S1: drain expiry closes as a target reset, and can leak the admission",
-      "typescript": "WebSocket close 4001, log reason carrier-loss. Intermittently the admission is never released: TcpServerConnection.cleanup awaits the reset with the drain budget already spent, the deadline throws, and release() is skipped",
+      "typescript": "WebSocket close 4001, log reason carrier-loss. Intermittently the admission is never released: TcpServerConnection.cleanup awaits the reset with the drain budget already spent, the deadline throws, and release() is skipped. When it leaks, the graceful SIGTERM stop exits 1 because relay.close() reports the unsettled cleanup",
       "native": "WebSocket close 4003 (WebTransport code 3), log reason drain-expired, admission released (A3)",
       "enforcedFrom": "S3"
     },
@@ -23,6 +23,38 @@
       "summary": "S2: a refused dial is logged as a close event",
       "typescript": "one close event with resetCode 1",
       "native": "one denied event naming the reason, no close event",
+      "enforcedFrom": "S3"
+    },
+    {
+      "row": "g3.a7-default-concurrent",
+      "server": "typescript",
+      "summary": "S2: a limit denial is logged as a close event",
+      "typescript": "one close event with reason carrier-loss and resetCode 1",
+      "native": "one denied event with reason limit, no close event",
+      "enforcedFrom": "S3"
+    },
+    {
+      "row": "g3.a7-default-rate",
+      "server": "typescript",
+      "summary": "S2: a limit denial is logged as a close event",
+      "typescript": "one close event with reason carrier-loss and resetCode 1",
+      "native": "one denied event with reason limit, no close event",
+      "enforcedFrom": "S3"
+    },
+    {
+      "row": "g3.a7-checkpoint-concurrent",
+      "server": "typescript",
+      "summary": "S2: a limit denial is logged as a close event",
+      "typescript": "one close event with reason carrier-loss and resetCode 1",
+      "native": "one denied event with reason limit, no close event",
+      "enforcedFrom": "S3"
+    },
+    {
+      "row": "g3.a7-checkpoint-rate",
+      "server": "typescript",
+      "summary": "S2: a limit denial is logged as a close event",
+      "typescript": "one close event with reason carrier-loss and resetCode 1",
+      "native": "one denied event with reason limit, no close event",
       "enforcedFrom": "S3"
     },
     {
@@ -53,7 +85,7 @@
       "row": "g5.wt.negative-origin",
       "server": "typescript",
       "summary": "A refused WebTransport origin gets no answer to its CONNECT",
-      "typescript": "the server never answers the CONNECT: Chromium's net log shows no frame on the request stream and the session stays CONNECTING, so session.ready is still pending when the page gives up at 10 s; an allowed origin on the same server reaches CONNECTED; no stream and no target connection",
+      "typescript": "the server never answers the CONNECT: Chromium's net log shows no frame on the request stream and the session stays CONNECTING, so session.ready is still pending when the page gives up at 10 s; an allowed origin on the same server reaches CONNECTED; no stream and no target connection. With that CONNECT outstanding, SIGTERM does not stop the server cleanly: its main thread blocks in the QUIC library's stopServer for 17-45 s or more and the process then dies by SIGSEGV (every other row's TypeScript server stops cleanly within 5 ms). The row therefore stops this server with SIGKILL and records stopMs; the native server gets the launcher's SIGTERM stop, where a crash fails the row. The SIGKILL goes away when the TypeScript server is deleted at cutover",
       "native": "the server answers the CONNECT with a refusal: the net log shows a response on the request stream and the session goes to FAILED, session.ready rejects within 10 s; no stream and no target connection",
       "enforcedFrom": "S4"
     },

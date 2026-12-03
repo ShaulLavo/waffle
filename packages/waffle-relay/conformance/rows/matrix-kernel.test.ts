@@ -7,7 +7,7 @@ import { networkPeer } from "../../../waffle/tests/network-worker-peer.js";
 import { createRelayConnect } from "../../src/tcp-client.ts";
 import { createNodeWebSocket } from "../../src/node-websocket.ts";
 import { launch, type RunningServer } from "../launcher.ts";
-import { expectClean, row } from "../support/rows.ts";
+import { TRIALS, expectClean, row } from "../support/rows.ts";
 import { newSeed, payload, payloadDigest, PayloadCheck } from "../support/payload.ts";
 import {
   digestAfterFin,
@@ -27,7 +27,6 @@ import { mint } from "../support/token.ts";
 
 const HOST = "relay.conformance.test";
 const AGAIN = -2;
-const TRIALS = Number(process.env.CONFORMANCE_TRIALS ?? 10);
 const many = { maxConnections: 256, maxConnectionsPerSubject: 128, attemptsPerMinute: 100_000 };
 type Peer = ReturnType<typeof networkPeer>;
 
@@ -192,6 +191,7 @@ row(
     await server.stop();
   },
   60_000,
+  { qualification: true },
 );
 
 row(
@@ -266,6 +266,7 @@ row(
     await server.stop();
   },
   90_000,
+  { qualification: true },
 );
 
 /** One guest echo trial: writes `size` seeded bytes and checks every byte that comes back. */

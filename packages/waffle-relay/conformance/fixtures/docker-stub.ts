@@ -1,11 +1,14 @@
 #!/usr/bin/env bun
 // A docker stand-in for meta/lab.test.ts. It logs every call to $STUB_DIR/log and keeps its
-// resources in $STUB_DIR/state.json (kind, name, ID, label), so inspect, create, list and rm agree.
+// resources in $STUB_DIR/state.json (kind, name, ID, labels), so inspect, create, list and rm agree.
 //   STUB_EXISTING  comma kind:name pairs that exist from the start, owned by another run
+//   STUB_OWNED     comma kind:name@owner entries that exist from the start with that owner label
+//   STUB_NETWORKS  comma name=subnet networks of another run that exist from the start; only these
+//                  appear in an unfiltered `network ls`, and `network inspect` prints their subnet
 //   STUB_RACE      comma kind:name pairs another run creates just before this run's create of the
 //                  same name, which then fails with a name conflict (a race after preflight)
-//   STUB_FAIL      `;`-separated `call=message` pairs ("run -d=stub: no run"): each call fails with
-//                  its message and creates nothing
+//   STUB_FAIL      `;`-separated `prefix::message` pairs ("run -d::stub: no run"): a call whose
+//                  arguments start with the prefix fails with its message and creates nothing
 //   STUB_HANG      a call that blocks until a signal
 import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -14,7 +17,8 @@ interface Resource {
   readonly kind: "container" | "network" | "image";
   readonly name: string;
   readonly id: string;
-  readonly label: string;
+  readonly labels: readonly string[];
+  readonly subnet?: string;
 }
 
 const dir = process.env.STUB_DIR!;
@@ -30,25 +34,48 @@ const foreign = (kind: Resource["kind"], name: string): Resource => ({
   kind,
   name,
   id: `foreign-${kind}-${name}`,
-  label: "relay-conformance.run=another",
+  labels: ["relay-conformance.run=another"],
 });
+const owned = (entry: string): Resource => {
+  const [pair, owner] = entry.split("@") as [string, string];
+  const [kind, name] = pair.split(/:(.*)/s) as [Resource["kind"], string];
+  return {
+    kind,
+    name,
+    id: `owned-${kind}-${name}`,
+    labels: [`relay-conformance.run=old`, `relay-conformance.owner=${owner}`],
+  };
+};
 const state: Resource[] = existsSync(file)
   ? JSON.parse(readFileSync(file, "utf8"))
-  : pairs(process.env.STUB_EXISTING).map(([kind, name]) => foreign(kind, name));
+  : pairs(process.env.STUB_EXISTING)
+      .map(([kind, name]) => foreign(kind, name))
+      .concat((process.env.STUB_OWNED ?? "").split(",").filter(Boolean).map(owned))
+      .concat(
+        (process.env.STUB_NETWORKS ?? "")
+          .split(",")
+          .filter(Boolean)
+          .map((entry) => {
+            const [name, subnet] = entry.split("=") as [string, string];
+            return { ...foreign("network", name), subnet };
+          }),
+      );
 const save = () => writeFileSync(file, JSON.stringify(state));
 save();
 
 const call = `${args[0]} ${args[1]}`;
+const line = args.join(" ");
 const failing = new Map(
   (process.env.STUB_FAIL ?? "")
     .split(";")
     .filter(Boolean)
-    .map((entry) => entry.split(/=(.*)/s) as [string, string]),
+    .map((entry) => entry.split(/::(.*)/s) as [string, string]),
 );
-if (failing.has(call)) {
-  process.stderr.write(`${failing.get(call)}\n`);
-  process.exit(1);
-}
+for (const [prefix, message] of failing)
+  if (line.startsWith(prefix)) {
+    process.stderr.write(`${message}\n`);
+    process.exit(1);
+  }
 if (process.env.STUB_HANG && call === process.env.STUB_HANG) {
   process.on("SIGINT", () => process.exit(130));
   process.on("SIGTERM", () => process.exit(143));
@@ -58,6 +85,10 @@ if (process.env.STUB_HANG && call === process.env.STUB_HANG) {
 function flag(name: string): string | undefined {
   const index = args.indexOf(name);
   return index < 0 ? undefined : args[index + 1];
+}
+
+function flags(name: string): string[] {
+  return args.flatMap((value, index) => (args[index - 1] === name ? [value] : []));
 }
 
 function find(ref: string): Resource | undefined {
@@ -75,7 +106,7 @@ function create(kind: Resource["kind"], name: string): void {
     process.exit(1);
   }
   const id = `id-${kind}-${name}`;
-  state.push({ kind, name, id, label: flag("--label") ?? "" });
+  state.push({ kind, name, id, labels: flags("--label") });
   save();
   process.stdout.write(id + "\n");
 }
@@ -86,19 +117,45 @@ function remove(ref: string): void {
   save();
 }
 
+/** `label=key` matches any value of that key; `label=key=value` matches exactly. */
+function matches(entry: Resource, filter: string): boolean {
+  const wanted = filter.replace(/^label=/, "");
+  if (wanted.includes("=")) return entry.labels.includes(wanted);
+  return entry.labels.some((label) => label.startsWith(`${wanted}=`));
+}
+
 function list(kind: Resource["kind"]): void {
   const filter = flag("--filter");
-  // Unfiltered `network ls` lists nothing, so the subnet check sees no networks.
-  if (!filter) return;
-  const label = filter.replace(/^label=/, "");
+  // Unfiltered, only networks with a subnet are listed: the subnet check reads those.
+  if (!filter) {
+    for (const entry of state)
+      if (entry.kind === kind && entry.subnet) process.stdout.write(entry.id + "\n");
+    return;
+  }
   for (const entry of state)
-    if (entry.kind === kind && entry.label === label) process.stdout.write(entry.id + "\n");
+    if (entry.kind === kind && matches(entry, filter)) process.stdout.write(entry.id + "\n");
+}
+
+/** `inspect`: exit 1 when missing; with --format, print the subnet or the owner label's value. */
+function inspect(kind: string): void {
+  // The reference is the one argument that is neither --format nor its value, in either order.
+  const rest = args.slice(2);
+  const at = rest.indexOf("--format");
+  const ref = rest.find((_, index) => at < 0 || (index !== at && index !== at + 1))!;
+  const found = find(ref);
+  if (found?.kind !== kind) process.exit(1);
+  if (!flag("--format")) process.exit(0);
+  if (flag("--format")!.includes(".IPAM"))
+    return void process.stdout.write(`${found.subnet ?? ""}\n`);
+  const owner = found.labels.find((label) => label.startsWith("relay-conformance.owner="));
+  process.stdout.write((owner?.slice("relay-conformance.owner=".length) ?? "") + "\n");
 }
 
 function run(): void {
   const [verb, sub] = args;
-  if (sub === "inspect") process.exit(find(args[2]!)?.kind === verb ? 0 : 1);
+  if (sub === "inspect") return inspect(verb === "container" ? "container" : verb!);
   if (verb === "network" && sub === "ls") return list("network");
+  if (verb === "image" && sub === "ls") return list("image");
   if (verb === "ps") return list("container");
   if (verb === "build") {
     readFileSync(0);

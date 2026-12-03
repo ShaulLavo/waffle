@@ -16,6 +16,7 @@ import {
   target,
 } from "../support/targets.ts";
 import { open, type WireStream } from "../support/websocket.ts";
+import { denialLogMismatch } from "../support/logs.ts";
 
 const HOST = "relay.conformance.test";
 
@@ -480,6 +481,7 @@ row(
     );
     expect((await stream.close()).code).toBe(1000);
     await expectClean(server, [destination]);
+    expect(destination.accepted[0]!.bytes).toBe(100);
     await server.stop();
   },
 );
@@ -576,8 +578,17 @@ row(
       // that is sometimes never released. Record which one this run saw.
       expect(observed).toEqual({ code: 4001, reason: "carrier-loss" });
       await Bun.sleep(500);
-      context.evidence("admissionLeaked", (await server.diagnostics()).activeStreams !== 0);
+      const leaked = (await server.diagnostics()).activeStreams !== 0;
+      context.evidence("admissionLeaked", leaked);
       await destination.settled(1);
+      // The leaked admission leaves relay.close() with unsettled cleanup, so the TypeScript
+      // server's graceful stop exits 1 exactly when it leaked.
+      if (leaked) {
+        await expect(server.stop()).rejects.toThrow(
+          "server stopped with SIGTERM ended with exit 1",
+        );
+        return;
+      }
     } else {
       expect(observed).toEqual({ code: 4003, reason: "drain-expired" });
       await expectClean(server, [destination]);
@@ -605,14 +616,8 @@ for (const [label, configure] of [
       await expectClean(server);
       await server.untilLog((logs) => logs.length > 0);
       await Bun.sleep(200);
-      const events = server.logs.map((entry) => entry.event);
-      if (context.divergence) {
-        // Recorded TypeScript result: the denial is logged as one close event.
-        expect(events).toEqual(["close"]);
-      } else {
-        expect(events).toEqual(["denied"]);
-        expect(server.logs[0]).toMatchObject({ event: "denied", reason: label });
-      }
+      // Recorded TypeScript result: the denial is logged as one close event with reset code 1.
+      expect(denialLogMismatch(server.logs, label, Boolean(context.divergence))).toBeUndefined();
       await server.stop();
     },
   );

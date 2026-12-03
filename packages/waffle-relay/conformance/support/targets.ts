@@ -234,15 +234,50 @@ export function paused(): Handler & { resume(): void } {
   return handler;
 }
 
-/** A port with nothing listening: connections are refused. */
+/**
+ * The two slow half-close orders, chosen by the request's first six bytes. `SLOWDO(WN)`: wait
+ * `delayMs` (the client has already sent FIN), then send `length` bytes of trial `seed` and end.
+ * `SLOWUP`: end at once with `target-fin` and keep reading; the upload arrives after the delay.
+ */
+export function slowHalfClose(delayMs: number, seed: number, length: number): Handler {
+  return ({ socket }) => {
+    let request = "";
+    const onData = (bytes: Buffer) => {
+      request += bytes.toString("latin1");
+      if (request.length < 6) return;
+      socket.off("data", onData);
+      if (request.startsWith("SLOWUP")) {
+        socket.end("target-fin");
+        return;
+      }
+      const timer = setTimeout(() => {
+        if (!socket.destroyed) socket.end(payloadBytes(seed, length));
+      }, delayMs);
+      socket.once("close", () => clearTimeout(timer));
+    };
+    socket.on("data", onData);
+    return "half-open";
+  };
+}
+
+const payloadBytes = (seed: number, length: number) => fillPayload(seed, 0, new Uint8Array(length));
+
+/**
+ * A loopback port that refuses connections: port 1, which nothing listens on and no unprivileged
+ * process can bind (ip_unprivileged_port_start is 1024 by default). A released ephemeral port would
+ * race: the next port-0 bind, even the relay's own listener, can be handed the same port. Checked
+ * before use, so a host that does listen there fails loudly instead of passing a dial.
+ */
 export async function refusedPort(): Promise<number> {
-  const server = createServer();
-  server.listen(0, "127.0.0.1");
-  await once(server, "listening");
-  const address = server.address();
-  if (!address || typeof address === "string") throw new Error("address missing");
-  await new Promise<void>((resolve) => server.close(() => resolve()));
-  return address.port;
+  const socket = connect({ host: "127.0.0.1", port: 1 });
+  const outcome = await new Promise<string>((resolve) => {
+    socket.once("connect", () => resolve("connected"));
+    socket.once("error", (error: NodeJS.ErrnoException) => resolve(error.code ?? error.message));
+  });
+  socket.destroy();
+  if (outcome !== "ECONNREFUSED")
+    throw new Error(`127.0.0.1:1 must refuse connections for refused-dial rows; got ${outcome}`);
+  return 1;
 }
 
 /**

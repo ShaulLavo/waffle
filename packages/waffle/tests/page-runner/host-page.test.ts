@@ -20,6 +20,7 @@ test("page diagnostics and disposal use the passed absolute bound, not a new hoo
         run: "run",
         token: "token",
         group: "case",
+        heartbeatMs: 10_000,
         ledger: [],
         role: "case",
         caseId: "case",

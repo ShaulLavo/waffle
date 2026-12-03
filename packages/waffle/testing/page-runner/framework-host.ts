@@ -12,7 +12,7 @@ import { FrameworkQueue } from "./framework-queue.js";
 import { FrameworkCollector } from "./framework-collector.js";
 import { frameworkMiddleware } from "./framework-middleware.js";
 import { validateFrameworkOptions, parseVitestEnd } from "./framework-validation.js";
-import { record } from "./protocol.js";
+import { heartbeatBudgetMs, record } from "./protocol.js";
 import type {
   AttachedConnection,
   FrameAdapter,
@@ -647,10 +647,10 @@ export class PageFrameworkHost implements FrameworkHost {
         (document) =>
           document.doc &&
           document.cutoff === null &&
-          performance.now() - document.heartbeatAt > 10000,
+          performance.now() - document.heartbeatAt > heartbeatBudgetMs,
       )
     )
-      this.fault("heartbeat", "Document heartbeat gap exceeded 10000 ms");
+      this.fault("heartbeat", `Document heartbeat gap exceeded ${heartbeatBudgetMs} ms`);
     if (this.monitorBusy || this.controller.signal.aborted) return;
     this.monitorBusy = true;
     void this.queue
