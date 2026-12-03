@@ -1072,6 +1072,10 @@ test("relay-server checks, builds the candidate image once and runs the rows on 
     "packages/waffle-relay/conformance/rows/wire-websocket.test.ts",
     "packages/waffle-relay/src/tcp-policy.ts",
     "packages/waffle/browser/net/host.ts",
+    "packages/waffle/network/src/lib.rs",
+    "packages/waffle/Cargo.lock",
+    "packages/waffle/tooling/build-network.ts",
+    "packages/waffle/tooling/network-translator/package.json",
   ])
     expect(matches(path), path).toBe(true);
   for (const path of ["packages/waffle-relay/src/index.ts", "packages/waffle/core/wasi.ts"])
@@ -1116,6 +1120,21 @@ test("relay-server checks, builds the candidate image once and runs the rows on 
   expect(String(builds[0]?.run)).toContain("docker buildx build --load --platform linux/amd64");
   const rows = serverSteps.find((step) => step.name === "Conformance rows on the candidate image");
   expect(rows?.if).toBe("steps.select.outputs.server == 'true'");
+  // The rows import the generated network module: the job restores the core job's exact-input
+  // artifact (or rebuilds it on a miss) and verifies it before the rows run.
+  const coreSteps = Array.isArray(core.steps) ? core.steps.map(record) : [];
+  const produced = coreSteps.find((step) => step.id === "network-artifact");
+  const restored = serverSteps.find((step) => step.id === "network-artifact");
+  expect(restored?.uses).toBe("actions/cache/restore@v4");
+  expect(record(restored?.with).key).toBe(record(produced?.with).key);
+  expect(record(restored?.with).path).toBe(record(produced?.with).path);
+  expect(String(record(restored?.with).path)).toContain("network.buffer.js");
+  const verify = serverSteps.findIndex((step) =>
+    String(step.run ?? "").includes("tooling/build-network.ts --verify"),
+  );
+  expect(verify).toBeGreaterThan(serverSteps.indexOf(restored!));
+  expect(verify).toBeLessThan(serverSteps.indexOf(rows!));
+  expect(serverSteps[verify]?.if).toBe("steps.select.outputs.server == 'true'");
   expect(record(rows?.env).WAFFLE_RELAY_SERVER_IMAGE).toBe("${{ steps.image.outputs.tag }}");
   expect(String(rows?.run)).toContain("conformance/rows");
   const upload = serverSteps.find((step) => step.uses === "actions/upload-artifact@v4");

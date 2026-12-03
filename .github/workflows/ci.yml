@@ -1741,6 +1741,15 @@ jobs:
               - "packages/waffle-relay/src/token.ts"
               - "packages/waffle/browser/net/**"
               - "packages/waffle/tests/network-worker-peer.ts"
+              - "packages/waffle/Cargo.toml"
+              - "packages/waffle/Cargo.lock"
+              - "packages/waffle/rust-toolchain.toml"
+              - "packages/waffle/network/Cargo.toml"
+              - "packages/waffle/network/src/**"
+              - "packages/waffle/tooling/build-network.ts"
+              - "packages/waffle/tooling/network-translator.ts"
+              - "packages/waffle/tooling/network-translator/**"
+              - "packages/waffle/tooling/network-growth.ts"
       - name: Select relay server checks
         id: select
         env:
@@ -1769,7 +1778,7 @@ jobs:
         if: steps.select.outputs.server == 'true'
         with:
           toolchain: 1.98.1
-          targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-musl
+          targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-musl,wasm32-unknown-unknown
           components: clippy,rustfmt
       - uses: ./.github/actions/release-downloads
         if: steps.select.outputs.server == 'true'
@@ -1807,6 +1816,47 @@ jobs:
           docker save "$tag" | gzip > "$out/waffle-relay-candidate.tar.gz"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "dir=$out" >> "$GITHUB_OUTPUT"
+      # The kernel rows import the network module. The core job produces it under this exact-input
+      # key; a miss rebuilds it here the same way, and either way it is verified before use.
+      - uses: actions/cache/restore@v4
+        id: network-artifact
+        if: steps.select.outputs.server == 'true'
+        with:
+          path: |
+            packages/waffle/browser/net/network.wasm
+            packages/waffle/browser/net/network.input-hash
+            packages/waffle/browser/net/network.sha256
+            packages/waffle/browser/net/network.buffer.js
+            packages/waffle/browser/net/network.buffer.sha256
+            packages/waffle/browser/net/network.growth.json
+          key: network-wasm-v2-${{ hashFiles('packages/waffle/Cargo.toml', 'packages/waffle/Cargo.lock', 'packages/waffle/rust-toolchain.toml', 'packages/waffle/network/Cargo.toml', 'packages/waffle/network/src/**', 'packages/waffle/tooling/build-network.ts', 'packages/waffle/tooling/network-translator.ts', 'packages/waffle/tooling/network-translator/**', 'packages/waffle/tooling/network-growth.ts') }}
+      - name: Restore pinned network translator
+        if: steps.select.outputs.server == 'true' && steps.network-artifact.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: .network-tools
+          key: network-translator-v1-${{ hashFiles('packages/waffle/tooling/network-translator.ts', 'packages/waffle/tooling/network-translator/**') }}
+      - name: Restore Rust build inputs for the network fallback build
+        if: steps.select.outputs.server == 'true' && steps.network-artifact.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            packages/waffle/target
+          key: ${{ runner.os }}-${{ runner.arch }}-network-rust-${{ hashFiles('packages/waffle/Cargo.lock', 'packages/waffle/rust-toolchain.toml') }}-${{ hashFiles('packages/waffle/network/**/*.rs') }}
+          restore-keys: ${{ runner.os }}-${{ runner.arch }}-network-rust-${{ hashFiles('packages/waffle/Cargo.lock', 'packages/waffle/rust-toolchain.toml') }}-
+      - name: Build network artifact on cache miss
+        if: steps.select.outputs.server == 'true' && steps.network-artifact.outputs.cache-hit != 'true'
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/packages/waffle/target
+          WAFFLE_TOOL_CACHE: ${{ github.workspace }}/.network-tools
+        run: bun run --cwd packages/waffle build:network
+      - name: Verify exact-input network artifact before installation
+        if: steps.select.outputs.server == 'true'
+        run: |
+          bun run --cwd packages/waffle tooling/build-network.ts --verify
+          echo 'WAFFLE_NETWORK_PREBUILT=1' >> "$GITHUB_ENV"
       - name: Install workspace dependencies
         if: steps.select.outputs.server == 'true'
         run: bun install --frozen-lockfile --ignore-scripts
