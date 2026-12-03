@@ -189,3 +189,146 @@ test("a negative or non-finite releaseTimeoutMs fails EINVAL", async () => {
   );
   expect(refused).toMatchObject({ errno: Errno.EINVAL });
 });
+
+/** Resolves once owners have acknowledged `count` distinct takeover requests. */
+function acknowledged(count: number): Promise<void> {
+  const watcher = new BroadcastChannel("waffle-workspaces-v1");
+  const seen = new Set<string>();
+  const done = Promise.withResolvers<void>();
+  watcher.addEventListener("message", (event: MessageEvent) => {
+    const message = event.data as { readonly kind?: string; readonly requestId?: string };
+    if (message.kind !== "takeover-ack" || !message.requestId) return;
+    seen.add(message.requestId);
+    if (seen.size >= count) done.resolve();
+  });
+  return done.promise.finally(() => watcher.close());
+}
+
+test("overlapping requests to a session join one consent round", async () => {
+  const api = createBrowserWorkspacesApi();
+  const { id } = await api.create({ name: "overlap" });
+  const answers: PromiseWithResolvers<"release" | "decline">[] = [];
+  const session = await api.open(id, {
+    releaseTimeoutMs: 5_000,
+    onReleaseRequest: () => {
+      const answer = Promise.withResolvers<"release" | "decline">();
+      answers.push(answer);
+      return answer.promise;
+    },
+  });
+  cleanup.push(() => session.close());
+  const bothJoined = acknowledged(2);
+  const first = createBrowserWorkspacesApi().requestTakeover(id, { timeoutMs: 10_000 });
+  const second = createBrowserWorkspacesApi().requestTakeover(id, { timeoutMs: 10_000 });
+  await bothJoined;
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  // A second round would let the later answer release what the first declined.
+  answers[0]?.resolve("decline");
+  answers[1]?.resolve("release");
+  expect(await first).toEqual({ status: "busy", reason: "declined" });
+  expect(await second).toEqual({ status: "busy", reason: "declined" });
+  expect(answers).toHaveLength(1);
+  expect(storage.locks.held(`waffle-diskfs-lock-${id}`)).toBe(true);
+  await session.filesystem.mkdir("still-open");
+});
+
+test("a release request the page receives after the kernel declined never runs the handler", async () => {
+  let calls = 0;
+  const owner = await owningRuntime(() => {
+    calls += 1;
+    return "release" as const;
+  }, 50);
+  const worker = owner.kernel as unknown as { onmessage: (event: MessageEvent) => void };
+  const deliver = worker.onmessage;
+  const held: MessageEvent[] = [];
+  worker.onmessage = (event) => {
+    const data = event.data as { readonly type?: string };
+    if (data.type === "release-request") held.push(event);
+    else deliver(event);
+  };
+  expect(await owner.api.requestTakeover(owner.id, { timeoutMs: 2_000 })).toEqual({
+    status: "busy",
+    reason: "declined",
+  });
+  expect(held).toHaveLength(1);
+  // The page wakes up only now, after the round ended.
+  deliver(held[0]!);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(calls).toBe(0);
+  await expectStillOwned(owner);
+});
+
+interface TwoMounts {
+  readonly api: WorkspacesApi;
+  readonly first: string;
+  readonly second: string;
+  readonly runtime: Runtime;
+}
+
+/** A runtime mounting two catalog workspaces, at `/` and `/second`. */
+async function twoMountRuntime(
+  handler: (workspaces: TwoMounts, workspace: string) => Promise<"release" | "decline">,
+): Promise<TwoMounts> {
+  const api = createBrowserWorkspacesApi();
+  const first = (await api.create({ name: "first" })).id;
+  const second = (await api.create({ name: "second" })).id;
+  const Kernel = kernelWorkerClass();
+  const kernel = new Kernel();
+  const mounts: TwoMounts = {
+    api,
+    first,
+    second,
+    runtime: createRuntime({
+      mounts: [
+        { at: "/", type: "diskfs", workspace: first },
+        { at: "/second", type: "diskfs", workspace: second, createMountPoint: true },
+      ],
+      workspaceOwnership: {
+        releaseTimeoutMs: 5_000,
+        onReleaseRequest: ({ workspace }) => handler(mounts, workspace),
+      },
+      workers: { fs: () => kernel as unknown as Worker },
+    }),
+  };
+  cleanup.push(() => mounts.runtime.dispose());
+  await mounts.runtime.filesystem.ready();
+  return mounts;
+}
+
+test("a decline for the second mounted workspace keeps both", async () => {
+  const asked: string[] = [];
+  const owner = await twoMountRuntime(async ({ second }, workspace) => {
+    asked.push(workspace);
+    return workspace === second ? "decline" : "release";
+  });
+  expect(await owner.api.requestTakeover(owner.first, { timeoutMs: 10_000 })).toEqual({
+    status: "busy",
+    reason: "declined",
+  });
+  expect(asked).toEqual([owner.first, owner.second]);
+  expect(owner.runtime.filesystem.ownershipLost).toBe(false);
+  expect(storage.locks.held(`waffle-diskfs-lock-${owner.first}`)).toBe(true);
+  expect(storage.locks.held(`waffle-diskfs-lock-${owner.second}`)).toBe(true);
+  await owner.runtime.filesystem.writeFile("/second/kept.txt", "kept");
+  expect(await owner.runtime.filesystem.readText("/second/kept.txt")).toBe("kept");
+});
+
+test("the second mounted workspace checkpoints before either disk closes", async () => {
+  const asked: string[] = [];
+  const owner = await twoMountRuntime(async ({ runtime, second }, workspace) => {
+    asked.push(workspace);
+    if (workspace === second) {
+      await runtime.filesystem.writeFileDurable(
+        "/second/recovery.json",
+        new TextEncoder().encode('{"draft":"second"}'),
+      );
+    }
+    return "release";
+  });
+  expect(await owner.api.requestTakeover(owner.first, { timeoutMs: 10_000 })).toMatchObject({
+    status: "released",
+  });
+  expect(asked).toEqual([owner.first, owner.second]);
+  expect(owner.runtime.filesystem.ownershipLost).toBe(true);
+  expect(await readFrom(owner.api, owner.second, "recovery.json")).toBe('{"draft":"second"}');
+});

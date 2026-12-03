@@ -24,7 +24,7 @@ import type {
   WorkspaceId,
   WorkspaceInfo,
   WorkspaceMetadata,
-  WorkspaceReleaseOptions,
+  WorkspaceReleaseHandler,
   WorkspaceSession,
   WorkspacesApi,
 } from "./types.js";
@@ -286,8 +286,14 @@ function createCatalog(deleteTimeoutMs: number): WorkspaceCatalogStore & {
   };
 }
 
+/** The session's release handler and its checked timeout, resolved once when it opens. */
+interface SessionRelease {
+  readonly handler: WorkspaceReleaseHandler | undefined;
+  readonly timeoutMs: number;
+}
+
 /**
- * Answer takeover requests for an open session: ask its release handler first, while the session
+ * Answer takeover requests for an open session: ask its release handler first, one round at a time, while the session
  * is still open, then close it and report the commit its release left durable. A declined
  * request keeps the session open; it and a release that left no commit reply busy. The channel
  * stays open until every joined request's reply is posted on it.
@@ -296,14 +302,26 @@ function serveTakeover(
   name: string,
   session: WorkspaceSession,
   driver: DiskfsDriver,
-  release: WorkspaceReleaseOptions,
+  release: SessionRelease,
 ): WorkspaceSession {
   const channel = broadcastCoordination(name);
   if (!channel) return session;
   const coordinator = new TakeoverCoordinator(channel);
+  const { handler, timeoutMs } = release;
   let closing: Promise<void> | undefined;
   let closed = false;
   let retiring: Promise<void> | undefined;
+  let consenting: Promise<void> | undefined;
+  // Concurrent requests join the round in flight. A declined round is forgotten so a later
+  // request asks again; a released one stays settled while the session closes.
+  const consent = (): Promise<void> => {
+    if (!handler || closing) return Promise.resolve();
+    consenting ??= consentToRelease(handler, session.volume, timeoutMs).catch((error: unknown) => {
+      consenting = undefined;
+      throw error;
+    });
+    return consenting;
+  };
   const closeSession = (): Promise<void> =>
     (closing ??= session.close().finally(() => {
       closed = true;
@@ -320,9 +338,7 @@ function serveTakeover(
     ownerId: crypto.randomUUID(),
     ownsVolume: (volume) => volume === session.volume && !closed,
     drainAndRelease: async () => {
-      if (release.onReleaseRequest && !closing) {
-        await consentToRelease(release.onReleaseRequest, session.volume, releaseTimeout(release));
-      }
+      await consent();
       void retireChannel();
       await closeSession();
       const receipt = driver.releaseReceipt;
@@ -419,16 +435,12 @@ export function createBrowserWorkspacesApi(options: BrowserWorkspacesOptions = {
   return {
     ...api,
     open: async (id, openOptions) => {
-      releaseTimeout(openOptions);
+      const timeoutMs = releaseTimeout(openOptions);
       const session = await api.open(id, openOptions);
       // The session holds the workspace's exclusive lease, so the leased driver is its own.
       return serveTakeover(channelName, session, leased.get(id)!, {
-        ...(openOptions?.onReleaseRequest
-          ? { onReleaseRequest: openOptions.onReleaseRequest }
-          : {}),
-        ...(openOptions?.releaseTimeoutMs !== undefined
-          ? { releaseTimeoutMs: openOptions.releaseTimeoutMs }
-          : {}),
+        handler: openOptions?.onReleaseRequest,
+        timeoutMs,
       });
     },
   };

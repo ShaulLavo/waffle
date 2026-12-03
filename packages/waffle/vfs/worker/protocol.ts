@@ -277,11 +277,15 @@ interface HostOwnerLostNotification {
 
 /**
  * Another owner asked to take `workspace` over. The page answers `"release"` or `"decline"` on
- * `reply` once its release handler settles; the kernel closes no disk before then.
+ * `reply` once its release handler settles; the kernel closes no disk before then. `reply` is
+ * this attempt's own port, closed once the kernel decides, so a late answer reaches nobody. The
+ * kernel declines at `expiresAt` (epoch ms): the page skips a request it receives later and gives
+ * its handler only the time left.
  */
 interface HostReleaseRequestNotification {
   readonly type: "release-request";
   readonly workspace: string;
+  readonly expiresAt: number;
   readonly reply: MessagePort;
 }
 

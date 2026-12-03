@@ -54,7 +54,9 @@ export class VfsWorkerHostClient {
   /** Called once when the kernel Worker is lost; the client is already fenced by then. */
   onFatal: ((error: Error) => void) | undefined;
   /** Answers the kernel's release requests: `"release"` or `"decline"` for `workspace`. */
-  onReleaseRequest: ((workspace: string) => Promise<"release" | "decline">) | undefined;
+  onReleaseRequest:
+    | ((workspace: string, expiresAt: number) => Promise<"release" | "decline">)
+    | undefined;
 
   private constructor(worker: Worker, ownsWorker: boolean) {
     this.worker = worker;
@@ -112,7 +114,7 @@ export class VfsWorkerHostClient {
       return;
     }
     if (data.type === "release-request") {
-      this.answerRelease(data.workspace, data.reply);
+      this.answerRelease(data.workspace, data.expiresAt, data.reply);
       return;
     }
     const listener = this.watchListeners.get(data.watchId);
@@ -120,8 +122,9 @@ export class VfsWorkerHostClient {
     if (listener) isolate(() => listener(data));
   }
 
-  private answerRelease(workspace: string, reply: MessagePort): void {
-    const answer = this.onReleaseRequest?.(workspace) ?? Promise.resolve("decline" as const);
+  private answerRelease(workspace: string, expiresAt: number, reply: MessagePort): void {
+    const answer =
+      this.onReleaseRequest?.(workspace, expiresAt) ?? Promise.resolve("decline" as const);
     void answer.then((value) => {
       reply.postMessage(value);
       reply.close();

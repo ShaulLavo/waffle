@@ -1007,7 +1007,7 @@ export class VfsKernelWorkerHost {
     if (this.disposed) return;
     this.takeover ??= WorkspaceTakeover.serve({
       ownedDisks: () => this.mountedDisks.concat(Array.from(this.retiringDisks.keys())),
-      askRelease: (workspace) => this.askRelease(workspace),
+      askRelease: (workspaces) => this.askRelease(workspaces),
       quiesce: () => this.quiesceForTakeover(),
       resume: () => {
         this.takeoverLockWaits = new AbortController();
@@ -1019,18 +1019,30 @@ export class VfsKernelWorkerHost {
   }
 
   /**
-   * Ask the page whether `workspace` may go, while every disk stays open for its checkpoint. A
-   * page without a release handler is not asked. An answer other than `"release"`, or none
-   * within `releaseTimeoutMs`, declines.
+   * Ask the page, one workspace at a time, whether each of `workspaces` may go, while every disk
+   * stays open for its checkpoint. One deadline, `releaseTimeoutMs` from now, covers the whole
+   * round. A page without a release handler is not asked, and the result is false. The first
+   * answer other than `"release"`, or none by the deadline, declines the round and asks no further
+   * workspace.
    */
-  private askRelease(workspace: string): Promise<void> {
+  private async askRelease(workspaces: readonly string[]): Promise<boolean> {
     const timeoutMs = this.config?.releaseTimeoutMs;
-    if (timeoutMs === undefined) return Promise.resolve();
+    if (timeoutMs === undefined) return false;
+    const expiresAt = Date.now() + timeoutMs;
+    for (const workspace of workspaces) await this.askReleaseOf(workspace, expiresAt);
+    return true;
+  }
+
+  /** One release request on its own reply port, closed once decided so a late answer is dropped. */
+  private askReleaseOf(workspace: string, expiresAt: number): Promise<void> {
     const { port1: answers, port2: reply } = new MessageChannel();
     const answered = Promise.withResolvers<unknown>();
     answers.onmessage = (event: MessageEvent) => answered.resolve(event.data);
-    const timer = setTimeout(() => answered.resolve("decline"), timeoutMs);
-    this.emitEvent?.({ type: "release-request", workspace, reply }, [reply]);
+    const timer = setTimeout(
+      () => answered.resolve("decline"),
+      Math.max(0, expiresAt - Date.now()),
+    );
+    this.emitEvent?.({ type: "release-request", workspace, expiresAt, reply }, [reply]);
     return answered.promise.then((answer) => {
       clearTimeout(timer);
       answers.close();

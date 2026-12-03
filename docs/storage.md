@@ -56,6 +56,12 @@ takeover leaves the owner running and returns `{ status: "busy", reason: "declin
 request asks again. Without a handler, a takeover releases at once. Give `requestTakeover` a
 `timeoutMs` longer than the owner's `releaseTimeoutMs` plus its final flush.
 
+Requests that arrive while the owner is deciding join that decision, so the handler runs once per
+round. A runtime gives up all its workspaces together, so its handler is called once for each
+mounted workspace, in mount order, and one decline keeps them all. `releaseTimeoutMs` covers the
+whole round. A page that only gets the request after that deadline, for example a background tab
+waking up, declines without calling the handler.
+
 ```ts
 const runtime = createRuntime({
   mounts: [{ at: "/", type: "diskfs", workspace: id }],
