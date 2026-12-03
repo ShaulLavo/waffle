@@ -52,6 +52,7 @@ import {
   type GcMetrics,
   type GcOptions,
 } from "./gc.js";
+import { GcPacer, type GcPacerOptions } from "./gc-pacer.js";
 import { KeyTag, encodeDirEntryKey, encodeFileBlockPrefix, encodeU64Key } from "./keys.js";
 import { DiskInodeCache } from "./inode-cache.js";
 import { applyDiskfsMutation, type DiskfsMutationHost } from "./mutations.js";
@@ -130,6 +131,8 @@ export interface DiskfsOpenOptions {
   readonly rootMode?: number;
   readonly uid?: number;
   readonly gid?: number;
+  /** Automatic GC pacing (`gc-pacer.ts`); `false` leaves collection to explicit `collectGarbage()`. */
+  readonly autoGc?: false | GcPacerOptions;
 }
 
 interface CommittedSnapshot {
@@ -180,6 +183,9 @@ export class DiskfsDriver implements FilesystemDriver {
   private opUndoPrevBlocks: Map<bigint, Uint8Array> | undefined;
   private excludedAllocationExtents: ReadonlySet<number> | undefined;
   private reclamationDisabledLatched = false;
+  private readonly gcPacer: GcPacer | undefined;
+  /** Data blocks deletes and truncations dropped from cached inodes: a GC pacing hint only. */
+  private droppedBlocksTotal = 0n;
 
   private activeSlot: 0 | 1;
   private commitSequence: bigint;
@@ -242,6 +248,18 @@ export class DiskfsDriver implements FilesystemDriver {
       maxCachedPages: options.nodeCacheLimit ?? DEFAULT_NODE_CACHE_LIMIT,
     });
     this.committed = this.captureSnapshot();
+    this.gcPacer =
+      readOnly || options.autoGc === false
+        ? undefined
+        : new GcPacer(
+            {
+              usedBlocks: () => this.allocator.liveAllocatedBlocks,
+              liveBlocksAtLastGc: () => this.liveBlocksAtLastGc(),
+              droppedBlocks: () => this.droppedBlocksTotal,
+              collect: (mode) => this.collectGarbage({ reclaimEmptyExtents: mode === "quiet" }),
+            },
+            options.autoGc,
+          );
   }
 
   /** Open an existing diskfs volume or format a fresh one when `formatIfEmpty: true`. */
@@ -256,6 +274,7 @@ export class DiskfsDriver implements FilesystemDriver {
       );
       driver.dirty = true;
       await driver.commitInternal();
+      driver.gcPacer?.start();
       return driver;
     }
     const driver = new DiskfsDriver(
@@ -272,6 +291,7 @@ export class DiskfsDriver implements FilesystemDriver {
       await driver.runCrashRecovery();
     }
     await driver.warmMetadataTrees();
+    driver.gcPacer?.start();
     return driver;
   }
 
@@ -297,6 +317,13 @@ export class DiskfsDriver implements FilesystemDriver {
 
   listExtentStates(): readonly ExtentStateRecord[] {
     return this.allocator.listExtents();
+  }
+
+  /** Live blocks the last collection found, as persisted per extent. */
+  private liveBlocksAtLastGc(): bigint {
+    let live = 0n;
+    for (const ext of this.allocator.listExtents()) live += BigInt(ext.liveBlocks);
+    return live;
   }
 
   /** Run one bounded tracing GC cycle (§7.4), reclaiming unreachable blocks, tails, and empty extents. */
@@ -861,6 +888,7 @@ export class DiskfsDriver implements FilesystemDriver {
   }
 
   private async retire(): Promise<void> {
+    this.gcPacer?.stop();
     const flushed = await this.flushBeforeRelease().then(
       () => {
         if (this.publicationFaulted) return;
@@ -1281,6 +1309,7 @@ export class DiskfsDriver implements FilesystemDriver {
     } finally {
       this.inCommit = false;
     }
+    this.gcPacer?.noteCommit();
   }
 
   private async readRawBlockDirectFromDisk(pbn: bigint): Promise<Uint8Array> {
@@ -1347,6 +1376,7 @@ export class DiskfsDriver implements FilesystemDriver {
   }
 
   private async putInode(node: DiskInode): Promise<void> {
+    this.noteDroppedBlocks(this.inodeCache.peek(node.ino), node.blocks);
     this.roots.inodes = await this.btree.put(
       this.roots.inodes,
       encodeU64Key(KeyTag.INODE, node.ino),
@@ -1447,7 +1477,14 @@ export class DiskfsDriver implements FilesystemDriver {
     this.dirty = true;
   }
 
+  /** Count blocks a file lost (`blocks` is in 512-byte units). Uncached inodes go uncounted. */
+  private noteDroppedBlocks(previous: DiskInode | undefined, nextBlocks: bigint): void {
+    if (!previous || previous.blocks <= nextBlocks) return;
+    this.droppedBlocksTotal += (previous.blocks - nextBlocks) / BigInt(BLOCK_SIZE / 512);
+  }
+
   private async deleteInodeAndBlocks(ino: InodeId): Promise<void> {
+    this.noteDroppedBlocks(this.inodeCache.peek(ino), 0n);
     this.roots.fileBlocks = await this.btree.deletePrefix(
       this.roots.fileBlocks,
       encodeFileBlockPrefix(ino),

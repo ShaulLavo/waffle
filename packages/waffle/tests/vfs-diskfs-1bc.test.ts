@@ -40,7 +40,7 @@ describe("Diskfs Storage 1B & 1C: allocator reserve, bounded tracing GC, extent 
     // Cap volume to 400 blocks (1.6 MiB) and write 6 x 512 KiB (3 MiB total) via GC reuse!
     const disk = new FaultingMemoryDisk();
     const maxBlocks = 400n;
-    const drv = await DiskfsDriver.open(disk, { formatIfEmpty: true, maxBlocks });
+    const drv = await DiskfsDriver.open(disk, { autoGc: false, formatIfEmpty: true, maxBlocks });
     const eng = new VfsEngine();
     await eng.mount({ at: "/", driver: drv });
     const root = await eng.openRoot("/");
@@ -83,7 +83,7 @@ describe("Diskfs Storage 1B & 1C: allocator reserve, bounded tracing GC, extent 
     const reopenedDisk = disk.cloneAfterCrash();
     await drv.release();
 
-    const reopened = await DiskfsDriver.open(reopenedDisk, { maxBlocks });
+    const reopened = await DiskfsDriver.open(reopenedDisk, { autoGc: false, maxBlocks });
     const scrub = await reopened.collectGarbage({ verifyDataCrc: true });
     expect(scrub.reclamationDisabled).toBe(false);
     expect(scrub.dataBlocksVerified).toBe(128);
@@ -99,7 +99,11 @@ describe("Diskfs Storage 1B & 1C: allocator reserve, bounded tracing GC, extent 
 
   test("both-slot & runtime RevisionReader pin reachability + damaged fallback disables reclamation until safe rotation", async () => {
     const disk = new FaultingMemoryDisk();
-    const drv = await DiskfsDriver.open(disk, { formatIfEmpty: true, maxBlocks: 800n });
+    const drv = await DiskfsDriver.open(disk, {
+      autoGc: false,
+      formatIfEmpty: true,
+      maxBlocks: 800n,
+    });
     const eng = new VfsEngine();
     await eng.mount({ at: "/", driver: drv });
     const root = await eng.openRoot("/");
@@ -164,6 +168,7 @@ describe("Diskfs Storage 1B & 1C: allocator reserve, bounded tracing GC, extent 
   test("locality groups separate metadata vs data extents, tail truncation shrinks extents, and crash recovery resumes RECLAIMING", async () => {
     const disk = new FaultingMemoryDisk();
     const drv = await DiskfsDriver.open(disk, {
+      autoGc: false,
       formatIfEmpty: true,
       maxBlocks: BigInt(BLOCKS_PER_EXTENT * 4),
     });
@@ -214,6 +219,7 @@ describe("Diskfs Storage 1B & 1C: allocator reserve, bounded tracing GC, extent 
     await drv.release();
 
     const recovered = await DiskfsDriver.open(crashed, {
+      autoGc: false,
       maxBlocks: BigInt(BLOCKS_PER_EXTENT * 4),
     });
     expect(crashed.listDurableExtentIds()).not.toContain(1);
@@ -224,6 +230,7 @@ describe("Diskfs Storage 1B & 1C: allocator reserve, bounded tracing GC, extent 
   test("sparse-extent compaction relocates live files preserving identities/versions/seals and handles ENOSPC pressure safely", async () => {
     const disk = new FaultingMemoryDisk();
     const drv = await DiskfsDriver.open(disk, {
+      autoGc: false,
       formatIfEmpty: true,
       maxBlocks: BigInt(BLOCKS_PER_EXTENT * 4),
     });
@@ -271,6 +278,7 @@ describe("Diskfs Storage 1B & 1C: allocator reserve, bounded tracing GC, extent 
     const reopenedDisk = disk.cloneAfterCrash();
     await drv.release();
     const reopened = await DiskfsDriver.open(reopenedDisk, {
+      autoGc: false,
       maxBlocks: BigInt(BLOCKS_PER_EXTENT * 4),
     });
     const eng2 = new VfsEngine();
@@ -283,6 +291,7 @@ describe("Diskfs Storage 1B & 1C: allocator reserve, bounded tracing GC, extent 
     // Relocation ENOSPC pressure (§7.4): reports status "pressure" without corrupting or losing live data!
     const pDisk = new FaultingMemoryDisk();
     const pDrv = await DiskfsDriver.open(pDisk, {
+      autoGc: false,
       formatIfEmpty: true,
       maxBlocks: BigInt(BLOCKS_PER_EXTENT * 2 + 120),
     });
@@ -300,7 +309,7 @@ describe("Diskfs Storage 1B & 1C: allocator reserve, bounded tracing GC, extent 
     await pDrv.release();
 
     // Reopen with tight maxBlocks leaving room for recovery reserve but NOT enough to copy 64 blocks!
-    const tightDrv = await DiskfsDriver.open(tightDisk, { maxBlocks: 130n });
+    const tightDrv = await DiskfsDriver.open(tightDisk, { autoGc: false, maxBlocks: 130n });
     const pressure = await tightDrv.compact({ targetExtents: [1] });
     expect(pressure.status).toBe("pressure");
     const tEng = new VfsEngine();
@@ -322,7 +331,7 @@ describe("Diskfs Storage 1B & 1C: allocator reserve, bounded tracing GC, extent 
 
     // Cold-GC amplification run: populate 40 x 32 KiB files (1.25 MiB), delete 20, cold reopen, measure GC!
     const disk = new FaultingMemoryDisk();
-    const drv = await DiskfsDriver.open(disk, { formatIfEmpty: true });
+    const drv = await DiskfsDriver.open(disk, { autoGc: false, formatIfEmpty: true });
     const eng = new VfsEngine();
     await eng.mount({ at: "/", driver: drv });
     const root = await eng.openRoot("/");
@@ -346,7 +355,7 @@ describe("Diskfs Storage 1B & 1C: allocator reserve, bounded tracing GC, extent 
     const coldDisk = disk.cloneAfterCrash();
     await drv.release();
 
-    const coldDrv = await DiskfsDriver.open(coldDisk);
+    const coldDrv = await DiskfsDriver.open(coldDisk, { autoGc: false });
     coldDisk.readCount = 0;
     const gc = await coldDrv.collectGarbage({ verifyDataCrc: true, minTailTruncateBlocks: 10_000 });
     expect(gc.reclamationDisabled).toBe(false);
@@ -367,6 +376,7 @@ describe("Diskfs Storage 1B & 1C: allocator reserve, bounded tracing GC, extent 
     {
       const disk = new FaultingMemoryDisk();
       const drv = await DiskfsDriver.open(disk, {
+        autoGc: false,
         formatIfEmpty: true,
         maxBlocks: BigInt(BLOCKS_PER_EXTENT * 4),
       });
@@ -407,6 +417,7 @@ describe("Diskfs Storage 1B & 1C: allocator reserve, bounded tracing GC, extent 
     {
       const disk = new FaultingMemoryDisk();
       const drv = await DiskfsDriver.open(disk, {
+        autoGc: false,
         formatIfEmpty: true,
         maxBlocks: BigInt(BLOCKS_PER_EXTENT * 4),
       });
@@ -423,6 +434,7 @@ describe("Diskfs Storage 1B & 1C: allocator reserve, bounded tracing GC, extent 
       await drv.release();
 
       const re = await DiskfsDriver.open(reopenedDisk, {
+        autoGc: false,
         maxBlocks: BigInt(BLOCKS_PER_EXTENT * 4),
       });
       const afterExt0 = re.listExtentStates().find((e) => e.extentId === 0)!.allocatedBlocks;
@@ -442,6 +454,7 @@ describe("Diskfs Storage 1B & 1C: allocator reserve, bounded tracing GC, extent 
     {
       const disk = new FaultingMemoryDisk();
       const drv = await DiskfsDriver.open(disk, {
+        autoGc: false,
         formatIfEmpty: true,
         maxBlocks: BigInt(BLOCKS_PER_EXTENT * 4),
       });
@@ -462,6 +475,7 @@ describe("Diskfs Storage 1B & 1C: allocator reserve, bounded tracing GC, extent 
         // Verify exact disk-vs-memory reserve parity after EVERY single commit (zero scratch leak)!
         const probeDisk = disk.cloneAfterCrash();
         const probeDrv = await DiskfsDriver.open(probeDisk, {
+          autoGc: false,
           readOnly: true,
           maxBlocks: BigInt(BLOCKS_PER_EXTENT * 4),
         });
@@ -479,6 +493,7 @@ describe("Diskfs Storage 1B & 1C: allocator reserve, bounded tracing GC, extent 
       const reopenedDisk = disk.cloneAfterCrash();
       await drv.release();
       const re = await DiskfsDriver.open(reopenedDisk, {
+        autoGc: false,
         maxBlocks: BigInt(BLOCKS_PER_EXTENT * 4),
       });
       const statesAfter = re.listExtentStates();
@@ -492,7 +507,7 @@ describe("Diskfs Storage 1B & 1C: allocator reserve, bounded tracing GC, extent 
     {
       const maxBlocks = BigInt(BLOCKS_PER_EXTENT * 2 + 600);
       const disk = new FaultingMemoryDisk();
-      const drv = await DiskfsDriver.open(disk, { formatIfEmpty: true, maxBlocks });
+      const drv = await DiskfsDriver.open(disk, { autoGc: false, formatIfEmpty: true, maxBlocks });
       const eng = new VfsEngine();
       await eng.mount({ at: "/", driver: drv });
       const root = await eng.openRoot("/");
@@ -519,6 +534,7 @@ describe("Diskfs Storage 1B & 1C: allocator reserve, bounded tracing GC, extent 
     {
       const disk = new FaultingMemoryDisk();
       const drv = await DiskfsDriver.open(disk, {
+        autoGc: false,
         formatIfEmpty: true,
         maxBlocks: BigInt(BLOCKS_PER_EXTENT * 4),
       });
@@ -579,6 +595,7 @@ describe("Diskfs Storage 1B & 1C: allocator reserve, bounded tracing GC, extent 
     {
       const disk = new FaultingMemoryDisk();
       const drv = await DiskfsDriver.open(disk, {
+        autoGc: false,
         formatIfEmpty: true,
         maxBlocks: BigInt(BLOCKS_PER_EXTENT * 4),
       });
@@ -640,6 +657,7 @@ describe("Diskfs Storage 1B & 1C: allocator reserve, bounded tracing GC, extent 
         close: () => baseDisk.close(),
       };
       const drv = await DiskfsDriver.open(idbDisk, {
+        autoGc: false,
         formatIfEmpty: true,
         maxBlocks: BigInt(BLOCKS_PER_EXTENT * 2),
       });
