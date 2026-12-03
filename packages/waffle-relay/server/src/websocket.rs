@@ -24,7 +24,7 @@ use std::sync::atomic::Ordering;
 use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use futures_util::{FutureExt, Sink, SinkExt, Stream, StreamExt};
+use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use http_body_util::Full;
 use hyper::body::{Bytes, Incoming};
 use hyper::header::{self, HeaderMap, HeaderValue};
@@ -339,9 +339,15 @@ async fn stream(ws: &mut Ws, relay: &Relay, logger: &Logger, record: &mut Record
         return Outcome::Refused(TcpErrorCode::TargetTimeout);
     }
     let reply = protocol::open_reply(authorized.peer, relay.policy.limits.window_bytes);
-    let handed = within(|| authorized.remaining(), ws.send(Message::text(reply))).await;
-    if !matches!(handed, Some(Ok(()))) {
-        return Outcome::Ended(End::Lost);
+    match within(
+        || authorized.remaining(),
+        hand_reply(ws, Message::text(reply)),
+    )
+    .await
+    {
+        Some(Ok(())) => {}
+        Some(Err(end)) => return Outcome::Ended(end),
+        None => return Outcome::Ended(End::Lost),
     }
     let flow = relay.flows.register(record.id);
     logger.emit(Event::Open(record.event(None, None)));
@@ -385,15 +391,59 @@ async fn first_text(ws: &mut Ws) -> Result<String, End> {
 
 /// Reads whatever the carrier has ready without waiting. Before the success reply is handed over,
 /// only pings and pongs are allowed.
-fn no_opening_input(ws: &mut Ws) -> Result<(), End> {
-    while let Some(message) = ws.next().now_or_never() {
-        match message {
-            Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
-            Some(Ok(Message::Close(_))) => return Err(End::PeerClosed("carrier-loss")),
-            other => return Err(carrier_failure(other)),
+fn no_opening_input<C: Messages>(carrier: &mut C) -> Result<(), End> {
+    let mut cx = Context::from_waker(futures_util::task::noop_waker_ref());
+    match opening_input(carrier, &mut cx) {
+        Poll::Ready(end) => Err(end),
+        Poll::Pending => Ok(()),
+    }
+}
+
+/// The WebSocket carrier as the opening phase uses it: messages in, messages out.
+trait Messages:
+    Stream<Item = Result<Message, WsError>> + Sink<Message, Error = WsError> + Unpin
+{
+}
+
+impl<C> Messages for C where
+    C: Stream<Item = Result<Message, WsError>> + Sink<Message, Error = WsError> + Unpin
+{
+}
+
+/// Reads what the carrier has ready. Pings and pongs are allowed; anything else ends the open, and
+/// `Ready` says how.
+fn opening_input<C: Messages>(carrier: &mut C, cx: &mut Context<'_>) -> Poll<End> {
+    loop {
+        match carrier.poll_next_unpin(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Some(Ok(Message::Ping(_) | Message::Pong(_)))) => {}
+            Poll::Ready(Some(Ok(Message::Close(_)))) => {
+                return Poll::Ready(End::PeerClosed("carrier-loss"));
+            }
+            Poll::Ready(other) => return Poll::Ready(carrier_failure(other)),
         }
     }
-    Ok(())
+}
+
+/// Writes the success reply out. Until it is fully written the client cannot have read it, so
+/// carrier input is still opening-phase input, including while the write waits for the client to
+/// read: anything but a ping or pong ends the open. Input already readable when the write finishes
+/// was sent before the reply arrived, and ends it too.
+async fn hand_reply<C: Messages>(carrier: &mut C, reply: Message) -> Result<(), End> {
+    let mut reply = Some(reply);
+    poll_fn(|cx| {
+        if let Poll::Ready(end) = opening_input(carrier, cx) {
+            return Poll::Ready(Err(end));
+        }
+        if reply.is_some() {
+            ready!(carrier.poll_ready_unpin(cx)).map_err(|_| End::Lost)?;
+            let message = reply.take().expect("checked above");
+            carrier.start_send_unpin(message).map_err(|_| End::Lost)?;
+        }
+        ready!(carrier.poll_flush_unpin(cx)).map_err(|_| End::Lost)?;
+        Poll::Ready(no_opening_input(carrier))
+    })
+    .await
 }
 
 /// A message that is not allowed in its phase, or a failed read.
@@ -1015,5 +1065,102 @@ mod tests {
         assert_eq!(SHUTDOWN.reset_code(), Some(4));
         assert_eq!(PROTOCOL.reset_code(), None);
         assert_eq!(End::Lost.reason(), "carrier-loss");
+    }
+
+    /// A carrier whose reads come from `input` and whose writes stay unflushed until `writable`.
+    #[derive(Clone, Default)]
+    struct Stalled(Arc<std::sync::Mutex<StalledState>>);
+
+    #[derive(Default)]
+    struct StalledState {
+        input: std::collections::VecDeque<Message>,
+        writable: bool,
+        written: Vec<Message>,
+    }
+
+    impl Stream for Stalled {
+        type Item = Result<Message, WsError>;
+
+        fn poll_next(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            match self.0.lock().unwrap().input.pop_front() {
+                Some(message) => Poll::Ready(Some(Ok(message))),
+                None => Poll::Pending,
+            }
+        }
+    }
+
+    impl Sink<Message> for Stalled {
+        type Error = WsError;
+
+        fn poll_ready(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), WsError>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn start_send(self: Pin<&mut Self>, message: Message) -> Result<(), WsError> {
+            self.0.lock().unwrap().written.push(message);
+            Ok(())
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), WsError>> {
+            if self.0.lock().unwrap().writable {
+                return Poll::Ready(Ok(()));
+            }
+            Poll::Pending
+        }
+
+        fn poll_close(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Result<(), WsError>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn data_ready_while_the_reply_write_waits_is_a_protocol_violation() {
+        let state = Stalled::default();
+        let mut carrier = state.clone();
+        let handoff = hand_reply(&mut carrier, Message::text("reply"));
+        tokio::pin!(handoff);
+        assert!(futures_util::poll!(&mut handoff).is_pending());
+        // A ping is allowed while the reply waits; a DATA message is not.
+        state
+            .0
+            .lock()
+            .unwrap()
+            .input
+            .push_back(Message::Ping(Bytes::new()));
+        assert!(futures_util::poll!(&mut handoff).is_pending());
+        let data = Message::Binary(Bytes::from_static(&[0, 1, 2, 3]));
+        state.0.lock().unwrap().input.push_back(data);
+        assert_eq!(
+            futures_util::poll!(&mut handoff),
+            Poll::Ready(Err(PROTOCOL))
+        );
+        assert_eq!(
+            state.0.lock().unwrap().written,
+            vec![Message::text("reply")]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_reply_is_handed_over_once_written() {
+        let state = Stalled::default();
+        state.0.lock().unwrap().writable = true;
+        let mut carrier = state.clone();
+        assert_eq!(
+            hand_reply(&mut carrier, Message::text("reply")).await,
+            Ok(())
+        );
+        // Input already readable at the handoff ends the open before anything is written.
+        let late = Stalled::default();
+        late.0.lock().unwrap().writable = true;
+        late.0
+            .lock()
+            .unwrap()
+            .input
+            .push_back(Message::Binary(Bytes::from_static(&[1])));
+        let mut carrier = late.clone();
+        assert_eq!(
+            hand_reply(&mut carrier, Message::text("reply")).await,
+            Err(PROTOCOL)
+        );
     }
 }
