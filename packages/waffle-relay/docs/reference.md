@@ -284,7 +284,11 @@ the configured UDP address before the TCP listener, and a busy port is a startup
   batches, once 9 streams have closed. Each bidirectional stream takes a
   global admission when it arrives, so WebSocket and WebTransport streams share `maxConnections`. A
   stream that finds every admission taken is reset and stopped with code 3 and logged as `denied`
-  with reason `limit`. Unidirectional streams are stopped with code 3; datagrams are discarded.
+  with reason `limit`. Unidirectional streams are stopped with code 3; datagrams are discarded,
+  including one naming another session. After authentication a session lasts until the client
+  closes it or its connection is lost (30 seconds without an answer to the relay's keep-alives); a
+  session with no streams is not closed. Firefox 157 keeps a closed page's session open until the
+  browser exits.
 - *Streams.* The open header must arrive within `headerTimeoutMs`, or the stream is reset with code
   3 (`header-timeout`). A graceful close sends the transport FIN after both logical FINs, then waits
   up to five seconds for the client's transport FIN and its acknowledgement of everything sent;

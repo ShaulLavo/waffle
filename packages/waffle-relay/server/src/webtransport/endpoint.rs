@@ -35,7 +35,7 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use web_transport_quinn::http::StatusCode;
 use web_transport_quinn::quinn::{self, VarInt};
-use web_transport_quinn::{Request, Session};
+use web_transport_quinn::{Request, Session, SessionError, WebTransportError};
 
 use crate::admission::{Lease, Leases};
 use crate::issuer::allowed_origin;
@@ -434,11 +434,12 @@ async fn run_session(session: Session, relay: &Arc<Relay>, logger: &Logger) {
                 let Ok(mut recv) = accepted else { break Ending::Gone };
                 let _ = recv.stop(3);
             }
-            datagram = session.read_datagram() => {
-                if datagram.is_err() {
-                    break Ending::Gone;
-                }
-            }
+            datagram = session.read_datagram() => match datagram {
+                // Datagrams are discarded. One naming another session is no reason to stop
+                // accepting streams: the library reports it as an error on a live connection.
+                Ok(_) | Err(SessionError::WebTransportError(WebTransportError::UnknownSession)) => {}
+                Err(_) => break Ending::Gone,
+            },
         }
     };
     // An unauthenticated session's streams hold nothing worth delivering: close first, so they end

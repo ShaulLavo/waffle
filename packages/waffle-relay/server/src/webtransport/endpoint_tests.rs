@@ -583,6 +583,27 @@ async fn an_authenticated_session_outlives_its_own_deadline() {
     assert_eq!(running.relay.webtransport.active_sessions(), 1);
 }
 
+/// A datagram naming another session is discarded like any other. The library reports it as an
+/// error on a live connection, and the session keeps accepting streams.
+#[tokio::test]
+async fn a_datagram_for_another_session_is_discarded() {
+    let running = running(Limits::default()).await;
+    let client = running.client();
+    let session = running.session(&client).await;
+    let (mut send, mut recv) = running.opened(&session).await;
+    // A bare QUIC datagram whose session ID (63) is not this session's.
+    let connection: &quinn::Connection = &session;
+    connection
+        .send_datagram(vec![0x3f, 1, 2, 3].into())
+        .unwrap();
+    // The echo arrives after the datagram, so the session's task has read it by then.
+    round_trip(&mut send, &mut recv, b"after the datagram").await;
+    let opened = tokio::time::timeout(Duration::from_secs(15), running.opened(&session)).await;
+    let (mut send, mut recv) = opened.expect("a new stream is accepted");
+    round_trip(&mut send, &mut recv, b"still accepting").await;
+    assert_eq!(running.relay.webtransport.active_sessions(), 1);
+}
+
 /// A client that stops reading a stream's download direction is gone, even when the target is
 /// silent and no idle timeout applies: the target and both admissions are released at once, and
 /// the same session can open again.

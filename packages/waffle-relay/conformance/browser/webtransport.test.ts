@@ -56,6 +56,15 @@ async function setup(
  */
 const codesHidden = engine === "firefox";
 
+/**
+ * Firefox 157 ends a closed page's WebTransport streams with a bare transport FIN, and keeps the
+ * session and its QUIC connection open, answering keep-alives, until the browser exits, even after
+ * the browser context is closed. Chromium closes the session with the page. The relay has no way to
+ * tell such a session from an idle one, so under Firefox the page-loss row checks the streams at
+ * page loss and the session once the browser is gone.
+ */
+const sessionOutlivesPage = engine === "firefox";
+
 /** A stream end that is the server's reset with `code`. */
 function expectReset(end: string | null, code: number) {
   if (!codesHidden) return expect(end).toBe(`reset:${code}`);
@@ -545,11 +554,24 @@ row(
       .filter((entry) => entry.event === "close")
       .map((entry) => ("reason" in entry ? entry.reason : ""));
     expect(reasons).not.toContain("fin");
-    // The page is gone with its sessions; nothing is left to close.
-    await expectClean(server, [destination], 15_000);
+    if (sessionOutlivesPage) {
+      // The streams, their targets and admissions are released with the page.
+      const left = await server.until(
+        (snapshot) => snapshot.activeStreams === 0 && snapshot.flows.length === 0,
+        15_000,
+        "streams released",
+      );
+      await destination.settled(destination.accepted.length, 15_000);
+      context.evidence("sessionsAfterPageLoss", left.activeSessions ?? "uncounted");
+      // Only the browser going away ends the session. Firefox sends no close on exit, so the
+      // relay reclaims the connection at its 30 s QUIC idle timeout.
+      await closeBrowser();
+    }
+    // Nothing is left to close.
+    await expectClean(server, [destination], sessionOutlivesPage ? 90_000 : 15_000);
     await server.stop();
   },
-  120_000,
+  150_000,
 );
 
 row(
