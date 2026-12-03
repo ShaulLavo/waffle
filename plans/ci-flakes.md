@@ -479,3 +479,14 @@ on 33d38dc0, with a different and confirmed cause. That control padded `context.
 WebKit to exit; WebKit took 0.754 s. Fixed by the PR that adds this entry: the padding now runs
 after the real close and covers only the remainder, so the total stays 4.25 s unless WebKit itself
 needs longer.
+
+## Network translator download stall, 2026-12-03
+
+`tooling/network-translator.test.ts` timed out at 30 s in run 47081667213 with one of its two
+`bun install` processes silent. A loop of the two installs on a hosted runner (run 47089478157)
+stalled 2 of 500: one connection to registry.npmjs.org got no reply to its TLS handshake (done
+after 64 s), another stopped after 19 KB of the 23 MB tarball (done after 421 s). Both processes
+were idle in the kernel. Bun retries a failed download but waits out a 300 s idle timeout first.
+Fixed in [PR 821](https://github.com/ShaulLavo/waffle/pull/821): the pinned install uses a 10 s
+idle timeout unless `BUN_CONFIG_HTTP_IDLE_TIMEOUT` is set, and a test with a loopback registry
+that stops sending covers the retry.
