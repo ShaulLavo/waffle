@@ -65,10 +65,9 @@ interface SessionHost {
   discover(signal: AbortSignal): ReturnType<typeof discover>;
   construct: WebTransportFactory;
   retired(session: SharedSession): void;
-  /** The retired transport still waiting for its stream aborts, if any. */
+  /** Resolves when the previous transport has dispatched its close. */
   closing(): Promise<void> | undefined;
-  /** Records the one retired transport whose close waits on `handedOff`. */
-  closeAfter(handedOff: Promise<void>): void;
+  holdRetired(session: SharedSession, dispatched: Promise<void>): void;
   ownCleanup(receipt: Promise<void>, terminal?: boolean): void;
 }
 interface Lease {
@@ -81,14 +80,15 @@ interface Lease {
 /**
  * Owns one WebTransport session shared by many connects. Reservations are taken synchronously
  * when a connect selects the session and are held until that connect fails or its connection
- * closes. `ended` is the session's only lifecycle state: once it aborts the session is retired
- * and the transport, whenever it exists, is closed exactly once.
+ * closes. A retired session keeps its reservations until they finish. `ended` aborts only when
+ * the session closes, and the transport, whenever it exists, is closed exactly once.
  */
 class SharedSession {
   private reservations = 0;
   private transport: WebTransportLike | undefined;
   private readonly ending = new AbortController();
   private readonly aborts = new Set<Promise<void>>();
+  private closeDispatched: ReturnType<typeof Promise.withResolvers<void>> | undefined;
   private waitingForRetired = false;
   /** The ready transport; rejects if creation fails or the session closes first. */
   readonly created: Promise<WebTransportLike>;
@@ -101,7 +101,7 @@ class SharedSession {
     host.ownCleanup(this.created.then(ignore, ignore), false);
   }
   get usable(): boolean {
-    return !this.ending.signal.aborted;
+    return !this.ending.signal.aborted && !this.closeDispatched;
   }
   /** True when creation ended while it waited for the connector's retired transport. */
   get blockedByRetired(): boolean {
@@ -121,7 +121,7 @@ class SharedSession {
         if (!held) return;
         held = false;
         this.reservations--;
-        if (closeIfIdle && !this.reservations) this.close();
+        if (!this.reservations && (closeIfIdle || this.closeDispatched)) this.close();
       },
     };
   }
@@ -129,6 +129,20 @@ class SharedSession {
   holdClose(handoff: Promise<void>): void {
     this.aborts.add(handoff);
     void handoff.then(ignore, ignore).then(() => this.aborts.delete(handoff));
+  }
+  /** Stop selecting this session while its existing streams drain. */
+  retire(): void {
+    if (!this.usable) return;
+    if (!this.transport || !this.reservations) return this.close();
+    this.holdTransport();
+    this.host.retired(this);
+  }
+  private holdTransport(): ReturnType<typeof Promise.withResolvers<void>> {
+    if (this.closeDispatched) return this.closeDispatched;
+    const gate = Promise.withResolvers<void>();
+    this.closeDispatched = gate;
+    this.host.holdRetired(this, gate.promise);
+    return gate;
   }
   /** The only close path. Later calls find the session already ended and do nothing. */
   close(): void {
@@ -141,8 +155,8 @@ class SharedSession {
     try {
       const config = await this.host.discover(signal);
       signal.throwIfAborted();
-      // A connector keeps at most one retired transport open: a stream write that never settles
-      // holds that transport, and this session waits for it within its probe deadline.
+      // A connector keeps one transport. This session waits for the retired transport's
+      // leases and close dispatch within its probe deadline.
       const closing = this.host.closing();
       if (closing) {
         this.waitingForRetired = true;
@@ -185,11 +199,15 @@ class SharedSession {
    * visible as unsettled cleanup; the transport's `closed` rejection is terminal.
    */
   private shut(transport: WebTransportLike): void {
+    const gate = this.holdTransport();
     const handedOff = Promise.allSettled(Array.from(this.aborts)).then(ignore);
-    this.host.closeAfter(handedOff);
     this.host.ownCleanup(
       handedOff.then(() => {
-        transport.close({ closeCode: 0, reason: "cleanup" });
+        try {
+          transport.close({ closeCode: 0, reason: "cleanup" });
+        } finally {
+          gate.resolve();
+        }
         return transport.closed.then(ignore, ignore);
       }),
     );
@@ -198,7 +216,7 @@ class SharedSession {
 
 export class WebTransportCarrier {
   private current: SharedSession | undefined;
-  private closing: Promise<void> | undefined;
+  private retiring: { session: SharedSession; dispatched: Promise<void> } | undefined;
   private readonly revocation = new AbortController();
   private readonly receipts = new Set<Promise<void>>();
   constructor(
@@ -215,7 +233,9 @@ export class WebTransportCarrier {
   }
   revoke(): void {
     this.revocation.abort(new RelayConnectError("EACCES"));
+    const retired = this.retiring?.session;
     this.current?.close();
+    retired?.close();
   }
   async close(): Promise<void> {
     this.revoke();
@@ -339,7 +359,9 @@ export class WebTransportCarrier {
       if (replied) throw error;
       if (admitted) throw new WebTransportAttemptError(false);
       if (lease && !lease.createdForConnect) {
-        lease.session.close();
+        // Existing leases drain before a replacement can construct a transport. If the slot is
+        // already taken, the session being retired is still waiting and has no streams to reset.
+        lease.session.retire();
         throw new ReusedSessionAttemptError();
       }
       // Only the connect that creates a session can start cooldown. Waiting for a retired
@@ -368,11 +390,11 @@ export class WebTransportCarrier {
       retired: (session) => {
         if (this.current === session) this.current = undefined;
       },
-      closing: () => this.closing,
-      closeAfter: (handedOff) => {
-        this.closing = handedOff;
-        void handedOff.then(() => {
-          if (this.closing === handedOff) this.closing = undefined;
+      closing: () => this.retiring?.dispatched,
+      holdRetired: (session, dispatched) => {
+        this.retiring = { session, dispatched };
+        void dispatched.then(() => {
+          if (this.retiring?.session === session) this.retiring = undefined;
         });
       },
       ownCleanup: (receipt, terminal) => this.ownCleanup(receipt, terminal),

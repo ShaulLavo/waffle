@@ -1273,10 +1273,12 @@ test("a connector keeps at most one retired transport open while a stream write 
 }, 20000);
 
 function cachedAllocation(replacement: WebTransportFactory) {
+  const warm = mockStream();
   const allocating = Promise.withResolvers<void>();
   const allocation = Promise.withResolvers<ReturnType<typeof mockStream>>();
   const closed = Promise.withResolvers<{ closeCode: number; reason: string }>();
   let transports = 0;
+  let closes = 0;
   let allocations = 0;
   const run = fixture((url, options) => {
     transports++;
@@ -1285,21 +1287,25 @@ function cachedAllocation(replacement: WebTransportFactory) {
       ready: Promise.resolve(),
       closed: closed.promise,
       createBidirectionalStream() {
-        if (++allocations === 1) return Promise.resolve(mockStream());
+        if (++allocations === 1) return Promise.resolve(warm);
         allocating.resolve();
         return allocation.promise;
       },
-      close() {},
+      close() {
+        closes++;
+      },
     };
   });
   const connect = () => run.relay.connect(target, new AbortController().signal);
   return {
     ...run,
     connect,
+    warm,
     allocating: allocating.promise,
     allocation,
     closed,
     transports: () => transports,
+    closes: () => closes,
   };
 }
 
@@ -1329,6 +1335,93 @@ test("a cached allocation failure retries before the closed notification arrives
     });
     expect(replacement.state.headers).toBe(2);
   } finally {
+    run.closed.resolve({ closeCode: 0, reason: "cleanup" });
+    await run.relay.close();
+  }
+});
+
+test("a cached allocation failure lets the established connection drain before retrying", async () => {
+  const replacement = controlledSession();
+  const run = cachedAllocation(replacement.factory);
+  try {
+    const first = await run.connect();
+    const reader = first.readable.getReader();
+    let streamError: unknown;
+    void reader.closed.catch((error: unknown) => {
+      streamError = error;
+    });
+    const raced = run.connect();
+    void raced.catch(ignoreOutcome);
+    await run.allocating;
+    run.allocation.reject(new Error("stream credit exhausted"));
+    await nextTurn();
+
+    expect(streamError).toBeUndefined();
+    expect(run.closes()).toBe(0);
+    run.warm.output().enqueue(Uint8Array.of(0, 0, 0, 0, 1, 42));
+    expect((await reader.read()).value).toEqual(Uint8Array.of(42));
+    expect(run.transports()).toBe(1);
+
+    await reader.cancel();
+    await raced;
+    expect({
+      carrier: run.relay.carrier,
+      transports: run.transports(),
+      sockets: run.sockets(),
+    }).toEqual({
+      carrier: "webtransport",
+      transports: 2,
+      sockets: 0,
+    });
+    expect(replacement.state.headers).toBe(1);
+    expect(run.closes()).toBe(1);
+  } finally {
+    run.closed.resolve({ closeCode: 0, reason: "cleanup" });
+    await run.relay.close();
+  }
+});
+
+test("retiring a waiting replacement leaves the draining transport intact", async () => {
+  const replacement = controlledSession();
+  const run = cachedAllocation(replacement.factory);
+  const clock = spyOn(globalThis, "setTimeout");
+  try {
+    const first = await run.connect();
+    const reader = first.readable.getReader();
+    const raced = run.connect();
+    void raced.catch(ignoreOutcome);
+    await run.allocating;
+    run.allocation.reject(new Error("stream credit exhausted"));
+    await nextTurn();
+    expect(run.discoveries()).toBe(2);
+
+    const firstCall = clock.mock.calls.length;
+    const sharedWaiter = run.connect();
+    void sharedWaiter.catch(ignoreOutcome);
+    await nextTurn();
+    const fire = clock.mock.calls.slice(firstCall).find(([, ms]) => ms === 3000)?.[0];
+    if (typeof fire !== "function") throw new Error("missing the waiting connect's probe timer");
+    fire();
+    await Promise.all([raced, sharedWaiter]);
+    expect({
+      carrier: run.relay.carrier,
+      transports: run.transports(),
+      sockets: run.sockets(),
+    }).toEqual({
+      carrier: "websocket",
+      transports: 1,
+      sockets: 2,
+    });
+
+    run.warm.output().enqueue(Uint8Array.of(0, 0, 0, 0, 1, 42));
+    expect((await reader.read()).value).toEqual(Uint8Array.of(42));
+    expect(run.closes()).toBe(0);
+    await reader.cancel();
+    await run.connect();
+    expect(run.relay.carrier).toBe("webtransport");
+    expect(run.transports()).toBe(2);
+  } finally {
+    clock.mockRestore();
     run.closed.resolve({ closeCode: 0, reason: "cleanup" });
     await run.relay.close();
   }
