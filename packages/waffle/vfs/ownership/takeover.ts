@@ -117,10 +117,6 @@ export class TakeoverCoordinator {
     this.responder = responder;
   }
 
-  unregisterOwner(): void {
-    this.responder = undefined;
-  }
-
   /**
    * Wait until no owner holds `volumeId`, asking any live owner over the channel to release it,
    * with bounded retry/backoff up to `graceMs` (default 1,500 ms). `probeFree` resolves once the

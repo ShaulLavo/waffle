@@ -10,9 +10,3 @@ export {
   type CoordinationChannel,
   type CoordinationMessage,
 } from "./takeover.js";
-export {
-  VolumeCoordinator,
-  parseUuidBytes,
-  type AcquiredVolumeLease,
-  type VolumeLeaseProvider,
-} from "./volume-coordinator.js";

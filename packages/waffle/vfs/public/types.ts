@@ -7,7 +7,6 @@ import type {
   LockRequest,
   MountInfo,
   OpenOptions,
-  RootOptions,
   RootedCommonOperations,
   SyncResult,
   VolumeId,
@@ -47,7 +46,6 @@ export type MountSpec = { readonly createMountPoint?: boolean } & (
       readonly type: "tmpfs";
       readonly maxBytes?: number;
       readonly rootMode?: number;
-      readonly allowSharedMapping?: boolean;
     }
   | {
       readonly at: BytePath;
@@ -208,12 +206,6 @@ export interface RootedFilesystem extends RootedCommonOperations {
   reconcile(operation: OperationId): Promise<ReconcileResult>;
 }
 
-export interface Filesystem {
-  root(path: BytePath, options?: RootOptions): Promise<RootedFilesystem>;
-  sync(): Promise<readonly SyncResult[]>;
-  reconcile(volume: VolumeId, operation: OperationId): Promise<ReconcileResult>;
-}
-
 export interface MountManager {
   list(): readonly MountInfo[];
   mount(spec: MountSpec): Promise<MountInfo>;
@@ -253,13 +245,6 @@ export interface RuntimeView {
   readonly terminals: readonly TerminalView[];
   readonly surfaces: readonly SurfaceView[];
   disconnect(): void;
-}
-
-export interface VfsRuntime {
-  readonly filesystem: Filesystem;
-  readonly mounts: MountManager;
-  createViewPort(grants: RuntimeViewGrants): MessagePort;
-  dispose(): Promise<void>;
 }
 
 export interface WorkspaceInfo {
