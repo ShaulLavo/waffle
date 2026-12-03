@@ -5,7 +5,7 @@ import { BrowserRunnerLifecycle } from "../testing/browser-runner-lifecycle.ts";
 import {
   NavigationDiagnostics,
   navigationServerError,
-  storageNavigate,
+  runStoragePage,
   storageNavigationResponse,
   type NavigationServerEvent,
 } from "../testing/storage-navigation-diagnostics.ts";
@@ -28,7 +28,7 @@ test("navigation capture stays bounded and labels construction without claiming 
 });
 
 function navigationFixture() {
-  type NavigationPage = Parameters<typeof storageNavigate>[0]["page"];
+  type NavigationPage = Parameters<typeof runStoragePage>[0]["page"];
   const page = {
     context: () => ({ browser: () => null }),
     route: mock<Page["route"]>(),
@@ -83,13 +83,14 @@ async function navigateWithThrowingReporter(
   cleanup: () => void,
 ): Promise<void> {
   try {
-    await storageNavigate({
+    await runStoragePage({
       diagnostics: new NavigationDiagnostics(),
       page: fixture.page,
       context: fixture.context,
       browser: fixture.browser,
       target: "http://127.0.0.1:33049/",
       caseName: "webkit opfs: labelled case",
+      run: async () => {},
       report() {
         throw new Error("diagnostic reporter failure");
       },
@@ -107,6 +108,11 @@ function emitPageCallback(
   const registration = fixture.page.on.mock.calls.find(([name]) => name === event);
   expect(registration).toBeDefined();
   if (!registration) return;
+  // A removed listener hears nothing, as on a real page.
+  const removed = fixture.page.off.mock.calls.some(
+    ([name, listener]) => name === event && listener === registration[1],
+  );
+  if (removed) return;
   Reflect.apply(registration[1], fixture.page, [argument]);
 }
 
@@ -144,13 +150,14 @@ test("failed navigation dumps its capture before unregistering every listener", 
   diagnostics.record("before navigation");
 
   await expect(
-    storageNavigate({
+    runStoragePage({
       diagnostics,
       page: fixture.page,
       context: fixture.context,
       browser: fixture.browser,
       target: "http://127.0.0.1:33049/",
       caseName: "webkit opfs: labelled case",
+      run: async () => {},
       report,
     }),
   ).rejects.toBe(navigationError);
@@ -165,18 +172,53 @@ test("successful navigation preserves the target and stays silent", async () => 
   const fixture = navigationFixture();
   const report = mock<(diagnostic: string) => void>();
 
-  await storageNavigate({
+  await runStoragePage({
     diagnostics: new NavigationDiagnostics(),
     page: fixture.page,
     context: fixture.context,
     browser: fixture.browser,
     target: "http://127.0.0.1:33049/",
     caseName: "webkit indexeddb: labelled case",
+    run: async () => {},
     report,
   });
 
   expect(fixture.page.goto).toHaveBeenCalledWith("http://127.0.0.1:33049/");
   expect(report).not.toHaveBeenCalled();
+  expectListenersRemoved(fixture);
+});
+
+test("a page that crashes under the case reports it before the listeners are removed", async () => {
+  const fixture = navigationFixture();
+  const closed = new Error("evaluate: Target page, context or browser has been closed");
+  let removedBeforeReport: number | undefined;
+  // The runner swallows reporter errors, so assert on what was captured, after it settles.
+  const report = mock<(diagnostic: string) => void>(() => {
+    removedBeforeReport = fixture.page.off.mock.calls.length;
+  });
+
+  await expect(
+    runStoragePage({
+      diagnostics: new NavigationDiagnostics(),
+      page: fixture.page,
+      context: fixture.context,
+      browser: fixture.browser,
+      target: "http://127.0.0.1:33049/",
+      caseName: "webkit indexeddb: labelled case",
+      report,
+      run: async () => {
+        emitPageCallback(fixture, "crash", undefined);
+        throw closed;
+      },
+    }),
+  ).rejects.toBe(closed);
+
+  expect(report).toHaveBeenCalledTimes(1);
+  expect(removedBeforeReport).toBe(0);
+  const diagnostic = report.mock.calls[0]?.[0] ?? "";
+  expect(diagnostic).toContain("case start");
+  expect(diagnostic).toContain("page crash");
+  expect(diagnostic.indexOf("case start")).toBeLessThan(diagnostic.indexOf("page crash"));
   expectListenersRemoved(fixture);
 });
 
@@ -439,13 +481,14 @@ test("registered page callbacks record fixed categories instead of sensitive tex
   let report = "";
 
   await expect(
-    storageNavigate({
+    runStoragePage({
       diagnostics: new NavigationDiagnostics(),
       page: fixture.page,
       context: fixture.context,
       browser: fixture.browser,
       target: "http://127.0.0.1:33049/",
       caseName: "callback probe",
+      run: async () => {},
       report: (text) => {
         report = text;
       },
@@ -485,13 +528,14 @@ test("registered pageerror snapshots a mutable category once", async () => {
   let report = "";
 
   const rejection = await rejectionOf(
-    storageNavigate({
+    runStoragePage({
       diagnostics: new NavigationDiagnostics(),
       page: fixture.page,
       context: fixture.context,
       browser: fixture.browser,
       target: "http://127.0.0.1:33049/",
       caseName: "accessor callback probe",
+      run: async () => {},
       report: (text) => {
         report = text;
       },

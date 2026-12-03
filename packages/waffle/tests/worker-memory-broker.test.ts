@@ -232,7 +232,12 @@ test("child bootstrap receives its root's charged registry even without inherite
       throw new Error("missing charged root registry");
     if (!childData || typeof childData !== "object" || !("pipeRegistry" in childData))
       throw new Error("missing charged child registry");
-    expect(childData.pipeRegistry).toEqual(rootData.pipeRegistry);
+    // The published handle also carries the child image's bootstrap claim.
+    const { bootstrapClaim, ...registry } = childData.pipeRegistry as {
+      bootstrapClaim?: SharedArrayBuffer;
+    };
+    expect(registry).toEqual(rootData.pipeRegistry as object);
+    expect(bootstrapClaim).toBe(child!.bootstrapClaim!);
   } finally {
     await f.dispose();
   }

@@ -28,6 +28,11 @@ the complete required inventory and cannot report complete suite success. On des
 engines, `STORAGE_TEST_REPEAT=<n>` runs the selected cases `n` times in one browser to
 reproduce intermittent failures; pin the run to one or two cores with `taskset` for races.
 
+A failed desktop case prints its page's event log. `page crash` means the web process died
+under the case; `browser disconnected` without it means Playwright lost its connection to the
+browser, which does not by itself show that the browser process died. Both can reject with
+the same "Target page, context or browser has been closed" message.
+
 The native command exits with these codes:
 
 - `0`: every required case passed, reporting finished, and cleanup was confirmed.

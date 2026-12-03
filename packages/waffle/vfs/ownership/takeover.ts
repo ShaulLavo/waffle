@@ -94,7 +94,8 @@ export type CoordinationMessage =
     };
 
 /** A `CommitReceipt` as it crosses the channel: bigints travel as decimal strings. */
-interface WireCommitReceipt {
+/** @public A package entry exports it because public signatures name it. */
+export interface WireCommitReceipt {
   readonly volume: VolumeId;
   readonly commit: string;
   readonly throughMutation: string;
