@@ -275,10 +275,13 @@ export function loadU64(ctrl: Int32Array, loWord: number, hiWord: number): bigin
   return (hi << 32n) | lo;
 }
 
-/** Notify waiters on a lane after publishing all reply words and payload bytes. */
-export function wakeLaneWaiters(ctrl: Int32Array): void {
+/**
+ * Notify waiters on a lane after publishing all reply words and payload bytes. Returns how many
+ * were parked: zero means the guest was still spinning or busy.
+ */
+export function wakeLaneWaiters(ctrl: Int32Array): number {
   Atomics.add(ctrl, WORD_WAIT_SEQ, 1);
-  Atomics.notify(ctrl, WORD_WAIT_SEQ);
+  return Atomics.notify(ctrl, WORD_WAIT_SEQ);
 }
 
 /** Notify watch/notification waiters observing the lane's watch cell sequence word. */

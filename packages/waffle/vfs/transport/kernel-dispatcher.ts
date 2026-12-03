@@ -92,10 +92,11 @@ const EMPTY_PAYLOAD = new Uint8Array(0);
 /** Longest idle doorbell park before the kernel rechecks a lane, should a wake be lost. */
 const DOORBELL_RECHECK_MS = 250;
 /**
- * Same-lane state polls after a reply. A synchronous guest spins before it parks
- * (guest-client.ts), so a call that follows right away is served without a doorbell event-loop
- * hop. A count, not a clock: a few microseconds on desktop. The poll stops early once another
- * lane rings its doorbell, checked every `OTHER_LANE_CHECK_POLLS` polls.
+ * Same-lane state polls after a reply that found the guest still spinning (guest-client.ts), so a
+ * call that follows right away is served without a doorbell event-loop hop. A reply that had to
+ * wake a parked guest skips the poll: the futex wake outlasts it. A count, not a clock: a few
+ * microseconds on desktop. The poll stops early once another lane rings its doorbell, checked
+ * every `OTHER_LANE_CHECK_POLLS` polls.
  */
 const NEXT_REQUEST_POLLS = 4000;
 const OTHER_LANE_CHECK_POLLS = 256;
@@ -135,6 +136,8 @@ interface AttachedLaneState {
   unsubCancel: (() => void) | undefined;
   /** The request this lane is executing, joined before its detach is acknowledged. */
   activeTask: Promise<void> | undefined;
+  /** The last terminal reply woke a parked guest, which takes longer to call again than a poll. */
+  replyWokeGuest: boolean;
 }
 
 type FrameSendOutcome = "acked_continue" | "acked_stop" | "retracted";
@@ -311,6 +314,7 @@ export class VfsKernelDispatcher {
       cancelController: undefined,
       unsubCancel: undefined,
       activeTask: undefined,
+      replyWokeGuest: false,
     };
     state.unsubCancel = this.processTable.registerThreadCancel(caller.pid, view.laneId, () => {
       if (!state.active || state.cancelController === undefined) return;
@@ -576,7 +580,7 @@ export class VfsKernelDispatcher {
     state.cancelController = undefined;
     state.frameWaiter = undefined;
     state.active = false;
-    if (!this.canAdmit(state) || this.admissionSealed) return;
+    if (!this.canAdmit(state) || this.admissionSealed || state.replyWokeGuest) return;
     if (!this.pollForNextRequest(state)) return;
     if (this.fastDispatches < FAST_DISPATCH_LIMIT) {
       this.fastDispatches++;
@@ -1574,7 +1578,7 @@ export class VfsKernelDispatcher {
     Atomics.store(ctrl, WORD_REPLY_EPOCH, replyEpoch);
     Atomics.store(ctrl, WORD_ERRNO, 0);
     Atomics.store(ctrl, WORD_STATE, LaneState.DONE);
-    wakeLaneWaiters(ctrl);
+    state.replyWokeGuest = wakeLaneWaiters(ctrl) > 0;
   }
 
   private finishError(
@@ -1595,7 +1599,7 @@ export class VfsKernelDispatcher {
     Atomics.store(ctrl, WORD_REPLY_EPOCH, replyEpoch);
     Atomics.store(ctrl, WORD_ERRNO, errno === ERRNO_OWNER_LOST ? ERRNO_OWNER_LOST : errno);
     Atomics.store(ctrl, WORD_STATE, LaneState.DONE);
-    wakeLaneWaiters(ctrl);
+    state.replyWokeGuest = wakeLaneWaiters(ctrl) > 0;
   }
 
   private ensureProcess(caller: CallerContext): ReturnType<KernelProcessTable["ensureProcess"]> {
