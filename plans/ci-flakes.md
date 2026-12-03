@@ -299,3 +299,14 @@ so `check:tooling` rejects named async functions, references and Promise-returni
 (`tests/page-wait.test.ts` holds `@ts-expect-error` controls). `tests/wait-for-function-predicates.test.ts`
 parses every test, testing, tooling and script file with `oxc-parser` and rejects any other
 `waitForFunction` member call.
+
+## Host-storage browser controls, 2026-12-03
+
+During PR 788's local gates (PC, load average about 12 to 45), `tests/page-runner/browser-controls-runner.ts`
+failed host-storage controls with `collector-failure` in 3 of 4 branch engine runs: Chromium
+`host-storage-pass`, `-ordinary`, `-delayed`, `-recovered` and `page-unresponsive` (`navigation
+timed out`), then WebKit `host-storage-late` (`Incorrect accepted ledger`) and later
+`host-storage-slot`. A different control failed each time. Base commit f64b564d passed both
+engines once. These controls import none of the files PR 788 changes, and every framework
+control passed on both engines. Next step: run `host-storage` controls alone 20 times on one
+core and record the collector's first failure evidence.
