@@ -51,7 +51,10 @@ take, and reads the catalog row while holding it. It mounts the existing volume 
 row records and never formats one: only `create` and `import` format storage. A removed id, an id
 the catalog never issued, and an id still being created fail with `ENOENT`, so a stale route
 cannot bring a deleted workspace back empty. A named root (`filesystem.name`) outside the catalog
-is formatted on first use, unless its name is a removed catalog id.
+is formatted on first use, unless its name is a removed catalog id. A catalog that cannot be read
+fails the mount with `EIO`, or `EACCES` where the browser denies storage, never `ENOENT`. A named
+root whose name is a catalog id opens on the row's backend, and the page stops its OPFS I/O Worker
+when that backend is IndexedDB.
 
 ```ts
 const { id } = await workspaces.create({ name: "project" });

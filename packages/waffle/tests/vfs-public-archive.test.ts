@@ -117,7 +117,10 @@ async function kernelRuntime(
     (options.mounts ?? []).map(async (spec) =>
       spec.type === "diskfs" ? { ...spec, workspace: await issue(spec.workspace) } : spec,
     ),
-  );
+  ).catch((error: unknown) => {
+    storage.restore();
+    throw error;
+  });
   const Kernel = kernelWorkerClass();
   const fake = new Kernel();
   const runtime = createRuntime({

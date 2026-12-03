@@ -51,6 +51,7 @@ import {
   type HostResolvedPath,
   type HostWatchNotification,
   type KernelWorkerInitConfig,
+  type KernelWorkerInitResult,
   type KernelWorkerNotification,
   type KernelWorkerMountConfig,
   type KernelWorkerRequest,
@@ -116,7 +117,7 @@ interface DiskTarget {
  * catalog id fails ENOENT. Only a named root volume outside the catalog is formatted on mount.
  */
 async function diskTarget(workspace: string, spec: KernelWorkerMountConfig): Promise<DiskTarget> {
-  const row = await readCatalogRow(workspace);
+  const row = await readCatalogRow(workspace, { listFirst: !spec.catalog });
   if (row?.slots) throw new VfsErrnoError(Errno.ENOENT, `Workspace ${workspace} was removed`);
   if (row?.state === "draft") {
     throw new VfsErrnoError(Errno.ENOENT, `Workspace ${workspace} is still being created`);
@@ -375,6 +376,8 @@ export class VfsKernelWorkerHost {
   private bgSyncTimer: ReturnType<typeof setTimeout> | undefined;
   private initialized = false;
   private initPromise: Promise<void> | undefined;
+  /** A startup mount opened its disk over the OPFS port the page gave it. */
+  private opfsPortUsed = false;
   private disposed = false;
 
   constructor(emitEvent?: (msg: KernelWorkerNotification) => void) {
@@ -435,7 +438,11 @@ export class VfsKernelWorkerHost {
     if (req.type === "init") {
       this.initPromise = this.init(req.config);
       await this.initPromise;
-      return { response: { id: req.id, ok: true, result: this.engine.listMounts() } };
+      const result: KernelWorkerInitResult = {
+        value: { opfsPortUsed: this.opfsPortUsed },
+        mounts: this.engine.listMounts(),
+      };
+      return { response: { id: req.id, ok: true, result } };
     }
     if (req.type === "dispose") {
       await this.dispose();
@@ -837,6 +844,8 @@ export class VfsKernelWorkerHost {
     let driver: DiskfsDriver | undefined;
     try {
       const target = await diskTarget(workspace, spec);
+      // The page's OPFS I/O Worker serves only a root whose storage resolved to OPFS.
+      if (target.backend !== "opfs") spec.opfsPort?.close();
       opened =
         target.backend === "indexeddb"
           ? await this.openIndexedDbDisk(workspace, target.create, spec, releaseLock)
@@ -930,6 +939,7 @@ export class VfsKernelWorkerHost {
     const io: { readonly port: MessagePort; readonly worker?: Worker } = spec.opfsPort
       ? { port: spec.opfsPort }
       : this.spawnOpfsWorker(config);
+    this.opfsPortUsed ||= io.port === spec.opfsPort;
     const lost = Promise.withResolvers<never>();
     lost.promise.catch(() => {});
     let disk: OpfsDisk | undefined;
