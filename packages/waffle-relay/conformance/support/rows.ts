@@ -2,7 +2,7 @@
 // under a hang cap, records its observed carrier and evidence, and leaves no server, target or
 // socket behind. A known divergence runs as a named exception: the row asserts the recorded
 // TypeScript result instead of skipping.
-import { afterEach, expect, test } from "bun:test";
+import { test } from "bun:test";
 import { appendFileSync, readFileSync } from "node:fs";
 import { stopAll, selectedKind, type RunningServer } from "../launcher.ts";
 import type { Carrier, Diagnostics } from "../contract.ts";
@@ -46,55 +46,90 @@ export interface RowContext {
 }
 
 let current: { id: string; carriers: Set<Carrier>; evidence: Record<string, unknown> } | undefined;
-let lastPassed = false;
+let teardowns: (() => Promise<unknown>)[] = [];
+/** Time the harness allows teardown after the row's own hang cap. */
+const TEARDOWN_MS = 60_000;
+const listed = process.env.CONFORMANCE_LIST_IDS;
 
-/** Declares a conformance row. `ms` is the hang cap; a hang fails the row. */
+/** Registers cleanup for something the row created that the harness does not track (pages). */
+export function onTeardown(cleanup: () => Promise<unknown>): void {
+  teardowns.push(cleanup);
+}
+
+/**
+ * Declares a conformance row. `ms` is the hang cap: a body still running after it fails the row.
+ * The row owns its servers, sockets and pages: anything still running when the body returns fails
+ * the row. Teardown always runs, and the result is published only after it finishes.
+ */
 export function row(
   id: string,
   title: string,
   body: (context: RowContext) => Promise<void>,
   ms = 30_000,
 ): void {
-  test(
-    `[${id}] ${title}`,
-    async () => {
-      const record = { id, carriers: new Set<Carrier>(), evidence: {} as Record<string, unknown> };
-      current = record;
-      const started = performance.now();
-      let outcome = "pass";
-      lastPassed = false;
-      try {
-        await body({
-          id,
-          carrier: (value) => record.carriers.add(value),
-          evidence: (key, value) => {
-            record.evidence[key] = value;
-          },
-          divergence: divergence(id),
-        });
-        if (!record.carriers.size) throw new Error(`row ${id} recorded no carrier`);
-        lastPassed = true;
-      } catch (error) {
-        outcome = "fail";
-        throw error;
-      } finally {
-        writeResult({
-          row: id,
-          server: selectedKind(),
-          runtime:
-            process.env.WAFFLE_RELAY_TS_RUNTIME ??
-            (selectedKind() === "typescript" ? "node" : "native"),
-          carriers: Array.from(record.carriers),
-          divergence: divergence(id)?.summary,
-          outcome,
-          ms: Math.round(performance.now() - started),
-          evidence: record.evidence,
-        });
-        current = undefined;
-      }
-    },
-    ms,
-  );
+  if (listed) {
+    appendFileSync(listed, id + "\n");
+    test.skip(`[${id}] ${title}`, () => {});
+    return;
+  }
+  test(`[${id}] ${title}`, () => run(id, body, ms), ms + TEARDOWN_MS);
+}
+
+async function run(id: string, body: (context: RowContext) => Promise<void>, ms: number) {
+  const record = { id, carriers: new Set<Carrier>(), evidence: {} as Record<string, unknown> };
+  current = record;
+  teardowns = [];
+  const started = performance.now();
+  let failure: unknown;
+  try {
+    await within(
+      body({
+        id,
+        carrier: (value) => record.carriers.add(value),
+        evidence: (key, value) => {
+          record.evidence[key] = value;
+        },
+        divergence: divergence(id),
+      }),
+      ms,
+      `row ${id}`,
+    );
+    if (!record.carriers.size) throw new Error(`row ${id} recorded no carrier`);
+  } catch (error) {
+    failure = error;
+  }
+  try {
+    const left = await teardown();
+    if (!failure && (left.sockets || left.servers.length))
+      failure = new Error(`row ${id} left resources running: ${JSON.stringify(left)}`);
+  } catch (error) {
+    failure ??= error;
+  }
+  writeResult({
+    row: id,
+    server: selectedKind(),
+    runtime:
+      process.env.WAFFLE_RELAY_TS_RUNTIME ?? (selectedKind() === "typescript" ? "node" : "native"),
+    carriers: Array.from(record.carriers),
+    divergence: divergence(id)?.summary,
+    outcome: failure ? "fail" : "pass",
+    ms: Math.round(performance.now() - started),
+    evidence: record.evidence,
+  });
+  current = undefined;
+  if (failure) throw failure;
+}
+
+/** Row-registered cleanup, then sockets, servers and targets. Reports what the row left running. */
+async function teardown(): Promise<{ sockets: number; servers: string[] }> {
+  const registered = teardowns.splice(0).reverse();
+  const results = await Promise.allSettled(registered.map((cleanup) => cleanup()));
+  const sockets = terminateAll();
+  const servers = await stopAll();
+  await closeTargets();
+  const rejected = results.find((result) => result.status === "rejected");
+  if (rejected) throw rejected.reason;
+  return { sockets, servers };
 }
 
 function writeResult(value: object): void {
@@ -102,25 +137,20 @@ function writeResult(value: object): void {
   if (file) appendFileSync(file, JSON.stringify(value) + "\n");
 }
 
-afterEach(async () => {
-  const sockets = terminateAll();
-  const servers = await stopAll();
-  await closeTargets();
-  // A row that passed must have closed its streams and stopped its servers itself.
-  if (lastPassed) expect({ sockets, servers }).toEqual({ sockets: 0, servers: [] });
-});
-
 /** A3: no active streams, sessions or leases on the server, and every target socket closed. */
 export async function expectClean(
   server: RunningServer,
   targets: readonly Target[] = [],
   ms = 10_000,
 ): Promise<Diagnostics> {
+  // The TypeScript server cannot count WebTransport sessions or leases; a native server must.
+  const counted = (value: number | null) =>
+    server.kind === "native" ? value === 0 : (value ?? 0) === 0;
   const value = await server.until(
     (snapshot) =>
       snapshot.activeStreams === 0 &&
-      (snapshot.activeSessions ?? 0) === 0 &&
-      (snapshot.activeLeases ?? 0) === 0 &&
+      counted(snapshot.activeSessions) &&
+      counted(snapshot.activeLeases) &&
       snapshot.flows.length === 0,
     ms,
     "server cleanup (A3)",

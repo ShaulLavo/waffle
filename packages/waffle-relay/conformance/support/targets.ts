@@ -167,7 +167,7 @@ export function push(seed: number, length: number, onWrite?: (written: number) =
         const flushed = socket.write(bytes);
         connection.written += bytes.length;
         onWrite?.(connection.written);
-        if (!flushed) await Promise.race([once(socket, "drain"), once(socket, "close")]);
+        if (!flushed) await drainOrClose(socket);
       }
       if (!socket.destroyed) socket.end();
     })().catch(() => {
@@ -175,6 +175,19 @@ export function push(seed: number, length: number, onWrite?: (written: number) =
     });
     return "half-open";
   };
+}
+
+/** Resolves on `drain` or `close`, removing both listeners whichever wins. */
+export function drainOrClose(socket: Socket): Promise<void> {
+  return new Promise((resolve) => {
+    const done = () => {
+      socket.off("drain", done);
+      socket.off("close", done);
+      resolve();
+    };
+    socket.on("drain", done);
+    socket.on("close", done);
+  });
 }
 
 /** Resets the connection after the first received byte. */

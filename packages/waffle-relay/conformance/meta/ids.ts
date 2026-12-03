@@ -1,37 +1,37 @@
-// Row IDs declared by the row files, read from source so the meta checks need not run any row.
-// A templated ID such as `g3.token-${label}` matches any concrete ID with that shape.
-import { readdirSync, readFileSync } from "node:fs";
+// Row IDs exactly as the row files declare them: a child `bun test` imports every row file in list
+// mode, where `row()` records its ID instead of running. Duplicate IDs are an error.
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
+import { scratchRoot } from "../launcher.ts";
 
-const conformance = new URL("..", import.meta.url).pathname;
-const ROW = /\brow\(\s*[`"]([^`"]+)[`"]/g;
+const relay = new URL("../..", import.meta.url).pathname;
+let cached: string[] | undefined;
 
-function rowFiles(): string[] {
-  return ["rows", "browser", "lab"].flatMap((directory) => {
-    let names: string[] = [];
-    try {
-      names = readdirSync(join(conformance, directory));
-    } catch {
-      return [];
-    }
-    return names
-      .filter((name) => name.endsWith(".test.ts"))
-      .map((name) => join(conformance, directory, name));
-  });
+/** Every declared row ID, in declaration order, duplicates included. */
+export function declaredRowList(): string[] {
+  if (cached) return cached;
+  const scratch = mkdtempSync(join(scratchRoot(), "relay-conformance-ids-"));
+  try {
+    const file = join(scratch, "ids");
+    const child = spawnSync(
+      "bun",
+      ["test", "conformance/rows", "conformance/browser", "conformance/lab"],
+      {
+        cwd: relay,
+        env: { ...process.env, CONFORMANCE_LIST_IDS: file },
+        encoding: "utf8",
+        timeout: 120_000,
+      },
+    );
+    if (child.status !== 0) throw new Error(`listing row IDs failed: ${child.stderr.slice(-2000)}`);
+    cached = readFileSync(file, "utf8").trim().split("\n");
+    return cached;
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
 }
 
-function pattern(id: string): RegExp {
-  const parts = id.split(/\$\{[^}]+\}/).map((part) => part.replace(/[.*+?^()|[\]\\]/g, "\\$&"));
-  return new RegExp(`^${parts.join("[a-z0-9][a-z0-9.-]*")}$`);
-}
-
-/** Every declared row ID (templated ones as patterns). */
-export function declaredRows(): RegExp[] {
-  return rowFiles().flatMap((file) =>
-    Array.from(readFileSync(file, "utf8").matchAll(ROW), (match) => pattern(match[1]!)),
-  );
-}
-
-export function rowExists(rows: readonly RegExp[], id: string): boolean {
-  return rows.some((row) => row.test(id));
+export function declaredRows(): Set<string> {
+  return new Set(declaredRowList());
 }

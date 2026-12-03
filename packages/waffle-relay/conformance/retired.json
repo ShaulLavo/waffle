@@ -24,7 +24,8 @@
         "g3.discovery-and-health",
         "g4.ws.stalled-output",
         "g5.direct.upload-fin-slow-target",
-        "g5.direct.restart"
+        "g5.direct.restart",
+        "g1.ws.peer-fin-credit-flush-queued"
       ],
       "note": "The CLI flag form (serve --dev) it also drove stays as tests/cli-dev.test.ts until the bin retires at S7.",
       "allowedReferences": [
@@ -38,7 +39,8 @@
           "reason": "Extracts the fixture with git show from the image's pinned source commit for image qualification.",
           "until": "S6"
         }
-      ]
+      ],
+      "references": ["tcp-native-fixture"]
     },
     {
       "path": "packages/waffle-relay/tests/tcp-webtransport-fixture.ts",
@@ -54,8 +56,14 @@
         "g1.wt.rotation",
         "g5.wt.close-under-backpressure",
         "g6.wt.paused-credit",
-        "g3.wt.discovery"
-      ]
+        "g3.wt.discovery",
+        "g1.client.echo-webtransport",
+        "g1.client.echo-websocket",
+        "g3.client.rediscovery",
+        "g5.wt.concurrency-64"
+      ],
+      "references": ["tcp-webtransport-fixture"],
+      "note": "The published createRelayConnect client on both forced carriers and its rediscovery across three real certificate rotations (S0's controlled-rotation coverage) are the conformance/browser/client.test.ts rows."
     },
     {
       "path": "packages/waffle-relay/tests/tcp-opening-stream.test.ts",
@@ -66,14 +74,23 @@
         "g2.ws.denial-before-close-relay-auth",
         "g2.ws.malformed-window-too-small",
         "g2.wt.coalesced-header",
-        "g2.wt.fragmented-header"
-      ]
+        "g2.wt.fragmented-header",
+        "g2.wt.early-input",
+        "g2.wt.missing-window",
+        "g2.wt.denial-reply-target-refused",
+        "g5.wt.negative-wrong-secret",
+        "g5.wt.negative-not-allowlisted",
+        "g2.wt.denial-reply-target-timeout"
+      ],
+      "references": ["tcp-opening-stream"],
+      "note": "Input while the dial is pending, the missing window and the denial reply handed off before reset (relay-auth, destination-denied, target-refused, target-timeout) run on the real WebTransport carrier."
     },
     {
       "path": "packages/waffle-relay/tests/tcp-server-timeout.test.ts",
       "slice": "S1",
       "replacement": ["g2.ws.connect-timeout", "g2.ws.header-timeout"],
-      "note": "The hanging-resolution half moves to the lab DNS rows (conformance/lab)."
+      "note": "The hanging-resolution half moves to the lab DNS rows (conformance/lab).",
+      "references": ["tcp-server-timeout"]
     },
     {
       "symbol": "test:webtransport",
@@ -134,7 +151,13 @@
     {
       "symbol": "@fails-components/webtransport",
       "slice": "S7",
-      "reason": "Obsolete: the Node WebTransport addon, its trustedDependencies entry, lockfile and NOTICE paragraph"
+      "reason": "Obsolete: the Node WebTransport addon, its trustedDependencies entry, lockfile and NOTICE paragraph",
+      "references": [
+        "\"@fails-components/webtransport-transport-http3-quiche\"",
+        "\"@fails-components/webtransport@",
+        "\"@fails-components/webtransport-transport-http3-quiche@"
+      ],
+      "note": "Matches the exact package keys in package.json and their bun.lock entries."
     },
     {
       "path": "packages/waffle-relay/tests/node-close.test.ts",
@@ -302,6 +325,29 @@
       "text": "## Cloudflare Worker",
       "slice": "S7",
       "reason": "Node and Worker hosting text rewritten for the TCP-only native server"
+    }
+  ],
+  "external": [
+    {
+      "group": "guest",
+      "owner": "ShaulLavo/bun-wasm",
+      "rows": [
+        "g5.guest.pg-tls-websocket",
+        "g5.guest.pg-tls-webtransport",
+        "g5.guest.http-websocket",
+        "g5.guest.http-webtransport",
+        "g5.guest.https-websocket",
+        "g5.guest.https-webtransport"
+      ],
+      "summary": "A real bun-wasm guest in headless Chromium, through startRun({ network: { relay } }): the unmodified pg client over TLS, and HTTP and HTTPS over guest node:net and node:tls sockets, on each forced carrier. It stays in bun-wasm under Waffle's kernel-scope rule.",
+      "command": "cd <bun-wasm checkout> && bun web/tests/relay-conformance/run.ts --endpoint <relay URL> --token-secret-file <file> --policy <relay config JSON> --results <file.jsonl>",
+      "inputs": {
+        "endpoint": "The relay under test, started by this suite's launcher (either server) with the policy below",
+        "tokenSecret": "The relay's token secret, as a file; the driver mints its own v1 tokens",
+        "policy": "The relay config file the server runs with: destinations for the lab's PostgreSQL, HTTP and HTTPS targets, the driver page's origin, and the limits"
+      },
+      "results": "One CONFORMANCE_RESULTS line per row in this suite's format",
+      "requiredFor": ["S3", "S7"]
     }
   ]
 }

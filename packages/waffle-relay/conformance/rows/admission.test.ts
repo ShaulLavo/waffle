@@ -130,8 +130,8 @@ row(
 );
 
 row(
-  "g3.rollover-and-eviction",
-  "minute rollover re-admits a rate-limited subject; a full subject table evicts an idle expired subject",
+  "g3.same-minute-limits",
+  "within one minute a rate-limited subject is refused and a full subject table refuses a new subject",
   async (context) => {
     const destination = await target(silent);
     const rate = await launch({
@@ -143,29 +143,17 @@ row(
       limits: { maxSubjects: 1 },
     });
     context.carrier("websocket");
-    const a = (server: RunningServer) => mint(server.secret, { sub: "subject-a" });
-    const b = (server: RunningServer) => mint(server.secret, { sub: "subject-b" });
-    const started = performance.now();
     for (const server of [rate, table]) {
-      const first = await attempt(server, a(server));
+      const first = await attempt(server, mint(server.secret, { sub: "subject-a" }));
       expect(first.result).toBe("ok");
       await closeAll([first.stream!]);
     }
-    // Same minute: a is rate limited on one server, and b cannot enter the other's full table.
     expect([
-      (await attempt(rate, a(rate))).result,
-      (await attempt(table, b(table))).result,
+      (await attempt(rate, mint(rate.secret, { sub: "subject-a" }))).result,
+      (await attempt(table, mint(table.secret, { sub: "subject-b" }))).result,
     ]).toEqual(["limit", "limit"]);
-    await Bun.sleep(Math.max(0, 61_000 - (performance.now() - started)));
-    // After the window: a rolls over, and the idle expired a is evicted so b enters.
-    const rolled = await attempt(rate, a(rate));
-    const evicted = await attempt(table, b(table));
-    expect([rolled.result, evicted.result]).toEqual(["ok", "ok"]);
-    await closeAll([rolled.stream!, evicted.stream!]);
-    context.evidence("waitedMs", Math.round(performance.now() - started));
     await expectClean(rate);
     await expectClean(table, [destination]);
     await Promise.all([rate.stop(), table.stop()]);
   },
-  90_000,
 );

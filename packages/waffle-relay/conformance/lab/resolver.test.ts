@@ -10,9 +10,14 @@ interface Lab {
   readonly canary: string;
   readonly unreachable: string;
 }
-const labText = process.env.CONFORMANCE_LAB;
-if (!labText) throw new Error("lab rows run through conformance/lab/run.ts");
-const lab: Lab = JSON.parse(labText);
+/** Read when a row runs, so listing row IDs works outside the lab. */
+const lab: Lab = new Proxy({} as Lab, {
+  get(_, key: keyof Lab) {
+    const text = process.env.CONFORMANCE_LAB;
+    if (!text) throw new Error("lab rows run through conformance/lab/run.ts");
+    return (JSON.parse(text) as Lab)[key];
+  },
+});
 
 interface Accept {
   readonly port: number;
@@ -123,8 +128,8 @@ row(
     const result = await open(server, named("unreachable.qual.test"), { ms: 15_000 });
     const observed = result.ok ? "opened" : result.code;
     context.evidence("observed", observed);
-    if (context.divergence) expect(observed).not.toBe("target-unreachable");
-    else expect(observed).toBe("target-unreachable");
+    // Recorded TypeScript result under Bun: EHOSTUNREACH is reported as target-refused.
+    expect(observed).toBe(context.divergence ? "target-refused" : "target-unreachable");
     await expectClean(server);
     await server.stop();
   },

@@ -4,8 +4,8 @@
 import { expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
-import { basename, join } from "node:path";
-import { declaredRows, rowExists } from "./ids.ts";
+import { join } from "node:path";
+import { declaredRows } from "./ids.ts";
 
 interface Allowed {
   readonly file: string;
@@ -14,6 +14,8 @@ interface Allowed {
 }
 interface Entry {
   readonly path?: string;
+  /** Entry-specific literal matchers for references (import names, package keys). */
+  readonly references?: readonly string[];
   readonly symbol?: string;
   readonly file?: string;
   readonly text?: string;
@@ -22,10 +24,24 @@ interface Entry {
   readonly reason?: string;
   readonly allowedReferences?: readonly Allowed[];
 }
+/** Rows that run in another repository against a server this suite launches. */
+interface External {
+  readonly group: string;
+  readonly owner: string;
+  readonly rows: readonly string[];
+  readonly command: string;
+  readonly inputs: {
+    readonly endpoint: string;
+    readonly tokenSecret: string;
+    readonly policy: string;
+  };
+  readonly requiredFor: readonly string[];
+}
 interface Ledger {
   readonly currentSlice: string;
   readonly slices: readonly string[];
   readonly entries: readonly Entry[];
+  readonly external: readonly External[];
 }
 
 const root = execFileSync("git", ["rev-parse", "--show-toplevel"], {
@@ -38,15 +54,9 @@ const order = (slice: string) => ledger.slices.indexOf(slice);
 const current = order(ledger.currentSlice);
 
 const SCANNED =
-  /\.(ts|tsx|mts|cts|js|mjs|cjs|json|ya?ml|md|astro|sh|toml|service)$|(^|\/)Dockerfile$/;
-const UNSCANNED = [
-  /^plans\//,
-  /\/plans\//,
-  /^\.internal\//,
-  /CHANGELOG\.md$/,
-  /(^|\/)bun\.lock$/,
-  /package-lock\.json$/,
-];
+  /\.(ts|tsx|mts|cts|js|mjs|cjs|json|lock|ya?ml|md|astro|sh|toml|service)$|(^|\/)Dockerfile$/;
+// Lockfiles stay in scope: the addon entry retires their package keys too.
+const UNSCANNED = [/^plans\//, /\/plans\//, /^\.internal\//, /CHANGELOG\.md$/];
 
 /** Live files: tracked and new, minus the ledger, plans, working notes and history. */
 function liveFiles(): string[] {
@@ -67,12 +77,17 @@ function liveFiles(): string[] {
     );
 }
 
-/** What a reference to the entry looks like: the file stem for paths, the name for symbols. */
-function needle(entry: Entry): string | undefined {
-  if (entry.symbol) return entry.symbol;
-  if (!entry.path) return undefined;
-  const name = basename(entry.path);
-  return name.includes(".") ? name.replace(/\.(test\.)?[a-z]+$/, "") : entry.path;
+/**
+ * Literal strings that reference an entry: its repository path and package-relative path, the
+ * symbol, plus any entry-specific matchers. Never a bare file stem, which would match unrelated
+ * names such as `client` or `server`.
+ */
+export function needles(entry: Entry): string[] {
+  const own = entry.references ?? [];
+  if (entry.symbol) return [entry.symbol].concat(own);
+  if (!entry.path) return own.slice();
+  const relative = /^packages\/[^/]+\/(.+)$/.exec(entry.path)?.[1];
+  return [entry.path].concat(relative ? [relative] : [], own);
 }
 
 test("ledger entries are well formed", () => {
@@ -86,7 +101,7 @@ test("ledger entries are well formed", () => {
       `${label} needs replacement rows or a reason`,
     ).toBe(true);
     for (const id of entry.replacement ?? [])
-      expect(rowExists(rows, id), `${label}: row ${id} does not exist`).toBe(true);
+      expect(rows.has(id), `${label}: row ${id} does not exist`).toBe(true);
     for (const allowed of entry.allowedReferences ?? []) {
       expect(allowed.reason.length, `${label}: allowed reference needs a reason`).toBeGreaterThan(
         0,
@@ -96,6 +111,25 @@ test("ledger entries are well formed", () => {
         `${label}: ${allowed.file} allowance expired at ${allowed.until}`,
       ).toBeGreaterThan(current);
     }
+  }
+});
+
+test("external groups name an owner, a command, their inputs and the gates they block", () => {
+  const rows = declaredRows();
+  expect(ledger.external.length).toBeGreaterThan(0);
+  for (const group of ledger.external) {
+    expect(group.owner, group.group).toMatch(/^[\w-]+\/[\w-]+$/);
+    expect(group.owner, `${group.group} runs outside Waffle`).not.toBe("ShaulLavo/waffle");
+    expect(group.command, group.group).toContain("--results");
+    for (const input of [group.inputs.endpoint, group.inputs.tokenSecret, group.inputs.policy])
+      expect(input.length, group.group).toBeGreaterThan(0);
+    for (const flag of ["--endpoint", "--token-secret-file", "--policy"])
+      expect(group.command, `${group.group} command takes ${flag}`).toContain(flag);
+    expect(group.requiredFor.length, group.group).toBeGreaterThan(0);
+    for (const slice of group.requiredFor) expect(order(slice), slice).toBeGreaterThanOrEqual(0);
+    expect(group.rows.length, group.group).toBeGreaterThan(0);
+    // External rows are not Waffle rows: one ID, one owner.
+    for (const id of group.rows) expect(rows.has(id), `${id} is also declared here`).toBe(false);
   }
 });
 
@@ -117,12 +151,35 @@ test("retired entries are gone and unreferenced; pending entries still exist", (
       problems.push(
         `${entry.path} ${retired ? `still exists after ${entry.slice}` : `is gone before ${entry.slice}; move the entry`}`,
       );
-    if (!retired) continue;
-    const name = needle(entry)!;
+    if (!retired) {
+      // A pending entry's own matchers must hit something today, or they would prove nothing.
+      const bodies = Array.from(text.values());
+      const idle = (entry.references ?? []).filter(
+        (name) => !bodies.some((body) => body.includes(name)),
+      );
+      for (const name of idle)
+        problems.push(`matcher ${name} for pending ${entry.path ?? entry.symbol} matches nothing`);
+      continue;
+    }
     const allowed = new Set((entry.allowedReferences ?? []).map((reference) => reference.file));
-    for (const [file, body] of text)
-      if (body.includes(name) && !allowed.has(file))
-        problems.push(`${file} references retired ${name}`);
+    const live = Array.from(text).filter(([file]) => !allowed.has(file));
+    for (const name of needles(entry))
+      problems.push(
+        ...live
+          .filter(([, body]) => body.includes(name))
+          .map(([file]) => `${file} references retired ${name}`),
+      );
   }
   expect(problems).toEqual([]);
 }, 60_000);
+
+test("matchers are exact: no bare file stems, and lockfiles are scanned", () => {
+  expect(needles({ path: "packages/waffle-relay/src/client.ts", slice: "S7" })).toEqual([
+    "packages/waffle-relay/src/client.ts",
+    "src/client.ts",
+  ]);
+  expect(liveFiles()).toContain("bun.lock");
+  const addon = ledger.entries.find((entry) => entry.symbol === "@fails-components/webtransport");
+  const lock = readFileSync(join(root, "bun.lock"), "utf8");
+  expect(needles(addon!).some((name) => lock.includes(name))).toBe(true);
+});
