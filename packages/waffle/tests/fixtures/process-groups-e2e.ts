@@ -51,7 +51,7 @@ export async function runScenario(
     }
     const { exit, stdout } = await runtime.run(path, [], {
       stdout: { limitBytes: 4096 },
-      stderr: { limitBytes: 4096, onChunk: () => opened.resolve() },
+      stderr: { limitBytes: 4096, onChunk: () => void opened.resolve() },
     });
     if (exit?.kind !== "exited" || exit.code !== 0)
       throw new Error(`${path} ended with ${JSON.stringify(exit)}`);
