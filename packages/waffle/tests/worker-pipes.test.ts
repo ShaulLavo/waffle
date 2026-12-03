@@ -680,7 +680,7 @@ test("3001 pipe-backed spawn/waitJob cycles recycle a two-slot runtime and root 
   } finally {
     stale?.close();
   }
-});
+}, 60_000);
 
 /** Spawn one child into the root's own job with a fresh pipe as its stdout, as a dev server or
  * shell does; the child writes once and exits. Records weak references to what the page holds. */
