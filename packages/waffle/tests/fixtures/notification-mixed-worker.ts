@@ -188,6 +188,10 @@ async function run(
     globalThis.postMessage({ stage: { deadline: deadlineHandle } });
     // Each native wait must ask only for the time left before the absolute deadline. How late the
     // OS then wakes the Worker is not checked: macOS Chromium overshot by up to 130 ms.
+    // A no-wait "not-equal" is accepted when a sample taken after the call shows a change. In
+    // "timer" mode the page writes Data right after the Head that wakes this loop, so that later
+    // sample can show Data even after a false "not-equal"; the "held" and "head-early" modes
+    // publish nothing during the retries, so they decide that case deterministically.
     let turns = 0;
     while (performance.now() < deadline) {
       const first = recordedWaits.length;
