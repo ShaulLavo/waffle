@@ -4,6 +4,7 @@ import type { VfsLockManager } from "./locks.js";
 import { assertWritableMount } from "./permissions.js";
 import {
   BLOCK_SIZE,
+  type AppliedMutation,
   type CallerContext,
   type CommitReceipt,
   type ContentRoot,
@@ -18,6 +19,7 @@ import {
   type OpenOptions,
   type PathStat,
   type SyncResult,
+  type WriteWatermark,
 } from "./types.js";
 import type { MutationWatchEvent } from "./watch.js";
 
@@ -686,13 +688,13 @@ async function streamWriteToOfd(
     ? (await shared.mount.driver.getattr(caller, shared.inode)).size
     : (explicitOffset ?? shared.offset);
   let totalAccepted = 0;
-  let lastMutationSeq = 0n;
-  let lastInode: InodeRecord | undefined;
-  let mutated = false;
+  let lastApplied: AppliedMutation | undefined;
+  const earlierPrefixes: EarlierWritePrefixes | undefined = shared.syncOnWrite ? [] : undefined;
 
   while (true) {
     const chunk = await pullFrame();
     if (!chunk || chunk.byteLength === 0) break;
+    const afterWrite = earlierPrefixes ? lastApplied?.writeWatermark : undefined;
     let applied;
     try {
       applied = await host.runSerializedMutation(() =>
@@ -702,6 +704,7 @@ async function streamWriteToOfd(
           offset: baseOffset + BigInt(totalAccepted),
           bytes: chunk,
           append: false,
+          afterWrite,
         }),
       );
     } catch (err) {
@@ -709,20 +712,30 @@ async function streamWriteToOfd(
       throw err;
     }
     const count = applied.bytesWritten ?? 0;
-    totalAccepted += count;
-    if (explicitOffset === undefined) shared.offset = baseOffset + BigInt(totalAccepted);
     if (applied.inode && count > 0 && !applied.noMutation) {
-      // Immediately advance namespaceEpoch whenever a live inode mutates so cached stats never lag!
+      if (earlierPrefixes && lastApplied && afterWrite && afterWrite !== applied.writeWatermark) {
+        // With one barrier in flight, all epochs older than these two have landed.
+        earlierPrefixes[1] = earlierPrefixes[0];
+        earlierPrefixes[0] = {
+          applied: lastApplied,
+          written: totalAccepted,
+          watermark: afterWrite,
+        };
+      }
       host.notifyNamespaceChange();
-      lastMutationSeq = applied.mutationSeq;
-      lastInode = applied.inode;
-      mutated = true;
+      lastApplied = applied;
+    }
+    totalAccepted += count;
+    if (!earlierPrefixes && explicitOffset === undefined) {
+      shared.offset = baseOffset + BigInt(totalAccepted);
     }
     if (count < chunk.byteLength) break;
   }
 
-  await finalizeFramedWrite(host, shared, mutated, lastInode, lastMutationSeq);
-  return totalAccepted;
+  return finishFramedWrite(host, shared, lastApplied, totalAccepted, earlierPrefixes, {
+    baseOffset,
+    explicitOffset,
+  });
 }
 
 async function stageAndPublishRegularWrite(
@@ -773,30 +786,74 @@ async function writeDeviceFramed(
   return total;
 }
 
-async function finalizeFramedWrite(
+interface DurableWritePrefix {
+  readonly applied: AppliedMutation;
+  readonly written: number;
+  readonly watermark: WriteWatermark;
+}
+
+type EarlierWritePrefixes = [newest?: DurableWritePrefix, older?: DurableWritePrefix];
+
+async function finishFramedWrite(
   host: OfdHost,
   shared: SharedOfdState,
-  mutated: boolean,
-  lastInode: InodeRecord | undefined,
-  lastMutationSeq: bigint,
-): Promise<void> {
-  if (mutated && lastInode) {
-    await host.emitWatchMutation({
-      mountId: shared.mount.id,
-      driver: shared.mount.driver,
-      mutation: lastMutationSeq,
-      kind: "modify",
-      entryKind: lastInode.kind,
-      file: lastInode.fileIdentity,
-      inode: shared.inode,
-    });
+  lastApplied: AppliedMutation | undefined,
+  totalAccepted: number,
+  earlierPrefixes: EarlierWritePrefixes | undefined,
+  offset: { readonly baseOffset: bigint; readonly explicitOffset: bigint | undefined },
+): Promise<number> {
+  if (!lastApplied) return totalAccepted;
+  if (!earlierPrefixes) {
+    await emitWriteMutation(host, shared, lastApplied);
+    return totalAccepted;
   }
-  if (shared.syncOnWrite && mutated) {
-    const synced = await shared.mount.driver.sync(lastMutationSeq);
-    if (synced.kind === "durable") {
-      await host.emitWatchDurable(shared.mount.driver, synced);
+  const { applied, written, synced } = await syncFramedWrite(
+    shared.mount.driver,
+    lastApplied,
+    totalAccepted,
+    earlierPrefixes,
+  );
+  if (offset.explicitOffset === undefined) shared.offset = offset.baseOffset + BigInt(written);
+  await emitWriteMutation(host, shared, applied);
+  if (synced.kind === "durable") await host.emitWatchDurable(shared.mount.driver, synced);
+  return written;
+}
+
+async function syncFramedWrite(
+  driver: FilesystemDriver,
+  applied: AppliedMutation,
+  written: number,
+  earlierPrefixes: readonly (DurableWritePrefix | undefined)[],
+): Promise<{ applied: AppliedMutation; written: number; synced: SyncResult }> {
+  try {
+    const synced = await driver.sync(applied.writeWatermark ?? applied.mutationSeq);
+    return { applied, written, synced };
+  } catch (error) {
+    // A prefix from an earlier epoch has already crossed its barrier or rolled back.
+    for (const prefix of earlierPrefixes) {
+      if (!prefix) break;
+      const synced = await prefix.watermark.outcome.catch(() => undefined);
+      if (synced) return { applied: prefix.applied, written: prefix.written, synced };
     }
+    throw error;
   }
+}
+
+async function emitWriteMutation(
+  host: OfdHost,
+  shared: SharedOfdState,
+  applied: AppliedMutation,
+): Promise<void> {
+  if (!applied.inode) return;
+  await host.emitWatchMutation({
+    mountId: shared.mount.id,
+    driver: shared.mount.driver,
+    mutation: applied.mutationSeq,
+    kind: "modify",
+    entryKind: applied.inode.kind,
+    file: applied.inode.fileIdentity,
+    inode: shared.inode,
+  });
 }
 
 async function writeToOfd(
@@ -817,7 +874,7 @@ async function writeToOfd(
   const useAppend = explicitOffset === undefined && (shared.append || forceAppend);
   const offset = explicitOffset ?? shared.offset;
 
-  const { written, mutationSeq } = await host.runSerializedMutation(async () => {
+  const applied = await host.runSerializedMutation(async () => {
     const applied = await shared.mount.driver.apply(caller, {
       kind: "write",
       inode: shared.inode,
@@ -826,28 +883,19 @@ async function writeToOfd(
       append: useAppend,
     });
     const count = applied.bytesWritten ?? 0;
-    if (explicitOffset === undefined) {
+    if (!shared.syncOnWrite && explicitOffset === undefined) {
       shared.offset = applied.newOffset ?? shared.offset + BigInt(count);
     }
-    if (applied.inode && count > 0 && !applied.noMutation) {
-      await host.emitWatchMutation({
-        mountId: shared.mount.id,
-        driver: shared.mount.driver,
-        mutation: applied.mutationSeq,
-        kind: "modify",
-        entryKind: applied.inode.kind,
-        file: applied.inode.fileIdentity,
-        inode: shared.inode,
-      });
-    }
-    return { written: count, mutationSeq: applied.mutationSeq };
+    if (count > 0 && !applied.noMutation) await emitWriteMutation(host, shared, applied);
+    return applied;
   });
 
-  if (shared.syncOnWrite) {
-    const synced = await shared.mount.driver.sync(mutationSeq);
-    if (synced.kind === "durable") {
-      await host.emitWatchDurable(shared.mount.driver, synced);
-    }
+  const written = applied.bytesWritten ?? 0;
+  if (!shared.syncOnWrite) return written;
+  const synced = await shared.mount.driver.sync(applied.writeWatermark ?? applied.mutationSeq);
+  if (synced.kind === "durable") await host.emitWatchDurable(shared.mount.driver, synced);
+  if (explicitOffset === undefined) {
+    shared.offset = applied.newOffset ?? shared.offset + BigInt(written);
   }
   return written;
 }

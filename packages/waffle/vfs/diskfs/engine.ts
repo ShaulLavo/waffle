@@ -18,6 +18,7 @@ import {
   type PreparedMutation,
   type ReadlinkResult,
   type VolumeId,
+  type WriteWatermark,
 } from "../types.js";
 import { DiskfsAllocator, type AllocatorSnapshot } from "./allocator.js";
 import { CowBTree, type BTreeStorage } from "./btree.js";
@@ -475,15 +476,23 @@ export class DiskfsDriver implements FilesystemDriver {
   async apply(_context: CallerContext, tx: PreparedMutation): Promise<AppliedMutation> {
     this.assertAdmissible();
     return this.runSerializedCommit(async () => {
-      this.assertWritable();
-      const run = () => this.withOpRollback(() => applyDiskfsMutation(this.mutationHost(), tx));
       try {
-        return await run();
+        return await this.applyMutation(tx);
       } catch (error) {
         if (!(await this.gcSchedule?.collectBeforeRetry(error))) throw error;
       }
-      return run();
+      return this.applyMutation(tx);
     });
+  }
+
+  private applyMutation(tx: PreparedMutation): Promise<AppliedMutation> {
+    this.assertWritable();
+    const apply = () => this.withOpRollback(() => applyDiskfsMutation(this.mutationHost(), tx));
+    const prior = tx.kind === "write" ? tx.afterWrite : undefined;
+    if (prior && prior !== this.working && prior !== this.barrier?.epoch) {
+      return prior.outcome.then(apply);
+    }
+    return apply();
   }
 
   private mutationHost(): DiskfsMutationHost {
@@ -495,6 +504,7 @@ export class DiskfsDriver implements FilesystemDriver {
       allocEntrySeq: () => this.allocIncarnation(),
       nextMutationSeq: () => ++this.mutationSeq,
       currentMutationSeq: () => this.mutationSeq,
+      writeWatermark: this.working,
       markDirty: () => {
         this.dirty = true;
       },
@@ -517,11 +527,13 @@ export class DiskfsDriver implements FilesystemDriver {
 
   /**
    * Single commit coordinator. Freezes the dirty epoch on the commit chain, then waits for its
-   * root barrier off the chain, so mutations keep running while storage flushes. Resolves only
-   * once a barrier covering every mutation applied before this call reached the chain has landed.
+   * root barrier off the chain, so mutations keep running while storage flushes. A concrete write
+   * waits for its own epoch. A whole-volume sync picks its target when it reaches the chain.
    */
-  async sync(_throughMutation: bigint): Promise<CommitReceipt> {
-    this.assertSyncable();
+  async sync(throughMutation: bigint | WriteWatermark): Promise<CommitReceipt> {
+    const exact = typeof throughMutation === "bigint" ? undefined : throughMutation;
+    if (exact && exact !== this.working) return this.awaitEpoch(exact);
+    if (!exact) this.assertSyncable();
     if (this.readOnlyDriver) {
       return {
         kind: "durable",
@@ -531,7 +543,7 @@ export class DiskfsDriver implements FilesystemDriver {
       };
     }
     const rollbacksAtCall = this.rollbacks;
-    let target: Epoch | undefined;
+    let target: Epoch | undefined = exact && this.working;
     for (;;) {
       const pending = target;
       const turn = this.runSerializedCommit(() => this.syncStep(rollbacksAtCall, pending));
@@ -601,7 +613,7 @@ export class DiskfsDriver implements FilesystemDriver {
    * Off the chain. A failed barrier still needs its rollback, which runs on the chain before the
    * caller sees the error; an epoch a pre-barrier failure discarded has already rolled back.
    */
-  private async awaitEpoch(epoch: Epoch): Promise<CommitReceipt> {
+  private async awaitEpoch(epoch: WriteWatermark): Promise<CommitReceipt> {
     try {
       return await epoch.outcome;
     } catch (err) {

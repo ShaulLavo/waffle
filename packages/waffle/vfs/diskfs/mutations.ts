@@ -11,6 +11,7 @@ import {
   type InodeRecord,
   type ParentLink,
   type PreparedMutation,
+  type WriteWatermark,
 } from "../types.js";
 import type { BTreeEntry, CowBTree } from "./btree.js";
 import {
@@ -43,6 +44,7 @@ export interface DiskfsMutationHost {
   allocEntrySeq(): bigint;
   nextMutationSeq(): bigint;
   currentMutationSeq(): bigint;
+  readonly writeWatermark: WriteWatermark;
   markDirty(): void;
   requireInode(ino: InodeId): Promise<DiskInode>;
   requireDirectory(ino: InodeId): Promise<DiskInode>;
@@ -619,6 +621,7 @@ async function applyWrite(
   host.markDirty();
   return {
     mutationSeq: seq,
+    writeWatermark: host.writeWatermark,
     inode: host.toRecord(node),
     bytesWritten: len,
     newOffset: endOffset,
