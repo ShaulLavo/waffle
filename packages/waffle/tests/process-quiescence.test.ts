@@ -11,6 +11,7 @@ import {
 import { createTestVfsIdentity as createFilesystemIdentity } from "./vfs-test-fs.js";
 import { FilesystemSection } from "../core/filesystem-section.js";
 import {
+  reapVfsIdentity,
   revokeVfsIdentity as revokeFilesystem,
   waitForVfsQuiescence as waitForFilesystemQuiescence,
 } from "../vfs/runtime-bridge.js";
@@ -190,6 +191,16 @@ for (const failure of ["throw", "reject"] as const)
         supervisor.dispose();
       }
     });
+
+test("a revoke after a reap keeps the abandoned section released", async () => {
+  const identity = createFilesystemIdentity();
+  new FilesystemSection(identity).enter();
+  reapVfsIdentity(identity);
+  revokeFilesystem(identity);
+  await waitForFilesystemQuiescence(identity);
+  expect(Atomics.load(new Int32Array(identity.sections), 0)).toBe(1);
+  expect(Atomics.load(new Int32Array(identity.revocations.at(-1)!), 0)).toBe(2);
+});
 
 test("safe logical exit never waits for the custom handle's physical stop promise", async () => {
   const stopping = deferred<void>();

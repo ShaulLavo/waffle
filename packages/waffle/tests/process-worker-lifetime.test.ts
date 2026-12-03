@@ -2,12 +2,7 @@ import { expect, test } from "bun:test";
 import { createRuntime } from "../runtime.js";
 import { DescriptorTable } from "../core/descriptors.js";
 import { WorkerProcessClient, createWorkerProcessTransport } from "../proc/worker-client.js";
-
-// A one-page, no-import Preview 1 module with an empty _start function.
-const source = new Uint8Array([
-  0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 96, 0, 0, 3, 2, 1, 0, 5, 3, 1, 0, 1, 7, 19, 2, 6, 109, 101,
-  109, 111, 114, 121, 2, 0, 6, 95, 115, 116, 97, 114, 116, 0, 0, 10, 4, 1, 2, 0, 11,
-]);
+import { preview1CommandModule } from "./fixtures/preview1-command.js";
 
 const workerUrl = new URL("../browser/preview1-worker.ts", import.meta.url).href;
 
@@ -24,7 +19,7 @@ async function runChild(runtime: ReturnType<typeof createRuntime>): Promise<void
     );
     runtime.registerProgram("/bin/fixture", {
       adapter: "fixture",
-      module: new WebAssembly.Module(source),
+      module: preview1CommandModule,
       cooperative: true,
     });
     const service = await runtime.processes();

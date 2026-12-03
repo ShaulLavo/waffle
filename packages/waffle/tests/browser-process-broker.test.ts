@@ -47,6 +47,7 @@ import {
   readOutcome,
 } from "../proc/outcome.js";
 import { PipeEndpoint, PipeErrno, PipePublicationRegistry } from "../proc/pipes.js";
+import { claimBootstrap } from "../core/control/bootstrap-claim.ts";
 import { WorkerPipeHost, type WorkerPipeBroker } from "../proc/worker-pipes.js";
 
 function chargedRegistry(
@@ -62,6 +63,19 @@ function chargedRegistry(
         maximum: bytes(maximum),
       }),
   });
+}
+
+/** A process table whose registry holds one interruptible empty-module `fixture` executable. */
+function interruptibleFixtureProcesses() {
+  const identities = new ProcessIdentityAllocator(),
+    table = new ProcessTable(identities),
+    registry = new ExecutableRegistry();
+  registry.register("fixture", {
+    adapter: "fixture",
+    module: new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])),
+    interruptible: true,
+  });
+  return { identities, table, registry };
 }
 
 function unusedFilesystem(): ProcessFilesystem {
@@ -113,6 +127,39 @@ function pipeClientFixture(
       prepare?.(host, pid) ?? { data: { filesystem: createFilesystemIdentity() } },
   });
   return { root, messages, descriptors, client };
+}
+
+/** A runtime root client whose descriptor codec is never used; spawn notices land in `notices`. */
+function adoptedRootClientFixture(
+  identities: ProcessIdentityAllocator,
+  capacity: number,
+  prepareSpawn?: ConstructorParameters<typeof WorkerProcessClient>[0]["prepareSpawn"],
+) {
+  const root = createWorkerProcessTransport({
+    pid: identities.pid(),
+    job: identities.job(),
+    identity: identities.buffer,
+    capacity,
+  });
+  root.data = { filesystem: createFilesystemIdentity() };
+  const descriptors = new DescriptorTable(),
+    notices: WorkerProcessMessage[] = [];
+  const client = new WorkerProcessClient({
+    transport: root,
+    descriptors,
+    codec: {
+      export() {
+        throw new Error("unused");
+      },
+      import() {
+        throw new Error("unused");
+      },
+      discard() {},
+    },
+    prepareSpawn,
+    postMessage: (message) => notices.push(message),
+  });
+  return { root, descriptors, notices, client };
 }
 
 test("one browser process owner admits multiple roots with shared monotonically allocated identities", async () => {
@@ -940,31 +987,12 @@ for (const operation of ["states", "revoke"] as const)
         throw new Error("unused");
       },
     });
-    const root = createWorkerProcessTransport({
-      pid: identities.pid(),
-      job: identities.job(),
-      identity: identities.buffer,
-      capacity: 2,
-    });
-    root.data = { filesystem: createFilesystemIdentity() };
-    const descriptors = new DescriptorTable(),
-      messages: WorkerProcessMessage[] = [];
-    const client = new WorkerProcessClient({
-      transport: root,
+    const {
+      root,
       descriptors,
-      codec: {
-        export() {
-          throw new Error("unused");
-        },
-        import() {
-          throw new Error("unused");
-        },
-        discard() {},
-      },
-      postMessage(message) {
-        messages.push(message);
-      },
-    });
+      notices: messages,
+      client,
+    } = adoptedRootClientFixture(identities, 2);
     let load: ReturnType<typeof spyOn> | undefined;
     try {
       await broker.adoptRuntimeRoot(root, { memory: [] });
@@ -1034,31 +1062,7 @@ test("suspension still fences and stops every consumer when a Worker collects a 
       throw new Error("unused");
     },
   });
-  const root = createWorkerProcessTransport({
-    pid: identities.pid(),
-    job: identities.job(),
-    identity: identities.buffer,
-    capacity: 2,
-  });
-  root.data = { filesystem: createFilesystemIdentity() };
-  const descriptors = new DescriptorTable(),
-    notices: WorkerProcessMessage[] = [];
-  const client = new WorkerProcessClient({
-    transport: root,
-    descriptors,
-    codec: {
-      export() {
-        throw new Error("unused");
-      },
-      import() {
-        throw new Error("unused");
-      },
-      discard() {},
-    },
-    postMessage(message) {
-      notices.push(message);
-    },
-  });
+  const { root, descriptors, notices, client } = adoptedRootClientFixture(identities, 2);
   let load: ReturnType<typeof spyOn> | undefined;
   try {
     await broker.adoptRuntimeRoot(root, {
@@ -1120,14 +1124,7 @@ test("suspension still fences and stops every consumer when a Worker collects a 
 });
 
 test("suspension skips consumed shared outcomes still retained in completed host records", async () => {
-  const identities = new ProcessIdentityAllocator(),
-    table = new ProcessTable(identities),
-    registry = new ExecutableRegistry();
-  registry.register("fixture", {
-    adapter: "fixture",
-    module: new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])),
-    interruptible: true,
-  });
+  const { identities, table, registry } = interruptibleFixtureProcesses();
   let stopped = 0,
     retired = 0;
   const diagnostics: unknown[] = [];
@@ -1142,32 +1139,9 @@ test("suspension skips consumed shared outcomes still retained in completed host
       return { terminate() {} };
     },
   });
-  const root = createWorkerProcessTransport({
-    pid: identities.pid(),
-    job: identities.job(),
-    identity: identities.buffer,
-    capacity: 2,
-  });
-  root.data = { filesystem: createFilesystemIdentity() };
-  const descriptors = new DescriptorTable(),
-    notices: WorkerProcessMessage[] = [];
-  const client = new WorkerProcessClient({
-    transport: root,
-    descriptors,
-    codec: {
-      export() {
-        throw new Error("unused");
-      },
-      import() {
-        throw new Error("unused");
-      },
-      discard() {},
-    },
-    prepareSpawn: () => ({ data: { filesystem: createFilesystemIdentity() } }),
-    postMessage(message) {
-      notices.push(message);
-    },
-  });
+  const { root, descriptors, notices, client } = adoptedRootClientFixture(identities, 2, () => ({
+    data: { filesystem: createFilesystemIdentity() },
+  }));
   try {
     await broker.adoptRuntimeRoot(root, {
       memory: [],
@@ -1223,31 +1197,7 @@ for (const phase of ["publication", "outcome snapshot"] as const)
         throw new Error("unused");
       },
     });
-    const root = createWorkerProcessTransport({
-      pid: identities.pid(),
-      job: identities.job(),
-      identity: identities.buffer,
-      capacity: 3,
-    });
-    root.data = { filesystem: createFilesystemIdentity() };
-    const descriptors = new DescriptorTable(),
-      notices: WorkerProcessMessage[] = [];
-    const client = new WorkerProcessClient({
-      transport: root,
-      descriptors,
-      codec: {
-        export() {
-          throw new Error("unused");
-        },
-        import() {
-          throw new Error("unused");
-        },
-        discard() {},
-      },
-      postMessage(message) {
-        notices.push(message);
-      },
-    });
+    const { root, descriptors, notices, client } = adoptedRootClientFixture(identities, 3);
     let guard: ReturnType<typeof spyOn> | undefined;
     try {
       await broker.adoptRuntimeRoot(root, { memory: [] });
@@ -1318,14 +1268,7 @@ for (const phase of ["publication", "outcome snapshot"] as const)
   });
 
 test("a completed runtime root retains queued background descendants until their job is reaped", async () => {
-  const identities = new ProcessIdentityAllocator(),
-    table = new ProcessTable(identities),
-    registry = new ExecutableRegistry();
-  registry.register("fixture", {
-    adapter: "fixture",
-    module: new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])),
-    interruptible: true,
-  });
+  const { identities, table, registry } = interruptibleFixtureProcesses();
   let retired = 0,
     launches = 0;
   const broker = new BrowserProcessBroker({
@@ -1438,7 +1381,9 @@ for (const terminal of ["cleanup-error", "exit", "error"] as const)
       constructor() {
         workers.push(this);
       }
-      postMessage() {}
+      postMessage(request: import("../browser/worker.js").RuntimeWorkerRequest) {
+        claimBootstrap(request.runtimeProcess);
+      }
       terminate() {
         this.terminations++;
       }
@@ -1447,14 +1392,7 @@ for (const terminal of ["cleanup-error", "exit", "error"] as const)
       }
     }
     globalThis.Worker = FakeWorker as unknown as typeof Worker;
-    const identities = new ProcessIdentityAllocator(),
-      table = new ProcessTable(identities),
-      registry = new ExecutableRegistry();
-    registry.register("fixture", {
-      adapter: "fixture",
-      module: new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])),
-      interruptible: true,
-    });
+    const { identities, table, registry } = interruptibleFixtureProcesses();
     let releaseFence!: () => void,
       reaped = 0;
     const fence = new Promise<void>((resolve) => {
@@ -1693,6 +1631,7 @@ for (const failure of ["first-import", "error-event", "running-error"] as const)
       }
       postMessage(request: import("../browser/worker.js").RuntimeWorkerRequest) {
         this.request = request;
+        claimBootstrap(request.runtimeProcess);
       }
       terminate() {}
       emit(data: unknown) {
@@ -1836,6 +1775,7 @@ for (const activation of ["lazy", "eager"] as const)
         terminations = 0;
         postMessage(request: import("../browser/worker.js").RuntimeWorkerRequest) {
           workers.set(workerProcessState(request.runtimeProcess!).pid, this);
+          claimBootstrap(request.runtimeProcess);
         }
         terminate() {
           this.terminations++;
@@ -2056,8 +1996,9 @@ for (const completion of [
         if (completion === "constructor-failure") throw new Error("worker constructor failed");
         workers.push(this);
       }
-      postMessage() {
+      postMessage(request: import("../browser/worker.js").RuntimeWorkerRequest) {
         if (completion === "post-failure") throw new Error("post failed");
+        claimBootstrap(request.runtimeProcess);
       }
       terminate() {
         events.push("terminate");
@@ -2067,14 +2008,7 @@ for (const completion of [
       }
     }
     globalThis.Worker = FakeWorker as unknown as typeof Worker;
-    const identities = new ProcessIdentityAllocator(),
-      table = new ProcessTable(identities),
-      registry = new ExecutableRegistry();
-    registry.register("fixture", {
-      adapter: "fixture",
-      module: new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])),
-      interruptible: true,
-    });
+    const { identities, table, registry } = interruptibleFixtureProcesses();
     const broker = new BrowserProcessBroker({
       reservations: testReservations(),
       identities,
@@ -2115,7 +2049,8 @@ for (const completion of [
           cleanup() {
             events.push("cleanup");
           },
-          onMessage(_message, context) {
+          onMessage(message, context) {
+            if ((message as { type?: unknown }).type === "phase") return;
             context.fail(new TypeError("host dispatch failed"));
           },
           request: { module: context.module, args: context.request.argv, env: context.request.env },
@@ -2198,6 +2133,98 @@ for (const completion of [
     }
   });
 }
+
+// Suspension revokes a generic guest's filesystem itself; this guest has no notification bridge.
+for (const [ending, started] of [
+  ["killed", false],
+  ["killed", true],
+  ["suspended", false],
+] as const)
+  test(`a ${ending} guest Worker that ${started ? "reported" : "never reported"} its start ${started ? "keeps the fenced stop order" : "is terminated before its ports' peers are released"}`, async () => {
+    const previousWorker = globalThis.Worker;
+    const events: string[] = [];
+    const workers: FakeWorker[] = [];
+    const channels: MessagePort[] = [];
+    // Only the guest's connected filesystem identity counts; dispose revokes the root's too.
+    const guests = new Set<object>();
+    class FakeWorker {
+      onmessage: ((event: MessageEvent) => void) | null = null;
+      onerror: ((event: ErrorEvent) => void) | null = null;
+      constructor() {
+        workers.push(this);
+      }
+      postMessage(request: import("../browser/worker.js").RuntimeWorkerRequest) {
+        if (started) claimBootstrap(request.runtimeProcess);
+      }
+      terminate() {
+        events.push("terminate");
+      }
+    }
+    globalThis.Worker = FakeWorker as unknown as typeof Worker;
+    const { identities, table, registry } = interruptibleFixtureProcesses();
+    const broker = new BrowserProcessBroker({
+      reservations: testReservations(),
+      identities,
+      table,
+      registry,
+      onError() {},
+      filesystem: {
+        connect(identity) {
+          guests.add(identity);
+          const { client, server } = connectFilesystemIdentity(identity);
+          channels.push(client.port, server.port);
+          return client;
+        },
+        revoke(identity) {
+          if (guests.has(identity)) events.push("revoke");
+        },
+        reap(identity) {
+          if (guests.has(identity)) events.push("reap");
+        },
+        async quiesce(identity) {
+          if (guests.has(identity)) events.push("quiesce");
+        },
+      },
+      launch: (context) =>
+        broker.launchWorker(context, {
+          worker: "http://localhost/fixture-worker.js",
+          request: { module: context.module, args: context.request.argv, env: context.request.env },
+        }),
+    });
+    const { root, messages, descriptors, client } = pipeClientFixture(identities);
+    try {
+      await broker.adoptRuntimeRoot(root, { memory: [] });
+      const { pid, supervisor } = await startFixtureChild({ broker, parent: client, messages });
+      if (ending === "suspended") await broker.dispose();
+      else {
+        await broker.kill(pid, 2);
+        await supervisor.waitForExit(root.pid, pid);
+      }
+      const cap = performance.now() + 5_000;
+      while (!events.includes("terminate") && performance.now() < cap)
+        await new Promise<void>((resolve) => setTimeout(resolve, 1));
+      const terminated = events.indexOf("terminate");
+      const released = events.findIndex((event) => event !== "terminate");
+      expect(terminated).toBeGreaterThanOrEqual(0);
+      expect(released).toBeGreaterThanOrEqual(0);
+      // Started: revoke and the fence come first. Never started: nothing is released before
+      // terminate, and its filesystem identity is reaped rather than joined.
+      if (started) expect(released).toBeLessThan(terminated);
+      else expect(terminated).toBe(0);
+      if (!started && ending === "killed") {
+        expect(events).toContain("reap");
+        expect(events).not.toContain("quiesce");
+      }
+    } finally {
+      try {
+        descriptors.dispose();
+        await broker.dispose();
+      } finally {
+        for (const port of channels) port.close();
+        globalThis.Worker = previousWorker;
+      }
+    }
+  });
 
 for (const controllerStop of [false, true])
   test(`an external asynchronous handle keeps cleanup authority until physical settlement (controller stop=${controllerStop})`, async () => {
@@ -3825,6 +3852,7 @@ for (const bounded of [false, true])
         }
         postMessage(request: import("../browser/worker.js").RuntimeWorkerRequest) {
           this.request = request;
+          claimBootstrap(request.runtimeProcess);
         }
         terminate() {}
         emit(data: unknown) {

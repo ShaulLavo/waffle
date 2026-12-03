@@ -45,8 +45,10 @@ export async function createPreview1Network(
   const network = await runtime.network();
   const ring = createRing();
   const channel = new MessageChannel();
+  let serving = true;
   let disposed = false;
   const close = () => {
+    serving = false;
     if (disposed) return;
     disposed = true;
     channel.port1.close();
@@ -56,17 +58,16 @@ export async function createPreview1Network(
     const helper = network.createHelper({
       ring,
       connect,
+      // Revocation only stops serving. The port's peer closes in dispose(), which the process
+      // broker calls once the guest can no longer be entangling the port it was handed.
       owner: owner && {
         pid: owner.pid,
         job: owner.job,
         cgroup: owner.cgroup,
         registerRevocation: (hook) =>
           owner.registerRevocation(() => {
-            try {
-              close();
-            } finally {
-              hook();
-            }
+            serving = false;
+            hook();
           }),
       },
       fetch: async () => {
@@ -74,7 +75,7 @@ export async function createPreview1Network(
       },
     });
     channel.port1.onmessage = ({ data }: MessageEvent<NetRequest>) => {
-      if (disposed) return;
+      if (!serving) return;
       helper.handle(data);
     };
     return {

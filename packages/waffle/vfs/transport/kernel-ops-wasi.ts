@@ -1,6 +1,6 @@
 import { validateRenameTrailingSlash, type RetainedDirRef } from "../engine-helpers.js";
 import { Errno, VfsErrnoError } from "../errno.js";
-import { FD_RIGHT_READ, FD_RIGHT_STAT, type CanonicalOfd } from "../kernel/index.js";
+import { FD_RIGHT_STAT, type CanonicalOfd } from "../kernel/index.js";
 import {
   fchmodOpenFile,
   fsetTimesOpenFile,
@@ -89,7 +89,7 @@ async function withDirFd<T>(
     return host.processTable.withCwdRef(pid, fn);
   }
   const proc = host.processTable.requireProcess(pid);
-  const entry = proc.fds.require(dirFd, FD_RIGHT_READ);
+  const entry = proc.fds.require(dirFd, FD_RIGHT_STAT);
   const ofd = entry.ofd;
   const dirRef = extractDirRef(ofd);
   ofd.pinIo();

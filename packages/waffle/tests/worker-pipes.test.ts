@@ -78,6 +78,28 @@ function pairFixture(
   cleanups.push(() => broker.dispose());
   return { transport, messages, registry, broker, host };
 }
+/** A host pipe reader exported from process 1, imported into process 2, then closed in process 1. */
+function inheritedReaderFixture(relay: "auto" | "manual") {
+  const f = pairFixture(relay);
+  const [reader, writer] = f.host.createPipe();
+  const source = new DescriptorTable();
+  cleanups.push(() => source.dispose());
+  const fd = source.open(reader, 3n, 3n);
+  f.registry.registerProcess(2);
+  const token = f.host.codec().export(source.get(fd)!, 2);
+  const target = new DescriptorTable();
+  cleanups.push(() => {
+    target.dispose();
+    writer.close();
+  });
+  target.add(f.broker.codec().import(structuredClone(token), 2), {
+    rightsBase: 3n,
+    rightsInheriting: 3n,
+  });
+  const inherited = target.get(0)!.resource as PipeEndpoint;
+  source.close(fd);
+  return { broker: f.broker, writer, inherited };
+}
 function processFixture(cellsPerProcess = 32, processCapacity = 16) {
   const pair = pairFixture("manual", cellsPerProcess, processCapacity);
   const executableRegistry = new ExecutableRegistry();
@@ -352,52 +374,18 @@ test("shared pipe tokens reject imports into the wrong process", () => {
 });
 
 test("broker owns relay pumping for readers inherited into another process", () => {
-  const f = pairFixture();
-  const [reader, writer] = f.host.createPipe();
-  const source = new DescriptorTable();
-  cleanups.push(() => source.dispose());
-  const fd = source.open(reader, 3n, 3n);
-  f.registry.registerProcess(2);
-  const token = f.host.codec().export(source.get(fd)!, 2);
-  const target = new DescriptorTable();
-  cleanups.push(() => {
-    target.dispose();
-    writer.close();
-  });
-  target.add(f.broker.codec().import(structuredClone(token), 2), {
-    rightsBase: 3n,
-    rightsInheriting: 3n,
-  });
-  const inherited = target.get(0)!.resource as PipeEndpoint;
-  source.close(fd);
+  const { broker, writer, inherited } = inheritedReaderFixture("manual");
   expect(writer.tryWrite([encoder.encode("relay")])).toBe(5);
   expect(output(inherited)).toBe(-PipeErrno.AGAIN);
-  f.broker.pump();
+  broker.pump();
   expect(output(inherited)).toBe("relay");
   writer.close();
-  f.broker.pump();
+  broker.pump();
   expect(output(inherited)).toBe("");
 });
 
 test("codec import automatically attaches the one responsive relay supervisor", async () => {
-  const f = pairFixture("auto");
-  const [reader, writer] = f.host.createPipe();
-  const source = new DescriptorTable();
-  cleanups.push(() => source.dispose());
-  const fd = source.open(reader, 3n, 3n);
-  f.registry.registerProcess(2);
-  const token = f.host.codec().export(source.get(fd)!, 2);
-  const target = new DescriptorTable();
-  cleanups.push(() => {
-    target.dispose();
-    writer.close();
-  });
-  target.add(f.broker.codec().import(structuredClone(token), 2), {
-    rightsBase: 3n,
-    rightsInheriting: 3n,
-  });
-  const inherited = target.get(0)!.resource as PipeEndpoint;
-  source.close(fd);
+  const { writer, inherited } = inheritedReaderFixture("auto");
   writer.tryWrite([encoder.encode("auto")]);
   // Readiness does not reserve shared pipe bytes. A nonblocking read posts the demand
   // that lets the responsive controller deliver them to this reader's process ring.

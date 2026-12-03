@@ -33,14 +33,7 @@ import {
   SIGNAL_PENDING,
   takeSignal,
 } from "../proc/signals.js";
-
-// Original tiny guest: one memory and an empty preview1 command entry point.
-const module = new WebAssembly.Module(
-  new Uint8Array([
-    0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 96, 0, 0, 3, 2, 1, 0, 5, 3, 1, 0, 1, 7, 19, 2, 6, 109,
-    101, 109, 111, 114, 121, 2, 0, 6, 95, 115, 116, 97, 114, 116, 0, 0, 10, 4, 1, 2, 0, 11,
-  ]),
-);
+import { preview1CommandModule as module } from "./fixtures/preview1-command.js";
 
 test("injected worker executor observes live descriptors, then acknowledgement follows filesystem release", async () => {
   const connection = createFilesystemConnection();

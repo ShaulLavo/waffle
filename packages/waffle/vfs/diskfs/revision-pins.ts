@@ -77,14 +77,16 @@ export function hasActiveDiskRevision(
  */
 export function collectPinnedPendingPbns(
   revisions: ReadonlyMap<bigint, PinnedDiskRevision>,
-  epochAllocatedPbns: ReadonlySet<bigint>,
+  epochAllocatedPbns: readonly ReadonlySet<bigint>[],
 ): Set<bigint> {
   const out = new Set<bigint>();
   for (const rev of revisions.values()) {
     for (const pbn of rev.pinnedPending.keys()) out.add(pbn);
   }
   if (revisions.size === 0) return out;
-  for (const pbn of epochAllocatedPbns) out.add(pbn);
+  for (const owned of epochAllocatedPbns) {
+    for (const pbn of owned) out.add(pbn);
+  }
   return out;
 }
 

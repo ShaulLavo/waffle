@@ -26,6 +26,7 @@ import {
   type MountId,
   type MountType,
   type OpenOptions,
+  type RootSymlinkPolicy,
 } from "./types.js";
 import type { MutationWatchEvent, VfsWatchManager } from "./watch.js";
 
@@ -95,7 +96,8 @@ export interface ResolvePolicy {
   readonly confineToMount: boolean;
   readonly rejectDotDotEscape?: boolean;
   readonly allowMagicLinks: boolean;
-  readonly absoluteSymlinks: "in-root" | "reject" | "reject-eperm";
+  /** Symlink policy for the walk; `"reject-eperm"` is the WASI preopen variant of `"reject"`. */
+  readonly absoluteSymlinks: RootSymlinkPolicy | "reject-eperm";
   readonly onMountVisit?: (driverKind: FilesystemDriver["kind"]) => void;
 }
 
@@ -337,7 +339,7 @@ export async function createFileInMissingParent(params: {
   if (params.trailingSlash) {
     throw new VfsErrnoError(Errno.EISDIR, "Cannot create file with trailing slash");
   }
-  if (params.options.directory) {
+  if (params.options.directory || params.options.access === "search") {
     throw new VfsErrnoError(Errno.ENOTDIR, "Cannot create regular file with O_DIRECTORY");
   }
   checkInodeAccess(params.caller, params.parent, ACCESS_WRITE | ACCESS_EXEC, params.flags);
@@ -417,8 +419,13 @@ export async function createIntermediateDirectory(params: {
  * Following a magic symlink (`/proc/<pid>/exe`, `/proc/<pid>/fd/<n>`) needs a live kernel resource
  * behind it. None is retained, so rooted walks get EACCES and every other walk ENOENT.
  */
-export function rejectMagicSymlink(allowMagicLinks: boolean): never {
-  if (!allowMagicLinks) {
+export function rejectMagicSymlink(
+  policy: Pick<ResolvePolicy, "allowMagicLinks" | "absoluteSymlinks">,
+): never {
+  if (policy.absoluteSymlinks === "reject-all") {
+    throw new VfsErrnoError(Errno.ELOOP, "Symlinks are refused by root policy");
+  }
+  if (!policy.allowMagicLinks) {
     throw new VfsErrnoError(Errno.EACCES, "Magic links are forbidden in rooted walks");
   }
   throw new VfsErrnoError(Errno.ENOENT, "Magic link has no live kernel resource");
@@ -462,9 +469,12 @@ export function applySymlinkTarget<M extends WalkableMountNode>(
   curDir: InodeId,
   rootMount: M,
   rootDir: InodeId,
-  absoluteSymlinks: "in-root" | "reject" | "reject-eperm",
+  absoluteSymlinks: RootSymlinkPolicy | "reject-eperm",
   queue: Uint8Array[],
 ): { readonly nextMount: M; readonly nextInode: InodeId; readonly trailingSlash: boolean } {
+  if (absoluteSymlinks === "reject-all") {
+    throw new VfsErrnoError(Errno.ELOOP, "Symlinks are refused by root policy");
+  }
   const linkParsed = parseBytePath(targetBytes);
   let nextMount = curMount;
   let nextInode = curDir;
@@ -582,6 +592,7 @@ export async function resolveParentAndLeafTarget<
 }
 
 function accessMaskFor(access: OpenOptions["access"]): number {
+  if (access === "search") return ACCESS_EXEC;
   if (access === "read") return ACCESS_READ;
   if (access === "write") return ACCESS_WRITE;
   return ACCESS_READ | ACCESS_WRITE;
@@ -599,7 +610,10 @@ export function validateOpenTarget(params: {
   if (params.inode.kind === "symlink") {
     throw new VfsErrnoError(Errno.ELOOP, "Cannot open symlink directly with noFollow");
   }
-  if (params.options.directory && params.inode.kind !== "directory") {
+  if (
+    (params.options.directory || params.options.access === "search") &&
+    params.inode.kind !== "directory"
+  ) {
     throw new VfsErrnoError(Errno.ENOTDIR, "O_DIRECTORY requires a directory target");
   }
   if (params.inode.kind === "directory" && (wantsWrite || params.options.truncate)) {

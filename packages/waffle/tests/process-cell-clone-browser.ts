@@ -27,6 +27,7 @@ import {
   workerProcessState,
   type WorkerProcessMessage,
 } from "../proc/worker-client.js";
+import { preview1CommandModule } from "./fixtures/preview1-command.js";
 
 function assert(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(message);
@@ -56,14 +57,8 @@ export async function browserBrokerCellClone(): Promise<void> {
   const descriptors = new DescriptorTable(),
     notices: WorkerProcessMessage[] = [],
     diagnostics: unknown[] = [];
-  // Original tiny command: a memory and empty _start, run by the injected executor.
-  const module = new WebAssembly.Module(
-    new Uint8Array([
-      0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 96, 0, 0, 3, 2, 1, 0, 5, 3, 1, 0, 1, 7, 19, 2, 6, 109,
-      101, 109, 111, 114, 121, 2, 0, 6, 95, 115, 116, 97, 114, 116, 0, 0, 10, 4, 1, 2, 0, 11,
-    ]),
-  );
-  registry.register("clone-fixture", { adapter: "fixture", module });
+  // The tiny preview1 command is run by the injected executor.
+  registry.register("clone-fixture", { adapter: "fixture", module: preview1CommandModule });
   const broker = new BrowserProcessBroker({
     reservations: testReservations(),
     filesystem,

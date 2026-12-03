@@ -1,6 +1,6 @@
 {
   "name": "@waffle-os/runtime",
-  "version": "0.0.170",
+  "version": "0.0.171",
   "repository": {
     "type": "git",
     "url": "https://github.com/ShaulLavo/waffle.git",
@@ -220,6 +220,11 @@
     "./testing/storage-runner": {
       "types": "./testing/storage-browser-runner.ts",
       "bun": "./testing/storage-browser-runner.ts"
+    },
+    "./testing/filesystem": {
+      "types": "./testing/filesystem.ts",
+      "bun": "./testing/filesystem.ts",
+      "node": "./dist/testing/filesystem.js"
     }
   },
   "publishConfig": {
@@ -235,6 +240,7 @@
     "test:browser": "bun scripts/test-browser.ts",
     "check": "tsc -p .",
     "size": "bun tooling/runtime-size.ts",
+    "bench:vfs": "bun tooling/vfs-bench/run.ts",
     "check:nodenext": "tsc -p tsconfig.nodenext.json",
     "check:dom-consumer": "tsc -p tsconfig.dom-consumer.json",
     "lint": "oxlint --deny-warnings --report-unused-disable-directives .",

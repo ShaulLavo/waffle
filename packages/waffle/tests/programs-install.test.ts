@@ -9,6 +9,7 @@ import {
 import { DescriptorTable } from "../core/descriptors.js";
 import { createProgramShell } from "./fixtures/program-shell.js";
 import { wasiCat } from "./fixtures/wasi-cat.js";
+import { preview1CommandBytes } from "./fixtures/preview1-command.js";
 
 const requests = new Map<string, number>();
 const server = Bun.serve({
@@ -258,7 +259,7 @@ function preparedPackage(behaviour: { fail?: number; gate?: Promise<void>; loop?
           if (failures-- > 0) throw new Error("payload download failed");
           await behaviour.gate;
           await runtime.filesystem.writeFile("/opt/prepared/data.txt", "prepared\n");
-          return behaviour.loop ? loop() : wasiCat();
+          return behaviour.loop ? preview1CommandBytes({ loop: true }) : wasiCat();
         },
       },
     ],
@@ -270,13 +271,6 @@ function preparedPackage(behaviour: { fail?: number; gate?: Promise<void>; loop?
     },
   };
   return { pkg, state };
-}
-function loop(): Uint8Array {
-  const header = [
-    0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 96, 0, 0, 3, 2, 1, 0, 5, 3, 1, 0, 1, 7, 19, 2, 6, 109,
-    101, 109, 111, 114, 121, 2, 0, 6, 95, 115, 116, 97, 114, 116, 0, 0,
-  ];
-  return new Uint8Array(header.concat([10, 9, 1, 7, 0, 3, 64, 12, 0, 11, 11]));
 }
 
 test("a source loader prepares once on first exec and argv0 replaces only argv[0]", async () => {

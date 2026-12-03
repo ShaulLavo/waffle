@@ -13,14 +13,22 @@ let scratch = "";
 afterAll(() => {
   if (scratch) rmSync(scratch, { recursive: true, force: true });
 });
-beforeAll(() => {
-  scratch = mkdtempSync(join(tmpdir(), "waffle-c-thread-paths-"));
-  for (const location of locations) {
-    const root = join(scratch, location);
-    cpSync(packageRoot, root, { recursive: true, filter: (path) => !omitted.has(basename(path)) });
-    symlinkSync(join(packageRoot, "node_modules"), join(root, "node_modules"), "dir");
-  }
-});
+// Four full package copies: under a second when idle, 5.7 s on a loaded PC (Bun hook default: 5 s).
+// A hang cap, not a speed check.
+beforeAll(
+  () => {
+    scratch = mkdtempSync(join(tmpdir(), "waffle-c-thread-paths-"));
+    for (const location of locations) {
+      const root = join(scratch, location);
+      cpSync(packageRoot, root, {
+        recursive: true,
+        filter: (path) => !omitted.has(basename(path)),
+      });
+      symlinkSync(join(packageRoot, "node_modules"), join(root, "node_modules"), "dir");
+    }
+  },
+  { timeout: 120_000 },
+);
 
 for (const location of locations) {
   test(`C-thread subprocess tests discover from ${location}`, async () => {
