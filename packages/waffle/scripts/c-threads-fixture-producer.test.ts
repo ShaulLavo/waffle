@@ -38,11 +38,12 @@ describe.skipIf(process.env.C_THREADS_FIXTURE_PRODUCER_TESTS !== "1")("stock C p
 
   test("the stock SDK builds deterministic C thread bytes and receipt", async () => {
     const run = budget.child("deterministic builds", 1_080_000);
-    const signal = run.signal(1_080_000);
-    await run.track(buildCThreadFixtureForTest(output, signal));
+    await run.operation(1_080_000, async (signal) => {
+      await buildCThreadFixtureForTest(output, signal);
+      await buildCThreadFixtureForTest(second, signal);
+    });
     const firstWasm = readFileSync(join(output, C_THREAD_FIXTURE_WASM));
     const firstReceipt = readFileSync(join(output, C_THREAD_FIXTURE_RECEIPT));
-    await run.track(buildCThreadFixtureForTest(second, signal));
     expect(readFileSync(join(second, C_THREAD_FIXTURE_WASM))).toEqual(firstWasm);
     expect(readFileSync(join(second, C_THREAD_FIXTURE_RECEIPT))).toEqual(firstReceipt);
     const inspected = inspectCThreadFixture(new Uint8Array(firstWasm));
@@ -62,7 +63,7 @@ describe.skipIf(process.env.C_THREADS_FIXTURE_PRODUCER_TESTS !== "1")("stock C p
       writeFileSync(receipt, original);
     }
     const run = budget.child("toolchain check", 560_000);
-    await run.track(verifyCThreadCompiler(output, run.signal(560_000)));
+    await run.operation(560_000, (signal) => verifyCThreadCompiler(output, signal));
     expect(existsSync(join(output, C_THREAD_FIXTURE_WASM))).toBe(true);
   }, 600_000);
 

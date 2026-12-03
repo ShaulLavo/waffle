@@ -12,16 +12,24 @@ const DRAIN_MS = 1000;
 export const OWNED_CLEANUP_MS = TERM_GRACE_MS + RETIRE_MS + DRAIN_MS + 1000;
 
 /**
- * Every owned command and its descendants inherit their owners' tokens. Process groups do not
- * nest, so a nested owner's own group or a `setsid` descendant leaves the outer group; the token
- * still names it to every owner above it.
+ * Ownership boundary. The outermost owned command gets a process group of its own. Process groups
+ * do not nest, so a nested owner (one that runs under another's token) keeps its commands inside
+ * that group, the one the outermost owner's teardown confirms on every platform. On Linux an
+ * owner also owns every process that carries its token, which owners pass down through the
+ * environment, so a `setsid` descendant is still retired.
+ *
+ * Out of scope: a descendant that both leaves the group and drops its environment
+ * (`setsid env -i …`), and off Linux any descendant that leaves the group. Teardown cannot see
+ * those, so build and test launches must not start them; `owned-subprocess.test.ts` audits that
+ * compilers, linkers, the formatter, python3 and nested Bun stay inside.
  */
 const OWNER_VARIABLE = "WAFFLE_OWNED_COMMAND";
 let owned = 0;
 
-function signalGroup(pid: number, signal: NodeJS.Signals | 0): boolean {
+/** Signal a process (`pid`) or its group (`-pid`); false once it no longer exists. */
+function signalOwned(target: number, signal: NodeJS.Signals | 0): boolean {
   try {
-    process.kill(-pid, signal);
+    process.kill(target, signal);
     return true;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ESRCH") return false;
@@ -50,24 +58,36 @@ function tokenHolders(token: string | undefined): number[] {
     .map(Number);
 }
 
-function killHolder(pid: number): void {
-  try {
-    process.kill(pid, "SIGKILL");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
-  }
+/** What signals and retirement reach: the command's own group, or its leader inside an owner's group. */
+interface Owned {
+  readonly pid: number;
+  readonly token: string | undefined;
+  readonly group: boolean;
 }
 
-async function retireOwned(pid: number, token: string | undefined): Promise<void> {
-  const deadline = Date.now() + RETIRE_MS;
+function signalCommand(owned: Owned, signal: NodeJS.Signals): void {
+  signalOwned(owned.group ? -owned.pid : owned.pid, signal);
+  for (const holder of tokenHolders(owned.token)) signalOwned(holder, signal);
+}
+
+/** Settles with the work's value, or `undefined` after `ms`; the timer never outlives it. */
+function within<T>(work: Promise<T>, ms: number): Promise<T | undefined> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const expired = new Promise<undefined>((resolve) => {
+    timer = setTimeout(resolve, ms, undefined);
+  });
+  return Promise.race([work, expired]).finally(() => clearTimeout(timer));
+}
+
+async function retireOwned(owned: Owned, deadline: number) {
   for (;;) {
-    const group = signalGroup(pid, 0) && signalGroup(pid, "SIGKILL");
-    const holders = tokenHolders(token);
-    for (const holder of holders) killHolder(holder);
+    const group = owned.group && signalOwned(-owned.pid, 0) && signalOwned(-owned.pid, "SIGKILL");
+    const holders = tokenHolders(owned.token);
+    for (const holder of holders) signalOwned(holder, "SIGKILL");
     if (!group && !holders.length) return;
     if (Date.now() >= deadline)
       throw new CommandCleanupError(
-        `owned command ${pid} left ${group ? "its process group" : `pids ${holders.join(", ")}`} alive; retain its scratch`,
+        `owned command ${owned.pid} left ${group ? "its process group" : `pids ${holders.join(", ")}`} alive; retain its scratch`,
       );
     await Bun.sleep(group ? 10 : 50);
   }
@@ -75,7 +95,21 @@ async function retireOwned(pid: number, token: string | undefined): Promise<void
 
 /** Retire descendants even when their command leader has already exited. */
 export async function retireCommandGroup(pid: number): Promise<void> {
-  await retireOwned(pid, undefined);
+  await retireOwned({ pid, token: undefined, group: true }, Date.now() + RETIRE_MS);
+}
+
+type Read = { text: string } | { error: unknown };
+/** Observed from creation, so a failed read never surfaces as an unhandled rejection. */
+function read(stream: ReadableStream<Uint8Array> | undefined): Promise<Read> {
+  if (!stream) return Promise.resolve({ text: "" });
+  return new Response(stream).text().then(
+    (text) => ({ text }),
+    (error: unknown) => ({ error }),
+  );
+}
+function text(output: Read): string {
+  if ("error" in output) throw output.error;
+  return output.text;
 }
 
 export interface OwnedOptions {
@@ -109,14 +143,15 @@ export interface OwnedCommand {
 }
 
 /**
- * The one way build and test code runs a subprocess: in its own process group, stopped by
- * SIGTERM then SIGKILL on deadline or abort, and settled only after the group and any escaped
- * descendants are gone. Failure to confirm that throws `CommandCleanupError`.
+ * The one way build and test code runs a subprocess: stopped by SIGTERM then SIGKILL on deadline
+ * or abort, and settled only after everything it owns (see the ownership boundary) is gone. Failure to confirm that throws `CommandCleanupError`.
  */
 export function startOwned(command: readonly string[], options: OwnedOptions): OwnedCommand {
   options.signal?.throwIfAborted();
   const token = `${process.pid}.${++owned}.${randomUUID().slice(0, 8)}`;
   const inherited = process.env[OWNER_VARIABLE];
+  // Only the outermost owner leaves its parent's group; see the ownership boundary above.
+  const group = !inherited;
   const pipe = options.output === "pipe";
   const child = Bun.spawn(Array.from(command), {
     cwd: options.cwd,
@@ -124,40 +159,47 @@ export function startOwned(command: readonly string[], options: OwnedOptions): O
       ...(options.env ?? process.env),
       [OWNER_VARIABLE]: inherited ? `${inherited}:${token}` : token,
     },
-    detached: true,
+    detached: group,
     stdin: options.stdin === undefined ? "ignore" : new Blob([options.stdin]),
     stdout: pipe ? "pipe" : "inherit",
     stderr: pipe ? "pipe" : "inherit",
   });
-  const stdout = pipe ? new Response(child.stdout).text() : Promise.resolve("");
-  const stderr = pipe ? new Response(child.stderr).text() : Promise.resolve("");
+  const stdout = read(pipe ? (child.stdout as ReadableStream<Uint8Array>) : undefined);
+  const stderr = read(pipe ? (child.stderr as ReadableStream<Uint8Array>) : undefined);
   return {
     pid: child.pid,
     exited: child.exited,
-    result: settle(child, token, options, stdout, stderr),
+    result: settle(child, { pid: child.pid, token, group }, options, stdout, stderr),
   };
 }
 
 async function settle(
   child: Bun.Subprocess,
-  token: string,
+  owned: Owned,
   options: OwnedOptions,
-  stdout: Promise<string>,
-  stderr: Promise<string>,
+  stdout: Promise<Read>,
+  stderr: Promise<Read>,
 ): Promise<OwnedResult> {
   let stopped = false;
   let timedOut = false;
   let finished = false;
   let readinessFailed = false;
   let readinessError: unknown;
+  let killedAt: number | undefined;
   let timeout: ReturnType<typeof setTimeout> | undefined;
   let escalation: ReturnType<typeof setTimeout> | undefined;
+  const lost = Promise.withResolvers<undefined>();
   const stop = () => {
     if (stopped || finished) return;
     stopped = true;
-    signalGroup(child.pid, "SIGTERM");
+    signalCommand(owned, "SIGTERM");
     // Let the command retire its own children, then bound one that ignores TERM.
-    escalation = setTimeout(() => signalGroup(child.pid, "SIGKILL"), TERM_GRACE_MS);
+    escalation = setTimeout(() => {
+      killedAt = Date.now();
+      signalCommand(owned, "SIGKILL");
+      // The leader's exit and the group's retirement share one window after SIGKILL.
+      escalation = setTimeout(lost.resolve, RETIRE_MS, undefined);
+    }, TERM_GRACE_MS);
   };
   const expire = () => {
     if (!stopped && !finished) timedOut = true;
@@ -177,27 +219,27 @@ async function settle(
   options.signal?.addEventListener("abort", stop, { once: true });
   // Cover an abort racing spawn/listener registration.
   if (options.signal?.aborted) stop();
-  let exitCode: number;
-  try {
-    exitCode = await child.exited;
-  } finally {
-    finished = true;
-    if (timeout) clearTimeout(timeout);
-    options.signal?.removeEventListener("abort", stop);
-    if (escalation) clearTimeout(escalation);
-    // A successful leader can still have left a background consumer behind.
-    await retireOwned(child.pid, token);
+  const exitCode = await Promise.race([child.exited, lost.promise]);
+  finished = true;
+  clearTimeout(timeout);
+  clearTimeout(escalation);
+  options.signal?.removeEventListener("abort", stop);
+  if (exitCode === undefined) {
+    // A leader in uninterruptible I/O: report it rather than wait past the cleanup reserve.
+    for (const holder of tokenHolders(owned.token)) signalOwned(holder, "SIGKILL");
+    throw new CommandCleanupError(
+      `owned command ${child.pid} outlived SIGKILL; retain its scratch`,
+    );
   }
+  // A successful leader can still have left a background consumer behind.
+  await retireOwned(owned, (killedAt ?? Date.now()) + RETIRE_MS);
   if (readinessFailed) throw readinessError;
-  const output = await Promise.race([
-    Promise.all([stdout, stderr]),
-    Bun.sleep(DRAIN_MS).then(() => undefined),
-  ]);
+  const output = await within(Promise.all([stdout, stderr]), DRAIN_MS);
   if (!output)
     throw new CommandCleanupError(
       `owned command ${child.pid} retired, but a process outside it still holds its output`,
     );
-  return { exitCode, timedOut, stopped, stdout: output[0], stderr: output[1] };
+  return { exitCode, timedOut, stopped, stdout: text(output[0]), stderr: text(output[1]) };
 }
 
 /** Run an owned command that must succeed, with inherited output. */

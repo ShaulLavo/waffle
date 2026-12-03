@@ -44,7 +44,7 @@ beforeAll(async () => {
   // One deadline covers the version probe, both formatter launches and every compile.
   const build = budget.child("fixture build", 150_000);
   if (!fixtureDirectory && sdk)
-    await build.track(buildGpuFixture(artifactDirectory, build.signal(150_000)));
+    await build.operation(150_000, (signal) => buildGpuFixture(artifactDirectory, signal));
   if (compiled) wasm = verifiedGpuFixture(artifactDirectory);
 }, 170_000);
 // Waits only for already-bounded commands; a group that did not retire keeps the scratch.
@@ -252,9 +252,9 @@ test("a compiler failure removes scratch and never replaces an earlier artifact"
   expect(readFileSync(join(failed, GPU_FIXTURE_WASM), "utf8")).toBe("earlier artifact");
 }, 75_000);
 
-function groupGone(pid: number): boolean {
+function gone(pid: number): boolean {
   try {
-    process.kill(-pid, 0);
+    process.kill(pid, 0);
     return false;
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ESRCH") return true;
@@ -289,7 +289,7 @@ test("an interrupted compiler retires its process group before removing scratch"
   );
   chmodSync(clang, 0o755);
   // The builder's deadline bounds the readiness wait too: if the compiler stalls before writing
-  // its PID, the deadline stops the builder and retires the compiler's detached group with it.
+  // its PID, the deadline stops the builder and retires the compiler, which shares its group.
   const child = budget
     .child("interrupted builder", 60_000)
     .start([process.execPath, builder, directory], {
@@ -306,7 +306,7 @@ test("an interrupted compiler retires its process group before removing scratch"
   process.kill(child.pid, "SIGTERM");
   expect(await child.exited).not.toBe(0);
   // At the builder's own exit, before the owner retires anything it left behind.
-  expect(groupGone(pid)).toBe(true);
+  expect(gone(pid)).toBe(true);
   const result = await child.result;
   expect(result.timedOut).toBe(false);
   expect(readFileSync(signalFile, "utf8")).toBe("TERM\n");

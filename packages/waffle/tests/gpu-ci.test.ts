@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { OWNED_CLEANUP_MS } from "../scripts/owned-command.ts";
 import { SubprocessBudget } from "./owned-subprocess.ts";
 const workflow = readFileSync(
   new URL("../../../.github/workflows/ci.yml", import.meta.url),
@@ -266,3 +267,20 @@ test("the source sentinel JUnit guard rejects missing, duplicate, skipped or fai
     await budget.removeScratch(root);
   }
 }, 105_000);
+
+test("a report guard that never completes fails instead of passing as a rejection", async () => {
+  const root = mkdtempSync(join(tmpdir(), "gpu-ci-hung-guard-"));
+  // Its own budget: the deadline it provokes would otherwise spend the file's.
+  const probe = new SubprocessBudget("hung guard", OWNED_CLEANUP_MS + 2000);
+  const check = reportGuard(
+    probe,
+    "import time\ntime.sleep(2999)",
+    join(root, "report.xml"),
+    (xml) => xml,
+  );
+  try {
+    await expect(check("<testsuites/>")).rejects.toThrow("did not complete");
+  } finally {
+    await probe.removeScratch(root);
+  }
+}, 30_000);
