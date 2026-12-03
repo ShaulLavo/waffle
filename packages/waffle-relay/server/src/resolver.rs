@@ -332,7 +332,7 @@ impl SystemResolver {
     ) -> Step {
         let deadline = Instant::now() + self.timeout;
         let query = Query::query(question.clone(), record_type);
-        let mut replies = server.lookup(query, self.request.clone());
+        let mut replies = server.lookup(query, self.request);
         let reply = tokio::time::timeout_at(deadline, replies.next()).await;
         if Instant::now() >= deadline {
             return Step::Next;
