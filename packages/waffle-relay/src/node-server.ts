@@ -83,7 +83,10 @@ export function createNodeServer(
       const joined = Promise.all([shutdown(relay, server), tcp?.close()]);
       void (budget ? budget.cleanup(joined) : joined).then(
         () => completion.resolve(),
-        completion.reject,
+        (error: unknown) => {
+          closing = undefined;
+          completion.reject(error);
+        },
       );
       return closing;
     },

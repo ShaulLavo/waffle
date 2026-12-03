@@ -124,6 +124,7 @@ test.each([false, true])(
       if (expired) run.expire();
       const started = performance.now();
       const closing = run.relay.close();
+      expect(run.relay.close()).toBe(closing);
       const error = await closing.then(
         () => undefined,
         (error: unknown) => error,
@@ -131,9 +132,7 @@ test.each([false, true])(
       const elapsedMs = performance.now() - started;
       if (expired) expect(error).toBeInstanceOf(Error);
       expect(elapsedMs).toBeLessThan(500);
-      expect(run.relay.close()).toBe(closing);
-      if (error) await expect(run.relay.close()).rejects.toBe(error);
-      else {
+      if (!error) {
         expect(run.relay.tcp!.active).toBe(0);
         expect(run.relay.tcp!.counters).toHaveLength(0);
       }

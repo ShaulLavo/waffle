@@ -204,7 +204,14 @@ export function createTcpRelay(
       );
       closing = closeBudget()
         .cleanup(joined)
-        .then(() => {});
+        .then(
+          () => {},
+          (error: unknown) => {
+            closing = undefined;
+            budget = undefined;
+            throw error;
+          },
+        );
       return closing;
     },
   };
