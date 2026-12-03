@@ -2132,13 +2132,15 @@ test("R9 P2 #2: stale release before a busy probe waits even if successor ACK ar
 
 // Sol Round 10.
 
-/** Buffer `expected` `takeover-released` deliveries for `volumeId`, then flush them synchronously. */
+/** Buffer `expected` distinct `takeover-released` receipts for `volumeId`, then flush all callbacks together. */
 function batchReceiptDeliveries(volumeId: string, expected: number): () => number {
   const proto = BroadcastChannel.prototype;
   const origAdd = proto.addEventListener;
   const origRemove = proto.removeEventListener;
   const wrapped = new WeakMap<EventListenerOrEventListenerObject, EventListener>();
   const queued: (() => void)[] = [];
+  const seenRequests = new Set<string>();
+  let flushing = false;
   let delivered = 0;
   cleanup.push(() => {
     for (const deliver of queued.splice(0)) deliver();
@@ -2151,15 +2153,20 @@ function batchReceiptDeliveries(volumeId: string, expected: number): () => numbe
       const msg = (event as MessageEvent).data as {
         readonly kind?: string;
         readonly volumeId?: string;
+        readonly requestId?: string;
       };
-      if (msg?.kind !== "takeover-released" || msg.volumeId !== volumeId) {
+      if (msg?.kind !== "takeover-released" || msg.volumeId !== volumeId || !msg.requestId) {
         listener.call(channel, event);
         return;
       }
       queued.push(() => listener.call(channel, event));
-      if (queued.length < expected) return;
-      for (const deliver of queued.splice(0)) deliver();
-      delivered = expected;
+      seenRequests.add(msg.requestId);
+      if (flushing || seenRequests.size < expected) return;
+      flushing = true;
+      queueMicrotask(() => {
+        for (const deliver of queued.splice(0)) deliver();
+        delivered = expected;
+      });
     };
   proto.addEventListener = function (
     this: BroadcastChannel,
