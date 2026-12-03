@@ -196,6 +196,16 @@ export class ReadEpochs {
     resolve?.();
   }
 
+  /** Run one read inside the current epoch. */
+  async run<T>(read: () => Promise<T>): Promise<T> {
+    const bucket = this.enter();
+    try {
+      return await read();
+    } finally {
+      this.exit(bucket);
+    }
+  }
+
   /** Resolves once every read that entered before this call has exited. Callers serialize. */
   drain(): Promise<void> {
     const previous = this.epoch & 1;

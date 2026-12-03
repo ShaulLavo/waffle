@@ -63,6 +63,8 @@ export interface ProcessRecord {
   controlParent?: number;
   rootPid?: number;
   readonly job: number;
+  /** Fixed at spawn; see `inheritedCgroup`. */
+  readonly cgroup?: string;
   image: ProcessImage;
   replacement?: ProcessReplacement;
   replacementCleanup?: Promise<void>;

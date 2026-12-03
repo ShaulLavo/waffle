@@ -573,6 +573,75 @@ describe("diskfs GC pacing: safety around writes, reads, capacity and release", 
   });
 });
 
+/** Holds root publications (the commit barrier) while `gate` is set. */
+class GatedBarrierDisk extends FaultingMemoryDisk {
+  gate: Promise<void> | undefined;
+  heldBarriers = 0;
+
+  override async publishRoot(
+    expectedSequence: bigint,
+    slot: 0 | 1,
+    bytes: Uint8Array,
+    finalBatch?: readonly ExtentWriteBatchItem[],
+  ): Promise<void> {
+    const gate = this.gate;
+    if (gate) {
+      this.heldBarriers++;
+      await gate;
+    }
+    return super.publishRoot(expectedSequence, slot, bytes, finalBatch);
+  }
+}
+
+describe("diskfs GC pacing with commit barriers in flight", () => {
+  test("a due collection never holds the commit chain on a root barrier, and runs once it lands", async () => {
+    const disk = new GatedBarrierDisk();
+    const { driver, root } = await mount(disk, { idleMs: 50 });
+    for (let generation = 0; generation < 3; generation++) await churn(root, generation);
+    // Freeze a commit and hold its barrier past the idle period: the quiet collection comes due.
+    const gate = Promise.withResolvers<void>();
+    disk.gate = gate.promise;
+    await writeFile(root, "marker.bin", fill(4, 1));
+    const synced = root.sync();
+    await eventually(() => disk.heldBarriers > 0, "the barrier to reach the disk");
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    // Mutations still run: nothing waits on the chain for the held barrier.
+    await root.mkdir("still-writable");
+    expect(driver.freeBlockCount).toBe(0n);
+    disk.gate = undefined;
+    gate.resolve();
+    await synced;
+    await root.sync();
+    await eventually(() => driver.freeBlockCount >= LIVE_BLOCKS, "the collection after landing");
+    await expectLive(root, 2);
+    expect((await root.readFile("marker.bin")).bytes).toEqual(fill(4, 1));
+    await driver.release();
+  });
+
+  test("an ENOSPC retry waits for a barrier in flight instead of failing", async () => {
+    const disk = new GatedBarrierDisk();
+    const { driver, root } = await mount(disk, { idleMs: 60_000 }, true, { maxBlocks: 1600n });
+    await fillMixedSizeVolume(root);
+    // A clean working epoch with the previous commit's barrier still in flight.
+    const gate = Promise.withResolvers<void>();
+    disk.gate = gate.promise;
+    await writeFile(root, "marker.bin", fill(4, 2));
+    const synced = root.sync();
+    await eventually(() => disk.heldBarriers > 0, "the barrier to reach the disk");
+    const write = overwriteInPlace(root, "big.bin", fill(650, 0x7e));
+    disk.gate = undefined;
+    gate.resolve();
+    await synced;
+    await write;
+    await root.sync();
+    expect((await root.readFile("big.bin", { maxBytes: 650 * BLOCK_SIZE })).bytes).toEqual(
+      fill(650, 0x7e),
+    );
+    expect((await root.readFile("marker.bin")).bytes).toEqual(fill(4, 2));
+    await driver.release();
+  });
+});
+
 /** Captures the durable image a crash would leave before and after every mutating disk call. */
 class CrashPointDisk extends FaultingMemoryDisk {
   capturing = false;

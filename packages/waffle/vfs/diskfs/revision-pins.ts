@@ -77,14 +77,16 @@ export function hasActiveDiskRevision(
  */
 export function collectPinnedPendingPbns(
   revisions: ReadonlyMap<bigint, PinnedDiskRevision>,
-  epochAllocatedPbns: ReadonlySet<bigint>,
+  epochAllocatedPbns: readonly ReadonlySet<bigint>[],
 ): Set<bigint> {
   const out = new Set<bigint>();
   for (const rev of revisions.values()) {
     for (const pbn of rev.pinnedPending.keys()) out.add(pbn);
   }
   if (revisions.size === 0) return out;
-  for (const pbn of epochAllocatedPbns) out.add(pbn);
+  for (const owned of epochAllocatedPbns) {
+    for (const pbn of owned) out.add(pbn);
+  }
   return out;
 }
 
@@ -144,32 +146,41 @@ async function readPinnedRevisionPage(
 export class RevisionReadHolds {
   private readonly inFlight = new Map<bigint, number>();
   private readonly releasedWhileReading = new Set<bigint>();
+  private readonly drop: (token: bigint) => void;
 
-  /** Start a read; a revision already released (even if still pinned) admits no new reads. */
-  begin(token: bigint): void {
+  /** `drop` unpins a released revision once no read holds it. */
+  constructor(drop: (token: bigint) => void) {
+    this.drop = drop;
+  }
+
+  /** Run one read; a revision already released (even if still pinned) admits no new reads. */
+  async run<T>(token: bigint, read: () => Promise<T>): Promise<T> {
     if (this.releasedWhileReading.has(token)) {
       throw new VfsErrnoError(Errno.ESTALE, "Revision lease is not active");
     }
     this.inFlight.set(token, (this.inFlight.get(token) ?? 0) + 1);
+    try {
+      return await read();
+    } finally {
+      this.end(token);
+    }
   }
 
-  /** Finish a read. True when the revision was released meanwhile and must be dropped now. */
-  end(token: bigint): boolean {
+  /** Release a revision: drop it now, or once the reads holding it finish. */
+  release(token: bigint): void {
+    if (this.releasedWhileReading.has(token)) return;
+    if (!this.inFlight.has(token)) return this.drop(token);
+    this.releasedWhileReading.add(token);
+  }
+
+  private end(token: bigint): void {
     const remaining = (this.inFlight.get(token) ?? 1) - 1;
     if (remaining > 0) {
       this.inFlight.set(token, remaining);
-      return false;
+      return;
     }
     this.inFlight.delete(token);
-    return this.releasedWhileReading.delete(token);
-  }
-
-  /** Release a revision. True when no read holds it and the caller must drop it now. */
-  release(token: bigint): boolean {
-    if (this.releasedWhileReading.has(token)) return false;
-    if (!this.inFlight.has(token)) return true;
-    this.releasedWhileReading.add(token);
-    return false;
+    if (this.releasedWhileReading.delete(token)) this.drop(token);
   }
 
   clear(): void {

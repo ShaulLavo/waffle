@@ -1,3 +1,4 @@
+import { Errno, VfsErrnoError } from "../errno.js";
 import { clampDirPageLimit } from "../bytes.js";
 import {
   BLOCK_SIZE,
@@ -31,7 +32,7 @@ import {
   encodeReverseLinkPrefix,
   encodeU64Key,
 } from "./keys.js";
-import { nowNs, reclaimDetachedSubtreeIfDir } from "./public-ops.js";
+import { assertValidFileRange, nowNs, reclaimDetachedSubtreeIfDir } from "./public-ops.js";
 import type { DiskfsRoots } from "./root-record.js";
 import type { DiskfsStageHost } from "./stages.js";
 
@@ -194,7 +195,30 @@ async function prefetchDiskBlocks(
   return local;
 }
 
-export async function readDiskPagedRange(
+/** Read `[offset, offset + into.length)` of a regular file, clipped to its size. */
+export async function readDiskFileRange(
+  host: DiskReadHelperHost,
+  node: DiskInode,
+  fileBlocksRoot: PhysicalRef,
+  offset: bigint,
+  into: Uint8Array,
+): Promise<number> {
+  if (node.kind === "directory") throw new VfsErrnoError(Errno.EISDIR, "Is a directory");
+  if (offset < 0n) throw new VfsErrnoError(Errno.EINVAL, "Negative read offset");
+  if (into.byteLength === 0 || offset >= node.size) return 0;
+  const available = node.size - offset;
+  const toRead = available < BigInt(into.byteLength) ? Number(available) : into.byteLength;
+  assertValidFileRange(offset, BigInt(toRead));
+  if (node.inlineData !== undefined) {
+    const start = Number(offset);
+    into.set(node.inlineData.subarray(start, start + toRead), 0);
+    return toRead;
+  }
+  await readDiskPagedRange(host, node.ino, fileBlocksRoot, offset, into, toRead, undefined);
+  return toRead;
+}
+
+async function readDiskPagedRange(
   host: DiskReadHelperHost,
   ino: InodeId,
   fileBlocksRoot: PhysicalRef,

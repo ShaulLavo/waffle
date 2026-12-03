@@ -2,17 +2,19 @@ import { FaultingMemoryDisk } from "../../vfs/diskfs/disk.js";
 import { DiskfsDriver } from "../../vfs/diskfs/engine.js";
 import { Errno, VfsErrnoError } from "../../vfs/errno.js";
 import type {
-  AcquiredVolumeLease,
   CoordinationChannel,
   CoordinationMessage,
   RemovalLifecycleState,
   RemovalSlotStates,
   TombstoneRemovalBackend,
-  VolumeLeaseProvider,
 } from "../../vfs/ownership/index.js";
+import type {
+  AcquiredVolumeLease,
+  VolumeLeaseProvider,
+  WorkspaceTakeoverDeps,
+} from "../../vfs/public/workspaces.js";
 import type { VolumeId } from "../../vfs/types.js";
 import type { WorkspaceCatalogStore, WorkspaceInfo } from "../../workspaces.js";
-import type { WorkspaceTakeoverDeps } from "../../vfs/public/workspaces.js";
 
 export function makeInMemoryWorkspaceEnv() {
   const disks = new Map<string, FaultingMemoryDisk>();
