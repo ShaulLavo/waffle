@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { BLOCK_SIZE, VfsEngine } from "../vfs/index.js";
 import { DiskfsDriver, FaultingMemoryDisk } from "../vfs/diskfs/index.js";
+import type { DiskfsOpenOptions } from "../vfs/diskfs/engine.js";
 import type { ExtentWriteBatchItem } from "../vfs/diskfs/disk.js";
 import type { BlockAddress } from "../vfs/diskfs/format.js";
 import { gcGrowthGoals, type GcPacerOptions } from "../vfs/diskfs/gc-pacer.js";
@@ -10,12 +11,15 @@ type Root = Awaited<ReturnType<VfsEngine["openRoot"]>>;
 const FILE_BLOCKS = 64; // 256 KiB per file
 const LIVE_FILES = 4; // 1 MiB live
 
+const CONTEXT = { pid: 1, uid: 0, gid: 0, umask: 0 };
+
 async function mount(
   disk: FaultingMemoryDisk,
   autoGc: false | GcPacerOptions,
   formatIfEmpty = true,
+  options: DiskfsOpenOptions = {},
 ): Promise<{ readonly driver: DiskfsDriver; readonly root: Root }> {
-  const driver = await DiskfsDriver.open(disk, { formatIfEmpty, autoGc });
+  const driver = await DiskfsDriver.open(disk, { ...options, formatIfEmpty, autoGc });
   const engine = new VfsEngine();
   await engine.mount({ at: "/", driver });
   return { driver, root: await engine.openRoot("/") };
@@ -64,9 +68,10 @@ async function eventually(check: () => boolean, what: string): Promise<void> {
 }
 
 const LIVE_BLOCKS = BigInt(LIVE_FILES * FILE_BLOCKS);
+const ENCODER = new TextEncoder();
 
 describe("diskfs GC pacing: storage tracks live data, not bytes ever written", () => {
-  test("sustained churn without idle time stays within 3 x live + the hard goal", async () => {
+  test("sustained churn without idle time stays within 3 x live + the busy goal", async () => {
     const rounds = 40; // 40 MiB written over 1 MiB live
     const paced = await mount(new FaultingMemoryDisk(), { idleMs: 60_000 });
     const manual = await mount(new FaultingMemoryDisk(), false);
@@ -77,22 +82,22 @@ describe("diskfs GC pacing: storage tracks live data, not bytes ever written", (
       const blocks = physicalBlocks(paced.driver);
       if (blocks > peak) peak = blocks;
     }
-    // Let the last queued hard-goal collection settle, then check the data it kept.
+    // Let the last queued busy collection settle, then check the data it kept.
     await paced.driver.sync(paced.driver.currentMutationSeq());
     await expectLive(paced.root, rounds - 1);
 
-    // Live data, plus what the fallback root still pins (up to one commit), plus the hard goal,
+    // Live data, plus what the fallback root still pins (up to one commit), plus the busy goal,
     // plus the commit that crosses it (up to one round), plus 1 MiB of tree and root pages.
-    const { hard } = gcGrowthGoals(LIVE_BLOCKS);
+    const { busy } = gcGrowthGoals(LIVE_BLOCKS, 1n << 40n);
     const metadataSlack = 256n;
-    expect(peak).toBeLessThanOrEqual(3n * LIVE_BLOCKS + hard + metadataSlack);
+    expect(peak).toBeLessThanOrEqual(3n * LIVE_BLOCKS + busy + metadataSlack);
     // Without pacing the same workload keeps every superseded block.
     expect(physicalBlocks(manual.driver)).toBeGreaterThan(BigInt(rounds) * LIVE_BLOCKS);
     await paced.driver.release();
     await manual.driver.release();
   });
 
-  test("garbage below the hard goal is collected once commits go quiet", async () => {
+  test("garbage below the busy goal is collected once commits go quiet", async () => {
     const { driver, root } = await mount(new FaultingMemoryDisk(), { idleMs: 20 });
     for (let generation = 0; generation < 3; generation++) await churn(root, generation);
     expect(driver.freeBlockCount).toBe(0n);
@@ -115,18 +120,14 @@ describe("diskfs GC pacing: storage tracks live data, not bytes ever written", (
     await writeFile(root, "big.bin", new Uint8Array(2100 * BLOCK_SIZE).fill(0x5c));
     await root.sync();
     const extentsWithBig = disk.listDurableExtentIds().length;
+    // One delete and one commit: the quiet collection rotates the fallback slot off it first.
     await root.unlink("big.bin");
-    await root.sync();
-    await root.unlink("f0.bin");
     await root.sync();
     await eventually(
       () => disk.listDurableExtentIds().length < extentsWithBig,
       "an empty extent to be deleted",
     );
-    for (let file = 1; file < LIVE_FILES; file++) {
-      const { bytes } = await root.readFile(`f${file}.bin`);
-      expect(bytes).toEqual(fileBytes(file, 0));
-    }
+    await expectLive(root, 0);
     await driver.release();
   });
 
@@ -152,6 +153,138 @@ describe("diskfs GC pacing: storage tracks live data, not bytes ever written", (
     await new Promise((resolve) => setTimeout(resolve, 100));
     expect(disk.publishCount).toBe(published);
     expect(driver.freeBlockCount).toBe(0n);
+  });
+});
+
+/** Holds every block read while `gate` is set, so a test can pause a read mid-flight. */
+class GatedReadDisk extends FaultingMemoryDisk {
+  gate: Promise<void> | undefined;
+  pausedReads = 0;
+
+  override async read(address: BlockAddress, into: Uint8Array): Promise<void> {
+    const gate = this.gate;
+    if (gate) {
+      this.pausedReads++;
+      await gate;
+    }
+    return super.read(address, into);
+  }
+}
+
+/** Settles with whether `promise` settled before `ms` elapsed; never rejects. */
+function settlesWithin(promise: Promise<unknown>, ms: number): Promise<boolean> {
+  const settled = promise.then(
+    () => true,
+    () => true,
+  );
+  const timeout = new Promise<boolean>((resolve) => setTimeout(() => resolve(false), ms));
+  return Promise.race([settled, timeout]);
+}
+
+describe("diskfs GC pacing: safety around writes, reads, capacity and release", () => {
+  test("a quiet collection never commits or rolls back an unsynced write", async () => {
+    const disk = new FaultingMemoryDisk();
+    const { driver, root } = await mount(disk, { idleMs: 100 });
+    for (let generation = 0; generation < 3; generation++) await churn(root, generation);
+    // Dirty the working epoch before the idle timer fires, and fail any root publication.
+    await writeFile(root, "unsynced.bin", fileBytes(9, 9));
+    disk.faults.failMetaWrite = true;
+    const published = disk.publishCount;
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    expect(disk.publishCount).toBe(published);
+    expect((await root.readFile("unsynced.bin")).bytes).toEqual(fileBytes(9, 9));
+
+    // The next commit re-arms the quiet collection, which then runs on a clean epoch.
+    disk.faults.failMetaWrite = false;
+    await root.sync();
+    await eventually(() => driver.freeBlockCount >= LIVE_BLOCKS, "the deferred collection");
+    expect((await root.readFile("unsynced.bin")).bytes).toEqual(fileBytes(9, 9));
+    await expectLive(root, 2);
+    await driver.release();
+  });
+
+  test("a collection waits for a read paused mid-file before freeing its blocks", async () => {
+    const disk = new GatedReadDisk();
+    const { driver, root } = await mount(disk, false, true, {
+      dataCacheLimit: 0,
+      nodeCacheLimit: 0,
+    });
+    await writeFile(root, "f0.bin", fileBytes(0, 0));
+    await root.sync();
+    const { inode } = (await driver.lookup(CONTEXT, driver.rootInode, ENCODER.encode("f0.bin")))!;
+
+    const gate = Promise.withResolvers<void>();
+    disk.gate = gate.promise;
+    const into = new Uint8Array(FILE_BLOCKS * BLOCK_SIZE);
+    const read = driver.readRange(CONTEXT, inode.ino, 0n, into);
+    await eventually(() => disk.pausedReads > 0, "the read to reach the disk");
+    disk.gate = undefined;
+
+    // Supersede every block the read still needs, collect, and reuse the freed space.
+    await writeFile(root, "f0.bin", fileBytes(0, 1));
+    await root.sync();
+    await writeFile(root, "f0.bin", fileBytes(0, 2));
+    await root.sync();
+    const gc = driver.collectGarbage();
+    const reuse = (async () => {
+      await gc;
+      await writeFile(root, "f1.bin", fileBytes(1, 3));
+      await writeFile(root, "f2.bin", fileBytes(2, 3));
+      await root.sync();
+    })();
+    // The collection must not finish while the read is paused.
+    expect(await settlesWithin(gc, 300)).toBe(false);
+    gate.resolve();
+    expect(await read).toBe(into.byteLength);
+    expect(into).toEqual(fileBytes(0, 0));
+    await reuse;
+    expect((await gc).blocksReclaimed).toBeGreaterThan(0n);
+    await driver.release();
+  });
+
+  test("busy pacing keeps a small volume below its capacity", async () => {
+    const SMALL_FILE_BLOCKS = 32;
+    const { driver, root } = await mount(new FaultingMemoryDisk(), { idleMs: 60_000 }, true, {
+      maxBlocks: 1600n,
+    });
+    const bytes = (generation: number) =>
+      fileBytes(generation, generation).subarray(0, SMALL_FILE_BLOCKS * BLOCK_SIZE);
+    for (let generation = 0; generation < 200; generation++) {
+      await writeFile(root, "small.bin", bytes(generation));
+      await root.sync();
+    }
+    expect((await root.readFile("small.bin")).bytes).toEqual(bytes(199));
+    await driver.release();
+  });
+
+  test("release lands an in-flight busy collection before recording its receipt", async () => {
+    // The pacing is deterministic, so a probe run finds the round whose commit starts a busy
+    // collection; a fresh run then releases right after that round's sync.
+    const probeDisk = new FaultingMemoryDisk();
+    const probe = await mount(probeDisk, { idleMs: 60_000 });
+    let busyRound = -1;
+    for (let generation = 0; generation < 20 && busyRound < 0; generation++) {
+      await churn(probe.root, generation);
+      const afterSync = probeDisk.publishCount;
+      await probe.driver.sync(probe.driver.currentMutationSeq());
+      if (probeDisk.publishCount > afterSync) busyRound = generation;
+    }
+    await probe.driver.release();
+    expect(busyRound).toBeGreaterThanOrEqual(0);
+
+    const disk = new FaultingMemoryDisk();
+    const { driver, root } = await mount(disk, { idleMs: 60_000 });
+    for (let generation = 0; generation <= busyRound; generation++) await churn(root, generation);
+    const published = disk.publishCount;
+    await driver.release();
+    expect(disk.publishCount).toBeGreaterThan(published);
+    const receipt = driver.releaseReceipt;
+    expect(receipt).toBeDefined();
+
+    const next = await mount(disk.cloneAfterCrash(), false, false);
+    expect(next.driver.currentCommitSequence).toBe(receipt!.commit);
+    await expectLive(next.root, busyRound);
+    await next.driver.release();
   });
 });
 

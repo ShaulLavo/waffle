@@ -1,5 +1,7 @@
 import { SharedFilesystem } from "../browser/shared-fs.js";
 import {
+  opfsVolumeDirectory,
+  removeOpfsDirectoryEntry,
   withStorageCleanup,
   type StorageAllocationHooks,
   type StorageEntry,
@@ -50,13 +52,7 @@ function workspaceStorage(
   return { workspace, entry: { kind: "opfs-directory", name: workspace } };
 }
 
-/** OPFS holds each diskfs volume in `waffle-disks/<workspace>` (see `vfs/diskfs/opfs-io-worker.ts`). */
-const OPFS_DISKS_DIR = "waffle-disks";
 const BLOCK_BYTES = 4096;
-
-function isNotFound(error: unknown): boolean {
-  return error instanceof DOMException && error.name === "NotFoundError";
-}
 
 function idbRequest<T>(request: IDBRequest<T>): Promise<T> {
   return new Promise<T>((resolve, reject) => {
@@ -78,9 +74,8 @@ async function physicalBytes(backend: Backend, workspace: string): Promise<numbe
       db.close();
     }
   }
-  const root = await navigator.storage.getDirectory();
-  const disks = await root.getDirectoryHandle(OPFS_DISKS_DIR);
-  const dir = await disks.getDirectoryHandle(workspace);
+  const dir = await opfsVolumeDirectory(workspace);
+  if (!dir) throw new Error(`No OPFS volume for ${workspace}`);
   let total = 0;
   for await (const handle of dir as unknown as AsyncIterable<[string, FileSystemHandle]>) {
     if (handle[1].kind === "file")
@@ -98,17 +93,7 @@ async function deleteStorage(entry: StorageEntry): Promise<void> {
     });
     return;
   }
-  if (entry.kind !== "opfs-directory") return;
-  const root = await navigator.storage.getDirectory();
-  const ignoreMissing = (error: unknown) => {
-    if (!isNotFound(error)) throw error;
-  };
-  await root.removeEntry(entry.name, { recursive: true }).catch(ignoreMissing);
-  const disks = await root.getDirectoryHandle(OPFS_DISKS_DIR).catch((error: unknown) => {
-    ignoreMissing(error);
-    return undefined;
-  });
-  await disks?.removeEntry(entry.name, { recursive: true }).catch(ignoreMissing);
+  if (entry.kind === "opfs-directory") await removeOpfsDirectoryEntry(entry.name);
 }
 
 const workspaceCases: readonly WorkspaceCase[] = [

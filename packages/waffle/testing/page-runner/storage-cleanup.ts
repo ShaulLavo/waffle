@@ -1,5 +1,5 @@
 import { cleanupServiceWorker } from "./service-worker-page.js";
-import type { StorageEntry } from "../storage-allocation.js";
+import { removeOpfsDirectoryEntry, type StorageEntry } from "../storage-allocation.js";
 async function deleteDatabase(name: string, timeout: number): Promise<void> {
   await new Promise<void>((resolve, reject) => {
     const request = indexedDB.deleteDatabase(name);
@@ -16,21 +16,6 @@ async function deleteDatabase(name: string, timeout: number): Promise<void> {
   });
   if ((await indexedDB.databases()).some((database) => database.name === name))
     throw new Error(`Database remains: ${name}`);
-}
-async function deleteDirectory(name: string): Promise<void> {
-  const root = await navigator.storage.getDirectory();
-  try {
-    await root.removeEntry(name, { recursive: true });
-  } catch (error) {
-    if (!(error instanceof DOMException) || error.name !== "NotFoundError") throw error;
-  }
-  try {
-    await root.getDirectoryHandle(name);
-  } catch (error) {
-    if (error instanceof DOMException && error.name === "NotFoundError") return;
-    throw error;
-  }
-  throw new Error(`OPFS directory remains: ${name}`);
 }
 export async function cleanupStorage(
   entries: readonly StorageEntry[],
@@ -72,7 +57,7 @@ function deleteEntry(entry: StorageEntry, timeout: number): Promise<void> {
     case "indexeddb":
       return deleteDatabase(entry.name, timeout);
     case "opfs-directory":
-      return deleteDirectory(entry.name);
+      return removeOpfsDirectoryEntry(entry.name);
     case "service-worker":
       return cleanupServiceWorker(entry);
     default: {
