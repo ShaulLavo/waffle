@@ -1,29 +1,5 @@
 {
   "version": 1,
-  "fingerprints": {
-    "0911cfaa3bdef8be": 1,
-    "121afafaeb8a841b": 1,
-    "1e4c386a6f381b45": 1,
-    "27aff6e4cd5730dc": 1,
-    "3f4c179addf6e093": 1,
-    "4a7625d53a6e8fb5": 1,
-    "9399bf1d0a2b7e5b": 1,
-    "bd3767c2e9a52898": 1,
-    "d6cdb6ea5b6aa820": 1,
-    "db6e5a57feb8ac7b": 1,
-    "f35fae15b0e747c5": 1
-  },
-  "reasons": {
-    "0911cfaa3bdef8be": "Blocked on #780 (VFS phase 5), which edits this file: build the adopted-root WorkerProcessClient (transport, identity, unused codec, notice sink) for the three broker root-adoption tests from one fixture.",
-    "121afafaeb8a841b": "Removed by #780 (VFS phase 5), which deletes both legacy backends fs/indexeddb.ts and fs/opfs.ts; no consolidation inside code slated for deletion.",
-    "1e4c386a6f381b45": "Blocked on #780 (VFS phase 5), which edits this file: build the adopted-root WorkerProcessClient (transport, identity, unused codec, notice sink) for the three broker root-adoption tests from one fixture.",
-    "27aff6e4cd5730dc": "Removed by #780 (VFS phase 5), which deletes tests/persistence.test.ts together with the legacy persistent filesystem it covers.",
-    "3f4c179addf6e093": "Blocked on #780 (VFS phase 5), which edits this file: share the export-from-source, import-into-target inherited pipe reader setup between the manual and automatic relay tests.",
-    "4a7625d53a6e8fb5": "Blocked on #780 (VFS phase 5), which rewrites the imports of both files and the lines right after these module bytes in browser-worker.test.ts: move the tiny preview1 command module, copied in ten test files, into one tests/fixtures module.",
-    "9399bf1d0a2b7e5b": "Blocked on #780 (VFS phase 5), which edits this file: share the FakeWorker-backed identity, table and fixture-registry setup between the quiesce-fence and post-failure broker tests.",
-    "bd3767c2e9a52898": "Blocked on #780 (VFS phase 5), which edits this file: build the two-binding transport, terminal stream and rejecting codec of both binding-rollback tests from one fixture taking the thrown value.",
-    "d6cdb6ea5b6aa820": "Blocked on #780 (VFS phase 5), which edits this file: run both disposal-fence scripts through one Bun --eval subprocess helper that asserts a clean exit and parses its JSON report.",
-    "db6e5a57feb8ac7b": "Blocked on #780 (VFS phase 5), which edits threads-runtime-fault-control.ts: share the runtime-root transport and pipe-codec WorkerProcessClient setup with c-threads-runtime-browser.ts.",
-    "f35fae15b0e747c5": "Removed by #780 (VFS phase 5), which deletes testing/indexeddb-storage-browser.ts together with the legacy IndexedDB backend it exercises."
-  }
+  "fingerprints": {},
+  "reasons": {}
 }
