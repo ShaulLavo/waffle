@@ -286,7 +286,7 @@ async function flushFullStageBlock(host: DiskfsStageHost, stage: FileStageHandle
  * Validates both caller fingerprint AND canonical destination/precondition/content bindingDigest.
  * Returns the original stored EntryVersion and targetIno even if the file was later changed/unlinked.
  */
-export async function checkIdempotentStageReceipt(
+async function checkIdempotentStageReceipt(
   host: DiskfsStageHost,
   stage: FileStageHandle,
   parentIno: InodeId,
@@ -321,7 +321,7 @@ export async function checkIdempotentStageReceipt(
   };
 }
 
-export async function applyStageCommitMutations(
+async function applyStageCommitMutations(
   host: DiskfsStageHost,
   stage: FileStageHandle,
   parentIno: InodeId,
@@ -415,6 +415,73 @@ export async function applyStageCommitMutations(
     );
   }
   return { inode: record, entryVersion };
+}
+
+export interface DiskfsStageCommitResult {
+  readonly targetIno: InodeId;
+  readonly inode?: InodeRecord;
+  readonly entryVersion: EntryVersion;
+  readonly mutationSeq: bigint;
+  readonly receipt: CommitReceipt;
+  readonly replayed: boolean;
+}
+
+/** What committing a stage needs from the volume beyond the stage host. */
+export interface DiskfsStageCommitHost {
+  readonly stages: DiskfsStageHost;
+  withOpRollback<T>(fn: () => Promise<T>): Promise<T>;
+  tryGetInodeRecord(ino: InodeId): Promise<InodeRecord | undefined>;
+  finishCommit(durable: boolean): Promise<CommitReceipt>;
+  mutationSeq(): bigint;
+}
+
+/** On the commit chain: publish a streamed FileStage, or replay the receipt its opId left. */
+export async function commitDiskFileStage(
+  host: DiskfsStageCommitHost,
+  stage: FileStageHandle,
+  parentIno: InodeId,
+  name: Uint8Array,
+  options: StageCommitOptions & { readonly durable?: boolean },
+): Promise<DiskfsStageCommitResult> {
+  const { stages } = host;
+  if (stage.closed || !stages.activeStages.has(stage.stageId)) {
+    throw new VfsErrnoError(Errno.EBADF, "FileStage is closed");
+  }
+  const idempotent = await checkIdempotentStageReceipt(stages, stage, parentIno, name, options);
+  if (idempotent) {
+    await host.withOpRollback(() => cleanupFileStage(stages, stage));
+    const current = await host.tryGetInodeRecord(idempotent.targetIno);
+    const matchesVersion =
+      current !== undefined &&
+      current.fileIdentity === idempotent.entryVersion.file &&
+      current.contentVersion === idempotent.entryVersion.content &&
+      current.metadataVersion === idempotent.entryVersion.metadata;
+    return {
+      targetIno: idempotent.targetIno,
+      ...(matchesVersion ? { inode: current } : {}),
+      entryVersion: idempotent.entryVersion,
+      mutationSeq: idempotent.receipt.throughMutation,
+      receipt: idempotent.receipt,
+      replayed: true,
+    };
+  }
+  const committedStage = await host.withOpRollback(() =>
+    applyStageCommitMutations(stages, stage, parentIno, name, options),
+  );
+  stages.markDirty();
+  const receipt = await host.finishCommit(options.durable !== false);
+  // Only clear stage state AFTER mutation (and optional durable barrier) succeeds
+  stage.tailUsed = 0;
+  stage.closed = true;
+  stages.activeStages.delete(stage.stageId);
+  return {
+    targetIno: committedStage.inode.ino,
+    inode: committedStage.inode,
+    entryVersion: committedStage.entryVersion,
+    mutationSeq: host.mutationSeq(),
+    receipt,
+    replayed: false,
+  };
 }
 
 export async function cleanupFileStage(
