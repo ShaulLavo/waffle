@@ -106,7 +106,7 @@ These two rules apply on both carriers:
 - **Peer-FIN credit flush.** A receiver coalesces credit until a quarter of its window is pending. Once it has seen the peer's FIN and consumed every byte that arrived before it, it credits all consumed bytes not yet credited at once, whatever their amount. It may credit consumed bytes earlier. It never credits bytes it has not consumed, so bytes still queued keep holding the sender's credit until they are consumed. Without this flush, a final amount below the threshold would never be credited and graceful close could not complete.
 - **Drain expiry.** If the drain deadline expires before graceful close, the server closes as a relay limit: 4003 on WebSocket, application code 3 on WebTransport. Its close log reason is `drain-expired`. This adds no wire code, and clients already map both codes. The TypeScript server in this package still reports drain expiry as a target reset (4001 or code 1). The native server follows the rule.
 
-Before open, auth, origin and policy errors map to `EACCES`, limits and refusal to `ECONNREFUSED`, DNS failure to `ENOTFOUND`, connect timeout to `ETIMEDOUT`, and target unreachability to `EHOSTUNREACH`. Carrier loss before a reply maps to `ENETUNREACH`. After open, resets map to `ECONNRESET`.
+Before open, auth, origin and policy errors map to `EACCES`, limits and refusal to `ECONNREFUSED`, DNS failure to `ENOTFOUND`, connect timeout to `ETIMEDOUT`, and target unreachability to `EHOSTUNREACH`. Carrier loss before a reply maps to `ENETUNREACH`, except on WebTransport after the open header is handed off: the relay may already be dialing the target, so that loss maps to `ECONNRESET` and the connect is final. After open, resets map to `ECONNRESET`.
 
 ## TCP limits and diagnostics
 

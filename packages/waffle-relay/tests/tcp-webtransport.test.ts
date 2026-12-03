@@ -149,25 +149,46 @@ test("invalid discovery hashes cannot allocate a session and fallback sticks", a
     await run.relay.close();
   }
 });
+// A transport that hangs in `phase` and stays open until the client closes it, so only the probe
+// deadline can end the setup. `entered` records how far setup got.
+function hangingSession(phase: "session" | "stream") {
+  const record = { entered: [] as string[], closes: 0 };
+  const factory: WebTransportFactory = () => {
+    record.entered.push("session");
+    const closed = Promise.withResolvers<void>();
+    return {
+      ready: phase === "session" ? new Promise<void>(() => {}) : Promise.resolve(),
+      closed: closed.promise,
+      createBidirectionalStream: () => {
+        record.entered.push("stream");
+        return new Promise(() => {});
+      },
+      close() {
+        record.closes++;
+        closed.resolve();
+      },
+    };
+  };
+  return { factory, record };
+}
 test("session readiness and stream-creation hangs fall back within the complete probe bound", async () => {
-  for (const phase of ["session", "stream"]) {
-    const stream = mockStream();
-    const pending = Promise.withResolvers<void>();
-    const run = fixture(() => ({
-      ready: phase === "session" ? pending.promise : Promise.resolve(),
-      closed: Promise.resolve(),
-      createBidirectionalStream: () => new Promise(() => {}),
-      close() {},
-    }));
+  for (const phase of ["session", "stream"] as const) {
+    const { factory, record } = hangingSession(phase);
+    const run = fixture(factory);
     try {
       await run.relay.connect(target, new AbortController().signal);
-      expect(run.sockets()).toBe(1);
-      expect(stream.headers.length).toBe(0);
+      expect({ phase, ...record, sockets: run.sockets() }).toEqual({
+        phase,
+        entered: phase === "session" ? ["session"] : ["session", "stream"],
+        closes: 1,
+        sockets: 1,
+      });
     } finally {
       await run.relay.close();
     }
   }
 }, 9000);
+
 test("all native reset codes are normalized privately and other messages are carrier loss", () => {
   for (const code of [1, 2, 3, 4] as const) {
     expect(nativeResetReason(code)).toEqual({ code });
@@ -277,28 +298,57 @@ async function headerSubmitted(
 }
 
 test("a forced WebTransport carrier setup that never becomes ready fails within the probe bound", async () => {
-  for (const phase of ["session", "stream"]) {
-    const run = fixture(
-      () => ({
-        ready: phase === "session" ? new Promise<void>(() => {}) : Promise.resolve(),
-        closed: Promise.resolve(),
-        createBidirectionalStream: () => new Promise(() => {}),
-        close() {},
-      }),
-      undefined,
-      { carriers: ["webtransport"] },
-    );
+  for (const phase of ["session", "stream"] as const) {
+    const { factory, record } = hangingSession(phase);
+    const run = fixture(factory, undefined, { carriers: ["webtransport"] });
     try {
       await expect(run.relay.connect(target, new AbortController().signal)).rejects.toHaveProperty(
         "code",
         "ENETUNREACH",
       );
-      expect(run.sockets()).toBe(0);
+      expect({ phase, ...record, sockets: run.sockets() }).toEqual({
+        phase,
+        entered: phase === "session" ? ["session"] : ["session", "stream"],
+        closes: 1,
+        sockets: 0,
+      });
     } finally {
       await run.relay.close();
     }
   }
 }, 9000);
+
+test("a session that closes before it is ready fails setup retryably", async () => {
+  for (const carriers of [["webtransport"], ["webtransport", "websocket"]] as const) {
+    let closes = 0;
+    const run = fixture(
+      () => ({
+        ready: new Promise<void>(() => {}),
+        closed: Promise.resolve(),
+        createBidirectionalStream: () => Promise.reject(new Error("must not allocate")),
+        close() {
+          closes++;
+        },
+      }),
+      undefined,
+      { carriers },
+    );
+    try {
+      const outcome = await run.relay.connect(target, new AbortController().signal).then(
+        (connection) => connection.remote,
+        (error: { code?: string }) => error.code,
+      );
+      expect({ carriers, outcome, closes, sockets: run.sockets() }).toEqual({
+        carriers,
+        outcome: carriers.length === 1 ? "ENETUNREACH" : remote,
+        closes: 1,
+        sockets: carriers.length === 1 ? 0 : 1,
+      });
+    } finally {
+      await run.relay.close();
+    }
+  }
+});
 
 test("a target dial longer than three seconds still opens over WebTransport", async () => {
   const stream = mockStream(okReply(), 3500);
@@ -710,5 +760,263 @@ test("shutting the connector down during readiness closes the session once", asy
       closes: 1,
       sockets: 0,
     });
+  }
+});
+
+test("shutting the connector down inside the session factory closes that transport once", async () => {
+  for (const action of ["close", "revoke"] as const) {
+    let closes = 0;
+    let closesAtShutdown = -1;
+    let shutdown: Promise<void> | undefined;
+    const run = fixture(
+      () => {
+        if (action === "close") shutdown = run.relay.close();
+        else run.relay.revoke();
+        const live = session(mockStream());
+        return {
+          ...live,
+          close(info) {
+            closes++;
+            live.close(info);
+          },
+        };
+      },
+      undefined,
+      { carriers: ["webtransport"] },
+    );
+    const opening = run.relay.connect(target, new AbortController().signal);
+    await expect(opening).rejects.toBeDefined();
+    shutdown ??= run.relay.close();
+    await shutdown.then(() => {
+      closesAtShutdown = closes;
+    });
+    expect({ action, closesAtShutdown, closes, sockets: run.sockets() }).toEqual({
+      action,
+      closesAtShutdown: 1,
+      closes: 1,
+      sockets: 0,
+    });
+  }
+});
+
+// One session whose relay side the test controls through `end()`. Each allocation gets a fresh
+// stream that replies to its open header with `reply`. A local close errors every stream, as on a
+// real WebTransport session. `published` turns true when the client starts reading frames after
+// a reply, which it does just before handing the connection to its caller.
+function controlledSession(reply = okReply()) {
+  const state = { headers: 0, closes: 0, published: false, publishedAtClose: false };
+  const submitted = Promise.withResolvers<void>();
+  const allocated = Promise.withResolvers<void>();
+  const errors: (() => void)[] = [];
+  const errorStreams = () => {
+    for (const error of errors) error();
+  };
+  const stream = () => {
+    let output!: ReadableByteStreamController;
+    let input!: WritableStreamDefaultController;
+    const decoder = new OpenHeaderDecoder();
+    let replied = false;
+    errors.push(() => {
+      const error = new Error("session closed");
+      input.error(error);
+      output.error(error);
+    });
+    return {
+      readable: new ReadableStream<Uint8Array>({
+        type: "bytes",
+        start(controller) {
+          output = controller;
+        },
+        pull() {
+          if (replied) state.published = true;
+        },
+      }),
+      writable: new WritableStream<Uint8Array>({
+        start(controller) {
+          input = controller;
+        },
+        write(bytes) {
+          if (!decoder.push(bytes)) return;
+          state.headers++;
+          replied = true;
+          output.enqueue(reply.slice());
+          submitted.resolve();
+        },
+      }),
+    };
+  };
+  const closed = Promise.withResolvers<void>();
+  const factory: WebTransportFactory = () => ({
+    ready: Promise.resolve(),
+    closed: closed.promise,
+    createBidirectionalStream: () => {
+      allocated.resolve();
+      return Promise.resolve(stream());
+    },
+    close() {
+      state.closes++;
+      state.publishedAtClose = state.published;
+      errorStreams();
+      closed.resolve();
+    },
+  });
+  return {
+    factory,
+    state,
+    submitted: submitted.promise,
+    allocated: allocated.promise,
+    /** The relay side ends every stream, the transport, or both at once. */
+    end(scope: "stream" | "transport" | "both") {
+      if (scope !== "transport") errorStreams();
+      if (scope !== "stream") closed.resolve();
+    },
+  };
+}
+async function microtasks(count: number): Promise<void> {
+  for (let step = 0; step < count; step++) await Promise.resolve();
+}
+
+test("a session or stream that ends before the open header is handed off is retryable", async () => {
+  // The end lands at every step after the stream is allocated. An end before the header write
+  // means the header never left: no header, and the connect is retryable. An end after it is
+  // final. A header written to an already-ended stream would turn a retryable failure final.
+  for (const scope of ["both", "stream"] as const)
+    for (const carriers of [["webtransport"], ["webtransport", "websocket"]] as const)
+      for (let steps = 0; steps < 40; steps++) {
+        const relay = controlledSession(new Uint8Array());
+        const run = fixture(relay.factory, undefined, { carriers });
+        try {
+          const opening = run.relay.connect(target, new AbortController().signal);
+          void opening.catch(() => {});
+          await Promise.race([relay.allocated, opening.then(ignoreOutcome, ignoreOutcome)]);
+          await microtasks(steps);
+          relay.end(scope);
+          const outcome = await opening.then(
+            (connection) => connection.remote,
+            (error: { code?: string }) => error.code,
+          );
+          const handedOff = relay.state.headers === 1;
+          const retried = carriers.length === 1 ? "ENETUNREACH" : remote;
+          expect({ scope, carriers, steps, outcome, sockets: run.sockets() }).toEqual({
+            scope,
+            carriers,
+            steps,
+            outcome: handedOff ? "ECONNRESET" : retried,
+            sockets: handedOff || carriers.length === 1 ? 0 : 1,
+          });
+        } finally {
+          await run.relay.close();
+        }
+      }
+}, 30000);
+
+test("an abort or session end before an accepted reply is published rejects the connect", async () => {
+  // The event lands at every step after the header is submitted. A connect never fulfils if the
+  // event landed before the client published the connection.
+  const outcomes = new Set<string>();
+  for (const event of ["abort", "end"] as const)
+    for (let steps = 0; steps < 40; steps++) {
+      const relay = controlledSession();
+      const run = fixture(relay.factory, undefined, { carriers: ["webtransport"] });
+      const abort = new AbortController();
+      const reason = new Error("caller stopped after the reply");
+      try {
+        const opening = run.relay.connect(target, abort.signal);
+        void opening.catch(() => {});
+        await Promise.race([relay.submitted, opening.then(ignoreOutcome, ignoreOutcome)]);
+        await microtasks(steps);
+        let publishedAtEvent = relay.state.published;
+        if (event === "abort") abort.abort(reason);
+        else relay.end("transport");
+        const outcome = await opening.then(
+          () => "opened",
+          (error: unknown) => (error === reason ? "aborted" : (error as { code?: string }).code),
+        );
+        if (event === "end") publishedAtEvent = relay.state.publishedAtClose;
+        outcomes.add(outcome);
+        expect({ event, steps, outcome, headers: relay.state.headers }).toEqual({
+          event,
+          steps,
+          outcome: publishedAtEvent ? "opened" : event === "abort" ? "aborted" : "ECONNRESET",
+          headers: 1,
+        });
+        expect(run.sockets()).toBe(0);
+      } finally {
+        await run.relay.close();
+      }
+    }
+  // The sweep spans the publication: both sides of it occur.
+  expect(outcomes.has("opened")).toBe(true);
+}, 30000);
+
+test("an open connection resets on abort, session end or revoke, and only a session end needs a new session", async () => {
+  for (const event of ["abort", "end", "revoke"] as const) {
+    const sessions: ReturnType<typeof controlledSession>[] = [];
+    const run = fixture((url, options) => {
+      const relay = controlledSession();
+      sessions.push(relay);
+      return relay.factory(url, options);
+    });
+    const abort = new AbortController();
+    try {
+      const connection = await run.relay.connect(target, abort.signal);
+      if (event === "abort") abort.abort(new Error("caller closed an open connection"));
+      if (event === "end") sessions[0]!.end("both");
+      if (event === "revoke") run.relay.revoke();
+      await expect(connection.readable.getReader().read()).rejects.toBeDefined();
+      const next = await run.relay.connect(target, new AbortController().signal).then(
+        (opened) => opened.remote,
+        (error: { code?: string }) => error.code,
+      );
+      expect({
+        event,
+        next,
+        sessions: sessions.length,
+        closes: sessions[0]!.state.closes,
+        sockets: run.sockets(),
+      }).toEqual({
+        event,
+        next: event === "revoke" ? "EACCES" : remote,
+        sessions: event === "end" ? 2 : 1,
+        closes: event === "abort" ? 0 : 1,
+        sockets: 0,
+      });
+    } finally {
+      await run.relay.close();
+    }
+  }
+});
+
+test("a session that ends while a stream is allocated fails that setup before the probe deadline", async () => {
+  const closed = Promise.withResolvers<void>();
+  const allocating = Promise.withResolvers<void>();
+  const run = fixture(
+    () => ({
+      ready: Promise.resolve(),
+      closed: closed.promise,
+      createBidirectionalStream: () => {
+        allocating.resolve();
+        return new Promise(() => {});
+      },
+      close() {
+        closed.resolve();
+      },
+    }),
+    undefined,
+    { carriers: ["webtransport"] },
+  );
+  try {
+    const opening = run.relay.connect(target, new AbortController().signal).then(
+      () => "opened",
+      (error: { code?: string }) => error.code,
+    );
+    await Promise.race([allocating.promise, opening]);
+    closed.resolve();
+    // Half the 3 s probe deadline: only the session end can settle the connect in time.
+    const deadline = new Promise((resolve) => setTimeout(() => resolve("probe deadline"), 1500));
+    expect(await Promise.race([opening, deadline])).toBe("ENETUNREACH");
+    expect(run.sockets()).toBe(0);
+  } finally {
+    await run.relay.close();
   }
 });

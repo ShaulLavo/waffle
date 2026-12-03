@@ -62,12 +62,12 @@ interface Lease {
 }
 
 /**
- * Owns one WebTransport session shared by many connects. `state` only moves forward, through
- * `close()` and the end of creation. Reservations are taken synchronously when a connect
- * selects the session and are held until that connect fails or its connection closes.
+ * Owns one WebTransport session shared by many connects. Reservations are taken synchronously
+ * when a connect selects the session and are held until that connect fails or its connection
+ * closes. `ended` is the session's only lifecycle state: once it aborts the session is retired
+ * and the transport, whenever it exists, is closed exactly once.
  */
 class SharedSession {
-  private state: "creating" | "ready" | "closing" | "closed" = "creating";
   private reservations = 0;
   private transport: WebTransportLike | undefined;
   private readonly ending = new AbortController();
@@ -82,7 +82,7 @@ class SharedSession {
     host.ownCleanup(this.created.then(ignore, ignore), false);
   }
   get usable(): boolean {
-    return this.state === "creating" || this.state === "ready";
+    return !this.ending.signal.aborted;
   }
   /** Aborts when the session starts closing, for whatever reason. */
   get ended(): AbortSignal {
@@ -101,41 +101,43 @@ class SharedSession {
       },
     };
   }
-  /** The only close path. Later calls find the session already closing and do nothing. */
+  /** The only close path. Later calls find the session already ended and do nothing. */
   close(): void {
-    if (!this.usable) return;
-    this.state = "closing";
+    if (this.ending.signal.aborted) return;
     this.ending.abort(new RelayConnectError("ECONNRESET"));
     this.host.retired(this);
-    const transport = this.transport;
-    if (!transport) {
-      this.state = "closed";
-      return;
-    }
-    transport.close({ closeCode: 0, reason: "cleanup" });
-    const settled = () => {
-      this.state = "closed";
-    };
-    this.host.ownCleanup(transport.closed.then(settled, settled));
+    if (this.transport) this.shut(this.transport);
   }
   private async create(signal: AbortSignal): Promise<WebTransportLike> {
     try {
       const config = await this.host.discover(signal);
       signal.throwIfAborted();
-      const transport = this.host.construct(config.url, config.options);
-      this.transport = transport;
-      void transport.closed.then(
-        () => this.close(),
-        () => this.close(),
-      );
+      const transport = this.adopt(this.host.construct(config.url, config.options));
+      signal.throwIfAborted();
       await cancellable(transport.ready, signal);
       signal.throwIfAborted();
-      this.state = "ready";
       return transport;
     } catch (error) {
       this.close();
       throw error;
     }
+  }
+  /**
+   * The factory can close or revoke the connector before it returns. A transport that arrives
+   * after the session ended is shut here; otherwise `close()` shuts it. Either way, once.
+   */
+  private adopt(transport: WebTransportLike): WebTransportLike {
+    this.transport = transport;
+    void transport.closed.then(
+      () => this.close(),
+      () => this.close(),
+    );
+    if (this.ending.signal.aborted) this.shut(transport);
+    return transport;
+  }
+  private shut(transport: WebTransportLike): void {
+    transport.close({ closeCode: 0, reason: "cleanup" });
+    this.host.ownCleanup(transport.closed.then(ignore, ignore));
   }
 }
 
@@ -179,18 +181,20 @@ export class WebTransportCarrier {
     let replied = false;
     try {
       lease = this.acquire(options.token);
-      const transport = await cancellable(lease.session.created, signal);
-      // The wait can settle just before an abort or a session close; never allocate after either.
-      signal.throwIfAborted();
-      lease.session.ended.throwIfAborted();
+      // Setup ends on the caller's abort, the probe deadline or the end of the session.
+      const setup = AbortSignal.any([signal, lease.session.ended]);
+      const transport = await cancellable(lease.session.created, setup);
+      // Every wait can settle just before one of those lands; recheck after each.
+      setup.throwIfAborted();
       const allocation = transport.createBidirectionalStream();
-      this.ownLateStream(allocation, signal);
-      const raw = await cancellable(allocation, signal);
+      this.ownLateStream(allocation, setup);
+      const raw = await cancellable(allocation, setup);
       framed = new StreamTransport(raw, options.windowBytes, browserResetReason, transport.closed);
       channel = framed.channel;
-      // An abort can land after the stream resolves and before this continuation runs. Recheck
-      // here: the write below starts before `cancellable` looks at the signal.
-      signal.throwIfAborted();
+      setup.throwIfAborted();
+      // The session learns of a transport close a microtask late; a stream that already errored
+      // never received the header, so the attempt is still retryable.
+      if (channel.writer.desiredSize === null) throw new RelayConnectError("ECONNRESET");
       // The probe deadline bounds carrier setup only. Once the header is handed off, the relay
       // owns the target dial, admission is ambiguous and this connect must never replay, so only
       // the caller's connect deadline applies.
@@ -215,6 +219,10 @@ export class WebTransportCarrier {
         if (channel.bufferedBytes) throw new RelayConnectError("ECONNRESET");
         throw connectError(reply.code);
       }
+      // The reply wait can settle just before the caller aborts or the session ends; never
+      // publish a connection either one already ended.
+      options.signal.throwIfAborted();
+      lease.session.ended.throwIfAborted();
       const flow = new TcpFlow(options.windowBytes, reply.window, framed);
       const client = clientFlow(flow, reply.remote, options.signal, lease.session.ended);
       // An open connection keeps its reservation; closing it leaves an idle session cached.
