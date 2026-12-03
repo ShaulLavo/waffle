@@ -497,9 +497,12 @@ row(
     const step = 65536;
     let sent = 0;
     let queued = 0;
-    // Send until the relay holds a full window for the paused target and withholds credit.
+    // Send until the relay holds nearly a full window for the paused target and the client is out
+    // of credit for another step. A relay may write a few bytes past the target's socket buffer and
+    // withhold credit for them until it reaches its coalescing threshold, so the queue need not
+    // reach the exact window.
     const deadline = performance.now() + 20_000;
-    while (queued < stream.peerWindow) {
+    while (queued <= stream.peerWindow - step || stream.sendCredit >= step) {
       if (performance.now() > deadline)
         throw new Error(`the relay queued ${queued} of ${stream.peerWindow} after ${sent} bytes`);
       if (stream.sendCredit >= step) {

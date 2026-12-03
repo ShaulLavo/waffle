@@ -236,7 +236,8 @@ window. The dial and the open reply finish within what is left of the open's `co
 budget. A connection that completes at or after the deadline is closed unused and the open is
 `target-timeout`; a reply not handed by the deadline drops the carrier. An open header that arrives at or after `headerTimeoutMs` closes with 1008.
 Drain-deadline expiry closes with 4003 and the log reason `drain-expired`, and a dial that fails
-with `EHOSTUNREACH` or `ENETUNREACH` is `target-unreachable`.
+with `EHOSTUNREACH` or `ENETUNREACH` is `target-unreachable`. A refused open's reply is followed by
+close 4001; a refused upgrade (origin or limit) closes with 1000 after its reply.
 
 **Issuer and discovery.** `POST /v1/tcp/token` and `POST /v1/tcp/session` behave as described in
 [TCP tokens and issuer](#tcp-tokens-and-issuer). Discovery returns `{ v: 1, webtransport: null }`

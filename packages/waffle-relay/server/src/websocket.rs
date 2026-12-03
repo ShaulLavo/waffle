@@ -166,15 +166,17 @@ async fn refuse_upgrade(mut ws: Ws, logger: &Logger, code: TcpErrorCode, id: u64
         reason: code.as_str(),
         duration_ms: 0,
     }));
-    refuse(&mut ws, code).await;
+    refuse(&mut ws, code, CloseCode::Normal).await;
 }
 
-/// Sends a refusal reply and closes with 1000, waiting at most [`DRAIN`] for the client.
-async fn refuse(ws: &mut Ws, code: TcpErrorCode) {
+/// Sends a refusal reply and closes with `close_code`, waiting at most [`DRAIN`] for the client. A
+/// refused upgrade closes with 1000; a refused open closes with the target-reset code, 4001, the
+/// WebSocket twin of the WebTransport denial's code 1.
+async fn refuse(ws: &mut Ws, code: TcpErrorCode, close_code: CloseCode) {
     let reply = Message::text(protocol::refusal_reply(code));
     let _ = tokio::time::timeout(DRAIN, async {
         if ws.send(reply).await.is_ok() {
-            close(ws, CloseCode::Normal).await;
+            close(ws, close_code).await;
         }
     })
     .await;
@@ -216,7 +218,9 @@ const fn relay_close(code: u16, reason: &'static str) -> End {
     End::Close(CloseCode::Library(code), reason)
 }
 
-const TARGET_RESET: End = relay_close(4001, "target-reset");
+/// The target-reset close code, also sent after an open's refusal reply.
+const OPEN_REFUSED: u16 = 4001;
+const TARGET_RESET: End = relay_close(OPEN_REFUSED, "target-reset");
 const IDLE_TIMEOUT: End = relay_close(4002, "idle-timeout");
 const DRAIN_EXPIRED: End = relay_close(4003, "drain-expired");
 const SHUTDOWN: End = relay_close(4004, "shutdown");
@@ -285,7 +289,7 @@ async fn serve(mut ws: Ws, relay: &Relay, logger: &Logger, reservation: StreamAd
                 reason: code.as_str(),
                 duration_ms: record.started.elapsed().as_millis() as u64,
             }));
-            refuse(&mut ws, code).await;
+            refuse(&mut ws, code, CloseCode::Library(OPEN_REFUSED)).await;
         }
         Outcome::Ended(end) => {
             finish(&mut ws, end).await;
