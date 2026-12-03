@@ -1039,5 +1039,108 @@ test("a failed staging rollback after the source is killed fails the source's re
   expect(readExecCompletion(completion)!.result).toBeLessThan(0);
   f.processTable.exitProcess = exit;
   f.hooks.onRequest = undefined;
+  // The source still exits and its parent reaps it; only the retirement carries the failure.
+  expect(await image.exit).toMatchObject({ kind: "signaled", code: 9 });
+  descriptors.dispose();
+});
+
+/** The source's job retirement: complete, its failure, or undefined while pending. */
+function retirementOf(f: Fixture, job: number): unknown {
+  try {
+    return f.supervisor.jobRetired(job) ? "complete" : undefined;
+  } catch (error) {
+    return error;
+  }
+}
+
+/** A refused staging whose successor exit fails, so its rollback leaves the record alive. */
+async function failedRollback(
+  f: Fixture,
+  image: Awaited<ReturnType<typeof keptSource>>["image"],
+  descriptors: DescriptorTable,
+) {
+  let successor = 0;
+  f.hooks.onRequest = (req) => {
+    if (req.type === "spawnFds") successor = req.childPid;
+  };
+  const exit = f.processTable.exitProcess;
+  f.processTable.exitProcess = (pid) =>
+    pid === successor
+      ? Promise.reject(new Error("injected exit failure"))
+      : exit.call(f.processTable, pid);
+  const claim = f.processTable.claimSpawned;
+  f.processTable.claimSpawned = () => {
+    throw new VfsErrnoError(Errno.ESRCH, "attach refused for the test");
+  };
+  try {
+    const { completion, admitted } = f.exec(
+      image,
+      descriptors,
+      request("cmd", [{ parent: 5, child: 1 }]),
+    );
+    await admitted.catch(() => {});
+    await until(() => readExecCompletion(completion) !== null, "exec completion");
+    expect(readExecCompletion(completion)!.result).toBe(-ProcessErrno.SRCH);
+  } finally {
+    f.processTable.claimSpawned = claim;
+    f.processTable.exitProcess = exit;
+    f.hooks.onRequest = undefined;
+  }
+  await until(() => String(f.diagnostics).includes("injected exit failure"), "cleanup report");
+  return successor;
+}
+
+// C2-FOLLOWUPS 1: a later exec of the same source must not hide the earlier leaked successor.
+for (const later of ["refused", "committed"] as const)
+  test(`a failed rollback still fails the source's retirement after a later ${later} exec`, async () => {
+    const f = await fixture();
+    const { image, descriptors } = await keptSource(f);
+    const job = f.supervisor.table.require(image.pid).job;
+    const leaked = await failedRollback(f, image, descriptors);
+    expect(f.alive(leaked)).toBe(true);
+    const next = request(later === "refused" ? "missing" : "cmd");
+    const { completion, admitted } = f.exec(image, descriptors, next);
+    await admitted.catch(() => {});
+    await until(() => readExecCompletion(completion) !== null, "second exec completion");
+    expect(readExecCompletion(completion)!.result === 0).toBe(later === "committed");
+    if (later === "committed") image.worker.emit({ type: "replaced" });
+    // A refused exec leaves the source running: kill it. A committed one runs the host
+    // successor, which exits by itself.
+    if (later === "refused") f.supervisor.kill(image.pid, 9);
+    if (later === "refused") image.unwound();
+    await until(() => retirementOf(f, job) !== undefined, "source retirement");
+    expect(retirementOf(f, job)).toMatchObject({ errno: 29 });
+    expect(f.alive(leaked)).toBe(true);
+    descriptors.dispose();
+  });
+
+// C2-FOLLOWUPS 4: a filesystem worker fault during a command-scoped exec's staging.
+test("a filesystem worker fault during a command exec's staging settles the exec and its cleanup", async () => {
+  const f = await fixture(async () => 0, testReservations(), "command");
+  const { image, descriptors } = await keptSource(f);
+  const cloning = Promise.withResolvers<void>();
+  f.hooks.onRequest = (req) => {
+    if (req.type !== "spawnFds") return;
+    cloning.resolve();
+    return new Promise<void>(() => {});
+  };
+  const { completion, admitted } = f.exec(
+    image,
+    descriptors,
+    request("cmd", [{ parent: 5, child: 1 }]),
+  );
+  await cloning.promise;
+  // The kernel Worker faults with the clone in flight.
+  f.fake.onerror?.({ message: "injected kernel fault" } as ErrorEvent);
+  await expect(f.readFile("/kept")).rejects.toThrow();
+  await admitted.catch(() => {});
+  await until(() => readExecCompletion(completion) !== null, "exec completion");
+  expect(readExecCompletion(completion)!.result).toBeLessThan(0);
+  f.hooks.onRequest = undefined;
+  const job = f.supervisor.table.require(image.pid).job;
+  f.supervisor.kill(image.pid, 9);
+  image.unwound();
+  // The source's retirement settles: complete, or failed with the staging's cleanup error.
+  await until(() => retirementOf(f, job) !== undefined, "source retirement");
   descriptors.dispose();
 });
