@@ -12,10 +12,10 @@ const VFS_GUEST_BUDGET_BYTES = 13_312;
 // (Spec §13 ceiling: 10 KiB).
 const VFS_OPFS_WORKER_BUDGET_BYTES = 10_240;
 // Dedicated kernel owner (`browser/fs-worker.ts`, full closure with IDB+OPFS+Spec §12 RPC):
-// 117,691 B (114.93 KiB) gzip, down 25.1% from the legacy fs-worker (157,110 B, 153.43 KiB).
+// 117,159 B (114.41 KiB) gzip, down 25.4% from the legacy fs-worker (157,110 B, 153.43 KiB).
 // Raised above the Spec §13 60 KiB hypothesis per AGENTS.md ("raise the budget… note the measured numbers");
 // ~5% headroom to catch accidental growth.
-const KERNEL_WORKER_BUDGET_BYTES = 124_000;
+const KERNEL_WORKER_BUDGET_BYTES = 123_000;
 // Split-build kernel-worker flow rows (`kernelWorkerFlows`) are reported without budgets.
 // Unique split-bundle persistent runtime union (browser/fs-worker + browser/shared-fs page
 // mount/ownership bootstrap + vfs/wasi/adapter + vfs/diskfs/opfs-io-worker):
