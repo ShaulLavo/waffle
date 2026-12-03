@@ -800,43 +800,44 @@ export class SharedFilesystem {
       }
       throw err;
     }
-    const base: EntryStat = {
+    const entry = await this.metadataFromStat(norm, st);
+    if (entry.kind !== "dir") return entry;
+    const entries = await this.host.readdir(norm);
+    const listed = await Promise.all(
+      entries.map((child) =>
+        this.childMetadata(norm === "/" ? `/${child.name}` : `${norm}/${child.name}`),
+      ),
+    );
+    const children = new Map<string, EntryMetadata>();
+    entries.forEach((child, index) => {
+      const metadata = listed[index];
+      if (metadata) children.set(child.name, metadata);
+    });
+    return { ...entry, children };
+  }
+
+  /** A listed child's own metadata, read with lstat; undefined when it vanished after the listing. */
+  private async childMetadata(path: string): Promise<EntryMetadata | undefined> {
+    try {
+      return await this.metadataFromStat(path, await this.host.stat(path, false));
+    } catch (err) {
+      if (isVfsErrnoError(err) && err.errno === Errno.ENOENT) return undefined;
+      throw err;
+    }
+  }
+
+  private async metadataFromStat(path: string, st: VfsPathStat): Promise<EntryMetadata> {
+    const stat: EntryStat = {
       ino: Number(st.ino),
       mtime: Number(st.mtimeNs / 1_000_000n),
       ctime: Number(st.ctimeNs / 1_000_000n),
     };
     if (st.kind === "symlink") {
-      const target = await this.host.readlink(norm);
-      return { ...base, kind: "symlink", target };
+      return { ...stat, kind: "symlink", target: await this.host.readlink(path) };
     }
-    if (st.kind === "socket") return { ...base, kind: "socket" };
-    if (st.kind !== "directory") return { ...base, kind: "file" };
-    const entries = await this.host.readdir(norm);
-    const children = new Map<string, EntryMetadata>();
-    for (const child of entries) {
-      if (child.kind === "symlink") {
-        const target = await this.host.readlink(
-          norm === "/" ? `/${child.name}` : `${norm}/${child.name}`,
-        );
-        children.set(child.name, {
-          ino: Number(child.ino),
-          mtime: base.mtime,
-          ctime: base.ctime,
-          kind: "symlink",
-          target,
-        });
-        continue;
-      }
-      const mapped = mapKind(child.kind);
-      const entryKind = mapped === "symlink" ? "file" : mapped;
-      children.set(child.name, {
-        ino: Number(child.ino),
-        mtime: base.mtime,
-        ctime: base.ctime,
-        kind: entryKind,
-      });
-    }
-    return { ...base, kind: "dir", children };
+    if (st.kind === "directory") return { ...stat, kind: "dir" };
+    if (st.kind === "socket") return { ...stat, kind: "socket" };
+    return { ...stat, kind: "file" };
   }
 
   private async resolveOp(path: string): Promise<ResolvedEntry | undefined> {
