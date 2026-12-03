@@ -1336,4 +1336,89 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
       expect(rootCount).toBeLessThanOrEqual(2);
     }
   });
+
+  test("OpfsIoWorkerEngine retries transient sync-handle lock errors on meta and extents", async () => {
+    const errorsByFile = new Map<string, Error[]>([
+      [
+        "meta",
+        [
+          new DOMException("The object is in an invalid state.", "InvalidStateError"),
+          new DOMException("Locked", "NoModificationAllowedError"),
+        ],
+      ],
+      [
+        "e0",
+        [
+          new DOMException("The object is in an invalid state.", "InvalidStateError"),
+          new DOMException("Transient read lock", "NotReadableError"),
+        ],
+      ],
+      ["e1", [new DOMException("Permission denied", "NotAllowedError")]],
+      [
+        "e2",
+        [
+          new DOMException("Still locked 1", "InvalidStateError"),
+          new DOMException("Still locked 2", "InvalidStateError"),
+          new DOMException("Still locked 3", "InvalidStateError"),
+        ],
+      ],
+    ]);
+    const attempts = new Map<string, number>();
+    const makeHandle = () => ({
+      getSize: () => BLOCK_SIZE,
+      read: (buf: Uint8Array) => buf.byteLength,
+      write: (buf: Uint8Array) => buf.byteLength,
+      flush: () => {},
+      truncate: () => {},
+      close: () => {},
+    });
+    const dirMock = {
+      getDirectoryHandle: async () => dirMock,
+      getFileHandle: async (fileName: string) => ({
+        createSyncAccessHandle: async () => {
+          attempts.set(fileName, (attempts.get(fileName) ?? 0) + 1);
+          const nextErr = errorsByFile.get(fileName)?.shift();
+          if (nextErr) throw nextErr;
+          return makeHandle();
+        },
+      }),
+    };
+    const origNavigator = globalThis.navigator;
+    Object.defineProperty(globalThis, "navigator", {
+      configurable: true,
+      value: { storage: { getDirectory: async () => dirMock } },
+    });
+    try {
+      const io = new OpfsIoWorkerEngine([1, 1]);
+      const opened = await io.handle({
+        id: 1,
+        incarnation: 1,
+        kind: "open",
+        dirName: "retry-vol",
+        create: true,
+        readOnly: false,
+        maxHandles: 4,
+      });
+      expect(opened.response.ok).toBe(true);
+      expect(attempts.get("meta")).toBe(3);
+
+      const read0 = await io.handle({ id: 2, incarnation: 1, kind: "read", extent: 0, block: 0 });
+      expect(read0.response.ok).toBe(true);
+      expect(attempts.get("e0")).toBe(3);
+
+      // Non-transient error must fail immediately without retrying.
+      const read1 = await io.handle({ id: 3, incarnation: 1, kind: "read", extent: 1, block: 0 });
+      expect(read1.response.ok).toBe(false);
+      expect(attempts.get("e1")).toBe(1);
+
+      // Exhausting all retries propagates the transient error after 1 + retryDelaysMs.length tries.
+      const read2 = await io.handle({ id: 4, incarnation: 1, kind: "read", extent: 2, block: 0 });
+      expect(read2.response.ok).toBe(false);
+      expect(attempts.get("e2")).toBe(3);
+
+      await io.handle({ id: 5, incarnation: 1, kind: "close" });
+    } finally {
+      Object.defineProperty(globalThis, "navigator", { configurable: true, value: origNavigator });
+    }
+  });
 });
