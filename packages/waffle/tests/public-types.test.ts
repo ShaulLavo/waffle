@@ -27,7 +27,7 @@ describe("public type closure", () => {
   );
 
   test(
-    "reports unexported types named by parameters, inferred returns and projections",
+    "reports unexported types named by parameters, inferred returns and projected fields",
     () => {
       const dir = mkdtempSync(join(tmpdir(), "waffle-public-types-"));
       try {
@@ -40,6 +40,26 @@ export interface Base { readonly kept: Kept; readonly dropped: Dropped }
 export interface Dropped { readonly value: null }
 export interface Wide { readonly held: Held; readonly skipped: Dropped }
 export interface Held { readonly value: boolean }
+export interface Box<T> {
+  readonly value: T;
+  readonly list: readonly T[];
+  readonly record: { readonly inner: T };
+  open(options: T): Promise<T>;
+  readonly pair: readonly [T, MessagePort];
+  readonly map: Record<string, T>;
+  readonly later?: Promise<T> | null;
+  readonly omitted: Dropped;
+}
+export interface InTuple { readonly value: number }
+export interface InRecord { readonly value: number }
+export interface InOptional { readonly value: number }
+export interface InField { readonly value: number }
+export interface InArray { readonly value: number }
+export interface InLiteral { readonly value: number }
+export interface InMethod { readonly value: number }
+export interface InHeritage { readonly value: number }
+export interface InAlias { readonly value: number }
+export interface Boxed extends Box<InHeritage> {}
 interface Private { readonly value: number }
 export class Owner {
   private secret: Private | undefined;
@@ -51,7 +71,17 @@ export const make = () => null as unknown as Inferred;
         writeFileSync(
           join(dir, "index.ts"),
           `export { Owner, make } from "./inner.js";
-import type { Base, Wide } from "./inner.js";
+import type { Base, Box, Boxed, InAlias, InArray, InField, InLiteral, InMethod, InOptional, InRecord, InTuple, Wide } from "./inner.js";
+type Through<T> = Pick<Box<T>, "value">;
+export type Field = Pick<Box<InField>, "value">;
+export type List = Pick<Box<InArray>, "list">;
+export type Literal = Pick<Box<InLiteral>, "record">;
+export interface Method extends Pick<Box<InMethod>, "open"> {}
+export type Inherited = Pick<Boxed, "value">;
+export type Aliased = Through<InAlias>;
+export type Tupled = Pick<Box<InTuple>, "pair">;
+export type Recorded = Pick<Box<InRecord>, "map">;
+export type Optional = Pick<Box<InOptional>, "later">;
 export type View = Omit<Base, "dropped">;
 export interface Narrow extends Pick<Wide, "held"> {}
 `,
@@ -62,8 +92,18 @@ export interface Narrow extends Pick<Wide, "held"> {}
         expect(unnamed.map((found) => found.type).toSorted()).toEqual([
           "Held",
           "Hidden",
+          "InAlias",
+          "InArray",
+          "InField",
+          "InHeritage",
+          "InLiteral",
+          "InMethod",
+          "InOptional",
+          "InRecord",
+          "InTuple",
           "Inferred",
           "Kept",
+          "Through",
         ]);
       } finally {
         rmSync(dir, { recursive: true, force: true });

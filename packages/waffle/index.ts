@@ -52,6 +52,7 @@ export type {
   PathStat as VfsPathStat,
   RootOptions,
   SyncResult,
+  UnlinkOptions,
   VolatileBarrier,
   VolumeId,
   WatchBatch,

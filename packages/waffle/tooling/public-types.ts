@@ -140,6 +140,70 @@ function declaredUnder(
   return declarations.sourceName(file).startsWith(`${directory}/`);
 }
 
+/** Symbols that name a type a consumer writes down, as opposed to an inline shape. */
+const NAMED = ts.SymbolFlags.Class | ts.SymbolFlags.Interface | ts.SymbolFlags.Enum;
+
+/** The types an inline shape is made of: its members, signatures and index values. */
+function shapeParts(checker: ts.TypeChecker, type: ts.Type): ts.Type[] {
+  const members = checker.getPropertiesOfType(type).map((p) => checker.getTypeOfSymbol(p));
+  const signatures = type.getCallSignatures().concat(type.getConstructSignatures());
+  const signed = signatures.flatMap((signature) =>
+    signature
+      .getParameters()
+      .map((parameter) => checker.getTypeOfSymbol(parameter))
+      .concat(signature.getReturnType()),
+  );
+  const indexed = checker.getIndexInfosOfType(type).map((info) => info.type);
+  return members.concat(signed, indexed);
+}
+
+/** Only a reference has type arguments to ask the checker for. */
+function typeArguments(checker: ts.TypeChecker, type: ts.Type): readonly ts.Type[] {
+  if (!((type as ts.ObjectType).objectFlags & ts.ObjectFlags.Reference)) return [];
+  return checker.getTypeArguments(type as ts.TypeReference);
+}
+
+/**
+ * Names every type an instantiated type is built from. A generic base's declaration only says `T`,
+ * so a projected member's substituted types are visible to the checker alone.
+ */
+function walkType(
+  declarations: Declarations,
+  root: ts.Type,
+  refer: (symbol: ts.Symbol) => void,
+): void {
+  const { checker } = declarations;
+  const inPackage = (symbol: ts.Symbol): boolean => {
+    const file = symbol.declarations?.[0]?.getSourceFile();
+    return file !== undefined && declarations.isPackageFile(file);
+  };
+  const seen = new Set<ts.Type>();
+  const pending: ts.Type[] = [root];
+
+  const parts = (type: ts.Type): readonly ts.Type[] => {
+    const alias = type.aliasSymbol;
+    if (alias && inPackage(alias)) {
+      refer(alias);
+      return type.aliasTypeArguments ?? [];
+    }
+    if (type.isUnionOrIntersection()) return type.types;
+    if (!(type.flags & ts.TypeFlags.Object)) return [];
+    if (checker.isTupleType(type)) return typeArguments(checker, type);
+    const symbol = type.getSymbol();
+    if (!symbol || !(symbol.flags & NAMED)) return shapeParts(checker, type);
+    if (inPackage(symbol)) refer(symbol);
+    // A named type's members belong to its declaration; only its arguments are substituted here.
+    return typeArguments(checker, type);
+  };
+
+  while (pending.length) {
+    const type = pending.pop()!;
+    if (seen.has(type)) continue;
+    seen.add(type);
+    pending.push(...parts(type));
+  }
+}
+
 /** Walks every declaration reachable from one entry's exports. */
 function walkEntry(declarations: Declarations, entry: PublicTypeEntry): UnnamedType[] {
   const { checker } = declarations;
@@ -154,13 +218,10 @@ function walkEntry(declarations: Declarations, entry: PublicTypeEntry): UnnamedT
     }
   };
 
-  const refer = (name: ts.Node, label: string, required: boolean): void => {
-    const at = checker.getSymbolAtLocation(rightmost(name));
-    if (!at) throw new Error(`Cannot resolve ${name.getText()} named by ${label}`);
-    const symbol = unaliased(checker, at);
+  const referSymbol = (symbol: ts.Symbol, label: string, required: boolean): void => {
     if (symbol.flags & ts.SymbolFlags.TypeParameter) return;
     const declaration = symbol.declarations?.[0];
-    if (!declaration) throw new Error(`Cannot resolve ${name.getText()} named by ${label}`);
+    if (!declaration) throw new Error(`Cannot resolve ${symbol.name} named by ${label}`);
     if (!declarations.isPackageFile(declaration.getSourceFile())) return;
     queue(symbol, "");
     if (!required || nameable.has(symbol) || found.has(symbol)) return;
@@ -171,10 +232,20 @@ function walkEntry(declarations: Declarations, entry: PublicTypeEntry): UnnamedT
     });
   };
 
+  const refer = (name: ts.Node, label: string, required: boolean): void => {
+    const at = checker.getSymbolAtLocation(rightmost(name));
+    if (!at) throw new Error(`Cannot resolve ${name.getText()} named by ${label}`);
+    referSymbol(unaliased(checker, at), label, required);
+  };
+
   /** Visit only the members a projection keeps; its base stays unnamed. */
   const project = (node: ts.NodeWithTypeArguments, label: string): void => {
     for (const property of checker.getPropertiesOfType(checker.getTypeFromTypeNode(node))) {
-      queue(property, `${label}.${property.name}`);
+      const member = `${label}.${property.name}`;
+      queue(property, member);
+      walkType(declarations, checker.getTypeOfSymbol(property), (symbol) =>
+        referSymbol(symbol, member, true),
+      );
     }
     for (const key of node.typeArguments?.slice(1) ?? []) visit(key, label);
   };
