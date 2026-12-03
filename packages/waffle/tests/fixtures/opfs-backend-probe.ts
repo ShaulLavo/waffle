@@ -1,8 +1,9 @@
 /**
- * Opens two named OPFS roots through the page's OPFS I/O Worker: one whose name is an IndexedDB
+ * Opens named OPFS roots through the page's OPFS I/O Worker: one whose name is an IndexedDB
  * catalog workspace, and one OPFS-only. Each opens twice, once with the I/O Worker failing as soon
  * as the page watches it (before the kernel has read the catalog), once with it failing after a
- * write, and prints what the runtime saw as JSON. Opening an OPFS disk reserves the process-wide
+ * write. A third OPFS-only root fails its I/O Worker while the kernel's legacy probe waits in
+ * `getDirectory()`. Prints what the runtime saw as JSON. Opening an OPFS disk reserves the process-wide
  * OPFS handle budget, so the regression runs this in its own Bun process.
  */
 import { SharedFilesystem } from "../../browser/shared-fs.js";
@@ -14,9 +15,20 @@ import { kernelWorkerClass } from "./runtime-kernel-worker.js";
 
 const { locks } = installFakeBrowserStorage();
 const opfsRoot = new FakeOpfsDirectory();
+/** While set, `getDirectory()` records its caller's entry and never answers. */
+let directoryHang: { entered: boolean } | undefined;
 Object.defineProperty(globalThis, "navigator", {
   configurable: true,
-  value: { locks, storage: { getDirectory: async () => opfsRoot } },
+  value: {
+    locks,
+    storage: {
+      getDirectory: async () => {
+        if (!directoryHang) return opfsRoot;
+        directoryHang.entered = true;
+        return new Promise<never>(() => {});
+      },
+    },
+  },
 });
 
 const Kernel = kernelWorkerClass();
@@ -77,12 +89,48 @@ async function probe(name: string, failEarly: boolean) {
   return seen;
 }
 
+/** Wait up to `ms` for `pending` to settle; "pending" when it did not. */
+const settled = (pending: Promise<string>, ms: number) =>
+  Promise.race([pending, Bun.sleep(ms).then(() => "pending")]);
+
+/**
+ * Fail the I/O Worker while the kernel's legacy OPFS probe waits in `getDirectory()`, and report
+ * how startup settles and whether the workspace lock is still held, without disposing.
+ */
+async function probeMidLegacyCheck(name: string) {
+  PageWorker.failEarly = false;
+  const hang = { entered: false };
+  directoryHang = hang;
+  const fs = new SharedFilesystem({ storage: "opfs", name, worker: "./kernel-worker.js" });
+  const io = PageWorker.io.at(-1)!;
+  const ready = outcome(fs.ready());
+  const deadline = Date.now() + 2_000;
+  while (!hang.entered && Date.now() < deadline) await Bun.sleep(5);
+  const lock = `waffle-diskfs-lock-${name}`;
+  const lockHeldInProbe = locks.held(lock);
+  io.fail();
+  const readyOutcome = await settled(ready, 1_000);
+  // The kernel unwinds the cancelled mount on its own; nothing here disposes it.
+  const released = Date.now() + 1_000;
+  while (locks.held(lock) && Date.now() < released) await Bun.sleep(5);
+  const seen = {
+    entered: hang.entered,
+    lockHeldInProbe,
+    ready: readyOutcome,
+    lockHeldAfter: locks.held(lock),
+  };
+  directoryHang = undefined;
+  await fs.dispose().catch(() => {});
+  return seen;
+}
+
 const { id } = await createBrowserWorkspacesApi().create({ name: "on IndexedDB" });
 const result = {
   indexedDbEarly: await probe(id, true),
   indexedDbLate: await probe(id, false),
   opfsEarly: await probe("opfs-early-ws", true),
   opfsLate: await probe("opfs-late-ws", false),
+  opfsMidProbe: await probeMidLegacyCheck("opfs-mid-probe-ws"),
 };
 console.log(JSON.stringify(result));
 process.exit(0);

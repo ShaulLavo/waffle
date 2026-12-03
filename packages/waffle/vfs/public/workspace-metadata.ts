@@ -41,8 +41,17 @@ function dataProperty(owner: object, key: PropertyKey): unknown {
   return descriptor.value as unknown;
 }
 
+/**
+ * Whether `value`'s prototype is null or some realm's `Object.prototype`, the one root object a
+ * plain object can inherit from. Checked by shape, so an iframe's or worker's JSON passes too.
+ */
+function isPlainObjectPrototype(prototype: object | null): boolean {
+  return prototype === null || Object.getPrototypeOf(prototype) === null;
+}
+
 function copyArray(value: readonly unknown[], depth: number, budget: Budget): JsonValue[] {
-  if (Object.getPrototypeOf(value) !== Array.prototype) {
+  // Every realm's `Array.prototype` is itself an array; a subclass's prototype is not.
+  if (!Array.isArray(Object.getPrototypeOf(value))) {
     throw invalid("Workspace metadata arrays must be plain arrays");
   }
   const { length } = value;
@@ -55,8 +64,7 @@ function copyArray(value: readonly unknown[], depth: number, budget: Budget): Js
 }
 
 function copyObject(value: object, depth: number, budget: Budget): WorkspaceMetadata {
-  const prototype: unknown = Object.getPrototypeOf(value);
-  if (prototype !== Object.prototype && prototype !== null) {
+  if (!isPlainObjectPrototype(Object.getPrototypeOf(value) as object | null)) {
     throw invalid("Workspace metadata objects must be plain objects");
   }
   const keys = Reflect.ownKeys(value);
@@ -110,10 +118,18 @@ function copyValue(value: unknown, depth: number, budget: Budget): JsonValue {
   return copyObject(value, depth + 1, budget);
 }
 
-/** A detached copy of `metadata` once it is checked to be a plain JSON object within the bounds. */
+/**
+ * A detached copy of `metadata` once it is checked to be a plain JSON object within the bounds.
+ * Inspecting an exotic input can throw, for example a revoked Proxy: that fails `EINVAL` too.
+ */
 export function checkedWorkspaceMetadata(metadata: unknown): WorkspaceMetadata {
-  if (typeof metadata !== "object" || metadata === null || Array.isArray(metadata)) {
-    throw invalid("Workspace metadata must be a JSON object");
+  try {
+    if (typeof metadata !== "object" || metadata === null || Array.isArray(metadata)) {
+      throw invalid("Workspace metadata must be a JSON object");
+    }
+    return copyObject(metadata, 1, new Budget());
+  } catch (error) {
+    if (error instanceof VfsErrnoError) throw error;
+    throw invalid("Workspace metadata could not be read as plain JSON");
   }
-  return copyObject(metadata, 1, new Budget());
 }
