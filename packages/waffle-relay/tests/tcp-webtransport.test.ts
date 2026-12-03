@@ -2,7 +2,11 @@ import { expect, test } from "bun:test";
 import { createRelayConnect, type RelayConnectOptions } from "../src/tcp-client.js";
 import { encodeOpenHeader, parseOpen, OpenHeaderDecoder } from "../src/tcp-protocol.js";
 import { nativeResetCode, nativeResetReason } from "../src/webtransport-native.js";
-import type { WebTransportFactory, WebTransportLike } from "../src/tcp-webtransport.js";
+import {
+  WebTransportCarrier,
+  type WebTransportFactory,
+  type WebTransportLike,
+} from "../src/tcp-webtransport.js";
 import type { ClientWebSocket } from "../src/tcp-websocket.js";
 
 const target = { host: "echo.example", port: 80 };
@@ -427,56 +431,71 @@ test("cancelling one opening stream leaves another stream on the same session di
   }
 }, 15000);
 
-test("cancelling a pending open while another connect acquires its session never strands that connect", async () => {
-  // Sweep A's cancellation across every microtask step of B's connect, so it also lands between
-  // B selecting the cached session and B allocating a stream on it. Before B selects, A may close
-  // the idle session and B opens a fresh one; either way B must never allocate on a closed session.
-  for (let steps = 0; steps < 80; steps++) {
-    const first = mockStream(new Uint8Array());
-    const second = mockStream();
-    const streams = [first, second];
-    let closedAllocations = 0;
-    const run = fixture(
-      () => {
-        let closed = false;
-        const handed: ReturnType<typeof mockStream>[] = [];
-        const live = session(first);
-        return {
-          ...live,
-          createBidirectionalStream: async () => {
-            if (closed) {
-              closedAllocations++;
-              throw new Error("session closed");
-            }
-            const stream = streams.shift()!;
-            handed.push(stream);
-            return stream;
-          },
-          close(info) {
-            closed = true;
-            for (const stream of handed)
-              try {
-                stream.output().error(new Error("session closed"));
-              } catch {
-                // Already ended by the client.
-              }
-            live.close(info);
-          },
-        };
-      },
-      undefined,
-      { carriers: ["webtransport"] },
-    );
+function endStreams(streams: readonly ReturnType<typeof mockStream>[]): void {
+  for (const stream of streams)
     try {
-      const abort = new AbortController();
-      const a = run.relay.connect(target, abort.signal);
-      void a.catch(() => {});
-      await headerSubmitted(first, a);
-      const b = run.relay.connect(target, new AbortController().signal);
-      void b.catch(() => {});
-      for (let step = 0; step < steps; step++) await Promise.resolve();
-      const reason = new Error("first caller cancelled");
-      abort.abort(reason);
+      stream.output().error(new Error("session closed"));
+    } catch {
+      // Already ended by the client.
+    }
+}
+// Hands out `streams` in order. Closing a session ends the streams it handed out, and a stream
+// allocated on a closed session is counted and rejected, as on a real WebTransport session.
+function sessionSweep(streams: ReturnType<typeof mockStream>[]) {
+  const counts = { closes: 0, closedAllocations: 0 };
+  const factory: WebTransportFactory = () => {
+    let closed = false;
+    const handed: ReturnType<typeof mockStream>[] = [];
+    const live = session(streams[0]!);
+    return {
+      ...live,
+      createBidirectionalStream: async () => {
+        if (closed) {
+          counts.closedAllocations++;
+          throw new Error("session closed");
+        }
+        const stream = streams.shift()!;
+        handed.push(stream);
+        return stream;
+      },
+      close(info) {
+        counts.closes++;
+        closed = true;
+        endStreams(handed);
+        live.close(info);
+      },
+    };
+  };
+  return { factory, counts };
+}
+// A sends its header and waits for a reply; B starts a connect; after `steps` microtasks of B's
+// connect, `cancel` runs. The sweep covers B before, during and after taking A's session.
+async function sweepSecondConnect(
+  steps: number,
+  cancel: (a: AbortController, b: AbortController) => void,
+) {
+  const first = mockStream(new Uint8Array());
+  const second = mockStream();
+  const { factory, counts } = sessionSweep([first, second]);
+  const run = fixture(factory, undefined, { carriers: ["webtransport"] });
+  const aborts = { a: new AbortController(), b: new AbortController() };
+  const a = run.relay.connect(target, aborts.a.signal);
+  void a.catch(() => {});
+  await headerSubmitted(first, a);
+  const b = run.relay.connect(target, aborts.b.signal);
+  void b.catch(() => {});
+  for (let step = 0; step < steps; step++) await Promise.resolve();
+  cancel(aborts.a, aborts.b);
+  return { run, counts, a, b };
+}
+
+test("cancelling a pending open while another connect acquires its session never strands that connect", async () => {
+  // Before B selects a session, A may close the idle one and B opens a fresh session; either way
+  // B must never allocate on a closed session.
+  for (let steps = 0; steps < 80; steps++) {
+    const reason = new Error("first caller cancelled");
+    const { run, counts, a, b } = await sweepSecondConnect(steps, (first) => first.abort(reason));
+    try {
       await expect(a).rejects.toBe(reason);
       const opened = await b.then(
         (connection) => connection.remote,
@@ -484,8 +503,32 @@ test("cancelling a pending open while another connect acquires its session never
       );
       expect(opened).toEqual(remote);
       expect(run.relay.carrier).toBe("webtransport");
-      expect({ steps, closedAllocations, sockets: run.sockets() }).toEqual({
+      expect({
         steps,
+        closedAllocations: counts.closedAllocations,
+        sockets: run.sockets(),
+      }).toEqual({ steps, closedAllocations: 0, sockets: 0 });
+    } finally {
+      await run.relay.close();
+    }
+  }
+}, 30000);
+
+test("cancelling both connects closes their idle session exactly once", async () => {
+  for (let steps = 0; steps < 80; steps++) {
+    const reasons = { a: new Error("first cancelled"), b: new Error("second cancelled") };
+    const { run, counts, a, b } = await sweepSecondConnect(steps, (first, second) => {
+      first.abort(reasons.a);
+      second.abort(reasons.b);
+    });
+    try {
+      await expect(a).rejects.toBe(reasons.a);
+      await expect(b).rejects.toBe(reasons.b);
+      // Let a reservation returned after B's rejection settle before counting.
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect({ steps, ...counts, sockets: run.sockets() }).toEqual({
+        steps,
+        closes: 1,
         closedAllocations: 0,
         sockets: 0,
       });
@@ -495,8 +538,10 @@ test("cancelling a pending open while another connect acquires its session never
   }
 }, 30000);
 
-test("every exit path releases its session reservation", async () => {
+test("every exit path returns its session reservation", async () => {
   // A leaked reservation would keep an idle session open: the final failed open must close it.
+  // The carrier is driven directly: `open` reserves synchronously, so both waiters are queued on
+  // the shared session creation before it becomes ready.
   const ready = Promise.withResolvers<void>();
   const denied = () =>
     mockStream(encodeOpenHeader({ v: 1, ok: false, code: "destination-denied" }));
@@ -504,8 +549,14 @@ test("every exit path releases its session reservation", async () => {
   const silent = mockStream(new Uint8Array());
   const streams = [denied(), opened, denied(), silent];
   let closes = 0;
-  const run = fixture(
-    () => {
+  const carrier = new WebTransportCarrier({
+    endpoint: "https://relay.example/",
+    fetch: Object.assign(
+      async () =>
+        Response.json({ v: 1, webtransport: { url: "https://127.0.0.1:4433/v1/tcp/wt" } }),
+      { preconnect: () => {} },
+    ),
+    factory: () => {
       const live = session(opened);
       return {
         ...live,
@@ -517,42 +568,68 @@ test("every exit path releases its session reservation", async () => {
         },
       };
     },
-    undefined,
-    { carriers: ["webtransport"] },
-  );
+  });
+  const open = (signal = new AbortController().signal) =>
+    carrier.open({ token: "page-only-token", target, signal, windowBytes: 262144 }).opened;
   try {
-    // A failed reply while a second caller aborts before the shared session is ready.
-    const replied = run.relay.connect(target, new AbortController().signal);
+    // A final error reply, and a second waiter that aborts before the session is ready, so its
+    // reservation lands after its rejection.
+    const replied = open();
     const waiting = new AbortController();
-    const abortedWaiter = run.relay.connect(target, waiting.signal);
-    void abortedWaiter.catch(() => {});
-    // Let both connects reach the shared session creation, which waits on `ready`.
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    const abortedWaiter = open(waiting.signal);
     const reason = new Error("aborted before the session was ready");
     waiting.abort(reason);
     await expect(abortedWaiter).rejects.toBe(reason);
     ready.resolve();
     await expect(replied).rejects.toHaveProperty("code", "EACCES");
     // A successful open whose stream later resets.
-    const connection = await run.relay.connect(target, new AbortController().signal);
+    const connection = await open();
     opened.output().error(new Error("target reset"));
     await expect(connection.readable.getReader().read()).rejects.toBeDefined();
-    // Another failed reply.
-    await expect(run.relay.connect(target, new AbortController().signal)).rejects.toHaveProperty(
-      "code",
-      "EACCES",
-    );
+    // Another final error reply.
+    await expect(open()).rejects.toHaveProperty("code", "EACCES");
     expect(closes).toBe(0);
     // An abort after handoff is the last user, so it closes the idle session.
     const cancel = new AbortController();
-    const last = run.relay.connect(target, cancel.signal);
-    void last.catch(() => {});
+    const last = open(cancel.signal);
     await headerSubmitted(silent, last);
     cancel.abort(new Error("last caller cancelled"));
     await expect(last).rejects.toThrow("last caller cancelled");
     expect(closes).toBe(1);
-    expect(run.sockets()).toBe(0);
   } finally {
-    await run.relay.close();
+    await carrier.close();
+  }
+});
+
+test("cancelling the connect that started session creation leaves other waiters on it", async () => {
+  const ready = Promise.withResolvers<void>();
+  const stream = mockStream();
+  let sessions = 0;
+  const carrier = new WebTransportCarrier({
+    endpoint: "https://relay.example/",
+    fetch: Object.assign(
+      async () =>
+        Response.json({ v: 1, webtransport: { url: "https://127.0.0.1:4433/v1/tcp/wt" } }),
+      { preconnect: () => {} },
+    ),
+    factory: () => {
+      sessions++;
+      return { ...session(stream), ready: ready.promise };
+    },
+  });
+  const open = (signal: AbortSignal) =>
+    carrier.open({ token: "page-only-token", target, signal, windowBytes: 262144 }).opened;
+  try {
+    const starter = new AbortController();
+    const first = open(starter.signal);
+    const second = open(new AbortController().signal);
+    const reason = new Error("starter cancelled");
+    starter.abort(reason);
+    await expect(first).rejects.toBe(reason);
+    ready.resolve();
+    expect((await second).remote).toEqual(remote);
+    expect(sessions).toBe(1);
+  } finally {
+    await carrier.close();
   }
 });
