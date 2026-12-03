@@ -825,6 +825,7 @@ function controlledSession(reply = okReply()) {
       readable: new ReadableStream<Uint8Array>({
         type: "bytes",
         start(controller) {
+          if (!("byobRequest" in controller)) throw new Error("Expected byte stream");
           output = controller;
         },
         pull() {
@@ -913,7 +914,7 @@ test("a session or stream that ends before the open header is handed off is retr
 test("an abort or session end before an accepted reply is published rejects the connect", async () => {
   // The event lands at every step after the header is submitted. A connect never fulfils if the
   // event landed before the client published the connection.
-  const outcomes = new Set<string>();
+  const outcomes = new Set<string | undefined>();
   for (const event of ["abort", "end"] as const)
     for (let steps = 0; steps < 40; steps++) {
       const relay = controlledSession();
