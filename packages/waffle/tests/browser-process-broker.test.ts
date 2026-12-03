@@ -64,6 +64,19 @@ function chargedRegistry(
   });
 }
 
+/** A process table whose registry holds one interruptible empty-module `fixture` executable. */
+function interruptibleFixtureProcesses() {
+  const identities = new ProcessIdentityAllocator(),
+    table = new ProcessTable(identities),
+    registry = new ExecutableRegistry();
+  registry.register("fixture", {
+    adapter: "fixture",
+    module: new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])),
+    interruptible: true,
+  });
+  return { identities, table, registry };
+}
+
 function unusedFilesystem(): ProcessFilesystem {
   return {
     connect() {
@@ -1120,14 +1133,7 @@ test("suspension still fences and stops every consumer when a Worker collects a 
 });
 
 test("suspension skips consumed shared outcomes still retained in completed host records", async () => {
-  const identities = new ProcessIdentityAllocator(),
-    table = new ProcessTable(identities),
-    registry = new ExecutableRegistry();
-  registry.register("fixture", {
-    adapter: "fixture",
-    module: new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])),
-    interruptible: true,
-  });
+  const { identities, table, registry } = interruptibleFixtureProcesses();
   let stopped = 0,
     retired = 0;
   const diagnostics: unknown[] = [];
@@ -1318,14 +1324,7 @@ for (const phase of ["publication", "outcome snapshot"] as const)
   });
 
 test("a completed runtime root retains queued background descendants until their job is reaped", async () => {
-  const identities = new ProcessIdentityAllocator(),
-    table = new ProcessTable(identities),
-    registry = new ExecutableRegistry();
-  registry.register("fixture", {
-    adapter: "fixture",
-    module: new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])),
-    interruptible: true,
-  });
+  const { identities, table, registry } = interruptibleFixtureProcesses();
   let retired = 0,
     launches = 0;
   const broker = new BrowserProcessBroker({
@@ -1447,14 +1446,7 @@ for (const terminal of ["cleanup-error", "exit", "error"] as const)
       }
     }
     globalThis.Worker = FakeWorker as unknown as typeof Worker;
-    const identities = new ProcessIdentityAllocator(),
-      table = new ProcessTable(identities),
-      registry = new ExecutableRegistry();
-    registry.register("fixture", {
-      adapter: "fixture",
-      module: new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])),
-      interruptible: true,
-    });
+    const { identities, table, registry } = interruptibleFixtureProcesses();
     let releaseFence!: () => void,
       reaped = 0;
     const fence = new Promise<void>((resolve) => {
@@ -2067,14 +2059,7 @@ for (const completion of [
       }
     }
     globalThis.Worker = FakeWorker as unknown as typeof Worker;
-    const identities = new ProcessIdentityAllocator(),
-      table = new ProcessTable(identities),
-      registry = new ExecutableRegistry();
-    registry.register("fixture", {
-      adapter: "fixture",
-      module: new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])),
-      interruptible: true,
-    });
+    const { identities, table, registry } = interruptibleFixtureProcesses();
     const broker = new BrowserProcessBroker({
       reservations: testReservations(),
       identities,
@@ -2222,14 +2207,7 @@ for (const started of [false, true])
       }
     }
     globalThis.Worker = FakeWorker as unknown as typeof Worker;
-    const identities = new ProcessIdentityAllocator(),
-      table = new ProcessTable(identities),
-      registry = new ExecutableRegistry();
-    registry.register("fixture", {
-      adapter: "fixture",
-      module: new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])),
-      interruptible: true,
-    });
+    const { identities, table, registry } = interruptibleFixtureProcesses();
     const broker = new BrowserProcessBroker({
       reservations: testReservations(),
       identities,
