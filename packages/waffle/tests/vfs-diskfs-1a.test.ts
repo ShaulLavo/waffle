@@ -276,12 +276,16 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
       const chunk = new Uint8Array(chunkSize).fill((i + 11) & 0xff);
       await driver.appendFileStage(stage, chunk);
     }
+    const tail = enc.encode("tail");
+    await driver.appendFileStage(stage, tail);
+    const fullBytes = chunkSize * totalChunks;
     const fingerprint = enc.encode("stage:archive.bin:6MiB");
     const committed = await driver.commitFileStage(stage, 1n, enc.encode("archive.bin"), {
       opId: "op-stage-001",
       fingerprint,
     });
-    expect(committed.inode!.size).toBe(BigInt(chunkSize * totalChunks));
+    expect(committed.inode!.size).toBe(BigInt(fullBytes + tail.byteLength));
+    expect(committed.inode!.blocks).toBe(BigInt((fullBytes + BLOCK_SIZE) / 512));
     expect(committed.receipt.kind).toBe("durable");
 
     // Start an uncommitted FileStage AND an open-unlinked orphan, flush dirty epoch, then simulate crash!
@@ -319,11 +323,21 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
     await recovered.readRange(
       { pid: 1, uid: 0, gid: 0, umask: 0 },
       committed.targetIno,
-      BigInt(chunkSize * totalChunks - BLOCK_SIZE),
+      BigInt(fullBytes - BLOCK_SIZE),
       lastBlock,
     );
     expect(firstBlock[0]).toBe(11);
     expect(lastBlock[0]).toBe((totalChunks - 1 + 11) & 0xff);
+    const recoveredTail = new Uint8Array(tail.byteLength);
+    expect(
+      await recovered.readRange(
+        { pid: 1, uid: 0, gid: 0, umask: 0 },
+        committed.targetIno,
+        BigInt(fullBytes),
+        recoveredTail,
+      ),
+    ).toBe(tail.byteLength);
+    expect(recoveredTail).toEqual(tail);
     // Unlinked orphan inode was reclaimed by crash recovery!
     await expectErrno(
       recovered.getattr({ pid: 1, uid: 0, gid: 0, umask: 0 }, orphanFd.inode),
