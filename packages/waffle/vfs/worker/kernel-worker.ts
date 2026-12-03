@@ -55,6 +55,7 @@ import {
   type HostResolvedPath,
   type HostWatchNotification,
   type KernelWorkerInitConfig,
+  type KernelWorkerInitResult,
   type KernelWorkerNotification,
   type KernelWorkerMountConfig,
   type KernelWorkerRequest,
@@ -348,6 +349,8 @@ export class VfsKernelWorkerHost {
   private bgSyncTimer: ReturnType<typeof setTimeout> | undefined;
   private initialized = false;
   private initPromise: Promise<void> | undefined;
+  /** A startup mount opened its disk over the OPFS port the page gave it. */
+  private opfsPortUsed = false;
   private disposed = false;
 
   constructor(emitEvent?: (msg: KernelWorkerNotification) => void) {
@@ -408,7 +411,11 @@ export class VfsKernelWorkerHost {
     if (req.type === "init") {
       this.initPromise = this.init(req.config);
       await this.initPromise;
-      return { response: { id: req.id, ok: true, result: this.engine.listMounts() } };
+      const result: KernelWorkerInitResult = {
+        value: { opfsPortUsed: this.opfsPortUsed },
+        mounts: this.engine.listMounts(),
+      };
+      return { response: { id: req.id, ok: true, result } };
     }
     if (req.type === "dispose") {
       await this.dispose();
@@ -815,6 +822,11 @@ export class VfsKernelWorkerHost {
         openSignal,
         "Diskfs open cancelled",
       );
+      // The page's OPFS I/O Worker serves only a root whose storage resolved to OPFS.
+      if (target.backend !== "opfs") {
+        spec.opfsPort?.close();
+        spec.opfsLost?.close();
+      }
       opened =
         target.backend === "indexeddb"
           ? await this.openIndexedDbDisk(workspace, target.create, spec, openSignal, releaseLock)
@@ -924,8 +936,10 @@ export class VfsKernelWorkerHost {
     if (signal.aborted) throw abortError(signal, "OPFS open cancelled");
     const { OpfsExtentDisk } = await import("../diskfs/opfs-disk.js");
     if (signal.aborted) throw abortError(signal, "OPFS open cancelled");
-    // Spawned only once the mount resolved to OPFS, so no other root depends on its health.
-    const io = this.spawnOpfsWorker(config);
+    const io: { readonly port: MessagePort; readonly worker?: Worker } = spec.opfsPort
+      ? { port: spec.opfsPort }
+      : this.spawnOpfsWorker(config);
+    this.opfsPortUsed ||= io.port === spec.opfsPort;
     const lost = new AbortController();
     let disk: OpfsDisk | undefined;
     // Listen before opening: a Worker that dies while bootstrapping must not strand the open.
@@ -936,13 +950,17 @@ export class VfsKernelWorkerHost {
       disk?.fail(error);
       this.reportOwnerLost(error.message);
     };
-    io.worker.addEventListener("error", onLost);
-    io.worker.addEventListener("messageerror", onLost);
+    io.worker?.addEventListener("error", onLost);
+    io.worker?.addEventListener("messageerror", onLost);
+    // The page reports its own I/O Worker's failure here, including one queued before this mount
+    // chose OPFS.
+    if (io.port === spec.opfsPort && spec.opfsLost) spec.opfsLost.onmessage = onLost;
     const close = async () => {
       try {
         await disk?.close();
       } finally {
         io.port.close();
+        spec.opfsLost?.close();
         this.retireIoWorker(io.worker);
       }
     };

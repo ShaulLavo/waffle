@@ -2433,33 +2433,17 @@ test("OPFS disposal cancels hung legacy probe, hung bootstrap, and cancelled han
 
   // Hung OPFS bootstrap I/O after the handshake must settle on disposal without queueing close.
   const { locks } = withBrowserStorage();
-  let stalledIo: MessagePort | undefined;
+  const stalledIo = new MessageChannel();
   let bootstrapReadSeen = false;
-  const serveStalled = (port: MessagePort) => {
-    stalledIo = port;
-    port.onmessage = (event: MessageEvent) => {
-      const req = event.data as { id: number; kind: string };
-      if (req.kind === "open") {
-        port.postMessage({ id: req.id, ok: true });
-        return;
-      }
-      // Stall the first bootstrap metadata read (leaving any subsequent close queued behind it).
-      bootstrapReadSeen = true;
-    };
-  };
-  // The OPFS I/O Worker the kernel starts for the OPFS disk, served in this realm.
-  const NativeWorker = globalThis.Worker;
-  globalThis.Worker = class {
-    addEventListener(): void {}
-    removeEventListener(): void {}
-    terminate(): void {}
-    postMessage(message: { readonly type?: string; readonly port?: MessagePort }): void {
-      if (message.type === "attach-port" && message.port) serveStalled(message.port);
+  stalledIo.port2.onmessage = (event: MessageEvent) => {
+    const req = event.data as { id: number; kind: string };
+    if (req.kind === "open") {
+      stalledIo.port2.postMessage({ id: req.id, ok: true });
+      return;
     }
-  } as unknown as typeof Worker;
-  cleanup.push(() => {
-    globalThis.Worker = NativeWorker;
-  });
+    // Stall the first bootstrap metadata read (leaving any subsequent close queued behind it).
+    bootstrapReadSeen = true;
+  };
   const opfsKernel = new Kernel();
   const opfsInit = opfsKernel.request({
     type: "init",
@@ -2470,6 +2454,7 @@ test("OPFS disposal cancels hung legacy probe, hung bootstrap, and cancelled han
           type: "diskfs",
           workspace: "opfs-boot-io-hang",
           backend: "opfs",
+          opfsPort: stalledIo.port1,
         },
       ],
     },
@@ -2479,7 +2464,7 @@ test("OPFS disposal cancels hung legacy probe, hung bootstrap, and cancelled han
   expect(locks.held("waffle-diskfs-lock-opfs-boot-io-hang")).toBe(true);
   expect(await settlesWithin(opfsKernel.request({ type: "dispose" }))).toBe(true);
   expect(locks.held("waffle-diskfs-lock-opfs-boot-io-hang")).toBe(false);
-  stalledIo?.close();
+  stalledIo.port2.close();
   // Confirm handle budget was released by opening a healthy OPFS disk afterwards.
   const verifyChannel = new MessageChannel();
   verifyChannel.port2.onmessage = (event: MessageEvent) => {
