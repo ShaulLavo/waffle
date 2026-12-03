@@ -83,7 +83,7 @@ interface WorkerMessageScope {
 const PUBLISH_MOUNT_FLAGS = { readOnly: false, noexec: false, nodev: false } as const;
 
 /** A workspace disk under its exclusive lock, and how to close it and its I/O transport. */
-interface OpenedDisk {
+export interface OpenedDisk {
   readonly disk: ExtentDisk;
   readonly close: () => Promise<void>;
 }
@@ -860,8 +860,11 @@ export class VfsKernelWorkerHost {
     }
   }
 
-  /** The disk takes over the workspace lock this kernel already holds. */
-  private async openIndexedDbDisk(
+  /**
+   * The disk takes over the workspace lock this kernel already holds. Protected so the in-process
+   * test filesystem can supply in-memory disks instead.
+   */
+  protected async openIndexedDbDisk(
     workspace: string,
     create: boolean,
     spec: KernelWorkerMountConfig,

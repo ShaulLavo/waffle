@@ -136,6 +136,23 @@ test("constructor failure releases the owner guard", () => {
   );
 });
 
+/** Runs `script` as an isolated Bun page, asserts a clean exit, and parses its stdout JSON report. */
+async function evalPageReport(script: string): Promise<unknown> {
+  const page = Bun.spawn([process.execPath, "--eval", script], { stdout: "pipe", stderr: "pipe" });
+  try {
+    const [exitCode, stdout, stderr] = await Promise.all([
+      page.exited,
+      new Response(page.stdout).text(),
+      new Response(page.stderr).text(),
+    ]);
+    expect({ exitCode, stderr }).toEqual({ exitCode: 0, stderr: "" });
+    return JSON.parse(stdout);
+  } finally {
+    page.kill();
+    await page.exited;
+  }
+}
+
 function trackClosedPorts() {
   // The filesystem intentionally captures its native MessageChannel constructor. Observe the
   // native ports instead of replacing the guest-facing global constructor it must not use.
@@ -1116,27 +1133,15 @@ test("a rejected disposal fence retains consumers, relays, filesystem ownership,
     console.log(JSON.stringify({ error, filesystemStops, consumerStops, relayStops, networkStops, guardHeld, sameDisposal: runtime.dispose() === disposal }));
     process.exit(0);
   `;
-  const page = Bun.spawn([process.execPath, "--eval", script], { stdout: "pipe", stderr: "pipe" });
-  try {
-    const [exitCode, stdout, stderr] = await Promise.all([
-      page.exited,
-      new Response(page.stdout).text(),
-      new Response(page.stderr).text(),
-    ]);
-    expect({ exitCode, stderr }).toEqual({ exitCode: 0, stderr: "" });
-    expect(JSON.parse(stdout)).toEqual({
-      error: "fence failed",
-      filesystemStops: 0,
-      consumerStops: 0,
-      relayStops: 0,
-      networkStops: 0,
-      guardHeld: true,
-      sameDisposal: true,
-    });
-  } finally {
-    page.kill();
-    await page.exited;
-  }
+  expect(await evalPageReport(script)).toEqual({
+    error: "fence failed",
+    filesystemStops: 0,
+    consumerStops: 0,
+    relayStops: 0,
+    networkStops: 0,
+    guardHeld: true,
+    sameDisposal: true,
+  });
 });
 
 test("adapter retention owns synchronous pre-service acceptance through the filesystem fence and async stop", async () => {
@@ -1398,26 +1403,14 @@ test("a rejected retained-consumer fence fails closed even without process activ
     console.log(JSON.stringify({ fenceFailed, filesystemStops, consumerStops, cancels, guardHeld, sameDisposal: runtime.dispose() === disposal }));
     process.exit(0);
   `;
-  const page = Bun.spawn([process.execPath, "--eval", script], { stdout: "pipe", stderr: "pipe" });
-  try {
-    const [exitCode, stdout, stderr] = await Promise.all([
-      page.exited,
-      new Response(page.stdout).text(),
-      new Response(page.stderr).text(),
-    ]);
-    expect({ exitCode, stderr }).toEqual({ exitCode: 0, stderr: "" });
-    expect(JSON.parse(stdout)).toEqual({
-      fenceFailed: true,
-      filesystemStops: 0,
-      consumerStops: 0,
-      cancels: 1,
-      guardHeld: true,
-      sameDisposal: true,
-    });
-  } finally {
-    page.kill();
-    await page.exited;
-  }
+  expect(await evalPageReport(script)).toEqual({
+    fenceFailed: true,
+    filesystemStops: 0,
+    consumerStops: 0,
+    cancels: 1,
+    guardHeld: true,
+    sameDisposal: true,
+  });
 });
 
 test("facade initial browser graph keeps process services and interrupt compilation lazy", async () => {
