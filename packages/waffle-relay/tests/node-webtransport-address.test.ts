@@ -1,5 +1,4 @@
 import { expect, test } from "bun:test";
-import { createSocket } from "node:dgram";
 import { createNativeRelay } from "../src/node-webtransport-internal.js";
 
 const dependencies = {
@@ -32,20 +31,7 @@ test("invalid operator material fails before the HTTP relay is constructed", () 
   ).toThrow("certificate");
 });
 
-async function availableUdpPort(): Promise<number> {
-  const socket = createSocket("udp4");
-  try {
-    await new Promise<void>((resolve) => socket.bind(0, "127.0.0.1", resolve));
-    const address = socket.address();
-    if (typeof address === "string") throw new Error("Expected a numeric UDP address");
-    return address.port;
-  } finally {
-    await new Promise<void>((resolve) => socket.close(resolve));
-  }
-}
-
-test("real native loopback binds keep the derived local discovery URL", async () => {
-  const port = await availableUdpPort();
+test("a loopback bind on port 0 advertises the port the endpoint bound", async () => {
   const native = createNativeRelay(
     {
       credential: "http-credential-123",
@@ -53,14 +39,16 @@ test("real native loopback binds keep the derived local discovery URL", async ()
       tcp: {
         tokenSecret: crypto.getRandomValues(new Uint8Array(32)),
         destinations: [],
-        webtransport: { bind: { host: "127.0.0.1", port } },
+        webtransport: { bind: { host: "127.0.0.1", port: 0 } },
       },
     },
     dependencies,
   );
   try {
     await native.relay.tcp!.ready;
-    expect(native.lifecycle().discovery()?.url).toBe(`https://127.0.0.1:${port}/v1/tcp/wt`);
+    const url = new URL(native.lifecycle().discovery()!.url);
+    expect([url.hostname, url.pathname]).toEqual(["127.0.0.1", "/v1/tcp/wt"]);
+    expect(Number(url.port)).toBeGreaterThan(0);
   } finally {
     await native.relay.close();
   }

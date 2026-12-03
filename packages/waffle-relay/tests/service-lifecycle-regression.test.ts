@@ -31,6 +31,7 @@ function fixture() {
         return {
           ready: Promise.resolve(),
           closed: closed.promise,
+          port: () => 4433,
           start() {},
           fence() {},
           stop() {

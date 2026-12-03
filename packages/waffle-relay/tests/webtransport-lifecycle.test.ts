@@ -58,6 +58,7 @@ function fixture(
         const native: ManagedEndpoint = {
           ready: ready.promise,
           closed: closed.promise,
+          port: () => 4000 + id,
           start() {
             if (options.failGeneration === id) ready.reject(new Error("bind failed"));
             else if (options.holdReady !== id) ready.resolve();
@@ -73,8 +74,8 @@ function fixture(
         };
         return native;
       },
-      discovery: (certificate) => ({
-        url: "https://127.0.0.1:4433/v1/tcp/wt",
+      discovery: (certificate, port) => ({
+        url: `https://127.0.0.1:${port}/v1/tcp/wt`,
         certificateHashes: [certificate.hash],
       }),
       onEndpointFailure: options.hook,
@@ -111,6 +112,7 @@ test("recycling fences synchronously, coalesces callbacks and publishes one repl
   try {
     await run.owner.ready;
     expect(run.owner.discovery()?.certificateHashes?.[0]?.value).toBe("1");
+    expect(run.owner.discovery()?.url).toBe("https://127.0.0.1:4001/v1/tcp/wt");
     run.tick();
     expect(run.endpoints[0]!.fenced).toBe(true);
     expect(run.owner.discovery()).toBeNull();
@@ -119,6 +121,7 @@ test("recycling fences synchronously, coalesces callbacks and publishes one repl
     expect(run.endpoints.length).toBe(2);
     expect(run.endpoints[0]!.stops).toBe(1);
     expect(run.owner.discovery()?.certificateHashes?.[0]?.value).toBe("2");
+    expect(run.owner.discovery()?.url).toBe("https://127.0.0.1:4002/v1/tcp/wt");
   } finally {
     await run.owner.close();
   }

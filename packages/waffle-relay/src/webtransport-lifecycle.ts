@@ -18,6 +18,8 @@ export interface RotationTestDependencies {
 export interface ManagedEndpoint {
   readonly ready: Promise<unknown>;
   readonly closed: Promise<unknown>;
+  /** The bound UDP port. Valid once `ready` has resolved. */
+  port(): number;
   start(): void;
   fence(reason: "shutdown" | "certificate-rotation", budget?: LifecycleBudget): void;
   stop(budget: LifecycleBudget): Promise<void>;
@@ -63,7 +65,7 @@ interface LifecycleOptions {
     record: Pick<EndpointRecord, "generation" | "certificate">,
     live: () => boolean,
   ) => ManagedEndpoint;
-  readonly discovery: (certificate: CertificateMaterial) => TcpDiscovery;
+  readonly discovery: (certificate: CertificateMaterial, port: number) => TcpDiscovery;
   readonly onEndpointFailure?: (failure: EndpointFailure) => void | Promise<void>;
   readonly log: (event: Record<string, unknown>) => void;
 }
@@ -107,7 +109,7 @@ export class WebTransportLifecycle {
   discovery(): TcpDiscovery | null {
     this.check();
     if (this.state !== "serving" || !this.current?.open) return null;
-    return this.options.discovery(this.current.certificate);
+    return this.options.discovery(this.current.certificate, this.current.endpoint.port());
   }
   status() {
     this.check();

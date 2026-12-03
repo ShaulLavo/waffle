@@ -33,6 +33,14 @@ test("public authority keeps serialized URL and canonical identity separate", ()
   ).toBe("https://relay.example/v1/tcp/wt");
 });
 
+test("only a loopback bind without an advertised URL may leave the port to the kernel", () => {
+  expect(snapshotWebTransportAddress({ bind: { host: "127.0.0.1", port: 0 } })).toEqual({
+    bind: { host: "127.0.0.1", port: 0 },
+    advertisedHostname: "127.0.0.1",
+  });
+  expect(() => snapshotWebTransportAddress({ bind: { host: "0.0.0.0", port: 0 } })).toThrow();
+});
+
 test("bind and advertised validation rejects unsafe or legacy shapes", () => {
   const invalid = [
     { bind: { host: "0.0.0.0", port: 4433 } },
