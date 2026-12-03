@@ -122,6 +122,8 @@ export class WebTransportLifecycle {
     };
   }
   closeBudget(): LifecycleBudget {
+    // Once closed, nothing is left under the old deadline: each later attempt bounds itself.
+    if (this.state === "closed") return new LifecycleBudget(this.dependencies.monotonicNow);
     this.terminalBudget ??= this.budget ?? new LifecycleBudget(this.dependencies.monotonicNow);
     return this.terminalBudget;
   }
@@ -130,30 +132,27 @@ export class WebTransportLifecycle {
   }
   close(): Promise<void> {
     if (this.closing) return this.closing;
-    this.terminal = true;
-    this.cancelSchedule();
-    // This attempt judges what is owned now, not what an earlier cleanup could not finish.
-    this.cleanupFailure = undefined;
-    const budget = this.closeBudget();
-    this.fence("shutdown", budget);
-    budget.abort.abort(new Error("WebTransport closed"));
-    const closing = this.closeOwned(budget);
-    this.closing = closing;
-    // This attempt's deadline ends with it. After a failure the next call tries again.
-    void closing.then(
-      () => {
-        this.terminalBudget = undefined;
-      },
-      () => {
-        this.closing = undefined;
-        this.terminalBudget = undefined;
-      },
-    );
-    return closing;
+    // Published before anything runs: fencing and aborting can call back into close().
+    const closing = Promise.withResolvers<void>();
+    this.closing = closing.promise;
+    // A failed attempt takes its deadline with it, and the next call tries again.
+    void closing.promise.catch(() => {
+      this.closing = undefined;
+      this.terminalBudget = undefined;
+    });
+    closing.resolve(this.closeOwned());
+    return closing.promise;
   }
   /** Joins a rotation in flight, however far it got, then closes every endpoint still owned. */
-  private async closeOwned(budget: LifecycleBudget): Promise<void> {
+  private async closeOwned(): Promise<void> {
     try {
+      this.terminal = true;
+      this.cancelSchedule();
+      // This attempt judges what is owned now, not what an earlier cleanup could not finish.
+      this.cleanupFailure = undefined;
+      const budget = this.closeBudget();
+      this.fence("shutdown", budget);
+      budget.abort.abort(new Error("WebTransport closed"));
       // A caller inside a rotation's own report runs before that rotation is recorded or done.
       await Promise.resolve();
       await this.operation?.catch(() => {});
@@ -333,7 +332,6 @@ export class WebTransportLifecycle {
       },
     );
     await budget.cleanup(stopped);
-    this.owned.delete(record);
   }
   private retainCleanupFailure(error: unknown): Error {
     this.cleanupFailure ??= new Error(

@@ -6,7 +6,7 @@ import { WebTransportLifecycle } from "../src/webtransport-lifecycle.js";
 
 function fixture() {
   let wall = 100000;
-  let monoOffset = 0;
+  let mono = 0;
   let generations = 0;
   let scheduled = () => {};
   const owner = new WebTransportLifecycle(
@@ -15,7 +15,7 @@ function fixture() {
       hashMode: true,
       certificate: async () => {
         if (++generations === 2) {
-          monoOffset = 11900;
+          mono = 11900;
           throw new Error("generation failed with 100 ms remaining");
         }
         return {
@@ -44,7 +44,7 @@ function fixture() {
     },
     {
       wallNow: () => wall,
-      monotonicNow: () => performance.now() + monoOffset,
+      monotonicNow: () => mono,
       scheduleCheck(callback) {
         scheduled = callback;
         return () => {};
@@ -78,7 +78,7 @@ function fixture() {
       scheduled();
     },
     expire() {
-      monoOffset += 1000;
+      mono += 1000;
     },
     async connect() {
       await relay.tcp!.ready;
@@ -122,16 +122,18 @@ test.each([false, true])(
       run.fail();
       await run.owner.failure;
       if (expired) run.expire();
-      const started = performance.now();
+      // Closing runs on what is left of the failed rotation's deadline, never on a new one.
+      const inherited = run.owner.closeBudget();
+      expect(run.relay.tcp!.closeBudget()).toBe(inherited);
+      if (expired) expect(() => inherited.remaining()).toThrow("deadline");
+      else expect(inherited.remaining()).toBe(100);
       const closing = run.relay.close();
       expect(run.relay.close()).toBe(closing);
       const error = await closing.then(
         () => undefined,
         (error: unknown) => error,
       );
-      const elapsedMs = performance.now() - started;
       if (expired) expect(error).toBeInstanceOf(Error);
-      expect(elapsedMs).toBeLessThan(500);
       if (!error) {
         expect(run.relay.tcp!.active).toBe(0);
         expect(run.relay.tcp!.counters).toHaveLength(0);
@@ -140,15 +142,6 @@ test.each([false, true])(
         expect(run.relay.tcp!.active).toBe(1);
         expect(run.relay.tcp!.counters).toHaveLength(1);
       }
-      console.info(
-        JSON.stringify({
-          proof: "enclosing-relay-budget",
-          expired,
-          elapsedMs,
-          failed: error !== undefined,
-          active: run.relay.tcp!.active,
-        }),
-      );
     } finally {
       await run.cleanup();
     }

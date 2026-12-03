@@ -230,11 +230,14 @@ test("a failure retains its original terminal deadline after serialization relea
   run.endpoints[1]!.ready.reject(new Error("late candidate failure"));
   await run.owner.failure;
   expect(run.owner.status().ownedEndpoints).toBe(1);
-  const started = performance.now();
   const closing = run.owner.close();
   expect(run.owner.close()).toBe(closing);
-  await expect(closing).rejects.toThrow("deadline");
-  expect(performance.now() - started).toBeLessThan(100);
+  // The spent deadline refuses the wait outright. A new one would have waited on the endpoint.
+  await expect(closing).rejects.toMatchObject({
+    cause: { message: "WebTransport lifecycle deadline" },
+  });
+  expect(run.owner.status()).toMatchObject({ state: "failed", ownedEndpoints: 1 });
+  expect(run.endpoints[1]!.stops).toBe(1);
   run.endpoints[1]!.closed.resolve();
   await until(() => run.owner.status().ownedEndpoints === 0);
   await run.owner.close();

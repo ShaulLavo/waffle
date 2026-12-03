@@ -29,8 +29,11 @@ export function createTcpRelay(
   let revoked = false;
   let budget: LifecycleBudget | undefined;
   let closing: Promise<void> | undefined;
-  const closeBudget = () =>
-    (budget ??= webtransport?.closeBudget() ?? new LifecycleBudget(() => performance.now()));
+  let closed = false;
+  const newBudget = () =>
+    webtransport?.closeBudget() ?? new LifecycleBudget(() => performance.now());
+  // Once closed, nothing is left under the old deadline: each later attempt bounds itself.
+  const closeBudget = () => (closed ? newBudget() : (budget ??= newBudget()));
   const revoke = () => {
     revoked = true;
     const remaining = closeBudget();
@@ -205,7 +208,9 @@ export function createTcpRelay(
       closing = closeBudget()
         .cleanup(joined)
         .then(
-          () => {},
+          () => {
+            closed = true;
+          },
           (error: unknown) => {
             closing = undefined;
             budget = undefined;
