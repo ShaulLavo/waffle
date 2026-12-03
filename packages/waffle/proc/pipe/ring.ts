@@ -28,7 +28,9 @@ import {
 } from "./cursor-word.js";
 import { CELL_INDEX, CELL_TAG_SHIFT, type PipePublicationRegistry } from "./registry.js";
 
-export const HEADER = 40;
+// Pipe control words (0-23), write sequence (24), source selection (32), relay handoff
+// generation (40, see PipeState.handoff) and padding to keep the rings 8-byte aligned.
+export const HEADER = 48;
 const RING_HEADER = 40;
 export const SECTION_MASK = 0xff;
 export const INCARNATION_SHIFT = 8;

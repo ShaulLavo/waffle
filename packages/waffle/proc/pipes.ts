@@ -138,8 +138,17 @@ function ringForEach(rings: readonly Ring[], callback: (ring: Ring) => void): vo
   for (let index = 0; index < rings.length; index++) callback(rings[index]!);
 }
 
+/** Relay handoff generation: bit 0 is set while the supervisor moves bytes between the places
+ * `relayAvailable` sums, bits 0-29 count handoffs, and HANDOFF_WAKE asks the supervisor to
+ * signal when the current handoff ends. */
+const HANDOFF_WAKE = 1 << 30;
+const HANDOFF_COUNT = HANDOFF_WAKE - 1;
+/** Consistent scans tried before falling back to the reader's own delivery ring. */
+const HANDOFF_SCANS = 8;
+
 class PipeState {
   readonly control: Int32Array;
+  readonly handoff: Int32Array;
   readonly sequence: BigInt64Array;
   readonly selection: BigInt64Array;
   readonly changed: Int32Array;
@@ -171,6 +180,7 @@ class PipeState {
     this.sequence = new BigInt64ArrayConstructor(this.buffer, 24, 1);
     this.selection = new BigInt64ArrayConstructor(this.buffer, 32, 1);
     this.changed = new Int32ArrayConstructor(this.buffer, 4, 1);
+    this.handoff = new Int32ArrayConstructor(this.buffer, 40, 1);
     const space = pipeSpace(this.buffer, this.capacity, this.maxWriters, this.maxReaders, () =>
       this.scavenge(),
     );
@@ -329,12 +339,28 @@ class PipeState {
       (total, ring) => total + (ring.owner !== 0 ? ring.available : 0),
     );
   }
-  relayAvailable(): number {
+  /** Bytes in writer rings, staged by the relay (control word 4) and in delivery rings. Only the
+   * supervisor calls this directly: it is the one party that moves bytes between those places. */
+  relayTotal(): number {
     return (
       this.queued() +
       Math.max(0, atomicsLoad(this.control, 4)) +
       ringReduce(this.readers, 0, (total, ring) => total + (ring.owner !== 0 ? ring.available : 0))
     );
+  }
+  /** `relayTotal` for a reader, read as one snapshot: a scan that overlaps a handoff could
+   * count the moving bytes in both places. Retry such scans; if the supervisor stays busy,
+   * report only this reader's own delivery and make the handoff's end wake it to scan again. */
+  relayAvailable(own: Ring): number {
+    for (let scan = 0; scan < HANDOFF_SCANS; scan++) {
+      const before = atomicsLoad(this.handoff, 0);
+      if (before & 1) continue;
+      const total = this.relayTotal();
+      if (((atomicsLoad(this.handoff, 0) ^ before) & HANDOFF_COUNT) === 0) return total;
+    }
+    // A handoff that already ended will not see the request: wake the caller now instead.
+    if (!(atomicsOr(this.handoff, 0, HANDOFF_WAKE) & 1)) this.signal();
+    return own.owner !== 0 ? own.available : 0;
   }
   nextTicket(): bigint {
     return BigInt.asIntN(64, atomicsAdd(this.sequence, 0, 1n) + 1n);
@@ -763,7 +789,7 @@ export class PipeEndpoint implements Stream {
         nbytes: 0,
       };
     }
-    const nbytes = this.state.relay ? this.state.relayAvailable() : this.state.queued();
+    const nbytes = this.state.relay ? this.state.relayAvailable(this.ring) : this.state.queued();
     const hangup = this.state.relay ? this.ring.closed : this.state.eof();
     return { readable: nbytes > 0 || hangup, writable: false, hangup, nbytes };
   }
@@ -904,7 +930,7 @@ export class PipeController {
         destination.ring.leave();
       }
     }
-    if (!this.pending && this.state.eof() && this.state.relayAvailable() === 0) {
+    if (!this.pending && this.state.eof() && this.state.relayTotal() === 0) {
       ringForEach(this.state.readers, (ring) => this.endDelivery(ring));
     }
   }
@@ -945,11 +971,19 @@ export class PipeController {
     const head = ring.head();
     if (!head) return this.retire(ring);
     pipePause("relay.head");
-    const copy = new Uint8ArrayConstructor(Math.min(head.remaining, 65536));
-    const count = ring.read([copy], true);
+    const count = this.handoff(() => this.reclaimHead(ring, head));
     // The owner won the race to this record. Retire a drained ring; otherwise keep it as the
     // outstanding delivery, so no later delivery overtakes the bytes it still holds.
     if (count <= 0) return ring.available ? false : this.retire(ring);
+    if (!ring.available) this.retire(ring);
+    this.state.signal();
+    return true;
+  }
+  /** Take a delivery ring's head record back, ahead of any staged bytes. */
+  private reclaimHead(ring: Ring, head: NonNullable<ReturnType<Ring["head"]>>): number {
+    const copy = new Uint8ArrayConstructor(Math.min(head.remaining, 65536));
+    const count = ring.read([copy], true);
+    if (count <= 0) return count;
     const tail = this.pending
       ? typedArraySubarray(this.pending, this.pendingAt)
       : new Uint8ArrayConstructor();
@@ -960,9 +994,26 @@ export class PipeController {
     this.pendingAt = 0;
     this.pendingTicket = head.ticket;
     atomicsStore(this.state.control, 4, typedArrayLength(recovered));
-    if (!ring.available) this.retire(ring);
-    this.state.signal();
-    return true;
+    return count;
+  }
+  /** Run one move of bytes between the places `relayAvailable` sums as a handoff: readers'
+   * scans that overlap it retry, and a reader that gave up is woken when it ends. */
+  private handoff(move: () => number): number {
+    atomicsAdd(this.state.handoff, 0, 1);
+    try {
+      return move();
+    } finally {
+      this.endHandoff();
+    }
+  }
+  private endHandoff(): void {
+    for (;;) {
+      const seen = atomicsLoad(this.state.handoff, 0);
+      const next = (seen + 1) & HANDOFF_COUNT;
+      if (atomicsCompareExchange(this.state.handoff, 0, seen, next) !== seen) continue;
+      if (seen & HANDOFF_WAKE) this.state.signal();
+      return;
+    }
   }
   private selectDelivery(): { ring: Ring; incarnation: number; budget: number } | undefined {
     for (let visited = 0; visited < this.state.readers.length; visited++) {
@@ -1004,16 +1055,21 @@ export class PipeController {
     if (this.pending) return true;
     const source = this.state.source(true);
     if (!source) return false;
+    const count = this.handoff(() => this.stage(source, budget));
+    if (count <= 0) return false;
+    this.state.signal();
+    return true;
+  }
+  private stage(source: NonNullable<ReturnType<PipeState["source"]>>, budget: number): number {
     const chunk = new Uint8ArrayConstructor(Math.min(source.record.remaining, budget, 65536));
     const count = this.state.consume(source, [chunk], true);
-    if (count <= 0) return false;
+    if (count <= 0) return count;
     pipePause("relay.staged");
     this.pending = typedArraySubarray(chunk, 0, count);
     this.pendingAt = 0;
     this.pendingTicket = source.record.ticket;
     atomicsStore(this.state.control, 4, count);
-    this.state.signal();
-    return true;
+    return count;
   }
   private deliver(destination: { ring: Ring; incarnation: number; budget: number }): boolean {
     const ring = destination.ring;
@@ -1028,11 +1084,20 @@ export class PipeController {
       this.pendingAt + Math.min(destination.budget, 65536),
     );
     pipePause("relay.deliver");
-    // Uncount the piece before Ring.write publishes it. A reader may consume a published
-    // delivery at once; counting those bytes here too would report readiness with nothing
-    // left to read. Undercounting until the store below is safe: it never claims bytes.
-    const remaining = typedArrayLength(pending) - this.pendingAt;
-    atomicsStore(this.state.control, 4, remaining - typedArrayLength(piece));
+    const delivered = this.handoff(() => this.publish(destination, pending, piece));
+    if (delivered <= 0) return delivered !== -PipeErrno.AGAIN;
+    if (this.pendingAt === typedArrayLength(pending)) this.pending = undefined;
+    this.delivery = { ring, incarnation: destination.incarnation };
+    this.state.signal();
+    return true;
+  }
+  /** Publish a staged piece to a delivery ring, then uncount what it accepted. */
+  private publish(
+    destination: { ring: Ring; incarnation: number; budget: number },
+    pending: Uint8Array,
+    piece: Uint8Array,
+  ): number {
+    const ring = destination.ring;
     const delivered = ring.write(
       [piece],
       () => this.state.readerAlive(ring),
@@ -1043,16 +1108,10 @@ export class PipeController {
     // The outer section also fences demand and delivery bookkeeping after Ring.write leaves.
     // AGAIN means no shared page was free: keep the reader's demand and wait for a release.
     atomicsStore(ring.demand, 0, delivered === -PipeErrno.AGAIN ? destination.budget : 0);
-    if (delivered <= 0) {
-      atomicsStore(this.state.control, 4, remaining);
-      return delivered !== -PipeErrno.AGAIN;
-    }
+    if (delivered <= 0) return delivered;
     this.pendingAt += delivered;
     atomicsStore(this.state.control, 4, typedArrayLength(pending) - this.pendingAt);
-    if (this.pendingAt === typedArrayLength(pending)) this.pending = undefined;
-    this.delivery = { ring, incarnation: destination.incarnation };
-    this.state.signal();
-    return true;
+    return delivered;
   }
   private endDelivery(ring: Ring): void {
     ring.enterCurrent();

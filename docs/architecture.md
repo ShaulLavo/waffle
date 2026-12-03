@@ -448,9 +448,9 @@ Named pause points between the atomic steps (a no-op in production) let
 `tests/pipe-interleave-matrix.test.ts` pause the page or a guest realm at every step while
 another party runs, then audit the page invariant and wakes after each step.
 
-The default pipe retains one fixed 266,040-byte buffer (it was 2,622,760 bytes with a dedicated
+The default pipe retains one fixed 266,048-byte buffer (it was 2,622,760 bytes with a dedicated
 ring per slot) and admits 16 simultaneous writing processes and 16 reading processes. A
-four-stage pipeline's three pipes reserve 798,120 bytes. Closed writer rings can append new owners after unread
+four-stage pipeline's three pipes reserve 798,144 bytes. Closed writer rings can append new owners after unread
 committed records, preserving tickets, record pins and cursor counters. Reader rings must be
 fully drained or recovered by the relay before reuse. Reclaiming a direct reader switches to
 relay mode before publishing its replacement. Fresh slots are preferred. Each slot permits
@@ -495,6 +495,11 @@ A single reader consumes rings directly. Multiple reading processes use one supe
 relay rather than contending on a guest-held shared lock. Readiness does not reserve bytes;
 unread deliveries can be recovered from an idle, closed or killed reader. Relay work yields
 between bounded batches so kill and exit messages cannot be starved by continuous traffic.
+A relay reader's readiness sums the writer rings, the relay's staged chunk and the delivery
+rings. The supervisor brackets each move between them (staging, delivery, recovery) with a
+generation word, and a reader's scan retries while one is in progress, so it never counts the
+same bytes twice. If the supervisor stays busy for a few scans, the reader reports only its own
+delivery ring, and the handoff in progress wakes it when it ends.
 
 `WorkerPipeHost` creates pipes and composes endpoint transfer with other descriptor codecs.
 `WorkerPipeBroker` attaches each pipe once using its stable identity and retires its controller
