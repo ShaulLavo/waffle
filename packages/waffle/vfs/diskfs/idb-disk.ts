@@ -111,6 +111,11 @@ export interface IdbDiskOpenOptions {
   readonly onBusy?: "error" | "wait";
   /** Cancels a waiting (`onBusy: "wait"`) lock acquisition; open rejects with its reason. */
   readonly signal?: AbortSignal;
+  /**
+   * Release of the workspace lock the caller already holds. The disk takes it over instead of
+   * requesting its own, and releases it on close or a failed open.
+   */
+  readonly heldLock?: () => void;
 }
 
 /**
@@ -158,7 +163,12 @@ export class IndexedDbExtentDisk implements ExtentDisk {
     const dbName = options.dbName ?? `waffle-diskfs-${options.workspaceId}`;
     const releaseLock = options.unsafeSkipWebLockForTest
       ? undefined
-      : await acquireWorkspaceLock(options.workspaceId, options.onBusy ?? "error", options.signal);
+      : (options.heldLock ??
+        (await acquireWorkspaceLock(
+          options.workspaceId,
+          options.onBusy ?? "error",
+          options.signal,
+        )));
     try {
       const db = await openDatabase(dbName, create);
       try {

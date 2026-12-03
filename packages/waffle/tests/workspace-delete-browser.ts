@@ -1,14 +1,15 @@
 import { SharedFilesystem } from "../browser/shared-fs.js";
 import { Errno, isVfsErrnoError } from "../vfs/errno.js";
-import { createBrowserWorkspacesApi, type WorkspacesApi } from "../workspaces.js";
+import { workspaces as api } from "../workspaces.js";
 
 export interface DeletePageApi {
-  createAndOpenWorker(catalogName: string, name: string): Promise<string>;
-  createAndHoldDanglingIdb(catalogName: string, name: string): Promise<string>;
+  createAndOpenWorker(name: string): Promise<string>;
+  createAndHoldDanglingIdb(name: string): Promise<string>;
   closeDanglingIdb(id: string): Promise<void>;
   waitForLockFree(id: string, timeoutMs: number): Promise<void>;
+  /** Mount a removed workspace by id: the errno it fails with, and whether storage came back. */
+  mountRemoved(id: string): Promise<{ readonly errno: number; readonly recreated: boolean }>;
   removeAndInspect(
-    catalogName: string,
     id: string,
     timeoutMs: number,
     probeConcurrentBusy: boolean,
@@ -22,19 +23,9 @@ export interface DeletePageApi {
   awaitQueuedSettled(id: string): Promise<{ readonly lockHeldAfterSettled: boolean }>;
 }
 
-const apis = new Map<string, WorkspacesApi>();
 const heldDbs = new Map<string, IDBDatabase>();
 const heldWorkers: SharedFilesystem[] = [];
 const queuedSettled = new Map<string, Promise<void>>();
-
-function apiFor(catalogName: string): WorkspacesApi {
-  let api = apis.get(catalogName);
-  if (!api) {
-    api = createBrowserWorkspacesApi({ catalogName });
-    apis.set(catalogName, api);
-  }
-  return api;
-}
 
 async function isLockHeld(id: string): Promise<boolean> {
   const held = (await navigator.locks.query()).held ?? [];
@@ -60,11 +51,10 @@ function openRawIdb(name: string): Promise<IDBDatabase> {
 }
 
 const pageApi: DeletePageApi = {
-  async createAndOpenWorker(catalogName, name) {
-    const info = await apiFor(catalogName).create({ name });
+  async createAndOpenWorker(name) {
+    const info = await api.create({ name });
     const fs = new SharedFilesystem({
-      storage: "indexeddb",
-      name: info.id,
+      mounts: [{ at: "/", type: "diskfs", workspace: info.id }],
       worker: "/fs-worker.js",
     });
     heldWorkers.push(fs);
@@ -73,8 +63,8 @@ const pageApi: DeletePageApi = {
     return info.id;
   },
 
-  async createAndHoldDanglingIdb(catalogName, name) {
-    const info = await apiFor(catalogName).create({ name });
+  async createAndHoldDanglingIdb(name) {
+    const info = await api.create({ name });
     // Hold an IndexedDB connection without holding the Web Lock or closing on versionchange,
     // reproducing Firefox's post-close gap where locks drop before the IDB connection tears down.
     const db = await openRawIdb(`waffle-diskfs-${info.id}`);
@@ -97,8 +87,21 @@ const pageApi: DeletePageApi = {
     throw new Error(`Timed out waiting for lock waffle-diskfs-lock-${id} to release`);
   },
 
-  async removeAndInspect(catalogName, id, timeoutMs, probeConcurrentBusy) {
-    const api = apiFor(catalogName);
+  async mountRemoved(id) {
+    const fs = new SharedFilesystem({
+      mounts: [{ at: "/", type: "diskfs", workspace: id }],
+      worker: "/fs-worker.js",
+    });
+    try {
+      const errno = await captureErrno(fs.ready());
+      const names = (await indexedDB.databases()).map((entry) => entry.name);
+      return { errno, recreated: names.includes(`waffle-diskfs-${id}`) };
+    } finally {
+      await fs.dispose();
+    }
+  },
+
+  async removeAndInspect(id, timeoutMs, probeConcurrentBusy) {
     const result = await api.remove(id, { timeoutMs });
     if (result.status === "queued") queuedSettled.set(id, result.settled);
     const lockHeldImmediately = await isLockHeld(id);

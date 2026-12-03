@@ -14,6 +14,9 @@ export interface KernelWorkerMountConfig {
   readonly at: string;
   readonly type: "tmpfs" | "diskfs" | "procfs" | "devfs";
   readonly workspace?: string;
+  /** An issued id from the workspace catalog: refused unless the catalog lists it. */
+  readonly catalog?: boolean;
+  /** Backend of a named volume outside the catalog; a catalog row names its own. */
   readonly backend?: "opfs" | "indexeddb";
   readonly readOnly?: boolean;
   readonly maxBytes?: number;
@@ -36,8 +39,6 @@ export interface KernelWorkerInitConfig {
   readonly reloadGraceMs?: number;
   /** Aggregate tmpfs memory budget in bytes (default 512 MiB). */
   readonly tmpfsBytes?: number;
-  /** Backend for diskfs volumes mounted later through `runtime.mounts.mount()`. */
-  readonly diskBackend?: "opfs" | "indexeddb";
 }
 
 /** A kernel object the page reaches only through its table handle (Spec §12 proxies). */

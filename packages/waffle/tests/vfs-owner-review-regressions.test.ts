@@ -631,14 +631,20 @@ async function eventually<T>(attempt: () => Promise<T>, tries = 50): Promise<T> 
 const diskMount = (workspace: string, at: string) =>
   ({ at, type: "diskfs", workspace, createMountPoint: true }) as const;
 
+/** Issue a workspace through the catalog: runtime mounts accept only catalog ids. */
+async function issuedWorkspace(name: string): Promise<string> {
+  return (await createBrowserWorkspacesApi().create({ name })).id;
+}
+
 test("R2 P1 #1: a visible write survives an immediate unmount", async () => {
   withBrowserStorage();
   const runtime = runtimeWith(new (kernelWorkerClass())());
   await runtime.filesystem.ready();
-  const mounted = await runtime.mounts.mount(diskMount("unmount-ws", "/mnt"));
+  const workspace = await issuedWorkspace("unmount-ws");
+  const mounted = await runtime.mounts.mount(diskMount(workspace, "/mnt"));
   await runtime.filesystem.writeFile("/mnt/file", "kept");
   await runtime.mounts.unmount(mounted.id);
-  await runtime.mounts.mount(diskMount("unmount-ws", "/again"));
+  await runtime.mounts.mount(diskMount(workspace, "/again"));
   expect(await runtime.filesystem.readText("/again/file")).toBe("kept");
 });
 
@@ -646,7 +652,8 @@ test("R2 P1 #1: a detached disk serves open files until the last one closes", as
   withBrowserStorage();
   const runtime = runtimeWith(new (kernelWorkerClass())());
   await runtime.filesystem.ready();
-  const mounted = await runtime.mounts.mount(diskMount("detach-ws", "/mnt"));
+  const workspace = await issuedWorkspace("detach-ws");
+  const mounted = await runtime.mounts.mount(diskMount(workspace, "/mnt"));
   await runtime.filesystem.writeFile("/mnt/file", "held");
   const root = await runtime.filesystem.root("/mnt");
   const file = await root.open("file", { access: "read" });
@@ -655,11 +662,11 @@ test("R2 P1 #1: a detached disk serves open files until the last one closes", as
   expect(await file.read(into, { offset: 0n })).toBe(4);
   expect(new TextDecoder().decode(into)).toBe("held");
   // The detached volume still holds its disk, and with it the workspace lock.
-  const busy = await rejection(runtime.mounts.mount(diskMount("detach-ws", "/again")));
+  const busy = await rejection(runtime.mounts.mount(diskMount(workspace, "/again")));
   expect(busy).toMatchObject({ errno: Errno.EBUSY });
   await file.close();
   await root.close();
-  await eventually(() => runtime.mounts.mount(diskMount("detach-ws", "/again")));
+  await eventually(() => runtime.mounts.mount(diskMount(workspace, "/again")));
   expect(await runtime.filesystem.readText("/again/file")).toBe("held");
 });
 
@@ -759,17 +766,10 @@ globalThis.Worker = class {
 };
 const errorName = (error) => error.constructor.name;
 const Kernel = kernelWorkerClass();
-const fs = new SharedFilesystem({
-  storage: "opfs",
-  mounts: [{ at: "/", type: "tmpfs", rootMode: 0o755 }],
-  worker: () => new Kernel(),
-});
-await fs.ready();
 let lost = 0;
+const fs = new SharedFilesystem({ storage: "opfs", name: "lost", worker: () => new Kernel() });
 fs.onOwnershipLost = () => lost++;
-const mounting = fs.mounts
-  .mount({ at: "/disk", type: "diskfs", workspace: "lost", createMountPoint: true })
-  .then(() => "mounted", errorName);
+const mounting = fs.ready().then(() => "mounted", errorName);
 while (spawned.length === 0) await new Promise((resolve) => setTimeout(resolve, 1));
 for (const listener of spawned[0].listeners.get("error") ?? []) listener(new Event("error"));
 const mount = await mounting;
@@ -820,10 +820,11 @@ test("R2 P1 #7: a refused disk mount releases the workspace lock", async () => {
   withBrowserStorage();
   const runtime = runtimeWith(new (kernelWorkerClass())());
   await runtime.filesystem.ready();
-  const missing = { ...diskMount("refused-ws", "/missing/sub"), createMountPoint: false };
+  const workspace = await issuedWorkspace("refused-ws");
+  const missing = { ...diskMount(workspace, "/missing/sub"), createMountPoint: false };
   const refused = await rejection(runtime.mounts.mount(missing));
   expect(refused).toMatchObject({ errno: Errno.ENOENT });
-  const mounted = await runtime.mounts.mount(diskMount("refused-ws", "/mnt"));
+  const mounted = await runtime.mounts.mount(diskMount(workspace, "/mnt"));
   expect(mounted.type).toBe("diskfs");
 });
 
@@ -882,17 +883,18 @@ function workspaceRuntime(
 
 test("R2 P1 #8: reloadGraceMs waits for a reloading owner, then fails busy", async () => {
   const { locks } = withBrowserStorage();
+  const workspace = await issuedWorkspace("reload-ws");
   const unloading = gate();
-  void locks.request("waffle-diskfs-lock-reload-ws", {}, () => unloading.promise);
-  const reloaded = workspaceRuntime("reload-ws", { onBusy: "error", reloadGraceMs: 2_000 });
+  void locks.request(`waffle-diskfs-lock-${workspace}`, {}, () => unloading.promise);
+  const reloaded = workspaceRuntime(workspace, { onBusy: "error", reloadGraceMs: 2_000 });
   await Bun.sleep(20);
   unloading.open();
   await reloaded.filesystem.ready();
   await reloaded.dispose();
   const holder = gate();
-  void locks.request("waffle-diskfs-lock-reload-ws", {}, () => holder.promise);
+  void locks.request(`waffle-diskfs-lock-${workspace}`, {}, () => holder.promise);
   cleanup.push(() => holder.open());
-  const refused = workspaceRuntime("reload-ws", { onBusy: "error", reloadGraceMs: 30 });
+  const refused = workspaceRuntime(workspace, { onBusy: "error", reloadGraceMs: 30 });
   expect(await rejection(refused.filesystem.ready())).toMatchObject({ code: "WORKSPACE_BUSY" });
 });
 
@@ -1089,7 +1091,8 @@ test("R3 P1 #5: a normal unmount does not wait on a detached bind's open file", 
   withBrowserStorage();
   const runtime = runtimeWith(new (kernelWorkerClass())());
   await runtime.filesystem.ready();
-  const mounted = await runtime.mounts.mount(diskMount("bind-ws", "/m"));
+  const workspace = await issuedWorkspace("bind-ws");
+  const mounted = await runtime.mounts.mount(diskMount(workspace, "/m"));
   await runtime.filesystem.writeFile("/m/file", "bound");
   await runtime.filesystem.mkdirp("/b");
   const source = await runtime.filesystem.root("/m");
@@ -1104,11 +1107,11 @@ test("R3 P1 #5: a normal unmount does not wait on a detached bind's open file", 
   expect(await file.read(into, { offset: 0n })).toBe(5);
   expect(new TextDecoder().decode(into)).toBe("bound");
   // The open file still holds the disk, and with it the workspace lock.
-  const busy = await rejection(runtime.mounts.mount(diskMount("bind-ws", "/again")));
+  const busy = await rejection(runtime.mounts.mount(diskMount(workspace, "/again")));
   expect(busy).toMatchObject({ errno: Errno.EBUSY });
   await file.close();
   await viaBind.close();
-  await eventually(() => runtime.mounts.mount(diskMount("bind-ws", "/again")));
+  await eventually(() => runtime.mounts.mount(diskMount(workspace, "/again")));
   expect(await runtime.filesystem.readText("/again/file")).toBe("bound");
 });
 
@@ -1669,8 +1672,11 @@ test("R6 P1 #2: a mount that finishes during disposal starts no takeover respond
   cleanup.push(() => fs.dispose());
   await fs.ready();
   const kernel = fake.kernel;
+  const workspace = await issuedWorkspace("disposing-mount-ws");
+  // The issuing catalog keeps its own takeover channel open.
+  const catalogChannels = channels.get(WORKSPACE_TAKEOVER_CHANNEL)?.size ?? 0;
   const held = holdAttach(kernel);
-  const mounting = fs.mounts.mount(diskMount("disposing-mount-ws", "/late"));
+  const mounting = fs.mounts.mount(diskMount(workspace, "/late"));
   await held.attaching;
   // The page drains before it disposes; the kernel's own disposal must hold without that.
   const disposed = kernel.dispose();
@@ -1678,7 +1684,7 @@ test("R6 P1 #2: a mount that finishes during disposal starts no takeover respond
   expect(await settlesWithin(disposed)).toBe(true);
   expect(await settlesWithin(mounting)).toBe(true);
   expect(responderOf(kernel)).toBeUndefined();
-  expect(channels.get(WORKSPACE_TAKEOVER_CHANNEL)?.size ?? 0).toBe(0);
+  expect(channels.get(WORKSPACE_TAKEOVER_CHANNEL)?.size ?? 0).toBe(catalogChannels);
 });
 
 test("R6 P2 #2: a driver whose root publication faulted leaves no release receipt", async () => {

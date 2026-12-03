@@ -1,0 +1,175 @@
+import { afterEach, expect, test } from "bun:test";
+import { SharedFilesystem } from "../browser/shared-fs.js";
+import { createRuntime, type Runtime } from "../index.js";
+import { WORKSPACE_CATALOG_NAME } from "../vfs/diskfs/workspace-catalog.js";
+import { Errno } from "../vfs/errno.js";
+import { createBrowserWorkspacesApi } from "../workspaces.js";
+import {
+  installFakeBrowserStorage,
+  type FakeBrowserStorage,
+} from "./fixtures/fake-browser-storage.js";
+import { kernelWorkerClass } from "./fixtures/runtime-kernel-worker.js";
+
+const cleanup: (() => unknown)[] = [];
+afterEach(async () => {
+  for (const stop of cleanup.splice(0).reverse())
+    await Promise.resolve()
+      .then(stop)
+      .catch(() => {});
+});
+
+function withBrowserStorage(): FakeBrowserStorage {
+  const storage = installFakeBrowserStorage();
+  cleanup.push(() => storage.restore());
+  return storage;
+}
+
+// Settle through `.then`: Bun's `expect(promise).rejects` does not pump Worker replies.
+function rejection(promise: Promise<unknown>): Promise<unknown> {
+  return promise.then(
+    () => new Error("expected a rejection"),
+    (error: unknown) => error,
+  );
+}
+
+function memoryRuntime(): Runtime {
+  const Kernel = kernelWorkerClass();
+  const runtime = createRuntime({
+    filesystem: { storage: "memory" },
+    workers: { fs: () => new Kernel() as unknown as Worker },
+  });
+  cleanup.push(() => runtime.dispose());
+  return runtime;
+}
+
+const diskMount = (workspace: string, at = "/mnt") =>
+  ({ at, type: "diskfs", workspace, createMountPoint: true }) as const;
+
+const volumeName = (id: string): string => `waffle-diskfs-${id}`;
+
+test("a runtime mount of a removed catalog workspace fails ENOENT and formats nothing", async () => {
+  const { idb } = withBrowserStorage();
+  const workspaces = createBrowserWorkspacesApi();
+  const { id } = await workspaces.create({ name: "removed" });
+  expect(await workspaces.remove(id)).toEqual({ status: "deleted" });
+  expect(idb.databases.has(volumeName(id))).toBe(false);
+  const runtime = memoryRuntime();
+  await runtime.filesystem.ready();
+  const refused = await rejection(runtime.mounts.mount(diskMount(id)));
+  expect(refused).toMatchObject({ errno: Errno.ENOENT });
+  expect(idb.databases.has(volumeName(id))).toBe(false);
+});
+
+test("a runtime mount of an id the catalog never issued fails ENOENT and formats nothing", async () => {
+  const { idb } = withBrowserStorage();
+  const runtime = memoryRuntime();
+  await runtime.filesystem.ready();
+  const unknown = crypto.randomUUID();
+  const refused = await rejection(runtime.mounts.mount(diskMount(unknown)));
+  expect(refused).toMatchObject({ errno: Errno.ENOENT });
+  expect(idb.databases.has(volumeName(unknown))).toBe(false);
+  // Refusing an id leaves no catalog behind in an origin that never made one.
+  expect(idb.databases.has(WORKSPACE_CATALOG_NAME)).toBe(false);
+});
+
+test("a startup mount list naming a removed workspace fails ENOENT", async () => {
+  const { idb } = withBrowserStorage();
+  const workspaces = createBrowserWorkspacesApi();
+  const { id } = await workspaces.create({ name: "stale route" });
+  await workspaces.remove(id);
+  const Kernel = kernelWorkerClass();
+  const runtime = createRuntime({
+    mounts: [{ at: "/", type: "diskfs", workspace: id }],
+    workers: { fs: () => new Kernel() as unknown as Worker },
+  });
+  cleanup.push(() => runtime.dispose());
+  expect(await rejection(runtime.filesystem.ready())).toMatchObject({ errno: Errno.ENOENT });
+  expect(idb.databases.has(volumeName(id))).toBe(false);
+});
+
+test("a named root reusing a removed catalog id fails ENOENT instead of formatting", async () => {
+  const { idb } = withBrowserStorage();
+  const workspaces = createBrowserWorkspacesApi();
+  const { id } = await workspaces.create({ name: "named" });
+  await workspaces.remove(id);
+  const Kernel = kernelWorkerClass();
+  const fs = new SharedFilesystem({
+    storage: "indexeddb",
+    name: id,
+    worker: () => new Kernel() as unknown as Worker,
+  });
+  cleanup.push(() => fs.dispose());
+  expect(await rejection(fs.ready())).toMatchObject({ errno: Errno.ENOENT });
+  expect(idb.databases.has(volumeName(id))).toBe(false);
+});
+
+test("create then mount opens the created volume, and the data reaches workspaces.open", async () => {
+  withBrowserStorage();
+  const workspaces = createBrowserWorkspacesApi();
+  const { id } = await workspaces.create({ name: "created" });
+  const runtime = memoryRuntime();
+  await runtime.filesystem.ready();
+  const mounted = await runtime.mounts.mount(diskMount(id));
+  expect(mounted.type).toBe("diskfs");
+  await runtime.filesystem.writeFile("/mnt/kept.txt", "mounted");
+  await runtime.filesystem.drain();
+  await runtime.mounts.unmount(mounted.id);
+  const session = await workspaces.open(id, { writable: false });
+  const read = await session.filesystem.readFile("kept.txt");
+  expect(new TextDecoder().decode(read.bytes)).toBe("mounted");
+  await session.close();
+});
+
+test("the mount reads the catalog under the workspace lock and keeps it while mounted", async () => {
+  const { idb, locks } = withBrowserStorage();
+  const workspaces = createBrowserWorkspacesApi();
+  const { id } = await workspaces.create({ name: "leased" });
+  const lockName = `waffle-diskfs-lock-${id}`;
+  const heldAtCatalogRead: boolean[] = [];
+  const open = idb.open.bind(idb);
+  idb.open = (name: string) => {
+    if (name === WORKSPACE_CATALOG_NAME) heldAtCatalogRead.push(locks.held(lockName));
+    return open(name);
+  };
+  const runtime = memoryRuntime();
+  await runtime.filesystem.ready();
+  heldAtCatalogRead.length = 0;
+  await runtime.mounts.mount(diskMount(id));
+  // The kernel's catalog read happened with the lease `workspaces.open` and `remove` take.
+  expect(heldAtCatalogRead).toEqual([true]);
+  expect(locks.held(lockName)).toBe(true);
+  const busy = await rejection(workspaces.open(id));
+  expect(busy).toMatchObject({ errno: Errno.EBUSY });
+  expect(await rejection(workspaces.remove(id))).toMatchObject({ errno: Errno.EBUSY });
+});
+
+test("a queued remove refuses the mount and stays retryable after its deletion fails", async () => {
+  const { idb } = withBrowserStorage();
+  const workspaces = createBrowserWorkspacesApi({ deleteTimeoutMs: 0 });
+  const { id } = await workspaces.create({ name: "queued" });
+  const failDelete = Promise.withResolvers<void>();
+  idb.onDelete = (_name, request, finish) => {
+    idb.onDelete = undefined;
+    void failDelete.promise.then(() => {
+      request.error = new DOMException("deletion failed", "UnknownError");
+      request.onerror?.();
+    });
+    void finish;
+  };
+  const removed = await workspaces.remove(id);
+  expect(removed.status).toBe("queued");
+  const runtime = memoryRuntime();
+  await runtime.filesystem.ready();
+  // The queued removal still holds the workspace lock.
+  expect(await rejection(runtime.mounts.mount(diskMount(id)))).toMatchObject({
+    errno: Errno.EBUSY,
+  });
+  failDelete.resolve();
+  if (removed.status === "queued") await removed.settled.catch(() => undefined);
+  // The tombstone stands: the volume is never mounted again, but removal can finish.
+  expect(await rejection(runtime.mounts.mount(diskMount(id)))).toMatchObject({
+    errno: Errno.ENOENT,
+  });
+  expect(await workspaces.remove(id)).toEqual({ status: "deleted" });
+  expect(idb.databases.has(volumeName(id))).toBe(false);
+});

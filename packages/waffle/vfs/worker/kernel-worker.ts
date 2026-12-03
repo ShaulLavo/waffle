@@ -2,6 +2,7 @@ import { decodePathBytes } from "../../core/path-bytes.js";
 import { encodeBytePath } from "../bytes.js";
 import { DevfsDriver } from "../devfs.js";
 import { DiskfsDriver } from "../diskfs/engine.js";
+import { readCatalogRow } from "../diskfs/workspace-catalog.js";
 import { acquireWorkspaceLock, hasWebLocks } from "../diskfs/workspace-lock.js";
 import { VfsEngine } from "../engine.js";
 import { realpathAt } from "../engine-wasi-ops.js";
@@ -101,6 +102,30 @@ const UNJOINED_REQUESTS: ReadonlySet<KernelWorkerRequest["type"]> = new Set([
 
 function lockSignal(wait: LockWait): AbortSignal | undefined {
   return wait.onBusy === "wait" ? wait.signal : undefined;
+}
+
+/** Where a diskfs mount's volume lives, and whether the mount may format it. */
+interface DiskTarget {
+  readonly backend: "opfs" | "indexeddb";
+  readonly create: boolean;
+}
+
+/**
+ * A workspace the catalog issued opens its existing volume on the backend its row records, and
+ * only while the row is published: `workspaces.create` alone formats one. A removed or unknown
+ * catalog id fails ENOENT. Only a named root volume outside the catalog is formatted on mount.
+ */
+async function diskTarget(workspace: string, spec: KernelWorkerMountConfig): Promise<DiskTarget> {
+  const row = await readCatalogRow(workspace);
+  if (row?.slots) throw new VfsErrnoError(Errno.ENOENT, `Workspace ${workspace} was removed`);
+  if (row?.state === "draft") {
+    throw new VfsErrnoError(Errno.ENOENT, `Workspace ${workspace} is still being created`);
+  }
+  if (row) return { backend: row.info.backend, create: false };
+  if (spec.catalog) {
+    throw new VfsErrnoError(Errno.ENOENT, `Workspace ${workspace} is not in the workspace catalog`);
+  }
+  return { backend: spec.backend ?? "opfs", create: !spec.readOnly };
 }
 
 type HandledRequest = {
@@ -653,7 +678,7 @@ export class VfsKernelWorkerHost {
         ...base,
         type: "diskfs",
         workspace: spec.workspace,
-        backend: this.config.diskBackend ?? "indexeddb",
+        catalog: true,
         ...(spec.readOnly !== undefined ? { readOnly: spec.readOnly } : {}),
         ...(spec.noexec !== undefined ? { noexec: spec.noexec } : {}),
         ...(spec.nodev !== undefined ? { nodev: spec.nodev } : {}),
@@ -796,15 +821,24 @@ export class VfsKernelWorkerHost {
     config: KernelWorkerInitConfig,
   ): Promise<MountInfo> {
     const workspace = spec.workspace ?? "waffle-workspace";
-    const opened =
-      (spec.backend ?? "opfs") === "indexeddb"
-        ? await this.openIndexedDbDisk(workspace, spec, config)
-        : await this.openOpfsDisk(workspace, spec, config);
+    // The catalog is read under the workspace lock, which `workspaces.remove` holds while it
+    // tombstones a row, so a removal can never land between the check and the open.
+    const releaseLock = hasWebLocks()
+      ? await this.withLockWait(config, (wait) =>
+          acquireWorkspaceLock(workspace, wait.onBusy, lockSignal(wait)),
+        )
+      : undefined;
+    let opened: OpenedDisk | undefined;
     let driver: DiskfsDriver | undefined;
     try {
+      const target = await diskTarget(workspace, spec);
+      opened =
+        target.backend === "indexeddb"
+          ? await this.openIndexedDbDisk(workspace, target.create, spec, releaseLock)
+          : await this.openOpfsDisk(workspace, target.create, spec, config, releaseLock);
       driver = await DiskfsDriver.open(opened.disk, {
         volumeId: `diskfs:${workspace}`,
-        formatIfEmpty: !spec.readOnly,
+        formatIfEmpty: target.create,
         uid: DEFAULT_GUEST_UID,
         gid: DEFAULT_GUEST_GID,
       });
@@ -815,28 +849,29 @@ export class VfsKernelWorkerHost {
     } catch (error) {
       // A refused mount releases the workspace lock now, not at runtime disposal.
       await driver?.release().catch(() => {});
-      await opened.close().catch(() => {});
+      await opened?.close().catch(() => {});
+      releaseLock?.();
       throw error;
     }
   }
 
+  /** The disk takes over the workspace lock this kernel already holds. */
   private async openIndexedDbDisk(
     workspace: string,
+    create: boolean,
     spec: KernelWorkerMountConfig,
-    config: KernelWorkerInitConfig,
+    heldLock: (() => void) | undefined,
   ): Promise<OpenedDisk> {
     const dbName = `waffle-diskfs-${workspace}`;
     await rejectLegacyIndexedDbWorkspace(workspace, dbName);
     const { IndexedDbExtentDisk } = await import("../diskfs/idb-disk.js");
-    const disk = await this.withLockWait(config, (wait) =>
-      IndexedDbExtentDisk.open({
-        workspaceId: workspace,
-        dbName,
-        create: !spec.readOnly,
-        ...(spec.readOnly !== undefined ? { readOnly: spec.readOnly } : {}),
-        ...wait,
-      }),
-    );
+    const disk = await IndexedDbExtentDisk.open({
+      workspaceId: workspace,
+      dbName,
+      create,
+      ...(spec.readOnly !== undefined ? { readOnly: spec.readOnly } : {}),
+      ...(heldLock ? { heldLock } : {}),
+    });
     return { disk, close: () => disk.close() };
   }
 
@@ -867,26 +902,19 @@ export class VfsKernelWorkerHost {
    */
   private async openOpfsDisk(
     workspace: string,
+    create: boolean,
     spec: KernelWorkerMountConfig,
     config: KernelWorkerInitConfig,
+    releaseLock: (() => void) | undefined,
   ): Promise<OpenedDisk> {
     await rejectLegacyOpfsWorkspace(workspace);
-    const releaseLock = hasWebLocks()
-      ? await this.withLockWait(config, (wait) =>
-          acquireWorkspaceLock(workspace, wait.onBusy, lockSignal(wait)),
-        )
-      : undefined;
-    try {
-      const opened = await this.openOpfsExtentDisk(workspace, spec, config);
-      return { disk: opened.disk, close: () => opened.close().finally(releaseLock) };
-    } catch (error) {
-      releaseLock?.();
-      throw error;
-    }
+    const opened = await this.openOpfsExtentDisk(workspace, create, spec, config);
+    return { disk: opened.disk, close: () => opened.close().finally(releaseLock) };
   }
 
   private async openOpfsExtentDisk(
     workspace: string,
+    create: boolean,
     spec: KernelWorkerMountConfig,
     config: KernelWorkerInitConfig,
   ): Promise<OpenedDisk> {
@@ -920,7 +948,7 @@ export class VfsKernelWorkerHost {
         port: io.port,
         dirName: workspace,
         incarnation: 1,
-        create: !spec.readOnly,
+        create,
         ...(spec.readOnly !== undefined ? { readOnly: spec.readOnly } : {}),
       });
       disk = await Promise.race([opening, lost.promise]);

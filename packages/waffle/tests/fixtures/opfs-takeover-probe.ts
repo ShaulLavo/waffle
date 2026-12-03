@@ -1,5 +1,5 @@
 /**
- * Mounts an OPFS-only workspace, one with no IndexedDB volume, then asks
+ * Opens an OPFS-only named root, one with no IndexedDB volume, then asks
  * `workspaces.requestTakeover` for it, and prints what the takeover saw as JSON. Opening an OPFS
  * disk reserves the process-wide OPFS handle budget, so the takeover regression runs this in
  * its own Bun process.
@@ -45,12 +45,11 @@ const lockName = `waffle-diskfs-lock-${workspace}`;
 const fake = new (kernelWorkerClass())();
 const fs = new SharedFilesystem({
   storage: "opfs",
-  mounts: [{ at: "/", type: "tmpfs", rootMode: 0o755 }],
+  name: workspace,
   worker: () => fake as unknown as Worker,
 });
 await fs.ready();
-await fs.mounts.mount({ at: "/disk", type: "diskfs", workspace, createMountPoint: true });
-await fs.writeFileDurable("/disk/kept.txt", "opfs");
+await fs.writeFileDurable("/kept.txt", "opfs");
 const [mounted] = Reflect.get(fake.kernel, "mountedDisks") as { driver: DiskfsDriver }[];
 const ownerCommit = await mounted!.driver.sync(0n);
 const heldWhileMounted = locks.held(lockName);
@@ -70,7 +69,8 @@ const result = {
   ownershipLost: fs.ownershipLost,
   ioWorkerStopped: OpfsIoWorker.spawned.length === 1 && ioWorker?.terminated === true,
   heldAfterTakeover: locks.held(lockName),
-  indexedDbOpened: idb.opened,
+  // The kernel reads the catalog before mounting, but never opens an IndexedDB volume.
+  indexedDbOpened: idb.opened.filter((name) => name.startsWith("waffle-diskfs-")),
 };
 await fs.dispose();
 console.log(JSON.stringify(result));

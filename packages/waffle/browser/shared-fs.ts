@@ -259,8 +259,8 @@ const DEFAULT_SUPPORT_MOUNTS: readonly KernelWorkerMountConfig[] = [
 ];
 
 /**
- * The kernel mount list: the storage root plus the default layout, or the caller's explicit
- * Spec §12 mount list (diskfs volumes use the selected storage backend).
+ * The kernel mount list: the named storage root plus the default layout, or the caller's
+ * explicit Spec §12 mount list, whose diskfs volumes are catalog-issued workspace ids.
  */
 function kernelMounts(
   options: SharedFilesystemOptions,
@@ -268,34 +268,17 @@ function kernelMounts(
   workspace: string,
   opfsPort: MessagePort | undefined,
 ): readonly KernelWorkerMountConfig[] {
-  const backend = storage === "memory" ? "indexeddb" : storage;
-  let port = opfsPort;
-  const takePort = () => {
-    const taken = backend === "opfs" ? port : undefined;
-    if (taken) port = undefined;
-    return taken ? { opfsPort: taken } : {};
-  };
-  if (options.mounts) {
-    return options.mounts.map((spec) => kernelMount(spec, backend, takePort));
-  }
+  if (options.mounts) return options.mounts.map(kernelMount);
   const root: KernelWorkerMountConfig =
     storage === "memory"
       ? { at: "/", type: "tmpfs", rootMode: 0o755, maxBytes: 512 * 1024 * 1024 }
-      : { at: "/", type: "diskfs", workspace, backend, ...takePort() };
+      : { at: "/", type: "diskfs", workspace, backend: storage, ...(opfsPort ? { opfsPort } : {}) };
   return [root].concat(DEFAULT_SUPPORT_MOUNTS);
 }
 
-function kernelMount(
-  spec: MountSpec,
-  backend: "opfs" | "indexeddb",
-  takePort: () => { readonly opfsPort?: MessagePort },
-): KernelWorkerMountConfig {
+function kernelMount(spec: MountSpec): KernelWorkerMountConfig {
   const at = typeof spec.at === "string" ? spec.at : textDecoder.decode(spec.at);
-  const common = {
-    at,
-    ...(spec.createMountPoint !== undefined ? { createMountPoint: spec.createMountPoint } : {}),
-  };
-  return { ...spec, ...common, ...(spec.type === "diskfs" ? { backend, ...takePort() } : {}) };
+  return { ...spec, at, ...(spec.type === "diskfs" ? { catalog: true } : {}) };
 }
 
 /**
@@ -363,7 +346,8 @@ export class SharedFilesystem {
     const workspace = options.name ?? "waffle-workspace";
     // Allocate the root lane before any Worker exists, so a failed allocation owns no Worker.
     this.rootIdentity = this.createIdentity();
-    const opfsSpawn = storage === "opfs" ? deriveOpfsWorker(options.worker) : {};
+    // Only a named OPFS root opens at startup; a catalog workspace's row names its backend.
+    const opfsSpawn = storage === "opfs" && !options.mounts ? deriveOpfsWorker(options.worker) : {};
     this.opfsIoWorker = opfsSpawn.worker;
     const mounts = kernelMounts(options, storage, workspace, opfsSpawn.port);
     let worker: Worker;
@@ -379,7 +363,6 @@ export class SharedFilesystem {
     const { client, ready } = VfsWorkerHostClient.create(
       {
         mounts,
-        ...(storage !== "memory" ? { diskBackend: storage } : {}),
         ...(options.filesystemBudget?.tmpfsBytes !== undefined
           ? { tmpfsBytes: options.filesystemBudget.tmpfsBytes }
           : {}),
