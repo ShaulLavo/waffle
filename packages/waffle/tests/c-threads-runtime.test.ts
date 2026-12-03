@@ -45,18 +45,22 @@ for (const mode of ["pair", "repeat", "nested"]) {
   );
 }
 
-test("the C acceptance gate retains exact private control debts", () => {
-  const snapshot: Parameters<typeof cThreadControlDebt>[0] = {
-    debtBytes: 3 * threadGuestControlBytes,
+function controlDebtSnapshot(workerBytes: number): Parameters<typeof cThreadControlDebt>[0] {
+  return {
+    debtBytes: 3 * workerBytes,
     holders: Array.from({ length: 3 }, () => ({
       label: "guest-control",
       scope: "worker",
       state: "debt",
-      declaredBytes: threadGuestControlBytes,
+      declaredBytes: workerBytes,
       grownBytes: null,
-      shape: { kind: "fixed-buffer", length: bytes(threadGuestControlBytes) },
+      shape: { kind: "fixed-buffer", length: bytes(workerBytes) },
     })),
   };
+}
+
+test("the C acceptance gate retains exact private control debts", () => {
+  const snapshot = controlDebtSnapshot(threadGuestControlBytes);
   expect(cThreadControlDebt(snapshot, 2).passed).toBe(true);
   expect(cThreadControlDebt({ ...snapshot, debtBytes: 0 }, 2).passed).toBe(false);
   expect(cThreadControlDebt({ ...snapshot, holders: snapshot.holders.slice(1) }, 2).passed).toBe(
@@ -68,4 +72,8 @@ test("the C acceptance gate retains exact private control debts", () => {
   }));
   expect(cThreadControlDebt({ ...snapshot, holders: changed }, 2).passed).toBe(false);
   expect(cThreadControlDebt(snapshot, 16).passed).toBe(false);
+});
+
+test("the C acceptance gate rejects an extra allocation in each worker grant", () => {
+  expect(cThreadControlDebt(controlDebtSnapshot(92), 2).passed).toBe(false);
 });

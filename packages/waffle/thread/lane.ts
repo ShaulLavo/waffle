@@ -22,7 +22,13 @@ import {
   isSharedArrayBuffer,
   wasmMemoryBuffer,
 } from "../proc/intrinsics.ts";
-import type { CallKey, ThreadKey, ThreadOperation, ThreadResult } from "./protocol.ts";
+import {
+  THREAD_TERMINAL_SIGNAL_BYTES,
+  type CallKey,
+  type ThreadKey,
+  type ThreadOperation,
+  type ThreadResult,
+} from "./protocol.ts";
 
 const post = MessagePort.prototype.postMessage;
 const closePort = MessagePort.prototype.close;
@@ -37,7 +43,7 @@ const MAX_SEQUENCE = 0x7fffffff;
 export const THREAD_LANE_BYTES = 72;
 export const THREAD_GUEST_CONTROL_LAYOUT = {
   waits: WAIT_REGISTRATION_WORDS * Int32ArrayConstructor.BYTES_PER_ELEMENT,
-  signal: Int32ArrayConstructor.BYTES_PER_ELEMENT,
+  signal: THREAD_TERMINAL_SIGNAL_BYTES,
   reply: THREAD_LANE_BYTES,
 } as const;
 export type ThreadRequest = ThreadOperation | { kind: "spawn"; startArg: number };

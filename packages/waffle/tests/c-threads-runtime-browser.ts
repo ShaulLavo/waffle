@@ -4,17 +4,19 @@ import { inspectThreadSource } from "../memory/declarations.js";
 import { adoptPipeRuntimeRoot, createThreadRuntime } from "./threads-runtime-host.js";
 import type { SharedMemorySnapshot } from "../memory/reservations.js";
 import { PipeController } from "../proc/pipes.js";
-import { THREAD_GUEST_CONTROL_LAYOUT } from "../thread/lane.js";
+import { WAIT_REGISTRATION_WORDS } from "../interrupt/wait.js";
+import { THREAD_LANE_BYTES } from "../thread/lane.js";
+import { THREAD_TERMINAL_SIGNAL_BYTES } from "../thread/protocol.js";
 
 export type CThreadsRuntimeMode = "pair" | "repeat" | "nested";
 export const cThreadArtifactSha256 =
   "3f8429eaf1e1e54fbefb843e9777eff9eb9b4a7653fc14745f96120c5197fee7";
 export const cThreadReceiptSha256 =
   "cb19057a460797faae1b53252e5c2ae303fc699487b7dd76562e22a1a2c1d30d";
-export const threadGuestControlBytes = Object.values(THREAD_GUEST_CONTROL_LAYOUT).reduce(
-  (total, length) => total + length,
-  0,
-);
+export const threadGuestControlBytes =
+  WAIT_REGISTRATION_WORDS * Int32Array.BYTES_PER_ELEMENT +
+  THREAD_TERMINAL_SIGNAL_BYTES +
+  THREAD_LANE_BYTES;
 
 const documentIdentity = Object.freeze({
   nonce: crypto.randomUUID(),
