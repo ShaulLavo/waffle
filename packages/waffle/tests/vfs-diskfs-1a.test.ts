@@ -1366,6 +1366,7 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
         createSyncAccessHandle: async () => {
           attempts.set(fileName, (attempts.get(fileName) ?? 0) + 1);
           const nextErr = errorsByFile.get(fileName)?.shift();
+          if (nextErr && fileName === "e3") setTimeout(() => (now += 30), 0);
           if (nextErr) throw nextErr;
           return makeHandle();
         },
@@ -1419,6 +1420,14 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
       errorsByFile.set("meta", [lockError("InvalidStateError")]);
       expect((await open(6, 2)).response.ok).toBe(true);
       expect(attempts.get("meta")).toBe(5);
+
+      // A window that expires while the retry sleeps is not retried after the sleep.
+      now += 995;
+      errorsByFile.set("e3", [lockError("InvalidStateError")]);
+      const read3 = await io.handle({ id: 8, incarnation: 2, kind: "read", extent: 3, block: 0 });
+      expect(read3.response.ok).toBe(false);
+      expect(attempts.get("e3")).toBe(1);
+
       await io.handle({ id: 7, incarnation: 2, kind: "close" });
       expect(openHandles).toBe(0);
     } finally {

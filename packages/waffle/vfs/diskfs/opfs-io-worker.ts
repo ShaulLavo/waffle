@@ -153,6 +153,7 @@ async function openSyncAccessHandle(
     } catch (error) {
       if (!isSyncHandleLockError(error) || performance.now() >= handoffDeadline) throw error;
       await new Promise((resolve) => setTimeout(resolve, SYNC_HANDLE_RETRY_MS));
+      if (performance.now() >= handoffDeadline) throw error;
     }
   }
 }
