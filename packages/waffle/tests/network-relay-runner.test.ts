@@ -190,6 +190,19 @@ function claimReleasedPorts() {
   };
 }
 
+/** Runs every cleanup step in order, also after one fails, then reports the failures. */
+async function settleEach(...steps: (() => unknown)[]) {
+  const errors: unknown[] = [];
+  for (const step of steps) {
+    try {
+      await step();
+    } catch (error) {
+      errors.push(error);
+    }
+  }
+  if (errors.length) throw new AggregateError(errors, "Race test cleanup failed");
+}
+
 test("the refused target stays refused when every released TCP port is taken", async () => {
   const { createRelayConnect } = await import("../../waffle-relay/src/tcp-client.js");
   const { createNodeWebSocket } = await import("../../waffle-relay/src/node-websocket.js");
@@ -209,11 +222,13 @@ test("the refused target stays refused when every released TCP port is taken", a
     const refused = relay.connect(config.targets.refused, new AbortController().signal);
     await expect(refused).rejects.toMatchObject({ code: "ECONNREFUSED" });
   } finally {
-    claims.stopWatching();
-    await relay?.close();
-    await fixture.close();
-    await claims.release();
-    await page.stop(true);
+    await settleEach(
+      claims.stopWatching,
+      () => relay?.close(),
+      fixture.close,
+      claims.release,
+      () => page.stop(true),
+    );
   }
 });
 
@@ -244,11 +259,13 @@ test("the native relay starts when every released UDP port is taken, and frees i
     await fixture.close();
     expect(open.size).toBe(0);
   } finally {
-    claims.stopWatching();
-    binds.mockRestore();
-    await fixture.close();
-    await claims.release();
-    await page.stop(true);
+    await settleEach(
+      claims.stopWatching,
+      () => binds.mockRestore(),
+      fixture.close,
+      claims.release,
+      () => page.stop(true),
+    );
   }
 });
 

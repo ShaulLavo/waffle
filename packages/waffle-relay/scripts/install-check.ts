@@ -49,9 +49,7 @@ async function startup(directory: string, native: boolean): Promise<void> {
       tcp: {
         tokenSecretFile: secret,
         destinations: [],
-        ...(native
-          ? { webtransport: { bind: { host: "127.0.0.1", port: await availablePort() } } }
-          : {}),
+        ...(native ? { webtransport: { bind: { host: "127.0.0.1", port: 0 } } } : {}),
       },
     }),
   );

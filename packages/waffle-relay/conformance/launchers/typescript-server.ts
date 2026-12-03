@@ -6,8 +6,10 @@
 //
 // Runs under Node (the deployed runtime) with native type stripping, so it uses erasable syntax only.
 import { createServer, type Server } from "node:http";
+import { EventEmitter, once } from "node:events";
 import { pathToFileURL } from "node:url";
 import { join } from "node:path";
+import { advertisedEndpoint } from "./advertised.ts";
 
 const [dist, configPath, diagnosticsHost] = process.argv.slice(2);
 if (!dist || !configPath || !diagnosticsHost)
@@ -16,6 +18,16 @@ const load = (name: string) => import(pathToFileURL(join(dist, name)).href);
 const { serveConfig, tcpStartup } = await load("cli-config.js");
 const config = await serveConfig(["serve", "--config", configPath]);
 const webtransport = config.options.tcp && "webtransport" in config.options.tcp;
+// Within the harness's 20 s ready deadline, so a missing endpoint is reported as such.
+const ADVERTISE_MS = 10_000;
+// The relay's only rotation event is the line it writes when an endpoint starts serving.
+const endpoints = new EventEmitter();
+const write = process.stdout.write;
+process.stdout.write = ((...args: unknown[]) => {
+  const sent = Reflect.apply(write, process.stdout, args) as boolean;
+  if (String(args[0]).includes('"result":"serving"')) endpoints.emit("serving");
+  return sent;
+}) as typeof process.stdout.write;
 const relay = webtransport
   ? (await load("node-webtransport.js")).createNodeWebTransportRelayServer(config.options)
   : (await load("node.js")).createNodeRelayServer(config.options);
@@ -73,7 +85,7 @@ function snapshot() {
 }
 
 // The config binds WebTransport to port 0, and only discovery names the port the endpoint got.
-async function webtransportUrl(port: number): Promise<URL> {
+async function discover(port: number, signal: AbortSignal): Promise<string | undefined> {
   const { mintRelayToken } = await load("token.js");
   const { TCP_PATH } = await load("tcp-protocol.js");
   const exp = Math.floor(Date.now() / 1000) + 60;
@@ -81,11 +93,11 @@ async function webtransportUrl(port: number): Promise<URL> {
   const response = await fetch(`http://${config.listen.host}:${port}${TCP_PATH}/session`, {
     method: "POST",
     headers: { origin: config.options.allowedOrigins[0], authorization: `Bearer ${token}` },
-    signal: AbortSignal.timeout(5000),
+    signal,
   });
   if (!response.ok) throw new Error(`WebTransport discovery ${response.status}`);
-  const body = (await response.json()) as { webtransport: { url: string } };
-  return new URL(body.webtransport.url);
+  const body = (await response.json()) as { webtransport: { url: string } | null };
+  return body.webtransport?.url;
 }
 
 try {
@@ -119,7 +131,15 @@ try {
     typeof diagnosticsBound === "string"
   )
     throw new Error("listener address missing");
-  const advertised = webtransport ? await webtransportUrl(bound.port) : undefined;
+  const advertised = webtransport
+    ? new URL(
+        await advertisedEndpoint(
+          (signal) => discover(bound.port, signal),
+          (signal) => once(endpoints, "serving", { signal }),
+          ADVERTISE_MS,
+        ),
+      )
+    : undefined;
   process.stdout.write(
     JSON.stringify({
       event: "ready",

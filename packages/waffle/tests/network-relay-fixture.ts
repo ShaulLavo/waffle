@@ -5,10 +5,11 @@ import { createNodeRelayServer, type TcpLog } from "../../waffle-relay/src/node.
 import { mintRelayToken } from "../../waffle-relay/src/token.js";
 import type { NodeWebTransportRelayFactory } from "../../waffle-relay/src/node-webtransport-options.js";
 import type { RelayBrowserConfig, RelayModeResult } from "./network-relay-contract.js";
+import { refusedPort } from "../../waffle-relay/conformance/support/targets.ts";
 
 // The refused target must stay refused. A port that was bound and released can be taken by any
-// other listener, while port 1 is never assigned to a bind of port 0 or to an outgoing connection.
-const REFUSED_PORT = 1;
+// other listener; this one is never handed out, and loading fails if something listens on it.
+const REFUSED_PORT = await refusedPort();
 
 export function createRelayBrowserFixture() {
   const sockets = new Set<Socket>();
