@@ -76,7 +76,7 @@ describe("pinned C schema and generator", () => {
 
   test("all outputs and source hashes are fresh in the quality entry", async () => {
     const run = budget.child("fresh outputs", 60_000);
-    await run.track(generate(root, true, { signal: run.signal(60_000) }));
+    await run.operation(60_000, (signal) => generate(root, true, { signal }));
     const manifest = await Bun.file(join(root, "package.json")).json();
     expect(manifest.scripts.quality).toContain("check:gpu-stream");
     expect(manifest.scripts["check:gpu-stream"]).toBe("bun tooling/gpu-stream.ts --check");
@@ -85,26 +85,30 @@ describe("pinned C schema and generator", () => {
   test("rejects stale TS, C, adapter and independent fixture inputs without rewriting", async () => {
     const path = scratch();
     const run = budget.child("stale inputs", 120_000);
-    // Eight generations launch the formatter sixteen times under one deadline.
-    const signal = run.signal(120_000);
-    const generated = (check = false) => run.track(generate(path, check, { signal }));
     try {
       copyInputs(path);
-      await generated();
-      const ts = join(path, "browser/gpu/generated/tables.ts");
-      const header = join(path, "tests/fixtures/gpu/waffle_gpu_stream.h");
-      writeFileSync(ts, "stale");
-      await expect(generated(true)).rejects.toThrow("Stale GPU output");
-      expect(readFileSync(ts, "utf8")).toBe("stale");
-      await generated();
-      writeFileSync(header, "stale");
-      await expect(generated(true)).rejects.toThrow("waffle_gpu_stream.h");
-      await generated();
-      writeFileSync(join(path, "tooling/gpu-stream-layout.ts"), "changed adapter input");
-      await expect(generated(true)).rejects.toThrow("Stale GPU output");
-      await generated();
-      writeFileSync(join(path, "tests/fixtures/gpu/expected.json"), "changed independent fixture");
-      await expect(generated(true)).rejects.toThrow("Stale GPU output");
+      // Eight generations launch the formatter sixteen times under one deadline.
+      await run.operation(120_000, async (signal) => {
+        const generated = (check = false) => generate(path, check, { signal });
+        await generated();
+        const ts = join(path, "browser/gpu/generated/tables.ts");
+        const header = join(path, "tests/fixtures/gpu/waffle_gpu_stream.h");
+        writeFileSync(ts, "stale");
+        await expect(generated(true)).rejects.toThrow("Stale GPU output");
+        expect(readFileSync(ts, "utf8")).toBe("stale");
+        await generated();
+        writeFileSync(header, "stale");
+        await expect(generated(true)).rejects.toThrow("waffle_gpu_stream.h");
+        await generated();
+        writeFileSync(join(path, "tooling/gpu-stream-layout.ts"), "changed adapter input");
+        await expect(generated(true)).rejects.toThrow("Stale GPU output");
+        await generated();
+        writeFileSync(
+          join(path, "tests/fixtures/gpu/expected.json"),
+          "changed independent fixture",
+        );
+        await expect(generated(true)).rejects.toThrow("Stale GPU output");
+      });
     } finally {
       await budget.removeScratch(path);
     }

@@ -9,7 +9,7 @@ export type CThreadsRuntimeMode = "pair" | "repeat" | "nested";
 export const cThreadArtifactSha256 =
   "07cbf777fee58c8a7e24402cae839dc5fa74795034e1dc3662b1db7b24b59cf6";
 export const cThreadReceiptSha256 =
-  "bb5f866e9ccd98a8ac5c47e87b64e5102741e64faabcdb7099f18b980608b140";
+  "27d800a94eaf12f1279cbe328b057b6d2cc6f5180db75600d0410cccab784a79";
 
 const documentIdentity = Object.freeze({
   nonce: crypto.randomUUID(),

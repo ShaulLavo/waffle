@@ -54,7 +54,7 @@ export class SubprocessBudget {
     return Math.min(limitMs, available);
   }
 
-  /** Start a command when the caller needs its PID, for example to signal it. */
+  /** Start a command when the caller needs its PID or its raw result, stopped or not. */
   start(command: readonly string[], options: BudgetedOptions): OwnedCommand {
     const { limitMs, ...rest } = options;
     const timeoutMs = this.#limit(limitMs);
@@ -63,25 +63,41 @@ export class SubprocessBudget {
       if (settled.timedOut) this.#state.spent ??= `${command[0]} after ${timeoutMs} ms`;
       return settled;
     });
-    return { ...started, result: this.track(result) };
+    return { ...started, result: this.#track(result) };
   }
 
-  run(command: readonly string[], options: BudgetedOptions): Promise<OwnedResult> {
-    return this.start(command, options).result;
+  /**
+   * Run a command to completion. A command stopped by its deadline rejects instead of resolving,
+   * so a watchdog's exit code can never pass for the command's own answer.
+   */
+  async run(command: readonly string[], options: BudgetedOptions): Promise<OwnedResult> {
+    const result = await this.start(command, options).result;
+    if (result.stopped)
+      throw new Error(`${this.label}: ${command[0]} did not complete before its deadline`);
+    return result;
   }
 
-  /** For tooling that runs its own owned commands: abort at the cut deadline. */
-  signal(limitMs: number): AbortSignal {
+  /**
+   * Give tooling that launches its own owned commands one deadline. The timer and its listener
+   * belong to this operation alone and are disposed when it settles, so a finished operation can
+   * never spend the budget later.
+   */
+  async operation<T>(limitMs: number, work: (signal: AbortSignal) => Promise<T>): Promise<T> {
     const timeoutMs = this.#limit(limitMs);
-    const signal = AbortSignal.timeout(timeoutMs);
-    signal.addEventListener("abort", () => (this.#state.spent ??= `${this.label} signal`), {
-      once: true,
-    });
-    return signal;
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      this.#state.spent ??= `${this.label} operation after ${timeoutMs} ms`;
+      controller.abort(new Error(`${this.label}: operation did not complete before its deadline`));
+    }, timeoutMs);
+    try {
+      return await this.#track(work(controller.signal));
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
-  /** Account for tooling work, so scratch waits for it and its retirement failures. */
-  track<T>(work: Promise<T>): Promise<T> {
+  /** Account for work, so scratch waits for it and keeps its retirement failures. */
+  #track<T>(work: Promise<T>): Promise<T> {
     const tracked = work.catch((error: unknown) => {
       if (error instanceof CommandCleanupError) this.#state.unretired ??= error;
       throw error;
