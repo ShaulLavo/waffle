@@ -118,9 +118,14 @@ export function scratchRoot(): string {
 const running = new Tracked<RunningServer>("server");
 
 /** Starts a server for `spec`. Every started server must be stopped; `stopAll` enforces it. */
-export async function launch(spec: ServerSpec): Promise<RunningServer> {
+export function launch(spec: ServerSpec): Promise<RunningServer> {
+  return launchWith(spec, launcherFor(selectedKind()));
+}
+
+/** `launch` with a given launcher (meta tests use stub launchers). */
+export async function launchWith(spec: ServerSpec, launcher: Launcher): Promise<RunningServer> {
   refuseLate("server");
-  const kind = selectedKind();
+  const kind = launcher.kind;
   const scratch = mkdtempSync(join(scratchRoot(), "relay-conformance-"));
   const secret = spec.tokenSecret ?? randomBytes(32).toString("hex");
   const issuerCredential = spec.issuer ? `issuer-${randomBytes(24).toString("hex")}` : undefined;
@@ -150,7 +155,7 @@ export async function launch(spec: ServerSpec): Promise<RunningServer> {
     },
     diagnostics: { host: "127.0.0.1", port: 0 },
   };
-  const plan = launcherFor(kind).plan(config, scratch);
+  const plan = launcher.plan(config, scratch);
   const child = spawn(plan.command, plan.args, {
     // stdin stays open for the server's lifetime so the TypeScript wrapper can exit with its harness.
     stdio: ["pipe", "pipe", "pipe"],
@@ -275,18 +280,25 @@ function attach(
     stop(signal: NodeJS.Signals = "SIGTERM") {
       stopped ??= (async () => {
         clearTimeout(timer);
-        if (child.exitCode === null && child.signalCode === null) deliver(signal);
-        const status = await Promise.race([exited, Bun.sleep(STOP_MS).then(() => undefined)]);
         running.delete(server);
-        if (!status) {
-          child.kill("SIGKILL");
-          await exited;
-          cleanup();
-          rmSync(scratch, { recursive: true, force: true });
-          throw new Error(`server did not exit within ${STOP_MS} ms of ${signal}`);
+        // Cleanup runs however the halt ended, and its own failure is reported with the halt's.
+        let status: ExitStatus | undefined;
+        const failures: unknown[] = [];
+        try {
+          status = await halt(signal);
+        } catch (error) {
+          failures.push(error);
         }
-        cleanup();
+        try {
+          cleanup();
+        } catch (error) {
+          failures.push(error);
+        }
         rmSync(scratch, { recursive: true, force: true });
+        if (!status || failures.length)
+          throw failures.length === 1
+            ? failures[0]
+            : new AggregateError(failures, "server stop failed");
         const clean =
           signal === "SIGKILL"
             ? status.signal === "SIGKILL"
@@ -301,6 +313,21 @@ function attach(
       return stopped;
     },
   };
+  /** Delivers `signal` and waits for the exit under the stop cap; a failed delivery or a hang kills the process. */
+  async function halt(signal: NodeJS.Signals): Promise<ExitStatus> {
+    try {
+      if (child.exitCode === null && child.signalCode === null) deliver(signal);
+    } catch (error) {
+      child.kill("SIGKILL");
+      await exited;
+      throw error;
+    }
+    const status = await Promise.race([exited, Bun.sleep(STOP_MS).then(() => undefined)]);
+    if (status) return status;
+    child.kill("SIGKILL");
+    await exited;
+    throw new Error(`server did not exit within ${STOP_MS} ms of ${signal}`);
+  }
   running.add(server);
   return readyLine.promise.then(
     (ready) => {

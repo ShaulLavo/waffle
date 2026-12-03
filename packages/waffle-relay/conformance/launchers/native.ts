@@ -1,13 +1,14 @@
 // Runs the native relay server. It never builds: one package script produces the binary and every
 // caller passes its path in WAFFLE_RELAY_SERVER_BIN. WAFFLE_RELAY_SERVER_IMAGE runs a built image
-// instead (the candidate image gate): the container shares the host network, runs as this user so
-// the 0600 secret file stays readable, and is removed by name when the row stops it. Signals go to the
-// server's own process, never through the Docker CLI's signal proxy: a proxied kill that races the
-// container's exit can stay pending in the daemon and hold the CLI open long after the server exited.
+// instead (the candidate image gate): the container shares the host network and runs as this user so
+// the 0600 secret file stays readable. Signals go through `docker kill` to the container ID, never
+// through the CLI's signal proxy (a proxied kill that races the container's exit can stay pending in
+// the daemon and hold the CLI open) and never to a cached host PID. The row's stop removes the
+// container and keeps owning it until the daemon confirms the removal.
 import { spawnSync } from "node:child_process";
 import { constants } from "node:os";
 import { randomBytes } from "node:crypto";
-import { existsSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ExitStatus, Launcher } from "../launcher.ts";
 
@@ -27,22 +28,43 @@ export function nativeLauncher(): Launcher {
   };
 }
 
-function imageLauncher(image: string): Launcher {
+/** Runs one Docker CLI command to completion, bounded; meta tests substitute a stub. */
+export type DockerCommand = (args: readonly string[]) => {
+  readonly status: number | null;
+  readonly stderr: string;
+};
+
+const DOCKER_MS = 30_000;
+
+const docker: DockerCommand = (args) => {
+  const result = spawnSync("docker", args, { encoding: "utf8", timeout: DOCKER_MS });
+  return { status: result.status, stderr: result.stderr || String(result.error ?? "") };
+};
+
+export interface ImageLauncher extends Launcher {
+  /** Containers this launcher started and the daemon has not yet confirmed removed. */
+  readonly live: ReadonlySet<string>;
+}
+
+export function imageLauncher(image: string, run: DockerCommand = docker): ImageLauncher {
   const prefix = process.env.CONFORMANCE_CONTAINER_PREFIX ?? "relay-conformance-";
-  // Containers not yet removed. A run that ends before a row's teardown finishes (the harness's
-  // fatal path) removes them on exit, since the CLI no longer forwards a signal to them.
+  // A run that ends before a row's teardown finishes (the harness's fatal path) removes what is
+  // left on exit, since the CLI no longer forwards a signal to it.
   const live = new Set<string>();
   process.once("exit", () => {
-    if (live.size) spawnSync("docker", ["rm", "-f", ...live], { stdio: "ignore" });
+    if (live.size) run(["rm", "-f"].concat(Array.from(live)));
   });
   return {
     kind: "native",
+    live,
     plan(config, scratch) {
       const file = join(scratch, "relay.json");
       writeFileSync(file, JSON.stringify(config));
       const name = `${prefix}${randomBytes(6).toString("hex")}`;
+      const cidfile = join(scratch, "container-id");
       const user = `${process.getuid!()}:${process.getgid!()}`;
-      let pid: number | undefined;
+      // The daemon's own ID for the container, once `docker run` has created it.
+      const container = () => (existsSync(cidfile) ? readFileSync(cidfile, "utf8").trim() : name);
       live.add(name);
       return {
         command: "docker",
@@ -50,6 +72,8 @@ function imageLauncher(image: string): Launcher {
           "run",
           "--rm",
           "--sig-proxy=false",
+          "--cidfile",
+          cidfile,
           "--name",
           name,
           "--network",
@@ -63,27 +87,25 @@ function imageLauncher(image: string): Launcher {
           "--config",
           file,
         ],
-        cleanup: () => {
-          spawnSync("docker", ["rm", "-f", name], { stdio: "ignore" });
-          live.delete(name);
-        },
+        // The daemon signals the container's own process: a stopped container is reported, never
+        // a host process that reused its PID.
         signal: (signal) => {
-          pid ??= containerPid(name);
-          if (pid) process.kill(pid, signal);
+          const result = run(["kill", "--signal", signal, container()]);
+          if (result.status === 0 || /is not running|No such container/i.test(result.stderr))
+            return;
+          throw new Error(`docker kill --signal ${signal} ${name} failed: ${result.stderr.trim()}`);
+        },
+        // Ownership ends only when the daemon confirms the container is gone.
+        cleanup: () => {
+          const result = run(["rm", "-f", container()]);
+          if (result.status !== 0 && !/No such container/i.test(result.stderr))
+            throw new Error(`container ${name} was not removed: ${result.stderr.trim()}`);
+          live.delete(name);
         },
         status: serverStatus,
       };
     },
   };
-}
-
-/** The host PID of the container's server, or 0 once it has stopped. It runs as this user, so this
- * process may signal it. */
-function containerPid(name: string): number {
-  const inspect = spawnSync("docker", ["inspect", "--format", "{{.State.Pid}}", name], {
-    encoding: "utf8",
-  });
-  return Number(inspect.stdout.trim()) || 0;
 }
 
 /** `docker run` exits 128 + n when the server dies of signal n. */
