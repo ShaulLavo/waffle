@@ -1,7 +1,6 @@
 import { expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import type { RootedFilesystem } from "@waffle-os/runtime";
 import {
   createTestFilesystem,
@@ -125,12 +124,54 @@ test("maxBytes bounds a memory filesystem", async () => {
   });
 });
 
-test("dispose closes every root it handed out", async () => {
-  const fs = await createTestFilesystem();
-  const root = await fs.root("/");
-  await fs.dispose();
-  expect(await errnoOf(root.stat("."))).not.toBe("resolved");
-});
+const EBADF = 9;
+
+for (const storage of ["memory", "disk"] as const) {
+  test(`dispose revokes every ${storage} handle and stage it handed out and unpins storage`, async () => {
+    const fs = await createTestFilesystem({ storage });
+    const root = await fs.root("/");
+    await writeText(root, "f", "x");
+    await root.mkdir("dir");
+    const file = await root.open("f", { access: "readwrite" });
+    const duplicate = await file.duplicate();
+    const revision = await root.openRevision("f");
+    const stage = await root.stageFile();
+    await stage.write(enc.encode("staged"));
+    const tree = await root.stageTree();
+    const listing = root.readdir("/")[Symbol.asyncIterator]();
+    await listing.next();
+    const watch = root.watch()[Symbol.asyncIterator]();
+
+    // Unmount refuses while anything still holds the mount, so this resolving shows nothing does.
+    const disposing = fs.dispose();
+    expect(fs.dispose()).toBe(disposing);
+    await disposing;
+
+    const into = new Uint8Array(1);
+    expect(await errnoOf(file.read(into, { offset: 0n }))).toBe(EBADF);
+    expect(await errnoOf(duplicate.write(into))).toBe(EBADF);
+    expect(await errnoOf(revision.read(into, 0n))).toBe(EBADF);
+    expect(await errnoOf(stage.write(into))).toBe(EBADF);
+    expect(await errnoOf(tree.root.mkdir("x"))).toBe(EBADF);
+    expect(await errnoOf(listing.next())).toBe(EBADF);
+    expect(await errnoOf(watch.next())).toBe(EBADF);
+    expect(await errnoOf(root.stat("."))).toBe(EBADF);
+    expect(() => root.readdir("/")).toThrow(expect.objectContaining({ errno: EBADF }));
+    expect(await errnoOf(fs.root("/"))).toBe(EBADF);
+    expect(await errnoOf(fs.sync())).toBe(EBADF);
+  });
+
+  test(`a ${storage} filesystem reports the browser runtime's ownership`, async () => {
+    await withFilesystem({ storage }, async (fs) => {
+      const root = await fs.root("/");
+      await root.mkdir("dir");
+      // The root belongs to the guest user; the page creates entries as root, as in the browser.
+      const top = await root.stat(".");
+      const dir = await root.stat("dir");
+      expect([top.uid, top.gid, dir.uid, dir.gid]).toEqual([1000, 1000, 0, 0]);
+    });
+  });
+}
 
 test("Node runs the test filesystem through the prepared package export", () => {
   const script = `
@@ -151,36 +192,19 @@ test("Node runs the test filesystem through the prepared package export", () => 
   ).not.toThrow();
 });
 
-/** Every module reachable from `entry` through static and dynamic relative imports. */
-function importGraph(entry: string): Set<string> {
-  const transpiler = new Bun.Transpiler({ loader: "ts" });
-  const seen = new Set<string>();
-  const pending = [entry];
-  while (pending.length) {
-    const file = pending.pop()!;
-    if (seen.has(file)) continue;
-    seen.add(file);
-    const relativeImports = transpiler
-      .scanImports(readFileSync(file, "utf8"))
-      .filter((entry) => entry.path.startsWith("."));
-    for (const { path } of relativeImports) pending.push(resolveSource(dirname(file), path));
-  }
-  return seen;
-}
-
-function resolveSource(from: string, specifier: string): string {
-  const base = resolve(from, specifier);
-  const candidates = [base.replace(/\.js$/, ".ts"), base, `${base}.ts`, join(base, "index.ts")];
-  const found = candidates.find((candidate) => existsSync(candidate) && candidate.endsWith(".ts"));
-  return found ?? candidates.find(existsSync) ?? base;
-}
-
-test("the runtime and kernel Worker graphs never import the test filesystem", () => {
+test("the runtime and kernel Worker bundles never include the test filesystem", async () => {
   const root = resolve(import.meta.dir, "..");
-  const testing = join(root, "testing/filesystem.ts");
   for (const entry of ["index.ts", "runtime.ts", "browser/fs-worker.ts", "workspaces.ts"]) {
-    const graph = importGraph(join(root, entry));
-    expect(graph.size).toBeGreaterThan(10);
-    expect(graph.has(testing)).toBe(false);
+    const result = await Bun.build({
+      entrypoints: [join(root, entry)],
+      target: "browser",
+      format: "esm",
+      splitting: true,
+      metafile: true,
+    });
+    expect(result.success).toBe(true);
+    const inputs = Object.keys(result.metafile!.inputs);
+    expect(inputs.length).toBeGreaterThan(10);
+    expect(inputs.filter((path) => path.includes("testing/filesystem"))).toEqual([]);
   }
 });
