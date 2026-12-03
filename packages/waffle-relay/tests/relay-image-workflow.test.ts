@@ -109,19 +109,39 @@ test("the release packages both architectures after Changesets and verifies befo
   expect(steps[attach]?.run).not.toContain("--clobber");
 });
 
-test("the publisher pins remote actions and all three workflows use the shared relay Cargo cache", () => {
+const localActionPrefix = "./.github/actions/";
+
+function expectPinnedActions(steps: readonly Step[], visited = new Set<string>()): void {
+  for (const { uses } of steps) {
+    if (!uses) continue;
+    if (!uses.startsWith(localActionPrefix)) {
+      expect(uses).toMatch(/@[a-f0-9]{40}$/);
+      continue;
+    }
+    if (visited.has(uses)) continue;
+    visited.add(uses);
+    const action = YAML.parse(
+      readFileSync(new URL(`../../../${uses.slice(2)}/action.yml`, import.meta.url), "utf8"),
+    ) as { runs: { steps?: Step[] } };
+    expectPinnedActions(action.runs.steps ?? [], visited);
+  }
+}
+
+test("publisher actions and release composites pin remote actions transitively", () => {
+  expectPinnedActions(publish.steps);
+  expectPinnedActions(release.steps.filter((step) => step.uses?.startsWith(localActionPrefix)));
+});
+
+test("all three workflows use the shared relay Cargo cache", () => {
   const ci = workflow("ci.yml").jobs["relay-server"]!;
   for (const { steps } of [publish, ci, release])
     expect(
       steps.filter((step) => step.uses === "./.github/actions/relay-cargo-cache"),
     ).toHaveLength(1);
-  for (const { uses } of publish.steps)
-    if (uses && !uses.startsWith("./")) expect(uses).toMatch(/@[a-f0-9]{40}$/);
   const cache = readFileSync(
     new URL("../../../.github/actions/relay-cargo-cache/action.yml", import.meta.url),
     "utf8",
   );
-  expect(cache).toMatch(/uses: actions\/cache@[a-f0-9]{40}/);
   expect(cache).toContain("packages/waffle-relay/server/target");
 });
 

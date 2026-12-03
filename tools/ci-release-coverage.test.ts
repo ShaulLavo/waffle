@@ -596,8 +596,8 @@ test("release cache saves an asset inventory only when new complete assets arriv
   const action = record(
     YAML.parse(readFileSync(join(root, ".github/actions/release-downloads/action.yml"), "utf8")),
   );
-  const cache = steps(record(action.runs).steps).find(
-    (step) => step.uses === "actions/cache/restore@v4",
+  const cache = steps(record(action.runs).steps).find((step) =>
+    String(step.uses).startsWith("actions/cache/restore@"),
   );
   const inputs = record(cache?.with);
   expect(inputs.path).toBe("${{ runner.temp }}/github-release-assets");
@@ -608,8 +608,8 @@ test("release cache saves an asset inventory only when new complete assets arriv
       readFileSync(join(root, ".github/actions/save-release-downloads/action.yml"), "utf8"),
     ),
   );
-  const save = steps(record(saved.runs).steps).find(
-    (step) => step.uses === "actions/cache/save@v4",
+  const save = steps(record(saved.runs).steps).find((step) =>
+    String(step.uses).startsWith("actions/cache/save@"),
   );
   expect(save?.if).toBe("steps.inventory.outputs.changed == 'true'");
   expect(String(record(save?.with).key)).toContain("${{ steps.inventory.outputs.inventory }}");
