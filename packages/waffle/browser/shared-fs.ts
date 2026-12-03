@@ -114,7 +114,7 @@ export interface SharedFilesystemOptions {
   readonly onStateChange?: SharedFilesystemStateObserver;
   /**
    * Explicit Spec §12 mount list replacing the default layout; it must mount `/` first. Its
-   * diskfs volumes are issued workspace IDs, on IndexedDB unless `storage` selects OPFS.
+   * diskfs volumes are issued workspace IDs, each on the backend its catalog row records.
    */
   readonly mounts?: readonly MountSpec[];
   /** Aggregate memory budget shared by every tmpfs mount. */
@@ -321,7 +321,8 @@ export class SharedFilesystem {
   private readonly rootRevocation = allocateSharedControl(4);
   private readonly ownerEpoch = 1;
   private readonly readyPromise: Promise<void>;
-  private readonly opfsIoWorker: Worker | undefined;
+  /** The page's OPFS I/O Worker, kept only while the named root's disk uses it. */
+  private opfsIoWorker: Worker | undefined;
   private readonly kernelWorker: Worker;
   private readonly activeWatches = new Set<() => void>();
   /** Primary lanes attached through `connect`, keyed by lane id. */
@@ -405,6 +406,16 @@ export class SharedFilesystem {
     const ioLost = () => client.fail(new VfsOwnerLostError("OPFS I/O Worker failed"));
     this.opfsIoWorker?.addEventListener("error", ioLost);
     this.opfsIoWorker?.addEventListener("messageerror", ioLost);
+    // A root the catalog stores on IndexedDB never used the OPFS I/O Worker: it stops, and its
+    // failures no longer concern this runtime.
+    const retireUnusedIo = ({ opfsPortUsed }: { readonly opfsPortUsed: boolean }) => {
+      const io = this.opfsIoWorker;
+      if (opfsPortUsed || !io) return;
+      this.opfsIoWorker = undefined;
+      io.removeEventListener("error", ioLost);
+      io.removeEventListener("messageerror", ioLost);
+      io.terminate();
+    };
     this.mounts = {
       list: () => client.mounts.list(),
       mount: (spec) => this.admit(() => client.mounts.mount(spec)),
@@ -414,7 +425,8 @@ export class SharedFilesystem {
     };
     onStartupStage?.("opening");
     this.readyPromise = ready.then(
-      () => {
+      (init) => {
+        retireUnusedIo(init);
         if (this.disposed) return;
         // Only persistent workspaces take the cross-tab writer lock.
         this.transitionState(

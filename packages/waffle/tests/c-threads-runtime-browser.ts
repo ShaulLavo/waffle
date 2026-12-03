@@ -1,15 +1,9 @@
 import { DescriptorTable } from "../core/descriptors.js";
 import { RIGHTS_ALL } from "../core/rights.js";
 import { inspectThreadSource } from "../memory/declarations.js";
-import { createThreadRuntime } from "./threads-runtime-host.js";
+import { adoptPipeRuntimeRoot, createThreadRuntime } from "./threads-runtime-host.js";
 import type { SharedMemorySnapshot } from "../memory/reservations.js";
-import {
-  createWorkerProcessTransport,
-  WorkerProcessClient,
-  type WorkerProcessMessage,
-} from "../proc/worker-client.js";
 import { PipeController } from "../proc/pipes.js";
-import { createWorkerPipeCodec } from "../proc/worker-pipes.js";
 
 export type CThreadsRuntimeMode = "pair" | "repeat" | "nested";
 export const cThreadArtifactSha256 =
@@ -224,26 +218,12 @@ export async function runCThreadsRuntime(
     );
     runtime.registerProgram("/bin/c-threads", { adapter: "c-threads", source });
     await runtime.filesystem.writeFile("/bin/c-threads", "registered");
-    const service = await runtime.processes();
-    const supervisor = await service.ready();
-    const root = createWorkerProcessTransport({
-      pid: runtime.identities.pid(),
-      job: runtime.identities.job(),
-      identity: runtime.identities.buffer,
-      capacity: 8,
-    });
-    root.data = { filesystem: runtime.filesystem.createIdentity() };
+    const { service, supervisor, root, client, notices } = await adoptPipeRuntimeRoot(
+      runtime,
+      descriptors,
+    );
     const reader = pipe.retain(root.pid, "read");
     descriptors.openAt(1, pipe.retain(root.pid, "write"), RIGHTS_ALL, RIGHTS_ALL);
-    const notices: WorkerProcessMessage[] = [];
-    const client = new WorkerProcessClient({
-      transport: root,
-      descriptors,
-      codec: createWorkerPipeCodec(),
-      postMessage: (message) => notices.push(message),
-      prepareSpawn: () => ({ data: { filesystem: runtime.filesystem.createIdentity() } }),
-    });
-    await service.adoptRuntimeRoot(root, { memory: [], stop: () => descriptors.dispose() });
     const pid = client.spawn(root.pid, {
       executable: "/bin/c-threads",
       argv: ["c-threads", selected],

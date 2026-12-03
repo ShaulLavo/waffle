@@ -156,3 +156,122 @@ test("metadata survives a reload and leaves with the workspace", async () => {
   };
   expect(row.info.metadata).toEqual({});
 });
+
+test("a catalog row written before metadata existed reads as fresh, and its writes stay versioned", async () => {
+  const api = createBrowserWorkspacesApi();
+  const { id, name, backend, format, retention } = await api.create({ name: "legacy" });
+  // Rewrite the row in the shape the catalog stored before workspaces carried metadata.
+  const db = storage.idb.databases.get(CATALOG)!;
+  const store = db.stores.get("workspaces")!;
+  const key = JSON.stringify(id);
+  const legacy = { id, name, backend, format, retention };
+  store.set(key, { key: id, value: { info: legacy, state: "active" } });
+  const reloaded = createBrowserWorkspacesApi();
+  expect(await reloaded.inspect(id)).toMatchObject({ metadata: {}, metadataVersion: 1 });
+  expect(await reloaded.list()).toEqual([expect.objectContaining({ metadataVersion: 1 })]);
+  const written = await reloaded.setMetadata(id, { title: "kept" }, { ifVersion: 1 });
+  expect(written).toMatchObject({ metadata: { title: "kept" }, metadataVersion: 2 });
+  expect(await reloaded.setMetadata(id, { title: "next" }, { ifVersion: 2 })).toMatchObject({
+    metadataVersion: 3,
+  });
+});
+
+test("metadata is read once from own data properties, never from accessors or iterators", async () => {
+  const api = createBrowserWorkspacesApi();
+  const { id } = await api.create({ name: "views" });
+  let reads = 0;
+  const accessor = {
+    get title() {
+      reads += 1;
+      return reads === 1 ? "first" : undefined;
+    },
+  };
+  const iterated = [1, 2];
+  Object.defineProperty(iterated, Symbol.iterator, {
+    value: function* () {
+      yield 1;
+      yield () => 2;
+    },
+  });
+  const hidden = Object.defineProperty({}, "secret", { value: 1, enumerable: false });
+  const refused: unknown[] = [
+    accessor,
+    { list: iterated },
+    hidden,
+    { [Symbol("tag")]: 1 },
+    { zero: -0 },
+  ];
+  for (const metadata of refused) {
+    const error = await rejection(api.setMetadata(id, metadata as WorkspaceMetadata));
+    expect(error).toMatchObject({ errno: Errno.EINVAL });
+  }
+  expect(await rejection(api.create({ name: "null", metadata: null as never }))).toMatchObject({
+    errno: Errno.EINVAL,
+  });
+  expect(await api.inspect(id)).toMatchObject({ metadata: {}, metadataVersion: 1 });
+});
+
+test("oversized metadata fails EFBIG before anything serializes it", async () => {
+  const api = createBrowserWorkspacesApi();
+  const { id } = await api.create({ name: "bounded" });
+  const huge = "x".repeat(4 * 1024 * 1024);
+  const stringify = JSON.stringify;
+  const serialized: number[] = [];
+  JSON.stringify = ((value: unknown, ...rest: never[]) => {
+    if (typeof value === "string" || typeof value === "object") {
+      serialized.push(typeof value === "string" ? value.length : -1);
+    }
+    return stringify(value, ...rest);
+  }) as typeof JSON.stringify;
+  try {
+    const nested = { deep: {} as Record<string, unknown> };
+    let level = nested.deep;
+    for (let depth = 0; depth < 100; depth++) level = level.next = {};
+    for (const metadata of [{ huge }, { many: Array.from({ length: 10_000 }, () => 0) }, nested]) {
+      expect(await rejection(api.setMetadata(id, metadata as WorkspaceMetadata))).toMatchObject({
+        errno: Errno.EFBIG,
+      });
+    }
+  } finally {
+    JSON.stringify = stringify;
+  }
+  // Only short strings were ever serialized: never the huge one, never a whole object.
+  expect(serialized.every((length) => length >= 0 && length <= MAX_WORKSPACE_METADATA_BYTES)).toBe(
+    true,
+  );
+});
+
+test("a catalog write that runs out of quota fails ENOSPC, and other storage failures EIO", async () => {
+  const api = createBrowserWorkspacesApi();
+  const { id } = await api.create({ name: "full" });
+  const db = storage.idb.databases.get(CATALOG)!;
+  const transaction = db.transaction.bind(db);
+  let failure = new DOMException("quota", "QuotaExceededError");
+  db.transaction = (name: string, mode?: IDBTransactionMode) => {
+    const tx = transaction(name);
+    if (mode !== "readwrite") return tx;
+    tx.error = failure;
+    tx.abort();
+    return tx;
+  };
+  expect(await rejection(api.setMetadata(id, { a: 1 }))).toMatchObject({ errno: Errno.ENOSPC });
+  failure = new DOMException("disk", "UnknownError");
+  expect(await rejection(api.setMetadata(id, { a: 1 }))).toMatchObject({ errno: Errno.EIO });
+  db.transaction = transaction;
+  expect(await api.inspect(id)).toMatchObject({ metadata: {}, metadataVersion: 1 });
+});
+
+test("simultaneous conditional writes on separate connections: one wins, one is stale", async () => {
+  const { id } = await createBrowserWorkspacesApi().create({ name: "race" });
+  const results = await Promise.allSettled([
+    createBrowserWorkspacesApi().setMetadata(id, { by: "a" }, { ifVersion: 1 }),
+    createBrowserWorkspacesApi().setMetadata(id, { by: "b" }, { ifVersion: 1 }),
+  ]);
+  const won = results.filter((result) => result.status === "fulfilled");
+  const lost = results.filter((result) => result.status === "rejected");
+  expect(won).toHaveLength(1);
+  expect(lost).toEqual([
+    expect.objectContaining({ reason: expect.objectContaining({ errno: Errno.ESTALE }) }),
+  ]);
+  expect(await createBrowserWorkspacesApi().inspect(id)).toMatchObject({ metadataVersion: 2 });
+});

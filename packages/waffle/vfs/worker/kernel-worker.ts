@@ -52,6 +52,7 @@ import {
   type HostResolvedPath,
   type HostWatchNotification,
   type KernelWorkerInitConfig,
+  type KernelWorkerInitResult,
   type KernelWorkerNotification,
   type KernelWorkerMountConfig,
   type KernelWorkerRequest,
@@ -84,7 +85,7 @@ interface WorkerMessageScope {
 const PUBLISH_MOUNT_FLAGS = { readOnly: false, noexec: false, nodev: false } as const;
 
 /** A workspace disk under its exclusive lock, and how to close it and its I/O transport. */
-interface OpenedDisk {
+export interface OpenedDisk {
   readonly disk: ExtentDisk;
   readonly close: () => Promise<void>;
 }
@@ -120,7 +121,7 @@ interface DiskTarget {
  * catalog id fails ENOENT. Only a named root volume outside the catalog is formatted on mount.
  */
 async function diskTarget(workspace: string, spec: KernelWorkerMountConfig): Promise<DiskTarget> {
-  const row = await readCatalogRow(workspace);
+  const row = await readCatalogRow(workspace, { listFirst: !spec.catalog });
   if (row?.slots) throw new VfsErrnoError(Errno.ENOENT, `Workspace ${workspace} was removed`);
   if (row?.state === "draft") {
     throw new VfsErrnoError(Errno.ENOENT, `Workspace ${workspace} is still being created`);
@@ -379,6 +380,8 @@ export class VfsKernelWorkerHost {
   private bgSyncTimer: ReturnType<typeof setTimeout> | undefined;
   private initialized = false;
   private initPromise: Promise<void> | undefined;
+  /** A startup mount opened its disk over the OPFS port the page gave it. */
+  private opfsPortUsed = false;
   private disposed = false;
 
   constructor(emitEvent?: KernelEventSink) {
@@ -439,7 +442,11 @@ export class VfsKernelWorkerHost {
     if (req.type === "init") {
       this.initPromise = this.init(req.config);
       await this.initPromise;
-      return { response: { id: req.id, ok: true, result: this.engine.listMounts() } };
+      const result: KernelWorkerInitResult = {
+        value: { opfsPortUsed: this.opfsPortUsed },
+        mounts: this.engine.listMounts(),
+      };
+      return { response: { id: req.id, ok: true, result } };
     }
     if (req.type === "dispose") {
       await this.dispose();
@@ -841,6 +848,8 @@ export class VfsKernelWorkerHost {
     let driver: DiskfsDriver | undefined;
     try {
       const target = await diskTarget(workspace, spec);
+      // The page's OPFS I/O Worker serves only a root whose storage resolved to OPFS.
+      if (target.backend !== "opfs") spec.opfsPort?.close();
       opened =
         target.backend === "indexeddb"
           ? await this.openIndexedDbDisk(workspace, target.create, spec, releaseLock)
@@ -864,8 +873,11 @@ export class VfsKernelWorkerHost {
     }
   }
 
-  /** The disk takes over the workspace lock this kernel already holds. */
-  private async openIndexedDbDisk(
+  /**
+   * The disk takes over the workspace lock this kernel already holds. Protected so the in-process
+   * test filesystem can supply in-memory disks instead.
+   */
+  protected async openIndexedDbDisk(
     workspace: string,
     create: boolean,
     spec: KernelWorkerMountConfig,
@@ -931,6 +943,7 @@ export class VfsKernelWorkerHost {
     const io: { readonly port: MessagePort; readonly worker?: Worker } = spec.opfsPort
       ? { port: spec.opfsPort }
       : this.spawnOpfsWorker(config);
+    this.opfsPortUsed ||= io.port === spec.opfsPort;
     const lost = Promise.withResolvers<never>();
     lost.promise.catch(() => {});
     let disk: OpfsDisk | undefined;

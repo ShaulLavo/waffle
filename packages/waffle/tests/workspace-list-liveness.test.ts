@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { createRuntime } from "../index.js";
+import { Errno } from "../vfs/errno.js";
 import { createBrowserWorkspacesApi, type WorkspacesApi } from "../workspaces.js";
 import {
   installFakeBrowserStorage,
@@ -69,4 +70,41 @@ test("list reports a workspace a runtime has mounted until it is disposed", asyn
   });
   await runtime.dispose();
   expect(await openElsewhere(landing, mounted.id)).toBe(false);
+});
+
+test("a shared probe of an idle workspace never counts as an owner", async () => {
+  const api = createBrowserWorkspacesApi();
+  const { id } = await api.create({ name: "probed" });
+  const probing = Promise.withResolvers<void>();
+  const held = Promise.withResolvers<void>();
+  const probe = navigator.locks.request(
+    `waffle-diskfs-lock-${id}`,
+    { mode: "shared", ifAvailable: true },
+    async () => {
+      held.resolve();
+      await probing.promise;
+    },
+  );
+  await held.promise;
+  expect(await openElsewhere(api, id)).toBe(false);
+  probing.resolve();
+  await probe;
+  const session = await createBrowserWorkspacesApi().open(id);
+  expect(await openElsewhere(api, id)).toBe(true);
+  await session.close();
+});
+
+test("an empty catalog and a missing id never query the lock manager", async () => {
+  const api = createBrowserWorkspacesApi();
+  expect(await api.list()).toEqual([]);
+  const missing = await api.inspect(crypto.randomUUID()).then(
+    () => undefined,
+    (error: unknown) => error,
+  );
+  expect(missing).toMatchObject({ errno: Errno.ENOENT });
+  expect(storage.locks.queries).toBe(0);
+  const { id } = await api.create({ name: "present" });
+  await api.list();
+  await api.inspect(id);
+  expect(storage.locks.queries).toBe(2);
 });
