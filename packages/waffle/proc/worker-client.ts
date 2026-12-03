@@ -309,6 +309,23 @@ function childPipeCells(token: unknown): number {
   if (token.kind === "pipe") return 1;
   return token.kind === "pty" ? 2 : 0;
 }
+/**
+ * One request is outstanding per owner lane. Every client over a lane in this realm shares one
+ * id sequence and one queue, so concurrent page-root spawns wait their turn instead of failing
+ * as busy. A guest image has one client and one blocking caller, so it never queues.
+ */
+interface OwnerLaneTurns {
+  readonly lane: OwnerRequestLane;
+  tail: Promise<unknown>;
+}
+const ownerLanes = new WeakMap<SharedArrayBuffer, OwnerLaneTurns>();
+function ownerLaneTurns(buffer: SharedArrayBuffer): OwnerLaneTurns {
+  const existing = ownerLanes.get(buffer);
+  if (existing) return existing;
+  const created = { lane: new OwnerRequestLane(buffer), tail: Promise.resolve() };
+  ownerLanes.set(buffer, created);
+  return created;
+}
 function ownerFaulted(fault: SharedArrayBuffer): boolean {
   return atomicsLoad(new Int32ArrayConstructor(fault), 0) !== 0;
 }
@@ -371,9 +388,14 @@ export class WorkerProcessClient {
   private readonly initialCwd: string;
   private readonly cgroup: string | undefined;
   private accesses?: Map<number, Int32Array>;
-  private ownerLane?: OwnerRequestLane;
   private nextAccess = 1;
+  /**
+   * Resolved before guest code runs, so a guest's spawn never consults the realm's `WeakMap`.
+   * A page root may attach its owner channel after construction.
+   */
+  private ownerLane?: OwnerLaneTurns;
   constructor(readonly options: WorkerProcessClientOptions) {
+    if (options.processOwner) this.ownerLane = ownerLaneTurns(options.processOwner.lane);
     const state = workerProcessState(options.transport);
     this.pid = state.pid;
     this.processIdentity = state.processIdentity;
@@ -597,8 +619,18 @@ export class WorkerProcessClient {
       throw spawnError(error);
     }
   }
-  /** Spawn for a caller that must not block, such as a root client on the page. */
-  async spawnAsync(parentPid: number, request: SpawnRequest): Promise<number> {
+  /**
+   * Spawn for a caller that must not block, such as a root client on the page. Spawns over one
+   * owner lane run one at a time, in call order.
+   */
+  spawnAsync(parentPid: number, request: SpawnRequest): Promise<number> {
+    const turns = this.ownerTurns();
+    if (!turns) return this.spawnOnLane(parentPid, request);
+    const turn = turns.tail.then(() => this.spawnOnLane(parentPid, request));
+    turns.tail = turn.catch(() => {});
+    return turn;
+  }
+  private async spawnOnLane(parentPid: number, request: SpawnRequest): Promise<number> {
     let ticket: OwnerSpawnTicket;
     try {
       ticket = this.requestSpawn(parentPid, request);
@@ -633,11 +665,13 @@ export class WorkerProcessClient {
    */
   requestSpawn(parentPid: number, request: SpawnRequest): OwnerSpawnTicket {
     const owner = this.options.processOwner;
-    if (!owner) throw new ProcessError(ProcessErrno.NOTSUP, "process has no process owner");
+    const turns = this.ownerTurns();
+    if (!owner || !turns)
+      throw new ProcessError(ProcessErrno.NOTSUP, "process has no process owner");
     const description = this.options.describeSpawn?.(checkedProcessKind(request.processKind));
     const body = this.ownerRequest(parentPid, request, description);
     if (ownerFaulted(owner.fault)) throw new ProcessError(29, "process owner has faulted");
-    const lane = (this.ownerLane ??= new OwnerRequestLane(owner.lane));
+    const lane = turns.lane;
     const id = lane.publish();
     try {
       owner.port.postMessage({ id, request: body });
@@ -660,6 +694,12 @@ export class WorkerProcessClient {
         lane.cancel(id);
       },
     };
+  }
+  private ownerTurns(): OwnerLaneTurns | undefined {
+    const owner = this.options.processOwner;
+    if (!owner) return undefined;
+    if (this.ownerLane?.lane.buffer !== owner.lane) this.ownerLane = ownerLaneTurns(owner.lane);
+    return this.ownerLane;
   }
   /** Validate locally and describe the request's descriptors for the owner. */
   ownerRequest(

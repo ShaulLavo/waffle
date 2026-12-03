@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { BrowserProcessBroker } from "../browser/process-broker.js";
 import { ProcessOwnerHost } from "../browser/process-broker/process-owner.js";
 import type { SpawnedFilesystem } from "../browser/process-broker/contracts.js";
@@ -320,4 +320,25 @@ test("R3 #3: a fault rejects every pending host spawn before teardown can join i
   expect(teardown).toBeDefined();
   await settles(teardown!, "fault teardown");
   expect(await command).toMatchObject({ name: "ProcessOwnerFault" });
+});
+
+test("the page's end of a root image port closes when the image retires or the owner stops", async () => {
+  for (const stop of ["retire", "dispose", "fault"] as const) {
+    const worker = new InProcessOwnerWorker({});
+    const host: ProcessOwnerHost = new ProcessOwnerHost({
+      worker: () => worker as unknown as Worker,
+      allocate: (length) => new SharedArrayBuffer(length),
+      launch() {},
+      fault() {},
+    });
+    const root = createWorkerProcessTransport({ capacity: 4 });
+    root.data = { pipeRegistry: new PipePublicationRegistry().handle() };
+    const filesystem = createTestVfsIdentity();
+    const image = host.registerImage(host.registerRoot(root, filesystem), root, filesystem);
+    const closed = spyOn(image.channel.port, "close");
+    if (stop === "retire") host.retireImage(image.key);
+    if (stop === "fault") worker.fail();
+    host.dispose();
+    expect({ stop, closed: closed.mock.calls.length > 0 }).toEqual({ stop, closed: true });
+  }
 });

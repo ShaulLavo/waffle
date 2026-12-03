@@ -57,6 +57,11 @@ export class ProcessOwnerHost {
   private nextRequest = 1;
   private faulted?: unknown;
   private disposed = false;
+  /**
+   * The page's end of each image port. A guest image's end moves to its Worker, so closing it
+   * here is a no-op; a page root's end stays here until its image retires.
+   */
+  private readonly imagePorts = new Map<number, MessagePort>();
   private readonly requests = new Map<
     number,
     { resolve(result: number): void; reject(error: unknown): void }
@@ -102,6 +107,7 @@ export class ProcessOwnerHost {
     const lane = allocateOwnerLane(this.options.allocate);
     const { port1, port2 } = new MessageChannel();
     this.post({ ...this.image(key, root, transport, filesystem), lane, port: port2 }, [port2]);
+    this.imagePorts.set(key, port1);
     this.start();
     return { key, channel: { port: port1, lane, fault: this.fault } };
   }
@@ -114,7 +120,14 @@ export class ProcessOwnerHost {
   }
 
   retireImage(key: number): void {
+    this.imagePorts.get(key)?.close();
+    this.imagePorts.delete(key);
     if (!this.faulted && !this.disposed) this.post({ type: "retire-image", key });
+  }
+
+  private closeImagePorts(): void {
+    for (const port of this.imagePorts.values()) port.close();
+    this.imagePorts.clear();
   }
 
   /** A host spawn. Resolves to the child pid; rejects with the spawn's errno or the fault. */
@@ -148,6 +161,7 @@ export class ProcessOwnerHost {
     this.disposed = true;
     this.worker?.terminate();
     this.queued = [];
+    this.closeImagePorts();
     const error = new ProcessError(29, "process owner is disposed");
     for (const request of this.takeRequests()) request.reject(error);
   }
@@ -239,6 +253,7 @@ export class ProcessOwnerHost {
     // Stop the owner's writes before anything relies on its half-written state.
     this.worker?.terminate();
     this.queued = [];
+    this.closeImagePorts();
     Atomics.store(new Int32Array(this.fault), 0, 1);
     // Every guest waiting on a lane rechecks the fault word now.
     for (const directory of this.roots.values()) wakeDirectory(directory);

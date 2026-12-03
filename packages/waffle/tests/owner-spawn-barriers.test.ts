@@ -119,12 +119,13 @@ function fixture() {
   pipeRegistry.registerProcess(root.pid);
   const pipes = new WorkerPipeHost({ transport: root, registry: pipeRegistry, postMessage() {} });
   const descriptors = new DescriptorTable();
+  const rootChannel = owner.channel(root);
   const client = new WorkerProcessClient({
     transport: root,
     descriptors,
     codec: pipes.codec(),
     postMessage() {},
-    processOwner: owner.channel(root),
+    processOwner: rootChannel,
   });
   // The spawning image's own lane: a separate registration of the root image.
   const channel = owner.channel(root);
@@ -145,6 +146,9 @@ function fixture() {
     pageExited,
     steps,
     registry: pipeRegistry,
+    client,
+    rootChannel,
+    codec,
     /** A spawned child of the root, with its own image registration, to spawn from. */
     async source() {
       const pid = await client.spawnAsync(root.pid, request);
@@ -301,4 +305,32 @@ test("the parent dying while its child's payload is in flight does not stop the 
   expect(f.supervisor.get(pid)).toBeDefined();
   await until(() => f.launched.some((context) => context.pid === pid), "the launch");
   await expectSettled(f, slots);
+});
+
+test("concurrent page spawns over one owner lane, from two clients, queue instead of failing busy", async () => {
+  const f = fixture();
+  const descriptors = new DescriptorTable();
+  cleanups.push(() => descriptors.dispose());
+  const second = new WorkerProcessClient({
+    transport: f.root,
+    descriptors,
+    codec: f.codec,
+    postMessage() {},
+    processOwner: f.rootChannel,
+  });
+  const pids = await Promise.all([
+    f.client.spawnAsync(f.root.pid, request),
+    second.spawnAsync(f.root.pid, request),
+    f.client.spawnAsync(f.root.pid, request),
+  ]);
+  // Each spawn got its own child, in call order.
+  expect(pids).toEqual(pids.toSorted((a, b) => a - b));
+  expect(new Set(pids).size).toBe(3);
+  for (const pid of pids) await f.owner.admitted(pid);
+  await until(() => pids.every((pid) => f.launched.some((c) => c.pid === pid)), "the launches");
+  // A refusal keeps the queue moving for the spawn behind it.
+  const refused = f.client.spawnAsync(f.root.pid, { ...request, job: 999 });
+  const after = second.spawnAsync(f.root.pid, request);
+  await expect(refused).rejects.toThrow();
+  expect(await after).toBeGreaterThan(pids[2]!);
 });
