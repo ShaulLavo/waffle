@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { BLOCK_SIZE, VfsEngine } from "../vfs/index.js";
+import { BLOCK_SIZE, Errno, VfsEngine } from "../vfs/index.js";
 import { DiskfsDriver, FaultingMemoryDisk } from "../vfs/diskfs/index.js";
 import type { DiskfsOpenOptions } from "../vfs/diskfs/engine.js";
 import type { ExtentWriteBatchItem } from "../vfs/diskfs/disk.js";
@@ -236,6 +236,57 @@ async function readWholeFile(driver: DiskfsDriver, ino: bigint): Promise<Uint8Ar
   return into;
 }
 
+const fill = (blocks: number, value: number) => new Uint8Array(blocks * BLOCK_SIZE).fill(value);
+
+/** Rewrite a file from offset 0 without truncating it first: one mutation, one allocation. */
+async function overwriteInPlace(root: Root, name: string, bytes: Uint8Array): Promise<void> {
+  const fd = await root.open(name, { access: "write" });
+  try {
+    await fd.write(bytes);
+  } finally {
+    await fd.close();
+  }
+}
+
+/**
+ * On a 1,600-block volume: a 600-block file replaced until busy collections run, then a 70-block
+ * file overwritten four times, which leaves garbage below the next busy goal.
+ */
+async function fillMixedSizeVolume(root: Root): Promise<void> {
+  for (let generation = 0; generation < 3; generation++) {
+    await writeFile(root, "big.bin", fill(600, generation + 1));
+    await root.sync();
+  }
+  for (let generation = 0; generation < 4; generation++) {
+    await writeFile(root, "small.bin", fill(70, generation + 10));
+    await root.sync();
+  }
+}
+
+/** Reopen a crash image under `maxBlocks` and prove its allocator never hands out live blocks. */
+async function expectConsistentAllocator(
+  image: FaultingMemoryDisk,
+  live: Readonly<Record<string, Uint8Array>>,
+): Promise<void> {
+  const recovered = await mount(image, false, false, { maxBlocks: 1600n });
+  const expectFiles = async (files: Readonly<Record<string, Uint8Array>>) => {
+    for (const [name, bytes] of Object.entries(files))
+      expect((await recovered.root.readFile(name)).bytes).toEqual(bytes);
+  };
+  try {
+    await expectFiles(live);
+    await writeFile(recovered.root, "fresh.bin", fill(200, 0x33));
+    await recovered.root.sync();
+    await recovered.driver.rotateFallbackSlot();
+    await recovered.driver.collectGarbage();
+    await writeFile(recovered.root, "fresh2.bin", fill(200, 0x34));
+    await recovered.root.sync();
+    await expectFiles({ ...live, "fresh.bin": fill(200, 0x33), "fresh2.bin": fill(200, 0x34) });
+  } finally {
+    await recovered.driver.release().catch(() => undefined);
+  }
+}
+
 const HUGE_BLOCKS = 5000;
 
 /**
@@ -411,22 +462,39 @@ describe("diskfs GC pacing: safety around writes, reads, capacity and release", 
     const { driver, root } = await mount(new FaultingMemoryDisk(), { idleMs: 60_000 }, true, {
       maxBlocks: 1600n,
     });
-    const fill = (blocks: number, value: number) => new Uint8Array(blocks * BLOCK_SIZE).fill(value);
-    for (let generation = 0; generation < 3; generation++) {
-      await writeFile(root, "big.bin", fill(600, generation + 1));
-      await root.sync();
-    }
-    for (let generation = 0; generation < 4; generation++) {
-      await writeFile(root, "small.bin", fill(70, generation + 10));
-      await root.sync();
-    }
-    await writeFile(root, "big.bin", fill(650, 0x7e));
+    await fillMixedSizeVolume(root);
+    await overwriteInPlace(root, "big.bin", fill(650, 0x7e));
     await root.sync();
     expect((await root.readFile("big.bin", { maxBytes: 650 * BLOCK_SIZE })).bytes).toEqual(
       fill(650, 0x7e),
     );
     expect((await root.readFile("small.bin")).bytes).toEqual(fill(70, 13));
     await driver.release();
+  });
+
+  test("an ENOSPC with other uncommitted work never discards that work", async () => {
+    const disk = new CrashPointDisk();
+    const { driver, root } = await mount(disk, { idleMs: 60_000 }, true, { maxBlocks: 1600n });
+    await fillMixedSizeVolume(root);
+    // Acknowledged but unsynced; then an oversized write fails while a disk write would too.
+    await writeFile(root, "unsynced.bin", fill(32, 0x42));
+    disk.faults.shortWriteNext = true;
+    const oversized = overwriteInPlace(root, "big.bin", fill(1500, 0x7e));
+    await expect(oversized).rejects.toMatchObject({ errno: Errno.ENOSPC });
+    disk.faults.shortWriteNext = false;
+    expect((await root.readFile("unsynced.bin")).bytes).toEqual(fill(32, 0x42));
+
+    // The sync after that rollback must publish allocator trees that match the files it keeps.
+    disk.capturing = true;
+    await root.sync();
+    disk.capturing = false;
+    await driver.release();
+    const published = disk.images.filter((image) => image.label === "after publishRoot");
+    expect(published.length).toBe(1);
+    await expectConsistentAllocator(published[0]!.disk, {
+      "small.bin": fill(70, 13),
+      "unsynced.bin": fill(32, 0x42),
+    });
   });
 
   test("a busy collection's empty extents are deleted once idle, on the same mount", async () => {
@@ -593,49 +661,21 @@ describe("diskfs GC crash consistency", () => {
 
   test("a crash at any publication of an ENOSPC collection keeps the allocator consistent", async () => {
     const disk = new CrashPointDisk();
-    const capacity = { maxBlocks: 1600n };
-    const { driver, root } = await mount(disk, { idleMs: 60_000 }, true, capacity);
-    const fill = (blocks: number, value: number) => new Uint8Array(blocks * BLOCK_SIZE).fill(value);
-    for (let generation = 0; generation < 3; generation++) {
-      await writeFile(root, "big.bin", fill(600, generation + 1));
-      await root.sync();
-    }
-    for (let generation = 0; generation < 4; generation++) {
-      await writeFile(root, "small.bin", fill(70, generation + 10));
-      await root.sync();
-    }
-    // Acknowledged but unsynced: the ENOSPC collection commits it first, as sync would.
-    await writeFile(root, "unsynced.bin", fill(32, 0x42));
+    const { driver, root } = await mount(disk, { idleMs: 60_000 }, true, { maxBlocks: 1600n });
+    await fillMixedSizeVolume(root);
     disk.capturing = true;
-    await writeFile(root, "big.bin", fill(650, 0x7e));
+    await overwriteInPlace(root, "big.bin", fill(650, 0x7e));
     disk.capturing = false;
     await root.sync();
     await driver.release();
 
     const published = disk.images.filter((image) => image.label === "after publishRoot");
     expect(published.length).toBeGreaterThan(1);
-    for (const image of published) {
-      const recovered = await mount(image.disk, false, false, capacity);
+    for (const [index, image] of published.entries()) {
       try {
-        expect((await recovered.root.readFile("small.bin")).bytes).toEqual(fill(70, 13));
-        expect((await recovered.root.readFile("unsynced.bin")).bytes).toEqual(fill(32, 0x42));
-        // Space the recovered allocator hands out must never overlap live blocks.
-        await writeFile(recovered.root, "fresh.bin", fill(200, 0x33));
-        await recovered.root.sync();
-        await recovered.driver.rotateFallbackSlot();
-        await recovered.driver.collectGarbage();
-        await writeFile(recovered.root, "fresh2.bin", fill(200, 0x34));
-        await recovered.root.sync();
-        expect((await recovered.root.readFile("small.bin")).bytes).toEqual(fill(70, 13));
-        expect((await recovered.root.readFile("unsynced.bin")).bytes).toEqual(fill(32, 0x42));
-        expect((await recovered.root.readFile("fresh.bin")).bytes).toEqual(fill(200, 0x33));
-        expect((await recovered.root.readFile("fresh2.bin")).bytes).toEqual(fill(200, 0x34));
+        await expectConsistentAllocator(image.disk, { "small.bin": fill(70, 13) });
       } catch (error) {
-        throw new Error(`Crash ${image.label} #${published.indexOf(image)}: ${String(error)}`, {
-          cause: error,
-        });
-      } finally {
-        await recovered.driver.release().catch(() => undefined);
+        throw new Error(`Crash after publishRoot #${index}: ${String(error)}`, { cause: error });
       }
     }
   });

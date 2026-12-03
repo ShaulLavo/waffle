@@ -549,30 +549,24 @@ export class DiskfsDriver implements FilesystemDriver {
   }
 
   /**
-   * An automatically collected volume answers a rolled-back `ENOSPC` with one collection. Not
-   * while a stage holds an uncommitted append: a failed commit would close that stage, so its
-   * owner gets the `ENOSPC` instead.
+   * An automatically collected volume answers a rolled-back `ENOSPC` with one collection, but
+   * only when nothing else is uncommitted: the collection's commits then carry no one's unsynced
+   * work, so their failure can never discard it. With other uncommitted work the writer gets the
+   * `ENOSPC`; a `sync()` and a retry let the next attempt collect.
    */
   private canCollectUnderPressure(error: unknown): boolean {
     if (!this.gcPacer || !(error instanceof VfsErrnoError) || error.errno !== Errno.ENOSPC) {
       return false;
     }
     this.syncDiskFault();
-    if (this.released || this.publicationFaulted) return false;
-    for (const stage of this.activeStages.values()) if (stage.dirtySinceCommit) return false;
-    return true;
+    return !this.released && !this.publicationFaulted && !this.hasUncommittedWork();
   }
 
-  /**
-   * Free the garbage below the pacing goals before retrying a write that ran out of space.
-   * Uncommitted work is committed first, exactly as a `sync()` would, so the collection's own
-   * commit carries nothing a failure could roll back.
-   */
+  /** Free the garbage below the pacing goals before retrying a write that ran out of space. */
   private async collectUnderPressure(): Promise<void> {
     const pacer = this.gcPacer!;
     pacer.collectionStarted();
     try {
-      if (this.hasUncommittedWork()) await this.commitInternal();
       await this.runPacedCollection("quiet");
     } finally {
       pacer.collectionFinished("quiet");
