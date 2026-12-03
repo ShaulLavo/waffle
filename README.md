@@ -48,14 +48,14 @@ Measured on 2026-12-02 (Bun 1.4.4, Linux x64, `bun run size` and `bun run size:g
 
 | Component | Measured gzip size | Notes |
 | --- | ---: | --- |
-| WASI core (`core/index.ts`) | 18,631 B | Budget-gated at 19,500 B in CI (`bun run size`) |
+| WASI core (`core/index.ts`) | 18,631 B | Measured by `bun run size` |
 | Preview service worker (`preview/sw.ts`) | 1,391 B | Standalone service worker entry, zero runtime-owner imports |
-| `@waffle-os/runtime/workspaces` | 79,208 B | Standalone workspace admin bundle, zero `runtime.ts` imports, budget 81,920 B |
+| `@waffle-os/runtime/workspaces` | 79,208 B | Standalone workspace admin bundle, zero `runtime.ts` imports |
 | Process supervisor (`proc/index.ts`) | 70,662 B | Loaded only on the first spawn |
-| VFS kernel worker (`browser/fs-worker.ts`) | 103,679 B | One worker owning every volume; not budget-gated |
-| VFS guest adapter (`vfs/wasi/adapter.ts`) | 10,294 B | Guest side of the 68 KiB lanes, budget 12,288 B |
-| OPFS I/O worker (`vfs/diskfs/opfs-io-worker.ts`) | 3,679 B | Loaded only for OPFS roots, budget 10,240 B |
-| Rust TCP/IP stack (`network.wasm`) | <= 28,000 B | Budget-gated `wasm32-unknown-unknown` module, loaded at `runtime.network()` |
+| VFS kernel worker (`browser/fs-worker.ts`) | 103,679 B | One worker owning every volume |
+| VFS guest adapter (`vfs/wasi/adapter.ts`) | 10,294 B | Guest side of the 68 KiB lanes |
+| OPFS I/O worker (`vfs/diskfs/opfs-io-worker.ts`) | 3,679 B | Loaded only for OPFS roots |
+| Rust TCP/IP stack (`network.wasm`) | See `bun run size:network` | `wasm32-unknown-unknown` module, loaded at `runtime.network()` |
 | Display bridge (`display` / `guest`) | 4,652 B / 5,881 B | Loaded only on `runtime.display()` |
 
 Core kernel operations measured on 2026-11-29 (Bun 1.4.4, Linux x64, in-process `PipeController` and `Wasi`):

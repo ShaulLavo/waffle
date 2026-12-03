@@ -685,7 +685,7 @@ jobs:
               cd "$scratch/tree"
               bun install --frozen-lockfile --ignore-scripts
               bun "$reporter" reuse-network "$GITHUB_WORKSPACE/packages/waffle" "$PWD/packages/waffle"
-              env -u WAFFLE_NETWORK_PREBUILT bun run --cwd packages/waffle build:network
+              (cd packages/waffle && env -u WAFFLE_NETWORK_PREBUILT bun tooling/build-network.ts)
             )
             bun "$reporter" measure "$scratch/tree/packages/waffle" > "$output"
             git worktree remove --force "$scratch/tree"
