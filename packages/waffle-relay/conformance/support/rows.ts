@@ -120,15 +120,17 @@ async function run(id: string, body: (context: RowContext) => Promise<void>, ms:
   if (failure) throw failure;
 }
 
-/** Row-registered cleanup, then sockets, servers and targets. Reports what the row left running. */
+/** Row-registered cleanup (newest first, in sequence), then sockets, servers and targets. Reports what the row left running. */
 async function teardown(): Promise<{ sockets: number; servers: string[] }> {
-  const registered = teardowns.splice(0).reverse();
-  const results = await Promise.allSettled(registered.map((cleanup) => cleanup()));
+  // In reverse registration order, one at a time: later cleanup may use what earlier rows of the
+  // list created (a page's client state before the page itself).
+  const errors: unknown[] = [];
+  for (const cleanup of teardowns.splice(0).reverse())
+    await cleanup().catch((error) => errors.push(error));
   const sockets = terminateAll();
   const servers = await stopAll();
   await closeTargets();
-  const rejected = results.find((result) => result.status === "rejected");
-  if (rejected) throw rejected.reason;
+  if (errors.length) throw errors[0];
   return { sockets, servers };
 }
 

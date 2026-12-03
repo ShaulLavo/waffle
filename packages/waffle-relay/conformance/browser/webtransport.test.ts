@@ -448,7 +448,8 @@ row(
       .filter((entry) => entry.event === "close")
       .map((entry) => ("reason" in entry ? entry.reason : ""));
     expect(reasons).not.toContain("fin");
-    await clean(page, server, [destination], 15_000);
+    // The page is gone with its sessions; nothing is left to close.
+    await expectClean(server, [destination], 15_000);
     await server.stop();
   },
   120_000,

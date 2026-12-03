@@ -26,6 +26,8 @@ function scratch() {
       ...process.env,
       CONFORMANCE_LAB_DOCKER: stub,
       CONFORMANCE_LAB_PREFIX: prefix,
+      // A documentation range no host routes, so a real lab on this host cannot collide.
+      CONFORMANCE_LAB_SUBNET: "203.0.113.0/24",
       CONFORMANCE_SCRATCH_ROOT: dir,
       STUB_DIR: dir,
       ...extra,

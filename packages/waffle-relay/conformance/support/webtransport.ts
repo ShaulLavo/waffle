@@ -126,6 +126,7 @@ export async function wtPage(
   await page.goto(origin);
   await page.evaluate(`window.fillPayload = ${fillPayload.toString()}`);
   await page.evaluate(pageClient);
+  let closing: Promise<void> | undefined;
   const value: WtPage = {
     origin,
     page,
@@ -151,11 +152,14 @@ export async function wtPage(
     closeSessions: () => page.evaluate(() => (window as any).relay.closeSessions()),
     discovery: (endpoint, token) =>
       page.evaluate(([e, t]) => (window as any).relay.discovery(e, t), [endpoint, token]),
-    async close() {
-      pages.delete(value);
-      await context.close();
-      await own?.close();
-      await new Promise<void>((resolve) => server.close(() => resolve()));
+    close() {
+      closing ??= (async () => {
+        pages.delete(value);
+        await context.close();
+        await own?.close();
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      })();
+      return closing;
     },
   };
   pages.add(value);
