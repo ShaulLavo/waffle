@@ -12,6 +12,7 @@
     "check": "bun run --cwd packages/waffle check",
     "quality": "bun run --cwd packages/waffle quality && bun run --cwd site typecheck",
     "size": "bun run --cwd packages/waffle size",
+    "bench:vfs": "bun run --cwd packages/waffle bench:vfs",
     "build:network": "bun run --cwd packages/waffle build:network",
     "size:network": "bun run --cwd packages/waffle size:network",
     "test:network:rust": "bun run --cwd packages/waffle test:network:rust",
