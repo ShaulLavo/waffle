@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
+import { runInNewContext } from "node:vm";
 import { Errno } from "../vfs/errno.js";
 import {
   MAX_WORKSPACE_METADATA_BYTES,
@@ -289,6 +290,38 @@ test("a JSON key named __proto__ is kept as data on create and setMetadata", asy
   expect(JSON.stringify(created!.metadata)).toBe(text);
   await api.setMetadata(id, JSON.parse('{"__proto__":[1],"b":3}'));
   expect(JSON.stringify((await api.inspect(id))!.metadata)).toBe('{"__proto__":[1],"b":3}');
+});
+
+test("JSON objects and arrays from another realm round-trip; its class instances still fail", async () => {
+  const api = createBrowserWorkspacesApi();
+  const foreign = runInNewContext(
+    'JSON.parse(\'{"tags":["a",{"b":1}],"n":2}\')',
+  ) as WorkspaceMetadata;
+  expect(Object.getPrototypeOf(foreign)).not.toBe(Object.prototype);
+  const { id } = await api.create({ name: "realm", metadata: foreign });
+  expect((await api.inspect(id))!.metadata).toEqual({ tags: ["a", { b: 1 }], n: 2 });
+  const list = runInNewContext("[1, [2], { c: 3 }]") as WorkspaceMetadata[];
+  await api.setMetadata(id, { list });
+  expect((await api.inspect(id))!.metadata).toEqual({ list: [1, [2], { c: 3 }] });
+  const date = runInNewContext("new Date(0)") as WorkspaceMetadata;
+  expect(await rejection(api.setMetadata(id, { date }))).toMatchObject({ errno: Errno.EINVAL });
+});
+
+test("a revoked Proxy anywhere in the metadata fails EINVAL", async () => {
+  const api = createBrowserWorkspacesApi();
+  const { id } = await api.create({ name: "proxy" });
+  const top = Proxy.revocable({}, {});
+  const nested = Proxy.revocable([], {});
+  top.revoke();
+  nested.revoke();
+  for (const metadata of [top.proxy, { nested: nested.proxy }]) {
+    const error = await rejection(api.setMetadata(id, metadata as WorkspaceMetadata));
+    expect(error).toMatchObject({ errno: Errno.EINVAL });
+  }
+  expect(await rejection(api.create({ name: "revoked", metadata: top.proxy }))).toMatchObject({
+    errno: Errno.EINVAL,
+  });
+  expect(await api.inspect(id)).toMatchObject({ metadata: {}, metadataVersion: 1 });
 });
 
 test("an IndexedDB open that throws synchronously fails with an errno", async () => {

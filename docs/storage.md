@@ -51,8 +51,9 @@ starts at 1 and grows with every write. A landing page reads both from `list()` 
 any disk. `create({ name, metadata })` sets the first value and `setMetadata(id, data)` replaces it.
 The last write wins; pass `{ ifVersion }` to write only over the version you read, which otherwise
 fails `ESTALE`. Waffle stores a copy of values JSON carries exactly, read once from plain objects'
-and arrays' own data properties. `undefined`, functions, non-finite numbers, `-0`, sparse arrays,
-getters, symbol keys and class instances fail `EINVAL`. More than `MAX_WORKSPACE_METADATA_BYTES`
+and arrays' own data properties, including JSON parsed in an iframe or worker. `undefined`,
+functions, non-finite numbers, `-0`, sparse arrays, getters, symbol keys, class instances and
+revoked proxies fail `EINVAL`. More than `MAX_WORKSPACE_METADATA_BYTES`
 (4 KiB) of UTF-8 JSON, or nesting deeper than 64 levels, fails `EFBIG`. A write fails `ENOSPC`
 when storage is full and `EIO` on other storage failures. Removing the workspace removes its
 metadata too. A workspace created before metadata existed reads as `{}` at version 1. Archives
