@@ -31,7 +31,14 @@ export type WebTransportFactory = (
   },
 ) => WebTransportLike;
 export class WebTransportAttemptError extends Error {
-  constructor(readonly retryable: boolean) {
+  /**
+   * `cooldown` is false when only this attempt was blocked, by the connector's own retired
+   * transport, so later connects still try WebTransport.
+   */
+  constructor(
+    readonly retryable: boolean,
+    readonly cooldown = true,
+  ) {
     super("WebTransport unavailable");
   }
 }
@@ -76,6 +83,7 @@ class SharedSession {
   private transport: WebTransportLike | undefined;
   private readonly ending = new AbortController();
   private readonly aborts = new Set<Promise<void>>();
+  private waitingForRetired = false;
   /** The ready transport; rejects if creation fails or the session closes first. */
   readonly created: Promise<WebTransportLike>;
   constructor(private readonly host: SessionHost) {
@@ -88,6 +96,10 @@ class SharedSession {
   }
   get usable(): boolean {
     return !this.ending.signal.aborted;
+  }
+  /** True when creation ended while it waited for the connector's retired transport. */
+  get blockedByRetired(): boolean {
+    return this.waitingForRetired;
   }
   /** Aborts when the session starts closing, for whatever reason. */
   get ended(): AbortSignal {
@@ -125,7 +137,11 @@ class SharedSession {
       // A connector keeps at most one retired transport open: a stream write that never settles
       // holds that transport, and this session waits for it within its probe deadline.
       const closing = this.host.closing();
-      if (closing) await cancellable(closing, signal);
+      if (closing) {
+        this.waitingForRetired = true;
+        await cancellable(closing, signal);
+        this.waitingForRetired = false;
+      }
       signal.throwIfAborted();
       const transport = this.adopt(this.host.construct(config.url, config.options));
       // Even when the session already ended, `cancellable` observes readiness so a rejection of a
@@ -289,7 +305,9 @@ export class WebTransportCarrier {
       finish();
       if (options.signal.aborted) throw options.signal.reason;
       if (replied) throw error;
-      throw new WebTransportAttemptError(!admitted);
+      // Waiting for this connector's own retired transport is local congestion, not a sign that
+      // WebTransport is unavailable: only this attempt falls back.
+      throw new WebTransportAttemptError(!admitted, !lease?.session.blockedByRetired);
     } finally {
       clearTimeout(timer);
       if (resetOnEnd) lease?.session.ended.removeEventListener("abort", resetOnEnd);

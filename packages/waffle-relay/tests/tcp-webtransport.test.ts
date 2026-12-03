@@ -1186,13 +1186,17 @@ test("a write held past the cleanup deadline keeps the transport open until the 
   expect(relay.order).toEqual(["stream abort", "transport close"]);
 }, 15000);
 
-function stuckTransports() {
+/** Transports whose stream writes stay in flight until `release()`; `later` builds any after `first`. */
+function stuckTransports(options: { first?: number; later?: () => WebTransportLike } = {}) {
   const order: string[] = [];
+  let constructed = 0;
   const releases: (() => void)[] = [];
   let held = Promise.withResolvers<void>();
   let open = 0;
   let peak = 0;
   const factory: WebTransportFactory = () => {
+    constructed++;
+    if (options.later && constructed > (options.first ?? 1)) return options.later();
     open++;
     peak = Math.max(peak, open);
     const closed = Promise.withResolvers<void>();
@@ -1227,6 +1231,7 @@ function stuckTransports() {
     order,
     open: () => open,
     peak: () => peak,
+    constructed: () => constructed,
     nextWrite() {
       held = Promise.withResolvers<void>();
       return held.promise;
@@ -1259,7 +1264,45 @@ test("a connector keeps at most one retired transport open while a stream write 
   await microtasks(20);
   expect(relay.open()).toBe(0);
   expect(relay.order).toEqual(["stream abort", "transport close"]);
-  await run.relay.close();
+  // The retired transport outlived the cleanup deadline, so the relay reports that debt.
+  await expect(run.relay.close()).rejects.toThrow("cleanup");
+}, 20000);
+
+test("a reconnect blocked by the retired transport leaves WebTransport on for the next connect", async () => {
+  // Waiting for the connector's own retired transport is local congestion: only the blocked
+  // attempt falls back (or fails without WebSocket), and no WebTransport cooldown starts.
+  const outcomes: Record<string, unknown> = {};
+  for (const carriers of [undefined, ["webtransport"] as const]) {
+    const relay = stuckTransports({ later: () => session(mockStream()) });
+    const run = fixture(relay.factory, undefined, carriers ? { carriers: carriers.slice() } : {});
+    const writing = relay.nextWrite();
+    const abort = new AbortController();
+    const first = run.relay.connect(target, abort.signal);
+    void first.catch(() => {});
+    await writing;
+    abort.abort(new Error("caller stopped"));
+    await first.catch(() => {});
+    const blocked = await run.relay.connect(target, new AbortController().signal).then(
+      () => run.relay.carrier,
+      (error: Error) => error.message,
+    );
+    relay.release();
+    await microtasks(20);
+    const next = await run.relay.connect(target, new AbortController().signal).then(
+      () => run.relay.carrier,
+      (error: Error) => error.message,
+    );
+    outcomes[carriers ? "webtransport only" : "both carriers"] = {
+      blocked,
+      next,
+      transports: relay.constructed(),
+    };
+    await run.relay.close();
+  }
+  expect(outcomes).toEqual({
+    "both carriers": { blocked: "websocket", next: "webtransport", transports: 2 },
+    "webtransport only": { blocked: "ENETUNREACH", next: "webtransport", transports: 2 },
+  });
 }, 20000);
 
 test("a stream abort that never settles still lets the session close its transport", async () => {
