@@ -33,12 +33,17 @@ export async function fastExits(options: FastExitOptions): Promise<FastExitRepor
     },
     filesystem: { storage: "memory" },
   });
-  runtime.registerAdapter("fast-exit", (context, service) =>
-    service.launchWorker(context, {
+  let supervisor: RuntimeSupervisor | undefined;
+  runtime.registerAdapter("fast-exit", (context, service) => {
+    const handle = service.launchWorker(context, {
       worker: "/worker.js",
       request: { module: context.module, args: context.request.argv, env: {} },
-    }),
-  );
+    });
+    // The page starts a child when it receives the owner's launch payload, so the signal goes
+    // out as the Worker is created, before it can handle its bootstrap.
+    if (options.signal) void supervisor?.kill(context.pid, options.signal);
+    return handle;
+  });
   const source = exitModule();
   const module = await WebAssembly.compile(source);
   runtime.registerProgram("/exit", { adapter: "fast-exit", module, cooperative: true });
@@ -52,7 +57,6 @@ export async function fastExits(options: FastExitOptions): Promise<FastExitRepor
   const one = async (supervisor: RuntimeSupervisor, pid: number) => {
     await service.admitted(pid);
     await supervisor.start(pid);
-    if (options.signal) void supervisor.kill(pid, options.signal);
     const result = await supervisor.waitForExit(root.pid, pid);
     codes[result.code] = (codes[result.code] ?? 0) + 1;
     client.wait(root.pid, pid);
@@ -68,7 +72,7 @@ export async function fastExits(options: FastExitOptions): Promise<FastExitRepor
     await runtime.filesystem.writeFile("/exit", source);
     await service.adoptRuntimeRoot(root, { memory: [] });
     client = connect(service);
-    const supervisor = await service.ready();
+    supervisor = await service.ready();
     for (let done = 0; done < options.runs; done += options.concurrency) {
       const batch = Math.min(options.concurrency, options.runs - done);
       const pids = await Promise.all(
@@ -84,7 +88,7 @@ export async function fastExits(options: FastExitOptions): Promise<FastExitRepor
         ),
       );
       await flush();
-      await Promise.all(pids.map((pid) => one(supervisor, pid)));
+      await Promise.all(pids.map((pid) => one(supervisor!, pid)));
       await flush();
     }
   } finally {
