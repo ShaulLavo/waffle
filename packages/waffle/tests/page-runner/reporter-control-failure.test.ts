@@ -4,74 +4,197 @@ import { dispatchReports } from "../../testing/page-runner/collector-fetch.js";
 import { OrderedReporter } from "../../testing/page-runner/ordered-reporter.js";
 import type { Body } from "../../testing/page-runner/protocol.js";
 
+type Mode =
+  | "live"
+  | "slow"
+  | "unbound"
+  | "timeout"
+  | "stalled-body"
+  | "error-held"
+  | "malformed"
+  | "gone";
+type Fixture = {
+  reporter: OrderedReporter<Body>;
+  collector: Collector;
+  requests: string[];
+  /** Resolves when the server receives the given (1-based) heartbeat. */
+  heartbeat(count: number): Promise<void>;
+  /** Resolves when the reporter starts reading a heartbeat reply body. */
+  parsing: Promise<void>;
+  /** Fires the control deadline in place of the reporter's timer (stalled-body only). */
+  expire(): void;
+};
+
+// Longer than the reporter's old fixed 1.5 s control deadline, well inside the host budget.
+const slowReplyMs = 2000;
+// Generous caps for events that must happen promptly; outcomes, not durations, are asserted.
+const hangCapMs = 4000;
+
+async function within<T>(promise: Promise<T>, label: string, ms = hangCapMs): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const cap = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`${label} did not happen within ${ms} ms`)), ms);
+  });
+  try {
+    return await Promise.race([promise, cap]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function openBody(
+  streams: ReadableStreamDefaultController<Uint8Array>[],
+  status: number,
+  prefix: string,
+): Response {
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      streams.push(controller);
+      controller.enqueue(new TextEncoder().encode(prefix));
+    },
+  });
+  return new Response(stream, { status, headers: { "Content-Type": "application/json" } });
+}
+
+function closeBodies(streams: ReadableStreamDefaultController<Uint8Array>[]): void {
+  for (const stream of streams.splice(0)) {
+    try {
+      stream.close();
+    } catch {
+      // The reporter already cancelled this body.
+    }
+  }
+}
+
 async function control(
-  mode: "live" | "unbound" | "timeout" | "malformed",
-  use: (reporter: OrderedReporter<Body>, collector: Collector, requests: string[]) => Promise<void>,
+  mode: Mode,
+  heartbeatMs: number,
+  use: (fixture: Fixture) => Promise<void>,
 ): Promise<void> {
   const collector = new Collector("control-run", [], [], { listIds: () => [], check() {} });
   collector.expect({ id: "list", role: "list", caseIds: [] }, "token", "http://fixture/", "root");
   const held = Promise.withResolvers<Response>();
+  const parsing = Promise.withResolvers<void>();
   const requests: string[] = [];
+  const streams: ReadableStreamDefaultController<Uint8Array>[] = [];
+  const arrivals: PromiseWithResolvers<void>[] = [];
+  const arrival = (count: number) => (arrivals[count] ??= Promise.withResolvers<void>());
+  let beats = 0;
+  const dispatch = async (request: Request) =>
+    (await dispatchReports(request, {
+      receive: (body) => collector.receive(body),
+      heartbeat: (body) => collector.heartbeat(body),
+      retirement: () => collector.reply(),
+      fail: (category, detail) => collector.fail(category, detail),
+    })) ?? new Response(null, { status: 404 });
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
     async fetch(request) {
       const path = new URL(request.url).pathname;
       requests.push(path);
-      if (path === "/heartbeat" && mode === "timeout") return held.promise;
-      if (path === "/heartbeat" && mode === "malformed")
-        return new Response("PRIVATE_RESPONSE_CANARY");
-      return (
-        (await dispatchReports(request, {
-          receive: (body) => collector.receive(body),
-          heartbeat: (body) => collector.heartbeat(body),
-          retirement: () => collector.reply(),
-          fail: (category, detail) => collector.fail(category, detail),
-        })) ?? new Response(null, { status: 404 })
-      );
+      if (path !== "/heartbeat") return dispatch(request);
+      arrival(++beats).resolve();
+      if (mode === "timeout") return held.promise;
+      if (mode === "stalled-body") return openBody(streams, 200, '{"kind":');
+      if (mode === "error-held") return openBody(streams, 503, '{"kind":"live"');
+      if (mode === "malformed") return new Response("PRIVATE_RESPONSE_CANARY");
+      if (mode === "slow") await Bun.sleep(slowReplyMs);
+      return dispatch(request);
     },
   });
-  const reporter = new OrderedReporter<Body>("control-run", (url, init) =>
-    fetch(new URL(url, server.url), init),
+  const origin = server.url;
+  const reporter = new OrderedReporter<Body>(
+    "control-run",
+    async (url, init) => {
+      const response = await fetch(new URL(url, origin), init);
+      if (url !== "/heartbeat") return response;
+      const parse = response.json.bind(response);
+      response.json = () => {
+        parsing.resolve();
+        return parse();
+      };
+      return response;
+    },
+    undefined,
+    undefined,
+    heartbeatMs,
   );
+  const deadline = new AbortController();
+  if (mode === "stalled-body") reporter.clock.abortTimeout = () => deadline.signal;
+  const expire = () => deadline.abort(new DOMException("signal timed out", "TimeoutError"));
+  let stopped: Promise<void> | undefined;
+  const stopServer = () => (stopped ??= server.stop(true));
   try {
     if (mode !== "unbound") await reporter.send({ kind: "hello", token: "token", group: "list" });
-    await use(reporter, collector, requests);
+    if (mode === "gone") await stopServer();
+    await use({
+      reporter,
+      collector,
+      requests,
+      heartbeat: (count) => arrival(count).promise,
+      parsing: parsing.promise,
+      expire,
+    });
   } finally {
     held.resolve(Response.json({ kind: "live", retire: false }));
-    await reporter.stop();
-    await server.stop(true);
+    closeBodies(streams);
+    await stopServer();
+    await within(reporter.stop(), "reporter teardown");
   }
 }
 
-for (const [mode, status] of [
-  ["unbound", 409],
-  ["timeout", null],
-  ["malformed", 200],
-] as const) {
+function aborted(reporter: OrderedReporter<Body>): Promise<void> {
+  const signal = Promise.withResolvers<void>();
+  reporter.signal.addEventListener("abort", () => signal.resolve(), { once: true });
+  return signal.promise;
+}
+
+const invalidReply = "Invalid collector control reply";
+const heartbeatFailed = "Collector heartbeat failed";
+const failures = {
+  unbound: { failure: invalidReply, error: invalidReply, phase: "reply", status: 409 },
+  malformed: { failure: invalidReply, error: invalidReply, phase: "reply", status: 200 },
+  timeout: { failure: heartbeatFailed, error: "TimeoutError", phase: "transport", status: null },
+  "stalled-body": { failure: heartbeatFailed, error: "TimeoutError", phase: "reply", status: 200 },
+  "error-held": { failure: invalidReply, error: invalidReply, phase: "reply", status: 503 },
+  gone: { failure: heartbeatFailed, error: "", phase: "transport", status: null },
+} as const;
+
+for (const [mode, expected] of Object.entries(failures) as [
+  keyof typeof failures,
+  (typeof failures)[keyof typeof failures],
+][]) {
+  // Only a reply held before its headers waits for the real budget. A gone host and an error or
+  // malformed reply fail without waiting, so they use a budget far beyond the hang cap. The
+  // stalled body fails when the test fires its deadline after the reporter starts parsing.
+  const deadline = mode === "timeout" || mode === "stalled-body";
+  const heartbeatMs = mode === "timeout" ? 300 : 60_000;
   test(`heartbeat control failure retains request evidence for ${mode}`, () =>
-    control(mode, async (reporter, collector, requests) => {
-      const aborted = Promise.withResolvers<void>();
-      reporter.signal.addEventListener("abort", () => aborted.resolve(), { once: true });
-      reporter.startHeartbeat();
-      await aborted.promise;
-      await reporter.stop();
-      expect(reporter.observation.failure).toBe(
-        mode === "timeout" ? "Collector heartbeat failed" : "Invalid collector control reply",
-      );
+    control(mode, heartbeatMs, async ({ reporter, collector, requests, parsing, expire }) => {
+      const failed = aborted(reporter);
+      reporter.startHeartbeat(10);
+      if (mode === "stalled-body") {
+        await within(parsing, "stalled heartbeat body parse");
+        expire();
+      }
+      await within(failed, `${mode} heartbeat failure`);
+      await within(reporter.stop(), `${mode} reporter stop`);
+      expect(reporter.observation.failure).toBe(expected.failure);
       expect(reporter.observation.controlFailure).toMatchObject({
         run: "control-run",
         doc: reporter.observation.doc,
         method: "POST",
         path: "/heartbeat",
-        phase: mode === "timeout" ? "transport" : "reply",
-        status,
-        abort: mode === "timeout" ? expect.stringContaining("TimeoutError") : null,
-        error: expect.stringContaining(
-          mode === "timeout" ? "TimeoutError" : "Invalid collector control reply",
-        ),
+        phase: expected.phase,
+        status: expected.status,
+        abort: deadline ? expect.stringContaining("TimeoutError") : null,
+        error: expect.stringContaining(expected.error),
       });
-      expect(requests.filter((path) => path === "/heartbeat")).toHaveLength(1);
+      // One heartbeat is in flight at a time: a slow host is never sent a second one.
+      expect(requests.filter((path) => path === "/heartbeat")).toHaveLength(
+        mode === "gone" ? 0 : 1,
+      );
       expect(reporter.controlsPending).toBe(0);
       expect(JSON.stringify(reporter.observation.controlFailure)).not.toContain(
         "PRIVATE_RESPONSE_CANARY",
@@ -82,13 +205,28 @@ for (const [mode, status] of [
       const first = reporter.observation.controlFailure;
       await expect(
         reporter.control("/retire?doc=private-query", { method: "POST" }),
-      ).rejects.toThrow("Invalid collector control reply");
+      ).rejects.toThrow();
       expect(reporter.observation.controlFailure).toBe(first);
     }));
 }
 
+test(
+  "a heartbeat reply slower than the old fixed deadline keeps the run within the host budget",
+  () =>
+    control("slow", 10_000, async ({ reporter, collector, heartbeat }) => {
+      reporter.startHeartbeat(10);
+      await within(heartbeat(2), "second heartbeat after a slow reply", slowReplyMs + hangCapMs);
+      await within(reporter.stop(), "slow-reply reporter stop");
+      expect(reporter.signal.aborted).toBe(false);
+      expect(reporter.observation.failure).toBeNull();
+      expect(reporter.observation.controlFailure).toBeNull();
+      expect(collector.failures).toEqual([]);
+    }),
+  15_000,
+);
+
 test("a healthy heartbeat and collector cancellation do not fabricate a request failure", () =>
-  control("live", async (reporter, collector) => {
+  control("live", 60_000, async ({ reporter, collector }) => {
     const init = {
       method: "POST",
       body: JSON.stringify({
@@ -97,7 +235,6 @@ test("a healthy heartbeat and collector cancellation do not fabricate a request 
         doc: reporter.observation.doc,
         failure: null,
       }),
-      signal: AbortSignal.timeout(1500),
     };
     expect(await reporter.control("/heartbeat", init)).toEqual({ kind: "live", retire: false });
     collector.abandon("control cancellation");

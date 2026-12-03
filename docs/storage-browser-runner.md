@@ -218,6 +218,13 @@ limits bound Waffle's reporting data, not the framework's own RPC promise list o
 Admission failure closes `observation.signal` and refuses further conversion. Already admitted
 healthy records can still drain under their original budgets. The existing single-flight
 heartbeat carries one sticky failure category independently of report ACKs and provider roots.
+Each heartbeat and retirement poll waits for its reply for the host's heartbeat budget: the suite
+host passes `Budgets.heartbeat` to the page, and framework hosts use `heartbeatBudgetMs` (10 s).
+A late reply inside that budget no longer cancels reporting on the page. The host's own heartbeat
+gap, measured from its last received heartbeat, and the framework's 5 s final retirement barrier
+still decide when a document is lost. A refused connection, an error status (decided from the
+status line, without reading the body) or a malformed reply still fails at once, and a reply body
+cut off by the deadline is reported as a timeout, not as a malformed reply.
 Both ordinary and framework collectors return tagged live or cancelled control replies. Host
 cancellation or document invalidation can end delivery, leaving admitted but unacknowledged
 records incomplete. Abort does not release a slot until actual transport and ACK parsing settle.

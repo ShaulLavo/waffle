@@ -659,6 +659,7 @@ export async function runPageSuite<R>(
       token,
       group: group.id,
       ...configuration,
+      heartbeatMs: budgets.heartbeat,
       teardownMs: budgets.teardown ?? budgets.case,
       ledger: collector.ledger,
       ...capabilities,
@@ -719,6 +720,7 @@ export async function runPageSuite<R>(
                 peer: peer.owner.peer,
                 generation: peer.owner.generation,
                 execution: "host",
+                heartbeatMs: budgets.heartbeat,
                 ledger: collector.ledger,
               };
               fixture.configurations.set(lookup, peerConfiguration);
