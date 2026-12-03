@@ -5,7 +5,9 @@ import { once } from "node:events";
 import type { Server } from "node:http";
 import { connect } from "node:net";
 import { createNodeServer } from "../src/node-server.js";
+import { createNativeRelay } from "../src/node-webtransport-internal.js";
 import { WebTransportLifecycle, type EndpointState } from "../src/webtransport-lifecycle.js";
+import { trackUdpSockets } from "./fixtures/udp-sockets.js";
 
 type When = "inside" | "microtask" | "task";
 const defer: Record<When, (run: () => void) => void> = {
@@ -50,6 +52,7 @@ function fixture(
         return {
           ready: Promise.resolve(),
           closed: closed.promise,
+          port: () => 4433,
           start() {
             running.add(id);
           },
@@ -103,18 +106,44 @@ const points: [EndpointState, number, When][] = [
 ];
 test.each(points)("close at %s of generation %i, %s, releases every endpoint", async (...point) => {
   const [state, generation, when] = point;
+  const sockets = trackUdpSockets();
   const closing = Promise.withResolvers<Promise<void>>();
-  const run = fixture({
-    report(reported, at) {
-      if (reported !== state || at !== generation) return;
-      defer[when](() => closing.resolve(run.owner.close()));
+  let ahead = 0;
+  let check = () => {};
+  const native = createNativeRelay(
+    {
+      credential: "http-credential-123",
+      allowedOrigins: ["https://relay.example"],
+      tcp: {
+        tokenSecret: crypto.getRandomValues(new Uint8Array(32)),
+        destinations: [],
+        webtransport: { bind: { host: "127.0.0.1", port: 0 }, rotationMs: 60_000 },
+      },
     },
-  });
-  await run.owner.ready;
-  run.rotate();
-  await closing.promise.then((closed) => closed);
-  expect(run.owner.status()).toMatchObject({ state: "closed", ownedEndpoints: 0 });
-  expect(run.running.size).toBe(0);
+    {
+      wallNow: () => Date.now() + ahead,
+      monotonicNow: () => performance.now(),
+      scheduleCheck(callback) {
+        check = callback;
+        return () => {};
+      },
+      endpointStateChanged(reported, at) {
+        if (reported !== state || at !== generation) return;
+        defer[when](() => closing.resolve(native.relay.close()));
+      },
+    },
+  );
+  try {
+    await native.relay.tcp!.ready;
+    ahead = 61_000;
+    check();
+    await closing.promise.then((closed) => closed);
+    expect(native.lifecycle().status()).toMatchObject({ state: "closed", ownedEndpoints: 0 });
+    expect(sockets.open.size).toBe(0);
+  } finally {
+    sockets.restore();
+    await native.relay.close();
+  }
 });
 
 test("a close that failed is tried again by the next one", async () => {
