@@ -2,7 +2,7 @@
 // under a hang cap, records its observed carrier and evidence, and leaves no server, target or
 // socket behind. A known divergence runs as a named exception: the row asserts the recorded
 // TypeScript result instead of skipping.
-import { afterEach, expect, test } from "bun:test";
+import { expect, test } from "bun:test";
 import { appendFileSync, readFileSync } from "node:fs";
 import { stopAll, selectedKind, type RunningServer } from "../launcher.ts";
 import type { Carrier, Diagnostics } from "../contract.ts";
@@ -46,9 +46,16 @@ export interface RowContext {
 }
 
 let current: { id: string; carriers: Set<Carrier>; evidence: Record<string, unknown> } | undefined;
-let lastPassed = false;
 
-/** Declares a conformance row. `ms` is the hang cap; a hang fails the row. */
+/** Time a row's cleanup gets beyond its own hang cap: a server's 25-second stop cap, then targets. */
+const RELEASE_MS = 35_000;
+
+/**
+ * Declares a conformance row. `ms` is the hang cap; a hang fails the row. Every row, passing or not
+ * and in whichever file, then terminates its sockets, stops its servers and closes its targets, and a
+ * passing row must have done that itself. This runs inside the test rather than in a module-level
+ * `afterEach`, which Bun attaches only to the first test file that imports this module.
+ */
 export function row(
   id: string,
   title: string,
@@ -61,54 +68,75 @@ export function row(
       const record = { id, carriers: new Set<Carrier>(), evidence: {} as Record<string, unknown> };
       current = record;
       const started = performance.now();
-      let outcome = "pass";
-      lastPassed = false;
-      try {
-        await body({
-          id,
-          carrier: (value) => record.carriers.add(value),
-          evidence: (key, value) => {
-            record.evidence[key] = value;
-          },
-          divergence: divergence(id),
-        });
+      const context: RowContext = {
+        id,
+        carrier: (value) => record.carriers.add(value),
+        evidence: (key, value) => {
+          record.evidence[key] = value;
+        },
+        divergence: divergence(id),
+      };
+      const failure = await failureOf(async () => {
+        await withinCap(body(context), ms, id);
         if (!record.carriers.size) throw new Error(`row ${id} recorded no carrier`);
-        lastPassed = true;
-      } catch (error) {
-        outcome = "fail";
-        throw error;
-      } finally {
-        writeResult({
-          row: id,
-          server: selectedKind(),
-          runtime:
-            process.env.WAFFLE_RELAY_TS_RUNTIME ??
-            (selectedKind() === "typescript" ? "node" : "native"),
-          carriers: Array.from(record.carriers),
-          divergence: divergence(id)?.summary,
-          outcome,
-          ms: Math.round(performance.now() - started),
-          evidence: record.evidence,
-        });
-        current = undefined;
-      }
+      });
+      const left = await release();
+      const clean = left.sockets === 0 && left.servers.length === 0;
+      writeResult({
+        row: id,
+        server: selectedKind(),
+        runtime:
+          process.env.WAFFLE_RELAY_TS_RUNTIME ??
+          (selectedKind() === "typescript" ? "node" : "native"),
+        carriers: Array.from(record.carriers),
+        divergence: divergence(id)?.summary,
+        outcome: failure === undefined && clean ? "pass" : "fail",
+        ms: Math.round(performance.now() - started),
+        evidence: record.evidence,
+      });
+      current = undefined;
+      if (failure !== undefined) throw failure;
+      expect(left).toEqual({ sockets: 0, servers: [] });
     },
-    ms,
+    ms + RELEASE_MS,
   );
+}
+
+/** The error `run` throws, or `undefined` when it completes. */
+async function failureOf(run: () => Promise<void>): Promise<unknown> {
+  try {
+    await run();
+    return undefined;
+  } catch (error) {
+    return error ?? new Error("row failed without an error");
+  }
+}
+
+/** Fails once `ms` pass; the row's servers are then stopped, which ends whatever it awaited. */
+async function withinCap(work: Promise<void>, ms: number, id: string): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const expired = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`row ${id} did not finish within ${ms} ms`)), ms);
+  });
+  try {
+    await Promise.race([work, expired]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** Terminates every client socket, stops every server and closes every target the row left. */
+async function release(): Promise<{ sockets: number; servers: string[] }> {
+  const sockets = terminateAll();
+  const servers = await stopAll();
+  await closeTargets();
+  return { sockets, servers };
 }
 
 function writeResult(value: object): void {
   const file = process.env.CONFORMANCE_RESULTS;
   if (file) appendFileSync(file, JSON.stringify(value) + "\n");
 }
-
-afterEach(async () => {
-  const sockets = terminateAll();
-  const servers = await stopAll();
-  await closeTargets();
-  // A row that passed must have closed its streams and stopped its servers itself.
-  if (lastPassed) expect({ sockets, servers }).toEqual({ sockets: 0, servers: [] });
-});
 
 /** A3: no active streams, sessions or leases on the server, and every target socket closed. */
 export async function expectClean(

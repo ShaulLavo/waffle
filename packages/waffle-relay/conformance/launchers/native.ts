@@ -5,10 +5,11 @@
 // server's own process, never through the Docker CLI's signal proxy: a proxied kill that races the
 // container's exit can stay pending in the daemon and hold the CLI open long after the server exited.
 import { spawnSync } from "node:child_process";
+import { constants } from "node:os";
 import { randomBytes } from "node:crypto";
 import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { Launcher } from "../launcher.ts";
+import type { ExitStatus, Launcher } from "../launcher.ts";
 
 export function nativeLauncher(): Launcher {
   const image = process.env.WAFFLE_RELAY_SERVER_IMAGE;
@@ -60,6 +61,7 @@ function imageLauncher(image: string): Launcher {
           pid ??= containerPid(name);
           if (pid) process.kill(pid, signal);
         },
+        status: serverStatus,
       };
     },
   };
@@ -72,4 +74,15 @@ function containerPid(name: string): number {
     encoding: "utf8",
   });
   return Number(inspect.stdout.trim()) || 0;
+}
+
+/** `docker run` exits 128 + n when the server dies of signal n. */
+function serverStatus(exit: ExitStatus): ExitStatus {
+  const signal = (exit.code ?? 0) > 128 ? signalName(exit.code! - 128) : undefined;
+  return signal ? { code: null, signal } : exit;
+}
+
+function signalName(number: number): NodeJS.Signals | undefined {
+  const names = Object.keys(constants.signals) as NodeJS.Signals[];
+  return names.find((name) => constants.signals[name] === number);
 }

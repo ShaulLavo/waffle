@@ -444,9 +444,9 @@ row(
     const chunks: Uint8Array[] = [];
     live.setReader((bytes) => chunks.push(bytes.slice()));
     await live.write(new TextEncoder().encode("before|"));
-    // 16 KiB of credit, 20 KiB of DATA.
-    stream.raw(Buffer.concat([Buffer.of(0), Buffer.alloc(16384)]));
-    stream.raw(Buffer.concat([Buffer.of(0), Buffer.alloc(4096)]));
+    // 16 KiB of credit and one DATA frame a byte longer. Split frames would race the server's
+    // credit: once it writes the first 16 KiB to the target, the rest fits the returned window.
+    stream.raw(Buffer.concat([Buffer.of(0), Buffer.alloc(16385)]));
     expect((await stream.close()).code).toBe(1008);
     await live.write(new TextEncoder().encode("after"));
     live.fin();

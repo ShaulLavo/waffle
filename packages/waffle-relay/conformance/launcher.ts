@@ -29,6 +29,13 @@ export interface SpawnPlan {
   readonly cleanup?: () => void;
   /** Delivers a signal to the server itself when `command` is a wrapper such as a container CLI. */
   readonly signal?: (name: NodeJS.Signals) => void;
+  /** Maps the wrapper's exit to the server's own. */
+  readonly status?: (exit: ExitStatus) => ExitStatus;
+}
+
+export interface ExitStatus {
+  readonly code: number | null;
+  readonly signal: NodeJS.Signals | null;
 }
 
 export interface Launcher {
@@ -84,8 +91,8 @@ export interface RunningServer {
   ): Promise<void>;
   signal(name: NodeJS.Signals): void;
   /** Sends SIGTERM (or `signal`), waits for exit under a hang cap and checks that ports were released. */
-  stop(signal?: NodeJS.Signals): Promise<{ code: number | null; signal: NodeJS.Signals | null }>;
-  readonly exited: Promise<{ code: number | null; signal: NodeJS.Signals | null }>;
+  stop(signal?: NodeJS.Signals): Promise<ExitStatus>;
+  readonly exited: Promise<ExitStatus>;
 }
 
 export function selectedKind(): ServerKind {
@@ -161,7 +168,7 @@ function attach(
   origin: string,
   secret: string,
   issuerCredential: string | undefined,
-  plan: Pick<SpawnPlan, "cleanup" | "signal">,
+  plan: Pick<SpawnPlan, "cleanup" | "signal" | "status">,
 ): Promise<RunningServer> {
   const cleanup = plan.cleanup ?? (() => {});
   const deliver = plan.signal ?? ((name: NodeJS.Signals) => void child.kill(name));
@@ -170,8 +177,9 @@ function attach(
   let err = "";
   let pending = "";
   const readyLine = Promise.withResolvers<ReadyLine>();
-  const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) =>
-    child.once("exit", (code, signal) => resolve({ code, signal })),
+  const status = plan.status ?? ((exit: ExitStatus) => exit);
+  const exited = new Promise<ExitStatus>((resolve) =>
+    child.once("exit", (code, signal) => resolve(status({ code, signal }))),
   );
   void exited.then((status) =>
     readyLine.reject(
@@ -206,7 +214,7 @@ function attach(
     () => readyLine.reject(new Error("server not ready within 20 s")),
     READY_MS,
   );
-  let stopped: Promise<{ code: number | null; signal: NodeJS.Signals | null }> | undefined;
+  let stopped: Promise<ExitStatus> | undefined;
   const server = {
     kind,
     origin,
