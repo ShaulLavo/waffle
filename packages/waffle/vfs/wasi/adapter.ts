@@ -546,9 +546,10 @@ export class VfsWasiFileSystem implements FileSystem {
 
   setMode(handle: FileHandle, mode: number): number {
     if (!Number.isInteger(mode) || mode < 0 || mode > 0o7777) return 28;
-    if ((mode & 0o6000) !== 0) return 58;
     const rec = this.handles.get(handle);
     if (!rec) return 8;
+    const unsupported = this.unsupportedMode(handle, mode);
+    if (unsupported !== 0) return unsupported;
     if (rec.kind === "open") {
       const reply = this.client.invokeSync(
         VfsOpcode.FCHMOD,
@@ -569,6 +570,17 @@ export class VfsWasiFileSystem implements FileSystem {
       encodePathBytes(rel),
     );
     return posixToWasiErrno(reply.errno);
+  }
+
+  private unsupportedMode(handle: FileHandle, mode: number): number {
+    if ((mode & 0o6000) !== 0) return 58;
+    if ((mode & 0o1000) === 0) return 0;
+    try {
+      const supported = this.permissions(handle)?.modeSupported ?? 0o777;
+      return (mode & ~supported) !== 0 ? 58 : 0;
+    } catch (error) {
+      return error instanceof FilesystemError ? error.errno : 29;
+    }
   }
 
   read(handle: FileHandle, chunks: readonly Uint8Array[], offset: number): number {

@@ -94,7 +94,7 @@ async function withTraffic<T>(
   const reader = pipe.retain(1, "read");
   const writer = pipe.retain(2, "write");
   const ring = createRing();
-  const progress = new Int32Array(new SharedArrayBuffer(12));
+  const progress = new Int32Array(new SharedArrayBuffer(16));
   const producer = new Worker(urls.traffic, { type: "module" });
   const notices = new Notices(producer);
   let stopped = false;
@@ -215,7 +215,7 @@ async function relayTraffic(
     const initialSources = values();
     second = await secondGuest(worker, sources);
     await start();
-    const initial = Atomics.load(progress, 1);
+    const initialOps = Atomics.load(progress, 3);
     const sequence = Atomics.load(state, 0);
     worker.postMessage({ probe: "timer" });
     await notices.wait("entered");
@@ -224,7 +224,7 @@ async function relayTraffic(
     const control = await notices.wait("control");
     const controlMs = performance.now() - controlStart;
     const timer = await notices.wait("timer");
-    check(Atomics.load(progress, 1) > initial, "traffic did not remain active during probes");
+    check(Atomics.load(progress, 3) > initialOps, "traffic did not remain active during probes");
     check(Atomics.load(state, 0) !== sequence, "actual relay did not forward sustained traffic");
     check(
       sources.every(

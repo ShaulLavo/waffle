@@ -173,12 +173,14 @@ async function read(guest: Guest, handle: number): Promise<unknown> {
 async function unixCases(runtime: Runtime, make: (scope?: RuntimeNetworkPathScope) => Guest) {
   await runtime.filesystem.mkdirp("/tmp");
   const root = await runtime.filesystem.directoryHandle("/");
-  const clients: FilesystemClient[] = [];
+  const clients: { readonly client: FilesystemClient; readonly fd: number }[] = [];
   const scope = async () => {
     const filesystem = runtime.filesystem.createIdentity();
     const client = new FilesystemClient(runtime.filesystem.connect(filesystem));
-    // connect() attaches the kernel lane; the page main thread cannot block on a sync preopen.
-    clients.push(client);
+    // Open `/` asynchronously: the page main thread cannot block on a sync preopen, and
+    // attachSocketScope requires the guest identity to hold the scoped directory FD.
+    const fd = await client.client.open("/", { access: "read", directory: true });
+    clients.push({ client, fd });
     return { filesystem, directory: root.handle };
   };
   try {
@@ -221,7 +223,10 @@ async function unixCases(runtime: Runtime, make: (scope?: RuntimeNetworkPathScop
     );
     await abstractCase(runtime, unscoped, client);
   } finally {
-    for (const client of clients) client.dispose();
+    for (const { client, fd } of clients) {
+      await client.client.closeFd(fd).catch(() => {});
+      client.dispose();
+    }
     root.release();
   }
 }

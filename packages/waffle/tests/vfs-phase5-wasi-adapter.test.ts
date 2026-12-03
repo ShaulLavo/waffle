@@ -112,6 +112,18 @@ test("guest traversal beneath a preopen crosses mounts without escaping the preo
       const run = guest.preopen("/run");
       expect(guest.resolve(run, "sub/../..")).toBe(63);
       expect(guest.resolve(run, "..")).toBe(63);
+      // Unsupported special mode bits reject with WASI ENOTSUP (58): sticky is allowed only on dirs.
+      guest.writeFile("/run/sticky.txt", new TextEncoder().encode("x"));
+      const stickyFile = guest.resolve(root, "run/sticky.txt");
+      expect(typeof stickyFile === "object" && stickyFile.node !== undefined).toBe(true);
+      const fileHandle = (stickyFile as { readonly node: number }).node;
+      expect(guest.setMode(fileHandle, 0o4755)).toBe(58);
+      expect(guest.setMode(fileHandle, 0o2755)).toBe(58);
+      expect(guest.setMode(fileHandle, 0o1644)).toBe(58);
+      expect(guest.setMode(fileHandle, 0o644)).toBe(0);
+      expect(guest.setMode(run, 0o2755)).toBe(58);
+      expect(guest.setMode(run, 0o1777)).toBe(0);
+      expect(guest.stat(run).mode).toBe(0o1777);
     } finally {
       guest.dispose();
     }

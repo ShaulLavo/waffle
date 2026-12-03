@@ -5,7 +5,7 @@ import { resolve } from "node:path";
 // path_realpath, watch_next, path_probe, virtual /etc/machine-id, and advisory file locks:
 // 18,756 B (18.32 KiB) gzip. Allow headroom to catch accidental growth.
 export const CORE_BUDGET_BYTES = 19_500;
-// Guest WASI adapter (`vfs/wasi/adapter.ts`): 10,851 B (10.60 KiB) gzip (Spec §13 ceiling: 12 KiB).
+// Guest WASI adapter (`vfs/wasi/adapter.ts`): 10,920 B (10.66 KiB) gzip (Spec §13 ceiling: 12 KiB).
 const VFS_GUEST_BUDGET_BYTES = 12_288;
 // OPFS I/O sibling worker (`vfs/diskfs/opfs-io-worker.ts`): 3,677 B (3.59 KiB) gzip
 // (Spec §13 ceiling: 10 KiB).
@@ -16,7 +16,7 @@ const VFS_OPFS_WORKER_BUDGET_BYTES = 10_240;
 const KERNEL_WORKER_BUDGET_BYTES = 128_000;
 // Unique split-bundle persistent runtime union (browser/fs-worker + browser/shared-fs page
 // mount/ownership bootstrap + vfs/wasi/adapter + vfs/diskfs/opfs-io-worker):
-// 142,024 B (138.70 KiB) gzip across all emitted chunks.
+// 142,095 B (138.76 KiB) gzip across all emitted chunks.
 const PERSISTENT_RUNTIME_UNION_BUDGET_BYTES = 155_000;
 // Standalone `@waffle-os/runtime/workspaces` eager split entry (catalog list/inspect, no disk/archive):
 // 73,783 B (72.05 KiB) gzip (Spec §13 ceiling: 80 KiB).
