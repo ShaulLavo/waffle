@@ -570,6 +570,27 @@ fn development_scopes_that_do_not_fit_one_token_exit_before_readiness() {
 }
 
 #[test]
+fn development_scopes_whose_open_header_does_not_fit_exit_before_readiness() {
+    // 21 names of 253 characters: their token passes the verifier (the CLI unit test checks
+    // that), but the open header for any of them is over 8,192 bytes.
+    let label = |tag: usize| {
+        let a = "a".repeat(60);
+        format!("{tag:03}.{a}.{a}.{a}.{}.example", "a".repeat(58))
+    };
+    let destinations: Vec<String> = (0..21)
+        .map(|tag| format!("{},5432,127.0.0.1,5432", label(tag)))
+        .chain(["999.example,5432,127.0.0.1,5432".to_owned()])
+        .collect();
+    assert_eq!(label(0).len(), 253);
+    let mut args = vec!["serve", "--dev", "--port", "0"];
+    for destination in &destinations {
+        args.extend(["--destination", destination.as_str()]);
+    }
+    let stderr = startup_failure(&mut relay(&args, &[]));
+    assert!(stderr.contains("open header"), "{stderr}");
+}
+
+#[test]
 fn development_mode_prints_a_scoped_token() {
     let mut running = Running::start(&mut relay(
         &[
