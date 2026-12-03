@@ -22,6 +22,8 @@ const signatures: Record<string, readonly number[]> = {
   fd_pwrite: [0x7f, 0x7f, 0x7f, 0x7e, 0x7f],
   fd_pread: [0x7f, 0x7f, 0x7f, 0x7e, 0x7f],
   fd_readdir: [0x7f, 0x7f, 0x7f, 0x7e, 0x7f],
+  fd_write: [0x7f, 0x7f, 0x7f, 0x7f],
+  path_symlink: [0x7f, 0x7f, 0x7f, 0x7f, 0x7f],
 };
 function leb(value: number): number[] {
   const bytes: number[] = [];
@@ -105,7 +107,10 @@ export class GuestIO implements WorkloadIO {
     this.bytes = new Uint8Array(memory.buffer);
     this.view = new DataView(memory.buffer);
   }
+  /** Preview1 calls issued so far, so a benchmark can show both arms did the same work. */
+  calls = 0;
   private call(name: string, ...args: (number | bigint)[]): void {
+    this.calls++;
     const error = this.exports[name]!(...args);
     if (error) throw Object.assign(new Error(`WASI ${name}: errno ${error}`), { errno: error });
   }
@@ -114,7 +119,7 @@ export class GuestIO implements WorkloadIO {
     this.bytes.set(bytes, pointer);
     return bytes.length;
   }
-  private open(path: string, create = false, directory = false): number {
+  private open(path: string, create = false, directory = false, fdflags = 0): number {
     const old = this.fds.get(path);
     if (old !== undefined) return old;
     this.call(
@@ -126,7 +131,7 @@ export class GuestIO implements WorkloadIO {
       (create ? 1 : 0) | (directory ? 2 : 0),
       (1n << 29n) - 1n,
       (1n << 29n) - 1n,
-      0,
+      fdflags,
       128,
     );
     const fd = this.view.getUint32(128, true);
@@ -162,9 +167,28 @@ export class GuestIO implements WorkloadIO {
       this.closePath(path);
     }
   }
-  async stat(path: string): Promise<{ size: number }> {
+  /** One O_APPEND open, write and close, as a log writer does. */
+  async append(path: string, bytes: Uint8Array): Promise<void> {
+    const fd = this.open(path, true, false, 1);
+    try {
+      this.bytes.set(bytes, 8192);
+      this.view.setUint32(0, 8192, true);
+      this.view.setUint32(4, bytes.length, true);
+      this.call("fd_write", fd, 0, 1, 128);
+      this.assertTransferred(bytes.length, "write");
+    } finally {
+      this.closePath(path);
+    }
+  }
+  async symlink(target: string, path: string): Promise<void> {
+    const bytes = this.encoder.encode(target);
+    this.bytes.set(bytes, 4096);
+    this.call("path_symlink", 4096, bytes.length, 3, 1024, this.path(path));
+  }
+  /** `directory` is true for a preview1 filetype of 3. */
+  async stat(path: string): Promise<{ size: number; directory: boolean }> {
     this.call("path_filestat_get", 3, 0, 1024, this.path(path), 256);
-    return { size: Number(this.view.getBigUint64(288, true)) };
+    return { size: Number(this.view.getBigUint64(288, true)), directory: this.bytes[272] === 3 };
   }
   async read(path: string, offset = 0, size?: number): Promise<Uint8Array> {
     const fd = this.open(path);
@@ -234,6 +258,15 @@ export class GuestIO implements WorkloadIO {
       } finally {
         this.closePath(path);
       }
+    }
+  }
+  /** fsync a directory, which makes entries renamed or created in it durable. */
+  async syncDirectory(path: string): Promise<void> {
+    const fd = this.open(path, false, true);
+    try {
+      this.call("fd_sync", fd);
+    } finally {
+      this.closePath(path);
     }
   }
   dispose(): void {

@@ -24,6 +24,7 @@ import {
 import { nativeResetReason } from "./webtransport-native.js";
 import {
   snapshotWebTransportAddress,
+  webTransportUrl,
   WEBTRANSPORT_PATH,
   type WebTransportAddressSnapshot,
   type WebTransportBind,
@@ -74,8 +75,8 @@ export function createNativeRelay(
           );
           return endpoint;
         },
-        discovery: (material) => ({
-          url: selected.address.advertisedUrl,
+        discovery: (material, port) => ({
+          url: selected.address.advertisedUrl ?? webTransportUrl(selected.bind.host, port),
           ...(hashMode ? { certificateHashes: [material.hash] } : {}),
         }),
         onEndpointFailure: selected.onEndpointFailure,
@@ -115,6 +116,7 @@ class NativeEndpoint implements ManagedEndpoint {
   private epoch = 0;
   private fenced = false;
   private stopping: Promise<void> | undefined;
+  private stopRequested = false;
   private readonly accepting: Promise<void>;
   private reason: "shutdown" | "certificate-rotation" = "shutdown";
   constructor(
@@ -154,6 +156,11 @@ class NativeEndpoint implements ManagedEndpoint {
   get counters() {
     return Array.from(this.streams, (stream) => stream.counters);
   }
+  port(): number {
+    const address = this.server.address();
+    if (!address) throw new Error("WebTransport endpoint is not bound");
+    return address.port;
+  }
   start(): void {
     this.server.startServer();
   }
@@ -168,7 +175,10 @@ class NativeEndpoint implements ManagedEndpoint {
     for (const session of this.sessions) session.close({ closeCode: 4, reason });
   }
   stop(budget: LifecycleBudget): Promise<void> {
-    this.stopping ??= this.shutdown(budget);
+    this.stopping ??= this.shutdown(budget).catch((error: unknown) => {
+      this.stopping = undefined;
+      throw error;
+    });
     return this.stopping;
   }
   private admitSession(header: Record<string, unknown>): object {
@@ -302,7 +312,8 @@ class NativeEndpoint implements ManagedEndpoint {
       .cleanup(Promise.allSettled(Array.from(this.sessions, (session) => session.closed)), 1000)
       .catch(() => {});
     budget.remaining();
-    this.server.stopServer();
+    if (!this.stopRequested) this.server.stopServer();
+    this.stopRequested = true;
     budget.remaining();
     await budget.cleanup(this.closed, 5000);
     await budget.cleanup(this.accepting);

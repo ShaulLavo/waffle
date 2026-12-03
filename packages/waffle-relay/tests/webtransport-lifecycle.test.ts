@@ -58,6 +58,7 @@ function fixture(
         const native: ManagedEndpoint = {
           ready: ready.promise,
           closed: closed.promise,
+          port: () => 4000 + id,
           start() {
             if (options.failGeneration === id) ready.reject(new Error("bind failed"));
             else if (options.holdReady !== id) ready.resolve();
@@ -73,8 +74,8 @@ function fixture(
         };
         return native;
       },
-      discovery: (certificate) => ({
-        url: "https://127.0.0.1:4433/v1/tcp/wt",
+      discovery: (certificate, port) => ({
+        url: `https://127.0.0.1:${port}/v1/tcp/wt`,
         certificateHashes: [certificate.hash],
       }),
       onEndpointFailure: options.hook,
@@ -111,6 +112,7 @@ test("recycling fences synchronously, coalesces callbacks and publishes one repl
   try {
     await run.owner.ready;
     expect(run.owner.discovery()?.certificateHashes?.[0]?.value).toBe("1");
+    expect(run.owner.discovery()?.url).toBe("https://127.0.0.1:4001/v1/tcp/wt");
     run.tick();
     expect(run.endpoints[0]!.fenced).toBe(true);
     expect(run.owner.discovery()).toBeNull();
@@ -119,6 +121,7 @@ test("recycling fences synchronously, coalesces callbacks and publishes one repl
     expect(run.endpoints.length).toBe(2);
     expect(run.endpoints[0]!.stops).toBe(1);
     expect(run.owner.discovery()?.certificateHashes?.[0]?.value).toBe("2");
+    expect(run.owner.discovery()?.url).toBe("https://127.0.0.1:4002/v1/tcp/wt");
   } finally {
     await run.owner.close();
   }
@@ -161,11 +164,13 @@ test("an unconfirmed close retains ownership and a concurrent close cannot renew
   await until(() => run.endpoints.length === 2);
   run.mono(13000);
   const closing = run.owner.close();
+  expect(run.owner.close()).toBe(closing);
   run.endpoints[1]!.ready.resolve();
   await expect(closing).rejects.toThrow("unsettled");
   expect(run.owner.status().ownedEndpoints).toBe(1);
-  expect(run.owner.close()).toBe(closing);
   run.endpoints[1]!.closed.resolve();
+  await run.owner.close();
+  expect(run.owner.status()).toMatchObject({ state: "closed", ownedEndpoints: 0 });
 });
 test("backward clock jumps rotate without advertising an old or not-yet-valid hash", async () => {
   const run = fixture();
@@ -228,13 +233,18 @@ test("a failure retains its original terminal deadline after serialization relea
   run.endpoints[1]!.ready.reject(new Error("late candidate failure"));
   await run.owner.failure;
   expect(run.owner.status().ownedEndpoints).toBe(1);
-  const started = performance.now();
   const closing = run.owner.close();
-  await expect(closing).rejects.toThrow("deadline");
-  expect(performance.now() - started).toBeLessThan(100);
   expect(run.owner.close()).toBe(closing);
+  // The spent deadline refuses the wait outright. A new one would have waited on the endpoint.
+  await expect(closing).rejects.toMatchObject({
+    cause: { message: "WebTransport lifecycle deadline" },
+  });
+  expect(run.owner.status()).toMatchObject({ state: "failed", ownedEndpoints: 1 });
+  expect(run.endpoints[1]!.stops).toBe(1);
   run.endpoints[1]!.closed.resolve();
   await until(() => run.owner.status().ownedEndpoints === 0);
+  await run.owner.close();
+  expect(run.owner.status().state).toBe("closed");
 });
 
 test("a wall-clock jump during candidate readiness cannot publish an invalid hash", async () => {

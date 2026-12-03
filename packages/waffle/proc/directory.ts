@@ -1,4 +1,5 @@
 import { allocateSharedControl } from "../memory/control.ts";
+import { requireBootstrapClaim, type BootstrapClaimed } from "../core/control/bootstrap-claim.ts";
 import {
   TaggedCells,
   packedControl,
@@ -93,7 +94,7 @@ export function commitDirectoryAdmission(directory: SharedArrayBuffer, version: 
   if (atomicsCompareExchange(word, 0, version, version + INTENT_STEP) !== version)
     throw new ProcessError(ProcessErrno.NOTSUP, "process admission changed during exec");
 }
-export interface DirectoryHandle {
+export interface DirectoryHandle extends BootstrapClaimed {
   readonly directory: SharedArrayBuffer;
   readonly slot: number;
   readonly pid: number;
@@ -214,6 +215,8 @@ function directoryProcessKind(kind: number): ProcessKind {
   return checkedProcessKind(kind);
 }
 export function directoryState(handle: DirectoryHandle, slot = handle.slot) {
+  // A bootstrap's own handle yields no process authority once the broker retired its image.
+  requireBootstrapClaim(handle);
   const raw = row(handle.directory, slot),
     pid = slot === handle.slot ? handle.pid : identity(raw);
   if (!pid || !valid(raw, pid))

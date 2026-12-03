@@ -65,6 +65,8 @@ function vfsKindToWasiKind(kind: NodeKind): FileStat["kind"] {
 
 /** `dev` rides beside the mount-local `ino` so identity checks compare both. */
 export function pathStatToFileStat(stat: PathStat): FileStat & { readonly dev: number } {
+  const procSelf =
+    stat.kind === "symlink" && stat.ino === 2n && stat.version.content.startsWith("proc:c:");
   return {
     kind: vfsKindToWasiKind(stat.kind),
     dev: Number(stat.dev),
@@ -75,6 +77,7 @@ export function pathStatToFileStat(stat: PathStat): FileStat & { readonly dev: n
     mtime: stat.mtimeNs >= 0n ? stat.mtimeNs : 0n,
     ctime: stat.ctimeNs >= 0n ? stat.ctimeNs : 0n,
     mode: stat.mode & 0o7777,
+    ...(procSelf ? { procSelf: true as const } : {}),
   };
 }
 

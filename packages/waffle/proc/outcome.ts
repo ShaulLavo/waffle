@@ -1,4 +1,5 @@
 import { allocateSharedControl } from "../memory/control.ts";
+import { requireBootstrapClaim, type BootstrapClaimed } from "../core/control/bootstrap-claim.ts";
 import { startFailureName, startFailureErrno } from "./start-errno.ts";
 import { ProcessErrno, ProcessError, type ProcessExit } from "./types.ts";
 import {
@@ -31,7 +32,7 @@ import {
   Uint8ArrayConstructor,
 } from "./intrinsics.ts";
 
-export interface OutcomeCellTransfer {
+export interface OutcomeCellTransfer extends BootstrapClaimed {
   type: "outcome-cell";
   buffer: SharedArrayBuffer;
   byteOffset: number;
@@ -40,7 +41,7 @@ export interface OutcomeCellTransfer {
   validity: CellValidity;
   diagnostic?: TaggedCellsTransfer;
 }
-export interface OutcomeWordTransfer {
+export interface OutcomeWordTransfer extends BootstrapClaimed {
   type: "outcome-word";
   buffer: SharedArrayBuffer;
   byteOffset: number;
@@ -153,7 +154,7 @@ export function outcomeWord(source?: OutcomeWord | SharedArrayBuffer): OutcomeWo
   if (isBigInt64Array(source) && typedArrayLength(source) === STANDALONE_WORDS) return source;
   return new BigInt64ArrayConstructor(buffer, offset, STANDALONE_WORDS);
 }
-export function serializeOutcome(source: OutcomeWord): OutcomeTransfer {
+export function serializeOutcome(source: OutcomeWord): OutcomeCellTransfer | OutcomeWordTransfer {
   if (isInstance(source, OutcomeCell))
     return {
       type: "outcome-cell",
@@ -174,6 +175,8 @@ export function serializeOutcome(source: OutcomeWord): OutcomeTransfer {
 }
 export function reviveOutcome(source: OutcomeTransfer): OutcomeWord {
   if (isSharedArrayBuffer(source)) return outcomeWord(source);
+  // Entry commits through this word, so a bootstrap's copy claims its Worker image first.
+  requireBootstrapClaim(source);
   if (source.type === "outcome-word") {
     return outcomeWord(
       new BigInt64ArrayConstructor(source.buffer, source.byteOffset, STANDALONE_WORDS),

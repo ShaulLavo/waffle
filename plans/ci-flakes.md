@@ -315,10 +315,57 @@ engines once. These controls import none of the files PR 788 changes, and every 
 control passed on both engines. Next step: run the `host-storage` controls alone 20 times on one
 core and record the collector's first failure evidence.
 
-Named control seen since: Chromium `host-retry` (job 144089857577 on main 5185e429). The control
-body and teardown passed, then the host collector failed with `TimeoutError: The operation timed
-out.` (`firstFailure.reason: collector-failure`). WebKit `host-retry` passed in the same run. Same
-signature, a different control again; attribution only.
+The `host-retry` failures below looked like this family, but they have their own cause, now fixed
+(next section). The `host-storage` failures here are still open: with that fix applied, the same
+four Chromium controls (`-pass`, `-ordinary`, `-delayed`, `-recovered`) still failed together in
+one of three `host-` runs pinned to 4 cores at load average about 115. Each failed with
+`group-timeout` in the `list` group, followed by `SENTINEL_CHANGED` in `cleanup-finish`.
+
+Lead for the next owner: the family appears whenever two control suites share one machine. Four
+concurrent Chromium suites failed `host-storage-live`, `-late`, `-policy` and `-blocked` in all
+four runs (`Incorrect accepted ledger`, `Actual pre-admission receiver guard was not exercised`).
+Two concurrent `chromium webkit` suites, one on each commit, each failed about 40 controls in the
+same families on both engines, with IndexedDB `NotFoundError` and `Foreign` page errors in
+`cleanup-finish`. One suite alone at the same load passed them. CI runs the Chromium and WebKit
+control processes at the same time, so look for storage or ledger state the two share.
+
+WebKit A/B on 2026-12-03 (PC heavy runner, several WebKit control sets in parallel): the
+`host-storage` controls alone, alternating commits, failed 8 of 15 runs on ff89b4bb and 4 of 15 on
+33d38dc0, mostly `group-timeout` in the `list` group and `Incorrect accepted ledger`. The older
+commit fails at least as often, so PR 801 did not introduce it; the cause is still unknown.
+
+## Host controls collector-failure after teardown, 2026-12-03
+
+Chromium `host-retry` failed on main 5185e429 (job 144089857577) and on PR 821 (job 144273577140).
+The body and teardown passed, then the host collector failed with `TimeoutError: The operation
+timed out.` (`collector-failure`). In the PR 821 evidence, cleanup command 13 (the retirement
+probe) spent 625 ms in `script-dispatch` and command 14 was still there when the 2000 ms teardown
+deadline fired. Those are trivial evaluates that normally return in a few milliseconds.
+
+Cause: the controls pool runs four Chromium controls in one Bun process, and `PlaywrightDriver`
+used Playwright's own result protocol for `script()`. That protocol wraps every array element
+and object field in its own object and decodes them synchronously on the host. `host-array` and
+`host-array-mismatch` return a 196,608-element array, and they are scheduled next to `host-retry`.
+Their decodes block the shared event loop: 354 to 555 ms per stall on 4 cores
+(`taskset -c 0-3`, the `host-` controls), and only while those two controls run, with `host-retry`
+co-scheduled. A full Chromium suite with an event-loop lag monitor showed no other stall of
+100 ms or more. Evaluate replies for the other controls queue behind the decodes while their
+deadline timers still fire, so retirement misses its teardown budget. Synchronous stalls injected
+into the same window do not reproduce the failure, because they also delay the timers.
+
+Reproduction: in one process, run `hostControl("chromium", "retry")` while eight large-result
+`driver.script` calls on two other Chromium drivers start at the moment the host delivers its
+verdict. Alternating commits through the PC heavy runner, the old driver failed 10 of 20 runs:
+6 with the exact CI signature, 2 with `driver-lost` before retirement, and 2 with `heartbeat-lost`.
+The fixed driver failed 1 of 20, with a `list` navigation timeout that happens before the burst
+starts. Unforced `host-` control runs passed on both commits: 40 runs at 4 cores per Chromium and
+WebKit pair, and 24 at 2 cores. The unforced CI rate is too low to measure locally.
+
+Fix: the driver's page function returns `JSON.stringify({ value })` and the host decodes it with
+one native `JSON.parse`. This is the shape WebDriver returns, so local runs now share
+`SafariDriver`'s value semantics. The same array answer takes 16 ms with a 5 ms worst lag,
+against 330 ms and about 160 ms before. On 4 cores, the worst stall in the `host-` controls fell
+from 555 ms to 53 ms. `tests/page-runner/playwright-driver.test.ts` locks the transport.
 
 ## Relay rejected connect skipped pending on WebKit, 2026-12-03
 
@@ -397,3 +444,49 @@ at 08:55:00 and 08:57:20 on 2026-12-03, with an identical stack whose top frame 
 WebTransport download has the same signature. Root-causing it is a separate task, required before
 S4. A one-off `Target crashed` in `g1.client.slow-half-close-webtransport` came from the same 11-run
 loop as the net log; no core was kept for it.
+
+## Relay page navigation timeout on Firefox, 2026-12-03
+
+`packages/waffle/tests/network-browser-runner.ts firefox`, relay phase, failed on the PC with
+`navigation timed out` in the `list` group, once followed by `Process browser resource closure did
+not settle during teardown`. The suite page never said hello, so the relay carried nothing. Running
+the relay phase 12 times per version at load average 20 to 55 failed once each on main 93e73ba0 and
+on the branch that stops the fixture releasing ports, in the same interleaved pair. Passing runs
+took 8 to 35 s. `NetworkDesktopDriver.navigate` fits the foreign page load, the sentinel service
+worker registration and the suite page load into one 20 s navigation budget. No cause is confirmed.
+Next step: record the time of each of those three steps and see which one stalls.
+
+## WebKit browser teardown did not settle, 2026-12-03
+
+PR 800's CI run 47080528309 (job 144162962324) failed WebKit `canonical-ownership` with `Process
+browser resource closure did not settle during teardown`, for both the persistent context and its
+browser. The Playwright log shows `gracefully close start` for that MiniBrowser and no `process did
+exit` before the run reported, while every other WebKit browser in the run exited about 60 ms after
+its close began. The control only creates and removes one OPFS directory in a plain page; it starts
+no Waffle runtime, so PR 801 (process-tree labels) is not on its path.
+
+Not reproduced locally: 200 + 200 runs of `canonical-ownership` alone on main and ff89b4bb under load,
+300 standalone WebKit persistent-context closes after the same OPFS create and remove (0 stalls,
+close p99 2.3 s, max 2.7 s), and the full WebKit control set on main, 33d38dc0 and ff89b4bb. In
+Playwright 1.64.1 a second `close()` waits on the same graceful close and never escalates to a
+kill, and its forced kill (`killForTests`) is internal. Next step if it recurs: capture the
+MiniBrowser, WebKitNetworkProcess and WebKitWebProcess tree (`ps --forest`, `wchan`) when a close
+passes its bound.
+
+The same message did reproduce locally once, in `worker-capability-verification-slow-native-close`
+on 33d38dc0, with a different and confirmed cause. That control padded `context.close` by sleeping
+4.25 s before the real close, inside the driver's 5 s per-resource bound, leaving 0.75 s for
+WebKit to exit; WebKit took 0.754 s. Fixed by the PR that adds this entry: the padding now runs
+after the real close and covers only the remainder, so the total stays 4.25 s unless WebKit itself
+needs longer.
+
+## Network translator download stall, 2026-12-03
+
+`tooling/network-translator.test.ts` timed out at 30 s in run 47081667213 with one of its two
+`bun install` processes silent. A loop of the two installs on a hosted runner (run 47089478157)
+stalled 2 of 500: one connection to registry.npmjs.org got no reply to its TLS handshake (done
+after 64 s), another stopped after 19 KB of the 23 MB tarball (done after 421 s). Both processes
+were idle in the kernel. Bun retries a failed download but waits out a 300 s idle timeout first.
+Fixed in [PR 821](https://github.com/ShaulLavo/waffle/pull/821): the pinned install uses a 10 s
+idle timeout unless `BUN_CONFIG_HTTP_IDLE_TIMEOUT` is set, and a test with a loopback registry
+that stops sending covers the retry.

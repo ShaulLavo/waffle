@@ -408,7 +408,8 @@ the order still removes the race for any guest that polls.
 With the new order the direct-worker crash case is rarer but not gone: 1 of 10 stressed WebKit
 runs still crashed the page in the 4-page polling case (600 stops; 5 of 5 crashed with
 `terminate()` right after the stop word). There `terminate()` lands after the worker posted that
-its guest left, so the remaining crash is not a racing guest loop; its cause is open. The broker
+its guest left, so the remaining crash is not a racing guest loop. Cause found 2026-12-03: see
+"Shared grow during teardown" below. The broker
 test (real runtime, throwing stop) passed 13 of 13 stressed WebKit runs. iOS Safari 26.5 (C4D2
 simulator, 2026-11-17): the direct-worker case passed 60 of 60 polling stops at 4 pages (every
 exit proven, median 1.48 ms after `terminate()`), and the broker test passed 120 of 120
@@ -419,8 +420,21 @@ Seen in CI (2026-11-19): main run 44459103051 (commit ddf5fdc0), job `browser (s
 04:40:33, then nothing until `{"engine":"webkit","crash":true}` at 04:41:20 during the 4-page
 polling case (`stoppingCases`), and `page.evaluate` failed with "Target page, context or browser
 has been closed". The 1-page polling case took under 1 s. The rest of the suite passed. Locally
-(PC, Playwright WebKit 27.2) the runner passed with 6 and with 30 repetitions. This is the open
-crash above, not a test timing bug; the test should not be loosened to hide it.
+(PC, Playwright WebKit 27.2) the runner passed with 6 and with 30 repetitions.
+
+Shared grow during teardown (2026-12-03). Playwright 1.64.1's WebKit (build 2370) segfaults when a
+shared `WebAssembly.Memory` grows while a terminated worker's heap is being destroyed: the grow
+reloads each importing instance's cache through its `JSWebAssemblyMemory` wrapper, which the dying
+heap may have swept already. The keeper's grow right after `terminate()` did exactly that. A page
+without Waffle reproduces it, also when it waits for the guest to leave before `terminate()`
+(`/work/reports/upstream-bugs/webkit-shared-grow-gc-20261203/`). Upstream fixed it on 2026-11-19
+([330591](https://bugs.webkit.org/show_bug.cgi?id=330591)); build 2405 did not crash.
+
+The busy cases now commit the keeper's chunk before the worker starts and fail if the memory grows
+after `terminate()`. This keeps the quarantine and stray-write checks and removes only the grow
+that the engine cannot survive. The product has no such avoidance: with a growable group memory, a
+sibling that grows while a killed member's worker is being torn down can still crash the page on an
+unfixed WebKit, and a page has no signal for the end of that teardown.
 
 Cost (known and accepted, correctness over memory). A busy guest that never polls keeps its chunks
 and held regions withheld until its group ends (for a group that never ends, until the page

@@ -3,9 +3,12 @@ export type InodeId = bigint;
 export type MountId = string;
 export type VolumeId = string;
 export type FileIdentity = string;
-type ContentVersion = string;
-type MetadataVersion = string;
-type NamespaceVersion = string;
+/** @public A package entry exports it because public signatures name it. */
+export type ContentVersion = string;
+/** @public A package entry exports it because public signatures name it. */
+export type MetadataVersion = string;
+/** @public A package entry exports it because public signatures name it. */
+export type NamespaceVersion = string;
 
 export const NAME_MAX = 255;
 export const PATH_MAX = 4096;
@@ -76,7 +79,8 @@ export interface CommitReceipt {
   readonly throughMutation: bigint;
 }
 
-interface VolatileBarrier {
+/** @public A package entry exports it because public signatures name it. */
+export interface VolatileBarrier {
   readonly kind: "volatile";
   readonly throughMutation: bigint;
 }
@@ -119,7 +123,7 @@ export const ROOT_CALLER: CallerContext = Object.freeze({
 });
 
 export interface OpenOptions {
-  readonly access: "read" | "write" | "readwrite";
+  readonly access: "read" | "write" | "readwrite" | "search";
   readonly create?: boolean;
   readonly exclusive?: boolean;
   readonly truncate?: boolean;

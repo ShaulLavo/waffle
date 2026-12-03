@@ -124,12 +124,21 @@ async function install(directory: string, signal?: AbortSignal): Promise<void> {
     [process.execPath, "install", "--frozen-lockfile", "--ignore-scripts", "--backend=copyfile"],
     {
       cwd: directory,
+      // A registry connection sometimes goes silent. Bun retries that download, but only after
+      // five idle minutes by default. Body bytes reset the timer, so a slow download continues.
+      // An explicit value stays: a slow mirror or proxy may need longer to send its headers.
+      env: {
+        ...process.env,
+        BUN_CONFIG_HTTP_IDLE_TIMEOUT: process.env.BUN_CONFIG_HTTP_IDLE_TIMEOUT ?? "10",
+      },
       signal,
       stdout: "inherit",
       stderr: "inherit",
     },
   );
-  if ((await child.exited) !== 0) throw new Error("Pinned network translator installation failed");
+  const code = await child.exited;
+  signal?.throwIfAborted();
+  if (code !== 0) throw new Error("Pinned network translator installation failed");
 }
 export async function publishNetworkTranslator(
   temporary: string,
