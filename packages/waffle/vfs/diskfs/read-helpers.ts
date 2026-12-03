@@ -163,7 +163,6 @@ export async function readDiskDataBlock(
 async function prefetchDiskBlocks(
   host: DiskReadHelperHost,
   pbns: readonly bigint[],
-  pinnedPending: ReadonlyMap<bigint, Uint8Array> | undefined,
 ): Promise<Map<bigint, Uint8Array> | undefined> {
   if (!host.disk.readBatch || pbns.length < 2) return undefined;
   const missingPbns: bigint[] = [];
@@ -171,9 +170,7 @@ async function prefetchDiskBlocks(
   for (const pbn of pbns) {
     if (seen.has(pbn)) continue;
     seen.add(pbn);
-    if (pinnedPending?.has(pbn) || host.pendingBlocks.has(pbn) || host.dataCache.has(pbn)) {
-      continue;
-    }
+    if (host.pendingBlocks.has(pbn) || host.dataCache.has(pbn)) continue;
     missingPbns.push(pbn);
   }
   if (missingPbns.length < 2) return undefined;
@@ -214,7 +211,7 @@ export async function readDiskFileRange(
     into.set(node.inlineData.subarray(start, start + toRead), 0);
     return toRead;
   }
-  await readDiskPagedRange(host, node.ino, fileBlocksRoot, offset, into, toRead, undefined);
+  await readDiskPagedRange(host, node.ino, fileBlocksRoot, offset, into, toRead);
   return toRead;
 }
 
@@ -225,7 +222,6 @@ async function readDiskPagedRange(
   offset: bigint,
   into: Uint8Array,
   length: number,
-  pinnedPending: ReadonlyMap<bigint, Uint8Array> | undefined,
 ): Promise<void> {
   const startPage = offset / BLOCK_SIZE_BIG;
   const endPage = (offset + BigInt(length) - 1n) / BLOCK_SIZE_BIG;
@@ -233,7 +229,7 @@ async function readDiskPagedRange(
     const pageOff = Number(offset % BLOCK_SIZE_BIG);
     const rawRef = await host.btree.getRaw(fileBlocksRoot, encodeFileBlockKey(ino, startPage));
     if (rawRef) {
-      const block = await readDiskDataBlock(host, decodeFileBlock(rawRef).ref, pinnedPending);
+      const block = await readDiskDataBlock(host, decodeFileBlock(rawRef).ref);
       into.set(block.subarray(pageOff, pageOff + length), 0);
     } else {
       into.fill(0, 0, length);
@@ -254,7 +250,7 @@ async function readDiskPagedRange(
     pageRefs.set(idx, ref);
     pbnsToPrefetch.push(ref.pbn);
   }
-  const prefetched = await prefetchDiskBlocks(host, pbnsToPrefetch, pinnedPending);
+  const prefetched = await prefetchDiskBlocks(host, pbnsToPrefetch);
 
   let written = 0;
   let pos = offset;
@@ -272,7 +268,7 @@ async function readDiskPagedRange(
     const fastBlock = prefetched?.get(ref.pbn);
     const block = fastBlock
       ? (verifyDataBlock(fastBlock, ref), fastBlock)
-      : await readDiskDataBlock(host, ref, pinnedPending);
+      : await readDiskDataBlock(host, ref);
     into.set(block.subarray(pageOff, pageOff + chunk), written);
     written += chunk;
     pos += BigInt(chunk);
@@ -310,7 +306,6 @@ export async function warmDiskMetadataTrees(
     await prefetchDiskBlocks(
       host,
       batchRefs.map((r) => r.pbn),
-      undefined,
     );
     if (remaining <= 0) break;
     frontier = await collectNextMetadataFrontier(host.btree, batchRefs, remaining);

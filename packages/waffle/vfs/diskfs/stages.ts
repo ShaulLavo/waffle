@@ -428,7 +428,7 @@ export interface DiskfsStageCommitResult {
 
 /** What committing a stage needs from the volume beyond the stage host. */
 export interface DiskfsStageCommitHost {
-  stageHost(): DiskfsStageHost;
+  readonly stages: DiskfsStageHost;
   withOpRollback<T>(fn: () => Promise<T>): Promise<T>;
   tryGetInodeRecord(ino: InodeId): Promise<InodeRecord | undefined>;
   finishCommit(durable: boolean): Promise<CommitReceipt>;
@@ -443,13 +443,13 @@ export async function commitDiskFileStage(
   name: Uint8Array,
   options: StageCommitOptions & { readonly durable?: boolean },
 ): Promise<DiskfsStageCommitResult> {
-  const stages = host.stageHost();
+  const { stages } = host;
   if (stage.closed || !stages.activeStages.has(stage.stageId)) {
     throw new VfsErrnoError(Errno.EBADF, "FileStage is closed");
   }
   const idempotent = await checkIdempotentStageReceipt(stages, stage, parentIno, name, options);
   if (idempotent) {
-    await host.withOpRollback(() => cleanupFileStage(host.stageHost(), stage));
+    await host.withOpRollback(() => cleanupFileStage(stages, stage));
     const current = await host.tryGetInodeRecord(idempotent.targetIno);
     const matchesVersion =
       current !== undefined &&
@@ -466,9 +466,9 @@ export async function commitDiskFileStage(
     };
   }
   const committedStage = await host.withOpRollback(() =>
-    applyStageCommitMutations(host.stageHost(), stage, parentIno, name, options),
+    applyStageCommitMutations(stages, stage, parentIno, name, options),
   );
-  host.stageHost().markDirty();
+  stages.markDirty();
   const receipt = await host.finishCommit(options.durable !== false);
   // Only clear stage state AFTER mutation (and optional durable barrier) succeeds
   stage.tailUsed = 0;

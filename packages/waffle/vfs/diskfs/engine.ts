@@ -818,7 +818,7 @@ export class DiskfsDriver implements FilesystemDriver {
 
   private stageCommitHost(): DiskfsStageCommitHost {
     return {
-      stageHost: () => this.stageHost(),
+      stages: this.stageHost(),
       withOpRollback: (fn) => this.withOpRollback(fn),
       tryGetInodeRecord: async (ino) => {
         const node = await this.inodeCache.load(this.btree, this.roots.inodes, ino);
