@@ -7,16 +7,22 @@ const deadline = 140;
 const restarted = "absolute deadline restarted after an early wake";
 const invalid = "deadline wait requested a non-finite or negative timeout";
 
+const quiet = { sequence: 4, filesystem: 7, network: 2, process: 1 };
+
 function call(
   startedAt: number,
   waits: readonly [timeout: number, returnedAt: number][],
   result: DeadlineCall["result"],
   returnedAt: number,
+  seen: Partial<Pick<DeadlineCall, "after" | "disposed">> = {},
 ): DeadlineCall {
   return {
     startedAt,
+    observed: quiet,
     result,
     returnedAt,
+    after: seen.after ?? quiet,
+    disposed: seen.disposed ?? false,
     waits: Array.from(waits, ([timeout, at]) => ({ timeout, returnedAt: at })),
   };
 }
@@ -29,7 +35,7 @@ test("an early wake followed by a wait for the rest of the deadline passes", () 
   expect(deadlineFailure(deadline, calls)).toBeNull();
 });
 
-test("a correct wait the OS wakes 130 ms late passes", () => {
+test("a correct wait the OS wakes 90 ms after the deadline passes", () => {
   expect(deadlineFailure(deadline, [call(0.2, [[139.7, 230]], "ok", 230.1)])).toBeNull();
 });
 
@@ -45,12 +51,28 @@ test("a guest scheduled only after the deadline may time out without a native wa
 
 test("news published while the guest was paused may return without a native wait", () => {
   // The loop guard read 89 ms; the timer published during a pause; the guest resumed at 141 ms.
-  expect(deadlineFailure(deadline, [call(141, [], "not-equal", 141.1)])).toBeNull();
-  expect(deadlineFailure(deadline, [call(10, [], "not-equal", 10.1)])).toBeNull();
+  const news = { after: { ...quiet, network: 3 } };
+  expect(deadlineFailure(deadline, [call(141, [], "not-equal", 141.1, news)])).toBeNull();
+  expect(deadlineFailure(deadline, [call(10, [], "not-equal", 10.1, news)])).toBeNull();
+  const wake = { after: { ...quiet, sequence: 5 } };
+  expect(deadlineFailure(deadline, [call(10, [], "not-equal", 10.1, wake)])).toBeNull();
 });
 
-test("a closed set may return without a native wait", () => {
-  expect(deadlineFailure(deadline, [call(10, [], "closed", 10.1)])).toBeNull();
+test('"not-equal" without a native wait or a sampled change fails', () => {
+  // Held mode: nothing was published, yet the call claimed news and the next call parked.
+  const calls = [call(0.5, [], "not-equal", 0.6), call(2, [[137, 141.1]], "timed-out", 141.1)];
+  expect(deadlineFailure(deadline, calls)).toBe(
+    'deadline wait returned "not-equal" without parking',
+  );
+});
+
+test("a disposed set may return closed without a native wait", () => {
+  expect(deadlineFailure(deadline, [call(10, [], "closed", 10.1, { disposed: true })])).toBeNull();
+});
+
+test('"closed" without a native wait on an open set fails', () => {
+  const calls = [call(0.5, [], "closed", 0.6), call(2, [[137, 141.1]], "timed-out", 141.1)];
+  expect(deadlineFailure(deadline, calls)).toBe('deadline wait returned "closed" without parking');
 });
 
 test("a call that reports a wake or an early timeout without parking fails", () => {

@@ -196,8 +196,11 @@ async function run(
       const returnedAt = performance.now();
       const call: DeadlineCall = {
         startedAt,
+        observed: sample,
         result,
         returnedAt,
+        after: set.sample(),
+        disposed: set.disposed,
         waits: recordedWaits.slice(first),
       };
       const failure = deadlineFailure(deadline, [call]);
