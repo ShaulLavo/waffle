@@ -23,11 +23,20 @@ function recordedPid(path: string): number | undefined {
   const pid = existsSync(path) ? Number(readFileSync(path, "utf8")) : 0;
   return Number.isSafeInteger(pid) && pid > 1 ? pid : undefined;
 }
+function killQuietly(pid: number): void {
+  try {
+    process.kill(pid, "SIGKILL");
+  } catch {}
+}
 /** Signals the recorded child, if any, and forgets it. */
 function stopRecordedChild(signal: (pid: number) => void): void {
   const pid = childPid;
   childPid = undefined;
   if (pid !== undefined) signal(pid);
+}
+/** Where the fake tar for case `name` always records its real pid, for teardown only. */
+function tarOwner(name: string): string {
+  return join(scratch, `bin-${name}`, "tar.owner");
 }
 /**
  * Runs a layer read against a fake tar that records `pidSource` in tar.pid and then emits bytes
@@ -39,7 +48,7 @@ async function liveTarCase(name: string, pidSource: string): Promise<void> {
   const pidFile = join(bin, "tar.pid");
   writeFileSync(
     join(bin, "tar"),
-    `#!${process.execPath}\nimport {writeFileSync} from 'node:fs';writeFileSync(${JSON.stringify(pidFile)},${pidSource});process.stdout.write(Buffer.from([31,139,1,2,3,4,5,6,7,8,9,10,11,12,13,14]));setInterval(()=>{},1000);\n`,
+    `#!${process.execPath}\nimport {writeFileSync} from 'node:fs';writeFileSync(${JSON.stringify(tarOwner(name))},String(process.pid));writeFileSync(${JSON.stringify(pidFile)},${pidSource});process.stdout.write(Buffer.from([31,139,1,2,3,4,5,6,7,8,9,10,11,12,13,14]));setInterval(()=>{},1000);\n`,
     { mode: 0o755 },
   );
   process.env.PATH = bin;
@@ -172,21 +181,32 @@ try {
     );
   });
   await control(async () => {
-    await liveTarCase("live", "String(process.pid)");
-    assert.ok(childPid);
-    assert.throws(() => process.kill(childPid!, 0), { code: "ESRCH" });
-    childPid = undefined;
+    try {
+      await liveTarCase("live", "String(process.pid)");
+      assert.ok(childPid);
+      assert.throws(() => process.kill(childPid!, 0), { code: "ESRCH" });
+      childPid = undefined;
+    } finally {
+      // Reached with a recorded pid only when the case failed, so tar may still be running.
+      stopRecordedChild(killQuietly);
+    }
   });
   await control(async () => {
-    await liveTarCase("empty", '""');
     const requested: number[] = [];
-    stopRecordedChild((pid) => requested.push(pid));
+    try {
+      await liveTarCase("empty", '""');
+    } finally {
+      stopRecordedChild((pid) => requested.push(pid));
+      // tar.pid is empty on purpose, so stop a tar left running by a failed case through its owner file.
+      const owner = recordedPid(tarOwner("empty"));
+      if (owner !== undefined) killQuietly(owner);
+    }
     assert.deepEqual(requested, [], "an empty tar.pid must not request a signal");
     console.log("PASS empty tar.pid requests no signal");
   });
 } finally {
   process.env.PATH = oldPath;
-  stopRecordedChild((pid) => process.kill(pid, "SIGKILL"));
+  stopRecordedChild(killQuietly);
   rmSync(scratch, { recursive: true, force: true });
 }
 assert.equal(errors.length, 0, errors.map(String).join("\n"));
