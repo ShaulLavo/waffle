@@ -685,15 +685,14 @@ async function streamWriteToOfd(
     );
   }
   const useAppend = explicitOffset === undefined && (shared.append || forceAppend);
-  const baseOffset = useAppend
-    ? (await shared.mount.driver.getattr(caller, shared.inode)).size
-    : (explicitOffset ?? shared.offset);
+  let baseOffset = explicitOffset ?? shared.offset;
   let totalAccepted = 0;
   let lastApplied: AppliedMutation | undefined;
   const earlierPrefixes: EarlierWritePrefixes | undefined = shared.syncOnWrite ? [] : undefined;
 
   while (true) {
     const afterWrite = earlierPrefixes ? lastApplied?.writeWatermark : undefined;
+    const append = useAppend && totalAccepted === 0;
     let chunk;
     let applied;
     try {
@@ -704,7 +703,7 @@ async function streamWriteToOfd(
         inode: shared.inode,
         offset: baseOffset + BigInt(totalAccepted),
         bytes: chunk,
-        append: false,
+        append,
         afterWrite,
       });
     } catch (err) {
@@ -712,6 +711,7 @@ async function streamWriteToOfd(
       throw err;
     }
     const count = applied.bytesWritten ?? 0;
+    if (append && applied.newOffset !== undefined) baseOffset = applied.newOffset - BigInt(count);
     if (
       earlierPrefixes &&
       afterWrite &&
