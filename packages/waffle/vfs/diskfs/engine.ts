@@ -86,6 +86,7 @@ import {
   cacheDiskDataBlock,
   detachDiskDirEntry,
   mergeNestedUndoLog,
+  prefetchDiskBlocks,
   revertPendingBlockUndo,
   readDiskDataBlock,
   readDiskDirectoryPage,
@@ -389,8 +390,13 @@ export class DiskfsDriver implements FilesystemDriver {
     startPage: bigint,
     pageCount: number,
   ): Promise<readonly Uint8Array[]> {
-    return readPinnedRevisionPages(this.revisions, revision, startPage, pageCount, (ref, pinned) =>
-      this.readDataBlock(ref, pinned),
+    return readPinnedRevisionPages(
+      this.revisions,
+      revision,
+      startPage,
+      pageCount,
+      (ref, pinned) => this.readDataBlock(ref, pinned),
+      (pbns, pinned) => prefetchDiskBlocks(this.readHelperHost(), pbns, pinned),
     );
   }
 

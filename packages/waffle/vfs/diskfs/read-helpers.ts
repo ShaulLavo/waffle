@@ -159,7 +159,7 @@ export async function readDiskDataBlock(
   return raw;
 }
 
-async function prefetchDiskBlocks(
+export async function prefetchDiskBlocks(
   host: DiskReadHelperHost,
   pbns: readonly bigint[],
   pinnedPending: ReadonlyMap<bigint, Uint8Array> | undefined,

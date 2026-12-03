@@ -1,9 +1,9 @@
 import { Errno, VfsErrnoError } from "../errno.js";
 import { BLOCK_SIZE, type ContentRoot, type InodeId } from "../types.js";
 import { CowBTree } from "./btree.js";
-import { decodeFileBlock, type DiskInode } from "./codec.js";
+import { decodeFileBlock, verifyDataBlock, type DiskInode } from "./codec.js";
 import type { PhysicalRef } from "./format.js";
-import { encodeFileBlockKey } from "./keys.js";
+import { decodeFileBlockPage, encodeFileBlockKey, encodeFileBlockPrefix } from "./keys.js";
 
 /** Read-only lease over one file revision, including uncommitted blocks it references. */
 export interface PinnedDiskRevision {
@@ -109,16 +109,72 @@ export async function readPinnedRevisionPages(
   startPage: bigint,
   pageCount: number,
   readDataBlock: ReadPinnedDataBlock,
+  prefetch?: PrefetchPinnedBlocks,
 ): Promise<readonly Uint8Array[]> {
   const pinned = revisions.get(revision.revisionToken);
   if (!pinned || pinned.inode !== revision.inode) {
     throw new VfsErrnoError(Errno.ESTALE, "Revision lease is not active");
+  }
+  if (prefetch && pageCount >= 2 && pinned.inlineData === undefined) {
+    return readPinnedRevisionRun(pinned, startPage, pageCount, readDataBlock, prefetch);
   }
   const out: Uint8Array[] = [];
   for (let i = 0; i < pageCount; i++) {
     out.push(await readPinnedRevisionPage(pinned, startPage + BigInt(i), readDataBlock));
   }
   return out;
+}
+
+/** Fetch the given PBNs that are not already in memory in one storage request. */
+export type PrefetchPinnedBlocks = (
+  pbns: readonly bigint[],
+  pinnedPending: ReadonlyMap<bigint, Uint8Array>,
+) => Promise<ReadonlyMap<bigint, Uint8Array> | undefined>;
+
+/** One B+tree range scan for the run's block refs, then one batched read for the misses. */
+async function readPinnedRevisionRun(
+  pinned: PinnedDiskRevision,
+  startPage: bigint,
+  pageCount: number,
+  readDataBlock: ReadPinnedDataBlock,
+  prefetch: PrefetchPinnedBlocks,
+): Promise<readonly Uint8Array[]> {
+  const endPage = startPage + BigInt(pageCount - 1);
+  const afterKey = startPage > 0n ? encodeFileBlockKey(pinned.inode, startPage - 1n) : undefined;
+  const scanned = await pinned.btree.scanPrefix(
+    pinned.fileBlocksRoot,
+    encodeFileBlockPrefix(pinned.inode),
+    afterKey,
+    pageCount,
+  );
+  const refs = new Map<bigint, PhysicalRef>();
+  for (const entry of scanned) {
+    const idx = decodeFileBlockPage(entry.key);
+    if (idx > endPage) break;
+    refs.set(idx, decodeFileBlock(entry.value).ref);
+  }
+  const fetched = await prefetch(
+    Array.from(refs.values(), (ref) => ref.pbn),
+    pinned.pinnedPending,
+  );
+  const out: Uint8Array[] = [];
+  for (let i = 0; i < pageCount; i++) {
+    out.push(await pinnedRunPage(pinned, refs.get(startPage + BigInt(i)), fetched, readDataBlock));
+  }
+  return out;
+}
+
+async function pinnedRunPage(
+  pinned: PinnedDiskRevision,
+  ref: PhysicalRef | undefined,
+  fetched: ReadonlyMap<bigint, Uint8Array> | undefined,
+  readDataBlock: ReadPinnedDataBlock,
+): Promise<Uint8Array> {
+  if (!ref) return new Uint8Array(BLOCK_SIZE);
+  const fast = fetched?.get(ref.pbn);
+  if (!fast) return new Uint8Array(await readDataBlock(ref, pinned.pinnedPending));
+  verifyDataBlock(fast, ref);
+  return new Uint8Array(fast);
 }
 
 async function readPinnedRevisionPage(
