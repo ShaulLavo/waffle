@@ -387,23 +387,6 @@ export class VfsGuestClient {
     this.unwrapSimple(await this.runSimpleAsync(VfsOpcode.CLOSE, 0, BigInt(fd), 0n, 0n, EMPTY));
   }
 
-  /** Async `EXPORT_FD`: a transfer token that holds its own reference to `fd`'s open description. */
-  async exportFd(fd: number): Promise<bigint> {
-    const res = await this.runSimpleAsync(VfsOpcode.EXPORT_FD, 0, BigInt(fd), 0n, 0n, EMPTY);
-    return this.unwrapSimple(res).res;
-  }
-
-  async discardFd(transferId: bigint): Promise<void> {
-    this.unwrapSimple(
-      await this.runSimpleAsync(VfsOpcode.DISCARD_FD, 0, transferId, 0n, 0n, EMPTY),
-    );
-  }
-
-  async importFd(transferId: bigint): Promise<number> {
-    const res = await this.runSimpleAsync(VfsOpcode.IMPORT_FD, 0, transferId, 0n, 0n, EMPTY);
-    return Number(this.unwrapSimple(res).res);
-  }
-
   async appendFd(fd: number, data: Uint8Array): Promise<AppendResult> {
     const iovecs = [data];
     return this.withLaneAsync(async (inc) =>

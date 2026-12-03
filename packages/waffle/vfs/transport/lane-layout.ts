@@ -137,9 +137,7 @@ export const VfsOpcode = {
   WATCH_OPEN: 61,
   WATCH_READ: 62,
   WATCH_CLOSE: 63,
-  EXPORT_FD: 64,
-  IMPORT_FD: 65,
-  DISCARD_FD: 66,
+  // 64-66 were the retired cross-process fd transfer opcodes.
   BIND_SOCKET_AT: 67,
   CONNECT_SOCKET_AT: 68,
 } as const;

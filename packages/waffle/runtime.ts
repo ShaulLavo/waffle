@@ -136,7 +136,6 @@ export type RuntimeFilesystem = Omit<
   | "detachSibling"
   | "beginRuntimeDispose"
   | "stopWatches"
-  | "discardFd"
   | "mounts"
   | "createViewPort"
 >;
@@ -348,6 +347,7 @@ const processCapabilities = {
   adoptRoot: "async",
   adoptRuntimeRoot: "async",
   processOwner: "method",
+  admitted: "async",
   revokeRuntimeProcess: "method",
   runtimeMessage: "async",
   rejectRuntimeMessage: "method",
@@ -1007,7 +1007,6 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
             exitSpawned: (pid) => filesystem.exitSpawned(pid),
             bindSpawnPort: (port) => filesystem.bindSpawnPort(port),
             fenceSpawnPort: (tag) => filesystem.fenceSpawnPort(tag),
-            discardFd: (transferId) => filesystem.discardFd(transferId),
           },
           identities,
           registry: activeRegistry,

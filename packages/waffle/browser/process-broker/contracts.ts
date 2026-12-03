@@ -71,7 +71,6 @@ export interface ProcessFilesystem {
   revoke(identity: FilesystemIdentity): void;
   reap(identity: FilesystemIdentity): void;
   quiesce(identity: FilesystemIdentity): Promise<void>;
-  discardFd?(transferId: bigint): void;
   sweep?(): void;
 }
 export interface ProcessController {

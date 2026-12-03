@@ -2,7 +2,7 @@ import { releaseDirectoryStampUnit } from "../../proc/directory.js";
 import type { OwnerLaunchPayload } from "../../proc/owner/spawn.js";
 import { ProcessErrno, ProcessError, type SpawnRequest } from "../../proc/types.js";
 import type { SpawnReceipt } from "../../proc/worker-broker.js";
-import type { WorkerProcessTransport } from "../../proc/worker-client.js";
+import { workerProcessState, type WorkerProcessTransport } from "../../proc/worker-client.js";
 import type { VfsIdentity as FilesystemIdentity } from "../../vfs/runtime-bridge.js";
 import type { ProcessFilesystem, StagedSuccessor } from "./contracts.js";
 
@@ -17,9 +17,18 @@ export interface SpawnReceiptsHost {
     request: SpawnRequest,
     receipt: SpawnReceipt,
   ): Promise<void>;
+  /** The executable as the parent image's launch names it. */
+  executableName(parentPid: number, executable: string): string;
+  /** True once the page registered `pid` or settled its rejection as a start failure. */
+  settled(pid: number): boolean;
   /** Release the child-side pipe and PTY references a dropped payload carries. */
   discard(token: unknown): void;
   report(error: unknown): void;
+}
+
+interface Waiter {
+  resolve(): void;
+  reject(error: unknown): void;
 }
 
 interface Received {
@@ -36,6 +45,9 @@ interface Received {
  */
 export class SpawnReceipts {
   private readonly received = new Map<number, Received>();
+  /** Receipts in progress by process pid, for `admitted`. */
+  private readonly byPid = new Map<number, Received>();
+  private readonly waiters = new Map<number, Waiter[]>();
 
   constructor(private readonly host: SpawnReceiptsHost) {}
 
@@ -46,12 +58,40 @@ export class SpawnReceipts {
   /** Synchronous: the received set names the child before this task yields. */
   receive(payload: OwnerLaunchPayload): void {
     const entry: Received = { payload, released: false };
+    const pid = payload.transport.pid;
     this.received.set(payload.vfsPid, entry);
-    if (!this.host.open()) {
-      entry.settled = this.drop(entry);
-      return;
-    }
-    entry.settled = this.admit(entry).catch((error: unknown) => this.host.report(error));
+    this.byPid.set(pid, entry);
+    const settled = this.host.open()
+      ? this.admit(entry).catch((error: unknown) => this.host.report(error))
+      : this.drop(entry);
+    entry.settled = settled.finally(() => {
+      if (this.byPid.get(pid) === entry) this.byPid.delete(pid);
+      for (const waiter of this.takeWaiters(pid)) waiter.resolve();
+    });
+  }
+
+  /**
+   * Resolves once the page has registered the spawned child `pid`, or settled its refusal as a
+   * start failure. An embedder that spawned from the page awaits this before using the child's
+   * supervisor record: the owner's reply can reach it before the launch payload does.
+   */
+  admitted(pid: number): Promise<void> {
+    const entry = this.byPid.get(pid);
+    if (entry?.settled) return entry.settled;
+    if (this.host.settled(pid)) return Promise.resolve();
+    if (!this.host.open())
+      return Promise.reject(new ProcessError(ProcessErrno.SRCH, "process admission is closed"));
+    const waiter = Promise.withResolvers<void>();
+    const waiters = this.waiters.get(pid);
+    if (waiters) waiters.push(waiter);
+    else this.waiters.set(pid, [waiter]);
+    return waiter.promise;
+  }
+
+  private takeWaiters(pid: number): Waiter[] {
+    const waiters = this.waiters.get(pid) ?? [];
+    this.waiters.delete(pid);
+    return waiters;
   }
 
   /**
@@ -61,6 +101,9 @@ export class SpawnReceipts {
   async fence(): Promise<void> {
     await Promise.allSettled(Array.from(this.received.values(), (entry) => entry.settled));
     await Promise.allSettled(Array.from(this.received.values(), (entry) => this.drop(entry)));
+    const closed = new ProcessError(ProcessErrno.SRCH, "process admission is closed");
+    for (const pid of Array.from(this.waiters.keys()))
+      for (const waiter of this.takeWaiters(pid)) waiter.reject(closed);
   }
 
   private async admit(entry: Received): Promise<void> {
@@ -74,8 +117,15 @@ export class SpawnReceipts {
         filesystem: filesystem.identity,
       };
     });
+    // The admission or the cleanup below joins it; nothing else may observe its rejection.
+    attached.catch(() => {});
+    const parentPid = workerProcessState(payload.transport).parentPid;
+    const request = {
+      ...payload.request,
+      executable: this.host.executableName(parentPid, payload.request.executable),
+    };
     try {
-      await this.host.admit(payload.transport, payload.request, {
+      await this.host.admit(payload.transport, request, {
         attached,
         registered: () => {
           registered = true;

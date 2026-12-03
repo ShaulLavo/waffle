@@ -87,6 +87,8 @@ import type {
 
 interface RuntimeChild {
   readonly generation: number;
+  /** The launch's executable alias, applied to this image's spawns at page receipt. */
+  readonly executableName?: (name: string) => string;
   operationCapture?: number;
   readonly transport: WorkerProcessTransport;
   readonly launch: ImageLaunch;
@@ -196,11 +198,7 @@ interface ImageHost {
   watch(): void;
   report(error: unknown): void;
   runtimeMessage(message: WorkerProcessMessage, pid: number): Promise<void>;
-  rejectRuntimeMessage(
-    message: WorkerProcessMessage,
-    pid: number,
-    reason: ProcessAdmissionEvent["reason"],
-  ): void;
+  rejectRuntimeMessage(message: WorkerProcessMessage, pid: number): void;
 }
 
 /** Owns each incarnation from local acquisition through its exact physical stop. */
@@ -228,6 +226,12 @@ export class ProcessImages {
 
   has(pid: number): boolean {
     return this.children.has(pid);
+  }
+
+  /** A spawn's executable as the parent image's launch names it. */
+  executableName(parentPid: number, executable: string): string {
+    const name = this.children.get(parentPid)?.executableName;
+    return name ? name(executable) : executable;
   }
 
   get size(): number {
@@ -726,6 +730,7 @@ export class ProcessImages {
       network: options.network,
       graphics: options.graphics,
       wake: options.wake,
+      ...(options.executableName ? { executableName: options.executableName } : {}),
     };
     this.captureImageState(child);
     this.children.set(context.pid, child);
@@ -895,11 +900,7 @@ export class ProcessImages {
     if (workerProcessDirectoryId(data.transport) !== workerProcessDirectoryId(child.transport))
       return;
     if (senderRevoked(selected, filesystemRevoked)) {
-      this.host.rejectRuntimeMessage(
-        data,
-        child.context.pid,
-        selected?.kind === "signaled" ? "sender-signaled" : "sender-revoked",
-      );
+      this.host.rejectRuntimeMessage(data, child.context.pid);
       return;
     }
     const message = this.executableMessage(data, options.executableName);
@@ -947,11 +948,6 @@ export class ProcessImages {
     name?: (executable: string) => string,
   ): WorkerProcessMessage {
     if (!name) return message;
-    if (message.operation === "spawn")
-      return {
-        ...message,
-        request: { ...message.request, executable: name(message.request.executable) },
-      };
     if (message.operation === "exec")
       return {
         ...message,

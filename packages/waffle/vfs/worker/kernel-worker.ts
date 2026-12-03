@@ -562,23 +562,6 @@ export class VfsKernelWorkerHost {
         this.closeHostWatch(req.watchId);
         return { response: { id: req.id, ok: true } };
       }
-      case "discardFd": {
-        await this.dispatcher.discardExportedFd(req.transferId);
-        return { response: { id: req.id, ok: true } };
-      }
-      case "readExportedFd": {
-        const bytes = await this.dispatcher.readExportedFd(req.transferId, req.offset, req.length);
-        return { response: { id: req.id, ok: true, result: bytes } };
-      }
-      case "writeExportedFd": {
-        const res = await this.dispatcher.writeExportedFd(
-          req.transferId,
-          req.offset,
-          req.bytes,
-          req.append,
-        );
-        return { response: { id: req.id, ok: true, result: res } };
-      }
       case "bindSocketPath": {
         const created = await this.engine.createSocketNode(encodeBytePath(req.path), ROOT_CALLER);
         return { response: { id: req.id, ok: true, result: Number(created.ino) } };

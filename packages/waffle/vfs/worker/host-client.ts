@@ -334,29 +334,6 @@ export class VfsWorkerHostClient {
     };
   }
 
-  discardFd(transferId: bigint): Promise<void> {
-    return this.call({ type: "discardFd", transferId }) as Promise<void>;
-  }
-
-  readExportedFd(transferId: bigint, offset: bigint, length: number): Promise<Uint8Array> {
-    return this.call({ type: "readExportedFd", transferId, offset, length }) as Promise<Uint8Array>;
-  }
-
-  writeExportedFd(
-    transferId: bigint,
-    offset: bigint,
-    bytes: Uint8Array,
-    append: boolean,
-  ): Promise<{ readonly written: number; readonly offset: bigint }> {
-    return this.call({
-      type: "writeExportedFd",
-      transferId,
-      offset,
-      bytes,
-      append,
-    }) as Promise<{ readonly written: number; readonly offset: bigint }>;
-  }
-
   bindSocketPath(path: string): Promise<number> {
     return this.call({ type: "bindSocketPath", path }) as Promise<number>;
   }

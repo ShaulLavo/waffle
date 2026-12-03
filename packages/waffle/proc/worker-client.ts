@@ -9,6 +9,7 @@ import { captureNativeReturn } from "./observation.js";
 import { EXEC_COMPLETION_BYTES } from "./exec.js";
 import type { PipePublicationRegistryHandle } from "./pipes.js";
 import { allocateSharedControl } from "../memory/control.ts";
+import { waitAsync } from "../memory/wait-async.js";
 import {
   arrayAppend,
   Int32ArrayConstructor,
@@ -173,12 +174,6 @@ export type WorkerProcessMessage =
       transport: WorkerProcessTransport;
       request: ExecRequest;
       completion: SharedArrayBuffer;
-    }
-  | {
-      type: "runtime-proc";
-      operation: "spawn";
-      transport: WorkerProcessTransport;
-      request: SpawnRequest;
     }
   | {
       type: "runtime-proc";
@@ -603,6 +598,27 @@ export class WorkerProcessClient {
         throw error;
       }
     } catch (error) {
+      throw spawnError(error);
+    }
+  }
+  /** Spawn for a caller that must not block, such as a root client on the page. */
+  async spawnAsync(parentPid: number, request: SpawnRequest): Promise<number> {
+    let ticket: OwnerSpawnTicket;
+    try {
+      ticket = this.requestSpawn(parentPid, request);
+    } catch (error) {
+      throw spawnError(error);
+    }
+    try {
+      for (;;) {
+        const sequence = atomicsLoad(this.wake, 0);
+        const result = ticket.poll();
+        if (result !== undefined) return result;
+        this.checkAlive();
+        await waitAsync(this.wake, 0, sequence).value;
+      }
+    } catch (error) {
+      ticket.cancel();
       throw spawnError(error);
     }
   }

@@ -32,7 +32,7 @@ import {
 import { snapshotHostIdentity, type RuntimeHostIdentity } from "./process-context.js";
 import { type MemoryGroupHandle, type MemoryGroupSnapshot } from "../group/state.js";
 import { WorkerExecutableAccess } from "../proc/worker-access.js";
-import { directoryProcesses } from "../proc/directory.js";
+import { directoryProcesses, findDirectoryProcess, isCollectedProcess } from "../proc/directory.js";
 import { isRevoked } from "../core/filesystem-section.js";
 import type { VfsIdentity as FilesystemIdentity } from "../vfs/runtime-bridge.js";
 
@@ -216,6 +216,8 @@ export class BrowserProcessBroker {
       template: (root) => this.ownerTemplates.get(root),
       open: () => !this.suspended && this.ownerFailure === undefined,
       admit: (transport, request, receipt) => this.admitSpawned(transport, request, receipt),
+      executableName: (parentPid, executable) => this.images.executableName(parentPid, executable),
+      settled: (pid) => this.spawnSettled(pid),
       discard: (token) => this.descriptors.discard().discard(token),
       report: (error) => this.report(error),
     });
@@ -348,8 +350,7 @@ export class BrowserProcessBroker {
         watch: () => this.watch(),
         report: (error) => this.report(error),
         runtimeMessage: (message, pid) => this.runtimeMessage(message, pid),
-        rejectRuntimeMessage: (message, pid, reason) =>
-          this.rejectRuntimeMessage(message, pid, reason),
+        rejectRuntimeMessage: (message, pid) => this.rejectRuntimeMessage(message, pid),
       },
     );
     this.diagnostics = new StartupDiagnostics(
@@ -745,6 +746,18 @@ export class BrowserProcessBroker {
       return Promise.reject(new ProcessError(ProcessErrno.SRCH, "command root is not admitted"));
     return this.owner.spawn(image.key, request);
   }
+  /** Resolves once a child spawned through the owner is registered or refused on the page. */
+  admitted(pid: number): Promise<void> {
+    return this.receipts.admitted(pid);
+  }
+  private spawnSettled(pid: number): boolean {
+    if (this.transport.get(pid)) return true;
+    for (const transport of this.rootDirectories.transports()) {
+      const state = findDirectoryProcessUnlessCollected(transport, pid);
+      if (state) return readOutcome(state.signals.outcome) !== null;
+    }
+    return false;
+  }
   private registerOwnerRoot(transport: WorkerProcessTransport): void {
     const template = filesystemIdentity(transport);
     const key = this.owner.registerRoot(transport, template);
@@ -1033,12 +1046,8 @@ export class BrowserProcessBroker {
     this.retireRoots();
     if (message.operation !== "pipe") this.watch();
   }
-  rejectRuntimeMessage(
-    message: WorkerProcessMessage,
-    senderPid?: number,
-    reason: ProcessAdmissionEvent["reason"] = "external-rejection",
-  ): void {
-    this.admission.rejectRuntimeMessage(message, senderPid, reason);
+  rejectRuntimeMessage(message: WorkerProcessMessage, senderPid?: number): void {
+    this.admission.rejectRuntimeMessage(message, senderPid);
   }
   transportFor(pid: number): WorkerProcessTransport | undefined {
     return this.transport.get(pid);
@@ -1523,7 +1532,6 @@ export class BrowserProcessBroker {
   }
   async quiesce(): Promise<void> {
     await this.transport.settled();
-    await Promise.all(this.admission.rejections());
     for (const fence of this.commands.cleanupFences()) {
       await fence.pending;
       const failure = fence.failure();
@@ -1706,5 +1714,14 @@ export class BrowserProcessBroker {
     } catch {
       /* Diagnostics must not interrupt consumer fencing or cleanup. */
     }
+  }
+}
+
+function findDirectoryProcessUnlessCollected(transport: WorkerProcessTransport, pid: number) {
+  try {
+    return findDirectoryProcess(transport, pid);
+  } catch (error) {
+    if (!isCollectedProcess(error)) throw error;
+    return undefined;
   }
 }

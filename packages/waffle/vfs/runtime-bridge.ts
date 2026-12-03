@@ -400,12 +400,6 @@ export class VfsRuntimeClient extends VfsWasiFileSystem {
     return this.disposed || isVfsIdentityRevoked(this.connection);
   }
 
-  /** Transfer guard hook matching legacy `beginTransfer()` contract for exec/spawn. */
-  beginTransfer(): () => void {
-    if (this.revoked) throw new FilesystemError(11, "Filesystem identity is revoked");
-    return () => {};
-  }
-
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;

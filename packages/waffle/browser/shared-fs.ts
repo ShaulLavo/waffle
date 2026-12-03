@@ -742,10 +742,6 @@ export class SharedFilesystem {
     }
   }
 
-  discardFd(transferId: bigint): void {
-    void this.host.discardFd(transferId).catch(() => {});
-  }
-
   /**
    * Seal admission and cancel every workspace lock the kernel waits on, at startup or in an
    * admitted `mounts.mount`, so the drain that follows never joins a wait that only disposal
