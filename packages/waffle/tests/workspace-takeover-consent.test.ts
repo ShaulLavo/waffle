@@ -76,10 +76,9 @@ async function expectStillOwned(owner: Owner): Promise<void> {
 
 test("an owner that checkpoints and releases hands over its checkpoint", async () => {
   const requests: string[] = [];
-  let owner: Owner | undefined;
-  owner = await owningRuntime(async ({ workspace }) => {
+  const owner: Owner = await owningRuntime(async ({ workspace }) => {
     requests.push(workspace);
-    await owner!.runtime.filesystem.writeFileDurable(
+    await owner.runtime.filesystem.writeFileDurable(
       "/recovery.json",
       new TextEncoder().encode('{"draft":"unsaved"}'),
     );
