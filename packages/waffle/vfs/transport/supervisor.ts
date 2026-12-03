@@ -63,10 +63,6 @@ export class LaneSupervisor {
         : NAMESPACE_EPOCH_DISABLED;
   }
 
-  get activeLaneCount(): number {
-    return this.lanes.size;
-  }
-
   get currentNamespaceEpoch(): number {
     return this.namespaceEpoch;
   }
@@ -129,14 +125,6 @@ export class LaneSupervisor {
     return () => {
       this.releaseListeners.delete(listener);
     };
-  }
-
-  getLane(laneId: number): LaneView | undefined {
-    return this.lanes.get(laneId);
-  }
-
-  listLanes(): readonly LaneView[] {
-    return Array.from(this.lanes.values());
   }
 
   /**

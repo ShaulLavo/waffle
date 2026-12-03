@@ -1,5 +1,5 @@
 export { createRuntime } from "./runtime.js";
-export { connectVfsRuntimeView as connectRuntimeView } from "./vfs/public/runtime.js";
+export { connectRuntimeView } from "./vfs/public/view.js";
 export type {
   DurableReceipt,
   FileStage,

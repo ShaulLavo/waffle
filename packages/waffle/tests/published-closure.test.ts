@@ -210,7 +210,7 @@ test("the bundle entry check parses wrapped calls and fails closed", () => {
   expect(staleBundleEntries("tests/example.ts", wrappedRooted)).toEqual([
     "tests/missing-browser.ts",
   ]);
-  const real = 'browserBundle("tests/vfs-browser-qualification-worker.ts")';
+  const real = 'browserBundle("tests/interrupt-browser.ts")';
   expect(staleBundleEntries("tests/example.ts", real)).toEqual([]);
   expect(() => trackedTypeScript(() => ({ exitCode: 128, stdout: "" }))).toThrow("failed");
   expect(() => trackedTypeScript(() => ({ exitCode: 0, stdout: "" }))).toThrow("no package files");

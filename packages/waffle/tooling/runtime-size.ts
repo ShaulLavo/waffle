@@ -11,26 +11,27 @@ const VFS_GUEST_BUDGET_BYTES = 12_288;
 // (Spec §13 ceiling: 10 KiB).
 const VFS_OPFS_WORKER_BUDGET_BYTES = 10_240;
 // Dedicated kernel owner (`browser/fs-worker.ts`, full closure with IDB+OPFS+Spec §12 RPC):
-// 117,874 B (115.11 KiB) gzip, down 25.0% from the legacy fs-worker (157,110 B, 153.43 KiB).
-// Raised above the Spec §13 60 KiB hypothesis per AGENTS.md ("raise the budget… note the measured numbers").
-const KERNEL_WORKER_BUDGET_BYTES = 128_000;
+// 114,372 B (111.69 KiB) gzip, down 27.2% from the legacy fs-worker (157,110 B, 153.43 KiB).
+// Raised above the Spec §13 60 KiB hypothesis per AGENTS.md ("raise the budget… note the measured numbers");
+// ~8% headroom to catch accidental growth.
+const KERNEL_WORKER_BUDGET_BYTES = 124_000;
 // Split-build kernel-worker flow rows (`kernelWorkerFlows`) are reported without budgets.
 // Unique split-bundle persistent runtime union (browser/fs-worker + browser/shared-fs page
 // mount/ownership bootstrap + vfs/wasi/adapter + vfs/diskfs/opfs-io-worker):
-// 142,095 B (138.76 KiB) gzip across all emitted chunks.
-const PERSISTENT_RUNTIME_UNION_BUDGET_BYTES = 155_000;
+// 138,521 B (135.27 KiB) gzip across all emitted chunks; ~9% headroom to catch accidental growth.
+const PERSISTENT_RUNTIME_UNION_BUDGET_BYTES = 151_000;
 // Standalone `@waffle-os/runtime/workspaces` eager split entry (catalog list/inspect, no disk/archive):
-// 73,783 B (72.05 KiB) gzip (Spec §13 ceiling: 80 KiB).
+// 72,516 B (70.82 KiB) gzip (Spec §13 ceiling: 80 KiB).
 const WORKSPACES_EAGER_BUDGET_BYTES = 81_920;
 // Standalone `@waffle-os/runtime/workspaces` split open scenario (eager + lazy idb-disk):
-// 76,155 B (74.37 KiB) gzip (Spec §13 ceiling: 80 KiB).
+// 74,886 B (73.13 KiB) gzip (Spec §13 ceiling: 80 KiB).
 const WORKSPACES_OPEN_BUDGET_BYTES = 81_920;
 // Standalone `@waffle-os/runtime/workspaces` split export/import scenario (eager + idb-disk + archive):
-// 86,087 B (84.07 KiB) gzip; ~9% headroom to catch accidental growth.
-const WORKSPACES_EXPORT_IMPORT_BUDGET_BYTES = 94_000;
+// 84,819 B (82.83 KiB) gzip; ~8% headroom to catch accidental growth.
+const WORKSPACES_EXPORT_IMPORT_BUDGET_BYTES = 91_500;
 // Standalone `@waffle-os/runtime/workspaces` single-file closure (including lazy IDB + archive):
-// 83,138 B (81.19 KiB) gzip; ~9% headroom to catch accidental growth.
-const WORKSPACES_BUDGET_BYTES = 90_112;
+// 81,688 B (79.77 KiB) gzip; ~8% headroom to catch accidental growth.
+const WORKSPACES_BUDGET_BYTES = 88_400;
 
 export function checkCoreBudget(gzipBytes: number): void {
   if (gzipBytes > CORE_BUDGET_BYTES)

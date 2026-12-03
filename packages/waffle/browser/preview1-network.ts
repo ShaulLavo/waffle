@@ -59,6 +59,7 @@ export async function createPreview1Network(
       owner: owner && {
         pid: owner.pid,
         job: owner.job,
+        cgroup: owner.cgroup,
         registerRevocation: (hook) =>
           owner.registerRevocation(() => {
             try {
