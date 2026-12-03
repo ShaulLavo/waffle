@@ -21,6 +21,11 @@ const published = new Set(
 // wasm-opt to be installed there unless `WASM_OPT` names it.
 const generated = /^dist\/|(?:^|\/)\.build\//;
 
+// The two package scans below read every published or tracked TypeScript file, about 13 MB.
+// Reading them from a cold page cache alone took 6.5 s on the PC, so they get a
+// generous hang cap instead of Bun's 5 s default. Speed is not what they check.
+const SCAN_HANG_MS = 60_000;
+
 const directories = new Set<string>();
 for (const entry of published)
   for (let at = entry.indexOf("/"); at !== -1; at = entry.indexOf("/", at + 1))
@@ -115,16 +120,20 @@ test("the package lists no tests directory", () => {
   expect(published.has("testing/page-runner/consumer.ts")).toBe(true);
 });
 
-test("published source imports and path-loads only published files", () => {
-  const missing: string[] = [];
-  for (const file of published) {
-    if (!file.endsWith(".ts") || file.endsWith(".d.ts")) continue;
-    const source = readFileSync(resolve(root, file), "utf8");
-    for (const path of referencedPaths(file, source))
-      if (path !== "") missing.push(`${file} -> ${path}`);
-  }
-  expect(missing).toEqual([]);
-});
+test(
+  "published source imports and path-loads only published files",
+  () => {
+    const missing: string[] = [];
+    for (const file of published) {
+      if (!file.endsWith(".ts") || file.endsWith(".d.ts")) continue;
+      const source = readFileSync(resolve(root, file), "utf8");
+      for (const path of referencedPaths(file, source))
+        if (path !== "") missing.push(`${file} -> ${path}`);
+    }
+    expect(missing).toEqual([]);
+  },
+  SCAN_HANG_MS,
+);
 
 function existsInPackage(path: string): boolean {
   return generated.test(path) || existsSync(resolve(root, path));
@@ -218,15 +227,19 @@ test("the bundle entry check parses wrapped calls and fails closed", () => {
   expect(() => trackedTypeScript(manifestOnly)).toThrow("no TypeScript files");
 });
 
-test("literal bundle entries in package source point at files that exist", () => {
-  const stale: string[] = [];
-  for (const file of trackedTypeScript(listTracked)) {
-    if (file === "tests/published-closure.test.ts" || writesOwnEntry.has(file)) continue;
-    for (const path of staleBundleEntries(file, readFileSync(resolve(root, file), "utf8")))
-      stale.push(`${file} -> ${path}`);
-  }
-  expect(stale).toEqual([]);
-});
+test(
+  "literal bundle entries in package source point at files that exist",
+  () => {
+    const stale: string[] = [];
+    for (const file of trackedTypeScript(listTracked)) {
+      if (file === "tests/published-closure.test.ts" || writesOwnEntry.has(file)) continue;
+      for (const path of staleBundleEntries(file, readFileSync(resolve(root, file), "utf8")))
+        stale.push(`${file} -> ${path}`);
+    }
+    expect(stale).toEqual([]);
+  },
+  SCAN_HANG_MS,
+);
 
 test("asset reads need the exact published file, not its .ts source", () => {
   const read = (source: string) => referencedPaths("browser/example.ts", source).filter(Boolean);
