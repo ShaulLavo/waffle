@@ -589,18 +589,19 @@ function initializeDirectoryJob(
   atomicsStore(raw, 7, packedControl(job, rootPid));
   atomicsStore(raw, 8, packedControl(job, jobLifetime === "caller-fatal" ? 1 : 0));
 }
+/** Joining is the reservation's linearization point: readers see the job count only after
+ * every fallible step, so a refused or failed spawn never makes the job look occupied. */
 function joinDirectoryJob(
   directory: SharedArrayBuffer,
-  slot: number,
-  job: number,
-): ReturnType<typeof directoryJob> {
-  const existing = directoryJob(directory, slot, job);
+  existing: ReturnType<typeof directoryJob>,
+): void {
+  // Recheck here, after row allocation, so a job that closed meanwhile is still refused.
   checkDirectoryJobAdmission(directory, existing);
   for (;;) {
     const count = controlLoad(existing.pending);
     if (count <= 0)
       throw new ProcessError(ProcessErrno.CHILD, "job has completed or been collected");
-    if (controlCas(existing.pending, 0, count, count + 1) === count) return existing;
+    if (controlCas(existing.pending, 0, count, count + 1) === count) return;
   }
 }
 export function reserveDirectoryProcess(
@@ -664,19 +665,19 @@ function reserveDirectoryProcessIntent(
   atomicsStore(observation, 1, packedControl(pid, 1));
   let created: ReturnType<typeof allocate> | undefined;
   let reserved: ReturnType<typeof allocate> | undefined;
-  let joined: TaggedCells | undefined;
   try {
     let group: { slot: number; rootPid: number };
+    let existing: ReturnType<typeof directoryJob> | undefined;
     if (jobSlot === undefined) {
       const rootPid = parentPid === 0 ? pid : directoryState(handle).rootPid;
       created = allocate(handle.directory, job, true);
       initializeDirectoryJob(created.raw, job, ownerPid, pid, rootPid, foreground, jobLifetime);
       group = { slot: created.slot, rootPid };
     } else {
-      const existing = joinDirectoryJob(handle.directory, jobSlot, job);
-      joined = existing.pending;
+      existing = directoryJob(handle.directory, jobSlot, job);
       group = existing;
     }
+    // Phase-2 rows are invisible to job and process readers until publication below.
     reserved = allocate(handle.directory, pid);
     const raw = reserved.raw;
     for (let i = 1; i < typedArrayLength(raw); i++) atomicsStore(raw, i, packedControl(pid, 0));
@@ -690,6 +691,8 @@ function reserveDirectoryProcessIntent(
     atomicsStore(raw, PROCESS_KIND, packedControl(pid, kind === "thread" ? 1 : 0));
     atomicsStore(raw, IMAGE_ADMISSION, packedControl(pid, 1));
     atomicsStore(raw, 5, BigInt(pid) << 3n);
+    // Last fallible step. Nothing after the count increment can throw, so it needs no undo.
+    if (existing) joinDirectoryJob(handle.directory, existing);
     // A new job stays private until its leader owns an initialized process row.
     // No fallible allocation remains once other workers can join the published job.
     if (created) atomicsStore(created.raw, 0, packedControl(job, 1));
@@ -698,7 +701,6 @@ function reserveDirectoryProcessIntent(
   } catch (error) {
     if (reserved) atomicsCompareExchange(reserved.raw, 0, packedControl(pid, 2), 0n);
     if (created) atomicsCompareExchange(created.raw, 0, packedControl(job, 2), 0n);
-    else joined?.add(0, -1);
     throw error;
   }
 }
