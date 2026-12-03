@@ -1,6 +1,7 @@
 import { swiftShaderArgs } from "./gpu-browser-qualification.js";
-import { expect, spyOn, test } from "bun:test";
-import { mkdir, mkdtemp, rm, stat } from "node:fs/promises";
+import { expect, jest, spyOn, test } from "bun:test";
+import * as fsPromises from "node:fs/promises";
+import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { engines, BrowserRunnerLifecycle } from "../testing/browser-runner-lifecycle.ts";
@@ -11,7 +12,9 @@ function nextTurn(): Promise<void> {
 }
 
 test("cleanup aggregation retains all original failures and nested causes in ordinary JSON", async () => {
-  const contextFailure = new Error("context failed", { cause: new Error("context cause") });
+  const contextFailure = new Error("context failed", {
+    cause: new Error("context cause"),
+  });
   const browserFailure = new AggregateError(
     [new Error("browser child", { cause: new Error("browser cause") })],
     "browser failed",
@@ -108,7 +111,9 @@ test("controller deadline marks interruption before closing owned resources", ()
   const script = `import { BrowserRunnerLifecycle } from ${JSON.stringify(resolve(import.meta.dir, "../testing/browser-runner-lifecycle.ts"))};
     const lifecycle = new BrowserRunnerLifecycle(5);
     (lifecycle as unknown as { contexts: Set<unknown> }).contexts.add({ creation: Promise.resolve({ close: async () => console.log("controller-interrupted=" + lifecycle.controllerInterrupted) }), stopped: false });`;
-  const result = Bun.spawnSync([process.execPath, "--eval", script], { timeout: 5000 });
+  const result = Bun.spawnSync([process.execPath, "--eval", script], {
+    timeout: 5000,
+  });
   expect(result.exitCode).toBe(1);
   expect(result.stdout.toString()).toContain("controller-interrupted=true");
   expect(result.stderr.toString()).toContain("Browser runner timed out");
@@ -127,6 +132,9 @@ for (const engine of ["chromium", "firefox", "webkit"] as const) {
           "launch boundary",
         );
         const options = {
+          handleSIGINT: false,
+          handleSIGTERM: false,
+          handleSIGHUP: false,
           headless: true,
           downloadsPath: lifecycle.scratch,
           tracesDir: lifecycle.scratch,
@@ -162,13 +170,13 @@ test("embedded ownership leaves signal listeners and both process fences to the 
 });
 
 test("standalone lifecycle retains its default execution and cleanup fences", async () => {
-  const before = [process.listenerCount("SIGINT"), process.listenerCount("SIGTERM")];
+  const signals = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
+  const counts = () => signals.map((signal) => process.listenerCount(signal));
+  const before = counts();
   const timer = spyOn(globalThis, "setTimeout");
   const lifecycle = new BrowserRunnerLifecycle();
   try {
-    expect([process.listenerCount("SIGINT"), process.listenerCount("SIGTERM")]).toEqual(
-      before.map((count) => count + 1),
-    );
+    expect(counts()).toEqual(before.map((count) => count + 1));
     await lifecycle.close();
     expect(timer.mock.calls.filter((call) => call[1] === 600_000)).toHaveLength(1);
     expect(timer.mock.calls.filter((call) => call[1] === 60_000)).toHaveLength(1);
@@ -176,28 +184,141 @@ test("standalone lifecycle retains its default execution and cleanup fences", as
     await lifecycle.close();
     timer.mockRestore();
   }
-  expect([process.listenerCount("SIGINT"), process.listenerCount("SIGTERM")]).toEqual(before);
+  expect(counts()).toEqual(before);
 });
 
-test("embedded browser launch disables Playwright's own process signal handlers", async () => {
-  const lifecycle = new BrowserRunnerLifecycle(600_000, 5000, undefined, "caller");
-  const launch = spyOn(engines.chromium, "launchPersistentContext").mockRejectedValue(
-    new Error("launch boundary"),
-  );
+async function fillProfile(profile: string): Promise<void> {
+  for (let dir = 0; dir < 10; dir++) {
+    const cache = resolve(profile, "Default", `d${dir}`);
+    await mkdir(cache, { recursive: true });
+    for (let file = 0; file < 100; file++) await writeFile(resolve(cache, `f${file}`), "x");
+  }
+}
+test("concurrent removal of a profile and its scratch directory removes both", async () => {
+  const root = await mkdtemp(resolve(tmpdir(), "vfs-remove-"));
   try {
-    await expect(lifecycle.persistent("chromium", "/unused/profile")).rejects.toThrow(
-      "launch boundary",
-    );
-    expect(launch.mock.calls[0]?.[1]).toMatchObject({
-      handleSIGINT: false,
-      handleSIGTERM: false,
-      handleSIGHUP: false,
-    });
+    for (let round = 0; round < 10; round++) {
+      const lifecycle = new BrowserRunnerLifecycle(60_000, 5000, undefined, "caller");
+      await lifecycle.init(root);
+      const profile = await lifecycle.directory(lifecycle.scratch, "vb-");
+      await fillProfile(profile);
+      // The caller's teardown removes the profile while an interrupted cleanup
+      // removes the scratch directory that encloses it.
+      await Promise.all([lifecycle.removeDirectory(profile), lifecycle.close()]);
+      expect(
+        await Array.fromAsync(new Bun.Glob("*").scan({ cwd: root, onlyFiles: false })),
+      ).toEqual([]);
+    }
   } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+}, 60_000);
+
+test("a removal that outlives its timeout still holds back the next removal", async () => {
+  const root = await mkdtemp(resolve(tmpdir(), "vfs-slow-remove-"));
+  const lifecycle = new BrowserRunnerLifecycle(60_000, 5000, undefined, "caller");
+  const realRm = fsPromises.rm;
+  const started: string[] = [];
+  let release = () => {};
+  const held = new Promise<void>((done) => (release = done));
+  let entered = () => {};
+  const profileEntered = new Promise<void>((done) => (entered = done));
+  const rm = spyOn(fsPromises, "rm").mockImplementation(async (path, options) => {
+    started.push(String(path));
+    if (String(path).endsWith("vb-held")) {
+      entered();
+      await held;
+    }
+    return realRm(path, options);
+  });
+  try {
+    await lifecycle.init(root);
+    const profile = resolve(lifecycle.scratch, "vb-held");
+    await mkdir(profile);
+    jest.useFakeTimers();
+    const first = lifecycle.removeDirectory(profile).then(
+      () => "removed",
+      (error: Error) => error.message,
+    );
+    await profileEntered;
+    jest.advanceTimersByTime(10_001);
+    expect(await first).toContain("timed out");
+    // The profile's deletion is still running; the enclosing directory must wait.
+    const second = lifecycle.removeDirectory(lifecycle.scratch);
+    for (let turn = 0; turn < 20; turn++) await Promise.resolve();
+    expect(started).toEqual([profile]);
+    jest.useRealTimers();
+    release();
+    await second;
+    expect(started).toEqual([profile, lifecycle.scratch]);
+    expect(
+      await stat(lifecycle.scratch).then(
+        () => "present",
+        () => "gone",
+      ),
+    ).toBe("gone");
+  } finally {
+    jest.useRealTimers();
+    release();
+    rm.mockRestore();
     await lifecycle.close();
-    launch.mockRestore();
+    await realRm(root, { recursive: true, force: true });
   }
 });
+
+for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const)
+  test(`${signal} exits only after the profile and its scratch directory are removed`, async () => {
+    const root = await mkdtemp(resolve(tmpdir(), "vfs-signal-"));
+    // A context that takes a while to close, so a second signal lands mid-teardown.
+    const script = `import { BrowserRunnerLifecycle } from ${JSON.stringify(resolve(import.meta.dir, "../testing/browser-runner-lifecycle.ts"))};
+      const lifecycle = new BrowserRunnerLifecycle(60_000);
+      await lifecycle.init(${JSON.stringify(root)});
+      const profile = await lifecycle.directory(lifecycle.scratch, "vb-");
+      await Bun.write(profile + "/state", "x");
+      (lifecycle as unknown as { contexts: Set<unknown> }).contexts.add({ creation: Promise.resolve({ close: () => new Promise((done) => setTimeout(done, 300)) }), stopped: false });
+      console.log("ready");
+      await new Promise(() => setInterval(() => {}, 1000));`;
+    const child = Bun.spawn([process.execPath, "--eval", script], {
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    try {
+      const reader = child.stdout.getReader();
+      expect(new TextDecoder().decode((await reader.read()).value)).toContain("ready");
+      child.kill(signal);
+      await Bun.sleep(50);
+      child.kill(signal);
+      expect(await child.exited).toBe(1);
+      expect(child.signalCode).toBeNull();
+      expect(
+        await Array.fromAsync(new Bun.Glob("*").scan({ cwd: root, onlyFiles: false })),
+      ).toEqual([]);
+    } finally {
+      child.kill("SIGKILL");
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+for (const interruption of ["caller", "standalone"] as const)
+  test(`${interruption} browser launch disables Playwright's own process signal handlers`, async () => {
+    const lifecycle = new BrowserRunnerLifecycle(600_000, 5000, undefined, interruption);
+    const launch = spyOn(engines.chromium, "launchPersistentContext").mockRejectedValue(
+      new Error("launch boundary"),
+    );
+    try {
+      await expect(lifecycle.persistent("chromium", "/unused/profile")).rejects.toThrow(
+        "launch boundary",
+      );
+      expect(launch.mock.calls[0]?.[1]).toMatchObject({
+        handleSIGINT: false,
+        handleSIGTERM: false,
+        handleSIGHUP: false,
+      });
+    } finally {
+      await lifecycle.close();
+      launch.mockRestore();
+    }
+  });
 
 test("concurrent embedded lifecycles keep a short caller TMPDIR alive without clobbering it", async () => {
   const root = await mkdtemp(resolve("/tmp", "w-tmp-"));
