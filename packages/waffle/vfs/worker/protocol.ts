@@ -24,7 +24,6 @@ export interface KernelWorkerMountConfig {
   readonly createMountPoint?: boolean;
   readonly noexec?: boolean;
   readonly nodev?: boolean;
-  readonly opfsPort?: MessagePort;
 }
 
 export interface KernelWorkerInitConfig {
@@ -250,12 +249,6 @@ export interface MountTableResult<T> {
   readonly value: T;
   readonly mounts: readonly MountInfo[];
 }
-
-/**
- * `init`'s answer. `opfsPortUsed`: a startup mount opened its disk over the page's OPFS port. When
- * false the kernel closed the port, and the page retires its OPFS I/O Worker.
- */
-export type KernelWorkerInitResult = MountTableResult<{ readonly opfsPortUsed: boolean }>;
 
 export interface HostWatchNotification {
   readonly type: "watch-event";
