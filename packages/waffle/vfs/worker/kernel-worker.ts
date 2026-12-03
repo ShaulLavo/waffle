@@ -716,6 +716,14 @@ export class VfsKernelWorkerHost {
     }
     try {
       const internals = this.ownedRoot(req.root);
+      // A tree stage keeps its own engine and resolves its external links itself, so a view
+      // bound to its inner root would bypass both.
+      if (internals.engine !== this.engine) {
+        throw new VfsErrnoError(
+          Errno.EBADF,
+          "Cannot grant a RuntimeView from a staging or foreign RootedFilesystem",
+        );
+      }
       const viewId = `view-${this.nextViewId++}`;
       const { clientPort } = this.viewHost.openScopedViewFromRoot(viewId, internals.inner, {
         readOnly: !req.writable,

@@ -1077,16 +1077,12 @@ describe("VFS Phase 1 Public API & Streaming Workspace Archive v1", () => {
       ).toBe("tmpfs-raw");
 
       // Scoped RuntimeView security:
-      // 1. TreeStage.root lives in the same kernel engine, so a view of it sees staged writes.
+      // 1. TreeStage.root has its own engine and external links, so the kernel refuses a view of it.
       const treeStage = await root.stageTree();
-      const stagedFile = await treeStage.root.open("probe", { access: "write", create: true });
-      await stagedFile.write(enc.encode("staged"));
-      await stagedFile.close();
-      const stagedView = await connectRuntimeView(
-        rt.createViewPort({ filesystem: { root: treeStage.root, writable: false } }),
-      );
-      expect(dec.decode((await stagedView.filesystem!.readFile("probe")).bytes)).toBe("staged");
-      stagedView.disconnect();
+      for (const writable of [false, true]) {
+        const stagedPort = rt.createViewPort({ filesystem: { root: treeStage.root, writable } });
+        await expectErrno(connectRuntimeView(stagedPort), Errno.EACCES);
+      }
       await treeStage.abort();
 
       // 2. Narrow subdir root confines view, survives rename without following replaced path, and revokes on root.close()!
