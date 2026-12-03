@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import { afterEach, expect, test } from "bun:test";
 import { SharedFilesystem } from "../browser/shared-fs.js";
 import { createRuntime, type Runtime } from "../index.js";
@@ -299,7 +300,7 @@ test("a catalog that cannot be read fails EIO, or EACCES where storage is denied
 });
 
 test("an OPFS worker failure, early, mid-probe or late, ends only a root whose disk uses that worker", async () => {
-  const script = new URL("./fixtures/opfs-backend-probe.ts", import.meta.url).pathname;
+  const script = fileURLToPath(new URL("./fixtures/opfs-backend-probe.ts", import.meta.url));
   const probe = Bun.spawn([process.execPath, script], { stdout: "pipe", stderr: "inherit" });
   const output = await new Response(probe.stdout).text();
   expect(await probe.exited).toBe(0);

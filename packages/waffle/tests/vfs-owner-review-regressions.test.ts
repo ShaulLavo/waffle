@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import { afterEach, expect, test } from "bun:test";
 import { SharedFilesystem, type SharedFilesystemOptions } from "../browser/shared-fs.js";
 import {
@@ -302,7 +303,7 @@ console.log(JSON.stringify(results));
 `;
 
 test("P1 #4: a lost OPFS I/O worker rejects pending and later disk requests", async () => {
-  const module = new URL("../vfs/diskfs/opfs-disk.ts", import.meta.url).pathname;
+  const module = fileURLToPath(new URL("../vfs/diskfs/opfs-disk.ts", import.meta.url));
   const probe = Bun.spawn([process.execPath, "-e", OPFS_LOST_PROBE, module], {
     stdout: "pipe",
     stderr: "inherit",
@@ -803,8 +804,8 @@ process.exit(0);
 `;
 
 test("R2 P1 #4: a lost kernel-created OPFS worker fails startup with EIO, and fences a running runtime", async () => {
-  const sharedFs = new URL("../browser/shared-fs.ts", import.meta.url).pathname;
-  const fixture = new URL("./fixtures/runtime-kernel-worker.ts", import.meta.url).pathname;
+  const sharedFs = fileURLToPath(new URL("../browser/shared-fs.ts", import.meta.url));
+  const fixture = fileURLToPath(new URL("./fixtures/runtime-kernel-worker.ts", import.meta.url));
   const probe = Bun.spawn([process.execPath, "-e", KERNEL_OPFS_LOST_PROBE, sharedFs, fixture], {
     stdout: "pipe",
     stderr: "inherit",
@@ -1102,7 +1103,7 @@ test("R3 P1 #3: taking over one workspace keeps visible writes on another", asyn
 });
 
 test("R3 P1 #4 + R4 P2 #2: an OPFS-only owner hands its own last commit to takeover", async () => {
-  const script = new URL("./fixtures/opfs-takeover-probe.ts", import.meta.url).pathname;
+  const script = fileURLToPath(new URL("./fixtures/opfs-takeover-probe.ts", import.meta.url));
   const probe = Bun.spawn([process.execPath, script], { stdout: "pipe", stderr: "inherit" });
   const output = await new Response(probe.stdout).text();
   expect(await probe.exited).toBe(0);
@@ -1376,7 +1377,7 @@ test("R4 P2 #1: async guest calls poll a timer where Atomics.waitAsync is missin
     "../browser/shared-fs.ts",
     "./fixtures/runtime-kernel-worker.ts",
     "../vfs/transport/guest-client.ts",
-  ].map((path) => new URL(path, import.meta.url).pathname);
+  ].map((path) => fileURLToPath(new URL(path, import.meta.url)));
   const probe = Bun.spawn([process.execPath, "-e", NO_WAIT_ASYNC_PROBE].concat(modules), {
     stdout: "pipe",
     stderr: "inherit",

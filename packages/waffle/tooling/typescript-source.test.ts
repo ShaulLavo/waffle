@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { findHandwrittenJavaScript } from "./typescript-source.ts";
+import { fileUrlPathnameLines, findHandwrittenJavaScript } from "./typescript-source.ts";
 
 test("rejects handwritten JavaScript in source, provenance, and fixture directories", () => {
   const paths = [
@@ -35,4 +35,14 @@ test("ignores TypeScript sources and declarations", () => {
       "docs/architecture.md",
     ]),
   ).toEqual([]);
+});
+
+test("rejects file URL pathname expressions across lines without flagging URL routes or strings", () => {
+  const source = `const file = new URL(
+  "./file",
+  import.meta.url,
+).pathname;
+const route = new URL(request.url).pathname;
+const example = "new URL(path, import.meta.url).pathname";`;
+  expect(fileUrlPathnameLines(source, "sample.ts")).toEqual([1]);
 });

@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import { expect, test } from "bun:test";
 
 for (const selected of ["read", "write"]) {
@@ -5,7 +6,7 @@ for (const selected of ["read", "write"]) {
     const child = Bun.spawn(
       [
         process.execPath,
-        new URL("./threads-runtime-fd-control.ts", import.meta.url).pathname,
+        fileURLToPath(new URL("./threads-runtime-fd-control.ts", import.meta.url)),
         selected,
       ],
       { stdout: "pipe", stderr: "pipe" },

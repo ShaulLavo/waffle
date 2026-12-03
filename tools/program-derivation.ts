@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -32,7 +33,7 @@ export function transformationProvenance() {
   const packaged = new URL("./program-transformer.json", import.meta.url);
   if (
     existsSync(packaged) ||
-    new URL(".", import.meta.url).pathname.endsWith("/tooling/program/")
+    fileURLToPath(new URL(".", import.meta.url)).endsWith("/tooling/program/")
   ) {
     const provenance = record(JSON.parse(readFileSync(packaged, "utf8")));
     assert.ok(typeof provenance.commit === "string");

@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import { expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 
@@ -72,7 +73,7 @@ for (const entry of [
 ]) {
   test(`${entry} excludes owner, helper, loader, native and WASM inputs from the guest graph`, async () => {
     const result = await Bun.build({
-      entrypoints: [new URL(entry, import.meta.url).pathname],
+      entrypoints: [fileURLToPath(new URL(entry, import.meta.url))],
       target: "browser",
       metafile: true,
     });
@@ -245,7 +246,7 @@ for (const failure of ["undefined", "null", "false", "0", '""', "accessorError"]
 for (const entry of ["../index.ts", "../browser/net/helper.ts"]) {
   test(`${entry} never imports relay or carrier implementations`, async () => {
     const result = await Bun.build({
-      entrypoints: [new URL(entry, import.meta.url).pathname],
+      entrypoints: [fileURLToPath(new URL(entry, import.meta.url))],
       target: "browser",
       metafile: true,
     });

@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import { expect, test } from "bun:test";
 import { sharedCallerExec, type SharedExecMode } from "./fixtures/shared-caller-exec.js";
 
@@ -6,7 +7,7 @@ for (const mode of ["forbidden", "throw", "reject"])
     const control = Bun.spawn(
       [
         process.execPath,
-        new URL("./fixtures/shared-caller-host-failure-control.ts", import.meta.url).pathname,
+        fileURLToPath(new URL("./fixtures/shared-caller-host-failure-control.ts", import.meta.url)),
         mode,
       ],
       {
@@ -82,7 +83,7 @@ for (const mode of [
     const control = Bun.spawn(
       [
         process.execPath,
-        new URL("./fixtures/shared-caller-debt-control.ts", import.meta.url).pathname,
+        fileURLToPath(new URL("./fixtures/shared-caller-debt-control.ts", import.meta.url)),
         mode,
       ],
       {
