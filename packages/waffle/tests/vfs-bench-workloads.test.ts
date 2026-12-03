@@ -1,5 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import { assertSameWork, type RunRecord } from "../tooling/vfs-bench/analysis.ts";
+import {
+  assertSameWork,
+  summarize,
+  type RunRecord,
+  type Sequence,
+} from "../tooling/vfs-bench/analysis.ts";
 import { STEPS } from "../tooling/vfs-bench/workloads.ts";
 import type { GuestIO } from "../tooling/vfs-guest.ts";
 
@@ -120,6 +125,14 @@ describe("VFS bench workloads", () => {
     await expect(STEPS.vite(guest(hit))).rejects.toThrow("expected ENOENT");
   });
 
+  test("save-setup creates the directory save writes under on an empty volume", async () => {
+    const fake = new FakeGuest();
+    await STEPS["save-setup"](guest(fake));
+    await STEPS.save(guest(fake));
+    expect(fake.dirs.has("/work")).toBe(true);
+    expect(fake.files.has("/work/doc/main.ts")).toBe(true);
+  });
+
   test("each save ends only after its rename is made durable", async () => {
     const fake = new FakeGuest();
     fake.dirs.add("/work");
@@ -134,13 +147,20 @@ describe("VFS bench workloads", () => {
 });
 
 describe("VFS bench pairing guard", () => {
-  const record = (arm: "base" | "head", bytes: number, calls = 10): RunRecord => ({
+  const record = (
+    arm: "base" | "head",
+    bytes: number,
+    calls = 10,
+    sequence: Sequence = "isolated",
+    ms = 1,
+  ): RunRecord => ({
+    sequence,
     arm,
     browser: "chromium",
     backend: "indexeddb",
     run: 0,
     workload: "vite",
-    ms: 1,
+    ms,
     settleMs: 0,
     calls,
     bytes,
@@ -160,5 +180,26 @@ describe("VFS bench pairing guard", () => {
     expect(() => assertSameWork([record("base", 1, 10), record("head", 1, 11)])).toThrow(
       "11 calls",
     );
+  });
+
+  test("compares work only within one sequence", () => {
+    const records = [record("base", 4096), record("head", 4096)];
+    const mixed = [record("base", 8192, 12, "mixed"), record("head", 8192, 12, "mixed")];
+    expect(() => assertSameWork(records.concat(mixed))).not.toThrow();
+    const skewed = [record("base", 8192, 12, "mixed"), record("head", 4096, 12, "mixed")];
+    expect(() => assertSameWork(records.concat(skewed))).toThrow("mixed/chromium/indexeddb/vite");
+  });
+
+  test("keeps isolated and mixed cells apart", () => {
+    const cells = summarize([
+      record("base", 1, 10, "isolated", 10),
+      record("head", 1, 10, "isolated", 9),
+      record("base", 1, 10, "mixed", 10),
+      record("head", 1, 10, "mixed", 12),
+    ]);
+    expect(cells.map((cell) => [cell.sequence, cell.ratio])).toEqual([
+      ["isolated", 0.9],
+      ["mixed", 1.2],
+    ]);
   });
 });
