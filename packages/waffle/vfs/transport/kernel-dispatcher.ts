@@ -94,7 +94,7 @@ const DOORBELL_RECHECK_MS = 250;
 /**
  * Same-lane state polls after a reply that found the guest still spinning (guest-client.ts), so a
  * call that follows right away is served without a doorbell event-loop hop. A reply that had to
- * wake a parked guest skips the poll: the futex wake outlasts it. A count, not a clock: a few
+ * wake a parked guest checks once: the futex wake outlasts the poll. A count, not a clock: a few
  * microseconds on desktop. The poll stops early once another lane rings its doorbell, checked
  * every `OTHER_LANE_CHECK_POLLS` polls.
  */
@@ -136,7 +136,7 @@ interface AttachedLaneState {
   unsubCancel: (() => void) | undefined;
   /** The request this lane is executing, joined before its detach is acknowledged. */
   activeTask: Promise<void> | undefined;
-  /** The last terminal reply woke a parked guest, which takes longer to call again than a poll. */
+  /** The last terminal reply woke a parked guest, which calls again later than a poll lasts. */
   replyWokeGuest: boolean;
 }
 
@@ -580,8 +580,8 @@ export class VfsKernelDispatcher {
     state.cancelController = undefined;
     state.frameWaiter = undefined;
     state.active = false;
-    if (!this.canAdmit(state) || this.admissionSealed || state.replyWokeGuest) return;
-    if (!this.pollForNextRequest(state)) return;
+    if (!this.canAdmit(state) || this.admissionSealed) return;
+    if (!this.pollForNextRequest(state, state.replyWokeGuest ? 1 : NEXT_REQUEST_POLLS)) return;
     if (this.fastDispatches < FAST_DISPATCH_LIMIT) {
       this.fastDispatches++;
       queueMicrotask(() => this.onDoorbell(state));
@@ -594,9 +594,9 @@ export class VfsKernelDispatcher {
    * Watch the lane a bounded number of times for the guest's next request, giving up as soon as
    * another lane is waiting, so its doorbell is served next instead of after this lane's poll.
    */
-  private pollForNextRequest(state: AttachedLaneState): boolean {
+  private pollForNextRequest(state: AttachedLaneState, polls: number): boolean {
     const ctrl = state.view.ctrl;
-    for (let i = 0; i < NEXT_REQUEST_POLLS; i++) {
+    for (let i = 0; i < polls; i++) {
       if (Atomics.load(ctrl, WORD_STATE) === LaneState.REQUEST_READY) return true;
       if (i % OTHER_LANE_CHECK_POLLS === 0 && this.otherLaneRang(state)) return false;
     }

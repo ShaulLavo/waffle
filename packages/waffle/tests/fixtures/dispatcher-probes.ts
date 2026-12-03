@@ -46,10 +46,13 @@ export interface FastDispatchCounts {
 export function countFastDispatch(dispatcher: KernelDispatcher): () => FastDispatchCounts {
   let polledHits = 0;
   let deferred = 0;
-  const poll = Reflect.get(dispatcher, "pollForNextRequest") as (state: unknown) => boolean;
+  const poll = Reflect.get(dispatcher, "pollForNextRequest") as (
+    state: unknown,
+    polls: number,
+  ) => boolean;
   const defer = Reflect.get(dispatcher, "yieldFastDispatch") as () => Promise<void>;
-  Reflect.set(dispatcher, "pollForNextRequest", (state: unknown) => {
-    const hit = poll.call(dispatcher, state);
+  Reflect.set(dispatcher, "pollForNextRequest", (state: unknown, polls: number) => {
+    const hit = poll.call(dispatcher, state, polls);
     if (hit) polledHits++;
     return hit;
   });
