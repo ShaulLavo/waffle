@@ -1,0 +1,50 @@
+{
+  "openErrors": {
+    "relay-auth": "EACCES",
+    "relay-origin": "EACCES",
+    "destination-denied": "EACCES",
+    "limit": "ECONNREFUSED",
+    "dns-failed": "ENOTFOUND",
+    "target-refused": "ECONNREFUSED",
+    "target-timeout": "ETIMEDOUT",
+    "target-unreachable": "EHOSTUNREACH",
+    "protocol": "ECONNRESET"
+  },
+  "resets": {
+    "target-reset": {
+      "websocket": 4001,
+      "webtransport": 1,
+      "errno": "ECONNRESET"
+    },
+    "idle-timeout": {
+      "websocket": 4002,
+      "webtransport": 2,
+      "errno": "ECONNRESET"
+    },
+    "relay-limit": {
+      "websocket": 4003,
+      "webtransport": 3,
+      "errno": "ECONNRESET"
+    },
+    "drain-expired": {
+      "websocket": 4003,
+      "webtransport": 3,
+      "errno": "ECONNRESET"
+    },
+    "shutdown": {
+      "websocket": 4004,
+      "webtransport": 4,
+      "errno": "ECONNRESET"
+    },
+    "protocol": {
+      "websocket": 1008,
+      "webtransport": 3,
+      "errno": "ECONNRESET"
+    },
+    "graceful": {
+      "websocket": 1000,
+      "webtransport": null,
+      "errno": null
+    }
+  }
+}

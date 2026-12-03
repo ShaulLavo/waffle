@@ -1,0 +1,73 @@
+{
+  "valid": {
+    "websocket": {
+      "data": "00010203",
+      "fin": "01",
+      "credit": "0200010000"
+    },
+    "webtransport": {
+      "data": "0000000003010203",
+      "fin": "01",
+      "credit": "0200010000"
+    },
+    "payload": "010203"
+  },
+  "invalid": {
+    "websocket": [
+      {
+        "frame": "",
+        "result": "close 1008"
+      },
+      {
+        "frame": "03",
+        "result": "close 1008"
+      },
+      {
+        "frame": "00",
+        "result": "close 1008"
+      },
+      {
+        "frame": "0102",
+        "result": "close 1008"
+      },
+      {
+        "frame": "0201",
+        "result": "close 1008"
+      },
+      {
+        "frame": "0200000000",
+        "result": "close 1008"
+      },
+      {
+        "frame": "020000000100",
+        "result": "close 1008"
+      },
+      {
+        "frame": "09",
+        "result": "close 1008"
+      }
+    ],
+    "webtransport": [
+      {
+        "frame": "0000000000",
+        "result": "protocol error, application code 3"
+      },
+      {
+        "frame": "0000010001",
+        "result": "protocol error, application code 3"
+      },
+      {
+        "frame": "0200000000",
+        "result": "protocol error, application code 3"
+      },
+      {
+        "frame": "09",
+        "result": "protocol error, application code 3"
+      },
+      {
+        "frame": "0101",
+        "result": "protocol error, application code 3"
+      }
+    ]
+  }
+}

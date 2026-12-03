@@ -94,8 +94,7 @@ test("every preparation, verifier, custody and contract input triggers read-only
           (file) =>
             file.includes("relay-image") ||
             file === "prepare-native-container.ts" ||
-            file.endsWith("container.test.ts") ||
-            file === "tcp-native-fixture.ts",
+            file.endsWith("container.test.ts"),
         );
     for (const file of relevant) inputs.push(`packages/waffle-relay/${directory}/${file}`);
   }

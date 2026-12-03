@@ -1,0 +1,307 @@
+{
+  "note": "Retirement ledger (design: Retirement ledger). Every retired test, script, workflow step, export or doc maps to replacement rows or to a reason. conformance/meta/ledger.test.ts fails when an entry at or before currentSlice still exists, names a missing row, or is still referenced by code, package scripts, workflows, READMEs or docs. Paths are repository-relative.",
+  "currentSlice": "S1",
+  "slices": ["S1", "S2", "S3", "S4", "S5", "S6", "S7"],
+  "entries": [
+    {
+      "path": "packages/waffle-relay/tests/tcp-native-fixture.ts",
+      "slice": "S1",
+      "replacement": [
+        "g1.ws.upload-fin",
+        "g1.ws.download-eof",
+        "g1.ws.half-close-upload",
+        "g1.ws.peer-fin-first",
+        "g1.ws.target-reset",
+        "g1.ws.idle-expiry",
+        "g1.ws.sigterm",
+        "g1.ws.carrier-loss",
+        "g1.ws.violation-unknown-type",
+        "g2.ws.fragmented-header",
+        "g3.token-wrong-secret",
+        "g3.origin-missing",
+        "g3.destination-unlisted-name",
+        "g3.global-limit",
+        "g3.discovery-and-health",
+        "g4.ws.stalled-output",
+        "g5.direct.upload-fin-slow-target",
+        "g5.direct.restart"
+      ],
+      "note": "The CLI flag form (serve --dev) it also drove stays as tests/cli-dev.test.ts until the bin retires at S7.",
+      "allowedReferences": [
+        {
+          "file": ".github/workflows/relay-image.yml",
+          "reason": "Runs the copy that prepare-relay-image.ts extracts from the image's pinned source commit, not the working tree. Replaced by the native image publisher.",
+          "until": "S6"
+        },
+        {
+          "file": "packages/waffle-relay/scripts/prepare-relay-image.ts",
+          "reason": "Extracts the fixture with git show from the image's pinned source commit for image qualification.",
+          "until": "S6"
+        }
+      ]
+    },
+    {
+      "path": "packages/waffle-relay/tests/tcp-webtransport-fixture.ts",
+      "slice": "S1",
+      "replacement": [
+        "g1.wt.upload-fin",
+        "g1.wt.download-eof",
+        "g1.wt.target-reset",
+        "g1.wt.idle-expiry",
+        "g1.wt.limit",
+        "g1.wt.sigterm",
+        "g2.wt.fragmented-header",
+        "g1.wt.rotation",
+        "g5.wt.close-under-backpressure",
+        "g6.wt.paused-credit",
+        "g3.wt.discovery"
+      ]
+    },
+    {
+      "path": "packages/waffle-relay/tests/tcp-opening-stream.test.ts",
+      "slice": "S1",
+      "replacement": [
+        "g2.ws.early-input",
+        "g2.ws.cancelled-open",
+        "g2.ws.denial-before-close-relay-auth",
+        "g2.ws.malformed-window-too-small",
+        "g2.wt.coalesced-header",
+        "g2.wt.fragmented-header"
+      ]
+    },
+    {
+      "path": "packages/waffle-relay/tests/tcp-server-timeout.test.ts",
+      "slice": "S1",
+      "replacement": ["g2.ws.connect-timeout", "g2.ws.header-timeout"],
+      "note": "The hanging-resolution half moves to the lab DNS rows (conformance/lab)."
+    },
+    {
+      "symbol": "test:webtransport",
+      "slice": "S1",
+      "replacement": ["g1.wt.upload-fin"],
+      "note": "Replaced by test:conformance:webtransport."
+    },
+    {
+      "path": "packages/waffle-relay/container",
+      "slice": "S6",
+      "reason": "TypeScript container, container/native, verify.ts: replaced by the native image recipe and publisher"
+    },
+    {
+      "path": "packages/waffle-relay/docs/native-container.md",
+      "slice": "S6",
+      "reason": "Replaced by the native image recipe and publisher"
+    },
+    {
+      "path": "packages/waffle-relay/scripts/prepare-relay-image.ts",
+      "slice": "S6",
+      "reason": "Image custody: replaced by the native image publisher"
+    },
+    {
+      "path": "packages/waffle-relay/scripts/relay-image-custody.ts",
+      "slice": "S6",
+      "reason": "Image custody: replaced by the native image publisher"
+    },
+    {
+      "path": "packages/waffle-relay/scripts/prepare-native-container.ts",
+      "slice": "S6",
+      "reason": "Image custody: replaced by the native image publisher"
+    },
+    {
+      "path": "packages/waffle-relay/tests/relay-image-custody.test.ts",
+      "slice": "S6",
+      "reason": "Image custody tests: replaced by the native image publisher"
+    },
+    {
+      "path": "packages/waffle-relay/tests/container.test.ts",
+      "slice": "S6",
+      "reason": "TypeScript container test: replaced by the native image recipe"
+    },
+    {
+      "path": "packages/waffle-relay/tests/native-container.test.ts",
+      "slice": "S6",
+      "reason": "Native-addon container test: replaced by the native image recipe"
+    },
+    {
+      "path": "packages/waffle-relay/scripts/prepare-native.ts",
+      "slice": "S7",
+      "reason": "Obsolete: the Node WebTransport addon. The TypeScript WebTransport launcher needs it until S7"
+    },
+    {
+      "path": "tools/ci-native-prebuild.ts",
+      "slice": "S7",
+      "reason": "Obsolete: the Node WebTransport addon prebuild"
+    },
+    {
+      "symbol": "@fails-components/webtransport",
+      "slice": "S7",
+      "reason": "Obsolete: the Node WebTransport addon, its trustedDependencies entry, lockfile and NOTICE paragraph"
+    },
+    {
+      "path": "packages/waffle-relay/tests/node-close.test.ts",
+      "slice": "S7",
+      "replacement": ["g1.ws.sigterm", "g1.wt.sigterm"]
+    },
+    {
+      "path": "packages/waffle-relay/tests/service-lifecycle-regression.test.ts",
+      "slice": "S7",
+      "replacement": ["g1.ws.sigterm", "g5.direct.restart"]
+    },
+    {
+      "path": "packages/waffle-relay/tests/webtransport-lifecycle.test.ts",
+      "slice": "S7",
+      "replacement": ["g1.wt.sigterm", "g1.wt.rotation"]
+    },
+    {
+      "path": "packages/waffle-relay/tests/webtransport-lifecycle-regression.test.ts",
+      "slice": "S7",
+      "replacement": ["g1.wt.sigterm", "g1.wt.rotation"]
+    },
+    {
+      "path": "packages/waffle-relay/tests/webtransport-certificate.test.ts",
+      "slice": "S7",
+      "replacement": ["g1.wt.rotation", "g3.wt.discovery"]
+    },
+    {
+      "path": "packages/waffle-relay/tests/webtransport-address.test.ts",
+      "slice": "S7",
+      "replacement": ["g3.wt.discovery"]
+    },
+    {
+      "path": "packages/waffle-relay/tests/node-webtransport-address.test.ts",
+      "slice": "S7",
+      "replacement": ["g3.wt.discovery"]
+    },
+    {
+      "path": "packages/waffle-relay/tests/webtransport-failure-fixture.ts",
+      "slice": "S7",
+      "reason": "Obsolete: TypeScript WebTransport bind failure, part of test:native"
+    },
+    {
+      "path": "packages/waffle-relay/src/cli.ts",
+      "slice": "S7",
+      "reason": "Obsolete: the server is no longer an npm bin (bin, dist/cli.js, the build chmod and pack-check's bin execution)"
+    },
+    {
+      "path": "packages/waffle-relay/tests/cli-dev.test.ts",
+      "slice": "S7",
+      "reason": "Obsolete with the npm bin"
+    },
+    {
+      "path": "packages/waffle-relay/docs/private-pc.service",
+      "slice": "S7",
+      "reason": "Replaced by a unit that runs the release binary with the same config file"
+    },
+    {
+      "path": "packages/waffle-relay/src/worker.ts",
+      "slice": "S7",
+      "reason": "Obsolete: the Worker adapter, its ./worker entry point and miniflare"
+    },
+    {
+      "path": "packages/waffle-relay/tests/worker-entry.ts",
+      "slice": "S7",
+      "reason": "Obsolete: the Worker adapter"
+    },
+    {
+      "path": "packages/waffle-relay/tests/worker-platform-dependency.test.ts",
+      "slice": "S7",
+      "reason": "Obsolete: the Worker adapter"
+    },
+    {
+      "path": "packages/waffle-relay/scripts/test-worker.ts",
+      "slice": "S7",
+      "reason": "Obsolete: the Worker adapter"
+    },
+    {
+      "path": "packages/waffle-relay/scripts/worker-platform.ts",
+      "slice": "S7",
+      "reason": "Obsolete: the Worker adapter (dispatches /v1/fetch)"
+    },
+    {
+      "path": "packages/waffle-relay/src/client.ts",
+      "slice": "S7",
+      "reason": "Obsolete: HTTP fetch client (createRelayFetch) deleted, owner decision 2026-12-03"
+    },
+    {
+      "path": "packages/waffle-relay/src/protocol.ts",
+      "slice": "S7",
+      "reason": "Obsolete: HTTP fetch protocol (/v1/fetch, RelayError) deleted, owner decision 2026-12-03"
+    },
+    {
+      "path": "packages/waffle-relay/src/policy.ts",
+      "slice": "S7",
+      "reason": "Obsolete: HTTP fetch credential profiles and header filtering, owner decision 2026-12-03"
+    },
+    {
+      "path": "packages/waffle-relay/src/stream.ts",
+      "slice": "S7",
+      "reason": "Obsolete: HTTP fetch half deleted, owner decision 2026-12-03"
+    },
+    {
+      "path": "packages/waffle-relay/src/lifetime.ts",
+      "slice": "S7",
+      "reason": "Obsolete: HTTP fetch half deleted, owner decision 2026-12-03"
+    },
+    {
+      "path": "packages/waffle-relay/src/server.ts",
+      "slice": "S7",
+      "reason": "Obsolete: HTTP fetch server (/v1/fetch) deleted, TCP server replaced"
+    },
+    {
+      "path": "packages/waffle-relay/src/node-egress.ts",
+      "slice": "S7",
+      "reason": "Obsolete: HTTP fetch egress deleted, owner decision 2026-12-03"
+    },
+    {
+      "path": "packages/waffle-relay/src/address.ts",
+      "slice": "S7",
+      "reason": "Obsolete with the HTTP fetch server. The public-address vectors stay in conformance/vectors/addresses.json"
+    },
+    {
+      "symbol": "createNodeRelayServer",
+      "slice": "S7",
+      "reason": "Obsolete: ./node keeps only createNodeWebSocket"
+    },
+    {
+      "path": "packages/waffle-relay/tests/relay.test.ts",
+      "slice": "S7",
+      "reason": "Deleted at S7, no replacement (owner decision 2026-12-03): HTTP fetch relay rows"
+    },
+    {
+      "path": "packages/waffle-relay/tests/egress.test.ts",
+      "slice": "S7",
+      "reason": "Deleted at S7, no replacement (owner decision 2026-12-03): HTTP fetch egress rows"
+    },
+    {
+      "path": "packages/waffle-relay/tests/native-fixture.ts",
+      "slice": "S7",
+      "reason": "Deleted at S7, no replacement (owner decision 2026-12-03): HTTP fetch native fixture and its test:native steps"
+    },
+    {
+      "path": "packages/waffle/browser/net/transport.ts",
+      "slice": "S7",
+      "reason": "Obsolete: response metadata whose only writer was createRelayFetch (and its adapter/net export)"
+    },
+    {
+      "path": "packages/waffle/tests/net-transport-metadata.test.ts",
+      "slice": "S7",
+      "reason": "Obsolete with the response metadata"
+    },
+    {
+      "symbol": "readAheadBytes",
+      "slice": "S7",
+      "reason": "Replaced by serverBufferedBytes in diagnostics, read by group 6"
+    },
+    {
+      "file": "packages/waffle-relay/package.json",
+      "text": "HTTP and TCP",
+      "slice": "S7",
+      "reason": "Package description rewritten for the TCP-only native server"
+    },
+    {
+      "file": "packages/waffle-relay/docs/hosting.md",
+      "text": "## Cloudflare Worker",
+      "slice": "S7",
+      "reason": "Node and Worker hosting text rewritten for the TCP-only native server"
+    }
+  ]
+}

@@ -76,6 +76,8 @@ interface ConnHandle extends NetworkByteStream {
   /** For a connection between two of the guest's own handles (connect to its own listener): the other end. */
   pipe: number | null;
   writeEnded?: boolean;
+  /** Set by a write after local SHUT_WR. Unlike `error`, it does not end reads or readiness. */
+  writeError?: NetError;
   readEnded?: boolean;
 }
 
@@ -83,6 +85,12 @@ type Handle = FetchHandle | LookupHandle | ListenerHandle | ConnHandle;
 
 /** Largest write accepted per call; the helper buffers it. */
 const MAX_WRITE = 1 << 20;
+/** Linux fails a write after local SHUT_WR with EPIPE and leaves the receive direction open. */
+const WRITE_AFTER_SHUTDOWN: NetError = {
+  name: "Error",
+  message: "write after shutdown",
+  code: "EPIPE",
+};
 /** `listen(…, 0)` hands out ports from here up. */
 const EPHEMERAL_BASE = 49152;
 
@@ -103,6 +111,12 @@ const ignore = () => {};
 interface AttachedNotifications {
   readonly set: NotificationWaitSet;
   readonly watches: () => GuestWatchReadiness | undefined;
+}
+
+/** A handle's own failure. A write after SHUT_WR reports EPIPE here without failing reads. */
+function handleError(h: Handle): NetError | null | undefined {
+  if (h.kind === "conn") return h.error ?? h.writeError;
+  return h.error;
 }
 
 export class NetHost {
@@ -358,7 +372,7 @@ export class NetHost {
     if (h.kind !== "conn") return UNSUPPORTED;
     if (h.connecting) return AGAIN;
     if (h.error) return this.fail(h.error);
-    if (h.writeEnded) return ERROR;
+    if (h.writeEnded) return this.fail((h.writeError = WRITE_AFTER_SHUTDOWN));
     const n = Math.min(bytes.length, MAX_WRITE);
     if (n === 0) return 0;
     const data = new Uint8Array(bytes.subarray(0, n));
@@ -794,8 +808,9 @@ export class NetHost {
 
   error(handle: number): string | number {
     this.drain();
-    const err = handle === 0 ? this.lastError : (this.handles.get(handle)?.error ?? null);
-    if (handle !== 0 && !this.handles.has(handle)) return BADF;
+    const h = this.handles.get(handle);
+    if (handle !== 0 && !h) return BADF;
+    const err = h ? handleError(h) : this.lastError;
     return JSON.stringify(err ?? { name: "Error", message: "no error" });
   }
 
