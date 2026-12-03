@@ -311,7 +311,7 @@ impl Authorized {
 }
 
 /// The one deadline check: the budget has run out at the deadline itself, not only after it.
-fn remaining(deadline: Instant) -> Option<Duration> {
+pub fn remaining(deadline: Instant) -> Option<Duration> {
     let left = deadline.saturating_duration_since(Instant::now());
     (!left.is_zero()).then_some(left)
 }

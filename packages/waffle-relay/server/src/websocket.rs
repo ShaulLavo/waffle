@@ -48,7 +48,7 @@ use crate::error::TcpErrorCode;
 use crate::flows::FlowCounters;
 use crate::issuer::allowed_origin;
 use crate::log::{Carrier, Denied, Event, Logger, StreamEvent};
-use crate::policy::{Authorized, OpenRequest};
+use crate::policy::{self, Authorized, OpenRequest};
 use crate::protocol::{
     self, DRAIN, FIN_FRAME, FlowState, Frame, MAX_DATA_BYTES, MAX_OPEN_BYTES, OpenHeader,
 };
@@ -313,14 +313,13 @@ async fn stream(ws: &mut Ws, relay: &Relay, logger: &Logger, record: &mut Record
         Ok(opened) => opened,
         Err(outcome) => return outcome,
     };
-    let Opened {
-        authorized,
-        target,
-        deadline,
-    } = opened;
+    let (authorized, target) = opened;
+    if authorized.remaining().is_none() {
+        return Outcome::Refused(TcpErrorCode::TargetTimeout);
+    }
     let reply = protocol::open_reply(authorized.peer, relay.policy.limits.window_bytes);
-    let handed = tokio::time::timeout_at(deadline.into(), ws.send(Message::text(reply))).await;
-    if !matches!(handed, Ok(Ok(()))) {
+    let handed = within(|| authorized.remaining(), ws.send(Message::text(reply))).await;
+    if !matches!(handed, Some(Ok(()))) {
         return Outcome::Ended(End::Lost);
     }
     let flow = relay.flows.register(record.id);
@@ -336,19 +335,23 @@ async fn stream(ws: &mut Ws, relay: &Relay, logger: &Logger, record: &mut Record
     Outcome::Ended(end)
 }
 
-/// Waits for the first message, which must be text of at most 8 KiB.
+/// Waits up to `headerTimeoutMs` for the first message, which must be text of at most 8 KiB. A header
+/// that arrives at or after the deadline is late.
 async fn read_header(ws: &mut Ws, relay: &Relay) -> Result<String, End> {
     let timeout = Duration::from_millis(u64::from(relay.policy.limits.header_timeout_ms));
-    let deadline = tokio::time::sleep(timeout);
-    tokio::pin!(deadline);
+    let deadline = tokio::time::Instant::now() + timeout;
+    tokio::select! {
+        biased;
+        () = relay.shutdown.cancelled() => Err(SHUTDOWN),
+        header = within(|| policy::remaining(deadline), first_text(ws)) => {
+            header.unwrap_or(Err(HEADER_TIMEOUT))
+        }
+    }
+}
+
+async fn first_text(ws: &mut Ws) -> Result<String, End> {
     loop {
-        let message = tokio::select! {
-            biased;
-            () = relay.shutdown.cancelled() => return Err(SHUTDOWN),
-            () = &mut deadline => return Err(HEADER_TIMEOUT),
-            message = ws.next() => message,
-        };
-        match message {
+        match ws.next().await {
             Some(Ok(Message::Text(text))) if text.len() <= MAX_OPEN_BYTES => {
                 return Ok(text.as_str().to_owned());
             }
@@ -369,32 +372,23 @@ fn carrier_failure(message: Option<Result<Message, WsError>>) -> End {
     }
 }
 
-struct Opened {
-    authorized: Authorized,
-    target: TcpStream,
-    deadline: Instant,
-}
-
 /// Admits the open and dials the target within `connectTimeoutMs`, while watching the carrier.
+/// The budget is the one [`Policy::authorize`](crate::policy::Policy::authorize) starts: resolution
+/// ends at its deadline, and [`Authorized::remaining`] bounds the dial.
 async fn open(
     ws: &mut Ws,
     relay: &Relay,
     header: &OpenHeader,
     record: &mut Record,
     reservation: StreamAdmission,
-) -> Result<Opened, Outcome> {
-    let timeout = Duration::from_millis(u64::from(relay.policy.limits.connect_timeout_ms));
-    let deadline = Instant::now() + timeout;
+) -> Result<(Authorized, TcpStream), Outcome> {
     let mut learned = None;
     let mut opening = Box::pin(admit_and_dial(relay, header, reservation, &mut learned));
-    let expired = tokio::time::sleep_until(deadline.into());
-    tokio::pin!(expired);
     let result = loop {
         let message = tokio::select! {
             biased;
             () = relay.shutdown.cancelled() => break Err(Outcome::Ended(SHUTDOWN)),
             result = &mut opening => break result.map_err(Outcome::Refused),
-            () = &mut expired => break Err(Outcome::Refused(TcpErrorCode::TargetTimeout)),
             message = ws.next() => message,
         };
         match message {
@@ -411,11 +405,7 @@ async fn open(
         record.sub = Some(sub);
         record.destination = destination;
     }
-    result.map(|(authorized, target)| Opened {
-        authorized,
-        target,
-        deadline,
-    })
+    result
 }
 
 type Learned = Option<(String, Option<Target>)>;
@@ -448,8 +438,22 @@ async fn admit_and_dial(
         authorized.subject.clone(),
         Some(authorized.destination.clone()),
     ));
-    let target = dial(authorized.peer).await?;
+    let target = within(|| authorized.remaining(), dial(authorized.peer))
+        .await
+        .ok_or(TcpErrorCode::TargetTimeout)??;
     Ok((authorized, target))
+}
+
+/// Runs `work` within the open's remaining budget. `None` when the budget had run out before it
+/// started or by the time it finished: a timer and a ready result can be polled in either order, so
+/// a result at or after the deadline is late and is dropped unused.
+async fn within<T>(
+    remaining: impl Fn() -> Option<Duration>,
+    work: impl Future<Output = T>,
+) -> Option<T> {
+    let left = remaining()?;
+    let done = tokio::time::timeout(left, work).await.ok()?;
+    remaining().map(|_| done)
 }
 
 /// Dials the one admitted numeric peer with `TCP_NODELAY` and keepalive after 60 seconds.
@@ -846,6 +850,82 @@ fn poll_timer(timer: &mut Option<Pin<Box<Sleep>>>, cx: &mut Context<'_>) -> bool
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::admission::Admissions;
+    use crate::policy::{DestinationEntry, Limits, OpenRequest, Policy};
+    use crate::resolver::{Answer, Family, Resolve};
+    use serde_json::json;
+
+    /// Never consulted: the destination below has a numeric connect override.
+    struct NoLookups;
+
+    impl Resolve for NoLookups {
+        async fn lookup(&self, _: &str, _: Family) -> Answer {
+            unreachable!("a numeric override skips resolution")
+        }
+    }
+
+    /// An open admitted at time zero of a paused clock, with a one-second budget.
+    async fn admitted(policy: &Policy, admissions: &Admissions) -> Authorized {
+        let token =
+            crate::token::mint(&policy.key, &json!({ "exp": 200, "sub": "s" }), 100).unwrap();
+        let request = OpenRequest {
+            token: &token,
+            host: "db.example",
+            port: Some(5432),
+            now_seconds: 100,
+            now_ms: 0,
+        };
+        let stream = admissions.reserve().unwrap();
+        policy
+            .authorize(stream, admissions, &NoLookups, &request)
+            .await
+            .unwrap()
+    }
+
+    /// A dial whose connection is ready only once `after` has passed, raced against the budget the
+    /// way `admit_and_dial` races it.
+    async fn dial_ready_after(after: Duration) -> Option<&'static str> {
+        let target = |host: &str| Target {
+            host: host.into(),
+            port: 5432,
+        };
+        let entry = DestinationEntry {
+            target: target("db.example"),
+            connect: Some(target("192.0.2.10")),
+            allow_mail: false,
+        };
+        let limits = Limits {
+            connect_timeout_ms: 1000,
+            ..Limits::default()
+        };
+        let policy = Policy::new(&[3; 32], vec![entry], None, limits, Vec::new()).unwrap();
+        let admissions = Admissions::new(&policy.limits);
+        let authorized = admitted(&policy, &admissions).await;
+        let (connect, connected) = tokio::sync::oneshot::channel::<()>();
+        let dial = within(|| authorized.remaining(), async {
+            connected.await.unwrap();
+            "connection"
+        });
+        tokio::pin!(dial);
+        tokio::select! {
+            biased;
+            _ = &mut dial => panic!("the gated dial cannot finish yet"),
+            () = tokio::task::yield_now() => {}
+        }
+        // The clock reaches `after`, and the connection becomes ready before the next poll.
+        tokio::time::advance(after).await;
+        connect.send(()).unwrap();
+        dial.await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_dial_completing_at_the_deadline_is_late() {
+        assert_eq!(
+            dial_ready_after(Duration::from_millis(999)).await,
+            Some("connection")
+        );
+        assert_eq!(dial_ready_after(Duration::from_millis(1000)).await, None);
+    }
 
     #[test]
     fn handshakes_need_version_13_and_a_16_byte_key() {
