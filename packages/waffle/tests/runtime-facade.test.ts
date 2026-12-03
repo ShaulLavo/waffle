@@ -153,6 +153,23 @@ async function evalPageReport(script: string): Promise<unknown> {
   }
 }
 
+function trackClosedPorts() {
+  // The filesystem intentionally captures its native MessageChannel constructor. Observe the
+  // native ports instead of replacing the guest-facing global constructor it must not use.
+  const original = MessagePort.prototype.close;
+  const closed = new Set<MessagePort>();
+  MessagePort.prototype.close = function () {
+    closed.add(this);
+    original.call(this);
+  };
+  return {
+    closed,
+    restore: () => {
+      MessagePort.prototype.close = original;
+    },
+  };
+}
+
 test("filesystem connection setup failure never leaves an unowned worker", () => {
   const original = globalThis.SharedArrayBuffer;
   try {
@@ -170,22 +187,34 @@ test("filesystem connection setup failure never leaves an unowned worker", () =>
   expect(create().disposed).toBe(false);
 });
 
-test("an OPFS runtime starts no OPFS I/O Worker of its own, so a kernel Worker failure strands none", () => {
+test("kernel Worker constructor failure stops the OPFS I/O Worker and closes its untransferred ports", () => {
   const original = globalThis.Worker;
-  let opfsWorkers = 0;
+  const tracked = trackClosedPorts();
+  const transferred: MessagePort[] = [];
+  let constructed = 0;
   try {
     globalThis.Worker = class {
-      constructor(_url: URL | string, options?: WorkerOptions) {
-        if (options?.name !== "waffle-opfs-io") throw new Error("worker unavailable");
-        opfsWorkers++;
+      constructor() {
+        // The OPFS I/O Worker starts first; the kernel Worker that would own its port fails.
+        if (++constructed > 1) throw new Error("worker unavailable");
       }
-      postMessage() {}
-      terminate() {}
+      postMessage(message: { port?: MessagePort }) {
+        if (message.port) transferred.push(message.port);
+      }
+      terminate() {
+        events.push("opfs-io:stop");
+      }
     } as unknown as typeof Worker;
     expect(() => create({ filesystem: { storage: "opfs" } })).toThrow("worker unavailable");
-    // The kernel starts an OPFS I/O Worker itself, once a disk resolves to OPFS.
-    expect(opfsWorkers).toBe(0);
+    expect(constructed).toBe(2);
+    expect(events).toEqual(["opfs-io:stop"]);
+    expect(transferred).toHaveLength(1);
+    // The I/O channel's page end and both ends of the failure channel close; the I/O Worker
+    // received the other I/O end.
+    expect(tracked.closed.size).toBe(3);
+    expect(tracked.closed.has(transferred[0]!)).toBe(false);
   } finally {
+    tracked.restore();
     globalThis.Worker = original;
   }
   expect(create().disposed).toBe(false);

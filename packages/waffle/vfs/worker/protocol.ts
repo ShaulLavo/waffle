@@ -24,6 +24,12 @@ export interface KernelWorkerMountConfig {
   readonly createMountPoint?: boolean;
   readonly noexec?: boolean;
   readonly nodev?: boolean;
+  readonly opfsPort?: MessagePort;
+  /**
+   * The page posts here when the OPFS I/O Worker behind `opfsPort` fails. Only a disk opened over
+   * `opfsPort` reads it, so a mount that resolved to IndexedDB never depends on that Worker.
+   */
+  readonly opfsLost?: MessagePort;
 }
 
 export interface KernelWorkerInitConfig {
@@ -249,6 +255,12 @@ export interface MountTableResult<T> {
   readonly value: T;
   readonly mounts: readonly MountInfo[];
 }
+
+/**
+ * `init`'s answer. `opfsPortUsed`: a startup mount opened its disk over the page's OPFS port. When
+ * false the kernel closed the port, and the page retires its OPFS I/O Worker.
+ */
+export type KernelWorkerInitResult = MountTableResult<{ readonly opfsPortUsed: boolean }>;
 
 export interface HostWatchNotification {
   readonly type: "watch-event";

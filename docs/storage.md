@@ -86,8 +86,10 @@ the catalog never issued, and an id still being created fail with `ENOENT`, so a
 cannot bring a deleted workspace back empty. A named root (`filesystem.name`) outside the catalog
 is formatted on first use, unless its name is a removed catalog id. A catalog that cannot be read
 fails the mount with `EIO`, or `EACCES` where the browser denies storage, never `ENOENT`. A named
-root whose name is a catalog id opens on the row's backend. The kernel starts an OPFS I/O Worker
-only for a disk that resolved to OPFS, so an IndexedDB root never depends on one.
+root whose name is a catalog id opens on the row's backend. The page starts its OPFS I/O Worker
+before the catalog is read, so the two load in parallel. It reports that Worker's failure to the
+kernel, which ends the runtime only if its disk opened over it. When the backend is IndexedDB, the
+page stops the Worker once the runtime is ready.
 
 ```ts
 const { id } = await workspaces.create({ name: "project" });

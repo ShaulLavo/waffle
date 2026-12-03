@@ -166,6 +166,32 @@ function resolveStorageKind(
   return "memory";
 }
 
+/** The page's OPFS I/O Worker, the kernel's ends of its I/O and failure channels, and ours. */
+interface PageOpfsIo {
+  readonly worker: Worker;
+  readonly mount: { readonly opfsPort: MessagePort; readonly opfsLost: MessagePort };
+  /** Posted to when the Worker fails; the kernel decides whether that matters. */
+  readonly lost: MessagePort;
+}
+
+function deriveOpfsWorker(source: WorkerSource | undefined): PageOpfsIo | undefined {
+  let url: URL | undefined;
+  if (typeof source === "string") {
+    url = new URL(source, globalThis.location?.href ?? import.meta.url);
+  } else if (source instanceof URL) {
+    url = new URL(source.href);
+  } else if (source === undefined) {
+    url = new URL("./fs-worker.ts", import.meta.url);
+  }
+  if (!url) return undefined;
+  url.hash = "#opfs-io";
+  const worker = new Worker(url, { type: "module", name: "waffle-opfs-io" });
+  const io = new MessageChannel();
+  worker.postMessage({ type: "attach-port", port: io.port2 }, [io.port2]);
+  const lost = new MessageChannel();
+  return { worker, mount: { opfsPort: io.port1, opfsLost: lost.port2 }, lost: lost.port1 };
+}
+
 /** A memory root has no workspace identity to derive from: it gets one random id for its
  * lifetime, shared by every lane (docs/host-abi.md). */
 function machineIdFor(
@@ -246,12 +272,13 @@ function kernelMounts(
   options: SharedFilesystemOptions,
   storage: "opfs" | "indexeddb" | "memory",
   workspace: string,
+  opfsIo: PageOpfsIo["mount"] | undefined,
 ): readonly KernelWorkerMountConfig[] {
   if (options.mounts) return options.mounts.map(kernelMount);
   const root: KernelWorkerMountConfig =
     storage === "memory"
       ? { at: "/", type: "tmpfs", rootMode: 0o755, maxBytes: 512 * 1024 * 1024 }
-      : { at: "/", type: "diskfs", workspace, backend: storage };
+      : { at: "/", type: "diskfs", workspace, backend: storage, ...opfsIo };
   return [root].concat(DEFAULT_SUPPORT_MOUNTS);
 }
 
@@ -281,6 +308,8 @@ export class SharedFilesystem {
   private readonly rootRevocation = allocateSharedControl(4);
   private readonly ownerEpoch = 1;
   private readonly readyPromise: Promise<void>;
+  /** The page's OPFS I/O Worker, kept only while the named root's disk uses it. */
+  private opfsIoWorker: Worker | undefined;
   private readonly kernelWorker: Worker;
   private readonly activeWatches = new Set<() => void>();
   /** Primary lanes attached through `connect`, keyed by lane id. */
@@ -324,9 +353,22 @@ export class SharedFilesystem {
     const workspace = options.name ?? "waffle-workspace";
     // Allocate the root lane before any Worker exists, so a failed allocation owns no Worker.
     this.rootIdentity = this.createIdentity();
-    const mounts = kernelMounts(options, storage, workspace);
-    // The kernel starts an OPFS I/O Worker itself, only for a disk that resolves to OPFS.
-    const worker = createModuleWorker(options.worker ?? defaultFilesystemWorker);
+    // Only a named OPFS root opens at startup; a catalog workspace's row names its backend.
+    const opfsIo =
+      storage === "opfs" && !options.mounts ? deriveOpfsWorker(options.worker) : undefined;
+    this.opfsIoWorker = opfsIo?.worker;
+    const mounts = kernelMounts(options, storage, workspace, opfsIo?.mount);
+    let worker: Worker;
+    try {
+      worker = createModuleWorker(options.worker ?? defaultFilesystemWorker);
+    } catch (error) {
+      // The kernel Worker would have owned the OPFS I/O Worker and its ports.
+      opfsIo?.worker.terminate();
+      opfsIo?.mount.opfsPort.close();
+      opfsIo?.mount.opfsLost.close();
+      opfsIo?.lost.close();
+      throw error;
+    }
     this.kernelWorker = worker;
     const { client, ready } = VfsWorkerHostClient.create(
       {
@@ -343,6 +385,22 @@ export class SharedFilesystem {
     );
     this.host = client;
     client.onFatal = (error) => this.failOwner(error);
+    // The page-created OPFS I/O Worker starts before the catalog has chosen a backend. Its failure
+    // goes to the kernel, which fails the runtime only if a disk opened over it.
+    const ioLost = () => opfsIo?.lost.postMessage("lost");
+    this.opfsIoWorker?.addEventListener("error", ioLost);
+    this.opfsIoWorker?.addEventListener("messageerror", ioLost);
+    // A root the catalog stores on IndexedDB never used the OPFS I/O Worker: it stops, and its
+    // failures no longer concern this runtime.
+    const retireUnusedIo = ({ opfsPortUsed }: { readonly opfsPortUsed: boolean }) => {
+      const io = this.opfsIoWorker;
+      if (opfsPortUsed || !io) return;
+      this.opfsIoWorker = undefined;
+      io.removeEventListener("error", ioLost);
+      io.removeEventListener("messageerror", ioLost);
+      io.terminate();
+      opfsIo?.lost.close();
+    };
     this.mounts = {
       list: () => client.mounts.list(),
       mount: (spec) => this.admit(() => client.mounts.mount(spec)),
@@ -352,7 +410,8 @@ export class SharedFilesystem {
     };
     onStartupStage?.("opening");
     this.readyPromise = ready.then(
-      () => {
+      (init) => {
+        retireUnusedIo(init);
         if (this.disposed) return;
         // Only persistent workspaces take the cross-tab writer lock.
         this.transitionState(
@@ -590,11 +649,12 @@ export class SharedFilesystem {
     if (this.workersStopped) return;
     this.workersStopped = true;
     this.kernelWorker.terminate();
+    this.opfsIoWorker?.terminate();
   }
 
   /**
-   * Terminal failure of the kernel Worker or an OPFS I/O Worker it started, or a workspace taken
-   * over by another owner: latch it, wake every guest lane (primary and thread lanes), end host
+   * Terminal failure of the kernel Worker or its OPFS I/O Worker, or a workspace taken over by
+   * another owner: latch it, wake every guest lane (primary and thread lanes), end host
    * watches and report the loss once.
    */
   private failOwner(error: Error): void {
