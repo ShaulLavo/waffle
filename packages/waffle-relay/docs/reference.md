@@ -160,14 +160,16 @@ relay.server.listen(8787, "127.0.0.1");
 
 WebTransport binds the configured numeric interface and disables address reuse. A wildcard bind is
 allowed only with an explicit `advertisedUrl`; Waffle never derives a public URL from a wildcard or
-container address. The exact `/v1/tcp/wt` path and one canonical allowed Origin are checked before
+container address. A loopback bind without `advertisedUrl` may use port 0: the kernel assigns a free port
+to each endpoint, and discovery advertises the one it bound. An explicit `advertisedUrl` requires a
+fixed port. The exact `/v1/tcp/wt` path and one canonical allowed Origin are checked before
 accepting a session. Sessions are capped at 64. Each session must complete an authenticated stream
 within ten seconds. Every stream uses the same destination policy, token scope, connection count,
 subject count and rate accounting as WebSocket.
 
 `POST /v1/tcp/session` requires a bearer token and an allowed Origin. It returns `{ v: 1, webtransport: { url, certificateHashes } | null }` with `Cache-Control: no-store`. A generated certificate has exactly one SHA-256 hash, encoded as unpadded base64url. Discovery returns null while starting, recycling, failed or closed. The readiness response is false during those states. Health does not prove remote UDP reachability.
 
-Generated certificates use P-256 and last 13 days. Their keys and PEM files leave generation scratch before publication. The default seven-day rotation stops only the WebTransport endpoint and starts a new one on the same port. Live WebTransport connections reset with `ECONNRESET` and are never replayed. Existing WebSocket connections remain open. The exact pinned native library cannot replace a running HTTP/3 certificate; the relay never calls its ineffective `updateCert` wrapper.
+Generated certificates use P-256 and last 13 days. Their keys and PEM files leave generation scratch before publication. The default seven-day rotation stops only the WebTransport endpoint and starts a new one on the same configured port. Live WebTransport connections reset with `ECONNRESET` and are never replayed. Existing WebSocket connections remain open. The exact pinned native library cannot replace a running HTTP/3 certificate; the relay never calls its ineffective `updateCert` wrapper.
 
 `rotationMs` is an integer between one second and 12 days. A wall-clock check runs every minute, and discovery checks again before advertising a hash. Clock rollback, the renewal time or the one-hour expiry guard triggers the same fenced operation. The certificate is checked before construction and again before publication. An endpoint owns its admissions before any asynchronous step. Close and rotation share one monotonic 12-second operation budget. This bounds asynchronous work, not a native synchronous call that does not return. Failed cleanup rejects and retains its ownership record. `close()` may be called at any point of a rotation: it joins the work in flight, then stops every endpoint still owned. A rejected relay `close()` is not final. Calling it again starts a new attempt with a new budget, and it resolves once the retained work has settled. A stream whose own cleanup failed stays counted, so later calls keep rejecting for it.
 

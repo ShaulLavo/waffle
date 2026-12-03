@@ -24,6 +24,7 @@ import {
 import { nativeResetReason } from "./webtransport-native.js";
 import {
   snapshotWebTransportAddress,
+  webTransportUrl,
   WEBTRANSPORT_PATH,
   type WebTransportAddressSnapshot,
   type WebTransportBind,
@@ -74,8 +75,8 @@ export function createNativeRelay(
           );
           return endpoint;
         },
-        discovery: (material) => ({
-          url: selected.address.advertisedUrl,
+        discovery: (material, port) => ({
+          url: selected.address.advertisedUrl ?? webTransportUrl(selected.bind.host, port),
           ...(hashMode ? { certificateHashes: [material.hash] } : {}),
         }),
         onEndpointFailure: selected.onEndpointFailure,
@@ -154,6 +155,11 @@ class NativeEndpoint implements ManagedEndpoint {
   }
   get counters() {
     return Array.from(this.streams, (stream) => stream.counters);
+  }
+  port(): number {
+    const address = this.server.address();
+    if (!address) throw new Error("WebTransport endpoint is not bound");
+    return address.port;
   }
   start(): void {
     this.server.startServer();

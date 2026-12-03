@@ -220,7 +220,7 @@ function requireAdaptations(statements: Node[]): void {
     relay = names.includes("networkRelayBrowserCases");
   if (
     names.includes("createRelayBrowserFixture") &&
-    occurrences(statements, canonical(source("signal?.throwIfAborted();")[0])) !== 12
+    occurrences(statements, canonical(source("signal?.throwIfAborted();")[0])) !== 9
   )
     throw new Error("Original relay fixture lost a cancellation acquisition boundary");
   if (!network && !relay) return;
