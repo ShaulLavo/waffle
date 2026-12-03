@@ -329,6 +329,13 @@ function ownerLaneTurns(buffer: SharedArrayBuffer): OwnerLaneTurns {
   weakMapSet(ownerLanes, buffer, created);
   return created;
 }
+/** A spawn read and described at call time, waiting for its turn on the owner lane. */
+interface DescribedSpawn {
+  readonly owner: WorkerProcessOwner;
+  readonly turns: OwnerLaneTurns;
+  readonly description: WorkerSpawnDescription | undefined;
+  readonly body: OwnerSpawnRequest;
+}
 function ownerFaulted(fault: SharedArrayBuffer): boolean {
   return atomicsLoad(new Int32ArrayConstructor(fault), 0) !== 0;
 }
@@ -632,16 +639,21 @@ export class WorkerProcessClient {
    * owner lane run one at a time, in call order.
    */
   spawnAsync(parentPid: number, request: SpawnRequest): Promise<number> {
-    const turns = this.ownerTurns();
-    if (!turns) return this.spawnOnLane(parentPid, request);
-    const turn = turns.tail.then(() => this.spawnOnLane(parentPid, request));
-    turns.tail = turn.catch(() => {});
+    let spawn: DescribedSpawn;
+    try {
+      // The request and its descriptors are read now; a queued turn only publishes.
+      spawn = this.describeOwnerSpawn(parentPid, request);
+    } catch (error) {
+      return Promise.reject(spawnError(error));
+    }
+    const turn = spawn.turns.tail.then(() => this.spawnOnLane(spawn));
+    spawn.turns.tail = turn.catch(() => {});
     return turn;
   }
-  private async spawnOnLane(parentPid: number, request: SpawnRequest): Promise<number> {
+  private async spawnOnLane(spawn: DescribedSpawn): Promise<number> {
     let ticket: OwnerSpawnTicket;
     try {
-      ticket = this.requestSpawn(parentPid, request);
+      ticket = this.publishSpawn(spawn);
     } catch (error) {
       throw spawnError(error);
     }
@@ -672,12 +684,18 @@ export class WorkerProcessClient {
    * nothing new: the owner retains the child's pipe ends and clones its kernel fds.
    */
   requestSpawn(parentPid: number, request: SpawnRequest): OwnerSpawnTicket {
+    return this.publishSpawn(this.describeOwnerSpawn(parentPid, request));
+  }
+  private describeOwnerSpawn(parentPid: number, request: SpawnRequest): DescribedSpawn {
     const owner = this.options.processOwner;
     const turns = this.ownerTurns();
     if (!owner || !turns)
       throw new ProcessError(ProcessErrno.NOTSUP, "process has no process owner");
     const description = this.options.describeSpawn?.(checkedProcessKind(request.processKind));
     const body = this.ownerRequest(parentPid, request, description);
+    return { owner, turns, description, body };
+  }
+  private publishSpawn({ owner, turns, description, body }: DescribedSpawn): OwnerSpawnTicket {
     if (ownerFaulted(owner.fault)) throw new ProcessError(29, "process owner has faulted");
     const admission = workerProcessState(this.options.transport).imageAdmission;
     this.checkImage(admission);
