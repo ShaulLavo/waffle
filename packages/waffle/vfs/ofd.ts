@@ -684,15 +684,14 @@ async function streamWriteToOfd(
     );
   }
   const useAppend = explicitOffset === undefined && (shared.append || forceAppend);
-  const baseOffset = useAppend
-    ? (await shared.mount.driver.getattr(caller, shared.inode)).size
-    : (explicitOffset ?? shared.offset);
+  let baseOffset = explicitOffset ?? shared.offset;
   let totalAccepted = 0;
   let lastApplied: AppliedMutation | undefined;
   const earlierPrefixes: EarlierWritePrefixes | undefined = shared.syncOnWrite ? [] : undefined;
 
   while (true) {
     const afterWrite = earlierPrefixes ? lastApplied?.writeWatermark : undefined;
+    const append = useAppend && totalAccepted === 0;
     let chunk;
     let applied;
     try {
@@ -703,7 +702,7 @@ async function streamWriteToOfd(
         inode: shared.inode,
         offset: baseOffset + BigInt(totalAccepted),
         bytes: chunk,
-        append: false,
+        append,
         afterWrite,
       });
     } catch (err) {
@@ -711,6 +710,7 @@ async function streamWriteToOfd(
       throw err;
     }
     const count = applied.bytesWritten ?? 0;
+    if (append) baseOffset = (await readAppendEnd(host, shared, caller, applied)) - BigInt(count);
     if (
       earlierPrefixes &&
       afterWrite &&
@@ -733,6 +733,25 @@ async function streamWriteToOfd(
     baseOffset,
     explicitOffset,
   });
+}
+
+async function readAppendEnd(
+  host: OfdHost,
+  shared: SharedOfdState,
+  caller: CallerContext,
+  applied: AppliedMutation,
+): Promise<bigint> {
+  const knownEnd = applied.newOffset ?? applied.inode?.size;
+  if (knownEnd !== undefined) return knownEnd;
+  try {
+    return (await shared.mount.driver.getattr(caller, shared.inode)).size;
+  } catch (error) {
+    if (!shared.syncOnWrite || !applied.bytesWritten || applied.noMutation) throw error;
+    const driver = shared.mount.driver;
+    const synced = await driver.sync(applied.mutationSeq, applied.writeWatermark);
+    if (synced.kind === "durable") await host.emitWatchDurable(driver, synced);
+    throw error;
+  }
 }
 
 async function applyWriteFrame(
