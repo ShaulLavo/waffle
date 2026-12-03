@@ -498,8 +498,13 @@ between bounded batches so kill and exit messages cannot be starved by continuou
 A relay reader's readiness sums the writer rings, the relay's staged chunk and the delivery
 rings. The supervisor brackets each move between them (staging, delivery, recovery) with a
 generation word, and a reader's scan retries while one is in progress, so it never counts the
-same bytes twice. If the supervisor stays busy for a few scans, the reader reports only its own
-delivery ring, and the handoff in progress wakes it when it ends.
+same bytes twice. If the supervisor stays busy for a few scans, the reader reports no bytes, and
+the handoff in progress wakes it when it ends.
+
+Header byte 44 holds the pipe layout version. A new pipe is stamped with it, and every attach
+(host controller, worker controller or endpoint) refuses a buffer with another version or too
+few bytes, naming both layouts. A host and a prebundled worker share pipe buffers directly, so
+they must use the same `@waffle-os/runtime` version.
 
 `WorkerPipeHost` creates pipes and composes endpoint transfer with other descriptor codecs.
 `WorkerPipeBroker` attaches each pipe once using its stable identity and retires its controller

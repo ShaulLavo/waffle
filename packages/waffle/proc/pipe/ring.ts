@@ -9,6 +9,7 @@ import {
   atomicsOr,
   atomicsStore,
   pipePause,
+  sharedArrayBufferByteLength,
   typedArrayCopy,
   typedArrayLength,
 } from "../intrinsics.ts";
@@ -29,8 +30,13 @@ import {
 import { CELL_INDEX, CELL_TAG_SHIFT, type PipePublicationRegistry } from "./registry.js";
 
 // Pipe control words (0-23), write sequence (24), source selection (32), relay handoff
-// generation (40, see PipeState.handoff) and padding to keep the rings 8-byte aligned.
+// generation (40, see PipeState.handoff) and the layout word (44).
 export const HEADER = 48;
+/** Bump with any change to the pipe header or ring layout. Version 1 was the unversioned
+ * 40-byte header, which had no layout word. */
+const PIPE_LAYOUT_VERSION = 2;
+const LAYOUT_MAGIC = 0x5750_0000; // "WP"
+const LAYOUT_AT = 44;
 const RING_HEADER = 40;
 export const SECTION_MASK = 0xff;
 export const INCARNATION_SHIFT = 8;
@@ -103,6 +109,34 @@ export function pipeLayout(capacity: number, maxWriters: number, maxReaders: num
   bytePool.base = recordPool.base + recordPool.ids * recordPage * RECORD_BYTES;
   const bytes = bytePool.base + bytePool.ids * pageBytes;
   return { pageBytes, pages, recordPage, recordPages, ringBytes, bytePool, recordPool, bytes };
+}
+/** Mark a new pipe buffer with this runtime's layout. */
+export function stampPipeLayout(buffer: SharedArrayBuffer): void {
+  atomicsStore(
+    new Int32ArrayConstructor(buffer, LAYOUT_AT, 1),
+    0,
+    LAYOUT_MAGIC | PIPE_LAYOUT_VERSION,
+  );
+}
+/** Refuse a pipe buffer another runtime build laid out: a host and a prebundled worker that
+ * pin different Waffle versions would otherwise read each other's words as the wrong fields. */
+export function checkPipeLayout(
+  buffer: SharedArrayBuffer,
+  capacity: number,
+  maxWriters: number,
+  maxReaders: number,
+): void {
+  const expected = pipeLayout(capacity, maxWriters, maxReaders).bytes;
+  const size = sharedArrayBufferByteLength(buffer);
+  const word = size >= HEADER ? atomicsLoad(new Int32ArrayConstructor(buffer, LAYOUT_AT, 1), 0) : 0;
+  if (word === (LAYOUT_MAGIC | PIPE_LAYOUT_VERSION) && size >= expected) return;
+  const found =
+    (word & 0xffff_0000) === LAYOUT_MAGIC ? `layout version ${word & 0xffff}` : "no layout version";
+  throw new TypeError(
+    `pipe buffer has ${found} and ${size} bytes, but this @waffle-os/runtime expects pipe ` +
+      `layout version ${PIPE_LAYOUT_VERSION} and ${expected} bytes. Use the same ` +
+      "@waffle-os/runtime version for the host and every bundled worker.",
+  );
 }
 /** Bytes one pipe reserves for these limits. */
 export function pipeReservationBytes(

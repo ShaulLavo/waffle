@@ -1,9 +1,15 @@
 import type { PipeEndpointHandle } from "../../proc/pipes.js";
 
-/** A reader's readiness scan in its own thread, stopped once at its read of control word 4
- * (the relay's staged count) so the supervisor can move bytes while the scan is in progress.
- * Gate words: 0 is set by the test (1 scan, 2 resume), 1 by this worker (1 paused, 2 done),
- * 2 holds the scan's nbytes. */
+/** A reader's readiness scan in its own thread, stopped once at one atomic load of the pipe
+ * buffer (`stop`: its byte offset and index, and whether to stop before or after the load) so
+ * the supervisor can move bytes while the scan is in progress. Gate words: 0 is set by the
+ * test (1 scan, 2 resume), 1 by this worker (1 stopped, 2 done), 2 holds the scan's nbytes. */
+export interface ScanStop {
+  byteOffset: number;
+  index: number;
+  after: boolean;
+}
+
 const isolated = import("./pipes-intrinsics.ts").then(({ isolatedPipes }) => isolatedPipes());
 
 function publish(gate: Int32Array, state: number): void {
@@ -13,7 +19,7 @@ function publish(gate: Int32Array, state: number): void {
 
 self.onmessage = async ({
   data,
-}: MessageEvent<{ handle: PipeEndpointHandle; gate: Int32Array; stop: "before" | "after" }>) => {
+}: MessageEvent<{ handle: PipeEndpointHandle; gate: Int32Array; stop: ScanStop }>) => {
   const { pipes, atomics } = await isolated;
   const reader = pipes.attachPipeEndpoint(data.handle);
   const { gate, stop } = data;
@@ -25,11 +31,14 @@ self.onmessage = async ({
     Atomics.wait(gate, 0, 1);
   };
   atomics.load = ((array: Int32Array, index: number) => {
-    const staged =
-      !stopped && array.buffer === data.handle.buffer && array.byteOffset === 0 && index === 4;
-    if (staged && stop === "before") pause();
+    const target =
+      !stopped &&
+      array.buffer === data.handle.buffer &&
+      array.byteOffset === stop.byteOffset &&
+      index === stop.index;
+    if (target && !stop.after) pause();
     const value = Reflect.apply(load, Atomics, [array, index]) as number;
-    if (staged && stop === "after") pause();
+    if (target && stop.after) pause();
     return value;
   }) as typeof Atomics.load;
   self.postMessage("ready");

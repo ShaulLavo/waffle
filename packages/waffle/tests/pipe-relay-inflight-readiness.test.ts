@@ -112,56 +112,156 @@ test("a reader scanning at every step of a failed delivery is never left asleep"
   expect(observed.filter((seen) => seen.nbytes < 4 && seen.wake === wake)).toEqual([]);
 });
 
+/** One worker driven through a shared gate: word 0 is the test's command, word 1 the worker's
+ * state, word 2 its result. */
+class GatedWorker {
+  readonly gate = new Int32Array(new SharedArrayBuffer(12));
+  private readonly worker: Worker;
+  constructor(fixture: string) {
+    this.worker = new Worker(new URL(`./fixtures/${fixture}`, import.meta.url));
+  }
+  async start(message: object): Promise<void> {
+    const ready = new Promise((resolve) => this.worker.addEventListener("message", resolve));
+    this.worker.postMessage({ ...message, gate: this.gate });
+    await ready;
+  }
+  set(value: number): void {
+    Atomics.store(this.gate, 0, value);
+    Atomics.notify(this.gate, 0);
+  }
+  /** Wait until the worker reports one of `states`, and return it. */
+  until(...states: number[]): number {
+    for (let seen = Atomics.load(this.gate, 1); ; seen = Atomics.load(this.gate, 1)) {
+      if (states.includes(seen)) return seen;
+      if (Atomics.wait(this.gate, 1, seen, 10_000) === "timed-out")
+        throw new Error("worker stalled");
+    }
+  }
+  get result(): number {
+    return Atomics.load(this.gate, 2);
+  }
+  terminate(): void {
+    this.worker.terminate();
+  }
+}
+
 /** Scan `reader` in a worker that stops once at its read of the staged count, and move the
  * relay's bytes while it is stopped. Returns the scan's nbytes. */
-async function scanAcrossHandoff(stop: "before" | "after"): Promise<number> {
+async function scanAcrossHandoff(after: boolean): Promise<number> {
   const { page, pipe, reader } = relayPipe();
-  const gate = new Int32Array(new SharedArrayBuffer(12));
-  const set = (value: number) => {
-    Atomics.store(gate, 0, value);
-    Atomics.notify(gate, 0);
-  };
-  const until = (state: number) => {
-    for (let seen = Atomics.load(gate, 1); seen !== state; seen = Atomics.load(gate, 1)) {
-      if (Atomics.wait(gate, 1, seen, 10_000) === "timed-out") throw new Error("scan stalled");
-    }
-  };
-  const worker = new Worker(new URL("./fixtures/pipe-scan-worker.ts", import.meta.url));
+  const scan = new GatedWorker("pipe-scan-worker.ts");
   try {
-    const ready = new Promise((resolve) => worker.addEventListener("message", resolve));
-    worker.postMessage({ handle: reader.handle(), gate, stop });
-    await ready;
-    if (stop === "before") {
+    await scan.start({ handle: reader.handle(), stop: { byteOffset: 0, index: 4, after } });
+    if (!after) {
       // The scan reads the writer ring, then stops; staging moves the bytes to word 4.
-      set(1);
-      until(1);
+      scan.set(1);
+      scan.until(1);
       page.pause("relay.deliver", () => {
-        set(2);
-        until(2);
+        scan.set(2);
+        scan.until(2);
       });
       pipe.pumpRelay();
     }
-    if (stop === "after") {
+    if (after) {
       // Staged bytes: the scan reads word 4, then stops; delivery moves them to its ring.
       page.pause("relay.deliver", () => {
-        set(1);
-        until(1);
+        scan.set(1);
+        scan.until(1);
       });
       pipe.pumpRelay();
-      set(2);
-      until(2);
+      scan.set(2);
+      scan.until(2);
     }
     expect(page.settled).toBe(true);
-    return Atomics.load(gate, 2);
+    return scan.result;
   } finally {
-    worker.terminate();
+    scan.terminate();
   }
 }
 
 test("a scan that reads the writer ring before staging and word 4 after it counts once", async () => {
-  expect(await scanAcrossHandoff("before")).toBe(4);
+  expect(await scanAcrossHandoff(false)).toBe(4);
 }, 30_000);
 
 test("a scan that reads word 4 before delivery and the delivery ring after it counts once", async () => {
-  expect(await scanAcrossHandoff("after")).toBe(4);
+  expect(await scanAcrossHandoff(true)).toBe(4);
 }, 30_000);
+
+// A supervisor parked inside a handoff forces the reader past its consistent scans. Whatever
+// that reader reports then must not pair a ring cursor from before a drain and a second
+// delivery with one from after them: the pipe never holds more than four bytes here.
+test("a scan that gives up during a handoff never reports more bytes than the pipe held", async () => {
+  const { page, writer, reader, streams } = relayPipe();
+  const consumed = page.pipes.pipeRingOffset(reader.handle()) + 16;
+  const supervisor = new GatedWorker("pipe-supervisor-worker.ts");
+  const scan = new GatedWorker("pipe-scan-worker.ts");
+  try {
+    await supervisor.start({ handle: writer.handle() });
+    await scan.start({
+      handle: reader.handle(),
+      stop: { byteOffset: consumed, index: 0, after: true },
+    });
+    supervisor.set(1);
+    supervisor.until(1);
+    scan.set(1);
+    const stopped = scan.until(1, 2) === 1;
+    // While a scan may hold the old consumed cursor: drain, queue four more, deliver them.
+    expect(streams.take(reader, 4)).toBe(4);
+    expect(streams.take(reader, 4)).toBe(AGAIN);
+    expect(streams.write(writer, 0, 4)).toBe(4);
+    supervisor.set(2);
+    supervisor.until(2);
+    supervisor.set(3);
+    supervisor.until(3);
+    if (stopped) scan.set(2);
+    scan.until(2);
+    expect(scan.result).toBeLessThanOrEqual(4);
+    expect(reader.readiness().nbytes).toBe(4);
+    expect(streams.take(reader, 8)).toBe(4);
+  } finally {
+    supervisor.terminate();
+    scan.terminate();
+  }
+}, 30_000);
+
+test("attaching a pipe buffer from another layout version names both versions", () => {
+  const { pipes } = new PipeRealm();
+  const pipe = new pipes.PipeController({ relay: "manual" });
+  const handle = pipe.retain(1, "read").handle();
+  const word = new Int32Array(handle.buffer, 44, 1);
+  const stamped = Atomics.load(word, 0);
+  expect(stamped >>> 16).toBe(0x5750);
+  const bytes = handle.buffer.byteLength;
+  const remedy = "Use the same @waffle-os/runtime version for the host and every bundled worker.";
+  Atomics.store(word, 0, (stamped & ~0xffff) | 3);
+  const newer = `pipe buffer has layout version 3 and ${bytes} bytes, but this @waffle-os/runtime expects pipe layout version ${stamped & 0xffff} and ${bytes} bytes. ${remedy}`;
+  expect(() => pipes.attachPipeEndpoint(handle)).toThrow(newer);
+  expect(() => new pipes.PipeController({ relay: "manual" }, handle)).toThrow(newer);
+  // The unversioned 40-byte header kept ring 0's first words here.
+  Atomics.store(word, 0, 0);
+  expect(() => pipes.attachPipeEndpoint(handle)).toThrow(
+    `pipe buffer has no layout version and ${bytes} bytes`,
+  );
+});
+
+test("attaching a pipe buffer smaller than its layout names both sizes", () => {
+  const { pipes } = new PipeRealm();
+  const pipe = new pipes.PipeController({ relay: "manual" });
+  const handle = pipe.retain(1, "read").handle();
+  const bytes = handle.buffer.byteLength;
+  const word = Atomics.load(new Int32Array(handle.buffer, 44, 1), 0);
+  // The previous layout's buffer for the same limits was eight bytes shorter.
+  const short = new SharedArrayBuffer(bytes - 8);
+  const remedy = "Use the same @waffle-os/runtime version for the host and every bundled worker.";
+  const unversioned = { ...handle, buffer: short };
+  expect(() => pipes.attachPipeEndpoint(unversioned)).toThrow(
+    `pipe buffer has no layout version and ${bytes - 8} bytes, but this @waffle-os/runtime expects pipe layout version ${word & 0xffff} and ${bytes} bytes. ${remedy}`,
+  );
+  Atomics.store(new Int32Array(short, 44, 1), 0, word);
+  expect(() => new pipes.PipeController({ relay: "manual" }, unversioned)).toThrow(
+    `pipe buffer has layout version ${word & 0xffff} and ${bytes - 8} bytes`,
+  );
+  expect(() => pipes.attachPipeEndpoint({ ...handle, buffer: new SharedArrayBuffer(8) })).toThrow(
+    "pipe buffer has no layout version and 8 bytes",
+  );
+});

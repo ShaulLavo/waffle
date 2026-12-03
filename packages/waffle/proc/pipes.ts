@@ -44,9 +44,11 @@ import {
   SECTION_MASK,
   Ring,
   type PipeRecord,
+  checkPipeLayout,
   length,
   pipeLayout,
   pipeSpace,
+  stampPipeLayout,
 } from "./pipe/ring.js";
 
 export { PipeErrno } from "./pipe/control.js";
@@ -143,7 +145,7 @@ function ringForEach(rings: readonly Ring[], callback: (ring: Ring) => void): vo
  * signal when the current handoff ends. */
 const HANDOFF_WAKE = 1 << 30;
 const HANDOFF_COUNT = HANDOFF_WAKE - 1;
-/** Consistent scans tried before falling back to the reader's own delivery ring. */
+/** Consistent scans tried before a reader reports nothing and waits for the handoff's wake. */
 const HANDOFF_SCANS = 8;
 
 class PipeState {
@@ -169,6 +171,7 @@ class PipeState {
     >,
     private readonly allocateShared: (length: number) => SharedArrayBuffer = allocatePipeBuffer,
   ) {
+    checkPipeLayout(handle.buffer, handle.capacity, handle.maxWriters, handle.maxReaders);
     this.buffer = handle.buffer;
     this.id = handle.id;
     this.registry = handle.registry ? attachPipePublicationRegistry(handle.registry) : undefined;
@@ -350,8 +353,9 @@ class PipeState {
   }
   /** `relayTotal` for a reader, read as one snapshot: a scan that overlaps a handoff could
    * count the moving bytes in both places. Retry such scans; if the supervisor stays busy,
-   * report only this reader's own delivery and make the handoff's end wake it to scan again. */
-  relayAvailable(own: Ring): number {
+   * report nothing and make the handoff's end wake the reader to scan again. Any partial
+   * read, even of one ring's two cursors, could pair values from either side of a handoff. */
+  relayAvailable(): number {
     for (let scan = 0; scan < HANDOFF_SCANS; scan++) {
       const before = atomicsLoad(this.handoff, 0);
       if (before & 1) continue;
@@ -360,7 +364,7 @@ class PipeState {
     }
     // A handoff that already ended will not see the request: wake the caller now instead.
     if (!(atomicsOr(this.handoff, 0, HANDOFF_WAKE) & 1)) this.signal();
-    return own.owner !== 0 ? own.available : 0;
+    return 0;
   }
   nextTicket(): bigint {
     return BigInt.asIntN(64, atomicsAdd(this.sequence, 0, 1n) + 1n);
@@ -789,7 +793,7 @@ export class PipeEndpoint implements Stream {
         nbytes: 0,
       };
     }
-    const nbytes = this.state.relay ? this.state.relayAvailable(this.ring) : this.state.queued();
+    const nbytes = this.state.relay ? this.state.relayAvailable() : this.state.queued();
     const hangup = this.state.relay ? this.ring.closed : this.state.eof();
     return { readable: nbytes > 0 || hangup, writable: false, hangup, nbytes };
   }
@@ -868,7 +872,6 @@ export class PipeController {
         throw new RangeError("pipe capacity must be a power of two between 8 and 16777216");
       if (!validLimit(maxWriters) || !validLimit(maxReaders))
         throw new RangeError("invalid pipe process limit");
-      const bytes = pipeLayout(capacity, maxWriters, maxReaders).bytes;
       const wake =
         options.registry?.wake ??
         options.wake ??
@@ -877,10 +880,14 @@ export class PipeController {
           : defaultPipeWake());
       if (!isSharedArrayBuffer(typedArrayBuffer(wake)) || typedArrayLength(wake) !== 1)
         throw new TypeError("pipe wake must be one shared int32");
+      const buffer = (options.allocateShared ?? allocatePipeBuffer)(
+        pipeLayout(capacity, maxWriters, maxReaders).bytes,
+      );
+      stampPipeLayout(buffer);
       this.state = new PipeState(
         {
           id: cryptoRandomUUID(),
-          buffer: (options.allocateShared ?? allocatePipeBuffer)(bytes),
+          buffer,
           capacity,
           maxWriters,
           maxReaders,
