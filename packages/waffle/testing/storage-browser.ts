@@ -17,7 +17,12 @@ interface WorkspaceCase {
   readonly label: string;
   /** Number of independent workspaces the case opens, suffixed `-0`, `-1`, ... */
   readonly workspaces: number;
-  run(open: (index: number) => Promise<SharedFilesystem>): Promise<void>;
+  /** Backends the case applies to; every backend when absent. */
+  readonly backends?: readonly Backend[];
+  run(
+    open: (index: number) => Promise<SharedFilesystem>,
+    workspace: (index: number) => string,
+  ): Promise<void>;
 }
 
 const textEncoder = new TextEncoder();
@@ -63,6 +68,37 @@ async function deleteStorage(entry: StorageEntry): Promise<void> {
   });
 }
 
+/**
+ * Open a sync access handle on every extent file of an OPFS workspace, as a closing owner still
+ * does for a moment after its Web Lock is gone. Resolves to the function that closes them.
+ */
+async function holdOpfsExtents(workspace: string): Promise<() => void> {
+  const root = await navigator.storage.getDirectory();
+  const disks = await root.getDirectoryHandle("waffle-disks");
+  const dir = await disks.getDirectoryHandle(workspace);
+  const held: { close(): void }[] = [];
+  const release = () => {
+    for (const handle of held.splice(0)) handle.close();
+  };
+  try {
+    const entries = (
+      dir as unknown as { entries(): AsyncIterable<[string, FileSystemHandle]> }
+    ).entries();
+    for await (const [name, handle] of entries) {
+      if (handle.kind !== "file" || name === "meta") continue;
+      const file = handle as FileSystemFileHandle & {
+        createSyncAccessHandle(): Promise<{ close(): void }>;
+      };
+      held.push(await file.createSyncAccessHandle());
+    }
+  } catch (error) {
+    release();
+    throw error;
+  }
+  check(held.length > 0, "The workspace has no extent files to hold");
+  return release;
+}
+
 const workspaceCases: readonly WorkspaceCase[] = [
   {
     label: "diskfs commit survives a full kernel Worker restart",
@@ -106,6 +142,28 @@ const workspaceCases: readonly WorkspaceCase[] = [
       await reopened.dispose();
     },
   },
+  {
+    // WebKit releases a closing tab's Web Lock before its storage process has closed every sync
+    // access handle the tab held: `meta` can be free while an extent is still locked.
+    label: "a new owner opens while the last owner's extent handles are still closing",
+    workspaces: 1,
+    backends: ["opfs"],
+    async run(open, workspace) {
+      const first = await open(0);
+      await first.writeFile("/handoff.txt", "kept");
+      await first.dispose();
+      const release = await holdOpfsExtents(workspace(0));
+      const timer = setTimeout(release, 250);
+      try {
+        const second = await open(0);
+        check((await second.readText("/handoff.txt")) === "kept", "Handoff lost committed data");
+        await second.dispose();
+      } finally {
+        clearTimeout(timer);
+        release();
+      }
+    },
+  },
 ];
 
 function backendCases(
@@ -116,7 +174,8 @@ function backendCases(
   if (filesystemWorkerURL === undefined) return [];
   const prefix = backend === "indexeddb" ? "bun-wasm-storage-test" : "bun-wasm-opfs-test";
   const name = backend === "indexeddb" ? "IndexedDB" : "OPFS";
-  return workspaceCases.map(({ label, workspaces, run }) => ({
+  const cases = workspaceCases.filter((item) => !item.backends || item.backends.includes(backend));
+  return cases.map(({ label, workspaces, run }) => ({
     label: `${name} ${label}`,
     async run() {
       const base = allocation?.name() ?? `${prefix}-${crypto.randomUUID()}`;
@@ -129,9 +188,13 @@ function backendCases(
         allocated.push(entry);
         names.push(workspace);
       }
-      const open = async (index: number) => {
+      const workspace = (index: number) => {
         const name = names[index];
         check(name !== undefined, `Case opened unallocated workspace ${index}`);
+        return name;
+      };
+      const open = async (index: number) => {
+        const name = workspace(index);
         const filesystem = new SharedFilesystem({
           storage: backend,
           name,
@@ -142,7 +205,7 @@ function backendCases(
         return filesystem;
       };
       await withStorageCleanup(
-        () => run(open),
+        () => run(open, workspace),
         async () => {
           for (const filesystem of opened) await filesystem.dispose().catch(() => {});
           for (const entry of allocated) await deleteStorage(entry);
