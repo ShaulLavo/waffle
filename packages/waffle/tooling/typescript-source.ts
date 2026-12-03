@@ -21,11 +21,13 @@ export function findHandwrittenJavaScript(
 export function fileUrlPathnameLines(source: string, path: string): number[] {
   const file = ts.createSourceFile(path, source, ts.ScriptTarget.Latest, true);
   const lines: number[] = [];
-  const fileUrls = new Set<string>();
+  const bindings = new Map<ts.Node, Map<string, boolean>>();
   function isFileUrl(node: ts.Node): boolean {
     if (!ts.isNewExpression(node) || node.expression.getText(file) !== "URL") return false;
     const args = node.arguments;
-    if (!args || args.length !== 2) return false;
+    if (!args) return false;
+    if (args.length === 1) return args[0]?.getText(file) === "import.meta.url";
+    if (args.length !== 2) return false;
     const first = args[0];
     const base = args[1];
     if (!first || !base) return false;
@@ -35,15 +37,29 @@ export function fileUrlPathnameLines(source: string, path: string): number[] {
       base.getText(file).startsWith("import.meta.resolve(")
     );
   }
+  function scope(node: ts.Node): ts.Node | undefined {
+    for (let parent = node.parent; parent; parent = parent.parent) {
+      if (ts.isBlock(parent) || ts.isSourceFile(parent)) return parent;
+    }
+    return undefined;
+  }
   function collect(node: ts.Node): void {
-    if (
-      ts.isVariableDeclaration(node) &&
-      ts.isIdentifier(node.name) &&
-      node.initializer &&
-      isFileUrl(node.initializer)
-    )
-      fileUrls.add(node.name.text);
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name)) {
+      const owner = scope(node);
+      if (owner) {
+        const names = bindings.get(owner) ?? new Map<string, boolean>();
+        names.set(node.name.text, !!node.initializer && isFileUrl(node.initializer));
+        bindings.set(owner, names);
+      }
+    }
     ts.forEachChild(node, collect);
+  }
+  function isFileBinding(node: ts.Identifier): boolean {
+    for (let owner = scope(node); owner; owner = scope(owner)) {
+      const value = bindings.get(owner)?.get(node.text);
+      if (value !== undefined) return value;
+    }
+    return false;
   }
   collect(file);
   function visit(node: ts.Node): void {
@@ -51,7 +67,7 @@ export function fileUrlPathnameLines(source: string, path: string): number[] {
       ts.isPropertyAccessExpression(node) &&
       node.name.text === "pathname" &&
       (isFileUrl(node.expression) ||
-        (ts.isIdentifier(node.expression) && fileUrls.has(node.expression.text)))
+        (ts.isIdentifier(node.expression) && isFileBinding(node.expression)))
     ) {
       lines.push(file.getLineAndCharacterOfPosition(node.getStart(file)).line + 1);
     }

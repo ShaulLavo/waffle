@@ -45,8 +45,10 @@ test("rejects file URL pathname expressions across lines without flagging URL ro
 const resolved = new URL(".", import.meta.resolve("pkg")).pathname;
 const local = new URL("./a", import.meta.url);
 const path = local.pathname;
+const bare = new URL(import.meta.url).pathname;
 const web = new URL("https://example.com", import.meta.url).pathname;
+function other() { const local = new URL("https://example.com"); return local.pathname; }
 const route = new URL(request.url).pathname;
 const example = "new URL(path, import.meta.url).pathname";`;
-  expect(fileUrlPathnameLines(source, "sample.ts")).toEqual([1, 5, 7]);
+  expect(fileUrlPathnameLines(source, "sample.ts")).toEqual([1, 5, 7, 8]);
 });
