@@ -321,8 +321,9 @@ out.` (`firstFailure.reason: collector-failure`). WebKit `host-retry` passed in 
 signature, a different control again; attribution only.
 
 WebKit A/B on 2026-12-03 (PC heavy runner, several WebKit control sets in parallel): the
-`host-storage` controls alone failed 2 of 4 runs on ff89b4bb and 2 of 4 on 33d38dc0, mostly
-`group-timeout` in the `list` group and `Incorrect accepted ledger`. Load-driven, not a commit.
+`host-storage` controls alone, alternating commits, failed 8 of 15 runs on ff89b4bb and 4 of 15 on
+33d38dc0, mostly `group-timeout` in the `list` group and `Incorrect accepted ledger`. The older
+commit fails at least as often, so PR 801 did not introduce it; the cause is still unknown.
 
 ## Relay rejected connect skipped pending on WebKit, 2026-12-03
 

@@ -1,35 +1,75 @@
 import { expect, test } from "bun:test";
-import { slowClose } from "./slow-close.js";
+import { slowClose, type SlowCloseClock } from "./slow-close.js";
 import {
   stopBrowserResource,
   type BrowserResourceOwner,
 } from "../../testing/process-recycling-browser-runner-control.js";
 
-test("slowClose starts the real close at once and pads only the remainder", async () => {
-  let started = false;
-  let finish = () => {};
-  const close = () => {
-    started = true;
-    return new Promise<void>((resolve) => (finish = resolve));
+/** A clock the test advances by hand; each sleep stays pending until the test releases it. */
+function controlledClock() {
+  let time = 0;
+  const sleeps: { ms: number; release: () => void }[] = [];
+  const requested = Promise.withResolvers<"sleep">();
+  const clock: SlowCloseClock = {
+    now: () => time,
+    sleep(ms) {
+      const pending = Promise.withResolvers<void>();
+      sleeps.push({ ms, release: pending.resolve });
+      requested.resolve("sleep");
+      return pending.promise;
+    },
   };
-  let settled = false;
-  const closing = slowClose(close, 200)().then(() => (settled = true));
-  expect(started).toBe(true);
-  finish();
-  await Promise.resolve();
-  expect(settled).toBe(false);
-  await closing;
-  expect(settled).toBe(true);
+  return { clock, sleeps, requested: requested.promise, advance: (ms: number) => (time += ms) };
+}
+/** Runs every queued microtask, so a close chain with nothing pending finishes first. */
+const drain = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+function ownedResource(close: () => Promise<void>) {
+  const owner: BrowserResourceOwner = { creation: Promise.resolve({ close }), stopped: false };
+  return { owner, owners: new Set([owner]) };
+}
+
+test("slow close pads only the remainder and teardown keeps ownership until the padding ends", async () => {
+  const { clock, sleeps, requested, advance } = controlledClock();
+  const real = Promise.withResolvers<void>();
+  const started = Promise.withResolvers<"close">();
+  const close = slowClose(
+    () => {
+      started.resolve("close");
+      return real.promise;
+    },
+    1500,
+    clock,
+  );
+  const { owner, owners } = ownedResource(close);
+  // The 60 s bound is only a hang cap; nothing here waits on wall-clock time.
+  const stopping = stopBrowserResource(owners, owner, 60_000);
+
+  expect(await Promise.race([started.promise, requested])).toBe("close");
+  advance(1000);
+  real.resolve();
+  await drain();
+  expect(sleeps.map(({ ms }) => ms)).toEqual([500]);
+  expect(owner.stopped).toBe(false);
+  expect(owners.has(owner)).toBe(true);
+
+  sleeps[0]!.release();
+  await stopping;
+  expect(owner.stopped).toBe(true);
+  expect(owners.size).toBe(0);
 });
 
-test("a slow real close is absorbed instead of added to the simulated delay", async () => {
-  // The real close takes 1 s and the control asks for at least 1.5 s. Sleeping first and then
-  // closing took 2.5 s and overran this 2 s bound, as WebKit did under load in the slow-close
-  // control (4.25 s padding plus a 0.75 s real exit against its 5 s bound).
-  const resource = { close: slowClose(() => Bun.sleep(1000), 1500) };
-  const owner: BrowserResourceOwner = { creation: Promise.resolve(resource), stopped: false };
-  const owners = new Set([owner]);
-  await stopBrowserResource(owners, owner, 2000);
-  expect(owner.stopped).toBe(true);
+test("a real close that already took the minimum adds no padding", async () => {
+  const { clock, sleeps, advance } = controlledClock();
+  const close = slowClose(
+    async () => {
+      advance(1700);
+    },
+    1500,
+    clock,
+  );
+  const { owner, owners } = ownedResource(close);
+  await stopBrowserResource(owners, owner, 60_000);
+  expect(sleeps).toEqual([]);
   expect(owners.size).toBe(0);
 });
