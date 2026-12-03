@@ -173,6 +173,7 @@ export class WorkerPipeHost {
       ...this.options.pipe,
       registry: this.registry,
       allocateShared: this.options.allocateShared,
+      bootstrapClaim: this.options.transport.bootstrapClaim,
       relay: "manual",
     });
     let reader: PipeEndpoint | undefined, writer: PipeEndpoint | undefined;

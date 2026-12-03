@@ -59,9 +59,9 @@ Reservation snapshots `argv`, `env`, `cwd`, and inherited file descriptors so th
 
 ## Why kills take two steps
 
-Killing a process first records its terminal outcome (for example, `signaled` with status 137 for `SIGKILL`) and revokes its descriptors. Physical `Worker.terminate()` happens only after the filesystem confirms that no request from that worker remains inside a critical section.
+Killing a process first records its terminal outcome and revokes its descriptors. Before calling `Worker.terminate()`, the broker joins the Worker's filesystem and terminal sections and waits for any in-flight pipe slot reservation to finish.
 
-Terminating a worker mid-lock would strand a shared-memory lock forever and freeze every other process in the tab. Separating logical exit from physical worker teardown keeps shared memory consistent. If a worker dies unexpectedly inside a pipe operation, Waffle quarantines that pipe slot rather than corrupting neighboring readers or writers.
+Terminating a Worker mid-lock could strand a shared-memory lock and block other processes. Interrupting slot reclaim could leave a writer waiting for a reader that will never appear. If a Worker dies unexpectedly inside pipe I/O, Waffle can quarantine its slot to protect neighboring readers and writers.
 
 ## Why guests block on `Atomics.wait`
 

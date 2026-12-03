@@ -23,7 +23,12 @@ import {
 } from "./intrinsics.ts";
 import type { Readiness, Stream } from "../core/descriptors.js";
 import { ProcessError } from "./types.js";
-import { requireBootstrapClaim, type BootstrapClaimed } from "../core/control/bootstrap-claim.ts";
+import {
+  enterPipeReservation,
+  leavePipeReservation,
+  requireBootstrapClaim,
+  type BootstrapClaimed,
+} from "../core/control/bootstrap-claim.ts";
 import {
   PipeErrno,
   defaultPipeWake,
@@ -69,7 +74,7 @@ export {
 } from "./pipe/ring.js";
 
 export type PipeMode = "read" | "write";
-export interface PipeOptions {
+export interface PipeOptions extends BootstrapClaimed {
   /** Each process owns one bounded ring. Capacity must be a power of two. */
   capacity?: number;
   maxWriters?: number;
@@ -173,6 +178,7 @@ class PipeState {
   readonly id: string;
   readonly wake: Int32Array;
   readonly registry?: PipePublicationRegistry;
+  private readonly bootstrap?: Int32Array;
   private lastReader = 0;
   constructor(
     handle: Pick<
@@ -190,6 +196,7 @@ class PipeState {
   ) {
     // A handle a bootstrap carried enters no pipe section once the broker retired its image.
     requireBootstrapClaim(handle);
+    if (handle.bootstrapClaim) this.bootstrap = new Int32ArrayConstructor(handle.bootstrapClaim);
     checkPipeLayout(handle.buffer, handle.capacity, handle.maxWriters, handle.maxReaders);
     this.buffer = handle.buffer;
     this.id = handle.id;
@@ -472,6 +479,19 @@ class PipeState {
     // Allocate before acquiring a ring reference, so failed allocation owns no endpoint.
     const flags = fdflags ?? this.allocateShared(4);
     const lifetime = this.allocateShared(4);
+    enterPipeReservation(this.bootstrap);
+    try {
+      return this.retainSlot(pid, mode, lifetime, flags);
+    } finally {
+      leavePipeReservation(this.bootstrap);
+    }
+  }
+  private retainSlot(
+    pid: number,
+    mode: PipeMode,
+    lifetime: SharedArrayBuffer,
+    flags: SharedArrayBuffer,
+  ): PipeEndpoint {
     const rings = mode === "write" ? this.writers : this.readers;
     // Deterministic probing makes simultaneous reservation of the SAME pid contend on the
     // same slot. Negative owner is an unpublished reservation, never a live writer/reader.
@@ -920,6 +940,7 @@ export class PipeController {
           maxReaders,
           wake,
           registry: options.registry?.handle(),
+          bootstrapClaim: options.bootstrapClaim,
         },
         options.allocateShared,
       );

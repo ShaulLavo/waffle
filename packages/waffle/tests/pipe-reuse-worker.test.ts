@@ -1,5 +1,16 @@
 import { expect, test } from "bun:test";
-import { PipeController, PipeErrno, pipeReservationBytes, pipeRingOffset } from "../proc/pipes.js";
+import { WorkerImage } from "../browser/process-broker/worker-image.js";
+import { ReadyWorkerPool } from "../browser/process-broker/worker-pool.js";
+import { retireBootstrap } from "../core/control/bootstrap-claim.ts";
+import { outcomeWord } from "../proc/outcome.js";
+import {
+  PipeController,
+  PipeErrno,
+  PipePublicationRegistry,
+  attachPipeEndpoint,
+  pipeReservationBytes,
+  pipeRingOffset,
+} from "../proc/pipes.js";
 import { workerMessage as message } from "./fixtures/worker-message.ts";
 function worker() {
   return new Worker(new URL("./fixtures/pipe-reuse-worker.ts", import.meta.url));
@@ -12,6 +23,67 @@ async function progress(gate: Int32Array, target: number): Promise<void> {
     await Atomics.waitAsync(gate, 0, observed).value;
   }
 }
+
+test("stopping a Worker during reader reclaim lets the writer see hangup", async () => {
+  const registry = new PipePublicationRegistry({ processCapacity: 8, cellsPerProcess: 4 });
+  for (let pid = 1; pid <= 6; pid++) registry.registerProcess(pid);
+  const pipe = new PipeController({ registry, capacity: 8, maxReaders: 2, relay: "manual" });
+  const old = pipe.retain(2, "read");
+  const reader = pipe.retain(3, "read");
+  const writer = pipe.retain(1, "write");
+  old.close();
+  const claim = new Int32Array(new SharedArrayBuffer(4));
+  const gate = new Int32Array(new SharedArrayBuffer(4));
+  const child = worker();
+  const pool = new ReadyWorkerPool();
+  const start = { pid: 3, parentPid: 1, job: 1, generation: 1, executable: "/reclaim", at: {} };
+  const image = new WorkerImage(start, new BigInt64Array(1), claim, { outcome: outcomeWord() });
+  const terminate = child.terminate.bind(child);
+  let terminating = false;
+  child.terminate = () => {
+    terminating = true;
+    return terminate();
+  };
+  image.construct(
+    pool,
+    () => child,
+    () => ({ controlAllocated() {}, stopped() {}, failed() {} }),
+    undefined,
+    () => {},
+  );
+  try {
+    const paused = message(child);
+    child.postMessage({
+      handle: { ...reader.handle(), bootstrapClaim: claim.buffer },
+      gate,
+      operation: "reclaim",
+    });
+    expect(await paused).toBe("paused");
+    expect(retireBootstrap(claim)).toBe(false);
+    const stopping = image.terminate(false, undefined, () => {
+      pipe.revoke(3);
+      pipe.revoke(4);
+    });
+    if (!terminating) {
+      Atomics.store(gate, 0, 1);
+      Atomics.notify(gate, 0);
+    }
+    await stopping;
+    expect(writer.tryWrite([new Uint8Array([1])])).toBe(-PipeErrno.PIPE);
+    expect(writer.readiness().hangup).toBe(true);
+    const next = pipe.retain(6, "read");
+    expect(next.live).toBe(true);
+    expect(next.slot).toBe(old.slot);
+    const stopped = attachPipeEndpoint({ ...writer.handle(), bootstrapClaim: claim.buffer });
+    expect(() => stopped.forProcess(5)).toThrow("process image is stopping");
+  } finally {
+    Atomics.store(gate, 0, 1);
+    Atomics.notify(gate, 0);
+    if (!terminating) await terminate();
+    pool.dispose();
+    pipe.dispose();
+  }
+}, 15_000);
 
 test("a pre-cloned blocked Bun Worker reads 3001 reused writer lifetimes", async () => {
   const pipe = new PipeController({ relay: "manual" });

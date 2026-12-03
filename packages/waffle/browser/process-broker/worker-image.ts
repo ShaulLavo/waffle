@@ -1,5 +1,6 @@
 import type { MemberLease } from "../../group/state.js";
 import type { LaunchedTicket } from "../../memory/reservations.js";
+import { waitAsync } from "../../memory/wait-async.js";
 import { readOutcome, startStatus } from "../../proc/outcome.js";
 import { ProcessErrno, ProcessError, type ProcessContext } from "../../proc/types.js";
 import { graphicsLaunchRetention, retainAllocationReceipts } from "../display/launch-retention.js";
@@ -8,7 +9,7 @@ import type { GuestOperationBinding, ObservedPreview1Bootstrap } from "../operat
 import { markStart, startMessage, type ProcessStartRecord } from "../process-start.js";
 import type { RuntimeWorkerMessage, RuntimeWorkerRequest } from "../worker.js";
 import type { ReadyWorkerPool } from "./worker-pool.js";
-import { retireBootstrap } from "../../core/control/bootstrap-claim.ts";
+import { joinPipeReservations, retireBootstrap } from "../../core/control/bootstrap-claim.ts";
 import type { WorkerSource } from "../worker/source.js";
 
 /** Caps the wait for a signalled guest that never polls or reaches a fatal checkpoint. */
@@ -143,6 +144,8 @@ export class WorkerImage {
       if (unwinding) await unwinding;
     }
     try {
+      const reservations = joinPipeReservations(this.claim, waitAsync);
+      if (reservations) await reservations;
       ended = this.endWorker(worker);
     } finally {
       group?.stopRequested();
