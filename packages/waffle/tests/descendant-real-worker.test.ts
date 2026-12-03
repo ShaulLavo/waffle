@@ -405,7 +405,8 @@ test("real Worker same-job descendants inherit identity-only stdin with root adm
       { pid: child.pid, parentPid: f.root.pid },
       { pid: spawned.child, parentPid: child.pid, job: workerProcessState(child.transport).job },
     ]);
-    expect(f.seen[1]!.data.terminalContext).toEqual(structuredClone(f.display.inherit()));
+    // The inherited context carries its image's bootstrap claim beside the display identity.
+    expect(f.seen[1]!.data.terminalContext).toMatchObject(structuredClone(f.display.inherit()));
     expect(f.seen[1]!.data.terminalContext).toMatchObject({ memberSlot: -1, memberGeneration: 0 });
     expect(
       f.notices.find(({ pid, event }) => pid === child.pid && event === "ready")!.inherited,
