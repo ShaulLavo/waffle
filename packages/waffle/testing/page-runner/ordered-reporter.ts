@@ -28,6 +28,16 @@ function controlError(error: unknown): string {
   }
   return formatHostError(error).slice(0, 1024);
 }
+function controlFailureKind(
+  response: Response | undefined,
+  signal: AbortSignal,
+  budgetMs: number,
+): string {
+  if (signal.aborted) return `no complete reply within ${budgetMs} ms`;
+  if (!response) return "transport failure";
+  if (!response.ok) return `HTTP ${response.status}`;
+  return `malformed HTTP ${response.status} reply`;
+}
 export type Observation = {
   doc: string;
   ackedThrough: number;
@@ -241,7 +251,6 @@ export class OrderedReporter<B extends object> {
     }, interval);
   }
   private async heartbeat(): Promise<void> {
-    const started = this.clock.now();
     try {
       await this.control("/heartbeat", {
         method: "POST",
@@ -254,13 +263,8 @@ export class OrderedReporter<B extends object> {
           detail: this.observation.failure?.slice(0, reportingDetailLimit) ?? null,
         }),
       });
-    } catch (error) {
-      // Keep the rejection: a deadline that expired and a host that refused look alike otherwise.
-      const elapsed = Math.round(this.clock.now() - started);
-      this.cancelDelivery(
-        `Collector heartbeat failed after ${elapsed} ms: ${controlError(error)}`,
-        error,
-      );
+    } catch {
+      // control() already cancelled delivery with this failure's own reason.
     } finally {
       this.heartbeatBusy = false;
     }
@@ -268,10 +272,12 @@ export class OrderedReporter<B extends object> {
   /**
    * A busy host or page may answer late, but the host declares the document lost once its heartbeat
    * budget passes without contact. Waiting exactly that long tolerates every reply the host still
-   * accepts, and a host that is gone or answers malformed still fails without waiting.
+   * accepts, and a host that is gone or answers malformed still fails without waiting. Every failure
+   * cancels delivery here, with a reason naming its kind, elapsed time and rejection.
    */
   async control(url: string, init: Omit<RequestInit, "signal"> = {}): Promise<HostReply> {
     const signal = this.clock.abortTimeout(this.heartbeatMs);
+    const started = this.clock.now();
     if (this.controlCount++ === 0) {
       const idle = Promise.withResolvers<void>();
       this.controlDrain = idle.promise;
@@ -282,43 +288,59 @@ export class OrderedReporter<B extends object> {
       response = await this.post(url, { ...init, signal });
       return await this.hostReply(response, signal);
     } catch (error) {
-      this.observation.controlFailure ??= {
-        run: this.run,
-        doc: this.observation.doc,
-        path: url.split("?")[0] ?? url,
-        method: init.method ?? "GET",
-        error: controlError(error),
-        abort: signal.aborted ? controlError(signal.reason) : null,
-        ...(response
-          ? { phase: "reply", status: response.status }
-          : { phase: "transport", status: null }),
-      };
+      this.controlFailed({ url, method: init.method ?? "GET", started, signal, response, error });
       throw error;
     } finally {
       if (--this.controlCount === 0) this.controlSettled?.();
     }
   }
-  async hostReply(response: Response, signal?: AbortSignal): Promise<HostReply> {
+  private controlFailed(failure: {
+    url: string;
+    method: string;
+    started: number;
+    signal: AbortSignal;
+    response: Response | undefined;
+    error: unknown;
+  }): void {
+    const { url, method, signal, response, error } = failure;
+    const path = url.split("?")[0] ?? url;
+    const elapsed = Math.round(this.clock.now() - failure.started);
+    this.observation.controlFailure ??= {
+      run: this.run,
+      doc: this.observation.doc,
+      path,
+      method,
+      error: controlError(error),
+      abort: signal.aborted ? controlError(signal.reason) : null,
+      ...(response
+        ? { phase: "reply", status: response.status }
+        : { phase: "transport", status: null }),
+    };
+    const label = path === "/heartbeat" ? "Collector heartbeat" : `Collector control ${path}`;
+    const kind = controlFailureKind(response, signal, this.heartbeatMs);
+    this.cancelDelivery(
+      `${label} failed after ${elapsed} ms (${kind}): ${controlError(error)}`,
+      error,
+    );
+  }
+  private async hostReply(response: Response, signal: AbortSignal): Promise<HostReply> {
     if (!response.ok) {
       // The status line already decides an error reply; never wait on its body.
       void response.body?.cancel().catch(() => {});
-      throw this.invalidReply();
+      throw new Error(`Collector control reply has HTTP status ${response.status}`);
     }
     let reply: unknown;
     try {
       reply = await response.json();
     } catch (error) {
       // A body cut off by the control deadline is a lost host, not a malformed reply.
-      if (signal?.aborted) throw error;
-      throw this.invalidReply();
+      if (signal.aborted) throw error;
+      // The parse error can quote the body, which may be private; the kind names the fault.
+      throw new Error("Collector control reply is not JSON");
     }
-    if (!hostReply(reply)) throw this.invalidReply();
+    if (!hostReply(reply)) throw new Error("Collector control reply does not match its schema");
     if (reply.kind === "cancelled") this.cancelDelivery("Collector cancelled reporting");
     return reply;
-  }
-  private invalidReply(): Error {
-    this.cancelDelivery("Invalid collector control reply");
-    return new Error("Invalid collector control reply");
   }
   stop(): Promise<void> {
     this.heartbeatEnabled = false;

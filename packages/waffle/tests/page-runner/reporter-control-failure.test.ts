@@ -12,7 +12,9 @@ type Mode =
   | "stalled-body"
   | "error-held"
   | "malformed"
-  | "gone";
+  | "gone"
+  | "error-once"
+  | "malformed-once";
 type Fixture = {
   reporter: OrderedReporter<Body>;
   collector: Collector;
@@ -95,6 +97,8 @@ async function control(
       requests.push(path);
       if (path !== "/heartbeat") return dispatch(request);
       arrival(++beats).resolve();
+      if (mode === "error-once" && beats === 1) return new Response(null, { status: 503 });
+      if (mode === "malformed-once" && beats === 1) return new Response("PRIVATE_RESPONSE_CANARY");
       if (mode === "timeout") return held.promise;
       if (mode === "stalled-body") return openBody(streams, 200, '{"kind":');
       if (mode === "error-held") return openBody(streams, 503, '{"kind":"live"');
@@ -150,33 +154,52 @@ function aborted(reporter: OrderedReporter<Body>): Promise<void> {
   return signal.promise;
 }
 
-const invalidReply = "Invalid collector control reply";
 const heartbeatFailed = "Collector heartbeat failed";
 const failures = {
-  unbound: { failure: invalidReply, error: invalidReply, phase: "reply", status: 409 },
-  malformed: { failure: invalidReply, error: invalidReply, phase: "reply", status: 200 },
-  timeout: { failure: heartbeatFailed, error: "TimeoutError", phase: "transport", status: null },
-  "stalled-body": { failure: heartbeatFailed, error: "TimeoutError", phase: "reply", status: 200 },
-  "error-held": { failure: invalidReply, error: invalidReply, phase: "reply", status: 503 },
-  gone: { failure: heartbeatFailed, error: "", phase: "transport", status: null },
+  unbound: { kind: "HTTP 409", error: "HTTP status 409", phase: "reply", status: 409 },
+  malformed: {
+    kind: "malformed HTTP 200 reply",
+    error: "is not JSON",
+    phase: "reply",
+    status: 200,
+  },
+  timeout: {
+    kind: "no complete reply within 300 ms",
+    error: "TimeoutError",
+    phase: "transport",
+    status: null,
+  },
+  "stalled-body": {
+    kind: "no complete reply within 60000 ms",
+    error: "TimeoutError",
+    phase: "reply",
+    status: 200,
+  },
+  "error-held": { kind: "HTTP 503", error: "HTTP status 503", phase: "reply", status: 503 },
+  gone: { kind: "transport failure", error: "", phase: "transport", status: null },
 } as const;
 
-// A heartbeat failure names the rejection and how long the request ran, and the abort reason keeps
-// the original rejection as its cause. An invalid reply is its own complete diagnosis.
+function escaped(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+// Every heartbeat failure names its kind, how long the request ran and the rejection, and the abort
+// reason keeps the original rejection as its cause.
 function expectFailure(
   reporter: OrderedReporter<Body>,
   expected: (typeof failures)[keyof typeof failures],
 ): void {
   const reason: unknown = reporter.signal.reason;
-  if (expected.failure === invalidReply) {
-    expect(reporter.observation.failure).toBe(invalidReply);
-    return;
-  }
-  expect(reporter.observation.failure).toMatch(
-    new RegExp(`^${heartbeatFailed} after \\d+ ms: ${expected.error}`),
+  // A missing failure becomes "" and fails the pattern below.
+  const failure = reporter.observation.failure ?? "";
+  expect(failure).toMatch(
+    new RegExp(
+      `^${heartbeatFailed} after \\d+ ms \\(${escaped(expected.kind)}\\): .*${expected.error}`,
+    ),
   );
+  expect(failure).not.toContain("PRIVATE_RESPONSE_CANARY");
   expect(reason).toBeInstanceOf(Error);
-  expect((reason as Error).message).toBe(reporter.observation.failure);
+  expect((reason as Error).message).toBe(failure);
   expect((reason as Error).cause).toBeDefined();
   expect(String((reason as Error).cause)).toContain(expected.error);
 }
@@ -297,8 +320,29 @@ test("the heartbeat after a failed one tells the host why the page stopped repor
     await within(reporter.stop(), "detail reporter stop");
   }
   expect(reporter.observation.failure).toMatch(
-    /^Collector heartbeat failed after \d+ ms: TimeoutError: signal timed out$/,
+    /^Collector heartbeat failed after \d+ ms \(transport failure\): TimeoutError: signal timed out$/,
   );
   expect(bodies[0]).toMatchObject({ failure: null, detail: null });
   expect(bodies[1]).toMatchObject({ failure: "cancelled", detail: reporter.observation.failure });
+});
+
+async function hostReason(mode: "error-once" | "malformed-once"): Promise<string | undefined> {
+  let reason: string | undefined;
+  await control(mode, 60_000, async ({ reporter, collector, heartbeat }) => {
+    reporter.startHeartbeat(10);
+    await within(heartbeat(2), `${mode} heartbeat after the rejected one`);
+    await within(reporter.stop(), `${mode} reporter stop`);
+    reason = collector.failures.find((failure) => failure.category === "page-reporting")?.detail;
+  });
+  return reason;
+}
+
+test("the host records distinct reasons for an error status and a malformed reply", async () => {
+  const status = await hostReason("error-once");
+  const malformed = await hostReason("malformed-once");
+  expect(status).toMatch(/^cancelled: Collector heartbeat failed after \d+ ms \(HTTP 503\): /);
+  expect(malformed).toMatch(
+    /^cancelled: Collector heartbeat failed after \d+ ms \(malformed HTTP 200 reply\): /,
+  );
+  expect(malformed).not.toContain("PRIVATE_RESPONSE_CANARY");
 });
