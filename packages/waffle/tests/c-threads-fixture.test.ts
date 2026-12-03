@@ -89,7 +89,8 @@ test("disabled compiler tests discover without a scratch root or SDK", async () 
     child.kill();
     await child.exited;
   }
-});
+  // Hang cap only: a nested `bun test` starves past 5 s on a loaded host.
+}, 60_000);
 
 test("dependency parsing preserves escaped paths and compiler continuations", () => {
   expect(

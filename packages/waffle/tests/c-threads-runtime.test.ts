@@ -21,7 +21,8 @@ test("the C Runtime runner requires an explicit artifact and never builds one", 
     child.kill();
     await child.exited;
   }
-});
+  // Hang cap only: a fresh Bun process loading the runner starves past 5 s on a loaded host.
+}, 60_000);
 
 for (const mode of ["pair", "repeat", "nested"]) {
   test.skipIf(!directory)(

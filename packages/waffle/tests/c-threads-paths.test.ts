@@ -10,11 +10,14 @@ const omitted = new Set(["node_modules", "dist", "target"]);
 const locations = ["plain", "space root", "literal%20root", "café日本語"];
 let scratch = "";
 
-afterAll(() => {
-  if (scratch) rmSync(scratch, { recursive: true, force: true });
-});
 // Four full package copies: under a second when idle, 5.7 s on a loaded PC (Bun hook default: 5 s).
-// A hang cap, not a speed check.
+// Both hooks get a hang cap, not a speed check: removing the copies is just as load-sensitive.
+afterAll(
+  () => {
+    if (scratch) rmSync(scratch, { recursive: true, force: true });
+  },
+  { timeout: 120_000 },
+);
 beforeAll(
   () => {
     scratch = mkdtempSync(join(tmpdir(), "waffle-c-thread-paths-"));
@@ -60,7 +63,8 @@ for (const location of locations) {
       child.kill();
       await child.exited;
     }
-  }, 30_000);
+    // Hang cap only: above the nested run's two 60 s subprocess caps plus its short tests.
+  }, 240_000);
 
   test(`C-thread browser and Safari packet inputs bundle from ${location}`, async () => {
     const packet: typeof import("./c-threads-packet.js") = await import(
