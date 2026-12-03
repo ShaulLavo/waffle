@@ -327,7 +327,8 @@ test("concurrent page spawns over one owner lane, from two clients, queue instea
   expect(pids).toEqual(pids.toSorted((a, b) => a - b));
   expect(new Set(pids).size).toBe(3);
   for (const pid of pids) await f.owner.admitted(pid);
-  await until(() => pids.every((pid) => f.launched.some((c) => c.pid === pid)), "the launches");
+  const launched = () => new Set(f.launched.map((context) => context.pid));
+  await until(() => pids.every((pid) => launched().has(pid)), "the launches");
   // A refusal keeps the queue moving for the spawn behind it.
   const refused = f.client.spawnAsync(f.root.pid, { ...request, job: 999 });
   const after = second.spawnAsync(f.root.pid, request);
