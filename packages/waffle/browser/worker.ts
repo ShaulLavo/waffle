@@ -51,6 +51,7 @@ import {
   processOutcome,
   readOutcome,
   markStarted,
+  waitStatus,
 } from "../proc/outcome.js";
 // Process bootstrap shared by preview1 commands and injected guest executors.
 import { checkedSignal, ProcessError, type ProcessExit } from "../proc/types.js";
@@ -77,7 +78,6 @@ import type { ProcessABI } from "../proc/abi.js";
 
 import { ExecutableFormatError, startFailure, type StartFailure } from "../proc/start-failure.js";
 import { describeStartError } from "../proc/start-diagnostic.ts";
-import { waitStatus } from "../proc/wait-status.js";
 
 import { fatalInterrupt } from "../interrupt/check.js";
 import type {

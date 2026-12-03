@@ -51,7 +51,7 @@ export {
   startStatus,
   type OutcomeWord,
 } from "../proc/outcome.js";
-export { waitStatus } from "../proc/wait-status.js";
+export { waitStatus } from "../proc/outcome.js";
 export {
   checkedSignal,
   checkedProcessCwd,

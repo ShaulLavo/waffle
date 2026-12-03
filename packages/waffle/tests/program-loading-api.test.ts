@@ -10,7 +10,7 @@ import {
 } from "../programs/index.js";
 import { DescriptorTable } from "../core/descriptors.js";
 import { createProgramShell } from "./fixtures/program-shell.js";
-import { waitStatus } from "../proc/wait-status.js";
+import { waitStatus } from "../proc/outcome.js";
 import { wasiCat } from "./fixtures/wasi-cat.js";
 import { SharedFilesystem } from "../browser/shared-fs.js";
 

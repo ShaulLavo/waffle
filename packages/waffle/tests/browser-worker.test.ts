@@ -2000,7 +2000,7 @@ for (const winner of [
 ] as const) {
   test(`generic default action preserves existing ${winner.kind} ${winner.code} without signal unwind`, async () => {
     const { WasiExit } = await import("../core/index.js");
-    const { waitStatus } = await import("../proc/wait-status.js");
+    const { waitStatus } = await import("../proc/outcome.js");
     const runtimeProcess = createWorkerProcessTransport(),
       state = workerProcessState(runtimeProcess);
     let signalCalls = 0;

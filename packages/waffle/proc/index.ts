@@ -23,7 +23,7 @@ export {
 export type { OutcomeTransfer, OutcomeCellTransfer, OutcomeWordTransfer } from "./outcome.js";
 export { ExecutableFormatError, startFailure } from "./start-failure.js";
 export type { StartFailure } from "./start-failure.js";
-export { waitStatus } from "./wait-status.js";
+export { waitStatus } from "./outcome.js";
 export { ExecutableRegistry, ExecutableNotFound, ExecutableNotRunnable } from "./registry.js";
 export type {
   Executable,
@@ -76,10 +76,7 @@ export type {
 } from "./worker-client.js";
 export { WorkerProcessBroker } from "./worker-broker.js";
 export type { WorkerProcessBrokerOptions } from "./worker-broker.js";
-export {
-  createFilesystemDescriptorCodec,
-  isFilesystemKernelFdToken,
-} from "./filesystem-codec.js";
+export { createFilesystemDescriptorCodec, isFilesystemKernelFdToken } from "./filesystem-codec.js";
 export type { FilesystemKernelFdToken } from "./filesystem-codec.js";
 export {
   PipeController,

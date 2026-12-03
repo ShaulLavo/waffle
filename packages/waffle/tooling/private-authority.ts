@@ -203,7 +203,6 @@ export const enforcedModules = [
   "proc/start-diagnostic.ts",
   "proc/start-failure.ts",
   "proc/types.ts",
-  "proc/wait-status.ts",
   "proc/worker-access.ts",
   "proc/worker-client.ts",
   "proc/owner/lane.ts",

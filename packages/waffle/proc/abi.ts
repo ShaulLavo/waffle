@@ -39,9 +39,8 @@ import { FilesystemError, type FileSystem } from "../core/filesystem.js";
 import { withFileOffset } from "../core/open-file.js";
 import { PipeController, type PipeEndpoint } from "./pipes.js";
 import { PtyEndpoint, allocatePtyGeometry, validatePtyDimensions } from "./pty.js";
-import { readOutcome } from "./outcome.js";
+import { readOutcome, waitStatus } from "./outcome.js";
 import { WasiExit } from "../core/wasi.js";
-import { waitStatus } from "./wait-status.js";
 import { spawnError, startFailureErrno } from "./start-failure.js";
 import { describeStartError, diagnosticBytes } from "./start-diagnostic.ts";
 import {

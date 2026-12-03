@@ -92,7 +92,7 @@ export {
   outcomeWord,
   startStatus,
 } from "../proc/outcome.js";
-export { waitStatus } from "../proc/wait-status.js";
+export { waitStatus } from "../proc/outcome.js";
 export {
   checkedSignal,
   ProcessError,
