@@ -9,6 +9,7 @@ import { resolve } from "node:path";
 import type { Browser, BrowserContext } from "playwright";
 import { BrowserRunnerLifecycle, browserBundle, engines } from "./browser-runner-lifecycle.js";
 import { storageRepeat, storageRunBudget } from "./storage-run-budget.js";
+import { runStorageCase, StorageCaseTimeout } from "./storage-case-deadline.js";
 import {
   formatNavigationServerEvent,
   NavigationDiagnostics,
@@ -78,7 +79,11 @@ async function runCase(
   // Ephemeral WebKit profiles expose getDirectory() but reject access to the OPFS root.
   const persistent = name === "webkit";
   try {
-    const returned = await inWorker<string>(browser, { kind: "run", backend, label }, persistent);
+    const returned = await runStorageCase(
+      `${name} ${backend}: ${label}`,
+      () => inWorker<string>(browser, { kind: "run", backend, label }, persistent),
+      () => lifecycle.close(),
+    );
     if (returned !== label)
       throw new Error(`Wrong Worker label: ${JSON.stringify(returned)}, expected ${label}`);
     passed[backend].push(label);
@@ -87,7 +92,7 @@ async function runCase(
     const failure = `${name} ${backend}: ${label}\n${String(error)}`;
     failures.push(failure);
     console.error(`  FAIL ${failure}`);
-    if (persistentShutdownFailed) throw error;
+    if (persistentShutdownFailed || error instanceof StorageCaseTimeout) throw error;
   }
 }
 async function runBrowser(name: string, failures: string[]): Promise<void> {
@@ -102,7 +107,11 @@ async function runBrowser(name: string, failures: string[]): Promise<void> {
     );
   const browser = await lifecycle.launch(engine);
   try {
-    const listed = await inWorker<TestList>(browser, { kind: "list" });
+    const listed = await runStorageCase(
+      `${name} storage case list`,
+      () => inWorker<TestList>(browser, { kind: "list" }),
+      () => lifecycle.close(),
+    );
     const passed: TestList = { indexeddb: [], opfs: [] };
     let selected = 0;
     const cases = storageCases(listed).filter(

@@ -7,12 +7,16 @@ import {
 } from "../../testing/browser-timeouts.js";
 import {
   storageRepeat,
+  storageCaseDeadlineMs,
   storageCaseMarginMs,
   storageRunBudget,
   storageSupervisorBudget,
 } from "../../testing/storage-run-budget.js";
 
 test("storage deadlines cover every selected case and repeat plus setup and cleanup", () => {
+  expect(storageCaseDeadlineMs).toBe(
+    browserLaunchTimeoutMs + browserNavigationTimeoutMs + storageWorkerTimeoutMs,
+  );
   for (const filter of [undefined, "IndexedDB diskfs physical size stays bounded"]) {
     const selected = storageInventory().filter(
       (item) => !filter || item.label.includes(filter),
