@@ -704,11 +704,11 @@ jobs:
           bun "$reporter" measure "$GITHUB_WORKSPACE/packages/waffle" > "$current"
           if [[ ! -f "$baseline" ]]; then measure "$BASE" "$baseline"; fi
           if [[ -z "$PR_HEAD" ]]; then
-            bun "$reporter" report "$current" | tee -a "$GITHUB_STEP_SUMMARY"
+            bun "$reporter" report "$current" >> "$GITHUB_STEP_SUMMARY"
           else
             measure "$PR_HEAD" "$head"
             printf 'Merge base: %s. PR head: %s.\n\n' "$BASE" "$PR_HEAD" >> "$GITHUB_STEP_SUMMARY"
-            bun "$reporter" report "$head" "$baseline" | tee -a "$GITHUB_STEP_SUMMARY"
+            bun "$reporter" report "$head" "$baseline" >> "$GITHUB_STEP_SUMMARY"
           fi
       - name: Fetch PR base ref for baseline checks
         if: github.event_name == 'pull_request'
