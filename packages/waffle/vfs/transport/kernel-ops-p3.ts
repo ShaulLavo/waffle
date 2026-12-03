@@ -17,7 +17,7 @@ import { OpenFlagBit, VfsOpcode } from "./lane-layout.js";
 
 const READDIR_HAS_MORE_BIT = 1n << 32n;
 
-/** Dispatch Phase 3 capability-relative preopen opcodes (`OPENAT`, `READDIR_FD`, Spec §11.3). */
+/** Dispatch descriptor-relative opcodes (`OPENAT`, `READDIR_FD`). */
 export async function dispatchPhase3Op(
   host: Phase2DispatchHost,
   pid: number,
@@ -125,12 +125,11 @@ async function handleReaddirFd(
   const dirFd = Number(req.arg0);
   const dirEntry = proc.fds.require(dirFd, FD_RIGHT_READ);
   const limit = Math.max(1, Math.min(256, Number(req.arg1) || 128));
-  const afterLen = Number(req.arg2);
-  if (!Number.isInteger(afterLen) || afterLen < 0 || afterLen > req.payload.byteLength) {
+  // The payload is only the continuation name; `arg2` repeats its length.
+  if (Number(req.arg2) !== req.payload.byteLength) {
     throw new VfsErrnoError(Errno.EINVAL, "Invalid readdir cursor length");
   }
-  const pathLen = req.payload.byteLength - afterLen;
-  const afterName = afterLen > 0 ? req.payload.subarray(pathLen) : undefined;
+  const afterName = req.payload.byteLength > 0 ? req.payload : undefined;
   dirEntry.ofd.pinIo();
   try {
     const page = await readDirectoryPageForOfd(host, dirEntry.ofd, afterName, limit, req.caller);

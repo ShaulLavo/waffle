@@ -634,60 +634,6 @@ export class VfsGuestClient {
     return Number(res.res);
   }
 
-  /** Fetch one cursor-paginated directory page relative to a capability preopen FD. */
-  async readdirFdPage(
-    dirFd: number,
-    relPath: BytePath = ".",
-    options?: { readonly afterName?: Uint8Array; readonly limit?: number },
-  ): Promise<{ readonly entries: readonly DirectoryEntry[]; readonly hasMore: boolean }> {
-    const rawPath = encodeBytePath(relPath);
-    const afterName = options?.afterName;
-    let payload: Uint8Array;
-    if (afterName && afterName.byteLength > 0) {
-      payload = new Uint8Array(rawPath.byteLength + afterName.byteLength);
-      payload.set(rawPath, 0);
-      payload.set(afterName, rawPath.byteLength);
-    } else {
-      payload = rawPath;
-    }
-    const res = this.unwrapSimple(
-      await this.runSimpleAsync(
-        VfsOpcode.READDIR_FD,
-        0,
-        BigInt(dirFd),
-        BigInt(options?.limit ?? 128),
-        BigInt(afterName?.byteLength ?? 0),
-        payload,
-      ),
-    );
-    const entries = decodeDirectoryEntries(res.payload);
-    const hasMore = (res.res & (1n << 32n)) !== 0n;
-    return { entries, hasMore };
-  }
-
-  /** Enumerate entries relative to a capability directory preopen FD (drains all pages unless `limit` caps total). */
-  async readdirFd(
-    dirFd: number,
-    relPath: BytePath = ".",
-    limit?: number,
-  ): Promise<readonly DirectoryEntry[]> {
-    const out: DirectoryEntry[] = [];
-    let afterName: Uint8Array | undefined;
-    while (true) {
-      const pageLimit = limit !== undefined ? Math.min(256, limit - out.length) : 256;
-      if (pageLimit <= 0) break;
-      const page = await this.readdirFdPage(dirFd, relPath, {
-        ...(afterName ? { afterName } : {}),
-        limit: pageLimit,
-      });
-      out.push(...page.entries);
-      if (!page.hasMore || page.entries.length === 0) break;
-      if (limit !== undefined && out.length >= limit) break;
-      afterName = page.entries[page.entries.length - 1]!.name;
-    }
-    return out;
-  }
-
   // ---- Phase 2 Canonical Syscalls (K5-K9) ----
 
   async dup2(
