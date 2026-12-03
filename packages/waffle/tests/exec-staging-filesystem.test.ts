@@ -14,7 +14,7 @@ import {
 import { runCommand } from "../proc/command-runner.js";
 import { commandTransferBytes } from "../proc/command-transfer.js";
 import type { HostCommand } from "../proc/command.js";
-import { readExecCompletion } from "../proc/exec.js";
+import { EXEC_COMPLETION_BYTES, readExecCompletion } from "../proc/exec.js";
 import { ProcessIdentityAllocator } from "../proc/identity.js";
 import { ExecutableRegistry } from "../proc/registry.js";
 import { ProcessTable } from "../proc/table.js";
@@ -826,10 +826,18 @@ test("disposal releases an idle spare lane", async () => {
 
 /**
  * Two exec requests from one source image: the first is held in executable resolution, after
- * its staging, when the second arrives. A second attach that does arrive is held too.
+ * its staging, when the second arrives. A second attach that does arrive is held too. The
+ * second is a fresh exec from the image, or a replay of the first's notice with its own
+ * completion, as a stale guest could post it while the first's command handoff is pending.
  */
-async function overlappingExecs(f: Fixture) {
+async function overlappingExecs(f: Fixture, second: "exec" | "replay" = "exec") {
   const { image, descriptors } = await keptSource(f);
+  let posted: Extract<WorkerProcessMessage, { operation: "exec" }> | undefined;
+  const runtimeMessage = f.broker.runtimeMessage.bind(f.broker);
+  f.broker.runtimeMessage = (message, sender) => {
+    if (message.operation === "exec") posted ??= message;
+    return runtimeMessage(message, sender);
+  };
   const resolving = Promise.withResolvers<void>();
   const resolved = Promise.withResolvers<void>();
   cleanup.push(() => resolved.resolve());
@@ -856,10 +864,21 @@ async function overlappingExecs(f: Fixture) {
     attachHeld = true;
     return held.promise;
   };
-  const second = f.exec(image, descriptors, kept);
-  const settled = () => readExecCompletion(second.completion) !== null || attachHeld;
+  const next = second === "exec" ? f.exec(image, descriptors, kept) : replay(f, image.pid, posted!);
+  const settled = () => readExecCompletion(next.completion) !== null || attachHeld;
   await until(settled, "second exec admission");
-  return { image, descriptors, first, second, successors, resolved, held };
+  return { image, descriptors, first, second: next, successors, resolved, held };
+}
+
+function replay(
+  f: Fixture,
+  sender: number,
+  message: Extract<WorkerProcessMessage, { operation: "exec" }>,
+) {
+  // A separately delivered copy: its own transport object and completion, the same cells.
+  const completion = new SharedArrayBuffer(EXEC_COMPLETION_BYTES);
+  const copy = { ...message, transport: { ...message.transport, resources: [] }, completion };
+  return { completion, admitted: f.broker.runtimeMessage(copy, sender) };
 }
 
 test("a second exec from an image whose first exec is resolving is refused before staging", async () => {
@@ -873,19 +892,24 @@ test("a second exec from an image whose first exec is resolving is refused befor
     return 0;
   });
   const run = await overlappingExecs(f);
-  // The first exec commits, and its successor image is installed and running.
-  run.resolved.resolve();
-  await until(() => readExecCompletion(run.first.completion) !== null, "first exec completion");
-  expect(readExecCompletion(run.first.completion)!.result).toBe(0);
-  run.image.worker.emit({ type: "replaced" });
-  await running.promise;
-  run.held.resolve();
-  await until(() => readExecCompletion(run.second.completion) !== null, "second exec completion");
-  // The old image's second request stays refused and staged nothing.
-  expect(readExecCompletion(run.second.completion)!.result).toBe(-ProcessErrno.NOTSUP);
-  expect(run.successors).toHaveLength(1);
-  f.hooks.onRequest = undefined;
-  finish.resolve();
+  try {
+    // The first exec commits, and its successor image is installed and running.
+    run.resolved.resolve();
+    await until(() => readExecCompletion(run.first.completion) !== null, "first exec completion");
+    expect(readExecCompletion(run.first.completion)!.result).toBe(0);
+    run.image.worker.emit({ type: "replaced" });
+    await running.promise;
+    run.held.resolve();
+    await until(() => readExecCompletion(run.second.completion) !== null, "second completion");
+    // The old image's second request stays refused and staged nothing.
+    expect(readExecCompletion(run.second.completion)!.result).toBe(-ProcessErrno.NOTSUP);
+    expect(run.successors).toHaveLength(1);
+  } finally {
+    // An early failure must not leave generation 2 or a held request blocking teardown.
+    f.hooks.onRequest = undefined;
+    run.held.resolve();
+    finish.resolve();
+  }
   await run.second.admitted;
   await run.image.exit;
   run.descriptors.dispose();
@@ -917,4 +941,94 @@ test("a source killed while its first exec resolves retires after every staged h
   await f.fs.drain();
   expect(f.lanes()).toBe(0);
   expect(f.pageLanes()).toBe(0);
+});
+
+test("a refused replay of a command exec leaves its handoff, so quiescence waits for rollback", async () => {
+  const f = await fixture(async () => 0, testReservations(), "command");
+  const run = await overlappingExecs(f, "replay");
+  expect(readExecCompletion(run.second.completion)!.result).toBe(-ProcessErrno.NOTSUP);
+  expect(run.successors).toHaveLength(1);
+  const successor = run.successors[0]!;
+  let quiescent = false;
+  cleanup.push(
+    f.supervisor.onProcessQuiescent((event) => {
+      if (event.pid === run.image.pid) quiescent = true;
+    }),
+  );
+  const exit = Promise.withResolvers<void>();
+  cleanup.push(() => exit.resolve());
+  let exitHeld = false;
+  f.hooks.onRequest = (req) => {
+    if (req.type !== "exitProcess" || req.pid !== successor) return;
+    exitHeld = true;
+    return exit.promise;
+  };
+  f.supervisor.kill(run.image.pid, 9);
+  run.image.unwound();
+  await until(() => exitHeld, "held successor exit");
+  // A later page request is answered while quiescence still waits for the rollback.
+  await f.readFile("/kept");
+  expect(quiescent).toBe(false);
+  expect(f.alive(successor)).toBe(true);
+  exit.resolve();
+  await until(() => quiescent, "source quiescence");
+  expect(f.alive(successor)).toBe(false);
+  run.resolved.resolve();
+  f.hooks.onRequest = undefined;
+  await run.first.admitted;
+  expect(readExecCompletion(run.first.completion)!.result).toBeLessThan(0);
+  run.descriptors.dispose();
+});
+
+test("a failed staging rollback after the source is killed fails the source's retirement", async () => {
+  const f = await fixture();
+  const { image, descriptors } = await keptSource(f);
+  const job = f.supervisor.table.require(image.pid).job;
+  const attach = Promise.withResolvers<void>();
+  cleanup.push(() => attach.resolve());
+  const attaching = Promise.withResolvers<void>();
+  let successor = 0;
+  f.hooks.onRequest = (req) => {
+    if (req.type === "spawnFds") successor = req.childPid;
+    if (req.type !== "attachSpawnedLane") return;
+    attaching.resolve();
+    return attach.promise;
+  };
+  // The kernel answers the successor's exit with a failure and stays live.
+  const exit = f.processTable.exitProcess;
+  f.processTable.exitProcess = (pid) =>
+    pid === successor
+      ? Promise.reject(new Error("injected exit failure"))
+      : exit.call(f.processTable, pid);
+  cleanup.push(() => {
+    f.processTable.exitProcess = exit;
+  });
+  const { completion, admitted } = f.exec(
+    image,
+    descriptors,
+    request("cmd", [{ parent: 5, child: 1 }]),
+  );
+  await attaching.promise;
+  f.supervisor.kill(image.pid, 9);
+  image.unwound();
+  await until(() => !f.workers.includes(image.worker), "source worker stop");
+  attach.resolve();
+  await admitted.catch(() => {});
+  const retirement = () => {
+    try {
+      return f.supervisor.jobRetired(job) ? "complete" : undefined;
+    } catch (error) {
+      return error;
+    }
+  };
+  await until(() => retirement() !== undefined, "source retirement");
+  // The successor's kernel record outlived the failed rollback: retirement reports the failure.
+  expect(retirement()).toMatchObject({ errno: 29 });
+  expect(f.alive(successor)).toBe(true);
+  expect(String(f.diagnostics)).toContain("injected exit failure");
+  await until(() => readExecCompletion(completion) !== null, "exec completion");
+  expect(readExecCompletion(completion)!.result).toBeLessThan(0);
+  f.processTable.exitProcess = exit;
+  f.hooks.onRequest = undefined;
+  descriptors.dispose();
 });

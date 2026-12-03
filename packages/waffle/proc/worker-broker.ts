@@ -122,6 +122,12 @@ export class WorkerProcessBroker {
   /** One root per active directory, not one tombstone per historical process. */
   private readonly directories = new Map<string, WorkerProcessTransport>();
   private readonly failedCleanup = new Set<number>();
+  /**
+   * The admitted exec request that owns each process's command handoff, until that request
+   * confirms it or settles without a replacement. A replayed or refused request for the same
+   * generation never confirms a handoff another request owns.
+   */
+  private readonly execOwners = new Map<number, WorkerProcessTransport>();
   private readonly rejectedCleanup = new Map<
     number,
     { resourcesReleased: boolean; fenced: boolean }
@@ -508,6 +514,7 @@ export class WorkerProcessBroker {
     }
   }
   private currentExecTransfer(transport: WorkerProcessTransport): boolean {
+    if (!this.ownsExec(transport)) return false;
     try {
       const handoff = commandExecTransfer(transport);
       return !handoff || controlLoad(handoff) === transport.generation;
@@ -516,7 +523,16 @@ export class WorkerProcessBroker {
       return false;
     }
   }
+  private ownsExec(transport: WorkerProcessTransport): boolean {
+    const owner = this.execOwners.get(transport.pid);
+    return !owner || owner === transport;
+  }
+  private releaseExecOwner(transport: WorkerProcessTransport): void {
+    if (this.execOwners.get(transport.pid) === transport) this.execOwners.delete(transport.pid);
+  }
   private confirmExec(transport: WorkerProcessTransport): void {
+    if (!this.ownsExec(transport)) return;
+    this.execOwners.delete(transport.pid);
     const handoff = commandExecTransfer(transport);
     if (!handoff) return;
     controlCas(handoff, 0, transport.generation, 0);
@@ -559,9 +575,12 @@ export class WorkerProcessBroker {
     transport.resources = [];
     let descriptors: DescriptorTable | undefined;
     let codec: WorkerDescriptorCodec | undefined;
-    // Settles once the staged holds belong to the replacement or have been released.
+    // Settles once the staged holds belong to the replacement or have been released, and
+    // rejects with a failed release so a joined retirement reports it.
     const staging = Promise.withResolvers<void>();
+    staging.promise.catch(() => {});
     let release: (() => void) | undefined;
+    let begun = false;
     try {
       const sender = this.get(senderPid ?? transport.pid);
       const live = () =>
@@ -586,6 +605,7 @@ export class WorkerProcessBroker {
       // One exec per image stages at a time; a source retired during staging finishes
       // retiring only after the staged holds settle.
       release = supervisor.stageReplacement(transport.pid, staging.promise);
+      this.execOwners.set(transport.pid, transport);
       transport.resources = await this.options.stageExec(transport, sender, described, live);
       // A kill during the staging waits rolls the staged holds back through discardExec.
       if (!live()) throw new ProcessError(ProcessErrno.SRCH, "exec sender has exited");
@@ -608,12 +628,19 @@ export class WorkerProcessBroker {
           this.confirmExec(transport);
         },
         discard: (staged) =>
-          this.cleanupTransfer(transport, () => this.releaseExec(transport, staged, codec)),
+          this.cleanupTransfer(transport, () => this.releaseExec(transport, staged, codec)).finally(
+            () => this.releaseExecOwner(transport),
+          ),
       });
+      begun = true;
     } catch (error) {
-      await this.discardExec(message, error, descriptors);
+      await this.discardExec(message, error, descriptors).catch((cleanup: unknown) => {
+        staging.reject(cleanup);
+        throw cleanup;
+      });
     } finally {
       release?.();
+      if (!begun) this.releaseExecOwner(transport);
       staging.resolve();
     }
   }
