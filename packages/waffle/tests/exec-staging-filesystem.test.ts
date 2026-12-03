@@ -237,6 +237,8 @@ async function fixture(
       await flush(root.pid);
       return result;
     });
+    // A test that ends with the source still running leaves this to teardown; awaiters still see it.
+    exit.catch(() => {});
     /** What a real guest posts once a SIGKILL has unwound it. */
     const unwound = () => worker.emit({ type: "exit", code: 137, signal: 9, sleep: "atomics" });
     return { pid, worker, transport, identity, exit, unwound };

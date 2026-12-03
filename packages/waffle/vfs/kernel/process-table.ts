@@ -210,8 +210,7 @@ export class KernelProcessTable {
 
   ensureProcess(caller: CallerContext): KernelProcessState {
     const existing = this.processes.get(caller.pid);
-    if (!existing && this.retired.has(caller.pid))
-      throw new VfsErrnoError(Errno.EEXIST, `Process ${caller.pid} already exists`);
+    if (!existing) this.assertUnusedPid(caller.pid);
     if (existing) {
       if (!existing.alive) {
         throw new VfsErrnoError(Errno.EBADF, `Process ${caller.pid} has already exited`);
