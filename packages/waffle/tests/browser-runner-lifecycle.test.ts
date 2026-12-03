@@ -194,7 +194,7 @@ async function fillProfile(profile: string): Promise<void> {
   }
 }
 test("concurrent removal of a profile and its scratch directory removes both", async () => {
-  const root = await mkdtemp(resolve("/work/tmp", "vfs-remove-"));
+  const root = await mkdtemp(resolve(tmpdir(), "vfs-remove-"));
   try {
     for (let round = 0; round < 10; round++) {
       const lifecycle = new BrowserRunnerLifecycle(60_000, 5000, undefined, "caller");
@@ -215,7 +215,7 @@ test("concurrent removal of a profile and its scratch directory removes both", a
 
 for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const)
   test(`${signal} exits only after the profile and its scratch directory are removed`, async () => {
-    const root = await mkdtemp(resolve("/work/tmp", "vfs-signal-"));
+    const root = await mkdtemp(resolve(tmpdir(), "vfs-signal-"));
     // A context that takes a while to close, so a second signal lands mid-teardown.
     const script = `import { BrowserRunnerLifecycle } from ${JSON.stringify(resolve(import.meta.dir, "../testing/browser-runner-lifecycle.ts"))};
       const lifecycle = new BrowserRunnerLifecycle(60_000);
