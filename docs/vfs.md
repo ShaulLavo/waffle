@@ -28,6 +28,25 @@ in one runtime, including a memory root, share a 512 MiB budget. A write past it
 OPFS work runs in a second worker, the OPFS I/O worker, so synchronous access handles never block
 the kernel worker's turn.
 
+## Rooted filesystems
+
+`runtime.filesystem.root(path, options)` returns a `RootedFilesystem` confined to one directory
+of one mount. `..` stops at the root, and a path that would cross into another mount fails with
+`EXDEV`. Symlinks are followed inside the root by default. Two options tighten that:
+
+| Option             | Effect                                                                                                      |
+| ------------------ | ----------------------------------------------------------------------------------------------------------- |
+| `absoluteSymlinks` | `"reject"` refuses a link whose target is absolute with `EACCES`. The default `"in-root"` resolves it from the root. |
+| `symlinks`         | `"reject"` refuses to traverse any link, anywhere in a path, with `ELOOP`, like Linux `RESOLVE_NO_SYMLINKS`.  |
+
+Under `symlinks: "reject"`, calls that act on a final link itself still work: `stat` with
+`follow: false`, `readlink`, `rename` and `unlink`.
+
+`unlink(path, { recursive: true })` removes a file, a link or a whole directory tree, like
+`rm -rf`. It never follows a link, so a link inside the tree is removed and its target is left
+alone. It returns `false` when nothing is there and fails with `EBUSY`, before removing anything,
+when a mount sits anywhere inside the tree.
+
 ## Workspace leases
 
 Only one runtime at a time may own a persistent workspace. For IndexedDB, the kernel worker takes

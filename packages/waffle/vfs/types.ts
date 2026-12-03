@@ -149,7 +149,29 @@ export interface LockConflict {
 export interface RootOptions {
   readonly binding?: "entry" | "inode";
   readonly absoluteSymlinks?: "in-root" | "reject";
+  /**
+   * `"reject"` refuses to traverse any symlink, wherever it sits in a path, with `ELOOP`, like
+   * Linux `RESOLVE_NO_SYMLINKS`. Calls that act on a final link itself (`stat` with
+   * `follow: false`, `readlink`, `unlink`, `rename`) still work. Overrides `absoluteSymlinks`.
+   */
+  readonly symlinks?: "follow" | "reject";
 }
+
+/**
+ * How a rooted walk treats symlinks: `"in-root"` follows every link and resolves absolute targets
+ * from the root, `"reject"` refuses absolute targets with `EACCES`, and `"reject-all"` refuses every
+ * link with `ELOOP` (`RootOptions.symlinks: "reject"`).
+ */
+export type RootSymlinkPolicy = "in-root" | "reject" | "reject-all";
+
+/**
+ * `recursive: true` removes a file, a symlink or a whole directory tree, like `rm -rf`: it never
+ * follows a symlink (a link is removed, not its target), returns `false` for a missing entry, and
+ * refuses with `EBUSY`, before removing anything, a tree with a mount anywhere inside it.
+ */
+export type UnlinkOptions =
+  | { readonly ifVersion?: EntryVersion; readonly recursive?: false }
+  | { readonly recursive: true; readonly ifVersion?: never };
 
 export interface WatchChange {
   readonly kind: "create" | "remove" | "modify" | "metadata" | "rename";
@@ -197,7 +219,7 @@ export interface RootedCommonOperations {
     to: BytePath,
     options?: { readonly noReplace?: boolean; readonly exchange?: boolean },
   ): Promise<void>;
-  unlink(path: BytePath, options?: { readonly ifVersion?: EntryVersion }): Promise<boolean>;
+  unlink(path: BytePath, options?: UnlinkOptions): Promise<boolean>;
   rmdir(path: BytePath): Promise<void>;
   readdir(
     path: BytePath,

@@ -31,6 +31,7 @@ import {
   type MountId,
   type MountType,
   type OpenOptions,
+  type RootSymlinkPolicy,
 } from "./types.js";
 import type { MutationWatchEvent, VfsWatchManager } from "./watch.js";
 
@@ -104,7 +105,8 @@ export interface ResolvePolicy {
   readonly rejectDotDotEscape?: boolean;
   readonly allowMagicLinks: boolean;
   readonly retainMagicLease?: boolean;
-  readonly absoluteSymlinks: "in-root" | "reject" | "reject-eperm";
+  /** Symlink policy for the walk; `"reject-eperm"` is the WASI preopen variant of `"reject"`. */
+  readonly absoluteSymlinks: RootSymlinkPolicy | "reject-eperm";
   readonly onMountVisit?: (driverKind: FilesystemDriver["kind"]) => void;
 }
 
@@ -666,9 +668,12 @@ export function applySymlinkTarget<M extends WalkableMountNode>(
   curDir: InodeId,
   rootMount: M,
   rootDir: InodeId,
-  absoluteSymlinks: "in-root" | "reject" | "reject-eperm",
+  absoluteSymlinks: RootSymlinkPolicy | "reject-eperm",
   queue: Uint8Array[],
 ): { readonly nextMount: M; readonly nextInode: InodeId; readonly trailingSlash: boolean } {
+  if (absoluteSymlinks === "reject-all") {
+    throw new VfsErrnoError(Errno.ELOOP, "Symlinks are refused by root policy");
+  }
   const linkParsed = parseBytePath(targetBytes);
   let nextMount = curMount;
   let nextInode = curDir;
