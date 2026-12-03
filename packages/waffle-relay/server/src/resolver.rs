@@ -1,30 +1,33 @@
 //! The resolver contract.
 //!
-//! - A and AAAA both run to completion. A complete empty answer is a DNS denial.
-//! - An incomplete lookup (a timeout, a server failure, a referral, or a CNAME chain that does not
-//!   end) in either family fails closed.
-//! - Each family's addresses come only from records of that family's type owned by the granted
-//!   name, or by the end of a CNAME chain the answers themselves link from it.
-//! - Every answer is classified. Mixed public and private answers, and IPv4-mapped answers, are
-//!   denied.
+//! - A and AAAA are looked up together with hickory's standard lookup, under one deadline for the
+//!   whole resolution of an open. The upstream recursive resolver follows CNAMEs.
+//! - "No records" (NXDOMAIN or NODATA) is an empty family. Any other outcome in either family
+//!   (a server failure, a refusal, a timeout, a malformed reply, a reply that is not NOERROR, or
+//!   the deadline) fails closed. Both families empty is a DNS denial.
+//! - Every returned address is classified. Mixed public and private answers, and IPv4-mapped
+//!   answers, are denied.
 //! - The dialer receives exactly one admitted numeric address, never a name.
+//!
+//! The relay does not audit the upstream's CNAME work: grants are exact names and every dialed
+//! address is classified, so a broken chain can only lead to an address the relay would accept
+//! anyway, or to a denial.
 //!
 //! The native resolver reads the system nameservers (or `tcp.resolver`) and the hosts file. It
 //! applies no search domains, because grant keys are exact names, and keeps no cache across opens.
-//! It chases CNAMEs itself over hickory's name-server pool: hickory's own chase reports an
-//! exhausted chain as the same "no records" outcome as a proven empty answer.
 
 use std::future::Future;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::Arc;
+use std::net::{IpAddr, SocketAddr};
 
-use hickory_resolver::config::{ConnectionConfig, NameServerConfig, ResolverConfig, ResolverOpts};
+use hickory_resolver::config::{
+    ConnectionConfig, NameServerConfig, ResolveHosts, ResolverConfig, ResolverOpts,
+};
 use hickory_resolver::net::runtime::TokioRuntimeProvider;
-use hickory_resolver::net::xfer::{DnsHandle, FirstAnswer};
-use hickory_resolver::net::{DnsError, NetError, NoRecords, RetryDnsHandle};
-use hickory_resolver::proto::op::{DnsRequestOptions, Message, Query, ResponseCode};
-use hickory_resolver::proto::rr::{Name, RData, Record, RecordType};
-use hickory_resolver::{Hosts, NameServerPool, PoolContext, TlsConfig};
+use hickory_resolver::net::{DnsError, NetError};
+use hickory_resolver::proto::op::ResponseCode;
+use hickory_resolver::proto::rr::RecordType;
+use hickory_resolver::{Resolver, TokioResolver};
+use tokio::time::Instant;
 
 use crate::address::is_public;
 use crate::error::TcpErrorCode;
@@ -36,8 +39,7 @@ pub enum Family {
     V6,
 }
 
-/// One family's outcome. `Incomplete` covers timeouts, server failures, refusals, referrals and
-/// unfinished CNAME chains: anything that does not prove the full answer set.
+/// One family's outcome. `Incomplete` covers every outcome other than an answer or "no records".
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Answer {
     Complete(Vec<IpAddr>),
@@ -50,10 +52,12 @@ pub trait Resolve: Send + Sync {
     fn lookup(&self, name: &str, family: Family) -> impl Future<Output = Answer> + Send;
 }
 
-/// Selects the one numeric peer for an allowed destination.
+/// Selects the one numeric peer for an allowed destination. Name resolution must finish by
+/// `deadline`, the open's budget.
 pub async fn resolve_destination<R: Resolve>(
     destination: &Destination,
     resolver: &R,
+    deadline: Instant,
 ) -> Result<SocketAddr, TcpErrorCode> {
     let port = destination.target.port;
     if let Some(connect) = &destination.connect {
@@ -64,11 +68,15 @@ pub async fn resolve_destination<R: Resolve>(
         return classify(vec![ip]).map(|ip| SocketAddr::new(ip, port));
     }
     let name = &destination.target.host;
-    let (v4, v6) = tokio::join!(
-        resolver.lookup(name, Family::V4),
-        resolver.lookup(name, Family::V6)
-    );
-    let (Answer::Complete(v4), Answer::Complete(v6)) = (v4, v6) else {
+    let both = async {
+        tokio::join!(
+            resolver.lookup(name, Family::V4),
+            resolver.lookup(name, Family::V6)
+        )
+    };
+    let Ok((Answer::Complete(v4), Answer::Complete(v6))) =
+        tokio::time::timeout_at(deadline, both).await
+    else {
         return Err(TcpErrorCode::DnsFailed);
     };
     classify(v4.into_iter().chain(v6).collect()).map(|ip| SocketAddr::new(ip, port))
@@ -87,66 +95,33 @@ fn classify(answers: Vec<IpAddr>) -> Result<IpAddr, TcpErrorCode> {
     Ok(*first_v4.unwrap_or(&answers[0]))
 }
 
-/// The most queries one family's lookup sends while following CNAMEs across responses.
-const MAX_QUERIES: usize = 8;
-
-type Client = RetryDnsHandle<NameServerPool<TokioRuntimeProvider>>;
-
-/// hickory's name-server pool over tokio, with the hosts file, no search list and no cache.
+/// hickory over tokio with the hosts file, no search list and no cache.
 pub struct SystemResolver {
-    client: Client,
-    hosts: Hosts,
-    request: DnsRequestOptions,
+    inner: TokioResolver,
 }
 
 impl SystemResolver {
     /// `nameservers` replaces the system list when non-empty.
     pub fn new(nameservers: &[SocketAddr]) -> Result<SystemResolver, String> {
-        let (servers, options) = if nameservers.is_empty() {
-            system_servers()?
+        let provider = TokioRuntimeProvider::default();
+        let mut builder = if nameservers.is_empty() {
+            Resolver::builder(provider).map_err(|error| format!("system resolver: {error}"))?
         } else {
             let servers = nameservers.iter().map(nameserver).collect();
-            (servers, ResolverOpts::default())
+            let mut builder =
+                Resolver::builder_with_config(ResolverConfig::from_name_servers(servers), provider);
+            *builder.options_mut() = ResolverOpts::default();
+            builder
         };
-        let mut request = DnsRequestOptions::default();
-        request.recursion_desired = options.recursion_desired;
-        request.use_edns = options.edns0;
-        request.edns_payload_len = options.edns_payload_len;
-        let attempts = options.attempts;
-        let tls = TlsConfig::new().map_err(|error| format!("resolver: {error}"))?;
-        let context = Arc::new(PoolContext::new(options, tls));
-        let pool = NameServerPool::from_config(servers, context, TokioRuntimeProvider::default());
-        Ok(SystemResolver {
-            client: RetryDnsHandle::new(pool, attempts),
-            hosts: Hosts::from_system().unwrap_or_default(),
-            request,
-        })
+        let options = builder.options_mut();
+        options.cache_size = 0;
+        options.ndots = 0;
+        options.use_hosts_file = ResolveHosts::Always;
+        let inner = builder
+            .build()
+            .map_err(|error| format!("resolver: {error}"))?;
+        Ok(SystemResolver { inner })
     }
-
-    async fn chase(&self, name: Name, record_type: RecordType) -> Answer {
-        let mut current = name;
-        for _ in 0..MAX_QUERIES {
-            let query = Query::query(current.clone(), record_type);
-            let response = self.client.lookup(query, self.request).first_answer().await;
-            let step = match response {
-                Ok(response) => answered(&response, &current, record_type),
-                Err(error) => Step::Done(unanswered(&error)),
-            };
-            match step {
-                Step::Done(answer) => return answer,
-                Step::Follow(next) => current = next,
-            }
-        }
-        Answer::Incomplete
-    }
-}
-
-fn system_servers() -> Result<(Vec<NameServerConfig>, ResolverOpts), String> {
-    let (config, options): (ResolverConfig, ResolverOpts) =
-        hickory_resolver::system_conf::read_system_conf()
-            .map_err(|error| format!("system resolver: {error}"))?;
-    let (_, _, servers) = config.into_parts();
-    Ok((servers, options))
 }
 
 fn nameserver(address: &SocketAddr) -> NameServerConfig {
@@ -164,114 +139,32 @@ impl Resolve for SystemResolver {
             Family::V6 => RecordType::AAAA,
         };
         // A trailing dot makes the name fully qualified, so no search domain is appended.
-        let Ok(name) = Name::from_ascii(format!("{name}.")) else {
+        let lookup = match self.inner.lookup(format!("{name}."), record_type).await {
+            Ok(lookup) => lookup,
+            Err(error) => return failed(&error),
+        };
+        if lookup.message().metadata.response_code != ResponseCode::NoError {
             return Answer::Incomplete;
-        };
-        if let Some(answer) = special_use(&name, family) {
-            return answer;
         }
-        let query = Query::query(name.clone(), record_type);
-        if let Some(lookup) = self.hosts.lookup_static_host(&query) {
-            return Answer::Complete(addresses(lookup.answers(), &name, record_type));
-        }
-        self.chase(name, record_type).await
+        let addresses = lookup
+            .answers()
+            .iter()
+            .filter(|record| record.record_type() == record_type)
+            .filter_map(|record| record.data.ip_addr())
+            .collect();
+        Answer::Complete(addresses)
     }
 }
 
-/// RFC 6761: localhost names are loopback and never leave the host; `.invalid` never exists.
-fn special_use(name: &Name, family: Family) -> Option<Answer> {
-    let zone = |text: &str| Name::from_ascii(text).expect("static zone").zone_of(name);
-    if zone("localhost.") {
-        let loopback = match family {
-            Family::V4 => IpAddr::V4(Ipv4Addr::LOCALHOST),
-            Family::V6 => IpAddr::V6(Ipv6Addr::LOCALHOST),
-        };
-        return Some(Answer::Complete(vec![loopback]));
-    }
-    zone("invalid.").then(|| Answer::Complete(Vec::new()))
-}
-
-enum Step {
-    Done(Answer),
-    Follow(Name),
-}
-
-/// A response with answer records. The addresses come from the end of the CNAME chain the
-/// answers link from `name`. With no addresses there, an SOA proves the chain's end has none; a
-/// chain that moved without that proof is asked again from its end; anything else is unexplained.
-fn answered(response: &Message, name: &Name, record_type: RecordType) -> Step {
-    let Some(end) = chain_end(&response.answers, name) else {
-        return Step::Done(Answer::Incomplete);
-    };
-    let found = addresses(&response.answers, &end, record_type);
-    if !found.is_empty() {
-        return Step::Done(Answer::Complete(found));
-    }
-    if has_soa(&response.authorities) {
-        return Step::Done(Answer::Complete(Vec::new()));
-    }
-    if end != *name {
-        return Step::Follow(end);
-    }
-    Step::Done(Answer::Incomplete)
-}
-
-/// Follows CNAME records from `name` through the answer section. `None` for a loop or a name with
-/// more than one CNAME.
-fn chain_end(answers: &[Record], name: &Name) -> Option<Name> {
-    let mut end = name.clone();
-    for _ in 0..=answers.len() {
-        let mut targets = answers.iter().filter_map(|record| match &record.data {
-            RData::CNAME(target) if record.name == end => Some(&target.0),
-            _ => None,
-        });
-        let Some(target) = targets.next() else {
-            return Some(end);
-        };
-        if targets.next().is_some() {
-            return None;
-        }
-        end = target.clone();
-    }
-    None
-}
-
-fn addresses(answers: &[Record], owner: &Name, record_type: RecordType) -> Vec<IpAddr> {
-    answers
-        .iter()
-        .filter(|record| record.name == *owner && record.record_type() == record_type)
-        .filter_map(|record| record.data.ip_addr())
-        .collect()
-}
-
-fn has_soa(authorities: &[Record]) -> bool {
-    authorities
-        .iter()
-        .any(|record| record.record_type() == RecordType::SOA)
-}
-
-/// A response without answer records arrives as an error. NXDOMAIN and NODATA prove an empty
-/// family unless the response is a referral (name servers without an SOA). Everything else
-/// leaves the answer unknown.
-fn unanswered(error: &NetError) -> Answer {
+/// "No records" (NXDOMAIN or NODATA) is an empty family. Everything else leaves it unknown.
+fn failed(error: &NetError) -> Answer {
     let NetError::Dns(DnsError::NoRecordsFound(records)) = error else {
         return Answer::Incomplete;
     };
-    let NoRecords {
-        response_code,
-        soa,
-        ns,
-        ..
-    } = records;
-    let negative = matches!(
-        response_code,
-        ResponseCode::NXDomain | ResponseCode::NoError
-    );
-    let referral = ns.is_some() && soa.is_none();
-    if negative && !referral {
-        return Answer::Complete(Vec::new());
+    match records.response_code {
+        ResponseCode::NXDomain | ResponseCode::NoError => Answer::Complete(Vec::new()),
+        _ => Answer::Incomplete,
     }
-    Answer::Incomplete
 }
 
 #[cfg(test)]
@@ -307,7 +200,8 @@ mod tests {
     }
 
     async fn run(destination: &Destination, resolver: &Fixed) -> Result<String, TcpErrorCode> {
-        resolve_destination(destination, resolver)
+        let deadline = Instant::now() + std::time::Duration::from_secs(10);
+        resolve_destination(destination, resolver, deadline)
             .await
             .map(|a| a.to_string())
     }

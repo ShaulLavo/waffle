@@ -3,6 +3,9 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
+use std::time::Duration;
+
+use tokio::time::Instant;
 
 use crate::admission::{Admissions, StreamAdmission, SubjectAdmission};
 use crate::destination::{Target, canonical_destination};
@@ -169,6 +172,9 @@ impl Policy {
     /// The caller reserves the global stream slot before reading the open header and hands it in,
     /// so no open reaches DNS without holding one. A denial, or dropping the future, releases it;
     /// an admitted open carries it in [`Authorized`].
+    ///
+    /// The open's budget, `connectTimeoutMs`, starts here. Resolution must finish within it, and
+    /// [`Authorized::deadline`] carries what remains to the dial.
     pub async fn authorize<R: Resolve>(
         &self,
         stream: StreamAdmission,
@@ -176,6 +182,8 @@ impl Policy {
         resolver: &R,
         open: &OpenRequest<'_>,
     ) -> Result<Authorized, Denied> {
+        let deadline =
+            Instant::now() + Duration::from_millis(self.limits.connect_timeout_ms.into());
         let claims = token::verify(&self.key, open.token, open.now_seconds)
             .map_err(|_| Denied::new(TcpErrorCode::RelayAuth))?;
         let subject = token::subject(&claims, open.token);
@@ -205,11 +213,14 @@ impl Policy {
             .destinations
             .get(&requested)
             .ok_or_else(|| deny(TcpErrorCode::DestinationDenied))?;
-        let peer = resolve_destination(entry, resolver).await.map_err(deny)?;
+        let peer = resolve_destination(entry, resolver, deadline)
+            .await
+            .map_err(deny)?;
         Ok(Authorized {
             subject,
             destination: requested,
             peer,
+            deadline,
             stream,
             admission,
         })
@@ -279,6 +290,8 @@ pub struct Authorized {
     pub subject: String,
     pub destination: Target,
     pub peer: SocketAddr,
+    /// The end of the open's `connectTimeoutMs` budget; the dial must finish by then.
+    pub deadline: Instant,
     pub stream: StreamAdmission,
     pub admission: SubjectAdmission,
 }

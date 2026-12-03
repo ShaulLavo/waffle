@@ -3,10 +3,11 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use hickory_proto::op::{Message, OpCode, ResponseCode};
-use hickory_proto::rr::rdata::{A, AAAA, CNAME, NS, SOA};
-use hickory_proto::rr::{Name, RData, Record, RecordType};
+use hickory_proto::rr::rdata::{A, AAAA};
+use hickory_proto::rr::{RData, Record, RecordType};
 use serde_json::json;
 use tokio::net::UdpSocket;
 use waffle_relay_server::admission::Admissions;
@@ -22,8 +23,10 @@ const SECRET: [u8; 32] = [9; 32];
 enum Reply {
     Answers(Vec<IpAddr>),
     Code(ResponseCode),
-    /// A hand-built response: answer records and authority records, each `(owner, data)`.
-    Raw(Vec<(&'static str, RData)>, Vec<(&'static str, RData)>),
+    /// Answers under a response code other than NOERROR.
+    Coded(ResponseCode, Vec<IpAddr>),
+    /// Answers sent after a delay shorter than the client's own query timeout.
+    Slow(Duration, Vec<IpAddr>),
 }
 
 type Zone = HashMap<(String, RecordType), Reply>;
@@ -35,7 +38,7 @@ struct Fixture {
 }
 
 async fn fixture(zone: Zone) -> Fixture {
-    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
     let address = socket.local_addr().unwrap();
     let queries = Arc::new(Mutex::new(Vec::new()));
     let zone = Arc::new(Mutex::new(zone));
@@ -45,11 +48,12 @@ async fn fixture(zone: Zone) -> Fixture {
         loop {
             let (length, peer) = socket.recv_from(&mut buffer).await.unwrap();
             let request = Message::from_vec(&buffer[..length]).unwrap();
-            let reply = answer(&request, &log, &records);
-            socket
-                .send_to(&reply.to_vec().unwrap(), peer)
-                .await
-                .unwrap();
+            let (reply, delay) = answer(&request, &log, &records);
+            let socket = socket.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(delay).await;
+                let _ = socket.send_to(&reply.to_vec().unwrap(), peer).await;
+            });
         }
     });
     Fixture {
@@ -63,7 +67,7 @@ fn answer(
     request: &Message,
     log: &Mutex<Vec<(String, RecordType)>>,
     zone: &Mutex<Zone>,
-) -> Message {
+) -> (Message, Duration) {
     let query = request.queries[0].clone();
     let key = (query.name().to_ascii(), query.query_type());
     log.lock().unwrap().push(key.clone());
@@ -77,49 +81,24 @@ fn answer(
     message.metadata.recursion_desired = request.metadata.recursion_desired;
     message.metadata.recursion_available = true;
     message.add_query(query.clone());
-    match reply {
-        Reply::Code(code) => message.metadata.response_code = code,
-        Reply::Answers(addresses) => {
-            message.add_answers(addresses.into_iter().map(|address| record(&query, address)));
+    let mut delay = Duration::ZERO;
+    let addresses = match reply {
+        Reply::Code(code) => {
+            message.metadata.response_code = code;
+            Vec::new()
         }
-        Reply::Raw(answers, authority) => {
-            message.add_answers(answers.into_iter().map(owned));
-            message.add_authorities(authority.into_iter().map(owned));
+        Reply::Answers(addresses) => addresses,
+        Reply::Coded(code, addresses) => {
+            message.metadata.response_code = code;
+            addresses
         }
-    }
-    message
-}
-
-fn owned((owner, data): (&str, RData)) -> Record {
-    Record::from_rdata(Name::from_ascii(owner).unwrap(), 60, data)
-}
-
-fn name(text: &str) -> Name {
-    Name::from_ascii(text).unwrap()
-}
-
-fn a(ip: &str) -> RData {
-    RData::A(A(ip.parse().unwrap()))
-}
-
-fn aaaa(ip: &str) -> RData {
-    RData::AAAA(AAAA(ip.parse().unwrap()))
-}
-
-fn cname(target: &str) -> RData {
-    RData::CNAME(CNAME(name(target)))
-}
-
-fn soa() -> RData {
-    RData::SOA(SOA::new(
-        name("ns.relay.test."),
-        name("hostmaster.relay.test."),
-        1,
-        3600,
-        600,
-        86400,
-        60,
-    ))
+        Reply::Slow(wait, addresses) => {
+            delay = wait;
+            addresses
+        }
+    };
+    message.add_answers(addresses.into_iter().map(|address| record(&query, address)));
+    (message, delay)
 }
 
 fn record(query: &hickory_proto::op::Query, address: IpAddr) -> Record {
@@ -151,6 +130,10 @@ struct Relay {
 }
 
 fn relay(fixture: &Fixture, names: &[&str]) -> Relay {
+    relay_with(fixture, names, Limits::default().connect_timeout_ms)
+}
+
+fn relay_with(fixture: &Fixture, names: &[&str], connect_timeout_ms: u32) -> Relay {
     let entries = names
         .iter()
         .map(|name| DestinationEntry {
@@ -164,6 +147,7 @@ fn relay(fixture: &Fixture, names: &[&str]) -> Relay {
         .collect();
     let limits = Limits {
         attempts_per_minute: 1000,
+        connect_timeout_ms,
         ..Limits::default()
     };
     let policy = Policy::new(&SECRET, entries, None, limits, Vec::new()).unwrap();
@@ -310,145 +294,30 @@ async fn every_open_resolves_again() {
 }
 
 #[tokio::test]
-async fn the_peer_comes_from_the_granted_names_rrset() {
-    let nodata = || ips(&[]);
-    let mut zone = zone(&[
-        ("pinned.relay.test", nodata(), nodata()),
-        ("alias.relay.test", nodata(), nodata()),
-    ]);
-    // A decoy record for another name leads the answer section; the granted name's own record
-    // follows it.
-    zone.insert(
-        ("pinned.relay.test.".into(), RecordType::A),
-        Reply::Raw(
-            vec![
-                ("decoy.relay.test.", a("1.1.1.1")),
-                ("pinned.relay.test.", a("8.8.4.4")),
-            ],
-            Vec::new(),
-        ),
-    );
-    // A verified chain ends at the target; the decoy answers the wrong owner and the wrong type.
-    zone.insert(
-        ("alias.relay.test.".into(), RecordType::A),
-        Reply::Raw(
-            vec![
-                ("decoy.relay.test.", a("1.1.1.1")),
-                ("alias.relay.test.", cname("target.relay.test.")),
-                ("alias.relay.test.", a("1.0.0.1")),
-                ("target.relay.test.", a("9.9.9.9")),
-            ],
-            Vec::new(),
-        ),
-    );
-    zone.insert(
-        ("alias.relay.test.".into(), RecordType::AAAA),
-        Reply::Raw(
-            vec![
-                ("alias.relay.test.", cname("target.relay.test.")),
-                ("target.relay.test.", a("1.1.1.1")),
-            ],
-            vec![("relay.test.", soa())],
-        ),
-    );
-    let fixture = fixture(zone).await;
-    let relay = relay(&fixture, &["pinned.relay.test", "alias.relay.test"]);
+async fn answers_count_only_from_a_successful_reply() {
+    let fixture = fixture(zone(&[(
+        "unusual.relay.test",
+        Reply::Coded(ResponseCode::Unknown(12), vec!["8.8.8.8".parse().unwrap()]),
+        ips(&[]),
+    )]))
+    .await;
+    let relay = relay(&fixture, &["unusual.relay.test"]);
     assert_eq!(
-        open(&relay, "pinned.relay.test").await,
-        Ok("8.8.4.4:5432".into())
-    );
-    assert_eq!(
-        open(&relay, "alias.relay.test").await,
-        Ok("9.9.9.9:5432".into())
+        open(&relay, "unusual.relay.test").await,
+        Err(TcpErrorCode::DnsFailed)
     );
 }
 
 #[tokio::test]
-async fn unfinished_lookups_fail_closed_when_the_other_family_answers() {
-    let mut zone = Zone::new();
-    let public_v6 = || ips(&["2001:4860::8888"]);
-    // Ten hops of CNAME with no terminal answer: longer than any chase the relay performs.
-    for hop in 0..10 {
-        let owner: &'static str = format!("hop{hop}.relay.test.").leak();
-        let next: &'static str = format!("hop{}.relay.test.", hop + 1).leak();
-        zone.insert(
-            (owner.into(), RecordType::A),
-            Reply::Raw(vec![(owner, cname(next))], Vec::new()),
-        );
-    }
-    zone.insert(("hop0.relay.test.".into(), RecordType::AAAA), public_v6());
-    // A CNAME loop never ends either.
-    zone.insert(
-        ("loop.relay.test.".into(), RecordType::A),
-        Reply::Raw(
-            vec![
-                ("loop.relay.test.", cname("pool.relay.test.")),
-                ("pool.relay.test.", cname("loop.relay.test.")),
-            ],
-            Vec::new(),
-        ),
+async fn one_deadline_bounds_the_whole_resolution() {
+    // Each reply arrives well inside the client's own per-query timeout, but after the open's
+    // budget has run out.
+    let slow = || Reply::Slow(Duration::from_secs(3), vec!["8.8.8.8".parse().unwrap()]);
+    let fixture = fixture(zone(&[("slow.relay.test", slow(), ips(&[]))])).await;
+    let relay = relay_with(&fixture, &["slow.relay.test"], 200);
+    assert_eq!(
+        open(&relay, "slow.relay.test").await,
+        Err(TcpErrorCode::DnsFailed)
     );
-    zone.insert(("loop.relay.test.".into(), RecordType::AAAA), public_v6());
-    // A referral delegates the question instead of answering it.
-    zone.insert(
-        ("referral.relay.test.".into(), RecordType::A),
-        Reply::Raw(
-            Vec::new(),
-            vec![(
-                "referral.relay.test.",
-                RData::NS(NS(name("ns.elsewhere.test."))),
-            )],
-        ),
-    );
-    zone.insert(
-        ("referral.relay.test.".into(), RecordType::AAAA),
-        public_v6(),
-    );
-    // Unrelated records answer nothing about the granted name.
-    zone.insert(
-        ("stray.relay.test.".into(), RecordType::A),
-        Reply::Raw(vec![("decoy.relay.test.", a("1.1.1.1"))], Vec::new()),
-    );
-    zone.insert(("stray.relay.test.".into(), RecordType::AAAA), public_v6());
-    // A chain whose target proves NODATA, with an SOA, is a terminal negative answer.
-    zone.insert(
-        ("ends.relay.test.".into(), RecordType::A),
-        Reply::Raw(
-            vec![("ends.relay.test.", cname("end.relay.test."))],
-            vec![("relay.test.", soa())],
-        ),
-    );
-    zone.insert(
-        ("ends.relay.test.".into(), RecordType::AAAA),
-        Reply::Raw(
-            vec![
-                ("ends.relay.test.", cname("end.relay.test.")),
-                ("end.relay.test.", aaaa("2001:4860::8844")),
-            ],
-            Vec::new(),
-        ),
-    );
-    let fixture = fixture(zone).await;
-    let names = [
-        "hop0.relay.test",
-        "loop.relay.test",
-        "referral.relay.test",
-        "stray.relay.test",
-        "ends.relay.test",
-    ];
-    let relay = relay(&fixture, &names);
-    let expected: [(&str, Result<&str, TcpErrorCode>); 5] = [
-        ("hop0.relay.test", Err(TcpErrorCode::DnsFailed)),
-        ("loop.relay.test", Err(TcpErrorCode::DnsFailed)),
-        ("referral.relay.test", Err(TcpErrorCode::DnsFailed)),
-        ("stray.relay.test", Err(TcpErrorCode::DnsFailed)),
-        ("ends.relay.test", Ok("[2001:4860::8844]:5432")),
-    ];
-    for (host, outcome) in expected {
-        assert_eq!(
-            open(&relay, host).await,
-            outcome.map(str::to_owned),
-            "{host}"
-        );
-    }
+    assert_eq!(relay.admissions.counts().active, 0);
 }
