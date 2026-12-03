@@ -7,6 +7,7 @@ import {
 } from "../../testing/browser-timeouts.js";
 import {
   storageRepeat,
+  storageCaseMarginMs,
   storageRunBudget,
   storageSupervisorBudget,
 } from "../../testing/storage-run-budget.js";
@@ -20,6 +21,9 @@ test("storage deadlines cover every selected case and repeat plus setup and clea
       const run = storageRunBudget(2, filter, repeat);
       const stages = browserLaunchTimeoutMs + browserNavigationTimeoutMs + storageWorkerTimeoutMs;
       expect(run).toBeGreaterThan(2 * selected * repeat * stages);
+      expect(storageRunBudget(2, filter, repeat + 1) - run).toBe(
+        2 * selected * (stages + storageCaseMarginMs),
+      );
       expect(storageSupervisorBudget(2, filter, repeat)).toBeGreaterThan(run);
     }
   }

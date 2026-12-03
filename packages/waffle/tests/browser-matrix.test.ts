@@ -3,6 +3,7 @@ import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CommandCleanupError, runOwned } from "../scripts/owned-command.ts";
+import { installStorageBudget } from "./browser-matrix-fixture.ts";
 
 const runners = [
   "process-recycling",
@@ -208,6 +209,7 @@ async function matrix(failing: readonly string[]): Promise<void> {
     await mkdir(join(root, "scripts"));
     await mkdir(join(root, "tests"));
     await mkdir(join(root, "testing"));
+    await installStorageBudget(root);
     await copyFile(
       join(import.meta.dir, "../scripts/test-browser.ts"),
       join(root, "scripts/test-browser.ts"),
@@ -246,7 +248,7 @@ async function matrix(failing: readonly string[]): Promise<void> {
           MATRIX_FAIL: failing.join("|"),
           STORAGE_SCRATCH_ROOT: root,
         },
-        timeoutMs: 5000,
+        timeoutMs: 45_000,
       });
     } catch (error) {
       cleanupError = error instanceof CommandCleanupError ? error : undefined;
@@ -305,27 +307,27 @@ async function matrix(failing: readonly string[]): Promise<void> {
 
 test("browser matrix overlaps Chromium and Firefox suites before running WebKit suites alone", async () => {
   await matrix([]);
-}, 15_000);
+}, 60_000);
 
 test("bootstrap arrival failure remains independently blocking before later serial controls", async () => {
   await matrix([`${bootstrapArrival}:webkit`]);
-}, 15_000);
+}, 60_000);
 
 for (const runner of runners) {
   for (const phase of runnerParallelPhases(runner).concat(["webkit"])) {
     test(`${runner} ${phase} failure remains blocking without hiding other suites`, async () => {
       await matrix([`${runner}:${phase}`]);
-    }, 15_000);
+    }, 60_000);
   }
 }
 
 test("browser matrix reports ordered failures after every other suite finishes", async () => {
   await matrix([`${memoryGroup}:chromium`, "storage:chromium", "network:webkit"]);
-}, 15_000);
+}, 60_000);
 
 test("native GPU failure preserves earlier and later suite failures in the aggregate", async () => {
   await matrix(["storage:firefox", `${nativeGpu}:chromium`, "link:webkit"]);
-}, 15_000);
+}, 60_000);
 
 test("combined isolated Chromium failures retain supervised order and cleanup", async () => {
   await matrix([
@@ -334,16 +336,16 @@ test("combined isolated Chromium failures retain supervised order and cleanup", 
     `${networkControls}:--page-controls,chromium`,
     "storage:chromium",
   ]);
-}, 15_000);
+}, 60_000);
 
 for (const runner of reporterControls)
   test(`page-owned reporter ${runner} failure remains independently blocking`, async () => {
     await matrix([`${runner}:${isolatedEngines(runner)}`]);
-  }, 15_000);
+  }, 60_000);
 
 test("native GPU failure remains blocking in its single supervised Chromium invocation", async () => {
   await matrix([`${nativeGpu}:chromium`]);
-}, 15_000);
+}, 60_000);
 
 async function discoverCommands(
   group: string | undefined,
@@ -359,6 +361,7 @@ async function discoverCommands(
   let cleanupError: CommandCleanupError | undefined;
   try {
     await mkdir(join(root, "scripts"));
+    await installStorageBudget(root);
     await copyFile(
       join(import.meta.dir, "../scripts/test-browser.ts"),
       join(root, "scripts/test-browser.ts"),

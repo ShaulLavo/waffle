@@ -4,6 +4,7 @@ import { browserLaunchTimeoutMs, browserNavigationTimeoutMs } from "./browser-ti
 
 const maxTimerMs = 2 ** 31 - 1;
 const supervisorCleanupMs = 60_000;
+export const storageCaseMarginMs = 30_000;
 
 export function storageRepeat(value: string | undefined): number {
   const repeat = Number(value ?? 1);
@@ -20,7 +21,10 @@ export function storageRunBudget(
     (item) => !filter || item.label.includes(filter),
   ).length;
   const caseAllowance =
-    browserLaunchTimeoutMs + browserNavigationTimeoutMs + storageWorkerTimeoutMs + 30_000;
+    browserLaunchTimeoutMs +
+    browserNavigationTimeoutMs +
+    storageWorkerTimeoutMs +
+    storageCaseMarginMs;
   const budget =
     engineCount * ((selected * repeat + 1) * caseAllowance + browserLaunchTimeoutMs + 120_000);
   if (!Number.isSafeInteger(budget) || budget + supervisorCleanupMs > maxTimerMs)
