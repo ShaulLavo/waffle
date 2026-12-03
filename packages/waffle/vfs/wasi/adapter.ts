@@ -103,6 +103,7 @@ type HandleRecord =
       dirFd: number;
       relPath: string;
       rooted: boolean;
+      refCount?: number;
     };
 
 type CachedStatAt =
@@ -253,18 +254,24 @@ export class VfsWasiFileSystem implements FileSystem {
       return;
     }
     if (rec.kind === "parent") {
-      const fd = this.openRelativeFd(rec.dirFd, rec.relPath || ".", {
-        access: "read",
-        directory: true,
-        rooted: rec.rooted,
-      });
-      this.handles.set(handle, {
-        kind: "open",
-        fd,
-        refCount: 1,
-        nodeKind: "directory",
-        cachedEpoch: NAMESPACE_EPOCH_DISABLED,
-      });
+      try {
+        const fd = this.openRelativeFd(rec.dirFd, rec.relPath || ".", {
+          access: "read",
+          directory: true,
+          rooted: rec.rooted,
+        });
+        this.handles.set(handle, {
+          kind: "open",
+          fd,
+          refCount: (rec.refCount ?? 0) + 1,
+          nodeKind: "directory",
+          cachedEpoch: NAMESPACE_EPOCH_DISABLED,
+        });
+      } catch (err) {
+        if (!(err instanceof FilesystemError) || err.errno !== 2) throw err;
+        // Execute-only parent directories cannot open for reading; pin the path record instead.
+        rec.refCount = (rec.refCount ?? 0) + 1;
+      }
       return;
     }
     const isDir = rec.stat.kind === "directory";
@@ -282,6 +289,14 @@ export class VfsWasiFileSystem implements FileSystem {
   release(handle: FileHandle): void {
     const rec = this.handles.get(handle);
     if (!rec) return;
+    if (rec.kind === "parent") {
+      if ((rec.refCount ?? 0) > 1) {
+        rec.refCount = (rec.refCount ?? 1) - 1;
+        return;
+      }
+      this.handles.delete(handle);
+      return;
+    }
     if (rec.kind !== "open") {
       this.handles.delete(handle);
       return;
@@ -1051,7 +1066,9 @@ export class VfsWasiFileSystem implements FileSystem {
       const oldest = this.transientQueue.shift()!;
       const existing = this.handles.get(oldest);
       if (!existing) continue;
-      if (existing.kind !== "open") {
+      if (existing.kind === "parent") {
+        if ((existing.refCount ?? 0) === 0) this.handles.delete(oldest);
+      } else if (existing.kind !== "open") {
         this.handles.delete(oldest);
       } else if (existing.refCount === 0) {
         this.handles.delete(oldest);

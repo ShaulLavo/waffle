@@ -110,19 +110,26 @@ export async function rejectLegacyOpfsWorkspace(
   );
 }
 
-function abortError(signal: AbortSignal): Error {
+export function abortError(
+  signal: AbortSignal,
+  fallback = "Legacy workspace probe cancelled",
+): Error {
   if (signal.reason instanceof Error) return signal.reason;
-  return new VfsErrnoError(Errno.ECANCELED, "Legacy workspace probe cancelled");
+  return new VfsErrnoError(Errno.ECANCELED, fallback);
 }
 
-function raceAbort<T>(pending: Promise<T>, signal?: AbortSignal): Promise<T> {
+export function raceAbort<T>(
+  pending: Promise<T>,
+  signal?: AbortSignal,
+  fallback = "Legacy workspace probe cancelled",
+): Promise<T> {
   if (!signal) return pending;
   if (signal.aborted) {
     void pending.catch(() => {});
-    return Promise.reject(abortError(signal));
+    return Promise.reject(abortError(signal, fallback));
   }
   return new Promise<T>((resolve, reject) => {
-    const onAbort = () => reject(abortError(signal));
+    const onAbort = () => reject(abortError(signal, fallback));
     signal.addEventListener("abort", onAbort, { once: true });
     pending.then(
       (value) => {

@@ -655,17 +655,74 @@ describe("cooperative resolution edge cases", () => {
     }
   }
 
-  test("execute-only /dev permits cooperative alias confirmation", () => {
+  test("execute-only /dev and parent directories permit cooperative opens without read permission", () => {
     const fs = testVfs();
     fs.mkdirp("/dev");
+    fs.mkdirp("/exec-only");
+    fs.writeFile("/exec-only/secret.txt", "readable");
+    fs.mkdirp("/wx-only");
     const root = fs.preopen("/");
     const dev = fs.resolve(root, "dev", false, true);
-    if (typeof dev === "number" || dev.node === undefined) throw new Error("missing /dev");
+    const execOnly = fs.resolve(root, "exec-only", false, true);
+    const wxOnly = fs.resolve(root, "wx-only", false, true);
+    if (
+      typeof dev === "number" ||
+      dev.node === undefined ||
+      typeof execOnly === "number" ||
+      execOnly.node === undefined ||
+      typeof wxOnly === "number" ||
+      wxOnly.node === undefined
+    ) {
+      throw new Error("missing test directories");
+    }
     expect(fs.setMode(dev.node, 0o100)).toBe(0);
+    expect(fs.setMode(execOnly.node, 0o100)).toBe(0);
+    expect(fs.setMode(wxOnly.node, 0o300)).toBe(0);
     expect(coop(fs, root, "dev/stdout", 1)).toEqual({ kind: "alias", logical: 1 });
     expect(coop(fs, root, "dev/null", null)).toEqual({ kind: "null" });
+
+    // Opening a readable file inside an execute-only (0o100) parent must succeed via cooperative lease.
+    const readableLease = fs.resolveCooperative(root, "exec-only/secret.txt", true, {
+      expectedAlias: null,
+      machineId: false,
+    });
+    if (typeof readableLease === "number") {
+      throw new Error(`expected inode lease, got errno ${readableLease}`);
+    }
+    try {
+      expect(readableLease.result.kind).toBe("inode");
+      if (readableLease.result.kind !== "inode" || readableLease.result.node === undefined) {
+        throw new Error("missing readable file node");
+      }
+      const buf = new Uint8Array(16);
+      const n = fs.read(readableLease.result.node, [buf], 0);
+      expect(new TextDecoder().decode(buf.subarray(0, n))).toBe("readable");
+    } finally {
+      readableLease.release();
+    }
+
+    // Creating a file inside a write+execute (0o300, no read) parent must also succeed.
+    const createLease = fs.resolveCooperative(root, "wx-only/created.txt", true, {
+      expectedAlias: null,
+      machineId: false,
+    });
+    if (typeof createLease === "number") {
+      throw new Error(`expected missing-entry lease, got errno ${createLease}`);
+    }
+    try {
+      expect(createLease.result.kind).toBe("inode");
+      if (createLease.result.kind !== "inode") throw new Error("expected inode result");
+      const created = fs.create(createLease.result, "file", true);
+      expect(typeof created).toBe("number");
+      if (typeof created === "number") fs.release(created);
+    } finally {
+      createLease.release();
+    }
+
     expect(fs.setMode(dev.node, 0o600)).toBe(0);
     expect(coop(fs, root, "dev/stdout", 1)).toBe(2);
+    expect(fs.setMode(execOnly.node, 0o600)).toBe(0);
+    expect(coop(fs, root, "exec-only/secret.txt", null)).toBe(2);
   });
 
   test("deep 96-directory descent and climb back to /dev/null never evicts ancestors", () => {

@@ -2416,17 +2416,52 @@ test("OPFS disposal cancels hung legacy probe, hung bootstrap, and cancelled han
   okChannel.port1.close();
   okChannel.port2.close();
 
-  // Hung DiskfsDriver.open during mountDiskfs must also settle on disposal.
-  const origDriverOpen = DiskfsDriver.open;
-  DiskfsDriver.open = (() => new Promise(() => {})) as typeof DiskfsDriver.open;
-  cleanup.push(() => {
-    DiskfsDriver.open = origDriverOpen;
+  // Hung OPFS bootstrap I/O after the handshake must settle on disposal without queueing close.
+  const { locks } = withBrowserStorage();
+  const stalledIo = new MessageChannel();
+  let bootstrapReadSeen = false;
+  stalledIo.port2.onmessage = (event: MessageEvent) => {
+    const req = event.data as { id: number; kind: string };
+    if (req.kind === "open") {
+      stalledIo.port2.postMessage({ id: req.id, ok: true });
+      return;
+    }
+    // Stall the first bootstrap metadata read (leaving any subsequent close queued behind it).
+    bootstrapReadSeen = true;
+  };
+  const opfsKernel = new Kernel();
+  const opfsInit = opfsKernel.request({
+    type: "init",
+    config: {
+      mounts: [
+        {
+          at: "/",
+          type: "diskfs",
+          workspace: "opfs-boot-io-hang",
+          backend: "opfs",
+          opfsPort: stalledIo.port1,
+        },
+      ],
+    },
   });
-  const bootStalled = createRuntime({
-    filesystem: { storage: "indexeddb", name: "diskfs-boot-hang" },
-    workers: { fs: () => new Kernel() as unknown as Worker },
+  opfsInit.catch(() => {});
+  await until(() => bootstrapReadSeen, "OPFS bootstrap I/O request to arrive");
+  expect(locks.held("waffle-diskfs-lock-opfs-boot-io-hang")).toBe(true);
+  expect(await settlesWithin(opfsKernel.request({ type: "dispose" }))).toBe(true);
+  expect(locks.held("waffle-diskfs-lock-opfs-boot-io-hang")).toBe(false);
+  stalledIo.port2.close();
+  // Confirm handle budget was released by opening a healthy OPFS disk afterwards.
+  const verifyChannel = new MessageChannel();
+  verifyChannel.port2.onmessage = (event: MessageEvent) => {
+    const req = event.data as { id: number };
+    verifyChannel.port2.postMessage({ id: req.id, ok: true });
+  };
+  const healthyAfterBootCancel = await OpfsExtentDisk.open({
+    port: verifyChannel.port1,
+    dirName: "opfs-after-boot-io-cancel",
+    incarnation: 1,
   });
-  cleanup.push(() => bootStalled.dispose());
-  await Bun.sleep(20);
-  expect(await settlesWithin(bootStalled.dispose())).toBe(true);
+  await healthyAfterBootCancel.close();
+  verifyChannel.port1.close();
+  verifyChannel.port2.close();
 });
