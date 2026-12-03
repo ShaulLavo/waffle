@@ -2,10 +2,15 @@ import { describe, expect, test } from "bun:test";
 import { BLOCK_SIZE, Errno, VfsEngine, VfsErrnoError } from "../vfs/index.js";
 import { DiskfsDriver, FaultingMemoryDisk } from "../vfs/diskfs/index.js";
 import type { ExtentWriteBatchItem } from "../vfs/diskfs/disk.js";
+import { VfsKernelWorkerHost } from "../vfs/worker/kernel-worker.js";
 
 /** A memory disk whose root barrier (`publishRoot`) can be held open while the guest keeps working. */
 class HeldBarrierDisk extends FaultingMemoryDisk {
   holding = false;
+  /** Holds block batch writes (the pre-barrier data writes of a freeze). */
+  holdingWrites = false;
+  private readonly heldWrites: Array<() => void> = [];
+  private readonly writeEntered: Array<() => void> = [];
   /** Superblock slot reads that happened while a barrier was held. */
   metaReadsWhileHeld = 0;
   private readonly held: Array<() => void> = [];
@@ -23,6 +28,25 @@ class HeldBarrierDisk extends FaultingMemoryDisk {
       await gate;
     }
     return super.publishRoot(expectedSequence, slot, bytes, finalBatch);
+  }
+
+  override async writeBatch(items: readonly ExtentWriteBatchItem[]): Promise<void> {
+    if (this.holdingWrites) {
+      const gate = new Promise<void>((resolve) => this.heldWrites.push(resolve));
+      for (const notify of this.writeEntered.splice(0)) notify();
+      await gate;
+    }
+    return super.writeBatch(items);
+  }
+
+  writeHeld(): Promise<void> {
+    if (this.heldWrites.length > 0) return Promise.resolve();
+    return new Promise((resolve) => this.writeEntered.push(resolve));
+  }
+
+  releaseWrites(): void {
+    this.holdingWrites = false;
+    for (const release of this.heldWrites.splice(0)) release();
   }
 
   override async readMeta(slot: 0 | 1, into: Uint8Array): Promise<void> {
@@ -343,5 +367,92 @@ describe("diskfs pipelined sync: root barriers run off the mutation path", () =>
     // The replay reports the commit recorded in the receipt.
     const replay = await op(true);
     expect(replay.receipt.commit).toBe(durable.commit);
+  });
+
+  test("a sync queued behind a freeze whose pre-barrier write fails rejects", async () => {
+    const disk = new HeldBarrierDisk();
+    const { driver, root } = await mount(disk);
+    await writeText(root, "a.txt", "a1");
+    disk.holdingWrites = true;
+    const first = driver.sync(0n);
+    await disk.writeHeld();
+    const second = driver.sync(0n);
+    const release = driver.release();
+    disk.faults.shortWriteNext = true;
+    disk.releaseWrites();
+    expect(await errnoOf(first)).toBe(Errno.EIO);
+    expect(await errnoOf(second)).toBe(Errno.EIO);
+    expect(await errnoOf(release)).toBe(Errno.EIO);
+  });
+
+  test("a sync for a rolled-back mutation fails even after later mutations", async () => {
+    const disk = new HeldBarrierDisk();
+    const { driver, root } = await mount(disk);
+    await writeText(root, "a.txt", "a1");
+    const lost = driver.currentMutationSeq();
+    disk.faults.shortWriteNext = true;
+    expect(await errnoOf(driver.sync(0n))).toBe(Errno.EIO);
+    await writeText(root, "b.txt", "b1");
+    expect(driver.currentMutationSeq()).toBeGreaterThan(lost);
+    expect(await errnoOf(driver.sync(lost))).toBe(Errno.EIO);
+    const kept = await driver.sync(driver.currentMutationSeq());
+    expect(kept.throughMutation).toBe(driver.currentMutationSeq());
+  });
+
+  test("a waiting sync returns the exact commit that contains its epoch", async () => {
+    const disk = new HeldBarrierDisk();
+    const { driver, root } = await mount(disk);
+    await writeText(root, "a.txt", "a1");
+    disk.holding = true;
+    const first = driver.sync(0n);
+    await disk.barrierHeld();
+    await writeText(root, "b.txt", "b1");
+    const second = driver.sync(0n);
+    await drainMicrotasks();
+    const rotations = [driver.rotateFallbackSlot(), driver.rotateFallbackSlot()];
+    disk.releaseBarriers();
+    const a = await first;
+    const b = await second;
+    await Promise.all(rotations);
+    expect(b.commit).toBe(a.commit + 1n);
+    expect(driver.currentCommitSequence).toBe(a.commit + 2n);
+  });
+
+  test("worker disposal lets an admitted sync finish before closing a volume's disk", async () => {
+    const failing = new HeldBarrierDisk();
+    const held = new HeldBarrierDisk();
+    const first = await mount(failing);
+    const second = await DiskfsDriver.open(held, { formatIfEmpty: true });
+    const host = new VfsKernelWorkerHost();
+    const internals = host as unknown as {
+      engine: VfsEngine;
+      initialized: boolean;
+      mountedDisks: { workspace: string; driver: DiskfsDriver; closeDisk: () => Promise<void> }[];
+    };
+    await internals.engine.mount({ at: "/", driver: first.driver });
+    await internals.engine.mount({ at: "/second", driver: second, createMountPoint: true });
+    internals.initialized = true;
+    internals.mountedDisks.push(
+      { workspace: "first", driver: first.driver, closeDisk: () => failing.close() },
+      { workspace: "second", driver: second, closeDisk: () => held.close() },
+    );
+    const secondRoot = await internals.engine.openRoot("/second");
+    await writeText(secondRoot, "a.txt", "a1");
+    held.holding = true;
+    const inFlight = second.sync(0n);
+    await held.barrierHeld();
+    await writeText(secondRoot, "b.txt", "b1");
+    const admitted = second.sync(0n);
+    // The first volume fails its final sync, so disposal moves on while the second is mid-sync.
+    await writeText(first.root, "x.txt", "x1");
+    failing.faults.shortWriteNext = true;
+    const disposed = host.dispose().catch((err: unknown) => err);
+    await drainMicrotasks();
+    held.releaseBarriers();
+    await inFlight;
+    await admitted;
+    expect(await disposed).toBeDefined();
+    const reopened = await mount(held.cloneAfterCrash(), false);
+    expect(await readText(reopened.root, "b.txt")).toBe("b1");
   });
 });
