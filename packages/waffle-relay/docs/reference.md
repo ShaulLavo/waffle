@@ -232,8 +232,11 @@ diagnostics. Once shutdown starts, a connection accepted in the same instant is 
 stream keeps its connection's lease and takes one global admission until its carrier closes. Each
 stream reads from the target only while the client has granted credit, at most 64 KiB at a time,
 and hands the carrier one frame at a time. Its upload store holds at most the server's receive
-window. Drain-deadline expiry closes with 4003 and the log reason `drain-expired`, and a dial that
-fails with `EHOSTUNREACH` or `ENETUNREACH` is `target-unreachable`.
+window. The dial and the open reply finish within what is left of the open's `connectTimeoutMs`
+budget. A connection that completes at or after the deadline is closed unused and the open is
+`target-timeout`; a reply not handed by the deadline drops the carrier. An open header that arrives at or after `headerTimeoutMs` closes with 1008.
+Drain-deadline expiry closes with 4003 and the log reason `drain-expired`, and a dial that fails
+with `EHOSTUNREACH` or `ENETUNREACH` is `target-unreachable`.
 
 **Issuer and discovery.** `POST /v1/tcp/token` and `POST /v1/tcp/session` behave as described in
 [TCP tokens and issuer](#tcp-tokens-and-issuer). Discovery returns `{ v: 1, webtransport: null }`
