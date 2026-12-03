@@ -196,7 +196,7 @@ function observeNavigation(
   };
 }
 
-type StorageNavigation = {
+type StoragePageCase<T> = {
   diagnostics: NavigationDiagnostics;
   page: NavigationPage;
   context: ContextEvents;
@@ -204,9 +204,12 @@ type StorageNavigation = {
   target: string;
   caseName: string;
   report: (diagnostic: string) => void;
+  run: () => Promise<T>;
 };
 
-export async function storageNavigate({
+/** Navigate, then run the case. The page stays observed until the case settles: a page that
+ * crashes or closes under `run` only says "has been closed" in the rejection. */
+export async function runStoragePage<T>({
   diagnostics,
   page,
   context,
@@ -214,10 +217,13 @@ export async function storageNavigate({
   target,
   caseName,
   report,
-}: StorageNavigation): Promise<void> {
+  run,
+}: StoragePageCase<T>): Promise<T> {
   const stop = observeNavigation(diagnostics, page, context, browser);
   try {
     await navigateTestPage(page, target);
+    diagnostics.record("case start");
+    return await run();
   } catch (error) {
     try {
       report(diagnostics.report(caseName));

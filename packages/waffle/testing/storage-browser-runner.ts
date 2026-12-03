@@ -11,7 +11,7 @@ import { BrowserRunnerLifecycle, browserBundle, engines } from "./browser-runner
 import {
   formatNavigationServerEvent,
   NavigationDiagnostics,
-  storageNavigate,
+  runStoragePage,
 } from "./storage-navigation-diagnostics.js";
 
 function storageCases(listed: TestList) {
@@ -41,7 +41,7 @@ async function inWorker<T>(
       request.kind === "list"
         ? `${browser.browserType().name()} list storage cases`
         : `${browser.browserType().name()} ${request.backend}: ${request.label}`;
-    await storageNavigate({
+    return await runStoragePage({
       diagnostics,
       page,
       context,
@@ -49,8 +49,8 @@ async function inWorker<T>(
       target: origin,
       caseName,
       report: console.error,
+      run: () => page.evaluate(storageCase<T>, request),
     });
-    return await page.evaluate(storageCase<T>, request);
   } finally {
     if (activeDiagnostics === diagnostics) activeDiagnostics = undefined;
     if (context) await closeStorageContext(context, persistent);
