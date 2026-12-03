@@ -144,6 +144,7 @@ export type RuntimeSupervisor = Omit<
   | "jobRetired"
   | "retireFencedProcesses"
   | "rootConsumersRetired"
+  | "stageReplacement"
   | "beginReplacement"
   | "acknowledgeReplacement"
 >;

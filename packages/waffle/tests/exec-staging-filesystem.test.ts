@@ -398,7 +398,7 @@ test("repeated execs return every successor's lane charge to the runtime ledger"
 test("a rolled-back successor's lane is capacity an immediate retry uses at the budget limit", async () => {
   const platform = declareSharedMemoryPlatform({
     kind: "bounded",
-    budgetBytes: bytes(512 * 1024 ** 2),
+    budgetBytes: bytes(256 * 1024 ** 2),
     counts: { fixedBuffer: true, sharedMemory: true, privateMemory: true },
   });
   const reservations = new SharedMemoryLedger(platform).openRuntime(platform);
@@ -471,7 +471,8 @@ test("a failed exec reports its result only after the successor's kernel exit se
   );
   await admitted;
   await until(() => exitHeld, "successor exit");
-  for (let turn = 0; turn < 20; turn++) await Bun.sleep(1);
+  // A later page request is answered while the exec result still waits for the exit.
+  await f.readFile("/kept");
   expect(readExecCompletion(completion)).toBeNull();
   held.resolve();
   await until(() => readExecCompletion(completion) !== null, "exec completion");
@@ -611,11 +612,13 @@ function stdioWatch(f: Fixture) {
   cleanup.push(() => imports.mockRestore());
   const attaches: KernelWorkerRequest["type"][] = [];
   let successor = 0;
+  let detaches = 0;
   f.hooks.onRequest = (req) => {
     if (req.type === "spawnFds") successor = req.childPid;
+    if (req.type === "detachLane") detaches++;
     if (req.type === "attachLane" || req.type === "attachSpawnedLane") attaches.push(req.type);
   };
-  return { imports, attaches, successor: () => successor };
+  return { imports, attaches, successor: () => successor, detaches: () => detaches };
 }
 
 test("a host-command successor appends to an inherited file through its own lane and fds", async () => {
@@ -697,8 +700,10 @@ test("stopping a host-command successor during a pending stdin read releases its
   await reading.promise;
   await entered.promise;
   f.supervisor.kill(image.pid, 9);
-  for (let turn = 0; turn < 20; turn++) await Bun.sleep(1);
-  // Revocation detached the lane at once; the record and both fds wait for the read.
+  // Revocation detaches the lane at once; a later page request is answered after it.
+  await until(() => watch.detaches() > 0, "successor lane detach");
+  await f.readFile("/in");
+  // The record and both fds still wait for the read.
   expect(f.alive(watch.successor())).toBe(true);
   expect(f.processTable.requireProcess(watch.successor()).fds.listEntries()).toHaveLength(2);
   held.resolve();
@@ -712,4 +717,84 @@ test("stopping a host-command successor during a pending stdin read releases its
   expect(watch.imports).not.toHaveBeenCalled();
   expect(watch.attaches).toEqual(["attachSpawnedLane"]);
   expect(f.diagnostics).toEqual([]);
+});
+
+test("a source killed while its successor's attach is held finishes retiring only after rollback", async () => {
+  const f = await fixture();
+  const { image, descriptors } = await keptSource(f);
+  const job = f.supervisor.table.require(image.pid).job;
+  const held = Promise.withResolvers<void>();
+  cleanup.push(() => held.resolve());
+  const attaching = Promise.withResolvers<void>();
+  let successor = 0;
+  f.hooks.onRequest = (req) => {
+    if (req.type === "spawnFds") successor = req.childPid;
+    if (req.type !== "attachSpawnedLane") return;
+    attaching.resolve();
+    return held.promise;
+  };
+  const { completion, admitted } = f.exec(
+    image,
+    descriptors,
+    request("cmd", [{ parent: 5, child: 1 }]),
+  );
+  // The exec message settles only with the exec, so the held attach is the barrier.
+  await attaching.promise;
+  f.supervisor.kill(image.pid, 9);
+  image.unwound();
+  // The physical stop still runs: the source's Worker terminates during the held attach.
+  await until(() => !f.workers.includes(image.worker), "source worker stop");
+  expect(f.supervisor.jobRetired(job)).toBe(false);
+  expect(f.processTable.requireProcess(successor).fds.listEntries()).toHaveLength(1);
+  held.resolve();
+  await admitted;
+  await until(() => f.supervisor.jobRetired(job), "source retirement");
+  expect(f.alive(successor)).toBe(false);
+  expect(readExecCompletion(completion)?.result ?? -1).toBeLessThan(0);
+  f.hooks.onRequest = undefined;
+  await image.exit;
+  descriptors.dispose();
+  await f.fs.drain();
+  expect(f.lanes()).toBe(0);
+  expect(f.pageLanes()).toBe(0);
+});
+
+test("disposal empties the spare lanes, and a rollback that settles later does not refill them", async () => {
+  const f = await fixture();
+  const { image, descriptors } = await keptSource(f);
+  const claim = f.processTable.claimSpawned;
+  f.processTable.claimSpawned = () => {
+    throw new VfsErrnoError(Errno.ESRCH, "attach refused for the test");
+  };
+  const refused = f.exec(image, descriptors, request("cmd", [{ parent: 5, child: 1 }]));
+  await refused.admitted;
+  await until(() => readExecCompletion(refused.completion) !== null, "exec completion");
+  const spares = () => Reflect.get(f.fs, "spareLanes") as SharedArrayBuffer[];
+  expect(spares()).toHaveLength(1);
+  const spare = new WeakRef(spares()[0]!);
+  // A second refusal whose kernel exit is held until disposal has begun.
+  const held = Promise.withResolvers<void>();
+  cleanup.push(() => held.resolve());
+  let successor = 0;
+  let exitHeld = false;
+  f.hooks.onRequest = (req) => {
+    if (req.type === "spawnFds") successor = req.childPid;
+    if (req.type !== "exitProcess" || req.pid !== successor) return;
+    exitHeld = true;
+    return held.promise;
+  };
+  const late = f.exec(image, descriptors, request("cmd", [{ parent: 5, child: 1 }]));
+  await until(() => exitHeld, "held rollback exit");
+  f.processTable.claimSpawned = claim;
+  const disposed = f.fs.dispose();
+  expect(spares()).toHaveLength(0);
+  held.resolve();
+  await late.admitted;
+  await disposed;
+  expect(spares()).toHaveLength(0);
+  f.hooks.onRequest = undefined;
+  await collect();
+  // The facade is still reachable; the spare's buffer is not.
+  expect(f.fs).toBeDefined();
+  expect(spare.deref()).toBeUndefined();
 });

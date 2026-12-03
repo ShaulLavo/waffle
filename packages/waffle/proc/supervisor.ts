@@ -1001,6 +1001,14 @@ export class ProcessSupervisor {
       this.options.replacementFailed?.(record.pid, error);
     this.retirement.finish(record.pid, { kind: "exited", code: 126 }, undefined, true);
   }
+  /**
+   * Exec staging before `beginReplacement`: the staged holds are not yet a replacement that
+   * retirement could cancel, so a retirement during staging joins `settled` after the source's
+   * physical stop instead, as it joins a cancelled replacement's cleanup.
+   */
+  stageReplacement(pid: number, settled: Promise<void>): void {
+    this.accessOwner(pid).replacementCleanup = settled;
+  }
   beginReplacement(
     pid: number,
     staged: {

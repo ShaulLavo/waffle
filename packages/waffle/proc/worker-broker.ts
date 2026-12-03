@@ -559,6 +559,8 @@ export class WorkerProcessBroker {
     transport.resources = [];
     let descriptors: DescriptorTable | undefined;
     let codec: WorkerDescriptorCodec | undefined;
+    // Settles once the staged holds belong to the replacement or have been released.
+    const staging = Promise.withResolvers<void>();
     try {
       const sender = this.get(senderPid ?? transport.pid);
       const live = () =>
@@ -580,6 +582,8 @@ export class WorkerProcessBroker {
         throw new ProcessError(ProcessErrno.INVAL, "exec transfer is not current");
       if (!this.options.stageExec)
         throw new ProcessError(ProcessErrno.NOTSUP, "exec requires successor staging");
+      // A source retired during staging finishes retiring only after the staged holds settle.
+      supervisor.stageReplacement(transport.pid, staging.promise);
       transport.resources = await this.options.stageExec(transport, sender, described, live);
       // A kill during the staging waits rolls the staged holds back through discardExec.
       if (!live()) throw new ProcessError(ProcessErrno.SRCH, "exec sender has exited");
@@ -606,6 +610,8 @@ export class WorkerProcessBroker {
       });
     } catch (error) {
       await this.discardExec(message, error, descriptors);
+    } finally {
+      staging.resolve();
     }
   }
   private checkSpawnReservation(

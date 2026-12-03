@@ -562,7 +562,8 @@ export class SharedFilesystem {
    * use again at once. The ledger still charges it: the buffer stays reachable from here.
    */
   private spareLane(sab: SharedArrayBuffer): void {
-    if (!this.allocateLane || this.spareLanes.length >= SPARE_LANES) return;
+    // A rollback that settles after disposal began must not refill the emptied pool.
+    if (!this.allocateLane || this.disposed || this.spareLanes.length >= SPARE_LANES) return;
     new Uint8Array(sab).fill(0);
     this.spareLanes.push(sab);
   }
@@ -705,6 +706,8 @@ export class SharedFilesystem {
 
   private async performDispose(): Promise<void> {
     this.disposed = true;
+    // Spare lanes go with the facade; their charges return on the ledger's collection receipt.
+    this.spareLanes.length = 0;
     this.beginRuntimeDispose();
     try {
       // Admitted operations wait for startup. A persistent startup still waiting on its

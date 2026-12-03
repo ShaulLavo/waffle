@@ -75,6 +75,11 @@ export class SpawnHost {
   /** On refusal the lane registration and its doorbell are released; nothing stays attached. */
   private attach(req: Extract<SpawnRequest, { type: "attachSpawnedLane" }>): void {
     const { supervisor, processTable, dispatcher } = this.kernel;
+    // A lane id already attached belongs to another request: refuse it and leave it untouched.
+    if (supervisor.hasLane(req.laneId)) {
+      req.doorbellPort.close();
+      throw new VfsErrnoError(Errno.EEXIST, "Lane already attached");
+    }
     try {
       const admitted = supervisor.registerExternalLane(req.laneId, req.sab);
       const proc = processTable.claimSpawned(req.pid, req.mode, req.parentPid, req.parentCaller);

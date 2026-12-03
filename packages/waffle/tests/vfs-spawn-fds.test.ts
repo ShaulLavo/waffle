@@ -436,7 +436,8 @@ test("the fence acknowledges only after the port's in-flight descriptor release 
     acknowledged = true;
     return response;
   });
-  for (let turn = 0; turn < 20; turn++) await new Promise((resolve) => setTimeout(resolve, 0));
+  // A later request is answered while the fence still waits for the release.
+  await procNames(k.call);
   expect(acknowledged).toBe(false);
   closing.resolve();
   expect((await fence).ok).toBe(true);
@@ -485,10 +486,82 @@ for (const first of ["fence", "page exit"] as const)
       acknowledged = true;
       return reply;
     });
-    for (let turn = 0; turn < 20; turn++) await new Promise((resolve) => setTimeout(resolve, 0));
+    // A later request is answered while the fence still waits for the release.
+    await procNames(k.call);
     expect(acknowledged).toBe(false);
     parked.release();
     expect((await fence).ok).toBe(true);
     expect(parked.closed()).toBe(true);
     expect((await started).ok).toBe(true);
   });
+
+test("an exit for a reused pid settles alone while a fence still joins the old record's close", async () => {
+  const k = await kernel();
+  const parked = await parkedClose(k);
+  const started = k.call({ type: "exitProcess", pid: CHILD });
+  await parked.entered;
+  // The pid is free once the old record exited; explicit kernel reuse takes it.
+  const reused = k.table.createProcess({ pid: CHILD, caller: { ...CALLER, pid: CHILD } });
+  let acknowledged = false;
+  const fence = k.call({ type: "fenceSpawnPort", spawnPort: parked.owner.tag }).then((reply) => {
+    acknowledged = true;
+    return reply;
+  });
+  // The new record's exit is its own: it settles while the old close is still parked.
+  expect((await k.call({ type: "exitProcess", pid: CHILD })).ok).toBe(true);
+  expect(reused.alive).toBe(false);
+  expect(parked.closed()).toBe(false);
+  // Later requests are answered while the fence still waits for the old record's release.
+  expect(await procNames(k.call)).not.toContain(String(CHILD));
+  expect(acknowledged).toBe(false);
+  parked.release();
+  expect((await fence).ok).toBe(true);
+  expect(parked.closed()).toBe(true);
+  expect((await started).ok).toBe(true);
+});
+
+test("a late clone into a successor whose record already exited is refused", async () => {
+  const k = await kernel();
+  const fd = await k.open("/late");
+  const clone = { type: "spawnFds", parentPid: PARENT, childPid: CHILD, fds: [fd] } as const;
+  expect((await k.call(clone)).ok).toBe(true);
+  expect((await k.call({ type: "exitProcess", pid: CHILD })).ok).toBe(true);
+  // The same request delivered again must not stage a live record an adopt could claim.
+  expect(errno(await k.call(clone))).toBe(Errno.EEXIST);
+  expect(k.table.getProcess(CHILD)).toBeUndefined();
+  expect(k.table.requireProcess(PARENT).fds.require(fd).ofd.refCount).toBe(1);
+  const adopt = lane(47);
+  const adopted = await k.call({
+    type: "attachSpawnedLane",
+    ...adopt,
+    pid: CHILD,
+    mode: "adopt",
+    parentPid: PARENT,
+    parentCaller: CALLER,
+  });
+  expect(errno(adopted)).toBe(Errno.ESRCH);
+  // Explicit kernel reuse of the pid still works.
+  expect(k.table.createProcess({ pid: CHILD, caller: { ...CALLER, pid: CHILD } }).alive).toBe(true);
+});
+
+test("a refused duplicate attach leaves the accepted lane and child untouched", async () => {
+  const k = await kernel();
+  const create = { pid: CHILD, mode: "create", parentPid: PARENT, parentCaller: CALLER } as const;
+  const first = lane(50);
+  expect((await k.call({ type: "attachSpawnedLane", ...first, ...create })).ok).toBe(true);
+  // The same lane id with a fresh doorbell, then a fresh lane id, for the same pid.
+  const sameLane = { ...lane(50), sab: new SharedArrayBuffer(LANE_TOTAL_BYTES) };
+  const duplicate = await k.call({ type: "attachSpawnedLane", ...sameLane, ...create });
+  expect(errno(duplicate)).toBe(Errno.EEXIST);
+  const otherLane = lane(51);
+  const second = await k.call({ type: "attachSpawnedLane", ...otherLane, ...create });
+  expect(errno(second)).toBe(Errno.EEXIST);
+  expect(laneReleased(otherLane.sab)).toBe(true);
+  expect(laneReleased(first.sab)).toBe(false);
+  expect(k.table.getProcess(CHILD)).toBeDefined();
+  const lanes = Reflect.get(Reflect.get(k.host, "supervisor"), "lanes") as Map<number, unknown>;
+  expect(Array.from(lanes.keys())).toEqual([50]);
+  // The accepted lane is still the child's: its exit releases it.
+  await k.call({ type: "exitProcess", pid: CHILD });
+  expect(laneReleased(first.sab)).toBe(true);
+});

@@ -98,6 +98,20 @@ export function createFilesystemDescriptorCodec(
     discardTransfer?.(token.transferId);
   };
 
+  /** A cloned kernel fd: the page keeps the fd itself; a guest adopts it into its client. */
+  const importKernelFd = (token: FilesystemKernelFdToken): OpenDescription => {
+    if (!identity) throw new TypeError("filesystem import requires a process identity");
+    if (!client) {
+      const resource = importedResource(token, identity, token.kernelFd);
+      weakMapSet(kernelFdResources, resource, true);
+      return new OpenDescription(resource);
+    }
+    const handle = client.adoptKernelFd(token.kernelFd, token.resource);
+    return new OpenDescription(importedResource(token, identity, handle), () => {
+      client.release(handle);
+    });
+  };
+
   return {
     export(descriptor: Descriptor): FilesystemDescriptorToken | FilesystemKernelFdToken {
       const resource = descriptor.resource;
@@ -124,18 +138,7 @@ export function createFilesystemDescriptorCodec(
       };
     },
     import(token: unknown): OpenDescription {
-      if (isFilesystemKernelFdToken(token)) {
-        if (!identity) throw new TypeError("filesystem import requires a process identity");
-        if (!client) {
-          const resource = importedResource(token, identity, token.kernelFd);
-          weakMapSet(kernelFdResources, resource, true);
-          return new OpenDescription(resource);
-        }
-        const handle = client.adoptKernelFd(token.kernelFd, token.resource);
-        return new OpenDescription(importedResource(token, identity, handle), () => {
-          client.release(handle);
-        });
-      }
+      if (isFilesystemKernelFdToken(token)) return importKernelFd(token);
       if (!isFilesystemDescriptorToken(token)) {
         throw new TypeError("not a filesystem descriptor token");
       }

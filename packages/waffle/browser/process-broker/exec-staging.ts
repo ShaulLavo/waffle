@@ -53,14 +53,8 @@ export class ExecStaging {
     const tokens: unknown[] = [];
     try {
       if (!active()) throw new ProcessError(ProcessErrno.SRCH, "exec sender has exited");
-      let clone = 0;
-      for (const token of described) {
-        if (isFilesystemKernelFdToken(token)) {
-          tokens.push({ ...token, kernelFd: staged.kernelFds[clone++] });
-          continue;
-        }
-        tokens.push(this.pipes.retainSuccessor(token, transport.pid) ?? token);
-      }
+      const clones = staged.kernelFds.values();
+      for (const token of described) tokens.push(this.successorToken(token, clones, transport.pid));
     } catch (error) {
       this.release(tokens);
       await staged.rollback().catch((cleanup: unknown) => {
@@ -71,6 +65,12 @@ export class ExecStaging {
     transport.data = { ...(transport.data as object | undefined), filesystem: staged.identity };
     this.successors.set(transport, staged);
     return tokens;
+  }
+
+  /** A kept kernel fd takes the next clone; a pipe or PTY end gets the successor's own hold. */
+  private successorToken(token: unknown, clones: Iterator<number>, pid: number): unknown {
+    if (isFilesystemKernelFdToken(token)) return { ...token, kernelFd: clones.next().value };
+    return this.pipes.retainSuccessor(token, pid) ?? token;
   }
 
   publish(transport: WorkerProcessTransport): void {
