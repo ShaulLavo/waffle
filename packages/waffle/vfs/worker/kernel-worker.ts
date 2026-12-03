@@ -772,13 +772,20 @@ export class VfsKernelWorkerHost {
     this.config = config;
     if (config.tmpfsBytes !== undefined) this.tmpfsBudget = new TmpfsBudget(config.tmpfsBytes);
     const mounts = config.mounts.length > 0 ? config.mounts : defaultMounts();
-    for (const spec of mounts) {
-      await this.mountOne(spec, config);
+    try {
+      for (const spec of mounts) {
+        await this.mountOne(spec, config);
+      }
+      if (!mounts.some((m) => m.at === "/tmp")) {
+        await this.mkdirPath("/tmp", true, 0o1777).catch(() => {});
+      }
+      if (this.startupLoss) throw this.startupLoss;
+    } catch (error) {
+      if (!this.startupLoss) throw error;
+      // A lost OPFS I/O Worker ends startup: every workspace it mounted lets go now.
+      await this.closeDisks();
+      throw this.startupLoss;
     }
-    if (!mounts.some((m) => m.at === "/tmp")) {
-      await this.mkdirPath("/tmp", true, 0o1777).catch(() => {});
-    }
-    if (this.startupLoss) throw this.startupLoss;
     this.initialized = true;
   }
 
@@ -842,7 +849,6 @@ export class VfsKernelWorkerHost {
         openSignal,
         "Diskfs open cancelled",
       );
-      if (spec.at === "/") this.rootBackend = target.backend;
       // The page's OPFS I/O Worker serves only a root whose storage resolved to OPFS.
       if (target.backend !== "opfs") {
         spec.opfsPort?.close();
@@ -877,6 +883,8 @@ export class VfsKernelWorkerHost {
         throw new VfsErrnoError(Errno.ECANCELED, "VFS Kernel Worker disposed");
       }
       const info = await this.attachDiskfs(spec, driver);
+      // The canonical mount point: `//` is the root too.
+      if (info.at.length === 1 && info.at[0] === 0x2f) this.rootBackend = target.backend;
       this.mountedDisks.push({ workspace, driver, closeDisk: opened.close });
       this.serveTakeover();
       return info;
@@ -953,8 +961,13 @@ export class VfsKernelWorkerHost {
       lost.abort(error);
       disk?.fail(error);
       this.retireIoWorker(io.worker);
-      if (this.initialized) this.reportOwnerLost(error.message);
-      else this.startupLoss ??= error;
+      if (this.initialized) {
+        this.reportOwnerLost(error.message);
+        return;
+      }
+      // A startup mount still waiting on a workspace lock fails with the same EIO.
+      this.startupLoss ??= error;
+      this.lifetime.abort(error);
     };
     io.worker?.addEventListener("error", onLost);
     io.worker?.addEventListener("messageerror", onLost);
