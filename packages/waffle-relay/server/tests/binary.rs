@@ -3,6 +3,7 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -81,18 +82,20 @@ struct Running {
 }
 
 impl Running {
+    /// The child is owned before the ready line is awaited, so a startup failure still reaps it.
     fn start(command: &mut Command) -> Running {
         let mut child = command.spawn().unwrap();
         let lines = forward(child.stdout.take().unwrap());
         let stderr = forward(child.stderr.take().unwrap());
-        let ready = next_event(&lines);
-        assert_eq!(ready["event"], "ready", "{ready}");
-        Running {
+        let mut running = Running {
             child,
             lines,
             stderr,
-            ready,
-        }
+            ready: Value::Null,
+        };
+        running.ready = next_event(&running.lines);
+        assert_eq!(running.ready["event"], "ready", "{}", running.ready);
+        running
     }
 
     fn port(&self, field: &str) -> u16 {
@@ -146,19 +149,31 @@ fn wait_capped(child: &mut Child) -> ExitStatus {
     }
 }
 
+/// A child killed and reaped when dropped, so a failed assertion never leaks it.
+struct Reaped(Child);
+
+impl Drop for Reaped {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 /// Runs a command that must fail at startup; returns its stderr.
 fn startup_failure(command: &mut Command) -> String {
-    let mut child = command.spawn().unwrap();
-    let status = wait_capped(&mut child);
+    let mut child = Reaped(command.spawn().unwrap());
+    let status = wait_capped(&mut child.0);
     let mut stdout = String::new();
     let mut stderr = String::new();
     child
+        .0
         .stdout
         .take()
         .unwrap()
         .read_to_string(&mut stdout)
         .unwrap();
     child
+        .0
         .stderr
         .take()
         .unwrap()
@@ -206,10 +221,13 @@ fn config_errors_exit_before_binding() {
     let busy = TcpListener::bind("127.0.0.1:0").unwrap();
     let busy_port = busy.local_addr().unwrap().port();
     let cases: Vec<ConfigCase> = vec![
-        (Box::new(|c| c["extra"] = json!(1)), "unknown field `extra`"),
+        (
+            Box::new(|c| c["extra"] = json!(1)),
+            "unknown field at line 1",
+        ),
         (
             Box::new(|c| c["tcp"]["tokenSecret"] = json!("inline-not-allowed")),
-            "unknown field `tokenSecret`",
+            "unknown field at line 1",
         ),
         (
             Box::new(|c| c["tcp"]["destinations"] = Value::Null),
@@ -229,7 +247,7 @@ fn config_errors_exit_before_binding() {
         ),
         (
             Box::new(|c| c["tcp"]["destinations"] = json!([{ "host": "127.1", "port": 80 }])),
-            "noncanonical destination",
+            "tcp.destinations[0] is not a canonical destination",
         ),
         (
             Box::new(
@@ -239,7 +257,7 @@ fn config_errors_exit_before_binding() {
         ),
         (
             Box::new(|c| c["tcp"]["limits"] = json!({ "nonsense": 1 })),
-            "unknown field tcp.limits.nonsense",
+            "tcp.limits has an unknown field",
         ),
         (
             Box::new(|c| c["tcp"]["limits"] = json!({ "windowBytes": 262_145 })),
@@ -250,8 +268,16 @@ fn config_errors_exit_before_binding() {
             "maxConnections",
         ),
         (
+            Box::new(|c| c["tcp"]["limits"] = json!({ "maxConnections": i64::MIN })),
+            "tcp.limits.maxConnections must be an integer",
+        ),
+        (
+            Box::new(|c| c["listen"]["port"] = json!(i64::MIN)),
+            "listen.port must be an integer",
+        ),
+        (
             Box::new(|c| c["allowedOrigins"] = json!(["https://app.example/"])),
-            "noncanonical origin",
+            "allowedOrigins[0] is not a canonical origin",
         ),
         (
             Box::new(|c| c["listen"] = json!({ "host": "localhost", "port": 0 })),
@@ -271,7 +297,7 @@ fn config_errors_exit_before_binding() {
         ),
         (
             Box::new(|c| c["tcp"]["webtransport"] = json!({ "host": "127.0.0.1", "port": 4433 })),
-            "unknown field `host`",
+            "unknown field at line 1",
         ),
         (
             Box::new(|c| {
@@ -297,6 +323,62 @@ fn config_errors_exit_before_binding() {
         );
     }
     drop(busy);
+}
+
+#[test]
+fn rejected_strings_and_unknown_keys_stay_out_of_stderr() {
+    let scratch = Scratch::new("redaction");
+    let cases: Vec<ConfigCase> = vec![
+        (
+            Box::new(|c| c["markerTopLevel"] = json!(1)),
+            "unknown field at line 1",
+        ),
+        (
+            Box::new(|c| c["tcp"]["destinations"][0]["markerNested"] = json!(true)),
+            "unknown field at line 1",
+        ),
+        (
+            Box::new(|c| c["tcp"]["limits"] = json!({ "markerLimit": 1 })),
+            "tcp.limits has an unknown field",
+        ),
+        (
+            Box::new(|c| {
+                c["allowedOrigins"] =
+                    json!(["https://app.example", "https://Marker-origin.example/"])
+            }),
+            "allowedOrigins[1] is not a canonical origin",
+        ),
+        (
+            Box::new(|c| {
+                c["tcp"]["destinations"] = json!([
+                    { "host": "db.example", "port": 5432 },
+                    { "host": "marker-destination.example:80", "port": 5432 }
+                ])
+            }),
+            "tcp.destinations[1] is not a canonical destination",
+        ),
+        (
+            Box::new(|c| {
+                c["tcp"]["destinations"][0]["connect"] =
+                    json!({ "host": "marker-override.internal:1", "port": 5432 })
+            }),
+            "tcp.destinations[0].connect is not a canonical destination",
+        ),
+    ];
+    for (mutate, expected) in cases {
+        let mut config = base_config(&scratch);
+        mutate(&mut config);
+        let path = scratch.config(&config);
+        let stderr = startup_failure(&mut relay(&["serve", "--config", &path], &[]));
+        assert!(
+            stderr.contains(expected),
+            "expected {expected:?} in {stderr:?}"
+        );
+        assert!(
+            !stderr.to_lowercase().contains("marker"),
+            "a rejected value reached stderr: {stderr:?}"
+        );
+    }
 }
 
 #[test]
@@ -349,6 +431,50 @@ fn missing_config_and_flag_misuse() {
         &[],
     ));
     assert!(stderr.contains("loopback"), "{stderr}");
+}
+
+/// A pipe filled to capacity whose read end is never drained, so a child's first write to it
+/// blocks. Returns both ends; the read end stays open so writes block instead of failing.
+fn stalled_pipe() -> (OwnedFd, OwnedFd) {
+    let mut fds = [0; 2];
+    // SAFETY: pipe2 writes two new descriptors into the array, which are then owned below.
+    assert_eq!(unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+    // SAFETY: both descriptors were just created and are owned by nothing else.
+    let (read, write) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
+    let fd = write.as_raw_fd();
+    // SAFETY: fcntl and write act only on the descriptor this function owns.
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        assert_eq!(libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK), 0);
+        let byte = *b"x";
+        while libc::write(fd, byte.as_ptr().cast(), 1) == 1 {}
+        // O_NONBLOCK lives on the shared open file description, so clear it for the child.
+        assert_eq!(libc::fcntl(fd, libc::F_SETFL, flags), 0);
+    }
+    (read, write)
+}
+
+#[test]
+fn shutdown_completes_while_stdout_is_stalled() {
+    let scratch = Scratch::new("stalled-stdout");
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let mut config = base_config(&scratch);
+    config["listen"]["port"] = json!(port);
+    let path = scratch.config(&config);
+    let (_unread, stalled) = stalled_pipe();
+    let mut command = relay(&["serve", "--config", &path], &[]);
+    command.stdout(Stdio::from(stalled)).stderr(Stdio::null());
+    let mut child = Reaped(command.spawn().unwrap());
+    // The ready line cannot be written, so readiness is observed on the socket.
+    until(|| TcpStream::connect(("127.0.0.1", port)).is_ok());
+    assert_eq!(get(port, "/healthz").0, 200);
+    // SAFETY: kill only sends a signal to the child this test owns.
+    assert_eq!(unsafe { libc::kill(child.0.id() as i32, libc::SIGTERM) }, 0);
+    assert_eq!(wait_capped(&mut child.0).code(), Some(0));
 }
 
 #[test]
@@ -427,7 +553,12 @@ fn leases_bound_idle_peers_and_the_header_deadline_releases_them() {
     let mut excess = TcpStream::connect(("127.0.0.1", port)).unwrap();
     excess.set_read_timeout(Some(HANG_CAP)).unwrap();
     let mut byte = [0u8; 1];
-    assert!(matches!(excess.read(&mut byte), Ok(0) | Err(_)));
+    // Only EOF or a reset proves the close; a read timeout would mean the peer was kept.
+    let closed = match excess.read(&mut byte) {
+        Ok(read) => read == 0,
+        Err(error) => error.kind() == std::io::ErrorKind::ConnectionReset,
+    };
+    assert!(closed, "the over-budget peer was closed");
     assert_eq!(diagnostics(diagnostics_port)["activeLeases"], capacity);
 
     // The header deadline closes every idle peer and returns its lease.
@@ -438,6 +569,19 @@ fn leases_bound_idle_peers_and_the_header_deadline_releases_them() {
         let _ = stream.read_to_end(&mut rest);
     }
     assert_eq!(get(port, "/healthz").0, 200);
+}
+
+#[test]
+fn development_scopes_that_do_not_fit_one_token_exit_before_readiness() {
+    let destinations: Vec<String> = (0..129)
+        .map(|index| format!("db{index}.example,5432,127.0.0.1,5432"))
+        .collect();
+    let mut args = vec!["serve", "--dev", "--port", "0"];
+    for destination in &destinations {
+        args.extend(["--destination", destination.as_str()]);
+    }
+    let stderr = startup_failure(&mut relay(&args, &[]));
+    assert!(stderr.contains("--destination"), "{stderr}");
 }
 
 #[test]

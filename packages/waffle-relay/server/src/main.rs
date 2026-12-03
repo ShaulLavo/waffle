@@ -1,4 +1,5 @@
 use std::process::ExitCode;
+use std::time::Duration;
 
 use clap::Parser;
 use tokio::signal::unix::{SignalKind, signal};
@@ -21,11 +22,18 @@ fn main() -> ExitCode {
         Ok(runtime) => runtime,
         Err(error) => return fail(&format!("cannot start the runtime: {error}")),
     };
-    match runtime.block_on(serve(config)) {
+    let result = runtime.block_on(serve(config));
+    // Tokio writes stdout on a blocking thread, and dropping the runtime waits for blocking work.
+    // A reader that stopped draining must not hold the process, so the runtime is abandoned.
+    runtime.shutdown_background();
+    match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => fail(&message),
     }
 }
+
+/// How long queued log lines get to reach stdout after the server stops.
+const LOG_DRAIN: Duration = Duration::from_secs(2);
 
 async fn serve(config: waffle_relay_server::config::ServeConfig) -> Result<(), String> {
     // Handlers are installed before the ready line, so a signal right after it is never fatal.
@@ -40,7 +48,7 @@ async fn serve(config: waffle_relay_server::config::ServeConfig) -> Result<(), S
     let (logger, writer) = Logger::start(tokio::io::stdout());
     let result = server::run(config, &logger, shutdown).await;
     drop(logger);
-    let _ = writer.await;
+    let _ = tokio::time::timeout(LOG_DRAIN, writer).await;
     result
 }
 

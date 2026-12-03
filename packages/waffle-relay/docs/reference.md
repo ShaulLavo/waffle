@@ -199,16 +199,21 @@ accepts port 0. The first line on stdout is the ready event with the bound ports
 ```
 
 A startup failure prints one line to stderr and exits 1, before any listener binds. Error text
-names fields, never values, so a misplaced secret is not echoed.
+names known fields and entry positions (such as `tcp.destinations[2]`), never values or unknown
+key names, so a misplaced secret is not echoed. An unknown key is reported by line and column.
 
 **Resolution.** The Node server called `getaddrinfo`. The native server asks the system nameservers
 (or `tcp.resolver`) for A and AAAA together and reads the hosts file. It appends no search domain,
-because grant keys are exact names, and caches nothing between opens. A timeout, SERVFAIL or
-REFUSED in either family fails the open with `dns-failed`, even when the other family answered. An
-empty answer in both families is also `dns-failed`. Every answer is classified as before, and the
-target socket receives one numeric address: the first IPv4 answer, or the first IPv6 answer when
-there is no IPv4 answer. At most two lookups run per admitted open, so `maxConnections` bounds
-lookups in flight.
+because grant keys are exact names, and caches nothing between opens. Each family uses only records
+of its own type owned by the granted name, or by the end of a CNAME chain that the answers link
+from it; other records in the response are ignored. The relay follows a chain across at most eight
+queries. A timeout, SERVFAIL, REFUSED, a referral, a chain that loops or does not end, or an answer
+that says nothing about the name leaves that family unknown, and the open fails with `dns-failed`
+even when the other family answered. NXDOMAIN and NODATA prove a family empty; an empty answer in
+both families is also `dns-failed`. Every answer is classified as before, and the target socket
+receives one numeric address: the first IPv4 answer, or the first IPv6 answer when there is no IPv4
+answer. An open holds its `maxConnections` slot from before its request is read until it closes, so
+`maxConnections` bounds lookups in flight.
 
 **Connections.** Each accepted connection on the relay listener holds one lease from accept until
 its socket closes. The budget is `maxConnections` plus eight, so health checks and refusals still
@@ -242,7 +247,14 @@ including a refused upgrade, is one `denied` event with its `reason`, never a `c
 ends with a `stopped` event.
 
 **Signals.** SIGTERM or SIGINT stops accepting, closes the listeners, closes live streams with
-4004, waits up to five seconds for connections and streams, then exits 0.
+4004, waits up to five seconds for connections and streams, gives queued log lines up to two
+seconds to reach stdout, then exits 0. A stdout reader that stopped draining does not hold the
+process.
+
+**Development token.** `serve --dev` mints its token, scoped to every `--destination`, and checks it
+with the verifier before binding. A destination list that cannot fit one token (more than 128
+entries, or a token longer than 8,192 characters) is a startup error. The token is printed to
+stderr after the ready line and lasts one hour.
 
 **Image.** `server/Dockerfile` builds the static musl binary from the locked workspace and copies
 it onto a distroless nonroot base; both bases are pinned by digest. The image runs

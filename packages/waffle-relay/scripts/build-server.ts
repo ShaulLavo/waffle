@@ -8,13 +8,33 @@ import { resolve } from "node:path";
 
 const server = resolve(import.meta.dir, "../server");
 
-export function serverBinaryPath(target: string | undefined, env = process.env): string {
+export interface CargoBuild {
+  readonly cwd: string;
+  readonly args: readonly string[];
+  readonly env: NodeJS.ProcessEnv;
+  readonly binary: string;
+}
+
+/**
+ * The exact Cargo invocation and the binary path it produces. A relative `CARGO_TARGET_DIR` is
+ * resolved once, from the caller's directory, and Cargo receives that absolute path, so Cargo
+ * (which runs in `server/`) and the output check share one base.
+ */
+export function cargoBuild(
+  args: readonly string[],
+  env: NodeJS.ProcessEnv = process.env,
+  caller = process.cwd(),
+): CargoBuild {
+  const target = targetArgument(args);
   const targetDir = env.CARGO_TARGET_DIR
-    ? resolve(env.CARGO_TARGET_DIR)
+    ? resolve(caller, env.CARGO_TARGET_DIR)
     : resolve(server, "target");
-  return target
-    ? resolve(targetDir, target, "release", "waffle-relay")
-    : resolve(targetDir, "release", "waffle-relay");
+  return {
+    cwd: server,
+    args: ["build", "--release", "--locked"].concat(target ? ["--target", target] : []),
+    env: { ...env, CARGO_TARGET_DIR: targetDir },
+    binary: resolve(targetDir, target ?? "", "release", "waffle-relay"),
+  };
 }
 
 function targetArgument(args: readonly string[]): string | undefined {
@@ -24,17 +44,16 @@ function targetArgument(args: readonly string[]): string | undefined {
 }
 
 export function buildServer(args: readonly string[]): string {
-  const target = targetArgument(args);
-  const cargo = ["build", "--release", "--locked", ...(target ? ["--target", target] : [])];
-  const result = spawnSync("cargo", cargo, {
-    cwd: server,
+  const build = cargoBuild(args);
+  const result = spawnSync("cargo", build.args, {
+    cwd: build.cwd,
+    env: build.env,
     stdio: ["ignore", "inherit", "inherit"],
   });
   if (result.error) throw result.error;
   if (result.status !== 0) throw new Error(`cargo build exited with ${result.status}`);
-  const binary = serverBinaryPath(target);
-  if (!existsSync(binary)) throw new Error(`cargo did not produce ${binary}`);
-  return binary;
+  if (!existsSync(build.binary)) throw new Error(`cargo did not produce ${build.binary}`);
+  return build.binary;
 }
 
 if (import.meta.main) {

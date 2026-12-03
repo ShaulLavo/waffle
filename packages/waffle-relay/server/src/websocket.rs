@@ -88,18 +88,14 @@ pub fn upgrade(
     let Some(accept) = accept_key(request.headers()) else {
         return status(StatusCode::BAD_REQUEST);
     };
-    let refusal = if allowed_origin(request.headers(), &relay.policy).is_none() {
-        Some(TcpErrorCode::RelayOrigin)
-    } else if !relay.ready() {
+    let origin_allowed = allowed_origin(request.headers(), &relay.policy).is_some();
+    if origin_allowed && !relay.ready() {
         return status(StatusCode::SERVICE_UNAVAILABLE);
-    } else {
-        None
+    }
+    let admitted = match origin_allowed {
+        true => relay.admissions.reserve().map_err(|_| TcpErrorCode::Limit),
+        false => Err(TcpErrorCode::RelayOrigin),
     };
-    let admission = match refusal {
-        Some(_) => None,
-        None => relay.admissions.reserve().ok(),
-    };
-    let refusal = refusal.or(admission.is_none().then_some(TcpErrorCode::Limit));
     let upgrading = hyper::upgrade::on(&mut request);
     let (relay_task, logger) = (relay.clone(), logger.clone());
     relay.spawn(async move {
@@ -110,12 +106,9 @@ pub fn upgrade(
             WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, Some(config()))
                 .await;
         let id = relay_task.next_id();
-        match (refusal, admission) {
-            (None, Some(admission)) => serve(ws, &relay_task, &logger, admission, id).await,
-            (code, _) => {
-                let code = code.unwrap_or(TcpErrorCode::Limit);
-                refuse_upgrade(ws, &logger, code, id).await;
-            }
+        match admitted {
+            Ok(reservation) => serve(ws, &relay_task, &logger, reservation, id).await,
+            Err(code) => refuse_upgrade(ws, &logger, code, id).await,
         }
         drop(lease);
     });
@@ -230,9 +223,14 @@ const SHUTDOWN: End = relay_close(4004, "shutdown");
 const PROTOCOL: End = End::Close(CloseCode::Policy, "protocol");
 const HEADER_TIMEOUT: End = End::Close(CloseCode::Policy, "header-timeout");
 
-/// What the stream learned, for its terminal log event.
+/// What the stream learned, for its terminal log event, and the admissions it holds until its
+/// carrier has closed.
 struct Record {
     id: u64,
+    /// The global stream slot reserved at upgrade, until the open hands it to the policy.
+    reservation: Option<StreamAdmission>,
+    /// An admitted open: its global and subject admissions.
+    authorized: Option<Authorized>,
     started: Instant,
     sub: Option<String>,
     destination: Option<Target>,
@@ -265,9 +263,11 @@ enum Outcome {
 }
 
 /// Runs one admitted stream to its end, then closes the carrier and logs exactly once.
-async fn serve(mut ws: Ws, relay: &Relay, logger: &Logger, admission: StreamAdmission, id: u64) {
+async fn serve(mut ws: Ws, relay: &Relay, logger: &Logger, reservation: StreamAdmission, id: u64) {
     let mut record = Record {
         id,
+        reservation: Some(reservation),
+        authorized: None,
         started: Instant::now(),
         sub: None,
         destination: None,
@@ -294,7 +294,7 @@ async fn serve(mut ws: Ws, relay: &Relay, logger: &Logger, admission: StreamAdmi
         }
     }
     drop(ws);
-    drop(admission);
+    drop(record);
 }
 
 async fn stream(ws: &mut Ws, relay: &Relay, logger: &Logger, record: &mut Record) -> Outcome {
@@ -306,7 +306,10 @@ async fn stream(ws: &mut Ws, relay: &Relay, logger: &Logger, record: &mut Record
         Ok(header) => header,
         Err(_) => return Outcome::Refused(TcpErrorCode::Protocol),
     };
-    let opened = match open(ws, relay, &header, record).await {
+    let Some(reservation) = record.reservation.take() else {
+        return Outcome::Ended(End::Lost);
+    };
+    let opened = match open(ws, relay, &header, record, reservation).await {
         Ok(opened) => opened,
         Err(outcome) => return outcome,
     };
@@ -327,9 +330,9 @@ async fn stream(ws: &mut Ws, relay: &Relay, logger: &Logger, record: &mut Record
     let end = pump.run().await;
     record.sent = pump.state.handed;
     record.received = pump.state.received;
-    // The target closes before the carrier and before the subject admission is released.
+    // The target closes now; the admissions are released after the carrier closes.
     drop(pump);
-    drop(authorized);
+    record.authorized = Some(authorized);
     Outcome::Ended(end)
 }
 
@@ -378,11 +381,12 @@ async fn open(
     relay: &Relay,
     header: &OpenHeader,
     record: &mut Record,
+    reservation: StreamAdmission,
 ) -> Result<Opened, Outcome> {
     let timeout = Duration::from_millis(u64::from(relay.policy.limits.connect_timeout_ms));
     let deadline = Instant::now() + timeout;
     let mut learned = None;
-    let mut opening = Box::pin(admit_and_dial(relay, header, &mut learned));
+    let mut opening = Box::pin(admit_and_dial(relay, header, reservation, &mut learned));
     let expired = tokio::time::sleep_until(deadline.into());
     tokio::pin!(expired);
     let result = loop {
@@ -401,7 +405,7 @@ async fn open(
             other => break Err(Outcome::Ended(carrier_failure(other))),
         }
     };
-    // Dropping the opening future releases its subject admission and closes a pending dial.
+    // Dropping the opening future releases its admissions and closes a pending dial.
     drop(opening);
     if let Some((sub, destination)) = learned {
         record.sub = Some(sub);
@@ -419,6 +423,7 @@ type Learned = Option<(String, Option<Target>)>;
 async fn admit_and_dial(
     relay: &Relay,
     header: &OpenHeader,
+    reservation: StreamAdmission,
     learned: &mut Learned,
 ) -> Result<(Authorized, TcpStream), TcpErrorCode> {
     let request = OpenRequest {
@@ -430,7 +435,7 @@ async fn admit_and_dial(
     };
     let authorized = relay
         .policy
-        .authorize(&relay.admissions, &relay.resolver, &request)
+        .authorize(reservation, &relay.admissions, &relay.resolver, &request)
         .await;
     let authorized = match authorized {
         Ok(authorized) => authorized,

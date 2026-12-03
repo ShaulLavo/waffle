@@ -15,9 +15,9 @@ use crate::destination::{Target, canonical_destination};
 use crate::js;
 
 const MAC_PREFIX: &str = "waffle-relay-tcp-v1.";
-const MAX_TOKEN_LENGTH: usize = 8192;
+pub const MAX_TOKEN_LENGTH: usize = 8192;
 const MAX_LIFETIME_SECONDS: i64 = 86_400;
-const MAX_SCOPE: usize = 128;
+pub const MAX_SCOPE: usize = 128;
 
 /// Every token failure is reported only as `relay-auth`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

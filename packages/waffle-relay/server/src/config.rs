@@ -31,9 +31,13 @@ pub struct ServeConfig {
     /// Empty means the system nameservers.
     pub nameservers: Vec<SocketAddr>,
     pub webtransport: Option<WebTransport>,
-    /// Development mode prints a short-lived token for its destinations at startup.
-    pub dev: bool,
+    /// Development mode's short-lived token for every destination, minted and accepted by the
+    /// verifier before the relay binds. Printed to stderr after the ready line.
+    pub dev_token: Option<String>,
 }
+
+/// How long the development token lasts.
+pub const DEV_TOKEN_SECONDS: i64 = 3600;
 
 /// Reads the environment. A seam so tests never mutate the process environment.
 pub trait Environment {
@@ -154,7 +158,7 @@ pub fn load(path: &Path, env: &dyn Environment) -> Result<ServeConfig, String> {
         .as_ref()
         .map(diagnostics_address)
         .transpose()?;
-    let origins = origins(&raw.allowed_origins)?;
+    let origins = origins(&raw.allowed_origins, "allowedOrigins")?;
     let secret = match env.get(TOKEN_SECRET_ENV) {
         Some(secret) => secret,
         None => secret_file(raw.tcp.token_secret_file.as_deref(), "tcp.tokenSecretFile")?,
@@ -187,24 +191,28 @@ pub fn load(path: &Path, env: &dyn Environment) -> Result<ServeConfig, String> {
         policy,
         nameservers,
         webtransport,
-        dev: false,
+        dev_token: None,
     })
 }
 
-/// serde's messages quote offending values, which could be a misplaced secret. Keep only messages
-/// that name fields, and the position otherwise.
+/// serde's messages quote offending values and unknown keys, either of which could be a misplaced
+/// secret. Keep messages that name only schema fields, and report the position otherwise.
 fn describe(error: &serde_json::Error) -> String {
     let message = error.to_string();
-    let names_a_field = ["unknown field", "missing field", "duplicate field"]
+    let (line, column) = (error.line(), error.column());
+    let names_a_schema_field = ["missing field", "duplicate field"]
         .iter()
         .any(|prefix| message.starts_with(prefix));
-    if names_a_field {
+    if names_a_schema_field {
         return format!("invalid relay configuration: {message}");
     }
+    if message.starts_with("unknown field") {
+        return format!(
+            "invalid relay configuration: unknown field at line {line} column {column}"
+        );
+    }
     format!(
-        "invalid relay configuration: malformed JSON or a value of the wrong type at line {} column {}",
-        error.line(),
-        error.column()
+        "invalid relay configuration: malformed JSON or a value of the wrong type at line {line} column {column}"
     )
 }
 
@@ -233,12 +241,14 @@ fn diagnostics_address(raw: &RawAddress) -> Result<SocketAddr, String> {
     Ok(address)
 }
 
-pub fn origins(values: &[String]) -> Result<Vec<String>, String> {
+/// Error messages name the rejected entry by position, never by value.
+pub fn origins(values: &[String], field: &str) -> Result<Vec<String>, String> {
     values
         .iter()
-        .map(|origin| {
+        .enumerate()
+        .map(|(index, origin)| {
             canonical_origin(origin)
-                .map_err(|_| format!("allowedOrigins has a noncanonical origin {origin:?}"))
+                .map_err(|_| format!("{field}[{index}] is not a canonical origin"))
         })
         .collect()
 }
@@ -253,30 +263,30 @@ fn destinations(
             "{field} holds more than {MAX_DESTINATIONS} entries"
         ));
     }
-    raw.iter().map(|entry| destination(entry, field)).collect()
+    raw.iter()
+        .enumerate()
+        .map(|(index, entry)| destination(entry, &format!("{field}[{index}]")))
+        .collect()
 }
 
 fn destination(raw: &RawDestination, field: &str) -> Result<DestinationEntry, String> {
-    let target = target(&raw.host, &raw.port, field)?;
+    let granted = target(&raw.host, &raw.port, field)?;
     let connect = raw
         .connect
         .as_ref()
-        .map(|connect| target_of(connect, &format!("{field}[].connect")))
+        .map(|connect| target(&connect.host, &connect.port, &format!("{field}.connect")))
         .transpose()?;
     Ok(DestinationEntry {
-        target,
+        target: granted,
         connect,
         allow_mail: raw.allow_mail == Some(true),
     })
 }
 
-fn target_of(raw: &RawAddress, field: &str) -> Result<Target, String> {
-    target(&raw.host, &raw.port, field)
-}
-
+/// Error messages name the rejected entry by position, never by value.
 fn target(host: &str, port: &Number, field: &str) -> Result<Target, String> {
     canonical_destination(host, js::safe_integer(port))
-        .map_err(|_| format!("{field} has a noncanonical destination {host:?}"))
+        .map_err(|_| format!("{field} is not a canonical destination"))
 }
 
 fn limits(raw: Option<&Map<String, Value>>) -> Result<Limits, String> {
@@ -286,7 +296,10 @@ fn limits(raw: Option<&Map<String, Value>>) -> Result<Limits, String> {
     };
     for (field, value) in raw {
         if !Limits::FIELDS.contains(&field.as_str()) {
-            return Err(format!("unknown field tcp.limits.{field}"));
+            return Err(format!(
+                "tcp.limits has an unknown field; the fields are {}",
+                Limits::FIELDS.join(", ")
+            ));
         }
         let number = value
             .as_number()

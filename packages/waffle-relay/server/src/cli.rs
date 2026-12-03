@@ -2,12 +2,15 @@
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::{Args, Parser, Subcommand};
+use serde_json::json;
 
-use crate::config::{self, Environment, ServeConfig};
+use crate::config::{self, DEV_TOKEN_SECONDS, Environment, ServeConfig};
 use crate::destination::{Target, canonical_destination};
 use crate::policy::{DestinationEntry, Limits, Policy};
+use crate::token;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -50,6 +53,7 @@ pub struct ServeArgs {
 
 const DEV_PORT: u16 = 8787;
 const DEV_ORIGIN: &str = "http://localhost:3000";
+const DEV_SUBJECT: &str = "local-development";
 
 pub fn serve_config(args: &ServeArgs, env: &dyn Environment) -> Result<ServeConfig, String> {
     if args.dev {
@@ -89,7 +93,7 @@ fn dev_config(args: &ServeArgs) -> Result<ServeConfig, String> {
     } else {
         args.origin.clone()
     };
-    let origins = config::origins(&origins)?;
+    let origins = config::origins(&origins, "--origin")?;
     let destinations = args
         .destination
         .iter()
@@ -101,14 +105,41 @@ fn dev_config(args: &ServeArgs) -> Result<ServeConfig, String> {
     let mut secret = [0u8; 32];
     getrandom::fill(&mut secret).map_err(|error| format!("random secret: {error}"))?;
     let policy = Policy::new(&secret, destinations, None, Limits::default(), origins)?;
+    let dev_token = dev_token(&policy)?;
     Ok(ServeConfig {
         listen: SocketAddr::new(ip, port),
         diagnostics: None,
         policy,
         nameservers: Vec::new(),
         webtransport: None,
-        dev: true,
+        dev_token: Some(dev_token),
     })
+}
+
+/// One token scoped to every development destination. The verifier must accept it before the
+/// relay binds, so a ready development relay always has a usable token.
+fn dev_token(policy: &Policy) -> Result<String, String> {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| "the system clock is before 1970")?
+        .as_secs() as i64;
+    let scope: Vec<&Target> = policy.destinations.keys().collect();
+    let claims = json!({
+        "exp": now + DEV_TOKEN_SECONDS,
+        "sub": DEV_SUBJECT,
+        "dst": scope,
+    });
+    let unfit = || {
+        format!(
+            "the --destination list must fit one development token: at most {} entries and {} \
+             token characters",
+            token::MAX_SCOPE,
+            token::MAX_TOKEN_LENGTH
+        )
+    };
+    let minted = token::mint(&policy.key, &claims, now).map_err(|_| unfit())?;
+    token::verify(&policy.key, &minted, now).map_err(|_| unfit())?;
+    Ok(minted)
 }
 
 fn is_dev_loopback(ip: IpAddr) -> bool {
@@ -135,7 +166,7 @@ fn dev_destination(value: &str) -> Result<DestinationEntry, String> {
 
 fn dev_target(host: &str, port: &str) -> Result<Target, String> {
     canonical_destination(host, port.parse().ok())
-        .map_err(|_| format!("invalid development destination {host:?}"))
+        .map_err(|_| "a development destination has a noncanonical host or port".to_owned())
 }
 
 #[cfg(test)]
@@ -166,7 +197,7 @@ mod tests {
             "db.example,5432,127.0.0.1,5432",
         ];
         let config = parse(&base).unwrap();
-        assert!(config.dev);
+        assert!(config.dev_token.is_some());
         assert!(config.policy.issuer.is_none());
         assert_eq!(config.listen.to_string(), "127.0.0.1:8787");
         assert!(config.policy.origins.contains(DEV_ORIGIN));
@@ -192,6 +223,60 @@ mod tests {
                 .unwrap_err()
                 .contains("--destination")
         );
+    }
+
+    fn dev_args(destinations: &[String]) -> Vec<&str> {
+        let mut args = vec!["serve", "--dev"];
+        for destination in destinations {
+            args.extend(["--destination", destination.as_str()]);
+        }
+        args
+    }
+
+    fn unix_now() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64
+    }
+
+    #[test]
+    fn dev_mode_prepares_a_token_the_verifier_accepts() {
+        let destinations: Vec<String> = (0..3)
+            .map(|index| format!("db{index}.example,5432,127.0.0.1,{}", 15432 + index))
+            .collect();
+        let config = parse(&dev_args(&destinations)).unwrap();
+        let minted = config.dev_token.as_deref().expect("a development token");
+        let claims = crate::token::verify(&config.policy.key, minted, unix_now()).unwrap();
+        assert_eq!(claims.sub.as_deref(), Some("local-development"));
+        let mut scope: Vec<String> = claims
+            .dst
+            .unwrap()
+            .iter()
+            .map(|target| format!("{}:{}", target.host, target.port))
+            .collect();
+        scope.sort();
+        assert_eq!(
+            scope,
+            ["db0.example:5432", "db1.example:5432", "db2.example:5432"]
+        );
+    }
+
+    #[test]
+    fn dev_scopes_that_do_not_fit_one_token_fail_before_binding() {
+        // More entries than one token's scope holds.
+        let many: Vec<String> = (0..129)
+            .map(|index| format!("db{index}.example,5432,127.0.0.1,5432"))
+            .collect();
+        let error = parse(&dev_args(&many)).unwrap_err();
+        assert!(error.contains("--destination"), "{error}");
+        // Within the entry limit, but past the verifier's token length.
+        let label = "a".repeat(60);
+        let wide: Vec<String> = (0..40)
+            .map(|index| format!("{index}.{label}.{label}.{label}.example,5432,127.0.0.1,5432"))
+            .collect();
+        let error = parse(&dev_args(&wide)).unwrap_err();
+        assert!(error.contains("--destination"), "{error}");
     }
 
     #[test]

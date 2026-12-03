@@ -12,7 +12,7 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use http_body_util::Full;
 use hyper::body::{Bytes, Incoming};
@@ -27,14 +27,13 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use crate::admission::{Admissions, Lease, Leases};
-use crate::config::ServeConfig;
+use crate::config::{DEV_TOKEN_SECONDS, ServeConfig};
 use crate::flows::Flows;
 use crate::issuer;
 use crate::log::{Budget, Endpoint, Event, LOG_QUEUE, Logger};
 use crate::policy::Policy;
 use crate::protocol::{MAX_DATA_BYTES, MAX_OPEN_BYTES, SESSION_PATH, TCP_PATH, TOKEN_PATH};
 use crate::resolver::SystemResolver;
-use crate::token;
 use crate::websocket;
 
 /// Relay-listener leases beyond `maxConnections`: room for health checks and refused upgrades
@@ -50,7 +49,6 @@ pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 pub const DNS_LOOKUP_BYTES: u64 = 65_535;
 /// The largest log event: a 128-character subject, a 253-character name and fixed fields.
 pub const LOG_EVENT_BYTES: u64 = 1024;
-const DEV_TOKEN_SECONDS: i64 = 3600;
 const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
 
 /// State shared by every listener and stream task.
@@ -155,8 +153,10 @@ where
         diagnostics: diagnostics_address.map(Endpoint::from),
     });
     logger.emit(Event::Budget(budget(&relay.policy)));
-    if config.dev {
-        print_dev_token(&relay.policy);
+    if let Some(minted) = &config.dev_token {
+        eprintln!(
+            "Development token, expires in {DEV_TOKEN_SECONDS} seconds. Do not copy into logs or guest state.\n{minted}"
+        );
     }
     let diagnostics_leases = Leases::new(DIAGNOSTICS_LEASES);
     tokio::pin!(shutdown);
@@ -336,27 +336,6 @@ fn empty(status: StatusCode) -> Response<Full<Bytes>> {
     let mut response = Response::new(Full::new(Bytes::new()));
     *response.status_mut() = status;
     response
-}
-
-/// Development mode prints one short-lived token for every configured destination to stderr,
-/// never to the structured log.
-fn print_dev_token(policy: &Policy) {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_secs() as i64)
-        .unwrap_or_default();
-    let scope: Vec<_> = policy.destinations.keys().collect();
-    let claims = json!({
-        "exp": now + DEV_TOKEN_SECONDS,
-        "sub": "local-development",
-        "dst": scope,
-    });
-    let Ok(minted) = token::mint(&policy.key, &claims, now) else {
-        return;
-    };
-    eprintln!(
-        "Development token, expires in {DEV_TOKEN_SECONDS} seconds. Do not copy into logs or guest state.\n{minted}"
-    );
 }
 
 #[cfg(test)]

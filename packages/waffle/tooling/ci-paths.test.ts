@@ -1067,6 +1067,7 @@ test("relay-server checks and builds the native binary once, only when its input
     "packages/waffle-relay/server/Cargo.lock",
     "packages/waffle-relay/server/rust-toolchain.toml",
     "packages/waffle-relay/scripts/build-server.ts",
+    "packages/waffle-relay/scripts/build-server.test.ts",
     "packages/waffle-relay/conformance/vectors/tokens.json",
   ])
     expect(matches(path), path).toBe(true);
@@ -1098,6 +1099,12 @@ test("relay-server checks and builds the native binary once, only when its input
   const checks = serverSteps.find((step) => step.name === "Format, lint and test the relay server");
   expect(checks?.["working-directory"]).toBe("packages/waffle-relay/server");
   expect(String(checks?.run)).toContain("cargo clippy --all-targets --locked -- -D warnings");
+  const producer = serverSteps.find((step) =>
+    String(step.run ?? "").includes(
+      "bun test ./packages/waffle-relay/scripts/build-server.test.ts",
+    ),
+  );
+  expect(producer?.if).toBe("steps.select.outputs.server == 'true'");
   const builds = serverSteps.filter((step) => String(step.run ?? "").includes("build-server.ts"));
   expect(builds).toHaveLength(1);
   expect(String(builds[0]?.run)).toContain("--target x86_64-unknown-linux-musl");
