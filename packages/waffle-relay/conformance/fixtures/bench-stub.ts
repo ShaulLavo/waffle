@@ -4,7 +4,9 @@
 // throughput), `saturated-fast` and `saturated-slow` (the up1 target's main thread at 0.9 cores,
 // with 600 or 400 MiB/s against good's 500), `unjudged` (a finite busiest summary but one
 // endpoint's interval too short to judge, as a fast server produces), `lost-endpoint` (a scenario
-// reports one of its two endpoints), `no-workload` (no window or size stated) or `rejected`. BENCH_STUB_SERVER and BENCH_STUB_WINDOW make it report another server or window than
+// reports one of its two endpoints), `duplicate-role` (`target 0` twice and no `client 0`), `no-cpu`
+// (an endpoint without a CPU sample), `short-transfer` (the header states the request, the up1 row
+// moved 64 MiB), `no-workload` (no window or size stated) or `rejected`. BENCH_STUB_SERVER and BENCH_STUB_WINDOW make it report another server or window than
 // it was asked for.
 import { serverRole } from "../support/role.ts";
 
@@ -15,6 +17,7 @@ const good = {
   rows: [
     {
       scenario: "up1",
+      bytes: 2 ** 30,
       mibPerSecond: 500,
       cpuPerGiB: 2,
       endpoints: [endpoint("target 0"), endpoint("client 0")],
@@ -63,6 +66,21 @@ const variants: Record<string, unknown> = {
     scenarios,
     rows: [{ ...up1, endpoints: [endpoint("target 0")] }, good.rows[1]],
   },
+  "duplicate-role": {
+    scenarios,
+    rows: [{ ...up1, endpoints: [endpoint("target 0"), endpoint("target 0")] }, good.rows[1]],
+  },
+  "no-cpu": {
+    scenarios,
+    rows: [
+      {
+        ...up1,
+        endpoints: [endpoint("target 0"), { role: "client 0", seconds: 1, mainCores: null }],
+      },
+      good.rows[1],
+    ],
+  },
+  "short-transfer": { scenarios, rows: [{ ...up1, bytes: 64 * 2 ** 20 }, good.rows[1]] },
   "no-workload": { scenarios, rows: good.rows, window: undefined, gib: undefined },
   rejected: { scenarios, rows: [], rejected: "stub rejection" },
 };

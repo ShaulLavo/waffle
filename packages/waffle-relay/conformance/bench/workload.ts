@@ -31,8 +31,35 @@ export function workload(argv: readonly string[]): Workload {
   };
 }
 
-/** Endpoint processes a scenario runs: a target and a client per stream, or one of each for opens. */
-export function endpointCount(scenario: string): number {
-  const match = /^(up|down)(\d+)$/.exec(scenario);
-  return match ? 2 * Number(match[2]) : 2;
+const TRANSFER = /^(up|down)(\d+)$/;
+
+/** Streams a transfer scenario runs, or undefined for an open scenario. */
+export function streamsOf(scenario: string): number | undefined {
+  const match = TRANSFER.exec(scenario);
+  return match ? Number(match[2]) : undefined;
+}
+
+/** Bytes each stream of a transfer moves: an equal share of `totalBytes`, in whole frames. */
+export function perStreamBytes(totalBytes: number, streams: number): number {
+  return Math.floor(totalBytes / streams / FRAME) * FRAME;
+}
+
+/** Bytes a transfer scenario moves in all, or undefined for an open scenario. */
+export function transferBytes(scenario: string, totalBytes: number): number | undefined {
+  const streams = streamsOf(scenario);
+  return streams === undefined ? undefined : perStreamBytes(totalBytes, streams) * streams;
+}
+
+/**
+ * Endpoint processes a scenario runs, by role: `target i` and `client i` per stream of a transfer,
+ * or one `target` and one `client` for opens. Sorted, so a report's sorted roles compare directly.
+ */
+export function endpointRoles(scenario: string): string[] {
+  const streams = streamsOf(scenario);
+  if (streams === undefined) return ["client", "target"];
+  const indices = Array.from({ length: streams }, (_, i) => i);
+  return indices
+    .map((i) => `client ${i}`)
+    .concat(indices.map((i) => `target ${i}`))
+    .sort();
 }

@@ -1,9 +1,10 @@
 // The launcher's stop: a graceful stop must end with exit 0, a SIGKILL stop by SIGKILL, or with the
 // status a row expects for a recorded divergence. A crash or another status fails the stop, and an
-// accepted status still fails when a reported port stayed bound. The TypeScript server's SIGSEGV on g5.wt.negative-origin went
+// accepted status still fails when a reported port stayed bound. A server whose output pipes a
+// leftover process holds past its exit fails within the drain bound, with its scratch released. The TypeScript server's SIGSEGV on g5.wt.negative-origin went
 // unnoticed without this.
 import { afterAll, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { scratchRoot } from "../launcher.ts";
 
@@ -86,4 +87,22 @@ test("exit 0 fails a stop that expects exit 1", async () => {
   expect(await probe("exit", "SIGTERM", { PROBE_EXPECT: EXIT_1 })).toEqual({
     error: "server stopped with SIGTERM ended with exit 0",
   });
+}, 60_000);
+
+test("a helper holding the output pipes past the server's exit fails the stop within its bound", async () => {
+  const pidFile = join(scratch, "output.pid");
+  const started = performance.now();
+  try {
+    expect(await probe("exit", "SIGTERM", { STUB_HELD_OUTPUT_PID_FILE: pidFile })).toEqual({
+      error:
+        "server output not drained within 5000 ms of its exit: a process it started holds its pipes",
+    });
+    // Released: the stop returned well before the helper's 60 s, and removed the server's scratch.
+    expect(performance.now() - started).toBeLessThan(20_000);
+    expect(readdirSync(scratch).filter((name) => name.startsWith("relay-conformance-"))).toEqual(
+      [],
+    );
+  } finally {
+    if (existsSync(pidFile)) process.kill(Number(readFileSync(pidFile, "utf8")), "SIGKILL");
+  }
 }, 60_000);

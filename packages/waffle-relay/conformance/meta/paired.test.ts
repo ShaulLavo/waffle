@@ -46,7 +46,13 @@ for (const [variant, reason] of [
   ["missing", "up1 CPU s/GiB is undefined"],
   ["nan", "up1 MiB/s is null"],
   ["unjudged", "up1 intervals too short to judge headroom for client 0 (0.05 s)"],
-  ["lost-endpoint", "up1 1 of 2 endpoints reported"],
+  ["lost-endpoint", 'up1 endpoints ["target 0"], expected ["client 0","target 0"] once each'],
+  [
+    "duplicate-role",
+    'up1 endpoints ["target 0","target 0"], expected ["client 0","target 0"] once each',
+  ],
+  ["no-cpu", "up1 has no CPU measurement for client 0 (null), so its headroom is unjudged"],
+  ["short-transfer", "up1 moved 67108864 bytes, the workload is 1073741824"],
   ["no-workload", 'the report ran {"scenarios":["up1","latency"]}'],
   ["rejected", "bench rejected: stub rejection"],
 ] as const)
@@ -64,6 +70,20 @@ test("an unjudged baseline rejects the session", () => {
   expect(run.stderr).toContain("up1 intervals too short to judge headroom for client 0 (0.05 s)");
   expect(run.stdout).toBe("");
 });
+
+for (const [variant, reason] of [
+  [
+    "duplicate-role",
+    'up1 endpoints ["target 0","target 0"], expected ["client 0","target 0"] once each',
+  ],
+  ["no-cpu", "up1 has no CPU measurement for client 0 (null), so its headroom is unjudged"],
+] as const)
+  test(`a ${variant} baseline report rejects the session`, () => {
+    const run = session(`${NATIVE} BENCH_STUB=good`, `BENCH_STUB=${variant}`);
+    expect(run.status).toBe(1);
+    expect(run.stderr).toContain(reason);
+    expect(run.stdout).toBe("");
+  });
 
 test("a saturated TypeScript baseline rejects the session", () => {
   const run = session(`${NATIVE} BENCH_STUB=good`, "BENCH_STUB=saturated-fast");
