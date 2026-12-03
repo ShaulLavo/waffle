@@ -315,6 +315,27 @@ engines once. These controls import none of the files PR 788 changes, and every 
 control passed on both engines. Next step: run the `host-storage` controls alone 20 times on one
 core and record the collector's first failure evidence.
 
+Named control seen since: Chromium `host-retry` (job 144089857577 on main 5185e429). The control
+body and teardown passed, then the host collector failed with `TimeoutError: The operation timed
+out.` (`firstFailure.reason: collector-failure`). WebKit `host-retry` passed in the same run. Same
+signature, a different control again; attribution only.
+
+## Relay rejected connect skipped pending on WebKit, 2026-12-03
+
+`packages/waffle/tests/network-relay-browser-runner.ts webkit` failed once on main 286da8ec with
+`Rejected connect skipped pending`. Cause found: a race in the test's guest worker
+(`tests/network-relay-worker.ts`), not a product bug. After `host.connect()` the page records the
+handle as pending and starts the helper's connector one microtask later; the worker then checks
+that a zero-length write returns AGAIN. Nothing held the connector until that check, and only the
+first connect was gated. WebKit uses the WebSocket carrier, so the denial arrives after one
+loopback handshake, and a worker descheduled for those few milliseconds sees ERROR instead. A
+300 ms spin between `connect` and the check fails 6 of 6 runs with the CI message. Unmodified main
+passed 20 of 20 locally, so the race is rare without that widening.
+
+Fixed by the PR that adds this entry: every helper connect waits for its own turn, which the
+worker grants by posting `pending` after each pending check in `open()` and `rejected()`. Turns
+are released on disposal.
+
 ## Reporter page-unresponsive control, 2026-12-03
 
 In the same Chromium run, the separate reporter control `page-unresponsive` failed with
@@ -340,12 +361,32 @@ So the server sends its code, and Chromium sometimes surfaces the stop without i
 `g1.wt.limit` looked similar, but it has a different, confirmed cause, fixed in #785: the stop
 arrived before the header write left the browser, and the readable side's RESET_STREAM carried the
 code. That fallback (`resetOnWriteFailure`) does not apply to these two rows: their write did not
-fail, and their readable side ended with FIN, so it carries no code. The rows are not loosened.
+fail, and their readable side ended with FIN, so it carries no code. The rows accept only the
+exact Chromium abort described below.
 
-Hypothesis: Chromium delivers the remote stop to the writable as a generic abort when it races the
-stream's teardown after FIN. Next step: run the browser suite with `--log-net-log` until one of
-these rows fails, then compare the failing stream's STREAM, FIN, ACK and STOP_SENDING order with a
-passing one.
+Cause (2026-12-03): Chromium. When the network service receives STOP_SENDING it sends
+`OnReceivedStopSending(id, code)` on the client pipe and closes the stream's outgoing data pipe in
+the same step. If the tab's main thread is busy while the refusal's FIN and the stop both arrive,
+it handles the outgoing pipe's closure before the stop message; `OutgoingStream::OnPeerClosed`
+errors the writable with the generic abort and forgets the stream, and the coded message is then
+dropped. A page that blocks its main thread for 300 ms after the header write turns both rows into
+5 of 5 failures with this exact signature. Upstream candidate in
+`/work/reports/upstream-bugs/README.md`.
+
+Sending the stop first is not an option. Firefox 157, our Playwright pin and the current release,
+tears down both halves of a bidirectional stream on STOP_SENDING (Gecko Bug 2078344, fixed in 160),
+so the unread refusal reply is lost and every refused connect reports ECONNRESET. In a 20-run
+matrix per cell, Firefox read the reply and FIN 40 of 40 times when the server sent reply, FIN,
+then stop, and lost the reply 40 of 40 times when the stop went first. Chromium kept code 1 in 40
+of 40 stop-first runs, but with reply, FIN, then stop it reported the code-less abort in 5 of 20
+plain runs and 20 of 20 runs with the 300 ms block. No order satisfies both browsers, so the TS
+server keeps reply, FIN, then stop. The browser client never reads the stop code, so Chromium's
+half is not user-visible.
+
+`expectServerEnded` therefore accepts exactly two writable endings: `stopped:1`, and
+`stopped:NetworkError: The stream was aborted by the remote server`, the one string this Chromium
+bug produces. `readable: "fin"` and `extraBytes: 0` stay required, so a lost reply, a reset
+readable or trailing bytes still fail the rows.
 
 **Chromium renderer SIGSEGV.** `g6.client.paused-reader-webtransport` (published client, 1 MiB
 push into a paused 16 KiB reader) ended two of four full runs with `FATAL ... evaluate: Target
