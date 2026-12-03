@@ -23,6 +23,7 @@ import {
   type HostResolvedPath,
   type HostWatchNotification,
   type KernelWorkerInitConfig,
+  type KernelWorkerInitResult,
   type KernelWorkerNotification,
   type KernelWorkerRequest,
   type KernelWorkerResponse,
@@ -123,7 +124,10 @@ export class VfsWorkerHostClient {
   static create(
     config: KernelWorkerInitConfig,
     options: { readonly worker?: Worker; readonly workerUrl?: string } = {},
-  ): { readonly client: VfsWorkerHostClient; readonly ready: Promise<void> } {
+  ): {
+    readonly client: VfsWorkerHostClient;
+    readonly ready: Promise<KernelWorkerInitResult["value"]>;
+  } {
     const ownsWorker = !options.worker;
     const worker =
       options.worker ??
@@ -132,9 +136,16 @@ export class VfsWorkerHostClient {
         name: "waffle-vfs-kernel",
       });
     const client = new VfsWorkerHostClient(worker, ownsWorker);
-    const ready = client.call({ type: "init", config }).then(
-      (mounts) => {
-        client.mountTable = mounts as readonly MountInfo[];
+    const transfer: Transferable[] = [];
+    for (const m of config.mounts) {
+      if (m.opfsPort) transfer.push(m.opfsPort);
+      if (m.opfsLost) transfer.push(m.opfsLost);
+    }
+    const ready = client.call({ type: "init", config }, transfer).then(
+      (result) => {
+        const init = result as KernelWorkerInitResult;
+        client.mountTable = init.mounts;
+        return init.value;
       },
       (err: unknown) => {
         if (ownsWorker) worker.terminate();

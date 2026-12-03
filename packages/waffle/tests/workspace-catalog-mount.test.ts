@@ -285,17 +285,17 @@ test("a catalog that cannot be read fails EIO, or EACCES where storage is denied
   });
 });
 
-test("only a root that resolves to OPFS starts an OPFS worker or depends on its health", async () => {
+test("an OPFS worker failure, early or late, ends only a root whose disk uses that worker", async () => {
   const script = new URL("./fixtures/opfs-backend-probe.ts", import.meta.url).pathname;
   const probe = Bun.spawn([process.execPath, script], { stdout: "pipe", stderr: "inherit" });
   const output = await new Response(probe.stdout).text();
   expect(await probe.exited).toBe(0);
-  const healthy = { ioWorkers: 0, ready: "ok", ownershipLost: false, writeAfter: "ok" };
-  const lost = { ioWorkers: 1, ownershipLost: true, writeAfter: "VfsOwnerLostError" };
+  const healthy = { ready: "ok", stoppedAtReady: true, ownershipLost: false, writeAfter: "ok" };
+  const lost = { ownershipLost: true, writeAfter: "VfsOwnerLostError" };
   expect(JSON.parse(output)).toEqual({
     indexedDbEarly: healthy,
     indexedDbLate: healthy,
-    opfsEarly: { ...lost, ready: "VfsOwnerLostError" },
-    opfsLate: { ...lost, ready: "ok" },
+    opfsEarly: { ...lost, ready: "VfsOwnerLostError", stoppedAtReady: true },
+    opfsLate: { ...lost, ready: "ok", stoppedAtReady: false },
   });
 });
