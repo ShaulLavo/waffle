@@ -22,6 +22,8 @@ export interface StepResult {
   readonly bytes: number;
   /** Per-operation latencies for steps whose single operations matter (`save`). */
   readonly samples?: readonly number[];
+  /** Total milliseconds per phase, for steps whose phases wait on different things (`save`). */
+  readonly phases?: Readonly<Record<string, number>>;
 }
 
 const APP = "/work/app";
@@ -280,14 +282,21 @@ async function hot(io: GuestIO): Promise<StepResult> {
 async function save(io: GuestIO): Promise<StepResult> {
   await io.mkdir("/work/doc");
   const samples: number[] = [];
+  const phases = { write: 0, fsync: 0, rename: 0 };
   for (let index = 0; index < 40; index++) {
     const started = performance.now();
     await io.write("/work/doc/.main.ts.swp", content(16_384, index * 101));
+    const written = performance.now();
     await io.barrier("/work/doc/.main.ts.swp");
+    const synced = performance.now();
     await io.rename("/work/doc/.main.ts.swp", "/work/doc/main.ts");
-    samples.push(performance.now() - started);
+    const renamed = performance.now();
+    phases.write += written - started;
+    phases.fsync += synced - written;
+    phases.rename += renamed - synced;
+    samples.push(renamed - started);
   }
-  return { bytes: 40 * 16_384, samples };
+  return { bytes: 40 * 16_384, samples, phases };
 }
 
 export const STEPS: Record<GuestStep, (io: GuestIO) => Promise<StepResult>> = {

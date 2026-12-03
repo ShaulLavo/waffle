@@ -16,6 +16,8 @@ export interface WorkloadSample {
   readonly bytes: number;
   /** Median single-operation latency, for workloads that record one. */
   readonly p50Ms?: number;
+  /** Total milliseconds per phase, for workloads that split their time (`save`). */
+  readonly phases?: Readonly<Record<string, number>>;
 }
 
 export interface BenchRequest {
@@ -82,6 +84,7 @@ async function timed(
     calls: reply.calls,
     bytes: reply.bytes,
     ...(reply.samples ? { p50Ms: median(reply.samples) } : {}),
+    ...(reply.phases ? { phases: reply.phases } : {}),
   };
 }
 

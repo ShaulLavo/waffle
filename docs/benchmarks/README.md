@@ -20,11 +20,12 @@ uses a fresh browser profile on the scratch disk, so storage writes reach the re
 | `save`    | 40 editor saves: write a 16 KiB temporary file, fsync it, rename it over the target                                                            |
 
 Times are the guest's view of each workload, except `reopen`, which the page times from kernel
-start. `settle` is the time a following whole-runtime sync takes to make the workload durable; it is
-reported but not part of the headline. The headline is the geometric mean of the per-workload
-medians across both backends.
+start. `settle` is the time a following whole-runtime sync takes to make the workload durable, and
+`+settle` is the median of workload plus settle, so a commit that moves across the workload's end
+stays visible. Neither is part of the headline. `save` also reports its write, fsync and rename
+phases. The headline is the geometric mean of the per-workload medians across both backends.
 
 Compare two revisions in one session with `--base <checkout>`: the bench builds the kernel Worker
 and its page and guest code from each checkout, alternates their order run by run, checks that both
-made the same preview1 calls, and reports each workload's median of paired ratios and their
-geometric mean. Options: `--runs`, `--warmup`, `--backend`, `--browser`, `--port` and `--json`.
+made the same preview1 calls, and reports each workload's median of paired ratios, their range and
+their geometric mean. Options: `--runs`, `--warmup`, `--backend`, `--browser`, `--port` and `--json`.

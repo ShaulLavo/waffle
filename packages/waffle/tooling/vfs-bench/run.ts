@@ -192,8 +192,22 @@ interface Cell {
   readonly workload: Workload;
   readonly medians: Partial<Record<Arm["name"], number>>;
   readonly settle: Partial<Record<Arm["name"], number>>;
+  /** Median of each run's workload time plus the sync that made it durable. */
+  readonly durable: Partial<Record<Arm["name"], number>>;
+  /** Median total per phase, for workloads that record phases. */
+  readonly phases: Partial<Record<Arm["name"], Record<string, number>>>;
   /** Median of per-run head/base ratios, when both arms ran. */
   readonly ratio?: number;
+  /** Smallest and largest per-run head/base ratio. */
+  readonly spread?: readonly [number, number];
+}
+
+function phaseMedians(records: readonly RunRecord[]): Record<string, number> | undefined {
+  const names = Object.keys(records[0]?.phases ?? {});
+  if (names.length === 0) return undefined;
+  return Object.fromEntries(
+    names.map((name) => [name, median(records.map((record) => record.phases?.[name] ?? 0))]),
+  );
 }
 
 function summarize(records: readonly RunRecord[]): Cell[] {
@@ -207,10 +221,16 @@ function summarize(records: readonly RunRecord[]): Cell[] {
     const of = (arm: Arm["name"]) => group.filter((record) => record.arm === arm);
     const medians: Partial<Record<Arm["name"], number>> = {};
     const settle: Partial<Record<Arm["name"], number>> = {};
+    const durable: Partial<Record<Arm["name"], number>> = {};
+    const phases: Partial<Record<Arm["name"], Record<string, number>>> = {};
     for (const arm of ["base", "head"] as const) {
-      if (of(arm).length === 0) continue;
-      medians[arm] = median(of(arm).map((record) => record.ms));
-      settle[arm] = median(of(arm).map((record) => record.settleMs));
+      const armRecords = of(arm);
+      if (armRecords.length === 0) continue;
+      medians[arm] = median(armRecords.map((record) => record.ms));
+      settle[arm] = median(armRecords.map((record) => record.settleMs));
+      durable[arm] = median(armRecords.map((record) => record.ms + record.settleMs));
+      const armPhases = phaseMedians(armRecords);
+      if (armPhases) phases[arm] = armPhases;
     }
     const base = of("base");
     const ratios = of("head").flatMap((head) => {
@@ -223,7 +243,11 @@ function summarize(records: readonly RunRecord[]): Cell[] {
       workload: first.workload,
       medians,
       settle,
-      ...(ratios.length > 0 ? { ratio: median(ratios) } : {}),
+      durable,
+      phases,
+      ...(ratios.length > 0
+        ? { ratio: median(ratios), spread: [Math.min(...ratios), Math.max(...ratios)] as const }
+        : {}),
     };
   });
 }
@@ -249,7 +273,8 @@ function report(cells: readonly Cell[], arms: readonly Arm[]): Record<string, nu
   const header = ["browser", "backend", "workload"].concat(
     arms.map((arm) => `${arm.name} ms`),
     arms.map((arm) => `${arm.name} settle ms`),
-    compare ? ["head/base"] : [],
+    arms.map((arm) => `${arm.name} +settle ms`),
+    compare ? ["head/base", "range"] : [],
   );
   console.log(`| ${header.join(" | ")} |`);
   console.log(`|${header.map(() => " --- ").join("|")}|`);
@@ -257,10 +282,12 @@ function report(cells: readonly Cell[], arms: readonly Arm[]): Record<string, nu
     const row = ([cell.browser, cell.backend, cell.workload] as string[]).concat(
       arms.map((arm) => format(cell.medians[arm.name])),
       arms.map((arm) => format(cell.settle[arm.name])),
-      compare ? [cell.ratio === undefined ? "-" : cell.ratio.toFixed(3)] : [],
+      arms.map((arm) => format(cell.durable[arm.name])),
+      compare ? [ratioText(cell.ratio), spreadText(cell.spread)] : [],
     );
     console.log(`| ${row.join(" | ")} |`);
   }
+  for (const cell of cells) reportPhases(cell, arms);
   const headline: Record<string, number> = {};
   for (const arm of arms) {
     headline[`${arm.name} geomean ms`] = geomean(cells.map((cell) => cell.medians[arm.name]!));
@@ -268,6 +295,25 @@ function report(cells: readonly Cell[], arms: readonly Arm[]): Record<string, nu
   if (compare) headline["head/base geomean"] = geomean(cells.map((cell) => cell.ratio!));
   for (const [name, value] of Object.entries(headline)) console.log(`${name}: ${value.toFixed(3)}`);
   return headline;
+}
+
+function ratioText(ratio: number | undefined): string {
+  return ratio === undefined ? "-" : ratio.toFixed(3);
+}
+
+function spreadText(spread: readonly [number, number] | undefined): string {
+  return spread ? `${spread[0].toFixed(2)}-${spread[1].toFixed(2)}` : "-";
+}
+
+function reportPhases(cell: Cell, arms: readonly Arm[]): void {
+  for (const arm of arms) {
+    const phases = cell.phases[arm.name];
+    if (!phases) continue;
+    const parts = Object.entries(phases).map(([name, ms]) => `${name} ${ms.toFixed(1)}`);
+    console.log(
+      `${cell.browser}/${cell.backend}/${cell.workload} ${arm.name} phases ms: ${parts.join(", ")}`,
+    );
+  }
 }
 
 async function runBrowser(
