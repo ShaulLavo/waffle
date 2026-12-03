@@ -3,32 +3,86 @@ name: Release
 on:
   push:
     branches: [main]
-  workflow_dispatch:
 
 permissions:
-  contents: write
-  pull-requests: write
-  id-token: write
-
-concurrency:
-  group: release-${{ github.ref }}
-  cancel-in-progress: false
+  contents: read
 
 env:
   GITHUB_TOKEN: ${{ github.token }}
 
 jobs:
+  qualify:
+    name: Require successful main CI for the version commit
+    if: github.repository == 'ShaulLavo/waffle'
+    runs-on: ubuntu-latest
+    timeout-minutes: 95
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      version_changed: ${{ steps.version.outputs.changed }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Detect a runtime version bump
+        id: version
+        run: |
+          set -euo pipefail
+          manifest=packages/waffle/package.json
+          previous=$(git show "HEAD^1:$manifest" | jq -er '.version')
+          current=$(jq -er '.version' "$manifest")
+          if [[ "$current" != "$previous" ]]; then
+            echo 'changed=true' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Wait for CI on this main push
+        id: ci
+        if: steps.version.outputs.changed == 'true'
+        timeout-minutes: 90
+        env:
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          echo "Waiting for push CI on $GITHUB_SHA"
+          while true; do
+            result=$(gh api --method GET "repos/$GH_REPO/actions/workflows/ci.yml/runs" \
+              -f branch=main -f event=push -f head_sha="$GITHUB_SHA" -F per_page=1 \
+              --jq '.workflow_runs[0] | select(.status == "completed") | [.conclusion, .html_url] | @tsv')
+            if [[ -n "$result" ]]; then
+              read -r conclusion url <<< "$result"
+              break
+            fi
+            sleep 30
+          done
+          if [[ "$conclusion" != success ]]; then
+            echo "::error::Push CI for $GITHUB_SHA concluded $conclusion. $url"
+            exit 1
+          fi
+          echo "Push CI passed for $GITHUB_SHA. $url"
+
   release:
     name: Publish Waffle packages and relay binaries
-    if: github.ref == 'refs/heads/main'
+    needs: qualify
+    if: needs.qualify.result == 'success' && needs.qualify.outputs.version_changed == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    permissions:
+      contents: write
+      id-token: write
+    concurrency:
+      group: release-npm
+      cancel-in-progress: false
     env:
       BUN_VERSION: "1.4.4"
       CARGO_TARGET_DIR: ${{ github.workspace }}/packages/waffle/target
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ github.sha }}
           fetch-depth: 0
 
       - uses: ./.github/actions/release-downloads
@@ -76,11 +130,10 @@ jobs:
             npm config set //registry.npmjs.org/:_authToken "$NPM_TOKEN"
           fi
 
-      - name: Create Release Pull Request or Publish to npm
-        uses: changesets/action@v2
+      - name: Publish to npm and create GitHub releases
+        uses: changesets/action/publish@v2
         with:
-          version-script: bun run release:version
-          publish-script: bun run release:publish --workflow-dir .build/runtime-npm
+          script: bun run release:publish --workflow-dir .build/runtime-npm
           create-github-releases: true
         env:
           NPM_CONFIG_PROVENANCE: "true"

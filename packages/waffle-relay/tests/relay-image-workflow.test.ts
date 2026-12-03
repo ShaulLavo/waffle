@@ -90,7 +90,7 @@ test("smoke and publication use the same manifest digest", () => {
 
 test("the release packages both architectures after Changesets and verifies before upload", () => {
   const steps = release.steps;
-  const changesets = steps.findIndex((step) => step.uses?.startsWith("changesets/action@"));
+  const changesets = steps.findIndex((step) => step.uses === "changesets/action/publish@v2");
   const tag = steps.findIndex((step) => step.id === "relay-release");
   const build = steps.findIndex((step) => step.run?.includes("scripts/stage-server.ts"));
   const attach = steps.findIndex((step) => step.run?.includes("gh release upload"));

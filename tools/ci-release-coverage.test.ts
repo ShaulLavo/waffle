@@ -531,7 +531,7 @@ const safeActions = new Set([
   "actions/checkout",
   "actions/download-artifact",
   "actions/upload-artifact",
-  "changesets/action",
+  "changesets/action/publish",
   "dorny/paths-filter",
   "dtolnay/rust-toolchain",
   "actions/attest",
