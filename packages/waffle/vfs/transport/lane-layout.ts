@@ -142,7 +142,7 @@ export const VfsOpcode = {
   DISCARD_FD: 66,
   BIND_SOCKET_AT: 67,
   CONNECT_SOCKET_AT: 68,
-  /** The calling lane's ready watches in one reply (`{ more, entries }`). */
+  /** The calling lane's ready watches as one reply's entries; `res` 1 reports more ready watches. */
   WATCH_DRAIN: 69,
 } as const;
 

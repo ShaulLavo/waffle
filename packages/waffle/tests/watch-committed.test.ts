@@ -1071,25 +1071,136 @@ test("a drain larger than one reply continues until every ready watch is deliver
   for (const id of ids) expect(h.guest.close(id)).toBe(0);
 });
 
-test("one watch whose queue exceeds a drain reply keeps its order across drains", () => {
-  const h = harness();
-  const deep = ["x", "y", "z"].map((letter) => letter.repeat(240)).join("/");
+/** A recursive watch over 50 new files with ~800-byte names: about 85 KB of records, more than one reply. */
+function longQueue(h: ReturnType<typeof harness>) {
+  const deep = ["w", "x", "y", "z"].map((letter) => letter.repeat(200)).join("/");
   h.fs.mkdirp(`/dir/${deep}`);
   const id = h.guest.open(h.descriptor("/dir"), RECURSIVE).id;
-  const other = h.guest.open(h.descriptor("/dir/sub")).id;
-  h.write("/dir/sub/b", 4);
   const files = Array.from({ length: 50 }, (_, index) => `${deep}/f${index}`);
   for (const file of files) h.write(`/dir/${file}`, 5);
+  // A new file reports its name appearing, then its content changing.
+  const expected = files.flatMap((name) => [
+    { type: RENAME, name },
+    { type: CHANGE, name },
+  ]);
+  return { id, expected };
+}
+
+test("one watch whose queue exceeds a drain reply keeps its exact order across pages", () => {
+  const h = harness();
+  const other = h.guest.open(h.descriptor("/dir/sub")).id;
+  h.write("/dir/sub/b", 4);
+  const { id, expected } = longQueue(h);
   const before = { ...h.calls };
-  const delivered = pumpNext(h);
+  let records: WatchRecord[] = [];
+  let otherRecords: WatchRecord[] = [];
+  for (;;) {
+    const res = h.guest.next();
+    if (res.errno === 6) break;
+    expect(res.errno).toBe(0);
+    if (res.id === other) otherRecords = otherRecords.concat(res.records);
+    else records = records.concat(res.records);
+    // Every page but the last leaves records behind, and the watch must say so.
+    if (records.length < expected.length) expectReady(h, 1);
+  }
   expect(h.calls.drain - before.drain).toBeGreaterThan(1);
   expect(h.calls.read - before.read).toBe(0);
-  const records = delivered.get(id)!;
-  expect(records.some((record) => record.type === OVERFLOW)).toBe(false);
-  const firstSeen = Array.from(new Set(records.map((record) => record.name)));
-  expect(firstSeen.filter((name) => name?.includes("/f"))).toEqual(files);
-  expect(delivered.get(other)!.map((record) => record.name)).toContain("b");
+  expect(records).toEqual(expected);
+  expect(otherRecords).toEqual([{ type: CHANGE, name: "b" }]);
   expectReady(h, 0);
   expect(h.guest.close(id)).toBe(0);
   expect(h.guest.close(other)).toBe(0);
+});
+
+test("a watch split across drain replies stays ready and readable until its records are read", () => {
+  const h = harness();
+  const { id, expected } = longQueue(h);
+  // Room for a whole drain reply's records, so the first page empties the guest's buffer.
+  h.guest.memory.grow(3);
+  const page = h.guest.next(180_000);
+  expect(page).toMatchObject({ errno: 0, id });
+  expect(page.records.length).toBeGreaterThan(0);
+  expect(page.records.length).toBeLessThan(expected.length);
+  // Nothing was committed since; the records the reply had no room for keep the watch ready.
+  expectReady(h, 1);
+  const rest = h.guest.drain(id);
+  expect(rest).toMatchObject({ errno: 0, ended: false });
+  expect(page.records.concat(rest.records)).toEqual(expected);
+  // Readiness may stay set until a drain confirms the service has nothing left.
+  expect(h.guest.next().errno).toBe(6);
+  expectReady(h, 0);
+  expect(h.guest.close(id)).toBe(0);
+});
+
+const CONTROL_COMPONENT = "\x01".repeat(255);
+/** A control byte JSON-escapes to six bytes, so a component plus its slash encodes to 1,531. */
+const CONTROL_COMPONENT_BYTES = JSON.stringify(CONTROL_COMPONENT).length - 2 + 1;
+const CONTROL_DEPTH = 42;
+
+/**
+ * Create CONTROL_DEPTH control-byte directories below `root`, one at a time so no request carries
+ * the whole path, which is far longer than PATH_MAX. Returns the deepest directory.
+ */
+function controlTree(h: ReturnType<typeof harness>, root: number): number {
+  let directory = root;
+  for (let level = 0; level < CONTROL_DEPTH; level++) {
+    const resolved = h.fs.resolve(directory, CONTROL_COMPONENT, false);
+    if (typeof resolved === "number") throw new FilesystemError(resolved);
+    const created = h.fs.create(resolved, "directory");
+    if (typeof created === "object") throw new FilesystemError(created.error);
+    directory = created;
+  }
+  return directory;
+}
+
+/** Create a file in the control tree whose path below the tree's root JSON-encodes to `escaped` bytes. */
+function controlFile(h: ReturnType<typeof harness>, deepest: number, escaped: number): string {
+  const left = escaped - CONTROL_DEPTH * CONTROL_COMPONENT_BYTES;
+  const file = "\x01".repeat(Math.floor(left / 6)) + "a".repeat(left % 6);
+  const resolved = h.fs.resolve(deepest, file, false);
+  if (typeof resolved === "number") throw new FilesystemError(resolved);
+  const created = h.fs.create(resolved, "file");
+  if (typeof created === "object") throw new FilesystemError(created.error);
+  const name = Array.from({ length: CONTROL_DEPTH }, () => CONTROL_COMPONENT)
+    .concat(file)
+    .join("/");
+  expect(JSON.stringify(name).length - 2).toBe(escaped);
+  return name;
+}
+
+test("read and drain both deliver an event that exactly fills a reply and discard one byte more", () => {
+  const h = harness();
+  const w = h.real;
+  for (const [path, extra] of [
+    ["/fits", 0],
+    ["/over", 1],
+  ] as const) {
+    h.fs.mkdirp(path);
+    const root = retained(h.fs, path);
+    const deepest = controlTree(h, root);
+    let read = w.open(root, true);
+    let drained = w.open(root, true);
+    // Equal digit counts give both watches the same reply framing.
+    while (String(read).length !== String(drained).length) {
+      w.close(read);
+      read = drained;
+      drained = w.open(root, true);
+    }
+    // The only reply either path can carry it in: [{"id":N,"kind":"events","events":[EVENT]}],
+    // EVENT being {"type":"rename","id":"1","name":"…"}.
+    const frame = JSON.stringify([{ id: drained, kind: "events", events: [] }]).length;
+    const eventFrame = JSON.stringify({ type: "rename", id: "1", name: "" }).length;
+    const name = controlFile(h, deepest, 65_536 - frame - eventFrame + extra);
+    settleWatches(w);
+    const expected =
+      extra === 0
+        ? { kind: "events", events: [expect.objectContaining({ type: "rename", name })] }
+        : { kind: "overflow", events: [] };
+    expect(w.read(read)).toMatchObject(expected);
+    const result = w.drain!();
+    expect(result.more).toBe(false);
+    expect(result.entries).toEqual([{ id: drained, batch: expect.objectContaining(expected) }]);
+    w.close(read);
+    w.close(drained);
+  }
 });

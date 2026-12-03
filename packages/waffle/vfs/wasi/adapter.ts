@@ -30,10 +30,7 @@ import { decodePathBytes, encodePathBytes } from "../../core/path-bytes.js";
 import { Errno } from "../errno.js";
 import { decodeDirectoryEntries, decodePathStat, encodeTwoPaths } from "../transport/codec.js";
 import type { VfsGuestClient } from "../transport/guest-client.js";
-import type {
-  SerializedGuestWatchBatch,
-  SerializedGuestWatchDrain,
-} from "../transport/kernel-ops-wasi-ext.js";
+import type { SerializedGuestWatchEntry } from "../transport/kernel-ops-wasi-ext.js";
 import {
   FcntlLockCmd,
   LaneState,
@@ -1510,16 +1507,17 @@ export class VfsWasiFileSystem implements FileSystem {
       read: (id): WatchBatch => {
         const reply = this.client.invokeSync(VfsOpcode.WATCH_READ, 0, BigInt(id), 0n, 0n);
         if (reply.errno !== 0) throw new FilesystemError(posixToWasiErrno(reply.errno));
-        return decodeWatchBatch(JSON.parse(decoder.decode(reply.payload)));
+        const [entry] = JSON.parse(decoder.decode(reply.payload)) as SerializedGuestWatchEntry[];
+        return decodeWatchBatch(entry!);
       },
       // One kernel call returns only the watches this lane has ready, however many are open.
       drain: (): WatchDrainResult => {
         const reply = this.client.invokeSync(VfsOpcode.WATCH_DRAIN, 0, 0n, 0n, 0n);
         if (reply.errno !== 0) throw new FilesystemError(posixToWasiErrno(reply.errno));
-        const raw = JSON.parse(decoder.decode(reply.payload)) as SerializedGuestWatchDrain;
+        const entries = JSON.parse(decoder.decode(reply.payload)) as SerializedGuestWatchEntry[];
         return {
-          more: raw.more,
-          entries: raw.entries.map((entry) => ({ id: entry.id, batch: decodeWatchBatch(entry) })),
+          more: reply.res === 1n,
+          entries: entries.map((entry) => ({ id: entry.id, batch: decodeWatchBatch(entry) })),
         };
       },
       close: (id) => {
@@ -1529,7 +1527,7 @@ export class VfsWasiFileSystem implements FileSystem {
   }
 }
 
-function decodeWatchBatch(raw: SerializedGuestWatchBatch): WatchBatch {
+function decodeWatchBatch(raw: SerializedGuestWatchEntry): WatchBatch {
   if (raw.kind === "overflow") return { kind: "overflow", events: [] };
   if (raw.kind === "closed") return { kind: "closed", events: [] };
   return {

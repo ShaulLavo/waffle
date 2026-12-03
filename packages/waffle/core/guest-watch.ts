@@ -126,9 +126,12 @@ export class GuestWatchTable implements GuestWatchReadiness {
   }
 
   #allObserved(generation: number): boolean {
+    const drain = this.#useDrain();
+    // The service still holds ready records the last drain had no room for.
+    if (drain && this.#drainMore) return false;
     return (
       (this.#observedCount === this.#activeCount && this.#observedGen === generation) ||
-      (this.#useDrain() && !this.#drainMore && this.#tableObserved === generation)
+      (drain && this.#tableObserved === generation)
     );
   }
 
@@ -165,6 +168,12 @@ export class GuestWatchTable implements GuestWatchReadiness {
       } else this.#observedCount++;
     }
     watch.observed = generation;
+  }
+
+  /** The watch may hold records the service has not returned, whatever the counter says. */
+  #unobserve(watch: Watch): void {
+    if (!watch.ended && watch.observed === this.#observedGen) this.#observedCount--;
+    watch.observed = NaN;
   }
 
   #markEnded(watch: Watch): void {
@@ -243,8 +252,7 @@ export class GuestWatchTable implements GuestWatchReadiness {
     }
     const errno = pick.errno;
     pick.errno = 0;
-    if (pick.observed === this.#observedGen) this.#observedCount--;
-    pick.observed = NaN;
+    this.#unobserve(pick);
     this.#drainMore = true;
     mapDelete(this.#errored, pick.id);
     return watchError(pick.id, errno);
@@ -313,12 +321,14 @@ export class GuestWatchTable implements GuestWatchReadiness {
     this.#drainMore = false;
   }
 
-  #applyBatch(watch: Watch, batch: WatchBatch, generation: number): boolean {
+  /** `generation` is undefined when the service may still hold records for this watch. */
+  #applyBatch(watch: Watch, batch: WatchBatch, generation: number | undefined): boolean {
     if (batch.kind === "closed") {
       this.#markEnded(watch);
       return true;
     }
-    this.#setObserved(watch, generation);
+    if (generation === undefined) this.#unobserve(watch);
+    else this.#setObserved(watch, generation);
     watch.queue = encodeBatch(batch);
     watch.head = 0;
     if (watch.queue.length) mapSet(this.#buffered, watch.id, watch);
@@ -345,6 +355,9 @@ export class GuestWatchTable implements GuestWatchReadiness {
       throw error;
     }
     this.#drainMore = drained.more;
+    // A partial drain may have split a watch's records; until the drain completes, a scoped read
+    // of any watch in it asks the service instead of trusting the counter.
+    const observed = drained.more ? undefined : generation;
     for (let index = 0; index < drained.entries.length; index++) {
       const entry = drained.entries[index]!;
       const watch = mapGet(this.#byService, entry.id);
@@ -353,7 +366,7 @@ export class GuestWatchTable implements GuestWatchReadiness {
         watch.errno = entry.errno;
         mapSet(this.#errored, watch.id, watch);
       } else {
-        this.#applyBatch(watch, entry.batch, generation);
+        this.#applyBatch(watch, entry.batch, observed);
       }
     }
     return false;
