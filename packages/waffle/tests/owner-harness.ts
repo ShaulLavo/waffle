@@ -7,6 +7,7 @@ import { wakeDirectory } from "../proc/directory.js";
 import { allocateOwnerLane } from "../proc/owner/lane.js";
 import {
   ProcessOwnerService,
+  type OwnerControlMessage,
   type OwnerPageMessage,
 } from "../proc/owner/service.js";
 import type {
@@ -22,9 +23,13 @@ import type {
 } from "../proc/worker-client.js";
 import type { VfsIdentity } from "../vfs/runtime-bridge.js";
 import type { CallerContext } from "../vfs/types.js";
+import { initializeCommandExec } from "../proc/command-transfer.js";
+import { findDirectoryJob, reserveDirectorySpawn } from "../proc/directory.js";
+import { ProcessIdentityAllocator } from "../proc/identity.js";
+import { checkedJobLifetime, ProcessError, type ProcessKind } from "../proc/types.js";
 
 /** A fake VFS kernel behind the owner's kernel port. */
-export interface OwnerHarnessKernel {
+interface OwnerHarnessKernel {
   spawnFds(
     parentPid: number,
     childPid: number,
@@ -42,6 +47,12 @@ export interface OwnerHarnessOptions {
   readonly attachSpawned?: ProcessFilesystem["attachSpawned"];
   readonly exitSpawned?: (pid: number) => Promise<void>;
   readonly discard?: (token: unknown) => void;
+  /**
+   * Run the owner on its own Worker thread, so a guest client on this thread can use the
+   * blocking `spawn`; `settle` then waits for every launch it already committed. Barrier and
+   * kernel options need the in-process owner.
+   */
+  readonly thread?: boolean;
 }
 
 const caller: CallerContext = { pid: 1, uid: 0, gid: 0, umask: 0o022 };
@@ -105,10 +116,16 @@ export function createOwnerHarness(options: OwnerHarnessOptions) {
     receipts.receive(payload);
     admissions.set(pid, receipts.admitted(pid));
   }
-  const service = new ProcessOwnerService(page, options.barrier);
-  if (options.kernel)
-    service.handle({ type: "kernel", port: kernelPort(options.kernel, ports) });
-  service.handle({
+  const owner = options.thread
+    ? threadOwner(page)
+    : inProcessOwner(new ProcessOwnerService(page, options.barrier));
+  const service = owner.service;
+  const send = owner.send;
+  if (options.kernel) {
+    const port = kernelPort(options.kernel, ports);
+    send({ type: "kernel", port }, [port]);
+  }
+  send({
     type: "root",
     key: 1,
     directory: root.directory,
@@ -122,7 +139,8 @@ export function createOwnerHarness(options: OwnerHarnessOptions) {
     const lane = allocateOwnerLane((length) => new SharedArrayBuffer(length));
     const { port1, port2 } = new MessageChannel();
     ports.push(port1, port2);
-    service.handle({
+    send(
+      {
       type: "image",
       key: nextKey++,
       root: 1,
@@ -138,7 +156,9 @@ export function createOwnerHarness(options: OwnerHarnessOptions) {
         : {}),
       lane,
       port: port2,
-    });
+      },
+      [port2],
+    );
     return { port: port1, lane, fault };
   }
 
@@ -158,6 +178,14 @@ export function createOwnerHarness(options: OwnerHarnessOptions) {
     /** Resolves once the page registered `pid` or settled its refusal. */
     admitted(pid: number): Promise<void> {
       return admissions.get(pid) ?? receipts.admitted(pid);
+    },
+    /**
+     * Wait for the page to settle every spawn whose `spawn` call already returned: with a
+     * threaded owner, its launch payload is posted before its reply.
+     */
+    async settle() {
+      await owner.echo();
+      await Promise.allSettled(Array.from(admissions.values()));
     },
     /** Keep launch payloads in flight between the owner and the page until `deliver`. */
     hold() {
@@ -179,12 +207,60 @@ export function createOwnerHarness(options: OwnerHarnessOptions) {
     },
     dispose() {
       open = false;
+      owner.terminate();
       for (const port of ports) port.close();
     },
   };
 }
 
 export type OwnerHarness = ReturnType<typeof createOwnerHarness>;
+
+interface OwnerEndpoint {
+  /** The in-process service, when the owner runs on this thread. */
+  readonly service?: ProcessOwnerService;
+  send(message: OwnerControlMessage, transfer?: Transferable[]): void;
+  echo(): Promise<void>;
+  terminate(): void;
+}
+
+function inProcessOwner(service: ProcessOwnerService): OwnerEndpoint & {
+  readonly service: ProcessOwnerService;
+} {
+  return {
+    service,
+    send: (message) => service.handle(message),
+    echo: () => new Promise((resolve) => setTimeout(resolve, 0)),
+    terminate() {},
+  };
+}
+
+function threadOwner(page: { postMessage(message: OwnerPageMessage): void }): OwnerEndpoint {
+  const worker = new Worker(new URL("./fixtures/owner-harness-worker.ts", import.meta.url), {
+    type: "module",
+  });
+  const echoes = new Map<number, () => void>();
+  let nextEcho = 1;
+  worker.onmessage = (event: MessageEvent) => {
+    const message = event.data as OwnerPageMessage | { type: "echo"; id: number };
+    if (message.type !== "echo") {
+      page.postMessage(message);
+      return;
+    }
+    echoes.get(message.id)?.();
+    echoes.delete(message.id);
+  };
+  return {
+    send: (message, transfer = []) => worker.postMessage(message, transfer),
+    echo() {
+      const id = nextEcho++;
+      return new Promise<void>((resolve) => {
+        echoes.set(id, resolve);
+        worker.postMessage({ type: "echo", id });
+      });
+    },
+    terminate: () => worker.terminate(),
+  };
+}
 
 function ensurePipeRegistry(
   root: WorkerProcessTransport,
@@ -229,4 +305,54 @@ function kernelPort(
     );
   };
   return port2;
+}
+
+/**
+ * Commit spawns in the owner and keep every launch payload in flight, for tests that need a
+ * reserved directory child but no page admission. `transport(pid)` reads the child's payload.
+ */
+export function createOwnerCommits(root: WorkerProcessTransport): OwnerHarness {
+  const broker = {
+    admitSpawned: () => Promise.reject(new Error("this test has no page admission")),
+  } as unknown as WorkerProcessBroker;
+  const owner = createOwnerHarness({ broker, root });
+  owner.hold();
+  return owner;
+}
+
+/**
+ * The owner's commit-turn reservation alone, synchronously, for tests that must create a child
+ * row inside a synchronous hook. It skips turn P, pipes and page receipt; tests of spawn
+ * itself use the harness.
+ */
+export function reserveOwnerChild(
+  parent: WorkerProcessTransport,
+  options: { readonly job?: number; readonly processKind?: ProcessKind } = {},
+): WorkerProcessTransport {
+  const identities = new ProcessIdentityAllocator(parent.identity);
+  const selector = options.job ?? -1;
+  const existing = selector > 0 ? findDirectoryJob(parent.directory, selector) : undefined;
+  if (selector > 0 && !existing) throw new ProcessError(71, "unknown job");
+  const job = selector > 0 ? selector : identities.job();
+  const reserved = reserveDirectorySpawn(
+    { directory: parent.directory, slot: parent.slot, pid: parent.pid },
+    identities.pid(),
+    job,
+    existing?.ownerPid ?? parent.pid,
+    existing?.slot,
+    selector === 0,
+    checkedJobLifetime(selector, undefined),
+    options.processKind ?? "process",
+  );
+  const transport: WorkerProcessTransport = {
+    ...reserved,
+    generation: 1,
+    identity: parent.identity,
+    bindings: [],
+    resources: [],
+    cwd: "/",
+    ...(parent.commandTransfer ? { commandTransfer: parent.commandTransfer } : {}),
+  };
+  initializeCommandExec(transport);
+  return transport;
 }

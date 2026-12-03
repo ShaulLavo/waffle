@@ -35,7 +35,7 @@ const defaultOwnerWorker = (): Worker =>
   });
 
 /** The process owner faulted; the runtime's process layer is gone. */
-export class ProcessOwnerFault extends Error {
+class ProcessOwnerFault extends Error {
   override readonly name = "ProcessOwnerFault";
 }
 

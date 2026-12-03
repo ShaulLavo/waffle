@@ -19,11 +19,11 @@ import {
  * The request body travels in the image port's message, tagged with the same id: the owner
  * claims the exact `(id, PENDING)` word before it reads that body.
  */
-export const OWNER_LANE_BYTES = 16;
+const OWNER_LANE_BYTES = 16;
 const RESULT = 2;
 const MAX_REQUEST_ID = 0x7fffffff;
 
-export const OwnerLanePhase = objectFreeze({ PENDING: 1, CLAIMED: 2, DONE: 3, CANCELLED: 4 });
+const OwnerLanePhase = objectFreeze({ PENDING: 1, CLAIMED: 2, DONE: 3, CANCELLED: 4 });
 
 function packed(id: number, phase: number): bigint {
   return (BigInt(id) << 8n) | BigInt(phase);

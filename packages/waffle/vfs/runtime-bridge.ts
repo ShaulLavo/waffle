@@ -1,12 +1,7 @@
-import {
-  FilesystemError,
-  type FileHandle,
-  type FileStat,
-  type WatchBatch,
-} from "../core/filesystem.js";
+import { FilesystemError, type WatchBatch } from "../core/filesystem.js";
 import { isRevoked } from "../core/filesystem-section.js";
 import { claimBootstrap } from "../core/control/bootstrap-claim.ts";
-import { Errno, VfsErrnoError, isVfsErrnoError } from "./errno.js";
+import { VfsErrnoError, isVfsErrnoError } from "./errno.js";
 import { VfsGuestClient } from "./transport/guest-client.js";
 import {
   DoorbellState,
@@ -136,7 +131,7 @@ export interface VfsConnection extends VfsIdentity {
   readonly port: MessagePort;
 }
 
-export const VFS_OWNER_STATE_SLOTS = 4096;
+const VFS_OWNER_STATE_SLOTS = 4096;
 
 /** Returns one fresh `VFS_LANE_BYTES` shared buffer for a guest lane. */
 export type LaneAllocator = () => SharedArrayBuffer;
@@ -412,9 +407,3 @@ export interface FilesystemWatchOptions {
   readonly onClose?: () => void;
 }
 
-export function normalizeVfsErrno(err: unknown): number {
-  if (isVfsErrnoError(err)) return err.errno;
-  return Errno.EIO;
-}
-
-export type { FileHandle, FileStat, WatchBatch };
