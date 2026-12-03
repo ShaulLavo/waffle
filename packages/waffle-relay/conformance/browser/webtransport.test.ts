@@ -59,9 +59,10 @@ const codesHidden = engine === "firefox";
 /**
  * Firefox 157 ends a closed page's WebTransport streams with a bare transport FIN, and keeps the
  * session and its QUIC connection open, answering keep-alives, until the browser exits, even after
- * the browser context is closed. Chromium closes the session with the page. The relay has no way to
- * tell such a session from an idle one, so under Firefox the page-loss row checks the streams at
- * page loss and the session once the browser is gone.
+ * the browser context is closed. Chromium stops answering with the page, so the relay ends its
+ * streams and session at the QUIC idle timeout. The relay has no way to tell Firefox's session from
+ * an idle one, so under Firefox the page-loss row checks the streams at page loss and the session
+ * once the browser is gone.
  */
 const sessionOutlivesPage = engine === "firefox";
 
