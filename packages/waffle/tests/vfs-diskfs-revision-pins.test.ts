@@ -1,12 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import {
-  BLOCK_SIZE,
-  Errno,
-  VfsEngine,
-  VfsErrnoError,
-  type CallerContext,
-  type ContentRoot,
-} from "../vfs/index.js";
+import { BLOCK_SIZE, Errno, VfsEngine, VfsErrnoError } from "../vfs/index.js";
+import type { CallerContext, ContentRoot } from "../vfs/types.js";
 import { DiskfsDriver, FaultingMemoryDisk } from "../vfs/diskfs/index.js";
 import type { CowBTree } from "../vfs/diskfs/btree.js";
 import type { PhysicalRef } from "../vfs/diskfs/format.js";
