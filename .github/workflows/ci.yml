@@ -646,13 +646,14 @@ jobs:
       - name: Select artifact size baseline
         id: artifact-size-base
         env:
-          PR_BASE: ${{ github.event.pull_request.base.sha }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
         run: |
           base="$GITHUB_SHA"
           if [[ -n "$PR_HEAD" ]]; then
-            git fetch --no-tags --unshallow origin "$PR_BASE" "$PR_HEAD"
-            base=$(git merge-base "$PR_BASE" "$PR_HEAD")
+            read -r base_tip merge_head < <(git show --no-patch --format=%P HEAD)
+            test "$merge_head" = "$PR_HEAD"
+            base=$(gh api "repos/$GITHUB_REPOSITORY/compare/$base_tip...${PR_HEAD}?per_page=1" --jq .merge_base_commit.sha)
+            [[ "$base" =~ ^[0-9a-f]{40}$ ]]
           fi
           echo "sha=$base" >> "$GITHUB_OUTPUT"
       - name: Cache exact artifact size baseline
@@ -676,6 +677,9 @@ jobs:
           trap cleanup EXIT
           measure() {
             local commit="$1" output="$2"
+            if ! git cat-file -e "$commit^{commit}"; then
+              git fetch --no-tags --depth=1 origin "$commit"
+            fi
             if [[ "$(git rev-parse "$commit^{tree}")" == "$(git rev-parse 'HEAD^{tree}')" ]]; then
               bun "$reporter" measure "$GITHUB_WORKSPACE/packages/waffle" > "$output"
               return
