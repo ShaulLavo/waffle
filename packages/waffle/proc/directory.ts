@@ -625,14 +625,17 @@ function directoryCallerExited(caller: DirectoryCaller): boolean {
   }
 }
 /** An early join would have pinned the job, so the reservation would have succeeded and the
- * worker's final admission would have reported a caller that had already died. Keep that order
- * at the join. */
+ * worker's final admission would have reported a caller that had already died before this
+ * check. Keep that order at the join. */
 function lateDirectoryJobRefusal(caller: DirectoryCaller, check: () => void): void {
+  // Sample first: the check's own lifetime sweep can close a caller-fatal job and kill a
+  // member caller, and that refusal must stay ECHILD as the worker's later check reports it.
+  const exited = directoryCallerExited(caller);
   try {
     knownDirectoryJob(check);
   } catch (error) {
     const refused = error instanceof ProcessError && error.errno === ProcessErrno.CHILD;
-    if (!refused || !directoryCallerExited(caller)) throw error;
+    if (!refused || !exited) throw error;
     throw new ProcessError(ProcessErrno.SRCH, "process has exited", { cause: error });
   }
 }

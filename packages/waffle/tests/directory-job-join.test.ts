@@ -9,7 +9,7 @@ import {
   reserveDirectoryProcess,
   settleDirectoryJobLifetimes,
 } from "../proc/directory.js";
-import { claimOutcome } from "../proc/outcome.js";
+import { claimOutcome, readOutcome } from "../proc/outcome.js";
 import { ProcessErrno, ProcessError, type ProcessExit } from "../proc/types.js";
 import {
   createWorkerProcessTransport,
@@ -20,34 +20,27 @@ import {
 import { DescriptorTable } from "../core/descriptors.js";
 import { createWorkerPipeCodec } from "../proc/worker-pipes.js";
 
-interface LoadStep {
-  readonly marker: TaggedCells;
-  readonly race?: () => void;
-  /** Match only validity-checked views, which skip the job lookup's help scan. */
-  readonly live?: boolean;
-  /** Resume the race once the load has returned its value, not before the load runs. */
-  readonly after?: boolean;
-}
-
-function matchesStep(cells: TaggedCells, step: LoadStep | undefined): step is LoadStep {
-  if (!step || cells.buffer !== step.marker.buffer) return false;
-  return (
-    cells.byteOffset === step.marker.byteOffset && (!step.live || cells.validity !== undefined)
-  );
-}
-
-/** Run a reservation with ordered one-shot pauses. Only the next step is armed, and it fires
- * synchronously at its marker's first matching load. Returns how many steps fired. */
-function pauseAtLoads(steps: readonly LoadStep[], reserve: () => void): number {
+/** Pause a reservation synchronously at the first load of the marker cell. `live` matches
+ * only validity-checked views, which skip the job lookup's help scan. `after` resumes the
+ * race once the load has returned its value instead of before the load runs. */
+function pauseAtLoad(
+  marker: TaggedCells,
+  race: () => void,
+  reserve: () => void,
+  { live = false, after = false } = {},
+): void {
   const load = TaggedCells.prototype.load;
-  let next = 0;
+  let armed = true;
   TaggedCells.prototype.load = function (this: TaggedCells, index?: number): number {
-    const step = steps[next];
-    if (!matchesStep(this, step)) return load.call(this, index);
-    next++;
-    if (!step.after) step.race?.();
+    const hit =
+      armed &&
+      this.buffer === marker.buffer &&
+      this.byteOffset === marker.byteOffset &&
+      (!live || this.validity !== undefined);
+    if (hit) armed = false;
+    if (hit && !after) race();
     const value = load.call(this, index);
-    if (step.after) step.race?.();
+    if (hit && after) race();
     return value;
   };
   try {
@@ -55,17 +48,7 @@ function pauseAtLoads(steps: readonly LoadStep[], reserve: () => void): number {
   } finally {
     TaggedCells.prototype.load = load;
   }
-  return next;
-}
-
-/** Pause a reservation synchronously at the first load of the marker cell. */
-function pauseAtLoad(
-  marker: TaggedCells,
-  race: () => void,
-  reserve: () => void,
-  { live = false, after = false } = {},
-): void {
-  expect(pauseAtLoads([{ marker, race, live, after }], reserve)).toBe(1);
+  expect(armed).toBe(false);
 }
 
 /** Row allocation scans every published job's pending count before it claims a process row.
@@ -189,6 +172,31 @@ test("a caller-fatal job that closes while the spawn allocates is refused at the
   expect(reserveDirectoryProcess(root, 5, root.pid, 5, root.pid).pid).toBe(5);
 });
 
+test("a member caller killed by the join's own closing sweep still reports the closing job", () => {
+  const root = createWorkerProcessTransport({ capacity: 5 });
+  const owner = { ...root, ...reserveDirectoryProcess(root, 2, root.pid, 2, root.pid) };
+  const leader = {
+    ...root,
+    ...reserveDirectoryProcess(owner, 3, owner.pid, 3, owner.pid, undefined, true, "caller-fatal"),
+  };
+  const bystander = { ...root, ...reserveDirectoryProcess(root, 4, root.pid, 4, root.pid) };
+  const error = refusedWorkerSpawn(leader, 3, (spawn) =>
+    duringAllocation(
+      workerProcessState(bystander).jobPending,
+      // The owner's SIGKILL is published, but no sweep has closed its job yet.
+      () => claimOutcome(workerProcessState(owner).signals.outcome, { kind: "signaled", code: 9 }),
+      spawn,
+    ),
+  );
+  expect(error.errno).toBe(ProcessErrno.CHILD);
+  expect(error.message).toBe("owned job is closing");
+  // The join's sweep killed the caller only after the join had sampled it alive.
+  expect(readOutcome(workerProcessState(leader).signals.outcome)).toMatchObject({
+    kind: "signaled",
+    code: 9,
+  });
+});
+
 test("a full directory does not mask a completed job's refusal as retryable", () => {
   const root = createWorkerProcessTransport({ capacity: 2 });
   const leader = { ...root, ...reserveDirectoryProcess(root, 2, root.pid, 2, root.pid) };
@@ -301,6 +309,7 @@ function unrelatedCallerFatalJob(root: WorkerProcessTransport, pid: number) {
   return {
     owner,
     memberPending: memberState.jobPending,
+    memberOutcome: memberState.signals.outcome,
     lifetime: directoryJob(root.directory, memberState.jobSlot).lifetime,
     /** Another worker's sweep settles the job to closing, then the root consumes its owner. */
     collectOwner(client: WorkerProcessClient) {
@@ -330,29 +339,29 @@ test("a lifetime sweep tolerates another sweep settling a job and collecting its
   }
 });
 
-test("a full directory keeps EAGAIN while an unrelated caller-fatal owner is collected", () => {
+test("a full directory keeps EAGAIN without sweeping an unrelated closing job", () => {
   const root = createWorkerProcessTransport({ capacity: 4 });
   const target = { ...root, ...reserveDirectoryProcess(root, 2, root.pid, 2, root.pid) };
   const unrelated = unrelatedCallerFatalJob(root, 3);
   expectFullDirectory(root);
-  const descriptors = new DescriptorTable();
-  let fired = 0;
-  try {
-    const client = processClient(root, descriptors);
-    const error = refusedWorkerSpawn(root, 2, (spawn) => {
-      fired = pauseAtLoads(
-        [
-          // Arm only once the allocator has scanned, so the first admission sweep passes.
-          { marker: unrelated.memberPending },
-          { marker: unrelated.lifetime, after: true, race: () => unrelated.collectOwner(client) },
-        ],
-        spawn,
-      );
-    });
-    expect(fired).toBeGreaterThanOrEqual(1);
-    expect(error.errno).toBe(ProcessErrno.AGAIN);
-    expect(controlLoad(workerProcessState(target).jobPending)).toBe(1);
-  } finally {
-    descriptors.dispose();
-  }
+  const error = refusedWorkerSpawn(root, 2, (spawn) =>
+    duringAllocation(
+      unrelated.memberPending,
+      // After the first admission sweep, the unrelated owner's SIGKILL is published unsettled.
+      () =>
+        claimOutcome(workerProcessState(unrelated.owner).signals.outcome, {
+          kind: "signaled",
+          code: 9,
+        }),
+      spawn,
+    ),
+  );
+  expect(error.errno).toBe(ProcessErrno.AGAIN);
+  expect(controlLoad(workerProcessState(target).jobPending)).toBe(1);
+  // The capacity recheck read only its target, so the unrelated job closes on its next sweep.
+  expect(controlLoad(unrelated.lifetime)).toBe(1);
+  expect(readOutcome(unrelated.memberOutcome)).toBeNull();
+  settleDirectoryJobLifetimes(root.directory);
+  expect(controlLoad(unrelated.lifetime)).toBe(3);
+  expect(readOutcome(unrelated.memberOutcome)).toMatchObject({ kind: "signaled", code: 9 });
 });
