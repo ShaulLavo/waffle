@@ -346,7 +346,8 @@ Cancellation and process death do not publish a late completion.
 executable. The UTF-8 JSON request is `{ executable, argv, env, cwd, fds }`, with
 the same executable lookup, shebang handling, argument rewrite, environment policy,
 and `{ parent, child }` descriptor bindings as spawn. The environment and descriptor
-list are complete. Supplying `job`, `jobLifetime`, `worker`, or `processKind` returns `-EINVAL`.
+list are complete. Supplying `job`, `jobLifetime`, `worker`, `processKind`, `pgroup` or `setsid`
+returns `-EINVAL`.
 
 Success unwinds the old image and never returns to it. The PID, parent, job,
 children, waiters, cancellation authority, signal cells, and outcome remain owned
@@ -803,6 +804,22 @@ cleanup and a startup diagnostic. A nonzero hint is never its substitute. A dela
 it must not cause `EINTR` or an early process-poll return. Advisory waits snapshot
 the observed word and rescan within 10 ms, including clock-only preview1 polling,
 because a same-number publication can leave the hint unchanged.
+
+## Process groups and sessions
+
+These imports implement POSIX process groups and sessions ([processes.md](processes.md#process-groups)). All return the value or a negative WASI errno, and an executor without the service returns `-52` (`ENOSYS`).
+
+| Import | Result |
+| --- | --- |
+| `runtime_proc.getpgid(pid: i32) -> i32` | The group of `pid`, or of the caller for `0`. `-71` (`ESRCH`) for an unknown pid. |
+| `runtime_proc.getsid(pid: i32) -> i32` | The session of `pid`, or of the caller for `0`. |
+| `runtime_proc.setpgid(pid: i32, pgid: i32) -> i32` | `0`. A zero `pid` means the caller; a zero `pgid` means `pid`. |
+| `runtime_proc.setsid() -> i32` | The caller's pid, now leader of a new session and group. |
+| `runtime_proc.kill_group(pgid: i32, signal: i32) -> i32` | `0` after signalling each logical process of the group once. A zero `pgid` means the caller's group. |
+
+`setpgid` returns `-28` (`EINVAL`) for a negative argument, `-71` (`ESRCH`) when `pid` is neither the caller nor its child, `-63` (`EPERM`) for a child in another session, a session leader, or a group that does not exist in the caller's session, and `-2` (`EACCES`) for a child that has exec'd. `setsid` returns `-63` (`EPERM`) when the caller already leads a group. `kill_group` validates the signal first like `kill`, returns `-28` (`EINVAL`) for a negative `pgid`, and returns `-71` (`ESRCH`) when the group has no member in the caller's runtime root. Signal `0` is a probe that delivers nothing.
+
+A spawn request may add `"pgroup": n` (`n >= 0`) or `"setsid": true`, which take effect before `spawn` returns. `pgroup: 0` makes the child the leader of a new group; a positive `pgroup` must name a group in the caller's session (`-63`, `EPERM`, otherwise). Giving both returns `-63` (`EPERM`). Thread spawns and `exec` reject both with `-28` (`EINVAL`).
 
 ## Process collection and reuse
 

@@ -3,7 +3,7 @@ import { captureNativeReturn } from "./observation.js";
 import { EXEC_COMPLETION_BYTES, publishExecCompletion } from "./exec.js";
 import { allocateSharedControl } from "../memory/control.ts";
 import { isSharedBuffer, waitAsync } from "../memory/wait-async.js";
-import { WorkerExecutableAccess, rejectWorkerAccess } from "./worker-access.js";
+import { WorkerExecutableAccess, rejectWorkerAccess } from "./owner/access.js";
 import { startFailure, spawnError } from "./start-failure.js";
 import { describeStartError } from "./start-diagnostic.ts";
 import {
@@ -25,6 +25,8 @@ import {
   type ProcessAdmissionObserver,
 } from "./admission.js";
 import { requestSignal, type SignalTransport } from "./signals.js";
+import { OwnerLaneView } from "./owner/request.js";
+import { checkSpawnMembership, selectProcessGroup, serveGroupRequest } from "./owner/groups.js";
 import type { ProcessSupervisor } from "./supervisor.js";
 import {
   ProcessErrno,
@@ -32,6 +34,7 @@ import {
   checkedJobLifetime,
   checkedProcessCwd,
   checkedProcessKind,
+  checkedSignal,
   type ProcessExit,
 } from "./types.js";
 import {
@@ -95,6 +98,8 @@ export interface WorkerProcessBrokerOptions {
   transferCleanup?(transport: WorkerProcessTransport, cleanup: () => Promise<void>): Promise<void>;
   retireRejected?(transport: WorkerProcessTransport): Promise<void> | undefined;
   canExec?(transport: WorkerProcessTransport): boolean;
+  /** Freeze a signal-killed process's shared endpoints, as guest-side delivery does. */
+  revokeProcess?(pid: number, directoryId: string): void;
   discardExec?(transport: WorkerProcessTransport): void | Promise<void>;
 }
 
@@ -112,6 +117,8 @@ export class WorkerProcessBroker {
     { resourcesReleased: boolean; fenced: boolean }
   >();
   private readonly ownedJobs = new Map<string, Promise<void>>();
+  /** Owner request lanes, bound to the exact registered image that first used them. */
+  private readonly lanes = new WeakMap<WorkerProcessTransport, number>();
   private acknowledgingJob?: number;
   private supervisor?: ProcessSupervisor;
   private activation?: Promise<ProcessSupervisor>;
@@ -356,6 +363,11 @@ export class WorkerProcessBroker {
     this.failedCleanup.delete(pid);
   }
   handle(message: WorkerProcessMessage, senderPid?: number): Promise<void> {
+    if (message.operation === "request") {
+      // One owner turn, served before this returns: never behind the admission queue.
+      this.ownerRequest(message, senderPid);
+      return Promise.resolve();
+    }
     if (message.operation === "exec") {
       const pending = this.admission.then(() => this.exec(message, senderPid));
       this.admission = pending.catch((error) => this.report(error));
@@ -452,6 +464,103 @@ export class WorkerProcessBroker {
         this.reapTransports(message.job);
       }
     });
+  }
+  private ownerRequest(
+    message: Extract<WorkerProcessMessage, { operation: "request" }>,
+    senderPid?: number,
+  ): void {
+    const lane = OwnerLaneView.attach(message.lane);
+    const claim = lane?.claim(message.id);
+    if (!lane || !claim) return;
+    let result = -ProcessErrno.SRCH;
+    let sender: WorkerProcessTransport | undefined;
+    try {
+      sender = this.requestSender(message, lane.token, senderPid);
+      const owner = sender;
+      if (owner)
+        result = serveGroupRequest(owner, claim, (targets, signal) =>
+          this.deliverGroup(owner, targets, signal),
+        );
+    } finally {
+      lane.complete(claim.id, result);
+      wakeRequester(sender ?? message.transport);
+    }
+  }
+  /** The sender is the registered current image of a live process, and owns this lane. */
+  private requestSender(
+    message: Extract<WorkerProcessMessage, { operation: "request" }>,
+    token: number,
+    senderPid?: number,
+  ): WorkerProcessTransport | undefined {
+    const sender = this.get(senderPid ?? message.transport.pid);
+    if (!sender || this.disposed) return undefined;
+    try {
+      if (
+        sender.pid !== message.transport.pid ||
+        sender.generation !== message.transport.generation ||
+        workerProcessDirectoryId(sender) !== workerProcessDirectoryId(message.transport) ||
+        readOutcome(workerProcessState(sender).signals.outcome) ||
+        workerProcessState(message.transport).pid !== sender.pid
+      )
+        return undefined;
+    } catch (error) {
+      if (!isCollectedProcess(error)) throw error;
+      return undefined;
+    }
+    const bound = this.lanes.get(sender);
+    if (bound === undefined) this.lanes.set(sender, token);
+    else if (bound !== token) return undefined;
+    return sender;
+  }
+  /** Publish every winner before revoking or observing, as job delivery does. */
+  private deliverGroup(
+    root: WorkerProcessTransport,
+    targets: readonly { pid: number; signals: SignalTransport }[],
+    signal: number,
+  ): void {
+    for (const target of targets) {
+      try {
+        requestSignal(target.signals, signal);
+      } catch (error) {
+        if (!isCollectedProcess(error)) throw error;
+      }
+    }
+    settleDirectoryJobLifetimes(root.directory);
+    const directoryId = workerProcessDirectoryId(root);
+    for (const target of targets) {
+      try {
+        if (readOutcome(target.signals.outcome)?.kind === "signaled")
+          this.options.revokeProcess?.(target.pid, directoryId);
+      } catch (error) {
+        if (!isCollectedProcess(error)) throw error;
+      }
+    }
+    wakeWorkerProcess(root);
+    // Admitted records adopt the shared outcome; queued children adopt it at admission.
+    void this.admission
+      .then(async () => {
+        if (this.disposed) return;
+        await this.ready();
+        this.pump();
+      })
+      .catch((error) => this.report(error));
+  }
+  /**
+   * Kernel-originated group signal, such as a terminal's ISIG or hangup. It needs no
+   * authorization; `sid` scopes selection to the terminal's session. False when the group
+   * has no member in that root.
+   */
+  signalProcessGroup(directoryId: string, pgid: number, signal: number, sid?: number): boolean {
+    const root = this.directories.get(directoryId);
+    if (!root || this.disposed) return false;
+    const sig = checkedSignal(signal);
+    const targets = selectProcessGroup(root.directory, pgid, {
+      rootPid: root.pid,
+      ...(sid === undefined ? {} : { sid }),
+    });
+    if (targets.length === 0) return false;
+    this.deliverGroup(root, targets, sig);
+    return true;
   }
   rejectExec(
     message: Extract<WorkerProcessMessage, { operation: "exec" }>,
@@ -598,6 +707,7 @@ export class WorkerProcessBroker {
       throw new ProcessError(ProcessErrno.INVAL, "job lifetime conflicts with shared reservation");
     if (transport.cwd !== request.cwd)
       throw new ProcessError(ProcessErrno.INVAL, "spawn cwd conflicts with process transport");
+    checkSpawnMembership(state);
   }
   private async spawn(
     transport: WorkerProcessTransport,
@@ -1012,6 +1122,26 @@ export class WorkerProcessBroker {
     } catch {
       /* Diagnostics never own cleanup. */
     }
+  }
+}
+
+/** A refused sender's request completes with ESRCH, so a page-realm caller never waits. */
+export function rejectOwnerRequest(
+  message: Extract<WorkerProcessMessage, { operation: "request" }>,
+): void {
+  const lane = OwnerLaneView.attach(message.lane);
+  const claim = lane?.claim(message.id);
+  if (!lane || !claim) return;
+  lane.complete(claim.id, -ProcessErrno.SRCH);
+  wakeRequester(message.transport);
+}
+
+/** The lane already holds the answer; a malformed or collected transport has no waiter. */
+function wakeRequester(transport: WorkerProcessTransport): void {
+  try {
+    wakeWorkerProcess(transport);
+  } catch (error) {
+    if (!(error instanceof TypeError) && !isCollectedProcess(error)) throw error;
   }
 }
 

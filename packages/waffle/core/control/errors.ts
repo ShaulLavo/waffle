@@ -9,6 +9,7 @@ export class ProcessError extends Error {
   }
 }
 export const ProcessErrno = objectFreeze({
+  ACCES: 2,
   AGAIN: 6,
   BADF: 8,
   CANCELED: 11,

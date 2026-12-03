@@ -60,6 +60,7 @@ import {
   checkedKillSignal,
   checkedProcessCwd,
   checkedProcessKind,
+  checkedSpawnAttributes,
   snapshotLogicalProcessIdentity,
   type LogicalProcessIdentity,
   type ProcessExit,
@@ -97,6 +98,12 @@ export interface ProcessService {
   canSignalJob?(callerPid: number, job: number): boolean;
   canProbeJob?(callerPid: number, job: number): boolean;
   canSignalProcess?(callerPid: number, processId: number): boolean;
+  /** POSIX groups and sessions; mutations are one page-owner turn each. */
+  setpgid?(callerPid: number, pid: number, pgid: number): number;
+  setsid?(callerPid: number): number;
+  getpgid?(callerPid: number, pid: number): number;
+  getsid?(callerPid: number, pid: number): number;
+  killGroup?(callerPid: number, pgid: number, signal: number): number;
   accessStart?(pid: number, path: string, cwd: string, wake?: Int32Array): number;
   accessTake?(pid: number, request: number): number;
   accessCancel?(pid: number, request: number): number;
@@ -311,6 +318,16 @@ export class ProcessABI {
           options.service.killJob(job!, sig);
           return 0;
         }),
+      setpgid: (pid, pgid) =>
+        this.result(() => options.service.setpgid?.(options.pid, pid!, pgid!) ?? -NOSYS),
+      setsid: () => this.result(() => options.service.setsid?.(options.pid) ?? -NOSYS),
+      getpgid: (pid) => this.result(() => options.service.getpgid?.(options.pid, pid!) ?? -NOSYS),
+      getsid: (pid) => this.result(() => options.service.getsid?.(options.pid, pid!) ?? -NOSYS),
+      kill_group: (pgid, signal) =>
+        this.result(
+          () =>
+            options.service.killGroup?.(options.pid, pgid!, checkedKillSignal(signal!)) ?? -NOSYS,
+        ),
       probe_process: (pid) =>
         this.result(() => {
           if (!options.service.canSignalProcess) return -NOSYS;
@@ -449,7 +466,9 @@ export class ProcessABI {
         "job" in request ||
         "jobLifetime" in request ||
         "worker" in request ||
-        "processKind" in request
+        "processKind" in request ||
+        "pgroup" in request ||
+        "setsid" in request
       )
         throw new ProcessError(ProcessErrno.INVAL, "exec cannot select a job or worker");
       request = { ...request, job: 0 };
@@ -483,6 +502,7 @@ export class ProcessABI {
     checkedJobLifetime(object.job!, object.jobLifetime);
     checkedProcessCwd(object.cwd);
     checkedProcessKind(object.processKind);
+    checkedSpawnAttributes(object);
     return object as SpawnRequest;
   }
   private exec(ptr: number, length: number): number {

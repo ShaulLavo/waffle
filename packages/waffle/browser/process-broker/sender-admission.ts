@@ -10,8 +10,8 @@ import { isCollectedProcess } from "../../proc/directory.js";
 import { readOutcome } from "../../proc/outcome.js";
 import { requestSignal } from "../../proc/signals.js";
 import { ProcessError, ProcessErrno, type ProcessExit } from "../../proc/types.js";
-import { rejectWorkerAccess, type WorkerExecutableAccess } from "../../proc/worker-access.js";
-import type { WorkerProcessBroker } from "../../proc/worker-broker.js";
+import { rejectWorkerAccess, type WorkerExecutableAccess } from "../../proc/owner/access.js";
+import { rejectOwnerRequest, type WorkerProcessBroker } from "../../proc/worker-broker.js";
 import {
   confirmWorkerProcessJob,
   wakeWorkerProcess,
@@ -212,6 +212,10 @@ export class SenderAdmission {
     }
     if (message.operation === "access" || message.operation === "access-cancel") {
       rejectWorkerAccess(message);
+      return;
+    }
+    if (message.operation === "request") {
+      rejectOwnerRequest(message);
       return;
     }
     if (message.operation === "reap-job") {

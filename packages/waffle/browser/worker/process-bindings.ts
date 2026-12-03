@@ -181,6 +181,8 @@ export function processBindingOptions(
       checkActive: checkIoActive,
     }),
     postMessage,
+    // A guest Worker parks on the process wake while the page owner serves its request.
+    blocking: true,
     createPipe: () => {
       checkActive();
       return pipes.createPipe();

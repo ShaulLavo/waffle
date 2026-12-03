@@ -112,6 +112,13 @@ export class RootDirectories {
     return this.#roots.values();
   }
 
+  /** Whether any adopted root still owns process directory `directory`. */
+  keepsDirectory(directory: string): boolean {
+    for (const root of this.#roots.values())
+      if (workerProcessDirectoryId(root) === directory) return true;
+    return false;
+  }
+
   entries(): Iterable<readonly [number, WorkerProcessTransport]> {
     return this.#roots.entries();
   }
