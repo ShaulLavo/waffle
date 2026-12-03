@@ -289,19 +289,18 @@ describe("private process authority builtin boundary", () => {
       AbortSignal,
       TextEncoder,
       TextDecoder,
-      processAPI: undefined,
-      descriptorAPI: undefined,
     };
+    const modules: Record<string, string> = {};
     for (const output of built.outputs) {
-      const exported: unknown = runInNewContext(
-        `(function(){const module={exports:{}};${await output.text()};return module.exports;})()`,
-        context,
-      );
-      if (output.path.endsWith("worker-client.js")) context.processAPI = exported;
-      if (output.path.endsWith("descriptors.js")) context.descriptorAPI = exported;
+      const name = output.path.endsWith("worker-client.js") ? "processAPI" : "descriptorAPI";
+      modules[name] =
+        `(function(){const module={exports:{}};${await output.text()};return module.exports;})()`;
     }
+    // One realm, in bootstrap order: runtime modules load before guest code runs.
     const result: unknown = runInNewContext(
       `
+      const processAPI = ${modules.processAPI};
+      const descriptorAPI = ${modules.descriptorAPI};
       let observed = 0;
       const receivers = [];
       Object.defineProperty(Object.prototype, 'cgroup', {

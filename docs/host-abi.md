@@ -891,10 +891,12 @@ Spawn JSON accepts an optional `cgroup` string of 1 to 256 UTF-16 units; other v
 return `-EINVAL`. The label is fixed when the process is reserved and inherited by
 every descendant, whatever job it selects: joined, background (`-1`) and new foreground
 (`0`) jobs alike, worker-spawned children included. Exec keeps it, and exec JSON that
-names `cgroup` returns `-EINVAL`. Only a process with no label may choose one for its
-child; a labelled process may repeat its own label or omit it, and any other value
-returns `-EPERM` (`-63`), so no descendant can leave the tree. There is no call that
-changes a running process's label.
+names `cgroup` returns `-EINVAL`. Only a process with no label may choose one for a new
+child process. A labelled process may repeat its own label or omit it, and a thread
+(`processKind: "thread"`) always shares its process's label; any other value returns
+`-EPERM` (`-63`), so no descendant can leave the tree. Only an own `cgroup` field counts;
+an inherited property neither sets a label nor rejects exec. There is no call that changes
+a running process's label.
 
 `ProcessLifecycle.cgroup` exposes the label to the embedder. A network helper created
 with that lifecycle as `owner` reports it on its listeners:
