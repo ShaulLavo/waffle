@@ -178,3 +178,73 @@ After the open header, WebTransport uses length-framed DATA, logical FIN and CRE
 Upload credit returns at the successful target-write callback. Download credit returns when the pull-driven readable hands an owned chunk to its consumer. Credit coalesces at a quarter-window threshold, and the peer-FIN credit flush in [TCP protocol v1](#tcp-protocol-v1) applies. Native close requires both logical FINs, consumed and credited input, empty writer slots and no write in flight. Native EOF before peer FIN, inside a frame or while send credit remains outstanding is a protocol error. RESET_STREAM and STOP_SENDING reset the connection. Server application codes are 1 for target reset, 2 for idle timeout, 3 for a relay limit and 4 for shutdown or rotation. The native adapter sends `{ code }` privately and recognizes only the pinned library's exact bounded reset messages. No internal message reaches the guest.
 
 Browser support is feature-detected. Passing Chromium tests does not establish Safari or iPhone WebTransport support. Those devices use WebSocket unless the complete authenticated stream and certificate-hash probe succeeds on the actual device.
+
+## Native server
+
+`packages/waffle-relay/server` builds the native `waffle-relay` binary. It reads the same
+`serve --config` file as the Node CLI, with the same validation, and replaces the Node server once
+the conformance suite passes on it. Development mode (`serve --dev`) keeps its loopback-only rules.
+
+The config adds two optional fields:
+
+- `tcp.resolver`: `{ "nameservers": [{ "host": "10.0.0.53", "port": 53 }] }`, one to eight numeric
+  nameservers that replace the system list.
+- `diagnostics`: `{ "host": "127.0.0.1", "port": 0 }`, a loopback-only listener for `GET /diagnostics`.
+
+Unknown fields fail, and an explicit `null` is a type error, not an absent field. Every listener
+accepts port 0. The first line on stdout is the ready event with the bound ports:
+
+```json
+{
+  "event": "ready",
+  "listen": { "host": "127.0.0.1", "port": 41234 },
+  "diagnostics": { "host": "127.0.0.1", "port": 41235 },
+  "time": "…"
+}
+```
+
+A startup failure prints one line to stderr and exits 1, before any listener binds. Error text
+names known fields and entry positions (such as `tcp.destinations[2]`), never values or unknown
+key names, so a misplaced secret is not echoed. An unknown key is reported by line and column.
+
+**Resolution.** The Node server called `getaddrinfo`. The native server asks the system nameservers
+(or `tcp.resolver`) for A and AAAA together and reads the hosts file. It appends no search domain,
+because grant keys are exact names, and caches nothing between opens. The upstream resolver follows
+CNAMEs, and each family uses the addresses of its own record type from a NOERROR reply. "No records"
+(NXDOMAIN or NODATA) is an empty family. Any other outcome in either family (SERVFAIL, REFUSED, a
+timeout, a malformed reply or another response code) fails the open with `dns-failed`, even when
+the other family answered, and so does an empty answer in both families. The whole resolution runs
+under one deadline, the open's `connectTimeoutMs` budget: a lookup that finishes at or after it is
+`dns-failed`, and what remains carries over to the dial.
+Every answer is classified as before, and the target socket receives one numeric address: the first
+IPv4 answer, or the first IPv6 answer when there is no IPv4 answer. An open holds its
+`maxConnections` slot from before its request is read until it closes, so `maxConnections` bounds
+lookups in flight.
+
+**Connections.** Each accepted connection on the relay listener holds one lease from accept until
+its socket closes. The budget is `maxConnections` plus eight, so health checks and refusals still
+get through while every stream slot is in use. Over budget, the socket is closed before anything is
+read. A connection must send its request head within `headerTimeoutMs`, the head is at most 16 KiB,
+and each connection serves one request.
+
+**Health and diagnostics.** `GET /healthz` and `GET /readyz` behave as above. `GET /diagnostics` on
+the diagnostics listener returns the conformance contract's shape: `ready`, `activeStreams`,
+`activeSessions` (`null` without WebTransport), `activeLeases` and per-flow `flows`. The server
+takes accepts from the two listeners in turn, so a relay listener that is always ready cannot starve
+diagnostics. Once shutdown starts, a connection accepted in the same instant is not served.
+
+**Logs.** Events are JSON lines on stdout, written through a queue of 1,024 events. When the queue
+is full, events are dropped and the next line is a `log-dropped` event with the count. A refused
+open is a `denied` event with its `reason`, never a `close`. Shutdown ends with a `stopped` event.
+
+**Signals.** SIGTERM or SIGINT stops accepting, closes the listeners, waits up to five seconds for
+open connections, gives queued log lines up to two seconds to reach stdout, then exits 0. A stdout
+reader that stopped draining does not hold the process.
+
+**Development token.** `serve --dev` mints its token, scoped to every `--destination`, and checks it
+with the verifier before binding. It also checks that the open header a client sends with it, at the
+largest window, fits the protocol's 8,192 bytes for every destination. A destination list that
+fails either check (including more than 128 entries) is a startup error. The token is printed to
+stderr after the ready line and lasts one hour.
+
+This build has no `/v1/tcp` route yet, and it refuses a config with `tcp.webtransport`.

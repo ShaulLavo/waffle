@@ -249,7 +249,7 @@ test("remove deletes the volume database and keeps a tombstone anchor", async ()
   expect(await api.inspect(id)).toMatchObject({ id });
   await session.close();
 
-  await api.remove(id);
+  expect(await api.remove(id)).toEqual({ status: "deleted" });
   expect(idb.databases.has(`waffle-diskfs-${id}`)).toBe(false);
   expect(await api.list()).toEqual([keep]);
   expectErrno(await rejection(api.inspect(id)), Errno.ENOENT);
@@ -257,8 +257,91 @@ test("remove deletes the volume database and keeps a tombstone anchor", async ()
   expect(idb.databases.get(CATALOG)?.row("workspaces", id)).toMatchObject({
     slots: ["deleted", "deleted"],
   });
-  await api.remove(id);
+  expect(await api.remove(id)).toEqual({ status: "deleted" });
   expectErrno(await rejection(api.remove(crypto.randomUUID())), Errno.ENOENT);
+});
+
+test("remove bounds a silent Firefox-stalled deleteDatabase and keeps the lock held until settled", async () => {
+  const api = createBrowserWorkspacesApi({ deleteTimeoutMs: 25 });
+  const { id } = await api.create({ name: "stalled" });
+  const lockName = `waffle-diskfs-lock-${id}`;
+  let finishDelete!: () => void;
+  idb.onDelete = (name, _request, finish) => {
+    if (name === `waffle-diskfs-${id}`) {
+      finishDelete = finish;
+      return;
+    }
+    finish();
+  };
+
+  const result = await api.remove(id);
+  expect(result.status).toBe("queued");
+  if (result.status !== "queued") throw new Error("expected queued removal");
+  // Claims stay held while the browser delete is pending, and the tombstone already hides the workspace.
+  expect(locks.held(lockName)).toBe(true);
+  expect(idb.databases.has(`waffle-diskfs-${id}`)).toBe(true);
+  expect(await api.list()).toEqual([]);
+  expectErrno(await rejection(api.inspect(id)), Errno.ENOENT);
+  expectErrno(await rejection(api.open(id)), Errno.ENOENT);
+  expectErrno(await rejection(api.remove(id)), Errno.EBUSY);
+  expect(idb.databases.get(CATALOG)?.row("workspaces", id)).toMatchObject({
+    slots: ["deleting", "deleting"],
+  });
+
+  finishDelete();
+  await result.settled;
+  expect(locks.held(lockName)).toBe(false);
+  expect(idb.databases.has(`waffle-diskfs-${id}`)).toBe(false);
+  expect(idb.databases.get(CATALOG)?.row("workspaces", id)).toMatchObject({
+    slots: ["deleted", "deleted"],
+  });
+});
+
+test("remove returns queued immediately on onblocked and resumes cleanly after a deferred error", async () => {
+  const api = createBrowserWorkspacesApi({ deleteTimeoutMs: 10_000 });
+  const { id } = await api.create({ name: "blocked" });
+  const lockName = `waffle-diskfs-lock-${id}`;
+  let failDelete!: () => void;
+  idb.onDelete = (name, request, finish) => {
+    if (name !== `waffle-diskfs-${id}`) return finish();
+    request.onblocked?.();
+    failDelete = () => {
+      request.error = new DOMException("Native delete failed", "UnknownError");
+      request.onerror?.();
+    };
+  };
+
+  const result = await api.remove(id, { timeoutMs: 10_000 });
+  expect(result.status).toBe("queued");
+  if (result.status !== "queued") throw new Error("expected queued removal");
+  expect(locks.held(lockName)).toBe(true);
+
+  failDelete();
+  const deferredError = await rejection(result.settled);
+  expect(deferredError).toBeInstanceOf(DOMException);
+  expect(locks.held(lockName)).toBe(false);
+  expect(idb.databases.get(CATALOG)?.row("workspaces", id)).toMatchObject({
+    slots: ["deleting", "deleting"],
+  });
+
+  idb.onDelete = undefined;
+  expect(await api.remove(id)).toEqual({ status: "deleted" });
+  expect(idb.databases.has(`waffle-diskfs-${id}`)).toBe(false);
+  expect(idb.databases.get(CATALOG)?.row("workspaces", id)).toMatchObject({
+    slots: ["deleted", "deleted"],
+  });
+});
+
+test("remove validates timeoutMs and BrowserWorkspacesOptions.deleteTimeoutMs", async () => {
+  expect(() => createBrowserWorkspacesApi({ deleteTimeoutMs: -1 })).toThrow(VfsErrnoError);
+  expect(() => createBrowserWorkspacesApi({ deleteTimeoutMs: Number.NaN })).toThrow(VfsErrnoError);
+  const api = createBrowserWorkspacesApi();
+  const { id } = await api.create({ name: "valid" });
+  expectErrno(await rejection(api.remove(id, { timeoutMs: -1 })), Errno.EINVAL);
+  expectErrno(
+    await rejection(api.remove(id, { timeoutMs: Number.POSITIVE_INFINITY })),
+    Errno.EINVAL,
+  );
 });
 
 test("export and import round-trip a workspace and clean up a failed import draft", async () => {
@@ -280,4 +363,39 @@ test("export and import round-trip a workspace and clean up a failed import draf
   await rejection(api.import(garbage, { name: "broken" }));
   expect(Array.from(idb.databases.keys()).toSorted()).toEqual(databases);
   expect((await api.list()).map((info) => info.name).toSorted()).toEqual(["copy", "source"]);
+});
+
+test("queued failed import cleanup removes the draft catalog row once deletion settles", async () => {
+  const api = createBrowserWorkspacesApi({ deleteTimeoutMs: 25 });
+  const stalledDeletes = new Map<string, () => void>();
+  idb.onDelete = (name, _request, finish) => {
+    if (name.startsWith("waffle-diskfs-") && !stalledDeletes.has(name)) {
+      stalledDeletes.set(name, finish);
+      return;
+    }
+    finish();
+  };
+
+  const garbage = new Blob([new Uint8Array([1, 2, 3, 4])]).stream();
+  await rejection(api.import(garbage, { name: "stalled-draft" }));
+  expect(stalledDeletes.size).toBe(1);
+  const [disk, finishDelete] = Array.from(stalledDeletes.entries())[0]!;
+  const draftId = disk.slice("waffle-diskfs-".length);
+  expect(locks.held(`waffle-diskfs-lock-${draftId}`)).toBe(true);
+  expect(await api.list()).toEqual([]);
+
+  idb.onDelete = undefined;
+  finishDelete();
+  for (let attempt = 0; attempt < 100; attempt++) {
+    if (
+      !locks.held(`waffle-diskfs-lock-${draftId}`) &&
+      !idb.databases.get(CATALOG)?.row("workspaces", draftId)
+    ) {
+      break;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  expect(locks.held(`waffle-diskfs-lock-${draftId}`)).toBe(false);
+  expect(idb.databases.has(disk)).toBe(false);
+  expect(idb.databases.get(CATALOG)?.row("workspaces", draftId)).toBeUndefined();
 });
