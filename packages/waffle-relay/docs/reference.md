@@ -224,7 +224,7 @@ and each connection serves one request.
 
 **Health and diagnostics.** `GET /healthz` and `GET /readyz` behave as above. `GET /diagnostics` on
 the diagnostics listener returns the conformance contract's shape: `ready`, `activeStreams`,
-`activeSessions` (`null` without WebTransport), `activeLeases` and per-flow `flows`. The server
+`activeSessions` (0 until the WebTransport carrier lands), `activeLeases` and per-flow `flows`. The server
 takes accepts from the two listeners in turn, so a relay listener that is always ready cannot starve
 diagnostics. Once shutdown starts, a connection accepted in the same instant is not served.
 

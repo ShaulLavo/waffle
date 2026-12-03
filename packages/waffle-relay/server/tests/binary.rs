@@ -521,7 +521,7 @@ fn serves_health_and_diagnostics_then_stops_on_sigterm() {
     assert_eq!(get(diagnostics_port, "/healthz").0, 404);
     assert_eq!(
         diagnostics(diagnostics_port),
-        json!({ "ready": true, "activeStreams": 0, "activeSessions": null, "activeLeases": 0, "flows": [] })
+        json!({ "ready": true, "activeStreams": 0, "activeSessions": 0, "activeLeases": 0, "flows": [] })
     );
 
     running.signal(libc::SIGTERM);

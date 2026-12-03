@@ -99,12 +99,12 @@ impl Relay {
 
     /// The conformance contract's `GET /diagnostics` shape. `activeStreams` and `activeLeases` are
     /// read by gates A2/A3 and groups 1 and 4, `flows` by group 6, `ready` by the launcher. This
-    /// build has no WebTransport sessions.
+    /// build has no WebTransport carrier, so it has zero sessions.
     fn diagnostics(&self) -> serde_json::Value {
         json!({
             "ready": self.ready(),
             "activeStreams": self.admissions.counts().active,
-            "activeSessions": null,
+            "activeSessions": 0,
             "activeLeases": self.leases.counts().active,
             "flows": self.flows.snapshot(),
         })
