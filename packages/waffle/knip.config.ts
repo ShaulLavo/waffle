@@ -27,6 +27,8 @@ export default {
     "tests/fixtures/size-flows/entry.ts": ["exports"],
     // The CLI runner also exports its entry for aggregate consumers.
     "tests/gpu-async-browser-runner.ts": ["exports"],
+    // The spawn-latency page calls this export through its served module path.
+    "tests/fixtures/spawn-latency.ts": ["exports"],
   },
   tags: ["-@browserEntry", "-@compileFixture", "-@public"],
   workspaces: {

@@ -36,7 +36,7 @@ const moduleBytes = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 5, 4, 1, 1, 1, 
 const guestModule = new WebAssembly.Module(moduleBytes);
 declareModuleMemory(guestModule, moduleBytes);
 /** Every right a test descriptor needs, file and directory. */
-export const ALL_RIGHTS = (1n << 29n) - 1n;
+const ALL_RIGHTS = (1n << 29n) - 1n;
 
 /** Outcomes, not durations: the cap only turns a hang into a failure. */
 export async function until(check: () => boolean, label: string): Promise<void> {
@@ -61,7 +61,7 @@ export interface OwnerVfsImage {
   unwound(): void;
 }
 
-export interface FakeImageWorker {
+interface FakeImageWorker {
   readonly request: RuntimeWorkerRequest;
   readonly terminated: boolean;
   emit(data: unknown): void;
