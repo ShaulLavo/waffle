@@ -22,7 +22,7 @@ const deadlines = new Map<number, Deadline[]>();
 function controlDeadlines(): void {
   const owned = new Set<Deadline>();
   globalThis.setTimeout = ((callback: () => void, ms?: number, ...rest: unknown[]) => {
-    if (!OWNED.has(ms ?? 0)) return realSetTimeout(callback, ms, ...rest);
+    if (ms === undefined || !OWNED.has(ms)) return realSetTimeout(callback, ms, ...rest);
     const entry: Deadline = { callback, cleared: false };
     owned.add(entry);
     deadlines.set(ms, (deadlines.get(ms) ?? []).concat(entry));
