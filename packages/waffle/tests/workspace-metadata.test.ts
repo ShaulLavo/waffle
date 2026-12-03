@@ -95,6 +95,14 @@ test("metadata is bounded at MAX_WORKSPACE_METADATA_BYTES of UTF-8 JSON", async 
   expect(await api.inspect(id)).toMatchObject({ metadata: fits, metadataVersion: 2 });
 });
 
+/** `[1, <hole>, 3]`: JSON has no holes. */
+function sparseArray(): unknown[] {
+  const holes: unknown[] = [];
+  holes[0] = 1;
+  holes[2] = 3;
+  return holes;
+}
+
 test("metadata accepts only what JSON carries exactly", async () => {
   const api = createBrowserWorkspacesApi();
   const { id } = await api.create({ name: "json" });
@@ -109,7 +117,7 @@ test("metadata accepts only what JSON carries exactly", async () => {
     { when: new Date(0) },
     { map: new Map() },
     { big: 1n },
-    { holes: [1, , 3] },
+    { holes: sparseArray() },
   ];
   for (const metadata of refused) {
     const error = await rejection(api.setMetadata(id, metadata as WorkspaceMetadata));
