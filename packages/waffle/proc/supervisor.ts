@@ -1001,6 +1001,23 @@ export class ProcessSupervisor {
       this.options.replacementFailed?.(record.pid, error);
     this.retirement.finish(record.pid, { kind: "exited", code: 126 }, undefined, true);
   }
+  /**
+   * Reserve the replacement of `pid`'s current image for one exec, before its staging first
+   * waits. Another exec of the process is refused until this one rolls back or begins, so the
+   * staged holds have a single cleanup owner. Until then they are not a replacement retirement
+   * could cancel: a retirement joins `settled` after the source's physical stop instead.
+   * Returns the release for a staging that did not begin.
+   */
+  stageReplacement(pid: number, settled: Promise<void>): () => void {
+    const record = this.accessOwner(pid);
+    if (record.staging || record.replacement)
+      throw new ProcessError(ProcessErrno.NOTSUP, "process image is already being replaced");
+    const image = (record.staging = record.image);
+    record.replacementCleanup = settled;
+    return () => {
+      if (record.staging === image) record.staging = undefined;
+    };
+  }
   beginReplacement(
     pid: number,
     staged: {
@@ -1017,6 +1034,10 @@ export class ProcessSupervisor {
       throw new ProcessError(ProcessErrno.NOTSUP, "exec requires a sole process leader");
     if (!this.options.stopImage || record.image.phase !== "current" || record.replacement)
       throw new ProcessError(ProcessErrno.NOTSUP, "process image cannot be replaced");
+    // Only the exec that reserved this exact image hands its staged holds to a replacement.
+    if (record.staging !== record.image)
+      throw new ProcessError(ProcessErrno.SRCH, "exec staging is not for the current image");
+    record.staging = undefined;
     const image = record.image;
     let discarded: Promise<void> | undefined;
     let transferred = false;
@@ -1098,6 +1119,8 @@ export class ProcessSupervisor {
       if (this.retirement.hasProcessSibling(record.pid))
         throw new ProcessError(ProcessErrno.NOTSUP, "exec requires a sole process leader");
       const signal = resetImageSignals(record.signalState, record.interrupt);
+      // The reset commits the exec: a later cancellation must not reopen source admission.
+      replacement.admission = undefined;
       if (signal) this.defaultSignal(record.pid, signal);
       active();
       replacement.image.phase = "retiring";

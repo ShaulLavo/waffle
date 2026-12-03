@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { runInNewContext } from "node:vm";
-import { Errno } from "../vfs/errno.js";
+import { Errno, VfsErrnoError } from "../vfs/errno.js";
 import {
   MAX_WORKSPACE_METADATA_BYTES,
   createBrowserWorkspacesApi,
@@ -307,20 +307,39 @@ test("JSON objects and arrays from another realm round-trip; its class instances
   expect(await rejection(api.setMetadata(id, { date }))).toMatchObject({ errno: Errno.EINVAL });
 });
 
-test("a revoked Proxy anywhere in the metadata fails EINVAL", async () => {
+test("a revoked Proxy, or a trap that throws anything, fails EINVAL", async () => {
   const api = createBrowserWorkspacesApi();
   const { id } = await api.create({ name: "proxy" });
   const top = Proxy.revocable({}, {});
   const nested = Proxy.revocable([], {});
   top.revoke();
   nested.revoke();
-  for (const metadata of [top.proxy, { nested: nested.proxy }]) {
+  // Traps that throw a revoked proxy, which `instanceof` cannot inspect, or a storage-looking errno.
+  const throwsRevoked = new Proxy(
+    {},
+    {
+      ownKeys: () => {
+        throw top.proxy;
+      },
+    },
+  );
+  const throwsEio = new Proxy(
+    {},
+    {
+      ownKeys: () => {
+        throw new VfsErrnoError(Errno.EIO, "trap");
+      },
+    },
+  );
+  const refused = [top.proxy, { nested: nested.proxy }, throwsRevoked, { inner: throwsEio }];
+  for (const metadata of refused) {
     const error = await rejection(api.setMetadata(id, metadata as WorkspaceMetadata));
     expect(error).toMatchObject({ errno: Errno.EINVAL });
+    const created = await rejection(
+      api.create({ name: "refused", metadata: metadata as WorkspaceMetadata }),
+    );
+    expect(created).toMatchObject({ errno: Errno.EINVAL });
   }
-  expect(await rejection(api.create({ name: "revoked", metadata: top.proxy }))).toMatchObject({
-    errno: Errno.EINVAL,
-  });
   expect(await api.inspect(id)).toMatchObject({ metadata: {}, metadataVersion: 1 });
 });
 

@@ -39,8 +39,6 @@ export function isWorkerPtyDescriptorToken(token: unknown): token is WorkerPtyDe
   return typeof token === "object" && token !== null && "kind" in token && token.kind === "pty";
 }
 export interface WorkerPipeCodecOptions extends Pick<PipeOptions, "allocateShared"> {
-  /** Exec retains an independent lifetime while keeping the existing process lane. */
-  successor?: boolean;
   /** Filesystem and terminal resources remain owned by their own transfer adapters. */
   fallback?: WorkerDescriptorCodec;
   /** Controller imports register the shared pipe with their one responsive relay owner. */
@@ -53,19 +51,17 @@ export interface WorkerPipeCodecOptions extends Pick<PipeOptions, "allocateShare
 export function createWorkerPipeCodec(options: WorkerPipeCodecOptions = {}): WorkerDescriptorCodec {
   return {
     export(descriptor, pid): unknown {
+      // Exec keeps its pid, so forProcess describes the source's own endpoint without a new
+      // reference; the page retains the successor's reference before the exec commits.
       if (isInstance(descriptor.resource, PtyEndpoint)) {
-        const endpoint = options.successor
-          ? descriptor.resource.retainSuccessor()
-          : descriptor.resource.forProcess(pid);
+        const endpoint = descriptor.resource.forProcess(pid);
         return { kind: "pty", ...endpoint.handle() } satisfies WorkerPtyDescriptorToken;
       }
       if (!isInstance(descriptor.resource, PipeEndpoint)) {
         if (options.fallback) return options.fallback.export(descriptor, pid);
         throw new TypeError(`unsupported worker descriptor: ${descriptor.resource.kind}`);
       }
-      const endpoint = options.successor
-        ? descriptor.resource.retainSuccessor()
-        : descriptor.resource.forProcess(pid);
+      const endpoint = descriptor.resource.forProcess(pid);
       return { kind: "pipe", endpoint: endpoint.handle() } satisfies WorkerPipeDescriptorToken;
     },
     import(token, pid): OpenDescription {
@@ -108,6 +104,33 @@ export function createWorkerPipeCodec(options: WorkerPipeCodecOptions = {}): Wor
   };
 }
 
+/**
+ * Exec admission, on the page: retain an independent successor reference to the source's pipe
+ * or PTY end that `token` describes, so the source can dispose its table before the successor
+ * starts. Returns the successor's token, or `undefined` for a non-pipe token.
+ */
+export function retainSuccessorToken(
+  token: unknown,
+  pid: number,
+  options: Pick<PipeOptions, "allocateShared">,
+): WorkerPipeDescriptorToken | WorkerPtyDescriptorToken | undefined {
+  if (isWorkerPtyDescriptorToken(token)) {
+    if (token.read.pid !== pid || token.write.pid !== pid)
+      throw new TypeError("pty descriptor belongs to another process");
+    if (token.role !== "master" && token.role !== "slave")
+      throw new TypeError("invalid pty endpoint role");
+    // Attaching borrows the source's references; only retainSuccessor takes new ones.
+    const read = attachPipeEndpoint(token.read, options);
+    const write = attachPipeEndpoint(token.write, options);
+    const source = new PtyEndpoint(token.role, read, write, token.geometry);
+    return { kind: "pty", ...source.retainSuccessor().handle() };
+  }
+  if (!isWorkerPipeDescriptorToken(token)) return undefined;
+  if (token.endpoint.pid !== pid) throw new TypeError("pipe descriptor belongs to another process");
+  const endpoint = attachPipeEndpoint(token.endpoint, options).retainSuccessor();
+  return { kind: "pipe", endpoint: endpoint.handle() };
+}
+
 interface WorkerPipeHostBaseOptions {
   transport: WorkerProcessTransport;
   postMessage(message: WorkerProcessMessage): void;
@@ -142,13 +165,8 @@ export class WorkerPipeHost {
   }
   codec(
     fallback: WorkerDescriptorCodec | undefined = this.options.fallback,
-    successor = false,
   ): WorkerDescriptorCodec {
-    return createWorkerPipeCodec({
-      fallback,
-      successor,
-      allocateShared: this.options.allocateShared,
-    });
+    return createWorkerPipeCodec({ fallback, allocateShared: this.options.allocateShared });
   }
   createPipe(): readonly [PipeEndpoint, PipeEndpoint] {
     const controller = new PipeController({
@@ -244,6 +262,10 @@ export class WorkerPipeBroker {
     if (controller.closed) this.retire(handle.id, controller);
     else if (this.options.relay !== "manual") controller.startRelay();
     return controller;
+  }
+  /** Exec admission: the successor's own reference to a source pipe or PTY end. */
+  retainSuccessor(token: unknown, pid: number) {
+    return retainSuccessorToken(token, pid, this.options);
   }
   codec(fallback?: WorkerDescriptorCodec): WorkerDescriptorCodec {
     return createWorkerPipeCodec({

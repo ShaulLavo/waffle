@@ -66,8 +66,9 @@ TypeScript 6.0.3.
 bun install --frozen-lockfile
 bun x playwright install chromium firefox webkit
 # Put wasm-tools 1.262.0 on PATH or set WASM_TOOLS to its absolute path.
-# On the owner's PC, use the heavy runner for the browser command.
-bun /work/heavy-runner/current/run.js --host local --class browser waffle-286-surface -- \
+# On the owner's PC, use the heavy runner for the browser command. Setup downloads the
+# pinned generator archive, so the job passes --net host.
+bun /work/heavy-runner/current/run.js --host local --class browser --net host waffle-286-surface -- \
   bun .internal/wit-surface/run.ts chromium firefox webkit
 ```
 

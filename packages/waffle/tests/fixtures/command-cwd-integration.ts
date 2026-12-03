@@ -1,7 +1,11 @@
 import { BrowserProcessBroker } from "../../browser/process-broker.js";
 import { createRuntimeTerminalCodec } from "../../browser/runtime-terminals.js";
 import { DescriptorTable } from "../../core/descriptors.js";
-import { connectTestVfsIdentity, createTestVfsIdentity } from "../vfs-test-fs.js";
+import {
+  connectTestVfsIdentity,
+  createTestVfsIdentity,
+  stageTestVfsSuccessor,
+} from "../vfs-test-fs.js";
 import { revokeVfsIdentity, VfsRuntimeClient } from "../../vfs/runtime-bridge.js";
 import { rewriteInterrupts } from "../../interrupt/rewriter.js";
 import { declareModuleMemory } from "../../memory/declarations.js";
@@ -162,6 +166,8 @@ export async function runCommandCwdIntegration(
   const registry = new ExecutableRegistry();
   const rootFs = createTestVfsIdentity();
   const disposals: (() => void)[] = [];
+  // Successor lanes attached at exec staging, handed to the successor image's `connect`.
+  const staged = new Map<number, ReturnType<typeof connectTestVfsIdentity>>();
   const rootConn = connectTestVfsIdentity(rootFs);
   disposals.push(() => rootConn.dispose());
   const seedClient = new VfsRuntimeClient(rootConn.client);
@@ -180,9 +186,15 @@ export async function runCommandCwdIntegration(
     onError: (error) => errors.push(error),
     filesystem: {
       connect(identity) {
-        const connected = connectTestVfsIdentity(identity);
+        const connected = staged.get(identity.laneId) ?? connectTestVfsIdentity(identity);
+        staged.delete(identity.laneId);
         disposals.push(() => connected.dispose());
         return connected.client;
+      },
+      async stageSuccessor(source, keptFds) {
+        const successor = await stageTestVfsSuccessor(source, keptFds);
+        staged.set(successor.staged.identity.laneId, successor.connection);
+        return successor.staged;
       },
       revoke: revokeVfsIdentity,
       reap: revokeVfsIdentity,

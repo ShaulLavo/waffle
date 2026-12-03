@@ -36,7 +36,7 @@ test("only omission selects the default; recovered, null and foreign inputs are 
       onmessage;
       onerror;
       postMessage(message){
-        const result=message.type==="init"?{value:{opfsPortUsed:false},mounts:[]}:undefined;
+        const result=message.type==="init"?{value:{},mounts:[]}:undefined;
         queueMicrotask(()=>this.onmessage?.({data:{id:message.id,ok:true,result}}));
       }
       terminate(){}

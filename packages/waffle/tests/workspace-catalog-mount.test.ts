@@ -290,19 +290,35 @@ test("an OPFS worker failure, early, mid-probe or late, ends only a root whose d
   const probe = Bun.spawn([process.execPath, script], { stdout: "pipe", stderr: "inherit" });
   const output = await new Response(probe.stdout).text();
   expect(await probe.exited).toBe(0);
-  const healthy = { ready: "ok", stoppedAtReady: true, ownershipLost: false, writeAfter: "ok" };
-  const lost = { ownershipLost: true, writeAfter: "VfsOwnerLostError" };
+  // A catalog workspace on IndexedDB, opened as a named `storage: "opfs"` root, reports where
+  // it actually opened.
+  const healthy = {
+    ready: "ok",
+    storage: "indexeddb",
+    stoppedAtReady: true,
+    ownershipLost: false,
+    writeAfter: "ok",
+  };
   expect(JSON.parse(output)).toEqual({
     indexedDbEarly: healthy,
     indexedDbLate: healthy,
-    opfsEarly: { ...lost, ready: "VfsOwnerLostError", stoppedAtReady: true },
-    opfsLate: { ...lost, ready: "ok", stoppedAtReady: false },
-    // A failure while the legacy probe waits in getDirectory() fails startup and frees the lock.
-    opfsMidProbe: {
-      entered: true,
-      lockHeldInProbe: true,
-      ready: "VfsOwnerLostError",
-      lockHeldAfter: false,
+    // During startup the loss fails the mount with EIO, like any other mount failure.
+    opfsEarly: {
+      ready: Errno.EIO,
+      storage: "opfs",
+      stoppedAtReady: true,
+      ownershipLost: false,
+      writeAfter: Errno.EIO,
     },
+    // A running filesystem loses ownership.
+    opfsLate: {
+      ready: "ok",
+      storage: "opfs",
+      stoppedAtReady: false,
+      ownershipLost: true,
+      writeAfter: "VfsOwnerLostError",
+    },
+    // A failure while the legacy probe waits in getDirectory() fails startup and frees the lock.
+    opfsMidProbe: { entered: true, lockHeldInProbe: true, ready: Errno.EIO, lockHeldAfter: false },
   });
 });
