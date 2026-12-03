@@ -53,6 +53,8 @@ export class VfsWorkerHostClient {
   private mountTable: readonly MountInfo[] = [];
   /** Called once when the kernel Worker is lost; the client is already fenced by then. */
   onFatal: ((error: Error) => void) | undefined;
+  /** Answers the kernel's release requests: `"release"` or `"decline"` for `workspace`. */
+  onReleaseRequest: ((workspace: string) => Promise<"release" | "decline">) | undefined;
 
   private constructor(worker: Worker, ownsWorker: boolean) {
     this.worker = worker;
@@ -109,9 +111,21 @@ export class VfsWorkerHostClient {
       this.fail(new VfsOwnerLostError(data.message));
       return;
     }
+    if (data.type === "release-request") {
+      this.answerRelease(data.workspace, data.reply);
+      return;
+    }
     const listener = this.watchListeners.get(data.watchId);
     if (data.kind === "closed") this.watchListeners.delete(data.watchId);
     if (listener) isolate(() => listener(data));
+  }
+
+  private answerRelease(workspace: string, reply: MessagePort): void {
+    const answer = this.onReleaseRequest?.(workspace) ?? Promise.resolve("decline" as const);
+    void answer.then((value) => {
+      reply.postMessage(value);
+      reply.close();
+    });
   }
 
   private rejectPending(error: Error): void {

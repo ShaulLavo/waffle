@@ -20,6 +20,11 @@ export interface RetiringKernel {
   /** Mounted and detached-but-open disks: both hold their workspace lock. */
   ownedDisks(): readonly MountedDiskHandle[];
   /**
+   * Ask the page for consent while everything is still open; fails with a `"declined"`
+   * `TakeoverDeclinedError` when it keeps the workspace.
+   */
+  askRelease(workspace: string): Promise<void>;
+  /**
    * Fence every way in (page requests, guest lanes, RuntimeView ports), unwind what waits on
    * others (workspace locks, blocked guest calls) and settle what was admitted.
    */
@@ -98,10 +103,19 @@ export class WorkspaceTakeover {
     return receipt;
   }
 
-  /** The page stops the Worker on hearing of the loss, so every joined reply goes out first. */
+  /**
+   * The page consents first, while every disk is still open. A declined retirement is forgotten,
+   * so a later request asks again. The page stops the Worker on hearing of the loss, so every
+   * joined reply goes out first.
+   */
   private retire(workspace: string): Retirement {
-    const owned = this.kernel.ownedDisks();
-    const closed = this.commitAndClose(owned);
+    const closed = this.kernel.askRelease(workspace).then(
+      () => this.commitAndClose(this.kernel.ownedDisks()),
+      (error: unknown) => {
+        this.retirement = undefined;
+        throw error;
+      },
+    );
     const answered = () => this.coordinator.answered();
     const settled = closed.then(async () => {
       await answered();
@@ -115,7 +129,7 @@ export class WorkspaceTakeover {
   }
 
   /**
-   * Commit every disk `owned` when the retirement began, even one a detached reference closed
+   * Commit every disk `owned` when the page consented, even one a detached reference closed
    * meanwhile, and every disk a mount admitted before the retirement finished while it drained.
    * Only then close them all. The loss stands even when one fails to close: the runtime already
    * gave its workspaces up.

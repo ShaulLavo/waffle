@@ -10,6 +10,7 @@ import { validateRenameTrailingSlash } from "../engine-helpers.js";
 import { Errno, VfsErrnoError, isVfsErrnoError } from "../errno.js";
 import { KernelProcessTable } from "../kernel/process-table.js";
 import { RuntimeViewHost } from "../ownership/runtime-view.js";
+import { TakeoverDeclinedError } from "../ownership/takeover.js";
 import { ACCESS_EXEC, ACCESS_WRITE, checkInodeAccess } from "../permissions.js";
 import { ProcfsDriver } from "../procfs.js";
 import {
@@ -103,6 +104,9 @@ const UNJOINED_REQUESTS: ReadonlySet<KernelWorkerRequest["type"]> = new Set([
 function lockSignal(wait: LockWait): AbortSignal | undefined {
   return wait.onBusy === "wait" ? wait.signal : undefined;
 }
+
+/** Posts one notification to the page, moving `transfer` with it. */
+type KernelEventSink = (msg: KernelWorkerNotification, transfer?: Transferable[]) => void;
 
 /** Where a diskfs mount's volume lives, and whether the mount may format it. */
 interface DiskTarget {
@@ -362,7 +366,7 @@ export class VfsKernelWorkerHost {
   private takeover: WorkspaceTakeover | undefined;
   private readonly hostWatches = new Map<number, AbortController>();
   private nextHostWatchId = 1;
-  private readonly emitEvent: ((msg: KernelWorkerNotification) => void) | undefined;
+  private readonly emitEvent: KernelEventSink | undefined;
   private readonly unsubAutoSync: () => void;
   private readonly ownerId = Symbol("waffle-kernel-worker");
   private readonly remote = new RemoteObjectTable();
@@ -377,7 +381,7 @@ export class VfsKernelWorkerHost {
   private initPromise: Promise<void> | undefined;
   private disposed = false;
 
-  constructor(emitEvent?: (msg: KernelWorkerNotification) => void) {
+  constructor(emitEvent?: KernelEventSink) {
     this.emitEvent = emitEvent;
     this.engine = new VfsEngine({ tmpfsBudget: this.tmpfsBudget });
     this.supervisor = new LaneSupervisor();
@@ -998,6 +1002,7 @@ export class VfsKernelWorkerHost {
     if (this.disposed) return;
     this.takeover ??= WorkspaceTakeover.serve({
       ownedDisks: () => this.mountedDisks.concat(Array.from(this.retiringDisks.keys())),
+      askRelease: (workspace) => this.askRelease(workspace),
       quiesce: () => this.quiesceForTakeover(),
       resume: () => {
         this.takeoverLockWaits = new AbortController();
@@ -1005,6 +1010,30 @@ export class VfsKernelWorkerHost {
       },
       closeDisks: () => this.closeForTakeover(),
       reportLost: (message) => this.reportOwnerLost(message),
+    });
+  }
+
+  /**
+   * Ask the page whether `workspace` may go, while every disk stays open for its checkpoint. A
+   * page without a release handler is not asked. An answer other than `"release"`, or none
+   * within `releaseTimeoutMs`, declines.
+   */
+  private askRelease(workspace: string): Promise<void> {
+    const timeoutMs = this.config?.releaseTimeoutMs;
+    if (timeoutMs === undefined) return Promise.resolve();
+    const { port1: answers, port2: reply } = new MessageChannel();
+    const answered = Promise.withResolvers<unknown>();
+    answers.onmessage = (event: MessageEvent) => answered.resolve(event.data);
+    const timer = setTimeout(() => answered.resolve("decline"), timeoutMs);
+    this.emitEvent?.({ type: "release-request", workspace, reply }, [reply]);
+    return answered.promise.then((answer) => {
+      clearTimeout(timer);
+      answers.close();
+      if (answer === "release") return;
+      throw new TakeoverDeclinedError(
+        "declined",
+        `The owner of ${workspace} declined to release it`,
+      );
     });
   }
 
@@ -1713,8 +1742,8 @@ function formatErrorResponse(id: number, err: unknown): KernelWorkerResponse {
 
 /** Attach a `VfsKernelWorkerHost` to a Web Worker global scope or `MessagePort`. */
 export function installVfsKernelWorker(scope: WorkerMessageScope): VfsKernelWorkerHost {
-  const host = new VfsKernelWorkerHost((event) => {
-    scope.postMessage(event);
+  const host = new VfsKernelWorkerHost((event, transfer) => {
+    scope.postMessage(event, transfer ?? []);
   });
   scope.onmessage = (event: MessageEvent) => {
     const req = event.data as KernelWorkerRequest;

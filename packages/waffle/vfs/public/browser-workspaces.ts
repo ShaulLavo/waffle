@@ -16,6 +16,8 @@ import {
   TakeoverCoordinator,
   WORKSPACE_TAKEOVER_CHANNEL,
   broadcastCoordination,
+  consentToRelease,
+  releaseTimeout,
 } from "../ownership/takeover.js";
 import type { VolumeLeaseProvider } from "../ownership/volume-coordinator.js";
 import { DEFAULT_GUEST_GID, DEFAULT_GUEST_UID } from "../types.js";
@@ -23,6 +25,7 @@ import type {
   WorkspaceId,
   WorkspaceInfo,
   WorkspaceMetadata,
+  WorkspaceReleaseOptions,
   WorkspaceSession,
   WorkspacesApi,
 } from "./types.js";
@@ -281,14 +284,16 @@ function createCatalog(deleteTimeoutMs: number): WorkspaceCatalogStore & {
 }
 
 /**
- * Answer takeover requests for an open session by closing it and reporting the commit its
- * release left durable. A release that left none declines the takeover. The channel stays open
- * until every joined request's reply is posted on it.
+ * Answer takeover requests for an open session: ask its release handler first, while the session
+ * is still open, then close it and report the commit its release left durable. A declined
+ * request keeps the session open; it and a release that left no commit reply busy. The channel
+ * stays open until every joined request's reply is posted on it.
  */
 function serveTakeover(
   name: string,
   session: WorkspaceSession,
   driver: DiskfsDriver,
+  release: WorkspaceReleaseOptions,
 ): WorkspaceSession {
   const channel = broadcastCoordination(name);
   if (!channel) return session;
@@ -312,6 +317,9 @@ function serveTakeover(
     ownerId: crypto.randomUUID(),
     ownsVolume: (volume) => volume === session.volume && !closed,
     drainAndRelease: async () => {
+      if (release.onReleaseRequest && !closing) {
+        await consentToRelease(release.onReleaseRequest, session.volume, releaseTimeout(release));
+      }
       void retireChannel();
       await closeSession();
       const receipt = driver.releaseReceipt;
@@ -408,9 +416,17 @@ export function createBrowserWorkspacesApi(options: BrowserWorkspacesOptions = {
   return {
     ...api,
     open: async (id, openOptions) => {
+      releaseTimeout(openOptions);
       const session = await api.open(id, openOptions);
       // The session holds the workspace's exclusive lease, so the leased driver is its own.
-      return serveTakeover(channelName, session, leased.get(id)!);
+      return serveTakeover(channelName, session, leased.get(id)!, {
+        ...(openOptions?.onReleaseRequest
+          ? { onReleaseRequest: openOptions.onReleaseRequest }
+          : {}),
+        ...(openOptions?.releaseTimeoutMs !== undefined
+          ? { releaseTimeoutMs: openOptions.releaseTimeoutMs }
+          : {}),
+      });
     },
   };
 }

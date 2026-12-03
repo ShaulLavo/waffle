@@ -174,6 +174,49 @@ async function verifyDanglingIdbConnectionQueuesAndSettles(
   }
 }
 
+/**
+ * A page whose runtime declines one takeover and then releases: the other page hears busy
+ * `declined`, then gets the workspace with the checkpoint the owner wrote while still open.
+ */
+async function verifyConsentingTakeover(context: BrowserContext, origin: string): Promise<void> {
+  const owner = await openReadyPage(context, origin);
+  const requester = await openReadyPage(context, origin);
+  try {
+    const id = await owner.evaluate(() =>
+      (globalThis as unknown as PageHandle).__waffleWorkspaceDelete.openConsentingWorker(
+        "consenting",
+        ["decline", "release"],
+      ),
+    );
+    const takeOver = () =>
+      requester.evaluate(
+        (targetId) =>
+          (globalThis as unknown as PageHandle).__waffleWorkspaceDelete.takeOver(targetId),
+        id,
+      );
+    const declined = await takeOver();
+    assert(
+      declined.status === "busy" && declined.reason === "declined",
+      `Expected a declined takeover, got ${JSON.stringify(declined)}`,
+    );
+    await expectOpenElsewhere(requester, id, true);
+    const released = await takeOver();
+    assert(released.status === "released", `Expected a release, got ${JSON.stringify(released)}`);
+    const checkpoint = await requester.evaluate(
+      (targetId) =>
+        (globalThis as unknown as PageHandle).__waffleWorkspaceDelete.readWorkspaceFile(
+          targetId,
+          "checkpoint.txt",
+        ),
+      id,
+    );
+    assert(checkpoint === "round 2", `Expected the second checkpoint, read ${checkpoint}`);
+  } finally {
+    await owner.close();
+    await requester.close();
+  }
+}
+
 async function closeBrowserContext(
   lifecycle: BrowserRunnerLifecycle,
   context: BrowserContext | undefined,
@@ -211,8 +254,9 @@ async function runBrowser(
     }
     await verifyClosedPageWorkerDelete(context, origin);
     await verifyDanglingIdbConnectionQueuesAndSettles(context, origin);
+    await verifyConsentingTakeover(context, origin);
     console.log(
-      `PASS ${engine} ${browser.version()}: closed-page worker delete & dangling-IDB queued delete`,
+      `PASS ${engine} ${browser.version()}: closed-page worker delete, dangling-IDB queued delete, consenting takeover`,
     );
   } finally {
     await closeBrowserContext(lifecycle, context, Boolean(profile));

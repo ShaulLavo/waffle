@@ -23,6 +23,7 @@ import type {
   WorkspaceInfo,
   WorkspaceListing,
   WorkspaceMetadata,
+  WorkspaceReleaseOptions,
   WorkspaceRemovalResult,
   WorkspaceSession,
   WorkspacesApi,
@@ -239,7 +240,7 @@ export function createWorkspacesApi(deps: WorkspacesBackendDeps): WorkspacesApi 
 
     async open(
       id: WorkspaceId,
-      options?: {
+      options?: WorkspaceReleaseOptions & {
         readonly writable?: boolean;
         readonly onBusy?: "error" | "wait";
         readonly signal?: AbortSignal;
@@ -269,7 +270,7 @@ export function createWorkspacesApi(deps: WorkspacesBackendDeps): WorkspacesApi 
       options?: { readonly timeoutMs?: number; readonly signal?: AbortSignal },
     ): Promise<
       | { readonly status: "released"; readonly lastCommit: CommitReceipt }
-      | { readonly status: "busy"; readonly reason: "unresponsive" | "flush-failed" }
+      | { readonly status: "busy"; readonly reason: "unresponsive" | "flush-failed" | "declined" }
     > {
       const takeover = deps.takeover;
       if (!takeover) return { status: "busy", reason: "unresponsive" };

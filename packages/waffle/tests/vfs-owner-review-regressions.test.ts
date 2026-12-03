@@ -1848,7 +1848,14 @@ test("R7 P2 #2: an explicit decline wins over another owner's release reply", as
       ownerId: "retired",
       receipt: receiptOnWire(4n),
     },
-    { kind: "takeover-busy", requestId, volumeId: "vol", ownerId: "next", reason: "flush failed" },
+    {
+      kind: "takeover-busy",
+      requestId,
+      volumeId: "vol",
+      ownerId: "next",
+      refusal: "flush-failed",
+      reason: "flush failed",
+    },
   ]);
   const coordinator = new TakeoverCoordinator(bus.channel);
   const declined = await rejection(
@@ -1903,6 +1910,7 @@ test("R8 P2: an earlier release reply waits for an acknowledging owner's later d
       requestId,
       volumeId: "vol",
       ownerId: "next",
+      refusal: "flush-failed",
       reason: "flush failed",
     },
   ]);
@@ -2106,7 +2114,14 @@ function staleBeforeBusyProbe(
 test("R9 P2 #2: stale release before a busy probe waits even if successor ACK arrives after free probe (decline)", async () => {
   const bus = coordinationBus();
   const probeFree = staleBeforeBusyProbe(bus, (requestId) => [
-    { kind: "takeover-busy", requestId, volumeId: "vol", ownerId: "next", reason: "flush failed" },
+    {
+      kind: "takeover-busy",
+      requestId,
+      volumeId: "vol",
+      ownerId: "next",
+      refusal: "flush-failed",
+      reason: "flush failed",
+    },
   ]);
   const coordinator = new TakeoverCoordinator(bus.channel);
   const declined = await rejection(

@@ -39,6 +39,11 @@ export interface KernelWorkerInitConfig {
   readonly reloadGraceMs?: number;
   /** Aggregate tmpfs memory budget in bytes (default 512 MiB). */
   readonly tmpfsBytes?: number;
+  /**
+   * Set when the page answers release requests: how long a takeover waits for its answer before
+   * counting the silence as a decline. Without it, a takeover releases at once.
+   */
+  readonly releaseTimeoutMs?: number;
 }
 
 /** A kernel object the page reaches only through its table handle (Spec §12 proxies). */
@@ -271,8 +276,21 @@ interface HostOwnerLostNotification {
   readonly message: string;
 }
 
+/**
+ * Another owner asked to take `workspace` over. The page answers `"release"` or `"decline"` on
+ * `reply` once its release handler settles; the kernel closes no disk before then.
+ */
+interface HostReleaseRequestNotification {
+  readonly type: "release-request";
+  readonly workspace: string;
+  readonly reply: MessagePort;
+}
+
 /** Unsolicited kernel-to-page messages. */
-export type KernelWorkerNotification = HostWatchNotification | HostOwnerLostNotification;
+export type KernelWorkerNotification =
+  | HostWatchNotification
+  | HostOwnerLostNotification
+  | HostReleaseRequestNotification;
 
 export type KernelWorkerResponse =
   | { readonly id: number; readonly ok: true; readonly result?: unknown }

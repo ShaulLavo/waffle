@@ -48,6 +48,7 @@ import type {
   PathStat as VfsPathStat,
   VolumeId,
 } from "../vfs/types.js";
+import { consentToRelease, releaseTimeout } from "../vfs/ownership/takeover.js";
 import { VfsOwnerLostError } from "../vfs/transport/lane-layout.js";
 import { VfsWorkerHostClient } from "../vfs/worker/host-client.js";
 import type { HostWatchNotification, KernelWorkerMountConfig } from "../vfs/worker/protocol.js";
@@ -333,6 +334,8 @@ export class SharedFilesystem {
     const storage = resolveStorageKind(options.storage, options.mounts);
     const ownership = options.workspaceOwnership;
     const onBusy = ownership?.onBusy ?? options.onBusy;
+    const releaseHandler = ownership?.onReleaseRequest;
+    const releaseTimeoutMs = releaseTimeout(ownership);
     this.allocateLane = reservations
       ? () =>
           reservations.buffer("filesystem-root", {
@@ -370,10 +373,18 @@ export class SharedFilesystem {
         ...(ownership?.reloadGraceMs !== undefined
           ? { reloadGraceMs: ownership.reloadGraceMs }
           : {}),
+        ...(releaseHandler ? { releaseTimeoutMs } : {}),
       },
       { worker },
     );
     this.host = client;
+    if (releaseHandler) {
+      client.onReleaseRequest = (workspace) =>
+        consentToRelease(releaseHandler, workspace, releaseTimeoutMs).then(
+          () => "release" as const,
+          () => "decline" as const,
+        );
+    }
     // One terminal fence for the kernel Worker and the page-created OPFS I/O Worker.
     client.onFatal = (error) => this.failOwner(error);
     const ioLost = () => client.fail(new VfsOwnerLostError("OPFS I/O Worker failed"));
