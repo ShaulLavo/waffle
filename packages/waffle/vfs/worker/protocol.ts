@@ -1,5 +1,14 @@
 import type { BytePath, CallerContext, MountInfo, RootOptions } from "../types.js";
 import type { MountSpec } from "../public/types.js";
+import { Errno, VfsErrnoError } from "../errno.js";
+
+export const REPLY_SEND_FAILED = "REPLY_SEND_FAILED";
+
+export class ReplySendError extends VfsErrnoError {
+  constructor(message: string) {
+    super(Errno.EIO, message);
+  }
+}
 
 export class UnsupportedFormatError extends Error {
   override readonly name = "UnsupportedFormatError";
@@ -236,6 +245,7 @@ export type KernelWorkerRequest =
       readonly args: readonly unknown[];
     }
   | { readonly id: number; readonly type: "objectRelease"; readonly handle: number }
+  | { readonly id: number; readonly type: "mountList" }
   | {
       readonly id: number;
       readonly type: "reconcile";

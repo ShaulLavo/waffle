@@ -61,3 +61,71 @@ test("a failed error reply makes the worker failure reject pending requests", as
     await fs.dispose();
   }
 });
+
+test("a failed root reply releases the mount reference before rejecting", async () => {
+  const fs = new SharedFilesystem({ storage: "memory", worker: fixture });
+  try {
+    const mount = await fs.mounts.mount({ at: "/ref-leak", type: "tmpfs", createMountPoint: true });
+    const error = await fs.root("/ref-leak").catch((reason: unknown) => reason);
+    expect(error).toMatchObject({ errno: Errno.EIO });
+    await fs.mounts.unmount(mount.id);
+    expect(fs.mounts.list().some(({ id }) => id === mount.id)).toBe(false);
+  } finally {
+    await fs.dispose();
+  }
+});
+
+test("a large mount table reaches the page in bounded replies", async () => {
+  const fs = new SharedFilesystem({ storage: "memory", worker: fixture });
+  try {
+    await fs.mkdirp("/source");
+    const source = await fs.root("/source");
+    const base = `/${"d".repeat(255)}`.repeat(14);
+    await fs.mkdirp(base);
+    const mounts: string[] = [];
+    for (let i = 0; i < 74; i++) {
+      const at = `${base}/mount-${i}`;
+      await fs.mkdirp(at);
+      mounts.push((await fs.mounts.bind(source, at, { readOnly: false })).id);
+    }
+    expect(
+      fs.mounts
+        .list()
+        .filter(({ type }) => type === "bind")
+        .map(({ id }) => id),
+    ).toEqual(mounts);
+    await fs.mkdirp("/fail-ack");
+    const error = await fs.mounts
+      .bind(source, "/fail-ack", { readOnly: false })
+      .catch((reason: unknown) => reason);
+    expect(error).toMatchObject({ errno: Errno.EIO });
+    const binds = fs.mounts.list().filter(({ type }) => type === "bind");
+    expect(binds).toHaveLength(mounts.length + 1);
+    expect(new TextDecoder().decode(binds.at(-1)?.at)).toBe("/fail-ack");
+    await source.close();
+  } finally {
+    await fs.dispose();
+  }
+});
+
+test("a failed bind acknowledgment refreshes the committed mount table before rejecting", async () => {
+  const fs = new SharedFilesystem({ storage: "memory", worker: fixture });
+  try {
+    await fs.mkdirp("/source");
+    await fs.mkdirp("/fail-ack");
+    await fs.writeFile("/source/present", "visible");
+    const source = await fs.root("/source");
+    const error = await fs.mounts
+      .bind(source, "/fail-ack", { readOnly: false })
+      .catch((reason: unknown) => reason);
+    expect(error).toMatchObject({ errno: Errno.EIO });
+    expect(await fs.readText("/fail-ack/present")).toBe("visible");
+    const mount = fs.mounts.list().find(({ type }) => type === "bind");
+    if (!mount) throw new Error("Committed bind missing from page mount table");
+    expect(new TextDecoder().decode(mount.at)).toBe("/fail-ack");
+    await fs.mounts.unmount(mount.id);
+    await source.close();
+  } finally {
+    await fs.dispose();
+  }
+});

@@ -1,8 +1,10 @@
 import { installVfsKernelWorker } from "../../vfs/worker/kernel-worker.js";
+import type { MountInfo } from "../../vfs/types.js";
 import type {
   Entry,
   KernelWorkerRequest,
   KernelWorkerResponse,
+  MountTableResult,
 } from "../../vfs/worker/protocol.js";
 
 const scope = self as unknown as Parameters<typeof installVfsKernelWorker>[0];
@@ -19,15 +21,30 @@ const worker = {
     if (reply.ok && replyTextUnits(reply.result) > 128 * 1024) {
       throw new DOMException("Injected reply size limit", "DataCloneError");
     }
+    if (reply.ok && replyMountBytes(reply.result) > 256 * 1024) {
+      throw new DOMException("Injected mount table size limit", "DataCloneError");
+    }
     scope.postMessage(message, transfer);
   },
 };
+
+function replyMountBytes(result: unknown): number {
+  const table = result as MountTableResult<unknown> | undefined;
+  const mounts =
+    Array.isArray(result) && result[0]?.at instanceof Uint8Array
+      ? (result as MountInfo[])
+      : table?.mounts;
+  return mounts?.reduce((sum, mount) => sum + mount.at.byteLength, 0) ?? 0;
+}
 installVfsKernelWorker(worker);
 
 scope.onmessage = (event: MessageEvent<KernelWorkerRequest>) => {
   const request = event.data;
   if (request.type === "lookup" && request.path === "/fail-send") failures.set(request.id, "final");
   if (request.type === "lookup" && request.path === "/fail-all") failures.set(request.id, "all");
+  if (request.type === "rootOpen" && request.path === "/ref-leak")
+    failures.set(request.id, "final");
+  if (request.type === "mountBind" && request.at === "/fail-ack") failures.set(request.id, "final");
   worker.onmessage?.(event);
 };
 

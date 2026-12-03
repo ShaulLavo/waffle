@@ -18,6 +18,8 @@ import type {
   VolumeId,
 } from "../types.js";
 import {
+  REPLY_SEND_FAILED,
+  ReplySendError,
   UnsupportedFormatError,
   type AdmittedGuestLane,
   type Entry,
@@ -141,15 +143,17 @@ export class VfsWorkerHostClient {
     for (const m of config.mounts) {
       if (m.opfsPort) transfer.push(m.opfsPort);
     }
-    const ready = client.call({ type: "init", config }, transfer).then(
-      (mounts) => {
-        client.mountTable = mounts as readonly MountInfo[];
-      },
-      (err: unknown) => {
-        if (ownsWorker) worker.terminate();
-        throw err;
-      },
-    );
+    const ready = client
+      .callPaged<MountInfo[]>({ type: "init", config }, appendPage, transfer)
+      .then(
+        (mounts) => {
+          client.mountTable = mounts;
+        },
+        (err: unknown) => {
+          if (ownsWorker) worker.terminate();
+          throw err;
+        },
+      );
     return { client, ready };
   }
 
@@ -311,9 +315,7 @@ export class VfsWorkerHostClient {
   }
 
   listFiles(path: string): Promise<readonly string[]> {
-    return this.callPaged<string[]>({ type: "listFiles", path }, (paths, page) => {
-      for (const path of page) paths.push(path);
-    });
+    return this.callPaged<string[]>({ type: "listFiles", path }, appendPage);
   }
 
   readlink(path: string): Promise<string> {
@@ -422,7 +424,7 @@ export class VfsWorkerHostClient {
   }
 
   sync(): Promise<readonly SyncResult[]> {
-    return this.call({ type: "sync" }) as Promise<readonly SyncResult[]>;
+    return this.callPaged<SyncResult[]>({ type: "sync" }, appendPage);
   }
 
   /** Cancel every workspace lock the kernel waits on, so a disposal drain cannot join one. */
@@ -506,9 +508,23 @@ export class VfsWorkerHostClient {
   }
 
   private async mountCall(body: DistributiveOmit<KernelWorkerRequest, "id">): Promise<MountInfo> {
-    const result = (await this.call(body)) as MountTableResult<MountInfo>;
+    const result = await this.callPaged<MountTableResult<MountInfo> & { mounts: MountInfo[] }>(
+      body,
+      (table, page) => appendPage(table.mounts, page.mounts),
+    ).catch(async (error: unknown) => {
+      if (error instanceof ReplySendError) await this.refreshMountTable();
+      throw error;
+    });
     this.mountTable = result.mounts;
     return result.value;
+  }
+
+  private async refreshMountTable(): Promise<void> {
+    try {
+      this.mountTable = await this.callPaged<MountInfo[]>({ type: "mountList" }, appendPage);
+    } catch {
+      this.fail(new VfsOwnerLostError("Could not reconcile the filesystem worker mount table"));
+    }
   }
 
   private handleOf(value: unknown): number {
@@ -617,9 +633,10 @@ export class VfsWorkerHostClient {
   private async callPaged<T>(
     body: DistributiveOmit<KernelWorkerRequest, "id">,
     append: (result: T, page: T) => void,
+    transfer: Transferable[] = [],
   ): Promise<T> {
     let result: T | undefined;
-    const last = (await this.call(body, [], (value) => {
+    const last = (await this.call(body, transfer, (value) => {
       const page = value as T;
       if (result !== undefined) {
         append(result, page);
@@ -664,8 +681,13 @@ function isolate(callback: () => void): void {
 
 function decodeWorkerError(msg: Extract<KernelWorkerResponse, { readonly ok: false }>): Error {
   if (msg.code === "UNSUPPORTED_FORMAT") return new UnsupportedFormatError(msg.message);
+  if (msg.code === REPLY_SEND_FAILED) return new ReplySendError(msg.message);
   if (msg.errno !== undefined) return new VfsErrnoError(msg.errno as ErrnoCode, msg.message);
   return new Error(msg.message);
+}
+
+function appendPage<T>(entries: T[], page: readonly T[]): void {
+  for (const entry of page) entries.push(entry);
 }
 
 /** Copy only the options a caller set, so absent keys never cross the Worker boundary. */
