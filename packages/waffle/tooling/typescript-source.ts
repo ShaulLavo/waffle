@@ -21,13 +21,37 @@ export function findHandwrittenJavaScript(
 export function fileUrlPathnameLines(source: string, path: string): number[] {
   const file = ts.createSourceFile(path, source, ts.ScriptTarget.Latest, true);
   const lines: number[] = [];
+  const fileUrls = new Set<string>();
+  function isFileUrl(node: ts.Node): boolean {
+    if (!ts.isNewExpression(node) || node.expression.getText(file) !== "URL") return false;
+    const args = node.arguments;
+    if (!args || args.length !== 2) return false;
+    const first = args[0];
+    const base = args[1];
+    if (!first || !base) return false;
+    if (ts.isStringLiteral(first) && /^[a-z][a-z0-9+.-]*:/i.test(first.text)) return false;
+    return (
+      base.getText(file) === "import.meta.url" ||
+      base.getText(file).startsWith("import.meta.resolve(")
+    );
+  }
+  function collect(node: ts.Node): void {
+    if (
+      ts.isVariableDeclaration(node) &&
+      ts.isIdentifier(node.name) &&
+      node.initializer &&
+      isFileUrl(node.initializer)
+    )
+      fileUrls.add(node.name.text);
+    ts.forEachChild(node, collect);
+  }
+  collect(file);
   function visit(node: ts.Node): void {
     if (
       ts.isPropertyAccessExpression(node) &&
       node.name.text === "pathname" &&
-      ts.isNewExpression(node.expression) &&
-      node.expression.expression.getText(file) === "URL" &&
-      node.expression.arguments?.some((arg) => arg.getText(file) === "import.meta.url")
+      (isFileUrl(node.expression) ||
+        (ts.isIdentifier(node.expression) && fileUrls.has(node.expression.text)))
     ) {
       lines.push(file.getLineAndCharacterOfPosition(node.getStart(file)).line + 1);
     }
@@ -37,25 +61,18 @@ export function fileUrlPathnameLines(source: string, path: string): number[] {
   return lines;
 }
 
+function readExisting(path: string): string | undefined {
+  try {
+    return readFileSync(path, "utf8");
+  } catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "ENOENT") return undefined;
+    throw error;
+  }
+}
+
 if (import.meta.main) {
   const repository = resolve(import.meta.dir, "../../..");
-  const sources = execFileSync(
-    "git",
-    ["ls-files", "--cached", "--others", "--exclude-standard", "-z", "--", "*.ts", "*.tsx"],
-    { cwd: repository, encoding: "utf8" },
-  )
-    .split("\0")
-    .filter(Boolean);
-  const urlPaths = sources.flatMap((path) =>
-    fileUrlPathnameLines(readFileSync(resolve(repository, path), "utf8"), path).map(
-      (line) => `${path}:${line}`,
-    ),
-  );
-  if (urlPaths.length) {
-    console.error(`Use fileURLToPath for filesystem paths:\n${urlPaths.join("\n")}`);
-    process.exitCode = 1;
-  }
-  const output = execFileSync(
+  const paths = execFileSync(
     "git",
     [
       "ls-files",
@@ -64,18 +81,32 @@ if (import.meta.main) {
       "--exclude-standard",
       "-z",
       "--",
+      "*.ts",
+      "*.tsx",
       "*.js",
       "*.mjs",
       "*.cjs",
     ],
     { cwd: repository, encoding: "utf8" },
-  );
-  const forbidden = findHandwrittenJavaScript(output.split("\0").filter((path) => path.length > 0));
+  )
+    .split("\0")
+    .filter(Boolean);
+  const urlPaths = paths
+    .filter((path) => /\.tsx?$/.test(path))
+    .flatMap((path) => {
+      const source = readExisting(resolve(repository, path));
+      return source === undefined
+        ? []
+        : fileUrlPathnameLines(source, path).map((line) => `${path}:${line}`);
+    });
+  if (urlPaths.length) {
+    console.error(`Use fileURLToPath for filesystem paths:\n${urlPaths.join("\n")}`);
+    process.exitCode = 1;
+  }
+  const forbidden = findHandwrittenJavaScript(paths);
   if (forbidden.length > 0) {
     console.error(
-      `Handwritten JavaScript is not allowed. Convert these files to TypeScript:\n${forbidden
-        .map((path) => `- ${path}`)
-        .join("\n")}`,
+      `Handwritten JavaScript is not allowed. Convert these files to TypeScript:\n${forbidden.map((path) => `- ${path}`).join("\n")}`,
     );
     process.exitCode = 1;
   } else {

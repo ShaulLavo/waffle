@@ -469,8 +469,8 @@ async function pageRunnerConsumer(directory: string): Promise<void> {
     "-e",
     `
     import { PlaywrightDriver } from "@waffle-os/runtime/testing/page-runner/playwright";
-    const path = import.meta.resolve("playwright");
-    if (!path.startsWith("file://" + process.cwd() + "/node_modules/")) throw new Error("Playwright ancestor leak " + path);
+    const path = Bun.fileURLToPath(import.meta.resolve("playwright"));
+    if (!path.startsWith(process.cwd() + "/node_modules/")) throw new Error("Playwright ancestor leak " + path);
     if (typeof PlaywrightDriver !== "function") throw new Error("missing explicit driver");
   `,
   ]);
@@ -531,7 +531,7 @@ const bootstrapLookupScript = `
   });
   host.mount({ stack: [], use() {} });
   const installed = import.meta.resolve("@waffle-os/runtime/testing/page-runner/framework");
-  const packageRoot = new URL(installed).pathname.replace(/\\/(?:dist\\/)?testing\\/page-runner\\/framework\\.(?:js|ts)$/, "");
+  const packageRoot = Bun.fileURLToPath(installed).replace(/\\/(?:dist\\/)?testing\\/page-runner\\/framework\\.(?:js|ts)$/, "");
   const bootstrap = (await readFile(join(packageRoot, "dist/testing/page-runner/framework-bootstrap.js"), "utf8")).replaceAll("</script", "<\\\\/script");
   let html = "";
   await host.run(async (registerClose) => {

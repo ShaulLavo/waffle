@@ -95,6 +95,10 @@ export async function prepareDiffutilsSource() {
   }
 }
 
+function shellQuote(value: string): string {
+  return "'" + value.replaceAll("'", "'\\''") + "'";
+}
+
 export async function buildDiffutils(options: DiffutilsBuildOptions = {}) {
   const prepare = options.prepare ?? prepareDiffutilsSource;
   const execute = options.execute ?? execFileSync;
@@ -104,9 +108,9 @@ export async function buildDiffutils(options: DiffutilsBuildOptions = {}) {
   await prepare();
   const config = configuration(familyRecipe, { commandCwd: true });
   const inherited = environment(familyRecipe, ".build/diffutils", { commandCwd: true });
-  const targetFlags = `--target=${wasiTarget} --sysroot=${config.sysroot}`;
-  const ldFlags = [targetFlags, "-Wl,--max-memory=268435456"]
-    .concat(config.cLinkFlags, [
+  const compiler = [shellQuote(config.linker), `--target=${wasiTarget}`, shellQuote(`--sysroot=${config.sysroot}`)].join(" ");
+  const ldFlags = ["-Wl,--max-memory=268435456"]
+    .concat(config.cLinkFlags.map(shellQuote), [
       "-lwasi-emulated-mman",
       "-lwasi-emulated-signal",
       "-lwasi-emulated-process-clocks",
@@ -114,8 +118,8 @@ export async function buildDiffutils(options: DiffutilsBuildOptions = {}) {
     .join(" ");
   const env = {
     ...inherited,
-    CC: config.linker,
-    CFLAGS: `${targetFlags} -Oz -D_WASI_EMULATED_MMAN -D_WASI_EMULATED_SIGNAL -D_WASI_EMULATED_PROCESS_CLOCKS`,
+    CC: compiler,
+    CFLAGS: `-Oz -D_WASI_EMULATED_MMAN -D_WASI_EMULATED_SIGNAL -D_WASI_EMULATED_PROCESS_CLOCKS`,
     LDFLAGS: ldFlags,
   };
   mkdirSync(buildDirectory, { recursive: true });
