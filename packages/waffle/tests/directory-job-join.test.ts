@@ -3,6 +3,7 @@ import { TaggedCells, controlLoad } from "../proc/control.js";
 import {
   confirmDirectoryProcess,
   directoryCapacity,
+  directoryJob,
   directorySlots,
   findDirectoryProcess,
   reserveDirectoryProcess,
@@ -19,27 +20,32 @@ import {
 import { DescriptorTable } from "../core/descriptors.js";
 import { createWorkerPipeCodec } from "../proc/worker-pipes.js";
 
-/** Pause a reservation synchronously at the first load of the marker cell. `live` matches
- * only validity-checked views, which skip the job lookup's help scan. `after` resumes the
- * race once the load has returned its value instead of before the load runs. */
-function pauseAtLoad(
-  marker: TaggedCells,
-  race: () => void,
-  reserve: () => void,
-  { live = false, after = false } = {},
-): void {
+interface LoadStep {
+  readonly marker: TaggedCells;
+  readonly race?: () => void;
+  /** Match only validity-checked views, which skip the job lookup's help scan. */
+  readonly live?: boolean;
+  /** Resume the race once the load has returned its value, not before the load runs. */
+  readonly after?: boolean;
+}
+
+function matchesStep(cells: TaggedCells, step: LoadStep | undefined): step is LoadStep {
+  if (!step || cells.buffer !== step.marker.buffer) return false;
+  return cells.byteOffset === step.marker.byteOffset && (!step.live || cells.validity !== undefined);
+}
+
+/** Run a reservation with ordered one-shot pauses. Only the next step is armed, and it fires
+ * synchronously at its marker's first matching load. Returns how many steps fired. */
+function pauseAtLoads(steps: readonly LoadStep[], reserve: () => void): number {
   const load = TaggedCells.prototype.load;
-  let armed = true;
+  let next = 0;
   TaggedCells.prototype.load = function (this: TaggedCells, index?: number): number {
-    const hit =
-      armed &&
-      this.buffer === marker.buffer &&
-      this.byteOffset === marker.byteOffset &&
-      (!live || this.validity !== undefined);
-    if (hit) armed = false;
-    if (hit && !after) race();
+    const step = steps[next];
+    if (!matchesStep(this, step)) return load.call(this, index);
+    next++;
+    if (!step.after) step.race?.();
     const value = load.call(this, index);
-    if (hit && after) race();
+    if (step.after) step.race?.();
     return value;
   };
   try {
@@ -47,7 +53,17 @@ function pauseAtLoad(
   } finally {
     TaggedCells.prototype.load = load;
   }
-  expect(armed).toBe(false);
+  return next;
+}
+
+/** Pause a reservation synchronously at the first load of the marker cell. */
+function pauseAtLoad(
+  marker: TaggedCells,
+  race: () => void,
+  reserve: () => void,
+  { live = false, after = false } = {},
+): void {
+  expect(pauseAtLoads([{ marker, race, live, after }], reserve)).toBe(1);
 }
 
 /** Row allocation scans every published job's pending count before it claims a process row.
@@ -56,13 +72,13 @@ function duringAllocation(marker: TaggedCells, race: () => void, reserve: () => 
   pauseAtLoad(marker, race, reserve);
 }
 
-function rootClient(
-  root: WorkerProcessTransport,
+function processClient(
+  transport: WorkerProcessTransport,
   descriptors: DescriptorTable,
   posted: unknown[] = [],
 ) {
   return new WorkerProcessClient({
-    transport: root,
+    transport,
     descriptors,
     codec: createWorkerPipeCodec(),
     postMessage(message) {
@@ -83,7 +99,7 @@ function thrown(attempt: () => unknown): ProcessError {
 
 /** Spawn through the worker entry point and require a refusal that publishes nothing. */
 function refusedWorkerSpawn(
-  root: WorkerProcessTransport,
+  caller: WorkerProcessTransport,
   job: number,
   around: (spawn: () => void) => void = (spawn) => spawn(),
 ): ProcessError {
@@ -92,9 +108,9 @@ function refusedWorkerSpawn(
   let error: ProcessError | undefined;
   try {
     const request = { executable: "next", argv: [], env: {}, cwd: "/", job, fds: [] };
-    const client = rootClient(root, descriptors, posted);
+    const client = processClient(caller, descriptors, posted);
     around(() => {
-      error = thrown(() => client.spawn(root.pid, request));
+      error = thrown(() => client.spawn(caller.pid, request));
     });
     expect(posted).toEqual([]);
     return error!;
@@ -118,7 +134,7 @@ test("a spawn that fails allocation never makes its job look occupied to a nonbl
   const bystander = { ...root, ...reserveDirectoryProcess(root, 3, root.pid, 3, root.pid) };
   const leaderState = workerProcessState(leader);
   const descriptors = new DescriptorTable();
-  const client = rootClient(root, descriptors);
+  const client = processClient(root, descriptors);
   let waited: ProcessExit | null | undefined;
   try {
     expect(directorySlots(root.directory)).toHaveLength(3);
@@ -156,12 +172,13 @@ test("a caller-fatal job that closes while the spawn allocates is refused at the
     ...reserveDirectoryProcess(owner, 3, owner.pid, 3, owner.pid, undefined, true, "caller-fatal"),
   };
   const leaderState = workerProcessState(leader);
+  // The root joins, because the closure's SIGKILL would make a member caller report its exit.
   duringAllocation(
     workerProcessState(owner).jobPending,
     () => claimOutcome(workerProcessState(owner).signals.outcome, { kind: "signaled", code: 9 }),
     () =>
       expect(() =>
-        reserveDirectoryProcess(leader, 4, leader.pid, 3, owner.pid, leaderState.jobSlot),
+        reserveDirectoryProcess(root, 4, root.pid, 3, owner.pid, leaderState.jobSlot),
       ).toThrow("owned job is closing"),
   );
   expect(controlLoad(leaderState.jobPending)).toBe(1);
@@ -222,7 +239,7 @@ test("a known job collected while the spawn allocates is reported as a collected
   const descriptors = new DescriptorTable();
   let waited: ProcessExit | null | undefined;
   try {
-    const owner = rootClient(root, descriptors);
+    const owner = processClient(root, descriptors);
     const error = refusedWorkerSpawn(root, 2, (spawn) =>
       duringAllocation(
         workerProcessState(bystander).jobPending,
@@ -237,6 +254,102 @@ test("a known job collected while the spawn allocates is reported as a collected
     expect(waited).toMatchObject({ kind: "exited", code: 0 });
     expect(error.errno).toBe(ProcessErrno.CHILD);
     expect(error.message).toBe("unknown or collected job");
+  } finally {
+    descriptors.dispose();
+  }
+});
+
+test("a caller that dies before its target job is collected reports its own exit", () => {
+  const root = createWorkerProcessTransport({ capacity: 5 });
+  const caller = { ...root, ...reserveDirectoryProcess(root, 2, root.pid, 2, root.pid) };
+  const target = { ...root, ...reserveDirectoryProcess(root, 3, root.pid, 3, root.pid) };
+  const bystander = { ...root, ...reserveDirectoryProcess(root, 4, root.pid, 4, root.pid) };
+  const descriptors = new DescriptorTable();
+  let waited: ProcessExit | null | undefined;
+  try {
+    const owner = processClient(root, descriptors);
+    const error = refusedWorkerSpawn(caller, 3, (spawn) =>
+      duringAllocation(
+        workerProcessState(bystander).jobPending,
+        () => {
+          // The caller is killed first. Only then is the target job emptied and collected.
+          claimOutcome(workerProcessState(caller).signals.outcome, { kind: "signaled", code: 9 });
+          confirmExit(target);
+          waited = owner.waitJob(root.pid, 3);
+        },
+        spawn,
+      ),
+    );
+    expect(waited).toMatchObject({ kind: "exited", code: 0 });
+    expect(error.errno).toBe(ProcessErrno.SRCH);
+    expect(error.message).toBe("process has exited");
+  } finally {
+    descriptors.dispose();
+  }
+});
+
+/** A caller-fatal job whose owner the root can kill, confirm and collect mid-sweep. */
+function unrelatedCallerFatalJob(root: WorkerProcessTransport, pid: number) {
+  const owner = { ...root, ...reserveDirectoryProcess(root, pid, root.pid, pid, root.pid) };
+  const member = {
+    ...root,
+    ...reserveDirectoryProcess(owner, pid + 1, pid, pid + 1, pid, undefined, true, "caller-fatal"),
+  };
+  const memberState = workerProcessState(member);
+  return {
+    owner,
+    memberPending: memberState.jobPending,
+    lifetime: directoryJob(root.directory, memberState.jobSlot).lifetime,
+    /** Another worker's sweep settles the job to closing, then the root consumes its owner. */
+    collectOwner(client: WorkerProcessClient) {
+      claimOutcome(workerProcessState(owner).signals.outcome, { kind: "signaled", code: 9 });
+      confirmDirectoryProcess(owner);
+      expect(client.wait(root.pid, pid)).toMatchObject({ kind: "signaled" });
+    },
+  };
+}
+
+test("a lifetime sweep tolerates another sweep settling a job and collecting its owner", () => {
+  const root = createWorkerProcessTransport({ capacity: 3 });
+  const unrelated = unrelatedCallerFatalJob(root, 2);
+  const descriptors = new DescriptorTable();
+  try {
+    const client = processClient(root, descriptors);
+    // The paused sweep has sampled lifetime 1 when the owner is settled and collected.
+    pauseAtLoad(
+      unrelated.lifetime,
+      () => unrelated.collectOwner(client),
+      () => settleDirectoryJobLifetimes(root.directory),
+      { after: true },
+    );
+    expect(controlLoad(unrelated.lifetime)).toBe(3);
+  } finally {
+    descriptors.dispose();
+  }
+});
+
+test("a full directory keeps EAGAIN while an unrelated caller-fatal owner is collected", () => {
+  const root = createWorkerProcessTransport({ capacity: 4 });
+  const target = { ...root, ...reserveDirectoryProcess(root, 2, root.pid, 2, root.pid) };
+  const unrelated = unrelatedCallerFatalJob(root, 3);
+  expectFullDirectory(root);
+  const descriptors = new DescriptorTable();
+  let fired = 0;
+  try {
+    const client = processClient(root, descriptors);
+    const error = refusedWorkerSpawn(root, 2, (spawn) => {
+      fired = pauseAtLoads(
+        [
+          // Arm only once the allocator has scanned, so the first admission sweep passes.
+          { marker: unrelated.memberPending },
+          { marker: unrelated.lifetime, after: true, race: () => unrelated.collectOwner(client) },
+        ],
+        spawn,
+      );
+    });
+    expect(fired).toBeGreaterThanOrEqual(1);
+    expect(error.errno).toBe(ProcessErrno.AGAIN);
+    expect(controlLoad(workerProcessState(target).jobPending)).toBe(1);
   } finally {
     descriptors.dispose();
   }

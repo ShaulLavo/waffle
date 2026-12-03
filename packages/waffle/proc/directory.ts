@@ -614,6 +614,33 @@ function checkDirectoryJobJoinable(
     refuseCompletedDirectoryJob(controlLoad(existing.pending));
   });
 }
+type DirectoryCaller = ReturnType<typeof directoryState> | undefined;
+function directoryCallerExited(caller: DirectoryCaller): boolean {
+  if (!caller) return false;
+  try {
+    return readOutcome(caller.signals.outcome) !== null;
+  } catch (error) {
+    if (isCollectedProcess(error)) return true;
+    throw error;
+  }
+}
+/** An early join would have pinned the job, so the reservation would have succeeded and the
+ * worker's final admission would have reported a caller that had already died. Keep that order
+ * at the join. */
+function lateDirectoryJobRefusal(caller: DirectoryCaller, check: () => void): void {
+  try {
+    knownDirectoryJob(check);
+  } catch (error) {
+    const refused = error instanceof ProcessError && error.errno === ProcessErrno.CHILD;
+    if (!refused || !directoryCallerExited(caller)) throw error;
+    throw new ProcessError(ProcessErrno.SRCH, "process has exited", { cause: error });
+  }
+}
+/** The target's own terminal state, without a directory-wide lifetime sweep. */
+function refuseTerminalDirectoryJob(existing: ReturnType<typeof directoryJob>): void {
+  refuseClosingDirectoryJob(existing);
+  refuseCompletedDirectoryJob(controlLoad(existing.pending));
+}
 /** Capacity is retryable only while the target job can still accept the member. A job that
  * became terminal after the first check keeps its ECHILD over a full directory. */
 function allocateDirectoryMember(
@@ -625,7 +652,7 @@ function allocateDirectoryMember(
     return allocate(directory, pid);
   } catch (error) {
     const full = error instanceof ProcessError && error.errno === ProcessErrno.AGAIN;
-    if (existing && full) checkDirectoryJobJoinable(directory, existing);
+    if (existing && full) knownDirectoryJob(() => refuseTerminalDirectoryJob(existing));
     throw error;
   }
 }
@@ -634,8 +661,9 @@ function allocateDirectoryMember(
 function joinDirectoryJob(
   directory: SharedArrayBuffer,
   existing: ReturnType<typeof directoryJob>,
+  caller: DirectoryCaller,
 ): void {
-  knownDirectoryJob(() => {
+  lateDirectoryJobRefusal(caller, () => {
     // Check here, after row allocation, so a job that closed meanwhile is still refused.
     checkDirectoryJobAdmission(directory, existing);
     for (;;) {
@@ -734,7 +762,7 @@ function reserveDirectoryProcessIntent(
     atomicsStore(raw, IMAGE_ADMISSION, packedControl(pid, 1));
     atomicsStore(raw, 5, BigInt(pid) << 3n);
     // Last fallible step. Nothing after the count increment can throw, so it needs no undo.
-    if (existing) joinDirectoryJob(handle.directory, existing);
+    if (existing) joinDirectoryJob(handle.directory, existing, parent);
     // A new job stays private until its leader owns an initialized process row.
     // No fallible allocation remains once other workers can join the published job.
     if (created) atomicsStore(created.raw, 0, packedControl(job, 1));
@@ -772,6 +800,8 @@ function settleJobLifetime(directory: SharedArrayBuffer, slot: number): boolean 
     const group = directoryJob(directory, slot);
     if (controlLoad(group.lifetime) !== 1) return false;
     const owner = find(directory, group.ownerPid);
+    // A concurrent sweep can settle the job and let its owner be collected after our sample.
+    if (!owner && controlLoad(group.lifetime) !== 1) return false;
     if (!owner) throw new Error("owned job lost its owner identity");
     const outcome = readOutcome(directoryState(owner).signals.outcome);
     if (!outcome) return false;
@@ -813,6 +843,9 @@ export function checkDirectoryJobAdmission(
   group: ReturnType<typeof directoryJob>,
 ): void {
   settleDirectoryJobLifetimes(directory);
+  refuseClosingDirectoryJob(group);
+}
+function refuseClosingDirectoryJob(group: ReturnType<typeof directoryJob>): void {
   if (controlLoad(group.lifetime) === 3)
     throw new ProcessError(ProcessErrno.CHILD, "owned job is closing");
 }
