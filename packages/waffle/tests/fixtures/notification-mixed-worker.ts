@@ -1,3 +1,7 @@
+// Must load first, before any runtime module captures Atomics.wait.
+import { recordedWaits } from "./record-atomics-wait.js";
+import { deadlineFailure, type DeadlineCall } from "./deadline-wait-check.js";
+import { atomicsWait } from "../../proc/intrinsics.js";
 import {
   captureProcessObserver,
   acquireObservedProcess,
@@ -173,19 +177,42 @@ async function run(
     set.wait(set.sample(), Infinity);
     check(performance.now() - fallbackStart < 250, "uncovered fallback parked indefinitely");
     set.setProcessSubscriptions([{ kind: 0, id: fd }]);
+    // The deadline check reads the runtime's native waits; prove they reach the recorder.
+    const probe = recordedWaits.length;
+    atomicsWait(new Int32Array(new SharedArrayBuffer(4)), 0, 1, 0);
+    check(recordedWaits.length === probe + 1, "runtime Atomics.wait bypassed the recorder");
     // Earlier parked news can leave an unread Data record on the first handle.
     const deadlineHandle = network.fetch('{"url":"https://deadline.invalid"}');
     const deadline = performance.now() + 140;
     let sample = set.sample();
     globalThis.postMessage({ stage: { deadline: deadlineHandle } });
+    // Each native wait must ask only for the time left before the absolute deadline. How late the
+    // OS then wakes the Worker is not checked: macOS Chromium overshot by up to 130 ms.
+    // A no-wait "not-equal" is accepted when a sample taken after the call shows a change. In
+    // "timer" mode the page writes Data right after the Head that wakes this loop, so that later
+    // sample can show Data even after a false "not-equal"; the "held" and "head-early" modes
+    // publish nothing during the retries, so they decide that case deterministically.
     let turns = 0;
     while (performance.now() < deadline) {
-      set.wait(sample, deadline);
+      const first = recordedWaits.length;
+      const startedAt = performance.now();
+      const result = set.wait(sample, deadline);
+      const returnedAt = performance.now();
+      const call: DeadlineCall = {
+        startedAt,
+        observed: sample,
+        result,
+        returnedAt,
+        after: set.sample(),
+        disposed: set.disposed,
+        waits: recordedWaits.slice(first),
+      };
+      const failure = deadlineFailure(deadline, [call]);
+      if (failure) throw new Error(failure);
       network.poll(0);
       sample = set.sample();
       turns++;
     }
-    check(performance.now() - deadline < 60, "absolute deadline restarted after an early wake");
     check(turns < 8, "quiet wait repeatedly rescanned");
     globalThis.postMessage({ stage: "deadline-complete" });
     check(Atomics.wait(request.gate, 0, 0, 1500) !== "timed-out", "deadline source missing");
