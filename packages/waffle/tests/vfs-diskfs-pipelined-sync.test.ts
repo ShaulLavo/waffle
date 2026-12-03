@@ -599,4 +599,30 @@ describe("diskfs pipelined sync: root barriers run off the mutation path", () =>
     const caller = { pid: 1, uid: 0, gid: 0, umask: 0 };
     expect(await errnoOf(reopened.getattr(caller, ino))).toBe(Errno.ENOENT);
   });
+
+  test("a sync whose epoch rolled back fails at once, not after a later publication", async () => {
+    const disk = new HeldBarrierDisk();
+    const { driver, root } = await mount(disk);
+    await writeText(root, "a.txt", "a1");
+    disk.holding = true;
+    const first = driver.sync(0n);
+    await disk.barrierHeld();
+    await writeText(root, "b.txt", "b1");
+    const second = track(driver.sync(0n));
+    await drainMicrotasks();
+    const failsB = driver.rotateFallbackSlot();
+    const later = driver.rotateFallbackSlot();
+    // The first rotation's freeze of B fails before its barrier; the second rotation's is held.
+    disk.failBatchAt = disk.batches + 1;
+    disk.holdPublishAt = disk.publishes + 1;
+    disk.releaseBarriers();
+    await first;
+    expect(await errnoOf(failsB)).toBe(Errno.EIO);
+    await disk.barrierHeld();
+    await drainMicrotasks();
+    expect(second.settled()).toBe(true);
+    expect(await errnoOf(second.promise)).toBe(Errno.EIO);
+    disk.releaseBarriers();
+    await later;
+  });
 });

@@ -532,7 +532,6 @@ export class DiskfsDriver implements FilesystemDriver {
    */
   private unlessRetired(turn: Promise<SyncStep>, target: Epoch | undefined): Promise<SyncStep> {
     if (!target) return turn;
-    turn.catch(() => undefined);
     const join: SyncStep = { kind: "join", epoch: target };
     return Promise.race([turn, target.retired.then(() => join)]);
   }
@@ -579,12 +578,17 @@ export class DiskfsDriver implements FilesystemDriver {
     };
   }
 
-  /** Off the chain: a failed epoch rolls back on the chain before the caller sees the error. */
+  /**
+   * Off the chain. A failed barrier still needs its rollback, which runs on the chain before the
+   * caller sees the error; an epoch a pre-barrier failure discarded has already rolled back.
+   */
   private async awaitEpoch(epoch: Epoch): Promise<CommitReceipt> {
     try {
       return await epoch.outcome;
     } catch (err) {
-      await this.runSerializedCommit(async () => this.rollbackIfFaulted());
+      if (this.faultRollbackPending) {
+        await this.runSerializedCommit(async () => this.rollbackIfFaulted());
+      }
       throw err;
     }
   }
