@@ -18,7 +18,10 @@ test.skipIf(process.env.CONTINUITY_LOCK_CONTROLS !== "1")(
       const browser = await lifecycle.launch("chromium");
       const page = await browser.newPage();
       await navigateTestPage(page, origin);
-      await waitForPageCondition(page, "typeof window.__runContinuityControls === 'function'");
+      await waitForPageCondition(
+        page,
+        () => typeof Reflect.get(window, "__runContinuityControls") === "function",
+      );
       const labels: unknown = await page.evaluate("window.__runContinuityControls()");
       expect(Array.isArray(labels) && labels.length).toBe(12);
       console.log(JSON.stringify({ continuityControls: labels }));

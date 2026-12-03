@@ -1,37 +1,21 @@
-import type { JSHandle, Page } from "playwright";
+import type { Page } from "playwright";
 
 type WaitTarget = Pick<Page, "waitForFunction">;
 type WaitOptions = { timeout?: number; polling?: number | "raf" };
 
 /**
- * `never` for a Promise return. Playwright's `waitForFunction` settles a Promise-returning
- * predicate once and never polls it, so async page state goes through `untilObserved` instead.
- */
-type NotPromise<R> = R extends PromiseLike<unknown> ? never : R;
-
-/**
  * The only direct `waitForFunction` caller. Playwright polls the predicate in the page until it
- * returns a truthy value; the predicate's type must not return a Promise.
+ * returns true. The predicate must return a boolean: Playwright settles a Promise, or any other
+ * truthy object, on the first call instead of polling. Async page state goes through
+ * `untilObserved`.
  */
-export function waitForPageCondition<R, Arg = undefined>(
+export async function waitForPageCondition<Arg = undefined>(
   page: WaitTarget,
-  predicate: (arg: Arg) => NotPromise<R>,
+  predicate: (arg: Arg) => boolean,
   arg?: Arg,
   options?: WaitOptions,
-): Promise<JSHandle<R>>;
-export function waitForPageCondition(
-  page: WaitTarget,
-  expression: string,
-  arg?: undefined,
-  options?: WaitOptions,
-): Promise<JSHandle<unknown>>;
-export function waitForPageCondition(
-  page: WaitTarget,
-  predicate: string | ((arg: unknown) => unknown),
-  arg?: unknown,
-  options?: WaitOptions,
-): Promise<JSHandle<unknown>> {
-  return page.waitForFunction(predicate, arg, options);
+): Promise<void> {
+  await page.waitForFunction(predicate as (arg: unknown) => boolean, arg, options);
 }
 
 class Expired extends Error {}
@@ -39,6 +23,7 @@ class Expired extends Error {}
 function withinDeadline<T>(sample: Promise<T>, remainingMs: number): Promise<T> {
   // Page teardown settles an abandoned sample; its late result or rejection is not observed.
   void sample.catch(() => {});
+  if (remainingMs <= 0) return Promise.reject(new Expired());
   let timer: ReturnType<typeof setTimeout> | undefined;
   const expiry = new Promise<never>((_resolve, reject) => {
     timer = setTimeout(() => reject(new Expired()), remainingMs);
@@ -47,24 +32,28 @@ function withinDeadline<T>(sample: Promise<T>, remainingMs: number): Promise<T> 
 }
 
 /**
- * Polls async page state from the test host until `check` resolves true. Every sample races the
- * one deadline, and a sample that settles at or after the deadline fails instead of passing.
+ * Polls async page state from the test host until `check` resolves true. Each sample races the
+ * time left on one deadline, measured after the sample starts, and a sample that settles at or
+ * after the deadline fails instead of passing. `now` is injectable for deterministic tests.
  */
 export async function untilObserved(
   check: () => Promise<boolean>,
   label: string,
   capMs = 30_000,
+  now: () => number = Date.now,
 ): Promise<void> {
-  const deadline = performance.now() + capMs;
+  const deadline = now() + capMs;
   const expired = () => new Error(`${label} not observed within ${capMs} ms`);
   for (;;) {
-    const remaining = deadline - performance.now();
-    if (remaining <= 0) throw expired();
-    const observed = await withinDeadline(check(), remaining).catch((error: unknown) => {
+    if (now() >= deadline) throw expired();
+    const sample = check();
+    const observed = await withinDeadline(sample, deadline - now()).catch((error: unknown) => {
       throw error instanceof Expired ? expired() : error;
     });
-    if (performance.now() >= deadline) throw expired();
+    if (now() >= deadline) throw expired();
     if (observed) return;
-    await new Promise((resolve) => setTimeout(resolve, Math.min(16, deadline - performance.now())));
+    await new Promise((resolve) =>
+      setTimeout(resolve, Math.max(0, Math.min(16, deadline - now()))),
+    );
   }
 }

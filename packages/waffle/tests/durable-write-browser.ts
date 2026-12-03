@@ -21,8 +21,8 @@ function receipt(
 }
 
 async function captured(owner: Page): Promise<number> {
-  const capture = await waitForPageCondition(owner, () => window.durableWriteTest.generation());
-  const generation = await capture.jsonValue();
+  await waitForPageCondition(owner, () => Boolean(window.durableWriteTest.generation()));
+  const generation = await owner.evaluate(() => window.durableWriteTest.generation());
   assert.ok(generation !== undefined);
   return generation;
 }

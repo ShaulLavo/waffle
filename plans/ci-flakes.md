@@ -294,19 +294,32 @@ request queued, and the old cross-tab control still passed. The fixed waits retu
 about 1,012 ms with the request queued.
 
 `testing/page-wait.ts` is now the only direct caller of Playwright's `waitForFunction`.
-Its `waitForPageCondition` types the predicate's return as `never` when it is Promise-like,
-so `check:tooling` rejects named async functions, references and Promise-returning arrows
-(`tests/page-wait.test.ts` holds `@ts-expect-error` controls). `tests/wait-for-function-predicates.test.ts`
-parses every test, testing, tooling and script file with `oxc-parser` and rejects any other
-`waitForFunction` member call.
+Its `waitForPageCondition` takes only a `(arg) => boolean` predicate, so `check:tooling`
+rejects async functions, Promise-returning arrows, `unknown` results and string expressions
+(`tests/page-wait.test.ts` holds `@ts-expect-error` controls for each).
+`tests/wait-for-function-predicates.test.ts` parses every test, testing, tooling and script file
+that contains the name and rejects any identifier, member or computed key spelled
+`waitForFunction` outside `testing/page-wait.ts`.
+
+That repository scan first parsed all 1,452 files. Under a load average of about 33, it ran past
+Bun's 5 s default test timeout (1 of 19 runs of the unit set on head 13585721). It now parses
+only the files that contain the name (5 files, 16 ms against 1,164 ms at load 35) and has a
+60 s hang cap.
 
 ## Host-storage browser controls, 2026-12-03
 
-During PR 788's local gates (PC, load average about 12 to 45), `tests/page-runner/browser-controls-runner.ts`
-failed host-storage controls with `collector-failure` in 3 of 4 branch engine runs: Chromium
-`host-storage-pass`, `-ordinary`, `-delayed`, `-recovered` and `page-unresponsive` (`navigation
-timed out`), then WebKit `host-storage-late` (`Incorrect accepted ledger`) and later
-`host-storage-slot`. A different control failed each time. Base commit f64b564d passed both
+During PR 788's local gates (PC, load average about 12 to 45),
+`tests/page-runner/browser-controls-runner.ts` failed host-storage controls with
+`collector-failure` in 3 of 4 branch engine runs: Chromium `host-storage-pass`, `-ordinary`,
+`-delayed` and `-recovered`, then WebKit `host-storage-late` (`Incorrect accepted ledger`) and
+later `host-storage-slot`. A different control failed each time. Base commit f64b564d passed both
 engines once. These controls import none of the files PR 788 changes, and every framework
-control passed on both engines. Next step: run `host-storage` controls alone 20 times on one
+control passed on both engines. Next step: run the `host-storage` controls alone 20 times on one
 core and record the collector's first failure evidence.
+
+## Reporter page-unresponsive control, 2026-12-03
+
+In the same Chromium run, the separate reporter control `page-unresponsive` failed with
+`expected page-unresponsive, got [{"group":"list","category":"host","detail":"Error: navigation
+timed out"}]`. It runs through the reporter, not the host-storage controls, so reproducing it
+needs its own control filter.
