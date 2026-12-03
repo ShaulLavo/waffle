@@ -1,3 +1,5 @@
+// Must load first, before any runtime module captures Atomics.wait.
+import { waitTimeouts } from "./record-atomics-wait.js";
 import {
   captureProcessObserver,
   acquireObservedProcess,
@@ -179,13 +181,24 @@ async function run(
     let sample = set.sample();
     globalThis.postMessage({ stage: { deadline: deadlineHandle } });
     let turns = 0;
+    let parked = 0;
     while (performance.now() < deadline) {
+      const first = waitTimeouts.length;
+      const left = deadline - performance.now();
       set.wait(sample, deadline);
+      // Each park must ask only for the time left before the absolute deadline. How late the OS
+      // then wakes the Worker is not checked: macOS Chromium overshot by up to 130 ms.
+      const asked = waitTimeouts.slice(first);
+      check(
+        asked.every((timeout) => timeout <= left),
+        "absolute deadline restarted after an early wake",
+      );
+      parked += asked.length;
       network.poll(0);
       sample = set.sample();
       turns++;
     }
-    check(performance.now() - deadline < 60, "absolute deadline restarted after an early wake");
+    check(parked > 0, "deadline waits were not observed");
     check(turns < 8, "quiet wait repeatedly rescanned");
     globalThis.postMessage({ stage: "deadline-complete" });
     check(Atomics.wait(request.gate, 0, 0, 1500) !== "timed-out", "deadline source missing");
