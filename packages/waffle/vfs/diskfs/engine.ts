@@ -100,6 +100,7 @@ import {
 import {
   collectPinnedPendingPbns,
   hasActiveDiskRevision,
+  VersionedBlockMap,
   minPinnedAllocation,
   pinDiskRevision,
   readPinnedRevisionPages,
@@ -179,7 +180,7 @@ export class DiskfsDriver implements FilesystemDriver {
   private readonly dataCache = new Map<bigint, Uint8Array>();
   private readonly inodeCache = new DiskInodeCache();
   private readonly dataCacheLimit: number;
-  private readonly pendingBlocks = new Map<bigint, Uint8Array>();
+  private readonly pendingBlocks = new VersionedBlockMap();
   /**
    * Pending blocks of the epoch whose barrier is in flight. They stay readable in `pendingBlocks`
    * until the barrier lands, and are never rewritten or spilled meanwhile.

@@ -34,9 +34,42 @@ export type ReadPinnedDataBlock = (
   pinnedPending: ReadonlyMap<bigint, Uint8Array>,
 ) => Promise<Uint8Array>;
 
+/** A pending-block map that counts its mutations, so pins can share one snapshot between them. */
+export class VersionedBlockMap extends Map<bigint, Uint8Array> {
+  version = 0;
+  private snapshot: ReadonlyMap<bigint, Uint8Array> | undefined;
+  private snapshotVersion = -1;
+
+  override set(key: bigint, value: Uint8Array): this {
+    this.version++;
+    return super.set(key, value);
+  }
+
+  override delete(key: bigint): boolean {
+    this.version++;
+    return super.delete(key);
+  }
+
+  override clear(): void {
+    this.version++;
+    super.clear();
+  }
+
+  /** An immutable copy shared by every pin taken while the map is unchanged. */
+  frozenCopy(): ReadonlyMap<bigint, Uint8Array> {
+    if (this.snapshot && this.snapshotVersion === this.version) return this.snapshot;
+    this.snapshot = new Map(this);
+    this.snapshotVersion = this.version;
+    return this.snapshot;
+  }
+}
+
 /** Snapshot the pending epoch and file tree root so later commits cannot change what the lease reads. */
 export function pinDiskRevision(input: PinDiskRevisionInput): PinnedDiskRevision {
-  const pinnedPending = new Map(input.pendingBlocks);
+  const pinnedPending =
+    input.pendingBlocks instanceof VersionedBlockMap
+      ? input.pendingBlocks.frozenCopy()
+      : new Map(input.pendingBlocks);
   const btree = new CowBTree(
     {
       readNode: (ref) => input.readRawBlock(ref.pbn, pinnedPending),
