@@ -260,6 +260,15 @@ export class GuestIO implements WorkloadIO {
       }
     }
   }
+  /** fsync a directory, which makes entries renamed or created in it durable. */
+  async syncDirectory(path: string): Promise<void> {
+    const fd = this.open(path, false, true);
+    try {
+      this.call("fd_sync", fd);
+    } finally {
+      this.closePath(path);
+    }
+  }
   dispose(): void {
     this.wasi.descriptors.dispose();
   }

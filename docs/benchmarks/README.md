@@ -9,21 +9,21 @@
 stock preview1 guest (`tooling/vfs-guest.ts`) in a guest Worker over a real guest lane. Each run
 uses a fresh browser profile on the scratch disk, so storage writes reach the real disk.
 
-| Workload  | What it does                                                                                                                                   |
-| --------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
-| `install` | A vite-react `bun install` as bun-wasm performs it: 454 files and 44 MB extracted into a `/tmp` cache, copied into `node_modules`, then cleaned |
-| `vite`    | Dev-server startup over that tree: a resolver miss, a stat and a read for every file, then the pre-bundled dependency cache                    |
-| `scan`    | A recursive listing with a stat of every entry                                                                                                 |
-| `reopen`  | Dispose the kernel, start a new one on the same workspace, and read the lockfile and every package manifest                                    |
-| `edit`    | 32 scattered 4 KiB writes to a 64 MiB file the reopened kernel has never read, then fsync                                                      |
-| `hot`     | 2,000 stats and 1 KiB reads and 1,000 appends on files the kernel holds                                                                        |
-| `save`    | 40 editor saves: write a 16 KiB temporary file, fsync it, rename it over the target                                                            |
+| Workload  | What it does                                                                                                                                                      |
+| --------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `install` | A vite-react `bun install` as bun-wasm performs it: 476 files and 46.5 MB extracted into a `/tmp` cache, copied into `node_modules`, then cleaned (93 MB written) |
+| `vite`    | Dev-server startup over that tree: a resolver miss, a stat and a read for every file, then the pre-bundled dependency cache                                       |
+| `scan`    | A recursive listing with a stat of every entry                                                                                                                    |
+| `reopen`  | Dispose the kernel, start a new one on the same workspace, and read the lockfile and every package manifest                                                       |
+| `edit`    | 32 scattered 4 KiB writes to a 64 MiB file the reopened kernel has never read, then fsync                                                                         |
+| `hot`     | 2,000 stats and 1 KiB reads and 1,000 appends on files the kernel holds                                                                                           |
+| `save`    | 40 editor saves: write a 16 KiB temporary file, fsync it, rename it over the target, fsync the directory                                                          |
 
 Times are the guest's view of each workload, except `reopen`, which the page times from kernel
 start. `settle` is the time a following whole-runtime sync takes to make the workload durable, and
 `+settle` is the median of workload plus settle, so a commit that moves across the workload's end
-stays visible. Neither is part of the headline. `save` also reports its write, fsync and rename
-phases. The headline is the geometric mean of the per-workload medians across both backends.
+stays visible. Neither is part of the headline. `save` also reports its write, fsync, rename and
+directory-sync phases. The headline is the geometric mean of the per-workload medians across both backends.
 
 Compare two revisions in one session with `--base <checkout>`: the bench builds the kernel Worker
 and its page and guest code from each checkout, alternates their order run by run, checks that both

@@ -41,17 +41,22 @@ function rng(seed: number): () => number {
   };
 }
 
-/** Shared text-like content; files are slices of it, so no per-file allocation is timed. */
+/**
+ * Shared text-like content; files are slices of it, so no per-file allocation is timed. It must
+ * hold the largest fixture file (the 15.8 MB Wasm binding) whole.
+ */
 const CONTENT = (() => {
   const unit = new TextEncoder().encode("export const value = 1; // waffle vfs bench\n");
-  const bytes = new Uint8Array(4 << 20);
+  const bytes = new Uint8Array(16 << 20);
   for (let offset = 0; offset < bytes.length; offset += unit.length)
     bytes.set(unit.subarray(0, bytes.length - offset), offset);
   return bytes;
 })();
 
+/** `size` bytes of content; throws rather than return a short slice. */
 function content(size: number, offset = 0): Uint8Array {
-  const start = offset % (CONTENT.length - size);
+  if (size > CONTENT.length) throw new Error(`Fixture file of ${size} B exceeds the content pool`);
+  const start = offset % (CONTENT.length - size + 1);
   return CONTENT.subarray(start, start + size);
 }
 
@@ -68,7 +73,7 @@ interface Package {
 
 /**
  * A vite-react `bun install` as the bun-wasm sandbox performs it (kernel trace, 2026-12-03, in
- * /work/reports/vfs-perf/SPEED-DESIGN.md): 454 files and 44 MB in 22 packages, sizes from the
+ * /work/reports/vfs-perf/SPEED-DESIGN.md): 476 files and 46.5 MB in 22 packages, sizes from the
  * real tree as a power-of-two histogram (bucket b holds sizes in [2^(b-1), 2^b)) plus the two
  * Wasm bindings, rolldown and lightningcss.
  */
@@ -136,6 +141,18 @@ function buildPackages(seed: number): Package[] {
 const PACKAGES = buildPackages(0x57414646);
 const CACHE = "/tmp/bun-cache";
 
+/** A resolver probe that must miss with ENOENT (preview1 errno 44); anything else is a fault. */
+async function expectMissing(io: GuestIO, path: string): Promise<void> {
+  const found = await io.stat(path).then(
+    () => true,
+    (error: { errno?: number }) => {
+      if (error.errno !== 44) throw error;
+      return false;
+    },
+  );
+  if (found) throw new Error(`${path}: the resolver probe expected ENOENT but found a file`);
+}
+
 /** `mkdir` that accepts an existing directory (preview1 EEXIST is 20). */
 async function ensureDir(io: GuestIO, path: string): Promise<void> {
   await io.mkdir(path).catch((error: { errno?: number }) => {
@@ -149,6 +166,9 @@ async function writeTree(io: GuestIO, root: string, pkg: Package, read?: string)
   let bytes = 0;
   for (const [index, file] of pkg.files.entries()) {
     const data = read ? await io.read(`${read}/${file.path}`) : content(file.size, index * 4099);
+    if (data.byteLength !== file.size) {
+      throw new Error(`${root}/${file.path}: ${data.byteLength} B, expected ${file.size} B`);
+    }
     await io.write(`${root}/${file.path}`, data);
     bytes += data.byteLength;
   }
@@ -190,8 +210,7 @@ async function vite(io: GuestIO): Promise<StepResult> {
   for (const pkg of PACKAGES) {
     for (const file of pkg.files) {
       const path = `${MODULES}/${pkg.name}/${file.path}`;
-      if (file.path.endsWith(".js"))
-        await io.stat(`${path.slice(0, -3)}.ts`).catch(() => undefined);
+      if (file.path.endsWith(".js")) await expectMissing(io, `${path.slice(0, -3)}.ts`);
       await io.stat(path);
       bytes += (await io.read(path)).byteLength;
     }
@@ -278,11 +297,14 @@ async function hot(io: GuestIO): Promise<StepResult> {
   return { bytes: bytes + 1000 * 128 };
 }
 
-/** Editor-style durable saves: write a temporary file, fsync it, rename it over the target. */
+/**
+ * Editor-style durable saves: write a temporary file, fsync it, rename it over the target, then
+ * sync the directory so the rename itself is durable before the save counts as done.
+ */
 async function save(io: GuestIO): Promise<StepResult> {
   await io.mkdir("/work/doc");
   const samples: number[] = [];
-  const phases = { write: 0, fsync: 0, rename: 0 };
+  const phases = { write: 0, fsync: 0, rename: 0, dirsync: 0 };
   for (let index = 0; index < 40; index++) {
     const started = performance.now();
     await io.write("/work/doc/.main.ts.swp", content(16_384, index * 101));
@@ -291,10 +313,13 @@ async function save(io: GuestIO): Promise<StepResult> {
     const synced = performance.now();
     await io.rename("/work/doc/.main.ts.swp", "/work/doc/main.ts");
     const renamed = performance.now();
+    await io.syncDirectory("/work/doc");
+    const durable = performance.now();
     phases.write += written - started;
     phases.fsync += synced - written;
     phases.rename += renamed - synced;
-    samples.push(renamed - started);
+    phases.dirsync += durable - renamed;
+    samples.push(durable - started);
   }
   return { bytes: 40 * 16_384, samples, phases };
 }

@@ -12,7 +12,15 @@ import { dirname, join, relative, resolve } from "node:path";
 import type { BunPlugin } from "bun";
 import type { Page } from "playwright";
 import { BrowserRunnerLifecycle, engines } from "../../testing/browser-runner-lifecycle.js";
-import type { Backend, BenchRequest, Workload, WorkloadSample } from "./page.ts";
+import {
+  assertSameWork,
+  geomean,
+  summarize,
+  type ArmName,
+  type Cell,
+  type RunRecord,
+} from "./analysis.ts";
+import type { Backend, BenchRequest, WorkloadSample } from "./page.ts";
 
 const PACKAGE = resolve(import.meta.dir, "../..");
 const BENCH = import.meta.dir;
@@ -108,7 +116,7 @@ async function bundle(entry: string, root: string): Promise<Blob> {
 }
 
 interface Arm {
-  readonly name: "base" | "head";
+  readonly name: ArmName;
   readonly root: string;
   readonly revision: string;
 }
@@ -128,13 +136,6 @@ function revision(root: string): string {
   const dirty =
     Bun.spawnSync(["git", "-C", root, "status", "--porcelain", "--", "."]).stdout.length > 0;
   return `${head || "unknown"}${dirty ? "+dirty" : ""}`;
-}
-
-interface RunRecord extends WorkloadSample {
-  readonly arm: Arm["name"];
-  readonly browser: BrowserName;
-  readonly backend: Backend;
-  readonly run: number;
 }
 
 async function runPage(page: Page, request: BenchRequest): Promise<WorkloadSample[]> {
@@ -174,97 +175,6 @@ async function runArm(
     await lifecycle.removeDirectory(profile);
   }
   return records;
-}
-
-function median(values: readonly number[]): number {
-  const sorted = values.toSorted((a, b) => a - b);
-  const mid = Math.floor(sorted.length / 2);
-  return sorted.length % 2 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;
-}
-
-function geomean(values: readonly number[]): number {
-  return Math.exp(values.reduce((sum, value) => sum + Math.log(value), 0) / values.length);
-}
-
-interface Cell {
-  readonly browser: BrowserName;
-  readonly backend: Backend;
-  readonly workload: Workload;
-  readonly medians: Partial<Record<Arm["name"], number>>;
-  readonly settle: Partial<Record<Arm["name"], number>>;
-  /** Median of each run's workload time plus the sync that made it durable. */
-  readonly durable: Partial<Record<Arm["name"], number>>;
-  /** Median total per phase, for workloads that record phases. */
-  readonly phases: Partial<Record<Arm["name"], Record<string, number>>>;
-  /** Median of per-run head/base ratios, when both arms ran. */
-  readonly ratio?: number;
-  /** Smallest and largest per-run head/base ratio. */
-  readonly spread?: readonly [number, number];
-}
-
-function phaseMedians(records: readonly RunRecord[]): Record<string, number> | undefined {
-  const names = Object.keys(records[0]?.phases ?? {});
-  if (names.length === 0) return undefined;
-  return Object.fromEntries(
-    names.map((name) => [name, median(records.map((record) => record.phases?.[name] ?? 0))]),
-  );
-}
-
-function summarize(records: readonly RunRecord[]): Cell[] {
-  const keys = new Map<string, RunRecord[]>();
-  for (const record of records) {
-    const key = `${record.browser}/${record.backend}/${record.workload}`;
-    keys.set(key, (keys.get(key) ?? []).concat(record));
-  }
-  return Array.from(keys.values(), (group) => {
-    const first = group[0]!;
-    const of = (arm: Arm["name"]) => group.filter((record) => record.arm === arm);
-    const medians: Partial<Record<Arm["name"], number>> = {};
-    const settle: Partial<Record<Arm["name"], number>> = {};
-    const durable: Partial<Record<Arm["name"], number>> = {};
-    const phases: Partial<Record<Arm["name"], Record<string, number>>> = {};
-    for (const arm of ["base", "head"] as const) {
-      const armRecords = of(arm);
-      if (armRecords.length === 0) continue;
-      medians[arm] = median(armRecords.map((record) => record.ms));
-      settle[arm] = median(armRecords.map((record) => record.settleMs));
-      durable[arm] = median(armRecords.map((record) => record.ms + record.settleMs));
-      const armPhases = phaseMedians(armRecords);
-      if (armPhases) phases[arm] = armPhases;
-    }
-    const base = of("base");
-    const ratios = of("head").flatMap((head) => {
-      const paired = base.find((record) => record.run === head.run);
-      return paired ? [head.ms / paired.ms] : [];
-    });
-    return {
-      browser: first.browser,
-      backend: first.backend,
-      workload: first.workload,
-      medians,
-      settle,
-      durable,
-      phases,
-      ...(ratios.length > 0
-        ? { ratio: median(ratios), spread: [Math.min(...ratios), Math.max(...ratios)] as const }
-        : {}),
-    };
-  });
-}
-
-/** Both arms must do identical work; a different preview1 call count voids the comparison. */
-function assertSameWork(records: readonly RunRecord[]): void {
-  const calls = new Map<string, number>();
-  for (const record of records) {
-    const key = `${record.backend}/${record.workload}`;
-    const seen = calls.get(key);
-    if (seen === undefined) calls.set(key, record.calls);
-    else if (seen !== record.calls) {
-      throw new Error(
-        `${key}: ${record.arm} run ${record.run} made ${record.calls} calls, expected ${seen}`,
-      );
-    }
-  }
 }
 
 function report(cells: readonly Cell[], arms: readonly Arm[]): Record<string, number> {
