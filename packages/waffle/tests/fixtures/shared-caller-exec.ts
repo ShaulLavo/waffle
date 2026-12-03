@@ -413,10 +413,9 @@ export async function sharedCallerExec(mode: SharedExecMode) {
       controllerStopGate.resolve();
       // Retention follows the failed cleanup; the source's outcome follows the successor's
       // rollback. Neither orders the other, so wait for both.
-      await settled(
-        () => service.memoryGroups()[0]?.retained === 1 && !!readOutcome(source.outcome),
-      );
-      const exit = readOutcome(source.outcome);
+      const outcome = source.outcome;
+      await settled(() => service.memoryGroups()[0]?.retained === 1 && !!readOutcome(outcome));
+      const exit = readOutcome(outcome);
       assert(exit);
       assert.equal(exit.kind, "exited");
       assert.equal(exit.code, 126);

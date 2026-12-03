@@ -293,7 +293,7 @@ async function fixture(
         // The page stages the successor's filesystem; the guest adds only its own entries.
         return {
           data: { ...options.execData?.(), pipeRegistry: host.registry.handle() },
-          codec: host.codec(undefined, true),
+          codec: host.codec(),
         };
       },
     });
