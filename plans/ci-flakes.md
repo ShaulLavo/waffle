@@ -168,7 +168,7 @@ link runs and another 24 on one CPU core. [Link failure](https://github.com/Shau
 Others were branch-specific or appeared only once: process-recycling
 `stale checks leave the entire directory untouched` (two runs on one branch,
 43672756188 and 43676204297), publication-cross-tab (43609712880, 43203653200),
-storage (43976877773), asset-load-recovery (44712567168), notification-fairness
+storage (43976877773), asset-load-recovery (44712567168, fixed below), notification-fairness
 (44451516070).
 
 The canonical-ownership failure only recorded two expired resource-close waits. The
@@ -267,6 +267,60 @@ prepared Node package exports", 5,013 ms) and the `beforeAll` hook of
 `WAFFLE_LIBC_FIXTURES` is unset. Both ran inside 41 network test files run together under the
 heavy runner, and both passed 3 of 3 when run on their own (about 1 s). Neither checks a duration.
 Next step: give each subprocess a generous explicit hang cap instead of the 5 s default.
+
+## Asset-load recovery worker wait, 2026-12-03
+
+`packages/waffle/tests/asset-load-recovery-browser-runner.ts:147` failed again in run
+47006731820 (Chromium, "Browser and libc"): after the wait for three worker errors,
+`failures.length` was 0, not 1. Fixed. All four of the runner's waits passed an async
+predicate to Playwright's `waitForFunction`. Playwright 1.64 sees a truthy Promise on the
+first call and settles with whatever that Promise resolves to, so each wait read the page once
+and never polled. The wait for one failure could therefore return before the missing-worker
+404 error arrived. The fixture now exposes a synchronous `progress()` and the waits poll it.
+
+Holding the `/missing-worker.js` 404 for 300 ms failed the old runner 5 of 5 times with the
+same `0 !== 1` and passed the fixed one 5 of 5. On one CPU core shared with a busy loop, the
+unmodified old runner failed 1 of 20 runs and the fixed runner passed 40 of 40.
+
+The same mistake hid in two lock waits on `navigator.locks.query()`, which has no
+synchronous form, and in the VFS benchmark's W5 ownership wait, whose named predicate returned
+a Promise. The listener and benchmark waits now poll from the host with
+`testing/page-wait.ts` `untilObserved`. Each sample races one deadline, and a sample that
+settles at or after the deadline fails. The cross-tab page interface's wait is now
+`waitForCondition`: the desktop driver polls through `untilObserved` with the same 30 s
+default as before, and the native driver keeps its 30 s per-evaluation deadline. With the
+lock request started 1 s late in Chromium, the old waits returned after 7 and 9 ms with no
+request queued, and the old cross-tab control still passed. The fixed waits returned after
+about 1,012 ms with the request queued.
+
+`testing/page-wait.ts` is now the only direct caller of Playwright's `waitForFunction`.
+Its `waitForPageCondition` takes only a `(arg) => boolean` predicate, so `check:tooling`
+rejects async functions, Promise-returning arrows, `unknown` results and string expressions
+(`tests/page-wait.test.ts` holds `@ts-expect-error` controls for each).
+`tests/wait-for-function-predicates.test.ts` fails when any other package test, testing, tooling or
+script file contains the text `waitForFunction`. It catches accidental use, the name written
+plainly. Escaped, computed or reflected spellings are deliberate evasion and a non-goal. An
+earlier parser-based version of this guard parsed every file and ran past Bun's 5 s default
+under a load average of about 33 (1 of 19 unit-set runs on head 13585721). The text scan has a
+60 s hang cap.
+
+## Host-storage browser controls, 2026-12-03
+
+During PR 788's local gates (PC, load average about 12 to 45),
+`tests/page-runner/browser-controls-runner.ts` failed host-storage controls with
+`collector-failure` in 3 of 4 branch engine runs: Chromium `host-storage-pass`, `-ordinary`,
+`-delayed` and `-recovered`, then WebKit `host-storage-late` (`Incorrect accepted ledger`) and
+later `host-storage-slot`. A different control failed each time. Base commit f64b564d passed both
+engines once. These controls import none of the files PR 788 changes, and every framework
+control passed on both engines. Next step: run the `host-storage` controls alone 20 times on one
+core and record the collector's first failure evidence.
+
+## Reporter page-unresponsive control, 2026-12-03
+
+In the same Chromium run, the separate reporter control `page-unresponsive` failed with
+`expected page-unresponsive, got [{"group":"list","category":"host","detail":"Error: navigation
+timed out"}]`. It runs through the reporter, not the host-storage controls, so reproducing it
+needs its own control filter.
 
 ## Relay WebTransport browser rows, 2026-12-03
 

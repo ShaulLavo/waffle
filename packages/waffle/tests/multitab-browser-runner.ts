@@ -10,6 +10,7 @@ import {
 import { navigateTestPage } from "../testing/browser-navigation.js";
 import type {} from "./multitab-browser.js";
 import { runDurableWriteBrowser } from "./durable-write-browser.js";
+import { waitForPageCondition } from "../testing/page-wait.js";
 
 if (!process.env.PLAYWRIGHT_BROWSERS_PATH && existsSync("/work/cache/ms-playwright")) {
   process.env.PLAYWRIGHT_BROWSERS_PATH = "/work/cache/ms-playwright";
@@ -27,7 +28,7 @@ async function openTabPage(context: BrowserContext, origin: string): Promise<Pag
     console.error(`[multitab-browser pageerror]`, err);
   });
   await navigateTestPage(page, origin, { waitUntil: "domcontentloaded" });
-  await page.waitForFunction(() => Boolean((globalThis as any).multitabTest), undefined, {
+  await waitForPageCondition(page, () => Boolean((globalThis as any).multitabTest), undefined, {
     timeout: 30000,
   });
   return page;
@@ -350,12 +351,14 @@ async function runIndexedDBSuite(
       assert(fromLegacy === "before-legacy", `${engine}: legacy takeover read failed`);
 
       // Wait for attach Host A and Peer B to observe ownershipLost!
-      await pA.waitForFunction(
+      await waitForPageCondition(
+        pA,
         (id) => (globalThis as any).multitabTest.state(id).ownershipLost === true,
         a.id,
         { timeout: 25000 },
       );
-      await pB.waitForFunction(
+      await waitForPageCondition(
+        pB,
         (id) => (globalThis as any).multitabTest.state(id).ownershipLost === true,
         b.id,
         { timeout: 25000 },

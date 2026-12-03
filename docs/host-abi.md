@@ -1339,6 +1339,13 @@ Consumers pin the exact runtime build in their dependency and lockfile. Host com
 
 The native-return execution-observation contract requires `waffleHostInterface` 2.
 
+Runtime instances that share memory must be the same build. A host page and a worker bundled
+with its own copy of `@waffle-os/runtime` (for example a prebundled shell worker) exchange pipe
+buffers directly. Each pipe buffer carries a layout version, and attaching one from a different
+layout throws an error that names both versions. There is no negotiation or downgrade path: use
+the same `@waffle-os/runtime` version for the host and every bundled worker. Runtime builds from
+before layout version 2 cannot detect a newer buffer.
+
 Installable Waffle packages also carry a positive safe integer named `waffleHostInterface`.
 The runtime provides the integer, and every family requires one. A family can run only when
 its required integer equals the runtime integer. Missing, malformed, non-positive, non-safe,

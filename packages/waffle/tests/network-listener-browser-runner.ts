@@ -4,6 +4,7 @@ import type { Browser } from "playwright";
 import { navigateTestPage } from "../testing/browser-navigation.js";
 import { BrowserRunnerLifecycle, browserBundle } from "../testing/browser-runner-lifecycle.js";
 import { networkTargets } from "./network-command.js";
+import { untilObserved, waitForPageCondition } from "../testing/page-wait.js";
 
 async function takeover(browser: Browser, origin: string) {
   const context = await browser.newContext();
@@ -12,16 +13,20 @@ async function takeover(browser: Browser, origin: string) {
     const peer = await context.newPage();
     for (const page of [owner, peer]) {
       await navigateTestPage(page, origin);
-      await page.waitForFunction(() => Boolean(window.listenerBrowserControl));
+      await waitForPageCondition(page, () => Boolean(window.listenerBrowserControl));
     }
     const original = await owner.evaluate(() => window.listenerBrowserControl.own());
     assert.deepEqual(await peer.evaluate(() => window.listenerBrowserControl.observe()), original);
     const takingOver = peer.evaluate(() => window.listenerBrowserControl.takeOver());
     void takingOver.catch(() => {});
-    await owner.waitForFunction(async () => {
-      const locks = await navigator.locks.query();
-      return locks.pending?.some(({ name }) => name === "listener-test");
-    });
+    await untilObserved(
+      () =>
+        owner.evaluate(async () => {
+          const locks = await navigator.locks.query();
+          return locks.pending?.some(({ name }) => name === "listener-test") === true;
+        }),
+      "peer listener-test lock request queued",
+    );
     await owner.close();
     const replacement = await takingOver;
     assert.equal(replacement.owner.kind, "manual");

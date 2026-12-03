@@ -98,7 +98,7 @@ function nativePage(
     let polls = 0;
     for (;;) {
       if (performance.now() >= until)
-        throw new Error("Cross-tab waitForFunction timed out after 30000ms");
+        throw new Error("Cross-tab waitForCondition timed out after 30000ms");
       if (failure) throw failure.error;
       const answer = await reply(
         `return window.__crossTabEvaluator.reply(window.__crossTabEvaluator.take(${JSON.stringify(id)}));`,
@@ -144,7 +144,7 @@ function nativePage(
   }
   return {
     evaluate,
-    async waitForFunction(body, arg) {
+    async waitForCondition(body, arg) {
       const until = performance.now() + 30_000;
       while (!(await evaluate(body, arg, until))) await host.sleep(16);
     },

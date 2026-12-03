@@ -118,7 +118,8 @@ export function auditPipePages(handle: production.PipeEndpointHandle): string[] 
   const layout = production.pipeLayoutOf(handle);
   const { buffer, maxWriters, maxReaders, capacity } = handle;
   const problems: string[] = [];
-  const ring = (index: number) => 40 + index * layout.ringBytes;
+  const ring = (index: number) =>
+    production.pipeRingOffset({ ...handle, mode: "write", slot: index });
   const kinds: Kind[] = [
     {
       name: "byte",
