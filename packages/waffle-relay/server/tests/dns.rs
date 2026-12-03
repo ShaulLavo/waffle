@@ -524,3 +524,79 @@ async fn the_open_deadline_wins_over_retries() {
     assert_eq!((count(&one), count(&two)), (2, 2));
     assert_eq!(relay.admissions.counts().active, 0);
 }
+
+/// A nameserver whose UDP reply to an A query is truncated after `udp_delay`, and whose TCP reply
+/// to the retry carries `address` after `tcp_delay`. AAAA gets an empty NOERROR reply over UDP.
+/// Returns its address and whether the TCP retry reached it.
+async fn truncating(
+    udp_delay: Duration,
+    tcp_delay: Duration,
+    address: IpAddr,
+) -> (SocketAddr, Arc<std::sync::atomic::AtomicBool>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let primary = udp.local_addr().unwrap();
+    let tcp = tokio::net::TcpListener::bind(primary).await.unwrap();
+    let retried = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    tokio::spawn(async move {
+        let mut buffer = [0; 512];
+        while let Ok((length, peer)) = udp.recv_from(&mut buffer).await {
+            let Ok(query) = Message::from_vec(&buffer[..length]) else {
+                continue;
+            };
+            let mut response = Message::response(query.metadata.id, OpCode::Query);
+            response.add_queries(query.queries);
+            if response.queries[0].query_type() == RecordType::A {
+                tokio::time::sleep(udp_delay).await;
+                response.metadata.truncation = true;
+            }
+            let _ = udp.send_to(&response.to_vec().unwrap(), peer).await;
+        }
+    });
+    let seen = retried.clone();
+    tokio::spawn(async move {
+        let Ok((mut stream, _)) = tcp.accept().await else {
+            return;
+        };
+        let Ok(length) = stream.read_u16().await else {
+            return;
+        };
+        let mut bytes = vec![0; usize::from(length)];
+        if stream.read_exact(&mut bytes).await.is_err() {
+            return;
+        }
+        seen.store(true, std::sync::atomic::Ordering::SeqCst);
+        let query = Message::from_vec(&bytes).unwrap();
+        let mut response = Message::response(query.metadata.id, OpCode::Query);
+        response.add_answer(record(&query.queries[0], address));
+        response.add_queries(query.queries);
+        let answer = response.to_vec().unwrap();
+        tokio::time::sleep(tcp_delay).await;
+        let _ = stream.write_u16(answer.len() as u16).await;
+        let _ = stream.write_all(&answer).await;
+    });
+    (primary, retried)
+}
+
+#[tokio::test]
+async fn a_truncated_reply_and_its_tcp_retry_share_one_query_budget() {
+    // The first server's truncated UDP reply comes at 500 ms and its TCP answer 800 ms after that:
+    // 1.3 s in all, over the 1 s budget for one query. The second server answers at once.
+    let host = "truncated.relay.test";
+    let (primary, retried) = truncating(
+        Duration::from_millis(500),
+        Duration::from_millis(800),
+        "8.8.8.8".parse().unwrap(),
+    )
+    .await;
+    let standby = fixture(zone(&[(host, ips(&["8.8.4.4"]), ips(&[]))])).await;
+    let retry = Retry {
+        timeout: Duration::from_secs(1),
+        attempts: 1,
+    };
+    let resolver = SystemResolver::with(vec![primary, standby.address], retry);
+    let relay = relay_on(resolver, &[host], 3_000);
+    assert_eq!(open(&relay, host).await, Ok("8.8.4.4:5432".into()));
+    assert!(retried.load(std::sync::atomic::Ordering::SeqCst));
+    assert_eq!(count(&standby), 1);
+}

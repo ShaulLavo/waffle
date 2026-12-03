@@ -17,7 +17,9 @@
 //!
 //! The native resolver reads the hosts file, then asks the system nameservers (or `tcp.resolver`)
 //! in order, as [`Retry`] describes, following resolv.conf(5) for `timeout`, `attempts` and
-//! `edns0`. It applies no search domains, because grant keys are exact names, and keeps no cache
+//! `edns0`. One attempt at one nameserver gets one `timeout` for everything hickory does in it:
+//! the UDP query, the TCP retry after a truncated reply, a reconnect, and the query for a CNAME's
+//! target. When it runs out, the next nameserver is asked. It applies no search domains, because grant keys are exact names, and keeps no cache
 //! across opens. The open's deadline bounds the whole resolution and wins over any retry.
 
 use std::future::Future;
@@ -140,6 +142,8 @@ impl Retry {
 pub struct SystemResolver {
     /// One resolver per nameserver, in order.
     servers: Vec<Resolver<OneQuery>>,
+    /// One attempt's budget at one nameserver.
+    timeout: Duration,
     attempts: u32,
     hosts: Hosts,
 }
@@ -172,6 +176,7 @@ impl SystemResolver {
             .collect::<Result<_, _>>()?;
         Ok(SystemResolver {
             servers,
+            timeout: retry.timeout,
             attempts: retry.attempts,
             hosts: Hosts::from_system().unwrap_or_default(),
         })
@@ -279,7 +284,11 @@ impl Resolve for SystemResolver {
         }
         for _ in 0..self.attempts {
             for server in &self.servers {
-                let step = decide(server.lookup(name.clone(), record_type).await, record_type);
+                let attempt = server.lookup(name.clone(), record_type);
+                let step = match tokio::time::timeout(self.timeout, attempt).await {
+                    Ok(result) => decide(result, record_type),
+                    Err(_) => Step::Next,
+                };
                 if let Step::Done(answer) = step {
                     return answer;
                 }
