@@ -721,6 +721,19 @@ test("drain groups are named by the kernel, so direct openers and tables never s
     expect.objectContaining({ errno: 28 }),
   );
   h.real.close(direct);
+  // The kernel reclaims a group with its last watch, so its name no longer joins.
+  expect(() => h.real.open(retained(h.fs, "/dir"), false, direct)).toThrow(
+    expect.objectContaining({ errno: 28 }),
+  );
+  // A table whose watches all closed starts a fresh group and still drains its own.
+  h.guest.close(mine);
+  const again = h.guest.open(h.descriptor("/dir")).id;
+  h.write("/dir/a", 4);
+  expect(h.guest.next()).toMatchObject({
+    errno: 0,
+    id: again,
+    records: [{ type: CHANGE, name: "a" }],
+  });
 });
 
 test("a commit between service activation and watch_open's return reaches the first read", () => {

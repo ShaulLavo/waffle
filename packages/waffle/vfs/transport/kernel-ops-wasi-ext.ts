@@ -24,7 +24,10 @@ interface GuestWatchEvent {
  * so no two consumers can pick the same name.
  */
 interface DrainGroup {
+  readonly id: number;
   readonly ready: Set<GuestWatchSub>;
+  /** Registered watches; the group is reclaimed with the last one. */
+  open: number;
 }
 
 interface GuestWatchSub {
@@ -94,8 +97,8 @@ interface ExportedFdToken {
 export class WasiExtRegistry {
   private readonly watches = new Map<number, GuestWatchSub>();
   /**
-   * Drain groups per opener lane, keyed by its control words. A group lives as long as its lane, so
-   * a consumer's name stays valid after its last watch closes; a released lane's groups go with it.
+   * Drain groups per opener lane, keyed by its control words. A group lives while it has a watch;
+   * a released lane's groups go with it.
    */
   private readonly groupsByLane = new WeakMap<Int32Array, Map<number, DrainGroup>>();
   private readonly exports = new Map<bigint, ExportedFdToken>();
@@ -131,8 +134,13 @@ export class WasiExtRegistry {
       controller.abort();
       throw new VfsErrnoError(Errno.ECANCELED, "Watch owner exited during registration");
     }
+    if (joined && this.groupsByLane.get(laneCtrl)?.get(drainGroup) !== joined) {
+      controller.abort();
+      throw new VfsErrnoError(Errno.EINVAL, `Drain group ${drainGroup} ended during registration`);
+    }
     const id = this.nextWatchId++;
     const group = joined ?? this.startGroup(laneCtrl, id);
+    group.open++;
     const sub: GuestWatchSub = {
       id,
       pid,
@@ -223,7 +231,7 @@ export class WasiExtRegistry {
       groups = new Map();
       this.groupsByLane.set(ctrl, groups);
     }
-    const group: DrainGroup = { ready: new Set() };
+    const group: DrainGroup = { id, ready: new Set(), open: 0 };
     groups.set(id, group);
     return group;
   }
@@ -233,6 +241,7 @@ export class WasiExtRegistry {
     sub.controller.abort();
     this.watches.delete(sub.id);
     sub.ready.delete(sub);
+    if (--sub.group.open === 0) this.groupsByLane.get(sub.ctrl)?.delete(sub.group.id);
   }
 
   exportFd(host: Phase2DispatchHost, pid: number, fd: number): bigint {

@@ -338,7 +338,8 @@ export interface WatchFileSystem {
   /**
    * Throws FilesystemError. `group` 0 starts a drain group named by the returned id; each consumer
    * of this session (one watch table) passes that id to open its later watches in the same group.
-   * An unknown group fails with EINVAL.
+   * The group ends with its last watch; a later open passes 0 again. An unknown group fails with
+   * EINVAL.
    */
   open(handle: FileHandle, recursive: boolean, group: number): number;
   read(id: number): WatchBatch;

@@ -88,8 +88,9 @@ function rotate(map: Map<number, Watch>, watch: Watch): void {
 export class GuestWatchTable implements GuestWatchReadiness {
   #fs: WatchFileSystem;
   /**
-   * This table's drain group on the session, named by the service at its first open (0 until
-   * then). Tables sharing a session drain only their own watches.
+   * This table's drain group on the session, named by the service when the table opens a watch
+   * with none open (0 otherwise). The service reclaims a group with its last watch. Tables sharing
+   * a session drain only their own watches.
    */
   #group = 0;
   #watches!: Map<number, Watch>;
@@ -182,7 +183,7 @@ export class GuestWatchTable implements GuestWatchReadiness {
     if (watch.ended) return;
     this.#closeService(watch);
     watch.ended = true;
-    this.#activeCount--;
+    this.#released();
     if (watch.observed === this.#observedGen) this.#observedCount--;
     watch.errno = 0;
     mapDelete(this.#byService, watch.service);
@@ -289,7 +290,7 @@ export class GuestWatchTable implements GuestWatchReadiness {
     if (!watch.ended) {
       this.#closeService(watch);
       mapDelete(this.#byService, watch.service);
-      this.#activeCount--;
+      this.#released();
       if (watch.observed === this.#observedGen) this.#observedCount--;
     }
     mapDelete(this.#buffered, id);
@@ -301,6 +302,11 @@ export class GuestWatchTable implements GuestWatchReadiness {
       this.#drainMore = false;
     }
     return 0;
+  }
+
+  /** One service watch closed; the service reclaims the group with the last one. */
+  #released(): void {
+    if (--this.#activeCount === 0) this.#group = 0;
   }
 
   #closeService(watch: Watch): void {
