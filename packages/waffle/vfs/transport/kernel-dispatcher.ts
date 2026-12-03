@@ -1,3 +1,4 @@
+import { yieldTask } from "../../core/yield-task.js";
 import { atomicsWaitAsync, atomicsWaitAsyncFor } from "../../proc/intrinsics/host.js";
 import { Errno, VfsErrnoError, isVfsErrnoError } from "../errno.js";
 import { validateRenameTrailingSlash } from "../engine-helpers.js";
@@ -90,6 +91,18 @@ export interface AttachLaneOptions {
 const EMPTY_PAYLOAD = new Uint8Array(0);
 /** Longest idle doorbell park before the kernel rechecks a lane, should a wake be lost. */
 const DOORBELL_RECHECK_MS = 250;
+/**
+ * Same-lane state polls after a reply. A synchronous guest spins before it parks
+ * (guest-client.ts), so a call that follows right away is served without a doorbell event-loop
+ * hop. A count, not a clock: a few microseconds on desktop.
+ */
+const NEXT_REQUEST_POLLS = 4000;
+/**
+ * Requests started from those polls, across all lanes, before the kernel yields one event-loop
+ * task. Each start is a microtask, so without the yield a busy lane would hold back other lanes'
+ * doorbells, host messages and teardown.
+ */
+const FAST_DISPATCH_LIMIT = 64;
 
 interface RequestSnapshot {
   readonly incarnation: number;
@@ -235,6 +248,9 @@ export class VfsKernelDispatcher {
   private closed = false;
   private terminated = false;
   private admissionSealed = false;
+  /** Requests started from post-reply polls since the last forced task yield. */
+  private fastDispatches = 0;
+  private fastDispatchYield: Promise<void> | undefined;
 
   constructor(
     private readonly engine: VfsEngine,
@@ -558,10 +574,31 @@ export class VfsKernelDispatcher {
     state.cancelController = undefined;
     state.frameWaiter = undefined;
     state.active = false;
-    if (!this.canAdmit(state)) return;
-    if (Atomics.load(state.view.ctrl, WORD_STATE) === LaneState.REQUEST_READY) {
+    if (!this.canAdmit(state) || this.admissionSealed) return;
+    if (!this.pollForNextRequest(state.view.ctrl)) return;
+    if (this.fastDispatches < FAST_DISPATCH_LIMIT) {
+      this.fastDispatches++;
       queueMicrotask(() => this.onDoorbell(state));
+      return;
     }
+    void this.yieldFastDispatch().then(() => this.onDoorbell(state));
+  }
+
+  /** Watch the lane a bounded number of times for the guest's next request. */
+  private pollForNextRequest(ctrl: Int32Array): boolean {
+    for (let i = 0; i < NEXT_REQUEST_POLLS; i++) {
+      if (Atomics.load(ctrl, WORD_STATE) === LaneState.REQUEST_READY) return true;
+    }
+    return false;
+  }
+
+  /** One shared task boundary; queued host work and other lanes' doorbells run before it ends. */
+  private yieldFastDispatch(): Promise<void> {
+    this.fastDispatchYield ??= yieldTask().then(() => {
+      this.fastDispatches = 0;
+      this.fastDispatchYield = undefined;
+    });
+    return this.fastDispatchYield;
   }
 
   private async dispatchOp(

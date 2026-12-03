@@ -21,7 +21,7 @@ import { ProcessImages, type ImageControllerBindings } from "./process-broker/pr
 import { RootDirectories } from "./process-broker/root-directories.js";
 import { GroupMembership } from "./process-broker/group-membership.js";
 import { ReadyWorkerPool } from "./process-broker/worker-pool.js";
-import { yieldTask } from "./yield-task.js";
+import { yieldTask } from "../core/yield-task.js";
 import {
   processStartRecord,
   startSnapshot,

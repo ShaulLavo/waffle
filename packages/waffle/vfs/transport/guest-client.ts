@@ -88,6 +88,12 @@ export interface AppendResult {
 const SIGNAL_POLL_MS = 10;
 /** Longest async park before a reply wait rechecks its lane, should a wake be lost. */
 const REPLY_RECHECK_MS = 50;
+/**
+ * Lane-state polls a synchronous reply wait makes before it parks. A count, not a clock: browsers
+ * coarsen `performance.now()`. A few microseconds on desktop, it pays off only while the kernel
+ * polls for this lane's next request after each reply (kernel-dispatcher.ts).
+ */
+const GUEST_SPIN_POLLS = 2000;
 
 type CachedStatEntry =
   | { readonly kind: "stat"; readonly stat: PathStat }
@@ -1265,15 +1271,17 @@ export class VfsGuestClient {
     }
   }
 
+  /** Spin briefly for a fast reply, then park on the wait sequence the kernel bumps. */
   private waitForNonActiveSync(): number {
+    for (let i = 0; i < GUEST_SPIN_POLLS; i++) {
+      const st = this.settledLaneState();
+      if (st !== undefined) return st;
+    }
     const ctrl = this.view.ctrl;
     while (true) {
       const seq = Atomics.load(ctrl, WORD_WAIT_SEQ);
-      const st = Atomics.load(ctrl, WORD_STATE);
-      if (st === LaneState.DONE || st === LaneState.FRAME_TO_GUEST || st === LaneState.OWNER_LOST) {
-        return st;
-      }
-      if (Atomics.load(ctrl, WORD_OWNER_EPOCH) !== this.ownerEpoch) return LaneState.OWNER_LOST;
+      const st = this.settledLaneState();
+      if (st !== undefined) return st;
       Atomics.wait(ctrl, WORD_WAIT_SEQ, seq);
     }
   }
@@ -1282,11 +1290,8 @@ export class VfsGuestClient {
     const ctrl = this.view.ctrl;
     while (true) {
       const seq = Atomics.load(ctrl, WORD_WAIT_SEQ);
-      const st = Atomics.load(ctrl, WORD_STATE);
-      if (st === LaneState.DONE || st === LaneState.FRAME_TO_GUEST || st === LaneState.OWNER_LOST) {
-        return st;
-      }
-      if (Atomics.load(ctrl, WORD_OWNER_EPOCH) !== this.ownerEpoch) return LaneState.OWNER_LOST;
+      const st = this.settledLaneState();
+      if (st !== undefined) return st;
       await this.waitForSeqChangeAsync(seq);
     }
   }

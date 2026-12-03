@@ -35,3 +35,27 @@ export function setProcessCaller(
   else table.ensureProcess(normalized);
   (Reflect.get(dispatcher, "supervisor") as LaneSupervisor).bumpNamespaceEpoch();
 }
+
+/** Requests the dispatcher found by polling after a reply, and requests it deferred by one task. */
+export interface FastDispatchCounts {
+  readonly polledHits: number;
+  readonly deferred: number;
+}
+
+/** Count post-reply poll hits and task-deferred dispatches from now on. */
+export function countFastDispatch(dispatcher: KernelDispatcher): () => FastDispatchCounts {
+  let polledHits = 0;
+  let deferred = 0;
+  const poll = Reflect.get(dispatcher, "pollForNextRequest") as (ctrl: Int32Array) => boolean;
+  const defer = Reflect.get(dispatcher, "yieldFastDispatch") as () => Promise<void>;
+  Reflect.set(dispatcher, "pollForNextRequest", (ctrl: Int32Array) => {
+    const hit = poll.call(dispatcher, ctrl);
+    if (hit) polledHits++;
+    return hit;
+  });
+  Reflect.set(dispatcher, "yieldFastDispatch", () => {
+    deferred++;
+    return defer.call(dispatcher);
+  });
+  return () => ({ polledHits, deferred });
+}
