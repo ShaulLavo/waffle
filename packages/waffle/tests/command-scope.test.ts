@@ -6,11 +6,7 @@ import type { VfsIdentity as FilesystemIdentity } from "../vfs/runtime-bridge.js
 import { commandExecTransfer, commandTransferBytes } from "../proc/command-transfer.js";
 import { controlLoad } from "../proc/control.js";
 import { readExecCompletion } from "../proc/exec.js";
-import {
-  directoryAdmissionVersion,
-  findDirectoryJob,
-  findDirectoryProcess,
-} from "../proc/directory.js";
+import { findDirectoryJob } from "../proc/directory.js";
 import { ProcessIdentityAllocator } from "../proc/identity.js";
 import { readOutcome } from "../proc/outcome.js";
 import { ExecutableRegistry, type CommandPrograms } from "../proc/registry.js";
@@ -26,6 +22,8 @@ import {
   type WorkerProcessTransport,
 } from "../proc/worker-client.js";
 import { testReservations } from "./fixtures/shared-memory-platform.js";
+import type { OwnerSpawnStep } from "../proc/owner/spawn.js";
+import { guestChannel, inProcessOwner, spawnableFilesystem } from "./owner-page-helpers.js";
 
 const ready = () => {};
 const executable = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
@@ -55,6 +53,7 @@ interface FixtureOptions {
   queued?: (root: WorkerProcessTransport, broker: BrowserProcessBroker) => void;
   capacity?: number;
   programs?: CommandPrograms;
+  barrier?: (step: OwnerSpawnStep) => Promise<void> | void;
 }
 /** Cleanup strictness belongs to the command root, whichever programs it admits. */
 const policies = ["byte-backed", "guest"] as const;
@@ -77,13 +76,15 @@ async function fixture(options: FixtureOptions = {}) {
     interruptible: true,
     execution: { kind: "guest", launch },
   });
+  const owner = inProcessOwner(options.barrier ? { barrier: options.barrier } : {});
   const broker = new BrowserProcessBroker({
     identities,
     table,
     registry,
     launch,
     reservations: testReservations(),
-    filesystem: {
+    processOwnerWorker: owner.source,
+    filesystem: spawnableFilesystem({
       connect() {
         throw Error("this control never starts a Worker");
       },
@@ -103,7 +104,7 @@ async function fixture(options: FixtureOptions = {}) {
           },
         };
       },
-    },
+    }),
     onProcessAdmission(event) {
       if (event.stage === "queued") options.queued?.(root, broker);
     },
@@ -136,21 +137,64 @@ async function fixture(options: FixtureOptions = {}) {
       transport,
       descriptors,
       codec: noDescriptors,
-      prepareSpawn: () => ({ data: { filesystem: createFilesystemIdentity(filesystem) } }),
       postMessage: (message) => notices.push(message),
       ...overrides,
     });
-  function spawn(source = client(), input = request) {
-    const pid = source.spawn(source.pid, input);
-    const message = notices.shift();
-    if (message?.operation !== "spawn") throw new Error("No published spawn");
-    return { pid, message, transport: message.transport };
+  const host = client();
+  /** The in-process owner; it starts with the command root's first host spawn. */
+  const ownerWorker = () => owner.workers[0]!;
+  /** A host spawn from the command root, as `runCommand` sends it. */
+  async function request_(input = request) {
+    return broker.commandSpawn(root, host.ownerRequest(root.pid, input));
+  }
+  /** Host spawn whose launch payload stays between the owner and the page. */
+  async function commit(input = request) {
+    owner.hold();
+    const pid = await request_(input);
+    const payload = ownerWorker().payloads.get(pid)!;
+    return { pid, payload, transport: payload.transport };
+  }
+  /** Host spawn, awaited until the page registered the child or settled its refusal. */
+  async function spawn(input = request) {
+    const child = await commit(input);
+    await owner.deliver();
+    await broker.admitted(child.pid);
+    return child;
+  }
+  /** A spawn from `source`, a guest image on `transport` whose launch started no Worker. */
+  async function guestSpawn(source: WorkerProcessTransport, input = request) {
+    const channel = guestChannel(ownerWorker(), source, filesystemOf(source));
+    const guest = client(source, { processOwner: channel });
+    owner.hold();
+    const pid = await guest.spawnAsync(guest.pid, input);
+    const payload = ownerWorker().payloads.get(pid)!;
+    await owner.deliver();
+    await broker.admitted(pid);
+    return { pid, payload, transport: payload.transport };
   }
   function close() {
     descriptors.dispose();
     return broker.dispose().catch(() => {});
   }
-  return { calls, diagnostics, root, broker, supervisor, spawn, close, client, descriptors };
+  return {
+    calls,
+    diagnostics,
+    root,
+    broker,
+    supervisor,
+    spawn,
+    commit,
+    request: request_,
+    guestSpawn,
+    owner,
+    close,
+    client,
+    descriptors,
+  };
+}
+
+function filesystemOf(transport: WorkerProcessTransport): FilesystemIdentity {
+  return (transport.data as { filesystem: FilesystemIdentity }).filesystem;
 }
 
 async function until(test: () => boolean) {
@@ -161,48 +205,40 @@ async function until(test: () => boolean) {
   }
 }
 
-for (const stage of ["before publication", "after publication", "queued admission"] as const) {
-  test(`stop while a spawn holds directory admission at ${stage}`, async () => {
+for (const stage of [
+  "between the owner's turns",
+  "in flight to the page",
+  "queued admission",
+] as const) {
+  test(`stop while a host spawn is ${stage} launches nothing and cleans up`, async () => {
+    let stop: (() => void) | undefined;
     const f = await fixture({
       queued:
         stage === "queued admission" ? (root, broker) => broker.stopCommandRoot(root) : undefined,
+      barrier: (step) => {
+        if (step !== "prepared" || !stop) return;
+        stop();
+        stop = undefined;
+      },
     });
     try {
-      const events: string[] = [];
-      let pending: Promise<void> | undefined;
-      let transferred: WorkerProcessTransport | undefined;
-      const source = f.client(f.root, {
-        beginSpawnTransfer() {
-          expect(() => directoryAdmissionVersion(f.root.directory)).not.toThrow();
-          events.push("enter");
-          return () => {
-            expect(() => directoryAdmissionVersion(f.root.directory)).not.toThrow();
-            events.push("leave");
-          };
-        },
-        prepareSpawn() {
-          expect(() => directoryAdmissionVersion(f.root.directory)).toThrow("unresolved");
-          if (stage === "before publication") f.broker.stopCommandRoot(f.root);
-          return { data: { filesystem: createFilesystemIdentity() } };
-        },
-        postMessage(message) {
-          if (message.operation !== "spawn") throw new Error("expected spawn");
-          transferred = message.transport;
-          expect(() => directoryAdmissionVersion(f.root.directory)).toThrow("unresolved");
-          pending = f.broker.runtimeMessage(message, f.root.pid).catch(() => {});
-          if (stage === "after publication") f.broker.stopCommandRoot(f.root);
-          expect(f.broker.checkCommandCleanup(f.root, false)).toBe(false);
-        },
-      });
-      source.spawn(source.pid, request);
-      if (!transferred) throw new Error("missing transfer");
-      const state = workerProcessState(transferred);
-      await pending;
-      await until(() => controlLoad(state.confirmed) === 1);
-      expect(readOutcome(state.signals.outcome)?.kind).toBe("signaled");
+      if (stage === "between the owner's turns") stop = () => f.broker.stopCommandRoot(f.root);
+      const child = await f.commit().catch(() => undefined);
+      if (stage === "in flight to the page") f.broker.stopCommandRoot(f.root);
+      expect(stop).toBeUndefined();
+      await f.owner.deliver();
+      if (child) {
+        await f.broker.admitted(child.pid);
+        const state = workerProcessState(child.transport);
+        await until(() => controlLoad(state.confirmed) === 1);
+        // A stop before the commit finds no row to kill; the page's command admission check at
+        // receipt refuses the child instead, and that refusal settles as a start failure.
+        expect(readOutcome(state.signals.outcome)?.kind).toBe(
+          stage === "between the owner's turns" ? "start-failed" : "signaled",
+        );
+      }
       await until(() => f.broker.checkCommandCleanup(f.root, true));
       await f.broker.retireCommandRoot(f.root);
-      expect(events).toEqual(["enter", "leave"]);
       expect(f.calls).toEqual([]);
       expect(Array.from(f.supervisor.table.values())).toEqual([]);
     } finally {
@@ -226,9 +262,10 @@ for (const location of ["direct rejection", "queued rejection"] as const) {
       },
     });
     try {
-      const child = f.spawn();
+      const child = await f.commit();
       if (location === "direct rejection") f.broker.stopCommandRoot(f.root);
-      await f.broker.runtimeMessage(child.message, f.root.pid).catch(() => {});
+      await f.owner.deliver();
+      await f.broker.admitted(child.pid);
       await until(() => f.diagnostics.length > 0);
       expect(fenceEntered).toBe(true);
       expect(controlLoad(workerProcessState(child.transport).confirmed)).toBe(0);
@@ -239,29 +276,6 @@ for (const location of ["direct rejection", "queued rejection"] as const) {
     }
   });
 }
-
-test("failed spawn rollback without a child row is observable before the producer leaves", async () => {
-  const f = await fixture({ capacity: 1 });
-  try {
-    let freed = false;
-    const source = f.client(f.root, {
-      beginSpawnTransfer: () => () => {
-        freed = true;
-      },
-      prepareSpawn: () => ({
-        cancel() {
-          throw new Error("cancel left retained data");
-        },
-      }),
-    });
-    expect(() => source.spawn(source.pid, request)).toThrow();
-    expect(freed).toBe(true);
-    expect(() => f.broker.checkCommandCleanup(f.root, true)).toThrow("Spawn transfer to process");
-    expect(f.calls).toEqual([]);
-  } finally {
-    await f.close();
-  }
-});
 
 test("a collected process still holds its command until its late adapter handle returns", async () => {
   const entered = Promise.withResolvers<ProcessContext>();
@@ -274,9 +288,9 @@ test("a collected process still holds its command until its late adapter handle 
     },
   });
   try {
-    const child = f.spawn();
+    const child = await f.commit();
     const { job } = workerProcessState(child.transport);
-    await f.broker.runtimeMessage(child.message, f.root.pid);
+    await f.owner.deliver();
     const context = await entered.promise;
     context.exit(0);
     await until(() => controlLoad(workerProcessState(child.transport).confirmed) === 1);
@@ -294,10 +308,9 @@ test("a collected process still holds its command until its late adapter handle 
 });
 
 test.each(policies)(
-  "descriptor rollback failure keeps the exact unpublished child unconfirmed (%s)",
+  "a descriptor export failure leaves the command root with nothing to clean up (%s)",
   async (programs) => {
     const f = await fixture({ programs });
-    const cause = new Error("discard did not release the transferred description");
     try {
       const stream = () => ({
         kind: "pipe" as const,
@@ -306,28 +319,21 @@ test.each(policies)(
         readiness: () => ({ readable: true, writable: true, hangup: false }),
       });
       for (const fd of [0, 1]) f.descriptors.openAt(fd, stream(), 0n, 0n);
-      const target = Promise.withResolvers<number>();
-      let published = false;
       let exported = false;
       const source = f.client(f.root, {
-        postMessage: () => {
-          published = true;
-        },
         codec: {
           ...noDescriptors,
-          export(_descriptor, pid) {
+          export() {
             if (exported) throw new Error("second descriptor export failed");
             exported = true;
-            target.resolve(pid);
             return { kind: "retained" };
-          },
-          discard() {
-            throw cause;
           },
         },
       });
+      // The request describes descriptors without taking references, so a failed description
+      // leaves nothing to discard and the owner never sees the spawn.
       expect(() =>
-        source.spawn(source.pid, {
+        source.ownerRequest(source.pid, {
           ...request,
           fds: [
             { parent: 0, child: 0 },
@@ -335,14 +341,8 @@ test.each(policies)(
           ],
         }),
       ).toThrow("second descriptor export failed");
-      expect(published).toBe(false);
-      const pid = await target.promise;
-      const state = findDirectoryProcess(f.root, pid);
-      expect(state).toBeDefined();
-      expect(state && controlLoad(state.confirmed)).toBe(0);
-      expect(() => f.broker.checkCommandCleanup(f.root, true)).toThrow(
-        `Spawn transfer to process ${pid}`,
-      );
+      expect(f.broker.checkCommandCleanup(f.root, true)).toBe(true);
+      expect(f.calls).toEqual([]);
     } finally {
       await f.close();
     }
@@ -363,9 +363,7 @@ test.each(policies)(
       },
     });
     try {
-      const child = f.spawn();
-      await f.broker.runtimeMessage(child.message, f.root.pid);
-      await f.supervisor.start(child.pid);
+      const child = await f.spawn();
       const message = Promise.withResolvers<Extract<WorkerProcessMessage, { operation: "exec" }>>();
       const source = f.client(child.transport, {
         prepareExec: () => ({}),
@@ -406,17 +404,9 @@ test("the leader can exit while an independent child's real retirement fences re
     },
   });
   try {
-    const leader = f.spawn();
-    await f.broker.runtimeMessage(leader.message, f.root.pid);
-    await f.supervisor.start(leader.pid);
-    held = createFilesystemIdentity();
-    const child = f.spawn(
-      f.client(leader.transport, {
-        prepareSpawn: () => ({ data: { filesystem: held } }),
-      }),
-    );
-    await f.broker.runtimeMessage(child.message, leader.pid);
-    await f.supervisor.start(child.pid);
+    const leader = await f.spawn();
+    const child = await f.guestSpawn(leader.transport);
+    held = filesystemOf(child.transport);
     const parent = contexts.get(leader.pid);
     const descendant = contexts.get(child.pid);
     if (!parent || !descendant) throw new Error("missing process adapter");

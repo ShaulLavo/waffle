@@ -1,0 +1,228 @@
+import type { BrowserProcessBroker } from "../browser/process-broker.js";
+import type {
+  ProcessFilesystem,
+  SpawnedFilesystem,
+  StagedSuccessor,
+} from "../browser/process-broker/contracts.js";
+import {
+  ProcessOwnerService,
+  type OwnerControlMessage,
+  type OwnerPageMessage,
+} from "../proc/owner/service.js";
+import type { OwnerLaunchPayload, OwnerSpawnStep } from "../proc/owner/spawn.js";
+import type { SpawnRequest } from "../proc/types.js";
+import { allocateOwnerLane } from "../proc/owner/lane.js";
+import type {
+  WorkerProcessClient,
+  WorkerProcessOwner,
+  WorkerProcessTransport,
+} from "../proc/worker-client.js";
+import { createSpawnedVfsIdentity, type VfsIdentity } from "../vfs/runtime-bridge.js";
+import type { CallerContext } from "../vfs/types.js";
+
+export interface SpawnableHooks {
+  /** Runs at page receipt before the child's identity is minted; a throw refuses the attach. */
+  attach?(child: SpawnedFilesystem): void | Promise<void>;
+  /** Every spawned VFS pid the page exited without attaching, or rolled back. */
+  readonly exited?: number[];
+}
+
+/**
+ * A test filesystem with the page-receipt half of owner spawn: `attachSpawned` mints the
+ * child's identity from the root template, and `exitSpawned` records the pid.
+ */
+export function spawnableFilesystem<T extends ProcessFilesystem>(
+  filesystem: T,
+  hooks: SpawnableHooks = {},
+): T {
+  const exited = hooks.exited;
+  return Object.assign(filesystem, {
+    async attachSpawned(template: VfsIdentity, child: SpawnedFilesystem): Promise<StagedSuccessor> {
+      try {
+        await hooks.attach?.(child);
+      } catch (error) {
+        exited?.push(child.pid);
+        throw error;
+      }
+      const identity = createSpawnedVfsIdentity(template, child.pid, child.parentCaller);
+      return {
+        identity,
+        kernelFds: [],
+        publish() {},
+        rollback: async () => {
+          exited?.push(child.pid);
+        },
+      };
+    },
+    async exitSpawned(pid: number) {
+      exited?.push(pid);
+    },
+  });
+}
+
+const defaults: SpawnRequest = {
+  executable: "fixture",
+  argv: [],
+  env: {},
+  cwd: "/",
+  job: -1,
+  fds: [],
+};
+
+/** A page root's spawn through the process owner, awaited until the page settled the child. */
+export async function spawnFromRoot(
+  broker: BrowserProcessBroker,
+  client: WorkerProcessClient,
+  request: Partial<SpawnRequest> = {},
+): Promise<number> {
+  const pid = await client.spawnAsync(client.pid, { ...defaults, ...request });
+  await broker.admitted(pid);
+  return pid;
+}
+
+/** Give an adopted page root's client its process-owner channel. */
+export function attachOwner(broker: BrowserProcessBroker, client: WorkerProcessClient): void {
+  client.options.processOwner ??= broker.processOwner(client.pid);
+}
+
+/**
+ * The shipped process-owner Worker, built with `WorkerCtor`. Tests that swap `globalThis.Worker`
+ * to observe guest workers pass the original so the owner stays out of their counts.
+ */
+export function ownerWorker(WorkerCtor: typeof Worker = globalThis.Worker): () => Worker {
+  return () =>
+    new WorkerCtor(new URL("../browser/process-owner-worker.ts", import.meta.url), {
+      type: "module",
+      name: "waffle-process-owner",
+    });
+}
+
+export interface InProcessOwnerOptions {
+  readonly barrier?: (step: OwnerSpawnStep) => Promise<void> | void;
+}
+
+/**
+ * The production `ProcessOwnerService` behind a Worker-shaped object on the page's own thread.
+ * Messages cross in later tasks as they would between realms. `hold` keeps launch payloads
+ * between the owner and the page until `deliver`.
+ */
+export class InProcessOwnerWorker {
+  onmessage: ((event: MessageEvent) => void) | null = null;
+  onerror: ((event: ErrorEvent) => void) | null = null;
+  terminated = false;
+  /** The fault word guest channels registered with `guestChannel` share. */
+  readonly fault = new SharedArrayBuffer(4);
+  readonly service: ProcessOwnerService;
+  /** Every launch payload the owner posted, by child pid. */
+  readonly payloads = new Map<number, OwnerLaunchPayload>();
+  private held?: OwnerPageMessage[];
+
+  constructor(options: InProcessOwnerOptions = {}) {
+    this.service = new ProcessOwnerService(
+      { postMessage: (message) => this.toPage(message) },
+      options.barrier,
+    );
+  }
+
+  postMessage(message: OwnerControlMessage): void {
+    if (this.terminated) return;
+    setTimeout(() => {
+      if (!this.terminated) this.service.handle(message);
+    });
+  }
+
+  terminate(): void {
+    this.terminated = true;
+  }
+
+  addEventListener(): void {}
+  removeEventListener(): void {}
+
+  hold(): void {
+    this.held ??= [];
+  }
+
+  /** Resolves once the page has received every held payload. */
+  deliver(): Promise<void> {
+    const held = this.held ?? [];
+    this.held = undefined;
+    for (const message of held) this.toPage(message);
+    return new Promise((resolve) => setTimeout(resolve));
+  }
+
+  /** An `error` event, as an uncaught exception inside the owner Worker raises. */
+  fail(message = "process owner crashed"): void {
+    this.onerror?.({ message, preventDefault() {} } as ErrorEvent);
+  }
+
+  private toPage(message: OwnerPageMessage): void {
+    if (message.type === "launch")
+      this.payloads.set(message.payload.transport.pid, message.payload);
+    if (this.held && message.type === "launch") {
+      this.held.push(message);
+      return;
+    }
+    setTimeout(() => {
+      if (!this.terminated) this.onmessage?.({ data: message } as MessageEvent);
+    });
+  }
+}
+
+/**
+ * A `processOwnerWorker` source that records each in-process owner it starts. `hold` and
+ * `deliver` apply to the running owner, or to the next one the broker starts.
+ */
+export function inProcessOwner(options: InProcessOwnerOptions = {}) {
+  const workers: InProcessOwnerWorker[] = [];
+  let holding = false;
+  return {
+    workers,
+    source: (): Worker => {
+      const worker = new InProcessOwnerWorker(options);
+      if (holding) worker.hold();
+      workers.push(worker);
+      return worker as unknown as Worker;
+    },
+    hold() {
+      holding = true;
+      workers.at(-1)?.hold();
+    },
+    deliver(): Promise<void> {
+      holding = false;
+      return workers.at(-1)?.deliver() ?? Promise.resolve();
+    },
+  };
+}
+
+let nextGuestImage = 1_000_000;
+
+/**
+ * Register `transport` as a guest image on an in-process owner, as `launchOwnedWorker` does for
+ * a real guest Worker, for tests whose guest launch never starts a Worker. `root` is the owner's
+ * key for the adopted root, which is 1 for a broker's first root.
+ */
+export function guestChannel(
+  owner: InProcessOwnerWorker,
+  transport: WorkerProcessTransport,
+  filesystem: { readonly pid: number; readonly caller: CallerContext },
+  root = 1,
+): WorkerProcessOwner {
+  const lane = allocateOwnerLane((length) => new SharedArrayBuffer(length));
+  const { port1, port2 } = new MessageChannel();
+  owner.service.handle({
+    type: "image",
+    key: nextGuestImage++,
+    root,
+    directory: transport.directory,
+    slot: transport.slot,
+    pid: transport.pid,
+    generation: transport.generation,
+    vfsPid: filesystem.pid,
+    caller: filesystem.caller,
+    ...(transport.cgroup === undefined ? {} : { cgroup: transport.cgroup }),
+    ...(transport.commandTransfer ? { commandTransfer: transport.commandTransfer } : {}),
+    lane,
+    port: port2,
+  });
+  return { port: port1, lane, fault: owner.fault };
+}

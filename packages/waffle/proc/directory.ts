@@ -871,6 +871,8 @@ function settleJobLifetime(directory: SharedArrayBuffer, slot: number): boolean 
     if (lifetime === 3) return signalDirectoryJob(directory, group.id);
     if (lifetime !== 1) return false;
     const owner = find(directory, group.ownerPid);
+    // A concurrent sweep can settle the job and let its owner be collected after our sample.
+    if (!owner && controlLoad(group.lifetime) !== 1) return settleJobLifetime(directory, slot);
     if (!owner) throw new Error("owned job lost its owner identity");
     const outcome = readOutcome(directoryState(owner).signals.outcome);
     if (!outcome) return false;

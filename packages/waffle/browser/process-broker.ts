@@ -32,7 +32,7 @@ import {
 import { snapshotHostIdentity, type RuntimeHostIdentity } from "./process-context.js";
 import { type MemoryGroupHandle, type MemoryGroupSnapshot } from "../group/state.js";
 import { WorkerExecutableAccess } from "../proc/worker-access.js";
-import { directoryProcesses, findDirectoryProcess, isCollectedProcess } from "../proc/directory.js";
+import { directoryProcesses } from "../proc/directory.js";
 import { isRevoked } from "../core/filesystem-section.js";
 import type { VfsIdentity as FilesystemIdentity } from "../vfs/runtime-bridge.js";
 
@@ -215,7 +215,8 @@ export class BrowserProcessBroker {
       open: () => !this.suspended && this.ownerFailure === undefined,
       admit: (transport, request, receipt) => this.admitSpawned(transport, request, receipt),
       executableName: (parentPid, executable) => this.images.executableName(parentPid, executable),
-      settled: (pid) => this.spawnSettled(pid),
+      remembers: (parentPid) => this.ownerRoots.has(parentPid),
+      registered: (pid) => this.transport.get(pid) !== undefined,
       discard: (token) => this.descriptors.discard().discard(token),
       report: (error) => this.report(error),
     });
@@ -748,14 +749,6 @@ export class BrowserProcessBroker {
   admitted(pid: number): Promise<void> {
     return this.receipts.admitted(pid);
   }
-  private spawnSettled(pid: number): boolean {
-    if (this.transport.get(pid)) return true;
-    for (const transport of this.rootDirectories.transports()) {
-      const state = findDirectoryProcessUnlessCollected(transport, pid);
-      if (state) return readOutcome(state.signals.outcome) !== null;
-    }
-    return false;
-  }
   private registerOwnerRoot(transport: WorkerProcessTransport): void {
     const template = filesystemIdentity(transport);
     const key = this.owner.registerRoot(transport, template);
@@ -769,6 +762,7 @@ export class BrowserProcessBroker {
     this.ownerRootImages.delete(pid);
     this.ownerRoots.delete(pid);
     this.ownerTemplates.delete(root.key);
+    this.receipts.forgetRoot(root.key);
     try {
       if (image) this.owner.retireImage(image.key);
       this.owner.releaseRoot(root.key);
@@ -1712,14 +1706,5 @@ export class BrowserProcessBroker {
     } catch {
       /* Diagnostics must not interrupt consumer fencing or cleanup. */
     }
-  }
-}
-
-function findDirectoryProcessUnlessCollected(transport: WorkerProcessTransport, pid: number) {
-  try {
-    return findDirectoryProcess(transport, pid);
-  } catch (error) {
-    if (!isCollectedProcess(error)) throw error;
-    return undefined;
   }
 }

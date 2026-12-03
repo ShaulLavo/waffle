@@ -1,13 +1,11 @@
 import { bytes, type RuntimeReservations } from "../memory/reservations.js";
 import { testReservations } from "./fixtures/shared-memory-platform.js";
 import { startFixtureChild } from "./fixtures/browser-process-child.js";
-import { ProcessErrno } from "../proc/types.js";
 import { TaggedCells, controlLoad } from "../proc/control.js";
 import {
   collectDirectoryJob,
   collectDirectoryProcess,
   confirmDirectoryProcess,
-  directoryProcesses,
   findDirectoryJob,
 } from "../proc/directory.js";
 import { afterEach, expect, spyOn, test } from "bun:test";
@@ -28,10 +26,16 @@ import {
   createWorkerProcessTransport,
   WorkerProcessClient,
   workerProcessState,
-  workerProcessDirectoryId,
   type WorkerProcessMessage,
-  type WorkerSpawnTransfer,
 } from "../proc/worker-client.js";
+import { ProcessErrno, type SpawnRequest } from "../proc/types.js";
+import {
+  attachOwner,
+  guestChannel,
+  inProcessOwner,
+  spawnableFilesystem,
+  spawnFromRoot,
+} from "./owner-page-helpers.js";
 import { DescriptorTable } from "../core/descriptors.js";
 import {
   connectTestVfsPair as connectFilesystemIdentity,
@@ -79,14 +83,57 @@ function interruptibleFixtureProcesses() {
 }
 
 function unusedFilesystem(): ProcessFilesystem {
-  return {
+  return spawnableFilesystem({
     connect() {
       throw new Error("unused");
     },
     revoke() {},
     reap() {},
     async quiesce() {},
-  };
+  });
+}
+
+type InProcessOwner = ReturnType<typeof inProcessOwner>;
+const fixtureRequest: SpawnRequest = {
+  executable: "fixture",
+  argv: [],
+  env: {},
+  cwd: "/",
+  job: -1,
+  fds: [],
+};
+
+/**
+ * Commit a spawn from an adopted page root through an in-process owner and keep its launch
+ * payload away from the page: the child's directory row exists, nothing on the page knows it.
+ */
+async function commitChild(
+  broker: BrowserProcessBroker,
+  owner: InProcessOwner,
+  client: WorkerProcessClient,
+  request: Partial<SpawnRequest> = {},
+) {
+  attachOwner(broker, client);
+  owner.hold();
+  const pid = await client.spawnAsync(client.pid, { ...fixtureRequest, ...request });
+  const payload = owner.workers.at(-1)!.payloads.get(pid)!;
+  return { pid, payload, transport: payload.transport };
+}
+
+/** Wait until the page's received set is empty: every receipt registered or settled. */
+async function settledReceipts(broker: BrowserProcessBroker) {
+  const receipts = Reflect.get(broker, "receipts") as { readonly size: number };
+  const deadline = performance.now() + 10_000;
+  while (receipts.size) {
+    if (performance.now() > deadline) throw new Error("spawn receipts did not settle");
+    await new Promise((resolve) => setTimeout(resolve, 1));
+  }
+}
+
+/** Deliver every held payload and wait until the page settled `pid`. */
+async function admitChild(broker: BrowserProcessBroker, owner: InProcessOwner, pid: number) {
+  await owner.deliver();
+  await broker.admitted(pid);
 }
 async function reserveFixtureChild(broker: BrowserProcessBroker, executable: string) {
   const root = await broker.adoptRoot({ memory: [] });
@@ -102,10 +149,7 @@ async function reserveFixtureChild(broker: BrowserProcessBroker, executable: str
   return { root, supervisor, pid };
 }
 
-function pipeClientFixture(
-  identities: ProcessIdentityAllocator,
-  prepare?: (host: WorkerPipeHost, pid: number) => WorkerSpawnTransfer,
-) {
+function pipeClientFixture(identities: ProcessIdentityAllocator) {
   const root = createWorkerProcessTransport({
     pid: identities.pid(),
     job: identities.job(),
@@ -123,18 +167,12 @@ function pipeClientFixture(
     descriptors,
     codec: host.codec(),
     postMessage: (message) => messages.push(message),
-    prepareSpawn: (pid) =>
-      prepare?.(host, pid) ?? { data: { filesystem: createFilesystemIdentity() } },
   });
-  return { root, messages, descriptors, client };
+  return { root, messages, descriptors, client, host };
 }
 
 /** A runtime root client whose descriptor codec is never used; spawn notices land in `notices`. */
-function adoptedRootClientFixture(
-  identities: ProcessIdentityAllocator,
-  capacity: number,
-  prepareSpawn?: ConstructorParameters<typeof WorkerProcessClient>[0]["prepareSpawn"],
-) {
+function adoptedRootClientFixture(identities: ProcessIdentityAllocator, capacity: number) {
   const root = createWorkerProcessTransport({
     pid: identities.pid(),
     job: identities.job(),
@@ -156,7 +194,6 @@ function adoptedRootClientFixture(
       },
       discard() {},
     },
-    prepareSpawn,
     postMessage: (message) => notices.push(message),
   });
   return { root, descriptors, notices, client };
@@ -166,6 +203,7 @@ test("one browser process owner admits multiple roots with shared monotonically 
   const identities = new ProcessIdentityAllocator();
   const table = new ProcessTable(identities);
   const broker = new BrowserProcessBroker({
+    processOwnerWorker: inProcessOwner().source,
     reservations: testReservations(),
     identities,
     table,
@@ -206,6 +244,7 @@ test("root admission cannot create a live process behind concurrent disposal", a
   const identities = new ProcessIdentityAllocator(),
     table = new ProcessTable(identities);
   const broker = new BrowserProcessBroker({
+    processOwnerWorker: inProcessOwner().source,
     reservations: testReservations(),
     identities,
     table,
@@ -227,6 +266,7 @@ test("revocation never allocates a process in an unrelated root pipe registry", 
     table = new ProcessTable(identities);
   const reservations = testReservations();
   const broker = new BrowserProcessBroker({
+    processOwnerWorker: inProcessOwner().source,
     reservations,
     identities,
     table,
@@ -304,13 +344,14 @@ test("failed direct root activation retains its consumer fence and stop capabili
     }
   }
   const broker = new BrowserProcessBroker({
+    processOwnerWorker: inProcessOwner().source,
     reservations: testReservations(),
     identities,
     table,
     registry: new ExecutableRegistry(),
     activate: async () => ({ ...proc, ProcessSupervisor: PartialSupervisor }),
     onError() {},
-    filesystem: {
+    filesystem: spawnableFilesystem({
       connect() {
         throw new Error("unused");
       },
@@ -319,7 +360,7 @@ test("failed direct root activation retains its consumer fence and stop capabili
       },
       reap() {},
       quiesce: () => fence,
-    },
+    }),
     launch() {
       throw new Error("unused");
     },
@@ -355,6 +396,7 @@ test("adopting and closing a pipe-only root never activates a supervisor", async
     table = new ProcessTable(identities);
   let activations = 0;
   const broker = new BrowserProcessBroker({
+    processOwnerWorker: inProcessOwner().source,
     reservations: testReservations(),
     identities,
     table,
@@ -389,6 +431,7 @@ test("explicit lazy root identities advance the shared allocator before activati
     table = new ProcessTable(identities);
   let activations = 0;
   const broker = new BrowserProcessBroker({
+    processOwnerWorker: inProcessOwner().source,
     reservations: testReservations(),
     identities,
     table,
@@ -457,6 +500,7 @@ test("job kill publishes every lazy direct and runtime root before callbacks and
       ),
     );
   const broker = new BrowserProcessBroker({
+    processOwnerWorker: inProcessOwner().source,
     reservations: testReservations(),
     identities,
     table,
@@ -526,18 +570,19 @@ test("disposal settles every consumer stop before disposing fenced relays and re
   const events: string[] = [];
   const reservations = testReservations();
   const broker = new BrowserProcessBroker({
+    processOwnerWorker: inProcessOwner().source,
     reservations,
     identities,
     table,
     registry: new ExecutableRegistry(),
-    filesystem: {
+    filesystem: spawnableFilesystem({
       connect() {
         throw new Error("unused");
       },
       revoke() {},
       reap() {},
       quiesce: () => fence,
-    },
+    }),
     launch() {
       throw new Error("unused");
     },
@@ -629,19 +674,20 @@ test("a rejected filesystem fence does not stop consumers or force relay disposa
     relayDisposals = 0;
   const reservations = testReservations();
   const broker = new BrowserProcessBroker({
+    processOwnerWorker: inProcessOwner().source,
     reservations,
     identities,
     table,
     registry: new ExecutableRegistry(),
     onError() {},
-    filesystem: {
+    filesystem: spawnableFilesystem({
       connect() {
         throw new Error("unused");
       },
       revoke() {},
       reap() {},
       quiesce: () => fence,
-    },
+    }),
     launch() {
       throw new Error("unused");
     },
@@ -704,6 +750,7 @@ for (const operation of ["process", "job"] as const)
     const identities = new ProcessIdentityAllocator(),
       table = new ProcessTable(identities);
     const broker = new BrowserProcessBroker({
+      processOwnerWorker: inProcessOwner().source,
       reservations: testReservations(),
       identities,
       table,
@@ -739,6 +786,7 @@ for (const kind of ["direct", "runtime"] as const)
     const filesystem = createFilesystemIdentity();
     const reservations = testReservations();
     const broker = new BrowserProcessBroker({
+      processOwnerWorker: inProcessOwner().source,
       reservations,
       identities,
       table,
@@ -806,6 +854,7 @@ test("root retirement waits for the filesystem fence", async () => {
   });
   let retired = 0;
   const broker = new BrowserProcessBroker({
+    processOwnerWorker: inProcessOwner().source,
     reservations: testReservations(),
     identities,
     table,
@@ -843,6 +892,7 @@ test("a pending admission lease retains a completed root until released exactly 
     table = new ProcessTable(identities);
   let retired = 0;
   const broker = new BrowserProcessBroker({
+    processOwnerWorker: inProcessOwner().source,
     reservations: testReservations(),
     identities,
     table,
@@ -879,6 +929,7 @@ test("a direct root retains its controller while immutable-root descendants outl
     table = new ProcessTable(identities);
   let retired = 0;
   const broker = new BrowserProcessBroker({
+    processOwnerWorker: inProcessOwner().source,
     reservations: testReservations(),
     identities,
     table,
@@ -926,6 +977,7 @@ test("a long-running direct root does not retain settled child filesystem fences
   const identities = new ProcessIdentityAllocator(),
     table = new ProcessTable(identities);
   const broker = new BrowserProcessBroker({
+    processOwnerWorker: inProcessOwner().source,
     reservations: testReservations(),
     identities,
     table,
@@ -975,6 +1027,7 @@ test("a long-running direct root does not retain settled child filesystem fences
 
 for (const operation of ["states", "revoke"] as const)
   test(`browser ${operation} enumeration skips a concurrently collected unrelated process`, async () => {
+    const owner = inProcessOwner();
     const identities = new ProcessIdentityAllocator(),
       table = new ProcessTable(identities);
     const broker = new BrowserProcessBroker({
@@ -983,29 +1036,16 @@ for (const operation of ["states", "revoke"] as const)
       table,
       registry: new ExecutableRegistry(),
       filesystem: unusedFilesystem(),
+      processOwnerWorker: owner.source,
       launch() {
         throw new Error("unused");
       },
     });
-    const {
-      root,
-      descriptors,
-      notices: messages,
-      client,
-    } = adoptedRootClientFixture(identities, 2);
+    const { root, descriptors, client } = adoptedRootClientFixture(identities, 2);
     let load: ReturnType<typeof spyOn> | undefined;
     try {
       await broker.adoptRuntimeRoot(root, { memory: [] });
-      client.spawn(client.pid, {
-        executable: "fixture",
-        argv: [],
-        env: {},
-        cwd: "/",
-        job: -1,
-        fds: [],
-      });
-      const notice = messages[0]!;
-      if (notice.operation !== "spawn") throw new Error("missing spawn fixture");
+      const notice = await commitChild(broker, owner, client);
       const child = workerProcessState(notice.transport);
       claimOutcome(child.signals.outcome, { kind: "exited", code: 0 });
       confirmDirectoryProcess(notice.transport);
@@ -1036,6 +1076,7 @@ for (const operation of ["states", "revoke"] as const)
   });
 
 test("suspension still fences and stops every consumer when a Worker collects a captured process", async () => {
+  const owner = inProcessOwner();
   const identities = new ProcessIdentityAllocator(),
     table = new ProcessTable(identities);
   let stops = 0,
@@ -1048,7 +1089,8 @@ test("suspension still fences and stops every consumer when a Worker collects a 
     table,
     registry: new ExecutableRegistry(),
     onError: (error) => diagnostics.push(error),
-    filesystem: {
+    processOwnerWorker: owner.source,
+    filesystem: spawnableFilesystem({
       connect() {
         throw new Error("unused");
       },
@@ -1057,12 +1099,12 @@ test("suspension still fences and stops every consumer when a Worker collects a 
       async quiesce() {
         fenced++;
       },
-    },
+    }),
     launch() {
       throw new Error("unused");
     },
   });
-  const { root, descriptors, notices, client } = adoptedRootClientFixture(identities, 2);
+  const { root, descriptors, client } = adoptedRootClientFixture(identities, 2);
   let load: ReturnType<typeof spyOn> | undefined;
   try {
     await broker.adoptRuntimeRoot(root, {
@@ -1074,16 +1116,7 @@ test("suspension still fences and stops every consumer when a Worker collects a 
         retired++;
       },
     });
-    client.spawn(client.pid, {
-      executable: "fixture",
-      argv: [],
-      env: {},
-      cwd: "/",
-      job: -1,
-      fds: [],
-    });
-    const notice = notices[0]!;
-    if (notice.operation !== "spawn") throw new Error("missing spawn fixture");
+    const notice = await commitChild(broker, owner, client);
     const child = workerProcessState(notice.transport),
       rootState = workerProcessState(root);
     claimOutcome(child.signals.outcome, { kind: "exited", code: 0 });
@@ -1129,6 +1162,7 @@ test("suspension skips consumed shared outcomes still retained in completed host
     retired = 0;
   const diagnostics: unknown[] = [];
   const broker = new BrowserProcessBroker({
+    processOwnerWorker: inProcessOwner().source,
     reservations: testReservations(),
     identities,
     table,
@@ -1139,9 +1173,7 @@ test("suspension skips consumed shared outcomes still retained in completed host
       return { terminate() {} };
     },
   });
-  const { root, descriptors, notices, client } = adoptedRootClientFixture(identities, 2, () => ({
-    data: { filesystem: createFilesystemIdentity() },
-  }));
+  const { root, descriptors, notices, client } = adoptedRootClientFixture(identities, 2);
   try {
     await broker.adoptRuntimeRoot(root, {
       memory: [],
@@ -1152,17 +1184,9 @@ test("suspension skips consumed shared outcomes still retained in completed host
         retired++;
       },
     });
-    const pid = client.spawn(client.pid, {
-      executable: "fixture",
-      argv: [],
-      env: {},
-      cwd: "/",
-      job: -1,
-      fds: [],
-    });
-    await broker.runtimeMessage(notices.shift()!, client.pid);
+    attachOwner(broker, client);
+    const pid = await spawnFromRoot(broker, client);
     const supervisor = await broker.ready();
-    await supervisor.start(pid);
     const child = workerProcessState(broker.transportFor(pid)!);
     const completion = supervisor.waitForExit(client.pid, pid);
     supervisor.exit(pid, 23);
@@ -1185,6 +1209,7 @@ test("suspension skips consumed shared outcomes still retained in completed host
 
 for (const phase of ["publication", "outcome snapshot"] as const)
   test(`whole-job signalling continues after collection during ${phase}`, async () => {
+    const owner = inProcessOwner();
     const identities = new ProcessIdentityAllocator(),
       table = new ProcessTable(identities);
     const broker = new BrowserProcessBroker({
@@ -1193,11 +1218,12 @@ for (const phase of ["publication", "outcome snapshot"] as const)
       table,
       registry: new ExecutableRegistry(),
       filesystem: unusedFilesystem(),
+      processOwnerWorker: owner.source,
       launch() {
         throw new Error("unused");
       },
     });
-    const { root, descriptors, notices, client } = adoptedRootClientFixture(identities, 3);
+    const { root, descriptors, client } = adoptedRootClientFixture(identities, 3);
     let guard: ReturnType<typeof spyOn> | undefined;
     try {
       await broker.adoptRuntimeRoot(root, { memory: [] });
@@ -1209,12 +1235,8 @@ for (const phase of ["publication", "outcome snapshot"] as const)
         job: client.job,
         fds: [],
       };
-      client.spawn(client.pid, request);
-      client.spawn(client.pid, request);
-      const dead = notices[0]!,
-        live = notices[1]!;
-      if (dead.operation !== "spawn" || live.operation !== "spawn")
-        throw new Error("missing spawn fixture");
+      const dead = await commitChild(broker, owner, client, request);
+      const live = await commitChild(broker, owner, client, request);
       const child = workerProcessState(dead.transport),
         sibling = workerProcessState(live.transport),
         rootState = workerProcessState(root);
@@ -1269,6 +1291,7 @@ for (const phase of ["publication", "outcome snapshot"] as const)
 
 test("a completed runtime root retains queued background descendants until their job is reaped", async () => {
   const { identities, table, registry } = interruptibleFixtureProcesses();
+  const processOwner = inProcessOwner();
   let retired = 0,
     launches = 0;
   const broker = new BrowserProcessBroker({
@@ -1276,19 +1299,14 @@ test("a completed runtime root retains queued background descendants until their
     identities,
     table,
     registry,
+    processOwnerWorker: processOwner.source,
     filesystem: unusedFilesystem(),
     launch() {
       launches++;
       return { terminate() {} };
     },
   });
-  const { root, messages, descriptors, client } = pipeClientFixture(identities, (host, pid) => {
-    host.registry.registerProcess(pid);
-    return {
-      data: { filesystem: createFilesystemIdentity(), pipeRegistry: host.registry.handle() },
-      cancel: () => host.registry.collectProcess(pid),
-    };
-  });
+  const { root, descriptors, client } = pipeClientFixture(identities);
   try {
     const controller = {
       retired() {
@@ -1298,21 +1316,15 @@ test("a completed runtime root retains queued background descendants until their
     await broker.adoptRuntimeRoot(root, { memory: [], ...controller });
     const owner = Reflect.get(broker, "transport") as WorkerProcessBroker;
     expect(() => owner.releaseRoot(client.pid)).toThrow(/unconfirmed or unreaped/);
-    const childPid = client.spawn(client.pid, {
-      executable: "fixture",
+    const { pid: childPid } = await commitChild(broker, processOwner, client, {
       argv: ["fixture"],
-      env: {},
-      cwd: "/",
-      job: -1,
-      fds: [],
     });
     await broker.rootExit(client.pid, 0);
     expect(() => owner.releaseRoot(client.pid)).toThrow(/unconfirmed or unreaped/);
     expect(retired).toBe(0);
     expect(broker.transportFor(client.pid)).toBe(root);
-    for (const message of messages) await broker.runtimeMessage(message, client.pid);
+    await admitChild(broker, processOwner, childPid);
     const supervisor = await broker.ready();
-    await supervisor.start(childPid);
     expect(launches).toBe(1);
     const childJob = supervisor.get(childPid)!.job;
     expect(supervisor.canWaitJob(client.pid, childJob)).toBe(true);
@@ -1338,6 +1350,7 @@ test("reentrant disposal shares one promise and stops each consumer once", async
   let stops = 0,
     nested: Promise<void> | undefined;
   const broker = new BrowserProcessBroker({
+    processOwnerWorker: inProcessOwner().source,
     reservations: testReservations(),
     identities,
     table,
@@ -1399,12 +1412,13 @@ for (const terminal of ["cleanup-error", "exit", "error"] as const)
       releaseFence = resolve;
     });
     const broker = new BrowserProcessBroker({
+      processOwnerWorker: inProcessOwner().source,
       reservations: testReservations(),
       identities,
       table,
       registry,
       onError: (error) => diagnostics.push(error),
-      filesystem: {
+      filesystem: spawnableFilesystem({
         connect(identity) {
           const { client, server } = connectFilesystemIdentity(identity);
           channels.push(client.port, server.port);
@@ -1415,27 +1429,19 @@ for (const terminal of ["cleanup-error", "exit", "error"] as const)
           reaped++;
         },
         quiesce: () => fence,
-      },
+      }),
       launch: (context) =>
         broker.launchWorker(context, {
           worker: "http://localhost/fixture-worker.js",
           request: { module: context.module, args: context.request.argv, env: context.request.env },
         }),
     });
-    const { root, messages, descriptors, client } = pipeClientFixture(identities);
+    const { root, descriptors, client } = pipeClientFixture(identities);
     try {
       await broker.adoptRuntimeRoot(root, { memory: [] });
-      const pid = client.spawn(client.pid, {
-        executable: "fixture",
-        argv: ["fixture"],
-        env: {},
-        cwd: "/",
-        job: -1,
-        fds: [],
-      });
-      for (const message of messages) await broker.runtimeMessage(message, client.pid);
+      attachOwner(broker, client);
+      const pid = await spawnFromRoot(broker, client, { argv: ["fixture"] });
       const supervisor = await broker.ready();
-      await supervisor.start(pid);
       const transport = broker.transportFor(pid)!;
       claimOutcome(workerProcessState(transport).signals.outcome, { kind: "exited", code: 7 });
       workers[0]!.emit({
@@ -1483,6 +1489,7 @@ for (const diagnostic of ["inherited", "controller"] as const)
       output: string[] = [],
       source = new DescriptorTable();
     const broker = new BrowserProcessBroker({
+      processOwnerWorker: inProcessOwner().source,
       reservations: testReservations(),
       identities,
       table,
@@ -1568,6 +1575,7 @@ test("broker disposal does not await a controller startup diagnostic that never 
     stopped = 0;
   const errors: unknown[] = [];
   const broker = new BrowserProcessBroker({
+    processOwnerWorker: inProcessOwner().source,
     reservations: testReservations(),
     identities,
     table,
@@ -1647,11 +1655,12 @@ for (const failure of ["first-import", "error-event", "running-error"] as const)
       module: new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])),
     });
     const broker = new BrowserProcessBroker({
+      processOwnerWorker: inProcessOwner().source,
       reservations: testReservations(),
       identities,
       table,
       registry,
-      filesystem: {
+      filesystem: spawnableFilesystem({
         connect(identity) {
           const pair = connectFilesystemIdentity(identity);
           ports.push(pair.client.port, pair.server.port);
@@ -1660,27 +1669,19 @@ for (const failure of ["first-import", "error-event", "running-error"] as const)
         revoke() {},
         reap() {},
         async quiesce() {},
-      },
+      }),
       launch: (context) =>
         broker.launchWorker(context, {
           worker: "http://localhost/worker.js",
           request: { module: context.module, args: [], env: {} },
         }),
     });
-    const { root, messages, descriptors, client } = pipeClientFixture(identities);
+    const { root, descriptors, client } = pipeClientFixture(identities);
     try {
       await broker.adoptRuntimeRoot(root, { memory: [] });
-      const pid = client.spawn(client.pid, {
-        executable: "fixture",
-        argv: [],
-        env: {},
-        cwd: "/",
-        job: -1,
-        fds: [],
-      });
-      for (const message of messages) await broker.runtimeMessage(message, client.pid);
+      attachOwner(broker, client);
+      const pid = await spawnFromRoot(broker, client);
       const supervisor = await broker.ready();
-      await supervisor.start(pid);
       const worker = workers[0]!;
       if (failure === "first-import")
         await failFirstWorkerImport(worker.request!, (data) => worker.emit(data));
@@ -1768,13 +1769,17 @@ for (const activation of ["lazy", "eager"] as const)
       const diagnostics: unknown[] = [],
         ports: MessagePort[] = [];
       const previousWorker = globalThis.Worker,
-        workers = new Map<number, FakeWorker>();
+        workers = new Map<number, FakeWorker>(),
+        requests = new Map<number, import("../browser/worker.js").RuntimeWorkerRequest>();
+      const processOwner = inProcessOwner();
       class FakeWorker {
         onmessage: ((event: MessageEvent) => void) | null = null;
         onerror: ((event: ErrorEvent) => void) | null = null;
         terminations = 0;
         postMessage(request: import("../browser/worker.js").RuntimeWorkerRequest) {
-          workers.set(workerProcessState(request.runtimeProcess!).pid, this);
+          const pid = workerProcessState(request.runtimeProcess!).pid;
+          workers.set(pid, this);
+          requests.set(pid, request);
           claimBootstrap(request.runtimeProcess);
         }
         terminate() {
@@ -1804,11 +1809,12 @@ for (const activation of ["lazy", "eager"] as const)
       regressionCleanups.push(cleanup);
       globalThis.Worker = FakeWorker as unknown as typeof Worker;
       const broker = new BrowserProcessBroker({
+        processOwnerWorker: processOwner.source,
         reservations: testReservations(),
         identities,
         table,
         registry,
-        filesystem: {
+        filesystem: spawnableFilesystem({
           connect(identity) {
             const { client, server } = connectFilesystemIdentity(identity);
             ports.push(client.port, server.port);
@@ -1817,7 +1823,7 @@ for (const activation of ["lazy", "eager"] as const)
           revoke: revokeFilesystem,
           reap: revokeFilesystem,
           async quiesce() {},
-        },
+        }),
         launch(context) {
           contexts.set(context.pid, context);
           return broker!.launchWorker(context, {
@@ -1840,7 +1846,10 @@ for (const activation of ["lazy", "eager"] as const)
       });
       root.data = { filesystem: createFilesystemIdentity() };
       const messages: WorkerProcessMessage[] = [];
-      const makeClient = (transport: typeof root) => {
+      const makeClient = (
+        transport: typeof root,
+        processOwner?: import("../browser/worker.js").RuntimeWorkerRequest["processOwner"],
+      ) => {
         const descriptors = new DescriptorTable();
         tables.push(descriptors);
         const host = new WorkerPipeHost({
@@ -1862,16 +1871,7 @@ for (const activation of ["lazy", "eager"] as const)
           postMessage(message) {
             messages.push(structuredClone(message));
           },
-          prepareSpawn: (pid) => {
-            host.registry.registerProcess(pid);
-            return {
-              data: {
-                filesystem: createFilesystemIdentity(),
-                pipeRegistry: host.registry.handle(),
-              },
-              cancel: () => host.registry.collectProcess(pid),
-            };
-          },
+          ...(processOwner ? { processOwner } : {}),
         });
         client.installBindings();
         return { client, descriptors, host };
@@ -1891,17 +1891,25 @@ for (const activation of ["lazy", "eager"] as const)
           pair = owner.host.createPipe();
         reader = pair[0];
         const writerFd = owner.descriptors.open(pair[1], 127n, 63n);
-        const parentPid = owner.client.spawn(owner.client.pid, spawn("leader", -1, writerFd));
+        attachOwner(broker, owner.client);
+        const parentPid = await bounded(
+          spawnFromRoot(broker, owner.client, spawn("leader", -1, writerFd)),
+        );
         owner.descriptors.close(writerFd);
         while (messages.length)
           await bounded(broker.runtimeMessage(messages.shift()!, owner.client.pid));
         const supervisor = await bounded(broker.ready());
-        await bounded(supervisor.start(parentPid));
-        const parent = makeClient(broker.transportFor(parentPid)!);
-        const childPid = parent.client.spawn(parentPid, spawn("descendant", parent.client.job, 1));
-        const notice = messages.shift()!;
-        expect(notice.operation).toBe("spawn");
-        const inherited = notice.transport.resources[0] as {
+        // The leader's image reaches the owner on the channel its bootstrap carried.
+        const parent = makeClient(
+          broker.transportFor(parentPid)!,
+          requests.get(parentPid)!.processOwner,
+        );
+        processOwner.hold();
+        const childPid = await bounded(
+          parent.client.spawnAsync(parentPid, spawn("descendant", parent.client.job, 1)),
+        );
+        const payload = processOwner.workers.at(-1)!.payloads.get(childPid)!;
+        const inherited = payload.transport.resources[0] as {
           endpoint: import("../proc/pipes.js").PipeEndpointHandle;
         };
         const control = new Int32Array(inherited.endpoint.buffer, 0, 6),
@@ -1909,7 +1917,7 @@ for (const activation of ["lazy", "eager"] as const)
         const lifetime = new Int32Array(inherited.endpoint.lifetime);
         const parentWorker = workers.get(parentPid)!;
         if (exitAt === "before-launch") {
-          parentWorker.emit(notice);
+          await processOwner.deliver();
           await bounded(moduleRequested);
         }
         // The guest can complete before the page dispatches its already-posted spawn event.
@@ -1924,8 +1932,9 @@ for (const activation of ["lazy", "eager"] as const)
           ).filesystem,
         );
         if (exitAt === "before-admission") {
-          parentWorker.emit(notice);
+          const delivered = processOwner.deliver();
           expect(supervisor.get(childPid)).toBeUndefined();
+          await delivered;
         }
         parentWorker.emit({ type: "exit", code: 0 });
         expect((await bounded(supervisor.waitForExit(owner.client.pid, parentPid))).status).toBe(0);
@@ -2010,12 +2019,13 @@ for (const completion of [
     globalThis.Worker = FakeWorker as unknown as typeof Worker;
     const { identities, table, registry } = interruptibleFixtureProcesses();
     const broker = new BrowserProcessBroker({
+      processOwnerWorker: inProcessOwner().source,
       reservations: testReservations(),
       identities,
       table,
       registry,
       onError() {},
-      filesystem: {
+      filesystem: spawnableFilesystem({
         connect(identity) {
           if (completion === "connect-failure") throw new Error("connection failed");
           const { client, server } = connectFilesystemIdentity(identity);
@@ -2028,7 +2038,7 @@ for (const completion of [
         },
         quiesce: (identity) =>
           identity === controllerFilesystem ? controllerFilesystemFence : filesystemFence,
-      },
+      }),
       launch(context) {
         broker.registerController(context.pid, {
           filesystem: controllerFilesystem,
@@ -2163,12 +2173,13 @@ for (const [ending, started] of [
     globalThis.Worker = FakeWorker as unknown as typeof Worker;
     const { identities, table, registry } = interruptibleFixtureProcesses();
     const broker = new BrowserProcessBroker({
+      processOwnerWorker: inProcessOwner().source,
       reservations: testReservations(),
       identities,
       table,
       registry,
       onError() {},
-      filesystem: {
+      filesystem: spawnableFilesystem({
         connect(identity) {
           guests.add(identity);
           const { client, server } = connectFilesystemIdentity(identity);
@@ -2184,7 +2195,7 @@ for (const [ending, started] of [
         async quiesce(identity) {
           if (guests.has(identity)) events.push("quiesce");
         },
-      },
+      }),
       launch: (context) =>
         broker.launchWorker(context, {
           worker: "http://localhost/fixture-worker.js",
@@ -2242,6 +2253,7 @@ for (const controllerStop of [false, true])
       release = resolve;
     });
     const broker = new BrowserProcessBroker({
+      processOwnerWorker: inProcessOwner().source,
       reservations: testReservations(),
       identities,
       table,
@@ -2325,6 +2337,7 @@ test("a controller registered before module rejection fences and settles physica
     releaseStop = resolve;
   });
   const broker = new BrowserProcessBroker({
+    processOwnerWorker: inProcessOwner().source,
     reservations: testReservations(),
     identities,
     table,
@@ -2385,6 +2398,7 @@ test("lazy external roots revoke before fencing without activating a supervisor"
     release = resolve;
   });
   const broker = new BrowserProcessBroker({
+    processOwnerWorker: inProcessOwner().source,
     reservations: testReservations(),
     identities,
     table,
@@ -2448,6 +2462,7 @@ test("a pending external launcher retains authority until its late rejection wit
     rejectLaunch = reject;
   });
   const broker = new BrowserProcessBroker({
+    processOwnerWorker: inProcessOwner().source,
     reservations: testReservations(),
     identities,
     table,
@@ -2513,6 +2528,7 @@ test("a throwing exited notification still settles failed-start cleanup before r
     releaseStop = resolve;
   });
   const broker = new BrowserProcessBroker({
+    processOwnerWorker: inProcessOwner().source,
     reservations: testReservations(),
     identities,
     table,
@@ -2598,6 +2614,7 @@ for (const settlement of ["resolve", "reject"] as const)
       },
     };
     const broker = new BrowserProcessBroker({
+      processOwnerWorker: inProcessOwner().source,
       reservations: testReservations(),
       identities,
       table,
@@ -2686,6 +2703,7 @@ for (const exitAt of ["after launch", "during launch", "launch throws"] as const
       release = resolve;
     });
     const broker = new BrowserProcessBroker({
+      processOwnerWorker: inProcessOwner().source,
       reservations: testReservations(),
       identities,
       table,
@@ -2762,7 +2780,9 @@ for (const activation of ["lazy", "eager"] as const)
         registry = new ExecutableRegistry();
       const module = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
       registry.register("bun-like", { module, adapter: "fixture", interruptible: true });
+      const processOwner = inProcessOwner();
       const broker = new BrowserProcessBroker({
+        processOwnerWorker: processOwner.source,
         reservations: testReservations(),
         identities,
         table,
@@ -2780,7 +2800,10 @@ for (const activation of ["lazy", "eager"] as const)
       root.data = { filesystem: createFilesystemIdentity() };
       const messages: WorkerProcessMessage[] = [],
         tables: DescriptorTable[] = [];
-      const makeClient = (transport: typeof root) => {
+      const makeClient = (
+        transport: typeof root,
+        processOwner?: import("../proc/worker-client.js").WorkerProcessOwner,
+      ) => {
         const descriptors = new DescriptorTable();
         tables.push(descriptors);
         const host = new WorkerPipeHost({
@@ -2792,9 +2815,7 @@ for (const activation of ["lazy", "eager"] as const)
           descriptors,
           codec: host.codec(),
           postMessage: (message) => messages.push(message),
-          prepareSpawn: () => ({
-            data: { filesystem: createFilesystemIdentity(), pipeRegistry: host.registry.handle() },
-          }),
+          ...(processOwner ? { processOwner } : {}),
         });
         const abi = new ProcessABI({
           processIdentity: client.processIdentity,
@@ -2819,21 +2840,34 @@ for (const activation of ["lazy", "eager"] as const)
         await broker.adoptRuntimeRoot(root, { memory: [] });
         if (activation === "eager") await broker.ready();
         const shell = makeClient(root);
-        const bunPid = shell.client.spawn(shell.client.pid, request(0));
-        const bunNotice = messages.shift()!;
-        const bun = makeClient(bunNotice.transport),
+        attachOwner(broker, shell.client);
+        const bunPid = await spawnFromRoot(broker, shell.client, request(0));
+        const owner = processOwner.workers.at(-1)!;
+        const bunNotice = owner.payloads.get(bunPid)!;
+        processOwner.hold();
+        // Bun's launch started no Worker; its image reaches the owner as a launch would wire it.
+        const bun = makeClient(
+            bunNotice.transport,
+            guestChannel(owner, bunNotice.transport, {
+              pid: bunNotice.vfsPid,
+              caller: bunNotice.parentCaller,
+            }),
+          ),
           job = bun.abi.imports.job_of!(0);
-        const childPid = bun.client.spawn(bunPid, request(job)),
-          childNotice = messages.shift()!;
+        const childPid = await bun.client.spawnAsync(bunPid, request(job)),
+          childNotice = owner.payloads.get(childPid)!;
         const child = makeClient(childNotice.transport);
+        const admit = async () => {
+          await processOwner.deliver();
+          // A refused receipt can settle and its row be collected before `admitted` is asked,
+          // so join the received set itself.
+          await settledReceipts(broker);
+        };
         expect(child.abi.imports.job_of!(0)).toBe(job);
         expect(controlLoad(workerProcessState(bunNotice.transport).jobPending, 0)).toBe(2);
         expect(child.client.job).toBe(job);
         expect(table.get(childPid)).toBeUndefined();
-        if (signalAt === "admitted") {
-          await broker.runtimeMessage(bunNotice, shell.client.pid);
-          await broker.runtimeMessage(childNotice, bunPid);
-        }
+        if (signalAt === "admitted") await admit();
         const childExit =
           signalAt === "admitted"
             ? (await broker.ready()).waitForExit(bunPid, childPid)
@@ -2841,19 +2875,17 @@ for (const activation of ["lazy", "eager"] as const)
         // Reserved descendants are targeted synchronously even before the page admits them.
         expect(shell.abi.imports.kill_job!(job, 9)).toBe(0);
         expect(readOutcome(child.client.signals.outcome)?.status).toBe(137);
-        if (signalAt === "reserved") {
-          await broker.runtimeMessage(bunNotice, shell.client.pid);
-          await broker.runtimeMessage(childNotice, bunPid);
-        }
+        if (signalAt === "reserved") await admit();
         while (messages.length) await broker.runtimeMessage(messages.shift()!, shell.client.pid);
         const supervisor = await broker.ready();
         await supervisor.waitForExit(shell.client.pid, bunPid);
+
         if (signalAt === "admitted") {
           expect(await childExit).toMatchObject({ kind: "signaled", code: 9, status: 137 });
           expect(supervisor.get(childPid)).toBeUndefined();
         } else {
-          // Admission rejects a killed sender's queued child, but confirms that shared
-          // reservation after cleanup instead of leaking its pending membership.
+          // A child killed while its payload was in flight never runs, and the page confirms
+          // its shared reservation after cleanup instead of leaking its pending membership.
           expect(supervisor.get(childPid)).toBeUndefined();
           // Its dead parent's orphan reservation is collected at the safety fence.
           expect(() => workerProcessState(childNotice.transport)).toThrow(
@@ -2879,6 +2911,7 @@ test("ignored broker notifications preserve the last actually delivered signal f
   const identities = new ProcessIdentityAllocator(),
     table = new ProcessTable(identities);
   const broker = new BrowserProcessBroker({
+    processOwnerWorker: inProcessOwner().source,
     reservations: testReservations(),
     identities,
     table,
@@ -2918,6 +2951,7 @@ test("startup diagnostics reject write-only stderr without calling its blocking 
   let writes = 0,
     closes = 0;
   const broker = new BrowserProcessBroker({
+    processOwnerWorker: inProcessOwner().source,
     reservations: testReservations(),
     identities,
     table,
@@ -2966,7 +3000,7 @@ async function admissionFixture(
     quiesce?(identity: VfsIdentity): Promise<void>;
     activate?: ConstructorParameters<typeof BrowserProcessBroker>[0]["activate"];
     allowDisposalFailure?: boolean;
-    prepareSpawn?(pid: number, broker: BrowserProcessBroker): void;
+    attach?: () => Promise<void>;
   } = {},
 ) {
   const owned: {
@@ -2974,14 +3008,10 @@ async function admissionFixture(
     descriptors?: DescriptorTable;
     reader?: PipeEndpoint;
   } = {};
-  let releaseTokens = () => {};
-  let restoreTransport = () => {};
   let cleaned = false;
   const cleanup = async () => {
     if (cleaned) return;
     cleaned = true;
-    releaseTokens();
-    restoreTransport();
     owned.descriptors?.dispose();
     owned.reader?.close();
     if (owned.broker)
@@ -2999,20 +3029,25 @@ async function admissionFixture(
   });
   const contexts: import("../proc/types.js").ProcessContext[] = [];
   const errors: unknown[] = [];
+  const owner = inProcessOwner();
   const broker = (owned.broker = new BrowserProcessBroker({
+    processOwnerWorker: owner.source,
     reservations: testReservations(),
     identities,
     table,
     registry,
     activate: options.activate,
-    filesystem: {
-      connect() {
-        throw new Error("unused");
+    filesystem: spawnableFilesystem(
+      {
+        connect() {
+          throw new Error("unused");
+        },
+        revoke: revokeFilesystem,
+        reap: revokeFilesystem,
+        quiesce: options.quiesce ?? (async () => {}),
       },
-      revoke: revokeFilesystem,
-      reap: revokeFilesystem,
-      quiesce: options.quiesce ?? (async () => {}),
-    },
+      options.attach ? { attach: options.attach } : {},
+    ),
     launch(context) {
       contexts.push(context);
       return { terminate() {} };
@@ -3032,6 +3067,10 @@ async function admissionFixture(
   const descriptors = (owned.descriptors = new DescriptorTable());
   const host = new WorkerPipeHost({
     transport: root,
+    // The owner retains the child's pipe ends in the root's own registry.
+    registry: (
+      root.data as { pipeRegistry: ConstructorParameters<typeof WorkerPipeHost>[0]["registry"] }
+    ).pipeRegistry,
     postMessage: (message) => messages.push(message),
   });
   const codec = host.codec();
@@ -3040,46 +3079,36 @@ async function admissionFixture(
     descriptors,
     codec,
     postMessage: (message) => messages.push(structuredClone(message)),
-    prepareSpawn(pid) {
-      options.prepareSpawn?.(pid, broker);
-      host.registry.registerProcess(pid);
-      return {
-        data: { filesystem: createFilesystemIdentity(), pipeRegistry: host.registry.handle() },
-      };
-    },
+    processOwner: broker.processOwner(root.pid),
   });
   const pair = host.createPipe();
   const reader = (owned.reader = pair[0]);
   const writerFd = descriptors.open(pair[1], 127n, 63n);
-  const pid = client.spawn(client.pid, {
-    executable: "admission",
-    argv: [],
-    env: {},
-    cwd: "/",
-    job: -1,
-    fds: [{ child: 1, parent: writerFd }],
-  });
-  const message = messages.find((message) => message.operation === "spawn");
-  if (!message || message.operation !== "spawn") throw new Error("spawn was not posted");
-  const originalData = message.transport.data;
-  restoreTransport = () => {
-    message.transport.data = originalData;
-  };
-  releaseTokens = () => {
-    for (const token of message.transport.resources) codec.discard(token);
-  };
+  // The owner commits the child; its launch payload waits between the owner and the page.
+  owner.hold();
+  const pid = await bounded(
+    client.spawnAsync(client.pid, {
+      executable: "admission",
+      argv: [],
+      env: {},
+      cwd: "/",
+      job: -1,
+      fds: [{ child: 1, parent: writerFd }],
+    }),
+  );
   descriptors.close(writerFd);
-  const token = message.transport
+  const payload = owner.workers.at(-1)!.payloads.get(pid)!;
+  const token = payload.transport
     .resources[0] as import("../proc/worker-pipes.js").WorkerPipeDescriptorToken;
   const lifetime = new Int32Array(token.endpoint.lifetime);
-  const state = workerProcessState(message.transport);
-  const group = findDirectoryJob(message.transport.directory, state.job)!;
+  const state = workerProcessState(payload.transport);
+  const group = findDirectoryJob(payload.transport.directory, state.job)!;
   return {
     broker,
     root,
     pid,
     client,
-    message,
+    payload,
     reader,
     lifetime,
     state,
@@ -3090,26 +3119,26 @@ async function admissionFixture(
     table,
     codec,
     host,
+    owner,
+    /** Hand the held payloads to the page and wait until every receipt settled. */
+    async deliver() {
+      await owner.deliver();
+      await settledReceipts(broker);
+    },
   };
 }
 
-function rejectAdmissionFixture(
-  fixture: Awaited<ReturnType<typeof admissionFixture>>,
-  path: "external" | "codec",
-): Promise<unknown> | undefined {
-  if (path === "external") {
-    fixture.broker.rejectRuntimeMessage(fixture.message, fixture.client.pid);
-    return;
-  }
-  const codec = failDescriptorCodec(fixture.broker);
+/** The page's descriptor codec fails while it admits the fixture's own child. */
+function failAdmissionCodec(fixture: Awaited<ReturnType<typeof admissionFixture>>) {
+  const descriptors: DescriptorTransport = Reflect.get(fixture.broker, "descriptors");
+  const original = descriptors.forProcess.bind(descriptors);
+  const codec = spyOn(descriptors, "forProcess").mockImplementation((transport) => {
+    if (transport.pid === fixture.pid) throw new Error("codec factory failed");
+    return original(transport);
+  });
   regressionCleanups.push(async () => {
     codec.mockRestore();
   });
-  return bounded(
-    fixture.broker
-      .runtimeMessage(fixture.message, fixture.client.pid)
-      .catch((error: unknown) => error),
-  );
 }
 
 function admissionObservation(fixture: Awaited<ReturnType<typeof admissionFixture>>) {
@@ -3125,58 +3154,17 @@ function admissionObservation(fixture: Awaited<ReturnType<typeof admissionFixtur
 
 test("codec construction failure releases the accepted writer and confirms its failed child", async () => {
   const fixture = await admissionFixture();
-  fixture.message.transport.data = undefined;
-  const result = await bounded(
-    fixture.broker
-      .runtimeMessage(fixture.message, fixture.client.pid)
-      .catch((error: unknown) => error),
-  );
-  expect(result).toBeInstanceOf(TypeError);
+  failAdmissionCodec(fixture);
+  await bounded(fixture.deliver());
   const observed = admissionObservation(fixture);
-  console.info("codec construction observation", observed);
   expect(observed).toMatchObject({ confirmed: 1, pending: 0, closed: 1, launches: 0 });
   expect(observed.outcome?.kind).toBe("start-failed");
   expect(observed.readiness.hangup).toBe(true);
   expect(fixture.reader.tryRead([new Uint8Array(1)])).toBe(0);
+  expect(fixture.errors).toContainEqual(
+    expect.objectContaining({ message: "codec factory failed" }),
+  );
 });
-
-test("queued duplicate external rejection preserves the accepted writer and launches once", async () => {
-  const fixture = await admissionFixture();
-  const accepted = fixture.broker.runtimeMessage(fixture.message, fixture.client.pid);
-  fixture.broker.rejectRuntimeMessage(fixture.message, fixture.client.pid);
-  await bounded(accepted);
-  const supervisor = await bounded(fixture.broker.ready());
-  await bounded(supervisor.start(fixture.pid));
-  const observed = admissionObservation(fixture);
-  console.info("queued duplicate observation", observed);
-  expect(observed).toMatchObject({
-    confirmed: 0,
-    pending: 1,
-    closed: 0,
-    launches: 1,
-    outcome: null,
-  });
-  expect(observed.readiness.hangup).toBe(false);
-  expect(fixture.reader.tryRead([new Uint8Array(1)])).toBe(-PipeErrno.AGAIN);
-  supervisor.exit(fixture.pid, 0);
-  await bounded(supervisor.waitForExit(fixture.client.pid, fixture.pid));
-  expect(fixture.reader.tryRead([new Uint8Array(1)])).toBe(0);
-});
-
-for (const metadata of [undefined, null, "invalid", { sections: new SharedArrayBuffer(4) }])
-  test(`codec construction external rejection cleans an unstarted transfer with ${JSON.stringify(metadata)} metadata`, async () => {
-    const fixture = await admissionFixture();
-    fixture.message.transport.data = { filesystem: metadata };
-    fixture.broker.rejectRuntimeMessage(fixture.message, fixture.client.pid);
-    await bounded(fixture.broker.quiesce());
-    expect(admissionObservation(fixture)).toMatchObject({
-      confirmed: 1,
-      pending: 0,
-      closed: 1,
-      launches: 0,
-    });
-    expect(fixture.reader.tryRead([new Uint8Array(1)])).toBe(0);
-  });
 
 test("codec construction failure waits for a valid identity's actual filesystem fence", async () => {
   let release = () => {},
@@ -3196,14 +3184,8 @@ test("codec construction failure waits for a valid identity's actual filesystem 
       return fence;
     },
   });
-  const codec = failDescriptorCodec(fixture.broker);
-  regressionCleanups.push(async () => {
-    codec.mockRestore();
-    release();
-  });
-  const accepted = fixture.broker
-    .runtimeMessage(fixture.message, fixture.client.pid)
-    .catch((error: unknown) => error);
+  failAdmissionCodec(fixture);
+  const delivered = fixture.deliver();
   await bounded(started);
   expect(admissionObservation(fixture)).toMatchObject({
     confirmed: 0,
@@ -3212,7 +3194,7 @@ test("codec construction failure waits for a valid identity's actual filesystem 
     launches: 0,
   });
   release();
-  expect(await bounded(accepted)).toMatchObject({ message: "codec factory failed" });
+  await bounded(delivered);
   expect(admissionObservation(fixture)).toMatchObject({
     confirmed: 1,
     pending: 0,
@@ -3221,290 +3203,84 @@ test("codec construction failure waits for a valid identity's actual filesystem 
   });
 });
 
-for (const path of ["external", "codec"] as const)
-  test(`codec construction ${path} rejection stays unconfirmed when a valid identity's fence rejects`, async () => {
-    const failure = new Error("actual filesystem fence rejected");
-    const fixture = await admissionFixture({
-      quiesce: async () => {
-        throw failure;
-      },
-      allowDisposalFailure: true,
-    });
-    const rejection = rejectAdmissionFixture(fixture, path);
-    if (rejection) expect(await rejection).toBe(failure);
-    await expect(bounded(fixture.broker.dispose())).rejects.toBe(failure);
-    expect(admissionObservation(fixture)).toMatchObject({
-      confirmed: 0,
-      pending: 1,
-      closed: 1,
-      launches: 0,
-    });
+test("codec construction rejection stays unconfirmed when a valid identity's fence rejects", async () => {
+  const failure = new Error("actual filesystem fence rejected");
+  const fixture = await admissionFixture({
+    quiesce: async () => {
+      throw failure;
+    },
+    allowDisposalFailure: true,
   });
-
-for (const metadata of ["valid", "missing"] as const)
-  test(`queued duplicate disposal drains ${metadata} unstarted ownership without launching`, async () => {
-    const fixture = await admissionFixture();
-    if (metadata === "missing") fixture.message.transport.data = undefined;
-    const accepted = fixture.broker
-      .runtimeMessage(fixture.message, fixture.client.pid)
-      .catch((error: unknown) => error);
-    fixture.broker.rejectRuntimeMessage(fixture.message, fixture.client.pid);
-    await bounded(fixture.broker.dispose());
-    await bounded(accepted);
-    expect(controlLoad(fixture.lifetime, 0)).toBe(1);
-    expect(controlLoad(fixture.group.pending)).toBe(0);
-    expect(fixture.contexts).toHaveLength(0);
-    expect(fixture.reader.tryRead([new Uint8Array(1)])).toBe(0);
-    expect(Array.from(fixture.table.values())).toHaveLength(0);
-  });
-
-test("queued duplicate foreign directory rejection cannot consume the accepted PID's writer", async () => {
-  const accepted = await admissionFixture();
-  const foreign = await admissionFixture();
-  expect(accepted.pid).toBe(foreign.pid);
-  const pending = accepted.broker.runtimeMessage(accepted.message, accepted.client.pid);
-  accepted.broker.rejectRuntimeMessage(foreign.message, foreign.client.pid);
-  await bounded(pending);
-  const supervisor = await bounded(accepted.broker.ready());
-  await bounded(supervisor.start(accepted.pid));
-  expect(admissionObservation(accepted)).toMatchObject({
+  failAdmissionCodec(fixture);
+  await bounded(fixture.deliver());
+  await expect(bounded(fixture.broker.dispose())).rejects.toBe(failure);
+  expect(admissionObservation(fixture)).toMatchObject({
     confirmed: 0,
     pending: 1,
-    closed: 0,
-    launches: 1,
-    outcome: null,
-  });
-  expect(admissionObservation(foreign)).toMatchObject({
-    confirmed: 1,
-    pending: 0,
     closed: 1,
     launches: 0,
   });
-  expect(accepted.reader.tryRead([new Uint8Array(1)])).toBe(-PipeErrno.AGAIN);
-  expect(foreign.reader.tryRead([new Uint8Array(1)])).toBe(0);
 });
 
-test("codec construction missing metadata cannot bypass an acquired consumer's fence", async () => {
-  const fixture = await admissionFixture({ allowDisposalFailure: true });
-  let stopped = 0;
-  fixture.broker.registerController(fixture.pid, {
-    stop() {
-      stopped++;
+test("disposal drains a receipt in progress without launching", async () => {
+  const attached = Promise.withResolvers<void>();
+  const entered = Promise.withResolvers<void>();
+  regressionCleanups.push(async () => attached.resolve());
+  const fixture = await admissionFixture({
+    attach: () => {
+      entered.resolve();
+      return attached.promise;
     },
   });
-  fixture.message.transport.data = undefined;
-  fixture.broker.rejectRuntimeMessage(fixture.message, fixture.client.pid);
-  await expect(bounded(fixture.broker.dispose())).rejects.toThrow(/filesystem identity/);
-  expect(admissionObservation(fixture)).toMatchObject({
-    confirmed: 0,
-    pending: 1,
-    closed: 1,
-    launches: 0,
-  });
-  expect(stopped).toBe(0);
+  void fixture.owner.deliver();
+  await bounded(entered.promise);
+  const disposal = fixture.broker.dispose();
+  attached.resolve();
+  await bounded(disposal);
+  expect(controlLoad(fixture.lifetime, 0)).toBe(1);
+  expect(controlLoad(fixture.group.pending)).toBe(0);
+  expect(fixture.contexts).toHaveLength(0);
+  expect(Array.from(fixture.table.values())).toHaveLength(0);
 });
 
-for (const path of ["queued", "external"] as const)
-  test(`queued duplicate disposal waits for ${path} filesystem quiescence`, async () => {
-    let release = () => {},
-      entered = () => {};
-    const fence = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    const started = new Promise<void>((resolve) => {
-      entered = resolve;
-    });
-    const fixture = await admissionFixture({
-      quiesce: () => {
-        entered();
-        return fence;
-      },
-    });
-    regressionCleanups.push(async () => {
-      release();
-    });
-    let accepted: Promise<unknown> = Promise.resolve();
-    if (path === "queued")
-      accepted = fixture.broker
-        .runtimeMessage(fixture.message, fixture.client.pid)
-        .catch((error: unknown) => error);
-    fixture.broker.rejectRuntimeMessage(fixture.message, fixture.client.pid);
-    let disposed = false;
-    const disposal = fixture.broker.dispose().then(() => {
-      disposed = true;
-    });
-    await bounded(started);
-    expect(controlLoad(fixture.lifetime, 0)).toBe(1);
-    expect(controlLoad(fixture.group.pending)).toBe(1);
-    expect(disposed).toBe(false);
-    expect(fixture.contexts).toHaveLength(0);
-    release();
-    await bounded(disposal);
-    await bounded(accepted);
-    expect(controlLoad(fixture.group.pending)).toBe(0);
-    expect(fixture.reader.tryRead([new Uint8Array(1)])).toBe(0);
+test("disposal waits for a refused receipt's filesystem quiescence", async () => {
+  let release = () => {},
+    entered = () => {};
+  const fence = new Promise<void>((resolve) => {
+    release = resolve;
   });
-
-test("queued duplicate delivery owns no second lifetime before supervisor admission", async () => {
-  const fixture = await admissionFixture();
-  const accepted = fixture.broker.runtimeMessage(fixture.message, fixture.client.pid);
-  const repeated = fixture.broker.runtimeMessage(
-    structuredClone(fixture.message),
-    fixture.client.pid,
-  );
-  await expect(bounded(repeated)).rejects.toThrow("already registered");
-  expect(controlLoad(fixture.lifetime, 0)).toBe(0);
-  await bounded(accepted);
-  const supervisor = await bounded(fixture.broker.ready());
-  await bounded(supervisor.start(fixture.pid));
-  expect(admissionObservation(fixture)).toMatchObject({
-    confirmed: 0,
-    pending: 1,
-    closed: 0,
-    launches: 1,
-    outcome: null,
+  const started = new Promise<void>((resolve) => {
+    entered = resolve;
   });
-});
-
-async function nestedAdmissionFixture(
-  fixture: Awaited<ReturnType<typeof admissionFixture>>,
-  transport = fixture.message.transport,
-) {
-  const owned: {
-    descriptors?: DescriptorTable;
-    reader?: PipeEndpoint;
-    message?: Extract<WorkerProcessMessage, { operation: "spawn" }>;
-  } = {};
+  const fixture = await admissionFixture({
+    quiesce: () => {
+      entered();
+      return fence;
+    },
+  });
   regressionCleanups.push(async () => {
-    for (const token of owned.message?.transport.resources ?? []) fixture.codec.discard(token);
-    owned.descriptors?.dispose();
-    owned.reader?.close();
+    release();
   });
-  const descriptors = (owned.descriptors = new DescriptorTable());
-  const [reader, writer] = fixture.host.createPipe();
-  owned.reader = reader;
-  const fd = descriptors.open(writer, 127n, 63n);
-  const client = new WorkerProcessClient({
-    transport,
-    descriptors,
-    codec: fixture.codec,
-    postMessage(message) {
-      if (message.operation === "spawn") owned.message = structuredClone(message);
-    },
-    prepareSpawn(pid) {
-      fixture.host.registry.registerProcess(pid);
-      return {
-        data: {
-          filesystem: createFilesystemIdentity(),
-          pipeRegistry: fixture.host.registry.handle(),
-        },
-      };
-    },
+  failAdmissionCodec(fixture);
+  const delivered = fixture.deliver();
+  let disposed = false;
+  await bounded(started);
+  const disposal = fixture.broker.dispose().then(() => {
+    disposed = true;
   });
-  client.spawn(client.pid, {
-    executable: "admission",
-    argv: [],
-    env: {},
-    cwd: "/",
-    job: -1,
-    fds: [{ child: 1, parent: fd }],
-  });
-  const message = owned.message;
-  if (!message) throw new Error("no nested transfer");
-  const token = message.transport
-    .resources[0] as import("../proc/worker-pipes.js").WorkerPipeDescriptorToken;
-  const state = workerProcessState(message.transport);
-  const group = findDirectoryJob(message.transport.directory, state.job)!;
-  descriptors.close(fd);
-  return {
-    message,
-    reader,
-    client,
-    state,
-    group,
-    lifetime: new Int32Array(token.endpoint.lifetime),
-  };
-}
-
-test("admission review r1: malformed queued sender cannot strand a second accepted transfer", async () => {
-  const parent = await admissionFixture();
-  const local = await nestedAdmissionFixture(parent, parent.root);
-  await bounded(parent.broker.runtimeMessage(local.message, parent.client.pid));
-  const supervisor = await bounded(parent.broker.ready());
-  await bounded(supervisor.start(local.message.transport.pid));
-  const child = await nestedAdmissionFixture(parent);
-  // Capture tagged words before reclamation. No allocations reuse these rows during observation.
-  const confirmed = new TaggedCells(child.state.confirmed.cells, child.state.confirmed.id);
-  const jobConfirmed = new TaggedCells(child.state.jobConfirmed.cells, child.state.jobConfirmed.id);
-  parent.message.transport.data = undefined;
-  const parentAdmission = parent.broker
-    .runtimeMessage(parent.message, parent.client.pid)
-    .catch((error: unknown) => error);
-  const childAdmission = parent.broker
-    .runtimeMessage(child.message, child.client.pid)
-    .catch((error: unknown) => error);
-  await bounded(Promise.all([parentAdmission, childAdmission]));
-  await bounded(parent.broker.quiesce());
-  const group = findDirectoryJob(child.message.transport.directory, child.state.job);
-  const observed = {
-    confirmed: controlLoad(confirmed),
-    pending: group ? controlLoad(group.pending) : "collected",
-    jobConfirmed: controlLoad(jobConfirmed),
-    closed: controlLoad(child.lifetime, 0),
-    readiness: child.reader.readiness(),
-    launches: parent.contexts.filter((context) => context.pid === child.message.transport.pid)
-      .length,
-  };
-  console.info("repair r1 nested transfer", observed);
-  expect(observed).toMatchObject({ confirmed: 1, jobConfirmed: 1, closed: 1, launches: 0 });
-  if (group) expect(controlLoad(group.pending)).toBe(0);
-  expect(
-    Array.from(directoryProcesses(child.message.transport.directory), (state) => state.pid),
-  ).not.toContain(child.message.transport.pid);
-  expect(observed.readiness.hangup).toBe(true);
-  expect(child.reader.tryRead([new Uint8Array(1)])).toBe(0);
-  expect(controlLoad(local.lifetime, 0)).toBe(0);
-  expect(controlLoad(local.state.confirmed)).toBe(0);
-  expect(controlLoad(local.group.pending)).toBe(1);
-  expect(readOutcome(local.state.signals.outcome)).toBeNull();
-  expect(local.reader.tryRead([new Uint8Array(1)])).toBe(-PipeErrno.AGAIN);
-  expect(parent.contexts.map((context) => context.pid)).toEqual([local.message.transport.pid]);
+  await new Promise<void>((resolve) => setTimeout(resolve, 0));
+  expect(controlLoad(fixture.lifetime, 0)).toBe(1);
+  expect(controlLoad(fixture.group.pending)).toBe(1);
+  expect(disposed).toBe(false);
+  expect(fixture.contexts).toHaveLength(0);
+  release();
+  await bounded(disposal);
+  await bounded(delivered);
+  expect(controlLoad(fixture.group.pending)).toBe(0);
+  expect(controlLoad(fixture.lifetime, 0)).toBe(1);
 });
 
-test("admission review r1: foreign malformed transfer cannot borrow another directory's consumer ownership", async () => {
-  const accepted = await admissionFixture();
-  const foreign = await admissionFixture();
-  await bounded(accepted.broker.runtimeMessage(accepted.message, accepted.client.pid));
-  const supervisor = await bounded(accepted.broker.ready());
-  await bounded(supervisor.start(accepted.pid));
-  foreign.message.transport.data = undefined;
-  accepted.broker.rejectRuntimeMessage(foreign.message, foreign.client.pid);
-  const cleanup = await bounded(accepted.broker.quiesce().catch((error: unknown) => error));
-  console.info("repair r1 foreign transfer", {
-    cleanup,
-    accepted: admissionObservation(accepted),
-    foreign: admissionObservation(foreign),
-  });
-  expect(cleanup).toBeUndefined();
-  expect(admissionObservation(foreign)).toMatchObject({
-    confirmed: 1,
-    pending: 0,
-    closed: 1,
-    launches: 0,
-  });
-  expect(admissionObservation(accepted)).toMatchObject({
-    confirmed: 0,
-    pending: 1,
-    closed: 0,
-    launches: 1,
-    outcome: null,
-  });
-  expect(foreign.reader.tryRead([new Uint8Array(1)])).toBe(0);
-  expect(accepted.reader.tryRead([new Uint8Array(1)])).toBe(-PipeErrno.AGAIN);
-  await bounded(accepted.broker.dispose());
-});
-
-test("admission review r1: valid metadata waits for an acquired controller and its separate filesystem fence", async () => {
+test("admission review r1: a refused receipt waits for an acquired controller and its separate filesystem fence", async () => {
   let releaseAdapter = () => {},
     releaseFilesystem = () => {},
     releasePayload = () => {};
@@ -3526,11 +3302,6 @@ test("admission review r1: valid metadata waits for an acquired controller and i
   const fixture = await admissionFixture({
     quiesce: (identity) => (identity === separateIdentity ? filesystem : payload),
   });
-  regressionCleanups.push(async () => {
-    releaseAdapter();
-    releaseFilesystem();
-    releasePayload();
-  });
   let entered = 0;
   fixture.broker.registerController(fixture.pid, {
     filesystem: separateIdentity,
@@ -3539,14 +3310,14 @@ test("admission review r1: valid metadata waits for an acquired controller and i
       return adapter;
     },
   });
-  fixture.broker.rejectRuntimeMessage(fixture.message, fixture.client.pid);
-  await new Promise<void>((resolve) => setTimeout(resolve, 0));
+  failAdmissionCodec(fixture);
+  const delivered = fixture.deliver();
+  await until(() => entered === 1);
   const observed = {
     entered,
     revoked: Atomics.load(new Int32Array(separateIdentity.revocations.at(-1)!), 0),
     ...admissionObservation(fixture),
   };
-  console.info("repair r1 controller fence", observed);
   expect(observed).toMatchObject({
     entered: 1,
     revoked: 1,
@@ -3562,17 +3333,13 @@ test("admission review r1: valid metadata waits for an acquired controller and i
   await new Promise<void>((resolve) => setTimeout(resolve, 0));
   expect(admissionObservation(fixture)).toMatchObject({ confirmed: 0, pending: 1 });
   releasePayload();
+  await bounded(delivered);
   await bounded(fixture.broker.quiesce());
   expect(admissionObservation(fixture)).toMatchObject({ confirmed: 1, pending: 0 });
 });
 
-for (const [path, fence] of [
-  ["external", "adapter"],
-  ["external", "filesystem"],
-  ["codec", "adapter"],
-  ["codec", "filesystem"],
-] as const)
-  test(`admission review r1: ${path} rejection fails closed when acquired ${fence} quiescence rejects`, async () => {
+for (const fence of ["adapter", "filesystem"] as const)
+  test(`admission review r1: a refused receipt fails closed when acquired ${fence} quiescence rejects`, async () => {
     const failure = new Error(`acquired ${fence} fence failed`);
     const separateIdentity = createFilesystemIdentity();
     const fixture = await admissionFixture({
@@ -3587,8 +3354,8 @@ for (const [path, fence] of [
         if (fence === "adapter") throw failure;
       },
     });
-    const rejection = rejectAdmissionFixture(fixture, path);
-    if (rejection) expect(await rejection).toBe(failure);
+    failAdmissionCodec(fixture);
+    await bounded(fixture.deliver());
     await expect(bounded(fixture.broker.dispose())).rejects.toBe(failure);
     expect(admissionObservation(fixture)).toMatchObject({
       confirmed: 0,
@@ -3599,117 +3366,39 @@ for (const [path, fence] of [
     expect(Atomics.load(new Int32Array(separateIdentity.revocations.at(-1)!), 0)).toBe(1);
   });
 
-for (const metadata of ["valid", "missing"] as const)
-  test(`admission review r1: a controller registered before publication owns its ${metadata} transfer`, async () => {
-    let release = () => {};
-    const held = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    let entered = 0;
-    const fixture = await admissionFixture({
-      allowDisposalFailure: metadata === "missing",
-      prepareSpawn(pid, broker) {
-        broker.registerController(pid, {
-          quiesce() {
-            entered++;
-            return held;
-          },
-        });
-      },
-    });
-    regressionCleanups.push(async () => {
-      release();
-    });
-    if (metadata === "missing") fixture.message.transport.data = undefined;
-    fixture.broker.rejectRuntimeMessage(fixture.message, fixture.client.pid);
-    await new Promise<void>((resolve) => setTimeout(resolve, 0));
-    expect(admissionObservation(fixture)).toMatchObject({ confirmed: 0, pending: 1, closed: 1 });
-    if (metadata === "missing") {
-      expect(entered).toBe(0);
-      await expect(bounded(fixture.broker.dispose())).rejects.toThrow(/filesystem identity/);
-      return;
-    }
-    expect(entered).toBe(1);
+test("admission review r1: a controller registered before page receipt owns its refused child", async () => {
+  let release = () => {};
+  const held = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  regressionCleanups.push(async () => {
     release();
-    await bounded(fixture.broker.quiesce());
-    expect(admissionObservation(fixture)).toMatchObject({ confirmed: 1, pending: 0 });
   });
-
-async function prepublicationAdmissionFixture() {
-  const calls = { revoke: 0, quiesce: 0 };
-  const controller = {
-    filesystem: createFilesystemIdentity(),
-    revoke() {
-      calls.revoke++;
-    },
+  let entered = 0;
+  const fixture = await admissionFixture();
+  fixture.broker.registerController(fixture.pid, {
     quiesce() {
-      calls.quiesce++;
-    },
-  };
-  const fixture = await admissionFixture({
-    allowDisposalFailure: true,
-    prepareSpawn(pid, broker) {
-      broker.registerController(pid, controller);
+      entered++;
+      return held;
     },
   });
-  return { fixture, calls };
-}
+  failAdmissionCodec(fixture);
+  const delivered = fixture.deliver();
+  await until(() => entered === 1);
+  expect(admissionObservation(fixture)).toMatchObject({ confirmed: 0, pending: 1, closed: 1 });
+  release();
+  await bounded(delivered);
+  await bounded(fixture.broker.quiesce());
+  expect(admissionObservation(fixture)).toMatchObject({ confirmed: 1, pending: 0 });
+});
 
-for (const path of ["external", "incoming"] as const)
-  test(`admission review r2: ${path} foreign rejection cannot acquire a local prepublication controller`, async () => {
-    const { fixture: local, calls } = await prepublicationAdmissionFixture();
-    const foreign = await admissionFixture();
-    expect(foreign.pid).toBe(local.pid);
-    expect(foreign.message.transport.slot).toBe(local.message.transport.slot);
-    const directory = workerProcessDirectoryId(local.message.transport);
-    expect(workerProcessDirectoryId(foreign.message.transport)).not.toBe(directory);
-    foreign.message.transport.data = undefined;
-    if (path === "external") local.broker.rejectRuntimeMessage(foreign.message, foreign.client.pid);
-    else
-      await bounded(
-        local.broker
-          .runtimeMessage(foreign.message, foreign.client.pid)
-          .catch((error: unknown) => error),
-      );
-    await new Promise<void>((resolve) => setTimeout(resolve, 0));
-    const beforeGlobalFence = { ...calls };
-    const registry: unknown = Reflect.get(local.broker, "acquiredProcesses");
-    if (!(registry instanceof Map)) throw new Error("missing acquired lifetime registry");
-    const actualLifetime: unknown = registry.get(local.pid);
-    const expectedLifetime = `${directory}:${local.message.transport.slot}:${local.pid}`;
-    const quiescence = await bounded(local.broker.quiesce().catch((error: unknown) => error));
-    console.info("repair r2 prepublication ownership", {
-      path,
-      beforeGlobalFence,
-      expectedLifetime,
-      actualLifetime,
-      quiescence,
-      local: admissionObservation(local),
-      foreign: admissionObservation(foreign),
-    });
-    expect(actualLifetime).toBe(expectedLifetime);
-    expect(beforeGlobalFence).toEqual({ revoke: 0, quiesce: 0 });
-    expect(quiescence).toBeUndefined();
-    expect(admissionObservation(foreign)).toMatchObject({
-      confirmed: 1,
-      pending: 0,
-      closed: 1,
-      launches: 0,
-    });
-    expect(admissionObservation(local)).toMatchObject({
-      confirmed: 0,
-      pending: 1,
-      closed: 0,
-      launches: 0,
-      outcome: null,
-    });
-    expect(foreign.reader.readiness().hangup).toBe(true);
-    expect(foreign.reader.tryRead([new Uint8Array(1)])).toBe(0);
-    expect(local.reader.readiness().hangup).toBe(false);
-    expect(local.reader.tryRead([new Uint8Array(1)])).toBe(-PipeErrno.AGAIN);
-    expect(calls).toEqual({ revoke: 1, quiesce: 1 });
-    await bounded(local.broker.dispose());
-  });
+async function until(condition: () => boolean) {
+  const deadline = performance.now() + 10_000;
+  while (!condition()) {
+    if (performance.now() > deadline) throw new Error("condition did not settle");
+    await new Promise((resolve) => setTimeout(resolve, 1));
+  }
+}
 
 test("consumer roots construct single-use workers without idle residency", async () => {
   const original = globalThis.Worker;
@@ -3729,6 +3418,7 @@ test("consumer roots construct single-use workers without idle residency", async
   try {
     const identities = new ProcessIdentityAllocator();
     const broker = new BrowserProcessBroker({
+      processOwnerWorker: inProcessOwner().source,
       reservations: testReservations(),
       identities,
       table: new ProcessTable(identities),
@@ -3786,6 +3476,7 @@ for (const threaded of [false, true]) {
       registry = new ExecutableRegistry();
     registry.register("fixture", { adapter: "fixture", module, interruptible: true });
     const broker = new BrowserProcessBroker({
+      processOwnerWorker: inProcessOwner().source,
       reservations: testReservations(),
       identities,
       table: new ProcessTable(identities),
@@ -3883,11 +3574,12 @@ for (const bounded of [false, true])
         async retired() {},
       };
       const broker = new BrowserProcessBroker({
+        processOwnerWorker: inProcessOwner().source,
         reservations,
         identities,
         table: new ProcessTable(identities),
         registry,
-        filesystem: {
+        filesystem: spawnableFilesystem({
           connect(identity) {
             const pair = connectFilesystemIdentity(identity);
             ports.push(pair.client.port, pair.server.port);
@@ -3896,7 +3588,7 @@ for (const bounded of [false, true])
           revoke() {},
           reap() {},
           async quiesce() {},
-        },
+        }),
         launch: (context) =>
           broker.launchWorker(context, {
             worker: "http://localhost/receipt.js",
@@ -3975,6 +3667,7 @@ for (const mode of [
     let controllerLaunches = 0;
     let consumerLive = false;
     const broker = new BrowserProcessBroker({
+      processOwnerWorker: inProcessOwner().source,
       reservations: testReservations(),
       identities,
       table: new ProcessTable(identities),
@@ -4095,16 +3788,17 @@ for (const cleanup of [
       events: string[] = [];
     let consumerLive = false;
     const broker = new BrowserProcessBroker({
+      processOwnerWorker: inProcessOwner().source,
       reservations: testReservations(),
       identities,
       table: new ProcessTable(identities),
       registry,
-      filesystem: {
+      filesystem: spawnableFilesystem({
         ...unusedFilesystem(),
         quiesce(identity) {
           return identity === filesystem ? filesystemFence.promise : Promise.resolve();
         },
-      },
+      }),
       onError() {},
       launch() {
         throw new Error("the registered controller owns this launch");
@@ -4185,13 +3879,6 @@ for (const cleanup of [
 
 function brokerRootDirectories(broker: BrowserProcessBroker): RootDirectories {
   return Reflect.get(broker, "rootDirectories");
-}
-
-function failDescriptorCodec(broker: BrowserProcessBroker) {
-  const descriptors: DescriptorTransport = Reflect.get(broker, "descriptors");
-  return spyOn(descriptors, "forProcess").mockImplementation(() => {
-    throw new Error("codec factory failed");
-  });
 }
 
 function expectRootOwnersEmpty(broker: BrowserProcessBroker): void {

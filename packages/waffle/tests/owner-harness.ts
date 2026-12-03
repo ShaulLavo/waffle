@@ -1,7 +1,4 @@
-import type {
-  ProcessFilesystem,
-  StagedSuccessor,
-} from "../browser/process-broker/contracts.js";
+import type { ProcessFilesystem, StagedSuccessor } from "../browser/process-broker/contracts.js";
 import { SpawnReceipts } from "../browser/process-broker/spawn-receipts.js";
 import { wakeDirectory } from "../proc/directory.js";
 import { allocateOwnerLane } from "../proc/owner/lane.js";
@@ -10,17 +7,11 @@ import {
   type OwnerControlMessage,
   type OwnerPageMessage,
 } from "../proc/owner/service.js";
-import type {
-  OwnerLaunchPayload,
-  OwnerSpawnStep,
-} from "../proc/owner/spawn.js";
+import type { OwnerLaunchPayload, OwnerSpawnStep } from "../proc/owner/spawn.js";
 import { PipePublicationRegistry } from "../proc/pipe/registry.js";
 import type { PipePublicationRegistryHandle } from "../proc/pipes.js";
 import type { WorkerProcessBroker } from "../proc/worker-broker.js";
-import type {
-  WorkerProcessOwner,
-  WorkerProcessTransport,
-} from "../proc/worker-client.js";
+import type { WorkerProcessOwner, WorkerProcessTransport } from "../proc/worker-client.js";
 import type { VfsIdentity } from "../vfs/runtime-bridge.js";
 import type { CallerContext } from "../vfs/types.js";
 import { initializeCommandExec } from "../proc/command-transfer.js";
@@ -30,11 +21,7 @@ import { checkedJobLifetime, ProcessError, type ProcessKind } from "../proc/type
 
 /** A fake VFS kernel behind the owner's kernel port. */
 interface OwnerHarnessKernel {
-  spawnFds(
-    parentPid: number,
-    childPid: number,
-    fds: readonly number[],
-  ): Promise<number[]>;
+  spawnFds(parentPid: number, childPid: number, fds: readonly number[]): Promise<number[]>;
   exitProcess(pid: number): Promise<void>;
 }
 
@@ -80,10 +67,7 @@ export function createOwnerHarness(options: OwnerHarnessOptions) {
   const filesystem = {
     attachSpawned:
       options.attachSpawned ??
-      (async (
-        _template: VfsIdentity,
-        child: { pid: number },
-      ): Promise<StagedSuccessor> => ({
+      (async (_template: VfsIdentity, child: { pid: number }): Promise<StagedSuccessor> => ({
         identity: { pid: child.pid, caller } as VfsIdentity,
         kernelFds: [],
         publish() {},
@@ -95,10 +79,10 @@ export function createOwnerHarness(options: OwnerHarnessOptions) {
     filesystem,
     template: () => ({ pid: 1, caller }) as VfsIdentity,
     open: () => open,
-    admit: (transport, request, receipt) =>
-      broker.admitSpawned(transport, request, receipt),
+    admit: (transport, request, receipt) => broker.admitSpawned(transport, request, receipt),
     executableName: (_parent, executable) => executable,
-    settled: () => false,
+    remembers: () => false,
+    registered: () => false,
     discard: (token) => options.discard?.(token),
     report: (error) => errors.push(error),
   });
@@ -141,21 +125,19 @@ export function createOwnerHarness(options: OwnerHarnessOptions) {
     ports.push(port1, port2);
     send(
       {
-      type: "image",
-      key: nextKey++,
-      root: 1,
-      directory: transport.directory,
-      slot: transport.slot,
-      pid: transport.pid,
-      generation: transport.generation,
-      vfsPid: nextVfsPid++,
-      caller,
-      ...(transport.cgroup === undefined ? {} : { cgroup: transport.cgroup }),
-      ...(transport.commandTransfer
-        ? { commandTransfer: transport.commandTransfer }
-        : {}),
-      lane,
-      port: port2,
+        type: "image",
+        key: nextKey++,
+        root: 1,
+        directory: transport.directory,
+        slot: transport.slot,
+        pid: transport.pid,
+        generation: transport.generation,
+        vfsPid: nextVfsPid++,
+        caller,
+        ...(transport.cgroup === undefined ? {} : { cgroup: transport.cgroup }),
+        ...(transport.commandTransfer ? { commandTransfer: transport.commandTransfer } : {}),
+        lane,
+        port: port2,
       },
       [port2],
     );
@@ -195,6 +177,12 @@ export function createOwnerHarness(options: OwnerHarnessOptions) {
     deliver() {
       holding = false;
       for (const payload of held.splice(0)) receive(payload);
+    },
+    /** Hand only `pid`'s held payload to the page receipt; later launches stay held. */
+    deliverOne(pid: number) {
+      const index = held.findIndex((payload) => payload.transport.pid === pid);
+      if (index < 0) throw new Error(`no held launch payload for ${pid}`);
+      receive(held.splice(index, 1)[0]!);
     },
     /** Close page admission, as a process-owner fault or suspension does. */
     close() {
@@ -262,9 +250,7 @@ function threadOwner(page: { postMessage(message: OwnerPageMessage): void }): Ow
   };
 }
 
-function ensurePipeRegistry(
-  root: WorkerProcessTransport,
-): PipePublicationRegistryHandle {
+function ensurePipeRegistry(root: WorkerProcessTransport): PipePublicationRegistryHandle {
   const data = (root.data ?? {}) as {
     pipeRegistry?: PipePublicationRegistryHandle;
   };
@@ -274,10 +260,7 @@ function ensurePipeRegistry(
   return handle;
 }
 
-function kernelPort(
-  kernel: OwnerHarnessKernel,
-  ports: MessagePort[],
-): MessagePort {
+function kernelPort(kernel: OwnerHarnessKernel, ports: MessagePort[]): MessagePort {
   const { port1, port2 } = new MessageChannel();
   ports.push(port1, port2);
   port1.onmessage = (event: MessageEvent) => {

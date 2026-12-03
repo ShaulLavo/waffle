@@ -19,8 +19,13 @@ export interface SpawnReceiptsHost {
   ): Promise<void>;
   /** The executable as the parent image's launch names it. */
   executableName(parentPid: number, executable: string): string;
-  /** True once the page registered `pid` or settled its rejection as a start failure. */
-  settled(pid: number): boolean;
+  /**
+   * True when `parentPid` is page-hosted, so its embedder may ask `admitted` only after the
+   * receipt settled. Only those settlements are remembered, until `admitted` or `forgetRoot`.
+   */
+  remembers(parentPid: number): boolean;
+  /** True once the page registered `pid`: a settled receipt that admitted its child. */
+  registered(pid: number): boolean;
   /** Release the child-side pipe and PTY references a dropped payload carries. */
   discard(token: unknown): void;
   report(error: unknown): void;
@@ -47,6 +52,8 @@ export class SpawnReceipts {
   private readonly received = new Map<number, Received>();
   /** Receipts in progress by process pid, for `admitted`. */
   private readonly byPid = new Map<number, Received>();
+  /** Settled receipts of page-hosted parents that no `admitted` call has consumed yet. */
+  private readonly settledPids = new Map<number, number>();
   private readonly waiters = new Map<number, Waiter[]>();
 
   constructor(private readonly host: SpawnReceiptsHost) {}
@@ -61,24 +68,29 @@ export class SpawnReceipts {
     const pid = payload.transport.pid;
     this.received.set(payload.vfsPid, entry);
     this.byPid.set(pid, entry);
+    const remembered = this.host.remembers(workerProcessState(payload.transport).parentPid);
     const settled = this.host.open()
       ? this.admit(entry).catch((error: unknown) => this.host.report(error))
       : this.drop(entry);
     entry.settled = settled.finally(() => {
       if (this.byPid.get(pid) === entry) this.byPid.delete(pid);
-      for (const waiter of this.takeWaiters(pid)) waiter.resolve();
+      const waiters = this.takeWaiters(pid);
+      if (remembered && waiters.length === 0) this.settledPids.set(pid, payload.root);
+      for (const waiter of waiters) waiter.resolve();
     });
   }
 
   /**
    * Resolves once the page has registered the spawned child `pid`, or settled its refusal as a
    * start failure. An embedder that spawned from the page awaits this before using the child's
-   * supervisor record: the owner's reply can reach it before the launch payload does.
+   * supervisor record: the owner's reply can reach it before the launch payload does. For a
+   * guest image's child, only a registration is remembered once its receipt settles, so ask
+   * before the payload can settle to learn of a refusal.
    */
   admitted(pid: number): Promise<void> {
     const entry = this.byPid.get(pid);
     if (entry?.settled) return entry.settled;
-    if (this.host.settled(pid)) return Promise.resolve();
+    if (this.settledPids.delete(pid) || this.host.registered(pid)) return Promise.resolve();
     if (!this.host.open())
       return Promise.reject(new ProcessError(ProcessErrno.SRCH, "process admission is closed"));
     const waiter = Promise.withResolvers<void>();
@@ -86,6 +98,11 @@ export class SpawnReceipts {
     if (waiters) waiters.push(waiter);
     else this.waiters.set(pid, [waiter]);
     return waiter.promise;
+  }
+
+  /** The root is released: its embedder can no longer ask about its children. */
+  forgetRoot(root: number): void {
+    for (const [pid, owner] of this.settledPids) if (owner === root) this.settledPids.delete(pid);
   }
 
   private takeWaiters(pid: number): Waiter[] {
