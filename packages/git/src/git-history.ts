@@ -10,6 +10,7 @@ import {
   text,
   options,
   output,
+  revision,
   type GitContext,
 } from "./git-context";
 
@@ -152,14 +153,12 @@ export async function gitCheckout(context: GitContext, args: readonly string[]) 
     throw new GitFailure("finish or abort the current merge first", 1);
   arity(parsed.paths, parsed.named.has("-b") ? 0 : 1, 1);
   const created = parsed.named.get("-b");
-  const ref = parsed.paths[0] ?? "HEAD";
-  const oid = await requireCheckoutRef(context, ref);
-  await requireUtf8Names(context, [oid]);
+  const target = await checkoutTarget(context, parsed.paths[0] ?? "HEAD");
+  await requireUtf8Names(context, [target.commit]);
   await clean(context);
-  if (created !== undefined) return createAndCheckout(context, created, oid);
-  // Like Git, a local branch wins over a same-named tag and keeps HEAD symbolic.
-  const local = (await git.listBranches(context)).includes(ref);
-  await git.checkout({ ...context, ref: local ? `refs/heads/${ref}` : ref });
+  if (created !== undefined) return createAndCheckout(context, created, target.commit);
+  // A branch's full ref keeps HEAD symbolic; any other revision detaches it.
+  await git.checkout({ ...context, ref: target.ref });
 }
 
 /** Check the start point can be installed before writing the branch, so a refused
@@ -182,10 +181,8 @@ export async function gitSwitch(context: GitContext, args: readonly string[]) {
   return gitCheckout(context, parsed.paths);
 }
 
-async function requireCheckoutRef(context: GitContext, ref: string) {
-  try {
-    return await git.resolveRef({ ...context, ref });
-  } catch {
-    throw new GitFailure(`pathspec '${ref}' did not match a local revision`, 1);
-  }
+async function checkoutTarget(context: GitContext, name: string) {
+  const target = await revision(context, name, true);
+  if (!target) throw new GitFailure(`pathspec '${name}' did not match a local revision`, 1);
+  return target;
 }

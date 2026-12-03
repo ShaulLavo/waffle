@@ -12,16 +12,20 @@ import { NOT_UTF8 } from "./git-filesystem";
  * without refreshing it and walks HEAD's tree and every listed commit's tree, so the command
  * fails before changing anything and names the path from the repository root.
  */
-export async function requireUtf8Names(context: GitContext, commits: readonly string[] = []) {
+export async function requireUtf8Names(
+  context: GitContext,
+  commits: readonly string[] = [],
+  { head: readsHead = true } = {},
+) {
   try {
     await GitIndexManager.acquire(
-      { fs: new FileSystem(context.fs), gitdir: `${context.dir}/.git`, cache: {} },
+      { fs: new FileSystem(context.fs), gitdir: `${context.dir}/.git`, cache: context.cache },
       () => undefined,
     );
   } catch (error) {
     throw refusal(error, "");
   }
-  const head = await headCommit(context);
+  const head = readsHead ? await headCommit(context) : undefined;
   const seen = new Set<string>();
   for (const oid of (head ? [head] : []).concat(commits)) {
     const { commit } = await git.readCommit({ ...context, oid });

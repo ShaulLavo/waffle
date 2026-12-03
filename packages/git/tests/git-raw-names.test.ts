@@ -209,13 +209,43 @@ interface Refusal {
   prime?: readonly string[];
 }
 
+/** Copy the native `.git` into a fresh Waffle runtime with stale-dated worktree files. */
+async function withCopy(
+  host: string,
+  files: Readonly<Record<string, string>>,
+  check: (run: ReturnType<typeof command>, runtime: Runtime) => Promise<void>,
+) {
+  await withRepository(async (runtime) => {
+    await importTree(runtime, join(host, ".git"), "/repo/.git");
+    await writeStale(runtime, files);
+    await check(command(runtime), runtime);
+  });
+}
+
+/** Resolve a ref in the Waffle copy. */
+async function waffleRef(runtime: Runtime, ref: string) {
+  return git.resolveRef({ fs: gitFilesystem(runtime.filesystem), dir: "/repo", ref });
+}
+
+/** Commit `base` on a fresh native `main`. */
+function commitBase(host: string, native: Native) {
+  writeFileSync(join(host, "base"), "base\n");
+  native(["add", "base"]);
+  native(["commit", "-q", "-m", "base"]);
+}
+
+/** Commit `sub/a\xffb` on the native branch that is checked out. */
+function commitNestedRaw(host: string, native: Native) {
+  mkdirSync(join(host, "sub"));
+  writeHostRaw(join(host, "sub"), Uint8Array.of(0x61, 0xff, 0x62), "nested\n");
+  native(["add", "-A"]);
+  native(["commit", "-q", "-m", "nested"]);
+}
+
 /** Copy the native repository into a fresh Waffle runtime, run one command, and require
  * the refusal to leave every byte under `/repo` (worktree, index, objects, refs) unchanged. */
 async function expectRefusal(host: string, refusal: Refusal) {
-  await withRepository(async (runtime) => {
-    await importTree(runtime, join(host, ".git"), "/repo/.git");
-    await writeStale(runtime, refusal.files);
-    const run = command(runtime);
+  await withCopy(host, refusal.files, async (run, runtime) => {
     if (refusal.prime) assert.equal((await run(refusal.prime)).status, 0);
     const before = await snapshot(runtime);
     const result = await run(refusal.argv);
@@ -376,6 +406,128 @@ test("stash apply and pop refuse raw names in the saved index or untracked commi
           stderr: notUtf8("dir/a\\xff"),
         });
     }
+  });
+});
+
+test("checkout and switch walk the branch they install when a tag has its name", async () => {
+  await withNativeRepository(async (host, native) => {
+    commitBase(host, native);
+    native(["tag", "incoming"]);
+    native(["checkout", "-q", "-b", "incoming"]);
+    commitNestedRaw(host, native);
+    native(["checkout", "-q", "main"]);
+    staleStats(host, ["base"]);
+
+    for (const argv of [
+      ["checkout", "incoming"],
+      ["switch", "incoming"],
+    ])
+      await expectRefusal(host, {
+        files: { base: "base\n" },
+        argv,
+        status: 128,
+        stderr: notUtf8("sub/a\\xffb"),
+      });
+  });
+});
+
+test("merge installs the current branch, not a tag named like it", async () => {
+  await withNativeRepository(async (host, native) => {
+    commitBase(host, native);
+    native(["checkout", "-q", "-b", "raw"]);
+    commitNestedRaw(host, native);
+    native(["tag", "main"]);
+    native(["checkout", "-q", "main"]);
+    native(["branch", "-q", "-D", "raw"]);
+    native(["checkout", "-q", "-b", "incoming"]);
+    writeFileSync(join(host, "next"), "next\n");
+    native(["add", "next"]);
+    native(["commit", "-q", "-m", "next"]);
+    native(["checkout", "-q", "main"]);
+    staleStats(host, ["base"]);
+    const tag = oid(native, ["rev-parse", "refs/tags/main"]);
+    const incoming = oid(native, ["rev-parse", "incoming"]);
+
+    await withCopy(host, { base: "base\n" }, async (run, runtime) => {
+      const merged = await run(["merge", "incoming"]);
+      assert.equal(merged.stderr, "");
+      assert.equal(merged.status, 0);
+      assert.equal(await waffleRef(runtime, "refs/heads/main"), incoming);
+      assert.equal(await waffleRef(runtime, "refs/tags/main"), tag);
+      assert.equal(await waffleRef(runtime, "HEAD"), incoming);
+      assert.equal(
+        new TextDecoder().decode((await runtime.filesystem.readFile("/repo/next")) ?? undefined),
+        "next\n",
+      );
+      assert.equal((await run(["status", "--porcelain"])).stdout, "");
+    });
+  });
+});
+
+test("merge fast-forwards to an annotated tag", async () => {
+  await withNativeRepository(async (host, native) => {
+    commitBase(host, native);
+    native(["checkout", "-q", "-b", "incoming"]);
+    writeFileSync(join(host, "next"), "next\n");
+    native(["add", "next"]);
+    native(["commit", "-q", "-m", "next"]);
+    native(["checkout", "-q", "main"]);
+    native(["tag", "-a", "annotated", "incoming", "-m", "annotated"]);
+    staleStats(host, ["base"]);
+    const incoming = oid(native, ["rev-parse", "incoming"]);
+
+    await withCopy(host, { base: "base\n" }, async (run, runtime) => {
+      const merged = await run(["merge", "annotated"]);
+      assert.equal(merged.stderr, "");
+      assert.equal(merged.status, 0);
+      assert.equal(await waffleRef(runtime, "refs/heads/main"), incoming);
+      assert.equal((await run(["status", "--porcelain"])).stdout, "");
+    });
+  });
+});
+
+test("merge --abort names a raw HEAD path the merge removed from the index", async () => {
+  await withNativeRepository(async (host, native) => {
+    writeFileSync(join(host, "file"), "base\n");
+    native(["add", "file"]);
+    native(["commit", "-q", "-m", "file"]);
+    commitNestedRaw(host, native);
+    native(["checkout", "-q", "-b", "incoming"]);
+    native(["rm", "-q", "-r", "sub"]);
+    writeFileSync(join(host, "file"), "incoming\n");
+    native(["commit", "-q", "-am", "incoming"]);
+    native(["checkout", "-q", "main"]);
+    writeFileSync(join(host, "file"), "main\n");
+    native(["commit", "-q", "-am", "main"]);
+    assert.throws(() => native(["merge", "-q", "incoming"]));
+    const conflicted = readFileSync(join(host, "file"), "utf8");
+
+    await expectRefusal(host, {
+      files: { file: conflicted },
+      argv: ["merge", "--abort"],
+      status: 128,
+      stderr: notUtf8("sub/a\\xffb"),
+    });
+  });
+});
+
+test("unstaged diff reads only the index; diff --cached refuses a raw HEAD path", async () => {
+  await withNativeRepository(async (host, native) => {
+    commitBase(host, native);
+    commitNestedRaw(host, native);
+    native(["rm", "-q", "-r", "sub"]);
+
+    await withCopy(host, { base: "base\n" }, async (run) => {
+      const unstaged = await run(["diff"]);
+      assert.equal(unstaged.stderr, "");
+      assert.equal(unstaged.status, 0);
+    });
+    await expectRefusal(host, {
+      files: { base: "base\n" },
+      argv: ["diff", "--cached"],
+      status: 128,
+      stderr: notUtf8("sub/a\\xffb"),
+    });
   });
 });
 

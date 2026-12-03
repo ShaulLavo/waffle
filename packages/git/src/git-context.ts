@@ -15,6 +15,40 @@ export interface GitContext {
   readonly fs: GitFilesystem;
   readonly dir: string;
   readonly invocation: GitInvocation;
+  /** isomorphic-git's cache for one command, so each packfile is parsed once. */
+  readonly cache: object;
+}
+
+/**
+ * A name resolved once. Every later step uses these values and never the bare name: `ref` is
+ * the full ref, or the oid itself, for upstream calls that label branches; `commit` is the
+ * peeled commit for checks, merge bases and dry runs.
+ */
+export interface Revision {
+  readonly ref: string;
+  readonly commit: string;
+}
+
+/** Like Git, checkout and switch prefer a local branch over a same-named tag (`branchFirst`);
+ * other revisions use upstream's order, which puts tags first as Git does. */
+export async function revision(
+  context: GitContext,
+  name: string,
+  branchFirst: boolean,
+): Promise<Revision | undefined> {
+  const ref = await fullRef(context, name, branchFirst);
+  if (ref === undefined) return undefined;
+  const oid = await git.resolveRef({ ...context, ref });
+  return { ref, commit: (await git.readCommit({ ...context, oid })).oid };
+}
+
+async function fullRef(context: GitContext, name: string, branchFirst: boolean) {
+  if (branchFirst && (await git.listBranches(context)).includes(name)) return `refs/heads/${name}`;
+  try {
+    return await git.expandRef({ ...context, ref: name });
+  } catch {
+    return undefined;
+  }
 }
 
 export function options(

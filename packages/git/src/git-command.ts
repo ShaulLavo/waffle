@@ -48,7 +48,7 @@ export async function runGit(fs: GitFilesystem, invocation: GitInvocation): Prom
     )
       throw new GitFailure(`unsupported local command '${command ?? ""}'`, 129);
     const dir = await git.findRoot({ fs, filepath: invocation.cwd });
-    const context = { fs, dir, invocation };
+    const context = { fs, dir, invocation, cache: {} };
     const status = await dispatch(context, command, args);
     return typeof status === "number" ? status : 0;
   } catch (error) {

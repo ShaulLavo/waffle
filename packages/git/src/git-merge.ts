@@ -6,6 +6,7 @@ import {
   GitFailure,
   identity,
   options,
+  revision,
   type GitContext,
 } from "./git-context";
 import { requireUtf8Names } from "./git-names";
@@ -23,6 +24,7 @@ export async function gitMerge(context: GitContext, args: readonly string[]) {
   if (parsed.flags.has("--abort")) {
     arity(args, 1);
     if (!merging) throw new GitFailure("no merge to abort");
+    await requireUtf8Names(context);
     await git.abortMerge(context);
     return clearMerge(context);
   }
@@ -31,48 +33,44 @@ export async function gitMerge(context: GitContext, args: readonly string[]) {
   if (parsed.flags.has("--ff-only") && parsed.flags.has("--no-ff"))
     throw new GitFailure("incompatible merge flags", 129);
   const theirs = parsed.paths[0];
-  const theirHead = await mergeTarget(context, theirs);
-  const head = await git.resolveRef({ ...context, ref: "HEAD" });
-  const bases: string[] = await git.findMergeBase({ ...context, oids: [head, theirHead] });
-  await requireUtf8Names(context, [theirHead].concat(bases));
+  // Resolve each side once and pass only these values on. A bare name could resolve
+  // differently later: upstream checkout falls back to a remote-tracking branch, writing a
+  // branch and config even in a dry run, and a tag named like the current branch wins over it.
+  const target = await revision(context, theirs, false);
+  if (!target) throw new GitFailure(`merge: ${theirs} - not something we can merge`, 1);
+  const branch = await git.currentBranch(context);
+  if (!branch) throw new GitFailure("merging in detached HEAD is unsupported", 129);
+  const ours = `refs/heads/${branch}`;
+  const head = await git.resolveRef({ ...context, ref: ours });
+  const bases: string[] = await git.findMergeBase({ ...context, oids: [head, target.commit] });
+  await requireUtf8Names(context, [target.commit].concat(bases));
   await clean(context);
-  const ref = await git.currentBranch(context);
-  if (!ref) throw new GitFailure("merging in detached HEAD is unsupported", 129);
   const author = await identity(context, "AUTHOR");
   const committer = await identity(context, "COMMITTER");
   const message = parsed.named.get("-m") ?? parsed.named.get("--message");
   const merge = {
     ...context,
-    theirs,
+    ours,
+    theirs: target.ref,
     author,
     committer,
     fastForward: !parsed.flags.has("--no-ff"),
     fastForwardOnly: parsed.flags.has("--ff-only"),
     message,
   };
-  // The checkout preflight prevents an untracked file from being overwritten. It gets the
-  // resolved oid: given a name, upstream would create a tracking branch even in a dry run.
-  await git.checkout({ ...context, ref: theirHead, dryRun: true, noUpdateHead: true });
+  // The checkout preflight prevents an untracked file from being overwritten.
+  await git.checkout({ ...context, ref: target.commit, dryRun: true, noUpdateHead: true });
   try {
     await git.merge({ ...merge, abortOnConflict: false });
-    await git.checkout({ ...context, ref });
+    await git.checkout({ ...context, ref: ours });
   } catch (error) {
     if (!(error instanceof git.Errors.MergeConflictError)) throw error;
     await context.fs.promises.writeFile(`${context.dir}/.git/ORIG_HEAD`, `${head}\n`);
-    await context.fs.promises.writeFile(`${context.dir}/.git/MERGE_HEAD`, `${theirHead}\n`);
+    await context.fs.promises.writeFile(`${context.dir}/.git/MERGE_HEAD`, `${target.commit}\n`);
     await context.fs.promises.writeFile(
       `${context.dir}/.git/MERGE_MSG`,
       `${message ?? `Merge branch '${theirs}'`}\n`,
     );
     throw new GitFailure(error.message, 1);
-  }
-}
-
-/** Resolve without upstream checkout's remote-branch fallback, which writes refs and config. */
-async function mergeTarget(context: GitContext, theirs: string) {
-  try {
-    return await git.resolveRef({ ...context, ref: theirs });
-  } catch {
-    throw new GitFailure(`merge: ${theirs} - not something we can merge`, 1);
   }
 }

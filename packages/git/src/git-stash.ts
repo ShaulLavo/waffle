@@ -108,7 +108,9 @@ async function push(context: GitContext, parsed: ReturnType<typeof options>) {
   const label = message
     ? `On ${branch}: ${message}`
     : `WIP on ${branch}: ${head.slice(0, 7)} ${subject}`;
-  const oid = await snapshot(context, head, tracked, untracked, label);
+  // The snapshot rewrites or removes `.git/index` behind upstream's back, and upstream's index
+  // cache treats a removed index as unchanged, so it runs on a cache of its own.
+  const oid = await snapshot({ ...context, cache: {} }, head, tracked, untracked, label);
   await saveEntry(context, oid, label);
   await git.checkout({ ...context, ref: head, noUpdateHead: true, force: true });
   for (const path of untracked) await context.fs.promises.unlink(`${context.dir}/${path}`);
