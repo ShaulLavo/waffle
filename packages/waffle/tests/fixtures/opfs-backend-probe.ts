@@ -126,6 +126,56 @@ async function probeMidLegacyCheck(name: string) {
   return seen;
 }
 
+/**
+ * Start a kernel whose OPFS root has mounted while a second startup mount waits on a lock another
+ * owner holds, fail the root's I/O Worker, and report how `init` settles and whether the root's
+ * lease is still held.
+ */
+async function probeLostWhileStartupWaits() {
+  PageWorker.failEarly = false;
+  const busy = "startup-busy-ws";
+  let letGo = () => {};
+  void locks.request(
+    `waffle-diskfs-lock-${busy}`,
+    { mode: "exclusive" },
+    () => new Promise<void>((resolve) => (letGo = resolve)),
+  );
+  const kernel = new Kernel();
+  const init = kernel.kernel.handleRequest({
+    id: 1,
+    type: "init",
+    config: {
+      onBusy: "wait",
+      mounts: [
+        { at: "/", type: "diskfs", workspace: "startup-root-ws", backend: "opfs" },
+        {
+          at: "/busy",
+          type: "diskfs",
+          workspace: busy,
+          backend: "indexeddb",
+          createMountPoint: true,
+        },
+      ],
+    },
+  });
+  const deadline = Date.now() + 2_000;
+  const waiting = () => locks.requested.filter((name) => name.endsWith(busy)).length >= 2;
+  while (!waiting() && Date.now() < deadline) await Bun.sleep(5);
+  PageWorker.io.at(-1)!.fail();
+  const settled = await Promise.race([
+    init.then(({ response }) => (response.ok ? "ok" : (response.errno ?? response.message))),
+    Bun.sleep(1_000).then(() => "pending"),
+  ]);
+  const released = Date.now() + 1_000;
+  while (locks.held("waffle-diskfs-lock-startup-root-ws") && Date.now() < released) {
+    await Bun.sleep(5);
+  }
+  const seen = { settled, rootLeaseHeld: locks.held("waffle-diskfs-lock-startup-root-ws") };
+  letGo();
+  await kernel.kernel.handleRequest({ id: 2, type: "dispose" }).catch(() => {});
+  return seen;
+}
+
 const { id } = await createBrowserWorkspacesApi().create({ name: "on IndexedDB" });
 const result = {
   indexedDbEarly: await probe(id, true),
@@ -133,6 +183,7 @@ const result = {
   opfsEarly: await probe("opfs-early-ws", true),
   opfsLate: await probe("opfs-late-ws", false),
   opfsMidProbe: await probeMidLegacyCheck("opfs-mid-probe-ws"),
+  opfsLostWhileStartupWaits: await probeLostWhileStartupWaits(),
 };
 console.log(JSON.stringify(result));
 process.exit(0);
