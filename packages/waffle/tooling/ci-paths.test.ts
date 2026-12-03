@@ -331,9 +331,8 @@ const consumerFilters = [
 test("relay image inputs stay out of unrelated consumer gates", () => {
   for (const path of [
     ".github/workflows/relay-image.yml",
-    "packages/waffle-relay/Dockerfile",
-    "packages/waffle-relay/.dockerignore",
-    "packages/waffle-relay/scripts/prepare-relay-image.ts",
+    "packages/waffle-relay/server/Dockerfile",
+    "packages/waffle-relay/scripts/stage-server.ts",
   ])
     for (const name of consumerFilters)
       expect(selected(name, path), `${name}: ${path}`).toBe(false);
@@ -1050,6 +1049,11 @@ test("relay-server checks, builds the candidate image once and runs the rows on 
   const matches = (path: string) =>
     patterns.some((pattern) => new Glob(String(pattern)).match(path));
   for (const path of [
+    ".github/workflows/relay-image.yml",
+    ".github/workflows/release.yml",
+    "packages/waffle-relay/server/Dockerfile",
+    "packages/waffle-relay/server/about.toml",
+    "packages/waffle-relay/scripts/stage-server.ts",
     "packages/waffle-relay/server/src/policy.rs",
     "packages/waffle-relay/server/Cargo.lock",
     "packages/waffle-relay/server/rust-toolchain.toml",
@@ -1122,10 +1126,10 @@ test("relay-server checks, builds the candidate image once and runs the rows on 
   expect(verify).toBeGreaterThan(serverSteps.indexOf(restored!));
   expect(verify).toBeLessThan(serverSteps.indexOf(rows!));
   expect(serverSteps[verify]?.if).toBe("steps.select.outputs.server == 'true'");
-  expect(record(rows?.env).WAFFLE_RELAY_SERVER_IMAGE).toBe("${{ steps.image.outputs.tag }}");
+  expect(record(rows?.env).WAFFLE_RELAY_SERVER_IMAGE).toBe("${{ steps.image.outputs.image }}");
   expect(String(rows?.run)).toContain("conformance/rows");
   const upload = serverSteps.find((step) => step.uses === "actions/upload-artifact@v4");
   expect(String(record(upload?.with).path)).toContain(
-    "${{ steps.image.outputs.dir }}/waffle-relay\n",
+    "${{ steps.image.outputs.dir }}/x86_64-unknown-linux-musl/waffle-relay\n",
   );
 });

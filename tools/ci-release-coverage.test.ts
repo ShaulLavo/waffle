@@ -534,7 +534,7 @@ const safeActions = new Set([
   "changesets/action",
   "dorny/paths-filter",
   "dtolnay/rust-toolchain",
-  "docker/login-action",
+  "actions/attest",
 ]);
 
 test("new remote CI actions must be audited for implicit release downloads", () => {
@@ -618,7 +618,7 @@ test("release cache saves an asset inventory only when new complete assets arriv
 
 test("indirect native and package downloads enter the shared transport", () => {
   for (const path of [
-    "packages/waffle-relay/scripts/prepare-relay-image.ts",
+    "packages/waffle-relay/scripts/stage-server.ts",
     "packages/waffle-relay/scripts/install-check.ts",
     "packages/jq/scripts/build-jq.ts",
     "scripts/program-release.ts",

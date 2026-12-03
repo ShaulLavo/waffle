@@ -19,7 +19,7 @@ env:
 
 jobs:
   release:
-    name: Version or publish @waffle-os/runtime and @waffle-os/relay to npm
+    name: Publish Waffle packages and relay binaries
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -84,6 +84,91 @@ jobs:
           create-github-releases: true
         env:
           NPM_CONFIG_PROVENANCE: "true"
+
+      - name: Verify the relay release tag
+        id: relay-release
+        if: hashFiles('.build/runtime-npm/runtime-release.json') != ''
+        run: |
+          receipt=".build/runtime-npm/runtime-release.json"
+          version=$(jq -er .version "$receipt")
+          [[ "$version" =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ]]
+          tag="@waffle-os/relay@$version"
+          git fetch origin "refs/tags/$tag:refs/tags/$tag"
+          test "$(git rev-parse "refs/tags/$tag^{commit}")" = "$(git rev-parse HEAD)"
+          test "$(jq -er .sourceCommit "$receipt")" = "$(git rev-parse HEAD)"
+          release=$(gh release view "$tag" --json databaseId,isDraft)
+          id=$(jq -er 'select(.isDraft == false) | .databaseId' <<< "$release")
+          printf 'tag=%s\nid=%s\n' "$tag" "$id" >> "$GITHUB_OUTPUT"
+
+      - name: Cache the relay Cargo inputs
+        if: steps.relay-release.outputs.tag != ''
+        uses: actions/cache@v4
+        with:
+          path: |
+            packages/waffle-relay/server/target
+          key: relay-release-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('packages/waffle-relay/server/Cargo.lock', 'packages/waffle-relay/server/rust-toolchain.toml') }}-${{ hashFiles('packages/waffle-relay/server/src/**', 'packages/waffle-relay/server/vendor/**', 'packages/waffle-relay/server/.cargo/config.toml', 'packages/waffle-relay/server/Cargo.toml') }}
+          restore-keys: relay-release-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('packages/waffle-relay/server/Cargo.lock', 'packages/waffle-relay/server/rust-toolchain.toml') }}-
+
+      - name: Install the pinned relay musl targets
+        if: steps.relay-release.outputs.tag != ''
+        working-directory: packages/waffle-relay/server
+        run: rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+
+      - name: Package the tagged relay for both musl targets
+        shell: bash
+        if: steps.relay-release.outputs.tag != ''
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/packages/waffle-relay/server/target
+        run: |
+          x86=x86_64-unknown-linux-musl
+          arm=aarch64-unknown-linux-musl
+          out="$RUNNER_TEMP/relay-release"
+          bun packages/waffle-relay/scripts/stage-server.ts "$out" "$x86" "$arm"
+          mkdir "$out/assets"
+          for target in "$x86" "$arm"; do
+            binary="$out/$target/waffle-relay"
+            architecture='X86-64'
+            if [[ "$target" == "$arm" ]]; then architecture=AArch64; fi
+            LC_ALL=C readelf -h "$binary" | grep -E "Machine:.* $architecture$"
+            readelf -l "$binary" > "$out/$target/segments"
+            if grep -F 'INTERP' "$out/$target/segments"; then exit 1; fi
+            archive="waffle-relay-$target.tar.gz"
+            tar --mtime=@0 --owner=0 --group=0 --numeric-owner -C "$out/$target" \
+              -cf - waffle-relay LICENSE dependency-licenses.txt | gzip -n > "$out/assets/$archive"
+            (cd "$out/assets" && sha256sum "$archive" > "$archive.sha256")
+          done
+          cp "$out/$x86/dependency-licenses.txt" "$out/assets/waffle-relay-dependency-licenses.txt"
+
+      - name: Attach verified relay release assets
+        if: steps.relay-release.outputs.tag != ''
+        env:
+          RELAY_TAG: ${{ steps.relay-release.outputs.tag }}
+          RELEASE_ID: ${{ steps.relay-release.outputs.id }}
+        run: |
+          cd "$RUNNER_TEMP/relay-release/assets"
+          sha256sum --check ./*.sha256
+          existing=$(gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID/assets")
+          missing=()
+          for file in *; do
+            asset=$(jq -c --arg name "$file" '[.[][] | select(.name == $name)] | first // null' <<< "$existing")
+            if [[ "$asset" == null ]]; then
+              missing+=("$file")
+              continue
+            fi
+            expected=$(sha256sum "$file")
+            if ! jq -e --arg digest "sha256:${expected%% *}" \
+              '.state == "uploaded" and .digest == $digest' <<< "$asset" >/dev/null; then
+              echo "::error::Relay release asset $file differs from the tagged build."
+              exit 1
+            fi
+          done
+          if (( ${#missing[@]} )); then
+            gh release upload "$RELAY_TAG" "${missing[@]}" --repo "$GITHUB_REPOSITORY"
+          fi
+
+      - name: Remove local relay release assets
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/relay-release"
 
       - uses: actions/upload-artifact@v4
         if: always() && hashFiles('.build/runtime-npm/runtime-release.json') != ''
