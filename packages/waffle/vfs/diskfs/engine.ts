@@ -97,6 +97,7 @@ import {
   pinDiskRevision,
   readPinnedRevisionPages,
   type PinnedDiskRevision,
+  RevisionReadHolds,
 } from "./revision-pins.js";
 import { cloneRoots, type DiskfsRoots, type RootRecord } from "./root-record.js";
 import {
@@ -189,9 +190,7 @@ export class DiskfsDriver implements FilesystemDriver {
   private droppedBlocksTotal = 0n;
   /** Reads holding working roots across awaits; a collection waits for those in flight. */
   private readonly reads = new ReadEpochs();
-  /** Page reads in flight per revision token: a released revision stays pinned until they settle. */
-  private readonly revisionReads = new Map<bigint, number>();
-  private readonly releasedWhileReading = new Set<bigint>();
+  private readonly revisionReads = new RevisionReadHolds();
 
   private activeSlot: 0 | 1;
   private commitSequence: bigint;
@@ -469,12 +468,7 @@ export class DiskfsDriver implements FilesystemDriver {
     pageCount: number,
   ): Promise<readonly Uint8Array[]> {
     const token = revision.revisionToken;
-    if (this.releasedWhileReading.has(token)) {
-      throw new VfsErrnoError(Errno.ESTALE, "Revision lease is not active");
-    }
-    // A reader may release its revision while this read is in flight: the pin, which collections
-    // trace and rollback respects, stays until the read settles.
-    this.revisionReads.set(token, (this.revisionReads.get(token) ?? 0) + 1);
+    this.revisionReads.begin(token);
     try {
       return await readPinnedRevisionPages(
         this.revisions,
@@ -484,18 +478,8 @@ export class DiskfsDriver implements FilesystemDriver {
         (ref, pinned) => this.readDataBlock(ref, pinned),
       );
     } finally {
-      this.finishRevisionRead(token);
+      if (this.revisionReads.end(token)) this.dropRevision(token);
     }
-  }
-
-  private finishRevisionRead(token: bigint): void {
-    const remaining = (this.revisionReads.get(token) ?? 1) - 1;
-    if (remaining > 0) {
-      this.revisionReads.set(token, remaining);
-      return;
-    }
-    this.revisionReads.delete(token);
-    if (this.releasedWhileReading.delete(token)) this.dropRevision(token);
   }
 
   /** Cold 4 KiB block paging: reads ONLY the blocks touched by [offset, offset + into.length). */
@@ -682,12 +666,7 @@ export class DiskfsDriver implements FilesystemDriver {
 
   releaseRevision(revision: ContentRoot): void {
     const token = revision.revisionToken;
-    if (!this.revisions.has(token) || this.releasedWhileReading.has(token)) return;
-    if (this.revisionReads.has(token)) {
-      this.releasedWhileReading.add(token);
-      return;
-    }
-    this.dropRevision(token);
+    if (this.revisions.has(token) && this.revisionReads.release(token)) this.dropRevision(token);
   }
 
   private dropRevision(token: bigint): void {
@@ -1089,7 +1068,6 @@ export class DiskfsDriver implements FilesystemDriver {
     this.activeStages.clear();
     this.revisions.clear();
     this.revisionReads.clear();
-    this.releasedWhileReading.clear();
     this.dataCache.clear();
     this.inodeCache.clear();
     this.pendingBlocks.clear();
