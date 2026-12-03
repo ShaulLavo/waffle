@@ -9,13 +9,25 @@ type WaitOptions = { timeout?: number; polling?: number | "raf" };
  * truthy object, on the first call instead of polling. Async page state goes through
  * `untilObserved`.
  */
-export async function waitForPageCondition<Arg = undefined>(
+export function waitForPageCondition(
+  page: WaitTarget,
+  predicate: () => boolean,
+  arg?: undefined,
+  options?: WaitOptions,
+): Promise<void>;
+export function waitForPageCondition<Arg>(
   page: WaitTarget,
   predicate: (arg: Arg) => boolean,
-  arg?: Arg,
+  arg: Arg,
+  options?: WaitOptions,
+): Promise<void>;
+export async function waitForPageCondition(
+  page: WaitTarget,
+  predicate: (arg: unknown) => boolean,
+  arg?: unknown,
   options?: WaitOptions,
 ): Promise<void> {
-  await page.waitForFunction(predicate as (arg: unknown) => boolean, arg, options);
+  await page.waitForFunction(predicate, arg, options);
 }
 
 class Expired extends Error {}

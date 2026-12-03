@@ -117,6 +117,8 @@ function rejectedPredicates(page: Parameters<typeof waitForPageCondition>[0]): v
   void waitForPageCondition(page, unknownResult);
   // @ts-expect-error A string expression may evaluate to a Promise.
   void waitForPageCondition(page, "Promise.resolve(false)");
+  // @ts-expect-error A predicate that needs its argument must be given one.
+  void waitForPageCondition(page, (expected: number) => expected !== 42);
   void waitForPageCondition(page, (count: number) => count > 0, 1);
   void waitForPageCondition(page, () => true);
 }

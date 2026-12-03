@@ -14,6 +14,7 @@ let failPreservation = false;
 let editor = "unsaved editor buffer";
 const workers: Worker[] = [];
 let workerErrors = 0;
+let progressReads = 0;
 const recovery = createLoadRecovery({
   showFailure: (failure) => {
     failures.push(failure);
@@ -54,8 +55,11 @@ const controls = {
   },
   /** Synchronous so waitForPageCondition polls it; a Promise result would settle once. */
   progress() {
+    progressReads++;
     return { failures: failures.length, workerErrors };
   },
+  /** How many times `progress()` has run, so the runner can see a wait has sampled. */
+  progressReads: () => progressReads,
   async snapshot() {
     return {
       failures: failures.map(({ kind, resource, cause }) => ({
