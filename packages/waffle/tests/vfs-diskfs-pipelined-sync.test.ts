@@ -7,6 +7,12 @@ import { VfsKernelWorkerHost } from "../vfs/worker/kernel-worker.js";
 /** A memory disk whose root barrier (`publishRoot`) can be held open while the guest keeps working. */
 class HeldBarrierDisk extends FaultingMemoryDisk {
   holding = false;
+  /** Fail the root write of this numbered `publishRoot` call (1-based), once. */
+  failPublishAt = 0;
+  /** Fail this numbered block batch write (1-based), once. */
+  failBatchAt = 0;
+  publishes = 0;
+  batches = 0;
   /** Holds block batch writes (the pre-barrier data writes of a freeze). */
   holdingWrites = false;
   private readonly heldWrites: Array<() => void> = [];
@@ -27,15 +33,19 @@ class HeldBarrierDisk extends FaultingMemoryDisk {
       for (const notify of this.entered.splice(0)) notify();
       await gate;
     }
+    this.publishes++;
+    if (this.publishes === this.failPublishAt) this.faults.failMetaWrite = true;
     return super.publishRoot(expectedSequence, slot, bytes, finalBatch);
   }
 
   override async writeBatch(items: readonly ExtentWriteBatchItem[]): Promise<void> {
+    const batch = ++this.batches;
     if (this.holdingWrites) {
       const gate = new Promise<void>((resolve) => this.heldWrites.push(resolve));
       for (const notify of this.writeEntered.splice(0)) notify();
       await gate;
     }
+    if (batch === this.failBatchAt) this.faults.shortWriteNext = true;
     return super.writeBatch(items);
   }
 
@@ -471,5 +481,74 @@ describe("diskfs pipelined sync: root barriers run off the mutation path", () =>
     expect(await disposed).toBeDefined();
     const reopened = await mount(held.cloneAfterCrash(), false);
     expect(await readText(reopened.root, "b.txt")).toBe("b1");
+  });
+
+  test("a waiting sync settles on its own landed epoch even when a later publication fails", async () => {
+    const disk = new HeldBarrierDisk();
+    const { driver, root } = await mount(disk);
+    await writeText(root, "a.txt", "a1");
+    disk.holding = true;
+    const first = driver.sync(0n);
+    await disk.barrierHeld();
+    await writeText(root, "b.txt", "b1");
+    const second = driver.sync(0n);
+    await drainMicrotasks();
+    const landsB = driver.rotateFallbackSlot();
+    const fails = driver.rotateFallbackSlot();
+    // Next publishes: A, B by the first rotation, then the second rotation.
+    disk.failPublishAt = disk.publishes + 3;
+    disk.releaseBarriers();
+    const a = await first;
+    await landsB;
+    expect(await errnoOf(fails)).toBe(Errno.EIO);
+    const b = await second;
+    expect(b.commit).toBe(a.commit + 1n);
+    const reopened = await mount(disk.cloneAfterCrash(), false);
+    expect(await readText(reopened.root, "b.txt")).toBe("b1");
+  });
+
+  test("whole-volume sync and release fail when admitted work rolls back before their turn", async () => {
+    const disk = new HeldBarrierDisk();
+    const { driver, root } = await mount(disk);
+    await writeText(root, "a.txt", "a1");
+    disk.holdingWrites = true;
+    const first = driver.sync(0n);
+    await disk.writeHeld();
+    const mkdir = root.mkdir("later", { mode: 0o755 });
+    await drainMicrotasks();
+    const rotation = driver.rotateFallbackSlot();
+    const whole = driver.sync(BigInt(Number.MAX_SAFE_INTEGER));
+    const release = driver.release();
+    // A's freeze is inside its (held) batch write; the next one is the rotation's freeze.
+    disk.failBatchAt = disk.batches + 1;
+    disk.releaseWrites();
+    await first;
+    await mkdir;
+    expect(await errnoOf(rotation)).toBe(Errno.EIO);
+    expect(await errnoOf(whole)).toBe(Errno.EIO);
+    expect(await errnoOf(release)).toBe(Errno.EIO);
+  });
+
+  test("durable watch watermarks never move backwards", async () => {
+    const disk = new HeldBarrierDisk();
+    const driver = await DiskfsDriver.open(disk, { formatIfEmpty: true });
+    const engine = new VfsEngine();
+    await engine.mount({ at: "/", driver });
+    const root = await engine.openRoot("/");
+    const ac = new AbortController();
+    const iter = root.watch({ recursive: true, signal: ac.signal })[Symbol.asyncIterator]();
+    const receipt = (commit: bigint) =>
+      ({ kind: "durable", volume: driver.volumeId, commit, throughMutation: commit }) as const;
+    await engine.notifyDurableCommit(driver.volumeId, receipt(3n));
+    await engine.notifyDurableCommit(driver.volumeId, receipt(2n));
+    await engine.notifyDurableCommit(driver.volumeId, receipt(4n));
+    const seen: bigint[] = [];
+    for (let i = 0; i < 2; i++) {
+      const next = await iter.next();
+      if (next.done || next.value.kind !== "durable") break;
+      seen.push(next.value.receipt.commit);
+    }
+    ac.abort();
+    expect(seen).toEqual([3n, 4n]);
   });
 });

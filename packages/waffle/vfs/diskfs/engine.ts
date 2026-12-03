@@ -155,8 +155,6 @@ interface CommittedSnapshot {
  * receipt of the root that contains it, or with an error when it rolls back or its barrier fails.
  */
 interface Epoch {
-  /** Set when the epoch rolls back or its barrier fails; its outcome has rejected. */
-  discarded: boolean;
   readonly outcome: Promise<CommitReceipt>;
   readonly resolve: (receipt: CommitReceipt) => void;
   readonly reject: (error: unknown) => void;
@@ -171,7 +169,7 @@ function openEpoch(): Epoch {
   });
   // A rolled-back epoch nobody synced is not an unhandled failure.
   outcome.catch(() => undefined);
-  return { discarded: false, outcome, resolve, reject };
+  return { outcome, resolve, reject };
 }
 
 /** A frozen epoch whose root barrier is in flight. Mutations keep running while it waits. */
@@ -218,6 +216,8 @@ export class DiskfsDriver implements FilesystemDriver {
   /** A barrier failed after mutations ran on top of its prefix; the next chain turn rolls back. */
   private faultRollbackPending = false;
   private working = openEpoch();
+  /** Counts rollbacks, so a sync can tell that work admitted before it was discarded. */
+  private rollbacks = 0;
   /** Set when release starts: new operations are refused so the final flush covers every ack. */
   private closing = false;
   /** Every PBN allocated in the current uncommitted epoch (protects flushed-to-disk RevisionReader pins on rollback). */
@@ -504,12 +504,11 @@ export class DiskfsDriver implements FilesystemDriver {
         throughMutation: this.mutationSeq,
       };
     }
-    // Writes acknowledged before this call are in this epoch or an earlier one.
-    const callEpoch = this.working;
+    const rollbacksAtCall = this.rollbacks;
     let target: Epoch | undefined;
     for (;;) {
       const pending = target;
-      const step = await this.runSerializedCommit(() => this.syncStep(callEpoch, pending));
+      const step = await this.runSerializedCommit(() => this.syncStep(rollbacksAtCall, pending));
       if (step.kind === "done") return step.receipt;
       if (step.kind === "join") return this.awaitEpoch(step.epoch);
       target = step.target;
@@ -518,14 +517,18 @@ export class DiskfsDriver implements FilesystemDriver {
   }
 
   /**
-   * One chain turn of `sync()`. The first turn picks the target after every earlier chain turn
-   * ran: the dirty working epoch, else the epoch in flight. A frozen target settles on its own; a
-   * working one freezes after the barrier in flight (only one is in flight, so roots stay in
-   * order). A sync whose call-time epoch rolled back fails, whatever came after it.
+   * One chain turn of `sync()`. The first turn picks the target after every operation admitted
+   * before the call ran: the dirty working epoch, else the epoch in flight. If a rollback ran in
+   * between, work admitted before the call may be gone, so the sync fails. A target that froze
+   * meanwhile settles on its own outcome, whatever later publications did; a working one
+   * freezes after the barrier in flight (only one is in flight, so roots stay in order).
    */
-  private async syncStep(callEpoch: Epoch, pending: Epoch | undefined): Promise<SyncStep> {
+  private async syncStep(rollbacksAtCall: number, pending: Epoch | undefined): Promise<SyncStep> {
+    if (pending && pending !== this.working) return { kind: "join", epoch: pending };
     this.rollbackIfFaulted();
-    if (callEpoch.discarded) return { kind: "join", epoch: callEpoch };
+    if (!pending && this.rollbacks !== rollbacksAtCall) {
+      throw new VfsErrnoError(Errno.EIO, "Commit failed; the writes this sync covers rolled back");
+    }
     this.assertSyncable();
     const target = pending ?? this.syncTarget();
     if (!target) return { kind: "done", receipt: this.durableReceipt() };
@@ -1169,7 +1172,7 @@ export class DiskfsDriver implements FilesystemDriver {
    * epoch's allocations return to rollback ownership.
    */
   private discardWorkingEpoch(): void {
-    this.working.discarded = true;
+    this.rollbacks++;
     this.working.reject(
       new VfsErrnoError(Errno.EIO, "Commit failed; the writes this sync covers rolled back"),
     );
@@ -1464,11 +1467,14 @@ export class DiskfsDriver implements FilesystemDriver {
     // Blocks a stage spill already wrote this epoch stop being rollback-owned only when it lands.
     this.frozenAllocatedPbns = this.epochAllocatedPbns;
     this.epochAllocatedPbns = new Set();
-    const snapshot: CommittedSnapshot = {
-      ...this.captureSnapshot(),
-      activeSlot: root.targetSlot,
-      commitSequence: root.nextSequence,
-    };
+    // A GC commit holds the chain through its barrier and snapshots once its frees apply.
+    const snapshot: CommittedSnapshot | undefined = options?.pendingGcFree?.length
+      ? undefined
+      : {
+          ...this.captureSnapshot(),
+          activeSlot: root.targetSlot,
+          commitSequence: root.nextSequence,
+        };
     this.dirty = false;
     for (const st of this.activeStages.values()) st.dirtySinceCommit = false;
     const barrier: CommitBarrier = {
@@ -1477,7 +1483,7 @@ export class DiskfsDriver implements FilesystemDriver {
         kind: "durable",
         volume: this.volumeId,
         commit: root.nextSequence,
-        throughMutation: snapshot.mutationSeq,
+        throughMutation: this.mutationSeq,
       },
     };
     this.working = openEpoch();
@@ -1491,7 +1497,7 @@ export class DiskfsDriver implements FilesystemDriver {
     root: DiskfsCommitRoot,
     carried: readonly ExtentWriteBatchItem[],
     barrier: CommitBarrier,
-    snapshot: CommittedSnapshot,
+    snapshot: CommittedSnapshot | undefined,
     options: { readonly pendingGcFree?: readonly FreeIntervalRecord[] } | undefined,
   ): Promise<void> {
     try {
@@ -1500,7 +1506,6 @@ export class DiskfsDriver implements FilesystemDriver {
       this.publicationFaulted = true;
       this.faultRollbackPending = true;
       this.barrier = undefined;
-      barrier.epoch.discarded = true;
       barrier.epoch.reject(err);
       return;
     }
@@ -1513,13 +1518,12 @@ export class DiskfsDriver implements FilesystemDriver {
     this.frozenAllocatedPbns = new Set();
     this.activeSlot = root.targetSlot;
     this.commitSequence = root.nextSequence;
-    // A GC commit holds the chain through its barrier, so its frees apply with nothing in between.
-    const gcFree = options?.pendingGcFree;
-    if (gcFree && gcFree.length > 0) {
-      this.allocator.applyCommittedGcFree(gcFree);
-      this.committed = this.captureSnapshot();
-    } else {
+    if (snapshot) {
       this.committed = snapshot;
+    } else {
+      // A GC commit holds the chain through its barrier, so its frees apply with nothing between.
+      this.allocator.applyCommittedGcFree(options?.pendingGcFree ?? []);
+      this.committed = this.captureSnapshot();
     }
     this.barrier = undefined;
     barrier.epoch.resolve(barrier.receipt);
