@@ -16,7 +16,7 @@ const EAGAIN = 6;
 export interface GuestWatchHooks {
   /** Runs after a service open returns, before the guest sees the id. */
   afterOpen?(): void;
-  /** Runs after a service read returns, before the guest copies its records. */
+  /** Runs after a service read or drain returns, before the guest copies its records. */
   duringRead?(): void;
 }
 
@@ -45,7 +45,7 @@ export function guestWatches(hooks: GuestWatchHooks = {}) {
   };
   write("/dir/a");
   write("/dir/sub/b");
-  const calls = { open: 0, read: 0, close: 0 };
+  const calls = { open: 0, read: 0, drain: 0, close: 0 };
   const state = { busy: false };
   const busy = () => {
     if (state.busy) throw new FilesystemError(EAGAIN, "filesystem transport busy");
@@ -68,6 +68,13 @@ export function guestWatches(hooks: GuestWatchHooks = {}) {
       const batch = real.read(id);
       hooks.duringRead?.();
       return batch;
+    },
+    drain: () => {
+      busy();
+      calls.drain++;
+      const drained = real.drain!();
+      hooks.duringRead?.();
+      return drained;
     },
     close: (id) => {
       busy();

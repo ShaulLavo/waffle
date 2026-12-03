@@ -11,7 +11,7 @@ import { Wasi } from "../core/wasi.js";
 import { VfsRuntimeClient, revokeVfsIdentity, type VfsConnection } from "../vfs/runtime-bridge.js";
 import { createWatchKernel, writeThrough } from "./fixtures/watch-kernel.js";
 import type { WatchGuestBatch } from "./fixtures/watch-kernel-guest.js";
-import { watchGuest, watchGuestModule } from "./fixtures/watch-guest.js";
+import { watchGuest, watchGuestModule, type WatchRecord } from "./fixtures/watch-guest.js";
 import {
   CHANGE,
   OVERFLOW,
@@ -1018,4 +1018,78 @@ test("watch_next rotates across busy and ended watches", () => {
   expect(seenEnd.some((r) => r.id === w2 && r.errno === 0 && r.records.length > 0)).toBe(true);
   expect(h.guest.close(w1)).toBe(0);
   expect(h.guest.close(w2)).toBe(0);
+});
+
+/** Step watch_next until EAGAIN, collecting each watch's records in delivery order. */
+function pumpNext(h: ReturnType<typeof harness>): Map<number, WatchRecord[]> {
+  const delivered = new Map<number, WatchRecord[]>();
+  for (;;) {
+    const res = h.guest.next();
+    if (res.errno === 6) return delivered;
+    expect(res.errno).toBe(0);
+    delivered.set(res.id, (delivered.get(res.id) ?? []).concat(res.records));
+  }
+}
+
+test("watch_next over 1,500 directory watches drains the written ones in one service call", () => {
+  const h = harness();
+  const ids = Array.from({ length: 1500 }, (_, index) => {
+    h.fs.mkdirp(`/tree/d${index}`);
+    return h.guest.open(h.descriptor(`/tree/d${index}`)).id;
+  });
+  expectReady(h, 0);
+  const pages = [7, 700, 1400];
+  for (const page of pages) h.write(`/tree/d${page}/page.ts`, page & 0xff);
+  const before = { ...h.calls };
+  const delivered = pumpNext(h);
+  expect(h.calls.drain - before.drain).toBe(1);
+  expect(h.calls.read - before.read).toBe(0);
+  expect(Array.from(delivered.keys()).toSorted((a, b) => a - b)).toEqual(
+    pages.map((page) => ids[page]!),
+  );
+  for (const records of delivered.values())
+    expect(records.map((record) => record.name)).toContain("page.ts");
+  expectReady(h, 0);
+  expect(h.guest.next().errno).toBe(6);
+  expect(h.calls.drain - before.drain).toBe(1);
+  for (const id of ids) expect(h.guest.close(id)).toBe(0);
+});
+
+test("a drain larger than one reply continues until every ready watch is delivered", () => {
+  const h = harness();
+  const ids = Array.from({ length: 1500 }, () => h.guest.open(h.descriptor("/dir")).id);
+  h.write("/dir/a", 9);
+  const before = { ...h.calls };
+  const delivered = pumpNext(h);
+  // 1,500 entries exceed one 64 KiB lane reply, so the kernel reports more and the guest drains on.
+  expect(h.calls.drain - before.drain).toBeGreaterThan(1);
+  expect(h.calls.drain - before.drain).toBeLessThanOrEqual(4);
+  expect(h.calls.read - before.read).toBe(0);
+  expect(delivered.size).toBe(1500);
+  for (const id of ids) expect(delivered.get(id)).toEqual([{ type: CHANGE, name: "a" }]);
+  expectReady(h, 0);
+  for (const id of ids) expect(h.guest.close(id)).toBe(0);
+});
+
+test("one watch whose queue exceeds a drain reply keeps its order across drains", () => {
+  const h = harness();
+  const deep = ["x", "y", "z"].map((letter) => letter.repeat(240)).join("/");
+  h.fs.mkdirp(`/dir/${deep}`);
+  const id = h.guest.open(h.descriptor("/dir"), RECURSIVE).id;
+  const other = h.guest.open(h.descriptor("/dir/sub")).id;
+  h.write("/dir/sub/b", 4);
+  const files = Array.from({ length: 50 }, (_, index) => `${deep}/f${index}`);
+  for (const file of files) h.write(`/dir/${file}`, 5);
+  const before = { ...h.calls };
+  const delivered = pumpNext(h);
+  expect(h.calls.drain - before.drain).toBeGreaterThan(1);
+  expect(h.calls.read - before.read).toBe(0);
+  const records = delivered.get(id)!;
+  expect(records.some((record) => record.type === OVERFLOW)).toBe(false);
+  const firstSeen = Array.from(new Set(records.map((record) => record.name)));
+  expect(firstSeen.filter((name) => name?.includes("/f"))).toEqual(files);
+  expect(delivered.get(other)!.map((record) => record.name)).toContain("b");
+  expectReady(h, 0);
+  expect(h.guest.close(id)).toBe(0);
+  expect(h.guest.close(other)).toBe(0);
 });

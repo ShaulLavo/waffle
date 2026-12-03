@@ -21,7 +21,7 @@ import {
   type RetainIntent,
   type SocketBinding,
   type WatchBatch,
-  type WatchEvent,
+  type WatchDrainResult,
   type WatchFileSystem,
 } from "../../core/filesystem.js";
 import { validateMachineId } from "../../core/devices.js";
@@ -30,6 +30,10 @@ import { decodePathBytes, encodePathBytes } from "../../core/path-bytes.js";
 import { Errno } from "../errno.js";
 import { decodeDirectoryEntries, decodePathStat, encodeTwoPaths } from "../transport/codec.js";
 import type { VfsGuestClient } from "../transport/guest-client.js";
+import type {
+  SerializedGuestWatchBatch,
+  SerializedGuestWatchDrain,
+} from "../transport/kernel-ops-wasi-ext.js";
 import {
   FcntlLockCmd,
   LaneState,
@@ -1506,26 +1510,34 @@ export class VfsWasiFileSystem implements FileSystem {
       read: (id): WatchBatch => {
         const reply = this.client.invokeSync(VfsOpcode.WATCH_READ, 0, BigInt(id), 0n, 0n);
         if (reply.errno !== 0) throw new FilesystemError(posixToWasiErrno(reply.errno));
-        const raw = JSON.parse(decoder.decode(reply.payload)) as {
-          readonly kind: "events" | "overflow" | "closed";
-          readonly events: readonly {
-            readonly type: "change" | "rename";
-            readonly id: string;
-            readonly name: string | null;
-          }[];
+        return decodeWatchBatch(JSON.parse(decoder.decode(reply.payload)));
+      },
+      // One kernel call returns only the watches this lane has ready, however many are open.
+      drain: (): WatchDrainResult => {
+        const reply = this.client.invokeSync(VfsOpcode.WATCH_DRAIN, 0, 0n, 0n, 0n);
+        if (reply.errno !== 0) throw new FilesystemError(posixToWasiErrno(reply.errno));
+        const raw = JSON.parse(decoder.decode(reply.payload)) as SerializedGuestWatchDrain;
+        return {
+          more: raw.more,
+          entries: raw.entries.map((entry) => ({ id: entry.id, batch: decodeWatchBatch(entry) })),
         };
-        if (raw.kind === "overflow") return { kind: "overflow", events: [] };
-        if (raw.kind === "closed") return { kind: "closed", events: [] };
-        const events: WatchEvent[] = raw.events.map((e) => ({
-          type: e.type,
-          id: BigInt(e.id),
-          name: e.name,
-        }));
-        return { kind: "events", events };
       },
       close: (id) => {
         this.client.invokeSync(VfsOpcode.WATCH_CLOSE, 0, BigInt(id), 0n, 0n);
       },
     };
   }
+}
+
+function decodeWatchBatch(raw: SerializedGuestWatchBatch): WatchBatch {
+  if (raw.kind === "overflow") return { kind: "overflow", events: [] };
+  if (raw.kind === "closed") return { kind: "closed", events: [] };
+  return {
+    kind: "events",
+    events: raw.events.map((event) => ({
+      type: event.type,
+      id: BigInt(event.id),
+      name: event.name,
+    })),
+  };
 }

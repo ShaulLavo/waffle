@@ -142,6 +142,8 @@ export const VfsOpcode = {
   DISCARD_FD: 66,
   BIND_SOCKET_AT: 67,
   CONNECT_SOCKET_AT: 68,
+  /** The calling lane's ready watches in one reply (`{ more, entries }`). */
+  WATCH_DRAIN: 69,
 } as const;
 
 export const OpenFlagBit = {

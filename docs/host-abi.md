@@ -1568,6 +1568,8 @@ u8[name_len]  relative path bytes, '/'-separated, no NUL; zero padding to 4
 ```
 
 Watch behavior and delivery are implemented by the VFS kernel and WASI adapter. Overflow reports lost events; consumers must refresh their view.
+`watch_next` collects the watches with pending records in one kernel call, however many watches are
+open. Records that don't fit one kernel reply arrive on later calls in order.
 
 `watch_open` checks read permission on the node, plus search for a directory, once at
 registration as `inotify_add_watch` does (`EACCES` 2), and refuses an unlinked node (`ENOENT` 44).
