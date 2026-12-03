@@ -279,8 +279,10 @@ export interface WorkspaceInfo {
 /** A catalog row as `list()` and `inspect()` report it, with who holds the workspace now. */
 export interface WorkspaceListing extends WorkspaceInfo {
   /**
-   * Another owner holds the workspace: a runtime or session in some page, tab or worker of this
-   * origin, other than a session or export this API object holds itself.
+   * Another owner held the workspace when `list()` or `inspect()` read it: a runtime or session in
+   * some page, tab or worker of this origin, other than a session or export this API object holds
+   * itself. A snapshot for display only: the owner may let go at once, and a true value says
+   * nothing about whether it would answer a takeover. `open()` and its `EBUSY` decide ownership.
    */
   readonly openElsewhere: boolean;
 }

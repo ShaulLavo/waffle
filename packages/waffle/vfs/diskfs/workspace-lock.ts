@@ -13,13 +13,16 @@ export function hasWebLocks(): boolean {
   return typeof navigator !== "undefined" && navigator.locks !== undefined;
 }
 
-/** Every workspace whose lock some owner of this origin holds now. Requests no lock. */
+/**
+ * Every workspace an owner of this origin holds exclusively now. A shared hold is a probe asking
+ * whether the workspace is free, never an owner. Requests no lock.
+ */
 export async function heldWorkspaceLocks(): Promise<ReadonlySet<string>> {
   if (!hasWebLocks()) return new Set();
   const { held = [] } = await navigator.locks.query();
   return new Set(
     held.flatMap((lock) =>
-      lock.name?.startsWith(WORKSPACE_LOCK_PREFIX)
+      lock.mode === "exclusive" && lock.name?.startsWith(WORKSPACE_LOCK_PREFIX)
         ? [lock.name.slice(WORKSPACE_LOCK_PREFIX.length)]
         : [],
     ),

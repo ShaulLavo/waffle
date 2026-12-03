@@ -50,7 +50,10 @@ Each entry `list()` and `inspect()` return carries `openElsewhere`: whether anot
 workspace's lock right now, such as a runtime in another tab or this page's own runtime. Sessions
 and exports the same workspaces API object holds do not count. Waffle reads this with
 `navigator.locks.query()`, so a landing page can show "open in another tab" without knowing
-Waffle's lock names. It is a snapshot: the owner may let go a moment later.
+Waffle's lock names. Only an exclusive hold counts: a takeover's shared probe is not an owner. An
+empty catalog or a missing id never queries, since a query can evict other pages from Chromium's
+back/forward cache. It is a snapshot for display: the owner may let go a moment later, and
+`open()` with its `EBUSY` decides who owns the workspace.
 
 ## App metadata
 

@@ -225,15 +225,20 @@ export function createWorkspacesApi(deps: WorkspacesBackendDeps): WorkspacesApi 
       );
     },
 
+    // Lock state is read only once there is a workspace to report on: a lock query can disturb
+    // other pages (Chromium evicts lock holders from the back/forward cache), so an empty catalog
+    // or a missing id never asks.
     async list(): Promise<readonly WorkspaceListing[]> {
-      const [records, held] = await Promise.all([deps.catalog.listRecords(), heldElsewhere()]);
+      const records = await deps.catalog.listRecords();
+      if (records.length === 0) return [];
+      const held = await heldElsewhere();
       return records.map((info) => ({ ...info, openElsewhere: held.has(info.id) }));
     },
 
     async inspect(id: WorkspaceId): Promise<WorkspaceListing> {
-      const [record, held] = await Promise.all([deps.catalog.getRecord(id), heldElsewhere()]);
+      const record = await deps.catalog.getRecord(id);
       if (!record) throw new VfsErrnoError(Errno.ENOENT, `Workspace ${id} not found`);
-      return { ...record, openElsewhere: held.has(id) };
+      return { ...record, openElsewhere: (await heldElsewhere()).has(id) };
     },
 
     async setMetadata(
