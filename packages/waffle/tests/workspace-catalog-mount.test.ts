@@ -7,6 +7,7 @@ import { createBrowserWorkspacesApi } from "../workspaces.js";
 import {
   installFakeBrowserStorage,
   type FakeBrowserStorage,
+  type FakeIndexedDb,
 } from "./fixtures/fake-browser-storage.js";
 import { kernelWorkerClass } from "./fixtures/runtime-kernel-worker.js";
 
@@ -101,6 +102,45 @@ test("a named root reusing a removed catalog id fails ENOENT instead of formatti
   cleanup.push(() => fs.dispose());
   expect(await rejection(fs.ready())).toMatchObject({ errno: Errno.ENOENT });
   expect(idb.databases.has(volumeName(id))).toBe(false);
+});
+
+/** Expose `indexedDB.databases()` the way browsers do, listing the fake's stored databases. */
+function listDatabases(idb: FakeIndexedDb): void {
+  const listing = new Proxy(idb, {
+    get(target, key) {
+      if (key === "databases")
+        return async () => Array.from(target.databases.keys(), (name) => ({ name }));
+      const value: unknown = Reflect.get(target, key, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  Object.defineProperty(globalThis, "indexedDB", {
+    value: listing,
+    configurable: true,
+    writable: true,
+  });
+}
+
+test("a named root in an origin without a catalog opens only its own volume", async () => {
+  const { idb } = withBrowserStorage();
+  listDatabases(idb);
+  const Kernel = kernelWorkerClass();
+  const fs = new SharedFilesystem({
+    storage: "indexeddb",
+    name: "plain",
+    worker: () => new Kernel() as unknown as Worker,
+  });
+  cleanup.push(() => fs.dispose());
+  await fs.ready();
+  expect(idb.opened).toEqual([volumeName("plain")]);
+  // Once the origin has a catalog, the listing finds it and mounts read their row from it.
+  const { id } = await createBrowserWorkspacesApi().create({ name: "listed" });
+  await fs.dispose();
+  const runtime = memoryRuntime();
+  await runtime.filesystem.ready();
+  idb.opened.length = 0;
+  await runtime.mounts.mount(diskMount(id));
+  expect(idb.opened).toEqual([WORKSPACE_CATALOG_NAME, volumeName(id)]);
 });
 
 test("create then mount opens the created volume, and the data reaches workspaces.open", async () => {

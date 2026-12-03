@@ -285,7 +285,10 @@ export interface VfsRuntime {
   dispose(): Promise<void>;
 }
 
-/** A value JSON can carry exactly: no `undefined`, functions, non-finite numbers or class instances. */
+/**
+ * @public Re-exported from `@waffle-os/runtime/workspaces` so apps can type metadata values.
+ * A value JSON can carry exactly: no `undefined`, functions, non-finite numbers or class instances.
+ */
 export type JsonValue =
   | null
   | boolean
