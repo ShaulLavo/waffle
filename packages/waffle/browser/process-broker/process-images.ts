@@ -19,6 +19,7 @@ import { TerminalOutputs } from "./terminal-outputs.js";
 import { CommandScopes } from "./command-scopes.js";
 import { RootDirectories } from "./root-directories.js";
 import { WorkerImage } from "./worker-image.js";
+import { claimBootstrapCapabilities } from "./bootstrap-claims.js";
 import { ReadyWorkerPool } from "./worker-pool.js";
 import {
   observeStart,
@@ -290,8 +291,14 @@ export class ProcessImages {
     return this.children.get(pid)?.accesses;
   }
 
-  shutdownNotifications(pid: number): void {
-    this.disposeNotifications(this.children.get(pid));
+  /**
+   * The broker releases this image's port peers next: suspension, signal delivery and child exit
+   * revoke its filesystem right after this. See settlePorts.
+   */
+  releasePorts(pid: number): void {
+    const child = this.children.get(pid);
+    if (child) this.settlePorts(child);
+    this.disposeNotifications(child);
   }
 
   acknowledged(pid: number): boolean | undefined {
@@ -672,9 +679,12 @@ export class ProcessImages {
       }
     }
     let memory: BigInt64Array<SharedArrayBuffer>;
+    let claim: Int32Array<SharedArrayBuffer>;
     try {
       memory = new BigInt64Array(allocateSharedControl(8));
       Atomics.store(memory, 0, -1n);
+      // The image's bootstrap claim word; see core/control/bootstrap-claim.
+      claim = new Int32Array(allocateSharedControl(4));
     } catch (error) {
       ticket.abort();
       throw error;
@@ -683,7 +693,7 @@ export class ProcessImages {
     // Record cleanup ownership before either connection or Worker construction can throw.
     const launch = this.host.launchState(context);
     const start = launch.pending?.start ?? processStartRecord(context);
-    const workerImage = new WorkerImage(start, memory, context);
+    const workerImage = new WorkerImage(start, memory, claim, context);
     const child: RuntimeChild = {
       generation: context.generation,
       transport,
@@ -732,6 +742,7 @@ export class ProcessImages {
       if (notification !== undefined || options[preview1Launch])
         child.notifications = createNotificationBridge(notification);
       context.registerRevocation(() => {
+        this.settlePorts(child);
         this.options.filesystem.revoke(filesystem);
       });
       if (options.memoryGroup)
@@ -769,11 +780,13 @@ export class ProcessImages {
       hostIdentity: this.owners.hostIdentity,
       memoryObservation: memory.buffer,
       controlGrant: ticket.control,
-      filesystem: connection,
-      runtimeProcess: transport,
-      outcome: serializeOutcome(context.outcome),
+      ...claimBootstrapCapabilities(claim.buffer, {
+        filesystem: connection!,
+        runtimeProcess: transport,
+        outcome: serializeOutcome(context.outcome),
+        startupStderr: child.startupStderr?.handle(),
+      }),
       observation: context.observation,
-      startupStderr: child.startupStderr?.handle(),
       notifications: child.notifications?.connection,
       terminalOutput: output.buffer,
       network: options.network?.connection,
@@ -960,9 +973,23 @@ export class ProcessImages {
   }
   private quiesceChild(child: RuntimeChild): void | Promise<void> {
     if (child.acknowledged && !child.replacementAcknowledged) return;
-    return (child.quiescence ??= this.options.filesystem.quiesce(child.filesystem));
+    if (child.quiescence) return child.quiescence;
+    if (!this.settlePorts(child))
+      return (child.quiescence = this.options.filesystem.quiesce(child.filesystem));
+    // A guest stopped before it started has no section to join: release it like an exit.
+    this.options.filesystem.reap(child.filesystem);
+    return (child.quiescence = Promise.resolve());
+  }
+  /**
+   * Runs before every release of a peer of a port the guest's bootstrap carried: its filesystem
+   * lane, notification relay registration, network and graphics. A guest that has not reported
+   * its start is terminated first (see WorkerImage.retireUnstarted); returns whether it was.
+   */
+  private settlePorts(child: RuntimeChild): boolean {
+    return child.workerImage?.retireUnstarted() ?? false;
   }
   private disposeNetwork(child: RuntimeChild): void {
+    this.settlePorts(child);
     try {
       child.graphics?.dispose();
     } catch (error) {
@@ -977,13 +1004,16 @@ export class ProcessImages {
     }
   }
   private disposeNotifications(child: RuntimeChild | undefined): void {
-    void child?.notifications?.dispose().catch((error) => this.host.report(error));
+    if (!child?.notifications) return;
+    this.settlePorts(child);
+    void child.notifications.dispose().catch((error) => this.host.report(error));
   }
   private async stopUnstartedThread(child: RuntimeChild): Promise<void> {
     await this.quiesceChild(child);
     child.nativeReturned?.();
   }
   private async stopNotifications(child: RuntimeChild, errors: unknown[]): Promise<boolean> {
+    this.settlePorts(child);
     try {
       await child.notifications?.dispose();
       return true;

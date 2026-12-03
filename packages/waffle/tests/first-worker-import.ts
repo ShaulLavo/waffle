@@ -2,6 +2,7 @@ import * as observations from "../proc/observation.js";
 import * as memoryControls from "../memory/control.js";
 import { bindImportedMemory, createWorkerMemorySampler } from "../browser/worker/memory.js";
 import { closeDiscardedStdio, ownedStreams } from "../browser/worker/stdio.js";
+import { claimBootstrap } from "../core/control/bootstrap-claim.ts";
 import { ProcessReplaced } from "../proc/exec.js";
 import { ExecutionUnwind } from "../core/unwind.js";
 import { directoryState, isCollectedProcess } from "../proc/directory.js";
@@ -59,6 +60,7 @@ export async function failFirstWorkerImport(
     },
     ...processIntrinsics,
     createWorkerMemorySampler,
+    claimBootstrap,
     bindImportedMemory,
     closeDiscardedStdio,
     ownedStreams,
