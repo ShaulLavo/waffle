@@ -2,8 +2,8 @@ import { describe, expect, test } from "bun:test";
 import { BLOCK_SIZE, Errno, VfsEngine, VfsErrnoError } from "../vfs/index.js";
 import type { CallerContext, ContentRoot } from "../vfs/types.js";
 import { DiskfsDriver, FaultingMemoryDisk } from "../vfs/diskfs/index.js";
-import type { CowBTree } from "../vfs/diskfs/btree.js";
-import type { PhysicalRef } from "../vfs/diskfs/format.js";
+import type { CachedBTreeEntry, CowBTree } from "../vfs/diskfs/btree.js";
+import type { PhysicalRef, ReadonlyBytes } from "../vfs/diskfs/format.js";
 import type { PinnedDiskRevision } from "../vfs/diskfs/revision-pins.js";
 
 const ctx: CallerContext = { pid: 1, uid: 0, gid: 0, umask: 0o022 };
@@ -140,5 +140,31 @@ describe("diskfs revision pins borrow decoded nodes from the live tree", () => {
     expect(cachedNode(live.btree, a.pinned.fileBlocksRoot.pbn)).toBeUndefined();
     const read = driver.readPages(a.revision, 0n, 1);
     await expect(read).rejects.toBeInstanceOf(VfsErrnoError);
+  });
+
+  test("the tree lends cached entry bytes only as read-only bytes", async () => {
+    // Type-level: `tsc -p tsconfig.tooling.json` fails if any of these writes typechecks.
+    const rejectsWrites = (raw: ReadonlyBytes, entry: CachedBTreeEntry): number => {
+      // @ts-expect-error cached bytes have no index writes
+      raw[0] = 1;
+      // @ts-expect-error cached bytes have no fill
+      raw.fill(0);
+      // @ts-expect-error cached bytes have no set
+      raw.set([1]);
+      // @ts-expect-error a subarray would be a writable alias
+      raw.subarray(0);
+      // @ts-expect-error leaf entries lent by visitAllNodes are read-only too
+      entry.value[0] = 1;
+      return raw[0]! + entry.key.byteLength;
+    };
+    const { driver, root } = await mount();
+    await overwrite(root, "f.bin", page(5));
+    const live = internals(driver);
+    let lent = 0;
+    await live.btree.visitAllNodes(live.roots.fileBlocks, (_ref, entries) => {
+      lent += entries?.length ?? 0;
+    });
+    expect(lent).toBeGreaterThan(0);
+    expect(typeof rejectsWrites).toBe("function");
   });
 });

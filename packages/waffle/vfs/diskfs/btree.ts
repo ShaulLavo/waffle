@@ -8,6 +8,7 @@ import {
   NULL_PHYSICAL_REF,
   unpackPbn,
   type PhysicalRef,
+  type ReadonlyBytes,
 } from "./format.js";
 import { hasKeyPrefix } from "./keys.js";
 
@@ -23,6 +24,12 @@ export const MAX_TREE_HEIGHT = 16;
 export interface BTreeEntry {
   readonly key: Uint8Array;
   readonly value: Uint8Array;
+}
+
+/** A cached leaf entry as `visitAllNodes` lends it: readable, not writable. */
+export interface CachedBTreeEntry {
+  readonly key: ReadonlyBytes;
+  readonly value: ReadonlyBytes;
 }
 
 // Decoded nodes are immutable: writers build new nodes, and revision pins borrow these objects
@@ -283,7 +290,7 @@ export class CowBTree {
   }
 
   /** Read-only point lookup returning the cached entry slice directly without copying. */
-  async getRaw(root: PhysicalRef, key: Uint8Array): Promise<Uint8Array | undefined> {
+  async getRaw(root: PhysicalRef, key: Uint8Array): Promise<ReadonlyBytes | undefined> {
     if (root.pbn === NULL_PBN) return undefined;
     let curRef = root;
     for (let depth = 0; depth < MAX_TREE_HEIGHT; depth++) {
@@ -983,7 +990,7 @@ export class CowBTree {
    */
   async visitAllNodes(
     root: PhysicalRef,
-    onNode: (ref: PhysicalRef, leafEntries?: readonly BTreeEntry[]) => Promise<void> | void,
+    onNode: (ref: PhysicalRef, leafEntries?: readonly CachedBTreeEntry[]) => Promise<void> | void,
     options?: { readonly bypassCache?: boolean; readonly visitedNodes?: Set<bigint> },
   ): Promise<number> {
     if (root.pbn === NULL_PBN) return 0;

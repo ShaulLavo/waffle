@@ -30,6 +30,15 @@ export interface BlockAddress {
   readonly block: number; // 0..2047
 }
 
+/**
+ * Bytes a caller may read but not write. The B-tree hands out its cached entry bytes without
+ * copying, and revision pins share those cached nodes, so a write would corrupt both.
+ */
+export type ReadonlyBytes = Omit<
+  Uint8Array,
+  number | "fill" | "set" | "copyWithin" | "reverse" | "sort" | "subarray"
+> & { readonly [index: number]: number };
+
 export interface PhysicalRef {
   readonly pbn: bigint;
   readonly incarnation: bigint;
