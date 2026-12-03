@@ -102,19 +102,14 @@ async function yieldCallbacks(): Promise<void> {
 }
 
 test.each([false, true])(
-  "pending certificate generation remains failed debt, late rejection=%s",
+  "pending certificate generation is failed debt until it settles, late rejection=%s",
   async (reject) => {
     const run = fixture({ holdGeneration: true });
     try {
       run.advanceMonotonic();
       const closing = run.owner.close();
-      const failure = await closing.then(
-        () => undefined,
-        (error: unknown) => error,
-      );
-      expect(failure).toBeInstanceOf(Error);
       expect(run.owner.close()).toBe(closing);
-      await expect(run.owner.close()).rejects.toBe(failure);
+      await expect(closing).rejects.toThrow("unsettled");
       expect(run.owner.status()).toMatchObject({
         state: "failed",
         ownedEndpoints: 0,
@@ -128,7 +123,8 @@ test.each([false, true])(
       expect(run.owner.discovery()).toBeNull();
       expect(run.owner.status()).toMatchObject({ generationPending: false, cleanupFailed: true });
       expect(run.counts()).toMatchObject({ generations: 1, stops: 0, notifications: 0 });
-      await expect(run.owner.close()).rejects.toBe(failure);
+      await run.owner.close();
+      expect(run.owner.status()).toMatchObject({ state: "closed", cleanupFailed: false });
     } finally {
       run.generation.resolve(run.material);
       await run.owner.ready.catch(() => {});

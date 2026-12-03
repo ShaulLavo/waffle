@@ -23,7 +23,8 @@ export interface RemoveExtentContext {
   readonly timeoutMs?: number;
 }
 
-interface TombstoneVolumeSession {
+/** @public A package entry exports it because public signatures name it. */
+export interface TombstoneVolumeSession {
   readonly volumeId: VolumeId;
   /** Durable lifecycle states of BOTH meta slots `[slot0, slot1]`. */
   readLifecycleSlots(): Promise<RemovalSlotStates>;
