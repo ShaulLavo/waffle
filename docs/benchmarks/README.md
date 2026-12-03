@@ -23,9 +23,11 @@ Times are the guest's view of each workload, except `reopen`, which the page tim
 start. `settle` is the time a following whole-runtime sync takes to make the workload durable, and
 `+settle` is the median of workload plus settle, so a commit that moves across the workload's end
 stays visible. Neither is part of the headline. `save` also reports its write, fsync, rename and
-directory-sync phases. The headline is the geometric mean of the per-workload medians across both backends.
+directory-sync phases. The headline is the geometric mean of the per-workload medians across both
+backends. An interrupted run (SIGINT, SIGTERM, SIGHUP or the run deadline) closes its browser and
+removes its profile and scratch directory before it exits.
 
 Compare two revisions in one session with `--base <checkout>`: the bench builds the kernel Worker
 and its page and guest code from each checkout, alternates their order run by run, checks that both
-made the same preview1 calls, and reports each workload's median of paired ratios, their range and
+made the same preview1 calls and moved the same bytes, and reports each workload's median of paired ratios, their range and
 their geometric mean. Options: `--runs`, `--warmup`, `--backend`, `--browser`, `--port` and `--json`.
