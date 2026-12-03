@@ -25,6 +25,8 @@ export interface SpawnPlan {
   readonly command: string;
   readonly args: readonly string[];
   readonly env?: Readonly<Record<string, string>>;
+  /** Runs once the process has exited, however it stopped (a container left by a killed CLI). */
+  readonly cleanup?: () => void;
 }
 
 export interface Launcher {
@@ -139,7 +141,7 @@ export async function launch(spec: ServerSpec): Promise<RunningServer> {
     stdio: ["pipe", "pipe", "pipe"],
     env: { ...process.env, ...plan.env },
   });
-  return attach(kind, child, scratch, origins[0]!, secret, issuerCredential);
+  return attach(kind, child, scratch, origins[0]!, secret, issuerCredential, plan.cleanup);
 }
 
 /** Stops every server a row left running and fails if any was left. */
@@ -157,6 +159,7 @@ function attach(
   origin: string,
   secret: string,
   issuerCredential: string | undefined,
+  cleanup: () => void = () => {},
 ): Promise<RunningServer> {
   const logs: LogEvent[] = [];
   let out = "";
@@ -259,9 +262,11 @@ function attach(
         if (!status) {
           child.kill("SIGKILL");
           await exited;
+          cleanup();
           rmSync(scratch, { recursive: true, force: true });
           throw new Error(`server did not exit within ${STOP_MS} ms of ${signal}`);
         }
+        cleanup();
         rmSync(scratch, { recursive: true, force: true });
         if (server.ready) await portsReleased(server.ready);
         return status;

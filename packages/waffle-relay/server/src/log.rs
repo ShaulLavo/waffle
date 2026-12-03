@@ -69,6 +69,48 @@ pub struct Denied {
     pub duration_ms: u64,
 }
 
+/// One admitted stream. `open` is logged once when its reply is handed to the carrier; `close` once
+/// after its cleanup, for every stream that took a global admission and was not refused with a
+/// reply (a refusal is a [`Denied`] event instead).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamEvent {
+    pub id: u64,
+    pub sub: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub destination: Option<Target>,
+    pub carrier: Carrier,
+    pub sent_bytes: u64,
+    pub received_bytes: u64,
+    pub duration_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<&'static str>,
+    /// The relay close code minus 4000 (WebTransport application code) for 4001 to 4004.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reset_code: Option<u16>,
+}
+
+/// The application's worst-case memory budget, logged once after the ready line. Each phase has a
+/// count cap and a byte figure per unit taken from the pinned libraries' configured limits.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Budget {
+    /// Accepted relay connections (pre-auth leases) and the bytes each may hold before upgrade
+    /// or refusal.
+    pub leases: u64,
+    pub pre_auth_bytes: u64,
+    /// Admitted streams (opening, open or draining) and the bytes each may hold.
+    pub streams: u64,
+    pub stream_bytes: u64,
+    /// DNS lookups in flight (two per opening stream) and the bytes each may hold.
+    pub dns_lookups: u64,
+    pub dns_bytes: u64,
+    /// Log queue capacity in events and the bytes each may hold.
+    pub log_events: u64,
+    pub log_event_bytes: u64,
+    pub total_bytes: u64,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "event", rename_all = "kebab-case")]
 pub enum Event {
@@ -78,6 +120,9 @@ pub enum Event {
         #[serde(skip_serializing_if = "Option::is_none")]
         diagnostics: Option<Endpoint>,
     },
+    Budget(Budget),
+    Open(StreamEvent),
+    Close(StreamEvent),
     Denied(Denied),
     /// Shutdown finished; listeners are closed.
     Stopped,

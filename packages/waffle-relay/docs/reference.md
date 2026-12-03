@@ -220,11 +220,33 @@ and each connection serves one request.
 the diagnostics listener returns the conformance contract's shape: `ready`, `activeStreams`,
 `activeSessions` (`null` without WebTransport), `activeLeases` and per-flow `flows`.
 
+**WebSocket streams.** `GET /v1/tcp` follows [TCP protocol v1](#tcp-protocol-v1). An upgraded
+stream keeps its connection's lease and takes one global admission until its carrier closes. Each
+stream reads from the target only while the client has granted credit, at most 64 KiB at a time,
+and hands the carrier one frame at a time. Its upload store holds at most the server's receive
+window. Drain-deadline expiry closes with 4003 and the log reason `drain-expired`, and a dial that
+fails with `EHOSTUNREACH` or `ENETUNREACH` is `target-unreachable`.
+
+**Issuer and discovery.** `POST /v1/tcp/token` and `POST /v1/tcp/session` behave as described in
+[TCP tokens and issuer](#tcp-tokens-and-issuer). Discovery returns `{ v: 1, webtransport: null }`
+until the WebTransport carrier lands.
+
 **Logs.** Events are JSON lines on stdout, written through a queue of 1,024 events. When the queue
-is full, events are dropped and the next line is a `log-dropped` event with the count. A refused
-open is a `denied` event with its `reason`, never a `close`. Shutdown ends with a `stopped` event.
+is full, events are dropped and the next line is a `log-dropped` event with the count. The line
+after `ready` is a `budget` event: the count cap and per-unit byte figure of each phase (connection
+leases, admitted streams, DNS lookups and the log queue) and their sum, the application's worst
+case. Each admitted stream logs one `open` when its reply is handed to the carrier and one `close`
+after cleanup, with `reason` (`fin`, `target-reset`, `idle-timeout`, `drain-expired`, `shutdown`,
+`protocol`, `header-timeout` or `carrier-loss`) and `resetCode` for 4001 to 4004. A refused open,
+including a refused upgrade, is one `denied` event with its `reason`, never a `close`. Shutdown
+ends with a `stopped` event.
 
-**Signals.** SIGTERM or SIGINT stops accepting, closes the listeners, waits up to five seconds for
-open connections, then exits 0.
+**Signals.** SIGTERM or SIGINT stops accepting, closes the listeners, closes live streams with
+4004, waits up to five seconds for connections and streams, then exits 0.
 
-This build has no `/v1/tcp` route yet, and it refuses a config with `tcp.webtransport`.
+**Image.** `server/Dockerfile` builds the static musl binary from the locked workspace and copies
+it onto a distroless nonroot base; both bases are pinned by digest. The image runs
+`serve --config /etc/waffle-relay/relay.json` as uid 65532, so a mounted secret file must be owned
+by that uid with mode 0600, or the secret comes from `WAFFLE_RELAY_TOKEN_SECRET`.
+
+This build refuses a config with `tcp.webtransport`.

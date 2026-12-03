@@ -1,0 +1,899 @@
+//! The WebSocket carrier: `GET /v1/tcp` upgrades to one WebSocket per TCP stream.
+//!
+//! One task owns one WebSocket and, once open, one target socket. It moves through three phases:
+//!
+//! 1. **Header.** The first message must be the open header, within `headerTimeoutMs`.
+//! 2. **Opening.** The effective policy admits the open and the target is dialled, within
+//!    `connectTimeoutMs`. Any message from the client in this phase is a protocol error.
+//! 3. **Open.** [`Pump`] relays bytes under the credit ledger until graceful close or a reset.
+//!
+//! Every exit path ends in exactly one terminal log event: a `denied` event when the open was
+//! refused with a reply, otherwise one `close` event. The global admission is held until the
+//! carrier has closed, and the connection's lease until its socket is gone.
+//!
+//! Bounds: the target is read only with send credit, into one buffer of at most 64 KiB; at most one
+//! outbound frame is in the carrier's write path, and the next is queued only after it flushed;
+//! the upload store holds at most the server's receive window, enforced on receipt.
+
+use std::future::{Future, poll_fn};
+use std::io::{self, IoSlice};
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::task::{Context, Poll, ready};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use futures_util::{Sink, SinkExt, Stream, StreamExt};
+use http_body_util::Full;
+use hyper::body::{Bytes, Incoming};
+use hyper::header::{self, HeaderMap, HeaderValue};
+use hyper::upgrade::Upgraded;
+use hyper::{Method, Request, Response, StatusCode};
+use hyper_util::rt::TokioIo;
+use socket2::{SockRef, TcpKeepalive};
+use tokio::io::AsyncWrite;
+use tokio::net::TcpStream;
+use tokio::time::Sleep;
+use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role, WebSocketConfig};
+use tokio_tungstenite::tungstenite::{Error as WsError, Message};
+use tokio_util::sync::WaitForCancellationFutureOwned;
+
+use crate::admission::{Lease, StreamAdmission};
+use crate::destination::Target;
+use crate::error::TcpErrorCode;
+use crate::flows::FlowCounters;
+use crate::issuer::allowed_origin;
+use crate::log::{Carrier, Denied, Event, Logger, StreamEvent};
+use crate::policy::{Authorized, OpenRequest};
+use crate::protocol::{
+    self, DRAIN, FIN_FRAME, FlowState, Frame, MAX_DATA_BYTES, MAX_OPEN_BYTES, OpenHeader,
+};
+use crate::server::Relay;
+
+/// The carrier's socket read size. Incoming messages accumulate up to [`MAX_MESSAGE_BYTES`].
+pub const READ_BUFFER_BYTES: usize = 16 * 1024;
+/// One DATA message: the type byte and 64 KiB of payload.
+pub const MAX_MESSAGE_BYTES: usize = MAX_DATA_BYTES + 1;
+/// A WebSocket frame header is at most 14 bytes.
+const FRAME_HEADER_BYTES: usize = 14;
+/// The library's write buffer: one outbound frame plus one control frame (a pong or the close).
+pub const WRITE_BUFFER_BYTES: usize = MAX_MESSAGE_BYTES + 2 * FRAME_HEADER_BYTES + 128;
+
+type Ws = WebSocketStream<TokioIo<Upgraded>>;
+
+fn config() -> WebSocketConfig {
+    WebSocketConfig::default()
+        .read_buffer_size(READ_BUFFER_BYTES)
+        .write_buffer_size(0)
+        .max_write_buffer_size(WRITE_BUFFER_BYTES)
+        .max_message_size(Some(MAX_MESSAGE_BYTES))
+        .max_frame_size(Some(MAX_MESSAGE_BYTES))
+}
+
+/// Answers `GET /v1/tcp`. A valid handshake from a disallowed Origin, or one that finds every
+/// stream slot taken, is still upgraded so the client receives a refusal reply, as before.
+pub fn upgrade(
+    relay: &Arc<Relay>,
+    logger: &Logger,
+    lease: Arc<Lease>,
+    mut request: Request<Incoming>,
+) -> Response<Full<Bytes>> {
+    if request.method() != Method::GET {
+        return status(StatusCode::NOT_FOUND);
+    }
+    let Some(accept) = accept_key(request.headers()) else {
+        return status(StatusCode::BAD_REQUEST);
+    };
+    let refusal = if allowed_origin(request.headers(), &relay.policy).is_none() {
+        Some(TcpErrorCode::RelayOrigin)
+    } else if !relay.ready() {
+        return status(StatusCode::SERVICE_UNAVAILABLE);
+    } else {
+        None
+    };
+    let admission = match refusal {
+        Some(_) => None,
+        None => relay.admissions.reserve().ok(),
+    };
+    let refusal = refusal.or(admission.is_none().then_some(TcpErrorCode::Limit));
+    let upgrading = hyper::upgrade::on(&mut request);
+    let (relay_task, logger) = (relay.clone(), logger.clone());
+    relay.spawn(async move {
+        let Ok(upgraded) = upgrading.await else {
+            return;
+        };
+        let ws =
+            WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, Some(config()))
+                .await;
+        let id = relay_task.next_id();
+        match (refusal, admission) {
+            (None, Some(admission)) => serve(ws, &relay_task, &logger, admission, id).await,
+            (code, _) => {
+                let code = code.unwrap_or(TcpErrorCode::Limit);
+                refuse_upgrade(ws, &logger, code, id).await;
+            }
+        }
+        drop(lease);
+    });
+    switching(accept)
+}
+
+/// The `Sec-WebSocket-Accept` value for a valid RFC 6455 version 13 handshake.
+fn accept_key(headers: &HeaderMap) -> Option<HeaderValue> {
+    let has_token = |name: header::HeaderName, token: &str| {
+        headers.get_all(name).iter().any(|value| {
+            value.to_str().is_ok_and(|text| {
+                text.split(',')
+                    .any(|part| part.trim().eq_ignore_ascii_case(token))
+            })
+        })
+    };
+    if !has_token(header::CONNECTION, "upgrade") || !has_token(header::UPGRADE, "websocket") {
+        return None;
+    }
+    if headers.get(header::SEC_WEBSOCKET_VERSION)? != "13" {
+        return None;
+    }
+    let key = headers.get(header::SEC_WEBSOCKET_KEY)?;
+    let valid = key.len() == 24
+        && base64::Engine::decode(&base64::engine::general_purpose::STANDARD, key.as_bytes())
+            .is_ok_and(|bytes| bytes.len() == 16);
+    if !valid {
+        return None;
+    }
+    HeaderValue::from_str(&derive_accept_key(key.as_bytes())).ok()
+}
+
+fn switching(accept: HeaderValue) -> Response<Full<Bytes>> {
+    let mut response = status(StatusCode::SWITCHING_PROTOCOLS);
+    let headers = response.headers_mut();
+    headers.insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
+    headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
+    headers.insert(header::SEC_WEBSOCKET_ACCEPT, accept);
+    response
+}
+
+fn status(status: StatusCode) -> Response<Full<Bytes>> {
+    let mut response = Response::new(Full::new(Bytes::new()));
+    *response.status_mut() = status;
+    response
+}
+
+/// A refused upgrade: one denial event, the refusal reply, then a normal close.
+async fn refuse_upgrade(mut ws: Ws, logger: &Logger, code: TcpErrorCode, id: u64) {
+    logger.emit(Event::Denied(Denied {
+        id,
+        sub: None,
+        destination: None,
+        carrier: Carrier::WebSocket,
+        reason: code.as_str(),
+        duration_ms: 0,
+    }));
+    refuse(&mut ws, code).await;
+}
+
+/// Sends a refusal reply and closes with 1000, waiting at most [`DRAIN`] for the client.
+async fn refuse(ws: &mut Ws, code: TcpErrorCode) {
+    let reply = Message::text(protocol::refusal_reply(code));
+    let _ = tokio::time::timeout(DRAIN, async {
+        if ws.send(reply).await.is_ok() {
+            close(ws, CloseCode::Normal).await;
+        }
+    })
+    .await;
+}
+
+/// How a stream ended, once it took an admission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum End {
+    /// Both FINs, all data credited: the relay closes with 1000.
+    Fin,
+    /// The client closed first: complete its close handshake.
+    PeerClosed(&'static str),
+    /// The relay closes the carrier with this code.
+    Close(CloseCode, &'static str),
+    /// The carrier is gone; there is nothing left to send.
+    Lost,
+}
+
+impl End {
+    fn reason(self) -> &'static str {
+        match self {
+            End::Fin => "fin",
+            End::PeerClosed(reason) | End::Close(_, reason) => reason,
+            End::Lost => "carrier-loss",
+        }
+    }
+
+    /// The relay close code minus 4000, logged as `resetCode` for 4001 through 4004.
+    fn reset_code(self) -> Option<u16> {
+        let End::Close(code, _) = self else {
+            return None;
+        };
+        let code = u16::from(code);
+        (4001..=4004).contains(&code).then(|| code - 4000)
+    }
+}
+
+const fn relay_close(code: u16, reason: &'static str) -> End {
+    End::Close(CloseCode::Library(code), reason)
+}
+
+const TARGET_RESET: End = relay_close(4001, "target-reset");
+const IDLE_TIMEOUT: End = relay_close(4002, "idle-timeout");
+const DRAIN_EXPIRED: End = relay_close(4003, "drain-expired");
+const SHUTDOWN: End = relay_close(4004, "shutdown");
+const PROTOCOL: End = End::Close(CloseCode::Policy, "protocol");
+const HEADER_TIMEOUT: End = End::Close(CloseCode::Policy, "header-timeout");
+
+/// What the stream learned, for its terminal log event.
+struct Record {
+    id: u64,
+    started: Instant,
+    sub: Option<String>,
+    destination: Option<Target>,
+    sent: u64,
+    received: u64,
+}
+
+impl Record {
+    fn event(&self, reason: Option<&'static str>, reset_code: Option<u16>) -> StreamEvent {
+        StreamEvent {
+            id: self.id,
+            sub: self
+                .sub
+                .clone()
+                .unwrap_or_else(|| "unauthenticated".to_owned()),
+            destination: self.destination.clone(),
+            carrier: Carrier::WebSocket,
+            sent_bytes: self.sent,
+            received_bytes: self.received,
+            duration_ms: self.started.elapsed().as_millis() as u64,
+            reason,
+            reset_code,
+        }
+    }
+}
+
+enum Outcome {
+    Refused(TcpErrorCode),
+    Ended(End),
+}
+
+/// Runs one admitted stream to its end, then closes the carrier and logs exactly once.
+async fn serve(mut ws: Ws, relay: &Relay, logger: &Logger, admission: StreamAdmission, id: u64) {
+    let mut record = Record {
+        id,
+        started: Instant::now(),
+        sub: None,
+        destination: None,
+        sent: 0,
+        received: 0,
+    };
+    let outcome = stream(&mut ws, relay, logger, &mut record).await;
+    match outcome {
+        Outcome::Refused(code) => {
+            logger.emit(Event::Denied(Denied {
+                id,
+                sub: record.sub.clone(),
+                destination: record.destination.clone(),
+                carrier: Carrier::WebSocket,
+                reason: code.as_str(),
+                duration_ms: record.started.elapsed().as_millis() as u64,
+            }));
+            refuse(&mut ws, code).await;
+        }
+        Outcome::Ended(end) => {
+            finish(&mut ws, end).await;
+            let event = record.event(Some(end.reason()), end.reset_code());
+            logger.emit(Event::Close(event));
+        }
+    }
+    drop(ws);
+    drop(admission);
+}
+
+async fn stream(ws: &mut Ws, relay: &Relay, logger: &Logger, record: &mut Record) -> Outcome {
+    let header = match read_header(ws, relay).await {
+        Ok(text) => text,
+        Err(end) => return Outcome::Ended(end),
+    };
+    let header = match protocol::parse_open(&header, relay.policy.limits.max_open_bytes as usize) {
+        Ok(header) => header,
+        Err(_) => return Outcome::Refused(TcpErrorCode::Protocol),
+    };
+    let opened = match open(ws, relay, &header, record).await {
+        Ok(opened) => opened,
+        Err(outcome) => return outcome,
+    };
+    let Opened {
+        authorized,
+        target,
+        deadline,
+    } = opened;
+    let reply = protocol::open_reply(authorized.peer, relay.policy.limits.window_bytes);
+    let handed = tokio::time::timeout_at(deadline.into(), ws.send(Message::text(reply))).await;
+    if !matches!(handed, Ok(Ok(()))) {
+        return Outcome::Ended(End::Lost);
+    }
+    let flow = relay.flows.register(record.id);
+    logger.emit(Event::Open(record.event(None, None)));
+    let state = FlowState::new(relay.policy.limits.window_bytes, header.window);
+    let mut pump = Pump::new(ws, target, state, &flow.counters, relay);
+    let end = pump.run().await;
+    record.sent = pump.state.handed;
+    record.received = pump.state.received;
+    // The target closes before the carrier and before the subject admission is released.
+    drop(pump);
+    drop(authorized);
+    Outcome::Ended(end)
+}
+
+/// Waits for the first message, which must be text of at most 8 KiB.
+async fn read_header(ws: &mut Ws, relay: &Relay) -> Result<String, End> {
+    let timeout = Duration::from_millis(u64::from(relay.policy.limits.header_timeout_ms));
+    let deadline = tokio::time::sleep(timeout);
+    tokio::pin!(deadline);
+    loop {
+        let message = tokio::select! {
+            biased;
+            () = relay.shutdown.cancelled() => return Err(SHUTDOWN),
+            () = &mut deadline => return Err(HEADER_TIMEOUT),
+            message = ws.next() => message,
+        };
+        match message {
+            Some(Ok(Message::Text(text))) if text.len() <= MAX_OPEN_BYTES => {
+                return Ok(text.as_str().to_owned());
+            }
+            Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+            Some(Ok(Message::Close(_))) => return Err(End::PeerClosed("carrier-loss")),
+            other => return Err(carrier_failure(other)),
+        }
+    }
+}
+
+/// A message that is not allowed in its phase, or a failed read.
+fn carrier_failure(message: Option<Result<Message, WsError>>) -> End {
+    match message {
+        Some(Ok(_)) | Some(Err(WsError::Capacity(_) | WsError::Protocol(_) | WsError::Utf8(_))) => {
+            PROTOCOL
+        }
+        _ => End::Lost,
+    }
+}
+
+struct Opened {
+    authorized: Authorized,
+    target: TcpStream,
+    deadline: Instant,
+}
+
+/// Admits the open and dials the target within `connectTimeoutMs`, while watching the carrier.
+async fn open(
+    ws: &mut Ws,
+    relay: &Relay,
+    header: &OpenHeader,
+    record: &mut Record,
+) -> Result<Opened, Outcome> {
+    let timeout = Duration::from_millis(u64::from(relay.policy.limits.connect_timeout_ms));
+    let deadline = Instant::now() + timeout;
+    let mut learned = None;
+    let mut opening = Box::pin(admit_and_dial(relay, header, &mut learned));
+    let expired = tokio::time::sleep_until(deadline.into());
+    tokio::pin!(expired);
+    let result = loop {
+        let message = tokio::select! {
+            biased;
+            () = relay.shutdown.cancelled() => break Err(Outcome::Ended(SHUTDOWN)),
+            result = &mut opening => break result.map_err(Outcome::Refused),
+            () = &mut expired => break Err(Outcome::Refused(TcpErrorCode::TargetTimeout)),
+            message = ws.next() => message,
+        };
+        match message {
+            Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
+            Some(Ok(Message::Close(_))) => {
+                break Err(Outcome::Ended(End::PeerClosed("carrier-loss")));
+            }
+            other => break Err(Outcome::Ended(carrier_failure(other))),
+        }
+    };
+    // Dropping the opening future releases its subject admission and closes a pending dial.
+    drop(opening);
+    if let Some((sub, destination)) = learned {
+        record.sub = Some(sub);
+        record.destination = destination;
+    }
+    result.map(|(authorized, target)| Opened {
+        authorized,
+        target,
+        deadline,
+    })
+}
+
+type Learned = Option<(String, Option<Target>)>;
+
+async fn admit_and_dial(
+    relay: &Relay,
+    header: &OpenHeader,
+    learned: &mut Learned,
+) -> Result<(Authorized, TcpStream), TcpErrorCode> {
+    let request = OpenRequest {
+        token: &header.token,
+        host: &header.host,
+        port: header.port,
+        now_seconds: unix_seconds(),
+        now_ms: relay.monotonic_ms(),
+    };
+    let authorized = relay
+        .policy
+        .authorize(&relay.admissions, &relay.resolver, &request)
+        .await;
+    let authorized = match authorized {
+        Ok(authorized) => authorized,
+        Err(denied) => {
+            *learned = denied.subject.map(|sub| (sub, denied.destination));
+            return Err(denied.code);
+        }
+    };
+    *learned = Some((
+        authorized.subject.clone(),
+        Some(authorized.destination.clone()),
+    ));
+    let target = dial(authorized.peer).await?;
+    Ok((authorized, target))
+}
+
+/// Dials the one admitted numeric peer with `TCP_NODELAY` and keepalive after 60 seconds.
+async fn dial(peer: SocketAddr) -> Result<TcpStream, TcpErrorCode> {
+    let target = TcpStream::connect(peer)
+        .await
+        .map_err(|error| TcpErrorCode::from_dial(&error))?;
+    let _ = target.set_nodelay(true);
+    let keepalive = TcpKeepalive::new().with_time(Duration::from_secs(60));
+    let _ = SockRef::from(&target).set_tcp_keepalive(&keepalive);
+    Ok(target)
+}
+
+fn unix_seconds() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs() as i64)
+        .unwrap_or_default()
+}
+
+/// Closes the carrier for `end`, waiting at most [`DRAIN`] for the client's close.
+async fn finish(ws: &mut Ws, end: End) {
+    match end {
+        End::Fin => close(ws, CloseCode::Normal).await,
+        End::Close(code, _) => close(ws, code).await,
+        End::PeerClosed(_) => {
+            let _ = tokio::time::timeout(DRAIN, async { while ws.next().await.is_some() {} }).await;
+        }
+        End::Lost => {}
+    }
+}
+
+async fn close(ws: &mut Ws, code: CloseCode) {
+    let frame = CloseFrame {
+        code,
+        reason: "".into(),
+    };
+    let _ = tokio::time::timeout(DRAIN, async {
+        if ws.close(Some(frame)).await.is_ok() {
+            while ws.next().await.is_some() {}
+        }
+    })
+    .await;
+}
+
+/// The upload store: at most one receive window, allocated on the first DATA frame.
+struct Upload {
+    bytes: Vec<u8>,
+    capacity: usize,
+    start: usize,
+    len: usize,
+}
+
+impl Upload {
+    fn new(capacity: usize) -> Upload {
+        Upload {
+            bytes: Vec::new(),
+            capacity,
+            start: 0,
+            len: 0,
+        }
+    }
+
+    /// The credit ledger has already proved `data` fits.
+    fn append(&mut self, data: &[u8]) {
+        if self.bytes.is_empty() {
+            self.bytes = vec![0; self.capacity];
+        }
+        let end = (self.start + self.len) % self.capacity;
+        let first = data.len().min(self.capacity - end);
+        self.bytes[end..end + first].copy_from_slice(&data[..first]);
+        self.bytes[..data.len() - first].copy_from_slice(&data[first..]);
+        self.len += data.len();
+    }
+
+    fn slices(&self) -> (&[u8], &[u8]) {
+        let first = self.len.min(self.capacity - self.start);
+        (
+            &self.bytes[self.start..self.start + first],
+            &self.bytes[..self.len - first],
+        )
+    }
+
+    fn consume(&mut self, bytes: usize) {
+        self.start = (self.start + bytes) % self.capacity;
+        self.len -= bytes;
+    }
+}
+
+enum Step {
+    Inbound(Option<Result<Message, WsError>>),
+    Flushed,
+    CarrierFailed,
+    TargetWrote(usize),
+    UploadShut,
+    TargetRead(Vec<u8>),
+    TargetEof,
+    TargetFailed,
+    Idle,
+    DrainExpired,
+    Shutdown,
+}
+
+/// The open phase of one stream, driven by one poll function so every wait is cancel-safe and the
+/// stream holds exactly the state the ledger allows.
+struct Pump<'a> {
+    ws: &'a mut Ws,
+    target: TcpStream,
+    state: FlowState,
+    upload: Upload,
+    /// A DATA frame read from the target and not yet handed to the carrier.
+    pending: Option<Vec<u8>>,
+    flushing: bool,
+    target_eof: bool,
+    upload_shut: bool,
+    target_read: u64,
+    turn: usize,
+    idle_timeout: Option<Duration>,
+    idle: Option<Pin<Box<Sleep>>>,
+    drain: Option<Pin<Box<Sleep>>>,
+    shutdown: Pin<Box<WaitForCancellationFutureOwned>>,
+    counters: &'a FlowCounters,
+}
+
+impl<'a> Pump<'a> {
+    fn new(
+        ws: &'a mut Ws,
+        target: TcpStream,
+        state: FlowState,
+        counters: &'a FlowCounters,
+        relay: &Relay,
+    ) -> Pump<'a> {
+        let idle_ms = relay.policy.limits.idle_timeout_ms;
+        let idle_timeout = (idle_ms > 0).then(|| Duration::from_millis(u64::from(idle_ms)));
+        Pump {
+            ws,
+            target,
+            upload: Upload::new(state.receive_window as usize),
+            state,
+            pending: None,
+            flushing: false,
+            target_eof: false,
+            upload_shut: false,
+            target_read: 0,
+            turn: 0,
+            idle: idle_timeout.map(|timeout| Box::pin(tokio::time::sleep(timeout))),
+            idle_timeout,
+            drain: None,
+            shutdown: Box::pin(relay.shutdown.clone().cancelled_owned()),
+            counters,
+        }
+    }
+
+    async fn run(&mut self) -> End {
+        self.publish();
+        loop {
+            let step = poll_fn(|cx| self.poll_step(cx)).await;
+            if let Err(end) = self.handle(step) {
+                return end;
+            }
+            self.publish();
+            if self.state.drained() && self.upload_shut && !self.flushing {
+                return End::Fin;
+            }
+        }
+    }
+
+    fn poll_step(&mut self, cx: &mut Context<'_>) -> Poll<Step> {
+        if self.shutdown.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Step::Shutdown);
+        }
+        if poll_timer(&mut self.drain, cx) {
+            return Poll::Ready(Step::DrainExpired);
+        }
+        if poll_timer(&mut self.idle, cx) {
+            return Poll::Ready(Step::Idle);
+        }
+        // Rotate the starting source so a busy direction never starves the other.
+        self.turn = (self.turn + 1) % 4;
+        for index in 0..4 {
+            let step = match (self.turn + index) % 4 {
+                0 => self.poll_outbound(cx),
+                1 => self.poll_inbound(cx),
+                2 => self.poll_target_write(cx),
+                _ => self.poll_target_read(cx),
+            };
+            if step.is_ready() {
+                return step;
+            }
+        }
+        Poll::Pending
+    }
+
+    fn poll_inbound(&mut self, cx: &mut Context<'_>) -> Poll<Step> {
+        Pin::new(&mut *self.ws).poll_next(cx).map(Step::Inbound)
+    }
+
+    /// Hands the next frame to the carrier once the previous one flushed: credit first, then the
+    /// pending DATA frame, then FIN after the target's EOF.
+    fn poll_outbound(&mut self, cx: &mut Context<'_>) -> Poll<Step> {
+        if !self.flushing {
+            if !self.has_frame() {
+                return Poll::Pending;
+            }
+            if ready!(Pin::new(&mut *self.ws).poll_ready(cx)).is_err() {
+                return Poll::Ready(Step::CarrierFailed);
+            }
+            let message = self.take_frame();
+            if Pin::new(&mut *self.ws).start_send(message).is_err() {
+                return Poll::Ready(Step::CarrierFailed);
+            }
+            self.flushing = true;
+        }
+        let flushed = ready!(Pin::new(&mut *self.ws).poll_flush(cx));
+        self.flushing = false;
+        Poll::Ready(match flushed {
+            Ok(()) => Step::Flushed,
+            Err(_) => Step::CarrierFailed,
+        })
+    }
+
+    fn has_frame(&self) -> bool {
+        self.state.due_credit() > 0
+            || self.pending.is_some()
+            || (self.target_eof && !self.state.local_fin)
+    }
+
+    /// Takes the next frame and records its handoff in the ledger.
+    fn take_frame(&mut self) -> Message {
+        let credit = self.state.due_credit();
+        if credit > 0 {
+            self.state.hand_credit(credit);
+            return Message::binary(Bytes::copy_from_slice(&protocol::credit_frame(credit)));
+        }
+        if let Some(frame) = self.pending.take() {
+            self.state.hand_data(frame.len() - 1);
+            self.activity();
+            return Message::binary(frame);
+        }
+        self.state.local_fin = true;
+        self.start_drain();
+        Message::binary(Bytes::from_static(&FIN_FRAME))
+    }
+
+    /// Writes queued upload bytes, then half-closes the target after the client's FIN.
+    fn poll_target_write(&mut self, cx: &mut Context<'_>) -> Poll<Step> {
+        if self.upload.len == 0 {
+            if !self.state.remote_fin || self.upload_shut {
+                return Poll::Pending;
+            }
+            let shut = ready!(Pin::new(&mut self.target).poll_shutdown(cx));
+            return Poll::Ready(shut.map_or(Step::TargetFailed, |()| Step::UploadShut));
+        }
+        loop {
+            if ready!(self.target.poll_write_ready(cx)).is_err() {
+                return Poll::Ready(Step::TargetFailed);
+            }
+            let (first, second) = self.upload.slices();
+            let slices = [IoSlice::new(first), IoSlice::new(second)];
+            match self.target.try_write_vectored(&slices) {
+                Ok(written) => return Poll::Ready(Step::TargetWrote(written)),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(_) => return Poll::Ready(Step::TargetFailed),
+            }
+        }
+    }
+
+    /// Reads from the target only with send credit, at most the credit and 64 KiB, and only when
+    /// no read is waiting for the carrier.
+    fn poll_target_read(&mut self, cx: &mut Context<'_>) -> Poll<Step> {
+        let credit = self.state.send_credit();
+        if self.target_eof || self.pending.is_some() || self.state.local_fin || credit == 0 {
+            return Poll::Pending;
+        }
+        let limit = credit.min(MAX_DATA_BYTES as u64) as usize;
+        loop {
+            if ready!(self.target.poll_read_ready(cx)).is_err() {
+                return Poll::Ready(Step::TargetFailed);
+            }
+            let mut frame = vec![0; 1 + limit];
+            match self.target.try_read(&mut frame[1..]) {
+                Ok(0) => return Poll::Ready(Step::TargetEof),
+                Ok(read) => {
+                    frame.truncate(1 + read);
+                    return Poll::Ready(Step::TargetRead(frame));
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(_) => return Poll::Ready(Step::TargetFailed),
+            }
+        }
+    }
+
+    fn handle(&mut self, step: Step) -> Result<(), End> {
+        match step {
+            Step::Inbound(message) => self.receive(message),
+            Step::Flushed => Ok(()),
+            Step::CarrierFailed => Err(End::Lost),
+            Step::TargetWrote(written) => {
+                self.upload.consume(written);
+                self.state.consume(written);
+                Ok(())
+            }
+            Step::UploadShut => {
+                self.upload_shut = true;
+                Ok(())
+            }
+            Step::TargetRead(frame) => {
+                self.target_read += (frame.len() - 1) as u64;
+                self.pending = Some(frame);
+                Ok(())
+            }
+            Step::TargetEof => {
+                self.target_eof = true;
+                Ok(())
+            }
+            Step::TargetFailed => Err(TARGET_RESET),
+            Step::Idle => Err(IDLE_TIMEOUT),
+            Step::DrainExpired => Err(DRAIN_EXPIRED),
+            Step::Shutdown => Err(SHUTDOWN),
+        }
+    }
+
+    fn receive(&mut self, message: Option<Result<Message, WsError>>) -> Result<(), End> {
+        let bytes = match message {
+            Some(Ok(Message::Binary(bytes))) => bytes,
+            Some(Ok(Message::Ping(_) | Message::Pong(_))) => return Ok(()),
+            Some(Ok(Message::Close(frame))) => return Err(self.peer_closed(frame)),
+            other => return Err(carrier_failure(other)),
+        };
+        match protocol::parse_frame(&bytes).map_err(|_| PROTOCOL)? {
+            Frame::Data(payload) => {
+                self.state
+                    .receive_data(payload.len())
+                    .map_err(|_| PROTOCOL)?;
+                self.upload.append(payload);
+                self.activity();
+            }
+            Frame::Fin => {
+                self.state.receive_fin().map_err(|_| PROTOCOL)?;
+                self.start_drain();
+            }
+            Frame::Credit(credit) => self.state.apply_credit(credit).map_err(|_| PROTOCOL)?,
+        }
+        Ok(())
+    }
+
+    /// The client closed first. With 1000 after both FINs and every byte credited, that is the
+    /// graceful end; anything else is carrier loss.
+    fn peer_closed(&self, frame: Option<CloseFrame>) -> End {
+        let normal = frame.is_some_and(|frame| frame.code == CloseCode::Normal);
+        if normal && self.state.drained() {
+            return End::PeerClosed("fin");
+        }
+        End::PeerClosed("carrier-loss")
+    }
+
+    fn activity(&mut self) {
+        let (Some(idle), Some(timeout)) = (self.idle.as_mut(), self.idle_timeout) else {
+            return;
+        };
+        idle.as_mut().reset(tokio::time::Instant::now() + timeout);
+    }
+
+    /// The drain deadline starts once both FINs are handed.
+    fn start_drain(&mut self) {
+        if self.drain.is_none() && self.state.local_fin && self.state.remote_fin {
+            self.drain = Some(Box::pin(tokio::time::sleep(DRAIN)));
+        }
+    }
+
+    fn publish(&self) {
+        let counters = self.counters;
+        let state = &self.state;
+        let set = |counter: &std::sync::atomic::AtomicU64, value: u64| {
+            counter.store(value, Ordering::Relaxed);
+        };
+        set(&counters.to_target, state.queued());
+        set(&counters.to_client, state.handed - state.credit_applied);
+        let buffered = self.pending.as_ref().map_or(0, |frame| frame.len() - 1);
+        set(&counters.server_buffered, buffered as u64);
+        set(&counters.target_read, self.target_read);
+        set(&counters.payload_handed, state.handed);
+        set(&counters.credit_handed, state.credit_handed);
+        set(&counters.credit_applied, state.credit_applied);
+    }
+}
+
+fn poll_timer(timer: &mut Option<Pin<Box<Sleep>>>, cx: &mut Context<'_>) -> bool {
+    timer
+        .as_mut()
+        .is_some_and(|sleep| sleep.as_mut().poll(cx).is_ready())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn handshakes_need_version_13_and_a_16_byte_key() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::CONNECTION,
+            HeaderValue::from_static("keep-alive, Upgrade"),
+        );
+        headers.insert(header::UPGRADE, HeaderValue::from_static("WebSocket"));
+        headers.insert(
+            header::SEC_WEBSOCKET_VERSION,
+            HeaderValue::from_static("13"),
+        );
+        headers.insert(
+            header::SEC_WEBSOCKET_KEY,
+            HeaderValue::from_static("dGhlIHNhbXBsZSBub25jZQ=="),
+        );
+        assert_eq!(
+            accept_key(&headers).unwrap(),
+            "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+        );
+        let mut old = headers.clone();
+        old.insert(header::SEC_WEBSOCKET_VERSION, HeaderValue::from_static("8"));
+        assert!(accept_key(&old).is_none());
+        let mut short = headers.clone();
+        short.insert(
+            header::SEC_WEBSOCKET_KEY,
+            HeaderValue::from_static("c2hvcnQ="),
+        );
+        assert!(accept_key(&short).is_none());
+        let mut plain = headers;
+        plain.remove(header::UPGRADE);
+        assert!(accept_key(&plain).is_none());
+    }
+
+    #[test]
+    fn upload_store_wraps() {
+        let mut upload = Upload::new(8);
+        upload.append(&[1, 2, 3, 4, 5, 6]);
+        upload.consume(5);
+        upload.append(&[7, 8, 9, 10, 11]);
+        let (first, second) = upload.slices();
+        assert_eq!([first, second].concat(), vec![6, 7, 8, 9, 10, 11]);
+        upload.consume(6);
+        assert_eq!(upload.len, 0);
+    }
+
+    #[test]
+    fn ends_log_their_reason_and_reset_code() {
+        assert_eq!(DRAIN_EXPIRED.reason(), "drain-expired");
+        assert_eq!(DRAIN_EXPIRED.reset_code(), Some(3));
+        assert_eq!(SHUTDOWN.reset_code(), Some(4));
+        assert_eq!(PROTOCOL.reset_code(), None);
+        assert_eq!(End::Lost.reason(), "carrier-loss");
+    }
+}
