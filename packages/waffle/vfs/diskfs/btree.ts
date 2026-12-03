@@ -8,6 +8,7 @@ import {
   NULL_PHYSICAL_REF,
   unpackPbn,
   type PhysicalRef,
+  copyBytes,
   type ReadonlyBytes,
 } from "./format.js";
 import { hasKeyPrefix } from "./keys.js";
@@ -286,7 +287,7 @@ export class CowBTree {
 
   async get(root: PhysicalRef, key: Uint8Array): Promise<Uint8Array | undefined> {
     const raw = await this.getRaw(root, key);
-    return raw?.slice();
+    return raw ? copyBytes(raw) : undefined;
   }
 
   /** Read-only point lookup returning the cached entry slice directly without copying. */

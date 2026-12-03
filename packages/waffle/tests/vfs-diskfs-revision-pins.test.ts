@@ -3,7 +3,7 @@ import { BLOCK_SIZE, Errno, VfsEngine, VfsErrnoError } from "../vfs/index.js";
 import type { CallerContext, ContentRoot } from "../vfs/types.js";
 import { DiskfsDriver, FaultingMemoryDisk } from "../vfs/diskfs/index.js";
 import type { CowBTree } from "../vfs/diskfs/btree.js";
-import type { PhysicalRef } from "../vfs/diskfs/format.js";
+import { copyBytes, type PhysicalRef } from "../vfs/diskfs/format.js";
 import type { PinnedDiskRevision } from "../vfs/diskfs/revision-pins.js";
 
 /** What the tree's two lending APIs hand out, taken from their signatures. */
@@ -157,6 +157,8 @@ describe("diskfs revision pins borrow decoded nodes from the live tree", () => {
       new DataView(raw.buffer).setUint8(0, 1);
       // @ts-expect-error getRaw bytes have no callbacks that would hand out the backing array
       raw.forEach((_byte: number, _index: number, array: Uint8Array) => array.fill(0));
+      // @ts-expect-error getRaw bytes have no slice; Buffer.slice would alias the cache
+      raw.slice();
       // @ts-expect-error visitAllNodes entry bytes have no index writes
       entry.value[0] = 1;
       // @ts-expect-error visitAllNodes entry bytes keep their buffer inside the tree
@@ -171,16 +173,29 @@ describe("diskfs revision pins borrow decoded nodes from the live tree", () => {
     const before: number[][] = [];
     await live.btree.visitAllNodes(live.roots.fileBlocks, (_ref, entries) => {
       for (const entry of entries ?? []) {
-        before.push(Array.from(entry.value.slice()));
-        entry.value.slice().fill(0xff);
+        before.push(Array.from(copyBytes(entry.value)));
+        copyBytes(entry.value).fill(0xff);
       }
     });
     const after: number[][] = [];
     await live.btree.visitAllNodes(live.roots.fileBlocks, (_ref, entries) => {
-      for (const entry of entries ?? []) after.push(Array.from(entry.value.slice()));
+      for (const entry of entries ?? []) after.push(Array.from(copyBytes(entry.value)));
     });
     expect(before.length).toBeGreaterThan(0);
     expect(after).toEqual(before);
     expect(typeof rejectsAliases).toBe("function");
+  });
+
+  test("copyBytes owns its result even when the cached bytes are a Node Buffer", () => {
+    // Disk adapters may hand blocks back as Buffers, whose slice() is a view, not a copy.
+    const cached = Buffer.from([1, 2, 3, 4]);
+    const copy = copyBytes(cached);
+    copy.fill(0xff);
+    expect(Array.from(cached)).toEqual([1, 2, 3, 4]);
+    expect(Object.getPrototypeOf(copy)).toBe(Uint8Array.prototype);
+    const range = copyBytes(cached, 1, 3);
+    range.fill(0xee);
+    expect(Array.from(cached)).toEqual([1, 2, 3, 4]);
+    expect(range.byteLength).toBe(2);
   });
 });

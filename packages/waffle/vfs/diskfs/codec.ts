@@ -1,7 +1,13 @@
 import { Errno, VfsErrnoError } from "../errno.js";
 import { BLOCK_SIZE, type EntryVersion, type NodeKind } from "../types.js";
 import { crc32 } from "./crc32.js";
-import { CorruptDiskError, readView, type PhysicalRef, type ReadonlyBytes } from "./format.js";
+import {
+  copyBytes,
+  CorruptDiskError,
+  readView,
+  type PhysicalRef,
+  type ReadonlyBytes,
+} from "./format.js";
 
 export const INLINE_DATA_MAX_BYTES = 256;
 
@@ -204,10 +210,10 @@ export function decodeInode(bytes: ReadonlyBytes): DiskInode {
     inodeSealed: (flags & FLAG_INODE_SEALED) !== 0,
     treeSealed: (flags & FLAG_TREE_SEALED) !== 0,
     ...(hasInline
-      ? { inlineData: bytes.slice(INODE_FIXED_BYTES, INODE_FIXED_BYTES + inlineLen) }
+      ? { inlineData: copyBytes(bytes, INODE_FIXED_BYTES, INODE_FIXED_BYTES + inlineLen) }
       : {}),
     ...(hasDigest
-      ? { verifiedDigest: bytes.slice(digestStart, digestStart + VERIFIED_DIGEST_BYTES) }
+      ? { verifiedDigest: copyBytes(bytes, digestStart, digestStart + VERIFIED_DIGEST_BYTES) }
       : {}),
   };
 }
