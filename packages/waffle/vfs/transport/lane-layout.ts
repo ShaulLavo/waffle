@@ -142,7 +142,11 @@ export const VfsOpcode = {
   DISCARD_FD: 66,
   BIND_SOCKET_AT: 67,
   CONNECT_SOCKET_AT: 68,
-  /** Ready watches of drain group `arg0` on the calling lane (opened with WATCH_OPEN `arg1`), as one reply's entries; `res` 1 reports more. */
+  /**
+   * Ready watches of drain group `arg0` on the calling lane, as one reply's entries; `res` 1
+   * reports more. WATCH_OPEN with `arg1` 0 starts a group named by the returned watch id; a
+   * nonzero `arg1` joins that group on the same lane, or fails with EINVAL.
+   */
   WATCH_DRAIN: 69,
 } as const;
 

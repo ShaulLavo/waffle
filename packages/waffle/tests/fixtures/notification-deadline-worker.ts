@@ -80,7 +80,7 @@ function waitForWrites(round: number): void {
 async function receive(request: Request): Promise<void> {
   if (request.type === "init") {
     fs = new VfsRuntimeClient(request.filesystem);
-    fs.watches.open(fs.preopen("/"), true, 1);
+    fs.watches.open(fs.preopen("/"), true, 0);
     progress = request.progress;
     network = new NetHost(request.ring, () => {});
     if (network.fetch('{"url":"https://fairness.invalid"}') !== 1)

@@ -43,7 +43,7 @@ function run(client: VfsRuntimeClient, request: WatchGuestRequest): unknown {
   const cells = client.watches.cells;
   switch (request.op) {
     case "open":
-      return client.watches.open(handle(client, request.path), request.recursive ?? false, 1);
+      return client.watches.open(handle(client, request.path), request.recursive ?? false, 0);
     case "read": {
       const batch = client.watches.read(request.id);
       return {

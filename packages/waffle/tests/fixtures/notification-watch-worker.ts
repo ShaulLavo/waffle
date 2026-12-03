@@ -2,7 +2,7 @@ import { VfsRuntimeClient, type VfsConnection } from "../../vfs/runtime-bridge.j
 
 globalThis.onmessage = ({ data }: MessageEvent<VfsConnection>) => {
   const fs = new VfsRuntimeClient(data);
-  const watch = fs.watches.open(fs.preopen("/"), true, 1);
+  const watch = fs.watches.open(fs.preopen("/"), true, 0);
   globalThis.postMessage({ type: "ready" });
   globalThis.onmessage = () => {
     fs.watches.close(watch);

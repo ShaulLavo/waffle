@@ -336,8 +336,9 @@ export interface WatchFileSystem {
   /** True when `drain()` is currently supported by the active backend role. Defaults to `typeof drain === "function"`. */
   readonly canDrain?: boolean;
   /**
-   * Throws FilesystemError. `group` names the caller's drain group: each consumer of this session
-   * (one watch table) opens its watches under its own group.
+   * Throws FilesystemError. `group` 0 starts a drain group named by the returned id; each consumer
+   * of this session (one watch table) passes that id to open its later watches in the same group.
+   * An unknown group fails with EINVAL.
    */
   open(handle: FileHandle, recursive: boolean, group: number): number;
   read(id: number): WatchBatch;

@@ -104,7 +104,7 @@ async function run(
     checkProcessObservation(observer);
     const root = fs.preopen("/");
     checkProcessObservation(observer);
-    watch = fs.watches.open(root, true, 1);
+    watch = fs.watches.open(root, true, 0);
     const service = acquireObservedProcess(
       observer,
       () =>

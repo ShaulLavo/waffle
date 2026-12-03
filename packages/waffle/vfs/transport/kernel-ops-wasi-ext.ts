@@ -19,12 +19,12 @@ interface GuestWatchEvent {
 
 /**
  * The watches one consumer opened on one lane. Several watch tables can share a lane (two WASI
- * instances over one client), and a drain must return only its caller's watches.
+ * instances over one client, possibly from different module copies), and a drain must return
+ * only its caller's watches. The kernel names each group by the id of the watch that started it,
+ * so no two consumers can pick the same name.
  */
 interface DrainGroup {
-  readonly id: number;
   readonly ready: Set<GuestWatchSub>;
-  open: number;
 }
 
 interface GuestWatchSub {
@@ -93,7 +93,10 @@ interface ExportedFdToken {
 /** Per-dispatcher registry for guest SAB watches and cross-process FD transfers (Phase 5). */
 export class WasiExtRegistry {
   private readonly watches = new Map<number, GuestWatchSub>();
-  /** Drain groups per opener lane, keyed by its control words; a released lane's groups go with it. */
+  /**
+   * Drain groups per opener lane, keyed by its control words. A group lives as long as its lane, so
+   * a consumer's name stays valid after its last watch closes; a released lane's groups go with it.
+   */
   private readonly groupsByLane = new WeakMap<Int32Array, Map<number, DrainGroup>>();
   private readonly exports = new Map<bigint, ExportedFdToken>();
   private nextWatchId = 1;
@@ -115,6 +118,10 @@ export class WasiExtRegistry {
   ): Promise<number> {
     const proc = host.processTable.requireProcess(pid);
     const node = watchedNode(proc.fds.require(fd, FD_RIGHT_READ).ofd);
+    const joined = drainGroup === 0 ? undefined : this.groupsByLane.get(laneCtrl)?.get(drainGroup);
+    if (drainGroup !== 0 && !joined) {
+      throw new VfsErrnoError(Errno.EINVAL, `Unknown drain group ${drainGroup}`);
+    }
     const controller = new AbortController();
     const batches = await openNodeWatch(host.engine, node.mountId, node.inode, proc.caller, {
       recursive,
@@ -125,8 +132,7 @@ export class WasiExtRegistry {
       throw new VfsErrnoError(Errno.ECANCELED, "Watch owner exited during registration");
     }
     const id = this.nextWatchId++;
-    const group = this.groupOf(laneCtrl, drainGroup);
-    group.open++;
+    const group = joined ?? this.startGroup(laneCtrl, id);
     const sub: GuestWatchSub = {
       id,
       pid,
@@ -211,15 +217,13 @@ export class WasiExtRegistry {
     }
   }
 
-  private groupOf(ctrl: Int32Array, id: number): DrainGroup {
+  private startGroup(ctrl: Int32Array, id: number): DrainGroup {
     let groups = this.groupsByLane.get(ctrl);
     if (!groups) {
       groups = new Map();
       this.groupsByLane.set(ctrl, groups);
     }
-    const existing = groups.get(id);
-    if (existing) return existing;
-    const group: DrainGroup = { id, ready: new Set(), open: 0 };
+    const group: DrainGroup = { ready: new Set() };
     groups.set(id, group);
     return group;
   }
@@ -229,8 +233,6 @@ export class WasiExtRegistry {
     sub.controller.abort();
     this.watches.delete(sub.id);
     sub.ready.delete(sub);
-    if (--sub.group.open > 0) return;
-    this.groupsByLane.get(sub.ctrl)?.delete(sub.group.id);
   }
 
   exportFd(host: Phase2DispatchHost, pid: number, fd: number): bigint {
