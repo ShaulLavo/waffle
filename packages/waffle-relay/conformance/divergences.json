@@ -73,6 +73,14 @@
       "typescript": "under Bun, EHOSTUNREACH from the dial is reported as target-refused (Node reports target-unreachable; parity runs on Node)",
       "native": "target-unreachable, as on Node",
       "enforcedFrom": "S3"
+    },
+    {
+      "row": "g5.wt.concurrency-64",
+      "server": "typescript",
+      "summary": "64 concurrent WebTransport streams are not all established on one session",
+      "typescript": "on one shared session at least one of 64 concurrent streams fails (Chromium's createBidirectionalStream rejects or the open is refused); the rest complete intact",
+      "native": "all 64 admitted streams open and complete their I/O on one session",
+      "enforcedFrom": "S4"
     }
   ]
 }

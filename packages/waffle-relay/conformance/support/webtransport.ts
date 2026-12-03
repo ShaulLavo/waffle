@@ -148,9 +148,15 @@ const pageClient = `(() => {
     const response = await fetch(endpoint + "v1/tcp/session", { method: "POST", cache: "no-store", headers: { authorization: "Bearer " + token } });
     return { status: response.status, cache: response.headers.get("cache-control"), body: await response.json().catch(() => null) };
   }
-  async function session(o) {
+  // Concurrent opens with one key share one session: the pending connect is cached, not its result.
+  function session(o) {
     const key = o.session;
     if (key && sessions.has(key)) return sessions.get(key);
+    const pending = connect(o);
+    if (key) { sessions.set(key, pending); pending.catch(() => sessions.delete(key)); }
+    return pending;
+  }
+  async function connect(o) {
     const found = o.discovered ? { body: o.discovered } : await discovery(o.endpoint, o.sessionToken ?? o.token);
     if (!found.body || !found.body.webtransport) throw new Error("no webtransport discovery");
     const hashes = (o.pin ?? found.body.webtransport.certificateHashes).map((h) => ({ algorithm: h.algorithm, value: b64(h.value) }));
@@ -159,7 +165,6 @@ const pageClient = `(() => {
     let timer;
     const expired = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("session not ready in 10 s")), 10000); });
     try { await Promise.race([wt.ready, expired]); } catch (e) { wt.close(); throw e; } finally { clearTimeout(timer); }
-    if (key) sessions.set(key, wt);
     return wt;
   }
   function u32(value) { const b = new Uint8Array(4); new DataView(b.buffer).setUint32(0, value); return b; }
@@ -167,7 +172,8 @@ const pageClient = `(() => {
   async function open(o) {
     let wt;
     try { wt = await session(o); } catch (e) { return { ok: false, code: "session", error: String(e) }; }
-    const bidi = await wt.createBidirectionalStream();
+    let bidi;
+    try { bidi = await wt.createBidirectionalStream(); } catch (e) { return { ok: false, code: "stream", error: String(e) }; }
     const writer = bidi.writable.getWriter();
     const reader = bidi.readable.getReader();
     writer.closed.catch(() => {});
@@ -303,6 +309,6 @@ const pageClient = `(() => {
     release: (id, bytes) => { const s = streams.get(id); const n = Math.min(bytes, s.received - s.consumed); s.consumed += n; s.released += n; sendCredit(s, s.consumed - s.creditHanded); maybeFinish(s); },
     resume: (id) => { const s = streams.get(id); s.mode = "auto"; s.consumed = s.received; s.released = s.received; sendCredit(s, s.consumed - s.creditHanded); maybeFinish(s); },
     status,
-    closeSession: (key) => { const wt = sessions.get(key); sessions.delete(key); wt?.close(); },
+    closeSession: async (key) => { const pending = sessions.get(key); sessions.delete(key); (await pending?.catch(() => null))?.close(); },
   };
 })()`;
