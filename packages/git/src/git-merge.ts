@@ -8,6 +8,7 @@ import {
   options,
   type GitContext,
 } from "./git-context";
+import { requireUtf8Names } from "./git-names";
 
 export async function clearMerge(context: GitContext) {
   for (const name of ["MERGE_HEAD", "MERGE_MSG"]) {
@@ -29,8 +30,12 @@ export async function gitMerge(context: GitContext, args: readonly string[]) {
   if (merging) throw new GitFailure("finish or abort the current merge first", 1);
   if (parsed.flags.has("--ff-only") && parsed.flags.has("--no-ff"))
     throw new GitFailure("incompatible merge flags", 129);
-  await clean(context);
   const theirs = parsed.paths[0];
+  const theirHead = await mergeTarget(context, theirs);
+  const head = await git.resolveRef({ ...context, ref: "HEAD" });
+  const bases: string[] = await git.findMergeBase({ ...context, oids: [head, theirHead] });
+  await requireUtf8Names(context, [theirHead].concat(bases));
+  await clean(context);
   const ref = await git.currentBranch(context);
   if (!ref) throw new GitFailure("merging in detached HEAD is unsupported", 129);
   const author = await identity(context, "AUTHOR");
@@ -45,10 +50,9 @@ export async function gitMerge(context: GitContext, args: readonly string[]) {
     fastForwardOnly: parsed.flags.has("--ff-only"),
     message,
   };
-  // The checkout preflight prevents an untracked file from being overwritten.
-  await git.checkout({ ...context, ref: theirs, dryRun: true, noUpdateHead: true });
-  const head = await git.resolveRef({ ...context, ref: "HEAD" });
-  const theirHead = await git.resolveRef({ ...context, ref: theirs });
+  // The checkout preflight prevents an untracked file from being overwritten. It gets the
+  // resolved oid: given a name, upstream would create a tracking branch even in a dry run.
+  await git.checkout({ ...context, ref: theirHead, dryRun: true, noUpdateHead: true });
   try {
     await git.merge({ ...merge, abortOnConflict: false });
     await git.checkout({ ...context, ref });
@@ -61,5 +65,14 @@ export async function gitMerge(context: GitContext, args: readonly string[]) {
       `${message ?? `Merge branch '${theirs}'`}\n`,
     );
     throw new GitFailure(error.message, 1);
+  }
+}
+
+/** Resolve without upstream checkout's remote-branch fallback, which writes refs and config. */
+async function mergeTarget(context: GitContext, theirs: string) {
+  try {
+    return await git.resolveRef({ ...context, ref: theirs });
+  } catch {
+    throw new GitFailure(`merge: ${theirs} - not something we can merge`, 1);
   }
 }

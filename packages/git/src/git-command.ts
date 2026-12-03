@@ -14,6 +14,7 @@ import {
 import { gitBranch, gitCheckout, gitCommit, gitLog, gitSwitch } from "./git-history";
 import { gitDiff } from "./git-diff";
 import { gitMerge } from "./git-merge";
+import { requireUtf8Names } from "./git-names";
 import { gitStash } from "./git-stash";
 import { conflictStatus } from "./git-index";
 import { gitRevParse } from "./git-revision";
@@ -110,6 +111,7 @@ async function gitAdd(context: GitContext, args: readonly string[]) {
     throw new GitFailure("nothing specified to add", 129);
   const specs = paths.map((path) => pathspec(context, path));
   const force = flags.has("-f") || flags.has("--force");
+  await requireUtf8Names(context);
   const rows = await git.statusMatrix({ ...context, ignored: force });
   for (const spec of specs) await requirePath(context, spec, rows);
   for (const [filepath, head, work, stage] of rows) {
@@ -137,6 +139,7 @@ async function gitStatus(context: GitContext, args: readonly string[]) {
   if (parsed.named.has("--untracked-files") && parsed.named.get("--untracked-files") !== "all")
     throw new GitFailure("only --untracked-files=all is supported", 129);
   const specs = parsed.paths.map((path) => pathspec(context, path));
+  await requireUtf8Names(context);
   const rows = await git.statusMatrix(context);
   await output(
     context,

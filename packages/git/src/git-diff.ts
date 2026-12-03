@@ -1,6 +1,7 @@
 import * as git from "isomorphic-git";
 import { structuredPatch } from "diff";
 import { options, output, pathspec, selected, type GitContext } from "./git-context";
+import { requireUtf8Names } from "./git-names";
 
 export async function gitDiff(context: GitContext, args: readonly string[]) {
   const parsed = options(args, [
@@ -16,6 +17,7 @@ export async function gitDiff(context: GitContext, args: readonly string[]) {
   const specs = parsed.paths.map((path) => pathspec(context, path));
   const cached = parsed.flags.has("--cached") || parsed.flags.has("--staged");
   const patches: { path: string; text: string }[] = [];
+  await requireUtf8Names(context);
   await git.walk({
     ...context,
     trees: cached ? [git.TREE({ ref: "HEAD" }), git.STAGE()] : [git.STAGE(), git.WORKDIR()],

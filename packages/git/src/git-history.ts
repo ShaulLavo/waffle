@@ -1,4 +1,5 @@
 import { clearMerge } from "./git-merge";
+import { requireUtf8Names } from "./git-names";
 import * as git from "isomorphic-git";
 import {
   arity,
@@ -21,6 +22,7 @@ export async function gitCommit(context: GitContext, args: readonly string[]) {
       "commit requires a nonempty -m message; editors and hooks are unsupported",
       129,
     );
+  await requireUtf8Names(context);
   const mergeHead = `${context.dir}/.git/MERGE_HEAD`;
   const parent = (await exists(context.fs, mergeHead))
     ? [
@@ -149,11 +151,12 @@ export async function gitCheckout(context: GitContext, args: readonly string[]) 
   if (await exists(context.fs, `${context.dir}/.git/MERGE_HEAD`))
     throw new GitFailure("finish or abort the current merge first", 1);
   arity(parsed.paths, parsed.named.has("-b") ? 0 : 1, 1);
-  await clean(context);
   const created = parsed.named.get("-b");
-  if (created !== undefined) return createAndCheckout(context, created, parsed.paths[0] ?? "HEAD");
-  const ref = parsed.paths[0];
-  await requireCheckoutRef(context, ref);
+  const ref = parsed.paths[0] ?? "HEAD";
+  const oid = await requireCheckoutRef(context, ref);
+  await requireUtf8Names(context, [oid]);
+  await clean(context);
+  if (created !== undefined) return createAndCheckout(context, created, oid);
   // Like Git, a local branch wins over a same-named tag and keeps HEAD symbolic.
   const local = (await git.listBranches(context)).includes(ref);
   await git.checkout({ ...context, ref: local ? `refs/heads/${ref}` : ref });
@@ -161,9 +164,7 @@ export async function gitCheckout(context: GitContext, args: readonly string[]) 
 
 /** Check the start point can be installed before writing the branch, so a refused
  * create-and-switch leaves refs, HEAD, index and worktree untouched. */
-async function createAndCheckout(context: GitContext, branch: string, start: string) {
-  await requireCheckoutRef(context, start);
-  const oid = await git.resolveRef({ ...context, ref: start });
+async function createAndCheckout(context: GitContext, branch: string, oid: string) {
   await git.checkout({ ...context, ref: oid, dryRun: true });
   await git.branch({ ...context, ref: branch, object: oid });
   await git.checkout({ ...context, ref: `refs/heads/${branch}` });
@@ -183,7 +184,7 @@ export async function gitSwitch(context: GitContext, args: readonly string[]) {
 
 async function requireCheckoutRef(context: GitContext, ref: string) {
   try {
-    await git.resolveRef({ ...context, ref });
+    return await git.resolveRef({ ...context, ref });
   } catch {
     throw new GitFailure(`pathspec '${ref}' did not match a local revision`, 1);
   }

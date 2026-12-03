@@ -1,13 +1,21 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import * as git from "isomorphic-git";
 import { createRuntime, type Runtime } from "@waffle-os/runtime";
 import { runGit } from "../src/git-command.ts";
-import { gitFilesystem } from "../src/git-filesystem.ts";
+import { gitFilesystem, NOT_UTF8 } from "../src/git-filesystem.ts";
 import { captureGit } from "./helpers/git-output.ts";
 
 const environment = {
@@ -92,8 +100,11 @@ async function withNativeRepository(check: (host: string, native: Native) => Pro
     GIT_COMMITTER_DATE: "2026-01-01T00:00:00Z",
     ...environment,
   };
-  const native: Native = (args) =>
-    execFileSync("git", ["-C", join(host, "repo")].concat(args), { env, encoding: "buffer" });
+  const native: Native = (args, extra = {}) =>
+    execFileSync("git", ["-C", join(host, "repo")].concat(args), {
+      env: { ...env, ...extra },
+      encoding: "buffer",
+    });
   try {
     mkdirSync(join(host, "repo"));
     native(["init", "-q", "-b", "main"]);
@@ -102,11 +113,39 @@ async function withNativeRepository(check: (host: string, native: Native) => Pro
     rmSync(host, { recursive: true, force: true });
   }
 }
-type Native = (args: readonly string[]) => Buffer;
+type Native = (args: readonly string[], env?: Record<string, string>) => Buffer;
+
+/** Run native Git and return its trimmed text output, such as an object id. */
+function oid(native: Native, args: readonly string[], env?: Record<string, string>) {
+  return native(args, env).toString().trim();
+}
 
 /** Write a host file whose name is given as raw bytes. */
 function writeHostRaw(directory: string, name: Uint8Array, content: string) {
   writeFileSync(Buffer.concat([Buffer.from(`${directory}/`), name]), content);
+}
+
+/** The review's `touch -d @1600000000 <files> .git/index`: cached index stats no longer match. */
+function staleStats(host: string, paths: readonly string[]) {
+  for (const path of paths.concat(".git/index")) utimesSync(join(host, path), STALE, STALE);
+}
+const STALE = 1600000000;
+
+/** Write worktree files and date them and `.git/index` like `staleStats`. Outside the
+ * racy-index window, a command that refreshes the index rewrites it, as on a native filesystem. */
+async function writeStale(runtime: Runtime, files: Readonly<Record<string, string>>) {
+  const root = await runtime.filesystem.root("/repo");
+  const time = BigInt(STALE) * 1_000_000_000n;
+  try {
+    for (const [path, content] of Object.entries(files)) {
+      await runtime.filesystem.mkdirp(`/repo/${path}`.slice(0, `/repo/${path}`.lastIndexOf("/")));
+      await runtime.filesystem.writeFile(`/repo/${path}`, content);
+    }
+    for (const path of Object.keys(files).concat(".git/index"))
+      await root.setTimes(text.encode(path), { atimeNs: time, mtimeNs: time });
+  } finally {
+    await root.close();
+  }
 }
 
 /** Copy a host directory with ASCII names (a `.git` directory) into the Waffle filesystem. */
@@ -160,10 +199,38 @@ function nativeTree(native: Native, revision: string) {
   ).toSorted();
 }
 
+interface Refusal {
+  /** Worktree files matching the native HEAD, written after `.git` is copied. */
+  files: Readonly<Record<string, string>>;
+  argv: readonly string[];
+  status: number;
+  stderr: string;
+  /** A command run before the snapshot, when the review's recipe has one. */
+  prime?: readonly string[];
+}
+
+/** Copy the native repository into a fresh Waffle runtime, run one command, and require
+ * the refusal to leave every byte under `/repo` (worktree, index, objects, refs) unchanged. */
+async function expectRefusal(host: string, refusal: Refusal) {
+  await withRepository(async (runtime) => {
+    await importTree(runtime, join(host, ".git"), "/repo/.git");
+    await writeStale(runtime, refusal.files);
+    const run = command(runtime);
+    if (refusal.prime) assert.equal((await run(refusal.prime)).status, 0);
+    const before = await snapshot(runtime);
+    const result = await run(refusal.argv);
+    const label = refusal.argv.join(" ");
+    assert.deepEqual(await snapshot(runtime), before, label);
+    assert.equal(result.stderr, refusal.stderr, label);
+    assert.equal(result.status, refusal.status, label);
+  });
+}
+
+const notUtf8 = (shown: string) => `git: EILSEQ: ${shown}: ${NOT_UTF8}\n`;
 const raw = Uint8Array.of(0xff);
 const hex = (name: string) => Buffer.from(name).toString("hex");
 
-test("checkout refuses a native branch whose tree holds a name that is not valid UTF-8", async () => {
+test("checkout, switch and merge refuse a raw-name branch before refreshing a stale index", async () => {
   await withNativeRepository(async (host, native) => {
     writeFileSync(join(host, "base"), "base\n");
     native(["add", "base"]);
@@ -178,69 +245,160 @@ test("checkout refuses a native branch whose tree holds a name that is not valid
     native(["add", "-A"]);
     native(["commit", "-q", "-m", "nested"]);
     native(["checkout", "-q", "main"]);
+    staleStats(host, ["base"]);
     assert.deepEqual(nativeTree(native, "incoming"), ["62617365", "ff"]);
     assert.deepEqual(nativeTree(native, "nested"), ["62617365", "7375622f61ff62"]);
 
-    await withRepository(async (runtime) => {
-      await importTree(runtime, join(host, ".git"), "/repo/.git");
-      await runtime.filesystem.writeFile("/repo/base", "base\n");
-      const run = command(runtime);
-      assert.equal((await run(["status", "--porcelain"])).stdout, "");
-      const before = await snapshot(runtime);
+    const branches = [
+      { branch: "incoming", shown: "\\xff" },
+      { branch: "nested", shown: "sub/a\\xffb" },
+    ];
+    const refusals = branches.flatMap(({ branch, shown }) =>
+      [
+        ["checkout", branch],
+        ["switch", branch],
+        ["checkout", "-b", "copy", branch],
+        ["merge", branch],
+      ].map((argv) => ({ files: { base: "base\n" }, argv, status: 128, stderr: notUtf8(shown) })),
+    );
+    for (const refusal of refusals) await expectRefusal(host, refusal);
+  });
+});
 
-      const refusals = [
-        { branch: "incoming", shown: "\\xff" },
-        { branch: "nested", shown: "sub/a\\xffb" },
-      ].flatMap(({ branch, shown }) =>
-        [
-          ["checkout", branch],
-          ["switch", branch],
-          ["checkout", "-b", "copy", branch],
-          ["merge", branch],
-        ].map((argv) => ({ argv, shown })),
-      );
-      for (const { argv, shown } of refusals) {
-        const result = await run(argv);
-        assert.equal(result.status, 128, argv.join(" "));
-        assert.equal(
-          result.stderr,
-          `git: EILSEQ: ${shown}: name is not valid UTF-8, so Git cannot store it\n`,
-          argv.join(" "),
-        );
-        assert.deepEqual(await snapshot(runtime), before, argv.join(" "));
-      }
+test("merge of a name only a remote-tracking ref holds creates no branch or config", async () => {
+  await withNativeRepository(async (host, native) => {
+    writeFileSync(join(host, "base"), "base\n");
+    native(["add", "base"]);
+    native(["commit", "-q", "-m", "base"]);
+    native(["checkout", "-q", "-b", "incoming"]);
+    mkdirSync(join(host, "sub"));
+    writeHostRaw(join(host, "sub"), Uint8Array.of(0x61, 0xff, 0x62), "nested\n");
+    native(["add", "-A"]);
+    native(["commit", "-q", "-m", "nested"]);
+    native(["checkout", "-q", "main"]);
+    native(["update-ref", "refs/remotes/origin/incoming", oid(native, ["rev-parse", "incoming"])]);
+    native(["branch", "-q", "-D", "incoming"]);
+
+    await expectRefusal(host, {
+      files: { base: "base\n" },
+      prime: ["status", "--porcelain"],
+      argv: ["merge", "incoming"],
+      status: 1,
+      stderr: "git: merge: incoming - not something we can merge\n",
     });
   });
 });
 
-test("status, commit and add refuse an index entry whose name is not valid UTF-8", async () => {
+test("a divergent merge refuses a raw name in the merge base before writing objects", async () => {
+  await withNativeRepository(async (host, native) => {
+    const deep = Array.from({ length: 28 }, () => "z").join("/");
+    mkdirSync(join(host, "a"));
+    mkdirSync(join(host, deep), { recursive: true });
+    writeFileSync(join(host, "a/file1"), "one\n");
+    writeFileSync(join(host, "a/file2"), "two\n");
+    writeHostRaw(join(host, deep), Uint8Array.of(0x61, 0xff), "raw\n");
+    native(["add", "-A"]);
+    native(["commit", "-q", "-m", "base"]);
+    native(["branch", "incoming"]);
+    native(["rm", "-q", "-r", "z"]);
+    writeFileSync(join(host, "a/file1"), "one on main\n");
+    native(["commit", "-q", "-am", "main"]);
+    native(["checkout", "-q", "incoming"]);
+    native(["rm", "-q", "-r", "z"]);
+    writeFileSync(join(host, "a/file2"), "two on incoming\n");
+    native(["commit", "-q", "-am", "incoming"]);
+    native(["checkout", "-q", "main"]);
+    staleStats(host, ["a/file1", "a/file2"]);
+
+    await expectRefusal(host, {
+      files: { "a/file1": "one on main\n", "a/file2": "two\n" },
+      argv: ["merge", "incoming"],
+      status: 128,
+      stderr: notUtf8(`${deep}/a\\xff`),
+    });
+  });
+});
+
+test("stash apply and pop refuse raw names in the saved index or untracked commit", async () => {
+  await withNativeRepository(async (host, native) => {
+    writeFileSync(join(host, "base"), "base\n");
+    native(["add", "base"]);
+    native(["commit", "-q", "-m", "base"]);
+    const head = oid(native, ["rev-parse", "HEAD"]);
+    const tree = (name: string, paths: readonly string[]) => {
+      const env = { GIT_INDEX_FILE: join(host, ".git", name) };
+      native(["add", "--"].concat(paths), env);
+      return oid(native, ["write-tree"], env);
+    };
+    const commit = (tree: string, parents: readonly string[], message: string) =>
+      oid(native, ["commit-tree", tree, "-m", message].concat(parents.flatMap((p) => ["-p", p])));
+
+    mkdirSync(join(host, "dir"));
+    writeHostRaw(join(host, "dir"), Uint8Array.of(0x61, 0xff), "raw\n");
+    const rawIndex = commit(tree("raw-index", ["base", "dir"]), [head], "index on main");
+    const cleanIndex = commit(tree("clean-index", ["base"]), [head], "index on main");
+    const untracked = commit(tree("untracked", ["dir"]), [], "untracked files on main");
+    writeFileSync(join(host, "base"), "changed\n");
+    const work = tree("work", ["base"]);
+    const stashes = {
+      index: commit(work, [head, rawIndex], "WIP on main"),
+      untracked: commit(work, [head, cleanIndex, untracked], "WIP on main"),
+    };
+    writeFileSync(join(host, "base"), "base\n");
+    rmSync(join(host, "dir"), { recursive: true });
+    for (const name of ["raw-index", "clean-index", "untracked", "work"])
+      rmSync(join(host, ".git", name));
+    staleStats(host, ["base"]);
+
+    const cases = [
+      {
+        stash: stashes.index,
+        argv: [
+          ["stash", "apply", "--index"],
+          ["stash", "pop", "--index"],
+        ],
+      },
+      {
+        stash: stashes.untracked,
+        argv: [
+          ["stash", "apply"],
+          ["stash", "pop"],
+        ],
+      },
+    ];
+    for (const { stash, argv } of cases) {
+      native(["update-ref", "-m", "WIP on main", "--create-reflog", "refs/stash", stash]);
+      for (const command of argv)
+        await expectRefusal(host, {
+          files: { base: "base\n" },
+          argv: command,
+          status: 128,
+          stderr: notUtf8("dir/a\\xff"),
+        });
+    }
+  });
+});
+
+test("status, commit, add, diff and stash refuse an index entry whose name is not valid UTF-8", async () => {
   await withNativeRepository(async (host, native) => {
     mkdirSync(join(host, "dir"));
     writeHostRaw(join(host, "dir"), Uint8Array.of(0x61, 0xff), "raw\n");
     native(["add", "-A"]);
 
-    await withRepository(async (runtime) => {
-      await importTree(runtime, join(host, ".git"), "/repo/.git");
-      await runtime.filesystem.writeFile("/repo/ordinary", "ordinary\n");
-      const run = command(runtime);
-      const before = await snapshot(runtime);
-      for (const argv of [
-        ["status", "--porcelain"],
-        ["commit", "-m", "raw"],
-        ["add", "ordinary"],
-        ["diff", "--cached"],
-        ["stash", "-u"],
-      ]) {
-        const result = await run(argv);
-        assert.equal(result.status, 128, argv.join(" "));
-        assert.equal(
-          result.stderr,
-          "git: EILSEQ: dir/a\\xff: name is not valid UTF-8, so Git cannot store it\n",
-          argv.join(" "),
-        );
-        assert.deepEqual(await snapshot(runtime), before, argv.join(" "));
-      }
-    });
+    const commands = [
+      ["status", "--porcelain"],
+      ["commit", "-m", "raw"],
+      ["add", "ordinary"],
+      ["diff", "--cached"],
+      ["stash", "-u"],
+    ];
+    for (const argv of commands)
+      await expectRefusal(host, {
+        files: { ordinary: "ordinary\n" },
+        argv,
+        status: 128,
+        stderr: notUtf8("dir/a\\xff"),
+      });
   });
 });
 

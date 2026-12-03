@@ -11,6 +11,7 @@ import {
   text,
   type GitContext,
 } from "./git-context";
+import { requireUtf8Names } from "./git-names";
 
 export async function gitStash(context: GitContext, args: readonly string[]) {
   const parsed = options(
@@ -88,6 +89,7 @@ async function stashEntries(context: GitContext) {
 async function push(context: GitContext, parsed: ReturnType<typeof options>) {
   if (await exists(context.fs, `${context.dir}/.git/MERGE_HEAD`))
     throw new GitFailure("finish or abort the current merge first", 1);
+  await requireUtf8Names(context);
   const rows = await git.statusMatrix(context);
   const untracked =
     parsed.flags.has("-u") || parsed.flags.has("--include-untracked")
@@ -183,10 +185,11 @@ async function saveEntry(context: GitContext, oid: string, message: string) {
 }
 
 async function apply(context: GitContext, oid: string, restoreIndex: boolean) {
-  await clean(context);
   const { commit } = await git.readCommit({ ...context, oid });
   const [base, index, untracked] = commit.parent;
   if (!base || !index || commit.parent.length > 3) throw new GitFailure("invalid stash commit");
+  await requireUtf8Names(context, [oid].concat(commit.parent));
+  await clean(context);
   if ((await git.resolveRef({ ...context, ref: "HEAD" })) !== base)
     throw new GitFailure("stash apply currently requires its original HEAD", 1);
   const loose = untracked ? await git.listFiles({ ...context, ref: untracked }) : [];

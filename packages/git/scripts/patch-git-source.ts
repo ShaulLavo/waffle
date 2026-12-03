@@ -65,8 +65,9 @@ const completeAbortRemoval = `          if (entry.type === 'remove') {
 
 /**
  * Upstream decodes tree and index names with a lossy UTF-8 decoder, so a raw byte becomes
- * U+FFFD and is written back as `ef bf bd`. These hunks refuse such a name where it is decoded,
- * which covers every command that reads a tree or the index before it writes anything.
+ * U+FFFD and is written back as `ef bf bd`. These hunks make the decode strict, so no read can
+ * ever rewrite a name. The error carries the name as shown, for `src/git-names.ts`, whose
+ * preflight reads every tree and index first and names the path from the repository root.
  * The injected source avoids `${`, so `String.raw` keeps it verbatim.
  */
 const rawPathHunks = [
@@ -103,7 +104,9 @@ function showRawGitPath(bytes) {
 }
 
 function invalidGitPathError(path) {
-  const error = new Error('EILSEQ: ' + path + ': name is not valid UTF-8, so Git cannot store it');
+  const error = new Error(
+    'EILSEQ: ' + path + ": name is not valid UTF-8, and Waffle's Git requires UTF-8 names"
+  );
   error.code = 'EILSEQ';
   error.data = { path };
   return error
@@ -119,19 +122,6 @@ function parseBuffer(buffer) {
   {
     pristine: "      entry.path = reader.toString('utf8', pathlength);",
     patched: "      entry.path = decodeGitPath(reader.slice(pathlength));",
-  },
-  {
-    pristine: "    const tree = GitTree.from(object);\n    // cache all entries\n",
-    patched: String.raw`    let tree;
-    try {
-      tree = GitTree.from(object);
-    } catch (err) {
-      // Waffle: name a refused tree entry by its path from the repository root.
-      if (err.code !== 'EILSEQ' || filepath === '.') throw err
-      throw invalidGitPathError(filepath + '/' + err.data.path)
-    }
-    // cache all entries
-`,
   },
 ];
 
