@@ -11,10 +11,11 @@
 // run's label, by ID, and this run's image tag. Every resource also carries an owner label,
 // <host>:<pid>; a run killed outright (SIGKILL) cannot tear down, so each run first removes the
 // resources of owners on this host whose process is gone, by that exact label, never by prune. A creation that loses a name race to another run
-// creates nothing with this label. CONFORMANCE_LAB_DOCKER replaces the docker command (the meta
-// test uses a stub). CONFORMANCE_LAB_SUBNET (default 11.250.1.0/24) must be a free /24 of public
-// addresses: the server's policy only dials public answers, and the network is --internal, so
-// nothing is routed off the host. The selected server (WAFFLE_RELAY_CONFORMANCE_SERVER, and
+// creates nothing with this label. CONFORMANCE_LAB_DOCKER and CONFORMANCE_LAB_IP replace the docker
+// and ip commands (the meta test uses stubs). CONFORMANCE_LAB_SUBNET (default 11.250.1.0/24) must be
+// a free /24 of public addresses: no Docker subnet and no host route in any table may share an
+// address with it (lab/subnets.ts compares ranges). The server's policy only dials public answers,
+// and the network is --internal, so nothing is routed off the host. The selected server (WAFFLE_RELAY_CONFORMANCE_SERVER, and
 // WAFFLE_RELAY_SERVER_BIN or WAFFLE_RELAY_TS_RUNTIME) is passed through.
 import { execFileSync, spawnSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
@@ -24,6 +25,7 @@ import { join, resolve } from "node:path";
 import type { Table } from "./dns.ts";
 import { scratchRoot } from "../launcher.ts";
 import { asError, describe } from "../support/describe.ts";
+import { overlap, routedSubnets } from "./subnets.ts";
 
 const IMAGE =
   "debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0";
@@ -60,6 +62,7 @@ const root = execFileSync("git", ["rev-parse", "--show-toplevel"], {
   encoding: "utf8",
 }).trim();
 const DOCKER = process.env.CONFORMANCE_LAB_DOCKER ?? "docker";
+const IP = process.env.CONFORMANCE_LAB_IP ?? "ip";
 const docker = (...args: string[]) =>
   execFileSync(DOCKER, args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
 const quiet = (...args: string[]) => spawnSync(DOCKER, args, { stdio: "ignore" }).status === 0;
@@ -99,6 +102,7 @@ function table(): Table {
   };
 }
 
+/** Docker subnets and host routes whose range shares any address with the lab subnet. */
 function overlaps(): string[] {
   const taken: string[] = [];
   for (const id of docker("network", "ls", "-q").split("\n").filter(Boolean)) {
@@ -109,12 +113,14 @@ function overlaps(): string[] {
       "--format",
       "{{range .IPAM.Config}}{{.Subnet}} {{end}}",
     );
-    if (subnets.split(" ").some((value) => value.startsWith(`${match![1]}.${match![2]}.`)))
-      taken.push(`docker network ${id}: ${subnets}`);
+    for (const value of subnets.split(/\s+/).filter(Boolean))
+      if (overlap(subnet, value)) taken.push(`docker network ${id}: ${value}`);
   }
-  const routes = execFileSync("ip", ["-4", "route"], { encoding: "utf8" });
-  for (const line of routes.split("\n"))
-    if (line.startsWith(`${match![1]}.${match![2]}.`)) taken.push(`route ${line}`);
+  const routes = execFileSync(IP, ["-j", "-4", "route", "show", "table", "all"], {
+    encoding: "utf8",
+  });
+  for (const value of routedSubnets(routes))
+    if (overlap(subnet, value)) taken.push(`route ${value}`);
   return taken;
 }
 

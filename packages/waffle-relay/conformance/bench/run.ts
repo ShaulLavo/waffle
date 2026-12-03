@@ -11,6 +11,7 @@
 //
 // A run is rejected, and reports no numbers, unless every open, byte, digest and close completed
 // and every endpoint process kept headroom: its main thread busy under HEADROOM of its interval.
+// An interval shorter than MIN_HEADROOM_SECONDS is reported unjudged; bench/paired.ts refuses it.
 // A saturated generator or target would measure itself, not the server.
 //
 //   bun conformance/bench/run.ts [--scenarios up1,down1,up8,down8,latency,burst] [--gib 1]
@@ -123,7 +124,7 @@ interface Measured {
   readonly serverCores: number;
   /** Every endpoint process, with its load; all under HEADROOM or the run is rejected. */
   readonly endpoints: readonly Load[];
-  readonly headroom: { readonly limit: number; readonly busiest: number };
+  readonly headroom: ReturnType<typeof endpointLoads>["headroom"];
   /**
    * Transfers: where the interval ended against the first FIN a receiver saw, in ms from go.
    * FIN after the boundary shows FIN was not timed.

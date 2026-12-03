@@ -57,6 +57,22 @@ if (!(CLEANUP_MS > 0)) throw new RangeError("CONFORMANCE_CLEANUP_MS must be a po
 const BUN_TIMEOUT_MS = 86_400_000;
 const listed = process.env.CONFORMANCE_LIST_IDS;
 
+/**
+ * `hosted` (default; relay:check and hosted CI) runs every protocol and teardown row with small
+ * trial counts. `qualification` (test:conformance:qualification) adds the long load rows, the live
+ * bench control and the full trial count.
+ */
+export const PROFILE = process.env.CONFORMANCE_PROFILE ?? "hosted";
+if (PROFILE !== "hosted" && PROFILE !== "qualification")
+  throw new TypeError("CONFORMANCE_PROFILE is hosted or qualification");
+
+/** Fast close-integrity trials per row: CONFORMANCE_TRIALS, else 10 to qualify and 2 hosted. */
+export const TRIALS = Number(
+  process.env.CONFORMANCE_TRIALS ?? (PROFILE === "qualification" ? 10 : 2),
+);
+if (!(Number.isInteger(TRIALS) && TRIALS > 0))
+  throw new RangeError("CONFORMANCE_TRIALS must be a positive integer");
+
 interface RowOwner extends Owner {
   readonly cleanups: (() => unknown)[];
 }
@@ -84,7 +100,8 @@ export function onTeardown(cleanup: () => unknown): void {
 }
 
 /**
- * Declares a conformance row. `ms` is the body's hang cap. The row owns its servers, sockets,
+ * Declares a conformance row. `ms` is the body's hang cap. A `qualification` row (a long load run)
+ * runs only under CONFORMANCE_PROFILE=qualification. The row owns its servers, sockets,
  * targets and registered cleanup: anything still running when the body returns fails the row.
  * Teardown runs before the result is published and before the next row starts. Every anomaly (the
  * cap, a cleanup that fails or outlives its cap, anything created after the row ended) ends the
@@ -95,10 +112,15 @@ export function row(
   title: string,
   body: (context: RowContext) => Promise<void>,
   ms = 30_000,
+  options: { readonly qualification?: boolean } = {},
 ): void {
   if (listed) {
     appendFileSync(listed, id + "\n");
     test.skip(`[${id}] ${title}`, () => {});
+    return;
+  }
+  if (options.qualification && PROFILE !== "qualification") {
+    test.skip(`[${id}] ${title} (qualification profile only)`, () => {});
     return;
   }
   test(`[${id}] ${title}`, () => run(id, body, ms), BUN_TIMEOUT_MS);
@@ -169,7 +191,8 @@ async function run(id: string, body: (context: RowContext) => Promise<void>, ms:
     errors.push(new Error(`row ${id} left resources running: ${JSON.stringify(leaked)}`));
   // Serializing evidence may call back into the harness (a toJSON registering cleanup); the row
   // stays active until its line is appended, so such a call ends the process with this row failed.
-  writeResult({
+  // A result that cannot be serialized or written fails the row: a requested record is evidence.
+  const written = writeResult({
     row: id,
     server: selectedKind(),
     runtime:
@@ -180,6 +203,7 @@ async function run(id: string, body: (context: RowContext) => Promise<void>, ms:
     evidence,
     outcome: errors.length ? "fail" : "pass",
   });
+  if (written) errors.push(written);
   active.published = true;
   active = undefined;
   if (errors.length === 1) throw errors[0];
@@ -239,24 +263,42 @@ function fatalLine(id: string, reason: string): string {
   }
 }
 
-/** Appends one line to the results file, if there is one. Never throws. */
-function appendLine(line: string): void {
+/** Appends one line to the results file, if there is one. Returns the failure; never throws. */
+function appendLine(line: string): Error | undefined {
   const file = process.env.CONFORMANCE_RESULTS;
-  if (!file) return;
+  if (!file) return undefined;
   try {
     appendFileSync(file, line + "\n");
-  } catch {}
+    return undefined;
+  } catch (error) {
+    return asError(error);
+  }
 }
 
-/** Appends a result line; evidence that cannot be serialized is replaced by a note, not lost. */
-function writeResult(value: Record<string, unknown>): void {
+/**
+ * Appends a row's result line. Evidence that cannot be serialized is replaced by a note and the
+ * line records a failure. Returns why the row must fail (unserializable evidence, or a line that
+ * could not be written), or undefined. `fatal` ignores write failures: the process ends anyway.
+ */
+function writeResult(value: Record<string, unknown>): Error | undefined {
   let line: string;
+  let failure: Error | undefined;
   try {
     line = JSON.stringify(value);
   } catch (error) {
-    line = JSON.stringify({ ...value, evidence: `unserializable: ${describe(error)}` });
+    failure = new Error(
+      `row ${String(value.row)}: evidence is not serializable: ${describe(error)}`,
+    );
+    line = JSON.stringify({
+      ...value,
+      evidence: `unserializable: ${describe(error)}`,
+      outcome: "fail",
+    });
   }
-  appendLine(line);
+  const unwritten = appendLine(line);
+  if (unwritten)
+    return new Error(`row ${String(value.row)}: result not written: ${describe(unwritten)}`);
+  return failure;
 }
 
 /** A3: no active streams, sessions or leases on the server, and every target socket closed. */

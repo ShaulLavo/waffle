@@ -1,14 +1,14 @@
 // Group 5, direct protocol client: close-integrity uploads asserted per trial, concurrency, and
-// relay restart. CONFORMANCE_TRIALS sets the fast-trial count (the lab runs 50; hosted CI runs 10).
+// relay restart. CONFORMANCE_TRIALS sets the fast-trial count (rows.ts TRIALS: 2 hosted, 10 to
+// qualify).
 import { expect } from "bun:test";
 import { launch, type RunningServer } from "../launcher.ts";
-import { expectClean, row } from "../support/rows.ts";
+import { TRIALS, expectClean, row } from "../support/rows.ts";
 import { newSeed, payload, payloadDigest, PayloadCheck } from "../support/payload.ts";
 import { echo, paused, silent, sink, target, type Target } from "../support/targets.ts";
 import { open } from "../support/websocket.ts";
 
 const HOST = "relay.conformance.test";
-const TRIALS = Number(process.env.CONFORMANCE_TRIALS ?? 10);
 const SLOW_TRIALS = Math.max(2, Math.round(TRIALS / 5));
 const many = { maxConnections: 256, maxConnectionsPerSubject: 128, attemptsPerMinute: 100_000 };
 
@@ -83,6 +83,7 @@ row(
     );
   },
   60_000 + SLOW_TRIALS * 20_000,
+  { qualification: true },
 );
 
 row(

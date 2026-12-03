@@ -64,6 +64,7 @@
     "test": "bun test ./tests",
     "build": "bun scripts/build.ts",
     "test:conformance": "bun conformance/run.ts -- bun test --timeout 300000 conformance/meta conformance/rows",
+    "test:conformance:qualification": "CONFORMANCE_PROFILE=qualification bun conformance/run.ts -- bun test --timeout 300000 conformance/meta conformance/rows",
     "test:conformance:webtransport": "bun conformance/run.ts -- bun test --timeout 300000 conformance/browser",
     "test:conformance:lab": "bun conformance/lab/run.ts",
     "bench": "bun conformance/run.ts -- bun conformance/bench/run.ts",

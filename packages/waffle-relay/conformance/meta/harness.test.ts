@@ -36,10 +36,12 @@ function control(name: string, env: Record<string, string> = {}) {
       encoding: "utf8",
       timeout: 120_000,
     });
-    const all: Result[] = readFileSync(results, "utf8")
-      .trim()
-      .split("\n")
-      .map((line) => JSON.parse(line));
+    const all: Result[] = existsSync(results)
+      ? readFileSync(results, "utf8")
+          .trim()
+          .split("\n")
+          .map((line) => JSON.parse(line))
+      : [];
     const read = existsSync(marker) ? readFileSync(marker, "utf8") : undefined;
     const left = readdirSync(scratch).filter(
       (entry) => entry !== "results.jsonl" && entry !== "marker",
@@ -77,13 +79,28 @@ test("a row that leaves its server running fails, and teardown stops it", () => 
 }, 150_000);
 
 test("a fatal while a relay and its scratch exist: the wrapper leaves neither behind", () => {
-  const { status, all, marker, left, output } = control("hung");
+  const { status, all, marker, left, output } = control("fatal-with-relay");
   expect(status).toBe(1);
-  expect(outcomes(all)).toEqual([["control.hung", "fail"]]);
-  expect(output).toContain("FATAL row control.hung hit its 3000 ms hang cap");
+  expect(outcomes(all)).toEqual([["control.fatal-with-relay", "fail"]]);
+  expect(output).toContain("FATAL control: anomaly with a live relay");
   expect(gone(Number(marker))).toBe(true);
   // The relay's scratch lived under the wrapper's run root, which is gone.
   expect(left).toEqual([]);
+}, 150_000);
+
+test("a passing row whose result cannot be written fails the run", () => {
+  // A directory: every append fails.
+  const { status, all, output } = control("passing", { CONFORMANCE_RESULTS: import.meta.dir });
+  expect(status).toBe(1);
+  expect(all).toEqual([]);
+  expect(output).toContain("row control.passing: result not written");
+}, 150_000);
+
+test("evidence JSON cannot serialize fails the row, and its record says so", () => {
+  const { status, all, output } = control("bigint-evidence");
+  expect(status).toBe(1);
+  expect(outcomes(all)).toEqual([["control.bigint-evidence", "fail"]]);
+  expect(output).toContain("row control.bigint-evidence: evidence is not serializable");
 }, 150_000);
 
 for (const name of ["no-carrier", "falsy-throw"])

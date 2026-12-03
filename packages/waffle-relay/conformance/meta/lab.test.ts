@@ -10,6 +10,7 @@ import { scratchRoot } from "../launcher.ts";
 
 const runner = join(import.meta.dir, "../lab/run.ts");
 const stub = join(import.meta.dir, "../fixtures/docker-stub.ts");
+const ipStub = join(import.meta.dir, "../fixtures/ip-stub.ts");
 const prefix = "relay-meta-lab-";
 const names = {
   network: `${prefix}net`,
@@ -35,6 +36,8 @@ function scratch() {
     env: (extra: Record<string, string>) => ({
       ...process.env,
       CONFORMANCE_LAB_DOCKER: stub,
+      // Host routes come from STUB_ROUTES (none by default), never from this host.
+      CONFORMANCE_LAB_IP: ipStub,
       CONFORMANCE_LAB_PREFIX: prefix,
       // A documentation range no host routes, so a real lab on this host cannot collide.
       CONFORMANCE_LAB_SUBNET: "203.0.113.0/24",
@@ -117,6 +120,43 @@ test("a failure after setup removes everything this run created, by ID", () => {
     ]);
     expect(run.state()).toEqual([]);
     expect(run.leftovers()).toEqual([]);
+  } finally {
+    run.cleanup();
+  }
+});
+
+test("a supernet route or Docker subnet covering the lab /24 refuses before any change", () => {
+  for (const extra of <Record<string, string>[]>[
+    { STUB_ROUTES: JSON.stringify([{ dst: "203.0.0.0/8", dev: "eth9", type: "unicast" }]) },
+    { STUB_NETWORKS: "theirs=203.0.0.0/16" },
+  ]) {
+    const run = scratch();
+    try {
+      const result = spawnSync("bun", [runner], { env: run.env(extra), encoding: "utf8" });
+      expect(result.status).not.toBe(0);
+      expect(result.stderr).toContain("subnet 203.0.113.0/24 is not free");
+      expect(run.calls().filter((call) => MUTATING.test(call))).toEqual([]);
+    } finally {
+      run.cleanup();
+    }
+  }
+});
+
+test("a disjoint /24 in the same /16, as a route or a Docker subnet, does not block the lab", () => {
+  const run = scratch();
+  try {
+    const result = spawnSync("bun", [runner], {
+      env: run.env({
+        STUB_ROUTES: JSON.stringify([{ dst: "203.0.112.0/24", dev: "eth9" }, { dst: "default" }]),
+        STUB_NETWORKS: "theirs=203.0.114.0/24",
+        // Stop at the first change: the preflight passed.
+        STUB_FAIL: "build -q::stub: no build",
+      }),
+      encoding: "utf8",
+    });
+    expect(result.stderr).not.toContain("is not free");
+    expect(result.stderr).toContain("stub: no build");
+    expect(run.calls().some((call) => call.startsWith("build"))).toBe(true);
   } finally {
     run.cleanup();
   }

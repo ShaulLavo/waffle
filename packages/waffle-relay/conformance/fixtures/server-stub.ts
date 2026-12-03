@@ -1,6 +1,7 @@
 // A stand-in server for meta/launcher.test.ts. It binds a listener and a diagnostics port, prints
-// the ready line, and on SIGTERM does what STUB_ON_TERM says: `exit` closes and exits 0, `crash`
-// dies by SIGKILL, standing in for a crash such as SIGSEGV (Bun handles SIGSEGV itself).
+// the ready line, and on SIGTERM does what STUB_ON_TERM says: `exit` closes and exits 0, `exit42`
+// closes and exits 42, `crash` dies by SIGKILL, standing in for a crash such as SIGSEGV (Bun
+// handles SIGSEGV itself).
 import { createServer, type AddressInfo, type Server } from "node:net";
 
 const listen = createServer();
@@ -14,7 +15,7 @@ process.once("SIGTERM", () => {
   if (process.env.STUB_ON_TERM === "crash") process.kill(process.pid, "SIGKILL");
   listen.close();
   diagnostics.close();
-  process.exit(0);
+  process.exit(process.env.STUB_ON_TERM === "exit42" ? 42 : 0);
 });
 process.stdout.write(
   JSON.stringify({

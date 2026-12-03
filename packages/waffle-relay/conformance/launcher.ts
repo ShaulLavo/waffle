@@ -82,7 +82,8 @@ export interface RunningServer {
   signal(name: NodeJS.Signals): void;
   /**
    * Sends SIGTERM (or `signal`), waits for exit under a hang cap and checks that ports were
-   * released. A server that dies by any other signal (a crash) fails the stop.
+   * released. A graceful stop must end with exit 0; a SIGKILL stop must end by SIGKILL. Anything
+   * else (a crash, a nonzero exit) fails the stop.
    */
   stop(signal?: NodeJS.Signals): Promise<{ code: number | null; signal: NodeJS.Signals | null }>;
   readonly exited: Promise<{ code: number | null; signal: NodeJS.Signals | null }>;
@@ -269,8 +270,14 @@ function attach(
           throw new Error(`server did not exit within ${STOP_MS} ms of ${signal}`);
         }
         rmSync(scratch, { recursive: true, force: true });
-        if (status.signal && status.signal !== signal)
-          throw new Error(`server died by ${status.signal} after ${signal}`);
+        const clean =
+          signal === "SIGKILL"
+            ? status.signal === "SIGKILL"
+            : status.code === 0 && status.signal === null;
+        if (!clean)
+          throw new Error(
+            `server stopped with ${signal} ended ${status.signal ? `by ${status.signal}` : `with exit ${status.code}`}`,
+          );
         if (server.ready) await portsReleased(server.ready);
         return status;
       })();

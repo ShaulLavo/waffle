@@ -16,6 +16,7 @@ import {
   target,
 } from "../support/targets.ts";
 import { open, type WireStream } from "../support/websocket.ts";
+import { denialLogMismatch } from "../support/logs.ts";
 
 const HOST = "relay.conformance.test";
 
@@ -591,14 +592,8 @@ for (const [label, configure] of [
       await expectClean(server);
       await server.untilLog((logs) => logs.length > 0);
       await Bun.sleep(200);
-      const events = server.logs.map((entry) => entry.event);
-      if (context.divergence) {
-        // Recorded TypeScript result: the denial is logged as one close event.
-        expect(events).toEqual(["close"]);
-      } else {
-        expect(events).toEqual(["denied"]);
-        expect(server.logs[0]).toMatchObject({ event: "denied", reason: label });
-      }
+      // Recorded TypeScript result: the denial is logged as one close event with reset code 1.
+      expect(denialLogMismatch(server.logs, label, Boolean(context.divergence))).toBeUndefined();
       await server.stop();
     },
   );

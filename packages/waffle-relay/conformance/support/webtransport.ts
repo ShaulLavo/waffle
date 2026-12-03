@@ -17,7 +17,10 @@ export interface WtStatus {
   readonly peerWindow: number;
   readonly peerFin: boolean;
   readonly mismatch: number;
-  /** `graceful`, `reset:<code>`, `error:<message>` or null while open. */
+  /**
+   * `graceful` (transport EOF after both protocol FINs and full credit both ways), `eof:<what was
+   * missing>`, `reset:<code>`, `error:<message>` or null while open.
+   */
   readonly end: string | null;
   readonly text: string;
 }
@@ -179,8 +182,11 @@ export async function wtPage(
   return value;
 }
 
-// Runs in the page. Plain JavaScript: it is evaluated as a string.
-const pageClient = `(() => {
+/**
+ * Runs in the page. Plain JavaScript: it is evaluated as a string. Exported so a meta test can run
+ * it against a scripted WebTransport stand-in.
+ */
+export const pageClient = `(() => {
   const sessions = new Map();
   const opened = new Set();
   const streams = new Map();
@@ -273,6 +279,16 @@ const pageClient = `(() => {
     return { ok: true, id, remote: reply.remote };
   }
   function wake(s) { for (const w of s.waiters) w(); s.waiters.clear(); }
+  // A transport EOF is a graceful relay close only after both protocol FINs, with every byte
+  // credited both ways (the server's close condition). Anything else is the EOF it is.
+  function endOf(s) {
+    const missing = [];
+    if (!s.peerFin) missing.push("no-peer-fin");
+    if (!s.localFin) missing.push("no-local-fin");
+    if (s.sendCredit !== s.peerWindow) missing.push("send-credit " + s.sendCredit + "/" + s.peerWindow);
+    if (s.creditHanded !== s.received) missing.push("credit-handed " + s.creditHanded + "/" + s.received);
+    return missing.length ? "eof:" + missing.join(",") : "graceful";
+  }
   function sendCredit(s, bytes) {
     if (bytes <= 0 || s.end) return;
     s.creditHanded += bytes;
@@ -325,7 +341,7 @@ const pageClient = `(() => {
       for (;;) {
         wake(s); maybeFinish(s);
         const next = await s.reader.read();
-        if (next.done) { s.end = "graceful"; break; }
+        if (next.done) { s.end = endOf(s); break; }
         feed(next.value);
       }
     } catch (e) {

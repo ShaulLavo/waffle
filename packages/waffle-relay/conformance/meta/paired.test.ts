@@ -7,7 +7,7 @@ import { join } from "node:path";
 const paired = join(import.meta.dir, "../bench/paired.ts");
 const stub = join(import.meta.dir, "../fixtures/bench-stub.ts");
 
-function session(candidate: string) {
+function session(candidate: string, environment = `BENCH_STUB=${candidate}`) {
   return spawnSync(
     "bun",
     [
@@ -17,7 +17,7 @@ function session(candidate: string) {
       "--bench",
       stub,
       "--candidate",
-      `BENCH_STUB=${candidate}`,
+      environment,
       "--baseline",
       "BENCH_STUB=good",
       "--",
@@ -28,7 +28,7 @@ function session(candidate: string) {
   );
 }
 
-for (const variant of ["empty", "missing", "nan", "saturated", "rejected"])
+for (const variant of ["empty", "missing", "nan", "saturated", "unjudged", "rejected"])
   test(`a ${variant} bench report rejects the session`, () => {
     const run = session(variant);
     expect(run.status).toBe(1);
@@ -46,4 +46,27 @@ test("a complete session reports every scenario and metric", () => {
     "latency open p99 ms",
   ]);
   for (const row of report.rows) expect(row.ratios).toHaveLength(5);
+});
+
+test("a report from another server than the role selects rejects the session", () => {
+  const run = session(
+    "good",
+    "WAFFLE_RELAY_CONFORMANCE_SERVER=native BENCH_STUB=good BENCH_STUB_SERVER=typescript",
+  );
+  expect(run.status).toBe(1);
+  expect(run.stderr).toContain("asked for native/native, the report is from typescript/node");
+  expect(run.stdout).toBe("");
+});
+
+test("a candidate run with another window than the baseline rejects the session", () => {
+  const run = session("good", "BENCH_STUB=good BENCH_STUB_WINDOW=65536");
+  expect(run.status).toBe(1);
+  expect(run.stderr).toContain("differs from the session's");
+  expect(run.stdout).toBe("");
+});
+
+test("a native candidate against a TypeScript baseline is accepted when each reports its role", () => {
+  const run = session("good", "WAFFLE_RELAY_CONFORMANCE_SERVER=native BENCH_STUB=good");
+  expect(run.status).toBe(0);
+  expect(JSON.parse(run.stdout).rows).toHaveLength(4);
 });

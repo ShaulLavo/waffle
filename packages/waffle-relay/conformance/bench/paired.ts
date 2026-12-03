@@ -3,8 +3,10 @@
 // statistic is the median of per-pair ratios, oriented so above 1 means the candidate is better.
 // A row's noise allowance is the largest deviation from 1 in that row's A/A ratios; the row passes
 // at 1 - allowance or better. The session is rejected, with a non-zero exit, when any bench run is
-// rejected, misses an expected scenario or metric, reports a non-finite value or lacks endpoint
-// headroom, and when any row lacks a ratio for every pair. Run it on a held host: a shared host's
+// rejected, misses an expected scenario or metric, reports a non-finite value, lacks endpoint
+// headroom or ran too briefly to judge it (bench/load.ts MIN_HEADROOM_SECONDS), comes from another server or runtime than its role selects, or ran another window,
+// size or scenario list than the session's first report, and when any row lacks a ratio for
+// every pair. Run it on a held host: a shared host's
 // noise widens every allowance.
 //
 //   bun conformance/bench/paired.ts --pairs 5 \
@@ -21,9 +23,13 @@ interface Row {
   readonly mibPerSecond?: number;
   readonly cpuPerGiB?: number;
   readonly latencyMs?: { p50: number; p99: number };
-  readonly headroom?: { limit: number; busiest: number };
+  readonly headroom?: { limit: number; busiest: number | null; unjudged?: readonly string[] };
 }
 interface Bench {
+  readonly server?: string;
+  readonly runtime?: string;
+  readonly window?: number;
+  readonly gib?: number;
   readonly scenarios?: readonly string[];
   readonly rows?: readonly Row[];
   readonly rejected?: string;
@@ -66,6 +72,17 @@ const environment = (text: string | undefined) =>
 const candidate = environment(option("--candidate"));
 const baseline = environment(option("--baseline"));
 
+/** The server and runtime a role's environment selects, as bench/run.ts reports them. */
+function role(env: Record<string, string>): { server: string; runtime: string } {
+  const merged: Record<string, string | undefined> = { ...process.env, ...env };
+  const server = merged.WAFFLE_RELAY_CONFORMANCE_SERVER ?? "typescript";
+  const runtime = server === "typescript" ? (merged.WAFFLE_RELAY_TS_RUNTIME ?? "node") : "native";
+  return { server, runtime };
+}
+
+/** The workload every report in the session must share, set by the first report. */
+let workload: string | undefined;
+
 /** The metric values of one bench run, keyed like `expectedKeys`; throws unless all are there. */
 function bench(env: Record<string, string>, label: string): Map<string, number> {
   const run = spawnSync("bun", [script].concat(benchArgs), {
@@ -81,12 +98,35 @@ function bench(env: Record<string, string>, label: string): Map<string, number> 
   }
   if (run.status !== 0 || result.rejected)
     throw new Error(`${label} bench rejected: ${result.rejected ?? run.stderr.slice(-2000)}`);
+  // A report from another implementation than the role asked for would compare the wrong thing.
+  const wanted = role(env);
+  if (result.server !== wanted.server || result.runtime !== wanted.runtime)
+    throw new Error(
+      `${label}: asked for ${wanted.server}/${wanted.runtime}, the report is from ${result.server}/${result.runtime}`,
+    );
+  const shape = JSON.stringify({
+    window: result.window,
+    gib: result.gib,
+    scenarios: result.scenarios,
+  });
+  if (JSON.stringify(result.scenarios) !== JSON.stringify(scenarios))
+    throw new Error(
+      `${label}: ran ${JSON.stringify(result.scenarios)}, not ${scenarios.join(",")}`,
+    );
+  workload ??= shape;
+  if (shape !== workload)
+    throw new Error(`${label}: workload ${shape} differs from the session's ${workload}`);
   const values = new Map<string, number>();
   for (const scenario of scenarios) {
     const row = result.rows?.find((entry) => entry.scenario === scenario);
     if (!row) throw new Error(`${label}: no ${scenario} row`);
     const headroom = row.headroom;
-    if (!headroom || !(headroom.busiest < headroom.limit))
+    // The gate needs every endpoint judged: an interval too short to measure proves nothing.
+    if (headroom?.unjudged?.length)
+      throw new Error(
+        `${label}: ${scenario} intervals too short to judge headroom for ${headroom.unjudged.join(", ")}; use a larger --gib`,
+      );
+    if (!headroom || headroom.busiest === null || !(headroom.busiest < headroom.limit))
       throw new Error(
         `${label}: ${scenario} has no endpoint headroom: ${JSON.stringify(headroom)}`,
       );

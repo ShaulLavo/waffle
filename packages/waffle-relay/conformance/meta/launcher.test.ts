@@ -1,5 +1,6 @@
-// The launcher's stop: a server that dies by a signal it was not sent has crashed, and the stop
-// fails. The TypeScript server's SIGSEGV on g5.wt.negative-origin went unnoticed without this.
+// The launcher's stop: a graceful stop must end with exit 0, a SIGKILL stop by SIGKILL. A crash or
+// a nonzero exit fails the stop. The TypeScript server's SIGSEGV on g5.wt.negative-origin went
+// unnoticed without this.
 import { afterAll, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -11,7 +12,7 @@ const binary = join(scratch, "server");
 const stub = join(import.meta.dir, "../fixtures/server-stub.ts");
 writeFileSync(binary, `#!/bin/sh\nexec "${process.execPath}" "${stub}" "$@"\n`, { mode: 0o755 });
 
-async function probe(onTerm: "exit" | "crash", signal = "SIGTERM"): Promise<unknown> {
+async function probe(onTerm: "exit" | "exit42" | "crash", signal = "SIGTERM"): Promise<unknown> {
   const child = Bun.spawn(
     [process.execPath, join(import.meta.dir, "../fixtures/launcher-probe.ts")],
     {
@@ -41,7 +42,13 @@ test("a server that exits on SIGTERM stops cleanly", async () => {
 }, 60_000);
 
 test("a server that dies by another signal after SIGTERM fails the stop", async () => {
-  expect(await probe("crash")).toEqual({ error: "server died by SIGKILL after SIGTERM" });
+  expect(await probe("crash")).toEqual({ error: "server stopped with SIGTERM ended by SIGKILL" });
+}, 60_000);
+
+test("a server that exits nonzero after SIGTERM fails the stop", async () => {
+  expect(await probe("exit42")).toEqual({
+    error: "server stopped with SIGTERM ended with exit 42",
+  });
 }, 60_000);
 
 test("a server stopped with SIGKILL reports that signal without failing", async () => {

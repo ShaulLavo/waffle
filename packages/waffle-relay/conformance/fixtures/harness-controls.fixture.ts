@@ -5,7 +5,7 @@
 import { AsyncResource } from "node:async_hooks";
 import { writeFileSync } from "node:fs";
 import { launch } from "../launcher.ts";
-import { onTeardown, row } from "../support/rows.ts";
+import { fatal, onTeardown, row } from "../support/rows.ts";
 import { sink, target } from "../support/targets.ts";
 
 const HOST = "relay.conformance.test";
@@ -20,19 +20,29 @@ if (control === "leaked-server")
     context.evidence("pid", server.pid);
   });
 
-if (control === "hung")
+if (control === "fatal-with-relay")
   row(
-    "control.hung",
-    "hangs past its cap with a server and its scratch",
+    "control.fatal-with-relay",
+    "ends the run while a server and its scratch exist",
     async (context) => {
       const destination = await target(sink);
       const server = await launch({ destinations: [destination.destination(HOST)] });
       context.carrier("websocket");
       marker(String(server.pid));
-      await new Promise(() => {});
+      fatal("control: anomaly with a live relay");
     },
-    3000,
   );
+
+if (control === "passing")
+  row("control.passing", "passes", async (context) => {
+    context.carrier("websocket");
+  });
+
+if (control === "bigint-evidence")
+  row("control.bigint-evidence", "records evidence JSON cannot serialize", async (context) => {
+    context.carrier("websocket");
+    context.evidence("count", 1n);
+  });
 
 if (control === "no-carrier") row("control.no-carrier", "records no carrier", async () => {});
 

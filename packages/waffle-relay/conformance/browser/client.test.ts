@@ -1,14 +1,17 @@
 // The published browser client (`createRelayConnect` from src/tcp-client.ts, bundled for the
 // browser) against the server under test, in headless Chromium. These rows keep the coverage the
-// old WebTransport fixture gave the shipped client: echo with half-close on each forced carrier,
+// old WebTransport fixture gave the shipped client, on each forced carrier: echo with half-close,
+// a paused reader and a backpressured writer across many windows, both slow half-close orders,
 // and rediscovery across real certificate rotations.
 import { afterAll, expect } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { launch, scratchRoot, type RunningServer, type ServerSpec } from "../launcher.ts";
+import { createHash } from "node:crypto";
+import { newSeed, payload, payloadDigest } from "../support/payload.ts";
 import { expectClean, onTeardown, row } from "../support/rows.ts";
-import { echo, target } from "../support/targets.ts";
+import { echo, paused, push, slowHalfClose, target } from "../support/targets.ts";
 import { mint } from "../support/token.ts";
 import type { Page } from "playwright";
 import { closeBrowser, wtPage } from "../support/webtransport.ts";
@@ -119,6 +122,312 @@ for (const carrier of ["webtransport", "websocket"] as const)
       );
       await server.stop();
     },
+  );
+
+/** The published client's flow counters the credit rows read (src/tcp-protocol.ts). */
+interface Counters {
+  readonly payloadReceived: number;
+  readonly consumerReleased: number;
+  readonly creditHandedToCarrier: number;
+  readonly payloadHandedToCarrier: number;
+  readonly creditApplied: number;
+  readonly sendOutstandingBytes: number;
+}
+
+/** Waits in the page until `predicate` holds over the flow's counters; returns them. */
+async function untilCounters(page: Page, predicate: string, ms = 10_000): Promise<Counters> {
+  return page.evaluate(
+    async ([predicate, ms]) => {
+      const test = new Function("c", `return ${predicate}`);
+      const flow = (window as any).flow;
+      const end = performance.now() + ms;
+      while (!test(flow.stream.counters)) {
+        if (performance.now() > end)
+          throw new Error(`${predicate} not reached: ${JSON.stringify(flow.stream.counters)}`);
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      return { ...flow.stream.counters };
+    },
+    [predicate, ms] as const,
+  );
+}
+
+const CLIENT_WINDOW = 16384;
+
+for (const carrier of ["webtransport", "websocket"] as const)
+  row(
+    `g6.client.paused-reader-${carrier}`,
+    `published client forced to ${carrier}: an unread stream holds one client window, credit follows reads`,
+    async (context) => {
+      // 64 client windows. The client returns credit for bytes its consumer read, never for bytes
+      // that merely arrived: while nobody reads, the relay may send one window and no more.
+      const size = 64 * CLIENT_WINDOW;
+      const seed = newSeed();
+      const destination = await target(push(seed, size));
+      const { page, server, token } = await setup({
+        destinations: [destination.destination(HOST)],
+        webtransport: carrier === "webtransport",
+      });
+      context.carrier(carrier);
+      await page.page.evaluate(
+        async ({ endpoint, token, host, carrier, window: windowBytes }) => {
+          const path = "/client.js";
+          const { createRelayConnect } = await import(path);
+          const relay = createRelayConnect({
+            endpoint,
+            getToken: () => token,
+            carriers: [carrier],
+            windowBytes,
+          });
+          const stream = await relay.connect({ host, port: 9000 }, new AbortController().signal);
+          await stream.writable.getWriter().close();
+          (window as any).flow = { relay, stream, reader: stream.readable.getReader() };
+        },
+        { endpoint: server.endpoint, token, host: HOST, carrier, window: CLIENT_WINDOW },
+      );
+      onTeardown(() => page.page.evaluate(() => (window as any).flow?.relay.close()));
+      await untilCounters(page.page, `c.payloadReceived >= ${CLIENT_WINDOW}`);
+      // Give a relay that wrongly got credit time to send more than the window.
+      await Bun.sleep(500);
+      const held = await untilCounters(page.page, "true");
+      context.evidence("whilePaused", held);
+      expect(held).toMatchObject({
+        payloadReceived: CLIENT_WINDOW,
+        consumerReleased: 0,
+        creditHandedToCarrier: 0,
+      });
+      const read = await page.page.evaluate(async (seed) => {
+        const flow = (window as any).flow;
+        const fill = (window as any).fillPayload;
+        let bytes = 0;
+        let mismatch = -1;
+        for (;;) {
+          const next = await flow.reader.read();
+          if (next.done) break;
+          const expected = fill(seed, bytes, new Uint8Array(next.value.length));
+          if (mismatch < 0) {
+            const at = next.value.findIndex((byte: number, i: number) => byte !== expected[i]);
+            if (at >= 0) mismatch = bytes + at;
+          }
+          bytes += next.value.length;
+        }
+        const counters = { ...flow.stream.counters };
+        await flow.relay.close();
+        return { bytes, mismatch, counters };
+      }, seed);
+      context.evidence("afterRead", read.counters);
+      expect({ bytes: read.bytes, mismatch: read.mismatch }).toEqual({ bytes: size, mismatch: -1 });
+      expect(read.counters.payloadReceived).toBe(size);
+      expect(read.counters.consumerReleased).toBe(size);
+      expect(read.counters.creditHandedToCarrier).toBeLessThanOrEqual(size);
+      await expectClean(server, [destination]);
+      expect(destination.accepted[0]!.written).toBe(size);
+      await server.stop();
+    },
+    60_000,
+  );
+
+for (const carrier of ["webtransport", "websocket"] as const)
+  row(
+    `g6.client.backpressured-writer-${carrier}`,
+    `published client forced to ${carrier}: a writer facing a paused target stops at the relay's window, then delivers every byte`,
+    async (context) => {
+      // 512 server windows: more than the window plus loopback socket buffers, so the upload
+      // cannot finish while the target is paused.
+      const serverWindow = 65536;
+      const size = 512 * serverWindow;
+      const seed = newSeed();
+      const hold = paused();
+      const destination = await target(hold);
+      const { page, server, token } = await setup({
+        destinations: [destination.destination(HOST)],
+        limits: { windowBytes: serverWindow },
+        webtransport: carrier === "webtransport",
+      });
+      context.carrier(carrier);
+      await page.page.evaluate(
+        async ({ endpoint, token, host, carrier, seed, size }) => {
+          const path = "/client.js";
+          const { createRelayConnect } = await import(path);
+          const relay = createRelayConnect({
+            endpoint,
+            getToken: () => token,
+            carriers: [carrier],
+            windowBytes: 16384,
+          });
+          const stream = await relay.connect({ host, port: 9000 }, new AbortController().signal);
+          const flow: any = { relay, stream, settled: false };
+          const writer = stream.writable.getWriter();
+          const fill = (window as any).fillPayload;
+          flow.write = (async () => {
+            for (let offset = 0; offset < size; offset += 65536)
+              await writer.write(
+                fill(seed, offset, new Uint8Array(Math.min(65536, size - offset))),
+              );
+            await writer.close();
+            flow.settled = true;
+          })();
+          flow.write.catch(() => {});
+          flow.drained = (async () => {
+            const reader = stream.readable.getReader();
+            while (!(await reader.read()).done);
+          })();
+          flow.drained.catch(() => {});
+          (window as any).flow = flow;
+        },
+        { endpoint: server.endpoint, token, host: HOST, carrier, seed, size },
+      );
+      onTeardown(() => page.page.evaluate(() => (window as any).flow?.relay.close()));
+      await untilCounters(page.page, `c.payloadHandedToCarrier >= ${serverWindow}`);
+      await Bun.sleep(500);
+      const held = await untilCounters(page.page, "true");
+      const settled = await page.page.evaluate(() => (window as any).flow.settled);
+      const queued = (await server.diagnostics()).flows.reduce(
+        (sum, flow) => sum + flow.toTargetBytes,
+        0,
+      );
+      context.evidence("whilePaused", { ...held, settled, serverQueued: queued });
+      expect(settled).toBe(false);
+      expect(held.payloadHandedToCarrier - held.creditApplied).toBeLessThanOrEqual(serverWindow);
+      expect(held.payloadHandedToCarrier).toBeLessThan(size);
+      expect(queued).toBeLessThanOrEqual(serverWindow);
+      hold.resume();
+      const done = await page.page.evaluate(async () => {
+        const flow = (window as any).flow;
+        await flow.write;
+        await flow.drained;
+        const counters = { ...flow.stream.counters };
+        await flow.relay.close();
+        return counters;
+      });
+      context.evidence("afterResume", done);
+      expect(done.payloadHandedToCarrier).toBe(size);
+      expect(done.sendOutstandingBytes).toBe(0);
+      await expectClean(server, [destination]);
+      expect(destination.accepted.map((entry) => [entry.bytes, entry.eof, entry.digest])).toEqual([
+        [size, true, payloadDigest(seed, size)],
+      ]);
+      await server.stop();
+    },
+    90_000,
+  );
+
+const SLOW_MS = 5500;
+const SLOW_BYTES = 131072;
+
+for (const carrier of ["webtransport", "websocket"] as const)
+  row(
+    `g1.client.slow-half-close-${carrier}`,
+    `published client forced to ${carrier}: both slow half-close orders deliver every byte and drain credit`,
+    async (context) => {
+      const down = newSeed();
+      const up = newSeed();
+      const destination = await target(slowHalfClose(SLOW_MS, down, SLOW_BYTES));
+      const { page, server, token } = await setup({
+        destinations: [destination.destination(HOST)],
+        webtransport: carrier === "webtransport",
+      });
+      context.carrier(carrier);
+      const results = await page.page.evaluate(
+        async ({ endpoint, token, host, carrier, down, up, ms, length }) => {
+          const path = "/client.js";
+          const { createRelayConnect } = await import(path);
+          const fill = (window as any).fillPayload;
+          const delay = (wait: number) => new Promise((resolve) => setTimeout(resolve, wait));
+          /** The first offset where `bytes`, received at `offset`, differ from trial `seed`. */
+          const mismatchAt = (seed: number, offset: number, bytes: Uint8Array) => {
+            const expected = fill(seed, offset, new Uint8Array(bytes.length));
+            const at = bytes.findIndex((byte, i) => byte !== expected[i]);
+            return at < 0 ? -1 : offset + at;
+          };
+          const run = async (order: "upload-first" | "download-first") => {
+            const relay = createRelayConnect({
+              endpoint,
+              getToken: () => token,
+              carriers: [carrier],
+              windowBytes: 16384,
+            });
+            try {
+              const stream = await relay.connect(
+                { host, port: 9000 },
+                new AbortController().signal,
+              );
+              const writer = stream.writable.getWriter();
+              const reader = stream.readable.getReader();
+              const started = performance.now();
+              const request = order === "upload-first" ? "SLOWDOWN" : "SLOWUP";
+              await writer.write(new TextEncoder().encode(request));
+              if (order === "upload-first") await writer.close();
+              const chunks: number[] = [];
+              let mismatch = -1;
+              for (;;) {
+                const next = await reader.read();
+                if (next.done) break;
+                if (order === "upload-first" && mismatch < 0)
+                  mismatch = mismatchAt(down, chunks.length, next.value);
+                for (const byte of next.value) chunks.push(byte);
+              }
+              if (order === "download-first") {
+                await delay(ms);
+                await writer.write(fill(up, 0, new Uint8Array(length)));
+                await writer.close();
+              }
+              const end = performance.now() + 4000;
+              while (stream.counters.sendOutstandingBytes && performance.now() < end)
+                await delay(5);
+              return {
+                order,
+                bytes: chunks.length,
+                text:
+                  order === "download-first"
+                    ? new TextDecoder().decode(Uint8Array.from(chunks))
+                    : "",
+                mismatch,
+                elapsedMs: performance.now() - started,
+                counters: { ...stream.counters },
+              };
+            } finally {
+              await relay.close();
+            }
+          };
+          return Promise.all([run("upload-first"), run("download-first")]);
+        },
+        {
+          endpoint: server.endpoint,
+          token,
+          host: HOST,
+          carrier,
+          down,
+          up,
+          ms: SLOW_MS,
+          length: SLOW_BYTES,
+        },
+      );
+      context.evidence("orders", results);
+      const [first, second] = results;
+      expect(first).toMatchObject({ order: "upload-first", bytes: SLOW_BYTES, mismatch: -1 });
+      expect(second).toMatchObject({ order: "download-first", bytes: 10, text: "target-fin" });
+      for (const result of results) {
+        expect(result.elapsedMs).toBeGreaterThan(SLOW_MS - 500);
+        expect(result.counters.sendOutstandingBytes).toBe(0);
+        expect(result.counters.consumerReleased).toBe(result.counters.payloadReceived);
+      }
+      await expectClean(server, [destination]);
+      const upload = createHash("sha256")
+        .update("SLOWUP")
+        .update(payload(up, SLOW_BYTES))
+        .digest("hex");
+      expect(
+        destination.accepted
+          .map((entry) => [entry.bytes, entry.eof, entry.digest])
+          .toSorted((a, b) => Number(a[0]) - Number(b[0])),
+      ).toEqual([
+        [8, true, createHash("sha256").update("SLOWDOWN").digest("hex")],
+        [6 + SLOW_BYTES, true, upload],
+      ]);
+      await server.stop();
+    },
+    60_000,
   );
 
 row(

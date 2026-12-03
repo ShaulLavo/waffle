@@ -3,6 +3,8 @@
 // resources in $STUB_DIR/state.json (kind, name, ID, labels), so inspect, create, list and rm agree.
 //   STUB_EXISTING  comma kind:name pairs that exist from the start, owned by another run
 //   STUB_OWNED     comma kind:name@owner entries that exist from the start with that owner label
+//   STUB_NETWORKS  comma name=subnet networks of another run that exist from the start; only these
+//                  appear in an unfiltered `network ls`, and `network inspect` prints their subnet
 //   STUB_RACE      comma kind:name pairs another run creates just before this run's create of the
 //                  same name, which then fails with a name conflict (a race after preflight)
 //   STUB_FAIL      `;`-separated `prefix::message` pairs ("run -d::stub: no run"): a call whose
@@ -16,6 +18,7 @@ interface Resource {
   readonly name: string;
   readonly id: string;
   readonly labels: readonly string[];
+  readonly subnet?: string;
 }
 
 const dir = process.env.STUB_DIR!;
@@ -47,7 +50,16 @@ const state: Resource[] = existsSync(file)
   ? JSON.parse(readFileSync(file, "utf8"))
   : pairs(process.env.STUB_EXISTING)
       .map(([kind, name]) => foreign(kind, name))
-      .concat((process.env.STUB_OWNED ?? "").split(",").filter(Boolean).map(owned));
+      .concat((process.env.STUB_OWNED ?? "").split(",").filter(Boolean).map(owned))
+      .concat(
+        (process.env.STUB_NETWORKS ?? "")
+          .split(",")
+          .filter(Boolean)
+          .map((entry) => {
+            const [name, subnet] = entry.split("=") as [string, string];
+            return { ...foreign("network", name), subnet };
+          }),
+      );
 const save = () => writeFileSync(file, JSON.stringify(state));
 save();
 
@@ -114,17 +126,27 @@ function matches(entry: Resource, filter: string): boolean {
 
 function list(kind: Resource["kind"]): void {
   const filter = flag("--filter");
-  // Unfiltered `network ls` lists nothing, so the subnet check sees no networks.
-  if (!filter) return;
+  // Unfiltered, only networks with a subnet are listed: the subnet check reads those.
+  if (!filter) {
+    for (const entry of state)
+      if (entry.kind === kind && entry.subnet) process.stdout.write(entry.id + "\n");
+    return;
+  }
   for (const entry of state)
     if (entry.kind === kind && matches(entry, filter)) process.stdout.write(entry.id + "\n");
 }
 
-/** `inspect`: exit 1 when missing; with --format, print the owner label's value. */
+/** `inspect`: exit 1 when missing; with --format, print the subnet or the owner label's value. */
 function inspect(kind: string): void {
-  const found = find(args.at(-1)!);
+  // The reference is the one argument that is neither --format nor its value, in either order.
+  const rest = args.slice(2);
+  const at = rest.indexOf("--format");
+  const ref = rest.find((_, index) => at < 0 || (index !== at && index !== at + 1))!;
+  const found = find(ref);
   if (found?.kind !== kind) process.exit(1);
   if (!flag("--format")) process.exit(0);
+  if (flag("--format")!.includes(".IPAM"))
+    return void process.stdout.write(`${found.subnet ?? ""}\n`);
   const owner = found.labels.find((label) => label.startsWith("relay-conformance.owner="));
   process.stdout.write((owner?.slice("relay-conformance.owner=".length) ?? "") + "\n");
 }
