@@ -43,9 +43,12 @@ import {
 import { diskfsEffectiveBlockLimit } from "./block-budget.js";
 import {
   encodeDiskfsCommitRoot,
+  openEpoch,
   publishDiskfsCommitRootBarrier,
   writeDiskfsCommitData,
+  type CommitBarrier,
   type DiskfsCommitRoot,
+  type Epoch,
 } from "./commit-root.js";
 import { crc32 } from "./crc32.js";
 import type { ExtentDisk, ExtentWriteBatchItem } from "./disk.js";
@@ -148,41 +151,6 @@ interface CommittedSnapshot {
   readonly roots: DiskfsRoots;
   readonly openOrphanCount: number;
   readonly persistedStageCount: number;
-}
-
-/**
- * One working epoch: the mutations applied between two freezes. Its outcome settles once, with the
- * receipt of the root that contains it, or with an error when it rolls back or its barrier fails.
- */
-interface Epoch {
-  readonly outcome: Promise<CommitReceipt>;
-  readonly resolve: (receipt: CommitReceipt) => void;
-  readonly reject: (error: unknown) => void;
-  /** Resolves when the epoch stops being the working epoch: frozen or discarded. */
-  readonly retired: Promise<void>;
-  readonly retire: () => void;
-}
-
-function openEpoch(): Epoch {
-  let resolve!: (receipt: CommitReceipt) => void;
-  let reject!: (error: unknown) => void;
-  let retire!: () => void;
-  const outcome = new Promise<CommitReceipt>((res, rej) => {
-    resolve = res;
-    reject = rej;
-  });
-  const retired = new Promise<void>((res) => {
-    retire = res;
-  });
-  // A rolled-back epoch nobody synced is not an unhandled failure.
-  outcome.catch(() => undefined);
-  return { outcome, resolve, reject, retired, retire };
-}
-
-/** A frozen epoch whose root barrier is in flight. Mutations keep running while it waits. */
-interface CommitBarrier {
-  readonly epoch: Epoch;
-  readonly receipt: CommitReceipt;
 }
 
 type SyncStep =

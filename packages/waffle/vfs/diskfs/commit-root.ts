@@ -1,4 +1,4 @@
-import { BLOCK_SIZE } from "../types.js";
+import { BLOCK_SIZE, type CommitReceipt } from "../types.js";
 import { crc32 } from "./crc32.js";
 import type { ExtentDisk, ExtentWriteBatchItem } from "./disk.js";
 import {
@@ -114,4 +114,39 @@ export function publishDiskfsCommitRootBarrier(
     return disk.publishRoot(commitSequence, root.targetSlot, root.slotBytes, carried);
   }
   return disk.publishRoot(commitSequence, root.targetSlot, root.slotBytes);
+}
+
+/**
+ * One working epoch: the mutations applied between two freezes. Its outcome settles once, with the
+ * receipt of the root that contains it, or with an error when it rolls back or its barrier fails.
+ */
+export interface Epoch {
+  readonly outcome: Promise<CommitReceipt>;
+  readonly resolve: (receipt: CommitReceipt) => void;
+  readonly reject: (error: unknown) => void;
+  /** Resolves when the epoch stops being the working epoch: frozen or discarded. */
+  readonly retired: Promise<void>;
+  readonly retire: () => void;
+}
+
+export function openEpoch(): Epoch {
+  let resolve!: (receipt: CommitReceipt) => void;
+  let reject!: (error: unknown) => void;
+  let retire!: () => void;
+  const outcome = new Promise<CommitReceipt>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  const retired = new Promise<void>((res) => {
+    retire = res;
+  });
+  // A rolled-back epoch nobody synced is not an unhandled failure.
+  outcome.catch(() => undefined);
+  return { outcome, resolve, reject, retired, retire };
+}
+
+/** A frozen epoch whose root barrier is in flight. Mutations keep running while it waits. */
+export interface CommitBarrier {
+  readonly epoch: Epoch;
+  readonly receipt: CommitReceipt;
 }

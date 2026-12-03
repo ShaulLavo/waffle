@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { BLOCK_SIZE, Errno, VfsEngine, VfsErrnoError } from "../vfs/index.js";
+import { BLOCK_SIZE, Errno, VfsEngine, VfsErrnoError, type ErrnoCode } from "../vfs/index.js";
 import { DiskfsDriver, FaultingMemoryDisk } from "../vfs/diskfs/index.js";
 import type { ExtentWriteBatchItem } from "../vfs/diskfs/disk.js";
 import { VfsKernelWorkerHost } from "../vfs/worker/kernel-worker.js";
@@ -119,7 +119,7 @@ function track<T>(promise: Promise<T>): {
   return { settled: () => done, promise };
 }
 
-async function errnoOf(promise: Promise<unknown>): Promise<string | undefined> {
+async function errnoOf(promise: Promise<unknown>): Promise<ErrnoCode | undefined> {
   try {
     await promise;
     return undefined;
