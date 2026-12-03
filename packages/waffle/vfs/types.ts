@@ -108,6 +108,9 @@ export interface CallerContext {
   readonly signal?: AbortSignal;
 }
 
+export const DEFAULT_GUEST_UID = 1000;
+export const DEFAULT_GUEST_GID = 1000;
+
 export const ROOT_CALLER: CallerContext = Object.freeze({
   pid: 1,
   uid: 0,
