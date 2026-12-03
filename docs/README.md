@@ -60,3 +60,4 @@ Start with [Getting started](getting-started.md) to run your first WASI program 
   - [004. Load the process service on first spawn](adr/004-load-the-process-service-on-first-spawn.md)
   - [005. Lazy Rust WebAssembly network module](adr/005-lazy-rust-wasm-network.md)
   - [006. Outbound TCP through an injected connector](adr/006-outbound-tcp-through-an-injected-connector.md)
+  - [007. Native relay server](adr/007-native-relay-server.md)

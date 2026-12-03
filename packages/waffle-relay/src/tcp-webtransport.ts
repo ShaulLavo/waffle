@@ -98,7 +98,10 @@ export class WebTransportCarrier {
         session.transport.closed,
       );
       channel = framed.channel;
-      // Once submitted, remote target admission is ambiguous. This connect must never replay.
+      // The probe deadline bounds carrier setup only. Once the header is handed off, the relay
+      // owns the target dial, admission is ambiguous and this connect must never replay, so only
+      // the caller's connect deadline applies.
+      clearTimeout(timer);
       admitted = true;
       await cancellable(
         channel.writer.write(
@@ -109,9 +112,11 @@ export class WebTransportCarrier {
             window: options.windowBytes,
           }),
         ),
-        signal,
+        options.signal,
       );
-      const reply = parseReply(await cancellable(channel.header(MAX_OPEN_BYTES, true), signal));
+      const reply = parseReply(
+        await cancellable(channel.header(MAX_OPEN_BYTES, true), options.signal),
+      );
       replied = true;
       if (!reply.ok) {
         if (channel.bufferedBytes) throw new RelayConnectError("ECONNRESET");

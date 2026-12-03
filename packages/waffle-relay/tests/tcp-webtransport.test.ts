@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { createRelayConnect } from "../src/tcp-client.js";
+import { createRelayConnect, type RelayConnectOptions } from "../src/tcp-client.js";
 import { encodeOpenHeader, parseOpen, OpenHeaderDecoder } from "../src/tcp-protocol.js";
 import { nativeResetCode, nativeResetReason } from "../src/webtransport-native.js";
 import type { WebTransportFactory, WebTransportLike } from "../src/tcp-webtransport.js";
@@ -7,10 +7,18 @@ import type { ClientWebSocket } from "../src/tcp-websocket.js";
 
 const target = { host: "echo.example", port: 80 };
 const remote = { address: "8.8.8.8", port: 80, family: "IPv4" } as const;
-function mockStream(reply = encodeOpenHeader({ v: 1, ok: true, remote, window: 262144 })) {
+const okReply = () => encodeOpenHeader({ v: 1, ok: true, remote, window: 262144 });
+function mockStream(reply = okReply(), replyDelayMs = 0) {
   let output: ReadableByteStreamController;
   const headers: unknown[] = [];
   const decoder = new OpenHeaderDecoder();
+  const sendReply = () => {
+    try {
+      for (const byte of reply) output.enqueue(Uint8Array.of(byte));
+    } catch {
+      // The client already reset this stream; a late reply has nowhere to go.
+    }
+  };
   const readable = new ReadableStream<Uint8Array>({
     type: "bytes",
     start(controller) {
@@ -23,7 +31,8 @@ function mockStream(reply = encodeOpenHeader({ v: 1, ok: true, remote, window: 2
       const header = decoder.push(bytes);
       if (!header) return;
       headers.push(parseOpen(header.header));
-      for (const byte of reply) output.enqueue(Uint8Array.of(byte));
+      if (replyDelayMs) setTimeout(sendReply, replyDelayMs);
+      else sendReply();
     },
   });
   return { readable, writable, headers, output: () => output! };
@@ -31,6 +40,7 @@ function mockStream(reply = encodeOpenHeader({ v: 1, ok: true, remote, window: 2
 function fixture(
   factory: WebTransportFactory,
   config: unknown = { v: 1, webtransport: { url: "https://127.0.0.1:4433/v1/tcp/wt" } },
+  limits: Pick<RelayConnectOptions, "carriers" | "connectTimeoutMs"> = {},
 ) {
   let sockets = 0;
   let discoveries = 0;
@@ -56,6 +66,7 @@ function fixture(
     };
   };
   const relay = createRelayConnect({
+    ...limits,
     endpoint: "https://relay.example/",
     getToken: () => "page-only-token",
     webTransport: factory,
@@ -231,3 +242,114 @@ test("a rejected native handshake closes cleanly after WebSocket fallback", asyn
     await run.relay.close().catch(() => {});
   }
 });
+
+function countedSession(stream: ReturnType<typeof mockStream>) {
+  const counts = { sessions: 0, streams: 0 };
+  const factory: WebTransportFactory = () => {
+    counts.sessions++;
+    const live = session(stream);
+    return {
+      ...live,
+      createBidirectionalStream: () => {
+        counts.streams++;
+        return live.createBidirectionalStream();
+      },
+    };
+  };
+  return { factory, counts };
+}
+async function headerSubmitted(stream: ReturnType<typeof mockStream>): Promise<void> {
+  while (!stream.headers.length) await new Promise((resolve) => setTimeout(resolve, 1));
+}
+
+test("a forced WebTransport carrier setup that never becomes ready fails within the probe bound", async () => {
+  for (const phase of ["session", "stream"]) {
+    const run = fixture(
+      () => ({
+        ready: phase === "session" ? new Promise<void>(() => {}) : Promise.resolve(),
+        closed: Promise.resolve(),
+        createBidirectionalStream: () => new Promise(() => {}),
+        close() {},
+      }),
+      undefined,
+      { carriers: ["webtransport"] },
+    );
+    const started = Date.now();
+    try {
+      await expect(run.relay.connect(target, new AbortController().signal)).rejects.toHaveProperty(
+        "code",
+        "ENETUNREACH",
+      );
+      expect(Date.now() - started).toBeLessThan(3600);
+      expect(run.sockets()).toBe(0);
+    } finally {
+      await run.relay.close();
+    }
+  }
+}, 9000);
+
+test("a target dial longer than three seconds still opens over WebTransport", async () => {
+  const stream = mockStream(okReply(), 3500);
+  const { factory, counts } = countedSession(stream);
+  const run = fixture(factory);
+  const started = Date.now();
+  try {
+    const connection = await run.relay.connect(target, new AbortController().signal);
+    expect(Date.now() - started).toBeGreaterThanOrEqual(3500);
+    expect(connection.remote).toEqual(remote);
+    expect(run.relay.carrier).toBe("webtransport");
+    expect(stream.headers.length).toBe(1);
+    expect(counts).toEqual({ sessions: 1, streams: 1 });
+    expect(run.sockets()).toBe(0);
+  } finally {
+    await run.relay.close();
+  }
+}, 9000);
+
+test("a target timeout after the probe bound maps to ETIMEDOUT without a WebSocket", async () => {
+  const denied = mockStream(encodeOpenHeader({ v: 1, ok: false, code: "target-timeout" }), 3500);
+  const replied = fixture(countedSession(denied).factory);
+  try {
+    await expect(
+      replied.relay.connect(target, new AbortController().signal),
+    ).rejects.toHaveProperty("code", "ETIMEDOUT");
+    expect(denied.headers.length).toBe(1);
+    expect(replied.sockets()).toBe(0);
+  } finally {
+    await replied.relay.close();
+  }
+  const silent = mockStream(new Uint8Array());
+  const deadline = fixture(countedSession(silent).factory, undefined, { connectTimeoutMs: 4000 });
+  const started = Date.now();
+  try {
+    await expect(
+      deadline.relay.connect(target, new AbortController().signal),
+    ).rejects.toHaveProperty("code", "ETIMEDOUT");
+    expect(Date.now() - started).toBeGreaterThanOrEqual(3900);
+    expect(silent.headers.length).toBe(1);
+    expect(deadline.sockets()).toBe(0);
+  } finally {
+    await deadline.relay.close();
+  }
+}, 15000);
+
+test("a failure after the open header is handed off never dials again or falls back", async () => {
+  for (const delay of [0, 3500]) {
+    const stream = mockStream(new Uint8Array());
+    const { factory, counts } = countedSession(stream);
+    const run = fixture(factory);
+    try {
+      const opening = run.relay.connect(target, new AbortController().signal);
+      void opening.catch(() => {});
+      await headerSubmitted(stream);
+      await new Promise((resolve) => setTimeout(resolve, delay));
+      stream.output().error(new Error("relay stream lost"));
+      await expect(opening).rejects.toHaveProperty("code", "ECONNRESET");
+      expect(stream.headers.length).toBe(1);
+      expect(counts).toEqual({ sessions: 1, streams: 1 });
+      expect(run.sockets()).toBe(0);
+    } finally {
+      await run.relay.close();
+    }
+  }
+}, 15000);
