@@ -475,15 +475,25 @@ export class DiskfsDriver implements FilesystemDriver {
   async apply(_context: CallerContext, tx: PreparedMutation): Promise<AppliedMutation> {
     this.assertAdmissible();
     return this.runSerializedCommit(async () => {
-      this.assertWritable();
-      const run = () => this.withOpRollback(() => applyDiskfsMutation(this.mutationHost(), tx));
       try {
-        return await run();
+        return await this.applyMutation(tx);
       } catch (error) {
         if (!(await this.gcSchedule?.collectBeforeRetry(error))) throw error;
       }
-      return run();
+      return this.applyMutation(tx);
     });
+  }
+
+  private applyMutation(tx: PreparedMutation): Promise<AppliedMutation> {
+    const apply = () => {
+      this.assertWritable();
+      return this.withOpRollback(() => applyDiskfsMutation(this.mutationHost(), tx));
+    };
+    const prior = tx.kind === "write" ? tx.afterWrite : undefined;
+    if (prior && prior !== this.working.outcome && prior !== this.barrier?.epoch.outcome) {
+      return prior.then(apply);
+    }
+    return apply();
   }
 
   private mutationHost(): DiskfsMutationHost {
@@ -495,6 +505,7 @@ export class DiskfsDriver implements FilesystemDriver {
       allocEntrySeq: () => this.allocIncarnation(),
       nextMutationSeq: () => ++this.mutationSeq,
       currentMutationSeq: () => this.mutationSeq,
+      writeWatermark: this.working.outcome,
       markDirty: () => {
         this.dirty = true;
       },
@@ -517,27 +528,26 @@ export class DiskfsDriver implements FilesystemDriver {
 
   /**
    * Single commit coordinator. Freezes the dirty epoch on the commit chain, then waits for its
-   * root barrier off the chain, so mutations keep running while storage flushes. Resolves only
-   * once a barrier covering every mutation applied before this call reached the chain has landed.
+   * root barrier off the chain, so mutations keep running while storage flushes. A concrete write
+   * waits for its own epoch. A whole-volume sync picks its target when it reaches the chain.
    */
-  async sync(_throughMutation: bigint): Promise<CommitReceipt> {
-    this.assertSyncable();
-    if (this.readOnlyDriver) {
-      return {
-        kind: "durable",
-        volume: this.volumeId,
-        commit: this.commitSequence,
-        throughMutation: this.mutationSeq,
-      };
+  async sync(
+    _throughMutation: bigint,
+    writeWatermark?: Promise<CommitReceipt>,
+  ): Promise<CommitReceipt> {
+    if (writeWatermark && writeWatermark !== this.working.outcome) {
+      return this.awaitEpoch(writeWatermark);
     }
+    if (!writeWatermark) this.assertSyncable();
+    if (this.readOnlyDriver) return this.durableReceipt();
     const rollbacksAtCall = this.rollbacks;
-    let target: Epoch | undefined;
+    let target: Epoch | undefined = writeWatermark && this.working;
     for (;;) {
       const pending = target;
       const turn = this.runSerializedCommit(() => this.syncStep(rollbacksAtCall, pending));
       const step = await this.unlessRetired(turn, pending);
       if (step.kind === "done") return step.receipt;
-      if (step.kind === "join") return this.awaitEpoch(step.epoch);
+      if (step.kind === "join") return this.awaitEpoch(step.epoch.outcome);
       target = step.target;
       // Wake when the barrier ahead settles, or as soon as another turn freezes the target.
       await Promise.race([step.barrier.epoch.outcome.catch(() => undefined), step.target.retired]);
@@ -601,9 +611,9 @@ export class DiskfsDriver implements FilesystemDriver {
    * Off the chain. A failed barrier still needs its rollback, which runs on the chain before the
    * caller sees the error; an epoch a pre-barrier failure discarded has already rolled back.
    */
-  private async awaitEpoch(epoch: Epoch): Promise<CommitReceipt> {
+  private async awaitEpoch(outcome: Promise<CommitReceipt>): Promise<CommitReceipt> {
     try {
-      return await epoch.outcome;
+      return await outcome;
     } catch (err) {
       if (this.faultRollbackPending) {
         await this.runSerializedCommit(async () => this.rollbackIfFaulted());
