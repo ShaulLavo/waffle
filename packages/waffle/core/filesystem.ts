@@ -66,6 +66,8 @@ export interface FileStat {
   ctime: FileTime;
   /** Absent means unsupported, not mode zero. */
   mode?: number;
+  /** True only for procfs's own `/proc/self` symlink, never a user symlink. */
+  readonly procSelf?: true;
 }
 export interface RetainIntent {
   readonly access: "read" | "write" | "readwrite";
