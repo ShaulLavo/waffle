@@ -51,6 +51,7 @@ import {
   rejectLegacyOpfsWorkspace,
 } from "./legacy-format.js";
 import { diskTarget, lockWorkspaceDisk } from "./disk-open.js";
+import { lookupPath, readlinkPath } from "./path-metadata.js";
 import {
   UnsupportedFormatError,
   type HostResolvedPath,
@@ -543,16 +544,14 @@ export class VfsKernelWorkerHost {
         await this.renamePath(req.from, req.to);
         return { response: { id: req.id, ok: true } };
       }
-      case "readdir": {
-        const entries = await this.readdirPath(req.path);
-        return { response: { id: req.id, ok: true, result: entries } };
-      }
+      case "lookup":
+        return ok(req.id, await lookupPath(this.engine, req.path));
       case "listFiles": {
         const files = await this.listFilesRecursive(req.path);
         return { response: { id: req.id, ok: true, result: files } };
       }
       case "readlink": {
-        const target = await this.readlinkPath(req.path);
+        const target = await readlinkPath(this.engine, req.path);
         return { response: { id: req.id, ok: true, result: target } };
       }
       case "resolvePath": {
@@ -772,13 +771,20 @@ export class VfsKernelWorkerHost {
     this.config = config;
     if (config.tmpfsBytes !== undefined) this.tmpfsBudget = new TmpfsBudget(config.tmpfsBytes);
     const mounts = config.mounts.length > 0 ? config.mounts : defaultMounts();
-    for (const spec of mounts) {
-      await this.mountOne(spec, config);
+    try {
+      for (const spec of mounts) {
+        await this.mountOne(spec, config);
+      }
+      if (!mounts.some((m) => m.at === "/tmp")) {
+        await this.mkdirPath("/tmp", true, 0o1777).catch(() => {});
+      }
+      if (this.startupLoss) throw this.startupLoss;
+    } catch (error) {
+      if (!this.startupLoss) throw error;
+      // A lost OPFS I/O Worker ends startup: every workspace it mounted lets go now.
+      await this.closeDisks();
+      throw this.startupLoss;
     }
-    if (!mounts.some((m) => m.at === "/tmp")) {
-      await this.mkdirPath("/tmp", true, 0o1777).catch(() => {});
-    }
-    if (this.startupLoss) throw this.startupLoss;
     this.initialized = true;
   }
 
@@ -842,7 +848,6 @@ export class VfsKernelWorkerHost {
         openSignal,
         "Diskfs open cancelled",
       );
-      if (spec.at === "/") this.rootBackend = target.backend;
       // The page's OPFS I/O Worker serves only a root whose storage resolved to OPFS.
       if (target.backend !== "opfs") {
         spec.opfsPort?.close();
@@ -877,6 +882,8 @@ export class VfsKernelWorkerHost {
         throw new VfsErrnoError(Errno.ECANCELED, "VFS Kernel Worker disposed");
       }
       const info = await this.attachDiskfs(spec, driver);
+      // The canonical mount point: `//` is the root too.
+      if (info.at.length === 1 && info.at[0] === 0x2f) this.rootBackend = target.backend;
       this.mountedDisks.push({ workspace, driver, closeDisk: opened.close });
       this.serveTakeover();
       return info;
@@ -953,8 +960,13 @@ export class VfsKernelWorkerHost {
       lost.abort(error);
       disk?.fail(error);
       this.retireIoWorker(io.worker);
-      if (this.initialized) this.reportOwnerLost(error.message);
-      else this.startupLoss ??= error;
+      if (this.initialized) {
+        this.reportOwnerLost(error.message);
+        return;
+      }
+      // A startup mount still waiting on a workspace lock fails with the same EIO.
+      this.startupLoss ??= error;
+      this.lifetime.abort(error);
     };
     io.worker?.addEventListener("error", onLost);
     io.worker?.addEventListener("messageerror", onLost);
@@ -1387,16 +1399,14 @@ export class VfsKernelWorkerHost {
     }
   }
 
-  private async readdirPath(
-    path: string,
-  ): Promise<readonly { name: string; ino: bigint; kind: string }[]> {
+  private async readdirPath(path: string): Promise<readonly { name: string; kind: string }[]> {
     const root = await this.engine.openRoot(encodeBytePath(path), {}, ROOT_CALLER);
     const dec = new TextDecoder();
-    const out: { name: string; ino: bigint; kind: string }[] = [];
+    const out: { name: string; kind: string }[] = [];
     try {
       for await (const page of root.readdir(".", { pageEntries: 256 })) {
         for (const entry of page) {
-          out.push({ name: dec.decode(entry.name), ino: entry.ino, kind: entry.kind });
+          out.push({ name: dec.decode(entry.name), kind: entry.kind });
         }
       }
       return out;
@@ -1506,18 +1516,8 @@ export class VfsKernelWorkerHost {
     const parent = await canonical(path.slice(0, slash) || "/");
     const resolved = `${parent === "/" ? "" : parent}/${path.slice(slash + 1)}`;
     if (stat.kind === "symlink")
-      return { path: resolved, kind: "symlink", target: await this.readlinkPath(resolved) };
+      return { path: resolved, kind: "symlink", target: await readlinkPath(this.engine, resolved) };
     return { path: resolved, kind: stat.kind === "socket" ? "socket" : "file" };
-  }
-
-  private async readlinkPath(path: string): Promise<string> {
-    const parent = await this.engine.openParentRootForPath(encodeBytePath(path), ROOT_CALLER);
-    try {
-      const bytes = await parent.parentRoot.readlink(parent.leaf);
-      return new TextDecoder().decode(bytes);
-    } finally {
-      await parent.parentRoot.close();
-    }
   }
 
   private async symlinkPath(target: string, path: string): Promise<void> {

@@ -189,6 +189,19 @@ test("create then mount opens the created volume, and the data reaches workspace
   await session.close();
 });
 
+test("an IndexedDB workspace mounted at // is the root, and vfs.storage reports it", async () => {
+  withBrowserStorage();
+  const { id } = await createBrowserWorkspacesApi().create({ name: "slashes" });
+  const fs = new SharedFilesystem({
+    storage: "opfs",
+    mounts: [{ at: "//", type: "diskfs", workspace: id }],
+    worker: () => new (kernelWorkerClass())() as unknown as Worker,
+  });
+  cleanup.push(() => fs.dispose());
+  await fs.ready();
+  expect(fs.vfs.storage).toBe("indexeddb");
+});
+
 test("the mount reads the catalog under the workspace lock and keeps it while mounted", async () => {
   const { idb, locks } = withBrowserStorage();
   const workspaces = createBrowserWorkspacesApi();
@@ -320,5 +333,7 @@ test("an OPFS worker failure, early, mid-probe or late, ends only a root whose d
     },
     // A failure while the legacy probe waits in getDirectory() fails startup and frees the lock.
     opfsMidProbe: { entered: true, lockHeldInProbe: true, ready: Errno.EIO, lockHeldAfter: false },
+    // A startup mount still waiting on a lock fails too, and the root lets go of its lease.
+    opfsLostWhileStartupWaits: { settled: Errno.EIO, rootLeaseHeld: false },
   });
 });

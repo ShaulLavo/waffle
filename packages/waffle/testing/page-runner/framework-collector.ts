@@ -1,4 +1,9 @@
-import { reportingFailure, type HostReply } from "./report-control.js";
+import {
+  reportingDetail,
+  reportingFailure,
+  reportingFailureDetail,
+  type HostReply,
+} from "./report-control.js";
 import { randomUUID } from "node:crypto";
 import { ObservationClosed } from "./collector.js";
 import { record } from "./protocol.js";
@@ -268,13 +273,14 @@ export class FrameworkCollector {
       body.doc !== document.doc ||
       body.kind !== "heartbeat" ||
       body.role !== document.kind ||
-      !reportingFailure(body.failure)
+      !reportingFailure(body.failure) ||
+      !reportingDetail(body.detail)
     )
       throw new Error("Malformed framework heartbeat");
     document.heartbeatAt = performance.now();
     if (body.failure !== null && !this.reportingFailed.has(document)) {
       this.reportingFailed.add(document);
-      this.fail("page-reporting", body.failure);
+      this.fail("page-reporting", reportingFailureDetail(body.failure, body.detail));
     }
     return this.reply();
   }

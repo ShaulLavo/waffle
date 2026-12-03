@@ -260,7 +260,10 @@ export class DiskfsAllocator {
     }
     this.serializingMetadata = false;
     this.commitScratchBlocks = [];
-    this.dirtyTrees = false;
+    // The snapshot may predate tree changes the working epoch still needs (an op rollback
+    // inside a dirty epoch), and restoring may move cursors or exclude pinned blocks: the next
+    // commit always reserializes the allocator trees.
+    this.dirtyTrees = true;
   }
 
   private mergeExtentCursors(
