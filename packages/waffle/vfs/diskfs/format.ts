@@ -30,6 +30,43 @@ export interface BlockAddress {
   readonly block: number; // 0..2047
 }
 
+/**
+ * Bytes a caller may read but not write or alias. The B-tree lends its cached entry bytes without
+ * copying, and revision pins share those cached nodes, so a write would corrupt both. There is no
+ * `buffer`, no mutator and no callback that would hand out the underlying array. Use `readView`
+ * to decode and `copyBytes` for an owned copy.
+ *
+ * Scope: this stops accidental writes by our own code at compile time. It does not try to stop a
+ * deliberate escape (`instanceof`/`ArrayBuffer.isView` narrowing, assignment to a writable index
+ * signature, or a hand-built look-alike object); TypeScript cannot express that ownership and the
+ * only producers are the B-tree's own cached Uint8Arrays.
+ */
+export interface ReadonlyBytes {
+  readonly byteLength: number;
+  readonly [index: number]: number;
+}
+
+/** The DataView getters decoders need. The view's buffer and setters stay out of reach. */
+export interface ReadonlyByteView {
+  getUint16(offset: number, littleEndian?: boolean): number;
+  getUint32(offset: number, littleEndian?: boolean): number;
+  getBigUint64(offset: number, littleEndian?: boolean): bigint;
+}
+
+/** Read lent bytes without copying them. Lent bytes are always a Uint8Array underneath. */
+export function readView(bytes: ReadonlyBytes): ReadonlyByteView {
+  const array = bytes as Uint8Array;
+  return new DataView(array.buffer, array.byteOffset, array.byteLength);
+}
+
+/**
+ * An owned copy of lent bytes, optionally a `[start, end)` range. The Uint8Array constructor always copies, even when the lent array
+ * is a Node `Buffer`, whose `slice()` would return a view into the cache instead.
+ */
+export function copyBytes(bytes: ReadonlyBytes, start?: number, end?: number): Uint8Array {
+  return new Uint8Array((bytes as Uint8Array).subarray(start, end));
+}
+
 export interface PhysicalRef {
   readonly pbn: bigint;
   readonly incarnation: bigint;

@@ -26,6 +26,8 @@ export interface PinDiskRevisionInput {
   readonly pendingBlocks: ReadonlyMap<bigint, Uint8Array>;
   readonly minAllocatedBlocks: bigint;
   readonly minHighWaterMark: bigint;
+  /** The volume's live tree. The pin borrows its identity-matched decoded nodes. */
+  readonly liveTree: CowBTree;
   readRawBlock(pbn: bigint, pinnedPending: ReadonlyMap<bigint, Uint8Array>): Promise<Uint8Array>;
 }
 
@@ -45,7 +47,7 @@ export function pinDiskRevision(input: PinDiskRevisionInput): PinnedDiskRevision
       },
       nextIncarnation: () => 0n,
     },
-    { maxCachedPages: 32 },
+    { maxCachedPages: 32, borrowFrom: input.liveTree },
   );
   const { node } = input;
   return {

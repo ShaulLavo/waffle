@@ -1361,4 +1361,106 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
       expect(rootCount).toBeLessThanOrEqual(2);
     }
   });
+
+  test("OpfsIoWorkerEngine retries sync-handle lock errors only inside the open's handoff window", async () => {
+    const lockError = (name: string) => new DOMException(`${name} while handing off`, name);
+    const errorsByFile = new Map<string, Error[]>([
+      ["meta", [lockError("InvalidStateError"), lockError("NoModificationAllowedError")]],
+      ["e0", [lockError("InvalidStateError"), lockError("NotReadableError")]],
+      ["e1", [new DOMException("Permission denied", "NotAllowedError")]],
+      ["e2", [lockError("InvalidStateError")]],
+    ]);
+    const attempts = new Map<string, number>();
+    let openHandles = 0;
+    const makeHandle = () => {
+      openHandles++;
+      return {
+        getSize: () => BLOCK_SIZE,
+        read: (buf: Uint8Array) => buf.byteLength,
+        write: (buf: Uint8Array) => buf.byteLength,
+        flush: () => {},
+        truncate: () => {},
+        close: () => {
+          openHandles--;
+        },
+      };
+    };
+    const dirMock = {
+      getDirectoryHandle: async () => dirMock,
+      getFileHandle: async (fileName: string) => ({
+        createSyncAccessHandle: async () => {
+          attempts.set(fileName, (attempts.get(fileName) ?? 0) + 1);
+          const nextErr = errorsByFile.get(fileName)?.shift();
+          if (nextErr && fileName === "e3") setTimeout(() => (now += 30), 0);
+          if (nextErr) throw nextErr;
+          return makeHandle();
+        },
+      }),
+    };
+    let now = 0;
+    const origNavigator = globalThis.navigator;
+    const origPerformance = globalThis.performance;
+    Object.defineProperty(globalThis, "navigator", {
+      configurable: true,
+      value: { storage: { getDirectory: async () => dirMock } },
+    });
+    Object.defineProperty(globalThis, "performance", {
+      configurable: true,
+      value: { now: () => now },
+    });
+    const open = (id: number, incarnation: number) =>
+      io.handle({
+        id,
+        incarnation,
+        kind: "open",
+        dirName: "retry-vol",
+        create: true,
+        readOnly: false,
+        maxHandles: 4,
+      });
+    const io = new OpfsIoWorkerEngine();
+    try {
+      expect((await open(1, 1)).response.ok).toBe(true);
+      expect(attempts.get("meta")).toBe(3);
+
+      const read0 = await io.handle({ id: 2, incarnation: 1, kind: "read", extent: 0, block: 0 });
+      expect(read0.response.ok).toBe(true);
+      expect(attempts.get("e0")).toBe(3);
+
+      // Errors other than lock errors fail on the first attempt.
+      const read1 = await io.handle({ id: 3, incarnation: 1, kind: "read", extent: 1, block: 0 });
+      expect(read1.response.ok).toBe(false);
+      expect(attempts.get("e1")).toBe(1);
+
+      // After the handoff window, a lock error on a later extent fails on the first attempt.
+      now += 1_000;
+      const read2 = await io.handle({ id: 4, incarnation: 1, kind: "read", extent: 2, block: 0 });
+      expect(read2.response.ok).toBe(false);
+      expect(attempts.get("e2")).toBe(1);
+
+      await io.handle({ id: 5, incarnation: 1, kind: "close" });
+      expect(openHandles).toBe(0);
+
+      // A new open starts a new handoff window.
+      errorsByFile.set("meta", [lockError("InvalidStateError")]);
+      expect((await open(6, 2)).response.ok).toBe(true);
+      expect(attempts.get("meta")).toBe(5);
+
+      // A window that expires while the retry sleeps is not retried after the sleep.
+      now += 995;
+      errorsByFile.set("e3", [lockError("InvalidStateError")]);
+      const read3 = await io.handle({ id: 8, incarnation: 2, kind: "read", extent: 3, block: 0 });
+      expect(read3.response.ok).toBe(false);
+      expect(attempts.get("e3")).toBe(1);
+
+      await io.handle({ id: 7, incarnation: 2, kind: "close" });
+      expect(openHandles).toBe(0);
+    } finally {
+      Object.defineProperty(globalThis, "navigator", { configurable: true, value: origNavigator });
+      Object.defineProperty(globalThis, "performance", {
+        configurable: true,
+        value: origPerformance,
+      });
+    }
+  });
 });
