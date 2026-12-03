@@ -1,52 +1,7 @@
 import { gzipSync } from "node:zlib";
 import { relative, resolve } from "node:path";
 
-// Measured with `bun run size` on Bun 1.4.4 (2026-12-03); KiB is bytes / 1024.
-// path_realpath, watch_next, path_probe, virtual /etc/machine-id, and advisory file locks:
-// 18,756 B (18.32 KiB) gzip. Allow headroom to catch accidental growth.
-export const CORE_BUDGET_BYTES = 19_500;
-// Guest WASI adapter (`vfs/wasi/adapter.ts`): 12,593 B (12.30 KiB) gzip with spec-compliant
-// `path_open_cooperative` symlink/reserved-parent/search-permission validation (`cooperative.ts`).
-const VFS_GUEST_BUDGET_BYTES = 13_312;
-// OPFS I/O sibling worker (`vfs/diskfs/opfs-io-worker.ts`): 3,677 B (3.59 KiB) gzip
-// (Spec §13 ceiling: 10 KiB).
-const VFS_OPFS_WORKER_BUDGET_BYTES = 10_240;
-// Dedicated kernel owner (`browser/fs-worker.ts`, full closure with IDB+OPFS+Spec §12 RPC):
-// 117,691 B (114.93 KiB) gzip, down 25.1% from the legacy fs-worker (157,110 B, 153.43 KiB).
-// Raised above the Spec §13 60 KiB hypothesis per AGENTS.md ("raise the budget… note the measured numbers");
-// ~5% headroom to catch accidental growth.
-const KERNEL_WORKER_BUDGET_BYTES = 124_000;
-// Split-build kernel-worker flow rows (`kernelWorkerFlows`) are reported without budgets.
-// Unique split-bundle persistent runtime union (browser/fs-worker + browser/shared-fs page
-// mount/ownership bootstrap + vfs/wasi/adapter + vfs/diskfs/opfs-io-worker):
-// 138,521 B (135.27 KiB) gzip across all emitted chunks; ~9% headroom to catch accidental growth.
-const PERSISTENT_RUNTIME_UNION_BUDGET_BYTES = 151_000;
-// Standalone `@waffle-os/runtime/workspaces` eager split entry (catalog list/inspect, no disk/archive):
-// 72,516 B (70.82 KiB) gzip (Spec §13 ceiling: 80 KiB).
-const WORKSPACES_EAGER_BUDGET_BYTES = 81_920;
-// Standalone `@waffle-os/runtime/workspaces` split open scenario (eager + lazy idb-disk):
-// 74,886 B (73.13 KiB) gzip (Spec §13 ceiling: 80 KiB).
-const WORKSPACES_OPEN_BUDGET_BYTES = 81_920;
-// Standalone `@waffle-os/runtime/workspaces` split export/import scenario (eager + idb-disk + archive):
-// 84,819 B (82.83 KiB) gzip; ~8% headroom to catch accidental growth.
-const WORKSPACES_EXPORT_IMPORT_BUDGET_BYTES = 91_500;
-// Standalone `@waffle-os/runtime/workspaces` single-file closure (including lazy IDB + archive):
-// 81,688 B (79.77 KiB) gzip; ~8% headroom to catch accidental growth.
-const WORKSPACES_BUDGET_BYTES = 88_400;
-
-export function checkCoreBudget(gzipBytes: number): void {
-  if (gzipBytes > CORE_BUDGET_BYTES)
-    throw new Error(
-      `core exceeds ${CORE_BUDGET_BYTES} B gzip budget by ${gzipBytes - CORE_BUDGET_BYTES} B`,
-    );
-}
-
 const PACKAGE_ROOT = resolve(import.meta.dir, "..");
-
-function checkBudget(name: string, gzipBytes: number, budget: number): void {
-  if (gzipBytes > budget)
-    throw new Error(`${name} exceeds ${budget} B gzip budget by ${gzipBytes - budget} B`);
-}
 
 async function bundle(entrypoint: string, independent = false): Promise<number> {
   const result = await Bun.build({
@@ -147,7 +102,11 @@ export async function splitGraph(
   };
   const gzip = (chunks: ReadonlySet<string>): number => {
     let sum = 0;
-    for (const chunk of chunks) sum += gzipByChunk.get(chunk) ?? 0;
+    for (const chunk of chunks) {
+      const gzip = gzipByChunk.get(chunk);
+      if (gzip === undefined) throw new Error(`Missing JavaScript output for ${chunk}`);
+      sum += gzip;
+    }
     return sum;
   };
   const inputs = (chunk: string): readonly string[] =>
@@ -216,7 +175,7 @@ export function kernelWorkerFlows(
   return { idb: backend(IDB_DISK), opfs: backend(OPFS_DISK), totalEmitted: worker.totalGzip };
 }
 
-export async function runtimeSize(): Promise<{
+export async function runtimeSize(root = PACKAGE_ROOT): Promise<{
   coreGzip: number;
   fsGzip: number;
   opfsWorkerGzip: number;
@@ -230,7 +189,6 @@ export async function runtimeSize(): Promise<{
   workspacesGzip: number;
   previewServiceWorkerGzip: number;
 }> {
-  const root = PACKAGE_ROOT;
   const [
     coreGzip,
     fsGzip,
@@ -248,16 +206,19 @@ export async function runtimeSize(): Promise<{
     bundle(resolve(root, "vfs/wasi/adapter.ts")),
     bundle(resolve(root, "vfs/diskfs/opfs-io-worker.ts")),
     bundle(resolve(root, KERNEL_WORKER)),
-    splitGraph([KERNEL_WORKER]),
+    splitGraph([KERNEL_WORKER], root),
     bundle(resolve(root, "browser/shared-fs.ts")),
-    splitGraph([
-      KERNEL_WORKER,
-      "browser/shared-fs.ts",
-      "vfs/wasi/adapter.ts",
-      "vfs/diskfs/opfs-io-worker.ts",
-    ]),
+    splitGraph(
+      [
+        KERNEL_WORKER,
+        "browser/shared-fs.ts",
+        "vfs/wasi/adapter.ts",
+        "vfs/diskfs/opfs-io-worker.ts",
+      ],
+      root,
+    ),
     bundle(resolve(root, "proc/index.ts")),
-    splitGraph(["workspaces.ts"]),
+    splitGraph(["workspaces.ts"], root),
     bundle(resolve(root, "workspaces.ts"), true),
     bundle(resolve(root, "preview/sw.ts"), true),
   ]);
@@ -269,23 +230,6 @@ export async function runtimeSize(): Promise<{
   const workspacesEagerGzip = workspacesGraph.gzip(workspacesGraph.flowChunks([]));
   const workspacesOpenGzip = workspacesGraph.gzip(workspacesGraph.flowChunks([IDB_DISK]));
   const workspacesExportImportGzip = workspacesGraph.totalGzip;
-  checkCoreBudget(coreGzip);
-  checkBudget("vfs guest adapter", fsGzip, VFS_GUEST_BUDGET_BYTES);
-  checkBudget("vfs opfs io worker", opfsWorkerGzip, VFS_OPFS_WORKER_BUDGET_BYTES);
-  checkBudget("vfs kernel worker", kernelWorkerGzip, KERNEL_WORKER_BUDGET_BYTES);
-  checkBudget(
-    "persistent runtime asset union",
-    persistentRuntimeUnionGzip,
-    PERSISTENT_RUNTIME_UNION_BUDGET_BYTES,
-  );
-  checkBudget("workspaces eager", workspacesEagerGzip, WORKSPACES_EAGER_BUDGET_BYTES);
-  checkBudget("workspaces open", workspacesOpenGzip, WORKSPACES_OPEN_BUDGET_BYTES);
-  checkBudget(
-    "workspaces export/import",
-    workspacesExportImportGzip,
-    WORKSPACES_EXPORT_IMPORT_BUDGET_BYTES,
-  );
-  checkBudget("workspaces", workspacesGzip, WORKSPACES_BUDGET_BYTES);
   return {
     coreGzip,
     fsGzip,

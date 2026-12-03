@@ -45,12 +45,12 @@ Sizes measured on 2026-12-02 and timings on 2026-11-29 (Bun 1.4.4, Linux x64):
 
 | Metric                                           |                    Measured value | Source / command                                                               |
 | ------------------------------------------------ | --------------------------------: | ------------------------------------------------------------------------------ |
-| WASI core (`core/index.ts`)                      |                     18,631 B gzip | `bun run size` (budget 19,500 B)                                               |
+| WASI core (`core/index.ts`)                      |                     18,631 B gzip | `bun run size`                                                                 |
 | Preview service worker (`preview/sw.ts`)         |                      1,391 B gzip | `bun run size` (zero runtime-owner imports)                                    |
-| `@waffle-os/runtime/workspaces`                  |                     79,208 B gzip | `bun run size` (budget 81,920 B, zero `runtime.ts` imports)                    |
+| `@waffle-os/runtime/workspaces`                  |                     79,208 B gzip | `bun run size` (zero `runtime.ts` imports)                                     |
 | Process supervisor (`proc/index.ts`)             |                     70,662 B gzip | `bun run size` (lazy on first spawn)                                           |
-| VFS guest adapter (`vfs/wasi/adapter.ts`)        |                     10,294 B gzip | `bun run size` (budget 12,288 B)                                               |
-| OPFS I/O worker (`vfs/diskfs/opfs-io-worker.ts`) |                      3,679 B gzip | `bun run size` (budget 10,240 B)                                               |
+| VFS guest adapter (`vfs/wasi/adapter.ts`)        |                     10,294 B gzip | `bun run size`                                                                 |
+| OPFS I/O worker (`vfs/diskfs/opfs-io-worker.ts`) |                      3,679 B gzip | `bun run size`                                                                 |
 | VFS kernel worker (`browser/fs-worker.ts`)       |                    103,679 B gzip | Same minified single-file bundle and gzip level 9 as `bun run size`; no budget |
 | Display / guest / GPU service                    | 4,652 B / 5,881 B / 39,598 B gzip | `bun run size:gpu` (lazy on `runtime.display()`)                               |
 | Shared-memory pipe 64 B roundtrip                |                1.63 us (1,627 ns) | 100,000-iteration `PipeController` benchmark                                   |

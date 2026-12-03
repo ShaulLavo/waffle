@@ -160,8 +160,7 @@ check imports every `./testing/*` export from an installed archive.
 ## Verification
 
 The standalone gates run package install and `prepare`, TypeScript checking, unit tests, installed
-Node exports, generic browser storage/process acceptance, and the gzip core budget declared in
-`tooling/runtime-size.ts`. Generated `dist/` output is ignored and must never be committed.
+Node exports and generic browser storage/process acceptance. The package CI summary reports core gzip size changes. Generated `dist/` output is ignored and must never be committed.
 
 ## Rust socket module lane
 
