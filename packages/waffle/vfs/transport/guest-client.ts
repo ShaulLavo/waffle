@@ -90,7 +90,7 @@ const SIGNAL_POLL_MS = 10;
 /** Longest async park before a reply wait rechecks its lane, should a wake be lost. */
 const REPLY_RECHECK_MS = 50;
 /** Lane-state polls before a synchronous wait registers to park (0 disables the spin). */
-const GUEST_SPIN_ITERATIONS = 0;
+const GUEST_SPIN_ITERATIONS = 2000;
 
 type CachedStatEntry =
   | { readonly kind: "stat"; readonly stat: PathStat }
