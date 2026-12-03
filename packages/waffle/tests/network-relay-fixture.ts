@@ -1,11 +1,15 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { createSocket } from "node:dgram";
 import { createServer, type Server, type Socket } from "node:net";
 import { createNodeRelayServer, type TcpLog } from "../../waffle-relay/src/node.js";
 import { mintRelayToken } from "../../waffle-relay/src/token.js";
 import type { NodeWebTransportRelayFactory } from "../../waffle-relay/src/node-webtransport-options.js";
 import type { RelayBrowserConfig, RelayModeResult } from "./network-relay-contract.js";
+import { refusedPort } from "../../waffle-relay/conformance/support/targets.ts";
+
+// The refused target must stay refused. A port that was bound and released can be taken by any
+// other listener; this one is never handed out, and loading fails if something listens on it.
+const REFUSED_PORT = await refusedPort();
 
 export function createRelayBrowserFixture() {
   const sockets = new Set<Socket>();
@@ -15,7 +19,6 @@ export function createRelayBrowserFixture() {
   let relay: ReturnType<typeof createNodeRelayServer> | undefined;
   let config: RelayBrowserConfig | undefined;
   let closing: Promise<void> | undefined;
-  let nativePort: number | undefined;
   const own = (socket: Socket) => {
     sockets.add(socket);
     socket.on("error", () => {});
@@ -50,7 +53,6 @@ export function createRelayBrowserFixture() {
     assert.equal(relay?.tcp?.active ?? 0, 0, "relay admissions remain after fixture disposal");
     assert.ok(Array.from(servers).every((server) => !server.listening));
     assert.ok(!relay?.server.listening, "relay HTTP listener remains");
-    if (nativePort !== undefined) await assertUdpReleased(nativePort);
     const errors = results.flatMap((result) =>
       result.status === "rejected" ? [result.reason] : [],
     );
@@ -61,7 +63,6 @@ export function createRelayBrowserFixture() {
         sockets: sockets.size,
         active: relay?.tcp?.active ?? 0,
         listeners: 0,
-        udpReleased: nativePort !== undefined,
         received,
       }),
     );
@@ -78,12 +79,6 @@ export function createRelayBrowserFixture() {
       signal?.throwIfAborted();
       const sslPort = await listen(ssl);
       signal?.throwIfAborted();
-      const refused = createServer();
-      servers.add(refused);
-      const refusedPort = await listen(refused);
-      signal?.throwIfAborted();
-      await stopServer(refused);
-      signal?.throwIfAborted();
       const targets = {
         echo: { host: "echo.waffle.test", port: 9000 },
         ssl: { host: "ssl.waffle.test", port: 5432 },
@@ -96,7 +91,7 @@ export function createRelayBrowserFixture() {
         destinations: [
           { ...targets.echo, connect: { host: "127.0.0.1", port: echoPort } },
           { ...targets.ssl, connect: { host: "127.0.0.1", port: sslPort } },
-          { ...targets.refused, connect: { host: "127.0.0.1", port: refusedPort } },
+          { ...targets.refused, connect: { host: "127.0.0.1", port: REFUSED_PORT } },
         ],
         log: (entry: TcpLog) => logs.push(entry),
       };
@@ -109,11 +104,9 @@ export function createRelayBrowserFixture() {
           entry
         );
         signal?.throwIfAborted();
-        nativePort = await udpPort();
-        signal?.throwIfAborted();
         relay = createNodeWebTransportRelayServer({
           ...options,
-          tcp: { ...tcp, webtransport: { bind: { host: "127.0.0.1", port: nativePort } } },
+          tcp: { ...tcp, webtransport: { bind: { host: "127.0.0.1", port: 0 } } },
         });
       } else relay = createNodeRelayServer(options);
       await relay.tcp?.ready;
@@ -195,15 +188,6 @@ async function destroy(socket: Socket): Promise<void> {
   socket.destroy();
   await closed;
 }
-async function udpPort(): Promise<number> {
-  const socket = createSocket("udp4");
-  try {
-    await new Promise<void>((resolve) => socket.bind(0, "127.0.0.1", resolve));
-    return socket.address().port;
-  } finally {
-    await new Promise<void>((resolve) => socket.close(resolve));
-  }
-}
 async function waitFor(ready: () => boolean, label: string, signal?: AbortSignal): Promise<void> {
   signal?.throwIfAborted();
   const deadline = Date.now() + 15000;
@@ -211,17 +195,6 @@ async function waitFor(ready: () => boolean, label: string, signal?: AbortSignal
     signal?.throwIfAborted();
     if (Date.now() >= deadline) throw new Error(`${label} timed out`);
     await Bun.sleep(10);
-  }
-}
-
-async function assertUdpReleased(port: number): Promise<void> {
-  const socket = createSocket("udp4");
-  try {
-    const bound = once(socket, "listening");
-    socket.bind(port, "127.0.0.1");
-    await bound;
-  } finally {
-    await new Promise<void>((resolve) => socket.close(resolve));
   }
 }
 

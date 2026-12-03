@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, realpath, rm, stat } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, realpath, rm, stat } from "node:fs/promises";
 import { resolve } from "node:path";
 import { homedir } from "node:os";
 import { chromium, firefox, webkit, type Browser, type BrowserContext } from "playwright";
@@ -16,6 +16,9 @@ import {
 } from "./storage-navigation-diagnostics.js";
 
 export const engines = { chromium, firefox, webkit };
+const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
+/** The lifecycle (standalone) or its caller (embedded) owns signals, never Playwright. */
+const PLAYWRIGHT_SIGNALS_OFF = { handleSIGINT: false, handleSIGTERM: false, handleSIGHUP: false };
 function launchFailure(engine: keyof typeof engines, error: unknown): never {
   // Control reports can nest the launch error in JSON before printing it.
   if (engine === "webkit") boundWebKitError(error);
@@ -46,6 +49,26 @@ async function bounded<T>(operation: Promise<T>, phase: string): Promise<T> {
     clearTimeout(timer);
   }
 }
+async function present(path: string): Promise<boolean> {
+  try {
+    await lstat(path);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
+  }
+}
+/** Bun's recursive `rm` can resolve with the tree still present when another
+ * removal of an overlapping tree runs at the same time (Node removes it). Removals
+ * are serialized by the lifecycle; this also confirms the path is gone. */
+async function removeTree(path: string, attempts = 40): Promise<void> {
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    await rm(path, { recursive: true, force: true });
+    if (!(await present(path))) return;
+    await Bun.sleep(100);
+  }
+  throw new Error(`${path} still exists after ${attempts} removal attempts`);
+}
 async function closeMatchingResource<T extends Browser | BrowserContext>(
   owners: Set<Owner<T>>,
   resource: T,
@@ -63,6 +86,7 @@ async function closeMatchingResource<T extends Browser | BrowserContext>(
  * bounded cleanup attempts every resource, retaining profiles for outer teardown. */
 export class BrowserRunnerLifecycle {
   private directories = new Set<Promise<string>>();
+  private removals: Promise<void> = Promise.resolve();
   private browsers = new Set<Owner<Browser>>();
   private contexts = new Set<Owner<BrowserContext>>();
   private cleaning?: Promise<void>;
@@ -71,7 +95,11 @@ export class BrowserRunnerLifecycle {
   private server?: ReturnType<typeof Bun.serve>;
   private previousTmp = process.env.TMPDIR;
   private ownedTmp = false;
+  /** The only process signal owner: Playwright's handlers are disabled at launch so
+   * they cannot kill browsers or exit mid-cleanup. A repeated signal joins the
+   * running teardown; the process exits only after cleanup settles or the hard fence. */
   private interrupted = () => {
+    if (this.controllerInterruption) return;
     this.controllerInterruption = true;
     void this.close()
       .catch(console.error)
@@ -89,8 +117,7 @@ export class BrowserRunnerLifecycle {
     private readonly interruption: "standalone" | "caller" = "standalone",
   ) {
     if (interruption === "caller") return;
-    process.once("SIGINT", this.interrupted);
-    process.once("SIGTERM", this.interrupted);
+    for (const signal of SIGNALS) process.on(signal, this.interrupted);
     this.deadline = setTimeout(() => {
       console.error("Browser runner timed out");
       this.interrupted();
@@ -144,7 +171,12 @@ export class BrowserRunnerLifecycle {
     process.env.TMPDIR = this.scratch;
   }
   async removeDirectory(path: string): Promise<void> {
-    await bounded(rm(path, { recursive: true, force: true }), `remove ${path}`);
+    // One removal at a time: a profile and its enclosing scratch directory can be
+    // removed concurrently by the caller's teardown and an interrupted cleanup. The
+    // queue follows the real deletion; the bound applies only to this caller's wait.
+    const deletion = this.removals.then(() => removeTree(path));
+    this.removals = deletion.catch(() => {});
+    await bounded(deletion, `remove ${path}`);
     for (const pending of this.directories)
       if (
         (await bounded(
@@ -176,18 +208,13 @@ export class BrowserRunnerLifecycle {
     });
     return `http://127.0.0.1:${this.server.port}`;
   }
-  private callerSignalOptions() {
-    return this.interruption === "caller"
-      ? { handleSIGINT: false, handleSIGTERM: false, handleSIGHUP: false }
-      : {};
-  }
   async launch(name: keyof typeof engines): Promise<Browser> {
     this.assertLive();
     const owner: Owner<Browser> = {
       observeClose: this.observeBrowserClose,
       creation: engines[name]
         .launch({
-          ...this.callerSignalOptions(),
+          ...PLAYWRIGHT_SIGNALS_OFF,
           headless: true,
           downloadsPath: this.scratch,
           tracesDir: this.scratch,
@@ -210,7 +237,7 @@ export class BrowserRunnerLifecycle {
       creation: engines[name]
         .launchPersistentContext(profile, {
           ...(args === undefined ? {} : { args: Array.from(args) }),
-          ...this.callerSignalOptions(),
+          ...PLAYWRIGHT_SIGNALS_OFF,
           headless: true,
           downloadsPath: this.scratch,
           tracesDir: this.scratch,
@@ -328,8 +355,8 @@ export class BrowserRunnerLifecycle {
       this.restoreTmp();
       clearTimeout(hardStop);
       clearTimeout(this.deadline);
-      process.removeListener("SIGINT", this.interrupted);
-      process.removeListener("SIGTERM", this.interrupted);
+      if (this.interruption === "standalone")
+        for (const signal of SIGNALS) process.removeListener(signal, this.interrupted);
     }
   }
   close(): Promise<void> {

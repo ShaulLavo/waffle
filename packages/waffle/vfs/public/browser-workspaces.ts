@@ -54,7 +54,8 @@ function settle<T>(request: IDBRequest<T>): Promise<T> {
   });
 }
 
-function openCatalogDatabase(): Promise<IDBDatabase> {
+/** Async, so an `indexedDB.open` that throws synchronously rejects like any other failure. */
+async function openCatalogDatabase(): Promise<IDBDatabase> {
   const request = indexedDB.open(WORKSPACE_CATALOG_NAME, 1);
   request.onupgradeneeded = () => request.result.createObjectStore(WORKSPACE_CATALOG_STORE);
   return settle(request);
@@ -219,13 +220,18 @@ function createCatalog(deleteTimeoutMs: number): WorkspaceCatalogStore & {
     mode: IDBTransactionMode,
     body: (store: IDBObjectStore) => IDBRequest<T>,
   ): Promise<T> => {
-    const db = await connect().catch((error: unknown) => Promise.reject(catalogFailure(error)));
-    return new Promise<T>((resolve, reject) => {
-      const tx = db.transaction(WORKSPACE_CATALOG_STORE, mode, { durability: "strict" });
-      const request = body(tx.objectStore(WORKSPACE_CATALOG_STORE));
-      tx.oncomplete = () => resolve(request.result);
-      tx.onabort = () => reject(tx.error ?? "Catalog write aborted");
-    }).catch((error: unknown) => Promise.reject(catalogFailure(error)));
+    // One errno boundary for the connection and the transaction alike.
+    try {
+      const db = await connect();
+      return await new Promise<T>((resolve, reject) => {
+        const tx = db.transaction(WORKSPACE_CATALOG_STORE, mode, { durability: "strict" });
+        const request = body(tx.objectStore(WORKSPACE_CATALOG_STORE));
+        tx.oncomplete = () => resolve(request.result);
+        tx.onabort = () => reject(tx.error ?? "Catalog write aborted");
+      });
+    } catch (error) {
+      throw catalogFailure(error);
+    }
   };
   const get = (id: WorkspaceId): Promise<CatalogRow | undefined> =>
     transact("readonly", (store) => store.get(id) as IDBRequest<CatalogRow | undefined>);
