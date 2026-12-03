@@ -2132,6 +2132,60 @@ test("R9 P2 #2: stale release before a busy probe waits even if successor ACK ar
 
 // Sol Round 10.
 
+/** Buffer `expected` `takeover-released` deliveries for `volumeId`, then flush them synchronously. */
+function batchReceiptDeliveries(volumeId: string, expected: number): () => number {
+  const proto = BroadcastChannel.prototype;
+  const origAdd = proto.addEventListener;
+  const origRemove = proto.removeEventListener;
+  const wrapped = new WeakMap<EventListenerOrEventListenerObject, EventListener>();
+  const queued: (() => void)[] = [];
+  let delivered = 0;
+  cleanup.push(() => {
+    for (const deliver of queued.splice(0)) deliver();
+    proto.addEventListener = origAdd;
+    proto.removeEventListener = origRemove;
+  });
+  const wrap =
+    (channel: BroadcastChannel, listener: EventListener): EventListener =>
+    (event) => {
+      const msg = (event as MessageEvent).data as {
+        readonly kind?: string;
+        readonly volumeId?: string;
+      };
+      if (msg?.kind !== "takeover-released" || msg.volumeId !== volumeId) {
+        listener.call(channel, event);
+        return;
+      }
+      queued.push(() => listener.call(channel, event));
+      if (queued.length < expected) return;
+      for (const deliver of queued.splice(0)) deliver();
+      delivered = expected;
+    };
+  proto.addEventListener = function (
+    this: BroadcastChannel,
+    type: string,
+    listener: EventListenerOrEventListenerObject,
+    options?: boolean | AddEventListenerOptions,
+  ) {
+    if (type !== "message" || typeof listener !== "function") {
+      return origAdd.call(this, type, listener, options);
+    }
+    const fn = wrap(this, listener);
+    wrapped.set(listener, fn);
+    return origAdd.call(this, type, fn, options);
+  };
+  proto.removeEventListener = function (
+    this: BroadcastChannel,
+    type: string,
+    listener: EventListenerOrEventListenerObject,
+    options?: boolean | EventListenerOptions,
+  ) {
+    const fn = wrapped.get(listener) ?? listener;
+    return origRemove.call(this, type, fn, options);
+  };
+  return () => delivered;
+}
+
 test("R10 P2 #1: concurrent takeover probes share the availability lock and keep the owner's receipt", async () => {
   const { idb, locks } = withBrowserStorage();
   const workspaces = createBrowserWorkspacesApi();
@@ -2140,6 +2194,7 @@ test("R10 P2 #1: concurrent takeover probes share the availability lock and keep
     { at: "/", type: "diskfs", workspace: workspace.id },
   ]);
   const messages = recordVolumePosts(workspace.id);
+  const deliveredReceipts = batchReceiptDeliveries(workspace.id, 2);
   // Hold the driver's extents close so the workspace lock stays held until both requests join.
   const extents = Reflect.get(mounted[0]!.driver, "disk") as { close(): Promise<void> };
   const closeExtents = extents.close.bind(extents);
@@ -2149,14 +2204,15 @@ test("R10 P2 #1: concurrent takeover probes share the availability lock and keep
     await releaseGate.promise;
     await closeExtents();
   };
-  // Hold the first post-release availability probe open until the second probe overlaps it.
+  // Keep probes busy until both receipts are processed, then force the two probes to overlap.
   const origRequest = locks.request.bind(locks);
   const overlap = gate();
   cleanup.push(() => overlap.open());
+  let releasing = false;
   let postReleaseProbes = 0;
   locks.request = (name, options, callback) => {
-    const receiptsPosted = messages.filter((kind) => kind === "takeover-released").length >= 2;
-    if (!options.ifAvailable || !receiptsPosted) return origRequest(name, options, callback);
+    if (!options.ifAvailable || !releasing) return origRequest(name, options, callback);
+    if (deliveredReceipts() < 2) return Promise.resolve().then(() => callback(null));
     postReleaseProbes += 1;
     const probeNumber = postReleaseProbes;
     return origRequest(name, options, async (lock) => {
@@ -2174,6 +2230,7 @@ test("R10 P2 #1: concurrent takeover probes share the availability lock and keep
     () => messages.filter((kind) => kind === "takeover-ack").length >= 2,
     "both takeover requests to be acknowledged",
   );
+  releasing = true;
   releaseGate.open();
   const results = await takeovers;
   expect(postReleaseProbes).toBeGreaterThanOrEqual(2);
