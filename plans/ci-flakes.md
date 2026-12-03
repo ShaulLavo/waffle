@@ -327,20 +327,32 @@ needs its own control filter.
 Seen in `packages/waffle-relay` `test:conformance:webtransport` (Chromium, TypeScript server) on
 the PC heavy runner, while #785 was in review.
 
-`g5.wt.negative-not-allowlisted` failed once in 17 full browser runs. It passed 25 of 25 when run
-alone, and the other negative rows passed 75 of 75. The denial reply and FIN arrived, but the
-writable side ended with `stopped:NetworkError: The stream was aborted by the remote server`
-instead of `stopped:1`, so the row's `{ readable: "fin", writable: "stopped:1" }` check failed.
-In a net log of 11 full runs (no repeat of this row), every STOP_SENDING and RESET_STREAM the
-browser received carried a mapped WebTransport code (1 to 4). So the server sends its code, and
-Chromium sometimes surfaces the stop without it. The same run showed one cause: a server stop that
-beats a write still in flight in the browser rejects the write with this generic error. #785 fixed
-that for `g1.wt.limit`, where the client reads the readable side's RESET_STREAM code after a failed
-header write. Hypothesis for this row: the stop reaches the network service while Chromium still
-counts the header write as in flight, and the writable then errors with the write's generic
-error. Next step: run the browser suite with `--log-net-log` until this row fails, then compare the
-failing stream's STREAM, ACK and STOP_SENDING order with a passing one. Do not loosen the row.
+**Generic writable stop after a header rejection.** `g5.wt.negative-not-allowlisted` failed once in
+17 full browser runs, and `g2.wt.missing-window` once in 4 more with the host load average at 40 to
+50. Run alone, `g5.wt.negative-not-allowlisted` passed 25 of 25 and then 20 of 20, while
+`g2.wt.missing-window` failed 1 of 20 with the same signature at a load average near 40. In both, the header write succeeded, the rejection reply
+and FIN arrived (`readable: "fin"`), and the writable side ended with
+`stopped:NetworkError: The stream was aborted by the remote server` instead of `stopped:1`, so the
+shared `expectServerEnded` check failed. In a net log of 11 full runs (no repeat), every
+STOP_SENDING and RESET_STREAM the browser received carried a mapped WebTransport code (1 to 4).
+So the server sends its code, and Chromium sometimes surfaces the stop without it.
 
-`g1.client.slow-half-close-webtransport` failed once in the same 11-run loop with
-`evaluate: Target crashed`: Chromium's renderer died partway through the row. No cause is known,
-and it has not been seen again.
+`g1.wt.limit` looked similar, but it has a different, confirmed cause, fixed in #785: the stop
+arrived before the header write left the browser, and the readable side's RESET_STREAM carried the
+code. That fallback (`resetOnWriteFailure`) does not apply to these two rows: their write did not
+fail, and their readable side ended with FIN, so it carries no code. The rows are not loosened.
+
+Hypothesis: Chromium delivers the remote stop to the writable as a generic abort when it races the
+stream's teardown after FIN. Next step: run the browser suite with `--log-net-log` until one of
+these rows fails, then compare the failing stream's STREAM, FIN, ACK and STOP_SENDING order with a
+passing one.
+
+**Chromium renderer SIGSEGV.** `g6.client.paused-reader-webtransport` (published client, 1 MiB
+push into a paused 16 KiB reader) ended two of four full runs with `FATAL ... evaluate: Target
+crashed` at a host load average of 40 to 50. It passed in about 20 earlier full runs. systemd
+recorded both crashes as `chrome-headless-shell` 1248 `--type=renderer` SIGSEGV (`SEGV_MAPERR`),
+at 08:55:00 and 08:57:20 on 2026-12-03, with an identical stack whose top frame is
+`chrome-headless-shell+0x787d8a3`. No OOM kill was logged. The earlier renderer crash in the 64 MiB
+WebTransport download has the same signature. Root-causing it is a separate task, required before
+S4. A one-off `Target crashed` in `g1.client.slow-half-close-webtransport` came from the same 11-run
+loop as the net log; no core was kept for it.
