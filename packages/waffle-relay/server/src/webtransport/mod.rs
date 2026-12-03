@@ -1,6 +1,13 @@
-//! `tcp.webtransport` config validation, ported from the TypeScript `webtransport-address.ts` and
-//! `cli-config.ts`. The carrier itself is not in this build yet; `serve` refuses a config that
-//! enables it.
+//! The WebTransport carrier: `tcp.webtransport` config, certificates, the QUIC endpoint and its
+//! sessions, and one stream task per bidirectional stream.
+//!
+//! Config validation is ported from the TypeScript `webtransport-address.ts` and `cli-config.ts`.
+
+pub mod certificate;
+pub mod endpoint;
+pub mod stream;
+#[cfg(test)]
+mod testing;
 
 use std::net::IpAddr;
 

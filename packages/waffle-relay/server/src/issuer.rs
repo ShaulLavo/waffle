@@ -2,7 +2,8 @@
 //! check every TCP route shares.
 //!
 //! The issuer mints a scoped relay token for a host that presents the separate issuer credential.
-//! Discovery returns `{ v: 1, webtransport: null }` until the WebTransport carrier exists.
+//! Discovery returns `{ v: 1, webtransport }`: the WebTransport URL and, for a generated
+//! certificate, its one SHA-256 pin, or null without a served certificate.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -46,17 +47,19 @@ impl From<TcpErrorCode> for Refused {
     }
 }
 
-/// Serves both routes. `revoked` reports shutdown, checked before and after minting.
+/// Serves both routes. `revoked` reports shutdown, checked before and after minting; `discovery`
+/// is the `webtransport` value discovery advertises.
 pub async fn respond(
     policy: &Policy,
     request: Request<Incoming>,
     path: &str,
     revoked: &(dyn Fn() -> bool + Sync),
+    discovery: &(dyn Fn() -> Value + Sync),
 ) -> Response<Full<Bytes>> {
     let Some(origin) = allowed_origin(request.headers(), policy).cloned() else {
         return json(StatusCode::FORBIDDEN, &json!({ "code": "relay-origin" }));
     };
-    let mut response = route(policy, request, path, revoked)
+    let mut response = route(policy, request, path, revoked, discovery)
         .await
         .unwrap_or_else(|Refused(status, code)| json(status, &json!({ "code": code })));
     let headers = response.headers_mut();
@@ -70,6 +73,7 @@ async fn route(
     request: Request<Incoming>,
     path: &str,
     revoked: &(dyn Fn() -> bool + Sync),
+    discovery: &(dyn Fn() -> Value + Sync),
 ) -> Result<Response<Full<Bytes>>, Refused> {
     if revoked() {
         return Err(Refused(StatusCode::SERVICE_UNAVAILABLE, "unavailable"));
@@ -85,7 +89,7 @@ async fn route(
         token::verify(&policy.key, &bearer, unix_seconds()).map_err(|_| TcpErrorCode::RelayAuth)?;
         return Ok(json(
             StatusCode::OK,
-            &json!({ "v": 1, "webtransport": null }),
+            &json!({ "v": 1, "webtransport": discovery() }),
         ));
     }
     let issuer = policy

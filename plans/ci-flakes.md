@@ -378,7 +378,7 @@ dropped. A page that blocks its main thread for 300 ms after the header write tu
 5 of 5 failures with this exact signature. Upstream candidate in
 `/work/reports/upstream-bugs/README.md`.
 
-Sending the stop first is not an option. Firefox 157, our Playwright pin and the current release,
+Sending the stop first is not an option. Firefox 157, our Playwright pin (Firefox 158 has shipped),
 tears down both halves of a bidirectional stream on STOP_SENDING (Gecko Bug 2078344, fixed in 160),
 so the unread refusal reply is lost and every refused connect reports ECONNRESET. In a 20-run
 matrix per cell, Firefox read the reply and FIN 40 of 40 times when the server sent reply, FIN,

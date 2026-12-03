@@ -5,8 +5,12 @@
 //! closed at once, before any allocation. A header deadline bounds how long a peer can hold a lease
 //! without a request.
 //!
+//! With `tcp.webtransport`, a QUIC endpoint runs beside the listener; see
+//! [`crate::webtransport::endpoint`]. Its connections hold leases from their own pool.
+//!
 //! Every connection and stream runs as a tracked task. Shutdown stops accepting, asks each task to
-//! finish (streams close with 4004), waits up to [`SHUTDOWN_GRACE`], then stops the rest.
+//! finish (WebSocket streams close with 4004, WebTransport streams reset with 4 and their sessions
+//! close with 4), waits up to [`SHUTDOWN_GRACE`], then stops the rest.
 
 use std::future::Future;
 use std::net::SocketAddr;
@@ -32,9 +36,10 @@ use crate::flows::Flows;
 use crate::issuer;
 use crate::log::{Budget, Endpoint, Event, LOG_QUEUE, Logger};
 use crate::policy::Policy;
-use crate::protocol::{MAX_DATA_BYTES, MAX_OPEN_BYTES, SESSION_PATH, TCP_PATH, TOKEN_PATH};
+use crate::protocol::{DRAIN, MAX_DATA_BYTES, MAX_OPEN_BYTES, SESSION_PATH, TCP_PATH, TOKEN_PATH};
 use crate::resolver::SystemResolver;
 use crate::websocket;
+use crate::webtransport::{self, endpoint};
 
 /// Relay-listener leases beyond `maxConnections`: room for health checks and refused upgrades
 /// while every stream slot is in use.
@@ -58,6 +63,8 @@ pub struct Relay {
     pub leases: Leases,
     pub resolver: SystemResolver,
     pub flows: Arc<Flows>,
+    /// The WebTransport carrier's leases, sessions and discovery. Empty without the carrier.
+    pub webtransport: Arc<endpoint::State>,
     pub listen: SocketAddr,
     /// Cancelled at shutdown: tasks finish their own close.
     pub shutdown: CancellationToken,
@@ -97,15 +104,16 @@ impl Relay {
         });
     }
 
-    /// The conformance contract's `GET /diagnostics` shape. `activeStreams` and `activeLeases` are
-    /// read by gates A2/A3 and groups 1 and 4, `flows` by group 6, `ready` by the launcher. This
-    /// build has no WebTransport carrier, so it has zero sessions.
+    /// The conformance contract's `GET /diagnostics` shape. `activeStreams`, `activeSessions` and
+    /// `activeLeases` (both carriers' pools) are read by gates A2/A3 and groups 1 and 4, `flows` by
+    /// group 6, `ready` by the launcher.
     fn diagnostics(&self) -> serde_json::Value {
+        let leases = self.leases.counts().active + self.webtransport.leases.counts().active;
         json!({
             "ready": self.ready(),
             "activeStreams": self.admissions.counts().active,
-            "activeSessions": 0,
-            "activeLeases": self.leases.counts().active,
+            "activeSessions": self.webtransport.active_sessions(),
+            "activeLeases": leases,
             "flows": self.flows.snapshot(),
         })
     }
@@ -122,6 +130,7 @@ impl Relay {
             policy,
             resolver: SystemResolver::with(vec![unused], crate::resolver::Retry::DEFAULT),
             flows: Arc::default(),
+            webtransport: Arc::default(),
             listen: unused,
             shutdown: CancellationToken::new(),
             hard_stop: CancellationToken::new(),
@@ -139,12 +148,12 @@ pub async fn run<S>(config: ServeConfig, logger: &Logger, shutdown: S) -> Result
 where
     S: Future<Output = ()>,
 {
-    if config.webtransport.is_some() {
-        return Err(
-            "the WebTransport carrier is not in this build yet; remove tcp.webtransport".into(),
-        );
-    }
     let resolver = SystemResolver::new(&config.nameservers)?;
+    let quic = config
+        .webtransport
+        .as_ref()
+        .map(|webtransport| endpoint::bind(webtransport, config.policy.limits.window_bytes))
+        .transpose()?;
     let listener = bind(config.listen).await?;
     let diagnostics = match config.diagnostics {
         Some(address) => Some(bind(address).await?),
@@ -162,6 +171,7 @@ where
         policy: config.policy,
         resolver,
         flows: Arc::default(),
+        webtransport: Arc::default(),
         listen,
         shutdown: CancellationToken::new(),
         hard_stop: CancellationToken::new(),
@@ -173,8 +183,10 @@ where
     logger.emit(Event::Ready {
         listen: listen.into(),
         diagnostics: diagnostics_address.map(Endpoint::from),
+        webtransport: quic.as_ref().map(|listener| listener.address.into()),
     });
-    logger.emit(Event::Budget(budget(&relay.policy)));
+    logger.emit(Event::Budget(budget(&relay.policy, quic.is_some())));
+    let quic = quic.map(|listener| listener.start(&relay, logger));
     if let Some(minted) = &config.dev_token {
         eprintln!(
             "Development token, expires in {DEV_TOKEN_SECONDS} seconds. Do not copy into logs or guest state.\n{minted}"
@@ -210,6 +222,11 @@ where
         relay.hard_stop.cancel();
         relay.tasks.wait().await;
     }
+    if let Some(quic) = quic {
+        // Every session has closed or been dropped; this ends attempts still in the handshake.
+        quic.close(0u32.into(), b"shutdown");
+        let _ = tokio::time::timeout(DRAIN, quic.wait_idle()).await;
+    }
     logger.emit(Event::Stopped);
     Ok(())
 }
@@ -221,16 +238,35 @@ where
 /// - An admitted stream adds its upload store (one receive window), one target read and one
 ///   outbound frame.
 /// - Each opening stream runs at most two DNS lookups.
-pub fn budget(policy: &Policy) -> Budget {
+/// - A WebTransport connection (one QUIC lease) holds its share of quinn's incoming queue, its
+///   handshake and CONNECT request, the connection receive window (which also bounds what streams
+///   opened before authentication can hold), the send window and both datagram buffers. A
+///   WebTransport stream adds its fixed read buffer.
+pub fn budget(policy: &Policy, webtransport: bool) -> Budget {
+    let window = policy.limits.window_bytes;
     let streams = u64::from(policy.limits.max_connections);
     let leases = streams + (SPARE_LEASES + DIAGNOSTICS_LEASES) as u64;
     let pre_auth_bytes = (MAX_HEAD_BYTES
         + websocket::INBOUND_BYTES
         + websocket::WRITE_BUFFER_BYTES
         + MAX_OPEN_BYTES) as u64;
-    let stream_bytes = u64::from(policy.limits.window_bytes) + 2 * (MAX_DATA_BYTES as u64 + 1);
+    let frame = (MAX_DATA_BYTES + webtransport::stream::DATA_PREFIX_BYTES) as u64;
+    let read_buffer = match webtransport {
+        true => webtransport::stream::READ_BUFFER_BYTES as u64,
+        false => 0,
+    };
+    let stream_bytes = u64::from(window) + 2 * frame + read_buffer;
     let dns_lookups = 2 * streams;
     let log_events = LOG_QUEUE as u64;
+    let quic_leases = match webtransport {
+        true => (endpoint::MAX_SESSIONS + endpoint::SPARE_LEASES) as u64,
+        false => 0,
+    };
+    let quic_lease_bytes = 2 * endpoint::INCOMING_BUFFER_BYTES
+        + endpoint::HANDSHAKE_BYTES
+        + endpoint::connection_window(window)
+        + endpoint::SEND_WINDOW
+        + 2 * endpoint::DATAGRAM_BUFFER_BYTES as u64;
     Budget {
         leases,
         pre_auth_bytes,
@@ -240,10 +276,13 @@ pub fn budget(policy: &Policy) -> Budget {
         dns_bytes: DNS_LOOKUP_BYTES,
         log_events,
         log_event_bytes: LOG_EVENT_BYTES,
+        quic_leases,
+        quic_lease_bytes,
         total_bytes: leases * pre_auth_bytes
             + streams * stream_bytes
             + dns_lookups * DNS_LOOKUP_BYTES
-            + log_events * LOG_EVENT_BYTES,
+            + log_events * LOG_EVENT_BYTES
+            + quic_leases * quic_lease_bytes,
     }
 }
 
@@ -393,7 +432,8 @@ async fn respond(
             websocket::upgrade(relay, logger, lease, request)
         }
         (Route::Relay, Some(path @ (TOKEN_PATH | SESSION_PATH))) => {
-            issuer::respond(&relay.policy, request, path, &|| !relay.ready()).await
+            let discovery = || relay.webtransport.discovery();
+            issuer::respond(&relay.policy, request, path, &|| !relay.ready(), &discovery).await
         }
         (Route::Diagnostics, Some("/diagnostics")) if request.method() == Method::GET => {
             json_response(StatusCode::OK, &relay.diagnostics())
@@ -433,16 +473,19 @@ mod tests {
     #[test]
     fn budget_sums_every_phase() {
         let policy = Policy::new(&[7; 32], vec![], None, Limits::default(), vec![]).unwrap();
-        let budget = budget(&policy);
+        let budget = budget(&policy, true);
         assert_eq!(budget.leases, 64 + 12);
         assert_eq!(budget.dns_lookups, 128);
+        assert_eq!(budget.quic_leases, 72);
         assert_eq!(
             budget.total_bytes,
             budget.leases * budget.pre_auth_bytes
                 + budget.streams * budget.stream_bytes
                 + budget.dns_lookups * budget.dns_bytes
                 + budget.log_events * budget.log_event_bytes
+                + budget.quic_leases * budget.quic_lease_bytes
         );
+        assert_eq!(super::budget(&policy, false).quic_leases, 0);
     }
 
     /// An open burst larger than the standard library's backlog of 128 connects without anyone

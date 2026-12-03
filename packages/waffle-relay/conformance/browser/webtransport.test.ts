@@ -1,6 +1,7 @@
-// WebTransport rows in headless Chromium. Each row forces the WebTransport carrier by speaking it
-// directly; nothing here can fall back to WebSocket. Needs Playwright Chromium and, for the
-// TypeScript server, the native addon prebuild (`bun scripts/prepare-native.ts`).
+// WebTransport rows in a headless browser: Chromium, or Firefox with RELAY_ENGINE=firefox. Each row
+// forces the WebTransport carrier by speaking it directly; nothing here can fall back to WebSocket.
+// Needs the Playwright engine and, for the TypeScript server, the native addon prebuild
+// (`bun scripts/prepare-native.ts`).
 import { afterAll, expect } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { closeCodes } from "../contract.ts";
@@ -23,6 +24,7 @@ import {
 } from "../support/targets.ts";
 import {
   closeBrowser,
+  engine,
   readNetLog,
   wtPage,
   type WtOpen,
@@ -43,6 +45,32 @@ async function setup(
   const server = await launch({ ...spec, origins: [page.origin], webtransport });
   expect(server.ready.webtransport).toBeTruthy();
   return { page, server, token: mint(server.secret) };
+}
+
+/**
+ * Firefox 157 (the Playwright pin) rejects a read or write on a reset or stopped WebTransport stream
+ * with a generic "Error in input stream" that carries no application code. Under Firefox the rows
+ * assert that the server ended the stream without a graceful close, and keep the exact code for
+ * Chromium.
+ */
+const codesHidden = engine === "firefox";
+
+/** A stream end that is the server's reset with `code`. */
+function expectReset(end: string | null, code: number) {
+  if (!codesHidden) return expect(end).toBe(`reset:${code}`);
+  expect(end ?? "open").toMatch(new RegExp(`^(reset:${code}|error:.+)$`));
+}
+
+/** An open the server reset with `code` before any reply. */
+function expectResetOpen(result: WtOpen, code: number) {
+  if (!codesHidden) {
+    expect(result).toMatchObject({ ok: false, code: "reset", error: String(code) });
+    return;
+  }
+  expect(result.ok).toBe(false);
+  // Without the code, a reset read and a write failed by the server's stop both stand for it.
+  expect(["reset", "write"]).toContain(result.code ?? "missing");
+  if (result.code === "reset") expect(["null", String(code)]).toContain(result.error ?? "missing");
 }
 
 /** A page the row owns: closed by the row's teardown, before the harness counts what is left. */
@@ -167,7 +195,7 @@ row(
     context.carrier("webtransport");
     const id = await opened(page, stream(server, token));
     await page.writeText(id, "RESET");
-    expect((await page.until(id, "s.end", 10_000)).end).toBe("reset:1");
+    expectReset((await page.until(id, "s.end", 10_000)).end, 1);
     expect(await closeLog(server)).toMatchObject({
       reason: "target-reset",
       resetCode: 1,
@@ -189,7 +217,7 @@ row(
     });
     context.carrier("webtransport");
     const id = await opened(page, stream(server, token));
-    expect((await page.until(id, "s.end", 10_000)).end).toBe("reset:2");
+    expectReset((await page.until(id, "s.end", 10_000)).end, 2);
     expect(await closeLog(server)).toMatchObject({
       reason: "idle-timeout",
       resetCode: 2,
@@ -217,7 +245,7 @@ row(
       session: "shared",
       resetOnWriteFailure: true,
     });
-    expect(excess).toMatchObject({ ok: false, code: "reset", error: "3" });
+    expectResetOpen(excess, 3);
     await page.writeText(first, "still-open");
     expect((await page.until(first, "s.text === 'still-open'", 10_000)).text).toBe("still-open");
     await page.fin(first);
@@ -246,10 +274,8 @@ row(
     const ends = await Promise.all(
       ids.map(async (id) => (await page.until(id, "s.end", 10_000)).end),
     );
-    expect({ code: status.code, ends }).toEqual({
-      code: 0,
-      ends: ["reset:4", "reset:4", "reset:4"],
-    });
+    expect(status.code).toBe(0);
+    for (const end of ends) expectReset(end, 4);
     await destination.settled(3);
   },
   60_000,
@@ -296,12 +322,15 @@ row(
  * closes nothing until it has seen both. The stop follows the FIN, so a busy Chromium tab can
  * report it without its code (upstream candidate: "Chromium drops a WebTransport STOP_SENDING
  * code when the tab handles it after the same stream's FIN"); only that exact abort stands in.
+ * Firefox reports every stop without its code, so under Firefox any stop stands in.
  */
 const chromiumCodelessStop = "stopped:NetworkError: The stream was aborted by the remote server";
 function expectServerEnded(context: RowContext, result: WtOpen) {
   context.evidence("terminal", result.terminal);
   expect(result.terminal).toMatchObject({ readable: "fin", extraBytes: 0 });
-  expect(["stopped:1", chromiumCodelessStop]).toContain(result.terminal?.writable ?? "missing");
+  const writable = result.terminal?.writable ?? "missing";
+  if (codesHidden) return expect(writable).toStartWith("stopped:");
+  expect(["stopped:1", chromiumCodelessStop]).toContain(writable);
 }
 
 /** One log event for a stream refused while opening, and never an open event. */
@@ -331,11 +360,7 @@ row(
       after: { ms: 300, bytes: [0, 0, 0, 0, 1, 7] },
     });
     // No reply: the stream is reset with the protocol code, as WebSocket closes 1008.
-    expect(result).toMatchObject({
-      ok: false,
-      code: "reset",
-      error: String(closeCodes.protocol.webtransport),
-    });
+    expectResetOpen(result, closeCodes.protocol.webtransport);
     await clean(page, server, []);
     await refusedOnce(server);
     await server.stop();
@@ -550,6 +575,13 @@ row(
     // session.ready reported.
     await allowed.close();
     await refused.close();
+    // Only Chromium writes a net log; elsewhere the session results above are the evidence. The
+    // refusal is an answer, so the session fails before the page's 10 s ready cap.
+    if (engine !== "chromium") {
+      if (!context.divergence) expect(result.error).not.toContain("not ready in 10 s");
+      await server.stop(context.divergence ? "SIGKILL" : "SIGTERM");
+      return;
+    }
     const seen = {
       allowed: await readNetLog(join(scratch, "allowed.json")),
       refused: await readNetLog(join(scratch, "refused.json")),
@@ -795,7 +827,7 @@ row(
     const liveStatus = await page.until(live, "s.end || s.text === 'live'", 10_000);
     context.evidence("liveSession", liveStatus.end ?? "survived");
     // Recorded TypeScript result: the swap resets the live session with code 4 (shutdown/rotation).
-    if (context.divergence) expect(liveStatus.end).toBe("reset:4");
+    if (context.divergence) expectReset(liveStatus.end, 4);
     else
       expect({ end: liveStatus.end, text: liveStatus.text }).toEqual({ end: null, text: "live" });
     for (const id of [fresh].concat(liveStatus.end ? [] : [live])) {
@@ -828,6 +860,97 @@ row(
     expect(body.webtransport.certificateHashes[0]!.algorithm).toBe("sha-256");
     const denied = await page.discovery(server.endpoint, "v1.garbage.token");
     expect(denied.status).toBe(401);
+    await server.stop();
+  },
+);
+
+/** A WebSocket echo stream from the page's origin, proven live. */
+async function webSocketStream(server: RunningServer, page: WtPage, token: string) {
+  const ws = await openWebSocket(
+    server,
+    { host: HOST, port: 9000 },
+    { origin: page.origin, token },
+  );
+  if (!ws.ok) throw new Error(JSON.stringify(ws));
+  return ws.stream;
+}
+
+async function closeWebSocket(stream: Awaited<ReturnType<typeof webSocketStream>>) {
+  stream.fin();
+  expect((await stream.close()).code).toBe(1000);
+}
+
+row(
+  "g3.wt.cross-carrier-global",
+  "maxConnections counts WebSocket and WebTransport streams together",
+  async (context) => {
+    const destination = await target(echo);
+    const { page, server } = await setup({
+      destinations: [destination.destination(HOST)],
+      limits: { maxConnections: 2 },
+    });
+    context.carrier("webtransport");
+    context.carrier("websocket");
+    const tokenFor = (sub: string) => mint(server.secret, { sub });
+    const ws = await webSocketStream(server, page, tokenFor("a"));
+    const wt = await opened(page, { ...stream(server, tokenFor("b")), session: "shared" });
+    // Both carriers' slots are taken: a third stream is refused on either carrier.
+    const excessWt = await page.open({
+      ...stream(server, tokenFor("c")),
+      session: "shared",
+      resetOnWriteFailure: true,
+    });
+    expectResetOpen(excessWt, 3);
+    const excessWs = await openWebSocket(
+      server,
+      { host: HOST, port: 9000 },
+      { origin: page.origin, token: tokenFor("c") },
+    );
+    expect(excessWs.ok ? "open" : excessWs.code).toBe("limit");
+    // Ending the WebSocket stream frees a slot a WebTransport stream can take.
+    await closeWebSocket(ws);
+    await server.until((value) => value.activeStreams === 1, 5000, "WebSocket slot released");
+    const next = await opened(page, { ...stream(server, tokenFor("c")), session: "shared" });
+    for (const id of [wt, next]) {
+      await page.fin(id);
+      expect((await page.until(id, "s.end", 10_000)).end).toBe("graceful");
+    }
+    await clean(page, server, [destination]);
+    await server.stop();
+  },
+);
+
+row(
+  "g3.wt.cross-carrier-subject",
+  "maxConnectionsPerSubject counts one subject's streams on both carriers together",
+  async (context) => {
+    const destination = await target(echo);
+    const { page, server } = await setup({
+      destinations: [destination.destination(HOST)],
+      limits: { maxConnectionsPerSubject: 1 },
+    });
+    context.carrier("webtransport");
+    context.carrier("websocket");
+    const subject = mint(server.secret, { sub: "shared-subject" });
+    const ws = await webSocketStream(server, page, subject);
+    const denied = await page.open({ ...stream(server, subject), session: "s" });
+    expectServerEnded(context, denied);
+    expect(denied).toMatchObject({ ok: false, code: "limit" });
+    // Another subject is not affected, and the subject's slot comes back when its stream ends.
+    const other = await opened(page, {
+      ...stream(server, mint(server.secret, { sub: "other" })),
+      session: "s",
+    });
+    await closeWebSocket(ws);
+    await server.until((value) => value.activeStreams === 1, 5000, "subject slot released");
+    const again = await opened(page, { ...stream(server, subject), session: "s" });
+    for (const id of [other, again]) {
+      await page.fin(id);
+      expect((await page.until(id, "s.end", 10_000)).end).toBe("graceful");
+    }
+    // The denied WebTransport open never reached the target.
+    expect(destination.accepted).toHaveLength(3);
+    await clean(page, server, [destination]);
     await server.stop();
   },
 );
