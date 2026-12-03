@@ -397,3 +397,13 @@ at 08:55:00 and 08:57:20 on 2026-12-03, with an identical stack whose top frame 
 WebTransport download has the same signature. Root-causing it is a separate task, required before
 S4. A one-off `Target crashed` in `g1.client.slow-half-close-webtransport` came from the same 11-run
 loop as the net log; no core was kept for it.
+
+## Network translator download stall, 2026-12-03
+
+`tooling/network-translator.test.ts` timed out at 30 s in run 47081667213 with one of its two
+`bun install` processes silent. A loop of the two installs on a hosted runner (run 47089478157)
+stalled 2 of 500: one connection to registry.npmjs.org got no reply to its TLS handshake (done
+after 64 s), another stopped after 19 KB of the 23 MB tarball (done after 421 s). Both processes
+were idle in the kernel. Bun retries a failed download but waits out a 300 s idle timeout first.
+Fixed in [PR 821](https://github.com/ShaulLavo/waffle/pull/821): the pinned install uses a 10 s
+idle timeout, and a test with a registry that stops sending covers the retry.
