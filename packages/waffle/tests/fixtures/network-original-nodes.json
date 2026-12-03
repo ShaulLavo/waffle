@@ -133,19 +133,18 @@
   "network-relay-fixture.ts": {
     "0:ImportDeclaration": "2a52ec318405d19e291c1215d1cf4a7907568a5779ba68943859a9e35fcbeec4",
     "1:ImportDeclaration": "213b2cf819e7da571960c3d9e5b0803d074499882eb731c2a0fa488bca134bcb",
-    "2:ImportDeclaration": "05d519340f61e862cb81d9bc3a49d2834e6b462d6abab3eb3be4f2270a8a3667",
-    "3:ImportDeclaration": "16fd65d21511aad2d2d7c186c70bf13161c86bf1d7cb4cfcf3c8ca27b29d6ce3",
-    "4:ImportDeclaration": "121c56218d9a3eda56b6e709263a4595d69beb6de10baa75b87e792b5764dc2c",
-    "5:ImportDeclaration": "b81f7b1c0d6b1def90b73f96bc9574f08f05e07629ef52296d42ab3323f9e24e",
-    "6:ImportDeclaration": "cabb62f1afb0156e17f7ec0644d9342d89fbcc37b77c5366d3c38e2919b756c6",
-    "7:ImportDeclaration": "43720abbf86e90b087e09ba746e07b1db7d9e23bc7051bc5adff5dfb413ffe0d",
-    "8:createRelayBrowserFixture": "30802c789f7351a6fe2a7e67e0b3b9b373bc4401ad0f4d47de0f3cd14613856d",
-    "9:listen": "c0a123c463e05281620fb760e020aa081c544b063faf8a9748de48379d9add76",
-    "10:stopServer": "59951ab6410440fd9a5394504c0539bab5ff88c475af616fdd4a6b99d7d8aa7d",
-    "11:destroy": "1aaa28aeb457d27cccded87a61a9fdbc65b770b78d031632e1ffcaca27c6a0f5",
-    "12:udpPort": "72226d996c8828cb8f1a36fcc8e47ffe52ec9d49c194ae5ae2e628312b6dd36a",
+    "2:ImportDeclaration": "16fd65d21511aad2d2d7c186c70bf13161c86bf1d7cb4cfcf3c8ca27b29d6ce3",
+    "3:ImportDeclaration": "121c56218d9a3eda56b6e709263a4595d69beb6de10baa75b87e792b5764dc2c",
+    "4:ImportDeclaration": "b81f7b1c0d6b1def90b73f96bc9574f08f05e07629ef52296d42ab3323f9e24e",
+    "5:ImportDeclaration": "cabb62f1afb0156e17f7ec0644d9342d89fbcc37b77c5366d3c38e2919b756c6",
+    "6:ImportDeclaration": "43720abbf86e90b087e09ba746e07b1db7d9e23bc7051bc5adff5dfb413ffe0d",
+    "7:ImportDeclaration": "79567d808324b7c495d925613a248ee0a4998f555e506b8f58bfbe7229f0a4c1",
+    "8:VariableDeclaration": "81d6b1eef471743cf3d1aee192a70526eb2a2370b22def09e5246d792d15cabe",
+    "9:createRelayBrowserFixture": "5add1f2df1a0cc0bda9ee404197fd5fb52e4f7d426c565bf78562d835a0dd306",
+    "10:listen": "c0a123c463e05281620fb760e020aa081c544b063faf8a9748de48379d9add76",
+    "11:stopServer": "59951ab6410440fd9a5394504c0539bab5ff88c475af616fdd4a6b99d7d8aa7d",
+    "12:destroy": "1aaa28aeb457d27cccded87a61a9fdbc65b770b78d031632e1ffcaca27c6a0f5",
     "13:waitFor": "b1624addb30f33176b8cf9212702d6be49171eab43a530a2270122a41000e9e8",
-    "14:assertUdpReleased": "f23b81ac02723069cdd4e342d52bb589f9ad2ece3a777f2259d313a93d9830ab",
-    "15:echoBytes": "8b62503b2c795c5cdece454170ba79c714ab6cd67a0fe2ebeb82b6e134c3f792"
+    "14:echoBytes": "8b62503b2c795c5cdece454170ba79c714ab6cd67a0fe2ebeb82b6e134c3f792"
   }
 }

@@ -32,6 +32,7 @@ function fixture(
   const endpoint: ManagedEndpoint = {
     ready: ready.promise,
     closed: closed.promise,
+    port: () => 4433,
     start() {
       if (!options.holdReady) ready.resolve();
     },

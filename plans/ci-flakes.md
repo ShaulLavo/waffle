@@ -397,3 +397,14 @@ at 08:55:00 and 08:57:20 on 2026-12-03, with an identical stack whose top frame 
 WebTransport download has the same signature. Root-causing it is a separate task, required before
 S4. A one-off `Target crashed` in `g1.client.slow-half-close-webtransport` came from the same 11-run
 loop as the net log; no core was kept for it.
+
+## Relay page navigation timeout on Firefox, 2026-12-03
+
+`packages/waffle/tests/network-browser-runner.ts firefox`, relay phase, failed on the PC with
+`navigation timed out` in the `list` group, once followed by `Process browser resource closure did
+not settle during teardown`. The suite page never said hello, so the relay carried nothing. Running
+the relay phase 12 times per version at load average 20 to 55 failed once each on main 93e73ba0 and
+on the branch that stops the fixture releasing ports, in the same interleaved pair. Passing runs
+took 8 to 35 s. `NetworkDesktopDriver.navigate` fits the foreign page load, the sentinel service
+worker registration and the suite page load into one 20 s navigation budget. No cause is confirmed.
+Next step: record the time of each of those three steps and see which one stalls.
