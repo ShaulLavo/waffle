@@ -1,10 +1,4 @@
 import { expect, test } from "bun:test";
-import { DescriptorTable } from "../core/descriptors.js";
-import { MemFS } from "../fs/memory.js";
-import { ProcessABI } from "../proc/abi.js";
-import type { PipeEndpoint } from "../proc/pipes.js";
-import { ExecutableRegistry } from "../proc/registry.js";
-import { ProcessSupervisor } from "../proc/supervisor.js";
 import { PipeRealm, PipeStreams as Streams, plainRealm } from "./fixtures/pipe-interleave.ts";
 
 const AGAIN = -6;
@@ -34,53 +28,6 @@ function relayPipe() {
   expect(streams.write(writer, 0, 4)).toBe(4);
   expect(streams.take(reader, 4)).toBe(AGAIN);
   return { page, pipe, writer, reader, other, streams };
-}
-
-const ALL = (1n << 29n) - 1n;
-const SUBSCRIPTIONS = 256;
-const EVENTS = 512;
-const BYTES = 4096;
-
-/** A process whose descriptor 3 is `reader`, driven through its ABI's poll and read imports. */
-function pollProcess(reader: PipeEndpoint) {
-  const descriptors = new DescriptorTable();
-  const supervisor = new ProcessSupervisor({
-    registry: new ExecutableRegistry(),
-    launch() {
-      throw new Error("not launched by this test");
-    },
-  });
-  const pid = supervisor.createRoot({ descriptors });
-  const memory = new WebAssembly.Memory({ initial: 1 });
-  let waits = 0;
-  const abi = new ProcessABI({
-    processIdentity: supervisor.get(pid)!.processIdentity,
-    memory,
-    descriptors,
-    fs: new MemFS(),
-    pid,
-    service: supervisor,
-    signals: supervisor.get(pid)!,
-    wait() {
-      waits++;
-    },
-  });
-  const fd = descriptors.open(reader, ALL, ALL);
-  const view = new DataView(memory.buffer);
-  view.setUint32(SUBSCRIPTIONS, 0, true);
-  view.setUint32(SUBSCRIPTIONS + 4, fd, true);
-  view.setBigUint64(SUBSCRIPTIONS + 8, 1n, true);
-  return {
-    poll: (timeout: number) => abi.imports.poll!(SUBSCRIPTIONS, 1, timeout, EVENTS),
-    read: (count: number) => abi.imports.read!(fd, BYTES, count),
-    get waits() {
-      return waits;
-    },
-    close() {
-      descriptors.dispose();
-      supervisor.dispose();
-    },
-  };
 }
 
 /** Run `observe` before every atomic operation the supervisor's realm makes. */
@@ -126,9 +73,9 @@ test("a reader scanning at every step of a failed delivery is never left asleep"
 });
 
 /** One worker driven through a shared gate: word 0 is the test's command, word 1 the worker's
- * state, word 2 its result. */
+ * state, words 2 and 3 its results. */
 class GatedWorker {
-  readonly gate = new Int32Array(new SharedArrayBuffer(12));
+  readonly gate = new Int32Array(new SharedArrayBuffer(16));
   private readonly worker: Worker;
   constructor(fixture: string) {
     this.worker = new Worker(new URL(`./fixtures/${fixture}`, import.meta.url));
@@ -152,6 +99,9 @@ class GatedWorker {
   }
   get result(): number {
     return Atomics.load(this.gate, 2);
+  }
+  get detail(): number {
+    return Atomics.load(this.gate, 3);
   }
   terminate(): void {
     this.worker.terminate();
@@ -230,10 +180,10 @@ test("a scan that loads a ring cursor before a drain and a delivery counts the b
 
 /** `relayPipe` with its supervisor in a worker, parked inside its first delivery after the
  * reader's bytes were published and before the staged count was cleared. */
-async function parkedDelivery(release?: number) {
+async function parkedDelivery() {
   const pipe = relayPipe();
   const supervisor = new GatedWorker("pipe-supervisor-worker.ts");
-  await supervisor.start({ handle: pipe.writer.handle(), release });
+  await supervisor.start({ handle: pipe.writer.handle() });
   supervisor.set(1);
   supervisor.until(1);
   return { ...pipe, supervisor };
@@ -267,16 +217,41 @@ test("a reader that drains a delivery inside its handoff sees no phantom bytes, 
 // bash-web's `read -t 0` decides from one zero-timeout process poll. While the parked
 // supervisor's handoff is open, that poll must wait for it and report the bytes a read takes.
 test("a zero-timeout process poll that overlaps a delivery reports the bytes a read returns", async () => {
-  const { reader, supervisor } = await parkedDelivery(250);
-  const process = pollProcess(reader);
+  const { reader, supervisor } = await parkedDelivery();
+  const poll = new GatedWorker("pipe-scan-worker.ts");
   try {
-    expect(process.poll(0)).toBe(1);
+    await poll.start({ handle: reader.handle(), poll: true });
+    poll.set(1);
+    // State 2 here would be a poll that returned while the handoff was still open.
+    expect(poll.until(2, 3)).toBe(3);
+    supervisor.set(2);
+    expect(poll.until(2)).toBe(2);
+    expect({ events: poll.result, read: poll.detail }).toEqual({ events: 1, read: 4 });
     expect(supervisor.until(2)).toBe(2);
-    expect(process.read(8)).toBe(4);
-    expect(process.waits).toBe(0);
   } finally {
-    process.close();
     supervisor.terminate();
+    poll.terminate();
+  }
+}, 30_000);
+
+// The supervisor dies inside a handoff, so the generation word stays odd, and the host then
+// disposes the pipe. A reader waiting out that handoff must return the closed result, so its
+// process can go on to handle signals, instead of waiting for a handoff that never ends.
+test("disposing the pipe releases a reader waiting out a handoff that never ends", async () => {
+  const { pipe, reader, supervisor } = await parkedDelivery();
+  const scan = new GatedWorker("pipe-scan-worker.ts");
+  try {
+    await scan.start({ handle: reader.handle() });
+    scan.set(1);
+    expect(scan.until(2, 3)).toBe(3);
+    supervisor.terminate();
+    pipe.dispose();
+    expect(scan.until(2)).toBe(2);
+    // nbytes 0, readable and hangup: the readiness of a closed read endpoint.
+    expect({ nbytes: scan.result, flags: scan.detail }).toEqual({ nbytes: 0, flags: 0b11 });
+  } finally {
+    supervisor.terminate();
+    scan.terminate();
   }
 }, 30_000);
 

@@ -360,20 +360,24 @@ class PipeState {
       ringReduce(this.readers, 0, (total, ring) => total + (ring.owner !== 0 ? ring.available : 0))
     );
   }
-  /** `relayTotal` for a reader, read as one snapshot. The generation word is odd while the
+  /** `relayTotal` for `reader`, read as one snapshot. The generation word is odd while the
    * supervisor moves bytes between the places it sums, and changes with every move. A scan that
    * overlaps a move could count the moving bytes twice, or pair a ring's cursors from either
    * side of it, so the reader waits for the move to end and scans again. Moves are short and
-   * synchronous, and the supervisor never waits on a reader inside one. */
-  relayAvailable(): number {
+   * synchronous, and the supervisor never waits on a reader inside one. A supervisor that dies
+   * inside a move leaves the word odd, so the scan returns -1 once `reader` is dead, for
+   * example after the host disposes the pipe (disposal notifies the word). */
+  relayAvailable(reader: { readonly live: boolean }): number {
     for (;;) {
       const before = atomicsLoad(this.handoff, 0);
       if (before & 1) {
+        if (!reader.live) return -1;
         awaitHandoff(this.handoff, before);
         continue;
       }
       const total = this.relayTotal();
       if (atomicsLoad(this.handoff, 0) === before) return total;
+      if (!reader.live) return -1;
     }
   }
   nextTicket(): bigint {
@@ -792,8 +796,7 @@ export class PipeEndpoint implements Stream {
     }
   }
   readiness(): Readiness {
-    if (!this.live)
-      return { readable: this.mode === "read", writable: false, hangup: true, nbytes: 0 };
+    if (!this.live) return this.closedReadiness();
     if (this.mode === "write") {
       const writable = this.state.hasReaders() && this.ring.writable;
       return {
@@ -803,9 +806,13 @@ export class PipeEndpoint implements Stream {
         nbytes: 0,
       };
     }
-    const nbytes = this.state.relay ? this.state.relayAvailable() : this.state.queued();
+    const nbytes = this.state.relay ? this.state.relayAvailable(this) : this.state.queued();
+    if (nbytes < 0) return this.closedReadiness();
     const hangup = this.state.relay ? this.ring.closed : this.state.eof();
     return { readable: nbytes > 0 || hangup, writable: false, hangup, nbytes };
+  }
+  private closedReadiness(): Readiness {
+    return { readable: this.mode === "read", writable: false, hangup: true, nbytes: 0 };
   }
   async waitReaderHangup(): Promise<void> {
     for (;;) {
@@ -1174,6 +1181,8 @@ export class PipeController {
     this.delivery = undefined;
     atomicsStore(this.state.control, 4, 0);
     atomicsStore(this.state.control, 3, 1);
+    // A reader may be waiting out a handoff this pipe's supervisor never finishes.
+    atomicsNotify(this.state.handoff, 0);
     const rings = this.state.writers.length + this.state.readers.length;
     for (let index = 0; index < rings; index++) {
       const ring =

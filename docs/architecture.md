@@ -501,7 +501,9 @@ generation word. A reader that finds a move in progress waits on that word until
 then scans again, so it never counts the same bytes twice and a zero-timeout poll still sees a
 delivery it can read. Moves are short, synchronous and never wait on a reader. A thread that
 cannot block (a browser page) spins instead, and a page-side reader shares the supervisor's
-thread, so it never finds a move in progress.
+thread, so it never finds a move in progress. A supervisor that dies inside a move leaves the word
+odd; once the host disposes the pipe, which notifies the word, a waiting reader returns the closed
+endpoint's readiness.
 
 Header byte 44 holds the pipe layout version. A new pipe is stamped with it, and every attach
 (host controller, worker controller or endpoint) refuses a buffer with another version or too
