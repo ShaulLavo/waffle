@@ -4,11 +4,26 @@ import { Errno, VfsErrnoError } from "../errno.js";
  * The workspace's exclusive cross-tab Web Lock. Every owner of a workspace takes it, whatever
  * disk holds the volume (IndexedDB or OPFS), so one busy check sees them all.
  */
-export const workspaceLockName = (workspace: string): string => `waffle-diskfs-lock-${workspace}`;
+const WORKSPACE_LOCK_PREFIX = "waffle-diskfs-lock-";
+export const workspaceLockName = (workspace: string): string =>
+  `${WORKSPACE_LOCK_PREFIX}${workspace}`;
 
 /** Whether the platform has Web Locks to hold a workspace lease with. */
 export function hasWebLocks(): boolean {
   return typeof navigator !== "undefined" && navigator.locks !== undefined;
+}
+
+/** Every workspace whose lock some owner of this origin holds now. Requests no lock. */
+export async function heldWorkspaceLocks(): Promise<ReadonlySet<string>> {
+  if (!hasWebLocks()) return new Set();
+  const { held = [] } = await navigator.locks.query();
+  return new Set(
+    held.flatMap((lock) =>
+      lock.name?.startsWith(WORKSPACE_LOCK_PREFIX)
+        ? [lock.name.slice(WORKSPACE_LOCK_PREFIX.length)]
+        : [],
+    ),
+  );
 }
 
 /**

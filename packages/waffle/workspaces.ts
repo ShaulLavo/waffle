@@ -16,6 +16,7 @@ export type {
   OperationReceipt,
   WorkspaceId,
   WorkspaceInfo,
+  WorkspaceListing,
   WorkspaceMetadata,
   WorkspaceRemovalResult,
   WorkspaceSession,

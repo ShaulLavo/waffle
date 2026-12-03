@@ -288,6 +288,15 @@ export interface WorkspaceInfo {
   readonly metadataVersion: number;
 }
 
+/** A catalog row as `list()` and `inspect()` report it, with who holds the workspace now. */
+export interface WorkspaceListing extends WorkspaceInfo {
+  /**
+   * Another owner holds the workspace: a runtime or session in some page, tab or worker of this
+   * origin, other than a session or export this API object holds itself.
+   */
+  readonly openElsewhere: boolean;
+}
+
 export interface WorkspaceSession {
   readonly filesystem: RootedFilesystem;
   readonly info: WorkspaceInfo;
@@ -315,8 +324,8 @@ export interface WorkspacesApi {
     readonly name: string;
     readonly metadata?: WorkspaceMetadata;
   }): Promise<WorkspaceInfo>;
-  list(): Promise<readonly WorkspaceInfo[]>;
-  inspect(id: WorkspaceId): Promise<WorkspaceInfo>;
+  list(): Promise<readonly WorkspaceListing[]>;
+  inspect(id: WorkspaceId): Promise<WorkspaceListing>;
   /**
    * Replace a workspace's metadata without opening it. Last write wins, unless `ifVersion` is
    * given: then the write fails `ESTALE` when another write landed first. Data JSON cannot carry

@@ -261,6 +261,10 @@ export class FakeLocks {
   held(name: string): boolean {
     return this.queues.has(name);
   }
+  /** Like `LockManager.query`: one exclusive entry per held lock name. */
+  async query(): Promise<{ readonly held: readonly { readonly name: string }[] }> {
+    return { held: Array.from(this.queues.keys(), (name) => ({ name })) };
+  }
   private release(name: string): void {
     const next = this.queues.get(name)?.shift();
     if (next) return next();

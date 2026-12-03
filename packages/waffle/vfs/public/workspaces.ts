@@ -21,6 +21,7 @@ import type {
   OperationReceipt,
   WorkspaceId,
   WorkspaceInfo,
+  WorkspaceListing,
   WorkspaceMetadata,
   WorkspaceRemovalResult,
   WorkspaceSession,
@@ -59,6 +60,11 @@ export interface WorkspaceTakeoverDeps {
 export interface WorkspacesBackendDeps {
   readonly catalog: WorkspaceCatalogStore;
   readonly leaseProvider: VolumeLeaseProvider;
+  /**
+   * The workspaces other owners hold now, read without taking anything. Without it, `list()`
+   * and `inspect()` report every workspace as not open elsewhere.
+   */
+  readonly heldElsewhere?: () => Promise<ReadonlySet<WorkspaceId>>;
   readonly takeover?: WorkspaceTakeoverDeps;
   readonly removalBackend?: TombstoneRemovalBackend;
   readonly restoreMetadata?: (
@@ -70,7 +76,8 @@ export interface WorkspacesBackendDeps {
 
 /**
  * Create the standalone `@waffle-os/runtime/workspaces` API surface (Spec §12).
- * - `list()` and `inspect(id)` are catalog-only and never open disk handles.
+ * - `list()` and `inspect(id)` read the catalog and who holds each workspace, and never open disk
+ *   handles or take a lease.
  * - `open(id)` reuses the same engine under the exclusive volume lease and honors `signal`.
  * - `export()` and `import()` dynamically load `../archive/index.js` on demand, release leases
  *   on every failure path, spill paged maps to driver-backed unlinked storage, and clean up
@@ -184,6 +191,9 @@ export function createWorkspacesApi(deps: WorkspacesBackendDeps): WorkspacesApi 
   const cleanupDraftVolume = (draftId: WorkspaceId): Promise<void> =>
     removeDraftVolume(deps, draftId);
 
+  const heldElsewhere = (): Promise<ReadonlySet<WorkspaceId>> =>
+    deps.heldElsewhere?.() ?? Promise.resolve(new Set());
+
   return {
     async create(options: {
       readonly name: string;
@@ -198,14 +208,15 @@ export function createWorkspacesApi(deps: WorkspacesBackendDeps): WorkspacesApi 
       );
     },
 
-    list(): Promise<readonly WorkspaceInfo[]> {
-      return deps.catalog.listRecords();
+    async list(): Promise<readonly WorkspaceListing[]> {
+      const [records, held] = await Promise.all([deps.catalog.listRecords(), heldElsewhere()]);
+      return records.map((info) => ({ ...info, openElsewhere: held.has(info.id) }));
     },
 
-    async inspect(id: WorkspaceId): Promise<WorkspaceInfo> {
-      const record = await deps.catalog.getRecord(id);
+    async inspect(id: WorkspaceId): Promise<WorkspaceListing> {
+      const [record, held] = await Promise.all([deps.catalog.getRecord(id), heldElsewhere()]);
       if (!record) throw new VfsErrnoError(Errno.ENOENT, `Workspace ${id} not found`);
-      return record;
+      return { ...record, openElsewhere: held.has(id) };
     },
 
     async setMetadata(

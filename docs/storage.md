@@ -31,7 +31,7 @@ and removal backend.
 | Method                     | What it does                                                                                      |
 | -------------------------- | ------------------------------------------------------------------------------------------------- |
 | `create({ name })`         | Records a new workspace in the catalog.                                                           |
-| `list()`, `inspect(id)`    | Read the catalog only. They open no storage.                                                      |
+| `list()`, `inspect(id)`    | Read the catalog and report `openElsewhere`. They open no storage and take no lock.               |
 | `setMetadata(id, data)`    | Replaces the app's metadata on the catalog row, without opening the workspace.                    |
 | `open(id, options)`        | Takes the exclusive lease and returns a session with a `RootedFilesystem`. Honors `onBusy`.       |
 | `requestTakeover(id)`      | Asks the current holder, over the coordination channel, to flush and release.                     |
@@ -43,6 +43,14 @@ and removal backend.
 `{ status: "busy", reason }` with `reason` `"unresponsive"` or `"flush-failed"`. It returns with the
 lease free; call `open` to take it. `remove` needs the optional removal backend and fails with
 `ENOTSUP` without one. An interrupted removal finishes on the next attempt.
+
+## Open elsewhere
+
+Each entry `list()` and `inspect()` return carries `openElsewhere`: whether another owner holds the
+workspace's lock right now, such as a runtime in another tab or this page's own runtime. Sessions
+and exports the same workspaces API object holds do not count. Waffle reads this with
+`navigator.locks.query()`, so a landing page can show "open in another tab" without knowing
+Waffle's lock names. It is a snapshot: the owner may let go a moment later.
 
 ## App metadata
 

@@ -5,7 +5,7 @@ import {
   isVisibleRow,
   type CatalogRow,
 } from "../diskfs/workspace-catalog.js";
-import { workspaceLockName } from "../diskfs/workspace-lock.js";
+import { heldWorkspaceLocks, workspaceLockName } from "../diskfs/workspace-lock.js";
 import { Errno, VfsErrnoError } from "../errno.js";
 import type {
   RemoveExtentContext,
@@ -390,10 +390,17 @@ export function createBrowserWorkspacesApi(options: BrowserWorkspacesOptions = {
   };
 
   const coordinationChannel = broadcastCoordination(channelName);
+  /** Held by some owner, minus the leases this API object holds itself. */
+  const heldElsewhere = async (): Promise<ReadonlySet<WorkspaceId>> => {
+    const held = await heldWorkspaceLocks();
+    return new Set(Array.from(held).filter((id) => !leased.has(id)));
+  };
+
   const api = createWorkspacesApi({
     catalog,
     leaseProvider,
     removalBackend,
+    heldElsewhere,
     ...(coordinationChannel
       ? { takeover: { channel: coordinationChannel, probeFree: probeWorkspaceFree } }
       : {}),

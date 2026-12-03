@@ -7,6 +7,8 @@ export interface DeletePageApi {
   createAndHoldDanglingIdb(name: string): Promise<string>;
   closeDanglingIdb(id: string): Promise<void>;
   waitForLockFree(id: string, timeoutMs: number): Promise<void>;
+  /** `openElsewhere` as `list()` and `inspect()` report it here. */
+  openElsewhere(id: string): Promise<{ readonly listed: boolean; readonly inspected: boolean }>;
   /** Mount a removed workspace by id: the errno it fails with, and whether storage came back. */
   mountRemoved(id: string): Promise<{ readonly errno: number; readonly recreated: boolean }>;
   removeAndInspect(
@@ -85,6 +87,12 @@ const pageApi: DeletePageApi = {
       await new Promise((resolve) => setTimeout(resolve, 10));
     }
     throw new Error(`Timed out waiting for lock waffle-diskfs-lock-${id} to release`);
+  },
+
+  async openElsewhere(id) {
+    const listed = (await api.list()).find((entry) => entry.id === id);
+    if (!listed) throw new Error(`Workspace ${id} is not listed`);
+    return { listed: listed.openElsewhere, inspected: (await api.inspect(id)).openElsewhere };
   },
 
   async mountRemoved(id) {
