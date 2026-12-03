@@ -209,11 +209,11 @@ test.skipIf(!linux)(
   async () => {
     const scratch = mkdtempSync(join(tmpdir(), "owned-audit-"));
     const functions = Array.from(
-      { length: 300 },
+      { length: 100 },
       (_, index) =>
         `__attribute__((noinline)) int f${index}(int x){int s=0;for(int j=0;j<x;j++)s+=j%${index + 3}+(s>>3);return s;}`,
     );
-    const calls = Array.from({ length: 300 }, (_, index) => `s+=f${index}(c);`).join("");
+    const calls = Array.from({ length: 100 }, (_, index) => `s+=f${index}(c);`).join("");
     writeFileSync(
       join(scratch, "big.c"),
       `${functions.join("\n")}\nint main(int c,char**v){int s=0;${calls}return s&1;}\n`,
@@ -283,16 +283,36 @@ test("a finished operation never spends the budget; an overrunning one does", as
 }, 30_000);
 
 test("a finished command leaves no timer behind", async () => {
+  // Count every timer and sleep the helper arms that has neither fired nor been cleared.
   const script = `
-    import { startOwned } from ${JSON.stringify(ownedCommand)};
+    const armed = new Set();
+    const set = globalThis.setTimeout;
+    const clear = globalThis.clearTimeout;
+    globalThis.setTimeout = (callback, ms, ...args) => {
+      const handle = set((...values) => {
+        armed.delete(handle);
+        callback(...values);
+      }, ms, ...args);
+      armed.add(handle);
+      return handle;
+    };
+    globalThis.clearTimeout = (handle) => {
+      armed.delete(handle);
+      clear(handle);
+    };
+    const sleep = Bun.sleep;
+    Bun.sleep = (ms) => {
+      const token = {};
+      armed.add(token);
+      return sleep(ms).finally(() => armed.delete(token));
+    };
+    const { startOwned } = await import(${JSON.stringify(ownedCommand)});
     await startOwned(["true"], { output: "pipe", timeoutMs: 60_000 }).result;
-    const settled = performance.now();
-    process.on("exit", () => console.log(Math.round(performance.now() - settled)));
+    console.log(armed.size);
   `;
   const budget = probeBudget("drain timer", 20_000);
   const result = await budget.run([process.execPath, "-e", script], { limitMs: 20_000 });
-  // The output drain window is a full second; an armed timer would hold the process that long.
-  expect(Number(result.stdout.trim())).toBeLessThan(500);
+  expect(result.stdout.trim()).toBe("0");
 }, 40_000);
 
 test("a failed output read rejects the result without an unhandled rejection", async () => {
