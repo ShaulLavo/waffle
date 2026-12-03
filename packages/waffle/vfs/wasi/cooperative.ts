@@ -9,6 +9,7 @@ import {
   type FileSystem,
   type ResolvedPath,
 } from "../../core/filesystem.js";
+import { dirname, normalize } from "../../core/path.js";
 import { canonical } from "./adapter-helpers.js";
 
 const VIRTUAL_DIRECTORIES: readonly string[] = [
@@ -24,16 +25,22 @@ const MAX_LOGICAL_FD = 0xffff_ffff;
 interface WalkEntry {
   readonly prefix: string | undefined;
   readonly kind: FileStat["kind"] | "missing";
-  readonly handle?: FileHandle;
-  readonly resolved?: ResolvedPath;
+  /** Symlink-free path relative to `/` (`""` for root); undefined for synthetic virtual dirs. */
+  readonly relPath?: string;
   readonly syntheticEtc?: true;
 }
 
+interface DirIdentity {
+  readonly relPath: string;
+  readonly dev: number | undefined;
+  readonly ino: number;
+}
+
 interface ReservedParents {
-  dev?: FileHandle;
-  devFd?: FileHandle;
-  procFd?: FileHandle;
-  etc?: FileHandle;
+  dev?: DirIdentity;
+  devFd?: DirIdentity;
+  procFd?: DirIdentity;
+  etc?: DirIdentity;
 }
 
 function stdioAlias(name: string): number | undefined {
@@ -56,51 +63,48 @@ function directLogicalAlias(path: string): number | undefined {
   return undefined;
 }
 
-function resolveDirHandle(
+/**
+ * Resolve a physical reserved directory (`dev`, `dev/fd`, `proc/self/fd`, `etc`) without
+ * following user symlinks, allowing only procfs's own `/proc/self` link. A symlink such as
+ * `/dev/fd -> /names` therefore never classifies `/names` as a reserved descriptor directory.
+ */
+function resolveReservedDir(
   fs: FileSystem,
   root: FileHandle,
-  relPath: string,
-): FileHandle | undefined {
-  const found = fs.resolve(root, relPath, true, true);
-  if (typeof found === "number" || found.node === undefined) return undefined;
-  return fs.stat(found.node).kind === "directory" ? found.node : undefined;
+  parts: readonly string[],
+): DirIdentity | undefined {
+  let relPath = "";
+  let lastStat: FileStat | undefined;
+  for (const part of parts) {
+    const nextRel = relPath ? `${relPath}/${part}` : part;
+    const found = fs.resolve(root, nextRel, false, true);
+    if (typeof found === "number" || found.node === undefined) return undefined;
+    const stat = fs.stat(found.node);
+    if (stat.kind === "symlink") {
+      if (relPath !== "proc" || part !== "self" || !stat.procSelf) return undefined;
+      const target = fs.readlink(found.node);
+      if (!/^\d+$/.test(target)) return undefined;
+      const pidRel = `proc/${target}`;
+      const pidFound = fs.resolve(root, pidRel, false, true);
+      if (typeof pidFound === "number" || pidFound.node === undefined) return undefined;
+      const pidStat = fs.stat(pidFound.node);
+      if (pidStat.kind !== "directory") return undefined;
+      relPath = pidRel;
+      lastStat = pidStat;
+      continue;
+    }
+    if (stat.kind !== "directory") return undefined;
+    relPath = nextRel;
+    lastStat = stat;
+  }
+  return lastStat ? { relPath, dev: lastStat.dev, ino: lastStat.ino } : undefined;
 }
 
-function matchesHandle(
-  fs: FileSystem,
-  handle: FileHandle | undefined,
-  reserved: FileHandle | undefined,
-): boolean {
-  return handle !== undefined && reserved !== undefined && sameInode(fs, handle, reserved);
-}
-
-function isShadowedPath(
-  fs: FileSystem,
-  root: FileHandle,
-  resolved: ResolvedPath,
-  machineId: boolean,
-): boolean {
-  if (resolved.parent === undefined) return false;
-  const name = resolved.name;
-  if (name === "null" || stdioAlias(name) !== undefined) {
-    return matchesHandle(fs, resolved.parent, resolveDirHandle(fs, root, "dev"));
-  }
-  if (/^\d+$/.test(name)) {
-    return (
-      matchesHandle(fs, resolved.parent, resolveDirHandle(fs, root, "dev/fd")) ||
-      matchesHandle(fs, resolved.parent, resolveDirHandle(fs, root, "proc/self/fd"))
-    );
-  }
-  if (machineId && name === "machine-id" && resolved.node === undefined) {
-    return matchesHandle(fs, resolved.parent, resolveDirHandle(fs, root, "etc"));
-  }
-  return false;
-}
-
-function checkDirectorySearch(fs: FileSystem, entry: WalkEntry): number {
+function checkDirectorySearch(fs: FileSystem, root: FileHandle, entry: WalkEntry): number {
   if (entry.kind !== "directory") return 54;
-  if (entry.handle === undefined) return 0;
-  const result = fs.resolve(entry.handle, ".");
+  if (entry.relPath === undefined) return 0;
+  const target = entry.relPath === "" ? "." : `${entry.relPath}/.`;
+  const result = fs.resolve(root, target, false, true);
   return typeof result === "number" ? result : 0;
 }
 
@@ -108,6 +112,50 @@ function isVirtualDirectory(prefix: string | undefined, machineId: boolean): boo
   if (prefix === undefined) return false;
   if (VIRTUAL_DIRECTORIES.includes(prefix)) return true;
   return machineId && prefix === "/etc";
+}
+
+function isReservedPrefix(normPath: string): boolean {
+  return (
+    normPath === "/dev" ||
+    normPath.startsWith("/dev/") ||
+    normPath === "/proc" ||
+    normPath.startsWith("/proc/") ||
+    normPath === "/etc" ||
+    normPath.startsWith("/etc/")
+  );
+}
+
+/**
+ * Single-call fast path when `path` is symlink-free and cannot touch `/dev`, `/proc`, or `/etc`.
+ * Any symlink hop (even an intermediate one pointing into `/dev/stdout`) causes `realpath` to
+ * diverge from the lexical path and falls back to the component walker.
+ */
+function tryOrdinaryFastPath(
+  fs: FileSystem,
+  rootHandle: FileHandle,
+  path: string,
+  followFinal: boolean,
+  options: CooperativeResolveOptions,
+): CooperativePathLease | undefined {
+  if (options.expectedAlias !== null || path.includes("..")) return undefined;
+  const norm = normalize(`/${path}`);
+  if (isReservedPrefix(norm)) return undefined;
+  const fast = fs.resolve(rootHandle, path, followFinal, true);
+  if (typeof fast === "number") return undefined;
+  if (fast.node !== undefined && fs.stat(fast.node).kind !== "symlink") {
+    const real = fs.realpath(rootHandle, path, true);
+    if (real !== norm) return undefined;
+    return retainCooperativePath(fs, { kind: "inode", ...fast });
+  }
+  if (fast.node === undefined && followFinal) {
+    const raw = fs.resolve(rootHandle, path, false, true);
+    if (typeof raw === "number" || raw.node !== undefined) return undefined;
+  }
+  const parentLex = dirname(norm);
+  const parentRel = parentLex === "/" ? "." : parentLex.slice(1);
+  const parentReal = fs.realpath(rootHandle, parentRel, true);
+  if (parentReal !== parentLex) return undefined;
+  return retainCooperativePath(fs, { kind: "inode", ...fast });
 }
 
 class CooperativeWalk {
@@ -119,12 +167,12 @@ class CooperativeWalk {
   private offset = 0;
   private expansions = 0;
   private expandedLink = false;
-  private dot = false;
   private readonly direct: number | undefined;
 
   constructor(
     private readonly fs: FileSystem,
-    private readonly root: WalkEntry & { readonly handle: FileHandle },
+    private readonly rootHandle: FileHandle,
+    private readonly root: WalkEntry,
     path: string,
     private readonly followFinal: boolean,
     private readonly options: CooperativeResolveOptions,
@@ -153,21 +201,29 @@ class CooperativeWalk {
   private loadReserved(): ReservedParents {
     if (this.reservedLoaded) return this.reserved;
     this.reservedLoaded = true;
-    this.reserved.dev = resolveDirHandle(this.fs, this.root.handle, "dev");
-    this.reserved.devFd = resolveDirHandle(this.fs, this.root.handle, "dev/fd");
-    this.reserved.procFd = resolveDirHandle(this.fs, this.root.handle, "proc/self/fd");
+    this.reserved.dev = resolveReservedDir(this.fs, this.rootHandle, ["dev"]);
+    this.reserved.devFd = resolveReservedDir(this.fs, this.rootHandle, ["dev", "fd"]);
+    this.reserved.procFd = resolveReservedDir(this.fs, this.rootHandle, ["proc", "self", "fd"]);
     if (this.options.machineId) {
-      this.reserved.etc = resolveDirHandle(this.fs, this.root.handle, "etc");
+      this.reserved.etc = resolveReservedDir(this.fs, this.rootHandle, ["etc"]);
     }
     return this.reserved;
   }
 
+  private matchesIdentity(identity: DirIdentity | undefined): boolean {
+    if (!identity || this.current.relPath === undefined) return false;
+    if (this.current.relPath === identity.relPath) return true;
+    const found = this.fs.resolve(this.rootHandle, this.current.relPath || ".", false, true);
+    if (typeof found === "number" || found.node === undefined) return false;
+    const stat = this.fs.stat(found.node);
+    return stat.ino === identity.ino && stat.dev === identity.dev;
+  }
+
   private step(part: string): CooperativePath | number | undefined {
     if (!part) return undefined;
-    const searchErr = checkDirectorySearch(this.fs, this.current);
+    const searchErr = checkDirectorySearch(this.fs, this.rootHandle, this.current);
     if (searchErr) return searchErr;
     if (this.current.syntheticEtc && part !== "." && part !== "machine-id") return 44;
-    this.dot = part === "." || part === "..";
     if (part === ".") return undefined;
     if (part === "..") return this.up();
     const special = this.matchReserved(part);
@@ -189,22 +245,17 @@ class CooperativeWalk {
   }
 
   private isDevParent(): boolean {
-    if (this.current.prefix === "/dev") return true;
-    return matchesHandle(this.fs, this.current.handle, this.loadReserved().dev);
+    return this.current.prefix === "/dev" || this.matchesIdentity(this.loadReserved().dev);
   }
 
   private isFdParent(): boolean {
     if (this.current.prefix === "/dev/fd" || this.current.prefix === "/proc/self/fd") return true;
     const reserved = this.loadReserved();
-    return (
-      matchesHandle(this.fs, this.current.handle, reserved.devFd) ||
-      matchesHandle(this.fs, this.current.handle, reserved.procFd)
-    );
+    return this.matchesIdentity(reserved.devFd) || this.matchesIdentity(reserved.procFd);
   }
 
   private isEtcParent(): boolean {
-    if (this.current.prefix === "/etc") return true;
-    return matchesHandle(this.fs, this.current.handle, this.loadReserved().etc);
+    return this.current.prefix === "/etc" || this.matchesIdentity(this.loadReserved().etc);
   }
 
   private finishAlias(logical: number): CooperativePath | number {
@@ -227,38 +278,38 @@ class CooperativeWalk {
   private stepPhysical(part: string): CooperativePath | number | undefined {
     const nextPrefix =
       this.current.prefix === undefined ? undefined : `${this.current.prefix}/${part}`;
-    const resolved =
-      this.current.handle === undefined
-        ? undefined
-        : this.fs.resolve(this.current.handle, part, false, false);
+    if (this.current.relPath === undefined) return this.stepMissing(nextPrefix, part, undefined);
+    const childRel = this.current.relPath === "" ? part : `${this.current.relPath}/${part}`;
+    const resolved = this.fs.resolve(this.rootHandle, childRel, false, true);
     if (typeof resolved === "number") return resolved;
-    if (resolved?.node !== undefined) return this.stepNode(nextPrefix, resolved);
+    if (resolved.node !== undefined) return this.stepNode(nextPrefix, childRel, resolved);
     return this.stepMissing(nextPrefix, part, resolved);
   }
 
   private stepNode(
     prefix: string | undefined,
+    childRel: string,
     resolved: ResolvedPath,
   ): CooperativePath | number | undefined {
     const node = resolved.node!;
-    const kind = this.fs.stat(node).kind;
-    if (kind === "symlink") return this.stepSymlink(prefix, node, resolved);
+    const stat = this.fs.stat(node);
+    if (stat.kind === "symlink") return this.stepSymlink(prefix, node, stat, resolved);
     this.parents.push(this.current);
-    this.current = { prefix, handle: node, kind, resolved };
+    this.current = { prefix, kind: stat.kind, relPath: childRel };
     return undefined;
   }
 
   private stepSymlink(
     prefix: string | undefined,
     link: FileHandle,
+    stat: FileStat,
     resolved: ResolvedPath,
   ): CooperativePath | number | undefined {
-    if (prefix === "/proc/self" && !this.final() && this.current.handle !== undefined) {
+    if (prefix === "/proc/self" && stat.procSelf && !this.final()) {
       const procSelf = this.stepProcSelf(link);
       if (procSelf !== undefined) return procSelf === 0 ? undefined : procSelf;
     }
-    const isFinal = this.final();
-    if (isFinal && !this.followFinal) {
+    if (this.final() && !this.followFinal) {
       if (this.trailing()) return 54;
       if (this.options.expectedAlias !== null) return 76;
       return { kind: "inode", ...resolved, trailingSlash: false };
@@ -280,20 +331,17 @@ class CooperativeWalk {
    * a direct alias.
    */
   private stepProcSelf(link: FileHandle): number | undefined {
+    if (this.current.relPath === undefined) return undefined;
     if (this.expansions >= MAX_SYMLINK_EXPANSIONS) return 32;
     const target = this.fs.readlink(link);
     if (!/^\d+$/.test(target)) return undefined;
-    const pidDir = this.fs.resolve(this.current.handle!, target, false, false);
+    const pidRel = `${this.current.relPath}/${target}`;
+    const pidDir = this.fs.resolve(this.rootHandle, pidRel, false, true);
     if (typeof pidDir === "number" || pidDir.node === undefined) return undefined;
     if (this.fs.stat(pidDir.node).kind !== "directory") return undefined;
     this.expansions++;
     this.parents.push(this.current);
-    this.current = {
-      prefix: "/proc/self",
-      handle: pidDir.node,
-      kind: "directory",
-      resolved: pidDir,
-    };
+    this.current = { prefix: "/proc/self", kind: "directory", relPath: pidRel };
     return 0;
   }
 
@@ -334,14 +382,7 @@ class CooperativeWalk {
       this.current = parent;
       return undefined;
     }
-    if (this.current.handle === undefined) return 44;
-    const physical = this.fs.resolve(this.current.handle, "..", false, true);
-    if (typeof physical === "number") return physical;
-    if (physical.node === undefined) return 44;
-    const atRoot = sameInode(this.fs, physical.node, this.root.handle);
-    this.restart(
-      atRoot ? this.root : { prefix: undefined, kind: "directory", handle: physical.node },
-    );
+    this.restart(this.root);
     return undefined;
   }
 
@@ -349,20 +390,17 @@ class CooperativeWalk {
     const trailing = this.trailing();
     if (trailing && this.current.kind !== "directory") return 54;
     if (this.options.expectedAlias !== null) return 76;
-    if (this.current.handle === undefined) return 44;
-    if (!this.dot && this.current.resolved) {
-      return { kind: "inode", ...this.current.resolved, trailingSlash: trailing };
-    }
-    const here = this.fs.resolve(this.current.handle, ".");
-    if (typeof here === "number") return here;
-    return { kind: "inode", ...here, trailingSlash: trailing };
+    if (this.current.relPath === undefined) return 44;
+    const resolved = this.fs.resolve(this.rootHandle, this.current.relPath || ".", false, true);
+    if (typeof resolved === "number") return resolved;
+    return { kind: "inode", ...resolved, trailingSlash: trailing };
   }
 }
 
 /**
  * Guarded lookup for `runtime_fs.path_open_cooperative` (see `docs/host-abi.md`).
- * Uses a single-call fast path for ordinary paths and falls back to a component-by-component
- * walk for descriptor aliases, `/dev/null`, virtual `/etc/machine-id`, and symlink targets.
+ * Uses a symlink-verified fast path for ordinary paths and a handle-free component walker
+ * for descriptor aliases, `/dev/null`, virtual `/etc/machine-id`, and symlink targets.
  */
 export function resolveCooperativePath(
   fs: FileSystem,
@@ -374,23 +412,9 @@ export function resolveCooperativePath(
   if (!canonical(path) || path.length === 0) return 28;
   const rootHandle = fs.preopen("/");
   if (path.startsWith("/") || !sameInode(fs, directory, rootHandle)) return 76;
-  if (
-    options.expectedAlias === null &&
-    !path.includes("dev") &&
-    !path.includes("proc") &&
-    !path.includes("machine-id")
-  ) {
-    const fast = fs.resolve(rootHandle, path, followFinal, true);
-    if (typeof fast === "number" && fast !== 44) return fast;
-    if (typeof fast !== "number" && !isShadowedPath(fs, rootHandle, fast, options.machineId)) {
-      return retainCooperativePath(fs, { kind: "inode", ...fast });
-    }
-  }
-  const rootEntry: WalkEntry & { readonly handle: FileHandle } = {
-    prefix: "",
-    kind: "directory",
-    handle: rootHandle,
-  };
-  const walked = new CooperativeWalk(fs, rootEntry, path, followFinal, options).run();
+  const fast = tryOrdinaryFastPath(fs, rootHandle, path, followFinal, options);
+  if (fast !== undefined) return fast;
+  const rootEntry: WalkEntry = { prefix: "", kind: "directory", relPath: "" };
+  const walked = new CooperativeWalk(fs, rootHandle, rootEntry, path, followFinal, options).run();
   return typeof walked === "number" ? walked : retainCooperativePath(fs, walked);
 }

@@ -87,11 +87,6 @@ interface OpenedDisk {
   readonly close: () => Promise<void>;
 }
 
-/** How a busy workspace lock is met: refused, or awaited until `signal` aborts. */
-type LockWait =
-  | { readonly onBusy: "error" }
-  | { readonly onBusy: "wait"; readonly signal: AbortSignal };
-
 /** Requests a drain never joins: the barriers themselves and the lock-wait cancel. */
 const UNJOINED_REQUESTS: ReadonlySet<KernelWorkerRequest["type"]> = new Set([
   "drain",
@@ -99,8 +94,30 @@ const UNJOINED_REQUESTS: ReadonlySet<KernelWorkerRequest["type"]> = new Set([
   "cancelLockWaits",
 ]);
 
-function lockSignal(wait: LockWait): AbortSignal | undefined {
-  return wait.onBusy === "wait" ? wait.signal : undefined;
+function signalAbortError(signal: AbortSignal, fallback: string): Error {
+  if (signal.reason instanceof Error) return signal.reason;
+  return new VfsErrnoError(Errno.ECANCELED, fallback);
+}
+
+function raceWithSignal<T>(pending: Promise<T>, signal: AbortSignal, fallback: string): Promise<T> {
+  if (signal.aborted) {
+    void pending.catch(() => {});
+    return Promise.reject(signalAbortError(signal, fallback));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signalAbortError(signal, fallback));
+    signal.addEventListener("abort", onAbort, { once: true });
+    pending.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
 }
 
 type HandledRequest = {
@@ -796,19 +813,22 @@ export class VfsKernelWorkerHost {
     config: KernelWorkerInitConfig,
   ): Promise<MountInfo> {
     const workspace = spec.workspace ?? "waffle-workspace";
+    const openSignal = this.openCancelSignal();
     const opened =
       (spec.backend ?? "opfs") === "indexeddb"
-        ? await this.openIndexedDbDisk(workspace, spec, config)
-        : await this.openOpfsDisk(workspace, spec, config);
+        ? await this.openIndexedDbDisk(workspace, spec, config, openSignal)
+        : await this.openOpfsDisk(workspace, spec, config, openSignal);
     let driver: DiskfsDriver | undefined;
+    let openingDriver: Promise<DiskfsDriver> | undefined;
     try {
-      driver = await DiskfsDriver.open(opened.disk, {
+      openingDriver = DiskfsDriver.open(opened.disk, {
         volumeId: `diskfs:${workspace}`,
         formatIfEmpty: !spec.readOnly,
         uid: DEFAULT_GUEST_UID,
         gid: DEFAULT_GUEST_GID,
       });
-      if (this.disposed) {
+      driver = await raceWithSignal(openingDriver, openSignal, "Diskfs bootstrap cancelled");
+      if (this.disposed || openSignal.aborted) {
         throw new VfsErrnoError(Errno.ECANCELED, "VFS Kernel Worker disposed");
       }
       const info = await this.attachDiskfs(spec, driver);
@@ -816,8 +836,13 @@ export class VfsKernelWorkerHost {
       this.serveTakeover();
       return info;
     } catch (error) {
-      // A refused mount releases the workspace lock now, not at runtime disposal.
-      await driver?.release().catch(() => {});
+      // A refused or cancelled mount releases the workspace lock now, not at runtime disposal.
+      if (driver) await driver.release().catch(() => {});
+      else
+        void openingDriver?.then(
+          (late) => late.release().catch(() => {}),
+          () => {},
+        );
       await opened.close().catch(() => {});
       throw error;
     }
@@ -831,40 +856,51 @@ export class VfsKernelWorkerHost {
     workspace: string,
     spec: KernelWorkerMountConfig,
     config: KernelWorkerInitConfig,
+    openSignal: AbortSignal,
   ): Promise<OpenedDisk> {
     const dbName = `waffle-diskfs-${workspace}`;
-    const openSignal = this.openCancelSignal();
     await rejectLegacyIndexedDbWorkspace(workspace, dbName, globalThis.indexedDB, openSignal);
     const { IndexedDbExtentDisk } = await import("../diskfs/idb-disk.js");
-    const disk = await this.withLockWait(config, openSignal, (wait) =>
-      IndexedDbExtentDisk.open({
+    if (openSignal.aborted) throw signalAbortError(openSignal, "IndexedDB open cancelled");
+    const releaseLock = await this.acquireDiskLock(workspace, config, openSignal);
+    let released = false;
+    const releaseOnce = () => {
+      if (released) return;
+      released = true;
+      releaseLock();
+    };
+    try {
+      const disk = await IndexedDbExtentDisk.open({
         workspaceId: workspace,
         dbName,
         create: !spec.readOnly,
         ...(spec.readOnly !== undefined ? { readOnly: spec.readOnly } : {}),
-        onBusy: wait.onBusy,
         signal: openSignal,
-        lockSignal: lockSignal(wait) ?? openSignal,
-      }),
-    );
-    return { disk, close: () => disk.close() };
+        heldLockRelease: releaseOnce,
+      });
+      return { disk, close: () => disk.close() };
+    } catch (error) {
+      releaseOnce();
+      throw error;
+    }
   }
 
   /**
-   * Open under the workspace lock. `onBusy: "wait"` waits until disposal; `onBusy: "error"`
+   * Acquire the exclusive workspace lock. `onBusy: "wait"` waits until disposal; `onBusy: "error"`
    * with a reload grace waits that long for a reloading page's owner to let go, then fails busy.
+   * Scoped strictly to lock acquisition so post-lock storage errors are never reported as `EBUSY`.
    */
-  private async withLockWait<T>(
+  private async acquireDiskLock(
+    workspace: string,
     config: KernelWorkerInitConfig,
     cancelled: AbortSignal,
-    open: (wait: LockWait) => Promise<T>,
-  ): Promise<T> {
-    if (config.onBusy === "wait") return open({ onBusy: "wait", signal: cancelled });
+  ): Promise<() => void> {
+    if (config.onBusy === "wait") return acquireWorkspaceLock(workspace, "wait", cancelled);
     const grace = config.reloadGraceMs ?? 0;
-    if (grace <= 0) return open({ onBusy: "error" });
+    if (grace <= 0) return acquireWorkspaceLock(workspace, "error", cancelled);
     const expired = AbortSignal.timeout(grace);
     try {
-      return await open({ onBusy: "wait", signal: AbortSignal.any([cancelled, expired]) });
+      return await acquireWorkspaceLock(workspace, "wait", AbortSignal.any([cancelled, expired]));
     } catch (error) {
       if (cancelled.aborted || !expired.aborted) throw error;
       throw new VfsErrnoError(Errno.EBUSY, "Workspace is open in another owner");
@@ -879,13 +915,11 @@ export class VfsKernelWorkerHost {
     workspace: string,
     spec: KernelWorkerMountConfig,
     config: KernelWorkerInitConfig,
+    openSignal: AbortSignal,
   ): Promise<OpenedDisk> {
-    await rejectLegacyOpfsWorkspace(workspace);
-    const openSignal = this.openCancelSignal();
+    await rejectLegacyOpfsWorkspace(workspace, undefined, openSignal);
     const releaseLock = hasWebLocks()
-      ? await this.withLockWait(config, openSignal, (wait) =>
-          acquireWorkspaceLock(workspace, wait.onBusy, lockSignal(wait) ?? openSignal),
-        )
+      ? await this.acquireDiskLock(workspace, config, openSignal)
       : undefined;
     try {
       const opened = await this.openOpfsExtentDisk(workspace, spec, config, openSignal);
@@ -902,36 +936,24 @@ export class VfsKernelWorkerHost {
     config: KernelWorkerInitConfig,
     signal: AbortSignal,
   ): Promise<OpenedDisk> {
-    if (signal.aborted) {
-      throw signal.reason instanceof Error
-        ? signal.reason
-        : new VfsErrnoError(Errno.ECANCELED, "OPFS open cancelled");
-    }
+    if (signal.aborted) throw signalAbortError(signal, "OPFS open cancelled");
     const { OpfsExtentDisk } = await import("../diskfs/opfs-disk.js");
+    if (signal.aborted) throw signalAbortError(signal, "OPFS open cancelled");
     const io: { readonly port: MessagePort; readonly worker?: Worker } = spec.opfsPort
       ? { port: spec.opfsPort }
       : this.spawnOpfsWorker(config);
-    const lost = Promise.withResolvers<never>();
-    lost.promise.catch(() => {});
+    const lost = new AbortController();
     let disk: OpfsDisk | undefined;
     // Listen before opening: a Worker that dies while bootstrapping must not strand the open.
     // A lost I/O Worker fails the disk terminally and fences the whole runtime.
     const onLost = () => {
       const error = new VfsErrnoError(Errno.EIO, "OPFS I/O worker failed");
-      lost.reject(error);
+      lost.abort(error);
       disk?.fail(error);
       this.reportOwnerLost(error.message);
     };
-    const onAbort = () => {
-      lost.reject(
-        signal.reason instanceof Error
-          ? signal.reason
-          : new VfsErrnoError(Errno.ECANCELED, "OPFS open cancelled"),
-      );
-    };
     io.worker?.addEventListener("error", onLost);
     io.worker?.addEventListener("messageerror", onLost);
-    signal.addEventListener("abort", onAbort, { once: true });
     const close = async () => {
       try {
         await disk?.close();
@@ -941,19 +963,17 @@ export class VfsKernelWorkerHost {
       }
     };
     try {
-      const opening = OpfsExtentDisk.open({
+      disk = await OpfsExtentDisk.open({
         port: io.port,
         dirName: workspace,
         incarnation: 1,
         create: !spec.readOnly,
         ...(spec.readOnly !== undefined ? { readOnly: spec.readOnly } : {}),
+        signal: AbortSignal.any([signal, lost.signal]),
       });
-      disk = await Promise.race([opening, lost.promise]);
     } catch (error) {
       await close().catch(() => {});
       throw error;
-    } finally {
-      signal.removeEventListener("abort", onAbort);
     }
     return { disk, close };
   }

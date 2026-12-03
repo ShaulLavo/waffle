@@ -637,3 +637,82 @@ describe("guest spawn and exec lanes are charged to the admitted control grant",
     }
   });
 });
+
+describe("cooperative resolution edge cases", () => {
+  function coop(
+    fs: TestVfs,
+    root: FileHandle,
+    path: string,
+    expectedAlias: number | null = null,
+    machineId = true,
+  ) {
+    const lease = fs.resolveCooperative(root, path, true, { expectedAlias, machineId });
+    if (typeof lease === "number") return lease;
+    try {
+      return lease.result;
+    } finally {
+      lease.release();
+    }
+  }
+
+  test("execute-only /dev permits cooperative alias confirmation", () => {
+    const fs = testVfs();
+    fs.mkdirp("/dev");
+    const root = fs.preopen("/");
+    const dev = fs.resolve(root, "dev", false, true);
+    if (typeof dev === "number" || dev.node === undefined) throw new Error("missing /dev");
+    expect(fs.setMode(dev.node, 0o100)).toBe(0);
+    expect(coop(fs, root, "dev/stdout", 1)).toEqual({ kind: "alias", logical: 1 });
+    expect(coop(fs, root, "dev/null", null)).toEqual({ kind: "null" });
+    expect(fs.setMode(dev.node, 0o600)).toBe(0);
+    expect(coop(fs, root, "dev/stdout", 1)).toBe(2);
+  });
+
+  test("deep 96-directory descent and climb back to /dev/null never evicts ancestors", () => {
+    const fs = testVfs();
+    const parts = Array.from({ length: 96 }, (_, i) => `d${i}`);
+    fs.mkdirp(`/${parts.join("/")}`);
+    const root = fs.preopen("/");
+    const deepPath = parts
+      .concat(
+        Array.from({ length: 96 }, () => ".."),
+        ["dev", "null"],
+      )
+      .join("/");
+    expect(coop(fs, root, deepPath, null)).toEqual({ kind: "null" });
+  });
+
+  test("symlink to /dev/stdout rejects child access and /dev/fd symlink does not shadow target dir", () => {
+    const fs = testVfs();
+    fs.mkdirp("/dev/stdout");
+    fs.writeFile("/dev/stdout/child", "blocked");
+    fs.mkdirp("/names");
+    fs.writeFile("/names/3", "ordinary");
+    const root = fs.preopen("/");
+    const portableSlot = fs.resolve(root, "portable", false, true);
+    if (typeof portableSlot === "number") throw new Error("resolve portable");
+    expect(fs.symlink(portableSlot, "/dev/stdout")).toBe(0);
+    const devFdSlot = fs.resolve(root, "dev/fd", false, true);
+    if (typeof devFdSlot === "number") throw new Error("resolve dev/fd");
+    expect(fs.symlink(devFdSlot, "/names")).toBe(0);
+
+    // Direction A: portable -> /dev/stdout must reject child access as ENOTDIR, never open physical child.
+    expect(coop(fs, root, "portable/child", null)).toBe(54);
+    // Direction B: /dev/fd -> /names must NOT treat /names as a reserved descriptor directory.
+    const ordinary = coop(fs, root, "names/3", null);
+    expect(
+      typeof ordinary === "object" && ordinary.kind === "inode" && ordinary.node !== undefined,
+    ).toBe(true);
+    expect(coop(fs, root, "dev/fd/3", 3)).toBe(76);
+  });
+
+  test("a normal tmpfs /proc/self symlink is never mistaken for procfs", () => {
+    const fs = testVfs();
+    fs.mkdirp("/proc/17/fd");
+    const root = fs.preopen("/");
+    const selfSlot = fs.resolve(root, "proc/self", false, true);
+    if (typeof selfSlot === "number") throw new Error("resolve proc/self");
+    expect(fs.symlink(selfSlot, "17")).toBe(0);
+    expect(coop(fs, root, "proc/self/fd/7", 7)).toBe(76);
+  });
+});

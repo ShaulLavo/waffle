@@ -2326,3 +2326,107 @@ test("page-side readFile enforces file read and directory search modes", async (
   expect(await fs.readText("/modes/read-denied")).toBe("secret");
   await root.close();
 });
+
+test("reloadGraceMs does not misreport a post-lock IndexedDB failure as EBUSY", async () => {
+  const { idb } = withBrowserStorage();
+  const origOpen = idb.open.bind(idb);
+  idb.open = (name: string) => {
+    if (!name.startsWith("waffle-diskfs-")) return origOpen(name);
+    const req: {
+      result: undefined;
+      error: DOMException | null;
+      transaction: null;
+      onsuccess: ((event: Event) => void) | null;
+      onerror: ((event: Event) => void) | null;
+      onupgradeneeded: ((event: IDBVersionChangeEvent) => void) | null;
+    } = {
+      result: undefined,
+      error: new DOMException("disk read boom", "UnknownError"),
+      transaction: null,
+      onsuccess: null,
+      onerror: null,
+      onupgradeneeded: null,
+    };
+    setTimeout(() => req.onerror?.(new Event("error")), 45);
+    return req as unknown as ReturnType<typeof origOpen>;
+  };
+  const Kernel = kernelWorkerClass();
+  const runtime = createRuntime({
+    filesystem: { storage: "indexeddb", name: "post-lock-fail-ws" },
+    workspaceOwnership: { onBusy: "error", reloadGraceMs: 15 },
+    workers: { fs: () => new Kernel() as unknown as Worker },
+  });
+  cleanup.push(() => runtime.dispose());
+  const err = await rejection(runtime.filesystem.ready());
+  expect(String(err)).toContain("disk read boom");
+  expect(err).not.toMatchObject({ code: "WORKSPACE_BUSY" });
+});
+
+test("OPFS disposal cancels hung legacy probe, hung bootstrap, and cancelled handshakes without leaking handles", async () => {
+  withBrowserStorage();
+  const origStorage = navigator.storage;
+  const hungDir = new Promise<FileSystemDirectoryHandle>(() => {});
+  Object.defineProperty(navigator, "storage", {
+    configurable: true,
+    value: { getDirectory: () => hungDir },
+  });
+  cleanup.push(() => {
+    Object.defineProperty(navigator, "storage", { configurable: true, value: origStorage });
+  });
+  const Kernel = kernelWorkerClass();
+  const probeStalled = createRuntime({
+    mounts: [{ at: "/", type: "diskfs", workspace: "opfs-probe-hang" }],
+    filesystem: { storage: "opfs" },
+    workers: { fs: () => new Kernel() as unknown as Worker },
+  });
+  cleanup.push(() => probeStalled.dispose());
+  await Bun.sleep(15);
+  expect(await settlesWithin(probeStalled.dispose())).toBe(true);
+
+  // Restore clean storage probe, then cancel two hung OPFS handshakes and confirm a third open succeeds.
+  Object.defineProperty(navigator, "storage", { configurable: true, value: undefined });
+  const { OpfsExtentDisk } = await import("../vfs/diskfs/opfs-disk.js");
+  for (let i = 0; i < 3; i++) {
+    const ch = new MessageChannel();
+    const ac = new AbortController();
+    const pending = OpfsExtentDisk.open({
+      port: ch.port1,
+      dirName: `opfs-cancel-${i}`,
+      incarnation: 1,
+      signal: ac.signal,
+    });
+    await Bun.sleep(5);
+    ac.abort(new VfsErrnoError(Errno.ECANCELED, "cancelled"));
+    expect(await rejection(pending)).toMatchObject({ errno: Errno.ECANCELED });
+    ch.port1.close();
+    ch.port2.close();
+  }
+  // A 4th handshake answers immediately and must not fail EMFILE (32-handle runtime budget).
+  const okChannel = new MessageChannel();
+  okChannel.port2.onmessage = (event: MessageEvent) => {
+    const req = event.data as { id: number; kind: string };
+    okChannel.port2.postMessage({ id: req.id, ok: true });
+  };
+  const disk = await OpfsExtentDisk.open({
+    port: okChannel.port1,
+    dirName: "opfs-healthy-after-cancels",
+    incarnation: 1,
+  });
+  await disk.close();
+  okChannel.port1.close();
+  okChannel.port2.close();
+
+  // Hung DiskfsDriver.open during mountDiskfs must also settle on disposal.
+  const origDriverOpen = DiskfsDriver.open;
+  DiskfsDriver.open = (() => new Promise(() => {})) as typeof DiskfsDriver.open;
+  cleanup.push(() => {
+    DiskfsDriver.open = origDriverOpen;
+  });
+  const bootStalled = createRuntime({
+    filesystem: { storage: "indexeddb", name: "diskfs-boot-hang" },
+    workers: { fs: () => new Kernel() as unknown as Worker },
+  });
+  cleanup.push(() => bootStalled.dispose());
+  await Bun.sleep(20);
+  expect(await settlesWithin(bootStalled.dispose())).toBe(true);
+});

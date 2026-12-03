@@ -22,22 +22,27 @@ function abortReason(signal: AbortSignal, fallback: string): Error {
   return new VfsErrnoError(Errno.ECANCELED, fallback);
 }
 
+function mapOpenError(dbName: string, rejectedMissing: boolean, error: DOMException | null): Error {
+  if (rejectedMissing) {
+    return new VfsErrnoError(Errno.ENOENT, `IndexedDB workspace "${dbName}" does not exist`);
+  }
+  return error ?? new VfsErrnoError(Errno.EIO, "IndexedDB open failed");
+}
+
 function openDatabase(dbName: string, create: boolean, signal?: AbortSignal): Promise<IDBDatabase> {
   if (signal?.aborted) return Promise.reject(abortReason(signal, "IndexedDB open cancelled"));
   return new Promise((resolve, reject) => {
+    const req = indexedDB.open(dbName, 1);
     let settled = false;
     let rejectedMissing = false;
-    const finish = (cb: () => void) => {
+    const finish = (error: Error | undefined, db?: IDBDatabase) => {
       if (settled) return;
       settled = true;
       signal?.removeEventListener("abort", onAbort);
-      cb();
+      if (error) reject(error);
+      else resolve(db!);
     };
-    const onAbort = () => {
-      finish(() => reject(abortReason(signal!, "IndexedDB open cancelled")));
-    };
-    signal?.addEventListener("abort", onAbort, { once: true });
-    const req = indexedDB.open(dbName, 1);
+    const onAbort = () => finish(abortReason(signal!, "IndexedDB open cancelled"));
     req.onupgradeneeded = () => {
       if (settled || !create) {
         rejectedMissing = !settled && !create;
@@ -45,26 +50,14 @@ function openDatabase(dbName: string, create: boolean, signal?: AbortSignal): Pr
         return;
       }
       const db = req.result;
-      if (!db.objectStoreNames.contains(STORE_NAME)) {
-        db.createObjectStore(STORE_NAME);
-      }
+      if (!db.objectStoreNames.contains(STORE_NAME)) db.createObjectStore(STORE_NAME);
     };
     req.onsuccess = () => {
-      if (settled) {
-        req.result.close();
-        return;
-      }
-      finish(() => resolve(req.result));
+      if (settled) req.result.close();
+      else finish(undefined, req.result);
     };
-    req.onerror = () => {
-      finish(() => {
-        if (rejectedMissing) {
-          reject(new VfsErrnoError(Errno.ENOENT, `IndexedDB workspace "${dbName}" does not exist`));
-          return;
-        }
-        reject(req.error ?? new VfsErrnoError(Errno.EIO, "IndexedDB open failed"));
-      });
-    };
+    req.onerror = () => finish(mapOpenError(dbName, rejectedMissing, req.error));
+    signal?.addEventListener("abort", onAbort, { once: true });
   });
 }
 
@@ -104,11 +97,12 @@ function runTx<T>(
     let result!: T;
     let customError: Error | undefined;
     let settled = false;
-    const finish = (cb: () => void) => {
+    const finish = (error: Error | undefined) => {
       if (settled) return;
       settled = true;
       signal?.removeEventListener("abort", onAbort);
-      cb();
+      if (error) reject(error);
+      else resolve(result);
     };
     const abortWith = (err: Error): void => {
       if (!customError) customError = err;
@@ -119,16 +113,14 @@ function runTx<T>(
     const onAbort = () => {
       const err = abortReason(signal!, "IndexedDB tx cancelled");
       abortWith(err);
-      finish(() => reject(err));
+      finish(err);
     };
-    signal?.addEventListener("abort", onAbort, { once: true });
-    tx.oncomplete = () => finish(() => resolve(result));
+    tx.oncomplete = () => finish(undefined);
     tx.onerror = () =>
-      finish(() => reject(customError ?? mapIdbError(tx.error, Errno.EIO, "IndexedDB tx failed")));
+      finish(customError ?? mapIdbError(tx.error, Errno.EIO, "IndexedDB tx failed"));
     tx.onabort = () =>
-      finish(() =>
-        reject(customError ?? mapIdbError(tx.error, Errno.ESTALE, "IndexedDB tx aborted")),
-      );
+      finish(customError ?? mapIdbError(tx.error, Errno.ESTALE, "IndexedDB tx aborted"));
+    signal?.addEventListener("abort", onAbort, { once: true });
     try {
       body(
         tx.objectStore(STORE_NAME),
@@ -153,8 +145,8 @@ export interface IdbDiskOpenOptions {
   readonly onBusy?: "error" | "wait";
   /** Cancels open stages (lock wait, IndexedDB open, epoch fence); open rejects with its reason. */
   readonly signal?: AbortSignal;
-  /** Optional signal scoped strictly to lock acquisition (e.g. reload grace timeout). */
-  readonly lockSignal?: AbortSignal;
+  /** Adopts a workspace Web Lock already acquired by the caller (released on error or close). */
+  readonly heldLockRelease?: () => void;
 }
 
 /**
@@ -200,13 +192,14 @@ export class IndexedDbExtentDisk implements ExtentDisk {
       );
     }
     const dbName = options.dbName ?? `waffle-diskfs-${options.workspaceId}`;
-    const releaseLock = options.unsafeSkipWebLockForTest
-      ? undefined
-      : await acquireWorkspaceLock(
-          options.workspaceId,
-          options.onBusy ?? "error",
-          options.lockSignal ?? options.signal,
-        );
+    let releaseLock = options.heldLockRelease;
+    if (!releaseLock && !options.unsafeSkipWebLockForTest) {
+      releaseLock = await acquireWorkspaceLock(
+        options.workspaceId,
+        options.onBusy ?? "error",
+        options.signal,
+      );
+    }
     try {
       const db = await openDatabase(dbName, create, options.signal);
       try {

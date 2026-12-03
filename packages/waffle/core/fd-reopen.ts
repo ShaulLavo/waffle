@@ -369,7 +369,7 @@ class AliasWalk {
    */
   private stepProcSelf(next: PathEntry): number | undefined {
     if (next.prefix !== "/proc/self" || next.handle === undefined || this.final()) return undefined;
-    if (this.current.handle === undefined) return undefined;
+    if (this.current.handle === undefined || !this.fs.stat(next.handle).procSelf) return undefined;
     if (this.expansions >= 40) return 32;
     const target = this.fs.readlink(next.handle);
     if (!/^\d+$/.test(target)) return undefined;
