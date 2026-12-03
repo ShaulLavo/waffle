@@ -1,6 +1,7 @@
 // Loopback destinations. Each target records what it observed per accepted connection, so rows
 // assert delivery at the destination: bytes and digest at EOF, reset versus orderly end, and the
 // accepted socket's endpoints.
+import { refuseLate, Tracked, type Owner } from "./ownership.ts";
 import { createHash, type Hash } from "node:crypto";
 import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
@@ -48,10 +49,11 @@ export interface Target {
   close(): Promise<void>;
 }
 
-const targets = new Set<Target>();
-const children = new Set<ChildProcess>();
+const targets = new Tracked<Target>("target");
+const children = new Tracked<ChildProcess>("child process");
 
 export async function target(handler: Handler): Promise<Target> {
+  refuseLate("target");
   const accepted: Accepted[] = [];
   const server: Server = createServer({ allowHalfOpen: true, noDelay: true }, (socket) => {
     let finished = false;
@@ -167,7 +169,7 @@ export function push(seed: number, length: number, onWrite?: (written: number) =
         const flushed = socket.write(bytes);
         connection.written += bytes.length;
         onWrite?.(connection.written);
-        if (!flushed) await Promise.race([once(socket, "drain"), once(socket, "close")]);
+        if (!flushed) await drainOrClose(socket);
       }
       if (!socket.destroyed) socket.end();
     })().catch(() => {
@@ -175,6 +177,19 @@ export function push(seed: number, length: number, onWrite?: (written: number) =
     });
     return "half-open";
   };
+}
+
+/** Resolves on `drain` or `close`, removing both listeners whichever wins. */
+export function drainOrClose(socket: Socket): Promise<void> {
+  return new Promise((resolve) => {
+    const done = () => {
+      socket.off("drain", done);
+      socket.off("close", done);
+      resolve();
+    };
+    socket.on("drain", done);
+    socket.on("close", done);
+  });
 }
 
 /** Resets the connection after the first received byte. */
@@ -236,6 +251,7 @@ export async function refusedPort(): Promise<number> {
  * queue. Deterministic on Linux, which drops SYNs once the accept queue is full.
  */
 export async function stalledAccept(): Promise<{ port: number; close(): Promise<void> }> {
+  refuseLate("child process");
   const child = spawn(
     "node",
     [
@@ -271,11 +287,11 @@ export async function stalledAccept(): Promise<{ port: number; close(): Promise<
   };
 }
 
-/** Closes every target and child this process created. Returns how many were left open. */
-export async function closeTargets(): Promise<number> {
-  const left = targets.size + children.size;
-  await Promise.all(Array.from(targets, (entry) => entry.close()));
-  for (const child of children) child.kill("SIGKILL");
-  children.clear();
-  return left;
+/** Closes the targets and children `owner` created (all without an owner). Returns how many. */
+export async function closeTargets(owner?: Owner): Promise<number> {
+  const open = targets.take(owner);
+  const spawned = children.take(owner);
+  await Promise.all(open.map((entry) => entry.close()));
+  for (const child of spawned) child.kill("SIGKILL");
+  return open.length + spawned.length;
 }

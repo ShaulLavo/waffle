@@ -29,6 +29,12 @@ export function nativeLauncher(): Launcher {
 
 function imageLauncher(image: string): Launcher {
   const prefix = process.env.CONFORMANCE_CONTAINER_PREFIX ?? "relay-conformance-";
+  // Containers not yet removed. A run that ends before a row's teardown finishes (the harness's
+  // fatal path) removes them on exit, since the CLI no longer forwards a signal to them.
+  const live = new Set<string>();
+  process.once("exit", () => {
+    if (live.size) spawnSync("docker", ["rm", "-f", ...live], { stdio: "ignore" });
+  });
   return {
     kind: "native",
     plan(config, scratch) {
@@ -37,6 +43,7 @@ function imageLauncher(image: string): Launcher {
       const name = `${prefix}${randomBytes(6).toString("hex")}`;
       const user = `${process.getuid!()}:${process.getgid!()}`;
       let pid: number | undefined;
+      live.add(name);
       return {
         command: "docker",
         args: [
@@ -56,7 +63,10 @@ function imageLauncher(image: string): Launcher {
           "--config",
           file,
         ],
-        cleanup: () => void spawnSync("docker", ["rm", "-f", name], { stdio: "ignore" }),
+        cleanup: () => {
+          spawnSync("docker", ["rm", "-f", name], { stdio: "ignore" });
+          live.delete(name);
+        },
         signal: (signal) => {
           pid ??= containerPid(name);
           if (pid) process.kill(pid, signal);

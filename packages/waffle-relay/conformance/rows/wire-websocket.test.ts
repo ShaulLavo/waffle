@@ -8,6 +8,7 @@ import {
   digestAfterFin,
   echo,
   finFirst,
+  paused,
   push,
   resetAfterFirstByte,
   silent,
@@ -444,9 +445,9 @@ row(
     const chunks: Uint8Array[] = [];
     live.setReader((bytes) => chunks.push(bytes.slice()));
     await live.write(new TextEncoder().encode("before|"));
-    // 16 KiB of credit and one DATA frame a byte longer. Split frames would race the server's
-    // credit: once it writes the first 16 KiB to the target, the rest fits the returned window.
-    stream.raw(Buffer.concat([Buffer.of(0), Buffer.alloc(16385)]));
+    // One well-formed 20 KiB DATA frame against 16 KiB of credit. A single frame cannot race
+    // credit the server returns after draining an earlier one.
+    stream.raw(Buffer.concat([Buffer.of(0), Buffer.alloc(20480)]));
     expect((await stream.close()).code).toBe(1008);
     await live.write(new TextEncoder().encode("after"));
     live.fin();
@@ -481,6 +482,55 @@ row(
     await expectClean(server, [destination]);
     await server.stop();
   },
+);
+
+row(
+  "g1.ws.peer-fin-credit-flush-queued",
+  "S0: a FIN behind a full queued window: once the target drains, every byte is credited",
+  async (context) => {
+    const hold = paused();
+    const destination = await target(hold);
+    const server = await launch({ destinations: [destination.destination(HOST)] });
+    const stream = await opened(await open(server, { host: HOST, port: 9000 }));
+    context.carrier(stream.carrier);
+    const seed = newSeed();
+    const step = 65536;
+    let sent = 0;
+    let queued = 0;
+    // Send until the relay holds a full window for the paused target and withholds credit.
+    const deadline = performance.now() + 20_000;
+    while (queued < stream.peerWindow) {
+      if (performance.now() > deadline)
+        throw new Error(`the relay queued ${queued} of ${stream.peerWindow} after ${sent} bytes`);
+      if (stream.sendCredit >= step) {
+        await stream.write(payload(seed, step, sent));
+        sent += step;
+      } else await Bun.sleep(5);
+      queued = (await server.diagnostics()).flows.reduce(
+        (sum, flow) => sum + flow.toTargetBytes,
+        0,
+      );
+    }
+    context.evidence("queuedAtFin", queued);
+    context.evidence("sent", sent);
+    stream.fin();
+    hold.resume();
+    await stream.until(
+      () => stream.sendCredit === stream.peerWindow,
+      10_000,
+      "peer-FIN credit flush after the queue drains",
+    );
+    expect((await stream.close()).code).toBe(1000);
+    await expectClean(server, [destination]);
+    const delivered = destination.accepted[0]!;
+    expect({ bytes: delivered.bytes, eof: delivered.eof, digest: delivered.digest }).toEqual({
+      bytes: sent,
+      eof: true,
+      digest: payloadDigest(seed, sent),
+    });
+    await server.stop();
+  },
+  45_000,
 );
 
 row(

@@ -1,6 +1,7 @@
 // Launches a relay server for one row and owns its process, scratch files and teardown.
 // WAFFLE_RELAY_CONFORMANCE_SERVER selects the server: `typescript` (default until cutover) or
 // `native` (spawns WAFFLE_RELAY_SERVER_BIN, never builds).
+import { refuseLate, Tracked, type Owner } from "./support/ownership.ts";
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -110,10 +111,11 @@ export function scratchRoot(): string {
   return process.env.CONFORMANCE_SCRATCH_ROOT ?? (existsSync("/work/tmp") ? "/work/tmp" : tmpdir());
 }
 
-const running = new Set<RunningServer>();
+const running = new Tracked<RunningServer>("server");
 
 /** Starts a server for `spec`. Every started server must be stopped; `stopAll` enforces it. */
 export async function launch(spec: ServerSpec): Promise<RunningServer> {
+  refuseLate("server");
   const kind = selectedKind();
   const scratch = mkdtempSync(join(scratchRoot(), "relay-conformance-"));
   const secret = spec.tokenSecret ?? randomBytes(32).toString("hex");
@@ -153,12 +155,11 @@ export async function launch(spec: ServerSpec): Promise<RunningServer> {
   return attach(kind, child, scratch, origins[0]!, secret, issuerCredential, plan);
 }
 
-/** Stops every server a row left running and fails if any was left. */
-export async function stopAll(): Promise<string[]> {
-  const leaked = Array.from(running, (server) => server.endpoint);
-  await Promise.allSettled(Array.from(running, (server) => server.stop("SIGKILL")));
-  running.clear();
-  return leaked;
+/** Kills the servers `owner` left running (all servers without an owner) and names them. */
+export async function stopAll(owner?: Owner): Promise<string[]> {
+  const leaked = running.take(owner);
+  await Promise.allSettled(leaked.map((server) => server.stop("SIGKILL")));
+  return leaked.map((server) => server.endpoint || `pid ${server.pid}`);
 }
 
 function attach(
@@ -177,6 +178,8 @@ function attach(
   let err = "";
   let pending = "";
   const readyLine = Promise.withResolvers<ReadyLine>();
+  // A server created after its row ended is killed at registration, before anyone awaits this.
+  void readyLine.promise.catch(() => {});
   const status = plan.status ?? ((exit: ExitStatus) => exit);
   const exited = new Promise<ExitStatus>((resolve) =>
     child.once("exit", (code, signal) => resolve(status({ code, signal }))),

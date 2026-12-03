@@ -1,28 +1,42 @@
 // Group 7 bench: drives the selected server through the launcher and measures throughput, server
-// CPU per GiB, sequential open latency and an open burst. Bytes are counted where they land (the
-// target for uploads, the client for downloads) with a digest per stream. A run is rejected unless
-// every open, byte, digest and close completed; a rejected run reports no numbers.
+// CPU per GiB, sequential open latency and an open burst. The server, every target and every
+// client run in separate processes (bench/endpoint.ts), so each one's CPU is measured apart.
+// Bytes are counted where they land (the target for uploads, the client for downloads); the
+// receiver hashes them in a worker thread off its receive loop. The measured interval runs from
+// `go` to the receipt of the last payload byte, and every CPU figure covers that same interval:
+// each endpoint samples its own CPU and the server's at its last byte, so FIN, close and the digest
+// fall outside it. Bytes, EOF, close code and digest are then checked one by one, the digest
+// against one computed before the interval. Each endpoint's headroom is its CPU over its own
+// interval, go to its own last byte (bench/load.ts); the server's is over the scenario's.
+//
+// A run is rejected, and reports no numbers, unless every open, byte, digest and close completed
+// and every endpoint process kept headroom: its main thread busy under HEADROOM of its interval.
+// A saturated generator or target would measure itself, not the server.
 //
 //   bun conformance/bench/run.ts [--scenarios up1,down1,up8,down8,latency,burst] [--gib 1]
 //     [--window 262144] [--output result.json]
 //
 // Server selection is the suite's (WAFFLE_RELAY_CONFORMANCE_SERVER and friends). Host-level memory
 // envelopes for gate B come from a held host; see conformance/README.md.
-import { createHash } from "node:crypto";
+import { spawn, type ChildProcess } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
-import { launch, selectedKind, stopAll } from "../launcher.ts";
-import { fillPayload, newSeed } from "../support/payload.ts";
-import { closeTargets, sink, target, type Handler } from "../support/targets.ts";
-import { open, terminateAll } from "../support/websocket.ts";
+import { availableParallelism, loadavg } from "node:os";
+import { createInterface } from "node:readline";
+import { launch, selectedKind, stopAll, type RunningServer } from "../launcher.ts";
+import { newSeed } from "../support/payload.ts";
+import { mint } from "../support/token.ts";
+import { endpointLoads, type Cpu, type Load } from "./load.ts";
+import { benchDigest, FRAME, processCpu } from "./stream.ts";
+import { describe } from "../support/describe.ts";
 
 const HOST = "bench.conformance.test";
-const CHUNK = 1 << 20;
-const STAMP = 65536;
+const ENDPOINT = new URL("./endpoint.ts", import.meta.url).pathname;
 const args = new Map<string, string>();
 for (let i = 2; i < process.argv.length; i += 2) args.set(process.argv[i]!, process.argv[i + 1]!);
 const scenarios = (args.get("--scenarios") ?? "up1,down1,up8,down8,latency,burst").split(",");
 const totalBytes = Math.round(Number(args.get("--gib") ?? 1) * 2 ** 30);
 const windowBytes = Number(args.get("--window") ?? 262144);
+if (windowBytes < FRAME) throw new RangeError(`--window must be at least ${FRAME}`);
 const limits = {
   maxConnections: 20_000,
   maxConnectionsPerSubject: 20_000,
@@ -30,55 +44,72 @@ const limits = {
   windowBytes,
 };
 
-/** Bench payload: a seeded block with the chunk offset stamped every 64 KiB, so reordered or
- * duplicated chunks change the digest while generation stays a copy. */
-function benchStream(seed: number) {
-  const block = fillPayload(seed, 0, new Uint8Array(CHUNK));
-  return (offset: number, length: number): Uint8Array => {
-    const bytes = block.slice(0, length);
-    const view = new DataView(bytes.buffer);
-    for (let at = 0; at + 8 <= length; at += STAMP) view.setFloat64(at, offset + at);
-    return bytes;
-  };
+interface Endpoint {
+  readonly role: string;
+  readonly child: ChildProcess;
+  /** Next JSON line from the process, skipping none. */
+  next(event: string, ms: number): Promise<Record<string, unknown>>;
+  /** Sends `go <server pid>` and waits for `armed`. */
+  go(serverPid: number): Promise<unknown>;
 }
 
-function expectedDigest(seed: number, length: number): string {
-  const next = benchStream(seed);
-  const hash = createHash("sha256");
-  for (let offset = 0; offset < length; offset += CHUNK)
-    hash.update(next(offset, Math.min(CHUNK, length - offset)));
-  return hash.digest("hex");
-}
+const children = new Set<ChildProcess>();
 
-function cpuSeconds(pid: number): number {
-  const fields = readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1]!.split(" ");
-  return (Number(fields[11]) + Number(fields[12])) / 100;
-}
-
-function rssBytes(pid: number): number {
-  const line = readFileSync(`/proc/${pid}/status`, "utf8")
-    .split("\n")
-    .find((entry) => entry.startsWith("VmRSS:"));
-  return Number(line?.split(/\s+/)[1] ?? 0) * 1024;
-}
-
-const pushBench =
-  (seed: number, length: number): Handler =>
-  ({ socket }) => {
-    const next = benchStream(seed);
-    let offset = 0;
-    const pump = () => {
-      while (offset < length) {
-        const size = Math.min(CHUNK, length - offset);
-        const more = socket.write(next(offset, size));
-        offset += size;
-        if (!more) return void socket.once("drain", pump);
+function endpoint(role: string, argv: string[], env: Record<string, string> = {}): Endpoint {
+  const child = spawn("bun", [ENDPOINT].concat(argv), {
+    env: { ...process.env, ...env },
+    stdio: ["pipe", "pipe", "inherit"],
+  });
+  children.add(child);
+  child.once("exit", () => children.delete(child));
+  const lines: Record<string, unknown>[] = [];
+  const waiters: (() => void)[] = [];
+  createInterface({ input: child.stdout! }).on("line", (line) => {
+    lines.push(JSON.parse(line));
+    for (const wake of waiters.splice(0)) wake();
+  });
+  const exited = new Promise<void>((resolve) => child.once("exit", () => resolve()));
+  void exited.then(() => {
+    for (const wake of waiters.splice(0)) wake();
+  });
+  return {
+    role,
+    child,
+    async next(event, ms) {
+      const deadline = performance.now() + ms;
+      for (;;) {
+        const line = lines.shift();
+        if (line?.event === "error") throw new Error(`${role}: ${String(line.error)}`);
+        if (line && line.event !== event)
+          throw new Error(`${role}: expected ${event}, got ${JSON.stringify(line)}`);
+        if (line) return line;
+        if (child.exitCode !== null)
+          throw new Error(`${role} exited ${child.exitCode} before ${event}`);
+        const left = deadline - performance.now();
+        if (left <= 0) throw new Error(`${role}: no ${event} within ${ms} ms`);
+        await Promise.race([
+          new Promise<void>((resolve) => waiters.push(resolve)),
+          Bun.sleep(Math.min(left, 1000)),
+        ]);
       }
-      socket.end();
-    };
-    pump();
-    return "half-open";
+    },
+    go(serverPid) {
+      child.stdin!.write(`go ${serverPid}\n`);
+      return this.next("armed", 30_000);
+    },
   };
+}
+
+function clientEnv(relay: RunningServer, port: number): Record<string, string> {
+  return {
+    BENCH_URL: relay.endpoint.replace(/^http/, "ws") + "v1/tcp",
+    BENCH_ORIGIN: relay.origin,
+    BENCH_TOKEN: mint(relay.secret),
+    BENCH_HOST: HOST,
+    BENCH_PORT: String(port),
+    BENCH_WINDOW: String(windowBytes),
+  };
+}
 
 interface Measured {
   readonly scenario: string;
@@ -89,122 +120,178 @@ interface Measured {
   readonly cpuPerGiB?: number;
   readonly latencyMs?: { p50: number; p99: number; max: number };
   readonly rssBytes: number;
-  /** Load-generator CPU over the same interval, for the headroom rule. */
-  readonly clientCpuSeconds: number;
+  readonly serverCores: number;
+  /** Every endpoint process, with its load; all under HEADROOM or the run is rejected. */
+  readonly endpoints: readonly Load[];
+  readonly headroom: { readonly limit: number; readonly busiest: number };
+  /**
+   * Transfers: where the interval ended against the first FIN a receiver saw, in ms from go.
+   * FIN after the boundary shows FIN was not timed.
+   */
+  readonly boundary?: { readonly lastByteMs: number; readonly firstFinMs: number };
 }
 
-const clientCpu = () => {
-  const usage = process.cpuUsage();
-  return (usage.user + usage.system) / 1e6;
-};
+function rssBytes(pid: number): number {
+  const text = readFileSync(`/proc/${pid}/status`, "utf8");
+  const line = text.split("\n").find((entry) => entry.startsWith("VmRSS:"));
+  return Number(line?.split(/\s+/)[1] ?? 0) * 1024;
+}
+
+/** Server CPU over the scenario, and every endpoint's load over its own interval. */
+function loads(
+  relay: RunningServer,
+  endpoints: readonly Endpoint[],
+  before: Map<number, Cpu>,
+  start: number,
+  ends: { server: Cpu; endpoints: readonly { at: number; cpu: Cpu }[] },
+) {
+  const serverBefore = before.get(relay.pid)!;
+  const server = {
+    total: ends.server.total - serverBefore.total,
+    main: ends.server.main - serverBefore.main,
+  };
+  const samples = endpoints.map((entry, i) => ({
+    role: entry.role,
+    at: ends.endpoints[i]!.at,
+    before: before.get(entry.child.pid!)!,
+    after: ends.endpoints[i]!.cpu,
+  }));
+  return { server, ...endpointLoads(start, samples) };
+}
+
+function snapshot(pids: readonly number[]) {
+  return new Map(pids.map((pid) => [pid, processCpu(pid)] as const));
+}
 
 async function transfer(
   scenario: string,
   direction: "up" | "down",
   streams: number,
 ): Promise<Measured> {
-  const perStream = Math.floor(totalBytes / streams);
+  const perStream = Math.floor(totalBytes / streams / FRAME) * FRAME;
   const seeds = Array.from({ length: streams }, () => newSeed());
-  const destinations = await Promise.all(
-    seeds.map((seed) => target(direction === "up" ? sink : pushBench(seed, perStream))),
+  // Expected digests come before the measured interval.
+  const expected = seeds.map((seed) => benchDigest(seed, perStream));
+  const targets = seeds.map((seed, i) =>
+    endpoint(
+      `target ${i}`,
+      direction === "up"
+        ? ["target", "sink", String(perStream)]
+        : ["target", "push", String(seed), String(perStream)],
+    ),
+  );
+  const ports = await Promise.all(
+    targets.map(async (entry) => Number((await entry.next("ready", 30_000)).port)),
   );
   const relay = await launch({
-    destinations: destinations.map((entry, i) => entry.destination(HOST, 9000 + i)),
+    destinations: ports.map((port, i) => ({
+      host: HOST,
+      port: 9000 + i,
+      connect: { host: "127.0.0.1", port },
+    })),
     limits,
   });
-  const cpu = cpuSeconds(relay.pid);
-  const client = clientCpu();
-  const started = performance.now();
-  const outcomes = await Promise.all(
-    seeds.map(async (seed, i) => {
-      const result = await open(relay, { host: HOST, port: 9000 + i }, { window: windowBytes });
-      if (!result.ok) throw new Error(`open ${i} failed: ${result.code}`);
-      const stream = result.stream;
-      const hash = createHash("sha256");
-      let received = 0;
-      stream.setReader((bytes) => {
-        hash.update(bytes);
-        received += bytes.length;
-      });
-      if (direction === "up") {
-        const next = benchStream(seed);
-        for (let offset = 0; offset < perStream; offset += CHUNK)
-          await stream.write(next(offset, Math.min(CHUNK, perStream - offset)), 120_000);
-      } else await stream.until(() => stream.peerFin, 600_000, `download ${i}`);
-      stream.fin();
-      const closed = await stream.close(60_000);
-      if (direction === "up") {
-        await destinations[i]!.settled(1, 60_000);
-        const accepted = destinations[i]!.accepted[0]!;
-        return { bytes: accepted.bytes, digest: accepted.digest, code: closed.code };
-      }
-      return { bytes: received, digest: hash.digest("hex"), code: closed.code };
-    }),
+  const clients = seeds.map((seed, i) =>
+    endpoint(
+      `client ${i}`,
+      ["client", direction, String(seed), String(perStream)],
+      clientEnv(relay, 9000 + i),
+    ),
   );
-  const seconds = (performance.now() - started) / 1000;
-  const used = cpuSeconds(relay.pid) - cpu;
-  const clientCpuSeconds = clientCpu() - client;
+  await Promise.all(clients.map((entry) => entry.next("ready", 30_000)));
+  await Promise.all(targets.map((entry) => entry.go(relay.pid)));
+  const all = targets.concat(clients);
+  const before = snapshot([relay.pid].concat(all.map((entry) => entry.child.pid!)));
+  const start = performance.timeOrigin + performance.now();
+  await Promise.all(clients.map((entry) => entry.go(relay.pid)));
+  const receivers = direction === "up" ? targets : clients;
+  const senders = direction === "up" ? clients : targets;
+  const ends = await Promise.all(all.map((entry) => entry.next("last", 600_000)));
+  const received = await Promise.all(receivers.map((entry) => entry.next("done", 60_000)));
+  const sent = await Promise.all(senders.map((entry) => entry.next("done", 60_000)));
+  // The interval ends at the latest receiver's last byte; the server's CPU is the one sampled there.
+  const receiverEnds = ends.filter((_, i) => receivers.includes(all[i]!));
+  const finish = receiverEnds.reduce((a, b) => (Number(b.at) > Number(a.at) ? b : a));
+  const seconds = (Number(finish.at) - start) / 1000;
+  const load = loads(relay, all, before, start, {
+    server: finish.server as Cpu,
+    endpoints: ends.map((end) => ({ at: Number(end.at), cpu: end.self as Cpu })),
+  });
+  const firstFin = Math.min(...received.map((entry) => Number(entry.finAt)));
   const rss = rssBytes(relay.pid);
-  outcomes.forEach((outcome, i) => {
-    const expected = { bytes: perStream, digest: expectedDigest(seeds[i]!, perStream), code: 1000 };
-    if (JSON.stringify(outcome) !== JSON.stringify(expected))
-      throw new Error(
-        `${scenario} stream ${i} incomplete: ${JSON.stringify(outcome)} expected ${JSON.stringify(expected)}`,
-      );
+  const closes = (direction === "up" ? sent : received).map((entry) => entry.closeCode);
+  received.forEach((outcome, i) => {
+    const eof = direction === "up" ? outcome.eof : outcome.fin;
+    const checks: [string, unknown, unknown][] = [
+      ["bytes", outcome.bytes, perStream],
+      ["EOF", eof, true],
+      ["close code", closes[i], 1000],
+      ["digest", outcome.digest, expected[i]],
+    ];
+    for (const [what, got, want] of checks)
+      if (got !== want)
+        throw new Error(
+          `${scenario} stream ${i}: ${what} ${String(got)}, expected ${String(want)}`,
+        );
   });
   await relay.stop();
-  await Promise.all(destinations.map((entry) => entry.close()));
+  for (const entry of all) entry.child.kill();
   const bytes = perStream * streams;
   return {
     scenario,
     bytes,
     seconds,
     mibPerSecond: bytes / 2 ** 20 / seconds,
-    cpuSeconds: used,
-    cpuPerGiB: used / (bytes / 2 ** 30),
+    cpuSeconds: load.server.total,
+    cpuPerGiB: load.server.total / (bytes / 2 ** 30),
     rssBytes: rss,
-    clientCpuSeconds,
+    serverCores: load.server.total / seconds,
+    endpoints: load.endpoints,
+    headroom: load.headroom,
+    boundary: { lastByteMs: seconds * 1000, firstFinMs: firstFin - start },
   };
 }
 
 async function opens(scenario: "latency" | "burst"): Promise<Measured> {
-  const destination = await target(sink);
-  const relay = await launch({ destinations: [destination.destination(HOST)], limits });
   const count = 200;
-  const cpu = cpuSeconds(relay.pid);
-  const client = clientCpu();
-  const started = performance.now();
-  const once = async () => {
-    const begin = performance.now();
-    const result = await open(relay, { host: HOST, port: 9000 }, { window: windowBytes });
-    const ms = performance.now() - begin;
-    if (!result.ok) throw new Error(`${scenario} open failed: ${result.code}`);
-    result.stream.fin();
-    const closed = await result.stream.close(30_000);
-    if (closed.code !== 1000) throw new Error(`${scenario} close ${closed.code}`);
-    return ms;
-  };
-  const times: number[] = [];
-  if (scenario === "latency") for (let i = 0; i < count; i++) times.push(await once());
-  else times.push(...(await Promise.all(Array.from({ length: count }, once))));
-  const seconds = (performance.now() - started) / 1000;
-  await destination.settled(count, 30_000);
-  if (destination.accepted.some((entry) => !entry.eof))
-    throw new Error(`${scenario}: a target connection did not reach EOF`);
-  const used = cpuSeconds(relay.pid) - cpu;
-  const clientCpuSeconds = clientCpu() - client;
+  const target = endpoint("target", ["target", "sink"]);
+  const port = Number((await target.next("ready", 30_000)).port);
+  const relay = await launch({
+    destinations: [{ host: HOST, port: 9000, connect: { host: "127.0.0.1", port } }],
+    limits,
+  });
+  const client = endpoint("client", ["client", scenario, String(count)], clientEnv(relay, 9000));
+  await client.next("ready", 30_000);
+  const before = snapshot([relay.pid, target.child.pid!, client.child.pid!]);
+  const started = performance.timeOrigin + performance.now();
+  await client.go(relay.pid);
+  // Opening and closing is the workload here, so the interval ends when the last stream closed.
+  const done = await client.next("done", 120_000);
+  const eofs = await Promise.all(Array.from({ length: count }, () => target.next("done", 30_000)));
+  const ended = performance.timeOrigin + performance.now();
+  const seconds = (ended - started) / 1000;
+  const load = loads(relay, [target, client], before, started, {
+    server: processCpu(relay.pid),
+    endpoints: [target, client].map((entry) => ({ at: ended, cpu: processCpu(entry.child.pid!) })),
+  });
   const rss = rssBytes(relay.pid);
+  if (eofs.some((entry) => entry.bytes !== 0))
+    throw new Error(`${scenario}: a target received bytes`);
+  const times = (done.times as number[]).toSorted((a, b) => a - b);
+  if (times.length !== count) throw new Error(`${scenario}: ${times.length} of ${count} opens`);
   await relay.stop();
-  await destination.close();
-  times.sort((a, b) => a - b);
+  target.child.kill();
+  client.child.kill();
   const at = (q: number) => times[Math.min(times.length - 1, Math.floor(q * times.length))]!;
   return {
     scenario,
     seconds,
-    cpuSeconds: used,
+    cpuSeconds: load.server.total,
     latencyMs: { p50: at(0.5), p99: at(0.99), max: times.at(-1)! },
     rssBytes: rss,
-    clientCpuSeconds,
+    serverCores: load.server.total / seconds,
+    endpoints: load.endpoints,
+    headroom: load.headroom,
   };
 }
 
@@ -213,6 +300,9 @@ const result: {
   runtime: string;
   window: number;
   gib: number;
+  scenarios: string[];
+  /** Host CPUs and load average before and after: a busy shared host explains noisy numbers. */
+  host: { cpus: number; loadBefore: number[]; loadAfter?: number[] };
   rows: Measured[];
   rejected?: string;
 } = {
@@ -221,6 +311,8 @@ const result: {
     process.env.WAFFLE_RELAY_TS_RUNTIME ?? (selectedKind() === "typescript" ? "node" : "native"),
   window: windowBytes,
   gib: totalBytes / 2 ** 30,
+  scenarios,
+  host: { cpus: availableParallelism(), loadBefore: loadavg() },
   rows: [],
 };
 try {
@@ -233,12 +325,12 @@ try {
     else throw new TypeError(`unknown scenario ${scenario}`);
   }
 } catch (error) {
-  result.rejected = error instanceof Error ? error.message : String(error);
+  result.rejected = describe(error);
   result.rows = [];
 } finally {
-  terminateAll();
+  for (const child of children) child.kill("SIGKILL");
   await stopAll();
-  await closeTargets();
+  result.host.loadAfter = loadavg();
 }
 const text = JSON.stringify(result, null, 2) + "\n";
 if (args.get("--output")) writeFileSync(args.get("--output")!, text);

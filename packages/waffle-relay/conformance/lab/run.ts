@@ -4,16 +4,23 @@
 //
 //   bun conformance/lab/run.ts [--output <dir>]
 //
-// CONFORMANCE_LAB_PREFIX names every resource (default relay-conformance-); teardown removes only
-// those names. CONFORMANCE_LAB_SUBNET (default 11.250.1.0/24) must be a free /24 of public
+// CONFORMANCE_LAB_PREFIX names every resource (default relay-conformance-). Startup inspects every
+// fixed name first and refuses to run if any exists, deleting nothing. Every resource this run
+// creates carries a per-run label, and the image a per-run tag, so two runs never share one.
+// Teardown, including on a signal or a failure, removes only containers and networks with this
+// run's label, by ID, and this run's image tag. A creation that loses a name race to another run
+// creates nothing with this label. CONFORMANCE_LAB_DOCKER replaces the docker command (the meta
+// test uses a stub). CONFORMANCE_LAB_SUBNET (default 11.250.1.0/24) must be a free /24 of public
 // addresses: the server's policy only dials public answers, and the network is --internal, so
 // nothing is routed off the host. The selected server (WAFFLE_RELAY_CONFORMANCE_SERVER, and
 // WAFFLE_RELAY_SERVER_BIN or WAFFLE_RELAY_TS_RUNTIME) is passed through.
 import { execFileSync, spawnSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import type { Table } from "./dns.ts";
 import { scratchRoot } from "../launcher.ts";
+import { asError, describe } from "../support/describe.ts";
 
 const IMAGE =
   "debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0";
@@ -29,12 +36,15 @@ const lab = {
   rows: `${base}.50`,
   unreachable: `${base}.200`,
 };
+const runId = randomBytes(6).toString("hex");
+/** Marks every resource this run creates. */
+const LABEL = `relay-conformance.run=${runId}`;
 const names = {
   network: `${prefix}net`,
   dns: `${prefix}dns`,
   canary: `${prefix}canary`,
   rows: `${prefix}rows`,
-  image: `${prefix}runtime:local`,
+  image: `${prefix}runtime:${runId}`,
 };
 const outputIndex = process.argv.indexOf("--output");
 const relayDir = resolve(import.meta.dir, "../..");
@@ -42,9 +52,26 @@ const root = execFileSync("git", ["rev-parse", "--show-toplevel"], {
   cwd: relayDir,
   encoding: "utf8",
 }).trim();
+const DOCKER = process.env.CONFORMANCE_LAB_DOCKER ?? "docker";
 const docker = (...args: string[]) =>
-  execFileSync("docker", args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
-const quiet = (...args: string[]) => spawnSync("docker", args, { stdio: "ignore" }).status === 0;
+  execFileSync(DOCKER, args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+const quiet = (...args: string[]) => spawnSync(DOCKER, args, { stdio: "ignore" }).status === 0;
+
+type Kind = "container" | "network" | "image";
+const exists = (kind: Kind, name: string) => quiet(kind, "inspect", name);
+/** Fixed names another run with the same prefix would also use. */
+const fixed: readonly { kind: Kind; name: string }[] = [
+  { kind: "network", name: names.network },
+  { kind: "container", name: names.dns },
+  { kind: "container", name: names.canary },
+  { kind: "container", name: names.rows },
+];
+
+/** IDs of this run's containers (`ps -aq`) or networks (`network ls -q`), by its label alone. */
+const labelled = (...args: string[]) =>
+  docker(...args, "--filter", `label=${LABEL}`)
+    .split("\n")
+    .filter(Boolean);
 
 /** The resolver table the lab rows expect (conformance/lab/resolver.test.ts). */
 function table(): Table {
@@ -84,18 +111,27 @@ function overlaps(): string[] {
   return taken;
 }
 
-function teardown(): string[] {
-  for (const name of [names.rows, names.canary, names.dns]) quiet("rm", "-f", name);
-  quiet("network", "rm", names.network);
-  quiet("image", "rm", names.image);
-  const left = docker("ps", "-a", "--filter", `name=^${prefix}`, "--format", "{{.Names}}")
-    .split("\n")
-    .concat(
-      docker("network", "ls", "--filter", `name=^${prefix}`, "--format", "{{.Name}}").split("\n"),
-    )
-    .concat(docker("images", "-q", names.image).split("\n"))
-    .filter(Boolean);
-  return left;
+/**
+ * Removes what carries this run's label and its image tag. Every step runs even when another
+ * fails; returns what is still there and every Docker error met on the way.
+ */
+function teardown(): { left: string[]; errors: Error[] } {
+  const errors: Error[] = [];
+  const step = (fn: () => string[]): string[] => {
+    try {
+      return fn();
+    } catch (error) {
+      errors.push(asError(error));
+      return [];
+    }
+  };
+  for (const id of step(() => labelled("ps", "-aq"))) quiet("rm", "-f", id);
+  for (const id of step(() => labelled("network", "ls", "-q"))) quiet("network", "rm", id);
+  if (exists("image", names.image)) quiet("image", "rm", names.image);
+  const left = step(() => labelled("ps", "-aq"))
+    .concat(step(() => labelled("network", "ls", "-q")))
+    .concat(exists("image", names.image) ? [names.image] : []);
+  return { left, errors };
 }
 
 function waitReady(name: string): void {
@@ -116,18 +152,33 @@ const output = resolve(
 );
 mkdirSync(output, { recursive: true });
 let exitCode = 1;
+/** Set before the first Docker change; until then there is nothing to tear down. */
+let mutated = false;
+
+/** Docker teardown if anything was created, then scratch removal, which needs no Docker. */
+function cleanup(): { left: string[]; errors: Error[] } {
+  try {
+    return mutated ? teardown() : { left: [], errors: [] };
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+}
+
 const interrupted = () => {
-  teardown();
-  rmSync(scratch, { recursive: true, force: true });
-  process.exit(130);
+  try {
+    cleanup();
+  } finally {
+    process.exit(130);
+  }
 };
 process.once("SIGINT", interrupted);
 process.once("SIGTERM", interrupted);
+let failure: unknown;
 try {
-  const existing = teardown();
+  const existing = fixed.filter(({ kind, name }) => exists(kind, name)).map(({ name }) => name);
   if (existing.length)
     throw new Error(
-      `lab resources already exist and were not created by this run: ${existing.join(", ")}`,
+      `lab resources already exist; another run may own them. Nothing was changed: ${existing.join(", ")}`,
     );
   const taken = overlaps();
   if (taken.length) throw new Error(`subnet ${subnet} is not free:\n${taken.join("\n")}`);
@@ -142,15 +193,18 @@ try {
   // Bun's isolated installs link node_modules into the package cache.
   const cache = execFileSync("bun", ["pm", "cache"], { cwd: root, encoding: "utf8" }).trim();
   // Node's official Linux build links libatomic, which the slim base lacks.
-  execFileSync("docker", ["build", "-q", "-t", names.image, "-"], {
+  mutated = true;
+  execFileSync(DOCKER, ["build", "-q", "--label", LABEL, "-t", names.image, "-"], {
     input: `FROM ${IMAGE}\nRUN apt-get update -qq && apt-get install -y -qq --no-install-recommends libatomic1 >/dev/null && rm -rf /var/lib/apt/lists/*\n`,
     stdio: ["pipe", "ignore", "inherit"],
   });
-  docker("network", "create", "--internal", "--subnet", subnet, names.network);
+  docker("network", "create", "--internal", "--label", LABEL, "--subnet", subnet, names.network);
   const service = (name: string, ip: string, script: string, ...args: string[]) =>
     docker(
       "run",
       "-d",
+      "--label",
+      LABEL,
       "--name",
       name,
       "--network",
@@ -182,10 +236,12 @@ try {
   ].flatMap((key) => (process.env[key] ? ["-e", `${key}=${process.env[key]}`] : []));
   const serverBin = process.env.WAFFLE_RELAY_SERVER_BIN;
   const run = spawnSync(
-    "docker",
+    DOCKER,
     [
       "run",
       "--rm",
+      "--label",
+      LABEL,
       "--name",
       names.rows,
       "--network",
@@ -239,12 +295,18 @@ try {
   writeFileSync(join(output, "resolver.log"), docker("logs", names.dns));
   writeFileSync(join(output, "canary.log"), docker("logs", names.canary));
   exitCode = run.status ?? 1;
-} finally {
-  const left = teardown();
-  rmSync(scratch, { recursive: true, force: true });
-  if (left.length) {
-    process.stderr.write(`lab teardown left: ${left.join(", ")}\n`);
-    exitCode = 1;
-  } else process.stdout.write(`lab teardown clean (${prefix}*); results in ${output}\n`);
+} catch (error) {
+  failure = error;
 }
+// The run's own failure is reported first; teardown problems are added to it, never in its place.
+const { left, errors } = cleanup();
+if (failure !== undefined) {
+  process.stderr.write(`lab failed: ${describe(failure)}\n`);
+  exitCode = 1;
+}
+for (const error of errors) process.stderr.write(`lab teardown also failed: ${error.message}\n`);
+if (left.length) process.stderr.write(`lab teardown left: ${left.join(", ")}\n`);
+if (errors.length || left.length) exitCode = 1;
+else if (failure === undefined)
+  process.stdout.write(`lab teardown clean (${prefix}*); results in ${output}\n`);
 process.exit(exitCode);
