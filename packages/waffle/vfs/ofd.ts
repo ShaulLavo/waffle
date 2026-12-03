@@ -711,7 +711,11 @@ async function streamWriteToOfd(
       throw err;
     }
     const count = applied.bytesWritten ?? 0;
-    if (append && applied.newOffset !== undefined) baseOffset = applied.newOffset - BigInt(count);
+    if (append) {
+      const end =
+        applied.newOffset ?? (await shared.mount.driver.getattr(caller, shared.inode)).size;
+      baseOffset = end - BigInt(count);
+    }
     if (
       earlierPrefixes &&
       afterWrite &&
