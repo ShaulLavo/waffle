@@ -1337,41 +1337,29 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
     }
   });
 
-  test("OpfsIoWorkerEngine retries transient sync-handle lock errors on meta and extents", async () => {
+  test("OpfsIoWorkerEngine retries sync-handle lock errors only inside the open's handoff window", async () => {
+    const lockError = (name: string) => new DOMException(`${name} while handing off`, name);
     const errorsByFile = new Map<string, Error[]>([
-      [
-        "meta",
-        [
-          new DOMException("The object is in an invalid state.", "InvalidStateError"),
-          new DOMException("Locked", "NoModificationAllowedError"),
-        ],
-      ],
-      [
-        "e0",
-        [
-          new DOMException("The object is in an invalid state.", "InvalidStateError"),
-          new DOMException("Transient read lock", "NotReadableError"),
-        ],
-      ],
+      ["meta", [lockError("InvalidStateError"), lockError("NoModificationAllowedError")]],
+      ["e0", [lockError("InvalidStateError"), lockError("NotReadableError")]],
       ["e1", [new DOMException("Permission denied", "NotAllowedError")]],
-      [
-        "e2",
-        [
-          new DOMException("Still locked 1", "InvalidStateError"),
-          new DOMException("Still locked 2", "InvalidStateError"),
-          new DOMException("Still locked 3", "InvalidStateError"),
-        ],
-      ],
+      ["e2", [lockError("InvalidStateError")]],
     ]);
     const attempts = new Map<string, number>();
-    const makeHandle = () => ({
-      getSize: () => BLOCK_SIZE,
-      read: (buf: Uint8Array) => buf.byteLength,
-      write: (buf: Uint8Array) => buf.byteLength,
-      flush: () => {},
-      truncate: () => {},
-      close: () => {},
-    });
+    let openHandles = 0;
+    const makeHandle = () => {
+      openHandles++;
+      return {
+        getSize: () => BLOCK_SIZE,
+        read: (buf: Uint8Array) => buf.byteLength,
+        write: (buf: Uint8Array) => buf.byteLength,
+        flush: () => {},
+        truncate: () => {},
+        close: () => {
+          openHandles--;
+        },
+      };
+    };
     const dirMock = {
       getDirectoryHandle: async () => dirMock,
       getFileHandle: async (fileName: string) => ({
@@ -1383,42 +1371,62 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
         },
       }),
     };
+    let now = 0;
     const origNavigator = globalThis.navigator;
+    const origPerformance = globalThis.performance;
     Object.defineProperty(globalThis, "navigator", {
       configurable: true,
       value: { storage: { getDirectory: async () => dirMock } },
     });
-    try {
-      const io = new OpfsIoWorkerEngine([1, 1]);
-      const opened = await io.handle({
-        id: 1,
-        incarnation: 1,
+    Object.defineProperty(globalThis, "performance", {
+      configurable: true,
+      value: { now: () => now },
+    });
+    const open = (id: number, incarnation: number) =>
+      io.handle({
+        id,
+        incarnation,
         kind: "open",
         dirName: "retry-vol",
         create: true,
         readOnly: false,
         maxHandles: 4,
       });
-      expect(opened.response.ok).toBe(true);
+    const io = new OpfsIoWorkerEngine();
+    try {
+      expect((await open(1, 1)).response.ok).toBe(true);
       expect(attempts.get("meta")).toBe(3);
 
       const read0 = await io.handle({ id: 2, incarnation: 1, kind: "read", extent: 0, block: 0 });
       expect(read0.response.ok).toBe(true);
       expect(attempts.get("e0")).toBe(3);
 
-      // Non-transient error must fail immediately without retrying.
+      // Errors other than lock errors fail on the first attempt.
       const read1 = await io.handle({ id: 3, incarnation: 1, kind: "read", extent: 1, block: 0 });
       expect(read1.response.ok).toBe(false);
       expect(attempts.get("e1")).toBe(1);
 
-      // Exhausting all retries propagates the transient error after 1 + retryDelaysMs.length tries.
+      // After the handoff window, a lock error on a later extent fails on the first attempt.
+      now += 1_000;
       const read2 = await io.handle({ id: 4, incarnation: 1, kind: "read", extent: 2, block: 0 });
       expect(read2.response.ok).toBe(false);
-      expect(attempts.get("e2")).toBe(3);
+      expect(attempts.get("e2")).toBe(1);
 
       await io.handle({ id: 5, incarnation: 1, kind: "close" });
+      expect(openHandles).toBe(0);
+
+      // A new open starts a new handoff window.
+      errorsByFile.set("meta", [lockError("InvalidStateError")]);
+      expect((await open(6, 2)).response.ok).toBe(true);
+      expect(attempts.get("meta")).toBe(5);
+      await io.handle({ id: 7, incarnation: 2, kind: "close" });
+      expect(openHandles).toBe(0);
     } finally {
       Object.defineProperty(globalThis, "navigator", { configurable: true, value: origNavigator });
+      Object.defineProperty(globalThis, "performance", {
+        configurable: true,
+        value: origPerformance,
+      });
     }
   });
 });

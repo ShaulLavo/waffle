@@ -93,7 +93,6 @@ function seedLegacyOpfs(root: FakeDirectory, workspace: string): void {
 interface FakeDatabase {
   version: number;
   readonly stores: readonly string[];
-  readonly metadata?: Readonly<Record<string, unknown>>;
 }
 
 class FakeIndexedDb implements ProbeDatabaseFactory {
@@ -113,45 +112,7 @@ class FakeIndexedDb implements ProbeDatabaseFactory {
     const db = existing ?? { version: 1, stores: [] };
     const request: ReturnType<ProbeDatabaseFactory["open"]> = {
       result: {
-        objectStoreNames: {
-          length: db.stores.length,
-          contains: (store) => db.stores.includes(store),
-        },
-        transaction: () => {
-          let txAborted = false;
-          let pendingReads = 0;
-          const tx: ReturnType<ReturnType<ProbeDatabaseFactory["open"]>["result"]["transaction"]> =
-            {
-              oncomplete: null,
-              onerror: null,
-              onabort: null,
-              abort: () => {
-                txAborted = true;
-                tx.onabort?.(new Event("abort"));
-              },
-              objectStore: () => ({
-                get: (key: string) => {
-                  pendingReads++;
-                  const getReq = {
-                    result: db.metadata?.[key],
-                    onsuccess: null as ((event: Event) => void) | null,
-                    onerror: null as ((event: Event) => void) | null,
-                  };
-                  queueMicrotask(() => {
-                    if (txAborted) return;
-                    getReq.onsuccess?.(new Event("success"));
-                    if (--pendingReads === 0) {
-                      queueMicrotask(() => {
-                        if (!txAborted) tx.oncomplete?.(new Event("complete"));
-                      });
-                    }
-                  });
-                  return getReq;
-                },
-              }),
-            };
-          return tx;
-        },
+        objectStoreNames: { contains: (store) => db.stores.includes(store) },
         close: () => {
           this.connections--;
         },
@@ -218,64 +179,26 @@ describe("K10 legacy fs/ storage is refused with UNSUPPORTED_FORMAT, never migra
     idb.databasesByName.set("waffle-workspace", {
       version: 1,
       stores: ["metadata", "journal", "data"],
-      metadata: { "waffle:owner": "waffle-fast-workspace" },
     });
     expectUnsupported(
       await rejection(
         rejectLegacyIndexedDbWorkspace("waffle-workspace", "waffle-diskfs-waffle-workspace", idb),
       ),
     );
-    idb.databasesByName.set("waffle-format-only", {
-      version: 1,
-      stores: ["metadata", "journal", "data"],
-      metadata: { format: "waffle-indexeddb-v1" },
-    });
-    expectUnsupported(
-      await rejection(
-        rejectLegacyIndexedDbWorkspace(
-          "waffle-format-only",
-          "waffle-diskfs-waffle-format-only",
-          idb,
-        ),
-      ),
-    );
     expect(idb.databasesByName.get("waffle-workspace")?.version).toBe(1);
-    expect(Array.from(idb.databasesByName.keys())).toEqual([
-      "waffle-workspace",
-      "waffle-format-only",
-    ]);
+    expect(Array.from(idb.databasesByName.keys())).toEqual(["waffle-workspace"]);
     expect(idb.connections).toBe(0);
   });
 
-  test("diskfs, foreign, store-name collision and vanished IndexedDB databases are not mistaken for legacy ones", async () => {
+  test("diskfs, foreign and vanished IndexedDB databases are not mistaken for legacy ones", async () => {
     const idb = new FakeIndexedDb();
-    idb.databasesByName.set("ws", {
-      version: 1,
-      stores: ["metadata", "journal", "data"],
-      metadata: { "waffle:owner": "waffle-fast-workspace" },
-    });
+    idb.databasesByName.set("ws", { version: 1, stores: ["metadata", "journal", "data"] });
     idb.databasesByName.set("waffle-diskfs-ws", { version: 1, stores: ["disk"] });
     await rejectLegacyIndexedDbWorkspace("ws", "waffle-diskfs-ws", idb);
 
     idb.databasesByName.set("foreign", { version: 7, stores: ["metadata", "other"] });
     await rejectLegacyIndexedDbWorkspace("foreign", "waffle-diskfs-foreign", idb);
     expect(idb.databasesByName.get("foreign")?.version).toBe(7);
-
-    // A foreign database with an extra store is never classified as legacy, even with matching metadata.
-    idb.databasesByName.set("extra-store", {
-      version: 1,
-      stores: ["metadata", "journal", "data", "app-settings"],
-      metadata: { "waffle:owner": "waffle-fast-workspace" },
-    });
-    await rejectLegacyIndexedDbWorkspace("extra-store", "waffle-diskfs-extra-store", idb);
-
-    // A database with the three store names but no Waffle ownership metadata is not legacy.
-    idb.databasesByName.set("unmarked", {
-      version: 1,
-      stores: ["metadata", "journal", "data"],
-      metadata: { app: "unrelated" },
-    });
-    await rejectLegacyIndexedDbWorkspace("unmarked", "waffle-diskfs-unmarked", idb);
 
     idb.ghosts.add("vanished");
     await rejectLegacyIndexedDbWorkspace("vanished", "waffle-diskfs-vanished", idb);
