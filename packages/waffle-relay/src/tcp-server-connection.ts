@@ -27,7 +27,7 @@ export class TcpServerConnection {
   readonly done: Promise<void>;
   private readonly abort = new AbortController();
   private flow: TcpFlow | undefined;
-  private openingFailure: Promise<void> | undefined;
+  private refusal: Promise<void> | undefined;
   private target: TcpTargetSocket | undefined;
   private handedReply = false;
   private budget: CleanupBudget | undefined;
@@ -157,9 +157,20 @@ export class TcpServerConnection {
   }
   private async rejectOpen(error: unknown): Promise<void> {
     if (this.abort.signal.aborted || this.handedReply) throw error;
-    const code = error instanceof TcpFailure ? error.code : targetError(error);
+    await this.wait(this.refuse(error instanceof TcpFailure ? error.code : targetError(error)));
+  }
+  /**
+   * The one owner of an open refusal: its reply, transport FIN and, from cleanup, STOP_SENDING.
+   * Starting it disarms the header or connect deadline, so no later deadline can reset the stream
+   * mid-reply or start a second reply.
+   */
+  private refuse(code: TcpErrorCode): Promise<void> {
+    clearTimeout(this.timer);
+    if (this.refusal) return this.refusal;
     this.reason = code;
-    await this.wait(this.transport.handoffHeader({ v: 1, ok: false, code }, () => {}));
+    this.refusal = this.transport.handoffHeader({ v: 1, ok: false, code }, () => {});
+    void this.refusal.catch(() => {});
+    return this.refusal;
   }
   private async upload(): Promise<void> {
     for (;;) {
@@ -197,12 +208,8 @@ export class TcpServerConnection {
       this.idle = setTimeout(() => this.fail(2, "idle-timeout"), this.policy.limits.idleTimeoutMs);
   }
   private openingTimeout(): void {
-    if (this.handedReply || this.abort.signal.aborted) return;
-    this.openingFailure = this.transport.handoffHeader(
-      { v: 1, ok: false, code: "target-timeout" },
-      () => {},
-    );
-    void this.openingFailure.catch(() => {});
+    if (this.handedReply || this.abort.signal.aborted || this.refusal) return;
+    void this.refuse("target-timeout");
     this.fail(1, "target-timeout");
   }
   private fail(code: ResetCode, reason: string): void {
@@ -216,15 +223,16 @@ export class TcpServerConnection {
     this.abort.abort(new TcpFailure("protocol"));
     void this.target?.close();
     void this.flow?.reset(new TcpFailure("protocol"), code, this.budget);
-    if (!this.flow && !this.openingFailure)
-      void this.transport.reset(code, this.budget).catch(() => {});
+    if (!this.flow && !this.refusal) void this.transport.reset(code, this.budget).catch(() => {});
   }
   private async cleanup(): Promise<void> {
     clearTimeout(this.timer);
     clearTimeout(this.idle);
     if (this.target) await deadline(this.target.close(), this.budget?.remaining() ?? DRAIN_MS);
-    if (this.openingFailure)
-      await deadline(this.openingFailure, this.budget?.remaining() ?? DRAIN_MS);
+    // A failed or late refusal reply still ends with the reset and the release below. Only a
+    // reset that does not settle keeps the admission, as unsettled cleanup debt.
+    if (this.refusal)
+      await deadline(this.refusal, this.budget?.remaining() ?? DRAIN_MS).catch(() => {});
     if (this.reason !== "fin") {
       const reset = this.flow
         ? this.flow.reset(new TcpFailure("protocol"), this.resetCode, this.budget)
