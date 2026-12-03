@@ -45,15 +45,15 @@ test("metadata is set and read from the catalog without opening the workspace", 
   const created = await api.create({ name: "app", metadata: { title: "Notes", pinned: true } });
   expect(created).toMatchObject({ metadata: { title: "Notes", pinned: true }, metadataVersion: 1 });
   const before = storageTouches();
-  expect(await api.list()).toEqual([{ ...created, openElsewhere: false }]);
+  expect(await api.list()).toEqual([created]);
   const updated = await api.setMetadata(created.id, { title: "Notes", tags: ["a", "b"] });
   expect(updated).toEqual({
     ...created,
     metadata: { title: "Notes", tags: ["a", "b"] },
     metadataVersion: 2,
   });
-  expect(await api.inspect(created.id)).toEqual({ ...updated, openElsewhere: false });
-  expect(await api.list()).toEqual([{ ...updated, openElsewhere: false }]);
+  expect(await api.inspect(created.id)).toEqual(updated);
+  expect(await api.list()).toEqual([updated]);
   expect(storageTouches()).toEqual(before);
 });
 
@@ -263,9 +263,13 @@ test("a catalog write that runs out of quota fails ENOSPC, and other storage fai
 
 test("simultaneous conditional writes on separate connections: one wins, one is stale", async () => {
   const { id } = await createBrowserWorkspacesApi().create({ name: "race" });
+  const left = createBrowserWorkspacesApi();
+  const right = createBrowserWorkspacesApi();
+  // Both connections open and have read the row, so only the write transactions race.
+  await Promise.all([left.inspect(id), right.inspect(id)]);
   const results = await Promise.allSettled([
-    createBrowserWorkspacesApi().setMetadata(id, { by: "a" }, { ifVersion: 1 }),
-    createBrowserWorkspacesApi().setMetadata(id, { by: "b" }, { ifVersion: 1 }),
+    left.setMetadata(id, { by: "a" }, { ifVersion: 1 }),
+    right.setMetadata(id, { by: "b" }, { ifVersion: 1 }),
   ]);
   const won = results.filter((result) => result.status === "fulfilled");
   const lost = results.filter((result) => result.status === "rejected");
@@ -274,4 +278,31 @@ test("simultaneous conditional writes on separate connections: one wins, one is 
     expect.objectContaining({ reason: expect.objectContaining({ errno: Errno.ESTALE }) }),
   ]);
   expect(await createBrowserWorkspacesApi().inspect(id)).toMatchObject({ metadataVersion: 2 });
+});
+
+test("a JSON key named __proto__ is kept as data on create and setMetadata", async () => {
+  const api = createBrowserWorkspacesApi();
+  const text = '{"__proto__":{"x":1},"a":2}';
+  const { id } = await api.create({ name: "proto", metadata: JSON.parse(text) });
+  const created = await api.inspect(id);
+  expect(Object.hasOwn(created!.metadata, "__proto__")).toBe(true);
+  expect(JSON.stringify(created!.metadata)).toBe(text);
+  await api.setMetadata(id, JSON.parse('{"__proto__":[1],"b":3}'));
+  expect(JSON.stringify((await api.inspect(id))!.metadata)).toBe('{"__proto__":[1],"b":3}');
+});
+
+test("an IndexedDB open that throws synchronously fails with an errno", async () => {
+  const open = storage.idb.open.bind(storage.idb);
+  let failure = new DOMException("denied", "SecurityError");
+  storage.idb.open = () => {
+    throw failure;
+  };
+  expect(
+    await rejection(createBrowserWorkspacesApi().create({ name: "x", metadata: { a: 1 } })),
+  ).toMatchObject({
+    errno: Errno.EACCES,
+  });
+  failure = new DOMException("disk", "UnknownError");
+  expect(await rejection(createBrowserWorkspacesApi().list())).toMatchObject({ errno: Errno.EIO });
+  storage.idb.open = open;
 });

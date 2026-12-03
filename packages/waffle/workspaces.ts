@@ -18,6 +18,7 @@ export type {
   WorkspaceInfo,
   WorkspaceListing,
   WorkspaceMetadata,
+  WorkspaceReadOptions,
   WorkspaceReleaseHandler,
   WorkspaceReleaseOptions,
   WorkspaceReleaseRequest,

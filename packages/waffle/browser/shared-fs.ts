@@ -168,10 +168,15 @@ function resolveStorageKind(
   return "memory";
 }
 
-function deriveOpfsWorker(source: WorkerSource | undefined): {
-  readonly worker?: Worker;
-  readonly port?: MessagePort;
-} {
+/** The page's OPFS I/O Worker, the kernel's ends of its I/O and failure channels, and ours. */
+interface PageOpfsIo {
+  readonly worker: Worker;
+  readonly mount: { readonly opfsPort: MessagePort; readonly opfsLost: MessagePort };
+  /** Posted to when the Worker fails; the kernel decides whether that matters. */
+  readonly lost: MessagePort;
+}
+
+function deriveOpfsWorker(source: WorkerSource | undefined): PageOpfsIo | undefined {
   let url: URL | undefined;
   if (typeof source === "string") {
     url = new URL(source, globalThis.location?.href ?? import.meta.url);
@@ -180,12 +185,13 @@ function deriveOpfsWorker(source: WorkerSource | undefined): {
   } else if (source === undefined) {
     url = new URL("./fs-worker.ts", import.meta.url);
   }
-  if (!url) return {};
+  if (!url) return undefined;
   url.hash = "#opfs-io";
   const worker = new Worker(url, { type: "module", name: "waffle-opfs-io" });
-  const channel = new MessageChannel();
-  worker.postMessage({ type: "attach-port", port: channel.port2 }, [channel.port2]);
-  return { worker, port: channel.port1 };
+  const io = new MessageChannel();
+  worker.postMessage({ type: "attach-port", port: io.port2 }, [io.port2]);
+  const lost = new MessageChannel();
+  return { worker, mount: { opfsPort: io.port1, opfsLost: lost.port2 }, lost: lost.port1 };
 }
 
 /** A memory root has no workspace identity to derive from: it gets one random id for its
@@ -268,13 +274,13 @@ function kernelMounts(
   options: SharedFilesystemOptions,
   storage: "opfs" | "indexeddb" | "memory",
   workspace: string,
-  opfsPort: MessagePort | undefined,
+  opfsIo: PageOpfsIo["mount"] | undefined,
 ): readonly KernelWorkerMountConfig[] {
   if (options.mounts) return options.mounts.map(kernelMount);
   const root: KernelWorkerMountConfig =
     storage === "memory"
       ? { at: "/", type: "tmpfs", rootMode: 0o755, maxBytes: 512 * 1024 * 1024 }
-      : { at: "/", type: "diskfs", workspace, backend: storage, ...(opfsPort ? { opfsPort } : {}) };
+      : { at: "/", type: "diskfs", workspace, backend: storage, ...opfsIo };
   return [root].concat(DEFAULT_SUPPORT_MOUNTS);
 }
 
@@ -369,16 +375,19 @@ export class SharedFilesystem {
     // Allocate the root lane before any Worker exists, so a failed allocation owns no Worker.
     this.rootIdentity = this.createIdentity();
     // Only a named OPFS root opens at startup; a catalog workspace's row names its backend.
-    const opfsSpawn = storage === "opfs" && !options.mounts ? deriveOpfsWorker(options.worker) : {};
-    this.opfsIoWorker = opfsSpawn.worker;
-    const mounts = kernelMounts(options, storage, workspace, opfsSpawn.port);
+    const opfsIo =
+      storage === "opfs" && !options.mounts ? deriveOpfsWorker(options.worker) : undefined;
+    this.opfsIoWorker = opfsIo?.worker;
+    const mounts = kernelMounts(options, storage, workspace, opfsIo?.mount);
     let worker: Worker;
     try {
       worker = createModuleWorker(options.worker ?? defaultFilesystemWorker);
     } catch (error) {
-      // The kernel Worker would have owned the OPFS I/O Worker and its port.
-      opfsSpawn.worker?.terminate();
-      opfsSpawn.port?.close();
+      // The kernel Worker would have owned the OPFS I/O Worker and its ports.
+      opfsIo?.worker.terminate();
+      opfsIo?.mount.opfsPort.close();
+      opfsIo?.mount.opfsLost.close();
+      opfsIo?.lost.close();
       throw error;
     }
     this.kernelWorker = worker;
@@ -401,9 +410,10 @@ export class SharedFilesystem {
       client.onReleaseRequest = (workspace, expiresAt) =>
         answerRelease(releaseHandler, workspace, expiresAt);
     }
-    // One terminal fence for the kernel Worker and the page-created OPFS I/O Worker.
     client.onFatal = (error) => this.failOwner(error);
-    const ioLost = () => client.fail(new VfsOwnerLostError("OPFS I/O Worker failed"));
+    // The page-created OPFS I/O Worker starts before the catalog has chosen a backend. Its failure
+    // goes to the kernel, which fails the runtime only if a disk opened over it.
+    const ioLost = () => opfsIo?.lost.postMessage("lost");
     this.opfsIoWorker?.addEventListener("error", ioLost);
     this.opfsIoWorker?.addEventListener("messageerror", ioLost);
     // A root the catalog stores on IndexedDB never used the OPFS I/O Worker: it stops, and its
@@ -415,6 +425,7 @@ export class SharedFilesystem {
       io.removeEventListener("error", ioLost);
       io.removeEventListener("messageerror", ioLost);
       io.terminate();
+      opfsIo?.lost.close();
     };
     this.mounts = {
       list: () => client.mounts.list(),

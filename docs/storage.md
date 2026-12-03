@@ -31,7 +31,7 @@ and removal backend.
 | Method                     | What it does                                                                                      |
 | -------------------------- | ------------------------------------------------------------------------------------------------- |
 | `create({ name })`         | Records a new workspace in the catalog.                                                           |
-| `list()`, `inspect(id)`    | Read the catalog and report `openElsewhere`. They open no storage and take no lock.               |
+| `list()`, `inspect(id)`    | Read the catalog only. With `{ liveness: true }` they also report `openElsewhere`.                |
 | `setMetadata(id, data)`    | Replaces the app's metadata on the catalog row, without opening the workspace.                    |
 | `open(id, options)`        | Takes the exclusive lease and returns a session with a `RootedFilesystem`. Honors `onBusy`.       |
 | `requestTakeover(id)`      | Asks the current holder, over the coordination channel, to flush and release.                     |
@@ -74,14 +74,15 @@ const runtime = createRuntime({
 
 ## Open elsewhere
 
-Each entry `list()` and `inspect()` return carries `openElsewhere`: whether another owner holds the
-workspace's lock right now, such as a runtime in another tab or this page's own runtime. Sessions
-and exports the same workspaces API object holds do not count. Waffle reads this with
-`navigator.locks.query()`, so a landing page can show "open in another tab" without knowing
-Waffle's lock names. Only an exclusive hold counts: a takeover's shared probe is not an owner. An
-empty catalog or a missing id never queries, since a query can evict other pages from Chromium's
-back/forward cache. It is a snapshot for display: the owner may let go a moment later, and
-`open()` with its `EBUSY` decides who owns the workspace.
+`list({ liveness: true })` and `inspect(id, { liveness: true })` add `openElsewhere` to each entry:
+whether another owner holds the workspace's lock right now, such as a runtime in another tab or
+this page's own runtime. Sessions and exports the same workspaces API object holds do not count.
+Only an exclusive hold counts: a takeover's shared probe is not an owner. Waffle reads this with
+`navigator.locks.query()`, and in Chromium a query evicts every page of the origin that holds a
+Web Lock from the back/forward cache. That is why a plain `list()` or `inspect()` never touches
+Web Locks, and an empty catalog or a missing id never queries even when asked. A denied query
+fails with `EACCES`, any other failure with `EIO`. The answer is a snapshot for display: the owner
+may let go a moment later, and `open()` with its `EBUSY` decides who owns the workspace.
 
 ## App metadata
 
@@ -113,8 +114,10 @@ the catalog never issued, and an id still being created fail with `ENOENT`, so a
 cannot bring a deleted workspace back empty. A named root (`filesystem.name`) outside the catalog
 is formatted on first use, unless its name is a removed catalog id. A catalog that cannot be read
 fails the mount with `EIO`, or `EACCES` where the browser denies storage, never `ENOENT`. A named
-root whose name is a catalog id opens on the row's backend, and the page stops its OPFS I/O Worker
-when that backend is IndexedDB.
+root whose name is a catalog id opens on the row's backend. The page starts its OPFS I/O Worker
+before the catalog is read, so the two load in parallel. It reports that Worker's failure to the
+kernel, which ends the runtime only if its disk opened over it. When the backend is IndexedDB, the
+page stops the Worker once the runtime is ready.
 
 ```ts
 const { id } = await workspaces.create({ name: "project" });

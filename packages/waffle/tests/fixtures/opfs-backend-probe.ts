@@ -1,8 +1,9 @@
 /**
  * Opens two named OPFS roots through the page's OPFS I/O Worker: one whose name is an IndexedDB
- * catalog workspace, and one OPFS-only. For each it fails the I/O Worker after startup and prints
- * what the runtime saw as JSON. Opening an OPFS disk reserves the process-wide OPFS handle
- * budget, so the regression runs this in its own Bun process.
+ * catalog workspace, and one OPFS-only. Each opens twice, once with the I/O Worker failing as soon
+ * as the page watches it (before the kernel has read the catalog), once with it failing after a
+ * write, and prints what the runtime saw as JSON. Opening an OPFS disk reserves the process-wide
+ * OPFS handle budget, so the regression runs this in its own Bun process.
  */
 import { SharedFilesystem } from "../../browser/shared-fs.js";
 import { attachOpfsIoWorkerPort } from "../../vfs/diskfs/opfs-io-worker.js";
@@ -23,6 +24,8 @@ const Kernel = kernelWorkerClass();
 /** The page's OPFS I/O Worker served in this realm; any other Worker is the in-realm kernel. */
 class PageWorker {
   static readonly io: PageWorker[] = [];
+  /** Fail each I/O Worker as soon as anything listens for its errors. */
+  static failEarly = false;
   terminated = false;
   readonly listeners = new Map<string, Set<(event: Event) => void>>();
   constructor(_url: URL | string, options?: WorkerOptions) {
@@ -33,6 +36,7 @@ class PageWorker {
     const listeners = this.listeners.get(type) ?? new Set();
     listeners.add(listener);
     this.listeners.set(type, listeners);
+    if (type === "error" && PageWorker.failEarly) queueMicrotask(() => this.fail());
   }
   removeEventListener(type: string, listener: (event: Event) => void): void {
     this.listeners.get(type)?.delete(listener);
@@ -49,25 +53,36 @@ class PageWorker {
 }
 Object.defineProperty(globalThis, "Worker", { configurable: true, value: PageWorker });
 
-/** Open `name` as a named OPFS root, write, fail its I/O Worker, and report the outcome. */
-async function probe(name: string) {
-  const fs = new SharedFilesystem({ storage: "opfs", name, worker: "./kernel-worker.js" });
-  await fs.ready();
-  await fs.writeFile("/kept.txt", name);
-  const io = PageWorker.io.at(-1)!;
-  const stoppedAtReady = io.terminated;
-  io.fail();
-  const writeAfter = await fs.writeFile("/after.txt", "after").then(
+const outcome = (pending: Promise<unknown>) =>
+  pending.then(
     () => "ok",
     (error: unknown) => (error as Error).constructor.name,
   );
-  const seen = { stoppedAtReady, ownershipLost: fs.ownershipLost, writeAfter };
-  await fs.dispose();
+
+/** Open `name` as a named OPFS root, write, and fail its I/O Worker before or after readiness. */
+async function probe(name: string, failEarly: boolean) {
+  PageWorker.failEarly = failEarly;
+  const fs = new SharedFilesystem({ storage: "opfs", name, worker: "./kernel-worker.js" });
+  const io = PageWorker.io.at(-1)!;
+  const ready = await outcome(fs.ready());
+  const stoppedAtReady = io.terminated;
+  if (ready === "ok") await fs.writeFile("/kept.txt", name);
+  io.fail();
+  // A Worker still in use reports to the kernel over its own port, which then reports the loss.
+  const deadline = Date.now() + (stoppedAtReady ? 0 : 1_000);
+  while (!fs.ownershipLost && Date.now() < deadline) await Bun.sleep(5);
+  const writeAfter = await outcome(fs.writeFile("/after.txt", "after"));
+  const seen = { ready, stoppedAtReady, ownershipLost: fs.ownershipLost, writeAfter };
+  await fs.dispose().catch(() => {});
   return seen;
 }
 
 const { id } = await createBrowserWorkspacesApi().create({ name: "on IndexedDB" });
-const indexedDb = await probe(id);
-const opfs = await probe("opfs-only-ws");
-console.log(JSON.stringify({ indexedDb, opfs }));
+const result = {
+  indexedDbEarly: await probe(id, true),
+  indexedDbLate: await probe(id, false),
+  opfsEarly: await probe("opfs-early-ws", true),
+  opfsLate: await probe("opfs-late-ws", false),
+};
+console.log(JSON.stringify(result));
 process.exit(0);

@@ -125,7 +125,7 @@ class RelayConnector {
         carrier: "webtransport" as const,
       };
     } catch (error) {
-      if (error instanceof WebTransportAttemptError && error.retryable)
+      if (error instanceof WebTransportAttemptError && error.retryable && error.cooldown)
         this.fallbackUntil = Date.now() + 300000;
       if (error instanceof WebTransportAttemptError && !error.retryable)
         throw new RelayConnectError("ECONNRESET");

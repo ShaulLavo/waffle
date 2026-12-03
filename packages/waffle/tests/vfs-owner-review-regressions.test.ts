@@ -2368,25 +2368,33 @@ test("reloadGraceMs does not misreport a post-lock IndexedDB failure as EBUSY", 
 });
 
 test("OPFS disposal cancels hung legacy probe, hung bootstrap, and cancelled handshakes without leaking handles", async () => {
-  withBrowserStorage();
+  const probeStorage = withBrowserStorage();
   const origStorage = navigator.storage;
   const hungDir = new Promise<FileSystemDirectoryHandle>(() => {});
+  let probeEntered = false;
   Object.defineProperty(navigator, "storage", {
     configurable: true,
-    value: { getDirectory: () => hungDir },
+    value: {
+      getDirectory: () => {
+        probeEntered = true;
+        return hungDir;
+      },
+    },
   });
   cleanup.push(() => {
     Object.defineProperty(navigator, "storage", { configurable: true, value: origStorage });
   });
   const Kernel = kernelWorkerClass();
+  // A named root outside the catalog reaches the OPFS legacy probe under its workspace lock.
   const probeStalled = createRuntime({
-    mounts: [{ at: "/", type: "diskfs", workspace: "opfs-probe-hang" }],
-    filesystem: { storage: "opfs" },
+    filesystem: { storage: "opfs", name: "opfs-probe-hang" },
     workers: { fs: () => new Kernel() as unknown as Worker },
   });
   cleanup.push(() => probeStalled.dispose());
-  await Bun.sleep(15);
+  await until(() => probeEntered, "the OPFS legacy probe to call getDirectory()");
+  expect(probeStorage.locks.held("waffle-diskfs-lock-opfs-probe-hang")).toBe(true);
   expect(await settlesWithin(probeStalled.dispose())).toBe(true);
+  expect(probeStorage.locks.held("waffle-diskfs-lock-opfs-probe-hang")).toBe(false);
 
   // Restore clean storage probe, then cancel two hung OPFS handshakes and confirm a third open succeeds.
   Object.defineProperty(navigator, "storage", { configurable: true, value: undefined });

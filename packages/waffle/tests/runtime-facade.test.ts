@@ -187,7 +187,7 @@ test("filesystem connection setup failure never leaves an unowned worker", () =>
   expect(create().disposed).toBe(false);
 });
 
-test("kernel Worker constructor failure stops the OPFS I/O Worker and closes its untransferred port", () => {
+test("kernel Worker constructor failure stops the OPFS I/O Worker and closes its untransferred ports", () => {
   const original = globalThis.Worker;
   const tracked = trackClosedPorts();
   const transferred: MessagePort[] = [];
@@ -209,8 +209,9 @@ test("kernel Worker constructor failure stops the OPFS I/O Worker and closes its
     expect(constructed).toBe(2);
     expect(events).toEqual(["opfs-io:stop"]);
     expect(transferred).toHaveLength(1);
-    // Only the page's end stays untransferred; the I/O Worker received the other.
-    expect(tracked.closed.size).toBe(1);
+    // The I/O channel's page end and both ends of the failure channel close; the I/O Worker
+    // received the other I/O end.
+    expect(tracked.closed.size).toBe(3);
     expect(tracked.closed.has(transferred[0]!)).toBe(false);
   } finally {
     tracked.restore();

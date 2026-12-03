@@ -66,7 +66,13 @@ function copyObject(value: object, depth: number, budget: Budget): WorkspaceMeta
     if (typeof key !== "string") throw invalid("Workspace metadata keys must be strings");
     budget.chargeString(key);
     budget.charge(1);
-    copy[key] = copyValue(dataProperty(value, key), depth, budget);
+    // Defined, not assigned: a JSON key named `__proto__` is data, never the prototype setter.
+    Object.defineProperty(copy, key, {
+      value: copyValue(dataProperty(value, key), depth, budget),
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
   }
   return copy;
 }

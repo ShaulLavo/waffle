@@ -823,7 +823,10 @@ export class VfsKernelWorkerHost {
         "Diskfs open cancelled",
       );
       // The page's OPFS I/O Worker serves only a root whose storage resolved to OPFS.
-      if (target.backend !== "opfs") spec.opfsPort?.close();
+      if (target.backend !== "opfs") {
+        spec.opfsPort?.close();
+        spec.opfsLost?.close();
+      }
       opened =
         target.backend === "indexeddb"
           ? await this.openIndexedDbDisk(workspace, target.create, spec, openSignal, releaseLock)
@@ -949,11 +952,15 @@ export class VfsKernelWorkerHost {
     };
     io.worker?.addEventListener("error", onLost);
     io.worker?.addEventListener("messageerror", onLost);
+    // The page reports its own I/O Worker's failure here, including one queued before this mount
+    // chose OPFS.
+    if (io.port === spec.opfsPort && spec.opfsLost) spec.opfsLost.onmessage = onLost;
     const close = async () => {
       try {
         await disk?.close();
       } finally {
         io.port.close();
+        spec.opfsLost?.close();
         this.retireIoWorker(io.worker);
       }
     };
