@@ -361,9 +361,16 @@ export class VfsKernelWorkerHost {
     });
     this.socketScopes = new SocketScopeRegistry(this.engine, this.processTable);
     this.viewHost = new RuntimeViewHost(this.engine, this.supervisor);
-    this.unsubAutoSync = this.engine.onNamespaceChange(() => {
+    const unsubNamespaceSync = this.engine.onNamespaceChange(() => {
       this.scheduleBackgroundSync();
     });
+    const unsubContentSync = this.engine.onContentChange(() => {
+      this.scheduleBackgroundSync();
+    });
+    this.unsubAutoSync = () => {
+      unsubNamespaceSync();
+      unsubContentSync();
+    };
   }
 
   private scheduleBackgroundSync(): void {

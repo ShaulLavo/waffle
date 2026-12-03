@@ -136,6 +136,20 @@ export class VfsEngine {
     }
   }
 
+  /** UPPER-BOUND PROTOTYPE: content writes reach durability listeners but not guest caches. */
+  onContentChange(listener: () => void): () => void {
+    this.contentListeners.add(listener);
+    return () => {
+      this.contentListeners.delete(listener);
+    };
+  }
+
+  private readonly contentListeners = new Set<() => void>();
+
+  private notifyContentChange(): void {
+    for (const listener of this.contentListeners) listener();
+  }
+
   private async emitMutationAndInvalidate(
     event: Parameters<VfsWatchManager["emitMutation"]>[0],
   ): Promise<void> {
@@ -671,8 +685,11 @@ export class VfsEngine {
       locks: this.locks,
       inodeWrites: this.inodeWrites,
       runSerializedMutation: (fn) => this.runSerializedMutation(fn),
-      notifyNamespaceChange: () => this.notifyNamespaceChange(),
-      emitWatchMutation: (event) => this.emitMutationAndInvalidate(event),
+      notifyNamespaceChange: () => this.notifyContentChange(),
+      emitWatchMutation: async (event) => {
+        this.notifyContentChange();
+        await this.watches.emitMutation(event);
+      },
       emitWatchDurable: (driver, receipt) => this.emitWatchDurable(driver, receipt),
       releaseMountRef: (mountId) => this.releaseMountRef(mountId),
     };
