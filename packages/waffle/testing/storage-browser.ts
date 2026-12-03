@@ -21,23 +21,19 @@ interface WorkspaceCase {
   readonly workspaces: number;
   /** Backends the case applies to; every backend when absent. */
   readonly backends?: readonly Backend[];
-  run(
-    open: OpenWorkspace,
-    physicalBytes: (index: number) => Promise<number>,
-    workspace: (index: number) => string,
-  ): Promise<void>;
+  run(open: OpenWorkspace, physicalBytes: (index: number) => Promise<number>): Promise<void>;
 }
 
 /**
- * Open workspace `index`. With `observeSyncHandles`, the filesystem's Workers report every
- * rejected `createSyncAccessHandle()` on the BroadcastChannel of that name.
+ * Open workspace `index`. With `contendExtent`, the filesystem's OPFS I/O Worker holds the first
+ * extent it asks for until its own request for it is refused, and reports that refusal on the
+ * BroadcastChannel of that name.
  */
-type OpenWorkspace = (index: number, observeSyncHandles?: string) => Promise<SharedFilesystem>;
+type OpenWorkspace = (index: number, contendExtent?: string) => Promise<SharedFilesystem>;
 
-/** A sync access handle request the filesystem's OPFS I/O Worker saw rejected. */
-interface SyncHandleRejection {
+/** The extent file whose sync access handle the new owner was first refused. */
+interface ExtentRefusal {
   readonly file: string;
-  readonly error: string;
 }
 
 const textEncoder = new TextEncoder();
@@ -112,20 +108,30 @@ async function deleteStorage(entry: StorageEntry): Promise<void> {
 }
 
 /**
- * A module Worker URL that runs `workerURL` after wrapping `createSyncAccessHandle()` so each
- * rejection is posted to `channel` before it reaches the caller. Revoke the returned URLs.
+ * A module Worker URL that runs `workerURL` after wrapping `createSyncAccessHandle()`: the first
+ * request for an extent file is made while this Worker already holds that file, as the last
+ * owner still does for a moment after its Web Lock is gone. The held handle closes as soon as
+ * the native request settles, before its refusal reaches the caller, and the refusal is posted
+ * to `channel`. Revoke the returned URLs.
  */
-function syncHandleObserverURLs(workerURL: string | URL, channel: string): string[] {
+function extentContentionURLs(workerURL: string | URL, channel: string): string[] {
   const target = new URL(workerURL, globalThis.location.href).href;
   const probe = `const channel = new BroadcastChannel(${JSON.stringify(channel)});
 const prototype = FileSystemFileHandle.prototype;
 const create = prototype.createSyncAccessHandle;
+let contended = false;
 prototype.createSyncAccessHandle = async function () {
+  if (contended || this.name === "meta") return create.call(this);
+  contended = true;
+  const held = await create.call(this);
+  let refused = true;
   try {
-    return await create.call(this);
-  } catch (error) {
-    channel.postMessage({ file: this.name, error: String(error?.name ?? error) });
-    throw error;
+    const handle = await create.call(this);
+    refused = false;
+    return handle;
+  } finally {
+    held.close();
+    if (refused) channel.postMessage({ file: this.name });
   }
 };`;
   const probeURL = URL.createObjectURL(new Blob([probe], { type: "text/javascript" }));
@@ -134,33 +140,15 @@ prototype.createSyncAccessHandle = async function () {
   return [URL.createObjectURL(new Blob([entry], { type: "text/javascript" })), probeURL];
 }
 
-/**
- * Open a sync access handle on every extent file of an OPFS workspace, as a closing owner still
- * does for a moment after its Web Lock is gone. Resolves to the function that closes them.
- */
-async function holdOpfsExtents(workspace: string): Promise<() => void> {
-  const dir = await opfsVolumeDirectory(workspace);
-  if (!dir) throw new Error(`No OPFS volume for ${workspace}`);
-  const held: { close(): void }[] = [];
-  const release = () => {
-    for (const handle of held.splice(0)) handle.close();
-  };
-  try {
-    for await (const [name, handle] of dir as unknown as AsyncIterable<
-      [string, FileSystemHandle]
-    >) {
-      if (handle.kind !== "file" || name === "meta") continue;
-      const file = handle as FileSystemFileHandle & {
-        createSyncAccessHandle(): Promise<{ close(): void }>;
-      };
-      held.push(await file.createSyncAccessHandle());
-    }
-  } catch (error) {
-    release();
-    throw error;
-  }
-  check(held.length > 0, "The workspace has no extent files to hold");
-  return release;
+/** The first message on `channel`, or undefined after `ms`. */
+function firstMessage<T>(channel: BroadcastChannel, ms: number): Promise<T | undefined> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(undefined), ms);
+    channel.onmessage = (event: MessageEvent<T>) => {
+      clearTimeout(timer);
+      resolve(event.data);
+    };
+  });
 }
 
 const workspaceCases: readonly WorkspaceCase[] = [
@@ -242,34 +230,25 @@ const workspaceCases: readonly WorkspaceCase[] = [
   },
   {
     // WebKit releases a closing tab's Web Lock before its storage process has closed every sync
-    // access handle the tab held: `meta` can be free while an extent is still locked. The extents
-    // stay held until the new owner has been refused one, so the open must retry to succeed.
+    // access handle the tab held: `meta` can be free while an extent is still locked. The new
+    // owner's first extent request is refused, so its open succeeds only by retrying.
     label: "a new owner opens while the last owner's extent handles are still closing",
     workspaces: 1,
     backends: ["opfs"],
-    async run(open, _physicalBytes, workspace) {
+    async run(open) {
       const first = await open(0);
       await first.writeFile("/handoff.txt", "kept");
       await first.dispose();
-      const release = await holdOpfsExtents(workspace(0));
-      const channel = new BroadcastChannel(`waffle-sync-handles-${crypto.randomUUID()}`);
-      let refused: SyncHandleRejection | undefined;
-      channel.onmessage = (event: MessageEvent<SyncHandleRejection>) => {
-        refused ??= event.data;
-        release();
-      };
-      // Only a hang cap: a new owner that is never refused fails the check below.
-      const cap = setTimeout(release, 30_000);
+      const channel = new BroadcastChannel(`waffle-extent-contention-${crypto.randomUUID()}`);
       try {
+        // The refusal report is only for the check below; the hold never waits on it.
+        const refusal = firstMessage<ExtentRefusal>(channel, 30_000);
         const second = await open(0, channel.name);
-        check(refused, "The new owner opened without being refused a held extent");
-        check(refused.file !== "meta", `The new owner was refused ${refused.file}`);
+        check(await refusal, "The new owner opened without being refused a held extent");
         check((await second.readText("/handoff.txt")) === "kept", "Handoff lost committed data");
         await second.dispose();
       } finally {
-        clearTimeout(cap);
         channel.close();
-        release();
       }
     },
   },
@@ -349,11 +328,11 @@ function backendCases(
         return name;
       };
       const workerURLs: string[] = [];
-      const open: OpenWorkspace = async (index, observeSyncHandles) => {
+      const open: OpenWorkspace = async (index, contendExtent) => {
         const name = workspace(index);
         let worker = filesystemWorkerURL;
-        if (observeSyncHandles !== undefined) {
-          const urls = syncHandleObserverURLs(filesystemWorkerURL, observeSyncHandles);
+        if (contendExtent !== undefined) {
+          const urls = extentContentionURLs(filesystemWorkerURL, contendExtent);
           workerURLs.push(...urls);
           worker = urls[0]!;
         }
@@ -364,7 +343,7 @@ function backendCases(
       };
       const measure = (index: number) => physicalBytes(backend, workspace(index));
       await withStorageCleanup(
-        () => run(open, measure, workspace),
+        () => run(open, measure),
         async () => {
           for (const filesystem of opened) await filesystem.dispose().catch(() => {});
           for (const url of workerURLs) URL.revokeObjectURL(url);
