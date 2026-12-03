@@ -179,7 +179,7 @@ for (const [mode, expected] of Object.entries(failures) as [
         expire();
       }
       await within(failed, `${mode} heartbeat failure`);
-      await reporter.stop();
+      await within(reporter.stop(), `${mode} reporter stop`);
       expect(reporter.observation.failure).toBe(expected.failure);
       expect(reporter.observation.controlFailure).toMatchObject({
         run: "control-run",
@@ -216,7 +216,7 @@ test(
     control("slow", 10_000, async ({ reporter, collector, heartbeat }) => {
       reporter.startHeartbeat(10);
       await within(heartbeat(2), "second heartbeat after a slow reply", slowReplyMs + hangCapMs);
-      await reporter.stop();
+      await within(reporter.stop(), "slow-reply reporter stop");
       expect(reporter.signal.aborted).toBe(false);
       expect(reporter.observation.failure).toBeNull();
       expect(reporter.observation.controlFailure).toBeNull();
