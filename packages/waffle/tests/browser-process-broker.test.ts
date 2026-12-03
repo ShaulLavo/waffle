@@ -2115,7 +2115,8 @@ for (const completion of [
           cleanup() {
             events.push("cleanup");
           },
-          onMessage(_message, context) {
+          onMessage(message, context) {
+            if ((message as { type?: unknown }).type === "phase") return;
             context.fail(new TypeError("host dispatch failed"));
           },
           request: { module: context.module, args: context.request.argv, env: context.request.env },
@@ -2129,6 +2130,10 @@ for (const completion of [
       const { pid, supervisor } = await startFixtureChild({ broker, parent: client, messages });
       const transport = broker.transportFor(pid)!;
       const record = supervisor.get(pid)!;
+      // The guest reported its start, so it holds its ports; an unstarted Worker is retired
+      // first instead (see the test after this one).
+      if (completion === "kill" || completion === "dispose" || completion === "worker-error")
+        workers[0]!.emit({ type: "phase", name: "worker-start", duration: 0 });
       function contextFailure() {
         markStarted(record.outcome);
         workers[0]!.emit({ type: "net" });
@@ -2198,6 +2203,96 @@ for (const completion of [
     }
   });
 }
+
+for (const started of [false, true])
+  test(`a killed guest Worker that ${started ? "reported" : "never reported"} its start ${started ? "keeps the fenced stop order" : "is terminated before its ports' peers are released"}`, async () => {
+    const previousWorker = globalThis.Worker;
+    const events: string[] = [];
+    const workers: FakeWorker[] = [];
+    const channels: MessagePort[] = [];
+    class FakeWorker {
+      onmessage: ((event: MessageEvent) => void) | null = null;
+      onerror: ((event: ErrorEvent) => void) | null = null;
+      constructor() {
+        workers.push(this);
+      }
+      postMessage() {}
+      terminate() {
+        events.push("terminate");
+      }
+    }
+    globalThis.Worker = FakeWorker as unknown as typeof Worker;
+    const identities = new ProcessIdentityAllocator(),
+      table = new ProcessTable(identities),
+      registry = new ExecutableRegistry();
+    registry.register("fixture", {
+      adapter: "fixture",
+      module: new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])),
+      interruptible: true,
+    });
+    const broker = new BrowserProcessBroker({
+      reservations: testReservations(),
+      identities,
+      table,
+      registry,
+      onError() {},
+      filesystem: {
+        connect(identity) {
+          const { client, server } = connectFilesystemIdentity(identity);
+          channels.push(client.port, server.port);
+          return client;
+        },
+        revoke() {
+          events.push("revoke");
+        },
+        reap() {
+          events.push("reap");
+        },
+        async quiesce() {
+          events.push("quiesce");
+        },
+      },
+      launch: (context) =>
+        broker.launchWorker(context, {
+          worker: "http://localhost/fixture-worker.js",
+          request: { module: context.module, args: context.request.argv, env: context.request.env },
+        }),
+    });
+    const { root, messages, descriptors, client } = pipeClientFixture(identities);
+    try {
+      await broker.adoptRuntimeRoot(root, { memory: [] });
+      const { pid, supervisor } = await startFixtureChild({ broker, parent: client, messages });
+      if (started)
+        workers[0]!.onmessage?.({
+          data: { type: "phase", name: "worker-start", duration: 0 },
+        } as MessageEvent);
+      await broker.kill(pid, 2);
+      await supervisor.waitForExit(root.pid, pid);
+      const cap = performance.now() + 5_000;
+      while (!events.includes("terminate") && performance.now() < cap)
+        await new Promise<void>((resolve) => setTimeout(resolve, 1));
+      const terminated = events.indexOf("terminate");
+      const released = events.findIndex((event) => event !== "terminate");
+      expect(terminated).toBeGreaterThanOrEqual(0);
+      expect(released).toBeGreaterThanOrEqual(0);
+      // Started: revoke and the fence come first. Never started: nothing is released before
+      // terminate, and its filesystem identity is reaped rather than joined.
+      if (started) expect(released).toBeLessThan(terminated);
+      else {
+        expect(terminated).toBe(0);
+        expect(events).toContain("reap");
+        expect(events).not.toContain("quiesce");
+      }
+    } finally {
+      try {
+        descriptors.dispose();
+        await broker.dispose();
+      } finally {
+        for (const port of channels) port.close();
+        globalThis.Worker = previousWorker;
+      }
+    }
+  });
 
 for (const controllerStop of [false, true])
   test(`an external asynchronous handle keeps cleanup authority until physical settlement (controller stop=${controllerStop})`, async () => {

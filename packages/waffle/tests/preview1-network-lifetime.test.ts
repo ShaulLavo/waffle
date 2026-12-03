@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import type { NetRequest } from "../browser/net/protocol.js";
 import { createPreview1Network } from "../browser/preview1-network.js";
 import {
@@ -67,5 +67,69 @@ test("a queued relay socket request cannot enter a disposed Preview 1 helper", a
     globalThis.MessageChannel = NativeChannel;
     launch?.dispose();
     await owner.dispose();
+  }
+});
+
+// The process broker closes the port's peer only once the guest can no longer be entangling the
+// port it was handed, so revocation may stop serving but must leave the port to dispose().
+test("revocation stops a Preview 1 launch serving requests; only dispose closes its port", async () => {
+  const revocations: (() => void)[] = [];
+  let handled = 0;
+  let helperDisposed = 0;
+  const NativeChannel = globalThis.MessageChannel;
+  let receiver: MessagePort | undefined;
+  globalThis.MessageChannel = class extends NativeChannel {
+    constructor() {
+      super();
+      receiver = this.port1;
+    }
+  };
+  let launch: Awaited<ReturnType<typeof createPreview1Network>>;
+  try {
+    launch = await createPreview1Network(
+      {
+        network: async () => ({
+          createHelper(options: Parameters<RuntimeNetwork["createHelper"]>[0]) {
+            options.owner?.registerRevocation(() => {});
+            return {
+              handle() {
+                handled++;
+              },
+              dispose() {
+                helperDisposed++;
+              },
+            } as unknown as RuntimeNetworkHelper;
+          },
+        }),
+      },
+      {
+        sockets: [{ fd: 3, socket: { connect: { host: "echo.waffle.test", port: 9000 } } }],
+        owner: {
+          pid: 1,
+          job: 1,
+          registerRevocation(hook) {
+            revocations.push(hook);
+            return () => {};
+          },
+        },
+      },
+    );
+    const port = receiver;
+    const callback = port?.onmessage;
+    if (!launch || !port || !callback) throw new Error("Missing network launch");
+    const close = spyOn(port, "close");
+    const request = new MessageEvent<NetRequest>("message", { data: { type: "close", id: 1 } });
+    callback.call(port, request);
+    expect(handled).toBe(1);
+    for (const hook of revocations) hook();
+    callback.call(port, request);
+    expect(handled).toBe(1);
+    expect(close).not.toHaveBeenCalled();
+    launch.dispose();
+    expect(close).toHaveBeenCalledTimes(1);
+    expect(helperDisposed).toBe(1);
+  } finally {
+    globalThis.MessageChannel = NativeChannel;
+    launch?.dispose();
   }
 });

@@ -1,0 +1,5 @@
+---
+"@waffle-os/runtime": patch
+---
+
+Fix guest Workers that Firefox never finished terminating when a process ended right after start, for example on Ctrl+C. The broker now terminates a guest Worker that has not started before it closes the other end of any port the guest was given (filesystem lane, notification relay, network, graphics). Firefox otherwise leaves a Worker that handles a port whose peer already closed waiting forever to entangle. Revoking a Preview 1 network now stops serving requests, and its port closes when the launch is disposed.

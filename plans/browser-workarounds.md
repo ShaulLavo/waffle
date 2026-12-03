@@ -129,6 +129,32 @@ while the underlying behavior persists.
   either its closed parked-wait record or proof that its thread exited. A failed cleanup
   retains the member's debt.
 
+## Terminated Worker stays alive after a received port's peer closes
+
+- **Site.** Before the broker releases the peer of any port a guest's bootstrap carried (its
+  filesystem lane, notification relay registration, network and graphics), it terminates a
+  guest Worker that has not yet posted a message or entered the guest, so that Worker never
+  handles the bootstrap. A Worker that started already holds its ports, and its release order
+  is unchanged. [Worker image](../packages/waffle/browser/process-broker/worker-image.ts) and
+  [broker images](../packages/waffle/browser/process-broker/process-images.ts).
+- **Evidence.** Reproduced on Linux with Playwright 1.64.1 and Firefox 157.0. If a Worker handles
+  a message carrying a transferred `MessagePort` after the port's peer closed, `terminate()`
+  never completes: the Worker stays in Canceling with an unreleased `MessagePort` WorkerRef and
+  keeps running idle GC. A standalone control leaked 20 of 20 Workers; terminating before the
+  peer closes, or closing after the Worker reported, leaked none. Through the real broker, a
+  signal sent right after start ended the process before its Worker handled the bootstrap, and
+  revocation closed the peers first. At `3e3c177f` that left 1 to 11 of 60 to 80 terminated
+  guests alive per case; with this rule, none in Chromium, Firefox or WebKit.
+  [Fast-exit runner](../packages/waffle/tests/fast-exit-browser-runner.ts).
+- **Cost.** None for a guest that starts. A process that ends before its Worker reported stops
+  without running its guest, as it would after handling the claimed outcome.
+- **Open gap.** The thread runtime's service Worker receives a filesystem lane through
+  [its own owner](../packages/waffle/thread/runtime-owner.ts), and revocation still revokes that
+  lane before `terminal()`. A started Worker whose port is still entangling through a busy page
+  was not reproduced; closing then would need a message round trip on the port to prove.
+- **Removal check.** Run the fast-exit runner on each engine with `retireUnstarted` disabled.
+  Remove it once no engine leaks a terminated guest Worker in repeated loaded runs.
+
 ## Filesystem backing on demand
 
 - **Site.** The fixed filesystem root includes segment zero at construction. The other

@@ -24,6 +24,10 @@ export class WorkerImage {
   #worker?: Worker;
   #launched?: LaunchedTicket;
   #guestEnded = false;
+  #posted = false;
+  /** The Worker has posted a message, so it handled the bootstrap and holds its ports. */
+  #reported = false;
+  #retiredUnstarted = false;
   #endGuest?: () => void;
 
   constructor(
@@ -55,6 +59,7 @@ export class WorkerImage {
     const worker = this.#worker;
     if (!worker) throw new Error("Worker image has no acquired worker");
     worker.onmessage = ({ data }: MessageEvent<RuntimeWorkerMessage>) => {
+      this.#reported = true;
       startMessage(this.start, data, this.memory, this.context.outcome);
       if (guestFinished(data?.type)) this.endGuest();
       events.message(data);
@@ -74,6 +79,7 @@ export class WorkerImage {
         ? [request, operations]
         : request;
       worker.postMessage(bootstrap, group ? ports.concat(group.transfer) : ports);
+      this.#posted = true;
       markStart(this.start, "start-posted");
     } catch (error) {
       events.publicationFailed();
@@ -99,6 +105,22 @@ export class WorkerImage {
 
   stopFailed(errors: readonly unknown[]): void {
     this.#launched?.failed(errors);
+  }
+
+  /**
+   * Terminates a Worker that was handed its bootstrap but has not reported starting, so it never
+   * handles it, and reports whether this image was retired that way. Firefox never finishes
+   * terminating a Worker that handles a transferred MessagePort whose peer already closed: the
+   * port waits forever to entangle. The broker calls this before it releases the peer of any
+   * port the bootstrap carried; a guest that reported its start already holds its ports.
+   */
+  retireUnstarted(): boolean {
+    if (this.#retiredUnstarted) return true;
+    const worker = this.#worker;
+    if (!worker || !this.#posted || this.#reported || this.guestEntered()) return false;
+    this.#retiredUnstarted = true;
+    worker.terminate();
+    return true;
   }
 
   async terminate(

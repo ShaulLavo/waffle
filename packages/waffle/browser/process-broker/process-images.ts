@@ -732,6 +732,7 @@ export class ProcessImages {
       if (notification !== undefined || options[preview1Launch])
         child.notifications = createNotificationBridge(notification);
       context.registerRevocation(() => {
+        this.settlePorts(child);
         this.options.filesystem.revoke(filesystem);
       });
       if (options.memoryGroup)
@@ -960,9 +961,23 @@ export class ProcessImages {
   }
   private quiesceChild(child: RuntimeChild): void | Promise<void> {
     if (child.acknowledged && !child.replacementAcknowledged) return;
-    return (child.quiescence ??= this.options.filesystem.quiesce(child.filesystem));
+    if (child.quiescence) return child.quiescence;
+    if (!this.settlePorts(child))
+      return (child.quiescence = this.options.filesystem.quiesce(child.filesystem));
+    // A guest stopped before it started has no section to join: release it like an exit.
+    this.options.filesystem.reap(child.filesystem);
+    return (child.quiescence = Promise.resolve());
+  }
+  /**
+   * Runs before every release of a peer of a port the guest's bootstrap carried: its filesystem
+   * lane, notification relay registration, network and graphics. A guest that has not reported
+   * its start is terminated first (see WorkerImage.retireUnstarted); returns whether it was.
+   */
+  private settlePorts(child: RuntimeChild): boolean {
+    return child.workerImage?.retireUnstarted() ?? false;
   }
   private disposeNetwork(child: RuntimeChild): void {
+    this.settlePorts(child);
     try {
       child.graphics?.dispose();
     } catch (error) {
@@ -977,13 +992,16 @@ export class ProcessImages {
     }
   }
   private disposeNotifications(child: RuntimeChild | undefined): void {
-    void child?.notifications?.dispose().catch((error) => this.host.report(error));
+    if (!child?.notifications) return;
+    this.settlePorts(child);
+    void child.notifications.dispose().catch((error) => this.host.report(error));
   }
   private async stopUnstartedThread(child: RuntimeChild): Promise<void> {
     await this.quiesceChild(child);
     child.nativeReturned?.();
   }
   private async stopNotifications(child: RuntimeChild, errors: unknown[]): Promise<boolean> {
+    this.settlePorts(child);
     try {
       await child.notifications?.dispose();
       return true;
