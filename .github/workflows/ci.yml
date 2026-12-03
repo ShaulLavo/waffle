@@ -1734,6 +1734,7 @@ jobs:
               - "tools/ci-*.ts"
               - "packages/waffle-relay/server/**"
               - "packages/waffle-relay/scripts/build-server.ts"
+              - "packages/waffle-relay/scripts/build-server.test.ts"
               - "packages/waffle-relay/conformance/vectors/**"
       - name: Select relay server checks
         id: select
@@ -1778,6 +1779,9 @@ jobs:
           cargo fmt --check
           cargo clippy --all-targets --locked -- -D warnings
           cargo test --locked
+      - name: Check that the build producer and Cargo agree on the target directory
+        if: steps.select.outputs.server == 'true'
+        run: bun test ./packages/waffle-relay/scripts/build-server.test.ts
       - name: Build the static musl binary once
         if: steps.select.outputs.server == 'true'
         id: binary
