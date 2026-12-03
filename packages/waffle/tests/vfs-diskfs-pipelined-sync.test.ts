@@ -493,6 +493,7 @@ describe("diskfs pipelined sync: root barriers run off the mutation path", () =>
     const apply = driver.apply.bind(driver);
     driver.apply = async (caller, operation) => ({
       ...(await apply(caller, operation)),
+      inode: undefined,
       newOffset: undefined,
     });
 
@@ -506,6 +507,47 @@ describe("diskfs pipelined sync: root barriers run off the mutation path", () =>
       await driver.release();
     }
   });
+
+  test.each(["inode returned", "no inode returned"])(
+    "streamed O_SYNC keeps the first append frame when EOF lookup fails (%s)",
+    async (shape) => {
+      const returnsInode = shape === "inode returned";
+      const disk = new FaultingMemoryDisk();
+      const { driver, root } = await mount(disk);
+      await writeText(root, "append.txt", "abc");
+      await driver.sync(0n);
+      const file = await root.open("append.txt", { access: "write", append: true, sync: true });
+      const apply = driver.apply.bind(driver);
+      const getattr = driver.getattr.bind(driver);
+      let failLookup = false;
+      driver.apply = async (caller, operation) => {
+        const applied = await apply(caller, operation);
+        if (operation.kind !== "write") return applied;
+        failLookup = true;
+        return {
+          ...applied,
+          newOffset: undefined,
+          inode: returnsInode ? applied.inode : undefined,
+        };
+      };
+      driver.getattr = async (caller, inode) => {
+        if (failLookup) throw new VfsErrnoError(Errno.EIO, "EOF lookup failed");
+        return getattr(caller, inode);
+      };
+
+      try {
+        const frames = [enc.encode("x"), enc.encode("y")];
+        const write = file.writeFramed(async () => frames.shift());
+        if (returnsInode) expect(await write).toBe(2);
+        else expect(await errnoOf(write)).toBe(Errno.EIO);
+        const reopened = await mount(disk.cloneAfterCrash(), false);
+        expect(await readText(reopened.root, "append.txt")).toBe(returnsInode ? "abcxy" : "abcx");
+      } finally {
+        await file.close();
+        await driver.release();
+      }
+    },
+  );
 
   test("streamed O_SYNC reports a watch change before a rename during its barrier", async () => {
     const disk = new HeldBarrierDisk();
