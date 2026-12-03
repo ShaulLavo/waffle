@@ -1,5 +1,7 @@
 // Must load first, before any runtime module captures Atomics.wait.
-import { waitTimeouts } from "./record-atomics-wait.js";
+import { recordedWaits } from "./record-atomics-wait.js";
+import { deadlineFailure, type DeadlineCall } from "./deadline-wait-check.js";
+import { atomicsWait } from "../../proc/intrinsics.js";
 import {
   captureProcessObserver,
   acquireObservedProcess,
@@ -175,31 +177,30 @@ async function run(
     set.wait(set.sample(), Infinity);
     check(performance.now() - fallbackStart < 250, "uncovered fallback parked indefinitely");
     set.setProcessSubscriptions([{ kind: 0, id: fd }]);
+    // The deadline check reads the runtime's native waits; prove they reach the recorder.
+    const probe = recordedWaits.length;
+    atomicsWait(new Int32Array(new SharedArrayBuffer(4)), 0, 1, 0);
+    check(recordedWaits.length === probe + 1, "runtime Atomics.wait bypassed the recorder");
     // Earlier parked news can leave an unread Data record on the first handle.
     const deadlineHandle = network.fetch('{"url":"https://deadline.invalid"}');
     const deadline = performance.now() + 140;
     let sample = set.sample();
     globalThis.postMessage({ stage: { deadline: deadlineHandle } });
-    let turns = 0;
-    let parked = 0;
+    const calls: DeadlineCall[] = [];
     while (performance.now() < deadline) {
-      const first = waitTimeouts.length;
-      const left = deadline - performance.now();
-      set.wait(sample, deadline);
-      // Each park must ask only for the time left before the absolute deadline. How late the OS
-      // then wakes the Worker is not checked: macOS Chromium overshot by up to 130 ms.
-      const asked = waitTimeouts.slice(first);
-      check(
-        asked.every((timeout) => timeout <= left),
-        "absolute deadline restarted after an early wake",
-      );
-      parked += asked.length;
+      const first = recordedWaits.length;
+      const startedAt = performance.now();
+      const result = set.wait(sample, deadline);
+      const returnedAt = performance.now();
+      calls.push({ startedAt, result, returnedAt, waits: recordedWaits.slice(first) });
       network.poll(0);
       sample = set.sample();
-      turns++;
     }
-    check(parked > 0, "deadline waits were not observed");
-    check(turns < 8, "quiet wait repeatedly rescanned");
+    // Each native wait must ask only for the time left before the absolute deadline. How late the
+    // OS then wakes the Worker is not checked: macOS Chromium overshot by up to 130 ms.
+    const failure = deadlineFailure(deadline, calls);
+    if (failure) throw new Error(failure);
+    check(calls.length < 8, "quiet wait repeatedly rescanned");
     globalThis.postMessage({ stage: "deadline-complete" });
     check(Atomics.wait(request.gate, 0, 0, 1500) !== "timed-out", "deadline source missing");
     Atomics.store(request.gate, 0, 0);
@@ -209,7 +210,7 @@ async function run(
       deadlinePayload instanceof Uint8Array && deadlinePayload[0] === 82,
       "deadline source payload missing",
     );
-    return { done: true, reports, turns };
+    return { done: true, reports, turns: calls.length };
   } finally {
     scope.dispose();
     network.dispose();
