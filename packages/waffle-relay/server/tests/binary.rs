@@ -519,6 +519,8 @@ fn serves_health_and_diagnostics_then_stops_on_sigterm() {
     assert_eq!(get(port, "/healthz?x").0, 404);
     assert_eq!(get(port, "/diagnostics").0, 404);
     assert_eq!(get(diagnostics_port, "/healthz").0, 404);
+    // Each request above holds its lease until the relay sees that client's socket close.
+    until(|| diagnostics(diagnostics_port)["activeLeases"] == 0);
     assert_eq!(
         diagnostics(diagnostics_port),
         json!({ "ready": true, "activeStreams": 0, "activeSessions": 0, "activeLeases": 0, "flows": [] })
