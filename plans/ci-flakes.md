@@ -406,4 +406,5 @@ stalled 2 of 500: one connection to registry.npmjs.org got no reply to its TLS h
 after 64 s), another stopped after 19 KB of the 23 MB tarball (done after 421 s). Both processes
 were idle in the kernel. Bun retries a failed download but waits out a 300 s idle timeout first.
 Fixed in [PR 821](https://github.com/ShaulLavo/waffle/pull/821): the pinned install uses a 10 s
-idle timeout, and a test with a registry that stops sending covers the retry.
+idle timeout unless `BUN_CONFIG_HTTP_IDLE_TIMEOUT` is set, and a test with a loopback registry
+that stops sending covers the retry.

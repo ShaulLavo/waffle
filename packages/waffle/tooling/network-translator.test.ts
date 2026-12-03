@@ -12,8 +12,73 @@ import {
 // legitimately take over a minute. The deadline cancels work while its test still awaits it:
 // at the cap, bun abandons the test and reports the rejection as unhandled.
 const HANG_CAP = 120_000;
-const deadline = () => AbortSignal.timeout(HANG_CAP - 10_000);
-const NPM_REGISTRY = "https://registry.npmjs.org";
+const DEADLINE = HANG_CAP - 10_000;
+const deadline = () => AbortSignal.timeout(DEADLINE);
+const TARBALL = "/binaryen/-/binaryen-132.0.0.tgz";
+const silent = () =>
+  new Response(new ReadableStream({ start: (stream) => stream.enqueue(new Uint8Array(16384)) }));
+const gone = () => new Response("gone", { status: 404 });
+
+// Provisions in a separate process against a loopback registry with an empty Bun cache. The
+// deadline lives in that process, so it stops and awaits its own installer. This one never
+// signals it, and removes the scratch directory only after it has exited.
+async function provisionFromLoopback({
+  answer,
+  idleTimeout,
+  deadlineMs = DEADLINE,
+}: {
+  answer: (attempt: number) => Response | Promise<Response>;
+  idleTimeout?: string;
+  deadlineMs?: number;
+}) {
+  const scratch = await mkdtemp(join(process.env.TMPDIR ?? tmpdir(), "waffle-translator-loop-"));
+  const tools = join(scratch, "tools");
+  const requests: string[] = [];
+  let registry: ReturnType<typeof Bun.serve> | undefined;
+  try {
+    registry = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      idleTimeout: 0,
+      fetch(request) {
+        requests.push(new URL(request.url).pathname);
+        return answer(requests.length);
+      },
+    });
+    const module = new URL("../tooling/network-translator.ts", import.meta.url).href;
+    const script = `
+      import {provisionNetworkTranslator} from ${JSON.stringify(module)};
+      const deadline = AbortSignal.timeout(${deadlineMs});
+      try {
+        await provisionNetworkTranslator(${JSON.stringify(tools)}, deadline);
+      } catch (error) {
+        console.log(deadline.aborted ? "deadline expired" : "provisioning failed");
+        throw error;
+      }
+    `;
+    const child = Bun.spawn([process.execPath, "--eval", script], {
+      env: {
+        ...process.env,
+        BUN_CONFIG_REGISTRY: registry.url.href,
+        BUN_CONFIG_HTTP_IDLE_TIMEOUT: idleTimeout,
+        BUN_INSTALL_CACHE_DIR: join(scratch, "bun-cache"),
+        NO_PROXY: "127.0.0.1",
+      },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    const output = Promise.all([
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+    ]);
+    const code = await child.exited;
+    const [stdout, stderr] = await output;
+    return { code, stdout, stderr, requests, staged: await readdir(tools) };
+  } finally {
+    await registry?.stop(true);
+    await rm(scratch, { recursive: true, force: true });
+  }
+}
 
 test(
   "pinned translator cold/concurrent/warm publication is immutable and corrupt pins fail",
@@ -76,49 +141,50 @@ test(
 test(
   "a translator download that stops sending is dropped and retried",
   async () => {
-    const scratch = await mkdtemp(join(process.env.TMPDIR ?? tmpdir(), "waffle-translator-stall-"));
-    let downloads = 0;
-    // The first download sends part of a body and then nothing. Later ones reach the real package.
-    const registry = Bun.serve({
-      hostname: "127.0.0.1",
-      port: 0,
-      idleTimeout: 0,
-      fetch(request) {
-        downloads++;
-        if (downloads > 1)
-          return Response.redirect(new URL(new URL(request.url).pathname, NPM_REGISTRY).href);
-        return new Response(
-          new ReadableStream({ start: (stream) => stream.enqueue(new Uint8Array(16384)) }),
-        );
+    const result = await provisionFromLoopback({
+      answer: (attempt) => (attempt === 1 ? silent() : gone()),
+    });
+    // A 404 is final, so it ends the install as soon as the retry reaches the registry.
+    expect(result.requests).toEqual([TARBALL, TARBALL]);
+    expect(result.stderr).toContain("404");
+    expect(result.stdout).toContain("provisioning failed");
+    expect(result.code).not.toBe(0);
+    expect(result.staged).toEqual([]);
+  },
+  HANG_CAP,
+);
+
+test(
+  "an explicit Bun idle timeout outlasts the translator's default",
+  async () => {
+    // Longer than the default drops a silent connection after, shorter than the explicit value.
+    const result = await provisionFromLoopback({
+      idleTimeout: "60",
+      answer: async () => {
+        await Bun.sleep(18_000);
+        return gone();
       },
     });
-    const module = new URL("../tooling/network-translator.ts", import.meta.url).href;
-    const child = Bun.spawn(
-      [
-        process.execPath,
-        "--eval",
-        `import {provisionNetworkTranslator} from ${JSON.stringify(module)}; await provisionNetworkTranslator(${JSON.stringify(join(scratch, "tools"))});`,
-      ],
-      {
-        env: {
-          ...process.env,
-          BUN_CONFIG_REGISTRY: registry.url.href,
-          BUN_INSTALL_CACHE_DIR: join(scratch, "bun-cache"),
-        },
-        signal: deadline(),
-        stdout: "inherit",
-        stderr: "inherit",
-      },
-    );
-    try {
-      expect(await child.exited).toBe(0);
-      expect(downloads).toBeGreaterThan(1);
-    } finally {
-      child.kill();
-      await child.exited;
-      await registry.stop(true);
-      await rm(scratch, { recursive: true, force: true });
-    }
+    expect(result.requests).toEqual([TARBALL]);
+    expect(result.stderr).toContain("404");
+    expect(result.stdout).toContain("provisioning failed");
+  },
+  HANG_CAP,
+);
+
+test(
+  "an expired provisioning deadline removes the staged install before its process exits",
+  async () => {
+    // An explicit long idle timeout leaves the deadline as the only thing that can end this.
+    const result = await provisionFromLoopback({
+      idleTimeout: "200",
+      deadlineMs: 20_000,
+      answer: silent,
+    });
+    expect(result.requests).toEqual([TARBALL]);
+    expect(result.stdout).toContain("deadline expired");
+    expect(result.code).not.toBe(0);
+    expect(result.staged).toEqual([]);
   },
   HANG_CAP,
 );
