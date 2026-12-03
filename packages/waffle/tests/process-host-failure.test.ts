@@ -4,10 +4,10 @@ import { expect, test } from "bun:test";
 import { BrowserProcessBroker } from "../browser/process-broker.js";
 import { DescriptorTable } from "../core/descriptors.js";
 import {
-  connectFilesystemIdentity,
-  createFilesystemIdentity,
-  revokeFilesystem,
-} from "../fs/protocol.js";
+  connectTestVfsPair as connectFilesystemIdentity,
+  createTestVfsIdentity as createFilesystemIdentity,
+} from "./vfs-test-fs.js";
+import { revokeVfsIdentity as revokeFilesystem } from "../vfs/runtime-bridge.js";
 import { ProcessIdentityAllocator } from "../proc/identity.js";
 import { ExecutableRegistry } from "../proc/registry.js";
 import { ProcessTable } from "../proc/table.js";

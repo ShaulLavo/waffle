@@ -3,14 +3,14 @@ import { Errno, VfsErrnoError } from "../errno.js";
 import { BLOCK_SIZE } from "../types.js";
 import { crc32 } from "./crc32.js";
 
-export const SUPERBLOCK_MAGIC = new Uint8Array([0x57, 0x41, 0x46, 0x46, 0x4c, 0x45, 0x46, 0x53]); // "WAFFLEFS"
+const SUPERBLOCK_MAGIC = new Uint8Array([0x57, 0x41, 0x46, 0x46, 0x4c, 0x45, 0x46, 0x53]); // "WAFFLEFS"
 export const FORMAT_MAJOR_V1 = 1;
 export const SUPERBLOCK_HEADER_LENGTH = 96;
 export const EXTENT_SIZE = 8 * 1024 * 1024; // 8 MiB
 export const BLOCKS_PER_EXTENT = EXTENT_SIZE / BLOCK_SIZE; // 2048
 export const NULL_PBN = 0xffff_ffff_ffff_ffffn;
-export const MAX_EXTENT_ID = 0xffff_ffff;
-export const MAX_COMMIT_SEQUENCE = 0xffff_ffff_ffff_fffen;
+const MAX_EXTENT_ID = 0xffff_ffff;
+const MAX_COMMIT_SEQUENCE = 0xffff_ffff_ffff_fffen;
 
 export const LifecycleState = {
   ACTIVE: 1,
@@ -18,7 +18,7 @@ export const LifecycleState = {
   DELETED: 3,
 } as const;
 
-export type LifecycleCode = (typeof LifecycleState)[keyof typeof LifecycleState];
+type LifecycleCode = (typeof LifecycleState)[keyof typeof LifecycleState];
 
 /** Supported feature bitmasks for v1 (all zero initially). */
 export const SUPPORTED_COMPAT_FEATURES = 0;
@@ -309,18 +309,6 @@ function envelopesEqual(a: SuperblockEnvelope, b: SuperblockEnvelope): boolean {
     a.incompatFeatures === b.incompatFeatures &&
     a.lifecycle === b.lifecycle
   );
-}
-
-export function uuidToBytes(uuid: string): Uint8Array {
-  const hex = uuid.replace(/-/g, "");
-  if (!/^[0-9a-fA-F]{32}$/.test(hex)) {
-    throw new VfsErrnoError(Errno.EINVAL, `Invalid UUID: ${uuid}`);
-  }
-  const out = new Uint8Array(16);
-  for (let i = 0; i < 16; i++) {
-    out[i] = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16);
-  }
-  return out;
 }
 
 export function bytesToUuid(bytes: Uint8Array): string {

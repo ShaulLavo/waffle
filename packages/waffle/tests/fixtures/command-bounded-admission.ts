@@ -6,7 +6,7 @@ import { compileCommandGuests } from "./command-guests.js";
 
 const runtime = createRuntime({
   workers: { fs: new URL("../../browser/fs-worker.ts", import.meta.url) },
-  filesystem: { mode: "memory" },
+  filesystem: { storage: "memory" },
   sharedMemory: declareSharedMemoryPlatform({
     kind: "bounded",
     budgetBytes: bytes(1780 * 1024 * 1024),

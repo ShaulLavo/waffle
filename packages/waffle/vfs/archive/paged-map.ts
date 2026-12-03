@@ -14,7 +14,7 @@ export const PagedEntryKind = {
   FIFO: 4,
 } as const;
 
-export type PagedEntryKindValue = (typeof PagedEntryKind)[keyof typeof PagedEntryKind];
+type PagedEntryKindValue = (typeof PagedEntryKind)[keyof typeof PagedEntryKind];
 
 export interface PagedInodeEntry {
   readonly targetIno: InodeId;

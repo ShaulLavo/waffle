@@ -8,7 +8,7 @@ const WASM_MAGIC_3 = 0x6d; // 'm'
 const WASM_VERSION_1 = 0x01;
 
 /** Default Safari/iOS reservation ceiling: 4096 pages = 256 MiB maximum linear memory. */
-export const DEFAULT_MAX_WASM_MEMORY_PAGES = 4096;
+const DEFAULT_MAX_WASM_MEMORY_PAGES = 4096;
 
 /** Standard Wasm binary section order (DataCount=12 appears before Code=10). */
 const SECTION_ORDER: Readonly<Record<number, number>> = {

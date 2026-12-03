@@ -1071,7 +1071,7 @@ test("upstream cat, mkdir, seq, tail and head pass real Waffle worker qualificat
   const runtime = createRuntime({
     workers: { fs: new URL("../../waffle/browser/fs-worker.ts", import.meta.url) },
     filesystem: {
-      mode: "memory",
+      storage: "memory",
     },
     programs: { onDemand: [utilitiesPackage(loaded)] },
   });

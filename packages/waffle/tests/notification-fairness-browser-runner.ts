@@ -9,6 +9,8 @@ import { navigateTestPage } from "../testing/browser-navigation.js";
 const lifecycle = new BrowserRunnerLifecycle(120_000);
 const sources = {
   "/cases.js": "notification-fairness-cases.ts",
+  "/vfs-kernel.js": "../browser/fs-worker.ts",
+  "/watch.js": "fixtures/notification-watch-worker.ts",
   "/traffic.js": "fixtures/notification-traffic-worker.ts",
   "/probe.js": "fixtures/notification-probed-worker.ts",
   "/guest.js": "fixtures/notification-deadline-worker.ts",
@@ -34,6 +36,7 @@ async function prove(name: keyof typeof engines, origin: string): Promise<void> 
       const cases: typeof import("./notification-fairness-cases.js") = await import(path);
       const url = (file: string) => new URL(file, location.href).href;
       return cases.notificationFairnessCases({
+        watch: url("/watch.js"),
         traffic: url("/traffic.js"),
         probe: url("/probe.js"),
         helper: url("/helper.js"),

@@ -83,7 +83,7 @@ export async function stopOrder(options: StopOrderOptions): Promise<StopOrderRep
   const workers = observeWorkers();
   const runtime = createRuntime({
     workers: { fs: "/fs-worker.js" },
-    filesystem: { mode: "memory" },
+    filesystem: { storage: "memory" },
   });
   const memories = new Map<number, WebAssembly.Memory>();
   const handles = new Map<number, { terminate(): void | Promise<void> }>();

@@ -33,7 +33,7 @@ export function allocateFdSlotId(): bigint {
   return nextFdId++;
 }
 
-export interface LockHolderOverride {
+interface LockHolderOverride {
   readonly pid: number;
   readonly fdId: bigint;
 }
@@ -97,6 +97,10 @@ export interface VfsOpenFile {
       readonly stageBuffer?: Uint8Array;
       readonly nonBlock?: boolean;
       readonly signal?: AbortSignal;
+      /** Place this write at EOF even when the description lacks `O_APPEND`. */
+      readonly append?: boolean;
+      /** Receives the description offset after the write, before any other cursor user runs. */
+      readonly placed?: (offset: bigint) => void;
     },
   ): Promise<number>;
   seek(offset: bigint, whence: "start" | "current" | "end"): Promise<bigint>;
@@ -122,7 +126,7 @@ export interface VfsRevisionReader {
   close(): Promise<void>;
 }
 
-export interface OfdMountView {
+interface OfdMountView {
   readonly id: MountId;
   readonly fsId: string;
   readonly driver: FilesystemDriver;
@@ -178,7 +182,7 @@ export interface OfdHost {
   releaseMountRef(mountId: MountId): Promise<void>;
 }
 
-export function toInodeStat(record: InodeRecord): InodeStat {
+function toInodeStat(record: InodeRecord): InodeStat {
   return {
     kind: record.kind,
     dev: record.dev,
@@ -419,11 +423,22 @@ export function createOpenFileHandle(
           ),
         );
       }
+      const append = opts?.append === true;
       return withInFlight(() =>
         runOnCursorQueue(shared, () =>
-          host.inodeWrites.run(shared.mount.fsId, shared.inode, () =>
-            streamWriteToOfd(host, shared, caller, pullFrame, undefined, stageBuf),
-          ),
+          host.inodeWrites.run(shared.mount.fsId, shared.inode, async () => {
+            const written = await streamWriteToOfd(
+              host,
+              shared,
+              caller,
+              pullFrame,
+              undefined,
+              stageBuf,
+              append,
+            );
+            opts?.placed?.(shared.offset);
+            return written;
+          }),
         ),
       );
     },
@@ -696,6 +711,7 @@ async function streamWriteToOfd(
   pullFrame: (dst?: Uint8Array) => Promise<Uint8Array | undefined>,
   explicitOffset: bigint | undefined,
   stageBuffer: Uint8Array | undefined,
+  forceAppend = false,
 ): Promise<number> {
   if (shared.mount.driver.writeDevice) {
     const rec = await shared.mount.driver.getattr(caller, shared.inode);
@@ -712,9 +728,10 @@ async function streamWriteToOfd(
       pullFrame,
       explicitOffset,
       stageBuffer,
+      forceAppend,
     );
   }
-  const useAppend = explicitOffset === undefined && shared.append;
+  const useAppend = explicitOffset === undefined && (shared.append || forceAppend);
   const baseOffset = useAppend
     ? (await shared.mount.driver.getattr(caller, shared.inode)).size
     : (explicitOffset ?? shared.offset);
@@ -765,6 +782,7 @@ async function stageAndPublishRegularWrite(
   pullFrame: (dst?: Uint8Array) => Promise<Uint8Array | undefined>,
   explicitOffset: bigint | undefined,
   staged: Uint8Array,
+  forceAppend: boolean,
 ): Promise<number> {
   const cap = staged.byteLength;
   let stagedLen = 0;
@@ -780,7 +798,14 @@ async function stageAndPublishRegularWrite(
     stagedLen += take;
   }
   if (stagedLen === 0) return 0;
-  return writeToOfd(host, shared, caller, staged.subarray(0, stagedLen), explicitOffset);
+  return writeToOfd(
+    host,
+    shared,
+    caller,
+    staged.subarray(0, stagedLen),
+    explicitOffset,
+    forceAppend,
+  );
 }
 
 async function writeDeviceFramed(
@@ -830,6 +855,7 @@ async function writeToOfd(
   caller: CallerContext,
   bytes: Uint8Array,
   explicitOffset: bigint | undefined,
+  forceAppend = false,
 ): Promise<number> {
   if (shared.mount.driver.writeDevice) {
     const rec = await shared.mount.driver.getattr(caller, shared.inode);
@@ -838,7 +864,7 @@ async function writeToOfd(
     }
   }
   assertWritableMount(shared.mount.flags);
-  const useAppend = explicitOffset === undefined && shared.append;
+  const useAppend = explicitOffset === undefined && (shared.append || forceAppend);
   const offset = explicitOffset ?? shared.offset;
 
   const { written, mutationSeq } = await host.runSerializedMutation(async () => {

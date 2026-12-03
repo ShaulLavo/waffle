@@ -97,7 +97,7 @@ for (const delayed of [false, true])
       runtime = createRuntime({
         workers: { fs: new URL("../browser/fs-worker.ts", import.meta.url) },
         filesystem: {
-          mode: "memory",
+          storage: "memory",
         },
       });
       await runChild(runtime);

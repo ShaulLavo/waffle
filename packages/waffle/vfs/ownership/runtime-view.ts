@@ -74,6 +74,8 @@ interface ScopedViewRecord {
  */
 export class RuntimeViewHost {
   private readonly views = new Map<string, ScopedViewRecord>();
+  /** View requests still executing; `revokeAll` joins them. */
+  private readonly inFlight = new Set<Promise<void>>();
   private readonly unsubTerminate: () => void;
   private closed = false;
 
@@ -132,7 +134,7 @@ export class RuntimeViewHost {
     record.port = ch.port1;
     record.rooted = rooted;
     ch.port1.onmessage = (ev: MessageEvent) => {
-      void this.handleRequest(scope, record, ev.data as ViewRequest);
+      this.serve(scope, record, ev.data as ViewRequest);
     };
     return { clientPort: ch.port2 };
   }
@@ -169,7 +171,7 @@ export class RuntimeViewHost {
       caller: options.caller,
     };
     ch.port1.onmessage = (ev: MessageEvent) => {
-      void this.handleRequest(scope, record, ev.data as ViewRequest);
+      this.serve(scope, record, ev.data as ViewRequest);
     };
     return { clientPort: ch.port2 };
   }
@@ -194,10 +196,18 @@ export class RuntimeViewHost {
     }
   }
 
+  /** Revoke every view, then join the requests they were executing: none can mutate after. */
   async revokeAll(): Promise<void> {
     for (const id of Array.from(this.views.keys())) {
       await this.revokeView(id);
     }
+    while (this.inFlight.size > 0) await Promise.allSettled(Array.from(this.inFlight));
+  }
+
+  private serve(scope: RuntimeViewScope, rec: ScopedViewRecord, req: ViewRequest): void {
+    const task = this.handleRequest(scope, rec, req);
+    this.inFlight.add(task);
+    void task.finally(() => this.inFlight.delete(task));
   }
 
   async close(): Promise<void> {

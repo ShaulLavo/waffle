@@ -1,5 +1,5 @@
-import { expect, test } from "bun:test";
-import { MemFS } from "../fs/memory.js";
+import { afterEach, expect, test } from "bun:test";
+import { TestVfs } from "./vfs-test-fs.js";
 import {
   decodePathBytes,
   encodePathBytes,
@@ -7,7 +7,11 @@ import {
   pathByteLength,
   writePathBytes,
 } from "../core/path-bytes.js";
-import { pack, unpack } from "../fs/protocol.js";
+
+const filesystems: TestVfs[] = [];
+afterEach(() => {
+  for (const fs of filesystems.splice(0)) fs.close();
+});
 
 test("path bytes distinguish invalid bytes, valid scalars, BOM and UTF-8 boundary sequences", () => {
   const examples = [
@@ -45,7 +49,8 @@ test("every two-byte input has a lossless round trip", () => {
 });
 
 test("filesystem string ingress rejects alternate escape spellings before mutating", () => {
-  const fs = new MemFS();
+  const fs = new TestVfs();
+  filesystems.push(fs);
   fs.writeFile("/é", "existing");
   const alternate = "\udcc3\udca9";
   for (const invalid of [
@@ -56,7 +61,7 @@ test("filesystem string ingress rejects alternate escape spellings before mutati
     "\udc7f",
   ]) {
     expect(isCanonicalPath(invalid)).toBe(false);
-    expect(fs.resolveAbsolute(`/${invalid}`)).toBe(28);
+    expect(() => fs.resolveAbsolute(`/${invalid}`)).toThrow(expect.objectContaining({ errno: 28 }));
     expect(() => fs.mkdirp(`/new/${invalid}`)).toThrow(expect.objectContaining({ errno: 28 }));
     expect(() => fs.writeFile(`/new/${invalid}`, "alternate")).toThrow(
       expect.objectContaining({ errno: 28 }),
@@ -66,14 +71,15 @@ test("filesystem string ingress rejects alternate escape spellings before mutati
   if (typeof resolved === "number") throw new Error("could not resolve link parent");
   expect(fs.symlink(resolved, alternate)).toBe(28);
   expect(fs.create({ ...resolved, name: alternate }, "file")).toEqual({ error: 28 });
-  expect(fs.listFiles()).toEqual(["/é"]);
+  expect(new TextDecoder().decode(fs.readFile("/é"))).toBe("existing");
   expect(fs.lookup("/link", false)).toBeUndefined();
   expect(fs.lookup("/new")).toBeUndefined();
 });
 
-test("transport pack/unpack preserves escaped record objects with raw-byte property keys", () => {
-  const rawKey = decodePathBytes(Uint8Array.of(0x80, 0x81));
-  const value = { $raw: 1, [rawKey]: "value", nested: { $record: true, [rawKey]: 2 } };
-  const unpacked = unpack(pack(value));
-  expect(unpacked).toEqual(value);
+test("raw-byte names survive VFS transport", () => {
+  const fs = new TestVfs();
+  filesystems.push(fs);
+  const rawName = decodePathBytes(Uint8Array.of(0x80, 0x81));
+  fs.writeFile(`/${rawName}`, "value");
+  expect(new TextDecoder().decode(fs.readFile(`/${rawName}`))).toBe("value");
 });

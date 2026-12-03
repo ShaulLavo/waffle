@@ -1,61 +1,44 @@
 import { expect, test } from "bun:test";
-import {
-  FilesystemClient,
-  FilesystemService,
-  MemoryBackend,
-  createFilesystemConnection,
-} from "../fs";
-import { CONNECTION_SHARED_BYTES, errno } from "../fs/protocol";
+import { TestVfs } from "./vfs-test-fs.js";
+import { MAX_FILE_SIZE } from "../vfs/types.js";
 
 const MiB = 1024 * 1024;
 
-test("allocation errors use WASI EFBIG, never EINTR", () => {
-  expect(errno(new RangeError("file is too large"))).toBe(22);
-});
-
-test("shared files cross multiple 16 MiB segments and return their pages on removal", async () => {
-  const backend = new MemoryBackend();
-  const service = new FilesystemService(backend);
-  const pair = createFilesystemConnection();
-  service.connect(pair.server);
-  const client = new FilesystemClient(pair.client);
+test("large files cross multiple 16 MiB boundaries and survive truncation and rewrite", () => {
+  const fs = new TestVfs();
   try {
     const bytes = new Uint8Array(48 * MiB);
     bytes[0] = 17;
     bytes[16 * MiB] = 23;
     bytes[32 * MiB] = 27;
     bytes[bytes.length - 1] = 29;
-    await client.asyncCall("writeFile", ["/large"], bytes);
-    expect(await client.asyncCall("readFile", ["/large"])).toEqual(bytes);
-    await client.asyncCall("writeFile", ["/large"], bytes.subarray(0, 1));
-    expect(await client.asyncCall("readFile", ["/large"])).toEqual(new Uint8Array([17]));
-    await client.asyncCall("writeFile", ["/large"], bytes);
-    await client.asyncCall("remove", ["/large"]);
-    expect(backend.shared.resources().usedBytes).toBe(0);
-    expect(backend.shared.buffer.byteLength).toBeLessThanOrEqual(CONNECTION_SHARED_BYTES);
+    fs.writeFile("/large", bytes);
+    const handle = fs.lookupHandle("/large");
+    if (handle === undefined) throw new Error("file not found");
+    fs.retain(handle);
+    const actual = new Uint8Array(bytes.length);
+    expect(fs.read(handle, [actual], 0)).toBe(bytes.length);
+    expect(Buffer.from(actual).equals(Buffer.from(bytes))).toBe(true);
+    fs.release(handle);
+    fs.writeFile("/large", bytes.subarray(0, 1));
+    expect(fs.readFile("/large")).toEqual(new Uint8Array([17]));
+    fs.writeFile("/large", bytes);
+    expect(fs.remove("/large")).toBe(true);
+    expect(fs.readFile("/large")).toBeUndefined();
   } finally {
-    client.dispose();
-    service.dispose();
+    fs.close();
   }
 });
 
-test("oversized growth reaches the caller as EFBIG and leaves the file usable", async () => {
-  const service = new FilesystemService(new MemoryBackend());
-  const pair = createFilesystemConnection();
-  service.connect(pair.server);
-  const client = new FilesystemClient(pair.client);
+test("oversized growth returns EFBIG and leaves the file usable", () => {
+  const fs = new TestVfs();
   try {
-    await client.asyncCall("writeFile", ["/file"], new Uint8Array([7]));
-    const root = await client.asyncCall("preopen", ["/"]);
-    const path = await client.asyncCall("resolve", [root, "file"]);
-    for (const size of [1024 * MiB + 1, 2048 * MiB]) {
-      expect(
-        await client.asyncCall("grow", [path.node, size]).catch((error) => error),
-      ).toMatchObject({ errno: 22 });
-      expect(await client.asyncCall("readFile", ["/file"])).toEqual(new Uint8Array([7]));
-    }
+    fs.writeFile("/file", new Uint8Array([7]));
+    const handle = fs.lookupHandle("/file");
+    if (handle === undefined) throw new Error("file not found");
+    expect(fs.resize(handle, Number(MAX_FILE_SIZE + 1n), true)).toBe(22);
+    expect(fs.readFile("/file")).toEqual(new Uint8Array([7]));
   } finally {
-    client.dispose();
-    service.dispose();
+    fs.close();
   }
 });

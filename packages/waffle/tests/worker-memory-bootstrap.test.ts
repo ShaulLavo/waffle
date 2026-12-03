@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { bootstrap, type WorkerExecutor, type WorkerBindingsContext } from "../browser/worker.js";
 import { readStartProgress } from "../browser/worker/memory.js";
-import { createFilesystemConnection } from "../fs/protocol.js";
+import { createTestConnection } from "./fixtures/vfs-test-identity.js";
 import {
   failingMemoryObservationGuest,
   namedMemoryImportGuest,
@@ -14,7 +14,7 @@ const empty = new WebAssembly.Module(
   ]),
 );
 function run(module: WebAssembly.Module, executor: WorkerExecutor, observe = true) {
-  const connection = createFilesystemConnection();
+  const connection = createTestConnection();
   const memoryObservation = new SharedArrayBuffer(8);
   const bytes = new BigInt64Array(memoryObservation);
   Atomics.store(bytes, 0, -1n);

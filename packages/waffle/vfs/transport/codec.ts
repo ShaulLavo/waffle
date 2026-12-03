@@ -65,11 +65,11 @@ export function encodePathStat(stat: PathStat, dst: Uint8Array): number {
   off += 8;
   view.setBigUint64(off, stat.blocks, true);
   off += 8;
-  view.setBigInt64(off, stat.atimeNs, true);
+  view.setBigUint64(off, stat.atimeNs, true);
   off += 8;
-  view.setBigInt64(off, stat.mtimeNs, true);
+  view.setBigUint64(off, stat.mtimeNs, true);
   off += 8;
-  view.setBigInt64(off, stat.ctimeNs, true);
+  view.setBigUint64(off, stat.ctimeNs, true);
   off += 8;
   off = writeString(dst, view, off, stat.version.file);
   off = writeString(dst, view, off, stat.version.entry);
@@ -99,11 +99,11 @@ export function decodePathStat(src: Uint8Array): PathStat {
   off += 8;
   const blocks = view.getBigUint64(off, true);
   off += 8;
-  const atimeNs = view.getBigInt64(off, true);
+  const atimeNs = view.getBigUint64(off, true);
   off += 8;
-  const mtimeNs = view.getBigInt64(off, true);
+  const mtimeNs = view.getBigUint64(off, true);
   off += 8;
-  const ctimeNs = view.getBigInt64(off, true);
+  const ctimeNs = view.getBigUint64(off, true);
   off += 8;
   const file = readString(src, view, off);
   const entry = readString(src, view, file.next);
@@ -283,4 +283,23 @@ export function scatterIntoIovecs(
   cursor: IovecCursor,
 ): number {
   return transferIovecs(iovecs, cursor, src, byteLength, "scatter");
+}
+
+/** Encode two length-prefixed paths into a single self-describing payload buffer. */
+export function encodeTwoPaths(first: Uint8Array, second: Uint8Array): Uint8Array {
+  const out = new Uint8Array(4 + first.byteLength + second.byteLength);
+  new DataView(out.buffer).setUint32(0, first.byteLength, true);
+  out.set(first, 4);
+  out.set(second, 4 + first.byteLength);
+  return out;
+}
+
+/** Decode two length-prefixed paths encoded with `encodeTwoPaths`. */
+export function decodeTwoPaths(payload: Uint8Array): readonly [Uint8Array, Uint8Array] {
+  if (payload.byteLength < 4) throw new VfsErrnoError(Errno.EINVAL, "Truncated path pair");
+  const firstLen = new DataView(payload.buffer, payload.byteOffset, 4).getUint32(0, true);
+  if (4 + firstLen > payload.byteLength) {
+    throw new VfsErrnoError(Errno.EINVAL, "Invalid path pair length");
+  }
+  return [payload.subarray(4, 4 + firstLen), payload.subarray(4 + firstLen)];
 }

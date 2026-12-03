@@ -1,5 +1,5 @@
 import { Wasi } from "../core/wasi.js";
-import { FilesystemClient } from "../fs/client.js";
+import { VfsRuntimeClient as FilesystemClient } from "../vfs/runtime-bridge.js";
 import { createFilesystemDescriptorCodec } from "../proc/filesystem-codec.js";
 import { createWorkerPipeCodec } from "../proc/worker-pipes.js";
 import { WorkerProcessClient } from "../proc/worker-client.js";
@@ -73,6 +73,14 @@ export async function threadServiceCommand(message: ThreadServiceCommand): Promi
   if (message.kind === "thread-service") return initialize(message);
   if (!state) throw new Error("thread service is not initialized");
   const { service, wasi, fs } = state;
+  if (message.kind === "thread-lane") {
+    service.attachThreadLane(message.tid, message.filesystem);
+    return;
+  }
+  if (message.kind === "retire-lane") {
+    service.retireThreadLane(message.tid);
+    return;
+  }
   if (message.kind === "call") {
     const result = await service.submit(message.call, message.request);
     send({ kind: "result", id: message.id, result });

@@ -119,7 +119,7 @@ jobs:
               - "packages/waffle/runtime.ts"
               - "packages/waffle/index.ts"
               - "packages/waffle/core/**"
-              - "packages/waffle/fs/**"
+              - "packages/waffle/vfs/**"
               - "packages/waffle/proc/**"
               - "packages/waffle/interrupt/**"
               - "packages/waffle/group/**"
@@ -396,13 +396,12 @@ jobs:
               - "packages/waffle/build.ts"
               - "packages/waffle/prepare.ts"
               - "packages/waffle/core/**"
-              - "packages/waffle/fs/**"
+              - "packages/waffle/vfs/**"
               - "packages/waffle/proc/**"
               - "packages/waffle/interrupt/**"
               - "packages/waffle/thread/**"
               - "packages/waffle/memory/**"
               - "packages/waffle/browser/**"
-              - "packages/waffle/search/**"
               - "packages/waffle/group/**"
               - "packages/waffle/link/**"
               - "packages/waffle/runtime.ts"
@@ -423,7 +422,6 @@ jobs:
               - "packages/waffle-relay/tests/prepare-native.test.ts"
               - "packages/waffle-relay/src/**"
               - "packages/waffle-relay/package.json"
-              - "packages/waffle/tooling/workspace-safari-runner.ts"
               - "packages/waffle/tests/**"
               - "packages/waffle/testing/**"
             libc:
@@ -444,7 +442,7 @@ jobs:
               - "packages/waffle/scripts/owned-command.ts"
               - "packages/waffle/tooling/vfs-guest.ts"
               - "packages/waffle/core/**"
-              - "packages/waffle/fs/**"
+              - "packages/waffle/vfs/**"
               - "packages/waffle/proc/**"
               - "packages/waffle/interrupt/**"
               - "packages/waffle/browser/**"
@@ -1302,13 +1300,12 @@ jobs:
               - "packages/waffle/build.ts"
               - "packages/waffle/prepare.ts"
               - "packages/waffle/core/**"
-              - "packages/waffle/fs/**"
+              - "packages/waffle/vfs/**"
               - "packages/waffle/proc/**"
               - "packages/waffle/interrupt/**"
               - "packages/waffle/thread/**"
               - "packages/waffle/memory/**"
               - "packages/waffle/browser/**"
-              - "packages/waffle/search/**"
               - "packages/waffle/group/**"
               - "packages/waffle/link/**"
               - "packages/waffle/runtime.ts"
@@ -1329,7 +1326,6 @@ jobs:
               - "packages/waffle-relay/tests/prepare-native.test.ts"
               - "packages/waffle-relay/src/**"
               - "packages/waffle-relay/package.json"
-              - "packages/waffle/tooling/workspace-safari-runner.ts"
               - "packages/waffle/tests/**"
               - "packages/waffle/testing/**"
             libc:
@@ -1350,7 +1346,7 @@ jobs:
               - "packages/waffle/scripts/owned-command.ts"
               - "packages/waffle/tooling/vfs-guest.ts"
               - "packages/waffle/core/**"
-              - "packages/waffle/fs/**"
+              - "packages/waffle/vfs/**"
               - "packages/waffle/proc/**"
               - "packages/waffle/interrupt/**"
               - "packages/waffle/browser/**"
@@ -1644,23 +1640,9 @@ jobs:
           GPU_FIXTURE_DIR: ${{ runner.temp }}/gpu-fixture
           MEMORY_GROUP_FIXTURE_DIR: ${{ runner.temp }}/memory-group-fixture
           THREAD_FIXTURE_DIR: ${{ runner.temp }}/threads-fixture
-          RECOVERY_R42_REPORT: ${{ runner.temp }}/recovery-r42-report.json
           BROWSER_CONTROLS_RESULT: ${{ runner.temp }}/browser-controls-results.json
           STORAGE_SCRATCH_ROOT: ${{ runner.temp }}
           PROCESS_SCRATCH_ROOT: ${{ runner.temp }}
-      - name: Run Chromium publication workspace check
-        if: ${{ !cancelled() && steps.select.outputs.browser == 'true' && (steps.browser-tests.outcome == 'success' || steps.browser-tests.outcome == 'failure') }}
-        run: bun packages/waffle/tests/publication-browser-runner.ts --workspace chromium
-        env:
-          STORAGE_SCRATCH_ROOT: ${{ runner.temp }}
-      - name: Retain recovery failure report
-        if: failure() && steps.select.outputs.browser == 'true'
-        uses: actions/upload-artifact@v4
-        with:
-          name: browser-recovery-report-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/recovery-r42-report.json
-          if-no-files-found: ignore
-          retention-days: 7
       - name: Retain browser controls result and process outcome
         if: always() && steps.select.outputs.browser == 'true'
         uses: actions/upload-artifact@v4

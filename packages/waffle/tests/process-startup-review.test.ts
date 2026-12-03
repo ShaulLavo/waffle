@@ -9,10 +9,13 @@ import {
 import { BrowserProcessBroker } from "../browser/process-broker.js";
 import { DescriptorTable } from "../core/descriptors.js";
 import { ProcessABI } from "../proc/abi.ts";
-import { MemFS } from "../fs/memory.ts";
+import {
+  TestVfs,
+  connectTestVfsPair as connectFilesystemIdentity,
+  createTestVfsIdentity as createFilesystemIdentity,
+} from "./vfs-test-fs.js";
 import { describeStartError } from "../proc/start-diagnostic.ts";
 import { spawnDiagnosticGuest } from "./fixtures/spawn-diagnostic-guest.ts";
-import { connectFilesystemIdentity, createFilesystemIdentity } from "../fs/protocol.js";
 import { ProcessIdentityAllocator } from "../proc/identity.js";
 import { ExecutableRegistry } from "../proc/registry.js";
 import { ProcessTable } from "../proc/table.js";
@@ -285,6 +288,7 @@ test("worker bootstrap and broker preserve nested original errors through a real
   const f = await fixture(guest("valid"));
   const memory = new WebAssembly.Memory({ initial: 1 });
   const descriptors = new DescriptorTable();
+  const fs = new TestVfs();
   const abi = new ProcessABI({
     processIdentity: f.parent.processIdentity,
     memory,
@@ -292,7 +296,7 @@ test("worker bootstrap and broker preserve nested original errors through a real
     service: f.parent,
     descriptors,
     signals: f.parent.signals,
-    fs: new MemFS(),
+    fs,
   });
   const parentGuest = spawnDiagnosticGuest(abi, memory);
   try {
@@ -327,6 +331,7 @@ test("worker bootstrap and broker preserve nested original errors through a real
     expect(f.parent.wait(f.parent.pid, f.pid)).toEqual(expectedFailure);
     expect(parentGuest.spawn_error(f.pid, 0, 0)).toBe(-12);
   } finally {
+    fs.close();
     descriptors.dispose();
     await f.dispose();
   }

@@ -5,10 +5,9 @@ import {
   type RuntimeWorkerMessage,
   type RuntimeWorkerRequest,
 } from "../browser/worker.js";
-import { createFilesystemConnection, FilesystemService, MemoryBackend } from "../fs/index.js";
+import { createTestVfsPair as createFilesystemConnection } from "./vfs-test-fs.js";
 import { DescriptorTable } from "../core/descriptors.js";
 import { createWorkerProcessTransport } from "../proc/worker-client.js";
-import { createFilesystemIdentity } from "../fs/protocol.js";
 
 const section = (id: number, bytes: number[]) => [id, bytes.length].concat(bytes);
 const name = (value: string) => [value.length].concat(Array.from(new TextEncoder().encode(value)));
@@ -26,11 +25,8 @@ const inheritedFdModule = new WebAssembly.Module(
 );
 
 test("runtime_proc.inherited_fd snapshots root stdio and excludes the preopen", async () => {
-  const service = new FilesystemService(new MemoryBackend());
   const connection = createFilesystemConnection();
-  service.connect(connection.server);
   const transport = createWorkerProcessTransport();
-  transport.data = { filesystem: createFilesystemIdentity() };
   const descriptors = new DescriptorTable();
   let snapshot: number[] = [];
   const messages: RuntimeWorkerMessage[] = [];
@@ -77,6 +73,5 @@ test("runtime_proc.inherited_fd snapshots root stdio and excludes the preopen", 
     descriptors.dispose();
     connection.client.port.close();
     connection.server.port.close();
-    service.dispose();
   }
 });

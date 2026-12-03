@@ -26,11 +26,9 @@ self.onmessage = async (event: MessageEvent<{ name: string }>) => {
       await new Promise(() => {});
     },
   };
-  const fixture = storageTests("/fs-worker.js", "/open-fs-worker.js", hooks).find(
-    (test) =>
-      test.label ===
-      "epoch fencing rejects a stale writer before payload, journal and compaction writes",
+  const fixture = storageTests("/fs-worker.js", hooks).find(
+    (test) => test.label === "IndexedDB independent workspaces never observe each other's files",
   );
-  if (!fixture) throw new Error("Missing actual epoch-fencing factory case");
+  if (!fixture) throw new Error("Missing actual two-workspace factory case");
   await fixture.run();
 };

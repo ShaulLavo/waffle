@@ -4,7 +4,7 @@ import { ProcessABI, type ProcessService } from "../../proc/abi.js";
 import { attachPipeEndpoint, type PipeEndpointHandle } from "../../proc/pipes.js";
 import type { SignalTransport } from "../../proc/signals.js";
 import { DescriptorTable } from "../../core/descriptors.js";
-import { MemFS } from "../../fs/memory.js";
+import { noFilesystem } from "./no-filesystem.js";
 
 const { endpoint, module, pid, signals } = workerData as {
   endpoint: PipeEndpointHandle;
@@ -36,7 +36,7 @@ const abi = new ProcessABI({
   processIdentity: { pid, parentPid: 0 },
   memory,
   descriptors,
-  fs: new MemFS(),
+  fs: noFilesystem(),
   pid,
   service,
   signals,

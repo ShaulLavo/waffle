@@ -44,6 +44,11 @@ type RuntimeNetworkOwner = Awaited<
 
 import { SharedFilesystem, type SharedFilesystemOptions } from "./browser/shared-fs.js";
 import type {
+  FilesystemRuntimeOptions,
+  MountManager,
+  RuntimeViewGrants,
+} from "./vfs/public/types.js";
+import type {
   BrowserProcessBroker,
   BrowserProcessBrokerOptions,
 } from "./browser/process-broker.js";
@@ -83,24 +88,27 @@ import type {
 } from "./proc/registry.js";
 import type { ProcessSupervisor } from "./proc/supervisor.js";
 import type { ProcessContext, ProcessHandle } from "./proc/types.js";
-import type { FilesystemIdentity } from "./fs/protocol.js";
-import type { ProcessAdmissionObserver } from "./proc/admission.js";
-import type { RuntimeStartupObserver } from "./fs/startup.js";
-export type { RuntimeStartupStage, RuntimeStartupObserver } from "./fs/startup.js";
-export { FileSizeLimitError } from "./browser/shared-fs.js";
+import type {
+  RuntimeStartupObserver,
+  RuntimeStartupStage,
+  VfsDescriptor,
+  VfsErrorCode,
+  VfsIdentity as FilesystemIdentity,
+} from "./vfs/runtime-bridge.js";
+export type { RuntimeStartupStage, RuntimeStartupObserver, VfsDescriptor, VfsErrorCode };
+export { FileSizeLimitError, getVfsDescriptor, VfsError } from "./vfs/runtime-bridge.js";
 export type {
   SharedFilesystemOptions,
   SharedFilesystemState,
   SharedFilesystemStatus,
   SharedFilesystemStateObserver,
-  ReadFileOptions,
+  StorageKind,
   RemoveCondition,
   StatOptions,
   PathStat,
 } from "./browser/shared-fs.js";
-export { getVfsDescriptor, VfsError } from "./fs/vfs.js";
-export type { VfsMode, VfsDescriptor, VfsSelection, VfsWhenBusy, VfsErrorCode } from "./fs/vfs.js";
-export type { ProcessAdmissionEvent, ProcessAdmissionObserver } from "./proc/admission.js";
+import type { ProcessAdmissionEvent, ProcessAdmissionObserver } from "./proc/admission.js";
+export type { ProcessAdmissionEvent, ProcessAdmissionObserver };
 
 /** Adapter-only ownership of a synchronously accepted consumer before lazy process admission. */
 export interface RuntimeConsumer {
@@ -114,13 +122,18 @@ export interface RuntimeConsumer {
 /** Filesystem authority is borrowed. Only the page runtime can close its service. */
 export type RuntimeFilesystem = Omit<
   SharedFilesystem,
-  | "client"
+  | "host"
+  | "rootIdentity"
   | "dispose"
   | "attachSocketScope"
   | "connectObserved"
+  | "connectSibling"
+  | "detachSibling"
   | "beginRuntimeDispose"
-  | "ownershipRetained"
   | "stopWatches"
+  | "discardFd"
+  | "mounts"
+  | "createViewPort"
 >;
 export type RuntimeSupervisor = Omit<
   ProcessSupervisor,
@@ -205,7 +218,11 @@ export type ProgramDefinition = {
       readonly script?: never;
     }
 );
-export interface RuntimeOptions {
+/**
+ * Spec §12 `mounts`, `filesystemBudget` and `workspaceOwnership` configure the filesystem
+ * directly and take precedence over the same `filesystem` options.
+ */
+export interface RuntimeOptions extends FilesystemRuntimeOptions {
   /** An issued `declareSharedMemoryPlatform` result. Omission selects the unbounded default. */
   readonly sharedMemory?: SharedMemoryDeclaration;
   readonly programs?: ProgramsOptions;
@@ -237,6 +254,10 @@ export interface Runtime {
   readonly programs: RuntimePrograms;
   readonly hostIdentity: RuntimeHostIdentity | null;
   readonly filesystem: RuntimeFilesystem;
+  /** The kernel namespace's mount table (Spec §12). */
+  readonly mounts: MountManager;
+  /** Issue a scoped RuntimeView port for owner-issued grants; see `connectRuntimeView`. */
+  createViewPort(grants: RuntimeViewGrants): MessagePort;
   /** Shared before process activation so synchronous worker stubs can reserve identities. */
   readonly identities: ProcessIdentityAllocator;
   readonly disposed: boolean;
@@ -290,7 +311,6 @@ const filesystemCapabilities = {
   flush: "async",
   resolvePath: "async",
   stat: "async",
-  bindRoot: "async",
   watch: "method",
   lookup: "async",
   readFile: "async",
@@ -302,7 +322,9 @@ const filesystemCapabilities = {
   writeFileDurable: "async",
   remove: "async",
   move: "async",
-  workspace: "readonly",
+  root: "async",
+  sync: "async",
+  reconcile: "async",
   state: "readonly",
   machineId: "readonly",
   vfs: "readonly",
@@ -526,7 +548,9 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
     identities = new ProcessIdentityAllocator();
     const settings: SharedFilesystemOptions = {
       ...options.filesystem,
-      mode: options.filesystem?.mode === undefined ? "memory" : options.filesystem.mode,
+      ...(options.mounts ? { mounts: options.mounts } : {}),
+      ...(options.filesystemBudget ? { filesystemBudget: options.filesystemBudget } : {}),
+      ...(options.workspaceOwnership ? { workspaceOwnership: options.workspaceOwnership } : {}),
       worker: options.workers?.fs,
     };
     filesystem = new SharedFilesystem(settings, options.onStartupStage, reservations);
@@ -571,6 +595,10 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
   let hostService: HostProcessService | undefined;
   const assertLive = () => {
     if (disposed) throw new Error("Runtime is disposed");
+  };
+  const liveCall = <T>(operation: () => Promise<T>): Promise<T> => {
+    if (disposed) return Promise.reject(new Error("Runtime is disposed"));
+    return operation();
   };
   // One loader per source function, so a program registered at several paths compiles once.
   const sourceModules = new WeakMap<object, Executable["module"]>();
@@ -724,6 +752,18 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
       return programCollection.view;
     },
     filesystem: borrowedFilesystem,
+    mounts: Object.freeze<MountManager>({
+      list: () => filesystem.mounts.list(),
+      mount: (spec) => liveCall(() => filesystem.mounts.mount(spec)),
+      bind: (source, at, bindOptions) =>
+        liveCall(() => filesystem.mounts.bind(source, at, bindOptions)),
+      unmount: (id, unmountOptions) =>
+        liveCall(() => filesystem.mounts.unmount(id, unmountOptions)),
+    }),
+    createViewPort(grants) {
+      assertLive();
+      return filesystem.createViewPort(grants);
+    },
     identities,
     get disposed() {
       return disposed;
@@ -948,10 +988,12 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
               operations
                 ? filesystem.connectObserved(identity, headroom, operations)
                 : filesystem.connect(identity, headroom),
+            connectSibling: (identity, headroom) => filesystem.connectSibling(identity, headroom),
+            detachSibling: (sibling) => filesystem.detachSibling(sibling),
             revoke: (identity) => filesystem.revoke(identity),
             reap: (identity) => filesystem.reap(identity),
             quiesce: (identity) => filesystem.quiesce(identity),
-            sweep: () => filesystem.client.sweep(),
+            discardFd: (transferId) => filesystem.discardFd(transferId),
           },
           identities,
           registry: activeRegistry,
@@ -1078,7 +1120,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
         await Promise.all(
           [
             attempt(() => host?.quiesce()),
-            attempt(() => filesystem.quiesce(filesystem.client.connection)),
+            attempt(() => filesystem.quiesce(filesystem.rootIdentity)),
           ].concat(
             Array.from(consumers, (consumer) =>
               attempt(() => filesystem.quiesce(consumer.filesystem)),
@@ -1119,10 +1161,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
         disposalHooks.clear();
         await Promise.all(hooks.map(attempt));
         consumers.clear();
-        const failuresBeforeFilesystemClose = failures.length;
         await attempt(() => filesystem.dispose());
-        if (failures.length !== failuresBeforeFilesystemClose && filesystem.ownershipRetained())
-          throwFailures();
         reservations.dispose();
         restoreControlAllocator();
         adapters.clear();
@@ -1141,7 +1180,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
       // the normal final filesystem.dispose() then performs the startup abort handshake.
       if (pendingStartup) {
         try {
-          filesystem.revoke(filesystem.client.connection);
+          filesystem.revoke(filesystem.rootIdentity);
         } catch (error) {
           failures.push(error);
         }

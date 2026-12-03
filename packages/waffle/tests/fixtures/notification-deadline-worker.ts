@@ -1,5 +1,4 @@
-import { FilesystemClient } from "../../fs/client.js";
-import type { FilesystemConnection } from "../../fs/protocol.js";
+import { VfsRuntimeClient, type VfsConnection } from "../../vfs/runtime-bridge.js";
 import {
   NotificationWaitScope,
   type NotificationWaitSet,
@@ -10,7 +9,7 @@ import { NetHost } from "../../browser/net/host.js";
 type Request =
   | {
       type: "init";
-      filesystem: FilesystemConnection;
+      filesystem: VfsConnection;
       ring: SharedArrayBuffer;
       connection: NotificationConnection;
       progress: Int32Array;
@@ -18,7 +17,7 @@ type Request =
     }
   | { type: "deadline" };
 
-let fs: FilesystemClient;
+let fs: VfsRuntimeClient;
 let network: NetHost;
 let scope: NotificationWaitScope;
 let waitSet: NotificationWaitSet;
@@ -80,7 +79,8 @@ function waitForWrites(round: number): void {
 
 async function receive(request: Request): Promise<void> {
   if (request.type === "init") {
-    fs = new FilesystemClient(request.filesystem);
+    fs = new VfsRuntimeClient(request.filesystem);
+    fs.watches.open(fs.preopen("/"), true);
     progress = request.progress;
     network = new NetHost(request.ring, () => {});
     if (network.fetch('{"url":"https://fairness.invalid"}') !== 1)

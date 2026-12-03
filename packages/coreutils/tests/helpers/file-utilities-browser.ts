@@ -41,7 +41,7 @@ async function fixture() {
   const state: Fixture = {
     runtime: createRuntime({
       workers: { fs: "/fs-worker.js" },
-      filesystem: { mode: "memory" },
+      filesystem: { storage: "memory" },
       onProcessAdmission(event) {
         if (event.stage === "launched") state.childLaunched();
       },

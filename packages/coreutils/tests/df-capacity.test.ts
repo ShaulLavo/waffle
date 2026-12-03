@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import { test } from "bun:test";
 import { Wasi } from "../../waffle/core/wasi.ts";
-import { MemFS } from "../../waffle/fs/memory.ts";
 import { openInode } from "../../waffle/core/fd-reopen.ts";
 import { RIGHT_FD_FILESTAT_GET } from "../../waffle/core/rights.ts";
+import { TestVfs } from "../../waffle/tests/vfs-test-fs.ts";
 import { dfCapacityGuest } from "../fixtures/df-capacity-guest.ts";
 
 function fixture() {
-  const fs = new MemFS();
+  const fs = new TestVfs();
   fs.mkdirp("/owned");
   fs.writeFile("/owned/input", "abc");
   const wasi = new Wasi({
@@ -55,11 +55,12 @@ test("df prerequisite: preview1 reports file size and preopen metadata, not capa
     );
   } finally {
     wasi.descriptors.dispose();
+    fs.close();
   }
 });
 
 test("df prerequisite: requesting statvfs fails instead of returning invented usage", () => {
-  const { wasi } = fixture();
+  const { fs, wasi } = fixture();
   try {
     // This intentionally nonexistent name tests rejection. It proposes no guest ABI.
     assert.throws(
@@ -68,6 +69,7 @@ test("df prerequisite: requesting statvfs fails instead of returning invented us
     );
   } finally {
     wasi.descriptors.dispose();
+    fs.close();
   }
 });
 
@@ -76,7 +78,7 @@ test.skipIf(!process.env.DF_CAPACITY_GUEST)(
   async () => {
     const path = process.env.DF_CAPACITY_GUEST;
     assert.ok(path);
-    const fs = new MemFS();
+    const fs = new TestVfs();
     fs.mkdirp("/owned");
     const stderr: Uint8Array[] = [];
     const stdout: Uint8Array[] = [];
@@ -100,6 +102,7 @@ test.skipIf(!process.env.DF_CAPACITY_GUEST)(
       );
     } finally {
       wasi.descriptors.dispose();
+      fs.close();
     }
   },
 );

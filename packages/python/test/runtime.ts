@@ -10,7 +10,7 @@ const server = await serveTestFiles(new URL("..", import.meta.url).pathname);
 installNodeWorkers();
 const runtime = createRuntime({
   workers: { fs: new URL("browser/fs-worker.js", nodeRoot) },
-  filesystem: { mode: "memory" },
+  filesystem: { storage: "memory" },
 });
 try {
   const result = await qualifyPython(runtime, {

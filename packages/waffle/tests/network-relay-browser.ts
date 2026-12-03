@@ -249,7 +249,7 @@ async function mode(
   });
   const runtime = createRuntime({
     workers: { fs: "/relay-fs.js" },
-    filesystem: { mode: "memory" },
+    filesystem: { storage: "memory" },
   });
   let result: RelayModeResult | undefined;
   const failures: unknown[] = [];

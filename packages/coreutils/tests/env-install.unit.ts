@@ -29,7 +29,7 @@ test("env alias admission uses the caller's real Waffle filesystem and registry"
   runtime = createRuntime({
     workers: { fs: new URL("../dist/fs-worker.js", import.meta.url) },
     filesystem: {
-      mode: "memory",
+      storage: "memory",
     },
     processHost(options) {
       registry = options.registry;

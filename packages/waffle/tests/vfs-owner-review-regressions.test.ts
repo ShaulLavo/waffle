@@ -1,0 +1,2252 @@
+import { afterEach, expect, test } from "bun:test";
+import { SharedFilesystem, type SharedFilesystemOptions } from "../browser/shared-fs.js";
+import {
+  connectRuntimeView,
+  createRuntime,
+  type RootedFilesystem,
+  type Runtime,
+} from "../index.js";
+import { FaultingMemoryDisk } from "../vfs/diskfs/disk.js";
+import { DiskfsDriver } from "../vfs/diskfs/engine.js";
+import { VfsEngine } from "../vfs/engine.js";
+import { Errno, VfsErrnoError } from "../vfs/errno.js";
+import {
+  TakeoverCoordinator,
+  TakeoverDeclinedError,
+  WORKSPACE_TAKEOVER_CHANNEL,
+  type CoordinationMessage,
+} from "../vfs/ownership/takeover.js";
+import type { KernelProcessTable } from "../vfs/kernel/process-table.js";
+import { DurableWriteError } from "../vfs/runtime-bridge.js";
+import { TmpfsDriver } from "../vfs/tmpfs.js";
+import { VfsGuestClient } from "../vfs/transport/guest-client.js";
+import type { VfsKernelDispatcher } from "../vfs/transport/kernel-dispatcher.js";
+import { LaneState, VfsOwnerLostError, WORD_STATE } from "../vfs/transport/lane-layout.js";
+import type { LaneSupervisor } from "../vfs/transport/supervisor.js";
+import type { KernelWorkerInitConfig, KernelWorkerRequest } from "../vfs/worker/protocol.js";
+import { SocketScopeRegistry, unlinkSocketEntry } from "../vfs/worker/socket-scopes.js";
+import type { WorkspaceTakeover } from "../vfs/worker/workspace-takeover.js";
+import { createBrowserWorkspacesApi } from "../workspaces.js";
+import { installFakeBrowserStorage } from "./fixtures/fake-browser-storage.js";
+import {
+  kernelWorkerClass,
+  type KernelWorkerFake,
+  type KernelWorkerFakeOptions,
+} from "./fixtures/runtime-kernel-worker.js";
+
+const encode = (text: string) => new TextEncoder().encode(text);
+const cleanup: (() => unknown)[] = [];
+afterEach(async () => {
+  for (const stop of cleanup.splice(0).reverse())
+    await Promise.resolve()
+      .then(stop)
+      .catch(() => {});
+});
+
+// Settle through `.then`: Bun's `expect(promise).rejects` does not pump Worker replies.
+function rejection(promise: Promise<unknown>): Promise<unknown> {
+  return promise.then(
+    () => new Error("expected a rejection"),
+    (error: unknown) => error,
+  );
+}
+
+function realWorker(options: SharedFilesystemOptions = {}): SharedFilesystem {
+  const fs = new SharedFilesystem({
+    storage: "memory",
+    worker: new URL("../browser/fs-worker.ts", import.meta.url),
+    ...options,
+  });
+  cleanup.push(() => fs.dispose());
+  return fs;
+}
+
+type FakeWorker = KernelWorkerFake & {
+  onerror: ((event: ErrorEvent) => void) | null;
+};
+
+function inRealm(options: SharedFilesystemOptions = {}) {
+  const Kernel = kernelWorkerClass();
+  const fake = new Kernel() as FakeWorker;
+  const fs = new SharedFilesystem({
+    storage: "memory",
+    ...options,
+    worker: () => fake as unknown as Worker,
+  });
+  cleanup.push(() => fs.dispose());
+  return { fs, fake, engine: Reflect.get(fake.kernel, "engine") as VfsEngine };
+}
+
+function laneCount(fake: KernelWorkerFake): number {
+  return (Reflect.get(fake.kernel, "supervisor") as LaneSupervisor).activeLaneCount;
+}
+
+async function mountMemoryDisk(engine: VfsEngine, at: string) {
+  const driver = await DiskfsDriver.open(new FaultingMemoryDisk(), {
+    formatIfEmpty: true,
+    uid: 1000,
+    gid: 1000,
+  });
+  return engine.mount({ at, driver, type: "diskfs", createMountPoint: true });
+}
+
+function runtimeWith(fake: KernelWorkerFake): Runtime {
+  const runtime = createRuntime({
+    filesystem: { storage: "memory" },
+    workers: { fs: () => fake as unknown as Worker },
+  });
+  cleanup.push(() => runtime.dispose());
+  return runtime;
+}
+
+function gate() {
+  const { promise, resolve } = Promise.withResolvers<void>();
+  return { promise, open: resolve };
+}
+
+test("P1 #1: a host write that runs out of space keeps the previous bytes", async () => {
+  const fs = realWorker({ filesystemBudget: { tmpfsBytes: 256 * 1024 } });
+  const previous = new Uint8Array(64 * 1024).fill(97);
+  await fs.writeFile("/file", previous);
+  const failed = await rejection(fs.writeFile("/file", new Uint8Array(300 * 1024).fill(98)));
+  expect(failed).toBeInstanceOf(VfsErrnoError);
+  expect(await fs.readFile("/file")).toEqual(previous);
+  // The failed write left no private staging file behind.
+  const leftovers = (await fs.listFiles("/")).filter((path) => !/^\/(dev|proc)\//u.test(path));
+  expect(leftovers).toEqual(["/file"]);
+  expect(await fs.writeFile("/empty", new Uint8Array())).toBeUndefined();
+  expect(await fs.readFile("/empty")).toEqual(new Uint8Array());
+});
+
+test("P1 #1: a replaced file keeps its mode", async () => {
+  const { fs, fake } = inRealm();
+  await fs.writeFile("/tool", "v1");
+  await fake.request({ type: "writeFile", path: "/script", bytes: encode("a"), mode: 0o755 });
+  await fs.writeFile("/script", "b");
+  expect((await fs.stat("/script"))?.mode).toBe(0o755);
+  expect((await fs.stat("/tool"))?.mode).toBe(0o644);
+});
+
+test("P1 #1: a host overwrite swaps contents in place and wakes watchers once", async () => {
+  const fs = realWorker();
+  await fs.writeFile("/doc", "v1");
+  const before = await fs.lookup("/doc");
+  const names: (string | null)[] = [];
+  let wake: (() => void) | undefined;
+  const watch = fs.watch("/", {
+    recursive: true,
+    onBatch: (batch) => {
+      for (const event of batch.events) names.push(event.name);
+      wake?.();
+    },
+  });
+  cleanup.push(() => watch.close());
+  // Each probe write is followed by its own event, so seeing it proves earlier events arrived.
+  const settledThrough = async (probe: number) => {
+    await fs.writeFile("/probe", new Uint8Array([probe]));
+    while (!names.includes("probe")) {
+      await new Promise<void>((resolve) => {
+        wake = resolve;
+        setTimeout(resolve, 20);
+      });
+    }
+  };
+  await settledThrough(0);
+  names.length = 0;
+  await fs.writeFile("/doc", "v2");
+  await settledThrough(1);
+  expect(names).toEqual(["doc", "probe"]);
+  expect((await fs.lookup("/doc"))?.ino).toBe(before?.ino);
+  expect(await fs.readText("/doc")).toBe("v2");
+});
+
+test("P1 #1: a host write through a dangling symlink creates its referent", async () => {
+  const fs = realWorker();
+  await fs.mkdirp("/dir");
+  await fs.host.symlink("target", "/dir/link");
+  await fs.writeFile("/dir/link", "made");
+  expect(await fs.readText("/dir/target")).toBe("made");
+  expect(await fs.lookup("/dir/link")).toMatchObject({ kind: "symlink" });
+  await fs.host.symlink("/missing/target", "/broken");
+  expect(await rejection(fs.writeFile("/broken", "x"))).toMatchObject({ errno: Errno.ENOENT });
+});
+
+test("P1 #1: writeFileDurable resolves only for a durable commit receipt", async () => {
+  const { fs, engine } = inRealm();
+  await fs.ready();
+  await mountMemoryDisk(engine, "/disk");
+  expect(await fs.writeFileDurable("/disk/file", "kept")).toEqual({
+    path: "/disk/file",
+    durable: true,
+  });
+  expect(await fs.readText("/disk/file")).toBe("kept");
+  const volatile = await rejection(fs.writeFileDurable("/tmp/file", "lost on reload"));
+  expect(volatile).toBeInstanceOf(DurableWriteError);
+  // tmpfs cannot earn a receipt, so the refusal comes before any visible write.
+  expect(await fs.readFile("/tmp/file")).toBeUndefined();
+});
+
+test("P1 #2: conditional remove keeps a replacement made after it read the bytes", async () => {
+  const { fs, fake, engine } = inRealm();
+  const marker = encode("marker");
+  const replacement = encode("replacement");
+  await fs.writeFile("/file", marker);
+  const open = engine.openParentRootForPath.bind(engine);
+  let raced = false;
+  engine.openParentRootForPath = async (
+    ...args: Parameters<VfsEngine["openParentRootForPath"]>
+  ) => {
+    const parent = await open(...args);
+    if (raced) return parent;
+    raced = true;
+    const root = parent.parentRoot;
+    const readFile: typeof root.readFile = async (...readArgs) => {
+      const read = await root.readFile(...readArgs);
+      await fake.request({ type: "writeFile", path: "/file", bytes: replacement });
+      return read;
+    };
+    const parentRoot = new Proxy(root, {
+      get: (target, key) => {
+        if (key === "readFile") return readFile;
+        const value: unknown = Reflect.get(target, key);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    return { ...parent, parentRoot };
+  };
+  expect(await fs.remove("/file", { ifContent: marker })).toBe(false);
+  expect(await fs.readFile("/file")).toEqual(replacement);
+});
+
+test("P1 #3: dispose joins admitted host I/O before the kernel stops", async () => {
+  const { fs, engine } = inRealm();
+  await fs.writeFile("/slow", "data");
+  const held = gate();
+  const statPath = engine.statPath.bind(engine);
+  engine.statPath = async (...args: Parameters<VfsEngine["statPath"]>) => {
+    await held.promise;
+    return statPath(...args);
+  };
+  const order: string[] = [];
+  const pending = fs.stat("/slow").then((stat) => order.push(`stat:${stat?.kind}`));
+  await Bun.sleep(10);
+  const disposing = fs.dispose().then(() => order.push("disposed"));
+  await Bun.sleep(20);
+  expect(order).toEqual([]);
+  // Sealed admission: no new host work starts once disposal began.
+  expect(await rejection(fs.readFile("/slow"))).toMatchObject({ errno: 11 });
+  held.open();
+  await Promise.all([pending, disposing]);
+  expect(order).toEqual(["stat:file", "disposed"]);
+});
+
+test("P1 #3: Runtime.dispose surfaces the kernel's final sync barrier failure", async () => {
+  const Kernel = kernelWorkerClass();
+  const fake = new Kernel();
+  const runtime = runtimeWith(fake);
+  await runtime.filesystem.ready();
+  const engine = Reflect.get(fake.kernel, "engine") as VfsEngine;
+  engine.syncAll = () => Promise.reject(new Error("final barrier failed"));
+  const failure = await rejection(runtime.dispose());
+  expect(String(failure)).toContain("final barrier failed");
+  // The page guard is released: a new runtime can start.
+  const next = runtimeWith(new Kernel());
+  expect(next.disposed).toBe(false);
+});
+
+test("P1 #4: a kernel Worker crash fences every call, lane and watch", async () => {
+  const { fs, fake, engine } = inRealm();
+  await fs.ready();
+  const identity = fs.createIdentity();
+  const primary = fs.connect(identity);
+  const thread = fs.connectSibling(identity);
+  let lost = 0;
+  fs.onOwnershipLost = () => lost++;
+  const watch = fs.watch("/", {});
+  engine.statPath = () => new Promise(() => {});
+  const pending = rejection(fs.stat("/hang"));
+  await Bun.sleep(10);
+  fake.onerror?.({ message: "kernel crashed" } as ErrorEvent);
+  expect(await pending).toBeInstanceOf(VfsOwnerLostError);
+  expect(await rejection(fs.readFile("/later"))).toBeInstanceOf(VfsOwnerLostError);
+  expect(fs.ownershipLost).toBe(true);
+  expect(lost).toBe(1);
+  expect(fs.state.status).toBe("failed");
+  await watch.closed;
+  for (const lane of [primary, thread, fs.rootIdentity]) {
+    expect(Atomics.load(new Int32Array(lane.sab, 0, 64), WORD_STATE)).toBe(LaneState.OWNER_LOST);
+  }
+  fake.onerror?.({ message: "again" } as ErrorEvent);
+  expect(lost).toBe(1);
+  await fs.dispose();
+});
+
+// Opening an OPFS disk locks the process-wide OPFS handle budget, which vfs-diskfs-1a configures
+// before its first open, so this probe runs in its own process.
+const OPFS_LOST_PROBE = `
+const { OpfsExtentDisk } = await import(process.argv[1]);
+const settle = (promise) => promise.then(() => "resolved", (error) => error.errno);
+const { port1, port2 } = new MessageChannel();
+port2.onmessage = (event) => {
+  if (event.data.kind === "open") port2.postMessage({ id: event.data.id, ok: true });
+};
+const disk = await OpfsExtentDisk.open({ port: port1, dirName: "lost", incarnation: 1 });
+const pending = settle(disk.read({ extent: 0, block: 0 }, new Uint8Array(4096)));
+port1.dispatchEvent(new MessageEvent("messageerror"));
+const results = [await pending];
+results.push(await settle(disk.read({ extent: 0, block: 0 }, new Uint8Array(4096))));
+results.push(await settle(disk.close()));
+port2.close();
+console.log(JSON.stringify(results));
+`;
+
+test("P1 #4: a lost OPFS I/O worker rejects pending and later disk requests", async () => {
+  const module = new URL("../vfs/diskfs/opfs-disk.ts", import.meta.url).pathname;
+  const probe = Bun.spawn([process.execPath, "-e", OPFS_LOST_PROBE, module], {
+    stdout: "pipe",
+    stderr: "inherit",
+  });
+  const output = await new Response(probe.stdout).text();
+  expect(await probe.exited).toBe(0);
+  expect(JSON.parse(output)).toEqual([Errno.EIO, Errno.EIO, Errno.EIO]);
+});
+
+test("P1 #4: the kernel init message carries no dead machineId", async () => {
+  let config: KernelWorkerInitConfig | undefined;
+  const recorder = {
+    onmessage: null as ((event: MessageEvent) => void) | null,
+    onerror: null,
+    addEventListener() {},
+    terminate() {},
+    postMessage(message: KernelWorkerRequest) {
+      if (message.type === "init") config = message.config;
+      queueMicrotask(() =>
+        recorder.onmessage?.(
+          new MessageEvent("message", { data: { id: message.id, ok: false, message: "recorded" } }),
+        ),
+      );
+    },
+  };
+  const fs = new SharedFilesystem({
+    storage: "indexeddb",
+    worker: () => recorder as unknown as Worker,
+  });
+  await rejection(fs.ready());
+  await fs.dispose();
+  expect(config).toBeDefined();
+  expect("machineId" in config!).toBe(false);
+  // P2 #3: a persistent root still gets a volatile, sticky /tmp.
+  expect(config!.mounts[0]).toMatchObject({ at: "/", type: "diskfs", backend: "indexeddb" });
+  expect(config!.mounts.find((mount) => mount.at === "/tmp")).toEqual({
+    at: "/tmp",
+    type: "tmpfs",
+    rootMode: 0o1777,
+    createMountPoint: true,
+  });
+});
+
+test("P1 #5: lane buffers are reserved in the runtime's shared-memory ledger", async () => {
+  const Kernel = kernelWorkerClass();
+  const runtime = runtimeWith(new Kernel());
+  const lanes = () =>
+    runtime.sharedMemory.snapshot().holders.filter((holder) => holder.label === "filesystem-root")
+      .length;
+  const before = lanes();
+  expect(before).toBeGreaterThanOrEqual(1);
+  runtime.filesystem.createIdentity();
+  expect(lanes()).toBe(before + 1);
+  expect(
+    runtime.sharedMemory.snapshot().holders.find((holder) => holder.label === "filesystem-root"),
+  ).toMatchObject({ declaredBytes: 68 * 1024 });
+});
+
+test("P1 #5: thread churn retains no sibling lanes or kernel lane registrations", async () => {
+  const { fs, fake } = inRealm();
+  await fs.ready();
+  const identity = fs.createIdentity();
+  fs.connect(identity);
+  for (let i = 0; i < 24; i++) {
+    const thread = fs.connectSibling(identity);
+    await fs.drain();
+    fs.detachSibling({ ...thread });
+  }
+  await fs.drain();
+  expect((Reflect.get(fs, "siblingLanes") as Map<number, unknown>).size).toBe(0);
+  expect(laneCount(fake)).toBe(1);
+  // A process exit alone (no explicit detach) releases its lane registration.
+  const other = fs.createIdentity();
+  fs.connect(other);
+  fs.connectSibling(other);
+  await fs.drain();
+  expect(laneCount(fake)).toBe(3);
+  fs.reap(other);
+  await fs.drain();
+  expect(laneCount(fake)).toBe(1);
+  await fs.quiesce(identity);
+  expect(laneCount(fake)).toBe(0);
+});
+
+async function socketFixture() {
+  const engine = new VfsEngine();
+  await engine.mount({ at: "/", driver: new TmpfsDriver({ rootMode: 0o777 }) });
+  const root = await engine.openRoot("/");
+  await root.mkdir("scope");
+  const scope = await root.stat("scope");
+  const mountId = engine.listMounts()[0]!.id;
+  const directory = { kind: "dir_cap", root: { mountId, rootInode: scope.ino } };
+  const processTable = {
+    getProcess: () => ({ fds: { listEntries: () => [{ ofd: { resource: directory } }] } }),
+  };
+  const registry = new SocketScopeRegistry(engine, processTable as unknown as KernelProcessTable);
+  return { engine, root, registry };
+}
+
+const caller = { uid: 0, gid: 0, groups: [], pid: 7, umask: 0 };
+
+test("P1 #8: a socket scope stays bound to the authenticated directory across a rename", async () => {
+  const { engine, root, registry } = await socketFixture();
+  const { handle } = await registry.openDirHandle("/scope");
+  // Any path re-walk during admission sees the directory renamed and a decoy in its place.
+  const openRoot = engine.openRoot.bind(engine);
+  let swapped = false;
+  engine.openRoot = async (...args: Parameters<VfsEngine["openRoot"]>) => {
+    if (!swapped) {
+      swapped = true;
+      await root.rename("scope", "moved");
+      await root.mkdir("scope");
+    }
+    return openRoot(...args);
+  };
+  const { scopeId } = await registry.openScope(7, handle, caller);
+  const bound = await registry.bind(scopeId, "/listener");
+  expect(bound).toMatchObject({ name: "listener" });
+  engine.openRoot = openRoot;
+  if (!swapped) {
+    await root.rename("scope", "moved");
+    await root.mkdir("scope");
+  }
+  expect((await root.stat("moved/listener", { follow: false })).kind).toBe("socket");
+  expect(await rejection(root.stat("scope/listener"))).toMatchObject({ errno: Errno.ENOENT });
+  await registry.closeAll();
+  await root.close();
+});
+
+test("P1 #8: socket unlink keeps a replacement created after its identity check", async () => {
+  const { engine, root, registry } = await socketFixture();
+  const { handle } = await registry.openDirHandle("/scope");
+  const { scopeId } = await registry.openScope(7, handle, caller);
+  const bound = await registry.bind(scopeId, "/listener");
+  if ("error" in bound) throw new Error(`bind failed: ${bound.error}`);
+  const parent = await engine.openRoot("/scope");
+  const racing = new Proxy(parent, {
+    get: (target, key) => {
+      if (key === "stat") {
+        return async (...args: Parameters<typeof target.stat>) => {
+          const observed = await target.stat(...args);
+          await target.unlink("listener");
+          await engine.createSocketNode(encode("/scope/listener"));
+          return observed;
+        };
+      }
+      const value: unknown = Reflect.get(target, key);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  expect(await unlinkSocketEntry(racing, encode("listener"), BigInt(bound.binding.ino))).toBe(
+    false,
+  );
+  const survivor = await root.stat("scope/listener", { follow: false });
+  expect(survivor.kind).toBe("socket");
+  expect(Number(survivor.ino)).not.toBe(bound.binding.ino);
+  await parent.close();
+  await registry.closeAll();
+  await root.close();
+});
+
+async function stageText(root: RootedFilesystem, text: string) {
+  const stage = await root.stageFile();
+  await stage.write(encode(text));
+  await stage.finish();
+  return stage;
+}
+
+test("P1 #10: runtime.filesystem.root serves Spec §12 roots from the kernel Worker", async () => {
+  const Kernel = kernelWorkerClass();
+  const runtime = runtimeWith(new Kernel());
+  const root = await runtime.filesystem.root("/");
+  await root.mkdir("dir");
+  const first = await root.replaceFile("dir/file", await stageText(root, "one"), {
+    operation: "op-1",
+    durability: "visible",
+  });
+  expect(first.durability).toBe("visible");
+  const second = await root.replaceFile("dir/file", await stageText(root, "two"), {
+    operation: "op-2",
+    durability: "visible",
+    ifVersion: first.version,
+  });
+  const stale = await rejection(
+    root.replaceFile("dir/file", await stageText(root, "three"), {
+      operation: "op-3",
+      durability: "visible",
+      ifVersion: first.version,
+    }),
+  );
+  expect(stale).toBeInstanceOf(VfsErrnoError);
+  const read = await root.readFile("dir/file");
+  expect(new TextDecoder().decode(read.bytes)).toBe("two");
+  expect(read.version.file).toBe(second.version.file);
+  const names: string[] = [];
+  for await (const page of root.readdir("dir")) {
+    for (const entry of page) names.push(new TextDecoder().decode(entry.name));
+  }
+  expect(names).toEqual(["file"]);
+  const file = await root.open("dir/file", { access: "read" });
+  const into = new Uint8Array(3);
+  expect(await file.read(into, { offset: 0n })).toBe(3);
+  expect(new TextDecoder().decode(into)).toBe("two");
+  await file.close();
+  expect(await rejection(file.stat())).toMatchObject({ errno: Errno.EBADF });
+  expect((await runtime.filesystem.sync()).length).toBeGreaterThan(0);
+  await root.close();
+});
+
+test("P1 #10: durable publication returns a durable receipt and reconciles", async () => {
+  const Kernel = kernelWorkerClass();
+  const fake = new Kernel();
+  const runtime = runtimeWith(fake);
+  await runtime.filesystem.ready();
+  await mountMemoryDisk(Reflect.get(fake.kernel, "engine") as VfsEngine, "/disk");
+  const disk = await runtime.filesystem.root("/disk");
+  const published = await disk.replaceFile("saved", await stageText(disk, "kept"), {
+    operation: "op-durable",
+    durability: "durable",
+  });
+  expect(published.receipt.kind).toBe("durable");
+  expect(published.receipt.operation).toBe("op-durable");
+  expect(await runtime.filesystem.reconcile(disk.volume, "op-durable")).toMatchObject({
+    status: "committed",
+  });
+  const tmp = await runtime.filesystem.root("/tmp");
+  const refused = await rejection(
+    tmp.replaceFile("x", await stageText(tmp, "x"), { operation: "op-tmp", durability: "durable" }),
+  );
+  expect(refused).toMatchObject({ errno: Errno.ENOTSUP });
+  await tmp.close();
+  await disk.close();
+});
+
+test("P1 #10 + P2 #3: runtime.mounts lists, mounts, binds and unmounts", async () => {
+  const Kernel = kernelWorkerClass();
+  const runtime = runtimeWith(new Kernel());
+  await runtime.filesystem.ready();
+  const at = (path: string) => (info: { at: Uint8Array }) =>
+    new TextDecoder().decode(info.at) === path;
+  const tmp = runtime.mounts.list().find(at("/tmp"));
+  expect(tmp?.type).toBe("tmpfs");
+  expect(((await runtime.filesystem.stat("/tmp"))?.mode ?? 0) & 0o7777).toBe(0o1777);
+  const mounted = await runtime.mounts.mount({ at: "/mnt", type: "tmpfs", createMountPoint: true });
+  expect(runtime.mounts.list().some(at("/mnt"))).toBe(true);
+  const root = await runtime.filesystem.root("/");
+  await root.mkdir("bound");
+  await root.mkdir("source");
+  const source = await runtime.filesystem.root("/source");
+  const bound = await runtime.mounts.bind(source, "/bound", { readOnly: true });
+  expect(bound).toMatchObject({ type: "bind", readOnly: true });
+  await runtime.mounts.unmount(bound.id);
+  await runtime.mounts.unmount(mounted.id);
+  expect(runtime.mounts.list().some(at("/mnt"))).toBe(false);
+  await source.close();
+  await root.close();
+});
+
+test("P1 #10: createViewPort grants an owner-issued root to connectRuntimeView", async () => {
+  const Kernel = kernelWorkerClass();
+  const runtime = runtimeWith(new Kernel());
+  await runtime.filesystem.writeFile("/shared/note", "hello");
+  const root = await runtime.filesystem.root("/shared");
+  const view = await connectRuntimeView(
+    runtime.createViewPort({ filesystem: { root, writable: false } }),
+  );
+  const read = await view.filesystem!.readFile("note");
+  expect(new TextDecoder().decode(read.bytes)).toBe("hello");
+  view.disconnect();
+  const forged = { volume: "x" } as unknown as RootedFilesystem;
+  expect(() => runtime.createViewPort({ filesystem: { root: forged, writable: true } })).toThrow(
+    "owner-issued",
+  );
+  await root.close();
+});
+
+test("P2 #2: host paths resolve `..` after following symlinks", async () => {
+  const fs = realWorker();
+  await fs.mkdirp("/real/sub");
+  await fs.mkdirp("/a");
+  await fs.host.symlink("/real/sub", "/a/link");
+  await fs.writeFile("/a/link/../file", "canonical");
+  expect(await fs.readText("/real/file")).toBe("canonical");
+  expect(await fs.readFile("/a/file")).toBeUndefined();
+  expect(await fs.stat("/a/link/../file")).toMatchObject({ kind: "file" });
+});
+
+// Sol Round 2.
+
+/** Fake IndexedDB, Web Locks and BroadcastChannel for this test, shared by the kernel realm. */
+function withBrowserStorage() {
+  const storage = installFakeBrowserStorage();
+  cleanup.push(() => storage.restore());
+  return storage;
+}
+
+/** Whether `promise` settles within `ms`: a hang fails the assertion instead of the run. */
+async function settlesWithin(promise: Promise<unknown>, ms = 2_000): Promise<boolean> {
+  const settled = promise.then(
+    () => true,
+    () => true,
+  );
+  const timeout = Bun.sleep(ms).then(() => false);
+  return Promise.race([settled, timeout]);
+}
+
+/** Poll until `ready` holds; a condition that never comes fails the test instead of hanging it. */
+async function until(ready: () => boolean, what: string, ms = 2_000): Promise<void> {
+  const deadline = Date.now() + ms;
+  while (!ready()) {
+    if (Date.now() >= deadline) throw new Error(`Timed out waiting for ${what}`);
+    await Bun.sleep(1);
+  }
+}
+
+async function eventually<T>(attempt: () => Promise<T>, tries = 50): Promise<T> {
+  for (let i = 1; ; i++) {
+    try {
+      return await attempt();
+    } catch (error) {
+      if (i >= tries) throw error;
+      await Bun.sleep(10);
+    }
+  }
+}
+
+const diskMount = (workspace: string, at: string) =>
+  ({ at, type: "diskfs", workspace, createMountPoint: true }) as const;
+
+test("R2 P1 #1: a visible write survives an immediate unmount", async () => {
+  withBrowserStorage();
+  const runtime = runtimeWith(new (kernelWorkerClass())());
+  await runtime.filesystem.ready();
+  const mounted = await runtime.mounts.mount(diskMount("unmount-ws", "/mnt"));
+  await runtime.filesystem.writeFile("/mnt/file", "kept");
+  await runtime.mounts.unmount(mounted.id);
+  await runtime.mounts.mount(diskMount("unmount-ws", "/again"));
+  expect(await runtime.filesystem.readText("/again/file")).toBe("kept");
+});
+
+test("R2 P1 #1: a detached disk serves open files until the last one closes", async () => {
+  withBrowserStorage();
+  const runtime = runtimeWith(new (kernelWorkerClass())());
+  await runtime.filesystem.ready();
+  const mounted = await runtime.mounts.mount(diskMount("detach-ws", "/mnt"));
+  await runtime.filesystem.writeFile("/mnt/file", "held");
+  const root = await runtime.filesystem.root("/mnt");
+  const file = await root.open("file", { access: "read" });
+  await runtime.mounts.unmount(mounted.id, { detach: true });
+  const into = new Uint8Array(4);
+  expect(await file.read(into, { offset: 0n })).toBe(4);
+  expect(new TextDecoder().decode(into)).toBe("held");
+  // The detached volume still holds its disk, and with it the workspace lock.
+  const busy = await rejection(runtime.mounts.mount(diskMount("detach-ws", "/again")));
+  expect(busy).toMatchObject({ errno: Errno.EBUSY });
+  await file.close();
+  await root.close();
+  await eventually(() => runtime.mounts.mount(diskMount("detach-ws", "/again")));
+  expect(await runtime.filesystem.readText("/again/file")).toBe("held");
+});
+
+test("R2 P1 #2: an idle rooted watch never blocks drain or disposal", async () => {
+  const runtime = runtimeWith(new (kernelWorkerClass())());
+  const root = await runtime.filesystem.root("/");
+  const parked = root.watch()[Symbol.asyncIterator]().next();
+  await Bun.sleep(10);
+  expect(await settlesWithin(runtime.filesystem.drain())).toBe(true);
+  expect(await settlesWithin(runtime.dispose())).toBe(true);
+  expect(await settlesWithin(parked)).toBe(true);
+});
+
+test("R2 P1 #2: disposal cancels a startup waiting on a busy workspace", async () => {
+  const { locks } = withBrowserStorage();
+  const holder = gate();
+  void locks.request("waffle-diskfs-lock-busy-ws", {}, () => holder.promise);
+  cleanup.push(() => holder.open());
+  const Kernel = kernelWorkerClass();
+  const runtime = createRuntime({
+    mounts: [{ at: "/", type: "diskfs", workspace: "busy-ws" }],
+    workspaceOwnership: { onBusy: "wait" },
+    workers: { fs: () => new Kernel() as unknown as Worker },
+  });
+  cleanup.push(() => runtime.dispose());
+  await Bun.sleep(20);
+  expect(runtime.filesystem.state.status).toBe("opening");
+  expect(await settlesWithin(runtime.dispose())).toBe(true);
+  expect(runtime.disposed).toBe(true);
+});
+
+test("R2 P1 #3: a repeated lane detach waits for the lane's active request", async () => {
+  const { fs, fake } = inRealm();
+  await fs.ready();
+  const identity = fs.createIdentity();
+  fs.connect(identity);
+  await fs.drain();
+  const dispatcher = Reflect.get(fake.kernel, "dispatcher") as VfsKernelDispatcher;
+  const lanes = Reflect.get(dispatcher, "attached") as Map<number, { activeTask?: Promise<void> }>;
+  const active = gate();
+  lanes.get(identity.laneId)!.activeTask = active.promise;
+  const order: string[] = [];
+  const revoke = dispatcher.detachLaneSettled(identity.laneId).then(() => order.push("revoke"));
+  const quiesce = dispatcher.detachLaneSettled(identity.laneId).then(() => order.push("quiesce"));
+  await Bun.sleep(10);
+  expect(order).toEqual([]);
+  active.open();
+  await Promise.all([revoke, quiesce]);
+  expect(order).toEqual(["revoke", "quiesce"]);
+});
+
+test("R2 P1 #3: quiesce reports a kernel release failure", async () => {
+  const { fs, fake } = inRealm();
+  await fs.ready();
+  const identity = fs.createIdentity();
+  fs.connect(identity);
+  await fs.drain();
+  const processTable = Reflect.get(fake.kernel, "processTable") as KernelProcessTable;
+  processTable.exitProcess = () => Promise.reject(new Error("exit failed"));
+  expect(String(await rejection(fs.quiesce(identity)))).toContain("exit failed");
+});
+
+test("R2 P1 #4: a throwing watch callback cannot skip the crash fence", async () => {
+  const { fs, fake } = inRealm();
+  await fs.ready();
+  const lane = fs.connect(fs.createIdentity());
+  let lost = 0;
+  fs.onOwnershipLost = () => lost++;
+  const watch = fs.watch("/", {
+    onBatch: () => {
+      throw new Error("listener bug");
+    },
+  });
+  const listeners = Reflect.get(fs.host, "watchListeners") as Map<number, unknown>;
+  while (listeners.size === 0) await Bun.sleep(1);
+  fake.onerror?.({ message: "kernel crashed" } as ErrorEvent);
+  expect(fs.ownershipLost).toBe(true);
+  expect(lost).toBe(1);
+  expect(Atomics.load(new Int32Array(lane.sab, 0, 64), WORD_STATE)).toBe(LaneState.OWNER_LOST);
+  expect(await settlesWithin(watch.closed)).toBe(true);
+});
+
+// Opening an OPFS disk locks the process-wide OPFS handle budget: run in a separate process.
+const KERNEL_OPFS_LOST_PROBE = `
+const [sharedFsModule, fixtureModule] = process.argv.slice(1);
+const { SharedFilesystem } = await import(sharedFsModule);
+const { kernelWorkerClass } = await import(fixtureModule);
+const spawned = [];
+globalThis.Worker = class {
+  listeners = new Map();
+  terminated = false;
+  constructor() { spawned.push(this); }
+  addEventListener(type, listener) { this.listeners.set(type, (this.listeners.get(type) ?? []).concat(listener)); }
+  removeEventListener() {}
+  postMessage() {}
+  terminate() { this.terminated = true; }
+};
+const errorName = (error) => error.constructor.name;
+const Kernel = kernelWorkerClass();
+const fs = new SharedFilesystem({
+  storage: "opfs",
+  mounts: [{ at: "/", type: "tmpfs", rootMode: 0o755 }],
+  worker: () => new Kernel(),
+});
+await fs.ready();
+let lost = 0;
+fs.onOwnershipLost = () => lost++;
+const mounting = fs.mounts
+  .mount({ at: "/disk", type: "diskfs", workspace: "lost", createMountPoint: true })
+  .then(() => "mounted", errorName);
+while (spawned.length === 0) await new Promise((resolve) => setTimeout(resolve, 1));
+for (const listener of spawned[0].listeners.get("error") ?? []) listener(new Event("error"));
+const mount = await mounting;
+const later = await fs.stat("/").then(() => "resolved", errorName);
+const terminated = spawned[0].terminated;
+await fs.dispose();
+console.log(JSON.stringify({ mount, later, lost, ownershipLost: fs.ownershipLost, terminated }));
+process.exit(0);
+`;
+
+test("R2 P1 #4: a lost kernel-created OPFS worker fences the page runtime", async () => {
+  const sharedFs = new URL("../browser/shared-fs.ts", import.meta.url).pathname;
+  const fixture = new URL("./fixtures/runtime-kernel-worker.ts", import.meta.url).pathname;
+  const probe = Bun.spawn([process.execPath, "-e", KERNEL_OPFS_LOST_PROBE, sharedFs, fixture], {
+    stdout: "pipe",
+    stderr: "inherit",
+  });
+  const output = await new Response(probe.stdout).text();
+  expect(await probe.exited).toBe(0);
+  expect(JSON.parse(output)).toEqual({
+    mount: "VfsOwnerLostError",
+    later: "VfsOwnerLostError",
+    lost: 1,
+    ownershipLost: true,
+    terminated: true,
+  });
+});
+
+test("R2 P1 #6: a host overwrite needs write permission on the file, not its directory", async () => {
+  const { fs } = inRealm();
+  await fs.ready();
+  await fs.writeFile("/open/readonly", "v1");
+  await fs.writeFile("/sealed/writable", "v1");
+  const root = await fs.root("/");
+  await root.chmod("open/readonly", 0o444);
+  await root.chmod("sealed", 0o555);
+  const refused = await rejection(fs.writeFile("/open/readonly", "v2"));
+  expect(refused).toMatchObject({ errno: Errno.EACCES });
+  expect(await fs.readText("/open/readonly")).toBe("v1");
+  await fs.writeFile("/sealed/writable", "v2");
+  expect(await fs.readText("/sealed/writable")).toBe("v2");
+  // Creating a file still needs a writable directory.
+  expect(await rejection(fs.writeFile("/sealed/new", "x"))).toMatchObject({ errno: Errno.EACCES });
+  await root.close();
+});
+
+test("R2 P1 #7: a refused disk mount releases the workspace lock", async () => {
+  withBrowserStorage();
+  const runtime = runtimeWith(new (kernelWorkerClass())());
+  await runtime.filesystem.ready();
+  const missing = { ...diskMount("refused-ws", "/missing/sub"), createMountPoint: false };
+  const refused = await rejection(runtime.mounts.mount(missing));
+  expect(refused).toMatchObject({ errno: Errno.ENOENT });
+  const mounted = await runtime.mounts.mount(diskMount("refused-ws", "/mnt"));
+  expect(mounted.type).toBe("diskfs");
+});
+
+test("R2 P1 #8: a Spec §12 runtime mounts its workspace and hands it over on takeover", async () => {
+  withBrowserStorage();
+  const workspaces = createBrowserWorkspacesApi();
+  const workspace = await workspaces.create({ name: "main" });
+  const Kernel = kernelWorkerClass();
+  const runtime = await createRuntime({
+    mounts: [
+      { at: "/", type: "diskfs", workspace: workspace.id },
+      { at: "/tmp", type: "tmpfs", rootMode: 0o1777, createMountPoint: true },
+    ],
+    workspaceOwnership: { onBusy: "error", reloadGraceMs: 50 },
+    workers: { fs: () => new Kernel() as unknown as Worker },
+  });
+  cleanup.push(() => runtime.dispose());
+  let lost = 0;
+  runtime.filesystem.onOwnershipLost = () => lost++;
+  const root = await runtime.filesystem.root("/");
+  await root.mkdir("workspace");
+  const project = await runtime.filesystem.root("/workspace");
+  const saved = await project.replaceFile("hello.ts", await stageText(project, "hello = 1"), {
+    operation: crypto.randomUUID(),
+    durability: "durable",
+  });
+  expect(saved.receipt.kind).toBe("durable");
+  // A second owner is refused while this runtime holds the workspace.
+  const busy = await rejection(workspaces.open(workspace.id, { writable: false }));
+  expect(busy).toMatchObject({ errno: Errno.EBUSY });
+  const takeover = await workspaces.requestTakeover(workspace.id);
+  expect(takeover).toMatchObject({ status: "released", lastCommit: { kind: "durable" } });
+  expect(runtime.filesystem.ownershipLost).toBe(true);
+  expect(lost).toBe(1);
+  expect(await rejection(runtime.filesystem.stat("/workspace"))).toBeInstanceOf(VfsOwnerLostError);
+  const session = await workspaces.open(workspace.id, { writable: false });
+  const read = await session.filesystem.readFile("workspace/hello.ts");
+  expect(new TextDecoder().decode(read.bytes)).toBe("hello = 1");
+  await session.close();
+});
+
+/** A runtime whose root is the `workspace` diskfs volume, on the in-realm kernel. */
+function workspaceRuntime(
+  workspace: string,
+  workspaceOwnership: NonNullable<Parameters<typeof createRuntime>[0]>["workspaceOwnership"],
+): Runtime {
+  const Kernel = kernelWorkerClass();
+  const runtime = createRuntime({
+    mounts: [{ at: "/", type: "diskfs", workspace }],
+    workspaceOwnership,
+    workers: { fs: () => new Kernel() as unknown as Worker },
+  });
+  cleanup.push(() => runtime.dispose());
+  return runtime;
+}
+
+test("R2 P1 #8: reloadGraceMs waits for a reloading owner, then fails busy", async () => {
+  const { locks } = withBrowserStorage();
+  const unloading = gate();
+  void locks.request("waffle-diskfs-lock-reload-ws", {}, () => unloading.promise);
+  const reloaded = workspaceRuntime("reload-ws", { onBusy: "error", reloadGraceMs: 2_000 });
+  await Bun.sleep(20);
+  unloading.open();
+  await reloaded.filesystem.ready();
+  await reloaded.dispose();
+  const holder = gate();
+  void locks.request("waffle-diskfs-lock-reload-ws", {}, () => holder.promise);
+  cleanup.push(() => holder.open());
+  const refused = workspaceRuntime("reload-ws", { onBusy: "error", reloadGraceMs: 30 });
+  expect(await rejection(refused.filesystem.ready())).toMatchObject({ code: "WORKSPACE_BUSY" });
+});
+
+test("R2 P1 #8: an aborted ownership signal abandons a waiting startup", async () => {
+  const { locks } = withBrowserStorage();
+  const holder = gate();
+  void locks.request("waffle-diskfs-lock-abandon-ws", {}, () => holder.promise);
+  cleanup.push(() => holder.open());
+  const abandon = new AbortController();
+  const runtime = workspaceRuntime("abandon-ws", { onBusy: "wait", signal: abandon.signal });
+  await Bun.sleep(20);
+  abandon.abort(new Error("page left"));
+  expect(String(await rejection(runtime.filesystem.ready()))).toContain("page left");
+  expect(await settlesWithin(runtime.dispose())).toBe(true);
+});
+
+test("R2 P1 #9: retained roots and open files reject after disposal", async () => {
+  const fake = new (kernelWorkerClass())();
+  // A terminated Worker answers nothing: a call that reaches it would hang.
+  const deliver = fake.postMessage.bind(fake);
+  let terminated = false;
+  fake.terminate = () => {
+    terminated = true;
+  };
+  fake.postMessage = (message) => {
+    if (!terminated) deliver(message);
+  };
+  const runtime = runtimeWith(fake);
+  await runtime.filesystem.writeFile("/kept", "x");
+  const root = await runtime.filesystem.root("/");
+  const file = await root.open("kept", { access: "read" });
+  await runtime.dispose();
+  expect(terminated).toBe(true);
+  const stat = rejection(root.stat("/"));
+  const read = rejection(file.read(new Uint8Array(1)));
+  expect(await settlesWithin(stat, 500)).toBe(true);
+  expect(await stat).toMatchObject({ errno: Errno.EBADF });
+  expect(await read).toMatchObject({ errno: Errno.EBADF });
+});
+
+test("R2 P2 #2: a scoped socket bind with a trailing slash fails ENOTDIR", async () => {
+  const { root, registry } = await socketFixture();
+  const { handle } = await registry.openDirHandle("/scope");
+  const { scopeId } = await registry.openScope(7, handle, caller);
+  expect(await registry.bind(scopeId, "/sock/")).toEqual({ error: 54 });
+  expect(await rejection(root.stat("scope/sock"))).toMatchObject({ errno: Errno.ENOENT });
+  await registry.closeAll();
+  await root.close();
+});
+
+// Sol Round 3.
+
+/** Read `path` from a fresh read-only session of `workspace`, or the errno it fails with. */
+async function readFromSession(
+  workspaces: ReturnType<typeof createBrowserWorkspacesApi>,
+  workspace: string,
+  path: string,
+): Promise<string | number> {
+  const session = await workspaces.open(workspace, { writable: false });
+  try {
+    const read = await session.filesystem.readFile(path);
+    return new TextDecoder().decode(read.bytes);
+  } catch (error) {
+    if (error instanceof VfsErrnoError) return error.errno;
+    throw error;
+  } finally {
+    await session.close();
+  }
+}
+
+test("R3 P1 #1: disposal cancels a dynamic mount waiting on a busy workspace", async () => {
+  const { locks } = withBrowserStorage();
+  const holder = gate();
+  void locks.request("waffle-diskfs-lock-busy-mount-ws", {}, () => holder.promise);
+  cleanup.push(() => holder.open());
+  const Kernel = kernelWorkerClass();
+  const runtime = createRuntime({
+    filesystem: { storage: "memory" },
+    workspaceOwnership: { onBusy: "wait" },
+    workers: { fs: () => new Kernel() as unknown as Worker },
+  });
+  cleanup.push(() => runtime.dispose());
+  await runtime.filesystem.ready();
+  const mounting = rejection(runtime.mounts.mount(diskMount("busy-mount-ws", "/busy")));
+  await Bun.sleep(20);
+  expect(locks.held("waffle-diskfs-lock-busy-mount-ws")).toBe(true);
+  expect(await settlesWithin(runtime.dispose())).toBe(true);
+  expect(runtime.disposed).toBe(true);
+  expect(await settlesWithin(mounting)).toBe(true);
+  expect(await mounting).toMatchObject({ errno: Errno.ECANCELED });
+});
+
+test("R3 P1 #2: once takeover begins, no guest lane or RuntimeView write reaches the commit", async () => {
+  withBrowserStorage();
+  const workspaces = createBrowserWorkspacesApi();
+  const workspace = await workspaces.create({ name: "fenced" });
+  const fake = new (kernelWorkerClass())();
+  const fs = new SharedFilesystem({
+    mounts: [{ at: "/", type: "diskfs", workspace: workspace.id }],
+    worker: () => fake as unknown as Worker,
+  });
+  cleanup.push(() => fs.dispose());
+  await fs.ready();
+  const root = await fs.root("/");
+  await root.chmod(".", 0o777);
+  const lane = fs.connect(fs.createIdentity());
+  await fs.drain();
+  const guest = new VfsGuestClient({
+    laneId: lane.laneId,
+    sab: lane.sab,
+    doorbellPort: lane.port,
+    ownerEpoch: lane.ownerEpoch,
+    caller: lane.caller,
+  });
+  await guest.mkdir("/guest-before");
+  const view = await connectRuntimeView(
+    fs.createViewPort({ filesystem: { root, writable: true } }),
+  );
+  await view.filesystem!.mkdir("view-before");
+  // Both writes arrive after takeover has started and before it joins admitted work.
+  const kernel = fake.kernel;
+  const join = Reflect.get(kernel, "joinAdmitted") as () => Promise<void>;
+  let late: Promise<unknown>[] = [];
+  Reflect.set(kernel, "joinAdmitted", async () => {
+    Reflect.set(kernel, "joinAdmitted", join);
+    late = [rejection(guest.mkdir("/guest-late")), rejection(view.filesystem!.mkdir("view-late"))];
+    await Bun.sleep(20);
+    return join.call(kernel);
+  });
+  expect(await workspaces.requestTakeover(workspace.id)).toMatchObject({ status: "released" });
+  expect(fs.ownershipLost).toBe(true);
+  expect(late).toHaveLength(2);
+  expect(await settlesWithin(Promise.all(late))).toBe(true);
+  for (const refused of await Promise.all(late)) expect(refused).toBeInstanceOf(Error);
+  const session = await workspaces.open(workspace.id, { writable: false });
+  expect((await session.filesystem.stat("guest-before")).kind).toBe("directory");
+  expect((await session.filesystem.stat("view-before")).kind).toBe("directory");
+  expect(await rejection(session.filesystem.stat("guest-late"))).toMatchObject({
+    errno: Errno.ENOENT,
+  });
+  expect(await rejection(session.filesystem.stat("view-late"))).toMatchObject({
+    errno: Errno.ENOENT,
+  });
+  await session.close();
+});
+
+test("R3 P1 #3: taking over one workspace keeps visible writes on another", async () => {
+  withBrowserStorage();
+  const workspaces = createBrowserWorkspacesApi();
+  const first = await workspaces.create({ name: "first" });
+  const second = await workspaces.create({ name: "second" });
+  const Kernel = kernelWorkerClass();
+  const fs = new SharedFilesystem({
+    mounts: [
+      { at: "/", type: "diskfs", workspace: first.id },
+      { at: "/b", type: "diskfs", workspace: second.id, createMountPoint: true },
+    ],
+    worker: () => new Kernel() as unknown as Worker,
+  });
+  cleanup.push(() => fs.dispose());
+  await fs.ready();
+  for (const path of ["/", "/b"]) {
+    const root = await fs.root(path);
+    await root.chmod(".", 0o777);
+    await root.close();
+  }
+  await fs.writeFile("/a.txt", "first");
+  await fs.writeFile("/b/keep.txt", "kept");
+  expect(await workspaces.requestTakeover(first.id)).toMatchObject({ status: "released" });
+  expect(fs.ownershipLost).toBe(true);
+  expect(await readFromSession(workspaces, first.id, "a.txt")).toBe("first");
+  expect(await readFromSession(workspaces, second.id, "keep.txt")).toBe("kept");
+});
+
+test("R3 P1 #4 + R4 P2 #2: an OPFS-only owner hands its own last commit to takeover", async () => {
+  const script = new URL("./fixtures/opfs-takeover-probe.ts", import.meta.url).pathname;
+  const probe = Bun.spawn([process.execPath, script], { stdout: "pipe", stderr: "inherit" });
+  const output = await new Response(probe.stdout).text();
+  expect(await probe.exited).toBe(0);
+  const { lastCommit, ownerCommit, ...seen } = JSON.parse(output);
+  expect(seen).toEqual({
+    heldWhileMounted: true,
+    takeover: "released",
+    ownershipLost: true,
+    ioWorkerStopped: true,
+    heldAfterTakeover: false,
+    indexedDbOpened: [],
+  });
+  expect(ownerCommit).toMatchObject({ kind: "durable", volume: "diskfs:opfs-only-ws" });
+  expect(lastCommit).toEqual(ownerCommit);
+});
+
+test("R3 P1 #5: a normal unmount does not wait on a detached bind's open file", async () => {
+  withBrowserStorage();
+  const runtime = runtimeWith(new (kernelWorkerClass())());
+  await runtime.filesystem.ready();
+  const mounted = await runtime.mounts.mount(diskMount("bind-ws", "/m"));
+  await runtime.filesystem.writeFile("/m/file", "bound");
+  await runtime.filesystem.mkdirp("/b");
+  const source = await runtime.filesystem.root("/m");
+  const bound = await runtime.mounts.bind(source, "/b", { readOnly: false });
+  await source.close();
+  const viaBind = await runtime.filesystem.root("/b");
+  const file = await viaBind.open("file", { access: "read" });
+  await runtime.mounts.unmount(bound.id, { detach: true });
+  expect(await settlesWithin(runtime.mounts.unmount(mounted.id))).toBe(true);
+  expect(runtime.mounts.list().some((info) => info.id === mounted.id)).toBe(false);
+  const into = new Uint8Array(5);
+  expect(await file.read(into, { offset: 0n })).toBe(5);
+  expect(new TextDecoder().decode(into)).toBe("bound");
+  // The open file still holds the disk, and with it the workspace lock.
+  const busy = await rejection(runtime.mounts.mount(diskMount("bind-ws", "/again")));
+  expect(busy).toMatchObject({ errno: Errno.EBUSY });
+  await file.close();
+  await viaBind.close();
+  await eventually(() => runtime.mounts.mount(diskMount("bind-ws", "/again")));
+  expect(await runtime.filesystem.readText("/again/file")).toBe("bound");
+});
+
+test("R3 P2: filesystemBudget accepts only the enforced tmpfsBytes", async () => {
+  // @ts-expect-error Budgets the kernel does not enforce are not accepted.
+  const unenforced: Parameters<typeof createRuntime>[0] = { filesystemBudget: { cleanBytes: 1 } };
+  expect(unenforced).toBeDefined();
+  const Kernel = kernelWorkerClass();
+  const runtime = createRuntime({
+    filesystemBudget: { tmpfsBytes: 128 * 1024 },
+    workers: { fs: () => new Kernel() as unknown as Worker },
+  });
+  cleanup.push(() => runtime.dispose());
+  await runtime.filesystem.writeFile("/small", new Uint8Array(32 * 1024));
+  const refused = await rejection(runtime.filesystem.writeFile("/big", new Uint8Array(256 * 1024)));
+  expect(refused).toBeInstanceOf(VfsErrnoError);
+  expect(await runtime.filesystem.stat("/big")).toBeUndefined();
+});
+
+// Sol Round 4.
+
+interface MountedDisk {
+  readonly workspace: string;
+  readonly driver: DiskfsDriver;
+  readonly closeDisk: () => Promise<void>;
+}
+
+/** A diskfs-rooted runtime on the in-realm kernel, its root opened to every guest user. */
+async function workspaceFilesystem(
+  mounts: SharedFilesystemOptions["mounts"],
+  options: SharedFilesystemOptions = {},
+  kernel: KernelWorkerFakeOptions = {},
+) {
+  const fake = new (kernelWorkerClass(kernel))();
+  const fs = new SharedFilesystem({ ...options, mounts, worker: () => fake as unknown as Worker });
+  cleanup.push(() => fs.dispose());
+  await fs.ready();
+  const root = await fs.root("/");
+  await root.chmod(".", 0o777);
+  await root.close();
+  return { fs, fake, mounted: Reflect.get(fake.kernel, "mountedDisks") as MountedDisk[] };
+}
+
+function guestOf(fs: SharedFilesystem): VfsGuestClient {
+  const lane = fs.connect(fs.createIdentity());
+  return new VfsGuestClient({
+    laneId: lane.laneId,
+    sab: lane.sab,
+    doorbellPort: lane.port,
+    ownerEpoch: lane.ownerEpoch,
+    caller: lane.caller,
+  });
+}
+
+test("R4 P1 #1: takeover unwinds a mount waiting on a lock and a guest blocked in flock", async () => {
+  const { locks } = withBrowserStorage();
+  const workspaces = createBrowserWorkspacesApi();
+  const workspace = await workspaces.create({ name: "blocked" });
+  const holder = gate();
+  void locks.request("waffle-diskfs-lock-elsewhere-ws", {}, () => holder.promise);
+  cleanup.push(() => holder.open());
+  const { fs } = await workspaceFilesystem([{ at: "/", type: "diskfs", workspace: workspace.id }], {
+    workspaceOwnership: { onBusy: "wait" },
+  });
+  const [holding, waiting] = [guestOf(fs), guestOf(fs)];
+  await fs.drain();
+  const held = await holding.open("/lock", { access: "readwrite", create: true });
+  const contended = await waiting.open("/lock", { access: "readwrite" });
+  await holding.flock(held, "exclusive");
+  const blocked = rejection(waiting.flock(contended, "exclusive"));
+  const mounting = rejection(fs.mounts.mount(diskMount("elsewhere-ws", "/elsewhere")));
+  await Bun.sleep(20);
+  expect(locks.held("waffle-diskfs-lock-elsewhere-ws")).toBe(true);
+  const takeover = workspaces.requestTakeover(workspace.id, { timeoutMs: 1_000 });
+  expect(await takeover).toMatchObject({ status: "released", lastCommit: { kind: "durable" } });
+  expect(fs.ownershipLost).toBe(true);
+  expect(await settlesWithin(mounting)).toBe(true);
+  expect(await mounting).toMatchObject({ errno: Errno.ECANCELED });
+  expect(await settlesWithin(blocked)).toBe(true);
+  expect(await readFromSession(workspaces, workspace.id, "lock")).toBe("");
+});
+
+test("R4 P1 #1: a failed takeover commit reopens host and guest admission", async () => {
+  withBrowserStorage();
+  const workspaces = createBrowserWorkspacesApi();
+  const workspace = await workspaces.create({ name: "kept" });
+  const { fs, fake, mounted } = await workspaceFilesystem([
+    { at: "/", type: "diskfs", workspace: workspace.id },
+  ]);
+  const guest = guestOf(fs);
+  await fs.drain();
+  const { driver } = mounted[0]!;
+  const sync = driver.sync.bind(driver);
+  driver.sync = () => {
+    driver.sync = sync;
+    return Promise.reject(new VfsErrnoError(Errno.EIO, "commit failed"));
+  };
+  expect(await workspaces.requestTakeover(workspace.id, { timeoutMs: 500 })).toEqual({
+    status: "busy",
+    reason: "flush-failed",
+  });
+  expect((Reflect.get(fake.kernel, "takeover") as WorkspaceTakeover).takenOver).toBe(false);
+  expect(fs.ownershipLost).toBe(false);
+  await fs.writeFile("/host.txt", "host");
+  await guest.mkdir("/guest-dir");
+  expect(await fs.readText("/host.txt")).toBe("host");
+  expect((await fs.stat("/guest-dir"))?.kind).toBe("dir");
+  // The same runtime can still hand its workspace over.
+  expect(await workspaces.requestTakeover(workspace.id)).toMatchObject({ status: "released" });
+  expect(await readFromSession(workspaces, workspace.id, "host.txt")).toBe("host");
+});
+
+test("R4 P1 #1: a disk that fails to close still reports the loss, never a silent seal", async () => {
+  withBrowserStorage();
+  const workspaces = createBrowserWorkspacesApi();
+  const workspace = await workspaces.create({ name: "close-fails" });
+  const { fs, mounted } = await workspaceFilesystem([
+    { at: "/", type: "diskfs", workspace: workspace.id },
+  ]);
+  let lost = 0;
+  fs.onOwnershipLost = () => lost++;
+  const disk = mounted[0]!;
+  mounted[0] = {
+    ...disk,
+    closeDisk: async () => {
+      await disk.closeDisk();
+      throw new VfsErrnoError(Errno.EIO, "close failed");
+    },
+  };
+  await workspaces.requestTakeover(workspace.id, { timeoutMs: 500 });
+  expect(lost).toBe(1);
+  expect(fs.ownershipLost).toBe(true);
+  expect(await rejection(fs.stat("/"))).toBeInstanceOf(VfsOwnerLostError);
+});
+
+test("R4 P1 #2: concurrent takeovers report the loss only after every disk closes", async () => {
+  const { idb } = withBrowserStorage();
+  const workspaces = createBrowserWorkspacesApi();
+  const first = await workspaces.create({ name: "first" });
+  const second = await workspaces.create({ name: "second" });
+  const { fs, mounted } = await workspaceFilesystem([
+    { at: "/", type: "diskfs", workspace: first.id },
+    { at: "/b", type: "diskfs", workspace: second.id, createMountPoint: true },
+  ]);
+  // Takeover closes the last-mounted disk first; hold that close open.
+  const closing = gate();
+  const index = mounted.findIndex((disk) => disk.workspace === second.id);
+  const slow = mounted[index]!;
+  let closeStarted = false;
+  mounted[index] = {
+    ...slow,
+    closeDisk: async () => {
+      closeStarted = true;
+      await closing.promise;
+      await slow.closeDisk();
+    },
+  };
+  const takeovers = Promise.all([
+    workspaces.requestTakeover(first.id),
+    workspaces.requestTakeover(second.id),
+  ]);
+  while (!closeStarted) await Bun.sleep(1);
+  await Bun.sleep(20);
+  expect(fs.ownershipLost).toBe(false);
+  closing.open();
+  const [firstResult, secondResult] = await takeovers;
+  expect(fs.ownershipLost).toBe(true);
+  expect(firstResult).toMatchObject({
+    status: "released",
+    lastCommit: { kind: "durable", volume: `diskfs:${first.id}` },
+  });
+  expect(secondResult).toMatchObject({
+    status: "released",
+    lastCommit: { kind: "durable", volume: `diskfs:${second.id}` },
+  });
+  // The retired runtime owns nothing now: only the workspace's new owner answers, over the
+  // channel, so the requester never opens the disk itself.
+  await workspaces.open(first.id);
+  const opens = idb.opened.length;
+  const later = await workspaces.requestTakeover(first.id);
+  expect(later).toMatchObject({ status: "released", lastCommit: { volume: first.id } });
+  expect(idb.opened.slice(opens)).toEqual([]);
+});
+
+test("R4 P1 #3: takeover commits a write made through a detached volume's open file", async () => {
+  withBrowserStorage();
+  const workspaces = createBrowserWorkspacesApi();
+  const first = await workspaces.create({ name: "first" });
+  const second = await workspaces.create({ name: "second" });
+  const { fs } = await workspaceFilesystem([
+    { at: "/", type: "diskfs", workspace: first.id },
+    { at: "/b", type: "diskfs", workspace: second.id, createMountPoint: true },
+  ]);
+  const detached = await fs.root("/b");
+  const file = await detached.open("detached.txt", { access: "write", create: true });
+  const mount = fs.mounts.list().find((info) => new TextDecoder().decode(info.at) === "/b");
+  await fs.mounts.unmount(mount!.id, { detach: true });
+  expect(await file.write(encode("survived"), { offset: 0n })).toBe(8);
+  expect(await workspaces.requestTakeover(first.id)).toMatchObject({ status: "released" });
+  expect(await readFromSession(workspaces, second.id, "detached.txt")).toBe("survived");
+});
+
+const NO_WAIT_ASYNC_PROBE = `
+Reflect.deleteProperty(Atomics, "waitAsync");
+const [sharedFsModule, fixtureModule, guestModule] = process.argv.slice(1);
+const { SharedFilesystem } = await import(sharedFsModule);
+const { kernelWorkerClass } = await import(fixtureModule);
+const { VfsGuestClient } = await import(guestModule);
+const Kernel = kernelWorkerClass();
+const fs = new SharedFilesystem({ storage: "memory", worker: () => new Kernel() });
+await fs.ready();
+const lane = fs.connect(fs.createIdentity());
+await fs.drain();
+const guest = new VfsGuestClient({
+  laneId: lane.laneId,
+  sab: lane.sab,
+  doorbellPort: lane.port,
+  ownerEpoch: lane.ownerEpoch,
+  caller: lane.caller,
+});
+await guest.mkdir("/tmp/made");
+const made = (await guest.stat("/tmp/made")).kind;
+await fs.dispose();
+console.log(JSON.stringify({ waitAsync: typeof Atomics.waitAsync, made }));
+process.exit(0);
+`;
+
+test("R4 P2 #1: async guest calls poll a timer where Atomics.waitAsync is missing", async () => {
+  const modules = [
+    "../browser/shared-fs.ts",
+    "./fixtures/runtime-kernel-worker.ts",
+    "../vfs/transport/guest-client.ts",
+  ].map((path) => new URL(path, import.meta.url).pathname);
+  const probe = Bun.spawn([process.execPath, "-e", NO_WAIT_ASYNC_PROBE].concat(modules), {
+    stdout: "pipe",
+    stderr: "inherit",
+  });
+  const output = await new Response(probe.stdout).text();
+  expect(await probe.exited).toBe(0);
+  expect(JSON.parse(output)).toEqual({ waitAsync: "undefined", made: "directory" });
+});
+
+// Sol Round 5.
+
+/** Replace `mounted`'s disk close for `workspace`; `before` runs first and may hold it open. */
+function holdClose(
+  mounted: MountedDisk[],
+  workspace: string,
+  before: () => Promise<void>,
+): { readonly disk: MountedDisk; readonly closed: () => boolean } {
+  const index = mounted.findIndex((disk) => disk.workspace === workspace);
+  const disk = mounted[index]!;
+  let closed = false;
+  mounted[index] = {
+    ...disk,
+    closeDisk: async () => {
+      await before();
+      await disk.closeDisk();
+      closed = true;
+    },
+  };
+  return { disk, closed: () => closed };
+}
+
+/** Log every message posted on any BroadcastChannel, after the post succeeds. */
+function recordPosts(timeline: string[]): void {
+  const prototype = BroadcastChannel.prototype;
+  const post = prototype.postMessage;
+  prototype.postMessage = function (this: BroadcastChannel, message: unknown) {
+    post.call(this, message);
+    timeline.push(`posted ${(message as { readonly kind: string }).kind}`);
+  };
+  cleanup.push(() => {
+    prototype.postMessage = post;
+  });
+}
+
+test("R5 P1 #1: every joined takeover receipt is posted before the page hears of the loss", async () => {
+  withBrowserStorage();
+  const timeline: string[] = [];
+  recordPosts(timeline);
+  const workspaces = createBrowserWorkspacesApi();
+  const first = await workspaces.create({ name: "first" });
+  const second = await workspaces.create({ name: "second" });
+  const { fs, mounted } = await workspaceFilesystem(
+    [
+      { at: "/", type: "diskfs", workspace: first.id },
+      { at: "/b", type: "diskfs", workspace: second.id, createMountPoint: true },
+    ],
+    {},
+    { onStop: () => timeline.push("worker stopped") },
+  );
+  fs.onOwnershipLost = () => timeline.push("owner lost");
+  // Both requests join one retirement: hold its first disk close until both are posted.
+  const closing = gate();
+  holdClose(mounted, second.id, () => closing.promise);
+  const takeovers = Promise.all([
+    workspaces.requestTakeover(first.id),
+    workspaces.requestTakeover(second.id),
+  ]);
+  while (timeline.filter((entry) => entry === "posted takeover-request").length < 2) {
+    await Bun.sleep(1);
+  }
+  // Let the kernel receive both requests before the retirement can finish.
+  await Bun.sleep(20);
+  closing.open();
+  const [firstResult, secondResult] = await takeovers;
+  expect(firstResult).toMatchObject({
+    status: "released",
+    lastCommit: { volume: `diskfs:${first.id}` },
+  });
+  expect(secondResult).toMatchObject({
+    status: "released",
+    lastCommit: { volume: `diskfs:${second.id}` },
+  });
+  expect(fs.ownershipLost).toBe(true);
+  expect(timeline.filter((entry) => entry === "posted takeover-ack")).toHaveLength(2);
+  expect(timeline.filter((entry) => entry !== "posted takeover-ack")).toEqual([
+    "posted takeover-request",
+    "posted takeover-request",
+    "posted takeover-released",
+    "posted takeover-released",
+    "worker stopped",
+    "owner lost",
+  ]);
+  expect(timeline.lastIndexOf("posted takeover-ack")).toBeLessThan(
+    timeline.indexOf("posted takeover-released"),
+  );
+});
+
+test("R5 P1 #2: a requester waits for its receipt while the owner's other disk still closes", async () => {
+  const { idb } = withBrowserStorage();
+  const workspaces = createBrowserWorkspacesApi();
+  const first = await workspaces.create({ name: "first" });
+  const second = await workspaces.create({ name: "second" });
+  // Takeover closes the last-mounted disk first: `first` is free while `second` still closes.
+  const { fs, mounted } = await workspaceFilesystem([
+    { at: "/", type: "diskfs", workspace: second.id },
+    { at: "/a", type: "diskfs", workspace: first.id, createMountPoint: true },
+  ]);
+  const slow = holdClose(mounted, second.id, () => Bun.sleep(200));
+  const opens = idb.opened.length;
+  const result = await workspaces.requestTakeover(first.id, { timeoutMs: 2_000 });
+  expect(slow.closed()).toBe(true);
+  expect(result).toMatchObject({
+    status: "released",
+    lastCommit: { kind: "durable", volume: `diskfs:${first.id}` },
+  });
+  // The owner's receipt answered: the requester never opened the disk to commit it again.
+  expect(idb.opened.slice(opens)).toEqual([]);
+  expect(fs.ownershipLost).toBe(true);
+});
+
+test("R5 P1 #3: disposal joins a takeover under way before it closes the channel", async () => {
+  withBrowserStorage();
+  const workspaces = createBrowserWorkspacesApi();
+  const workspace = await workspaces.create({ name: "disposed" });
+  const { fs, mounted } = await workspaceFilesystem([
+    { at: "/", type: "diskfs", workspace: workspace.id },
+  ]);
+  const closing = gate();
+  let closeStarted = false;
+  const slow = holdClose(mounted, workspace.id, () => {
+    closeStarted = true;
+    return closing.promise;
+  });
+  const takeover = workspaces.requestTakeover(workspace.id, { timeoutMs: 2_000 });
+  while (!closeStarted) await Bun.sleep(1);
+  const disposed = fs.dispose().then(slow.closed);
+  await Bun.sleep(20);
+  closing.open();
+  // Disposal ended only after the takeover's disk close finished.
+  expect(await disposed).toBe(true);
+  expect(await takeover).toMatchObject({
+    status: "released",
+    lastCommit: { kind: "durable", volume: `diskfs:${workspace.id}` },
+  });
+});
+
+test("R5 P2 #1: a detached volume released before takeover hands over its final commit", async () => {
+  withBrowserStorage();
+  const workspaces = createBrowserWorkspacesApi();
+  const first = await workspaces.create({ name: "first" });
+  const second = await workspaces.create({ name: "second" });
+  const { fs, mounted } = await workspaceFilesystem([
+    { at: "/", type: "diskfs", workspace: first.id },
+    { at: "/b", type: "diskfs", workspace: second.id, createMountPoint: true },
+  ]);
+  // Hold the released driver's disk close: its workspace lock stays held meanwhile.
+  const disk = mounted.find((entry) => entry.workspace === second.id)!;
+  const extents = Reflect.get(disk.driver, "disk") as { close(): Promise<void> };
+  const closeExtents = extents.close.bind(extents);
+  const closing = gate();
+  let closeStarted = false;
+  extents.close = async () => {
+    closeStarted = true;
+    await closing.promise;
+    await closeExtents();
+  };
+  const detached = await fs.root("/b");
+  const file = await detached.open("detached.txt", { access: "write", create: true });
+  const mount = fs.mounts.list().find((info) => new TextDecoder().decode(info.at) === "/b");
+  await fs.mounts.unmount(mount!.id, { detach: true });
+  expect(await file.write(encode("final"), { offset: 0n })).toBe(5);
+  // The last reference releases the driver; its disk close is held open.
+  await file.close();
+  // Closing the last reference releases the driver and waits for its disk to close.
+  const lastReference = detached.close();
+  while (!closeStarted) await Bun.sleep(1);
+  expect(disk.driver.isReleased).toBe(true);
+  const takeover = workspaces.requestTakeover(second.id, { timeoutMs: 2_000 });
+  await Bun.sleep(20);
+  closing.open();
+  await lastReference;
+  expect(await takeover).toEqual({
+    status: "released",
+    lastCommit: disk.driver.releaseReceipt!,
+  });
+  expect(disk.driver.releaseReceipt).toMatchObject({ volume: `diskfs:${second.id}` });
+  expect(await readFromSession(workspaces, second.id, "detached.txt")).toBe("final");
+});
+
+// Sol Round 6.
+
+type AttachDiskfs = (spec: unknown, driver: DiskfsDriver) => Promise<unknown>;
+
+/** Hold the kernel's next diskfs mount after it took its workspace lock, before it attaches. */
+function holdAttach(kernel: object, onAttach: (driver: DiskfsDriver) => void = () => {}) {
+  const attach = Reflect.get(kernel, "attachDiskfs") as AttachDiskfs;
+  const attaching = gate();
+  const resume = gate();
+  Reflect.set(kernel, "attachDiskfs", async (spec: unknown, driver: DiskfsDriver) => {
+    Reflect.deleteProperty(kernel, "attachDiskfs");
+    attaching.open();
+    await resume.promise;
+    onAttach(driver);
+    return attach.call(kernel, spec, driver);
+  });
+  cleanup.push(() => resume.open());
+  return { attaching: attaching.promise, resume: resume.open };
+}
+
+const responderOf = (kernel: object) => Reflect.get(kernel, "takeover") as WorkspaceTakeover;
+
+test("R6 P1 #1: a mount that finishes while takeover drains must commit before any disk closes", async () => {
+  withBrowserStorage();
+  const workspaces = createBrowserWorkspacesApi();
+  const first = await workspaces.create({ name: "first" });
+  const late = await workspaces.create({ name: "late" });
+  const { fs, fake, mounted } = await workspaceFilesystem([
+    { at: "/", type: "diskfs", workspace: first.id },
+  ]);
+  const kernel = fake.kernel;
+  // The late disk's commit fails only while a takeover retires the runtime.
+  const held = holdAttach(kernel, (driver) => {
+    const sync = driver.sync.bind(driver);
+    driver.sync = (through) =>
+      responderOf(kernel).takenOver
+        ? Promise.reject(new VfsErrnoError(Errno.EIO, "late commit failed"))
+        : sync(through);
+  });
+  const mounting = fs.mounts.mount(diskMount(late.id, "/late"));
+  await held.attaching;
+  const takeover = workspaces.requestTakeover(first.id, { timeoutMs: 1_000 });
+  // The retirement has taken its disk snapshot; only now does the mount finish.
+  while (!responderOf(kernel).takenOver) await Bun.sleep(1);
+  held.resume();
+  expect(await takeover).toEqual({ status: "busy", reason: "flush-failed" });
+  await mounting;
+  // The failed commit aborted the takeover before any disk closed: both stay mounted.
+  expect(responderOf(kernel).takenOver).toBe(false);
+  expect(fs.ownershipLost).toBe(false);
+  expect(mounted.map((disk) => disk.workspace)).toEqual([first.id, late.id]);
+  const lateRoot = await fs.root("/late");
+  await lateRoot.chmod(".", 0o777);
+  await lateRoot.close();
+  await fs.writeFile("/late/kept.txt", "kept");
+  await fs.writeFile("/kept.txt", "kept");
+  expect(await fs.readText("/late/kept.txt")).toBe("kept");
+  expect(await fs.readText("/kept.txt")).toBe("kept");
+});
+
+test("R6 P1 #2: disposal joins no takeover request that arrives while its watches close", async () => {
+  withBrowserStorage();
+  const timeline: string[] = [];
+  recordPosts(timeline);
+  const workspaces = createBrowserWorkspacesApi();
+  const workspace = await workspaces.create({ name: "disposing" });
+  const { fs, fake } = await workspaceFilesystem([
+    { at: "/", type: "diskfs", workspace: workspace.id },
+  ]);
+  const remote = Reflect.get(fake.kernel, "remote") as { closeWatches(): Promise<void> };
+  const closeWatches = remote.closeWatches.bind(remote);
+  const watchesClosing = gate();
+  const holdWatches = gate();
+  remote.closeWatches = async () => {
+    remote.closeWatches = closeWatches;
+    watchesClosing.open();
+    await holdWatches.promise;
+    return closeWatches();
+  };
+  const disposed = fs.dispose();
+  await watchesClosing.promise;
+  const takeover = workspaces.requestTakeover(workspace.id, { timeoutMs: 500 });
+  await Bun.sleep(20);
+  holdWatches.open();
+  await disposed;
+  // Disposal freed the workspace itself; the request found it idle.
+  expect(await takeover).toMatchObject({ status: "released" });
+  expect(responderOf(fake.kernel).takenOver).toBe(false);
+  expect(timeline).toEqual(["posted takeover-request"]);
+});
+
+test("R6 P1 #2: a disposing kernel joins no new request to the retirement under way", async () => {
+  withBrowserStorage();
+  const timeline: string[] = [];
+  recordPosts(timeline);
+  const workspaces = createBrowserWorkspacesApi();
+  const workspace = await workspaces.create({ name: "retiring" });
+  const { fs, fake, mounted } = await workspaceFilesystem([
+    { at: "/", type: "diskfs", workspace: workspace.id },
+  ]);
+  // Hold the driver's disk close: the workspace lock stays held while the retirement closes it.
+  const extents = Reflect.get(mounted[0]!.driver, "disk") as { close(): Promise<void> };
+  const closeExtents = extents.close.bind(extents);
+  const closing = gate();
+  // Teardown disposes the runtime too: a failed wait must not leave its disk close held.
+  cleanup.push(() => closing.open());
+  let closeStarted = false;
+  extents.close = async () => {
+    closeStarted = true;
+    await closing.promise;
+    await closeExtents();
+  };
+  const joined = workspaces.requestTakeover(workspace.id, { timeoutMs: 2_000 });
+  await until(() => closeStarted, "the retirement to close the disk");
+  const disposed = fs.dispose();
+  await until(() => Reflect.get(responderOf(fake.kernel), "closing"), "disposal to fence takeover");
+  const late = workspaces.requestTakeover(workspace.id, { timeoutMs: 300 });
+  const requests = () => timeline.filter((entry) => entry === "posted takeover-request").length;
+  await until(() => requests() >= 2, "the second takeover request");
+  await Bun.sleep(20);
+  closing.open();
+  await disposed;
+  expect(await joined).toMatchObject({
+    status: "released",
+    lastCommit: { kind: "durable", volume: `diskfs:${workspace.id}` },
+  });
+  expect(await late).toMatchObject({ status: "released" });
+  // Only the request joined before disposal began heard from the retiring kernel.
+  expect(timeline.filter((entry) => entry === "posted takeover-released")).toHaveLength(1);
+});
+
+test("R6 P1 #2: a mount that finishes during disposal starts no takeover responder", async () => {
+  const { channels } = withBrowserStorage();
+  const fake = new (kernelWorkerClass())();
+  const fs = new SharedFilesystem({ storage: "memory", worker: () => fake as unknown as Worker });
+  cleanup.push(() => fs.dispose());
+  await fs.ready();
+  const kernel = fake.kernel;
+  const held = holdAttach(kernel);
+  const mounting = fs.mounts.mount(diskMount("disposing-mount-ws", "/late"));
+  await held.attaching;
+  // The page drains before it disposes; the kernel's own disposal must hold without that.
+  const disposed = kernel.dispose();
+  held.resume();
+  expect(await settlesWithin(disposed)).toBe(true);
+  expect(await settlesWithin(mounting)).toBe(true);
+  expect(responderOf(kernel)).toBeUndefined();
+  expect(channels.get(WORKSPACE_TAKEOVER_CHANNEL)?.size ?? 0).toBe(0);
+});
+
+test("R6 P2 #2: a driver whose root publication faulted leaves no release receipt", async () => {
+  const disk = new FaultingMemoryDisk();
+  const driver = await DiskfsDriver.open(disk, { formatIfEmpty: true, uid: 1000, gid: 1000 });
+  const engine = new VfsEngine();
+  await engine.mount({ at: "/", driver });
+  const root = await engine.openRoot("/");
+  const file = await root.open("unpublished.txt", { access: "write", create: true });
+  await file.write(encode("unpublished"));
+  await file.close();
+  // The root write may have reached the disk before its flush failed.
+  disk.faults.failMetaFlush = true;
+  expect(await rejection(driver.sync(0n))).toMatchObject({ errno: Errno.EIO });
+  await root.close();
+  await driver.release();
+  expect(driver.isReleased).toBe(true);
+  expect(driver.releaseReceipt).toBeUndefined();
+});
+
+test("R6 P2 #3: an owner's busy reply after its volume came free declines the takeover", async () => {
+  withBrowserStorage();
+  const workspaces = createBrowserWorkspacesApi();
+  const first = await workspaces.create({ name: "first" });
+  const second = await workspaces.create({ name: "second" });
+  // Takeover closes the last-mounted disk first: `first` is free while `second` still closes.
+  const { fs, mounted } = await workspaceFilesystem([
+    { at: "/", type: "diskfs", workspace: second.id },
+    { at: "/a", type: "diskfs", workspace: first.id, createMountPoint: true },
+  ]);
+  const index = mounted.findIndex((disk) => disk.workspace === second.id);
+  const failing = mounted[index]!;
+  mounted[index] = {
+    ...failing,
+    closeDisk: async () => {
+      await Bun.sleep(200);
+      await failing.closeDisk();
+      throw new VfsErrnoError(Errno.EIO, "close failed");
+    },
+  };
+  const result = await workspaces.requestTakeover(first.id, { timeoutMs: 2_000 });
+  expect(result).toEqual({ status: "busy", reason: "flush-failed" });
+  expect(fs.ownershipLost).toBe(true);
+});
+
+// Sol Round 7.
+
+test("R7 P2 #1: a mount that finishes while takeover quiesces answers a request for its workspace", async () => {
+  withBrowserStorage();
+  const timeline: string[] = [];
+  recordPosts(timeline);
+  const workspaces = createBrowserWorkspacesApi();
+  const first = await workspaces.create({ name: "first" });
+  const late = await workspaces.create({ name: "late" });
+  const blocker = await workspaces.create({ name: "blocker" });
+  const { fs, fake } = await workspaceFilesystem([
+    { at: "/", type: "diskfs", workspace: first.id },
+  ]);
+  const kernel = fake.kernel;
+  // The late disk's commit fails only while a takeover retires the runtime.
+  const lateHeld = holdAttach(kernel, (driver) => {
+    const sync = driver.sync.bind(driver);
+    driver.sync = (through) =>
+      responderOf(kernel).takenOver
+        ? Promise.reject(new VfsErrnoError(Errno.EIO, "late commit failed"))
+        : sync(through);
+  });
+  const lateMount = fs.mounts.mount(diskMount(late.id, "/late"));
+  await lateHeld.attaching;
+  // A second admitted mount keeps quiescing after the late mount finished.
+  const blockerHeld = holdAttach(kernel);
+  const blockerMount = fs.mounts.mount(diskMount(blocker.id, "/blocker"));
+  await blockerHeld.attaching;
+  const takeover = workspaces.requestTakeover(first.id, { timeoutMs: 1_000 });
+  await until(() => responderOf(kernel).takenOver, "the retirement to begin");
+  lateHeld.resume();
+  await lateMount;
+  const lateTakeover = workspaces.requestTakeover(late.id, { timeoutMs: 500 });
+  const requests = () => timeline.filter((entry) => entry === "posted takeover-request").length;
+  await until(() => requests() >= 2, "the late workspace's takeover request");
+  await Bun.sleep(20);
+  blockerHeld.resume();
+  await blockerMount;
+  // The late workspace joined the retirement, so its requester hears the failed commit.
+  expect(await lateTakeover).toEqual({ status: "busy", reason: "flush-failed" });
+  expect(await takeover).toEqual({ status: "busy", reason: "flush-failed" });
+  expect(responderOf(kernel).takenOver).toBe(false);
+  expect(fs.ownershipLost).toBe(false);
+});
+
+/** An in-memory coordination bus delivering each post to every subscriber on a later task. */
+function coordinationBus() {
+  const listeners = new Set<(message: CoordinationMessage) => void>();
+  const deliver = (message: CoordinationMessage) => {
+    for (const listener of Array.from(listeners)) listener(message);
+  };
+  const post = (message: CoordinationMessage) => setTimeout(deliver, 0, message);
+  return {
+    post,
+    channel: {
+      postMessage: post,
+      subscribe(listener: (message: CoordinationMessage) => void) {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+      close() {},
+    },
+  };
+}
+
+const receiptOnWire = (commit: bigint) => ({
+  volume: "vol",
+  commit: commit.toString(),
+  throughMutation: commit.toString(),
+});
+
+/** Run `onRetry(requestId, probe)` on each probe after the first EBUSY triggers a takeover request. */
+function scriptedProbe(
+  bus: ReturnType<typeof coordinationBus>,
+  onRetry: (requestId: string, probe: number) => Promise<void>,
+): () => Promise<void> {
+  let requestId: string | undefined;
+  bus.channel.subscribe((message) => {
+    if (message.kind === "takeover-request") requestId = message.requestId;
+  });
+  let probes = 0;
+  return async () => {
+    probes += 1;
+    if (probes === 1) throw new VfsErrnoError(Errno.EBUSY, "held");
+    await until(() => requestId !== undefined, "the takeover request");
+    return onRetry(requestId!, probes);
+  };
+}
+
+/**
+ * Answer the next takeover request with `replies` while the requester's free probe is pending,
+ * and optional `afterProbe` messages once `probeFree` has returned.
+ */
+function repliesDuringProbe(
+  bus: ReturnType<typeof coordinationBus>,
+  replies: (requestId: string) => readonly CoordinationMessage[],
+  afterProbe?: (requestId: string) => readonly CoordinationMessage[],
+): () => Promise<void> {
+  return scriptedProbe(bus, async (id) => {
+    for (const reply of replies(id)) bus.post(reply);
+    await Bun.sleep(20);
+    if (!afterProbe) return;
+    setTimeout(() => {
+      for (const reply of afterProbe(id)) bus.post(reply);
+    }, 30);
+  });
+}
+
+test("R7 P2 #2: an explicit decline wins over another owner's release reply", async () => {
+  const bus = coordinationBus();
+  const probeFree = repliesDuringProbe(bus, (requestId) => [
+    {
+      kind: "takeover-released",
+      requestId,
+      volumeId: "vol",
+      ownerId: "retired",
+      receipt: receiptOnWire(4n),
+    },
+    { kind: "takeover-busy", requestId, volumeId: "vol", ownerId: "next", reason: "flush failed" },
+  ]);
+  const coordinator = new TakeoverCoordinator(bus.channel);
+  const declined = await rejection(
+    coordinator.requestRelease("vol", "requester", probeFree, { graceMs: 1_000 }),
+  );
+  expect(declined).toBeInstanceOf(TakeoverDeclinedError);
+  expect(declined).toMatchObject({ reason: "flush-failed" });
+  coordinator.close();
+});
+
+test("R7 P2 #2: a retired owner's late release reply keeps the newer owner's receipt", async () => {
+  const bus = coordinationBus();
+  const released = (requestId: string, ownerId: string, commit: bigint): CoordinationMessage => ({
+    kind: "takeover-released",
+    requestId,
+    volumeId: "vol",
+    ownerId,
+    receipt: receiptOnWire(commit),
+  });
+  const probeFree = repliesDuringProbe(bus, (requestId) => [
+    released(requestId, "next", 9n),
+    released(requestId, "retired", 4n),
+  ]);
+  const coordinator = new TakeoverCoordinator(bus.channel);
+  const result = await coordinator.requestRelease("vol", "requester", probeFree, {
+    graceMs: 1_000,
+  });
+  expect(result.released).toMatchObject({ commit: 9n });
+  coordinator.close();
+});
+
+// Sol Round 8.
+
+/** Both owners acknowledge the request, and the retired one releases first. */
+const retiredBeforeNext = (requestId: string): readonly CoordinationMessage[] => [
+  { kind: "takeover-ack", requestId, volumeId: "vol", ownerId: "retired" },
+  { kind: "takeover-ack", requestId, volumeId: "vol", ownerId: "next" },
+  {
+    kind: "takeover-released",
+    requestId,
+    volumeId: "vol",
+    ownerId: "retired",
+    receipt: receiptOnWire(4n),
+  },
+];
+
+test("R8 P2: an earlier release reply waits for an acknowledging owner's later decline", async () => {
+  const bus = coordinationBus();
+  const probeFree = repliesDuringProbe(bus, retiredBeforeNext, (requestId) => [
+    {
+      kind: "takeover-busy",
+      requestId,
+      volumeId: "vol",
+      ownerId: "next",
+      reason: "flush failed",
+    },
+  ]);
+  const coordinator = new TakeoverCoordinator(bus.channel);
+  const declined = await rejection(
+    coordinator.requestRelease("vol", "requester", probeFree, { graceMs: 1_000 }),
+  );
+  expect(declined).toBeInstanceOf(TakeoverDeclinedError);
+  expect(declined).toMatchObject({ reason: "flush-failed" });
+  coordinator.close();
+});
+
+test("R8 P2: an earlier release reply waits for an acknowledging owner's newer receipt", async () => {
+  const bus = coordinationBus();
+  const probeFree = repliesDuringProbe(bus, retiredBeforeNext, (requestId) => [
+    {
+      kind: "takeover-released",
+      requestId,
+      volumeId: "vol",
+      ownerId: "next",
+      receipt: receiptOnWire(9n),
+    },
+  ]);
+  const coordinator = new TakeoverCoordinator(bus.channel);
+  const result = await coordinator.requestRelease("vol", "requester", probeFree, {
+    graceMs: 1_000,
+  });
+  expect(result.released).toMatchObject({ commit: 9n });
+  coordinator.close();
+});
+
+/** Record the `kind` of every BroadcastChannel message posted for `volumeId`. */
+function recordVolumePosts(volumeId: string): string[] {
+  const kinds: string[] = [];
+  const prototype = BroadcastChannel.prototype;
+  const origPost = prototype.postMessage;
+  prototype.postMessage = function (this: BroadcastChannel, message: unknown) {
+    origPost.call(this, message);
+    const msg = message as { readonly kind: string; readonly volumeId?: string };
+    if (msg.volumeId === volumeId) kinds.push(msg.kind);
+  };
+  cleanup.push(() => {
+    prototype.postMessage = origPost;
+  });
+  return kinds;
+}
+
+test("R8 P2: a retiring kernel stops answering for a workspace once its disk closes", async () => {
+  withBrowserStorage();
+  const workspaces = createBrowserWorkspacesApi();
+  const first = await workspaces.create({ name: "first" });
+  const second = await workspaces.create({ name: "second" });
+  const third = await workspaces.create({ name: "third" });
+  const firstMessages = recordVolumePosts(first.id);
+  // Kernel 1 mounts `second` then `first`; retirement closes `first` first while `second` is held.
+  const firstOwner = await workspaceFilesystem([
+    { at: "/", type: "diskfs", workspace: second.id },
+    { at: "/a", type: "diskfs", workspace: first.id, createMountPoint: true },
+  ]);
+  const secondGate = gate();
+  cleanup.push(() => secondGate.open());
+  let secondCloseStarted = false;
+  holdClose(firstOwner.mounted, second.id, () => {
+    secondCloseStarted = true;
+    return secondGate.promise;
+  });
+  const firstTakeover = workspaces.requestTakeover(second.id, { timeoutMs: 2_000 });
+  // Once `second` starts closing, `first` has already closed and freed its workspace lock.
+  await until(() => secondCloseStarted, "kernel 1 to reach second disk close");
+  // Kernel 2 acquires `first` while kernel 1 is still retiring `second`, and fails closing `third`.
+  const nextOwner = await workspaceFilesystem([
+    { at: "/", type: "diskfs", workspace: third.id },
+    { at: "/a", type: "diskfs", workspace: first.id, createMountPoint: true },
+  ]);
+  const thirdIdx = nextOwner.mounted.findIndex((disk) => disk.workspace === third.id);
+  const thirdDisk = nextOwner.mounted[thirdIdx]!;
+  nextOwner.mounted[thirdIdx] = {
+    ...thirdDisk,
+    closeDisk: async () => {
+      await Bun.sleep(80);
+      await thirdDisk.closeDisk();
+      throw new VfsErrnoError(Errno.EIO, "next owner close failed");
+    },
+  };
+  const nextTakeover = workspaces.requestTakeover(first.id, { timeoutMs: 2_000 });
+  // Let kernel 1 finish retiring BEFORE kernel 2 fails closing `third`.
+  await Bun.sleep(10);
+  secondGate.open();
+  expect(await firstTakeover).toMatchObject({ status: "released" });
+  // Kernel 1 must NOT have answered for `first`; only kernel 2 acknowledged and declined it.
+  expect(await nextTakeover).toEqual({ status: "busy", reason: "flush-failed" });
+  expect(firstMessages).toEqual(["takeover-request", "takeover-ack", "takeover-busy"]);
+});
+
+// Sol Round 9.
+
+test("R9 P2 #1: a detached disk that finishes closing during quiesce stops claiming ownership", async () => {
+  withBrowserStorage();
+  const workspaces = createBrowserWorkspacesApi();
+  const first = await workspaces.create({ name: "first" });
+  const detachedWs = await workspaces.create({ name: "detached-quiesce" });
+  const blocker = await workspaces.create({ name: "blocker" });
+  const firstOwner = await workspaceFilesystem([
+    { at: "/", type: "diskfs", workspace: first.id },
+    { at: "/b", type: "diskfs", workspace: detachedWs.id, createMountPoint: true },
+  ]);
+  // Fail closing `first` on kernel 1 so joining a successor's request would wrongly decline it.
+  const firstIdx = firstOwner.mounted.findIndex((disk) => disk.workspace === first.id);
+  const firstDisk = firstOwner.mounted[firstIdx]!;
+  firstOwner.mounted[firstIdx] = {
+    ...firstDisk,
+    closeDisk: async () => {
+      await firstDisk.closeDisk();
+      throw new VfsErrnoError(Errno.EIO, "kernel 1 unrelated disk close failed");
+    },
+  };
+  // Hold an admitted mount so kernel 1's retirement stays in quiesce while the detached disk closes.
+  const blockerHeld = holdAttach(firstOwner.fake.kernel);
+  const blockerMount = firstOwner.fs.mounts.mount(diskMount(blocker.id, "/blocker"));
+  await blockerHeld.attaching;
+  // Detach `/b`, hold its extents close behind a gate, and start closing its last reference.
+  const detachedDisk = firstOwner.mounted.find((disk) => disk.workspace === detachedWs.id)!;
+  const extents = Reflect.get(detachedDisk.driver, "disk") as { close(): Promise<void> };
+  const closeExtents = extents.close.bind(extents);
+  const detachedCloseGate = gate();
+  cleanup.push(() => detachedCloseGate.open());
+  let detachedCloseStarted = false;
+  extents.close = async () => {
+    detachedCloseStarted = true;
+    await detachedCloseGate.promise;
+    await closeExtents();
+  };
+  const detached = await firstOwner.fs.root("/b");
+  const mount = firstOwner.fs.mounts
+    .list()
+    .find((info) => new TextDecoder().decode(info.at) === "/b");
+  await firstOwner.fs.mounts.unmount(mount!.id, { detach: true });
+  const closingDetached = detached.close();
+  await until(() => detachedCloseStarted, "detached disk close to start");
+  // Start retiring kernel 1 while `blocker` keeps quiesce open and `detachedWs` is still closing.
+  const firstTakeover = workspaces.requestTakeover(first.id, { timeoutMs: 2_000 });
+  await until(() => responderOf(firstOwner.fake.kernel).takenOver, "kernel 1 retirement to start");
+  // Now let `detachedWs` finish closing and leave `retiringDisks` during quiesce.
+  detachedCloseGate.open();
+  await closingDetached;
+  // A successor acquires `detachedWs` while kernel 1 is still quiescing on `blocker`.
+  const successor = await workspaceFilesystem([
+    { at: "/", type: "diskfs", workspace: detachedWs.id },
+  ]);
+  await successor.fs.writeFile("/from-successor.txt", "ok");
+  const detachedMessages = recordVolumePosts(detachedWs.id);
+  const successorTakeover = workspaces.requestTakeover(detachedWs.id, { timeoutMs: 2_000 });
+  // Keep kernel 1 inside quiesce until the takeover request is delivered and acknowledged.
+  await until(
+    () => detachedMessages.includes("takeover-ack"),
+    "successor to acknowledge takeover while kernel 1 is still quiescing",
+  );
+  blockerHeld.resume();
+  await blockerMount.catch(() => {});
+  expect(await firstTakeover).toEqual({ status: "busy", reason: "flush-failed" });
+  // Kernel 1 must not have joined or declined the successor's takeover of `detachedWs`.
+  expect(await successorTakeover).toMatchObject({
+    status: "released",
+    lastCommit: { kind: "durable", volume: `diskfs:${detachedWs.id}` },
+  });
+  expect(detachedMessages).toEqual(["takeover-request", "takeover-ack", "takeover-released"]);
+});
+
+/**
+ * Retired owner replies before a still-busy probe proves a successor holds the lock; the successor
+ * then frees the lock and posts its ACK + final reply only after the free probe returns.
+ */
+function staleBeforeBusyProbe(
+  bus: ReturnType<typeof coordinationBus>,
+  afterFreeProbe: (requestId: string) => readonly CoordinationMessage[],
+): () => Promise<void> {
+  return scriptedProbe(bus, async (id, probes) => {
+    if (probes === 2) {
+      bus.post({
+        kind: "takeover-released",
+        requestId: id,
+        volumeId: "vol",
+        ownerId: "retired",
+        receipt: receiptOnWire(4n),
+      });
+      await Bun.sleep(15);
+      throw new VfsErrnoError(Errno.EBUSY, "held by successor");
+    }
+    if (probes === 3) {
+      // Still held by the successor in a fresh probe started AFTER retired already posted release.
+      throw new VfsErrnoError(Errno.EBUSY, "still held by successor");
+    }
+    // Probe 4 finds the volume free BEFORE the successor's ACK arrives on BroadcastChannel.
+    setTimeout(() => {
+      bus.post({ kind: "takeover-ack", requestId: id, volumeId: "vol", ownerId: "next" });
+      for (const reply of afterFreeProbe(id)) bus.post(reply);
+    }, 30);
+  });
+}
+
+test("R9 P2 #2: stale release before a busy probe waits even if successor ACK arrives after free probe (decline)", async () => {
+  const bus = coordinationBus();
+  const probeFree = staleBeforeBusyProbe(bus, (requestId) => [
+    { kind: "takeover-busy", requestId, volumeId: "vol", ownerId: "next", reason: "flush failed" },
+  ]);
+  const coordinator = new TakeoverCoordinator(bus.channel);
+  const declined = await rejection(
+    coordinator.requestRelease("vol", "requester", probeFree, { graceMs: 1_000 }),
+  );
+  expect(declined).toBeInstanceOf(TakeoverDeclinedError);
+  expect(declined).toMatchObject({ reason: "flush-failed" });
+  coordinator.close();
+});
+
+test("R9 P2 #2: stale release before a busy probe waits even if successor ACK arrives after free probe (newer receipt)", async () => {
+  const bus = coordinationBus();
+  const probeFree = staleBeforeBusyProbe(bus, (requestId) => [
+    {
+      kind: "takeover-released",
+      requestId,
+      volumeId: "vol",
+      ownerId: "next",
+      receipt: receiptOnWire(9n),
+    },
+  ]);
+  const coordinator = new TakeoverCoordinator(bus.channel);
+  const result = await coordinator.requestRelease("vol", "requester", probeFree, {
+    graceMs: 1_000,
+  });
+  expect(result.released).toMatchObject({ commit: 9n });
+  coordinator.close();
+});
+
+// Sol Round 10.
+
+/** Buffer `expected` distinct `takeover-released` receipts for `volumeId`, then flush all callbacks together. */
+function batchReceiptDeliveries(volumeId: string, expected: number): () => number {
+  const proto = BroadcastChannel.prototype;
+  const origAdd = proto.addEventListener;
+  const origRemove = proto.removeEventListener;
+  const wrapped = new WeakMap<EventListenerOrEventListenerObject, EventListener>();
+  const queued: (() => void)[] = [];
+  const seenRequests = new Set<string>();
+  let flushing = false;
+  let delivered = 0;
+  cleanup.push(() => {
+    for (const deliver of queued.splice(0)) deliver();
+    proto.addEventListener = origAdd;
+    proto.removeEventListener = origRemove;
+  });
+  const wrap =
+    (channel: BroadcastChannel, listener: EventListener): EventListener =>
+    (event) => {
+      const msg = (event as MessageEvent).data as {
+        readonly kind?: string;
+        readonly volumeId?: string;
+        readonly requestId?: string;
+      };
+      if (msg?.kind !== "takeover-released" || msg.volumeId !== volumeId || !msg.requestId) {
+        listener.call(channel, event);
+        return;
+      }
+      queued.push(() => listener.call(channel, event));
+      seenRequests.add(msg.requestId);
+      if (flushing || seenRequests.size < expected) return;
+      flushing = true;
+      queueMicrotask(() => {
+        for (const deliver of queued.splice(0)) deliver();
+        delivered = expected;
+      });
+    };
+  proto.addEventListener = function (
+    this: BroadcastChannel,
+    type: string,
+    listener: EventListenerOrEventListenerObject,
+    options?: boolean | AddEventListenerOptions,
+  ) {
+    if (type !== "message" || typeof listener !== "function") {
+      return origAdd.call(this, type, listener, options);
+    }
+    const fn = wrap(this, listener);
+    wrapped.set(listener, fn);
+    return origAdd.call(this, type, fn, options);
+  };
+  proto.removeEventListener = function (
+    this: BroadcastChannel,
+    type: string,
+    listener: EventListenerOrEventListenerObject,
+    options?: boolean | EventListenerOptions,
+  ) {
+    const fn = wrapped.get(listener) ?? listener;
+    return origRemove.call(this, type, fn, options);
+  };
+  return () => delivered;
+}
+
+test("R10 P2 #1: concurrent takeover probes share the availability lock and keep the owner's receipt", async () => {
+  const { idb, locks } = withBrowserStorage();
+  const workspaces = createBrowserWorkspacesApi();
+  const workspace = await workspaces.create({ name: "concurrent-probes" });
+  const { mounted } = await workspaceFilesystem([
+    { at: "/", type: "diskfs", workspace: workspace.id },
+  ]);
+  const messages = recordVolumePosts(workspace.id);
+  const deliveredReceipts = batchReceiptDeliveries(workspace.id, 2);
+  // Hold the driver's extents close so the workspace lock stays held until both requests join.
+  const extents = Reflect.get(mounted[0]!.driver, "disk") as { close(): Promise<void> };
+  const closeExtents = extents.close.bind(extents);
+  const releaseGate = gate();
+  cleanup.push(() => releaseGate.open());
+  extents.close = async () => {
+    await releaseGate.promise;
+    await closeExtents();
+  };
+  // Keep probes busy until both receipts are processed, then force the two probes to overlap.
+  const origRequest = locks.request.bind(locks);
+  const overlap = gate();
+  cleanup.push(() => overlap.open());
+  let releasing = false;
+  let postReleaseProbes = 0;
+  locks.request = (name, options, callback) => {
+    if (!options.ifAvailable || !releasing) return origRequest(name, options, callback);
+    if (deliveredReceipts() < 2) return Promise.resolve().then(() => callback(null));
+    postReleaseProbes += 1;
+    const probeNumber = postReleaseProbes;
+    return origRequest(name, options, async (lock) => {
+      if (probeNumber === 1) await overlap.promise;
+      if (probeNumber === 2) overlap.open();
+      return callback(lock);
+    });
+  };
+  const opens = idb.opened.length;
+  const takeovers = Promise.all([
+    workspaces.requestTakeover(workspace.id, { timeoutMs: 300 }),
+    workspaces.requestTakeover(workspace.id, { timeoutMs: 300 }),
+  ]);
+  await until(
+    () => messages.filter((kind) => kind === "takeover-ack").length >= 2,
+    "both takeover requests to be acknowledged",
+  );
+  releasing = true;
+  releaseGate.open();
+  const results = await takeovers;
+  expect(postReleaseProbes).toBeGreaterThanOrEqual(2);
+  for (const result of results) {
+    expect(result).toMatchObject({
+      status: "released",
+      lastCommit: { kind: "durable", volume: `diskfs:${workspace.id}` },
+    });
+  }
+  // Every requester used the owner's receipt: none invalidated it or opened IndexedDB.
+  expect(idb.opened.slice(opens)).toEqual([]);
+});

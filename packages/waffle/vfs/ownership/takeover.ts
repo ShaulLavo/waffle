@@ -1,5 +1,5 @@
 import { Errno, VfsErrnoError } from "../errno.js";
-import type { VolumeId } from "../types.js";
+import type { CommitReceipt, VolumeId } from "../types.js";
 
 export const DEFAULT_TAKEOVER_GRACE_MS = 1_500;
 
@@ -19,11 +19,17 @@ export type CoordinationMessage =
       readonly requesterId: string;
     }
   | {
+      readonly kind: "takeover-ack";
+      readonly requestId: string;
+      readonly volumeId: VolumeId;
+      readonly ownerId: string;
+    }
+  | {
       readonly kind: "takeover-released";
       readonly requestId: string;
       readonly volumeId: VolumeId;
       readonly ownerId: string;
-      readonly durableWatermark: string; // decimal bigint
+      readonly receipt: WireCommitReceipt;
     }
   | {
       readonly kind: "takeover-busy";
@@ -33,9 +39,16 @@ export type CoordinationMessage =
       readonly reason: string;
     };
 
+/** A `CommitReceipt` as it crosses the channel: bigints travel as decimal strings. */
+interface WireCommitReceipt {
+  readonly volume: VolumeId;
+  readonly commit: string;
+  readonly throughMutation: string;
+}
+
 /**
  * BroadcastChannel-like coordination transport (Spec §9: carries coordination/status ONLY,
- * never storage authority). Injectable for deterministic tests and wrapped over BroadcastChannel.
+ * never storage authority). Injected by the workspace owner; tests use an in-memory bus.
  */
 export interface CoordinationChannel {
   postMessage(msg: CoordinationMessage): void;
@@ -43,25 +56,21 @@ export interface CoordinationChannel {
   close(): void;
 }
 
-export function createBroadcastCoordinationChannel(channelName: string): CoordinationChannel {
-  const bc = new BroadcastChannel(channelName);
-  const listeners = new Set<(msg: CoordinationMessage) => void>();
-  bc.onmessage = (ev: MessageEvent) => {
-    const msg = ev.data as CoordinationMessage;
-    for (const fn of listeners) fn(msg);
-  };
+/** BroadcastChannel carrying workspace takeover requests between every owner on the origin. */
+export const WORKSPACE_TAKEOVER_CHANNEL = "waffle-workspaces-v1";
+
+/** A `CoordinationChannel` over `BroadcastChannel`; undefined where the platform has none. */
+export function broadcastCoordination(name: string): CoordinationChannel | undefined {
+  if (typeof BroadcastChannel === "undefined") return undefined;
+  const channel = new BroadcastChannel(name);
   return {
-    postMessage: (msg) => bc.postMessage(msg),
-    subscribe: (fn) => {
-      listeners.add(fn);
-      return () => {
-        listeners.delete(fn);
-      };
+    postMessage: (message) => channel.postMessage(message),
+    subscribe(listener) {
+      const onMessage = (event: MessageEvent): void => listener(event.data);
+      channel.addEventListener("message", onMessage);
+      return () => channel.removeEventListener("message", onMessage);
     },
-    close: () => {
-      listeners.clear();
-      bc.close();
-    },
+    close: () => channel.close(),
   };
 }
 
@@ -70,29 +79,38 @@ export interface OwnerTakeoverResponder {
   ownsVolume(volumeId: VolumeId): boolean;
   /**
    * Perform full cooperative drain: stop admissions -> settle -> commit durable prefix ->
-   * detach mounts -> close extents -> release meta last. Returns durable watermark ONLY AFTER release.
+   * detach mounts -> close extents -> release meta last. Returns the last commit receipt ONLY
+   * AFTER release.
    */
-  drainAndRelease(volumeId: VolumeId): Promise<bigint>;
+  drainAndRelease(volumeId: VolumeId): Promise<CommitReceipt>;
 }
 
 /**
  * Cooperative takeover & reload coordinator (Spec Section 9.2):
  * - Requests release from active owner over coordination channel.
  * - Active owner settles, commits, detaches, closes extents, releases meta LAST, then replies
- *   with durableWatermark ONLY AFTER release completes.
+ *   with its last commit receipt ONLY AFTER release completes.
  * - Successor retries real physical lease acquisition with bounded backoff within graceMs (1,500 ms).
  * - Timeout NEVER authorizes stealing; returns EBUSY if owner is frozen or flush fails.
  */
 export class TakeoverCoordinator {
   private readonly unsubscribe: () => void;
   private responder: OwnerTakeoverResponder | undefined;
+  /** Requests this owner joined whose reply is not on the channel yet. */
+  private readonly answering = new Set<Promise<void>>();
 
   constructor(private readonly channel: CoordinationChannel) {
     this.unsubscribe = this.channel.subscribe((msg) => {
-      if (msg.kind === "takeover-request") {
-        void this.handleTakeoverRequest(msg);
-      }
+      if (msg.kind === "takeover-request") this.answer(msg);
     });
+  }
+
+  /**
+   * Settles once every takeover request this owner joined has its reply on the channel. An
+   * owner announces its retirement, or closes the channel, only after this.
+   */
+  async answered(): Promise<void> {
+    while (this.answering.size > 0) await Promise.allSettled(Array.from(this.answering));
   }
 
   registerOwner(responder: OwnerTakeoverResponder): void {
@@ -104,17 +122,24 @@ export class TakeoverCoordinator {
   }
 
   /**
-   * Attempt to acquire a volume via `tryAcquire`, requesting cooperative takeover from any
-   * live owner if initially busy, with bounded retry/backoff up to `graceMs` (default 1,500 ms).
+   * Wait until no owner holds `volumeId`, asking any live owner over the channel to release it,
+   * with bounded retry/backoff up to `graceMs` (default 1,500 ms). `probeFree` resolves once the
+   * volume is free and fails EBUSY while an owner holds it; it acquires nothing, so a declined
+   * takeover leaves nothing to release. `released` is the owner's last commit receipt. An owner
+   * frees the volume before it replies, and may free it before it finishes retiring, so a
+   * requester that asked an owner waits for that reply until the deadline. An owner that replies
+   * busy declines the takeover even after the volume came free or another owner replied released.
+   * Without a reply by the deadline, the owner is gone and `released` is absent.
    */
-  async acquireWithTakeover<T>(
+  async requestRelease(
     volumeId: VolumeId,
     requesterId: string,
-    tryAcquire: () => Promise<T>,
+    probeFree: () => Promise<void>,
     options: { readonly graceMs?: number; readonly retryIntervalMs?: number } = {},
-  ): Promise<{ readonly acquired: T; readonly previousWatermark?: bigint }> {
+  ): Promise<{ readonly released?: CommitReceipt }> {
     try {
-      return { acquired: await tryAcquire() };
+      await probeFree();
+      return {};
     } catch (err) {
       if (!(err instanceof VfsErrnoError) || err.errno !== Errno.EBUSY) throw err;
     }
@@ -123,19 +148,67 @@ export class TakeoverCoordinator {
     const retryMs = Math.max(5, options.retryIntervalMs ?? 25);
     const requestId = `tk-${requesterId}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 
-    let releasedWatermark: bigint | undefined;
+    const receiptsByOwner = new Map<string, CommitReceipt>();
     let busyFailure: string | undefined;
-    let signalRelease: (() => void) | undefined;
+    const pendingOwners = new Set<string>();
+    const settledOwners = new Set<string>();
+    const staleOwners = new Set<string>();
+    let signalReply: (() => void) | undefined;
     const unsub = this.channel.subscribe((msg) => {
+      if (msg.kind === "takeover-request") return;
       if (msg.requestId !== requestId || msg.volumeId !== volumeId) return;
-      if (msg.kind === "takeover-released") {
-        releasedWatermark = BigInt(msg.durableWatermark);
-        signalRelease?.();
-      } else if (msg.kind === "takeover-busy") {
-        busyFailure = msg.reason;
-        signalRelease?.();
+      if (msg.kind === "takeover-ack" && !settledOwners.has(msg.ownerId)) {
+        pendingOwners.add(msg.ownerId);
       }
+      if (msg.kind === "takeover-ack") return;
+      settledOwners.add(msg.ownerId);
+      pendingOwners.delete(msg.ownerId);
+      if (msg.kind === "takeover-released" && !staleOwners.has(msg.ownerId)) {
+        receiptsByOwner.set(
+          msg.ownerId,
+          newest(receiptsByOwner.get(msg.ownerId), fromWire(msg.receipt)),
+        );
+      }
+      if (msg.kind === "takeover-busy") busyFailure = msg.reason;
+      signalReply?.();
     });
+    const pause = (ms: number) =>
+      new Promise<void>((resolve) => {
+        const t = setTimeout(resolve, ms);
+        signalReply = () => {
+          clearTimeout(t);
+          resolve();
+        };
+      }).finally(() => {
+        signalReply = undefined;
+      });
+    const deadline = Date.now() + graceMs;
+    const declined = (reason: string) =>
+      new TakeoverDeclinedError("flush-failed", `Cooperative takeover declined: ${reason}`);
+    const markStale = (ownerIds: readonly string[]): void => {
+      for (const ownerId of ownerIds) {
+        staleOwners.add(ownerId);
+        receiptsByOwner.delete(ownerId);
+      }
+    };
+    const latestReceipt = (): CommitReceipt | undefined => {
+      let best: CommitReceipt | undefined;
+      for (const receipt of receiptsByOwner.values()) best = newest(best, receipt);
+      return best;
+    };
+    /** The volume is free: wait for every acknowledging owner to settle, or until the deadline. */
+    const result = async () => {
+      while (busyFailure === undefined) {
+        if (receiptsByOwner.size > 0 && pendingOwners.size === 0) break;
+        const remaining = deadline - Date.now();
+        if (remaining <= 0) break;
+        await pause(remaining);
+      }
+      if (busyFailure !== undefined) throw declined(busyFailure);
+      const released = pendingOwners.size === 0 ? latestReceipt() : undefined;
+      if (released !== undefined) return { released };
+      return {};
+    };
 
     try {
       this.channel.postMessage({
@@ -145,39 +218,21 @@ export class TakeoverCoordinator {
         requesterId,
       });
 
-      const deadline = Date.now() + graceMs;
       while (Date.now() < deadline) {
-        if (busyFailure !== undefined) {
-          throw new TakeoverDeclinedError(
-            "flush-failed",
-            `Cooperative takeover declined: ${busyFailure}`,
-          );
-        }
-        const attempt = await tryAcquireUnlessBusy(tryAcquire);
-        if (attempt.ok) {
-          return {
-            acquired: attempt.value,
-            ...(releasedWatermark !== undefined ? { previousWatermark: releasedWatermark } : {}),
-          };
-        }
+        if (busyFailure !== undefined) throw declined(busyFailure);
+        const alreadyReleased = Array.from(receiptsByOwner.keys());
+        if (await isFree(probeFree)) return await result();
+        // An owner only broadcasts takeover-released after freeing its lock: if the volume is
+        // still busy afterwards, a successor holds it, so those earlier receipts are stale.
+        markStale(alreadyReleased);
         const remaining = deadline - Date.now();
         if (remaining <= 0) break;
-        await new Promise<void>((resolve) => {
-          const t = setTimeout(resolve, Math.min(retryMs, remaining));
-          signalRelease = () => {
-            clearTimeout(t);
-            resolve();
-          };
-        });
-        signalRelease = undefined;
+        await pause(Math.min(retryMs, remaining));
       }
+      if (busyFailure !== undefined) throw declined(busyFailure);
       // Final try right at deadline; timeout NEVER steals ownership!
       try {
-        const acquired = await tryAcquire();
-        return {
-          acquired,
-          ...(releasedWatermark !== undefined ? { previousWatermark: releasedWatermark } : {}),
-        };
+        await probeFree();
       } catch (err) {
         if (err instanceof VfsErrnoError && err.errno === Errno.EBUSY) {
           throw new TakeoverDeclinedError(
@@ -187,6 +242,7 @@ export class TakeoverCoordinator {
         }
         throw err;
       }
+      return await result();
     } finally {
       unsub();
     }
@@ -197,41 +253,83 @@ export class TakeoverCoordinator {
     this.unsubscribe();
   }
 
-  private async handleTakeoverRequest(
-    req: Extract<CoordinationMessage, { kind: "takeover-request" }>,
-  ): Promise<void> {
+  /** Join a request for a volume this owner holds; `answered` waits until its reply is posted. */
+  private answer(req: Extract<CoordinationMessage, { kind: "takeover-request" }>): void {
     const owner = this.responder;
     if (!owner || !owner.ownsVolume(req.volumeId)) return;
+    // Announce joining synchronously so requesters wait for every answering owner to finish.
     try {
-      // Owner MUST finish draining, syncing, detaching, closing extents, and releasing meta LAST
-      // before broadcasting takeover-released with the old durable watermark.
-      const watermark = await owner.drainAndRelease(req.volumeId);
       this.channel.postMessage({
-        kind: "takeover-released",
+        kind: "takeover-ack",
         requestId: req.requestId,
         volumeId: req.volumeId,
         ownerId: owner.ownerId,
-        durableWatermark: watermark.toString(),
       });
-    } catch (err) {
-      this.channel.postMessage({
-        kind: "takeover-busy",
-        requestId: req.requestId,
-        volumeId: req.volumeId,
-        ownerId: owner.ownerId,
-        reason: err instanceof Error ? err.message : String(err),
-      });
+    } catch {
+      return;
     }
+    // A channel closed under the reply has no requester left to tell.
+    const replied = releaseReply(owner, req)
+      .then((reply) => this.channel.postMessage(reply))
+      .catch(() => undefined);
+    this.answering.add(replied);
+    void replied.finally(() => this.answering.delete(replied));
   }
 }
 
-async function tryAcquireUnlessBusy<T>(
-  tryAcquire: () => Promise<T>,
-): Promise<{ readonly ok: true; readonly value: T } | { readonly ok: false }> {
+/**
+ * Owner MUST finish draining, syncing, detaching, closing extents, and releasing meta LAST
+ * before broadcasting takeover-released with the old durable watermark.
+ */
+async function releaseReply(
+  owner: OwnerTakeoverResponder,
+  req: Extract<CoordinationMessage, { kind: "takeover-request" }>,
+): Promise<CoordinationMessage> {
+  const addressed = { requestId: req.requestId, volumeId: req.volumeId, ownerId: owner.ownerId };
   try {
-    return { ok: true, value: await tryAcquire() };
+    const receipt = await owner.drainAndRelease(req.volumeId);
+    return {
+      kind: "takeover-released",
+      ...addressed,
+      receipt: {
+        volume: receipt.volume,
+        commit: receipt.commit.toString(),
+        throughMutation: receipt.throughMutation.toString(),
+      },
+    };
   } catch (err) {
-    if (err instanceof VfsErrnoError && err.errno === Errno.EBUSY) return { ok: false };
+    return {
+      kind: "takeover-busy",
+      ...addressed,
+      reason: err instanceof Error ? err.message : String(err),
+    };
+  }
+}
+
+/**
+ * A retiring owner may still answer for a volume it freed while the next owner answers too.
+ * Commits only grow across owners, so the later commit is the one a successor finds.
+ */
+function newest(known: CommitReceipt | undefined, reply: CommitReceipt): CommitReceipt {
+  if (known === undefined || reply.commit > known.commit) return reply;
+  return known;
+}
+
+function fromWire(receipt: WireCommitReceipt): CommitReceipt {
+  return {
+    kind: "durable",
+    volume: receipt.volume,
+    commit: BigInt(receipt.commit),
+    throughMutation: BigInt(receipt.throughMutation),
+  };
+}
+
+async function isFree(probeFree: () => Promise<void>): Promise<boolean> {
+  try {
+    await probeFree();
+    return true;
+  } catch (err) {
+    if (err instanceof VfsErrnoError && err.errno === Errno.EBUSY) return false;
     throw err;
   }
 }

@@ -1,6 +1,6 @@
 import { parseModuleMemory } from "../memory/declarations.js";
 import type { Runtime, ProcessService } from "../index.js";
-import type { FilesystemConnection } from "../fs/protocol.js";
+import type { VfsConnection as FilesystemConnection } from "../vfs/runtime-bridge.js";
 import { createPreview1Network } from "../browser/preview1-network.js";
 import type { RuntimeWorkerMessage, RuntimeWorkerRequest } from "../browser/worker.js";
 import type { NetworkCommand } from "./network-browser-worker.js";

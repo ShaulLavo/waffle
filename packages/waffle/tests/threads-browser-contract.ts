@@ -1,4 +1,4 @@
-import type { FilesystemConnection } from "../fs/protocol.ts";
+import type { VfsConnection as FilesystemConnection } from "../vfs/runtime-bridge.ts";
 import type { PipeEndpointHandle } from "../proc/pipes.ts";
 import type { ThreadKey } from "../thread/protocol.ts";
 import type { ThreadLaneTransfer } from "../thread/lane.ts";

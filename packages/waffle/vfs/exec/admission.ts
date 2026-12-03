@@ -51,7 +51,7 @@ export const DEFAULT_EXECUTABLE_PROFILE: ExecutableProfile = {
 };
 
 /** Retained executable image lease pinned against a single immutable VFS revision (Spec §11.2). */
-export interface ExecutableLease {
+interface ExecutableLease {
   readonly fileIdentity: FileIdentity;
   readonly contentVersion: ContentVersion;
   readonly metadataVersion: MetadataVersion;
@@ -67,7 +67,7 @@ export interface ExecutableLease {
 }
 
 /** Pinned script lease preserved across `#!` shebang resolution (zero TOCTOU for interpreter). */
-export interface ScriptLease {
+interface ScriptLease {
   readonly fileIdentity: FileIdentity;
   readonly contentVersion: ContentVersion;
   readonly metadataVersion: MetadataVersion;

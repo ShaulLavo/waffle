@@ -1,5 +1,5 @@
 import { expect, spyOn, test } from "bun:test";
-import { MemFS } from "../fs/memory.js";
+import { TestVfs as MemFS } from "./vfs-test-fs.js";
 import { createPathOpenHost } from "./fixtures/wasi-path-open-host.js";
 
 const O_CREAT = 1;

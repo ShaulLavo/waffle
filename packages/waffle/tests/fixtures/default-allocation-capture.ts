@@ -116,7 +116,7 @@ try {
     `import {bootstrap,preview1Executor} from ${JSON.stringify(url("browser/worker.ts"))};import{linkedWorkerHooks}from ${JSON.stringify(url("link/index.ts"))};globalThis.onmessage=({data})=>bootstrap(data,data.linkPlan?{...linkedWorkerHooks(),namespaces:()=>({tst:{check(){}}}),run:(_c,exit)=>exit??0}:preview1Executor);`,
   );
   const { createRuntime } = await import(url("runtime.ts"));
-  const active: Runtime = createRuntime({ filesystem: { mode: "memory" } });
+  const active: Runtime = createRuntime();
   runtime = active;
   await active.filesystem.writeFile(
     "/guest",

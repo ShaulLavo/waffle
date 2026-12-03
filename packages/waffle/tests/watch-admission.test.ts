@@ -1,213 +1,169 @@
-import { expect, test } from "bun:test";
-import { MemoryBackend } from "../fs/backend.js";
-import { MemFS } from "../fs/memory.js";
-import { WatchService } from "../fs/watch/watch-service.js";
+import { afterEach, expect, test } from "bun:test";
+import { createWatchTestScope, writeThrough } from "./fixtures/watch-kernel.js";
+import { OVERFLOW, guestWatches, settleWatches } from "./fixtures/watch-vfs.js";
+import type { TestVfs } from "./vfs-test-fs.js";
 
 const empty = new Uint8Array();
-const live = () => false;
+const scope = createWatchTestScope();
+afterEach(() => scope.dispose());
+const vfs = () => scope.vfs();
+const kernel = () => scope.kernel();
 
-function fixture(fs = new MemFS()) {
-  const backend = new MemoryBackend(fs);
-  const service = new WatchService(backend);
-  const handle = (path: string) => {
-    const node = fs.lookup(path);
-    if (!node) throw new Error(`missing fixture node ${path}`);
-    return fs.handleForNode(node);
-  };
-  const open = (path: string, owner = 1, recursive = false) =>
-    service.open(owner, handle(path), recursive, live);
-  const close = () => {
-    service.closeOwner(1);
-    service.closeOwner(2);
-    expect(Atomics.load(backend.shared.watch.cells, 0)).toBe(0);
-  };
-  return { backend, service, handle, open, close };
-}
-
-function write(backend: MemoryBackend, path: string): void {
-  backend.execute("writeFile", [path, false], empty);
-}
-
-function alias(fs: MemFS, path: string): void {
-  const from = fs.resolveAbsolute("/target");
-  const to = fs.resolveAbsolute(path);
-  if (typeof from === "number" || typeof to === "number") throw new Error("invalid alias");
-  expect(fs.link(from, to)).toBe(0);
-}
-
-test("4097 identities outside a small file watch no longer refuse repeated first capture", () => {
-  const fs = new MemFS();
-  fs.writeFile("/target", empty);
-  fs.mkdirp("/unrelated");
-  for (let index = 0; index < 4094; index++) fs.writeFile(`/unrelated/${index}`, empty);
-  const f = fixture(fs);
-  const ensureIdentity = f.backend.ensureIdentity.bind(f.backend);
-  let visits = 0;
-  f.backend.ensureIdentity = (node) => {
-    visits++;
-    return ensureIdentity(node);
-  };
-  try {
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const before = visits;
-      const id = f.open("/target");
-      expect(f.service.read(1, id)).toEqual({ kind: "events", events: [] });
-      f.service.close(1, id);
-      expect(visits - before).toBeGreaterThanOrEqual(4096);
-      expect(f.backend.shared.watch.active).toBe(false);
-    }
-    expect(fs.remove("/unrelated/0")).toBe(true);
-    const id = f.open("/target");
-    expect(f.service.read(1, id)).toEqual({ kind: "events", events: [] });
-    f.service.close(1, id);
-  } finally {
-    f.backend.ensureIdentity = ensureIdentity;
-    f.close();
-  }
-});
-
-test("16385 namespace edges with two identities admit a small file watch", () => {
-  const fs = new MemFS();
-  fs.writeFile("/target", empty);
-  for (let index = 1; index < 16385; index++) alias(fs, `/alias${index}`);
-  const f = fixture(fs);
-  try {
-    const first = f.open("/target");
-    expect(f.backend.shared.watch.active).toBe(true);
-    f.service.close(1, first);
-    expect(f.backend.shared.watch.active).toBe(false);
-    expect(fs.remove("/alias1")).toBe(true);
-    const id = f.open("/target");
-    expect(Atomics.load(f.backend.shared.watch.cells, 0)).toBe(1);
-    f.service.close(1, id);
-  } finally {
-    f.close();
-  }
-});
-
-test("a tiny namespace admits beyond 128 subscriptions across owners and returns credits", () => {
-  const fs = new MemFS();
-  fs.writeFile("/target", empty);
-  const f = fixture(fs);
-  try {
-    const ids = Array.from({ length: 128 }, (_, index) => f.open("/target", index % 2 ? 2 : 1));
-    expect(Atomics.load(f.backend.shared.watch.cells, 0)).toBe(128);
-    const over128 = f.open("/target", 2);
-    expect(over128).toBeGreaterThan(ids[127]!);
-    expect(() => f.service.read(2, ids[0]!)).toThrow(expect.objectContaining({ errno: 8 }));
-    f.service.close(1, ids[0]!);
-    f.service.close(1, ids[0]!);
-    const replacement = f.open("/target");
-    expect(replacement).toBeGreaterThan(ids[127]!);
-    expect(Atomics.load(f.backend.shared.watch.cells, 0)).toBe(129);
-    f.service.closeOwner(1);
-    expect(Atomics.load(f.backend.shared.watch.cells, 0)).toBe(65);
-    f.service.closeOwner(2);
-    expect(f.backend.shared.watch.active).toBe(false);
-    f.open("/target");
-    expect(Atomics.load(f.backend.shared.watch.cells, 0)).toBe(1);
-  } finally {
-    f.close();
-  }
-});
-
-test("queue overflow affects only its slow watch while ring records remain complete", () => {
-  const fs = new MemFS();
-  for (let index = 0; index < 129; index++) fs.writeFile(`/file${index}`, empty);
-  const f = fixture(fs);
-  try {
-    const slow = f.open("/", 1);
-    const fast = f.open("/", 2);
-    const boundary = f.open("/", 2);
-    for (let index = 0; index < 129; index++) {
-      f.backend.execute("writeFile", [`/file${index}`, false], new Uint8Array([1]));
-      expect(f.service.read(2, fast).kind).toBe("events");
-      if (index === 127) expect(f.service.read(2, boundary).events).toHaveLength(128);
-    }
-    expect(f.service.read(1, slow)).toEqual({ kind: "overflow", events: [] });
-    expect(f.service.read(1, slow)).toEqual({ kind: "overflow", events: [] });
-    write(f.backend, "/after-overflow");
-    expect(f.service.read(2, fast).events).toContainEqual(
-      expect.objectContaining({ type: "rename", name: "after-overflow" }),
-    );
-  } finally {
-    f.close();
-  }
-});
-
-test("129 unread ring records allow a fresh baseline while old watches retain terminal reads", () => {
-  const fs = new MemFS();
-  fs.writeFile("/target", empty);
-  const f = fixture(fs);
-  try {
-    const first = f.open("/target");
-    const second = f.open("/target", 2);
-    const identity = f.backend.ensureIdentity(fs.lookup("/target")!).id;
-    f.backend.shared.mutate(undefined, undefined, () => {
-      for (let index = 0; index < 129; index++) f.backend.shared.watch.change(identity);
-    });
-    const fresh = f.open("/target");
-    expect(f.service.read(1, fresh)).toEqual({ kind: "events", events: [] });
-    expect(f.service.resources().subscriptions).toBe(1);
-    const held = f.service.drainHeld(1);
-    expect(held.entries).toEqual([{ id: first, batch: { kind: "overflow", events: [] } }]);
-    held.rollback();
-    expect(f.service.read(1, first)).toEqual({ kind: "overflow", events: [] });
-    expect(f.service.read(1, first)).toEqual({ kind: "closed", events: [] });
-    expect(f.service.read(2, second)).toEqual({ kind: "overflow", events: [] });
-    f.service.close(1, first);
-    f.service.close(1, first);
-    f.service.closeOwner(2);
-    expect(f.service.resources().subscriptions).toBe(1);
-  } finally {
-    f.close();
-  }
-});
-
-test("registration cancelled after capture releases its subscription before returning", () => {
-  const fs = new MemFS();
-  fs.writeFile("/target", empty);
-  const f = fixture(fs);
-  try {
-    const initial = f.backend.ensureIdentity.bind(f.backend);
-    let cancelled = false;
-    f.backend.ensureIdentity = (node) => {
-      cancelled = true;
-      return initial(node);
-    };
-    expect(() => f.service.open(1, f.handle("/target"), false, () => cancelled)).toThrow(
-      expect.objectContaining({ errno: 11 }),
-    );
-    expect(f.backend.shared.watch.active).toBe(false);
-    f.backend.ensureIdentity = initial;
-    f.open("/target");
-    expect(Atomics.load(f.backend.shared.watch.cells, 0)).toBe(1);
-  } finally {
-    f.close();
-  }
-});
-
-test("retained detached history refuses new registration but an existing identity watch still changes", () => {
-  const fs = new MemFS();
-  fs.writeFile("/target", empty);
-  const f = fixture(fs);
-  const handle = f.handle("/target");
+function retained(fs: TestVfs, path: string): number {
+  const handle = fs.lookupHandle(path, true);
+  if (handle === undefined) throw new Error(`missing fixture node ${path}`);
   fs.retain(handle);
-  try {
-    const target = f.open("/target");
-    f.backend.execute("remove", ["/target"], empty);
-    expect(f.service.read(1, target).events).toContainEqual(
-      expect.objectContaining({ type: "rename", name: null }),
-    );
-    expect(() => f.service.open(2, handle, false, live)).toThrow(
-      expect.objectContaining({ errno: 44 }),
-    );
-    f.backend.execute("resize", [handle, 1, true], empty);
-    expect(f.service.read(1, target).events).toContainEqual(
-      expect.objectContaining({ type: "change", name: null }),
-    );
-  } finally {
-    f.close();
-    fs.release(handle);
+  return handle;
+}
+
+test("4094 unrelated identities never refuse repeated small file watches", () => {
+  const fs = vfs();
+  const w = fs.watches;
+  fs.writeFile("/target", empty);
+  for (let index = 0; index < 4094; index++) fs.writeFile(`/unrelated/${index}`, empty);
+  const target = retained(fs, "/target");
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const id = w.open(target, false);
+    expect(w.read(id)).toEqual({ kind: "events", events: [] });
+    w.close(id);
   }
+  expect(fs.remove("/unrelated/0")).toBe(true);
+  const id = w.open(target, false);
+  expect(w.read(id)).toEqual({ kind: "events", events: [] });
+  w.close(id);
+}, 30000);
+
+test("16385 names for one file admit its watch; a directory watch overflows past the alias bound", () => {
+  const fs = vfs();
+  const w = fs.watches;
+  fs.writeFile("/target", new Uint8Array(1));
+  for (let index = 1; index < 16385; index++)
+    expect(fs.link(fs.resolveAbsolute("/target"), fs.resolveAbsolute(`/alias${index}`))).toBe(0);
+  const target = retained(fs, "/target");
+  const file = w.open(target, false);
+  const directory = w.open(fs.preopen("/"), false);
+  expect(fs.write(target, [new Uint8Array([1])], 0)).toBe(1);
+  settleWatches(w);
+  expect(w.read(file).events).toEqual([expect.objectContaining({ type: "change", name: null })]);
+  expect(w.read(directory).kind).toBe("overflow");
+  w.close(file);
+  w.close(directory);
+  expect(fs.remove("/alias1")).toBe(true);
+  const again = w.open(target, false);
+  expect(fs.write(target, [new Uint8Array([2])], 0)).toBe(1);
+  settleWatches(w);
+  expect(w.read(again).events).toEqual([expect.objectContaining({ type: "change", name: null })]);
+  w.close(again);
+}, 60000);
+
+test("subscriptions beyond 128 across processes stay owned and are released per process", async () => {
+  const k = await kernel();
+  const owners = [await k.spawn(), await k.spawn()];
+  const ids: number[][] = [[], []];
+  for (let index = 0; index < 128; index++) {
+    const owner = index % 2;
+    const reply = await owners[owner]!.call({ op: "open", path: "/" });
+    if (!reply.ok) throw new Error(`open ${index} failed with ${reply.errno}`);
+    ids[owner]!.push(Number(reply.value));
+  }
+  expect(k.subscriptions()).toBe(128);
+  const over = await owners[1]!.call({ op: "open", path: "/" });
+  expect(over.ok).toBe(true);
+  expect(k.subscriptions()).toBe(129);
+  // Ids are per process: the other process cannot read or close them.
+  expect(await owners[1]!.call({ op: "read", id: ids[0]![0]! })).toEqual({ ok: false, errno: 8 });
+  expect(await owners[1]!.call({ op: "close", id: ids[0]![0]! })).toMatchObject({ ok: true });
+  expect(k.subscriptions()).toBe(129);
+  await owners[0]!.call({ op: "close", id: ids[0]![0]! });
+  await owners[0]!.call({ op: "close", id: ids[0]![0]! });
+  expect(k.subscriptions()).toBe(128);
+  const replacement = await owners[0]!.call({ op: "open", path: "/" });
+  expect(replacement.ok && Number(replacement.value)).toBeGreaterThan(ids[0]!.at(-1)!);
+  expect(k.subscriptions()).toBe(129);
+  await k.exit(owners[0]!.connection.pid);
+  expect(k.subscriptions()).toBe(65);
+  await k.exit(owners[1]!.connection.pid);
+  expect(k.subscriptions()).toBe(0);
+  const fresh = await k.spawn();
+  expect((await fresh.call({ op: "open", path: "/" })).ok).toBe(true);
+  expect(k.subscriptions()).toBe(1);
+}, 20000);
+
+test("queue overflow affects only its slow watch while others receive every record", () => {
+  const fs = vfs();
+  const w = fs.watches;
+  for (let index = 0; index < 129; index++) fs.writeFile(`/file${index}`, empty);
+  const root = fs.preopen("/");
+  const slow = w.open(root, false);
+  const fast = w.open(root, false);
+  const boundary = w.open(root, false);
+  for (let index = 0; index < 129; index++) {
+    fs.writeFile(`/file${index}`, new Uint8Array([1]));
+    settleWatches(w);
+    expect(w.read(fast).events).toEqual([
+      expect.objectContaining({ type: "change", name: `file${index}` }),
+    ]);
+    if (index === 127) expect(w.read(boundary).events).toHaveLength(128);
+  }
+  expect(w.read(slow)).toEqual({ kind: "overflow", events: [] });
+  fs.writeFile("/after-overflow", empty);
+  settleWatches(w);
+  expect(w.read(fast).events).toContainEqual(
+    expect.objectContaining({ type: "rename", name: "after-overflow" }),
+  );
+  for (const id of [slow, fast, boundary]) w.close(id);
+});
+
+test("after an overflow a fresh watch starts clean while the old one ends with its overflow", () => {
+  const h = guestWatches();
+  scope.add(() => h.fs.close());
+  const old = h.guest.open(h.descriptor("/dir")).id;
+  for (let index = 0; index <= 128; index++) h.write(`/dir/f${index}`);
+  const fresh = h.guest.open(h.descriptor("/dir")).id;
+  expect(h.guest.read(fresh).errno).toBe(6);
+  expect(h.guest.read(old).records).toEqual([{ type: OVERFLOW, name: null }]);
+  expect(h.guest.read(old)).toMatchObject({ errno: 0, length: 0 });
+  h.write("/dir/a", 2);
+  expect(h.guest.drain(fresh).records).toEqual([{ type: 1, name: "a" }]);
+  expect(h.guest.close(old)).toBe(0);
+  expect(h.guest.close(fresh)).toBe(0);
+});
+
+test("refused registrations leave no kernel subscription behind", async () => {
+  const k = await kernel();
+  const page = k.page();
+  await writeThrough(page, "/gone", empty);
+  await page.mkdir("/locked", 0o755);
+  const guest = await k.spawn();
+  const first = await guest.call({ op: "open", path: "/gone" });
+  if (!first.ok) throw new Error("open failed");
+  await guest.call({ op: "close", id: Number(first.value) });
+  await page.unlink("/gone");
+  expect(await guest.call({ op: "open", path: "/gone" })).toEqual({ ok: false, errno: 44 });
+  await page.chmod("/locked", 0o300);
+  expect(await guest.call({ op: "open", path: "/locked" })).toEqual({ ok: false, errno: 2 });
+  expect(k.subscriptions()).toBe(0);
+  const live = await guest.call({ op: "open", path: "/" });
+  expect(live.ok).toBe(true);
+  expect(k.subscriptions()).toBe(1);
+});
+
+test("an unlinked node refuses new watches but an existing identity watch still changes", () => {
+  const fs = vfs();
+  const w = fs.watches;
+  fs.writeFile("/target", new Uint8Array(1));
+  const handle = retained(fs, "/target");
+  const target = w.open(handle, false);
+  expect(fs.remove("/target")).toBe(true);
+  settleWatches(w);
+  expect(w.read(target).events).toContainEqual(
+    expect.objectContaining({ type: "rename", name: null }),
+  );
+  expect(() => w.open(handle, false)).toThrow(expect.objectContaining({ errno: 44 }));
+  expect(fs.resize(handle, 4, true)).toBe(0);
+  settleWatches(w);
+  expect(w.read(target).events).toContainEqual(
+    expect.objectContaining({ type: "change", name: null }),
+  );
+  w.close(target);
 });

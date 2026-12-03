@@ -9,7 +9,13 @@ import { standaloneRuntimeProcess } from "./fixtures/standalone-runtime-process.
 import { expect, spyOn, test } from "bun:test";
 import { BrowserProcessBroker } from "../browser/process-broker.js";
 import { DescriptorTable } from "../core/descriptors.js";
-import { createFilesystemConnection, createFilesystemIdentity } from "../fs/protocol.js";
+import { connectTestIdentity, createTestIdentity } from "./fixtures/vfs-test-identity.js";
+import {
+  reapVfsIdentity,
+  revokeVfsIdentity,
+  waitForVfsQuiescence,
+  type VfsIdentity,
+} from "../vfs/runtime-bridge.js";
 import { TaggedCells, controlLoad } from "../proc/control.js";
 import { ProcessIdentityAllocator } from "../proc/identity.js";
 import { captureProcessObserver } from "../proc/observation.js";
@@ -50,9 +56,9 @@ async function fixture() {
       connect() {
         throw new Error("No filesystem service or real worker belongs to this control");
       },
-      revoke() {},
-      reap() {},
-      async quiesce() {},
+      revoke: revokeVfsIdentity,
+      reap: reapVfsIdentity,
+      quiesce: waitForVfsQuiescence,
     },
     onError(error) {
       diagnostics.push(error);
@@ -76,7 +82,7 @@ async function fixture() {
     identity: identities.buffer,
     capacity: 12,
   });
-  root.data = { filesystem: createFilesystemIdentity() };
+  root.data = { filesystem: createTestIdentity() };
   function client(transport: typeof root) {
     const descriptors = new DescriptorTable();
     descriptorTables.push(descriptors);
@@ -92,7 +98,7 @@ async function fixture() {
         },
         discard() {},
       },
-      prepareSpawn: () => ({ data: { filesystem: createFilesystemIdentity() } }),
+      prepareSpawn: () => ({ data: { filesystem: createTestIdentity() } }),
       postMessage(message) {
         messages.push(message);
       },
@@ -323,7 +329,9 @@ async function bootstrapCollection(
   f.heldStops.set(child.pid, stop.promise);
   f.acknowledgements.set(child.pid, false);
   const observer = captureProcessObserver(child.transport);
-  const connection = createFilesystemConnection();
+  const connection = connectTestIdentity(
+    (child.transport.data as { filesystem: VfsIdentity }).filesystem,
+  );
   const messages: RuntimeWorkerMessage[] = [];
   const waiting = f.supervisor.waitForExit(f.shell.pid, child.pid);
   let descriptors: DescriptorTable | undefined;

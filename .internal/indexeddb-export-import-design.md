@@ -1,5 +1,7 @@
 # IndexedDB chunks: logical export and import design
 
+This note describes the legacy `packages/waffle/fs/` filesystem, which the VFS kernel cutover deleted. The code survives only in git history, and nothing here describes `packages/waffle/vfs/`.
+
 Split from `docs/indexeddb-chunks.md`. Describes design that is not implemented.
 
 Export and import are specified here, not implemented. A future exporter pins one

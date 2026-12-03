@@ -38,7 +38,7 @@ async function until<T>(read: () => T | undefined, label: string): Promise<T> {
 export async function processStarts(): Promise<ProcessStartReport> {
   const runtime = createRuntime({
     workers: { fs: "/fs-worker.js" },
-    filesystem: { mode: "memory" },
+    filesystem: { storage: "memory" },
   });
   const memories = new Map<number, WebAssembly.Memory>();
   const stages = ["installing-bindings", "bindings-installed", "instantiating"] as const;

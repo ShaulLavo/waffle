@@ -10,7 +10,7 @@ import type { ReadOnlyResourceRoot } from "../rooted.js";
 import type { CapturedImageLease } from "../types.js";
 import type { AdmittedExecutable } from "./admission.js";
 
-export const WAFFLE_RESOURCE_PREOPEN_NAME = "waffle:resources";
+const WAFFLE_RESOURCE_PREOPEN_NAME = "waffle:resources";
 export const WAFFLE_RESOURCE_FD_ENV = "WAFFLE_RESOURCE_FD";
 
 /**
@@ -18,7 +18,7 @@ export const WAFFLE_RESOURCE_FD_ENV = "WAFFLE_RESOURCE_FD";
  * Owns the pinned `AdmittedExecutable` (`CapturedImageLease` + compiled `WebAssembly.Module`).
  * Retained across `fork()` and retired cleanly after `exec()` or process exit.
  */
-export class ProcessImageBinding implements ProcessImageHandle {
+class ProcessImageBinding implements ProcessImageHandle {
   readonly admitted: AdmittedExecutable;
   readonly exeLease: CapturedImageLease;
   readonly resolvedPath: Uint8Array;

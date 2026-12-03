@@ -12,6 +12,8 @@ const sources = {
   "/startup-pool-worker.js": "fixtures/startup-pool-worker.ts",
   "/pipe-filestat-worker.js": "fixtures/pipe-filestat-worker.ts",
   "/exec-worker.js": "fixtures/exec-browser-worker.ts",
+  "/process-recycling-wasi-worker.js": "fixtures/process-recycling-wasi-worker.ts",
+  "/vfs-test-fs-worker.ts": "vfs-test-fs-worker.ts",
   "/process-page.js": "page-runner/process-recycling-page.ts",
 };
 

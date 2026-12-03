@@ -1,86 +1,42 @@
 import { expect, test } from "bun:test";
-import type { RuntimeStartupStage } from "../fs/startup.js";
-import { assertRuntimeStartupTrace } from "../testing/runtime-startup-proof.js";
+import { SharedFilesystem } from "../browser/shared-fs.js";
+import { VfsError, type RuntimeStartupStage } from "../vfs/runtime-bridge.js";
 
-const timeOrigin = 1_790_000_000_000;
-const ownerStages: RuntimeStartupStage[] = [
-  "filesystem-worker-created",
-  "filesystem-connect-requested",
-];
-const connected: RuntimeStartupStage[] = ["filesystem-connected"];
-const locks: RuntimeStartupStage[] = ["filesystem-lock-requested", "filesystem-lock-acquired"];
-const ready: RuntimeStartupStage[] = ["filesystem-ready"];
-const sequences = {
-  memory: ownerStages.concat(connected, ready),
-  opfs: ownerStages.concat(connected, locks, ready),
-  indexeddb: ownerStages.concat(
-    connected,
-    ["indexeddb-open-requested", "indexeddb-open-resolved"],
-    locks,
-    ["filesystem-epoch-requested", "filesystem-epoch-resolved"],
-    ready,
-  ),
-};
-function trace(stages = sequences.indexeddb): [RuntimeStartupStage, number][] {
-  return stages.map((stage, index) => [stage, timeOrigin + 20 + index]);
+// The removed startup-trace helper validated per-realm timestamps and backend-specific stages.
+// Phase 5 exposes lifecycle stages and typed VFS errors instead of that trace.
+class FailingWorker {
+  onmessage: ((event: MessageEvent) => void) | null = null;
+  onerror: ((event: ErrorEvent) => void) | null = null;
+  postMessage(message: { id: number }) {
+    queueMicrotask(() =>
+      this.onmessage?.({
+        data: {
+          id: message.id,
+          ok: false,
+          code: "UNSUPPORTED_FORMAT",
+          message: "unsupported format",
+        },
+      } as MessageEvent),
+    );
+  }
+  terminate() {}
 }
 
-test.each(Object.entries(sequences))(
-  "%s startup keeps exact stages and epoch clocks",
-  (_, stages) => {
-    expect(() => assertRuntimeStartupTrace(trace(stages), stages, timeOrigin)).not.toThrow();
-  },
-);
-
-test("different realm clock precision may put the first worker timestamp before the owner's send", () => {
-  const seen = trace();
-  seen[0]![1] = timeOrigin + 20.75;
-  seen[1]![1] = timeOrigin + 20.875;
-  seen[2]![1] = timeOrigin + 20.5;
-  const original = structuredClone(seen);
-  expect(seen[2]![1]).toBeLessThan(seen[1]![1]);
-  expect(() => assertRuntimeStartupTrace(seen, sequences.indexeddb, timeOrigin)).not.toThrow();
-  expect(seen).toEqual(original);
-});
-
-test("coarse clocks may repeat within each realm", () => {
-  const seen: [RuntimeStartupStage, number][] = sequences.indexeddb.map((stage) => [
-    stage,
-    timeOrigin + 20,
-  ]);
-  expect(() => assertRuntimeStartupTrace(seen, sequences.indexeddb, timeOrigin)).not.toThrow();
-});
-
-test.each(["missing", "duplicate", "reordered"])("rejects %s startup stages", (kind) => {
-  const seen = trace();
-  if (kind === "missing") seen.splice(3, 1);
-  if (kind === "duplicate") seen.splice(3, 0, ["indexeddb-open-requested", timeOrigin + 23]);
-  if (kind === "reordered") {
-    seen[3]![0] = "indexeddb-open-resolved";
-    seen[4]![0] = "indexeddb-open-requested";
-  }
-  expect(() => assertRuntimeStartupTrace(seen, sequences.indexeddb, timeOrigin)).toThrow(
-    "unexpected startup sequence",
+test("unsupported storage format has a typed startup error", async () => {
+  const stages: RuntimeStartupStage[] = [];
+  const worker = new FailingWorker();
+  const fs = new SharedFilesystem({ worker: () => worker as unknown as Worker }, (stage) =>
+    stages.push(stage),
   );
-});
-
-test.each([0, 1, 2, 3, 4, 5, 6, 7, 8, 9])("rejects invalid epoch clocks at stage %i", (index) => {
-  for (const timestamp of [NaN, Infinity, -Infinity, timeOrigin - 1, 0]) {
-    const seen = trace();
-    seen[index]![1] = timestamp;
-    expect(() => assertRuntimeStartupTrace(seen, sequences.indexeddb, timeOrigin)).toThrow(
-      "comparable epoch clocks",
-    );
+  try {
+    await expect(fs.ready()).rejects.toMatchObject({
+      name: "VfsError",
+      code: "UNSUPPORTED_FORMAT",
+      vfs: "waffle-vfs-memory",
+    });
+    expect(fs.state.error).toBeInstanceOf(VfsError);
+    expect(stages).toEqual(["opening", "failed"]);
+  } finally {
+    await fs.dispose();
   }
 });
-
-test.each([1, 3, 4, 5, 6, 7, 8, 9])(
-  "rejects a clock regression within the emitting realm at stage %i",
-  (index) => {
-    const seen = trace();
-    seen[index]![1] = seen[index - 1]![1] - 0.25;
-    expect(() => assertRuntimeStartupTrace(seen, sequences.indexeddb, timeOrigin)).toThrow(
-      "milestone clocks follow operation order",
-    );
-  },
-);

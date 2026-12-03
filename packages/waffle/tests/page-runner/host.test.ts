@@ -22,7 +22,7 @@ async function control(mode: FakeMode, filtered = true) {
       {
         resultPath: join(root, "result.json"),
         assets: {},
-        filter: filtered ? "IndexedDB persists format" : undefined,
+        filter: filtered ? "IndexedDB diskfs commit survives" : undefined,
         scratchRoot: root,
         cleanupTimeoutMs: 30,
         budgets: { ...storageBudgets, heartbeat: 1500, hello: 1000, group: 1500, run: 8000 },
@@ -40,7 +40,7 @@ async function control(mode: FakeMode, filtered = true) {
 test("host keeps filtered full inventory distinct and tolerates unowned service survival", async () => {
   const { result } = await control("pass");
   expect(result.exit).toBe(4);
-  expect(result.required).toHaveLength(140);
+  expect(result.required).toHaveLength(4);
   expect(result.selected).toHaveLength(1);
   expect(result.omitted).toHaveLength(result.required.length - result.selected.length);
   expect(result.cleanup.serviceDisposition).toContain("never signalled");

@@ -5,12 +5,12 @@ export const ACCESS_READ = 4;
 export const ACCESS_WRITE = 2;
 export const ACCESS_EXEC = 1;
 
-export const MODE_MASK = 0o7777;
-export const S_ISUID = 0o4000;
-export const S_ISGID = 0o2000;
-export const S_ISVTX = 0o1000;
+const MODE_MASK = 0o7777;
+const S_ISUID = 0o4000;
+const S_ISGID = 0o2000;
+const S_ISVTX = 0o1000;
 
-export function callerInGroup(caller: CallerContext, gid: number): boolean {
+function callerInGroup(caller: CallerContext, gid: number): boolean {
   if (caller.gid === gid) return true;
   if (!caller.groups) return false;
   return caller.groups.includes(gid);

@@ -23,9 +23,9 @@ scope.postMessage = (message, transfer) => {
 scope.onmessage = async ({ data }) => {
   const { bootstrap, bootstrapObservedPreview1, preview1Executor } =
     await import("../../browser/worker.js");
-  const { FilesystemClient } = await import("../../fs/client.js");
-  const resolve = FilesystemClient.prototype.resolve;
-  FilesystemClient.prototype.resolve = function (...args) {
+  const { VfsWasiFileSystem } = await import("../../vfs/wasi/adapter.js");
+  const resolve = VfsWasiFileSystem.prototype.resolve;
+  VfsWasiFileSystem.prototype.resolve = function (...args) {
     const value = nativeApply(resolve, this, args);
     if (typeof value === "number") nativePost({ type: "operation-errno-audit", errno: value });
     return value;

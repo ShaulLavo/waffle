@@ -6,7 +6,7 @@ import { checkGpuBudget, GPU_BUDGETS } from "../tooling/gpu-size.js";
 for (const entry of [
   "runtime.ts",
   "core/index.ts",
-  "fs/index.ts",
+  "vfs/index.ts",
   "proc/index.ts",
   "browser/display/owner.ts",
 ]) {

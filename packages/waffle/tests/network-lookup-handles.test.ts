@@ -52,7 +52,7 @@ function decode(value: Uint8Array | number): unknown {
 function runtime() {
   return createRuntime({
     workers: { fs: new URL("../browser/fs-worker.ts", import.meta.url) },
-    filesystem: { mode: "memory" },
+    filesystem: { storage: "memory" },
     processHost() {
       throw Error("Lookup activated processes");
     },

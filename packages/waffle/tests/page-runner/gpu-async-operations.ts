@@ -6,7 +6,6 @@ let closeAttempted = false;
 let closed: unknown;
 let qualificationClosed = false;
 
-/** @browserEntry */
 export async function gpuAsyncCapabilities() {
   const path = "/qualification-page.js";
   const module: typeof import("../fixtures/gpu/qualification-page.js") = await import(path);
@@ -19,7 +18,6 @@ export async function gpuAsyncCapabilities() {
     qualificationClosed = true;
   }
 }
-/** @browserEntry */
 export async function gpuAsyncInvoke<K extends keyof AsyncPage>(
   name: K,
   args: Parameters<AsyncPage[K]>,

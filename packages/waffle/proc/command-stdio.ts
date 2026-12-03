@@ -1,13 +1,8 @@
 import { waitAsync } from "../memory/wait-async.js";
 import type { DescriptorTable, Resource } from "../core/descriptors.js";
-import {
-  claimFileOffset,
-  withFileOffset,
-  shareFileResource,
-  type AsyncFileOffsetLease,
-} from "../core/open-file.js";
-import { FilesystemClient, type FilesystemCompletion } from "../fs/client.js";
-import { errno, type FilesystemConnection } from "../fs/protocol.js";
+import { claimFileOffset, shareFileResource } from "../core/open-file.js";
+import { fsErrno, type VfsConnection } from "../vfs/runtime-bridge.js";
+import { VfsGuestClient } from "../vfs/transport/guest-client.js";
 import { CommandStdioError, type CommandInput, type CommandOutput } from "./command.js";
 
 const READ = 1n << 1n;
@@ -19,18 +14,27 @@ export class CommandStdio {
   readonly stdin: CommandInput;
   readonly stdout: CommandOutput;
   readonly stderr: CommandOutput;
-  private readonly filesystem: FilesystemClient | undefined;
+  private readonly connection: VfsConnection | undefined;
+  private readonly guest: VfsGuestClient | undefined;
+  private readonly importedFds = new Map<number, number>();
   private readonly pending = new Set<Promise<unknown>>();
   private readonly queues = new WeakMap<object, Promise<unknown>>();
 
   constructor(
     private readonly descriptors: DescriptorTable,
     private readonly abort: AbortSignal,
-    connection: FilesystemConnection | undefined,
+    connection: VfsConnection | undefined,
   ) {
-    this.filesystem = connection ? new FilesystemClient(connection) : undefined;
-    if (connection)
-      for (const reservation of connection.reservations) this.filesystem!.adopt(reservation);
+    this.connection = connection;
+    this.guest = connection
+      ? new VfsGuestClient({
+          laneId: connection.laneId,
+          sab: connection.sab,
+          doorbellPort: connection.port,
+          ownerEpoch: connection.ownerEpoch,
+          caller: connection.caller,
+        })
+      : undefined;
     this.stdin = Object.freeze({ read: () => this.admit(0, () => this.read()) });
     this.stdout = this.output(1);
     this.stderr = this.output(2);
@@ -101,12 +105,12 @@ export class CommandStdio {
   private async transfer(fd: number, bytes: Uint8Array, writing: boolean): Promise<number> {
     for (;;) {
       const resource = this.resource(fd, writing ? WRITE : READ);
-      if (resource.kind === "file" && this.filesystem?.shared.isDirectDisabled()) {
+      if (resource.kind === "file") {
         return await this.transferAsyncFile(resource, bytes, writing);
       }
-      const words = this.notifications(resource);
+      const words = resource.notification ? [resource.notification] : [];
       const observed = words.map((word) => Atomics.load(word, 0));
-      const count = this.tryTransfer(resource, bytes, writing);
+      const count = writing ? resource.tryWrite?.([bytes]) : resource.tryRead?.([bytes]);
       this.check();
       if (count === undefined) throw new CommandStdioError("EIO", "Nonblocking I/O is unavailable");
       if (count >= 0) return count;
@@ -116,112 +120,13 @@ export class CommandStdio {
     }
   }
 
-  private tryTransfer(
-    resource: Exclude<Resource, { kind: "directory" }>,
-    bytes: Uint8Array,
-    writing: boolean,
-  ): number | undefined {
-    if (resource.kind === "file") return this.file(resource, bytes, writing);
-    return writing ? resource.tryWrite?.([bytes]) : resource.tryRead?.([bytes]);
-  }
-
-  private commitAsyncWrite(
-    lease: AsyncFileOffsetLease,
-    result: { written: number; offset: number } | number,
-  ): number {
-    if (lease.append) {
-      const appended = result as { written: number; offset: number };
-      lease.commit(appended.offset);
-      return appended.written;
-    }
-    const written = result as number;
-    if (written > 0) lease.commit(lease.position + written);
-    return written;
-  }
-
-  private deferAsyncWrite(
-    filesystem: FilesystemClient,
-    completion: FilesystemCompletion,
-    lease: AsyncFileOffsetLease,
-  ): void {
-    filesystem.trackDeferredWrite(completion, () => this.settleDeferredWrite(completion, lease));
-  }
-
-  private settleDeferredWrite(completion: FilesystemCompletion, lease: AsyncFileOffsetLease): void {
-    try {
-      const settled = completion.tryConsumeCommitted();
-      if (settled !== undefined) this.commitAsyncWrite(lease, settled);
-    } catch {
-      // Aborted or failed write: leave offset unchanged before releasing the lease.
-    } finally {
-      completion.release();
-      lease.release();
-    }
-  }
-
-  private async writeAsyncFileLease(
-    filesystem: FilesystemClient,
-    resource: Extract<Resource, { kind: "file" }>,
-    lease: AsyncFileOffsetLease,
-    bytes: Uint8Array,
-    onDefer: () => void,
-  ): Promise<number> {
-    const completion = lease.append
-      ? filesystem.submit("append", [resource.handle], bytes)
-      : filesystem.submit("write", [resource.handle, lease.position], bytes);
-    let handedOff = false;
-    try {
-      const result = await completion.value();
-      return this.commitAsyncWrite(lease, result);
-    } catch (error) {
-      const committed = completion.tryConsumeCommitted();
-      if (committed !== undefined) {
-        this.commitAsyncWrite(lease, committed);
-      } else {
-        handedOff = true;
-        onDefer();
-        this.deferAsyncWrite(filesystem, completion, lease);
-      }
-      throw error;
-    } finally {
-      if (!handedOff) completion.release();
-    }
-  }
-
-  private async runLeasedTransfer(
-    filesystem: FilesystemClient,
-    resource: Extract<Resource, { kind: "file" }>,
-    lease: AsyncFileOffsetLease,
-    bytes: Uint8Array,
-    writing: boolean,
-  ): Promise<number> {
-    let releaseLease = true;
-    const defer = () => {
-      releaseLease = false;
-    };
-    try {
-      if (writing) {
-        const written = await this.writeAsyncFileLease(filesystem, resource, lease, bytes, defer);
-        lease.release();
-        releaseLease = false;
-        this.check();
-        return written;
-      }
-      const read: Uint8Array = await filesystem.asyncCall("read", [
-        resource.handle,
-        bytes.length,
-        lease.position,
-      ]);
-      bytes.set(read, 0);
-      if (read.length > 0) lease.commit(lease.position + read.length);
-      this.check();
-      return read.length;
-    } catch (error) {
-      if (error instanceof CommandStdioError) throw error;
-      throw stdioError(-errno(error));
-    } finally {
-      if (releaseLease) lease.release();
-    }
+  private async resolveKernelFd(transferHandle: number): Promise<number> {
+    const existing = this.importedFds.get(transferHandle);
+    if (existing !== undefined) return existing;
+    if (!this.guest) throw new CommandStdioError("EBADF", "No filesystem connection");
+    const fd = await this.guest.importFd(BigInt(transferHandle));
+    this.importedFds.set(transferHandle, fd);
+    return fd;
   }
 
   private async transferAsyncFile(
@@ -229,10 +134,12 @@ export class CommandStdio {
     bytes: Uint8Array,
     writing: boolean,
   ): Promise<number> {
-    const filesystem = this.filesystem;
-    if (!filesystem)
+    const guest = this.guest;
+    const connection = this.connection;
+    if (!guest || !connection) {
       throw new CommandStdioError("EBADF", "File descriptor has no filesystem connection");
-    shareFileResource(resource, filesystem.connection);
+    }
+    shareFileResource(resource, connection);
     for (;;) {
       this.check();
       const claim = claimFileOffset(resource, writing);
@@ -241,50 +148,38 @@ export class CommandStdio {
         await this.wait([claim.word], [claim.observed]);
         continue;
       }
-      return await this.runLeasedTransfer(filesystem, resource, claim.lease, bytes, writing);
+      const lease = claim.lease;
+      try {
+        return await this.runFileIoStep(guest, resource.handle, bytes, writing, lease);
+      } catch (error) {
+        if (error instanceof CommandStdioError) throw error;
+        throw stdioError(-fsErrno(error));
+      } finally {
+        lease.release();
+      }
     }
   }
 
-  private notifications(resource: Resource): Int32Array[] {
-    if (resource.kind === "directory") return [];
-    if (resource.kind !== "file") return resource.notification ? [resource.notification] : [];
-    const filesystem = this.filesystem;
-    if (!filesystem)
-      throw new CommandStdioError("EBADF", "File descriptor has no filesystem connection");
-    const offset = shareFileResource(resource, filesystem.connection);
-    return [new Int32Array(filesystem.connection.signal, 0, 1), new Int32Array(offset, 0, 1)];
-  }
-
-  private file(
-    resource: Extract<Resource, { kind: "file" }>,
+  private async runFileIoStep(
+    guest: VfsGuestClient,
+    handle: number,
     bytes: Uint8Array,
     writing: boolean,
-  ): number {
-    const filesystem = this.filesystem;
-    if (!filesystem) throw new CommandStdioError("EBADF");
-    return withFileOffset(
-      resource,
-      () => {
-        if (writing && resource.append) return this.append(resource, bytes, filesystem);
-        const count = writing
-          ? filesystem.tryWrite(resource.handle, [bytes], resource.offset)
-          : filesystem.tryRead(resource.handle, [bytes], resource.offset);
-        if (count > 0) resource.offset += count;
-        return count;
-      },
-      true,
-    );
-  }
-
-  private append(
-    resource: Extract<Resource, { kind: "file" }>,
-    bytes: Uint8Array,
-    filesystem: FilesystemClient,
-  ): number {
-    const result = filesystem.tryAppend(resource.handle, [bytes]);
-    if (typeof result === "number") return result;
-    resource.offset = result.offset;
-    return result.written;
+    lease: { readonly append: boolean; readonly position: number; commit(next: number): void },
+  ): Promise<number> {
+    const kfd = await this.resolveKernelFd(handle);
+    if (writing && lease.append) {
+      const appended = await guest.appendFd(kfd, bytes);
+      lease.commit(appended.offset);
+      this.check();
+      return appended.written;
+    }
+    const count = writing
+      ? await guest.writev(kfd, [bytes], BigInt(lease.position))
+      : await guest.readv(kfd, [bytes], BigInt(lease.position));
+    if (count > 0) lease.commit(lease.position + count);
+    this.check();
+    return count;
   }
 
   private async wait(words: Int32Array[], observed: number[]): Promise<void> {
@@ -308,9 +203,11 @@ export class CommandStdio {
 
   async settle(): Promise<void> {
     while (this.pending.size) await Promise.allSettled(Array.from(this.pending));
-    if (this.filesystem?.hasDeferredWrites()) await this.filesystem.settleDeferredWrites();
-    await this.filesystem?.stopResidentPublication();
-    this.filesystem?.dispose();
+    for (const fd of this.importedFds.values()) {
+      await this.guest?.closeFd(fd).catch(() => {});
+    }
+    this.importedFds.clear();
+    this.guest?.close();
   }
 }
 

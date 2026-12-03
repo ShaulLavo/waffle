@@ -1,11 +1,11 @@
 import type { Wasi, Stream } from "../../core/index.js";
-import type { FilesystemClient } from "../../fs/client.js";
 import type { ProcessABI } from "../../proc/abi.js";
 import {
-  revokeFilesystem,
-  reapFilesystem,
-  type createProcessFilesystemIdentity,
-} from "../../fs/protocol.js";
+  VFS_LANE_BYTES,
+  revokeVfsIdentity as revokeFilesystem,
+  type VfsRuntimeClient as FilesystemClient,
+  type createProcessVfsIdentity as createProcessFilesystemIdentity,
+} from "../../vfs/runtime-bridge.js";
 import {
   arrayAppend,
   listenAbort,
@@ -72,6 +72,8 @@ export function processBindingOptions(
     createRuntimeTerminalCodec,
     workerProcessPipeRegistry,
   } = modules;
+  // Child lanes come out of this process's admitted control grant, never an uncharged buffer.
+  const allocateLane = () => options.allocateShared(VFS_LANE_BYTES);
   const pipes = new WorkerPipeHost({
     allocateShared: options.allocateShared,
     transport,
@@ -94,7 +96,7 @@ export function processBindingOptions(
       const data = executor.spawnData?.();
       checkActive();
       const posixOwner = fs.connection.posixOwner ?? fs.connection.owner;
-      filesystem = createProcessFilesystemIdentity(fs.connection, posixOwner);
+      filesystem = createProcessFilesystemIdentity(fs.connection, posixOwner, allocateLane);
       const keptSet = new SetConstructor<number>();
       if (keptFds) {
         for (let i = 0; i < keptFds.length; i++) setAdd(keptSet, keptFds[i]!);
@@ -140,7 +142,7 @@ export function processBindingOptions(
       const posixOwner = threadSpawn
         ? (fs.connection.posixOwner ?? fs.connection.owner)
         : undefined;
-      filesystem = createProcessFilesystemIdentity(fs.connection, posixOwner);
+      filesystem = createProcessFilesystemIdentity(fs.connection, posixOwner, allocateLane);
       const childOwner = filesystem.owner;
       return {
         cancel,
@@ -203,7 +205,6 @@ function releaseTransferFilesystem(
 ): void {
   if (!filesystem) return;
   revokeFilesystem(filesystem);
-  reapFilesystem(filesystem);
 }
 
 function rollbackTransfer(

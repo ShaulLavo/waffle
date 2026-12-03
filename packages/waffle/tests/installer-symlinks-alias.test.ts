@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import { Wasi } from "../core/wasi.js";
-import { MemFS } from "../fs/memory.js";
+import { TestVfs as MemFS } from "./vfs-test-fs.js";
 import { guestFunction, guestModule } from "./fixtures/publication-wasm.js";
 
 const READ = 2n,
@@ -66,8 +66,9 @@ function fixture(preopens: Record<string, string> = { "/": "/" }) {
   return { fs, wasi, open, tryOpen, read, write, call, view };
 }
 type Fixture = ReturnType<typeof fixture>;
+/** Address the named entry itself: a final symlink is not followed. */
 function pathAt(fs: MemFS, path: string) {
-  const found = fs.resolveAbsolute(path);
+  const found = fs.resolveAbsolute(path, false);
   if (typeof found === "number") throw new Error(`resolve errno ${found}`);
   return found;
 }
@@ -110,7 +111,10 @@ test("link dotdot uses the expanded actual parent, not the lexical link parent",
   link(f.fs, "/deep", "a/b");
   const actual = f.open(`deep/../dev/fd/${fd}`);
   expect(f.read(actual)).toBe("actual-parent");
-  expect(resource(f, actual).handle).toBe(handle(f.fs, `/a/dev/fd/${fd}`));
+  // Kernel handles are per resolution; the inode identifies the actual parent's file.
+  expect(f.fs.stat(resource(f, actual).handle).ino).toBe(
+    f.fs.stat(handle(f.fs, `/a/dev/fd/${fd}`)).ino,
+  );
   const alias = f.open(`deep/../../dev/fd/${fd}`);
   expect(resource(f, alias).handle).toBe(resource(f, fd).handle);
   expect(f.read(alias)).toBe("abcdef");

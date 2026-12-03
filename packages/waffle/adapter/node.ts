@@ -3,7 +3,6 @@ export {
   nodeWasiDescriptor,
   type NodeWasiImports,
 } from "../proc/node-wasi.js";
-export { MemFS } from "../fs/memory.js";
 export { Wasi, type WasiOptions } from "../core/wasi.js";
 export { ProcessABI, ProcessSignalExit } from "../proc/abi.js";
 export {
@@ -38,8 +37,6 @@ export {
   workerProcessPipeRegistry,
 } from "../proc/worker-client.js";
 export { ExecutableFormatError, startFailure } from "../proc/index.js";
-export { MemoryBackend } from "../fs/backend.js";
-export { FilesystemService } from "../fs/service.js";
 export { createSignalState, signalPending, takeSignal } from "../proc/signals.js";
 export {
   claimOutcome,
@@ -52,12 +49,12 @@ export { waitStatus } from "../proc/wait-status.js";
 export { captureProcessObserver, captureNativeReturn } from "../proc/observation.js";
 export { drainDiagnostic, DIAGNOSTIC_STALL_TIMEOUT_MS } from "../browser/diagnostic.js";
 export { DescriptorTable } from "../core/descriptors.js";
-export { FilesystemClient } from "../fs/client.js";
+export { FilesystemError } from "../core/filesystem.js";
 export {
-  type FilesystemConnection,
-  type FilesystemIdentity,
-  FilesystemError,
-} from "../fs/protocol.js";
+  VfsRuntimeClient as FilesystemClient,
+  type VfsConnection as FilesystemConnection,
+  type VfsIdentity as FilesystemIdentity,
+} from "../vfs/runtime-bridge.js";
 export { type MemoryViews } from "../core/memory-views.js";
 export { createFilesystemDescriptorCodec } from "../proc/filesystem-codec.js";
 export {

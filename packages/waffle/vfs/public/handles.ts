@@ -130,7 +130,7 @@ export function getOwnedRootedInternals(
   return internals;
 }
 
-export function assertValidEntryCondition(options: {
+function assertValidEntryCondition(options: {
   readonly ifVersion?: EntryVersion;
   readonly exclusive?: boolean;
 }): void {

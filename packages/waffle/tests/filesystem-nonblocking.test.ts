@@ -1,339 +1,216 @@
-import { hostFilesystemClient } from "../testing/fixtures/filesystem-host.js";
-import { fixturePayloadHooks } from "./fixtures/publication-storage";
-import { nextReservation } from "../fs/storage/file-identity";
-import { SLOT_WORDS } from "../fs/shared.js";
 import { afterEach, expect, test } from "bun:test";
-import {
-  FilesystemClient,
-  FilesystemService,
-  MemoryBackend,
-  createFilesystemConnection,
-} from "../fs";
-import { PAGE } from "../fs/protocol";
-import { PersistentBackend } from "../fs/persistent";
-import { storedTimes } from "../testing/fixtures/file-times";
+import { SharedFilesystem } from "../browser/shared-fs.js";
+import { F_WRLCK, LOCK_EX, LOCK_NB } from "../core/filesystem.js";
+import { FDFLAG_APPEND, FDFLAG_NONBLOCK } from "../core/fd-flags.js";
+import { FaultingMemoryDisk, type ExtentDisk } from "../vfs/diskfs/disk.js";
+import type { BlockAddress } from "../vfs/diskfs/format.js";
+import { DiskfsDriver } from "../vfs/diskfs/engine.js";
+import { VfsEngine } from "../vfs/engine.js";
+import { Errno, VfsErrnoError } from "../vfs/errno.js";
+import { KernelProcessTable } from "../vfs/kernel/index.js";
+import { VfsRuntimeClient } from "../vfs/runtime-bridge.js";
+import { LaneSupervisor, VfsGuestClient, VfsKernelDispatcher } from "../vfs/transport/index.js";
+import { atomicHost } from "./fixtures/wasi-atomic-host";
 
-const cleanups: (() => void)[] = [];
-afterEach(() => {
-  for (const stop of cleanups.splice(0).reverse()) stop();
+const cleanups: (() => unknown)[] = [];
+afterEach(async () => {
+  for (const stop of cleanups.splice(0).reverse()) await stop();
 });
-async function fixture(cold = false) {
-  const backend: MemoryBackend & Pick<import("../fs/backend.js").FilesystemBackend, "prepare"> =
-    new MemoryBackend();
-  const service = new FilesystemService(backend);
-  const pair = createFilesystemConnection();
-  service.connect(pair.server);
-  const client = hostFilesystemClient(service, pair);
-  cleanups.push(() => {
-    client.dispose();
-    service.dispose();
+const encode = (value: string) => new TextEncoder().encode(value);
+const decode = (value: Uint8Array) => new TextDecoder().decode(value);
+const EVENTTYPE_FD_READ = 1;
+const EVENTTYPE_FD_WRITE = 2;
+
+async function pageFixture() {
+  const filesystem = new SharedFilesystem({ storage: "memory" });
+  await filesystem.ready();
+  await filesystem.writeFile("/file", new Uint8Array([65, 66, 67, 68]));
+  const clients: VfsRuntimeClient[] = [];
+  cleanups.push(async () => {
+    for (const client of clients) client.dispose();
+    await filesystem.dispose();
   });
-  await client.asyncCall("writeFile", ["/file"], new Uint8Array([65, 66, 67, 68]));
-  const root = await client.asyncCall("preopen", ["/"]);
-  const path = await client.asyncCall("resolve", [root, "file"]);
-  const handle = path.node as number;
-  client.retain(handle);
-  let release!: () => void;
-  let preparations = 0;
-  const gate = new Promise<void>((done) => {
-    release = done;
-  });
-  cleanups.push(release);
-  if (cold) {
-    expect(backend.shared.unload(handle, backend.shared.revision(handle)!)).toBe(true);
-    backend.prepare = (operation, args) => {
-      if ((operation !== "read" && operation !== "grow") || backend.shared.isResident(args[0]))
-        return;
-      preparations++;
-      return gate.then(() => {
-        backend.shared.hydrate(handle, new Uint8Array([65, 66, 67, 68]));
-      });
-    };
-  }
-  client.call = () => {
-    throw new Error("blocking RPC in nonblocking filesystem path");
+  const client = () => {
+    const created = new VfsRuntimeClient(filesystem.fork());
+    clients.push(created);
+    return created;
   };
-  client.shared.onContention = () => {
-    throw new Error("spinning on a held lock");
-  };
-  return { backend, client, handle, release, preparations: () => preparations };
-}
-async function ready(client: FilesystemClient, handle: number, writing: boolean) {
-  for (let i = 0; i < 100; i++) {
-    const status = client.ioReadiness(handle, writing);
-    if (writing ? status.writable : status.readable) return;
-    await new Promise((done) => setTimeout(done, 1));
-  }
-  throw new Error("filesystem never became ready");
+  return { filesystem, client };
 }
 
-test("try I/O never spins or waits for contended file or allocator locks", async () => {
-  const { client, handle } = await fixture();
-  const lock = client.shared.fileSlot(handle) * SLOT_WORDS + 8;
-  const bytes = new Uint8Array(4).fill(9);
-  Atomics.store(client.shared.slots, lock, 123);
+/** Another process takes every advisory lock it can on `/file`. */
+function holdAllLocks(holder: VfsRuntimeClient): void {
+  const root = holder.preopen("/");
+  const path = holder.resolve(root, "file");
+  if (typeof path === "number" || path.node === undefined) throw new Error("missing /file");
+  holder.retain(path.node);
+  expect(holder.locks.flock(path.node, "holder", LOCK_EX | LOCK_NB)).toBe(0);
+  const range = { type: F_WRLCK, start: 0, len: 0 } as const;
+  expect(holder.locks.setRangeLock(path.node, undefined, 1, range, false)).toBe(0);
+}
+
+async function errnoOf(action: Promise<unknown>): Promise<number> {
   try {
-    expect(client.tryRead(handle, [bytes], 0)).toBe(-6);
-    expect(client.tryWrite(handle, [new Uint8Array([90])], 0)).toBe(-6);
-    expect(client.tryAppend(handle, [new Uint8Array([90])])).toBe(-6);
-    expect(client.ioReadiness(handle, false).readable).toBe(false);
-    expect(client.ioReadiness(handle, true).writable).toBe(false);
-    expect(bytes).toEqual(new Uint8Array(4).fill(9));
-    expect(Atomics.load(client.shared.cells, 1)).toBe(0);
-    expect(Atomics.load(new Int32Array(client.connection.epoch), 0) & 1).toBe(0);
-  } finally {
-    Atomics.store(client.shared.slots, lock, 0);
+    await action;
+    return 0;
+  } catch (error) {
+    if (error instanceof VfsErrnoError) return error.errno;
+    throw error;
   }
-  Atomics.store(client.shared.cells, 1, 123);
-  try {
-    expect(client.tryWrite(handle, [new Uint8Array([90])], 0)).toBe(-6);
-    expect(client.tryAppend(handle, [new Uint8Array([90])])).toBe(-6);
-    expect(client.ioReadiness(handle, true).writable).toBe(false);
-    expect(client.tryRead(handle, [bytes], 0)).toBe(4);
-  } finally {
-    Atomics.store(client.shared.cells, 1, 0);
-  }
-  expect(client.tryWrite(handle, [new Uint8Array([90])], 0)).toBe(1);
-  expect(client.tryAppend(handle, [new Uint8Array([69])])).toEqual({ written: 1, offset: 5 });
-});
+}
 
-test("cold reads submit hydration once and report EAGAIN without touching guest bytes", async () => {
-  const { client, handle, release, preparations } = await fixture(true);
-  const bytes = new Uint8Array(4).fill(9);
-  expect(client.tryRead(handle, [bytes], 0)).toBe(-6);
-  expect(client.tryRead(handle, [bytes], 0)).toBe(-6);
-  expect(bytes).toEqual(new Uint8Array(4).fill(9));
-  expect(client.ioReadiness(handle, false).readable).toBe(false);
-  await new Promise((done) => setTimeout(done, 5));
-  expect(preparations()).toBe(1);
-  release();
-  await ready(client, handle, false);
-  expect(client.tryRead(handle, [bytes], 0)).toBe(4);
-  expect(Array.from(bytes)).toEqual([65, 66, 67, 68]);
-  expect(client.completions.size).toBe(0);
-});
+/** Write a 2 MiB file on a persistent volume, then mount the volume cold from its durable image. */
+async function coldVolume(failReads?: { active: boolean }) {
+  const disk = new FaultingMemoryDisk();
+  const writer = await DiskfsDriver.open(disk, { formatIfEmpty: true });
+  const warm = new VfsEngine();
+  await warm.mount({ at: "/", driver: writer });
+  const warmRoot = await warm.openRoot("/");
+  const payload = new Uint8Array(2 * 1024 * 1024);
+  for (let i = 0; i < payload.length; i += 4096) payload.fill((i >> 12) & 0xff, i, i + 4096);
+  const file = await warmRoot.open("file", { access: "write", create: true });
+  await file.write(payload);
+  await file.close();
+  await warmRoot.sync();
+  await warmRoot.close();
+  await writer.release();
 
-test("growth prepares capacity but commits no positioned write until the successful retry", async () => {
-  const { backend, client, handle } = await fixture();
-  const revision = backend.shared.revision(handle);
-  const bytes = new Uint8Array([90]);
-  expect(client.tryWrite(handle, [bytes], PAGE)).toBe(-6);
-  bytes[0] = 89;
-  await ready(client, handle, true);
-  expect(backend.shared.stat(handle)!.size).toBe(4);
-  expect(backend.shared.revision(handle)).toBe(revision);
-  expect(client.tryWrite(handle, [bytes], PAGE)).toBe(1);
-  const read = new Uint8Array(1);
-  expect(client.tryRead(handle, [read], PAGE)).toBe(1);
-  expect(read[0]).toBe(89);
-});
-
-test("cold append preparation does not secretly append bytes or advance EOF", async () => {
-  const { backend, client, handle, release } = await fixture(true);
-  const revision = backend.shared.revision(handle);
-  const source = new Uint8Array(PAGE).fill(90);
-  expect(client.tryAppend(handle, [source])).toBe(-6);
-  expect(backend.shared.stat(handle)!.size).toBe(4);
-  release();
-  await ready(client, handle, true);
-  expect(backend.shared.stat(handle)!.size).toBe(4);
-  expect(backend.shared.revision(handle)).toBe(revision);
-  source[0] = 89;
-  expect(client.tryAppend(handle, [source])).toEqual({ written: PAGE, offset: PAGE + 4 });
-  const read = new Uint8Array(1);
-  expect(client.tryRead(handle, [read], 4)).toBe(1);
-  expect(read[0]).toBe(89);
-});
-
-async function persistentFixture(failure = false) {
-  let release!: () => void, started!: () => void;
-  const gate = new Promise<void>((done) => {
-    release = done;
-  });
-  const reading = new Promise<void>((done) => {
-    started = done;
-  });
-  let reads = 0;
-  const payload = new Uint8Array([65, 66, 67, 68]);
-  const readPayload = async () => {
-    reads++;
-    started();
-    await gate;
-    if (failure) throw new Error("storage unavailable");
-    return payload;
-  };
-  const backend = await PersistentBackend.open(
-    {
-      ...fixturePayloadHooks(new Map([["payload", new Uint8Array([65, 66, 67, 68])]])),
-      async reserveIdentity() {
-        return nextReservation(undefined);
-      },
-      async load() {
-        return {
-          version: 1,
-          generation: 1,
-          root: 1,
-          nodes: [
-            { ino: 1, kind: "dir", size: 0, ...storedTimes(1), children: [["file", 2]] },
-            { ino: 2, kind: "file", size: 4, ...storedTimes(1), data: "payload" },
-          ],
+  const cold = disk.cloneAfterCrash();
+  const faulty: ExtentDisk = new Proxy(cold, {
+    get(target, property) {
+      if (property === "read" && failReads) {
+        return async (address: BlockAddress, into: Uint8Array) => {
+          if (failReads.active) throw new VfsErrnoError(Errno.EIO, "Injected storage read failure");
+          return target.read(address, into);
         };
-      },
-      read: readPayload,
-      async readRange(_key, { offset, length }) {
-        return (await readPayload()).slice(offset, offset + length);
-      },
-      async persist() {},
-      async flush() {},
-      async close() {},
+      }
+      const value: unknown = Reflect.get(target, property);
+      return typeof value === "function" ? value.bind(target) : value;
     },
-    { intervalMs: 0 },
-  );
-  const service = new FilesystemService(backend);
-  const pair = createFilesystemConnection();
-  service.connect(pair.server);
-  const client = hostFilesystemClient(service, pair);
-  cleanups.push(() => {
-    release();
-    client.dispose();
-    service.dispose();
-    backend.dispose();
   });
-  const root = await client.asyncCall("preopen", ["/"]);
-  const path = await client.asyncCall("resolve", [root, "file"]);
-  client.retain(path.node);
-  client.call = () => {
-    throw new Error("blocking RPC in nonblocking filesystem path");
-  };
-  return {
-    client,
-    backend,
-    root,
-    path,
-    handle: path.node as number,
-    release,
-    reading,
-    reads: () => reads,
-  };
+  const driver = await DiskfsDriver.open(faulty);
+  const engine = new VfsEngine();
+  await engine.mount({ at: "/", driver });
+  const processTable = new KernelProcessTable(engine);
+  const supervisor = new LaneSupervisor({ ownerEpoch: 1 });
+  const dispatcher = new VfsKernelDispatcher(engine, supervisor, { processTable });
+  const admitted = supervisor.admitLane();
+  const channel = new MessageChannel();
+  const caller = { pid: 70, uid: 0, gid: 0, umask: 0o022 };
+  dispatcher.attachLane(admitted.view, channel.port1, { caller });
+  const lane = new VfsGuestClient({
+    laneId: admitted.view.laneId,
+    sab: admitted.view.sab,
+    doorbellPort: channel.port2,
+    ownerEpoch: supervisor.ownerEpoch,
+    caller,
+  });
+  cleanups.push(async () => {
+    await dispatcher.close();
+    lane.close();
+    supervisor.terminateOwner("test cleanup");
+    await driver.release();
+  });
+  return { payload, lane };
 }
 
-test("polling a cold persistent file starts a bounded range without a preceding read", async () => {
-  const { client, handle, release, reading, reads } = await persistentFixture();
-  expect(client.ioReadiness(handle, false).readable).toBe(false);
-  await reading;
-  expect(reads()).toBe(1);
-  expect(client.ioReadiness(handle, false).readable).toBe(false);
-  release();
-  await ready(client, handle, false);
-  const bytes = new Uint8Array(4);
-  expect(client.tryRead(handle, [bytes], 0)).toBe(4);
-  expect(Array.from(bytes)).toEqual([65, 66, 67, 68]);
+test("nonblocking file I/O never waits on advisory locks another process holds", async () => {
+  const { filesystem, client } = await pageFixture();
+  holdAllLocks(client());
+  const fs = client();
+  const host = atomicHost(fs);
+  cleanups.push(() => host.wasi.descriptors.dispose());
+  const { error, fd } = host.open("file", 0, FDFLAG_NONBLOCK);
+  expect(error).toBe(0);
+  // Advisory locks never make read, write or append fail with EAGAIN or park the caller.
+  host.iovecs([new Uint8Array(4).fill(9)]);
+  expect(host.calls.fd_pread!(fd, 0, 1, 0n, 1024)).toBe(0);
+  expect(host.view().getUint32(1024, true)).toBe(4);
+  expect(Array.from(new Uint8Array(host.memory.buffer, 2048, 4))).toEqual([65, 66, 67, 68]);
+  host.iovecs([encode("Z")]);
+  expect(host.calls.fd_pwrite!(fd, 0, 1, 0n, 1024)).toBe(0);
+  const appender = host.open("file", 0, FDFLAG_APPEND | FDFLAG_NONBLOCK);
+  expect(appender.error).toBe(0);
+  host.iovecs([encode("E")]);
+  expect(host.calls.fd_write!(appender.fd, 0, 1, 1024)).toBe(0);
+  expect(host.tell(appender.fd)).toBe(5);
+  // A positioned write past EOF grows the file by exactly what it wrote.
+  host.iovecs([encode("Y")]);
+  expect(host.calls.fd_pwrite!(fd, 0, 1, 8192n, 1024)).toBe(0);
+  const bytes = (await filesystem.readFile("/file"))!;
+  expect(bytes.length).toBe(8193);
+  expect(decode(bytes.subarray(0, 5))).toBe("ZBCDE");
+  expect(bytes.subarray(5, 8192).every((byte) => byte === 0)).toBe(true);
+  expect(bytes[8192]).toBe(89);
+  expect(host.errors).toEqual([]);
 });
 
-test("persistent range errors wake readiness and reach the syscall without waiting", async () => {
-  const { client, handle, release, reading } = await persistentFixture(true);
-  expect(client.tryRead(handle, [new Uint8Array(4)], 0)).toBe(-6);
-  await reading;
-  release();
-  await ready(client, handle, false);
-  expect(client.tryRead(handle, [new Uint8Array(4)], 0)).toBe(-29);
-  expect(client.completions.size).toBe(0);
-});
-
-test("cold open file I/O keeps its inode across unlink and pathname reuse", async () => {
-  const { client, handle, root, path, release, reading } = await persistentFixture();
-  expect(client.tryRead(handle, [new Uint8Array(4)], 0)).toBe(-6);
-  await reading;
-  expect(await client.asyncCall("removePath", [path, false])).toBe(0);
-  await client.asyncCall("writeFile", ["/file"], new Uint8Array([90]));
-  const replacement = await client.asyncCall("resolve", [root, "file"]);
-  expect(replacement.node).not.toBe(handle);
-  release();
-  await ready(client, handle, false);
-  const bytes = new Uint8Array(4);
-  expect(client.tryRead(handle, [bytes], 0)).toBe(4);
-  expect(Array.from(bytes)).toEqual([65, 66, 67, 68]);
-  expect(client.tryWrite(handle, [new Uint8Array([89])], 0)).toBe(-6);
-  await ready(client, handle, true);
-  expect(client.tryWrite(handle, [new Uint8Array([89])], 0)).toBe(1);
-  expect(Array.from(await client.asyncCall("readFile", ["/file"]))).toEqual([90]);
-});
-
-test("try I/O and readiness never enter a completion wait, even after preparation finishes", async () => {
-  const { client, handle } = await fixture();
-  const atomicsWait = Atomics.wait;
-  const completion = client.submit("grow", [handle, PAGE * 2]);
-  // This independent request completes before blocking calls are prohibited.
-  await completion.value();
-  completion.release();
-  Atomics.wait = (() => {
-    throw new Error("Atomics.wait entered outside poll");
-  }) as typeof Atomics.wait;
-  const wait = Object.getPrototypeOf(completion).wait;
-  Object.getPrototypeOf(completion).wait = () => {
-    throw new Error("completion.wait entered outside poll");
+test("poll_oneoff reports a regular file readable and writable at once with its remaining bytes", async () => {
+  const { client } = await pageFixture();
+  holdAllLocks(client());
+  const host = atomicHost(client());
+  cleanups.push(() => host.wasi.descriptors.dispose());
+  const { fd } = host.open("file", 0, FDFLAG_NONBLOCK);
+  host.iovecs([new Uint8Array(1)]);
+  expect(host.calls.fd_read!(fd, 0, 1, 1024)).toBe(0);
+  const view = host.view();
+  const subscriptions = 4096;
+  const events = 8192;
+  for (const [index, type] of [EVENTTYPE_FD_READ, EVENTTYPE_FD_WRITE].entries()) {
+    const at = subscriptions + index * 48;
+    view.setBigUint64(at, BigInt(70 + index), true);
+    view.setUint8(at + 8, type);
+    view.setUint32(at + 16, fd, true);
+  }
+  expect(host.calls.poll_oneoff!(subscriptions, events, 2, 1024)).toBe(0);
+  expect(host.view().getUint32(1024, true)).toBe(2);
+  const event = (index: number) => {
+    const at = events + index * 32;
+    const out = host.view();
+    return {
+      userdata: out.getBigUint64(at, true),
+      error: out.getUint16(at + 8, true),
+      type: out.getUint8(at + 10),
+      nbytes: out.getBigUint64(at + 16, true),
+    };
   };
-  try {
-    expect(client.tryWrite(handle, [new Uint8Array([90])], PAGE * 3)).toBe(-6);
-    await ready(client, handle, true);
-    expect(client.tryWrite(handle, [new Uint8Array([90])], PAGE * 3)).toBe(1);
-    const bytes = new Uint8Array(1);
-    expect(client.tryRead(handle, [bytes], PAGE * 3)).toBe(1);
-    expect(bytes[0]).toBe(90);
-  } finally {
-    Atomics.wait = atomicsWait;
-    Object.getPrototypeOf(completion).wait = wait;
-  }
+  expect([event(0), event(1)]).toEqual([
+    { userdata: 70n, error: 0, type: EVENTTYPE_FD_READ, nbytes: 3n },
+    { userdata: 71n, error: 0, type: EVENTTYPE_FD_WRITE, nbytes: 0n },
+  ]);
 });
 
-test("closing the last open reference cancels and releases pending preparation", async () => {
-  const { client, handle, release, reading } = await persistentFixture();
-  client.retain(handle);
-  expect(client.tryRead(handle, [new Uint8Array(4)], 0)).toBe(-6);
-  await reading;
-  expect(client.completions.size).toBe(1);
-  client.release(handle);
-  expect(client.completions.size).toBe(1);
-  client.release(handle);
-  expect(client.completions.size).toBe(0);
-  release();
+test("cold persistent file I/O keeps its inode across unlink and pathname reuse", async () => {
+  const { payload, lane } = await coldVolume();
+  const fd = await lane.open("/file", { access: "readwrite" });
+  await lane.unlink("/file");
+  const replacement = await lane.open("/file", { access: "write", create: true, exclusive: true });
+  await lane.write(replacement, new Uint8Array([90]));
+  await lane.closeFd(replacement);
+  expect((await lane.stat("/file")).ino).not.toBe((await lane.fstat(fd)).ino);
+  // The open description still reads the orphaned cold inode, block for block.
+  const middle = new Uint8Array(8);
+  expect(await lane.read(fd, middle, 1024n * 1024n)).toBe(8);
+  expect(middle).toEqual(payload.subarray(1024 * 1024, 1024 * 1024 + 8));
+  expect(await lane.write(fd, new Uint8Array([89]), 0n)).toBe(1);
+  const head = new Uint8Array(2);
+  expect(await lane.read(fd, head, 0n)).toBe(2);
+  expect(Array.from(head)).toEqual([89, payload[1]!]);
+  const current = await lane.open("/file", { access: "read" });
+  const now = new Uint8Array(4);
+  expect(await lane.read(current, now, 0n)).toBe(1);
+  expect(now[0]).toBe(90);
 });
 
-test("runtime_proc file read returns EAGAIN before worker poll waits for a real persistent range", async () => {
-  const { client, release, reading } = await persistentFixture();
-  const connection = client.fork();
-  const worker = new Worker(new URL("./fixtures/filesystem-proc-guest.ts", import.meta.url).href);
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  let sawRead = false,
-    sawBlocked = false;
-  try {
-    const result = await new Promise<Record<string, unknown>>((resolve, reject) => {
-      timer = setTimeout(() => reject(new Error("runtime_proc file poll did not wake")), 5000);
-      worker.onerror = reject;
-      worker.onmessage = ({ data }) => {
-        if (data.phase === "before-poll") {
-          sawRead = data.read === -6 && data.offset === 0;
-          if (!sawRead)
-            reject(new Error("cold read did not return EAGAIN without advancing offset"));
-        } else if (data.phase === "blocked") {
-          sawBlocked = true;
-          void reading.then(release);
-        } else resolve(data);
-      };
-      worker.postMessage({ connection }, [connection.port]);
-    });
-    expect(sawRead).toBe(true);
-    expect(sawBlocked).toBe(true);
-    expect(result).toEqual({
-      phase: "done",
-      ready: 1,
-      count: 4,
-      bytes: [65, 66, 67, 68],
-      userdata: 77n,
-    });
-  } finally {
-    clearTimeout(timer);
-    release();
-    worker.terminate();
-  }
+test("persistent storage read errors reach the syscall as EIO instead of parking the reader", async () => {
+  const failReads = { active: false };
+  const { payload, lane } = await coldVolume(failReads);
+  const fd = await lane.open("/file", { access: "read" });
+  failReads.active = true;
+  const bytes = new Uint8Array(4096);
+  expect(await errnoOf(lane.read(fd, bytes, 4096n))).toBe(Errno.EIO);
+  // The failure is not sticky: once storage recovers the same read succeeds.
+  failReads.active = false;
+  expect(await lane.read(fd, bytes, 4096n)).toBe(4096);
+  expect(bytes).toEqual(payload.subarray(4096, 8192));
 });

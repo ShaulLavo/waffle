@@ -32,7 +32,7 @@ function invalid(detail: string): never {
 function logicalAllocation(entry: StorageEntry): string {
   switch (entry.kind) {
     case "indexeddb":
-      return entry.name;
+      return logicalDatabase(entry.name);
     case "service-worker":
       throw new Error("Not an OPFS allocation");
     case "opfs-directory":
@@ -42,6 +42,11 @@ function logicalAllocation(entry: StorageEntry): string {
       return exhaustive;
     }
   }
+}
+/** The kernel Worker names a diskfs workspace's database `waffle-diskfs-<workspace>`. */
+function logicalDatabase(name: string): string {
+  if (!name.startsWith("waffle-diskfs-")) invalid("Invalid IndexedDB workspace prefix");
+  return name.slice("waffle-diskfs-".length);
 }
 function logicalDirectory(name: string): string {
   if (!name.startsWith("bun-wasm-")) invalid("Invalid OPFS directory prefix");

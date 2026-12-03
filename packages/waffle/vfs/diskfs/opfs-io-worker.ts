@@ -31,6 +31,30 @@ export type OpfsIoRequest =
   | {
       readonly id: number;
       readonly incarnation: number;
+      readonly kind: "read-batch";
+      readonly addresses: readonly { readonly extent: number; readonly block: number }[];
+    }
+  | {
+      readonly id: number;
+      readonly incarnation: number;
+      readonly kind: "read-ahead";
+      readonly extent: number;
+      readonly startBlock: number;
+      readonly maxBlocks: number;
+    }
+  | {
+      readonly id: number;
+      readonly incarnation: number;
+      readonly kind: "write-runs";
+      readonly runs: readonly {
+        readonly extent: number;
+        readonly startBlock: number;
+        readonly bytes: ArrayBuffer;
+      }[];
+    }
+  | {
+      readonly id: number;
+      readonly incarnation: number;
       readonly kind: "write-batch";
       readonly items: readonly {
         readonly extent: number;
@@ -86,9 +110,22 @@ export type OpfsIoResponse =
       readonly fatalFault?: boolean;
     };
 
+interface OpfsSyncAccessHandle {
+  read(buffer: ArrayBufferView, options?: { at?: number }): number;
+  write(buffer: ArrayBufferView, options?: { at?: number }): number;
+  truncate(newSize: number): void;
+  getSize(): number;
+  flush(): void;
+  close(): void;
+}
+
+interface OpfsSyncFileHandle extends FileSystemFileHandle {
+  createSyncAccessHandle(): Promise<OpfsSyncAccessHandle>;
+}
+
 interface ExtentHandleSlot {
   readonly extent: number;
-  readonly handle: FileSystemSyncAccessHandle;
+  readonly handle: OpfsSyncAccessHandle;
   dirty: boolean;
   lastUsed: number;
 }
@@ -101,7 +138,7 @@ interface ExtentHandleSlot {
  */
 export class OpfsIoWorkerEngine {
   private dirHandle: FileSystemDirectoryHandle | null = null;
-  private metaHandle: FileSystemSyncAccessHandle | null = null;
+  private metaHandle: OpfsSyncAccessHandle | null = null;
   private readonly extentHandles = new Map<number, ExtentHandleSlot>();
   private readonly touchedExtents = new Set<number>();
   private incarnation = 0;
@@ -165,6 +202,17 @@ export class OpfsIoWorkerEngine {
         const buf = await this.readBlock(req.extent, req.block);
         return { response: { id: req.id, ok: true, bytes: buf }, transfer: [buf] };
       }
+      case "read-batch": {
+        const buf = await this.readBatch(req.addresses);
+        return { response: { id: req.id, ok: true, bytes: buf }, transfer: [buf] };
+      }
+      case "read-ahead": {
+        const buf = await this.readAhead(req.extent, req.startBlock, req.maxBlocks);
+        return { response: { id: req.id, ok: true, bytes: buf }, transfer: [buf] };
+      }
+      case "write-runs":
+        await this.writeRuns(req.runs);
+        return { response: { id: req.id, ok: true }, transfer: [] };
       case "write-batch":
         await this.writeBatch(req.items);
         return { response: { id: req.id, ok: true }, transfer: [] };
@@ -211,7 +259,7 @@ export class OpfsIoWorkerEngine {
     const dir = await disksDir.getDirectoryHandle(dirName, { create });
     // Acquire meta sync handle FIRST (acts as exclusive physical ownership lease, §6.2).
     const metaFile = await dir.getFileHandle("meta", { create });
-    const meta = await metaFile.createSyncAccessHandle();
+    const meta = await (metaFile as OpfsSyncFileHandle).createSyncAccessHandle();
     this.dirHandle = dir;
     this.metaHandle = meta;
     this.incarnation = incarnation;
@@ -237,7 +285,7 @@ export class OpfsIoWorkerEngine {
     this.pendingOpens++;
     try {
       const fh = await this.dirHandle.getFileHandle(`e${extent}`, { create });
-      const handle = await fh.createSyncAccessHandle();
+      const handle = await (fh as OpfsSyncFileHandle).createSyncAccessHandle();
       const slot: ExtentHandleSlot = { extent, handle, dirty: false, lastUsed: ++this.useClock };
       this.extentHandles.set(extent, slot);
       return slot;
@@ -302,6 +350,59 @@ export class OpfsIoWorkerEngine {
     const n = slot.handle.read(buf, { at: block * BLOCK_SIZE });
     if (n !== BLOCK_SIZE) throw new Error(`Short block read (${n}) at e${extent}:${block}`);
     return buf.buffer;
+  }
+
+  private async readBatch(
+    addresses: readonly { readonly extent: number; readonly block: number }[],
+  ): Promise<ArrayBuffer> {
+    const out = new Uint8Array(addresses.length * BLOCK_SIZE);
+    for (let i = 0; i < addresses.length; i++) {
+      const addr = addresses[i]!;
+      if (addr.block < 0 || addr.block >= BLOCKS_PER_EXTENT) throw new Error("Block out of range");
+      const slot = await this.reserveAndAcquireExtent(addr.extent, false);
+      const slice = out.subarray(i * BLOCK_SIZE, (i + 1) * BLOCK_SIZE);
+      const n = slot.handle.read(slice, { at: addr.block * BLOCK_SIZE });
+      if (n !== BLOCK_SIZE) {
+        throw new Error(`Short block read (${n}) at e${addr.extent}:${addr.block}`);
+      }
+    }
+    return out.buffer;
+  }
+
+  private async readAhead(
+    extent: number,
+    startBlock: number,
+    maxBlocks: number,
+  ): Promise<ArrayBuffer> {
+    if (startBlock < 0 || startBlock >= BLOCKS_PER_EXTENT) throw new Error("Block out of range");
+    const slot = await this.reserveAndAcquireExtent(extent, false);
+    const totalBlocks = Math.floor(slot.handle.getSize() / BLOCK_SIZE);
+    const avail = totalBlocks - startBlock;
+    if (avail <= 0) throw new Error(`Short block read (0) at e${extent}:${startBlock}`);
+    const count = Math.min(Math.max(1, maxBlocks), BLOCKS_PER_EXTENT - startBlock, avail);
+    const out = new Uint8Array(count * BLOCK_SIZE);
+    const n = slot.handle.read(out, { at: startBlock * BLOCK_SIZE });
+    if (n < BLOCK_SIZE) throw new Error(`Short block read (${n}) at e${extent}:${startBlock}`);
+    const wholeBytes = Math.floor(n / BLOCK_SIZE) * BLOCK_SIZE;
+    return wholeBytes === out.byteLength ? out.buffer : out.slice(0, wholeBytes).buffer;
+  }
+
+  private async writeRuns(
+    runs: readonly {
+      readonly extent: number;
+      readonly startBlock: number;
+      readonly bytes: ArrayBuffer;
+    }[],
+  ): Promise<void> {
+    this.assertWritableVolume();
+    for (const run of runs) {
+      const slot = await this.reserveAndAcquireExtent(run.extent, false);
+      const view = new Uint8Array(run.bytes);
+      const n = slot.handle.write(view, { at: run.startBlock * BLOCK_SIZE });
+      if (n !== view.byteLength) throw new Error(`Short block run write (${n}/${view.byteLength})`);
+      slot.dirty = true;
+      this.touchedExtents.add(run.extent);
+    }
   }
 
   private async writeBatch(
@@ -459,4 +560,16 @@ export function attachOpfsIoWorkerPort(port: MessagePort): OpfsIoWorkerEngine {
     });
   };
   return engine;
+}
+
+/** Install the OPFS I/O Worker bootstrap listener on a DedicatedWorkerGlobalScope. */
+export function installOpfsIoWorker(scope: {
+  onmessage: ((event: MessageEvent) => void) | null;
+}): void {
+  scope.onmessage = (event: MessageEvent) => {
+    const msg = event.data as { readonly type?: string; readonly port?: MessagePort } | null;
+    if (msg?.type === "attach-port" && msg.port) {
+      attachOpfsIoWorkerPort(msg.port);
+    }
+  };
 }

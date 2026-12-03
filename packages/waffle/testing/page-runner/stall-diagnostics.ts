@@ -622,6 +622,3 @@ export function bindDiagnostics(
 ): void {
   bindings.set(target, { diagnostics, peer, generation });
 }
-export function diagnosticsFor(target: object) {
-  return bindings.get(target);
-}

@@ -59,9 +59,6 @@ import {
   WorkerProcessClient,
   type WorkerProcessMessage,
 } from "../proc/worker-client.js";
-import { FilesystemService } from "../fs/service.js";
-import { MemoryBackend } from "../fs/backend.js";
-import type { FilesystemConnection } from "../fs/protocol.js";
 import { logicalProcessContextGuest as processContextGuest } from "./fixtures/logical-process-context-guest.js";
 
 const nativeWorker = globalThis.Worker;
@@ -78,21 +75,11 @@ let descriptorTables: DescriptorTable[];
 class IdentityFixtureWorker {
   onmessage: ((event: { data: RuntimeWorkerMessage }) => void) | null = null;
   onerror = null;
-  private service?: FilesystemService;
-  constructor(url: string) {
+  constructor(_url: string) {
     launches++;
-    if (!url.endsWith("filesystem.js")) return;
-    const backend = new MemoryBackend();
-    backend.fs.writeFile("/app", new Uint8Array());
-    this.service = new FilesystemService(backend);
   }
   addEventListener() {}
-  postMessage(message: { connect: FilesystemConnection } | RuntimeWorkerRequest) {
-    if ("connect" in message) {
-      ports.push(message.connect.port);
-      this.service!.connect(message.connect);
-      return;
-    }
+  postMessage(message: RuntimeWorkerRequest) {
     requests.push(message);
     ports.push(message.filesystem.port);
     completions.push(this.execute(message));
@@ -137,9 +124,7 @@ class IdentityFixtureWorker {
       },
     );
   }
-  terminate() {
-    this.service?.dispose();
-  }
+  terminate() {}
 }
 
 beforeEach(() => {
@@ -151,7 +136,17 @@ beforeEach(() => {
   completions = [];
   launches = 0;
   descriptorTables = [];
-  globalThis.Worker = IdentityFixtureWorker as unknown as typeof Worker;
+  globalThis.Worker = class extends IdentityFixtureWorker {
+    constructor(url: string) {
+      if (String(url).endsWith("filesystem.js")) {
+        launches++;
+        return new nativeWorker(new URL("../browser/fs-worker.ts", import.meta.url), {
+          type: "module",
+        }) as unknown as IdentityFixtureWorker;
+      }
+      super(url);
+    }
+  } as unknown as typeof Worker;
 });
 
 afterEach(async () => {
@@ -169,7 +164,7 @@ afterEach(async () => {
 function page(hostIdentity?: RuntimeHostIdentity) {
   runtime = createRuntime({
     workers: { fs: "https://fixture.test/filesystem.js" },
-    filesystem: { mode: "memory" },
+    filesystem: { storage: "memory" },
     hostIdentity,
   });
   return runtime;
@@ -180,6 +175,7 @@ async function runChild(
   processKind: "process" | "thread" = "process",
 ) {
   const owner = page(hostIdentity);
+  await owner.filesystem.writeFile("/app", new Uint8Array());
   const adapterContexts: RuntimeProcessIdentity[] = [];
   owner.registerAdapter("identity", (context, service) => {
     adapterContexts.push(context.identity);

@@ -1,9 +1,9 @@
 import { expect, test } from "bun:test";
 import { createRuntimeNetwork } from "../browser/net/runtime.js";
 import { createRing } from "../browser/net/ring.js";
-import type { FilesystemIdentity } from "../fs/protocol.js";
+import { VfsRuntimeClient, type VfsIdentity } from "../vfs/runtime-bridge.js";
 import { createRuntime } from "../index.js";
-import { FilesystemClient } from "../fs/client.js";
+import { SharedFilesystem } from "../browser/shared-fs.js";
 import { ERROR } from "../browser/net/protocol.js";
 import { EBADF, ECANCELED, ECONNREFUSED } from "../browser/net/unix-status.js";
 import { NetHelper, NetNamespace } from "../browser/net/helper.js";
@@ -49,7 +49,7 @@ async function fixture() {
     fetch: async () => {
       throw Error("No external requests");
     },
-    pathScope: { filesystem: {} as FilesystemIdentity, directory: 0 },
+    pathScope: { filesystem: {} as VfsIdentity, directory: 0 },
   });
   function listen(id: number, path: string) {
     const reply = new SharedArrayBuffer(12);
@@ -145,12 +145,12 @@ test("a repeated listener handle cannot lose the first lease", async () => {
 test("real FS repeated listener handle leaves no stale socket after helper disposal", async () => {
   const runtime = createRuntime({
     workers: { fs: new URL("../browser/fs-worker.ts", import.meta.url) },
-    filesystem: { mode: "memory" },
+    filesystem: { storage: "memory" },
   });
   const identity = runtime.filesystem.createIdentity();
-  const client = new FilesystemClient(runtime.filesystem.connect(identity));
+  const client = new VfsRuntimeClient(runtime.filesystem.connect(identity));
   const root = await runtime.filesystem.directoryHandle("/");
-  await client.asyncCall("preopen", ["/"]);
+  client.preopen("/");
   const network = await runtime.network();
   const helper = network.createHelper({
     ring: createRing(),
@@ -243,15 +243,15 @@ test("runtime disposal racing a first path request's scope attach leaves nothing
   const options = {
     workers: { fs: new URL("../browser/fs-worker.ts", import.meta.url) },
     filesystem: {
-      mode: "memory" as const,
+      storage: "memory" as const,
     },
   };
   for (const disposeHelperFirst of [true, false]) {
     const runtime = createRuntime(options);
     await runtime.filesystem.mkdirp("/run");
     const identity = runtime.filesystem.createIdentity();
-    const client = new FilesystemClient(runtime.filesystem.connect(identity));
-    await client.asyncCall("preopen", ["/"]);
+    const client = new VfsRuntimeClient(runtime.filesystem.connect(identity));
+    client.preopen("/");
     const root = await runtime.filesystem.directoryHandle("/");
     const network = await runtime.network();
     const helper = network.createHelper({
@@ -367,5 +367,41 @@ test("an abstract request reaching a shut-down helper replies ECANCELED and bind
     owner.dispose();
     other.dispose();
     namespace.dispose();
+  }
+});
+
+test("socket cleanup does not unlink a replacement at the same pathname", async () => {
+  const filesystem = new SharedFilesystem({
+    worker: new URL("../browser/fs-worker.ts", import.meta.url),
+    storage: "memory",
+  });
+  try {
+    const identity = filesystem.createIdentity();
+    const guestClient = new VfsRuntimeClient(filesystem.connect(identity));
+    const directory = await filesystem.directoryHandle("/");
+    guestClient.preopen("/");
+    const scope = await filesystem.attachSocketScope(identity, directory.handle);
+    try {
+      const first = await scope.client.asyncCall("bindSocketPath", [scope.root, "/socket", 1]);
+      if (!first || typeof first !== "object" || !("binding" in first)) throw Error("bind failed");
+      await filesystem.remove("/socket");
+      const second = await scope.client.asyncCall("bindSocketPath", [scope.root, "/socket", 2]);
+      if (!second || typeof second !== "object" || !("binding" in second))
+        throw Error("rebind failed");
+      const status = await scope.client.asyncCall("unbindSocket", [
+        first.binding,
+        "/socket",
+        1,
+        true,
+      ]);
+      expect((await filesystem.lookup("/socket"))?.kind).toBe("socket");
+      expect(status).toBe(44);
+    } finally {
+      scope.client.dispose();
+      guestClient.dispose();
+      directory.release();
+    }
+  } finally {
+    await filesystem.dispose();
   }
 });

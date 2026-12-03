@@ -1,6 +1,6 @@
 import { expect, spyOn, test } from "bun:test";
 import { Wasi } from "../core/wasi.js";
-import { MemFS } from "../fs/memory.js";
+import { TestVfs as MemFS } from "./vfs-test-fs.js";
 
 const encoder = new TextEncoder();
 const ALL_RIGHTS = (1n << 29n) - 1n;

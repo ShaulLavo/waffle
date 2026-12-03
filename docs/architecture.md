@@ -8,22 +8,21 @@ start with [Getting started](getting-started.md).
 
 `@waffle-os/runtime` exposes a focused set of public entry points, separating application APIs from adapter contracts and explicit non-Vite worker bundles:
 
-| Entry point | Audience | Contents |
-| --- | --- | --- |
-| `@waffle-os/runtime` | App | `createRuntime()`, `probeRuntimeSupport()`, `Runtime`, `RuntimeFilesystem`, `RootedFilesystem`, `runtime.run()` / `runtime.spawn()`, `DurableWriteReceipt`, `VfsError`, `WorkspaceVfs`, shared-memory declarations |
-| `@waffle-os/runtime/vite` | Vite apps | `waffle()` Vite plugin (COOP/COEP/CORP including `304`, `optimizeDeps.exclude`, WebKit-safe single-file workers) |
-| `@waffle-os/runtime/workspaces` | App (landing / admin) | `listWorkspaceNames`, `storedWorkspaces`, `openIdleWorkspace`, `deleteWorkspace`, `deleteUnreadableWorkspace`, recovery and archive exports (zero `runtime.ts` imports) |
-| `@waffle-os/runtime/programs` | App & package authors | `installPrograms`, `defineProgramPackage`, program catalog types |
-| `@waffle-os/runtime/preview` | App | `PreviewRouter`, `createPreviewHostRelay`, preview message protocol |
-| `@waffle-os/runtime/preview/sw` | App Service Worker | `createPreviewServiceWorker`, `PreviewClient` (DOM-free) |
-| `@waffle-os/runtime/search` | App | `createWorkspaceSearch`, parallel workspace matcher, glob compiler, and search worker orchestration |
-| `@waffle-os/runtime/network` | Standalone net | `loadNetworkModule`, standalone Rust `wasm32` network module loader, `NetConnect` types |
-| `@waffle-os/runtime/adapter/host` | Runtime adapters (page) | `BrowserProcessBroker`, `ProcessSupervisor`, `RuntimeSupervisor`, `claimTerminalAuthority` (returning `TerminalAuthority`), `prepareLinkPlan`, `linkedWorkerHooks`, `createPreview1Network`, shared-memory and filesystem host contracts |
-| `@waffle-os/runtime/adapter/worker` | Runtime adapters (worker) | `bootstrap`, `preview1Executor`, `resolvePreview1Executor`, `Wasi`, `MemFS`, `FilesystemClient`, `ProcessABI`, `WorkerProcessClient`, pipe and terminal codecs |
-| `@waffle-os/runtime/adapter/net` | Network adapters & relay | `NetHost`, `NetHelper`, `NetNamespace`, `createRing`, HTTP/1 parser and ring protocol |
-| `@waffle-os/runtime/adapter/node` | Node/Bun CLIs & tests | Node WASI descriptor bridge, `Wasi`, `MemFS`, `ProcessSupervisor`, `WorkerProcessBroker` (zero browser bytes) |
-| `@waffle-os/runtime/workers/*` | Non-Vite bundlers | Explicit worker entries (`./workers/fs`, `./workers/preview1`, `./workers/notification`, `./workers/gpu`, `./workers/search`, `./workers/search-shard`) |
-| `@waffle-os/runtime/tooling` | Build scripts | `wasiBuildConfiguration`, `stageProgram`, `verifyWasiGuest`, `stripWasmNames` |
+| Entry point                         | Audience                  | Contents                                                                                                                                                                                                                                 |
+| ----------------------------------- | ------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `@waffle-os/runtime`                | App                       | `createRuntime()`, `probeRuntimeSupport()`, `Runtime`, `RuntimeFilesystem`, `runtime.run()` / `runtime.spawn()`, `DurableWriteReceipt`, `VfsError`, shared-memory declarations                                                           |
+| `@waffle-os/runtime/vite`           | Vite apps                 | `waffle()` Vite plugin (COOP/COEP/CORP including `304`, `optimizeDeps.exclude`, WebKit-safe single-file workers)                                                                                                                         |
+| `@waffle-os/runtime/workspaces`     | App (landing / admin)     | `createWorkspacesApi`, workspace and archive types (zero `runtime.ts` imports)                                                                                                                                                           |
+| `@waffle-os/runtime/programs`       | App & package authors     | `installPrograms`, `defineProgramPackage`, program catalog types                                                                                                                                                                         |
+| `@waffle-os/runtime/preview`        | App                       | `PreviewRouter`, `createPreviewHostRelay`, preview message protocol                                                                                                                                                                      |
+| `@waffle-os/runtime/preview/sw`     | App Service Worker        | `createPreviewServiceWorker`, `PreviewClient` (DOM-free)                                                                                                                                                                                 |
+| `@waffle-os/runtime/network`        | Standalone net            | `loadNetworkModule`, standalone Rust `wasm32` network module loader, `NetConnect` types                                                                                                                                                  |
+| `@waffle-os/runtime/adapter/host`   | Runtime adapters (page)   | `BrowserProcessBroker`, `ProcessSupervisor`, `RuntimeSupervisor`, `claimTerminalAuthority` (returning `TerminalAuthority`), `prepareLinkPlan`, `linkedWorkerHooks`, `createPreview1Network`, shared-memory and filesystem host contracts |
+| `@waffle-os/runtime/adapter/worker` | Runtime adapters (worker) | `bootstrap`, `preview1Executor`, `resolvePreview1Executor`, `Wasi`, `FilesystemClient`, `ProcessABI`, `WorkerProcessClient`, pipe and terminal codecs                                                                                    |
+| `@waffle-os/runtime/adapter/net`    | Network adapters & relay  | `NetHost`, `NetHelper`, `NetNamespace`, `createRing`, HTTP/1 parser and ring protocol                                                                                                                                                    |
+| `@waffle-os/runtime/adapter/node`   | Node/Bun CLIs & tests     | Node WASI descriptor bridge, `Wasi`, `FilesystemClient`, `ProcessSupervisor`, `WorkerProcessBroker` (zero browser bytes)                                                                                                                 |
+| `@waffle-os/runtime/workers/*`      | Non-Vite bundlers         | Explicit worker entries (`./workers/fs`, `./workers/preview1`, `./workers/notification`, `./workers/gpu`)                                                                                                                                |
+| `@waffle-os/runtime/tooling`        | Build scripts             | `wasiBuildConfiguration`, `stageProgram`, `verifyWasiGuest`, `stripWasmNames`                                                                                                                                                            |
 
 Isolated test harnesses live under `@waffle-os/runtime/testing/*`. For program preload, on-demand installation, picks, and removal, see [Configure program loading](guides/configure-program-loading.md). See [Networking](network.md) for loopback TCP and relays.
 
@@ -46,21 +45,7 @@ const status = wasi.start(instance);
 wasi.descriptors.dispose();
 ```
 
-`FilesystemClient` from `@waffle-os/runtime/adapter/worker` implements `FileSystem`; the direct memory backend (`MemFS`) lives in `packages/waffle/fs/memory.ts` and is exported on `@waffle-os/runtime/adapter/worker` and `@waffle-os/runtime/adapter/node`. Its handles
-are filesystem-owned identities, not paths, reported inode numbers, or concrete tree nodes. A handle
-used by an open description must remain valid after rename or unlink. The host calls `retain`/`release` once per
-open description, not per duplicate; a filesystem worker can use those calls to reclaim detached
-files after their final open description closes. `resolve` walks the real tree relative to
-a directory capability and returns a handle or positive WASI errno. Other path operations work
-on that result, revalidating it against concurrent path changes. Reads and
-writes return byte counts or negative WASI errno, like streams; failures
-do not advance the shared cursor. Resize and timestamp updates return zero or positive WASI errno.
-Path operations use positive errno (creation wraps errors to distinguish them from handles).
-`append` selects EOF and writes the complete iovec atomically, returning both committed bytes and
-the resulting description offset. `create` carries exclusivity so competing nonexclusive creators
-open the same current entry instead of replacing it or failing spuriously.
-`readdir` produces one entry list per call. The blocking worker adapter implements this interface
-with `Atomics.wait`, without changing preview1.
+`FilesystemClient` is the worker adapter for the VFS kernel. The WASI adapter in `packages/waffle/vfs/wasi/adapter.ts` implements the `FileSystem` contract over synchronous guest lanes. Guest workers wait on shared-memory responses while the kernel worker handles requests.
 
 ## Process service
 
@@ -561,28 +546,28 @@ The browser loads this adapter lazily for modules importing the extended process
 `adapter: "preview1"` runs a generic WASI executable without Bun's slot adapter. Existing Bun
 slots and the signal-only preview1 path remain available.
 
-Every guest ABI call is nonblocking except `poll`, blocking `wait_job`, and bounded regular-file
-RPCs on backends that disable direct shared-memory file I/O (such as multi-tab attach). See
+Every guest ABI call is nonblocking except `poll`, blocking `wait_job`, and regular-file `read`
+and `write`, which wait on the process's VFS lane for the kernel worker's reply. See
 [the host ABI reference](host-abi.md) for the full contract and startup-result error table. Descriptor I/O returns a byte count, zero for EOF or
 zero-length I/O, or a negative WASI errno; a partial write is permitted. EAGAIN is -6 and EPIPE
 is -64. Spawn reserves inherited capabilities before returning the child PID.
 
-| Import                                                      | Contract                                                                                                                                                                                                                                               |
-| ----------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `spawn(ptr, len)`                                           | UTF-8 JSON `{ executable, argv, env, cwd, job, fds: [{ child, parent }] }`; job 0 creates a foreground job, -1 creates a background job, and a positive value joins an existing job. Returns PID or negative errno.                                    |
-| `access_start(path_ptr, path_len, cwd_ptr, cwd_len, mode)`  | Copies a UTF-8 executable name and absolute cwd synchronously. `mode` must be X_OK (`1`). Returns a positive process-owned request ID, or a negative errno; it never loads a module or allocates descriptors.                                          |
-| `access_take(request)`                                      | Returns `-EAGAIN` (`-6`) while the query is pending, then consumes it and returns `0` when the live registered file is runnable, or `-ENOENT` (`-44`), `-EACCES` (`-2`), or `-ENOTDIR` (`-54`). A consumed or unknown request returns `-EBADF` (`-8`). |
-| `access_cancel(request)`                                    | Retires the request and discards any late filesystem/registry completion. Returns `0`, or `-EBADF` for an already retired request.                                                                                                                     |
-| `pipe(out)`                                                 | Writes two little-endian u32 fds, reader then writer; returns 0.                                                                                                                                                                                       |
-| `dup(fd)`                                                   | Returns a new fd sharing the open description and offset. Use preview1 `fd_close` to close either binding.                                                                                                                                             |
-| `read(fd, ptr, len)`, `write(fd, ptr, len)`                 | Use the same fd namespace as preview1. Direct shared-memory cold reads/growth prepare asynchronously and return EAGAIN without consuming bytes or advancing the shared offset; backends with direct shared-memory I/O disabled execute one bounded (`<= 64 KiB`) RPC under the offset lock, yielding on pending signals or contended offsets, interrupting in-flight reads on handled signals, and unwinding on fatal signals. |
-| `start_status(pid)`                                         | Returns 0 once executable entry is committed, `-EAGAIN` while startup is pending, a positive WASI startup errno on failure, or `-ECANCELED` if cancellation prevented entry. Does not consume the child.                                               |
-| `wait(pid, out)`                                            | Returns 0 and writes u32 kind (0 exited, 1 signaled, 2 start-failed), then i32 exit code, signal number or positive WASI startup errno respectively; returns `-EAGAIN` before confirmed cleanup.                                                       |
-| `wait_job(job, flags, out)`                                 | Writes the same eight-byte typed result as `wait`; flags 0 blocks until completion, flags 1 returns `-EAGAIN` while pending.                                                                                                                           |
-| `kill(pid, sig)`, `kill_job(job, sig)`, `probe_process(pid)` | Return 0 or negative errno. PID targets require self/ancestor authority; a job requires its exact owner; `probe_process` probes by logical PID `P` with no side effects.                                                                               |
-| `job_of(pid)`                                               | Returns the job ID or negative errno. PID 0 selects the caller. Ordinary Bun children explicitly join `job_of(0)`; detached children create a new job with selector 0.                                                                                 |
-| `poll(subs, count, timeout_ms, out)`                        | Returns event count; 0 on timeout or a pending signal. Timeout -1 has no deadline.                                                                                                                                                                     |
-| `interrupted()`, `signal(sig, mode)`, `default_signal(sig)` | Share the signal queue and dispositions. Errors use negative WASI errno: EINVAL -28, ENOTSUP -58, unavailable adapter ENOSYS -52. Terminating defaults unwind with `ProcessSignalExit`; ignored defaults return 0.                                     |
+| Import                                                       | Contract                                                                                                                                                                                                                                                 |
+| ------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `spawn(ptr, len)`                                            | UTF-8 JSON `{ executable, argv, env, cwd, job, fds: [{ child, parent }] }`; job 0 creates a foreground job, -1 creates a background job, and a positive value joins an existing job. Returns PID or negative errno.                                      |
+| `access_start(path_ptr, path_len, cwd_ptr, cwd_len, mode)`   | Copies a UTF-8 executable name and absolute cwd synchronously. `mode` must be X_OK (`1`). Returns a positive process-owned request ID, or a negative errno; it never loads a module or allocates descriptors.                                            |
+| `access_take(request)`                                       | Returns `-EAGAIN` (`-6`) while the query is pending, then consumes it and returns `0` when the live registered file is runnable, or `-ENOENT` (`-44`), `-EACCES` (`-2`), or `-ENOTDIR` (`-54`). A consumed or unknown request returns `-EBADF` (`-8`).   |
+| `access_cancel(request)`                                     | Retires the request and discards any late filesystem/registry completion. Returns `0`, or `-EBADF` for an already retired request.                                                                                                                       |
+| `pipe(out)`                                                  | Writes two little-endian u32 fds, reader then writer; returns 0.                                                                                                                                                                                         |
+| `dup(fd)`                                                    | Returns a new fd sharing the open description and offset. Use preview1 `fd_close` to close either binding.                                                                                                                                               |
+| `read(fd, ptr, len)`, `write(fd, ptr, len)`                  | Use the same fd namespace as preview1. Regular files make one synchronous VFS lane call at the descriptor's shared offset and advance it by the bytes moved. Streams use their immediate `tryRead`/`tryWrite`; a terminal without them returns `EAGAIN`. |
+| `start_status(pid)`                                          | Returns 0 once executable entry is committed, `-EAGAIN` while startup is pending, a positive WASI startup errno on failure, or `-ECANCELED` if cancellation prevented entry. Does not consume the child.                                                 |
+| `wait(pid, out)`                                             | Returns 0 and writes u32 kind (0 exited, 1 signaled, 2 start-failed), then i32 exit code, signal number or positive WASI startup errno respectively; returns `-EAGAIN` before confirmed cleanup.                                                         |
+| `wait_job(job, flags, out)`                                  | Writes the same eight-byte typed result as `wait`; flags 0 blocks until completion, flags 1 returns `-EAGAIN` while pending.                                                                                                                             |
+| `kill(pid, sig)`, `kill_job(job, sig)`, `probe_process(pid)` | Return 0 or negative errno. PID targets require self/ancestor authority; a job requires its exact owner; `probe_process` probes by logical PID `P` with no side effects.                                                                                 |
+| `job_of(pid)`                                                | Returns the job ID or negative errno. PID 0 selects the caller. Ordinary Bun children explicitly join `job_of(0)`; detached children create a new job with selector 0.                                                                                   |
+| `poll(subs, count, timeout_ms, out)`                         | Returns event count; 0 on timeout or a pending signal. Timeout -1 has no deadline.                                                                                                                                                                       |
+| `interrupted()`, `signal(sig, mode)`, `default_signal(sig)`  | Share the signal queue and dispositions. Errors use negative WASI errno: EINVAL -28, ENOTSUP -58, unavailable adapter ENOSYS -52. Terminating defaults unwind with `ProcessSignalExit`; ignored defaults return 0.                                       |
 
 Poll subscriptions are 16 bytes: u32 kind, u32 id, u64 userdata. Output events are 16 bytes:
 u64 userdata, u32 kind, u32 flags. All fields are little-endian. Kinds are readable fd (0),
@@ -598,205 +583,9 @@ a preview1 blocking stdin callback accidentally.
 
 ## Shared filesystem service
 
-One filesystem worker runs `installFilesystemWorker(self, backendFactory)` and owns the tree.
-The browser entrypoint selects `PersistentBackend` with `IndexedDBStorage` by default; standalone
-workers may still use the default `MemoryBackend`. The page, editor and every guest share that
-tree; completed writes are visible before exit.
+`SharedFilesystem` owns the VFS kernel worker and exposes asynchronous page operations. The worker owns `VfsEngine`, the lane supervisor, dispatcher, and mounted drivers. Guest WASI calls use shared-memory lanes; the page uses the worker host client. The default root is tmpfs, with tmpfs at `/run`, procfs at `/proc`, and devfs at `/dev`.
 
-### Persistence and durability
-
-See [storage ownership and lifecycle](storage.md) for `whenBusy`, waiting, takeover and disposal.
-
-`StorageBackend` separates index loading, immutable payload reads, batched commits and flushing
-from guest transport. `PersistentBackend.open(storage)` loads only the index. Payloads enter the
-shared pool on first read or modification; clean idle files can leave it again. The workspace
-may therefore exceed the 1.5 GiB resident pool, subject to browser storage quota. Dirty data cannot
-be evicted before its checkpoint commits. Files may span segments and are limited by the configured shared pool.
-
-Ordinary writes acknowledge shared-memory completion, not durability. Background checkpoints
-collect changed shared slots (including direct guest writes) and changed inode metadata. Each
-checkpoint copies a coherent view under the shared locks, releases them, and commits in the
-background. While a checkpoint is pending, timer-driven checkpoints coalesce later edits instead
-of queuing more payload copies. Namespace link counts track renames and removals incrementally;
-only deleting a subtree visits that subtree. A cold read leaves the service queue while waiting
-for storage, then revalidates its capability and current path before execution, so it cannot hold
-up unrelated memory reads or writes. The owner also keeps verified cold pages in private memory,
-least recently read first out, under a 32 MiB accounting budget. Each page counts its bytes plus a
-fixed estimate of its bookkeeping, so the budget also bounds many tiny files. A payload key names
-one immutable stored version, so rereading an unmodified file skips the storage read and its
-checksums. A hit still asks storage whether its current owner can serve the payload, so another
-tab's takeover refuses it. A written file is resident and never consults these pages. `fd_sync`,
-`fd_datasync`, `client.asyncCall("flush")` and the page's `fs.flush()` explicitly wait for storage.
-`fs.drain()` is only a page-side ordering barrier. Editors mark a save successful and notify HMR
-only after the durable flush resolves; errors leave the edit unsaved. Startup publishes a hidden
-completion directory only after all examples or template files are written. An interrupted seed
-is retried as a clean initialization; completed workspaces preserve edits and intentional deletions.
-The sandbox's explicit reset restores its template and retries an interrupted reset on next startup.
-
-IndexedDB commits use strict-durability atomic transactions. Immutable payloads and checksummed
-metadata deltas commit beside the previous version, together with the active-generation marker.
-Every 128 checkpoints, a new checksummed base index replaces the older of two snapshot slots.
-Garbage collection retains payloads needed by both bases, their replayable deltas and still-open
-detached files; these runtime-only payload pins do not resurrect deleted names. Recovery discards
-abandoned journal successors before committing again, preventing an old broken branch from
-reconnecting to a new save. It validates checksums and the inode graph; existing
-but unrecoverable storage raises an error rather than silently creating an empty filesystem.
-
-`SharedFilesystem({ mode: "memory" })` selects a disposable memory-only filesystem;
-`name` selects an isolated database for tests/workspaces. Closing a page without a completed
-flush may lose its uncommitted edits; browser persistence is not a power-loss-safe host filesystem.
-
-Ports schedule requests; each request owns a block in its connection's stable shared arena with a
-32-byte completion header and a response room of at most 64 KiB. Inputs up to 64 KiB share that block.
-A larger input is copied once into a private ArrayBuffer and transferred before the guest parks, so a
-blocked guest keeps the same arena and the same `Atomics.wait` notification. An explicit `capacity`
-above 64 KiB is clamped to that room. Results that do not fit use the overflow path and are read
-in 64 KiB pieces, not placed in a fixed-size process snapshot. A completion owns
-its buffer until `release()`; buffers and revocation words are never recycled between guests.
-
-Every request debits the connection's logical limit of 2,147,479,552 bytes, inline or private, and
-is refused synchronously with errno 48 when it cannot fit. A private input also reserves its full
-byte length from the namespace before the buffer exists; that charge ends when the service gives
-up the request, or at successful connection retirement if the message never arrived. The arena
-itself reserves 134,316,032 bytes, enough for 1,024 live blocks under first-fit placement. Those
-figures are logical accounting and declared address space, not measured physical memory.
-
-```ts
-const request = client.submit("read", [handle, 4096, 0]); // does not block
-client.readiness(request.id); // { kind: 3, id, ready } for a future process poller
-try {
-  const bytes = await request.value();
-} finally {
-  request.release();
-}
-```
-
-`ready`, `epoch`, `wait()`, `value()`, `cancel()` and `release()` are exposed on the completion.
-The connection's shared `signal` changes on completion/cancellation so a future poller can
-recheck readiness. No `runtime_proc` imports are implemented here. Read, stat and resolved-path
-caches are bounded and validated by the shared mutation epoch. Retained open files read and
-write shared pages directly when capacity is already allocated; neither operation needs a port
-round trip. In-capacity appends select EOF and write atomically in the guest too; namespace edits and growth
-remain service-owned. A direct read enters its connection's host section, checks revocation, then takes
-the file's lock once and checks revocation again before copying straight into the guest's buffers;
-writes and appends also hold the global mutation lock,
-so the epoch stays odd until their bytes, size and timestamp are in place. Cached opens/closes use per-connection shared reference counts, while the
-service alone owns backend pins. Preopens and open descriptions retain handles; transient path pins
-are bounded and evicting them invalidates cached paths.
-
-The service owns the page allocator and grows capacity geometrically in 4 KiB storage pages, across
-fixed 16 MiB SharedArrayBuffer segments. Only the service builds a segment, when a page in it is
-first needed, so a new tree holds no backing beyond its root. A connection starts with the
-segments its launcher already held, and the service offers every later one by index on the
-connection's port. That delivery only makes access direct. A page table entry may name a page in
-a segment an agent lacks: every direct path resolves its backing before it changes anything, and
-on a miss the service performs the operation through the request arena that was attached before
-the guest ran. A synchronous guest therefore sees completed growth without returning to its event
-loop or receiving another port message.
-
-An immediate (`try`) write to such a page never waits for the service. The first call hands the
-service a private copy of at most 64 KiB and returns EAGAIN with nothing changed. The retry
-commits in attached metadata, under the same nonblocking locks as a direct write, and marks the
-file not resident. That state already sends every direct read, write and readiness probe to the
-service, which copies the staged bytes into the file's existing pages before it serves, persists
-or reclaims anything. The commit needs no free page and does not depend on what the file held when
-it was staged. The service applies or withdraws each staged write exactly once.
-`createFilesystemIdentity(undefined, maxBytes)` configures
-the pool cap (1.5 GiB by default, rounded to whole segments); files can span segments up to the
-independent 1 GiB per-file ceiling. A full pool reports WASI ENOSPC, while a request beyond the addressable
-maximum reports WASI EFBIG.
-The 1.5 GiB ceiling leaves 512 MiB of headroom for sequential package installs beyond a
-retained 1 GiB tree. Smaller explicit caps still apply. It is a payload reservation limit,
-not an aggregate browser or process memory budget. The fixed allocator layout occupies
-33,813,544 bytes including its first 16 MiB data segment. Ordinary connections and
-startup-admitted standalone roots allocate that same exact layout. Startup admission
-adds 512 control bytes to the root backing charge. Additional payload backing grows
-lazily in 16 MiB steps. Browser allocation failure can still return ENOSPC below the
-configured cap, and grown backing remains allocated until disposal.
-`resources()` reports allocated backing bytes, data-pool and metadata bytes (including private
-capability tables), used/free bytes, the configured cap, and registered identities. Only
-segments that were built count as backing storage. Built segments are retained for page
-reuse until the filesystem is disposed, and are never handed to another tree.
-
-Storage geometry lives in the private `fs/storage-geometry.ts` module. All mapping blocks
-hold 64 entries, so one pool serves every level. A leaf maps 256 KiB of logical file data.
-Each file has eight root words: seven direct leaves cover its first 1.75 MiB, and one tail
-pointer reaches a top block and branch blocks up to the 1 GiB file limit. Whether a page
-uses the tail depends only on its logical index, so growth never reinterprets an existing
-root. The 40,758-block pool covers every distribution of files and data within the fixed
-limits. This addressing is independent of the 4,096 physical pages per 16 MiB segment.
-Transport chunks and WebAssembly memory pages remain 64 KiB. The fixed layout retains
-32,768 slots, including reserved slot zero.
-
-An observed workspace allocates 393,216 physical reader counters, or 1,572,864 bytes.
-A retained resident selection stores one 32-bit physical page ID per page. One aligned
-256 MiB pin charges 262,400 metadata bytes against the unchanged 2 MiB reader metadata
-limit. Seven overlapping selections of that full range fit before structured metadata
-pressure. Physical pin bytes are shared. Closing a selection releases its IDs and admits
-the next pin. Reads borrowing one selection keep its existing shared lifetime.
-
-Smaller storage pages reduce small-file padding, not the runtime's other buffers,
-request arenas, or guest memories. Built segments remain a high-water allocation;
-current used bytes do not measure committed backing or native residency.
-
-Connections carry their own revocation word and every ancestor's word, plus a shared ancestry
-wake signal. Blocking waits recheck revocation after a signal change; asynchronous values use
-one `Atomics.waitAsync` watcher per active client alongside ordinary port notifications. Before
-physically terminating a guest, its controller must `await waitForFilesystemQuiescence(identity)`,
-then call `reapFilesystem(identity)` and sweep the service. Quiescence revokes synchronously and
-waits for the connection's shared host-section count to reach zero. Every direct lock, capability
-reference change and page write is admitted before checking revocation; a later entrant must abort
-before touching storage. Looking only at current lock owners is not a safe replacement for this fence.
-Each descendant has a separate count and must be quiesced separately, even after root revocation.
-
-The count supports nested synchronous host operations, but no host section or filesystem lock may
-span an `await` or a call into guest Wasm. The direct I/O hot path adds an admission increment and
-revocation check before locking, then a decrement and notification when its last section exits;
-it still uses the same file/global locks and shared-page copies. The service retains pins until
-quiescence without blocking its event loop or requiring a guest message. `reapFilesystem` may also
-be called after independently proven physical death to recover abandoned locks and settle an
-existing quiescence waiter; a termination request or worker error alone is not that proof.
-A filesystem-worker error revokes the root and wakes all descendants, so an absent completion
-message cannot strand a guest or page startup.
-The filesystem owner takes file and global locks with a waiting acquisition. Another owner's
-section is synchronous and short, and while it waits the owner sweeps connections and reclaims
-the locks of proven-dead owners. A blocking request never fails with EAGAIN because another owner
-holds a shared lock; one cancelled or revoked during the wait ends cancelled. Only nonblocking
-guest paths (`try*` I/O and readiness probes) report that contention as EAGAIN.
-When a blocked guest spawns a child, it creates only a `FilesystemIdentity`. The runnable page
-uses `connectFilesystemIdentity` to create the MessageChannel and attach the service endpoint,
-then transfers the client endpoint to the child. Creating a new channel in a blocked guest
-would deadlock Firefox. `createFilesystemConnection`/`client.fork()` are for runnable controllers
-and non-blocking setup, not that guest spawn path. A low-level `FilesystemClient` also needs the
-trusted `FilesystemClientOptions.connect` capability before `fork()` can allocate an identity or
-channel; without it, `fork()` fails with `ENOTSUP`. Ordinary `SharedFilesystem.fork()` supplies
-that connector through the dedicated filesystem Worker and is unchanged.
-
-Every fd belongs to `wasi.descriptors`. A binding holds its own rights and optional preopen name;
-it references an `OpenDescription` holding a file, directory, pipe or terminal resource. `dup`
-shares file offset and append mode but copies rights. `inherit` retains before returning, so the
-parent can close immediately. Close, replacement, `proc_exit` and table disposal drop references;
-the final reference invokes the resource's release callback. A WASM `_start` that returns normally
-keeps descriptors alive (Bun light continues on the host engine); the executor disposes them when
-the run finishes or traps.
-
-Pipe and terminal services implement `Stream`. I/O returns bytes or negative WASI errno; readiness
-is level-triggered readable/writable/hang-up state. `poll_oneoff` rechecks blocked descriptors,
-reports expired clocks alongside ready fds, and reports per-event capability/descriptor errors.
-The synchronous host waits directly on a single shared stream notification, preserving the
-sequence observed before scanning. Distinct notification sources use bounded rescans; signal
-interrupts return EINTR without consuming the queued signal. Inject bound endpoints through
-`stdio` to replace the default terminal descriptions. Generic process endpoints supply inherited
-reference counts; Bun's existing child transport remains available through its slot adapter.
-
-Imports are limited to implemented `wasi_snapshot_preview1` names, the built-in
-`runtime_fs.path_permissions_get` query, and explicit `namespaces`.
-An unknown namespace/name fails at linking, rather than receiving a fabricated ENOSYS stub.
-Imported memories must be supplied as `WebAssembly.Memory` values in their declared namespace;
-the host uses that memory even when the guest does not re-export it. Bun's socket slot adapter
-configures `hostCallFd` and `hostCall` in the consumer; no Bun networking code is pulled into core.
-
-Worker adapters can import `memoryViews` from `@waffle-os/runtime/adapter/worker`.
+Set `filesystem.storage` to `"indexeddb"` or `"opfs"` for a diskfs root, or to `"auto"` to select an available persistent backend. OPFS uses a separate I/O worker for synchronous access handles. Persistent workspaces use a cross-tab writer lease. See [Filesystem storage](vfs.md) and [Startup observation](runtime-startup.md).
 
 ## Lazy network implementation
 

@@ -38,15 +38,13 @@ export function permissionsFor(kind: FileStat["kind"], mode: number): FilePermis
  * cannot hold them exactly, so the guest-facing filesystem keeps them as bigint. */
 export type FileTime = bigint;
 const NS_PER_MS = 1_000_000n;
-export const MAX_FILE_TIME: FileTime = 0xffff_ffff_ffff_ffffn;
 // Captured at load: guest code shares this realm and may replace the global later.
 const bigint = BigInt;
-const number = Number;
 // Writes in the same millisecond reuse one bigint instead of allocating two per write.
 let lastMs = Number.NaN;
 let lastTime: FileTime = 0n;
 /** A whole-millisecond clock reading as a file time. */
-export function msFileTime(ms: number): FileTime {
+function msFileTime(ms: number): FileTime {
   if (ms !== lastMs) {
     lastTime = bigint(ms) * NS_PER_MS;
     lastMs = ms;
@@ -57,16 +55,9 @@ export function msFileTime(ms: number): FileTime {
 export function fileTimeNow(): FileTime {
   return msFileTime(Date.now());
 }
-/** Whole milliseconds, the unit of the host workspace layer. */
-export function fileTimeMs(time: FileTime): number {
-  return number(time / NS_PER_MS);
-}
-export function isFileTime(value: unknown): value is FileTime {
-  return typeof value === "bigint" && value >= 0n && value <= MAX_FILE_TIME;
-}
-
 export interface FileStat {
   kind: "file" | "directory" | "socket" | "symlink";
+  dev?: number;
   ino: number;
   nlink: number;
   size: number;
@@ -75,6 +66,11 @@ export interface FileStat {
   ctime: FileTime;
   /** Absent means unsupported, not mode zero. */
   mode?: number;
+}
+export interface RetainIntent {
+  readonly access: "read" | "write" | "readwrite";
+  readonly sync?: boolean;
+  readonly nonblock?: boolean;
 }
 export interface DirectoryEntry {
   name: string;
@@ -105,29 +101,6 @@ export type CooperativePath =
 export interface CooperativePathLease {
   readonly result: CooperativePath;
   release(): void;
-}
-
-export function cooperativeResolveOptions(value: unknown): CooperativeResolveOptions {
-  if (
-    typeof value !== "object" ||
-    value === null ||
-    Array.isArray(value) ||
-    Object.keys(value).length !== 2 ||
-    !Object.hasOwn(value, "expectedAlias") ||
-    !Object.hasOwn(value, "machineId")
-  )
-    throw new FilesystemError(28);
-  const { expectedAlias, machineId } = value as Partial<CooperativeResolveOptions>;
-  if (
-    typeof machineId !== "boolean" ||
-    (expectedAlias !== null &&
-      (typeof expectedAlias !== "number" ||
-        !Number.isInteger(expectedAlias) ||
-        expectedAlias < 0 ||
-        expectedAlias > 0xffff_ffff))
-  )
-    throw new FilesystemError(28);
-  return { expectedAlias, machineId };
 }
 
 export function isCooperativePath(value: unknown): value is CooperativePath {
@@ -186,7 +159,7 @@ export function retainCooperativePath(
 export interface FileSystem {
   preopen(path: string): FileHandle;
   /** One retain/release pair per open description; duplicates share that lifetime. */
-  retain(handle: FileHandle): void;
+  retain(handle: FileHandle, intent?: RetainIntent): void;
   release(handle: FileHandle): void;
   /** `rooted` resolves in the guest's root namespace, as Linux does: an absolute link target
    * restarts at the filesystem root and `..` climbs above `directory`, stopping at the root.
@@ -241,11 +214,14 @@ export interface FileSystem {
   /** Preview1 bytes after cookie, bounded by unsigned 32-bit byteLength, including a partial dirent. */
   readdirPage(handle: FileHandle, cookie: bigint, byteLength: number): Uint8Array;
   /** Atomically create at parent/name; exclusive rejects existing entries. Nonexclusive file
-   * creation returns the current entry, even if it appeared after resolve. */
+   * creation returns the current entry, even if it appeared after resolve. A file opened this way
+   * takes `intent`'s access and flags (read-write without one), since its later retain only
+   * counts a reference. */
   create(
     path: ResolvedPath,
     kind: "file" | "directory" | "socket",
     exclusive?: boolean,
+    intent?: RetainIntent,
   ): FileHandle | { error: number };
   bindSocket(parent: FileHandle, name: string, lease: number): SocketBinding | { error: number };
   unbindSocket(binding: SocketBinding, name: string, lease: number, unlink: boolean): number;
@@ -280,7 +256,7 @@ export const F_RDLCK = 0;
 export const F_WRLCK = 1;
 export const F_UNLCK = 2;
 
-export interface FileLockRange {
+interface FileLockRange {
   readonly type: 0 | 1 | 2;
   readonly start: number;
   /** Length in bytes; 0 means to EOF (infinity). */
@@ -339,7 +315,7 @@ export type WatchBatch =
   | { readonly kind: "closed"; readonly events: readonly [] };
 
 /** One ready subscription returned by a batched owner drain. */
-export type WatchDrainEntry =
+type WatchDrainEntry =
   | { readonly id: number; readonly batch: WatchBatch }
   | { readonly id: number; readonly errno: number };
 

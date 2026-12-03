@@ -31,10 +31,10 @@ function originalResult() {
     pendingArmRejected: true,
   });
   const stages = [
-    "fs-service",
-    "fs-service-parked",
-    "fs-direct",
-    "fs-direct-parked",
+    "fs-create",
+    "fs-create-parked",
+    "fs-update",
+    "fs-update-parked",
     "network",
     "network-parked",
     "process",
@@ -232,7 +232,7 @@ test("normal command controls discover the complete notification command and its
     "notification-startupReject",
   ]);
 });
-test("ordinary command asset preparation includes all seven original sources", async () => {
+test("ordinary command asset preparation includes notification and VFS workers", async () => {
   const assets = await adapter.assets({ scratch: "/unused", signal: AbortSignal.timeout(5000) });
   expect(Object.keys(assets)).toEqual(["/page.js"].concat(Object.keys(notificationSources)));
   for (const asset of Object.values(assets)) {

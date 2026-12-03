@@ -481,7 +481,7 @@ test("packed upstream ncurses 6.6 clear qualifies in a real Waffle worker agains
     runtime = createRuntime({
       workers: { fs: new URL("../../waffle/browser/fs-worker.ts", import.meta.url) },
       filesystem: {
-        mode: "memory",
+        storage: "memory",
       },
       programs: { onDemand: [selection] },
     });

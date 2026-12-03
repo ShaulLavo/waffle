@@ -21,7 +21,7 @@ export function createThreadRuntime(
         (local ? new URL("../browser/fs-worker.ts", import.meta.url) : "/fs-worker.js"),
     },
     filesystem: {
-      mode: "memory",
+      storage: "memory",
     },
     processHost: (options) => {
       fixture?.connect(options.filesystem);

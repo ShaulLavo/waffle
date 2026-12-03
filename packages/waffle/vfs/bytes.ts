@@ -11,12 +11,8 @@ import {
 
 const utf8Encoder = new TextEncoder();
 
-export const DOT_BYTES = new Uint8Array([0x2e]);
-export const DOTDOT_BYTES = new Uint8Array([0x2e, 0x2e]);
-export const SLASH_BYTES = new Uint8Array([0x2f]);
-
 /** Reject unpaired UTF-16 surrogates in JS strings (Spec Section 3.1). */
-export function assertValidUnicodeString(value: string): void {
+function assertValidUnicodeString(value: string): void {
   for (let i = 0; i < value.length; i++) {
     const code = value.charCodeAt(i);
     if (code >= 0xd800 && code <= 0xdbff) {
@@ -99,6 +95,14 @@ export interface ParsedBytePath {
   readonly components: readonly Uint8Array[];
 }
 
+/** A symlink target is a pathname: non-empty, at most PATH_MAX bytes and NUL-free. */
+export function validateSymlinkTarget(target: Uint8Array): void {
+  if (target.byteLength === 0) throw new VfsErrnoError(Errno.ENOENT, "Empty symlink target");
+  if (target.byteLength > PATH_MAX)
+    throw new VfsErrnoError(Errno.ENAMETOOLONG, "Symlink target exceeds PATH_MAX");
+  if (target.includes(0)) throw new VfsErrnoError(Errno.EINVAL, "Symlink target contains NUL");
+}
+
 /** Parse a raw byte path, validating PATH_MAX, NUL bytes, and per-component NAME_MAX. */
 export function parseBytePath(raw: Uint8Array): ParsedBytePath {
   if (raw.byteLength === 0) throw new VfsErrnoError(Errno.ENOENT, "Empty pathname");
@@ -169,7 +173,7 @@ export function clampDirPageLimit(limit: number): number {
 }
 
 /** Binary search for the first index whose entry name is strictly greater than `afterName`. */
-export function findFirstIndexAfter<T>(
+function findFirstIndexAfter<T>(
   sorted: readonly T[],
   getName: (item: T) => Uint8Array,
   afterName: Uint8Array | undefined,
@@ -183,29 +187,6 @@ export function findFirstIndexAfter<T>(
     else hi = mid;
   }
   return lo;
-}
-
-/** Paginate a byte-sorted directory entry array using key-based continuation. */
-export function sliceSortedDirectoryPage(
-  sorted: readonly DirectoryEntry[],
-  cursor: DirectoryCursor,
-  limit: number,
-): DirectoryPage {
-  const maxItems = clampDirPageLimit(limit);
-  const start = findFirstIndexAfter(sorted, (entry) => entry.name, cursor.afterName);
-  if (start >= sorted.length) return { entries: [], nextCursor: undefined, done: true };
-  const slice = sorted.slice(start, start + maxItems).map((entry) => ({
-    name: new Uint8Array(entry.name),
-    ino: entry.ino,
-    kind: entry.kind,
-  }));
-  const done = start + slice.length >= sorted.length;
-  const last = slice[slice.length - 1]!;
-  return {
-    entries: slice,
-    nextCursor: done ? undefined : { afterName: new Uint8Array(last.name) },
-    done,
-  };
 }
 
 const MAX_RETAINED_DIR_CURSORS = 256;
@@ -293,4 +274,17 @@ export class RetainedDirCursorTable {
     }
     this.cursors.clear();
   }
+}
+
+/** Concatenate byte chunks into one new buffer. */
+export function concatBytes(chunks: readonly Uint8Array[]): Uint8Array {
+  let total = 0;
+  for (const c of chunks) total += c.byteLength;
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) {
+    out.set(c, off);
+    off += c.byteLength;
+  }
+  return out;
 }

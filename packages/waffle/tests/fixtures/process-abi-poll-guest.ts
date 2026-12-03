@@ -4,7 +4,7 @@ import { ProcessABI, type ProcessService } from "../../proc/abi.js";
 import { readOutcome } from "../../proc/outcome.js";
 import { signalPending, type SignalTransport } from "../../proc/signals.js";
 import { DescriptorTable } from "../../core/descriptors.js";
-import { MemFS } from "../../fs/memory.js";
+import { noFilesystem } from "./no-filesystem.js";
 
 const { mode, pid, child, childOutcome, wake, signals, captured } = workerData as {
   mode: "signal" | "child";
@@ -39,7 +39,7 @@ const abi = new ProcessABI({
   processIdentity: { pid, parentPid: 0 },
   memory,
   descriptors,
-  fs: new MemFS(),
+  fs: noFilesystem(),
   pid,
   service,
   signals,

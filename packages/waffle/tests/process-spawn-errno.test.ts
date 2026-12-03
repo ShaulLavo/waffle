@@ -1,8 +1,8 @@
 import { outcomeWord } from "../proc/outcome.js";
-import { expect, test } from "bun:test";
+import { afterEach, expect, test } from "bun:test";
 import { DescriptorTable } from "../core/descriptors.js";
-import { MemFS } from "../fs/memory.js";
-import { FilesystemError } from "../fs/protocol.js";
+import { TestVfs } from "./vfs-test-fs.js";
+import { FilesystemError } from "../core/filesystem.js";
 import { ProcessABI, type ProcessService } from "../proc/abi.js";
 import { createSignalState } from "../proc/signals.js";
 import { ProcessError } from "../proc/types.js";
@@ -30,7 +30,7 @@ for (const [name, error, errno] of [
       processIdentity: { pid: 1, parentPid: 0 },
       memory,
       descriptors,
-      fs: new MemFS(),
+      fs: testFilesystem(),
       pid: 1,
       service,
       signals: {
@@ -55,7 +55,7 @@ test("other ABI calls preserve filesystem errno rather than remapping spawn capa
     processIdentity: { pid: 1, parentPid: 0 },
     memory: new WebAssembly.Memory({ initial: 1 }),
     descriptors,
-    fs: new MemFS(),
+    fs: testFilesystem(),
     pid: 1,
     service: {
       jobOf() {
@@ -123,7 +123,7 @@ for (const [name, error, errno] of [
       processIdentity: service.processIdentity,
       memory,
       descriptors,
-      fs: new MemFS(),
+      fs: testFilesystem(),
       pid: state.pid,
       service,
       signals: state.signals,
@@ -185,7 +185,7 @@ for (const kind of ["exit", "worker signal", "process signal"] as const)
       processIdentity: service.processIdentity,
       memory,
       descriptors,
-      fs: new MemFS(),
+      fs: testFilesystem(),
       pid: state.pid,
       service,
       signals: state.signals,
@@ -261,3 +261,13 @@ for (const hook of ["commit", "release"] as const)
       descriptors.dispose();
     }
   });
+
+const testFilesystems: TestVfs[] = [];
+function testFilesystem(): TestVfs {
+  const fs = new TestVfs();
+  testFilesystems.push(fs);
+  return fs;
+}
+afterEach(() => {
+  for (const fs of testFilesystems.splice(0)) fs.close();
+});

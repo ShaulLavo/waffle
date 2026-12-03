@@ -5,7 +5,7 @@
  * and zero mutable shared filesystem pages.
  */
 
-export const LANE_CONTROL_BYTES = 4096;
+const LANE_CONTROL_BYTES = 4096;
 export const LANE_PAYLOAD_BYTES = 65_536;
 export const LANE_TOTAL_BYTES = LANE_CONTROL_BYTES + LANE_PAYLOAD_BYTES; // 69,632 B (68 KiB)
 export const MAX_ADMITTED_LANES = 30; // 30 * 68 KiB = 2,040 KiB <= 2 MiB RPC lane budget
@@ -50,6 +50,9 @@ export const WORD_REPLY_FLAGS = 23;
 export const WORD_REPLY_INCARNATION = 24;
 /** Guest-published frame sequence echoed on every continuation ACK / input frame. */
 export const WORD_GUEST_FRAME_SEQ = 25;
+/** Four-word watch-cell slice (words 28..31); index 3 (word 31) counts committed watch records. */
+export const WORD_WATCH_CELLS_BASE = 28;
+const WORD_WATCH_SEQ = 31;
 
 export const LaneState = {
   IDLE: 0,
@@ -114,9 +117,32 @@ export const VfsOpcode = {
   // Phase 3 capability-relative directory preopen syscalls (§11.3)
   OPENAT: 43,
   READDIR_FD: 44,
+  // Phase 5 WASI & directory-relative fast-path syscalls (§14 Phase 5)
+  PROBE: 45,
+  REALPATH: 46,
+  FCHMOD: 47,
+  FUTIMENS: 48,
+  STAT_AT: 49,
+  MKDIR_AT: 50,
+  UNLINK_AT: 51,
+  RMDIR_AT: 52,
+  RENAME_AT: 53,
+  LINK_AT: 54,
+  SYMLINK_AT: 55,
+  READLINK_AT: 56,
+  APPEND_FD: 57,
+  CHMOD_AT: 58,
+  SET_TIMES_AT: 59,
+  TRUNCATE_AT: 60,
+  WATCH_OPEN: 61,
+  WATCH_READ: 62,
+  WATCH_CLOSE: 63,
+  EXPORT_FD: 64,
+  IMPORT_FD: 65,
+  DISCARD_FD: 66,
+  BIND_SOCKET_AT: 67,
+  CONNECT_SOCKET_AT: 68,
 } as const;
-
-export type VfsOpcodeCode = (typeof VfsOpcode)[keyof typeof VfsOpcode];
 
 export const OpenFlagBit = {
   READ: 1 << 0,
@@ -131,6 +157,8 @@ export const OpenFlagBit = {
   CLOEXEC: 1 << 9,
   NONBLOCK: 1 << 10,
   NOCTTY: 1 << 11,
+  /** Resolve relative to directory FD with POSIX root-namespace semantics (crosses mounts, `..` to `/`). */
+  ROOTED: 1 << 12,
 } as const;
 
 export const FcntlFdCmd = {
@@ -172,15 +200,29 @@ export const SockFlagBit = {
 
 export const StatFlagBit = {
   FOLLOW: 1 << 0,
+  /** Resolve relative to directory FD with POSIX root-namespace semantics (crosses mounts, `..` to `/`). */
+  ROOTED: 1 << 1,
 } as const;
 
 export const RenameFlagBit = {
   NOREPLACE: 1 << 0,
   EXCHANGE: 1 << 1,
+  /** Resolve relative to directory FDs with POSIX root-namespace semantics. */
+  ROOTED: 1 << 2,
 } as const;
 
 export const ReplyFlagBit = {
   CACHEABLE: 1 << 0,
+  /** Returned on ENOENT from STAT_AT when the immediate parent directory exists and is searchable. */
+  PARENT_EXISTS: 1 << 1,
+} as const;
+
+export const ProbeStatus = {
+  ENOENT: 0,
+  FILE: 1,
+  DIRECTORY: 2,
+  OTHER: 3,
+  ERROR: 4,
 } as const;
 
 export const ERRNO_OWNER_LOST = -1;
@@ -235,4 +277,10 @@ export function loadU64(ctrl: Int32Array, loWord: number, hiWord: number): bigin
 export function wakeLaneWaiters(ctrl: Int32Array): void {
   Atomics.add(ctrl, WORD_WAIT_SEQ, 1);
   Atomics.notify(ctrl, WORD_WAIT_SEQ);
+}
+
+/** Notify watch/notification waiters observing the lane's watch cell sequence word. */
+export function wakeWatchWaiters(ctrl: Int32Array): void {
+  Atomics.add(ctrl, WORD_WATCH_SEQ, 1);
+  Atomics.notify(ctrl, WORD_WATCH_SEQ);
 }

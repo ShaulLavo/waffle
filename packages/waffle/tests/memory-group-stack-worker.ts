@@ -1,5 +1,5 @@
 import { Wasi } from "../core/wasi.js";
-import { MemFS } from "../fs/memory.js";
+import { TestVfs as MemFS } from "./vfs-test-fs.js";
 import { createGroupMember } from "../group/member.js";
 import type { MemoryGroupMemberRequest } from "../group/protocol.js";
 import { instantiateLinkPlan, adoptLinkPlan, type SharedLinkPlan } from "../link/index.js";

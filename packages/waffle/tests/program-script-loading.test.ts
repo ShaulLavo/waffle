@@ -20,7 +20,7 @@ async function create(launcher?: GuestLauncher) {
   const owner = createRuntime({
     programs: { launcher },
     workers: { fs: new URL("../browser/fs-worker.ts", import.meta.url) },
-    filesystem: { mode: "memory" },
+    filesystem: { storage: "memory" },
   });
   runtime = owner;
   let loads = 0;

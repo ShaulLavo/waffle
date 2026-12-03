@@ -2,12 +2,15 @@ import { Wasi } from "../../core/wasi.js";
 import { ExecutionUnwind } from "../../core/unwind.js";
 import { RIGHTS_ALL } from "../../core/rights.js";
 import { releaseOriginOfd } from "../../core/open-file.js";
-import { FilesystemClient } from "../../fs/client.js";
-import { FilesystemError, type FilesystemConnection } from "../../fs/protocol.js";
 import {
   createFilesystemDescriptorCodec,
   type FilesystemDescriptorToken,
 } from "../../proc/filesystem-codec.js";
+import {
+  VfsRuntimeClient,
+  type VfsConnection,
+  type VfsIdentity,
+} from "../../vfs/runtime-bridge.js";
 import { guestFunction, guestModule } from "./publication-wasm.js";
 
 type Command =
@@ -24,26 +27,6 @@ type Command =
       readonly operation: number;
     }
   | { readonly id: number; readonly op: "setFatal"; readonly fatal: boolean }
-  | {
-      readonly id: number;
-      readonly op: "failNextRelease";
-      readonly operation: "lockReleaseOfd" | "lockReleasePosix";
-      readonly errno: number;
-    }
-  | {
-      readonly id: number;
-      readonly op: "setReleaseFault";
-      readonly operation: "lockReleaseOfd" | "lockReleasePosix";
-      readonly errno: number;
-      readonly active: boolean;
-    }
-  | { readonly id: number; readonly op: "handoffPosix"; readonly successorOwner: number }
-  | {
-      readonly id: number;
-      readonly op: "execTeardown";
-      readonly successorOwner: number;
-      readonly keptFds: readonly number[];
-    }
   | { readonly id: number; readonly op: "threadExit" }
   | {
       readonly id: number;
@@ -59,29 +42,33 @@ type Command =
       readonly id: number;
       readonly op: "export";
       readonly fd: number;
-      readonly target: FilesystemConnection;
+      readonly target: VfsIdentity;
     }
   | { readonly id: number; readonly op: "import"; readonly token: FilesystemDescriptorToken }
   | { readonly id: number; readonly op: "dispose" };
 
-let client: FilesystemClient | undefined;
-let wasi: Wasi | undefined;
-let memory: WebAssembly.Memory | undefined;
-let fdFlock: ((fd: number, op: number) => number) | undefined;
-let fdLock:
-  | ((
-      fd: number,
-      cmd: number,
-      type: number,
-      whence: number,
-      start: bigint,
-      len: bigint,
-      out: number,
-    ) => number)
-  | undefined;
-let fdClose: ((fd: number) => number) | undefined;
-let fdRenumber: ((from: number, to: number) => number) | undefined;
-let interruptCell: Int32Array | undefined;
+type LockCall = (
+  fd: number,
+  cmd: number,
+  type: number,
+  whence: number,
+  start: bigint,
+  len: bigint,
+  out: number,
+) => number;
+
+interface GuestState {
+  readonly client: VfsRuntimeClient;
+  readonly wasi: Wasi;
+  readonly memory: WebAssembly.Memory;
+  readonly pid: number;
+  readonly fdFlock: (fd: number, op: number) => number;
+  readonly fdLock: LockCall;
+  readonly fdClose: (fd: number) => number;
+  readonly fdRenumber: (from: number, to: number) => number;
+}
+
+let state: GuestState | undefined;
 let fatalActive = false;
 
 class WorkerFatalSignal extends ExecutionUnwind {
@@ -90,64 +77,27 @@ class WorkerFatalSignal extends ExecutionUnwind {
   }
 }
 
+function guest(): GuestState {
+  if (!state) throw new Error("lock worker is not initialized");
+  return state;
+}
+
 function openPath(path: string, rights: bigint): number {
-  const root = client!.preopen("/");
-  const resolved = client!.resolve(root, path, true, true);
+  const { client, wasi } = guest();
+  const root = client.preopen("/");
+  const resolved = client.resolve(root, path, true, true);
   if (typeof resolved === "number" || resolved.node === undefined)
     throw new Error(`resolve failed: ${String(resolved)}`);
   const handle = resolved.node;
-  client!.retain(handle);
+  client.retain(handle);
   const resource = { kind: "file" as const, handle, offset: 0, append: false, fdflags: 0 };
-  return wasi!.descriptors.open(resource, rights, 0n, () => releaseOriginOfd(client!, resource));
-}
-
-let heldReleaseFault: {
-  operation: "lockReleaseOfd" | "lockReleasePosix";
-  errno: number;
-  originalSubmit: FilesystemClient["submit"];
-} | null = null;
-
-function setReleaseFault(
-  operation: "lockReleaseOfd" | "lockReleasePosix",
-  code: number,
-  active: boolean,
-): true {
-  const activeClient = client!;
-  if (!active) {
-    if (heldReleaseFault) {
-      activeClient.submit = heldReleaseFault.originalSubmit;
-      heldReleaseFault = null;
-    }
-    return true;
-  }
-  const originalSubmit = heldReleaseFault?.originalSubmit ?? activeClient.submit.bind(activeClient);
-  heldReleaseFault = { operation, errno: code, originalSubmit };
-  activeClient.submit = ((op: string, args?: unknown[], data?: Uint8Array) => {
-    if (heldReleaseFault && op === heldReleaseFault.operation)
-      throw new FilesystemError(heldReleaseFault.errno);
-    return originalSubmit(op, args, data);
-  }) as typeof activeClient.submit;
-  return true;
-}
-
-function armReleaseFault(operation: "lockReleaseOfd" | "lockReleasePosix", code: number): true {
-  const activeClient = client!;
-  const originalSubmit = activeClient.submit.bind(activeClient);
-  let armed = true;
-  activeClient.submit = ((op: string, args?: unknown[], data?: Uint8Array) => {
-    if (armed && op === operation) {
-      armed = false;
-      activeClient.submit = originalSubmit;
-      throw new FilesystemError(code);
-    }
-    return originalSubmit(op, args, data);
-  }) as typeof activeClient.submit;
-  return true;
+  return wasi.descriptors.open(resource, rights, 0n, () => releaseOriginOfd(client, resource));
 }
 
 function runLockCommand(cmd: Extract<Command, { op: "lock" }>): unknown {
+  const { fdLock, memory } = guest();
   const outPtr = 64;
-  const errno = fdLock!(
+  const errno = fdLock(
     cmd.fd,
     cmd.cmd,
     cmd.type,
@@ -157,7 +107,7 @@ function runLockCommand(cmd: Extract<Command, { op: "lock" }>): unknown {
     outPtr,
   );
   if (cmd.cmd !== 0 && cmd.cmd !== 3) return { errno };
-  const view = new DataView(memory!.buffer);
+  const view = new DataView(memory.buffer);
   return {
     errno,
     conflict: {
@@ -169,104 +119,126 @@ function runLockCommand(cmd: Extract<Command, { op: "lock" }>): unknown {
   };
 }
 
+function runFlock(fd: number, operation: number): unknown {
+  try {
+    return guest().fdFlock(fd, operation);
+  } catch (error) {
+    if (error instanceof WorkerFatalSignal) return "FATAL_UNWIND";
+    throw error;
+  }
+}
+
+function rawFlock(cmd: Extract<Command, { op: "rawFlock" }>): number {
+  const { client, wasi } = guest();
+  const entry = wasi.descriptors.get(cmd.fd);
+  if (!entry || (entry.resource.kind !== "file" && entry.resource.kind !== "directory"))
+    throw new Error("bad fd");
+  return client.locks.flock(entry.resource.handle, cmd.ofdId, cmd.operation);
+}
+
+function exportDescriptor(fd: number, target: VfsIdentity): FilesystemDescriptorToken {
+  const { client, wasi, pid } = guest();
+  const entry = wasi.descriptors.get(fd);
+  if (!entry) throw new Error(`bad fd ${fd}`);
+  return createFilesystemDescriptorCodec(client, target).export(
+    entry,
+    pid,
+  ) as FilesystemDescriptorToken;
+}
+
+function importDescriptor(token: FilesystemDescriptorToken): number {
+  const { client, wasi, pid } = guest();
+  const description = createFilesystemDescriptorCodec(client).import(token, pid);
+  return wasi.descriptors.add(description, { rightsBase: RIGHTS_ALL, rightsInheriting: 0n });
+}
+
+function dispose(): true {
+  const { client, wasi } = guest();
+  wasi.releasePosixLocks();
+  wasi.descriptors.dispose();
+  client.dispose();
+  return true;
+}
+
 function handleCommand(cmd: Command): unknown {
-  if (cmd.op === "open") return openPath(cmd.path, cmd.rights ? BigInt(cmd.rights) : RIGHTS_ALL);
-  if (cmd.op === "dup") return wasi!.descriptors.dup(cmd.fd);
-  if (cmd.op === "renumber") return fdRenumber!(cmd.from, cmd.to);
-  if (cmd.op === "close") return fdClose!(cmd.fd);
-  if (cmd.op === "flock") {
-    try {
-      return fdFlock!(cmd.fd, cmd.operation);
-    } catch (error) {
-      if (error instanceof WorkerFatalSignal) return "FATAL_UNWIND";
-      throw error;
-    }
+  const current = guest();
+  switch (cmd.op) {
+    case "open":
+      return openPath(cmd.path, cmd.rights ? BigInt(cmd.rights) : RIGHTS_ALL);
+    case "dup":
+      return current.wasi.descriptors.dup(cmd.fd);
+    case "renumber":
+      return current.fdRenumber(cmd.from, cmd.to);
+    case "close":
+      return current.fdClose(cmd.fd);
+    case "flock":
+      return runFlock(cmd.fd, cmd.operation);
+    case "rawFlock":
+      return rawFlock(cmd);
+    case "setFatal":
+      fatalActive = cmd.fatal;
+      return true;
+    case "threadExit":
+      // A thread leaves its process: its lane goes away, the shared descriptor table stays.
+      current.wasi.suppressPosixClose();
+      current.client.dispose();
+      return true;
+    case "lock":
+      return runLockCommand(cmd);
+    case "export":
+      return exportDescriptor(cmd.fd, cmd.target);
+    case "import":
+      return importDescriptor(cmd.token);
+    case "dispose":
+      return dispose();
   }
-  if (cmd.op === "rawFlock") {
-    const entry = wasi!.descriptors.get(cmd.fd);
-    if (!entry || (entry.resource.kind !== "file" && entry.resource.kind !== "directory"))
-      throw new Error("bad fd");
-    return client!.locks.flock(entry.resource.handle, cmd.ofdId, cmd.operation);
-  }
-  if (cmd.op === "setFatal") {
-    fatalActive = cmd.fatal;
-    return true;
-  }
-  if (cmd.op === "failNextRelease") return armReleaseFault(cmd.operation, cmd.errno);
-  if (cmd.op === "setReleaseFault") return setReleaseFault(cmd.operation, cmd.errno, cmd.active);
-  if (cmd.op === "handoffPosix") {
-    client!.locks.handoffPosix?.(cmd.successorOwner);
-    return true;
-  }
-  if (cmd.op === "execTeardown") {
-    if (client!.locks.hasActivePosixLocks?.()) {
-      client!.locks.handoffPosix?.(cmd.successorOwner);
-    }
-    wasi!.releaseUninheritedPosixLocks(new Set(cmd.keptFds));
-    wasi!.descriptors.dispose();
-    client!.dispose();
-    return true;
-  }
-  if (cmd.op === "threadExit") {
-    wasi!.suppressPosixClose();
-    wasi!.descriptors.dispose();
-    client!.dispose();
-    return true;
-  }
-  if (cmd.op === "lock") return runLockCommand(cmd);
-  if (cmd.op === "export") {
-    const codec = createFilesystemDescriptorCodec(client!, cmd.target);
-    return codec.export(wasi!.descriptors.get(cmd.fd)!, 2);
-  }
-  if (cmd.op === "import") {
-    const codec = createFilesystemDescriptorCodec(client!);
-    const desc = codec.import(cmd.token, 2);
-    return wasi!.descriptors.add(desc, { rightsBase: RIGHTS_ALL, rightsInheriting: 0n });
-  }
-  if (cmd.op === "dispose") {
-    wasi?.releasePosixLocks();
-    wasi?.descriptors.dispose();
-    client?.dispose();
-    return true;
-  }
-  throw new Error(`unknown command`);
+}
+
+function initialize(connection: VfsConnection, interrupt: SharedArrayBuffer): void {
+  const client = new VfsRuntimeClient(connection);
+  const interruptCell = new Int32Array(interrupt);
+  const memory = new WebAssembly.Memory({ initial: 4 });
+  const wasi = new Wasi({
+    pid: connection.pid,
+    args: ["lock-worker"],
+    env: {},
+    fs: client,
+    preopens: { "/": "/" },
+    namespaces: { env: { memory } },
+    stdout() {},
+    stderr() {},
+    sleep() {},
+    checkActive: () => {
+      if (fatalActive) throw new WorkerFatalSignal();
+    },
+    interruptPending: () => Atomics.load(interruptCell, 0) !== 0,
+  });
+  const lockMod = guestModule("runtime_fs", [
+    { name: "fd_flock", parameters: ["i32", "i32"] },
+    { name: "fd_lock", parameters: ["i32", "i32", "i32", "i32", "i64", "i64", "i32"] },
+  ]);
+  const lockInst = new WebAssembly.Instance(lockMod, wasi.imports(lockMod));
+  wasi.start(lockInst);
+  const closeMod = guestModule("wasi_snapshot_preview1", [
+    { name: "fd_close", parameters: ["i32"] },
+    { name: "fd_renumber", parameters: ["i32", "i32"] },
+  ]);
+  const closeInst = new WebAssembly.Instance(closeMod, wasi.imports(closeMod));
+  state = {
+    client,
+    wasi,
+    memory,
+    pid: connection.pid,
+    fdFlock: guestFunction(lockInst, "fd_flock"),
+    fdLock: guestFunction(lockInst, "fd_lock"),
+    fdClose: guestFunction(closeInst, "fd_close"),
+    fdRenumber: guestFunction(closeInst, "fd_renumber"),
+  };
 }
 
 self.onmessage = ({ data }: MessageEvent) => {
   if (data.init) {
-    client = new FilesystemClient(data.connection);
-    interruptCell = data.interrupt ? new Int32Array(data.interrupt) : undefined;
-    memory = new WebAssembly.Memory({ initial: 4 });
-    wasi = new Wasi({
-      pid: data.pid,
-      args: ["lock-worker"],
-      env: {},
-      fs: client,
-      preopens: { "/": "/" },
-      namespaces: { env: { memory } },
-      stdout() {},
-      stderr() {},
-      sleep() {},
-      checkActive: () => {
-        if (fatalActive) throw new WorkerFatalSignal();
-      },
-      interruptPending: interruptCell ? () => Atomics.load(interruptCell!, 0) !== 0 : undefined,
-    });
-    const lockMod = guestModule("runtime_fs", [
-      { name: "fd_flock", parameters: ["i32", "i32"] },
-      { name: "fd_lock", parameters: ["i32", "i32", "i32", "i32", "i64", "i64", "i32"] },
-    ]);
-    const lockInst = new WebAssembly.Instance(lockMod, wasi.imports(lockMod));
-    wasi.start(lockInst);
-    fdFlock = guestFunction(lockInst, "fd_flock");
-    fdLock = guestFunction(lockInst, "fd_lock");
-    const closeMod = guestModule("wasi_snapshot_preview1", [
-      { name: "fd_close", parameters: ["i32"] },
-      { name: "fd_renumber", parameters: ["i32", "i32"] },
-    ]);
-    const closeInst = new WebAssembly.Instance(closeMod, wasi.imports(closeMod));
-    fdClose = guestFunction(closeInst, "fd_close");
-    fdRenumber = guestFunction(closeInst, "fd_renumber");
+    initialize(data.connection as VfsConnection, data.interrupt as SharedArrayBuffer);
     self.postMessage({ ready: true });
     return;
   }

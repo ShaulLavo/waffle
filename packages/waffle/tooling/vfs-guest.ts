@@ -1,7 +1,14 @@
 import { Wasi } from "../core/wasi.js";
 import type { FileSystem } from "../core/filesystem.js";
-import { decode } from "../fs/memory.js";
-import type { WorkloadIO } from "./vfs-workloads.js";
+import { decode } from "../tests/vfs-test-fs.js";
+interface WorkloadIO {
+  write(path: string, bytes: Uint8Array): Promise<void>;
+  read(path: string): Promise<Uint8Array>;
+  stat(path: string): Promise<{ size: number }>;
+  mkdir(path: string): Promise<void>;
+  readdir(path: string): Promise<string[]>;
+  rename(from: string, to: string): Promise<void>;
+}
 
 const signatures: Record<string, readonly number[]> = {
   path_open: [0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7e, 0x7e, 0x7f, 0x7f],

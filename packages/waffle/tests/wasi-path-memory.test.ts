@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { Wasi } from "../core/wasi.js";
-import { MemFS } from "../fs/memory.js";
+import { TestVfs as MemFS } from "./vfs-test-fs.js";
 import { withStrictDecoder } from "./fixtures/buffer-boundaries.js";
 import { guestFunction, guestModule } from "./fixtures/publication-wasm.js";
 

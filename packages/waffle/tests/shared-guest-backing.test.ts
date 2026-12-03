@@ -19,11 +19,11 @@ import {
   createSharedControlAllocator,
 } from "../memory/control.js";
 import {
-  createFilesystemIdentity,
-  FilesystemSection,
-  waitForFilesystemQuiescence,
-  reapFilesystem,
-} from "../fs/protocol.js";
+  waitForVfsQuiescence as waitForFilesystemQuiescence,
+  reapVfsIdentity as reapFilesystem,
+} from "../vfs/runtime-bridge.js";
+import { FilesystemSection } from "../core/filesystem-section.js";
+import { createTestIdentity } from "./fixtures/vfs-test-identity.js";
 
 const owner = { directory: "ledger-test-directory", pid: 1, generation: 1 };
 const thread = { ...owner, tid: 1 };
@@ -79,7 +79,7 @@ function guest(backing: SharedGuestBacking, tid: number): SharedGuestAlias {
 }
 const workerSource = `
 const { parentPort } = require("node:worker_threads");
-const { FilesystemSection } = require(${JSON.stringify(new URL("../fs/protocol.ts", import.meta.url).pathname)});
+const { FilesystemSection } = require(${JSON.stringify(new URL("../core/filesystem-section.ts", import.meta.url).pathname)});
 let memory;
 let section;
 parentPort.on("message", message => {
@@ -202,7 +202,7 @@ test("L2 real asynchronous call, queued wait-buffer delivery, and ordered filesy
   const releaseWait = controlDelivery.retain(old);
   const response = deferred();
   const closing = call.settle(() => response.promise);
-  const filesystem = createFilesystemIdentity(undefined, 1024 * 1024);
+  const filesystem = createTestIdentity();
   const section = new FilesystemSection(filesystem);
   section.enter();
   resources.add(() => section.exit());
@@ -370,7 +370,7 @@ async function serviceDebtKeepsFilesystemOwner(dispose: boolean) {
   const { runtime, backing } = setup();
   const service = backing.alias({ kind: "service", incarnation: 12 });
   const running = await launched(runtime, service, true);
-  const filesystem = createFilesystemIdentity(undefined, 1024 * 1024);
+  const filesystem = createTestIdentity();
   const inside = message(running.worker);
   running.worker.postMessage({ memory: running.memory, filesystem });
   try {

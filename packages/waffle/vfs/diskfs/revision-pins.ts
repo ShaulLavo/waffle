@@ -1,0 +1,138 @@
+import { Errno, VfsErrnoError } from "../errno.js";
+import { BLOCK_SIZE, type ContentRoot, type InodeId } from "../types.js";
+import { CowBTree } from "./btree.js";
+import { decodeFileBlock, type DiskInode } from "./codec.js";
+import type { PhysicalRef } from "./format.js";
+import { encodeFileBlockKey } from "./keys.js";
+
+/** Read-only lease over one file revision, including uncommitted blocks it references. */
+export interface PinnedDiskRevision {
+  readonly inode: InodeId;
+  readonly size: bigint;
+  readonly contentVersion: string;
+  readonly inlineData: Uint8Array | undefined;
+  readonly fileBlocksRoot: PhysicalRef;
+  /** Snapshot of uncommitted pending blocks referenced by this revision if captured before sync. */
+  readonly pinnedPending: ReadonlyMap<bigint, Uint8Array>;
+  readonly btree: CowBTree;
+  readonly minAllocatedBlocks: bigint;
+  readonly minHighWaterMark: bigint;
+}
+
+export interface PinDiskRevisionInput {
+  readonly node: DiskInode;
+  readonly contentVersion: string;
+  readonly fileBlocksRoot: PhysicalRef;
+  readonly pendingBlocks: ReadonlyMap<bigint, Uint8Array>;
+  readonly minAllocatedBlocks: bigint;
+  readonly minHighWaterMark: bigint;
+  readRawBlock(pbn: bigint, pinnedPending: ReadonlyMap<bigint, Uint8Array>): Promise<Uint8Array>;
+}
+
+export type ReadPinnedDataBlock = (
+  ref: PhysicalRef,
+  pinnedPending: ReadonlyMap<bigint, Uint8Array>,
+) => Promise<Uint8Array>;
+
+/** Snapshot the pending epoch and file tree root so later commits cannot change what the lease reads. */
+export function pinDiskRevision(input: PinDiskRevisionInput): PinnedDiskRevision {
+  const pinnedPending = new Map(input.pendingBlocks);
+  const btree = new CowBTree(
+    {
+      readNode: (ref) => input.readRawBlock(ref.pbn, pinnedPending),
+      allocateAndWriteNode: async () => {
+        throw new VfsErrnoError(Errno.EROFS, "Pinned revision tree is read-only");
+      },
+      nextIncarnation: () => 0n,
+    },
+    { maxCachedPages: 32 },
+  );
+  const { node } = input;
+  return {
+    inode: node.ino,
+    size: node.size,
+    contentVersion: input.contentVersion,
+    inlineData: node.inlineData ? new Uint8Array(node.inlineData) : undefined,
+    fileBlocksRoot: input.fileBlocksRoot,
+    pinnedPending,
+    btree,
+    minAllocatedBlocks: input.minAllocatedBlocks,
+    minHighWaterMark: input.minHighWaterMark,
+  };
+}
+
+export function hasActiveDiskRevision(
+  revisions: ReadonlyMap<bigint, PinnedDiskRevision>,
+  inode: InodeId,
+): boolean {
+  for (const pinned of revisions.values()) {
+    if (pinned.inode === inode) return true;
+  }
+  return false;
+}
+
+/**
+ * PBNs rollback must never return to the allocator. With any active lease this also covers every
+ * block allocated in the uncommitted epoch, including blocks already flushed to disk.
+ */
+export function collectPinnedPendingPbns(
+  revisions: ReadonlyMap<bigint, PinnedDiskRevision>,
+  epochAllocatedPbns: ReadonlySet<bigint>,
+): Set<bigint> {
+  const out = new Set<bigint>();
+  for (const rev of revisions.values()) {
+    for (const pbn of rev.pinnedPending.keys()) out.add(pbn);
+  }
+  if (revisions.size === 0) return out;
+  for (const pbn of epochAllocatedPbns) out.add(pbn);
+  return out;
+}
+
+export function minPinnedAllocation(revisions: ReadonlyMap<bigint, PinnedDiskRevision>): {
+  readonly allocatedBlocks: bigint;
+  readonly highWaterMark: bigint;
+} {
+  let allocatedBlocks = 0n;
+  let highWaterMark = 0n;
+  for (const rev of revisions.values()) {
+    if (rev.minAllocatedBlocks > allocatedBlocks) allocatedBlocks = rev.minAllocatedBlocks;
+    if (rev.minHighWaterMark > highWaterMark) highWaterMark = rev.minHighWaterMark;
+  }
+  return { allocatedBlocks, highWaterMark };
+}
+
+export async function readPinnedRevisionPages(
+  revisions: ReadonlyMap<bigint, PinnedDiskRevision>,
+  revision: ContentRoot,
+  startPage: bigint,
+  pageCount: number,
+  readDataBlock: ReadPinnedDataBlock,
+): Promise<readonly Uint8Array[]> {
+  const pinned = revisions.get(revision.revisionToken);
+  if (!pinned || pinned.inode !== revision.inode) {
+    throw new VfsErrnoError(Errno.ESTALE, "Revision lease is not active");
+  }
+  const out: Uint8Array[] = [];
+  for (let i = 0; i < pageCount; i++) {
+    out.push(await readPinnedRevisionPage(pinned, startPage + BigInt(i), readDataBlock));
+  }
+  return out;
+}
+
+async function readPinnedRevisionPage(
+  pinned: PinnedDiskRevision,
+  pageIdx: bigint,
+  readDataBlock: ReadPinnedDataBlock,
+): Promise<Uint8Array> {
+  if (pinned.inlineData !== undefined) {
+    const out = new Uint8Array(BLOCK_SIZE);
+    if (pageIdx === 0n) out.set(pinned.inlineData, 0);
+    return out;
+  }
+  const rawRef = await pinned.btree.get(
+    pinned.fileBlocksRoot,
+    encodeFileBlockKey(pinned.inode, pageIdx),
+  );
+  if (!rawRef) return new Uint8Array(BLOCK_SIZE);
+  return new Uint8Array(await readDataBlock(decodeFileBlock(rawRef).ref, pinned.pinnedPending));
+}

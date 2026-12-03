@@ -8,7 +8,7 @@ import {
 const failures: LoadFailure[] = [];
 const runtime = createRuntime({
   workers: { fs: new URL("/fs-worker.js", location.href) },
-  filesystem: { mode: "memory" },
+  filesystem: { storage: "memory" },
 });
 let failPreservation = false;
 let editor = "unsaved editor buffer";

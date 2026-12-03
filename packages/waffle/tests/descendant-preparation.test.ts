@@ -23,7 +23,8 @@ import {
   type TerminalResult,
 } from "../browser/runtime-terminals.js";
 import { DescriptorTable } from "../core/descriptors.js";
-import { createFilesystemIdentity, revokeFilesystem } from "../fs/protocol.js";
+import { createTestVfsIdentity as createFilesystemIdentity } from "./vfs-test-fs.js";
+import { revokeVfsIdentity as revokeFilesystem } from "../vfs/runtime-bridge.js";
 import { ProcessIdentityAllocator } from "../proc/identity.js";
 import { readOutcome } from "../proc/outcome.js";
 import { ExecutableRegistry } from "../proc/registry.js";

@@ -14,6 +14,7 @@ import {
   WORD_STATE,
   createLaneView,
   wakeLaneWaiters,
+  wakeWatchWaiters,
   type LaneView,
 } from "./lane-layout.js";
 
@@ -93,6 +94,21 @@ export class LaneSupervisor {
     return { view, ownerEpoch: this.ownerEpoch };
   }
 
+  /** Register a page-allocated 68 KiB SAB lane without clobbering any queued initial request. */
+  registerExternalLane(laneId: number, sab: SharedArrayBuffer): AdmittedLane {
+    if (this.terminated) {
+      throw new VfsErrnoError(Errno.EIO, "Owner epoch has terminated");
+    }
+    if (this.lanes.size >= this.maxLanes) {
+      throw new VfsErrnoError(Errno.ENOMEM, `RPC lane budget exhausted (${this.maxLanes} lanes)`);
+    }
+    if (laneId >= this.nextLaneId) this.nextLaneId = laneId + 1;
+    const view = createLaneView(laneId, sab);
+    Atomics.store(view.ctrl, WORD_NAMESPACE_EPOCH, this.namespaceEpoch);
+    this.lanes.set(laneId, view);
+    return { view, ownerEpoch: this.ownerEpoch };
+  }
+
   /** Release a lane, fencing its SAB epoch and waking any blocked guest waiter. */
   releaseLane(laneId: number): void {
     const view = this.lanes.get(laneId);
@@ -161,6 +177,7 @@ export class LaneSupervisor {
       Atomics.store(lane.ctrl, WORD_ERRNO, ERRNO_OWNER_LOST);
       Atomics.store(lane.ctrl, WORD_STATE, LaneState.OWNER_LOST);
       wakeLaneWaiters(lane.ctrl);
+      wakeWatchWaiters(lane.ctrl);
     }
     for (const listener of this.terminationListeners) {
       listener(reason);

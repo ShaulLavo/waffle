@@ -1,5 +1,5 @@
 import { DescriptorTable } from "../../core/descriptors.js";
-import { MemFS } from "../../fs/memory.js";
+import { TestVfs } from "../vfs-test-fs.js";
 import { ProcessABI } from "../../proc/abi.js";
 import type { PipeEndpointHandle } from "../../proc/pipes.js";
 import { ExecutableRegistry } from "../../proc/registry.js";
@@ -42,6 +42,7 @@ function publish(gate: Int32Array, state: number): void {
  * then read. Returns [events, read result]. */
 function pollThenRead(reader: Parameters<DescriptorTable["open"]>[0]): [number, number] {
   const descriptors = new DescriptorTable();
+  const fs = new TestVfs();
   const supervisor = new ProcessSupervisor({
     registry: new ExecutableRegistry(),
     launch() {
@@ -55,7 +56,7 @@ function pollThenRead(reader: Parameters<DescriptorTable["open"]>[0]): [number, 
       processIdentity: supervisor.get(pid)!.processIdentity,
       memory,
       descriptors,
-      fs: new MemFS(),
+      fs,
       pid,
       service: supervisor,
       signals: supervisor.get(pid)!,
@@ -72,6 +73,7 @@ function pollThenRead(reader: Parameters<DescriptorTable["open"]>[0]): [number, 
     return [events, abi.imports.read!(fd, BYTES, 8)];
   } finally {
     descriptors.dispose();
+    fs.close();
     supervisor.dispose();
   }
 }

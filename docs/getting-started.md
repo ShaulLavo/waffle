@@ -41,7 +41,7 @@ This logs `hello from waffle` and `{ kind: "exited", code: 0, status: 0 }`.
 
 ## Persistence and browser support
 
-The default filesystem lives in memory and resets on reload. Pass `filesystem: { mode: "fast", name: "my-workspace" }` for IndexedDB persistence across reloads, covered in [Persist the filesystem](guides/persist-the-filesystem.md). Call `await probeRuntimeSupport()` from `@waffle-os/runtime` before booting to check module worker and `SharedArrayBuffer` support.
+The default filesystem lives in memory and resets on reload. Pass `filesystem: { storage: "indexeddb", name: "my-workspace" }` for IndexedDB persistence across reloads, covered in [Persist the filesystem](guides/persist-the-filesystem.md). Call `await probeRuntimeSupport()` from `@waffle-os/runtime` before booting to check module worker and `SharedArrayBuffer` support.
 
 ## Non-Vite bundlers and production headers
 
@@ -50,6 +50,6 @@ For `Bun.build`, `esbuild`, or production hosting, see [Bundlers and production 
 ## Next steps
 
 - [Run an installed Wasm command](guides/run-an-installed-command.md): stream stdin and stdout, send signals, and set deadlines.
-- [Persist the filesystem](guides/persist-the-filesystem.md): survive reloads, attach multiple tabs, and manage idle workspaces.
+- [Persist the filesystem](guides/persist-the-filesystem.md): persist files across reloads.
 - [Programs and userland](programs.md): browse `@waffle-os/base` and opt-in packages such as `git`, `python`, `jq`, `awk`, and `bsdtar`.
 - [How Waffle works](concepts.md), [Architecture and package map](architecture.md), [Host ABI](host-abi.md), and [Troubleshooting](troubleshooting.md).

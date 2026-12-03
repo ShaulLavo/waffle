@@ -1,9 +1,9 @@
 import { testReservations } from "./fixtures/shared-memory-platform.js";
-import { expect, spyOn, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { BrowserProcessBroker } from "../browser/process-broker";
 import { DescriptorTable } from "../core/descriptors";
-import { MemoryBackend } from "../fs/backend";
-import { createFilesystemIdentity } from "../fs/protocol";
+import { lookupProcessPath as lookup } from "./fixtures/process-path-lookup.js";
+import { TestVfs, createTestVfsIdentity as createFilesystemIdentity } from "./vfs-test-fs.js";
 import { ProcessABI } from "../proc/abi";
 import { ProcessIdentityAllocator } from "../proc/identity";
 import { ExecutableRegistry } from "../proc/registry";
@@ -17,6 +17,16 @@ import {
   type WorkerProcessMessage,
 } from "../proc/worker-client";
 
+const filesystems: TestVfs[] = [];
+afterEach(() => {
+  for (const fs of filesystems.splice(0)) fs.close();
+});
+function testFilesystem(): TestVfs {
+  const fs = new TestVfs();
+  filesystems.push(fs);
+  return fs;
+}
+
 const encoder = new TextEncoder();
 function gate() {
   let release!: () => void;
@@ -26,8 +36,7 @@ function gate() {
   return { promise, release };
 }
 async function fixture() {
-  const backend = new MemoryBackend(),
-    fs = backend.fs;
+  const fs = testFilesystem();
   fs.writeFile("/bin/guest", new Uint8Array());
   fs.writeFile("/bin/plain", new Uint8Array());
   fs.mkdirp("/bin/sub");
@@ -45,9 +54,7 @@ async function fixture() {
       lookupStarted?.release();
       await deferred.promise;
     }
-    return backend.execute("resolvePath", [path], new Uint8Array()) as
-      | { path: string; kind: "file" | "dir" }
-      | undefined;
+    return lookup(fs, path);
   });
   const register = () =>
     registry.register("/bin/guest", {
@@ -176,8 +183,10 @@ async function fixture() {
 test("deferred executable query returns through Wasm while the guest scheduler stays live", async () => {
   const f = await fixture(),
     gate = f.defer();
-  const wait = spyOn(Atomics, "wait").mockImplementation(() => {
-    throw new Error("access called Atomics.wait");
+  const nativeWait = Atomics.wait;
+  const wait = spyOn(Atomics, "wait").mockImplementation((array, index, value, timeout) => {
+    if (array.buffer === f.client.wake.buffer) throw new Error("access called Atomics.wait");
+    return nativeWait(array as Int32Array, index, value as number, timeout);
   });
   let pending: Promise<void>[] = [];
   try {

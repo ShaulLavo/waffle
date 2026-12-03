@@ -1,14 +1,14 @@
 import { testReservations } from "./fixtures/shared-memory-platform.js";
 import { afterEach, expect, test } from "bun:test";
 import { DescriptorTable } from "../core/descriptors.js";
-import { MemFS } from "../fs/memory.js";
+import { TestVfs, createTestVfsIdentity as createFilesystemIdentity } from "./vfs-test-fs.js";
 import { ProcessABI } from "../proc/abi.js";
 import { ExecutableRegistry } from "../proc/registry.js";
 import { ProcessSupervisor } from "../proc/supervisor.js";
 import { checkedProcessCwd, type SpawnRequest } from "../proc/types.js";
 import { WorkerProcessBroker } from "../proc/worker-broker.js";
 import { BrowserProcessBroker } from "../browser/process-broker.js";
-import { createFilesystemIdentity, revokeFilesystem } from "../fs/protocol.js";
+import { revokeVfsIdentity as revokeFilesystem } from "../vfs/runtime-bridge.js";
 import {
   createWorkerProcessTransport,
   WorkerProcessClient,
@@ -43,7 +43,7 @@ function fixture(cwd = "/tmp/spec") {
     return new ProcessABI({
       processIdentity: supervisor.get(caller)!.processIdentity,
       memory: getMemory,
-      fs: new MemFS(),
+      fs: testFilesystem(),
       descriptors: supervisor.get(caller)!.image.descriptors,
       service: supervisor,
       pid: caller,
@@ -161,7 +161,7 @@ test("shared worker root and spawned child retain their own cwd through broker a
   const childABI = new ProcessABI({
     processIdentity: child.processIdentity,
     memory: f.memory,
-    fs: new MemFS(),
+    fs: testFilesystem(),
     descriptors,
     service: child,
     pid,
@@ -172,7 +172,7 @@ test("shared worker root and spawned child retain their own cwd through broker a
   const foreignABI = new ProcessABI({
     processIdentity: child.processIdentity,
     memory: f.memory,
-    fs: new MemFS(),
+    fs: testFilesystem(),
     descriptors,
     service: child,
     pid: client.pid,
@@ -235,3 +235,9 @@ test("browser root adoption preserves explicit cwd across lazy activation", asyn
   nativeRoot.cwd = "/changed";
   expect(supervisor.cwd(pid)).toBe("/external/root");
 });
+
+function testFilesystem(): TestVfs {
+  const fs = new TestVfs();
+  cleanups.push(() => fs.close());
+  return fs;
+}
