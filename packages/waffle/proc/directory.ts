@@ -45,6 +45,7 @@ import {
   typedArrayByteOffset,
   typedArrayLength,
   sharedArrayBufferByteLength,
+  isSharedArrayBuffer,
 } from "./intrinsics.ts";
 
 const HEADER_BYTES = 32;
@@ -56,15 +57,18 @@ const PROCESS_WORDS = PROCESS_ID + 4;
 const JOB_WORDS = 10;
 const INTENT_STEP = 0x100000000n;
 
-/** Stamp before spawn preparation can hide a reservation from the page owner. */
-export function beginDirectoryAdmission(directory: SharedArrayBuffer): () => void {
+function stampDirectoryAdmission(directory: SharedArrayBuffer): BigInt64Array {
   const word = new BigInt64ArrayConstructor(directory, 16, 1);
   for (;;) {
     const before = atomicsLoad(word, 0);
     if (before < 0n || before > 0x7ffffffe00000000n || (before & 0xffffffffn) === 0xffffffffn)
       throw new ProcessError(ProcessErrno.NOTSUP, "process admission identity exhausted");
-    if (atomicsCompareExchange(word, 0, before, before + INTENT_STEP + 1n) === before) break;
+    if (atomicsCompareExchange(word, 0, before, before + INTENT_STEP + 1n) === before) return word;
   }
+}
+/** Stamp before spawn preparation can hide a reservation from the page owner. */
+export function beginDirectoryAdmission(directory: SharedArrayBuffer): () => void {
+  const word = stampDirectoryAdmission(directory);
   let active = true;
   return () => {
     if (!active) return;
@@ -72,6 +76,37 @@ export function beginDirectoryAdmission(directory: SharedArrayBuffer): () => voi
     atomicsAdd(word, 0, -1n);
     wakeDirectory(directory);
   };
+}
+/**
+ * One admission stamp unit that travels with a spawn across realms: the process owner takes
+ * it first in its prepare turn and whichever party settles the spawn releases it. Its own word
+ * makes the release exactly one decrement and one directory wake, whoever calls it.
+ */
+export interface DirectoryStampUnit {
+  readonly directory: SharedArrayBuffer;
+  readonly held: SharedArrayBuffer;
+}
+export function takeDirectoryStampUnit(directory: SharedArrayBuffer): DirectoryStampUnit {
+  stampDirectoryAdmission(directory);
+  const held = allocateSharedControl(4);
+  atomicsStore(new Int32ArrayConstructor(held), 0, 1);
+  return { directory, held };
+}
+/** False when another holder already released this unit. */
+export function releaseDirectoryStampUnit(unit: DirectoryStampUnit): boolean {
+  if (atomicsCompareExchange(new Int32ArrayConstructor(unit.held), 0, 1, 0) !== 1) return false;
+  atomicsAdd(new BigInt64ArrayConstructor(unit.directory, 16, 1), 0, -1n);
+  wakeDirectory(unit.directory);
+  return true;
+}
+export function isDirectoryStampUnit(value: unknown): value is DirectoryStampUnit {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    isSharedArrayBuffer(Reflect.get(value, "directory")) &&
+    isSharedArrayBuffer(Reflect.get(value, "held")) &&
+    sharedArrayBufferByteLength(Reflect.get(value, "held") as SharedArrayBuffer) === 4
+  );
 }
 
 /** A pending stamp is not a cancellable reservation or permission to wait for a child. */
@@ -711,6 +746,33 @@ export function reserveDirectoryProcess(
   }
 }
 
+/**
+ * The process owner's commit turn. The owner took this spawn's stamp unit in its prepare
+ * turn and keeps it until the page registers or rejects the child, so this takes none.
+ */
+export function reserveDirectorySpawn(
+  parent: DirectoryHandle,
+  pid: number,
+  job: number,
+  ownerPid: number,
+  jobSlot: number | undefined,
+  foreground: boolean,
+  jobLifetime: JobLifetime,
+  processKind: ProcessKind,
+): ReturnType<typeof reserveDirectoryProcessIntent> {
+  return reserveDirectoryProcessIntent(
+    parent,
+    pid,
+    parent.pid,
+    job,
+    ownerPid,
+    jobSlot,
+    foreground,
+    jobLifetime,
+    processKind,
+  );
+}
+
 function reserveDirectoryProcessIntent(
   handle: DirectoryHandle,
   pid: number,
@@ -804,10 +866,11 @@ function find(directory: SharedArrayBuffer, pid: number): DirectoryHandle | unde
 function settleJobLifetime(directory: SharedArrayBuffer, slot: number): boolean {
   try {
     const group = directoryJob(directory, slot);
-    if (controlLoad(group.lifetime) !== 1) return false;
+    const lifetime = controlLoad(group.lifetime);
+    // Another sweep may have closed this job and not yet signalled its members: finish it.
+    if (lifetime === 3) return signalDirectoryJob(directory, group.id);
+    if (lifetime !== 1) return false;
     const owner = find(directory, group.ownerPid);
-    // A concurrent sweep can settle the job and let its owner be collected after our sample.
-    if (!owner && controlLoad(group.lifetime) !== 1) return false;
     if (!owner) throw new Error("owned job lost its owner identity");
     const outcome = readOutcome(directoryState(owner).signals.outcome);
     if (!outcome) return false;
@@ -821,20 +884,30 @@ function settleJobLifetime(directory: SharedArrayBuffer, slot: number): boolean 
     throw error;
   }
 }
-function signalDirectoryJob(directory: SharedArrayBuffer, job: number): void {
+/** True when this delivery chose a member's outcome; a repeated SIGKILL changes nothing. */
+function signalDirectoryJob(directory: SharedArrayBuffer, job: number): boolean {
   const slots = directorySlots(directory);
+  let changed = false;
   for (let index = 0; index < slots.length; index++)
-    signalDirectoryMember(directory, slots[index]!, job);
+    changed = signalDirectoryMember(directory, slots[index]!, job) || changed;
+  return changed;
 }
-function signalDirectoryMember(directory: SharedArrayBuffer, slot: number, job: number): void {
+function signalDirectoryMember(directory: SharedArrayBuffer, slot: number, job: number): boolean {
   try {
     const state = directoryState({ directory, slot, pid: identity(row(directory, slot)) });
-    if (state.job === job) requestSignal(state.signals, 9);
+    if (state.job !== job) return false;
+    return requestSignal(state.signals, 9).action !== "settled";
   } catch (error) {
     if (!isCollectedProcess(error)) throw error;
+    return false;
   }
 }
-/** Shared reservations must observe owner death even before their spawn notice is admitted. */
+/**
+ * Shared reservations must observe owner death even before their spawn notice is admitted.
+ * Every closing job's members get SIGKILL, including a job another sweep closed and paused
+ * before signalling, and the sweep repeats until nothing changes, so a killed member's own
+ * caller-fatal jobs close too.
+ */
 export function settleDirectoryJobLifetimes(directory: SharedArrayBuffer): void {
   let changed: boolean;
   do {

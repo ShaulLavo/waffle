@@ -17,6 +17,7 @@ import {
   Uint32ArrayConstructor,
   atomicsLoad,
   atomicsStore,
+  atomicsWait,
   typedArrayBuffer,
   MapConstructor,
   SetConstructor,
@@ -30,6 +31,9 @@ import {
   setAdd,
 } from "./intrinsics.ts";
 import { spawnError, startFailure } from "./start-failure.js";
+import type { OwnerSpawnTicket } from "./abi.js";
+import { OwnerRequestLane } from "./owner/lane.js";
+import type { OwnerSpawnRequest } from "./owner/spawn.js";
 import { describeStartError } from "./start-diagnostic.ts";
 import { MAX_ACCESS_REQUESTS } from "./access.js";
 import { controlCas, controlLoad, controlStore } from "./control.js";
@@ -295,15 +299,27 @@ export function workerProcessSlots(transport: WorkerProcessTransport): number[] 
   return directorySlots(transport.directory);
 }
 
-export interface WorkerSpawnTransfer {
-  data?: unknown;
-  codec?: WorkerDescriptorCodec;
-  /** Commit runs after the request is published, while a filesystem admission fence is held. */
-  commit?(): void;
-  /** Cancel synchronous reservations without releasing the admission fence. */
-  cancel?(): void;
-  /** Release the fence only after publication or failed-reservation confirmation. */
-  release?(): void;
+/** The guest half of a process-owner channel. */
+export interface WorkerProcessOwner {
+  readonly port: { postMessage(message: unknown): void };
+  readonly lane: SharedArrayBuffer;
+  readonly fault: SharedArrayBuffer;
+}
+export interface WorkerSpawnDescription {
+  readonly data?: Record<string, unknown>;
+  /** Describes descriptors without new references, as exec does. */
+  readonly codec?: WorkerDescriptorCodec;
+  /** The owner created the child. */
+  spawned?(): void;
+}
+/** Fresh lifetime cells the owner needs to give the child its own hold on a pipe or PTY end. */
+function childPipeCells(token: unknown): number {
+  if (typeof token !== "object" || token === null || !("kind" in token)) return 0;
+  if (token.kind === "pipe") return 1;
+  return token.kind === "pty" ? 2 : 0;
+}
+function ownerFaulted(fault: SharedArrayBuffer): boolean {
+  return atomicsLoad(new Int32ArrayConstructor(fault), 0) !== 0;
 }
 export interface WorkerExecTransfer {
   data?: unknown;
@@ -317,12 +333,10 @@ export interface WorkerProcessClientOptions {
   descriptors: DescriptorTable;
   postMessage(message: WorkerProcessMessage): void;
   codec: WorkerDescriptorCodec;
-  beginSpawnTransfer?(): () => void;
-  prepareSpawn?(
-    pid: number,
-    cleanupFailed?: (error: unknown) => void,
-    processKind?: ProcessKind,
-  ): WorkerSpawnTransfer;
+  /** This image's process-owner channel; without one the image cannot spawn. */
+  processOwner?: WorkerProcessOwner;
+  /** Spawn descriptions: the executor's adapter data and the describing codec. */
+  describeSpawn?(processKind: ProcessKind): WorkerSpawnDescription;
   /** Exec holds nothing of its own: the page stages the successor's descriptors. */
   prepareExec?(keptFds: readonly number[]): WorkerExecTransfer;
   registerRevocation?(hook: () => void): () => void;
@@ -366,6 +380,7 @@ export class WorkerProcessClient {
   private readonly initialCwd: string;
   private readonly cgroup: string | undefined;
   private accesses?: Map<number, Int32Array>;
+  private ownerLane?: OwnerRequestLane;
   private nextAccess = 1;
   constructor(readonly options: WorkerProcessClientOptions) {
     const state = workerProcessState(options.transport);
@@ -577,12 +592,112 @@ export class WorkerProcessClient {
     });
     mapClear(this.accesses);
   }
+  /** Blocking spawn for a caller that may wait on its process wake. */
   spawn(parentPid: number, request: SpawnRequest): number {
     try {
-      return this.reserveSpawn(parentPid, request);
+      const ticket = this.requestSpawn(parentPid, request);
+      try {
+        return this.awaitSpawn(ticket);
+      } catch (error) {
+        ticket.cancel();
+        throw error;
+      }
     } catch (error) {
       throw spawnError(error);
     }
+  }
+  private awaitSpawn(ticket: OwnerSpawnTicket): number {
+    for (;;) {
+      const sequence = atomicsLoad(this.wake, 0);
+      const result = ticket.poll();
+      if (result !== undefined) return result;
+      this.checkAlive();
+      atomicsWait(this.wake, 0, sequence);
+    }
+  }
+  /**
+   * Publish one spawn on this image's owner lane. The request describes descriptors and holds
+   * nothing new: the owner retains the child's pipe ends and clones its kernel fds.
+   */
+  requestSpawn(parentPid: number, request: SpawnRequest): OwnerSpawnTicket {
+    const owner = this.options.processOwner;
+    if (!owner) throw new ProcessError(ProcessErrno.NOTSUP, "process has no process owner");
+    const description = this.options.describeSpawn?.(checkedProcessKind(request.processKind));
+    const body = this.ownerRequest(parentPid, request, description);
+    if (ownerFaulted(owner.fault)) throw new ProcessError(29, "process owner has faulted");
+    const lane = (this.ownerLane ??= new OwnerRequestLane(owner.lane));
+    const id = lane.publish();
+    try {
+      owner.port.postMessage({ id, request: body });
+    } catch (error) {
+      lane.cancel(id);
+      throw error;
+    }
+    return {
+      poll: () => {
+        const result = lane.result(id);
+        if (result === undefined) {
+          if (ownerFaulted(owner.fault)) throw new ProcessError(29, "process owner has faulted");
+          return undefined;
+        }
+        if (result < 0) throw new ProcessError(-result, "spawn refused");
+        description?.spawned?.();
+        return result;
+      },
+      cancel: () => {
+        lane.cancel(id);
+      },
+    };
+  }
+  /** Validate locally and describe the request's descriptors for the owner. */
+  ownerRequest(
+    parentPid: number,
+    request: SpawnRequest,
+    description?: WorkerSpawnDescription,
+  ): OwnerSpawnRequest {
+    this.admitTransfer();
+    if (parentPid !== this.pid)
+      throw new ProcessError(ProcessErrno.SRCH, "invalid spawning process");
+    const processKind = checkedProcessKind(request.processKind);
+    if (!Number.isInteger(request.job) || request.job < -1)
+      throw new ProcessError(ProcessErrno.INVAL, "invalid job selection");
+    checkedJobLifetime(request.job, request.jobLifetime);
+    const cwd = checkedProcessCwd(request.cwd);
+    inheritedCgroup(this.cgroup, request, processKind);
+    const sources = this.spawnSources(request);
+    const snapshot = snapshotSpawnRequest(
+      { ...request, processKind },
+      request.job,
+      request.jobLifetime,
+      cwd,
+      checkedCgroup(ownCgroup(request)),
+    );
+    const described: WorkerProcessTransport = {
+      ...this.options.transport,
+      generation: 1,
+      bindings: [],
+      resources: [],
+    };
+    this.exportBindings(
+      described,
+      snapshot,
+      sources,
+      new MapConstructor<OpenDescription, number>(),
+      description?.codec ?? this.options.codec,
+    );
+    const cells: SharedArrayBuffer[] = [];
+    for (let index = 0; index < described.resources.length; index++) {
+      const count = childPipeCells(described.resources[index]);
+      for (let cell = 0; cell < count; cell++) arrayAppend(cells, allocateSharedControl(4));
+    }
+    return {
+      ...snapshot,
+      processKind,
+      bindings: described.bindings,
+      resources: described.resources,
+      cells,
+      ...(description?.data === undefined ? {} : { data: description.data }),
+    };
   }
   private spawnSources(request: SpawnRequest): Descriptor[] {
     const fds = new SetConstructor<number>();
@@ -607,206 +722,6 @@ export class WorkerProcessClient {
       arrayAppend(sources, source);
     }
     return sources;
-  }
-  private reserveSpawn(parentPid: number, request: SpawnRequest): number {
-    // A collected caller has no authority even to stamp this shared directory.
-    this.admitTransfer();
-    if (parentPid !== this.pid)
-      throw new ProcessError(ProcessErrno.SRCH, "invalid spawning process");
-    const endTransfer = this.options.beginSpawnTransfer?.();
-    let release: (() => void) | undefined;
-    try {
-      release = beginDirectoryAdmission(this.options.transport.directory);
-      return this.reserveSpawnIntent(parentPid, request);
-    } finally {
-      try {
-        release?.();
-      } finally {
-        endTransfer?.();
-      }
-    }
-  }
-  private reserveSpawnIntent(parentPid: number, request: SpawnRequest): number {
-    this.admit();
-    const processKind = checkedProcessKind(request.processKind);
-    const checkImage = () => {
-      const state = workerProcessState(this.options.transport);
-      if (
-        processKind === "thread" &&
-        controlLoad(state.imageAdmission) !== this.options.transport.generation
-      )
-        throw new ProcessError(ProcessErrno.SRCH, "spawning image is no longer current");
-    };
-    checkImage();
-    const selector = request.job;
-    const requestedLifetime = request.jobLifetime;
-    const jobLifetime = checkedJobLifetime(selector, requestedLifetime);
-    const cwd = checkedProcessCwd(request.cwd);
-    const cgroup = inheritedCgroup(this.cgroup, request, processKind);
-    if (parentPid !== this.pid)
-      throw new ProcessError(ProcessErrno.SRCH, "invalid spawning process");
-    const sources: Descriptor[] = this.spawnSources(request);
-    if (!Number.isInteger(selector) || selector < -1)
-      throw new ProcessError(ProcessErrno.INVAL, "invalid job selection");
-    const job = selector > 0 ? selector : this.identities.job();
-    const existingJob = findDirectoryJob(this.options.transport.directory, job);
-    if (selector > 0 && !existingJob)
-      throw new ProcessError(
-        this.identities.hasJob(job) ? ProcessErrno.CHILD : ProcessErrno.SRCH,
-        "unknown or collected job",
-      );
-    const pid = this.identities.pid();
-    const references = new MapConstructor<OpenDescription, number>();
-    let child: WorkerProcessTransport | undefined;
-    let transfer: WorkerSpawnTransfer | undefined;
-    let codec = this.options.codec;
-    let publishing = false;
-    try {
-      // Acquire the host admission fence before touching shared membership. Fatal
-      // teardown must not stop this worker with an anonymous outstanding reservation.
-      transfer = this.options.prepareSpawn?.(
-        pid,
-        (error) => recordCommandTransferFailure(this.options.transport, "spawn", pid, error),
-        processKind,
-      );
-      codec = transfer?.codec ?? codec;
-      child = reserveRecord(
-        this.options.transport,
-        pid,
-        this.pid,
-        job,
-        existingJob?.ownerPid ?? this.pid,
-        existingJob?.slot,
-        selector === 0,
-        jobLifetime,
-        cwd,
-        processKind,
-        cgroup,
-      );
-      child.data = transfer?.data;
-      this.exportBindings(child, request, sources, references, codec);
-      // The worker may immediately mutate the original request or close its source fds.
-      const snapshot = snapshotSpawnRequest(
-        { ...request, processKind },
-        selector,
-        requestedLifetime,
-        cwd,
-        cgroup,
-      );
-      this.admit();
-      checkImage();
-      const group = directoryJob(child.directory, workerProcessState(child).jobSlot);
-      checkDirectoryJobAdmission(child.directory, group);
-      publishing = true;
-      this.options.postMessage({
-        type: "runtime-proc",
-        operation: "spawn",
-        transport: child,
-        request: snapshot,
-      });
-    } catch (error) {
-      if (publishing) {
-        recordCommandTransferFailure(this.options.transport, "spawn", pid, error);
-        this.releaseUncertainSpawn(transfer);
-      } else this.rollbackSpawn(pid, child, transfer, codec, error);
-      throw error;
-    }
-    // Publication transferred ownership. Never discard published resources if a host
-    // commit fails; release the admission fence after the complete handoff either way.
-    try {
-      transfer?.commit?.();
-    } catch (error) {
-      recordCommandTransferFailure(this.options.transport, "spawn", pid, error);
-      this.report(error);
-    } finally {
-      try {
-        transfer?.release?.();
-      } catch (error) {
-        recordCommandTransferFailure(this.options.transport, "spawn", pid, error);
-        this.report(error);
-      }
-    }
-    return pid;
-  }
-  private releaseUncertainSpawn(transfer: WorkerSpawnTransfer | undefined): void {
-    try {
-      transfer?.release?.();
-    } catch (error) {
-      this.report(error);
-    }
-  }
-  private rollbackTransfer(
-    codec: WorkerDescriptorCodec,
-    resources: readonly unknown[],
-    transfer: WorkerSpawnTransfer | undefined,
-    target: number,
-  ): boolean {
-    let cleaned = true;
-    const fail = (error: unknown) => {
-      cleaned = false;
-      recordCommandTransferFailure(this.options.transport, "spawn", target, error);
-      this.report(error);
-    };
-    for (let index = 0; index < resources.length; index++) {
-      try {
-        codec.discard(resources[index]);
-      } catch (error) {
-        fail(error);
-      }
-    }
-    try {
-      transfer?.cancel?.();
-    } catch (error) {
-      fail(error);
-    }
-    return cleaned;
-  }
-
-  private rollbackSpawn(
-    pid: number,
-    child: WorkerProcessTransport | undefined,
-    transfer: WorkerSpawnTransfer | undefined,
-    codec: WorkerDescriptorCodec,
-    error: unknown,
-  ): void {
-    let cleaned = true;
-    let state: ReturnType<typeof workerProcessState> | undefined;
-    try {
-      if (child) {
-        state = workerProcessState(child);
-        claimOutcome(
-          state.signals.outcome,
-          startFailure(error),
-          undefined,
-          describeStartError(error),
-        );
-      }
-      cleaned = this.rollbackTransfer(codec, child?.resources ?? [], transfer, pid);
-      if (child && state && cleaned) {
-        captureNativeReturn(child)();
-        controlStore(state.confirmed, 0, 1);
-        confirmWorkerProcessJob(child);
-      }
-    } finally {
-      transfer?.release?.();
-    }
-    if (child && state && cleaned) {
-      // Confirmation may orphan-collect this child when its parent died during export.
-      // Keep its independently captured job authority, not a fresh process-row lookup.
-      try {
-        collectDirectoryProcess(child);
-      } catch (cleanupError) {
-        if (!isCollectedProcess(cleanupError)) throw cleanupError;
-      }
-      // A reentrant exporter may have admitted another member; a release callback may
-      // instead have collected/reused the job. Never adopt that replacement's identity.
-      try {
-        if (controlLoad(state.jobPending) === 0)
-          collectDirectoryJob(child.directory, state.jobSlot, state.job);
-      } catch (cleanupError) {
-        if (!isCollectedProcess(cleanupError)) throw cleanupError;
-      }
-    }
   }
   private find(pid: number, retained = false) {
     try {

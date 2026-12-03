@@ -142,7 +142,8 @@ export {
   workerProcessState,
   workerProcessDirectoryId,
   confirmWorkerProcessJob,
-  type WorkerSpawnTransfer,
+  type WorkerProcessOwner,
+  type WorkerSpawnDescription,
 } from "../proc/worker-client.js";
 export {
   attachPipeController,

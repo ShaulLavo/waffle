@@ -1,0 +1,97 @@
+import { allocateSharedControl } from "../../memory/control.ts";
+import {
+  atomicsCompareExchange,
+  atomicsLoad,
+  atomicsStore,
+  BigInt64ArrayConstructor,
+  Int32ArrayConstructor,
+  isSharedArrayBuffer,
+  objectFreeze,
+  sharedArrayBufferByteLength,
+} from "../intrinsics.ts";
+
+/**
+ * One fixed request lane per guest image: the image publishes one tagged request and the
+ * process owner answers it within its turns. The page allocates the lane when it launches the
+ * image and gives it to both sides, so a lane is bound to exactly one image from the start.
+ *
+ * Layout: BigInt64 word 0 is the state, `(id << 8) | phase`. Int32 word 2 is the result.
+ * The request body travels in the image port's message, tagged with the same id: the owner
+ * claims the exact `(id, PENDING)` word before it reads that body.
+ */
+export const OWNER_LANE_BYTES = 16;
+const RESULT = 2;
+const MAX_REQUEST_ID = 0x7fffffff;
+
+export const OwnerLanePhase = objectFreeze({ PENDING: 1, CLAIMED: 2, DONE: 3, CANCELLED: 4 });
+
+function packed(id: number, phase: number): bigint {
+  return (BigInt(id) << 8n) | BigInt(phase);
+}
+
+export function allocateOwnerLane(allocate = allocateSharedControl): SharedArrayBuffer {
+  return allocate(OWNER_LANE_BYTES);
+}
+
+/** The guest half. Only the image the lane was launched for publishes on it. */
+export class OwnerRequestLane {
+  private readonly state: BigInt64Array;
+  private readonly words: Int32Array;
+  private next = 1;
+  constructor(readonly buffer: SharedArrayBuffer) {
+    if (!isSharedArrayBuffer(buffer) || sharedArrayBufferByteLength(buffer) !== OWNER_LANE_BYTES)
+      throw new TypeError("invalid owner request lane");
+    this.state = new BigInt64ArrayConstructor(buffer, 0, 1);
+    this.words = new Int32ArrayConstructor(buffer);
+  }
+  /** Makes one request claimable. At most one is outstanding per lane. */
+  publish(): number {
+    const phase = Number(atomicsLoad(this.state, 0) & 0xffn);
+    if (phase === OwnerLanePhase.PENDING || phase === OwnerLanePhase.CLAIMED)
+      throw new RangeError("owner request lane is busy");
+    if (this.next > MAX_REQUEST_ID) throw new RangeError("owner request ids are exhausted");
+    const id = this.next++;
+    atomicsStore(this.words, RESULT, 0);
+    atomicsStore(this.state, 0, packed(id, OwnerLanePhase.PENDING));
+    return id;
+  }
+  /** The result once the owner finished request `id`, otherwise undefined. */
+  result(id: number): number | undefined {
+    if (atomicsLoad(this.state, 0) !== packed(id, OwnerLanePhase.DONE)) return undefined;
+    return atomicsLoad(this.words, RESULT);
+  }
+  /** True when cancellation won. False means the owner claimed first and will finish. */
+  cancel(id: number): boolean {
+    const pending = packed(id, OwnerLanePhase.PENDING);
+    return (
+      atomicsCompareExchange(this.state, 0, pending, packed(id, OwnerLanePhase.CANCELLED)) ===
+      pending
+    );
+  }
+}
+
+/** The owner half. A claim and a cancellation race on the exact `(id, PENDING)` word. */
+export class OwnerLaneView {
+  private readonly state: BigInt64Array;
+  private readonly words: Int32Array;
+  constructor(readonly buffer: SharedArrayBuffer) {
+    if (!isSharedArrayBuffer(buffer) || sharedArrayBufferByteLength(buffer) !== OWNER_LANE_BYTES)
+      throw new TypeError("invalid owner request lane");
+    this.state = new BigInt64ArrayConstructor(buffer, 0, 1);
+    this.words = new Int32ArrayConstructor(buffer);
+  }
+  /** Claim before touching owner state. A late message for a cancelled id claims nothing. */
+  claim(id: unknown): boolean {
+    if (typeof id !== "number" || !Number.isInteger(id) || id < 1 || id > MAX_REQUEST_ID)
+      return false;
+    const pending = packed(id, OwnerLanePhase.PENDING);
+    return (
+      atomicsCompareExchange(this.state, 0, pending, packed(id, OwnerLanePhase.CLAIMED)) === pending
+    );
+  }
+  /** Publish the result of a claimed request. The caller then wakes the sender. */
+  complete(id: number, result: number): void {
+    atomicsStore(this.words, RESULT, result);
+    atomicsStore(this.state, 0, packed(id, OwnerLanePhase.DONE));
+  }
+}

@@ -71,7 +71,8 @@ export type {
   WorkerProcessClientOptions,
   WorkerDescriptorBinding,
   WorkerDescriptorCodec,
-  WorkerSpawnTransfer,
+  WorkerProcessOwner,
+  WorkerSpawnDescription,
 } from "./worker-client.js";
 export { WorkerProcessBroker } from "./worker-broker.js";
 export type { WorkerProcessBrokerOptions } from "./worker-broker.js";

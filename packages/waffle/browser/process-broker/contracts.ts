@@ -38,6 +38,15 @@ export interface StagedSuccessor {
   /** Exec failed before its commit: exit the staged record and drop its lane. */
   rollback(): Promise<void>;
 }
+/** What the page knows of a spawned child's filesystem when the process owner hands it over. */
+export interface SpawnedFilesystem {
+  /** The VFS pid the owner drew from the shared allocator. */
+  readonly pid: number;
+  /** SPAWN_FDS created the record, so the attach adopts it. */
+  readonly cloned: boolean;
+  readonly parentPid: number;
+  readonly parentCaller: FilesystemIdentity["caller"];
+}
 export interface ProcessFilesystem {
   fork?(): FilesystemConnection;
   /**
@@ -46,6 +55,12 @@ export interface ProcessFilesystem {
    * `ExecRollbackError` when that undo failed.
    */
   stageSuccessor?(source: FilesystemIdentity, keptFds: readonly number[]): Promise<StagedSuccessor>;
+  /** Page receipt: attach a spawned child's lane. A rejection has exited the pid. */
+  attachSpawned?(template: FilesystemIdentity, child: SpawnedFilesystem): Promise<StagedSuccessor>;
+  /** Exit a spawned pid that never attached. */
+  exitSpawned?(pid: number): Promise<void>;
+  bindSpawnPort?(port: MessagePort): Promise<number>;
+  fenceSpawnPort?(tag: number): Promise<void>;
   connect(
     identity: FilesystemIdentity,
     headroom?: Headroom | null,
@@ -94,6 +109,8 @@ export interface BrowserProcessBrokerOptions {
   onProcessAdmission?: ProcessAdmissionObserver;
   observeOperations?: boolean;
   notificationWorker?: WorkerSource;
+  /** The process-owner Worker; the default resolves the package's own entry. */
+  processOwnerWorker?: WorkerSource;
   /** Memory group policy (W1-W3). Groups are created only by a launch that asks for one. */
   memoryGroups?: MemoryGroupPolicyOptions;
   /** Fails closed on new process admission once program rollback/uninstall leaves dirty state. */

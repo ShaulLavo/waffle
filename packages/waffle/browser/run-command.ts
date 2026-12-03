@@ -4,9 +4,8 @@ import { DescriptorTable, type Stream } from "../core/descriptors.js";
 import type { Runtime } from "../runtime.js";
 import { commandDisposals, commandOwners } from "./command-owner.js";
 import { controlLoad } from "../proc/control.js";
-import { directoryJob } from "../proc/directory.js";
+import { directoryJob, findDirectoryProcess } from "../proc/directory.js";
 import type { PipeEndpoint } from "../proc/pipes.js";
-import type { WorkerPipeHost } from "../proc/worker-pipes.js";
 import { waitAsync } from "../memory/wait-async.js";
 import { readOutcome } from "../proc/outcome.js";
 import type { CommandOptions, CommandOutput, CommandOutputOptions } from "../proc/start-command.js";
@@ -18,7 +17,6 @@ import {
   workerProcessState,
   type WorkerProcessMessage,
   type WorkerProcessTransport,
-  type WorkerSpawnTransfer,
 } from "../proc/worker-client.js";
 import type { BrowserProcessBroker } from "./process-broker.js";
 import { createRuntimeTerminalCodec, hostPipeDestination } from "./runtime-terminals.js";
@@ -207,14 +205,15 @@ class Command {
       );
       adopted = true;
       if (this.runtime.disposed) return this.disposed();
-      if (!this.stopped.aborted) leader = this.spawn(owner, root);
+      // The source descriptors stay open until the owner's reply: they back the request.
+      if (!this.stopped.aborted) leader = await this.spawn(owner, root);
     } catch (error) {
       if (this.runtime.disposed) return this.disposed();
       if (!adopted) {
         this.runtime.filesystem.revoke(filesystem);
         this.runtime.filesystem.reap(filesystem);
-        throw error;
       }
+      if (!adopted || !leader) throw error;
       this.failIO(error);
     } finally {
       try {
@@ -240,20 +239,15 @@ class Command {
     }
   }
 
-  private spawn(owner: BrowserProcessBroker, root: WorkerProcessTransport): Leader {
-    let leader: Leader | undefined;
+  private async spawn(owner: BrowserProcessBroker, root: WorkerProcessTransport): Promise<Leader> {
     let writer: PipeEndpoint | undefined;
+    // Only pipe notices travel as messages; the spawn itself is an owner request.
     const post = (message: WorkerProcessMessage) => {
-      if (message.operation === "spawn") {
-        const { job, jobSlot } = workerProcessState(message.transport);
-        leader = { job, state: directoryJob(root.directory, jobSlot, job) };
-      }
-      void owner.runtimeMessage(message, root.pid).catch((error) => {
-        if (message.operation !== "spawn") this.failIO(error);
-      });
+      void owner.runtimeMessage(message, root.pid).catch((error) => this.failIO(error));
     };
     const pipes = owner.commandPipeHost(root, post);
     const stdin = this.options.stdin;
+    let pid: number;
     try {
       if (stdin !== undefined && stdin !== "closed") {
         const [reader, input] = pipes.createPipe();
@@ -270,9 +264,8 @@ class Command {
         descriptors: this.descriptors,
         codec,
         postMessage: post,
-        prepareSpawn: (pid, cleanupFailed) => this.prepareChild(pipes, pid, cleanupFailed),
       });
-      client.spawn(root.pid, {
+      const request = client.ownerRequest(root.pid, {
         executable: this.executable,
         argv: [this.executable].concat(this.options.args ?? []),
         env: { ...this.options.env },
@@ -281,41 +274,16 @@ class Command {
         jobLifetime: "caller-fatal",
         fds: this.descriptors.inheritable().map((fd) => ({ parent: fd, child: fd })),
       });
-      if (writer && stdin !== undefined && stdin !== "closed")
-        this.input = new CommandInput(writer, stdin, this.failIO);
+      pid = await owner.commandSpawn(root, request);
     } catch (error) {
       writer?.close();
-      if (!leader) throw error;
-      this.failIO(error);
-    }
-    if (!leader) throw new Error("Command leader was not published");
-    return leader;
-  }
-
-  private prepareChild(
-    pipes: WorkerPipeHost,
-    pid: number,
-    cleanupFailed?: (error: unknown) => void,
-  ): WorkerSpawnTransfer {
-    const filesystem = this.runtime.filesystem.createIdentity();
-    let enrolled = false;
-    const cancel = () => {
-      this.runtime.filesystem.revoke(filesystem);
-      this.runtime.filesystem.reap(filesystem);
-      if (enrolled) pipes.registry.collectProcess(pid);
-    };
-    try {
-      pipes.registry.registerProcess(pid);
-      enrolled = true;
-      return { data: { filesystem, pipeRegistry: pipes.registry.handle() }, cancel };
-    } catch (error) {
-      try {
-        cancel();
-      } catch (cleanup) {
-        cleanupFailed?.(cleanup);
-      }
       throw error;
     }
+    if (writer && stdin !== undefined && stdin !== "closed")
+      this.input = new CommandInput(writer, stdin, this.failIO);
+    const state = findDirectoryProcess(root, pid);
+    if (!state) throw new Error("Command leader was not published");
+    return { job: state.job, state: directoryJob(root.directory, state.jobSlot, state.job) };
   }
 
   private openTerminals(stdin: CommandOptions["stdin"]): void {

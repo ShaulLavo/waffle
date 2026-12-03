@@ -20,7 +20,8 @@ export {
   type WorkerProcessTransport,
   type WorkerDescriptorCodec,
   workerProcessPipeRegistry,
-  type WorkerSpawnTransfer,
+  type WorkerProcessOwner,
+  type WorkerSpawnDescription,
 } from "../proc/worker-client.js";
 export { installVfsKernelWorker as installFilesystemWorker } from "../vfs/worker/kernel-worker.js";
 export {

@@ -34,6 +34,7 @@ export interface ProcessAdmissionEvent {
     | "activation-failed"
     | "reservation-failed"
     | "binding-failed"
+    | "attach-failed"
     | "start-failed"
     | "external-rejection"
     | "already-registered"

@@ -22,6 +22,7 @@ import {
   createIdentityAllocator,
   createOwnerStatesBuffer,
   createProcessVfsIdentity,
+  createSpawnedVfsIdentity,
   createSiblingVfsIdentity,
   fsErrno,
   getVfsDescriptor,
@@ -54,7 +55,7 @@ import { VfsWorkerHostClient } from "../vfs/worker/host-client.js";
 import type { HostWatchNotification, KernelWorkerMountConfig } from "../vfs/worker/protocol.js";
 import type { OperationBinding } from "./operations/protocol.js";
 import { ExecRollbackError } from "./exec-rollback.js";
-import type { StagedSuccessor } from "./process-broker/contracts.js";
+import type { SpawnedFilesystem, StagedSuccessor } from "./process-broker/contracts.js";
 import { createModuleWorker, type WorkerSource } from "./worker/source.js";
 
 export interface StatOptions {
@@ -555,6 +556,72 @@ export class SharedFilesystem {
       });
       throw refusal;
     }
+  }
+
+  /**
+   * Page receipt of a spawned child: mint its identity around the VFS pid the process owner
+   * issued, with a lane from this page's reservation, and attach it. `cloned` adopts the
+   * record SPAWN_FDS left pending; otherwise the kernel creates it from `parentCaller`. A
+   * failure releases the lane and exits the pid before it rejects.
+   */
+  async attachSpawned(template: VfsIdentity, child: SpawnedFilesystem): Promise<StagedSuccessor> {
+    let identity: VfsIdentity;
+    try {
+      if (this.disposed || isVfsIdentityRevoked(template))
+        throw new FilesystemError(11, "Filesystem is revoked or disposed");
+      identity = createSpawnedVfsIdentity(template, child.pid, child.parentCaller, this.allocateLane);
+    } catch (error) {
+      await this.exitSpawned(child.pid);
+      throw error;
+    }
+    const channel = new MessageChannel();
+    this.lanes.set(identity.laneId, identity);
+    this.stagedPorts.set(identity.laneId, channel.port2);
+    let attaching = false;
+    const rollback = async () => {
+      revokeVfsIdentity(identity);
+      const unclaimed = this.stagedPorts.has(identity.laneId);
+      this.dropStagedPort(identity.laneId);
+      if (!attaching) channel.port1.close();
+      await this.exitSpawned(identity.pid);
+      this.lanes.delete(identity.laneId);
+      if (unclaimed) this.spareLane(identity.sab);
+    };
+    try {
+      attaching = true;
+      await this.host.attachSpawnedLane(
+        identity.laneId,
+        identity.pid,
+        identity.sab,
+        channel.port1,
+        child.cloned ? "adopt" : "create",
+        child.parentPid,
+        child.parentCaller,
+      );
+      if (this.ownershipLost) wakeVfsLaneLost(identity);
+      const publish = () => void this.track(this.host.publishProcess(identity.pid)).catch(() => {});
+      return { identity, kernelFds: [], publish, rollback };
+    } catch (error) {
+      await rollback();
+      throw isVfsErrnoError(error) ? new FilesystemError(fsErrno(error), error.message) : error;
+    }
+  }
+
+  /** Exit a spawned pid the page took over; tracked like a reap, so `drain` joins it. */
+  exitSpawned(pid: number): Promise<void> {
+    if (this.workersStopped) return Promise.resolve();
+    return this.released(this.track(this.host.exitProcess(pid)));
+  }
+
+  /** Give the process owner its own kernel host port; resolves to the port's fence tag. */
+  bindSpawnPort(port: MessagePort): Promise<number> {
+    return this.admit(() => this.host.bindSpawnPort(port));
+  }
+
+  /** Refuse the owner port's later requests, join its admitted ones and reap its pending records. */
+  fenceSpawnPort(tag: number): Promise<void> {
+    if (this.workersStopped) return Promise.resolve();
+    return this.released(this.track(this.host.fenceSpawnPort(tag)));
   }
 
   /**

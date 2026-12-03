@@ -29,6 +29,7 @@ import {
   type ProcessStartState,
 } from "../process-start.js";
 import { createNotificationBridge, type NotificationBridge } from "../notification-relay.js";
+import type { ProcessOwnerChannel } from "./process-owner.js";
 import { type RuntimeHostIdentity } from "../process-context.js";
 import { type MemberLease } from "../../group/state.js";
 import { WorkerExecutableAccess } from "../../proc/worker-access.js";
@@ -166,6 +167,12 @@ export interface ImageControllerBindings {
 
 interface ImageHost {
   suspended(): boolean;
+  /** Register this image with the process owner; undefined when its root has no owner. */
+  processOwnerImage(
+    transport: WorkerProcessTransport,
+    filesystem: FilesystemIdentity,
+  ): { readonly key: number; readonly channel: ProcessOwnerChannel } | undefined;
+  retireProcessOwnerImage(key: number): void;
   launchState(context: ProcessContext): ImageLaunch;
   nativeReturn(pid: number): (() => void) | undefined;
   takeController(pid: number): ImageControllerBindings;
@@ -775,8 +782,12 @@ export class ProcessImages {
       connection?.port.close();
       throw error;
     }
+    // The image's own owner port: closed to new claims once the image is revoked.
+    const owner = this.host.processOwnerImage(transport, filesystem);
+    if (owner) context.registerRevocation(() => this.host.retireProcessOwnerImage(owner.key));
     const request = {
       ...options.request,
+      ...(owner ? { processOwner: owner.channel } : {}),
       hostIdentity: this.owners.hostIdentity,
       memoryObservation: memory.buffer,
       controlGrant: ticket.control,
@@ -802,6 +813,7 @@ export class ProcessImages {
         child.failed = true;
         this.disposeNotifications(child);
         request.filesystem.port.close();
+        owner?.channel.port.close();
         this.disposeNetwork(child);
       },
     });

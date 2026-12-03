@@ -32,6 +32,7 @@ import { assertTerminalWaitAllowed } from "../proc/terminal-turn.js";
 import { bindImportedMemory, createWorkerMemorySampler, startStep } from "./worker/memory.js";
 import { NotificationWaitScope } from "./notification-wait.js";
 import type { NotificationConnection } from "./notification-relay.js";
+import type { ProcessOwnerChannel } from "./process-broker/process-owner.js";
 import {
   createProcessIdentity,
   type RuntimeHostIdentity,
@@ -122,6 +123,8 @@ export interface RuntimeWorkerRequest {
   env: Record<string, string>;
   filesystem: FilesystemConnection;
   runtimeProcess?: WorkerProcessTransport;
+  /** This image's process-owner port, lane and fault word; spawns go through it. */
+  processOwner?: ProcessOwnerChannel;
   /** Broker-owned diagnostic lifetime. Close synchronously at entry, not on startup failure. */
   startupStderr?: PipeEndpointHandle;
   /** Authoritative terminal word available before loading process adapters. */
@@ -446,7 +449,6 @@ function loadProcessModules(runtimeProcess: unknown) {
   const client = import("../proc/worker-client.js");
   const host = Promise.all([
     import("../proc/filesystem-codec.js"),
-    import("../vfs/runtime-bridge.js"),
     import("../proc/worker-pipes.js"),
     import("../proc/abi.js"),
     import("./runtime-terminals.js"),
@@ -1271,7 +1273,6 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
     if (req.runtimeProcess) {
       const [
         { createFilesystemDescriptorCodec },
-        { createProcessVfsIdentity: createProcessFilesystemIdentity },
         { WorkerPipeHost },
         { ProcessABI, ProcessSignalExit },
         { createRuntimeTerminalCodec },
@@ -1298,11 +1299,11 @@ async function bootstrapAllocated<R extends RuntimeWorkerRequest>(
           onThreadSpawn: () => {
             hasSpawnedThread = true;
           },
+          ...(req.processOwner ? { processOwner: req.processOwner } : {}),
         },
         {
           WorkerPipeHost,
           createFilesystemDescriptorCodec,
-          createProcessFilesystemIdentity,
           createRuntimeTerminalCodec,
           workerProcessPipeRegistry: runtime!.workerProcessPipeRegistry,
         },

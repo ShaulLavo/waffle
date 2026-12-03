@@ -178,12 +178,14 @@ export function allocateVfsIdentity(options: {
   readonly caller?: Partial<CallerContext>;
   /** Supplies the 68 KiB lane, e.g. from the runtime's shared-memory ledger. */
   readonly allocateLane?: LaneAllocator;
+  /** A pid already drawn from `allocator`, such as one the process owner issued. */
+  readonly pid?: number;
 }): VfsIdentity {
   // Allocate before taking ids, so a refused reservation consumes nothing.
   const sab = initializeLane(options.allocateLane, options.ownerEpoch);
   const counter = new Int32Array(options.allocator);
   const laneId = Atomics.add(counter, 0, 1);
-  const pid = Atomics.add(counter, 1, 1);
+  const pid = options.pid ?? Atomics.add(counter, 1, 1);
   const owner = ((laneId - 1) % (VFS_OWNER_STATE_SLOTS - 1)) + 1;
   const posixOwner = options.posixOwner ?? pid;
   const ownerStates = options.ownerStates ?? createOwnerStatesBuffer();
@@ -232,6 +234,28 @@ export function createProcessVfsIdentity(
     ...(posixOwner !== undefined ? { posixOwner } : {}),
     ...(parent.machineId !== undefined ? { machineId: parent.machineId } : {}),
     caller: parent.caller,
+  });
+}
+
+/**
+ * The identity of a spawned child whose VFS pid the process owner already drew from the
+ * shared allocator. It hangs off the root revocation, never off its parent's.
+ */
+export function createSpawnedVfsIdentity(
+  template: VfsIdentity,
+  pid: number,
+  caller: CallerContext,
+  allocateLane?: LaneAllocator,
+): VfsIdentity {
+  return allocateVfsIdentity({
+    ...(allocateLane ? { allocateLane } : {}),
+    allocator: template.allocator,
+    ownerEpoch: template.ownerEpoch,
+    rootRevocation: template.revocations[0]!,
+    ownerStates: template.ownerStates,
+    ...(template.machineId !== undefined ? { machineId: template.machineId } : {}),
+    caller,
+    pid,
   });
 }
 

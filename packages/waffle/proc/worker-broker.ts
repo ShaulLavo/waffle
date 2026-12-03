@@ -113,8 +113,16 @@ export interface WorkerProcessBrokerOptions {
   discardExec?(transport: WorkerProcessTransport): void | Promise<void>;
 }
 
-/** Page-side admission over an existing supervisor. The worker has already retained every
- * transferred resource before its spawn message is queued. No request waits for page reply.
+/** The page's side of one owner-committed spawn while admission runs. */
+export interface SpawnReceipt {
+  /** The child's filesystem attach; a rejection rejects the spawn as a start failure. */
+  readonly attached: Promise<void>;
+  /** The child is registered: publish its kernel record and release its stamp unit. */
+  registered(): void;
+}
+
+/** Page-side admission over an existing supervisor. Spawns arrive from the process owner
+ * already committed; guest messages are notices and exec requests.
  */
 export class WorkerProcessBroker {
   private readonly transports = new Map<number, WorkerProcessTransport>();
@@ -376,6 +384,26 @@ export class WorkerProcessBroker {
     this.transports.delete(pid);
     this.failedCleanup.delete(pid);
   }
+  /**
+   * A spawn the process owner committed. The child is already published in its directory,
+   * so a refusal here is its start failure. `receipt.attached` is the child's filesystem
+   * attach, started before this admission queued; `receipt.registered` runs once the child is
+   * registered, before it launches.
+   */
+  admitSpawned(
+    transport: WorkerProcessTransport,
+    request: import("./types.js").SpawnRequest,
+    receipt: SpawnReceipt,
+  ): Promise<void> {
+    const key = `${workerProcessDirectoryId(transport)}:${transport.pid}`;
+    this.queued.set(key, transport);
+    this.trace(transport, "queued");
+    const pending = this.admission
+      .then(() => this.spawn(transport, request, receipt))
+      .finally(() => this.queued.delete(key));
+    this.admission = pending.catch((error) => this.report(error));
+    return pending;
+  }
   handle(message: WorkerProcessMessage, senderPid?: number): Promise<void> {
     if (message.operation === "exec") {
       const pending = this.admission.then(() => this.exec(message, senderPid));
@@ -415,33 +443,10 @@ export class WorkerProcessBroker {
         return Promise.resolve();
       state = { pid: message.transport.pid } as ReturnType<typeof workerProcessState>;
     }
-    if (
-      senderPid !== undefined &&
-      (message.operation === "spawn" ? state.parentPid : state.pid) !== senderPid
-    ) {
-      if (message.operation === "spawn") this.trace(message.transport, "rejected", "wrong-sender");
+    if (senderPid !== undefined && state.pid !== senderPid)
       return Promise.reject(
         new ProcessError(ProcessErrno.SRCH, "process message has the wrong sender"),
       );
-    }
-    if (message.operation === "spawn") {
-      const key = `${workerProcessDirectoryId(message.transport)}:${state.pid}`;
-      if (this.getIdentity(state.pid, workerProcessDirectoryId(message.transport))) {
-        this.trace(message.transport, "dropped", "duplicate-process");
-        return Promise.reject(
-          new ProcessError(ProcessErrno.INVAL, "process identity is already registered"),
-        );
-      }
-      this.queued.set(key, message.transport);
-      this.trace(message.transport, "queued");
-      const pending = this.admission
-        .then(() => this.spawn(message.transport, message.request))
-        .finally(() => this.queued.delete(key));
-      this.admission = pending.catch((error) => {
-        this.report(error);
-      });
-      return pending;
-    }
     if (message.operation === "pipe") {
       if (!this.disposed) this.options.onPipe?.(message.handle, message.transport);
       return Promise.resolve();
@@ -644,61 +649,23 @@ export class WorkerProcessBroker {
       staging.resolve();
     }
   }
-  private checkSpawnReservation(
-    transport: WorkerProcessTransport,
-    request: import("./types.js").SpawnRequest,
-    state: ReturnType<typeof workerProcessState>,
-  ): void {
-    if (transport.generation !== 1)
-      throw new ProcessError(ProcessErrno.INVAL, "spawn image generation must be one");
-    if (checkedProcessKind(request.processKind) !== state.processKind)
-      throw new ProcessError(ProcessErrno.INVAL, "spawn kind conflicts with published reservation");
-    if (
-      request.job <= 0 &&
-      (checkedJobLifetime(request.job, request.jobLifetime) !== state.jobLifetime ||
-        state.jobOwner !== state.parentPid)
-    )
-      throw new ProcessError(ProcessErrno.INVAL, "job lifetime conflicts with shared reservation");
-    if (transport.cwd !== request.cwd)
-      throw new ProcessError(ProcessErrno.INVAL, "spawn cwd conflicts with process transport");
-    if (ownCgroup(transport) !== ownCgroup(request))
-      throw new ProcessError(ProcessErrno.INVAL, "spawn cgroup conflicts with process transport");
-  }
   private async spawn(
     transport: WorkerProcessTransport,
     request: import("./types.js").SpawnRequest,
+    receipt: SpawnReceipt,
   ): Promise<void> {
     const state = workerProcessState(transport);
-    // A repeated message owns no new references. Reject without discarding the retained
-    // lifetimes already held by the first accepted process.
-    const existing = this.get(state.pid);
-    if (existing && workerProcessDirectoryId(existing) === workerProcessDirectoryId(transport)) {
-      this.trace(transport, "dropped", "duplicate-process");
-      throw new ProcessError(ProcessErrno.INVAL, "process identity is already registered");
-    }
     let codec: WorkerDescriptorCodec | undefined;
     let admitted = false;
     let reason: ProcessAdmissionEvent["reason"] = "admission-failed";
     try {
-      codec = this.codec(transport);
-      this.checkSpawnReservation(transport, request, state);
-      if (existing)
-        throw new ProcessError(
-          ProcessErrno.SRCH,
-          "process directory conflicts with registered identity",
-        );
       if (this.disposed) {
         reason = "broker-disposed";
         throw new ProcessError(ProcessErrno.SRCH, "process broker is disposed");
       }
-      const parentTransport =
-        this.get(state.parentPid) ?? this.directories.get(workerProcessDirectoryId(transport));
-      if (
-        !parentTransport ||
-        workerProcessDirectoryId(parentTransport) !== workerProcessDirectoryId(transport)
-      ) {
-        reason = parentTransport ? "directory-mismatch" : "unknown-parent";
-        throw new ProcessError(ProcessErrno.SRCH, "unknown process parent");
+      if (!this.directories.has(workerProcessDirectoryId(transport))) {
+        reason = "unknown-parent";
+        throw new ProcessError(ProcessErrno.SRCH, "unknown process directory");
       }
       reason = "activation-failed";
       const supervisor = await this.ready();
@@ -707,8 +674,10 @@ export class WorkerProcessBroker {
         throw new ProcessError(ProcessErrno.SRCH, "process broker is disposed");
       }
       this.options.beforeAdmit?.(transport);
-      // Reserve the authoritative leader/owner before a codec can fail. Transferred
-      // endpoints belong to this child, not the parent's mutable or already-reaped table.
+      reason = "attach-failed";
+      await receipt.attached;
+      codec = this.codec(transport);
+      // Transferred endpoints belong to this child, not the parent's mutable or reaped table.
       this.transports.set(state.pid, transport);
       reason = "reservation-failed";
       supervisor.reserveAdmittedSpawn(
@@ -741,19 +710,9 @@ export class WorkerProcessBroker {
       reason = "binding-failed";
       installWorkerBindings(transport, descriptors, codec);
       this.trace(transport, "bound");
-      const resources = new Set<Resource>();
-      for (const binding of transport.bindings) {
-        const resource = descriptors.get(binding.fd)!.resource;
-        if (resources.has(resource)) continue;
-        resources.add(resource);
-        if (
-          !this.options.canExec &&
-          (resource.kind === "pipe" || resource.kind === "terminal") &&
-          resource.revoke
-        )
-          supervisor.registerCurrentImageRevocation(state.pid, () => resource.revoke!());
-      }
-      // A kill may have won before lazy admission, including after the sender already exited.
+      this.registerPipeRevocations(supervisor, state.pid, transport, descriptors);
+      receipt.registered();
+      // A kill may have won before admission, including after the parent already exited.
       // start() adopts the shared decision and never launches an already-dead worker.
       if (this.options.onAdmission) {
         const selected = readOutcome(state.signals.outcome);
@@ -764,10 +723,25 @@ export class WorkerProcessBroker {
     } catch (error) {
       this.trace(transport, "rejected", reason);
       await this.cleanupTransfer(transport, () =>
-        this.rejectSpawn(transport, error, codec, admitted, existing),
+        this.rejectSpawn(transport, error, codec, admitted),
       );
-
       throw error;
+    }
+  }
+  private registerPipeRevocations(
+    supervisor: ProcessSupervisor,
+    pid: number,
+    transport: WorkerProcessTransport,
+    descriptors: DescriptorTable,
+  ): void {
+    if (this.options.canExec) return;
+    const resources = new Set<Resource>();
+    for (const binding of transport.bindings) {
+      const resource = descriptors.get(binding.fd)!.resource;
+      if (resources.has(resource)) continue;
+      resources.add(resource);
+      if ((resource.kind === "pipe" || resource.kind === "terminal") && resource.revoke)
+        supervisor.registerCurrentImageRevocation(pid, () => resource.revoke!());
     }
   }
   /** Deterministic host pump, also useful when the embedding owns a single relay loop. */
@@ -930,7 +904,6 @@ export class WorkerProcessBroker {
     error: unknown,
     codec: WorkerDescriptorCodec | undefined,
     admitted: boolean,
-    existing: WorkerProcessTransport | undefined,
   ): Promise<void> {
     const state = workerProcessState(transport);
     if (admitted) {
@@ -942,14 +915,12 @@ export class WorkerProcessBroker {
         this.throwCleanupErrors(errors, "Spawn transfer cleanup failed");
       return;
     }
-    if (!existing) {
-      this.transports.set(state.pid, transport);
-      this.failedCleanup.add(state.pid);
-    }
+    this.transports.set(state.pid, transport);
+    this.failedCleanup.add(state.pid);
     claimOutcome(state.signals.outcome, startFailure(error), undefined, describeStartError(error));
     const errors = this.discardResources(transport, codec);
     const cleanup = { resourcesReleased: errors.length === 0, fenced: false };
-    if (!existing) this.rejectedCleanup.set(state.pid, cleanup);
+    this.rejectedCleanup.set(state.pid, cleanup);
     if (transport.commandTransfer) {
       try {
         await this.options.quiesce?.(state.pid, transport);
@@ -965,11 +936,9 @@ export class WorkerProcessBroker {
     }
     cleanup.fenced = true;
     if (!cleanup.resourcesReleased) return;
-    if (!existing) {
-      this.transports.delete(state.pid);
-      this.failedCleanup.delete(state.pid);
-      this.rejectedCleanup.delete(state.pid);
-    }
+    this.transports.delete(state.pid);
+    this.failedCleanup.delete(state.pid);
+    this.rejectedCleanup.delete(state.pid);
     confirmRejectedProcess(transport, cleanup);
     this.publishRetirement(state.job);
   }
@@ -1051,6 +1020,7 @@ export class WorkerProcessBroker {
       wakeWorkerProcess(transport);
     }
     this.rejectedCleanup.clear();
+    this.execOwners.clear();
     this.transports.clear();
     this.directories.clear();
     this.failedCleanup.clear();
