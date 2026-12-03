@@ -298,7 +298,13 @@ interface HostOwnerLostNotification {
 export type KernelWorkerNotification = HostWatchNotification | HostOwnerLostNotification;
 
 export type KernelWorkerResponse =
-  | { readonly id: number; readonly ok: true; readonly result?: unknown }
+  | {
+      readonly id: number;
+      readonly ok: true;
+      readonly result?: unknown;
+      /** Another part or a terminal reply follows under this request ID. */
+      readonly more?: true;
+    }
   | {
       readonly id: number;
       readonly ok: false;

@@ -52,6 +52,7 @@ import {
   rejectLegacyOpfsWorkspace,
 } from "./legacy-format.js";
 import { lookupPath, readlinkPath } from "./path-metadata.js";
+import { postPageReply } from "./page-replies.js";
 import {
   UnsupportedFormatError,
   type HostResolvedPath,
@@ -1735,11 +1736,22 @@ export function installVfsKernelWorker(scope: WorkerMessageScope): VfsKernelWork
   const host = new VfsKernelWorkerHost((event) => {
     scope.postMessage(event);
   });
+  const post = (response: KernelWorkerResponse, transfer?: Transferable[]) => {
+    scope.postMessage(response, transfer ?? []);
+  };
   scope.onmessage = (event: MessageEvent) => {
     const req = event.data as KernelWorkerRequest;
-    void host.handleRequest(req).then(({ response, transfer }) => {
-      scope.postMessage(response, transfer ?? []);
-    });
+    void host
+      .handleRequest(req)
+      .then(({ response, transfer }) => postPageReply(post, req, response, transfer))
+      .catch(reportPageReplyFailure);
   };
   return host;
+}
+
+function reportPageReplyFailure(error: unknown): void {
+  // Surface a failed fallback through Worker.onerror, which fences all pending calls.
+  queueMicrotask(() => {
+    throw error;
+  });
 }

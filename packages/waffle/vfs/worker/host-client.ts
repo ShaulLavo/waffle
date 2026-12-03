@@ -35,6 +35,7 @@ import {
 interface PendingRequest {
   readonly resolve: (value: unknown) => void;
   readonly reject: (err: Error) => void;
+  readonly onPart: ((value: unknown) => void) | undefined;
 }
 
 /**
@@ -66,6 +67,10 @@ export class VfsWorkerHostClient {
       const msg = data;
       const entry = this.pending.get(msg.id);
       if (!entry) return;
+      if (msg.ok && msg.more) {
+        entry.onPart?.(msg.result);
+        return;
+      }
       this.pending.delete(msg.id);
       if (msg.ok) {
         entry.resolve(msg.result);
@@ -299,11 +304,16 @@ export class VfsWorkerHostClient {
   }
 
   lookup(path: string): Promise<Entry | undefined> {
-    return this.call({ type: "lookup", path }) as Promise<Entry | undefined>;
+    return this.callPaged<Entry | undefined>({ type: "lookup", path }, (entry, page) => {
+      if (entry?.kind !== "dir" || page?.kind !== "dir") return;
+      for (const [name, child] of page.children) entry.children.set(name, child);
+    });
   }
 
   listFiles(path: string): Promise<readonly string[]> {
-    return this.call({ type: "listFiles", path }) as Promise<readonly string[]>;
+    return this.callPaged<string[]>({ type: "listFiles", path }, (paths, page) => {
+      for (const path of page) paths.push(path);
+    });
   }
 
   readlink(path: string): Promise<string> {
@@ -604,15 +614,34 @@ export class VfsWorkerHostClient {
     return this.revive(value);
   }
 
+  private async callPaged<T>(
+    body: DistributiveOmit<KernelWorkerRequest, "id">,
+    append: (result: T, page: T) => void,
+  ): Promise<T> {
+    let result: T | undefined;
+    const last = (await this.call(body, [], (value) => {
+      const page = value as T;
+      if (result !== undefined) {
+        append(result, page);
+        return;
+      }
+      result = page;
+    })) as T;
+    if (result === undefined) return last;
+    append(result, last);
+    return result;
+  }
+
   private call(
     body: DistributiveOmit<KernelWorkerRequest, "id">,
     transfer: Transferable[] = [],
+    onPart?: PendingRequest["onPart"],
   ): Promise<unknown> {
     if (this.fatal) return Promise.reject(this.fatal);
     if (this.disposed) return Promise.reject(disposedError());
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
+      this.pending.set(id, { resolve, reject, onPart });
       this.worker.postMessage({ ...body, id }, transfer);
     });
   }
