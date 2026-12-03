@@ -6,7 +6,6 @@ import {
   GitFailure,
   identity,
   options,
-  revision,
   type GitContext,
 } from "./git-context";
 import { requireUtf8Names } from "./git-names";
@@ -36,8 +35,7 @@ export async function gitMerge(context: GitContext, args: readonly string[]) {
   // Resolve each side once and pass only these values on. A bare name could resolve
   // differently later: upstream checkout falls back to a remote-tracking branch, writing a
   // branch and config even in a dry run, and a tag named like the current branch wins over it.
-  const target = await revision(context, theirs, "first");
-  if (!target) throw new GitFailure(`merge: ${theirs} - not something we can merge`, 1);
+  const target = await mergeTarget(context, theirs);
   const branch = await git.currentBranch(context);
   if (!branch) throw new GitFailure("merging in detached HEAD is unsupported", 129);
   const ours = `refs/heads/${branch}`;
@@ -73,4 +71,21 @@ export async function gitMerge(context: GitContext, args: readonly string[]) {
     );
     throw new GitFailure(error.message, 1);
   }
+}
+
+/**
+ * Resolve the merge target once, as upstream merge does: expand the name to a full ref, then
+ * resolve and peel it. The full ref keeps upstream's branch labels; the commit is what the
+ * preflight, merge bases and dry run use. Upstream checkout would instead fall back to a
+ * remote-tracking branch for an unknown name, writing a branch and config even in a dry run.
+ */
+async function mergeTarget(context: GitContext, theirs: string) {
+  let ref: string;
+  try {
+    ref = await git.expandRef({ ...context, ref: theirs });
+  } catch {
+    throw new GitFailure(`merge: ${theirs} - not something we can merge`, 1);
+  }
+  const oid = await git.resolveRef({ ...context, ref });
+  return { ref, commit: (await git.readCommit({ ...context, oid })).oid };
 }

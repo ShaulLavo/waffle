@@ -562,30 +562,6 @@ test("checkout and switch reach a remote's HEAD through its bare name", async ()
   });
 });
 
-test("a branch start point that names both a tag and a branch is refused", async () => {
-  await withNativeRepository(async (host, native) => {
-    commitBase(host, native);
-    native(["tag", "incoming"]);
-    writeFileSync(join(host, "two"), "two\n");
-    native(["add", "two"]);
-    native(["commit", "-q", "-m", "two"]);
-    native(["branch", "incoming"]);
-    native(["reset", "-q", "--hard", "refs/tags/incoming"]);
-    staleStats(host, ["base"]);
-
-    for (const argv of [
-      ["checkout", "-b", "fresh", "incoming"],
-      ["switch", "-c", "fresh", "incoming"],
-    ])
-      await expectRefusal(host, {
-        files: { base: "base\n" },
-        argv,
-        status: 128,
-        stderr: "git: ambiguous object name: 'incoming'\n",
-      });
-  });
-});
-
 test("status, commit, add, diff and stash refuse an index entry whose name is not valid UTF-8", async () => {
   await withNativeRepository(async (host, native) => {
     mkdirSync(join(host, "dir"));

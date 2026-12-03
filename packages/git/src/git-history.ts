@@ -10,9 +10,7 @@ import {
   text,
   options,
   output,
-  revision,
   type GitContext,
-  type Lookup,
 } from "./git-context";
 
 export async function gitCommit(context: GitContext, args: readonly string[]) {
@@ -154,12 +152,12 @@ export async function gitCheckout(context: GitContext, args: readonly string[]) 
     throw new GitFailure("finish or abort the current merge first", 1);
   arity(parsed.paths, parsed.named.has("-b") ? 0 : 1, 1);
   const created = parsed.named.get("-b");
-  const lookup = created === undefined ? "branch-first" : "unique";
-  const target = await checkoutTarget(context, parsed.paths[0] ?? "HEAD", lookup);
+  const name = parsed.paths[0] ?? "HEAD";
+  const target =
+    created === undefined ? await checkoutTarget(context, name) : await startPoint(context, name);
   await requireUtf8Names(context, [target.commit]);
   await clean(context);
-  if (created !== undefined) return createAndCheckout(context, created, target.commit);
-  // A branch's full ref keeps HEAD symbolic; any other revision detaches it.
+  if (created !== undefined) return createAndCheckout(context, created, target.ref);
   await git.checkout({ ...context, ref: target.ref });
 }
 
@@ -183,8 +181,27 @@ export async function gitSwitch(context: GitContext, args: readonly string[]) {
   return gitCheckout(context, parsed.paths);
 }
 
-async function checkoutTarget(context: GitContext, name: string, lookup: Lookup) {
-  const target = await revision(context, name, lookup);
-  if (!target) throw new GitFailure(`pathspec '${name}' did not match a local revision`, 1);
-  return target;
+/**
+ * Resolve a checkout target once, exactly as upstream checkout resolves the name it is given:
+ * a local branch as `refs/heads/<name>`, anything else as typed. Its `resolve` gives the
+ * commit, and HEAD stays symbolic only when its `expand` lands under `refs/heads`. Checkout then
+ * gets that full ref, or else the commit, so it installs exactly what the preflight walked.
+ */
+async function checkoutTarget(context: GitContext, name: string) {
+  const local = (await git.listBranches(context)).includes(name);
+  const ref = local ? `refs/heads/${name}` : name;
+  const { commit } = await startPoint(context, ref);
+  const full = await git.expandRef({ ...context, ref });
+  return { ref: full.startsWith("refs/heads") ? full : commit, commit };
+}
+
+/** A `-b` start point resolves as typed; the new branch records that oid. */
+async function startPoint(context: GitContext, name: string) {
+  let oid: string;
+  try {
+    oid = await git.resolveRef({ ...context, ref: name });
+  } catch {
+    throw new GitFailure(`pathspec '${name}' did not match a local revision`, 1);
+  }
+  return { ref: oid, commit: (await git.readCommit({ ...context, oid })).oid };
 }
