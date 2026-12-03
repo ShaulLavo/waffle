@@ -5,6 +5,7 @@ import {
   type WatchBatch,
 } from "../core/filesystem.js";
 import { isRevoked } from "../core/filesystem-section.js";
+import { claimBootstrap } from "../core/control/bootstrap-claim.ts";
 import { Errno, VfsErrnoError, isVfsErrnoError } from "./errno.js";
 import { VfsGuestClient } from "./transport/guest-client.js";
 import {
@@ -124,6 +125,8 @@ export interface VfsIdentity {
   readonly allocator: SharedArrayBuffer;
   readonly caller: CallerContext;
   readonly machineId?: string;
+  /** The Worker image's claim word on a bootstrap's own connection; see bootstrap-claim. */
+  readonly bootstrapClaim?: SharedArrayBuffer;
 }
 
 /**
@@ -353,6 +356,9 @@ export class VfsRuntimeClient extends VfsWasiFileSystem {
   private disposed = false;
 
   constructor(connection: VfsConnection) {
+    // A bootstrap's own connection opens nothing once the broker retired its Worker image.
+    if (!claimBootstrap(connection))
+      throw new FilesystemError(11, "Filesystem image was retired before it started");
     const guest = new VfsGuestClient({
       laneId: connection.laneId,
       sab: connection.sab,

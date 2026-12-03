@@ -660,6 +660,19 @@ finish host setup, then commit immediately before the entry call. For Node's WAS
 this means immediately before `wasi.start(instance)`; its internal memory setup has
 already had its only failure condition (a missing memory export) checked.
 
+A broker-launched Worker claims its bootstrap automatically. The bootstrap's process
+transport, filesystem connection and serialized outcome carry one claim word for that
+Worker image, and the first use of any of them claims it: constructing
+`WorkerProcessClient`, `attachTerminal`, `workerProcessPipeRegistry`,
+`installWorkerBindings`, the filesystem client or a `FilesystemSection`, or reviving the
+outcome (and so `started()` or `markStarted()`). Custom workers need no extra call.
+Before the broker releases the peer of a port the bootstrap carried, it retires an
+unclaimed image and terminates its Worker, because Firefox never finishes terminating a
+Worker that handles a port whose peer already closed. Once retired, those calls throw
+`SRCH` (the filesystem client and `FilesystemSection` throw errno 11), so the Worker can
+begin no process, terminal, pipe or filesystem section. A claimed image keeps the fenced
+stop.
+
 The sticky entry bit shares the terminal outcome's atomic word. Entry and a
 pre-entry signal or startup failure arbitrate through that same CAS. A false
 `started()`/`markStarted()` result means a terminal result prevented entry: the

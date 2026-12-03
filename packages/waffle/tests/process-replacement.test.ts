@@ -23,7 +23,7 @@ import {
   waitForVfsQuiescence,
 } from "../vfs/runtime-bridge.js";
 import { FilesystemSection } from "../core/filesystem-section.js";
-import { claimBootstrap } from "../browser/worker/bootstrap-claim.js";
+import { claimBootstrap } from "../core/control/bootstrap-claim.ts";
 import { enterTerminalSection, leaveTerminalSection } from "../proc/terminal-lifetime.js";
 import { controlLoad } from "../proc/control.js";
 import { beginDirectoryAdmission } from "../proc/directory.js";
@@ -132,7 +132,7 @@ async function fixture(
     }
     postMessage(value: RuntimeWorkerRequest) {
       this.request = value;
-      if (options.claims?.(workers.indexOf(this)) ?? true) claimBootstrap(value.bootstrapClaim);
+      if (options.claims?.(workers.indexOf(this)) ?? true) claimBootstrap(value.runtimeProcess);
     }
     terminate() {
       this.stops++;
@@ -292,7 +292,14 @@ async function fixture(
     retiring.emit({ type: "replaced" });
     await until(() => workers.length === previousCount + 1);
     await supervisor.start(pid);
-    caller = client(workers[workers.length - 1]!.request.runtimeProcess!);
+    // The successor's own transport claims its bootstrap, as its guest would; a successor
+    // modelled as never claiming is driven through the broker's transport instead.
+    const index = workers.length - 1;
+    caller = client(
+      (options.claims?.(index) ?? true)
+        ? workers[index]!.request.runtimeProcess!
+        : broker.transportFor(pid)!,
+    );
   }
   async function close() {
     try {
@@ -854,6 +861,34 @@ test("a killed exec successor that claimed its bootstrap but has not reported ke
   }
 });
 
+// A custom worker commits entry through WorkerProcessClient.started() rather than bootstrap().
+// Building that client from the bootstrap's transport claims the image, so the broker keeps the
+// fenced stop and joins the terminal section the guest holds.
+test("a custom-worker exec successor that started through its client keeps the fenced stop for a terminal section", async () => {
+  const f = await fixture({ claims: (index) => index === 0 });
+  try {
+    await f.replace();
+    const successor = f.workers[1]!;
+    const transport = successor.request.runtimeProcess!;
+    const guest = f.client(transport);
+    expect(guest.service.started()).toBe(true);
+    successor.emit({ type: "phase", name: "worker-start", duration: 0 });
+    const state = workerProcessState(transport);
+    expect(enterTerminalSection(state)).toBe(true);
+    const record = f.table.require(f.pid);
+    f.supervisor.kill(f.pid, 9);
+    await Bun.sleep(20);
+    expect(successor.stops).toBe(0);
+    expect(record.result).toBeNull();
+    leaveTerminalSection(state, transport.directory);
+    await until(() => record.result !== null);
+    await record.stopping?.complete;
+    expect(successor.stops).toBe(1);
+  } finally {
+    await f.close();
+  }
+});
+
 // The reap path never joins sections, so the fence completes even for an abandoned one, and
 // the dispose that revokes every process afterwards does not undo the reap.
 test("a retired successor's filesystem identity is reaped without joining its sections", async () => {
@@ -864,7 +899,9 @@ test("a retired successor's filesystem identity is reaped without joining its se
   try {
     await f.replace();
     const identity = f.workers[1]!.request.filesystem;
-    new FilesystemSection(identity).enter();
+    // The bootstrap's own identity would claim the image, so model the abandoned section, as
+    // a crashed Worker leaves it, through a claim-free view of the same section count.
+    new FilesystemSection({ ...identity, bootstrapClaim: undefined }).enter();
     const record = f.table.require(f.pid);
     const reaped = f.reaped.length;
     f.supervisor.kill(f.pid, 9);

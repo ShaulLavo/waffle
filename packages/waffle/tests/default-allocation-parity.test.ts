@@ -77,7 +77,7 @@ function withExecutionObservation(expected: string[]) {
   }
   return events.sort();
 }
-/** Each of the two Worker images adds its bootstrap claim word (browser/worker/bootstrap-claim.ts). */
+/** Each of the two Worker images adds its bootstrap claim word (core/control/bootstrap-claim.ts). */
 function withBootstrapClaims(expected: string[]) {
   const events = expected.slice();
   for (const purpose of ["group", "guest"])

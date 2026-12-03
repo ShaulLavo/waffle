@@ -103,7 +103,7 @@ import {
   isInstance,
 } from "../proc/intrinsics.ts";
 import type { GuestOperationBinding, ObservedPreview1Bootstrap } from "./operations/protocol.js";
-import { claimBootstrap } from "./worker/bootstrap-claim.js";
+import { claimBootstrap } from "../core/control/bootstrap-claim.ts";
 
 import type { MemoryGroupMemberRequest } from "../group/protocol.js";
 import type { GroupMember } from "../group/member.js";
@@ -112,8 +112,6 @@ export interface RuntimeWorkerRequest {
   readonly controlGrant: SharedControlGrant;
   /** Broker-owned latest actual memory sample, never a limit or a real-time guarantee. */
   memoryObservation?: SharedArrayBuffer;
-  /** Broker-owned word this Worker claims before it starts; see bootstrap-claim. */
-  bootstrapClaim?: SharedArrayBuffer;
   notifications?: NotificationConnection;
   network?: Preview1NetworkConnection;
   graphics?: GraphicsConnection;
@@ -533,7 +531,7 @@ async function bootstrapWorker<R extends RuntimeWorkerRequest>(
   operations?: GuestOperationBinding,
 ): Promise<void> {
   // A Worker the broker already retired is being terminated: it must not report or enter.
-  if (!claimBootstrap(req.bootstrapClaim)) return;
+  if (!claimBootstrap(req.runtimeProcess)) return;
   const hooks = captureWorkerHost(host);
   if (!req.controlGrant) throw new TypeError("Worker bootstrap requires a shared control grant");
   const allocateShared = createSharedControlAllocator(req.controlGrant, (buffer) =>

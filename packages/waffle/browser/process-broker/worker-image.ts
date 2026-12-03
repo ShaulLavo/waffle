@@ -8,7 +8,7 @@ import type { GuestOperationBinding, ObservedPreview1Bootstrap } from "../operat
 import { markStart, startMessage, type ProcessStartRecord } from "../process-start.js";
 import type { RuntimeWorkerMessage, RuntimeWorkerRequest } from "../worker.js";
 import type { ReadyWorkerPool } from "./worker-pool.js";
-import { retireBootstrap } from "../worker/bootstrap-claim.js";
+import { retireBootstrap } from "../../core/control/bootstrap-claim.ts";
 import type { WorkerSource } from "../worker/source.js";
 
 /** Caps the wait for a signalled guest that never polls or reaches a fatal checkpoint. */

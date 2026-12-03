@@ -47,7 +47,7 @@ import {
   readOutcome,
 } from "../proc/outcome.js";
 import { PipeEndpoint, PipeErrno, PipePublicationRegistry } from "../proc/pipes.js";
-import { claimBootstrap } from "../browser/worker/bootstrap-claim.js";
+import { claimBootstrap } from "../core/control/bootstrap-claim.ts";
 import { WorkerPipeHost, type WorkerPipeBroker } from "../proc/worker-pipes.js";
 
 function chargedRegistry(
@@ -1382,7 +1382,7 @@ for (const terminal of ["cleanup-error", "exit", "error"] as const)
         workers.push(this);
       }
       postMessage(request: import("../browser/worker.js").RuntimeWorkerRequest) {
-        claimBootstrap(request.bootstrapClaim);
+        claimBootstrap(request.runtimeProcess);
       }
       terminate() {
         this.terminations++;
@@ -1631,7 +1631,7 @@ for (const failure of ["first-import", "error-event", "running-error"] as const)
       }
       postMessage(request: import("../browser/worker.js").RuntimeWorkerRequest) {
         this.request = request;
-        claimBootstrap(request.bootstrapClaim);
+        claimBootstrap(request.runtimeProcess);
       }
       terminate() {}
       emit(data: unknown) {
@@ -1775,7 +1775,7 @@ for (const activation of ["lazy", "eager"] as const)
         terminations = 0;
         postMessage(request: import("../browser/worker.js").RuntimeWorkerRequest) {
           workers.set(workerProcessState(request.runtimeProcess!).pid, this);
-          claimBootstrap(request.bootstrapClaim);
+          claimBootstrap(request.runtimeProcess);
         }
         terminate() {
           this.terminations++;
@@ -1998,7 +1998,7 @@ for (const completion of [
       }
       postMessage(request: import("../browser/worker.js").RuntimeWorkerRequest) {
         if (completion === "post-failure") throw new Error("post failed");
-        claimBootstrap(request.bootstrapClaim);
+        claimBootstrap(request.runtimeProcess);
       }
       terminate() {
         events.push("terminate");
@@ -2154,7 +2154,7 @@ for (const [ending, started] of [
         workers.push(this);
       }
       postMessage(request: import("../browser/worker.js").RuntimeWorkerRequest) {
-        if (started) claimBootstrap(request.bootstrapClaim);
+        if (started) claimBootstrap(request.runtimeProcess);
       }
       terminate() {
         events.push("terminate");
@@ -3852,7 +3852,7 @@ for (const bounded of [false, true])
         }
         postMessage(request: import("../browser/worker.js").RuntimeWorkerRequest) {
           this.request = request;
-          claimBootstrap(request.bootstrapClaim);
+          claimBootstrap(request.runtimeProcess);
         }
         terminate() {}
         emit(data: unknown) {

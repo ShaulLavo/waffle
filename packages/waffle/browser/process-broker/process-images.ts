@@ -19,7 +19,6 @@ import { TerminalOutputs } from "./terminal-outputs.js";
 import { CommandScopes } from "./command-scopes.js";
 import { RootDirectories } from "./root-directories.js";
 import { WorkerImage } from "./worker-image.js";
-import { allocateBootstrapClaim } from "../worker/bootstrap-claim.js";
 import { ReadyWorkerPool } from "./worker-pool.js";
 import {
   observeStart,
@@ -683,7 +682,8 @@ export class ProcessImages {
     try {
       memory = new BigInt64Array(allocateSharedControl(8));
       Atomics.store(memory, 0, -1n);
-      claim = allocateBootstrapClaim();
+      // The image's bootstrap claim word; see core/control/bootstrap-claim.
+      claim = new Int32Array(allocateSharedControl(4));
     } catch (error) {
       ticket.abort();
       throw error;
@@ -778,11 +778,11 @@ export class ProcessImages {
       ...options.request,
       hostIdentity: this.owners.hostIdentity,
       memoryObservation: memory.buffer,
-      bootstrapClaim: claim.buffer,
       controlGrant: ticket.control,
-      filesystem: connection,
-      runtimeProcess: transport,
-      outcome: serializeOutcome(context.outcome),
+      // Every reader of these three claims the image first; see bootstrap-claim.
+      filesystem: { ...connection, bootstrapClaim: claim.buffer },
+      runtimeProcess: { ...transport, bootstrapClaim: claim.buffer },
+      outcome: { ...serializeOutcome(context.outcome), bootstrapClaim: claim.buffer },
       observation: context.observation,
       startupStderr: child.startupStderr?.handle(),
       notifications: child.notifications?.connection,

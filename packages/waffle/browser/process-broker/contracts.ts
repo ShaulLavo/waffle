@@ -135,7 +135,6 @@ export interface WorkerLaunchOptions<T extends RuntimeWorkerRequest = RuntimeWor
     | "hostIdentity"
     | "notifications"
     | "memoryObservation"
-    | "bootstrapClaim"
     | "observation"
     | "terminalOutput"
     | "memoryGroup"

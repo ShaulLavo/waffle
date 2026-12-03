@@ -134,17 +134,19 @@ while the underlying behavior persists.
 - **Site.** Before the broker releases the peer of any port a guest's bootstrap carried (its
   filesystem lane, notification relay registration, network and graphics), it terminates a
   guest Worker that has not claimed its bootstrap, so that Worker never handles it. Each image
-  has one shared [claim word](../packages/waffle/browser/worker/bootstrap-claim.ts): the Worker
-  compare-and-swaps it to claimed as it starts handling its bootstrap, before it reports or
-  enters anything, and the broker swaps it to retired just before that early `terminate()`.
-  Exactly one wins. A claimed Worker already holds its ports and keeps its fenced stop, so a
-  guest that runs before its first report reaches the page is never terminated inside a
-  section. A retired Worker returns at the claim, so terminating it abandons nothing. Its
-  filesystem identity is reaped rather than joined, and a later revoke no longer downgrades
-  that reap. Suspension, signal delivery, child exit and the stop fence all go through this
-  one check, and the stop path awaits that same `terminate()` and keeps its failure
-  accounting. [Worker image](../packages/waffle/browser/process-broker/worker-image.ts) and
-  [broker images](../packages/waffle/browser/process-broker/process-images.ts).
+  has one shared [claim word](../packages/waffle/core/control/bootstrap-claim.ts), carried on
+  the bootstrap's process transport, filesystem connection and serialized outcome. Every
+  decoder of those (process state, pipes, inherited bindings, the filesystem client and its
+  sections, and the outcome) compare-and-swaps it to claimed before it yields any authority,
+  so `bootstrap()` and custom workers claim alike, and the broker swaps it to retired just
+  before that early `terminate()`. Exactly one wins. A claimed Worker already holds its ports
+  and keeps its fenced stop, so a guest that runs before its first report reaches the page is
+  never terminated inside a section. A retired Worker can claim nothing, so terminating it
+  abandons nothing. Its filesystem identity is reaped rather than joined, and a later revoke
+  no longer downgrades that reap. Suspension, signal delivery, child exit and the stop fence
+  all go through this one check, and the stop path awaits that same `terminate()` and keeps
+  its failure accounting. [Worker image](../packages/waffle/browser/process-broker/worker-image.ts)
+  and [broker images](../packages/waffle/browser/process-broker/process-images.ts).
 - **Why not terminate first always.** A guest Worker enters terminal sections and holds the
   terminal gate inside them. The image fence joins those sections, and nothing releases a
   gate held by a terminated pid, so terminating a running guest could hang the fence or wedge
