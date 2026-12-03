@@ -1,6 +1,6 @@
 import { observePlaywrightPage } from "./playwright-observer.js";
 import { settleBootstrapNavigation } from "./bootstrap-navigation.js";
-import type { HostKey } from "./protocol.js";
+import { record, type HostKey } from "./protocol.js";
 import { driverResponseLimit } from "./safari-driver.js";
 import { navigateTestPage } from "../browser-navigation.js";
 import { dirname } from "node:path";
@@ -162,8 +162,12 @@ export class PlaywrightDriver implements Driver {
   async script(source: string, signal: AbortSignal): Promise<unknown> {
     signal.throwIfAborted();
     try {
+      // The page encodes the result as one JSON string, the shape WebDriver returns. Playwright's
+      // own result protocol wraps every array element and object field in its own object and
+      // decodes them synchronously here, which blocks every suite sharing this event loop for
+      // hundreds of milliseconds on a large answer and spends their deadlines.
       const raw: Promise<unknown> = this.current().evaluate(
-        (script) => new Function(script)(),
+        async (script) => JSON.stringify({ value: await new Function(script)() }),
         source,
       );
       this.evaluations.add(raw);
@@ -171,11 +175,13 @@ export class PlaywrightDriver implements Driver {
         this.evaluations.delete(raw);
       };
       void raw.then(settled, settled);
-      const value: unknown = await bounded(raw, 3000, "script probe");
-      const encoded = JSON.stringify({ value });
-      if (new TextEncoder().encode(encoded).byteLength > driverResponseLimit)
+      const encoded = await bounded(raw, 3000, "script probe");
+      if (typeof encoded !== "string") throw new Error("Malformed script answer encoding");
+      if (Buffer.byteLength(encoded, "utf8") > driverResponseLimit)
         throw new Error("WebDriver response exceeds 4 MiB UTF-8 limit");
-      return value;
+      const answer: unknown = JSON.parse(encoded);
+      if (!record(answer)) throw new Error("Malformed script answer envelope");
+      return answer.value;
     } catch (error) {
       this.uncertain = true;
       if (error instanceof DeadlineError) throw new WebDriverError("script timeout", error.message);
