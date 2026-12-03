@@ -1716,7 +1716,7 @@ jobs:
   relay-server:
     name: Native relay server
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     steps:
       - uses: actions/checkout@v4
@@ -1735,7 +1735,12 @@ jobs:
               - "packages/waffle-relay/server/**"
               - "packages/waffle-relay/scripts/build-server.ts"
               - "packages/waffle-relay/scripts/build-server.test.ts"
-              - "packages/waffle-relay/conformance/vectors/**"
+              - "packages/waffle-relay/conformance/**"
+              - "packages/waffle-relay/src/tcp-*.ts"
+              - "packages/waffle-relay/src/node-websocket.ts"
+              - "packages/waffle-relay/src/token.ts"
+              - "packages/waffle/browser/net/**"
+              - "packages/waffle/tests/network-worker-peer.ts"
       - name: Select relay server checks
         id: select
         env:
@@ -1782,19 +1787,46 @@ jobs:
       - name: Check that the build producer and Cargo agree on the target directory
         if: steps.select.outputs.server == 'true'
         run: bun test ./packages/waffle-relay/scripts/build-server.test.ts
-      - name: Build the static musl binary once
+      # The candidate image is the one release build: its builder stage runs the same locked
+      # `cargo build --release --target x86_64-unknown-linux-musl` as the producer script, and the
+      # binary artifact is copied out of the image, so the rows below test the bytes it ships.
+      - name: Build the candidate image once
         if: steps.select.outputs.server == 'true'
-        id: binary
+        id: image
         run: |
           set -euo pipefail
-          binary=$(bun packages/waffle-relay/scripts/build-server.ts --target x86_64-unknown-linux-musl)
-          file "$binary" | tee /dev/stderr | grep -q "static"
-          echo "path=$binary" >> "$GITHUB_OUTPUT"
+          out="$RUNNER_TEMP/relay-candidate"
+          mkdir -p "$out"
+          tag="waffle-relay:candidate-$GITHUB_SHA"
+          docker buildx build --load --platform linux/amd64 --build-arg "SOURCE_COMMIT=$GITHUB_SHA" -t "$tag" packages/waffle-relay/server
+          container=$(docker create "$tag")
+          docker cp "$container:/usr/local/bin/waffle-relay" "$out/waffle-relay"
+          docker rm "$container" > /dev/null
+          file "$out/waffle-relay" | tee /dev/stderr | grep -q "static"
+          docker image inspect "$tag" --format '{{.Id}}' | tee "$out/image-id"
+          docker save "$tag" | gzip > "$out/waffle-relay-candidate.tar.gz"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "dir=$out" >> "$GITHUB_OUTPUT"
+      - name: Install workspace dependencies
+        if: steps.select.outputs.server == 'true'
+        run: bun install --frozen-lockfile --ignore-scripts
+      - name: Conformance rows on the candidate image
+        if: steps.select.outputs.server == 'true'
+        working-directory: packages/waffle-relay
+        env:
+          WAFFLE_RELAY_CONFORMANCE_SERVER: native
+          WAFFLE_RELAY_SERVER_IMAGE: ${{ steps.image.outputs.tag }}
+          CONFORMANCE_CONTAINER_PREFIX: relay-ci-
+          CONFORMANCE_SCRATCH_ROOT: ${{ runner.temp }}
+        run: bun test --timeout 300000 conformance/rows
       - uses: actions/upload-artifact@v4
         if: steps.select.outputs.server == 'true'
         with:
           name: waffle-relay-x86_64-linux-musl
-          path: ${{ steps.binary.outputs.path }}
+          path: |
+            ${{ steps.image.outputs.dir }}/waffle-relay
+            ${{ steps.image.outputs.dir }}/image-id
+            ${{ steps.image.outputs.dir }}/waffle-relay-candidate.tar.gz
           if-no-files-found: error
           retention-days: 7
       - uses: ./.github/actions/save-release-downloads

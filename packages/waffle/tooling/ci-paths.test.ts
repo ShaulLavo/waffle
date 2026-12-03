@@ -1048,7 +1048,7 @@ test("coreutils builds remaining guests once, packs once, and qualifies packed w
 import "../../../tools/ci-release-coverage.test.ts";
 import "../../../tools/ci-release-download.test.ts";
 
-test("relay-server checks and builds the native binary once, only when its inputs change", () => {
+test("relay-server checks, builds the candidate image once and runs the rows on it, only when its inputs change", () => {
   if (!Array.isArray(relayServer.steps)) throw new Error("expected relay-server steps");
   const serverSteps = relayServer.steps.map(record);
   expect(relayServer["runs-on"]).toBe("ubuntu-24.04");
@@ -1069,9 +1069,12 @@ test("relay-server checks and builds the native binary once, only when its input
     "packages/waffle-relay/scripts/build-server.ts",
     "packages/waffle-relay/scripts/build-server.test.ts",
     "packages/waffle-relay/conformance/vectors/tokens.json",
+    "packages/waffle-relay/conformance/rows/wire-websocket.test.ts",
+    "packages/waffle-relay/src/tcp-policy.ts",
+    "packages/waffle/browser/net/host.ts",
   ])
     expect(matches(path), path).toBe(true);
-  for (const path of ["packages/waffle-relay/src/tcp-policy.ts", "packages/waffle/core/wasi.ts"])
+  for (const path of ["packages/waffle-relay/src/index.ts", "packages/waffle/core/wasi.ts"])
     expect(matches(path), path).toBe(false);
 
   const selectStep = serverSteps.find((step) => step.id === "select");
@@ -1105,9 +1108,18 @@ test("relay-server checks and builds the native binary once, only when its input
     ),
   );
   expect(producer?.if).toBe("steps.select.outputs.server == 'true'");
-  const builds = serverSteps.filter((step) => String(step.run ?? "").includes("build-server.ts"));
+  const builds = serverSteps.filter((step) =>
+    /cargo build|build-server\.ts|docker buildx build/.test(String(step.run ?? "")),
+  );
   expect(builds).toHaveLength(1);
-  expect(String(builds[0]?.run)).toContain("--target x86_64-unknown-linux-musl");
+  expect(builds[0]?.id).toBe("image");
+  expect(String(builds[0]?.run)).toContain("docker buildx build --load --platform linux/amd64");
+  const rows = serverSteps.find((step) => step.name === "Conformance rows on the candidate image");
+  expect(rows?.if).toBe("steps.select.outputs.server == 'true'");
+  expect(record(rows?.env).WAFFLE_RELAY_SERVER_IMAGE).toBe("${{ steps.image.outputs.tag }}");
+  expect(String(rows?.run)).toContain("conformance/rows");
   const upload = serverSteps.find((step) => step.uses === "actions/upload-artifact@v4");
-  expect(record(upload?.with).path).toBe("${{ steps.binary.outputs.path }}");
+  expect(String(record(upload?.with).path)).toContain(
+    "${{ steps.image.outputs.dir }}/waffle-relay\n",
+  );
 });
