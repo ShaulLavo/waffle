@@ -3,6 +3,7 @@ import { checkRefnameFormat, readPackedRefs, type PackedRefs } from "#isomorphic
 import { GitShallowManager } from "#isomorphic-git/managers";
 import { FileSystem } from "#isomorphic-git/models";
 import { GitFailure, type GitContext } from "./git-context";
+import { withLockFile } from "./git-index";
 
 /** Native Git's `ref_rev_parse_rules`: the full refs a short name can mean, in priority order. */
 const RULES = [
@@ -72,6 +73,128 @@ export async function ownRef(context: GitContext, ref: string) {
   if (loose === undefined) return (await packedRefs(context)).has(ref) ? "direct" : undefined;
   if (loose.startsWith("ref:")) return "symbolic";
   return LOOSE_OID.test(loose) ? "direct" : undefined;
+}
+
+/**
+ * Delete one full ref as native `files_transaction_prepare` and `files_transaction_finish` do
+ * (refs/files-backend.c, Git v2.56.0). Every lock is taken and the loose ref read before
+ * anything is published, so a delete that cannot finish changes nothing:
+ *
+ * 1. `<ref>.lock`, then the loose ref is read under it. A directory in its place is not a loose
+ *    ref: native reads the packed one instead and leaves the directory.
+ * 2. `packed-refs.lock`. Only when `packed-refs` holds the ref is it rewritten, through
+ *    `packed-refs.new` renamed over it, so a failed write leaves the old file whole.
+ * 3. The loose ref is removed, the locks are released, and the parent directories the delete
+ *    emptied are removed, up to `refs/<kind>/`.
+ *
+ * A lock or write that fails exits 1, as native `could not delete reference`; a `packed-refs`
+ * file native cannot read exits 128.
+ */
+export async function deleteRef(context: GitContext, ref: string) {
+  const loose = `${context.gitdir}/${ref}`;
+  try {
+    await refStep(ref, () => makeParents(context, ref));
+    const locked = () => deleteLocked(context, ref, loose);
+    await refStep(ref, () => withLockFile(context, `${loose}.lock`, locked), "cannot lock ref");
+  } catch (error) {
+    throw error instanceof RefsUnreadable ? error.cause : error;
+  }
+  await removeEmptyParents(context, ref);
+}
+
+/** Under `<ref>.lock`: read the loose ref, then take `packed-refs.lock` and publish. */
+async function deleteLocked(context: GitContext, ref: string, loose: string) {
+  const file = await isLooseFile(context, loose);
+  const publish = async () => {
+    await rewritePackedRefs(context, ref);
+    if (file) await unlinkIfPresent(context, loose);
+  };
+  await refStep(ref, () => withLockFile(context, `${context.gitdir}/packed-refs.lock`, publish));
+}
+
+/** A failed filesystem step of a delete, reported as native `could not delete reference`. */
+async function refStep<T>(ref: string, step: () => Promise<T>, prefix = ""): Promise<T> {
+  try {
+    return await step();
+  } catch (error) {
+    if (error instanceof RefsUnreadable) throw error;
+    if (error instanceof GitFailure && error.status === 1) throw error;
+    const reason = error instanceof Error ? error.message : String(error);
+    const detail = prefix ? `${prefix} '${ref}': ${reason}` : reason;
+    throw new GitFailure(`could not delete reference ${ref}: ${detail}`, 1);
+  }
+}
+
+/** A `packed-refs` file native cannot read: native dies, so its error exits 128 unwrapped. */
+class RefsUnreadable extends Error {}
+
+async function rewritePackedRefs(context: GitContext, ref: string) {
+  let rewritten: Uint8Array | null;
+  try {
+    rewritten = (await packedRefs(context)).without([ref]);
+  } catch (error) {
+    throw new RefsUnreadable("packed-refs", { cause: error });
+  }
+  if (!rewritten) return;
+  const path = `${context.gitdir}/packed-refs`;
+  const temporary = `${path}.new`;
+  const { promises } = context.fs;
+  await promises.writeFile(temporary, new Uint8Array(), { flag: "wx" });
+  context.cache.heldFiles?.add(temporary);
+  let renamed = false;
+  try {
+    await promises.writeFile(temporary, rewritten);
+    await promises.rename(temporary, path);
+    renamed = true;
+  } finally {
+    if (!renamed) await promises.unlink(temporary).catch(() => undefined);
+    context.cache.heldFiles?.delete(temporary);
+  }
+}
+
+async function isLooseFile(context: GitContext, path: string) {
+  try {
+    return !(await context.fs.promises.lstat(path)).isDirectory();
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return false;
+    throw error;
+  }
+}
+
+async function unlinkIfPresent(context: GitContext, path: string) {
+  try {
+    await context.fs.promises.unlink(path);
+  } catch (error) {
+    if (errorCode(error) !== "ENOENT") throw error;
+  }
+}
+
+/** Native `safe_create_leading_directories` for the lock: a packed ref may have no directory. */
+async function makeParents(context: GitContext, ref: string) {
+  const parts = ref.split("/").slice(0, -1);
+  for (const [index] of parts.entries()) {
+    try {
+      await context.fs.promises.mkdir(`${context.gitdir}/${parts.slice(0, index + 1).join("/")}`);
+    } catch (error) {
+      if (errorCode(error) !== "EEXIST") throw error;
+    }
+  }
+}
+
+/** Native `try_remove_empty_parents`: below `refs/<kind>/`, deepest first, until one stays. */
+async function removeEmptyParents(context: GitContext, ref: string) {
+  const parts = ref.split("/");
+  for (let end = parts.length - 1; end > 2; end--) {
+    try {
+      await context.fs.promises.rmdir(`${context.gitdir}/${parts.slice(0, end).join("/")}`);
+    } catch {
+      return;
+    }
+  }
+}
+
+function errorCode(error: unknown) {
+  return error && typeof error === "object" && "code" in error ? String(error.code) : undefined;
 }
 
 /**

@@ -3,6 +3,7 @@ import { withIndexLock } from "./git-index";
 import { requireRefNames, requireSafeNames } from "./git-names";
 import {
   commitOf,
+  deleteRef,
   exactRef,
   matchingRefs,
   ownRef,
@@ -10,6 +11,8 @@ import {
   trackingRefs,
 } from "./git-refs";
 import * as git from "#isomorphic-git";
+import { GitConfigManager } from "#isomorphic-git";
+import { FileSystem } from "#isomorphic-git/models";
 import {
   arity,
   clean,
@@ -153,19 +156,30 @@ export async function gitBranch(context: GitContext, args: readonly string[]) {
     return git.branch({ ...context, ref, object: commit });
   }
   if (ref === current) throw new GitFailure("cannot delete the checked out branch", 1);
-  // Native reads the branch without following it: a symbolic branch whose target is missing
-  // still exists, and is deleted without a merge check.
-  const stored = await ownRef(context, `refs/heads/${ref}`);
+  // Native reads exactly `refs/heads/<name>`, without following it: a symbolic branch whose
+  // target is missing still exists, and is deleted without a merge check.
+  const branch = `refs/heads/${ref}`;
+  const stored = await ownRef(context, branch);
   if (stored === undefined) throw new GitFailure(`branch '${ref}' not found`, 1);
-  if (stored === "direct" && !parsed.flags.has("-D")) await requireMerged(context, ref);
-  await git.deleteBranch({ ...context, ref });
+  if (stored === "direct" && !parsed.flags.has("-D")) await requireMerged(context, branch, ref);
+  await deleteRef(context, branch);
+  await deleteBranchConfig(context, ref);
 }
 
-async function requireMerged(context: GitContext, ref: string) {
+async function requireMerged(context: GitContext, branch: string, name: string) {
   const oid = await git.resolveRef({ ...context, ref: "HEAD" });
-  const ancestor = await git.resolveRef({ ...context, ref });
+  const ancestor = await exactRef(context, branch);
+  if (ancestor === undefined) throw new GitFailure(`branch '${name}' not found`, 1);
   if (oid === ancestor || (await git.isDescendent({ ...context, oid, ancestor }))) return;
-  throw new GitFailure(`branch '${ref}' is not fully merged`, 1);
+  throw new GitFailure(`branch '${name}' is not fully merged`, 1);
+}
+
+/** Native removes the `branch.<name>` config section after the ref, as upstream's delete did. */
+async function deleteBranchConfig(context: GitContext, name: string) {
+  const fs = new FileSystem(context.fs);
+  const config = await GitConfigManager.get({ fs, gitdir: context.gitdir });
+  await config.deleteSection("branch", name);
+  await GitConfigManager.save({ fs, gitdir: context.gitdir, config });
 }
 
 export async function gitCheckout(context: GitContext, args: readonly string[]) {

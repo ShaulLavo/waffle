@@ -511,39 +511,6 @@ function parseBuffer(buffer) {
       files = [];`,
   },
   {
-    // packed-refs was read as lossy UTF-8 and parsed loosely, so a raw byte in a packed name
-    // became U+FFFD, and deleting another packed branch wrote that name back changed. The loose
-    // refs went first, so a packed-refs file that failed to parse lost them anyway.
-    pristine: `    // Delete regular ref
-    await Promise.all(refs.map(ref => fs.rm(join(gitdir, ref))));
-    // Delete any packed ref
-    let text = await acquireLock('packed-refs', async () =>
-      fs.read(\`\${gitdir}/packed-refs\`, { encoding: 'utf8' })
-    );
-    const packed = GitPackedRefs.from(text);
-    const beforeSize = packed.refs.size;
-    for (const ref of refs) {
-      if (packed.refs.has(ref)) {
-        packed.delete(ref);
-      }
-    }
-    if (packed.refs.size < beforeSize) {
-      text = packed.toString();
-      await acquireLock('packed-refs', async () =>
-        fs.write(\`\${gitdir}/packed-refs\`, text, { encoding: 'utf8' })
-      );
-    }`,
-    patched: `    // Waffle: rewrite packed-refs as native Git does (see readPackedRefs), and only then remove
-    // the loose refs. Native files_transaction_prepare rewrites packed-refs before any loose ref
-    // is removed, so a packed-refs file it cannot read fails the delete with every ref kept.
-    const packedPath = \`\${gitdir}/packed-refs\`;
-    await acquireLock('packed-refs', async () => {
-      const rewritten = readPackedRefs(await fs.read(packedPath), packedPath).without(refs);
-      if (rewritten) await fs.write(packedPath, rewritten);
-    });
-    await Promise.all(refs.map(ref => fs.rm(join(gitdir, ref))));`,
-  },
-  {
     pristine: `  static async packedRefs({ fs, gitdir }) {
     const text = await acquireLock('packed-refs', async () =>
       fs.read(\`\${gitdir}/packed-refs\`, { encoding: 'utf8' })
@@ -801,15 +768,16 @@ exports.isReservedEntryName = isReservedEntryName;`,
     only: ["managers/index.cjs"],
   },
   {
-    // Waffle reads packed-refs and checks ref names with the core entry's copy, so the managers
-    // entry's copy, which only its GitRefManager uses, drops out of the bundle.
+    // Waffle reads packed-refs, checks ref names and edits config with the core entry's copies,
+    // so the managers entry's copies, which only its GitRefManager uses, drop out of the bundle.
     pristine: `writeRef, writeTag, writeTree };`,
-    patched: `writeRef, writeTag, writeTree, checkRefnameFormat, readPackedRefs };`,
+    patched: `writeRef, writeTag, writeTree, GitConfigManager, checkRefnameFormat, readPackedRefs };`,
     only: ["index.js"],
   },
   {
     pristine: `exports.version = version;`,
     patched: `exports.version = version;
+exports.GitConfigManager = GitConfigManager;
 exports.checkRefnameFormat = checkRefnameFormat;
 exports.readPackedRefs = readPackedRefs;`,
     only: ["index.cjs"],

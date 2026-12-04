@@ -52,15 +52,32 @@ export const heldFiles = new (class HeldFiles extends Set<string> {
  * Git command's lock fails this one before it changes anything.
  */
 export async function withIndexLock<T>(context: GitContext, run: () => Promise<T>): Promise<T> {
-  const lock = `${context.gitdir}/index.lock`;
+  return withLockFile(context, `${context.gitdir}/index.lock`, async () => {
+    const hold = { held: true };
+    context.cache.indexLock = hold;
+    try {
+      return await run();
+    } finally {
+      hold.held = false;
+    }
+  });
+}
+
+/**
+ * Hold one lock file, as native `hold_lock_file_for_update` and `rollback_lock_file` do: created
+ * exclusively before `run`, removed after it however it ends, and removed by the CLI's signal
+ * handlers meanwhile. A lock another command holds fails before `run` starts.
+ */
+export async function withLockFile<T>(
+  context: GitContext,
+  lock: string,
+  run: () => Promise<T>,
+): Promise<T> {
   await createLock(context, lock);
   context.cache.heldFiles?.add(lock);
-  const hold = { held: true };
-  context.cache.indexLock = hold;
   try {
     return await run();
   } finally {
-    hold.held = false;
     await releaseLock(context, lock);
     context.cache.heldFiles?.delete(lock);
   }

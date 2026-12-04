@@ -743,6 +743,61 @@ const recipes: Record<string, Recipe> = {
       ["branch", "-d", "drop"],
     ],
   },
+  // Native locks `<ref>.lock` and `packed-refs.lock` before it publishes anything, and rewrites
+  // packed-refs through `packed-refs.new`, so a delete that cannot finish changes nothing.
+  "deleting a packed branch with an empty directory in its loose place": {
+    setup(git, dir) {
+      sides(git, dir);
+      git("branch", "drop", "side1");
+      git("pack-refs", "--all");
+      mkdirSync(join(dir, ".git/refs/heads/drop"));
+    },
+    commands: [
+      ["branch", "-D", "drop"],
+      ["branch", "-d", "drop"],
+    ],
+  },
+  "deleting a branch whose loose ref is locked": {
+    setup(git, dir) {
+      sides(git, dir);
+      git("branch", "drop", "side1");
+      git("pack-refs", "--all");
+      git("update-ref", "refs/heads/drop", "side2");
+      writeFileSync(join(dir, ".git/refs/heads/drop.lock"), "");
+    },
+    commands: [["branch", "-D", "drop"]],
+  },
+  "deleting a branch while packed-refs is locked": {
+    setup(git, dir) {
+      sides(git, dir);
+      git("config", "core.packedRefsTimeout", "0");
+      git("branch", "drop", "side1");
+      git("pack-refs", "--all");
+      git("update-ref", "refs/heads/drop", "side2");
+      git("branch", "loose", "side1");
+      writeFileSync(join(dir, ".git/packed-refs.lock"), "");
+    },
+    commands: [
+      ["branch", "-D", "drop"],
+      ["branch", "-D", "loose"],
+    ],
+  },
+  "deleting nested branches removes the directories they emptied": {
+    setup(git, dir) {
+      sides(git, dir);
+      git("branch", "a/b/packed", "side1");
+      git("branch", "a/b/kept", "side1");
+      git("pack-refs", "--all");
+      git("branch", "x/y/loose", "side1");
+      git("branch", "x/kept", "side1");
+      git("branch", "p/q/alone", "side1");
+    },
+    commands: [
+      ["branch", "-D", "a/b/packed"],
+      ["branch", "-D", "x/y/loose"],
+      ["branch", "-D", "p/q/alone"],
+    ],
+  },
   "deleting a loose branch beside an unreadable packed-refs record": {
     setup(git, dir) {
       sides(git, dir);
@@ -884,19 +939,23 @@ function state(dir: string) {
     worktree: read("status", "--porcelain", "--untracked-files=all"),
     // Read directly, since `for-each-ref` fails on a packed-refs file native cannot read.
     loose: looseRefs(dir),
+    locks: readdirSync(join(dir, ".git")).filter((name) => /\.(lock|new)$/u.test(name)),
     packed: existsSync(join(dir, ".git/packed-refs"))
       ? readFileSync(join(dir, ".git/packed-refs")).toString("latin1")
       : undefined,
   };
 }
 
-/** Every loose ref file under `.git/refs` with its bytes. */
+/** Every loose ref file under `.git/refs` with its bytes, and every directory. */
 function looseRefs(dir: string) {
   const root = join(dir, ".git/refs");
   return readdirSync(root, { recursive: true, encoding: "utf8" })
-    .filter((path) => statSync(join(root, path)).isFile())
     .sort()
-    .map((path) => `${path} ${readFileSync(join(root, path)).toString("latin1")}`);
+    .map((path) =>
+      statSync(join(root, path)).isFile()
+        ? `${path} ${readFileSync(join(root, path)).toString("latin1")}`
+        : `${path}/`,
+    );
 }
 
 /** Commands whose output is the result, so the comparison includes stdout. */

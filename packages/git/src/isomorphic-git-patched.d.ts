@@ -1,6 +1,6 @@
 // The functions Waffle's patch adds to upstream's entries; see `scripts/patch-git-source.ts`.
 import "isomorphic-git";
-import "isomorphic-git/managers";
+import type { GitConfigManager as ConfigManager } from "isomorphic-git/managers";
 
 declare module "isomorphic-git" {
   /** One `packed-refs` record and its byte range in the sorted file. */
@@ -26,6 +26,8 @@ declare module "isomorphic-git" {
   export function readPackedRefs(bytes: Uint8Array | null | undefined, path: string): PackedRefs;
   /** Native `check_refname_format` with `REFNAME_ALLOW_ONELEVEL`. */
   export function checkRefnameFormat(name: string): boolean;
+  /** Upstream's config reader and writer, which the core entry already bundles. */
+  export const GitConfigManager: typeof ConfigManager;
 }
 
 declare module "isomorphic-git/managers" {
