@@ -156,7 +156,10 @@ async function addPaths(context: GitContext, specs: string[], update: boolean, f
       selected(filepath, specs) &&
       !(update && head === 0 && stage === 0),
   );
-  const added = chosen.filter(([, , work]) => work !== 0).map(([filepath]) => filepath);
+  // Native `add_files_to_cache` stores changed tracked files before `add_files` adds new ones.
+  const changed = chosen.filter(([, , work, stage]) => work !== 0 && stage !== 0);
+  const created = chosen.filter(([, , work, stage]) => work !== 0 && stage === 0);
+  const added = changed.concat(created).map(([filepath]) => filepath);
   const removed = chosen.filter(([, , work]) => work === 0).map(([filepath]) => filepath);
   if (refused.length) await listIgnored(context, refused);
   requireNewPaths(context, added);
@@ -166,14 +169,27 @@ async function addPaths(context: GitContext, specs: string[], update: boolean, f
 
 /** Native `add_files`' list of ignored operands, printed before it stages the others. */
 async function listIgnored(context: GitContext, paths: readonly string[]) {
+  // Native's list is a sorted directory listing, so a path named twice appears once.
+  const listed = Array.from(new Set(paths)).sort(byteOrder);
   const text = ["The following paths are ignored by one of your .gitignore files:"]
-    .concat(paths, [
+    .concat(listed, [
       "hint: Use -f if you really want to add them.",
       'hint: Disable this message with "git config set advice.addIgnoredFile false"',
       "",
     ])
     .join("\n");
   await context.invocation.stderr(new TextEncoder().encode(text));
+}
+
+const encoder = new TextEncoder();
+
+/** Compare two names by their UTF-8 bytes, as native's `strcmp` orders them. */
+function byteOrder(a: string, b: string) {
+  const left = encoder.encode(a);
+  const right = encoder.encode(b);
+  const at = left.findIndex((byte, index) => byte !== right[index]);
+  if (at >= 0 && at < right.length) return left[at]! - right[at]!;
+  return left.length - right.length;
 }
 
 /**
@@ -189,7 +205,11 @@ async function ignoredUntracked(context: GitContext, rows: git.StatusRow[]) {
   return ignored;
 }
 
-/** Whether an operand names only ignored paths; one that names nothing exits 128. */
+/**
+ * Whether an operand names only ignored paths; one that names nothing exits 128. Native lists an
+ * ignored operand only when the path exists (`file_exists` in `cmd_add`), so a missing one fails
+ * the whole command before anything is staged, even when an ignore rule matches it.
+ */
 async function ignoredOperand(
   context: GitContext,
   spec: string,
@@ -198,8 +218,16 @@ async function ignoredOperand(
 ) {
   if (ignored.has(spec)) return true;
   if (spec === "." || rows.some(([path]) => selected(path, [spec]))) return false;
-  if (await git.isIgnored({ ...context, filepath: spec })) return true;
+  if ((await present(context, spec)) && (await git.isIgnored({ ...context, filepath: spec })))
+    return true;
   throw new GitFailure(`pathspec '${spec}' did not match any files`);
+}
+
+async function present(context: GitContext, spec: string) {
+  return context.fs.promises.lstat(`${context.dir}/${spec}`).then(
+    () => true,
+    () => false,
+  );
 }
 
 async function gitStatus(context: GitContext, args: readonly string[]) {

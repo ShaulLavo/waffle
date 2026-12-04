@@ -1127,28 +1127,97 @@ const racyHunks: SourceHunk[] = [
   },
 ];
 /**
- * Native `write_loose_object` (object-file.c, Git v2.56.0) writes a temporary file beside the
- * object and renames it into place (`finalize_object_file`). Upstream wrote the object's own path,
- * so a write cut short, by ENOSPC or a crash, left a truncated object that every later write took
- * as present.
+ * Native `write_loose_object` (`odb/source-loose.c`, Git v2.56.0) writes a temporary file beside
+ * the object and renames it into place with `finalize_object_file` (`object-file.c`). Upstream
+ * wrote the object's own path, so a write cut short, by ENOSPC or a crash, left a truncated
+ * object that every later write took as present. Like native `create_tmpfile`, the temporary
+ * name is created exclusively and another is tried when it is taken, so a file of that name that
+ * another process made is never written or removed. The file is held in the command's
+ * `heldFiles` from its create until its rename, so the CLI removes it on a signal: Waffle has no
+ * `git prune` to collect a stranded one. `writeBlob` passes its cache down for that set.
  */
 const looseObjectHunks: SourceHunk[] = [
+  {
+    pristine: "async function writeObjectLoose({ fs, gitdir, object, format, oid }) {",
+    patched: "async function writeObjectLoose({ fs, gitdir, object, format, oid, cache }) {",
+  },
   {
     pristine: `  if (!(await fs.exists(filepath))) await fs.write(filepath, object);
 }`,
     patched: `  if (await fs.exists(filepath)) return
-  // Waffle: write a temporary file and rename it into place, as native finalize_object_file
-  // does, so the object's path never holds a partial write.
+  // Waffle: write an exclusive temporary file and rename it into place, as native
+  // finalize_object_file does, so the object's path never holds a partial write.
   const promises = fs._original_unwrapped_fs.promises ?? fs._original_unwrapped_fs;
-  const temporary = \`\${gitdir}/objects/\${oid.slice(0, 2)}/tmp_obj_\${Math.random().toString(36).slice(2)}\`;
+  const temporary = await writeTemporaryObject(fs, dirname(filepath), object, cache);
   try {
-    await fs.write(temporary, object, { flag: 'wx' });
     await promises.rename(temporary, filepath);
   } catch (error) {
     await fs.rm(temporary);
     throw error
+  } finally {
+    cache?.heldFiles?.delete(temporary);
+  }
+}
+
+// Waffle: native create_tmpfile opens a new name exclusively and tries another when the name is
+// taken, so it never writes or removes a file it did not create.
+async function writeTemporaryObject(fs, directory, object, cache) {
+  for (let attempt = 1; ; attempt++) {
+    const temporary = \`\${directory}/tmp_obj_\${Math.random().toString(36).slice(2)}\`;
+    try {
+      await createExclusive(fs, directory, temporary, object);
+      cache?.heldFiles?.add(temporary);
+      return temporary
+    } catch (error) {
+      if (error?.code === 'EEXIST' && attempt < 100) continue
+      // Only a create that succeeded leaves a file, and that file is this command's.
+      if (error?.code !== 'EEXIST') await fs.rm(temporary);
+      throw error
+    }
+  }
+}
+
+// Waffle: create the object's fan-out directory only when the create finds it missing.
+async function createExclusive(fs, directory, temporary, object) {
+  const promises = fs._original_unwrapped_fs.promises ?? fs._original_unwrapped_fs;
+  try {
+    await promises.writeFile(temporary, object, { flag: 'wx' });
+  } catch (error) {
+    if (error?.code !== 'ENOENT') throw error
+    await fs.mkdir(directory);
+    await promises.writeFile(temporary, object, { flag: 'wx' });
   }
 }`,
+  },
+  {
+    pristine: `  oid = undefined,
+  dryRun = false,
+}) {`,
+    patched: `  oid = undefined,
+  dryRun = false,
+  cache,
+}) {`,
+  },
+  {
+    pristine: "    await writeObjectLoose({ fs, gitdir, object, format: 'deflated', oid });",
+    patched: "    await writeObjectLoose({ fs, gitdir, object, format: 'deflated', oid, cache });",
+  },
+  {
+    pristine: `async function writeBlob({ fs, dir, gitdir = join(dir, '.git'), blob }) {`,
+    patched: `async function writeBlob({ fs, dir, gitdir = join(dir, '.git'), blob, cache }) {`,
+    core: true,
+  },
+  {
+    pristine: `      type: 'blob',
+      object: blob,
+      format: 'content',
+    })`,
+    patched: `      type: 'blob',
+      object: blob,
+      format: 'content',
+      cache,
+    })`,
+    core: true,
   },
 ];
 

@@ -32,7 +32,7 @@
       "Do not walk into untracked directories that checkout cannot change",
       "Do not walk into a submodule's work tree during checkout",
       "Write the index through index.lock, failing on another writer's lock or change, and skip a stat refresh that cannot take it",
-      "Write loose objects to a temporary file renamed into place",
+      "Write loose objects to an exclusively created temporary file renamed into place, trying another name when one is taken, and hold it for signal cleanup through writeBlob's cache",
       "Skip .git entries and the metadata directory in the work-tree walker",
       "Share the tree parser's reserved-name rule as isReservedEntryName, exported from managers",
       "Pass the resolved gitdir to statusMatrix's ignore check",
