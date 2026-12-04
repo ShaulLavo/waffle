@@ -11,7 +11,7 @@ import {
   text,
   type GitContext,
 } from "./git-context";
-import { requireSafeNames } from "./git-names";
+import { requireNewPaths, requireSafeNames } from "./git-names";
 
 export async function gitStash(context: GitContext, args: readonly string[]) {
   const parsed = options(
@@ -95,6 +95,9 @@ async function push(context: GitContext, parsed: ReturnType<typeof options>) {
     parsed.flags.has("-u") || parsed.flags.has("--include-untracked")
       ? rows.filter(([, head, , stage]) => head === 0 && stage === 0).map(([path]) => path)
       : [];
+  // Native `stash push -u` skips a reserved name and then deletes it with the other untracked
+  // files, so the stash loses it. Refuse instead, before saving anything.
+  requireNewPaths(context, untracked);
   const tracked = rows.filter(([, head, , stage]) => head !== 0 || stage !== 0);
   if (
     !untracked.length &&

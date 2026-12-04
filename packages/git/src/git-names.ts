@@ -1,8 +1,13 @@
 import * as git from "isomorphic-git";
-import { GitIndexManager } from "isomorphic-git/managers";
+import { GitIndexManager, isReservedEntryName } from "isomorphic-git/managers";
 import { FileSystem } from "isomorphic-git/models";
 import { GitFailure, type GitContext } from "./git-context";
 import { NOT_UTF8 } from "./git-filesystem";
+
+declare module "isomorphic-git/managers" {
+  /** The tree parser's reserved-name rule, which the patched managers entry exports. */
+  export function isReservedEntryName(name: string): boolean;
+}
 
 /**
  * Refuse, before a command changes anything, every name it could not safely write back or
@@ -18,6 +23,8 @@ import { NOT_UTF8 } from "./git-filesystem";
  *   path for a free one. Native `verify_path` refuses a `.git` component (read-cache.c), and so
  *   does upstream's tree parser, but not its index parser. This also refuses a path inside a
  *   separate Git directory that lives in the work tree.
+ * - A component upstream's tree parser reserves (`.GIT`, `.git `, `git~1`, `.g\u200cit` and the
+ *   other NTFS and HFS+ spellings of `.git`) could be staged but not read back from the commit.
  */
 export async function requireSafeNames(
   context: GitContext,
@@ -51,11 +58,21 @@ function metadataPath(context: GitContext) {
   return context.gitdir.startsWith(prefix) ? context.gitdir.slice(prefix.length) : undefined;
 }
 
-/** Refuse a path with a `.git` component, in any case, or one inside the Git directory. */
+/**
+ * Refuse, before a command stages or stashes anything, a work-tree path it would write into the
+ * index or a tree. The walker lists reserved spellings such as `.GIT/x` or `git~1` as untracked,
+ * as native `status` does, and native `add` refuses them the same way.
+ */
+export function requireNewPaths(context: GitContext, paths: readonly string[]) {
+  const metadata = metadataPath(context);
+  for (const path of paths) requirePath(path, metadata);
+}
+
+/** Refuse a path with a component upstream's tree parser reserves, or one inside the Git directory. */
 function requirePath(path: string, metadata: string | undefined) {
-  const dotgit = path.split("/").some((name) => name.toLowerCase() === ".git");
+  const reserved = path.split("/").some(isReservedEntryName);
   const inside = metadata !== undefined && (path === metadata || path.startsWith(`${metadata}/`));
-  if (dotgit || inside) throw new GitFailure(`invalid path '${path}'`, 128);
+  if (reserved || inside) throw new GitFailure(`invalid path '${path}'`, 128);
 }
 
 /**

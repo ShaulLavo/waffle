@@ -41,5 +41,7 @@ export interface GitFilesystem {
     lstat(path: string): Promise<GitStat>;
     readlink(path: string): Promise<string>;
     symlink(target: string, path: string): Promise<void>;
+    /** The canonical absolute path, symbolic links resolved, as POSIX `realpath`. */
+    realpath(path: string): Promise<string>;
   };
 }

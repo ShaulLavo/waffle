@@ -16,14 +16,16 @@ export async function gitRevParse(
   invocation: GitInvocation,
   args: readonly string[],
 ): Promise<number> {
-  const cwd = absolute("/", invocation.cwd);
+  const named = absolute("/", invocation.cwd);
+  const cwd = await fs.promises.realpath(named).catch(() => named);
   const dir = await findRoot(fs, cwd);
   if (dir === null)
     return fatal(invocation, "not a git repository (or any of the parent directories): .git");
   const gitdir = await findGitdir(fs, dir);
   const context = { fs, dir, gitdir, invocation, cache: {} };
   const query = parseQuery(args);
-  const metadata = cwd === gitdir || cwd.startsWith(`${gitdir}/`);
+  // The innermost of the two holds `cwd`: a gitdir above the work tree contains it too.
+  const metadata = within(cwd, gitdir) && (!within(cwd, dir) || gitdir.length > dir.length);
   const inside = !metadata && (await git.getConfig({ ...context, path: "core.bare" })) !== true;
   for (const location of query.locations) {
     if (location === "--show-toplevel" && !inside)
@@ -39,6 +41,10 @@ export async function gitRevParse(
     await output(context, `${value}\n`);
   }
   return 0;
+}
+
+function within(path: string, base: string) {
+  return path === base || path.startsWith(base === "/" ? "/" : `${base}/`);
 }
 
 async function findRoot(fs: GitFilesystem, cwd: string): Promise<string | null> {

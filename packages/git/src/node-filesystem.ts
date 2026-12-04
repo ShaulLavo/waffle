@@ -62,5 +62,6 @@ export const nodeGitFilesystem: GitFilesystem = {
     lstat: fs.lstat,
     readlink: fs.readlink,
     symlink: fs.symlink,
+    realpath: (path) => fs.realpath(path),
   },
 };

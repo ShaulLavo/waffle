@@ -15,7 +15,7 @@ import {
 import { gitBranch, gitCheckout, gitCommit, gitLog, gitSwitch } from "./git-history";
 import { gitDiff } from "./git-diff";
 import { gitMerge } from "./git-merge";
-import { requireSafeNames } from "./git-names";
+import { requireNewPaths, requireSafeNames } from "./git-names";
 import { gitStash } from "./git-stash";
 import { conflictStatus } from "./git-index";
 import { gitRevParse } from "./git-revision";
@@ -48,8 +48,16 @@ export async function runGit(fs: GitFilesystem, invocation: GitInvocation): Prom
       ].includes(command)
     )
       throw new GitFailure(`unsupported local command '${command ?? ""}'`, 129);
-    const dir = await git.findRoot({ fs, filepath: invocation.cwd });
-    const context = { fs, dir, gitdir: await findGitdir(fs, dir), invocation, cache: {} };
+    // Work-tree paths are compared by name, so every command sees one canonical spelling.
+    const cwd = await fs.promises.realpath(invocation.cwd);
+    const dir = await git.findRoot({ fs, filepath: cwd });
+    const context = {
+      fs,
+      dir,
+      gitdir: await findGitdir(fs, dir),
+      invocation: { ...invocation, cwd },
+      cache: {},
+    };
     const status = await dispatch(context, command, args);
     return typeof status === "number" ? status : 0;
   } catch (thrown) {
@@ -123,8 +131,15 @@ async function gitAdd(context: GitContext, args: readonly string[]) {
   await requireSafeNames(context);
   const rows = await git.statusMatrix({ ...context, ignored: force });
   for (const spec of specs) await requirePath(context, spec, rows);
-  for (const [filepath, head, work, stage] of rows) {
-    if (!selected(filepath, specs) || (update && head === 0 && stage === 0)) continue;
+  const chosen = rows.filter(
+    ([filepath, head, , stage]) =>
+      selected(filepath, specs) && !(update && head === 0 && stage === 0),
+  );
+  requireNewPaths(
+    context,
+    chosen.filter(([, , work]) => work !== 0).map(([filepath]) => filepath),
+  );
+  for (const [filepath, , work] of chosen) {
     if (work === 0) await git.remove({ ...context, filepath });
     else await git.add({ ...context, filepath, force });
   }
