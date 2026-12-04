@@ -481,21 +481,34 @@ async function mixedChanges(root: string, git: (...argv: string[]) => Promise<st
   }
 }
 
-/** Index writes: the bytes `.git/index` gets, directly or through a file renamed over it. */
-const INDEX_WRITE = /\/\.git\/index(\.lock|\.waffle-new)?$/u;
+/** A path the index is published at: written there directly, or renamed onto it. */
+const INDEX = /\/\.git\/index$/u;
+
+/** The fixture environment plus `maintenance.auto=false`: native `commit` otherwise starts a
+ * detached `git maintenance run --auto` that changes `.git` while a test compares it. */
+const nativeEnvironment = {
+  ...fixture.provenance.environment,
+  GIT_CONFIG_COUNT: "1",
+  GIT_CONFIG_KEY_0: "maintenance.auto",
+  GIT_CONFIG_VALUE_0: "false",
+};
 
 test("add -A writes the index once and reads a bounded number of files at once", async (context) => {
   const root = await fs.mkdtemp(join(tmpdir(), "waffle-git-add-"));
   context.after(() => fs.rm(root, { recursive: true, force: true }));
-  let writes = 0;
+  let publications = 0;
   let reading = 0;
   let mostReading = 0;
   const counting: GitFilesystem = {
     promises: {
       ...filesystem.promises,
       writeFile: async (path, data, ...rest) => {
-        if (INDEX_WRITE.test(path) && data.length) writes += 1;
+        if (INDEX.test(path)) publications += 1;
         return filesystem.promises.writeFile(path, data, ...rest);
+      },
+      rename: async (from, to) => {
+        if (INDEX.test(to)) publications += 1;
+        return filesystem.promises.rename(from, to);
       },
       readFile: async (path, ...rest) => {
         if (!/\/new\d+$/u.test(path)) return filesystem.promises.readFile(path, ...rest);
@@ -510,10 +523,10 @@ test("add -A writes the index once and reads a bounded number of files at once",
   };
   const git = commandOn(root, counting);
   await mixedChanges(root, git, 40);
-  writes = 0;
+  publications = 0;
   mostReading = 0;
   await git("add", "-A");
-  assert.equal(writes, 1);
+  assert.equal(publications, 1);
   assert.ok(mostReading > 1 && mostReading <= 16, `${mostReading} files read at once`);
   const staged = await git("status", "--porcelain");
   const lines = staged.split("\n").filter(Boolean);
@@ -521,8 +534,49 @@ test("add -A writes the index once and reads a bounded number of files at once",
   assert.ok(lines.every((line) => /^[MDA] {2}/.test(line)), staged);
 });
 
+/**
+ * Native `add` publishes the index once, so a failed write leaves it as it was. Here every index
+ * publication after the first fails: `add -A` either stages everything in one or changes nothing.
+ */
+test("add -A whose index write fails leaves the index unchanged", async (context) => {
+  const root = await fs.mkdtemp(join(tmpdir(), "waffle-git-add-"));
+  context.after(() => fs.rm(root, { recursive: true, force: true }));
+  let publications = 0;
+  const publish = () => {
+    publications += 1;
+    if (publications > 1) throw Object.assign(new Error("EIO: index write"), { code: "EIO" });
+  };
+  const failing: GitFilesystem = {
+    promises: {
+      ...filesystem.promises,
+      writeFile: async (path, data, ...rest) => {
+        if (INDEX.test(path)) publish();
+        return filesystem.promises.writeFile(path, data, ...rest);
+      },
+      rename: async (from, to) => {
+        if (INDEX.test(to)) publish();
+        return filesystem.promises.rename(from, to);
+      },
+    },
+  };
+  await mixedChanges(root, commandOn(root, filesystem), 3);
+  const before = await fs.readFile(`${root}/.git/index`);
+  const result = await captureGit((run) => runGit(failing, run), {
+    argv: ["add", "-A"],
+    cwd: root,
+    env: fixture.provenance.environment,
+  });
+  if (result.status !== 0) {
+    assert.ok(before.equals(await fs.readFile(`${root}/.git/index`)), "a failed add changed the index");
+    return;
+  }
+  assert.equal(publications, 1);
+  const staged = await commandOn(root, filesystem)("status", "--porcelain");
+  assert.equal(staged.split("\n").filter((line) => /^[MDA] {2}/.test(line)).length, 9, staged);
+});
+
 async function addAll(engine: "waffle" | "native", root: string) {
-  const env = fixture.provenance.environment;
+  const env = nativeEnvironment;
   if (engine === "native") return spawnSync("git", ["add", "-A"], { cwd: root, env }).status;
   const invocation = { argv: ["add", "-A"], cwd: root, env };
   return (await captureGit((run) => runGit(filesystem, run), invocation)).status;
@@ -543,24 +597,31 @@ test("add -A that cannot read a file leaves the index as native Git does", async
   assert.deepEqual(await index("waffle"), { status: 128, unchanged: true });
 });
 
-/** A file `d` deleted and replaced by a directory `d/x`, staged or not before `add -A`. */
-for (const staged of [true, false])
-  test(`add -A keeps a directory that replaced a deleted file, as native Git does (staged: ${staged})`, async (context) => {
+/**
+ * A file `d` deleted and replaced by a directory `d/x`. Before `add -A`, the deletion and `d/x`
+ * are each staged or not.
+ */
+for (const [deletion, child] of [
+  [true, true],
+  [true, false],
+  [false, false],
+] as const)
+  test(`add -A keeps a directory that replaced a deleted file, as native Git does (deletion staged: ${deletion}, d/x staged: ${child})`, async (context) => {
     const entries = async (engine: "waffle" | "native") => {
       const root = await fs.mkdtemp(join(tmpdir(), "waffle-git-add-"));
       context.after(() => fs.rm(root, { recursive: true, force: true }));
-      const env = fixture.provenance.environment;
-      const native = (...argv: string[]) => spawnSync("git", argv, { cwd: root, env, encoding: "utf8" });
+      const native = (...argv: string[]) =>
+        spawnSync("git", argv, { cwd: root, env: nativeEnvironment, encoding: "utf8" });
       native("init", "-q");
       await fs.writeFile(`${root}/d`, "d\n");
       await fs.writeFile(`${root}/k`, "k\n");
       native("add", "-A");
       native("commit", "-q", "-m", "base");
       await fs.rm(`${root}/d`);
-      if (staged) native("rm", "-q", "--cached", "d");
+      if (deletion) native("rm", "-q", "--cached", "d");
       await fs.mkdir(`${root}/d`);
       await fs.writeFile(`${root}/d/x`, "x\n");
-      if (staged) native("add", "d/x");
+      if (child) native("add", "d/x");
       const status = await addAll(engine, root);
       return { status, index: native("ls-files", "--stage").stdout };
     };

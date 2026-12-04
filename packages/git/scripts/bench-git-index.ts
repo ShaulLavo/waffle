@@ -4,7 +4,7 @@
  *
  * - `checkout` to a branch that changes one file, and to one that changes every file;
  * - `status` after `git add -A` staged a new version of every file;
- * - `add -A` of a new version of every file, of every file deleted, and of 64 new 2 MiB files,
+ * - `add -A` of a new version of every file, of every file deleted, and of 64 new 4 MiB files,
  *   whose peak memory shows how many files `add` holds at once.
  *
  * Each run gets a fresh copy whose index stats native Git has just written and whose files are
@@ -62,7 +62,7 @@ const cases = [
   { name: "status after add", argv: ["status", "--porcelain"], prepare: stageAll },
   { name: "add -A, all changed", argv: ["add", "-A"], prepare: changeAll },
   { name: "add -A, all deleted", argv: ["add", "-A"], prepare: deleteAll },
-  { name: "add -A, 64 new 2 MiB files", argv: ["add", "-A"], prepare: addLarge },
+  { name: "add -A, 64 new 4 MiB files", argv: ["add", "-A"], prepare: addLarge },
 ];
 
 function refresh(copy: string) {
@@ -83,7 +83,7 @@ function addLarge(copy: string) {
   refresh(copy);
   mkdirSync(join(copy, "large"));
   for (let index = 0; index < 64; index++)
-    writeFileSync(join(copy, "large", `${index}`), Buffer.alloc(2 << 20, `${index} `));
+    writeFileSync(join(copy, "large", `${index}`), Buffer.alloc(4 << 20, `${index} `));
 }
 
 function deleteAll(copy: string) {
