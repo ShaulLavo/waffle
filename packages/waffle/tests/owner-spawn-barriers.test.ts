@@ -96,7 +96,7 @@ function fixture() {
     /** While set, the kernel holds every exit until it resolves. */
     hold: undefined as Promise<void> | undefined,
   };
-  const steps: { at?: OwnerSpawnStep; event?: Event } = {};
+  const steps: { at?: OwnerSpawnStep; event?: Event; hold?: Promise<void> } = {};
   const discarded: unknown[] = [];
   const pageExited: number[] = [];
   const owner = createOwnerHarness({
@@ -113,7 +113,9 @@ function fixture() {
       },
     },
     barrier: (step) => {
-      if (step === steps.at) steps.event?.(f);
+      if (step !== steps.at) return;
+      steps.event?.(f);
+      return steps.hold;
     },
     discard: (token) => discarded.push(token),
     exitSpawned: async (pid) => {
@@ -154,6 +156,8 @@ function fixture() {
     registry: pipeRegistry,
     client,
     rootChannel,
+    /** The lane `spawn` publishes on. */
+    spawnChannel: channel,
     codec,
     /** A spawned child of the root, with its own image registration, to spawn from. */
     async source() {
@@ -397,4 +401,25 @@ test("R1 #7: a malformed fd mapping is refused before the owner retains the pipe
   await expectRefused(f, spawned, slots, ProcessErrno.INVAL);
   // Refused in turn P: nothing was cloned for the inherited file.
   expect(f.kernel.cloned).toEqual([]);
+});
+
+test("a retired image is reported dropped only once the request it accepted has completed", async () => {
+  const f = fixture();
+  const held = Promise.withResolvers<void>();
+  let reached = false;
+  f.steps.at = "cloned";
+  f.steps.event = () => {
+    reached = true;
+  };
+  f.steps.hold = held.promise;
+  const spawning = f.spawn();
+  await until(() => reached, "the held spawn");
+  // The spawning image's lane: the page retires it while its request is still being served.
+  const channel = f.spawnChannel;
+  f.owner.retire(channel);
+  await f.owner.settle();
+  expect(f.owner.dropped(channel)).toBe(false);
+  held.resolve();
+  await spawning;
+  await until(() => f.owner.dropped(channel), "the owner's drop report");
 });

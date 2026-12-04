@@ -209,6 +209,7 @@ export class BrowserProcessBroker {
     const staging = new ExecStaging(options.filesystem, this.pipes, this.descriptors);
     this.transport = new WorkerProcessBroker({
       supervisor: () => this.ready(),
+      onTransportChanged: (pid) => this.images.transportChanged(pid),
       codec: (transport) => this.descriptors.forProcess(transport),
       discard: (token) => this.descriptors.discard().discard(token),
       onPipe: (handle) =>
@@ -300,6 +301,7 @@ export class BrowserProcessBroker {
         suspended: () => this.suspended,
         processOwnerImage: (transport, filesystem) => this.owners.image(transport, filesystem),
         retireProcessOwnerImage: (key) => this.owners.host.retireImage(key),
+        processOwnerImageStopped: (key, unmapped) => this.owners.host.imageStopped(key, unmapped),
         launchState: (context) => this.launchState(context),
         nativeReturn: (pid) => this.nativeLaunchReturns.get(pid),
         takeController: (pid) => this.takeImageController(pid),
@@ -740,11 +742,20 @@ export class BrowserProcessBroker {
   processFaultSettled(): Promise<unknown> {
     return this.owners.faultSettled();
   }
+  /**
+   * A command root whose adoption failed never ran: its lanes return once the kernel let go and
+   * no admitted transport names them, since a partial adoption may have left its transport.
+   */
+  commandRootFailed(pid: number, filesystem: FilesystemIdentity): void {
+    this.images.lanesStopped(pid, filesystem, true);
+  }
   async retireCommandRoot(root: WorkerProcessTransport): Promise<void> {
     const owner = this.observationOwners.get(root.pid);
     await this.quiesceProcess(root.pid);
     await this.rootExit(root.pid, 0);
     this.rootStopped(root.pid);
+    // A command root runs in this page: once the kernel let go, nothing else holds its lanes.
+    this.images.lanesStopped(root.pid, filesystemIdentity(root), true);
     await owner?.join();
     this.pipes.pump();
   }
@@ -1128,19 +1139,10 @@ export class BrowserProcessBroker {
     if (adapter) pending.push(adapter);
     if (controller?.filesystem && !controller.acknowledged?.())
       pending.push(this.options.filesystem.quiesce(controller.filesystem));
-    if (this.images.has(pid)) {
-      const filesystem = this.images.filesystemFence(pid);
-      if (filesystem) pending.push(filesystem);
-    } else {
-      const transport = this.transport.get(pid);
-      if (transport) {
-        const filesystem = filesystemIdentity(transport);
-        // An adapter acknowledgement covers only its own identity, not another transport.
-        if (!controller?.filesystem || filesystem.sections !== controller.filesystem.sections) {
-          pending.push(this.options.filesystem.quiesce(filesystem));
-        }
-      }
-    }
+    const filesystem = this.images.has(pid)
+      ? this.images.filesystemFence(pid)
+      : this.images.pageFilesystemFence(pid, controller);
+    if (filesystem) pending.push(filesystem);
     const transport = this.transport.get(pid);
     if (transport && this.commands.contains(transport))
       return Promise.all(pending).then(() => this.commands.joinExec(transport));
