@@ -285,21 +285,26 @@ function killIfAlive(pid: number): void {
   }
 }
 
+/**
+ * One budget for every wait a collector test makes before its outcome: far above healthy startup
+ * under full-suite load (a 5 s limit failed there), and 20 s below the tests' 60 s cap, so the
+ * caller's finally block always has time to stop and join the owned processes and remove scratch.
+ */
+const budgetMs = 40_000;
+const budget = () => performance.now() + budgetMs;
+
 async function waitForReady(
   path: string,
   child: Bun.Subprocess,
   errors: Promise<string>,
+  until: number,
 ): Promise<void> {
-  // Readiness is the fixture's file or its exit. The cap only catches a hung fixture: it is far
-  // above healthy startup under full-suite load (a 5 s limit failed there) and below the test's
-  // own cap, so the caller's finally block still stops and joins the owned processes.
-  const start = performance.now();
+  // Readiness is the fixture's file or its exit.
   while (!(await Bun.file(path).exists())) {
     if (child.exitCode !== null && !(await Bun.file(path).exists())) {
       throw new Error(`Collector fixture exited before admission: ${await errors}`);
     }
-    if (performance.now() - start > 40_000)
-      throw new Error("Synthetic collector readiness timeout");
+    if (performance.now() > until) throw new Error("Synthetic collector readiness timeout");
     await Bun.sleep(10);
   }
 }
@@ -364,38 +369,51 @@ interface CollectorControl {
 }
 
 /** Polls until one of `outcomes` holds, and names it. */
-async function firstOutcome<K extends string>(outcomes: Record<K, () => boolean>): Promise<K> {
+async function firstOutcome<K extends string>(
+  outcomes: Record<K, () => boolean>,
+  until: number,
+): Promise<K> {
   const names = Object.keys(outcomes) as K[];
-  const start = performance.now();
-  while (performance.now() - start < 40_000) {
+  while (performance.now() <= until) {
     const name = names.find((candidate) => outcomes[candidate]());
     if (name) return name;
     await Bun.sleep(5);
   }
-  throw new Error(`None of ${names.join(", ")} within 40 s`);
+  throw new Error(`None of ${names.join(", ")} within the test's budget`);
 }
 
 const recorded = (path: string) => () => existsSync(path);
 
 /** Resolves once the child reports it waited past its cutoff for the acknowledgement. */
-async function admissionOverdue(evidence: string): Promise<void> {
-  const outcome = await firstOutcome({
-    overdue: recorded(join(evidence, "admission-overdue.json")),
-    failed: recorded(join(evidence, "preflight-error.json")),
-  });
+async function admissionOverdue(evidence: string, until: number): Promise<void> {
+  const outcome = await firstOutcome(
+    {
+      overdue: recorded(join(evidence, "admission-overdue.json")),
+      failed: recorded(join(evidence, "preflight-error.json")),
+    },
+    until,
+  );
   if (outcome === "failed")
     throw new Error(readFileSync(join(evidence, "preflight-error.json"), "utf8"));
 }
 
 /** Releases the held writer only once the collector's drain has been pending past the cutoff. */
-async function releaseWriterPastDrain(collector: Bun.Subprocess, evidence: string): Promise<void> {
-  const outcome = await firstOutcome({
-    overdue: recorded(join(evidence, "drain-overdue.json")),
-    exited: () => collector.exitCode !== null || collector.signalCode !== null,
-  });
+async function releaseWriterPastDrain(
+  collector: Bun.Subprocess,
+  evidence: string,
+  until: number,
+): Promise<void> {
+  const outcome = await firstOutcome(
+    {
+      exited: () => collector.exitCode !== null || collector.signalCode !== null,
+      overdue: recorded(join(evidence, "drain-overdue.json")),
+    },
+    until,
+  );
+  // A collector that ended early may never have reached the writer; teardown stops its group.
+  if (outcome === "exited") throw new Error("Collector ended before its drain outlived the cutoff");
   const { pid } = JSON.parse(readFileSync(join(evidence, "writer.json"), "utf8"));
   killIfAlive(pid);
-  if (outcome === "exited") throw new Error("Collector ended its drain before the held writer");
 }
 
 async function collectorControl({
@@ -408,8 +426,10 @@ async function collectorControl({
     join(process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(), "waffle-root-collector-"),
   );
   const evidence = join(root, "evidence");
+  const until = budget();
   let child: Bun.Subprocess<"ignore", "pipe", "pipe"> | undefined;
   let capturedPid: number | undefined;
+  let writer: Promise<void> | undefined;
   try {
     const scratch = join(root, "scratch");
     mkdirSync(evidence);
@@ -425,11 +445,13 @@ async function collectorControl({
     const output = new Response(child.stdout).text();
     const errors = new Response(child.stderr).text();
     const collector = child;
+    // Joined from the start: teardown awaits it, so it never rejects unobserved.
+    writer = drainPastMs > 0 ? releaseWriterPastDrain(collector, evidence, until) : undefined;
+    writer?.catch(() => {});
     if (admissionPastMs > 0)
-      await holdAtCheckpoint(collector.pid, () => admissionOverdue(evidence));
-    const writer = drainPastMs > 0 ? releaseWriterPastDrain(collector, evidence) : undefined;
+      await holdAtCheckpoint(collector.pid, () => admissionOverdue(evidence, until), until);
     if (!breakSink) {
-      await waitForReady(join(evidence, "fixture-ready.json"), child, errors);
+      await waitForReady(join(evidence, "fixture-ready.json"), child, errors, until);
       const owner = JSON.parse(readFileSync(join(evidence, "collector-owner.json"), "utf8"));
       capturedPid = owner.pid;
       if (interrupt) child.kill("SIGTERM");
@@ -470,6 +492,7 @@ async function collectorControl({
       );
   } finally {
     await stopCollector(child, evidence, capturedPid);
+    await writer?.catch(() => {});
     rmSync(root, { recursive: true, force: true });
   }
 }
@@ -536,6 +559,7 @@ async function collectorDies(wrapper: string): Promise<"receipt" | "killed"> {
   const scratch = join(root, "scratch");
   mkdirSync(evidence);
   mkdirSync(scratch);
+  const until = budget();
   const child = spawnCollector(scratch, evidence, {
     ROOT_COLLECTION_MODE: "complete",
     ROOT_COLLECTOR_HOLD: "1",
@@ -545,14 +569,15 @@ async function collectorDies(wrapper: string): Promise<"receipt" | "killed"> {
     ROOT_COLLECTION_STRACE: strace,
   });
   try {
-    await whenStopped(child.pid);
-    await admissionOverdue(evidence);
+    await whenStopped(child.pid, until);
+    await admissionOverdue(evidence, until);
     const { pid } = JSON.parse(readFileSync(join(evidence, "collection-pid.json"), "utf8"));
     child.kill("SIGKILL");
     await child.exited;
     const start = performance.now();
     // Below the preflight's own 30 s cap: a child that waits it out fails here.
-    while (!ended(pid) && performance.now() - start < 20_000) await Bun.sleep(20);
+    const end = Math.min(start + 20_000, until);
+    while (!ended(pid) && performance.now() < end) await Bun.sleep(20);
     expect(ended(pid)).toBe(true);
     const failure = join(evidence, "preflight-error.json");
     if (!(await Bun.file(failure).exists())) return "killed";

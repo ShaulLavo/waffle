@@ -33,10 +33,9 @@ function checkpoint(variable: string): void {
 }
 
 /** Resolves once `pid` is stopped, at its checkpoint. Linux only: it reads procfs. */
-export async function whenStopped(pid: number): Promise<void> {
-  const start = performance.now();
+export async function whenStopped(pid: number, until = performance.now() + 30_000): Promise<void> {
   while (readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1]?.[0] !== "T") {
-    if (performance.now() - start > 30_000) throw new Error(`Process ${pid} never stopped`);
+    if (performance.now() > until) throw new Error(`Process ${pid} never stopped`);
     await Bun.sleep(1);
   }
 }
@@ -45,8 +44,9 @@ export async function whenStopped(pid: number): Promise<void> {
 export async function holdAtCheckpoint(
   pid: number,
   release: () => Promise<unknown>,
+  until?: number,
 ): Promise<void> {
-  await whenStopped(pid);
+  await whenStopped(pid, until);
   try {
     await release();
   } finally {
