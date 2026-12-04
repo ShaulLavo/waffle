@@ -154,8 +154,11 @@ for (const failures of [1, Infinity])
       const platform=declareSharedMemoryPlatform({kind:"bounded",budgetBytes:bytes(3*1024**3),counts:{fixedBuffer:true,sharedMemory:true,privateMemory:true}});
       // Bun has no OPFS: startup fails after the kernel retired the OPFS Worker.
       const runtime=createRuntime({sharedMemory:platform,filesystem:{storage:"opfs"}});
-      await runtime.filesystem.ready().catch(()=>{});
+      // The kernel holds its startup failure until the page confirms the stop it asked for, so
+      // ready settles only once disposal retried that stop.
+      const ready=runtime.filesystem.ready().catch(()=>{});
       await runtime.dispose().catch(()=>{});
+      if (${failures === 1}) await ready;
       const ledger=globalThis[Symbol.for("waffle.shared-memory.ledger")];
       const lanes=Array.from(Reflect.get(ledger,"holders").values()).filter((holder)=>holder.label==="filesystem-root");
       if (${failures === 1}) {
