@@ -95,7 +95,6 @@ test("the workspaces entry point exports a lazy browser-backed API", async () =>
 
   expect(await workspaces.list()).toEqual([]);
   expect(idb.opened).toEqual([CATALOG]);
-  expect(channels.has("waffle-workspaces-v1")).toBe(true);
 });
 
 test("create formats an IndexedDB volume and list/inspect read only the catalog", async () => {
@@ -188,8 +187,9 @@ test("a taken-over session posts its receipt before it closes its channel", asyn
   const session = await owner.open(id);
   await writeText(session.filesystem, "file", "owned");
   const opens = diskOpens();
-  // Both APIs and the session each hold a channel.
-  expect(channels.get("waffle-workspaces-v1")?.size).toBe(3);
+  const subscribers = channels.get("waffle-workspaces-v1");
+  expect(subscribers?.size).toBe(1);
+  const [sessionChannel] = subscribers!;
 
   const result = await successor.requestTakeover(id, { timeoutMs: 2_000 });
   expect(result).toMatchObject({ status: "released", lastCommit: { kind: "durable", volume: id } });
@@ -197,7 +197,7 @@ test("a taken-over session posts its receipt before it closes its channel", asyn
   expect(result.lastCommit.commit).toBeGreaterThan(0n);
   // The receipt came over the channel: the successor never opened the disk to commit it.
   expect(diskOpens()).toBe(opens);
-  expect(channels.get("waffle-workspaces-v1")?.size).toBe(2);
+  expect(subscribers?.has(sessionChannel)).toBe(false);
   await session.close();
   expect(await readText(successor, id, "file")).toBe("owned");
 });
@@ -222,9 +222,9 @@ test("a closed session closes its channel", async () => {
   const api = createBrowserWorkspacesApi();
   const { id } = await api.create({ name: "main" });
   const session = await api.open(id);
-  expect(channels.get("waffle-workspaces-v1")?.size).toBe(2);
-  await session.close();
   expect(channels.get("waffle-workspaces-v1")?.size).toBe(1);
+  await session.close();
+  expect(channels.get("waffle-workspaces-v1")?.size).toBe(0);
 });
 
 test("requestTakeover reports busy when the holder never answers", async () => {

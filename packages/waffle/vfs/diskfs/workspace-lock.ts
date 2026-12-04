@@ -4,11 +4,37 @@ import { Errno, VfsErrnoError } from "../errno.js";
  * The workspace's exclusive cross-tab Web Lock. Every owner of a workspace takes it, whatever
  * disk holds the volume (IndexedDB or OPFS), so one busy check sees them all.
  */
-export const workspaceLockName = (workspace: string): string => `waffle-diskfs-lock-${workspace}`;
+const WORKSPACE_LOCK_PREFIX = "waffle-diskfs-lock-";
+export const workspaceLockName = (workspace: string): string =>
+  `${WORKSPACE_LOCK_PREFIX}${workspace}`;
 
 /** Whether the platform has Web Locks to hold a workspace lease with. */
 export function hasWebLocks(): boolean {
   return typeof navigator !== "undefined" && navigator.locks !== undefined;
+}
+
+/**
+ * Every workspace an owner of this origin holds exclusively now. A shared hold is a probe asking
+ * whether the workspace is free, never an owner. Requests no lock. A query the browser denies
+ * fails `EACCES`, any other failure `EIO`.
+ */
+export async function heldWorkspaceLocks(): Promise<ReadonlySet<string>> {
+  if (!hasWebLocks()) return new Set();
+  let snapshot: LockManagerSnapshot;
+  try {
+    snapshot = await navigator.locks.query();
+  } catch (error) {
+    const denied = error instanceof DOMException && error.name === "SecurityError";
+    throw new VfsErrnoError(denied ? Errno.EACCES : Errno.EIO, `Web Locks query failed: ${error}`);
+  }
+  const { held = [] } = snapshot;
+  return new Set(
+    held.flatMap((lock) =>
+      lock.mode === "exclusive" && lock.name?.startsWith(WORKSPACE_LOCK_PREFIX)
+        ? [lock.name.slice(WORKSPACE_LOCK_PREFIX.length)]
+        : [],
+    ),
+  );
 }
 
 /**

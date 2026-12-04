@@ -23,9 +23,15 @@ export function runEvaluator(command: EvaluatorCommand, timeoutMs = 15_000) {
     killSignal: "SIGKILL",
     maxBuffer: 4 * 1024 * 1024,
   });
-  if (result.error)
-    throw new Error(`${command.name} (${command.executable}): ${result.error.message}`, {
-      cause: result.error,
-    });
-  return result;
+  const { error } = result;
+  if (!error) return result;
+  // Node reports an unsuccessful stdin write alongside the completed child's output.
+  if (
+    command.input !== undefined &&
+    "code" in error &&
+    error.code === "EPIPE" &&
+    typeof result.status === "number"
+  )
+    return result;
+  throw new Error(`${command.name} (${command.executable}): ${error.message}`, { cause: error });
 }

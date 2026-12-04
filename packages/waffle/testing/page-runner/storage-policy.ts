@@ -1,3 +1,7 @@
+import {
+  WORKSPACE_DATABASE_PREFIX,
+  workspaceDatabaseName,
+} from "../../vfs/diskfs/workspace-database.js";
 import type { StorageEntry } from "../storage-allocation.js";
 import type { CollectorPolicy } from "./collector.js";
 import { record, strings } from "./protocol.js";
@@ -43,10 +47,9 @@ function logicalAllocation(entry: StorageEntry): string {
     }
   }
 }
-/** The kernel Worker names a diskfs workspace's database `waffle-diskfs-<workspace>`. */
 function logicalDatabase(name: string): string {
-  if (!name.startsWith("waffle-diskfs-")) invalid("Invalid IndexedDB workspace prefix");
-  return name.slice("waffle-diskfs-".length);
+  if (!name.startsWith(WORKSPACE_DATABASE_PREFIX)) invalid("Invalid IndexedDB workspace prefix");
+  return name.slice(WORKSPACE_DATABASE_PREFIX.length);
 }
 function logicalDirectory(name: string): string {
   if (!name.startsWith("bun-wasm-")) invalid("Invalid OPFS directory prefix");
@@ -73,7 +76,11 @@ export const storagePolicy: CollectorPolicy = {
 export function ownedDatabase(prefix: string): NonNullable<CollectorPolicy["allocation"]> {
   if (!prefix || prefix.length > 900) throw new Error("Invalid database prefix");
   return (entry, runningCaseIds, run) => {
-    if (!runningCaseIds.length || entry.kind !== "indexeddb" || entry.name !== `${prefix}-${run}`)
+    if (
+      !runningCaseIds.length ||
+      entry.kind !== "indexeddb" ||
+      entry.name !== workspaceDatabaseName(`${prefix}-${run}`)
+    )
       throw new Error("Allocation is not the exact database owned by this running case");
   };
 }
