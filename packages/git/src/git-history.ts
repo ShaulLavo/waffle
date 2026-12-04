@@ -1,14 +1,19 @@
+/// <reference path="./isomorphic-git-patched.d.ts" />
 import { clearMerge } from "./git-merge";
 import { withIndexLock } from "./git-index";
-import { requireSafeNames } from "./git-names";
+import { requireRefNames, requireSafeNames } from "./git-names";
 import {
   commitOf,
+  deleteRef,
   exactRef,
   matchingRefs,
+  ownRef,
   resolveRevision,
   trackingRefs,
 } from "./git-refs";
 import * as git from "#isomorphic-git";
+import { GitConfigManager } from "#isomorphic-git";
+import { FileSystem } from "#isomorphic-git/models";
 import {
   arity,
   clean,
@@ -130,6 +135,7 @@ async function firstParent(context: GitContext, ref: string, count: number) {
 
 export async function gitBranch(context: GitContext, args: readonly string[]) {
   const parsed = options(args, ["--list", "--show-current", "-d", "-D"]);
+  await requireRefNames(context);
   const current = await git.currentBranch(context);
   if (parsed.flags.has("--show-current")) {
     arity(parsed.paths, 0);
@@ -145,18 +151,36 @@ export async function gitBranch(context: GitContext, args: readonly string[]) {
   arity(parsed.paths, 1, parsed.flags.has("-d") || parsed.flags.has("-D") ? 1 : 2);
   if (parsed.flags.has("--list")) throw new GitFailure("branch list patterns are unsupported", 129);
   const ref = parsed.paths[0];
-  if (!parsed.flags.has("-d") && !parsed.flags.has("-D"))
-    return git.branch({ ...context, ref, object: parsed.paths[1] });
+  if (!parsed.flags.has("-d") && !parsed.flags.has("-D")) {
+    const start = parsed.paths[1] ?? "HEAD";
+    const commit = await startCommit(context, start, `not a valid object name: '${start}'`);
+    return git.branch({ ...context, ref, object: commit });
+  }
   if (ref === current) throw new GitFailure("cannot delete the checked out branch", 1);
-  if (!parsed.flags.has("-D")) await requireMerged(context, ref);
-  await git.deleteBranch({ ...context, ref });
+  // Native reads exactly `refs/heads/<name>`, without following it: a symbolic branch whose
+  // target is missing still exists, and is deleted without a merge check.
+  const branch = `refs/heads/${ref}`;
+  const stored = await ownRef(context, branch);
+  if (stored === undefined) throw new GitFailure(`branch '${ref}' not found`, 1);
+  if (stored === "direct" && !parsed.flags.has("-D")) await requireMerged(context, branch, ref);
+  await deleteRef(context, branch);
+  await deleteBranchConfig(context, ref);
 }
 
-async function requireMerged(context: GitContext, ref: string) {
+async function requireMerged(context: GitContext, branch: string, name: string) {
   const oid = await git.resolveRef({ ...context, ref: "HEAD" });
-  const ancestor = await git.resolveRef({ ...context, ref });
+  const ancestor = await exactRef(context, branch);
+  if (ancestor === undefined) throw new GitFailure(`branch '${name}' not found`, 1);
   if (oid === ancestor || (await git.isDescendent({ ...context, oid, ancestor }))) return;
-  throw new GitFailure(`branch '${ref}' is not fully merged`, 1);
+  throw new GitFailure(`branch '${name}' is not fully merged`, 1);
+}
+
+/** Native removes the `branch.<name>` config section after the ref, as upstream's delete did. */
+async function deleteBranchConfig(context: GitContext, name: string) {
+  const fs = new FileSystem(context.fs);
+  const config = await GitConfigManager.get({ fs, gitdir: context.gitdir });
+  await config.deleteSection("branch", name);
+  await GitConfigManager.save({ fs, gitdir: context.gitdir, config });
 }
 
 export async function gitCheckout(context: GitContext, args: readonly string[]) {
@@ -237,12 +261,7 @@ async function guessEnabled(context: GitContext) {
 /** Unless `checkout.guess` is false, a name only one remote has becomes a local tracking
  * branch. */
 async function checkoutGuess(context: GitContext, name: string, detach: boolean, guess: boolean) {
-  const found = guess ? await trackingRefs(context, name) : [];
-  if (found.length > 1) {
-    const remotes = found.map(({ remote }) => remote).join(", ");
-    throw new GitFailure(`'${name}' is a branch on several remotes: ${remotes}`, 128);
-  }
-  const [tracking] = found;
+  const tracking = guess ? await uniqueTracking(context, name) : undefined;
   if (tracking === undefined && detach)
     throw new GitFailure(`pathspec '${name}' did not match a local revision`, 1);
   if (tracking === undefined) throw new GitFailure(`invalid reference: ${name}`, 128);
@@ -259,6 +278,23 @@ async function checkoutGuess(context: GitContext, name: string, detach: boolean,
 }
 
 /**
+ * The one remote-tracking branch a name guesses, as native `unique_tracking_name` picks it: the
+ * only remote that has the branch, else the one `checkout.defaultRemote` names among several.
+ */
+async function uniqueTracking(context: GitContext, name: string) {
+  // Native reads the setting first, as a string, so a key with no value fails every guess.
+  const preferred: unknown = await git.getConfig({ ...context, path: "checkout.defaultRemote" });
+  if (preferred === true)
+    throw new GitFailure("missing value for 'checkout.defaultremote'", 128);
+  const found = await trackingRefs(context, name);
+  if (found.length < 2) return found[0];
+  const chosen = found.find(({ remote }) => remote === preferred);
+  if (chosen) return chosen;
+  const remotes = found.map(({ remote }) => remote).join(", ");
+  throw new GitFailure(`'${name}' is a branch on several remotes: ${remotes}`, 128);
+}
+
+/**
  * A `-b`/`-c` start point resolves as native `create_branch` does: as a revision, and when it
  * also names refs, the one ref it names. Native refuses a start point that names several refs.
  * With no start point, native skips `merge_working_tree`: it creates the branch at HEAD and
@@ -266,13 +302,8 @@ async function checkoutGuess(context: GitContext, name: string, detach: boolean,
  */
 async function createBranch(context: GitContext, branch: string, given: string | undefined) {
   const start = given ?? "HEAD";
-  const revision = await resolveRevision(context, start);
   const notCommit = `'${start}' is not a commit and a branch '${branch}' cannot be created from it`;
-  if (revision === undefined) throw new GitFailure(notCommit, 128);
-  const refs = await matchingRefs(context, start);
-  if (refs.length > 1) throw new GitFailure(`ambiguous object name: '${start}'`, 128);
-  const commit = await commitOf(context, refs[0]?.oid ?? revision.oid);
-  if (commit === undefined) throw new GitFailure(notCommit, 128);
+  const commit = await startCommit(context, start, notCommit);
   if (given === undefined)
     return git.branch({ ...context, ref: branch, object: commit, checkout: true });
   return withIndexLock(context, async () => {
@@ -280,6 +311,18 @@ async function createBranch(context: GitContext, branch: string, given: string |
     await clean(context);
     await createAndCheckout(context, branch, commit);
   });
+}
+
+/** The commit a new branch starts at, resolved once by Waffle's lookup, as native
+ * `create_branch` does, so the ref is written with the commit the command checked. */
+async function startCommit(context: GitContext, start: string, invalid: string) {
+  const revision = await resolveRevision(context, start);
+  if (revision === undefined) throw new GitFailure(invalid, 128);
+  const refs = await matchingRefs(context, start);
+  if (refs.length > 1) throw new GitFailure(`ambiguous object name: '${start}'`, 128);
+  const commit = await commitOf(context, refs[0]?.oid ?? revision.oid);
+  if (commit === undefined) throw new GitFailure(invalid, 128);
+  return commit;
 }
 
 async function requireCommit(context: GitContext, oid: string, name: string) {
