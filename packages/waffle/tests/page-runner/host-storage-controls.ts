@@ -52,7 +52,39 @@ function observePending(operation: Promise<unknown>): () => boolean {
   void operation.then(settle, settle);
   return () => pending;
 }
-async function waitingAllocation(host: HostCase, mode: string): Promise<string> {
+type HeldSettlement =
+  | { status: "fulfilled" }
+  | { status: "rejected"; reason: string; expired: boolean };
+type ControlEvidence = { heldSettlement?: HeldSettlement };
+async function expireHeldOperation<T>(
+  host: HostCase,
+  operation: Promise<T>,
+  evidence: ControlEvidence,
+): Promise<T> {
+  void operation.then(
+    () => {
+      evidence.heldSettlement = { status: "fulfilled" };
+    },
+    (error: unknown) => {
+      evidence.heldSettlement = {
+        status: "rejected",
+        reason: String(error),
+        expired: host.signal.aborted && error === host.signal.reason,
+      };
+    },
+  );
+  try {
+    host.setTimeout(1);
+  } catch (error) {
+    if (!host.signal.aborted || error !== host.signal.reason) throw error;
+  }
+  return operation;
+}
+async function waitingAllocation(
+  host: HostCase,
+  mode: string,
+  evidence: ControlEvidence,
+): Promise<string> {
   // Capture the real registered operation, not a fabricated completion or report.
   await host.script(`const receiver=window.__hostCase, allocate=receiver.allocateDatabase.bind(receiver), task=receiver.task.bind(receiver);
 receiver.allocateDatabase=(operation,name)=>{allocate(operation,name); window.__storageControl.operation=operation;};
@@ -63,11 +95,7 @@ receiver.task=(operation,source)=>{task(operation,source); window.__storageContr
     await host.sleep(10);
   await noConstruction(host);
   check(isPending(), "Host returned before actual allocation ACK");
-  if (mode === "late") {
-    // Expire the body clock once the ledger contains the allocation and the ACK is held.
-    host.setTimeout(1);
-    return allocation;
-  }
+  if (mode === "late") return expireHeldOperation(host, allocation, evidence);
   if (mode === "slot") {
     await rejectedReceiver(
       host,
@@ -90,7 +118,11 @@ receiver.task=(operation,source)=>{task(operation,source); window.__storageContr
   );
   return name;
 }
-async function ordinaryTask(host: HostCase, mode: "slot" | "live"): Promise<void> {
+async function ordinaryTask(
+  host: HostCase,
+  mode: "slot" | "live",
+  evidence: ControlEvidence,
+): Promise<void> {
   const task = host.task(
     "await new Promise(resolve => { window.__storageControl.releaseTask = resolve; });",
   );
@@ -98,10 +130,7 @@ async function ordinaryTask(host: HostCase, mode: "slot" | "live"): Promise<void
   while (!(await host.script("return typeof window.__storageControl.releaseTask === 'function';")))
     await host.sleep(10);
   check(isPending(), "Host returned before the ordinary task completed");
-  if (mode === "live") {
-    host.setTimeout(1);
-    return task;
-  }
+  if (mode === "live") return expireHeldOperation(host, task, evidence);
   await rejectedReceiver(
     host,
     "window.__hostCase.allocateDatabase('ordinary-overlap', 'waffle-workspace')",
@@ -113,14 +142,14 @@ async function ordinaryTask(host: HostCase, mode: "slot" | "live"): Promise<void
     "window.__hostCase.allocateDatabase(window.__storageControl.operation, 'waffle-workspace')",
   );
 }
-async function drive(host: HostCase, mode: string): Promise<unknown> {
+async function drive(host: HostCase, mode: string, evidence: ControlEvidence): Promise<unknown> {
   const name = ["delayed", "slot", "late"].includes(mode)
-    ? await waitingAllocation(host, mode)
+    ? await waitingAllocation(host, mode, evidence)
     : await host.allocateDatabase(ownedPrefix);
   await host.script(
     "window.__storageControl.returned = true; window.__storageControl.returnedAt=performance.timeOrigin+performance.now();",
   );
-  if (mode === "slot" || mode === "live") await ordinaryTask(host, mode);
+  if (mode === "slot" || mode === "live") await ordinaryTask(host, mode, evidence);
   await host.task(`await window.__storageControl.exercise(${JSON.stringify(name)});`);
   const reused = await host.allocateDatabase(ownedPrefix);
   check(reused === name, "Allocation changed exact name");
@@ -209,6 +238,7 @@ export async function hostStorageControl(
   );
   if (!page || !worker) throw new Error("Missing storage host bundles");
   const infra = ["exhausted", "late", "policy", "live", "blocked"].includes(mode);
+  const evidence: ControlEvidence = {};
   const adapter: SuiteAdapter<{ mode: string }> = {
     suite: "host-storage-control",
     inventory: () => [
@@ -225,7 +255,7 @@ export async function hostStorageControl(
         id: "storage",
         label: "storage",
         request: () => ({ mode }),
-        drive: (host) => drive(host, mode),
+        drive: (host) => drive(host, mode, evidence),
       },
     ],
     policy: {
@@ -255,8 +285,20 @@ export async function hostStorageControl(
     },
   );
   checkStorageResult(result, driver, mode, infra);
+  if (mode === "late" || mode === "live")
+    checkHeldOperationTimeout(result.results.storage, mode, evidence.heldSettlement);
 }
-function checkHeldOperationTimeout(outcome: unknown, mode: "late" | "live"): void {
+function checkHeldOperationTimeout(
+  outcome: unknown,
+  mode: "late" | "live",
+  settlement: HeldSettlement | undefined,
+): void {
+  check(
+    settlement?.status === "rejected" &&
+      settlement.expired &&
+      settlement.reason === "Error: Host setup/body timed out",
+    `Expected the held ${mode} operation promise to reject on expiry: ${JSON.stringify(settlement)}`,
+  );
   check(
     record(outcome) &&
       record(outcome.body) &&
@@ -264,6 +306,14 @@ function checkHeldOperationTimeout(outcome: unknown, mode: "late" | "live"): voi
       outcome.body.error === "Error: Host setup/body timed out",
     `Expected the held ${mode} operation to time out: ${JSON.stringify(outcome)}`,
   );
+  if (mode === "late")
+    check(
+      record(outcome.teardown) &&
+        outcome.teardown.status === "pass" &&
+        record(outcome.teardown.result) &&
+        typeof outcome.teardown.result.lateOperation === "string",
+      `Late allocation never reported completion: ${JSON.stringify(outcome.teardown)}`,
+    );
 }
 function checkStorageResult(
   result: Awaited<ReturnType<typeof runPageSuite>>,
@@ -290,7 +340,6 @@ function checkStorageResult(
     record(observed) && observed.sentinelsChecked === 2,
     `Sentinel contents were not verified: ${JSON.stringify(observed)}`,
   );
-  if (mode === "late" || mode === "live") checkHeldOperationTimeout(result.results.storage, mode);
   if (["exhausted", "late", "policy", "live"].includes(mode)) {
     check(
       observed.constructors === 0 &&

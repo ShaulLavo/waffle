@@ -30,6 +30,7 @@ const config = window.__suiteConfiguration;
 const foreign = `host-storage-${config.run}-foreign`;
 const sentinels = [foreign, "waffle-diskfs-waffle-workspace"];
 const allocationRelease = Promise.withResolvers<void>();
+const lateAllocationSettled = Promise.withResolvers<string>();
 let taskEnds = 0;
 let runtime: Runtime | undefined;
 const channelName = `host-storage-${config.run}`;
@@ -143,9 +144,15 @@ async function exercise(name: string): Promise<void> {
 const post = globalThis.fetch.bind(globalThis);
 Reflect.set(globalThis, "fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
   const body = String(init?.body);
-  if (body.includes('"kind":"task-end"')) taskEnds++;
+  const taskEnd = body.includes('"kind":"task-end"');
+  if (taskEnd) taskEnds++;
   const response = await post(input, init);
-  if (!String(init?.body).includes('"kind":"allocation"')) return response;
+  if (HOST_STORAGE_CONTROL === "late" && taskEnd && response.ok && state.ackReceived) {
+    const message: unknown = JSON.parse(body);
+    if (record(message) && message.operation === state.operation && message.status === "pass")
+      lateAllocationSettled.resolve(state.operation);
+  }
+  if (!body.includes('"kind":"allocation"')) return response;
   state.allocationSeen = true;
   state.attempts++;
   if (["delayed", "slot", "late"].includes(HOST_STORAGE_CONTROL) && state.attempts === 1)
@@ -160,9 +167,18 @@ startPage<Request>({
   run: {
     kind: "host",
     async teardown(request) {
-      if (request.mode === "late") allocationRelease.resolve();
+      let lateOperation: string | undefined;
+      if (request.mode === "late") {
+        allocationRelease.resolve();
+        lateOperation = await lateAllocationSettled.promise;
+      }
       // A settled proof is not a physical-shutdown claim for an unfinished owner.
-      return { constructors: state.constructors, opens: state.opens, runtimePresent: !!runtime };
+      return {
+        constructors: state.constructors,
+        opens: state.opens,
+        runtimePresent: !!runtime,
+        lateOperation,
+      };
     },
   },
   finish: async (ledger) => {
