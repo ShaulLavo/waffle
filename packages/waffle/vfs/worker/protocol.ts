@@ -35,7 +35,7 @@ export interface KernelWorkerMountConfig {
   readonly nodev?: boolean;
   readonly opfsPort?: MessagePort;
   /**
-   * Loss reports from the page and retirement confirmation for the Worker behind `opfsPort`.
+   * Loss reports from the page and retirement requests for the Worker behind `opfsPort`.
    * Only a disk opened over `opfsPort` uses it.
    */
   readonly opfsControl?: MessagePort;

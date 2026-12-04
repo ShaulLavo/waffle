@@ -194,7 +194,6 @@ function deriveOpfsWorker(source: WorkerSource | undefined): PageOpfsIo | undefi
     retiring.removeEventListener("error", reportLoss);
     retiring.removeEventListener("messageerror", reportLoss);
     retiring.terminate();
-    control.port1.postMessage("retired");
     control.port1.close();
   };
   const reportLoss = () => {

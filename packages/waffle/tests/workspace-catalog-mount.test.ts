@@ -328,13 +328,11 @@ test("unmount releases an OPFS workspace lock and worker when the disk close rej
 });
 
 test.each([
-  [
-    "page-close-send-error",
-    { result: Errno.EIO, listed: false, heldAfter: false, heldAtTermination: true, stopped: true },
-  ],
+  ["page-close-send-error", { result: Errno.EIO, listed: false, heldAfter: false, stopped: true }],
+  ["page-close-withheld-reply", { result: "ok", listed: false, heldAfter: false, stopped: true }],
   ["kernel-close-loss", { result: Errno.EIO, terminateCalls: 1 }],
 ] as const)(
-  "OPFS close retires its worker exactly once before releasing the lease: %s",
+  "OPFS close retires its worker and releases the lease: %s",
   async (scenario, expected) => {
     const script = fileURLToPath(new URL("./fixtures/opfs-backend-probe.ts", import.meta.url));
     const probe = Bun.spawn([process.execPath, script, scenario], {

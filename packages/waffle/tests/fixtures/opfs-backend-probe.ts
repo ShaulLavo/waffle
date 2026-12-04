@@ -243,8 +243,8 @@ function interceptDiskClose(
   });
 }
 
-async function probePageCloseSendError() {
-  const name = "page-close-send-error";
+async function probePageClose(withholdReply: boolean) {
+  const name = withholdReply ? "page-close-withheld-reply" : "page-close-send-error";
   const lock = `waffle-diskfs-lock-${name}`;
   const fs = new SharedFilesystem({
     storage: "opfs",
@@ -254,26 +254,34 @@ async function probePageCloseSendError() {
   // Capture the in-realm kernel that SharedFilesystem actually launched.
   const kernel = Reflect.get(fs, "kernelWorker") as InstanceType<typeof Kernel>;
   const io = PageWorker.io[0]!;
-  let heldAtTermination: boolean | undefined;
-  io.onTerminate = () => {
-    heldAtTermination = locks.held(lock);
-  };
+  const stopped = Promise.withResolvers<string>();
+  io.onTerminate = () => stopped.resolve("ok");
+  const post = MessagePort.prototype.postMessage;
   try {
     await fs.ready();
     for (const support of fs.mounts.list().slice(1).reverse()) await fs.mounts.unmount(support.id);
-    interceptDiskClose(kernel.kernel, () => {
-      throw new VfsErrnoError(Errno.EIO, "close send failed before reaching the I/O worker");
-    });
+    if (withholdReply) {
+      MessagePort.prototype.postMessage = new Proxy(post, {
+        apply(send, target, args) {
+          if (args[0] === "retired") return;
+          return Reflect.apply(send, target, args);
+        },
+      });
+    } else {
+      interceptDiskClose(kernel.kernel, () => {
+        throw new VfsErrnoError(Errno.EIO, "close send failed before reaching the I/O worker");
+      });
+    }
     const mount = fs.mounts.list()[0]!;
-    const result = await outcome(fs.mounts.unmount(mount.id));
+    const result = await settled(outcome(fs.mounts.unmount(mount.id)), 1_500);
     return {
       result,
       listed: fs.mounts.list().some(({ id }) => id === mount.id),
       heldAfter: locks.held(lock),
-      heldAtTermination,
-      stopped: io.terminated,
+      stopped: (await settled(stopped.promise, 1_500)) === "ok",
     };
   } finally {
+    MessagePort.prototype.postMessage = post;
     await fs.dispose().catch(() => {});
   }
 }
@@ -311,8 +319,13 @@ async function probeLossDuringKernelClose() {
   }
 }
 
-if (process.argv[2] === "page-close-send-error") {
-  console.log(JSON.stringify(await probePageCloseSendError()));
+if (
+  process.argv[2] === "page-close-send-error" ||
+  process.argv[2] === "page-close-withheld-reply"
+) {
+  console.log(
+    JSON.stringify(await probePageClose(process.argv[2] === "page-close-withheld-reply")),
+  );
   process.exit(0);
 }
 if (process.argv[2] === "kernel-close-loss") {

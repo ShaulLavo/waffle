@@ -124,11 +124,11 @@ interface OpfsSyncFileHandle extends FileSystemFileHandle {
 }
 
 /**
- * WebKit can release a closing tab's Web Lock slightly before its storage process finishes closing
- * that tab's `FileSystemSyncAccessHandle`s, so `createSyncAccessHandle()` on `meta` or an extent
- * briefly throws a lock error. Each volume open starts one handoff window; lock errors are retried
- * only inside it, and every later open fails on its first error.
+ * A closing tab or terminated worker can leave native handles busy after its Web Lock is free.
+ * The successor must acquire meta before it can use the volume. Give worker shutdown time to
+ * release meta, then keep the shorter handoff window for the initial extent opens.
  */
+const SYNC_META_HANDOFF_MS = 3_000;
 const SYNC_HANDLE_HANDOFF_MS = 1_000;
 const SYNC_HANDLE_RETRY_MS = 20;
 const SYNC_HANDLE_LOCK_ERRORS = new Set([
@@ -296,8 +296,11 @@ export class OpfsIoWorkerEngine {
     const dir = await disksDir.getDirectoryHandle(dirName, { create });
     // Acquire meta sync handle FIRST (acts as exclusive physical ownership lease, §6.2).
     const metaFile = await dir.getFileHandle("meta", { create });
+    const meta = await openSyncAccessHandle(
+      metaFile as OpfsSyncFileHandle,
+      performance.now() + SYNC_META_HANDOFF_MS,
+    );
     this.handoffDeadline = performance.now() + SYNC_HANDLE_HANDOFF_MS;
-    const meta = await openSyncAccessHandle(metaFile as OpfsSyncFileHandle, this.handoffDeadline);
     this.dirHandle = dir;
     this.metaHandle = meta;
     this.incarnation = incarnation;
