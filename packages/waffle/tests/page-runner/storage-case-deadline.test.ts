@@ -5,6 +5,7 @@ import {
   withStorageTeardown,
 } from "../../testing/storage-case-deadline.js";
 import { BrowserRunnerLifecycle } from "../../testing/browser-runner-lifecycle.js";
+import { navigateTestPage } from "../../testing/browser-navigation.js";
 import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -108,7 +109,7 @@ realBrowserTest(
       const error = await runStorageCase(
         "chromium indexeddb: stalled renderer",
         async () => {
-          await page.goto(server.url.href);
+          await navigateTestPage(page, server.url.href);
           navigated = true;
           return new Promise<never>(() => {});
         },
