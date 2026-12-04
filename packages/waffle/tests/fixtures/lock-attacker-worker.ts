@@ -5,9 +5,14 @@
 interface Order {
   readonly id: number;
   readonly prefix: string;
-  /** `steal` takes and releases at once; `hold` takes and keeps until `release`. */
-  readonly action: "steal" | "hold" | "release";
+  /**
+   * `steal` takes and releases at once; `hold` takes and keeps until `release`; `queue` waits
+   * behind the holder without stealing, until `release`.
+   */
+  readonly action: "steal" | "hold" | "queue" | "release";
   readonly kind: "exit" | "anchor";
+  /** Touch at most this many of the matching locks. */
+  readonly limit?: number;
 }
 
 const kept = new Map<string, () => void>();
@@ -21,9 +26,21 @@ async function attack(order: Order): Promise<string[]> {
   const { held = [] } = await navigator.locks.query();
   const names = held
     .map((lock) => lock.name ?? "")
-    .filter((name) => name.startsWith(order.prefix) && name.includes(`-${order.kind}-`));
+    .filter((name) => name.startsWith(order.prefix) && name.includes(`-${order.kind}-`))
+    .slice(0, order.limit);
+  if (order.action === "queue") {
+    for (const name of names) queue(name);
+    return names;
+  }
   await Promise.all(names.map((name) => take(name, order.action === "hold")));
   return names;
+}
+
+/** A plain request queued behind the holder; it never steals, and leaves on `release`. */
+function queue(name: string): void {
+  const leave = new AbortController();
+  kept.set(name, () => leave.abort());
+  void navigator.locks.request(name, { signal: leave.signal }, () => {}).catch(() => {});
 }
 
 function take(name: string, keep: boolean): Promise<void> {

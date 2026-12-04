@@ -30,6 +30,7 @@ import {
   type KernelWorkerInitConfig,
   type KernelWorkerInitResult,
   type KernelWorkerNotification,
+  type KernelExitLockRequest,
   type KernelWorkerRequest,
   type KernelWorkerResponse,
   type RemoteObjectRef,
@@ -160,9 +161,8 @@ export class VfsWorkerHostClient {
     const watch = new LifetimeWatch(
       locks,
       `waffle-vfs-kernel-${crypto.randomUUID()}`,
-      async (names) => {
-        await this.request({ type: "holdExitLock", ...names }, [], undefined, true);
-      },
+      (arm, received) =>
+        this.request({ type: "holdExitLock", ...arm }, [], received, true) as Promise<string>,
       () => this.fail(new VfsOwnerLostError("VFS Kernel Worker exited")),
     );
     this.exitWatch = watch;
@@ -750,7 +750,7 @@ export class VfsWorkerHostClient {
 
   /** `ungated` sends at once, ahead of messages still waiting on the exit-lock request. */
   private request(
-    body: DistributiveOmit<KernelWorkerRequest, "id">,
+    body: DistributiveOmit<KernelWorkerRequest | KernelExitLockRequest, "id">,
     transfer: Transferable[],
     onPart: PendingRequest["onPart"],
     ungated: boolean,

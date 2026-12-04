@@ -21,7 +21,12 @@ export type SilentExitCase =
   | "guestStealsExitLock"
   | "guestHoldsExitLock"
   | "guestStealsAnchor"
-  | "guestStealsBoth";
+  | "guestStealsBoth"
+  | "exitDuringExitLockRearm"
+  | "exitDuringAnchorRearm"
+  | "exitWhileGuestQueues"
+  | "exitWhileGuestKeepsExitLock"
+  | "boundedAfterSteals";
 
 function outcome(promise: Promise<unknown>): Promise<string> {
   const settled = promise.then(
@@ -72,7 +77,11 @@ async function exitDuringStartup(): Promise<SilentExitReport> {
 }
 
 interface Guest {
-  order(action: "steal" | "hold" | "release", kind: "exit" | "anchor"): Promise<string[]>;
+  order(
+    action: "steal" | "hold" | "queue" | "release",
+    kind: "exit" | "anchor",
+    limit?: number,
+  ): Promise<string[]>;
   stop(): void;
 }
 
@@ -85,26 +94,31 @@ function attacker(): Guest {
     replies.delete(event.data.id);
   };
   return {
-    order: (action, kind) =>
+    order: (action, kind, limit) =>
       new Promise((resolve) => {
         const id = nextId++;
         replies.set(id, resolve);
-        worker.postMessage({ id, prefix: LOCK_PREFIX, action, kind });
+        worker.postMessage({ id, prefix: LOCK_PREFIX, action, kind, limit });
       }),
     stop: () => worker.terminate(),
   };
 }
 
-/** Wait until the kernel holds a `kind` lock the guest did not touch: the page re-armed. */
-async function rearmed(kind: "exit" | "anchor", touched: readonly string[]): Promise<boolean> {
+/**
+ * Wait until the page re-armed: the kernel holds an exit lock the guest did not touch, and the page
+ * holds two anchors with a request queued on each. Later answers then follow the arm's receipt.
+ */
+async function rearmed(touched: readonly string[]): Promise<boolean> {
   const deadline = performance.now() + HANG_CAP_MS;
+  const ours = (kind: string) => (lock: LockInfo) => {
+    const name = lock.name ?? "";
+    return name.startsWith(LOCK_PREFIX) && name.includes(`-${kind}-`) && !touched.includes(name);
+  };
   while (performance.now() < deadline) {
-    const { held = [] } = await navigator.locks.query();
-    const fresh = held.some((lock) => {
-      const name = lock.name ?? "";
-      return name.startsWith(LOCK_PREFIX) && name.includes(`-${kind}-`) && !touched.includes(name);
-    });
-    if (fresh) return true;
+    const { held = [], pending = [] } = await navigator.locks.query();
+    const anchors = held.filter(ours("anchor"));
+    const queued = anchors.every((anchor) => pending.some((lock) => lock.name === anchor.name));
+    if (held.some(ours("exit")) && anchors.length === 2 && queued) return true;
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
   return false;
@@ -116,7 +130,6 @@ async function rearmed(kind: "exit" | "anchor", touched: readonly string[]): Pro
  */
 async function guestAttack(
   attack: (guest: Guest, fs: SharedFilesystem, calls: string[]) => Promise<string[]>,
-  kind: "exit" | "anchor",
 ): Promise<SilentExitReport> {
   const fs = openFilesystem();
   await fs.ready();
@@ -125,7 +138,7 @@ async function guestAttack(
     const calls: string[] = [];
     const touched = await attack(guest, fs, calls);
     calls.push(touched.length > 0 ? "touched" : "touched nothing");
-    calls.push((await rearmed(kind, touched)) ? "rearmed" : "not rearmed");
+    calls.push((await rearmed(touched)) ? "rearmed" : "not rearmed");
     calls.push(await outcome(fs.stat("/")));
     calls.push(fs.state.status);
     calls.push(await outcome(fs.stat("/exit-silently")));
@@ -135,11 +148,59 @@ async function guestAttack(
   }
 }
 
+/**
+ * Rejects with the filesystem's error once it fails. `#rearm` kernels exit on the page's own
+ * re-arm, which no request can wait on.
+ */
+async function failure(fs: SharedFilesystem): Promise<never> {
+  while (fs.state.status !== "failed") await new Promise((resolve) => setTimeout(resolve, 20));
+  throw fs.state.error ?? new Error("failed without an error");
+}
+
+/**
+ * A guest acts on the kernel's locks, then the kernel exits on its own. Calls: the attack touched
+ * a lock, then the exit's outcome.
+ */
+async function exitAfterAttack(
+  hash: string,
+  attack: (guest: Guest) => Promise<string[]>,
+  exit: (fs: SharedFilesystem) => Promise<unknown> = failure,
+): Promise<SilentExitReport> {
+  const fs = openFilesystem(hash);
+  await fs.ready();
+  const guest = attacker();
+  try {
+    const touched = await attack(guest);
+    const calls = [touched.length > 0 ? "touched" : "touched nothing"];
+    calls.push(await outcome(exit(fs)));
+    await guest.order("release", "exit");
+    return await report(fs, calls);
+  } finally {
+    guest.stop();
+  }
+}
+
+/** Held and queued kernel locks, by kind, once the page has settled after an attack. */
+async function settledLocks(bound: number): Promise<string> {
+  const deadline = performance.now() + HANG_CAP_MS;
+  let counts = "";
+  while (performance.now() < deadline) {
+    const { held = [], pending = [] } = await navigator.locks.query();
+    const ours = (lock: LockInfo) => (lock.name ?? "").startsWith(LOCK_PREFIX);
+    const heldCount = held.filter(ours).length;
+    const pendingCount = pending.filter(ours).length;
+    counts = `held ${heldCount}, pending ${pendingCount}`;
+    if (heldCount <= bound && pendingCount <= bound) return `bounded (${counts})`;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  return `unbounded (${counts})`;
+}
+
 const cases: Record<SilentExitCase, () => Promise<SilentExitReport>> = {
   exitWhileRequestsPend,
   exitDuringDispose,
   exitDuringStartup,
-  guestStealsExitLock: () => guestAttack((guest) => guest.order("steal", "exit"), "exit"),
+  guestStealsExitLock: () => guestAttack((guest) => guest.order("steal", "exit")),
   // Held, the stolen lock keeps the page waiting; released, the page re-checks and re-arms.
   guestHoldsExitLock: () =>
     guestAttack(async (guest, fs, calls) => {
@@ -148,8 +209,8 @@ const cases: Record<SilentExitCase, () => Promise<SilentExitReport>> = {
       calls.push(fs.state.status);
       await guest.order("release", "exit");
       return touched;
-    }, "exit"),
-  guestStealsAnchor: () => guestAttack((guest) => guest.order("steal", "anchor"), "anchor"),
+    }),
+  guestStealsAnchor: () => guestAttack((guest) => guest.order("steal", "anchor")),
   // Both stolen back to back, repeatedly, to race the page's re-check against its anchor loss.
   guestStealsBoth: () =>
     guestAttack(async (guest) => {
@@ -162,7 +223,44 @@ const cases: Record<SilentExitCase, () => Promise<SilentExitReport>> = {
         touched = touched.concat(anchors, exits);
       }
       return touched;
-    }, "exit"),
+    }),
+  // The exit lock is stolen and released, so the page re-arms; the kernel exits instead of
+  // answering. The old waiter is spent, so the backstop proves the exit.
+  exitDuringExitLockRearm: () => exitAfterAttack("#rearm", (guest) => guest.order("steal", "exit")),
+  // One anchor is stolen, so the page re-arms; the kernel exits instead of answering. The old
+  // exit waiter still watches and the other anchor still proves it.
+  exitDuringAnchorRearm: () =>
+    exitAfterAttack("#rearm", (guest) => guest.order("steal", "anchor", 1)),
+  // A guest queues its own requests on the anchors; the kernel's absence is still the proof.
+  exitWhileGuestQueues: () =>
+    exitAfterAttack(
+      "",
+      (guest) => guest.order("queue", "anchor"),
+      (fs) => fs.stat("/exit-silently"),
+    ),
+  // A guest keeps the stolen exit lock, so no hint can come; the backstop still proves the exit.
+  exitWhileGuestKeepsExitLock: () =>
+    exitAfterAttack(
+      "",
+      (guest) => guest.order("hold", "exit"),
+      (fs) => fs.stat("/exit-silently"),
+    ),
+  // Many steals leave at most the steady pair: two anchors and one exit lock held, the kernel's
+  // two anchor requests and the page's exit waiter queued.
+  boundedAfterSteals: () =>
+    guestAttack(async (guest, _fs, calls) => {
+      let touched: string[] = [];
+      for (let round = 0; round < 25; round++) {
+        const [anchors, exits] = await Promise.all([
+          guest.order("steal", "anchor", 1),
+          guest.order("steal", "exit"),
+        ]);
+        touched = touched.concat(anchors, exits);
+      }
+      await rearmed(touched);
+      calls.push(await settledLocks(3));
+      return touched;
+    }),
 };
 
 /** @browserEntry Run one silent-exit case against the real kernel Worker. */

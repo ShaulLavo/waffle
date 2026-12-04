@@ -1,6 +1,6 @@
 import { decodePathBytes } from "../../core/path-bytes.js";
-import { LifetimeLockHolder } from "../../core/lifetime-lock.js";
 import { bytesEqual, concatBytes, encodeBytePath } from "../bytes.js";
+import { admitAfterExitLock } from "./exit-lock.js";
 import { DevfsDriver } from "../devfs.js";
 import { DiskfsDriver } from "../diskfs/engine.js";
 import { workspaceDatabaseName } from "../diskfs/workspace-database.js";
@@ -109,7 +109,6 @@ const UNJOINED_REQUESTS: ReadonlySet<KernelWorkerRequest["type"]> = new Set([
   "drain",
   "dispose",
   "cancelLockWaits",
-  "holdExitLock",
 ]);
 
 function bytePathText(path: BytePath): string {
@@ -163,8 +162,6 @@ export class VfsKernelWorkerHost {
    * lock, at startup or in a later `mounts.mount`, so disposal never joins one.
    */
   private readonly lifetime = new AbortController();
-  /** The exit lock pair the page watches this Worker through (core/lifetime-lock.ts). */
-  private readonly exitLocks = new LifetimeLockHolder();
   /** Aborted when a takeover starts; renewed when that takeover fails and the runtime stays. */
   private takeoverLockWaits = new AbortController();
   private takeover: WorkspaceTakeover | undefined;
@@ -272,13 +269,6 @@ export class VfsKernelWorkerHost {
 
   private async dispatchRequest(req: KernelWorkerRequest, port: number): Promise<HandledRequest> {
     this.spawns.admit(port, req.type);
-    // The pair is taken synchronously on receipt. Nothing else runs until it is held, so the
-    // page is watching before this Worker does anything else.
-    if (req.type === "holdExitLock") {
-      await this.exitLocks.hold({ exit: req.exit, anchor: req.anchor });
-      return ok(req.id);
-    }
-    if (this.exitLocks.arming) await this.exitLocks.arming;
     if (req.type === "init") {
       this.initPromise = this.init(req.config);
       await this.initPromise;
@@ -1689,12 +1679,11 @@ export function installVfsKernelWorker(scope: WorkerMessageScope): VfsKernelWork
   const post = (response: KernelWorkerResponse, transfer?: Transferable[]) => {
     scope.postMessage(response, transfer ?? []);
   };
-  scope.onmessage = (event: MessageEvent) => {
-    const req = event.data as KernelWorkerRequest;
+  scope.onmessage = admitAfterExitLock(post, (req) => {
     void host
       .handleRequest(req, 0, (handled) => postPageReply(post, req, handled))
       .catch(reportPageReplyFailure);
-  };
+  });
   return host;
 }
 

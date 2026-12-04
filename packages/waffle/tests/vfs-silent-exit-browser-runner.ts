@@ -25,6 +25,23 @@ const expected: Record<SilentExitCase, SilentExitReport> = {
   },
   guestStealsAnchor: { calls: afterAttack, ...failedThenDisposed, ...disposedCleanly },
   guestStealsBoth: { calls: afterAttack, ...failedThenDisposed, ...disposedCleanly },
+  exitDuringExitLockRearm: {
+    calls: ["touched", EXITED],
+    ...failedThenDisposed,
+    ...disposedCleanly,
+  },
+  exitDuringAnchorRearm: { calls: ["touched", EXITED], ...failedThenDisposed, ...disposedCleanly },
+  exitWhileGuestQueues: { calls: ["touched", EXITED], ...failedThenDisposed, ...disposedCleanly },
+  exitWhileGuestKeepsExitLock: {
+    calls: ["touched", EXITED],
+    ...failedThenDisposed,
+    ...disposedCleanly,
+  },
+  boundedAfterSteals: {
+    calls: ["bounded (held 3, pending 3)"].concat(afterAttack),
+    ...failedThenDisposed,
+    ...disposedCleanly,
+  },
 };
 
 function run(page: Page, name: SilentExitCase): Promise<SilentExitReport> {
