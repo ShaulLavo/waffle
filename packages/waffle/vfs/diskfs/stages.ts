@@ -91,6 +91,12 @@ export interface DiskfsStageHost {
   putInode(node: DiskInode): Promise<void>;
   attachEntry(parent: DiskInode, name: Uint8Array, child: DiskInode): Promise<bigint>;
   detachEntry(parent: DiskInode, name: Uint8Array, targetIno: InodeId): Promise<DiskInode>;
+  replaceEntry(
+    parent: DiskInode,
+    name: Uint8Array,
+    oldIno: InodeId,
+    child: DiskInode,
+  ): Promise<{ readonly entrySeq: bigint; readonly replaced: DiskInode }>;
   isInodePinned(ino: InodeId): boolean;
   beginReclaimingDir(ino: InodeId): boolean;
   endReclaimingDir(ino: InodeId): void;
@@ -400,11 +406,10 @@ async function applyStageCommitMutations(
   node.metadataVersion++;
   node.verifiedDigest = stage.contentHash.digest();
 
-  if (existingRaw) {
-    await host.detachEntry(parent, name, decodeDirEntry(existingRaw).targetIno);
-  }
   await host.putInode(node);
-  const entrySeq = await host.attachEntry(parent, name, node);
+  const entrySeq = existingRaw
+    ? (await host.replaceEntry(parent, name, decodeDirEntry(existingRaw).targetIno, node)).entrySeq
+    : await host.attachEntry(parent, name, node);
   host.roots.stages = await host.btree.delete(
     host.roots.stages,
     encodeU64Key(KeyTag.STAGE, stage.stageId),

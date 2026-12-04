@@ -561,9 +561,6 @@ export async function applyDiskfsReplaceSymlinkWithReceipt(
   if (existingRaw && decodeDirEntry(existingRaw).kind === "directory") {
     throw new VfsErrnoError(Errno.EISDIR, "Cannot replace directory with symlink");
   }
-  if (existingRaw) {
-    await host.detachEntry(parent, name, decodeDirEntry(existingRaw).targetIno);
-  }
   const now = nowNs();
   const ino = host.allocIno();
   const node: DiskInode = {
@@ -587,7 +584,9 @@ export async function applyDiskfsReplaceSymlinkWithReceipt(
     inlineData: new Uint8Array(targetBytes),
   };
   await host.putInode(node);
-  const entrySeq = await host.attachEntry(parent, name, node);
+  const entrySeq = existingRaw
+    ? (await host.replaceEntry(parent, name, decodeDirEntry(existingRaw).targetIno, node)).entrySeq
+    : await host.attachEntry(parent, name, node);
   const mutSeq = host.nextMutationSeq();
   const rec = host.toRecord(node);
   const entryVersion = appendLinkChainTag(

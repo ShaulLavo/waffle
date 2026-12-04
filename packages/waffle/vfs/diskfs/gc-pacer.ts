@@ -188,6 +188,11 @@ export class ReadEpochs {
     return bucket;
   }
 
+  /** True while any read is in flight, whichever epoch it entered. */
+  get busy(): boolean {
+    return this.active[0]! + this.active[1]! > 0;
+  }
+
   exit(bucket: number): void {
     this.active[bucket]!--;
     if (this.active[bucket] !== 0 || bucket === (this.epoch & 1)) return;

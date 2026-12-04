@@ -51,6 +51,14 @@ export interface DiskfsMutationHost {
   putInode(node: DiskInode): Promise<void>;
   attachEntry(parent: DiskInode, name: Uint8Array, child: DiskInode): Promise<bigint>;
   detachEntry(parent: DiskInode, name: Uint8Array, targetIno: InodeId): Promise<DiskInode>;
+  replaceEntry(
+    parent: DiskInode,
+    name: Uint8Array,
+    oldIno: InodeId,
+    child: DiskInode,
+  ): Promise<{ readonly entrySeq: bigint; readonly replaced: DiskInode }>;
+  /** Drop the link a repointed entry gave `ino`; reclaim or orphan it at zero links. */
+  releaseEntryTarget(parent: InodeId, ino: InodeId): Promise<DiskInode>;
   allocateDataBlock(bytes: Uint8Array, owned?: boolean): Promise<PhysicalRef>;
   readDataBlock(ref: PhysicalRef): Promise<Uint8Array>;
   getDirectoryParent(ino: InodeId): Promise<ParentLink | undefined>;
@@ -246,25 +254,22 @@ async function applyReplaceSymlink(
   );
   if (tx.exclusive && existingRaw) throw new VfsErrnoError(Errno.EEXIST, "Entry already exists");
   if (tx.expectEntry) await host.assertFullEntryVersion(tx.parent, existingRaw, tx.expectEntry);
-  let replacedRecord: InodeRecord | undefined;
-  if (existingRaw) {
-    const existing = decodeDirEntry(existingRaw);
-    if (existing.kind === "directory") {
-      throw new VfsErrnoError(Errno.EISDIR, "Cannot replace directory with symlink");
-    }
-    const prev = await host.detachEntry(parent, tx.name, existing.targetIno);
-    replacedRecord = host.toRecord(prev);
+  const existing = existingRaw ? decodeDirEntry(existingRaw) : undefined;
+  if (existing?.kind === "directory") {
+    throw new VfsErrnoError(Errno.EISDIR, "Cannot replace directory with symlink");
   }
   const node = makeSymlinkInode(host, tx.target, tx.uid, tx.gid);
   await host.putInode(node);
-  const entrySeq = await host.attachEntry(parent, tx.name, node);
+  const installed = existing
+    ? await host.replaceEntry(parent, tx.name, existing.targetIno, node)
+    : { entrySeq: await host.attachEntry(parent, tx.name, node), replaced: undefined };
   const seq = host.nextMutationSeq();
   host.markDirty();
   return {
     mutationSeq: seq,
     inode: host.toRecord(node),
-    entryVersion: host.formatEntryVersion(tx.parent, entrySeq),
-    replacedInode: replacedRecord,
+    entryVersion: host.formatEntryVersion(tx.parent, installed.entrySeq),
+    replacedInode: installed.replaced && host.toRecord(installed.replaced),
   };
 }
 
@@ -403,19 +408,11 @@ async function applyRename(
   ) {
     throw new VfsErrnoError(Errno.EINVAL, "Cannot move directory into its own descendant");
   }
-  const replacedRecord = dstEntry
-    ? await validateAndDetachRenameDest(host, srcNode, toParent, tx.toName, dstEntry)
-    : undefined;
+  if (dstEntry) await assertRenameDestReplaceable(host, srcNode, dstEntry);
 
   const now = nowNs();
-  host.roots.dirEntries = await host.btree.delete(
-    host.roots.dirEntries,
-    encodeDirEntryKey(fromParent.ino, tx.fromName),
-  );
-  host.roots.reverseLinks = await host.btree.delete(
-    host.roots.reverseLinks,
-    encodeReverseLinkKey(srcNode.ino, fromParent.ino, tx.fromName),
-  );
+  // Install the destination before removing the source. Over an existing entry that is one put, as
+  // in Linux's `d_move`, so a concurrent lookup sees the old target or the new one, never ENOENT.
   host.roots.dirEntries = await host.btree.put(
     host.roots.dirEntries,
     encodeDirEntryKey(toParent.ino, tx.toName),
@@ -425,52 +422,65 @@ async function applyRename(
       kind: srcNode.kind,
     }),
   );
+  if (dstEntry) {
+    host.roots.reverseLinks = await host.btree.delete(
+      host.roots.reverseLinks,
+      encodeReverseLinkKey(dstEntry.targetIno, toParent.ino, tx.toName),
+    );
+  }
   host.roots.reverseLinks = await host.btree.put(
     host.roots.reverseLinks,
     encodeReverseLinkKey(srcNode.ino, toParent.ino, tx.toName),
     new Uint8Array(0),
+  );
+  host.roots.dirEntries = await host.btree.delete(
+    host.roots.dirEntries,
+    encodeDirEntryKey(fromParent.ino, tx.fromName),
+  );
+  host.roots.reverseLinks = await host.btree.delete(
+    host.roots.reverseLinks,
+    encodeReverseLinkKey(srcNode.ino, fromParent.ino, tx.fromName),
   );
 
   if (srcNode.kind === "directory" && fromParent.ino !== toParent.ino) {
     fromParent.nlink = fromParent.nlink > 0n ? fromParent.nlink - 1n : 0n;
     toParent.nlink++;
   }
+  if (dstEntry?.kind === "directory" && toParent.nlink > 0n) toParent.nlink--;
+  const replaced = dstEntry
+    ? await host.releaseEntryTarget(toParent.ino, dstEntry.targetIno)
+    : undefined;
   await touchParentsAndNode(host, fromParent, toParent, srcNode, now);
   const seq = host.nextMutationSeq();
   host.markDirty();
   return {
     mutationSeq: seq,
     inode: host.toRecord(srcNode),
-    replacedInode: replacedRecord,
+    replacedInode: replaced && host.toRecord(replaced),
   };
 }
 
-async function validateAndDetachRenameDest(
+async function assertRenameDestReplaceable(
   host: DiskfsMutationHost,
   srcNode: DiskInode,
-  toParent: DiskInode,
-  toName: Uint8Array,
   dstEntry: { readonly targetIno: bigint; readonly kind: DiskInode["kind"] },
-): Promise<InodeRecord> {
+): Promise<void> {
   if (srcNode.kind === "directory" && dstEntry.kind !== "directory") {
     throw new VfsErrnoError(Errno.ENOTDIR, "Cannot replace non-directory with directory");
   }
   if (srcNode.kind !== "directory" && dstEntry.kind === "directory") {
     throw new VfsErrnoError(Errno.EISDIR, "Cannot replace directory with non-directory");
   }
-  if (dstEntry.kind === "directory") {
-    const dstKids = await host.btree.scanPrefix(
-      host.roots.dirEntries,
-      encodeDirEntryPrefix(dstEntry.targetIno),
-      undefined,
-      1,
-    );
-    if (dstKids.length > 0) {
-      throw new VfsErrnoError(Errno.ENOTEMPTY, "Destination directory not empty");
-    }
+  if (dstEntry.kind !== "directory") return;
+  const dstKids = await host.btree.scanPrefix(
+    host.roots.dirEntries,
+    encodeDirEntryPrefix(dstEntry.targetIno),
+    undefined,
+    1,
+  );
+  if (dstKids.length > 0) {
+    throw new VfsErrnoError(Errno.ENOTEMPTY, "Destination directory not empty");
   }
-  const prev = await host.detachEntry(toParent, toName, dstEntry.targetIno);
-  return host.toRecord(prev);
 }
 
 async function applyRenameExchange(

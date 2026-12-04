@@ -93,6 +93,8 @@ import {
   readDiskFileRange,
   readDiskParentLinks,
   readDiskRawBlock,
+  releaseDiskDirEntryTarget,
+  replaceDiskDirEntry,
   warmDiskMetadataTrees,
   type DiskDirEntryHost,
   type DiskReadHelperHost,
@@ -407,13 +409,14 @@ export class DiskfsDriver implements FilesystemDriver {
     directory: InodeId,
     name: Uint8Array,
   ): Promise<LookupResult | undefined> {
+    // One snapshot for the entry and its inode: a rename between the two may free the old target.
+    const { dirEntries, inodes } = this.roots;
     return this.reads.run(async () => {
       const dir = await this.requireDirectoryReadOnly(directory);
-      const key = encodeDirEntryKey(dir.ino, name);
-      const raw = await this.btree.getRaw(this.roots.dirEntries, key);
+      const raw = await this.btree.getRaw(dirEntries, encodeDirEntryKey(dir.ino, name));
       if (!raw) return undefined;
       const entry = decodeDirEntry(raw);
-      const target = await this.requireInodeReadOnly(entry.targetIno);
+      const target = await this.requireInodeReadOnly(entry.targetIno, inodes);
       return {
         inode: this.toRecord(target),
         entryVersion: this.formatEntryVersion(dir.ino, entry.entryVersion),
@@ -512,8 +515,7 @@ export class DiskfsDriver implements FilesystemDriver {
       requireInode: (ino) => this.requireInode(ino),
       requireDirectory: (ino) => this.requireDirectory(ino),
       putInode: (node) => this.putInode(node),
-      attachEntry: (parent, name, child) => this.attachEntry(parent, name, child),
-      detachEntry: (parent, name, targetIno) => this.detachEntry(parent, name, targetIno),
+      ...this.dirEntryOps(),
       allocateDataBlock: (bytes, owned) => this.allocateDataBlock(bytes, owned),
       readDataBlock: (ref) => this.readDataBlock(ref),
       getDirectoryParent: (ino) => this.getDirectoryParent(ino),
@@ -765,8 +767,7 @@ export class DiskfsDriver implements FilesystemDriver {
       requireInode: (ino) => this.requireInode(ino),
       requireDirectory: (ino) => this.requireDirectory(ino),
       putInode: (node) => this.putInode(node),
-      attachEntry: (parent, name, child) => this.attachEntry(parent, name, child),
-      detachEntry: (parent, name, targetIno) => this.detachEntry(parent, name, targetIno),
+      ...this.dirEntryOps(),
       isInodePinned: (ino) => (this.openRefs.get(ino) ?? 0) > 0 || this.hasActiveRevision(ino),
       beginReclaimingDir: (ino) => {
         if ((this.openRefs.get(ino) ?? 0) > 0 || this.hasActiveRevision(ino)) return false;
@@ -1311,10 +1312,12 @@ export class DiskfsDriver implements FilesystemDriver {
     );
   }
 
+  /** A read in flight may walk an older root through this page; rewriting it would fail that read. */
   private canUpdatePendingNodeInPlace(pbn: bigint): boolean {
     return (
       !this.inCommit &&
       this.revisions.size === 0 &&
+      !this.reads.busy &&
       this.pendingBlocks.has(pbn) &&
       !this.frozenPbns.has(pbn)
     );
@@ -1617,8 +1620,8 @@ export class DiskfsDriver implements FilesystemDriver {
     this.inodeCache.remember(node);
   }
 
-  private async requireInodeReadOnly(ino: InodeId): Promise<DiskInode> {
-    const node = await this.inodeCache.load(this.btree, this.roots.inodes, ino);
+  private async requireInodeReadOnly(ino: InodeId, root = this.roots.inodes): Promise<DiskInode> {
+    const node = await this.inodeCache.load(this.btree, root, ino);
     if (!node) throw new VfsErrnoError(Errno.ENOENT, "Inode does not exist");
     return node;
   }
@@ -1676,23 +1679,26 @@ export class DiskfsDriver implements FilesystemDriver {
         this.openOrphanCount++;
         this.scheduleOrphanReclaim(ino);
       },
+      noteUnlinked: (child, parent) => {
+        if (child.kind === "directory" && this.openRefs.has(child.ino)) {
+          this.removedDirParents.set(child.ino, parent);
+        }
+      },
     };
   }
 
-  private attachEntry(parent: DiskInode, name: Uint8Array, child: DiskInode): Promise<bigint> {
-    return attachDiskDirEntry(this.dirEntryHost(), parent, name, child);
-  }
-
-  private async detachEntry(
-    parent: DiskInode,
-    name: Uint8Array,
-    targetIno: InodeId,
-  ): Promise<DiskInode> {
-    const child = await detachDiskDirEntry(this.dirEntryHost(), parent, name, targetIno);
-    if (child.kind === "directory" && this.openRefs.has(child.ino)) {
-      this.removedDirParents.set(child.ino, parent.ino);
-    }
-    return child;
+  /** Directory entry edits shared by mutations and stage commits, each on the current roots. */
+  private dirEntryOps() {
+    return {
+      attachEntry: (parent: DiskInode, name: Uint8Array, child: DiskInode) =>
+        attachDiskDirEntry(this.dirEntryHost(), parent, name, child),
+      detachEntry: (parent: DiskInode, name: Uint8Array, ino: InodeId) =>
+        detachDiskDirEntry(this.dirEntryHost(), parent, name, ino),
+      replaceEntry: (parent: DiskInode, name: Uint8Array, ino: InodeId, child: DiskInode) =>
+        replaceDiskDirEntry(this.dirEntryHost(), parent, name, ino, child),
+      releaseEntryTarget: (parent: InodeId, ino: InodeId) =>
+        releaseDiskDirEntryTarget(this.dirEntryHost(), parent, ino),
+    };
   }
 
   private async reclaimOpenOrphanIfDead(ino: InodeId): Promise<void> {
