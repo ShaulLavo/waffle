@@ -15,6 +15,8 @@ export interface GitContext {
   readonly fs: GitFilesystem;
   readonly dir: string;
   readonly invocation: GitInvocation;
+  /** isomorphic-git's cache for one command, so each packfile is parsed once. */
+  readonly cache: object;
 }
 
 export function options(

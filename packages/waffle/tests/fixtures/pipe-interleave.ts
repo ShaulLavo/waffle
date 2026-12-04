@@ -1,4 +1,5 @@
 import * as production from "../../proc/pipes.js";
+import { RING_HEADER } from "../../proc/pipe/ring.js";
 import { isolatedPipes } from "./pipes-intrinsics.ts";
 
 /** Every named pipe step boundary, in the order an operation reaches them. */
@@ -123,7 +124,7 @@ export function auditPipePages(handle: production.PipeEndpointHandle): string[] 
   const kinds: Kind[] = [
     {
       name: "byte",
-      entries: (index) => new BigInt64Array(buffer, ring(index) + 40, layout.pages),
+      entries: (index) => new BigInt64Array(buffer, ring(index) + RING_HEADER, layout.pages),
       unit: layout.pageBytes,
       span: capacity,
       bits: 32,
@@ -133,7 +134,7 @@ export function auditPipePages(handle: production.PipeEndpointHandle): string[] 
     {
       name: "record",
       entries: (index) =>
-        new BigInt64Array(buffer, ring(index) + 40 + 8 * layout.pages, layout.recordPages),
+        new BigInt64Array(buffer, ring(index) + RING_HEADER + 8 * layout.pages, layout.recordPages),
       unit: layout.recordPage,
       span: layout.recordPage * layout.recordPages,
       bits: 29,

@@ -260,6 +260,7 @@ test("a queued remove refuses the mount and stays retryable after its deletion f
 test("a database listing that rejects still mounts a published workspace", async () => {
   const { idb } = withBrowserStorage();
   const { id } = await createBrowserWorkspacesApi().create({ name: "listed" });
+  expect(id).toHaveLength(36);
   overrideIndexedDb(idb, {
     databases: () => Promise.reject(new DOMException("listing refused", "UnknownError")),
   });
@@ -278,6 +279,15 @@ test("a database listing that rejects still mounts a published workspace", async
   });
   cleanup.push(() => named.dispose());
   await named.ready();
+  expect(named.mounts.list()[0]?.volume).toBe(`diskfs:${id}`);
+  const decode = new TextDecoder();
+  expect(named.mounts.list().map(({ at }) => decode.decode(at))).toEqual([
+    "/",
+    "/tmp",
+    "/run",
+    "/proc",
+    "/dev",
+  ]);
   expect(await named.readText("/kept.txt")).toBe("kept");
 });
 

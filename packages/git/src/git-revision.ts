@@ -20,7 +20,7 @@ export async function gitRevParse(
   const dir = await findRoot(fs, cwd);
   if (dir === null)
     return fatal(invocation, "not a git repository (or any of the parent directories): .git");
-  const context = { fs, dir, invocation };
+  const context = { fs, dir, invocation, cache: {} };
   const query = parseQuery(args);
   const gitdir = absolute(dir, ".git");
   const metadata = cwd === gitdir || cwd.startsWith(`${gitdir}/`);

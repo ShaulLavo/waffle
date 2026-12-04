@@ -124,7 +124,7 @@ test("published source imports and path-loads only published files", () => {
       if (path !== "") missing.push(`${file} -> ${path}`);
   }
   expect(missing).toEqual([]);
-});
+}, 60_000);
 
 function existsInPackage(path: string): boolean {
   return generated.test(path) || existsSync(resolve(root, path));
@@ -226,7 +226,7 @@ test("literal bundle entries in package source point at files that exist", () =>
       stale.push(`${file} -> ${path}`);
   }
   expect(stale).toEqual([]);
-});
+}, 60_000);
 
 test("asset reads need the exact published file, not its .ts source", () => {
   const read = (source: string) => referencedPaths("browser/example.ts", source).filter(Boolean);

@@ -260,7 +260,7 @@ async function runBrowser(
     );
   } finally {
     await closeBrowserContext(lifecycle, context, Boolean(profile));
-    if (profile) await lifecycle.removeDirectory(profile);
+    if (profile && context) await lifecycle.removeDirectory(profile);
     await lifecycle.closeBrowser(browser);
     if (previousTmp === undefined) delete process.env.TMPDIR;
     else process.env.TMPDIR = previousTmp;

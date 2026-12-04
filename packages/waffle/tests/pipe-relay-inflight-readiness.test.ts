@@ -264,10 +264,12 @@ test("attaching a pipe buffer from another layout version names both versions", 
   expect(stamped >>> 16).toBe(0x5750);
   const bytes = handle.buffer.byteLength;
   const remedy = "Use the same @waffle-os/runtime version for the host and every bundled worker.";
-  Atomics.store(word, 0, (stamped & ~0xffff) | 3);
-  const newer = `pipe buffer has layout version 3 and ${bytes} bytes, but this @waffle-os/runtime expects pipe layout version ${stamped & 0xffff} and ${bytes} bytes. ${remedy}`;
-  expect(() => pipes.attachPipeEndpoint(handle)).toThrow(newer);
-  expect(() => new pipes.PipeController({ relay: "manual" }, handle)).toThrow(newer);
+  const expectedVersion = stamped & 0xffff;
+  const oldVersion = expectedVersion - 1;
+  Atomics.store(word, 0, (stamped & ~0xffff) | oldVersion);
+  const mismatch = `pipe buffer has layout version ${oldVersion} and ${bytes} bytes, but this @waffle-os/runtime expects pipe layout version ${expectedVersion} and ${bytes} bytes. ${remedy}`;
+  expect(() => pipes.attachPipeEndpoint(handle)).toThrow(mismatch);
+  expect(() => new pipes.PipeController({ relay: "manual" }, handle)).toThrow(mismatch);
   // The unversioned 40-byte header kept ring 0's first words here.
   Atomics.store(word, 0, 0);
   expect(() => pipes.attachPipeEndpoint(handle)).toThrow(

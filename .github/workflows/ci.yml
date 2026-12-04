@@ -234,6 +234,7 @@ jobs:
               - "packages/waffle/**"
               - "packages/base/**"
             programs:
+              - ".github/actions/program-source-archive-fixtures/**"
               - ".github/actions/rust-build-cache/action.yml"
               - ".github/workflows/ci.yml"
               - ".github/actions/release-downloads/**"
@@ -256,6 +257,7 @@ jobs:
               - "packages/findutils/**"
               - "packages/sed/**"
               - "packages/ripgrep/**"
+              - "packages/diffutils/sources.lock.json"
               - "packages/base/**"
               - "packages/python/**"
               - "packages/git/**"
@@ -795,6 +797,8 @@ jobs:
       - name: Fetch locked Cargo sources for selected program checks
         if: steps.select.outputs.programs == 'true' || steps.select.outputs.coreutils == 'true' || steps.select.outputs.checksums == 'true'
         run: cargo fetch --locked
+      - uses: ./.github/actions/program-source-archive-fixtures
+        if: steps.select.outputs.programs == 'true'
       - name: Fetch locked Cargo sources for release-gate program checks
         if: steps.select.outputs.programs == 'true'
         run: |
