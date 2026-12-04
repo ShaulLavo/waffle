@@ -22,6 +22,7 @@ env:
 jobs:
   core:
     name: Core and programs
+    needs: relay-server
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
@@ -419,9 +420,14 @@ jobs:
               - "packages/waffle/scripts/browser-command.ts"
               - "packages/waffle/scripts/browser-supervisor.ts"
               - "packages/waffle/scripts/owned-command.ts"
-              - "packages/waffle-relay/scripts/prepare-native.ts"
-              - "packages/waffle-relay/tests/prepare-native.test.ts"
               - "packages/waffle-relay/src/**"
+              - "packages/waffle-relay/server/src/**"
+              - "packages/waffle-relay/server/vendor/**"
+              - "packages/waffle-relay/server/Cargo.*"
+              - "packages/waffle-relay/server/rust-toolchain.toml"
+              - "packages/waffle-relay/server/.cargo/**"
+              - "packages/waffle-relay/conformance/**"
+              - "packages/waffle-relay/scripts/build-server.ts"
               - "packages/waffle-relay/package.json"
               - "packages/waffle/tests/**"
               - "packages/waffle/testing/**"
@@ -630,20 +636,9 @@ jobs:
           bun run --cwd packages/waffle tooling/build-network.ts --verify
           echo 'WAFFLE_NETWORK_PREBUILT=1' >> "$GITHUB_ENV"
       - run: bun install --frozen-lockfile --ignore-scripts
-      - name: Cache standard native relay prebuild downloads
-        uses: actions/cache@v4
-        with:
-          path: ~/.npm/_prebuilds
-          key: ${{ runner.os }}-${{ runner.arch }}-relay-prebuild-v1-${{ hashFiles('bun.lock', 'packages/waffle-relay/package.json', 'packages/waffle-relay/scripts/prepare-native.ts', 'packages/waffle-relay/src/webtransport-integrity.ts') }}
-      - name: Prepare and verify the required native relay prebuild
-        run: bun packages/waffle-relay/scripts/prepare-native.ts
       - run: bun run prepare:package
       - name: Prepare the trusted Bun adapter without rerunning native install scripts
         run: bun run --cwd packages/git/node_modules/bun-wasm prepare
-      - name: Check native preparation tooling
-        run: |
-          packages/waffle/node_modules/.bin/oxlint --config packages/waffle/.oxlintrc.json --deny-warnings packages/waffle-relay/scripts/prepare-native.ts packages/waffle-relay/tests/prepare-native.test.ts
-          packages/waffle/node_modules/.bin/oxfmt --check --config packages/waffle/.oxfmtrc.json packages/waffle-relay/scripts/prepare-native.ts packages/waffle-relay/tests/prepare-native.test.ts
       - name: Select artifact size baseline
         id: artifact-size-base
         env:
@@ -715,7 +710,20 @@ jobs:
         if: github.event_name == 'pull_request'
         run: git fetch --no-tags --depth=1 origin "${{ github.base_ref }}"
       - run: bun run --cwd packages/waffle quality
+      - name: Install native relay fixture
+        uses: actions/download-artifact@v4
+        with:
+          name: waffle-relay-x86_64-linux-musl
+          path: ${{ runner.temp }}/waffle-relay-fixture
+      - name: Make the relay fixture executable
+        run: |
+          binary="$RUNNER_TEMP/waffle-relay-fixture/waffle-relay"
+          chmod +x "$binary"
+          echo "WAFFLE_RELAY_SERVER_BIN=$binary" >> "$GITHUB_ENV"
       - run: bun run relay:check
+      - name: Check the relay ledger and harness
+        working-directory: packages/waffle-relay
+        run: bun conformance/run.ts -- bun test --timeout 300000 conformance/meta
       - name: Prepare pinned ledger-free allocation reference
         run: bun packages/waffle/tooling/prepare-allocation-reference.ts
       - run: bun run test --parallel=2 && bun run test:ci
@@ -1334,6 +1342,7 @@ jobs:
 
   browser:
     name: Browser and libc
+    needs: relay-server
     # Playwright 1.64.1 browsers are proven on Ubuntu 24.04; move the pin deliberately with a green run.
     runs-on: ubuntu-24.04
     # Runner-pool cost guard; storage has case/phase hang guards (stage sum 124 min; observed 11–13 min).
@@ -1391,9 +1400,14 @@ jobs:
               - "packages/waffle/scripts/browser-command.ts"
               - "packages/waffle/scripts/browser-supervisor.ts"
               - "packages/waffle/scripts/owned-command.ts"
-              - "packages/waffle-relay/scripts/prepare-native.ts"
-              - "packages/waffle-relay/tests/prepare-native.test.ts"
               - "packages/waffle-relay/src/**"
+              - "packages/waffle-relay/server/src/**"
+              - "packages/waffle-relay/server/vendor/**"
+              - "packages/waffle-relay/server/Cargo.*"
+              - "packages/waffle-relay/server/rust-toolchain.toml"
+              - "packages/waffle-relay/server/.cargo/**"
+              - "packages/waffle-relay/conformance/**"
+              - "packages/waffle-relay/scripts/build-server.ts"
               - "packages/waffle-relay/package.json"
               - "packages/waffle/tests/**"
               - "packages/waffle/testing/**"
@@ -1511,15 +1525,18 @@ jobs:
           echo 'WAFFLE_NETWORK_PREBUILT=1' >> "$GITHUB_ENV"
       - run: bun install --frozen-lockfile --ignore-scripts
         if: steps.select.outputs.libc_or_browser == 'true'
-      - name: Restore standard native relay prebuild downloads
-        if: steps.select.outputs.libc_or_browser == 'true'
-        uses: actions/cache/restore@v4
+      - name: Install native relay fixture
+        if: steps.select.outputs.browser == 'true'
+        uses: actions/download-artifact@v4
         with:
-          path: ~/.npm/_prebuilds
-          key: ${{ runner.os }}-${{ runner.arch }}-relay-prebuild-v1-${{ hashFiles('bun.lock', 'packages/waffle-relay/package.json', 'packages/waffle-relay/scripts/prepare-native.ts', 'packages/waffle-relay/src/webtransport-integrity.ts') }}
-      - name: Prepare and verify the required native relay prebuild
-        if: steps.select.outputs.libc_or_browser == 'true'
-        run: bun packages/waffle-relay/scripts/prepare-native.ts
+          name: waffle-relay-x86_64-linux-musl
+          path: ${{ runner.temp }}/waffle-relay-fixture
+      - name: Make the relay fixture executable
+        if: steps.select.outputs.browser == 'true'
+        run: |
+          binary="$RUNNER_TEMP/waffle-relay-fixture/waffle-relay"
+          chmod +x "$binary"
+          echo "WAFFLE_RELAY_SERVER_BIN=$binary" >> "$GITHUB_ENV"
       - run: bun run prepare:package
         if: steps.select.outputs.libc_or_browser == 'true'
       - uses: actions/cache@v4
@@ -1810,7 +1827,9 @@ jobs:
               - "packages/waffle-relay/LICENSE"
               - "packages/waffle-relay/conformance/**"
               - "packages/waffle-relay/src/tcp-*.ts"
+              - "packages/waffle-relay/src/index.ts"
               - "packages/waffle-relay/src/node-websocket.ts"
+              - "packages/waffle/tests/network-*.ts"
               - "packages/waffle-relay/src/token.ts"
               - "packages/waffle/browser/net/**"
               - "packages/waffle/tests/network-worker-peer.ts"
@@ -1837,17 +1856,13 @@ jobs:
           fi
           echo "server=$server" >> "$GITHUB_OUTPUT"
       - uses: ./.github/actions/relay-cargo-cache
-        if: steps.select.outputs.server == 'true'
       - uses: dtolnay/rust-toolchain@stable
-        if: steps.select.outputs.server == 'true'
         with:
           toolchain: 1.98.1
           targets: x86_64-unknown-linux-musl,aarch64-unknown-linux-musl,wasm32-unknown-unknown
           components: clippy,rustfmt
       - uses: ./.github/actions/release-downloads
-        if: steps.select.outputs.server == 'true'
       - uses: ./.github/actions/setup-tools
-        if: steps.select.outputs.server == 'true'
         with:
           bun-version: ${{ env.BUN_VERSION }}
       - name: Format, lint and test the relay server
@@ -1860,21 +1875,28 @@ jobs:
       - name: Check that the build producer and Cargo agree on the target directory
         if: steps.select.outputs.server == 'true'
         run: bun test ./packages/waffle-relay/scripts/build-server.test.ts
-      - name: Build the candidate image once
-        if: steps.select.outputs.server == 'true'
-        id: image
+      - name: Build the relay binary once
+        id: relay-binary
         shell: bash
         run: |
           out="$RUNNER_TEMP/relay-candidate"
           bun packages/waffle-relay/scripts/stage-server.ts "$out" x86_64-unknown-linux-musl
           file "$out/x86_64-unknown-linux-musl/waffle-relay" | grep 'static'
-          bun tools/ci-relay-oci.ts build "$out"
           echo "dir=$out" >> "$GITHUB_OUTPUT"
-      # The kernel rows import the network module. The core job produces it under this exact-input
-      # key; a miss rebuilds it here the same way, and either way it is verified before use.
-      - uses: actions/cache/restore@v4
-        id: network-artifact
+      - name: Upload the native relay fixture
+        uses: actions/upload-artifact@v4
+        with:
+          name: waffle-relay-x86_64-linux-musl
+          path: ${{ steps.relay-binary.outputs.dir }}/x86_64-unknown-linux-musl/waffle-relay
+          if-no-files-found: error
+          retention-days: 7
+      - name: Build the candidate image
         if: steps.select.outputs.server == 'true'
+        id: image
+        run: bun tools/ci-relay-oci.ts build "${{ steps.relay-binary.outputs.dir }}"
+      # The kernel rows import the network module. Save a cache miss for the dependent jobs.
+      - uses: actions/cache@v4
+        id: network-artifact
         with:
           path: |
             packages/waffle/browser/net/network.wasm
@@ -1885,13 +1907,13 @@ jobs:
             packages/waffle/browser/net/network.growth.json
           key: network-wasm-v2-${{ hashFiles('packages/waffle/Cargo.toml', 'packages/waffle/Cargo.lock', 'packages/waffle/rust-toolchain.toml', 'packages/waffle/network/Cargo.toml', 'packages/waffle/network/src/**', 'packages/waffle/tooling/build-network.ts', 'packages/waffle/tooling/network-translator.ts', 'packages/waffle/tooling/network-translator/**', 'packages/waffle/tooling/network-growth.ts') }}
       - name: Restore pinned network translator
-        if: steps.select.outputs.server == 'true' && steps.network-artifact.outputs.cache-hit != 'true'
+        if: steps.network-artifact.outputs.cache-hit != 'true'
         uses: actions/cache/restore@v4
         with:
           path: .network-tools
           key: network-translator-v1-${{ hashFiles('packages/waffle/tooling/network-translator.ts', 'packages/waffle/tooling/network-translator/**') }}
       - name: Restore Rust build inputs for the network fallback build
-        if: steps.select.outputs.server == 'true' && steps.network-artifact.outputs.cache-hit != 'true'
+        if: steps.network-artifact.outputs.cache-hit != 'true'
         uses: actions/cache/restore@v4
         with:
           path: |
@@ -1901,13 +1923,12 @@ jobs:
           key: ${{ runner.os }}-${{ runner.arch }}-network-rust-${{ hashFiles('packages/waffle/Cargo.lock', 'packages/waffle/rust-toolchain.toml') }}-${{ hashFiles('packages/waffle/network/**/*.rs') }}
           restore-keys: ${{ runner.os }}-${{ runner.arch }}-network-rust-${{ hashFiles('packages/waffle/Cargo.lock', 'packages/waffle/rust-toolchain.toml') }}-
       - name: Build network artifact on cache miss
-        if: steps.select.outputs.server == 'true' && steps.network-artifact.outputs.cache-hit != 'true'
+        if: steps.network-artifact.outputs.cache-hit != 'true'
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/packages/waffle/target
           WAFFLE_TOOL_CACHE: ${{ github.workspace }}/.network-tools
         run: bun run --cwd packages/waffle build:network
       - name: Verify exact-input network artifact before installation
-        if: steps.select.outputs.server == 'true'
         run: |
           bun run --cwd packages/waffle tooling/build-network.ts --verify
           echo 'WAFFLE_NETWORK_PREBUILT=1' >> "$GITHUB_ENV"
@@ -1918,7 +1939,6 @@ jobs:
         if: steps.select.outputs.server == 'true'
         working-directory: packages/waffle-relay
         env:
-          WAFFLE_RELAY_CONFORMANCE_SERVER: native
           WAFFLE_RELAY_SERVER_IMAGE: ${{ steps.image.outputs.reference }}
           CONFORMANCE_CONTAINER_PREFIX: relay-ci-
           CONFORMANCE_SCRATCH_ROOT: ${{ runner.temp }}
@@ -1926,7 +1946,7 @@ jobs:
       - name: Prove candidate image digest round trip
         if: steps.select.outputs.server == 'true'
         env:
-          STAGE: ${{ steps.image.outputs.dir }}
+          STAGE: ${{ steps.relay-binary.outputs.dir }}
           REGISTRY: ${{ steps.image.outputs.registry }}
           DIGEST: ${{ steps.image.outputs.digest }}
         run: |
@@ -1936,15 +1956,14 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: steps.select.outputs.server == 'true'
         with:
-          name: waffle-relay-x86_64-linux-musl
+          name: waffle-relay-candidate-image
           path: |
-            ${{ steps.image.outputs.dir }}/x86_64-unknown-linux-musl/waffle-relay
-            ${{ steps.image.outputs.dir }}/manifest.json
-            ${{ steps.image.outputs.dir }}/image.tar
+            ${{ steps.relay-binary.outputs.dir }}/manifest.json
+            ${{ steps.relay-binary.outputs.dir }}/image.tar
           if-no-files-found: error
           retention-days: 7
       - name: Remove local candidate resources
-        if: always() && steps.select.outputs.server == 'true'
+        if: always()
         run: |
           out="$RUNNER_TEMP/relay-candidate"
           if [[ ! -d "$out" ]]; then exit 0; fi

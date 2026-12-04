@@ -50,13 +50,14 @@ function artifactStep(steps: readonly Record<string, unknown>[], path: string) {
   return step;
 }
 
-test("CI runs core, browser and relay-server jobs in parallel behind one Complete CI gate on pinned ubuntu-24.04", () => {
+test("CI runs core and browser in parallel after one relay build, behind one Complete CI gate", () => {
   expect(Object.keys(jobs)).toEqual(["core", "browser", "gate", "relay-server"]);
   expect(core["runs-on"]).toBe("ubuntu-24.04");
   expect(browserJob["runs-on"]).toBe("ubuntu-24.04");
   expect(gate["runs-on"]).toBe("ubuntu-24.04");
-  expect(core.needs).toBeUndefined();
-  expect(browserJob.needs).toBeUndefined();
+  expect(core.needs).toBe("relay-server");
+  expect(browserJob.needs).toBe("relay-server");
+  expect(relayServer.needs).toBeUndefined();
   expect(gate.name).toBe("Complete CI gate");
   expect(gate.needs).toEqual(["core", "browser", "relay-server"]);
   expect(gate.if).toBe("always()");
@@ -256,57 +257,32 @@ for (const name of ["browser", "libc"]) {
   });
 }
 
-test("browser relay inputs select the normal gate and native prebuild runs before relay and browser checks", () => {
+test("relay consumers download one executable fixture before their gates", () => {
   for (const path of [
     "packages/waffle/tests/network-relay-browser-runner.ts",
     "packages/waffle/tests/network-relay-worker.ts",
     "packages/waffle/tests/fixtures/preview1-relay.wat",
     "packages/waffle-relay/src/tcp-client.ts",
-    "packages/waffle-relay/src/node-webtransport.ts",
     "packages/waffle-relay/package.json",
-    "packages/waffle-relay/scripts/prepare-native.ts",
-    "packages/waffle-relay/tests/prepare-native.test.ts",
+    "packages/waffle-relay/server/src/main.rs",
+    "packages/waffle-relay/conformance/launcher.ts",
+    "packages/waffle-relay/scripts/build-server.ts",
   ])
     expect(selected("browser", path), path).toBe(true);
-  const install = coreSteps.findIndex(
-    (step) => step.run === "bun install --frozen-lockfile --ignore-scripts",
-  );
-  const cache = coreSteps.findIndex(
-    (step) => step.name === "Cache standard native relay prebuild downloads",
-  );
-  const prepare = coreSteps.findIndex(
-    (step) => step.run === "bun packages/waffle-relay/scripts/prepare-native.ts",
-  );
-  const relay = coreSteps.findIndex((step) => step.run === "bun run relay:check");
-  expect(install).toBeGreaterThanOrEqual(0);
-  expect(cache).toBeGreaterThan(install);
-  expect(prepare).toBeGreaterThan(cache);
-  expect(prepare).toBeLessThan(relay);
-  expect(coreSteps[cache]?.uses).toBe("actions/cache@v4");
-  expect(record(coreSteps[cache]?.with).path).toBe("~/.npm/_prebuilds");
-  const key = String(record(coreSteps[cache]?.with).key);
-  expect(key).toContain("${{ runner.os }}-${{ runner.arch }}");
-  expect(key).toContain("bun.lock");
-  expect(key).toContain("src/webtransport-integrity.ts");
-  expect(record(coreSteps[cache]?.with)["restore-keys"]).toBeUndefined();
-
-  const browserInstall = browserSteps.findIndex(
-    (step) => step.run === "bun install --frozen-lockfile --ignore-scripts",
-  );
-  const browserCache = browserSteps.findIndex(
-    (step) => step.name === "Restore standard native relay prebuild downloads",
-  );
-  const browserPrepare = browserSteps.findIndex(
-    (step) => step.run === "bun packages/waffle-relay/scripts/prepare-native.ts",
-  );
-  const browser = browserSteps.findIndex((step) =>
-    String(step.run ?? "").startsWith("bun run test:browser "),
-  );
-  expect(browserInstall).toBeGreaterThanOrEqual(0);
-  expect(browserCache).toBeGreaterThan(browserInstall);
-  expect(browserPrepare).toBeGreaterThan(browserCache);
-  expect(browserPrepare).toBeLessThan(browser);
-  expect(record(browserSteps[browserCache]?.with).key).toBe(key);
+  for (const [job, steps, command] of [
+    [core, coreSteps, "bun run relay:check"],
+    [browserJob, browserSteps, "bun run test:browser"],
+  ] as const) {
+    expect(job.needs).toBe("relay-server");
+    const downloaded = steps.findIndex((step) => step.name === "Install native relay fixture");
+    const executable = steps.findIndex((step) => step.name === "Make the relay fixture executable");
+    const gate = steps.findIndex((step) => String(step.run ?? "").startsWith(command));
+    expect(downloaded).toBeGreaterThanOrEqual(0);
+    expect(record(steps[downloaded]?.with).name).toBe("waffle-relay-x86_64-linux-musl");
+    expect(executable).toBeGreaterThan(downloaded);
+    expect(String(steps[executable]?.run)).toContain("WAFFLE_RELAY_SERVER_BIN=$binary");
+    expect(gate).toBeGreaterThan(executable);
+  }
 });
 
 const consumerFilters = [
@@ -616,9 +592,6 @@ test("Bun cache, network verification, workspace install and package checks run 
   const install = coreSteps.findIndex(
     (step) => step.run === "bun install --frozen-lockfile --ignore-scripts",
   );
-  const native = coreSteps.findIndex(
-    (step) => step.run === "bun packages/waffle-relay/scripts/prepare-native.ts",
-  );
   const prepare = coreSteps.findIndex((step) => step.run === "bun run prepare:package");
   const adapter = coreSteps.findIndex(
     (step) => step.run === "bun run --cwd packages/git/node_modules/bun-wasm prepare",
@@ -635,8 +608,7 @@ test("Bun cache, network verification, workspace install and package checks run 
   expect(networkCache).toBeGreaterThan(coreSteps.indexOf(bunCaches[0]!));
   expect(verify).toBeGreaterThan(networkCache);
   expect(install).toBeGreaterThan(verify);
-  expect(native).toBeGreaterThan(install);
-  expect(prepare).toBeGreaterThan(native);
+  expect(prepare).toBeGreaterThan(install);
   expect(adapter).toBeGreaterThan(prepare);
   expect(quality).toBeGreaterThan(adapter);
   expect(allocRef).toBeGreaterThan(quality);
@@ -1108,7 +1080,7 @@ test("relay-server checks, builds the candidate image once and runs the rows on 
     "packages/waffle-relay/scripts/build-server.test.ts",
     "packages/waffle-relay/conformance/vectors/tokens.json",
     "packages/waffle-relay/conformance/rows/wire-websocket.test.ts",
-    "packages/waffle-relay/src/tcp-policy.ts",
+    "packages/waffle-relay/src/tcp-protocol.ts",
     "packages/waffle/browser/net/host.ts",
     "packages/waffle/network/src/lib.rs",
     "packages/waffle/Cargo.lock",
@@ -1116,7 +1088,7 @@ test("relay-server checks, builds the candidate image once and runs the rows on 
     "packages/waffle/tooling/network-translator/package.json",
   ])
     expect(matches(path), path).toBe(true);
-  for (const path of ["packages/waffle-relay/src/index.ts", "packages/waffle/core/wasi.ts"])
+  for (const path of ["packages/waffle-relay/docs/reference.md", "packages/waffle/core/wasi.ts"])
     expect(matches(path), path).toBe(false);
 
   const selectStep = serverSteps.find((step) => step.id === "select");
@@ -1155,17 +1127,18 @@ test("relay-server checks, builds the candidate image once and runs the rows on 
       String(step.run ?? ""),
     ),
   );
-  expect(builds).toHaveLength(1);
-  expect(builds[0]?.id).toBe("image");
-  expect(String(builds[0]?.run)).toContain('bun tools/ci-relay-oci.ts build "$out"');
+  expect(builds.map((step) => step.id)).toEqual(["relay-binary", "image"]);
+  expect(builds[0]?.if).toBeUndefined();
+  expect(String(builds[0]?.run)).toContain("scripts/stage-server.ts");
+  expect(builds[1]?.if).toBe("steps.select.outputs.server == 'true'");
+  expect(String(builds[1]?.run)).toContain("steps.relay-binary.outputs.dir");
   const rows = serverSteps.find((step) => step.name === "Conformance rows on the candidate image");
   expect(rows?.if).toBe("steps.select.outputs.server == 'true'");
-  // The rows import the generated network module: the job restores the core job's exact-input
-  // artifact (or rebuilds it on a miss) and verifies it before the rows run.
+  // Both jobs use the same verified exact-input artifact.
   const coreSteps = Array.isArray(core.steps) ? core.steps.map(record) : [];
   const produced = coreSteps.find((step) => step.id === "network-artifact");
   const restored = serverSteps.find((step) => step.id === "network-artifact");
-  expect(restored?.uses).toBe("actions/cache/restore@v4");
+  expect(restored?.uses).toBe("actions/cache@v4");
   expect(record(restored?.with).key).toBe(record(produced?.with).key);
   expect(record(restored?.with).path).toBe(record(produced?.with).path);
   expect(String(record(restored?.with).path)).toContain("network.buffer.js");
@@ -1174,7 +1147,6 @@ test("relay-server checks, builds the candidate image once and runs the rows on 
   );
   expect(verify).toBeGreaterThan(serverSteps.indexOf(restored!));
   expect(verify).toBeLessThan(serverSteps.indexOf(rows!));
-  expect(serverSteps[verify]?.if).toBe("steps.select.outputs.server == 'true'");
   expect(record(rows?.env).WAFFLE_RELAY_SERVER_IMAGE).toBe("${{ steps.image.outputs.reference }}");
   expect(String(rows?.run)).toContain("conformance/rows");
   const roundTrip = serverSteps.find(
@@ -1189,6 +1161,6 @@ test("relay-server checks, builds the candidate image once and runs the rows on 
   );
   const upload = serverSteps.find((step) => step.uses === "actions/upload-artifact@v4");
   expect(String(record(upload?.with).path)).toContain(
-    "${{ steps.image.outputs.dir }}/x86_64-unknown-linux-musl/waffle-relay\n",
+    "${{ steps.relay-binary.outputs.dir }}/x86_64-unknown-linux-musl/waffle-relay",
   );
 });

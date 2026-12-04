@@ -95,6 +95,11 @@ export function needles(entry: Entry): string[] {
   return [entry.path].concat(relative?.includes("/") ? [relative] : [], own);
 }
 
+function literalScope(entry: Entry, name: string): string {
+  if (!entry.path || name === entry.path || entry.references?.includes(name)) return "";
+  return /^packages\/[^/]+\//.exec(entry.path)?.[0] ?? "";
+}
+
 test("ledger entries are well formed", () => {
   expect(current).toBeGreaterThanOrEqual(0);
   const rows = declaredRows();
@@ -213,12 +218,14 @@ export function audit(
     }
     const allowed = new Set((entry.allowedReferences ?? []).map((reference) => reference.file));
     const live = Array.from(text).filter(([file]) => !allowed.has(file));
-    for (const name of needles(entry))
+    for (const name of needles(entry)) {
+      const scope = literalScope(entry, name);
       problems.push(
         ...live
-          .filter(([, body]) => body.includes(name))
+          .filter(([file, body]) => file.startsWith(scope) && body.includes(name))
           .map(([file]) => `${file} references retired ${name}`),
       );
+    }
     for (const name of entry.exports ?? [])
       problems.push(
         ...live

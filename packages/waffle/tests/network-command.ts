@@ -1,3 +1,4 @@
+import { relayServerBinary } from "../../waffle-relay/scripts/build-server.ts";
 import { mkdir, realpath, readFile } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
@@ -92,6 +93,8 @@ export async function completeNetworkCommand(
     for (const target of relayOnly ? [] : names) {
       if (await run(target, "network", networkStartedAt)) return await finish(false);
     }
+    controller.signal.throwIfAborted();
+    relayServerBinary();
     let relayStartedAt = performance.now();
     for (const target of names) {
       await run(target, "relay", relayStartedAt);

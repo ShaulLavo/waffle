@@ -23,14 +23,14 @@ import { fileURLToPath } from "node:url";
 //   bun conformance/bench/run.ts [--scenarios up1,down1,up8,down8,latency,burst] [--gib 1]
 //     [--window 262144] [--output result.json]
 //
-// Server selection is the suite's (WAFFLE_RELAY_CONFORMANCE_SERVER and friends). Host-level memory
+// The suite selects the server binary or image. Host-level memory
 // envelopes for gate B come from a held host; see conformance/README.md.
 import { spawn, type ChildProcess } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { availableParallelism, loadavg } from "node:os";
 import { createInterface } from "node:readline";
 import { launch, stopAll, type RunningServer } from "../launcher.ts";
-import { serverRole } from "../support/role.ts";
+import { nativeRole } from "../support/role.ts";
 import { newSeed } from "../support/payload.ts";
 import { mint } from "../support/token.ts";
 import { endpointLoads, MIN_HEADROOM_SECONDS, type Cpu, type Load } from "./load.ts";
@@ -323,7 +323,7 @@ const result: {
   rows: Measured[];
   rejected?: string;
 } = {
-  ...serverRole(),
+  ...nativeRole,
   window: windowBytes,
   gib: requested.gib,
   scenarios: Array.from(scenarios),

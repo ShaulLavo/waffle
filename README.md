@@ -139,7 +139,7 @@ Read [Processes and IPC](docs/processes.md), [Unix sockets](docs/unix-sockets.md
 
 - **Virtual loopback TCP:** `await runtime.network()` lazily loads a Rust `wasm32-unknown-unknown` network stack. Guests bind and connect on `127.0.0.1` inside the tab with zero external traffic, plus runtime-owned listener snapshots.
 - **Browser preview router:** `@waffle-os/runtime/preview` and `@waffle-os/runtime/preview/sw` route HTTP requests from a browser tab or iframe straight to a dev server listening inside a guest process.
-- **Authenticated outbound relay:** `@waffle-os/relay` adds optional, host-injected outbound HTTP and TCP connectivity for Node, Bun, and Cloudflare Workers. Guests never see relay credentials.
+- **Authenticated outbound relay:** `@waffle-os/relay` provides a host-injected TCP connector for the native WebSocket and WebTransport relay. The page holds relay credentials.
 - **Display and GPU bridge:** `await runtime.display()` provides lazy display surfaces and a WebGPU stream bridge for graphical WASI guests.
 
 Read [Networking](docs/network.md) and [Preview URL contract](docs/preview.md).

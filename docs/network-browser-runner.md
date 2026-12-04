@@ -13,6 +13,12 @@ NETWORK_SCRATCH_ROOT=/work/tmp \
 
 Every phase serves its page from a port the kernel assigns at bind time, independently of storage test settings. There is no port setting. The scratch root's resolved path must fit in 36 UTF-8 bytes. Without an explicit scratch setting, the command uses the system temporary directory.
 
+The relay phase starts the native release binary on the controller host. Set
+`WAFFLE_RELAY_SERVER_BIN` to use a prepared binary. Local runs use the same `server:build` producer
+if the path is unset. On the Mac, Cargo reuses its relay target directory across Safari runs. The
+fixture reads admission counts from loopback diagnostics and checks that the binary exits and its
+listeners are released.
+
 The first phase returns eleven ordered results, including the real Preview 1 listener and service-worker HTTP exchange. Relay phases retain the original target bytes, SSLRequest, denied and refused connections, reset and half-close cases, cancellation, and fixture idle and close checks. The `webkit` and `ios-safari` targets select WebSocket-only configuration before fixture startup. They never attempt WebTransport or replay after a timeout. Chromium and Firefox still require the actual selected WebTransport carrier, the complete fragmented open exchange, and the bad-certificate rejection control.
 
 The normal desktop run also installs a benign foreign root service worker and cache. It checks that the root registration, active worker UUID, and cache keys survive each owned phase. This is cooperative same-origin ownership. It does not isolate against hostile same-origin code racing a registration replacement or answering another page's virtual-port messages.

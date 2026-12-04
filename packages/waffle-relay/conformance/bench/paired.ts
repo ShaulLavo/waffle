@@ -28,14 +28,14 @@ import { fileURLToPath } from "node:url";
 // widens every allowance.
 //
 //   bun conformance/bench/paired.ts --pairs 5 \
-//     --candidate "WAFFLE_RELAY_CONFORMANCE_SERVER=native WAFFLE_RELAY_SERVER_BIN=/path/to/bin" \
-//     --baseline "WAFFLE_RELAY_CONFORMANCE_SERVER=typescript" [--output session.json] -- <bench args>
+//     --candidate "WAFFLE_RELAY_SERVER_BIN=/path/to/candidate" \
+//     --baseline "WAFFLE_RELAY_SERVER_BIN=/path/to/baseline" [--output session.json] -- <bench args>
 //
 // `--bench <script>` replaces run.ts (the meta test uses a stub).
 import { spawnSync } from "node:child_process";
 import { writeFileSync } from "node:fs";
 import { describe } from "../support/describe.ts";
-import { serverRole } from "../support/role.ts";
+import { nativeRole } from "../support/role.ts";
 import { HEADROOM, MIN_HEADROOM_SECONDS } from "./load.ts";
 import { endpointRoles, transferBytes, workload } from "./workload.ts";
 
@@ -159,7 +159,7 @@ function checkBytes(row: Row, label: string): void {
 /** Why a report's identity or workload is not the one this role asked for, or undefined. */
 function identityProblem(result: Bench, env: Record<string, string>): string | undefined {
   // A report from another implementation than the role asked for would compare the wrong thing.
-  const wanted = serverRole({ ...process.env, ...env });
+  const wanted = nativeRole;
   if (result.server !== wanted.server || result.runtime !== wanted.runtime)
     return `asked for ${wanted.server}/${wanted.runtime}, the report is from ${result.server}/${result.runtime}`;
   const stated = JSON.stringify({

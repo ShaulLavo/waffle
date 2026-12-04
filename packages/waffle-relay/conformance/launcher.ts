@@ -1,6 +1,4 @@
 // Launches a relay server for one row and owns its process, scratch files and teardown.
-// WAFFLE_RELAY_CONFORMANCE_SERVER selects the server: `typescript` (default until cutover) or
-// `native` (spawns WAFFLE_RELAY_SERVER_BIN, never builds).
 import { refuseLate, Tracked, type Owner } from "./support/ownership.ts";
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
@@ -17,12 +15,7 @@ import type {
   Destination,
   Limits,
 } from "./contract.ts";
-import { typescriptLauncher } from "./launchers/typescript.ts";
 import { nativeLauncher } from "./launchers/native.ts";
-
-import { serverRole, type ServerKind } from "./support/role.ts";
-
-export type { ServerKind };
 
 export interface SpawnPlan {
   readonly command: string;
@@ -42,7 +35,7 @@ export interface ExitStatus {
 }
 
 export interface Launcher {
-  readonly kind: ServerKind;
+  readonly kind: "native";
   /** Turns the contract config into a process. Writes any server-specific files under `scratch`. */
   plan(config: ServerConfig, scratch: string): SpawnPlan;
 }
@@ -71,7 +64,7 @@ const KILL_MS = 5_000;
 const DRAIN_MS = 5_000;
 
 export interface RunningServer {
-  readonly kind: ServerKind;
+  readonly kind: "native";
   /** The server process (the bench reads its CPU time). */
   readonly pid: number;
   readonly origin: string;
@@ -100,7 +93,7 @@ export interface RunningServer {
   /**
    * Sends SIGTERM (or `signal`), waits for exit under a hang cap and checks that ports were
    * released. The exit status must equal `expected`: by default exit 0 for a graceful stop and death
-   * by SIGKILL for a SIGKILL stop. A row passes another status only for a recorded divergence.
+   * by SIGKILL for a SIGKILL stop.
    * Anything else (a crash, a nonzero exit) fails the stop, and an accepted stop still fails when a
    * reported port is not released.
    */
@@ -118,10 +111,6 @@ export function cleanExit(signal: NodeJS.Signals): ExitStatus {
   return signal === "SIGKILL" ? { code: null, signal: "SIGKILL" } : { code: 0, signal: null };
 }
 
-function launcherFor(kind: ServerKind): Launcher {
-  return kind === "native" ? nativeLauncher() : typescriptLauncher();
-}
-
 export function scratchRoot(): string {
   return process.env.CONFORMANCE_SCRATCH_ROOT ?? (existsSync("/work/tmp") ? "/work/tmp" : tmpdir());
 }
@@ -130,7 +119,7 @@ const running = new Tracked<RunningServer>("server");
 
 /** Starts a server for `spec`. Every started server must be stopped; `stopAll` enforces it. */
 export function launch(spec: ServerSpec): Promise<RunningServer> {
-  return launchWith(spec, launcherFor(serverRole().server));
+  return launchWith(spec, nativeLauncher());
 }
 
 /** `launch` with a given launcher (meta tests use stub launchers). */
@@ -166,8 +155,7 @@ export async function launchWith(spec: ServerSpec, launcher: Launcher): Promise<
   };
   const plan = launcher.plan(config, scratch);
   const child = spawn(plan.command, plan.args, {
-    // stdin stays open for the server's lifetime so the TypeScript wrapper can exit with its harness.
-    stdio: ["pipe", "pipe", "pipe"],
+    stdio: ["ignore", "pipe", "pipe"],
     env: { ...process.env, ...plan.env },
   });
   return attach(kind, child, scratch, origins[0]!, secret, issuerCredential, plan);
@@ -181,7 +169,7 @@ export async function stopAll(owner?: Owner): Promise<string[]> {
 }
 
 function attach(
-  kind: ServerKind,
+  kind: "native",
   child: ChildProcess,
   scratch: string,
   origin: string,

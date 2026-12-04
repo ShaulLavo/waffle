@@ -9,7 +9,7 @@ import { join } from "node:path";
 
 const paired = join(import.meta.dir, "../bench/paired.ts");
 const stub = join(import.meta.dir, "../fixtures/bench-stub.ts");
-const NATIVE = "WAFFLE_RELAY_CONFORMANCE_SERVER=native";
+const NATIVE = "WAFFLE_RELAY_SERVER_BIN=/unused/relay";
 
 function session(candidate: string, baseline = "BENCH_STUB=good") {
   const run = spawnSync(
@@ -135,9 +135,9 @@ test("a complete session reports every scenario and metric", () => {
 });
 
 test("a report from another server than the role selects rejects the session", () => {
-  const run = session(`${NATIVE} BENCH_STUB=good BENCH_STUB_SERVER=typescript`);
+  const run = session(`${NATIVE} BENCH_STUB=good BENCH_STUB_SERVER=other`);
   expect(run.status).toBe(1);
-  expect(run.stderr).toContain("asked for native/native, the report is from typescript/node");
+  expect(run.stderr).toContain("asked for native/native, the report is from other/native");
   expect(run.stdout).toBe("");
 });
 
@@ -146,9 +146,4 @@ test("a candidate run with another window than the command asked for rejects the
   expect(run.status).toBe(1);
   expect(run.stderr).toContain('the report ran {"window":65536,');
   expect(run.stdout).toBe("");
-});
-
-test("an inherited TypeScript runtime does not relabel a native role", () => {
-  const run = session(`${NATIVE} WAFFLE_RELAY_TS_RUNTIME=bun BENCH_STUB=good`);
-  expect(run.status).toBe(0);
 });

@@ -68,7 +68,7 @@ for (const target of ["ios-safari", "webkit"] as const)
       assert.ok("endpoint" in config && typeof config.endpoint === "string");
       assert.ok("token" in config && typeof config.token === "string");
       const token = config.token;
-      expect(config).toHaveProperty("native", false);
+      expect(config).toHaveProperty("webtransport", false);
       const session = await fetch(new URL("v1/tcp/session", config.endpoint), {
         method: "POST",
         headers: { origin, authorization: `Bearer ${config.token}` },

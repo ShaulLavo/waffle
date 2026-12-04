@@ -1,40 +1,15 @@
-// Row harness. A row has a stable ID (the ledger and the divergence list name rows by ID), runs
+// Row harness. A row has a stable ID (the ledger names rows by ID), runs
 // under a hang cap, records its observed carrier and evidence, and leaves no server, target or
-// socket behind. A known divergence runs as a named exception: the row asserts the recorded
-// TypeScript result instead of skipping.
+// socket behind.
 import { test } from "bun:test";
-import { appendFileSync, readFileSync, writeSync } from "node:fs";
+import { appendFileSync, writeSync } from "node:fs";
 import { stopAll, type RunningServer } from "../launcher.ts";
-import { serverRole } from "./role.ts";
+import { nativeRole } from "./role.ts";
 import type { Carrier, Diagnostics } from "../contract.ts";
 import { asError, describe } from "./describe.ts";
 import { currentOwner, runOwned, type Owner } from "./ownership.ts";
 import { closeTargets, type Target } from "./targets.ts";
 import { terminateAll } from "./websocket.ts";
-
-export interface Divergence {
-  readonly row: string;
-  readonly server: "typescript";
-  /** Set when only one TypeScript runtime diverges (B1 under Bun). */
-  readonly runtime?: "node" | "bun";
-  readonly summary: string;
-  readonly typescript: string;
-  readonly native: string;
-  readonly enforcedFrom: string;
-}
-
-const divergences: readonly Divergence[] = JSON.parse(
-  readFileSync(new URL("../divergences.json", import.meta.url), "utf8"),
-).divergences;
-
-/** The divergence recorded for `id` on the selected server, if any. */
-export function divergence(id: string): Divergence | undefined {
-  const { server, runtime } = serverRole();
-  return divergences.find(
-    (entry) =>
-      entry.row === id && entry.server === server && (!entry.runtime || entry.runtime === runtime),
-  );
-}
 
 export interface RowContext {
   readonly id: string;
@@ -42,8 +17,6 @@ export interface RowContext {
   carrier(value: Carrier): void;
   /** Adds named evidence to the row's record. */
   evidence(key: string, value: unknown): void;
-  /** The divergence this row runs under, when the selected server has one. */
-  readonly divergence: Divergence | undefined;
 }
 
 /** Each cleanup's cap; one that runs longer ends the process. */
@@ -169,7 +142,6 @@ async function run(id: string, body: (context: RowContext) => Promise<void>, ms:
     evidence: (key, value) => {
       evidence[key] = value;
     },
-    divergence: divergence(id),
   };
   let timer: ReturnType<typeof setTimeout> | undefined;
   const deadline = new Promise<typeof TIMED_OUT>((resolve) => {
@@ -193,9 +165,8 @@ async function run(id: string, body: (context: RowContext) => Promise<void>, ms:
   // A result that cannot be serialized or written fails the row: a requested record is evidence.
   const written = writeResult({
     row: id,
-    ...serverRole(),
+    ...nativeRole,
     carriers: Array.from(carriers),
-    divergence: divergence(id)?.summary,
     ms: Math.round(performance.now() - started),
     evidence,
     outcome: errors.length ? "fail" : "pass",
@@ -304,14 +275,11 @@ export async function expectClean(
   targets: readonly Target[] = [],
   ms = 10_000,
 ): Promise<Diagnostics> {
-  // The TypeScript server cannot count WebTransport sessions or leases; a native server must.
-  const counted = (value: number | null) =>
-    server.kind === "native" ? value === 0 : (value ?? 0) === 0;
   const value = await server.until(
     (snapshot) =>
       snapshot.activeStreams === 0 &&
-      counted(snapshot.activeSessions) &&
-      counted(snapshot.activeLeases) &&
+      snapshot.activeSessions === 0 &&
+      snapshot.activeLeases === 0 &&
       snapshot.flows.length === 0,
     ms,
     "server cleanup (A3)",

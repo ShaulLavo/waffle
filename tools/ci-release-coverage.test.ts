@@ -619,7 +619,6 @@ test("release cache saves an asset inventory only when new complete assets arriv
 test("indirect native and package downloads enter the shared transport", () => {
   for (const path of [
     "packages/waffle-relay/scripts/stage-server.ts",
-    "packages/waffle-relay/scripts/install-check.ts",
     "packages/jq/scripts/build-jq.ts",
     "scripts/program-release.ts",
     "scripts/program-rebind.ts",
@@ -630,12 +629,6 @@ test("indirect native and package downloads enter the shared transport", () => {
       /await fetch\((?:url|sourceLock\.upstream\.archive)|execFileSync\("curl"/,
     );
   }
-  const native = readFileSync(
-    join(root, "packages/waffle-relay/scripts/prepare-native.ts"),
-    "utf8",
-  );
-  expect(native).toContain('if (process.env.GITHUB_ACTIONS === "true") await seedNativePrebuild()');
-  expect(native).toContain('resolve("prebuild-install/bin.js")');
   for (const path of ["bun.lock", "site/bun.lock"]) {
     const lock = readFileSync(join(root, path), "utf8");
     expect(lock, path).not.toMatch(/https:\/\/github\.com\/[^"\s]+\/releases\/download\//);

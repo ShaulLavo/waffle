@@ -3,7 +3,6 @@
 // later release of K bytes may admit at most K bytes of new target progress.
 import { expect } from "bun:test";
 import { launch } from "../launcher.ts";
-import type { FlowDiagnostics } from "../contract.ts";
 import { expectClean, row } from "../support/rows.ts";
 import { PayloadCheck, newSeed } from "../support/payload.ts";
 import { push, target } from "../support/targets.ts";
@@ -12,11 +11,6 @@ import { open } from "../support/websocket.ts";
 const HOST = "relay.conformance.test";
 const WINDOW = 262144;
 const STEP = 65536;
-
-/** Cumulative target bytes read. A server that cannot count reads is bounded by what it handed plus holds. */
-function targetRead(flow: FlowDiagnostics): number {
-  return flow.targetReadBytes ?? flow.payloadHandedToCarrier + flow.serverBufferedBytes;
-}
 
 row(
   "g6.ws.paused-credit",
@@ -36,12 +30,9 @@ row(
     context.carrier(stream.carrier);
     const check = new PayloadCheck(seed);
     stream.setReader((bytes) => check.push(bytes));
-    // A read-ahead allowance applies only under the recorded TypeScript divergence.
-    const allowance = context.divergence ? STEP : 0;
     const flow = async () => {
       const [value] = (await server.diagnostics()).flows;
       if (!value) throw new Error("flow missing from diagnostics");
-      if (!context.divergence) expect(value.targetReadBytes).not.toBeNull();
       return value;
     };
 
@@ -51,41 +42,41 @@ row(
     const full = await flow();
     expect(stream.received).toBe(WINDOW);
     expect(stream.maxUncredited).toBe(WINDOW);
-    expect(targetRead(full) - stream.released).toBeLessThanOrEqual(WINDOW + allowance);
+    expect(full.targetReadBytes - stream.released).toBeLessThanOrEqual(WINDOW);
     expect(full.creditApplied).toBe(stream.creditHanded);
     // While paused, the relay stops reading from the target.
     await Bun.sleep(300);
     const still = await flow();
-    expect(targetRead(still)).toBe(targetRead(full));
+    expect(still.targetReadBytes).toBe(full.targetReadBytes);
     const samples: object[] = [
       {
         barrier: 0,
         released: stream.released,
-        targetRead: targetRead(full),
+        targetRead: full.targetReadBytes,
         buffered: full.serverBufferedBytes,
       },
     ];
 
     // Barriers 2..5: release K bytes, then at most K bytes of new target progress.
-    let previous = targetRead(still);
+    let previous = still.targetReadBytes;
     for (let step = 1; step <= 4; step++) {
       stream.release(STEP);
       await stream.until(() => stream.received >= WINDOW + step * STEP, 10_000, `release ${step}`);
       await Bun.sleep(200);
       const after = await flow();
       expect(stream.received).toBe(WINDOW + step * STEP);
-      expect(targetRead(after) - previous).toBeLessThanOrEqual(STEP + allowance);
-      expect(targetRead(after) - stream.released).toBeLessThanOrEqual(WINDOW + allowance);
+      expect(after.targetReadBytes - previous).toBeLessThanOrEqual(STEP);
+      expect(after.targetReadBytes - stream.released).toBeLessThanOrEqual(WINDOW);
       // Credit counts only released bytes: credit returned on receipt would exceed it.
       expect(after.creditApplied).toBe(stream.creditHanded);
       expect(stream.creditHanded).toBe(stream.released);
       samples.push({
         barrier: step,
         released: stream.released,
-        targetRead: targetRead(after),
+        targetRead: after.targetReadBytes,
         buffered: after.serverBufferedBytes,
       });
-      previous = targetRead(after);
+      previous = after.targetReadBytes;
     }
     context.evidence("barriers", samples);
 
