@@ -612,17 +612,21 @@ test("a filesystem adapter that refunds inside its attach rollback cannot refund
         refused=transport.pid;
         throw new Error("admission refused");
       };
-      const take=setInterval(()=>{
-        if (refused!==undefined&&!served&&Reflect.get(broker,"transport").get(refused))
-          served=service.transportFor(refused);
-      },0);
+      // The embedder takes the refused transport the moment the page publishes it.
+      const transports=Reflect.get(broker,"transport");
+      const publish=Reflect.get(transports,"setTransport").bind(transports);
+      transports.setTransport=(pid,transport)=>{
+        publish(pid,transport);
+        if (pid===refused&&!served) served=service.transportFor(pid);
+      };
       await runtime.run("/usr/bin/cat",["/hello"]).catch(()=>{});
-      const deadline=Date.now()+5000;
-      while (!served?.data?.filesystem&&Date.now()<deadline) await new Promise((resolve)=>setTimeout(resolve,5));
-      clearInterval(take);
+      assert.ok(served,"the refused transport was published");
+      // The attach settles after the refusal and adds its lane to the served transport.
+      const deadline=Date.now()+15_000;
+      while (!served.data?.filesystem&&Date.now()<deadline) await new Promise((resolve)=>setTimeout(resolve,5));
       await runtime.filesystem.drain();
-      const lane=served?.data?.filesystem?.sab;
-      assert.ok(lane);
+      const lane=served.data?.filesystem?.sab;
+      assert.ok(lane,"the attach added a lane to the served transport");
       assert.equal(values.get(lane)?.state,"live");
       await runtime.dispose();
     `,
