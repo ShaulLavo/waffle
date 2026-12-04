@@ -4,6 +4,7 @@ import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import * as git from "#isomorphic-git";
 import { GitIndexManager } from "#isomorphic-git/managers";
 import { FileSystem } from "#isomorphic-git/models";
 import { runGit } from "../src/git-command.ts";
@@ -69,6 +70,29 @@ function unmergedFile(dir: string) {
   write(dir, "d/x", "x\n");
 }
 
+/**
+ * `path` is committed, then `update-index --index-info` adds a stage-2 entry beside its stage-0
+ * one, and the work tree's `path` is replaced with `to`. Native keeps the stage-2 entry when an
+ * add removes the stage-0 one, so the path stays unmerged.
+ */
+function stagedBeside(path: string, to: readonly string[]) {
+  return (dir: string) => {
+    const git = nativeIn(dir);
+    git("init", "-q", "-b", "main");
+    write(dir, path, `${path}\n`);
+    git("add", "-A");
+    git("commit", "-q", "-m", "base");
+    const oid = git("rev-parse", `:${path}`).trim();
+    execFileSync("git", ["update-index", "--index-info"], {
+      cwd: dir,
+      env: environment,
+      input: `100644 ${oid} 2\t${path}\n`,
+    });
+    rmSync(join(dir, path.split("/")[0]!), { recursive: true });
+    for (const added of to) write(dir, added, `${added} now\n`);
+  };
+}
+
 /** What a command left behind, read by native Git, including whether it can build a tree. */
 function state(dir: string) {
   const read = (...args: string[]) => {
@@ -104,6 +128,16 @@ const cases: [string, (dir: string) => void, string[][]][] = [
     [["add", "d"], ["add", "-A"]],
   ],
   ["an unmerged file that became a directory", unmergedFile, [["add", "d/x"]]],
+  [
+    "a file with conflict stages beside stage 0 that became a directory",
+    stagedBeside("d", ["d/x"]),
+    [["add", "d/x"], ["add", "d/x", "d"]],
+  ],
+  [
+    "a file with conflict stages beside stage 0 whose directory became a file",
+    stagedBeside("d/x", ["d"]),
+    [["add", "d"]],
+  ],
 ];
 
 for (const [name, setup, commands] of cases)
@@ -133,7 +167,7 @@ for (const [name, setup, commands] of cases)
     }
   });
 
-/** Native `check_file_directory_conflict` replaces whatever a new entry conflicts with. */
+/** With `replace`, as native `ADD_CACHE_OK_TO_REPLACE`, an insert removes what it conflicts with. */
 test("an index insert replaces conflicting stage-0 entries above and below it", async () => {
   const scratch = mkdtempSync(join(tmpdir(), "waffle-git-index-insert-"));
   try {
@@ -145,16 +179,74 @@ test("an index insert replaces conflicting stage-0 entries above and below it", 
     const gitdir = join(scratch, ".git");
     await GitIndexManager.acquire({ fs: new FileSystem(nodeGitFilesystem), gitdir, cache: {} }, async (index) => {
       // Below: `d/x` and `d/y/z` go, `dx` stays.
-      index.insert({ filepath: "d", oid });
+      index.insert({ filepath: "d", oid, replace: true });
       // Above: `e/f` goes for a path two levels under it.
-      index.insert({ filepath: "e/f/h/i", oid });
+      index.insert({ filepath: "e/f/h/i", oid, replace: true });
       // A directory the index no longer has: removed by name, then a file takes its place.
       index.delete({ filepath: "g" });
-      index.insert({ filepath: "g/h", oid });
+      index.insert({ filepath: "g/h", oid, replace: true });
       index.delete({ filepath: "g/h" });
-      index.insert({ filepath: "g", oid });
+      index.insert({ filepath: "g", oid, replace: true });
     });
     assert.deepEqual(git("ls-files").split("\n").filter(Boolean), ["d", "dx", "e/f/h/i", "g"]);
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+/** A repository with `d` committed, with the object ID of a blob for a new entry. */
+function committedFile(scratch: string) {
+  const git = nativeIn(scratch);
+  git("init", "-q", "-b", "main");
+  write(scratch, "d", "d\n");
+  git("add", "d");
+  git("commit", "-q", "-m", "base");
+  return { git, oid: git("hash-object", "-w", "d").trim() };
+}
+
+/** Without `replace`, native `add_index_entry` fails on a conflict before it changes anything. */
+test("an index insert without replace refuses a file-directory conflict and keeps the index", async () => {
+  const scratch = mkdtempSync(join(tmpdir(), "waffle-git-index-insert-"));
+  try {
+    const { git, oid } = committedFile(scratch);
+    const gitdir = join(scratch, ".git");
+    await GitIndexManager.acquire({ fs: new FileSystem(nodeGitFilesystem), gitdir, cache: {} }, async (index) => {
+      assert.throws(() => index.insert({ filepath: "d/x", oid }), {
+        message: "'d/x' appears as both a file and as a directory",
+      });
+      assert.throws(() => index.insert({ filepath: "d/x/y", oid }), {
+        message: "'d/x/y' appears as both a file and as a directory",
+      });
+    });
+    assert.equal(git("ls-files", "--stage"), `100644 ${oid} 0\td\n`);
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+/**
+ * Upstream's `updateIndex` adds as native `update-index --add` does, which refuses the conflict
+ * unless `--replace` is given.
+ */
+test("updateIndex refuses a path below a tracked file, as update-index --add does", async () => {
+  const scratch = mkdtempSync(join(tmpdir(), "waffle-git-update-index-"));
+  try {
+    const ours = join(scratch, "waffle");
+    const theirs = join(scratch, "native");
+    mkdirSync(ours);
+    const { oid } = committedFile(ours);
+    cpSync(ours, theirs, { recursive: true });
+    const native = spawnSync("git", ["update-index", "--add", "--cacheinfo", `100644,${oid},d/x`], {
+      cwd: theirs,
+      env: environment,
+      encoding: "utf8",
+    });
+    assert.equal(native.status, 128, native.stderr);
+    await assert.rejects(
+      git.updateIndex({ fs: nodeGitFilesystem, dir: ours, filepath: "d/x", oid, add: true, mode: 0o100644 }),
+      { message: "'d/x' appears as both a file and as a directory" },
+    );
+    assert.deepEqual(state(ours), state(theirs));
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }

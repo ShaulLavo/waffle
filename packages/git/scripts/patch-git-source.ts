@@ -158,7 +158,7 @@ const completeMerge = `        trees: [TREE({ ref: ourOid }), TREE({ ref: result
           const content = await entry.content();
           await fs.write(path, content, { mode });
           if (conflict) return true
-          index.insert({ filepath, oid: await entry.oid(), stats: await fs.lstat(path) });
+          index.insert({ filepath, oid: await entry.oid(), stats: await fs.lstat(path), replace: true });
           return true
         },`;
 
@@ -1128,49 +1128,139 @@ const racyHunks: SourceHunk[] = [
 ];
 /**
  * Native `add_index_entry` (read-cache.c) refuses an index where one path is both a file and a
- * directory. With `ADD_CACHE_OK_TO_REPLACE`, which `add`, `update-index --add` and checkout pass,
- * `check_file_directory_conflict` removes the entries the new one conflicts with instead. Upstream
- * inserted beside them, so `add d/x`, after the tracked file `d` became a directory, kept both.
+ * directory. With `ADD_CACHE_OK_TO_REPLACE`, which `add`, `reset -- <path>` and `unpack_trees`
+ * (checkout, merge, stash apply) pass, `check_file_directory_conflict` removes the same-stage
+ * entries the new one conflicts with instead. Upstream inserted beside them, so `add d/x`, after
+ * the tracked file `d` became a directory, kept both. `insert` takes the flag as `replace`, and
+ * only the callers whose native counterpart passes it set it; upstream's `updateIndex`, like
+ * native `update-index --add` without `--replace`, refuses.
  */
+const replacingCallers: SourceHunk[] = (
+  [
+    // `add`: native add_to_index.
+    [`      index.insert({ filepath: currentFilepath, stats, oid });`, "oid }", "oid, replace: true }"],
+    // `merge --abort`: native reset --merge, through unpack_trees.
+    [
+      `            index.insert({
+              filepath: entry.path,
+              oid: entry.oid,
+              stage: 0,
+            });`,
+      "stage: 0,",
+      "stage: 0,\n              replace: true,",
+    ],
+    // Checkout: unpack_trees, in the walk and in its update helper.
+    [
+      `                index.insert({
+                  filepath: fullpath,
+                  stats,
+                  oid,
+                });`,
+      "oid,",
+      "oid,\n                  replace: true,",
+    ],
+    [
+      `    index.insert({
+      filepath: fullpath,
+      stats,
+      oid,
+    });`,
+      "oid,",
+      "oid,\n      replace: true,",
+    ],
+    // A merge's clean entries: unpack_trees.
+    [`index.insert({ filepath, oid: r.mergeResult.oid, stage: 0 });`, "stage: 0 }", "stage: 0, replace: true }"],
+    // Stash apply: unpack_trees. The managers entry bundles this one too.
+    [
+      `    stageUpdated.forEach(({ filepath, stats, oid }) => {
+      index.insert({ filepath, stats, oid });`,
+      "stats, oid });",
+      "stats, oid, replace: true });",
+      false,
+    ],
+    // `reset -- <path>`: native update_index_from_diff.
+    [
+      `        if (oid) {
+          index.insert({ filepath, stats, oid });`,
+      "stats, oid });",
+      "stats, oid, replace: true });",
+    ],
+  ] as const
+).map(([pristine, from, to, core = true]: readonly [string, string, string, boolean?]) => ({
+  pristine,
+  patched: pristine.replace(from, to),
+  core,
+}));
+
 const fileDirectoryHunks: SourceHunk[] = [
+  {
+    pristine: `  insert({ filepath, stats, oid, stage = 0 }) {`,
+    patched: `  insert({ filepath, stats, oid, stage = 0, replace = false }) {`,
+  },
   {
     pristine: `    this._addEntry(entry);
 
     this._dirty = true;
   }
 `,
-    patched: `    // Waffle: native check_file_directory_conflict; see _replaceConflicts.
-    if (stage === 0) this._replaceConflicts(filepath);
+    patched: `    // Waffle: native check_file_directory_conflict; see _fileDirectoryConflicts.
+    if (stage === 0) this._replaceConflicts(filepath, replace);
     this._addEntry(entry);
     if (this._directories) this._addDirectories(filepath);
 
     this._dirty = true;
   }
 
-  // Waffle: native has_dir_name and has_file_name with ok_to_replace. A stage-0 entry replaces
-  // the stage-0 entry at each of its parent directories, and every stage-0 entry below it.
-  // Native compares stages the same way, so an unmerged path keeps its conflict stages.
-  _replaceConflicts(filepath) {
+  // Waffle: native add_index_entry_with_check. Without ADD_CACHE_OK_TO_REPLACE a conflict fails
+  // the insert before anything changes; with it, each conflicting stage-0 entry goes.
+  _replaceConflicts(filepath, replace) {
+    const conflicts = this._fileDirectoryConflicts(filepath);
+    if (conflicts.length > 0 && !replace) {
+      throw new Error(\`'\${filepath}' appears as both a file and as a directory\`)
+    }
+    for (const path of conflicts) this._removeStageZero(path);
+  }
+
+  // Waffle: native has_dir_name and has_file_name. A stage-0 entry conflicts with the stage-0
+  // entry at each of its parent directories, and every stage-0 entry below it. Native compares
+  // only the same stage, so another stage of those paths is no conflict.
+  _fileDirectoryConflicts(filepath) {
+    const conflicts = [];
     for (let end = filepath.indexOf('/'); end !== -1; end = filepath.indexOf('/', end + 1)) {
-      const parent = this._entries.get(filepath.slice(0, end));
-      if (parent?.flags.stage === 0) this._entries.delete(parent.path);
+      const parent = filepath.slice(0, end);
+      if (this._entries.get(parent)?.flags.stage === 0) conflicts.push(parent);
     }
     // A stage-0 file here means nothing below it can be at stage 0.
-    if (this._entries.get(filepath)?.flags.stage === 0) return
+    if (this._entries.get(filepath)?.flags.stage === 0) return conflicts
     if (!this._directories) {
       this._directories = new Set();
       for (const path of this._entries.keys()) this._addDirectories(path);
     }
-    if (!this._directories.has(filepath)) return
+    if (!this._directories.has(filepath)) return conflicts
     const below = filepath + '/';
     for (const [path, entry] of this._entries) {
-      if (path.startsWith(below) && entry.flags.stage === 0) this._entries.delete(path);
+      if (path.startsWith(below) && entry.flags.stage === 0) conflicts.push(path);
     }
+    return conflicts
   }
 
-  // Waffle: every directory that has held an entry since _replaceConflicts first ran. Deletes
-  // leave names behind, so a name only means the entries must be scanned, which keeps inserts
-  // that conflict with nothing from scanning the whole index.
+  // Waffle: native remove_index_entry_at, which removes one stage. The path's other stages stay,
+  // held by the lowest of them as fromBuffer leaves an unmerged path, and it stays unmerged.
+  _removeStageZero(path) {
+    const stages = this._entries.get(path).stages;
+    stages[0] = undefined;
+    const lowest = stages.find(Boolean);
+    if (!lowest) {
+      this._entries.delete(path);
+      return
+    }
+    lowest.stages = stages;
+    this._entries.set(path, lowest);
+  }
+
+  // Waffle: every directory that has held an entry since _fileDirectoryConflicts first ran.
+  // Deletes leave names behind, so a name only means the entries must be scanned, which keeps
+  // inserts that conflict with nothing from scanning the whole index.
   _addDirectories(filepath) {
     for (let end = filepath.indexOf('/'); end !== -1; end = filepath.indexOf('/', end + 1)) {
       this._directories.add(filepath.slice(0, end));
@@ -1179,7 +1269,7 @@ const fileDirectoryHunks: SourceHunk[] = [
 `,
   },
 ];
-const hunks = rawPathHunks.concat(racyHunks, fileDirectoryHunks);
+const hunks = rawPathHunks.concat(racyHunks, fileDirectoryHunks, replacingCallers);
 
 /** How often a hunk's pristine text appears in a file: once where it applies, else never. */
 function hunkCount(file: string, hunk: SourceHunk) {
