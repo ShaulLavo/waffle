@@ -126,6 +126,28 @@ async function push(context: GitContext, parsed: ReturnType<typeof options>) {
   }
   await git.checkout({ ...context, ref: head, noUpdateHead: true, force: true });
   for (const path of untracked) await context.fs.promises.unlink(`${context.dir}/${path}`);
+  await removeEmptiedDirectories(context, untracked);
+}
+
+/**
+ * Remove the directories that deleting `paths` left empty, deepest first, as native `stash
+ * push -u` does when it cleans the untracked files with `clean -d`. A directory that still
+ * holds anything, such as an ignored file, stays.
+ */
+async function removeEmptiedDirectories(context: GitContext, paths: readonly string[]) {
+  const parents = new Set<string>();
+  for (const path of paths)
+    for (let end = path.lastIndexOf("/"); end > 0; end = path.lastIndexOf("/", end - 1))
+      parents.add(path.slice(0, end));
+  const deepestFirst = Array.from(parents).sort((left, right) => right.length - left.length);
+  for (const parent of deepestFirst)
+    await context.fs.promises.rmdir(`${context.dir}/${parent}`).catch(keepNonEmpty);
+}
+
+function keepNonEmpty(error: unknown) {
+  const code = error && typeof error === "object" && "code" in error ? error.code : undefined;
+  if (code === "ENOTEMPTY" || code === "EEXIST" || code === "ENOTDIR") return;
+  throw error;
 }
 
 async function snapshot(

@@ -562,7 +562,113 @@ const racyHunks: SourceHunk[] = [
                   index.entriesMap.get(entry._fullpath)._verified = true;`,
   },
 ];
-const hunks = rawPathHunks.concat(racyHunks);
+/**
+ * What `stash push` and every checkout need to leave the work tree as native Git does, and the
+ * index entries Waffle refuses instead of misreading.
+ */
+const checkoutParityHunks: SourceHunk[] = [
+  {
+    // Upstream decoded the target as UTF-8 and called symlink over whatever was there, so a
+    // retargeted link failed with EEXIST and a raw target was written changed.
+    pristine: `  async writelink(filename, buffer) {
+    return this._symlink(buffer.toString('utf8'), filename)
+  }`,
+    patched: `  async writelink(filename, buffer) {
+    // Waffle: replace what is there, as native checkout unlinks before it writes, and keep the
+    // target's bytes: a POSIX target need not be UTF-8.
+    await this.rm(filename);
+    return this._symlink(buffer, filename)
+  }`,
+    only: ["index.js", "index.cjs", "models/index.js"],
+  },
+  {
+    // Upstream converted only for the exact string 'true'; native converts for input too, and
+    // for every spelling git_config_bool reads as true.
+    pristine: `    if (options.autocrlf === 'true') {`,
+    patched: `    // Waffle: core.autocrlf input, or true as git_config_bool reads it (true, yes, on, or a
+    // nonzero integer, in any case), turns CRLF into LF on the way into Git.
+    const autocrlf = String(options.autocrlf).toLowerCase();
+    const autocrlfNumber = /^[+-]?[0-9]+$/.test(autocrlf) ? Number(autocrlf) : 0;
+    if (autocrlf === 'input' || ['true', 'yes', 'on'].includes(autocrlf) || autocrlfNumber !== 0) {`,
+    only: ["index.js", "index.cjs", "models/index.js"],
+  },
+  {
+    pristine: `      throw new InternalError(\`Unsupported dircache version: \${version}\`)`,
+    patched: `      // Waffle: name the index this parser cannot read instead of reporting an internal error.
+      // Native writes version 3 for intent-to-add and skip-worktree entries, which sparse
+      // checkouts use, and version 4 when index.version or feature.manyFiles asks for it.
+      throw new Error(
+        \`index version \${version} is not supported: Waffle's Git reads version 2, without \` +
+          'intent-to-add, skip-worktree or sparse entries'
+      )`,
+  },
+  {
+    // Native leaves an assume-unchanged entry's file alone: status and stash ignore its edits.
+    // Upstream compared it like any other, so a stash saved the edit a native one ignores.
+    pristine: `      entry.flags = parseCacheEntryFlags(flags);`,
+    patched: `      entry.flags = parseCacheEntryFlags(flags);
+      // Waffle: refuse an assume-unchanged entry rather than compare it as native would not.
+      if (entry.flags.assumeValid)
+        throw new Error(
+          'assume-unchanged index entries are not supported; clear them with ' +
+            'git update-index --no-assume-unchanged'
+        )`,
+  },
+  {
+    // A forced checkout rewrote a file only when its content differed, so `stash push` left a
+    // stashed mode change (chmod +x) in the work tree.
+    pristine: `                  } else {
+                    return ['conflict', fullpath]
+                  }
+                }
+              } else if (force) {`,
+    patched: `                  } else {
+                    return ['conflict', fullpath]
+                  }
+                }
+                // Waffle: a forced checkout restores the mode too, as native reset --hard does.
+                if (force && (await workdir.mode()) !== (await commit.mode()))
+                  return ['update', fullpath, await commit.oid(), await commit.mode(), true]
+              } else if (force) {`,
+    core: true,
+  },
+  {
+    // A checkout that deleted every file in a directory left the empty directory behind.
+    pristine: `            throw new MultipleGitError(rejections)
+          }
+        }
+      );
+    }
+
+    if (onPostCheckout) {`,
+    patched: `            throw new MultipleGitError(rejections)
+          }
+        }
+      );
+    }
+
+    // Waffle: remove the directories the deletions left empty, deepest first, as native
+    // checkout's schedule_dir_for_removal does. A directory that still holds anything stays.
+    const emptied = new Set();
+    for (const [method, fullpath] of ops) {
+      if (method !== 'delete') continue
+      for (let end = fullpath.lastIndexOf('/'); end > 0; end = fullpath.lastIndexOf('/', end - 1))
+        emptied.add(fullpath.slice(0, end));
+    }
+    for (const parent of Array.from(emptied).sort((a, b) => b.length - a.length)) {
+      try {
+        await fs.rmdir(\`\${dir}/\${parent}\`);
+      } catch (err) {
+        if (!['ENOTEMPTY', 'EEXIST', 'ENOTDIR'].includes(err.code)) throw err
+      }
+    }
+
+    if (onPostCheckout) {`,
+    core: true,
+  },
+];
+
+const hunks = rawPathHunks.concat(racyHunks, checkoutParityHunks);
 
 /** How often a hunk's pristine text appears in a file: once where it applies, else never. */
 function hunkCount(file: string, hunk: SourceHunk) {
