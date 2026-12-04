@@ -95,6 +95,7 @@ const reporter: SuiteBatch[] = [
     concurrency: 2,
     tasks: [
       { runner: reporterControls, engines: ["chromium", "--prepared"] },
+      { runner: reporterControls, engines: ["firefox", "--prepared"] },
       { runner: reporterControls, engines: ["webkit", "--prepared"] },
     ],
   },

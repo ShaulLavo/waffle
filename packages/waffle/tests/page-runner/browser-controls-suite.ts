@@ -388,18 +388,17 @@ export async function checkControl(
 
 function collectEngineControls(engine: string, root: string): ControlTask[] {
   const selected = process.env.PAGE_RUNNER_CONTROL_FILTER;
-  if (engine === "firefox") {
-    if (selected && selected !== "key-press")
-      throw new Error("Firefox controls select key-press only");
-    return [{ control: "key-press", run: () => keyPressControl(engine, root) }];
-  }
-  if (engine !== "chromium" && engine !== "webkit")
+  if (engine !== "chromium" && engine !== "firefox" && engine !== "webkit")
     throw new Error(`Unsupported control engine ${engine}`);
   const tasks: ControlTask[] = [];
   const add = (control: string, run: () => Promise<void>, serialGroup?: string) => {
     if (!selected || control.includes(selected)) tasks.push({ control, serialGroup, run });
   };
-  if (engine === "chromium") add("key-press", () => keyPressControl(engine, root));
+  if (engine !== "webkit") add("key-press", () => keyPressControl(engine, root));
+  if (engine === "firefox") {
+    add("host-storage-pass", () => hostStorageControl(engine, "pass", root));
+    return tasks;
+  }
   for (const mode of fixtureControlModes)
     add(`fixture-capability-${mode}`, () => fixtureCapabilityControl(engine, mode, root));
   const workerModes =
