@@ -1477,14 +1477,18 @@ test("terminating the in-realm kernel after takeover closes its channel", async 
   const { channels } = withBrowserStorage();
   const workspaces = createBrowserWorkspacesApi();
   const { id } = await workspaces.create({ name: "terminate-after-takeover" });
-  const count = () => channels.get(WORKSPACE_TAKEOVER_CHANNEL)?.size ?? 0;
-  const before = count();
+  const active = () => channels.get(WORKSPACE_TAKEOVER_CHANNEL);
+  const before = new Set(active());
   const { fs } = await workspaceFilesystem([{ at: "/", type: "diskfs", workspace: id }]);
-  expect(count()).toBe(before + 1);
+  const kernelChannel = Array.from(active() ?? []).find((channel) => !before.has(channel));
+  expect(kernelChannel).toBeDefined();
   expect(await workspaces.requestTakeover(id)).toMatchObject({ status: "released" });
   expect(fs.ownershipLost).toBe(true);
   await fs.dispose();
-  await until(() => count() === before, "the terminated kernel's takeover channel to close");
+  await until(
+    () => !active()?.has(kernelChannel),
+    "the terminated kernel's takeover channel to close",
+  );
 });
 
 test("R3 P1 #5: a normal unmount does not wait on a detached bind's open file", async () => {

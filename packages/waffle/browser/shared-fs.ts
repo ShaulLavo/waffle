@@ -183,22 +183,22 @@ function deriveOpfsWorker(source: WorkerSource | undefined): PageOpfsIo | undefi
   }
   if (!url) return undefined;
   url.hash = "#opfs-io";
-  const worker = new Worker(url, { type: "module", name: "waffle-opfs-io" });
+  let worker: Worker | undefined = new Worker(url, { type: "module", name: "waffle-opfs-io" });
   const io = new MessageChannelConstructor();
   worker.postMessage({ type: "attach-port", port: io.port2 }, [io.port2]);
   const control = new MessageChannelConstructor();
-  let stopped = false;
   const stop = () => {
-    if (stopped) return;
-    stopped = true;
-    worker.removeEventListener("error", reportLoss);
-    worker.removeEventListener("messageerror", reportLoss);
-    worker.terminate();
+    const retiring = worker;
+    if (!retiring) return;
+    worker = undefined;
+    retiring.removeEventListener("error", reportLoss);
+    retiring.removeEventListener("messageerror", reportLoss);
+    retiring.terminate();
     control.port1.postMessage("retired");
     control.port1.close();
   };
   const reportLoss = () => {
-    if (stopped) return;
+    if (!worker) return;
     control.port1.postMessage("lost");
     stop();
   };
