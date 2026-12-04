@@ -57,12 +57,26 @@ it removes an empty directory the caller cannot read, as `rmdir` would. Another 
 `EACCES` on a nonempty directory the caller cannot read, stops it partway and leaves what it had
 not reached yet.
 
+## Replacing a file
+
+`rename` over an existing file replaces it atomically on every root, as POSIX `rename(2)` does. A
+concurrent `stat`, `open`, `readFile` or `readlink` of the destination sees the old file or the new
+one, never `ENOENT`. `replaceSymlink` and file stage commits replace their destination the same
+way. A file descriptor open on the replaced file keeps reading it until it closes, and its storage
+is freed after that.
+
 ## Workspace leases
 
 Only one runtime at a time may own a persistent workspace. For both IndexedDB and OPFS, the kernel
 worker takes an exclusive Web Lock on the workspace before mounting it. With `onBusy: "error"`, a
 held lock fails startup with `VfsError` code `WORKSPACE_BUSY`. With `onBusy: "wait"`, startup waits
 until the owner releases it.
+
+If the OPFS I/O worker fails to answer a close request within the 1.5-second takeover grace
+period, the kernel retires that volume’s worker, fails its pending I/O, and releases its workspace
+lock. When the page owns that worker, the lock stays held until the page confirms it stopped the
+worker, so the next owner never opens the volume while the old worker still holds its handles.
+The volume's share of the runtime OPFS handle budget stays reserved until the same point.
 
 After a lock handoff, an OPFS successor retries opening the metadata handle for up to three
 seconds while the previous worker shuts down. It must acquire that handle before it can use

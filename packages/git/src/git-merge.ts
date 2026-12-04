@@ -1,4 +1,4 @@
-import * as git from "isomorphic-git";
+import * as git from "#isomorphic-git";
 import {
   arity,
   clean,
@@ -8,6 +8,7 @@ import {
   options,
   type GitContext,
 } from "./git-context";
+import { conflictStatus, withIndexLock } from "./git-index";
 import { requireSafeNames } from "./git-names";
 import { commitOf, resolveRevision, shallowCommits } from "./git-refs";
 
@@ -20,16 +21,9 @@ export async function clearMerge(context: GitContext) {
 
 export async function gitMerge(context: GitContext, args: readonly string[]) {
   const parsed = options(args, ["--ff-only", "--no-ff", "--abort"], ["-m", "--message"]);
-  const merging = await exists(context.fs, `${context.gitdir}/MERGE_HEAD`);
-  if (parsed.flags.has("--abort")) {
-    arity(args, 1);
-    if (!merging) throw new GitFailure("no merge to abort");
-    await requireSafeNames(context);
-    await git.abortMerge(context);
-    return clearMerge(context);
-  }
+  if (parsed.flags.has("--abort")) return abortMerge(context, args);
+  await requireNoMerge(context);
   arity(parsed.paths, 1);
-  if (merging) throw new GitFailure("finish or abort the current merge first", 1);
   if (parsed.flags.has("--ff-only") && parsed.flags.has("--no-ff"))
     throw new GitFailure("incompatible merge flags", 129);
   await shallowCommits(context);
@@ -43,6 +37,21 @@ export async function gitMerge(context: GitContext, args: readonly string[]) {
   const head = await git.resolveRef({ ...context, ref: ours });
   const bases: string[] = await git.findMergeBase({ ...context, oids: [head, target.commit] });
   await requireSafeNames(context, [target.commit].concat(bases));
+  // Like native, a merge that is already up to date leaves the index alone and needs no lock.
+  if (bases.includes(target.commit)) return;
+  const merge = { parsed, target, ours, head };
+  return withIndexLock(context, () => mergeCommit(context, merge));
+}
+
+interface Merge {
+  readonly parsed: ReturnType<typeof options>;
+  readonly target: { readonly ref: string; readonly commit: string };
+  readonly ours: string;
+  readonly head: string;
+}
+
+async function mergeCommit(context: GitContext, { parsed, target, ours, head }: Merge) {
+  const theirs = parsed.paths[0];
   await clean(context);
   const author = await identity(context, "AUTHOR");
   const committer = await identity(context, "COMMITTER");
@@ -72,6 +81,30 @@ export async function gitMerge(context: GitContext, args: readonly string[]) {
     );
     throw new GitFailure(error.message, 1);
   }
+}
+
+async function abortMerge(context: GitContext, args: readonly string[]) {
+  arity(args, 1);
+  if (!(await exists(context.fs, `${context.gitdir}/MERGE_HEAD`)))
+    throw new GitFailure("There is no merge to abort (MERGE_HEAD missing).");
+  return withIndexLock(context, async () => {
+    await requireSafeNames(context);
+    await git.abortMerge(context);
+    await clearMerge(context);
+  });
+}
+
+/**
+ * Refuse to start a merge over an unfinished one, as native `cmd_merge` does before it reads
+ * the merge target: unmerged index entries first, then `MERGE_HEAD`, both exit 128.
+ */
+async function requireNoMerge(context: GitContext) {
+  if ((await conflictStatus(context)).size)
+    throw new GitFailure("Merging is not possible because you have unmerged files.");
+  if (await exists(context.fs, `${context.gitdir}/MERGE_HEAD`))
+    throw new GitFailure(
+      "You have not concluded your merge (MERGE_HEAD exists).\nPlease, commit your changes before you merge.",
+    );
 }
 
 /**

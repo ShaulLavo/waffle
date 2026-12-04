@@ -73,6 +73,7 @@ import {
   bootstrapDiskfsVolume,
   compareWriteItems,
   finalizeDiskfsPublicCommit,
+  ReclaimClaims,
   reclaimDetachedSubtreeIfDir,
   restoreDiskfsArchiveMetadata,
   type DiskfsPublicCommitMeta,
@@ -93,6 +94,8 @@ import {
   readDiskFileRange,
   readDiskParentLinks,
   readDiskRawBlock,
+  releaseDiskDirEntryTarget,
+  replaceDiskDirEntry,
   warmDiskMetadataTrees,
   type DiskDirEntryHost,
   type DiskReadHelperHost,
@@ -207,7 +210,7 @@ export class DiskfsDriver implements FilesystemDriver {
   private readonly openRefs = new Map<InodeId, number>();
   /** Former parents of removed directories that are still open, for `..` (Linux keeps d_parent). */
   private readonly removedDirParents = new Map<InodeId, InodeId>();
-  private readonly reclaimingDirs = new Map<InodeId, number>();
+  private readonly reclaiming = new ReclaimClaims();
   private readonly revisions = new Map<bigint, PinnedDiskRevision>();
   private readonly activeStages = new Map<bigint, FileStageHandle>();
   private opUndoNewPbns: bigint[] | undefined;
@@ -287,6 +290,10 @@ export class DiskfsDriver implements FilesystemDriver {
 
   /** Open an existing diskfs volume or format a fresh one when `formatIfEmpty: true`. */
   static async open(disk: ExtentDisk, options: DiskfsOpenOptions = {}): Promise<DiskfsDriver> {
+    // Validate before fencing, so a refused volume is left as it was. Then reload under the fence:
+    // an earlier owner that ignored the workspace lock may have committed in between.
+    await bootstrapDiskfsVolume(disk, options);
+    await disk.claimOwnership();
     const boot = await bootstrapDiskfsVolume(disk, options);
     if (boot.fresh) {
       const driver = new DiskfsDriver(disk, boot.uuid, 1, 0n, boot.rootRecord, false, options);
@@ -408,12 +415,13 @@ export class DiskfsDriver implements FilesystemDriver {
     name: Uint8Array,
   ): Promise<LookupResult | undefined> {
     return this.reads.run(async () => {
+      // One snapshot for the entry and its inode: a rename between the two may free the old target.
+      const { dirEntries, inodes } = this.roots;
       const dir = await this.requireDirectoryReadOnly(directory);
-      const key = encodeDirEntryKey(dir.ino, name);
-      const raw = await this.btree.getRaw(this.roots.dirEntries, key);
+      const raw = await this.btree.getRaw(dirEntries, encodeDirEntryKey(dir.ino, name));
       if (!raw) return undefined;
       const entry = decodeDirEntry(raw);
-      const target = await this.requireInodeReadOnly(entry.targetIno);
+      const target = await this.requireInodeReadOnly(entry.targetIno, inodes);
       return {
         inode: this.toRecord(target),
         entryVersion: this.formatEntryVersion(dir.ino, entry.entryVersion),
@@ -512,11 +520,10 @@ export class DiskfsDriver implements FilesystemDriver {
       requireInode: (ino) => this.requireInode(ino),
       requireDirectory: (ino) => this.requireDirectory(ino),
       putInode: (node) => this.putInode(node),
-      attachEntry: (parent, name, child) => this.attachEntry(parent, name, child),
-      detachEntry: (parent, name, targetIno) => this.detachEntry(parent, name, targetIno),
+      ...this.dirEntryOps(),
       allocateDataBlock: (bytes, owned) => this.allocateDataBlock(bytes, owned),
       readDataBlock: (ref) => this.readDataBlock(ref),
-      getDirectoryParent: (ino) => this.getDirectoryParent(ino),
+      getDirectoryParent: (ino) => this.parentLinkOf(ino),
       assertFullEntryVersion: (parentIno, existingRaw, expected) =>
         this.assertFullEntryVersion(parentIno, existingRaw, expected),
       formatContentVersion: (seq) => this.formatContentVersion(seq),
@@ -675,7 +682,7 @@ export class DiskfsDriver implements FilesystemDriver {
   }
 
   tryRetainOpen(inode: InodeId): boolean {
-    if (this.reclaimingDirs.has(inode)) return false;
+    if (this.reclaiming.has(inode)) return false;
     this.retainOpen(inode);
     return true;
   }
@@ -713,12 +720,15 @@ export class DiskfsDriver implements FilesystemDriver {
     }).catch(() => undefined);
   }
 
-  async getDirectoryParent(inode: InodeId): Promise<ParentLink | undefined> {
+  getDirectoryParent(inode: InodeId): Promise<ParentLink | undefined> {
+    return this.reads.run(() => this.parentLinkOf(inode));
+  }
+
+  /** Ops call this directly: a read entered inside an op would wait on the op's own read hold. */
+  private async parentLinkOf(inode: InodeId): Promise<ParentLink | undefined> {
     if (inode === this.rootInode) return undefined;
-    return this.reads.run(async () => {
-      const { links } = await readDiskParentLinks(this.btree, this.roots.reverseLinks, inode, 1);
-      return links[0];
-    });
+    const { links } = await readDiskParentLinks(this.btree, this.roots.reverseLinks, inode, 1);
+    return links[0];
   }
 
   getRemovedDirectoryParent(inode: InodeId): InodeId | undefined {
@@ -765,19 +775,10 @@ export class DiskfsDriver implements FilesystemDriver {
       requireInode: (ino) => this.requireInode(ino),
       requireDirectory: (ino) => this.requireDirectory(ino),
       putInode: (node) => this.putInode(node),
-      attachEntry: (parent, name, child) => this.attachEntry(parent, name, child),
-      detachEntry: (parent, name, targetIno) => this.detachEntry(parent, name, targetIno),
-      isInodePinned: (ino) => (this.openRefs.get(ino) ?? 0) > 0 || this.hasActiveRevision(ino),
-      beginReclaimingDir: (ino) => {
-        if ((this.openRefs.get(ino) ?? 0) > 0 || this.hasActiveRevision(ino)) return false;
-        this.reclaimingDirs.set(ino, (this.reclaimingDirs.get(ino) ?? 0) + 1);
-        return true;
-      },
-      endReclaimingDir: (ino) => {
-        const next = (this.reclaimingDirs.get(ino) ?? 0) - 1;
-        if (next > 0) this.reclaimingDirs.set(ino, next);
-        else this.reclaimingDirs.delete(ino);
-      },
+      ...this.dirEntryOps(),
+      beginReclaiming: (ino) =>
+        !this.openRefs.has(ino) && !this.hasActiveRevision(ino) && this.reclaiming.begin(ino),
+      endReclaiming: (ino) => this.reclaiming.end(ino),
       deleteInodeAndBlocks: (ino) => this.deleteInodeAndBlocks(ino),
       allocateDataBlock: (bytes) => this.allocateDataBlock(bytes),
       flushPendingBlocksToDiskOnly: () => this.flushPendingBlocksToDiskOnly(),
@@ -1281,6 +1282,7 @@ export class DiskfsDriver implements FilesystemDriver {
     } finally {
       this.opUndoNewPbns = prevUndoNew;
       this.opUndoPrevBlocks = prevUndoReplaced;
+      if (!prevUndoReplaced) this.reads.admitReads();
     }
   }
 
@@ -1311,10 +1313,17 @@ export class DiskfsDriver implements FilesystemDriver {
     );
   }
 
+  /**
+   * A read walks the root it captured, so only a page no read can reach is rewritten in place:
+   * one allocated this epoch, inside an op that holds new reads until it publishes or rolls back,
+   * while no read is in flight.
+   */
   private canUpdatePendingNodeInPlace(pbn: bigint): boolean {
     return (
       !this.inCommit &&
+      this.opUndoPrevBlocks !== undefined &&
       this.revisions.size === 0 &&
+      !this.reads.busy &&
       this.pendingBlocks.has(pbn) &&
       !this.frozenPbns.has(pbn)
     );
@@ -1336,6 +1345,7 @@ export class DiskfsDriver implements FilesystemDriver {
     incarnation: bigint,
     crc: number,
   ): PhysicalRef {
+    this.reads.holdNewReads();
     this.setPendingBlock(pbn, bytes);
     return { pbn, incarnation, crc };
   }
@@ -1617,8 +1627,8 @@ export class DiskfsDriver implements FilesystemDriver {
     this.inodeCache.remember(node);
   }
 
-  private async requireInodeReadOnly(ino: InodeId): Promise<DiskInode> {
-    const node = await this.inodeCache.load(this.btree, this.roots.inodes, ino);
+  private async requireInodeReadOnly(ino: InodeId, root = this.roots.inodes): Promise<DiskInode> {
+    const node = await this.inodeCache.load(this.btree, root, ino, root === this.roots.inodes);
     if (!node) throw new VfsErrnoError(Errno.ENOENT, "Inode does not exist");
     return node;
   }
@@ -1676,23 +1686,26 @@ export class DiskfsDriver implements FilesystemDriver {
         this.openOrphanCount++;
         this.scheduleOrphanReclaim(ino);
       },
+      noteUnlinked: (child, parent) => {
+        if (child.kind === "directory" && this.openRefs.has(child.ino)) {
+          this.removedDirParents.set(child.ino, parent);
+        }
+      },
     };
   }
 
-  private attachEntry(parent: DiskInode, name: Uint8Array, child: DiskInode): Promise<bigint> {
-    return attachDiskDirEntry(this.dirEntryHost(), parent, name, child);
-  }
-
-  private async detachEntry(
-    parent: DiskInode,
-    name: Uint8Array,
-    targetIno: InodeId,
-  ): Promise<DiskInode> {
-    const child = await detachDiskDirEntry(this.dirEntryHost(), parent, name, targetIno);
-    if (child.kind === "directory" && this.openRefs.has(child.ino)) {
-      this.removedDirParents.set(child.ino, parent.ino);
-    }
-    return child;
+  /** Directory entry edits shared by mutations and stage commits, each on the current roots. */
+  private dirEntryOps() {
+    return {
+      attachEntry: (parent: DiskInode, name: Uint8Array, child: DiskInode) =>
+        attachDiskDirEntry(this.dirEntryHost(), parent, name, child),
+      detachEntry: (parent: DiskInode, name: Uint8Array, ino: InodeId) =>
+        detachDiskDirEntry(this.dirEntryHost(), parent, name, ino),
+      replaceEntry: (parent: DiskInode, name: Uint8Array, ino: InodeId, child: DiskInode) =>
+        replaceDiskDirEntry(this.dirEntryHost(), parent, name, ino, child),
+      releaseEntryTarget: (parent: InodeId, ino: InodeId) =>
+        releaseDiskDirEntryTarget(this.dirEntryHost(), parent, ino),
+    };
   }
 
   private async reclaimOpenOrphanIfDead(ino: InodeId): Promise<void> {

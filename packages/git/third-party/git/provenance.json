@@ -11,7 +11,9 @@
       "index.cjs": "55f1a87544a75ba5970322ec7e3dcaa6f64b0d0e9f3d1d27f609b9463a63fdb8",
       "managers/index.js": "780a4b5ea20e2df44e5dfe5aafc694ecba01b71eb62c73275daaba22465b20fb",
       "managers/index.cjs": "2a282925897c59d23742b31f743735f877d00c6991348c265a9fc0c8c6c9229f",
-      "models/index.js": "861f4111e5fcf21d57f77e4197669302fceae4f701deeb88065057d795376514"
+      "models/index.js": "861f4111e5fcf21d57f77e4197669302fceae4f701deeb88065057d795376514",
+      "package.json": "a73d5ae691fc61f15c26cb2f16113c5810eb4f6c8446b1cb73994f91c35df326",
+      "models/index.cjs": "93373aa065d21950742ac5a6eee28d159cea6407d0a1005a2f188532ffa890f4"
     },
     "patch": "scripts/patch-git-source.ts",
     "changes": [
@@ -29,6 +31,7 @@
       "Pass EILSEQ from listing refs on instead of returning an empty list",
       "Do not walk into untracked directories that checkout cannot change",
       "Do not walk into a submodule's work tree during checkout",
+      "Write the index through index.lock, failing on another writer's lock or change, and skip a stat refresh that cannot take it",
       "Skip .git entries and the metadata directory in the work-tree walker",
       "Share the tree parser's reserved-name rule as isReservedEntryName, exported from managers",
       "Pass the resolved gitdir to statusMatrix's ignore check",

@@ -1,6 +1,6 @@
-import * as git from "isomorphic-git";
-import { GitIndexManager } from "isomorphic-git/managers";
-import { FileSystem } from "isomorphic-git/models";
+import * as git from "#isomorphic-git";
+import { GitIndexManager } from "#isomorphic-git/managers";
+import { FileSystem } from "#isomorphic-git/models";
 import {
   arity,
   clean,
@@ -12,6 +12,7 @@ import {
   text,
   type GitContext,
 } from "./git-context";
+import { withIndexLock } from "./git-index";
 import { requireNewPaths, requireSafeNames } from "./git-names";
 
 export async function gitStash(context: GitContext, args: readonly string[]) {
@@ -41,13 +42,15 @@ export async function gitStash(context: GitContext, args: readonly string[]) {
   const refIdx = stashIndex(parsed.paths[1]);
   if (op !== "push" && op !== "clear" && refIdx >= entries.length)
     throw new GitFailure("no stash entry found", 1);
-  if (op === "push") return push(context, parsed);
+  if (op === "push") return withIndexLock(context, () => push(context, parsed));
   if (op === "clear" || op === "drop") {
     await git.stash({ ...context, op, refIdx });
     return;
   }
-  await apply(context, entries[refIdx].oid, parsed.flags.has("--index"));
-  if (op === "pop") await git.stash({ ...context, op: "drop", refIdx });
+  return withIndexLock(context, async () => {
+    await apply(context, entries[refIdx].oid, parsed.flags.has("--index"));
+    if (op === "pop") await git.stash({ ...context, op: "drop", refIdx });
+  });
 }
 
 function stashIndex(value?: string) {
