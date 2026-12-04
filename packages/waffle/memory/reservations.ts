@@ -449,7 +449,7 @@ export class SharedMemoryLedger {
   private readonly headrooms = new WeakMap<Headroom, Holder>();
   /**
    * Page backing that disposal returned to admission before its collection receipt. The engine
-   * may still hold it, so a native refusal while any remains records no cap.
+   * may still hold it, so a native refusal counts it toward the cap it records.
    */
   private readonly uncollected = new Set<Holder>();
   /** Group memory wrappers already handed out, each with its own receipt. */

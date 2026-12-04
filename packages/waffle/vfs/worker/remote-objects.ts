@@ -133,7 +133,14 @@ export class RemoteObjectTable {
     const resolved = Array.from(args, (arg, index) =>
       index === 0 && readInto ? readInto : this.resolveArg(arg),
     );
-    const result: unknown = await (fn as (...a: unknown[]) => unknown).apply(target, resolved);
+    let result: unknown;
+    try {
+      result = await (fn as (...a: unknown[]) => unknown).apply(target, resolved);
+    } catch (error) {
+      // Like close(2), a terminal call consumes the object even when it reports a failure.
+      if (RELEASING_METHODS.has(method)) this.release(handle);
+      throw error;
+    }
     if (RELEASING_METHODS.has(method) || isFinishedStep(method, result)) this.release(handle);
     if (readInto) return { kind: "read", bytes: readInto.subarray(0, Number(result)) };
     const encoded = this.encode(result);

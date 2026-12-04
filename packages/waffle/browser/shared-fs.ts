@@ -209,6 +209,11 @@ function resolveStorageKind(
 interface PageOpfsIo {
   readonly mount: { readonly opfsPort: MessagePort; readonly opfsControl: MessagePort };
   stop(): void;
+  /**
+   * Settles once a stop the kernel asked for threw. The kernel then answers nothing more until
+   * the page confirms a retry.
+   */
+  readonly retireFailed: Promise<void>;
 }
 
 /**
@@ -246,6 +251,8 @@ function deriveOpfsWorker(source: WorkerSource | undefined): PageOpfsIo | undefi
     worker = undefined;
     retiring.removeEventListener("error", reportLoss);
     retiring.removeEventListener("messageerror", reportLoss);
+    // The kernel keeps a workspace lock past an unanswered close until this confirms the stop.
+    control.port1.postMessage("retired");
     control.port1.close();
   };
   const reportLoss = () => {
@@ -253,12 +260,19 @@ function deriveOpfsWorker(source: WorkerSource | undefined): PageOpfsIo | undefi
     control.port1.postMessage("lost");
     attemptStop(stop);
   };
+  const retireFailed = Promise.withResolvers<void>();
   control.port1.onmessage = (event: MessageEvent<string>) => {
-    if (event.data === "retire") attemptStop(stop);
+    if (event.data !== "retire") return;
+    try {
+      stop();
+    } catch {
+      retireFailed.resolve();
+    }
   };
   worker.addEventListener("error", reportLoss);
   worker.addEventListener("messageerror", reportLoss);
-  return { mount: { opfsPort: io.port1, opfsControl: control.port2 }, stop };
+  const mount = { opfsPort: io.port1, opfsControl: control.port2 };
+  return { mount, stop, retireFailed: retireFailed.promise };
 }
 
 /** A memory root has no workspace identity to derive from: it gets one random id for its
@@ -949,13 +963,7 @@ export class SharedFilesystem {
     this.chargedLanes.clear();
     try {
       this.beginRuntimeDispose();
-      // Admitted operations wait for startup. A persistent startup still waiting on its
-      // workspace lock is cancelled by the kernel's disposal first, or joining them never ends.
-      const abandoned = this.startupPending() ? this.host.dispose() : undefined;
-      await this.joinAdmitted();
-      // A failed startup or a lost owner already stopped the kernel Worker.
-      if (abandoned) await abandoned;
-      else if (!this.kernelStopped) await this.host.dispose();
+      await this.kernelAnswer(this.disposeKernel());
     } finally {
       try {
         this.stopWorkers();
@@ -963,6 +971,34 @@ export class SharedFilesystem {
         this.transitionState({ status: "disposed" });
       }
     }
+  }
+
+  private async disposeKernel(): Promise<void> {
+    // Admitted operations wait for startup. A persistent startup still waiting on its
+    // workspace lock is cancelled by the kernel's disposal first, or joining them never ends.
+    const abandoned = this.startupPending() ? this.host.dispose() : undefined;
+    await this.joinAdmitted();
+    // A failed startup or a lost owner already stopped the kernel Worker.
+    if (abandoned) await abandoned;
+    else if (!this.kernelStopped) await this.host.dispose();
+  }
+
+  /**
+   * Wait for the kernel, unless it waits on the page to confirm an OPFS Worker stop it asked
+   * for and that threw. Retry that stop once then: a retry that throws again ends the wait,
+   * because the kernel would never answer.
+   */
+  private async kernelAnswer(pending: Promise<void>): Promise<void> {
+    const io = this.opfsIo;
+    if (!io) return pending;
+    pending.catch(() => {});
+    const answered = await Promise.race([
+      pending.then(() => true),
+      io.retireFailed.then(() => false),
+    ]);
+    if (answered) return;
+    io.stop();
+    await pending;
   }
 
   private startupPending(): boolean {
