@@ -26,6 +26,9 @@ export function parseCapabilities(value: unknown, udid: string): SafariReturned 
 export function validateFrameworkOptions(options: FrameworkOptions): void {
   if (!options.suite || !options.native.udid || !isAbsolute(options.resultPath))
     throw new Error("Invalid framework host options");
+  const timeout = options.native.connectionRetryTimeout;
+  if (timeout !== undefined && (!Number.isInteger(timeout) || timeout < 1 || timeout > 2 ** 31 - 1))
+    throw new RangeError("Invalid WebDriver connectionRetryTimeout");
   if (
     options.scope.kind !== "root-selection" ||
     options.scope.command !== "test:browser" ||

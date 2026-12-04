@@ -2,7 +2,7 @@ import { navigateTestPage } from "../../testing/browser-navigation.js";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { once } from "node:events";
 import { isAbsolute, join } from "node:path";
-import { chromium, webkit, type Browser, type Page, type Frame } from "playwright";
+import { chromium, webkit, type BrowserServer, type Page, type Frame } from "playwright";
 import {
   createFrameworkControl,
   type FrameworkHost,
@@ -587,7 +587,14 @@ export async function frameworkDOMControl(
     void webdriver(state, request, response).catch((error) => replyError(response, error));
   });
   const server = createServer((request, response) => documents(state, script, request, response));
-  let browser: Browser | undefined;
+  let browserLaunch: Promise<BrowserServer> | undefined;
+  let browserStopped: Promise<void> | undefined;
+  // The execution path reports launch errors. Cleanup joins any browser the launch acquired.
+  const stopBrowser = () =>
+    (browserStopped ??= browserLaunch?.then(
+      (browserServer) => browserServer.kill(),
+      () => {},
+    ));
   let watchdog: ReturnType<typeof setTimeout> | undefined;
   try {
     const endpoint = await listen(fake),
@@ -618,13 +625,19 @@ export async function frameworkDOMControl(
       },
     });
     const result = await host.run(async (registerClose) => {
-      browser = await (engine === "chromium" ? chromium : webkit).launch({ headless: true });
+      const browserType = engine === "chromium" ? chromium : webkit;
+      // The control verifies framework retirement. Join native fixture shutdown even
+      // if WebKit stops responding to graceful close after an injected DOM fault.
+      browserLaunch = browserType.launchServer({ host: "127.0.0.1", headless: true });
       registerClose(async () => {
         state.releaseReport?.();
         state.concurrentRelease.resolve();
         state.concurrentSettled.resolve();
-        await browser?.close();
+        await stopBrowser();
         await stopServer(server);
+      });
+      const browser = await browserType.connect((await browserLaunch).wsEndpoint(), {
+        timeout: 30_000,
       });
       const page = await browser.newPage({ viewport: { width: 700, height: 1000 } });
       state.page = page;
@@ -666,6 +679,7 @@ export async function frameworkDOMControl(
       );
       return { status: "passed" };
     });
+    await browserLaunch;
     assertResult(state, result, mode);
     const evidenceDirectory = process.env.PAGE_RUNNER_CONTROL_ARTIFACTS ?? root;
     if (!isAbsolute(evidenceDirectory))
@@ -680,8 +694,10 @@ export async function frameworkDOMControl(
     });
   } finally {
     clearTimeout(watchdog);
-    await browser?.close();
-    await stopServer(server);
-    await stopServer(fake);
+    try {
+      await stopBrowser();
+    } finally {
+      await Promise.all([stopServer(server), stopServer(fake)]);
+    }
   }
 }

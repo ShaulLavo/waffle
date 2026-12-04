@@ -256,9 +256,9 @@ impl<C: Messages> Carrier for Ws<C> {
             .map_err(|_| End::Lost)
     }
 
-    fn start_frame(&mut self, frame: Vec<u8>) -> Result<(), End> {
+    fn start_frame(&mut self, frame: Bytes) -> Result<(), End> {
         self.0
-            .start_send_unpin(Message::binary(frame))
+            .start_send_unpin(Message::Binary(frame))
             .map_err(|_| End::Lost)
     }
 

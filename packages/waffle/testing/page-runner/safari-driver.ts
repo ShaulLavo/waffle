@@ -279,7 +279,7 @@ export class SafariDriver implements Driver {
   readonly startupTimeoutMs = launcherStartupTimeoutMs + sessionCreationTimeoutMs + 5000;
   private child: ChildProcess | undefined;
   private childExit: Promise<number | null> | undefined;
-  private descriptor: AttachedConnection | undefined;
+  private descriptor: Omit<AttachedConnection, "options"> | undefined;
   private base = "";
   private port = 0;
   private session: string | undefined;
@@ -416,9 +416,22 @@ export class SafariDriver implements Driver {
     this.base = url.origin;
     await this.createSession(signal);
   }
-  connection(): AttachedConnection {
+  connection(connectionRetryTimeout = 60_000): AttachedConnection {
     if (!this.descriptor) throw new Error("No validated attached session");
-    return this.descriptor;
+    return {
+      ...this.descriptor,
+      options: {
+        hostname: "127.0.0.1",
+        port: this.port,
+        protocol: "http",
+        path: "/",
+        logLevel: "silent",
+        connectionRetryCount: 0,
+        connectionRetryTimeout,
+        waitforTimeout: 60000,
+        waitforInterval: 100,
+      },
+    };
   }
   private async createSession(signal: AbortSignal): Promise<void> {
     this.uncertain = true;
@@ -451,17 +464,6 @@ export class SafariDriver implements Driver {
       sessionId: this.session,
       capabilities,
       requestedCapabilities: requested,
-      options: {
-        hostname: "127.0.0.1",
-        port: this.port,
-        protocol: "http",
-        path: "/",
-        logLevel: "silent",
-        connectionRetryCount: 0,
-        connectionRetryTimeout: 5000,
-        waitforTimeout: 60000,
-        waitforInterval: 100,
-      },
     };
     await this.command(
       "POST",
