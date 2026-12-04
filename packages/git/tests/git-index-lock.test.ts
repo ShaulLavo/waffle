@@ -18,7 +18,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { createRuntime } from "@waffle-os/runtime";
-import * as git from "isomorphic-git";
+import * as git from "#isomorphic-git";
 import { runGit } from "../src/git-command.ts";
 import { heldFiles } from "../src/git-index.ts";
 import { gitFilesystem } from "../src/git-filesystem.ts";

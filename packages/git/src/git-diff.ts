@@ -1,4 +1,4 @@
-import * as git from "isomorphic-git";
+import * as git from "#isomorphic-git";
 import { structuredPatch } from "diff";
 import { options, output, pathspec, selected, type GitContext } from "./git-context";
 import { requireSafeNames } from "./git-names";

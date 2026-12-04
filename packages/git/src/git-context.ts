@@ -1,4 +1,4 @@
-import * as git from "isomorphic-git";
+import * as git from "#isomorphic-git";
 import type { GitCaller, GitFilesystem, GitInvocation, GitStat } from "./git-types";
 import { conflictStatus } from "./git-index";
 

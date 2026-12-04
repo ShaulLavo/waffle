@@ -224,7 +224,12 @@ export async function runtimeSize(root = PACKAGE_ROOT): Promise<{
   });
   const persistentRuntimeUnionGzip = persistentUnion.totalGzip;
   const workspacesEagerGzip = workspacesGraph.gzip(workspacesGraph.flowChunks([]));
-  const workspacesOpenGzip = workspacesGraph.gzip(workspacesGraph.flowChunks([IDB_DISK]));
+  const workspacesOpenGzip = workspacesGraph.gzip(
+    workspacesGraph.flowChunks([
+      "vfs/public/browser-workspace-disk.ts",
+      "vfs/public/workspace-session.ts",
+    ]),
+  );
   const workspacesExportImportGzip = workspacesGraph.totalGzip;
   return {
     coreGzip,
