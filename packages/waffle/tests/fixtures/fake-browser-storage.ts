@@ -217,7 +217,11 @@ export class FakeIndexedDb {
 
 export class FakeLocks {
   readonly requested: string[] = [];
+  /** How many times `query()` ran. */
+  queries = 0;
   private readonly queues = new Map<string, (() => void)[]>();
+  /** Shared holders per lock name, while their callbacks run. */
+  private readonly shared = new Map<string, number>();
   request(
     name: string,
     options: {
@@ -230,9 +234,12 @@ export class FakeLocks {
     this.requested.push(name);
     const waiters = this.queues.get(name);
     if (options.mode === "shared" && options.ifAvailable) {
-      return Promise.resolve().then(() => callback(waiters ? null : { name }));
+      if (waiters) return Promise.resolve().then(() => callback(null));
+      return this.holdShared(name, callback);
     }
-    if (waiters && options.ifAvailable) return Promise.resolve().then(() => callback(null));
+    if ((waiters || this.shared.has(name)) && options.ifAvailable) {
+      return Promise.resolve().then(() => callback(null));
+    }
     if (options.signal?.aborted) return Promise.reject(options.signal.reason);
     return new Promise((resolve, reject) => {
       const grant = (): void => {
@@ -260,6 +267,31 @@ export class FakeLocks {
   }
   held(name: string): boolean {
     return this.queues.has(name);
+  }
+  /** Like `LockManager.query`: each held lock with its mode. */
+  async query(): Promise<{
+    readonly held: readonly { readonly name: string; readonly mode: LockMode }[];
+  }> {
+    this.queries += 1;
+    const held = (mode: LockMode) => (name: string) => ({ name, mode });
+    return {
+      held: Array.from(this.queues.keys(), held("exclusive")).concat(
+        Array.from(this.shared.keys(), held("shared")),
+      ),
+    };
+  }
+  private holdShared(
+    name: string,
+    callback: (lock: { readonly name: string }) => unknown,
+  ): Promise<unknown> {
+    this.shared.set(name, (this.shared.get(name) ?? 0) + 1);
+    return Promise.resolve()
+      .then(() => callback({ name }))
+      .finally(() => {
+        const left = (this.shared.get(name) ?? 1) - 1;
+        if (left > 0) this.shared.set(name, left);
+        else this.shared.delete(name);
+      });
   }
   private release(name: string): void {
     const next = this.queues.get(name)?.shift();

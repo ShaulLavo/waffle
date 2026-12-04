@@ -1,7 +1,7 @@
 import { swiftShaderArgs } from "./gpu-browser-qualification.js";
 import { expect, jest, spyOn, test } from "bun:test";
 import * as fsPromises from "node:fs/promises";
-import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { engines, BrowserRunnerLifecycle } from "../testing/browser-runner-lifecycle.ts";
@@ -120,6 +120,48 @@ test("controller deadline marks interruption before closing owned resources", ()
   expect(result.stderr.toString()).toContain("Browser runner timed out");
 });
 
+test.skipIf(process.platform === "win32")(
+  "missing Firefox executable leaves the caller's temporary directory intact",
+  async () => {
+    const root = await mkdtemp(resolve("/tmp", "w-ff-"));
+    const callerTmp = resolve(root, "tmp");
+    const scratch = resolve(root, "scratch");
+    const existingProfile = "playwright_firefoxdev_profile-existing";
+    try {
+      await mkdir(resolve(callerTmp, existingProfile), { recursive: true });
+      const script = `import { BrowserRunnerLifecycle } from ${JSON.stringify(resolve(import.meta.dir, "../testing/browser-runner-lifecycle.ts"))};
+      const lifecycle = new BrowserRunnerLifecycle(60_000, undefined, undefined, "caller");
+      await lifecycle.init(${JSON.stringify(scratch)});
+      try {
+        await lifecycle.launch("firefox");
+      } catch (error) {
+        console.error(String(error));
+        process.exitCode = 1;
+      } finally {
+        await lifecycle.close();
+      }`;
+      const child = Bun.spawn([process.execPath, "--eval", script], {
+        env: {
+          ...process.env,
+          PLAYWRIGHT_BROWSERS_PATH: resolve(root, "empty-cache"),
+          TMPDIR: callerTmp,
+        },
+        stdout: "ignore",
+        stderr: "pipe",
+        timeout: 10_000,
+      });
+      const [exit, stderr] = await Promise.all([child.exited, new Response(child.stderr).text()]);
+      expect(await readdir(callerTmp)).toEqual([existingProfile]);
+      expect(await readdir(scratch)).toEqual([]);
+      expect(exit).toBe(1);
+      expect(stderr).toContain("Firefox executable doesn't exist");
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+  15_000,
+);
+
 for (const engine of ["chromium", "firefox", "webkit"] as const) {
   for (const args of [undefined, swiftShaderArgs] as const) {
     test(`persistent ${engine} preserves profile and owned paths with ${args ? "explicit" : "default"} args`, async () => {
@@ -138,6 +180,7 @@ for (const engine of ["chromium", "firefox", "webkit"] as const) {
           handleSIGHUP: false,
           headless: true,
           timeout: browserLaunchTimeoutMs,
+          artifactsDir: lifecycle.scratch,
           downloadsPath: lifecycle.scratch,
           tracesDir: lifecycle.scratch,
         };
@@ -147,7 +190,7 @@ for (const engine of ["chromium", "firefox", "webkit"] as const) {
         ]);
         if (args) expect(launch.mock.calls[0]?.[1]?.args).not.toBe(args);
       } finally {
-        await lifecycle.close();
+        await expect(lifecycle.close()).rejects.toThrow("cleanup failed");
         launch.mockRestore();
       }
     });
@@ -302,7 +345,7 @@ for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const)
   });
 
 for (const interruption of ["caller", "standalone"] as const)
-  test(`${interruption} browser launch disables Playwright's own process signal handlers`, async () => {
+  test(`${interruption} browser launch owns its signals and startup timeout`, async () => {
     const lifecycle = new BrowserRunnerLifecycle(600_000, 5000, undefined, interruption);
     const launch = spyOn(engines.chromium, "launchPersistentContext").mockRejectedValue(
       new Error("launch boundary"),
@@ -315,9 +358,10 @@ for (const interruption of ["caller", "standalone"] as const)
         handleSIGINT: false,
         handleSIGTERM: false,
         handleSIGHUP: false,
+        timeout: interruption === "standalone" ? browserLaunchTimeoutMs : 20_000,
       });
     } finally {
-      await lifecycle.close();
+      await expect(lifecycle.close()).rejects.toThrow("cleanup failed");
       launch.mockRestore();
     }
   });

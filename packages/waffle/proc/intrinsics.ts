@@ -3,6 +3,7 @@ export {
   atomicsStore,
   atomicsCompareExchange,
   atomicsAdd,
+  atomicsAnd,
   atomicsExchange,
   atomicsNotify,
   atomicsWait,

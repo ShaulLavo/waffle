@@ -1,5 +1,14 @@
 import type { BytePath, CallerContext, MountInfo, RootOptions } from "../types.js";
 import type { MountSpec } from "../public/types.js";
+import { Errno, VfsErrnoError } from "../errno.js";
+
+export const REPLY_SEND_FAILED = "REPLY_SEND_FAILED";
+
+export class ReplySendError extends VfsErrnoError {
+  constructor(message: string) {
+    super(Errno.EIO, message);
+  }
+}
 
 export class UnsupportedFormatError extends Error {
   override readonly name = "UnsupportedFormatError";
@@ -242,6 +251,7 @@ export type KernelWorkerRequest =
       readonly args: readonly unknown[];
     }
   | { readonly id: number; readonly type: "objectRelease"; readonly handle: number }
+  | { readonly id: number; readonly type: "mountList" }
   | {
       readonly id: number;
       readonly type: "reconcile";
@@ -275,20 +285,15 @@ export type KernelWorkerRequest =
   | { readonly id: number; readonly type: "cancelLockWaits" }
   | { readonly id: number; readonly type: "dispose" };
 
-/** Results that change the namespace carry the new mount table for `MountManager.list()`. */
-export interface MountTableResult<T> {
-  readonly value: T;
-  readonly mounts: readonly MountInfo[];
-}
-
 /**
  * `init`'s answer. `rootBackend`: where the diskfs root at `/` is stored, which the catalog may
  * choose over the requested storage; absent without a diskfs root. Unless it is `"opfs"`, the
  * kernel closed the page's OPFS port, and the page retires its OPFS I/O Worker.
  */
-export type KernelWorkerInitResult = MountTableResult<{
-  readonly rootBackend?: "opfs" | "indexeddb";
-}>;
+export interface KernelWorkerInitResult {
+  readonly value: { readonly rootBackend?: "opfs" | "indexeddb" };
+  readonly mounts: readonly MountInfo[];
+}
 
 export interface HostWatchNotification {
   readonly type: "watch-event";
@@ -313,12 +318,20 @@ interface HostOwnerLostNotification {
 export type KernelWorkerNotification = HostWatchNotification | HostOwnerLostNotification;
 
 export type KernelWorkerResponse =
-  | { readonly id: number; readonly ok: true; readonly result?: unknown }
+  | {
+      readonly id: number;
+      readonly ok: true;
+      readonly result?: unknown;
+      /** Another part or a terminal reply follows under this request ID. */
+      readonly more?: true;
+    }
   | {
       readonly id: number;
       readonly ok: false;
       readonly errno?: number;
       readonly code?: string;
+      /** The requested unmount removed a mount before reporting its error. */
+      readonly mountTableChanged?: true;
       readonly message: string;
     };
 

@@ -9,14 +9,15 @@ type StorageControl = {
   constructors: number;
   workers: number;
   returnedAt: number;
-  taskEnds: number;
   sentinelsChecked: number;
   opens: string[];
   allocationSeen: boolean;
   ackReceived: boolean;
   attempts: number;
   operation: string;
-  release(): void;
+  releaseAllocation(): void;
+  releaseTask?: () => void;
+  seedSentinels(): Promise<void>;
   exercise(name: string): Promise<void>;
   snapshot(): Promise<unknown>;
 };
@@ -28,7 +29,9 @@ declare global {
 const config = window.__suiteConfiguration;
 const foreign = `host-storage-${config.run}-foreign`;
 const sentinels = [foreign, "waffle-diskfs-waffle-workspace"];
-const release = Promise.withResolvers<void>();
+const allocationRelease = Promise.withResolvers<void>();
+const lateAllocationSettled = Promise.withResolvers<string>();
+let taskEnds = 0;
 let runtime: Runtime | undefined;
 const channelName = `host-storage-${config.run}`;
 const channel = new BroadcastChannel(channelName);
@@ -37,14 +40,14 @@ const state: StorageControl = {
   constructors: 0,
   workers: 0,
   returnedAt: Infinity,
-  taskEnds: 0,
   sentinelsChecked: 0,
   opens: [],
   allocationSeen: false,
   ackReceived: false,
   attempts: 0,
   operation: "",
-  release: release.resolve,
+  releaseAllocation: allocationRelease.resolve,
+  seedSentinels,
   exercise,
   snapshot,
 };
@@ -64,10 +67,7 @@ class ObservedWorker extends NativeWorker {
 }
 globalThis.Worker = ObservedWorker;
 async function snapshot(): Promise<unknown> {
-  if (config.role === "case") {
-    for (const name of sentinels) await sentinel(name, false);
-    state.sentinelsChecked = sentinels.length;
-  }
+  if (config.role === "case") await checkSentinels();
   return {
     role: config.role,
     returned: state.returned,
@@ -75,39 +75,51 @@ async function snapshot(): Promise<unknown> {
     workers: state.workers,
     opens: state.opens,
     attempts: state.attempts,
-    taskEnds: state.taskEnds,
+    taskEnds,
     sentinelsChecked: state.sentinelsChecked,
     reporter: window.__pageRunner,
   };
 }
-async function database(name: string): Promise<IDBDatabase> {
+function database(name: string, seed = false): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
     const request = indexedDB.open(name);
-    request.onupgradeneeded = () => request.result.createObjectStore("sentinel");
+    request.onupgradeneeded = seed
+      ? () => void request.result.createObjectStore("sentinel").put(`content:${name}`, "key")
+      : () => request.transaction?.abort();
     request.onsuccess = () => resolve(request.result);
     request.onerror = () => reject(request.error);
   });
 }
-function sentinelTransaction(db: IDBDatabase, name: string, write: boolean): Promise<void> {
+function readSentinel(db: IDBDatabase, name: string): Promise<void> {
   return new Promise<void>((resolve, reject) => {
-    const tx = db.transaction("sentinel", write ? "readwrite" : "readonly");
-    const store = tx.objectStore("sentinel");
-    const request = write ? store.put(`content:${name}`, "key") : store.get("key");
-    request.onsuccess = () => {
-      if (!write && request.result !== `content:${name}`) reject(new Error("SENTINEL_CHANGED"));
+    const tx = db.transaction("sentinel", "readonly");
+    const request = tx.objectStore("sentinel").get("key");
+    tx.oncomplete = () => {
+      if (request.result !== `content:${name}`) reject(new Error("SENTINEL_CHANGED"));
+      else resolve();
     };
-    tx.oncomplete = () => resolve();
     tx.onerror = () => reject(tx.error);
     tx.onabort = () => reject(tx.error);
   });
 }
-async function sentinel(name: string, write: boolean): Promise<void> {
+async function readAndCloseSentinel(name: string): Promise<void> {
   const db = await database(name);
   try {
-    await sentinelTransaction(db, name, write);
+    await readSentinel(db, name);
   } finally {
     db.close();
   }
+}
+async function checkSentinels(): Promise<void> {
+  await Promise.all(sentinels.map(readAndCloseSentinel));
+  state.sentinelsChecked = sentinels.length;
+}
+async function seedDatabase(name: string): Promise<void> {
+  const db = await database(name, true);
+  db.close();
+}
+async function seedSentinels(): Promise<void> {
+  await Promise.all(sentinels.map(seedDatabase));
 }
 async function exercise(name: string): Promise<void> {
   if (!state.returned || !state.ackReceived) throw new Error("CONSTRUCTOR_BEFORE_VALID_RETURN");
@@ -132,29 +144,41 @@ async function exercise(name: string): Promise<void> {
 const post = globalThis.fetch.bind(globalThis);
 Reflect.set(globalThis, "fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
   const body = String(init?.body);
-  if (body.includes('"kind":"task-end"')) state.taskEnds++;
+  const taskEnd = body.includes('"kind":"task-end"');
+  if (taskEnd) taskEnds++;
   const response = await post(input, init);
-  if (!String(init?.body).includes('"kind":"allocation"')) return response;
+  if (HOST_STORAGE_CONTROL === "late" && taskEnd && response.ok && state.ackReceived) {
+    const message: unknown = JSON.parse(body);
+    if (record(message) && message.operation === state.operation && message.status === "pass")
+      lateAllocationSettled.resolve(state.operation);
+  }
+  if (!body.includes('"kind":"allocation"')) return response;
   state.allocationSeen = true;
   state.attempts++;
-  if (["delayed", "slot"].includes(HOST_STORAGE_CONTROL) && state.attempts === 1)
-    await release.promise;
+  if (["delayed", "slot", "late"].includes(HOST_STORAGE_CONTROL) && state.attempts === 1)
+    await allocationRelease.promise;
   if (HOST_STORAGE_CONTROL === "recovered" && state.attempts === 1) throw new Error("LOST_ACK");
   if (HOST_STORAGE_CONTROL === "exhausted") throw new Error("EXHAUSTED_ACK");
-  if (HOST_STORAGE_CONTROL === "late") await new Promise((resolve) => setTimeout(resolve, 400));
   state.ackReceived = response.ok;
   return response;
 });
 startPage<Request>({
-  list: async () => {
-    for (const name of sentinels) await sentinel(name, true);
-    return { ids: ["storage"] };
-  },
+  list: async () => ({ ids: ["seed", "storage"] }),
   run: {
     kind: "host",
-    async teardown() {
+    async teardown(request) {
+      let lateOperation: string | undefined;
+      if (request.mode === "late") {
+        allocationRelease.resolve();
+        lateOperation = await lateAllocationSettled.promise;
+      }
       // A settled proof is not a physical-shutdown claim for an unfinished owner.
-      return { constructors: state.constructors, opens: state.opens, runtimePresent: !!runtime };
+      return {
+        constructors: state.constructors,
+        opens: state.opens,
+        runtimePresent: !!runtime,
+        lateOperation,
+      };
     },
   },
   finish: async (ledger) => {
@@ -167,8 +191,7 @@ startPage<Request>({
       blocked?.close();
     }
 
-    for (const name of sentinels) await sentinel(name, false);
-    state.sentinelsChecked = sentinels.length;
+    await checkSentinels();
     const fixtureRemaining = await cleanupStorage(
       sentinels.map((name) => ({ kind: "indexeddb", name })),
     );

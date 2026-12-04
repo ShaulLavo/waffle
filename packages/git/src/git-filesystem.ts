@@ -27,7 +27,12 @@ function gitPath(path: string): string {
     const byte = escape.charCodeAt(0) - 0xdc00;
     return `\\x${byte.toString(16).padStart(2, "0")}`;
   });
-  throw new GitFilesystemError("EILSEQ", shown, NOT_UTF8);
+  throw rawNameError(shown);
+}
+
+/** The refusal for a name that is not valid UTF-8, given as shown with raw bytes as `\xNN`. */
+export function rawNameError(shown: string): Error {
+  return new GitFilesystemError("EILSEQ", shown, NOT_UTF8);
 }
 
 /** Adapt only the caller's public Waffle filesystem capability, never its owner. */
