@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { after, before, test } from "node:test";
+import { after, before, test, type TestContext } from "node:test";
 import { runGit } from "../src/git-command.ts";
 import { nodeGitFilesystem } from "../src/node-filesystem.ts";
+import type { GitFilesystem } from "../src/git-types.ts";
 import { captureGit } from "./helpers/git-output.ts";
 
 const environment = {
@@ -88,3 +89,187 @@ for (const argv of [
 for (const format of ["%an", "100%", "hello", "oneline"])
   test(`git log --format=${format} is refused`, async () =>
     assert.deepEqual(await waffle(["log", `--format=${format}`]), { status: 129, stdout: "" }));
+
+/** A new repository, removed when the test ends, and a native Git runner in it. */
+function scratch(context: TestContext) {
+  const dir = mkdtempSync(join(tmpdir(), "waffle-git-log-format-"));
+  context.after(() => rmSync(dir, { recursive: true, force: true }));
+  const native = (args: readonly string[], input?: Buffer | string) =>
+    execFileSync("git", ["-C", dir].concat(args), { env: environment, input });
+  native(["init", "-q", "-b", "main"]);
+  return { dir, native };
+}
+
+/** Commit `message` as raw bytes, with `encoding` recorded in the commit when given. */
+function commitBytes(
+  native: ReturnType<typeof scratch>["native"],
+  message: Buffer,
+  encoding?: string,
+) {
+  const config = encoding ? ["-c", `i18n.commitEncoding=${encoding}`] : [];
+  const commit = ["commit", "-q", "--allow-empty", "--cleanup=verbatim", "-F", "-"];
+  native(config.concat(commit), message);
+}
+
+/** Waffle's and native's exit status and stdout bytes for `argv` in `dir`. */
+async function both(dir: string, argv: readonly string[], fs: GitFilesystem = nodeGitFilesystem) {
+  const chunks: Uint8Array[] = [];
+  const status = await runGit(fs, {
+    argv,
+    cwd: dir,
+    env: environment,
+    stdout: (bytes) => void chunks.push(bytes),
+    stderr: () => undefined,
+  });
+  const result = spawnSync("git", argv, { cwd: dir, env: environment });
+  return {
+    waffle: { status, stdout: Buffer.concat(chunks).toString("hex") },
+    native: { status: result.status, stdout: result.stdout.toString("hex") },
+  };
+}
+
+/**
+ * `%s` prints the subject's own bytes: an interior CR, bytes that are not UTF-8 in a commit
+ * that names no encoding, and a commit in ISO-8859-1 or Shift_JIS, which native re-encodes to
+ * UTF-8, as `i18n.logOutputEncoding` set to UTF-8 also asks.
+ */
+for (const [name, message, encoding, config] of [
+  ["an interior CR", Buffer.from("a\rb  \r\nmore\n"), undefined, []],
+  ["bytes that are not UTF-8", Buffer.from([0x63, 0xe9, 0xff, 0x0a]), undefined, []],
+  ["an ISO-8859-1 commit", Buffer.from([0x63, 0x61, 0x66, 0xe9, 0x80, 0x0a]), "ISO-8859-1", []],
+  ["a Shift_JIS commit", Buffer.from([0x93, 0xfa, 0x96, 0x7b, 0x0a]), "Shift_JIS", []],
+  [
+    "an ISO-8859-1 commit with UTF-8 output",
+    Buffer.from([0xe9, 0x0a]),
+    "ISO-8859-1",
+    ["i18n.logOutputEncoding", "utf8"],
+  ],
+] as const)
+  test(`git log --format=%s keeps the subject bytes of ${name}`, async (context) => {
+    const { dir, native } = scratch(context);
+    if (config.length) native(["config"].concat(config));
+    commitBytes(native, message, encoding);
+    const { waffle, native: expected } = await both(dir, ["log", "--format=%s"]);
+    assert.deepEqual(waffle, expected);
+  });
+
+/** Native converts to another output encoding; Waffle writes only UTF-8 and refuses first. */
+test("git log --format=%s with another output encoding is refused", async (context) => {
+  const { dir, native } = scratch(context);
+  native(["config", "i18n.logOutputEncoding", "ISO-8859-1"]);
+  commitBytes(native, Buffer.from("subject\n"));
+  const { waffle } = await both(dir, ["log", "--format=%s"]);
+  assert.deepEqual(waffle, { status: 129, stdout: "" });
+});
+
+/** `%h` and `--oneline` abbreviate to `core.abbrev`. */
+for (const abbrev of ["12", "no"])
+  for (const argv of [["log", "--format=%h"], ["log", "--oneline"]])
+    test(`git ${argv.join(" ")} with core.abbrev=${abbrev} matches native Git`, async (context) => {
+      const { dir, native } = scratch(context);
+      native(["config", "core.abbrev", abbrev]);
+      commitBytes(native, Buffer.from("one\n"));
+      commitBytes(native, Buffer.from("two\n"));
+      const { waffle, native: expected } = await both(dir, argv);
+      assert.deepEqual(waffle, expected);
+    });
+
+/** Native keeps the last of `--oneline`, `--format` and `--pretty`. */
+for (const argv of [
+  ["log", "--format=%s", "--oneline"],
+  ["log", "--oneline", "--format=%s"],
+  ["log", "--format=%s", "--pretty=%H"],
+  ["log", "--pretty=tformat:%H", "--format=%s"],
+  ["log", "-n", "1", "--format=%H", "--oneline"],
+])
+  test(`git ${argv.join(" ")} uses the last layout, as native Git does`, async () => {
+    const { waffle, native: expected } = await both(repository, argv);
+    assert.deepEqual(waffle, expected);
+  });
+
+/** Reads under `.git/objects`, by path: directory listings and file reads. */
+function countingObjects() {
+  const listed = new Map<string, number>();
+  const read = new Map<string, number>();
+  const count = (map: Map<string, number>, path: string) => map.set(path, (map.get(path) ?? 0) + 1);
+  const fs: GitFilesystem = {
+    promises: {
+      ...nodeGitFilesystem.promises,
+      readdir: (path, ...rest) => {
+        if (String(path).includes("/.git/objects")) count(listed, path);
+        return nodeGitFilesystem.promises.readdir(path, ...rest);
+      },
+      readFile: (path, ...rest) => {
+        if (String(path).endsWith(".idx")) count(read, path);
+        return nodeGitFilesystem.promises.readFile(path, ...rest);
+      },
+    },
+  };
+  return { fs, listed, read };
+}
+
+/** A loose object fan-out directory. */
+const FANOUT = /\/objects\/[0-9a-f]{2}$/u;
+
+/** A log of 40 commits, half packed and half loose, so the lookups cover both stores. */
+function history(context: TestContext) {
+  const { dir, native } = scratch(context);
+  for (let index = 0; index < 40; index++) {
+    commitBytes(native, Buffer.from(`commit ${index}\n`));
+    if (index === 19) native(["repack", "-q", "-a", "-d"]);
+  }
+  return dir;
+}
+
+/**
+ * `%h` makes one lookup per command: each loose fan-out directory and each pack index read once,
+ * beyond what reading the commits themselves takes, which a `%H` log measures.
+ */
+test("git log --format=%h reads each object directory and pack index once", async (context) => {
+  const dir = history(context);
+  const plain = countingObjects();
+  const abbreviated = countingObjects();
+  const full = await both(dir, ["log", "--format=%H %s"], plain.fs);
+  assert.deepEqual(full.waffle, full.native);
+  const short = await both(dir, ["log", "--format=%h %s"], abbreviated.fs);
+  assert.deepEqual(short.waffle, short.native);
+  const fanouts = Array.from(abbreviated.listed).filter(([path]) => FANOUT.test(path));
+  assert.ok(fanouts.length > 0, "no loose fan-out directory was listed");
+  for (const [path, times] of fanouts) assert.equal(times, 1, `${path} was listed ${times} times`);
+  const pack = `${dir}/.git/objects/pack`;
+  const packListings = (abbreviated.listed.get(pack) ?? 0) - (plain.listed.get(pack) ?? 0);
+  assert.equal(packListings, 1, `%h listed objects/pack ${packListings} more times than %H`);
+  assert.ok(abbreviated.read.size > 0, "no pack index was read");
+  for (const [path, times] of abbreviated.read)
+    assert.equal(times - (plain.read.get(path) ?? 0), 1, `${path} was read ${times} times`);
+});
+
+/** A format without `%h` makes no abbreviation lookup: no loose fan-out directory is listed. */
+test("git log --format=%H %s lists no loose object directory", async (context) => {
+  const dir = history(context);
+  const { fs, listed } = countingObjects();
+  const { waffle, native: expected } = await both(dir, ["log", "--format=%H %s"], fs);
+  assert.deepEqual(waffle, expected);
+  assert.deepEqual(Array.from(listed.keys()).filter((path) => FANOUT.test(path)), []);
+});
+
+/** A packed history with a file in `objects/pack` whose name is not UTF-8. */
+function strayPackEntry(context: TestContext) {
+  const { dir, native } = scratch(context);
+  commitBytes(native, Buffer.from("one\n"));
+  commitBytes(native, Buffer.from("two\n"));
+  native(["repack", "-q", "-a", "-d"]);
+  const pack = Buffer.from(join(dir, ".git/objects/pack/ignored-"));
+  writeFileSync(Buffer.concat([pack, Buffer.from([0xff])]), "");
+  return dir;
+}
+
+/**
+ * Waffle cannot list a directory holding a name that is not UTF-8. `%h` then refuses before
+ * output, and never abbreviates as if the packed objects were missing.
+ */
+test("git log --format=%h refuses a pack directory it cannot list", async (context) => {
+  const dir = strayPackEntry(context);
+  const { waffle } = await both(dir, ["log", "--format=%h"]);
+  assert.deepEqual(waffle, { status: 128, stdout: "" });
+});
