@@ -59,8 +59,9 @@ still `queued`. The catalog keeps the removed id hidden from `list()` and `open`
 `listRecords()` read reports it as `pendingRemovals` beside the records. The next `list()` or
 `create()` finishes those removals in the background, without delaying the call, under the same
 exclusive lock `remove` takes. A workspace another owner holds is left alone until a later sweep.
-Once the sweep holds `id`'s lock, the first `remove(id)` returns that removal's result, honoring its
-own `timeoutMs`, and any other caller fails `EBUSY` until it settles.
+Once the sweep holds `id`'s lock, the first `remove(id)` returns that removal's result or failure,
+honoring its own `timeoutMs`, and any other caller fails `EBUSY` until it settles. A sweep refused
+the lock leaves `remove(id)` to try the removal itself.
 
 ## Consenting to a takeover
 

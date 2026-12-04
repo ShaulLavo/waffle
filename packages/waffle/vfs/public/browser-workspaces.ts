@@ -112,8 +112,11 @@ async function retention(): Promise<WorkspaceInfo["retention"]> {
   return persisted ? "persistent" : "best-effort";
 }
 
-/** Take the workspace's exclusive Web Lock without waiting; the IndexedDB disk uses the same name. */
-function tryLockWorkspace(id: WorkspaceId): Promise<() => Promise<void>> {
+/**
+ * Take the workspace's exclusive Web Lock without waiting; the IndexedDB disk uses the same name.
+ * `onLocked` runs inside the lock's callback, before the caller can do anything under it.
+ */
+function tryLockWorkspace(id: WorkspaceId, onLocked?: () => void): Promise<() => Promise<void>> {
   const acquired = Promise.withResolvers<() => Promise<void>>();
   const released = Promise.withResolvers<void>();
   const done = navigator.locks.request(
@@ -124,6 +127,7 @@ function tryLockWorkspace(id: WorkspaceId): Promise<() => Promise<void>> {
         acquired.reject(new VfsErrnoError(Errno.EBUSY, `Workspace ${id} is open`));
         return;
       }
+      onLocked?.();
       acquired.resolve(() => {
         released.resolve();
         return done.then(() => undefined);
@@ -379,8 +383,8 @@ export function createBrowserWorkspacesApi(options: BrowserWorkspacesOptions = {
   };
 
   const removalBackend: TombstoneRemovalBackend = {
-    async openExclusiveExisting(id) {
-      const release = await tryLockWorkspace(id);
+    async openExclusiveExisting(id, onLocked) {
+      const release = await tryLockWorkspace(id, onLocked);
       const row = await catalog.get(id).catch(async (error: unknown) => {
         await release();
         throw error;

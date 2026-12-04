@@ -140,9 +140,10 @@ export function makeInMemoryWorkspaceEnv() {
   };
 
   const removalBackend: TombstoneRemovalBackend = {
-    async openExclusiveExisting(volumeId: VolumeId) {
+    async openExclusiveExisting(volumeId: VolumeId, onLocked?: () => void) {
       if (leased.has(volumeId)) throw new VfsErrnoError(Errno.EBUSY, "Busy");
       leased.add(volumeId);
+      onLocked?.();
       const slots = slotStates.get(volumeId) ?? ["active", "active"];
       const exts = extents.get(volumeId) ?? new Set<number>();
       return {

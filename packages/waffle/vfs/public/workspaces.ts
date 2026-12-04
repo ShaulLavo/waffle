@@ -191,18 +191,16 @@ export function createWorkspacesApi(deps: WorkspacesBackendDeps): WorkspacesApi 
   ): Promise<void> => {
     const locked = Promise.withResolvers<void>();
     void locked.promise.catch(() => undefined);
-    // Reports when the exclusive lock is held, or the refusal, before the removal goes on.
-    const observed: TombstoneRemovalBackend = {
-      openExclusiveExisting: (volumeId) =>
-        backend.openExclusiveExisting(volumeId).then(
-          (session) => (locked.resolve(), session),
-          (error: unknown) => {
-            locked.reject(error);
-            throw error;
-          },
-        ),
-    };
-    const outcome = removeWorkspaceTombstoned(id, observed, { catalog: deps.catalog });
+    const outcome = removeWorkspaceTombstoned(id, backend, {
+      catalog: deps.catalog,
+      onLocked: () => locked.resolve(),
+    });
+    // The removal settling also settles the lock signal, so a backend that throws before it
+    // locks, synchronously or not, or one that never reports the lock, strands no caller.
+    void outcome.then(
+      () => locked.resolve(),
+      (error: unknown) => locked.reject(error),
+    );
     const done = outcome.then((result) => result.settled);
     void done.catch(() => undefined);
     resumed.set(id, { locked: locked.promise, outcome, done, claimed: false });
@@ -483,9 +481,9 @@ const publicRemoval = (result: RemovalResult): WorkspaceRemovalResult =>
 /**
  * The resumed removal's result for the `remove(id)` caller that claimed it. The caller's own
  * deadline starts once the removal holds the lock, and reports `queued` with the removal's
- * settlement while the lock stays held until the native delete finishes. A removal refused the
- * lock, or failing before it reports, yields undefined, so the caller removes the workspace
- * itself and sees that failure directly.
+ * settlement while the lock stays held until the native delete finishes. A failure after the
+ * lock was held is the caller's failure. A removal that never held the lock yields undefined, so
+ * the caller removes the workspace itself and sees that refusal directly.
  */
 async function joinResumed(
   removal: ResumedRemoval,
@@ -496,7 +494,7 @@ async function joinResumed(
     () => false,
   );
   if (!locked) return undefined;
-  const reported = removal.outcome.then(publicRemoval, () => undefined);
+  const reported = removal.outcome.then(publicRemoval);
   if (timeoutMs === undefined) return reported;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const deadline = new Promise<WorkspaceRemovalResult>((resolve) => {
