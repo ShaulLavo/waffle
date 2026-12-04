@@ -59,7 +59,7 @@ import {
   type HostWatchNotification,
   type KernelWorkerInitConfig,
   type KernelWorkerInitResult,
-  type KernelWorkerNotification,
+  type KernelEventSink,
   type KernelWorkerMountConfig,
   type KernelWorkerRequest,
   type KernelWorkerResponse,
@@ -67,7 +67,13 @@ import {
 } from "./protocol.js";
 import { RemoteObjectTable } from "./remote-objects.js";
 import { SocketScopeRegistry, unlinkSocketEntry } from "./socket-scopes.js";
-import { WorkspaceTakeover, type MountedDiskHandle } from "./workspace-takeover.js";
+import {
+  WorkspaceTakeover,
+  askPageRelease,
+  closeDisks,
+  settleBefore,
+  type MountedDiskHandle,
+} from "./workspace-takeover.js";
 
 const DEFAULT_TMPFS_BUDGET_BYTES = 512 * 1024 * 1024;
 const MAX_WRITE_SYMLINK_HOPS = 40;
@@ -171,7 +177,7 @@ export class VfsKernelWorkerHost {
     { readonly controller: AbortController; readonly done: Promise<void> }
   >();
   private nextHostWatchId = 1;
-  private readonly emitEvent: ((msg: KernelWorkerNotification) => void) | undefined;
+  private readonly emitEvent: KernelEventSink | undefined;
   private readonly unsubAutoSync: () => void;
   private readonly ownerId = Symbol("waffle-kernel-worker");
   private readonly remote = new RemoteObjectTable();
@@ -189,9 +195,12 @@ export class VfsKernelWorkerHost {
   private rootBackend: "opfs" | "indexeddb" | undefined;
   /** An OPFS I/O Worker lost before startup finished; `init` fails with it. */
   private startupLoss: VfsErrnoError | undefined;
+  /** A takeover is settling which disks it closes: no further diskfs mount attaches. */
+  private mountsHeld = false;
+  private readonly attachingMounts = new Set<Promise<MountInfo>>();
   private disposed = false;
 
-  constructor(emitEvent?: (msg: KernelWorkerNotification) => void) {
+  constructor(emitEvent?: KernelEventSink) {
     this.emitEvent = emitEvent;
     this.engine = new VfsEngine({ tmpfsBudget: this.tmpfsBudget });
     this.supervisor = new LaneSupervisor();
@@ -233,12 +242,17 @@ export class VfsKernelWorkerHost {
       response: formatErrorResponse(req.id, err),
     }));
     const task = response.then(async (handled) => {
+      // The page stops this Worker on a failed init: a takeover that cancelled startup commits,
+      // closes and replies first.
+      if (req.type === "init" && !handled.response.ok) await this.takeover?.settled();
       if (deliver) await deliver(handled);
       else if (handled.settle) await handled.settle(true);
       return handled;
     });
     if (!UNJOINED_REQUESTS.has(req.type) && !this.remote.parks(req)) {
-      const settled = task.then(
+      // A takeover's quiesce joins init's dispatch. Its reply stays unjoined: a failed init's reply
+      // waits for that takeover.
+      const settled = (req.type === "init" ? response : task).then(
         () => {},
         () => {},
       );
@@ -671,7 +685,7 @@ export class VfsKernelWorkerHost {
     } catch (error) {
       if (!this.startupLoss) throw error;
       // A lost OPFS I/O Worker ends startup: every workspace it mounted lets go now.
-      await this.closeDisks();
+      await closeDisks(this.mountedDisks, this.retiringDisks);
       throw this.startupLoss;
     }
     this.initialized = true;
@@ -721,6 +735,8 @@ export class VfsKernelWorkerHost {
     config: KernelWorkerInitConfig,
   ): Promise<MountInfo> {
     const workspace = diskWorkspaceId(spec);
+    // A takeover holding mounts refuses a new one before it waits on any workspace lock.
+    if (this.mountsHeld) throw new VfsErrnoError(Errno.EBUSY, "Workspaces are being handed over");
     const openSignal = this.openCancelSignal();
     // The catalog is read under the workspace lock, which `workspaces.remove` holds while it
     // tombstones a row, so a removal can never land between the check and the open.
@@ -770,10 +786,18 @@ export class VfsKernelWorkerHost {
       if (this.disposed || openSignal.aborted) {
         throw new VfsErrnoError(Errno.ECANCELED, "VFS Kernel Worker disposed");
       }
-      const info = await this.attachDiskfs(spec, driver);
+      // A takeover holding mounts refuses one not attached yet, and waits for one attaching now.
+      // An open that started before the hold stops short of attaching.
+      if (this.mountsHeld) throw new VfsErrnoError(Errno.EBUSY, "Workspaces are being handed over");
+      const mounted = { workspace, driver, closeDisk: opened.close };
+      const attaching = this.attachDiskfs(spec, driver).then((info) => {
+        this.mountedDisks.push(mounted);
+        return info;
+      });
+      this.attachingMounts.add(attaching);
+      const info = await attaching.finally(() => this.attachingMounts.delete(attaching));
       // The canonical mount point: `//` is the root too.
       if (info.at.length === 1 && info.at[0] === 0x2f) this.rootBackend = target.backend;
-      this.mountedDisks.push({ workspace, driver, closeDisk: opened.close });
       this.serveTakeover();
       return info;
     } catch (error) {
@@ -933,12 +957,24 @@ export class VfsKernelWorkerHost {
     if (this.disposed) return;
     this.takeover ??= WorkspaceTakeover.serve({
       ownedDisks: () => this.mountedDisks.concat(Array.from(this.retiringDisks.keys())),
+      // A runtime still starting cannot checkpoint through its filesystem: it is not asked.
+      releaseDeadline: () => {
+        const timeoutMs = this.config?.releaseTimeoutMs;
+        return this.initialized && timeoutMs !== undefined ? Date.now() + timeoutMs : undefined;
+      },
+      holdMounts: (expiresAt) => {
+        this.mountsHeld = true;
+        return settleBefore(Promise.allSettled(this.attachingMounts), expiresAt);
+      },
+      askRelease: (workspaces, expiresAt) => askPageRelease(this.emitEvent, workspaces, expiresAt),
       quiesce: () => this.quiesceForTakeover(),
       resume: () => {
-        this.takeoverLockWaits = new AbortController();
+        this.mountsHeld = false;
+        // Only a quiesce aborts the lock waits; a declined consent leaves waiting mounts on theirs.
+        if (this.takeoverLockWaits.signal.aborted) this.takeoverLockWaits = new AbortController();
         this.dispatcher.sealAdmission(false);
       },
-      closeDisks: () => this.closeDisks(),
+      closeDisks: () => closeDisks(this.mountedDisks, this.retiringDisks),
       reportLost: (message) => this.reportOwnerLost(message),
     });
   }
@@ -950,30 +986,9 @@ export class VfsKernelWorkerHost {
     await this.remote.closeWatches();
     this.takeoverLockWaits.abort(new VfsErrnoError(Errno.ECANCELED, "Workspace taken over"));
     this.dispatcher.interruptActiveRequests();
+    // A startup the takeover cancelled settles before anything commits.
+    if (!this.initialized) await this.initPromise?.catch(() => {});
     await this.joinAdmitted();
-  }
-
-  /**
-   * Committed disks close, mounted ones and those a detached reference still holds: each driver's
-   * release drains its admitted work and closes the disk, then the transport closes. The loss is
-   * reported even when one fails to close: the runtime already gave its workspaces up. Takeover
-   * and disposal share this order.
-   */
-  private async closeDisks(): Promise<unknown[]> {
-    const failures: unknown[] = [];
-    const fail = (error: unknown) => failures.push(error);
-    // A failed release still closed its disk; closing the transport frees the workspace lock.
-    for (const mounted of this.mountedDisks.slice().reverse()) {
-      await mounted.driver.release().catch(fail);
-      await mounted.closeDisk().catch(fail);
-      const index = this.mountedDisks.indexOf(mounted);
-      if (index !== -1) this.mountedDisks.splice(index, 1);
-    }
-    for (const [mounted, retired] of Array.from(this.retiringDisks)) {
-      await mounted.driver.release().catch(fail);
-      await retired.catch(fail);
-    }
-    return failures;
   }
 
   private attachDiskfs(spec: KernelWorkerMountConfig, driver: DiskfsDriver): Promise<MountInfo> {
@@ -1549,7 +1564,7 @@ export class VfsKernelWorkerHost {
     await attempt(() => this.dispatcher.close());
     // A runtime taken over already committed and closed every disk.
     if (this.initialized && !this.takeover?.takenOver) await attempt(() => this.engine.syncAll());
-    failures.push(...(await this.closeDisks()));
+    failures.push(...(await closeDisks(this.mountedDisks, this.retiringDisks)));
     for (const worker of this.ioWorkers.splice(0)) {
       worker.terminate();
     }
@@ -1676,8 +1691,8 @@ function defaultMounts(): readonly KernelWorkerMountConfig[] {
 
 /** Attach a `VfsKernelWorkerHost` to a Web Worker global scope or `MessagePort`. */
 export function installVfsKernelWorker(scope: WorkerMessageScope): VfsKernelWorkerHost {
-  const host = new VfsKernelWorkerHost((event) => {
-    scope.postMessage(event);
+  const host = new VfsKernelWorkerHost((event, transfer) => {
+    scope.postMessage(event, transfer ?? []);
   });
   const post = (response: KernelWorkerResponse, transfer?: Transferable[]) => {
     scope.postMessage(response, transfer ?? []);
