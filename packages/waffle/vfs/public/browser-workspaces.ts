@@ -7,6 +7,7 @@ import {
   rowInfo,
   type CatalogRow,
 } from "../diskfs/workspace-catalog.js";
+import { workspaceDatabaseName } from "../diskfs/workspace-database.js";
 import { heldWorkspaceLocks, workspaceLockName } from "../diskfs/workspace-lock.js";
 import { Errno, VfsErrnoError } from "../errno.js";
 import type {
@@ -44,8 +45,6 @@ export interface BrowserWorkspacesOptions {
    */
   readonly deleteTimeoutMs?: number;
 }
-
-const diskName = (id: WorkspaceId): string => `waffle-diskfs-${id}`;
 
 function settle<T>(request: IDBRequest<T>): Promise<T> {
   return new Promise((resolve, reject) => {
@@ -240,7 +239,7 @@ function createCatalog(deleteTimeoutMs: number): WorkspaceCatalogStore & {
   };
   const deleteDraftRecord = async (id: WorkspaceId): Promise<void> => {
     await transact("readwrite", (store) => store.delete(id));
-    await deleteDatabaseBounded(diskName(id), deleteTimeoutMs);
+    await deleteDatabaseBounded(workspaceDatabaseName(id), deleteTimeoutMs);
   };
   const issue = async (
     workspaceName: string,
@@ -394,7 +393,7 @@ export function createBrowserWorkspacesApi(options: BrowserWorkspacesOptions = {
         },
         listExtentIds: async () => [0],
         removeExtent: (_extentId, context) =>
-          deleteDatabase(diskName(id), {
+          deleteDatabase(workspaceDatabaseName(id), {
             ...(context?.onBlocked ? { onBlocked: context.onBlocked } : {}),
             timeoutMs: context?.timeoutMs ?? deleteTimeoutMs,
           }),
