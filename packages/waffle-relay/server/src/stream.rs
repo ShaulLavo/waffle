@@ -18,6 +18,8 @@
 use std::future::{Future, poll_fn};
 use std::io::{self, IoSlice};
 use std::net::SocketAddr;
+#[cfg(target_os = "linux")]
+use std::os::fd::AsRawFd;
 use std::pin::Pin;
 use std::sync::atomic::Ordering;
 use std::task::{Context, Poll, ready};
@@ -25,6 +27,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use socket2::{SockRef, TcpKeepalive};
 use tokio::io::AsyncWrite;
+#[cfg(target_os = "linux")]
+use tokio::io::Interest;
 use tokio::net::TcpStream;
 use tokio::time::Sleep;
 use tokio_util::sync::WaitForCancellationFutureOwned;
@@ -322,9 +326,12 @@ async fn admit_and_dial(
         authorized.subject.clone(),
         Some(authorized.destination.clone()),
     ));
-    let target = within(|| authorized.remaining(), dial(authorized.peer))
-        .await
-        .ok_or(TcpErrorCode::TargetTimeout)??;
+    let target = within(
+        || authorized.remaining(),
+        dial(authorized.peer, relay.policy.limits.window_bytes),
+    )
+    .await
+    .ok_or(TcpErrorCode::TargetTimeout)??;
     Ok((authorized, target))
 }
 
@@ -340,15 +347,56 @@ pub async fn within<T>(
     remaining().map(|_| done)
 }
 
-/// Dials the one admitted numeric peer with `TCP_NODELAY` and keepalive after 60 seconds.
-async fn dial(peer: SocketAddr) -> Result<TcpStream, TcpErrorCode> {
+/// Dials the one admitted numeric peer and configures its target socket.
+async fn dial(peer: SocketAddr, receive_window: u32) -> Result<TcpStream, TcpErrorCode> {
     let target = TcpStream::connect(peer)
         .await
         .map_err(|error| TcpErrorCode::from_dial(&error))?;
     let _ = target.set_nodelay(true);
     let keepalive = TcpKeepalive::new().with_time(Duration::from_secs(60));
-    let _ = SockRef::from(&target).set_tcp_keepalive(&keepalive);
+    let socket = SockRef::from(&target);
+    let _ = socket.set_tcp_keepalive(&keepalive);
+    #[cfg(target_os = "linux")]
+    socket
+        .set_tcp_notsent_lowat(receive_window)
+        .map_err(|error| TcpErrorCode::from_dial(&error))?;
+    #[cfg(not(target_os = "linux"))]
+    let _ = receive_window;
     Ok(target)
+}
+
+#[cfg(target_os = "linux")]
+fn poll_target_writable(target: &TcpStream, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    loop {
+        ready!(target.poll_write_ready(cx))?;
+        // Tokio keeps a writable event cached after a successful write. Check the current
+        // socket state before returning credit. A full queue arms the kernel's next wakeup,
+        // and WouldBlock clears the cached Tokio event.
+        match target.try_io(Interest::WRITABLE, || check_target_writable(target)) {
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) => {}
+            result => return Poll::Ready(result),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn check_target_writable(target: &TcpStream) -> io::Result<()> {
+    let mut fd = libc::pollfd {
+        fd: target.as_raw_fd(),
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    // SAFETY: fd points to one initialized pollfd and the borrowed socket keeps its fd live.
+    match unsafe { libc::poll(&mut fd, 1, 0) } {
+        0 => Err(io::ErrorKind::WouldBlock.into()),
+        1 if fd.revents & libc::POLLOUT != 0 => Ok(()),
+        1 => Err(io::ErrorKind::BrokenPipe.into()),
+        _ => Err(io::Error::last_os_error()),
+    }
 }
 
 fn unix_seconds() -> i64 {
@@ -473,6 +521,8 @@ pub struct Pump<'a, C: Carrier> {
     carrier: &'a mut C,
     target: TcpStream,
     pub inbox: Inbox,
+    // Bytes already written at the head of the upload store, still holding receive credit.
+    target_written: usize,
     /// A sealed DATA frame read from the target and not yet handed to the carrier.
     pending: Option<Vec<u8>>,
     flushing: bool,
@@ -501,6 +551,7 @@ impl<'a, C: Carrier> Pump<'a, C> {
             carrier,
             target,
             inbox: Inbox::new(state),
+            target_written: 0,
             pending: None,
             flushing: false,
             target_eof: false,
@@ -609,6 +660,9 @@ impl<'a, C: Carrier> Pump<'a, C> {
 
     /// Writes queued upload bytes, then half-closes the target after the client's FIN.
     fn poll_target_write(&mut self, cx: &mut Context<'_>) -> Poll<Step> {
+        if self.target_written > 0 {
+            return self.poll_written(cx, self.target_written);
+        }
         if self.inbox.upload.len == 0 {
             if !self.inbox.state.remote_fin || self.upload_shut {
                 return Poll::Pending;
@@ -623,11 +677,25 @@ impl<'a, C: Carrier> Pump<'a, C> {
             let (first, second) = self.inbox.upload.slices();
             let slices = [IoSlice::new(first), IoSlice::new(second)];
             match self.target.try_write_vectored(&slices) {
-                Ok(written) => return Poll::Ready(Step::TargetWrote(written)),
+                Ok(written) => return self.poll_written(cx, written),
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
                 Err(_) => return Poll::Ready(Step::TargetFailed),
             }
         }
+    }
+
+    fn poll_written(&mut self, _cx: &mut Context<'_>, written: usize) -> Poll<Step> {
+        #[cfg(target_os = "linux")]
+        match poll_target_writable(&self.target, _cx) {
+            Poll::Pending => {
+                self.target_written = written;
+                return Poll::Pending;
+            }
+            Poll::Ready(Err(_)) => return Poll::Ready(Step::TargetFailed),
+            Poll::Ready(Ok(())) => {}
+        }
+        self.target_written = 0;
+        Poll::Ready(Step::TargetWrote(written))
     }
 
     /// Reads from the target only with send credit, at most the credit and 64 KiB, and only when
@@ -744,6 +812,10 @@ fn poll_timer(timer: &mut Option<Pin<Box<Sleep>>>, cx: &mut Context<'_>) -> bool
         .as_mut()
         .is_some_and(|sleep| sleep.as_mut().poll(cx).is_ready())
 }
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "stream_upload_tests.rs"]
+mod upload_tests;
 
 #[cfg(test)]
 mod tests {
