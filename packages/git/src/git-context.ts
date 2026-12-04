@@ -351,7 +351,9 @@ function timezoneOffset(sign: string, hours: number, minutes: number): number {
  */
 export async function clean(context: GitContext) {
   if ((await conflictStatus(context)).size) throw new GitFailure("unresolved merge conflicts", 1);
-  const rows = await git.statusMatrix({ ...context, refresh: false });
+  // A file whose size alone changed is left to checkout's per-path checks, which refuse it only
+  // where the command writes it, as native carries it otherwise (see `checkoutWorktree`).
+  const rows = await git.statusMatrix({ ...context, refresh: false, sizeChanges: false });
   if (
     rows.some(
       ([, head, work, stage]) => (head !== 0 || stage !== 0) && (head !== work || head !== stage),

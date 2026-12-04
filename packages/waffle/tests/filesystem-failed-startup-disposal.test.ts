@@ -3,6 +3,7 @@ import { FilesystemStartupStopError, SharedFilesystem } from "../browser/shared-
 import { createRuntime } from "../index.js";
 import { Errno } from "../vfs/errno.js";
 import type { MountSpec } from "../vfs/public/types.js";
+import { connectRuntimeView } from "../vfs/public/view.js";
 import { VfsWorkerHostClient } from "../vfs/worker/host-client.js";
 import { postPageReply } from "../vfs/worker/page-replies.js";
 import {
@@ -508,3 +509,19 @@ test("a constructor aborted by its opening observer withdraws the exit watch of 
     (await locks.query()).held.filter(({ name }) => name.startsWith("waffle-vfs-kernel-exit-")),
   ).toEqual([]);
 });
+
+test("a view port requested during a startup that fails settles its handshake", async () => {
+  withBrowserStorage();
+  const { removed } = await secondMountFails();
+  const Kernel = kernelWorkerClass();
+  const fs = new SharedFilesystem({
+    mounts: [{ at: "/", type: "diskfs", workspace: removed }],
+    worker: () => new Kernel() as unknown as Worker,
+  });
+  cleanup.push(() => fs.dispose());
+  const port = fs.createViewPort({});
+  expect(await rejection(fs.ready())).toMatchObject({ errno: Errno.ENOENT });
+  await fs.dispose();
+  // The kernel never answered on the view port: the page answers the refusal itself.
+  expect(await settled(connectRuntimeView(port))).toMatchObject({ errno: Errno.EACCES });
+}, 30_000);
