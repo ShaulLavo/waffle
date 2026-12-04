@@ -104,6 +104,33 @@ export async function text(fs: GitFilesystem, path: string): Promise<string> {
   return typeof contents === "string" ? contents : new TextDecoder().decode(contents);
 }
 
+/**
+ * Native `strtoimax` with base 0, then an optional `k`, `m` or `g` unit (`git_parse_signed`).
+ * glibc 2.38 and later also take a `0b` binary prefix there, and Git as built on Linux accepts it.
+ */
+const CONFIG_INT =
+  /^[\t\n\v\f\r ]*([+-]?)(0[xX][0-9a-fA-F]+|0[bB][01]+|0[0-7]*|[1-9][0-9]*)([kKmMgG]?)$/u;
+const UNITS: Record<string, bigint> = { "": 1n, k: 1024n, m: 1024n ** 2n, g: 1024n ** 3n };
+
+/**
+ * A boolean config value as native `git_config_bool` reads it: `true`, `yes` and `on` or
+ * `false`, `no`, `off` and the empty string in any case, else an `int` with an optional unit,
+ * which is true unless zero. Anything else, or an `int` out of range, is refused like native.
+ */
+export function configBool(name: string, value: string): boolean {
+  const word = value.toLowerCase();
+  if (["true", "yes", "on"].includes(word)) return true;
+  if (["false", "no", "off", ""].includes(word)) return false;
+  const refusal = new GitFailure(`bad boolean config value '${value}' for '${name}'`);
+  const match = CONFIG_INT.exec(value);
+  if (!match) throw refusal;
+  const [, sign = "", digits = "0", unit = ""] = match;
+  const magnitude = BigInt(/^0[0-7]/u.test(digits) ? `0o${digits.slice(1)}` : digits);
+  const number = (sign === "-" ? -magnitude : magnitude) * UNITS[unit.toLowerCase()]!;
+  if (number < -(2n ** 31n) || number >= 2n ** 31n) throw refusal;
+  return number !== 0n;
+}
+
 export async function exists(fs: GitFilesystem, path: string): Promise<boolean> {
   try {
     await fs.promises.stat(path);

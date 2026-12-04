@@ -1422,6 +1422,75 @@ test("R3 P1 #4 + R4 P2 #2: an OPFS-only owner hands its own last commit to takeo
   expect(lastCommit).toEqual(ownerCommit);
 });
 
+test("concurrent detaches retire a shared disk once and keep the other disk registered", async () => {
+  withBrowserStorage();
+  const shared = await issuedWorkspace("detach-shared");
+  const other = await issuedWorkspace("detach-other");
+  const { fs, fake, mounted } = await workspaceFilesystem([
+    { at: "/", type: "tmpfs" },
+    diskMount(shared, "/source"),
+    diskMount(other, "/other"),
+  ]);
+  const source = fs.mounts.list().find(({ volume }) => volume === `diskfs:${shared}`)!;
+  const root = await fs.root("/source");
+  await fs.mkdirp("/bind");
+  const bind = await fs.mounts.bind(root, "/bind", { readOnly: false });
+  await root.close();
+
+  const record = mounted[0]!;
+  const transportClosed = gate();
+  let closes = 0;
+  mounted[0] = {
+    ...record,
+    closeDisk: async () => {
+      closes++;
+      await record.closeDisk();
+      transportClosed.open();
+    },
+  };
+  const engine = Reflect.get(fake.kernel, "engine") as VfsEngine;
+  const remove = engine.unmount.bind(engine);
+  const bothRemoved = gate();
+  let removed = 0;
+  engine.unmount = async (id, options) => {
+    await remove(id, options);
+    if (id !== source.id && id !== bind.id) return;
+    if (++removed === 2) bothRemoved.open();
+    await bothRemoved.promise;
+  };
+  const detaching = Promise.all([
+    fs.mounts.unmount(source.id, { detach: true }),
+    fs.mounts.unmount(bind.id, { detach: true }),
+  ]);
+  try {
+    expect(await settlesWithin(detaching)).toBe(true);
+    await detaching;
+    expect(await settlesWithin(transportClosed.promise)).toBe(true);
+    expect(closes).toBe(1);
+    expect(mounted.map(({ workspace }) => workspace)).toEqual([other]);
+  } finally {
+    bothRemoved.open();
+  }
+});
+
+test("terminating the in-realm kernel after takeover closes its channel", async () => {
+  const { channels } = withBrowserStorage();
+  const workspaces = createBrowserWorkspacesApi();
+  const { id } = await workspaces.create({ name: "terminate-after-takeover" });
+  const active = () => channels.get(WORKSPACE_TAKEOVER_CHANNEL);
+  const before = new Set(active());
+  const { fs } = await workspaceFilesystem([{ at: "/", type: "diskfs", workspace: id }]);
+  const kernelChannel = Array.from(active() ?? []).find((channel) => !before.has(channel));
+  expect(kernelChannel).toBeDefined();
+  expect(await workspaces.requestTakeover(id)).toMatchObject({ status: "released" });
+  expect(fs.ownershipLost).toBe(true);
+  await fs.dispose();
+  await until(
+    () => !active()?.has(kernelChannel),
+    "the terminated kernel's takeover channel to close",
+  );
+});
+
 test("R3 P1 #5: a normal unmount does not wait on a detached bind's open file", async () => {
   withBrowserStorage();
   const runtime = runtimeWith(new (kernelWorkerClass())());
