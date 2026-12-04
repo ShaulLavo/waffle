@@ -733,7 +733,8 @@ export class SharedFilesystem {
       throw new FilesystemError(11, "Filesystem is revoked or disposed");
     }
     const identity = this.chargeLane(createProcessVfsIdentity(source, this.allocateLane));
-    // The successor's lane lands in the transport the source's holder already has.
+    // Exec admits a new transport, but under the same pid and over the same process directory,
+    // which an embedder that held the source can still reach: exposure carries over.
     if (this.exposedPids.has(source.pid)) this.exposeProcess(identity.pid);
     const channel = new MessageChannelConstructor();
     this.lanes.set(identity.laneId, identity);

@@ -209,6 +209,7 @@ export class BrowserProcessBroker {
     const staging = new ExecStaging(options.filesystem, this.pipes, this.descriptors);
     this.transport = new WorkerProcessBroker({
       supervisor: () => this.ready(),
+      onTransportChanged: (pid) => this.images.transportChanged(pid),
       codec: (transport) => this.descriptors.forProcess(transport),
       discard: (token) => this.descriptors.discard().discard(token),
       onPipe: (handle) =>
@@ -747,7 +748,7 @@ export class BrowserProcessBroker {
     await this.rootExit(root.pid, 0);
     this.rootStopped(root.pid);
     // A command root runs in this page: once the kernel let go, nothing else holds its lanes.
-    this.options.filesystem.releaseLanes?.(filesystemIdentity(root), true);
+    this.images.lanesStopped(root.pid, filesystemIdentity(root), true);
     await owner?.join();
     this.pipes.pump();
   }
@@ -1131,22 +1132,10 @@ export class BrowserProcessBroker {
     if (adapter) pending.push(adapter);
     if (controller?.filesystem && !controller.acknowledged?.())
       pending.push(this.options.filesystem.quiesce(controller.filesystem));
-    if (this.images.has(pid)) {
-      const filesystem = this.images.filesystemFence(pid);
-      if (filesystem) pending.push(filesystem);
-    } else {
-      const transport = this.transport.get(pid);
-      if (transport) {
-        const filesystem = filesystemIdentity(transport);
-        // An adapter acknowledgement covers only its own identity, not another transport.
-        if (!controller?.filesystem || filesystem.sections !== controller.filesystem.sections) {
-          // No Worker of this runtime holds a page-hosted process's lanes: once the kernel let
-          // go of them, they return. An embedder's lanes are exposed and wait for receipts.
-          const released = () => this.options.filesystem.releaseLanes?.(filesystem, true);
-          pending.push(this.options.filesystem.quiesce(filesystem).then(released));
-        }
-      }
-    }
+    const filesystem = this.images.has(pid)
+      ? this.images.filesystemFence(pid)
+      : this.images.pageFilesystemFence(pid, controller);
+    if (filesystem) pending.push(filesystem);
     const transport = this.transport.get(pid);
     if (transport && this.commands.contains(transport))
       return Promise.all(pending).then(() => this.commands.joinExec(transport));

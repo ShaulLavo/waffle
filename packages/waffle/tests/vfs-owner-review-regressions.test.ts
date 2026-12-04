@@ -1030,7 +1030,7 @@ async function laneWithActiveRequest() {
   const lanes = Reflect.get(dispatcher, "attached") as Map<number, { activeTask?: Promise<void> }>;
   const active = gate();
   lanes.get(identity.laneId)!.activeTask = active.promise;
-  return { fs, identity, dispatcher, lanes, active };
+  return { fs, fake, identity, dispatcher, lanes, active };
 }
 
 test("R2 P1 #3: a repeated lane detach waits for the lane's active request", async () => {
@@ -1045,21 +1045,42 @@ test("R2 P1 #3: a repeated lane detach waits for the lane's active request", asy
   expect(order).toEqual(["revoke", "quiesce"]);
 });
 
-test("an exit acknowledgement waits for the request running on a lane the exit retired", async () => {
-  const { fs, identity, lanes, active } = await laneWithActiveRequest();
-  const host = Reflect.get(fs, "host") as { exitProcess(pid: number): Promise<void> };
-  let acknowledged = false;
-  const exit = host.exitProcess(identity.pid).then(() => {
-    acknowledged = true;
+/** Settles once the kernel's own exit of `pid` settled, before the page hears of it. */
+function kernelExitSettled(processTable: KernelProcessTable, pid: number): Promise<unknown> {
+  const exitProcess = processTable.exitProcess.bind(processTable);
+  const settled = Promise.withResolvers<void>();
+  processTable.exitProcess = (target) => {
+    const exit = exitProcess(target);
+    if (target === pid) void exit.then(settled.resolve, settled.resolve);
+    return exit;
+  };
+  return settled.promise;
+}
+
+for (const detached of ["the exit retired", "a revoke detached first"] as const)
+  test(`an exit acknowledgement waits for the request running on a lane ${detached}`, async () => {
+    const { fs, fake, identity, lanes, active } = await laneWithActiveRequest();
+    const processTable = Reflect.get(fake.kernel, "processTable") as KernelProcessTable;
+    if (detached === "a revoke detached first") {
+      fs.revoke(identity);
+      await until(() => !lanes.has(identity.laneId), "the revoke's detach");
+    }
+    const host = Reflect.get(fs, "host") as { exitProcess(pid: number): Promise<void> };
+    const kernelExit = kernelExitSettled(processTable, identity.pid);
+    let acknowledged = false;
+    const exit = host.exitProcess(identity.pid).then(() => {
+      acknowledged = true;
+    });
+    // The kernel finished its own exit, and an acknowledgement would have crossed by now.
+    await kernelExit;
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    // The request may still write the lane: the page must not take the lane back yet.
+    expect(lanes.has(identity.laneId)).toBe(false);
+    expect(acknowledged).toBe(false);
+    active.open();
+    await exit;
+    expect(acknowledged).toBe(true);
   });
-  await Bun.sleep(10);
-  // The request may still write the lane: the page must not take the lane back yet.
-  expect(lanes.has(identity.laneId)).toBe(false);
-  expect(acknowledged).toBe(false);
-  active.open();
-  await exit;
-  expect(acknowledged).toBe(true);
-});
 
 test("R2 P1 #3: quiesce reports a kernel release failure", async () => {
   const { fs, fake } = inRealm();

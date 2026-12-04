@@ -1,5 +1,6 @@
 import { checkGuestImage } from "./guest-admission.js";
 import { filesystemIdentity } from "./descriptor-transport.js";
+import { HeldLanes } from "./held-lanes.js";
 import { initializeBootstrapClaim } from "../../core/control/bootstrap-claim.ts";
 import { WorkerStartError } from "../../proc/start-diagnostic.ts";
 import { requireGroupPlan } from "../../link/issuance.js";
@@ -250,6 +251,40 @@ export class ProcessImages {
     },
     private readonly host: ImageHost,
   ) {}
+
+  readonly #heldLanes = new HeldLanes(
+    (pid) =>
+      (this.owners.transport.get(pid)?.data as { filesystem?: { pid: number } } | undefined)
+        ?.filesystem?.pid,
+    (identity, unmapped) => this.options.filesystem.releaseLanes?.(identity, unmapped),
+  );
+
+  /** Every Worker that held a process's lanes stopped; see `HeldLanes`. */
+  lanesStopped(pid: number, identity: FilesystemIdentity, unmapped: boolean): void {
+    this.#heldLanes.stopped(pid, identity, unmapped);
+  }
+
+  /** `pid`'s admitted transport was replaced or dropped. */
+  transportChanged(pid: number): void {
+    this.#heldLanes.transportChanged(pid);
+  }
+
+  /**
+   * A page-hosted process's filesystem fence. No Worker of this runtime holds its lanes: once
+   * the kernel let go of them, they return. An embedder's lanes are exposed and wait for receipts.
+   */
+  pageFilesystemFence(
+    pid: number,
+    controller: ProcessController | undefined,
+  ): Promise<void> | undefined {
+    const transport = this.owners.transport.get(pid);
+    if (!transport) return;
+    const filesystem = filesystemIdentity(transport);
+    // An adapter acknowledgement covers only its own identity, not another transport.
+    if (controller?.filesystem && filesystem.sections === controller.filesystem.sections) return;
+    const stopped = () => this.lanesStopped(pid, filesystem, true);
+    return this.options.filesystem.quiesce(filesystem).then(stopped);
+  }
 
   has(pid: number): boolean {
     return this.children.has(pid);
@@ -1217,7 +1252,7 @@ export class ProcessImages {
         .then((owner) => (owner ? owner.stop() : this.stopUnstartedThread(child)))
         .then(() => {
           child.stopped = true;
-          this.options.filesystem.releaseLanes?.(child.filesystem, true);
+          this.lanesStopped(child.context.pid, child.filesystem, true);
           if (child.ownerImage !== undefined)
             this.host.processOwnerImageStopped(child.ownerImage, true);
           if (this.children.get(child.context.pid) === child)
@@ -1244,7 +1279,7 @@ export class ProcessImages {
       child.group?.stopped();
       child.workerImage?.retireAllocation();
       // A group member's stop is no exit proof: its Worker may still map its lanes.
-      this.options.filesystem.releaseLanes?.(child.filesystem, !child.group);
+      this.lanesStopped(child.context.pid, child.filesystem, !child.group);
       if (child.ownerImage !== undefined)
         this.host.processOwnerImageStopped(child.ownerImage, !child.group);
       if (this.children.get(child.context.pid) === child) this.children.delete(child.context.pid);

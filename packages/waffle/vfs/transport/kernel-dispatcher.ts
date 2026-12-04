@@ -266,7 +266,6 @@ export class VfsKernelDispatcher {
       this.wasiExt.closeProcessWatches(pid);
       for (const state of Array.from(this.attached.values())) {
         if (state.pid !== pid || state.processGeneration !== generation) continue;
-        if (state.activeTask) this.joinOnExit(pid, state.activeTask);
         this.retireLaneState(state, true);
         // An exited process keeps no lane registration: its budget slot returns at once.
         this.supervisor.releaseLane(state.view.laneId);
@@ -407,6 +406,8 @@ export class VfsKernelDispatcher {
   }
 
   private retireLaneState(state: AttachedLaneState, wakeGuest: boolean): void {
+    // However the lane left, a revoke or the exit itself, its pid's exit waits for its request.
+    if (state.activeTask) this.joinOnExit(state.pid, state.activeTask);
     state.detached = true;
     this.attached.delete(state.view.laneId);
     state.unsubCancel?.();

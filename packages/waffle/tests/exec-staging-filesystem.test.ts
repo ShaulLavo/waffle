@@ -227,8 +227,11 @@ async function fixture(
       >
     ).size;
 
-  /** Spawn and start one guest source image; returns its process client. */
-  async function source() {
+  /**
+   * Spawn and start one guest source image; returns its process client. Its parent reaps it once
+   * it stopped and `reaping` settled.
+   */
+  async function source(reaping?: Promise<void>) {
     const pid = await spawnFromRoot({
       executable: "source",
       argv: ["source"],
@@ -248,6 +251,7 @@ async function fixture(
     const exit = supervisor.waitForExit(root.pid, pid).then(async (result) => {
       // The page stops the image before its parent reaps it.
       await until(() => !workers.includes(worker), "image stop");
+      await reaping;
       parent.wait(root.pid, pid);
       await flush(root.pid);
       return result;
@@ -1276,9 +1280,34 @@ test("an exec successor of an exposed process keeps its lane charged after it st
   const successor = await execOnce(f, "retired", true);
   await ownerLanesReturned(f);
   await f.fs.drain();
-  // The successor's lane went into the transport the source's holder already had.
+  // Exec admits a new transport, which still reaches whoever holds the source's descriptions.
   expect(reservations.ownsBuffer("filesystem-root", successor.sab)).toBe(true);
 });
+
+for (const handedOut of [false, true])
+  test(`an exited child's lane stays charged until its parent reaps it${handedOut ? ", and after once handed out" : ""}`, async () => {
+    const reservations = withheldFinalization();
+    const f = await fixture(async () => 0, reservations);
+    const baseline = reservations.snapshot().availableBytes!;
+    const reap = Promise.withResolvers<void>();
+    const image = await f.source(reap.promise);
+    f.supervisor.kill(image.pid, 9);
+    image.unwound();
+    await until(() => !f.workers.includes(image.worker), "image stop");
+    await ownerLanesReturned(f);
+    await f.fs.drain();
+    // A zombie keeps its admitted transport, lane included, which `transportFor` still serves.
+    const served = f.broker.transportFor(image.pid)?.data as { filesystem?: VfsIdentity };
+    expect(served.filesystem?.sab).toBe(image.identity.sab);
+    expect(reservations.ownsBuffer("filesystem-root", image.identity.sab)).toBe(true);
+    // What the public process service does when it hands the transport out.
+    if (handedOut) f.fs.exposeProcess(served.filesystem!.pid);
+    reap.resolve();
+    await image.exit;
+    await f.fs.drain();
+    if (!handedOut) return budgetReturns(reservations, baseline);
+    expect(reservations.ownsBuffer("filesystem-root", image.identity.sab)).toBe(true);
+  });
 
 test("a memory group member's lanes are forgotten at its stop, never refunded", async () => {
   const reservations = withheldFinalization();

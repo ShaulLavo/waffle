@@ -205,7 +205,7 @@ test("repeated runtime.run commands return their filesystem lanes with finalizat
   `);
 });
 
-for (const handle of ["transportFor", "networkPathScope"] as const)
+for (const handle of ["transportFor", "networkPathScope", "launchWorker"] as const)
   test(`a lane the process service's ${handle} handed out keeps its charge after the run`, () => {
     const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
     runScript(`
@@ -221,6 +221,16 @@ for (const handle of ["transportFor", "networkPathScope"] as const)
       const take={
         transportFor:(pid)=>service.transportFor(pid)?.data.filesystem.sab,
         networkPathScope:(pid)=>service.networkPathScope(supervisor.get(pid),3).filesystem.sab,
+        launchWorker:()=>undefined,
+      };
+      // An embedder's launcher hands the lanes to its own Worker script.
+      const launcher=(context,processes)=>{
+        const handle=processes.launchWorker(context,{
+          worker:${url("../browser/preview1-worker.ts")},
+          request:{module:context.module,args:context.request.argv,env:context.request.env,interruptible:context.interruptible},
+        });
+        kept.push(commandOwners.get(service).broker.transportFor(context.pid).data.filesystem.sab);
+        return handle;
       };
       const runtime=createRuntime({
         sharedMemory:platform,
@@ -235,7 +245,8 @@ for (const handle of ["transportFor", "networkPathScope"] as const)
       supervisor=await service.ready();
       const {defineProgramPackage,installPrograms}=await import(${url("../programs/index.ts")});
       const {wasiCat}=await import(${url("./fixtures/wasi-cat.ts")});
-      await installPrograms(runtime,[defineProgramPackage({name:"cat",programs:[{path:"/usr/bin/cat",source:async()=>wasiCat()}]})]);
+      const cat=defineProgramPackage({name:"cat",programs:[{path:"/usr/bin/cat",source:async()=>wasiCat()}]});
+      await installPrograms(runtime,[cat],"${handle}"==="launchWorker"?{launcher}:undefined);
       await runtime.filesystem.writeFile("/hello","hello");
       assert.deepEqual((await runtime.run("/usr/bin/cat",["/hello"])).exit,{kind:"exited",code:0,status:0});
       // Every image's stop and owner drop settled, and so did the kernel's releases.
