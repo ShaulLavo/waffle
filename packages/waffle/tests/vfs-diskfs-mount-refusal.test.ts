@@ -260,7 +260,8 @@ describe("IndexedDB volumes refuse a mount without changing it", () => {
   for (const [label, stored] of damaged) {
     test(`${label} beside an absent slot is refused, never formatted`, async () => {
       await (await openDisk()).close();
-      await writeRecords(stored);
+      // Every root publish runs under a claimed epoch, so a damaged volume still has its record.
+      await writeRecords([[EPOCH_KEY, { schema: 1, epoch: 1 }], ...stored]);
       const before = await records();
       const disk = await openDisk();
       await expectCorrupt(DiskfsDriver.open(disk, { formatIfEmpty: true }), "CORRUPT_DISK");
@@ -294,6 +295,25 @@ describe("IndexedDB volumes refuse a mount without changing it", () => {
     await disk.close();
     expect(await records()).toEqual(before);
     expect(await epoch()).toEqual({ schema: 1, epoch: 1 });
+  });
+
+  test("a formatted volume whose control record is gone is refused at open", async () => {
+    await volumeHistory(1);
+    await writeRecords([], [EPOCH_KEY]);
+    const before = await records();
+    await expectCorrupt(openDisk(), "CORRUPT_DISK");
+    await expectCorrupt(openDisk({ create: false }), "CORRUPT_DISK");
+    expect(await records()).toEqual(before);
+  });
+
+  test("a control record lost before the claim fails the claim and writes nothing", async () => {
+    await volumeHistory(0);
+    const disk = await openDisk();
+    await writeRecords([], [EPOCH_KEY]);
+    const before = await records();
+    await expectCorrupt(disk.claimOwnership(), "CORRUPT_DISK");
+    await disk.close();
+    expect(await records()).toEqual(before);
   });
 
   test("a volume with both slots absent formats and claims epoch 1", async () => {
@@ -330,7 +350,7 @@ describe("IndexedDB volumes refuse a mount without changing it", () => {
     }
   });
 
-  test("cancelling the mount while the claim is pending leaves the epoch", async () => {
+  test("cancelling the mount before the claim commits rolls the epoch back", async () => {
     await volumeHistory(0);
     const cancel = new AbortController();
     const disk = await openDisk({ create: false, signal: cancel.signal });
