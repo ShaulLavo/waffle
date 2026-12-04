@@ -282,7 +282,6 @@ export async function runBoundedTracingGc(
   host: DiskfsGcHost,
   options: GcOptions = {},
 ): Promise<GcMetrics> {
-  const startedAt = performance.now();
   const verifyDataCrc = Boolean(options.verifyDataCrc);
   const minTail = Math.max(1, options.minTailTruncateBlocks ?? 16);
   const reclaimEmpty = options.reclaimEmptyExtents ?? true;
@@ -290,6 +289,7 @@ export async function runBoundedTracingGc(
   // A read in flight may still walk roots older than the ones traced below; let it finish before
   // anything it can reach is freed. Reads that start later walk the roots this cycle marks.
   await host.drainReads();
+  const startedAt = performance.now();
   const universe = host.allocator.snapshotForGc();
   const marks = new PagedMarkSet();
   const tracedNodes = new Set<bigint>();

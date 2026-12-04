@@ -40,6 +40,29 @@ async function eventually(check: () => boolean, what: string): Promise<void> {
   }
 }
 
+/** Counts read drains until `restore`. */
+function countDrains(): { readonly count: () => number; restore(): void } {
+  const drain = ReadEpochs.prototype.drain;
+  let drains = 0;
+  ReadEpochs.prototype.drain = function (this: ReadEpochs) {
+    drains++;
+    return drain.call(this);
+  };
+  return {
+    count: () => drains,
+    restore() {
+      ReadEpochs.prototype.drain = drain;
+    },
+  };
+}
+
+/** Whether `promise` has settled, checked without awaiting it. */
+function tracked(promise: Promise<unknown>): () => boolean {
+  let settled = false;
+  void promise.finally(() => (settled = true)).catch(() => undefined);
+  return () => settled;
+}
+
 function keepBytes(): Uint8Array<ArrayBuffer> {
   const bytes = new Uint8Array(KEEP_BLOCKS * BLOCK_SIZE);
   for (let i = 0; i < bytes.byteLength; i++) bytes[i] = (i * 13) & 0xff;
@@ -88,18 +111,12 @@ describe("diskfs compaction keeps the blocks reads still reach", () => {
     const read = driver.readRange(CONTEXT, ino, 0n, into);
     await eventually(() => disk.parkedReads > 0, "the read to reach extent 1");
 
-    const drain = ReadEpochs.prototype.drain;
-    let drains = 0;
-    ReadEpochs.prototype.drain = function (this: ReadEpochs) {
-      drains++;
-      return drain.call(this);
-    };
-    let settled = false;
+    const drains = countDrains();
     try {
       const compaction = driver.compact({ maxFillRatio: 0.5 });
-      void compaction.finally(() => (settled = true)).catch(() => undefined);
+      const settled = tracked(compaction);
       // Checkpoint: compaction either waits for the read, or (the bug) reclaimed its extent.
-      await eventually(() => drains > 0 || settled, "compaction to wait for the read");
+      await eventually(() => drains.count() > 0 || settled(), "compaction to wait for the read");
       expect(disk.listDurableExtentIds()).toContain(SPARSE_EXTENT);
       release.resolve();
       expect(await read).toBe(into.byteLength);
@@ -109,8 +126,47 @@ describe("diskfs compaction keeps the blocks reads still reach", () => {
       expect(result.targetExtents).toContain(SPARSE_EXTENT);
       expect(disk.listDurableExtentIds()).not.toContain(SPARSE_EXTENT);
     } finally {
-      ReadEpochs.prototype.drain = drain;
+      drains.restore();
       release.resolve();
+    }
+    await driver.release();
+  });
+
+  test("a read that starts while compaction copies the extent finishes before it is reclaimed", async () => {
+    const { disk, driver, ino } = await sparseVolume();
+    const copy = Promise.withResolvers<void>();
+    const reader = Promise.withResolvers<void>();
+    const drains = countDrains();
+    try {
+      // Park compaction on its first copy out of extent 1, after its first collection drained.
+      disk.parkNextRead(SPARSE_EXTENT, copy.promise);
+      const compaction = driver.compact({ maxFillRatio: 0.5 });
+      const settled = tracked(compaction);
+      await eventually(() => disk.parkedReads === 1, "compaction to copy from extent 1");
+      const before = drains.count();
+
+      // This read walks the roots from before the move, so its blocks are in extent 1.
+      disk.parkNextRead(SPARSE_EXTENT, reader.promise);
+      const into = new Uint8Array(KEEP_BLOCKS * BLOCK_SIZE);
+      const read = driver.readRange(CONTEXT, ino, 0n, into);
+      await eventually(() => disk.parkedReads === 2, "the read to reach extent 1");
+      copy.resolve();
+
+      // Checkpoint: the collection after the move waits for the read, or (the bug) reclaimed it.
+      await eventually(
+        () => drains.count() > before || settled(),
+        "compaction to wait for the read",
+      );
+      expect(disk.listDurableExtentIds()).toContain(SPARSE_EXTENT);
+      reader.resolve();
+      expect(await read).toBe(into.byteLength);
+      expect(into).toEqual(keepBytes());
+      expect((await compaction).relocatedDataBlocks).toBe(KEEP_BLOCKS);
+      expect(disk.listDurableExtentIds()).not.toContain(SPARSE_EXTENT);
+    } finally {
+      drains.restore();
+      copy.resolve();
+      reader.resolve();
     }
     await driver.release();
   });
