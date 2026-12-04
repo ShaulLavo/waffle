@@ -14,7 +14,7 @@ export async function gitDiff(context: GitContext, args: readonly string[]) {
     "--exit-code",
     "--quiet",
   ]);
-  const specs = parsed.paths.map((path) => pathspec(context, path));
+  const specs = await Promise.all(parsed.paths.map((path) => pathspec(context, path)));
   const cached = parsed.flags.has("--cached") || parsed.flags.has("--staged");
   const patches: { path: string; text: string }[] = [];
   await requireSafeNames(context, [], { head: cached });

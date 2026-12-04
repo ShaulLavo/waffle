@@ -1,6 +1,4 @@
 import type { Runtime } from "@waffle-os/runtime";
-// Node runs this module directly in tests (through node-filesystem), so the import names its file.
-import { absolute } from "./git-path.ts";
 import type { GitFilesystem, GitStat } from "./git-types";
 
 class GitFilesystemError extends Error {
@@ -112,10 +110,13 @@ export function gitFilesystem(filesystem: Runtime["filesystem"]): GitFilesystem 
       async symlink(_target, path) {
         throw new GitFilesystemError("ENOTSUP", path);
       },
-      // The adapter refuses symbolic links, so a path's own name is canonical once normalized.
+      // The kernel walks the path as POSIX does, resolving every intermediate symbolic link.
+      // The adapter refuses a symbolic link itself, so a final one is refused here too.
       async realpath(path) {
-        await entry(path);
-        return absolute("/", path);
+        const resolved = await filesystem.resolvePath(gitPath(path));
+        if (!resolved) throw new GitFilesystemError("ENOENT", path);
+        if (resolved.kind === "symlink") throw new GitFilesystemError("ENOTSUP", path);
+        return resolved.path;
       },
     },
   };

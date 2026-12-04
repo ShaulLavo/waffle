@@ -90,7 +90,8 @@ async function push(context: GitContext, parsed: ReturnType<typeof options>) {
   if (await exists(context.fs, `${context.gitdir}/MERGE_HEAD`))
     throw new GitFailure("finish or abort the current merge first", 1);
   await requireSafeNames(context);
-  const rows = await git.statusMatrix(context);
+  // Upstream's scan writes refreshed stats to the index; the push may still refuse a new path.
+  const rows = await git.statusMatrix({ ...context, refresh: false });
   const untracked =
     parsed.flags.has("-u") || parsed.flags.has("--include-untracked")
       ? rows.filter(([, head, , stage]) => head === 0 && stage === 0).map(([path]) => path)

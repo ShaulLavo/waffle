@@ -28,8 +28,17 @@ export interface GitStat {
   isSymbolicLink(): boolean;
 }
 
+/** The user and groups a filesystem checks permissions for, as `access` sees them. */
+export interface GitCaller {
+  readonly uid: number;
+  readonly gid: number;
+  readonly groups: readonly number[];
+}
+
 /** The upstream promise-FS operations used by the local command backend. */
 export interface GitFilesystem {
+  /** Who the filesystem checks permissions for; absent when it has no users. */
+  readonly caller?: GitCaller;
   readonly promises: {
     readFile(path: string, encoding?: string | { encoding?: string }): Promise<Uint8Array | string>;
     writeFile(path: string, data: Uint8Array | string): Promise<void>;

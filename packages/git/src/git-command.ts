@@ -126,10 +126,11 @@ async function gitAdd(context: GitContext, args: readonly string[]) {
   const update = flags.has("-u") || flags.has("--update");
   if (!paths.length && !update && !flags.has("-A") && !flags.has("--all"))
     throw new GitFailure("nothing specified to add", 129);
-  const specs = paths.map((path) => pathspec(context, path));
+  const specs = await Promise.all(paths.map((path) => pathspec(context, path)));
   const force = flags.has("-f") || flags.has("--force");
   await requireSafeNames(context);
-  const rows = await git.statusMatrix({ ...context, ignored: force });
+  // Upstream's scan writes refreshed stats to the index; `add` may still refuse a new path.
+  const rows = await git.statusMatrix({ ...context, ignored: force, refresh: false });
   for (const spec of specs) await requirePath(context, spec, rows);
   const chosen = rows.filter(
     ([filepath, head, , stage]) =>
@@ -162,7 +163,7 @@ async function gitStatus(context: GitContext, args: readonly string[]) {
     throw new GitFailure("only porcelain v1 is supported", 129);
   if (parsed.named.has("--untracked-files") && parsed.named.get("--untracked-files") !== "all")
     throw new GitFailure("only --untracked-files=all is supported", 129);
-  const specs = parsed.paths.map((path) => pathspec(context, path));
+  const specs = await Promise.all(parsed.paths.map((path) => pathspec(context, path)));
   await requireSafeNames(context);
   const rows = await git.statusMatrix(context);
   await output(

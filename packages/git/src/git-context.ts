@@ -1,7 +1,6 @@
 import * as git from "isomorphic-git";
-import type { GitFilesystem, GitInvocation } from "./git-types";
+import type { GitCaller, GitFilesystem, GitInvocation, GitStat } from "./git-types";
 import { conflictStatus } from "./git-index";
-import { absolute } from "./git-path";
 
 export class GitFailure extends Error {
   constructor(
@@ -71,10 +70,43 @@ export function arity(paths: readonly string[], minimum: number, maximum = minim
     throw new GitFailure("unexpected arguments", 129);
 }
 
-export { absolute } from "./git-path";
+/** `path` resolved against `base` by name alone: `.` and empty parts dropped, `..` popped. */
+export function absolute(base: string, path: string): string {
+  const parts = (path.startsWith("/") ? path : `${base}/${path}`).split("/");
+  const result: string[] = [];
+  for (const part of parts) {
+    if (!part || part === ".") continue;
+    if (part === "..") result.pop();
+    else result.push(part);
+  }
+  return `/${result.join("/")}`;
+}
 
-export function pathspec(context: GitContext, path: string): string {
-  const resolved = absolute(context.invocation.cwd, path);
+/**
+ * `path` from the working directory, with the directories on it resolved as the filesystem
+ * resolves them. Native `prefix_path` compares the real path of an operand with the work tree, so
+ * `/alias/file` names `file` when `/alias` links to the work tree. The last component stays as
+ * named: a symbolic link in the work tree is a path of its own.
+ */
+async function operand(context: GitContext, path: string) {
+  const raw = path.startsWith("/") ? path : `${context.invocation.cwd}/${path}`;
+  const slash = raw.lastIndexOf("/");
+  const name = raw.slice(slash + 1);
+  if (["", ".", ".."].includes(name)) return await realOrNamed(context.fs, raw);
+  return absolute(await realOrNamed(context.fs, raw.slice(0, slash) || "/"), name);
+}
+
+/** The real path of `path`, or of its longest existing prefix followed by the rest by name. */
+async function realOrNamed(fs: GitFilesystem, path: string): Promise<string> {
+  const real = await fs.promises.realpath(path).catch(() => undefined);
+  if (real !== undefined) return real;
+  const slash = path.lastIndexOf("/");
+  if (slash <= 0) return absolute("/", path);
+  return absolute(await realOrNamed(fs, path.slice(0, slash)), path.slice(slash + 1));
+}
+
+export async function pathspec(context: GitContext, path: string): Promise<string> {
+  const resolved = await operand(context, path);
   if (resolved === context.dir) return ".";
   const prefix = context.dir === "/" ? "/" : `${context.dir}/`;
   if (!resolved.startsWith(prefix)) throw new GitFailure(`'${path}' is outside the repository`);
@@ -110,6 +142,18 @@ export async function text(fs: GitFilesystem, path: string): Promise<string> {
  */
 export async function findGitdir(fs: GitFilesystem, dir: string): Promise<string> {
   const dotgit = `${dir}/.git`;
+  const gitdir = await metadataDirectory(fs, dir, dotgit);
+  // Then every work-tree path is metadata: a command could stage, stash away or overwrite HEAD,
+  // config and the object store as if they were files. Native Git does, so refuse the layout,
+  // whether a gitfile or a `.git` symbolic link names it. A gitdir above the work tree is fine,
+  // as `git init --separate-git-dir=q q/work` makes: its own entries are outside the work tree,
+  // which the walker never leaves.
+  if (dir === gitdir) throw new GitFailure(`the Git directory is the work tree itself: ${dotgit}`);
+  return gitdir;
+}
+
+/** The real path of the directory `.git` is or names. */
+async function metadataDirectory(fs: GitFilesystem, dir: string, dotgit: string) {
   if (((await fs.promises.stat(dotgit)).mode & 0o170000) === 0o040000)
     return await fs.promises.realpath(dotgit);
   const contents = await text(fs, dotgit);
@@ -118,7 +162,8 @@ export async function findGitdir(fs: GitFilesystem, dir: string): Promise<string
   if (!path) throw new GitFailure(`no path in gitfile: ${dotgit}`);
   // One spelling per directory: the walker and the name preflight compare work-tree paths with
   // the gitdir by name, so `meta/`, `./meta` and a symbolic link to it must all read the same.
-  const named = absolute(dir, path);
+  // Like native, resolve the path as given: `alias/../meta` leaves the directory `alias` links to.
+  const named = path.startsWith("/") ? path : `${dir}/${path}`;
   const gitdir = await fs.promises.realpath(named).catch(() => named);
   // A linked worktree's metadata shares refs and objects through `commondir`, which upstream
   // does not read; refuse it rather than show an empty repository.
@@ -126,18 +171,12 @@ export async function findGitdir(fs: GitFilesystem, dir: string): Promise<string
     throw new GitFailure("linked worktrees are unsupported", 129);
   if (!(await isGitDirectory(fs, gitdir)))
     throw new GitFailure(`gitfile does not point to a valid repository: ${dotgit}`);
-  // Then every work-tree path is metadata: a command could stage, stash away or overwrite HEAD,
-  // config and the object store as if they were files. Native Git does, so refuse the layout.
-  // A gitdir above the work tree is fine, as `git init --separate-git-dir=q q/work` makes: its
-  // own entries are outside the work tree, which the walker never leaves.
-  if (dir === gitdir) throw new GitFailure(`gitfile points to the work tree itself: ${dotgit}`);
   return gitdir;
 }
 
 /**
  * Native `is_git_directory` (setup.c): `HEAD` is a symbolic ref into `refs/` or an object ID, and
- * `objects` and `refs` pass `access(X_OK)`: each is a directory with an execute bit, which is
- * how `access` answers for the owner, a group member or root alike.
+ * `objects` and `refs` pass `access(X_OK)`: each is a directory the caller may search.
  */
 async function isGitDirectory(fs: GitFilesystem, gitdir: string) {
   if (!(await searchable(fs, `${gitdir}/objects`)) || !(await searchable(fs, `${gitdir}/refs`)))
@@ -147,11 +186,21 @@ async function isGitDirectory(fs: GitFilesystem, gitdir: string) {
 }
 
 async function searchable(fs: GitFilesystem, path: string) {
-  const mode = await fs.promises.stat(path).then(
-    (stats) => stats.mode,
-    () => 0,
-  );
-  return (mode & 0o170000) === 0o040000 && (mode & 0o111) !== 0;
+  const stats = await fs.promises.stat(path).catch(() => undefined);
+  if (!stats || (stats.mode & 0o170000) !== 0o040000) return false;
+  return mayExecute(stats, fs.caller);
+}
+
+/**
+ * `access(X_OK)` on a directory: root may search any; otherwise the owner's execute bit decides
+ * when the caller owns it, else the group's when the caller is in its group, else everyone's. A
+ * filesystem that names no caller is taken to be the caller's own.
+ */
+function mayExecute(stats: GitStat, caller: GitCaller | undefined) {
+  if (caller?.uid === 0) return true;
+  if (!caller || caller.uid === stats.uid) return (stats.mode & 0o100) !== 0;
+  if (caller.gid === stats.gid || caller.groups.includes(stats.gid)) return (stats.mode & 0o010) !== 0;
+  return (stats.mode & 0o001) !== 0;
 }
 
 export async function exists(fs: GitFilesystem, path: string): Promise<boolean> {
