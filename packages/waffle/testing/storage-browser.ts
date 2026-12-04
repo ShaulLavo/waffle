@@ -681,41 +681,53 @@ async function seedRootVersion2(workspace: string, rootKey: IDBValidKey): Promis
 
 type Damage = (workspace: string, rootKey: IDBValidKey) => Promise<void>;
 
-/** Damage a future control schema must never hide, each applied to a written, closed volume. */
-function futureControlDamageCases(): readonly WorkspaceCase[] {
-  const table: readonly (readonly [string, Damage, string])[] = [
+/** Move the newest superblock to `["meta", 0, "stray"]`, which no slot read takes. */
+async function seedStraySuperblock(workspace: string): Promise<void> {
+  const { slot } = await newestSlot(workspace);
+  const [stored] = await readDiskRecords(workspace, [META_KEYS[slot]!]);
+  await writeDiskRecords(workspace, [[["meta", 0, "stray"], stored!.value]], META_KEYS);
+}
+
+const SLOTLESS_BLOCKS = "IndexedDB volume has blocks but no superblock slots";
+
+/**
+ * Damage a mount must report as an I/O error, never as a newer format or an empty volume. Each
+ * applies to a written, closed volume, under a future control schema or with no control record.
+ */
+function controlRecordDamageCases(): readonly WorkspaceCase[] {
+  const future = { schema: 2, epoch: 1 };
+  const table: readonly (readonly [string, Damage, string, typeof future | undefined])[] = [
     [
       "a missing root block",
       (name, root) => writeDiskRecords(name, [], [root]),
       "Missing root record block",
+      future,
     ],
     [
       "blocks without superblock slots",
       (name) => writeDiskRecords(name, [], META_KEYS),
-      "IndexedDB volume has blocks but no superblock slots",
+      SLOTLESS_BLOCKS,
+      future,
     ],
     [
       "a stray key between the superblock slots",
       (name) => writeDiskRecords(name, [[["meta", 0.5], new Uint8Array(BLOCK_SIZE)]], META_KEYS),
-      "IndexedDB volume has blocks but no superblock slots",
+      SLOTLESS_BLOCKS,
+      future,
     ],
-    [
-      "a superblock at a key extending slot 0",
-      async (name) => {
-        const { slot } = await newestSlot(name);
-        const [stored] = await readDiskRecords(name, [META_KEYS[slot]!]);
-        await writeDiskRecords(name, [[["meta", 0, "stray"], stored!.value]], META_KEYS);
-      },
-      "IndexedDB volume has blocks but no superblock slots",
-    ],
+    ["a superblock at a key extending slot 0", seedStraySuperblock, SLOTLESS_BLOCKS, future],
     [
       "a root of another version",
       seedRootVersion2,
       "Root record version 2 under a version 1 superblock",
+      future,
     ],
+    ["a superblock at a key extending slot 0", seedStraySuperblock, SLOTLESS_BLOCKS, undefined],
   ];
-  return table.map(([what, damage, message]) => ({
-    label: `reports a future control schema over ${what} as an I/O error`,
+  return table.map(([what, damage, message, control]) => ({
+    label: control
+      ? `reports a future control schema over ${what} as an I/O error`
+      : `reports ${what} without a control record as an I/O error, never formatting`,
     workspaces: 1,
     backends: ["indexeddb"],
     async run(open, _physical, workspace) {
@@ -725,7 +737,8 @@ function futureControlDamageCases(): readonly WorkspaceCase[] {
       const name = workspace(0);
       const root = await activeRootKey(name);
       await damage(name, root);
-      await writeDiskRecords(name, [[EPOCH_KEY, { schema: 2, epoch: 1 }]]);
+      if (control) await writeDiskRecords(name, [[EPOCH_KEY, control]]);
+      else await writeDiskRecords(name, [], [EPOCH_KEY]);
       await expectRefusedUnchanged(
         open,
         name,
@@ -839,7 +852,7 @@ const workspaceCases: readonly WorkspaceCase[] = [
     },
   },
   ...controlRecordCases(),
-  ...futureControlDamageCases(),
+  ...controlRecordDamageCases(),
   {
     label: "reports a stored undefined control record as an I/O error and leaves it in place",
     workspaces: 1,

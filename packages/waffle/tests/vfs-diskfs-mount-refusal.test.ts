@@ -534,6 +534,23 @@ describe("IndexedDB volumes refuse a mount without changing it", () => {
     });
   }
 
+  test("blocks without a control record or slots are refused, never formatted", async () => {
+    const [formatted] = await volumeHistory(1);
+    const slots = slotsOf(formatted!);
+    // A valid superblock left only at a longer key, which no slot read takes.
+    const damage = () =>
+      writeRecords([[["meta", 0, "stray"], slots[newestSlot(slots)]!]], [EPOCH_KEY, ...META_KEYS]);
+    const claiming = await openDisk();
+    await damage();
+    const before = await records();
+    await expectCorrupt(claiming.claimOwnership(), "CORRUPT_DISK");
+    await claiming.close();
+    expect(await records()).toEqual(before);
+    await expectCorrupt(openDisk(), "CORRUPT_DISK");
+    await expectCorrupt(mount(), "CORRUPT_DISK");
+    expect(await records()).toEqual(before);
+  });
+
   test("a volume with both slots absent formats and claims epoch 1", async () => {
     const driver = await DiskfsDriver.open(await openDisk(), { formatIfEmpty: true });
     await driver.release();

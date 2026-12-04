@@ -110,10 +110,10 @@ function newerControlSchema(stored: StoredRecord | undefined): string | undefine
 }
 
 /**
- * Run `done` unless the store holds a block. Under a newer control schema a store without either
- * superblock slot would otherwise report as unsupported, but blocks left without slots are
- * damage. A version 1 store in this state is a first format that crashed before publishing, and
- * formats again.
+ * Run `done` unless the store holds a block; what `done` throws aborts the transaction. Blocks
+ * left without either superblock slot are damage when the control record is missing or newer
+ * than this build. Under a version 1 record they are a first format that crashed before
+ * publishing, which formats again.
  */
 function refuseSlotlessBlocks(
   store: IDBObjectStore,
@@ -123,13 +123,17 @@ function refuseSlotlessBlocks(
   // Every block key sorts between ["block"] and ["block", []]: arrays sort after numbers.
   const blockKeys = store.getAllKeys(IDBKeyRange.bound(["block"], ["block", []]), 1);
   blockKeys.onsuccess = () => {
-    if (blockKeys.result.length === 0) {
-      done();
+    if (blockKeys.result.length > 0) {
+      abortWith(
+        new CorruptDiskError("CORRUPT_DISK", "IndexedDB volume has blocks but no superblock slots"),
+      );
       return;
     }
-    abortWith(
-      new CorruptDiskError("CORRUPT_DISK", "IndexedDB volume has blocks but no superblock slots"),
-    );
+    try {
+      done();
+    } catch (error) {
+      abortWith(error instanceof Error ? error : new Error(String(error)));
+    }
   };
 }
 
@@ -647,8 +651,9 @@ type MetaRecords = readonly [StoredRecord | undefined, StoredRecord | undefined]
 
 /**
  * The stored control record and both superblock slots, by key presence: `get` cannot tell an
- * absent key from a stored `undefined`. Slots without a control record are a lost record; a volume
- * opened without `create` must have one. What `done` throws aborts the transaction.
+ * absent key from a stored `undefined`. Every write follows a claim, which stores the control
+ * record first, so slots or blocks without one are a lost record, never an empty volume to format.
+ * A volume opened without `create` must have one. What `done` throws aborts the transaction.
  */
 function readControlRecord(
   store: IDBObjectStore,
@@ -660,11 +665,13 @@ function readControlRecord(
   // Requests in one transaction complete in order, so the control row is in with the slots.
   readMetaRecords(store, abortWith, (slots) => {
     const stored = storedRow(req.result as unknown[]);
-    if (!stored && (slots[0] || slots[1])) throw lostControlRecord();
-    if (!stored && !create) {
-      throw new VfsErrnoError(Errno.ENOENT, "IndexedDB workspace does not exist");
+    if (stored) {
+      done(stored, slots);
+      return;
     }
-    done(stored, slots);
+    if (slots[0] || slots[1]) throw lostControlRecord();
+    if (!create) throw new VfsErrnoError(Errno.ENOENT, "IndexedDB workspace does not exist");
+    refuseSlotlessBlocks(store, abortWith, () => done(undefined, slots));
   });
 }
 
