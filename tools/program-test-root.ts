@@ -189,13 +189,18 @@ export async function createProgramTestRoot(runtime: Runtime) {
     active.add(child);
     await flush();
     await service.admitted(child);
-    const exit = await supervisor.waitForExit(transport.pid, child);
+    // A child the page refused at receipt never reaches the supervisor: its start failure is
+    // only in the process directory, which the wait below reads.
+    const supervised = supervisor.get(child)
+      ? await supervisor.waitForExit(transport.pid, child)
+      : undefined;
     const deadline = performance.now() + 5000;
     while (!client.childExited(transport.pid, child)) {
       if (performance.now() > deadline) throw new Error(`Child ${child} did not physically retire`);
       await new Promise((resolve) => setTimeout(resolve, 1));
     }
-    client.wait(transport.pid, child);
+    const reaped = client.wait(transport.pid, child);
+    const exit = supervised ?? reaped!;
     await flush();
     active.delete(child);
     await drained;
