@@ -315,3 +315,23 @@ test("R2 #7: a spawned host command writes its redirected stdout through its own
   expect(attaches).toEqual(["attachSpawnedLane"]);
   expect(f.diagnostics).toEqual([]);
 });
+
+test("R1 #5: a live descendant still spawns after the directory's template root exited", async () => {
+  const f = await fixture();
+  // Independent, so the root's exit leaves it running and the directory stays adopted.
+  const parentPid = await f.rootClient.spawnAsync(
+    f.root.pid,
+    guestRequest({ jobLifetime: "independent" }),
+  );
+  await f.flush();
+  const parent = await f.image(parentPid);
+  await f.broker.rootExit(f.root.pid, 0);
+  // The root's own filesystem revocation is set now; the child inherits only the runtime's.
+  const childPid = await parent.client.spawnAsync(parent.pid, guestRequest());
+  const child = await f.image(childPid);
+  expect(f.alive(child.identity.pid)).toBe(true);
+  expect(await child.lane.readdir("/", 64)).toBeDefined();
+  await stopOrphan(f, child);
+  await stopOrphan(f, parent);
+  expect(f.diagnostics).toEqual([]);
+});

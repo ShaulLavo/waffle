@@ -27,6 +27,7 @@ import {
   fsErrno,
   getVfsDescriptor,
   isVfsIdentityRevoked,
+  isVfsTemplateRevoked,
   reapVfsIdentity,
   revokeVfsIdentity,
   waitForVfsQuiescence,
@@ -561,7 +562,7 @@ export class SharedFilesystem {
   async attachSpawned(template: VfsIdentity, child: SpawnedFilesystem): Promise<StagedSuccessor> {
     let identity: VfsIdentity;
     try {
-      if (this.disposed || isVfsIdentityRevoked(template))
+      if (this.disposed || isVfsTemplateRevoked(template))
         throw new FilesystemError(11, "Filesystem is revoked or disposed");
       identity = createSpawnedVfsIdentity(
         template,

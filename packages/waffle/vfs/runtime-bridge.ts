@@ -288,6 +288,16 @@ export function isVfsIdentityRevoked(identity: VfsIdentity): boolean {
   return isRevoked(identity);
 }
 
+/**
+ * Whether the runtime revoked every identity `template` can mint. A spawned child inherits
+ * only that runtime-wide revocation, so the template root's own revocation, set when that
+ * root exits, never stops its surviving descendants from spawning.
+ */
+export function isVfsTemplateRevoked(template: VfsIdentity): boolean {
+  const runtime = template.revocations[0];
+  return runtime !== undefined && Atomics.load(new Int32Array(runtime), 0) !== 0;
+}
+
 /** Synchronously fence and wake a `VfsIdentity` (safe from page or guest worker). */
 export function revokeVfsIdentity(identity: VfsIdentity): void {
   const ownRevocation = identity.revocations[identity.revocations.length - 1];
