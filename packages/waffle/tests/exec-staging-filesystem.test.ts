@@ -1442,7 +1442,7 @@ test("a lane handed out through the broker's transportFor stays charged after a 
 test("the broker refuses a filesystem that releases lanes without recording their exposure", async () => {
   const f = await fixture();
   const options = Reflect.get(f.broker, "options") as BrowserProcessBrokerOptions;
-  const { exposeProcess: _, ...filesystem } = options.filesystem;
+  const filesystem = { ...options.filesystem, exposeProcess: undefined };
   expect(() => new BrowserProcessBroker({ ...options, filesystem })).toThrow(
     "A filesystem that releases lanes must record their exposure",
   );

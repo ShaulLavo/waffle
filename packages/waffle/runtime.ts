@@ -59,7 +59,6 @@ import type {
 export type { WorkerMemoryObservation } from "./browser/process-broker.js";
 import type { WorkerLaunchOptions } from "./browser/process-broker/contracts.js";
 import type { RuntimeWorkerRequest } from "./browser/worker.js";
-import type { WorkerProcessTransport } from "./proc/worker-client.js";
 import type { OperationDiagnostics } from "./browser/operations/types.js";
 export type {
   OperationDiagnostics,

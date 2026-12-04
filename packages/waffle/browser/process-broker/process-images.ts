@@ -251,7 +251,19 @@ export class ProcessImages {
       readonly hostIdentity: RuntimeHostIdentity | null;
     },
     private readonly host: ImageHost,
-  ) {}
+  ) {
+    // A lane handed beyond the runtime must never be refunded, so refunds need exposure.
+    if (options.filesystem.releaseLanes && !options.filesystem.exposeProcess)
+      throw new TypeError("A filesystem that releases lanes must record their exposure");
+  }
+
+  /** `pid`'s admitted transport, handed out: its lanes, and an exec successor's, stay charged. */
+  handOut(pid: number): WorkerProcessTransport | undefined {
+    const transport = this.owners.transport.get(pid);
+    const lanes = (transport?.data as { filesystem?: { pid: number } } | undefined)?.filesystem;
+    if (lanes) this.options.filesystem.exposeProcess?.(lanes.pid);
+    return transport;
+  }
 
   readonly #heldLanes = new HeldLanes(
     (pid) =>
