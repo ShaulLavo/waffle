@@ -4,11 +4,14 @@ import {
   isDotDot,
   joinPathComponents,
   parseBytePath,
+  parseMountPath,
   validateEntryName,
+  type ParsedBytePath,
 } from "./bytes.js";
 import { DevfsDriver, type DevfsPtyHandle } from "./devfs.js";
 import {
   applySymlinkTarget,
+  assertDirectoryCreatable,
   buildSharedOfdState,
   computeEntryVersionForDir,
   createFileInMissingParent,
@@ -76,6 +79,7 @@ import {
   type VolumeId,
 } from "./types.js";
 import { VfsWatchManager } from "./watch.js";
+import { retainWalkedInode, retryVanishedInode, useWalkedInode } from "./walk-retry.js";
 
 export interface MountDriverOptions {
   readonly at: BytePath;
@@ -161,11 +165,11 @@ export class VfsEngine {
   async mount(
     options: MountDriverOptions,
     caller: CallerContext = ROOT_CALLER,
+    prepared?: ParsedBytePath,
   ): Promise<MountInfo> {
     return this.runSerializedMutation(async () => {
       const rawPath = encodeBytePath(options.at);
-      const parsed = parseBytePath(rawPath);
-      if (!parsed.absolute) throw new VfsErrnoError(Errno.EINVAL, "Mount path must be absolute");
+      const parsed = prepared ?? parseMountPath(rawPath);
       const flags: MountFlags = {
         readOnly: Boolean(options.readOnly || options.driver.readOnlyDriver),
         noexec: Boolean(options.noexec),
@@ -173,17 +177,12 @@ export class VfsEngine {
       };
       const mountType = options.type ?? options.driver.kind;
       if (parsed.components.length === 0) return this.mountRoot(options.driver, mountType, flags);
-      const root = this.requireRootMount();
-      const target = await this.resolveExisting(rawPath, {
-        ...this.unconfinedPolicy(root, caller, true),
-        ...(options.createMountPoint ? { createMissingDirsMode: 0o755 } : {}),
-      });
-      if (target.inode.kind !== "directory") {
-        throw new VfsErrnoError(Errno.ENOTDIR, "Mount point must be a directory");
-      }
-      if (target.mount.children.has(target.inode.ino)) {
-        throw new VfsErrnoError(Errno.EBUSY, "Directory already has a child mount");
-      }
+      const target = await this.resolveMountPoint(
+        rawPath,
+        parsed,
+        options.createMountPoint,
+        caller,
+      );
       return this.attachChildMount(
         target.mount,
         target.inode.ino,
@@ -194,6 +193,70 @@ export class VfsEngine {
         flags,
         joinPathComponents(parsed.components, true),
       );
+    });
+  }
+
+  async prepareMount(at: BytePath, createMountPoint: boolean): Promise<ParsedBytePath> {
+    const rawPath = encodeBytePath(at);
+    const parsed = parseMountPath(rawPath);
+    await this.runSerializedMutation(async () => {
+      if (parsed.components.length === 0) {
+        if (this.rootMount)
+          throw new VfsErrnoError(Errno.EBUSY, "Root filesystem is already mounted");
+        return;
+      }
+      const root = this.requireRootMount();
+      const result = await this.resolveUnified(
+        rawPath,
+        {
+          ...this.unconfinedPolicy(root, ROOT_CALLER, true),
+          allowMissingLeaf: false,
+          dryRunCreateDirs: createMountPoint,
+          checkDirectoryComponents: createMountPoint,
+        },
+        parsed,
+      );
+      if (result.kind === "existing") this.assertMountPoint(result);
+    });
+    return parsed;
+  }
+
+  private async resolveMountPoint(
+    rawPath: Uint8Array,
+    parsed: ParsedBytePath,
+    createMountPoint: boolean | undefined,
+    caller: CallerContext,
+  ): Promise<ExistingTarget> {
+    const root = this.requireRootMount();
+    const target = await this.resolveExisting(
+      rawPath,
+      {
+        ...this.unconfinedPolicy(root, caller, true),
+        ...(createMountPoint ? { createMissingDirsMode: 0o755 } : {}),
+      },
+      parsed,
+    );
+    this.assertMountPoint(target);
+    return target;
+  }
+
+  private assertMountPoint(target: ExistingTarget): void {
+    if (target.inode.kind !== "directory")
+      throw new VfsErrnoError(Errno.ENOTDIR, "Mount point must be a directory");
+    if (target.mount.children.has(target.inode.ino))
+      throw new VfsErrnoError(Errno.EBUSY, "Directory already has a child mount");
+  }
+
+  async createMountPoint(at: BytePath, parsed: ParsedBytePath): Promise<void> {
+    if (parsed.components.length === 0) return;
+    await this.runSerializedMutation(async () => {
+      const root = this.requireRootMount();
+      const target = await this.resolveExisting(
+        encodeBytePath(at),
+        { ...this.unconfinedPolicy(root, ROOT_CALLER, true), createMissingDirsMode: 0o755 },
+        parsed,
+      );
+      this.assertMountPoint(target);
     });
   }
 
@@ -347,7 +410,11 @@ export class VfsEngine {
   }
 
   /** Resolve a host lookup once, keeping the selected inode for any further reads. */
-  async lookupPath(path: Uint8Array) {
+  lookupPath(path: Uint8Array) {
+    return retryVanishedInode(() => this.lookupPathOnce(path));
+  }
+
+  private async lookupPathOnce(path: Uint8Array) {
     const caller = ROOT_CALLER;
     const target = await this.resolveExisting(
       path,
@@ -419,18 +486,20 @@ export class VfsEngine {
     cwd?: RetainedDirRef,
   ): Promise<FusedReadStream> {
     const root = this.requireRootMount();
-    const target = await this.resolveExisting(
-      encodeBytePath(path),
-      this.unconfinedPolicy(root, caller, true, cwd),
-    );
-    this.retainMountRef(target.mount.id);
-    return openFusedRevisionStream(
-      this.toRootedMountView(target.mount),
-      target,
-      maxBytes,
-      caller,
-      () => this.releaseMountRef(target.mount.id),
-    );
+    return retryVanishedInode(async () => {
+      const target = await this.resolveExisting(
+        encodeBytePath(path),
+        this.unconfinedPolicy(root, caller, true, cwd),
+      );
+      this.retainMountRef(target.mount.id);
+      return openFusedRevisionStream(
+        this.toRootedMountView(target.mount),
+        target,
+        maxBytes,
+        caller,
+        () => this.releaseMountRef(target.mount.id),
+      );
+    });
   }
 
   /** Read symlink target across mounts (ordinary guest VFS traversal). */
@@ -440,19 +509,21 @@ export class VfsEngine {
     cwd?: RetainedDirRef,
   ): Promise<Uint8Array> {
     const root = this.requireRootMount();
-    const target = await this.resolveExisting(
-      encodeBytePath(path),
-      this.unconfinedPolicy(root, caller, false, cwd),
-    );
-    return this.readResolvedLink(target, caller);
+    return retryVanishedInode(async () => {
+      const target = await this.resolveExisting(
+        encodeBytePath(path),
+        this.unconfinedPolicy(root, caller, false, cwd),
+      );
+      return this.readResolvedLink(target, caller);
+    });
   }
 
   private async readResolvedLink({ mount, inode }: ExistingTarget, caller: CallerContext) {
     this.retainMountRef(mount.id);
     try {
-      mount.driver.retainOpen(inode.ino);
+      retainWalkedInode(mount.driver, inode.ino);
       try {
-        return (await mount.driver.readlink(caller, inode.ino)).target;
+        return (await useWalkedInode(mount.driver.readlink(caller, inode.ino))).target;
       } finally {
         mount.driver.releaseOpen(inode.ino);
       }
@@ -992,8 +1063,9 @@ export class VfsEngine {
   private async resolveExisting(
     rawPath: Uint8Array,
     policy: ResolvePolicy,
+    parsed?: ParsedBytePath,
   ): Promise<ExistingTarget> {
-    const res = await this.resolveUnified(rawPath, { ...policy, allowMissingLeaf: false });
+    const res = await this.resolveUnified(rawPath, { ...policy, allowMissingLeaf: false }, parsed);
     if (res.kind === "missing") throw new VfsErrnoError(Errno.ENOENT, "Path does not exist");
     return res;
   }
@@ -1002,11 +1074,20 @@ export class VfsEngine {
    * Single canonical pathname walker shared by stat, open, O_CREAT, mutations, and mkdir -p.
    * Crosses stacked mounts cleanly and preserves accurate entry & symlink-chain bindings.
    */
-  private async resolveUnified(
+  private resolveUnified(
     rawPath: Uint8Array,
     policy: ResolvePolicy,
+    parsed?: ParsedBytePath,
   ): Promise<UnifiedResolveResult> {
-    const parsed = parseBytePath(rawPath);
+    return retryVanishedInode(() => this.resolveUnifiedOnce(rawPath, policy, parsed));
+  }
+
+  private async resolveUnifiedOnce(
+    rawPath: Uint8Array,
+    policy: ResolvePolicy,
+    prepared?: ParsedBytePath,
+  ): Promise<UnifiedResolveResult> {
+    const parsed = prepared ?? parseBytePath(rawPath);
     const curMount = parsed.absolute ? policy.rootMount : policy.startMount;
     policy.onMountVisit?.(curMount.driver.kind);
     const curInode = parsed.absolute ? policy.rootDir : policy.startDir;
@@ -1039,10 +1120,16 @@ export class VfsEngine {
     let requireFinalDir = trailingSlash;
     let symlinksFollowed = 0;
     let linkChainTag = "";
+    let virtualDepth = 0;
+    let missing: Extract<UnifiedResolveResult, { kind: "missing" }> | undefined;
 
     while (queue.length > 0) {
       const comp = queue.shift()!;
       const isLast = queue.length === 0;
+      if (virtualDepth > 0) {
+        virtualDepth = walkVirtualDirectory(comp, virtualDepth);
+        continue;
+      }
       if (curRecord.kind !== "directory") {
         throw new VfsErrnoError(Errno.ENOTDIR, "Path component parent is not a directory");
       }
@@ -1059,6 +1146,19 @@ export class VfsEngine {
       }
 
       const found = await curMount.driver.lookup(policy.caller, curInode, comp);
+      if (!found && policy.dryRunCreateDirs) {
+        assertDirectoryCreatable(policy.caller, curRecord, comp, curMount.flags);
+        missing = {
+          kind: "missing",
+          mount: curMount,
+          parent: curRecord,
+          leaf: comp,
+          linkChainTag,
+          trailingSlash: requireFinalDir,
+        };
+        virtualDepth = 1;
+        continue;
+      }
       if (!found) {
         if (policy.createMissingDirsMode !== undefined) {
           const created = await createIntermediateDirectory({
@@ -1123,7 +1223,10 @@ export class VfsEngine {
         policy.confineToMount,
         policy.onMountVisit,
       );
-      if (policy.createMissingDirsMode !== undefined && crossed.inode.kind !== "directory") {
+      if (
+        (policy.createMissingDirsMode !== undefined || policy.checkDirectoryComponents) &&
+        crossed.inode.kind !== "directory"
+      ) {
         throw new VfsErrnoError(Errno.EEXIST, "Component exists and is not a directory");
       }
       curMount = crossed.mount;
@@ -1132,6 +1235,7 @@ export class VfsEngine {
       curEntryVersion = crossed.entryVersion;
     }
 
+    if (virtualDepth > 0) return missing!;
     if (requireFinalDir && curRecord.kind !== "directory") {
       throw new VfsErrnoError(Errno.ENOTDIR, "Trailing slash requires a directory");
     }
@@ -1159,7 +1263,8 @@ export class VfsEngine {
     readonly entryVersion: string;
     readonly requireDir: boolean;
   }> {
-    const link = await curMount.driver.readlink(policy.caller, symlinkIno);
+    // A link retargeted after the walk found it is freed; walk the path again to follow the new one.
+    const link = await useWalkedInode(curMount.driver.readlink(policy.caller, symlinkIno));
     if (link.magicLink) rejectMagicSymlink(policy);
     const { nextMount, nextInode, trailingSlash } = applySymlinkTarget(
       link.target,
@@ -1224,9 +1329,10 @@ export class VfsEngine {
     policy: ResolvePolicy,
     assertLive?: () => Promise<void>,
   ): Promise<VfsOpenFile> {
+    // O_CREAT walks under the mutation chain, where no rename or unlink can free its target.
     const opened = options.create
       ? await this.runSerializedMutation(() => this.openInner(rawPath, options, policy, assertLive))
-      : await this.openInner(rawPath, options, policy, assertLive);
+      : await retryVanishedInode(() => this.openInner(rawPath, options, policy, assertLive));
     if (!opened.pendingTruncate) return opened.file;
     const { mount, inode, caller } = opened.pendingTruncate;
     try {
@@ -1293,14 +1399,19 @@ export class VfsEngine {
 
     // Pin mount and inode refs BEFORE awaiting async device open or serialized O_TRUNC.
     this.retainMountRef(target.mount.id);
-    target.mount.driver.retainOpen(target.inode.ino);
     let ptyHandle: DevfsPtyHandle | undefined;
+    let inodeRetained = false;
     try {
+      retainWalkedInode(target.mount.driver, target.inode.ino);
+      inodeRetained = true;
+      if (!options.create) {
+        await useWalkedInode(target.mount.driver.getattr(policy.caller, target.inode.ino));
+      }
       if (isDevice && target.mount.driver instanceof DevfsDriver) {
         ptyHandle = await target.mount.driver.openDeviceResource(policy.caller, target.inode.ino);
       }
     } catch (err) {
-      target.mount.driver.releaseOpen(target.inode.ino);
+      if (inodeRetained) target.mount.driver.releaseOpen(target.inode.ino);
       await this.releaseMountRef(target.mount.id);
       throw err;
     }
@@ -1436,4 +1547,11 @@ export class VfsEngine {
       },
     };
   }
+}
+
+function walkVirtualDirectory(component: Uint8Array, depth: number): number {
+  if (isDot(component)) return depth;
+  if (isDotDot(component)) return depth - 1;
+  validateEntryName(component);
+  return depth + 1;
 }

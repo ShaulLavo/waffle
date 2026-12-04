@@ -238,7 +238,7 @@ test("an open aborted while queued for the workspace lock withdraws its lock req
     const lock = `waffle-diskfs-lock-${id}`;
     const holder = await api.open(id);
 
-    const queued = storage.locks.nextQueued(lock);
+    const queued = storage.locks.whenQueued(lock);
     const controller = new AbortController();
     const waiting = rejection(api.open(id, { onBusy: "wait", signal: controller.signal }));
     await queued;

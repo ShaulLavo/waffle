@@ -34,6 +34,7 @@ import {
   encodeFileBlockKey,
   encodeU64Key,
 } from "./keys.js";
+import type { DiskDirEntryOps } from "./read-helpers.js";
 import type { DiskfsRoots } from "./root-record.js";
 
 const BLOCK_SIZE_BIG = BigInt(BLOCK_SIZE);
@@ -68,7 +69,7 @@ export interface StageCommitOptions {
   readonly linkChainTag?: string;
 }
 
-export interface DiskfsStageHost {
+export interface DiskfsStageHost extends DiskDirEntryOps {
   readonly volumeId: VolumeId;
   readonly btree: CowBTree;
   readonly roots: DiskfsRoots;
@@ -89,11 +90,9 @@ export interface DiskfsStageHost {
   requireInode(ino: InodeId): Promise<DiskInode>;
   requireDirectory(ino: InodeId): Promise<DiskInode>;
   putInode(node: DiskInode): Promise<void>;
-  attachEntry(parent: DiskInode, name: Uint8Array, child: DiskInode): Promise<bigint>;
-  detachEntry(parent: DiskInode, name: Uint8Array, targetIno: InodeId): Promise<DiskInode>;
-  isInodePinned(ino: InodeId): boolean;
-  beginReclaimingDir(ino: InodeId): boolean;
-  endReclaimingDir(ino: InodeId): void;
+  /** Claim an unpinned inode for reclamation; `tryRetainOpen` fails on it while claimed. */
+  beginReclaiming(ino: InodeId): boolean;
+  endReclaiming(ino: InodeId): void;
   deleteInodeAndBlocks(ino: InodeId): Promise<void>;
   allocateDataBlock(bytes: Uint8Array): Promise<PhysicalRef>;
   flushPendingBlocksToDiskOnly(): Promise<void>;
@@ -400,11 +399,10 @@ async function applyStageCommitMutations(
   node.metadataVersion++;
   node.verifiedDigest = stage.contentHash.digest();
 
-  if (existingRaw) {
-    await host.detachEntry(parent, name, decodeDirEntry(existingRaw).targetIno);
-  }
   await host.putInode(node);
-  const entrySeq = await host.attachEntry(parent, name, node);
+  const entrySeq = existingRaw
+    ? (await host.replaceEntry(parent, name, decodeDirEntry(existingRaw).targetIno, node)).entrySeq
+    : await host.attachEntry(parent, name, node);
   host.roots.stages = await host.btree.delete(
     host.roots.stages,
     encodeU64Key(KeyTag.STAGE, stage.stageId),

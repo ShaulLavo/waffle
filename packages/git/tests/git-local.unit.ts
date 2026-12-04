@@ -4,7 +4,7 @@ import { test, type TestContext } from "node:test";
 import * as fs from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import * as git from "isomorphic-git";
+import * as git from "#isomorphic-git";
 import fixture from "../scripts/owned-fixtures/git-local.json" with { type: "json" };
 import { runGit } from "../src/git-command";
 import { nodeGitFilesystem as filesystem } from "../src/node-filesystem";
@@ -391,9 +391,9 @@ test("stash push resets a racily dirty file it saved", async (context) => {
 });
 
 /**
- * A stash push that fails after its snapshot restored the index bytes must still leave the
- * racily dirty file dirty: the restore gave the index a newer mtime, so without the smudge,
- * status and a retried push would trust the entry's unchanged stats and miss the edit.
+ * A stash push that fails partway must leave the racily dirty file dirty: had it rewritten the
+ * index, the newer index mtime would let status and a retried push trust the entry's unchanged
+ * stats and miss the edit.
  */
 for (const [name, failing] of [
   ["the stash reflog write", (path: string) => path.endsWith("/.git/logs/refs/stash")],
@@ -438,6 +438,63 @@ for (const [name, failing] of [
     assert.equal(await fs.readFile(`${root}/foo`, "utf8"), "foo two\n");
   });
 
+/**
+ * Native `git stash push` builds its commits in a temporary index file, so `.git/index` keeps
+ * its bytes while the stash is written: another command reading it meanwhile, or a push that
+ * stops partway, never sees it emptied or rewritten. Like native, the push may refresh the index
+ * before it writes objects, and the reset after the save writes it again; nothing in between does.
+ */
+test("stash push -u leaves .git/index alone until the stash is saved", async (context) => {
+  const root = await fs.mkdtemp(join(tmpdir(), "waffle-git-stash-"));
+  context.after(() => fs.rm(root, { recursive: true, force: true }));
+  const index = resolve(root, ".git/index");
+  const { promises } = filesystem;
+  let watching = false;
+  let original: Buffer | undefined;
+  const touched: string[] = [];
+  const check = async (operation: string, path: string) => {
+    if (!watching) return;
+    if (original && resolve(path) === index) touched.push(`${operation} .git/index`);
+    if (resolve(path) === resolve(root, ".git/refs/stash")) watching = false;
+    if (!path.includes("/.git/objects/")) return;
+    const bytes = Buffer.from(await promises.readFile(index).catch(() => "missing"));
+    original ??= bytes;
+    if (!bytes.equals(original))
+      touched.push(`.git/index changed before writing ${path.slice(root.length + 1)}`);
+  };
+  const watched: GitFilesystem = {
+    promises: {
+      ...promises,
+      writeFile: async (path, data) => {
+        await check("write", path);
+        return promises.writeFile(path, data);
+      },
+      unlink: async (path) => {
+        await check("unlink", path);
+        return promises.unlink(path);
+      },
+    },
+  };
+  const git = commandOn(root, watched);
+  await git("init");
+  await fs.writeFile(`${root}/kept`, "one\n");
+  await fs.mkdir(`${root}/dir`);
+  await fs.writeFile(`${root}/dir/staged`, "one\n");
+  await git("add", "kept", "dir/staged");
+  await git("commit", "-m", "base");
+  await fs.writeFile(`${root}/kept`, "two\n");
+  await fs.writeFile(`${root}/dir/staged`, "two\n");
+  await git("add", "dir/staged");
+  await fs.writeFile(`${root}/untracked`, "new\n");
+  watching = true;
+  await git("stash", "push", "-u");
+  assert.ok(original && !watching, "the push wrote objects, then the stash ref");
+  assert.deepEqual(touched, []);
+  assert.equal(await git("status", "--porcelain"), "");
+  await git("stash", "pop", "--index");
+  assert.equal(await git("status", "--porcelain"), "M  dir/staged\n M kept\n?? untracked\n");
+});
+
 test("a just-written index is read once per command, not once per file", async (context) => {
   const root = await fs.mkdtemp(join(tmpdir(), "waffle-git-racy-"));
   context.after(() => fs.rm(root, { recursive: true, force: true }));
@@ -461,8 +518,10 @@ test("a just-written index is read once per command, not once per file", async (
   await git("add", "-A");
   reads = 0;
   assert.equal((await git("status", "--porcelain")).split("\n").length, 51);
-  // The preflight, the conflict scan and the status walk each read it once at most.
-  assert.ok(reads <= 3, `status read the index ${reads} times`);
+  // The preflight, the conflict scan and the status walk each read it once at most, and the
+  // walk's stat refresh reads it once more before its write, to compare its checksum as native
+  // verify_index does.
+  assert.ok(reads <= 4, `status read the index ${reads} times`);
 });
 
 test("status keeps conflict stages once the index is older than the conflicted file", async (context) => {

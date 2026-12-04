@@ -86,94 +86,38 @@ export type VolumeBootstrapResult =
       readonly effectiveReadOnly: boolean;
     };
 
+interface BootstrapOptions {
+  readonly formatIfEmpty?: boolean;
+  readonly readOnly?: boolean;
+  readonly expectedUuid?: Uint8Array;
+  readonly rootMode?: number;
+  readonly uid?: number;
+  readonly gid?: number;
+}
+
 /** Validate and load existing diskfs superblock + root record, or prepare fresh volume state. */
 export async function bootstrapDiskfsVolume(
   disk: ExtentDisk,
-  options: {
-    readonly formatIfEmpty?: boolean;
-    readonly readOnly?: boolean;
-    readonly expectedUuid?: Uint8Array;
-    readonly rootMode?: number;
-    readonly uid?: number;
-    readonly gid?: number;
-  },
+  options: BootstrapOptions,
 ): Promise<VolumeBootstrapResult> {
-  const slot0 = new Uint8Array(BLOCK_SIZE);
-  const slot1 = new Uint8Array(BLOCK_SIZE);
-  await disk.readMeta(0, slot0);
-  await disk.readMeta(1, slot1);
+  // One snapshot of both slots and the root they select, validated before the root is read.
+  const head = await disk.readVolumeHead((slot0, slot1) => {
+    if (isAllZeroBytes(slot0) && isAllZeroBytes(slot1)) return undefined;
+    const { envelope } = selectSuperblock(slot0, slot1, options.expectedUuid);
+    if (envelope.lifecycle !== LifecycleState.ACTIVE) {
+      throw new CorruptDiskError("DELETED_WORKSPACE", "Volume is deleting or deleted");
+    }
+    return unpackPbn(envelope.rootRef.pbn);
+  });
+  if (!head.root) return freshVolume(disk, options);
 
-  if (isAllZeroBytes(slot0) && isAllZeroBytes(slot1)) {
-    if (!options.formatIfEmpty) {
-      throw new CorruptDiskError("CORRUPT_DISK", "No valid superblock found");
-    }
-    if (disk.readOnly || options.readOnly) {
-      throw new VfsErrnoError(Errno.EROFS, "Cannot format a read-only disk");
-    }
-    let uuid: Uint8Array;
-    if (options.expectedUuid) {
-      if (options.expectedUuid.byteLength !== 16 || isAllZeroBytes(options.expectedUuid)) {
-        throw new VfsErrnoError(Errno.EINVAL, "expectedUuid must be 16 non-zero bytes");
-      }
-      uuid = new Uint8Array(options.expectedUuid);
-    } else {
-      const generated = new Uint8Array(16);
-      crypto.getRandomValues(generated);
-      generated[6] = (generated[6]! & 0x0f) | 0x40;
-      generated[8] = (generated[8]! & 0x3f) | 0x80;
-      uuid = generated;
-    }
-    const now = nowNs();
-    return {
-      fresh: true,
-      uuid,
-      rootRecord: {
-        version: FORMAT_MAJOR_V1,
-        incarnation: 1n,
-        nextIno: 2n,
-        nextIncarnation: 2n,
-        mutationSeq: 0n,
-        ownerEpoch: 1n,
-        allocatedBlocks: 0n,
-        highWaterMark: 0n,
-        roots: createEmptyRoots(),
-      },
-      rootInode: {
-        ino: 1n,
-        generation: 1n,
-        kind: "directory",
-        mode: (options.rootMode ?? 0o755) & 0o7777,
-        uid: options.uid ?? 0,
-        gid: options.gid ?? 0,
-        nlink: 2n,
-        size: 0n,
-        blocks: 0n,
-        atimeNs: now,
-        mtimeNs: now,
-        ctimeNs: now,
-        contentVersion: 1n,
-        metadataVersion: 1n,
-        dirRevision: 1n,
-        inodeSealed: false,
-        treeSealed: false,
-      },
-    };
-  }
-
-  const selection = selectSuperblock(slot0, slot1, options.expectedUuid);
-  const { envelope, activeSlot, forcedReadOnly } = selection;
-  if (envelope.lifecycle !== LifecycleState.ACTIVE) {
-    throw new CorruptDiskError("DELETED_WORKSPACE", "Volume is deleting or deleted");
-  }
+  const { envelope, activeSlot, forcedReadOnly } = selectSuperblock(
+    head.slot0,
+    head.slot1,
+    options.expectedUuid,
+  );
   const effectiveReadOnly = Boolean(disk.readOnly || options.readOnly || forcedReadOnly);
-  const rootPage = new Uint8Array(BLOCK_SIZE);
-  try {
-    await disk.read(unpackPbn(envelope.rootRef.pbn), rootPage);
-  } catch (err) {
-    if (err instanceof CorruptDiskError) throw err;
-    throw new CorruptDiskError("CORRUPT_DISK", `Missing root record block: ${String(err)}`);
-  }
-  const rootRecord = decodeRootRecord(rootPage, envelope.rootRef);
+  const rootRecord = decodeRootRecord(head.root, envelope.rootRef);
   if (rootRecord.highWaterMark !== envelope.highWaterMark) {
     throw new CorruptDiskError(
       "CORRUPT_DISK",
@@ -188,6 +132,65 @@ export async function bootstrapDiskfsVolume(
     rootRecord,
     effectiveReadOnly,
   };
+}
+
+/** State for formatting a volume whose superblock slots are both empty. */
+function freshVolume(disk: ExtentDisk, options: BootstrapOptions): VolumeBootstrapResult {
+  if (!options.formatIfEmpty) {
+    throw new CorruptDiskError("CORRUPT_DISK", "No valid superblock found");
+  }
+  if (disk.readOnly || options.readOnly) {
+    throw new VfsErrnoError(Errno.EROFS, "Cannot format a read-only disk");
+  }
+  const now = nowNs();
+  return {
+    fresh: true,
+    uuid: freshVolumeUuid(options.expectedUuid),
+    rootRecord: {
+      version: FORMAT_MAJOR_V1,
+      incarnation: 1n,
+      nextIno: 2n,
+      nextIncarnation: 2n,
+      mutationSeq: 0n,
+      ownerEpoch: 1n,
+      allocatedBlocks: 0n,
+      highWaterMark: 0n,
+      roots: createEmptyRoots(),
+    },
+    rootInode: {
+      ino: 1n,
+      generation: 1n,
+      kind: "directory",
+      mode: (options.rootMode ?? 0o755) & 0o7777,
+      uid: options.uid ?? 0,
+      gid: options.gid ?? 0,
+      nlink: 2n,
+      size: 0n,
+      blocks: 0n,
+      atimeNs: now,
+      mtimeNs: now,
+      ctimeNs: now,
+      contentVersion: 1n,
+      metadataVersion: 1n,
+      dirRevision: 1n,
+      inodeSealed: false,
+      treeSealed: false,
+    },
+  };
+}
+
+function freshVolumeUuid(expectedUuid: Uint8Array | undefined): Uint8Array {
+  if (expectedUuid) {
+    if (expectedUuid.byteLength !== 16 || isAllZeroBytes(expectedUuid)) {
+      throw new VfsErrnoError(Errno.EINVAL, "expectedUuid must be 16 non-zero bytes");
+    }
+    return new Uint8Array(expectedUuid);
+  }
+  const generated = new Uint8Array(16);
+  crypto.getRandomValues(generated);
+  generated[6] = (generated[6]! & 0x0f) | 0x40;
+  generated[8] = (generated[8]! & 0x3f) | 0x80;
+  return generated;
 }
 
 const opBindingEncoder = new TextEncoder();
@@ -561,9 +564,6 @@ export async function applyDiskfsReplaceSymlinkWithReceipt(
   if (existingRaw && decodeDirEntry(existingRaw).kind === "directory") {
     throw new VfsErrnoError(Errno.EISDIR, "Cannot replace directory with symlink");
   }
-  if (existingRaw) {
-    await host.detachEntry(parent, name, decodeDirEntry(existingRaw).targetIno);
-  }
   const now = nowNs();
   const ino = host.allocIno();
   const node: DiskInode = {
@@ -587,7 +587,9 @@ export async function applyDiskfsReplaceSymlinkWithReceipt(
     inlineData: new Uint8Array(targetBytes),
   };
   await host.putInode(node);
-  const entrySeq = await host.attachEntry(parent, name, node);
+  const entrySeq = existingRaw
+    ? (await host.replaceEntry(parent, name, decodeDirEntry(existingRaw).targetIno, node)).entrySeq
+    : await host.attachEntry(parent, name, node);
   const mutSeq = host.nextMutationSeq();
   const rec = host.toRecord(node);
   const entryVersion = appendLinkChainTag(
@@ -973,18 +975,14 @@ export async function reclaimDetachedSubtreeIfDir(
   if (!raw) return true;
   const decoded = decodeInode(raw);
   if (decoded.nlink > 0n) return true;
-  if (decoded.kind !== "directory") {
-    if (host.isInodePinned(ino)) return false;
-    await host.deleteInodeAndBlocks(ino);
-    return true;
-  }
-  if (!host.beginReclaimingDir(ino)) return false;
+  // The claim keeps a concurrent open from pinning the inode while its deletion is under way.
+  if (!host.beginReclaiming(ino)) return false;
   try {
-    await deleteSubtreeChildrenFromDiskfs(host, ino);
+    if (decoded.kind === "directory") await deleteSubtreeChildrenFromDiskfs(host, ino);
     await host.deleteInodeAndBlocks(ino);
     return true;
   } finally {
-    host.endReclaimingDir(ino);
+    host.endReclaiming(ino);
   }
 }
 
@@ -1009,7 +1007,7 @@ async function deleteSubtreeChildrenFromDiskfs(
     }
   } finally {
     for (const dirIno of claimedChildren) {
-      host.endReclaimingDir(dirIno);
+      host.endReclaiming(dirIno);
     }
   }
 }
@@ -1026,7 +1024,7 @@ async function collectAndClaimChildDirs(
     const batch = await host.btree.scanPrefix(host.roots.dirEntries, prefix, afterKey, 128);
     for (const entry of batch) {
       const child = decodeDirEntry(entry.value);
-      if (child.kind !== "directory" || !host.beginReclaimingDir(child.targetIno)) continue;
+      if (child.kind !== "directory" || !host.beginReclaiming(child.targetIno)) continue;
       claimedChildren.push(child.targetIno);
       visitStack.push(child.targetIno);
     }

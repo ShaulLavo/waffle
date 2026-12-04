@@ -57,7 +57,8 @@ export const nodeGitFilesystem: GitFilesystem = {
       const format = typeof encoding === "string" ? encoding : encoding?.encoding;
       return format ? bytes.toString("utf8") : bytes;
     },
-    writeFile: fs.writeFile,
+    writeFile: (path, data, options) => fs.writeFile(path, data, options),
+    rename: fs.rename,
     unlink: fs.unlink,
     readdir: (path) => readdir(path),
     async mkdir(path) {

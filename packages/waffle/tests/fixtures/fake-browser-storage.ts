@@ -217,12 +217,14 @@ export class FakeIndexedDb {
 
 export class FakeLocks {
   readonly requested: string[] = [];
+  /** Names of queued exclusive requests their signal abandoned before they were granted. */
+  readonly abandoned: string[] = [];
+  private readonly queueWatchers = new Map<string, (() => void)[]>();
   /** How many times `query()` ran. */
   queries = 0;
   private readonly queues = new Map<string, (() => void)[]>();
   /** Shared holders per lock name, while their callbacks run. */
   private readonly shared = new Map<string, number>();
-  private readonly onQueued = new Map<string, (() => void)[]>();
   private readonly onFree = new Map<string, (() => void)[]>();
   request(
     name: string,
@@ -255,14 +257,17 @@ export class FakeLocks {
       const abandon = (): void => {
         const queue = this.queues.get(name) ?? [];
         const index = queue.indexOf(grant);
-        if (index >= 0) queue.splice(index, 1);
+        if (index >= 0) {
+          queue.splice(index, 1);
+          this.abandoned.push(name);
+        }
         reject(options.signal?.reason);
       };
       if (waiters) {
         options.signal?.addEventListener("abort", abandon, { once: true });
         waiters.push(grant);
-        this.onQueued.get(name)?.forEach((notify) => notify());
-        this.onQueued.delete(name);
+        for (const notify of this.queueWatchers.get(name) ?? []) notify();
+        this.queueWatchers.delete(name);
         return;
       }
       this.queues.set(name, []);
@@ -283,11 +288,12 @@ export class FakeLocks {
     this.onFree.set(name, (this.onFree.get(name) ?? []).concat(resolve));
     return promise;
   }
-  /** Resolves when the next request for `name` joins its wait queue. */
-  nextQueued(name: string): Promise<void> {
-    const { promise, resolve } = Promise.withResolvers<void>();
-    this.onQueued.set(name, (this.onQueued.get(name) ?? []).concat(resolve));
-    return promise;
+  /** Resolves once an exclusive request for `name` waits in its queue behind the holder. */
+  whenQueued(name: string): Promise<void> {
+    if (this.queues.get(name)?.length) return Promise.resolve();
+    const queued = Promise.withResolvers<void>();
+    this.queueWatchers.set(name, (this.queueWatchers.get(name) ?? []).concat(queued.resolve));
+    return queued.promise;
   }
   /** Like `LockManager.query`: each held lock with its mode. */
   async query(): Promise<{

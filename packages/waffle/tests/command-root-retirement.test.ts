@@ -18,9 +18,38 @@ const fsWorker = new URL("../browser/fs-worker.ts", import.meta.url);
 const guestWorker = new URL("./fixtures/owner-spawn-start-worker.ts", import.meta.url).href;
 const TIMEOUT = 30_000;
 const cleanups: (() => Promise<void> | void)[] = [];
+/** The prototype `then` at load: no case may leave it patched, even one that timed out. */
+const nativeThen = Promise.prototype.then;
+
+/** Own properties a case put on one promise instance; removed even after a timeout. */
+const instrumented: (() => void)[] = [];
+
 afterEach(async () => {
+  for (const restore of instrumented.splice(0)) restore();
   for (const step of cleanups.splice(0).reverse()) await step();
+  expect(Promise.prototype.then).toBe(nativeThen);
 });
+
+/**
+ * Count every reaction subscribed on `promise` itself. Its own `then` counts direct `.then`,
+ * and `.catch` and `.finally`, which look `then` up on the instance, through any reference
+ * to it, including one saved before this ran. A foreign `constructor` stops `await` and
+ * `Promise.race` from adopting it as a native promise, so they subscribe through `then` too.
+ */
+function countReactions(promise: Promise<unknown>): () => number {
+  let reactions = 0;
+  const then = promise.then;
+  Reflect.set(promise, "then", function (this: Promise<unknown>, ...args: unknown[]) {
+    reactions++;
+    return Reflect.apply(then, this, args);
+  });
+  Reflect.set(promise, "constructor", Object);
+  instrumented.push(() => {
+    Reflect.deleteProperty(promise, "then");
+    Reflect.deleteProperty(promise, "constructor");
+  });
+  return () => reactions;
+}
 
 /** Spins until its Worker is terminated: a leader that is still running when the owner dies. */
 const spinWat = `(module
@@ -172,23 +201,10 @@ test(
   "R2 #1: a healthy runtime keeps no fault subscription per command",
   async () => {
     const f = await fixture();
-    // Count every reaction on the fault-teardown promise itself, whichever path reaches it. A
-    // foreign `constructor` makes `await` and `Promise.race` look `then` up, as `.catch` and
-    // `.finally` already do, so every one goes through the counting `then`.
-    const { promise } = Reflect.get(f.owners(), "faultTeardown") as PromiseWithResolvers<unknown>;
-    Object.defineProperty(promise, "constructor", { value: Object });
-    const nativeThen = Promise.prototype.then;
-    let reactions = 0;
-    Reflect.set(Promise.prototype, "then", function (this: Promise<unknown>, ...args: unknown[]) {
-      if (this === promise) reactions++;
-      return Reflect.apply(nativeThen, this, args);
-    });
-    try {
-      for (let i = 0; i < 4; i++) expect(await f.run()).toMatchObject({ kind: "exited", code: 0 });
-    } finally {
-      Reflect.set(Promise.prototype, "then", nativeThen);
-    }
-    expect(reactions).toBe(0);
+    const teardown = Reflect.get(f.owners(), "faultTeardown") as PromiseWithResolvers<unknown>;
+    const reactions = countReactions(teardown.promise);
+    for (let i = 0; i < 4; i++) expect(await f.run()).toMatchObject({ kind: "exited", code: 0 });
+    expect(reactions()).toBe(0);
   },
   TIMEOUT,
 );

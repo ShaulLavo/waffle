@@ -621,8 +621,10 @@ test("original GPU imports expose protocol closure to append or to the draining 
   expect(append).toContain('      if (result === "terminal") return errno(terminal(entry));');
   expect(completions).toContain("      const result = drainReplies(entry, destination);");
   expect(completions).toContain("        return result > 0 ? 0 : result;");
-  expect(completions.indexOf("const result = drainReplies")).toBeLessThan(
-    completions.indexOf("if (entry.closed || terminal(entry)) return errno(terminal(entry))"),
+  // The command ring turns terminal before the closed reply exists; only the reply ring decides.
+  expect(completions).not.toContain("terminal(entry)");
+  expect(source).toContain(
+    '  return result.kind === "terminal" ? terminalErrno(result.reason) : 0;',
   );
 });
 
