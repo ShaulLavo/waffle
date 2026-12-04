@@ -5,7 +5,7 @@ import {
   WAIT_EPOCH,
   type MemoryGroupMemberRequest,
 } from "../group/protocol.ts";
-import type { LifetimeArm } from "../group/lifetime.ts";
+import { RECHECK_MS, type LifetimeArm } from "../group/lifetime.ts";
 import { lockAttacker, type LockAttacker } from "./fixtures/lock-attacker.ts";
 import { runningMemberModule } from "./fixtures/running-member-wasm.ts";
 import type { RunningMemberRequest } from "./fixtures/running-member-worker.ts";
@@ -86,6 +86,28 @@ const WORDS_PER_PAGE = PAGE_BYTES / 4;
 const MEMBER_SLOTS = 3;
 const now = () => performance.now();
 const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** When this page queried its locks. Only the owner's exit checks query here. */
+const queries: number[] = [];
+const nativeQuery = LockManager.prototype.query;
+navigator.locks.query = function (this: LockManager) {
+  queries.push(now());
+  return nativeQuery.call(this);
+};
+
+/**
+ * Yields until the owner's backstop re-read an unproven exit released at `since`, and that check
+ * settled, or the owner counted the exit unprovable and stopped checking: an unproven run is
+ * judged only after the check that time alone triggers.
+ */
+async function backstopRan(since: number, unprovable: () => boolean): Promise<void> {
+  const cap = now() + 10_000;
+  while (!unprovable() && !queries.some((at) => at >= since + RECHECK_MS)) {
+    if (now() > cap) throw new Error("the owner never re-checked the unproven exit");
+    await pause(10);
+  }
+  await pause(50);
+}
 
 function nonZero(view: Int32Array): boolean {
   for (let index = 0; index < view.length; index++) if (view[index] !== 0) return true;
@@ -331,11 +353,14 @@ async function busyRepetition(
     busy.lease.stopRequested();
     await releaseAfter(timing);
     busy.lease.stopped();
+    const released = now();
     // A sibling growing at once is the tightest reuse window.
     const early = keeper.grow(pages);
     const held = group.exiting();
     await attack?.finish();
     const provenMs = await group.proven(start, options.proofCapMs);
+    if (provenMs === undefined)
+      await backstopRan(released, () => group.owner.snapshot().exitFailures > 0);
     const late = tryGrow(group.owner, keeper.lease, pages);
     const view = new Int32Array(group.memory.buffer, page * PAGE_BYTES, pages * WORDS_PER_PAGE);
     const hitAtMs =

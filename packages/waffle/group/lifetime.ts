@@ -17,15 +17,19 @@ export interface LifetimeArm {
 /** Anchors the owner holds at once, so that one stolen anchor never leaves it without a proof. */
 const ANCHORS = 2;
 /** Pace of the backstop re-check. It only re-reads the proof; time alone never reports an exit. */
-const RECHECK_MS = 2000;
+export const RECHECK_MS = 2000;
+/** Consecutive `query()` rejections that end a wait as unprovable. Each retry is a later check. */
+const QUERY_ATTEMPTS = 3;
 
 /**
  * Member side of {@link LifetimeAnchors}: queue on every anchor, then take the exit lock with
  * `ifAvailable`, and keep all of it until this thread exits. Resolves with this agent's lock client
- * id once its exit lock is identified. That answer comes back on the agent's one ordered channel
- * to the lock manager after its anchor requests, so the manager has them before `retired` is
- * read. Resolves `undefined`, with every request withdrawn, when `retired()` is true then or
- * someone already holds the exit lock.
+ * id once its exit lock is identified and the same snapshot shows a request of that client on
+ * every anchor. That snapshot comes back on the agent's one ordered channel to the lock manager
+ * after its anchor requests, so the manager has them before `retired` is read. Resolves
+ * `undefined`, with every request withdrawn, when `retired()` is true then or someone already
+ * holds the exit lock. Rejects, with every request withdrawn, when the manager refused an anchor
+ * request: the owner would read its absence as this thread's exit.
  */
 export async function holdLifetimeArm(
   arm: LifetimeArm,
@@ -42,18 +46,34 @@ export async function holdLifetimeArm(
   for (const anchor of arm.anchors) {
     void locks.request(anchor, { signal: withdraw.signal }, () => released.promise).catch(() => {});
   }
-  const client = await identifyHolder(locks, arm.exit, released.promise).catch((error: unknown) => {
+  const holder = await identifyHolder(locks, arm.exit, released.promise).catch((error: unknown) => {
     release();
     throw error;
   });
-  if (client !== undefined && !retired()) return client;
+  if (holder && !registered(holder, arm.anchors)) {
+    release();
+    throw new Error("The lock manager refused a lifetime anchor request");
+  }
+  if (holder && !retired()) return holder.client;
   release();
   return undefined;
 }
 
+interface Holder {
+  readonly client: string;
+  readonly snapshot: LockManagerSnapshot;
+}
+
+/** Whether the snapshot shows a request of the holder's, pending or granted, on every anchor. */
+function registered({ client, snapshot }: Holder, anchors: readonly string[]): boolean {
+  const { held = [], pending = [] } = snapshot;
+  const mine = pending.concat(held).filter((lock) => lock.clientId === client);
+  return anchors.every((anchor) => mine.some((lock) => lock.name === anchor));
+}
+
 /**
  * Hold `name` until `released` and resolve with the client id the lock manager reports for that
- * hold, or `undefined` when someone already holds it. A steal before the snapshot is reported to
+ * hold and the snapshot that reported it, or `undefined` when someone already holds it. A steal before the snapshot is reported to
  * this agent before the snapshot itself (one ordered channel per agent), so an identified id is
  * this agent's, never a thief's.
  */
@@ -61,8 +81,8 @@ function identifyHolder(
   locks: LockManager,
   name: string,
   released: Promise<void>,
-): Promise<string | undefined> {
-  const identified = Promise.withResolvers<string | undefined>();
+): Promise<Holder | undefined> {
+  const identified = Promise.withResolvers<Holder | undefined>();
   let stolen = false;
   void locks
     .request(name, { ifAvailable: true }, async (granted) => {
@@ -70,13 +90,13 @@ function identifyHolder(
         identified.resolve(undefined);
         return undefined;
       }
-      const { held = [] } = await locks.query();
-      const client = held.find((lock) => lock.name === name)?.clientId;
+      const snapshot = await locks.query();
+      const client = snapshot.held?.find((lock) => lock.name === name)?.clientId;
       if (stolen || client === undefined) {
         identified.reject(new Error("The exit lock was taken before it was identified"));
         return undefined;
       }
-      identified.resolve(client);
+      identified.resolve({ client, snapshot });
       return released;
     })
     .catch((error: unknown) => {
@@ -108,7 +128,8 @@ function identifyHolder(
  *   it waits, and the agent reads that only after the lock manager has its requests.
  * - The exit lock's grant triggers a check, and a backstop re-reads the proof every `RECHECK_MS`,
  *   so a thief that keeps the exit lock delays the report, never prevents it. Nothing accumulates
- *   per forged hint: one timer and at most one check per grant.
+ *   per forged hint: one timer and at most one check per grant. A rejected `query()` is retried by
+ *   the next check; `QUERY_ATTEMPTS` rejections in a row end the wait as unprovable.
  * - A stolen anchor stops counting. Once every anchor is lost no proof can come, and the exit is
  *   reported as unprovable, never as an exit, even if the thread had already exited.
  */
@@ -123,6 +144,8 @@ export class LifetimeAnchors {
   private agent: string | undefined;
   private exit: { readonly onExit: () => void; readonly onLost: () => void } | undefined;
   private recheck: ReturnType<typeof setTimeout> | undefined;
+  /** `query()` rejections in a row. */
+  private failures = 0;
   private over = false;
 
   /** `prefix` names this incarnation alone. */
@@ -155,7 +178,8 @@ export class LifetimeAnchors {
 
   /**
    * Report once whether the agent exited: `onExit` once it is proven, or `onLost` once no proof
-   * can come because every anchor was lost or the lock manager refused the exit-lock request.
+   * can come: every anchor was lost, or the lock manager refused the exit-lock request or kept
+   * rejecting `query()`.
    */
   awaitExit(onExit: () => void, onLost: () => void): void {
     if (this.over || this.exit) return;
@@ -203,9 +227,15 @@ export class LifetimeAnchors {
     if (this.over) return;
     const agent = this.agent;
     const before = Array.from(this.held);
-    const { pending = [] } = await this.locks.query();
+    const snapshot = await this.locks.query().catch(() => undefined);
     const exit = this.exit;
     if (this.over || !exit) return;
+    if (!snapshot) {
+      if (++this.failures >= QUERY_ATTEMPTS) this.lose();
+      return;
+    }
+    this.failures = 0;
+    const { pending = [] } = snapshot;
     const queued = new Set(
       pending
         .filter((lock) => agent === undefined || lock.clientId === agent)

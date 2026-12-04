@@ -120,7 +120,8 @@ interface Watch {
  * Refuses to run once the owner retired the incarnation. The owner closes it (WAIT_CLOSED)
  * before it checks the proof, and the lock manager has this agent's requests before the read
  * below, so either the read sees the close or the owner's snapshot sees the requests. The cells
- * are private to the owner and this worker, so no other script can reopen them.
+ * are private to the owner and this worker, so no other script can reopen them. Also refuses,
+ * with every request withdrawn, when the lock manager refused one of its anchor requests.
  */
 export async function holdMemberLifetime(request: MemoryGroupMemberRequest): Promise<void> {
   const reply = new Int32ArrayConstructor(request.reply);

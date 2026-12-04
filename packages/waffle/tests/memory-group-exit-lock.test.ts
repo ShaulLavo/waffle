@@ -24,8 +24,8 @@ afterEach(() => {
 });
 
 /** Settles microtasks and timers until `done`; the cap only catches a hang. */
-async function until(done: () => boolean, what: string): Promise<void> {
-  const cap = Date.now() + 8_000;
+async function until(done: () => boolean, what: string, capMs = 8_000): Promise<void> {
+  const cap = Date.now() + capMs;
   while (!done()) {
     if (Date.now() > cap) throw new Error(`timed out waiting until ${what}`);
     await Bun.sleep(1);
@@ -473,6 +473,7 @@ test("repeated forged hints keep the owner's lock state and checks bounded", asy
   const busy = await join(),
     keeper = await join();
   const { exit } = busy.request.lifetime!;
+  const queries = locks.queries;
   stop(busy.lease);
   const page = locks.entries("page");
   for (let round = 0; round < 50; round++) {
@@ -482,10 +483,12 @@ test("repeated forged hints keep the owner's lock state and checks bounded", asy
   await settle();
   // The owner holds or requests at most its two anchors and the exit lock per member.
   expect(locks.entries("page")).toBeLessThanOrEqual(page);
-  // One backstop timer, however many hints came: each re-check is one query.
-  const queries = locks.queries;
   await rechecks();
-  expect(locks.queries - queries).toBeLessThanOrEqual(2);
+  // One check for the first grant, which the owner then keeps until the next steal, and one
+  // backstop timer however many hints came. Each check is one query, and the window since the
+  // stop is longer than the backstop, so the backstop ran.
+  expect(locks.queries - queries).toBeGreaterThanOrEqual(2);
+  expect(locks.queries - queries).toBeLessThanOrEqual(3);
   expect(exiting(owner)).toBe(1);
   locks.exit(busy.agent);
   await until(() => exiting(owner) === 0, "the real exit is proven");
@@ -497,6 +500,58 @@ test("repeated forged hints keep the owner's lock state and checks bounded", asy
   await rechecks();
   expect(locks.queries).toBe(done);
   expect(locks.entries("page")).toBe(0);
+});
+
+test("a worker whose anchor request the lock manager refuses never runs", async () => {
+  const { groups, owner, op, stop } = group();
+  const lease = groups.admit(10, "d", owner.handle);
+  const { request } = lease.launch();
+  request.port.close();
+  const { anchors } = request.lifetime!;
+  // The owner holds both anchors; the manager refuses the worker's request on one of them.
+  locks.refuse = (name) => name === anchors[0];
+  const start = locks.as("refused", () => holdMemberLifetime(request));
+  await expect(start).rejects.toThrow("refused a lifetime anchor request");
+  locks.refuse = () => false;
+  await until(() => locks.entries("refused") === 0, "the worker lets go of every lock");
+  // It never ran guest code, so the owner may reuse at once what the member was given.
+  const [page] = op(lease, GroupOp.GROW, 1);
+  stop(lease);
+  await until(() => exiting(owner) === 0, "the exit is proven");
+  expect(page).toBeGreaterThan(0);
+});
+
+test("a rejected proof query is retried by the backstop", async () => {
+  const { owner, join, op, stop, retire, end } = group();
+  const busy = await join(),
+    keeper = await join();
+  const [page] = op(busy.lease, GroupOp.GROW, 1);
+  // A guest keeps the exit lock, so only the backstop checks; its first query is rejected.
+  steal(busy.request.lifetime!.exit, true);
+  stop(busy.lease);
+  locks.exit(busy.agent);
+  locks.queryFailures = 1;
+  await until(() => exiting(owner) === 0, "the second backstop check proves the exit", 12_000);
+  expect(owner.snapshot()).toMatchObject({ exitFailures: 0, quarantinedBytes: 0 });
+  expect(op(keeper.lease, GroupOp.GROW, 1)[0]).toBe(page!);
+  await retire(keeper);
+  end();
+});
+
+test("proof queries that keep failing count the exit unprovable and keep its pages", async () => {
+  const { owner, join, op, stop } = group();
+  const busy = await join(),
+    keeper = await join();
+  const [page] = op(busy.lease, GroupOp.GROW, 1);
+  steal(busy.request.lifetime!.exit, true);
+  stop(busy.lease);
+  locks.exit(busy.agent);
+  locks.queryFailures = Infinity;
+  await until(() => owner.snapshot().exitFailures === 1, "the exit is counted unprovable", 12_000);
+  locks.queryFailures = 0;
+  await rechecks();
+  expect(owner.snapshot()).toMatchObject({ exiting: 1, quarantinedBytes: PAGE_BYTES });
+  expect(op(keeper.lease, GroupOp.GROW, 1)[0]).not.toBe(page);
 });
 
 /** A bounded-mode source: one fixed backing, recording what is retired and how. */

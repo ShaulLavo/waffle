@@ -30,6 +30,8 @@ export class FakeLocks {
   beforeSnapshot: (() => Promise<void>) | undefined;
   /** `query()` calls so far. */
   queries = 0;
+  /** How many of the next `query()` calls reject, as a browser may reject one. */
+  queryFailures = 0;
   /** Client id given to requests made now; see `as`. */
   private client = "page";
 
@@ -68,6 +70,10 @@ export class FakeLocks {
 
   async query(): Promise<LockManagerSnapshot> {
     this.queries++;
+    if (this.queryFailures > 0) {
+      this.queryFailures--;
+      throw new DOMException("query refused", "InvalidStateError");
+    }
     const before = this.beforeSnapshot;
     this.beforeSnapshot = undefined;
     await before?.();
