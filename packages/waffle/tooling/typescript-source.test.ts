@@ -1,14 +1,10 @@
-import { expect, setDefaultTimeout, test } from "bun:test";
+import { expect, test } from "bun:test";
 import { bootstrapLookupScript } from "./bootstrap-lookup-script.ts";
 import {
   fileUrlPathnameLines,
   findHandwrittenJavaScript,
   liveTransportConstructorLines,
 } from "./typescript-source.ts";
-
-// A hang cap, not a timing. Each transport check type-checks against lib.dom.d.ts, about 1.6 s
-// here unloaded and 10 s on a contended CPU, and the lookup test starts Node and Bun cold.
-setDefaultTimeout(60_000);
 
 test("rejects handwritten JavaScript in source, provenance, and fixture directories", () => {
   const paths = [
@@ -60,6 +56,8 @@ const example = "new URL(path, import.meta.url).pathname";`;
   expect(fileUrlPathnameLines(source, "sample.ts")).toEqual([1, 2]);
 });
 
+// A hang cap, not a timing: each check type-checks a program against lib.dom.d.ts, about 1.6 s
+// unloaded and 9 to 10 s on a contended CPU.
 test("requires captured channel constructors in runtime source outside dedicated services", () => {
   const source = `new MessageChannel();
 new globalThis
@@ -85,8 +83,9 @@ const example = "new MessageChannel()";`;
     [],
   );
   expect(liveTransportConstructorLines(source, "packages/waffle/tests/host.ts")).toEqual([]);
-});
+}, 60_000);
 
+// A hang cap, not a timing: it starts Node and Bun cold.
 test("installed bootstrap lookup runs under Node and Bun from a spaced path", async () => {
   const { mkdtemp, mkdir, rm, writeFile } = await import("node:fs/promises");
   const { tmpdir } = await import("node:os");
@@ -118,4 +117,4 @@ test("installed bootstrap lookup runs under Node and Bun from a spaced path", as
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
-});
+}, 30_000);
