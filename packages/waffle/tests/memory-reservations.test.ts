@@ -302,7 +302,11 @@ test("the ledger keeps no reference that would stop a group memory's receipt", a
     first.groups.create({ kind: "fixed", pages: pages(1) }, null);
   })();
   first.dispose();
-  for (let round = 0; round < 10 && targets.some((target) => target.deref()); round++) {
+  // A hang cap, not a timing. JSC scans the native stack conservatively, so a stale slot can
+  // keep a target alive for many passes (about 90 under CPU load) until the stack layout moves.
+  // A strong reference from the ledger would keep it past the deadline.
+  const deadline = performance.now() + 10_000;
+  while (targets.some((target) => target.deref()) && performance.now() < deadline) {
     Bun.gc(true);
     await Bun.sleep(5);
   }
