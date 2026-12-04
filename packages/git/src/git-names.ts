@@ -2,6 +2,7 @@ import * as git from "#isomorphic-git";
 import { GitIndexManager, isReservedEntryName } from "#isomorphic-git/managers";
 import { FileSystem } from "#isomorphic-git/models";
 import { GitFailure, type GitContext } from "./git-context";
+import { recordIndex } from "./git-convert";
 import { NOT_UTF8 } from "./git-filesystem";
 
 declare module "isomorphic-git/managers" {
@@ -38,7 +39,14 @@ export async function requireSafeNames(
     await GitIndexManager.acquire(
       { fs: new FileSystem(context.fs), gitdir: context.gitdir, cache: context.cache },
       (index) => {
-        for (const { path } of index.entries) requirePath(path, metadata);
+        const blobs = new Map<string, string>();
+        for (const { path, stages } of index.entries) {
+          requirePath(path, metadata);
+          const blob = stages[0] ?? stages[2];
+          if (blob) blobs.set(path, blob.oid);
+        }
+        // The index each conversion reads, as native has_crlf_in_index reads it.
+        recordIndex(context.fs, blobs);
       },
     );
   } catch (error) {

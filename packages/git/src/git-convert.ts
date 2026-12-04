@@ -14,7 +14,14 @@ import type { GitFilesystem } from "./git-types";
 interface GitCommandHooks {
   toGit(path: string, bytes: Uint8Array, write: boolean): Promise<Uint8Array>;
   readonly fileMode: boolean;
+  /** Run `core.safecrlf`'s check for one work-tree file, as storing it would. */
+  check(path: string): Promise<void>;
+  /** The index the command's preflight read: each path's stage-0 object, else stage 2. */
+  readonly index: IndexBlobs;
 }
+
+/** The caller's filesystem as `commandFilesystem` returns it. */
+type CommandFilesystem = GitFilesystem & { readonly waffleCommand?: GitCommandHooks };
 
 type CommandContext = Pick<GitContext, "fs" | "dir" | "gitdir"> & {
   /** Prints one `warning:` line, as native `warning()` does. */
@@ -29,12 +36,22 @@ export async function commandFilesystem(context: CommandContext): Promise<GitFil
   const settings = coreSettings(await configEntries(context));
   const attributes = new Attributes(context);
   const index = new IndexBlobs(context);
+  const convert = async (path: string, bytes: Uint8Array, write: boolean) => {
+    const relative = repositoryPath(context.dir, path);
+    const action = crlfAction(await attributes.of(relative), settings);
+    return crlfToGit({ path: relative, bytes, action, settings, index, write, warn: context.warn });
+  };
   const waffleCommand: GitCommandHooks = {
     fileMode: settings.fileMode,
-    async toGit(path, bytes, write) {
-      const relative = repositoryPath(context.dir, path);
-      const action = crlfAction(await attributes.of(relative), settings);
-      return crlfToGit({ path: relative, bytes, action, settings, index, write, warn: context.warn });
+    index,
+    toGit: convert,
+    async check(path) {
+      if (settings.safecrlf === "off") return;
+      const absolute = `${context.dir === "/" ? "" : context.dir}/${path}`;
+      if (crlfAction(await attributes.of(path), settings) === "binary") return;
+      const stats = await context.fs.promises.lstat(absolute);
+      if (!stats.isFile()) return;
+      await convert(absolute, await readFile(context.fs, absolute), true);
     },
   };
   // The upstream `FileSystem` binds `promises` only when it is an own enumerable property.
@@ -44,9 +61,29 @@ export async function commandFilesystem(context: CommandContext): Promise<GitFil
   });
 }
 
+/**
+ * The path below the work tree. Upstream joins `${dir}/${path}`, so a work tree at `/` gives
+ * `//f`; repeated slashes are collapsed first.
+ */
 function repositoryPath(dir: string, path: string) {
+  const canonical = path.replace(/\/{2,}/gu, "/");
   const prefix = dir === "/" ? "/" : `${dir}/`;
-  return path.startsWith(prefix) ? path.slice(prefix.length) : path;
+  return canonical.startsWith(prefix) ? canonical.slice(prefix.length) : canonical;
+}
+
+/**
+ * Native `add_files` converts each path in index order and dies at the first `core.safecrlf`
+ * refusal, before it writes the index. Checking every path first keeps a refusal from leaving
+ * the paths before it staged. Upstream's `add` stores the files without checking them again.
+ */
+export async function checkConversions(fs: GitFilesystem, paths: readonly string[]) {
+  const hooks = (fs as CommandFilesystem).waffleCommand;
+  for (const path of paths) await hooks?.check(path);
+}
+
+/** Give the command's conversion the index its preflight read, for `has_crlf_in_index`. */
+export function recordIndex(fs: GitFilesystem, entries: ReadonlyMap<string, string>) {
+  (fs as CommandFilesystem).waffleCommand?.index.record(entries);
 }
 
 /** Every config assignment in file order, before upstream's schema converts it. */
@@ -258,45 +295,29 @@ function isBinary(stats: TextStats) {
 }
 
 /**
- * The blobs of the index the command started with, for native `has_crlf_in_index`: the stage-0
- * entry, else stage 2 during a merge (`read_blob_data_from_index`). Read once, without the index
- * lock or upstream's index manager, because upstream may be inside one when it converts a file.
+ * The blobs of the index the command's preflight read, for native `has_crlf_in_index`: the
+ * stage-0 entry, else stage 2 during a merge (`read_blob_data_from_index`). The preflight reads
+ * the index through upstream's parser before any conversion; a conversion cannot read it then,
+ * because upstream may be inside its index manager when it converts a file.
  */
 class IndexBlobs {
-  private entries: Promise<ReadonlyMap<string, string>> | undefined;
+  private entries: ReadonlyMap<string, string> | undefined;
 
   constructor(private readonly context: Pick<GitContext, "fs" | "gitdir">) {}
 
+  record(entries: ReadonlyMap<string, string>) {
+    this.entries = entries;
+  }
+
   async hasCrlf(path: string): Promise<boolean> {
-    this.entries ??= readIndexEntries(this.context);
-    const oid = (await this.entries).get(path);
+    if (!this.entries) throw new Error("internal error: the index was converted against before its preflight read it");
+    const oid = this.entries.get(path);
     if (oid === undefined) return false;
     const { blob } = await git.readBlob({ fs: this.context.fs, gitdir: this.context.gitdir, oid });
     if (!blob.includes(13)) return false;
     const stats = textStats(blob);
     return !isBinary(stats) && stats.crlf > 0;
   }
-}
-
-/** A version 2 index's stage-0 and stage-2 object IDs by path; Waffle refuses other versions. */
-async function readIndexEntries(context: Pick<GitContext, "fs" | "gitdir">) {
-  const entries = new Map<string, string>();
-  const bytes = await context.fs.promises.readFile(`${context.gitdir}/index`).catch(() => undefined);
-  if (!(bytes instanceof Uint8Array) || bytes.length < 12) return entries;
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  if (view.getUint32(4) !== 2) return entries;
-  const decoder = new TextDecoder();
-  let offset = 12;
-  for (let remaining = view.getUint32(8); remaining > 0; remaining--) {
-    const end = bytes.indexOf(0, offset + 62);
-    if (end < 0) break;
-    const stage = (view.getUint16(offset + 60) >> 12) & 3;
-    const path = decoder.decode(bytes.subarray(offset + 62, end));
-    const oid = Array.from(bytes.subarray(offset + 40, offset + 60), (byte) => byte.toString(16).padStart(2, "0")).join("");
-    if (stage === 0 || (stage === 2 && !entries.has(path))) entries.set(path, oid);
-    offset += Math.ceil((end - offset + 1) / 8) * 8;
-  }
-  return entries;
 }
 
 /** An attribute's state: set, unset, a value, or `!attr`'s explicit unspecified. */
@@ -360,7 +381,9 @@ class Attributes {
       base === null
         ? `${this.context.gitdir}/info/attributes`
         : `${this.context.dir === "/" ? "" : this.context.dir}/${base ? `${base}/` : ""}.gitattributes`;
-    const file = readBytes(this.context.fs, path).then(async (bytes) => {
+    const shown = `${base ? `${base}/` : ""}.gitattributes`;
+    const read = base === null ? readBytes(this.context.fs, path) : this.inTree(path, shown);
+    const file = read.then(async (bytes) => {
       const warnings: string[] = [];
       const parsed = parseAttributes(bytes, base ?? "", base === "" || base === null, warnings);
       for (const warning of warnings) await this.context.warn(warning);
@@ -368,6 +391,18 @@ class Attributes {
     });
     this.files.set(key, file);
     return file;
+  }
+
+  /**
+   * A `.gitattributes` in the work tree, which native opens with `O_NOFOLLOW` (attr.c
+   * `READ_ATTR_NOFOLLOW`): a symbolic link fails with ELOOP, which native warns about and skips.
+   * `info/attributes` is followed.
+   */
+  private async inTree(path: string, shown: string) {
+    const stats = await this.context.fs.promises.lstat(path).catch(() => undefined);
+    if (!stats?.isSymbolicLink()) return readBytes(this.context.fs, path);
+    await this.context.warn(`unable to access '${shown}': Too many levels of symbolic links`);
+    return undefined;
   }
 }
 
@@ -385,11 +420,15 @@ function fill(values: Map<string, AttributeState>, states: States, macros: Reado
 
 async function readBytes(fs: GitFilesystem, path: string) {
   try {
-    const bytes = await fs.promises.readFile(path);
-    return typeof bytes === "string" ? new TextEncoder().encode(bytes) : bytes;
+    return await readFile(fs, path);
   } catch {
     return undefined;
   }
+}
+
+async function readFile(fs: GitFilesystem, path: string) {
+  const bytes = await fs.promises.readFile(path);
+  return typeof bytes === "string" ? new TextEncoder().encode(bytes) : bytes;
 }
 
 const BLANK = " \t\r\n";

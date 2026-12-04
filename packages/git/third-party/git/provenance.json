@@ -47,7 +47,8 @@
       "Restore the mode in a forced checkout unless only the executable bit differs and the command's core.fileMode is false",
       "Read core.fileMode in the work-tree walker from the command's hook, parsed as native does",
       "Keep an index entry's mode when a stat refresh rewrites it",
-      "Tell the command's filesystem hook when add reads a file to write it as an object",
+      "Count a file whose size differs from its index entry's nonzero size as changed in the walker, status and checkout, and do not refresh its stats",
+      "Make a regular file executable only when its owner may execute it",
       "Leave CRLF conversion to the command's filesystem hook instead of decoding the bytes as UTF-8",
       "Check the index version before its checksum, skip an all-zero checksum, and refuse index versions other than 2 and assume-unchanged entries with a plain error",
       "Refuse a required index extension, such as a split index's link"

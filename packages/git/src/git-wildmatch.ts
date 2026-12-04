@@ -189,7 +189,8 @@ function namedClass(pattern: Uint8Array, p: number, byte: number): BracketStep |
   if (end - start - 1 < 0 || pattern[end - 1] !== COLON)
     return { matched: byte === OPEN, previous: OPEN, p };
   const name = String.fromCharCode(...pattern.subarray(start, end - 1));
-  const test = CLASSES[name];
+  // A Map, so a name such as `toString` finds nothing through Object.prototype.
+  const test = CLASSES.get(name);
   return test ? { matched: test(byte), previous: 0, p: end } : undefined;
 }
 
@@ -199,18 +200,18 @@ const isDigit = (byte: number) => byte >= 0x30 && byte <= 0x39;
 const isAlpha = (byte: number) => isUpper(byte) || isLower(byte);
 const isPunct = (byte: number) => byte > 0x20 && byte < 0x7f && !isAlpha(byte) && !isDigit(byte);
 
-const CLASSES: Record<string, (byte: number) => boolean> = {
-  alnum: (byte) => isAlpha(byte) || isDigit(byte),
-  alpha: isAlpha,
-  blank: (byte) => byte === 0x20 || byte === 0x09,
-  cntrl: (byte) => byte < 0x20 || byte === 0x7f,
-  digit: isDigit,
-  graph: (byte) => byte > 0x20 && byte < 0x7f,
-  lower: isLower,
-  print: (byte) => byte >= 0x20 && byte <= 0x7e,
-  punct: isPunct,
+const CLASSES = new Map<string, (byte: number) => boolean>([
+  ["alnum", (byte) => isAlpha(byte) || isDigit(byte)],
+  ["alpha", isAlpha],
+  ["blank", (byte) => byte === 0x20 || byte === 0x09],
+  ["cntrl", (byte) => byte < 0x20 || byte === 0x7f],
+  ["digit", isDigit],
+  ["graph", (byte) => byte > 0x20 && byte < 0x7f],
+  ["lower", isLower],
+  ["print", (byte) => byte >= 0x20 && byte <= 0x7e],
+  ["punct", isPunct],
   // Git's isspace has no vertical tab or form feed.
-  space: (byte) => byte === 0x20 || byte === 0x09 || byte === 0x0a || byte === 0x0d,
-  upper: isUpper,
-  xdigit: (byte) => isDigit(byte) || (byte >= 0x41 && byte <= 0x46) || (byte >= 0x61 && byte <= 0x66),
-};
+  ["space", (byte) => byte === 0x20 || byte === 0x09 || byte === 0x0a || byte === 0x0d],
+  ["upper", isUpper],
+  ["xdigit", (byte) => isDigit(byte) || (byte >= 0x41 && byte <= 0x46) || (byte >= 0x61 && byte <= 0x66)],
+]);

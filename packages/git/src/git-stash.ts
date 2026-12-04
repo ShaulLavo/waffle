@@ -146,19 +146,21 @@ async function snapshot(
     git.commit({ ...context, parent, tree, message, author, committer, noUpdateBranch: true });
   const staged = await indexEntries(context);
   const index = await commit([head], await writeTree(context, staged), "index on stash base");
-  const autocrlf = await git.getConfig({ ...context, path: "core.autocrlf" });
   const work = new Map(staged);
-  for (const [filepath, inHead, status] of tracked) {
-    // Native lists the work tree's changes with `diff-index HEAD`, which skips a path missing
+  for (const [filepath, inHead, status, stage] of tracked) {
+    // Native lists the work tree's changes with `diff-index HEAD` and stores only those
+    // (builtin/stash.c stash_working_tree), so a file the index and work tree keep as HEAD has
+    // it keeps its staged blob and is not converted again. `diff-index` also skips a path missing
     // from both HEAD and the work tree, so a staged new file deleted since keeps its staged blob.
     if (status === 0 && inHead !== 0) work.delete(filepath);
-    else if (status !== 0) work.set(filepath, await worktreeBlob(context, filepath, autocrlf));
+    else if (status !== 0 && !(await untouched(context, filepath, [inHead, status, stage], staged)))
+      work.set(filepath, await worktreeBlob(context, filepath));
   }
   const parent = [head, index];
   if (untracked) {
     const files = new Map<string, TreeFile>();
     for (const filepath of untracked)
-      files.set(filepath, await worktreeBlob(context, filepath, autocrlf));
+      files.set(filepath, await worktreeBlob(context, filepath));
     parent.push(await commit([], await writeTree(context, files), "untracked files on stash base"));
   }
   return commit(parent, await writeTree(context, work), message);
@@ -186,9 +188,28 @@ async function indexEntries(context: GitContext) {
   return entries;
 }
 
-/** Store a work-tree file as native `git add` would: its bytes with `core.autocrlf` applied,
- * and the mode upstream's `normalizeMode` gives its stats, or a symbolic link's target. */
-async function worktreeBlob(context: GitContext, filepath: string, autocrlf: unknown) {
+/** Whether the index and the work tree both hold HEAD's content and mode for a path. */
+async function untouched(
+  context: GitContext,
+  filepath: string,
+  [head, work, stage]: readonly number[],
+  staged: ReadonlyMap<string, TreeFile>,
+) {
+  if (head !== 1 || work !== 1 || stage !== 1) return false;
+  const stats = await context.fs.promises.lstat(`${context.dir}/${filepath}`);
+  return staged.get(filepath)?.mode === worktreeMode(stats);
+}
+
+/** A work-tree entry's index mode: a link, or a file executable when its owner may execute
+ * it, as native `ce_permissions` decides. */
+function worktreeMode(stats: { isSymbolicLink(): boolean; mode: number }) {
+  if (stats.isSymbolicLink()) return 0o120000;
+  return stats.mode & 0o100 ? 0o100755 : 0o100644;
+}
+
+/** Store a work-tree file as native `git add` would: its converted bytes and the mode its
+ * owner's execute bit gives (native `ce_permissions`), or a symbolic link's target. */
+async function worktreeBlob(context: GitContext, filepath: string) {
   const path = `${context.dir}/${filepath}`;
   const stats = await context.fs.promises.lstat(path);
   const files = new FileSystem(context.fs);
@@ -199,11 +220,11 @@ async function worktreeBlob(context: GitContext, filepath: string, autocrlf: unk
     if (!blob) throw new git.Errors.NotFoundError(filepath);
     return { mode: 0o120000, oid: await git.writeBlob({ ...context, blob }) };
   }
-  // Stored, so `core.safecrlf` applies, as for native stash's `update-index`.
-  const blob = await files.read(path, { autocrlf, waffleWrite: true });
+  // The `autocrlf` key marks a work-tree read, which the command's filesystem converts. The blob
+  // is stored, so `core.safecrlf` applies, as for native stash's `update-index`.
+  const blob = await files.read(path, { autocrlf: undefined, waffleWrite: true });
   if (!(blob instanceof Uint8Array)) throw new git.Errors.NotFoundError(filepath);
-  const mode = stats.mode & 0o111 ? 0o100755 : 0o100644;
-  return { mode, oid: await git.writeBlob({ ...context, blob }) };
+  return { mode: worktreeMode(stats), oid: await git.writeBlob({ ...context, blob }) };
 }
 
 /** Write the nested trees for flat paths, as `git.commit` writes them from an index. */

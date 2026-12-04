@@ -19,7 +19,7 @@ import { gitDiff } from "./git-diff";
 import { gitMerge } from "./git-merge";
 import { requireNewPaths, requireSafeNames } from "./git-names";
 import { gitStash } from "./git-stash";
-import { commandFilesystem } from "./git-convert";
+import { checkConversions, commandFilesystem } from "./git-convert";
 import { conflictStatus, heldFiles, withIndexLock } from "./git-index";
 import { gitRevParse } from "./git-revision";
 
@@ -154,10 +154,12 @@ async function addPaths(context: GitContext, specs: string[], update: boolean, f
     ([filepath, head, , stage]) =>
       selected(filepath, specs) && !(update && head === 0 && stage === 0),
   );
-  requireNewPaths(
-    context,
-    chosen.filter(([, , work]) => work !== 0).map(([filepath]) => filepath),
-  );
+  const added = chosen.filter(([, , work]) => work !== 0);
+  requireNewPaths(context, added.map(([filepath]) => filepath));
+  // Native updates tracked files first (`add_files_to_cache`), then adds new ones (`add_files`).
+  const tracked = added.filter(([, , , stage]) => stage !== 0).map(([filepath]) => filepath);
+  const fresh = added.filter(([, , , stage]) => stage === 0).map(([filepath]) => filepath);
+  await checkConversions(context.fs, tracked.concat(fresh));
   for (const [filepath, , work] of chosen) {
     if (work === 0) await git.remove({ ...context, filepath });
     else await git.add({ ...context, filepath, force });

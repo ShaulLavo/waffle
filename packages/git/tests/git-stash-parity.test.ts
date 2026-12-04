@@ -108,7 +108,9 @@ interface Case {
   /** Run on each copy just before the command, and undone after it. */
   readonly around?: { readonly before: (dir: string) => void; readonly after: (dir: string) => void };
   /** State that Waffle does not yet match, left out of the comparison. */
-  readonly ignore?: "stash";
+  readonly ignore?: "stash" | "worktree";
+  /** Compare the command's stdout too. */
+  readonly stdout?: boolean;
   readonly skip?: boolean;
 }
 
@@ -123,7 +125,113 @@ function base(git: Native, dir: string, extra = () => {}) {
   git("commit", "-q", "-m", "base");
 }
 
+/**
+ * `f` committed as `old\n` with `f text eol=lf`, and a branch `other` without the attribute where
+ * `f` is `new\n`; then `f` is `old\r\n` on `main`. The converted content matches the index, but
+ * the size does not, so native calls `f` modified without reading it (read-cache.c ie_match_stat).
+ */
+function crlfEdit(git: Native, dir: string) {
+  write(dir, ".gitattributes", "f text eol=lf\n");
+  base(git, dir, () => write(dir, "f", "old\n"));
+  git("checkout", "-q", "-b", "other");
+  git("rm", "-q", ".gitattributes");
+  write(dir, "f", "new\n");
+  git("commit", "-q", "-am", "other");
+  git("checkout", "-q", "main");
+  write(dir, "f", "old\r\n");
+}
+
 const cases: Record<string, Case> = {
+  "status lists a CRLF edit whose converted content matches the index": {
+    setup: crlfEdit,
+    argv: ["status", "--porcelain"],
+    stdout: true,
+  },
+  "checkout keeps a CRLF edit whose converted content matches the index": {
+    setup: crlfEdit,
+    argv: ["checkout", "other"],
+  },
+  "stash push resets a CRLF edit whose converted content matches the index": {
+    setup: crlfEdit,
+    argv: ["stash", "push"],
+  },
+  "add -A that core.safecrlf refuses leaves the index unchanged": {
+    setup(git, dir) {
+      base(git, dir);
+      git("config", "core.autocrlf", "input");
+      git("config", "core.safecrlf", "true");
+      write(dir, "f", "edited\n");
+      write(dir, "z", "mixed\r\nlines\n");
+    },
+    argv: ["add", "-A"],
+  },
+  ...Object.fromEntries(
+    ["true", "warn"].map((safecrlf) => [
+      `stash push with core.safecrlf ${safecrlf} leaves an untouched LF file alone`,
+      {
+        setup(git: Native, dir: string) {
+          base(git, dir);
+          git("config", "core.autocrlf", "true");
+          git("config", "core.safecrlf", safecrlf);
+          write(dir, "g", "edited\r\n");
+        },
+        // Waffle's checkout writes LF where core.autocrlf true writes CRLF (docs/bun-patches.md).
+        ignore: "worktree" as const,
+        argv: ["stash", "push"],
+      },
+    ]),
+  ),
+  "add -A keeps CRLF in a file whose name starts with a BOM and whose indexed blob has CRLF": {
+    setup(git, dir) {
+      base(git, dir, () => write(dir, "\ufeffb", "x\r\n"));
+      git("config", "core.autocrlf", "input");
+      write(dir, "\ufeffb", "y\r\n");
+    },
+    argv: ["add", "-A"],
+  },
+  "add -A ignores a .gitattributes that is a symbolic link, with native's warning": {
+    setup(git, dir) {
+      base(git, dir);
+      write(dir, "rules", "*.txt text\n");
+      symlinkSync("rules", join(dir, ".gitattributes"));
+      write(dir, "m.txt", "x\r\n");
+    },
+    argv: ["add", "-A"],
+  },
+  "add -A finds no character class named toString": {
+    setup(git, dir) {
+      base(git, dir);
+      git("config", "core.autocrlf", "input");
+      write(dir, ".gitattributes", "[[:toString:]] -text\n");
+      write(dir, "t", "x\r\n");
+    },
+    argv: ["add", "-A"],
+  },
+  "status lists nothing for a file only its group may execute": {
+    setup(git, dir) {
+      base(git, dir);
+      chmodSync(join(dir, "f"), 0o654);
+    },
+    argv: ["status", "--porcelain"],
+    stdout: true,
+  },
+  "stash push keeps the group execute bit of a file its owner may not execute": {
+    setup(git, dir) {
+      base(git, dir);
+      chmodSync(join(dir, "f"), 0o654);
+      write(dir, "g", "edited\n");
+    },
+    argv: ["stash", "push"],
+  },
+  "stash push resets a CRLF edit made under attributes it also resets": {
+    setup(git, dir) {
+      write(dir, ".gitattributes", "f -text\n");
+      base(git, dir);
+      write(dir, ".gitattributes", "f text eol=lf\n");
+      write(dir, "f", "f\r\n");
+    },
+    argv: ["stash", "push"],
+  },
   "stash push resets a stashed mode change": {
     setup(git, dir) {
       base(git, dir);
@@ -472,7 +580,7 @@ const cases: Record<string, Case> = {
   },
 };
 
-for (const [name, { setup, argv, cwd = "", around, ignore, skip }] of Object.entries(cases))
+for (const [name, { setup, argv, cwd = "", around, ignore, skip, stdout }] of Object.entries(cases))
   test(`${name}, as native Git does`, { skip }, async () => {
     const scratch = mkdtempSync(join(tmpdir(), "waffle-git-stash-parity-"));
     const ours = join(scratch, "waffle");
@@ -493,6 +601,7 @@ for (const [name, { setup, argv, cwd = "", around, ignore, skip }] of Object.ent
       around?.after(theirs);
       const actual = state(ours, result.status, result.stderr);
       const expected = state(theirs, native.status, native.stderr);
+      if (stdout) assert.equal(result.stdout, native.stdout, `git ${argv.join(" ")} stdout`);
       if (ignore) delete (actual as Partial<typeof actual>)[ignore];
       if (ignore) delete (expected as Partial<typeof expected>)[ignore];
       assert.deepEqual(actual, expected, `git ${argv.join(" ")}`);
@@ -541,6 +650,38 @@ test("checkout keeps the directory it runs in when the work tree is the filesyst
     const result = await waffle("/d/sub", ["checkout", "main"], rooted(scratch));
     assert.equal(result.status, 0, result.stderr);
     assert.deepEqual(worktree(scratch), ["d/", "d/sub/", `f 644 ${sha1("f\n")}`, `g 644 ${sha1("g\n")}`]);
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+/**
+ * Upstream joins `${dir}/${path}`, so a work tree at `/` gives the conversion `//sub/f`. Its
+ * repository path must still be `sub/f`, for anchored attributes and the index's CRLF check.
+ */
+test("add -A at a work tree that is the filesystem root converts as native Git does", async () => {
+  const scratch = realpathSync(mkdtempSync(join(tmpdir(), "waffle-git-stash-parity-")));
+  try {
+    const fixture = join(scratch, "fixture");
+    mkdirSync(fixture);
+    const git = nativeIn(fixture);
+    git("init", "-q", "-b", "main");
+    base(git, fixture, () => {
+      write(fixture, "c", "x\r\n");
+      write(fixture, "sub/f", "x\r\n");
+    });
+    write(fixture, ".gitattributes", "/sub/f text\n");
+    git("config", "core.autocrlf", "input");
+    write(fixture, "c", "y\r\n");
+    write(fixture, "sub/f", "y\r\n");
+    write(fixture, "d", "z\r\n");
+    const ours = join(scratch, "waffle");
+    const theirs = join(scratch, "native");
+    cpSync(fixture, ours, { recursive: true });
+    cpSync(fixture, theirs, { recursive: true });
+    const result = await waffle("/", ["add", "-A"], rooted(ours));
+    const native = spawnSync("git", ["add", "-A"], { cwd: theirs, env: environment, encoding: "utf8" });
+    assert.deepEqual(state(ours, result.status, result.stderr), state(theirs, native.status, native.stderr));
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }

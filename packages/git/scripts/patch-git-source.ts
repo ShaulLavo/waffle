@@ -753,12 +753,6 @@ const checkoutParityHunks: SourceHunk[] = [
     only: ["index.js", "index.cjs", "models/index.js"],
   },
   {
-    // `add` stores the blob it reads, so core.safecrlf applies to it.
-    pristine: `        : await fs.read(join(dir, currentFilepath), { autocrlf });`,
-    patched: `        : await fs.read(join(dir, currentFilepath), { autocrlf, waffleWrite: true });`,
-    only: ["index.js", "index.cjs"],
-  },
-  {
     // Upstream's config schema reads core.filemode with a stricter boolean than native's, so a
     // value such as 0 failed every walk. The command parsed it as native does when it started.
     pristine: `          const filemode = await config.get('core.filemode');`,
@@ -863,6 +857,68 @@ const checkoutParityHunks: SourceHunk[] = [
                   return ['update', fullpath, await commit.oid(), commitMode, true]
               } else if (force) {`,
     core: true,
+  },
+  {
+    // Native ie_match_stat (read-cache.c) calls a file changed when its size is not the nonzero
+    // size the index recorded, without reading it. Upstream hashed the converted content, so a
+    // CRLF edit to a file its attributes make LF read as clean: status listed nothing, stash
+    // skipped it, a refresh recorded the new size, and checkout overwrote it.
+    pristine: `              // Update the stats in the index so we will get a "cache hit" next time
+              // 1) if we can (because the oid and mode are the same)
+              // 2) and only if we need to (because other stats differ)
+              // 3) and only if the caller opted in to refreshing the index
+              if (
+                self.refresh &&
+                stage &&
+                oid === stage.oid &&`,
+    patched: `              // Waffle: a size other than the recorded nonzero one is a change, whatever the
+              // converted content hashes to, as native ie_match_stat decides.
+              entry._sizeChanged = !!stage && stage.size !== 0 && stats.size !== stage.size;
+              // Update the stats in the index so we will get a "cache hit" next time
+              // 1) if we can (because the oid and mode are the same)
+              // 2) and only if we need to (because other stats differ)
+              // 3) and only if the caller opted in to refreshing the index
+              if (
+                self.refresh &&
+                stage &&
+                oid === stage.oid &&
+                !entry._sizeChanged &&`,
+  },
+  {
+    pristine: `          workdirOid = await workdir.oid();
+        }`,
+    patched: `          workdirOid = await workdir.oid();
+          // Waffle: a changed size lists the file as modified, as in native status.
+          if (workdir._sizeChanged) workdirOid = 'waffle-size-changed';
+        }`,
+    core: true,
+  },
+  {
+    pristine: `                if (
+                  (await workdir.oid()) !== (await stage.oid()) &&
+                  (await workdir.oid()) !== (await commit.oid())
+                ) {`,
+    patched: `                // Waffle: a changed size is a local change, as native verify_uptodate finds it.
+                const workdirOid = await workdir.oid();
+                if (
+                  workdir._sizeChanged ||
+                  (workdirOid !== (await stage.oid()) && workdirOid !== (await commit.oid()))
+                ) {`,
+    core: true,
+  },
+  {
+    pristine: `              if ((await stage.oid()) !== (await workdir.oid())) {`,
+    patched: `              // Waffle: a changed size is a local change, as native verify_uptodate finds it.
+              if ((await stage.oid()) !== (await workdir.oid()) || workdir._sizeChanged) {`,
+    core: true,
+  },
+  {
+    // Native ce_permissions (read-cache.c) makes a regular file executable when its owner may
+    // execute it. Upstream counted any execute bit, so a 0654 file read as 100755: status listed
+    // it as changed, and a forced checkout rewrote it and dropped its group execute bit.
+    pristine: `  if (permissions & 0b001001001) {`,
+    patched: `  // Waffle: only the owner's execute bit, as native ce_permissions decides.
+  if (permissions & 0o100) {`,
   },
 ];
 
