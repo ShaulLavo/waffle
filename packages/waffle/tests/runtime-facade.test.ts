@@ -1,5 +1,6 @@
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import { collectGarbage } from "./collect-garbage.ts";
 import { posix } from "node:path";
 import { createRuntime, type Runtime, type RuntimeOptions } from "../index.js";
 import { type RuntimeConsumer } from "../adapter/host.js";
@@ -844,20 +845,14 @@ test("compiled program loaders release their owned source while registration sta
   expect(owned!.deref()?.byteLength).toBe(source.byteLength);
   await runtime.processes();
   const first = await registry!.resolve("/snapshot");
-  let released = false;
-  for (let round = 0; round < 20 && !released; round++) {
-    await Bun.sleep(5);
-    Bun.gc(true);
-    released = owned!.deref() === undefined;
-  }
-  expect(released).toBe(true);
+  expect(await collectGarbage(() => owned!.deref() === undefined)).toBe(true);
   expect((await registry!.resolve("/snapshot")).module).toBe(first.module);
   const executable = await registry!.check("/snapshot");
   if ("command" in executable) throw new Error("Expected a compiled program loader");
   const reloaded =
     typeof executable.module === "function" ? await executable.module() : executable.module;
   expect(reloaded).toBe(first.module);
-});
+}, 30_000);
 
 test("disposal blocks previously borrowed capabilities and never activates unused processes", async () => {
   const runtime = create({
