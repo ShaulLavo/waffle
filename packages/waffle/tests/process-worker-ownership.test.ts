@@ -21,6 +21,7 @@ import type {
 
 import type { ProcessContext, ProcessHandle } from "../proc/types.js";
 import { isolatedProcess } from "./fixtures/isolated-process.js";
+import { createOwnerCommits, createOwnerHarness } from "./owner-harness.js";
 
 const isolated = await isolatedProcess();
 const Atomics = isolated.atomics;
@@ -36,7 +37,10 @@ const {
   findDirectoryJob,
   helpDirectoryJobs,
   reserveDirectoryProcess,
+  reserveDirectorySpawn,
 } = isolated.load<typeof import("../proc/directory.js")>("directory");
+const { ProcessIdentityAllocator } =
+  isolated.load<typeof import("../proc/identity.js")>("identity");
 const {
   packedControl,
   controlLoad,
@@ -63,6 +67,7 @@ const {
   WorkerProcessClient,
   workerProcessState,
 } = isolated.load<typeof import("../proc/worker-client.js")>("worker-client");
+const { PipePublicationRegistry } = isolated.load<typeof import("../proc/pipes.js")>("pipes");
 const { WorkerPipeHost, createWorkerPipeCodec } =
   isolated.load<typeof import("../proc/worker-pipes.js")>("worker-pipes");
 const { ProcessErrno, ProcessError } = isolated.load<typeof import("../proc/types.js")>("types");
@@ -86,7 +91,9 @@ interface Token {
   state: SharedArrayBuffer;
   lifetime: SharedArrayBuffer;
   pid: number;
-  kind: "pipe" | "directory";
+  /** Opaque to the process owner, which retains only real pipe and PTY tokens. */
+  kind: "fake";
+  resource: "pipe" | "directory";
 }
 function fakeCodec() {
   const states = new WeakMap<Resource, SharedArrayBuffer>();
@@ -98,7 +105,7 @@ function fakeCodec() {
   };
   const resource = (token: Token): Resource => {
     const value: Resource =
-      token.kind === "directory"
+      token.resource === "directory"
         ? { kind: "directory", handle: 42 }
         : {
             kind: "pipe",
@@ -125,7 +132,8 @@ function fakeCodec() {
         state,
         pid,
         lifetime: new SharedArrayBuffer(4),
-        kind: source.resource.kind,
+        kind: "fake",
+        resource: source.resource.kind,
       } satisfies Token;
     },
     import(value) {
@@ -138,10 +146,16 @@ function fakeCodec() {
   };
   return {
     codec,
-    source(descriptors: DescriptorTable, kind: Token["kind"] = "pipe") {
+    source(descriptors: DescriptorTable, kind: Token["resource"] = "pipe") {
       const state = new SharedArrayBuffer(12);
       controlStore(new Int32Array(state), 0, 1);
-      const token = { state, lifetime: new SharedArrayBuffer(4), pid: 1, kind };
+      const token: Token = {
+        state,
+        lifetime: new SharedArrayBuffer(4),
+        pid: 1,
+        kind: "fake",
+        resource: kind,
+      };
       const fd = descriptors.open(resource(token), 127n, 63n, () => release(token));
       return { fd, counts: new Int32Array(state) };
     },
@@ -164,10 +178,17 @@ function fixture(
   const registry = new ExecutableRegistry();
   registry.register("fixture", { module: emptyModule, adapter: "preview1" });
   const contexts = new Map<number, ProcessContext>();
+  // The owner enrolls each child in the root's pipe registry; the host fence collects it.
+  const pipeRegistry = new PipePublicationRegistry({ wake: state.wake });
+  pipeRegistry.registerProcess(state.pid);
+  transport.data = { pipeRegistry: pipeRegistry.handle() };
   const supervisor = new ProcessSupervisor({
     registry,
     onError: options.onError,
-    quiesce: options.quiesce,
+    quiesce(pid) {
+      pipeRegistry.collectProcess(pid);
+      return options.quiesce?.(pid);
+    },
     launch(context) {
       contexts.set(context.pid, context);
       return (
@@ -199,6 +220,14 @@ function fixture(
     broker.dispose();
     supervisor.dispose();
   });
+  // The owner runs on its own thread so these guest clients keep the blocking `spawn`.
+  const owner = createOwnerHarness({
+    broker,
+    root: transport,
+    thread: true,
+    discard: (token) => codec.discard(token),
+  });
+  cleanups.push(() => owner.dispose());
   const client = (value: WorkerProcessTransport) => {
     const descriptors = new DescriptorTable();
     cleanups.push(() => descriptors.dispose());
@@ -212,6 +241,7 @@ function fixture(
       revokeProcess(pid) {
         revoked.push(pid);
       },
+      processOwner: owner.channel(value),
     });
   };
   const root = client(transport);
@@ -226,7 +256,10 @@ function fixture(
     client,
     codec,
     revoked,
+    owner,
+    /** Settle every committed spawn on the page, then hand the guests' notices to the broker. */
     async flush() {
+      await owner.settle();
       while (messages.length) await broker.handle(messages.shift()!);
     },
   };
@@ -278,10 +311,13 @@ test("the typed Worker field reaches the adapter as an owned copy, and only an o
     expect(f.contexts.get(pid)!.request).not.toHaveProperty("worker");
 });
 
-test("spawned pipe writers survive parent exit before the child worker starts", () => {
+test("spawned pipe writers survive parent exit before the child worker starts", async () => {
   const transport = createWorkerProcessTransport({ capacity: 16 });
-  const spawnMessages: WorkerProcessMessage[] = [];
   const pipes = new WorkerPipeHost({ transport, postMessage() {} });
+  transport.data = { pipeRegistry: pipes.registry.handle() };
+  // Launch payloads stay with the owner harness: the child worker never starts here.
+  const owner = createOwnerCommits(transport);
+  cleanups.push(() => owner.dispose());
   const [reader, writer] = pipes.createPipe();
   const rootDescriptors = new DescriptorTable();
   const readFd = rootDescriptors.open(reader, 1n, 1n),
@@ -291,46 +327,39 @@ test("spawned pipe writers survive parent exit before the child worker starts", 
     transport,
     descriptors: rootDescriptors,
     codec,
-    postMessage(message) {
-      spawnMessages.push(message);
-    },
-    prepareSpawn(pid) {
-      pipes.registry.registerProcess(pid);
-      return { cancel: () => pipes.registry.collectProcess(pid) };
-    },
+    postMessage() {},
+    processOwner: owner.channel(transport),
   });
   try {
     // The root launches a leader, which is the parent whose worker will exit before its child
     // starts. The root reader remains alive as an observer of the leader's inherited writer.
-    const leaderPid = root.spawn(1, request({ job: -1, fds: [{ child: 1, parent: writeFd }] }));
-    const leaderTransport = spawnMessages[0]!.transport;
+    const leaderPid = await root.spawnAsync(
+      1,
+      request({ job: -1, fds: [{ child: 1, parent: writeFd }] }),
+    );
+    const leaderTransport = owner.transport(leaderPid);
     const leaderDescriptors = new DescriptorTable();
     try {
       const leader = new WorkerProcessClient({
         transport: leaderTransport,
         descriptors: leaderDescriptors,
         codec,
-        postMessage(message) {
-          spawnMessages.push(message);
-        },
-        prepareSpawn(pid) {
-          pipes.registry.registerProcess(pid);
-          return { cancel: () => pipes.registry.collectProcess(pid) };
-        },
+        postMessage() {},
+        processOwner: owner.channel(leaderTransport),
       });
       leader.installBindings();
       rootDescriptors.close(writeFd);
-      const childPid = leader.spawn(
+      const childPid = await leader.spawnAsync(
         leaderPid,
         request({ job: workerProcessState(leaderTransport).job, fds: [{ child: 1, parent: 1 }] }),
       );
       expect(childPid).toBeGreaterThan(leaderPid);
-      // Parent exit closes its descriptor only after spawn returned; the child reservation already
-      // owns a distinct writer ring, so the observer must see AGAIN rather than premature EOF.
+      // Parent exit closes its descriptor only after spawn returned; the owner already gave the
+      // child its own writer reference, so the observer must see AGAIN rather than early EOF.
       leaderDescriptors.dispose();
       const pending = new Uint8Array(1);
       expect(reader.tryRead([pending])).toBe(-6);
-      const childTransport = spawnMessages[1]!.transport;
+      const childTransport = owner.transport(childPid);
       const childDescriptors = new DescriptorTable();
       try {
         expect(workerProcessState(childTransport).pid).toBe(childPid);
@@ -395,7 +424,8 @@ test("duplicate inherited bindings share one exported lifetime and one child des
       ],
     }),
   );
-  expect(f.messages[0]!.transport.resources.length).toBe(1);
+  await f.owner.settle();
+  expect(f.owner.transport(pid).resources.length).toBe(1);
   f.root.options.descriptors.close(fd);
   f.root.options.descriptors.close(alias);
   expect(counts[0]).toBe(1);
@@ -632,25 +662,26 @@ test("broker import and staged release failures finish admission with typed outc
     observation: transport,
     ...state.signals,
   });
-  const messages: WorkerProcessMessage[] = [];
-  const client = new WorkerProcessClient({
-    transport,
-    descriptors,
-    codec: fakeCodec().codec,
-    postMessage(message) {
-      messages.push(message);
-    },
-  });
-  const pid = client.spawn(state.pid, request()),
-    message = messages[0]!;
-  const failure = rejectedTransfer(message.transport);
+  const failure = rejectedTransfer(createWorkerProcessTransport());
   const broker = new WorkerProcessBroker({
     supervisor: () => Promise.resolve(supervisor),
     codec: failure.codec,
   });
   broker.adoptRoot(transport);
+  const owner = createOwnerHarness({ broker, root: transport });
+  const client = new WorkerProcessClient({
+    transport,
+    descriptors,
+    codec: fakeCodec().codec,
+    postMessage() {},
+    processOwner: owner.channel(transport),
+  });
   try {
-    await expect(broker.handle(message)).rejects.toBe(failure.primary);
+    owner.hold();
+    const pid = await client.spawnAsync(state.pid, request());
+    stageRejectedBindings(owner.transport(pid));
+    owner.deliver();
+    await owner.admitted(pid);
     expect(launches).toBe(0);
     expect(fences).toBe(1);
     expect(diagnostics).toHaveLength(1);
@@ -663,6 +694,7 @@ test("broker import and staged release failures finish admission with typed outc
       status: null,
     });
   } finally {
+    owner.dispose();
     broker.dispose();
     supervisor.dispose();
     descriptors.dispose();
@@ -749,29 +781,24 @@ test("uncollected zombies retain bounded capacity and keep unique process identi
   await f.supervisor.start(pid);
   f.contexts.get(pid)!.exit(0);
   expect(f.root.childExited(1, pid)).toBe(true);
-  expect(() => f.root.spawn(1, request())).toThrow("directory is full");
+  expectErrno(() => f.root.spawn(1, request()), ProcessErrno.AGAIN);
   expect(f.messages.length).toBe(0);
 });
 
-test("failed transfer unwinds retained lifetimes and the source admission transaction", () => {
+test("a failed descriptor description sends nothing to the owner and reserves nothing", async () => {
   const f = fixture();
   const one = f.source(f.root.options.descriptors),
     two = f.source(f.root.options.descriptors);
-  let exports = 0,
-    cancelled = 0;
-  const codec: WorkerDescriptorCodec = {
-    ...f.codec,
-    export(source, pid) {
-      if (++exports === 2) throw new Error("reservation failed");
-      return f.codec.export(source, pid);
-    },
-  };
+  let exports = 0;
   const client = new WorkerProcessClient({
     ...f.root.options,
-    prepareSpawn: () => ({
-      codec,
-      cancel() {
-        cancelled++;
+    describeSpawn: () => ({
+      codec: {
+        ...f.codec,
+        export(source, pid) {
+          if (++exports === 2) throw new Error("description failed");
+          return f.codec.export(source, pid);
+        },
       },
     }),
   });
@@ -785,35 +812,34 @@ test("failed transfer unwinds retained lifetimes and the source admission transa
         ],
       }),
     ),
-  ).toThrow("reservation failed");
-  expect(cancelled).toBe(1);
-  expect(one.counts[0]).toBe(1);
+  ).toThrow("description failed");
+  await f.owner.settle();
+  expect(f.owner.payloads.size).toBe(0);
+  expect(directorySlots(f.transport.directory)).toHaveLength(1);
   expect(two.counts[0]).toBe(1);
   expect(f.messages.length).toBe(0);
 });
 
-test("transfer transaction commits only after publishing its independently-owned context", () => {
+test("spawn adapter data reaches the child and its spawned hook runs only after the owner commits", async () => {
   const f = fixture();
   const order: string[] = [];
   const client = new WorkerProcessClient({
     ...f.root.options,
-    prepareSpawn: () => ({
-      data: { filesystem: "child" },
-      commit() {
-        order.push("commit");
-      },
-      cancel() {
-        order.push("cancel");
+    describeSpawn: () => ({
+      data: { adapter: "child" },
+      spawned() {
+        order.push(`spawned:${directorySlots(f.transport.directory).length}`);
       },
     }),
-    postMessage(message) {
-      order.push("publish");
-      f.messages.push(structuredClone(message));
-    },
   });
-  client.spawn(1, request());
-  expect(order).toEqual(["publish", "commit"]);
-  expect(f.messages[0]!.transport.data).toEqual({ filesystem: "child" });
+  f.owner.hold();
+  const pid = client.spawn(1, request());
+  // The owner reserved the child row before the guest saw its pid.
+  expect(order).toEqual(["spawned:2"]);
+  await f.owner.settle();
+  expect(f.owner.transport(pid).data).toMatchObject({ adapter: "child" });
+  expectErrno(() => client.spawn(1, request({ job: 999999 })), ProcessErrno.SRCH);
+  expect(order).toEqual(["spawned:2"]);
 });
 
 test("lazy activation failure releases transferred lifetimes before confirming EIO", async () => {
@@ -825,7 +851,7 @@ test("lazy activation failure releases transferred lifetimes before confirming E
   const { fd, counts } = f.source(f.root.options.descriptors);
   const pid = f.root.spawn(1, request({ fds: [{ child: 17, parent: fd }] }));
   f.root.options.descriptors.close(fd);
-  await expect(f.flush()).rejects.toThrow("chunk failed");
+  await f.flush();
   expect(counts[0]).toBe(0);
   expect(f.root.wait(1, pid)).toEqual({
     kind: "start-failed",
@@ -849,16 +875,35 @@ test("an admitted independent child survives its parent's exit before lazy activ
   expect(counts[0]).toBe(0);
 });
 
-test("repeated spawn messages cannot close or replace the first accepted process", async () => {
+test("replayed and unpublished owner requests claim nothing and cannot replace the first child", async () => {
   const f = fixture();
   const { fd, counts } = f.source(f.root.options.descriptors);
-  const pid = f.root.spawn(1, request({ fds: [{ child: 1, parent: fd }] }));
-  const duplicate = structuredClone(f.messages[0]!);
+  const channel = f.owner.channel(f.transport);
+  const sent: unknown[] = [];
+  const client = new WorkerProcessClient({
+    ...f.root.options,
+    processOwner: {
+      ...channel,
+      port: {
+        postMessage(message: unknown) {
+          sent.push(structuredClone(message));
+          channel.port.postMessage(message);
+        },
+      },
+    },
+  });
+  const pid = client.spawn(1, request({ fds: [{ child: 1, parent: fd }] }));
   f.root.options.descriptors.close(fd);
   await f.flush();
   await f.supervisor.start(pid);
-  await expect(f.broker.handle(duplicate)).rejects.toThrow("already registered");
+  // A replay of the completed request and a request id the guest never published both find
+  // no pending lane word, so the owner reads neither body.
+  channel.port.postMessage(sent[0]);
+  channel.port.postMessage({ ...(sent[0] as object), id: 99 });
+  await f.flush();
+  expect(f.owner.payloads.size).toBe(1);
   expect(f.broker.get(pid)).toBeDefined();
+  expect(directorySlots(f.transport.directory)).toHaveLength(2);
   expect(counts[0]).toBe(1);
 });
 
@@ -989,7 +1034,7 @@ test("rejected worker admissions fence host work before publishing safe job comp
   const job = f.root.jobOf(pid);
   expect(f.root.jobEmpty(1, job)).toBe(false);
   finish();
-  await expect(pending).rejects.toThrow("chunk failed");
+  await pending;
   expect(f.root.wait(1, pid)).toMatchObject({ kind: "start-failed", error: "EIO", status: null });
   expect(f.root.jobEmpty(1, job)).toBe(true);
 });
@@ -1069,16 +1114,17 @@ test("accepted separate-job spawns keep their descriptors after the parent job i
   await f.flush();
   const owner = f.client(f.broker.get(ownerPid)!);
   const { fd, counts } = f.source(owner.options.descriptors, "directory");
+  f.owner.hold();
   const childPid = owner.spawn(ownerPid, request({ job: -1, fds: [{ child: 19, parent: fd }] }));
   owner.options.descriptors.close(fd);
-  const delayed = f.messages.shift()!;
   owner.exit(0);
   await f.flush();
   expect(f.root.waitJob(1, owner.job)?.status).toBe(0);
   await f.flush();
   expect(f.broker.get(ownerPid)).toBeUndefined();
   expect(f.broker.getIdentity(ownerPid)).toBeUndefined();
-  await f.broker.handle(delayed, ownerPid);
+  f.owner.deliver();
+  await f.owner.admitted(childPid);
   await f.supervisor.start(childPid);
   expect(f.contexts.get(childPid)!.descriptors.get(19)!.resource.kind).toBe("directory");
   expect(counts[0]).toBe(1);
@@ -1097,11 +1143,13 @@ test("worker job membership cannot reopen safely completed or reaped jobs", asyn
   const child = f.client(f.broker.get(pid)!);
   child.exit(0);
   // Selected outcomes alone do not seal a job: cleanup is still pending.
+  f.owner.hold();
   const joined = f.root.spawn(1, request({ job: child.job }));
   await f.broker.handle(f.messages.shift()!);
   // The host has not received the accepted join yet; its shared-directory guard
   // must prevent a direct host waiter from reaping the incomplete job.
   expect(f.supervisor.waitJob(1, child.job)).toBeNull();
+  f.owner.deliver();
   await f.flush();
   const member = f.client(f.broker.get(joined)!);
   expect(f.root.jobEmpty(1, child.job)).toBe(false);
@@ -1113,25 +1161,12 @@ test("worker job membership cannot reopen safely completed or reaped jobs", asyn
   await f.flush();
 });
 
-test("worker transfer fences precede membership reservation and cancel on directory exhaustion", () => {
+test("an owner refusal on directory exhaustion leaves the joined job's membership unchanged", async () => {
   const f = fixture({ capacity: 1 });
-  let prepared = 0,
-    cancelled = 0;
-  const client = new WorkerProcessClient({
-    ...f.root.options,
-    prepareSpawn() {
-      expect(directorySlots(f.transport.directory)).toHaveLength(1);
-      prepared++;
-      return {
-        cancel() {
-          cancelled++;
-        },
-      };
-    },
-  });
-  expectErrno(() => client.spawn(1, request({ job: f.root.job })), 6);
-  expect(prepared).toBe(1);
-  expect(cancelled).toBe(1);
+  expectErrno(() => f.root.spawn(1, request({ job: f.root.job })), 6);
+  await f.owner.settle();
+  expect(f.owner.payloads.size).toBe(0);
+  expect(directorySlots(f.transport.directory)).toHaveLength(1);
   expect(controlLoad(workerProcessState(f.transport).jobPending, 0)).toBe(1);
 });
 
@@ -1147,7 +1182,7 @@ test("failed leader imports retain host leader identity and outcome for queued j
     if (++imports === 1) throw new Error("import failed");
     return original(token, pid);
   };
-  await expect(f.flush()).rejects.toThrow("import failed");
+  await f.flush();
   expect(f.supervisor.get(leaderPid)?.result).toMatchObject({
     kind: "start-failed",
     error: "EIO",
@@ -1254,24 +1289,19 @@ test("failed synchronous worker transfers release inaccessible process and job r
   await f.flush();
 });
 
-test("broker rejects a foreign sender without accepting its process reservation", async () => {
-  const f = fixture();
-  const pid = f.root.spawn(1, request());
-  await expect(f.broker.handle(f.messages.shift()!, 999)).rejects.toThrow("wrong sender");
-  expect(f.broker.get(pid)).toBeUndefined();
-});
-
 test("shared job leader, owner and foreground survive reordered successful admissions", async () => {
   for (const selection of [0, -1]) {
     const f = fixture();
     const ownerPid = f.root.spawn(1, request({ job: -1 }));
     await f.flush();
     const owner = f.client(f.broker.get(ownerPid)!);
+    f.owner.hold();
     const leaderPid = owner.spawn(ownerPid, request({ job: selection }));
     const job = owner.jobOf(leaderPid);
-    const leaderMessage = f.messages.shift()!;
     const memberPid = f.root.spawn(1, request({ job }));
-    await f.broker.handle(f.messages.shift()!);
+    await f.owner.settle();
+    f.owner.deliverOne(memberPid);
+    await f.owner.admitted(memberPid);
     expect(f.supervisor.job(job)).toMatchObject({
       ownerPid,
       leaderPid,
@@ -1284,116 +1314,14 @@ test("shared job leader, owner and foreground survive reordered successful admis
     await f.flush();
     expect(f.supervisor.waitJob(ownerPid, job)).toBeNull();
     expect(f.supervisor.job(job)?.leaderResult).toBeNull();
-    await f.broker.handle(leaderMessage);
+    f.owner.deliver();
+    await f.owner.admitted(leaderPid);
     const leader = f.client(f.broker.get(leaderPid)!);
     leader.exit(4);
     await f.flush();
     expect(f.supervisor.waitJob(ownerPid, job)).toEqual({ kind: "exited", code: 4, status: 4 });
     expectErrno(() => f.root.waitJob(1, job), 12);
   }
-});
-
-test("a locally failed unposted leader remains authoritative for its admitted shared member", async () => {
-  const f = fixture();
-  const ownerPid = f.root.spawn(1, request({ job: -1 }));
-  await f.flush();
-  const owner = f.client(f.broker.get(ownerPid)!);
-  const { fd } = f.source(owner.options.descriptors);
-  let leaderTransport!: WorkerProcessTransport;
-  let memberPid = 0,
-    released = false,
-    failedLeaderJob = 0;
-  const client = new WorkerProcessClient({
-    ...owner.options,
-    prepareSpawn() {
-      return {
-        release() {
-          const state = workerProcessState(leaderTransport);
-          expect(controlLoad(state.confirmed, 0)).toBe(1);
-          expect(controlLoad(state.jobConfirmed, 0)).toBe(1);
-          expect(controlLoad(state.jobPending, 0)).toBe(1);
-          released = true;
-        },
-      };
-    },
-    codec: {
-      ...f.codec,
-      export(_source, pid) {
-        // The reservation is visible to another live worker before this exporter fails.
-        leaderTransport = { ...f.transport, slot: 2, pid };
-        failedLeaderJob = workerProcessState(leaderTransport).job;
-        memberPid = f.root.spawn(1, request({ job: failedLeaderJob }));
-        throw new Error("local export failed");
-      },
-    },
-  });
-  expect(() => client.spawn(ownerPid, request({ fds: [{ child: 1, parent: fd }] }))).toThrow(
-    "local export failed",
-  );
-  expect(released).toBe(true);
-  expect(() => workerProcessState(leaderTransport)).toThrow();
-  expect(f.messages.length).toBe(1);
-  await f.flush();
-  expect(f.supervisor.get(leaderTransport.pid)).toBeUndefined();
-  expect(f.supervisor.job(failedLeaderJob)).toMatchObject({
-    ownerPid,
-    leaderPid: leaderTransport.pid,
-    foreground: true,
-    leaderResult: null,
-  });
-  expect(f.supervisor.canWaitJob(ownerPid, failedLeaderJob)).toBe(true);
-  const member = f.client(f.broker.get(memberPid)!);
-  member.exit(7);
-  await f.flush();
-  expect(f.supervisor.waitJob(ownerPid, failedLeaderJob)).toEqual({
-    kind: "start-failed",
-    code: 5,
-    error: "EIO",
-    status: null,
-  });
-});
-
-test("worker transfer release follows published commit or failed cancellation confirmation", () => {
-  const f = fixture();
-  const order: string[] = [];
-  const client = new WorkerProcessClient({
-    ...f.root.options,
-    prepareSpawn() {
-      return {
-        commit() {
-          expect(f.messages.length).toBe(1);
-          order.push("commit");
-        },
-        release() {
-          order.push("release");
-        },
-      };
-    },
-  });
-  client.spawn(1, request());
-  expect(order).toEqual(["commit", "release"]);
-  const failed = new WorkerProcessClient({
-    ...f.root.options,
-    postMessage() {
-      throw new Error("publication failed");
-    },
-    prepareSpawn() {
-      return {
-        cancel() {
-          order.push("cancel");
-        },
-        release() {
-          const state = workerProcessState({ ...f.transport, slot: 2, pid: 3 });
-          expect(controlLoad(state.confirmed, 0)).toBe(0);
-          expect(controlLoad(state.jobConfirmed, 0)).toBe(0);
-          expect(controlLoad(state.jobPending, 0)).toBe(1);
-          order.push("failed-release");
-        },
-      };
-    },
-  });
-  expect(() => failed.spawn(1, request())).toThrow("publication failed");
-  expect(order).toEqual(["commit", "release", "failed-release"]);
 });
 
 test("broker disposal preserves safe confirmation after listener cleanup without awaiting physical termination", async () => {
@@ -1797,10 +1725,13 @@ test("host waits in an early exit observer return before native capacity is reus
 
 test("numeric admitted identities cannot reuse collected rows but captured out-of-order admissions remain valid", async () => {
   const f = fixture({ capacity: 3 });
+  f.owner.hold();
   const earlier = f.root.spawn(1, request());
-  const held = f.messages.shift()!;
-  const earlierJob = workerProcessState(held.transport).job;
   const later = f.root.spawn(1, request());
+  await f.owner.settle();
+  const earlierJob = workerProcessState(f.owner.transport(earlier)).job;
+  f.owner.deliverOne(later);
+  await f.owner.admitted(later);
   await f.flush();
   const oldTransport = f.broker.get(later)!;
   const old = workerProcessState(oldTransport);
@@ -1825,7 +1756,8 @@ test("numeric admitted identities cannot reuse collected rows but captured out-o
   ).toThrow();
   expect(() => f.supervisor.createRoot({ pid: later, outcome: old.signals.outcome })).toThrow();
   expect(() => f.supervisor.table.createJob(1, true, oldJob)).toThrow();
-  await f.broker.handle(held);
+  f.owner.deliver();
+  await f.owner.admitted(earlier);
   expect(f.supervisor.get(earlier)?.job).toBe(earlierJob);
   expect(earlier).toBeLessThan(later);
   expect(earlierJob).toBeLessThan(oldJob);
@@ -2240,25 +2172,23 @@ test("supervisor disposal skips unacknowledged collected records and still stops
   expect(Array.from(f.supervisor.table.jobValues())).toEqual([]);
 });
 
-test("an unposted failed spawn releases its job when parent death auto-collects its process", () => {
+test("a parent that dies while its spawn is described reserves nothing and keeps its job collectable", () => {
   const transport = createWorkerProcessTransport({ capacity: 2 });
   const descriptors = new DescriptorTable();
   cleanups.push(() => descriptors.dispose());
+  const owner = createOwnerCommits(transport);
+  cleanups.push(() => owner.dispose());
   const { codec, source } = fakeCodec();
   const { fd, counts } = source(descriptors, "directory");
   const root = workerProcessState(transport);
   const failure = new Error("source revoked during export");
-  let held = false,
-    cancelled = 0,
-    released = 0,
-    posted = 0;
+  let posted = 0;
   const client = new WorkerProcessClient({
     transport,
     descriptors,
     codec: {
       ...codec,
       export() {
-        expect(held).toBe(true);
         claimOutcome(root.signals.outcome, { kind: "signaled", code: 9 });
         throw failure;
       },
@@ -2266,20 +2196,7 @@ test("an unposted failed spawn releases its job when parent death auto-collects 
     postMessage() {
       posted++;
     },
-    prepareSpawn() {
-      held = true;
-      return {
-        cancel() {
-          expect(held).toBe(true);
-          cancelled++;
-        },
-        release() {
-          expect(held).toBe(true);
-          released++;
-          held = false;
-        },
-      };
-    },
+    processOwner: owner.channel(transport),
   });
   let caught: unknown;
   try {
@@ -2288,19 +2205,14 @@ test("an unposted failed spawn releases its job when parent death auto-collects 
     caught = error;
   }
   expect(caught).toMatchObject({ message: failure.message, errno: 29 });
-  expect({ held, cancelled, released, posted }).toEqual({
-    held: false,
-    cancelled: 1,
-    released: 1,
-    posted: 0,
-  });
+  expect(posted).toBe(0);
+  expect(owner.payloads.size).toBe(0);
   expect(counts[0]).toBe(1);
   expect(directorySlots(transport.directory)).toEqual([0]);
   expect(directoryJobs(transport.directory)).toEqual([root.jobSlot]);
   helpDirectoryJobs(transport.directory);
   expect(directoryJobs(transport.directory)).toEqual([root.jobSlot]);
-  // The remaining allocator capacity can admit another independent process/job;
-  // no inaccessible zero-pending job occupies the second row after failed export.
+  // The remaining allocator capacity can admit another independent process/job.
   const next = { ...transport, ...reserveDirectoryProcess(transport, 3, root.pid, 3, root.pid) };
   const nextState = workerProcessState(next);
   expect(nextState.job).toBe(3);
@@ -2315,85 +2227,39 @@ test("an unposted failed spawn releases its job when parent death auto-collects 
   expect(directoryJobs(transport.directory)).toEqual([]);
 });
 
-test("failed spawn cleanup cannot collect a job reused during admission-fence release", () => {
-  const transport = createWorkerProcessTransport({ capacity: 2 });
-  const descriptors = new DescriptorTable();
-  cleanups.push(() => descriptors.dispose());
-  const { codec, source } = fakeCodec(),
-    { fd } = source(descriptors, "directory");
-  const root = workerProcessState(transport);
-  const failure = new Error("revoked export");
-  let replacement!: WorkerProcessTransport;
-  const client = new WorkerProcessClient({
-    transport,
-    descriptors,
-    codec: {
-      ...codec,
-      export() {
-        claimOutcome(root.signals.outcome, { kind: "signaled", code: 9 });
-        throw failure;
-      },
-    },
-    postMessage() {
-      throw new Error("must not publish");
-    },
-    prepareSpawn() {
-      return {
-        release() {
-          const failedJob = findDirectoryJob(transport.directory, 2)!;
-          expect(readOutcome(failedJob.outcome)).toMatchObject({ kind: "start-failed", code: 5 });
-          collectDirectoryJob(transport.directory, failedJob.slot, failedJob.id);
-          replacement = {
-            ...transport,
-            ...reserveDirectoryProcess(transport, 3, root.pid, 3, root.pid),
-          };
-          expect(workerProcessState(replacement).jobSlot).toBe(failedJob.slot);
-        },
-      };
-    },
-  });
-  let caught: unknown;
-  try {
-    client.spawn(root.pid, request({ fds: [{ child: 3, parent: fd }] }));
-  } catch (error) {
-    caught = error;
-  }
-  expect(caught).toMatchObject({ message: failure.message, errno: 29 });
-  const state = workerProcessState(replacement);
-  expect(state.job).toBe(3);
-  expect(readOutcome(state.signals.outcome)).toBeNull();
-  expect(controlLoad(state.jobPending)).toBe(1);
-  claimOutcome(state.signals.outcome, { kind: "exited", code: 0 });
-  confirmWorkerProcessJob(replacement);
-  collectDirectoryJob(transport.directory, state.jobSlot, state.job);
-  confirmWorkerProcessJob(transport);
-  collectDirectoryJob(transport.directory, root.jobSlot, root.job);
-  expect(directorySlots(transport.directory)).toEqual([]);
-  expect(directoryJobs(transport.directory)).toEqual([]);
-});
+/**
+ * The process owner's commit-turn reservation, driven directly so a test can interleave inside
+ * the directory's own CAS steps; the owner refuses a join to a job it cannot find with CHILD.
+ */
+function ownerReserve(
+  parent: WorkerProcessTransport,
+  identities: InstanceType<typeof ProcessIdentityAllocator>,
+  selector: number,
+): WorkerProcessTransport {
+  const existing = selector > 0 ? findDirectoryJob(parent.directory, selector) : undefined;
+  if (selector > 0 && !existing)
+    throw new ProcessError(ProcessErrno.CHILD, "unknown or collected job");
+  const job = existing?.id ?? identities.job();
+  const reserved = reserveDirectorySpawn(
+    { directory: parent.directory, slot: parent.slot, pid: parent.pid },
+    identities.pid(),
+    job,
+    existing?.ownerPid ?? parent.pid,
+    existing?.slot,
+    false,
+    "independent",
+    "process",
+  );
+  return { ...parent, ...reserved, generation: 1, bindings: [], resources: [] };
+}
 
 test("a new job stays private when its leader's full process-slot scan races a public join", () => {
   const root = createWorkerProcessTransport({ capacity: 3 });
-  const messages: WorkerProcessMessage[] = [];
-  const { codec } = fakeCodec();
-  const make = (transport: WorkerProcessTransport) => {
-    const descriptors = new DescriptorTable();
-    cleanups.push(() => descriptors.dispose());
-    return new WorkerProcessClient({
-      transport,
-      descriptors,
-      codec,
-      postMessage(message) {
-        messages.push(message);
-      },
-    });
-  };
-  const a = make(root);
-  const parentPid = a.spawn(1, request({ job: a.job })),
-    parent = messages.at(-1)!.transport;
-  a.spawn(1, request({ job: a.job }));
-  const filler = messages.at(-1)!.transport,
-    b = make(parent);
+  const identities = new ProcessIdentityAllocator(root.identity);
+  const rootJob = workerProcessState(root).job;
+  const parent = ownerReserve(root, identities, rootJob);
+  const parentPid = parent.pid;
+  const filler = ownerReserve(root, identities, rootJob);
   readyForCollection(filler);
   const original = Atomics.compareExchange;
   let raced = false,
@@ -2418,7 +2284,7 @@ test("a new job stays private when its leader's full process-slot scan races a p
       raced = true;
       collectDirectoryProcess(filler);
       try {
-        b.spawn(parentPid, request({ job: 2 }));
+        ownerReserve(parent, identities, 2);
       } catch (error) {
         joinError = error;
       }
@@ -2426,13 +2292,12 @@ test("a new job stays private when its leader's full process-slot scan races a p
     return previous;
   }) as typeof Atomics.compareExchange;
   try {
-    expectErrno(() => a.spawn(1, request()), ProcessErrno.AGAIN);
+    expectErrno(() => ownerReserve(root, identities, -1), ProcessErrno.AGAIN);
   } finally {
     Atomics.compareExchange = original;
   }
   expect(raced).toBe(true);
   expect(joinError).toMatchObject({ name: "ProcessError", errno: ProcessErrno.CHILD });
-  expect(messages).toHaveLength(2); // Neither the failed creator nor racing join published.
   expect(Array.from(directoryProcesses(root.directory), (state) => state.pid)).toEqual([
     1,
     parentPid,
@@ -2440,17 +2305,16 @@ test("a new job stays private when its leader's full process-slot scan races a p
   expect(directoryJobs(root.directory)).toEqual([0]);
   helpDirectoryJobs(root.directory);
   expect(directoryJobs(root.directory)).toEqual([0]);
-  const nextPid = b.spawn(parentPid, request()),
-    next = messages.at(-1)!.transport;
+  const next = ownerReserve(parent, identities, -1);
   const nextState = workerProcessState(next);
-  expect(nextState.pid).toBe(nextPid);
-  expect(nextState.jobLeaderPid).toBe(nextPid);
+  expect(nextState.jobLeaderPid).toBe(next.pid);
   expect(nextState.jobOwner).toBe(parentPid);
   expect(readOutcome(nextState.jobOutcome)).toBeNull();
   expect(directorySlots(root.directory)).toHaveLength(3);
   expect(directoryJobs(root.directory)).toHaveLength(2);
   readyForCollection(next);
-  expect(a.waitJob(1, nextState.job)?.code).toBe(0);
+  collectDirectoryProcess(next);
+  collectDirectoryJob(root.directory, nextState.jobSlot, nextState.job);
   readyForCollection(parent);
   collectDirectoryProcess(parent);
   const rootState = workerProcessState(root);
@@ -2624,6 +2488,24 @@ test("failed executable spawns release their slots through individual waits beyo
   }
 });
 
+/** A supervisor holding `transport` as its root that must never launch a child. */
+function launchlessSupervisor(transport: WorkerProcessTransport): ProcessSupervisor {
+  const state = workerProcessState(transport);
+  const supervisor = new ProcessSupervisor({
+    registry: new ExecutableRegistry(),
+    launch() {
+      throw new Error("must not launch");
+    },
+  });
+  supervisor.createRoot({
+    pid: state.pid,
+    job: state.job,
+    observation: transport,
+    ...state.signals,
+  });
+  return supervisor;
+}
+
 for (const [error, name, code] of [
   [new RangeError("codec allocation"), "ENOMEM", 12],
   [new Error("codec failed"), "EIO", 5],
@@ -2631,7 +2513,6 @@ for (const [error, name, code] of [
   test(`codec construction failure publishes ${name} and waits for its host cleanup fence`, async () => {
     const transport = createWorkerProcessTransport(),
       descriptors = new DescriptorTable();
-    const messages: WorkerProcessMessage[] = [];
     const codec: WorkerDescriptorCodec = {
       export() {},
       import() {
@@ -2639,18 +2520,6 @@ for (const [error, name, code] of [
       },
       discard() {},
     };
-    const client = new WorkerProcessClient({
-      transport,
-      descriptors,
-      codec,
-      postMessage(message) {
-        messages.push(message);
-      },
-    });
-    const pid = client.spawn(client.pid, request()),
-      child = messages[0]!.transport,
-      state = workerProcessState(child),
-      job = state.job;
     let enter!: () => void, release!: () => void;
     const entered = new Promise<void>((resolve) => {
         enter = resolve;
@@ -2658,10 +2527,10 @@ for (const [error, name, code] of [
       fence = new Promise<void>((resolve) => {
         release = resolve;
       });
+    // Admission activates the supervisor before it builds the child's codec.
+    const supervisor = launchlessSupervisor(transport);
     const broker = new WorkerProcessBroker({
-      supervisor() {
-        throw new Error("must not activate");
-      },
+      supervisor: () => Promise.resolve(supervisor),
       codec() {
         throw error;
       },
@@ -2671,8 +2540,19 @@ for (const [error, name, code] of [
       },
     });
     broker.adoptRoot(transport);
+    const owner = createOwnerHarness({ broker, root: transport });
+    const client = new WorkerProcessClient({
+      transport,
+      descriptors,
+      codec,
+      postMessage() {},
+      processOwner: owner.channel(transport),
+    });
     try {
-      const pending = broker.handle(messages[0]!).catch((value) => value);
+      const pid = await client.spawnAsync(client.pid, request());
+      const state = workerProcessState(owner.transport(pid)),
+        job = state.job;
+      const pending = owner.admitted(pid);
       await entered;
       expect(readOutcome(state.signals.outcome)).toEqual({
         kind: "start-failed",
@@ -2682,12 +2562,14 @@ for (const [error, name, code] of [
       });
       expect(client.wait(client.pid, pid)).toBeNull();
       release();
-      expect(await pending).toBe(error);
+      await pending;
       expect(client.wait(client.pid, pid)).toMatchObject({ kind: "start-failed", error: name });
       expect(client.waitJob(client.pid, job)).toMatchObject({ kind: "start-failed", error: name });
     } finally {
       release();
+      owner.dispose();
       broker.dispose();
+      supervisor.dispose();
       descriptors.dispose();
     }
   });
@@ -2697,22 +2579,9 @@ for (const phase of ["before disposal", "after disposal", "failed fence"] as con
   test(`rejected retained tokens confirm only after release and a successful fence ${phase}`, async () => {
     const transport = createWorkerProcessTransport(),
       descriptors = new DescriptorTable();
-    const messages: WorkerProcessMessage[] = [],
-      errors: unknown[] = [];
+    const errors: unknown[] = [];
     const { codec, source } = fakeCodec();
     const inherited = source(descriptors);
-    const client = new WorkerProcessClient({
-      transport,
-      descriptors,
-      codec,
-      postMessage(message) {
-        messages.push(message);
-      },
-    });
-    const pid = client.spawn(client.pid, request({ fds: [{ child: 3, parent: inherited.fd }] }));
-    const child = messages[0]!.transport,
-      state = workerProcessState(child),
-      job = state.job;
     let recover = false,
       release!: () => void,
       entered!: () => void;
@@ -2722,10 +2591,9 @@ for (const phase of ["before disposal", "after disposal", "failed fence"] as con
       started = new Promise<void>((resolve) => {
         entered = resolve;
       });
+    const supervisor = launchlessSupervisor(transport);
     const broker = new WorkerProcessBroker({
-      supervisor() {
-        throw new Error("must not activate");
-      },
+      supervisor: () => Promise.resolve(supervisor),
       codec() {
         if (!recover) throw new RangeError("codec allocation");
         return codec;
@@ -2739,8 +2607,23 @@ for (const phase of ["before disposal", "after disposal", "failed fence"] as con
       },
     });
     broker.adoptRoot(transport);
+    const owner = createOwnerHarness({ broker, root: transport });
+    const client = new WorkerProcessClient({
+      transport,
+      descriptors,
+      codec,
+      postMessage() {},
+      processOwner: owner.channel(transport),
+    });
     try {
-      const pending = broker.handle(messages[0]!).catch((error) => error);
+      const pid = await client.spawnAsync(
+        client.pid,
+        request({ fds: [{ child: 3, parent: inherited.fd }] }),
+      );
+      const child = owner.transport(pid),
+        state = workerProcessState(child),
+        job = state.job;
+      const pending = owner.admitted(pid);
       await started;
       expect(client.wait(client.pid, pid)).toBeNull();
       expect(inherited.counts[0]).toBe(2);
@@ -2770,7 +2653,9 @@ for (const phase of ["before disposal", "after disposal", "failed fence"] as con
       expect(errors.length).toBeGreaterThan(0);
     } finally {
       release();
+      owner.dispose();
       broker.dispose();
+      supervisor.dispose();
       descriptors.dispose();
     }
   });
@@ -2857,9 +2742,8 @@ for (const ordering of ["before-claim", "after-claim", "helper-header"] as const
       expect(abi.imports.wait_job!(999999, 1, 64)).toBe(-ProcessErrno.SRCH);
       expectErrno(() => controlCas(group.pending, 0, 0, 9), ProcessErrno.SRCH);
       if (nextPid !== undefined) {
-        const next = workerProcessState(
-          f.messages.find((message) => message.operation === "spawn")!.transport,
-        );
+        await f.owner.settle();
+        const next = workerProcessState(f.owner.transport(nextPid));
         expect(next.pid).toBe(nextPid);
         expect(next.jobSlot).toBe(group.slot);
         expect(controlLoad(next.jobPending)).toBe(1);
@@ -2982,7 +2866,8 @@ for (const boundary of ["load", "compareExchange"] as const) {
     const group = findDirectoryJob(f.transport.directory, state.job)!;
     const load = Atomics.load,
       compareExchange = Atomics.compareExchange;
-    let raced = false;
+    let raced = false,
+      replacementPid = 0;
     const reap = (array: BigInt64Array) => {
       if (
         raced ||
@@ -2992,7 +2877,9 @@ for (const boundary of ["load", "compareExchange"] as const) {
         return;
       raced = true;
       expect(f.root.waitJob(1, state.job)).toMatchObject({ kind: "start-failed", error: "EIO" });
-      f.root.spawn(1, request());
+      // Its launch payload stays in flight: only the reserved job row matters here.
+      f.owner.hold();
+      replacementPid = f.root.spawn(1, request());
     };
     const racingLoad = (array: BigInt64Array, index: number) => {
       const value = load(array, index);
@@ -3012,9 +2899,8 @@ for (const boundary of ["load", "compareExchange"] as const) {
       for (let turn = 0; turn < 12; turn++) await Promise.resolve();
       expect(raced).toBe(true);
       expect(errors).toEqual([rejection]);
-      const replacement = workerProcessState(
-        f.messages.find((message) => message.operation === "spawn")!.transport,
-      );
+      await f.owner.settle();
+      const replacement = workerProcessState(f.owner.transport(replacementPid));
       expect(replacement.jobSlot).toBe(group.slot);
       expect(controlLoad(replacement.jobPending)).toBe(1);
       expect(

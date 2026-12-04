@@ -231,7 +231,7 @@ export async function runCThreadsRuntime(
     );
     const reader = pipe.retain(root.pid, "read");
     descriptors.openAt(1, pipe.retain(root.pid, "write"), RIGHTS_ALL, RIGHTS_ALL);
-    const pid = client.spawn(root.pid, {
+    const pid = await client.spawnAsync(root.pid, {
       executable: "/bin/c-threads",
       argv: ["c-threads", selected],
       env: {},
@@ -243,6 +243,7 @@ export async function runCThreadsRuntime(
       ],
     });
     while (notices.length) await service.runtimeMessage(notices.shift()!, root.pid);
+    await service.admitted(pid);
     await supervisor.start(pid);
     const exit = await bounded(supervisor.waitForExit(root.pid, pid), "C Runtime exit deadline");
     // A pipe read returns at most one writer's record, so read until nothing is queued.

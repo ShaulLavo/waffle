@@ -4,13 +4,9 @@ import { RIGHTS_ALL } from "../../core/rights.js";
 import { releaseOriginOfd } from "../../core/open-file.js";
 import {
   createFilesystemDescriptorCodec,
-  type FilesystemDescriptorToken,
+  type FilesystemKernelFdToken,
 } from "../../proc/filesystem-codec.js";
-import {
-  VfsRuntimeClient,
-  type VfsConnection,
-  type VfsIdentity,
-} from "../../vfs/runtime-bridge.js";
+import { VfsRuntimeClient, type VfsConnection } from "../../vfs/runtime-bridge.js";
 import { guestFunction, guestModule } from "./publication-wasm.js";
 
 type Command =
@@ -38,13 +34,8 @@ type Command =
       readonly start: string;
       readonly len: string;
     }
-  | {
-      readonly id: number;
-      readonly op: "export";
-      readonly fd: number;
-      readonly target: VfsIdentity;
-    }
-  | { readonly id: number; readonly op: "import"; readonly token: FilesystemDescriptorToken }
+  | { readonly id: number; readonly op: "export"; readonly fd: number }
+  | { readonly id: number; readonly op: "import"; readonly token: FilesystemKernelFdToken }
   | { readonly id: number; readonly op: "dispose" };
 
 type LockCall = (
@@ -136,17 +127,15 @@ function rawFlock(cmd: Extract<Command, { op: "rawFlock" }>): number {
   return client.locks.flock(entry.resource.handle, cmd.ofdId, cmd.operation);
 }
 
-function exportDescriptor(fd: number, target: VfsIdentity): FilesystemDescriptorToken {
+/** Describe `fd` by this process's own kernel fd; the page clones it into the child's table. */
+function exportDescriptor(fd: number): FilesystemKernelFdToken {
   const { client, wasi, pid } = guest();
   const entry = wasi.descriptors.get(fd);
   if (!entry) throw new Error(`bad fd ${fd}`);
-  return createFilesystemDescriptorCodec(client, target).export(
-    entry,
-    pid,
-  ) as FilesystemDescriptorToken;
+  return createFilesystemDescriptorCodec(client).export(entry, pid) as FilesystemKernelFdToken;
 }
 
-function importDescriptor(token: FilesystemDescriptorToken): number {
+function importDescriptor(token: FilesystemKernelFdToken): number {
   const { client, wasi, pid } = guest();
   const description = createFilesystemDescriptorCodec(client).import(token, pid);
   return wasi.descriptors.add(description, { rightsBase: RIGHTS_ALL, rightsInheriting: 0n });
@@ -186,7 +175,7 @@ function handleCommand(cmd: Command): unknown {
     case "lock":
       return runLockCommand(cmd);
     case "export":
-      return exportDescriptor(cmd.fd, cmd.target);
+      return exportDescriptor(cmd.fd);
     case "import":
       return importDescriptor(cmd.token);
     case "dispose":

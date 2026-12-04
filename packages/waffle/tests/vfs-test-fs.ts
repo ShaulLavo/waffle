@@ -393,7 +393,7 @@ export async function stageTestVfsSuccessor(
   readonly connection: { readonly client: VfsConnection; dispose(): void };
 }> {
   const instanceId = Atomics.load(new Int32Array(source.revocations[0]!), 1);
-  const identity = createProcessVfsIdentity(source, source.posixOwner);
+  const identity = createProcessVfsIdentity(source);
   const channel = new MessageChannel();
   const answer = await ask<{ kernelFds?: number[]; error?: string }>(
     {

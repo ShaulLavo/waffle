@@ -43,7 +43,6 @@ export interface KernelWorkerMountConfig {
 
 export interface KernelWorkerInitConfig {
   readonly mounts: readonly KernelWorkerMountConfig[];
-  readonly opfsIoWorkerUrl?: string;
   readonly onBusy?: "error" | "wait";
   /**
    * With `onBusy: "error"`, how long a busy workspace lock is awaited before failing, so a
@@ -200,22 +199,6 @@ export type KernelWorkerRequest =
       readonly recursive?: boolean;
     }
   | { readonly id: number; readonly type: "watchClose"; readonly watchId: number }
-  | { readonly id: number; readonly type: "discardFd"; readonly transferId: bigint }
-  | {
-      readonly id: number;
-      readonly type: "readExportedFd";
-      readonly transferId: bigint;
-      readonly offset: bigint;
-      readonly length: number;
-    }
-  | {
-      readonly id: number;
-      readonly type: "writeExportedFd";
-      readonly transferId: bigint;
-      readonly offset: bigint;
-      readonly bytes: Uint8Array;
-      readonly append: boolean;
-    }
   | { readonly id: number; readonly type: "bindSocketPath"; readonly path: string }
   | { readonly id: number; readonly type: "connectSocketPath"; readonly path: string }
   | {

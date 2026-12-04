@@ -20,8 +20,10 @@ import {
   WorkerProcessClient,
   workerProcessState,
   type WorkerProcessTransport,
-  type WorkerProcessMessage,
 } from "../proc/worker-client.js";
+import type { OwnerPageMessage } from "../proc/owner/service.js";
+import { reserveOwnerChild } from "./owner-harness.js";
+import { inProcessOwner, spawnableFilesystem } from "./owner-page-helpers.js";
 import {
   attachTerminal,
   captureTerminalProcessLifetime,
@@ -63,29 +65,17 @@ test("prepared terminal lifetime works with Node WebCrypto", () => {
   expect(result.stdout.trim()).toBe("prepared terminal lifetime passed");
 });
 
-function fixture(input: TerminalInput = createTerminalInput()) {
-  const root = createWorkerProcessTransport({ capacity: 4 });
+interface Made {
+  readonly root: WorkerProcessTransport;
+  readonly process: WorkerProcessTransport;
+}
+
+/** Without `made`, the child row comes from the owner's commit-turn reservation alone. */
+function fixture(input: TerminalInput = createTerminalInput(), made?: Made) {
+  const root = made?.root ?? createWorkerProcessTransport({ capacity: 4 });
   const descriptors = new DescriptorTable();
-  const messages: WorkerProcessMessage[] = [];
-  let child: WorkerProcessTransport | undefined;
-  const unused = (): never => {
-    throw new Error("unexpected fd transfer");
-  };
-  const client = new WorkerProcessClient({
-    transport: root,
-    descriptors,
-    codec: { export: unused, import: unused, discard: unused },
-    postMessage(message) {
-      messages.push(message);
-      if (message.operation === "spawn") child = message.transport;
-    },
-  });
-  function spawn() {
-    client.spawn(root.pid, { executable: "/child", argv: [], env: {}, cwd: "/", job: -1, fds: [] });
-    if (!child) throw new Error("missing reserved child");
-    return child;
-  }
-  const process = spawn();
+  const spawn = () => reserveOwnerChild(root);
+  const process = made?.process ?? spawn();
   const display = createTerminalSession({ controller: root, geometry: { columns: 80, rows: 24 } });
   const policy = createTerminalInputPolicy({ input });
   const authority = must(
@@ -109,7 +99,6 @@ function fixture(input: TerminalInput = createTerminalInput()) {
     lifetime,
     state,
     spawn,
-    messages,
     context: member.context,
     restore() {
       const rootGroup = must(authority.createGroup({ initialMode: "raw" }));
@@ -444,40 +433,78 @@ test("a stale physical-stop capture cannot change a replacement directory incarn
   }
 });
 
+/**
+ * A page broker that owns a fresh root. `spawn` commits `/child` in the process owner and keeps
+ * its launch payload in flight, so the test arms the terminal and controller before `deliver`.
+ */
 async function brokerFixture(
-  f: ReturnType<typeof fixture>,
   launch: ConstructorParameters<typeof BrowserProcessBroker>[0]["launch"],
 ) {
-  const identities = new ProcessIdentityAllocator(f.root.identity);
+  const root = createWorkerProcessTransport({ capacity: 4 });
+  const identities = new ProcessIdentityAllocator(root.identity);
   const registry = new ExecutableRegistry();
   registry.register("/child", {
     adapter: "fixture",
     module: new WebAssembly.Module(Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0)),
   });
   const errors: unknown[] = [];
+  const owner = inProcessOwner();
   const broker = new BrowserProcessBroker({
     reservations: testReservations(),
     identities,
     registry,
     table: new ProcessTable(identities),
     launch,
-    filesystem: {
-      connect() {
+    processOwnerWorker: owner.source,
+    filesystem: spawnableFilesystem({
+      connect(): never {
         throw new Error("unused filesystem connection");
       },
       revoke: revokeFilesystem,
       reap: revokeFilesystem,
       async quiesce() {},
-    },
+    }),
     onError(error) {
       errors.push(error);
     },
   });
-  f.root.data = { filesystem: createFilesystemIdentity() };
-  f.process.data = { filesystem: createFilesystemIdentity() };
-  await broker.adoptRuntimeRoot(f.root, { memory: [] });
+  root.data = { filesystem: createFilesystemIdentity() };
+  await broker.adoptRuntimeRoot(root, { memory: [] });
   const supervisor = await broker.ready();
-  return { broker, supervisor, errors };
+  const unused = (): never => {
+    throw new Error("unexpected fd transfer");
+  };
+  const client = new WorkerProcessClient({
+    transport: root,
+    descriptors: new DescriptorTable(),
+    codec: { export: unused, import: unused, discard: unused },
+    postMessage() {},
+    processOwner: broker.processOwner(root.pid),
+  });
+  async function spawn(input?: TerminalInput) {
+    owner.workers[0]!.hold();
+    const pid = await client.spawnAsync(root.pid, {
+      executable: "/child",
+      argv: [],
+      env: {},
+      cwd: "/",
+      job: -1,
+      fds: [],
+    });
+    const held = owner.workers[0] as unknown as { held?: OwnerPageMessage[] };
+    const payload = held.held?.find(
+      (message) => message.type === "launch" && message.payload.transport.pid === pid,
+    );
+    if (payload?.type !== "launch") throw new Error("missing held launch payload");
+    return fixture(input, { root, process: payload.payload.transport });
+  }
+  /** Hand the held payload to the page and wait until the child's launch settled. */
+  async function admit(pid: number) {
+    owner.workers[0]!.deliver();
+    await broker.admitted(pid);
+    await supervisor.start(pid);
+  }
+  return { broker, supervisor, errors, spawn, admit };
 }
 
 async function finishInterrupted(
@@ -516,10 +543,9 @@ async function completedProtectedRead(holder: ReturnType<typeof start>): Promise
 
 for (const controller of [false, true])
   test(`broker joins live terminal sections before external native stop, controller=${controller}`, async () => {
-    const f = fixture();
     let holder: ReturnType<typeof start> | undefined;
     let stops = 0;
-    const b = await brokerFixture(f, () => {
+    const b = await brokerFixture(() => {
       holder = start(f, "session");
       return {
         async terminate() {
@@ -528,11 +554,11 @@ for (const controller of [false, true])
         },
       };
     });
+    const f = await b.spawn();
     if (controller) b.broker.registerController(f.process.pid, {});
     try {
       expect(f.input.push(Uint8Array.of(65))).toBe(1);
-      await b.broker.runtimeMessage(f.messages[0]!, f.root.pid);
-      await b.supervisor.start(f.process.pid);
+      await b.admit(f.process.pid);
       if (!holder) throw new Error("native handle was not launched");
       await finishInterrupted(f, b, holder, () => expect(stops).toBe(0));
       expect(stops).toBe(1);
@@ -548,11 +574,10 @@ for (const controller of [false, true])
   });
 
 test("failed native stop retains the controller and does not acknowledge physical death", async () => {
-  const f = fixture();
   let holder: ReturnType<typeof start> | undefined;
   let retiredController = 0;
   const failure = new Error("native stop refused");
-  const b = await brokerFixture(f, () => {
+  const b = await brokerFixture(() => {
     holder = start(f, "input");
     return {
       terminate() {
@@ -560,6 +585,7 @@ test("failed native stop retains the controller and does not acknowledge physica
       },
     };
   });
+  const f = await b.spawn();
   b.broker.registerController(f.process.pid, {
     stop() {}, // Auxiliary controller cleanup does not prove the returned native handle stopped.
     retired() {
@@ -568,8 +594,7 @@ test("failed native stop retains the controller and does not acknowledge physica
   });
   try {
     expect(f.input.push(Uint8Array.of(65))).toBe(1);
-    await b.broker.runtimeMessage(f.messages[0]!, f.root.pid);
-    await b.supervisor.start(f.process.pid);
+    await b.admit(f.process.pid);
     if (!holder) throw new Error("native handle was not launched");
     await finishInterrupted(f, b, holder, () => expect(retiredController).toBe(0));
     expect(controlLoad(f.state.terminalStopped)).toBe(0);
@@ -590,12 +615,12 @@ test("failed native stop retains the controller and does not acknowledge physica
 });
 
 test("failed launch joins a live terminal holder before its controller stops the native Worker", async () => {
-  const f = fixture();
   let holder: ReturnType<typeof start> | undefined;
   let stops = 0;
-  const b = await brokerFixture(f, () => {
+  const b = await brokerFixture(() => {
     throw new Error("controller owns launch");
   });
+  const f = await b.spawn();
   b.broker.registerController(f.process.pid, {
     async launch() {
       holder = start(f, "input");
@@ -611,8 +636,7 @@ test("failed launch joins a live terminal holder before its controller stops the
   const unsubscribe = b.supervisor.onJobRetirement(() => retired.resolve());
   try {
     expect(f.input.push(Uint8Array.of(65))).toBe(1);
-    await b.broker.runtimeMessage(f.messages[0]!, f.root.pid);
-    await b.supervisor.start(f.process.pid);
+    await b.admit(f.process.pid);
     if (!holder) throw new Error("failed launch did not acquire a native handle");
     expect(stops).toBe(0);
     expect(controlLoad(f.state.terminalAdmission)).toBe(TERMINAL_FINAL_QUIET + 1);

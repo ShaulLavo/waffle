@@ -25,6 +25,7 @@ import {
   type PipeFilestatGuest,
 } from "./fixtures/pipe-filestat-guest.js";
 import { bootstrap, type RuntimeWorkerMessage } from "../browser/worker.js";
+import { createOwnerCommits } from "./owner-harness.js";
 
 function childMessage(
   message: RuntimeWorkerMessage,
@@ -56,13 +57,15 @@ export async function browserPipeFilestat(workerUrl = "/pipe-filestat-worker.js"
     sleep() {},
   });
   let child: WorkerProcessTransport | undefined;
+  // The process owner commits the child; its launch never reaches a page, so this test owns
+  // the child's pipe references below.
+  const owner = createOwnerCommits(transport);
   const service = new WorkerProcessClient({
     transport,
     descriptors: wasi.descriptors,
     codec,
-    postMessage(message) {
-      if (message.operation === "spawn") child = message.transport;
-    },
+    postMessage() {},
+    processOwner: owner.channel(transport),
   });
   const abi = new ProcessABI({
     processIdentity: service.processIdentity,
@@ -92,21 +95,19 @@ export async function browserPipeFilestat(workerUrl = "/pipe-filestat-worker.js"
     assertPipeStdio(wasi.descriptors, guest.fd_kind, reader, writer);
     assertPipeFilestat(guest, reader, pipeReadRights);
     assertPipeFilestat(guest, writer, pipeWriteRights);
-    const request = new TextEncoder().encode(
-      JSON.stringify({
-        executable: "pipe-filestat",
-        argv: [],
-        env: {},
-        cwd: "/",
-        job: 0,
-        fds: [
-          { parent: reader, child: 17 },
-          { parent: writer, child: 18 },
-        ],
-      }),
-    );
-    new Uint8Array(guest.memory.buffer).set(request, 1024);
-    if (guest.spawn(1024, request.length) <= 0 || !child) throw new Error("guest spawn failed");
+    // A page-thread guest cannot block on the owner, so the page spawns for it.
+    const pid = await service.spawnAsync(service.pid, {
+      executable: "pipe-filestat",
+      argv: [],
+      env: {},
+      cwd: "/",
+      job: 0,
+      fds: [
+        { parent: reader, child: 17 },
+        { parent: writer, child: 18 },
+      ],
+    });
+    child = owner.transport(pid);
     // Stdio assertions installed aliases too; release every parent endpoint binding.
     for (const fd of [reader, writer, 0, 1, 2]) {
       wasi.descriptors.close(fd);
@@ -137,6 +138,7 @@ export async function browserPipeFilestat(workerUrl = "/pipe-filestat-worker.js"
     worker?.terminate();
     wasi.descriptors.dispose();
     for (const token of child?.resources ?? []) codec.discard(token);
+    owner.dispose();
     connection?.client.port.close();
     connection?.server.port.close();
   }

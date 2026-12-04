@@ -21,6 +21,7 @@ import {
   type TerminalResult,
 } from "../browser/runtime-terminals.js";
 import { createWorkerProcessTransport, WorkerProcessClient } from "../proc/worker-client.js";
+import { createOwnerCommits } from "./owner-harness.js";
 
 function must<T>(result: TerminalResult<T>): T {
   if (result.kind === "error") throw Error(result.code);
@@ -42,7 +43,9 @@ function fixture(
   return { root, input, display, policy, authority };
 }
 
-function reserveChild(f: ReturnType<typeof fixture>, descriptors: DescriptorTable) {
+/** A child row the process owner committed; its launch never reaches a page. */
+async function reserveChild(f: ReturnType<typeof fixture>, descriptors: DescriptorTable) {
+  const owner = createOwnerCommits(f.root);
   const client = new WorkerProcessClient({
     transport: f.root,
     descriptors,
@@ -56,8 +59,9 @@ function reserveChild(f: ReturnType<typeof fixture>, descriptors: DescriptorTabl
       discard() {},
     },
     postMessage() {},
+    processOwner: owner.channel(f.root),
   });
-  const pid = client.spawn(client.pid, {
+  const pid = await client.spawnAsync(client.pid, {
     executable: "fixture",
     argv: [],
     env: {},
@@ -65,6 +69,7 @@ function reserveChild(f: ReturnType<typeof fixture>, descriptors: DescriptorTabl
     job: -1,
     fds: [],
   });
+  owner.dispose();
   return { client, pid };
 }
 
@@ -226,7 +231,7 @@ for (const commit of [false, true])
       const group = must(f.authority.createGroup({ initialMode: "raw" }));
       const parent = must(f.authority.admitExisting({ group, pid: f.root.pid }));
       const plan = must(f.authority.planMember({ group, parent: parent.member }));
-      const { pid } = reserveChild(f, descriptors);
+      const { pid } = await reserveChild(f, descriptors);
       const aliases: TerminalMember[] = [];
       const result = await f.authority.control(() => {
         aliases.push(must(f.authority.bindMember({ planned: plan.member, pid })).member);
@@ -607,7 +612,7 @@ test("a scoped runtime wait is rejected without blocking while a nonblocking job
   const f = fixture();
   const descriptors = new DescriptorTable();
   let waits = 0;
-  const { client, pid } = reserveChild(f, descriptors);
+  const { client, pid } = await reserveChild(f, descriptors);
   const job = client.jobOf(pid);
   const abi = new ProcessABI({
     processIdentity: client.processIdentity,
