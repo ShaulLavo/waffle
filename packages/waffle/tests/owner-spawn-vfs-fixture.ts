@@ -217,9 +217,10 @@ export async function ownerVfsFixture(options: OwnerVfsOptions = {}) {
   const kernel = host.kernel;
   const hooks: { onRequest?: (req: KernelWorkerRequest) => void | Promise<void> } = {};
   const handle = kernel.handleRequest.bind(kernel);
-  kernel.handleRequest = async (req, port) => {
+  kernel.handleRequest = async (req, port, deliver) => {
     await hooks.onRequest?.(req);
-    return handle(req, port);
+    // Forward every argument: a bound spawn port replies through `deliver`.
+    return handle(req, port, deliver);
   };
   const processTable = Reflect.get(kernel, "processTable") as KernelProcessTable;
   const engine = Reflect.get(kernel, "engine") as VfsEngine;
