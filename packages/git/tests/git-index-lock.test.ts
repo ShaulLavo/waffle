@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import {
   cpSync,
   existsSync,
@@ -167,6 +167,36 @@ test("a new branch at HEAD needs no index lock, as native does", async () => {
   }
 });
 
+/**
+ * With no start point, native `checkout -b` and `switch -c` never touch the index or the work
+ * tree, so a file another command stages meanwhile stays staged and on disk, and a staged file
+ * does not stop them.
+ */
+test("a new branch at HEAD keeps what another command stages meanwhile", async () => {
+  for (const argv of [["checkout", "-b", "fresh"], ["switch", "-c", "fresh"]]) {
+    const root = fixture("clean");
+    try {
+      rmSync(join(root, ".git/index.lock"));
+      writeFileSync(join(root, "staged"), "staged\n");
+      native(root, ["add", "staged"]);
+      writeFileSync(join(root, "n"), "n\n");
+      const { writeFile } = nodeGitFilesystem.promises;
+      const staging: GitFilesystem["promises"]["writeFile"] = async (path, data, options) => {
+        if (path.endsWith("/.git/refs/heads/fresh")) native(root, ["add", "n"]);
+        return writeFile(path, data, options);
+      };
+      const result = await waffle(root, argv, wrapped({ writeFile: staging }));
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(native(root, ["symbolic-ref", "HEAD"]), "refs/heads/fresh\n");
+      assert.equal(native(root, ["ls-files"]), "f\nh\nn\nstaged\n");
+      assert.equal(readFileSync(join(root, "n"), "utf8"), "n\n");
+      assert.equal(native(root, ["status", "--porcelain"]), "A  n\nA  staged\n");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+});
+
 test("git merge --abort with index.lock held refuses before it resets anything, as native does", async () => {
   const nativeRoot = fixture("merging");
   const root = fixture("merging");
@@ -288,6 +318,106 @@ test("another Git command cannot write the index between one command's index wri
     assert.equal(existsSync(join(root, ".git/index.lock")), false);
   } finally {
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+/** Whether `.git/index.lock` exists after `argv` runs while it is held and its exclusive
+ * create fails with EMFILE, as when the process runs out of file descriptors. */
+async function lockAfterFailedCreate(argv: readonly string[]) {
+  const root = fixture();
+  try {
+    // New timestamps on an unchanged file make status queue a stat refresh, which takes the lock.
+    rmSync(join(root, ".git/index.lock"));
+    native(root, ["checkout", "-q", "--", "f"]);
+    utimesSync(join(root, "f"), 1_000_000_000, 1_000_000_000);
+    utimesSync(join(root, ".git/index"), 1_000_000_100, 1_000_000_100);
+    writeFileSync(join(root, ".git/index.lock"), "");
+    const { writeFile } = nodeGitFilesystem.promises;
+    let failed = false;
+    const exhausted: GitFilesystem["promises"]["writeFile"] = async (path, data, options) => {
+      if (!path.endsWith("/.git/index.lock") || options?.flag !== "wx")
+        return writeFile(path, data, options);
+      failed = true;
+      throw Object.assign(new Error(`EMFILE: ${path}`), { code: "EMFILE" });
+    };
+    const result = await waffle(root, argv, wrapped({ writeFile: exhausted }));
+    assert.ok(failed, "the exclusive create was attempted");
+    assert.notEqual(result.status, 0);
+    return readFileSync(join(root, ".git/index.lock"), "utf8");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+test("a lock this command failed to create stays where another command holds it", async () => {
+  for (const argv of [["status", "--porcelain"], ["add", "f"]])
+    assert.equal(await lockAfterFailedCreate(argv), "", `git ${argv.join(" ")}`);
+});
+
+test("a stat refresh whose index write fails leaves no lock behind", async () => {
+  const root = fixture();
+  try {
+    rmSync(join(root, ".git/index.lock"));
+    native(root, ["checkout", "-q", "--", "f"]);
+    utimesSync(join(root, "f"), 1_000_000_000, 1_000_000_000);
+    utimesSync(join(root, ".git/index"), 1_000_000_100, 1_000_000_100);
+    const { writeFile } = nodeGitFilesystem.promises;
+    let failed = false;
+    const failing: GitFilesystem["promises"]["writeFile"] = async (path, data, options) => {
+      if (!path.endsWith("/.git/index.lock") || options?.flag === "wx")
+        return writeFile(path, data, options);
+      failed = true;
+      throw Object.assign(new Error(`EIO: ${path}`), { code: "EIO" });
+    };
+    await waffle(root, ["status", "--porcelain"], wrapped({ writeFile: failing }));
+    assert.ok(failed, "the lock's contents were written after its exclusive create");
+    assert.equal(existsSync(join(root, ".git/index.lock")), false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+/** As native rollback does, a command whose lock someone else removed still succeeds. */
+test("a command whose index.lock disappears still reports its own result", async () => {
+  const root = fixture();
+  try {
+    rmSync(join(root, ".git/index.lock"));
+    writeFileSync(join(root, "n"), "n\n");
+    const rename = afterFirstIndexRename(root, () => rmSync(join(root, ".git/index.lock")));
+    const result = await waffle(root, ["add", "n"], wrapped({ rename }));
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(native(root, ["ls-files"]), "f\nh\nn\n");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+/**
+ * Like native `tempfile.c`, the CLI removes its lock and temporary files when a signal ends it.
+ * The probe runs the backend with the CLI's signal handling and stalls the first rename into
+ * `.git/index`: `add` holds the lock there, and its new index sits in a temporary file.
+ */
+test("a signal that ends the CLI removes the index lock and temporary index", async () => {
+  for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
+    const root = fixture();
+    try {
+      rmSync(join(root, ".git/index.lock"));
+      writeFileSync(join(root, "n"), "n\n");
+      const probe = join(import.meta.dirname, "helpers/signal-probe.ts");
+      const child = spawn("bun", [probe, "add", "n"], { cwd: root, env: environment });
+      const exited = new Promise<NodeJS.Signals | null>((resolve) =>
+        child.on("exit", (_, received) => resolve(received)),
+      );
+      await new Promise((resolve) => child.stdout.once("data", resolve));
+      const held = ["index.lock", "index.waffle-new"].map((name) => join(root, ".git", name));
+      assert.deepEqual(held.map(existsSync), [true, true], "the probe stalled under the lock");
+      child.kill(signal);
+      assert.equal(await exited, signal);
+      assert.deepEqual(held.map(existsSync), [false, false], signal);
+      assert.equal(native(root, ["ls-files"]), "f\nh\n");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   }
 });
 

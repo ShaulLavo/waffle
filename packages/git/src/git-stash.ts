@@ -118,7 +118,7 @@ async function push(context: GitContext, parsed: ReturnType<typeof options>) {
   // status and a retried push would miss the edit.
   const saved = tracked.filter(([, head, work, stage]) => head !== work || head !== stage);
   try {
-    const cache = { indexLock: context.cache.indexLock };
+    const cache = { indexLock: context.cache.indexLock, heldFiles: context.cache.heldFiles };
     const oid = await snapshot({ ...context, cache }, head, tracked, untracked, label);
     await saveEntry(context, oid, label);
   } finally {

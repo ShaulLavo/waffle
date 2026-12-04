@@ -56,21 +56,20 @@ function smudgeRacy(index) {
 // another writer replaced the index right after it, so the caller reads it again.
 async function writeIndexLocked(fs, filepath, checksum, bytes, cache, gentle) {
   const promises = fs._original_unwrapped_fs.promises ?? fs._original_unwrapped_fs;
-  if (cache.indexLock?.held) return replaceIndexHeld(fs, promises, filepath, bytes)
+  if (cache.indexLock?.held) return replaceIndexHeld(fs, promises, filepath, bytes, cache)
   const lock = \`\${filepath}.lock\`;
+  // Create the lock empty and exclusively first: a failed create is never ours to remove.
   try {
-    await promises.writeFile(lock, bytes, { flag: 'wx' });
+    await promises.writeFile(lock, new Uint8Array(), { flag: 'wx' });
   } catch (error) {
-    if (error?.code !== 'EEXIST') {
-      // The exclusive create succeeded and the write failed: the lock is ours to remove.
-      await promises.unlink(lock).catch(() => {});
-      throw error
-    }
+    if (error?.code !== 'EEXIST') throw error
     if (gentle) return null
     throw new Error(\`Unable to create '\${lock}': File exists. Another git process seems to be running in this repository; if not, remove the file and try again.\`)
   }
+  cache.heldFiles?.add(lock);
   let renamed = false;
   try {
+    await promises.writeFile(lock, bytes);
     if ((await indexChecksum(fs, filepath)) !== checksum) {
       if (gentle) return null
       throw new Error(\`\${filepath} changed while this command was using it; not overwriting it\`)
@@ -81,12 +80,14 @@ async function writeIndexLocked(fs, filepath, checksum, bytes, cache, gentle) {
     return ownStats(fs, filepath, ours)
   } finally {
     if (!renamed) await promises.unlink(lock).catch(() => {});
+    cache.heldFiles?.delete(lock);
   }
 }
 
 // Waffle: under the command's lock, replace the index through a temporary file and keep the lock.
-async function replaceIndexHeld(fs, promises, filepath, bytes) {
+async function replaceIndexHeld(fs, promises, filepath, bytes, cache) {
   const temporary = \`\${filepath}.waffle-new\`;
+  cache.heldFiles?.add(temporary);
   let renamed = false;
   try {
     await promises.writeFile(temporary, bytes);
@@ -94,6 +95,7 @@ async function replaceIndexHeld(fs, promises, filepath, bytes) {
     renamed = true;
   } finally {
     if (!renamed) await promises.unlink(temporary).catch(() => {});
+    cache.heldFiles?.delete(temporary);
   }
   return fs.lstat(filepath)
 }

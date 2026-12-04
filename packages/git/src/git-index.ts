@@ -42,6 +42,13 @@ export async function indexGitdir(context: Pick<GitContext, "fs" | "dir">): Prom
 }
 
 /**
+ * The lock and temporary files this process has created and not yet renamed into place or
+ * removed. Like native `tempfile.c`, the CLI removes them when a signal ends the process, so an
+ * interrupted command does not leave `index.lock` blocking every later one.
+ */
+export const heldFiles = new Set<string>();
+
+/**
  * Take `index.lock` as native Git does before a command reads the index it will write
  * (lockfile.c, `hold_lock_file_for_update`), run the command, and give the lock up when it ends,
  * however it ends. Every index write in between keeps the lock (see `writeIndexLocked` in
@@ -51,14 +58,22 @@ export async function indexGitdir(context: Pick<GitContext, "fs" | "dir">): Prom
 export async function withIndexLock<T>(context: GitContext, run: () => Promise<T>): Promise<T> {
   const lock = `${await indexGitdir(context)}/index.lock`;
   await createLock(context, lock);
+  context.cache.heldFiles?.add(lock);
   const hold = { held: true };
   context.cache.indexLock = hold;
   try {
     return await run();
   } finally {
     hold.held = false;
-    await context.fs.promises.unlink(lock);
+    // As native rollback does, a lock that is already gone is not an error.
+    await context.fs.promises.unlink(lock).catch(ignoreMissing);
+    context.cache.heldFiles?.delete(lock);
   }
+}
+
+function ignoreMissing(error: unknown) {
+  if (!error || typeof error !== "object" || !("code" in error) || error.code !== "ENOENT")
+    throw error;
 }
 
 /**
@@ -74,6 +89,7 @@ export async function replaceIndex(context: GitContext, bytes: Uint8Array | stri
     return;
   }
   const temporary = `${index}.waffle-new`;
+  context.cache.heldFiles?.add(temporary);
   let renamed = false;
   try {
     await promises.writeFile(temporary, bytes);
@@ -81,9 +97,11 @@ export async function replaceIndex(context: GitContext, bytes: Uint8Array | stri
     renamed = true;
   } finally {
     if (!renamed) await promises.unlink(temporary).catch(() => undefined);
+    context.cache.heldFiles?.delete(temporary);
   }
 }
 
+/** Create the empty lock exclusively. A failed create is never ours to remove. */
 async function createLock(context: GitContext, lock: string) {
   try {
     await context.fs.promises.writeFile(lock, new Uint8Array(), { flag: "wx" });

@@ -261,8 +261,8 @@ async function checkoutGuess(context: GitContext, name: string, detach: boolean,
 /**
  * A `-b`/`-c` start point resolves as native `create_branch` does: as a revision, and when it
  * also names refs, the one ref it names. Native refuses a start point that names several refs.
- * Like native, only a new branch at HEAD with no start point given leaves the index alone and
- * needs no index lock.
+ * With no start point, native skips `merge_working_tree`: it creates the branch at HEAD and
+ * attaches HEAD to it, and leaves the index and work tree alone, with no index lock.
  */
 async function createBranch(context: GitContext, branch: string, given: string | undefined) {
   const start = given ?? "HEAD";
@@ -273,13 +273,13 @@ async function createBranch(context: GitContext, branch: string, given: string |
   if (refs.length > 1) throw new GitFailure(`ambiguous object name: '${start}'`, 128);
   const commit = await commitOf(context, refs[0]?.oid ?? revision.oid);
   if (commit === undefined) throw new GitFailure(notCommit, 128);
-  const create = async () => {
+  if (given === undefined)
+    return git.branch({ ...context, ref: branch, object: commit, checkout: true });
+  return withIndexLock(context, async () => {
     await requireUtf8Names(context, [commit]);
     await clean(context);
     await createAndCheckout(context, branch, commit);
-  };
-  if (given === undefined) return create();
-  return withIndexLock(context, create);
+  });
 }
 
 async function requireCommit(context: GitContext, oid: string, name: string) {

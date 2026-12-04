@@ -16,7 +16,7 @@ import { gitDiff } from "./git-diff";
 import { gitMerge } from "./git-merge";
 import { requireUtf8Names } from "./git-names";
 import { gitStash } from "./git-stash";
-import { conflictStatus, withIndexLock } from "./git-index";
+import { conflictStatus, heldFiles, withIndexLock } from "./git-index";
 import { gitRevParse } from "./git-revision";
 
 export async function runGit(fs: GitFilesystem, invocation: GitInvocation): Promise<number> {
@@ -48,7 +48,7 @@ export async function runGit(fs: GitFilesystem, invocation: GitInvocation): Prom
     )
       throw new GitFailure(`unsupported local command '${command ?? ""}'`, 129);
     const dir = await git.findRoot({ fs, filepath: invocation.cwd });
-    const context = { fs, dir, invocation, cache: {} };
+    const context = { fs, dir, invocation, cache: { heldFiles } };
     const status = await dispatch(context, command, args);
     return typeof status === "number" ? status : 0;
   } catch (thrown) {
