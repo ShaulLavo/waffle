@@ -447,7 +447,8 @@ const supervisorCapabilities = {
 function borrow<T extends object>(
   owner: T,
   capabilities: Record<keyof T, CapabilityKind>,
-  assertLive: () => void,
+  /** Runs before every capability call, with the capability's name. */
+  assertLive: (key: string) => void,
   overrides = new Map<PropertyKey, unknown>(),
 ): T {
   const projection = Object.create(null) as T;
@@ -471,7 +472,7 @@ function borrow<T extends object>(
         enumerable: true,
         get: () => callback,
         set: (value: unknown) => {
-          assertLive();
+          assertLive(key);
           Reflect.set(owner, key, bridge(value), owner);
           callback = value;
         },
@@ -479,7 +480,7 @@ function borrow<T extends object>(
       continue;
     }
     const invoke = (args: unknown[]) => {
-      assertLive();
+      assertLive(key);
       const method: unknown = overrides.has(key)
         ? overrides.get(key)
         : Reflect.get(owner, key, owner);
@@ -618,6 +619,11 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
   let disposal: Promise<void> | undefined;
   let terminationFence: Promise<void> | undefined;
   let service: ProcessService | undefined;
+  /**
+   * Latched once embedder code could have reached a process directory: it injected the host, or
+   * called a process-service capability other than the runtime's own Preview 1 launch.
+   */
+  let processesHandedOut = options.processHost !== undefined;
   let hostService: HostProcessService | undefined;
   const assertLive = () => {
     if (disposed) throw new Error("Runtime is disposed");
@@ -1008,6 +1014,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
         const table = new ProcessTable(identities);
         const hostOptions: BrowserProcessBrokerOptions = {
           reservations,
+          processesPrivate: () => !processesHandedOut,
           hostIdentity,
           filesystem: {
             connect: (identity, headroom, operations) =>
@@ -1088,7 +1095,11 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
           service = borrow<ProcessService>(
             owner,
             processCapabilities,
-            assertLive,
+            (key) => {
+              assertLive();
+              // Any capability but a launch reaches process directories; see `launchWorker`.
+              if (key !== "launchWorker") processesHandedOut = true;
+            },
             new Map<PropertyKey, unknown>([
               ["ready", ready],
               // A public handle carries the process's lanes beyond the runtime.
@@ -1103,9 +1114,12 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
               [
                 "launchWorker",
                 (context: ProcessContext, options: WorkerLaunchOptions<RuntimeWorkerRequest>) => {
-                  // An embedder's own Worker script receives the lanes and may pass them on;
-                  // only the runtime's Preview 1 Worker is known to keep them.
-                  if (!options[preview1Launch]) exposeLanes(owner.transportFor(context.pid));
+                  // An embedder's own Worker script receives the lanes and the process directory,
+                  // and may pass them on; only the runtime's Preview 1 Worker is known to keep them.
+                  if (!options[preview1Launch]) {
+                    processesHandedOut = true;
+                    exposeLanes(owner.transportFor(context.pid));
+                  }
                   return owner.launchWorker(context, options);
                 },
               ],

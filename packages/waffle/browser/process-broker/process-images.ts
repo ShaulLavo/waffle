@@ -1,6 +1,7 @@
 import { checkGuestImage } from "./guest-admission.js";
 import { filesystemIdentity } from "./descriptor-transport.js";
 import { HeldLanes } from "./held-lanes.js";
+import { MappedDirectories } from "./mapped-directories.js";
 import { initializeBootstrapClaim } from "../../core/control/bootstrap-claim.ts";
 import { WorkerStartError } from "../../proc/start-diagnostic.ts";
 import { requireGroupPlan } from "../../link/issuance.js";
@@ -238,6 +239,7 @@ export class ProcessImages {
       | "memoryGroups"
       | "notificationWorker"
       | "observeOperations"
+      | "processesPrivate"
     >,
     private readonly owners: {
       readonly transport: WorkerProcessBroker;
@@ -262,6 +264,43 @@ export class ProcessImages {
   /** Every Worker that held a process's lanes stopped; see `HeldLanes`. */
   lanesStopped(pid: number, identity: FilesystemIdentity, unmapped: boolean): void {
     this.#heldLanes.stopped(pid, identity, unmapped);
+  }
+
+  readonly #directories = new MappedDirectories();
+
+  /**
+   * A retired root. A command root's process directory, exec transfer buffer and pipe registry:
+   * `runtime.run` minted them, so they return once the process owner dropped the root, every
+   * image of its tree physically stopped, and no embedder code could have reached them. Until
+   * then only weak references wait here, so a proof that never comes leaves them to receipts.
+   */
+  rootRetired(
+    root: WorkerProcessTransport,
+    command: boolean,
+    ownerDropped: Promise<boolean>,
+  ): void {
+    if (!command) {
+      this.#directories.forget(workerProcessDirectoryId(root));
+      return;
+    }
+    const registry = (root.data as { pipeRegistry?: { buffer: SharedArrayBuffer } } | undefined)
+      ?.pipeRegistry?.buffer;
+    const buffers = [
+      { label: "control", buffer: root.directory },
+      { label: "control", buffer: root.commandTransfer },
+      { label: "pipe-registry", buffer: registry },
+    ] as const;
+    const held = buffers.flatMap(({ label, buffer }) =>
+      buffer ? [{ label, buffer: new WeakRef(buffer) }] : [],
+    );
+    const unmapped = this.#directories.unmapped(workerProcessDirectoryId(root));
+    void Promise.all([ownerDropped, unmapped]).then(([dropped, stopped]) => {
+      if (!dropped || !stopped || !this.options.processesPrivate?.()) return;
+      for (const { label, buffer } of held) {
+        const backing = buffer.deref();
+        if (backing) this.options.reservations.release(label, backing);
+      }
+    });
   }
 
   /** `pid`'s admitted transport was replaced or dropped. */
@@ -705,6 +744,7 @@ export class ProcessImages {
     };
     this.captureImageState(child);
     this.children.set(context.pid, child);
+    this.#directories.mapped(child.identity.directory, child);
     context.registerRevocation(() => {
       this.options.filesystem.revoke(filesystem);
       void child.threads
@@ -815,6 +855,7 @@ export class ProcessImages {
     };
     this.captureImageState(child);
     this.children.set(context.pid, child);
+    this.#directories.mapped(child.identity.directory, child);
     const operations = this.captureOperations(child, options, diagnostics);
     context.registerRevocation(() => this.disposeNetwork(child));
     let connection: FilesystemConnection | undefined;
@@ -1253,6 +1294,7 @@ export class ProcessImages {
         .then(() => {
           child.stopped = true;
           this.lanesStopped(child.context.pid, child.filesystem, true);
+          this.#directories.stopped(child.identity.directory, child, true);
           if (child.ownerImage !== undefined)
             this.host.processOwnerImageStopped(child.ownerImage, true);
           if (this.children.get(child.context.pid) === child)
@@ -1280,6 +1322,7 @@ export class ProcessImages {
       child.workerImage?.retireAllocation();
       // A group member's stop is no exit proof: its Worker may still map its lanes.
       this.lanesStopped(child.context.pid, child.filesystem, !child.group);
+      this.#directories.stopped(child.identity.directory, child, !child.group);
       if (child.ownerImage !== undefined)
         this.host.processOwnerImageStopped(child.ownerImage, !child.group);
       if (this.children.get(child.context.pid) === child) this.children.delete(child.context.pid);

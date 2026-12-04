@@ -423,3 +423,31 @@ test("a retired image is reported dropped only once the request it accepted has 
   await spawning;
   await until(() => f.owner.dropped(channel), "the owner's drop report");
 });
+
+test("a released root is reported dropped only once the work its images accepted has completed", async () => {
+  const f = fixture();
+  const held = Promise.withResolvers<void>();
+  let reached = false;
+  f.steps.at = "cloned";
+  f.steps.event = () => {
+    reached = true;
+  };
+  f.steps.hold = held.promise;
+  const spawning = f.spawn();
+  await until(() => reached, "the held spawn");
+  // The page retires the image and releases its root while the spawn still writes the root.
+  const channel = f.spawnChannel;
+  f.owner.retire(channel);
+  f.owner.releaseRoot();
+  await f.owner.settle();
+  expect(f.owner.rootDropped()).toBe(false);
+  held.resolve();
+  await spawning;
+  await until(() => f.owner.rootDropped(), "the owner's root drop report");
+});
+
+test("a released root with no work in flight is reported dropped", async () => {
+  const f = fixture();
+  f.owner.releaseRoot();
+  await until(() => f.owner.rootDropped(), "the owner's root drop report");
+});

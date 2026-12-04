@@ -620,6 +620,8 @@ export class BrowserProcessBroker {
       if (root && !this.options.table.job(root.job)?.members.size)
         this.options.table.removeJob(root.job);
       this.rootDirectories.forgetCompleted(pid);
+      const command = this.commands.rootFor(pid) !== undefined;
+      const transport = this.rootDirectories.transportFor(pid);
       this.commands.delete(pid);
       this.rootDirectories.forgetReservation(pid);
       this.preparations.removeRoot(pid);
@@ -630,7 +632,8 @@ export class BrowserProcessBroker {
       this.capturedControllerRevocations.delete(pid);
       this.quiescedControllers.delete(pid);
       this.revokedControllers.delete(pid);
-      this.owners.release(pid);
+      const ownerDropped = this.owners.release(pid);
+      if (transport) this.images.rootRetired(transport, command, ownerDropped);
       this.rootDirectories.forgetTransport(pid);
       this.terminalOutputs.retire(pid);
       this.rootDirectories.forgetRegistry(pid);

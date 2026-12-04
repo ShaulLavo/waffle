@@ -205,6 +205,37 @@ test("repeated runtime.run commands return their filesystem lanes with finalizat
   `);
 });
 
+for (const handedOut of [false, true])
+  test(`repeated runtime.run commands ${handedOut ? "keep" : "return"} their roots' process directories ${handedOut ? "once the process service was used" : "with finalization withheld"}`, () => {
+    const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+    runScript(`
+      import assert from "node:assert/strict";
+      const {SharedMemoryLedger,declareSharedMemoryPlatform,bytes}=await import(${url("../memory/reservations.ts")});
+      const platform=declareSharedMemoryPlatform({kind:"bounded",budgetBytes:bytes(64*1024**3),counts:{fixedBuffer:true,sharedMemory:true,privateMemory:true}});
+      globalThis[Symbol.for("waffle.shared-memory.ledger")]=new SharedMemoryLedger(platform,undefined,()=>({register(){}}));
+      const {createRuntime}=await import(${url("../runtime.ts")});
+      const runtime=createRuntime({sharedMemory:platform});
+      const {defineProgramPackage,installPrograms}=await import(${url("../programs/index.ts")});
+      const {wasiCat}=await import(${url("./fixtures/wasi-cat.ts")});
+      await installPrograms(runtime,[defineProgramPackage({name:"cat",programs:[{path:"/usr/bin/cat",source:async()=>wasiCat()}]})]);
+      await runtime.filesystem.writeFile("/hello","hello");
+      // Embedder code that asked the process service for its supervisor could read any directory.
+      if (${handedOut}) await (await runtime.processes()).ready();
+      // Each root's process directory is the run's one control buffer over a megabyte, beside
+      // the root's pipe registry.
+      const directories=()=>runtime.sharedMemory.snapshot().holders.filter((holder)=>holder.label==="pipe-registry"||(holder.label==="control"&&Number(holder.declaredBytes)>1024**2)).length;
+      const before=directories();
+      const deadline=Date.now()+10_000;
+      for (let cycle=0;cycle<4;cycle++) {
+        assert.deepEqual((await runtime.run("/usr/bin/cat",["/hello"])).exit,{kind:"exited",code:0,status:0});
+        // The owner's drop report arrives in its own turn.
+        while (!${handedOut}&&directories()!==before&&Date.now()<deadline) await new Promise((resolve)=>setTimeout(resolve,5));
+      }
+      assert.equal(directories(),before+(${handedOut}?8:0));
+      await runtime.dispose();
+    `);
+  }, 30_000);
+
 for (const handle of ["transportFor", "networkPathScope", "launchWorker"] as const)
   test(`a lane the process service's ${handle} handed out keeps its charge after the run`, () => {
     const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
