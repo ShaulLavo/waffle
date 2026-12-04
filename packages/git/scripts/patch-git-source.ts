@@ -1598,6 +1598,17 @@ const checkoutParityHunks: SourceHunk[] = [
           // Waffle: \`statChanges\` lists a file whose stats changed as modified, as native
           // \`add\` re-reads it, whatever its content hashes to.
           if (workdir._statChanged && statChanges) workdirOid = 'waffle-stat-changed';
+          // Waffle: \`modeChanges\` lists a file whose mode differs from its index entry as
+          // modified, as native ie_match_stat does, from the stats the walk already read: a change
+          // of file type always, the executable bit only with core.fileMode.
+          if (modeChanges && stageType === 'blob') {
+            const workdirMode = await workdir.mode();
+            const stageMode = await stage.mode();
+            const executableOnly = (workdirMode ^ stageMode) === 0o111;
+            const fileMode = fs._original_unwrapped_fs?.waffleCommand?.fileMode !== false;
+            if (workdirMode !== stageMode && (fileMode || !executableOnly))
+              workdirOid = 'waffle-mode-changed';
+          }
         }`,
     core: true,
   },
@@ -1612,6 +1623,7 @@ const checkoutParityHunks: SourceHunk[] = [
   refresh = true,
   sizeChanges = true,
   statChanges = false,
+  modeChanges = false,
 }) {`,
     core: true,
   },

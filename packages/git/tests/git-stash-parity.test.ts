@@ -819,6 +819,42 @@ for (const [name, { setup, argv, cwd = "", around, ignore, skip, stdout }] of Ob
     }
   });
 
+/** `nodeGitFilesystem` counting its `lstat` calls. */
+function countingLstat() {
+  const counted = { calls: 0 };
+  const promises = { ...nodeGitFilesystem.promises };
+  promises.lstat = (path) => {
+    counted.calls++;
+    return nodeGitFilesystem.promises.lstat(path);
+  };
+  return { counted, filesystem: { ...nodeGitFilesystem, promises } };
+}
+
+/**
+ * A clean `stash push` stats each work-tree file once, in the status scan that also finds a mode
+ * change: it takes no more `lstat` calls than `git status`, whose scan is the same, beyond a few
+ * for the repository itself.
+ */
+test("stash push with nothing to save stats the work tree once", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "waffle-git-stash-parity-"));
+  try {
+    const git = nativeIn(dir);
+    git("init", "-q", "-b", "main");
+    for (let file = 0; file < 120; file++) write(dir, `d${file % 6}/f${file}`, `${file}\n`);
+    git("add", "-A");
+    git("commit", "-q", "-m", "base");
+    const status = countingLstat();
+    assert.equal((await waffle(dir, ["status", "--porcelain"], status.filesystem)).status, 0);
+    const push = countingLstat();
+    const result = await waffle(dir, ["stash", "push"], push.filesystem);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(git("stash", "list"), "");
+    assert.ok(push.counted.calls <= status.counted.calls + 8, `${push.counted.calls} > ${status.counted.calls} + 8`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 /** `f` and `d/x` committed, then `d` replaced by a staged file holding bytes found nowhere else. */
 function directoryToFile(git: Native, dir: string) {
   write(dir, "d/x", "x\n");

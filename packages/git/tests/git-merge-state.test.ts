@@ -1116,16 +1116,52 @@ const mergingOverStash = then(stashWithStaged, (dir) =>
 
 /**
  * `setup`, then a directory at `n`, which the stash adds: empty, holding only empty directories,
- * holding only an ignored file, or holding an untracked file.
+ * holding only an ignored file, holding an untracked file, being a repository with no commits,
+ * or holding one below it.
  */
-function newPathDirectory(holding: "nothing" | "directories" | "ignored" | "file", setup = stashWithStaged) {
+function newPathDirectory(
+  holding: "nothing" | "directories" | "ignored" | "file" | "repository" | "nested repository",
+  setup: (dir: string) => unknown = stashWithStaged,
+) {
   return then(setup, (dir) => {
     mkdirSync(join(dir, holding === "directories" ? "n/x/y" : "n"), { recursive: true });
     if (holding === "file") writeFileSync(join(dir, "n/inside"), "inside\n");
+    if (holding === "repository") nativeIn(join(dir, "n"))("init", "-q");
+    if (holding === "nested repository") nativeIn(dir)("init", "-q", "n/sub");
     if (holding !== "ignored") return;
     writeFileSync(join(dir, "n/ignored"), "ignored\n");
     writeFileSync(join(dir, ".git/info/exclude"), "ignored\n");
   });
+}
+
+/** `stashWithStaged`, then a file `n/keep` staged where the stash adds `n`, and edited. */
+const stagedInsideNewPath = then(stashWithStaged, (dir) => {
+  mkdirSync(join(dir, "n"));
+  writeFileSync(join(dir, "n/keep"), "keep staged\n");
+  nativeIn(dir)("add", "n/keep");
+  writeFileSync(join(dir, "n/keep"), "keep edited\n");
+});
+
+/** A stash of a staged new `n/x` and an unstaged edit to `f`, then a file `n` staged. */
+function stagedFileOverStashedDirectory(dir: string) {
+  const git = diverged(dir);
+  mkdirSync(join(dir, "n"));
+  writeFileSync(join(dir, "n/x"), "x stashed\n");
+  git("add", "n/x");
+  writeFileSync(join(dir, "f"), "f stashed\n");
+  git("stash", "-q");
+  writeFileSync(join(dir, "n"), "n staged\n");
+  git("add", "n");
+}
+
+/** `stashWithStaged` stashed with an untracked executable `q` and link `l` too (`stash -u`). */
+function stashWithUntrackedTypes(dir: string) {
+  const git = stashWithStaged(dir);
+  git("stash", "pop", "-q", "--index");
+  writeFileSync(join(dir, "q"), "q untracked\n");
+  chmodSync(join(dir, "q"), 0o755);
+  symlinkSync("target", join(dir, "l"));
+  git("stash", "-q", "-u");
 }
 
 /**
@@ -1180,6 +1216,16 @@ const applies: [string, (dir: string) => unknown, string[]][] = [
     newPathDirectory("file", stashWithUntracked),
     ["stash", "pop", "--index"],
   ],
+  ["a repository with no commits where the stash adds a file", newPathDirectory("repository"), ["stash", "pop"]],
+  ["a repository below where the stash adds a file", newPathDirectory("nested repository"), ["stash", "pop"]],
+  ["a staged and edited file inside where the stash adds one", stagedInsideNewPath, ["stash", "pop", "--index"]],
+  ["a staged file where the stash adds a directory", stagedFileOverStashedDirectory, ["stash", "pop", "--index"]],
+  ["a stash of an untracked executable and link", stashWithUntrackedTypes, ["stash", "pop"]],
+  [
+    "a directory of untracked files where a stash of an untracked executable and link adds a file",
+    newPathDirectory("file", stashWithUntrackedTypes),
+    ["stash", "pop"],
+  ],
   [
     "a directory of untracked files and a local change",
     then(newPathDirectory("file"), (dir) => writeFileSync(join(dir, "u"), "u local\n")),
@@ -1198,6 +1244,47 @@ for (const [name, setup, argv] of applies)
       const kept = "The stash entry is kept in case you need it again.\n";
       assert.equal(actual.stdout.endsWith(kept), expected.stdout.endsWith(kept));
       assert.deepEqual(state(ours), state(theirs));
+    }));
+
+/**
+ * Native's merge refuses to replace the directory the command runs in, even an empty one, with
+ * exit 128, and keeps the stash.
+ */
+test("git stash pop run in a directory where the stash adds a file leaves what native Git leaves", () =>
+  inScratch(async (scratch) => {
+    const { ours, theirs } = copies(scratch, newPathDirectory("directories"));
+    const actual = await captureGit((invocation) => runGit(nodeGitFilesystem, invocation), {
+      argv: ["stash", "pop"],
+      cwd: join(ours, "n"),
+      env: environment,
+    });
+    const expected = spawnSync("git", ["stash", "pop"], { cwd: join(theirs, "n"), env: environment, encoding: "utf8" });
+    assert.equal(actual.status, expected.status, actual.stderr);
+    assert.equal(actual.stderr, expected.stderr);
+    assert.deepEqual(state(ours), state(theirs));
+  }));
+
+/**
+ * Native's merge records a file/directory conflict for a file the index holds inside a directory
+ * where the stash writes a file, or the reverse: it writes the stash's file beside it as
+ * `<path>~Stashed changes`, exits 1 and keeps the stash. Waffle's apply does no conflicted
+ * merge, so it refuses before writing anything, with the same exit status, and keeps the index,
+ * the work tree, the staged and edited file and the stash.
+ */
+for (const [name, setup] of [
+  ["a staged and edited file inside where the stash adds one", stagedInsideNewPath],
+  ["a staged file where the stash adds a directory", stagedFileOverStashedDirectory],
+] as const)
+  test(`git stash pop over ${name} keeps everything, exiting as native Git does`, () =>
+    inScratch(async (scratch) => {
+      const { ours, theirs } = copies(scratch, setup);
+      const before = state(ours);
+      const actual = await waffleIn(ours)("stash", "pop");
+      const expected = spawnSync("git", ["stash", "pop"], { cwd: theirs, env: environment, encoding: "utf8" });
+      assert.equal(actual.status, expected.status, actual.stderr);
+      assert.match(actual.stderr, /local changes would be overwritten/u);
+      assert.equal(state(ours).stashes, state(theirs).stashes);
+      assert.deepEqual(state(ours), before);
     }));
 
 type WaffleFiles = ReturnType<typeof createRuntime>["filesystem"];
