@@ -501,12 +501,10 @@ test("R4 #3: a root refused during the fault fence leaves no host directory behi
   host.dispose();
 });
 
-test("a failed owner startup returns the image lane it never shared", () => {
+function chargedOwner(worker: () => Worker) {
   const reservations = testReservations();
   const host = new ProcessOwnerHost({
-    worker() {
-      throw new Error("owner creation failed");
-    },
+    worker,
     allocate: (length) =>
       reservations.buffer("control", { kind: "fixed-buffer", length: bytes(length) }),
     release: (lane) => reservations.release("control", lane),
@@ -517,6 +515,13 @@ test("a failed owner startup returns the image lane it never shared", () => {
   root.data = { pipeRegistry: new PipePublicationRegistry().handle() };
   const filesystem = createTestVfsIdentity();
   const key = host.registerRoot(root, filesystem);
+  return { host, reservations, root, filesystem, key };
+}
+
+test("a failed owner startup returns the image lane it never shared", () => {
+  const { host, reservations, root, filesystem, key } = chargedOwner(() => {
+    throw new Error("owner creation failed");
+  });
   try {
     expect(() => host.registerImage(key, root, filesystem, true)).toThrow("owner creation failed");
     expect(reservations.snapshot().reservedBytes).toBe(host.fault.byteLength);
@@ -565,19 +570,7 @@ for (const end of ["disposal", "fault"] as const) {
     const stop = spyOn(worker, "terminate").mockImplementation(() => {
       throw new Error("owner still running");
     });
-    const reservations = testReservations();
-    const host = new ProcessOwnerHost({
-      worker: () => worker,
-      allocate: (length) =>
-        reservations.buffer("control", { kind: "fixed-buffer", length: bytes(length) }),
-      release: (lane) => reservations.release("control", lane),
-      launch() {},
-      fault() {},
-    });
-    const root = createWorkerProcessTransport({ capacity: 4 });
-    root.data = { pipeRegistry: new PipePublicationRegistry().handle() };
-    const filesystem = createTestVfsIdentity();
-    const key = host.registerRoot(root, filesystem);
+    const { host, reservations, root, filesystem, key } = chargedOwner(() => worker);
     const guest = host.registerImage(key, root, filesystem, true).key;
     const member = host.registerImage(key, root, filesystem, true).key;
     const charged = reservations.snapshot().reservedBytes;
