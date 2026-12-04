@@ -11,6 +11,7 @@ import {
   text,
   type GitContext,
 } from "./git-context";
+import { smudgeEntries } from "./git-index";
 import { requireUtf8Names } from "./git-names";
 
 export async function gitStash(context: GitContext, args: readonly string[]) {
@@ -109,8 +110,16 @@ async function push(context: GitContext, parsed: ReturnType<typeof options>) {
     : `WIP on ${branch}: ${head.slice(0, 7)} ${subject}`;
   // The snapshot rewrites or removes `.git/index` behind upstream's back, and upstream's index
   // cache treats a removed index as unchanged, so it runs on a cache of its own.
-  const oid = await snapshot({ ...context, cache: {} }, head, tracked, untracked, label);
-  await saveEntry(context, oid, label);
+  // Restoring the index bytes gives it a new mtime, which ends every entry's racy window without
+  // smudging it. Smudge what the stash saves, so the reset compares those files by content, and
+  // so do it even when saving fails: otherwise status and a retried push would miss the edit.
+  const saved = tracked.filter(([, head, work, stage]) => head !== work || head !== stage);
+  try {
+    const oid = await snapshot({ ...context, cache: {} }, head, tracked, untracked, label);
+    await saveEntry(context, oid, label);
+  } finally {
+    await smudgeEntries(context, new Set(saved.map(([path]) => path)));
+  }
   await git.checkout({ ...context, ref: head, noUpdateHead: true, force: true });
   for (const path of untracked) await context.fs.promises.unlink(`${context.dir}/${path}`);
 }
