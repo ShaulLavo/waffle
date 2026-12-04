@@ -19,6 +19,16 @@ interface DriverProbe {
   onReadPages?: () => void;
 }
 
+/** Steps a test can hold open; each runs inside the step it names and may await a gate. */
+export interface MemoryWorkspaceGates {
+  /** Inside the catalog read, before it returns the record. */
+  readonly getRecord?: () => Promise<void>;
+  /** After the lease is taken, before `acquire()` returns it. */
+  readonly acquired?: () => Promise<void>;
+  /** After a lease is released. */
+  readonly released?: (volumeId: string) => void;
+}
+
 export interface MemoryWorkspaces {
   readonly workspaces: WorkspacesApi;
   readonly leased: ReadonlySet<string>;
@@ -61,7 +71,7 @@ function instrument(driver: DiskfsDriver, probe: DriverProbe): void {
  * Standalone workspaces API over in-memory diskfs volumes. A lease is exclusive per volume, and
  * releasing it keeps only the durable image, as reopening an OPFS workspace would.
  */
-export function memoryWorkspaces(): MemoryWorkspaces {
+export function memoryWorkspaces(gates: MemoryWorkspaceGates = {}): MemoryWorkspaces {
   const disks = new Map<string, FaultingMemoryDisk>();
   const leased = new Set<string>();
   const published = new Map<string, WorkspaceInfo>();
@@ -90,6 +100,7 @@ export function memoryWorkspaces(): MemoryWorkspaces {
       return Array.from(published.values());
     },
     async getRecord(id) {
+      await gates.getRecord?.();
       return published.get(id);
     },
     async updateRecord(id, change) {
@@ -132,6 +143,7 @@ export function memoryWorkspaces(): MemoryWorkspaces {
           await driver.release();
         } finally {
           leased.delete(volumeId);
+          gates.released?.(volumeId);
         }
       },
     };
@@ -144,12 +156,15 @@ export function memoryWorkspaces(): MemoryWorkspaces {
       const disk = disks.get(volumeId);
       if (!disk) throw new VfsErrnoError(Errno.ENOENT, `Unknown volume ${volumeId}`);
       leased.add(volumeId);
+      let lease: AcquiredVolumeLease;
       try {
-        return await openLease(volumeId, disk, options.readOnly);
+        lease = await openLease(volumeId, disk, options.readOnly);
       } catch (error) {
         leased.delete(volumeId);
         throw error;
       }
+      await gates.acquired?.();
+      return lease;
     },
   };
 

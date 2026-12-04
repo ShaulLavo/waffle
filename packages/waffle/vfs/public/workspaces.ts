@@ -37,9 +37,14 @@ export interface AcquiredVolumeLease {
 }
 
 export interface VolumeLeaseProvider {
+  /** `signal` withdraws a lease request still waiting for the volume, such as a queued lock. */
   acquire(
     volumeId: VolumeId,
-    options: { readonly tryOnly: boolean; readonly readOnly: boolean },
+    options: {
+      readonly tryOnly: boolean;
+      readonly readOnly: boolean;
+      readonly signal?: AbortSignal;
+    },
   ): Promise<AcquiredVolumeLease>;
 }
 
@@ -87,6 +92,8 @@ export interface WorkspacesBackendDeps {
     metadata: ArchiveMetadata,
   ) => Promise<void>;
 }
+
+const OPEN_ABORTED = "Workspace open aborted";
 
 /**
  * Settle with `work`, or reject EINTR as soon as `signal` aborts. A value that arrives after the
@@ -141,12 +148,9 @@ export function createWorkspacesApi(deps: WorkspacesBackendDeps): WorkspacesApi 
       readonly signal?: AbortSignal;
     },
   ): Promise<AcquiredVolumeLease> => {
-    if (options.signal?.aborted) throw new VfsErrnoError(Errno.EINTR, "Workspace open aborted");
-    const acquirePromise = deps.leaseProvider.acquire(volumeId, {
-      tryOnly: options.tryOnly,
-      readOnly: options.readOnly,
-    });
-    return untilAborted(acquirePromise, options.signal, "Workspace open aborted", (lease) => {
+    if (options.signal?.aborted) throw new VfsErrnoError(Errno.EINTR, OPEN_ABORTED);
+    const acquirePromise = deps.leaseProvider.acquire(volumeId, options);
+    return untilAborted(acquirePromise, options.signal, OPEN_ABORTED, (lease) => {
       void lease.releaseLease().catch(() => undefined);
     });
   };
@@ -228,23 +232,34 @@ export function createWorkspacesApi(deps: WorkspacesBackendDeps): WorkspacesApi 
         readonly signal?: AbortSignal;
       },
     ): Promise<WorkspaceSession> {
-      if (options?.signal?.aborted) {
-        throw new VfsErrnoError(Errno.EINTR, "Workspace open aborted");
-      }
-      const info = await deps.catalog.getRecord(id);
+      const signal = options?.signal;
+      if (signal?.aborted) throw new VfsErrnoError(Errno.EINTR, OPEN_ABORTED);
+      const info = await untilAborted(deps.catalog.getRecord(id), signal, OPEN_ABORTED);
       if (!info) throw new VfsErrnoError(Errno.ENOENT, `Workspace ${id} not found`);
       const { openWorkspaceSession } = await untilAborted(
         import("./workspace-session.js"),
-        options?.signal,
-        "Workspace open aborted",
+        signal,
+        OPEN_ABORTED,
       );
       const readOnly = options?.writable === false;
       const lease = await acquireWithSignal(info.id, {
         tryOnly: options?.onBusy !== "wait",
         readOnly,
-        ...(options?.signal ? { signal: options.signal } : {}),
+        ...(signal ? { signal } : {}),
       });
-      return openWorkspaceSession(ownerId, info, lease, readOnly);
+      if (signal?.aborted) {
+        await lease.releaseLease();
+        throw new VfsErrnoError(Errno.EINTR, OPEN_ABORTED);
+      }
+      // A session that finishes mounting after the abort is closed, which releases its lease.
+      return untilAborted(
+        openWorkspaceSession(ownerId, info, lease, readOnly),
+        signal,
+        OPEN_ABORTED,
+        (session) => {
+          void session.close().catch(() => undefined);
+        },
+      );
     },
 
     async requestTakeover(

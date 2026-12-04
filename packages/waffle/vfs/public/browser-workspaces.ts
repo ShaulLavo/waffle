@@ -358,9 +358,14 @@ export function createBrowserWorkspacesApi(options: BrowserWorkspacesOptions = {
   const leased = new Map<WorkspaceId, DiskfsDriver>();
 
   const leaseProvider: VolumeLeaseProvider = {
-    async acquire(id, { tryOnly, readOnly }) {
+    async acquire(id, { tryOnly, readOnly, signal }) {
       const { openWorkspaceDisk } = await import("./browser-workspace-disk.js");
-      const driver = await openWorkspaceDisk(id, { create: false, readOnly, wait: !tryOnly });
+      const driver = await openWorkspaceDisk(id, {
+        create: false,
+        readOnly,
+        wait: !tryOnly,
+        ...(signal ? { signal } : {}),
+      });
       leased.set(id, driver);
       return {
         volumeId: id,

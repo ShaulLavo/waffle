@@ -222,6 +222,7 @@ export class FakeLocks {
   private readonly queues = new Map<string, (() => void)[]>();
   /** Shared holders per lock name, while their callbacks run. */
   private readonly shared = new Map<string, number>();
+  private readonly onQueued = new Map<string, (() => void)[]>();
   request(
     name: string,
     options: {
@@ -259,6 +260,8 @@ export class FakeLocks {
       if (waiters) {
         options.signal?.addEventListener("abort", abandon, { once: true });
         waiters.push(grant);
+        this.onQueued.get(name)?.forEach((notify) => notify());
+        this.onQueued.delete(name);
         return;
       }
       this.queues.set(name, []);
@@ -267,6 +270,16 @@ export class FakeLocks {
   }
   held(name: string): boolean {
     return this.queues.has(name);
+  }
+  /** Requests waiting behind the holder of `name`. */
+  waiting(name: string): number {
+    return this.queues.get(name)?.length ?? 0;
+  }
+  /** Resolves when the next request for `name` joins its wait queue. */
+  nextQueued(name: string): Promise<void> {
+    const { promise, resolve } = Promise.withResolvers<void>();
+    this.onQueued.set(name, (this.onQueued.get(name) ?? []).concat(resolve));
+    return promise;
   }
   /** Like `LockManager.query`: each held lock with its mode. */
   async query(): Promise<{
