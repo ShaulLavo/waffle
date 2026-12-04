@@ -2,6 +2,8 @@ import { existsSync, readdirSync } from "node:fs";
 import { dirname, relative, resolve } from "node:path";
 import { API, type Project } from "typescript/unstable/async";
 import * as ast from "typescript/unstable/ast";
+import { member, unwrap } from "./private-authority-ast.ts";
+import { isLiveTransportCall } from "./private-authority-transport.ts";
 
 /** Same-realm guest code can replace builtins after Worker initialization. */
 export interface AuthorityFinding {
@@ -414,18 +416,6 @@ function scopeOf(node: ast.Node): string {
     }
   }
   return names.join(".") || "<module>";
-}
-
-function member(node: ast.Node): { receiver: ast.Expression; name: string } | undefined {
-  if (ast.isPropertyAccessExpression(node))
-    return { receiver: node.expression, name: node.name.text };
-  if (ast.isElementAccessExpression(node) && node.argumentExpression) {
-    const key = node.argumentExpression;
-    if (ast.isStringLiteral(key)) return { receiver: node.expression, name: key.text };
-    if (key.getText() === "Symbol.species" || key.getText() === "Symbol.iterator")
-      return { receiver: node.expression, name: key.getText() };
-  }
-  return undefined;
 }
 
 function runtimeImport(node: ast.Node): string | undefined {
@@ -970,6 +960,7 @@ function inference(files: readonly ast.SourceFile[], root: string) {
       parent.parent &&
       !ast.isSourceFile(parent) &&
       !ast.isBlock(parent) &&
+      !ast.isCatchClause(parent) &&
       !ast.isFunctionLikeDeclaration(parent)
     )
       parent = parent.parent;
@@ -1126,13 +1117,6 @@ export async function scanAuthorityProject(
   }
 }
 
-function unwrap(node: ast.Node): ast.Node {
-  if (ast.isAsExpression(node)) return unwrap(node.expression);
-  if (ast.isTypeAssertion(node)) return unwrap(node.expression);
-  if (ast.isParenthesizedExpression(node)) return unwrap(node.expression);
-  if (ast.isNonNullExpression(node)) return unwrap(node.expression);
-  return node;
-}
 function initializer(
   analysis: ReturnType<typeof inference>,
   node: ast.Node,
@@ -1292,85 +1276,6 @@ function hasPrivateArgument(
   analysis: ReturnType<typeof inference>,
 ): boolean {
   return Array.from(node.arguments ?? []).some((argument) => analysis.isPrivate(argument));
-}
-
-type TransportName = "Worker" | "postMessage";
-
-function isAmbientIdentifier(
-  node: ast.Node,
-  names: readonly string[],
-  analysis: ReturnType<typeof inference>,
-): boolean {
-  return (
-    ast.isIdentifier(node) && names.includes(node.text) && !analysis.declaration(node, node.text)
-  );
-}
-
-function isLiveTransportMember(
-  receiver: ast.Node,
-  property: string,
-  name: TransportName,
-  analysis: ReturnType<typeof inference>,
-): boolean {
-  if (property !== name) return false;
-  const origin = initializer(analysis, receiver);
-  if (isAmbientIdentifier(origin, ["globalThis", "self", "window"], analysis)) return true;
-  if (name !== "postMessage") return false;
-  const types = analysis.infer(receiver);
-  return types.has("MessagePort") || types.has("RuntimeWorkerHost");
-}
-
-function isDestructuredTransport(
-  binding: ast.BindingElement,
-  name: TransportName,
-  analysis: ReturnType<typeof inference>,
-): boolean {
-  const pattern = binding.parent;
-  if (!ast.isObjectBindingPattern(pattern) || binding.dotDotDotToken) return false;
-  const owner = pattern.parent;
-  if (!ast.isVariableDeclaration(owner) || !owner.initializer) return false;
-  const property = binding.propertyName ?? binding.name;
-  return (
-    property !== undefined &&
-    (ast.isIdentifier(property) || ast.isStringLiteral(property)) &&
-    isLiveTransportMember(owner.initializer, property.text, name, analysis)
-  );
-}
-
-function isLiveTransportReference(
-  expression: ast.Node,
-  name: TransportName,
-  analysis: ReturnType<typeof inference>,
-): boolean {
-  const target = initializer(analysis, expression);
-  if (isAmbientIdentifier(target, [name], analysis)) return true;
-  if (ast.isIdentifier(target)) {
-    const binding = analysis.declaration(target, target.text);
-    return Boolean(
-      binding && ast.isBindingElement(binding) && isDestructuredTransport(binding, name, analysis),
-    );
-  }
-  const access = member(target);
-  return Boolean(access && isLiveTransportMember(access.receiver, access.name, name, analysis));
-}
-
-function isLiveTransportCall(
-  node: ast.CallExpression | ast.NewExpression,
-  callee: ReturnType<typeof member>,
-  analysis: ReturnType<typeof inference>,
-): boolean {
-  if (ast.isNewExpression(node))
-    return isLiveTransportReference(node.expression, "Worker", analysis);
-  if (
-    callee?.name === "construct" &&
-    isAmbientIdentifier(initializer(analysis, callee.receiver), ["Reflect"], analysis)
-  ) {
-    const constructor = node.arguments[0];
-    return Boolean(constructor && isLiveTransportReference(constructor, "Worker", analysis));
-  }
-  if (callee?.name === "call" || callee?.name === "apply")
-    return isLiveTransportReference(callee.receiver, "postMessage", analysis);
-  return isLiveTransportReference(node.expression, "postMessage", analysis);
 }
 
 function isAuthorityGlobal(node: ast.CallExpression | ast.NewExpression): boolean {

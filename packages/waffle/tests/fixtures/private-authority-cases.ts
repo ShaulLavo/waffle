@@ -267,6 +267,40 @@ export function destructuredOwnedTransport(port: { postMessage(value: number): v
   postMessage(0);
 }
 /** @compileFixture Parsed by the authority guard, never called. */
+export function liveMessageAfterCatch(): void {
+  try {
+    throw new Error("fixture");
+  } catch (postMessage) {
+    if (typeof postMessage === "function") postMessage(1);
+  }
+  postMessage(0);
+}
+/** @compileFixture Parsed by the authority guard, never called. */
+export function reassignedTransportAlias(sender: { postMessage(value: number): void }): void {
+  let scope: { postMessage(value: number): void } = self;
+  void scope;
+  scope = sender;
+  scope.postMessage(0);
+}
+/** @compileFixture Parsed by the authority guard, never called. */
+export function reassignedPortAlias(
+  port: MessagePort | { postMessage(value: number): void },
+  sender: { postMessage(value: number): void },
+): void {
+  let target = port;
+  void target;
+  target = sender;
+  target.postMessage(0);
+}
+/** @compileFixture Parsed by the authority guard, never called. */
+export function liveReflectApply(): void {
+  Reflect.apply(postMessage, self, [0]);
+}
+/** @compileFixture Parsed by the authority guard, never called. */
+export function liveQualifiedSelfMessage(): void {
+  globalThis.self.postMessage(0);
+}
+/** @compileFixture Parsed by the authority guard, never called. */
 export function capturedPortMessage(port: MessagePort): void {
   sendCapturedPort(port, 0);
 }

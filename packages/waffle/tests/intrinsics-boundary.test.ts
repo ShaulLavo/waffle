@@ -391,6 +391,8 @@ describe("private process authority builtin boundary", () => {
       "livePortCall",
       "livePortApply",
       "liveReflectWorker",
+      "liveReflectApply",
+      "liveQualifiedSelfMessage",
       "typeAliasDoesNotShadow",
       "liveTerminalLifetimes",
       "liveTerminalInputs",
@@ -413,9 +415,16 @@ describe("private process authority builtin boundary", () => {
       "capturedPortMessage",
       "ownedTransportMessage",
       "destructuredOwnedTransport",
+      "reassignedTransportAlias",
+      "reassignedPortAlias",
       "indexedTerminalLifetimes",
     ])
       expect(rejected.has(name), name).toBe(false);
+    expect(
+      cases
+        .filter((finding) => finding.scope === "liveMessageAfterCatch")
+        .map((finding) => finding.expression),
+    ).toEqual(["postMessage(0)"]);
     expect(cases.some((finding) => finding.rule === "mutable-getter")).toBe(true);
     expect(cases.some((finding) => finding.rule === "private-iteration")).toBe(true);
     expect(cases.some((finding) => finding.rule === "species")).toBe(true);
