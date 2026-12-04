@@ -121,13 +121,17 @@ export function decodeRootRecord(page: Uint8Array, expected: PhysicalRef): RootR
   if (view.getUint32(0, true) !== ROOT_RECORD_MAGIC) {
     throw new CorruptDiskError("CORRUPT_DISK", "Invalid root record magic");
   }
-  const version = view.getUint32(4, true);
-  if (version !== ROOT_RECORD_VERSION) {
-    throw new CorruptDiskError("UNSUPPORTED_FORMAT", `Unsupported root record version ${version}`);
-  }
+  // The magic, CRC, version and incarnation form the envelope every root record version keeps.
   const incarnation = view.getBigUint64(8, true);
   if (incarnation !== expected.incarnation) {
     throw new CorruptDiskError("CORRUPT_DISK", "Root record incarnation mismatch");
+  }
+  const version = view.getUint32(4, true);
+  if (version === 0) {
+    throw new CorruptDiskError("CORRUPT_DISK", "Root record version 0 is reserved");
+  }
+  if (version !== ROOT_RECORD_VERSION) {
+    throw new CorruptDiskError("UNSUPPORTED_FORMAT", `Unsupported root record version ${version}`);
   }
 
   let pos = 64;

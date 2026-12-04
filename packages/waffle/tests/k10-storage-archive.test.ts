@@ -93,6 +93,26 @@ describe("IndexedDB control schema reaches the page as UNSUPPORTED_FORMAT only w
     ],
     ["non-object record", 7, "IndexedDB adapter control record is malformed"],
     ["missing epoch", { schema: 1 }, "Malformed IndexedDB adapter ownership epoch: undefined"],
+    [
+      "future schema without an epoch",
+      { schema: 2 },
+      "Malformed IndexedDB adapter ownership epoch: undefined",
+    ],
+    [
+      "future schema with an infinite epoch",
+      { schema: 2, epoch: Infinity },
+      "Malformed IndexedDB adapter ownership epoch: Infinity",
+    ],
+    [
+      "schema object whose conversion throws",
+      { schema: { toString: 1 }, epoch: 1 },
+      "Malformed IndexedDB adapter control schema: an object",
+    ],
+    [
+      "epoch object whose conversion throws",
+      { schema: 1, epoch: { toString: 1 } },
+      "Malformed IndexedDB adapter ownership epoch: an object",
+    ],
   ])("%s is a corrupt disk (EIO)", (_label, record, message) => {
     expect(controlReply(record)).toEqual({ id: 1, ok: false, errno: Errno.EIO, message });
   });

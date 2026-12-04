@@ -276,13 +276,13 @@ export function selectSuperblock(
   };
 }
 
+/**
+ * Classify a CRC-valid superblock. Every stable envelope invariant is checked first and fails
+ * CORRUPT_DISK; only a well-formed envelope whose sole difference is a newer major version,
+ * incompatible feature bit or lifecycle code is UNSUPPORTED_FORMAT, which callers may discard.
+ */
 function validateSelectedEnvelope(env: SuperblockEnvelope, expectedUuid?: Uint8Array): void {
-  if (isAllZeroBytes(env.uuid)) {
-    throw new CorruptDiskError("CORRUPT_DISK", "Superblock UUID cannot be all-zero");
-  }
-  if (expectedUuid && !bytesEqual(env.uuid, expectedUuid)) {
-    throw new CorruptDiskError("CORRUPT_DISK", "Superblock UUID does not match workspace");
-  }
+  validateStableEnvelope(env, expectedUuid);
   if (env.majorVersion !== FORMAT_MAJOR_V1) {
     throw new CorruptDiskError(
       "UNSUPPORTED_FORMAT",
@@ -295,32 +295,72 @@ function validateSelectedEnvelope(env: SuperblockEnvelope, expectedUuid?: Uint8A
       `Unsupported incompatible feature mask: 0x${env.incompatFeatures.toString(16)}`,
     );
   }
-  if (env.blockSize !== BLOCK_SIZE || env.extentSize !== EXTENT_SIZE) {
-    throw new CorruptDiskError(
-      "UNSUPPORTED_FORMAT",
-      `Unsupported geometry: block=${env.blockSize}, extent=${env.extentSize}`,
-    );
-  }
-  if (
-    env.lifecycle !== LifecycleState.ACTIVE &&
-    env.lifecycle !== LifecycleState.DELETING &&
-    env.lifecycle !== LifecycleState.DELETED
-  ) {
+  if (!isKnownLifecycle(env.lifecycle)) {
     throw new CorruptDiskError(
       "UNSUPPORTED_FORMAT",
       `Unknown superblock lifecycle state: ${String(env.lifecycle)}`,
     );
   }
+  // Version 1 without unknown features fixes the geometry and the PBN layout.
+  if (env.blockSize !== BLOCK_SIZE || env.extentSize !== EXTENT_SIZE) {
+    throw new CorruptDiskError(
+      "CORRUPT_DISK",
+      `Version 1 superblock has foreign geometry: block=${env.blockSize}, extent=${env.extentSize}`,
+    );
+  }
+  if (env.lifecycle === LifecycleState.ACTIVE) unpackPbn(env.rootRef.pbn);
+}
+
+function isKnownLifecycle(lifecycle: number): boolean {
+  return (
+    lifecycle === LifecycleState.ACTIVE ||
+    lifecycle === LifecycleState.DELETING ||
+    lifecycle === LifecycleState.DELETED
+  );
+}
+
+function isPowerOfTwo(value: number): boolean {
+  return value > 0 && (value & (value - 1)) === 0;
+}
+
+/** Invariants every diskfs version keeps; a violation is damage, never a newer format. */
+function validateStableEnvelope(env: SuperblockEnvelope, expectedUuid?: Uint8Array): void {
+  if (isAllZeroBytes(env.uuid)) {
+    throw new CorruptDiskError("CORRUPT_DISK", "Superblock UUID cannot be all-zero");
+  }
+  if (expectedUuid && !bytesEqual(env.uuid, expectedUuid)) {
+    throw new CorruptDiskError("CORRUPT_DISK", "Superblock UUID does not match workspace");
+  }
+  if (env.majorVersion === 0) {
+    throw new CorruptDiskError("CORRUPT_DISK", "Superblock major version 0 is reserved");
+  }
+  if (
+    !isPowerOfTwo(env.blockSize) ||
+    !isPowerOfTwo(env.extentSize) ||
+    env.extentSize < env.blockSize
+  ) {
+    throw new CorruptDiskError(
+      "CORRUPT_DISK",
+      `Malformed superblock geometry: block=${env.blockSize}, extent=${env.extentSize}`,
+    );
+  }
+  if ((env.lifecycle as number) === 0) {
+    throw new CorruptDiskError("CORRUPT_DISK", "Superblock lifecycle state 0 is reserved");
+  }
+  validateRootBounds(env);
+}
+
+function validateRootBounds(env: SuperblockEnvelope): void {
   if (env.lifecycle === LifecycleState.ACTIVE) {
     if (env.rootRef.pbn === NULL_PBN) {
       throw new CorruptDiskError("CORRUPT_DISK", "ACTIVE superblock has null root reference");
     }
-    unpackPbn(env.rootRef.pbn);
     if (env.rootRef.pbn >= env.highWaterMark) {
       throw new CorruptDiskError("CORRUPT_DISK", "ACTIVE superblock rootRef exceeds highWaterMark");
     }
     return;
   }
+  if (!isKnownLifecycle(env.lifecycle)) return;
   if (env.rootRef.pbn !== 0n || env.rootRef.incarnation !== 0n || env.rootRef.crc !== 0) {
     throw new CorruptDiskError(
       "CORRUPT_DISK",

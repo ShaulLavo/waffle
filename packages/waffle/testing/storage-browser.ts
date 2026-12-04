@@ -94,10 +94,10 @@ interface WorkspaceFixture {
 
 const FUTURE_FORMAT = FORMAT_MAJOR_V1 + 1;
 
-async function publishFutureSuperblock(disk: ExtentDisk): Promise<void> {
+async function publishSuperblock(disk: ExtentDisk, majorVersion: number): Promise<void> {
   try {
     const slot = encodeSuperblockSlot({
-      majorVersion: FUTURE_FORMAT,
+      majorVersion,
       headerLength: SUPERBLOCK_HEADER_LENGTH,
       uuid: crypto.getRandomValues(new Uint8Array(16)),
       commitSequence: 1n,
@@ -116,10 +116,14 @@ async function publishFutureSuperblock(disk: ExtentDisk): Promise<void> {
   }
 }
 
-async function seedUnsupportedDisk(fixture: WorkspaceFixture): Promise<void> {
+/** Publish a CRC-valid superblock that names `majorVersion` over the fixture's volume. */
+async function seedSuperblock(fixture: WorkspaceFixture, majorVersion: number): Promise<void> {
   const { backend, workspace, filesystemWorkerURL } = fixture;
   if (backend === "indexeddb") {
-    await publishFutureSuperblock(await IndexedDbExtentDisk.open({ workspaceId: workspace }));
+    await publishSuperblock(
+      await IndexedDbExtentDisk.open({ workspaceId: workspace }),
+      majorVersion,
+    );
     return;
   }
   const url = new URL(filesystemWorkerURL, location.href);
@@ -129,7 +133,7 @@ async function seedUnsupportedDisk(fixture: WorkspaceFixture): Promise<void> {
   try {
     worker.postMessage({ type: "attach-port", port: port2 }, [port2]);
     const disk = await OpfsExtentDisk.open({ port: port1, dirName: workspace, incarnation: 1 });
-    await publishFutureSuperblock(disk);
+    await publishSuperblock(disk, majorVersion);
   } finally {
     port1.close();
     port2.close();
@@ -144,21 +148,38 @@ function idbRequest<T>(request: IDBRequest<T>): Promise<T> {
   });
 }
 
-/** Replace the IndexedDB adapter's ownership-epoch control record of a formatted volume. */
-async function seedControlRecord(workspace: string, record: unknown): Promise<void> {
-  await (await IndexedDbExtentDisk.open({ workspaceId: workspace })).close();
+/** Run one transaction on a volume's IndexedDB store and return what `body` read. */
+async function withDiskStore<T>(
+  workspace: string,
+  mode: IDBTransactionMode,
+  body: (store: IDBObjectStore) => Promise<T>,
+): Promise<T> {
   const db = await idbRequest(indexedDB.open(workspaceDatabaseName(workspace)));
   try {
-    const tx = db.transaction("disk", "readwrite");
-    tx.objectStore("disk").put(record, ["ctrl", "epoch"]);
-    await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction("disk", mode);
+    const done = new Promise<void>((resolve, reject) => {
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
       tx.onabort = () => reject(tx.error);
     });
+    const result = await body(tx.objectStore("disk"));
+    await done;
+    return result;
   } finally {
     db.close();
   }
+}
+
+/** Replace the IndexedDB adapter's ownership-epoch control record of a formatted volume. */
+async function seedControlRecord(workspace: string, record: unknown): Promise<void> {
+  await (await IndexedDbExtentDisk.open({ workspaceId: workspace })).close();
+  await withDiskStore(workspace, "readwrite", (store) =>
+    idbRequest(store.put(record, ["ctrl", "epoch"])),
+  );
+}
+
+function readControlRecord(workspace: string): Promise<unknown> {
+  return withDiskStore(workspace, "readonly", (store) => idbRequest(store.get(["ctrl", "epoch"])));
 }
 
 /** Start a runtime on the fixture's volume and check the error its filesystem start reports. */
@@ -188,7 +209,7 @@ async function expectStartupError(
 }
 
 /** Damage stays a retryable I/O error: callers offer deletion only for UNSUPPORTED_FORMAT. */
-function expectCorruptControl(message: string): (error: unknown) => void {
+function expectCorrupt(message: string): (error: unknown) => void {
   return (error) => {
     check(
       !(error instanceof VfsError),
@@ -198,11 +219,11 @@ function expectCorruptControl(message: string): (error: unknown) => void {
       isVfsErrnoError(error) && error.errno === Errno.EIO,
       `Expected EIO, got ${String(error)}`,
     );
-    check(error.message === message, `Wrong corrupt-control reason: ${error.message}`);
+    check(error.message === message, `Wrong corrupt-disk reason: ${error.message}`);
   };
 }
 
-function expectUnsupportedControl(message: string): (error: unknown) => void {
+function expectUnsupported(message: string): (error: unknown) => void {
   return (error) => {
     check(
       error instanceof VfsError && error.code === "UNSUPPORTED_FORMAT",
@@ -363,6 +384,48 @@ function firstMessage<T>(channel: BroadcastChannel, ms: number): Promise<T | und
   });
 }
 
+/** IndexedDB control records: only a well-formed future schema reports UNSUPPORTED_FORMAT. */
+function controlRecordCases(): readonly WorkspaceCase[] {
+  const corrupt = "an I/O error, never UNSUPPORTED_FORMAT";
+  const table: readonly [string, unknown, (error: unknown) => void][] = [
+    [
+      `a control record without a schema as ${corrupt}`,
+      { epoch: 1 },
+      expectCorrupt("Malformed IndexedDB adapter control schema: undefined"),
+    ],
+    [
+      `a non-numeric control schema as ${corrupt}`,
+      { schema: "1", epoch: 1 },
+      expectCorrupt("Malformed IndexedDB adapter control schema: 1"),
+    ],
+    [
+      `a future control schema without an epoch as ${corrupt}`,
+      { schema: 2 },
+      expectCorrupt("Malformed IndexedDB adapter ownership epoch: undefined"),
+    ],
+    [
+      `a future control schema with an infinite epoch as ${corrupt}`,
+      { schema: 2, epoch: Infinity },
+      expectCorrupt("Malformed IndexedDB adapter ownership epoch: Infinity"),
+    ],
+    [
+      "a future control schema as UNSUPPORTED_FORMAT",
+      { schema: 2, epoch: 1 },
+      expectUnsupported("Unknown IndexedDB adapter control schema: 2"),
+    ],
+  ];
+  return table.map(([what, record, inspect]) => ({
+    label: `reports ${what}`,
+    workspaces: 1,
+    backends: ["indexeddb"],
+    async run(_open, _measure, fixture) {
+      const disk = fixture(0);
+      await seedControlRecord(disk.workspace, record);
+      await expectStartupError(disk, inspect);
+    },
+  }));
+}
+
 const workspaceCases: readonly WorkspaceCase[] = [
   {
     label: "root starts through native channels after MessageChannel is replaced",
@@ -412,55 +475,39 @@ const workspaceCases: readonly WorkspaceCase[] = [
     workspaces: 1,
     async run(_open, _measure, fixture) {
       const disk = fixture(0);
-      await seedUnsupportedDisk(disk);
-      await expectStartupError(disk, (error) => {
-        check(
-          error instanceof VfsError && error.code === "UNSUPPORTED_FORMAT",
-          `Expected VfsError UNSUPPORTED_FORMAT, got ${String(error)}`,
-        );
-        check(
-          error.message === `Unsupported diskfs major version: ${FUTURE_FORMAT}`,
-          `Wrong unsupported-format reason: ${error.message}`,
-        );
-      });
-    },
-  },
-  {
-    label: "reports a control record without a schema as an I/O error, never UNSUPPORTED_FORMAT",
-    workspaces: 1,
-    backends: ["indexeddb"],
-    async run(_open, _measure, fixture) {
-      const disk = fixture(0);
-      await seedControlRecord(disk.workspace, { epoch: 1 });
+      await seedSuperblock(disk, FUTURE_FORMAT);
       await expectStartupError(
         disk,
-        expectCorruptControl("Malformed IndexedDB adapter control schema: undefined"),
+        expectUnsupported(`Unsupported diskfs major version: ${FUTURE_FORMAT}`),
       );
     },
   },
   {
-    label: "reports a non-numeric control schema as an I/O error, never UNSUPPORTED_FORMAT",
+    label: "reports a reserved diskfs major version as an I/O error, never UNSUPPORTED_FORMAT",
     workspaces: 1,
-    backends: ["indexeddb"],
     async run(_open, _measure, fixture) {
       const disk = fixture(0);
-      await seedControlRecord(disk.workspace, { schema: "1", epoch: 1 });
-      await expectStartupError(
-        disk,
-        expectCorruptControl("Malformed IndexedDB adapter control schema: 1"),
-      );
+      await seedSuperblock(disk, 0);
+      await expectStartupError(disk, expectCorrupt("Superblock major version 0 is reserved"));
     },
   },
+  ...controlRecordCases(),
   {
-    label: "reports a future control schema as UNSUPPORTED_FORMAT",
+    label: "refuses to advance an exhausted ownership epoch and leaves the record as it was",
     workspaces: 1,
     backends: ["indexeddb"],
     async run(_open, _measure, fixture) {
       const disk = fixture(0);
-      await seedControlRecord(disk.workspace, { schema: 2, epoch: 1 });
+      const record = { schema: 1, epoch: Number.MAX_SAFE_INTEGER };
+      await seedControlRecord(disk.workspace, record);
       await expectStartupError(
         disk,
-        expectUnsupportedControl("Unknown IndexedDB adapter control schema: 2"),
+        expectCorrupt("IndexedDB adapter ownership epoch is exhausted"),
+      );
+      const stored = (await readControlRecord(disk.workspace)) as typeof record;
+      check(
+        stored.schema === record.schema && stored.epoch === record.epoch,
+        `The refused open rewrote the control record: ${JSON.stringify(stored)}`,
       );
     },
   },

@@ -18,10 +18,18 @@ interface EpochControlRecord {
   readonly epoch: number;
 }
 
+/** A control-record field for a diagnostic: primitives verbatim, never a value's own code. */
+function describeField(value: unknown): string {
+  if (value === null || (typeof value !== "object" && typeof value !== "function")) {
+    return String(value);
+  }
+  return typeof value === "function" ? "a function" : "an object";
+}
+
 /**
- * Validates the stored ownership-epoch control record. Only a well-formed schema number this
- * build does not know is UNSUPPORTED_FORMAT; a missing or malformed record is CORRUPT_DISK, so
- * damage is never reported as a format the caller may discard and start over from.
+ * Validates the stored ownership-epoch control record. Only a record whose every stable field is
+ * well formed and whose schema is newer than this build is UNSUPPORTED_FORMAT; anything malformed
+ * is CORRUPT_DISK, so damage is never reported as a format the caller may discard.
  */
 export function decodeEpochControl(raw: unknown): EpochControlRecord {
   if (typeof raw !== "object" || raw === null) {
@@ -31,7 +39,13 @@ export function decodeEpochControl(raw: unknown): EpochControlRecord {
   if (!Number.isSafeInteger(schema) || (schema as number) < ADAPTER_SCHEMA_V1) {
     throw new CorruptDiskError(
       "CORRUPT_DISK",
-      `Malformed IndexedDB adapter control schema: ${String(schema)}`,
+      `Malformed IndexedDB adapter control schema: ${describeField(schema)}`,
+    );
+  }
+  if (!Number.isSafeInteger(epoch) || (epoch as number) < 1) {
+    throw new CorruptDiskError(
+      "CORRUPT_DISK",
+      `Malformed IndexedDB adapter ownership epoch: ${describeField(epoch)}`,
     );
   }
   if (schema !== ADAPTER_SCHEMA_V1) {
@@ -40,13 +54,43 @@ export function decodeEpochControl(raw: unknown): EpochControlRecord {
       `Unknown IndexedDB adapter control schema: ${String(schema)}`,
     );
   }
-  if (!Number.isSafeInteger(epoch) || (epoch as number) < 1) {
-    throw new CorruptDiskError(
-      "CORRUPT_DISK",
-      `Malformed IndexedDB adapter ownership epoch: ${String(epoch)}`,
-    );
-  }
   return { schema, epoch: epoch as number };
+}
+
+/** The epoch the next owner records over `raw`, the stored control record or undefined. */
+function nextOwnerEpoch(raw: unknown): number {
+  const previous = raw === undefined ? 0 : decodeEpochControl(raw).epoch;
+  const next = previous + 1;
+  if (!Number.isSafeInteger(next)) {
+    throw new CorruptDiskError("CORRUPT_DISK", "IndexedDB adapter ownership epoch is exhausted");
+  }
+  return next;
+}
+
+/** Fence the ownership epoch from the stored control record, or abort the transaction. */
+function advanceOwnerEpoch(
+  store: IDBObjectStore,
+  raw: unknown,
+  create: boolean,
+  setResult: (epoch: number) => void,
+  abortWith: (err: Error) => void,
+): void {
+  if (raw === undefined && !create) {
+    abortWith(new VfsErrnoError(Errno.ENOENT, "IndexedDB workspace does not exist"));
+    return;
+  }
+  let nextEpoch: number;
+  try {
+    nextEpoch = nextOwnerEpoch(raw);
+  } catch (error) {
+    abortWith(error as Error);
+    return;
+  }
+  store.put({ schema: ADAPTER_SCHEMA_V1, epoch: nextEpoch } satisfies EpochControlRecord, [
+    "ctrl",
+    "epoch",
+  ]);
+  setResult(nextEpoch);
 }
 
 function abortReason(signal: AbortSignal, fallback: string): Error {
@@ -523,26 +567,8 @@ function fenceOwnerEpoch(db: IDBDatabase, create: boolean, signal?: AbortSignal)
     "strict",
     (store, setResult, abortWith) => {
       const req = store.get(["ctrl", "epoch"]);
-      req.onsuccess = () => {
-        const raw: unknown = req.result;
-        if (raw === undefined && !create) {
-          abortWith(new VfsErrnoError(Errno.ENOENT, "IndexedDB workspace does not exist"));
-          return;
-        }
-        let previousEpoch = 0;
-        try {
-          if (raw !== undefined) previousEpoch = decodeEpochControl(raw).epoch;
-        } catch (error) {
-          abortWith(error as Error);
-          return;
-        }
-        const nextEpoch = previousEpoch + 1;
-        store.put({ schema: ADAPTER_SCHEMA_V1, epoch: nextEpoch } satisfies EpochControlRecord, [
-          "ctrl",
-          "epoch",
-        ]);
-        setResult(nextEpoch);
-      };
+      req.onsuccess = () =>
+        advanceOwnerEpoch(store, req.result as unknown, create, setResult, abortWith);
     },
     signal,
   );
