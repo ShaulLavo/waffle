@@ -1244,9 +1244,9 @@ function stuckTransports(options: { first?: number; later?: () => WebTransportLi
   };
 }
 
-test("a connector keeps at most one retired transport open while a stream write never settles", async () => {
-  // Each cycle ends an opening connect while its header write is held, which retires its session.
-  // The next session waits for that transport within its probe deadline, then falls back.
+test("closing a transport with a held write falls back before discovery", async () => {
+  // Aborting a connect leaves its transport closing until the stream abort reaches its sink.
+  // Subsequent callers fall back without starting discovery or waiting for the close.
   const relay = stuckTransports();
   const run = fixture(relay.factory);
   for (let cycle = 0; cycle < 3; cycle++) {
@@ -1263,227 +1263,137 @@ test("a connector keeps at most one retired transport open while a stream write 
     if (held) abort.abort(new Error("caller stopped"));
     await opening.catch(() => {});
   }
-  expect({ peak: relay.peak(), websockets: run.sockets() }).toEqual({ peak: 1, websockets: 2 });
+  expect({ peak: relay.peak(), discoveries: run.discoveries(), websockets: run.sockets() }).toEqual(
+    {
+      peak: 1,
+      discoveries: 1,
+      websockets: 2,
+    },
+  );
   relay.release();
   await microtasks(20);
   expect(relay.open()).toBe(0);
   expect(relay.order).toEqual(["stream abort", "transport close"]);
-  // The retired transport outlived the cleanup deadline, so the relay reports that debt.
-  await expect(run.relay.close()).rejects.toThrow("cleanup");
+  await run.relay.close();
 }, 20000);
 
-function cachedAllocation(replacement: WebTransportFactory) {
+function allocationLimitedSession() {
   const warm = mockStream();
   const allocating = Promise.withResolvers<void>();
   const allocation = Promise.withResolvers<ReturnType<typeof mockStream>>();
   const closed = Promise.withResolvers<{ closeCode: number; reason: string }>();
-  let transports = 0;
-  let closes = 0;
   let allocations = 0;
-  const run = fixture((url, options) => {
-    transports++;
-    if (transports > 1) return replacement(url, options);
-    return {
-      ready: Promise.resolve(),
-      closed: closed.promise,
-      createBidirectionalStream() {
-        if (++allocations === 1) return Promise.resolve(warm);
-        allocating.resolve();
-        return allocation.promise;
-      },
-      close() {
-        closes++;
-      },
-    };
-  });
-  const connect = () => run.relay.connect(target, new AbortController().signal);
+  let closes = 0;
+  const transport: WebTransportLike = {
+    ready: Promise.resolve(),
+    closed: closed.promise,
+    createBidirectionalStream() {
+      allocations++;
+      if (allocations === 1) return Promise.resolve(warm);
+      if (allocations !== 2) return Promise.resolve(mockStream());
+      allocating.resolve();
+      return allocation.promise;
+    },
+    close() {
+      closes++;
+    },
+  };
   return {
-    ...run,
-    connect,
     warm,
     allocating: allocating.promise,
     allocation,
     closed,
-    transports: () => transports,
     closes: () => closes,
+    transport,
   };
 }
 
-test("a cached allocation failure retries before the closed notification arrives", async () => {
-  const replacement = controlledSession();
-  const run = cachedAllocation(replacement.factory);
+function cachedAllocation(replacement: WebTransportFactory) {
+  const cached = allocationLimitedSession();
+  let transports = 0;
+  const run = fixture((url, options) =>
+    ++transports === 1 ? cached.transport : replacement(url, options),
+  );
+  const connect = () => run.relay.connect(target, new AbortController().signal);
+  return { ...run, ...cached, connect, transports: () => transports };
+}
+
+const idleClose = { closeCode: 2, reason: "session-idle" };
+const cleanupClose = { closeCode: 0, reason: "cleanup" };
+
+test("a cached allocation failure falls back once in either close notification order", async () => {
+  for (const closeFirst of [true, false]) {
+    const replacement = controlledSession();
+    const run = cachedAllocation(replacement.factory);
+    const reject = () =>
+      run.allocation.reject(new Error("cached session stopped allocating streams"));
+    const close = () => run.closed.resolve(idleClose);
+    try {
+      await (await run.connect()).writable.abort();
+      const raced = run.connect();
+      await run.allocating;
+      if (closeFirst) close();
+      else reject();
+      await nextTurn();
+      if (closeFirst) reject();
+      else close();
+      await raced;
+      const afterRace = run.relay.carrier;
+      await run.connect();
+      expect({
+        closeFirst,
+        afterRace,
+        next: run.relay.carrier,
+        transports: run.transports(),
+        sockets: run.sockets(),
+        headers: replacement.state.headers,
+      }).toEqual({
+        closeFirst,
+        afterRace: "websocket",
+        next: "webtransport",
+        transports: 2,
+        sockets: 1,
+        headers: 1,
+      });
+    } finally {
+      run.closed.resolve(cleanupClose);
+      await run.relay.close();
+    }
+  }
+});
+
+test("a full draining slot keeps the next session selectable and preserves both streams", async () => {
+  const second = allocationLimitedSession();
+  const run = cachedAllocation(() => second.transport);
   try {
-    await (await run.connect()).writable.abort();
-    const raced = run.connect();
+    const first = (await run.connect()).readable.getReader();
+    const retireFirst = run.connect();
     await run.allocating;
-    run.allocation.reject(new Error("cached session stopped allocating streams"));
-    await nextTurn();
-    run.closed.resolve({ closeCode: 2, reason: "session-idle" });
-    await raced;
-    const afterRace = run.relay.carrier;
+    run.allocation.reject(new Error("first session ran out of stream credit"));
+    await retireFirst;
+    expect(run.relay.carrier).toBe("websocket");
+
+    const next = (await run.connect()).readable.getReader();
+    const retireSecond = run.connect();
+    await second.allocating;
+    second.allocation.reject(new Error("second session ran out of stream credit"));
+    await retireSecond;
+    expect(run.relay.carrier).toBe("websocket");
     await run.connect();
-    expect({
-      afterRace,
-      next: run.relay.carrier,
-      transports: run.transports(),
-      sockets: run.sockets(),
-    }).toEqual({
-      afterRace: "webtransport",
-      next: "webtransport",
-      transports: 2,
-      sockets: 0,
-    });
-    expect(replacement.state.headers).toBe(2);
-  } finally {
-    run.closed.resolve({ closeCode: 0, reason: "cleanup" });
-    await run.relay.close();
-  }
-});
-
-test("a cached allocation failure lets the established connection drain before retrying", async () => {
-  const replacement = controlledSession();
-  const run = cachedAllocation(replacement.factory);
-  try {
-    const first = await run.connect();
-    const reader = first.readable.getReader();
-    let streamError: unknown;
-    void reader.closed.catch((error: unknown) => {
-      streamError = error;
-    });
-    const raced = run.connect();
-    void raced.catch(ignoreOutcome);
-    await run.allocating;
-    run.allocation.reject(new Error("stream credit exhausted"));
-    await nextTurn();
-
-    expect(streamError).toBeUndefined();
-    expect(run.closes()).toBe(0);
-    run.warm.output().enqueue(Uint8Array.of(0, 0, 0, 0, 1, 42));
-    expect((await reader.read()).value).toEqual(Uint8Array.of(42));
-    expect(run.transports()).toBe(1);
-
-    await reader.cancel();
-    await raced;
-    expect({
-      carrier: run.relay.carrier,
-      transports: run.transports(),
-      sockets: run.sockets(),
-    }).toEqual({
-      carrier: "webtransport",
-      transports: 2,
-      sockets: 0,
-    });
-    expect(replacement.state.headers).toBe(1);
-    expect(run.closes()).toBe(1);
-  } finally {
-    run.closed.resolve({ closeCode: 0, reason: "cleanup" });
-    await run.relay.close();
-  }
-});
-
-test("a timed-out waiter leaves the draining transport and the replacement probe intact", async () => {
-  const replacement = controlledSession();
-  const run = cachedAllocation(replacement.factory);
-  const clock = spyOn(globalThis, "setTimeout");
-  try {
-    const first = await run.connect();
-    const reader = first.readable.getReader();
-    const raced = run.connect();
-    void raced.catch(ignoreOutcome);
-    await run.allocating;
-    run.allocation.reject(new Error("stream credit exhausted"));
-    await nextTurn();
-    expect(run.discoveries()).toBe(2);
-
-    const firstCall = clock.mock.calls.length;
-    const sharedWaiter = run.connect();
-    void sharedWaiter.catch(ignoreOutcome);
-    await nextTurn();
-    const fire = clock.mock.calls.slice(firstCall).find(([, ms]) => ms === 3000)?.[0];
-    if (typeof fire !== "function") throw new Error("missing the waiting connect's probe timer");
-    fire();
-    await sharedWaiter;
-    const raceState = await Promise.race([
-      raced.then(() => "connected"),
-      nextTurn().then(() => "waiting"),
-    ]);
-    expect(raceState).toBe("waiting");
-    expect({
-      carrier: run.relay.carrier,
-      transports: run.transports(),
-      sockets: run.sockets(),
-    }).toEqual({
-      carrier: "websocket",
-      transports: 1,
-      sockets: 1,
-    });
-
-    run.warm.output().enqueue(Uint8Array.of(0, 0, 0, 0, 1, 42));
-    expect((await reader.read()).value).toEqual(Uint8Array.of(42));
-    expect(run.closes()).toBe(0);
-    await reader.cancel();
-    await raced;
     expect(run.relay.carrier).toBe("webtransport");
     expect(run.transports()).toBe(2);
-  } finally {
-    clock.mockRestore();
-    run.closed.resolve({ closeCode: 0, reason: "cleanup" });
-    await run.relay.close();
-  }
-});
 
-test("a replacement cut short by the original probe deadline leaves WebTransport enabled", async () => {
-  const entered = Promise.withResolvers<void>();
-  const hung = hangingSession("stream");
-  let replacements = 0;
-  const run = cachedAllocation((url, options) => {
-    if (++replacements > 1) return session(mockStream());
-    const held = hung.factory(url, options);
-    return {
-      ...held,
-      createBidirectionalStream() {
-        entered.resolve();
-        return held.createBidirectionalStream();
-      },
-    };
-  });
-  const clock = spyOn(globalThis, "setTimeout");
-  try {
-    await (await run.connect()).writable.abort();
-    const firstCall = clock.mock.calls.length;
-    const raced = run.connect();
-    await run.allocating;
-    run.closed.resolve({ closeCode: 2, reason: "session-idle" });
-    await Promise.race([
-      entered.promise,
-      raced.then(() => {
-        throw new Error("never tried a replacement");
-      }),
-    ]);
-    const probes = clock.mock.calls.slice(firstCall).filter(([, ms]) => ms === 3000);
-    expect(probes).toHaveLength(1);
-    const fire = probes[0]?.[0];
-    if (typeof fire !== "function") throw new Error("missing original probe timer");
-    fire();
-    await raced;
-    const expired = run.relay.carrier;
-    await run.connect();
-    expect({
-      expired,
-      next: run.relay.carrier,
-      transports: run.transports(),
-      sockets: run.sockets(),
-      closes: hung.record.closes,
-    }).toEqual({
-      expired: "websocket",
-      next: "webtransport",
-      transports: 3,
-      sockets: 1,
-      closes: 1,
-    });
+    run.warm.output().enqueue(Uint8Array.of(0, 0, 0, 0, 1, 42));
+    second.warm.output().enqueue(Uint8Array.of(0, 0, 0, 0, 1, 43));
+    expect((await first.read()).value).toEqual(Uint8Array.of(42));
+    expect((await next.read()).value).toEqual(Uint8Array.of(43));
+    expect([run.closes(), second.closes()]).toEqual([0, 0]);
+    await first.cancel();
+    await nextTurn();
+    expect([run.closes(), second.closes()]).toEqual([1, 0]);
   } finally {
-    clock.mockRestore();
-    run.closed.resolve({ closeCode: 0, reason: "cleanup" });
+    run.closed.resolve(cleanupClose);
+    second.closed.resolve(cleanupClose);
     await run.relay.close();
   }
 });
@@ -1512,9 +1422,9 @@ test("a fresh session allocation failure starts the WebTransport cooldown", asyn
   }
 });
 
-test("a reconnect blocked by the retired transport leaves WebTransport on for the next connect", async () => {
-  // Waiting for the connector's own retired transport is local congestion: only the blocked
-  // attempt falls back (or fails without WebSocket), and no WebTransport cooldown starts.
+test("a connect during close dispatch leaves WebTransport on for the next connect", async () => {
+  // Closing the selectable transport is local congestion. Only this attempt falls back or fails,
+  // and later connects still try WebTransport.
   const outcomes: Record<string, unknown> = {};
   for (const carriers of [undefined, ["webtransport"] as const]) {
     const relay = stuckTransports({ later: () => session(mockStream()) });
@@ -1582,4 +1492,79 @@ test("a transport close that throws leaves the relay close rejected", async () =
   await run.relay.connect(target, new AbortController().signal);
   await expect(run.relay.close()).rejects.toThrow();
   expect(relay.order).toEqual(["stream abort", "transport close"]);
+});
+
+test("a draining connection does not make new connects fall back", async () => {
+  const replacement = controlledSession();
+  const run = cachedAllocation(replacement.factory);
+  const clock = spyOn(globalThis, "setTimeout");
+  const cleared = spyOn(globalThis, "clearTimeout");
+  const oldClose = spyOn(run.closed.promise, "then");
+  let expiredProbes = 0;
+  const probe = async (rejectAllocation = false) => {
+    const start = clock.mock.calls.length;
+    const opening = run.connect();
+    void opening.catch(ignoreOutcome);
+    if (rejectAllocation) {
+      await run.allocating;
+      run.allocation.reject(new Error("stream credit exhausted"));
+    }
+    await nextTurn();
+
+    const index = clock.mock.calls.findIndex(([, ms], i) => i >= start && ms === 3000);
+    const fire = clock.mock.calls[index]?.[0];
+    if (typeof fire !== "function") throw new Error("missing probe timer");
+    const handle = clock.mock.results[index]?.value;
+    if (!cleared.mock.calls.some(([timer]) => timer === handle)) {
+      expiredProbes++;
+      fire();
+    }
+    const stream = await opening;
+    const carrier = run.relay.carrier;
+    await stream.writable.abort();
+    return carrier;
+  };
+  try {
+    const first = await run.connect();
+    const reader = first.readable.getReader();
+    void reader.closed.catch(ignoreOutcome);
+    const oldCloseCallbacks = oldClose.mock.calls.length;
+    const outcomes = [];
+    for (const rejectAllocation of [true, false, false, false]) {
+      outcomes.push(await probe(rejectAllocation));
+      run.warm.output().enqueue(Uint8Array.of(0, 0, 0, 0, 1, 42));
+      expect((await reader.read()).value).toEqual(Uint8Array.of(42));
+      expect(run.closes()).toBe(0);
+      expect(oldClose.mock.calls).toHaveLength(oldCloseCallbacks);
+    }
+    await reader.cancel();
+    const recovered = await run.connect();
+    const afterDrain = run.relay.carrier;
+    await recovered.writable.abort();
+    expect({
+      outcomes,
+      afterDrain,
+      discoveryCalls: run.discoveries(),
+      transports: run.transports(),
+      replacementHeaders: replacement.state.headers,
+      sockets: run.sockets(),
+      retiredCloses: run.closes(),
+      expiredProbes,
+    }).toEqual({
+      outcomes: ["websocket", "webtransport", "webtransport", "webtransport"],
+      afterDrain: "webtransport",
+      discoveryCalls: 2,
+      transports: 2,
+      replacementHeaders: 4,
+      sockets: 1,
+      retiredCloses: 1,
+      expiredProbes: 0,
+    });
+  } finally {
+    clock.mockRestore();
+    cleared.mockRestore();
+    oldClose.mockRestore();
+    run.closed.resolve(cleanupClose);
+    await run.relay.close();
+  }
 });

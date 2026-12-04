@@ -32,7 +32,7 @@ export type WebTransportFactory = (
 ) => WebTransportLike;
 export class WebTransportAttemptError extends Error {
   /**
-   * `cooldown` is false when the attempt did not have a full probe on its own session.
+   * Only a failed probe on a session created for this connect can start cooldown.
    */
   constructor(
     readonly retryable: boolean,
@@ -54,20 +54,11 @@ interface ConnectOptions {
 
 const PROBE_MS = 3000;
 
-class ReusedSessionAttemptError extends WebTransportAttemptError {
-  constructor() {
-    super(true, false);
-  }
-}
-
 interface SessionHost {
   readonly revocation: AbortSignal;
   discover(signal: AbortSignal): ReturnType<typeof discover>;
   construct: WebTransportFactory;
-  retired(session: SharedSession): void;
-  /** Resolves when the previous transport has dispatched its close. */
-  closing(): Promise<void> | undefined;
-  holdRetired(session: SharedSession, dispatched: Promise<void>): void;
+  closed(session: SharedSession): void;
   ownCleanup(receipt: Promise<void>, terminal?: boolean): void;
 }
 interface Lease {
@@ -80,16 +71,14 @@ interface Lease {
 /**
  * Owns one WebTransport session shared by many connects. Reservations are taken synchronously
  * when a connect selects the session and are held until that connect fails or its connection
- * closes. A retired session keeps its reservations until they finish. `ended` aborts only when
- * the session closes, and the transport, whenever it exists, is closed exactly once.
+ * closes. Retirement preserves those reservations. `ended` aborts when the session closes.
  */
 class SharedSession {
   private reservations = 0;
   private transport: WebTransportLike | undefined;
   private readonly ending = new AbortController();
   private readonly aborts = new Set<Promise<void>>();
-  private closeDispatched: ReturnType<typeof Promise.withResolvers<void>> | undefined;
-  private waitingForRetired = false;
+  private draining = false;
   /** The ready transport; rejects if creation fails or the session closes first. */
   readonly created: Promise<WebTransportLike>;
   constructor(private readonly host: SessionHost) {
@@ -101,11 +90,12 @@ class SharedSession {
     host.ownCleanup(this.created.then(ignore, ignore), false);
   }
   get usable(): boolean {
-    return !this.ending.signal.aborted && !this.closeDispatched;
+    return !this.ending.signal.aborted;
   }
-  /** True when creation ended while it waited for the connector's retired transport. */
-  get blockedByRetired(): boolean {
-    return this.waitingForRetired;
+  retire(): boolean {
+    if (!this.transport) return false;
+    this.draining = true;
+    return true;
   }
   /** Aborts when the session starts closing, for whatever reason. */
   get ended(): AbortSignal {
@@ -121,7 +111,7 @@ class SharedSession {
         if (!held) return;
         held = false;
         this.reservations--;
-        if (!this.reservations && (closeIfIdle || this.closeDispatched)) this.close();
+        if (!this.reservations && (closeIfIdle || this.draining)) this.close();
       },
     };
   }
@@ -130,39 +120,16 @@ class SharedSession {
     this.aborts.add(handoff);
     void handoff.then(ignore, ignore).then(() => this.aborts.delete(handoff));
   }
-  /** Stop selecting this session while its existing streams drain. */
-  retire(): void {
-    if (!this.usable || !this.transport) return;
-    this.holdTransport();
-    this.host.retired(this);
-    if (!this.reservations) this.close();
-  }
-  private holdTransport(): ReturnType<typeof Promise.withResolvers<void>> {
-    if (this.closeDispatched) return this.closeDispatched;
-    const gate = Promise.withResolvers<void>();
-    this.closeDispatched = gate;
-    this.host.holdRetired(this, gate.promise);
-    return gate;
-  }
   /** The only close path. Later calls find the session already ended and do nothing. */
   close(): void {
     if (this.ending.signal.aborted) return;
     this.ending.abort(new RelayConnectError("ECONNRESET"));
-    this.host.retired(this);
     if (this.transport) this.shut(this.transport);
+    else this.host.closed(this);
   }
   private async create(signal: AbortSignal): Promise<WebTransportLike> {
     try {
       const config = await this.host.discover(signal);
-      signal.throwIfAborted();
-      // A connector keeps one transport. This session waits for the retired transport's
-      // leases and close dispatch within its probe deadline.
-      const closing = this.host.closing();
-      if (closing) {
-        this.waitingForRetired = true;
-        await cancellable(closing, signal);
-        this.waitingForRetired = false;
-      }
       signal.throwIfAborted();
       const transport = this.adopt(this.host.construct(config.url, config.options));
       // Even when the session already ended, `cancellable` observes readiness so a rejection of a
@@ -192,21 +159,17 @@ class SharedSession {
    * Closes the transport only once every stream abort already started has reached its sink.
    * Chromium needs that order: an abort with a write in flight waits for that write, and if the
    * WebTransport closed meanwhile, the late abort calls WebTransport::ResetStream on the released
-   * connection, which Chromium does not handle (seen through 156). No timer bypasses that wait. An abort that never
-   * reaches its sink leaves this transport open, and the next session waits for it before it
-   * creates its own, so a connector never holds more than one. Callers waiting on cleanup are
-   * bounded separately by `ownCleanup`'s deadline and see the debt. A failed `close()` stays
-   * visible as unsettled cleanup; the transport's `closed` rejection is terminal.
+   * connection, which Chromium does not handle (seen through 156). The closing transport keeps
+   * its slot until dispatch. `ownCleanup` reports unsettled cleanup under its own deadline.
    */
   private shut(transport: WebTransportLike): void {
-    const gate = this.holdTransport();
     const handedOff = Promise.allSettled(Array.from(this.aborts)).then(ignore);
     this.host.ownCleanup(
       handedOff.then(() => {
         try {
           transport.close({ closeCode: 0, reason: "cleanup" });
         } finally {
-          gate.resolve();
+          this.host.closed(this);
         }
         return transport.closed.then(ignore, ignore);
       }),
@@ -216,7 +179,7 @@ class SharedSession {
 
 export class WebTransportCarrier {
   private current: SharedSession | undefined;
-  private retiring: { session: SharedSession; dispatched: Promise<void> } | undefined;
+  private retired: SharedSession | undefined;
   private readonly revocation = new AbortController();
   private readonly receipts = new Set<Promise<void>>();
   constructor(
@@ -233,9 +196,8 @@ export class WebTransportCarrier {
   }
   revoke(): void {
     this.revocation.abort(new RelayConnectError("EACCES"));
-    const retired = this.retiring?.session;
     this.current?.close();
-    retired?.close();
+    this.retired?.close();
   }
   async close(): Promise<void> {
     this.revoke();
@@ -250,32 +212,6 @@ export class WebTransportCarrier {
     const timeout = new AbortController();
     const timer = setTimeout(() => timeout.abort(new RelayConnectError("ENETUNREACH")), PROBE_MS);
     const signal = AbortSignal.any([options.signal, timeout.signal]);
-    const endProbe = () => clearTimeout(timer);
-    try {
-      return await this.connectOnSession(options, signal, endProbe, finish, "initial").catch(
-        (error: unknown) => {
-          if (!(error instanceof ReusedSessionAttemptError)) throw error;
-          options.signal.throwIfAborted();
-          if (signal.aborted) throw error;
-          // Retry once under the original probe deadline. Acquire still waits for retired cleanup.
-          return this.connectOnSession(options, signal, endProbe, finish, "replacement");
-        },
-      );
-    } catch (error) {
-      finish();
-      throw error;
-    } finally {
-      clearTimeout(timer);
-    }
-  }
-
-  private async connectOnSession(
-    options: ConnectOptions,
-    signal: AbortSignal,
-    endProbe: () => void,
-    finish: () => void,
-    attempt: "initial" | "replacement",
-  ): Promise<TcpStream> {
     let lease: Lease | undefined;
     let channel: ByteChannel | undefined;
     let framed: StreamTransport | undefined;
@@ -313,7 +249,7 @@ export class WebTransportCarrier {
       // The probe deadline bounds carrier setup only. Once the header is handed off, the relay
       // owns the target dial, admission is ambiguous and this connect must never replay, so only
       // the caller's connect deadline applies.
-      endProbe();
+      clearTimeout(timer);
       admitted = true;
       await cancellable(
         channel.write(
@@ -353,32 +289,38 @@ export class WebTransportCarrier {
       return client.stream;
     } catch (error) {
       if (framed) this.ownCleanup(framed.reset(3));
-      // A stream without a final reply closes the session if it is the last reservation.
-      lease?.release(!replied);
+      const failedReuse =
+        lease?.createdForConnect === false && !admitted && !options.signal.aborted;
+      // A failed reused setup falls back once. A full draining slot leaves this session selectable.
+      if (
+        lease &&
+        failedReuse &&
+        !this.retired &&
+        this.current === lease.session &&
+        lease.session.retire()
+      ) {
+        this.retired = lease.session;
+        this.current = undefined;
+      }
+      lease?.release(!replied && !failedReuse);
+      finish();
       if (options.signal.aborted) throw options.signal.reason;
       if (replied) throw error;
-      if (admitted) throw new WebTransportAttemptError(false);
-      if (lease && !lease.createdForConnect) {
-        // Existing leases drain before a replacement can construct a transport. A replacement
-        // waiting for the slot has no transport to retire, so its other waiters keep probing.
-        lease.session.retire();
-        throw new ReusedSessionAttemptError();
-      }
-      // Only the connect that creates a session can start cooldown. Waiting for a retired
-      // transport or hitting the inherited deadline on a replacement leaves the probe inconclusive.
-      const cooldown =
-        lease?.createdForConnect === true &&
-        !lease.session.blockedByRetired &&
-        !(attempt === "replacement" && signal.aborted);
-      throw new WebTransportAttemptError(true, cooldown);
+      throw new WebTransportAttemptError(!admitted, lease?.createdForConnect === true);
     } finally {
+      clearTimeout(timer);
       if (resetOnEnd) lease?.session.ended.removeEventListener("abort", resetOnEnd);
     }
   }
   /** Selects the shared session, creating one if none is usable, and reserves it at once. */
   private acquire(token: string): Lease {
     if (this.revocation.signal.aborted) throw new RelayConnectError("EACCES");
-    if (this.current?.usable) return this.current.reserve(false);
+    if (this.current) {
+      // A close already in progress holds the selectable slot through abort handoff. Fall back
+      // before discovery so the connect never subscribes to cleanup.
+      if (!this.current.usable) throw new WebTransportAttemptError(true, false);
+      return this.current.reserve(false);
+    }
     this.current = new SharedSession(this.host(token));
     return this.current.reserve(true);
   }
@@ -387,15 +329,9 @@ export class WebTransportCarrier {
       revocation: this.revocation.signal,
       discover: (signal) => discover(this.options.endpoint, token, this.options.fetch, signal),
       construct: this.options.factory ?? browserFactory,
-      retired: (session) => {
+      closed: (session) => {
         if (this.current === session) this.current = undefined;
-      },
-      closing: () => this.retiring?.dispatched,
-      holdRetired: (session, dispatched) => {
-        this.retiring = { session, dispatched };
-        void dispatched.then(() => {
-          if (this.retiring?.session === session) this.retiring = undefined;
-        });
+        if (this.retired === session) this.retired = undefined;
       },
       ownCleanup: (receipt, terminal) => this.ownCleanup(receipt, terminal),
     };
