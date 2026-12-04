@@ -65,6 +65,8 @@ async function sessionLeaderExitsDuringSpawn() {
   processes.setControllingTerminal(30, pty.id);
   processes.spawnProcess(30, 31, [], 1);
   await processes.exitProcess(30);
+  // R4 #1: the staged child's lane can open /dev/tty before publication; it must not resolve.
+  expect(processes.getControllingPtyId(31)).toBeUndefined();
   const pair = processes.ptyManager.getPair(pty.id)!;
   // TIOCGPGRP reads these: the dead session no longer owns the terminal.
   expect({ sessionId: pair.sessionId, foregroundPgid: pair.foregroundPgid }).toEqual({
@@ -74,6 +76,7 @@ async function sessionLeaderExitsDuringSpawn() {
   // TIOCSCTTY from another session leader succeeds while the child is still staged.
   processes.setControllingTerminal(40, pty.id);
   expect(pair.sessionId).toBe(40);
+  expect(processes.getControllingPtyId(31)).toBeUndefined();
   return { processes, pair };
 }
 
@@ -92,6 +95,30 @@ test("R3 #1: a staged child published after its session lost the terminal has no
   expect(processes.getControllingPtyId(31)).toBeUndefined();
   await processes.exitProcess(31);
   expect(pair.sessionId).toBe(40);
+});
+
+test("PR924 #1: a session's last exit with no staged member visits no other record", async () => {
+  const processes = new KernelProcessTable(new VfsEngine());
+  // Many exited records from other sessions, which the exit must not walk.
+  for (let pid = 100; pid < 2100; pid++) {
+    processes.createProcess({ pid, caller: { ...caller, pid } });
+    await processes.exitProcess(pid);
+  }
+  processes.createProcess({ pid: 30, caller });
+  const pty = processes.ptyManager.allocatePair(caller);
+  processes.setControllingTerminal(30, pty.id);
+  const records = Reflect.get(processes, "processes") as Map<number, unknown>;
+  const values = records.values.bind(records);
+  let visited = 0;
+  Reflect.set(records, "values", function* () {
+    for (const record of values()) {
+      visited++;
+      yield record;
+    }
+  });
+  await processes.exitProcess(30);
+  expect(processes.ptyManager.getPair(pty.id)!.sessionId).toBe(0);
+  expect(visited).toBe(0);
 });
 
 test("R1 #8: a child attached without fds joins its parent's group and session", () => {

@@ -38,11 +38,16 @@ export class DiskInodeCache {
     this.entries.set(node.ino, { ...node });
   }
 
-  /** Cached inode, or decode it from `inodesRoot` and remember it. */
+  /**
+   * Cached inode, or decode it from `inodesRoot` and remember it. Pass `install: false` when
+   * `inodesRoot` is a snapshot older than the working tree, so the cache never holds an inode the
+   * working tree has since changed or deleted.
+   */
   async load(
     btree: CowBTree,
     inodesRoot: PhysicalRef,
     ino: InodeId,
+    install = true,
   ): Promise<DiskInode | undefined> {
     const cached = this.entries.get(ino);
     if (cached) return cached;
@@ -50,7 +55,7 @@ export class DiskInodeCache {
     const raw = await btree.getRaw(inodesRoot, encodeU64Key(KeyTag.INODE, ino));
     if (!raw) return undefined;
     const decoded = decodeInode(raw);
-    if (generation === this.generation) this.install(decoded);
+    if (install && generation === this.generation) this.install(decoded);
     return decoded;
   }
 

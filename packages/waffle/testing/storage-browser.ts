@@ -1,5 +1,6 @@
 import { SharedFilesystem } from "../browser/shared-fs.js";
 import { workspaceDatabaseName } from "../vfs/diskfs/workspace-database.js";
+import type { RootedFilesystem } from "../vfs/public/types.js";
 import { VfsError } from "../vfs/runtime-bridge.js";
 import {
   opfsVolumeDirectory,
@@ -41,6 +42,7 @@ interface ExtentRefusal {
 }
 
 const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder();
 
 function check(value: unknown, message: string): asserts value {
   if (!value) throw new Error(message);
@@ -230,6 +232,100 @@ function firstMessage<T>(channel: BroadcastChannel, ms: number): Promise<T | und
   });
 }
 
+const REPLACEMENT_ROUNDS = 30;
+const REPLACEMENT_READERS = 4;
+
+/** Distinct sizes and fills, so a torn or mixed read never matches a whole generation. */
+function replacementText(round: number): string {
+  return `generation-${round}:`.padEnd(
+    64 + (round % 7) * 1024,
+    String.fromCharCode(97 + (round % 26)),
+  );
+}
+
+async function readWholeFd(root: RootedFilesystem, path: string): Promise<string> {
+  const fd = await root.open(path, { access: "read" });
+  try {
+    const into = new Uint8Array(Number((await fd.stat()).size));
+    let filled = 0;
+    while (filled < into.byteLength) {
+      const n = await fd.read(into.subarray(filled), { offset: BigInt(filled) });
+      if (n === 0) break;
+      filled += n;
+    }
+    return textDecoder.decode(into.subarray(0, filled));
+  } finally {
+    await fd.close();
+  }
+}
+
+/** What one read of `/index` saw that is not a whole valid replacement. */
+function replacementFailure(
+  what: string,
+  text: string | undefined,
+  valid: ReadonlySet<string>,
+): readonly string[] {
+  if (text === undefined) return [`${what} found no file`];
+  if (valid.has(text)) return [];
+  return [`${what} saw ${JSON.stringify(text.slice(0, 24))}`];
+}
+
+/** One reader pass over `/index`; records its failures and reports whether it completed. */
+async function readReplacementOnce(
+  filesystem: SharedFilesystem,
+  root: RootedFilesystem,
+  valid: ReadonlySet<string>,
+  failures: string[],
+): Promise<boolean> {
+  try {
+    if ((await filesystem.stat("/index")) === undefined) failures.push("stat found no file");
+    failures.push(...replacementFailure("fd read", await readWholeFd(root, "index"), valid));
+    const bytes = await filesystem.readFile("/index");
+    failures.push(...replacementFailure("readFile", bytes && textDecoder.decode(bytes), valid));
+    return true;
+  } catch (error) {
+    failures.push(String(error));
+    return false;
+  }
+}
+
+/** Readers stat, open, read and readFile `/index` while a writer renames fresh files over it. */
+async function raceReplacements(filesystem: SharedFilesystem): Promise<void> {
+  const root = await filesystem.root("/");
+  await filesystem.writeFile("/index", replacementText(0));
+  const valid = new Set([replacementText(0)]);
+  const failures: string[] = [];
+  let reads = 0;
+  let done = false;
+  const reader = async () => {
+    while (!done) {
+      if (await readReplacementOnce(filesystem, root, valid, failures)) reads++;
+    }
+  };
+  const writer = async () => {
+    try {
+      for (let round = 1; round <= REPLACEMENT_ROUNDS; round++) {
+        valid.add(replacementText(round));
+        await filesystem.writeFile("/index.lock", replacementText(round));
+        await filesystem.move("/index.lock", "/index");
+      }
+    } finally {
+      done = true;
+    }
+  };
+  await Promise.all([writer(), ...Array.from({ length: REPLACEMENT_READERS }, reader)]);
+  await root.close();
+  check(reads > 0, "No reader finished a pass");
+  check(
+    failures.length === 0,
+    `Readers failed ${failures.length} times: ${failures.slice(0, 5).join("; ")}`,
+  );
+  check(
+    (await filesystem.readText("/index")) === replacementText(REPLACEMENT_ROUNDS),
+    "The last replacement is missing",
+  );
+}
+
 const workspaceCases: readonly WorkspaceCase[] = [
   {
     label: "root starts through native channels after MessageChannel is replaced",
@@ -272,6 +368,13 @@ const workspaceCases: readonly WorkspaceCase[] = [
       const durable = await second.readFile("/home/user/durable.bin");
       check(durable?.join(",") === "1,2,3,4", "Durable bytes did not survive restart");
       await second.dispose();
+    },
+  },
+  {
+    label: "rename over a file never hides it from concurrent readers",
+    workspaces: 1,
+    async run(open) {
+      await raceReplacements(await open(0));
     },
   },
   {
