@@ -167,25 +167,28 @@ function instrumentWorker(workerURL: string | URL, probe: string): string[] {
 
 async function remountAfterFailedClose(open: OpenWorkspace): Promise<void> {
   const NativeWorker = globalThis.Worker;
-  let held: Worker | undefined;
+  let held: (() => void) | undefined;
   let selected = false;
   let stopTimer: ReturnType<typeof setTimeout> | undefined;
   const stopHeld = () => {
-    const worker = held;
+    const stop = held;
     held = undefined;
-    if (worker) NativeWorker.prototype.terminate.call(worker);
+    stop?.();
   };
   // Keep a real Worker and its native metadata handle live past the old one-second open window.
   globalThis.Worker = class extends NativeWorker {
+    private readonly delayed: boolean;
+
     constructor(url: string | URL, options?: WorkerOptions) {
       super(url, options);
-      if (selected || options?.name !== "waffle-opfs-io") return;
+      this.delayed = !selected && options?.name === "waffle-opfs-io";
+      if (!this.delayed) return;
       selected = true;
-      held = this;
+      held = () => super.terminate();
     }
 
     override terminate(): void {
-      if (this !== held) super.terminate();
+      if (!this.delayed) super.terminate();
     }
   };
   try {
