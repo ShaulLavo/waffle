@@ -208,6 +208,16 @@ interface Recipe {
   commands: readonly (readonly string[] | ((git: Native) => readonly string[]))[];
 }
 
+/** `main` and a branch `name` at it, both packed, so `name` is the last packed-refs record. */
+function packedBranch(git: Native, dir: string, name: string) {
+  commit(git, dir, "base");
+  git("branch", name, "main");
+  git("pack-refs", "--all");
+  // Split on LF alone: `trim` would also strip the U+2029 these names end in.
+  const records = readFileSync(join(dir, ".git/packed-refs"), "utf8").split("\n").filter(Boolean);
+  if (!records.at(-1)!.endsWith(` refs/heads/${name}`)) throw new Error(`${name} is not the last record`);
+}
+
 /** Put a record whose object ID is 40 `z` bytes first in the sorted `packed-refs`. */
 function malformedFirstRecord(dir: string) {
   const path = join(dir, ".git/packed-refs");
@@ -216,6 +226,95 @@ function malformedFirstRecord(dir: string) {
 }
 
 const recipes: Record<string, Recipe> = {
+  // Native deletes `refs/heads/<name>` whatever else the name could mean.
+  "deleting a branch that a tag of the same name would hide": {
+    setup(git, dir) {
+      sides(git, dir);
+      git("tag", "side1", "main");
+    },
+    commands: [
+      ["branch", "-d", "side1"],
+      ["branch", "-D", "side1"],
+    ],
+  },
+  "deleting a branch named like another branch's full ref": {
+    setup(git, dir) {
+      sides(git, dir);
+      git("branch", "refs/heads/side1", "side2");
+      git("branch", "refs/heads/main", "side2");
+    },
+    commands: [
+      ["branch", "-d", "refs/heads/side1"],
+      ["branch", "-D", "refs/heads/side1"],
+      ["branch", "-D", "side1"],
+      ["branch", "-d", "refs/heads/main"],
+      ["branch", "-D", "refs/heads/main"],
+    ],
+  },
+  // Upstream's delete expanded a missing `refs/heads/<name>` and removed whatever it found.
+  "deleting a branch whose exact ref is missing": {
+    setup(git, dir) {
+      sides(git, dir);
+      git("branch", "drop", "side1");
+      git("tag", "refs/heads/refs/heads/side1", "side1");
+      git("branch", "refs/heads/refs/heads/drop", "side2");
+      git("update-ref", "refs/remotes/refs/heads/refs/heads/main", "side2");
+    },
+    commands: [
+      ["branch", "-d", "refs/heads/side1"],
+      ["branch", "-D", "refs/heads/side1"],
+      ["branch", "-D", "refs/heads/drop"],
+      ["branch", "-d", "refs/heads/drop"],
+      ["branch", "-D", "drop"],
+      ["branch", "-D", "refs/heads/main"],
+      ["branch", "-d", "refs/heads/main"],
+    ],
+  },
+  // Upstream's packed-refs reader trims the file, so the last record's U+2029 was lost, and
+  // its delete then expanded the name to a loose tag spelled like the branch's full ref.
+  "deleting a packed branch whose name ends in U+2029": {
+    setup(git, dir) {
+      packedBranch(git, dir, "zz\u2029");
+    },
+    commands: [
+      ["branch", "-d", "zz\u2029"],
+      ["branch", "-D", "zz\u2029"],
+    ],
+  },
+  "deleting a packed branch whose name ends in U+2029 beside a tag of its full ref": {
+    setup(git, dir) {
+      packedBranch(git, dir, "zz\u2029");
+      git("tag", "refs/heads/zz\u2029", "main");
+    },
+    commands: [
+      ["branch", "-d", "zz\u2029"],
+      ["branch", "-D", "zz\u2029"],
+    ],
+  },
+  "deleting a packed branch named refs/heads/zz U+2029 beside a tag of its full ref": {
+    setup(git, dir) {
+      packedBranch(git, dir, "refs/heads/zz\u2029");
+      git("tag", "refs/heads/refs/heads/zz\u2029", "main");
+    },
+    commands: [
+      ["branch", "-d", "refs/heads/zz\u2029"],
+      ["branch", "-D", "refs/heads/zz\u2029"],
+    ],
+  },
+  "deleting a packed branch whose record has a tab": packedRecipe(
+    (text) => text.replace(" refs/heads/side2\n", "\trefs/heads/side2\n"),
+    [
+      ["branch", "-d", "side2"],
+      ["branch", "-D", "side2"],
+    ],
+  ),
+  "deleting a packed branch whose object ID is uppercase": packedRecipe(
+    (text) => text.replace(/^([0-9a-f]{40}) refs\/heads\/side2$/mu, (_, oid: string) => `${oid.toUpperCase()} refs/heads/side2`),
+    [
+      ["branch", "-d", "side2"],
+      ["branch", "-D", "side2"],
+    ],
+  ),
   "a tag named like the current branch": {
     setup(git, dir) {
       commit(git, dir, "base");
