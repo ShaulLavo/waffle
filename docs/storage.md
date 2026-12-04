@@ -61,7 +61,7 @@ still `queued`. The catalog keeps the removed id hidden from `list()` and `open`
 exclusive lock `remove` takes. A workspace another owner holds is left alone until a later sweep.
 Once the sweep holds `id`'s lock, the first `remove(id)` returns that removal's result or failure,
 honoring its own `timeoutMs`, and any other caller fails `EBUSY` until it settles. A sweep refused
-the lock leaves `remove(id)` to try the removal itself.
+the lock leaves `remove(id)` to try the removal itself, unless its `signal` aborted meanwhile.
 
 ## Consenting to a takeover
 

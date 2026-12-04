@@ -225,6 +225,12 @@ export function createWorkspacesApi(deps: WorkspacesBackendDeps): WorkspacesApi 
     }
   };
 
+  /** A scan that fails, even synchronously, never fails the `create` that published first. */
+  const sweepAfterCreate = async (): Promise<void> => {
+    const listing = await deps.catalog.listRecords();
+    finishPendingRemovals(listing.pendingRemovals);
+  };
+
   return {
     async create(options: {
       readonly name: string;
@@ -239,12 +245,7 @@ export function createWorkspacesApi(deps: WorkspacesBackendDeps): WorkspacesApi 
         checkedWorkspaceMetadata(options.metadata === undefined ? {} : options.metadata),
       );
       // After the record lands: the sweep's catalog scan would make the draft write wait.
-      if (deps.removalBackend) {
-        void deps.catalog.listRecords().then(
-          (listing) => finishPendingRemovals(listing.pendingRemovals),
-          () => undefined,
-        );
-      }
+      if (deps.removalBackend) void sweepAfterCreate().catch(() => undefined);
       return info;
     },
 
@@ -374,6 +375,10 @@ export function createWorkspacesApi(deps: WorkspacesBackendDeps): WorkspacesApi 
       if (sweeping) sweeping.claimed = true;
       const joined = sweeping && (await joinResumed(sweeping, options?.timeoutMs));
       if (joined) return joined;
+      // The sweep was refused the lock while this caller waited; an abort since then stops here.
+      if (options?.signal?.aborted) {
+        throw new VfsErrnoError(Errno.EINTR, "Workspace removal aborted");
+      }
       const result = await removeWorkspaceTombstoned(id, deps.removalBackend, {
         catalog: deps.catalog,
         ...(options?.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
@@ -482,18 +487,22 @@ const publicRemoval = (result: RemovalResult): WorkspaceRemovalResult =>
  * The resumed removal's result for the `remove(id)` caller that claimed it. The caller's own
  * deadline starts once the removal holds the lock, and reports `queued` with the removal's
  * settlement while the lock stays held until the native delete finishes. A failure after the
- * lock was held is the caller's failure. A removal that never held the lock yields undefined, so
- * the caller removes the workspace itself and sees that refusal directly.
+ * lock was held is the caller's failure, and so is any failure to take it other than a refusal.
+ * A removal refused the lock (EBUSY) yields undefined, so the caller removes the workspace itself
+ * and sees that refusal directly.
  */
 async function joinResumed(
   removal: ResumedRemoval,
   timeoutMs: number | undefined,
 ): Promise<WorkspaceRemovalResult | undefined> {
-  const locked = await removal.locked.then(
-    () => true,
+  const refused = await removal.locked.then(
     () => false,
+    (error: unknown) => {
+      if (error instanceof VfsErrnoError && error.errno === Errno.EBUSY) return true;
+      throw error;
+    },
   );
-  if (!locked) return undefined;
+  if (refused) return undefined;
   const reported = removal.outcome.then(publicRemoval);
   if (timeoutMs === undefined) return reported;
   let timer: ReturnType<typeof setTimeout> | undefined;
