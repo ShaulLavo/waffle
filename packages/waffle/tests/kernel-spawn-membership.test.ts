@@ -97,6 +97,30 @@ test("R3 #1: a staged child published after its session lost the terminal has no
   expect(pair.sessionId).toBe(40);
 });
 
+test("PR924 #1: a session's last exit with no staged member visits no other record", async () => {
+  const processes = new KernelProcessTable(new VfsEngine());
+  // Many exited records from other sessions, which the exit must not walk.
+  for (let pid = 100; pid < 2100; pid++) {
+    processes.createProcess({ pid, caller: { ...caller, pid } });
+    await processes.exitProcess(pid);
+  }
+  processes.createProcess({ pid: 30, caller });
+  const pty = processes.ptyManager.allocatePair(caller);
+  processes.setControllingTerminal(30, pty.id);
+  const records = Reflect.get(processes, "processes") as Map<number, unknown>;
+  const values = records.values.bind(records);
+  let visited = 0;
+  records.values = function* () {
+    for (const record of values()) {
+      visited++;
+      yield record;
+    }
+  };
+  await processes.exitProcess(30);
+  expect(processes.ptyManager.getPair(pty.id)!.sessionId).toBe(0);
+  expect(visited).toBe(0);
+});
+
 test("R1 #8: a child attached without fds joins its parent's group and session", () => {
   const { processes } = table();
   processes.claimSpawned(12, "create", 10, caller);

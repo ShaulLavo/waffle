@@ -637,8 +637,10 @@ export class KernelProcessTable {
   private cleanupEmptySessionCtty(sid: number): void {
     const ptyId = this.sessionCtty.get(sid);
     if (ptyId === undefined || this.publishedSidCounts.has(sid)) return;
-    // Staged members still cache the terminal; drop it as master hangup does.
-    this.clearControllingTerminalForSession(ptyId, sid);
+    // Only staged members can remain, and they still cache the terminal: drop it as master
+    // hangup does. With no live member left, no record caches it.
+    if (this.liveSidCounts.has(sid)) this.clearControllingTerminalForSession(ptyId, sid);
+    else this.sessionCtty.delete(sid);
     this.ptyManager.getPair(ptyId)?.detachSession(sid);
   }
 
