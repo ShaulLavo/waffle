@@ -168,6 +168,42 @@ for (const argv of [
     compare(negatedUnderIgnored, argv));
 
 /**
+ * The root `.gitignore` excludes every `s/`, and `e/.gitignore` re-includes `s/` and `s/f`
+ * below `e`, as `.git/info/exclude`'s `q` is re-included below `e`. Native tests each leading
+ * directory against the files above it, the deepest first, so `e/s/f`, `e/s/h`, `e/t/s/k`
+ * and `e/q` are not ignored, while `s/g`, `x/s/y` and `q` are.
+ */
+function reincludedDirectory(root: string) {
+  put(root, {
+    ".gitignore": "s/\n",
+    "e/.gitignore": "!s/\n!s/f\n!q\n",
+    ".git/info/exclude": "q\n",
+    "e/s/f": "f\n",
+    "e/s/h": "h\n",
+    "e/t/s/k": "k\n",
+    "e/q": "q\n",
+    "s/g": "g\n",
+    "x/s/y": "y\n",
+    q: "q\n",
+  });
+}
+
+for (const argv of [
+  ["add", "-A"],
+  ["add", "."],
+  ["add", "e/s/f"],
+  ["add", "e/s"],
+  ["add", "e/t/s/k"],
+  ["add", "e/q"],
+  ["add", "s/g"],
+  ["add", "x/s/y"],
+  ["add", "q"],
+  ["status", "--porcelain", "--untracked-files=all"],
+])
+  test(`git ${argv.join(" ")} follows a deeper .gitignore that re-includes a directory`, () =>
+    compare(reincludedDirectory, argv));
+
+/**
  * A tracked `d/x` deleted under the ignored `d/`, tracked edits under `d` and `e`, an ignored
  * untracked `k`, a tracked ignored `t`, and an ignored directory `f/k` holding an untracked file.
  */
