@@ -136,15 +136,21 @@ async function gitAdd(context: GitContext, args: readonly string[]) {
   const update = flags.has("-u") || flags.has("--update");
   if (!paths.length && !update && !flags.has("-A") && !flags.has("--all"))
     throw new GitFailure("nothing specified to add", 129);
-  const specs: string[] = [];
+  const operands: Operand[] = [];
   for (const path of paths) {
     const spec = await pathspec(context, path);
     await requireNoLeadingSymlink(context, spec, path);
     await requireDirectoryOperand(context, spec, path);
-    specs.push(spec);
+    operands.push({ spec, written: path });
   }
   const force = flags.has("-f") || flags.has("--force");
-  return withIndexLock(context, () => addPaths(context, specs, update, force));
+  return withIndexLock(context, () => addPaths(context, operands, update, force));
+}
+
+/** An `add` operand: its path from the repository root, and as written, which errors name. */
+interface Operand {
+  readonly spec: string;
+  readonly written: string;
 }
 
 /**
@@ -168,8 +174,14 @@ async function requireDirectoryOperand(context: GitContext, spec: string, path: 
  * ignored one is listed, the rest staged, and the command exits 1 once staging succeeded; a
  * staging failure after the list still exits 128. `-u` takes only index entries.
  */
-async function addPaths(context: GitContext, specs: string[], update: boolean, force: boolean) {
+async function addPaths(
+  context: GitContext,
+  operands: readonly Operand[],
+  update: boolean,
+  force: boolean,
+) {
   await requireSafeNames(context);
+  const specs = operands.map(({ spec }) => spec);
   // Upstream's scan writes refreshed stats to the index; `add` may still refuse a new path. Like
   // native `ie_match_stat`, a file whose stats match its stage-0 entry outside the racy window is
   // not read again, so `core.safecrlf` never judges it; changed stats list it as modified.
@@ -183,7 +195,7 @@ async function addPaths(context: GitContext, specs: string[], update: boolean, f
   // Without -u, native's directory scan also matches operands, but a file only HEAD has and
   // the work tree lacks is in neither; with -u only the index matches.
   const scanned = rows.filter(([, , work, stage]) => stage !== 0 || work !== 0);
-  await requireOperands(context, specs, update ? indexed : scanned, update);
+  const unknown = await requireOperands(context, operands, update ? indexed : scanned);
   const collect = !force && !update;
   const ignored = collect ? await ignoredUntracked(context, rows) : new Set<string>();
   const refused = collect ? await ignoredEntries(context, specs, rows, ignored) : [];
@@ -204,6 +216,7 @@ async function addPaths(context: GitContext, specs: string[], update: boolean, f
   const removed = chosen.filter(([, , work]) => work === 0).map(([filepath]) => filepath);
   requireNewPaths(context, tracked.concat(created));
   await checkConversions(context.fs, tracked);
+  if (update) refuseUnknown(unknown);
   const beforeCreated = async () => {
     if (refused.length) await listIgnored(context, refused);
     await checkConversions(context.fs, created);
@@ -213,25 +226,32 @@ async function addPaths(context: GitContext, specs: string[], update: boolean, f
 }
 
 /**
- * Native `cmd_add`'s operand checks. First, in order, an operand that nothing matches and that
- * does not exist dies. Then, with `-u`, `report_path_error` prints an error for each operand no
- * index entry matches, existing or not, and the command exits 128 before writing the index.
+ * Native `cmd_add`'s first operand check: in order, the first operand that nothing matches and
+ * that does not exist dies. Returns the operands nothing matched, which `-u` reports later.
  */
 async function requireOperands(
   context: GitContext,
-  specs: readonly string[],
+  operands: readonly Operand[],
   matches: readonly git.StatusRow[],
-  update: boolean,
 ) {
-  const unmatched = specs.filter(
-    (spec) => spec !== "." && !matches.some(([path]) => selected(path, [spec])),
+  const unmatched = operands.filter(
+    ({ spec }) => spec !== "." && !matches.some(([path]) => selected(path, [spec])),
   );
-  for (const spec of unmatched)
+  for (const { spec, written } of unmatched)
     if (!(await entry(context, spec)))
-      throw new GitFailure(`pathspec '${spec}' did not match any files`);
-  if (!update || unmatched.length === 0) return;
-  const errors = unmatched.map(
-    (spec) => `error: pathspec '${spec}' did not match any file(s) known to git\n`,
+      throw new GitFailure(`pathspec '${written}' did not match any files`);
+  return unmatched;
+}
+
+/**
+ * Native `report_path_error`, which `add -u` reaches after `add_files_to_cache` has converted
+ * the tracked files, so a `core.safecrlf` refusal comes first: an error for each operand no
+ * index entry matches, and exit 128 before the index is written.
+ */
+function refuseUnknown(unknown: readonly Operand[]) {
+  if (unknown.length === 0) return;
+  const errors = unknown.map(
+    ({ written }) => `error: pathspec '${written}' did not match any file(s) known to git\n`,
   );
   throw new GitFailure(errors.join(""), 128, true);
 }
@@ -308,8 +328,10 @@ async function ignoredEntry(
   }
   if (ignored.has(spec)) return spec;
   if (rows.some(([path]) => path === spec)) return undefined;
+  // A directory was tested with its '/' above, as every leading directory is.
   const found = await entry(context, spec);
-  if (found && (await git.isIgnored({ ...context, filepath: spec }))) return spec;
+  if (!found || (found.mode & 0o170000) === 0o040000) return undefined;
+  if (await git.isIgnored({ ...context, filepath: spec })) return spec;
   return undefined;
 }
 

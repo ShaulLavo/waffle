@@ -15,7 +15,10 @@ import type { GitFilesystem } from "./git-types";
 interface GitCommandHooks {
   toGit(path: string, bytes: Uint8Array, write: Write): Promise<Uint8Array>;
   readonly fileMode: boolean;
-  /** Whether ignore rules match names in any case (`core.ignoreCase`). */
+  /**
+   * Whether ignore rules match names in any case (`core.ignoreCase`), read when a command first
+   * matches them, so `git config` never reads it, as native's does not.
+   */
   readonly ignoreCase: boolean;
   /** Run `core.safecrlf`'s check for one work-tree file, as storing it would. */
   check(path: string): Promise<void>;
@@ -38,7 +41,9 @@ type CommandContext = Pick<GitContext, "fs" | "dir" | "gitdir"> & {
  * starts, so a value it cannot parse fails the command before it writes.
  */
 export async function commandFilesystem(context: CommandContext): Promise<GitFilesystem> {
-  const settings = coreSettings(await configEntries(context));
+  const entries = await configEntries(context);
+  const settings = coreSettings(entries);
+  let ignoreCase: boolean | undefined;
   const attributes = new Attributes(context);
   const index = new IndexBlobs(context);
   const convert = async (path: string, bytes: Uint8Array, write: Write) => {
@@ -48,7 +53,9 @@ export async function commandFilesystem(context: CommandContext): Promise<GitFil
   };
   const waffleCommand: GitCommandHooks = {
     fileMode: settings.fileMode,
-    ignoreCase: settings.ignoreCase,
+    get ignoreCase() {
+      return (ignoreCase ??= ignoreCaseSetting(entries));
+    },
     index,
     toGit: convert,
     async check(path) {
@@ -119,32 +126,33 @@ interface CoreSettings {
   safecrlf: SafeCrlf;
   eol: Eol;
   fileMode: boolean;
-  ignoreCase: boolean;
 }
 
 /**
  * Native `git_default_core_config` (environment.c, Git v2.56.0) reads each assignment as the
  * config file lists it, so a bad value fails the command even when a later line replaces it. A
- * key written without `=` is true for the four booleans, as `git_config_bool` reads NULL, and
+ * key written without `=` is true for the three booleans, as `git_config_bool` reads NULL, and
  * leaves `core.eol` unset.
  */
 function coreSettings(entries: readonly ConfigEntry[]): CoreSettings {
-  const settings: CoreSettings = {
-    autocrlf: false,
-    safecrlf: "warn",
-    eol: undefined,
-    fileMode: true,
-    ignoreCase: false,
-  };
+  const settings: CoreSettings = { autocrlf: false, safecrlf: "warn", eol: undefined, fileMode: true };
   for (const { path, value } of entries) {
     if (value === undefined || value === null) continue;
     if (path === "core.autocrlf") settings.autocrlf = parseAutocrlf(value);
     else if (path === "core.safecrlf") settings.safecrlf = parseSafecrlf(value);
     else if (path === "core.eol") settings.eol = parseEol(value);
     else if (path === "core.filemode") settings.fileMode = bool("core.filemode", value);
-    else if (path === "core.ignorecase") settings.ignoreCase = bool("core.ignorecase", value);
   }
   return settings;
+}
+
+/** Native `core.ignoreCase`, false unless set: each assignment in order, as `bool` reads it. */
+function ignoreCaseSetting(entries: readonly ConfigEntry[]) {
+  let ignoreCase = false;
+  for (const { path, value } of entries)
+    if (path === "core.ignorecase" && value !== undefined && value !== null)
+      ignoreCase = bool("core.ignorecase", value);
+  return ignoreCase;
 }
 
 function bool(name: string, value: string | true) {

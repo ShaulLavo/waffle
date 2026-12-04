@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -269,33 +269,42 @@ for (const [label, setting] of [
       compare(fixture, argv));
 }
 
-/** Native reads `core.ignoreCase` when it starts, so a bad value fails the command. */
-test("a bad core.ignoreCase fails git add as native Git does", async () => {
-  const run = async (engine: "native" | "waffle") => {
-    const root = mkdtempSync(join(tmpdir(), "waffle-git-add-selection-"));
-    try {
-      native(root, ["init", "-q", "-b", "main"]);
-      native(root, ["config", "core.ignoreCase", "bogus"]);
-      put(root, { f: "f\n" });
-      const argv = ["add", "f"];
-      const result =
-        engine === "native"
-          ? spawnSync("git", argv, { cwd: root, env: environment, encoding: "utf8" })
-          : await captureGit((invocation) => runGit(nodeGitFilesystem, invocation), {
-              argv,
-              cwd: root,
-              env: environment,
-            });
-      const index = spawnSync("git", ["ls-files", "--stage"], { cwd: root, env: environment });
-      const { status, stdout } = result;
-      const stderr = result.stderr.replace(/^git: /gm, "fatal: ");
-      return { status, stdout, stderr, index: index.stdout.toString() };
-    } finally {
-      rmSync(root, { recursive: true, force: true });
-    }
-  };
-  assert.deepEqual(await run("waffle"), await run("native"));
-});
+/**
+ * A command reads `core.ignoreCase` when it first matches ignore rules, so a bad value fails
+ * `add`, while `git config` reads and writes other keys, as native's does.
+ */
+for (const argv of [
+  ["add", "f"],
+  ["config", "user.name"],
+  ["config", "user.name", "X"],
+])
+  test(`git ${argv.join(" ")} with a bad core.ignoreCase matches native Git`, async () => {
+    const run = async (engine: "native" | "waffle") => {
+      const root = mkdtempSync(join(tmpdir(), "waffle-git-add-selection-"));
+      try {
+        native(root, ["init", "-q", "-b", "main"]);
+        native(root, ["config", "user.name", "A"]);
+        native(root, ["config", "core.ignoreCase", "bogus"]);
+        put(root, { f: "f\n" });
+        const result =
+          engine === "native"
+            ? spawnSync("git", argv, { cwd: root, env: environment, encoding: "utf8" })
+            : await captureGit((invocation) => runGit(nodeGitFilesystem, invocation), {
+                argv,
+                cwd: root,
+                env: environment,
+              });
+        const index = spawnSync("git", ["ls-files", "--stage"], { cwd: root, env: environment });
+        const { status, stdout } = result;
+        const stderr = result.stderr.replace(/^git: /gm, "fatal: ");
+        const config = readFileSync(join(root, ".git/config"), "utf8");
+        return { status, stdout, stderr, index: index.stdout.toString(), config };
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    };
+    assert.deepEqual(await run("waffle"), await run("native"));
+  });
 
 /**
  * The scan tests a directory with its trailing '/', as native `treat_directory` does, so
@@ -319,6 +328,9 @@ for (const argv of [
   ["add", "-A"],
   ["add", "."],
   ["add", "cache/other/y"],
+  ["add", "cache/allowed"],
+  ["add", "cache/allowed/"],
+  ["add", "./cache/allowed"],
   ["status", "--porcelain", "--untracked-files=all"],
 ])
   test(`git ${argv.join(" ")} keeps a directory a directory-only pattern re-includes`, () =>
@@ -342,6 +354,27 @@ for (const argv of [
   ["add", "-u", "tracked", "existing", "existing"],
   ["add", "-u", "tracked"],
   ["add", "existing", "missing"],
+  ["add", "-u", "tracked", "./existing"],
+  ["add", "./missing"],
+  ["add", "-u", "./existing", "./missing"],
 ])
   test(`git ${argv.join(" ")} checks its operands in native Git's order`, () =>
     compare(trackedAndUntracked, argv, true));
+
+/**
+ * `add -u` converts the tracked files before it reports the operands no index entry matches,
+ * so a `core.safecrlf` refusal on `tracked` comes first, wherever the operands put it.
+ */
+function unsafeCrlf(root: string) {
+  trackedAndUntracked(root);
+  native(root, ["config", "core.autocrlf", "input"]);
+  native(root, ["config", "core.safecrlf", "true"]);
+  put(root, { tracked: "a\r\nb\n" });
+}
+
+for (const argv of [
+  ["add", "-u", "tracked", "existing"],
+  ["add", "-u", "existing", "tracked"],
+])
+  test(`git ${argv.join(" ")} refuses a CRLF conversion first, as native Git does`, () =>
+    compare(unsafeCrlf, argv, true));
