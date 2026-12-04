@@ -109,6 +109,7 @@ test("exporter retirement: a child keeps its inherited files and directories aft
   const parent = await f.source();
   await f.inherit(parent, 5, "/data");
   await f.inherit(parent, 6, "/dir", "directory");
+  const calls = f.spawnCalls();
   // A sibling that inherits the same descriptions, spawned first.
   const siblingPid = await parent.client.spawnAsync(
     parent.pid,
@@ -129,6 +130,8 @@ test("exporter retirement: a child keeps its inherited files and directories aft
       ],
     }),
   );
+  // Both clones rode the owner's authority lane; neither crossed the page's host port.
+  expect(f.spawnCalls()).toEqual({ port: calls.port, lane: calls.lane + 2 });
   // The parent retires right after spawn returned, before the page has even launched the child.
   expect(await f.retire(parent)).toMatchObject({ kind: "signaled", code: 9 });
   expect(f.alive(parent.identity.pid)).toBe(false);
@@ -255,8 +258,15 @@ test("a fatal signal after SPAWN_FDS refuses the spawn and leaves no record, OFD
   const refs = ofd.refCount;
   const slots = directorySlots(f.root.directory).length;
   const lanes = f.pageLanes();
-  const children = clonedChildren(f);
+  const children: number[] = [];
+  // Page requests carry an id; the owner's authority-lane requests do not.
+  const portExits: number[] = [];
+  f.hooks.onRequest = (req) => {
+    if (req.type === "spawnFds") children.push(req.childPid);
+    if ("id" in req && req.type === "exitProcess") portExits.push(req.pid);
+  };
   let cloned = 0;
+  const calls = f.spawnCalls();
   Object.assign(arm, {
     step: "cloned",
     run: () => {
@@ -275,6 +285,10 @@ test("a fatal signal after SPAWN_FDS refuses the spawn and leaves no record, OFD
   expect(children).toHaveLength(1);
   expect(cloned).toBe(refs + 1);
   await until(() => stampIdle(f), "the stamp release");
+  // The clone and its rollback exit rode the authority lane; the port carried only the killed
+  // parent's own exit.
+  expect(f.spawnCalls()).toEqual({ port: calls.port + 1, lane: calls.lane + 2 });
+  expect(portExits).toEqual([parent.identity.pid]);
   // The stamp goes last, after the rollback exited the clone and dropped its OFD reference.
   expect(f.alive(children[0]!)).toBe(false);
   expect(ofd.refCount).toBeLessThanOrEqual(refs);

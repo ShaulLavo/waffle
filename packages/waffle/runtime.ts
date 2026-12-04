@@ -131,8 +131,8 @@ export type RuntimeFilesystem = Omit<
   | "stageSuccessor"
   | "attachSpawned"
   | "exitSpawned"
-  | "bindSpawnPort"
-  | "fenceSpawnPort"
+  | "openSpawnLane"
+  | "fenceSpawnLane"
   | "detachSibling"
   | "beginRuntimeDispose"
   | "stopWatches"
@@ -1007,8 +1007,8 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
             stageSuccessor: (source, keptFds) => filesystem.stageSuccessor(source, keptFds),
             attachSpawned: (template, child) => filesystem.attachSpawned(template, child),
             exitSpawned: (pid) => filesystem.exitSpawned(pid),
-            bindSpawnPort: (port, lost) => filesystem.bindSpawnPort(port, lost),
-            fenceSpawnPort: (tag) => filesystem.fenceSpawnPort(tag),
+            openSpawnLane: (stopped) => filesystem.openSpawnLane(stopped),
+            fenceSpawnLane: (laneId) => filesystem.fenceSpawnLane(laneId),
           },
           identities,
           registry: activeRegistry,

@@ -1,0 +1,201 @@
+import {
+  DoorbellState,
+  ERRNO_OWNER_LOST,
+  LaneState,
+  VfsOpcode,
+  WORD_ARG0_HI,
+  WORD_ARG0_LO,
+  WORD_ARG1_HI,
+  WORD_ARG1_LO,
+  WORD_AUX_LEN,
+  WORD_CANCEL,
+  WORD_DOORBELL_STATE,
+  WORD_ERRNO,
+  WORD_FRAME_LEN,
+  WORD_GUEST_FRAME_SEQ,
+  WORD_OPCODE,
+  WORD_OWNER_EPOCH,
+  WORD_REPLY_INCARNATION,
+  WORD_REQUEST_INCARNATION,
+  WORD_RES_LO,
+  WORD_STATE,
+  WORD_WAIT_SEQ,
+} from "../../vfs/transport/lane-layout.js";
+import { posixToWasiErrno } from "../../vfs/wasi/errno-map.js";
+import {
+  atomicsCompareExchange,
+  atomicsLoad,
+  atomicsNotify,
+  atomicsStore,
+  atomicsWaitAsyncFor,
+  Int32ArrayConstructor,
+  PromiseConstructor,
+} from "../intrinsics.js";
+import { ProcessError } from "../types.js";
+import type { OwnerKernel } from "./spawn.js";
+
+/** Longest park on the reply sequence before a recheck: WebKit can lose a waitAsync wake. */
+const REPLY_RECHECK_MS = 250;
+/** Int32 word where the lane's 64 KiB payload starts, after the 4 KiB control header. */
+const PAYLOAD_WORD = 1024;
+/**
+ * Test barriers; production passes none. `publishing` sits between the last epoch check and the
+ * publication CAS, `waiting` before each reply park, and `held` marks an exit that waits for the
+ * kernel stop.
+ */
+export type KernelLaneStep = "publishing" | "waiting" | "held";
+
+/**
+ * The kernel was lost under a call. `published` says the kernel may have taken the request:
+ * a clone it took may own a pending record and its descriptions until the kernel stops.
+ */
+export class KernelLaneLost extends ProcessError {
+  constructor(readonly published: boolean) {
+    super(29, "filesystem kernel is lost");
+  }
+}
+
+type Reply =
+  | { readonly kind: "done"; readonly errno: number; readonly count: number }
+  | { readonly kind: "lost"; readonly published: boolean };
+
+/**
+ * The process owner's authority lane on the filesystem kernel: the guest client's framing,
+ * doorbell and sequence-before-state reply wait, without a port. Calls run one at a time. The
+ * lane's epoch word is a durable loss latch: the page clears it before it marks the lane lost.
+ * Loss settles clones at once; an exit stays pending until `stopped`, the page's proof that the
+ * kernel Worker and every record it owned are gone.
+ */
+export class LaneKernel implements OwnerKernel {
+  private readonly ctrl: Int32Array;
+  private readonly words: Int32Array;
+  private tail: Promise<unknown> = PromiseConstructor.resolve();
+  private incarnation = 0;
+  private lost = false;
+  private resolveStop!: () => void;
+  private readonly stop = new PromiseConstructor<void>((resolve) => {
+    this.resolveStop = resolve;
+  });
+
+  constructor(
+    sab: SharedArrayBuffer,
+    private readonly epoch: number,
+    private readonly barrier?: (step: KernelLaneStep) => Promise<void> | void,
+    /** Tests raise it above their hang cap, so no outcome depends on the backstop. */
+    private readonly recheckMs = REPLY_RECHECK_MS,
+  ) {
+    this.words = new Int32ArrayConstructor(sab);
+    this.ctrl = this.words;
+  }
+
+  spawnFds(parentPid: number, childPid: number, fds: readonly number[]): Promise<number[]> {
+    return this.turn(async () => {
+      const reply = await this.call(VfsOpcode.SPAWN_FDS, parentPid, childPid, fds);
+      if (reply.kind === "lost") throw new KernelLaneLost(reply.published);
+      if (reply.errno !== 0) throw kernelError(reply.errno, "SPAWN_FDS failed");
+      return Array.from(this.words.subarray(PAYLOAD_WORD, PAYLOAD_WORD + reply.count));
+    });
+  }
+
+  /** Resolves once the record is gone: on the kernel's reply, or after loss only on `stopped`. */
+  async exitProcess(pid: number): Promise<void> {
+    const reply = await this.turn(() => this.call(VfsOpcode.EXIT_PROCESS, pid, 0, []));
+    if (reply.kind !== "lost") {
+      if (reply.errno !== 0) throw kernelError(reply.errno, "EXIT_PROCESS failed");
+      return;
+    }
+    void this.barrier?.("held");
+    return this.stop;
+  }
+
+  /** The page stopped the kernel Worker: every record is gone, so held exits resolve. */
+  stopped(): void {
+    this.lost = true;
+    this.resolveStop();
+  }
+
+  /** Lane use is serial; a call that sees loss frees its turn before waiting for the stop. */
+  private turn<T>(work: () => Promise<T>): Promise<T> {
+    const run = this.tail.then(work);
+    this.tail = run.then(
+      () => {},
+      () => {},
+    );
+    return run;
+  }
+
+  private isLost(): boolean {
+    if (atomicsLoad(this.ctrl, WORD_OWNER_EPOCH) !== this.epoch) this.lost = true;
+    return this.lost;
+  }
+
+  private async call(
+    opcode: number,
+    arg0: number,
+    arg1: number,
+    fds: readonly number[],
+  ): Promise<Reply> {
+    if (this.isLost()) return { kind: "lost", published: false };
+    const inc = ++this.incarnation;
+    this.frame(inc, opcode, arg0, arg1, fds);
+    if (this.isLost()) return { kind: "lost", published: false };
+    await this.barrier?.("publishing");
+    const ctrl = this.ctrl;
+    const state = atomicsLoad(ctrl, WORD_STATE);
+    // Never a plain store: a lost lane already holds OWNER_LOST, and the CAS cannot undo it.
+    if (state !== LaneState.IDLE && state !== LaneState.DONE)
+      return { kind: "lost", published: false };
+    if (atomicsCompareExchange(ctrl, WORD_STATE, state, LaneState.REQUEST_READY) !== state)
+      return { kind: "lost", published: false };
+    if (this.isLost()) return { kind: "lost", published: true };
+    if (
+      atomicsCompareExchange(
+        ctrl,
+        WORD_DOORBELL_STATE,
+        DoorbellState.IDLE,
+        DoorbellState.SCHEDULED,
+      ) === DoorbellState.IDLE
+    )
+      atomicsNotify(ctrl, WORD_DOORBELL_STATE, 1);
+    return this.reply(inc);
+  }
+
+  private frame(inc: number, opcode: number, arg0: number, arg1: number, fds: readonly number[]) {
+    const ctrl = this.ctrl;
+    this.words.set(fds, PAYLOAD_WORD);
+    atomicsStore(ctrl, WORD_OPCODE, opcode);
+    atomicsStore(ctrl, WORD_ARG0_LO, arg0);
+    atomicsStore(ctrl, WORD_ARG0_HI, arg0 < 0 ? -1 : 0);
+    atomicsStore(ctrl, WORD_ARG1_LO, arg1);
+    atomicsStore(ctrl, WORD_ARG1_HI, arg1 < 0 ? -1 : 0);
+    atomicsStore(ctrl, WORD_FRAME_LEN, fds.length * 4);
+    atomicsStore(ctrl, WORD_AUX_LEN, 0);
+    atomicsStore(ctrl, WORD_CANCEL, 0);
+    atomicsStore(ctrl, WORD_GUEST_FRAME_SEQ, 0);
+    atomicsStore(ctrl, WORD_REQUEST_INCARNATION, inc);
+  }
+
+  /** Sequence before state, then the epoch: a reply or a loss after the read changes the sequence. */
+  private async reply(inc: number): Promise<Reply> {
+    const ctrl = this.ctrl;
+    while (true) {
+      const seq = atomicsLoad(ctrl, WORD_WAIT_SEQ);
+      const state = atomicsLoad(ctrl, WORD_STATE);
+      if (state === LaneState.DONE && atomicsLoad(ctrl, WORD_REPLY_INCARNATION) === inc) {
+        // A reply read under a cleared epoch belongs to a lost kernel.
+        const errno = atomicsLoad(ctrl, WORD_ERRNO);
+        if (this.isLost() || errno === ERRNO_OWNER_LOST) return { kind: "lost", published: true };
+        return { kind: "done", errno, count: atomicsLoad(ctrl, WORD_RES_LO) };
+      }
+      if (state === LaneState.OWNER_LOST || this.isLost()) return { kind: "lost", published: true };
+      await this.barrier?.("waiting");
+      const wait = atomicsWaitAsyncFor(ctrl, WORD_WAIT_SEQ, seq, this.recheckMs);
+      if (wait.async) await wait.value;
+    }
+  }
+}
+
+/** ESRCH maps to SRCH: a source record that is gone means the spawning process is gone. */
+function kernelError(errno: number, message: string): ProcessError {
+  return new ProcessError(posixToWasiErrno(errno), message);
+}

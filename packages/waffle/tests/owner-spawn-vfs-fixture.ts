@@ -27,6 +27,7 @@ import type { KernelProcessTable } from "../vfs/kernel/process-table.js";
 import type { VfsConnection, VfsIdentity } from "../vfs/runtime-bridge.js";
 import { VfsGuestClient } from "../vfs/transport/guest-client.js";
 import type { LaneSupervisor } from "../vfs/transport/supervisor.js";
+import type { SpawnHost } from "../vfs/worker/spawn-host.js";
 import { hookKernelRequests, kernelWorkerClass } from "./fixtures/runtime-kernel-worker.js";
 import { testReservations } from "./fixtures/shared-memory-platform.js";
 import { inProcessOwner } from "./owner-page-helpers.js";
@@ -106,8 +107,8 @@ const FILESYSTEM_METHODS = [
   "stageSuccessor",
   "attachSpawned",
   "exitSpawned",
-  "bindSpawnPort",
-  "fenceSpawnPort",
+  "openSpawnLane",
+  "fenceSpawnLane",
 ] as const;
 
 /**
@@ -308,8 +309,11 @@ export async function ownerVfsFixture(options: OwnerVfsOptions = {}) {
     return handle;
   }
 
+  const spawns = Reflect.get(kernel, "spawns") as SpawnHost;
   return {
     fs,
+    /** Clones and exits the kernel served, by transport: the page's port or an authority lane. */
+    spawnCalls: () => ({ ...spawns.calls }),
     kernel,
     engine,
     processTable,

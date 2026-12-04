@@ -1,3 +1,4 @@
+import { type AuthorityServer, serveAuthorityFrame } from "./authority-lane.js";
 import { atomicsWaitAsync, atomicsWaitAsyncFor } from "../../proc/intrinsics/host.js";
 import { Errno, VfsErrnoError, isVfsErrnoError } from "../errno.js";
 import { validateRenameTrailingSlash } from "../engine-helpers.js";
@@ -87,6 +88,9 @@ export interface AttachLaneOptions {
   readonly caller?: CallerContext;
 }
 
+/** No process record has this pid, so a process exit never retires an authority lane. */
+const AUTHORITY_PID = -1;
+
 const EMPTY_PAYLOAD = new Uint8Array(0);
 /** Longest idle doorbell park before the kernel rechecks a lane, should a wake be lost. */
 const DOORBELL_RECHECK_MS = 250;
@@ -106,7 +110,10 @@ interface RequestSnapshot {
 
 interface AttachedLaneState {
   readonly view: LaneView;
-  readonly port: MessagePort;
+  /** A guest's doorbell port. An authority lane has none: it is woken only through waitAsync. */
+  readonly port: MessagePort | undefined;
+  /** Set on an authority lane: it has no process binding and may only spawn and exit. */
+  readonly authority: AuthorityServer | undefined;
   readonly pid: number;
   readonly processGeneration: bigint;
   lastIncarnation: number;
@@ -205,6 +212,32 @@ function snapshotArgs(view: LaneView, caller: CallerContext): RequestSnapshot {
 }
 
 /** Abort the lane's admitted request and wake it if it waits on a guest frame. */
+function idleLane(
+  view: LaneView,
+  port: MessagePort | undefined,
+  authority: AuthorityServer | undefined,
+  pid: number,
+  processGeneration: bigint,
+): AttachedLaneState {
+  return {
+    view,
+    port,
+    authority,
+    pid,
+    processGeneration,
+    lastIncarnation: 0,
+    activeIncarnation: 0,
+    active: false,
+    detached: false,
+    waitAsyncArmed: false,
+    frameWaiter: undefined,
+    frameExpectedState: LaneState.IDLE,
+    cancelController: undefined,
+    unsubCancel: undefined,
+    activeTask: undefined,
+  };
+}
+
 function interruptRequest(state: AttachedLaneState): void {
   state.cancelController?.abort();
   const waiter = state.frameWaiter;
@@ -278,22 +311,7 @@ export class VfsKernelDispatcher {
     }
     const caller = cloneCaller(options.caller ?? ROOT_CALLER);
     const proc = this.ensureProcess(caller);
-    const state: AttachedLaneState = {
-      view,
-      port,
-      pid: caller.pid,
-      processGeneration: proc.incarnation,
-      lastIncarnation: 0,
-      activeIncarnation: 0,
-      active: false,
-      detached: false,
-      waitAsyncArmed: false,
-      frameWaiter: undefined,
-      frameExpectedState: LaneState.IDLE,
-      cancelController: undefined,
-      unsubCancel: undefined,
-      activeTask: undefined,
-    };
+    const state = idleLane(view, port, undefined, caller.pid, proc.incarnation);
     state.unsubCancel = this.processTable.registerThreadCancel(caller.pid, view.laneId, () => {
       if (!state.active || state.cancelController === undefined) return;
       if (Atomics.load(view.ctrl, WORD_REQUEST_INCARNATION) !== state.activeIncarnation) return;
@@ -304,11 +322,35 @@ export class VfsKernelDispatcher {
     port.onmessage = () => {
       this.onDoorbell(state);
     };
-    if (Atomics.load(view.ctrl, WORD_STATE) === LaneState.REQUEST_READY) {
+    this.startDoorbell(state);
+  }
+
+  /**
+   * Attach the process owner's authority lane. It is bound to no process and registers no
+   * thread cancel; the page owns its lifecycle. It may make only the two requests `serve`
+   * answers, and it is woken only through its waitAsync doorbell.
+   */
+  attachAuthorityLane(view: LaneView, serve: AuthorityServer): void {
+    if (this.closed || this.terminated || this.supervisor.isTerminated) {
+      throw new VfsErrnoError(Errno.EIO, "Kernel dispatcher is closed");
+    }
+    if (!atomicsWaitAsync) throw new VfsErrnoError(Errno.ENOTSUP, "Atomics.waitAsync is missing");
+    const state = idleLane(view, undefined, serve, AUTHORITY_PID, -1n);
+    this.attached.set(view.laneId, state);
+    this.startDoorbell(state);
+  }
+
+  /** A request published before the attach is served now; otherwise the doorbell is armed. */
+  private startDoorbell(state: AttachedLaneState): void {
+    if (Atomics.load(state.view.ctrl, WORD_STATE) === LaneState.REQUEST_READY) {
       queueMicrotask(() => this.onDoorbell(state));
-    } else if (this.useWaitAsyncDoorbell) {
+    } else if (this.waitsAsync(state)) {
       this.armWaitAsyncDoorbell(state);
     }
+  }
+
+  private waitsAsync(state: AttachedLaneState): boolean {
+    return state.authority !== undefined || this.useWaitAsyncDoorbell;
   }
 
   /** Detach a single lane, retiring its port and waking any blocked guest waiter. */
@@ -389,8 +431,10 @@ export class VfsKernelDispatcher {
     state.unsubCancel?.();
     state.unsubCancel = undefined;
     interruptRequest(state);
-    state.port.onmessage = null;
-    state.port.close();
+    if (state.port) {
+      state.port.onmessage = null;
+      state.port.close();
+    }
     const ctrl = state.view.ctrl;
     if (state.waitAsyncArmed) {
       Atomics.store(ctrl, WORD_DOORBELL_STATE, DoorbellState.SCHEDULED);
@@ -410,7 +454,8 @@ export class VfsKernelDispatcher {
       !this.terminated &&
       !this.supervisor.isTerminated &&
       !state.detached &&
-      this.processTable.isIncarnationAlive(state.pid, state.processGeneration)
+      (state.authority !== undefined ||
+        this.processTable.isIncarnationAlive(state.pid, state.processGeneration))
     );
   }
 
@@ -428,7 +473,7 @@ export class VfsKernelDispatcher {
       );
       if (prev !== DoorbellState.DRAINING) continue;
       if (this.laneNeedsAnotherPass(state)) continue;
-      if (this.useWaitAsyncDoorbell && !this.armWaitAsyncDoorbell(state)) continue;
+      if (this.waitsAsync(state) && !this.armWaitAsyncDoorbell(state)) continue;
       return;
     }
   }
@@ -513,7 +558,9 @@ export class VfsKernelDispatcher {
   private async runRequest(state: AttachedLaneState): Promise<void> {
     const ctrl = state.view.ctrl;
     try {
-      const caller = this.getProcessCaller(state.pid, state.processGeneration);
+      const caller = state.authority
+        ? ROOT_CALLER
+        : this.getProcessCaller(state.pid, state.processGeneration);
       const req = snapshotArgs(state.view, caller);
       state.activeIncarnation = req.incarnation;
       if (req.incarnation <= state.lastIncarnation) {
@@ -552,7 +599,11 @@ export class VfsKernelDispatcher {
     req: RequestSnapshot,
     signal: AbortSignal,
   ): Promise<void> {
+    if (state.authority) return this.handleAuthority(state, state.authority, req);
     switch (req.opcode) {
+      case VfsOpcode.SPAWN_FDS:
+      case VfsOpcode.EXIT_PROCESS:
+        throw new VfsErrnoError(Errno.EBADF, "Only an authority lane may spawn or exit");
       case VfsOpcode.STAT:
         return this.handleStat(state, req);
       case VfsOpcode.FSTAT:
@@ -624,6 +675,17 @@ export class VfsKernelDispatcher {
         }
       }
     }
+  }
+
+  /** The authority lane's two requests; anything else is refused with EBADF. */
+  private async handleAuthority(
+    state: AttachedLaneState,
+    serve: AuthorityServer,
+    req: RequestSnapshot,
+  ): Promise<void> {
+    const reply = new Int32Array(state.view.sab, state.view.payload.byteOffset);
+    const count = await serveAuthorityFrame(serve, req, reply);
+    this.finishOk(state, BigInt(count), count * 4);
   }
 
   private async handleStat(state: AttachedLaneState, req: RequestSnapshot): Promise<void> {

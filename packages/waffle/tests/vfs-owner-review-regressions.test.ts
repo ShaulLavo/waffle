@@ -22,12 +22,21 @@ import { DurableWriteError } from "../vfs/runtime-bridge.js";
 import { TmpfsDriver } from "../vfs/tmpfs.js";
 import { VfsGuestClient } from "../vfs/transport/guest-client.js";
 import type { VfsKernelDispatcher } from "../vfs/transport/kernel-dispatcher.js";
-import { LaneState, VfsOwnerLostError, WORD_STATE } from "../vfs/transport/lane-layout.js";
+import {
+  LaneState,
+  VfsOwnerLostError,
+  WORD_OWNER_EPOCH,
+  WORD_STATE,
+} from "../vfs/transport/lane-layout.js";
 import type { LaneSupervisor } from "../vfs/transport/supervisor.js";
 import type { KernelWorkerInitConfig, KernelWorkerRequest } from "../vfs/worker/protocol.js";
 import { SocketScopeRegistry, unlinkSocketEntry } from "../vfs/worker/socket-scopes.js";
 import type { WorkspaceTakeover } from "../vfs/worker/workspace-takeover.js";
 import { createBrowserWorkspacesApi } from "../workspaces.js";
+import { ProcessOwnerHost } from "../browser/process-broker/process-owner.js";
+import { PipePublicationRegistry } from "../proc/pipes.js";
+import { createWorkerProcessTransport } from "../proc/worker-client.js";
+import { testReservations } from "./fixtures/shared-memory-platform.js";
 import { installFakeBrowserStorage } from "./fixtures/fake-browser-storage.js";
 import {
   kernelWorkerClass,
@@ -292,20 +301,161 @@ test("P1 #4: a kernel Worker crash fences every call, lane and watch", async () 
   await fs.dispose();
 });
 
-test("R1 #3: a kernel Worker crash reaches the process owner's bound spawn port", async () => {
+/** A filesystem whose kernel Worker records its stop in `events`, next to the test's own. */
+function stopRecordingRealm(events: string[]) {
+  const Kernel = kernelWorkerClass({ onStop: () => events.push("kernel stopped") });
+  const fake = new Kernel() as FakeWorker;
+  const fs = new SharedFilesystem({ storage: "memory", worker: () => fake as unknown as Worker });
+  cleanup.push(() => fs.dispose());
+  return { fs, fake };
+}
+
+function laneWords(lane: { readonly sab: SharedArrayBuffer }) {
+  const ctrl = new Int32Array(lane.sab, 0, 64);
+  return { epoch: Atomics.load(ctrl, WORD_OWNER_EPOCH), state: Atomics.load(ctrl, WORD_STATE) };
+}
+
+test("R1 #3: a kernel Worker crash wakes the owner's lane, then reports the stop once", async () => {
+  const events: string[] = [];
+  const { fs, fake } = stopRecordingRealm(events);
+  await fs.ready();
+  const lane = fs.openSpawnLane(() => events.push("owner told"));
+  await until(() => laneCount(fake) === 1, "the authority lane's admission");
+  fake.onerror?.({ message: "kernel crashed" } as ErrorEvent);
+  // The epoch latch is cleared and the lane woken; the stop proof follows the real stop.
+  expect(laneWords(lane)).toEqual({ epoch: 0, state: LaneState.OWNER_LOST });
+  expect(events).toEqual(["kernel stopped", "owner told"]);
+  fake.onerror?.({ message: "again" } as ErrorEvent);
+  expect(events).toEqual(["kernel stopped", "owner told"]);
+});
+
+test("a lane opened after the kernel stopped is lost and told of the stop at once", async () => {
+  const events: string[] = [];
+  const { fs, fake } = stopRecordingRealm(events);
+  await fs.ready();
+  fake.onerror?.({ message: "kernel crashed" } as ErrorEvent);
+  const lane = fs.openSpawnLane(() => events.push("owner told"));
+  expect(events).toEqual(["kernel stopped", "owner told"]);
+  expect(laneWords(lane)).toEqual({ epoch: 0, state: LaneState.OWNER_LOST });
+});
+
+test("a kernel lost while it admits the owner's lane still wakes it and reports the stop", async () => {
+  const events: string[] = [];
+  const { fs, fake } = stopRecordingRealm(events);
+  await fs.ready();
+  const lane = fs.openSpawnLane(() => events.push("owner told"));
+  // The admission request is in flight; the loss lands before its reply.
+  fake.onerror?.({ message: "kernel crashed" } as ErrorEvent);
+  expect(laneWords(lane)).toEqual({ epoch: 0, state: LaneState.OWNER_LOST });
+  await fs.fenceSpawnLane(lane.laneId);
+  expect(events).toEqual(["kernel stopped", "owner told"]);
+});
+
+test("a refused lane admission wakes the lane as lost and reports the stop", async () => {
+  const events: string[] = [];
+  const { fs, fake } = stopRecordingRealm(events);
+  await fs.ready();
+  const taken = fs.openSpawnLane(() => events.push("first told"));
+  await until(() => laneCount(fake) === 1, "the first lane's admission");
+  // A second admission of the same lane id is refused; nothing ran under it.
+  const supervisor = Reflect.get(fake.kernel, "supervisor") as LaneSupervisor;
+  const next = new Int32Array(Reflect.get(fs, "allocator") as SharedArrayBuffer);
+  Atomics.store(next, 0, taken.laneId);
+  const refused = fs.openSpawnLane(() => events.push("second told"));
+  await until(() => events.includes("second told"), "the refusal's stop report");
+  expect(laneWords(refused)).toEqual({ epoch: 0, state: LaneState.OWNER_LOST });
+  expect(supervisor.hasLane(taken.laneId)).toBe(true);
+  expect(events).toEqual(["second told"]);
+});
+
+test("an ordinary guest lane attached after the owner's lane never takes its id", async () => {
   const { fs, fake } = inRealm();
   await fs.ready();
-  let lost = 0;
-  const { port1, port2 } = new MessageChannel();
-  await fs.bindSpawnPort(port1, () => lost++);
-  fake.onerror?.({ message: "kernel crashed" } as ErrorEvent);
-  // The owner waits on this port, which no lane wake reaches: the page tells it once.
-  expect(lost).toBe(1);
-  fake.onerror?.({ message: "again" } as ErrorEvent);
-  expect(lost).toBe(1);
-  port2.close();
-  await fs.dispose();
+  const lane = fs.openSpawnLane(() => {});
+  await until(() => laneCount(fake) === 1, "the authority lane's admission");
+  const guest = fs.connect(fs.createIdentity());
+  await until(() => laneCount(fake) === 2, "the guest lane's attach");
+  expect(guest.laneId).not.toBe(lane.laneId);
+  const supervisor = Reflect.get(fake.kernel, "supervisor") as LaneSupervisor;
+  expect(supervisor.hasLane(lane.laneId)).toBe(true);
+  expect(laneWords(lane).state).toBe(LaneState.IDLE);
 });
+
+test("the fence returns the owner's lane: the kernel forgets it and a late request goes unserved", async () => {
+  const { fs, fake } = inRealm();
+  await fs.ready();
+  const lane = fs.openSpawnLane(() => {});
+  await until(() => laneCount(fake) === 1, "the authority lane's admission");
+  await fs.fenceSpawnLane(lane.laneId);
+  expect(laneCount(fake)).toBe(0);
+  expect(laneWords(lane).state).toBe(LaneState.OWNER_LOST);
+  expect((Reflect.get(fs, "authorityLanes") as Map<number, unknown>).size).toBe(0);
+});
+
+/** A process-owner Worker that keeps nothing it is sent, so a fenced lane can be collected. */
+function forgetfulOwnerWorker() {
+  const worker = {
+    onmessage: null as ((event: MessageEvent) => void) | null,
+    onerror: null as ((event: ErrorEvent) => void) | null,
+    postMessage() {},
+    terminate() {},
+  };
+  return worker;
+}
+
+for (const stop of ["dispose", "fault"] as const) {
+  test(`an owner ${stop} returns its authority lane and charge, and the embedder keeps its filesystem`, async () => {
+    const reservations = testReservations();
+    const Kernel = kernelWorkerClass();
+    const fake = new Kernel() as FakeWorker;
+    const fs = new SharedFilesystem(
+      { storage: "memory", worker: () => fake as unknown as Worker },
+      undefined,
+      reservations,
+    );
+    cleanup.push(() => fs.dispose());
+    await fs.ready();
+    const charges = () =>
+      reservations.snapshot().holders.filter((holder) => holder.label === "filesystem-root").length;
+    const worker = forgetfulOwnerWorker();
+    let fenced: Promise<void> | undefined;
+    const host = new ProcessOwnerHost({
+      worker: () => worker as unknown as Worker,
+      kernel: {
+        open: (stopped) => fs.openSpawnLane(stopped),
+        fence: (laneId) => fs.fenceSpawnLane(laneId),
+      },
+      allocate: (length) => new SharedArrayBuffer(length),
+      launch() {},
+      fault: (_error, fence) => {
+        fenced = fence;
+      },
+    });
+    cleanup.push(() => host.dispose());
+    const root = createWorkerProcessTransport({ capacity: 4 });
+    root.data = { pipeRegistry: new PipePublicationRegistry().handle() };
+    const identity = fs.createIdentity();
+    const before = charges();
+    // The first image starts the owner, which opens its authority lane.
+    host.registerImage(host.registerRoot(root, identity), root, identity);
+    expect(charges()).toBe(before + 1);
+    await until(() => laneCount(fake) === 1, "the authority lane's admission");
+    if (stop === "dispose") host.dispose();
+    else worker.onerror?.({ message: "owner crashed" } as ErrorEvent);
+    if (stop === "fault") await fenced;
+    await until(() => laneCount(fake) === 0, "the kernel's release of the lane");
+    expect((Reflect.get(fs, "authorityLanes") as Map<number, unknown>).size).toBe(0);
+    for (let round = 0; round < 500 && charges() > before; round++) {
+      Bun.gc(true);
+      await Bun.sleep(5);
+    }
+    expect(charges()).toBe(before);
+    // The owner's stop is not the filesystem's: the embedder still reads and writes.
+    expect(fs.ownershipLost).toBe(false);
+    await fs.writeFile("/after-owner", "kept");
+    expect(await fs.readText("/after-owner")).toBe("kept");
+  });
+}
 
 const OPFS_LOST_PROBE = `
 const { OpfsExtentDisk } = await import(process.argv[1]);

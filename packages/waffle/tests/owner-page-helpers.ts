@@ -10,6 +10,7 @@ import {
   type OwnerControlMessage,
   type OwnerPageMessage,
 } from "../proc/owner/service.js";
+import type { KernelLaneStep } from "../proc/owner/kernel-lane.js";
 import type { OwnerLaunchPayload, OwnerSpawnStep } from "../proc/owner/spawn.js";
 import type { SpawnRequest } from "../proc/types.js";
 import { allocateOwnerLane } from "../proc/owner/lane.js";
@@ -156,6 +157,7 @@ export function ownerWorker(
 
 export interface InProcessOwnerOptions {
   readonly barrier?: (step: OwnerSpawnStep) => Promise<void> | void;
+  readonly kernelBarrier?: (step: KernelLaneStep) => Promise<void> | void;
 }
 
 /**
@@ -180,6 +182,7 @@ export class InProcessOwnerWorker {
     this.service = new ProcessOwnerService(
       { postMessage: (message) => this.toPage(message) },
       options.barrier,
+      options.kernelBarrier,
     );
   }
 

@@ -263,13 +263,14 @@ export class VfsWorkerHostClient {
     return this.call({ type: "publishProcess", pid }) as Promise<void>;
   }
 
-  /** Bind `port` as another host port of this kernel; resolves to its fence tag. */
-  bindSpawnPort(port: MessagePort): Promise<number> {
-    return this.call({ type: "bindSpawnPort", port }, [port]) as Promise<number>;
+  /** Admit the process owner's authority lane; its id tags the records it clones. */
+  attachAuthorityLane(laneId: number, sab: SharedArrayBuffer): Promise<void> {
+    return this.call({ type: "attachAuthorityLane", laneId, sab }) as Promise<void>;
   }
 
-  fenceSpawnPort(spawnPort: number): Promise<void> {
-    return this.call({ type: "fenceSpawnPort", spawnPort }) as Promise<void>;
+  /** Seal the authority lane, join its in-flight request and reap its pending records. */
+  fenceSpawnLane(laneId: number): Promise<void> {
+    return this.call({ type: "fenceSpawnLane", laneId }) as Promise<void>;
   }
 
   stat(path: string, follow = true): Promise<PathStat> {

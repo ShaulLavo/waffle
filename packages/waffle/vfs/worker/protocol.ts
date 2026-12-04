@@ -132,10 +132,15 @@ export type KernelWorkerRequest =
       readonly parentCaller: CallerContext;
     }
   | { readonly id: number; readonly type: "publishProcess"; readonly pid: number }
-  /** Bind another host port to this kernel; the result is the tag its pending records carry. */
-  | { readonly id: number; readonly type: "bindSpawnPort"; readonly port: MessagePort }
-  /** Refuse that port's later requests, join its admitted ones, then reap its pending records. */
-  | { readonly id: number; readonly type: "fenceSpawnPort"; readonly spawnPort: number }
+  /** Admit the process owner's authority lane; its id tags the records it clones. */
+  | {
+      readonly id: number;
+      readonly type: "attachAuthorityLane";
+      readonly laneId: number;
+      readonly sab: SharedArrayBuffer;
+    }
+  /** Seal an authority lane, join its in-flight request, then reap its pending records. */
+  | { readonly id: number; readonly type: "fenceSpawnLane"; readonly laneId: number }
   | { readonly id: number; readonly type: "stat"; readonly path: string; readonly follow?: boolean }
   | {
       readonly id: number;

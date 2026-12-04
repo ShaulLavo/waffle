@@ -47,6 +47,13 @@ export interface SpawnedFilesystem {
   readonly parentPid: number;
   readonly parentCaller: FilesystemIdentity["caller"];
 }
+/** The process owner's authority lane on the filesystem kernel. */
+export interface SpawnLane {
+  readonly laneId: number;
+  readonly sab: SharedArrayBuffer;
+  /** The kernel epoch the lane serves; a cleared epoch word means the kernel is lost. */
+  readonly ownerEpoch: number;
+}
 export interface ProcessFilesystem {
   fork?(): FilesystemConnection;
   /**
@@ -63,11 +70,13 @@ export interface ProcessFilesystem {
   /** Exit a spawned pid that never attached. */
   exitSpawned?(pid: number): Promise<void>;
   /**
-   * Bind the process owner's own kernel port. `lost` runs once if the kernel Worker is lost
-   * after the bind, so the owner can settle a request the kernel will never answer.
+   * Open the process owner's authority lane, admitted asynchronously. `stopped` runs once the
+   * kernel Worker is stopped, or at once if it already is, or when admission is refused: from
+   * then on no record the lane cloned can still be live.
    */
-  bindSpawnPort?(port: MessagePort, lost: () => void): Promise<number>;
-  fenceSpawnPort?(tag: number): Promise<void>;
+  openSpawnLane?(stopped: () => void): SpawnLane;
+  /** Seal the authority lane, join its in-flight request and reap what it left pending. */
+  fenceSpawnLane?(laneId: number): Promise<void>;
   connect(
     identity: FilesystemIdentity,
     headroom?: Headroom | null,

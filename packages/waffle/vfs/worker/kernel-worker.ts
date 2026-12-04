@@ -199,13 +199,11 @@ export class VfsKernelWorkerHost {
       processTable: this.processTable,
       useWaitAsyncDoorbell: true,
     });
-    this.spawns = new SpawnHost(
-      { supervisor: this.supervisor, dispatcher: this.dispatcher, processTable: this.processTable },
-      (req, tag, post) =>
-        this.handleRequest(req, tag, (handled) => postPageReply(post, req, handled)).catch(
-          reportPageReplyFailure,
-        ),
-    );
+    this.spawns = new SpawnHost({
+      supervisor: this.supervisor,
+      dispatcher: this.dispatcher,
+      processTable: this.processTable,
+    });
     this.socketScopes = new SocketScopeRegistry(this.engine, this.processTable);
     this.viewHost = new RuntimeViewHost(this.engine, this.supervisor);
     this.unsubAutoSync = this.engine.onNamespaceChange(() => {
@@ -225,10 +223,9 @@ export class VfsKernelWorkerHost {
 
   async handleRequest(
     req: KernelWorkerRequest,
-    port = 0,
     deliver?: (handled: HandledRequest) => Promise<void>,
   ): Promise<HandledRequest> {
-    const response = this.dispatchRequest(req, port).catch((err: unknown): HandledRequest => ({
+    const response = this.dispatchRequest(req).catch((err: unknown): HandledRequest => ({
       response: formatErrorResponse(req.id, err),
     }));
     const task = response.then(async (handled) => {
@@ -247,7 +244,6 @@ export class VfsKernelWorkerHost {
         () => {},
       );
       this.hostOps.add(settled);
-      this.spawns.track(port, settled);
       void settled.finally(() => this.hostOps.delete(settled));
     }
     return task;
@@ -264,8 +260,7 @@ export class VfsKernelWorkerHost {
     await this.dispatcher.drain();
   }
 
-  private async dispatchRequest(req: KernelWorkerRequest, port: number): Promise<HandledRequest> {
-    this.spawns.admit(port, req.type);
+  private async dispatchRequest(req: KernelWorkerRequest): Promise<HandledRequest> {
     if (req.type === "init") {
       this.initPromise = this.init(req.config);
       await this.initPromise;
@@ -298,7 +293,7 @@ export class VfsKernelWorkerHost {
     }
     const result = await this.dispatchSpecRequest(req);
     if (result) return result;
-    return this.dispatchHostRequest(req, port);
+    return this.dispatchHostRequest(req);
   }
 
   /** Spec §12 runtime surface: roots and their objects, mounts, reconcile, view ports. */
@@ -335,10 +330,7 @@ export class VfsKernelWorkerHost {
     return ok(id, value, () => this.remote.discardUndelivered(value));
   }
 
-  private async dispatchHostRequest(
-    req: KernelWorkerRequest,
-    port: number,
-  ): Promise<HandledRequest> {
+  private async dispatchHostRequest(req: KernelWorkerRequest): Promise<HandledRequest> {
     switch (req.type) {
       case "admitLane":
         return this.admitLane(req.id, req.pid, req.caller);
@@ -352,20 +344,19 @@ export class VfsKernelWorkerHost {
         await this.dispatcher.detachLaneSettled(req.laneId);
         return { response: { id: req.id, ok: true } };
       case "spawnFds":
-        return ok(req.id, await this.spawns.handle(req, port), () =>
+        return ok(req.id, await this.spawns.handle(req, 0), () =>
           this.processTable.exitProcess(req.childPid),
         );
-      case "bindSpawnPort": {
-        const tag = this.spawns.bind(req.port);
-        return ok(req.id, tag, () => this.spawns.discardPort(tag, req.port));
-      }
       case "attachSpawnedLane":
       case "publishProcess":
-      case "fenceSpawnPort":
-        return ok(req.id, await this.spawns.handle(req, port));
+      case "fenceSpawnLane":
       case "exitProcess":
-        await this.processTable.exitProcess(req.pid);
-        return { response: { id: req.id, ok: true } };
+        return ok(req.id, await this.spawns.handle(req, 0));
+      case "attachAuthorityLane":
+        await this.spawns.handle(req, 0);
+        return ok(req.id, undefined, async () => {
+          await this.spawns.handle({ type: "fenceSpawnLane", id: req.id, laneId: req.laneId }, 0);
+        });
       case "stat": {
         const st = await this.engine.statPath(encodeBytePath(req.path), {
           follow: req.follow ?? true,
@@ -1661,7 +1652,7 @@ export function installVfsKernelWorker(scope: WorkerMessageScope): VfsKernelWork
   scope.onmessage = (event: MessageEvent) => {
     const req = event.data as KernelWorkerRequest;
     void host
-      .handleRequest(req, 0, (handled) => postPageReply(post, req, handled))
+      .handleRequest(req, (handled) => postPageReply(post, req, handled))
       .catch(reportPageReplyFailure);
   };
   return host;

@@ -55,17 +55,17 @@ async function fixture() {
     },
   });
   let broker!: BrowserProcessBroker;
-  /** Holds the fault's kernel-port fence while set, keeping fault teardown pending. */
+  /** Holds the fault's kernel-lane fence while set, keeping fault teardown pending. */
   const gates: { fence?: Promise<void>; launch?: Promise<void> } = {};
   const runtime = createRuntime({
     workers: { fs: fsWorker, processOwner: owner.source },
     filesystem: { storage: "memory" },
     processHost: (options) => {
-      const fence = options.filesystem.fenceSpawnPort;
+      const fence = options.filesystem.fenceSpawnLane;
       if (fence)
-        options.filesystem.fenceSpawnPort = async (tag) => {
+        options.filesystem.fenceSpawnLane = async (laneId) => {
           await gates.fence;
-          return fence(tag);
+          return fence(laneId);
         };
       return (broker = new BrowserProcessBroker(options));
     },

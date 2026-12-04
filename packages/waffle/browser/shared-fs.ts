@@ -29,6 +29,7 @@ import {
   createSiblingVfsIdentity,
   fsErrno,
   getVfsDescriptor,
+  initializeLane,
   isVfsIdentityRevoked,
   isVfsTemplateRevoked,
   reapVfsIdentity,
@@ -64,7 +65,7 @@ import type {
 } from "../vfs/worker/protocol.js";
 import type { OperationBinding } from "./operations/protocol.js";
 import { RollbackError } from "./rollback-error.js";
-import type { SpawnedFilesystem, StagedSuccessor } from "./process-broker/contracts.js";
+import type { SpawnLane, SpawnedFilesystem, StagedSuccessor } from "./process-broker/contracts.js";
 import { createModuleWorker, type WorkerSource } from "./worker/source.js";
 
 export interface StatOptions {
@@ -354,8 +355,13 @@ export class SharedFilesystem {
   /** Spec §12 mount manager over the kernel Worker's namespace. */
   readonly mounts: MountManager;
   ownershipLost = false;
-  /** Owner kernel ports to tell when the kernel Worker is lost. */
-  private readonly spawnPortLosses = new Set<() => void>();
+  /** Run once the kernel Worker is stopped: the process owner's proof that its records died. */
+  private readonly stopListeners = new Set<() => void>();
+  /** The process owner's authority lanes, woken on loss; each settles once admission does. */
+  private readonly authorityLanes = new Map<
+    number,
+    { readonly sab: SharedArrayBuffer; readonly admitted: Promise<boolean> }
+  >();
   onOwnershipLost?: () => void;
   onStateChange?: SharedFilesystemStateObserver;
 
@@ -673,21 +679,49 @@ export class SharedFilesystem {
     return this.released(this.track(this.host.exitProcess(pid)));
   }
 
-  /** Give the process owner its own kernel host port; resolves to the port's fence tag. */
-  bindSpawnPort(port: MessagePort, lost: () => void): Promise<number> {
-    return this.admit(async () => {
-      const tag = await this.host.bindSpawnPort(port);
-      // A loss during the bind already ran; the owner's port must still hear of it.
-      if (this.ownershipLost) lost();
-      else this.spawnPortLosses.add(lost);
-      return tag;
-    });
+  /**
+   * The process owner's authority lane. Its id comes from the runtime identity allocator, so no
+   * guest lane can collide with it, and its 68 KiB are charged to the runtime. It is woken on
+   * loss and `stopped` is registered before the kernel admits it, so a loss at any point reaches
+   * the owner. A refused admission served nothing under the lane's id: the lane is woken as lost
+   * and `stopped` runs at once.
+   */
+  openSpawnLane(stopped: () => void): SpawnLane {
+    if (this.sealed) throw new FilesystemError(11, "Filesystem is disposed");
+    const laneId = Atomics.add(new Int32Array(this.allocator), 0, 1);
+    const sab = initializeLane(this.allocateLane, this.ownerEpoch);
+    const unlisten = this.onKernelStopped(stopped);
+    const admitted = this.track(this.host.attachAuthorityLane(laneId, sab)).then(
+      () => true,
+      () => {
+        wakeVfsLaneLost({ sab });
+        this.authorityLanes.delete(laneId);
+        if (unlisten()) runStopListener(stopped);
+        return false;
+      },
+    );
+    this.authorityLanes.set(laneId, { sab, admitted });
+    if (this.ownershipLost) wakeVfsLaneLost({ sab });
+    return { laneId, sab, ownerEpoch: this.ownerEpoch };
   }
 
-  /** Refuse the owner port's later requests, join its admitted ones and reap its pending records. */
-  fenceSpawnPort(tag: number): Promise<void> {
-    if (this.workersStopped) return Promise.resolve();
-    return this.released(this.track(this.host.fenceSpawnPort(tag)));
+  /** Seal the authority lane, join its in-flight request and reap the records it left pending. */
+  async fenceSpawnLane(laneId: number): Promise<void> {
+    const lane = this.authorityLanes.get(laneId);
+    if (!lane) return;
+    this.authorityLanes.delete(laneId);
+    if (!(await lane.admitted) || this.workersStopped) return;
+    await this.released(this.track(this.host.fenceSpawnLane(laneId)));
+  }
+
+  /** Returns whether the listener was still registered, so it ran here or will run at stop. */
+  private onKernelStopped(listener: () => void): () => boolean {
+    if (this.workersStopped) {
+      runStopListener(listener);
+      return () => false;
+    }
+    this.stopListeners.add(listener);
+    return () => this.stopListeners.delete(listener);
   }
 
   /**
@@ -856,12 +890,15 @@ export class SharedFilesystem {
     return this.vfs.persistent && this._state.status === "opening" && !this.workersStopped;
   }
 
-  /** The facade created the Workers, so it terminates them, exactly once. */
+  /** The facade created the Workers, so it terminates them, exactly once, then says so. */
   private stopWorkers(): void {
     if (this.workersStopped) return;
     this.workersStopped = true;
     this.opfsIo?.stop();
     this.kernelWorker.terminate();
+    const listeners = Array.from(this.stopListeners);
+    this.stopListeners.clear();
+    for (const listener of listeners) runStopListener(listener);
   }
 
   /**
@@ -879,11 +916,9 @@ export class SharedFilesystem {
     for (const lanes of this.siblingLanes.values()) {
       for (const sibling of lanes.values()) wakeVfsLaneLost(sibling);
     }
+    for (const lane of this.authorityLanes.values()) wakeVfsLaneLost(lane);
     this.stopWatches();
     this.stopWorkers();
-    // The process owner waits on its own kernel port, which no lane wake reaches.
-    for (const lost of Array.from(this.spawnPortLosses)) notifyLost(lost);
-    this.spawnPortLosses.clear();
     if (!this.disposed) this.transitionState({ status: "failed", error });
     this.onOwnershipLost?.();
   }
@@ -1313,10 +1348,10 @@ export class SharedFilesystem {
   }
 }
 
-/** A loss listener's throw must not stop the rest of the loss handling. */
-function notifyLost(lost: () => void): void {
+/** A stop listener's throw must not stop the rest of the stop handling. */
+function runStopListener(listener: () => void): void {
   try {
-    lost();
+    listener();
   } catch {
     // The listener's owner reports its own failure.
   }

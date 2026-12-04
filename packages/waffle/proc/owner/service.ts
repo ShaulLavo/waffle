@@ -1,14 +1,13 @@
 import type { CallerContext } from "../../vfs/types.js";
-import { posixToWasiErrno } from "../../vfs/wasi/errno-map.js";
 import { wakeDirectory } from "../directory.js";
 import { ProcessIdentityAllocator } from "../identity.js";
 import { attachPipePublicationRegistry, type PipePublicationRegistryHandle } from "../pipes.js";
-import { ProcessErrno, ProcessError } from "../types.js";
+import { ProcessErrno } from "../types.js";
+import { LaneKernel, type KernelLaneStep } from "./kernel-lane.js";
 import { OwnerLaneView } from "./lane.js";
 import {
   serveSpawn,
   type OwnerImage,
-  type OwnerKernel,
   type OwnerLaunchPayload,
   type OwnerRoot,
   type OwnerSpawnStep,
@@ -16,9 +15,10 @@ import {
 
 /** Page to owner, on the owner Worker's own channel. */
 export type OwnerControlMessage =
-  | { readonly type: "kernel"; readonly port: MessagePort }
-  /** The VFS kernel Worker is gone: no reply will come on the kernel port. */
-  | { readonly type: "kernel-lost" }
+  /** The owner's authority lane on the VFS kernel, and the kernel epoch it serves. */
+  | { readonly type: "kernel"; readonly lane: SharedArrayBuffer; readonly epoch: number }
+  /** The kernel Worker is stopped: no record the lane cloned is live any more. */
+  | { readonly type: "kernel-stopped" }
   | {
       readonly type: "root";
       readonly key: number;
@@ -70,29 +70,34 @@ export interface OwnerPage {
 
 /**
  * The process owner's realm-independent state: adopted roots, registered images and the
- * kernel spawn port. Each message is one turn; a spawn yields only around its kernel call.
+ * kernel's authority lane. Each message is one turn; a spawn yields only around its kernel call.
  * A launch that cannot be posted to the page is a fault: the owner reports it and serves
  * nothing more, and the page terminates it.
  */
 export class ProcessOwnerService {
   private readonly roots = new Map<number, OwnerRoot>();
   private readonly images = new Map<number, OwnerImage & { readonly port?: MessagePort }>();
-  private kernel?: PortKernel;
+  private kernel?: LaneKernel;
+  /** The stop can arrive before the lane when the kernel was already stopped at its opening. */
+  private kernelStopped = false;
   private faulted = false;
 
   constructor(
     private readonly page: OwnerPage,
     private readonly barrier?: (step: OwnerSpawnStep) => Promise<void> | void,
+    private readonly kernelBarrier?: (step: KernelLaneStep) => Promise<void> | void,
   ) {}
 
   handle(message: OwnerControlMessage): void {
     if (this.faulted) return;
     switch (message.type) {
       case "kernel":
-        this.kernel = new PortKernel(message.port);
+        this.kernel = new LaneKernel(message.lane, message.epoch, this.kernelBarrier);
+        if (this.kernelStopped) this.kernel.stopped();
         return;
-      case "kernel-lost":
-        this.kernel?.lose();
+      case "kernel-stopped":
+        this.kernelStopped = true;
+        this.kernel?.stopped();
         return;
       case "root":
         this.roots.set(message.key, {
@@ -201,76 +206,4 @@ function reportError(error: unknown): void {
   queueMicrotask(() => {
     throw error;
   });
-}
-
-type KernelReply =
-  | { readonly id: number; readonly ok: true; readonly result?: unknown }
-  | { readonly id: number; readonly ok: false; readonly errno?: number; readonly message: string };
-
-/** The owner's own kernel host port: it may send only `spawnFds` and `exitProcess`. */
-class PortKernel implements OwnerKernel {
-  private next = 1;
-  private lost = false;
-  /** Pending ids that are exits: a lost kernel has already released them. */
-  private readonly exits = new Set<number>();
-  private readonly pending = new Map<
-    number,
-    { resolve(value: unknown): void; reject(error: unknown): void }
-  >();
-  constructor(private readonly port: MessagePort) {
-    port.onmessage = (event: MessageEvent) => this.reply(event.data as KernelReply);
-  }
-  spawnFds(parentPid: number, childPid: number, fds: readonly number[]): Promise<number[]> {
-    if (this.lost) return Promise.reject(kernelLost());
-    return this.call({ type: "spawnFds", parentPid, childPid, fds }) as Promise<number[]>;
-  }
-  exitProcess(pid: number): Promise<void> {
-    if (this.lost) return Promise.resolve();
-    return this.call({ type: "exitProcess", pid }, true) as Promise<void>;
-  }
-  private call(body: Record<string, unknown>, exit = false): Promise<unknown> {
-    const id = this.next++;
-    if (exit) this.exits.add(id);
-    return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
-      this.port.postMessage({ ...body, id });
-    });
-  }
-  /**
-   * The kernel is gone. A pending or later SPAWN_FDS fails, and an exit has nothing left to
-   * release, so the spawn waiting on either settles and rolls back.
-   */
-  lose(): void {
-    if (this.lost) return;
-    this.lost = true;
-    this.port.close();
-    for (const [id, waiter] of Array.from(this.pending)) {
-      this.pending.delete(id);
-      if (this.exits.has(id)) waiter.resolve(undefined);
-      else waiter.reject(kernelLost());
-    }
-    this.exits.clear();
-  }
-  private reply(message: KernelReply): void {
-    const waiter = this.pending.get(message.id);
-    if (!waiter) return;
-    this.pending.delete(message.id);
-    this.exits.delete(message.id);
-    if (message.ok) {
-      waiter.resolve(message.result);
-      return;
-    }
-    waiter.reject(new ProcessError(kernelErrno(message.errno), message.message));
-  }
-}
-
-function kernelLost(): ProcessError {
-  return new ProcessError(29, "filesystem kernel is lost");
-}
-
-/** A source record that is gone means the spawning process is gone. */
-function kernelErrno(errno: number | undefined): number {
-  if (errno === undefined) return 29;
-  if (errno === 3) return ProcessErrno.SRCH;
-  return posixToWasiErrno(errno);
 }

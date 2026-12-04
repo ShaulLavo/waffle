@@ -8,6 +8,7 @@ import { ProcessError } from "../../proc/types.js";
 import type { WorkerProcessTransport } from "../../proc/worker-client.js";
 import type { VfsIdentity } from "../../vfs/runtime-bridge.js";
 import { createModuleWorker, type WorkerSource } from "../worker/source.js";
+import type { SpawnLane } from "./contracts.js";
 
 /** What a guest image's bootstrap carries to reach the process owner. */
 export interface ProcessOwnerChannel {
@@ -19,12 +20,12 @@ export interface ProcessOwnerChannel {
 
 export interface ProcessOwnerHostOptions {
   readonly worker?: WorkerSource;
-  /**
-   * Bind `port` as the owner's own kernel host port; resolves to its fence tag. `lost` runs if
-   * the kernel Worker is lost later.
-   */
-  readonly bindKernel?: (port: MessagePort, lost: () => void) => Promise<number>;
-  readonly fenceKernel?: (tag: number) => Promise<void>;
+  /** The owner's authority lane on the filesystem kernel; absent when the runtime has none. */
+  readonly kernel?: {
+    /** `stopped` runs once the kernel Worker is stopped, or when admission is refused. */
+    open(stopped: () => void): SpawnLane;
+    fence(laneId: number): Promise<void>;
+  };
   /** Charged control memory for lanes and the fault word. */
   allocate(length: number): SharedArrayBuffer;
   launch(payload: OwnerLaunchPayload): void;
@@ -45,7 +46,7 @@ class ProcessOwnerFault extends Error {
 
 /**
  * The page's handle on the process-owner Worker. It starts the Worker when the first guest
- * image or host spawn needs it, gives it a kernel port, registers roots and images, sends host
+ * image or host spawn needs it, gives it a kernel lane, registers roots and images, sends host
  * spawns and receives launch payloads. Any observable fault (an error event, a startup
  * failure, a post failure the owner reports, or the page terminating the Worker) is terminal:
  * internal requests fail at once and the broker tears the process layer down.
@@ -53,7 +54,7 @@ class ProcessOwnerFault extends Error {
 export class ProcessOwnerHost {
   readonly fault: SharedArrayBuffer;
   private worker?: Worker;
-  private kernelTag?: Promise<number>;
+  private kernelLane?: number;
   /** Control messages sent before the Worker started, replayed in order when it starts. */
   private queued: { message: OwnerControlMessage; transfer: Transferable[] }[] = [];
   private readonly roots = new Map<number, SharedArrayBuffer>();
@@ -168,6 +169,17 @@ export class ProcessOwnerHost {
     this.closeImagePorts();
     const error = new ProcessError(29, "process owner is disposed");
     for (const request of this.takeRequests()) request.reject(error);
+    // The owner can publish nothing more: return the lane and its charge. A failed fence leaves
+    // only records that the filesystem's own disposal reaps.
+    void this.fenceKernel().catch(() => {});
+  }
+
+  /** Seal the authority lane once the owner is stopped; it is fenced at most once. */
+  private fenceKernel(): Promise<void> {
+    const lane = this.kernelLane;
+    this.kernelLane = undefined;
+    if (lane === undefined || !this.options.kernel) return Promise.resolve();
+    return this.options.kernel.fence(lane);
   }
 
   private image(
@@ -213,30 +225,36 @@ export class ProcessOwnerHost {
       event.preventDefault?.();
       this.enterFault(new ProcessOwnerFault(`process owner failed: ${event.message}`));
     };
-    if (this.options.bindKernel) this.bindKernel(worker, this.options.bindKernel);
+    if (this.options.kernel) this.openKernel(worker, this.options.kernel);
     const queued = this.queued;
     this.queued = [];
     for (const { message, transfer } of queued) worker.postMessage(message, transfer);
   }
 
-  private bindKernel(
-    worker: Worker,
-    bind: (port: MessagePort, lost: () => void) => Promise<number>,
-  ): void {
-    const { port1, port2 } = new MessageChannelConstructor();
-    const tag = bind(port1, () => this.kernelLost());
-    this.kernelTag = tag;
-    // A startup failure is a fault too; the owner then serves nothing.
-    tag.catch((error: unknown) =>
-      this.enterFault(new ProcessOwnerFault(`process owner kernel port failed: ${String(error)}`)),
-    );
-    worker.postMessage({ type: "kernel", port: port2 } satisfies OwnerControlMessage, [port2]);
+  /**
+   * The lane goes to the owner before the kernel admits it: a request the owner publishes
+   * meanwhile is served once the lane attaches, and a loss wakes it either way.
+   */
+  private openKernel(worker: Worker, kernel: NonNullable<ProcessOwnerHostOptions["kernel"]>): void {
+    let lane: SpawnLane;
+    try {
+      lane = kernel.open(() => this.kernelStopped());
+    } catch (error) {
+      this.enterFault(new ProcessOwnerFault(`process owner kernel lane failed: ${String(error)}`));
+      throw this.faulted;
+    }
+    this.kernelLane = lane.laneId;
+    worker.postMessage({
+      type: "kernel",
+      lane: lane.sab,
+      epoch: lane.ownerEpoch,
+    } satisfies OwnerControlMessage);
   }
 
-  /** The kernel will answer nothing more: the owner settles what it waits on from it. */
-  private kernelLost(): void {
+  /** No record the lane cloned can still be live: the owner may settle the exits it holds. */
+  private kernelStopped(): void {
     if (this.faulted || this.disposed || !this.worker) return;
-    this.worker.postMessage({ type: "kernel-lost" } satisfies OwnerControlMessage);
+    this.worker.postMessage({ type: "kernel-stopped" } satisfies OwnerControlMessage);
   }
 
   private message(message: OwnerPageMessage): void {
@@ -272,14 +290,6 @@ export class ProcessOwnerHost {
     for (const directory of this.roots.values()) wakeDirectory(directory);
     // Fail every internal request at once, before any teardown can join one of them.
     for (const request of this.takeRequests()) request.reject(error);
-    const fenceKernel = this.options.fenceKernel;
-    const fence =
-      this.kernelTag && fenceKernel
-        ? this.kernelTag.then(
-            (tag) => fenceKernel(tag),
-            () => {},
-          )
-        : Promise.resolve();
-    this.options.fault(error, fence);
+    this.options.fault(error, this.fenceKernel());
   }
 }
