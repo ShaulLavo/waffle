@@ -52,17 +52,13 @@ A callback that closes over a private endpoint is authority too.
 
 ## Regression guard
 
-`tooling/private-authority.ts` loads the repository's TypeScript AST and follows
-runtime imports to build its declaration inventory. The default command checks
-the enforced process boundary; `bun tooling/private-authority.ts
---audit-dependencies` additionally prints reachable out-of-scope audit findings
-for filesystem and WASI code outside that boundary. It uses local lexical type
-inference: annotations, type aliases, collection arguments, initializers,
-constructor aliases, runtime fields and callback captures. It distinguishes
-private collection elements from the collection's own API. Imported captured
-constructors remain recognized when renamed locally. Only those four exact
-module paths are recognized as manually reviewed capture implementations. A
-similarly named module receives no capture or implementation trust.
+`tooling/private-authority.ts` builds a read-only TypeScript Program from the
+guest entry points and test fixtures. The compiler resolves declarations,
+aliases and native transport receiver types. The guard follows runtime import
+edges for enforcement and tracks private authority through value initializers,
+container elements and callback captures. Only the four reviewed capture module
+paths may supply trusted intrinsic captures. The `--audit-dependencies`
+command also reports the broader authority rules in reachable dependencies.
 
 Enforcement is intentionally an explicit process boundary, not a claim that all
 filesystem and WASI code is hardened. `enforcedModules` covers the guest-facing
@@ -77,18 +73,14 @@ guest-owned memory view helper. The memory view helper receives only the transpo
 checks, including in dependency audit mode. The VFS doorbell uses a captured port
 method when there is no atomic waiter.
 
-The transport scan follows local `const` aliases and `const` object
-destructuring. Explicit port types count even when the receiver comes from a
-mutable alias. The scan does not track reassignment. It checks
-live worker-global and typed-port sends, including `call`, `apply`, and
-`Reflect.apply`, and Worker construction through `new` or `Reflect.construct`.
-It resolves literal property names and chains of `globalThis` or `self` qualifiers.
-Computed names, cross-module aliasing,
-comma expressions such as `(0, self.postMessage)(0)`, and higher-order calls
-such as `Function.prototype.call.call(...)` are outside the analysis.
-The import graph follows runtime declarations and literal dynamic imports,
-including template literals without substitutions. Type-only imports and
-exports are erased edges.
+The transport scan follows `const` initializers, object destructuring and
+compiler-resolved named imports. It uses the receiver type at the call site,
+including annotations, assertions, generic constraints and narrowing. It
+checks live worker-global and typed-port sends, including `call`, `apply`,
+and `Reflect.apply`, and Worker construction through `new` or
+`Reflect.construct`. It resolves literal property names and chains of
+`globalThis` or `self` qualifiers. The runtime import graph includes literal
+dynamic imports and excludes type-only edges.
 
 The kernel-side OPFS listener runs in the dedicated VFS kernel Worker and
 receives messages from the separate OPFS I/O Worker. The default module Worker
@@ -152,8 +144,7 @@ bun tooling/private-authority.ts
 `bun test ./tests` and the existing CI `bun test` discover the guard automatically;
 there is no optional flag that disables production findings. The test also
 requires unsafe examples to be rejected and safe examples to remain accepted.
-The checker closes its compiler API process and snapshot in `finally` blocks;
-it writes no build outputs or temporary projects.
+The checker reads source files and in-memory test overlays without emitting build outputs.
 
 ## Explicit payload boundaries
 
@@ -185,13 +176,12 @@ words and diagnostic byte copying are not silently grandfathered into the
 process enforcement set. An audit finding needs classification as private
 control authority or guest/file payload before deciding its fix.
 
-Local AST inference is not a full information-flow proof. Erased `any`/`unknown`
-values, computed dynamic names, unusual destructuring, cross-module aliasing and
-custom iterator behavior still require review. It is deliberately not a sandbox
-or a substitute for runtime evidence. TypeScript's unstable semantic API is not
-used for inference: its tuple serialization currently fails on real process ABI
-code. Keep transparent browser observers as the end-to-end proof: poison native
-entry points while delegating to the originals, confirm positive canaries, and
+The checker tracks source-level references and types. It still requires review
+for erased types, computed dynamic names, mutable function identities,
+custom iterator behavior, comma expressions such as `(0, self.postMessage)(0)`,
+and higher-order calls such as `Function.prototype.call.call(...)`. Keep
+transparent browser observers as the end-to-end proof: poison native entry
+points while delegating to the originals, confirm positive canaries, and
 require zero private-authority observations during real process lifecycles.
 
 ## Trusted page commands

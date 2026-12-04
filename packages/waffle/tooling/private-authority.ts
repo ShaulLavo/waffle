@@ -1,9 +1,9 @@
 import { existsSync, readdirSync } from "node:fs";
 import { dirname, relative, resolve } from "node:path";
-import { API, type Project } from "typescript/unstable/async";
-import * as ast from "typescript/unstable/ast";
+import ast from "typescript-api";
+import { createAuthorityProgram, intrinsicModules } from "./private-authority-program.ts";
 import { member, unwrap } from "./private-authority-ast.ts";
-import { isLiveTransportCall } from "./private-authority-transport.ts";
+import { createTransportCheck } from "./private-authority-transport.ts";
 
 /** Same-realm guest code can replace builtins after Worker initialization. */
 export interface AuthorityFinding {
@@ -23,14 +23,6 @@ export interface AuthorityFinding {
 // Capture modules run before guests. Other trusted implementations run only in
 // the page/service realm. Reexports do not make their methods guest-reachable.
 // New modules are NOT implicitly excluded.
-const intrinsicModules: Readonly<Record<string, string>> = {
-  "proc/intrinsics.ts": "Reexports the manually reviewed initialization-time capture modules.",
-  "proc/intrinsics/channels.ts": "Native channel constructors captured before guest execution.",
-  "proc/intrinsics/core.ts":
-    "Initialization-time core collection, typed-array and atomic captures, before guest execution.",
-  "proc/intrinsics/host.ts":
-    "Initialization-time shared-buffer, DataView, identity, timer and collection captures, before guest execution.",
-};
 const trustedModules: Readonly<Record<string, string>> = {
   ...intrinsicModules,
   "memory/graphics-retention.ts": "Private page ticket issuance, never a guest implementation.",
@@ -421,7 +413,7 @@ function scopeOf(node: ast.Node): string {
 function runtimeImport(node: ast.Node): string | undefined {
   if (ast.isImportDeclaration(node)) {
     const clause = node.importClause;
-    if (clause?.phaseModifier === ast.SyntaxKind.TypeKeyword) return;
+    if (clause?.isTypeOnly) return;
     const bindings = clause?.namedBindings;
     if (
       !clause?.name &&
@@ -463,13 +455,10 @@ function runtimeImports(file: ast.SourceFile): string[] {
   return imports;
 }
 
-/** Local AST inference deliberately does not ask the unstable compiler's semantic
- * API to serialize tuples. Types are propagated through annotations, aliases,
- * initializers, object fields and collection results instead. */
+/** Provenance flows through initializers, callback captures, and container elements. */
 interface InferenceContext {
-  declarations: Map<ast.Node, Map<string, ast.Node>>;
-  namedTypes: Map<string, ast.Node>;
-  members: Map<string, Map<string, ast.Node>>;
+  program: ast.Program;
+  checker: ast.TypeChecker;
   memo: Map<ast.Node, Set<string>>;
   root: string;
 }
@@ -490,50 +479,21 @@ function elementTypes(source: Set<string>): Set<string> {
   return result;
 }
 
-function recordClassMembers(
-  node: ast.ClassDeclaration | ast.InterfaceDeclaration,
-  members: Map<string, Map<string, ast.Node>>,
-): void {
-  if (!node.name) return;
-  const properties = new Map<string, ast.Node>();
-  for (const item of node.members) {
-    if (isMemberDeclaration(item)) properties.set(item.name.getText(), item);
-    if (!ast.isConstructorDeclaration(item)) continue;
-    for (const param of item.parameters)
-      if (ast.isIdentifier(param.name) && param.modifiers?.length)
-        properties.set(param.name.text, param);
-  }
-  members.set(node.name.text, properties);
+function declarationAt(checker: ast.TypeChecker, node: ast.Node): ast.Declaration | undefined {
+  const symbol =
+    ast.isIdentifier(node) && ast.isShorthandPropertyAssignment(node.parent)
+      ? checker.getShorthandAssignmentValueSymbol(node.parent)
+      : checker.getSymbolAtLocation(node);
+  return symbol?.valueDeclaration ?? symbol?.declarations?.[0];
 }
 
-function isMemberDeclaration(
-  node: ast.Node,
-): node is
-  | ast.PropertyDeclaration
-  | ast.PropertySignatureDeclaration
-  | ast.MethodDeclaration
-  | ast.MethodSignatureDeclaration
-  | ast.GetAccessorDeclaration
-  | ast.SetAccessorDeclaration {
-  return (
-    ast.isPropertyDeclaration(node) ||
-    ast.isPropertySignatureDeclaration(node) ||
-    ast.isMethodDeclaration(node) ||
-    ast.isMethodSignatureDeclaration(node) ||
-    ast.isGetAccessorDeclaration(node) ||
-    ast.isSetAccessorDeclaration(node)
-  );
-}
-
-function lookupValue(
+function memberDeclaration(
   context: InferenceContext,
-  node: ast.Node,
+  receiver: ast.Expression,
   name: string,
-): ast.Node | undefined {
-  for (let scope: ast.Node | undefined = node; scope; scope = scope.parent) {
-    const found = context.declarations.get(scope)?.get(name);
-    if (found) return found;
-  }
+): ast.Declaration | undefined {
+  const property = context.checker.getTypeAtLocation(receiver).getProperty(name);
+  return property?.valueDeclaration ?? property?.declarations?.[0];
 }
 
 function typeNames(
@@ -554,8 +514,17 @@ function typeNames(
   if (ast.isIdentifier(node)) {
     result.add(node.text);
     if (authority.has(node.text) || views.has(node.text)) result.add("#private");
-    const declared = context.namedTypes.get(node.text);
-    if (declared && ast.isTypeAliasDeclaration(declared) && !seen.has(declared)) {
+    const symbol = context.checker.getSymbolAtLocation(node);
+    const resolved =
+      symbol && symbol.flags & ast.SymbolFlags.Alias
+        ? context.checker.getAliasedSymbol(symbol)
+        : symbol;
+    const declared = resolved?.declarations?.find(ast.isTypeAliasDeclaration);
+    if (
+      declared &&
+      !context.program.isSourceFileDefaultLibrary(declared.getSourceFile()) &&
+      !seen.has(declared)
+    ) {
       seen.add(declared);
       mergeNames(result, typeNames(context, declared.type, seen));
     }
@@ -587,7 +556,7 @@ function inferVariable(
     | ast.VariableDeclaration
     | ast.ParameterDeclaration
     | ast.PropertyDeclaration
-    | ast.PropertySignatureDeclaration,
+    | ast.PropertySignature,
   seen: Set<ast.Node>,
 ): Set<string> {
   if (node.type) return typeNames(context, node.type, new Set());
@@ -611,16 +580,6 @@ function inferImport(context: InferenceContext, node: ast.ImportSpecifier): Set<
     resolve(dirname(node.getSourceFile().fileName), specifier).replace(/\.js$/, ".ts"),
   );
   if (specifier.startsWith(".") && Object.hasOwn(intrinsicModules, path)) result.add("#captured");
-  return result;
-}
-
-function inferThis(node: ast.Node): Set<string> {
-  const result = new Set<string>();
-  for (let parent = node.parent; parent; parent = parent.parent) {
-    if (!ast.isClassDeclaration(parent) || !parent.name) continue;
-    result.add(parent.name.text);
-    break;
-  }
   return result;
 }
 
@@ -681,10 +640,12 @@ function inferFunctionCaptures(
 ): Set<string> {
   const result = new Set(["Function"]);
   function visit(child: ast.Node): void {
+    if (ast.isTypeNode(child)) return;
     if (capturesPrivateValue(context, child, node, seen)) result.add("#private");
     child.forEachChild(visit);
   }
-  node.body.forEachChild(visit);
+  for (const parameter of node.parameters) visit(parameter);
+  visit(node.body);
   return result;
 }
 
@@ -695,9 +656,17 @@ function capturesPrivateValue(
   seen: Set<ast.Node>,
 ): boolean {
   if (!ast.isIdentifier(child) && child.kind !== ast.SyntaxKind.ThisKeyword) return false;
-  const declaration = ast.isIdentifier(child) ? lookupValue(context, child, child.text) : undefined;
-  for (let parent = declaration; parent; parent = parent.parent) {
-    if (parent === owner) return false;
+  const parent = child.parent;
+  if (
+    ast.isIdentifier(child) &&
+    "name" in parent &&
+    parent.name === child &&
+    !ast.isShorthandPropertyAssignment(parent)
+  )
+    return false;
+  const declaration = ast.isIdentifier(child) ? declarationAt(context.checker, child) : undefined;
+  for (let ancestor: ast.Node | undefined = declaration; ancestor; ancestor = ancestor.parent) {
+    if (ancestor === owner) return false;
   }
   return inferNode(context, child, new Set(seen)).has("#private");
 }
@@ -712,7 +681,7 @@ function inferFunction(
   function visit(child: ast.Node): void {
     if (ast.isReturnStatement(child))
       mergeNames(result, inferNode(context, child.expression, new Set(seen)));
-    if (!ast.isFunctionLikeDeclaration(child)) child.forEachChild(visit);
+    if (!ast.isFunctionLike(child)) child.forEachChild(visit);
   }
   node.body.forEachChild(visit);
   return result;
@@ -727,10 +696,8 @@ function inferCall(
   const access = member(node.expression);
   if (access) {
     const receiver = inferNode(context, access.receiver, new Set(seen));
-    for (const name of receiver) {
-      const method = context.members.get(name)?.get(access.name);
-      if (method) mergeNames(result, inferNode(context, method, new Set(seen)));
-    }
+    const method = memberDeclaration(context, access.receiver, access.name);
+    if (method) mergeNames(result, inferNode(context, method, new Set(seen)));
     if (["slice", "subarray", "filter", "map", "concat", "splice"].includes(access.name))
       mergeNames(result, receiver);
     if (["get", "values", "entries", "keys"].includes(access.name))
@@ -738,7 +705,7 @@ function inferCall(
     return result;
   }
   if (!ast.isIdentifier(node.expression)) return result;
-  const declared = lookupValue(context, node.expression, node.expression.text);
+  const declared = declarationAt(context.checker, node.expression);
   if (declared) mergeNames(result, inferNode(context, declared, seen));
   const names = new Set(result);
   mergeNames(names, inferNode(context, node.expression, new Set(seen)));
@@ -765,11 +732,8 @@ function inferMember(context: InferenceContext, node: ast.Node, seen: Set<ast.No
       ? elementTypes(inferNode(context, node.expression, new Set(seen)))
       : result;
   const receiver = inferNode(context, access.receiver, new Set(seen));
-  for (const name of receiver) {
-    const property = context.members.get(name)?.get(access.name);
-    if (property) inferMemberProperty(context, result, receiver, property, seen);
-    inferTypeAliasMember(context, result, name, access.name, seen);
-  }
+  const property = memberDeclaration(context, access.receiver, access.name);
+  if (property) inferMemberProperty(context, result, receiver, property, seen);
   applySpecialMemberRules(result, receiver, access.name, node);
   return result;
 }
@@ -781,32 +745,12 @@ function inferMemberProperty(
   property: ast.Node,
   seen: Set<ast.Node>,
 ): void {
-  if (ast.isMethodSignatureDeclaration(property) || ast.isMethodDeclaration(property)) {
+  if (ast.isMethodSignature(property) || ast.isMethodDeclaration(property)) {
     result.add("Function");
     if (receiver.has("#private")) result.add("#private");
     return;
   }
   mergeNames(result, inferNode(context, property, new Set(seen)));
-}
-
-function inferTypeAliasMember(
-  context: InferenceContext,
-  result: Set<string>,
-  name: string,
-  memberName: string,
-  seen: Set<ast.Node>,
-): void {
-  const declaration = context.namedTypes.get(name);
-  if (
-    !declaration ||
-    !ast.isTypeAliasDeclaration(declaration) ||
-    !ast.isTypeLiteralNode(declaration.type)
-  )
-    return;
-  for (const field of declaration.type.members) {
-    if (ast.isPropertySignatureDeclaration(field) && field.name.getText() === memberName)
-      mergeNames(result, inferNode(context, field, new Set(seen)));
-  }
 }
 
 function applySpecialMemberRules(
@@ -850,7 +794,7 @@ function inferComposite(
   node: ast.Node,
   seen: Set<ast.Node>,
 ): Set<string> {
-  if (ast.isAsExpression(node) || ast.isTypeAssertion(node)) {
+  if (ast.isAsExpression(node) || ast.isTypeAssertionExpression(node)) {
     const result = typeNames(context, node.type, new Set());
     mergeNames(result, inferNode(context, node.expression, seen));
     return result;
@@ -896,19 +840,22 @@ function inferNode(
   let result: Set<string>;
   if (
     ast.isVariableDeclaration(node) ||
-    ast.isParameterDeclaration(node) ||
+    ast.isParameter(node) ||
     ast.isPropertyDeclaration(node) ||
-    ast.isPropertySignatureDeclaration(node)
+    ast.isPropertySignature(node)
   )
     result = inferVariable(context, node, seen);
   else if (ast.isImportSpecifier(node)) result = inferImport(context, node);
   else if (ast.isIdentifier(node)) {
-    const declared = lookupValue(context, node, node.text) ?? context.namedTypes.get(node.text);
-    if (!declared) result = new Set([node.text]);
+    const declared = declarationAt(context.checker, node);
+    if (!declared || context.program.isSourceFileDefaultLibrary(declared.getSourceFile()))
+      result = new Set([node.text]);
     else if (ast.isFunctionDeclaration(declared)) result = new Set(["Function"]);
     else result = inferNode(context, declared, seen);
-  } else if (node.kind === ast.SyntaxKind.ThisKeyword) result = inferThis(node);
-  else if (ast.isNewExpression(node)) result = inferNew(context, node, seen);
+  } else if (node.kind === ast.SyntaxKind.ThisKeyword) {
+    const name = context.checker.getTypeAtLocation(node).getSymbol()?.getName();
+    result = name ? new Set([name]) : new Set();
+  } else if (ast.isNewExpression(node)) result = inferNew(context, node, seen);
   else if (ast.isArrayLiteralExpression(node)) result = inferArrayLiteral(context, node, seen);
   else if (ast.isObjectLiteralExpression(node)) result = inferObjectLiteral(context, node, seen);
   else result = inferComposite(context, node, seen);
@@ -937,111 +884,36 @@ function finalizeInference(
   return result;
 }
 
-function valueImportName(node: ast.Node): string | undefined {
-  if (ast.isImportClause(node))
-    return node.phaseModifier === ast.SyntaxKind.TypeKeyword ? undefined : node.name?.text;
-  if (ast.isNamespaceImport(node) && ast.isImportClause(node.parent))
-    return node.parent.phaseModifier === ast.SyntaxKind.TypeKeyword ? undefined : node.name.text;
-  if (!ast.isImportSpecifier(node) || node.isTypeOnly) return;
-  const clause = node.parent.parent;
-  if (ast.isImportClause(clause) && clause.phaseModifier !== ast.SyntaxKind.TypeKeyword)
-    return node.name.text;
-}
-
-function isVarBinding(node: ast.Node): boolean {
-  while (ast.isBindingElement(node)) node = node.parent.parent;
-  if (!ast.isVariableDeclaration(node) || !ast.isVariableDeclarationList(node.parent)) return false;
-  return (node.parent.flags & ast.NodeFlags.BlockScoped) === 0;
-}
-
-function isLexicalBoundary(node: ast.Node): boolean {
-  return (
-    ast.isBlock(node) ||
-    ast.isCaseBlock(node) ||
-    ast.isCatchClause(node) ||
-    ast.isForStatement(node) ||
-    ast.isForInStatement(node) ||
-    ast.isForOfStatement(node)
-  );
-}
-
-function lexicalScope(node: ast.Node): ast.Node {
-  const functionScoped = isVarBinding(node);
-  let scope = node.parent;
-  while (scope.parent) {
-    if (ast.isSourceFile(scope) || ast.isFunctionLikeDeclaration(scope)) break;
-    if (ast.isClassStaticBlockDeclaration(scope)) break;
-    if (functionScoped && ast.isBlock(scope) && ast.isFunctionLikeDeclaration(scope.parent)) break;
-    if (!functionScoped && isLexicalBoundary(scope)) break;
-    scope = scope.parent;
-  }
-  return scope;
-}
-
-function inference(files: readonly ast.SourceFile[], root: string) {
-  const context: InferenceContext = {
-    declarations: new Map(),
-    namedTypes: new Map(),
-    members: new Map(),
-    memo: new Map(),
-    root,
-  };
-  function record(scope: ast.Node, name: string, node: ast.Node): void {
-    let entries = context.declarations.get(scope);
-    if (!entries) context.declarations.set(scope, (entries = new Map()));
-    entries.set(name, node);
-  }
-  function collect(node: ast.Node): void {
-    if ((ast.isClassDeclaration(node) || ast.isInterfaceDeclaration(node)) && node.name)
-      recordClassMembers(node, context.members);
-    if (
-      (ast.isClassDeclaration(node) ||
-        ast.isInterfaceDeclaration(node) ||
-        ast.isTypeAliasDeclaration(node)) &&
-      node.name
-    )
-      context.namedTypes.set(node.name.text, node);
-    if (
-      (ast.isVariableDeclaration(node) ||
-        ast.isParameterDeclaration(node) ||
-        ast.isBindingElement(node)) &&
-      node.name &&
-      ast.isIdentifier(node.name)
-    )
-      record(lexicalScope(node), node.name.text, node);
-    if ((ast.isFunctionDeclaration(node) || ast.isClassDeclaration(node)) && node.name)
-      record(lexicalScope(node), node.name.text, node);
-    if ((ast.isFunctionExpression(node) || ast.isClassExpression(node)) && node.name)
-      record(node, node.name.text, node);
-    const imported = valueImportName(node);
-    if (imported) record(lexicalScope(node), imported, node);
-    node.forEachChild(collect);
-  }
-  for (const file of files) collect(file);
+function inference(program: ast.Program, root: string) {
+  const checker = program.getTypeChecker();
+  const context: InferenceContext = { program, checker, root, memo: new Map() };
   return {
+    isLiveTransportCall: createTransportCheck(program, checker, root),
     infer: (node: ast.Node | undefined, seen?: Set<ast.Node>) => inferNode(context, node, seen),
-    declaration: (node: ast.Node, name: string) => lookupValue(context, node, name),
-    typeNames: (node: ast.TypeNode) => typeNames(context, node, new Set()),
+    declaration: (node: ast.Node) => declarationAt(checker, node),
     isPrivate: (node: ast.Node) => inferNode(context, node).has("#private"),
   };
 }
-type AuthorityFiles = Map<string, { project: Project; file: ast.SourceFile }>;
 
-async function loadReachableFiles(project: Project, root: string): Promise<AuthorityFiles> {
-  const files: AuthorityFiles = new Map();
+function loadReachableFiles(program: ast.Program, root: string): Map<string, ast.SourceFile> {
+  const files = new Map<string, ast.SourceFile>();
   const pending = Array.from(roots, (file) => resolve(root, file));
   while (pending.length) {
     const path = pending.pop()!;
     if (isSkippedAuthorityPath(files, root, path)) continue;
-    const file = await project.program.getSourceFile(path);
+    const file = program.getSourceFile(path);
     if (!file) throw new Error(`private-authority checker cannot inspect ${path}`);
-    files.set(path, { project, file });
+    files.set(path, file);
     pending.push(...resolveRuntimeDependencies(path, file));
   }
   return files;
 }
 
-function isSkippedAuthorityPath(files: AuthorityFiles, root: string, path: string): boolean {
+function isSkippedAuthorityPath(
+  files: ReadonlyMap<string, ast.SourceFile>,
+  root: string,
+  path: string,
+): boolean {
   return (
     files.has(path) ||
     Boolean(
@@ -1064,23 +936,6 @@ function resolveRuntimeDependencies(path: string, file: ast.SourceFile): string[
   return dependencies;
 }
 
-async function loadExtraFiles(
-  snapshot: Awaited<ReturnType<API["updateSnapshot"]>>,
-  root: string,
-  extraFiles: readonly string[],
-): Promise<AuthorityFiles> {
-  const files: AuthorityFiles = new Map();
-  for (const extra of extraFiles) {
-    const path = resolve(root, extra);
-    const owner = await snapshot.getDefaultProjectForFile(path);
-    const file = await owner?.program.getSourceFile(path);
-    if (!owner || !file)
-      throw new Error(`private-authority checker cannot inspect fixture ${path}`);
-    files.set(path, { project: owner, file });
-  }
-  return files;
-}
-
 function assertProcModulesClassified(root: string): void {
   for (const name of readdirSync(resolve(root, "proc"), { encoding: "utf8", recursive: true })) {
     const path = `proc/${name}`;
@@ -1091,14 +946,14 @@ function assertProcModulesClassified(root: string): void {
 }
 
 function collectAuthorityFindings(
-  files: AuthorityFiles,
+  files: ReadonlyMap<string, ast.SourceFile>,
   analysis: ReturnType<typeof inference>,
   root: string,
   extraFiles: readonly string[],
   auditDependencies: boolean,
 ): AuthorityFinding[] {
   const findings: AuthorityFinding[] = [];
-  for (const { file } of files.values()) {
+  for (const file of files.values()) {
     const path = relative(root, file.fileName);
     const enforceAllRules =
       !transportOnlyModules.has(path) &&
@@ -1114,30 +969,17 @@ export async function scanAuthorityProject(
   auditDependencies = false,
   readFile?: (path: string) => string | undefined,
 ): Promise<AuthorityFinding[]> {
-  const api = new API({ cwd: root, fs: readFile ? { readFile } : undefined });
-  try {
-    const snapshot = await api.updateSnapshot({
-      openProjects: [resolve(root, "tsconfig.json")],
-      openFiles: Array.from(extraFiles, (file) => resolve(root, file)),
-    });
-    try {
-      const project = snapshot.getProject(resolve(root, "tsconfig.json"));
-      if (!project) throw new Error("private-authority checker could not load tsconfig.json");
-      const files = await loadReachableFiles(project, root);
-      const extras = await loadExtraFiles(snapshot, root, extraFiles);
-      for (const [path, entry] of extras) files.set(path, entry);
-      assertProcModulesClassified(root);
-      const analysis = inference(
-        Array.from(files.values(), (entry) => entry.file),
-        root,
-      );
-      return collectAuthorityFindings(files, analysis, root, extraFiles, auditDependencies);
-    } finally {
-      await snapshot.dispose();
-    }
-  } finally {
-    await api.close();
+  const program = createAuthorityProgram(root, roots.concat(extraFiles), readFile);
+  const files = loadReachableFiles(program, root);
+  for (const extra of extraFiles) {
+    const path = resolve(root, extra);
+    const file = program.getSourceFile(path);
+    if (!file) throw new Error(`private-authority checker cannot inspect fixture ${path}`);
+    files.set(path, file);
   }
+  assertProcModulesClassified(root);
+  const analysis = inference(program, root);
+  return collectAuthorityFindings(files, analysis, root, extraFiles, auditDependencies);
 }
 
 function initializer(
@@ -1149,7 +991,7 @@ function initializer(
   if (seen.has(node)) return node;
   seen.add(node);
   if (!ast.isIdentifier(node)) return node;
-  const declaration = analysis.declaration(node, node.text);
+  const declaration = analysis.declaration(node);
   if (declaration && ast.isVariableDeclaration(declaration) && declaration.initializer)
     return initializer(analysis, declaration.initializer, seen);
   return node;
@@ -1166,7 +1008,7 @@ function nativeName(
   if (access && ["Object", "Reflect"].includes(access.receiver.getText()))
     return `${access.receiver.getText()}.${access.name}`;
   if (!ast.isIdentifier(node)) return "";
-  const declaration = analysis.declaration(node, node.text);
+  const declaration = analysis.declaration(node);
   if (declaration && ast.isVariableDeclaration(declaration) && declaration.initializer)
     return nativeName(analysis, declaration.initializer, seen);
   const name =
@@ -1357,7 +1199,7 @@ function scanCall(node: ast.CallExpression | ast.NewExpression, context: ScanCon
   const target = unwrap(node.expression);
   const callee = member(target);
   if (
-    isLiveTransportCall(node, callee, context.analysis) ||
+    context.analysis.isLiveTransportCall(node) ||
     (context.enforceAllRules && isAuthorityGlobal(node))
   )
     context.report(node, "authority-global");
@@ -1368,7 +1210,7 @@ function scanCall(node: ast.CallExpression | ast.NewExpression, context: ScanCon
 function arrayBindingSource(pattern: ast.ArrayBindingPattern): ast.Node | undefined {
   for (let owner: ast.Node | undefined = pattern.parent; owner; owner = owner.parent) {
     if (ast.isVariableDeclaration(owner)) return owner.initializer ?? owner;
-    if (ast.isParameterDeclaration(owner)) return owner;
+    if (ast.isParameter(owner)) return owner;
     if (
       !ast.isBindingElement(owner) &&
       !ast.isArrayBindingPattern(owner) &&
