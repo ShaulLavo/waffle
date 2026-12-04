@@ -393,6 +393,11 @@ describe("private process authority builtin boundary", () => {
       "liveReflectWorker",
       "liveReflectApply",
       "liveQualifiedSelfMessage",
+      "liveAnnotatedPortAlias",
+      "liveAssertedPortAlias",
+      "liveRepeatedGlobalQualifier",
+      "liveQualifiedReflectApply",
+      "liveCapturedFunctionBind",
       "typeAliasDoesNotShadow",
       "liveTerminalLifetimes",
       "liveTerminalInputs",
@@ -417,14 +422,35 @@ describe("private process authority builtin boundary", () => {
       "destructuredOwnedTransport",
       "reassignedTransportAlias",
       "reassignedPortAlias",
+      "localFunctionParameterBind",
       "indexedTerminalLifetimes",
     ])
       expect(rejected.has(name), name).toBe(false);
+    for (const name of [
+      "liveMessageAfterCatch",
+      "liveMessageAfterFor",
+      "liveMessageAfterForIn",
+      "liveMessageAfterForOf",
+      "liveMessageAfterSwitch",
+      "liveMessageAfterLabel",
+      "liveMessageOutsideParameter",
+      "liveAfterNamedFunction",
+      "liveMessageInsideClass",
+    ]) {
+      const expressions = cases
+        .filter(
+          (finding) =>
+            finding.rule === "authority-global" &&
+            (finding.scope === name || finding.scope.startsWith(name + ".")),
+        )
+        .map((finding) => finding.expression);
+      expect(expressions, name).toEqual(["postMessage(0)"]);
+    }
     expect(
       cases
-        .filter((finding) => finding.scope === "liveMessageAfterCatch")
+        .filter((finding) => finding.scope.startsWith("liveAfterNamedClass"))
         .map((finding) => finding.expression),
-    ).toEqual(["postMessage(0)"]);
+    ).toEqual(['new Worker("./worker.js")']);
     expect(cases.some((finding) => finding.rule === "mutable-getter")).toBe(true);
     expect(cases.some((finding) => finding.rule === "private-iteration")).toBe(true);
     expect(cases.some((finding) => finding.rule === "species")).toBe(true);
@@ -439,6 +465,25 @@ describe("private process authority builtin boundary", () => {
       "browser/terminal-input.ts",
     ])
       expect(enforcedModules).toContain(module);
+  }, 20_000);
+
+  test("var loop bindings and qualified globals use their local value bindings", async () => {
+    const entry = resolve(root, "browser/preview1-worker.ts");
+    const source = await Bun.file(entry).text();
+    const probe = `
+function ownedAfterLoop(callbacks: readonly ((value: number) => void)[]) {
+  for (var postMessage of callbacks) postMessage(1);
+  postMessage?.(2);
+}
+function ownedQualifiedSender(globalThis: { self: { postMessage(value: number): void } }) {
+  globalThis.self.postMessage(0);
+}
+`;
+    expect(
+      await scanAuthorityProject(root, [], false, (path) =>
+        path === entry ? source + probe : undefined,
+      ),
+    ).toEqual([]);
   }, 20_000);
 
   test("the default guest transport scan catches a reverted VFS doorbell", async () => {

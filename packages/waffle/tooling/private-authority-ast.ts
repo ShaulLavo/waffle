@@ -12,10 +12,17 @@ export function member(node: ast.Node): { receiver: ast.Expression; name: string
   return undefined;
 }
 
+export function wrappedExpression(node: ast.Node): ast.Expression | undefined {
+  if (
+    ast.isAsExpression(node) ||
+    ast.isTypeAssertion(node) ||
+    ast.isParenthesizedExpression(node) ||
+    ast.isNonNullExpression(node)
+  )
+    return node.expression;
+}
+
 export function unwrap(node: ast.Node): ast.Node {
-  if (ast.isAsExpression(node)) return unwrap(node.expression);
-  if (ast.isTypeAssertion(node)) return unwrap(node.expression);
-  if (ast.isParenthesizedExpression(node)) return unwrap(node.expression);
-  if (ast.isNonNullExpression(node)) return unwrap(node.expression);
-  return node;
+  const expression = wrappedExpression(node);
+  return expression ? unwrap(expression) : node;
 }

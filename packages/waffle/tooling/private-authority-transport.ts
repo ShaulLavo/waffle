@@ -1,9 +1,10 @@
 import * as ast from "typescript/unstable/ast";
-import { member, unwrap } from "./private-authority-ast.ts";
+import { member, wrappedExpression } from "./private-authority-ast.ts";
 
 interface TransportAnalysis {
   declaration(node: ast.Node, name: string): ast.Node | undefined;
   infer(node: ast.Node): ReadonlySet<string>;
+  typeNames(node: ast.TypeNode): ReadonlySet<string>;
 }
 
 function isConstDeclaration(node: ast.VariableDeclaration): boolean {
@@ -11,48 +12,81 @@ function isConstDeclaration(node: ast.VariableDeclaration): boolean {
   return ast.isVariableDeclarationList(list) && (list.flags & ast.NodeFlags.Const) !== 0;
 }
 
-function resolveAlias(
-  analysis: TransportAnalysis,
-  node: ast.Node,
-  seen = new Set<ast.Node>(),
-): ast.Node {
-  const target = unwrap(node);
-  if (!ast.isIdentifier(target) || seen.has(target)) return target;
-  seen.add(target);
-  const declaration = analysis.declaration(target, target.text);
-  if (
-    !declaration ||
-    !ast.isVariableDeclaration(declaration) ||
-    !isConstDeclaration(declaration) ||
-    !declaration.initializer
-  )
-    return target;
-  return resolveAlias(analysis, declaration.initializer, seen);
+function constInitializer(node: ast.Node, analysis: TransportAnalysis): ast.Node | undefined {
+  if (!ast.isIdentifier(node)) return;
+  const declaration = analysis.declaration(node, node.text);
+  if (declaration && ast.isVariableDeclaration(declaration) && isConstDeclaration(declaration))
+    return declaration.initializer;
+}
+
+function* referenceChain(expression: ast.Node, analysis: TransportAnalysis): Iterable<ast.Node> {
+  const seen = new Set<ast.Node>();
+  let node: ast.Node | undefined = expression;
+  while (node && !seen.has(node)) {
+    seen.add(node);
+    yield node;
+    node = wrappedExpression(node) ?? constInitializer(node, analysis);
+  }
+}
+
+function resolveAlias(analysis: TransportAnalysis, node: ast.Node): ast.Node {
+  let target = node;
+  for (const reference of referenceChain(node, analysis)) target = reference;
+  return target;
 }
 
 type TransportName = "Worker" | "postMessage";
 
-function isAmbientIdentifier(
-  node: ast.Node,
-  names: readonly string[],
-  analysis: TransportAnalysis,
-): boolean {
-  return (
-    ast.isIdentifier(node) && names.includes(node.text) && !analysis.declaration(node, node.text)
-  );
+function ambientIdentifier(node: ast.Node, analysis: TransportAnalysis): string | undefined {
+  if (ast.isIdentifier(node) && !analysis.declaration(node, node.text)) return node.text;
 }
 
-function isWorkerGlobal(origin: ast.Node, analysis: TransportAnalysis): boolean {
-  if (isAmbientIdentifier(origin, workerGlobals, analysis)) return true;
+function ambientName(origin: ast.Node, analysis: TransportAnalysis): string | undefined {
   const access = member(origin);
-  return Boolean(
-    access &&
-    workerGlobals.includes(access.name) &&
-    isAmbientIdentifier(resolveAlias(analysis, access.receiver), ["globalThis"], analysis),
-  );
+  if (!access) return ambientIdentifier(origin, analysis);
+
+  let receiver: ast.Node = access.receiver;
+  const seen = new Set<ast.Node>();
+  while (!seen.has(receiver)) {
+    seen.add(receiver);
+    const scope = resolveAlias(analysis, receiver);
+    const global = ambientIdentifier(scope, analysis);
+    if (global === "globalThis" || global === "self") return access.name;
+    const qualifier = member(scope);
+    if (!qualifier || !["globalThis", "self"].includes(qualifier.name)) return;
+    receiver = qualifier.receiver;
+  }
 }
 
 const workerGlobals = ["globalThis", "self", "window"];
+
+function isWorkerGlobal(origin: ast.Node, analysis: TransportAnalysis): boolean {
+  const name = ambientName(origin, analysis);
+  return name !== undefined && workerGlobals.includes(name);
+}
+
+function hasPortType(types: ReadonlySet<string>): boolean {
+  return types.has("MessagePort") || types.has("RuntimeWorkerHost");
+}
+
+function declaredType(node: ast.Node, analysis: TransportAnalysis): ast.TypeNode | undefined {
+  if (ast.isAsExpression(node) || ast.isTypeAssertion(node)) return node.type;
+  if (!ast.isIdentifier(node)) return;
+  const declaration = analysis.declaration(node, node.text);
+  if (
+    declaration &&
+    (ast.isVariableDeclaration(declaration) || ast.isParameterDeclaration(declaration))
+  )
+    return declaration.type;
+}
+
+function hasDeclaredPortType(receiver: ast.Node, analysis: TransportAnalysis): boolean {
+  for (const reference of referenceChain(receiver, analysis)) {
+    const type = declaredType(reference, analysis);
+    if (type && hasPortType(analysis.typeNames(type))) return true;
+  }
+  return false;
+}
 
 function isUnannotatedMutableAlias(node: ast.Node, analysis: TransportAnalysis): boolean {
   if (!ast.isIdentifier(node)) return false;
@@ -74,9 +108,9 @@ function isLiveTransportMember(
   if (property !== name) return false;
   const origin = resolveAlias(analysis, receiver);
   if (isWorkerGlobal(origin, analysis)) return true;
-  if (name !== "postMessage" || isUnannotatedMutableAlias(origin, analysis)) return false;
-  const types = analysis.infer(receiver);
-  return types.has("MessagePort") || types.has("RuntimeWorkerHost");
+  if (name !== "postMessage") return false;
+  if (isUnannotatedMutableAlias(origin, analysis)) return hasDeclaredPortType(receiver, analysis);
+  return hasPortType(analysis.infer(receiver));
 }
 
 function isDestructuredTransport(
@@ -103,8 +137,8 @@ function isLiveTransportReference(
   analysis: TransportAnalysis,
 ): boolean {
   const target = resolveAlias(analysis, expression);
-  if (isAmbientIdentifier(target, [name], analysis)) return true;
   if (ast.isIdentifier(target)) {
+    if (ambientIdentifier(target, analysis) === name) return true;
     const binding = analysis.declaration(target, target.text);
     return Boolean(
       binding && ast.isBindingElement(binding) && isDestructuredTransport(binding, name, analysis),
@@ -124,7 +158,7 @@ export function isLiveTransportCall(
   if (
     callee &&
     (callee.name === "apply" || callee.name === "construct") &&
-    isAmbientIdentifier(resolveAlias(analysis, callee.receiver), ["Reflect"], analysis)
+    ambientName(resolveAlias(analysis, callee.receiver), analysis) === "Reflect"
   ) {
     const target = node.arguments[0];
     const name = callee.name === "construct" ? "Worker" : "postMessage";

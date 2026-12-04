@@ -78,10 +78,12 @@ checks, including in dependency audit mode. The VFS doorbell uses a captured por
 method when there is no atomic waiter.
 
 The transport scan follows local `const` aliases and `const` object
-destructuring. It does not track reassignment of mutable aliases. It checks
+destructuring. Explicit port types count even when the receiver comes from a
+mutable alias. The scan does not track reassignment. It checks
 live worker-global and typed-port sends, including `call`, `apply`, and
 `Reflect.apply`, and Worker construction through `new` or `Reflect.construct`.
-It resolves literal property names. Computed names, cross-module aliasing,
+It resolves literal property names and chains of `globalThis` or `self` qualifiers.
+Computed names, cross-module aliasing,
 comma expressions such as `(0, self.postMessage)(0)`, and higher-order calls
 such as `Function.prototype.call.call(...)` are outside the analysis.
 The import graph follows runtime declarations and literal dynamic imports,

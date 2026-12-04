@@ -681,23 +681,25 @@ function inferFunctionCaptures(
 ): Set<string> {
   const result = new Set(["Function"]);
   function visit(child: ast.Node): void {
-    if (ast.isIdentifier(child) || child.kind === ast.SyntaxKind.ThisKeyword) {
-      const declared = ast.isIdentifier(child)
-        ? lookupValue(context, child, child.text)
-        : undefined;
-      let local = false;
-      for (let parent = declared; parent; parent = parent.parent) {
-        if (parent !== node) continue;
-        local = true;
-        break;
-      }
-      if (!local && inferNode(context, child, new Set(seen)).has("#private"))
-        result.add("#private");
-    }
+    if (capturesPrivateValue(context, child, node, seen)) result.add("#private");
     child.forEachChild(visit);
   }
   node.body.forEachChild(visit);
   return result;
+}
+
+function capturesPrivateValue(
+  context: InferenceContext,
+  child: ast.Node,
+  owner: ast.ArrowFunction | ast.FunctionExpression,
+  seen: Set<ast.Node>,
+): boolean {
+  if (!ast.isIdentifier(child) && child.kind !== ast.SyntaxKind.ThisKeyword) return false;
+  const declaration = ast.isIdentifier(child) ? lookupValue(context, child, child.text) : undefined;
+  for (let parent = declaration; parent; parent = parent.parent) {
+    if (parent === owner) return false;
+  }
+  return inferNode(context, child, new Set(seen)).has("#private");
 }
 
 function inferFunction(
@@ -946,6 +948,36 @@ function valueImportName(node: ast.Node): string | undefined {
     return node.name.text;
 }
 
+function isVarBinding(node: ast.Node): boolean {
+  while (ast.isBindingElement(node)) node = node.parent.parent;
+  if (!ast.isVariableDeclaration(node) || !ast.isVariableDeclarationList(node.parent)) return false;
+  return (node.parent.flags & ast.NodeFlags.BlockScoped) === 0;
+}
+
+function isLexicalBoundary(node: ast.Node): boolean {
+  return (
+    ast.isBlock(node) ||
+    ast.isCaseBlock(node) ||
+    ast.isCatchClause(node) ||
+    ast.isForStatement(node) ||
+    ast.isForInStatement(node) ||
+    ast.isForOfStatement(node)
+  );
+}
+
+function lexicalScope(node: ast.Node): ast.Node {
+  const functionScoped = isVarBinding(node);
+  let scope = node.parent;
+  while (scope.parent) {
+    if (ast.isSourceFile(scope) || ast.isFunctionLikeDeclaration(scope)) break;
+    if (ast.isClassStaticBlockDeclaration(scope)) break;
+    if (functionScoped && ast.isBlock(scope) && ast.isFunctionLikeDeclaration(scope.parent)) break;
+    if (!functionScoped && isLexicalBoundary(scope)) break;
+    scope = scope.parent;
+  }
+  return scope;
+}
+
 function inference(files: readonly ast.SourceFile[], root: string) {
   const context: InferenceContext = {
     declarations: new Map(),
@@ -954,18 +986,6 @@ function inference(files: readonly ast.SourceFile[], root: string) {
     memo: new Map(),
     root,
   };
-  function lexicalScope(node: ast.Node): ast.Node {
-    let parent = node.parent;
-    while (
-      parent.parent &&
-      !ast.isSourceFile(parent) &&
-      !ast.isBlock(parent) &&
-      !ast.isCatchClause(parent) &&
-      !ast.isFunctionLikeDeclaration(parent)
-    )
-      parent = parent.parent;
-    return parent;
-  }
   function record(scope: ast.Node, name: string, node: ast.Node): void {
     let entries = context.declarations.get(scope);
     if (!entries) context.declarations.set(scope, (entries = new Map()));
@@ -991,6 +1011,8 @@ function inference(files: readonly ast.SourceFile[], root: string) {
       record(lexicalScope(node), node.name.text, node);
     if ((ast.isFunctionDeclaration(node) || ast.isClassDeclaration(node)) && node.name)
       record(lexicalScope(node), node.name.text, node);
+    if ((ast.isFunctionExpression(node) || ast.isClassExpression(node)) && node.name)
+      record(node, node.name.text, node);
     const imported = valueImportName(node);
     if (imported) record(lexicalScope(node), imported, node);
     node.forEachChild(collect);
@@ -999,6 +1021,7 @@ function inference(files: readonly ast.SourceFile[], root: string) {
   return {
     infer: (node: ast.Node | undefined, seen?: Set<ast.Node>) => inferNode(context, node, seen),
     declaration: (node: ast.Node, name: string) => lookupValue(context, node, name),
+    typeNames: (node: ast.TypeNode) => typeNames(context, node, new Set()),
     isPrivate: (node: ast.Node) => inferNode(context, node).has("#private"),
   };
 }
