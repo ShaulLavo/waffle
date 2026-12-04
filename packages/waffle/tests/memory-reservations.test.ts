@@ -177,19 +177,99 @@ test("module declarations use actual imported and defined byte limits and errno 
   ).toBe(pages(65_536));
 });
 
-test("one page ledger preserves awaiting reachability receipts across sequential runtimes", () => {
-  const platform = bounded(PAGE_BYTES * 4);
-  const ledger = new SharedMemoryLedger(platform);
+/** A ledger whose finalization callbacks run only when the test delivers them. */
+function withheldFinalization(platform: ReturnType<typeof bounded>, source = allocations) {
+  const receipts = new Map<object, number[]>();
+  let deliver: (id: number) => void = () => {};
+  const ledger = new SharedMemoryLedger(platform, source, (receive) => {
+    deliver = receive;
+    return {
+      register: (target, id) => void receipts.set(target, (receipts.get(target) ?? []).concat(id)),
+    };
+  });
+  const collect = (target: object) => {
+    for (const id of receipts.get(target) ?? []) deliver(id);
+  };
+  return { ledger, collect };
+}
+
+test("disposal returns what only the runtime held, with no finalization callback", () => {
+  const platform = bounded(PAGE_BYTES * 4 + BOUNDED_ARENA_BYTES);
+  const { ledger, collect } = withheldFinalization(platform);
   const first = ledger.openRuntime(platform);
-  const retained = first.buffer("filesystem-root", {
+  const lane = first.buffer("filesystem-root", {
     kind: "fixed-buffer",
     length: bytes(PAGE_BYTES * 3),
   });
+  const arena = first.arenas.create(null);
+  const idle = first.groups.create({ kind: "fixed", pages: pages(1) }, null);
+  first.groups.retire(idle);
+  first.dispose();
+  // The page still reaches every backing, and no receipt is ever delivered.
+  expect([lane.byteLength, arena.maxByteLength, idle.memory.buffer.byteLength]).toEqual([
+    PAGE_BYTES * 3,
+    BOUNDED_ARENA_BYTES,
+    PAGE_BYTES,
+  ]);
+  const second = ledger.openRuntime(platform);
+  expect(second.snapshot()).toMatchObject({ reservedBytes: 0, awaitingReleaseBytes: 0 });
+  expect(
+    second.buffer("filesystem-root", { kind: "fixed-buffer", length: bytes(PAGE_BYTES * 3) })
+      .byteLength,
+  ).toBe(PAGE_BYTES * 3);
+  second.arenas.create(null);
+  second.admit(plan(1)).launched().stopped();
+  // A receipt that arrives after the release changes nothing.
+  const reserved = second.snapshot().reservedBytes;
+  collect(lane);
+  collect(arena);
+  collect(idle.memory);
+  expect(second.snapshot().reservedBytes).toBe(reserved);
+});
+
+test("group memory handed to the application stays charged until its receipt", () => {
+  const platform = bounded(PAGE_BYTES * 2);
+  const { ledger, collect } = withheldFinalization(platform);
+  const first = ledger.openRuntime(platform);
+  const exposed = first.groups.create({ kind: "fixed", pages: pages(2) }, null);
+  exposed.exposed = true;
   first.dispose();
   const second = ledger.openRuntime(platform);
-  expect(second.snapshot().awaitingReleaseBytes).toBe(PAGE_BYTES * 3);
-  expect(() => second.admit(plan(2))).toThrow(SharedMemoryAdmissionError);
-  expect(retained.byteLength).toBe(PAGE_BYTES * 3);
+  expect(second.snapshot().awaitingReleaseBytes).toBe(PAGE_BYTES * 2);
+  expect(() => second.admit(plan(1))).toThrow(SharedMemoryAdmissionError);
+  collect(exposed.memory);
+  expect(second.snapshot().reservedBytes).toBe(0);
+  second.admit(plan(1));
+});
+
+test("a native refusal before released backing is collected counts it toward the cap", () => {
+  const platform = bounded(PAGE_BYTES * 8);
+  let refuse = false;
+  const { ledger, collect } = withheldFinalization(platform, {
+    ...allocations,
+    buffer(shape) {
+      if (refuse) throw new RangeError("engine has not collected the old backing");
+      return allocations.buffer(shape);
+    },
+  });
+  const first = ledger.openRuntime(platform);
+  const lane = first.buffer("filesystem-root", {
+    kind: "fixed-buffer",
+    length: bytes(PAGE_BYTES * 4),
+  });
+  first.dispose();
+  const second = ledger.openRuntime(platform);
+  refuse = true;
+  expect(() =>
+    second.buffer("filesystem-root", { kind: "fixed-buffer", length: bytes(PAGE_BYTES) }),
+  ).toThrow(SharedMemoryAdmissionError);
+  // A collection lag is not a smaller engine: the cap keeps room for the released lane.
+  expect(second.snapshot().effectiveBudgetBytes).toBe(PAGE_BYTES * 4);
+  collect(lane);
+  expect(() =>
+    second.buffer("filesystem-root", { kind: "fixed-buffer", length: bytes(PAGE_BYTES) }),
+  ).toThrow(SharedMemoryAdmissionError);
+  expect(second.snapshot().effectiveBudgetBytes).toBe(0);
 });
 
 test("guest shared controls have an enforced pre-allocation byte limit", () => {
@@ -374,14 +454,13 @@ test("the filesystem's extra capacity is one promise with the charge the segment
   withdraw();
   expect(promise()).toEqual([]);
   expect(runtime.snapshot().reservedBytes).toBe(0);
-  // A kept promise follows the runtime to awaiting-collection, and ends with the page's last
-  // reference to the root. That receipt is local reachability, nothing more.
+  // A kept promise ends with the runtime: its segments lived in the stopped kernel Worker. A
+  // receipt for the root that arrives afterwards changes nothing.
   runtime.dataCapacity(root, bytes(SEGMENT_CAPACITY));
   runtime.dispose();
-  expect(promise().map((holder) => holder.state)).toEqual(["awaiting-collection"]);
-  expect(ledger.snapshot().awaitingReleaseBytes).toBe(SEGMENT_CAPACITY);
-  for (const id of collectors[0]!.ids.get(root) ?? []) collectors[0]!.receive(id);
   expect(promise()).toEqual([]);
+  expect(ledger.snapshot().reservedBytes).toBe(0);
+  for (const id of collectors[0]!.ids.get(root) ?? []) collectors[0]!.receive(id);
   expect(ledger.snapshot().reservedBytes).toBe(0);
 });
 
@@ -422,7 +501,7 @@ test("shared imports and absent maxima are parsed, and memory64 fails closed", (
   ).toThrow(SharedMemoryAdmissionError);
 });
 
-test("finalization is a reachability receipt and cannot erase failed-stop debt", () => {
+test("a late finalization receipt cannot erase failed-stop debt", () => {
   const registered: { target: WeakRef<object>; id: number }[] = [];
   let collect: (id: number) => void = () => {};
   const platform = bounded(PAGE_BYTES * 2);
@@ -441,11 +520,10 @@ test("finalization is a reachability receipt and cannot erase failed-stop debt",
   });
   first.dispose();
   const second = ledger.openRuntime(platform);
-  expect(second.snapshot().awaitingReleaseBytes).toBe(PAGE_BYTES);
-  expect(() => second.admit(plan(2))).toThrow(SharedMemoryAdmissionError);
+  expect(second.snapshot().awaitingReleaseBytes).toBe(0);
   expect(registered[0]?.target.deref()).toBe(buffer);
   collect(registered[0]!.id);
-  expect(second.snapshot().awaitingReleaseBytes).toBe(0);
+  expect(second.snapshot().reservedBytes).toBe(0);
   const failed = second.admit(plan(1)).launched();
   failed.failed([new Error("native stop failed")]);
   second.dispose();

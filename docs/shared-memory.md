@@ -47,7 +47,7 @@ Snapshots report `source: "default"` for omission and `source: "application"` fo
 
 The ledger tracks pipe registries, group memories, Waffle control buffers and declared guest memory. It is a reservation budget, not a resident-memory measurement.
 
-VFS lanes are allocated directly at their fixed size and are not recorded in the ledger. Standalone low-level filesystem and process construction outside a page runtime remains an explicit trusted embedding boundary.
+Each VFS lane is charged at its fixed size before it exists. Standalone low-level filesystem and process construction outside a page runtime has no ledger and remains an explicit trusted embedding boundary.
 
 The interrupt loader and link-plan loader record memory declarations from the bytes they compile. For cooperative modules you compile yourself, call `declareModuleMemory(module, source)` before launch. This is trusted embedder data on the page, not something a guest can call. A bounded runtime refuses undeclared modules.
 
@@ -69,7 +69,7 @@ Root adoption constructs the charged pipe registry and publishes it into `transp
 
 `runtime.sharedMemory.snapshot()` returns tracked holders, their declared sizes and states, available capacity, awaiting-collection bytes and debt. `effectiveBudgetBytes` is the admission cap after counted contradictions. The cap and contradiction history survive runtime disposal and later declarations, including the default. `check(plan)` is advisory and allocates nothing.
 
-Page-held backing stays charged until a finalization receipt, which proves local reachability only. Failed-stop debt never clears through finalization.
+While a runtime runs, backing it retires stays charged until a finalization receipt, which proves local reachability only. Disposal does not wait for one. It runs only after every Worker the runtime started has stopped, so it returns everything only the runtime could reach: lanes, arenas, control and pipe buffers, pooled groups and the filesystem's capacity promise. Group memory handed to the application through `MemoryGroupHandle.buffer()` still waits for its receipt. ECMAScript never promises that a finalization callback runs, so no other charge depends on one after disposal. A native refusal that comes before the engine collects released backing still counts those bytes toward the cap it records. Failed-stop debt never clears, through finalization or disposal.
 
 ## Runtime network owner
 

@@ -407,6 +407,13 @@ export class SharedMemoryLedger {
   private readonly weakReceipts = new Map<number, Holder>();
   private readonly values = new WeakMap<object, Holder>();
   private readonly headrooms = new WeakMap<Headroom, Holder>();
+  /** Each group memory's backing, so disposal can tell application-exposed memory apart. */
+  private readonly groupBackings = new WeakMap<Holder, GroupBacking>();
+  /**
+   * Page backing that disposal returned to admission before its collection receipt. The engine
+   * may still hold it, so a native refusal counts it toward the cap it records.
+   */
+  private readonly uncollected = new Set<Holder>();
   private readonly finalizer: { register(target: object, id: number): void };
   private ceiling: number | null = null;
   private readonly contradictions: SharedMemoryContradiction[] = [];
@@ -426,6 +433,10 @@ export class SharedMemoryLedger {
     if (!holder) return;
     this.weakReceipts.delete(id);
     holder.receipts--;
+    if (this.uncollected.has(holder)) {
+      if (!holder.receipts) this.uncollected.delete(holder);
+      return;
+    }
     if (holder.receipts || holder.state === "debt") return;
     if (holder.scope === "shared-guest" && holder.state !== "awaiting-collection") return;
     this.holders.delete(holder.id);
@@ -719,9 +730,13 @@ export class SharedMemoryLedger {
     const memory = this.construct(runtime, "memory-group", shape, headroom, () =>
       this.allocations.memory(shape),
     );
-    return shape.kind === "fixed"
-      ? { kind: "fixed", memory, pages: shape.pages, exposed: false }
-      : { kind: "growable", memory, maximumPages: shape.maximumPages, exposed: false };
+    const backing: GroupBacking =
+      shape.kind === "fixed"
+        ? { kind: "fixed", memory, pages: shape.pages, exposed: false }
+        : { kind: "growable", memory, maximumPages: shape.maximumPages, exposed: false };
+    const holder = this.values.get(memory);
+    if (holder) this.groupBackings.set(holder, backing);
+    return backing;
   }
   private retireGroup(idle: Map<string, GroupBacking[]>, backing: GroupBacking): void {
     const holder = this.values.get(backing.memory);
@@ -1391,23 +1406,43 @@ export class SharedMemoryLedger {
       chargedBytes: record.holder.chargedBytes,
     };
   }
+  /**
+   * The runtime calls this only after every Worker it started is physically stopped and the
+   * filesystem facade let go of its lanes, so what the runtime alone could reach returns now,
+   * the way process exit unmaps and unaccounts an address space at once. Finalization stays the
+   * receipt for backing the application may still hold: a group memory it was handed.
+   */
   private disposeRuntime(runtime: symbol): void {
     this.runtimes.delete(runtime);
     for (const record of this.sharedGuests.values())
       if (record.runtime === runtime && record.phase !== "awaiting-collection")
         this.failSharedGuest(record);
-    for (const holder of this.holders.values()) {
+    for (const holder of Array.from(this.holders.values())) {
       if (holder.runtime !== runtime || holder.state === "debt" || holder.scope === "shared-guest")
         continue;
-      holder.state = holder.scope === "worker" ? "debt" : "awaiting-collection";
+      if (holder.scope === "worker") holder.state = "debt";
+      else if (this.groupBackings.get(holder)?.exposed) holder.state = "awaiting-collection";
+      else this.releaseOwned(holder);
     }
+  }
+  private releaseOwned(holder: Holder): void {
+    this.holders.delete(holder.id);
+    holder.state = "awaiting-collection";
+    // Only page-constructed backing can outlive the release; a promise or headroom has none.
+    if (holder.receipts && (holder.value || holder.memory)) this.uncollected.add(holder);
+  }
+  private uncollectedBytes(): number {
+    let total = 0;
+    for (const holder of this.uncollected) total += holder.chargedBytes;
+    return total;
   }
   private contradiction(label: HolderLabel, requestedBytes: number): void {
     const budget = this.effectiveBudget();
     // Preserve the unbounded arena ladder until a bounded contradiction set a page cap.
     if (budget === null) return;
     const totalChargedBytesAfterRefund = this.total();
-    this.ceiling = Math.min(budget, totalChargedBytesAfterRefund);
+    // Released backing the engine has not collected yet is still in its way, not a lower cap.
+    this.ceiling = Math.min(budget, totalChargedBytesAfterRefund + this.uncollectedBytes());
     this.contradictions.push(
       Object.freeze({ label, requestedBytes, totalChargedBytesAfterRefund }),
     );

@@ -739,7 +739,7 @@ export class SharedFilesystem {
 
   private async performDispose(): Promise<void> {
     this.disposed = true;
-    // Spare lanes go with the facade; their charges return on the ledger's collection receipt.
+    // Spare lanes go with the facade; the runtime's ledger disposal returns their charges.
     this.spareLanes.length = 0;
     this.beginRuntimeDispose();
     try {
