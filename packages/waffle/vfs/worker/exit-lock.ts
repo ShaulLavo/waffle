@@ -1,73 +1,65 @@
-import { LifetimeLockHolder } from "../../core/lifetime-lock.js";
 import type {
-  KernelExitLockRequest,
+  KernelExitLockMessage,
   KernelWorkerRequest,
   KernelWorkerResponse,
 } from "./protocol.js";
 
 /**
- * Page-port admission for the kernel Worker's exit locks (core/lifetime-lock.ts). Each
- * `holdExitLock` is confirmed with a part once the lock manager has its anchor requests, and
- * answered with this Worker's lock client id once its exit lock is identified.
- *
- * Other requests wait behind each arm, so any later answer tells the page the arm is in place: the
- * first arm until it is answered, so the page is watching before startup runs; later arms only
- * until confirmed, which nobody can delay. A page without Web Locks never sends one, and nothing
- * waits.
+ * Page-port admission for the kernel Worker's exit lock. The Worker holds the page-chosen lock
+ * for its whole life, so the page's request for it is granted once the Worker's thread ends,
+ * however it ended. Nothing else is admitted, not even `init`, until the lock is held, so an exit
+ * during startup is reported too. `releaseExitLock` lets a page-owned (not terminated) Worker go.
+ * A page without Web Locks never sends `holdExitLock`, and nothing waits.
  */
 export function admitAfterExitLock(
   post: (response: KernelWorkerResponse) => void,
   serve: (request: KernelWorkerRequest) => void,
 ): (event: MessageEvent) => void {
-  const holder = new LifetimeLockHolder();
-  let waiting: KernelWorkerRequest[] = [];
-  let arms = 0;
-  let open = 0;
+  let waiting: KernelWorkerRequest[] | undefined;
+  const release = Promise.withResolvers<void>();
 
   const admit = () => {
-    if (--open > 0) return;
-    const queued = waiting;
-    waiting = [];
+    const queued = waiting ?? [];
+    waiting = undefined;
     for (const request of queued) serve(request);
   };
 
-  const hold = (request: KernelExitLockRequest) => {
-    const first = arms++ === 0;
-    let passed = false;
-    const pass = () => {
-      if (passed) return;
-      passed = true;
+  const hold = (id: number, name: string) => {
+    waiting = [];
+    const refuse = (error: unknown) => {
+      const message = error instanceof Error ? error.message : String(error);
+      post({ id, ok: false, message });
       admit();
     };
-    open++;
-    const confirm = () => {
-      post({ id: request.id, ok: true, more: true });
-      if (!first) pass();
-    };
-    void holder
-      .hold(request, confirm)
-      .then(
-        (client) => post({ id: request.id, ok: true, result: client }),
-        (error: unknown) =>
-          post({
-            id: request.id,
-            ok: false,
-            message: error instanceof Error ? error.message : String(error),
-          }),
-      )
-      .then(pass);
+    const locks = (globalThis as { navigator?: { locks?: LockManager } }).navigator?.locks;
+    if (!locks) {
+      refuse(new Error("Web Locks API is unavailable"));
+      return;
+    }
+    locks
+      .request(name, () => {
+        post({ id, ok: true });
+        admit();
+        return release.promise;
+      })
+      // Stolen once held: the page's waiter is granted, which is the accepted outcome.
+      .catch(refuse);
   };
 
   return (event: MessageEvent) => {
-    const request = event.data as KernelWorkerRequest | KernelExitLockRequest;
-    if (request.type === "holdExitLock") {
-      hold(request);
+    const message = event.data as KernelWorkerRequest | KernelExitLockMessage;
+    if (message.type === "holdExitLock") {
+      hold(message.id, message.name);
       return;
     }
-    if (open > 0) {
-      waiting.push(request);
+    if (message.type === "releaseExitLock") {
+      release.resolve();
       return;
     }
-    serve(request);
+    if (waiting) {
+      waiting.push(message);
+      return;
+    }
+    serve(message);
   };
 }

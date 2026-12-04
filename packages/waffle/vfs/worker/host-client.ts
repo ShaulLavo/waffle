@@ -1,4 +1,3 @@
-import { LifetimeWatch, lifetimeLocks } from "../../core/lifetime-lock.js";
 import { MessageChannelConstructor } from "../../proc/intrinsics/host.js";
 import { Errno, VfsErrnoError, type ErrnoCode } from "../errno.js";
 import type {
@@ -30,7 +29,7 @@ import {
   type KernelWorkerInitConfig,
   type KernelWorkerInitResult,
   type KernelWorkerNotification,
-  type KernelExitLockRequest,
+  type KernelExitLockMessage,
   type KernelWorkerRequest,
   type KernelWorkerResponse,
   type RemoteObjectRef,
@@ -68,10 +67,8 @@ export class VfsWorkerHostClient {
   private disposed = false;
   private fatal: Error | undefined;
   private mountTable: readonly MountInfo[] = [];
-  /** Reports a silent Worker exit; stopped once the page itself stops or disposes the Worker. */
-  private exitWatch: LifetimeWatch | undefined;
-  /** Later messages wait here until the exit-lock request is sent, so it is handled first. */
-  private gate: Promise<void> | undefined;
+  /** Withdraws the page's wait on the Worker's exit lock; set while the page watches. */
+  private exitWatch: AbortController | undefined;
   /** Called once when the kernel Worker is lost; the client is already fenced by then. */
   onFatal: ((error: Error) => void) | undefined;
   /** Answers the kernel's release requests: `"release"` or `"decline"` for `workspace`. */
@@ -123,7 +120,7 @@ export class VfsWorkerHostClient {
   fail(error: Error): void {
     if (this.fatal) return;
     this.fatal = error;
-    this.exitWatch?.stop();
+    this.stopExitWatch();
     this.mountTable = [];
     this.rejectPending(error);
     const listeners = Array.from(this.watchListeners);
@@ -152,23 +149,33 @@ export class VfsWorkerHostClient {
 
   /**
    * Watch for a silent exit (`self.close()` or any stop without an error event, which `onerror`
-   * misses) through the Worker's lifetime locks; see `LifetimeWatch` for why a guest cannot forge
-   * it. Messages wait until the first arm request is sent. Bun has no Web Locks: no watch.
+   * misses). The Worker holds the exit lock for its life and admits nothing before it, so this
+   * page's request is granted once the Worker is gone. Same-origin code can also steal the lock;
+   * that fails the filesystem, a denial of service it could cause through any of the origin's
+   * locks, and never lets a successor write while this Worker lives (the workspace lease stays
+   * held). Bun has no Web Locks: no watch.
    */
   private watchExit(): void {
-    const locks = lifetimeLocks();
+    const locks = (globalThis as { navigator?: { locks?: LockManager } }).navigator?.locks;
     if (!locks) return;
-    const watch = new LifetimeWatch(
-      locks,
-      `waffle-vfs-kernel-${crypto.randomUUID()}`,
-      (arm, received) =>
-        this.request({ type: "holdExitLock", ...arm }, [], received, true) as Promise<string>,
-      () => this.fail(new VfsOwnerLostError("VFS Kernel Worker exited")),
-    );
-    this.exitWatch = watch;
-    this.gate = watch.start().then(() => {
-      this.gate = undefined;
-    });
+    const name = `waffle-vfs-kernel-exit-${crypto.randomUUID()}`;
+    const withdraw = new AbortController();
+    this.exitWatch = withdraw;
+    const exited = () => this.fail(new VfsOwnerLostError("VFS Kernel Worker exited"));
+    // Sent before `init`; a refusal (no Web Locks in the Worker) leaves only `onerror`.
+    void this.call({ type: "holdExitLock", name })
+      .then(() => locks.request(name, { signal: withdraw.signal }, exited))
+      .catch(() => {});
+  }
+
+  /** Withdraw the page's wait, and let a Worker this page does not terminate drop its lock. */
+  private stopExitWatch(): void {
+    if (!this.exitWatch) return;
+    this.exitWatch.abort();
+    this.exitWatch = undefined;
+    if (this.ownsWorker) return;
+    const release: KernelExitLockMessage = { type: "releaseExitLock" };
+    isolate(() => this.worker.postMessage(release));
   }
 
   private answerRelease(workspace: string, expiresAt: number, reply: MessagePort): void {
@@ -220,7 +227,7 @@ export class VfsWorkerHostClient {
         },
         (err: unknown) => {
           // A failed startup stops the Worker, which is not a loss to report.
-          client.exitWatch?.stop();
+          client.stopExitWatch();
           if (ownsWorker) worker.terminate();
           throw err;
         },
@@ -579,7 +586,7 @@ export class VfsWorkerHostClient {
     try {
       await disposing;
     } finally {
-      this.exitWatch?.stop();
+      this.stopExitWatch();
       if (this.ownsWorker) this.worker.terminate();
       this.rejectPending(disposedError());
     }
@@ -741,46 +748,21 @@ export class VfsWorkerHostClient {
   }
 
   private call(
-    body: DistributiveOmit<KernelWorkerRequest, "id">,
+    body: DistributiveOmit<KernelWorkerRequest | HoldExitLock, "id">,
     transfer: Transferable[] = [],
     onPart?: PendingRequest["onPart"],
-  ): Promise<unknown> {
-    return this.request(body, transfer, onPart, false);
-  }
-
-  /** `ungated` sends at once, ahead of messages still waiting on the exit-lock request. */
-  private request(
-    body: DistributiveOmit<KernelWorkerRequest | KernelExitLockRequest, "id">,
-    transfer: Transferable[],
-    onPart: PendingRequest["onPart"],
-    ungated: boolean,
   ): Promise<unknown> {
     if (this.fatal) return Promise.reject(this.fatal);
     if (this.disposed) return Promise.reject(disposedError());
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
       this.pending.set(id, { resolve, reject, onPart });
-      const message = { ...body, id };
-      if (ungated || !this.gate) {
-        this.worker.postMessage(message, transfer);
-        return;
-      }
-      void this.gate.then(() => this.post(id, message, transfer));
+      this.worker.postMessage({ ...body, id }, transfer);
     });
-  }
-
-  /** A deferred send; a message the Worker cannot take rejects its own request. */
-  private post(id: number, message: unknown, transfer: Transferable[]): void {
-    try {
-      this.worker.postMessage(message, transfer);
-    } catch (error) {
-      const entry = this.pending.get(id);
-      this.pending.delete(id);
-      entry?.reject(error instanceof Error ? error : new Error(String(error)));
-    }
   }
 }
 
+type HoldExitLock = Extract<KernelExitLockMessage, { readonly type: "holdExitLock" }>;
 type DistributiveOmit<T, K extends keyof T> = T extends unknown ? Omit<T, K> : never;
 
 function disposedError(): VfsErrnoError {

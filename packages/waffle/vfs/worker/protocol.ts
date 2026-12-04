@@ -94,15 +94,12 @@ export interface AdmittedGuestLane {
 }
 
 /**
- * Hold `exit` and queue on each page-held anchor (core/lifetime-lock.ts); answered with this
- * Worker's lock client id. Admitted ahead of the kernel's requests (exit-lock.ts).
+ * The kernel Worker's exit lock (exit-lock.ts): `holdExitLock` is answered once the Worker holds
+ * `name` for its life; `releaseExitLock` lets it go when the page disposes a Worker it keeps.
  */
-export interface KernelExitLockRequest {
-  readonly id: number;
-  readonly type: "holdExitLock";
-  readonly exit: string;
-  readonly anchors: readonly string[];
-}
+export type KernelExitLockMessage =
+  | { readonly id: number; readonly type: "holdExitLock"; readonly name: string }
+  | { readonly type: "releaseExitLock" };
 
 export type KernelWorkerRequest =
   | { readonly id: number; readonly type: "init"; readonly config: KernelWorkerInitConfig }

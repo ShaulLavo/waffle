@@ -4,43 +4,33 @@ import { engines, runIsolatedPages } from "./isolated-page-runner.js";
 import type { SilentExitCase, SilentExitReport } from "./vfs-silent-exit-browser.js";
 
 // A kernel filesystem Worker that calls self.close() fires no error event. The page learns of
-// the exit from the Worker's lifetime locks (core/lifetime-lock.ts): pending calls reject with
-// the exit, the filesystem fails, and dispose() settles. A same-origin guest that steals or holds
-// those locks must cause at most a re-check, never a false failure.
+// the exit from the Worker's exit lock (vfs/worker/exit-lock.ts): pending calls reject with the
+// exit, the filesystem fails, and dispose() settles. A same-origin steal of that lock fails the
+// filesystem too (an accepted denial of service), and disposal releases every exit lock.
 const EXITED = "rejected: VFS Kernel Worker exited";
 const failedThenDisposed = { status: "failed", error: "VFS Kernel Worker exited" };
 const disposedCleanly = { dispose: "resolved", final: "disposed" };
-const afterAttack = ["touched", "rearmed", "resolved", "ready", EXITED];
+const released = "exit locks: held 0, pending 0";
 
 const expected: Record<SilentExitCase, SilentExitReport> = {
-  exitWhileRequestsPend: { calls: [EXITED, EXITED], ...failedThenDisposed, ...disposedCleanly },
+  exitAfterManyOperations: { calls: [EXITED, EXITED], ...failedThenDisposed, ...disposedCleanly },
   // A disposal the Worker never answered rejects with the exit: its flush is unproven.
   exitDuringDispose: { calls: [], status: "", error: "", dispose: EXITED, final: "disposed" },
-  exitDuringStartup: { calls: [EXITED], ...failedThenDisposed, ...disposedCleanly },
-  guestStealsExitLock: { calls: afterAttack, ...failedThenDisposed, ...disposedCleanly },
-  guestHoldsExitLock: {
-    calls: ["resolved", "ready"].concat(afterAttack),
-    ...failedThenDisposed,
+  exitAtStartup: { calls: [EXITED], ...failedThenDisposed, ...disposedCleanly },
+  exitDuringInit: { calls: [EXITED], ...failedThenDisposed, ...disposedCleanly },
+  guestStealsExitLock: { calls: [EXITED, EXITED], ...failedThenDisposed, ...disposedCleanly },
+  disposeReleasesLocks: {
+    calls: ["resolved", released],
+    status: "",
+    error: "",
     ...disposedCleanly,
   },
-  guestStealsAnchor: { calls: afterAttack, ...failedThenDisposed, ...disposedCleanly },
-  guestStealsBoth: { calls: afterAttack, ...failedThenDisposed, ...disposedCleanly },
-  exitDuringExitLockRearm: {
-    calls: ["touched", EXITED],
-    ...failedThenDisposed,
-    ...disposedCleanly,
-  },
-  exitDuringAnchorRearm: { calls: ["touched", EXITED], ...failedThenDisposed, ...disposedCleanly },
-  exitWhileGuestQueues: { calls: ["touched", EXITED], ...failedThenDisposed, ...disposedCleanly },
-  exitWhileGuestKeepsExitLock: {
-    calls: ["touched", EXITED],
-    ...failedThenDisposed,
-    ...disposedCleanly,
-  },
-  boundedAfterSteals: {
-    calls: ["bounded (held 3, pending 3)"].concat(afterAttack),
-    ...failedThenDisposed,
-    ...disposedCleanly,
+  callerOwnedDisposeReleasesLocks: {
+    calls: ["resolved", released],
+    status: "",
+    error: "",
+    dispose: "resolved",
+    final: "",
   },
 };
 
@@ -60,7 +50,6 @@ await runIsolatedPages({
   sources: {
     "/tests.js": "vfs-silent-exit-browser.ts",
     "/silent-exit-fs-worker.js": "fixtures/silent-exit-fs-worker.ts",
-    "/lock-attacker-worker.js": "fixtures/lock-attacker-worker.ts",
   },
   names: process.argv.length > 2 ? process.argv.slice(2) : Object.keys(engines),
   async evaluate(page) {

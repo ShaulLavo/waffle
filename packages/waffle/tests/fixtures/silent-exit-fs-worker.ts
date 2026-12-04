@@ -2,11 +2,10 @@ import { installVfsKernelWorker } from "../../vfs/worker/kernel-worker.js";
 
 /**
  * The real kernel Worker, except that it calls `self.close()` instead of answering a trigger,
- * which fires no error event. The hash picks the trigger: none for a `stat` of `/exit-silently`
- * (served as a stat of `/` and closed on its answer, so the kernel admits it like any request),
- * `#dispose` for the disposal, `#init` for startup, `#rearm` for the page's second exit-lock arm
- * (it never gets an answer). The kernel admits init only after its exit lock is held, so `#init`
- * closes once its final reply is out, as a startup crash would.
+ * which fires no error event. Triggers are served first and closed on their answer, so the kernel
+ * admits them as it would any request. The hash picks the trigger: none for a `stat` of
+ * `/exit-silently` (served as a stat of `/`), `#dispose` for the disposal, `#init` for startup,
+ * `#startup` for the exit-lock answer (the lock is held, `init` dropped unserved).
  */
 const scope = self as unknown as {
   location: { readonly hash: string };
@@ -18,44 +17,41 @@ installVfsKernelWorker(scope);
 const serve = scope.onmessage!;
 const send = scope.postMessage.bind(scope);
 const trigger = scope.location.hash.slice(1) || "stat";
-const armed = Promise.withResolvers<void>();
-let armId: number | undefined;
-let arms = 0;
-/** Requests the kernel serves but never answers: it closes instead, once admitted and handled. */
+/** Requests the kernel serves but never answers: it closes instead. */
 const doomed = new Set<number>();
 
 scope.postMessage = (message, transfer) => {
-  const reply = message as { readonly id?: number; readonly more?: true };
-  if (reply.id !== undefined && doomed.has(reply.id)) {
+  if (doomed.has((message as { readonly id?: number }).id ?? -1)) {
     scope.close();
     return;
   }
   send(message, transfer);
-  if (reply.id === armId && !reply.more) armed.resolve();
 };
 
 function triggered(request: { readonly type: string; readonly path?: string }): boolean {
-  if (trigger === "rearm") return request.type === "holdExitLock" && ++arms === 2;
+  if (trigger === "startup") return true;
   if (request.type !== trigger) return false;
   return trigger !== "stat" || request.path === "/exit-silently";
 }
 
 scope.onmessage = (event: MessageEvent) => {
   const request = event.data as { readonly type: string; readonly id: number };
-  if (request.type === "holdExitLock") armId = request.id;
   if (!triggered(request)) {
     serve(event);
     return;
   }
-  if (trigger === "init") {
-    void armed.promise.then(() => scope.close());
+  if (trigger === "startup") {
+    // `init` never runs; the Worker closes once the exit-lock answer is out.
+    if (request.type !== "holdExitLock") return;
+    serve(event);
+    const posted = scope.postMessage;
+    scope.postMessage = (message, transfer) => {
+      posted(message, transfer);
+      if ((message as { readonly id?: number }).id === request.id) scope.close();
+    };
     return;
   }
-  if (trigger === "stat") {
-    // Serve a harmless stat in its place, so the kernel admits it as it would the real one.
-    doomed.add(request.id);
-    serve(new MessageEvent("message", { data: { ...request, path: "/" } }));
-    return;
-  }
-  scope.close();
+  doomed.add(request.id);
+  const data = trigger === "stat" ? { ...request, path: "/" } : request;
+  serve(new MessageEvent("message", { data }));
 };
