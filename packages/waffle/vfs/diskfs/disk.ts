@@ -34,6 +34,12 @@ export interface ExtentDisk {
   /** True when the underlying backend experienced a fatal flush/barrier fault requiring reopen. */
   readonly faulted?: boolean;
   /**
+   * Why the backend's own storage format, found at open, is newer than this build; undefined
+   * when it is supported. Diskfs reports it only after the superblock and root pass every check
+   * a version 1 reader can make, so damage is never reported as a newer format.
+   */
+  readonly unsupportedFormat: string | undefined;
+  /**
    * Fence out every earlier owner before this one writes. Diskfs calls it once the superblock and
    * root record validate, so those refusals change nothing, then reloads the volume under the
    * fence; allocator setup and crash recovery run after it, so their refusals follow the fence.
@@ -88,6 +94,7 @@ export interface DiskFaultConfig {
 export class FaultingMemoryDisk implements ExtentDisk {
   readonly backend = "memory" as const;
   readonly readOnly: boolean;
+  readonly unsupportedFormat = undefined;
 
   private readonly durableExtents = new Map<number, Map<number, Uint8Array>>();
   private readonly pendingExtents = new Map<number, Map<number, Uint8Array>>();

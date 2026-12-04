@@ -641,6 +641,7 @@ describe("Diskfs Storage 1B & 1C: allocator reserve, bounded tracing GC, extent 
       const idbDisk = {
         backend: "indexeddb" as const,
         readOnly: false,
+        unsupportedFormat: undefined,
         provisionExtent: (e: number) => baseDisk.provisionExtent(e),
         read: (a: Parameters<FaultingMemoryDisk["read"]>[0], into: Uint8Array) =>
           baseDisk.read(a, into),

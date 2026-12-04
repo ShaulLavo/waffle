@@ -5,6 +5,7 @@ import {
   DiskfsDriver,
   FORMAT_MAJOR_V1,
   FaultingMemoryDisk,
+  LifecycleState,
   decodeSuperblockSlot,
   encodeSuperblockSlot,
   unpackPbn,
@@ -336,6 +337,49 @@ describe("IndexedDB volumes refuse a mount without changing it", () => {
     ]);
     const before = await records();
     await expectCorrupt(mount(), "CORRUPT_DISK");
+    expect(await records()).toEqual(before);
+  });
+
+  /** A formatted volume whose newest slot is superseded by a valid DELETING slot. */
+  async function deletingVolume(): Promise<void> {
+    const [formatted] = await volumeHistory(0);
+    const slots = slotsOf(formatted!);
+    const envelope = newest(slots);
+    const deleting = encodeSuperblockSlot({
+      ...envelope,
+      commitSequence: envelope.commitSequence + 1n,
+      lifecycle: LifecycleState.DELETING,
+      rootRef: { pbn: 0n, incarnation: 0n, crc: 0 },
+    });
+    await writeRecords([[META_KEYS[1 - newestSlot(slots)]!, deleting]]);
+  }
+
+  test("a deleting volume under a newer control schema is unsupported, not deleted", async () => {
+    await deletingVolume();
+    await expectCorrupt(mount(), "DELETED_WORKSPACE");
+    await writeRecords([[EPOCH_KEY, FUTURE_CONTROL]]);
+    const before = await records();
+    await expectCorrupt(mount(), "UNSUPPORTED_FORMAT");
+    await expectCorrupt(mount({ create: false }), "UNSUPPORTED_FORMAT");
+    expect(await records()).toEqual(before);
+  });
+
+  test("a newer control schema never hides blocks that lost both slots", async () => {
+    await volumeHistory(1);
+    await writeRecords([[EPOCH_KEY, FUTURE_CONTROL]], META_KEYS);
+    const before = await records();
+    expect(before.some(([key]) => (key as unknown[])[0] === "block")).toBe(true);
+    await expectCorrupt(mount(), "CORRUPT_DISK");
+    await expectCorrupt(mount({ create: false }), "CORRUPT_DISK");
+    expect(await records()).toEqual(before);
+  });
+
+  test("an empty store under a newer control schema keeps its refusals", async () => {
+    await (await openDisk()).close();
+    await writeRecords([[EPOCH_KEY, FUTURE_CONTROL]]);
+    const before = await records();
+    await expectCorrupt(mount(), "UNSUPPORTED_FORMAT");
+    await expectCorrupt(mount({ create: false }), "CORRUPT_DISK");
     expect(await records()).toEqual(before);
   });
 

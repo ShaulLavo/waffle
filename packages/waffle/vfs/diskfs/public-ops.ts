@@ -113,7 +113,8 @@ export async function bootstrapDiskfsVolume(
     const { envelope, unsupported } = selectSuperblock(slot0, slot1, options.expectedUuid);
     if (envelope.lifecycle !== LifecycleState.ACTIVE) {
       // A newer format's volume is never reported as one this build may finish deleting.
-      if (unsupported) throw new CorruptDiskError("UNSUPPORTED_FORMAT", unsupported);
+      const newer = unsupported ?? disk.unsupportedFormat;
+      if (newer) throw new CorruptDiskError("UNSUPPORTED_FORMAT", newer);
       throw new CorruptDiskError("DELETED_WORKSPACE", "Volume is deleting or deleted");
     }
     return unpackPbn(envelope.rootRef.pbn);
@@ -123,7 +124,8 @@ export async function bootstrapDiskfsVolume(
   const selection = selectSuperblock(head.slot0, head.slot1, options.expectedUuid);
   const { envelope, activeSlot, forcedReadOnly } = selection;
   const effectiveReadOnly = Boolean(disk.readOnly || options.readOnly || forcedReadOnly);
-  const rootRecord = classifiedRootRecord(head.root, envelope, selection.unsupported);
+  const unsupported = selection.unsupported ?? disk.unsupportedFormat;
+  const rootRecord = classifiedRootRecord(head.root, envelope, unsupported);
   return {
     fresh: false,
     uuid: envelope.uuid,

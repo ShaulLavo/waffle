@@ -4,6 +4,7 @@ import type { ExtentDisk } from "../vfs/diskfs/disk.js";
 import { DiskfsDriver } from "../vfs/diskfs/engine.js";
 import {
   FORMAT_MAJOR_V1,
+  LifecycleState,
   decodeSuperblockSlot,
   encodeSuperblockSlot,
   selectSuperblock,
@@ -163,17 +164,36 @@ function sameRecord(left: StoredRecord | undefined, right: StoredRecord | undefi
   return sameValue(left.value, right.value);
 }
 
-/** The key of the root block the newest superblock slot of a closed volume points at. */
-async function activeRootKey(workspace: string): Promise<IDBValidKey> {
+/** The newest superblock slot of a closed volume, and the slot key it is stored under. */
+async function newestSlot(workspace: string) {
   const slots = await readDiskRecords(workspace, META_KEYS);
-  const envelopes = slots.flatMap((slot) => {
+  const envelopes = slots.flatMap((slot, i) => {
     const bytes = slot?.value;
     const envelope = bytes instanceof Uint8Array ? decodeSuperblockSlot(bytes) : undefined;
-    return envelope ? [envelope] : [];
+    return envelope ? [{ envelope, slot: i }] : [];
   });
-  const newest = envelopes.reduce((a, b) => (b.commitSequence > a.commitSequence ? b : a));
-  const { extent, block } = unpackPbn(newest.rootRef.pbn);
+  return envelopes.reduce((a, b) =>
+    b.envelope.commitSequence > a.envelope.commitSequence ? b : a,
+  );
+}
+
+/** The key of the root block the newest superblock slot of a closed volume points at. */
+async function activeRootKey(workspace: string): Promise<IDBValidKey> {
+  const { envelope } = await newestSlot(workspace);
+  const { extent, block } = unpackPbn(envelope.rootRef.pbn);
   return ["block", extent, block];
+}
+
+/** Supersede a closed volume's newest slot with a valid DELETING one in the other slot. */
+async function seedDeletingSlot(workspace: string): Promise<void> {
+  const { envelope, slot } = await newestSlot(workspace);
+  const deleting = encodeSuperblockSlot({
+    ...envelope,
+    commitSequence: envelope.commitSequence + 1n,
+    lifecycle: LifecycleState.DELETING,
+    rootRef: { pbn: 0n, incarnation: 0n, crc: 0 },
+  });
+  await writeDiskRecords(workspace, [[META_KEYS[1 - slot]!, deleting]]);
 }
 
 /** Mount workspace 0, expect the mount to be refused, and expect `keys` to hold what they held. */
@@ -638,6 +658,37 @@ function controlRecordCases(): readonly WorkspaceCase[] {
   }));
 }
 
+/** Damage a future control schema must never hide: each case deletes keys of a written volume. */
+function futureControlDamageCases(): readonly WorkspaceCase[] {
+  const table: readonly (readonly [string, (root: IDBValidKey) => IDBValidKey[], string])[] = [
+    ["a missing root block", (root) => [root], "Missing root record block"],
+    [
+      "blocks without superblock slots",
+      () => META_KEYS,
+      "IndexedDB volume has blocks but no superblock slots",
+    ],
+  ];
+  return table.map(([what, deletes, message]) => ({
+    label: `reports a future control schema over ${what} as an I/O error`,
+    workspaces: 1,
+    backends: ["indexeddb"],
+    async run(open, _physical, workspace) {
+      const first = await open(0);
+      await first.writeFile("/kept.txt", "kept");
+      await first.dispose();
+      const name = workspace(0);
+      const root = await activeRootKey(name);
+      await writeDiskRecords(name, [[EPOCH_KEY, { schema: 2, epoch: 1 }]], deletes(root));
+      await expectRefusedUnchanged(
+        open,
+        name,
+        [EPOCH_KEY, ...META_KEYS, root],
+        expectCorrupt(message),
+      );
+    },
+  }));
+}
+
 const workspaceCases: readonly WorkspaceCase[] = [
   {
     label: "reports UNSUPPORTED_FORMAT when opening a future diskfs format",
@@ -699,6 +750,7 @@ const workspaceCases: readonly WorkspaceCase[] = [
     },
   },
   ...controlRecordCases(),
+  ...futureControlDamageCases(),
   {
     label: "reports a stored undefined control record as an I/O error and leaves it in place",
     workspaces: 1,
@@ -790,21 +842,19 @@ const workspaceCases: readonly WorkspaceCase[] = [
     },
   },
   {
-    label: "reports a future control schema over a missing root block as an I/O error",
+    label: "reports a deleting volume under a future control schema as UNSUPPORTED_FORMAT",
     workspaces: 1,
     backends: ["indexeddb"],
     async run(open, _physical, workspace) {
-      const first = await open(0);
-      await first.writeFile("/kept.txt", "kept");
-      await first.dispose();
+      await (await open(0)).dispose();
       const name = workspace(0);
-      const root = await activeRootKey(name);
-      await writeDiskRecords(name, [[EPOCH_KEY, { schema: 2, epoch: 1 }]], [root]);
+      await seedDeletingSlot(name);
+      await writeDiskRecords(name, [[EPOCH_KEY, { schema: 2, epoch: 1 }]]);
       await expectRefusedUnchanged(
         open,
         name,
-        [EPOCH_KEY, ...META_KEYS, root],
-        expectCorrupt("Missing root record block"),
+        [EPOCH_KEY, ...META_KEYS],
+        expectUnsupported("Unknown IndexedDB adapter control schema: 2"),
       );
     },
   },

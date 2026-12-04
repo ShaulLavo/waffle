@@ -327,6 +327,9 @@ export class OpfsExtentDisk implements ExtentDisk {
     await this.send({ id: 0, incarnation: this.incarnation, kind: "write-runs", runs }, transfer);
   }
 
+  /** OPFS stores no adapter format of its own beyond diskfs's superblock and root. */
+  readonly unsupportedFormat = undefined;
+
   /**
    * OPFS fences at open: the I/O Worker holds the volume's exclusive `meta` sync access handle,
    * so no earlier owner can still publish a root.
