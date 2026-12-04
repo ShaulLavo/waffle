@@ -557,7 +557,7 @@ The carrier itself (`server/src/webtransport/`) and the stream core it shares wi
 
 ## Relay request head reader
 
-`packages/waffle-relay/server/src/head.rs` reads each request head before Hyper sees the connection, so a peer holding a partial head costs only that head's bytes. To reach the same verdict as Hyper on the same bytes, it follows Hyper 1.13.0's read order: a full parse of the first read, then a fresh parse only once newly read bytes hold a head terminator. `ends` is that terminator scan, `is_complete_fast` in `src/proto/h1/role.rs` at [hyperium/hyper revision `55247767429fb29753f724b467869aa6203db532`](https://github.com/hyperium/hyper/blob/55247767429fb29753f724b467869aa6203db532/src/proto/h1/role.rs), rewritten with `starts_with` and otherwise unchanged. Recheck it when the relay moves to a new Hyper release.
+`packages/waffle-relay/server/src/head.rs` reads each request head before Hyper sees the connection, so a peer holding a partial head costs only that head's bytes. To reach the same verdict as Hyper on the same bytes, it follows Hyper 1.13.0's read order: one read per parse decision, a full parse of the first read, then a fresh parse only once newly read bytes hold a head terminator. `ends` is that terminator scan, `is_complete_fast` in `src/proto/h1/role.rs` at [hyperium/hyper revision `55247767429fb29753f724b467869aa6203db532`](https://github.com/hyperium/hyper/blob/55247767429fb29753f724b467869aa6203db532/src/proto/h1/role.rs), rewritten with `starts_with` and otherwise unchanged. Recheck it when the relay moves to a new Hyper release.
 
 ## WebTransport relay adapter
 
