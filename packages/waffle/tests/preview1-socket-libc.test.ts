@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { join } from "node:path";
@@ -33,7 +34,7 @@ beforeAll(async () => {
         "--target=wasm32-wasip1",
         `--sysroot=${sysroot}`,
         "-O2",
-        new URL("./fixtures/preview1-socket.c", import.meta.url).pathname,
+        fileURLToPath(new URL("./fixtures/preview1-socket.c", import.meta.url)),
         "-o",
         fixture,
       ],

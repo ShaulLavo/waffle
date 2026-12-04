@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import { expect, test } from "bun:test";
 import { execFileSync, spawnSync } from "node:child_process";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -13,7 +14,7 @@ function capture(
   root: string,
   fallback: string,
   agent = "desktop",
-  fixture = new URL("./fixtures/default-allocation-capture.ts", import.meta.url).pathname,
+  fixture = fileURLToPath(new URL("./fixtures/default-allocation-capture.ts", import.meta.url)),
 ) {
   const result = spawnSync(process.execPath, [fixture, root, fallback, agent], {
     encoding: "utf8",

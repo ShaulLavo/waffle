@@ -1,4 +1,5 @@
 import { existsSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { resolve } from "node:path";
 import {
   compileSpawnLatencyGuests,
@@ -125,7 +126,7 @@ async function serve(port: number): Promise<void> {
   const scripts = new Map<string, Blob>();
   for (const [path, source] of Object.entries(pageSources)) {
     const build = await Bun.build({
-      entrypoints: [new URL(source, import.meta.url).pathname],
+      entrypoints: [fileURLToPath(new URL(source, import.meta.url))],
       target: "browser",
     });
     if (!build.success) throw new AggregateError(build.logs, `Failed to build ${source}`);

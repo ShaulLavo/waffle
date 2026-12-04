@@ -1,8 +1,9 @@
+import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
 import { brotliCompressSync, constants, gzipSync } from "node:zlib";
 
 const result = await Bun.build({
-  entrypoints: [new URL("../src/catalog.ts", import.meta.url).pathname],
+  entrypoints: [fileURLToPath(new URL("../src/catalog.ts", import.meta.url))],
   target: "browser",
   format: "esm",
   splitting: true,
