@@ -374,6 +374,28 @@ fn socket_error(error: io::Error) -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::{Ipv4Addr, Ipv6Addr, TcpStream};
+    use std::time::Duration;
+
+    #[test]
+    fn unspecified_listener_clears_ipv6_only_on_the_native_socket() {
+        let mut tcp = crate::Tcp::new(NativeHost::default());
+        let Ok(listener) = tcp.host.open(true) else {
+            eprintln!("SKIP IPv6-only control: IPv6 unavailable");
+            return;
+        };
+        let control = tcp.host.socket(listener).unwrap();
+        control.set_only_v6(true).unwrap();
+        assert!(control.only_v6().unwrap());
+
+        let address = SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 0);
+        tcp.configure_listener(listener, address, true).unwrap();
+        assert!(!tcp.host.socket(listener).unwrap().only_v6().unwrap());
+
+        let port = tcp.host.local_addr(listener).unwrap().port();
+        let ipv4 = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port);
+        TcpStream::connect_timeout(&ipv4, Duration::from_secs(2)).unwrap();
+    }
 
     #[test]
     fn outgoing_and_accepted_connections_enable_nodelay() {

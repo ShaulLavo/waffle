@@ -1,7 +1,6 @@
 mod support;
-use socket2::{Domain, Protocol, Socket, Type};
 use std::io::{self, Read, Write};
-use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpStream};
+use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpStream};
 use std::thread;
 use std::time::{Duration, Instant};
 use waffle_tcp::{Tcp, native::NativeHost};
@@ -48,8 +47,15 @@ fn assert_unaccepted_peer_closed(mut peer: TcpStream) {
     );
 }
 
+fn assert_address_released(tcp: &mut Tcp<NativeHost>, address: SocketAddr) {
+    let rebound = tcp.listen(address).unwrap();
+    assert_eq!(tcp.local_addr(rebound).unwrap(), address);
+    tcp.close(rebound).unwrap();
+}
+
 #[test]
 fn unspecified_listener_accepts_ipv4() {
+    let _ports = support::lock_listener_ports();
     let mut tcp = Tcp::new(NativeHost::default());
     let listener = tcp.listen_default(0).unwrap();
     let address = SocketAddr::new(
@@ -76,6 +82,7 @@ fn unspecified_listener_accepts_ipv4() {
 
 #[test]
 fn native_client_uses_nonblocking_io_and_typed_addresses() {
+    let _ports = support::lock_listener_ports();
     let mut tcp = Tcp::new(NativeHost::default());
     let listener = tcp.listen("127.0.0.1:0".parse().unwrap()).unwrap();
     let address = tcp.local_addr(listener).unwrap();
@@ -109,6 +116,7 @@ fn native_client_uses_nonblocking_io_and_typed_addresses() {
 
 #[test]
 fn listener_close_terminates_unaccepted_peer_but_keeps_accepted_streams_alive() {
+    let _ports = support::lock_listener_ports();
     let mut tcp = Tcp::new(NativeHost::default());
     let listener = tcp.listen("127.0.0.1:0".parse().unwrap()).unwrap();
     let address = tcp.local_addr(listener).unwrap();
@@ -116,24 +124,27 @@ fn listener_close_terminates_unaccepted_peer_but_keeps_accepted_streams_alive() 
     let server = wait(|| tcp.accept(listener));
     let unaccepted = TcpStream::connect(address).unwrap();
     tcp.close(listener).unwrap();
-    // The queued peer belongs to this listener even if another test now owns the port.
     assert_unaccepted_peer_closed(unaccepted);
     write_all(&mut tcp, client, b"live");
     let mut bytes = [0; 4];
     read_exact(&mut tcp, server, &mut bytes);
     tcp.close(client).unwrap();
     tcp.close(server).unwrap();
+    assert_address_released(&mut tcp, address);
     assert!(tcp.accept(listener).is_err());
 }
 
 #[test]
 fn dropping_transport_closes_listener_even_without_explicit_close() {
-    let unaccepted = {
+    let _ports = support::lock_listener_ports();
+    let (address, unaccepted) = {
         let mut tcp = Tcp::new(NativeHost::default());
         let listener = tcp.listen("127.0.0.1:0".parse().unwrap()).unwrap();
-        TcpStream::connect(tcp.local_addr(listener).unwrap()).unwrap()
+        let address = tcp.local_addr(listener).unwrap();
+        (address, TcpStream::connect(address).unwrap())
     };
     assert_unaccepted_peer_closed(unaccepted);
+    assert_address_released(&mut Tcp::new(NativeHost::default()), address);
 }
 
 #[cfg(target_os = "linux")]
@@ -150,6 +161,7 @@ fn unspecified_listener_falls_back_without_ipv6() {
         unspecified_listener_accepts_ipv4();
         return;
     }
+    let _ports = support::lock_listener_ports();
     let mut child = std::process::Command::new(std::env::current_exe().unwrap());
     child
         .args(["--exact", "unspecified_listener_falls_back_without_ipv6"])
@@ -162,6 +174,7 @@ fn unspecified_listener_falls_back_without_ipv6() {
 
 #[test]
 fn real_ipv6_loopback_when_available() {
+    let _ports = support::lock_listener_ports();
     let probe = match std::net::TcpListener::bind(("::1", 0)) {
         Ok(listener) => listener,
         Err(error) => {
@@ -186,47 +199,12 @@ fn real_ipv6_loopback_when_available() {
 
 #[test]
 fn listener_close_terminates_unaccepted_peer_with_eof_or_reset() {
+    let _ports = support::lock_listener_ports();
     let mut tcp = Tcp::new(NativeHost::default());
     let listener = tcp.listen("127.0.0.1:0".parse().unwrap()).unwrap();
     let address = tcp.local_addr(listener).unwrap();
     let client = TcpStream::connect(address).unwrap();
     tcp.close(listener).unwrap();
     assert_unaccepted_peer_closed(client);
-}
-
-fn ipv6_only_control() -> Option<(Socket, Socket, SocketAddr)> {
-    let open_ipv6 = || Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP));
-    let Ok(first) = open_ipv6() else {
-        eprintln!("SKIP IPv6-only control: IPv6 unavailable");
-        return None;
-    };
-    let ipv6_address = SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 0);
-    let candidates = std::iter::once(first).chain(std::iter::repeat_with(|| open_ipv6().unwrap()));
-    let mut occupied = Vec::new();
-    for control in candidates.take(16) {
-        control.set_only_v6(true).unwrap();
-        control.bind(&ipv6_address.into()).unwrap();
-        let port = control.local_addr().unwrap().as_socket().unwrap().port();
-        let address = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port);
-        // The IPv6-only bind leaves IPv4 free. Bind without listening so the probe
-        // cannot connect to another test's listener on the same port.
-        let reservation = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
-        match reservation.bind(&address.into()) {
-            Ok(()) => return Some((control, reservation, address)),
-            // Keep this IPv6 port occupied so the next candidate gets a different one.
-            Err(error) if error.kind() == io::ErrorKind::AddrInUse => occupied.push(control),
-            Err(error) => panic!("cannot reserve IPv4 control address {address}: {error}"),
-        }
-    }
-    panic!("could not reserve a port for the IPv6-only control and the IPv4 probe");
-}
-
-#[test]
-fn ipv6_only_os_default_is_overridden_for_unspecified_listener() {
-    let Some((control, _ipv4_reservation, address)) = ipv6_only_control() else {
-        return;
-    };
-    control.listen(8).unwrap();
-    assert!(TcpStream::connect_timeout(&address, Duration::from_secs(1)).is_err());
-    unspecified_listener_accepts_ipv4();
+    assert_address_released(&mut tcp, address);
 }
