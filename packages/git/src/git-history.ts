@@ -10,6 +10,7 @@ import {
 import { conflictStatus, requireMergedIndex, warn, withIndexLock } from "./git-index";
 import { checkoutWorktree } from "./git-worktree";
 import { requireRefNames, requireSafeNames } from "./git-names";
+import { logConfig, logFormat, logOutputEncoding, renderLog } from "./git-log-format";
 import {
   branchUpstreamConfig,
   checkFetchRefspecs,
@@ -103,41 +104,64 @@ async function pickedAuthor(context: GitContext) {
 }
 
 export async function gitLog(context: GitContext, args: readonly string[]) {
-  const parsed = options(
-    args,
-    ["--oneline", "--first-parent"],
-    ["--format", "--pretty", "-n", "--max-count"],
-  );
-  arity(parsed.paths, 0, 1);
-  const format =
-    parsed.named.get("--format") ??
-    parsed.named.get("--pretty")?.replace(/^format:/, "") ??
-    (parsed.flags.has("--oneline") ? "%h %s" : "medium");
-  if (!new Set(["medium", "%s", "%H", "%h %s", "%H %s"]).has(format))
-    throw new GitFailure("unsupported log format", 129);
+  // Native reads the config, then the options, before it looks at any revision.
+  const config = await logConfig(context);
+  const format = await logFormat(context, args, config);
+  // A bare `--pretty` is the default layout and a bare `--format` is not an option; neither
+  // takes the next argument.
+  const parsed = logOptions(args);
   const count = Number(
     parsed.named.get("-n") ?? parsed.named.get("--max-count") ?? Number.MAX_SAFE_INTEGER,
   );
   if (!Number.isSafeInteger(count) || count < 0) throw new GitFailure("invalid log count", 129);
+  if (parsed.flags.has("--format")) await refuseBareFormat(context, args);
+  arity(parsed.paths, 0, 1);
+  const encoding = logOutputEncoding(config.encoding);
   const ref = parsed.paths[0] ?? "HEAD";
   if (count === 0) return;
   const commits = parsed.flags.has("--first-parent")
     ? await firstParent(context, ref, count)
     : await git.log({ ...context, ref, depth: count });
-  if (format === "medium") return output(context, commits.map(medium).join("\n"));
-  await output(
-    context,
-    commits
-      .map(
-        ({ oid, commit }) =>
-          `${format.replace("%H", oid).replace("%h", oid.slice(0, 7)).replace("%s", commit.message.split("\n")[0])}\n`,
-      )
-      .join(""),
+  if (format.kind === "medium") {
+    const id = await commitId(context, format.abbrevCommit);
+    const entries: string[] = [];
+    for (const entry of commits) entries.push(medium(entry, await id(entry.oid)));
+    return output(context, entries.join("\n"));
+  }
+  const bytes = await renderLog(context, commits, format, encoding);
+  if (bytes.length > 0) await context.invocation.stdout(bytes);
+}
+
+function logOptions(args: readonly string[]) {
+  return options(
+    args,
+    ["--oneline", "--first-parent", "--pretty", "--format"],
+    ["--format", "--pretty", "-n", "--max-count"],
   );
 }
 
+/**
+ * Native `cmd_log_init_finish` reports an argument it does not know only after
+ * `setup_revisions` has read every option and revision, so a bad count or revision is reported
+ * first. The operands after `--` are paths, which native does not resolve.
+ */
+async function refuseBareFormat(context: GitContext, args: readonly string[]) {
+  const end = args.indexOf("--");
+  const revisions = logOptions(end === -1 ? args : args.slice(0, end)).paths;
+  for (const ref of revisions) await git.resolveRef({ ...context, ref });
+  throw new GitFailure("unrecognized argument: --format", 128);
+}
+
+/** The ID `medium` prints: abbreviated as `%h` is when `abbrev_commit` is set. */
+async function commitId(context: GitContext, abbrevCommit: boolean) {
+  if (!abbrevCommit) return async (oid: string) => oid;
+  const abbreviate = abbreviator(context);
+  const minimum = await abbrevSetting(context);
+  return (oid: string) => abbreviate(oid, minimum);
+}
+
 /** Git's default `log` layout: header, author, author date in its own zone, indented message. */
-function medium({ oid, commit }: Awaited<ReturnType<typeof git.log>>[number]) {
+function medium({ commit }: Awaited<ReturnType<typeof git.log>>[number], oid: string) {
   const { name, email, timestamp, timezoneOffset } = commit.author;
   const merge = commit.parent.length > 1 ? `Merge: ${commit.parent.map((parent) => parent.slice(0, 7)).join(" ")}\n` : "";
   const body = commit.message.replace(/\n+$/, "").split("\n").map((line) => `    ${line}`).join("\n");

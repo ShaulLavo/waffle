@@ -172,6 +172,7 @@ export type ProcessService = Omit<
   BrowserProcessBroker,
   | "dispose"
   | "suspend"
+  | "ownerStopFailure"
   | "quiesce"
   | "ready"
   | "retainRootGraphics"
@@ -626,6 +627,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
   let networkOwner: RuntimeNetworkOwner | undefined;
   let networkActivation: Promise<RuntimeNetwork> | undefined;
   let disposal: Promise<void> | undefined;
+  let disposalPreparation: Promise<() => Promise<void>> | undefined;
   let terminationFence: Promise<void> | undefined;
   let service: ProcessService | undefined;
   /**
@@ -792,6 +794,30 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
     } catch (error) {
       failures.push(error);
     }
+  };
+  const finishDisposal = (prepared: Promise<() => Promise<void>>, retry: boolean) => {
+    const { promise, resolve, reject } = Promise.withResolvers<void>();
+    disposal = token.disposal = promise;
+    void prepared
+      .then(
+        (finish) => finish(),
+        (error: unknown) => {
+          if (retry) host?.suspend();
+          throw error;
+        },
+      )
+      .then(
+        () => {
+          disposalPreparation = undefined;
+          resolve();
+        },
+        (error: unknown) => {
+          if (host?.ownerStopFailure) disposal = undefined;
+          else disposalPreparation = undefined;
+          reject(error);
+        },
+      );
+    return promise;
   };
   const activateProcesses = (): Promise<ProcessService> => {
     if (disposed) return Promise.reject(new Error("Runtime is disposed"));
@@ -1171,6 +1197,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
     },
     dispose() {
       if (disposal) return disposal;
+      if (disposalPreparation) return finishDisposal(disposalPreparation, true);
       disposed = true;
       networkOwner?.fenceListeners();
       const watchRetirement = filesystem.stopWatches();
@@ -1181,27 +1208,28 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
         releaseTermination = resolve;
       });
       const failures: unknown[] = [];
-      const throwFailures = () => {
-        if (failures.length === 1) throw failures[0];
-        if (failures.length > 1) throw new AggregateError(failures, "Runtime disposal failed");
+      const throwFailures = (errors = failures) => {
+        if (errors.length === 1) throw errors[0];
+        if (errors.length > 1) throw new AggregateError(errors, "Runtime disposal failed");
       };
       const pendingStartup =
         filesystem.vfs.persistent &&
         (filesystem.state.status === "opening" || filesystem.state.status === "waiting");
-      disposal = Promise.resolve().then(async () => {
-        const attempt = async (operation: () => unknown) => {
+      disposalPreparation = Promise.resolve().then(async () => {
+        const attempt = async (operation: () => unknown, errors = failures) => {
           try {
             await operation();
           } catch (error) {
-            failures.push(error);
+            errors.push(error);
           }
         };
         // Initialization is owned too. A factory already in flight cannot escape teardown.
         if (ownedActivation) {
+          const suspendedHost = host;
           await attempt(async () => {
             host = await ownedActivation;
           });
-          suspend(failures);
+          if (host !== suspendedHost) suspend(failures);
         }
         // A controller may be awaiting an adapter's launch handle when suspension wins.
         // Its late handle and asynchronous stop still belong to this page, not the next owner.
@@ -1225,7 +1253,10 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
         );
         // Rejection is not a proof of quiescence. Retain consumers, filesystem and the page
         // guard until this page is destroyed rather than allowing a new owner to overlap them.
-        if (failures.length !== failuresBeforeFences) throwFailures();
+        if (failures.length !== failuresBeforeFences) {
+          suspend(failures);
+          throwFailures();
+        }
         const stops = Array.from(physicalStops);
         const hostOwner = host;
         const hostStop = hostOwner?.dispose.bind(hostOwner);
@@ -1247,30 +1278,34 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
         if (network) await attempt(() => network?.dispose());
         // Unsettled socket cleanup needs the filesystem: retain it like a failed physical stop.
         const networkFailed = network?.retained() ?? false;
-        if (hostOwner && hostStop)
-          await attempt(() =>
-            joinStop({ owner: hostOwner, stop: hostStop, physicalStops, cleanupDebt }),
-          );
-        if (networkFailed || cleanupDebt.size) throwFailures();
-        await attempt(() => programRemoval);
-        const hooks = Array.from(disposalHooks);
-        disposalHooks.clear();
-        await Promise.all(hooks.map(attempt));
-        consumers.clear();
-        await attempt(() => filesystem.dispose());
-        // Workers that did not stop may still map their lanes: keep the charges and this page's
-        // guard, so no successor starts over them. A failure after they stopped, such as the
-        // final sync, is still reported below.
-        if (!filesystem.stopped) throwFailures();
-        reservations.dispose();
-        restoreControlAllocator();
-        adapters.clear();
-        for (const name of programs.keys()) registry?.unregister(name);
-        programs.clear();
-        if (owners[ownerKey] === token) delete owners[ownerKey];
-        throwFailures();
+        return async () => {
+          const stopErrors: unknown[] = [];
+          if (hostOwner && hostStop)
+            await attempt(
+              () => joinStop({ owner: hostOwner, stop: hostStop, physicalStops, cleanupDebt }),
+              stopErrors,
+            );
+          if (networkFailed || cleanupDebt.size) throwFailures(failures.concat(stopErrors));
+          await attempt(() => programRemoval);
+          const hooks = Array.from(disposalHooks);
+          disposalHooks.clear();
+          await Promise.all(hooks.map((hook) => attempt(hook)));
+          consumers.clear();
+          await attempt(() => filesystem.dispose());
+          // Workers that did not stop may still map their lanes: keep the charges and this page's
+          // guard, so no successor starts over them. A failure after they stopped, such as the
+          // final sync, is still reported below.
+          if (!filesystem.stopped) throwFailures();
+          reservations.dispose();
+          restoreControlAllocator();
+          adapters.clear();
+          for (const name of programs.keys()) registry?.unregister(name);
+          programs.clear();
+          if (owners[ownerKey] === token) delete owners[ownerKey];
+          throwFailures();
+        };
       });
-      token.disposal = disposal;
+      const pendingDisposal = finishDisposal(disposalPreparation, false);
       // Publish owned process outcomes before consumer callbacks or display revocation can wake
       // guests. Physical stops still wait for terminationFence and the existing quiescence gates.
       suspend(failures);
@@ -1303,7 +1338,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
       } catch (error) {
         failures.push(error);
       }
-      return disposal;
+      return pendingDisposal;
     },
   };
   if (preview1Worker !== undefined) preview1Workers.set(runtime, preview1Worker);

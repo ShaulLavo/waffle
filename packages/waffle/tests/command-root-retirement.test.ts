@@ -133,7 +133,6 @@ async function fixture() {
       ownerRoots: (Reflect.get(owners, "roots") as Map<number, unknown>).size,
       ownerTemplates: (Reflect.get(owners, "templates") as Map<number, unknown>).size,
       ownerImages: (Reflect.get(owners, "images") as Map<number, unknown>).size,
-      hostDirectories: (Reflect.get(owners.host, "roots") as Map<number, unknown>).size,
       hostImagePorts: (Reflect.get(owners.host, "imagePorts") as Map<number, unknown>).size,
     };
   };
@@ -147,7 +146,20 @@ async function fixture() {
             state.pid !== root.pid && readOutcome(state.signals.outcome)?.kind === "exited",
         ),
     );
-  return { runtime, owner, refuse, run, held, launched, gates, owners, leaderExited };
+  const ownerBackings = () =>
+    (Reflect.get(owners().host, "ownerBackings") as Map<number, unknown>).size;
+  return {
+    runtime,
+    owner,
+    refuse,
+    run,
+    held,
+    ownerBackings,
+    launched,
+    gates,
+    owners,
+    leaderExited,
+  };
 }
 
 const none = {
@@ -155,23 +167,27 @@ const none = {
   ownerRoots: 0,
   ownerTemplates: 0,
   ownerImages: 0,
-  hostDirectories: 0,
   hostImagePorts: 0,
 };
+
+async function expectRetired(f: Awaited<ReturnType<typeof fixture>>): Promise<void> {
+  expect(f.held()).toEqual(none);
+  await until(() => f.ownerBackings() === 0, "owner registration releases");
+}
 
 test(
   "R1 #6: a host spawn the owner refuses still retires its adopted command root",
   async () => {
     const f = await fixture();
-    expect(f.held()).toEqual(none);
+    await expectRetired(f);
     f.refuse.next = true;
     // Not `expect().rejects`: its nested wait delivers no Worker messages, so retirement stalls.
     const refused = await f.runtime.run(PROGRAM, []).catch((error: unknown) => error);
     expect(refused).toBeInstanceOf(ProcessError);
-    expect(f.held()).toEqual(none);
+    await expectRetired(f);
     // The runtime still runs commands afterwards.
     expect(await f.run()).toMatchObject({ kind: "exited", code: 0 });
-    expect(f.held()).toEqual(none);
+    await expectRetired(f);
   },
   TIMEOUT,
 );
@@ -189,7 +205,7 @@ test(
     // Not `expect().rejects`: its nested wait delivers no Worker messages.
     expect(await command).toMatchObject({ name: "ProcessOwnerFault" });
     // Teardown retired the command root and cleared every owner registration for it.
-    expect(f.held()).toEqual(none);
+    await expectRetired(f);
     // The filesystem outlives the process layer.
     await f.runtime.filesystem.writeFile("/after-fault", "ok");
     expect(await f.runtime.filesystem.readText("/after-fault")).toBe("ok");
@@ -237,7 +253,7 @@ test(
     await until(() => settled || (parked && f.leaderExited()), "the leader's exit");
     fence.resolve();
     expect(await command).toMatchObject({ name: "ProcessOwnerFault" });
-    expect(f.held().directories).toBe(0);
+    await expectRetired(f);
   },
   TIMEOUT,
 );
