@@ -204,6 +204,10 @@ class FakeDirectory implements ProbeDirectory {
     throw new DOMException(name, child ? "TypeMismatchError" : "NotFoundError");
   }
 
+  async *keys(): AsyncGenerator<string> {
+    yield* this.children.keys();
+  }
+
   /** Stable listing of every path and file byte, to prove the probe changed nothing. */
   snapshot(prefix = ""): string[] {
     return Array.from(this.children.entries()).flatMap(([name, child]) =>
@@ -331,6 +335,31 @@ describe("K10 legacy fs/ storage is refused with UNSUPPORTED_FORMAT, never migra
       await rejection(rejectLegacyOpfsWorkspace("ws", disks)),
       'OPFS entry "waffle-disks" is not a directory',
     );
+  });
+
+  test("diskfs extents without their meta file are an I/O error, never an absent volume", async () => {
+    const message = 'OPFS diskfs volume "ws" has extent files but no "meta" file';
+    const expectEio = (error: unknown) => {
+      expect(error).toBeInstanceOf(VfsErrnoError);
+      expect((error as VfsErrnoError).errno).toBe(Errno.EIO);
+      expect((error as Error).message).toBe(message);
+    };
+    // Beside a legacy layout the lost lease must not read as a legacy workspace.
+    const root = new FakeDirectory();
+    seedLegacyOpfs(root, "ws");
+    root.directory("waffle-disks").directory("ws").file("e0", "blocks");
+    const before = root.snapshot();
+    expectEio(await rejection(rejectLegacyOpfsWorkspace("ws", root)));
+    expect(root.snapshot()).toEqual(before);
+    // Alone, it must not read as a new volume to format beside the extents.
+    const alone = new FakeDirectory();
+    alone.directory("waffle-disks").directory("ws").file("e12", "blocks");
+    expectEio(await rejection(rejectLegacyOpfsWorkspace("ws", alone)));
+    // A volume directory holding no extent file is still not a volume.
+    const stray = new FakeDirectory();
+    seedLegacyOpfs(stray, "ws");
+    stray.directory("waffle-disks").directory("ws").file("extent-notes", "");
+    expectUnsupported(await rejection(rejectLegacyOpfsWorkspace("ws", stray)));
   });
 
   test("a legacy IndexedDB workspace is refused without upgrading or creating databases", async () => {

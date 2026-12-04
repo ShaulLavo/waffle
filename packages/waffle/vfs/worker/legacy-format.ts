@@ -7,11 +7,14 @@ const LEGACY_IDB_STORES = ["metadata", "journal", "data"] as const;
 const DISKFS_OPFS_ROOT = "waffle-disks";
 /** File the diskfs OPFS volume creates first and holds as its ownership lease. */
 const DISKFS_OPFS_META = "meta";
+/** A diskfs OPFS extent file: `e` and the extent number, created only after `meta`. */
+const DISKFS_OPFS_EXTENT = /^e\d+$/;
 
 /** The part of an OPFS directory handle the probe reads; it never creates or writes. */
 export interface ProbeDirectory {
   getDirectoryHandle(name: string, options: { readonly create: false }): Promise<ProbeDirectory>;
   getFileHandle(name: string, options: { readonly create: false }): Promise<unknown>;
+  keys(): AsyncIterable<string>;
 }
 
 interface ProbeDatabase {
@@ -93,6 +96,25 @@ async function hasFile(
   }
 }
 
+async function hasExtentFile(volume: ProbeDirectory, signal?: AbortSignal): Promise<boolean> {
+  if (signal?.aborted) throw abortError(signal);
+  try {
+    for await (const name of volume.keys()) {
+      if (signal?.aborted) throw abortError(signal);
+      if (DISKFS_OPFS_EXTENT.test(name)) return true;
+    }
+    return false;
+  } catch (err) {
+    if (signal?.aborted || !(err instanceof DOMException)) throw err;
+    throw new VfsErrnoError(Errno.EIO, `Cannot list OPFS volume: ${err.name}`);
+  }
+}
+
+/**
+ * Whether a diskfs volume exists: its `meta` lease file is there. The volume writes `meta` before
+ * any extent and keeps it as a tombstone when the workspace is removed, so extents without it are
+ * a damaged volume, an I/O error rather than an absent volume that a legacy layout could explain.
+ */
 async function hasDiskfsOpfsVolume(
   root: ProbeDirectory,
   workspace: string,
@@ -100,13 +122,21 @@ async function hasDiskfsOpfsVolume(
 ): Promise<boolean> {
   const disks = await childDirectory(root, DISKFS_OPFS_ROOT, signal);
   const volume = disks ? await childDirectory(disks, workspace, signal) : undefined;
-  return volume ? hasFile(volume, DISKFS_OPFS_META, signal) : false;
+  if (!volume) return false;
+  if (await hasFile(volume, DISKFS_OPFS_META, signal)) return true;
+  if (!(await hasExtentFile(volume, signal))) return false;
+  throw new VfsErrnoError(
+    Errno.EIO,
+    `OPFS diskfs volume "${workspace}" has extent files but no "meta" file`,
+  );
 }
 
 async function defaultOpfsRoot(signal?: AbortSignal): Promise<ProbeDirectory | undefined> {
   if (signal?.aborted) throw abortError(signal);
   if (typeof navigator === "undefined" || !navigator.storage?.getDirectory) return undefined;
-  return raceAbort(navigator.storage.getDirectory(), signal);
+  // The DOM library this package compiles against omits directory iteration (DOM.AsyncIterable).
+  const root = navigator.storage.getDirectory() as unknown as Promise<ProbeDirectory>;
+  return raceAbort(root, signal);
 }
 
 /**
