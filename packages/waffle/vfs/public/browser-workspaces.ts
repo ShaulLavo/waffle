@@ -3,6 +3,7 @@ import {
   WORKSPACE_CATALOG_NAME,
   WORKSPACE_CATALOG_STORE,
   catalogFailure,
+  isPendingRemoval,
   isVisibleRow,
   rowInfo,
   type CatalogRow,
@@ -211,6 +212,8 @@ function createCatalog(deleteTimeoutMs: number): WorkspaceCatalogStore & {
   };
   const get = (id: WorkspaceId): Promise<CatalogRow | undefined> =>
     transact("readonly", (store) => store.get(id) as IDBRequest<CatalogRow | undefined>);
+  const allRows = (): Promise<CatalogRow[]> =>
+    transact("readonly", (store) => store.getAll() as IDBRequest<CatalogRow[]>);
   const put = async (row: CatalogRow): Promise<void> => {
     await transact("readwrite", (store) => store.put(row, row.info.id));
   };
@@ -262,11 +265,10 @@ function createCatalog(deleteTimeoutMs: number): WorkspaceCatalogStore & {
       }
     },
     async listRecords() {
-      const rows = await transact(
-        "readonly",
-        (store) => store.getAll() as IDBRequest<CatalogRow[]>,
-      );
-      return rows.filter(isVisibleRow).map(rowInfo);
+      return (await allRows()).filter(isVisibleRow).map(rowInfo);
+    },
+    async pendingRemovals() {
+      return (await allRows()).filter(isPendingRemoval).map((row) => row.info.id);
     },
     async getRecord(id) {
       const row = await get(id);

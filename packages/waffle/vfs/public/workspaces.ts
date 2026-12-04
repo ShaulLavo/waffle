@@ -2,6 +2,7 @@ import type { ArchiveMetadata } from "../archive/format.js";
 import { Errno, VfsErrnoError } from "../errno.js";
 import {
   removeWorkspaceTombstoned,
+  type RemovalResult,
   type TombstoneRemovalBackend,
   type WorkspaceCatalogSink,
 } from "../ownership/removal.js";
@@ -56,6 +57,11 @@ export interface WorkspaceCatalogStore extends WorkspaceCatalogSink {
   ): Promise<WorkspaceInfo>;
   createDraftRecord(name: string): Promise<WorkspaceInfo>;
   listRecords(): Promise<readonly WorkspaceInfo[]>;
+  /**
+   * Ids whose removal started and never finished, for example one still queued when its page
+   * closed. They are hidden from `listRecords`, so only this read can find them.
+   */
+  pendingRemovals(): Promise<readonly WorkspaceId[]>;
   getRecord(id: WorkspaceId): Promise<WorkspaceInfo | undefined>;
   publishImportedRecord(info: WorkspaceInfo): Promise<void>;
   deleteDraftRecord(id: WorkspaceId): Promise<void>;
@@ -170,11 +176,47 @@ export function createWorkspacesApi(deps: WorkspacesBackendDeps): WorkspacesApi 
   const heldElsewhere = (): Promise<ReadonlySet<WorkspaceId>> =>
     deps.heldElsewhere?.() ?? Promise.resolve(new Set());
 
+  /** Removals this API resumed on its own, by id, until their deletion settles. */
+  const resumed = new Map<WorkspaceId, Promise<RemovalResult>>();
+
+  const resumeRemoval = async (
+    id: WorkspaceId,
+    backend: TombstoneRemovalBackend,
+  ): Promise<void> => {
+    const outcome = removeWorkspaceTombstoned(id, backend, { catalog: deps.catalog });
+    resumed.set(id, outcome);
+    try {
+      const result = await outcome;
+      await result.settled;
+    } finally {
+      resumed.delete(id);
+    }
+  };
+
+  /**
+   * Finish the removals a closed page left behind, each under the same exclusive authority
+   * `remove` takes. A workspace another owner holds fails EBUSY and waits for a later sweep; any
+   * failure leaves its tombstone for the next one, since every removal step is idempotent.
+   */
+  const finishPendingRemovals = async (): Promise<void> => {
+    const backend = deps.removalBackend;
+    if (!backend) return;
+    const pending = await deps.catalog.pendingRemovals();
+    const fresh = pending.filter((id) => !resumed.has(id));
+    await Promise.allSettled(fresh.map((id) => resumeRemoval(id, backend)));
+  };
+
+  /** Runs in the background: a sweep never delays or fails the call that started it. */
+  const sweepRemovals = (): void => {
+    void finishPendingRemovals().catch(() => undefined);
+  };
+
   return {
     async create(options: {
       readonly name: string;
       readonly metadata?: WorkspaceMetadata;
     }): Promise<WorkspaceInfo> {
+      sweepRemovals();
       if (options.name.trim().length === 0) {
         throw new VfsErrnoError(Errno.EINVAL, "Workspace name must be non-empty");
       }
@@ -187,8 +229,10 @@ export function createWorkspacesApi(deps: WorkspacesBackendDeps): WorkspacesApi 
 
     // Lock state is read only when the caller asks, and only once there is a workspace to report
     // on: a lock query can disturb other pages (Chromium evicts lock holders from the
-    // back/forward cache), so a plain read, an empty catalog and a missing id never ask.
+    // back/forward cache), so a plain read, an empty catalog and a missing id never ask. The
+    // removal sweep takes a workspace lock only for a row a closed page left mid-removal.
     async list(options?: WorkspaceReadOptions): Promise<readonly WorkspaceListing[]> {
+      sweepRemovals();
       const records = await deps.catalog.listRecords();
       if (!options?.liveness || records.length === 0) return records;
       const held = await heldElsewhere();
@@ -300,10 +344,14 @@ export function createWorkspacesApi(deps: WorkspacesBackendDeps): WorkspacesApi 
       if (!deps.removalBackend) {
         throw new VfsErrnoError(Errno.ENOTSUP, "Workspace removal backend is not configured");
       }
-      const result = await removeWorkspaceTombstoned(id, deps.removalBackend, {
-        catalog: deps.catalog,
-        ...(options?.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
-      });
+      // A removal the sweep is finishing reports here instead of failing EBUSY on its lock.
+      const joined = await resumed.get(id)?.catch(() => undefined);
+      const result =
+        joined ??
+        (await removeWorkspaceTombstoned(id, deps.removalBackend, {
+          catalog: deps.catalog,
+          ...(options?.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+        }));
       if (result.state === "queued") {
         return { status: "queued", settled: result.settled! };
       }

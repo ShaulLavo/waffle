@@ -89,6 +89,8 @@ export function memoryWorkspaces(): MemoryWorkspaces {
     async listRecords() {
       return Array.from(published.values());
     },
+    // No removal backend, so no removal can stop halfway.
+    pendingRemovals: async () => [],
     async getRecord(id) {
       return published.get(id);
     },

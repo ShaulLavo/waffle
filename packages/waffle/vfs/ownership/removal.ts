@@ -5,6 +5,10 @@ export type RemovalLifecycleState = "active" | "deleting" | "deleted";
 
 export type RemovalSlotStates = readonly [RemovalLifecycleState, RemovalLifecycleState];
 
+/** Whether a removal started on these slots and has not yet published DELETED in both. */
+export const removalPending = (slots: RemovalSlotStates): boolean =>
+  slots.some((slot) => slot !== "active") && slots.some((slot) => slot !== "deleted");
+
 /**
  * Storage-backend handle for two-slot tombstoned workspace removal (Spec Section 9.3).
  * Implemented by both OPFS and IndexedDB volume backends without coupling to diskfs internals.

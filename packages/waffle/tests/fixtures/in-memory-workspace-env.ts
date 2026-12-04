@@ -8,6 +8,7 @@ import type {
   RemovalSlotStates,
   TombstoneRemovalBackend,
 } from "../../vfs/ownership/index.js";
+import { removalPending } from "../../vfs/ownership/removal.js";
 import type {
   AcquiredVolumeLease,
   VolumeLeaseProvider,
@@ -67,6 +68,11 @@ export function makeInMemoryWorkspaceEnv() {
     },
     async listRecords(): Promise<readonly WorkspaceInfo[]> {
       return Array.from(published.values());
+    },
+    async pendingRemovals(): Promise<readonly string[]> {
+      return Array.from(slotStates)
+        .filter(([, slots]) => removalPending(slots))
+        .map(([id]) => id);
     },
     async getRecord(id: string): Promise<WorkspaceInfo | undefined> {
       return published.get(id);

@@ -402,3 +402,150 @@ test("queued failed import cleanup removes the draft catalog row once deletion s
   expect(idb.databases.has(disk)).toBe(false);
   expect(idb.databases.get(CATALOG)?.row("workspaces", draftId)).toBeUndefined();
 });
+
+type SlotState = "active" | "deleting" | "deleted";
+
+function settleRequest<T>(request: IDBRequest<T>): Promise<T> {
+  return new Promise((resolve, reject) => {
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+}
+
+/** Leave `id`'s catalog row as a page that closed mid-removal would: tombstoned with `slots`. */
+async function interruptRemoval(id: string, slots: readonly [SlotState, SlotState]): Promise<void> {
+  const db = await settleRequest(indexedDB.open(CATALOG));
+  const row = idb.databases.get(CATALOG)?.row("workspaces", id) as { info: object };
+  const tx = db.transaction("workspaces", "readwrite");
+  tx.objectStore("workspaces").put({ ...row, info: { ...row.info, metadata: {} }, slots }, id);
+  await new Promise<void>((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onabort = () => reject(tx.error);
+  });
+}
+
+/** Wait for `done`, giving up after a generous bound; the caller asserts the outcome. */
+async function until(done: () => boolean): Promise<void> {
+  for (let attempt = 0; attempt < 400 && !done(); attempt++) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+const slotsOf = (id: string): unknown =>
+  (idb.databases.get(CATALOG)?.row("workspaces", id) as { slots?: unknown } | undefined)?.slots;
+
+const removalFinished = (id: string): boolean =>
+  JSON.stringify(slotsOf(id)) === JSON.stringify(["deleted", "deleted"]) &&
+  !idb.databases.has(`waffle-diskfs-${id}`) &&
+  !locks.held(`waffle-diskfs-lock-${id}`);
+
+test.each(["list", "create"] as const)(
+  "%s finishes a removal a closed page left queued, including its database",
+  async (call) => {
+    const { id } = await createBrowserWorkspacesApi().create({ name: "orphan" });
+    await interruptRemoval(id, ["deleting", "deleting"]);
+    expect(idb.databases.has(`waffle-diskfs-${id}`)).toBe(true);
+
+    const next = createBrowserWorkspacesApi();
+    if (call === "list") expect(await next.list()).toEqual([]);
+    else await next.create({ name: "fresh" });
+    await until(() => removalFinished(id));
+    expect(idb.databases.has(`waffle-diskfs-${id}`)).toBe(false);
+    expect(slotsOf(id)).toEqual(["deleted", "deleted"]);
+    expect(locks.held(`waffle-diskfs-lock-${id}`)).toBe(false);
+    expect(await next.remove(id)).toEqual({ status: "deleted" });
+  },
+);
+
+test("the sweep leaves a tombstoned workspace another owner holds, and finishes it once freed", async () => {
+  const api = createBrowserWorkspacesApi();
+  const keep = await api.create({ name: "keep" });
+  const { id } = await api.create({ name: "held" });
+  await interruptRemoval(id, ["deleting", "deleting"]);
+  const lockName = `waffle-diskfs-lock-${id}`;
+  const holder = Promise.withResolvers<void>();
+  void locks.request(lockName, { mode: "exclusive" }, () => holder.promise);
+  const attempts = (): number => locks.requested.filter((name) => name === lockName).length;
+  const before = attempts();
+
+  expect(await api.list()).toEqual([keep]);
+  await until(() => attempts() > before);
+  expect(attempts()).toBe(before + 1);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  expect(idb.databases.has(`waffle-diskfs-${id}`)).toBe(true);
+  expect(slotsOf(id)).toEqual(["deleting", "deleting"]);
+  expect(locks.held(lockName)).toBe(true);
+
+  holder.resolve();
+  await until(() => !locks.held(lockName));
+  expect(await api.list()).toEqual([keep]);
+  await until(() => removalFinished(id));
+  expect(removalFinished(id)).toBe(true);
+  expect(await api.list()).toEqual([keep]);
+});
+
+test.each([
+  { crash: "between the two DELETING publishes", slots: ["deleting", "active"], disk: true },
+  { crash: "before the native delete", slots: ["deleting", "deleting"], disk: true },
+  { crash: "after the native delete", slots: ["deleting", "deleting"], disk: false },
+  { crash: "between the two DELETED publishes", slots: ["deleted", "deleting"], disk: false },
+] as const)("a sweep that crashed $crash finishes on the next one", async ({ slots, disk }) => {
+  const { id } = await createBrowserWorkspacesApi().create({ name: "crashed" });
+  if (!disk) await settleRequest(indexedDB.deleteDatabase(`waffle-diskfs-${id}`));
+  await interruptRemoval(id, slots);
+
+  const api = createBrowserWorkspacesApi();
+  expect(await api.list()).toEqual([]);
+  await until(() => removalFinished(id));
+  expect(removalFinished(id)).toBe(true);
+  expectErrno(await rejection(api.open(id)), Errno.ENOENT);
+});
+
+test("a sweep whose native delete fails keeps the tombstone, and the next page finishes it", async () => {
+  const { id } = await createBrowserWorkspacesApi().create({ name: "failing" });
+  await interruptRemoval(id, ["deleting", "deleting"]);
+  const lockName = `waffle-diskfs-lock-${id}`;
+  let failures = 0;
+  idb.onDelete = (name, request, finish) => {
+    if (name !== `waffle-diskfs-${id}`) return finish();
+    failures++;
+    request.error = new DOMException("Native delete failed", "UnknownError");
+    request.onerror?.();
+  };
+
+  expect(await createBrowserWorkspacesApi().list()).toEqual([]);
+  await until(() => failures > 0 && !locks.held(lockName));
+  expect(failures).toBe(1);
+  expect(locks.held(lockName)).toBe(false);
+  expect(idb.databases.has(`waffle-diskfs-${id}`)).toBe(true);
+  expect(slotsOf(id)).toEqual(["deleting", "deleting"]);
+
+  idb.onDelete = undefined;
+  expect(await createBrowserWorkspacesApi().list()).toEqual([]);
+  await until(() => removalFinished(id));
+  expect(removalFinished(id)).toBe(true);
+});
+
+test("remove reports a removal the sweep is finishing instead of failing EBUSY", async () => {
+  const { id } = await createBrowserWorkspacesApi().create({ name: "joined" });
+  await interruptRemoval(id, ["deleting", "deleting"]);
+  const lockName = `waffle-diskfs-lock-${id}`;
+  let finishDelete: (() => void) | undefined;
+  idb.onDelete = (name, _request, finish) => {
+    if (name !== `waffle-diskfs-${id}`) return finish();
+    finishDelete = finish;
+  };
+
+  const api = createBrowserWorkspacesApi({ deleteTimeoutMs: 25 });
+  expect(await api.list()).toEqual([]);
+  await until(() => finishDelete !== undefined);
+  expect(locks.held(lockName)).toBe(true);
+  const result = await api.remove(id);
+  expect(result.status).toBe("queued");
+  if (result.status !== "queued") throw new Error("expected queued removal");
+
+  finishDelete!();
+  await result.settled;
+  await until(() => removalFinished(id));
+  expect(removalFinished(id)).toBe(true);
+});
