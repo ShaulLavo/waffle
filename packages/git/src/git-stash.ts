@@ -585,10 +585,13 @@ export async function applyStash(context: GitContext, oid: string, restoreIndex:
   if (refused) throw await fail(refused);
   // The merge writes only the paths whose work-tree file the stash changes.
   const writes = changes.filter(({ base: before, work }) => !sameFile(before, work));
-  // With none, the stash's work tree is its base, and native's `merge_ort_nonrecursive` stops
-  // there: it prints "Already up to date." and neither records `AUTO_MERGE` nor writes a path.
-  if (writes.length) await mergeWorktree(context, oid, rows, writes, fail);
-  else await output(context, "Already up to date.\n");
+  // Native's `merge_ort_nonrecursive` stops when the stash's work-tree tree is its base's: it
+  // prints "Already up to date." and neither records `AUTO_MERGE` nor writes a path. The trees
+  // are compared by ID, so one that differs only by an empty subtree, which no path shows, still
+  // goes through the merge.
+  if ((await treeOf(context, oid)) === (await treeOf(context, base)))
+    await output(context, "Already up to date.\n");
+  else await mergeWorktree(context, oid, rows, writes, fail);
   await restage(context, changes, restoreIndex);
   await restoreUntracked();
 }

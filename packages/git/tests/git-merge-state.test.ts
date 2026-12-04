@@ -1121,6 +1121,26 @@ function stashOfUntrackedOnly(dir: string) {
   git("stash", "-q", "-u");
 }
 
+/**
+ * HEAD a commit whose tree holds an empty subtree `e` beside `f`, then a stash of a staged edit to
+ * `f` that the work tree reverted. The stash's work-tree tree has no `e`, so its ID differs from
+ * its base's though no path does.
+ */
+function stashBesideEmptySubtree(dir: string) {
+  const git = diverged(dir);
+  const empty = execFileSync("git", ["mktree"], { cwd: dir, env: environment, input: "", encoding: "utf8" }).trim();
+  const blob = git("hash-object", "-w", "f").trim();
+  const listing = `100644 blob ${blob}\tf\n040000 tree ${empty}\te\n`;
+  const tree = execFileSync("git", ["mktree"], { cwd: dir, env: environment, input: listing, encoding: "utf8" }).trim();
+  git("update-ref", "refs/heads/main", git("commit-tree", tree, "-p", "HEAD", "-m", "empty subtree").trim());
+  git("read-tree", "HEAD");
+  const committed = readFileSync(join(dir, "f"));
+  writeFileSync(join(dir, "f"), "f staged\n");
+  git("add", "f");
+  writeFileSync(join(dir, "f"), committed);
+  git("stash", "-q");
+}
+
 /** A stash of a staged edit to `f` that the work tree reverted: only its index differs from
  * its base. */
 function stashOfIndexOnly(dir: string) {
@@ -1171,6 +1191,8 @@ const applies: [string, (dir: string) => unknown, string[]][] = [
   ["a stash of untracked files only and AUTO_MERGE locked", locked("AUTO_MERGE", stashOfUntrackedOnly), ["stash", "pop"]],
   ["a stash of a staged edit the work tree reverted", stashOfIndexOnly, ["stash", "pop", "--index"]],
   ["a stash of a staged edit the work tree reverted", stashOfIndexOnly, ["stash", "pop"]],
+  ["a stash whose base has an empty subtree", stashBesideEmptySubtree, ["stash", "pop"]],
+  ["a stash whose base has an empty subtree and AUTO_MERGE locked", locked("AUTO_MERGE", stashBesideEmptySubtree), ["stash", "pop"]],
 ];
 
 for (const [name, setup, argv] of applies)
