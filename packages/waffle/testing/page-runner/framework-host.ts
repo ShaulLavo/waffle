@@ -244,7 +244,7 @@ export class PageFrameworkHost implements FrameworkHost {
       this.check();
       this.handle = await driver.handle(this.controller.signal);
       this.check();
-      const connection = driver.connection();
+      const connection = driver.connection(this.options.native.connectionRetryTimeout);
       this.queue.bindSession(connection.sessionId);
       const browser = await this.consumers.invoke(() => input.connect(connection));
       this.check();

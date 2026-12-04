@@ -50,3 +50,12 @@ test("nondefault clocks do not permit retries", () => {
     "Invalid expected case identity or original clock",
   );
 });
+
+test("the WebDriver request timeout must be a positive timer interval", () => {
+  const input = options(20000);
+  for (const connectionRetryTimeout of [0, -1, 5000.5, Infinity, 2 ** 31]) {
+    expect(() =>
+      validateFrameworkOptions({ ...input, native: { ...input.native, connectionRetryTimeout } }),
+    ).toThrow("Invalid WebDriver connectionRetryTimeout");
+  }
+});

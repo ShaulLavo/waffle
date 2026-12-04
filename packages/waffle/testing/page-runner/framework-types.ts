@@ -34,14 +34,18 @@ export type AttachedConnection = {
     readonly path: "/";
     readonly logLevel: "silent";
     readonly connectionRetryCount: 0;
-    readonly connectionRetryTimeout: 5000;
+    readonly connectionRetryTimeout: number;
     readonly waitforTimeout: 60000;
     readonly waitforInterval: 100;
   };
 };
 export type FrameworkOptions = {
   readonly suite: string;
-  readonly native: { readonly udid: string };
+  readonly native: {
+    readonly udid: string;
+    /** WebDriverIO request timeout in milliseconds, including the first Safari navigation. Defaults to 60,000. */
+    readonly connectionRetryTimeout?: number;
+  };
   readonly expected: readonly ExpectedCase[];
   readonly scope: {
     readonly kind: "root-selection";
