@@ -6,7 +6,8 @@ import type { SilentExitCase, SilentExitReport } from "./vfs-silent-exit-browser
 // A kernel filesystem Worker that calls self.close() fires no error event. The page learns of
 // the exit from the Worker's exit lock (vfs/worker/exit-lock.ts): pending calls reject with the
 // exit, the filesystem fails, and dispose() settles. A same-origin steal of that lock fails the
-// filesystem too (an accepted denial of service), and disposal releases every exit lock.
+// filesystem too, even while the taker keeps it (an accepted denial of service), and disposal
+// releases every exit lock.
 const EXITED = "rejected: VFS Kernel Worker exited";
 const failedThenDisposed = { status: "failed", error: "VFS Kernel Worker exited" };
 const disposedCleanly = { dispose: "resolved", final: "disposed" };
@@ -24,6 +25,13 @@ const expected: Record<SilentExitCase, SilentExitReport> = {
     status: "",
     error: "",
     ...disposedCleanly,
+  },
+  callerOwnedRetryStaysHealthy: {
+    calls: ["refused", "resolved", "exit locks: held 1, pending 1", "healthy"],
+    status: "",
+    error: "",
+    dispose: "resolved",
+    final: "",
   },
   callerOwnedDisposeReleasesLocks: {
     calls: ["resolved", released],

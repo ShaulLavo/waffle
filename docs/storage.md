@@ -19,8 +19,10 @@ moves through `"opening"`, `"ready"`, `"failed"` and `"disposed"`.
 
 If the kernel worker stops by an uncaught error or a silent `self.close()`, pending and later calls
 reject, the status becomes `"failed"`, and `dispose()` still completes. The page learns of a silent
-exit from a Web Lock the worker holds for its whole life. Other code on the origin can steal that
-lock, which fails the filesystem the same way; it cannot let a second kernel write to the
+exit from a Web Lock the worker holds for its whole life, starting once the page has the worker's
+answer that it holds the lock; a worker that stops before that answer arrives is not detected,
+though a script that fails to load still reports an error. Other code on the origin can steal
+that lock, which fails the filesystem the same way; it cannot let a second kernel write to the
 workspace while the first one runs.
 
 `flush()` syncs the root. `writeFileDurable()` writes and syncs one file. `runtime.dispose()` stops

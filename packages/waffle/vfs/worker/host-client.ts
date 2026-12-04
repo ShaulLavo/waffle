@@ -29,6 +29,7 @@ import {
   type KernelWorkerInitConfig,
   type KernelWorkerInitResult,
   type KernelWorkerNotification,
+  KERNEL_EXITED,
   type KernelExitLockMessage,
   type KernelWorkerRequest,
   type KernelWorkerResponse,
@@ -151,9 +152,13 @@ export class VfsWorkerHostClient {
    * Watch for a silent exit (`self.close()` or any stop without an error event, which `onerror`
    * misses). The Worker holds the exit lock for its life and admits nothing before it, so this
    * page's request is granted once the Worker is gone. Same-origin code can also steal the lock;
-   * that fails the filesystem, a denial of service it could cause through any of the origin's
-   * locks, and never lets a successor write while this Worker lives (the workspace lease stays
-   * held). Bun has no Web Locks: no watch.
+   * the Worker then reports `owner-lost`, which fails the filesystem: a denial of service it could
+   * cause through any of the origin's locks, which never lets a successor write while this Worker
+   * lives (the workspace lease stays held). Bun has no Web Locks: no watch.
+   *
+   * The watch begins when this page receives the Worker's answer. A Worker that stops before
+   * that (before taking the lock, or after taking it but before its answer arrives) goes
+   * unreported here; a script that fails to load still reaches `onerror`.
    */
   private watchExit(): void {
     const locks = (globalThis as { navigator?: { locks?: LockManager } }).navigator?.locks;
@@ -161,7 +166,7 @@ export class VfsWorkerHostClient {
     const name = `waffle-vfs-kernel-exit-${crypto.randomUUID()}`;
     const withdraw = new AbortController();
     this.exitWatch = withdraw;
-    const exited = () => this.fail(new VfsOwnerLostError("VFS Kernel Worker exited"));
+    const exited = () => this.fail(new VfsOwnerLostError(KERNEL_EXITED));
     // Sent before `init`; a refusal (no Web Locks in the Worker) leaves only `onerror`.
     void this.call({ type: "holdExitLock", name })
       .then(() => locks.request(name, { signal: withdraw.signal }, exited))

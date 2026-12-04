@@ -22,7 +22,8 @@ export type SilentExitCase =
   | "exitDuringInit"
   | "guestStealsExitLock"
   | "disposeReleasesLocks"
-  | "callerOwnedDisposeReleasesLocks";
+  | "callerOwnedDisposeReleasesLocks"
+  | "callerOwnedRetryStaysHealthy";
 
 function outcome(promise: Promise<unknown>): Promise<string> {
   const settled = promise.then(
@@ -102,16 +103,27 @@ async function exitDuringStartup(hash: string): Promise<SilentExitReport> {
 }
 
 /**
- * Same-origin code steals the exit lock from a live kernel. Accepted: the filesystem fails, as it
- * would on any other stolen lock of the origin; it never hangs or stays `ready`.
+ * Same-origin code steals the exit lock from a live kernel and keeps it, so the page's waiter is
+ * never granted. Accepted: the filesystem fails, as it would on any other stolen lock of the
+ * origin; it never hangs or stays `ready`.
  */
 async function guestStealsExitLock(): Promise<SilentExitReport> {
   const fs = openFilesystem();
   await fs.ready();
   const { held = [] } = await navigator.locks.query();
   const name = held.find((lock) => (lock.name ?? "").startsWith(LOCK_PREFIX))?.name ?? "";
-  await navigator.locks.request(name, { steal: true }, () => {});
-  return report(fs, [await outcome(failure(fs)), await outcome(fs.stat("/"))]);
+  const stolen = Promise.withResolvers<void>();
+  const giveBack = Promise.withResolvers<void>();
+  void navigator.locks.request(name, { steal: true }, () => {
+    stolen.resolve();
+    return giveBack.promise;
+  });
+  await stolen.promise;
+  try {
+    return await report(fs, [await outcome(failure(fs)), await outcome(fs.stat("/"))]);
+  } finally {
+    giveBack.resolve();
+  }
 }
 
 async function disposeReleasesLocks(): Promise<SilentExitReport> {
@@ -140,6 +152,47 @@ async function callerOwnedDisposeReleasesLocks(): Promise<SilentExitReport> {
   }
 }
 
+/** Exit locks held and queued once the page's waiter is queued behind the Worker's hold. */
+async function watching(): Promise<string> {
+  const deadline = performance.now() + HANG_CAP_MS;
+  let counts = "";
+  while (performance.now() < deadline) {
+    const { held = [], pending = [] } = await navigator.locks.query();
+    const ours = (lock: LockInfo) => (lock.name ?? "").startsWith(LOCK_PREFIX);
+    counts = `held ${held.filter(ours).length}, pending ${pending.filter(ours).length}`;
+    if (counts === "held 1, pending 1") break;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  return `exit locks: ${counts}`;
+}
+
+/**
+ * A refused startup on a Worker the page keeps, then a good one on the same Worker: the second
+ * exit lock must not inherit the first one's release.
+ */
+async function callerOwnedRetryStaysHealthy(): Promise<SilentExitReport> {
+  const worker = new Worker("/silent-exit-fs-worker.js", { type: "module" });
+  try {
+    const workspace = "w".repeat(2048);
+    const refused = VfsWorkerHostClient.open(
+      { mounts: [{ at: "/", type: "diskfs", backend: "indexeddb", workspace }] },
+      { worker },
+    );
+    const calls = [(await outcome(refused)).startsWith("rejected") ? "refused" : "admitted"];
+    const client = await VfsWorkerHostClient.open(
+      { mounts: [{ at: "/", type: "tmpfs" }] },
+      { worker },
+    );
+    calls.push(await outcome(client.stat("/")));
+    calls.push(await watching());
+    calls.push(client.failure?.message ?? "healthy");
+    const dispose = await outcome(client.dispose());
+    return { calls, status: "", error: "", dispose, final: "" };
+  } finally {
+    worker.terminate();
+  }
+}
+
 const cases: Record<SilentExitCase, () => Promise<SilentExitReport>> = {
   exitAfterManyOperations,
   exitDuringDispose,
@@ -148,6 +201,7 @@ const cases: Record<SilentExitCase, () => Promise<SilentExitReport>> = {
   guestStealsExitLock,
   disposeReleasesLocks,
   callerOwnedDisposeReleasesLocks,
+  callerOwnedRetryStaysHealthy,
 };
 
 /** @browserEntry Run one silent-exit case against the real kernel Worker. */

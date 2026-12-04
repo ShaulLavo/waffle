@@ -1687,7 +1687,7 @@ export function installVfsKernelWorker(scope: WorkerMessageScope): VfsKernelWork
   const post = (response: KernelWorkerResponse, transfer?: Transferable[]) => {
     scope.postMessage(response, transfer ?? []);
   };
-  scope.onmessage = admitAfterExitLock(post, (req) => {
+  scope.onmessage = admitAfterExitLock(scope, (req) => {
     void host
       .handleRequest(req, 0, (handled) => postPageReply(post, req, handled))
       .catch(reportPageReplyFailure);

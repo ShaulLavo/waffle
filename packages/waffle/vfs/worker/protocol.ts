@@ -97,6 +97,9 @@ export interface AdmittedGuestLane {
  * The kernel Worker's exit lock (exit-lock.ts): `holdExitLock` is answered once the Worker holds
  * `name` for its life; `releaseExitLock` lets it go when the page disposes a Worker it keeps.
  */
+/** The loss the page reports when the kernel Worker's exit lock is gone: exited or taken. */
+export const KERNEL_EXITED = "VFS Kernel Worker exited";
+
 export type KernelExitLockMessage =
   | { readonly id: number; readonly type: "holdExitLock"; readonly name: string }
   | { readonly type: "releaseExitLock" };
