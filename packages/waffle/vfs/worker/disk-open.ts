@@ -1,3 +1,7 @@
+import type { ParsedBytePath } from "../bytes.js";
+import type { DiskfsDriver } from "../diskfs/engine.js";
+import type { VfsEngine } from "../engine.js";
+import { ROOT_CALLER, type MountInfo } from "../types.js";
 import { readCatalogRow } from "../diskfs/workspace-catalog.js";
 import { acquireWorkspaceLock, hasWebLocks } from "../diskfs/workspace-lock.js";
 import { Errno, VfsErrnoError } from "../errno.js";
@@ -83,4 +87,25 @@ async function acquireDiskLock(
     if (cancelled.aborted || !expired.aborted) throw error;
     throw new VfsErrnoError(Errno.EBUSY, "Workspace is open in another owner");
   }
+}
+
+export function attachDiskfs(
+  engine: VfsEngine,
+  spec: KernelWorkerMountConfig,
+  driver: DiskfsDriver,
+  parsed: ParsedBytePath,
+): Promise<MountInfo> {
+  return engine.mount(
+    {
+      at: spec.at,
+      driver,
+      type: "diskfs",
+      readOnly: spec.readOnly ?? false,
+      noexec: spec.noexec ?? false,
+      nodev: spec.nodev ?? false,
+      createMountPoint: false,
+    },
+    ROOT_CALLER,
+    parsed,
+  );
 }
