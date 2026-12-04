@@ -1,4 +1,6 @@
 import { describe, expect, test } from "bun:test";
+import { ROOT_CALLER, VfsEngine } from "../vfs/index.js";
+import { DiskfsDriver, FaultingMemoryDisk } from "../vfs/diskfs/index.js";
 import type { CowBTree } from "../vfs/diskfs/btree.js";
 import { encodeInode, type DiskInode } from "../vfs/diskfs/codec.js";
 import type { PhysicalRef } from "../vfs/diskfs/format.js";
@@ -125,5 +127,79 @@ describe("DiskInodeCache generation gate", () => {
     await cache.load(tree.btree, ROOT, 3n);
     await cache.load(tree.btree, ROOT, 4n);
     expect(tree.reads()).toBe(2);
+  });
+});
+
+describe("DiskInodeCache op overlay", () => {
+  test("forgetting an op's writes keeps the published inodes and reads the working tree", async () => {
+    const cache = new DiskInodeCache();
+    const published = immediateTree(new Map([[5n, inode(5n, 0o600)]]));
+    const working = immediateTree(new Map([[5n, inode(5n, 0o644)]]));
+    expect((await cache.load(published.btree, ROOT, 5n))?.mode).toBe(0o600);
+
+    cache.beginOp();
+    cache.remember(inode(5n, 0o644));
+    cache.remember(inode(6n, 0o700));
+    cache.forgetOpWrites();
+    // Reads still see the published inode without touching the tree.
+    expect((await cache.load(published.btree, ROOT, 5n))?.mode).toBe(0o600);
+    expect(published.reads()).toBe(1);
+    // The op reads its own state from the working tree, never the published inode.
+    expect((await cache.loadWorking(working.btree, ROOT, 5n))?.mode).toBe(0o644);
+    expect(working.reads()).toBe(1);
+
+    // Publishing an op the cache stopped tracking forgets the inodes it may have changed.
+    cache.publishOp();
+    expect((await cache.load(working.btree, ROOT, 5n))?.mode).toBe(0o644);
+    expect(working.reads()).toBe(2);
+  });
+});
+
+/** The driver internals an op nested in another op runs through. */
+interface DiskfsOps {
+  withOpRollback<T>(fn: () => Promise<T>): Promise<T>;
+  requireInode(ino: bigint): Promise<DiskInode>;
+  putInode(node: DiskInode): Promise<void>;
+}
+
+/** Set `ino`'s permission bits inside the in-flight op. */
+async function setMode(ops: DiskfsOps, ino: bigint, mode: number): Promise<void> {
+  const node = await ops.requireInode(ino);
+  await ops.putInode({ ...node, mode: (node.mode & ~0o7777) | mode });
+}
+
+/** A nested op that rewrites the inode the outer op wrote, then fails. */
+function overwriteThenFail(ops: DiskfsOps, ino: bigint): Promise<never> {
+  return ops.withOpRollback(async () => {
+    await setMode(ops, ino, 0o700);
+    expect((await ops.requireInode(ino)).mode & 0o7777).toBe(0o700);
+    throw new Error("nested op fails");
+  });
+}
+
+describe("diskfs ops nested in an op", () => {
+  test("a nested op that rewrites an inode and rolls back leaves the outer op its own write", async () => {
+    const driver = await DiskfsDriver.open(new FaultingMemoryDisk(), {
+      autoGc: false,
+      formatIfEmpty: true,
+    });
+    const engine = new VfsEngine();
+    await engine.mount({ at: "/", driver });
+    const root = await engine.openRoot("/");
+    await (await root.open("a", { access: "write", create: true, mode: 0o600 })).close();
+    await root.sync();
+    const { ino } = await root.stat("a");
+    const ops = driver as unknown as DiskfsOps;
+
+    const seen = await ops.withOpRollback(async () => {
+      await setMode(ops, ino, 0o644);
+      await expect(overwriteThenFail(ops, ino)).rejects.toThrow("nested op fails");
+      // A read while the outer op is open loads the published inode from before it.
+      expect((await driver.getattr(ROOT_CALLER, ino)).mode & 0o7777).toBe(0o600);
+      return (await ops.requireInode(ino)).mode & 0o7777;
+    });
+    expect(seen).toBe(0o644);
+    expect((await root.stat("a")).mode & 0o7777).toBe(0o644);
+    await driver.release();
   });
 });
