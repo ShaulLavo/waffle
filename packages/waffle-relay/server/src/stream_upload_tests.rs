@@ -104,8 +104,9 @@ async fn slow_target_bounds_unsent_upload_and_withholds_credit() {
             Policy::new(&[3; 32], Vec::new(), None, Limits::default(), Vec::new()).unwrap();
         let relay = Relay::for_tests(policy);
         let counters = FlowCounters::default();
+        let mut client = UploadClient;
         let mut pump = Pump::new(
-            &mut UploadClient,
+            &mut client,
             target,
             FlowState::new(WINDOW, WINDOW),
             &counters,
