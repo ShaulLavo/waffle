@@ -155,27 +155,13 @@ function timezoneOffset(sign: string, hours: number, minutes: number): number {
 }
 
 /**
- * Run upstream's dry run of a checkout before the command's first write. It reads every
- * directory and object the real checkout will, so a name that is not valid UTF-8 is refused
- * while nothing has changed; `clean` would otherwise refresh the index first. A conflict is
- * returned, not thrown, so the caller reports it in its usual order.
+ * Refuse local changes a checkout could lose. The scan only reads: it does not refresh index
+ * stats, so a raw name found by the checkout that follows is refused while nothing has been
+ * written. That checkout's own walk refreshes the stats, after every directory has been listed.
  */
-export async function dryCheckout(
-  context: GitContext,
-  options: Omit<Parameters<typeof git.checkout>[0], keyof GitContext | "dryRun">,
-) {
-  try {
-    await git.checkout({ ...context, ...options, dryRun: true });
-    return undefined;
-  } catch (error) {
-    if (error instanceof git.Errors.CheckoutConflictError) return error;
-    throw error;
-  }
-}
-
 export async function clean(context: GitContext) {
   if ((await conflictStatus(context)).size) throw new GitFailure("unresolved merge conflicts", 1);
-  const rows = await git.statusMatrix(context);
+  const rows = await git.statusMatrix({ ...context, refresh: false });
   if (
     rows.some(
       ([, head, work, stage]) => (head !== 0 || stage !== 0) && (head !== work || head !== stage),

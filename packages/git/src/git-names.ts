@@ -18,7 +18,7 @@ export async function requireUtf8Names(
   { head: readsHead = true } = {},
 ) {
   await listDeep(context, `${context.dir}/.git/refs`);
-  await listDeep(context, `${context.dir}/.git/objects/pack`);
+  await list(context, `${context.dir}/.git/objects/pack`);
   try {
     await GitIndexManager.acquire(
       { fs: new FileSystem(context.fs), gitdir: `${context.dir}/.git`, cache: context.cache },
@@ -36,20 +36,23 @@ export async function requireUtf8Names(
 }
 
 /**
- * List a directory tree through the command's filesystem, which refuses a name that is not
- * valid UTF-8. Upstream lists every ref and the packfiles whenever it needs them, often after
- * it has written something, so the preflight lists them first. Both are small.
+ * List a directory through the command's filesystem, which refuses a name that is not valid
+ * UTF-8. Upstream lists every ref, and the top of the pack directory, whenever it needs them,
+ * often after it has written something, so the preflight lists them first. Both are small.
  */
-async function listDeep(context: GitContext, path: string) {
-  let names: string[];
+async function list(context: GitContext, path: string) {
   try {
-    names = await context.fs.promises.readdir(path);
+    return await context.fs.promises.readdir(path);
   } catch (error) {
     if (error && typeof error === "object" && "code" in error && LEAF.has(String(error.code)))
-      return;
+      return [];
     throw error;
   }
-  for (const name of names) await listDeep(context, `${path}/${name}`);
+}
+
+/** Every ref, as upstream's `readdirDeep` finds them. */
+async function listDeep(context: GitContext, path: string): Promise<void> {
+  for (const name of await list(context, path)) await listDeep(context, `${path}/${name}`);
 }
 /** A file, or a directory that does not exist, ends the walk. */
 const LEAF = new Set(["ENOENT", "ENOTDIR"]);

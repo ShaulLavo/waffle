@@ -4,7 +4,6 @@ import * as git from "isomorphic-git";
 import {
   arity,
   clean,
-  dryCheckout,
   GitFailure,
   identity,
   exists,
@@ -157,14 +156,17 @@ export async function gitCheckout(context: GitContext, args: readonly string[]) 
   const target =
     created === undefined ? await checkoutTarget(context, name) : await startPoint(context, name);
   await requireUtf8Names(context, [target.commit]);
-  // The dry run checks the start point can be installed before the branch is written, so a
-  // refused create-and-switch leaves refs, HEAD, index and worktree untouched.
-  const conflict = await dryCheckout(context, { ref: target.ref });
   await clean(context);
-  if (conflict) throw conflict;
-  if (created === undefined) return git.checkout({ ...context, ref: target.ref });
-  await git.branch({ ...context, ref: created, object: target.ref });
-  await git.checkout({ ...context, ref: `refs/heads/${created}` });
+  if (created !== undefined) return createAndCheckout(context, created, target.ref);
+  await git.checkout({ ...context, ref: target.ref });
+}
+
+/** Check the start point can be installed before writing the branch, so a refused
+ * create-and-switch leaves refs, HEAD, index and worktree untouched. */
+async function createAndCheckout(context: GitContext, branch: string, oid: string) {
+  await git.checkout({ ...context, ref: oid, dryRun: true });
+  await git.branch({ ...context, ref: branch, object: oid });
+  await git.checkout({ ...context, ref: `refs/heads/${branch}` });
 }
 
 /** `switch` is checkout restricted to local branches: `-c` creates, otherwise the branch must exist. */

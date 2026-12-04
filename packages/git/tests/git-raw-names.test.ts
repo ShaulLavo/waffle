@@ -847,3 +847,53 @@ test("the host CLI refuses a raw name beside the packs before any write", async 
   ]);
   await expectHostRefusals(packFixture(true), shown, [["commit", "-m", "merged"]]);
 });
+
+/**
+ * The review's fixture: `base` changes on `other`, `main` has moved on, `ahead` is one commit
+ * past `main`, a stash holds a change to `base`, and `base` and `.git/index` carry stale stats,
+ * so any walk that hashes `base` would rewrite the index. `untracked/nested/raw\xff` is listed
+ * only by the clean-tree scan.
+ */
+function staleBaseFixture(host: string, native: Native) {
+  commitBase(host, native);
+  native(["checkout", "-q", "-b", "other"]);
+  writeFileSync(join(host, "base"), "other\n");
+  native(["commit", "-q", "-am", "other"]);
+  native(["checkout", "-q", "main"]);
+  writeFileSync(join(host, "m"), "m\n");
+  native(["add", "m"]);
+  native(["commit", "-q", "-m", "m"]);
+  native(["checkout", "-q", "-b", "ahead"]);
+  writeFileSync(join(host, "a"), "a\n");
+  native(["add", "a"]);
+  native(["commit", "-q", "-m", "ahead"]);
+  native(["checkout", "-q", "main"]);
+  writeFileSync(join(host, "base"), "stashed\n");
+  native(["stash", "push", "-q"]);
+  mkdirSync(join(host, "untracked/nested"), { recursive: true });
+  writeHostRaw(join(host, "untracked/nested"), Uint8Array.of(0x72, 0x61, 0x77, 0xff), "raw\n");
+  staleStats(host, ["base", "m"]);
+}
+
+test("a stale index is not refreshed before the clean-tree scan refuses a raw name", async () => {
+  await expectHostRefusals(staleBaseFixture, "untracked/nested/raw\\xff", [
+    ["checkout", "other"],
+    ["switch", "other"],
+    ["checkout", "-b", "fresh", "other"],
+    ["merge", "ahead"],
+    ["merge", "other"],
+    ["stash", "apply"],
+    ["stash", "pop"],
+  ]);
+});
+
+test("the pack preflight lists the pack directory once, as upstream does", async () => {
+  for (const index of [0, 1])
+    await withNativeRepository(async (host, native) => {
+      commitBase(host, native);
+      native(["repack", "-a", "-d", "-q"]);
+      symlinkSync(".", join(host, ".git/objects/pack/loop"));
+      const result = await hostRuns(host)[index]!(["status", "--porcelain"]);
+      assert.deepEqual(result, { status: 0, stdout: "", stderr: "" });
+    });
+});
