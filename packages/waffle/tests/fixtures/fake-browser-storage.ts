@@ -223,6 +223,7 @@ export class FakeLocks {
   /** Shared holders per lock name, while their callbacks run. */
   private readonly shared = new Map<string, number>();
   private readonly onQueued = new Map<string, (() => void)[]>();
+  private readonly onFree = new Map<string, (() => void)[]>();
   request(
     name: string,
     options: {
@@ -275,6 +276,13 @@ export class FakeLocks {
   waiting(name: string): number {
     return this.queues.get(name)?.length ?? 0;
   }
+  /** Resolves once nobody holds `name`: at once when it is free. */
+  whenFree(name: string): Promise<void> {
+    if (!this.queues.has(name)) return Promise.resolve();
+    const { promise, resolve } = Promise.withResolvers<void>();
+    this.onFree.set(name, (this.onFree.get(name) ?? []).concat(resolve));
+    return promise;
+  }
   /** Resolves when the next request for `name` joins its wait queue. */
   nextQueued(name: string): Promise<void> {
     const { promise, resolve } = Promise.withResolvers<void>();
@@ -310,6 +318,8 @@ export class FakeLocks {
     const next = this.queues.get(name)?.shift();
     if (next) return next();
     this.queues.delete(name);
+    this.onFree.get(name)?.forEach((notify) => notify());
+    this.onFree.delete(name);
   }
 }
 

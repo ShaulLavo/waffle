@@ -1,7 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { VfsEngine } from "../vfs/engine.js";
 import { Errno, VfsErrnoError } from "../vfs/errno.js";
-import { createBrowserWorkspacesApi } from "../workspaces.js";
+import { createBrowserWorkspacesApi, type WorkspaceSession } from "../workspaces.js";
 import { installFakeBrowserStorage } from "./fixtures/fake-browser-storage.js";
 import { memoryWorkspaces } from "./fixtures/workspace-memory.js";
 
@@ -24,27 +24,70 @@ async function rejection(work: Promise<unknown>): Promise<unknown> {
 }
 
 /**
- * Abort `controller` `depth` microtasks after the first listener removal once armed: depth 0
- * fires inside the race's settle handler, just after it stops listening and before open()
- * resumes, and each further depth lands one continuation later.
+ * Once armed, abort `controller` `delay` microtasks after the signal's next listener removal,
+ * which is a race inside open() settling. `record` runs just before the abort, so a test can see
+ * whether open() had already settled. Sweeping `delay` walks the abort across settlement.
  */
-function abortAfterListenerRemoval(controller: AbortController, depth: number): () => void {
+function abortAfterListenerRemoval(
+  controller: AbortController,
+  delay: number,
+  record: () => void,
+): { readonly arm: () => void; readonly fired: Promise<void> } {
   const signal = controller.signal;
   const remove = signal.removeEventListener.bind(signal);
+  const fired = Promise.withResolvers<void>();
   let armed = false;
   const fire = (left: number): void => {
-    if (left === 0) controller.abort();
-    else queueMicrotask(() => fire(left - 1));
+    if (left > 0) {
+      queueMicrotask(() => fire(left - 1));
+      return;
+    }
+    record();
+    controller.abort();
+    fired.resolve();
   };
   signal.removeEventListener = (...args: Parameters<AbortSignal["removeEventListener"]>) => {
     remove(...args);
     if (!armed) return;
     armed = false;
-    fire(depth);
+    fire(delay);
   };
-  return () => {
-    armed = true;
+  return {
+    arm: () => {
+      armed = true;
+    },
+    fired: fired.promise,
   };
+}
+
+type PromiseState = ReturnType<typeof Bun.peek.status>;
+
+/** Enough delays to carry the abort from before open() settles to after it. */
+const ABORT_DELAYS = Array.from({ length: 24 }, (_, delay) => delay);
+
+/**
+ * Open with an abort placed `delay` microtasks after the race `armOn` arms, and report the open's
+ * state when the abort fired with what the caller finally got.
+ */
+async function openAcrossAbort(
+  open: (signal: AbortSignal) => Promise<WorkspaceSession>,
+  delay: number,
+  armOn: (arm: () => void) => void,
+): Promise<{ readonly atAbort: PromiseState; readonly outcome: unknown }> {
+  const controller = new AbortController();
+  let atAbort: PromiseState = "pending";
+  // The abort fires microtasks after open() starts, so `opening` is assigned by then.
+  const abort = abortAfterListenerRemoval(controller, delay, () => {
+    atAbort = Bun.peek.status(opening);
+  });
+  armOn(abort.arm);
+  const opening = open(controller.signal);
+  const outcome = await opening.then(
+    (session) => session,
+    (error: unknown) => error,
+  );
+  await abort.fired;
+  return { atAbort, outcome };
 }
 
 /** Arm `arm` as soon as the next mount's root opens, the last step before the mount race ends. */
@@ -184,53 +227,110 @@ test("an open aborted while queued for the workspace lock withdraws its lock req
   }
 });
 
-test("an abort that lands as the mount race settles closes the session instead of returning it", async () => {
-  // Depths 0 and 1 land before open() returns; depth 2 lands after it fulfilled.
-  for (const depth of [0, 1]) {
-    const releases: string[] = [];
+test("an abort before open() settles always wins, and one after leaves the session", async () => {
+  const seen = new Set<PromiseState>();
+  for (const delay of ABORT_DELAYS) {
     const released = Promise.withResolvers<void>();
-    const env = memoryWorkspaces({
-      released(volumeId) {
-        releases.push(volumeId);
-        released.resolve();
-      },
-    });
-    const { id } = await env.workspaces.create({ name: `race-${depth}` });
-    const controller = new AbortController();
-    armWhenMounted(abortAfterListenerRemoval(controller, depth));
-    expectEintr(await rejection(env.workspaces.open(id, { signal: controller.signal })));
-    await released.promise;
-    expect(releases).toEqual([id]);
-    expect(env.leased.has(id)).toBe(false);
+    const env = memoryWorkspaces({ released: () => released.resolve() });
+    const { id } = await env.workspaces.create({ name: `race-${delay}` });
+    const { atAbort, outcome } = await openAcrossAbort(
+      (signal) => env.workspaces.open(id, { signal }),
+      delay,
+      armWhenMounted,
+    );
+    seen.add(atAbort);
+    if (atAbort === "pending") {
+      expectEintr(outcome);
+      await released.promise;
+      expect(env.leased.has(id)).toBe(false);
+      continue;
+    }
+    expect(atAbort).toBe("fulfilled");
+    expect(env.leased.has(id)).toBe(true);
+    await (outcome as WorkspaceSession).close();
   }
-
-  const env = memoryWorkspaces();
-  const { id } = await env.workspaces.create({ name: "race-after" });
-  const controller = new AbortController();
-  armWhenMounted(abortAfterListenerRemoval(controller, 2));
-  const session = await env.workspaces.open(id, { signal: controller.signal });
-  expect(controller.signal.aborted).toBe(true);
-  expect(env.leased.has(id)).toBe(true);
-  await session.close();
-  expect(env.leased.has(id)).toBe(false);
+  expect(Array.from(seen).toSorted()).toEqual(["fulfilled", "pending"]);
 });
 
-test("the browser API closes a session the abort reached before its own return", async () => {
+test.each([
+  ["a missing record", "ENOENT", undefined],
+  ["a failed catalog read", "EIO", new VfsErrnoError(Errno.EIO, "catalog read failed")],
+] as const)("an abort before open() settles beats %s", async (_label, errno, readError) => {
+  const seen = new Set<PromiseState>();
+  for (const delay of ABORT_DELAYS) {
+    let failReads = false;
+    const env = memoryWorkspaces({
+      async getRecord() {
+        if (failReads && readError) throw readError;
+      },
+    });
+    const { id } = await env.workspaces.create({ name: `fail-${delay}` });
+    failReads = true;
+    const target = readError ? id : "00000000-0000-4000-8000-ffffffffffff";
+    const { atAbort, outcome } = await openAcrossAbort(
+      (signal) => env.workspaces.open(target, { signal }),
+      delay,
+      (arm) => arm(),
+    );
+    seen.add(atAbort);
+    expect(outcome).toBeInstanceOf(VfsErrnoError);
+    const expected = atAbort === "pending" ? Errno.EINTR : Errno[errno];
+    expect<number>((outcome as VfsErrnoError).errno).toBe(expected);
+    expect(env.probe.acquires).toBe(0);
+  }
+  expect(Array.from(seen).toSorted()).toEqual(["pending", "rejected"]);
+});
+
+test("the browser API gives way to an abort before it settles and frees the workspace", async () => {
   const storage = installFakeBrowserStorage();
   try {
     const api = createBrowserWorkspacesApi();
-    // Depth 2 lands after the core open returned but before the browser wrapper resumes.
-    for (const depth of [0, 1, 2]) {
-      const { id } = await api.create({ name: `browser-race-${depth}` });
+    const seen = new Set<PromiseState>();
+    for (const delay of ABORT_DELAYS) {
+      const { id } = await api.create({ name: `browser-race-${delay}` });
       const lock = `waffle-diskfs-lock-${id}`;
-      const controller = new AbortController();
-      armWhenMounted(abortAfterListenerRemoval(controller, depth));
-      expectEintr(await rejection(api.open(id, { signal: controller.signal })));
-      // The workspace is free again: a fail-fast open succeeds.
+      const { atAbort, outcome } = await openAcrossAbort(
+        (signal) => api.open(id, { signal }),
+        delay,
+        armWhenMounted,
+      );
+      seen.add(atAbort);
+      if (atAbort !== "pending") {
+        expect(atAbort).toBe("fulfilled");
+        expect(storage.locks.held(lock)).toBe(true);
+        await (outcome as WorkspaceSession).close();
+        continue;
+      }
+      expectEintr(outcome);
+      // The abandoned session closes in the background; once its lock is free, a fail-fast
+      // open succeeds.
+      await storage.locks.whenFree(lock);
       const session = await api.open(id);
-      expect(storage.locks.held(lock)).toBe(true);
       await session.close();
     }
+    expect(Array.from(seen).toSorted()).toEqual(["fulfilled", "pending"]);
+  } finally {
+    storage.restore();
+  }
+});
+
+test("the browser API gives way to an abort before a missing workspace settles", async () => {
+  const storage = installFakeBrowserStorage();
+  try {
+    const api = createBrowserWorkspacesApi();
+    const seen = new Set<PromiseState>();
+    for (const delay of ABORT_DELAYS) {
+      const { atAbort, outcome } = await openAcrossAbort(
+        (signal) => api.open("00000000-0000-4000-8000-ffffffffffff", { signal }),
+        delay,
+        (arm) => arm(),
+      );
+      seen.add(atAbort);
+      const expected = atAbort === "pending" ? Errno.EINTR : Errno.ENOENT;
+      expect(outcome).toBeInstanceOf(VfsErrnoError);
+      expect<number>((outcome as VfsErrnoError).errno).toBe(expected);
+    }
+    expect(Array.from(seen).toSorted()).toEqual(["pending", "rejected"]);
   } finally {
     storage.restore();
   }
@@ -241,7 +341,7 @@ test("an abort queued as the lease resolves rejects without waiting for the rele
   const releaseStarted = Promise.withResolvers<void>();
   let releases = 0;
   const controller = new AbortController();
-  const arm = abortAfterListenerRemoval(controller, 0);
+  const { arm } = abortAfterListenerRemoval(controller, 0, () => undefined);
   const env = memoryWorkspaces({
     // The next listener removal is the lease race's: abort just after it stops listening.
     acquired: async () => arm(),

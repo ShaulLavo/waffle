@@ -32,7 +32,7 @@ import type {
 } from "./types.js";
 import {
   createWorkspacesApi,
-  sessionUnlessAborted,
+  settleOpen,
   type VolumeLeaseProvider,
   type WorkspaceCatalogStore,
 } from "./workspaces.js";
@@ -420,6 +420,20 @@ export function createBrowserWorkspacesApi(options: BrowserWorkspacesOptions = {
     return new Set(Array.from(held).filter((id) => !leased.has(id)));
   };
 
+  /** Open through the core API and answer takeover requests; `settleOpen` owns settlement. */
+  const openServed = async (
+    id: WorkspaceId,
+    openOptions: Parameters<WorkspacesApi["open"]>[1],
+  ): Promise<WorkspaceSession> => {
+    const timeoutMs = releaseTimeout(openOptions);
+    const session = await api.open(id, openOptions);
+    // The session holds the workspace's exclusive lease, so the leased driver is its own.
+    return serveTakeover(channelName, session, leased.get(id)!, {
+      handler: openOptions?.onReleaseRequest,
+      timeoutMs,
+    });
+  };
+
   const api = createWorkspacesApi({
     catalog,
     leaseProvider,
@@ -431,15 +445,7 @@ export function createBrowserWorkspacesApi(options: BrowserWorkspacesOptions = {
   });
   return {
     ...api,
-    open: async (id, openOptions) => {
-      const timeoutMs = releaseTimeout(openOptions);
-      const session = sessionUnlessAborted(await api.open(id, openOptions), openOptions?.signal);
-      // The session holds the workspace's exclusive lease, so the leased driver is its own.
-      return serveTakeover(channelName, session, leased.get(id)!, {
-        handler: openOptions?.onReleaseRequest,
-        timeoutMs,
-      });
-    },
+    open: (id, openOptions) => settleOpen(openServed(id, openOptions), openOptions?.signal),
   };
 }
 

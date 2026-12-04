@@ -19,7 +19,6 @@ import type {
   WorkspaceListing,
   WorkspaceMetadata,
   WorkspaceReadOptions,
-  WorkspaceReleaseOptions,
   WorkspaceRemovalResult,
   WorkspaceSession,
   WorkspacesApi,
@@ -100,14 +99,22 @@ function closeAbandonedSession(session: WorkspaceSession): void {
 }
 
 /**
- * Hand an opened session to the caller, unless `signal` aborted before this return: then close
- * it and reject, since the caller has stopped waiting. An abort after this returns is the
- * caller's to handle on the session it holds.
+ * Settle a workspace open for its caller. While `signal` has aborted before this settles, the
+ * caller gets EINTR whatever the open did: an opened session is closed, and a failure that raced
+ * the abort (a missing record, a failed read) gives way to it. An abort after this settles is
+ * the caller's to handle on the session it holds.
  */
-export function sessionUnlessAborted(
-  session: WorkspaceSession,
+export async function settleOpen(
+  opening: Promise<WorkspaceSession>,
   signal: AbortSignal | undefined,
-): WorkspaceSession {
+): Promise<WorkspaceSession> {
+  let session: WorkspaceSession;
+  try {
+    session = await opening;
+  } catch (error) {
+    if (signal?.aborted) throw new VfsErrnoError(Errno.EINTR, OPEN_ABORTED);
+    throw error;
+  }
   if (!signal?.aborted) return session;
   closeAbandonedSession(session);
   throw new VfsErrnoError(Errno.EINTR, OPEN_ABORTED);
@@ -171,6 +178,39 @@ export function createWorkspacesApi(deps: WorkspacesBackendDeps): WorkspacesApi 
     return untilAborted(acquirePromise, options.signal, OPEN_ABORTED, (lease) => {
       void lease.releaseLease().catch(() => undefined);
     });
+  };
+
+  /** Every step of open() but its settlement, which `settleOpen` owns. */
+  const openWorkspace = async (
+    id: WorkspaceId,
+    options?: Parameters<WorkspacesApi["open"]>[1],
+  ): Promise<WorkspaceSession> => {
+    const signal = options?.signal;
+    if (signal?.aborted) throw new VfsErrnoError(Errno.EINTR, OPEN_ABORTED);
+    const info = await untilAborted(deps.catalog.getRecord(id), signal, OPEN_ABORTED);
+    if (!info) throw new VfsErrnoError(Errno.ENOENT, `Workspace ${id} not found`);
+    const { openWorkspaceSession } = await untilAborted(
+      import("./workspace-session.js"),
+      signal,
+      OPEN_ABORTED,
+    );
+    const readOnly = options?.writable === false;
+    const lease = await acquireWithSignal(info.id, {
+      tryOnly: options?.onBusy !== "wait",
+      readOnly,
+      ...(signal ? { signal } : {}),
+    });
+    if (signal?.aborted) {
+      void lease.releaseLease().catch(() => undefined);
+      throw new VfsErrnoError(Errno.EINTR, OPEN_ABORTED);
+    }
+    // A session that finishes mounting after the abort is closed, which releases its lease.
+    return untilAborted(
+      openWorkspaceSession(ownerId, info, lease, readOnly),
+      signal,
+      OPEN_ABORTED,
+      closeAbandonedSession,
+    );
   };
 
   /** No owner answered: the volume was already free, so read its last commit under a lease. */
@@ -242,41 +282,8 @@ export function createWorkspacesApi(deps: WorkspacesBackendDeps): WorkspacesApi 
       });
     },
 
-    async open(
-      id: WorkspaceId,
-      options?: WorkspaceReleaseOptions & {
-        readonly writable?: boolean;
-        readonly onBusy?: "error" | "wait";
-        readonly signal?: AbortSignal;
-      },
-    ): Promise<WorkspaceSession> {
-      const signal = options?.signal;
-      if (signal?.aborted) throw new VfsErrnoError(Errno.EINTR, OPEN_ABORTED);
-      const info = await untilAborted(deps.catalog.getRecord(id), signal, OPEN_ABORTED);
-      if (!info) throw new VfsErrnoError(Errno.ENOENT, `Workspace ${id} not found`);
-      const { openWorkspaceSession } = await untilAborted(
-        import("./workspace-session.js"),
-        signal,
-        OPEN_ABORTED,
-      );
-      const readOnly = options?.writable === false;
-      const lease = await acquireWithSignal(info.id, {
-        tryOnly: options?.onBusy !== "wait",
-        readOnly,
-        ...(signal ? { signal } : {}),
-      });
-      if (signal?.aborted) {
-        void lease.releaseLease().catch(() => undefined);
-        throw new VfsErrnoError(Errno.EINTR, OPEN_ABORTED);
-      }
-      // A session that finishes mounting after the abort is closed, which releases its lease.
-      const session = await untilAborted(
-        openWorkspaceSession(ownerId, info, lease, readOnly),
-        signal,
-        OPEN_ABORTED,
-        closeAbandonedSession,
-      );
-      return sessionUnlessAborted(session, signal);
+    open(id, options) {
+      return settleOpen(openWorkspace(id, options), options?.signal);
     },
 
     async requestTakeover(
