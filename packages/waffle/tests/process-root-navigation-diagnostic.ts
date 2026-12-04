@@ -380,12 +380,22 @@ async function deadline<T>(operation: Promise<T>, milliseconds: number, label: s
   }
 }
 
-export async function collectChild(command: string[], directory: string): Promise<number> {
+/** Test checkpoints in the collector, for driving stalls at exact points. */
+export interface CollectionCheckpoints {
+  /** Runs once the probe is durable, before the collector acknowledges it. */
+  readonly beforeAcknowledge?: () => void;
+}
+
+export async function collectChild(
+  command: string[],
+  directory: string,
+  checkpoints: CollectionCheckpoints = {},
+): Promise<number> {
   const root = durableRoot(directory);
   const stdoutPath = join(root, "stdout.bin");
   const journals: Journal[] = [];
   const readers: ReadableStreamDefaultReader<Uint8Array>[] = [];
-  let child: Bun.Subprocess<"ignore", "pipe", "pipe"> | undefined;
+  let child: Bun.Subprocess<"pipe", "pipe", "pipe"> | undefined;
   let streams: Promise<unknown> = Promise.resolve();
   const progress: StreamProgress = { at: performance.now() };
   const failures = new Failures();
@@ -397,8 +407,10 @@ export async function collectChild(command: string[], directory: string): Promis
   try {
     journals.push(new Journal(stdoutPath));
     journals.push(new Journal(join(root, "stderr.bin")));
+    // The child's stdin is the collector's lifeline: nothing is written to it, and it ends only
+    // when the collector exits, even through a wrapper such as strace.
     child = Bun.spawn(command, {
-      stdin: "ignore",
+      stdin: "pipe",
       stdout: "pipe",
       stderr: "pipe",
       detached: true,
@@ -406,7 +418,11 @@ export async function collectChild(command: string[], directory: string): Promis
     });
     readers.push(child.stdout.getReader(), child.stderr.getReader());
     streams = Promise.all([
-      collectStream(readers[0]!, journals[0]!, progress, stdoutPath, root),
+      collectStream(readers[0]!, journals[0]!, progress, {
+        stdoutPath,
+        root,
+        beforeAcknowledge: checkpoints.beforeAcknowledge,
+      }),
       collectStream(readers[1]!, journals[1]!, progress),
     ]);
     void streams.catch(() => {});
@@ -559,12 +575,16 @@ async function drainStreams(streams: Promise<unknown>, progress: StreamProgress)
   await streams;
 }
 
+interface ProbeAcknowledgement extends CollectionCheckpoints {
+  readonly stdoutPath: string;
+  readonly root: string;
+}
+
 async function collectStream(
   reader: ReadableStreamDefaultReader<Uint8Array>,
   journal: Journal,
   progress: StreamProgress,
-  stdoutPath?: string,
-  root?: string,
+  probe?: ProbeAcknowledgement,
 ): Promise<void> {
   let prefix = "";
   let acknowledged = false;
@@ -573,13 +593,15 @@ async function collectStream(
     if (done) return;
     journal.append(value);
     progress.at = performance.now();
-    if (!stdoutPath || !root || acknowledged) continue;
+    if (!probe || acknowledged) continue;
+    const { stdoutPath, root } = probe;
     prefix += Buffer.from(value).toString("utf8");
     const match = /ROOT_COLLECTION_PROBE ([a-f0-9-]+)\n/.exec(prefix);
     if (!match) continue;
     const bytes = readFileSync(stdoutPath);
     if (!bytes.includes(Buffer.from(match[0])))
       throw new Error("Durable collector readback failed");
+    probe.beforeAcknowledge?.();
     durableJSON(join(root, "collection-ack.json"), {
       token: match[1],
       bytes: bytes.length,
@@ -596,19 +618,40 @@ export async function collectionPreflight(root: string): Promise<void> {
   await waitForCollection(root, token);
 }
 
+/** Settles once stdin, the collector's lifeline, ends: the collector has exited. */
+function collectorExit(): { readonly exited: () => boolean; readonly release: () => void } {
+  const lifeline = Bun.stdin.stream().getReader();
+  let exited = false;
+  const watch = async () => {
+    while (!(await lifeline.read()).done);
+  };
+  void watch()
+    .catch(() => {})
+    .finally(() => {
+      exited = true;
+    });
+  return { exited: () => exited, release: () => void lifeline.cancel().catch(() => {}) };
+}
+
 /**
- * Wait for the collector, the parent process, to acknowledge the probe once it is durable. A loaded
- * host can stall its fsyncs or deschedule it for seconds, so the wait lasts while the collector
- * lives. The cap only catches a hung collector: it stays below the tests' 40 s readiness cap.
+ * Wait for the collector to acknowledge the probe once it is durable. A loaded host can stall its
+ * fsyncs or deschedule it for seconds, so the wait lasts while the collector lives, which its
+ * lifeline reports even when a wrapper such as strace is the parent. The cap only catches a hung
+ * collector: it stays below the tests' 40 s readiness cap.
  */
 async function waitForCollection(root: string, token: string): Promise<void> {
   const ack = Bun.file(join(root, "collection-ack.json"));
-  const collector = process.ppid;
+  const collector = collectorExit();
   const start = performance.now();
-  while (!(await ack.exists())) {
-    if (process.ppid !== collector) throw new Error("Collector exited before acknowledging");
-    if (performance.now() - start >= 30_000) throw new Error("Durable collection preflight failed");
-    await Bun.sleep(20);
+  try {
+    while (!(await ack.exists())) {
+      if (collector.exited()) throw new Error("Collector exited before acknowledging");
+      if (performance.now() - start >= 30_000)
+        throw new Error("Durable collection preflight failed");
+      await Bun.sleep(20);
+    }
+  } finally {
+    collector.release();
   }
   const value: unknown = JSON.parse(readFileSync(join(root, "collection-ack.json"), "utf8"));
   if (

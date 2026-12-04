@@ -32,7 +32,7 @@ import {
   rootHTML,
   sha256,
 } from "./process-root-navigation-diagnostic.ts";
-import { pauseOnceSpawning } from "./fixtures/navigation-wire-child.ts";
+import { holdAtCheckpoint, whenStopped } from "./fixtures/navigation-wire-child.ts";
 
 const receipt = { navigationId: "page-1-target", clientPort: 34567, serverPort: 43037 };
 const request = `GET / HTTP/1.1\r\nx-waffle-navigation-id: ${receipt.navigationId}\r\n\r\n`;
@@ -318,14 +318,40 @@ function recordedCollectionPid(evidence: string): number | undefined {
   return typeof owner.pid === "number" ? owner.pid : undefined;
 }
 
-/**
- * Freeze the collector once its collection child exists, as a loaded host can deschedule it or
- * stall its fsyncs, so the child's preflight waits `ms` for the collector's acknowledgement.
- */
+/** The synthetic collector, whose collection child runs the real preflight. */
+function spawnCollector(
+  scratch: string,
+  evidence: string,
+  env: Record<string, string>,
+): Bun.Subprocess<"ignore", "pipe", "pipe"> {
+  return Bun.spawn(
+    [
+      process.execPath,
+      fileURLToPath(new URL("./fixtures/navigation-wire-child.ts", import.meta.url)),
+      "--collector",
+    ],
+    {
+      env: {
+        ...process.env,
+        TMPDIR: scratch,
+        ROOT_NAVIGATION_EVIDENCE: evidence,
+        ROOT_DIAGNOSTIC_PATH: fileURLToPath(
+          new URL("./process-root-navigation-diagnostic.ts", import.meta.url),
+        ),
+        ...env,
+      },
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+      detached: true,
+    },
+  );
+}
+
 interface CollectorControl {
   readonly interrupt?: boolean;
   readonly breakSink?: boolean;
-  /** Freeze the collector this long once its child exists. */
+  /** Hold the collector this long at its checkpoint before it acknowledges the probe. */
   readonly pauseMs?: number;
   /** Keep the child's output pipes open this long after it exits. */
   readonly lingerMs?: number;
@@ -348,32 +374,14 @@ async function collectorControl({
     mkdirSync(evidence);
     mkdirSync(scratch);
     if (breakSink) mkdirSync(join(evidence, "stdout.bin"));
-    child = Bun.spawn(
-      [
-        process.execPath,
-        fileURLToPath(new URL("./fixtures/navigation-wire-child.ts", import.meta.url)),
-        "--collector",
-      ],
-      {
-        env: {
-          ...process.env,
-          TMPDIR: scratch,
-          ROOT_NAVIGATION_EVIDENCE: evidence,
-          ROOT_DIAGNOSTIC_PATH: fileURLToPath(
-            new URL("./process-root-navigation-diagnostic.ts", import.meta.url),
-          ),
-          ROOT_COLLECTION_MODE: interrupt ? "wait" : "complete",
-          ROOT_COLLECTION_LINGER_MS: String(lingerMs),
-        },
-        stdin: "ignore",
-        stdout: "pipe",
-        stderr: "pipe",
-        detached: true,
-      },
-    );
+    child = spawnCollector(scratch, evidence, {
+      ROOT_COLLECTION_MODE: interrupt ? "wait" : "complete",
+      ROOT_COLLECTION_LINGER_MS: String(lingerMs),
+      ROOT_COLLECTOR_HOLD: pauseMs > 0 ? "1" : "0",
+    });
     const output = new Response(child.stdout).text();
     const errors = new Response(child.stderr).text();
-    if (pauseMs > 0) await pauseOnceSpawning(child.pid, pauseMs);
+    if (pauseMs > 0) await holdAtCheckpoint(child.pid, pauseMs);
     if (!breakSink) {
       await waitForReady(join(evidence, "fixture-ready.json"), child, errors);
       const owner = JSON.parse(readFileSync(join(evidence, "collector-owner.json"), "utf8"));
@@ -452,6 +460,44 @@ test(
 test.if(process.platform === "linux")(
   "collector admission waits out a collector stalled past five seconds before its acknowledgement",
   () => collectorControl({ pauseMs: 6_000 }),
+  60_000,
+);
+/**
+ * The real root child runs under strace, so its parent is the tracer, not the collector. A
+ * collector killed before acknowledging must still end the child's preflight wait at once.
+ */
+test.if(process.platform === "linux")(
+  "collection preflight ends when its collector dies behind a wrapper before acknowledging",
+  async () => {
+    const root = mkdtempSync(
+      join(process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(), "waffle-root-collector-"),
+    );
+    const evidence = join(root, "evidence");
+    const scratch = join(root, "scratch");
+    mkdirSync(evidence);
+    mkdirSync(scratch);
+    const child = spawnCollector(scratch, evidence, {
+      ROOT_COLLECTION_MODE: "complete",
+      ROOT_COLLECTOR_HOLD: "1",
+      ROOT_COLLECTION_WRAPPER: "1",
+    });
+    try {
+      await whenStopped(child.pid);
+      child.kill("SIGKILL");
+      await child.exited;
+      // The preflight's own cap is 30 s; the lifeline must end the wait well before it.
+      const failure = join(evidence, "preflight-error.json");
+      const start = performance.now();
+      while (!(await Bun.file(failure).exists()) && performance.now() - start < 40_000)
+        await Bun.sleep(20);
+      expect(JSON.parse(readFileSync(failure, "utf8"))).toEqual({
+        message: "Error: Collector exited before acknowledging",
+      });
+    } finally {
+      await stopCollector(child, evidence, undefined);
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
   60_000,
 );
 test(

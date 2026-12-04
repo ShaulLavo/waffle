@@ -14,7 +14,7 @@ import { fileURLToPath } from "node:url";
 import {
   captureDiagnostics,
   captureTail,
-  pauseOnceSpawning,
+  holdAtCheckpoint,
   wireText,
 } from "./fixtures/navigation-wire-child.ts";
 
@@ -342,7 +342,7 @@ test(
   testCapMs,
 );
 
-/** Strict admission's setup child, frozen for `pauseMs` once it has spawned its capture. */
+/** Strict admission's setup child, held for `pauseMs` at its checkpoint once its capture started. */
 async function strictAdmission(pauseMs = 0): Promise<void> {
   const root = mkdtempSync(
     join(process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(), "waffle-wire-preflight-"),
@@ -362,6 +362,7 @@ async function strictAdmission(pauseMs = 0): Promise<void> {
         PROCESS_NAVIGATION_WIRE_DIR: evidence,
         OBSERVER_PATH: observer,
         WIRE_STRICT: "1",
+        WIRE_SETUP_HOLD: pauseMs > 0 ? "1" : "0",
       },
       stdin: "ignore",
       stdout: "pipe",
@@ -373,7 +374,7 @@ async function strictAdmission(pauseMs = 0): Promise<void> {
     // The stall lands inside the deadline, as a loaded machine's would.
     const [status] = await Promise.all([
       deadline(child.exited),
-      pauseMs > 0 ? pauseOnceSpawning(child.pid, pauseMs) : undefined,
+      pauseMs > 0 ? holdAtCheckpoint(child.pid, pauseMs) : undefined,
     ]);
     expect(status).toBe(24);
     expect(await output).toContain("PROCESS_NAVIGATION_CAPTURE_OWNER");

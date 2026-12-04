@@ -8,18 +8,23 @@ export const captureDiagnostics = "synthetic capture warning\nlistening on lo, s
 export const captureTail =
   "synthetic capture error\n2 packets captured\n0 packets dropped by kernel\n";
 
-/**
- * Freezes `pid` for `ms` once it has spawned its first child, as a storage or scheduler stall
- * would. Linux only: it reads the child list from procfs.
- */
-export async function pauseOnceSpawning(pid: number, ms: number): Promise<void> {
-  const children = `/proc/${pid}/task/${pid}/children`;
+/** Stops this process at a test checkpoint when `variable` is set; the test resumes it. */
+function checkpoint(variable: string): void {
+  if (process.env[variable] === "1") process.kill(process.pid, "SIGSTOP");
+}
+
+/** Resolves once `pid` is stopped, at its checkpoint. Linux only: it reads procfs. */
+export async function whenStopped(pid: number): Promise<void> {
   const start = performance.now();
-  while (readFileSync(children, "utf8").trim() === "") {
-    if (performance.now() - start > 20_000) throw new Error(`Process ${pid} never spawned a child`);
+  while (readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1]?.[0] !== "T") {
+    if (performance.now() - start > 30_000) throw new Error(`Process ${pid} never stopped`);
     await Bun.sleep(1);
   }
-  process.kill(pid, "SIGSTOP");
+}
+
+/** Holds `pid` at its checkpoint for `ms`, as a storage or scheduler stall would, then resumes it. */
+export async function holdAtCheckpoint(pid: number, ms: number): Promise<void> {
+  await whenStopped(pid);
   try {
     await Bun.sleep(ms);
   } finally {
@@ -99,6 +104,7 @@ async function runSetup(): Promise<void> {
   const observer: typeof import("../process-navigation-observer.ts") = await import(observerPath);
   try {
     await observer.startNavigationCapture(12345);
+    checkpoint("WIRE_SETUP_HOLD");
     if (process.env.WIRE_STRICT === "1") observer.assertNavigationCaptureReady();
   } catch (error) {
     console.error(String(error));
@@ -113,7 +119,12 @@ async function runCollection(): Promise<void> {
   const root = process.env.ROOT_NAVIGATION_EVIDENCE;
   if (!path || !root) throw new Error("Missing synthetic collection paths");
   const diagnostic: typeof import("../process-root-navigation-diagnostic.ts") = await import(path);
-  await diagnostic.collectionPreflight(root);
+  try {
+    await diagnostic.collectionPreflight(root);
+  } catch (error) {
+    diagnostic.durableJSON(`${root}/preflight-error.json`, { message: String(error) });
+    throw error;
+  }
   writeSync(1, Buffer.from([0, 255, 128, 13, 10]));
   writeSync(2, "synthetic child stderr\n");
   const interrupted = Promise.withResolvers<never>();
@@ -147,9 +158,13 @@ async function runCollector(): Promise<void> {
   const root = process.env.ROOT_NAVIGATION_EVIDENCE;
   if (!path || !root) throw new Error("Missing synthetic collector paths");
   const diagnostic: typeof import("../process-root-navigation-diagnostic.ts") = await import(path);
+  const collection = [process.execPath, import.meta.filename, "--collection"];
+  // A wrapper that stays the child's parent, as strace does for the real root child.
+  const wrapper = ["/bin/sh", "-c", '"$@"; exit $?', "wrapper"];
   process.exitCode = await diagnostic.collectChild(
-    [process.execPath, import.meta.filename, "--collection"],
+    process.env.ROOT_COLLECTION_WRAPPER === "1" ? wrapper.concat(collection) : collection,
     root,
+    { beforeAcknowledge: () => checkpoint("ROOT_COLLECTOR_HOLD") },
   );
 }
 
