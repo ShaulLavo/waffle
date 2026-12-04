@@ -10,8 +10,9 @@
  * Each run gets a fresh copy whose index stats native Git has just written and whose files are
  * older than any racy-index window. The index itself is timed twice: just written, as right after
  * another command, and aged past that window, the steady state. Heads alternate, and the table
- * reports the median of five runs, and the median peak resident memory, which a preloaded hook
- * reads from `process.resourceUsage()` as the command exits.
+ * reports the wall time of five runs and its median, and the median CPU time (user plus system)
+ * and peak resident memory, which a preloaded hook reads from `process.resourceUsage()` as the
+ * command exits. Pin the whole run with `taskset` so both heads share the same cores.
  *
  *   bun scripts/bench-git-index.ts main=/path/to/main/git-cli.js head=dist/git-cli.js
  */
@@ -114,20 +115,21 @@ try {
 
   const rows = [
     "| Command | Index | " +
-      heads.map(({ label }) => `${label} runs (ms) | median | peak MiB`).join(" | ") +
+      heads.map(({ label }) => `${label} runs (ms) | median | CPU ms | peak MiB`).join(" | ") +
       " |",
   ];
-  rows.push("| --- | --- | " + heads.map(() => "--- | --- | ---").join(" | ") + " |");
-  const peakFile = join(scratch, "peak");
-  const hook = join(scratch, "peak-hook.js");
+  rows.push("| --- | --- | " + heads.map(() => "--- | --- | --- | ---").join(" | ") + " |");
+  const usageFile = join(scratch, "usage");
+  const hook = join(scratch, "usage-hook.js");
   writeFileSync(
     hook,
-    `process.on("exit", () => require("node:fs").writeFileSync(${JSON.stringify(peakFile)}, String(process.resourceUsage().maxRSS)));\n`,
+    `process.on("exit", () => { const usage = process.resourceUsage(); require("node:fs").writeFileSync(${JSON.stringify(usageFile)}, [usage.maxRSS, usage.userCPUTime + usage.systemCPUTime].join(" ")); });\n`,
   );
   for (const { name, argv, prepare } of cases)
     for (const aged of [false, true]) {
       const times = heads.map(() => [] as number[]);
       const peaks = heads.map(() => [] as number[]);
+      const cpus = heads.map(() => [] as number[]);
       for (let run = 0; run < RUNS; run++)
         for (const [index, { cli }] of heads.entries()) {
           const copy = join(scratch, "copy");
@@ -139,11 +141,13 @@ try {
           const result = spawnSync("bun", ["--preload", hook, cli].concat(argv), { cwd: copy, env });
           times[index]!.push(Math.round(performance.now() - start));
           if (result.status !== 0) throw new Error(`${cli} ${argv.join(" ")}: ${result.stderr}`);
-          peaks[index]!.push(Number(readFileSync(peakFile, "utf8")) / 1024);
+          const [peak, cpu] = readFileSync(usageFile, "utf8").split(" ").map(Number);
+          peaks[index]!.push(peak! / 1024);
+          cpus[index]!.push(cpu! / 1000);
         }
       const cells = times.map(
         (list, index) =>
-          `${list.join(", ")} | ${median(list)} | ${Math.round(median(peaks[index]!))}`,
+          `${list.join(", ")} | ${median(list)} | ${Math.round(median(cpus[index]!))} | ${Math.round(median(peaks[index]!))}`,
       );
       rows.push(`| \`${name}\` | ${aged ? "aged" : "just written"} | ${cells.join(" | ")} |`);
     }

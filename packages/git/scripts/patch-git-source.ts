@@ -706,7 +706,33 @@ const racyHunks: SourceHunk[] = [
                   index.entriesMap.get(entry._fullpath)._verified = true;`,
   },
 ];
-const hunks = rawPathHunks.concat(racyHunks);
+/**
+ * Native `write_loose_object` (object-file.c, Git v2.56.0) writes a temporary file beside the
+ * object and renames it into place (`finalize_object_file`). Upstream wrote the object's own path,
+ * so a write cut short, by ENOSPC or a crash, left a truncated object that every later write took
+ * as present.
+ */
+const looseObjectHunks: SourceHunk[] = [
+  {
+    pristine: `  if (!(await fs.exists(filepath))) await fs.write(filepath, object);
+}`,
+    patched: `  if (await fs.exists(filepath)) return
+  // Waffle: write a temporary file and rename it into place, as native finalize_object_file
+  // does, so the object's path never holds a partial write.
+  const promises = fs._original_unwrapped_fs.promises ?? fs._original_unwrapped_fs;
+  const temporary = \`\${gitdir}/objects/\${oid.slice(0, 2)}/tmp_obj_\${Math.random().toString(36).slice(2)}\`;
+  try {
+    await fs.write(temporary, object, { flag: 'wx' });
+    await promises.rename(temporary, filepath);
+  } catch (error) {
+    await fs.rm(temporary);
+    throw error
+  }
+}`,
+  },
+];
+
+const hunks = rawPathHunks.concat(racyHunks, looseObjectHunks);
 
 /** How often a hunk's pristine text appears in a file: once where it applies, else never. */
 function hunkCount(file: string, hunk: SourceHunk) {

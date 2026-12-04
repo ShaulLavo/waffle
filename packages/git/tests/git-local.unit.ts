@@ -587,7 +587,7 @@ function within<T>(promise: Promise<T>, ms: number, what: string) {
   return Promise.race([promise, late]).finally(() => clearTimeout(timer));
 }
 
-/** A loose object write, the end of one file's blob publication. */
+/** A loose object renamed into place, the end of one file's blob publication. */
 const OBJECT = /\/\.git\/objects\/[0-9a-f]{2}\/[0-9a-f]{38}$/u;
 
 /**
@@ -615,9 +615,9 @@ async function stagedInFlight(context: TestContext, count: number, size: number)
         if (started === 1) await within(secondStarted, 30_000, "a second read never started");
         return filesystem.promises.readFile(path, ...rest);
       },
-      writeFile: async (path, data, ...rest) => {
-        await filesystem.promises.writeFile(path, data, ...rest);
-        if (OBJECT.test(path)) inFlight -= 1;
+      rename: async (from, to) => {
+        await filesystem.promises.rename(from, to);
+        if (OBJECT.test(to)) inFlight -= 1;
       },
     },
   };
@@ -755,26 +755,18 @@ for (const argv of [
   });
 
 /**
- * Native `add` publishes the index once, so a failed write leaves it as it was. Here every index
- * publication after the first fails: `add -A` either stages everything in one or changes nothing.
+ * Native `add` publishes the index once, by renaming `index.lock` over it, so a failed rename
+ * leaves the index as it was. Here the first rename onto `.git/index` fails.
  */
-test("add -A whose index write fails leaves the index unchanged", async (context) => {
+test("add -A whose index rename fails leaves the index unchanged", async (context) => {
   const root = await fs.mkdtemp(join(tmpdir(), "waffle-git-add-"));
   context.after(() => fs.rm(root, { recursive: true, force: true }));
-  let publications = 0;
-  const publish = () => {
-    publications += 1;
-    if (publications > 1) throw Object.assign(new Error("EIO: index write"), { code: "EIO" });
-  };
+  let failed = 0;
   const failing: GitFilesystem = {
     promises: {
       ...filesystem.promises,
-      writeFile: async (path, data, ...rest) => {
-        if (INDEX.test(path)) publish();
-        return filesystem.promises.writeFile(path, data, ...rest);
-      },
       rename: async (from, to) => {
-        if (INDEX.test(to)) publish();
+        if (INDEX.test(to) && failed++ === 0) throw Object.assign(new Error("EIO: index rename"), { code: "EIO" });
         return filesystem.promises.rename(from, to);
       },
     },
@@ -786,14 +778,169 @@ test("add -A whose index write fails leaves the index unchanged", async (context
     cwd: root,
     env: fixture.provenance.environment,
   });
-  if (result.status !== 0) {
-    assert.ok(before.equals(await fs.readFile(`${root}/.git/index`)), "a failed add changed the index");
-    return;
-  }
-  assert.equal(publications, 1);
-  const staged = await commandOn(root, filesystem)("status", "--porcelain");
-  assert.equal(staged.split("\n").filter((line) => /^[MDA] {2}/.test(line)).length, 9, staged);
+  assert.equal(failed, 1, "the index rename was attempted once");
+  assert.equal(result.status, 128, result.stderr);
+  assert.ok(before.equals(await fs.readFile(`${root}/.git/index`)), "a failed add changed the index");
+  const left = (await fs.readdir(`${root}/.git`)).filter((name) => name.startsWith("index."));
+  assert.deepEqual(left, [], "a lock or temporary index was left behind");
 });
+
+/**
+ * Native `add` lists an ignored operand, stages the others, and exits 1; a staging failure
+ * after the list exits 128. Native cannot state `d/m` once `d` cannot be searched; Waffle's scan
+ * walks `d` first, so its staging `lstat` of `d/m`, the second, fails the same way.
+ */
+for (const argv of [
+  ["add", "f", "k"],
+  ["add", "f", "k", "d/m"],
+])
+  test(`git ${argv.join(" ")} with an ignored operand matches native Git`, { skip: process.getuid?.() === 0 }, async (context) => {
+    const run = async (engine: "waffle" | "native") => {
+      const root = await fs.mkdtemp(join(tmpdir(), "waffle-git-add-"));
+      context.after(async () => {
+        await fs.chmod(`${root}/d`, 0o755).catch(() => undefined);
+        await fs.rm(root, { recursive: true, force: true });
+      });
+      const native = (...args: string[]) =>
+        spawnSync("git", args, { cwd: root, env: nativeEnvironment, encoding: "utf8" });
+      native("init", "-q");
+      for (const name of ["f", "g"]) await fs.writeFile(`${root}/${name}`, `${name}\n`);
+      native("add", ".");
+      native("commit", "-q", "-m", "base");
+      native("rm", "-q", "--cached", "f");
+      await fs.writeFile(`${root}/.gitignore`, "f\n");
+      await fs.writeFile(`${root}/k`, "k\n");
+      const unreadable = argv.includes("d/m");
+      if (unreadable) {
+        await fs.mkdir(`${root}/d`);
+        await fs.writeFile(`${root}/d/m`, "m\n");
+      }
+      if (unreadable && engine === "native") await fs.chmod(`${root}/d`, 0o600);
+      let stats = 0;
+      const denied: GitFilesystem = {
+        promises: {
+          ...filesystem.promises,
+          lstat: async (path) => {
+            if (!unreadable || !path.endsWith("/d/m") || ++stats < 2) return filesystem.promises.lstat(path);
+            throw Object.assign(new Error(`EACCES: permission denied, lstat '${path}'`), { code: "EACCES" });
+          },
+        },
+      };
+      const result =
+        engine === "native"
+          ? spawnSync("git", argv, { cwd: root, env: nativeEnvironment, encoding: "utf8" })
+          : await captureGit((invocation) => runGit(denied, invocation), { argv, cwd: root, env: nativeEnvironment });
+      if (unreadable) await fs.chmod(`${root}/d`, 0o755);
+      return {
+        status: result.status,
+        listed: result.stderr.includes("The following paths are ignored by one of your .gitignore files:\nf\n"),
+        index: native("ls-files", "--stage").stdout,
+        objects: native("cat-file", "-e", native("hash-object", "k").stdout.trim()).status,
+      };
+    };
+    assert.deepEqual(await run("waffle"), await run("native"));
+  });
+
+/**
+ * Native `add` writes blobs in staging order and stops at the first file it cannot read, so a
+ * new file after it gets no blob. Native cannot open `a` once it is mode 000; Waffle's scan reads
+ * `a` first, so its staging read, the second, fails the same way, late enough that a concurrent
+ * write of `z` would already have landed.
+ */
+test("add -A that cannot read a file writes no blob for a later one, as native Git does", { skip: process.getuid?.() === 0 }, async (context) => {
+  const run = async (engine: "waffle" | "native") => {
+    const root = await fs.mkdtemp(join(tmpdir(), "waffle-git-add-"));
+    context.after(async () => {
+      await fs.chmod(`${root}/a`, 0o644).catch(() => undefined);
+      await fs.rm(root, { recursive: true, force: true });
+    });
+    const native = (...args: string[]) =>
+      spawnSync("git", args, { cwd: root, env: nativeEnvironment, encoding: "utf8" });
+    native("init", "-q");
+    await fs.writeFile(`${root}/a`, "a\n");
+    native("add", ".");
+    native("commit", "-q", "-m", "base");
+    await fs.writeFile(`${root}/a`, "a changed\n");
+    if (engine === "native") await fs.chmod(`${root}/a`, 0o000);
+    await fs.writeFile(`${root}/z`, "z new\n");
+    let reads = 0;
+    const denied: GitFilesystem = {
+      promises: {
+        ...filesystem.promises,
+        readFile: async (path, ...rest) => {
+          if (!path.endsWith("/a") || ++reads < 2) return filesystem.promises.readFile(path, ...rest);
+          await new Promise((resolve) => setTimeout(resolve, 200));
+          throw Object.assign(new Error(`EACCES: permission denied, open '${path}'`), { code: "EACCES" });
+        },
+      },
+    };
+    const status =
+      engine === "native"
+        ? spawnSync("git", ["add", "-A"], { cwd: root, env: nativeEnvironment }).status
+        : (await captureGit((invocation) => runGit(denied, invocation), { argv: ["add", "-A"], cwd: root, env: nativeEnvironment })).status;
+    const z = native("hash-object", "z").stdout.trim();
+    return { status, index: native("ls-files", "--stage").stdout, z: native("cat-file", "-e", z).status };
+  };
+  assert.deepEqual(await run("waffle"), await run("native"));
+});
+
+/**
+ * Write attempt `failAt` into an existing `.git/objects` directory is cut short with ENOSPC;
+ * `0` cuts none. Counts the object writes that completed.
+ */
+function shortObjectWrite(failAt: number) {
+  let attempts = 0;
+  let completed = 0;
+  const filesystemWithFailure: GitFilesystem = {
+    promises: {
+      ...filesystem.promises,
+      writeFile: async (path, data, ...rest) => {
+        if (!path.includes("/.git/objects/")) return filesystem.promises.writeFile(path, data, ...rest);
+        // Upstream's write tries once more after creating a missing directory; count real writes.
+        const exists = await fs.stat(dirname(path)).then(() => true, () => false);
+        if (exists && ++attempts === failAt) {
+          const bytes = typeof data === "string" ? new TextEncoder().encode(data) : data;
+          await filesystem.promises.writeFile(path, bytes.subarray(0, bytes.length >> 1), ...rest);
+          throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
+        }
+        await filesystem.promises.writeFile(path, data, ...rest);
+        completed += 1;
+      },
+    },
+  };
+  return { filesystem: filesystemWithFailure, completed: () => completed };
+}
+
+/**
+ * Native writes each loose object to a temporary file and renames it into place, so a write cut
+ * short never leaves a truncated object. Two new files share one blob, which one command writes
+ * once. The command is retried after a failure, and native Git must read the blob.
+ */
+for (const failAt of [0, 1, 2])
+  test(`add -A whose object write ${failAt || "none"} is cut short leaves a readable object store`, async (context) => {
+    const root = await fs.mkdtemp(join(tmpdir(), "waffle-git-add-"));
+    context.after(() => fs.rm(root, { recursive: true, force: true }));
+    const git = commandOn(root, filesystem);
+    await git("init");
+    await fs.writeFile(`${root}/base`, "base\n");
+    await git("add", "base");
+    await git("commit", "-m", "base");
+    for (const name of ["n1", "n2"]) await fs.writeFile(`${root}/${name}`, "same\n");
+    const failing = shortObjectWrite(failAt);
+    const result = await captureGit((run) => runGit(failing.filesystem, run), {
+      argv: ["add", "-A"],
+      cwd: root,
+      env: fixture.provenance.environment,
+    });
+    assert.ok(failing.completed() <= 1, `the shared blob was written ${failing.completed()} times`);
+    if (result.status !== 0) await git("add", "-A");
+    const native = (...args: string[]) =>
+      spawnSync("git", args, { cwd: root, env: nativeEnvironment, encoding: "utf8" });
+    const oid = native("hash-object", "n1").stdout.trim();
+    assert.equal(native("cat-file", "-p", oid).stdout, "same\n");
+    const objects = await fs.readdir(`${root}/.git/objects/${oid.slice(0, 2)}`);
+    assert.deepEqual(objects.filter((name) => name.startsWith("tmp_obj_")), [], "a temporary object was left");
+  });
 
 async function addAll(engine: "waffle" | "native", root: string) {
   const env = nativeEnvironment;

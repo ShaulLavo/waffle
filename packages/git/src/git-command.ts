@@ -138,15 +138,18 @@ async function gitAdd(context: GitContext, args: readonly string[]) {
   return withIndexLock(context, () => addPaths(context, specs, update, force));
 }
 
+/**
+ * Native `cmd_add`: an operand that matches nothing exits 128 before anything is staged, and an
+ * ignored one is listed, the rest staged, and the command exits 1 once staging succeeded; a
+ * staging failure after the list still exits 128.
+ */
 async function addPaths(context: GitContext, specs: string[], update: boolean, force: boolean) {
   await requireSafeNames(context);
   // Upstream's scan writes refreshed stats to the index; `add` may still refuse a new path.
   const rows = await git.statusMatrix({ ...context, ignored: force, refresh: false });
   const ignored = force ? new Set<string>() : await ignoredUntracked(context, rows);
-  for (const spec of specs) {
-    await requirePath(context, spec, rows);
-    if (ignored.has(spec)) throw new GitFailure(`'${spec}' is ignored`, 1);
-  }
+  const refused: string[] = [];
+  for (const spec of specs) if (await ignoredOperand(context, spec, rows, ignored)) refused.push(spec);
   const chosen = rows.filter(
     ([filepath, head, , stage]) =>
       !ignored.has(filepath) &&
@@ -155,8 +158,22 @@ async function addPaths(context: GitContext, specs: string[], update: boolean, f
   );
   const added = chosen.filter(([, , work]) => work !== 0).map(([filepath]) => filepath);
   const removed = chosen.filter(([, , work]) => work === 0).map(([filepath]) => filepath);
+  if (refused.length) await listIgnored(context, refused);
   requireNewPaths(context, added);
   if (added.length || removed.length) await stagePaths(context, added, removed);
+  return refused.length ? 1 : 0;
+}
+
+/** Native `add_files`' list of ignored operands, printed before it stages the others. */
+async function listIgnored(context: GitContext, paths: readonly string[]) {
+  const text = ["The following paths are ignored by one of your .gitignore files:"]
+    .concat(paths, [
+      "hint: Use -f if you really want to add them.",
+      'hint: Disable this message with "git config set advice.addIgnoredFile false"',
+      "",
+    ])
+    .join("\n");
+  await context.invocation.stderr(new TextEncoder().encode(text));
 }
 
 /**
@@ -172,10 +189,16 @@ async function ignoredUntracked(context: GitContext, rows: git.StatusRow[]) {
   return ignored;
 }
 
-async function requirePath(context: GitContext, spec: string, rows: git.StatusRow[]) {
-  if (spec === "." || rows.some(([path]) => selected(path, [spec]))) return;
-  if (await git.isIgnored({ ...context, filepath: spec }))
-    throw new GitFailure(`'${spec}' is ignored`, 1);
+/** Whether an operand names only ignored paths; one that names nothing exits 128. */
+async function ignoredOperand(
+  context: GitContext,
+  spec: string,
+  rows: git.StatusRow[],
+  ignored: ReadonlySet<string>,
+) {
+  if (ignored.has(spec)) return true;
+  if (spec === "." || rows.some(([path]) => selected(path, [spec]))) return false;
+  if (await git.isIgnored({ ...context, filepath: spec })) return true;
   throw new GitFailure(`pathspec '${spec}' did not match any files`);
 }
 
