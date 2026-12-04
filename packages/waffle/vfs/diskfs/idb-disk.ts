@@ -5,6 +5,7 @@ import {
   BLOCKS_PER_EXTENT,
   CorruptDiskError,
   decodeSuperblockSlot,
+  isAllZeroBytes,
   type BlockAddress,
 } from "./format.js";
 import { acquireWorkspaceLock } from "./workspace-lock.js";
@@ -153,7 +154,9 @@ export interface IdbDiskOpenOptions {
 /**
  * IndexedDB ExtentDisk fallback (Spec Section 8):
  * - Single object store ("disk") holding ["block", extent, block], ["meta", slot], and ["ctrl", "epoch"].
- * - Lifetime Web Lock + strict readwrite epoch-increment fence before recovery/allocation.
+ * - Lifetime Web Lock + strict readwrite epoch-increment fence before recovery/allocation. Open
+ *   only checks the control record; `claimOwnership()` advances the epoch once diskfs has accepted
+ *   the volume, so a refused mount changes nothing.
  * - Every mutating transaction checks the durable epoch synchronously inside IDB callbacks (never
  *   awaiting Promises mid-transaction so WebKit/Firefox/Chromium never auto-commit prematurely).
  * - publishRoot adds root sequence CAS and coalesces its final bounded data batch into one
@@ -163,22 +166,24 @@ export class IndexedDbExtentDisk implements ExtentDisk {
   readonly backend = "indexeddb" as const;
   readonly readOnly: boolean;
   readonly dbName: string;
-  readonly ownerEpoch: number;
 
   private readonly db: IDBDatabase;
+  private readonly create: boolean;
+  /** The epoch this session claimed; 0 until `claimOwnership()`, matching no durable epoch. */
+  private ownerEpoch = 0;
   private releaseLock: (() => void) | undefined;
   private closed = false;
 
   private constructor(
     dbName: string,
     db: IDBDatabase,
-    ownerEpoch: number,
+    create: boolean,
     readOnly: boolean,
     releaseLock: (() => void) | undefined,
   ) {
     this.dbName = dbName;
     this.db = db;
-    this.ownerEpoch = ownerEpoch;
+    this.create = create;
     this.readOnly = readOnly;
     this.releaseLock = releaseLock;
   }
@@ -204,10 +209,9 @@ export class IndexedDbExtentDisk implements ExtentDisk {
     try {
       const db = await openDatabase(dbName, create, options.signal);
       try {
-        // Section 8: even read-only sessions execute the adapter's ownership-epoch fence
-        // (without changing filesystem data, roots, or lifecycle) and reject unknown control schema.
-        const epoch = await fenceOwnerEpoch(db, create, options.signal);
-        return new IndexedDbExtentDisk(dbName, db, epoch, readOnly, releaseLock);
+        // A missing volume and an unknown control schema fail here, before diskfs reads anything.
+        await ownerControl(db, create, "check", options.signal);
+        return new IndexedDbExtentDisk(dbName, db, create, readOnly, releaseLock);
       } catch (error) {
         db.close();
         throw error;
@@ -216,6 +220,16 @@ export class IndexedDbExtentDisk implements ExtentDisk {
       releaseLock?.();
       throw error;
     }
+  }
+
+  /**
+   * Section 8: advance the ownership epoch so a previous owner that lost its Web Lock can no longer
+   * write. Read-only sessions claim too, without changing filesystem data, roots, or lifecycle.
+   */
+  async claimOwnership(): Promise<void> {
+    this.assertOpen();
+    if (this.ownerEpoch !== 0) return;
+    this.ownerEpoch = await ownerControl(this.db, this.create, "claim");
   }
 
   async provisionExtent(_extent: number): Promise<void> {
@@ -386,13 +400,7 @@ export class IndexedDbExtentDisk implements ExtentDisk {
         req.onsuccess = () => setResult(req.result as Uint8Array | ArrayBuffer | undefined);
       },
     );
-    if (!val) {
-      into.fill(0);
-      return;
-    }
-    const bytes = val instanceof Uint8Array ? val : new Uint8Array(val);
-    into.fill(0);
-    into.set(bytes.subarray(0, Math.min(BLOCK_SIZE, bytes.byteLength)), 0);
+    copyMetaSlot(val, into);
   }
 
   async publishRoot(
@@ -468,6 +476,9 @@ export class IndexedDbExtentDisk implements ExtentDisk {
   private assertWritable(): void {
     this.assertOpen();
     if (this.readOnly) throw new VfsErrnoError(Errno.EROFS, "IndexedDB disk is read-only");
+    if (this.ownerEpoch === 0) {
+      throw new VfsErrnoError(Errno.ESTALE, "IndexedDB ownership is not claimed");
+    }
   }
 
   private runFencedWrite(fn: (store: IDBObjectStore) => void): Promise<void> {
@@ -485,11 +496,21 @@ export class IndexedDbExtentDisk implements ExtentDisk {
   }
 }
 
-function fenceOwnerEpoch(db: IDBDatabase, create: boolean, signal?: AbortSignal): Promise<number> {
+/**
+ * Validate the ownership control record and return the next epoch. `claim` also stores it, in a
+ * strict readwrite transaction; `check` only reads.
+ */
+function ownerControl(
+  db: IDBDatabase,
+  create: boolean,
+  mode: "check" | "claim",
+  signal?: AbortSignal,
+): Promise<number> {
+  const claim = mode === "claim";
   return runTx<number>(
     db,
-    "readwrite",
-    "strict",
+    claim ? "readwrite" : "readonly",
+    claim ? "strict" : undefined,
     (store, setResult, abortWith) => {
       const req = store.get(["ctrl", "epoch"]);
       req.onsuccess = () => {
@@ -508,15 +529,32 @@ function fenceOwnerEpoch(db: IDBDatabase, create: boolean, signal?: AbortSignal)
           return;
         }
         const nextEpoch = (existing?.epoch ?? 0) + 1;
-        store.put({ schema: ADAPTER_SCHEMA_V1, epoch: nextEpoch } satisfies EpochControlRecord, [
-          "ctrl",
-          "epoch",
-        ]);
+        const next: EpochControlRecord = { schema: ADAPTER_SCHEMA_V1, epoch: nextEpoch };
+        if (claim) store.put(next, ["ctrl", "epoch"]);
         setResult(nextEpoch);
       };
     },
     signal,
   );
+}
+
+/**
+ * Copy a stored superblock slot into `into`. Only an absent slot reads as zeros, which diskfs
+ * treats as empty. `publishRoot` stores full, non-zero blocks, so any other stored value is damage:
+ * it reads as 0xff, which never passes superblock validation and never looks empty, as a torn OPFS
+ * slot does.
+ */
+export function copyMetaSlot(stored: unknown, into: Uint8Array): void {
+  if (stored === undefined) {
+    into.fill(0);
+    return;
+  }
+  const bytes = toBytesOrUndefined(stored);
+  if (!bytes || bytes.byteLength !== BLOCK_SIZE || isAllZeroBytes(bytes)) {
+    into.fill(0xff);
+    return;
+  }
+  into.set(bytes);
 }
 
 function verifyMetaAndPutRoot(

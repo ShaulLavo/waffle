@@ -1,4 +1,9 @@
 import { SharedFilesystem } from "../browser/shared-fs.js";
+import {
+  FORMAT_MAJOR_V1,
+  decodeSuperblockSlot,
+  encodeSuperblockSlot,
+} from "../vfs/diskfs/format.js";
 import { workspaceDatabaseName } from "../vfs/diskfs/workspace-database.js";
 import { VfsError } from "../vfs/runtime-bridge.js";
 import {
@@ -23,7 +28,11 @@ interface WorkspaceCase {
   readonly workspaces: number;
   /** Backends the case applies to; every backend when absent. */
   readonly backends?: readonly Backend[];
-  run(open: OpenWorkspace, physicalBytes: (index: number) => Promise<number>): Promise<void>;
+  run(
+    open: OpenWorkspace,
+    physicalBytes: (index: number) => Promise<number>,
+    workspace: (index: number) => string,
+  ): Promise<void>;
 }
 
 /**
@@ -76,6 +85,75 @@ function idbRequest<T>(request: IDBRequest<T>): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     request.onsuccess = () => resolve(request.result);
     request.onerror = () => reject(request.error);
+  });
+}
+
+type DiskRecord = readonly [key: IDBValidKey, value: unknown];
+
+const EPOCH_KEY = ["ctrl", "epoch"];
+const META_KEYS = [
+  ["meta", 0],
+  ["meta", 1],
+];
+
+function openDiskDatabase(workspace: string): Promise<IDBDatabase> {
+  const request = indexedDB.open(workspaceDatabaseName(workspace), 1);
+  request.onupgradeneeded = () => request.result.createObjectStore("disk");
+  return idbRequest(request);
+}
+
+/** Raw records of a closed IndexedDB diskfs volume, undefined where absent. */
+async function readDiskRecords(workspace: string, keys: readonly IDBValidKey[]) {
+  const db = await openDiskDatabase(workspace);
+  try {
+    const store = db.transaction("disk", "readonly").objectStore("disk");
+    return await Promise.all(keys.map((key) => idbRequest<unknown>(store.get(key))));
+  } finally {
+    db.close();
+  }
+}
+
+/** Put raw records into a closed IndexedDB diskfs volume; an undefined value deletes the key. */
+async function writeDiskRecords(workspace: string, records: readonly DiskRecord[]): Promise<void> {
+  const db = await openDiskDatabase(workspace);
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction("disk", "readwrite");
+      const store = tx.objectStore("disk");
+      for (const [key, value] of records) {
+        if (value === undefined) store.delete(key);
+        else store.put(value, key);
+      }
+      tx.oncomplete = () => resolve();
+      tx.onabort = () => reject(tx.error);
+    });
+  } finally {
+    db.close();
+  }
+}
+
+function sameRecord(left: unknown, right: unknown): boolean {
+  if (!(left instanceof Uint8Array) || !(right instanceof Uint8Array)) {
+    return JSON.stringify(left) === JSON.stringify(right);
+  }
+  return left.byteLength === right.byteLength && left.every((byte, i) => byte === right[i]);
+}
+
+/** Mount workspace 0, expect the mount to be refused, and expect `keys` to hold what they held. */
+async function expectRefusedUnchanged(
+  open: OpenWorkspace,
+  workspace: string,
+  keys: readonly IDBValidKey[],
+): Promise<void> {
+  const before = await readDiskRecords(workspace, keys);
+  const opened: unknown = await open(0).then(
+    () => undefined,
+    (reason: unknown) => reason,
+  );
+  check(opened instanceof Error, `Expected the mount to be refused, got ${String(opened)}`);
+  const after = await readDiskRecords(workspace, keys);
+  keys.forEach((key, i) => {
+    check(sameRecord(before[i], after[i]), `Refused mount changed ${JSON.stringify(key)}`);
   });
 }
 
@@ -231,6 +309,65 @@ function firstMessage<T>(channel: BroadcastChannel, ms: number): Promise<T | und
 }
 
 const workspaceCases: readonly WorkspaceCase[] = [
+  {
+    label: "refuses a damaged superblock slot instead of reformatting",
+    workspaces: 1,
+    backends: ["indexeddb"],
+    async run(open, _physical, workspace) {
+      const first = await open(0);
+      await first.writeFile("/kept.txt", "kept");
+      await first.dispose();
+      const name = workspace(0);
+      await writeDiskRecords(name, [
+        [META_KEYS[0]!, new Uint8Array(16)],
+        [META_KEYS[1]!, undefined],
+      ]);
+      await expectRefusedUnchanged(open, name, [EPOCH_KEY, ...META_KEYS]);
+    },
+  },
+  {
+    label: "refuses a future diskfs format without advancing the ownership epoch",
+    workspaces: 1,
+    backends: ["indexeddb"],
+    async run(open, _physical, workspace) {
+      const first = await open(0);
+      await first.writeFile("/kept.txt", "kept");
+      await first.dispose();
+      const name = workspace(0);
+      const slots = await readDiskRecords(name, META_KEYS);
+      const future = slots.map((slot, i): DiskRecord => {
+        const envelope = slot instanceof Uint8Array ? decodeSuperblockSlot(slot) : undefined;
+        if (!envelope) return [META_KEYS[i]!, slot];
+        return [
+          META_KEYS[i]!,
+          encodeSuperblockSlot({ ...envelope, majorVersion: FORMAT_MAJOR_V1 + 1 }),
+        ];
+      });
+      check(
+        future.some(([, slot]) => slot !== undefined),
+        "The volume has no superblock to rewrite",
+      );
+      await writeDiskRecords(name, future);
+      await expectRefusedUnchanged(open, name, [EPOCH_KEY, ...META_KEYS]);
+    },
+  },
+  {
+    label: "formats a volume whose superblock slots are both absent",
+    workspaces: 1,
+    backends: ["indexeddb"],
+    async run(open, _physical, workspace) {
+      await writeDiskRecords(workspace(0), [[EPOCH_KEY, { schema: 1, epoch: 1 }]]);
+      const filesystem = await open(0);
+      await filesystem.writeFileDurable("/fresh.txt", "fresh");
+      check((await filesystem.readText("/fresh.txt")) === "fresh", "Fresh volume lost its file");
+      await filesystem.dispose();
+      const [epoch] = await readDiskRecords(workspace(0), [EPOCH_KEY]);
+      check(
+        (epoch as { epoch?: number } | undefined)?.epoch === 2,
+        `Expected the mount to claim epoch 2, found ${JSON.stringify(epoch)}`,
+      );
+    },
+  },
   {
     label: "root starts through native channels after MessageChannel is replaced",
     workspaces: 1,
@@ -454,7 +591,7 @@ function backendCases(
       };
       const measure = (index: number) => physicalBytes(backend, workspace(index));
       await withStorageCleanup(
-        () => run(open, measure),
+        () => run(open, measure, workspace),
         async () => {
           for (const filesystem of opened) await filesystem.dispose().catch(() => {});
           for (const url of workerURLs) URL.revokeObjectURL(url);

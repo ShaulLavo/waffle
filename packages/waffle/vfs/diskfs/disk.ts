@@ -21,6 +21,12 @@ export interface ExtentDisk {
   readonly readOnly: boolean;
   /** True when the underlying backend experienced a fatal flush/barrier fault requiring reopen. */
   readonly faulted?: boolean;
+  /**
+   * Fence out every earlier owner of the volume, for a backend that fences with a durable epoch.
+   * Diskfs calls it once the volume has passed validation, so a refused mount changes nothing,
+   * and then reloads the volume under the fence.
+   */
+  claimOwnership?(): Promise<void>;
   provisionExtent(extent: number): Promise<void>;
   read(address: BlockAddress, into: Uint8Array): Promise<void>;
   readBatch?(addresses: readonly BlockAddress[]): Promise<readonly Uint8Array[]>;
@@ -30,6 +36,7 @@ export interface ExtentDisk {
   ): Promise<readonly { readonly block: number; readonly bytes: Uint8Array }[]>;
   write(address: BlockAddress, bytes: Uint8Array): Promise<void>;
   writeBatch?(items: readonly ExtentWriteBatchItem[]): Promise<void>;
+  /** Zeros only for a slot never written; a damaged slot reads as invalid non-zero bytes. */
   readMeta(slot: 0 | 1, into: Uint8Array): Promise<void>;
   publishRoot(
     expectedSequence: bigint,

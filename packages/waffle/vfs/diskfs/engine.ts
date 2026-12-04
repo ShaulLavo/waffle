@@ -287,7 +287,12 @@ export class DiskfsDriver implements FilesystemDriver {
 
   /** Open an existing diskfs volume or format a fresh one when `formatIfEmpty: true`. */
   static async open(disk: ExtentDisk, options: DiskfsOpenOptions = {}): Promise<DiskfsDriver> {
-    const boot = await bootstrapDiskfsVolume(disk, options);
+    let boot = await bootstrapDiskfsVolume(disk, options);
+    if (disk.claimOwnership) {
+      await disk.claimOwnership();
+      // An earlier owner that ignored the workspace lock may have committed before the fence.
+      boot = await bootstrapDiskfsVolume(disk, options);
+    }
     if (boot.fresh) {
       const driver = new DiskfsDriver(disk, boot.uuid, 1, 0n, boot.rootRecord, false, options);
       driver.roots.inodes = await driver.btree.put(
