@@ -3,7 +3,8 @@
 //! Every accepted connection on the relay listener holds one [`Lease`] from accept until its
 //! socket closes, including after a WebSocket upgrade. When the budget is full the connection is
 //! closed at once, before any allocation. A header deadline bounds how long a peer can hold a lease
-//! without a request.
+//! without a request. The relay reads the head itself ([`crate::head`]), so a partial head holds
+//! only its bytes, then Hyper parses and serves it.
 //!
 //! With `tcp.webtransport`, a QUIC endpoint runs beside the listener; see
 //! [`crate::webtransport::endpoint`]. Its connections hold leases from their own pool.
@@ -33,6 +34,7 @@ use tokio_util::task::TaskTracker;
 use crate::admission::{Admissions, Lease, Leases};
 use crate::config::{DEV_TOKEN_SECONDS, ServeConfig};
 use crate::flows::Flows;
+use crate::head;
 use crate::issuer;
 use crate::log::{Budget, Endpoint, Event, LOG_QUEUE, Logger};
 use crate::policy::Policy;
@@ -418,11 +420,39 @@ async fn serve(
         return;
     };
     let _ = stream.set_nodelay(true);
-    let lease = Arc::new(lease);
     let header_timeout = Duration::from_millis(u64::from(relay.policy.limits.header_timeout_ms));
-    let (service_relay, service_logger) = (relay.clone(), logger.clone());
+    let deadline = tokio::time::Instant::now() + header_timeout;
+    let (task_relay, logger) = (relay.clone(), logger.clone());
+    relay.spawn(async move {
+        let relay = task_relay;
+        let reading = tokio::time::timeout_at(deadline, head::read(&stream, MAX_HEAD_BYTES));
+        let read = tokio::select! {
+            read = reading => read,
+            () = relay.shutdown.cancelled() => return,
+        };
+        // A missed deadline or a read error closes the socket without a reply, as Hyper does.
+        let Ok(Ok(head)) = read else {
+            return;
+        };
+        let io = head::Replay::new(head, stream);
+        Box::pin(respond_once(io, deadline, relay, logger, route, lease)).await;
+    });
+}
+
+/// Hands the connection and its buffered head to Hyper, which parses, refuses or routes it.
+/// Boxed by the caller so a connection still reading its head does not reserve Hyper's state.
+async fn respond_once(
+    io: head::Replay<TcpStream>,
+    deadline: tokio::time::Instant,
+    relay: Arc<Relay>,
+    logger: Logger,
+    route: Route,
+    lease: Lease,
+) {
+    let lease = Arc::new(lease);
+    let shutdown = relay.shutdown.clone();
     let service = service_fn(move |request| {
-        let (relay, logger, lease) = (service_relay.clone(), service_logger.clone(), lease.clone());
+        let (relay, logger, lease) = (relay.clone(), logger.clone(), lease.clone());
         async move {
             let response = respond(&relay, &logger, route, lease, request).await;
             Ok::<_, std::convert::Infallible>(response)
@@ -430,22 +460,19 @@ async fn serve(
     });
     let connection = http1::Builder::new()
         .timer(TokioTimer::new())
-        .header_read_timeout(header_timeout)
+        .header_read_timeout(deadline.saturating_duration_since(tokio::time::Instant::now()))
         .keep_alive(false)
         .max_buf_size(MAX_HEAD_BYTES)
-        .serve_connection(TokioIo::new(stream), service)
+        .serve_connection(TokioIo::new(io), service)
         .with_upgrades();
-    let shutdown = relay.shutdown.clone();
-    relay.spawn(async move {
-        tokio::pin!(connection);
-        tokio::select! {
-            _ = connection.as_mut() => {}
-            () = shutdown.cancelled() => {
-                connection.as_mut().graceful_shutdown();
-                let _ = connection.await;
-            }
+    tokio::pin!(connection);
+    tokio::select! {
+        _ = connection.as_mut() => {}
+        () = shutdown.cancelled() => {
+            connection.as_mut().graceful_shutdown();
+            let _ = connection.await;
         }
-    });
+    }
 }
 
 async fn respond(

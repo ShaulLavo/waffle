@@ -20,6 +20,7 @@ getrandom = "0.4"
 hickory-resolver = { version = "0.26", default-features = false, features = ["tokio", "system-config"] }
 hmac = "0.13"
 http-body-util = "0.1"
+httparse = "1.10"
 hyper = { version = "1", features = ["http1", "server"] }
 hyper-util = { version = "0.1", features = ["tokio", "server", "http1"] }
 libc = "0.2"
