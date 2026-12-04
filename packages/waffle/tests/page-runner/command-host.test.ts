@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, setDefaultTimeout, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -11,6 +11,20 @@ import {
   type SuiteAdapter,
 } from "../../testing/page-runner/suite-host.js";
 
+// Above the generous budgets below, so a budget, not the runner, decides a slow run.
+setDefaultTimeout(30_000);
+/**
+ * The fake driver sends no heartbeats, so the heartbeat budget must cover a whole document.
+ * Generous budgets keep a host pause, such as a full collection in a large shared heap, from
+ * adding a heartbeat-lost failure. A pause over the old 500 ms turned every exit 1 into exit 2.
+ */
+const generous: NonNullable<RunOptions["budgets"]> = {
+  hello: 5_000,
+  heartbeat: 5_000,
+  case: 5_000,
+  group: 8_000,
+  run: 20_000,
+};
 async function control(
   adapter: SuiteAdapter<CommandRequest>,
   command: Omit<FakeCommand, "list"> & { list?: unknown },
@@ -25,7 +39,7 @@ async function control(
       assets: {},
       resultPath: join(root, "result.json"),
       scratchRoot: root,
-      budgets: { hello: 500, heartbeat: 500, case: 600, group: 800, run: 6000 },
+      budgets: generous,
       ...options,
     });
     expect(await Bun.file(join(root, "result.json")).json()).toEqual(result);
@@ -119,6 +133,8 @@ test("a pass without retirement is not final success", async () => {
     guest,
     { result: { early: 100, late: 100, relay: { iterations: 200_000 } } },
     "unretired",
+    // Its outcome is the group budget's expiry, so only that budget is short.
+    { budgets: { ...generous, group: 800 } },
   );
   expect(result.exit).toBe(2);
   expect(Object.values(result.outcomes)).toEqual([{ status: "pass", provisional: true }]);
