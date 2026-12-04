@@ -1200,13 +1200,14 @@ const replacingCallers: SourceHunk[] = (
  * `index.lock` before it reads any tree, holds it to its one index write, and refuses an index
  * update it cannot make before it changes any file. The apply now does the same: it takes the
  * lock exclusively first, so a lock another Git command holds is reported before anything else.
- * It then works out every pass and applies every queued index change, deletions and conflicts
- * between the changes included, to the index in memory. Only when all of them hold does it write
- * the work tree, pass by pass, and then the index once. A refusal leaves the work tree and index
- * as they were, and no other command can stage between the passes. Native Git 2.56 records a
- * stashed file `d` over a staged `d/x` as a conflict at stage 3 and exits 1, which upstream's
- * apply cannot. The CLI's own `stash apply` does not use this path, and cherry-pick's one pass
- * takes the same lock. The managers entry bundles it too.
+ * It then works out every pass from the stash trees and applies every queued index change,
+ * deletions and conflicts between the changes included, to the index in memory, and checks every
+ * pass's work-tree obstructions. Only when all of them hold does it write the work tree, pass by
+ * pass, and then the index once. A refusal leaves the work tree and index as they were, and no
+ * other command can stage between the passes. Native Git 2.56 records a stashed file `d` over a
+ * staged `d/x` as a conflict at stage 3 and exits 1, which upstream's apply cannot. The CLI's own
+ * `stash apply` does not use this path. Cherry-pick's one pass takes the same lock before it
+ * moves the branch. The managers entry bundles the helpers too.
  */
 const stashApplyHunks: SourceHunk[] = [
   {
@@ -1220,17 +1221,10 @@ const stashApplyHunks: SourceHunk[] = [
 }) {
   const dirRemoved = [];
   const stageUpdated = [];`,
-    patched: `// Waffle: one pass, as cherry-pick applies it, under the lock; see stashApplyHunks.
-async function applyTreeChanges({ fs, dir, gitdir, stashCommit, parentCommit, wasStaged }) {
-  await withApplyLock(fs, gitdir, async cache => {
-    const pass = await analyzeTreeChanges({ fs, dir, gitdir, stashCommit, parentCommit, wasStaged });
-    await applyPasses({ fs, dir, gitdir, cache, passes: [pass] });
-  });
-}
-
-// Waffle: take index.lock exclusively before any tree is read, and hold it through the index
-// write, as native stash apply does.
-async function withApplyLock(fs, gitdir, body) {
+    patched: `// Waffle: take index.lock exclusively before any tree is read, and hold it through the index
+// write, as native stash apply does. The caller's cache, when given, carries the held lock to
+// every index write under it.
+async function withApplyLock(fs, gitdir, body, cache = {}) {
   const promises = fs._original_unwrapped_fs.promises ?? fs._original_unwrapped_fs;
   const indexLock = join(gitdir, 'index.lock');
   try {
@@ -1239,18 +1233,19 @@ async function withApplyLock(fs, gitdir, body) {
     if (error?.code !== 'EEXIST') throw error
     throw new Error(\`Unable to create '\${indexLock}': File exists. Another git process seems to be running in this repository; if not, remove the file and try again.\`)
   }
-  const cache = { indexLock: { held: true } };
+  const held = { held: true };
+  cache.indexLock = held;
   try {
     return await body(cache)
   } finally {
-    cache.indexLock.held = false;
+    held.held = false;
     await promises.unlink(indexLock).catch(() => {});
   }
 }
 
-// Waffle: every pass's index changes go into the index in memory first, so a refused one throws
-// before any file is written and nothing is published; then each pass writes the work tree, and
-// the index is written once.
+// Waffle: every pass's index changes go into the index in memory and every pass's work-tree
+// obstructions are checked first, so a refusal throws before any file is written and nothing
+// is published; then each pass writes the work tree, and the index is written once.
 async function applyPasses({ fs, dir, gitdir, cache, passes }) {
   await GitIndexManager.acquire({ fs, gitdir, cache }, async index => {
     for (const { stageUpdated } of passes) {
@@ -1258,13 +1253,55 @@ async function applyPasses({ fs, dir, gitdir, cache, passes }) {
         index.insert({ filepath, stats, oid });
       });
     }
+    await checkWorkdirOps({ fs, dir, passes });
     for (const { ops, dirRemoved } of passes) {
       await writeWorkdirOps({ fs, dir, gitdir, ops, dirRemoved });
     }
   });
 }
 
-// Waffle: what one pass changes, worked out before anything is written.
+// Waffle: what each op leaves at its path.
+const OP_RESULTS = { mkdir: 'dir', write: 'file', rm: 'absent', rmdir: 'absent' };
+
+// Waffle: the work-tree obstructions native's unpack_trees finds before it writes anything
+// (verify_uptodate, verify_absent), for every pass at once: a file written or removed where a
+// directory is, a directory made where a file is, and a path below anything but a directory.
+// Each op is checked against the work tree as the ops before it, in every pass, leave it.
+async function checkWorkdirOps({ fs, dir, passes }) {
+  const planned = new Map();
+  const kind = async filepath => {
+    if (planned.has(filepath)) return planned.get(filepath)
+    const stats = await fs.lstat(join(dir, filepath));
+    if (!stats) return 'absent'
+    if (stats.isDirectory()) return 'dir'
+    return stats.isSymbolicLink() ? 'link' : 'file'
+  };
+  for (const { ops } of passes) {
+    for (const { method, filepath } of ops) {
+      await checkWorkdirOp(method, filepath, kind);
+      planned.set(filepath, OP_RESULTS[method]);
+    }
+  }
+}
+
+async function checkWorkdirOp(method, filepath, kind) {
+  const parts = filepath.split('/');
+  for (let end = 1; end < parts.length; end++) {
+    const found = await kind(parts.slice(0, end).join('/'));
+    if (found !== 'dir' && found !== 'absent') throw workdirObstruction(filepath)
+  }
+  const found = await kind(filepath);
+  const wantsFile = method === 'write' || method === 'rm';
+  if (wantsFile && found === 'dir') throw workdirObstruction(filepath)
+  if (!wantsFile && (found === 'file' || found === 'link')) throw workdirObstruction(filepath)
+}
+
+function workdirObstruction(filepath) {
+  const message = 'Your local changes to the following files would be overwritten by merge:';
+  return new Error(\`\${message}\\n\\t\${filepath}\`)
+}
+
+// Waffle: what one pass changes, worked out from the two trees before anything is written.
 async function analyzeTreeChanges({
   fs,
   dir,
@@ -1351,6 +1388,198 @@ async function writeWorkdirOps({ fs, dir, gitdir, ops, dirRemoved }) {
   });
 }`,
     // Only the core entry has the stash command.
+    core: true,
+  },
+  {
+    // Every path the walk visits is in the stash's trees, so it is tracked there, and native
+    // applies it whatever the ignore rules say. Upstream skipped a path the work tree's ignore
+    // rules matched; with every pass worked out first, a pass that changes \`.gitignore\` no
+    // longer changes what the next one applies.
+    pristine: `      if (
+        filepath === '.' ||
+        (await GitIgnoreManager.isIgnored({ fs, dir, gitdir, filepath }))
+      ) {
+        return
+      }
+      const type = stash ? await stash.type() : await parent.type();`,
+    patched: `      // Waffle: tracked in the stash, so applied whatever the ignore rules say.
+      if (filepath === '.') {
+        return
+      }
+      const type = stash ? await stash.type() : await parent.type();`,
+  },
+  {
+    // Cherry-pick moved the branch and only then took the index lock to apply the new commit,
+    // so a lock another command held left HEAD ahead of the index and work tree. Native takes
+    // the lock before it merges. The pick now holds it from the local-changes check to its
+    // index write whenever it will move the branch.
+    pristine: `  // The working tree is rewritten after a successful cherry-pick, and also when
+  // conflicts are written out. Like \`git cherry-pick\`, refuse to start if that
+  // would overwrite local changes to the files the picked commit touches.
+  // Writing out conflicts rewrites every tracked file, so in that mode any local
+  // change to a tracked file is in the way.
+  if (dir && ((!dryRun && !noUpdateBranch) || !abortOnConflict)) {
+    const filepaths = await findLocalChanges({
+      fs,
+      cache,
+      dir,
+      gitdir,
+      headTree: currentCommit.tree,
+      baseTree: cherryParent.tree,
+      theirTree: cherryCommit.tree,
+      allTracked: !abortOnConflict,
+    });
+    if (filepaths.length > 0) {
+      throw new CherryPickLocalChangesError(filepaths)
+    }
+  }
+
+  // Three-way merge
+  // - ourOid: current HEAD tree
+  // - baseOid: parent of commit being cherry-picked
+  // - theirOid: the commit being cherry-picked
+  const mergedTreeOid = await GitIndexManager.acquire(
+    { fs, gitdir, cache, allowUnmerged: false },
+    async index => {
+      return mergeTree({
+        fs,
+        cache,
+        dir,
+        gitdir,
+        index,
+        ourOid: currentCommit.tree,
+        baseOid: cherryParent.tree,
+        theirOid: cherryCommit.tree,
+        ourName: 'HEAD',
+        baseName: \`parent of \${cherryOid.slice(0, 7)}\`,
+        theirName: cherryOid.slice(0, 7),
+        dryRun,
+        abortOnConflict,
+        mergeDriver,
+      })
+    }
+  );
+
+  if (mergedTreeOid instanceof MergeConflictError) {
+    throw mergedTreeOid
+  }
+
+  // Create new commit with single parent
+  const newOid = await _commit({
+    fs,
+    cache,
+    gitdir,
+    message: cherryCommit.message,
+    tree: mergedTreeOid,
+    parent: [currentOid], // Single parent: current HEAD
+    author: cherryCommit.author, // Preserve original author
+    committer, // New committer
+    dryRun,
+    noUpdateBranch,
+  });
+
+  // If we actually updated the branch (not a dryRun and branch pointer updated),
+  // make the working tree and index match the newly created commit so there are
+  // no staged/unstaged changes left after a successful cherry-pick.
+  // Skip it when \`noUpdateBranch\` is true.
+  if (dir && !dryRun && !noUpdateBranch) {
+    await applyTreeChanges({
+      fs,
+      dir,
+      gitdir,
+      stashCommit: newOid,
+      parentCommit: currentOid,
+      wasStaged: true,
+    });
+  }
+
+  return newOid
+}`,
+    patched: `  // Waffle: hold index.lock from the local-changes check to the index write whenever the
+  // branch will move, as native cherry-pick holds it before it merges.
+  const publish = dir && !dryRun && !noUpdateBranch;
+  const pick = async () => {
+    // The working tree is rewritten after a successful cherry-pick, and also when
+    // conflicts are written out. Like \`git cherry-pick\`, refuse to start if that
+    // would overwrite local changes to the files the picked commit touches.
+    // Writing out conflicts rewrites every tracked file, so in that mode any local
+    // change to a tracked file is in the way.
+    if (dir && ((!dryRun && !noUpdateBranch) || !abortOnConflict)) {
+      const filepaths = await findLocalChanges({
+        fs,
+        cache,
+        dir,
+        gitdir,
+        headTree: currentCommit.tree,
+        baseTree: cherryParent.tree,
+        theirTree: cherryCommit.tree,
+        allTracked: !abortOnConflict,
+      });
+      if (filepaths.length > 0) {
+        throw new CherryPickLocalChangesError(filepaths)
+      }
+    }
+
+    // Three-way merge
+    // - ourOid: current HEAD tree
+    // - baseOid: parent of commit being cherry-picked
+    // - theirOid: the commit being cherry-picked
+    const mergedTreeOid = await GitIndexManager.acquire(
+      { fs, gitdir, cache, allowUnmerged: false },
+      async index => {
+        return mergeTree({
+          fs,
+          cache,
+          dir,
+          gitdir,
+          index,
+          ourOid: currentCommit.tree,
+          baseOid: cherryParent.tree,
+          theirOid: cherryCommit.tree,
+          ourName: 'HEAD',
+          baseName: \`parent of \${cherryOid.slice(0, 7)}\`,
+          theirName: cherryOid.slice(0, 7),
+          dryRun,
+          abortOnConflict,
+          mergeDriver,
+        })
+      }
+    );
+
+    if (mergedTreeOid instanceof MergeConflictError) {
+      throw mergedTreeOid
+    }
+
+    // Create new commit with single parent
+    const newOid = await _commit({
+      fs,
+      cache,
+      gitdir,
+      message: cherryCommit.message,
+      tree: mergedTreeOid,
+      parent: [currentOid], // Single parent: current HEAD
+      author: cherryCommit.author, // Preserve original author
+      committer, // New committer
+      dryRun,
+      noUpdateBranch,
+    });
+
+    // Waffle: the new commit's changes, applied under the lock this pick holds.
+    if (publish) {
+      const pass = await analyzeTreeChanges({
+        fs,
+        dir,
+        gitdir,
+        stashCommit: newOid,
+        parentCommit: currentOid,
+        wasStaged: true,
+      });
+      await applyPasses({ fs, dir, gitdir, cache, passes: [pass] });
+    }
+    return newOid
+  };
+  return publish ? withApplyLock(fs, gitdir, pick, cache) : pick()
+}`,
     core: true,
   },
 ];

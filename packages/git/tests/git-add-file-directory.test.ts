@@ -7,7 +7,6 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
-  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -466,23 +465,137 @@ test("library stash apply holds one index lock across its passes", async () => {
 
 /**
  * The lock comes before the stash trees are walked, as in native `stash apply`, so a held lock
- * is what the apply reports even when the walk would fail, here on a `.gitignore` that is a
- * symbolic link to itself.
+ * is what the apply reports even when the walk would fail, here on a missing subtree of the
+ * stash's index.
  */
 test("library stash apply reports a held index lock before it walks the stash", async () => {
   const scratch = mkdtempSync(join(tmpdir(), "waffle-git-stash-apply-"));
   try {
     const native = stashRepository(scratch);
     write(scratch, "a", "stashed\n");
-    native("add", "a");
+    write(scratch, "s/f", "f\n");
+    native("add", "a", "s/f");
     await git.stash({ fs: nodeGitFilesystem, dir: scratch, op: "push" });
-    symlinkSync(".gitignore", join(scratch, ".gitignore"));
+    const tree = native("rev-parse", "refs/stash^2:s").trim();
+    rmSync(join(scratch, ".git/objects", tree.slice(0, 2), tree.slice(2)));
     writeFileSync(join(scratch, ".git/index.lock"), "");
     await assert.rejects(git.stash({ fs: nodeGitFilesystem, dir: scratch, op: "apply" }), /index\.lock': File exists/u);
     assert.equal(readFileSync(join(scratch, "a"), "utf8"), "a\n", "the work tree changed");
+    rmSync(join(scratch, ".git/index.lock"));
+    // Without the lock, the walk itself fails on the missing subtree.
+    const unlocked = git.stash({ fs: nodeGitFilesystem, dir: scratch, op: "apply" });
+    await assert.rejects(unlocked, (error: Error) => !/index\.lock/u.test(error.message));
+    writeFileSync(join(scratch, ".git/index.lock"), "");
     const result = spawnSync("git", ["stash", "apply"], { cwd: scratch, env: environment, encoding: "utf8" });
     assert.equal(result.status, 128);
     assert.match(result.stderr, /index\.lock': File exists/u);
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+/**
+ * Each pass is worked out from the stash's trees, so a pass that changes `.gitignore` does not
+ * hide the next pass's tracked changes: `b` is tracked and ignored, the stash's index removes the
+ * rule, and the unstaged edit to `b` is applied. Upstream skipped paths the work tree's ignore
+ * rules matched, and with every pass worked out first it read the old rule and dropped the edit.
+ */
+test("library stash pop applies a tracked edit whose ignore rule the stash removes", async () => {
+  const scratch = mkdtempSync(join(tmpdir(), "waffle-git-stash-apply-"));
+  try {
+    const native = stashRepository(scratch);
+    write(scratch, ".gitignore", "b\n");
+    write(scratch, "b", "b\n");
+    native("add", ".gitignore");
+    native("add", "-f", "b");
+    native("commit", "-q", "-m", "ignored b");
+    write(scratch, ".gitignore", "");
+    native("add", ".gitignore");
+    write(scratch, "b", "edited\n");
+    await git.stash({ fs: nodeGitFilesystem, dir: scratch, op: "push" });
+    assert.equal(readFileSync(join(scratch, "b"), "utf8"), "b\n");
+    await git.stash({ fs: nodeGitFilesystem, dir: scratch, op: "pop" });
+    assert.equal(readFileSync(join(scratch, "b"), "utf8"), "edited\n");
+    assert.equal(readFileSync(join(scratch, ".gitignore"), "utf8"), "");
+    const left = spawnSync("git", ["rev-parse", "--verify", "-q", "refs/stash"], { cwd: scratch });
+    assert.notEqual(left.status, 0, "the stash was kept");
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+/**
+ * A work-tree obstruction in a later pass is found before the first pass writes anything: the
+ * stash stages an edit to `a` and leaves an unstaged edit to `b`, and `b` is now a directory.
+ * Native Git 2.56 refuses the pop with exit 128 and leaves `a` alone.
+ */
+test("library stash pop refuses a later pass's obstruction before writing anything", async () => {
+  const scratch = mkdtempSync(join(tmpdir(), "waffle-git-stash-apply-"));
+  try {
+    const native = stashRepository(scratch);
+    write(scratch, "b", "b\n");
+    native("add", "b");
+    native("commit", "-q", "-m", "b");
+    write(scratch, "a", "stashed\n");
+    native("add", "a");
+    write(scratch, "b", "unstaged\n");
+    await git.stash({ fs: nodeGitFilesystem, dir: scratch, op: "push" });
+    rmSync(join(scratch, "b"));
+    write(scratch, "b/local", "local\n");
+    const before = native("ls-files", "--stage");
+    const stash = native("rev-parse", "refs/stash");
+    await assert.rejects(git.stash({ fs: nodeGitFilesystem, dir: scratch, op: "pop" }), {
+      message: "Your local changes to the following files would be overwritten by merge:\n\tb",
+    });
+    assert.equal(readFileSync(join(scratch, "a"), "utf8"), "a\n", "the work tree changed");
+    assert.equal(readFileSync(join(scratch, "b/local"), "utf8"), "local\n");
+    assert.equal(native("ls-files", "--stage"), before);
+    assert.equal(native("rev-parse", "refs/stash"), stash, "the stash was dropped");
+    assert.equal(existsSync(join(scratch, ".git/index.lock")), false, "the lock was left");
+    const copy = mkdtempSync(join(tmpdir(), "waffle-git-stash-apply-native-"));
+    try {
+      cpSync(scratch, copy, { recursive: true });
+      const result = spawnSync("git", ["stash", "pop"], { cwd: copy, env: environment });
+      assert.equal(result.status, 128);
+      assert.equal(readFileSync(join(copy, "a"), "utf8"), "a\n");
+    } finally {
+      rmSync(copy, { recursive: true, force: true });
+    }
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+/**
+ * Cherry-pick takes `index.lock` before it moves the branch, as native does, so a lock another
+ * command holds leaves HEAD, the index and the work tree as they were.
+ */
+test("library cherry-pick refuses a held index lock before moving HEAD", async () => {
+  const scratch = mkdtempSync(join(tmpdir(), "waffle-git-cherry-pick-"));
+  try {
+    const native = stashRepository(scratch);
+    native("checkout", "-q", "-b", "side");
+    write(scratch, "a", "picked\n");
+    native("commit", "-q", "-am", "edit a");
+    const oid = native("rev-parse", "HEAD").trim();
+    native("checkout", "-q", "main");
+    const head = native("rev-parse", "HEAD");
+    const index = native("ls-files", "--stage");
+    writeFileSync(join(scratch, ".git/index.lock"), "");
+    await assert.rejects(
+      git.cherryPick({ fs: nodeGitFilesystem, dir: scratch, oid }),
+      /index\.lock': File exists/u,
+    );
+    assert.equal(native("rev-parse", "HEAD"), head, "HEAD moved");
+    assert.equal(native("ls-files", "--stage"), index);
+    assert.equal(readFileSync(join(scratch, "a"), "utf8"), "a\n", "the work tree changed");
+    const lock = join(scratch, ".git/index.lock");
+    assert.equal(existsSync(lock), true, "another command's lock was removed");
+    rmSync(lock);
+    await git.cherryPick({ fs: nodeGitFilesystem, dir: scratch, oid });
+    assert.equal(readFileSync(join(scratch, "a"), "utf8"), "picked\n");
+    assert.equal(native("show", ":a"), "picked\n");
+    assert.equal(existsSync(join(scratch, ".git/index.lock")), false, "the lock was left");
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
