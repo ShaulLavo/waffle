@@ -144,6 +144,7 @@ export class SpawnReceipts {
     try {
       await this.host.admit(payload.transport, request, {
         attached,
+        open: () => this.host.open(),
         registered: () => {
           registered = true;
           staged!.publish();

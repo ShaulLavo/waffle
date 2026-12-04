@@ -1,5 +1,6 @@
 import { expect, spyOn, test } from "bun:test";
 import { BrowserProcessBroker } from "../browser/process-broker.js";
+import type { OwnerRoots } from "../browser/process-broker/owner-roots.js";
 import { ProcessOwnerHost } from "../browser/process-broker/process-owner.js";
 import type { SpawnedFilesystem } from "../browser/process-broker/contracts.js";
 import { DescriptorTable } from "../core/descriptors.js";
@@ -256,6 +257,39 @@ test("a fault while a receipt waits between attach and registration rolls the at
   }
 });
 
+test("R1 #2: a receipt that attached before the fault refuses when its admission turn comes", async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => (release = resolve));
+  const attaching: number[] = [];
+  const attached: number[] = [];
+  const f = await fixture({
+    attach: async (child) => {
+      attaching.push(child.pid);
+      // The first child's attach holds the shared admission queue; the second's finishes.
+      if (attaching.length === 1) await gate;
+      attached.push(child.pid);
+    },
+  });
+  try {
+    await f.spawn();
+    await until(() => attaching.length === 1, "the first attach");
+    const second = await f.spawn();
+    const payload = f.worker().payloads.get(second)!;
+    await until(() => attached.includes(payload.vfsPid), "the second attach");
+    f.worker().fail();
+    release();
+    const receipts = (Reflect.get(f.broker, "owners") as OwnerRoots).receipts;
+    await until(() => receipts.size === 0, "both receipts");
+    await until(() => f.diagnostics.length > 0, "the embedder's fault report");
+    // The page saw the fault before the second child's turn: it rolls back, never launches.
+    expect(f.launched).toEqual([]);
+    expect(f.exited).toContain(payload.vfsPid);
+  } finally {
+    release();
+    await f.close();
+  }
+});
+
 test("an owner that fails to start is a fault: the spawn fails and the embedder hears it", async () => {
   const f = await fixture({
     worker: () => {
@@ -324,9 +358,14 @@ test("the page's end of a root image port closes when the image retires or the o
     const filesystem = createTestVfsIdentity();
     const image = host.registerImage(host.registerRoot(root, filesystem), root, filesystem);
     const closed = spyOn(image.channel.port, "close");
-    if (stop === "retire") host.retireImage(image.key);
-    if (stop === "fault") worker.fail();
+    const stops = {
+      retire: () => host.retireImage(image.key),
+      dispose: () => host.dispose(),
+      fault: () => worker.fail(),
+    };
+    stops[stop]();
+    // Checked before disposal, which closes every port itself and would hide a missing close.
+    await until(() => closed.mock.calls.length > 0, `the port close on ${stop}`);
     host.dispose();
-    expect({ stop, closed: closed.mock.calls.length > 0 }).toEqual({ stop, closed: true });
   }
 });

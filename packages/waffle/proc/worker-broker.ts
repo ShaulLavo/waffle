@@ -115,6 +115,8 @@ export interface WorkerProcessBrokerOptions {
 export interface SpawnReceipt {
   /** The child's filesystem attach; a rejection rejects the spawn as a start failure. */
   readonly attached: Promise<void>;
+  /** False once the page closed process admission, as a process-owner fault does. */
+  open(): boolean;
   /** The child is registered: publish its kernel record and release its stamp unit. */
   registered(): void;
 }
@@ -674,6 +676,11 @@ export class WorkerProcessBroker {
       this.options.beforeAdmit?.(transport);
       reason = "attach-failed";
       await receipt.attached;
+      // The last await: the owner may have faulted while this spawn queued or attached.
+      if (this.disposed || !receipt.open()) {
+        reason = "broker-disposed";
+        throw new ProcessError(ProcessErrno.SRCH, "process admission is closed");
+      }
       codec = this.codec(transport);
       // Transferred endpoints belong to this child, not the parent's mutable or reaped table.
       this.transports.set(state.pid, transport);
