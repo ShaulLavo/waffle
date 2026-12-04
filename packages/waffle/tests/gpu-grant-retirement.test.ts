@@ -72,6 +72,13 @@ function taskService(root: object, access: ServiceAccess = serviceAccess()) {
   return { service, replies, connections, turn };
 }
 
+function splitGpuSlices(): void {
+  // Two clock reads put the next replay step beyond the scheduler's 4 ms slice.
+  let now = 0;
+  const clock = spyOn(performance, "now").mockImplementation(() => (now += 2.5));
+  cleanups.push(() => clock.mockRestore());
+}
+
 const mapFillCases = [false, true].flatMap((cleanupFails) => [
   { cleanupFails, slow: false },
   { cleanupFails, slow: true },
@@ -79,12 +86,7 @@ const mapFillCases = [false, true].flatMap((cleanupFails) => [
 for (const { cleanupFails, slow } of mapFillCases)
   test(`map-fill revoke joins the actual outer stack and separate ack task (${cleanupFails})${slow ? " on a slow runner" : ""}`, async () => {
     const mapped = deferred<void>();
-    if (slow) {
-      // Each clock read advances 2.5 ms, so every 4 ms slice replays exactly one command.
-      let now = 0;
-      const clock = spyOn(performance, "now").mockImplementation(() => (now += 2.5));
-      cleanups.push(() => clock.mockRestore());
-    }
+    if (slow) splitGpuSlices();
     const holder: { rig?: ReturnType<typeof taskService> } = {};
     const currentRig = () => {
       if (!holder.rig) throw new Error("service not created");
@@ -257,6 +259,14 @@ function writeBytes(open: GraphicsOpen, bytes: Uint8Array): void {
 async function turns(rig: ReturnType<typeof taskService>, count = 6): Promise<void> {
   for (let index = 0; index < count; index++) await rig.turn();
 }
+async function turnUntil(rig: ReturnType<typeof taskService>, done: () => boolean) {
+  for (let index = 0; index < 100; index++) {
+    if (done()) return;
+    await rig.turn();
+    await Bun.sleep(0);
+  }
+  throw new Error("GPU service did not reach the expected outcome");
+}
 function failures(error: unknown): unknown[] {
   return error instanceof AggregateError ? error.errors.flatMap(failures) : [error];
 }
@@ -321,6 +331,7 @@ const cleanupReasons = [
 for (const mode of ["release", "retirement"] as const) {
   for (const reason of cleanupReasons) {
     test(`failed native device ${mode} retains original cleanup reason ${String(reason)}`, async () => {
+      splitGpuSlices();
       let attempts = 0;
       const device = {
         lost: new Promise(() => {}),
@@ -337,6 +348,9 @@ for (const mode of ["release", "retirement"] as const) {
         reader.access,
       );
       const original = open();
+      const replies = new RecordRing(original.replies, 16);
+      const reply = new Uint8Array(replies.capacity);
+      const completed = () => replies.readInto(reply).kind === "record";
       rig.service.receive({ type: "open", grant: 1, open: original, surfaces: [] });
       write(original, "instance.request_adapter", {
         receiver: ROOT,
@@ -344,17 +358,18 @@ for (const mode of ["release", "retirement"] as const) {
         token: 1,
         options: null,
       });
-      await turns(rig, 1);
+      await turnUntil(rig, completed);
       write(original, "adapter.request_device", {
         receiver: handle(2),
         result: handle(3),
         token: 2,
         descriptor: null,
       });
-      await turns(rig, 1);
+      await turnUntil(rig, completed);
+      expect(rig.connections[0]?.replay.handles.native(handle(3), "device")).toBe(device);
       if (mode === "release") {
         writeBytes(original, words(0x1000, [gpuObjectKinds.device, 3, 1]));
-        await turns(rig, 1);
+        await turnUntil(rig, () => attempts === 1);
       }
       rig.service.receive({ type: "revoke", grant: 1 });
       await turns(rig);
