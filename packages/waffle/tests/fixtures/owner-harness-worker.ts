@@ -9,19 +9,25 @@ import { OWNER_PROGRESS, OwnerProgress, type OwnerWatchSetup } from "../owner-wa
  * The production process owner on its own thread, for tests whose guest client spawns with the
  * blocking `spawn`. An `echo` returns after every launch the owner already posted, because each
  * spawn without a kernel call finishes within the turn that claimed it. The harness's `watch`
- * message comes first; with it this thread counts its progress for the harness watchdog.
+ * message comes first: it starts the service and lets this thread count its progress for the
+ * harness watchdog.
  */
 declare const self: Worker;
 let progress: OwnerProgress | undefined;
-const service = new ProcessOwnerService({
+let service: ProcessOwnerService | undefined;
+const page = {
   postMessage(message: OwnerPageMessage) {
     self.postMessage(message);
     // The page faults the owner on this message; here it shares a thread with blocked guests.
-    if (message.type === "fault") progress?.fault();
+    if (message.type === "fault") progress?.escaped(`owner faulted: ${message.message}`);
   },
-});
-self.addEventListener("error", () => escaped());
-self.addEventListener("unhandledrejection", () => escaped());
+};
+self.addEventListener("error", (event: ErrorEvent) =>
+  progress?.escaped(describe(event.error ?? event.message)),
+);
+self.addEventListener("unhandledrejection", (event: PromiseRejectionEvent) =>
+  progress?.escaped(describe(event.reason)),
+);
 self.onmessage = (event: MessageEvent) => {
   const message = event.data as
     | OwnerControlMessage
@@ -33,10 +39,11 @@ self.onmessage = (event: MessageEvent) => {
   }
   if (message.type === "watch") {
     progress = new OwnerProgress(message);
+    service = new ProcessOwnerService(page, progress.barrier());
     return;
   }
   observe(message);
-  service.handle(message);
+  service!.handle(message);
 };
 
 function observe(message: OwnerControlMessage): void {
@@ -49,8 +56,7 @@ function observe(message: OwnerControlMessage): void {
   message.port?.addEventListener("message", () => watched.count(OWNER_PROGRESS.DELIVERED));
 }
 
-/** An error escaped the owner's handlers: it serves nothing more, as a faulted owner. */
-function escaped(): void {
-  progress?.count(OWNER_PROGRESS.ERRORS);
-  progress?.fault();
+function describe(error: unknown): string {
+  if (error instanceof Error) return `uncaught owner error: ${error.stack ?? error.message}`;
+  return `uncaught owner error: ${String(error)}`;
 }

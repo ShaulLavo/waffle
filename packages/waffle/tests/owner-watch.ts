@@ -1,4 +1,5 @@
 import { wakeDirectory } from "../proc/directory.js";
+import type { OwnerSpawnStep } from "../proc/owner/spawn.js";
 
 /**
  * Watching a threaded harness owner, so that a blocking spawn it never answers fails with a
@@ -19,12 +20,12 @@ export const OWNER_PROGRESS = Object.freeze({
   PROBES: 3,
 });
 const PROGRESS_BYTES = 16;
-const RECORD_BYTES = 1024;
+const RECORD_BYTES = 4096;
 /**
  * The hang cap: an unchanged PENDING or CLAIMED lane state this long counts as a hang. A guard
  * against waiting forever, not a timing assertion: a spawn takes milliseconds even on CI.
  */
-export const OWNER_HANG_MS = 60_000;
+const OWNER_HANG_MS = 60_000;
 
 export type OwnerWatchMessage =
   | {
@@ -50,12 +51,27 @@ export interface OwnerWatchSetup {
   readonly type: "watch";
   readonly fault: SharedArrayBuffer;
   readonly progress: SharedArrayBuffer;
+  /** Where the owner thread writes an error that escaped it, before it faults the harness. */
+  readonly diagnostic: SharedArrayBuffer;
   readonly probe: MessagePort;
+  /** Test hook: hold each committed spawn until the watchdog probes the owner. */
+  readonly holdUntilProbe: boolean;
 }
 
-/** One watchdog thread per test file, shared by its harnesses; it never keeps the file alive. */
+export interface OwnerWatchOptions {
+  readonly deadline?: number;
+  readonly holdUntilProbe?: boolean;
+}
+
+/** One watchdog thread for the open watches of a test file; it ends with the last one. */
 let watchdog: Worker | undefined;
+let watches = 0;
 let nextWatch = 1;
+
+/** Whether a watchdog thread is running; tests check it ends with the last watch. */
+export function watchdogRunning(): boolean {
+  return watchdog !== undefined;
+}
 
 export interface OwnerWatch {
   /** What the owner thread receives first. */
@@ -63,38 +79,57 @@ export interface OwnerWatch {
   lane(lane: SharedArrayBuffer, directory: SharedArrayBuffer, label: string): void;
   /** The watchdog's record once it declared a hang. */
   record(): string | undefined;
+  /** The error that escaped the owner thread, if one did. */
+  ownerError(): string | undefined;
+  /** Publish an owner failure seen from outside its thread, such as the Worker's error event. */
+  ownerFailed(error: string): void;
   close(): void;
 }
 
-export function watchOwner(fault: SharedArrayBuffer, deadline = OWNER_HANG_MS): OwnerWatch {
+export function watchOwner(fault: SharedArrayBuffer, options: OwnerWatchOptions = {}): OwnerWatch {
   watchdog ??= startWatchdog();
+  watches++;
   const worker = watchdog;
   const id = nextWatch++;
   const progress = new SharedArrayBuffer(PROGRESS_BYTES);
   const record = new SharedArrayBuffer(RECORD_BYTES);
+  const diagnostic = new SharedArrayBuffer(RECORD_BYTES);
   const { port1, port2 } = new MessageChannel();
   const watch: OwnerWatchMessage = {
     type: "watch",
     id,
-    deadline,
+    deadline: options.deadline ?? OWNER_HANG_MS,
     fault,
     progress,
     record,
     probe: port1,
   };
   worker.postMessage(watch, [port1]);
+  let open = true;
   return {
-    setup: { type: "watch", fault, progress, probe: port2 },
+    setup: {
+      type: "watch",
+      fault,
+      progress,
+      diagnostic,
+      probe: port2,
+      holdUntilProbe: options.holdUntilProbe ?? false,
+    },
     lane(lane, directory, label) {
       worker.postMessage({ type: "lane", id, lane, directory, label } satisfies OwnerWatchMessage);
     },
-    record() {
-      const length = Atomics.load(new Int32Array(record, 0, 1), 0);
-      if (!length) return undefined;
-      return new TextDecoder().decode(new Uint8Array(record, 4, length).slice());
-    },
+    record: () => readRecord(record),
+    ownerError: () => readRecord(diagnostic),
+    ownerFailed: (error) => publishOnce(diagnostic, error),
     close() {
-      worker.postMessage({ type: "unwatch", id } satisfies OwnerWatchMessage);
+      if (!open) return;
+      open = false;
+      if (--watches) {
+        worker.postMessage({ type: "unwatch", id } satisfies OwnerWatchMessage);
+        return;
+      }
+      worker.terminate();
+      watchdog = undefined;
     },
   };
 }
@@ -108,17 +143,44 @@ function startWatchdog(): Worker {
   return worker;
 }
 
+/** Text in a shared record: an Int32 byte length, then UTF-8. The length is published last. */
+export function writeRecord(record: SharedArrayBuffer, text: string): void {
+  const bytes = new TextEncoder().encode(text).slice(0, record.byteLength - 4);
+  new Uint8Array(record, 4).set(bytes);
+  Atomics.store(new Int32Array(record, 0, 1), 0, bytes.length);
+}
+
+/** The first failure is the cause; later ones follow from it. */
+function publishOnce(record: SharedArrayBuffer, text: string): void {
+  if (!readRecord(record)) writeRecord(record, text);
+}
+
+function readRecord(record: SharedArrayBuffer): string | undefined {
+  const length = Atomics.load(new Int32Array(record, 0, 1), 0);
+  if (!length) return undefined;
+  return new TextDecoder().decode(new Uint8Array(record, 4, length).slice());
+}
+
 /** Owner-thread side: count progress and turn an escaped error into an owner fault. */
 export class OwnerProgress {
   private readonly cells: Int32Array;
   private readonly directories = new Set<SharedArrayBuffer>();
+  private readonly probed = Promise.withResolvers<void>();
 
   constructor(private readonly setup: OwnerWatchSetup) {
     this.cells = new Int32Array(setup.progress);
     setup.probe.onmessage = () => {
       Atomics.add(this.cells, OWNER_PROGRESS.PROBES, 1);
-      setup.probe.postMessage("alive");
+      this.probed.resolve();
+      // A held spawn finishes in the microtasks the release queues, before this answer.
+      setTimeout(() => setup.probe.postMessage("alive"), 0);
     };
+  }
+
+  /** The owner's test barrier, when the harness asked to hold commits until a probe. */
+  barrier(): ((step: OwnerSpawnStep) => Promise<void> | undefined) | undefined {
+    if (!this.setup.holdUntilProbe) return undefined;
+    return (step) => (step === "committed" ? this.probed.promise : undefined);
   }
 
   count(cell: number): void {
@@ -128,6 +190,13 @@ export class OwnerProgress {
   /** Directories whose waiters must see a fault. */
   directory(directory: SharedArrayBuffer): void {
     this.directories.add(directory);
+  }
+
+  /** An error escaped the owner: publish it for the harness's teardown, then fault. */
+  escaped(error: string): void {
+    this.count(OWNER_PROGRESS.ERRORS);
+    publishOnce(this.setup.diagnostic, error);
+    this.fault();
   }
 
   /**

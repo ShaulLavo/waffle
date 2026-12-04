@@ -40,7 +40,7 @@ export default {
         "tooling/artifact-sizes.ts",
         "tooling/fixtures/page-runner-error-consumer.ts",
         // CI runs the package tests through the stall reporter, which preloads the progress marks.
-        "tooling/test-{stall-reporter,progress-preload}.ts",
+        "tooling/test-{stall-reporter,stall-supervisor,progress-preload}.ts",
         "tooling/fixtures/stall-{hang,pass}.fixture.ts",
         "tests/network-{failure,growth,resource}-control.ts",
         // Launched in a separate Bun process: OPFS handles reserve a process-wide budget.

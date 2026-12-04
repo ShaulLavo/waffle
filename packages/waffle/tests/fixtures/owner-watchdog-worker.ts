@@ -1,5 +1,5 @@
 import { wakeDirectory } from "../../proc/directory.ts";
-import { OWNER_PROGRESS, type OwnerWatchMessage } from "../owner-watch.ts";
+import { OWNER_PROGRESS, writeRecord, type OwnerWatchMessage } from "../owner-watch.ts";
 
 /**
  * The owner harness watchdog, on a thread of its own. A blocking spawn parks the test thread in
@@ -12,6 +12,7 @@ import { OWNER_PROGRESS, type OwnerWatchMessage } from "../owner-watch.ts";
 declare const self: Worker;
 
 const PHASES = ["none", "PENDING", "CLAIMED", "DONE", "CANCELLED"];
+const CANCELLED = 4;
 const POLL_MS = 1000;
 const PROBE_MS = 5000;
 
@@ -92,10 +93,17 @@ function stalled(lane: Lane, now: number, deadline: number): boolean {
 async function fire(watch: Watch, lane: Lane, now: number): Promise<void> {
   watch.firing = true;
   const answered = await probeOwner(watch);
-  const phase = Number(lane.seen & 0xffn);
+  const seen = lane.seen;
+  // The verdict and the owner's completion exclude each other on the lane word: cancelling the
+  // exact request fails once the owner finished it, and the owner completes only its claim.
+  const cancelled = (seen & ~0xffn) | BigInt(CANCELLED);
+  if (Atomics.compareExchange(lane.state, 0, seen, cancelled) !== seen) {
+    watch.firing = false;
+    return;
+  }
   const progress = watch.progress;
   const record = [
-    `owner watchdog: ${lane.label} request ${lane.seen >> 8n} stayed ${PHASES[phase]}`,
+    `owner watchdog: ${lane.label} request ${seen >> 8n} stayed ${PHASES[Number(seen & 0xffn)]}`,
     `for ${Math.round((now - lane.since) / 1000)} s.`,
     `Owner images registered: ${Atomics.load(progress, OWNER_PROGRESS.IMAGES)};`,
     `spawn requests delivered to its image ports: ${Atomics.load(progress, OWNER_PROGRESS.DELIVERED)};`,
@@ -118,10 +126,4 @@ function probeOwner(watch: Watch): Promise<boolean> {
   };
   watch.probe.postMessage("probe");
   return answered.promise;
-}
-
-function writeRecord(record: SharedArrayBuffer, text: string): void {
-  const bytes = new TextEncoder().encode(text).slice(0, record.byteLength - 4);
-  new Uint8Array(record, 4).set(bytes);
-  Atomics.store(new Int32Array(record, 0, 1), 0, bytes.length);
 }

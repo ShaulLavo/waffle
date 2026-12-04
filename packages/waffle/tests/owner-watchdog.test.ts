@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { DescriptorTable } from "../core/descriptors.ts";
+import { allocateOwnerLane, OwnerLaneView, OwnerRequestLane } from "../proc/owner/lane.ts";
 import { ProcessError } from "../proc/types.ts";
 import {
   createWorkerProcessTransport,
@@ -9,6 +10,7 @@ import {
 } from "../proc/worker-client.ts";
 import { fixtureSpawnRequest } from "./fixtures/spawn-request.ts";
 import { createOwnerCommits } from "./owner-harness.js";
+import { watchdogRunning } from "./owner-watch.js";
 
 /** Short enough to keep the test quick; the watchdog polls each second. */
 const HANG_CAP = 300;
@@ -70,3 +72,76 @@ test("the watchdog leaves an answered spawn alone after the cap passes", async (
   expect(owner.hang()).toBeUndefined();
   owner.dispose();
 }, 30_000);
+
+test("a spawn the owner finishes while the watchdog probes it is never faulted", async () => {
+  const root = createWorkerProcessTransport({ pid: 1, job: 1, capacity: 3 });
+  // The owner holds the claimed spawn until the watchdog probes, then finishes it before it
+  // answers: the watchdog decides after the guest already read the child's pid.
+  const owner = createOwnerCommits(root, {
+    thread: true,
+    hangCap: HANG_CAP,
+    holdUntilProbe: true,
+  });
+  const parent = parentClient(root, owner.channel(root));
+  const pid = parent.spawn(1, fixtureSpawnRequest());
+  expect(pid).toBeGreaterThan(0);
+  // Two watchdog polls past its verdict: it must not have recorded a hang or faulted.
+  await Bun.sleep(HANG_CAP + 2500);
+  expect(owner.hang()).toBeUndefined();
+  expect(Atomics.load(new Int32Array(owner.fault), 0)).toBe(0);
+  owner.dispose();
+}, 30_000);
+
+test("an error that escapes the owner thread fails the harness's teardown with it", () => {
+  const root = createWorkerProcessTransport({ pid: 1, job: 1, capacity: 3 });
+  const identity = root.identity;
+  // The owner reads a malformed identity buffer; the guest's own transport stays valid.
+  root.identity = new SharedArrayBuffer(4);
+  const owner = createOwnerCommits(root, { thread: true });
+  root.identity = identity;
+  const parent = parentClient(root, owner.channel(root));
+  let failure: unknown;
+  try {
+    parent.spawn(1, fixtureSpawnRequest());
+  } catch (error) {
+    failure = error;
+  }
+  expect((failure as ProcessError).errno).toBe(29);
+  expect(owner.ownerError()).toContain("process identity buffer must contain two words");
+  expect(() => owner.dispose()).toThrow("process identity buffer must contain two words");
+}, 30_000);
+
+test("the watchdog thread ends with the last harness that watches", () => {
+  const first = createOwnerCommits(createWorkerProcessTransport({ pid: 1, job: 1 }), {
+    thread: true,
+  });
+  const second = createOwnerCommits(createWorkerProcessTransport({ pid: 1, job: 1 }), {
+    thread: true,
+  });
+  expect(watchdogRunning()).toBe(true);
+  first.dispose();
+  expect(watchdogRunning()).toBe(true);
+  second.dispose();
+  expect(watchdogRunning()).toBe(false);
+});
+
+test("a claimed request cancelled before the owner completes it never reads as finished", () => {
+  const buffer = allocateOwnerLane((length) => new SharedArrayBuffer(length));
+  const guest = new OwnerRequestLane(buffer);
+  const owner = new OwnerLaneView(buffer);
+  const answered = guest.publish();
+  expect(owner.claim(answered)).toBe(true);
+  owner.complete(answered, 42);
+  expect(guest.result(answered)).toBe(42);
+
+  const id = guest.publish();
+  expect(owner.claim(id)).toBe(true);
+  // The watchdog's verdict: the exact claimed word becomes CANCELLED (phase 4).
+  const state = new BigInt64Array(buffer, 0, 1);
+  const claimed = (BigInt(id) << 8n) | 2n;
+  expect(Atomics.compareExchange(state, 0, claimed, (BigInt(id) << 8n) | 4n)).toBe(claimed);
+  owner.complete(id, 7);
+  expect(guest.result(id)).toBeUndefined();
+  expect(Atomics.load(state, 0)).toBe((BigInt(id) << 8n) | 4n);
+  expect(new Int32Array(buffer)[2]).toBe(0);
+});
