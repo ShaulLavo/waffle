@@ -21,10 +21,35 @@ const cleanups: (() => Promise<void> | void)[] = [];
 /** The prototype `then` at load: no case may leave it patched, even one that timed out. */
 const nativeThen = Promise.prototype.then;
 
+/** Own properties a case put on one promise instance; removed even after a timeout. */
+const instrumented: (() => void)[] = [];
+
 afterEach(async () => {
+  for (const restore of instrumented.splice(0)) restore();
   for (const step of cleanups.splice(0).reverse()) await step();
   expect(Promise.prototype.then).toBe(nativeThen);
 });
+
+/**
+ * Count every reaction subscribed on `promise` itself. Its own `then` counts direct `.then`,
+ * and `.catch` and `.finally`, which look `then` up on the instance, through any reference
+ * to it, including one saved before this ran. A foreign `constructor` stops `await` and
+ * `Promise.race` from adopting it as a native promise, so they subscribe through `then` too.
+ */
+function countReactions(promise: Promise<unknown>): () => number {
+  let reactions = 0;
+  const then = promise.then;
+  Reflect.set(promise, "then", function (this: Promise<unknown>, ...args: unknown[]) {
+    reactions++;
+    return Reflect.apply(then, this, args);
+  });
+  Reflect.set(promise, "constructor", Object);
+  instrumented.push(() => {
+    Reflect.deleteProperty(promise, "then");
+    Reflect.deleteProperty(promise, "constructor");
+  });
+  return () => reactions;
+}
 
 /** Spins until its Worker is terminated: a leader that is still running when the owner dies. */
 const spinWat = `(module
@@ -176,22 +201,10 @@ test(
   "R2 #1: a healthy runtime keeps no fault subscription per command",
   async () => {
     const f = await fixture();
-    // Every reaction on the fault-teardown promise looks up `then` on it: `.then`, `.catch`,
-    // `.finally`, and, because a proxy is no native promise, `await` and `Promise.race` too. A
-    // captured native `then` called on the proxy throws instead. The proxy stays local to this
-    // owner, so a timed-out case leaves nothing patched.
     const teardown = Reflect.get(f.owners(), "faultTeardown") as PromiseWithResolvers<unknown>;
-    let reactions = 0;
-    const counted = new Proxy(teardown.promise, {
-      get(target, key) {
-        if (key === "then") reactions++;
-        const value: unknown = Reflect.get(target, key);
-        return typeof value === "function" ? value.bind(target) : value;
-      },
-    });
-    Reflect.set(f.owners(), "faultTeardown", { ...teardown, promise: counted });
+    const reactions = countReactions(teardown.promise);
     for (let i = 0; i < 4; i++) expect(await f.run()).toMatchObject({ kind: "exited", code: 0 });
-    expect(reactions).toBe(0);
+    expect(reactions()).toBe(0);
   },
   TIMEOUT,
 );
