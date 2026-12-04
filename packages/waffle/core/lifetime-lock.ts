@@ -37,7 +37,7 @@ export interface LifetimeLockNames {
  * lock manager has queued the anchor request by the time `held` resolves. The page holds the
  * anchor, so that request stays queued until this thread exits or `release` runs.
  */
-export function holdLifetimeLocks(names: LifetimeLockNames): {
+function holdLifetimeLocks(names: LifetimeLockNames): {
   readonly held: Promise<void>;
   release(): void;
 } {
