@@ -15,11 +15,7 @@ import {
 import { DescriptorTable } from "../core/descriptors.js";
 import { createRuntime } from "../index.js";
 import { createWorkerPipeCodec } from "../proc/worker-pipes.js";
-import {
-  createWorkerProcessTransport,
-  WorkerProcessClient,
-  type WorkerProcessMessage,
-} from "../proc/worker-client.js";
+import { createWorkerProcessTransport, WorkerProcessClient } from "../proc/worker-client.js";
 import { installPrograms } from "../programs/index.js";
 import { leb, section, text } from "./fixtures/publication-wasm.js";
 
@@ -198,21 +194,19 @@ async function terminalPropagation(observeOperations: boolean, missingChunkWorke
     });
     descriptors.openAt(0, attachment.resolve(0), (1n << 29n) - 1n, 0n);
     expect(input.push(Uint8Array.of(65))).toBe(1);
-    const messages: WorkerProcessMessage[] = [];
+    const codec = createRuntimeTerminalCodec({ descriptors, fallback: createWorkerPipeCodec() });
     const client = new WorkerProcessClient({
       transport: root,
       descriptors,
-      codec: createRuntimeTerminalCodec({ descriptors, fallback: createWorkerPipeCodec() }),
-      prepareSpawn: () => ({
-        data: {
-          filesystem: runtime.filesystem.createIdentity(),
-          terminalContext: display.inherit(),
-          terminalInput: input.buffer,
-        },
+      codec,
+      processOwner: service.processOwner(root.pid),
+      describeSpawn: () => ({
+        data: { terminalContext: display.inherit(), terminalInput: input.buffer },
+        codec,
       }),
-      postMessage: (message) => messages.push(message),
+      postMessage: () => {},
     });
-    const pid = client.spawn(root.pid, {
+    const pid = await client.spawnAsync(root.pid, {
       executable: "/bin/parent",
       argv: ["parent"],
       env: {},
@@ -225,7 +219,7 @@ async function terminalPropagation(observeOperations: boolean, missingChunkWorke
     supervisor.onChildExit((event) => {
       if (event.parentPid === pid) childExit.resolve(event.result);
     });
-    for (const message of messages) await service.runtimeMessage(message, root.pid);
+    await service.admitted(pid);
     await supervisor.start(pid);
     if (missingChunkWorker) {
       expect(await supervisor.waitForExit(root.pid, pid)).toMatchObject({

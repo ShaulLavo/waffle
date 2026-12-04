@@ -20,7 +20,8 @@ export {
   type WorkerProcessTransport,
   type WorkerDescriptorCodec,
   workerProcessPipeRegistry,
-  type WorkerSpawnTransfer,
+  type WorkerProcessOwner,
+  type WorkerSpawnDescription,
 } from "../proc/worker-client.js";
 export { installVfsKernelWorker as installFilesystemWorker } from "../vfs/worker/kernel-worker.js";
 export {
@@ -91,7 +92,7 @@ export {
   outcomeWord,
   startStatus,
 } from "../proc/outcome.js";
-export { waitStatus } from "../proc/wait-status.js";
+export { waitStatus } from "../proc/outcome.js";
 export {
   checkedSignal,
   ProcessError,

@@ -60,6 +60,7 @@ import {
   type WorkerProcessMessage,
 } from "../proc/worker-client.js";
 import { logicalProcessContextGuest as processContextGuest } from "./fixtures/logical-process-context-guest.js";
+import { ownerWorker } from "./owner-page-helpers.js";
 
 const nativeWorker = globalThis.Worker;
 let runtime: Runtime | undefined;
@@ -163,7 +164,7 @@ afterEach(async () => {
 
 function page(hostIdentity?: RuntimeHostIdentity) {
   runtime = createRuntime({
-    workers: { fs: "https://fixture.test/filesystem.js" },
+    workers: { fs: "https://fixture.test/filesystem.js", processOwner: ownerWorker(nativeWorker) },
     filesystem: { storage: "memory" },
     hostIdentity,
   });
@@ -220,10 +221,10 @@ async function runChild(
       },
       discard() {},
     },
-    prepareSpawn: () => ({ data: { filesystem: owner.filesystem.createIdentity() } }),
     postMessage: (message) => notices.push(message),
+    processOwner: service.processOwner(root),
   });
-  const child = client.spawn(root, {
+  const child = await client.spawnAsync(root, {
     processKind,
     executable: "/app",
     argv: [],
@@ -232,11 +233,9 @@ async function runChild(
     fds: [],
     env: { UID: "0", EUID: "0", HOSTNAME: "env-forgery", PPID: "999" },
   });
-  const notice = notices.find((message) => message.operation === "spawn");
-  if (!notice) throw new Error("missing child spawn notice");
-  await service.runtimeMessage(notice, root);
+  for (const notice of notices) await service.runtimeMessage(notice, root);
+  await service.admitted(child);
   const supervisor = await service.ready();
-  await supervisor.start(child);
   const exit = await supervisor.waitForExit(root, child);
   descriptors.dispose();
   expect(exit).toMatchObject({ kind: "exited", code: 0 });

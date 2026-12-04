@@ -53,12 +53,18 @@ import {
   workerProcessState,
   workerProcessDirectoryId,
   type WorkerProcessMessage,
+  type WorkerProcessOwner,
   type WorkerProcessTransport,
 } from "../proc/worker-client.js";
 import { WorkerPipeHost, type WorkerPipeBroker } from "../proc/worker-pipes.js";
 import { bytes } from "../memory/reservations.js";
 import { PipePublicationRegistry } from "../proc/pipes.js";
 import { testReservations } from "./fixtures/shared-memory-platform.js";
+import { attachOwner, ownerWorker, spawnableFilesystem } from "./owner-page-helpers.js";
+import type { OwnerPageMessage } from "../proc/owner/service.js";
+import type { OwnerLaunchPayload } from "../proc/owner/spawn.js";
+import type { OwnerSpawnTicket } from "../proc/abi.js";
+import type { ProcessOwnerHost } from "../browser/process-broker/process-owner.js";
 
 const module = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
 const request = (overrides: Partial<ExecRequest> = {}): ExecRequest => ({
@@ -186,7 +192,9 @@ async function fixture(
     registry,
     reservations,
     onError: (error) => diagnostics.push(error),
-    filesystem: {
+    // The real owner Worker, so guest clients on this thread keep the blocking `spawn`.
+    processOwnerWorker: () => holdableOwner(ownerWorker(previous)(), launches),
+    filesystem: spawnableFilesystem({
       connect(identity) {
         const pair = connectFilesystemIdentity(identity);
         ports.push(pair.client.port, pair.server.port);
@@ -230,7 +238,7 @@ async function fixture(
           rollback,
         };
       },
-    },
+    }),
     launch(context) {
       if (context.execution?.kind === "host") return context.execution.launch(context);
       contexts.push(context);
@@ -269,7 +277,16 @@ async function fixture(
     postMessage: (message) => notices.push(message),
   });
   root.data = { filesystem: createFilesystemIdentity(), pipeRegistry: rootHost.registry.handle() };
-  function client(transport: WorkerProcessTransport) {
+  const spawned: number[] = [];
+  const launches: HeldLaunches = { holding: false, held: [] };
+  /** A guest image's owner channel, as its Worker bootstrap carries it. */
+  function ownerChannel(transport: WorkerProcessTransport): WorkerProcessOwner | undefined {
+    const worker = workers.findLast(
+      (candidate) => candidate.request.runtimeProcess?.pid === transport.pid,
+    );
+    return worker?.request.processOwner;
+  }
+  function client(transport: WorkerProcessTransport, processOwner = ownerChannel(transport)) {
     const fds = new DescriptorTable();
     descriptors.push(fds);
     const host = new WorkerPipeHost({
@@ -283,12 +300,7 @@ async function fixture(
       codec: host.codec(),
       postMessage: (message) => notices.push(message),
       registerRevocation: () => () => {},
-      prepareSpawn(pid) {
-        host.registry.registerProcess(pid);
-        return {
-          data: { filesystem: createFilesystemIdentity(), pipeRegistry: host.registry.handle() },
-        };
-      },
+      ...(processOwner ? { processOwner } : {}),
       prepareExec() {
         // The page stages the successor's filesystem; the guest adds only its own entries.
         return {
@@ -298,13 +310,38 @@ async function fixture(
       },
     });
     service.installBindings();
+    // Every spawn is settled on the page before `flush` returns.
+    const spawn = service.spawn.bind(service);
+    service.spawn = (parentPid, spec) => {
+      const child = spawn(parentPid, spec);
+      spawned.push(child);
+      return child;
+    };
     return { service, fds, host };
   }
   async function flush(sender: number) {
     for (const message of notices.splice(0)) await broker.runtimeMessage(message, sender);
+    // A held launch may still be in flight; `deliverLaunch` settles it instead.
+    const settling = spawned.splice(0);
+    if (launches.holding) return;
+    for (const child of settling) await broker.admitted(child);
+  }
+  /** Keep the owner's launch payloads away from the page until `deliverLaunch`. */
+  function holdLaunches() {
+    launches.holding = true;
+  }
+  /** Hand `pid`'s held launch payload to the page, after `edit` changed it. */
+  async function deliverLaunch(pid: number, edit?: (payload: OwnerLaunchPayload) => void) {
+    await until(() => launches.held.some((event) => launchPid(event) === pid));
+    const index = launches.held.findIndex((event) => launchPid(event) === pid);
+    const [event] = launches.held.splice(index, 1);
+    edit?.((event!.data as { payload: OwnerLaunchPayload }).payload);
+    launches.page?.(event!);
+    await broker.admitted(pid);
   }
   const parent = client(root);
   await broker.adoptRuntimeRoot(root, { memory: [] });
+  attachOwner(broker, parent.service);
   const supervisor = await broker.ready();
   const pid = parent.service.spawn(root.pid, {
     ...request({ cwd: "/" }),
@@ -380,7 +417,41 @@ async function fixture(
     replace,
     flush,
     close,
+    holdLaunches,
+    deliverLaunch,
   };
+}
+
+interface HeldLaunches {
+  holding: boolean;
+  readonly held: MessageEvent[];
+  page?: (event: MessageEvent) => void;
+}
+
+function launchPid(event: MessageEvent): number {
+  return (event.data as { payload: OwnerLaunchPayload }).payload.transport.pid;
+}
+
+/** The real owner Worker, whose launch payloads the test can keep in flight. */
+function holdableOwner(worker: Worker, launches: HeldLaunches): Worker {
+  worker.onmessage = (event: MessageEvent) => {
+    const message = event.data as OwnerPageMessage;
+    if (launches.holding && message.type === "launch") launches.held.push(event);
+    else launches.page?.(event);
+  };
+  return {
+    postMessage: (message: unknown, transfer: Transferable[]) =>
+      worker.postMessage(message, transfer),
+    terminate: () => worker.terminate(),
+    set onmessage(handler: ((event: MessageEvent) => void) | null) {
+      launches.page = handler ?? undefined;
+    },
+    set onerror(handler: ((event: ErrorEvent) => void) | null) {
+      worker.onerror = handler;
+    },
+    addEventListener() {},
+    removeEventListener() {},
+  } as unknown as Worker;
 }
 
 test("an unresolved real adapter defers the stopped group's seal and settles it on acquisition rejection", async () => {
@@ -1817,15 +1888,43 @@ test("an opaque sibling acquisition stays visible after it constructs an indepen
   }
 });
 
+/**
+ * A page-side spawn for `f.pid` through the owner's host-image path, the way a command root
+ * spawns: production registers host images only for command roots.
+ */
+async function hostSpawn(
+  f: Awaited<ReturnType<typeof fixture>>,
+  body: ReturnType<WorkerProcessClient["ownerRequest"]>,
+): Promise<number> {
+  const owners: { readonly host: ProcessOwnerHost } = Reflect.get(f.broker, "owners");
+  const owner = owners.host;
+  const roots: Map<number, { key: number; template: VfsIdentity }> = Reflect.get(owners, "roots");
+  const root = roots.get(f.root.pid)!;
+  const image = owner.registerHostImage(root.key, f.broker.transportFor(f.pid)!, root.template);
+  try {
+    const child = await owner.spawn(image, body);
+    await f.broker.admitted(child);
+    return child;
+  } finally {
+    owner.retireImage(image);
+  }
+}
+
 test("the classified host successor can spawn ordinary phase children in fresh groups", async () => {
   const f = await fixture({ shared: true });
   try {
     expect((await f.stage(request({ executable: "host" }))).result).toBe(0);
     f.workers[0]!.emit({ type: "replaced" });
     await until(() => f.contexts.length === 2);
-    const host = f.client(f.broker.transportFor(f.pid)!);
-    const child = host.service.spawn(f.pid, { ...request({ cwd: "/" }), job: -1 });
-    await f.flush(f.pid);
+    // A host successor has no guest image; the page spawns for it through the owner.
+    const host = f.client(f.broker.transportFor(f.pid)!, undefined);
+    const child = await hostSpawn(
+      f,
+      host.service.ownerRequest(f.pid, {
+        ...request({ cwd: "/" }),
+        job: -1,
+      }),
+    );
     await f.supervisor.start(child);
     expect(f.broker.memoryGroupOf(f.pid)).toBeUndefined();
     expect(f.broker.memoryGroupOf(child)).toBeDefined();
@@ -1892,22 +1991,20 @@ test("a thread-kind caller cannot exec even without opaque worker metadata", asy
 test("an undelivered logical thread blocks exec until owned no-consumer rollback", async () => {
   const f = await fixture();
   try {
+    f.holdLaunches();
     const tid = f.caller.service.spawn(f.pid, {
       ...request({ cwd: "/" }),
       job: -1,
       processKind: "thread",
     });
-    const thread = f.notices.shift()!;
-    expect(thread.operation).toBe("spawn");
     expect(f.table.get(tid)).toBeUndefined();
     const completion = f.caller.service.exec(f.pid, request());
     await f.flush(f.pid);
     await until(() => readExecCompletion(completion) !== null);
     expect(readExecCompletion(completion)!.result).toBe(-ProcessErrno.NOTSUP);
-    if (thread.operation !== "spawn") throw new Error("expected spawn");
-    thread.request.processKind = "process";
-    await expect(f.broker.runtimeMessage(thread, f.pid)).rejects.toMatchObject({
-      errno: ProcessErrno.INVAL,
+    // The page refuses the delivered payload and rolls the committed thread row back.
+    await f.deliverLaunch(tid, (payload) => {
+      (payload.request as { processKind: string }).processKind = "process";
     });
     expect(f.table.get(tid)).toBeUndefined();
     expect((await f.stage()).result).toBe(0);
@@ -2003,9 +2100,7 @@ test("postcommit old-image threads are rejected and successor admission reopens"
     // The signal reset commits the exec and drops the precommit rollback with it.
     expect(f.table.require(f.pid).replacement!.admission).toBeUndefined();
     expect(controlLoad(workerProcessState(f.broker.transportFor(f.pid)!).imageAdmission)).toBe(-1);
-    expect(() => old.spawn(f.pid, { ...request(), job: -1, processKind: "thread" })).toThrow(
-      expect.objectContaining({ errno: ProcessErrno.SRCH }),
-    );
+    expectStaleImage(() => old.requestSpawn(f.pid, threadRequest()));
     expect(() =>
       f.supervisor.reserveSpawn(f.pid, { ...request(), job: -1, processKind: "thread" }),
     ).toThrow(expect.objectContaining({ errno: ProcessErrno.SRCH }));
@@ -2015,10 +2110,8 @@ test("postcommit old-image threads are rejected and successor admission reopens"
     expect(
       controlLoad(workerProcessState(f.workers[1]!.request.runtimeProcess!).imageAdmission),
     ).toBe(2);
-    expect(() => old.spawn(f.pid, { ...request(), job: -1, processKind: "thread" })).toThrow(
-      expect.objectContaining({ errno: ProcessErrno.SRCH }),
-    );
-    const tid = successor.service.spawn(f.pid, { ...request(), job: -1, processKind: "thread" });
+    expectStaleImage(() => old.requestSpawn(f.pid, threadRequest()));
+    const tid = successor.service.spawn(f.pid, threadRequest());
     await f.flush(f.pid);
     expect(f.table.require(tid).processIdentity).toEqual({ pid: f.pid, parentPid: f.root.pid });
   } finally {
@@ -2026,16 +2119,15 @@ test("postcommit old-image threads are rejected and successor admission reopens"
   }
 });
 
+/** The page refuses `pid`'s held thread payload, so the owner-committed row rolls back. */
 async function rollbackThreadNotice(f: Awaited<ReturnType<typeof fixture>>, pid: number) {
-  const index = f.notices.findIndex((message) => message.transport.pid === pid);
-  const notice = f.notices.splice(index, 1)[0];
-  if (notice?.operation !== "spawn") throw new Error("expected undelivered thread reservation");
-  await expect(
-    f.broker.runtimeMessage(
-      { ...notice, request: { ...notice.request, processKind: "process" } },
-      f.pid,
-    ),
-  ).rejects.toMatchObject({ errno: ProcessErrno.INVAL });
+  await f.deliverLaunch(pid, (payload) => {
+    expect(workerProcessState(payload.transport).processIdentity).toEqual({
+      pid: f.pid,
+      parentPid: f.root.pid,
+    });
+    (payload.request as { processKind: string }).processKind = "process";
+  });
   expect(f.table.get(pid)).toBeUndefined();
 }
 
@@ -2048,18 +2140,15 @@ for (const generation of [1, 2]) {
       const commit = options.commitReplacement!;
       const admission = workerProcessState(f.broker.transportFor(f.pid)!).imageAdmission;
       let sibling = 0;
+      f.holdLaunches();
       options.commitReplacement = (...args) => {
         options.commitReplacement = commit;
         expect(controlLoad(admission)).toBe(generation);
+        // The owner commits the thread row before the exec's final sibling scan.
         sibling = f.caller.service.spawn(f.pid, {
           ...request({ cwd: "/" }),
           job: -1,
           processKind: "thread",
-        });
-        const notice = f.notices.find((message) => message.transport.pid === sibling)!;
-        expect(workerProcessState(notice.transport).processIdentity).toEqual({
-          pid: f.pid,
-          parentPid: f.root.pid,
         });
         const closed = commit(...args);
         expect(controlLoad(admission)).toBe(-generation);
@@ -2114,44 +2203,39 @@ test("shared caller exec preserves its directory-wide admission guard and rollba
   }
 });
 
-function closeExecDuringThreadPreparation(f: Awaited<ReturnType<typeof fixture>>) {
+/**
+ * An old-image request after the exec commit is refused before it publishes: the owner retired
+ * that image's port and would drop it without a reply.
+ */
+function expectStaleImage(spawn: () => OwnerSpawnTicket) {
+  expect(spawn).toThrow(expect.objectContaining({ errno: ProcessErrno.SRCH }));
+}
+
+const threadRequest = () => ({ ...request({ cwd: "/" }), job: -1, processKind: "thread" as const });
+
+/** A thread spawn right after the exec commit closed the image's admission. */
+function spawnAfterExecCommit(f: Awaited<ReturnType<typeof fixture>>, refused: number[]) {
   const options: SupervisorOptions = Reflect.get(f.supervisor, "options");
   const commit = options.commitReplacement!;
-  const clientOptions = f.caller.service.options;
-  const prepare = clientOptions.prepareSpawn!;
   const admission = workerProcessState(f.broker.transportFor(f.pid)!).imageAdmission;
   options.commitReplacement = (...args) => {
     options.commitReplacement = commit;
-    let closed: ReturnType<typeof commit>;
-    let entered = false;
-    clientOptions.prepareSpawn = (pid) => {
-      entered = true;
-      expect(controlLoad(admission)).toBe(1);
-      closed = commit(...args);
-      expect(controlLoad(admission)).toBe(-1);
-      return prepare(pid);
-    };
-    try {
-      expect(() =>
-        f.caller.service.spawn(f.pid, {
-          ...request({ cwd: "/" }),
-          job: -1,
-          processKind: "thread",
-        }),
-      ).toThrow(expect.objectContaining({ errno: ProcessErrno.SRCH }));
-    } finally {
-      clientOptions.prepareSpawn = prepare;
-    }
-    expect(entered).toBe(true);
+    expect(controlLoad(admission)).toBe(1);
+    const closed = commit(...args);
+    expect(controlLoad(admission)).toBe(-1);
+    // The commit retired the image's owner port, so the thread request publishes nothing.
+    expectStaleImage(() => f.caller.service.requestSpawn(f.pid, threadRequest()));
+    refused.push(f.pid);
     expect(f.notices).toHaveLength(0);
     return closed;
   };
 }
 
-test("exec closes an in-flight thread before publication and admits only the successor generation", async () => {
+test("exec closes thread admission before publication and admits only the successor generation", async () => {
   const f = await fixture();
   try {
-    closeExecDuringThreadPreparation(f);
+    const refused: number[] = [];
+    spawnAfterExecCommit(f, refused);
     const admission = workerProcessState(f.broker.transportFor(f.pid)!).imageAdmission;
     expect((await f.stage()).result).toBe(0);
     expect(controlLoad(admission)).toBe(-1);
@@ -2161,17 +2245,12 @@ test("exec closes an in-flight thread before publication and admits only the suc
     const transport = f.workers[1]!.request.runtimeProcess!;
     expect(transport.generation).toBe(2);
     expect(controlLoad(admission)).toBe(2);
-    expect(() => old.spawn(f.pid, { ...request(), job: -1, processKind: "thread" })).toThrow(
-      expect.objectContaining({ errno: ProcessErrno.SRCH }),
-    );
+    expectStaleImage(() => old.requestSpawn(f.pid, threadRequest()));
     const successor = f.client(transport);
-    const tid = successor.service.spawn(f.pid, {
-      ...request({ cwd: "/" }),
-      job: -1,
-      processKind: "thread",
-    });
+    const tid = successor.service.spawn(f.pid, threadRequest());
     await f.flush(f.pid);
     expect(f.table.require(tid).processIdentity).toEqual({ pid: f.pid, parentPid: f.root.pid });
+    expect(refused).toEqual([f.pid]);
   } finally {
     await f.close();
   }

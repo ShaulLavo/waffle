@@ -18,7 +18,12 @@ import { EXEC_COMPLETION_BYTES, readExecCompletion } from "../proc/exec.js";
 import { ProcessIdentityAllocator } from "../proc/identity.js";
 import { ExecutableRegistry } from "../proc/registry.js";
 import { ProcessTable } from "../proc/table.js";
-import { ProcessErrno, type ExecRequest, type ProcessContext } from "../proc/types.js";
+import {
+  ProcessErrno,
+  type ExecRequest,
+  type ProcessContext,
+  type SpawnRequest,
+} from "../proc/types.js";
 import {
   WorkerProcessClient,
   createWorkerProcessTransport,
@@ -39,8 +44,9 @@ import type { LaneSupervisor } from "../vfs/transport/supervisor.js";
 import { ROOT_CALLER } from "../vfs/types.js";
 import { VFS_LANE_BYTES, type VfsIdentity } from "../vfs/runtime-bridge.js";
 import type { KernelWorkerRequest } from "../vfs/worker/protocol.js";
-import { kernelWorkerClass } from "./fixtures/runtime-kernel-worker.js";
+import { hookKernelRequests, kernelWorkerClass } from "./fixtures/runtime-kernel-worker.js";
 import { testReservations } from "./fixtures/shared-memory-platform.js";
+import { attachOwner, ownerWorker } from "./owner-page-helpers.js";
 
 // One memory page with a declared maximum, so a bounded ledger can admit the image.
 const moduleBytes = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 5, 4, 1, 1, 1, 1]);
@@ -120,6 +126,7 @@ async function fixture(
     registry,
     reservations,
     onError: (error) => diagnostics.push(error),
+    processOwnerWorker: ownerWorker(previous),
     filesystem: {
       connect: (identity, headroom) => fs.connect(identity, headroom),
       connectSibling: (identity, headroom) => fs.connectSibling(identity, headroom),
@@ -128,7 +135,10 @@ async function fixture(
       reap: (identity) => fs.reap(identity),
       quiesce: (identity) => fs.quiesce(identity),
       stageSuccessor: (source, keptFds) => fs.stageSuccessor(source, keptFds),
-      discardFd: (transferId) => fs.discardFd(transferId),
+      attachSpawned: (template, child) => fs.attachSpawned(template, child),
+      exitSpawned: (pid) => fs.exitSpawned(pid),
+      bindSpawnPort: (port, lost) => fs.bindSpawnPort(port, lost),
+      fenceSpawnPort: (tag) => fs.fenceSpawnPort(tag),
     },
     launch: (context) => launchImage(context),
     launchCommand: (context, capabilities) => runCommand(context, capabilities),
@@ -172,10 +182,6 @@ async function fixture(
     codec: pipes.codec(),
     postMessage: (message) => notices.push(message),
     registerRevocation: () => () => {},
-    prepareSpawn(pid) {
-      pipes.registry.registerProcess(pid);
-      return { data: { filesystem: fs.createIdentity(), pipeRegistry: pipes.registry.handle() } };
-    },
   });
   async function flush(sender: number) {
     for (const message of notices.splice(0)) await broker.runtimeMessage(message, sender);
@@ -192,15 +198,15 @@ async function fixture(
       "guest",
     );
   else await broker.adoptRuntimeRoot(root, { memory: [] });
+  if (scope !== "command") attachOwner(broker, parent);
+  /** A command root spawns through the page's host-image path; a runtime root's guest client spawns itself. */
+  const spawnFromRoot = (spec: SpawnRequest) =>
+    scope === "command"
+      ? broker.commandSpawn(root, parent.ownerRequest(root.pid, spec))
+      : parent.spawnAsync(root.pid, spec);
   const supervisor = await broker.ready();
   const kernel = fake.kernel;
-  // Every page request passes this hook first, in arrival order; a returned promise holds it.
-  const hooks: { onRequest?: (req: KernelWorkerRequest) => void | Promise<void> } = {};
-  const handle = kernel.handleRequest.bind(kernel);
-  kernel.handleRequest = async (req, port) => {
-    await hooks.onRequest?.(req);
-    return handle(req, port);
-  };
+  const hooks = hookKernelRequests(kernel);
   const processTable = Reflect.get(kernel, "processTable") as KernelProcessTable;
   const engine = Reflect.get(kernel, "engine") as VfsEngine;
   const lanes = () =>
@@ -215,7 +221,7 @@ async function fixture(
 
   /** Spawn and start one guest source image; returns its process client. */
   async function source() {
-    const pid = parent.spawn(root.pid, {
+    const pid = await spawnFromRoot({
       executable: "source",
       argv: ["source"],
       env: {},
@@ -224,6 +230,7 @@ async function fixture(
       fds: [],
     });
     await flush(root.pid);
+    await broker.admitted(pid);
     await supervisor.start(pid);
     supervisor.started(pid);
     const worker = workers.find((candidate) => candidate.request.runtimeProcess?.pid === pid)!;
@@ -317,9 +324,13 @@ function request(executable: string, fds: ExecRequest["fds"] = []): ExecRequest 
   return { executable, argv: [executable], env: {}, cwd: "/", fds };
 }
 
-/** Collect until the ledger settles; receipts for unreachable lanes arrive asynchronously. */
-async function collect(): Promise<void> {
-  for (let round = 0; round < 5; round++) {
+/**
+ * Collect until `settled` holds; receipts for unreachable lanes arrive asynchronously, later
+ * when other suites share the heap. Resolves either way; the caller asserts the outcome.
+ */
+async function collect(settled: () => boolean = () => true): Promise<void> {
+  const deadline = performance.now() + 10_000;
+  for (let round = 0; round < 5 || (!settled() && performance.now() < deadline); round++) {
     Bun.gc(true);
     await Bun.sleep(5);
   }
@@ -380,9 +391,10 @@ for (const outcome of ["attach-refused", "killed-in-clone", "retired"] as const)
     expect(f.pageLanes()).toBe(0);
     expect(f.lanes()).toBe(0);
     expect(f.diagnostics).toEqual([]);
-    await collect();
     // Only the root's lane stays charged, plus one rolled-back lane the facade keeps to reuse.
-    expect(f.charges()).toBeLessThanOrEqual(charges + (outcome === "retired" ? 0 : 1));
+    const bound = charges + (outcome === "retired" ? 0 : 1);
+    await collect(() => f.charges() <= bound);
+    expect(f.charges()).toBeLessThanOrEqual(bound);
   });
 
 test("repeated execs return every successor's lane charge to the runtime ledger", async () => {
@@ -391,8 +403,8 @@ test("repeated execs return every successor's lane charge to the runtime ledger"
   const cycles = ["attach-refused", "killed-in-clone", "retired"] as const;
   for (let round = 0; round < 8; round++)
     for (const outcome of cycles) expect(f.alive(await execOnce(f, outcome))).toBe(false);
-  await collect();
   // 24 execs stage 24 successor lanes and 24 source lanes; a leak in any path would keep 8+.
+  await collect(() => f.charges() <= charges + 2);
   expect(f.charges()).toBeLessThanOrEqual(charges + 2);
   expect(f.lanes()).toBe(0);
   expect(f.pageLanes()).toBe(0);
@@ -496,31 +508,7 @@ for (const scope of ["runtime", "command"] as const)
   test(`a refused staging whose rollback exit fails reaches the ${scope} cleanup report`, async () => {
     const f = await fixture(async () => 0, testReservations(), scope);
     const { image, descriptors } = await keptSource(f);
-    let successor = 0;
-    f.hooks.onRequest = (req) => {
-      if (req.type === "spawnFds") successor = req.childPid;
-    };
-    // The kernel answers the successor's exit with a failure.
-    const exit = f.processTable.exitProcess;
-    f.processTable.exitProcess = (pid) =>
-      pid === successor
-        ? Promise.reject(new Error("injected exit failure"))
-        : exit.call(f.processTable, pid);
-    const claim = f.processTable.claimSpawned;
-    f.processTable.claimSpawned = () => {
-      throw new VfsErrnoError(Errno.ESRCH, "attach refused for the test");
-    };
-    const { completion, admitted } = f.exec(
-      image,
-      descriptors,
-      request("cmd", [{ parent: 5, child: 1 }]),
-    );
-    await admitted.catch(() => {});
-    await until(() => readExecCompletion(completion) !== null, "exec completion");
-    f.processTable.claimSpawned = claim;
-    f.processTable.exitProcess = exit;
-    f.hooks.onRequest = undefined;
-    expect(readExecCompletion(completion)!.result).toBe(-ProcessErrno.SRCH);
+    const successor = await failedRollback(f, image, descriptors);
     if (scope === "command") {
       // A command's failed transfer cleanup is held by its scope for the command's own join.
       await until(() => failedCleanup(f) !== undefined, "command cleanup failure");
@@ -609,10 +597,8 @@ test("an exec description naming an unknown resource is refused before any clone
   expect(f.diagnostics).toEqual([]);
 });
 
-/** Counts what a host-command successor's stdio must never need: token imports, second lanes. */
+/** Counts what a host-command successor's stdio must never need: second lanes. */
 function stdioWatch(f: Fixture) {
-  const imports = spyOn(VfsGuestClient.prototype, "importFd");
-  cleanup.push(() => imports.mockRestore());
   const attaches: KernelWorkerRequest["type"][] = [];
   let successor = 0;
   let detaches = 0;
@@ -621,7 +607,7 @@ function stdioWatch(f: Fixture) {
     if (req.type === "detachLane") detaches++;
     if (req.type === "attachLane" || req.type === "attachSpawnedLane") attaches.push(req.type);
   };
-  return { imports, attaches, successor: () => successor, detaches: () => detaches };
+  return { attaches, successor: () => successor, detaches: () => detaches };
 }
 
 test("a host-command successor appends to an inherited file through its own lane and fds", async () => {
@@ -650,7 +636,6 @@ test("a host-command successor appends to an inherited file through its own lane
   descriptors.dispose();
   await f.fs.drain();
   expect(await f.readFile("/out")).toBe("zero\none\ntwo\n");
-  expect(watch.imports).not.toHaveBeenCalled();
   // The successor's one lane was attached at staging; its command connected to that lane.
   expect(watch.attaches).toEqual(["attachSpawnedLane"]);
   expect(f.alive(watch.successor())).toBe(false);
@@ -717,7 +702,6 @@ test("stopping a host-command successor during a pending stdin read releases its
   expect(f.lanes()).toBe(0);
   expect(f.pageLanes()).toBe(0);
   expect(await f.readFile("/out")).toBe("zero\none\n");
-  expect(watch.imports).not.toHaveBeenCalled();
   expect(watch.attaches).toEqual(["attachSpawnedLane"]);
   expect(f.diagnostics).toEqual([]);
 });
@@ -797,7 +781,7 @@ test("disposal empties the spare lanes, and a rollback that settles later does n
   await disposed;
   expect(spares()).toHaveLength(0);
   f.hooks.onRequest = undefined;
-  await collect();
+  await collect(() => spare.deref() === undefined);
   // The facade is still reachable; the spare's buffer is not.
   expect(f.fs).toBeDefined();
   expect(spare.deref()).toBeUndefined();
@@ -818,7 +802,7 @@ test("disposal releases an idle spare lane", async () => {
   const spare = new WeakRef(spares()[0]!);
   await f.fs.dispose();
   expect(spares()).toHaveLength(0);
-  await collect();
+  await collect(() => spare.deref() === undefined);
   // The facade is still reachable; the idle spare's buffer is not.
   expect(f.fs).toBeDefined();
   expect(spare.deref()).toBeUndefined();
@@ -1030,6 +1014,109 @@ test("a failed staging rollback after the source is killed fails the source's re
   expect(readExecCompletion(completion)!.result).toBeLessThan(0);
   f.processTable.exitProcess = exit;
   f.hooks.onRequest = undefined;
+  // The source still exits and its parent reaps it; only the retirement carries the failure.
+  expect(await image.exit).toMatchObject({ kind: "signaled", code: 9 });
+  descriptors.dispose();
+});
+
+/** The source's job retirement: complete, its failure, or undefined while pending. */
+function retirementOf(f: Fixture, job: number): unknown {
+  try {
+    return f.supervisor.jobRetired(job) ? "complete" : undefined;
+  } catch (error) {
+    return error;
+  }
+}
+
+/** A refused staging whose successor exit fails, so its rollback leaves the record alive. */
+async function failedRollback(
+  f: Fixture,
+  image: Awaited<ReturnType<typeof keptSource>>["image"],
+  descriptors: DescriptorTable,
+) {
+  let successor = 0;
+  f.hooks.onRequest = (req) => {
+    if (req.type === "spawnFds") successor = req.childPid;
+  };
+  const exit = f.processTable.exitProcess;
+  f.processTable.exitProcess = (pid) =>
+    pid === successor
+      ? Promise.reject(new Error("injected exit failure"))
+      : exit.call(f.processTable, pid);
+  const claim = f.processTable.claimSpawned;
+  f.processTable.claimSpawned = () => {
+    throw new VfsErrnoError(Errno.ESRCH, "attach refused for the test");
+  };
+  try {
+    const { completion, admitted } = f.exec(
+      image,
+      descriptors,
+      request("cmd", [{ parent: 5, child: 1 }]),
+    );
+    await admitted.catch(() => {});
+    await until(() => readExecCompletion(completion) !== null, "exec completion");
+    expect(readExecCompletion(completion)!.result).toBe(-ProcessErrno.SRCH);
+  } finally {
+    f.processTable.claimSpawned = claim;
+    f.processTable.exitProcess = exit;
+    f.hooks.onRequest = undefined;
+  }
+  return successor;
+}
+
+// C2-FOLLOWUPS 1: a later exec of the same source must not hide the earlier leaked successor.
+for (const later of ["refused", "committed"] as const)
+  test(`a failed rollback still fails the source's retirement after a later ${later} exec`, async () => {
+    const f = await fixture();
+    const { image, descriptors } = await keptSource(f);
+    const job = f.supervisor.table.require(image.pid).job;
+    const leaked = await failedRollback(f, image, descriptors);
+    await until(() => String(f.diagnostics).includes("injected exit failure"), "cleanup report");
+    expect(f.alive(leaked)).toBe(true);
+    const next = request(later === "refused" ? "missing" : "cmd");
+    const { completion, admitted } = f.exec(image, descriptors, next);
+    await admitted.catch(() => {});
+    await until(() => readExecCompletion(completion) !== null, "second exec completion");
+    expect(readExecCompletion(completion)!.result === 0).toBe(later === "committed");
+    if (later === "committed") image.worker.emit({ type: "replaced" });
+    // A refused exec leaves the source running: kill it. A committed one runs the host
+    // successor, which exits by itself.
+    if (later === "refused") f.supervisor.kill(image.pid, 9);
+    if (later === "refused") image.unwound();
+    await until(() => retirementOf(f, job) !== undefined, "source retirement");
+    expect(retirementOf(f, job)).toMatchObject({ errno: 29 });
+    expect(f.alive(leaked)).toBe(true);
+    descriptors.dispose();
+  });
+
+// C2-FOLLOWUPS 4: a filesystem worker fault during a command-scoped exec's staging.
+test("a filesystem worker fault during a command exec's staging settles the exec and its cleanup", async () => {
+  const f = await fixture(async () => 0, testReservations(), "command");
+  const { image, descriptors } = await keptSource(f);
+  const cloning = Promise.withResolvers<void>();
+  f.hooks.onRequest = (req) => {
+    if (req.type !== "spawnFds") return;
+    cloning.resolve();
+    return new Promise<void>(() => {});
+  };
+  const { completion, admitted } = f.exec(
+    image,
+    descriptors,
+    request("cmd", [{ parent: 5, child: 1 }]),
+  );
+  await cloning.promise;
+  // The kernel Worker faults with the clone in flight.
+  f.fake.onerror?.({ message: "injected kernel fault" } as ErrorEvent);
+  await expect(f.readFile("/kept")).rejects.toThrow();
+  await admitted.catch(() => {});
+  await until(() => readExecCompletion(completion) !== null, "exec completion");
+  expect(readExecCompletion(completion)!.result).toBeLessThan(0);
+  f.hooks.onRequest = undefined;
+  const job = f.supervisor.table.require(image.pid).job;
+  f.supervisor.kill(image.pid, 9);
+  image.unwound();
+  // The source's retirement settles: complete, or failed with the staging's cleanup error.
+  await until(() => retirementOf(f, job) !== undefined, "source retirement");
   descriptors.dispose();
 });
 

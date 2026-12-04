@@ -1,9 +1,4 @@
-import {
-  FilesystemError,
-  type FileHandle,
-  type FileStat,
-  type WatchBatch,
-} from "../core/filesystem.js";
+import { FilesystemError, type WatchBatch } from "../core/filesystem.js";
 import { isRevoked } from "../core/filesystem-section.js";
 import { claimBootstrap } from "../core/control/bootstrap-claim.ts";
 import { Int32ArrayConstructor, atomicsAdd, atomicsStore } from "../proc/intrinsics/core.js";
@@ -11,7 +6,7 @@ import {
   SharedArrayBufferConstructor,
   sharedArrayBufferByteLength,
 } from "../proc/intrinsics/host.js";
-import { Errno, VfsErrnoError, isVfsErrnoError } from "./errno.js";
+import { VfsErrnoError, isVfsErrnoError } from "./errno.js";
 import { VfsGuestClient } from "./transport/guest-client.js";
 import {
   DoorbellState,
@@ -119,7 +114,6 @@ export interface VfsDescriptor {
  */
 export interface VfsIdentity {
   readonly owner: number;
-  readonly posixOwner: number;
   readonly laneId: number;
   readonly pid: number;
   readonly ownerEpoch: number;
@@ -142,7 +136,7 @@ export interface VfsConnection extends VfsIdentity {
   readonly port: MessagePort;
 }
 
-export const VFS_OWNER_STATE_SLOTS = 4096;
+const VFS_OWNER_STATE_SLOTS = 4096;
 
 /** Returns one fresh `VFS_LANE_BYTES` shared buffer for a guest lane. */
 export type LaneAllocator = () => SharedArrayBuffer;
@@ -179,19 +173,19 @@ export function allocateVfsIdentity(options: {
   readonly ownerEpoch: number;
   readonly rootRevocation: SharedArrayBuffer;
   readonly ownerStates?: SharedArrayBuffer;
-  readonly posixOwner?: number;
   readonly machineId?: string;
   readonly caller?: Partial<CallerContext>;
   /** Supplies the 68 KiB lane, e.g. from the runtime's shared-memory ledger. */
   readonly allocateLane?: LaneAllocator;
+  /** A pid already drawn from `allocator`, such as one the process owner issued. */
+  readonly pid?: number;
 }): VfsIdentity {
   // Allocate before taking ids, so a refused reservation consumes nothing.
   const sab = initializeLane(options.allocateLane, options.ownerEpoch);
   const counter = new Int32ArrayConstructor(options.allocator);
   const laneId = atomicsAdd(counter, 0, 1);
-  const pid = atomicsAdd(counter, 1, 1);
+  const pid = options.pid ?? atomicsAdd(counter, 1, 1);
   const owner = ((laneId - 1) % (VFS_OWNER_STATE_SLOTS - 1)) + 1;
-  const posixOwner = options.posixOwner ?? pid;
   const ownerStates = options.ownerStates ?? createOwnerStatesBuffer();
   atomicsStore(new Int32ArrayConstructor(ownerStates), owner, 1);
   const sections = new SharedArrayBufferConstructor(4);
@@ -205,7 +199,6 @@ export function allocateVfsIdentity(options: {
   };
   return {
     owner,
-    posixOwner,
     laneId,
     pid,
     ownerEpoch: options.ownerEpoch,
@@ -220,13 +213,11 @@ export function allocateVfsIdentity(options: {
 }
 
 /**
- * Create a child `VfsIdentity` synchronously inside a guest worker (for spawn/exec). A guest
- * passes its broker-reserved shared control allocator as `allocateLane`, so the child's lane is
- * charged against the control grant the runtime ledger admitted for this process.
+ * Mint an exec successor's `VfsIdentity` from its source's allocator, on the page. The page
+ * passes its own reservation as `allocateLane`, so the lane is charged to the runtime ledger.
  */
 export function createProcessVfsIdentity(
   parent: VfsIdentity,
-  posixOwner?: number,
   allocateLane?: LaneAllocator,
 ): VfsIdentity {
   return allocateVfsIdentity({
@@ -235,9 +226,30 @@ export function createProcessVfsIdentity(
     ownerEpoch: parent.ownerEpoch,
     rootRevocation: parent.revocations[0]!,
     ownerStates: parent.ownerStates,
-    ...(posixOwner !== undefined ? { posixOwner } : {}),
     ...(parent.machineId !== undefined ? { machineId: parent.machineId } : {}),
     caller: parent.caller,
+  });
+}
+
+/**
+ * The identity of a spawned child whose VFS pid the process owner already drew from the
+ * shared allocator. It hangs off the root revocation, never off its parent's.
+ */
+export function createSpawnedVfsIdentity(
+  template: VfsIdentity,
+  pid: number,
+  caller: CallerContext,
+  allocateLane?: LaneAllocator,
+): VfsIdentity {
+  return allocateVfsIdentity({
+    ...(allocateLane ? { allocateLane } : {}),
+    allocator: template.allocator,
+    ownerEpoch: template.ownerEpoch,
+    rootRevocation: template.revocations[0]!,
+    ownerStates: template.ownerStates,
+    ...(template.machineId !== undefined ? { machineId: template.machineId } : {}),
+    caller,
+    pid,
   });
 }
 
@@ -251,7 +263,6 @@ export function createSiblingVfsIdentity(
   const laneId = atomicsAdd(counter, 0, 1);
   return {
     owner: parent.owner,
-    posixOwner: parent.posixOwner,
     laneId,
     pid: parent.pid,
     ownerEpoch: parent.ownerEpoch,
@@ -281,6 +292,16 @@ export function wakeVfsLaneLost(identity: Pick<VfsIdentity, "sab">): void {
 /** Check whether a `VfsIdentity` has been revoked or its owner epoch terminated. */
 export function isVfsIdentityRevoked(identity: VfsIdentity): boolean {
   return isRevoked(identity);
+}
+
+/**
+ * Whether the runtime revoked every identity `template` can mint. A spawned child inherits
+ * only that runtime-wide revocation, so the template root's own revocation, set when that
+ * root exits, never stops its surviving descendants from spawning.
+ */
+export function isVfsTemplateRevoked(template: VfsIdentity): boolean {
+  const runtime = template.revocations[0];
+  return runtime !== undefined && Atomics.load(new Int32Array(runtime), 0) !== 0;
 }
 
 /** Synchronously fence and wake a `VfsIdentity` (safe from page or guest worker). */
@@ -382,12 +403,6 @@ export class VfsRuntimeClient extends VfsWasiFileSystem {
     return this.disposed || isVfsIdentityRevoked(this.connection);
   }
 
-  /** Transfer guard hook matching legacy `beginTransfer()` contract for exec/spawn. */
-  beginTransfer(): () => void {
-    if (this.revoked) throw new FilesystemError(11, "Filesystem identity is revoked");
-    return () => {};
-  }
-
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
@@ -407,10 +422,3 @@ export interface FilesystemWatchOptions {
   readonly onError?: (error: Error) => void;
   readonly onClose?: () => void;
 }
-
-export function normalizeVfsErrno(err: unknown): number {
-  if (isVfsErrnoError(err)) return err.errno;
-  return Errno.EIO;
-}
-
-export type { FileHandle, FileStat, WatchBatch };

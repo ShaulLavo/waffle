@@ -78,6 +78,32 @@ function withExecutionObservation(expected: string[]) {
   }
   return events.sort();
 }
+/**
+ * The page root spawns through the process owner: the owner's fault word, the root image's
+ * request lane and the owner Worker, all made while the root is adopted.
+ */
+function withProcessOwner(expected: string[]) {
+  const made = (constructor: string, descriptor: unknown) =>
+    ["attempt", "success"].map((outcome) =>
+      JSON.stringify({
+        realm: "page-owned-javascript",
+        purpose: "connection",
+        constructor,
+        descriptor,
+        outcome,
+      }),
+    );
+  return expected
+    .concat(
+      made("SharedArrayBuffer", { initial: 4, maximum: 4, growable: false }),
+      made("SharedArrayBuffer", { initial: 16, maximum: 16, growable: false }),
+      made("Worker", {
+        url: "process-owner-worker",
+        options: { type: "module", name: "waffle-process-owner" },
+      }),
+    )
+    .sort();
+}
 /** Each of the two Worker images adds its bootstrap claim word (core/control/bootstrap-claim.ts). */
 function withBootstrapClaims(expected: string[]) {
   const events = expected.slice();
@@ -193,6 +219,13 @@ for (const [mode, agent] of [
           .replace("worker: pathToFileURL(", "workerUrl: pathToFileURL(")
           // The historical runtime defaulted to IndexedDB; select its in-memory filesystem.
           .replace("createRuntime();", 'createRuntime({ filesystem: { mode: "memory" } });')
+          // The historical runtime spawned from the page synchronously, without a process owner.
+          .replace(
+            "processOwner: service.processOwner(rootTransport.pid),",
+            "prepareSpawn: () => ({ data: { filesystem: active.filesystem.createIdentity() } }),",
+          )
+          .replace("await client.spawnAsync(parent,", "client.spawn(parent,")
+          .replace("await service.admitted(pid);", "")
           .replace(
             '"./memory-group-pie.js"',
             JSON.stringify(new URL("./fixtures/memory-group-pie.ts", import.meta.url).href),
@@ -214,11 +247,13 @@ for (const [mode, agent] of [
       expect(current.fixtures).toEqual(baseline.fixtures);
       expect(multiset(current)).toEqual(
         withKernelLanes(
-          withPublisherFilesystemWorker(
-            withReusableRegistryCells(
-              withGroupMemberCells(
-                withBootstrapClaims(
-                  withExecutionObservation(withoutIdleWorkers(multiset(baseline))),
+          withProcessOwner(
+            withPublisherFilesystemWorker(
+              withReusableRegistryCells(
+                withGroupMemberCells(
+                  withBootstrapClaims(
+                    withExecutionObservation(withoutIdleWorkers(multiset(baseline))),
+                  ),
                 ),
               ),
             ),
