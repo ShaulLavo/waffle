@@ -76,18 +76,21 @@ export function gitFilesystem(filesystem: Runtime["filesystem"]): GitFilesystem 
     if (found.kind !== "dir") throw new GitFilesystemError("ENOTDIR", path);
     return found;
   };
-  type Found = NonNullable<Awaited<ReturnType<typeof filesystem.lookup>>>;
-  /** What `stat` and `lstat` report for an entry one lookup found. */
-  const describe = async (path: string, found: Found): Promise<GitStat> => {
+  type Found = NonNullable<Awaited<ReturnType<typeof filesystem.stat>>>;
+  /**
+   * What `stat` and `lstat` report for an entry: metadata only, as a native stat is, so checking
+   * a pack or an index entry reads no file bytes.
+   */
+  const describe = (found: Found): GitStat => {
     const link = found.kind === "symlink";
-    const bytes = found.kind === "file" ? await filesystem.readFile(path) : undefined;
     let mode = 0o040755;
-    if (found.kind === "file") mode = 0o100644;
-    if (link) mode = 0o120000;
+    let size = 0;
+    if (found.kind === "file") [mode, size] = [0o100644, found.size];
+    // A link's size is its target's length, as POSIX `lstat` reports it.
+    if (link) [mode, size] = [0o120000, new TextEncoder().encode(found.target ?? "").byteLength];
     return {
       mode,
-      // A link's size is its target's length, as POSIX `lstat` reports it.
-      size: link ? new TextEncoder().encode(found.target).byteLength : (bytes?.byteLength ?? 0),
+      size,
       ino: found.ino,
       mtimeMs: found.mtime,
       ctimeMs: found.ctime,
@@ -100,7 +103,7 @@ export function gitFilesystem(filesystem: Runtime["filesystem"]): GitFilesystem 
     };
   };
   const found = async (path: string) => {
-    const result = await filesystem.lookup(gitPath(path));
+    const result = await filesystem.stat(gitPath(path), { follow: false });
     if (!result) throw new GitFilesystemError("ENOENT", path);
     return result;
   };
@@ -117,13 +120,12 @@ export function gitFilesystem(filesystem: Runtime["filesystem"]): GitFilesystem 
     return file;
   };
   /** POSIX `lstat`: a symbolic link is described itself. */
-  const lstat = async (path: string) => describe(path, await found(path));
+  const lstat = async (path: string) => describe(await found(path));
   /** POSIX `stat`: a symbolic link is followed, and a dangling one is ENOENT. */
   const stat = async (path: string): Promise<GitStat> => {
     const result = await found(path);
-    if (result.kind !== "symlink") return describe(path, result);
-    const target = await realpath(filesystem, path);
-    return describe(target, await found(target));
+    if (result.kind !== "symlink") return describe(result);
+    return describe(await found(await realpath(filesystem, path)));
   };
   return {
     promises: {
