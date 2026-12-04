@@ -163,6 +163,19 @@ export class FilesystemStartupStopError extends AggregateError {
   }
 }
 
+/**
+ * A stop from an event or a settled startup, where nothing can report a throw. One that fails
+ * leaves its Worker in place, so the facade's `stopped` stays false and disposal retries it and
+ * reports that failure.
+ */
+function attemptStop(stop: () => void): void {
+  try {
+    stop();
+  } catch {
+    // Retried, and reported, by disposal.
+  }
+}
+
 /** Stops what a failed startup started; a stop that throws replaces `failure` with proof of it. */
 function stopAfterFailure(failure: unknown, stop: () => void): void {
   try {
@@ -227,19 +240,21 @@ function deriveOpfsWorker(source: WorkerSource | undefined): PageOpfsIo | undefi
   const stop = () => {
     const retiring = worker;
     if (!retiring) return;
+    // Forgotten only once terminated: a stop that throws leaves the Worker for a retry, and
+    // the facade's `stopped` proof false until one succeeds.
+    retiring.terminate();
     worker = undefined;
     retiring.removeEventListener("error", reportLoss);
     retiring.removeEventListener("messageerror", reportLoss);
-    retiring.terminate();
     control.port1.close();
   };
   const reportLoss = () => {
     if (!worker) return;
     control.port1.postMessage("lost");
-    stop();
+    attemptStop(stop);
   };
   control.port1.onmessage = (event: MessageEvent<string>) => {
-    if (event.data === "retire") stop();
+    if (event.data === "retire") attemptStop(stop);
   };
   worker.addEventListener("error", reportLoss);
   worker.addEventListener("messageerror", reportLoss);
@@ -411,6 +426,8 @@ export class SharedFilesystem {
   private disposed = false;
   private sealed = false;
   private workersStopped = false;
+  /** The kernel Worker is terminated: nothing it would answer can arrive. */
+  private kernelStopped = false;
   private fatal: Error | undefined;
   private disposal: Promise<void> | undefined;
 
@@ -487,7 +504,7 @@ export class SharedFilesystem {
     this.startupStep(() => onStartupStage?.("opening"));
     this.readyPromise = ready.then(
       ({ rootBackend }) => {
-        if (rootBackend !== "opfs") opfsIo?.stop();
+        if (opfsIo && rootBackend !== "opfs") attemptStop(opfsIo.stop);
         if (rootBackend) this.descriptor = getVfsDescriptor(rootBackend);
         if (this.disposed) return;
         // Only persistent workspaces take the cross-tab writer lock.
@@ -503,7 +520,7 @@ export class SharedFilesystem {
         const mapped = normalizeError(abandoned ?? err, this.vfs.implementation);
         this.fatal = mapped;
         // A disposal in flight is awaiting the kernel's answer; it stops the Workers itself.
-        if (!this.disposed) this.stopWorkers();
+        if (!this.disposed) attemptStop(() => this.stopWorkers());
         this.transitionState({ status: "failed", error: mapped });
         onStartupStage?.("failed", mapped);
         throw mapped;
@@ -714,7 +731,7 @@ export class SharedFilesystem {
 
   /** Exit a spawned pid the page took over; tracked like a reap, so `drain` joins it. */
   exitSpawned(pid: number): Promise<void> {
-    if (this.workersStopped) return Promise.resolve();
+    if (this.kernelStopped) return Promise.resolve();
     return this.released(this.track(this.host.exitProcess(pid)));
   }
 
@@ -731,7 +748,7 @@ export class SharedFilesystem {
 
   /** Refuse the owner port's later requests, join its admitted ones and reap its pending records. */
   fenceSpawnPort(tag: number): Promise<void> {
-    if (this.workersStopped) return Promise.resolve();
+    if (this.kernelStopped) return Promise.resolve();
     return this.released(this.track(this.host.fenceSpawnPort(tag)));
   }
 
@@ -862,7 +879,7 @@ export class SharedFilesystem {
     this.sealed = true;
     Atomics.store(new Int32Array(this.rootRevocation), 0, 1);
     this.stopWatches();
-    if (!this.workersStopped && !this.ownershipLost) {
+    if (!this.kernelStopped && !this.ownershipLost) {
       void this.host.cancelLockWaits().catch(() => {});
     }
   }
@@ -890,27 +907,39 @@ export class SharedFilesystem {
       await this.joinAdmitted();
       // A failed startup or a lost owner already stopped the kernel Worker.
       if (abandoned) await abandoned;
-      else if (!this.workersStopped) await this.host.dispose();
+      else if (!this.kernelStopped) await this.host.dispose();
     } finally {
-      this.stopWorkers();
-      this.transitionState({ status: "disposed" });
+      try {
+        this.stopWorkers();
+      } finally {
+        this.transitionState({ status: "disposed" });
+      }
     }
   }
 
   private startupPending(): boolean {
-    return this.vfs.persistent && this._state.status === "opening" && !this.workersStopped;
+    return this.vfs.persistent && this._state.status === "opening" && !this.kernelStopped;
   }
 
-  /** The facade created the Workers, so it terminates them, exactly once. */
+  /**
+   * The facade created the Workers, so it terminates them. Each is terminated once; a terminate
+   * that throws is tried again on the next call.
+   */
   private stopWorkers(): void {
     if (this.workersStopped) return;
     try {
       this.opfsIo?.stop();
     } finally {
-      this.kernelWorker.terminate();
+      this.stopKernel();
     }
     // Only once both stopped: `stopped` is the runtime's proof that nothing here maps a lane.
     this.workersStopped = true;
+  }
+
+  private stopKernel(): void {
+    if (this.kernelStopped) return;
+    this.kernelWorker.terminate();
+    this.kernelStopped = true;
   }
 
   /** Whether this facade terminated its kernel and OPFS I/O Workers. */
@@ -934,7 +963,7 @@ export class SharedFilesystem {
       for (const sibling of lanes.values()) wakeVfsLaneLost(sibling);
     }
     this.stopWatches();
-    this.stopWorkers();
+    attemptStop(() => this.stopWorkers());
     // The process owner waits on its own kernel port, which no lane wake reaches.
     for (const lost of Array.from(this.spawnPortLosses)) notifyLost(lost);
     this.spawnPortLosses.clear();

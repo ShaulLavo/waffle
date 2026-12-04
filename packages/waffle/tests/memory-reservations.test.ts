@@ -312,7 +312,7 @@ test("the ledger keeps no reference that would stop a group memory's receipt", a
 });
 
 for (const pending of ["refunded", "exposed"] as const)
-  test(`a native refusal that ${pending} backing awaiting collection explains keeps the cap`, () => {
+  test(`a native refusal while ${pending} backing awaits collection still learns a cap that counts it`, () => {
     // The engine holds 8 pages; the ledger declares 16.
     const platform = bounded(PAGE_BYTES * 16);
     const native = new Set<SharedArrayBuffer>();
@@ -338,15 +338,57 @@ for (const pending of ["refunded", "exposed"] as const)
     const request = () =>
       second.buffer("filesystem-root", { kind: "fixed-buffer", length: bytes(PAGE_BYTES * 5) });
     expect(request).toThrow(SharedMemoryAdmissionError);
+    // The old backing still occupies the engine, so the learned cap counts it.
     expect(second.snapshot()).toMatchObject({
-      effectiveBudgetBytes: PAGE_BYTES * 16,
-      contradictions: [],
+      effectiveBudgetBytes: PAGE_BYTES * 4,
+      contradictions: [
+        {
+          label: "filesystem-root",
+          requestedBytes: PAGE_BYTES * 5,
+          totalChargedBytesAfterRefund: PAGE_BYTES * 4,
+        },
+      ],
     });
-    // The engine reclaims the old backing; the same request now fits.
+    // Once the engine reclaims it, its bytes return below the cap rather than being lost.
     native.delete(old);
     collect(old);
-    expect(request().byteLength).toBe(PAGE_BYTES * 5);
+    expect(
+      second.buffer("filesystem-root", { kind: "fixed-buffer", length: bytes(PAGE_BYTES * 4) })
+        .byteLength,
+    ).toBe(PAGE_BYTES * 4);
   });
+
+test("a control buffer a disposed runtime left awaiting collection does not stop cap learning", () => {
+  const platform = bounded(PAGE_BYTES * 16);
+  const held = { bytes: 0 };
+  const { ledger } = withheldFinalization(platform, {
+    ...allocations,
+    buffer(shape) {
+      if (shape.kind !== "fixed-buffer") return allocations.buffer(shape);
+      if (held.bytes + shape.length > PAGE_BYTES * 8) throw new RangeError("engine limit");
+      held.bytes += shape.length;
+      return allocations.buffer(shape);
+    },
+  });
+  const first = ledger.openRuntime(platform);
+  first.buffer("control", { kind: "fixed-buffer", length: bytes(4096) });
+  first.dispose();
+  const second = ledger.openRuntime(platform);
+  expect(second.snapshot().awaitingReleaseBytes).toBe(4096);
+  expect(() =>
+    second.buffer("filesystem-root", { kind: "fixed-buffer", length: bytes(PAGE_BYTES * 9) }),
+  ).toThrow(SharedMemoryAdmissionError);
+  expect(second.snapshot()).toMatchObject({
+    effectiveBudgetBytes: 4096,
+    contradictions: [
+      {
+        label: "filesystem-root",
+        requestedBytes: PAGE_BYTES * 9,
+        totalChargedBytesAfterRefund: 4096,
+      },
+    ],
+  });
+});
 
 test("guest shared controls have an enforced pre-allocation byte limit", () => {
   const grant = { kind: "bounded" as const, state: new SharedArrayBuffer(8), limit: 12 };

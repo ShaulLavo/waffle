@@ -134,3 +134,41 @@ test("a startup whose Worker cannot be stopped keeps the runtime's charges and t
     process.exit(0);
   `);
 });
+
+for (const failures of [1, Infinity])
+  test(`an OPFS Worker whose ${failures === 1 ? "first stop" : "every stop"} throws is stopped before the runtime lets go`, () => {
+    const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+    runScript(`
+      import assert from "node:assert/strict";
+      let attempts=0;
+      const Native=globalThis.Worker;
+      globalThis.Worker=class extends Native{
+        constructor(source,options){super(source,options);this.waffleName=options?.name}
+        terminate(){
+          if(this.waffleName==="waffle-opfs-io"&&attempts++<${failures === 1 ? 1 : "Infinity"})throw new Error("terminate failed");
+          return super.terminate();
+        }
+      };
+      const {createRuntime}=await import(${url("../runtime.ts")});
+      const {declareSharedMemoryPlatform,bytes}=await import(${url("../memory/index.ts")});
+      const platform=declareSharedMemoryPlatform({kind:"bounded",budgetBytes:bytes(3*1024**3),counts:{fixedBuffer:true,sharedMemory:true,privateMemory:true}});
+      // Bun has no OPFS: startup fails after the kernel retired the OPFS Worker.
+      const runtime=createRuntime({sharedMemory:platform,filesystem:{storage:"opfs"}});
+      await runtime.filesystem.ready().catch(()=>{});
+      await runtime.dispose().catch(()=>{});
+      const ledger=globalThis[Symbol.for("waffle.shared-memory.ledger")];
+      const lanes=Array.from(Reflect.get(ledger,"holders").values()).filter((holder)=>holder.label==="filesystem-root");
+      if (${failures === 1}) {
+        // The stop was retried, and only then were the lanes and the page returned.
+        assert.equal(attempts,2);
+        assert.deepEqual(lanes,[]);
+        createRuntime().dispose();
+        process.exit(0);
+      }
+      assert.ok(attempts>=2);
+      assert.ok(lanes.length>0);
+      assert.ok(lanes.every((holder)=>holder.state==="live"));
+      assert.throws(()=>createRuntime({sharedMemory:platform}),/live page runtime/);
+      process.exit(0);
+    `);
+  });

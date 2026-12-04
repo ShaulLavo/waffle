@@ -1466,15 +1466,18 @@ export class SharedMemoryLedger {
       if (record.runtime === runtime && record.phase !== "awaiting-collection")
         this.failSharedGuest(record);
     const owned = Array.from(this.holders.values()).filter(
-      (holder) =>
-        holder.runtime === runtime && holder.state !== "debt" && holder.scope !== "shared-guest",
+      (holder) => holder.runtime === runtime && holder.scope !== "shared-guest",
     );
-    // A group not retired may still have a member whose native exit is unproven (WebKit can keep
-    // a terminated Worker parked). That Worker may still map anything the runtime posted to it.
+    // A group not retired, or one whose stop failed, may still have a member whose native exit
+    // is unproven (WebKit can keep a terminated Worker parked). That Worker may still map
+    // anything the runtime posted to it.
     const unproven = owned.some(
-      (holder) => holder.label === "memory-group" && (holder.state === "live" || holder.unproven),
+      (holder) =>
+        holder.label === "memory-group" &&
+        (holder.state === "live" || holder.state === "debt" || holder.unproven),
     );
     for (const holder of owned) {
+      if (holder.state === "debt") continue;
       if (holder.scope === "worker") holder.state = "debt";
       else if (refundable(holder, unproven)) this.releaseOwned(holder);
       else holder.state = "awaiting-collection";
@@ -1495,10 +1498,9 @@ export class SharedMemoryLedger {
     const budget = this.effectiveBudget();
     // Preserve the unbounded arena ladder until a bounded contradiction set a page cap.
     if (budget === null) return;
-    // Backing the engine has not reclaimed yet may be all that is in the way: refuse this one
-    // request, but learn no cap from it.
-    if (this.total("awaiting-collection") + this.uncollectedBytes() > 0) return;
-    const totalChargedBytesAfterRefund = this.total();
+    // Backing the engine has not reclaimed yet still occupies it, so it counts toward the cap:
+    // once collected, its bytes return below the cap instead of being lost to it.
+    const totalChargedBytesAfterRefund = this.total() + this.uncollectedBytes();
     this.ceiling = Math.min(budget, totalChargedBytesAfterRefund);
     this.contradictions.push(
       Object.freeze({ label, requestedBytes, totalChargedBytesAfterRefund }),

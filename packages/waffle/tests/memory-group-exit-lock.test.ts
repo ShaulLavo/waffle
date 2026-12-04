@@ -369,8 +369,46 @@ function ledgerGroups(platform: SharedMemoryPlatform = boundedPlatform) {
       .snapshot()
       .holders.filter((holder) => holder.label === "memory-group")
       .map((holder) => holder.state);
-  return { runtime, groups, collect, groupCharges };
+  /**
+   * Every charge the ledger still holds, by label, as a later runtime on the page sees it.
+   * Control buffers always wait for their receipts, so they are left out.
+   */
+  const charges = () =>
+    ledger
+      .openRuntime(platform)
+      .snapshot()
+      .holders.map((holder) => holder.label)
+      .filter((label) => label !== "control")
+      .toSorted();
+  return { runtime, groups, collect, groupCharges, charges };
 }
+
+test("a reservation aborted before launch leaves its group's backing and the runtime refundable", () => {
+  const { runtime, groups, charges } = ledgerGroups();
+  runtime.arenas.create(null);
+  const lane = runtime.buffer("filesystem-root", {
+    kind: "fixed-buffer",
+    length: bytes(PAGE_BYTES),
+  });
+  // A spawn that fails between the group reservation and its Worker: nothing mapped the backing.
+  groups.admit(1, "d", "new").abort();
+  expect(groups.snapshot()).toEqual([]);
+  runtime.dispose();
+  expect(charges()).toEqual([]);
+  expect(lane.byteLength).toBe(PAGE_BYTES);
+});
+
+test("a group whose member stop failed keeps every lane and arena charged through disposal", () => {
+  const { runtime, groups, charges } = ledgerGroups();
+  runtime.arenas.create(null);
+  runtime.buffer("filesystem-root", { kind: "fixed-buffer", length: bytes(PAGE_BYTES) });
+  const only = groups.admit(1, "d", "new");
+  only.launch().request.port.close();
+  // Its Worker's terminate threw: the group's backing is debt, and that Worker may map anything.
+  only.failed();
+  runtime.dispose();
+  expect(charges()).toEqual(["filesystem-root", "memory-group", "request-arena"]);
+});
 
 for (const proven of [true, false])
   test(`disposal ${proven ? "returns" : "keeps"} an idle group's backing when its member ${proven ? "proved" : "never proved"} its exit`, () => {

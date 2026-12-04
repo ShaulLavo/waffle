@@ -941,7 +941,8 @@ export class MemoryGroupOwner {
     }
     member.chunks.length = 0;
     if (exit) this.awaitExit(member.exitLock!, exit);
-    else this.unmapProven = false;
+    // Only a launched member's Worker ever mapped the backing; an aborted reservation had none.
+    else if (member.reply) this.unmapProven = false;
     this.clearWatches(member.index);
     member.port?.close();
     member.port = undefined;
