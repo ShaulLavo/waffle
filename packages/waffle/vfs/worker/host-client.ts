@@ -45,6 +45,12 @@ interface PendingRequest {
   readonly onPart: ((value: unknown) => void) | undefined;
 }
 
+class MountTableChangedError extends Error {
+  constructor(readonly original: Error) {
+    super(original.message);
+  }
+}
+
 /**
  * Page-side async client for `VfsKernelWorker` (never blocks UI thread, owns no FS tree).
  */
@@ -83,7 +89,8 @@ export class VfsWorkerHostClient {
         entry.resolve(msg.result);
         return;
       }
-      entry.reject(decodeWorkerError(msg));
+      const error = decodeWorkerError(msg);
+      entry.reject(msg.mountTableChanged ? new MountTableChangedError(error) : error);
     };
     this.worker.onerror = (event: ErrorEvent) => {
       this.fail(new VfsOwnerLostError(event.message || "VFS Kernel Worker crashed"));
@@ -529,10 +536,10 @@ export class VfsWorkerHostClient {
   private async mountCall(body: MountMutation): Promise<MountInfo | void> {
     const mounts = await this.callPaged<MountInfo[]>(body, appendPage).catch(
       async (error: unknown) => {
-        if (body.type === "mountRemove" || error instanceof ReplySendError) {
+        if (error instanceof MountTableChangedError || error instanceof ReplySendError) {
           await this.refreshMountTable();
         }
-        throw error;
+        throw error instanceof MountTableChangedError ? error.original : error;
       },
     );
     const value = body.type === "mountRemove" ? undefined : mounts.shift();
@@ -544,9 +551,10 @@ export class VfsWorkerHostClient {
     try {
       this.mountTable = await this.callPaged<MountInfo[]>({ type: "mountList" }, appendPage);
     } catch {
-      if (!this.disposed) {
-        this.fail(new VfsOwnerLostError("Could not reconcile the filesystem worker mount table"));
-      }
+      if (this.disposed) return;
+      isolate(() =>
+        this.fail(new VfsOwnerLostError("Could not reconcile the filesystem worker mount table")),
+      );
     }
   }
 
