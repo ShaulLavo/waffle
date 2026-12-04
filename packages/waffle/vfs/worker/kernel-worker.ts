@@ -52,7 +52,7 @@ import {
   rejectLegacyIndexedDbWorkspace,
   rejectLegacyOpfsWorkspace,
 } from "./legacy-format.js";
-import { diskTarget, lockWorkspaceDisk } from "./disk-open.js";
+import { diskTarget, diskWorkspaceId, lockWorkspaceDisk } from "./disk-open.js";
 import { lookupPath, readlinkPath } from "./path-metadata.js";
 import { formatErrorResponse, postPageReply, type HandledRequest } from "./page-replies.js";
 import {
@@ -78,8 +78,6 @@ import {
 
 const DEFAULT_TMPFS_BUDGET_BYTES = 512 * 1024 * 1024;
 const MAX_WRITE_SYMLINK_HOPS = 40;
-const MAX_WORKSPACE_ID_BYTES = 1024;
-const workspaceIdEncoder = new TextEncoder();
 const HOST_CREATE_CALLER: CallerContext = {
   uid: DEFAULT_GUEST_UID,
   gid: DEFAULT_GUEST_GID,
@@ -591,18 +589,37 @@ export class VfsKernelWorkerHost {
     const driver = this.engine.getDriverForMount(mountId);
     const mounted = this.mountedDisks.find((disk) => disk.driver === driver);
     const commit = mounted ? () => mounted.driver.sync(0n).then(() => {}) : undefined;
-    await this.engine.unmount(mountId, {
+    const unmounting = this.engine.unmount(mountId, {
       detach,
       ...(commit ? { beforeDriverRelease: commit } : {}),
     });
-    if (!mounted || this.isMounted(mounted.driver)) return;
-    this.mountedDisks.splice(this.mountedDisks.indexOf(mounted), 1);
-    const retired = mounted.driver
-      .whenReleased()
-      .then(() => mounted.closeDisk())
-      .finally(() => this.retiringDisks.delete(mounted));
-    this.retiringDisks.set(mounted, retired);
-    if (!detach && mounted.driver.isReleased) return retired;
+    if (!mounted) return unmounting;
+    return unmounting.then(
+      () => this.retireUnmountedDisk(mounted, !detach),
+      async (error: unknown) => {
+        // The mount can disappear before the driver's close reports its error.
+        await this.retireUnmountedDisk(mounted, true).catch(() => {});
+        throw error;
+      },
+    );
+  }
+
+  private async retireUnmountedDisk(
+    mounted: MountedDiskHandle,
+    waitForClose: boolean,
+  ): Promise<void> {
+    let retired = this.retiringDisks.get(mounted);
+    if (!retired) {
+      const index = this.mountedDisks.indexOf(mounted);
+      if (index === -1 || this.isMounted(mounted.driver)) return;
+      this.mountedDisks.splice(index, 1);
+      retired = mounted.driver
+        .whenReleased()
+        .then(() => mounted.closeDisk())
+        .finally(() => this.retiringDisks.delete(mounted));
+      this.retiringDisks.set(mounted, retired);
+    }
+    if (waitForClose && mounted.driver.isReleased) return retired;
     void retired.catch(() => {});
   }
 
@@ -745,7 +762,7 @@ export class VfsKernelWorkerHost {
       // The page's OPFS I/O Worker serves only a root whose storage resolved to OPFS.
       if (target.backend !== "opfs") {
         spec.opfsPort?.close();
-        spec.opfsLost?.close();
+        spec.opfsControl?.close();
       }
       opened =
         target.backend === "indexeddb"
@@ -872,16 +889,20 @@ export class VfsKernelWorkerHost {
     };
     io.worker?.addEventListener("error", onLost);
     io.worker?.addEventListener("messageerror", onLost);
-    // The page reports its own I/O Worker's failure here, including one queued before this mount
-    // chose OPFS.
-    if (io.port === spec.opfsPort && spec.opfsLost) spec.opfsLost.onmessage = onLost;
+    const control = spec.opfsControl;
+    if (control) control.onmessage = onLost;
     const close = async () => {
       try {
         await disk?.close();
       } finally {
         io.port.close();
-        spec.opfsLost?.close();
         this.retireIoWorker(io.worker);
+        // The next opener acquires the physical metadata lease before it can use the volume.
+        try {
+          control?.postMessage("retire");
+        } finally {
+          control?.close();
+        }
       }
     };
     try {
@@ -928,7 +949,8 @@ export class VfsKernelWorkerHost {
   private retireIoWorker(worker: Worker | undefined): void {
     if (!worker) return;
     const index = this.ioWorkers.indexOf(worker);
-    if (index >= 0) this.ioWorkers.splice(index, 1);
+    if (index === -1) return;
+    this.ioWorkers.splice(index, 1);
     worker.terminate();
   }
 
@@ -1645,20 +1667,6 @@ function ok(
   const response = { id, ok: true, result } as const;
   if (!onUndelivered) return { response };
   return { response, settle: (delivered) => (delivered ? undefined : onUndelivered()) };
-}
-
-function diskWorkspaceId(spec: KernelWorkerMountConfig): string {
-  const id = spec.workspace ?? "waffle-workspace";
-  if (
-    id.length > MAX_WORKSPACE_ID_BYTES ||
-    workspaceIdEncoder.encode(id).byteLength > MAX_WORKSPACE_ID_BYTES
-  ) {
-    throw new VfsErrnoError(
-      Errno.ENAMETOOLONG,
-      `Workspace ID exceeds ${MAX_WORKSPACE_ID_BYTES} UTF-8 bytes`,
-    );
-  }
-  return id;
 }
 
 function defaultMounts(): readonly KernelWorkerMountConfig[] {

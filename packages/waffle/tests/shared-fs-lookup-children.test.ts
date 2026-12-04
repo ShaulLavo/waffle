@@ -81,6 +81,39 @@ test("a directory listing gives each child its own ino, mtime and ctime", async 
 
 const RAW_FF = decodePathBytes(Uint8Array.of(0xff));
 
+test("startup mounts preserve byte paths alongside string paths", async () => {
+  const encoder = new TextEncoder();
+  const rawPath = `/mnt/a${RAW_FF}`;
+  const page = new SharedFilesystem({
+    storage: "memory",
+    worker: workerUrl,
+    mounts: [
+      { at: "/", type: "tmpfs", rootMode: 0o755 },
+      {
+        at: Uint8Array.of(...encoder.encode("/mnt/a"), 0xff),
+        type: "tmpfs",
+        rootMode: 0o755,
+        createMountPoint: true,
+      },
+      { at: encoder.encode("/mnt/café"), type: "tmpfs", rootMode: 0o755, createMountPoint: true },
+      { at: "/mnt/a�", type: "tmpfs", rootMode: 0o755, createMountPoint: true },
+    ],
+  });
+  try {
+    await page.ready();
+    const paths = [rawPath, "/mnt/café", "/mnt/a�"];
+    for (const [index, path] of paths.entries()) {
+      await page.writeFile(`${path}/marker`, encoder.encode(String(index)));
+    }
+    for (const [index, path] of paths.entries()) {
+      expect(await page.readText(`${path}/marker`)).toBe(String(index));
+    }
+    expect(page.mounts.list().map(({ at }) => decodePathBytes(at))).toEqual(["/"].concat(paths));
+  } finally {
+    await page.dispose();
+  }
+});
+
 test.each([
   ["a leading BOM", "link", "\uFEFFlink"],
   ["invalid UTF-8", "\uFFFD", RAW_FF],

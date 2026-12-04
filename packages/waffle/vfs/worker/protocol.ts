@@ -35,10 +35,10 @@ export interface KernelWorkerMountConfig {
   readonly nodev?: boolean;
   readonly opfsPort?: MessagePort;
   /**
-   * The page posts here when the OPFS I/O Worker behind `opfsPort` fails. Only a disk opened over
-   * `opfsPort` reads it, so a mount that resolved to IndexedDB never depends on that Worker.
+   * Loss reports from the page and retirement requests for the Worker behind `opfsPort`.
+   * Only a disk opened over `opfsPort` uses it.
    */
-  readonly opfsLost?: MessagePort;
+  readonly opfsControl?: MessagePort;
 }
 
 export interface KernelWorkerInitConfig {

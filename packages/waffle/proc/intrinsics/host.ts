@@ -12,6 +12,23 @@ import {
 export { MessageChannelConstructor } from "./channels.ts";
 
 const noArguments: readonly unknown[] = [];
+const hostRealm = globalThis;
+const nativeClone = hostRealm.structuredClone;
+export function cloneStructured<T>(value: T): T {
+  return apply(nativeClone<T>, hostRealm, [value]);
+}
+const portPrototype = globalThis.MessagePort?.prototype;
+const nativePortPostMessage = portPrototype?.postMessage;
+const nativePortClose = portPrototype?.close;
+
+export function postPortMessage(receiver: MessagePort, message: unknown): void {
+  apply(nativePortPostMessage!, receiver, [message]);
+}
+
+export function closePort(receiver: MessagePort): void {
+  apply(nativePortClose!, receiver, []);
+}
+
 export const atomicsOr = Atomics.or;
 export const atomicsWaitAsync = (
   Atomics as unknown as {

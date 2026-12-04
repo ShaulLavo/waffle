@@ -10,6 +10,7 @@ import {
   type Body,
 } from "../../testing/page-runner/protocol.js";
 import { storageInventory } from "../../testing/page-runner/storage-host.js";
+import { opfsStorageTests, storageTests } from "../../testing/storage-browser.js";
 const first = "indexeddb: first",
   second = "opfs: second";
 function fixture() {
@@ -46,16 +47,20 @@ function passed() {
   f.send({ kind: "case-end", caseId: first, status: "pass" });
   return f;
 }
-test("inventory comes from both factories and preserves all required cases under filtering", () => {
+test("inventory includes each case reported by both storage factories", () => {
+  const worker = "/fs-worker.js";
+  const indexeddb = storageTests(worker).map(({ label }) => label);
+  const opfs = opfsStorageTests(worker).map(({ label }) => label);
+  expect(indexeddb.length).toBeGreaterThan(0);
+  expect(opfs).toContain(
+    "OPFS root starts through native channels after MessageChannel is replaced",
+  );
+
+  const required = listIds({ indexeddb, opfs });
   const inventory = storageInventory();
-  expect(inventory.filter((item) => item.backend === "indexeddb")).toHaveLength(3);
-  expect(inventory.filter((item) => item.backend === "opfs")).toHaveLength(4);
-  expect(() =>
-    exactInventory(
-      inventory.map((item) => item.id),
-      inventory.slice(1).map((item) => item.id),
-    ),
-  ).toThrow();
+  expect(inventory.map(({ id }) => id)).toEqual(required);
+  expect(inventory.map(({ backend, label }) => `${backend}: ${label}`)).toEqual(required);
+  expect(() => exactInventory(required, required.slice(1))).toThrow();
   expect(() => exactInventory([first, second], [first, first])).toThrow();
 });
 test("list arrays and fulfilled Worker answer are checked rather than relabelled", () => {
