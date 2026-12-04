@@ -266,7 +266,11 @@ export class IndexedDbExtentDisk implements ExtentDisk {
 
   private readonly db: IDBDatabase;
   private readonly create: boolean;
-  /** The open's cancellation, which also cancels the claim that completes the open. */
+  /**
+   * The open's cancellation, which also cancels the claim that completes the open. A claim
+   * cancelled before IndexedDB commits rolls back. One cancelled while the commit is landing may
+   * still store its epoch; no session holds that epoch, and the next owner's claim fences it.
+   */
   private readonly openSignal: AbortSignal | undefined;
   /** The epoch this session claimed; 0 until `claimOwnership()`, matching no durable epoch. */
   private ownerEpoch = 0;
@@ -630,9 +634,15 @@ function ownerControl(
     (store, setResult, abortWith) => {
       // `getAll` tells an absent key ([]) from a stored `undefined` ([undefined]); `get` cannot.
       const req = store.getAll(["ctrl", "epoch"]);
-      req.onsuccess = () => {
+      const slotsReq = store.getAllKeys(IDBKeyRange.bound(["meta", 0], ["meta", 1]));
+      // Requests in one transaction complete in order, so the control row is in by now.
+      slotsReq.onsuccess = () => {
         const rows = req.result as unknown[];
         const stored = rows.length > 0 ? { value: rows[0] } : undefined;
+        if (!stored && slotsReq.result.length > 0) {
+          abortWith(lostControlRecord());
+          return;
+        }
         advanceOwnerEpoch(store, stored, create, claim, setResult, abortWith);
       };
     },
@@ -680,6 +690,17 @@ function refuseNewerSchema(record: unknown): void {
   } catch (error) {
     if (error instanceof CorruptDiskError && error.code === "UNSUPPORTED_FORMAT") throw error;
   }
+}
+
+/**
+ * Superblock slots without a control record: every root publish runs under a claimed epoch, so
+ * the record is gone, and claiming epoch 1 again would let an earlier owner's writes through.
+ */
+function lostControlRecord(): CorruptDiskError {
+  return new CorruptDiskError(
+    "CORRUPT_DISK",
+    "IndexedDB volume has superblock slots but no ownership control record",
+  );
 }
 
 /** A stored record, present even when the value stored under its key is `undefined`. */

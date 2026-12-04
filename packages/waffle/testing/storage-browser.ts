@@ -19,6 +19,7 @@ import { Errno, isVfsErrnoError } from "../vfs/errno.js";
 import type { RootedFilesystem } from "../vfs/public/types.js";
 import { VfsError } from "../vfs/runtime-bridge.js";
 import { BLOCK_SIZE } from "../vfs/types.js";
+import { legacyOpfsDirectoryName } from "../vfs/worker/legacy-format.js";
 import { applyDiskRecords, type DiskRecord } from "./indexeddb-disk-records.js";
 import {
   opfsVolumeDirectory,
@@ -681,7 +682,49 @@ function controlRecordCases(): readonly WorkspaceCase[] {
   }));
 }
 
+/** The names in an OPFS directory, sorted, with a trailing slash on directories. */
+async function entryNames(dir: FileSystemDirectoryHandle): Promise<string[]> {
+  const names: string[] = [];
+  for await (const [name, handle] of dir as unknown as AsyncIterable<[string, FileSystemHandle]>) {
+    names.push(handle.kind === "directory" ? `${name}/` : name);
+  }
+  return names.sort();
+}
+
 const workspaceCases: readonly WorkspaceCase[] = [
+  {
+    label: "reports a diskfs meta entry of the wrong kind beside a legacy layout as an I/O error",
+    workspaces: 1,
+    backends: ["opfs"],
+    async run(open, _physical, workspace) {
+      const first = await open(0);
+      await first.writeFile("/kept.txt", "kept");
+      await first.dispose();
+      const name = workspace(0);
+      const volume = await opfsVolumeDirectory(name);
+      check(volume, `No OPFS volume for ${name}`);
+      // The volume's `meta` lease becomes a directory; its extents stay.
+      await volume.removeEntry("meta");
+      await volume.getDirectoryHandle("meta", { create: true });
+      const legacyName = legacyOpfsDirectoryName(name);
+      try {
+        const root = await navigator.storage.getDirectory();
+        const legacy = await root.getDirectoryHandle(legacyName, { create: true });
+        await legacy.getDirectoryHandle("metadata", { create: true });
+        const before = await entryNames(volume);
+        const refused: unknown = await open(0).then(
+          (filesystem) => filesystem.dispose().then(() => undefined),
+          (error: unknown) => error,
+        );
+        check(refused !== undefined, "A volume with a directory for meta mounted");
+        expectCorrupt('OPFS entry "meta" is not a file')(refused);
+        const after = await entryNames(volume);
+        check(after.join() === before.join(), `The refusal changed the volume: ${after.join()}`);
+      } finally {
+        await removeOpfsDirectoryEntry(legacyName);
+      }
+    },
+  },
   {
     label: "reports UNSUPPORTED_FORMAT when opening a future diskfs format",
     workspaces: 1,
@@ -826,6 +869,24 @@ const workspaceCases: readonly WorkspaceCase[] = [
       const name = workspace(0);
       await writeDiskRecords(name, [[META_KEYS[0]!, new Uint8Array(16)]], [META_KEYS[1]!]);
       await expectRefusedUnchanged(open, name, [EPOCH_KEY, ...META_KEYS]);
+    },
+  },
+  {
+    label: "refuses a volume whose control record is gone instead of restarting its epoch",
+    workspaces: 1,
+    backends: ["indexeddb"],
+    async run(open, _physical, workspace) {
+      const first = await open(0);
+      await first.writeFile("/kept.txt", "kept");
+      await first.dispose();
+      const name = workspace(0);
+      await writeDiskRecords(name, [], [EPOCH_KEY]);
+      await expectRefusedUnchanged(
+        open,
+        name,
+        [EPOCH_KEY, ...META_KEYS],
+        expectCorrupt("IndexedDB volume has superblock slots but no ownership control record"),
+      );
     },
   },
   {

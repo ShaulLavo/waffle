@@ -59,6 +59,17 @@ export class DiskInodeCache {
     this.op = undefined;
   }
 
+  /**
+   * An op nested in the in-flight one rolled back. The overlay mixes the outer op's writes, which
+   * stand, with the nested op's, which do not; stop tracking it as if it had overflowed. The
+   * published inodes stay, since neither op touched them.
+   */
+  forgetOpWrites(): void {
+    if (!this.op) return;
+    this.opOverflowed = true;
+    this.op.clear();
+  }
+
   remember(node: DiskInode): void {
     if (this.op) {
       this.noteOpWrite(node.ino, { ...node });
