@@ -25,6 +25,7 @@ export class PlaywrightDriver implements Driver {
   private readonly pages = new Map<string, Page>();
   private readonly evaluations = new Set<Promise<unknown>>();
   private stopping: Promise<DriverCleanup> | undefined;
+  protected readonly contextPersistence: "persistent" | "ephemeral" = "persistent";
   uncertain = false;
   constructor(
     private readonly engine: keyof typeof engines,
@@ -36,10 +37,7 @@ export class PlaywrightDriver implements Driver {
     // The host already added its own scratch directory below the supervised root.
     // Give the browser a sibling, not another nested layer in its socket-path budget.
     await this.lifecycle.init(dirname(this.scratch));
-    const profile = await this.lifecycle.directory(this.lifecycle.scratch, "p-");
-    this.context = await (this.launchArgs === undefined
-      ? this.lifecycle.persistent(this.engine, profile)
-      : this.lifecycle.persistent(this.engine, profile, this.launchArgs));
+    this.context = await this.createContext();
     this.page = this.context.pages()[0] ?? (await this.context.newPage());
     this.pages.set("root", this.page);
     this.page.on("console", (message) => {
@@ -49,6 +47,16 @@ export class PlaywrightDriver implements Driver {
     this.page.on("requestfailed", (request) =>
       console.error("Local runner request failed", request.url(), request.failure()),
     );
+  }
+  private async createContext(): Promise<BrowserContext> {
+    if (this.contextPersistence === "ephemeral") {
+      const browser = await this.lifecycle.launch(this.engine);
+      return browser.newContext();
+    }
+    const profile = await this.lifecycle.directory(this.lifecycle.scratch, "p-");
+    return this.launchArgs === undefined
+      ? this.lifecycle.persistent(this.engine, profile)
+      : this.lifecycle.persistent(this.engine, profile, this.launchArgs);
   }
   private readonly observedWindows = new Map<string, string>();
   private readonly observations = new Map<string, DriverObservation>();
