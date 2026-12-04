@@ -1,53 +1,20 @@
 import { fileURLToPath } from "node:url";
-import { afterEach, expect, test } from "bun:test";
+import { expect, test } from "bun:test";
 import { SharedFilesystem } from "../browser/shared-fs.js";
-import { createRuntime, type Runtime } from "../index.js";
+import { createRuntime } from "../index.js";
 import { WORKSPACE_CATALOG_NAME } from "../vfs/diskfs/workspace-catalog.js";
 import { Errno } from "../vfs/errno.js";
 import { createBrowserWorkspacesApi } from "../workspaces.js";
 import {
-  installFakeBrowserStorage,
-  type FakeBrowserStorage,
-  type FakeIndexedDb,
-} from "./fixtures/fake-browser-storage.js";
+  catalogMountHarness,
+  diskMount,
+  rejection,
+  volumeName,
+} from "./fixtures/catalog-mount-harness.js";
+import type { FakeIndexedDb } from "./fixtures/fake-browser-storage.js";
 import { kernelWorkerClass } from "./fixtures/runtime-kernel-worker.js";
 
-const cleanup: (() => unknown)[] = [];
-afterEach(async () => {
-  for (const stop of cleanup.splice(0).reverse())
-    await Promise.resolve()
-      .then(stop)
-      .catch(() => {});
-});
-
-function withBrowserStorage(): FakeBrowserStorage {
-  const storage = installFakeBrowserStorage();
-  cleanup.push(() => storage.restore());
-  return storage;
-}
-
-// Settle through `.then`: Bun's `expect(promise).rejects` does not pump Worker replies.
-function rejection(promise: Promise<unknown>): Promise<unknown> {
-  return promise.then(
-    () => new Error("expected a rejection"),
-    (error: unknown) => error,
-  );
-}
-
-function memoryRuntime(): Runtime {
-  const Kernel = kernelWorkerClass();
-  const runtime = createRuntime({
-    filesystem: { storage: "memory" },
-    workers: { fs: () => new Kernel() as unknown as Worker },
-  });
-  cleanup.push(() => runtime.dispose());
-  return runtime;
-}
-
-const diskMount = (workspace: string, at = "/mnt") =>
-  ({ at, type: "diskfs", workspace, createMountPoint: true }) as const;
-
-const volumeName = (id: string): string => `waffle-diskfs-${id}`;
+const { cleanup, withBrowserStorage, memoryRuntime } = catalogMountHarness();
 
 test.each(["unknown", "busy"])(
   "a failed %s mount leaves no directories after reopen",

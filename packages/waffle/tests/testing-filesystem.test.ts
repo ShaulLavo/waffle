@@ -1,4 +1,5 @@
-import { expect, test } from "bun:test";
+import { expect, setDefaultTimeout, test } from "bun:test";
+import { collectGarbage } from "./collect-garbage.ts";
 import { execFileSync } from "node:child_process";
 import { join, resolve } from "node:path";
 import type { RootedFilesystem } from "@waffle-os/runtime";
@@ -8,6 +9,9 @@ import {
   type TestFilesystemOptions,
 } from "@waffle-os/runtime/testing/filesystem";
 import { VfsKernelWorkerHost } from "../vfs/worker/kernel-worker.ts";
+
+// Above collectGarbage's 10 s hang cap, so it, not Bun's 5 s default, decides a failure.
+setDefaultTimeout(30_000);
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -235,15 +239,6 @@ async function withKernelRef<T>(create: () => Promise<T>): Promise<[T, WeakRef<o
   }
 }
 
-async function collected(ref: WeakRef<object>): Promise<boolean> {
-  // A hang cap, not a timing: collection usually lands on the first pass.
-  for (let pass = 0; pass < 100 && ref.deref() !== undefined; pass++) {
-    await new Promise((resolve) => setTimeout(resolve, 10));
-    Bun.gc(true);
-  }
-  return ref.deref() === undefined;
-}
-
 for (const storage of ["memory", "disk"] as const) {
   test(`a disposed ${storage} fixture the caller still holds frees its kernel`, async () => {
     const [fs, kernel] = await withKernelRef(() => createTestFilesystem({ storage }));
@@ -252,7 +247,7 @@ for (const storage of ["memory", "disk"] as const) {
     await file.write(new Uint8Array(4 * 1024 * 1024));
     await fs.dispose();
 
-    expect(await collected(kernel)).toBe(true);
+    expect(await collectGarbage(() => kernel.deref() === undefined)).toBe(true);
     // The fixture and its handles stay reachable, and refuse calls as before.
     expect(await errnoOf(root.stat("."))).toBe(EBADF);
     expect(await errnoOf(fs.sync())).toBe(EBADF);
