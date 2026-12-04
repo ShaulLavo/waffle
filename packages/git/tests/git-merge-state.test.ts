@@ -287,6 +287,36 @@ function commentStringSet(dir: string) {
 }
 
 /** `diverged` with each `core.<key>` comment setting written in order. */
+/**
+ * `edit`, a branch off `main` that edits `f`, and `main` then adding `m`, so merging `edit` is a
+ * clean merge of diverged branches; with something at `.git/AUTO_MERGE`: a file inside, or only
+ * empty directories.
+ */
+function autoMergeBlocked(empty: boolean) {
+  return (dir: string) => {
+    const git = diverged(dir);
+    git("checkout", "-q", "-b", "edit");
+    writeFileSync(join(dir, "f"), "edited\n");
+    git("commit", "-q", "-am", "edit");
+    git("checkout", "-q", "main");
+    writeFileSync(join(dir, "m"), "m\n");
+    git("add", "m");
+    git("commit", "-q", "-m", "m");
+    mkdirSync(join(dir, ".git/AUTO_MERGE/inner"), { recursive: true });
+    if (!empty) writeFileSync(join(dir, ".git/AUTO_MERGE/inner/x"), "x\n");
+  };
+}
+
+/** `setup`, with `ORIG_HEAD` a symbolic ref to the branch `saved`. */
+function symbolicOrigHead(setup: (dir: string) => unknown) {
+  return (dir: string) => {
+    setup(dir);
+    const git = nativeIn(dir);
+    git("branch", "saved", "side");
+    git("symbolic-ref", "ORIG_HEAD", "refs/heads/saved");
+  };
+}
+
 function commentSettings(...settings: [string, string][]) {
   return (dir: string) => {
     const git = diverged(dir);
@@ -349,7 +379,8 @@ function worktreeFiles(dir: string) {
     const path = join(entry.parentPath, entry.name);
     const name = path.slice(dir.length + 1);
     if (name === ".git" || name.startsWith(".git/")) continue;
-    if (entry.isSymbolicLink()) files[name] = `-> ${readlinkSync(path)}`;
+    // A link's target as bytes, one character each, so a byte that is not UTF-8 shows.
+    if (entry.isSymbolicLink()) files[name] = `-> ${readlinkSync(path, "buffer").toString("latin1")}`;
     else if (entry.isFile())
       files[name] = `${lstatSync(path).mode & 0o111 ? "x " : ""}${readFileSync(path, "utf8")}`;
   }
@@ -640,6 +671,15 @@ const cases: [string, (dir: string) => void, string[][]][] = [
   ["core.commentChar set after core.commentString", commentSettings(["commentString", "//"], ["commentChar", ";"]), [["merge", "side"]]],
   ["core.commentString set after core.commentChar", commentSettings(["commentChar", ";"], ["commentString", "//"]), [["merge", "side"]]],
   ["an empty core.commentString", commentSettings(["commentString", ""]), [["merge", "side"], ["merge", "--quit"]]],
+  [
+    "a non-empty directory where AUTO_MERGE goes",
+    autoMergeBlocked(false),
+    [["merge", "side"], ["merge", "-m", "joined", "edit"]],
+  ],
+  ["empty directories where AUTO_MERGE goes", autoMergeBlocked(true), [["merge", "-m", "joined", "edit"]]],
+  ["a symbolic ORIG_HEAD", symbolicOrigHead(diverged), [["merge", "ahead"], ["merge", "-m", "joined", "twin"]]],
+  ["a symbolic ORIG_HEAD during an abort", symbolicOrigHead(conflicted), [["merge", "--abort"]]],
+  ["a symbolic ORIG_HEAD during a stash", symbolicOrigHead(edited), [["stash", "push"]]],
 ];
 
 /**
@@ -813,23 +853,6 @@ for (const argvs of [
       assert.deepEqual(stashRecord(ours), stashRecord(theirs));
       assert.deepEqual(state(ours), state(theirs));
     }));
-
-/**
- * Native `stash apply --index` resets the index to HEAD before its merge, which then refuses
- * every staged path. Waffle refuses the same way, with native's message and exit status, but
- * leaves the index as it was, where native has unstaged those paths.
- */
-test("stash apply --index beside staged work refuses as native Git does and keeps the index", () =>
-  inScratch(async (scratch) => {
-    const { ours, theirs } = copies(scratch, stagedBesideStash);
-    const before = state(ours);
-    const actual = await waffleIn(ours)("stash", "apply", "--index");
-    const expected = spawnSync("git", ["stash", "apply", "--index"], { cwd: theirs, env: environment, encoding: "utf8" });
-    assert.equal(actual.status, expected.status);
-    assert.equal(actual.stderr, expected.stderr);
-    assert.deepEqual(state(ours).tree, state(theirs).tree);
-    assert.deepEqual(state(ours), before);
-  }));
 
 /** `u` committed and stashed twice, then edited again when `merge --autostash side` stops on a
  * conflict: a stash reflog of two lines and an autostash to save. */
@@ -1051,21 +1074,84 @@ function stashWithUntracked(dir: string) {
   git("stash", "-q", "-u");
 }
 
+/** `setup`, then `change` run in the repository: local work made after the stash. */
+function then(setup: (dir: string) => unknown, change: (dir: string) => void) {
+  return (dir: string) => {
+    setup(dir);
+    change(dir);
+  };
+}
+
+/** `stashWithStaged`, then a file `n` where the stash adds one; ignored when `ignore` is set. */
+function localNew(ignore: boolean) {
+  return then(stashWithStaged, (dir) => {
+    writeFileSync(join(dir, "n"), "n local\n");
+    if (ignore) writeFileSync(join(dir, ".git/info/exclude"), "n\n");
+  });
+}
+
+/** `stashWithStaged`, then `u`, which the stash edits, made executable. */
+const executableU = then(stashWithStaged, (dir) => chmodSync(join(dir, "u"), 0o755));
+
+/** A stashed new link `l` whose target has a byte that is not UTF-8. */
+function stashedRawLink(dir: string) {
+  const git = diverged(dir);
+  symlinkSync(Buffer.from("t\xff", "latin1"), join(dir, "l"));
+  git("add", "l");
+  git("stash", "-q");
+}
+
+/** `stashWithStaged` with something at `.git/AUTO_MERGE`: a file inside, or empty directories. */
+function autoMergeDirectory(empty: boolean) {
+  return then(stashWithStaged, (dir) => {
+    mkdirSync(join(dir, ".git/AUTO_MERGE/inner"), { recursive: true });
+    if (!empty) writeFileSync(join(dir, ".git/AUTO_MERGE/inner/x"), "x\n");
+  });
+}
+
+/** `stashWithStaged`, then `ahead` merged with `--no-ff --no-commit`: `g` staged, MERGE_HEAD set. */
+const mergingOverStash = then(stashWithStaged, (dir) =>
+  nativeIn(dir)("merge", "-q", "--no-ff", "--no-commit", "ahead"),
+);
+
 /**
- * Native's merge cannot take `AUTO_MERGE.lock`, so `stash apply` and `pop` fail with exit 128
- * before the index is written: the stash's work tree is in place, its new file `n` untracked,
- * its untracked `q` restored, and `pop` keeps the entry. Native prints `git status` on stdout,
- * which Waffle does not, so stdout is compared only for `pop`'s last line.
+ * `stash apply` and `pop` that fail, or leave the stash's work tree without its index, compared
+ * with native Git. Native refuses local work the merge would overwrite with exit 128, restores
+ * the untracked files and keeps a popped entry. A merge that cannot update `AUTO_MERGE` (another
+ * command's lock, a directory in its place) leaves the merged work tree with the index rolled
+ * back. `--index` first resets the index to HEAD, which ends a merge in progress. Native prints
+ * `git status` on stdout, which Waffle does not, so stdout is compared only for `pop`'s last line.
  */
-for (const [setup, argv] of [
-  [stashWithStaged, ["stash", "pop"]],
-  [stashWithStaged, ["stash", "apply"]],
-  [stashWithStaged, ["stash", "pop", "--index"]],
-  [stashWithUntracked, ["stash", "apply"]],
-] as const)
-  test(`git ${argv.join(" ")} with AUTO_MERGE locked leaves what native Git leaves${setup === stashWithUntracked ? ", with untracked files" : ""}`, () =>
+const applies: [string, (dir: string) => unknown, string[]][] = [
+  ["AUTO_MERGE locked", locked("AUTO_MERGE", stashWithStaged), ["stash", "pop"]],
+  ["AUTO_MERGE locked", locked("AUTO_MERGE", stashWithStaged), ["stash", "apply"]],
+  ["AUTO_MERGE locked", locked("AUTO_MERGE", stashWithStaged), ["stash", "pop", "--index"]],
+  ["AUTO_MERGE locked, with untracked files", locked("AUTO_MERGE", stashWithUntracked), ["stash", "apply"]],
+  ["an untracked file where the stash adds one", localNew(false), ["stash", "pop"]],
+  ["an untracked file and AUTO_MERGE locked", locked("AUTO_MERGE", localNew(false)), ["stash", "pop"]],
+  ["an ignored file where the stash adds one", localNew(true), ["stash", "pop"]],
+  ["an ignored file and AUTO_MERGE locked", locked("AUTO_MERGE", localNew(true)), ["stash", "pop"]],
+  ["a stashed file made executable", executableU, ["stash", "pop"]],
+  ["a stashed file made executable and AUTO_MERGE locked", locked("AUTO_MERGE", executableU), ["stash", "apply"]],
+  [
+    "an untracked file and an executable bit in the way",
+    then(localNew(false), (dir) => chmodSync(join(dir, "u"), 0o755)),
+    ["stash", "apply", "--index"],
+  ],
+  ["a link target that is not UTF-8", stashedRawLink, ["stash", "pop"]],
+  ["a link target that is not UTF-8 and AUTO_MERGE locked", locked("AUTO_MERGE", stashedRawLink), ["stash", "pop"]],
+  ["a non-empty directory at AUTO_MERGE", autoMergeDirectory(false), ["stash", "pop"]],
+  ["a non-empty directory at AUTO_MERGE", autoMergeDirectory(false), ["stash", "pop", "--index"]],
+  ["empty directories at AUTO_MERGE", autoMergeDirectory(true), ["stash", "pop"]],
+  ["staged work beside the stash", stagedBesideStash, ["stash", "apply", "--index"]],
+  ["a resolved merge", mergingOverStash, ["stash", "apply", "--index"]],
+  ["a resolved merge", mergingOverStash, ["stash", "apply"]],
+];
+
+for (const [name, setup, argv] of applies)
+  test(`git ${argv.join(" ")} over ${name} leaves what native Git leaves`, () =>
     inScratch(async (scratch) => {
-      const { ours, theirs } = copies(scratch, locked("AUTO_MERGE", (dir) => void setup(dir)));
+      const { ours, theirs } = copies(scratch, (dir) => void setup(dir));
       const actual = await waffleIn(ours)(...argv);
       const expected = spawnSync("git", argv, { cwd: theirs, env: environment, encoding: "utf8" });
       assert.equal(actual.status, expected.status, actual.stderr);

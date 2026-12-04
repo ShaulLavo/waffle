@@ -26,7 +26,7 @@ import {
   RefLockFailure,
   resolveRevision,
   shallowCommits,
-  writePseudoref,
+  updateRefThrough,
   type RefLock,
 } from "./git-refs";
 
@@ -278,7 +278,7 @@ export async function gitMerge(context: GitContext, args: readonly string[]) {
  * it after its own checks instead, so a merge Waffle refuses changes nothing.
  */
 function recordHead(context: GitContext, head: string) {
-  return writePseudoref(context, "ORIG_HEAD", head);
+  return updateRefThrough(context, "ORIG_HEAD", head);
 }
 
 /** Native's `advice.resolveConflict`, which `merge`, `commit` and the checkouts read first. */

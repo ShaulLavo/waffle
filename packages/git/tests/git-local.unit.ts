@@ -168,7 +168,8 @@ test("tracked stash preserves staged and unstaged content and rejects dirty appl
   assert.equal(await fs.readFile(`${root}/story`, "utf8"), "base\n");
   assert.equal((await ok("status", "--porcelain")).stdout, "");
   await fs.writeFile(`${root}/story`, "do not overwrite\n");
-  assert.equal((await command(["stash", "apply"])).status, 1);
+  // Native's merge refuses local changes it would overwrite with exit 128.
+  assert.equal((await command(["stash", "apply"])).status, 128);
   assert.equal(await fs.readFile(`${root}/story`, "utf8"), "do not overwrite\n");
   await fs.writeFile(`${root}/story`, "base\n");
   await ok("stash", "pop", "--index");

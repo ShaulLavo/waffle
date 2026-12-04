@@ -495,7 +495,9 @@ export interface RefLock {
 /**
  * Take `<path>.lock`, created exclusively, for the ref `name` stored at `path`. The value is
  * renamed into place, so a symbolic link at `path` is replaced, never written through. Another
- * command's lock fails with native's `cannot lock ref` message and is never removed.
+ * command's lock fails with native's `cannot lock ref` message and is never removed. As native
+ * `lock_raw_ref` does once it holds the lock, a tree of empty directories at `path` is removed
+ * and any other directory there refuses the lock, before anything is written.
  */
 export async function lockRef(
   context: GitContext,
@@ -516,6 +518,13 @@ export async function lockRef(
     held = false;
     context.cache.heldFiles?.delete(lock);
   };
+  try {
+    await clearRefDirectory(context, name, path);
+  } catch (error) {
+    give();
+    await context.fs.promises.unlink(lock).catch(() => undefined);
+    throw error;
+  }
   const write = (contents: string) => context.fs.promises.writeFile(lock, contents);
   const rename = async () => {
     await context.fs.promises.rename(lock, path);
@@ -549,6 +558,31 @@ export async function lockRef(
 }
 
 /** Run `step` holding `name`'s lock, which is released however `step` ends. */
+/**
+ * Native `lock_raw_ref` on a directory in a ref's place: a tree of empty directories is removed,
+ * and anything else blocks the ref. Native names the directory from the work tree's top level.
+ */
+async function clearRefDirectory(context: GitContext, name: string, path: string) {
+  const stats = await context.fs.promises.lstat(path).catch(() => undefined);
+  if (!stats?.isDirectory()) return;
+  if (await removeEmptyTree(context, path)) return;
+  const shown = path.startsWith(`${context.dir}/`) ? path.slice(context.dir.length + 1) : path;
+  throw new RefLockFailure(
+    `cannot lock ref '${name}': there is a non-empty directory '${shown}' blocking reference '${name}'`,
+  );
+}
+
+/** Remove a tree of empty directories; whether it was one. */
+async function removeEmptyTree(context: GitContext, path: string): Promise<boolean> {
+  for (const name of await context.fs.promises.readdir(path)) {
+    const child = `${path}/${name}`;
+    if (!(await context.fs.promises.lstat(child)).isDirectory()) return false;
+    if (!(await removeEmptyTree(context, child))) return false;
+  }
+  await context.fs.promises.rmdir(path);
+  return true;
+}
+
 export async function withRefLock<T>(
   context: GitContext,
   name: string,
@@ -564,17 +598,30 @@ export async function withRefLock<T>(
 }
 
 /**
- * Native `refs_update_ref` with `REF_NO_DEREF` for a pseudoref such as `ORIG_HEAD` or
- * `AUTO_MERGE`. A lock another command holds fails the update with native's `update_ref failed`
- * message.
+ * Native `refs_update_ref` without `REF_NO_DEREF`, as `merge` and `reset` record `ORIG_HEAD`:
+ * under the ref's lock, a symbolic `ref: <name>` stays and the ref it names is updated under
+ * that ref's own lock; otherwise `name` itself gets the value. The referent's reflog is not
+ * written yet. A lock another command holds fails with native's `update_ref failed` message.
  */
-export async function writePseudoref(context: GitContext, name: string, value: string) {
+export async function updateRefThrough(context: GitContext, name: string, value: string) {
   try {
-    await withRefLock(context, name, (lock) => lock.update(value));
+    await withRefLock(context, name, async (lock) => {
+      const referent = symbolicTarget(await looseRef(context, name));
+      if (referent === undefined) return lock.update(value);
+      await makeParents(context, referent);
+      await withRefLock(context, referent, (target) => target.update(value));
+    });
   } catch (error) {
     if (!(error instanceof RefLockFailure)) throw error;
     throw new RefLockFailure(`update_ref failed for ref '${name}': ${error.text}`);
   }
+}
+
+/** The ref a loose `ref:` value names, read as `readRef` reads it, when it is a valid name. */
+function symbolicTarget(value: string | undefined) {
+  if (!value?.startsWith("ref:")) return undefined;
+  const target = value.slice("ref:".length).replace(/^[\t\n\r ]+/u, "").split("\0")[0]!;
+  return isRefName(target) ? target : undefined;
 }
 
 /**
@@ -583,7 +630,7 @@ export async function writePseudoref(context: GitContext, name: string, value: s
  */
 export async function recordOrigHead(context: GitContext, head: string) {
   try {
-    await writePseudoref(context, "ORIG_HEAD", head);
+    await updateRefThrough(context, "ORIG_HEAD", head);
   } catch (error) {
     if (!(error instanceof RefLockFailure)) throw error;
     await warn(context, `error: ${error.text}\n`);
