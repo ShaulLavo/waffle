@@ -706,7 +706,60 @@ const racyHunks: SourceHunk[] = [
                   index.entriesMap.get(entry._fullpath)._verified = true;`,
   },
 ];
-const hunks = rawPathHunks.concat(racyHunks);
+/**
+ * Native `add_index_entry` (read-cache.c) refuses an index where one path is both a file and a
+ * directory. With `ADD_CACHE_OK_TO_REPLACE`, which `add`, `update-index --add` and checkout pass,
+ * `check_file_directory_conflict` removes the entries the new one conflicts with instead. Upstream
+ * inserted beside them, so `add d/x`, after the tracked file `d` became a directory, kept both.
+ */
+const fileDirectoryHunks: SourceHunk[] = [
+  {
+    pristine: `    this._addEntry(entry);
+
+    this._dirty = true;
+  }
+`,
+    patched: `    // Waffle: native check_file_directory_conflict; see _replaceConflicts.
+    if (stage === 0) this._replaceConflicts(filepath);
+    this._addEntry(entry);
+    if (this._directories) this._addDirectories(filepath);
+
+    this._dirty = true;
+  }
+
+  // Waffle: native has_dir_name and has_file_name with ok_to_replace. A stage-0 entry replaces
+  // the stage-0 entry at each of its parent directories, and every stage-0 entry below it.
+  // Native compares stages the same way, so an unmerged path keeps its conflict stages.
+  _replaceConflicts(filepath) {
+    for (let end = filepath.indexOf('/'); end !== -1; end = filepath.indexOf('/', end + 1)) {
+      const parent = this._entries.get(filepath.slice(0, end));
+      if (parent?.flags.stage === 0) this._entries.delete(parent.path);
+    }
+    // A stage-0 file here means nothing below it can be at stage 0.
+    if (this._entries.get(filepath)?.flags.stage === 0) return
+    if (!this._directories) {
+      this._directories = new Set();
+      for (const path of this._entries.keys()) this._addDirectories(path);
+    }
+    if (!this._directories.has(filepath)) return
+    const below = filepath + '/';
+    for (const [path, entry] of this._entries) {
+      if (path.startsWith(below) && entry.flags.stage === 0) this._entries.delete(path);
+    }
+  }
+
+  // Waffle: every directory that has held an entry since _replaceConflicts first ran. Deletes
+  // leave names behind, so a name only means the entries must be scanned, which keeps inserts
+  // that conflict with nothing from scanning the whole index.
+  _addDirectories(filepath) {
+    for (let end = filepath.indexOf('/'); end !== -1; end = filepath.indexOf('/', end + 1)) {
+      this._directories.add(filepath.slice(0, end));
+    }
+  }
+`,
+  },
+];
+const hunks = rawPathHunks.concat(racyHunks, fileDirectoryHunks);
 
 /** How often a hunk's pristine text appears in a file: once where it applies, else never. */
 function hunkCount(file: string, hunk: SourceHunk) {
