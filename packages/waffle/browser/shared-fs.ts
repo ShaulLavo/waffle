@@ -446,9 +446,9 @@ export class SharedFilesystem {
   /** The kernel Worker is terminated: nothing it would answer can arrive. */
   private kernelStopped = false;
   /**
-   * Startup failed with a kernel that cannot answer: it refused startup, or it is stopped. The host
-   * client is fenced with the startup error, so nothing the kernel was asked can still settle.
-   * Not proof that the kernel Worker stopped.
+   * The kernel refused startup. The host client is fenced with the startup error: nothing the
+   * kernel was asked can still settle, and only its shutdown can be asked for. Not proof that
+   * the kernel Worker stopped.
    */
   private startupFenced = false;
   private fatal: Error | undefined;
@@ -557,17 +557,17 @@ export class SharedFilesystem {
   }
 
   /**
-   * Stop the Workers of a failed startup. A kernel that refused startup, or that stopped, never
-   * answers the requests already posted to it, so they reject with the startup error. A kernel
-   * that started but whose ready reply was lost, and that could not be stopped, stays open:
-   * disposal joins and closes it gracefully, then retries the stop.
+   * A kernel that started, but whose ready reply was lost, is disposed like a ready one: disposal
+   * joins it, closes it through its OPFS I/O Worker, then stops the Workers. A kernel that refused
+   * startup never answers the requests already posted to it, so they reject with the startup
+   * error, and its Workers stop now. A kernel that cannot be stopped still gets its shutdown
+   * request at disposal, so it releases its workspace locks.
    */
   private failStartup(client: VfsWorkerHostClient, cause: unknown, mapped: Error): void {
-    attemptStop(() => this.stopWorkers());
-    const started = cause instanceof ReplySendError && cause.succeeded;
-    if (started && !this.kernelStopped) return;
+    if (cause instanceof ReplySendError && cause.succeeded) return;
     this.startupFenced = true;
     client.fence(mapped);
+    attemptStop(() => this.stopWorkers());
   }
 
   /** A startup step after the Workers exist: a throw stops them before it escapes. */
@@ -958,9 +958,9 @@ export class SharedFilesystem {
     // workspace lock is cancelled by the kernel's disposal first, or joining them never ends.
     const abandoned = this.startupPending() ? this.host.dispose() : undefined;
     await this.joinAdmitted();
-    // A failed startup or a lost owner fenced the client; the final stop terminates the Worker.
+    // A lost owner cannot be asked; a refused startup's kernel, if still live, still can.
     if (abandoned) await abandoned;
-    else if (!this.kernelStopped && !this.startupFenced) await this.host.dispose();
+    else if (!this.kernelStopped && !this.ownershipLost) await this.host.dispose();
   }
 
   /**
@@ -1003,6 +1003,8 @@ export class SharedFilesystem {
     if (this.kernelStopped) return;
     this.kernelWorker.terminate();
     this.kernelStopped = true;
+    // Its exit is this page's own doing, not a loss. Startup may have failed before a client.
+    (this.host as VfsWorkerHostClient | undefined)?.stopExitWatch();
   }
 
   /** Whether this facade terminated its kernel and OPFS I/O Workers. */

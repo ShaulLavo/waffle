@@ -66,6 +66,10 @@ export class VfsWorkerHostClient {
   private nextId = 1;
   private disposed = false;
   private fatal: Error | undefined;
+  /** The Worker is lost: not even its shutdown can be asked for. */
+  private lost = false;
+  /** Fenced by its owner: only the shutdown request still reaches a Worker that may be live. */
+  private fenced = false;
   private mountTable: readonly MountInfo[] = [];
   /** The Worker's exit lock this page watches, and the withdrawal of its wait. */
   private exitWatch: { readonly name: string; readonly withdraw: AbortController } | undefined;
@@ -117,19 +121,28 @@ export class VfsWorkerHostClient {
    * and report the loss once. Idempotent.
    */
   fail(error: Error): void {
-    if (this.fatal) return;
-    this.fence(error);
+    if (this.lost) return;
+    this.lost = true;
+    this.fenced = false;
+    this.stopExitWatch();
+    this.close(error);
     this.onFatal?.(error);
   }
 
   /**
-   * Reject every pending and every later request with `error`, and end every watch, without
-   * reporting a loss: the owner already knows why the kernel is gone. Idempotent.
+   * The owner's fence after a refused startup: reject every pending and later request with
+   * `error` and end every watch, but still admit the shutdown request, since the Worker may live
+   * on. The exit watch stays armed until the owner stops the Worker or disposes it. No loss is
+   * reported. Idempotent.
    */
   fence(error: Error): void {
     if (this.fatal) return;
-    this.fatal = error;
-    this.stopExitWatch();
+    this.fenced = true;
+    this.close(error);
+  }
+
+  private close(error: Error): void {
+    this.fatal ??= error;
     this.mountTable = [];
     this.rejectPending(error);
     const listeners = Array.from(this.watchListeners);
@@ -189,12 +202,15 @@ export class VfsWorkerHostClient {
     const watch = this.exitWatch;
     const locks = (globalThis as { navigator?: { locks?: LockManager } }).navigator?.locks;
     if (!held || !locks || watch?.name !== name) return;
-    const exited = () => this.fail(new VfsOwnerLostError(KERNEL_EXITED));
+    const exited = () => {
+      // A grant racing a withdrawal is not a loss: the owner already stopped the Worker.
+      if (this.exitWatch === watch) this.fail(new VfsOwnerLostError(KERNEL_EXITED));
+    };
     void locks.request(name, { signal: watch.withdraw.signal }, exited).catch(() => {});
   }
 
   /** Withdraw the page's wait, and let the Worker drop its lock (its owner may keep it running). */
-  private stopExitWatch(): void {
+  stopExitWatch(): void {
     const watch = this.exitWatch;
     if (!watch) return;
     watch.withdraw.abort();
@@ -248,8 +264,8 @@ export class VfsWorkerHostClient {
           return init.value;
         },
         (err: unknown) => {
-          // A failed startup is not a loss to report; the Worker's owner stops it.
-          client.stopExitWatch();
+          // A failed startup is not a loss to report. The Worker's owner stops it, or disposes a
+          // kernel that started, and withdraws the exit watch then: until then it may still exit.
           throw err;
         },
       );
@@ -749,7 +765,7 @@ export class VfsWorkerHostClient {
     transfer: Transferable[] = [],
     onPart?: PendingRequest["onPart"],
   ): Promise<unknown> {
-    if (this.fatal) return Promise.reject(this.fatal);
+    if (this.fatal && !(this.fenced && body.type === "dispose")) return Promise.reject(this.fatal);
     if (this.disposed) return Promise.reject(disposedError());
     const id = this.nextId++;
     return new Promise((resolve, reject) => {

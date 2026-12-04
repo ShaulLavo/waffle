@@ -1,0 +1,432 @@
+import { afterEach, expect, test } from "bun:test";
+import { SharedFilesystem } from "../browser/shared-fs.js";
+import { createRuntime, type Runtime } from "../index.js";
+import { Errno } from "../vfs/errno.js";
+import type { MountSpec } from "../vfs/public/types.js";
+import { postPageReply } from "../vfs/worker/page-replies.js";
+import {
+  REPLY_SEND_FAILED,
+  type KernelExitLockMessage,
+  type KernelWorkerRequest,
+  type KernelWorkerResponse,
+} from "../vfs/worker/protocol.js";
+import { createBrowserWorkspacesApi } from "../workspaces.js";
+import {
+  installFakeBrowserStorage,
+  type FakeBrowserStorage,
+} from "./fixtures/fake-browser-storage.js";
+import { kernelWorkerClass } from "./fixtures/runtime-kernel-worker.js";
+
+const cleanup: (() => unknown)[] = [];
+afterEach(async () => {
+  for (const stop of cleanup.splice(0).reverse())
+    await Promise.resolve()
+      .then(stop)
+      .catch(() => {});
+});
+
+function withBrowserStorage(): FakeBrowserStorage {
+  const storage = installFakeBrowserStorage();
+  cleanup.push(() => storage.restore());
+  return storage;
+}
+
+// Settle through `.then`: Bun's `expect(promise).rejects` does not pump Worker replies.
+function rejection(promise: Promise<unknown>): Promise<unknown> {
+  return promise.then(
+    () => new Error("expected a rejection"),
+    (error: unknown) => error,
+  );
+}
+
+const hung = Symbol("hung");
+
+/** The value `pending` settles with, or `hung` once the cap passes first. */
+function settled(pending: Promise<unknown>, capMs = 5_000): Promise<unknown> {
+  return Promise.race([
+    pending.then(
+      (value) => value ?? "resolved",
+      (error: unknown) => error,
+    ),
+    Bun.sleep(capMs).then(() => hung),
+  ]);
+}
+
+function memoryRuntime(): Runtime {
+  const Kernel = kernelWorkerClass();
+  const runtime = createRuntime({
+    filesystem: { storage: "memory" },
+    workers: { fs: () => new Kernel() as unknown as Worker },
+  });
+  cleanup.push(() => runtime.dispose());
+  return runtime;
+}
+
+const diskMount = (workspace: string, at = "/mnt") =>
+  ({ at, type: "diskfs", workspace, createMountPoint: true }) as const;
+
+const volumeName = (id: string): string => `waffle-diskfs-${id}`;
+
+const pageOwner = Symbol.for("waffle.runtime.owner");
+
+/** A runtime that keeps the page because a Worker never stopped; the test must free it. */
+function releaseRetainedPage(): void {
+  Reflect.deleteProperty(globalThis, pageOwner);
+}
+
+/** A startup whose root opens and whose second mount names a removed workspace. */
+async function secondMountFails(): Promise<{
+  readonly mounts: readonly MountSpec[];
+  readonly removed: string;
+}> {
+  const workspaces = createBrowserWorkspacesApi();
+  const root = await workspaces.create({ name: "root" });
+  const { id: removed } = await workspaces.create({ name: "removed" });
+  await workspaces.remove(removed);
+  return {
+    mounts: [{ at: "/", type: "diskfs", workspace: root.id }, diskMount(removed)],
+    removed,
+  };
+}
+
+/** A real kernel Worker stand-in that records every request type and can hold some of them. */
+function recordingKernel(options: Parameters<typeof kernelWorkerClass>[0] = {}) {
+  const requests: string[] = [];
+  const held = new Map<string, (() => void)[]>();
+  const holding = new Set<string>();
+  const Kernel = kernelWorkerClass(options);
+  class RecordingKernel extends Kernel {
+    override postMessage(message: KernelWorkerRequest): void {
+      requests.push(message.type);
+      if (!holding.has(message.type)) return super.postMessage(message);
+      const queue = held.get(message.type) ?? [];
+      queue.push(() => super.postMessage(message));
+      held.set(message.type, queue);
+    }
+  }
+  const release = (type: string) => {
+    holding.delete(type);
+    for (const send of held.get(type)?.splice(0) ?? []) send();
+  };
+  // Runs before the disposals pushed earlier: a disposal joining a held request settles.
+  cleanup.push(() => {
+    for (const type of Array.from(holding)) release(type);
+  });
+  return {
+    Kernel: RecordingKernel,
+    requests,
+    hold: (type: string) => holding.add(type),
+    release,
+  };
+}
+
+/**
+ * A scripted kernel Worker whose kernel starts but whose ready reply cannot be sent: it answers
+ * `init` with the fallback for a successful request. It holds its exit lock as a real kernel
+ * Worker does, answers every other request, and can hold `drain` or exit silently.
+ */
+function lostReadyKernel(terminate: () => void = () => {}) {
+  const events: string[] = [];
+  const exit = Promise.withResolvers<void>();
+  let holdDrain = false;
+  class LostReadyKernel {
+    onmessage: ((event: MessageEvent) => void) | null = null;
+    onerror: ((event: ErrorEvent) => void) | null = null;
+    onmessageerror: (() => void) | null = null;
+    addEventListener(): void {}
+    removeEventListener(): void {}
+    postMessage(message: KernelWorkerRequest | KernelExitLockMessage): void {
+      events.push(`kernel:${message.type}`);
+      if (message.type === "holdExitLock") return this.holdExitLock(message.name);
+      if (message.type === "releaseExitLock") return exit.resolve();
+      if (message.type === "drain" && holdDrain) return;
+      if (message.type !== "init") return this.reply({ id: message.id, ok: true });
+      this.reply({
+        id: message.id,
+        ok: false,
+        errno: Errno.EIO,
+        code: REPLY_SEND_FAILED,
+        succeeded: true,
+        message: "Could not send filesystem worker reply",
+      });
+    }
+    terminate(): void {
+      events.push("kernel:stop");
+      terminate();
+    }
+    private holdExitLock(name: string): void {
+      void navigator.locks.request(name, {}, () => exit.promise);
+      this.reply({ type: "exit-lock", name, held: true });
+    }
+    private reply(data: unknown): void {
+      queueMicrotask(() => this.onmessage?.(new MessageEvent("message", { data })));
+    }
+  }
+  return {
+    Kernel: LostReadyKernel,
+    events,
+    holdDrain: () => {
+      holdDrain = true;
+    },
+    /** The Worker's thread ends without an error event: only its exit lock reports it. */
+    exitSilently: () => exit.resolve(),
+  };
+}
+
+test("dispose after a startup that failed ENOENT resolves and frees the page for a retry", async () => {
+  const { idb, locks } = withBrowserStorage();
+  const workspaces = createBrowserWorkspacesApi();
+  const { id } = await workspaces.create({ name: "looked up" });
+  // The embedder's lookup sees the workspace; it is removed before the runtime opens it.
+  const listed = await workspaces.list();
+  expect(listed.map((workspace) => workspace.id)).toContain(id);
+  await workspaces.remove(id);
+  const Kernel = kernelWorkerClass();
+  const failed = createRuntime({
+    mounts: [{ at: "/", type: "diskfs", workspace: id }],
+    workers: { fs: () => new Kernel() as unknown as Worker },
+  });
+  cleanup.push(() => failed.dispose());
+  expect(await rejection(failed.filesystem.ready())).toMatchObject({ errno: Errno.ENOENT });
+  // The open failure was reported once, by ready(); teardown has nothing new to report.
+  expect(await failed.dispose()).toBeUndefined();
+  expect(failed.disposed).toBe(true);
+  expect(failed.filesystem.state.status).toBe("disposed");
+  expect((await locks.query()).held).toEqual([]);
+  expect(idb.databases.has(volumeName(id))).toBe(false);
+  const fresh = await workspaces.create({ name: "fresh" });
+  const retry = createRuntime({
+    mounts: [{ at: "/", type: "diskfs", workspace: fresh.id }],
+    workers: { fs: () => new Kernel() as unknown as Worker },
+  });
+  cleanup.push(() => retry.dispose());
+  await retry.filesystem.ready();
+  await retry.filesystem.writeFile("/retry.txt", "ok");
+  await retry.dispose();
+});
+
+test("dispose after a failed startup still reports a new teardown failure", async () => {
+  withBrowserStorage();
+  const workspaces = createBrowserWorkspacesApi();
+  const { id } = await workspaces.create({ name: "removed" });
+  await workspaces.remove(id);
+  const Kernel = kernelWorkerClass();
+  const runtime = createRuntime({
+    mounts: [{ at: "/", type: "diskfs", workspace: id }],
+    workers: { fs: () => new Kernel() as unknown as Worker },
+  });
+  cleanup.push(() => runtime.dispose());
+  const teardown = new Error("cleanup hook failed");
+  runtime.onDispose(() => {
+    throw teardown;
+  });
+  expect(await rejection(runtime.filesystem.ready())).toMatchObject({ errno: Errno.ENOENT });
+  expect(await rejection(runtime.dispose())).toBe(teardown);
+});
+
+test("a refused startup whose kernel cannot stop is shut down, unlocked, and keeps the page", async () => {
+  const { locks } = withBrowserStorage();
+  const { mounts } = await secondMountFails();
+  const stuck = new Error("terminate failed");
+  let stops = 0;
+  const kernel = recordingKernel({
+    onStop: () => {
+      stops++;
+      throw stuck;
+    },
+  });
+  const stages: [string, unknown][] = [];
+  const runtime = createRuntime({
+    mounts,
+    workers: { fs: () => new kernel.Kernel() as unknown as Worker },
+    onStartupStage: (stage, detail) => stages.push([stage, detail]),
+  });
+  cleanup.push(releaseRetainedPage);
+  // The open error reaches both readiness channels, not the stop failure.
+  expect(await rejection(runtime.filesystem.ready())).toMatchObject({ errno: Errno.ENOENT });
+  expect(stages.at(-1)).toMatchObject(["failed", { errno: Errno.ENOENT }]);
+  // The live kernel still gets its shutdown request, which releases the root's workspace lock.
+  // The unstopped Worker is a new teardown failure: disposal retries the stop, then rejects with
+  // exactly that failure and keeps the page.
+  expect(await rejection(runtime.dispose())).toBe(stuck);
+  expect(stops).toBe(2);
+  expect(kernel.requests).toContain("dispose");
+  expect((await locks.query()).held).toEqual([]);
+  expect(() => createRuntime({ filesystem: { storage: "memory" } })).toThrow(
+    "A live page runtime already owns this page",
+  );
+});
+
+test("dispose retries a kernel stop that failed at startup and then frees the page", async () => {
+  withBrowserStorage();
+  const { mounts } = await secondMountFails();
+  let stops = 0;
+  const Kernel = kernelWorkerClass({
+    onStop: () => {
+      stops++;
+      if (stops === 1) throw new Error("terminate failed once");
+    },
+  });
+  const runtime = createRuntime({
+    mounts,
+    workers: { fs: () => new Kernel() as unknown as Worker },
+  });
+  cleanup.push(releaseRetainedPage);
+  expect(await rejection(runtime.filesystem.ready())).toMatchObject({ errno: Errno.ENOENT });
+  await runtime.dispose();
+  expect(stops).toBe(2);
+  const retry = memoryRuntime();
+  await retry.filesystem.ready();
+});
+
+test("filesystem.drain() keeps rejecting after a failed startup", async () => {
+  withBrowserStorage();
+  const { removed } = await secondMountFails();
+  const Kernel = kernelWorkerClass();
+  const fs = new SharedFilesystem({
+    mounts: [{ at: "/", type: "diskfs", workspace: removed }],
+    worker: () => new Kernel() as unknown as Worker,
+  });
+  cleanup.push(() => fs.dispose());
+  expect(await rejection(fs.ready())).toMatchObject({ errno: Errno.ENOENT });
+  expect(await rejection(fs.drain())).toMatchObject({ errno: Errno.ENOENT });
+});
+
+test("a ready observer that throws rejects drain(), and disposal still drains the kernel", async () => {
+  const kernel = recordingKernel();
+  const thrown = new Error("ready observer failed");
+  const runtime = createRuntime({
+    filesystem: { storage: "memory" },
+    workers: { fs: () => new kernel.Kernel() as unknown as Worker },
+    onStartupStage: (stage) => {
+      if (stage === "ready") throw thrown;
+    },
+  });
+  cleanup.push(() => runtime.dispose());
+  expect(await rejection(runtime.filesystem.ready())).toBe(thrown);
+  expect(await rejection(runtime.filesystem.drain())).toBe(thrown);
+  // The kernel runs: teardown joins its drain, and waits for the answer.
+  kernel.hold("drain");
+  const disposal = settled(runtime.dispose(), 200);
+  expect(await disposal).toBe(hung);
+  expect(kernel.requests).toContain("drain");
+  kernel.release("drain");
+  expect(await settled(runtime.dispose())).toBe("resolved");
+});
+
+test("a mount queued in the kernel when startup fails rejects, and dispose settles", async () => {
+  withBrowserStorage();
+  const { mounts, removed } = await secondMountFails();
+  // The kernel never answers the queued mount: startup fails and the Worker stops first.
+  const kernel = recordingKernel();
+  kernel.hold("mountAdd");
+  const fs = new SharedFilesystem({
+    mounts,
+    worker: () => new kernel.Kernel() as unknown as Worker,
+  });
+  cleanup.push(() => fs.dispose());
+  const queued = fs.mounts.mount(diskMount(removed, "/late"));
+  expect(await rejection(fs.ready())).toMatchObject({ errno: Errno.ENOENT });
+  expect(await settled(queued)).toMatchObject({ errno: Errno.ENOENT });
+  expect(await settled(fs.dispose())).toBe("resolved");
+}, 30_000);
+
+test("a started kernel whose ready reply was lost keeps answering, and dispose closes it", async () => {
+  withBrowserStorage();
+  const workspaces = createBrowserWorkspacesApi();
+  const root = await workspaces.create({ name: "root" });
+  const late = await workspaces.create({ name: "late" });
+  let stops = 0;
+  const kernel = recordingKernel({ onStop: () => stops++ });
+  // The real kernel starts, but the reply carrying that cannot be sent.
+  class LostReplyKernel extends kernel.Kernel {
+    override postMessage(message: KernelWorkerRequest): void {
+      if (message.type !== "init") return super.postMessage(message);
+      kernel.requests.push(message.type);
+      void this.replyLost(message);
+    }
+    private async replyLost(init: KernelWorkerRequest): Promise<void> {
+      const post = (reply: KernelWorkerResponse) => {
+        if (reply.id === init.id && reply.ok) throw new DOMException("lost", "DataCloneError");
+        queueMicrotask(() => this.onmessage?.(new MessageEvent("message", { data: reply })));
+      };
+      await postPageReply(post, init, await this.kernel.handleRequest(init));
+    }
+  }
+  const fs = new SharedFilesystem({
+    mounts: [{ at: "/", type: "diskfs", workspace: root.id }],
+    worker: () => new LostReplyKernel() as unknown as Worker,
+  });
+  cleanup.push(() => fs.dispose());
+  const mounted = fs.mounts.mount(diskMount(late.id));
+  expect(await rejection(fs.ready())).toMatchObject({ errno: Errno.EIO, succeeded: true });
+  // The running kernel's answer to the queued mount still reaches the page.
+  expect(await mounted).toMatchObject({ type: "diskfs", volume: `diskfs:${late.id}` });
+  expect(stops).toBe(0);
+  await fs.dispose();
+  // Disposal closed the started kernel gracefully, then stopped its Worker.
+  expect(kernel.requests).toContain("dispose");
+  expect(stops).toBe(1);
+});
+
+test("a kernel whose ready reply was lost is closed before its OPFS I/O Worker stops", async () => {
+  withBrowserStorage();
+  const kernel = lostReadyKernel();
+  const original = globalThis.Worker;
+  class OpfsIo {
+    addEventListener(): void {}
+    removeEventListener(): void {}
+    postMessage(): void {}
+    terminate(): void {
+      kernel.events.push("opfs:stop");
+    }
+  }
+  globalThis.Worker = class {
+    constructor(url: string | URL) {
+      if (String(url).endsWith("#opfs-io")) return new OpfsIo();
+      return new kernel.Kernel();
+    }
+  } as unknown as typeof Worker;
+  let fs: SharedFilesystem;
+  try {
+    fs = new SharedFilesystem({
+      storage: "opfs",
+      name: "lost-ready",
+      worker: "https://waffle.test/fs-worker.js",
+    });
+  } finally {
+    globalThis.Worker = original;
+  }
+  cleanup.push(() => fs.dispose());
+  expect(await rejection(fs.ready())).toMatchObject({ errno: Errno.EIO, succeeded: true });
+  // Nothing is stopped yet: the kernel is live and its final sync needs the I/O Worker.
+  expect(kernel.events).not.toContain("opfs:stop");
+  await fs.dispose();
+  const order = kernel.events.filter((event) =>
+    ["kernel:dispose", "opfs:stop", "kernel:stop"].includes(event),
+  );
+  expect(order).toEqual(["kernel:dispose", "opfs:stop", "kernel:stop"]);
+});
+
+test("a kernel whose ready reply was lost and that exits silently during disposal settles it", async () => {
+  withBrowserStorage();
+  let stops = 0;
+  const kernel = lostReadyKernel(() => {
+    stops++;
+    if (stops === 1) throw new Error("terminate failed once");
+  });
+  const runtime = createRuntime({
+    filesystem: { storage: "memory" },
+    workers: { fs: () => new kernel.Kernel() as unknown as Worker },
+  });
+  cleanup.push(releaseRetainedPage);
+  expect(await rejection(runtime.filesystem.ready())).toMatchObject({ succeeded: true });
+  kernel.holdDrain();
+  const disposal = runtime.dispose();
+  expect(await settled(disposal, 200)).toBe(hung);
+  expect(kernel.events).toContain("kernel:drain");
+  // Only the Worker's exit lock reports the exit; the page must still be watching it.
+  kernel.exitSilently();
+  expect(await settled(disposal)).toBe("resolved");
+  expect(runtime.disposed).toBe(true);
+}, 30_000);
