@@ -5,12 +5,43 @@ import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const original = "  return staleness\n}";
-const replacement = `  // Full precision plus the racy-index window: coarse or equal timestamps cannot
-  // prove equal content immediately after a write. Rehash these recent files.
+const replacement = `  // Waffle: full precision, so a same-sized rewrite within one second differs.
   return staleness ||
     e.mtimeNanoseconds !== s.mtimeNanoseconds ||
-    e.ctimeNanoseconds !== s.ctimeNanoseconds ||
-    s.mtimeSeconds >= Math.floor(Date.now() / 1000) - 1
+    e.ctimeNanoseconds !== s.ctimeNanoseconds
+}
+
+// Waffle: native Git's racy-git rule (read-cache.c, is_racy_timestamp). An index entry whose
+// recorded mtime is not older than the index file it was read from may have changed again
+// within that timestamp, so matching stats cannot prove its content unchanged.
+function isRacy(index, entry) {
+  if (!index._stamp) return false
+  const stamp = normalizeStats(index._stamp);
+  const recorded = normalizeStats(entry);
+  return (
+    recorded.mtimeSeconds > stamp.mtimeSeconds ||
+    (recorded.mtimeSeconds === stamp.mtimeSeconds &&
+      recorded.mtimeNanoseconds >= stamp.mtimeNanoseconds)
+  )
+}
+
+// Waffle: native Git's smudged-entry check (read-cache.c, ce_match_stat_basic and ie_modified).
+// An entry recorded with size 0 whose blob is not the empty blob was smudged, or its stats were
+// never read, so they prove nothing, even against an empty file: only its content can.
+function statsUnproven(index, entry) {
+  const smudged = entry.size === 0 && entry.oid !== 'e69de29bb2d1d6434b8b29ae775ad8c2e48c5391';
+  return smudged || isRacy(index, entry)
+}
+
+// Waffle: native Git's ce_smudge_racily_clean_entry. A newer index ends every entry's racy
+// window, so before writing one, an entry that was racy against the index it was read from and
+// has not been hashed clean since gets size 0: its stats can no longer match, and the next
+// reader hashes it instead of trusting them. A hash vouches only for the write that follows it.
+function smudgeRacy(index) {
+  for (const entry of index.entriesFlat) {
+    if (!entry._verified && isRacy(index, entry)) entry.size = 0;
+    delete entry._verified;
+  }
 }`;
 
 const incompleteMerge = `        trees: [TREE({ ref: results.oid })],
@@ -198,6 +229,124 @@ function parseBuffer(buffer) {
     core: true,
   },
   {
+    // The work-tree walker listed Git metadata as content: a forced walk did not ignore `.git`,
+    // and a separate gitdir inside the work tree was never ignored. Native `treat_path` (dir.c)
+    // skips every entry named `.git`.
+    pristine: `    const { fs, dir } = this;
+    const names = await fs.readdir(join(dir, filepath));
+    if (names === null) return null
+    return names.map(name => join(filepath, name))`,
+    patched: `    const { fs, dir, gitdir } = this;
+    const names = await fs.readdir(join(dir, filepath));
+    if (names === null) return null
+    // Waffle: Git metadata is never work-tree content, so no status, add, checkout or stash
+    // walk lists an entry named .git, nor the metadata directory wherever it lives.
+    return names
+      .filter(name => name !== '.git')
+      .map(name => join(filepath, name))
+      .filter(path => join(dir, path) !== join(gitdir))`,
+  },
+  {
+    // The tree parser's reserved-name rule (native verify_path with protectNTFS and protectHFS)
+    // was inline, so nothing could check an index or work-tree path against it, and Waffle
+    // staged names such as `.GIT/x` or `git~1` that it then could not read back from its own
+    // commit. The rule becomes one function, unchanged, which the managers entry exports.
+    pristine: `UnsafeFilepathError.code = 'UnsafeFilepathError';`,
+    patched: `UnsafeFilepathError.code = 'UnsafeFilepathError';
+
+// Waffle: the reserved-name rule of the tree parser below, shared with index and work-tree
+// paths so a name Waffle could not read back from a tree is never staged.
+function isReservedEntryName(path) {
+  // Reserved entry names, matching git's verify_path(): path separators,
+  // "." and ".." (which resolve outside the working directory), and ".git" (which git
+  // disallows as a path component). Checks mirror git's is_ntfs_dotgit() and
+  // is_hfs_dotgit(): case-insensitive, trailing dots/spaces stripped (NTFS),
+  // NTFS 8.3 short name aliases (git~1..git~9), NTFS Alternate Data Streams, and
+  // HFS+ ignorable Unicode characters stripped (zero-width joiners, directional
+  // marks, BOM, etc.).
+  const hfsClean = path.replace(
+    /[\\u200C-\\u200F\\u202A-\\u202E\\u206A-\\u206F\\uFEFF]/g,
+    ''
+  );
+  // NTFS Alternate Data Streams are referenced as \`<name>:<stream>:<type>\`, and a
+  // directory's default stream lets \`.git::$INDEX_ALLOCATION\` resolve to the \`.git\`
+  // directory itself. git forbids *any* ADS, so only the portion before the first
+  // colon names the actual entry we normalize and check.
+  const ntfsClean = hfsClean.split(':')[0];
+  const normalized = ntfsClean.toLowerCase().replace(/[. ]+$/, '');
+  return (
+    path.includes('\\\\') ||
+    path.includes('/') ||
+    hfsClean === '.' ||
+    hfsClean === '..' ||
+    normalized === '.git' ||
+    /^\\.?git~[1-9]$/.test(normalized)
+  )
+}`,
+  },
+  {
+    pristine: `    // Reject reserved entry names, matching git's verify_path(): path separators,
+    // "." and ".." (which resolve outside the working directory), and ".git" (which git
+    // disallows as a path component). Checks mirror git's is_ntfs_dotgit() and
+    // is_hfs_dotgit(): case-insensitive, trailing dots/spaces stripped (NTFS),
+    // NTFS 8.3 short name aliases (git~1..git~9), NTFS Alternate Data Streams, and
+    // HFS+ ignorable Unicode characters stripped (zero-width joiners, directional
+    // marks, BOM, etc.).
+    const hfsClean = path.replace(
+      /[\\u200C-\\u200F\\u202A-\\u202E\\u206A-\\u206F\\uFEFF]/g,
+      ''
+    );
+    // NTFS Alternate Data Streams are referenced as \`<name>:<stream>:<type>\`, and a
+    // directory's default stream lets \`.git::$INDEX_ALLOCATION\` resolve to the \`.git\`
+    // directory itself. git forbids *any* ADS, so only the portion before the first
+    // colon names the actual entry we normalize and check.
+    const ntfsClean = hfsClean.split(':')[0];
+    const normalized = ntfsClean.toLowerCase().replace(/[. ]+$/, '');
+    if (
+      path.includes('\\\\') ||
+      path.includes('/') ||
+      hfsClean === '.' ||
+      hfsClean === '..' ||
+      normalized === '.git' ||
+      /^\\.?git~[1-9]$/.test(normalized)
+    ) {
+      throw new UnsafeFilepathError(path)
+    }`,
+    patched: `    // Waffle: the rule is isReservedEntryName, shared with index and work-tree paths.
+    if (isReservedEntryName(path)) {
+      throw new UnsafeFilepathError(path)
+    }`,
+  },
+  {
+    pristine: `export { GitConfigManager, GitIgnoreManager, GitIndexManager, GitRefManager, GitRemoteHTTP, GitRemoteManager, GitShallowManager, GitStashManager };`,
+    patched: `export { GitConfigManager, GitIgnoreManager, GitIndexManager, GitRefManager, GitRemoteHTTP, GitRemoteManager, GitShallowManager, GitStashManager, isReservedEntryName };`,
+    only: ["managers/index.js"],
+  },
+  {
+    pristine: `exports.GitStashManager = GitStashManager;`,
+    patched: `exports.GitStashManager = GitStashManager;
+exports.isReservedEntryName = isReservedEntryName;`,
+    only: ["managers/index.cjs"],
+  },
+  {
+    // statusMatrix checked ignore rules without its resolved gitdir, so upstream looked for
+    // `<dir>/.git/info/exclude` through a `.git` file: ENOTDIR on Waffle's filesystem, and
+    // the separate gitdir's exclude rules silently skipped on Node.
+    pristine: `            const isIgnored = await GitIgnoreManager.isIgnored({
+              fs,
+              dir,
+              filepath,
+            });`,
+    patched: `            const isIgnored = await GitIgnoreManager.isIgnored({
+              fs,
+              dir,
+              // Waffle: the resolved gitdir, which a .git file may name.
+              gitdir: updatedGitdir,
+              filepath,
+            });`,
+    core: true,
+  },
+  {
     // Writing a config section did not escape its subsection, so a branch named `a"b` wrote
     // `[branch "a"b"]`, which native Git cannot parse. The reader already unescapes `\x`.
     pristine: `        if (subsection != null) {
@@ -322,10 +471,102 @@ interface SourceHunk {
   readonly pristine: string;
   readonly patched: string;
   readonly core?: boolean;
+  /** The only files the hunk applies to, for text that exists in one build alone. */
+  readonly only?: readonly string[];
 }
+
+/**
+ * Native Git's racy-index rule in place of a wall-clock window. The index records the stats of
+ * the file it was read from, and an entry is rehashed when its recorded mtime is not older than
+ * that file's. The index file's own freshness no longer makes the index manager re-read it.
+ */
+const racyHunks: SourceHunk[] = [
+  {
+    pristine: `      const index = theIndexCache.map.get(filepath);
+      unmergedPaths = index.unmergedPaths;`,
+    patched: `      const index = theIndexCache.map.get(filepath);
+      // Waffle: the stats of the index file this copy matches, for isRacy.
+      index._stamp = theIndexCache.stats.get(filepath);
+      unmergedPaths = index.unmergedPaths;`,
+  },
+  {
+    pristine: `          if (!stage || compareStats(stats, stage, filemode, trustino)) {`,
+    patched: `          // Waffle: a racily clean or smudged entry's stats prove nothing, so hash the file.
+          const racy = !!stage && statsUnproven(index, stage);
+          if (!stage || racy || compareStats(stats, stage, filemode, trustino)) {`,
+  },
+  {
+    pristine: `                (!filemode || stats.mode === stage.mode) &&
+                compareStats(stats, stage, filemode, trustino)`,
+    patched: `                (!filemode || stats.mode === stage.mode) &&
+                // Waffle: rewriting the index also ends a racy entry's window.
+                (racy || compareStats(stats, stage, filemode, trustino)) &&
+                // Waffle: like native refresh_index, never refresh an unmerged entry; inserting
+                // it would replace the conflict stages with a resolved stage-0 entry.
+                stage.flags.stage === 0`,
+  },
+  {
+    pristine: `    const indexEntry = await GitIndexManager.acquire(
+      { fs, gitdir: updatedGitdir, cache },
+      async function (index) {
+        for (const entry of index) {
+          if (entry.path === filepath) return entry
+        }
+        return null
+      }
+    );`,
+    patched: `    // Waffle: whether the entry's stats prove nothing; see statsUnproven.
+    let racy = false;
+    const indexEntry = await GitIndexManager.acquire(
+      { fs, gitdir: updatedGitdir, cache },
+      async function (index) {
+        for (const entry of index) {
+          if (entry.path !== filepath) continue
+          racy = statsUnproven(index, entry);
+          return entry
+        }
+        return null
+      }
+    );`,
+    core: true,
+  },
+  {
+    pristine: `      if (I && !compareStats(indexEntry, stats)) {`,
+    patched: `      if (I && !racy && !compareStats(indexEntry, stats)) {`,
+    core: true,
+  },
+  {
+    pristine: `      if (index._dirty) {
+        // Acquire a file lock while we're writing the index file
+        // let fileLock = await Lock(filepath)
+        const buffer = await index.toObject();`,
+    patched: `      if (index._dirty) {
+        // Acquire a file lock while we're writing the index file
+        // let fileLock = await Lock(filepath)
+        // Waffle: keep racy entries that were not hashed clean from looking clean; see smudgeRacy.
+        smudgeRacy(index);
+        const buffer = await index.toObject();`,
+  },
+  {
+    pristine: `        if (index.entriesMap.get(filepath) !== stage) continue
+        index.insert({ filepath, stats, oid });`,
+    patched: `        if (index.entriesMap.get(filepath) !== stage) continue
+        index.insert({ filepath, stats, oid });
+        // Waffle: the walk hashed this file clean, so smudgeRacy keeps its stats.
+        index.entriesMap.get(filepath)._verified = true;`,
+  },
+  {
+    pristine: `                  index.insert({ filepath: entry._fullpath, stats, oid });`,
+    patched: `                  index.insert({ filepath: entry._fullpath, stats, oid });
+                  // Waffle: hashed clean just now; see smudgeRacy.
+                  index.entriesMap.get(entry._fullpath)._verified = true;`,
+  },
+];
+const hunks = rawPathHunks.concat(racyHunks);
 
 /** How often a hunk's pristine text appears in a file: once where it applies, else never. */
 function hunkCount(file: string, hunk: SourceHunk) {
+  if (hunk.only) return hunk.only.includes(file) ? 1 : 0;
   if (file.startsWith("models/")) return 0;
   return hunk.core && file.startsWith("managers/") ? 0 : 1;
 }
@@ -352,7 +593,7 @@ export function patchGitSource(root = resolve(import.meta.dirname, "..")) {
   const changes = sources.map(([file, expected]) => {
     const path = resolve(directory, file);
     const source = readFileSync(path, "utf8");
-    const unpatched = rawPathHunks.reduce(
+    const unpatched = hunks.reduce(
       (text, hunk) => text.replace(hunk.patched, () => hunk.pristine),
       source.includes(replacement) ? source.replace(replacement, original) : source,
     );
@@ -374,11 +615,11 @@ export function patchGitSource(root = resolve(import.meta.dirname, "..")) {
     assert.equal(pristine.split(original).length, file.startsWith("models/") ? 1 : 2);
     if (file === "index.js" || file === "index.cjs")
       assert.equal(pristine.split(incompleteMerge).length, 2);
-    for (const hunk of rawPathHunks)
+    for (const hunk of hunks)
       assert.equal(pristine.split(hunk.pristine).length, hunkCount(file, hunk) + 1);
     const patched =
       (file.endsWith(".js") ? browserBuffer : "") +
-      rawPathHunks
+      hunks
         .reduce((text, hunk) => text.replace(hunk.pristine, () => hunk.patched), pristine)
         .replace(original, replacement)
         .replace(mergeLabel, headLabel)

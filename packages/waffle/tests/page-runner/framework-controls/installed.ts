@@ -53,6 +53,7 @@ const directory = process.cwd();
 const previousScratch = process.env.STORAGE_SCRATCH_ROOT;
 process.env.STORAGE_SCRATCH_ROOT = join(directory, "owned-framework-scratch");
 const mode = process.env.W3_MODE ?? "unowned";
+const requestTimeout = mode === "expired" ? 45_000 : undefined;
 const requests: { method: string; path: string; body: unknown }[] = [];
 const element = { "element-6066-11e4-a52e-4f735466cecf": "actual-frame" };
 const caps = {
@@ -89,8 +90,10 @@ async function answer(request: IncomingMessage, response: ServerResponse): Promi
     typeof body === "object" &&
     body !== null &&
     "url" in body
-  )
+  ) {
     navigation = String(body.url);
+    if (mode === "unowned") await delay(6500);
+  }
   let value: unknown = null;
   if (path === "/session") value = { sessionId: "owned-session", capabilities: caps };
   if (path.endsWith("/context")) {
@@ -121,6 +124,8 @@ let host: FrameworkHost | undefined;
 let descriptor: AttachedConnection | undefined;
 let provider: WebdriverBrowserProvider | undefined;
 const trace: string[] = [];
+const navigationComplete = Promise.withResolvers<void>();
+void navigationComplete.promise.catch(() => {});
 const navigationEnd = Promise.withResolvers<void>();
 void navigationEnd.promise.catch(() => {});
 const viteServers = new Set<ViteDevServer>();
@@ -145,7 +150,10 @@ try {
   host = createFrameworkControl(
     {
       suite: "installed-sdk-control",
-      native: { udid: "control-device" },
+      native: {
+        udid: "control-device",
+        ...(requestTimeout !== undefined && { connectionRetryTimeout: requestTimeout }),
+      },
       expected: [
         {
           file,
@@ -195,7 +203,9 @@ try {
     override async openPage(sessionId: string, url: string) {
       receivedUrl = url;
       if (this.closed) throw new Error("Attached provider closed");
-      await ownedHost.openPage(url, () => super.openPage(sessionId, url));
+      const opened = ownedHost.openPage(url, () => super.openPage(sessionId, url));
+      void opened.then(navigationComplete.resolve, navigationComplete.reject);
+      await opened;
       await navigationEnd.promise;
     }
     override switchToTestFrame() {
@@ -278,7 +288,12 @@ try {
         errors: context.state.getUnhandledErrors().map(errorText),
       } satisfies VitestEnd;
     }
-    for (let attempt = 0; !navigation && attempt < 200; attempt++) await delay(10);
+    await Promise.race([
+      navigationComplete.promise,
+      starting.then(() => {
+        throw new Error("Vitest ended before the first WebDriver navigation completed");
+      }),
+    ]);
     assert.ok(navigation, "normal start must call inherited openPage");
     assert.ok(descriptor);
     assert.equal(descriptor.sessionId, "owned-session");
@@ -293,7 +308,12 @@ try {
     assert.equal(provider?.supportsParallelism, false);
     assert.ok(provider?.initScripts.some((script) => script.endsWith("locators.js")));
     assert.equal(descriptor.options.connectionRetryCount, 0);
-    assert.equal(descriptor.options.connectionRetryTimeout, 5000);
+    assert.equal(descriptor.options.connectionRetryTimeout, requestTimeout ?? 60_000);
+    assert.equal(
+      requests.filter((request) => request.method === "POST" && request.path.endsWith("/url"))
+        .length,
+      1,
+    );
     const server = context.projects.find((project) => project.browser)?.browser;
     assert.ok(server);
     const url = new URL(navigation);

@@ -280,3 +280,9 @@ export function claimOutcome(
     return decode(encoded);
   }
 }
+
+/** The POSIX wait status of a settled process: a start failure is 127 (not found) or 126. */
+export function waitStatus(result: ProcessExit): number {
+  if (result.kind !== "start-failed") return result.status;
+  return result.error === "ENOENT" ? 127 : 126;
+}

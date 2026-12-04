@@ -4,18 +4,13 @@ import { DescriptorTable } from "../../core/descriptors.js";
 import { captureProcessObserver } from "../../proc/observation.js";
 import { readOutcome } from "../../proc/outcome.js";
 import type { LinkedWorkerRequest } from "../../link/index.js";
-import {
-  createWorkerProcessTransport,
-  WorkerProcessClient,
-  type WorkerProcessMessage,
-  workerProcessPipeRegistry,
-  workerProcessState,
-} from "../../proc/worker-client.js";
-import { createWorkerPipeCodec, WorkerPipeHost } from "../../proc/worker-pipes.js";
+import { workerProcessPipeRegistry, workerProcessState } from "../../proc/worker-client.js";
+import { WorkerPipeHost } from "../../proc/worker-pipes.js";
 import { attachPipePublicationRegistry, type PipeEndpoint } from "../../proc/pipes.js";
 import { groupLinkProgram } from "./group-link-program.js";
 import { BrowserProcessBroker } from "../../browser/process-broker.js";
 import { FilesystemSection } from "../../core/filesystem-section.js";
+import { adoptPipeRuntimeRoot } from "../threads-runtime-host.js";
 import type { VfsIdentity as FilesystemIdentity } from "../../vfs/runtime-bridge.js";
 
 export type SharedExecMode =
@@ -112,6 +107,8 @@ export async function sharedCallerExec(mode: SharedExecMode) {
   globalThis.Worker = class extends NativeWorker {
     constructor(url: string | URL, options?: WorkerOptions) {
       super(url, options);
+      // The process owner is runtime infrastructure, not a guest image; it stays out of the counts.
+      if (options?.name === "waffle-process-owner") return;
       workers.push(this);
       if (String(url).endsWith("shared-caller-exec-worker.ts")) sourceWorker = workers.at(-1);
       this.addEventListener("message", ({ data }) => {
@@ -125,6 +122,7 @@ export async function sharedCallerExec(mode: SharedExecMode) {
       });
     }
     override async terminate() {
+      if (!workers.includes(this)) return Reflect.apply(nativeTerminate, this, []);
       if (this === sourceWorker && !retiring && !negative) {
         stopEntered.resolve();
         await stopGate.promise;
@@ -293,34 +291,14 @@ export async function sharedCallerExec(mode: SharedExecMode) {
     await runtime.filesystem.writeFile("/held-host", "registered");
     await runtime.filesystem.writeFile("/script", "#!/source\n");
     await runtime.filesystem.writeFile("/still-usable", "original runtime filesystem");
-    const service = await runtime.processes();
+    const { service, supervisor, root, client, notices } = await adoptPipeRuntimeRoot(
+      runtime,
+      descriptors,
+    );
     const owner = processOwner;
     assert(owner);
-    const supervisor = await service.ready();
-    const root = createWorkerProcessTransport({
-      pid: runtime.identities.pid(),
-      job: runtime.identities.job(),
-      identity: runtime.identities.buffer,
-      capacity: 8,
-    });
-    root.data = { filesystem: runtime.filesystem.createIdentity() };
-    const notices: WorkerProcessMessage[] = [];
-    let parentPipes: WorkerPipeHost | undefined;
-    const client = new WorkerProcessClient({
-      transport: root,
-      descriptors,
-      codec: createWorkerPipeCodec(),
-      postMessage: (message) => notices.push(message),
-      prepareSpawn: (pid) => {
-        parentPipes?.registry.registerProcess(pid);
-        const filesystem = runtime!.filesystem.createIdentity();
-        sourceFilesystem = filesystem;
-        return { data: { filesystem } };
-      },
-    });
-    await service.adoptRuntimeRoot(root, { memory: [], stop: () => descriptors.dispose() });
     if (mode === "descriptors") {
-      parentPipes = new WorkerPipeHost({
+      const parentPipes = new WorkerPipeHost({
         transport: root,
         registry: attachPipePublicationRegistry(workerProcessPipeRegistry(root)),
         postMessage: (message) => notices.push(message),
@@ -338,6 +316,10 @@ export async function sharedCallerExec(mode: SharedExecMode) {
       fds: mode === "descriptors" ? [{ parent: 9, child: 3 }] : [],
     });
     for (const message of notices) await service.runtimeMessage(message, root.pid);
+    // The page attached the source's filesystem when it received the owner's launch.
+    await owner.admitted(pid);
+    sourceFilesystem = (service.transportFor(pid)!.data as { filesystem: FilesystemIdentity })
+      .filesystem;
     if (mode === "descriptors") descriptors.close(9);
     const starting = supervisor.start(pid);
     if (!lateSource) await starting;

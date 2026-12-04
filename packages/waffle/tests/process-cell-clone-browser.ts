@@ -28,6 +28,7 @@ import {
   type WorkerProcessMessage,
 } from "../proc/worker-client.js";
 import { preview1CommandModule } from "./fixtures/preview1-command.js";
+import { attachOwner } from "./owner-page-helpers.js";
 
 function assert(condition: unknown, message: string): asserts condition {
   if (!condition) throw new Error(message);
@@ -87,17 +88,17 @@ export async function browserBrokerCellClone(): Promise<void> {
     descriptors,
     codec: { export: unused, import: unused, discard: unused },
     postMessage: (message) => notices.push(message),
-    prepareSpawn: () => ({ data: { filesystem: filesystem.createIdentity() } }),
   });
   const flush = async () => {
     while (notices.length) await broker.runtimeMessage(notices.shift()!, root.pid);
   };
   try {
     await broker.adoptRuntimeRoot(root, { memory: [] });
+    attachOwner(broker, client);
     const supervisor = await broker.ready();
     let previousSlot: number | undefined;
     for (let iteration = 0; iteration < 2; iteration++) {
-      const pid = client.spawn(root.pid, {
+      const pid = await client.spawnAsync(root.pid, {
         executable: "clone-fixture",
         argv: ["clone-fixture"],
         env: {},
@@ -106,6 +107,7 @@ export async function browserBrokerCellClone(): Promise<void> {
         fds: [],
       });
       await flush();
+      await broker.admitted(pid);
       const transport = broker.transportFor(pid)!;
       assert(transport, "broker must admit the child");
       const state = workerProcessState(transport);

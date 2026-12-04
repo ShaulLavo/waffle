@@ -6,9 +6,12 @@ import {
   type WorkerProcessMessage,
 } from "../../proc/worker-client.js";
 
+type RuntimeProcesses = Awaited<ReturnType<ReturnType<typeof createRuntime>["processes"]>>;
+
 /**
  * A page-side runtime root that spawns and waits for children without descriptors. Its
- * notices queue until `flush` hands them to the runtime's process service.
+ * notices queue until `flush` hands them to the runtime's process service. The client spawns
+ * through the process owner, so `connect` builds it once the root is adopted.
  */
 export function pageRootClient(runtime: ReturnType<typeof createRuntime>) {
   const root = createWorkerProcessTransport({
@@ -22,12 +25,13 @@ export function pageRootClient(runtime: ReturnType<typeof createRuntime>) {
   const unused = (): never => {
     throw new Error("unexpected descriptor transfer");
   };
-  const client = new WorkerProcessClient({
-    transport: root,
-    descriptors,
-    codec: { export: unused, import: unused, discard: unused },
-    postMessage: (message) => notices.push(message),
-    prepareSpawn: () => ({ data: { filesystem: runtime.filesystem.createIdentity() } }),
-  });
-  return { root, client, descriptors, notices };
+  const connect = (service: RuntimeProcesses) =>
+    new WorkerProcessClient({
+      transport: root,
+      descriptors,
+      codec: { export: unused, import: unused, discard: unused },
+      postMessage: (message) => notices.push(message),
+      processOwner: service.processOwner(root.pid),
+    });
+  return { root, descriptors, notices, connect };
 }

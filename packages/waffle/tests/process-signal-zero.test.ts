@@ -27,9 +27,14 @@ import {
   WorkerProcessClient,
   createWorkerProcessTransport,
   type WorkerProcessMessage,
+  type WorkerProcessOwner,
   type WorkerProcessTransport,
 } from "../proc/worker-client";
 import { testReservations } from "./fixtures/shared-memory-platform";
+import { reserveOwnerChild } from "./owner-harness.js";
+import { spawnableFilesystem } from "./owner-page-helpers.js";
+import type { ProcessOwnerHost } from "../browser/process-broker/process-owner.js";
+import type { VfsIdentity } from "../vfs/runtime-bridge.js";
 
 const spawnRequest = (job = 0, overrides: Partial<SpawnRequest> = {}): SpawnRequest => ({
   executable: "fixture",
@@ -91,6 +96,7 @@ function createWorkerClient(
   transport: WorkerProcessTransport,
   messages: WorkerProcessMessage[],
   onRevoke: () => void,
+  processOwner?: WorkerProcessOwner,
 ) {
   const descriptors = new DescriptorTable();
   const memory = new WebAssembly.Memory({ initial: 1 });
@@ -105,6 +111,7 @@ function createWorkerClient(
     revokeProcess() {
       onRevoke();
     },
+    ...(processOwner ? { processOwner } : {}),
   });
   const abi = new ProcessABI({
     processIdentity: client.processIdentity,
@@ -119,19 +126,44 @@ function createWorkerClient(
   return { client, abi, descriptors };
 }
 
+/** A directory child row from the owner's commit-turn reservation alone; no page admission. */
 function spawnWorkerChild(
   parent: WorkerProcessClient,
-  messages: WorkerProcessMessage[],
+  _messages: WorkerProcessMessage[],
   job = 0,
-  overrides: Partial<SpawnRequest> = {},
+  overrides: Pick<SpawnRequest, "processKind"> = {},
 ): WorkerProcessTransport {
-  const before = messages.length;
-  parent.spawn(parent.pid, spawnRequest(job, overrides));
-  const spawnMessage = messages.slice(before).find((message) => message.operation === "spawn");
-  if (!spawnMessage || spawnMessage.operation !== "spawn") {
-    throw new Error("expected spawn message");
-  }
-  return spawnMessage.transport;
+  return reserveOwnerChild(parent.options.transport, {
+    job,
+    ...(overrides.processKind ? { processKind: overrides.processKind } : {}),
+  });
+}
+
+/**
+ * The owner channel a launched guest Worker image receives in its bootstrap. These children run
+ * no Worker, so the test registers the image with the broker's process owner directly.
+ */
+function guestImageChannel(
+  broker: BrowserProcessBroker,
+  rootPid: number,
+  transport: WorkerProcessTransport,
+): WorkerProcessOwner {
+  const owners: { readonly host: ProcessOwnerHost } = Reflect.get(broker, "owners");
+  const roots: Map<number, { key: number; template: VfsIdentity }> = Reflect.get(owners, "roots");
+  const root = roots.get(rootPid)!;
+  return owners.host.registerImage(root.key, transport, root.template).channel;
+}
+
+/** A child spawned through the page's process owner and admitted by the page broker. */
+async function admitWorkerChild(
+  broker: BrowserProcessBroker,
+  parent: WorkerProcessClient,
+): Promise<WorkerProcessTransport> {
+  const pid = await parent.spawnAsync(parent.pid, spawnRequest(0));
+  await broker.admitted(pid);
+  const transport = broker.transportFor(pid);
+  if (!transport) throw new Error("missing admitted child transport");
+  return transport;
 }
 
 function expectProcessError(operation: () => unknown, errno: number) {
@@ -559,14 +591,14 @@ test("signal 0 probes racing with caller exit do not retire pending executable a
 function createBrokerFixture(onActivate?: () => void) {
   const identities = new ProcessIdentityAllocator();
   const table = new ProcessTable(identities);
-  const filesystem: ProcessFilesystem = {
-    connect() {
+  const filesystem: ProcessFilesystem = spawnableFilesystem({
+    connect(): never {
       throw new Error("unused");
     },
     revoke() {},
     reap() {},
     async quiesce() {},
-  };
+  });
   const registry = new ExecutableRegistry();
   registry.register("fixture", {
     adapter: "fixture",
@@ -624,12 +656,14 @@ test("broker signal 0 probes use authoritative directory state and never lazily 
 
     // Now activate supervisor and admit a worker child into the page table.
     const messages: WorkerProcessMessage[] = [];
-    const rootClient = createWorkerClient(rootTransport, messages, () => {});
+    const rootClient = createWorkerClient(
+      rootTransport,
+      messages,
+      () => {},
+      broker.processOwner(rootTransport.pid),
+    );
     try {
-      const childTransport = spawnWorkerChild(rootClient.client, messages);
-      childTransport.data = { filesystem: createFilesystemIdentity() };
-      const spawnMsg = messages.find((m) => m.operation === "spawn")!;
-      await broker.runtimeMessage(spawnMsg, rootTransport.pid);
+      const childTransport = await admitWorkerChild(broker, rootClient.client);
       const supervisor = await broker.ready();
       const childState = directoryState(childTransport);
       expect(table.get(childState.pid)).toBeDefined();
@@ -655,9 +689,7 @@ test("broker signal 0 probes use authoritative directory state and never lazily 
 
       // Simulate a sealed job (consuming CAS on pending) before finalization: supervisor ABI
       // must return ESRCH without finalizing the sealed row or advancing the wake word.
-      const sealedChild = spawnWorkerChild(rootClient.client, messages);
-      sealedChild.data = { filesystem: createFilesystemIdentity() };
-      await broker.runtimeMessage(messages.at(-1)!, rootTransport.pid);
+      const sealedChild = await admitWorkerChild(broker, rootClient.client);
       const sealedState = directoryState(sealedChild);
       const sealedCompletion = supervisor.waitForExit(rootClient.client.pid, sealedState.pid);
       supervisor.exit(sealedState.pid, 0);
@@ -839,20 +871,27 @@ test("nonzero supervisor signals keep table authority for transferred jobs and s
   });
   rootTransport.data = { filesystem: createFilesystemIdentity() };
   const messages: WorkerProcessMessage[] = [];
-  const rootClient = createWorkerClient(rootTransport, messages, () => {});
+  let rootClient: ReturnType<typeof createWorkerClient> | undefined;
   let parentClient: ReturnType<typeof createWorkerClient> | undefined;
   try {
     await broker.adoptRuntimeRoot(rootTransport, { memory: [] });
+    rootClient = createWorkerClient(
+      rootTransport,
+      messages,
+      () => {},
+      broker.processOwner(rootTransport.pid),
+    );
 
     // Case 1: directory-backed tree where parent exits (uncollected) and supervisor transfers
     // grandchild's independent job to grandparent while directory still names the exited parent.
-    const parentTransport = spawnWorkerChild(rootClient.client, messages);
-    parentTransport.data = { filesystem: createFilesystemIdentity() };
-    await broker.runtimeMessage(messages.at(-1)!, rootTransport.pid);
-    parentClient = createWorkerClient(parentTransport, messages, () => {});
-    const grandTransport = spawnWorkerChild(parentClient.client, messages);
-    grandTransport.data = { filesystem: createFilesystemIdentity() };
-    await broker.runtimeMessage(messages.at(-1)!, parentTransport.pid);
+    const parentTransport = await admitWorkerChild(broker, rootClient.client);
+    parentClient = createWorkerClient(
+      parentTransport,
+      messages,
+      () => {},
+      guestImageChannel(broker, rootTransport.pid, parentTransport),
+    );
+    const grandTransport = await admitWorkerChild(broker, parentClient.client);
 
     const supervisor = await broker.ready();
     const grandJob = directoryState(grandTransport).job;
@@ -888,7 +927,7 @@ test("nonzero supervisor signals keep table authority for transferred jobs and s
     expect(rootAbi.imports.kill_job!(standaloneForJobId, Signal.SIGINT)).toBe(0);
   } finally {
     parentClient?.descriptors.dispose();
-    rootClient.descriptors.dispose();
+    rootClient?.descriptors.dispose();
     await broker.dispose();
   }
 });

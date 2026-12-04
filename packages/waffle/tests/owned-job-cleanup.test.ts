@@ -38,8 +38,10 @@ import { FilesystemSection } from "../core/filesystem-section.js";
 import { filesystemFileFixture } from "./fixtures/filesystem-file.js";
 import {
   createFilesystemDescriptorCodec,
-  isFilesystemDescriptorToken,
+  isFilesystemKernelFdToken,
 } from "../proc/filesystem-codec.js";
+import { createOwnerHarness, type OwnerHarnessOptions } from "./owner-harness.js";
+import { spawnableFilesystem } from "./owner-page-helpers.js";
 
 const cleanups: (() => void | Promise<void>)[] = [];
 afterEach(async () => {
@@ -204,6 +206,7 @@ test("CLEANUP wait preserves pending handled signals and validates output before
 function sharedFixture(
   options: Partial<SupervisorOptions> = {},
   suppliedCodec?: WorkerDescriptorCodec,
+  harness: Partial<OwnerHarnessOptions> = {},
 ) {
   const transport = createWorkerProcessTransport({ capacity: 16 });
   const rootState = workerProcessState(transport);
@@ -228,7 +231,9 @@ function sharedFixture(
   };
   const broker = new WorkerProcessBroker({ supervisor: async () => s, codec });
   broker.adoptRoot(transport);
+  const owner = createOwnerHarness({ broker, root: transport, ...harness });
   cleanups.push(() => {
+    owner.dispose();
     broker.dispose();
     s.dispose();
   });
@@ -240,16 +245,19 @@ function sharedFixture(
       descriptors,
       codec,
       postMessage: (m) => messages.push(structuredClone(m)),
+      processOwner: owner.channel(value),
     });
   };
+  let admitted = 0;
+  /** Wait for the next committed spawn, in commit order, to be admitted and started. */
   async function admit() {
-    const notice = messages.shift()!;
-    if (notice.operation !== "spawn") throw new Error("expected spawn");
-    await broker.handle(notice, workerProcessState(notice.transport).parentPid);
-    await s.start(notice.transport.pid);
-    return notice.transport;
+    const pid = Array.from(owner.payloads.keys())[admitted++];
+    if (pid === undefined) throw new Error("expected spawn");
+    await owner.admitted(pid);
+    await s.start(pid);
+    return owner.transport(pid);
   }
-  return { s, transport, broker, client, root: client(transport), messages, admit };
+  return { s, transport, broker, owner, client, root: client(transport), messages, admit };
 }
 async function sharedRetirementFixture() {
   const fence = Promise.withResolvers<void>();
@@ -263,27 +271,26 @@ async function sharedRetirementFixture() {
     fence.resolve();
     physical.resolve();
   });
-  child = f.root.spawn(f.root.pid, spec(true));
+  child = await f.root.spawnAsync(f.root.pid, spec(true));
   const transport = await f.admit();
   return { f, fence, physical, job: workerProcessState(transport).job };
 }
 test("shared fatal owner closes queued owned child and grandchild without blocking admission", async () => {
   const f = sharedFixture();
-  const ownerPid = f.root.spawn(f.root.pid, spec());
+  const ownerPid = await f.root.spawnAsync(f.root.pid, spec());
   const owner = f.client(await f.admit());
-  const childPid = owner.spawn(ownerPid, spec(true));
-  const childNotice = f.messages.shift()!;
-  if (childNotice.operation !== "spawn") throw new Error("expected child");
-  const child = f.client(childNotice.transport);
-  const grandchild = child.spawn(childPid, spec(false, child.job));
-  const grandchildNotice = f.messages.shift()!;
-  if (grandchildNotice.operation !== "spawn") throw new Error("expected grandchild");
+  // Both launch payloads stay in flight until the owner has died.
+  f.owner.hold();
+  const childPid = await owner.spawnAsync(ownerPid, spec(true));
+  const child = f.client(f.owner.transport(childPid));
+  const grandchild = await child.spawnAsync(childPid, spec(false, child.job));
   f.root.kill(ownerPid, 9);
   const signal = f.messages.shift()!;
   await f.broker.handle(signal, f.root.pid);
   expect(f.s.get(ownerPid)?.result).toBeNull();
-  await f.broker.handle(childNotice, ownerPid);
-  await f.broker.handle(grandchildNotice, childPid);
+  f.owner.deliver();
+  await f.owner.admitted(childPid);
+  await f.owner.admitted(grandchild);
   const result = await f.s.waitForExit(f.root.pid, ownerPid);
   expect(result).toMatchObject({ kind: "signaled", code: 9 });
   expect(f.s.get(childPid)).toBeUndefined();
@@ -299,17 +306,17 @@ test("shared owned closure retires active nested jobs while independent jobs sur
       },
     }),
   });
-  const ownerPid = f.root.spawn(f.root.pid, spec());
+  const ownerPid = await f.root.spawnAsync(f.root.pid, spec());
   const owner = f.client(await f.admit());
-  const childPid = owner.spawn(ownerPid, spec(true));
+  const childPid = await owner.spawnAsync(ownerPid, spec(true));
   const child = f.client(await f.admit());
-  const grandchild = child.spawn(childPid, spec(false, child.job));
+  const grandchild = await child.spawnAsync(childPid, spec(false, child.job));
   await f.admit();
-  const nested = child.spawn(childPid, spec(true));
+  const nested = await child.spawnAsync(childPid, spec(true));
   await f.admit();
-  const detached = owner.spawn(ownerPid, spec());
+  const detached = await owner.spawnAsync(ownerPid, spec());
   await f.admit();
-  const background = owner.spawn(ownerPid, spec(false, -1));
+  const background = await owner.spawnAsync(ownerPid, spec(false, -1));
   await f.admit();
   f.root.kill(ownerPid, 9);
   await f.broker.handle(f.messages.shift()!, f.root.pid);
@@ -337,11 +344,13 @@ test("owner fatal selection during export rolls back the unpublished owned reser
   };
   const f = sharedFixture({}, codec);
   const fd = f.root.options.descriptors.open({ kind: "directory", handle: 1 }, 0n, 0n);
-  expect(() =>
-    f.root.spawn(f.root.pid, { ...spec(true), fds: [{ parent: fd, child: 17 }] }),
-  ).toThrow();
-  expect(discarded).toBe(1);
-  expect(f.messages.some((message) => message.operation === "spawn")).toBe(false);
+  await expect(
+    f.root.spawnAsync(f.root.pid, { ...spec(true), fds: [{ parent: fd, child: 17 }] }),
+  ).rejects.toThrow();
+  // The request describes descriptors without references, so there is nothing to discard,
+  // and the owner refuses an exiting source before it reserves anything.
+  expect(discarded).toBe(0);
+  expect(f.owner.payloads.size).toBe(0);
   await f.broker.handle(f.messages.shift()!, f.root.pid);
   await f.s.waitForExit(0, f.root.pid);
   expect(Array.from(directoryGroups(f.transport.directory), (group) => group.id)).toEqual([
@@ -362,9 +371,8 @@ test("reentrant export cannot rewrite the captured job selector or lifetime", as
   const f = sharedFixture({}, codec);
   const fd = f.root.options.descriptors.open({ kind: "directory", handle: 1 }, 0n, 0n);
   request.fds = [{ parent: fd, child: 17 }];
-  const pid = f.root.spawn(f.root.pid, request);
-  const notice = f.messages[0];
-  if (notice?.operation !== "spawn") throw new Error("expected spawn");
+  const pid = await f.root.spawnAsync(f.root.pid, request);
+  const notice = f.owner.payloads.get(pid)!;
   expect(notice.request.job).toBe(0);
   expect(notice.request.jobLifetime).toBe("caller-fatal");
   await f.admit();
@@ -530,7 +538,7 @@ test("shared CLEANUP reports physical-retirement error without collecting the jo
     launch: () => ({ terminate: () => Promise.reject(failure) }),
     onError() {},
   });
-  const pid = f.root.spawn(f.root.pid, spec());
+  const pid = await f.root.spawnAsync(f.root.pid, spec());
   const transport = await f.admit();
   const job = workerProcessState(transport).job;
   f.root.kill(pid, 9);
@@ -649,7 +657,7 @@ function cleanupWorker(f: ReturnType<typeof sharedFixture>, job: number) {
   });
   return { ready: ready.promise, finished: finished.promise, notices };
 }
-test("shared owned cleanup releases a real sparse filesystem token only through its section fence", async () => {
+test("shared owned cleanup stops a child holding a real inherited file only after its section fence", async () => {
   const filesystemCleanups: (() => void | Promise<void>)[] = [];
   cleanups.push(async () => {
     while (filesystemCleanups.length) await filesystemCleanups.pop()!();
@@ -660,14 +668,21 @@ test("shared owned cleanup releases a real sparse filesystem token only through 
     revokeVfsIdentity(identity);
     reapVfsIdentity(identity);
   });
-  const exporter = createFilesystemDescriptorCodec(fs.client, identity);
-  const importer = createFilesystemDescriptorCodec(identity, undefined, (transferId) =>
-    fs.client.discardHandle(transferId),
-  );
+  const exporter = createFilesystemDescriptorCodec(fs.client);
+  const importer = createFilesystemDescriptorCodec(identity);
   const codec: WorkerDescriptorCodec = {
     export: exporter.export,
     import: importer.import,
     discard: exporter.discard,
+  };
+  // The owner's SPAWN_FDS: each clone gets a fresh number in the child's kernel table.
+  const cloned: number[][] = [];
+  const kernel = {
+    async spawnFds(_parent: number, _child: number, fds: readonly number[]) {
+      cloned.push(fds.slice());
+      return fds.map((fd) => fd + 100);
+    },
+    async exitProcess() {},
   };
   const section = new FilesystemSection(identity);
   let child = 0,
@@ -686,6 +701,7 @@ test("shared owned cleanup releases a real sparse filesystem token only through 
       },
     },
     codec,
+    { kernel },
   );
   const fd = f.root.options.descriptors.open(
     { kind: "file", handle: fs.handle, offset: 0, append: false },
@@ -693,11 +709,14 @@ test("shared owned cleanup releases a real sparse filesystem token only through 
     0n,
     () => fs.client.release(fs.handle),
   );
-  child = f.root.spawn(f.root.pid, { ...spec(true), fds: [{ parent: fd, child: 1000000 }] });
-  const notice = f.messages[0];
-  if (notice?.operation !== "spawn") throw new Error("expected spawn");
-  const token = notice.transport.resources[0];
-  if (!isFilesystemDescriptorToken(token)) throw new Error("expected filesystem token");
+  child = await f.root.spawnAsync(f.root.pid, {
+    ...spec(true),
+    fds: [{ parent: fd, child: 1000000 }],
+  });
+  const token = f.owner.transport(child).resources[0];
+  if (!isFilesystemKernelFdToken(token)) throw new Error("expected a kernel fd description");
+  // The child holds the owner's clone, not the parent's fd.
+  expect(cloned).toEqual([[token.kernelFd - 100]]);
   f.root.options.descriptors.close(fd);
   await f.admit();
   expect(f.s.get(child)?.image.descriptors.get(1000000)?.resource.kind).toBe("file");
@@ -711,8 +730,6 @@ test("shared owned cleanup releases a real sparse filesystem token only through 
   cleanups.pop();
   await f.s.waitForExit(0, f.root.pid);
   expect(stopped).toBe(true);
-  // The retired descriptor discards its kernel transfer token.
-  expect(() => fs.client.importHandle(token.transferId, "file")).toThrow();
   expect(await fs.page.readFile("/file")).toEqual(new TextEncoder().encode("abcdef"));
 });
 test("global shutdown retains shared owned dependencies until fences and physical stops settle", async () => {
@@ -849,14 +866,14 @@ function adoptedShellRoot(fatal: boolean) {
     table: new ProcessTable(identities),
     registry,
     onError() {},
-    filesystem: {
+    filesystem: spawnableFilesystem({
       connect(): never {
         throw new Error("unused");
       },
       revoke() {},
       reap() {},
       async quiesce() {},
-    },
+    }),
     launch(context) {
       const child = new Worker("Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);", {
         eval: true,
@@ -881,19 +898,25 @@ function adoptedShellRoot(fatal: boolean) {
   const events: { kind: string; [key: string]: unknown }[] = [];
   let arrived: (() => void) | undefined;
   const notices: Promise<void>[] = [];
-  const worker = new Worker(new URL("./fixtures/owned-job-root-worker.ts", import.meta.url), {
-    workerData: { transport, gate, fatal },
-  });
-  worker.on("message", (message: WorkerProcessMessage | { kind: string }) => {
-    if ("type" in message) notices.push(broker.runtimeMessage(message, rootPid));
-    else events.push(message);
-    arrived?.();
-  });
-  worker.on("error", (error) => events.push({ kind: "error", error }));
+  let worker: Worker | undefined;
+  /** Run the root's guest Worker; it needs the adopted root's process-owner channel. */
+  function start() {
+    const processOwner = broker.processOwner(rootPid);
+    worker = new Worker(new URL("./fixtures/owned-job-root-worker.ts", import.meta.url), {
+      workerData: { transport, processOwner, gate, fatal },
+      transferList: [processOwner.port as never],
+    });
+    worker.on("message", (message: WorkerProcessMessage | { kind: string }) => {
+      if ("type" in message) notices.push(broker.runtimeMessage(message, rootPid));
+      else events.push(message);
+      arrived?.();
+    });
+    worker.on("error", (error) => events.push({ kind: "error", error }));
+  }
   cleanups.push(async () => {
     Atomics.store(gate, 0, 1);
     Atomics.notify(gate, 0);
-    await worker.terminate();
+    await worker?.terminate();
     for (const child of children.values()) await child.terminate();
     await broker.dispose();
   });
@@ -904,19 +927,23 @@ function adoptedShellRoot(fatal: boolean) {
       await new Promise<void>((resolve) => (arrived = resolve));
     }
   }
-  return { broker, transport, rootPid, gate, stopped, next, notices };
+  return { broker, transport, rootPid, gate, stopped, next, notices, start };
 }
 for (const fatal of [false, true])
   test(`adopted shell root keeps handled TERM through owned-job CLEANUP and real worker retirement (fatal=${fatal})`, async () => {
     const shell = adoptedShellRoot(fatal);
     await shell.broker.adoptRuntimeRoot(shell.transport, { memory: [], stop() {} });
+    shell.start();
     const spawned = (await shell.next("spawned")) as {
       kind: string;
       owned: number;
       job: number;
       detached: number;
     };
-    await Promise.all(shell.notices);
+    await Promise.all([
+      shell.broker.admitted(spawned.owned),
+      shell.broker.admitted(spawned.detached),
+    ]);
     const s = await shell.broker.ready();
     await Promise.all([s.start(spawned.owned), s.start(spawned.detached)]);
     expect(s.job(spawned.job)?.jobLifetime).toBe("caller-fatal");
@@ -987,10 +1014,9 @@ test("a shared legacy job collection keeps the late child handle in its fatal ow
     },
   });
   cleanups.push(() => handle.resolve({ terminate() {} }));
-  const child = f.root.spawn(f.root.pid, spec(true));
-  const notice = f.messages.shift()!;
-  await f.broker.handle(notice, f.root.pid);
-  const job = workerProcessState(notice.transport).job;
+  const child = await f.root.spawnAsync(f.root.pid, spec(true));
+  await f.owner.admitted(child);
+  const job = workerProcessState(f.owner.transport(child)).job;
   const starting = f.s.start(child);
   await entered.promise;
   f.root.kill(child, 9);
@@ -1093,14 +1119,14 @@ async function closeOwnedJobWithCollection(
 ) {
   const errors: unknown[] = [];
   const f = sharedFixture({ onError: (error) => errors.push(error) });
-  const ownerPid = f.root.spawn(f.root.pid, spec());
+  const ownerPid = await f.root.spawnAsync(f.root.pid, spec());
   const owner = f.client(await f.admit());
-  const childPid = owner.spawn(ownerPid, spec(true));
-  const notice = f.messages.shift()!;
-  if (notice.operation !== "spawn") throw new Error("expected child spawn");
+  if (state === "queued") f.owner.hold();
+  const childPid = await owner.spawnAsync(ownerPid, spec(true));
+  const notice = f.owner.payloads.get(childPid)!;
   const job = workerProcessState(notice.transport).job;
   if (state !== "queued") {
-    await f.broker.handle(notice, ownerPid);
+    await f.owner.admitted(childPid);
     await f.s.start(childPid);
   }
   if (state === "exited") {
@@ -1111,7 +1137,10 @@ async function closeOwnedJobWithCollection(
   const injection = collectBeforeHeaderCheck(f.transport.directory, job, k, collection);
   f.root.kill(ownerPid, 9);
   await f.broker.handle(f.messages.shift()!, f.root.pid);
-  if (state === "queued") await f.broker.handle(notice, ownerPid).catch(() => {});
+  if (state === "queued") {
+    f.owner.deliver();
+    await f.owner.admitted(childPid);
+  }
   const result = await hangCap(f.s.waitForExit(f.root.pid, ownerPid), errors).finally(() =>
     injection.restore(),
   );
@@ -1152,9 +1181,9 @@ test("a failed owned closure does not block a later cleanup of the same job", as
       if (error === failure) reported.resolve();
     },
   });
-  const ownerPid = f.root.spawn(f.root.pid, spec());
+  const ownerPid = await f.root.spawnAsync(f.root.pid, spec());
   const owner = f.client(await f.admit());
-  owner.spawn(ownerPid, spec(true));
+  await owner.spawnAsync(ownerPid, spec(true));
   const child = f.client(await f.admit());
   const subscribe = spyOn(f.s, "onJobRetirement").mockImplementationOnce(() => {
     throw failure;

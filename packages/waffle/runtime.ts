@@ -129,10 +129,13 @@ export type RuntimeFilesystem = Omit<
   | "connectObserved"
   | "connectSibling"
   | "stageSuccessor"
+  | "attachSpawned"
+  | "exitSpawned"
+  | "bindSpawnPort"
+  | "fenceSpawnPort"
   | "detachSibling"
   | "beginRuntimeDispose"
   | "stopWatches"
-  | "discardFd"
   | "mounts"
   | "createViewPort"
 >;
@@ -158,10 +161,13 @@ export type ProcessService = Omit<
   | "operationDiagnostics"
   | "prepareOperationDiagnostics"
   | "adoptCommandRoot"
+  | "commandSpawn"
   | "retireCommandRoot"
   | "commandPipeHost"
   | "checkCommandCleanup"
   | "stopCommandRoot"
+  | "processFault"
+  | "processFaultSettled"
 > & {
   ready(): Promise<RuntimeSupervisor>;
 };
@@ -235,6 +241,7 @@ export interface RuntimeOptions extends FilesystemRuntimeOptions {
     readonly fs?: WorkerSource;
     readonly preview1?: WorkerSource;
     readonly notification?: WorkerSource;
+    readonly processOwner?: WorkerSource;
     readonly gpu?: WorkerSource;
   };
   /** Inject a host, not a second runtime. The factory receives this runtime's exact owners. */
@@ -341,6 +348,8 @@ const processCapabilities = {
   retainRoot: "method",
   adoptRoot: "async",
   adoptRuntimeRoot: "async",
+  processOwner: "method",
+  admitted: "async",
   revokeRuntimeProcess: "method",
   runtimeMessage: "async",
   rejectRuntimeMessage: "method",
@@ -996,7 +1005,10 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
             reap: (identity) => filesystem.reap(identity),
             quiesce: (identity) => filesystem.quiesce(identity),
             stageSuccessor: (source, keptFds) => filesystem.stageSuccessor(source, keptFds),
-            discardFd: (transferId) => filesystem.discardFd(transferId),
+            attachSpawned: (template, child) => filesystem.attachSpawned(template, child),
+            exitSpawned: (pid) => filesystem.exitSpawned(pid),
+            bindSpawnPort: (port, lost) => filesystem.bindSpawnPort(port, lost),
+            fenceSpawnPort: (tag) => filesystem.fenceSpawnPort(tag),
           },
           identities,
           registry: activeRegistry,
@@ -1004,6 +1016,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
           onProcessAdmission: options.onProcessAdmission,
           observeOperations,
           notificationWorker: options.workers?.notification,
+          processOwnerWorker: options.workers?.processOwner,
           memoryGroups: options.memoryGroups,
           assertProgramsCoherent: () => programCollection.assertCoherent(),
           launchCommand: (context, capabilities) =>

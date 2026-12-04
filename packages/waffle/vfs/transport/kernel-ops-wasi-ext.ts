@@ -88,12 +88,7 @@ const DRAIN_REPLY_FRAME_BYTES = 2;
 /** "overflow" is the longest batch kind: two bytes more than "events" or "closed". */
 const LONGEST_KIND_EXTRA_BYTES = 2;
 
-interface ExportedFdToken {
-  readonly ofd: CanonicalOfd;
-  readonly rights: bigint;
-}
-
-/** Per-dispatcher registry for guest SAB watches and cross-process FD transfers (Phase 5). */
+/** Per-dispatcher registry for guest SAB watches (Phase 5). */
 export class WasiExtRegistry {
   private readonly watches = new Map<number, GuestWatchSub>();
   /**
@@ -101,9 +96,7 @@ export class WasiExtRegistry {
    * a released lane's groups go with it.
    */
   private readonly groupsByLane = new WeakMap<Int32Array, Map<number, DrainGroup>>();
-  private readonly exports = new Map<bigint, ExportedFdToken>();
   private nextWatchId = 1;
-  private nextTransferId = 1n;
   private closed = false;
 
   /**
@@ -244,74 +237,9 @@ export class WasiExtRegistry {
     if (--sub.group.open === 0) this.groupsByLane.get(sub.ctrl)?.delete(sub.group.id);
   }
 
-  exportFd(host: Phase2DispatchHost, pid: number, fd: number): bigint {
-    const proc = host.processTable.requireProcess(pid);
-    const entry = proc.fds.require(fd);
-    entry.ofd.retain();
-    const id = this.nextTransferId++;
-    this.exports.set(id, { ofd: entry.ofd, rights: entry.rights });
-    return id;
-  }
-
-  importFd(host: Phase2DispatchHost, pid: number, transferId: bigint): number {
-    const token = this.exports.get(transferId);
-    if (!token) throw new VfsErrnoError(Errno.EBADF, `Invalid transfer token ${transferId}`);
-    this.exports.delete(transferId);
-    const proc = host.processTable.requireProcess(pid);
-    const slot = proc.fds.reserveSlot(0);
-    try {
-      return slot.commit(token.ofd, { cloexec: false, rights: token.rights });
-    } catch (err) {
-      slot.release();
-      void token.ofd.drop().catch(() => {});
-      throw err;
-    }
-  }
-
-  async discardFd(transferId: bigint): Promise<void> {
-    const token = this.exports.get(transferId);
-    if (!token) return;
-    this.exports.delete(transferId);
-    await token.ofd.drop().catch(() => {});
-  }
-
-  async readExportedFd(transferId: bigint, offset: bigint, length: number): Promise<Uint8Array> {
-    const token = this.exports.get(transferId);
-    if (!token || token.ofd.resource.kind !== "vfs") {
-      throw new VfsErrnoError(Errno.EBADF, `Invalid exported file token ${transferId}`);
-    }
-    const buf = new Uint8Array(Math.max(0, length));
-    const n = await token.ofd.resource.file.read(buf, { offset });
-    return n === buf.byteLength ? buf : buf.subarray(0, n);
-  }
-
-  async writeExportedFd(
-    transferId: bigint,
-    offset: bigint,
-    bytes: Uint8Array,
-    append: boolean,
-  ): Promise<{ readonly written: number; readonly offset: bigint }> {
-    const token = this.exports.get(transferId);
-    if (!token || token.ofd.resource.kind !== "vfs") {
-      throw new VfsErrnoError(Errno.EBADF, `Invalid exported file token ${transferId}`);
-    }
-    if (append) {
-      const st = await token.ofd.resource.file.stat();
-      const n = await token.ofd.resource.file.write(bytes, { offset: st.size });
-      return { written: n, offset: st.size + BigInt(n) };
-    }
-    const n = await token.ofd.resource.file.write(bytes, { offset });
-    return { written: n, offset: offset + BigInt(n) };
-  }
-
   async closeAll(): Promise<void> {
     this.closed = true;
     for (const sub of Array.from(this.watches.values())) this.forgetWatch(sub);
-    const tokens = Array.from(this.exports.values());
-    this.exports.clear();
-    for (const token of tokens) {
-      await token.ofd.drop().catch(() => {});
-    }
   }
 }
 
@@ -483,21 +411,6 @@ export async function dispatchWasiExtOp(
     }
     case VfsOpcode.WATCH_CLOSE: {
       ext.closeWatch(pid, Number(req.arg0));
-      host.finishOk(0n, 0);
-      return true;
-    }
-    case VfsOpcode.EXPORT_FD: {
-      const transferId = ext.exportFd(host, pid, Number(req.arg0));
-      host.finishOk(transferId, 0);
-      return true;
-    }
-    case VfsOpcode.IMPORT_FD: {
-      const fd = ext.importFd(host, pid, req.arg0);
-      host.finishOk(BigInt(fd), 0);
-      return true;
-    }
-    case VfsOpcode.DISCARD_FD: {
-      await ext.discardFd(req.arg0);
       host.finishOk(0n, 0);
       return true;
     }
