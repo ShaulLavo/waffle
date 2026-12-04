@@ -10,6 +10,7 @@ pub mod config;
 pub mod destination;
 pub mod error;
 pub mod flows;
+pub mod head;
 pub mod issuer;
 pub mod js;
 pub mod log;
