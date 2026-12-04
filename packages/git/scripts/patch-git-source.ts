@@ -491,6 +491,15 @@ exports.isReservedEntryName = isReservedEntryName;`,
     core: true,
   },
   {
+    // The parent check asked `ignore` about `d`, which a directory pattern such as `d/` never
+    // matches, so `!x` in `d/.gitignore` re-included `d/x` although `d/` excludes `d`. Native
+    // `prep_exclude` checks each leading path as a directory, and `ignore` takes a trailing '/'
+    // as one; it then checks every directory above the parent too.
+    pristine: `      if (parentdir !== '.' && ign.ignores(parentdir)) return true`,
+    patched: `      // Waffle: test the parent as a directory, as native prep_exclude does.
+      if (parentdir !== '.' && ign.ignores(parentdir + '/')) return true`,
+  },
+  {
     // Writing a config section did not escape its subsection, so a branch named `a"b` wrote
     // `[branch "a"b"]`, which native Git cannot parse. The reader already unescapes `\x`.
     pristine: `        if (subsection != null) {
