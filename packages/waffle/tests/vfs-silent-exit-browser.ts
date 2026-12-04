@@ -23,7 +23,9 @@ export type SilentExitCase =
   | "guestStealsExitLock"
   | "disposeReleasesLocks"
   | "callerOwnedDisposeReleasesLocks"
-  | "callerOwnedRetryStaysHealthy";
+  | "callerOwnedRetryStaysHealthy"
+  | "retryIgnoresEarlierOwnerLost"
+  | "retryIgnoresEarlierAcknowledgement";
 
 function outcome(promise: Promise<unknown>): Promise<string> {
   const settled = promise.then(
@@ -193,6 +195,64 @@ async function callerOwnedRetryStaysHealthy(): Promise<SilentExitReport> {
   }
 }
 
+/** The retry's outcome on a shared Worker: it serves, keeps its lock watched, and stays healthy. */
+async function retryHealth(
+  retry: ReturnType<typeof VfsWorkerHostClient.create>,
+  calls: string[],
+): Promise<SilentExitReport> {
+  calls.push(await outcome(retry.ready));
+  calls.push(await outcome(retry.client.stat("/")));
+  calls.push(await watching());
+  calls.push(retry.client.failure?.message ?? "healthy");
+  const dispose = await outcome(retry.client.dispose());
+  return { calls, status: "", error: "", dispose, final: "" };
+}
+
+/**
+ * An earlier client's exit lock is taken, and its `owner-lost` is still queued when the retry takes
+ * over the shared Worker's port. That loss names the earlier lock, so the retry ignores it. The
+ * kernel is already initialized, so the retry's `init` is refused, but it still serves.
+ */
+async function retryIgnoresEarlierOwnerLost(): Promise<SilentExitReport> {
+  const worker = new Worker("/silent-exit-fs-worker.js", { type: "module" });
+  const giveBack = Promise.withResolvers<void>();
+  try {
+    await VfsWorkerHostClient.open({ mounts: [{ at: "/", type: "tmpfs" }] }, { worker });
+    const { held = [] } = await navigator.locks.query();
+    const name = held.find((lock) => (lock.name ?? "").startsWith(LOCK_PREFIX))?.name;
+    const retry = Promise.withResolvers<ReturnType<typeof VfsWorkerHostClient.create>>();
+    void navigator.locks.request(name ?? `${LOCK_PREFIX}missing`, { steal: true }, () => {
+      // Same task as the steal: the Worker's `owner-lost` arrives after the retry took the port.
+      const config = { mounts: [{ at: "/", type: "tmpfs" as const }] };
+      retry.resolve(VfsWorkerHostClient.create(config, { worker }));
+      return giveBack.promise;
+    });
+    return await retryHealth(await retry.promise, [name ? "taken" : "not held"]);
+  } finally {
+    giveBack.resolve();
+    worker.terminate();
+  }
+}
+
+/**
+ * The first startup's `init` cannot be posted, and the retry takes over the shared Worker at once,
+ * before the first exit lock is answered. That answer names the earlier lock, so the retry waits
+ * for its own.
+ */
+async function retryIgnoresEarlierAcknowledgement(): Promise<SilentExitReport> {
+  const worker = new Worker("/silent-exit-fs-worker.js", { type: "module" });
+  try {
+    const uncloneable = { mounts: [{ at: "/", type: "tmpfs" }], unsent: () => {} };
+    const first = VfsWorkerHostClient.create(uncloneable as never, { worker });
+    const retry = VfsWorkerHostClient.create({ mounts: [{ at: "/", type: "tmpfs" }] }, { worker });
+    const firstOutcome = await outcome(first.ready);
+    const calls = [firstOutcome.startsWith("rejected") ? "unsent" : firstOutcome];
+    return await retryHealth(retry, calls);
+  } finally {
+    worker.terminate();
+  }
+}
+
 const cases: Record<SilentExitCase, () => Promise<SilentExitReport>> = {
   exitAfterManyOperations,
   exitDuringDispose,
@@ -202,6 +262,8 @@ const cases: Record<SilentExitCase, () => Promise<SilentExitReport>> = {
   disposeReleasesLocks,
   callerOwnedDisposeReleasesLocks,
   callerOwnedRetryStaysHealthy,
+  retryIgnoresEarlierOwnerLost,
+  retryIgnoresEarlierAcknowledgement,
 };
 
 /** @browserEntry Run one silent-exit case against the real kernel Worker. */

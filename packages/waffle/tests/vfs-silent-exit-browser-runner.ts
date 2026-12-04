@@ -12,6 +12,8 @@ const EXITED = "rejected: VFS Kernel Worker exited";
 const failedThenDisposed = { status: "failed", error: "VFS Kernel Worker exited" };
 const disposedCleanly = { dispose: "resolved", final: "disposed" };
 const released = "exit locks: held 0, pending 0";
+const healthyRetry = ["resolved", "resolved", "exit locks: held 1, pending 1", "healthy"];
+const retryDisposed = { status: "", error: "", dispose: "resolved", final: "" };
 
 const expected: Record<SilentExitCase, SilentExitReport> = {
   exitAfterManyOperations: { calls: [EXITED, EXITED], ...failedThenDisposed, ...disposedCleanly },
@@ -33,6 +35,13 @@ const expected: Record<SilentExitCase, SilentExitReport> = {
     dispose: "resolved",
     final: "",
   },
+  retryIgnoresEarlierOwnerLost: {
+    calls: ["taken", "rejected: VFS Kernel Worker already initialized"].concat(
+      healthyRetry.slice(1),
+    ),
+    ...retryDisposed,
+  },
+  retryIgnoresEarlierAcknowledgement: { calls: ["unsent"].concat(healthyRetry), ...retryDisposed },
   callerOwnedDisposeReleasesLocks: {
     calls: ["resolved", released],
     status: "",

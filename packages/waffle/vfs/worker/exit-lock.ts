@@ -3,7 +3,6 @@ import {
   type KernelExitLockMessage,
   type KernelWorkerNotification,
   type KernelWorkerRequest,
-  type KernelWorkerResponse,
 } from "./protocol.js";
 
 /**
@@ -12,17 +11,17 @@ import {
  * however it ended. Nothing else is admitted, not even `init`, until the lock is held, so an exit
  * during startup is reported too. A lock taken from the Worker is reported as `owner-lost`, since
  * the taker may keep it from the page's waiter. `releaseExitLock` lets a Worker the page keeps
- * alive drop its current lock; each `holdExitLock` gets its own release. A page without Web Locks
- * never sends `holdExitLock`, and nothing waits.
+ * alive drop that lock; every message names its lock, so a client that shares this Worker with
+ * an earlier one never acts on the earlier lock. A page without Web Locks never sends
+ * `holdExitLock`, and nothing waits.
  */
 export function admitAfterExitLock(
   page: { postMessage(message: unknown): void },
   serve: (request: KernelWorkerRequest) => void,
 ): (event: MessageEvent) => void {
-  const send = (message: KernelWorkerResponse | KernelWorkerNotification) =>
-    page.postMessage(message);
+  const send = (message: KernelWorkerNotification) => page.postMessage(message);
   let waiting: KernelWorkerRequest[] | undefined;
-  let release: (() => void) | undefined;
+  const releases = new Map<string, () => void>();
 
   const admit = () => {
     const queued = waiting ?? [];
@@ -30,31 +29,31 @@ export function admitAfterExitLock(
     for (const request of queued) serve(request);
   };
 
-  const hold = (id: number, name: string) => {
+  const hold = (name: string) => {
     waiting = [];
     const locks = (globalThis as { navigator?: { locks?: LockManager } }).navigator?.locks;
     if (!locks) {
-      send({ id, ok: false, message: "Web Locks API is unavailable" });
+      send({ type: "exit-lock", name, held: false });
       admit();
       return;
     }
     const released = Promise.withResolvers<void>();
-    release = released.resolve;
+    releases.set(name, released.resolve);
     let held = false;
     locks
       .request(name, () => {
         held = true;
-        send({ id, ok: true });
+        send({ type: "exit-lock", name, held: true });
         admit();
         return released.promise;
       })
-      .catch((error: unknown) => {
+      .catch(() => {
+        releases.delete(name);
         if (held) {
-          send({ type: "owner-lost", message: KERNEL_EXITED });
+          send({ type: "owner-lost", message: KERNEL_EXITED, exitLock: name });
           return;
         }
-        const message = error instanceof Error ? error.message : String(error);
-        send({ id, ok: false, message });
+        send({ type: "exit-lock", name, held: false });
         admit();
       });
   };
@@ -62,12 +61,12 @@ export function admitAfterExitLock(
   return (event: MessageEvent) => {
     const message = event.data as KernelWorkerRequest | KernelExitLockMessage;
     if (message.type === "holdExitLock") {
-      hold(message.id, message.name);
+      hold(message.name);
       return;
     }
     if (message.type === "releaseExitLock") {
-      release?.();
-      release = undefined;
+      releases.get(message.name)?.();
+      releases.delete(message.name);
       return;
     }
     if (waiting) {

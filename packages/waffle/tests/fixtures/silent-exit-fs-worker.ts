@@ -47,7 +47,7 @@ scope.onmessage = (event: MessageEvent) => {
     const posted = scope.postMessage;
     scope.postMessage = (message, transfer) => {
       posted(message, transfer);
-      if ((message as { readonly id?: number }).id === request.id) scope.close();
+      if ((message as { readonly type?: string }).type === "exit-lock") scope.close();
     };
     return;
   }
