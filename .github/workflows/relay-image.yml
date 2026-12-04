@@ -70,16 +70,19 @@ jobs:
         env:
           DIGEST: ${{ steps.image.outputs.digest }}
           REGISTRY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
-          DOCKER_CONFIG: ${{ env.STAGE }}/docker
+          DOCKER_CONFIG: ${{ env.STAGE }}/home/.docker
         run: |
-          mkdir "$DOCKER_CONFIG"
+          mkdir -p "$DOCKER_CONFIG"
           printf '%s' "$REGISTRY_PASSWORD" |
             docker login --username "$GITHUB_ACTOR" --password-stdin ghcr.io
           skopeo copy --preserve-digests --dest-authfile "$DOCKER_CONFIG/config.json" \
             "oci-archive:$STAGE/image.tar" "docker://$IMAGE@$DIGEST"
+      # actions/attest reads registry credentials only from $HOME/.docker/config.json and ignores
+      # DOCKER_CONFIG, so this step's HOME is the stage directory that holds the login. The runner's
+      # own ~/.docker stays credential-free and the readback below stays anonymous.
       - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
         env:
-          DOCKER_CONFIG: ${{ env.STAGE }}/docker
+          HOME: ${{ env.STAGE }}/home
         with:
           subject-name: ${{ env.IMAGE }}
           subject-digest: ${{ steps.image.outputs.digest }}

@@ -11,11 +11,14 @@ import { imageLauncher, type DockerCommand } from "../launchers/native.ts";
 const config = {} as Parameters<Launcher["plan"]>[0];
 
 /** A stub CLI that records every command and answers from `reply`. */
-function stub(reply: (args: readonly string[]) => { status: number; stderr: string }) {
+function stub(
+  reply: (args: readonly string[]) => { status: number; stderr: string; stdout?: string },
+) {
   const calls: string[][] = [];
   const run: DockerCommand = (args) => {
     calls.push(args.slice());
-    return reply(args);
+    const result = reply(args);
+    return { ...result, stdout: result.stdout ?? "" };
   };
   return { calls, run };
 }
@@ -23,6 +26,38 @@ function stub(reply: (args: readonly string[]) => { status: number; stderr: stri
 function scratch() {
   return mkdtempSync(join(scratchRoot(), "relay-conformance-image-"));
 }
+
+test("the benchmark PID comes from the running container", async () => {
+  let pid = process.pid;
+  const cli = stub(() => ({ status: 0, stderr: "", stdout: `${pid}\n` }));
+  const image = imageLauncher("relay:test", cli.run);
+  const server = await launchWith(
+    { destinations: [] },
+    {
+      ...image,
+      plan(config, scratch) {
+        const plan = image.plan(config, scratch);
+        writeFileSync(join(scratch, "container-id"), "abc123\n");
+        return {
+          ...plan,
+          command: process.execPath,
+          args: [join(import.meta.dir, "../fixtures/server-stub.ts")],
+          signal: undefined,
+        };
+      },
+    },
+  );
+  try {
+    expect(cli.calls).toEqual([]);
+    expect(server.pid).not.toBe(pid);
+    expect(server.measurementPid()).toBe(pid);
+    expect(cli.calls).toEqual([["inspect", "--format", "{{.State.Pid}}", "abc123"]]);
+    pid = 0;
+    expect(() => server.measurementPid()).toThrow("no running relay PID");
+  } finally {
+    await server.stop("SIGKILL");
+  }
+}, 60_000);
 
 test("a signal after the container stopped goes through the daemon and is not an error", () => {
   const directory = scratch();
@@ -100,6 +135,7 @@ test("a stop whose signal delivery throws still kills the process and runs clean
   };
   const server = await launchWith({ destinations: [] }, launcher);
   await expect(server.stop()).rejects.toThrow("delivery failed");
+  expect(server.measurementPid()).toBe(server.pid);
   expect(cleaned).toEqual(["cleanup"]);
   expect((await server.exited).signal).toBe("SIGKILL");
 });

@@ -7,6 +7,17 @@ export interface DeletePageApi {
   createAndHoldDanglingIdb(name: string): Promise<string>;
   closeDanglingIdb(id: string): Promise<void>;
   waitForLockFree(id: string, timeoutMs: number): Promise<void>;
+  /**
+   * Create a workspace and open a runtime on it here that answers takeover requests with each
+   * of `answers` in turn, checkpointing `/checkpoint.txt` before every answer.
+   */
+  openConsentingWorker(name: string, answers: readonly ("release" | "decline")[]): Promise<string>;
+  /** `workspaces.requestTakeover` from here: its status, and its busy reason if any. */
+  takeOver(id: string): Promise<{ readonly status: string; readonly reason?: string }>;
+  /** Read one file of a workspace through a read-only session here. */
+  readWorkspaceFile(id: string, path: string): Promise<string>;
+  /** `openElsewhere` as `list()` and `inspect()` report it here. */
+  openElsewhere(id: string): Promise<{ readonly listed: boolean; readonly inspected: boolean }>;
   /** Mount a removed workspace by id: the errno it fails with, and whether storage came back. */
   mountRemoved(id: string): Promise<{ readonly errno: number; readonly recreated: boolean }>;
   removeAndInspect(
@@ -85,6 +96,51 @@ const pageApi: DeletePageApi = {
       await new Promise((resolve) => setTimeout(resolve, 10));
     }
     throw new Error(`Timed out waiting for lock waffle-diskfs-lock-${id} to release`);
+  },
+
+  async openConsentingWorker(name, answers) {
+    const info = await api.create({ name });
+    const pending = answers.slice();
+    let round = 0;
+    const fs: SharedFilesystem = new SharedFilesystem({
+      mounts: [{ at: "/", type: "diskfs", workspace: info.id }],
+      worker: "/fs-worker.js",
+      workspaceOwnership: {
+        releaseTimeoutMs: 5_000,
+        onReleaseRequest: async () => {
+          round++;
+          await fs.writeFileDurable("/checkpoint.txt", new TextEncoder().encode(`round ${round}`));
+          return pending.shift() ?? "decline";
+        },
+      },
+    });
+    heldWorkers.push(fs);
+    await fs.ready();
+    return info.id;
+  },
+
+  async takeOver(id) {
+    const result = await api.requestTakeover(id, { timeoutMs: 10_000 });
+    return result.status === "busy"
+      ? { status: result.status, reason: result.reason }
+      : { status: result.status };
+  },
+
+  async readWorkspaceFile(id, path) {
+    const session = await api.open(id, { writable: false });
+    try {
+      return new TextDecoder().decode((await session.filesystem.readFile(path)).bytes);
+    } finally {
+      await session.close();
+    }
+  },
+
+  async openElsewhere(id) {
+    const liveness = { liveness: true };
+    const listed = (await api.list(liveness)).find((entry) => entry.id === id);
+    if (!listed) throw new Error(`Workspace ${id} is not listed`);
+    const inspected = await api.inspect(id, liveness);
+    return { listed: listed.openElsewhere === true, inspected: inspected.openElsewhere === true };
   },
 
   async mountRemoved(id) {

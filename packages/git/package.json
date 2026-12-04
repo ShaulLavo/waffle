@@ -24,11 +24,29 @@
     ".": "./src/git.ts",
     "./program": "./src/program.ts"
   },
+  "imports": {
+    "#isomorphic-git": {
+      "types": "isomorphic-git",
+      "node": "./.build/isomorphic-git/index.cjs",
+      "default": "./.build/isomorphic-git/index.js"
+    },
+    "#isomorphic-git/managers": {
+      "types": "isomorphic-git/managers",
+      "import": "./.build/isomorphic-git/managers/index.js",
+      "require": "./.build/isomorphic-git/managers/index.cjs"
+    },
+    "#isomorphic-git/models": {
+      "types": "isomorphic-git/models",
+      "import": "./.build/isomorphic-git/models/index.js",
+      "require": "./.build/isomorphic-git/models/index.cjs"
+    }
+  },
   "scripts": {
     "build": "node scripts/build-git.ts",
+    "clean:patched": "node scripts/patch-git-source.ts clean",
     "notices": "node scripts/git-notices.ts",
     "typecheck": "tsc --noEmit",
-    "test:unit": "node scripts/test-git-local.ts && node --test scripts/test-git-review.ts tests/git-rev-parse.test.ts && bun test ./tests/git-raw-names.test.ts",
+    "test:unit": "node scripts/test-git-local.ts && node --test scripts/test-git-review.ts tests/git-rev-parse.test.ts && bun test --timeout 60000 ./tests/git-raw-names.test.ts ./tests/git-revisions.test.ts ./tests/git-separate-gitdir.test.ts ./tests/git-index-lock.test.ts ./tests/git-merge-state.test.ts",
     "test:browser": "bun scripts/test-git-six-browser.ts",
     "test:browser:lookup": "bun scripts/test-git-six-browser.ts lookup",
     "test:browser:dispose": "bun scripts/test-git-six-browser.ts dispose",

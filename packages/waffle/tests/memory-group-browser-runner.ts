@@ -72,10 +72,11 @@ try {
     buildFixture(built);
   }
   const member = new Uint8Array(verifiedFixture(built));
-  const [page, worker, fsWorker] = await Promise.all([
+  const [page, worker, fsWorker, ownerWorker] = await Promise.all([
     bundle("memory-group-browser.ts"),
     bundle("fixtures/memory-group-worker.ts"),
     bundle("../browser/fs-worker.ts"),
+    bundle("../browser/process-owner-worker.ts"),
   ]);
   const headers = {
     "Cross-Origin-Opener-Policy": "same-origin",
@@ -91,6 +92,8 @@ try {
       if (path === "/memory-group-browser.js") return new Response(page, { headers: script });
       if (path === "/memory-group-worker.js") return new Response(worker, { headers: script });
       if (path === "/fs-worker.js") return new Response(fsWorker, { headers: script });
+      if (path === "/process-owner-worker.js")
+        return new Response(ownerWorker, { headers: script });
       if (path === "/memory-group-member.wasm")
         return new Response(member, {
           headers: { ...headers, "Content-Type": "application/wasm" },

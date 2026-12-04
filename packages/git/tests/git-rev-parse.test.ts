@@ -5,7 +5,7 @@ import * as fs from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test, type TestContext } from "node:test";
-import * as git from "isomorphic-git";
+import * as git from "#isomorphic-git";
 import { runGit } from "../dist/git-command.js";
 import { nodeGitFilesystem as filesystem } from "../src/node-filesystem.ts";
 import type { GitFilesystem } from "../src/git-types.ts";
@@ -17,6 +17,11 @@ const environment = {
   TZ: "UTC",
   GIT_CONFIG_NOSYSTEM: "1",
   GIT_CONFIG_GLOBAL: "/dev/null",
+  // Native `commit` starts a detached `git maintenance run --auto`, which creates and removes
+  // `objects/maintenance.lock` while the test compares the repository's bytes.
+  GIT_CONFIG_COUNT: "1",
+  GIT_CONFIG_KEY_0: "maintenance.auto",
+  GIT_CONFIG_VALUE_0: "false",
   GIT_DISCOVERY_ACROSS_FILESYSTEM: "1",
   GIT_AUTHOR_NAME: "Revision test",
   GIT_AUTHOR_EMAIL: "revision@example.invalid",

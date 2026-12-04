@@ -1,5 +1,14 @@
 import { SharedFilesystem } from "../browser/shared-fs.js";
 import {
+  FORMAT_MAJOR_V1,
+  decodeSuperblockSlot,
+  encodeSuperblockSlot,
+} from "../vfs/diskfs/format.js";
+import { workspaceDatabaseName } from "../vfs/diskfs/workspace-database.js";
+import type { RootedFilesystem } from "../vfs/public/types.js";
+import { VfsError } from "../vfs/runtime-bridge.js";
+import { applyDiskRecords, type DiskRecord } from "./indexeddb-disk-records.js";
+import {
   opfsVolumeDirectory,
   removeOpfsDirectoryEntry,
   withStorageCleanup,
@@ -21,15 +30,21 @@ interface WorkspaceCase {
   readonly workspaces: number;
   /** Backends the case applies to; every backend when absent. */
   readonly backends?: readonly Backend[];
-  run(open: OpenWorkspace, physicalBytes: (index: number) => Promise<number>): Promise<void>;
+  run(
+    open: OpenWorkspace,
+    physicalBytes: (index: number) => Promise<number>,
+    workspace: (index: number) => string,
+  ): Promise<void>;
 }
 
 /**
- * Open workspace `index`. With `contendExtent`, the filesystem's OPFS I/O Worker holds the first
- * extent it asks for until its own request for it is refused, and reports that refusal on the
- * BroadcastChannel of that name.
+ * Open workspace `index`. A wrapper can instrument the supplied Worker and returns the entry
+ * URL followed by any supporting blob URLs, all owned by the case.
  */
-type OpenWorkspace = (index: number, contendExtent?: string) => Promise<SharedFilesystem>;
+type OpenWorkspace = (
+  index: number,
+  wrap?: (workerURL: string | URL) => readonly string[],
+) => Promise<SharedFilesystem>;
 
 /** The extent file whose sync access handle the new owner was first refused. */
 interface ExtentRefusal {
@@ -37,6 +52,7 @@ interface ExtentRefusal {
 }
 
 const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder();
 
 function check(value: unknown, message: string): asserts value {
   if (!value) throw new Error(message);
@@ -58,7 +74,10 @@ function workspaceStorage(
   readonly entry: StorageEntry;
 } {
   if (backend === "indexeddb")
-    return { workspace: logical, entry: { kind: "indexeddb", name: `waffle-diskfs-${logical}` } };
+    return {
+      workspace: logical,
+      entry: { kind: "indexeddb", name: workspaceDatabaseName(logical) },
+    };
   const workspace = `bun-wasm-${encodedName(logical)}`;
   return { workspace, entry: { kind: "opfs-directory", name: workspace } };
 }
@@ -72,10 +91,90 @@ function idbRequest<T>(request: IDBRequest<T>): Promise<T> {
   });
 }
 
+const EPOCH_KEY = ["ctrl", "epoch"];
+const META_KEYS = [
+  ["meta", 0],
+  ["meta", 1],
+];
+
+function openDiskDatabase(workspace: string): Promise<IDBDatabase> {
+  const request = indexedDB.open(workspaceDatabaseName(workspace), 1);
+  request.onupgradeneeded = () => request.result.createObjectStore("disk");
+  return idbRequest(request);
+}
+
+/** A stored record, present even when the value stored under its key is `undefined`. */
+interface StoredRecord {
+  readonly value: unknown;
+}
+
+async function readRecord(store: IDBObjectStore, key: IDBValidKey) {
+  const [count, value] = await Promise.all([
+    idbRequest(store.count(key)),
+    idbRequest<unknown>(store.get(key)),
+  ]);
+  return count === 0 ? undefined : ({ value } satisfies StoredRecord);
+}
+
+/** Raw records of a closed IndexedDB diskfs volume, undefined where the key is absent. */
+async function readDiskRecords(workspace: string, keys: readonly IDBValidKey[]) {
+  const db = await openDiskDatabase(workspace);
+  try {
+    const store = db.transaction("disk", "readonly").objectStore("disk");
+    return await Promise.all(keys.map((key) => readRecord(store, key)));
+  } finally {
+    db.close();
+  }
+}
+
+/** Store `puts` (an `undefined` value included) and remove `deletes` in a closed volume. */
+async function writeDiskRecords(
+  workspace: string,
+  puts: readonly DiskRecord[],
+  deletes: readonly IDBValidKey[] = [],
+): Promise<void> {
+  const db = await openDiskDatabase(workspace);
+  try {
+    await applyDiskRecords(db, puts, deletes);
+  } finally {
+    db.close();
+  }
+}
+
+function sameValue(left: unknown, right: unknown): boolean {
+  if (!(left instanceof Uint8Array) || !(right instanceof Uint8Array)) {
+    return JSON.stringify(left) === JSON.stringify(right);
+  }
+  return left.byteLength === right.byteLength && left.every((byte, i) => byte === right[i]);
+}
+
+function sameRecord(left: StoredRecord | undefined, right: StoredRecord | undefined): boolean {
+  if (!left || !right) return left === right;
+  return sameValue(left.value, right.value);
+}
+
+/** Mount workspace 0, expect the mount to be refused, and expect `keys` to hold what they held. */
+async function expectRefusedUnchanged(
+  open: OpenWorkspace,
+  workspace: string,
+  keys: readonly IDBValidKey[],
+): Promise<void> {
+  const before = await readDiskRecords(workspace, keys);
+  const opened: unknown = await open(0).then(
+    () => undefined,
+    (reason: unknown) => reason,
+  );
+  check(opened instanceof Error, `Expected the mount to be refused, got ${String(opened)}`);
+  const after = await readDiskRecords(workspace, keys);
+  keys.forEach((key, i) => {
+    check(sameRecord(before[i], after[i]), `Refused mount changed ${JSON.stringify(key)}`);
+  });
+}
+
 /** Bytes a closed diskfs volume occupies: its IndexedDB block records or its OPFS files. */
 async function physicalBytes(backend: Backend, workspace: string): Promise<number> {
   if (backend === "indexeddb") {
-    const open = indexedDB.open(`waffle-diskfs-${workspace}`);
+    const open = indexedDB.open(workspaceDatabaseName(workspace));
     const db = await idbRequest(open);
     try {
       const store = db.transaction("disk", "readonly").objectStore("disk");
@@ -108,15 +207,12 @@ async function deleteStorage(entry: StorageEntry): Promise<void> {
 }
 
 /**
- * A module Worker URL that runs `workerURL` after wrapping `createSyncAccessHandle()`: the first
- * request for an extent file is made while this Worker already holds that file, as the last
- * owner still does for a moment after its Web Lock is gone. The held handle closes as soon as
- * the native request settles, before its refusal reaches the caller, and the refusal is posted
- * to `channel`. Revoke the returned URLs.
+ * Wrap `createSyncAccessHandle()` so the first extent request runs while the Worker already
+ * holds that file, as the last owner can after losing its Web Lock. Release the held handle
+ * before returning the refusal and report it on `channel`.
  */
-function extentContentionURLs(workerURL: string | URL, channel: string): string[] {
-  const target = new URL(workerURL, globalThis.location.href).href;
-  const probe = `const channel = new BroadcastChannel(${JSON.stringify(channel)});
+function extentContentionProbe(channel: string): string {
+  return `const channel = new BroadcastChannel(${JSON.stringify(channel)});
 const prototype = FileSystemFileHandle.prototype;
 const create = prototype.createSyncAccessHandle;
 let contended = false;
@@ -134,10 +230,85 @@ prototype.createSyncAccessHandle = async function () {
     if (refused) channel.postMessage({ file: this.name });
   }
 };`;
+}
+
+const CLOSE_SEND_FAILURE = "Injected OPFS close send failure";
+
+const CLOSE_SEND_FAILURE_PROBE = `if (self.location.hash !== "#opfs-io") {
+  const send = MessagePort.prototype.postMessage;
+  MessagePort.prototype.postMessage = new Proxy(send, {
+    apply(target, port, args) {
+      if (args[0]?.kind === "close") throw new DOMException(${JSON.stringify(CLOSE_SEND_FAILURE)}, "DataCloneError");
+      return Reflect.apply(target, port, args);
+    },
+  });
+}`;
+
+function instrumentWorker(workerURL: string | URL, probe: string): string[] {
+  const target = new URL(workerURL, globalThis.location.href).href;
   const probeURL = URL.createObjectURL(new Blob([probe], { type: "text/javascript" }));
   // Static imports evaluate in order, so the wrapper is in place before the Worker installs.
   const entry = `import ${JSON.stringify(probeURL)};\nimport ${JSON.stringify(target)};\n`;
   return [URL.createObjectURL(new Blob([entry], { type: "text/javascript" })), probeURL];
+}
+
+async function remountAfterFailedClose(open: OpenWorkspace): Promise<void> {
+  const NativeWorker = globalThis.Worker;
+  let held: (() => void) | undefined;
+  let selected = false;
+  let stopTimer: ReturnType<typeof setTimeout> | undefined;
+  const stopHeld = () => {
+    const stop = held;
+    held = undefined;
+    stop?.();
+  };
+  // Keep a real Worker and its native metadata handle live past the old one-second open window.
+  globalThis.Worker = class extends NativeWorker {
+    private readonly delayed: boolean;
+
+    constructor(url: string | URL, options?: WorkerOptions) {
+      super(url, options);
+      this.delayed = !selected && options?.name === "waffle-opfs-io";
+      if (!this.delayed) return;
+      selected = true;
+      held = () => super.terminate();
+    }
+
+    override terminate(): void {
+      if (!this.delayed) super.terminate();
+    }
+  };
+  try {
+    const first = await open(0, (workerURL) =>
+      instrumentWorker(workerURL, CLOSE_SEND_FAILURE_PROBE),
+    );
+    await first.writeFileDurable("/handoff.txt", "kept");
+    const [root, ...support] = first.mounts.list();
+    check(root && held, "Expected a named OPFS root and its page-owned Worker");
+    for (const mount of support.reverse()) await first.mounts.unmount(mount.id);
+    const error: unknown = await first.mounts.unmount(root.id).catch((reason: unknown) => reason);
+    check(
+      error instanceof Error && error.message === CLOSE_SEND_FAILURE,
+      "Expected close send failure",
+    );
+    check(first.mounts.list().length === 0, "Unmount left the old root mounted");
+
+    const contention: unknown = await open(0).catch((reason: unknown) => reason);
+    check(
+      contention instanceof VfsError &&
+        contention.code === "WORKSPACE_BUSY" &&
+        /retry/i.test(contention.message),
+      `Expected retryable workspace contention while the old handle is held, got ${String(contention)}`,
+    );
+
+    stopTimer = setTimeout(stopHeld, 2_200);
+    const successor = await open(0);
+    check((await successor.readText("/handoff.txt")) === "kept", "Remount lost committed data");
+  } finally {
+    clearTimeout(stopTimer);
+    stopHeld();
+    globalThis.Worker = NativeWorker;
+  }
 }
 
 /** The first message on `channel`, or undefined after `ms`. */
@@ -151,7 +322,190 @@ function firstMessage<T>(channel: BroadcastChannel, ms: number): Promise<T | und
   });
 }
 
+const REPLACEMENT_ROUNDS = 30;
+const REPLACEMENT_READERS = 4;
+
+/** Distinct sizes and fills, so a torn or mixed read never matches a whole generation. */
+function replacementText(round: number): string {
+  return `generation-${round}:`.padEnd(
+    64 + (round % 7) * 1024,
+    String.fromCharCode(97 + (round % 26)),
+  );
+}
+
+async function readWholeFd(root: RootedFilesystem, path: string): Promise<string> {
+  const fd = await root.open(path, { access: "read" });
+  try {
+    const into = new Uint8Array(Number((await fd.stat()).size));
+    let filled = 0;
+    while (filled < into.byteLength) {
+      const n = await fd.read(into.subarray(filled), { offset: BigInt(filled) });
+      if (n === 0) break;
+      filled += n;
+    }
+    return textDecoder.decode(into.subarray(0, filled));
+  } finally {
+    await fd.close();
+  }
+}
+
+/** What one read of `/index` saw that is not a whole valid replacement. */
+function replacementFailure(
+  what: string,
+  text: string | undefined,
+  valid: ReadonlySet<string>,
+): readonly string[] {
+  if (text === undefined) return [`${what} found no file`];
+  if (valid.has(text)) return [];
+  return [`${what} saw ${JSON.stringify(text.slice(0, 24))}`];
+}
+
+/** One reader pass over `/index`; records its failures and reports whether it completed. */
+async function readReplacementOnce(
+  filesystem: SharedFilesystem,
+  root: RootedFilesystem,
+  valid: ReadonlySet<string>,
+  failures: string[],
+): Promise<boolean> {
+  try {
+    if ((await filesystem.stat("/index")) === undefined) failures.push("stat found no file");
+    failures.push(...replacementFailure("fd read", await readWholeFd(root, "index"), valid));
+    const bytes = await filesystem.readFile("/index");
+    failures.push(...replacementFailure("readFile", bytes && textDecoder.decode(bytes), valid));
+    return true;
+  } catch (error) {
+    failures.push(String(error));
+    return false;
+  }
+}
+
+/** Readers stat, open, read and readFile `/index` while a writer renames fresh files over it. */
+async function raceReplacements(filesystem: SharedFilesystem): Promise<void> {
+  const root = await filesystem.root("/");
+  await filesystem.writeFile("/index", replacementText(0));
+  const valid = new Set([replacementText(0)]);
+  const failures: string[] = [];
+  let reads = 0;
+  let done = false;
+  const reader = async () => {
+    while (!done) {
+      if (await readReplacementOnce(filesystem, root, valid, failures)) reads++;
+    }
+  };
+  const writer = async () => {
+    try {
+      for (let round = 1; round <= REPLACEMENT_ROUNDS; round++) {
+        valid.add(replacementText(round));
+        await filesystem.writeFile("/index.lock", replacementText(round));
+        await filesystem.move("/index.lock", "/index");
+      }
+    } finally {
+      done = true;
+    }
+  };
+  await Promise.all([writer(), ...Array.from({ length: REPLACEMENT_READERS }, reader)]);
+  await root.close();
+  check(reads > 0, "No reader finished a pass");
+  check(
+    failures.length === 0,
+    `Readers failed ${failures.length} times: ${failures.slice(0, 5).join("; ")}`,
+  );
+  check(
+    (await filesystem.readText("/index")) === replacementText(REPLACEMENT_ROUNDS),
+    "The last replacement is missing",
+  );
+}
+
 const workspaceCases: readonly WorkspaceCase[] = [
+  {
+    label: "refuses a damaged superblock slot instead of reformatting",
+    workspaces: 1,
+    backends: ["indexeddb"],
+    async run(open, _physical, workspace) {
+      const first = await open(0);
+      await first.writeFile("/kept.txt", "kept");
+      await first.dispose();
+      const name = workspace(0);
+      await writeDiskRecords(name, [[META_KEYS[0]!, new Uint8Array(16)]], [META_KEYS[1]!]);
+      await expectRefusedUnchanged(open, name, [EPOCH_KEY, ...META_KEYS]);
+    },
+  },
+  {
+    label: "refuses a superblock slot that stores undefined instead of reformatting",
+    workspaces: 1,
+    backends: ["indexeddb"],
+    async run(open, _physical, workspace) {
+      const first = await open(0);
+      await first.writeFile("/kept.txt", "kept");
+      await first.dispose();
+      const name = workspace(0);
+      await writeDiskRecords(name, [[META_KEYS[0]!, undefined]], [META_KEYS[1]!]);
+      await expectRefusedUnchanged(open, name, [EPOCH_KEY, ...META_KEYS]);
+    },
+  },
+  {
+    label: "refuses a future diskfs format without advancing the ownership epoch",
+    workspaces: 1,
+    backends: ["indexeddb"],
+    async run(open, _physical, workspace) {
+      const first = await open(0);
+      await first.writeFile("/kept.txt", "kept");
+      await first.dispose();
+      const name = workspace(0);
+      const slots = await readDiskRecords(name, META_KEYS);
+      const future = slots.flatMap((slot, i): DiskRecord[] => {
+        const bytes = slot?.value;
+        const envelope = bytes instanceof Uint8Array ? decodeSuperblockSlot(bytes) : undefined;
+        if (!envelope) return [];
+        const next = encodeSuperblockSlot({ ...envelope, majorVersion: FORMAT_MAJOR_V1 + 1 });
+        return [[META_KEYS[i]!, next]];
+      });
+      check(future.length > 0, "The volume has no superblock to rewrite");
+      await writeDiskRecords(name, future);
+      await expectRefusedUnchanged(open, name, [EPOCH_KEY, ...META_KEYS]);
+    },
+  },
+  {
+    label: "formats a volume whose superblock slots are both absent",
+    workspaces: 1,
+    backends: ["indexeddb"],
+    async run(open, _physical, workspace) {
+      await writeDiskRecords(workspace(0), [[EPOCH_KEY, { schema: 1, epoch: 1 }]]);
+      const filesystem = await open(0);
+      await filesystem.writeFileDurable("/fresh.txt", "fresh");
+      check((await filesystem.readText("/fresh.txt")) === "fresh", "Fresh volume lost its file");
+      await filesystem.dispose();
+      const [epoch] = await readDiskRecords(workspace(0), [EPOCH_KEY]);
+      check(
+        (epoch?.value as { epoch?: number } | undefined)?.epoch === 2,
+        `Expected the mount to claim epoch 2, found ${JSON.stringify(epoch)}`,
+      );
+    },
+  },
+  {
+    label: "root starts through native channels after MessageChannel is replaced",
+    workspaces: 1,
+    backends: ["opfs"],
+    async run(open) {
+      const native = globalThis.MessageChannel;
+      Reflect.set(
+        globalThis,
+        "MessageChannel",
+        class {
+          constructor() {
+            throw new Error("replacement MessageChannel used to start the OPFS root");
+          }
+        },
+      );
+      try {
+        const filesystem = await open(0);
+        await filesystem.writeFileDurable("/note", textEncoder.encode("native OPFS transport"));
+        check((await filesystem.readText("/note")) === "native OPFS transport", "OPFS read failed");
+      } finally {
+        globalThis.MessageChannel = native;
+      }
+    },
+  },
   {
     label: "diskfs commit survives a full kernel Worker restart",
     workspaces: 1,
@@ -169,6 +523,13 @@ const workspaceCases: readonly WorkspaceCase[] = [
       const durable = await second.readFile("/home/user/durable.bin");
       check(durable?.join(",") === "1,2,3,4", "Durable bytes did not survive restart");
       await second.dispose();
+    },
+  },
+  {
+    label: "rename over a file never hides it from concurrent readers",
+    workspaces: 1,
+    async run(open) {
+      await raceReplacements(await open(0));
     },
   },
   {
@@ -243,7 +604,9 @@ const workspaceCases: readonly WorkspaceCase[] = [
       try {
         // The refusal report is only for the check below; the hold never waits on it.
         const refusal = firstMessage<ExtentRefusal>(channel, 30_000);
-        const second = await open(0, channel.name);
+        const second = await open(0, (source) =>
+          instrumentWorker(source, extentContentionProbe(channel.name)),
+        );
         check(await refusal, "The new owner opened without being refused a held extent");
         check((await second.readText("/handoff.txt")) === "kept", "Handoff lost committed data");
         await second.dispose();
@@ -251,6 +614,12 @@ const workspaceCases: readonly WorkspaceCase[] = [
         channel.close();
       }
     },
+  },
+  {
+    label: "immediate remount after a failed close send",
+    workspaces: 1,
+    backends: ["opfs"],
+    run: remountAfterFailedClose,
   },
 ];
 
@@ -328,11 +697,11 @@ function backendCases(
         return name;
       };
       const workerURLs: string[] = [];
-      const open: OpenWorkspace = async (index, contendExtent) => {
+      const open: OpenWorkspace = async (index, wrap) => {
         const name = workspace(index);
         let worker = filesystemWorkerURL;
-        if (contendExtent !== undefined) {
-          const urls = extentContentionURLs(filesystemWorkerURL, contendExtent);
+        if (wrap) {
+          const urls = wrap(filesystemWorkerURL);
           workerURLs.push(...urls);
           worker = urls[0]!;
         }
@@ -343,7 +712,7 @@ function backendCases(
       };
       const measure = (index: number) => physicalBytes(backend, workspace(index));
       await withStorageCleanup(
-        () => run(open, measure),
+        () => run(open, measure, workspace),
         async () => {
           for (const filesystem of opened) await filesystem.dispose().catch(() => {});
           for (const url of workerURLs) URL.revokeObjectURL(url);

@@ -34,6 +34,7 @@ export function binaryLauncher(binary: string | undefined): Launcher {
 /** Runs one Docker CLI command to completion, bounded; meta tests substitute a stub. */
 export type DockerCommand = (args: readonly string[]) => {
   readonly status: number | null;
+  readonly stdout: string;
   readonly stderr: string;
 };
 
@@ -41,8 +42,22 @@ const DOCKER_MS = 30_000;
 
 const docker: DockerCommand = (args) => {
   const result = spawnSync("docker", args, { encoding: "utf8", timeout: DOCKER_MS });
-  return { status: result.status, stderr: result.stderr || String(result.error ?? "") };
+  return {
+    status: result.status,
+    stdout: result.stdout ?? "",
+    stderr: result.stderr || String(result.error ?? ""),
+  };
 };
+
+function inspectPid(run: DockerCommand, container: string): number {
+  const result = run(["inspect", "--format", "{{.State.Pid}}", container]);
+  if (result.status !== 0)
+    throw new Error(`docker inspect ${container} failed: ${result.stderr.trim()}`);
+  const pid = Number(result.stdout.trim());
+  if (!Number.isSafeInteger(pid) || pid <= 0)
+    throw new Error(`docker inspect ${container} returned no running relay PID`);
+  return pid;
+}
 
 export interface ImageLauncher extends Launcher {
   /** Containers this launcher started and the daemon has not yet confirmed removed. */
@@ -74,6 +89,7 @@ export function imageLauncher(image: string, run: DockerCommand = docker): Image
         args: [
           "run",
           "--rm",
+          "--init=false",
           "--sig-proxy=false",
           "--cidfile",
           cidfile,
@@ -90,6 +106,8 @@ export function imageLauncher(image: string, run: DockerCommand = docker): Image
           "--config",
           file,
         ],
+        // The image's entrypoint is the relay, so the container PID is the process to sample.
+        measurementPid: () => inspectPid(run, container()),
         // The daemon signals the container's own process: a stopped container is reported, never
         // a host process that reused its PID.
         signal: (signal) => {

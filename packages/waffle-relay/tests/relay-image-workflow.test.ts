@@ -81,6 +81,12 @@ test("smoke and publication use the same manifest digest", () => {
     "subject-digest": "${{ steps.image.outputs.digest }}",
     "push-to-registry": true,
   });
+  // actions/attest reads registry credentials only from $HOME/.docker/config.json, never from
+  // DOCKER_CONFIG, so its HOME must hold the push step's login; the readback stays anonymous.
+  expect(steps[attest]?.env?.HOME).toBe("${{ env.STAGE }}/home");
+  expect(steps[push]?.env?.DOCKER_CONFIG).toBe(`${steps[attest]?.env?.HOME}/.docker`);
+  expect(steps[readback]?.env?.HOME).toBeUndefined();
+  expect(steps[readback]?.env?.DOCKER_CONFIG).toBeUndefined();
   expect(readback).toBeGreaterThan(attest);
   expect(steps[readback]?.env?.DIGEST).toBe("${{ steps.image.outputs.digest }}");
   expect(steps[readback]?.run).toContain(
@@ -96,7 +102,7 @@ test("the release packages both architectures after Changesets and verifies befo
   const attach = steps.findIndex((step) => step.run?.includes("gh release upload"));
   expect(changesets).toBeGreaterThanOrEqual(0);
   expect(tag).toBeGreaterThan(changesets);
-  expect(steps[tag]?.run).toContain('git rev-parse "refs/tags/$tag^{commit}"');
+  expect(steps[tag]?.run).toContain('git rev-parse "FETCH_HEAD^{commit}"');
   expect(steps[tag]?.run).toContain('jq -er .sourceCommit "$receipt"');
   expect(build).toBeGreaterThan(tag);
   expect(steps[build]?.run).toContain("x86_64-unknown-linux-musl");
@@ -107,6 +113,58 @@ test("the release packages both architectures after Changesets and verifies befo
   expect(steps[attach]?.env?.RELAY_TAG).toBe("${{ steps.relay-release.outputs.tag }}");
   expect(steps[attach]?.run).toContain("sha256sum --check");
   expect(steps[attach]?.run).not.toContain("--clobber");
+});
+
+test("relay tag verification reads the remote commit without changing local tags", () => {
+  const scratch = mkdtempSync(join(tmpdir(), "waffle-relay-tag-"));
+  try {
+    const git = (cwd: string, ...args: string[]) => {
+      const result = Bun.spawnSync(["git", ...args], { cwd });
+      expect(result.exitCode, result.stderr.toString()).toBe(0);
+      return result.stdout.toString().trim();
+    };
+    const remote = join(scratch, "remote.git");
+    const checkout = join(scratch, "checkout");
+    git(scratch, "init", "--bare", remote);
+    git(scratch, "clone", remote, checkout);
+    git(checkout, "config", "user.name", "Test");
+    git(checkout, "config", "user.email", "test@example.com");
+    git(checkout, "commit", "--allow-empty", "-m", "release");
+    const head = git(checkout, "rev-parse", "HEAD");
+    const tag = "@waffle-os/relay@1.2.3";
+    git(checkout, "tag", "-a", tag, "-m", "remote tag");
+    git(checkout, "push", "origin", `refs/tags/${tag}`);
+    git(checkout, "tag", "-d", tag);
+    const bin = join(scratch, "bin");
+    mkdirSync(bin);
+    writeFileSync(
+      join(bin, "gh"),
+      `#!/bin/sh\nprintf '%s\\n' '{"databaseId":123,"isDraft":false}'\n`,
+      { mode: 0o755 },
+    );
+    mkdirSync(join(checkout, ".build", "runtime-npm"), { recursive: true });
+    const receipt = join(checkout, ".build", "runtime-npm", "runtime-release.json");
+    const output = join(scratch, "output");
+    const step = release.steps.find((item) => item.id === "relay-release");
+    const run = (sourceCommit: string) => {
+      writeFileSync(receipt, JSON.stringify({ version: "1.2.3", sourceCommit }));
+      writeFileSync(output, "");
+      return Bun.spawnSync(["bash", "-eo", "pipefail", "-c", String(step?.run)], {
+        cwd: checkout,
+        env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, GITHUB_OUTPUT: output },
+      });
+    };
+    expect(run(head).exitCode).toBe(0);
+    git(checkout, "tag", "-a", tag, "-m", "different local tag");
+    const localTag = git(checkout, "rev-parse", `refs/tags/${tag}`);
+    expect(run(head).exitCode).toBe(0);
+    expect(git(checkout, "rev-parse", `refs/tags/${tag}`)).toBe(localTag);
+    expect(run("0".repeat(40)).exitCode).not.toBe(0);
+    git(checkout, "commit", "--allow-empty", "-m", "different commit");
+    expect(run(head).exitCode).not.toBe(0);
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
 });
 
 const localActionPrefix = "./.github/actions/";

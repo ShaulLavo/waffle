@@ -11,7 +11,6 @@ import {
   workerProcessPipeRegistry,
   WorkerProcessClient,
   type WorkerProcessMessage,
-  type WorkerSpawnTransfer,
 } from "@waffle-os/runtime/adapter/worker";
 
 export type TestExecution = { status: number; stdout: string; stderr: string };
@@ -83,33 +82,6 @@ function releaseInput(
   }
 }
 
-function preparePipeChild(
-  runtime: Runtime,
-  pipes: WorkerPipeHost,
-  child: number,
-): WorkerSpawnTransfer {
-  let enrolled = false;
-  const cancel = () => {
-    if (!enrolled) return;
-    pipes.registry.collectProcess(child);
-    enrolled = false;
-  };
-  try {
-    pipes.registry.registerProcess(child);
-    enrolled = true;
-    return {
-      data: {
-        filesystem: runtime.filesystem.createIdentity(),
-        pipeRegistry: pipes.registry.handle(),
-      },
-      cancel,
-    };
-  } catch (error) {
-    cancel();
-    throw error;
-  }
-}
-
 async function drainPipe(
   reader: ReturnType<WorkerPipeHost["createPipe"]>[0],
   output: Uint8Array[],
@@ -173,21 +145,21 @@ export async function createProgramTestRoot(runtime: Runtime) {
     transport,
     descriptors,
     codec: createRuntimeTerminalCodec({ descriptors, fallback: pipes.codec() }),
-    prepareSpawn: (child) => preparePipeChild(runtime, pipes, child),
+    processOwner: service.processOwner(transport.pid),
     postMessage: (message) => notices.push({ kind: "process", message }),
   });
   const active = new Set<number>();
   const flush = async () => {
     while (notices.length) await service.runtimeMessage(notices.shift()!.message, transport.pid);
   };
-  const spawn = (request: TestRequest, stdoutFd = 1) => {
+  const spawn = async (request: TestRequest, stdoutFd = 1) => {
     const input =
       request.input === undefined
         ? undefined
         : inputPipe(pipes, descriptors, notices, request.input);
     let reserved = false;
     try {
-      const child = client.spawn(transport.pid, {
+      const child = await client.spawnAsync(transport.pid, {
         executable: request.executable,
         argv: request.argv,
         env: request.env,
@@ -212,18 +184,23 @@ export async function createProgramTestRoot(runtime: Runtime) {
   ): Promise<TestExecution> {
     output.stdout.length = 0;
     output.stderr.length = 0;
-    const child = spawn(request, stdoutFd);
+    const child = await spawn(request, stdoutFd);
     started?.(child);
     active.add(child);
     await flush();
-    await supervisor.start(child);
-    const exit = await supervisor.waitForExit(transport.pid, child);
+    await service.admitted(child);
+    // A child the page refused at receipt never reaches the supervisor: its start failure is
+    // only in the process directory, which the wait below reads.
+    const supervised = supervisor.get(child)
+      ? await supervisor.waitForExit(transport.pid, child)
+      : undefined;
     const deadline = performance.now() + 5000;
     while (!client.childExited(transport.pid, child)) {
       if (performance.now() > deadline) throw new Error(`Child ${child} did not physically retire`);
       await new Promise((resolve) => setTimeout(resolve, 1));
     }
-    client.wait(transport.pid, child);
+    const reaped = client.wait(transport.pid, child);
+    const exit = supervised ?? reaped!;
     await flush();
     active.delete(child);
     await drained;

@@ -31,6 +31,7 @@ import {
   until,
 } from "./threads-runtime-regression-controls.js";
 import { RuntimeDescriptorCase } from "./threads-runtime-fd-browser.js";
+import { poisonMessageChannel } from "./fixtures/poison-message-channel.js";
 export type { RuntimeThreadCase } from "./threads-runtime-cases.js";
 
 /** A pipe read returns at most one writer's record, so read until the pipe has nothing queued. */
@@ -351,6 +352,7 @@ export async function runThreadsRuntime(
     return { fds, writer };
   }
 
+  const restoreMessageChannel = selected === "join" ? poisonMessageChannel() : undefined;
   try {
     recordCausal("runtime-start", { selected });
     const stock = stockThreadCase(selected);
@@ -407,15 +409,16 @@ export async function runThreadsRuntime(
       descriptors,
       codec: createWorkerPipeCodec(),
       postMessage: (message) => notices.push(message),
-      prepareSpawn: () => {
-        const filesystem = runtime.filesystem.createIdentity();
-        const data = { filesystem };
-        return descriptor
-          ? { data, codec: createWorkerPipeCodec({ fallback: descriptor.codec(filesystem) }) }
-          : { data };
-      },
+      ...(descriptor
+        ? {
+            describeSpawn: () => ({
+              codec: createWorkerPipeCodec({ fallback: descriptor.codec() }),
+            }),
+          }
+        : {}),
     });
     await service.adoptRuntimeRoot(root, { memory: [], stop: () => descriptors.dispose() });
+    client.options.processOwner = service.processOwner(root.pid);
     await runtime.filesystem.writeFile("/survivor", "original");
     await runtime.filesystem.writeFile("/bin/survivor", "registered");
     runtime.registerProgram("/bin/survivor", {
@@ -425,7 +428,7 @@ export async function runThreadsRuntime(
     const inputReader = input.retain(root.pid, "read");
     const inputWriter = input.retain(root.pid, "write");
     descriptors.openAt(0, inputReader, RIGHTS_ALL, RIGHTS_ALL);
-    const sibling = client.spawn(root.pid, {
+    const sibling = await client.spawnAsync(root.pid, {
       executable: "/bin/survivor",
       argv: ["survivor"],
       env: {},
@@ -434,6 +437,7 @@ export async function runThreadsRuntime(
       fds: [{ parent: 0, child: 0 }],
     });
     while (notices.length) await service.runtimeMessage(notices.shift()!, root.pid);
+    await service.admitted(sibling);
     await supervisor.start(sibling);
     await until(() => client.startStatus(root.pid, sibling) === 0);
     check(
@@ -449,7 +453,7 @@ export async function runThreadsRuntime(
       "ordinary launch eagerly created thread resources",
     );
     const threadDescriptors = await prepareThreadDescriptors(root.pid);
-    const pid = client.spawn(root.pid, {
+    const pid = await client.spawnAsync(root.pid, {
       executable: "/bin/threads",
       argv: ["threads", selected],
       env: {},
@@ -462,6 +466,7 @@ export async function runThreadsRuntime(
       void service.kill(pid, 9);
     };
     while (notices.length) await service.runtimeMessage(notices.shift()!, root.pid);
+    await service.admitted(pid);
     await supervisor.start(pid);
     const draining = (drainingOutput = setInterval(() => (output += drainPipe(reader)), 5));
     if (needsFence) {
@@ -610,6 +615,7 @@ export async function runThreadsRuntime(
       restore: () => {
         backingMemory = undefined;
         globalThis.Worker = NativeWorker;
+        restoreMessageChannel?.();
         allocator?.restore();
       },
     }).catch((cleanup: unknown) => {

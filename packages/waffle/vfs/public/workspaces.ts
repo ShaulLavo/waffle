@@ -1,6 +1,5 @@
 import type { ArchiveMetadata } from "../archive/format.js";
 import { Errno, VfsErrnoError } from "../errno.js";
-import { VfsEngine } from "../engine.js";
 import {
   removeWorkspaceTombstoned,
   type TombstoneRemovalBackend,
@@ -13,17 +12,19 @@ import {
   type CoordinationChannel,
 } from "../ownership/takeover.js";
 import type { CommitReceipt, FilesystemDriver, InodeId, VolumeId } from "../types.js";
-import { PublicRootedHandle } from "./handles.js";
 import type {
   ArchiveLimits,
-  OperationId,
-  OperationReceipt,
   WorkspaceId,
   WorkspaceInfo,
+  WorkspaceListing,
+  WorkspaceMetadata,
+  WorkspaceReadOptions,
+  WorkspaceReleaseOptions,
   WorkspaceRemovalResult,
   WorkspaceSession,
   WorkspacesApi,
 } from "./types.js";
+import { checkedWorkspaceMetadata } from "./workspace-metadata.js";
 
 /** Exclusive authority over one workspace's storage, held while it is open. */
 export interface AcquiredVolumeLease {
@@ -43,7 +44,16 @@ export interface VolumeLeaseProvider {
 }
 
 export interface WorkspaceCatalogStore extends WorkspaceCatalogSink {
-  createRecord(name: string): Promise<WorkspaceInfo>;
+  /** Issue and format a workspace whose record starts at `metadataVersion` 1. */
+  createRecord(name: string, metadata: WorkspaceMetadata): Promise<WorkspaceInfo>;
+  /**
+   * Replace `id`'s published record with `change(record)` in one atomic step, and return it.
+   * Fails ENOENT when `id` is not published; a throwing `change` writes nothing.
+   */
+  updateRecord(
+    id: WorkspaceId,
+    change: (info: WorkspaceInfo) => WorkspaceInfo,
+  ): Promise<WorkspaceInfo>;
   createDraftRecord(name: string): Promise<WorkspaceInfo>;
   listRecords(): Promise<readonly WorkspaceInfo[]>;
   getRecord(id: WorkspaceId): Promise<WorkspaceInfo | undefined>;
@@ -64,6 +74,11 @@ export interface WorkspaceTakeoverDeps {
 export interface WorkspacesBackendDeps {
   readonly catalog: WorkspaceCatalogStore;
   readonly leaseProvider: VolumeLeaseProvider;
+  /**
+   * The workspaces other owners hold now, read without taking anything. Without it, `list()`
+   * and `inspect()` report every workspace as not open elsewhere.
+   */
+  readonly heldElsewhere?: () => Promise<ReadonlySet<WorkspaceId>>;
   readonly takeover?: WorkspaceTakeoverDeps;
   readonly removalBackend?: TombstoneRemovalBackend;
   readonly restoreMetadata?: (
@@ -74,8 +89,42 @@ export interface WorkspacesBackendDeps {
 }
 
 /**
+ * Settle with `work`, or reject EINTR as soon as `signal` aborts. A value that arrives after the
+ * abort goes to `discard`, so nothing `work` acquired outlives the cancelled caller.
+ */
+function untilAborted<T>(
+  work: Promise<T>,
+  signal: AbortSignal | undefined,
+  message: string,
+  discard?: (late: T) => void,
+): Promise<T> {
+  if (!signal) return work;
+  return new Promise<T>((resolve, reject) => {
+    let aborted = false;
+    const onAbort = (): void => {
+      aborted = true;
+      reject(new VfsErrnoError(Errno.EINTR, message));
+    };
+    work.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        if (aborted) discard?.(value);
+        else resolve(value);
+      },
+      (error: unknown) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+    if (signal.aborted) onAbort();
+    else signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+/**
  * Create the standalone `@waffle-os/runtime/workspaces` API surface (Spec §12).
- * - `list()` and `inspect(id)` are catalog-only and never open disk handles.
+ * - `list()` and `inspect(id)` read the catalog, and who holds each workspace only when asked for
+ *   `liveness`. They never open disk handles or take a lease.
  * - `open(id)` reuses the same engine under the exclusive volume lease and honors `signal`.
  * - `export()` and `import()` dynamically load `../archive/index.js` on demand, release leases
  *   on every failure path, spill paged maps to driver-backed unlinked storage, and clean up
@@ -92,85 +141,14 @@ export function createWorkspacesApi(deps: WorkspacesBackendDeps): WorkspacesApi 
       readonly signal?: AbortSignal;
     },
   ): Promise<AcquiredVolumeLease> => {
-    const signal = options.signal;
-    if (signal?.aborted) throw new VfsErrnoError(Errno.EINTR, "Workspace open aborted");
+    if (options.signal?.aborted) throw new VfsErrnoError(Errno.EINTR, "Workspace open aborted");
     const acquirePromise = deps.leaseProvider.acquire(volumeId, {
       tryOnly: options.tryOnly,
       readOnly: options.readOnly,
     });
-    if (!signal) return acquirePromise;
-
-    let aborted = false;
-    return new Promise<AcquiredVolumeLease>((resolve, reject) => {
-      const onAbort = (): void => {
-        aborted = true;
-        reject(new VfsErrnoError(Errno.EINTR, "Workspace open aborted"));
-      };
-      signal.addEventListener("abort", onAbort, { once: true });
-      acquirePromise.then(
-        (lease) => {
-          signal.removeEventListener("abort", onAbort);
-          if (aborted) {
-            void lease.releaseLease().catch(() => undefined);
-            return;
-          }
-          resolve(lease);
-        },
-        (err) => {
-          signal.removeEventListener("abort", onAbort);
-          if (!aborted) reject(err);
-        },
-      );
+    return untilAborted(acquirePromise, options.signal, "Workspace open aborted", (lease) => {
+      void lease.releaseLease().catch(() => undefined);
     });
-  };
-
-  const openInternalSession = async (
-    info: WorkspaceInfo,
-    options: {
-      readonly writable?: boolean;
-      readonly onBusy?: "error" | "wait";
-      readonly signal?: AbortSignal;
-    },
-  ): Promise<{
-    readonly lease: AcquiredVolumeLease;
-    readonly engine: VfsEngine;
-    readonly rooted: PublicRootedHandle;
-    readonly receipts: Map<OperationId, OperationReceipt>;
-    readonly close: () => Promise<void>;
-  }> => {
-    const readOnly = options.writable === false;
-    const tryOnly = options.onBusy !== "wait";
-    const lease = await acquireWithSignal(info.id, {
-      tryOnly,
-      readOnly,
-      ...(options.signal ? { signal: options.signal } : {}),
-    });
-    const engine = new VfsEngine();
-    const receipts = new Map<OperationId, OperationReceipt>();
-    let closed = false;
-
-    try {
-      await engine.mount({ at: "/", driver: lease.driver, readOnly });
-      const inner = await engine.openRoot("/");
-      const rooted = new PublicRootedHandle(ownerId, engine, inner, lease.driver, receipts);
-      const close = async (): Promise<void> => {
-        if (closed) return;
-        closed = true;
-        try {
-          await rooted.close();
-          if (!readOnly && lease.syncBeforeRelease) {
-            await lease.syncBeforeRelease();
-          }
-          await engine.unmount(inner.mountId, { detach: true });
-        } finally {
-          await lease.releaseLease();
-        }
-      };
-      return { lease, engine, rooted, receipts, close };
-    } catch (err) {
-      await lease.releaseLease();
-      throw err;
-    }
   };
 
   /** No owner answered: the volume was already free, so read its last commit under a lease. */
@@ -189,27 +167,62 @@ export function createWorkspacesApi(deps: WorkspacesBackendDeps): WorkspacesApi 
   const cleanupDraftVolume = (draftId: WorkspaceId): Promise<void> =>
     removeDraftVolume(deps, draftId);
 
+  const heldElsewhere = (): Promise<ReadonlySet<WorkspaceId>> =>
+    deps.heldElsewhere?.() ?? Promise.resolve(new Set());
+
   return {
-    create(options: { readonly name: string }): Promise<WorkspaceInfo> {
+    async create(options: {
+      readonly name: string;
+      readonly metadata?: WorkspaceMetadata;
+    }): Promise<WorkspaceInfo> {
       if (options.name.trim().length === 0) {
-        return Promise.reject(new VfsErrnoError(Errno.EINVAL, "Workspace name must be non-empty"));
+        throw new VfsErrnoError(Errno.EINVAL, "Workspace name must be non-empty");
       }
-      return deps.catalog.createRecord(options.name);
+      return deps.catalog.createRecord(
+        options.name,
+        // Only an omitted bag defaults; `null` is not a JSON object and fails EINVAL.
+        checkedWorkspaceMetadata(options.metadata === undefined ? {} : options.metadata),
+      );
     },
 
-    list(): Promise<readonly WorkspaceInfo[]> {
-      return deps.catalog.listRecords();
+    // Lock state is read only when the caller asks, and only once there is a workspace to report
+    // on: a lock query can disturb other pages (Chromium evicts lock holders from the
+    // back/forward cache), so a plain read, an empty catalog and a missing id never ask.
+    async list(options?: WorkspaceReadOptions): Promise<readonly WorkspaceListing[]> {
+      const records = await deps.catalog.listRecords();
+      if (!options?.liveness || records.length === 0) return records;
+      const held = await heldElsewhere();
+      return records.map((info) => ({ ...info, openElsewhere: held.has(info.id) }));
     },
 
-    async inspect(id: WorkspaceId): Promise<WorkspaceInfo> {
+    async inspect(id: WorkspaceId, options?: WorkspaceReadOptions): Promise<WorkspaceListing> {
       const record = await deps.catalog.getRecord(id);
       if (!record) throw new VfsErrnoError(Errno.ENOENT, `Workspace ${id} not found`);
-      return record;
+      if (!options?.liveness) return record;
+      return { ...record, openElsewhere: (await heldElsewhere()).has(id) };
+    },
+
+    async setMetadata(
+      id: WorkspaceId,
+      metadata: WorkspaceMetadata,
+      options?: { readonly ifVersion?: number },
+    ): Promise<WorkspaceInfo> {
+      const checked = checkedWorkspaceMetadata(metadata);
+      const ifVersion = options?.ifVersion;
+      return deps.catalog.updateRecord(id, (info) => {
+        if (ifVersion !== undefined && ifVersion !== info.metadataVersion) {
+          throw new VfsErrnoError(
+            Errno.ESTALE,
+            `Workspace ${id} metadata is at version ${info.metadataVersion}, not ${ifVersion}`,
+          );
+        }
+        return { ...info, metadata: checked, metadataVersion: info.metadataVersion + 1 };
+      });
     },
 
     async open(
       id: WorkspaceId,
-      options?: {
+      options?: WorkspaceReleaseOptions & {
         readonly writable?: boolean;
         readonly onBusy?: "error" | "wait";
         readonly signal?: AbortSignal;
@@ -220,18 +233,18 @@ export function createWorkspacesApi(deps: WorkspacesBackendDeps): WorkspacesApi 
       }
       const info = await deps.catalog.getRecord(id);
       if (!info) throw new VfsErrnoError(Errno.ENOENT, `Workspace ${id} not found`);
-      const session = await openInternalSession(info, {
-        ...(options?.writable !== undefined ? { writable: options.writable } : {}),
-        ...(options?.onBusy !== undefined ? { onBusy: options.onBusy } : {}),
-        ...(options?.signal !== undefined ? { signal: options.signal } : {}),
+      const { openWorkspaceSession } = await untilAborted(
+        import("./workspace-session.js"),
+        options?.signal,
+        "Workspace open aborted",
+      );
+      const readOnly = options?.writable === false;
+      const lease = await acquireWithSignal(info.id, {
+        tryOnly: options?.onBusy !== "wait",
+        readOnly,
+        ...(options?.signal ? { signal: options.signal } : {}),
       });
-      return {
-        filesystem: session.rooted,
-        info,
-        volume: info.id,
-        reconcile: (operation) => session.rooted.reconcile(operation),
-        close: session.close,
-      };
+      return openWorkspaceSession(ownerId, info, lease, readOnly);
     },
 
     async requestTakeover(
@@ -239,7 +252,7 @@ export function createWorkspacesApi(deps: WorkspacesBackendDeps): WorkspacesApi 
       options?: { readonly timeoutMs?: number; readonly signal?: AbortSignal },
     ): Promise<
       | { readonly status: "released"; readonly lastCommit: CommitReceipt }
-      | { readonly status: "busy"; readonly reason: "unresponsive" | "flush-failed" }
+      | { readonly status: "busy"; readonly reason: "unresponsive" | "flush-failed" | "declined" }
     > {
       const takeover = deps.takeover;
       if (!takeover) return { status: "busy", reason: "unresponsive" };

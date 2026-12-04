@@ -194,8 +194,9 @@ test("kernel Worker constructor failure stops the OPFS I/O Worker and closes its
   const transferred: MessagePort[] = [];
   let constructed = 0;
   try {
-    globalThis.Worker = class {
+    globalThis.Worker = class extends EventTarget {
       constructor() {
+        super();
         // The OPFS I/O Worker starts first; the kernel Worker that would own its port fails.
         if (++constructed > 1) throw new Error("worker unavailable");
       }
@@ -1450,7 +1451,7 @@ test("facade initial browser graph keeps process services and interrupt compilat
   const processInputs = inputs.filter(
     (path) =>
       /(?:^|\/)proc\//.test(path) &&
-      !/(?:^|\/)proc\/(?:errors|command|command-options|intrinsics\/(?:core|host))\.ts$/.test(
+      !/(?:^|\/)proc\/(?:errors|command|command-options|intrinsics\/(?:core|host|channels))\.ts$/.test(
         path,
       ) &&
       !/(?:^|\/)(identity|stub|outcome|signals|control|types|intrinsics)\.ts$/.test(path),

@@ -150,13 +150,13 @@ function rssBytes(pid: number): number {
 
 /** Server CPU over the scenario, and every endpoint's load over its own interval. */
 function loads(
-  relay: RunningServer,
+  serverPid: number,
   endpoints: readonly Endpoint[],
   before: Map<number, Cpu>,
   start: number,
   ends: { server: Cpu; endpoints: readonly { at: number; cpu: Cpu }[] },
 ) {
-  const serverBefore = before.get(relay.pid)!;
+  const serverBefore = before.get(serverPid)!;
   const server = {
     total: ends.server.total - serverBefore.total,
     main: ends.server.main - serverBefore.main,
@@ -202,6 +202,7 @@ async function transfer(
     })),
     limits,
   });
+  const serverPid = relay.measurementPid();
   const clients = seeds.map((seed, i) =>
     endpoint(
       `client ${i}`,
@@ -210,11 +211,11 @@ async function transfer(
     ),
   );
   await Promise.all(clients.map((entry) => entry.next("ready", 30_000)));
-  await Promise.all(targets.map((entry) => entry.go(relay.pid)));
+  await Promise.all(targets.map((entry) => entry.go(serverPid)));
   const all = targets.concat(clients);
-  const before = snapshot([relay.pid].concat(all.map((entry) => entry.child.pid!)));
+  const before = snapshot([serverPid].concat(all.map((entry) => entry.child.pid!)));
   const start = performance.timeOrigin + performance.now();
-  await Promise.all(clients.map((entry) => entry.go(relay.pid)));
+  await Promise.all(clients.map((entry) => entry.go(serverPid)));
   const receivers = direction === "up" ? targets : clients;
   const senders = direction === "up" ? clients : targets;
   const ends = await Promise.all(all.map((entry) => entry.next("last", 600_000)));
@@ -224,12 +225,12 @@ async function transfer(
   const receiverEnds = ends.filter((_, i) => receivers.includes(all[i]!));
   const finish = receiverEnds.reduce((a, b) => (Number(b.at) > Number(a.at) ? b : a));
   const seconds = (Number(finish.at) - start) / 1000;
-  const load = loads(relay, all, before, start, {
+  const load = loads(serverPid, all, before, start, {
     server: finish.server as Cpu,
     endpoints: ends.map((end) => ({ at: Number(end.at), cpu: end.self as Cpu })),
   });
   const firstFin = Math.min(...received.map((entry) => Number(entry.finAt)));
-  const rss = rssBytes(relay.pid);
+  const rss = rssBytes(serverPid);
   const closes = (direction === "up" ? sent : received).map((entry) => entry.closeCode);
   received.forEach((outcome, i) => {
     const eof = direction === "up" ? outcome.eof : outcome.fin;
@@ -270,15 +271,16 @@ async function opens(scenario: "latency" | "burst"): Promise<Measured> {
     destinations: [{ host: HOST, port: 9000, connect: { host: "127.0.0.1", port } }],
     limits,
   });
+  const serverPid = relay.measurementPid();
   const client = endpoint(
     "client",
     ["client", scenario, String(OPENS), String(MIN_HEADROOM_SECONDS)],
     clientEnv(relay, 9000),
   );
   await client.next("ready", 30_000);
-  const before = snapshot([relay.pid, target.child.pid!, client.child.pid!]);
+  const before = snapshot([serverPid, target.child.pid!, client.child.pid!]);
   const started = performance.timeOrigin + performance.now();
-  await client.go(relay.pid);
+  await client.go(serverPid);
   // Opening and closing is the workload here, so the interval ends when the last stream closed.
   const done = await client.next("done", 120_000);
   const times = (done.times as number[]).toSorted((a, b) => a - b);
@@ -288,11 +290,11 @@ async function opens(scenario: "latency" | "burst"): Promise<Measured> {
   const eofs = await Promise.all(times.map(() => target.next("done", 30_000)));
   const ended = performance.timeOrigin + performance.now();
   const seconds = (ended - started) / 1000;
-  const load = loads(relay, [target, client], before, started, {
-    server: processCpu(relay.pid),
+  const load = loads(serverPid, [target, client], before, started, {
+    server: processCpu(serverPid),
     endpoints: [target, client].map((entry) => ({ at: ended, cpu: processCpu(entry.child.pid!) })),
   });
-  const rss = rssBytes(relay.pid);
+  const rss = rssBytes(serverPid);
   if (eofs.some((entry) => entry.bytes !== 0))
     throw new Error(`${scenario}: a target received bytes`);
   await relay.stop();

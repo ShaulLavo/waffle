@@ -1,7 +1,9 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { OWNED_CLEANUP_MS } from "../scripts/owned-command.ts";
+import { SubprocessBudget } from "./owned-subprocess.ts";
 const workflow = readFileSync(
   new URL("../../../.github/workflows/ci.yml", import.meta.url),
   "utf8",
@@ -116,24 +118,42 @@ test("the producer runs only the compiled fixture suites with its verified artif
   expect(producer.indexOf("build-gpu-fixture.ts --verify")).toBeLessThan(producer.indexOf(step!));
 });
 
-function checkRequiredSuite(
-  check: (xml: string) => number,
+// The report guards start python3 18 and 7 times: two 90 s shares, 20 s per start.
+const budget = new SubprocessBudget("gpu-ci.test.ts", 200_000);
+
+/** Run a report guard against one XML document; resolves to python3's exit code. */
+function reportGuard(
+  run: SubprocessBudget,
+  code: string,
+  report: string,
+  wrap: (xml: string) => string,
+) {
+  return async (xml: string): Promise<number> => {
+    writeFileSync(report, wrap(xml));
+    return (await run.run(["python3", "-c", code, report], { limitMs: 20_000 })).exitCode;
+  };
+}
+
+async function checkRequiredSuite(
+  check: (xml: string) => Promise<number>,
   passing: string,
   name: string,
   count: number,
-): void {
+): Promise<void> {
   const suite = `<testsuite name="${name}">${"<testcase/>".repeat(count)}</testsuite>`;
   expect(passing).toContain(suite);
-  expect(check(passing.replace(suite, ""))).not.toBe(0);
-  expect(check(passing.replace(suite, `<testsuite name="${name}"/>`))).not.toBe(0);
-  expect(check(passing.replace(suite, suite.replace("<testcase/>", "")))).not.toBe(0);
+  expect(await check(passing.replace(suite, ""))).not.toBe(0);
+  expect(await check(passing.replace(suite, `<testsuite name="${name}"/>`))).not.toBe(0);
+  expect(await check(passing.replace(suite, suite.replace("<testcase/>", "")))).not.toBe(0);
   for (const tag of ["skipped", "failure", "error"])
     expect(
-      check(passing.replace(suite, suite.replace("<testcase/>", `<testcase><${tag}/></testcase>`))),
+      await check(
+        passing.replace(suite, suite.replace("<testcase/>", `<testcase><${tag}/></testcase>`)),
+      ),
     ).not.toBe(0);
 }
 
-test("compiled-suite report guard rejects missing, empty, filtered or failed assertions", () => {
+test("compiled-suite report guard rejects missing, empty, filtered or failed assertions", async () => {
   const step = producer
     .split(/(?=      - )/)
     .find((entry) => entry.includes("bun test packages/waffle/tests/gpu-fixture.test.ts"));
@@ -161,26 +181,30 @@ test("compiled-suite report guard rejects missing, empty, filtered or failed ass
     .join("");
   const root = mkdtempSync(join(tmpdir(), "gpu-ci-report-"));
   const report = join(root, "report.xml");
+  const check = reportGuard(
+    budget.child("compiled-suite guard", 90_000),
+    code,
+    report,
+    (xml) => `<testsuites>${xml}</testsuites>`,
+  );
   try {
-    const check = (xml: string) => {
-      writeFileSync(report, `<testsuites>${xml}</testsuites>`);
-      return Bun.spawnSync(["python3", "-c", code, report]).exitCode;
-    };
-    expect(check(passing + "<testcase><skipped/></testcase>")).toBe(0);
-    expect(check(passing.replace(/<testsuite[^>]*>[\s\S]*?<\/testsuite>/, ""))).not.toBe(0);
-    expect(check(passing.replace("<testcase/>", ""))).not.toBe(0);
+    expect(await check(passing + "<testcase><skipped/></testcase>")).toBe(0);
+    expect(await check(passing.replace(/<testsuite[^>]*>[\s\S]*?<\/testsuite>/, ""))).not.toBe(0);
+    expect(await check(passing.replace("<testcase/>", ""))).not.toBe(0);
     for (const tag of ["skipped", "failure", "error"])
-      expect(check(passing.replace("<testcase/>", `<testcase><${tag}/></testcase>`))).not.toBe(0);
+      expect(
+        await check(passing.replace("<testcase/>", `<testcase><${tag}/></testcase>`)),
+      ).not.toBe(0);
     for (const [index, count] of [
       [5, 20],
       [6, 84],
     ] satisfies [number, number][]) {
-      checkRequiredSuite(check, passing, suites[index]!, count);
+      await checkRequiredSuite(check, passing, suites[index]!, count);
     }
   } finally {
-    rmSync(root, { recursive: true, force: true });
+    await budget.removeScratch(root);
   }
-});
+}, 105_000);
 
 test("the GPU producer installs pinned generator tools before a cache-miss build", () => {
   const installation = producer.indexOf("run: bun install --frozen-lockfile --ignore-scripts");
@@ -212,7 +236,7 @@ test("the SDK source sentinel executes once in the producer regardless of fixtur
   expect(producer.indexOf("id: sdk")).toBeLessThan(producer.indexOf(step!));
 });
 
-test("the source sentinel JUnit guard rejects missing, duplicate, skipped or failed controls", () => {
+test("the source sentinel JUnit guard rejects missing, duplicate, skipped or failed controls", async () => {
   const step = producer
     .split(/(?=      - )/)
     .find((entry) => entry.includes("gpu-async-stream.test.ts"));
@@ -224,19 +248,38 @@ test("the source sentinel JUnit guard rejects missing, duplicate, skipped or fai
     .join("\n");
   const root = mkdtempSync(join(tmpdir(), "gpu-source-report-"));
   const report = join(root, "report.xml");
+  const check = reportGuard(
+    budget.child("source sentinel guard", 90_000),
+    code,
+    report,
+    (xml) => `<testsuites><testsuite>${xml}</testsuite></testsuites>`,
+  );
   try {
-    const check = (xml: string) => {
-      writeFileSync(report, `<testsuites><testsuite>${xml}</testsuite></testsuites>`);
-      return Bun.spawnSync(["python3", "-c", code, report]).exitCode;
-    };
     const passing = `<testcase name="${sourceName}"/>`;
-    expect(check(passing)).toBe(0);
-    expect(check("")).not.toBe(0);
-    expect(check(passing + passing)).not.toBe(0);
-    expect(check('<testcase name="unrelated"/>')).not.toBe(0);
+    expect(await check(passing)).toBe(0);
+    expect(await check("")).not.toBe(0);
+    expect(await check(passing + passing)).not.toBe(0);
+    expect(await check('<testcase name="unrelated"/>')).not.toBe(0);
     for (const tag of ["skipped", "failure", "error"])
-      expect(check(`<testcase name="${sourceName}"><${tag}/></testcase>`)).not.toBe(0);
+      expect(await check(`<testcase name="${sourceName}"><${tag}/></testcase>`)).not.toBe(0);
   } finally {
-    rmSync(root, { recursive: true, force: true });
+    await budget.removeScratch(root);
   }
-});
+}, 105_000);
+
+test("a report guard that never completes fails instead of passing as a rejection", async () => {
+  const root = mkdtempSync(join(tmpdir(), "gpu-ci-hung-guard-"));
+  // Its own budget: the deadline it provokes would otherwise spend the file's.
+  const probe = new SubprocessBudget("hung guard", OWNED_CLEANUP_MS + 2000);
+  const check = reportGuard(
+    probe,
+    "import time\ntime.sleep(2999)",
+    join(root, "report.xml"),
+    (xml) => xml,
+  );
+  try {
+    await expect(check("<testsuites/>")).rejects.toThrow("did not complete");
+  } finally {
+    await probe.removeScratch(root);
+  }
+}, 30_000);

@@ -1,6 +1,10 @@
 import { expect, test } from "bun:test";
 import { bootstrapLookupScript } from "./bootstrap-lookup-script.ts";
-import { fileUrlPathnameLines, findHandwrittenJavaScript } from "./typescript-source.ts";
+import {
+  fileUrlPathnameLines,
+  findHandwrittenJavaScript,
+  liveTransportConstructorLines,
+} from "./typescript-source.ts";
 
 test("rejects handwritten JavaScript in source, provenance, and fixture directories", () => {
   const paths = [
@@ -50,6 +54,33 @@ const local = new URL("./file", import.meta.url);
 const indirect = local.pathname;
 const example = "new URL(path, import.meta.url).pathname";`;
   expect(fileUrlPathnameLines(source, "sample.ts")).toEqual([1, 2]);
+});
+
+test("requires captured channel constructors in runtime source outside dedicated services", () => {
+  const source = `new MessageChannel();
+new globalThis
+  .BroadcastChannel("transport");
+new (self["MessageChannel"])();
+new MessageChannelConstructor();
+const example = "new MessageChannel()";`;
+  expect(liveTransportConstructorLines(source, "packages/waffle/browser/shared-fs.ts")).toEqual([
+    1, 2, 4,
+  ]);
+  expect(
+    liveTransportConstructorLines(source, "packages/waffle/vfs/worker/kernel-worker.ts"),
+  ).toEqual([]);
+  expect(
+    liveTransportConstructorLines(
+      'new Worker("./worker.js");',
+      "packages/waffle/browser/worker/source.ts",
+    ),
+  ).toEqual([]);
+  const jsx = "const host = <Widget channel={new MessageChannel()} />;";
+  expect(liveTransportConstructorLines(jsx, "packages/waffle/browser/host.tsx")).toEqual([1]);
+  expect(liveTransportConstructorLines(source, "packages/waffle/browser/host.test.tsx")).toEqual(
+    [],
+  );
+  expect(liveTransportConstructorLines(source, "packages/waffle/tests/host.ts")).toEqual([]);
 });
 
 test("installed bootstrap lookup runs under Node and Bun from a spaced path", async () => {

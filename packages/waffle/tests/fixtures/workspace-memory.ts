@@ -26,8 +26,16 @@ export interface MemoryWorkspaces {
   readonly probe: DriverProbe;
 }
 
-function workspaceInfo(id: string, name: string): WorkspaceInfo {
-  return { id, name, backend: "opfs", format: "waffle-diskfs-v1", retention: "persistent" };
+function workspaceInfo(id: string, name: string, metadata = {}): WorkspaceInfo {
+  return {
+    id,
+    name,
+    backend: "opfs",
+    format: "waffle-diskfs-v1",
+    retention: "persistent",
+    metadata,
+    metadataVersion: 1,
+  };
 }
 
 function instrument(driver: DiskfsDriver, probe: DriverProbe): void {
@@ -63,8 +71,8 @@ export function memoryWorkspaces(): MemoryWorkspaces {
   const nextId = (): string => `00000000-0000-4000-8000-${String(sequence++).padStart(12, "0")}`;
 
   const catalog: WorkspaceCatalogStore = {
-    async createRecord(name) {
-      const info = workspaceInfo(nextId(), name);
+    async createRecord(name, metadata) {
+      const info = workspaceInfo(nextId(), name, metadata);
       const disk = new FaultingMemoryDisk();
       const driver = await DiskfsDriver.open(disk, { formatIfEmpty: true, volumeId: info.id });
       await driver.release();
@@ -83,6 +91,13 @@ export function memoryWorkspaces(): MemoryWorkspaces {
     },
     async getRecord(id) {
       return published.get(id);
+    },
+    async updateRecord(id, change) {
+      const info = published.get(id);
+      if (!info) throw new VfsErrnoError(Errno.ENOENT, `Workspace ${id} not found`);
+      const next = change(info);
+      published.set(id, next);
+      return next;
     },
     async publishImportedRecord(info) {
       drafts.delete(info.id);

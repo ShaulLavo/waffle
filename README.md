@@ -54,7 +54,7 @@ Standalone minified bundles measured on 2026-12-03 (Bun 1.4.4, Linux x64, `bun r
 | Process supervisor (`proc/index.ts`) | 75,393 B | Loaded when the process service starts |
 | VFS kernel worker (`browser/fs-worker.ts`) | 120,264 B | One worker owns every volume |
 | VFS guest adapter (`vfs/wasi/adapter.ts`) | 13,075 B | Guest side of the shared-memory lanes |
-| OPFS I/O worker (`vfs/diskfs/opfs-io-worker.ts`) | 3,877 B | Loaded for OPFS roots |
+| OPFS I/O worker (`browser/opfs-io-worker.ts`) | 3,996 B | Loaded for OPFS roots |
 | Network module (`network.buffer.js`) | 35,277 B | Loaded on `runtime.network()` |
 | Display bridge (`display` / `guest`) | 4,652 B / 5,881 B | Display owner loads on `runtime.display()`; guest bridge loads with a graphics connection |
 

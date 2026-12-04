@@ -1,3 +1,4 @@
+import { MessageChannelConstructor } from "../proc/intrinsics/host.js";
 import type { RuntimeNetworkProcessOwner } from "./net/listeners.js";
 import type { NetConnect } from "./net/outbound.js";
 import type { NetRequest } from "./net/protocol.js";
@@ -44,7 +45,7 @@ export async function createPreview1Network(
   const owner = options.owner;
   const network = await runtime.network();
   const ring = createRing();
-  const channel = new MessageChannel();
+  const channel = new MessageChannelConstructor();
   let serving = true;
   let disposed = false;
   const close = () => {

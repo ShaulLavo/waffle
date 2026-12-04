@@ -21,6 +21,12 @@ a diskfs root, which stores file data in extents in the database `waffle-diskfs-
 OPFS directory named after the workspace. `"auto"` picks OPFS when
 `navigator.storage.getDirectory` exists, then IndexedDB, then memory.
 
+Persistent workspace IDs can be up to 1,024 UTF-8 bytes. This applies to the root's
+`filesystem.name` and to `workspace` on a diskfs mount. Waffle rejects longer IDs with
+`ENAMETOOLONG` before opening storage. The limit keeps each mount row small enough for a
+worker reply even when its path is at the filesystem limit. The catalog issues UUIDs as
+workspace IDs and stores display names separately.
+
 Every runtime also mounts tmpfs at `/run`, procfs at `/proc` and devfs at `/dev`. All tmpfs mounts
 in one runtime, including a memory root, share a 512 MiB budget. A write past it fails with
 `ENOSPC`.
@@ -34,10 +40,10 @@ the kernel worker's turn.
 of one mount. `..` stops at the root, and a path that would cross into another mount fails with
 `EXDEV`. Symlinks are followed inside the root by default. Two options tighten that:
 
-| Option             | Effect                                                                                                      |
-| ------------------ | ----------------------------------------------------------------------------------------------------------- |
+| Option             | Effect                                                                                                               |
+| ------------------ | -------------------------------------------------------------------------------------------------------------------- |
 | `absoluteSymlinks` | `"reject"` refuses a link whose target is absolute with `EACCES`. The default `"in-root"` resolves it from the root. |
-| `symlinks`         | `"reject"` refuses to traverse any link, anywhere in a path, with `ELOOP`, like Linux `RESOLVE_NO_SYMLINKS`.  |
+| `symlinks`         | `"reject"` refuses to traverse any link, anywhere in a path, with `ELOOP`, like Linux `RESOLVE_NO_SYMLINKS`.         |
 
 Under `symlinks: "reject"`, calls that act on a final link itself still work: `stat` with
 `follow: false`, `readlink`, `rename` and `unlink`.
@@ -51,6 +57,14 @@ it removes an empty directory the caller cannot read, as `rmdir` would. Another 
 `EACCES` on a nonempty directory the caller cannot read, stops it partway and leaves what it had
 not reached yet.
 
+## Replacing a file
+
+`rename` over an existing file replaces it atomically on every root, as POSIX `rename(2)` does. A
+concurrent `stat`, `open`, `readFile` or `readlink` of the destination sees the old file or the new
+one, never `ENOENT`. `replaceSymlink` and file stage commits replace their destination the same
+way. A file descriptor open on the replaced file keeps reading it until it closes, and its storage
+is freed after that.
+
 ## Workspace leases
 
 Only one runtime at a time may own a persistent workspace. For both IndexedDB and OPFS, the kernel
@@ -58,8 +72,15 @@ worker takes an exclusive Web Lock on the workspace before mounting it. With `on
 held lock fails startup with `VfsError` code `WORKSPACE_BUSY`. With `onBusy: "wait"`, startup waits
 until the owner releases it.
 
-After a lock handoff, Waffle retries OPFS sync access handle lock errors for up to one second.
-WebKit can release the Web Lock before it finishes closing the previous tab's handles.
+If the OPFS I/O worker fails to answer a close request within the 1.5-second takeover grace
+period, the kernel retires that volume’s worker, fails its pending I/O, and releases its workspace
+lock. When the page owns that worker, the lock stays held until the page confirms it stopped the
+worker, so the next owner never opens the volume while the old worker still holds its handles.
+The volume's share of the runtime OPFS handle budget stays reserved until the same point.
+
+After a lock handoff, an OPFS successor retries opening the metadata handle for up to three
+seconds while the previous worker shuts down. It must acquire that handle before it can use
+the volume. Initial extent opens have a separate one-second retry window.
 
 There is no multi-tab sharing of one workspace. To move a workspace to a new owner, the old owner
 disposes its runtime first, or a coordinating owner asks it to let go through

@@ -106,28 +106,32 @@ async function runLink(engine: keyof typeof engines, url: string, scratch: strin
 
 let failure: string | undefined;
 try {
-  const [page, worker, relayWorker, filesystemWorker] = await Promise.all([
+  const [page, worker, relayWorker, filesystemWorker, ownerWorker] = await Promise.all([
     bundle("link-browser.ts"),
     bundle("fixtures/link-initialization-worker.ts"),
     bundle("fixtures/link-relay-worker.ts"),
     bundle("../browser/fs-worker.ts"),
+    bundle("../browser/process-owner-worker.ts"),
   ]);
   interrupted.signal.throwIfAborted();
   const headers = {
     "Cross-Origin-Opener-Policy": "same-origin",
     "Cross-Origin-Embedder-Policy": "require-corp",
   };
+  const scripts = new Map([
+    ["/page.js", page],
+    ["/worker.js", worker],
+    ["/relay-worker.js", relayWorker],
+    ["/fs-worker.js", filesystemWorker],
+    ["/process-owner-worker.js", ownerWorker],
+  ]);
   server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
     fetch(request) {
-      const path = new URL(request.url).pathname;
-      if (path === "/relay-worker.js" || path === "/fs-worker.js")
-        return new Response(path === "/relay-worker.js" ? relayWorker : filesystemWorker, {
-          headers: { ...headers, "Content-Type": "text/javascript" },
-        });
-      if (path === "/worker.js" || path === "/page.js")
-        return new Response(path === "/worker.js" ? worker : page, {
+      const script = scripts.get(new URL(request.url).pathname);
+      if (script)
+        return new Response(script, {
           headers: { ...headers, "Content-Type": "text/javascript" },
         });
       return new Response("<!doctype html><title>Shared compiled link plans</title>", { headers });

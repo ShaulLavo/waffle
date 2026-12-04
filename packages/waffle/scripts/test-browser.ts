@@ -27,6 +27,7 @@ const runners = [
   "tests/wait-async-browser-runner.ts",
   "tests/process-start-browser-runner.ts",
   "tests/fast-exit-browser-runner.ts",
+  "tests/vfs-silent-exit-browser-runner.ts",
   "tests/interrupt-symbols-browser-runner.ts",
   gpuRunner,
 ];
@@ -95,6 +96,7 @@ const reporter: SuiteBatch[] = [
     concurrency: 2,
     tasks: [
       { runner: reporterControls, engines: ["chromium", "--prepared"] },
+      { runner: reporterControls, engines: ["firefox", "--prepared"] },
       { runner: reporterControls, engines: ["webkit", "--prepared"] },
     ],
   },

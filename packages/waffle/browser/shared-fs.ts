@@ -1,5 +1,7 @@
+import { MessageChannelConstructor } from "../proc/intrinsics/host.js";
 import { validateMachineId } from "../core/devices.js";
 import { FilesystemError, type FileHandle, type WatchBatch } from "../core/filesystem.js";
+import { decodePathBytes } from "../core/path-bytes.js";
 import { allocateSharedControl } from "../memory/control.js";
 import { bytes, type Headroom, type RuntimeReservations } from "../memory/reservations.js";
 import { Errno, isVfsErrnoError } from "../vfs/errno.js";
@@ -11,6 +13,7 @@ import type {
   ReconcileResult,
   RootedFilesystem,
   RuntimeViewGrants,
+  WorkspaceReleaseHandler,
 } from "../vfs/public/types.js";
 import {
   DurableWriteError,
@@ -22,10 +25,12 @@ import {
   createIdentityAllocator,
   createOwnerStatesBuffer,
   createProcessVfsIdentity,
+  createSpawnedVfsIdentity,
   createSiblingVfsIdentity,
   fsErrno,
   getVfsDescriptor,
   isVfsIdentityRevoked,
+  isVfsTemplateRevoked,
   reapVfsIdentity,
   revokeVfsIdentity,
   waitForVfsQuiescence,
@@ -49,6 +54,7 @@ import type {
   PathStat as VfsPathStat,
   VolumeId,
 } from "../vfs/types.js";
+import { consentToRelease, releaseTimeout } from "../vfs/ownership/takeover.js";
 import { VfsOwnerLostError } from "../vfs/transport/lane-layout.js";
 import { VfsWorkerHostClient } from "../vfs/worker/host-client.js";
 import type {
@@ -57,8 +63,8 @@ import type {
   KernelWorkerMountConfig,
 } from "../vfs/worker/protocol.js";
 import type { OperationBinding } from "./operations/protocol.js";
-import { ExecRollbackError } from "./exec-rollback.js";
-import type { StagedSuccessor } from "./process-broker/contracts.js";
+import { RollbackError } from "./rollback-error.js";
+import type { SpawnedFilesystem, StagedSuccessor } from "./process-broker/contracts.js";
 import { createModuleWorker, type WorkerSource } from "./worker/source.js";
 
 export interface StatOptions {
@@ -165,30 +171,60 @@ function resolveStorageKind(
   return "memory";
 }
 
-/** The page's OPFS I/O Worker, the kernel's ends of its I/O and failure channels, and ours. */
+/** The page's OPFS I/O Worker and the channels handed to the kernel. */
 interface PageOpfsIo {
-  readonly worker: Worker;
-  readonly mount: { readonly opfsPort: MessagePort; readonly opfsLost: MessagePort };
-  /** Posted to when the Worker fails; the kernel decides whether that matters. */
-  readonly lost: MessagePort;
+  readonly mount: { readonly opfsPort: MessagePort; readonly opfsControl: MessagePort };
+  stop(): void;
+}
+
+/**
+ * Start the OPFS I/O Worker that matches the filesystem Worker. The default is its own entry,
+ * written as `new Worker(new URL(...))` so a bundler emits it as JavaScript; a bundler drops a
+ * URL hash, and copies a bare `new URL` verbatim, so neither can name the default.
+ */
+function startOpfsIoWorker(source: WorkerSource | undefined): Worker | undefined {
+  if (source === undefined)
+    return new Worker(new URL("./opfs-io-worker.ts", import.meta.url), {
+      type: "module",
+      name: "waffle-opfs-io",
+    });
+  if (typeof source === "function") return undefined;
+  const url =
+    typeof source === "string"
+      ? new URL(source, globalThis.location?.href ?? import.meta.url)
+      : new URL(source.href);
+  url.hash = "#opfs-io";
+  return new Worker(url, { type: "module", name: "waffle-opfs-io" });
 }
 
 function deriveOpfsWorker(source: WorkerSource | undefined): PageOpfsIo | undefined {
-  let url: URL | undefined;
-  if (typeof source === "string") {
-    url = new URL(source, globalThis.location?.href ?? import.meta.url);
-  } else if (source instanceof URL) {
-    url = new URL(source.href);
-  } else if (source === undefined) {
-    url = new URL("./fs-worker.ts", import.meta.url);
-  }
-  if (!url) return undefined;
-  url.hash = "#opfs-io";
-  const worker = new Worker(url, { type: "module", name: "waffle-opfs-io" });
-  const io = new MessageChannel();
+  let worker = startOpfsIoWorker(source);
+  if (!worker) return undefined;
+  const io = new MessageChannelConstructor();
   worker.postMessage({ type: "attach-port", port: io.port2 }, [io.port2]);
-  const lost = new MessageChannel();
-  return { worker, mount: { opfsPort: io.port1, opfsLost: lost.port2 }, lost: lost.port1 };
+  const control = new MessageChannelConstructor();
+  const stop = () => {
+    const retiring = worker;
+    if (!retiring) return;
+    worker = undefined;
+    retiring.removeEventListener("error", reportLoss);
+    retiring.removeEventListener("messageerror", reportLoss);
+    retiring.terminate();
+    // The kernel keeps a workspace lock past an unanswered close until this confirms the stop.
+    control.port1.postMessage("retired");
+    control.port1.close();
+  };
+  const reportLoss = () => {
+    if (!worker) return;
+    control.port1.postMessage("lost");
+    stop();
+  };
+  control.port1.onmessage = (event: MessageEvent<string>) => {
+    if (event.data === "retire") stop();
+  };
+  worker.addEventListener("error", reportLoss);
+  worker.addEventListener("messageerror", reportLoss);
+  return { mount: { opfsPort: io.port1, opfsControl: control.port2 }, stop };
 }
 
 /** A memory root has no workspace identity to derive from: it gets one random id for its
@@ -282,8 +318,25 @@ function kernelMounts(
 }
 
 function kernelMount(spec: MountSpec): KernelWorkerMountConfig {
-  const at = typeof spec.at === "string" ? spec.at : textDecoder.decode(spec.at);
+  const at = typeof spec.at === "string" ? spec.at : decodePathBytes(spec.at);
   return { ...spec, at, ...(spec.type === "diskfs" ? { catalog: true } : {}) };
+}
+
+/**
+ * The page's answer to a kernel release request. A request delivered after the kernel's deadline
+ * declines without calling the handler, and the handler gets only the time the kernel has left.
+ */
+function answerRelease(
+  handler: WorkspaceReleaseHandler,
+  workspace: string,
+  expiresAt: number,
+): Promise<"release" | "decline"> {
+  const remainingMs = expiresAt - Date.now();
+  if (remainingMs <= 0) return Promise.resolve("decline");
+  return consentToRelease(handler, workspace, remainingMs).then(
+    () => "release" as const,
+    () => "decline" as const,
+  );
 }
 
 /**
@@ -303,6 +356,8 @@ export class SharedFilesystem {
   /** Spec §12 mount manager over the kernel Worker's namespace. */
   readonly mounts: MountManager;
   ownershipLost = false;
+  /** Owner kernel ports to tell when the kernel Worker is lost. */
+  private readonly spawnPortLosses = new Set<() => void>();
   onOwnershipLost?: () => void;
   onStateChange?: SharedFilesystemStateObserver;
 
@@ -312,7 +367,7 @@ export class SharedFilesystem {
   private readonly ownerEpoch = 1;
   private readonly readyPromise: Promise<void>;
   /** The page's OPFS I/O Worker, kept only while the named root's disk uses it. */
-  private opfsIoWorker: Worker | undefined;
+  private readonly opfsIo: PageOpfsIo | undefined;
   private readonly kernelWorker: Worker;
   private readonly activeWatches = new Set<() => void>();
   /** Primary lanes attached through `connect` or `stageSuccessor`, keyed by lane id. */
@@ -347,6 +402,8 @@ export class SharedFilesystem {
     const storage = resolveStorageKind(options.storage, options.mounts);
     const ownership = options.workspaceOwnership;
     const onBusy = ownership?.onBusy ?? options.onBusy;
+    const releaseHandler = ownership?.onReleaseRequest;
+    const releaseTimeoutMs = releaseTimeout(ownership);
     this.allocateLane = reservations
       ? () =>
           this.spareLanes.pop() ??
@@ -364,17 +421,16 @@ export class SharedFilesystem {
     // Only a named OPFS root opens at startup; a catalog workspace's row names its backend.
     const opfsIo =
       storage === "opfs" && !options.mounts ? deriveOpfsWorker(options.worker) : undefined;
-    this.opfsIoWorker = opfsIo?.worker;
+    this.opfsIo = opfsIo;
     const mounts = kernelMounts(options, storage, workspace, opfsIo?.mount);
     let worker: Worker;
     try {
       worker = createModuleWorker(options.worker ?? defaultFilesystemWorker);
     } catch (error) {
       // The kernel Worker would have owned the OPFS I/O Worker and its ports.
-      opfsIo?.worker.terminate();
+      opfsIo?.stop();
       opfsIo?.mount.opfsPort.close();
-      opfsIo?.mount.opfsLost.close();
-      opfsIo?.lost.close();
+      opfsIo?.mount.opfsControl.close();
       throw error;
     }
     this.kernelWorker = worker;
@@ -388,27 +444,16 @@ export class SharedFilesystem {
         ...(ownership?.reloadGraceMs !== undefined
           ? { reloadGraceMs: ownership.reloadGraceMs }
           : {}),
+        ...(releaseHandler ? { releaseTimeoutMs } : {}),
       },
       { worker },
     );
     this.host = client;
+    if (releaseHandler) {
+      client.onReleaseRequest = (workspace, expiresAt) =>
+        answerRelease(releaseHandler, workspace, expiresAt);
+    }
     client.onFatal = (error) => this.failOwner(error);
-    // The page-created OPFS I/O Worker starts before the catalog has chosen a backend. Its failure
-    // goes to the kernel, which fails the runtime only if a disk opened over it.
-    const ioLost = () => opfsIo?.lost.postMessage("lost");
-    this.opfsIoWorker?.addEventListener("error", ioLost);
-    this.opfsIoWorker?.addEventListener("messageerror", ioLost);
-    // A root the catalog stores on IndexedDB never used the OPFS I/O Worker: it stops, and its
-    // failures no longer concern this runtime.
-    const retireUnusedIo = (rootBackend: "opfs" | "indexeddb" | undefined) => {
-      const io = this.opfsIoWorker;
-      if (rootBackend === "opfs" || !io) return;
-      this.opfsIoWorker = undefined;
-      io.removeEventListener("error", ioLost);
-      io.removeEventListener("messageerror", ioLost);
-      io.terminate();
-      opfsIo?.lost.close();
-    };
     this.mounts = {
       list: () => client.mounts.list(),
       mount: (spec) => this.admit(() => client.mounts.mount(spec)),
@@ -419,7 +464,7 @@ export class SharedFilesystem {
     onStartupStage?.("opening");
     this.readyPromise = ready.then(
       ({ rootBackend }) => {
-        retireUnusedIo(rootBackend);
+        if (rootBackend !== "opfs") opfsIo?.stop();
         if (rootBackend) this.descriptor = getVfsDescriptor(rootBackend);
         if (this.disposed) return;
         // Only persistent workspaces take the cross-tab writer lock.
@@ -497,7 +542,7 @@ export class SharedFilesystem {
       this.stagedPorts.delete(identity.laneId);
       return { ...identity, port: staged };
     }
-    const channel = new MessageChannel();
+    const channel = new MessageChannelConstructor();
     this.lanes.set(identity.laneId, identity);
     if (this.ownershipLost) wakeVfsLaneLost(identity);
     void this.host
@@ -517,8 +562,8 @@ export class SharedFilesystem {
     if (this.disposed || isVfsIdentityRevoked(source)) {
       throw new FilesystemError(11, "Filesystem is revoked or disposed");
     }
-    const identity = createProcessVfsIdentity(source, source.posixOwner, this.allocateLane);
-    const channel = new MessageChannel();
+    const identity = createProcessVfsIdentity(source, this.allocateLane);
+    const channel = new MessageChannelConstructor();
     this.lanes.set(identity.laneId, identity);
     this.stagedPorts.set(identity.laneId, channel.port2);
     let attaching = false;
@@ -556,10 +601,95 @@ export class SharedFilesystem {
         ? new FilesystemError(fsErrno(error), error.message)
         : error;
       await rollback().catch((cleanup: unknown) => {
-        throw new ExecRollbackError(refusal, cleanup);
+        throw new RollbackError(refusal, cleanup);
       });
       throw refusal;
     }
+  }
+
+  /**
+   * Page receipt of a spawned child: mint its identity around the VFS pid the process owner
+   * issued, with a lane from this page's reservation, and attach it. `cloned` adopts the
+   * record SPAWN_FDS left pending; otherwise the kernel creates it from `parentCaller`. A
+   * failure releases the lane and exits the pid before it rejects, or rejects with
+   * `RollbackError` when that exit failed.
+   */
+  async attachSpawned(template: VfsIdentity, child: SpawnedFilesystem): Promise<StagedSuccessor> {
+    let identity: VfsIdentity;
+    try {
+      if (this.disposed || isVfsTemplateRevoked(template))
+        throw new FilesystemError(11, "Filesystem is revoked or disposed");
+      identity = createSpawnedVfsIdentity(
+        template,
+        child.pid,
+        child.parentCaller,
+        this.allocateLane,
+      );
+    } catch (error) {
+      await this.exitSpawned(child.pid).catch((cleanup: unknown) => {
+        throw new RollbackError(error, cleanup);
+      });
+      throw error;
+    }
+    const channel = new MessageChannelConstructor();
+    this.lanes.set(identity.laneId, identity);
+    this.stagedPorts.set(identity.laneId, channel.port2);
+    let attaching = false;
+    const rollback = async () => {
+      revokeVfsIdentity(identity);
+      const unclaimed = this.stagedPorts.has(identity.laneId);
+      this.dropStagedPort(identity.laneId);
+      if (!attaching) channel.port1.close();
+      await this.exitSpawned(identity.pid);
+      this.lanes.delete(identity.laneId);
+      if (unclaimed) this.spareLane(identity.sab);
+    };
+    try {
+      attaching = true;
+      await this.host.attachSpawnedLane(
+        identity.laneId,
+        identity.pid,
+        identity.sab,
+        channel.port1,
+        child.cloned ? "adopt" : "create",
+        child.parentPid,
+        child.parentCaller,
+      );
+      if (this.ownershipLost) wakeVfsLaneLost(identity);
+      const publish = () => void this.track(this.host.publishProcess(identity.pid)).catch(() => {});
+      return { identity, kernelFds: [], publish, rollback };
+    } catch (error) {
+      const refusal = isVfsErrnoError(error)
+        ? new FilesystemError(fsErrno(error), error.message)
+        : error;
+      await rollback().catch((cleanup: unknown) => {
+        throw new RollbackError(refusal, cleanup);
+      });
+      throw refusal;
+    }
+  }
+
+  /** Exit a spawned pid the page took over; tracked like a reap, so `drain` joins it. */
+  exitSpawned(pid: number): Promise<void> {
+    if (this.workersStopped) return Promise.resolve();
+    return this.released(this.track(this.host.exitProcess(pid)));
+  }
+
+  /** Give the process owner its own kernel host port; resolves to the port's fence tag. */
+  bindSpawnPort(port: MessagePort, lost: () => void): Promise<number> {
+    return this.admit(async () => {
+      const tag = await this.host.bindSpawnPort(port);
+      // A loss during the bind already ran; the owner's port must still hear of it.
+      if (this.ownershipLost) lost();
+      else this.spawnPortLosses.add(lost);
+      return tag;
+    });
+  }
+
+  /** Refuse the owner port's later requests, join its admitted ones and reap its pending records. */
+  fenceSpawnPort(tag: number): Promise<void> {
+    if (this.workersStopped) return Promise.resolve();
+    return this.released(this.track(this.host.fenceSpawnPort(tag)));
   }
 
   /**
@@ -598,7 +728,7 @@ export class SharedFilesystem {
     }
     lanes.set(sibling.laneId, sibling);
     if (this.ownershipLost) wakeVfsLaneLost(sibling);
-    const channel = new MessageChannel();
+    const channel = new MessageChannelConstructor();
     void this.host
       .attachGuestLane(sibling.laneId, sibling.pid, sibling.sab, channel.port1, sibling.caller)
       .catch(() => {
@@ -680,10 +810,6 @@ export class SharedFilesystem {
     }
   }
 
-  discardFd(transferId: bigint): void {
-    void this.host.discardFd(transferId).catch(() => {});
-  }
-
   /**
    * Seal admission and cancel every workspace lock the kernel waits on, at startup or in an
    * admitted `mounts.mount`, so the drain that follows never joins a wait that only disposal
@@ -736,8 +862,8 @@ export class SharedFilesystem {
   private stopWorkers(): void {
     if (this.workersStopped) return;
     this.workersStopped = true;
+    this.opfsIo?.stop();
     this.kernelWorker.terminate();
-    this.opfsIoWorker?.terminate();
   }
 
   /**
@@ -757,6 +883,9 @@ export class SharedFilesystem {
     }
     this.stopWatches();
     this.stopWorkers();
+    // The process owner waits on its own kernel port, which no lane wake reaches.
+    for (const lost of Array.from(this.spawnPortLosses)) notifyLost(lost);
+    this.spawnPortLosses.clear();
     if (!this.disposed) this.transitionState({ status: "failed", error });
     this.onOwnershipLost?.();
   }
@@ -1183,5 +1312,14 @@ export class SharedFilesystem {
   private transitionState(next: SharedFilesystemState): void {
     this._state = Object.freeze(next);
     void this.onStateChange?.(this._state);
+  }
+}
+
+/** A loss listener's throw must not stop the rest of the loss handling. */
+function notifyLost(lost: () => void): void {
+  try {
+    lost();
+  } catch {
+    // The listener's owner reports its own failure.
   }
 }

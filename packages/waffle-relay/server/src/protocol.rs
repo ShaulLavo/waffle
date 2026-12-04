@@ -140,7 +140,7 @@ pub const FIN_FRAME: [u8; 1] = [1];
 ///
 /// Download (relay to client): `handed` payload bytes were handed to the carrier; the client has
 /// returned `credit_applied` of them. Upload (client to relay): `received` payload bytes arrived;
-/// `consumed` were written to the target; `credit_handed` were credited back.
+/// `consumed` were released by the target write path; `credit_handed` were credited back.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FlowState {
     pub receive_window: u32,
@@ -179,7 +179,7 @@ impl FlowState {
         u64::from(self.receive_window) - (self.received - self.credit_handed)
     }
 
-    /// Upload bytes received and not yet written to the target.
+    /// Upload bytes received and not yet released by the target write path.
     pub fn queued(&self) -> u64 {
         self.received - self.consumed
     }

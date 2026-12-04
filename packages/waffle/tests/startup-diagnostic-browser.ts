@@ -2,10 +2,7 @@ import { testReservations } from "./fixtures/shared-memory-platform.js";
 import type { StartupDiagnosticRequest } from "./fixtures/startup-diagnostic-request.js";
 import { BrowserProcessBroker } from "../browser/process-broker.js";
 import { DescriptorTable } from "../core/descriptors.js";
-import {
-  connectTestIdentity as connectFilesystemIdentity,
-  createTestIdentity as createFilesystemIdentity,
-} from "./fixtures/vfs-test-identity.js";
+import { createTestIdentity as createFilesystemIdentity } from "./fixtures/vfs-test-identity.js";
 import { ProcessIdentityAllocator } from "../proc/identity.js";
 import { PipeController } from "../proc/pipes.js";
 import { ExecutableRegistry } from "../proc/registry.js";
@@ -17,6 +14,7 @@ import {
 } from "../proc/worker-client.js";
 import { createWorkerPipeCodec } from "../proc/worker-pipes.js";
 import { preview1CommandModule } from "./fixtures/preview1-command.js";
+import { attachOwner, portedFilesystem } from "./owner-page-helpers.js";
 
 function assert(value: unknown, message: string): asserts value {
   if (!value) throw new Error(message);
@@ -52,16 +50,7 @@ export async function browserStartupDiagnostic(
     table,
     registry,
     onError: (error) => errors.push(error),
-    filesystem: {
-      connect(identity) {
-        const pair = connectFilesystemIdentity(identity);
-        ports.push(pair.client.port, pair.server.port);
-        return pair.client;
-      },
-      revoke() {},
-      reap() {},
-      async quiesce() {},
-    },
+    filesystem: portedFilesystem(ports),
     launch(context) {
       const writer = context.descriptors.get(2)!.resource;
       assert(writer.kind === "pipe", "inherited stderr must be the transferred pipe");
@@ -109,12 +98,12 @@ export async function browserStartupDiagnostic(
     postMessage(message) {
       notices.push(message);
     },
-    prepareSpawn: () => ({ data: { filesystem: createFilesystemIdentity() } }),
   });
   const reader = pipe.retain(parent.pid, "read");
   try {
     await broker.adoptRuntimeRoot(root, { memory: [] });
-    const pid = parent.spawn(parent.pid, {
+    attachOwner(broker, parent);
+    const pid = await parent.spawnAsync(parent.pid, {
       executable: "fixture",
       argv: [],
       env: {},
@@ -128,6 +117,7 @@ export async function browserStartupDiagnostic(
     supervisor.onChildExit((event) => {
       if (event.pid === pid) ready();
     });
+    await broker.admitted(pid);
     await supervisor.start(pid);
     await pending;
     if (mode === "normal") {
