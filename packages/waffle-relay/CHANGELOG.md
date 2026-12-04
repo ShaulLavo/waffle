@@ -1,5 +1,23 @@
 # @waffle-os/relay
 
+## 0.0.174
+
+### Patch Changes
+
+- The native relay closes authenticated WebTransport sessions after 30 seconds without an admitted stream (`tcp.webtransport.sessionIdleTimeoutMs`), so pages that close without ending their session release the slot (#863).
+- Updated dependencies [b23ddfa]
+- Updated dependencies [e3fc537]
+- Updated dependencies [9b2f7b0]
+- Updated dependencies [2fa6bc5]
+- Updated dependencies [355dca0]
+- Updated dependencies [6fe58f7]
+- Updated dependencies
+- Updated dependencies [a1c2d39]
+- Updated dependencies
+- Updated dependencies
+- Updated dependencies
+  - @waffle-os/runtime@0.0.174
+
 ## 0.0.173
 
 ### Patch Changes
