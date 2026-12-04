@@ -8,9 +8,13 @@ import {
   pipeReservationOwner,
   retireBootstrap,
 } from "../core/control/bootstrap-claim.ts";
+import { reviveTaggedCells } from "../core/control/cells.ts";
 import type { RuntimeWorkerRequest } from "../browser/worker.js";
+import { claimBootstrapCapabilities } from "../browser/process-broker/bootstrap-claims.js";
+import { createRuntimeTerminalCodec } from "../browser/runtime-terminals.js";
 import { DescriptorTable } from "../core/descriptors.js";
 import { FilesystemSection } from "../core/filesystem-section.js";
+import { createFilesystemDescriptorCodec } from "../proc/filesystem-codec.js";
 import { markStarted, outcomeWord, reviveOutcome, serializeOutcome } from "../proc/outcome.js";
 import {
   PipeController,
@@ -151,6 +155,41 @@ test("the real bootstrap of a retired Worker posts nothing and never runs its gu
   expect(posted).toEqual([]);
 });
 
+test.each(["diagnostic", "machine-id", "filesystem"] as const)(
+  "the %s decoder refuses its record from the broker's retired bootstrap",
+  (kind) => {
+    const claim = allocateBootstrapClaim();
+    const filesystem = createTestVfsIdentity();
+    const transport = createWorkerProcessTransport();
+    transport.resources.push({
+      kind: "machine-id-file",
+      machineId: "1".repeat(32),
+      offset: new SharedArrayBuffer(8),
+      fdflags: 0,
+    });
+    const outcome = serializeOutcome(workerProcessState(transport).signals.outcome);
+    const bootstrap = claimBootstrapCapabilities(claim.buffer, {
+      filesystem,
+      runtimeProcess: transport,
+      outcome,
+    });
+    const diagnostic = bootstrap.outcome.type === "outcome-cell" && bootstrap.outcome.diagnostic;
+    if (!diagnostic) throw new Error("expected a tagged diagnostic");
+    expect(retireBootstrap(claim)).toBe(true);
+    const terminal = createRuntimeTerminalCodec({
+      fallback: { import: unusedCodec, export: unusedCodec, discard: unusedCodec },
+    });
+    const fs = createFilesystemDescriptorCodec(bootstrap.filesystem);
+    const rejectRetired = "retired before it started";
+    const use = {
+      diagnostic: () => reviveTaggedCells(diagnostic),
+      "machine-id": () => terminal.import(bootstrap.runtimeProcess.resources[0], 1),
+      filesystem: () => fs.import({ kind: "filesystem", resource: "directory", kernelFd: 4 }, 1),
+    };
+    expect(use[kind]).toThrow(rejectRetired);
+  },
+);
+
 // A retired image's pipe handle must not reach the relay owner's callback, nor be answered by
 // a controller another process already attached for the same pipe.
 test("a retired image's pipe handles reach neither the import callback nor a cached controller", () => {
@@ -176,6 +215,9 @@ test("a retired image's pipe handles reach neither the import callback nor a cac
     "retired before it started",
   );
   expect(() => codec.import({ ...pty, read: { ...pty.read, ...claimed(retired) } }, pid)).toThrow(
+    "retired before it started",
+  );
+  expect(() => codec.import({ ...pty, write: { ...pty.write, ...claimed(retired) } }, pid)).toThrow(
     "retired before it started",
   );
   expect(seen).toEqual([]);

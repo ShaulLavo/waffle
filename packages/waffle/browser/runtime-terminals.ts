@@ -1,5 +1,6 @@
 // Original browser adapter: terminal destinations are host sinks, not shared pipe rings.
 import { OpenDescription, type DescriptorTable, type Stream } from "../core/descriptors.js";
+import { requireBootstrapClaim, type BootstrapClaimed } from "../core/control/bootstrap-claim.ts";
 import {
   createMachineIdFile,
   createNullDevice,
@@ -32,7 +33,7 @@ interface NullDeviceToken {
   kind: "null-device";
   fdflags: number;
 }
-interface MachineIdFileToken {
+interface MachineIdFileToken extends BootstrapClaimed {
   kind: "machine-id-file";
   machineId: string;
   offset: SharedArrayBuffer;
@@ -69,6 +70,10 @@ function hasTokenKind(value: unknown, kind: string): value is Record<string, unk
   return typeof value === "object" && value !== null && "kind" in value && value.kind === kind;
 }
 
+export function isMachineIdFileTokenRecord(value: unknown): value is Record<string, unknown> {
+  return hasTokenKind(value, "machine-id-file");
+}
+
 function validateFdflags(value: Record<string, unknown>, label: string): number {
   const fdflags = value.fdflags;
   if (typeof fdflags !== "number" || !Number.isInteger(fdflags) || fdflags < 0 || fdflags > 31)
@@ -83,7 +88,7 @@ function nullDeviceToken(value: unknown): NullDeviceToken | undefined {
 }
 
 function machineIdFileToken(value: unknown): MachineIdFileToken | undefined {
-  if (!hasTokenKind(value, "machine-id-file")) return;
+  if (!isMachineIdFileTokenRecord(value)) return;
   const machineId = value.machineId;
   if (typeof machineId !== "string" || !isValidMachineId(machineId))
     throw new TypeError("invalid machine-id file token");
@@ -153,10 +158,12 @@ export function createRuntimeTerminalCodec(
       const nullDevice = nullDeviceToken(value);
       if (nullDevice) return new OpenDescription(createNullDevice(nullDevice.fdflags));
       const machineIdFile = machineIdFileToken(value);
-      if (machineIdFile)
+      if (machineIdFile) {
+        requireBootstrapClaim(machineIdFile);
         return new OpenDescription(
           createMachineIdFile(machineIdFile.machineId, machineIdFile.fdflags, machineIdFile.offset),
         );
+      }
       const token = terminalToken(value);
       if (!token) return options.fallback.import(value, pid);
       // A pipe destination is never an interactive terminal, so it never resolves to one.

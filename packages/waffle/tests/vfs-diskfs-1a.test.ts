@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { fileURLToPath } from "node:url";
 import { BLOCK_SIZE, Errno, VfsEngine, VfsErrnoError, type ErrnoCode } from "../vfs/index.js";
 import {
   BLOCKS_PER_EXTENT,
@@ -16,7 +17,6 @@ import {
   OpfsHandleBudget,
   OpfsIoWorkerEngine,
   SUPERBLOCK_HEADER_LENGTH,
-  configureRuntimeOpfsHandleBudget,
   crc32,
   decodeSuperblockSlot,
   encodeSuperblockSlot,
@@ -68,16 +68,6 @@ function connectMockOpfsWorker(): {
 async function expectErrno(promise: Promise<unknown>, expected: ErrnoCode): Promise<void> {
   try {
     await promise;
-    throw new Error(`Expected VfsErrnoError(${expected}), but succeeded`);
-  } catch (err) {
-    expect(err).toBeInstanceOf(VfsErrnoError);
-    expect((err as VfsErrnoError).errno).toBe(expected);
-  }
-}
-
-function expectSyncErrno(fn: () => unknown, expected: ErrnoCode): void {
-  try {
-    fn();
     throw new Error(`Expected VfsErrnoError(${expected}), but succeeded`);
   } catch (err) {
     expect(err).toBeInstanceOf(VfsErrnoError);
@@ -276,12 +266,16 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
       const chunk = new Uint8Array(chunkSize).fill((i + 11) & 0xff);
       await driver.appendFileStage(stage, chunk);
     }
+    const tail = enc.encode("tail");
+    await driver.appendFileStage(stage, tail);
+    const fullBytes = chunkSize * totalChunks;
     const fingerprint = enc.encode("stage:archive.bin:6MiB");
     const committed = await driver.commitFileStage(stage, 1n, enc.encode("archive.bin"), {
       opId: "op-stage-001",
       fingerprint,
     });
-    expect(committed.inode!.size).toBe(BigInt(chunkSize * totalChunks));
+    expect(committed.inode!.size).toBe(BigInt(fullBytes + tail.byteLength));
+    expect(committed.inode!.blocks).toBe(BigInt((fullBytes + BLOCK_SIZE) / 512));
     expect(committed.receipt.kind).toBe("durable");
 
     // Start an uncommitted FileStage AND an open-unlinked orphan, flush dirty epoch, then simulate crash!
@@ -319,11 +313,21 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
     await recovered.readRange(
       { pid: 1, uid: 0, gid: 0, umask: 0 },
       committed.targetIno,
-      BigInt(chunkSize * totalChunks - BLOCK_SIZE),
+      BigInt(fullBytes - BLOCK_SIZE),
       lastBlock,
     );
     expect(firstBlock[0]).toBe(11);
     expect(lastBlock[0]).toBe((totalChunks - 1 + 11) & 0xff);
+    const recoveredTail = new Uint8Array(tail.byteLength);
+    expect(
+      await recovered.readRange(
+        { pid: 1, uid: 0, gid: 0, umask: 0 },
+        committed.targetIno,
+        BigInt(fullBytes),
+        recoveredTail,
+      ),
+    ).toBe(tail.byteLength);
+    expect(recoveredTail).toEqual(tail);
     // Unlinked orphan inode was reclaimed by crash recovery!
     await expectErrno(
       recovered.getattr({ pid: 1, uid: 0, gid: 0, umask: 0 }, orphanFd.inode),
@@ -980,10 +984,6 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
         expect(closedHandles).toContain("e1");
         expect(closedHandles).toContain("meta");
 
-        // Configure the single private runtime OPFS budget once to 64 BEFORE opening any volume (Spec §6.2)
-        configureRuntimeOpfsHandleBudget(MAX_RUNTIME_OPFS_HANDLES);
-        expectSyncErrno(() => configureRuntimeOpfsHandleBudget(32), Errno.EBUSY);
-
         // Torn partial first meta slot (512 bytes) MUST NOT look empty to formatIfEmpty!
         files.set("meta", new Uint8Array(512)); // 512 zero bytes (partial torn initial write)
         const ch2 = connectMockOpfsWorker();
@@ -1041,30 +1041,15 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
         tornMeta.set(validSlot0, 0);
         tornMeta.set(zeroLastByteSlot1.subarray(0, BLOCK_SIZE - 1), BLOCK_SIZE);
         files.set("meta", tornMeta);
-        // Open with maxHandles: 40 (> default 32!) proves the configured 64-handle cap is active!
         const chTorn = connectMockOpfsWorker();
         const tornDisk = await OpfsExtentDisk.open({
           port: chTorn.port1,
           dirName: "test-vol",
           incarnation: 4,
           create: false,
-          maxHandles: 40,
+          maxHandles: 2,
+          handleBudget: new OpfsHandleBudget(MAX_RUNTIME_OPFS_HANDLES),
         });
-        // Mixed admission against the single 64-handle runtime cap: 40 + 26 > 64 -> EMFILE!
-        const chMix = connectMockOpfsWorker();
-        await expectErrno(
-          OpfsExtentDisk.open({
-            port: chMix.port1,
-            dirName: "test-vol",
-            incarnation: 5,
-            create: false,
-            maxHandles: 26,
-            handleBudget: new OpfsHandleBudget(32),
-          }),
-          Errno.EMFILE,
-        );
-        chMix.port1.close();
-        chMix.port2.close();
         const readS0 = new Uint8Array(BLOCK_SIZE);
         const readS1 = new Uint8Array(BLOCK_SIZE);
         await tornDisk.readMeta(0, readS0);
@@ -1083,6 +1068,7 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
           incarnation: 3,
           create: true,
           maxHandles: 2,
+          handleBudget: new OpfsHandleBudget(2),
         });
         const opfsDrv = await DiskfsDriver.open(faultDisk, { formatIfEmpty: true });
         await faultDisk.provisionExtent(1);
@@ -1271,7 +1257,17 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
       expect(toHex(cloned.digest())).toBe(toHex(subtleStream));
       expect(toHex(streamHasher.digest())).not.toBe(toHex(subtleStream));
 
-      // Verify fresh module state: opening & closing a volume BEFORE any explicit configure locks the budget (exact EBUSY)!
+      // Configuring the runtime budget requires a fresh process because opening any volume locks it.
+      const budgetProbe = new URL("./fixtures/opfs-runtime-budget-probe.ts", import.meta.url);
+      const budgetProbeTimeoutMs = 10_000;
+      const budgetCheck = Bun.spawnSync([process.execPath, fileURLToPath(budgetProbe)], {
+        stderr: "pipe",
+        timeout: budgetProbeTimeoutMs,
+      });
+      const budgetFailure = `exit ${budgetCheck.exitCode}, signal ${budgetCheck.signalCode ?? "none"} (deadline ${budgetProbeTimeoutMs} ms)\n${budgetCheck.stderr.toString()}`;
+      expect(budgetCheck.exitCode, budgetFailure).toBe(0);
+
+      // Opening and closing a volume before any explicit configuration also locks the budget.
       const opfsUrl = new URL("../vfs/diskfs/opfs-disk.ts", import.meta.url).href;
       const errnoUrl = new URL("../vfs/errno.ts", import.meta.url).href;
       const lockCheck = Bun.spawnSync([
