@@ -25,6 +25,7 @@ import {
   rejectLegacyOpfsWorkspace,
   type ProbeDatabaseFactory,
   type ProbeDirectory,
+  type ProbeEntry,
 } from "../vfs/worker/legacy-format.js";
 import { formatErrorResponse } from "../vfs/worker/page-replies.js";
 import { UnsupportedFormatError } from "../vfs/worker/protocol.js";
@@ -204,8 +205,10 @@ class FakeDirectory implements ProbeDirectory {
     throw new DOMException(name, child ? "TypeMismatchError" : "NotFoundError");
   }
 
-  async *keys(): AsyncGenerator<string> {
-    yield* this.children.keys();
+  async *entries(): AsyncIterable<readonly [string, ProbeEntry]> {
+    for (const [name, child] of this.children) {
+      yield [name, { kind: child instanceof FakeDirectory ? "directory" : "file" }];
+    }
   }
 
   /** Stable listing of every path and file byte, to prove the probe changed nothing. */
@@ -337,29 +340,86 @@ describe("K10 legacy fs/ storage is refused with UNSUPPORTED_FORMAT, never migra
     );
   });
 
-  test("diskfs extents without their meta file are an I/O error, never an absent volume", async () => {
-    const message = 'OPFS diskfs volume "ws" has extent files but no "meta" file';
-    const expectEio = (error: unknown) => {
-      expect(error).toBeInstanceOf(VfsErrnoError);
-      expect((error as VfsErrnoError).errno).toBe(Errno.EIO);
-      expect((error as Error).message).toBe(message);
-    };
-    // Beside a legacy layout the lost lease must not read as a legacy workspace.
+  /** A legacy layout beside a diskfs volume directory for "ws" that holds no `meta`. */
+  function metaLessVolume(): { readonly root: FakeDirectory; readonly volume: FakeDirectory } {
     const root = new FakeDirectory();
     seedLegacyOpfs(root, "ws");
-    root.directory("waffle-disks").directory("ws").file("e0", "blocks");
+    return { root, volume: root.directory("waffle-disks").directory("ws") };
+  }
+
+  function expectMetaLessExtents(error: unknown): void {
+    expect(error).toBeInstanceOf(VfsErrnoError);
+    expect((error as VfsErrnoError).errno).toBe(Errno.EIO);
+    expect((error as Error).message).toBe(
+      'OPFS diskfs volume "ws" has extent files but no "meta" file',
+    );
+  }
+
+  test("diskfs extents without their meta file are an I/O error, never an absent volume", async () => {
+    // Beside a legacy layout the lost lease must not read as a legacy workspace.
+    const { root, volume } = metaLessVolume();
+    volume.file("e0", "blocks");
     const before = root.snapshot();
-    expectEio(await rejection(rejectLegacyOpfsWorkspace("ws", root)));
+    expectMetaLessExtents(await rejection(rejectLegacyOpfsWorkspace("ws", root)));
     expect(root.snapshot()).toEqual(before);
     // Alone, it must not read as a new volume to format beside the extents.
     const alone = new FakeDirectory();
     alone.directory("waffle-disks").directory("ws").file("e12", "blocks");
-    expectEio(await rejection(rejectLegacyOpfsWorkspace("ws", alone)));
-    // A volume directory holding no extent file is still not a volume.
-    const stray = new FakeDirectory();
-    seedLegacyOpfs(stray, "ws");
-    stray.directory("waffle-disks").directory("ws").file("extent-notes", "");
-    expectUnsupported(await rejection(rejectLegacyOpfsWorkspace("ws", stray)));
+    expectMetaLessExtents(await rejection(rejectLegacyOpfsWorkspace("ws", alone)));
+    // The largest extent ID diskfs writes counts too.
+    const largest = metaLessVolume();
+    largest.volume.file("e4294967295", "blocks");
+    expectMetaLessExtents(await rejection(rejectLegacyOpfsWorkspace("ws", largest.root)));
+  });
+
+  test("only files named as diskfs extents count as extents", async () => {
+    const ignored: readonly (readonly [string, (volume: FakeDirectory) => void])[] = [
+      ["an empty volume directory", () => {}],
+      ["a non-extent file", (volume) => volume.file("metadata", "")],
+      ["a temporary file", (volume) => volume.file("e0.tmp", "")],
+      ["a directory named as an extent", (volume) => volume.directory("e0")],
+      ["a zero-padded extent ID", (volume) => volume.file("e00", "")],
+      ["an extent ID past 32 bits", (volume) => volume.file("e4294967296", "")],
+    ];
+    const misread: string[] = [];
+    for (const [label, seed] of ignored) {
+      const { root, volume } = metaLessVolume();
+      seed(volume);
+      const error = await rejection(rejectLegacyOpfsWorkspace("ws", root));
+      if (!(error instanceof UnsupportedFormatError)) misread.push(`${label}: ${String(error)}`);
+    }
+    expect(misread).toEqual([]);
+  });
+
+  test("a meta file written while the extents are listed is a volume, never damage", async () => {
+    // Where Web Locks are missing, another opener creates `meta`, then its first extent.
+    const { root, volume } = metaLessVolume();
+    volume.file("e0", "blocks");
+    const listing = volume.entries.bind(volume);
+    volume.entries = async function* () {
+      volume.file("meta", "");
+      yield* listing();
+    };
+    await rejectLegacyOpfsWorkspace("ws", root);
+  });
+
+  test("cancelling the probe while it lists the volume rejects at once", async () => {
+    const { root, volume } = metaLessVolume();
+    let pulled = false;
+    volume.entries = () => ({
+      [Symbol.asyncIterator]: () => ({
+        next: () => {
+          pulled = true;
+          return new Promise<never>(() => {});
+        },
+      }),
+    });
+    const controller = new AbortController();
+    const reason = new Error("mount cancelled");
+    const probe = rejection(rejectLegacyOpfsWorkspace("ws", root, controller.signal));
+    while (!pulled) await Promise.resolve();
+    controller.abort(reason);
+    expect(await probe).toBe(reason);
   });
 
   test("a legacy IndexedDB workspace is refused without upgrading or creating databases", async () => {

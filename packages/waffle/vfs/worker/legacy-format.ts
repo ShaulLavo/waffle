@@ -7,14 +7,21 @@ const LEGACY_IDB_STORES = ["metadata", "journal", "data"] as const;
 const DISKFS_OPFS_ROOT = "waffle-disks";
 /** File the diskfs OPFS volume creates first and holds as its ownership lease. */
 const DISKFS_OPFS_META = "meta";
-/** A diskfs OPFS extent file: `e` and the extent number, created only after `meta`. */
-const DISKFS_OPFS_EXTENT = /^e\d+$/;
+/** A diskfs OPFS extent file name: `e` and the extent ID in canonical decimal. */
+const DISKFS_OPFS_EXTENT = /^e(0|[1-9]\d{0,9})$/;
+/** Extent IDs are unsigned 32-bit. */
+const MAX_DISKFS_EXTENT = 0xffff_ffff;
+
+/** The kind of an OPFS directory entry, as `FileSystemHandle.kind` reports it. */
+export interface ProbeEntry {
+  readonly kind: "file" | "directory";
+}
 
 /** The part of an OPFS directory handle the probe reads; it never creates or writes. */
 export interface ProbeDirectory {
   getDirectoryHandle(name: string, options: { readonly create: false }): Promise<ProbeDirectory>;
   getFileHandle(name: string, options: { readonly create: false }): Promise<unknown>;
-  keys(): AsyncIterable<string>;
+  entries(): AsyncIterable<readonly [string, ProbeEntry]>;
 }
 
 interface ProbeDatabase {
@@ -96,24 +103,35 @@ async function hasFile(
   }
 }
 
+/** Whether an entry is an extent file the diskfs OPFS I/O worker writes (`e<id>`). */
+function isExtentFile([name, entry]: readonly [string, ProbeEntry]): boolean {
+  const id = DISKFS_OPFS_EXTENT.exec(name)?.[1];
+  return entry.kind === "file" && id !== undefined && Number(id) <= MAX_DISKFS_EXTENT;
+}
+
+/** Whether `volume` holds an extent file. Every read of the listing races `signal`. */
 async function hasExtentFile(volume: ProbeDirectory, signal?: AbortSignal): Promise<boolean> {
-  if (signal?.aborted) throw abortError(signal);
+  const entries = volume.entries()[Symbol.asyncIterator]();
   try {
-    for await (const name of volume.keys()) {
-      if (signal?.aborted) throw abortError(signal);
-      if (DISKFS_OPFS_EXTENT.test(name)) return true;
+    for (;;) {
+      const next = await raceAbort(entries.next(), signal);
+      if (next.done) return false;
+      if (isExtentFile(next.value)) return true;
     }
-    return false;
   } catch (err) {
     if (signal?.aborted || !(err instanceof DOMException)) throw err;
     throw new VfsErrnoError(Errno.EIO, `Cannot list OPFS volume: ${err.name}`);
+  } finally {
+    // Not awaited: a listing read left pending by cancellation must not hold up the abort.
+    void entries.return?.()?.catch(() => {});
   }
 }
 
 /**
- * Whether a diskfs volume exists: its `meta` lease file is there. The volume writes `meta` before
- * any extent and keeps it as a tombstone when the workspace is removed, so extents without it are
- * a damaged volume, an I/O error rather than an absent volume that a legacy layout could explain.
+ * Whether a diskfs volume exists: its `meta` lease file is there. The OPFS I/O worker acquires
+ * `meta` before it creates any extent, and extent reclamation leaves `meta` in place, so extents
+ * without it are a damaged volume: an I/O error, never an absent volume that a legacy layout
+ * could explain or a fresh open could format beside.
  */
 async function hasDiskfsOpfsVolume(
   root: ProbeDirectory,
@@ -125,6 +143,9 @@ async function hasDiskfsOpfsVolume(
   if (!volume) return false;
   if (await hasFile(volume, DISKFS_OPFS_META, signal)) return true;
   if (!(await hasExtentFile(volume, signal))) return false;
+  // Where Web Locks are missing, another opener may be creating this volume: it creates `meta`
+  // before the extent just found, so look again before calling the volume damaged.
+  if (await hasFile(volume, DISKFS_OPFS_META, signal)) return true;
   throw new VfsErrnoError(
     Errno.EIO,
     `OPFS diskfs volume "${workspace}" has extent files but no "meta" file`,
