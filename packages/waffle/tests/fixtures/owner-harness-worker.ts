@@ -25,8 +25,8 @@ const page = {
 self.addEventListener("error", (event: ErrorEvent) =>
   progress?.escaped(describe(event.error ?? event.message)),
 );
-self.addEventListener("unhandledrejection", (event: PromiseRejectionEvent) =>
-  progress?.escaped(describe(event.reason)),
+self.addEventListener("unhandledrejection", (event: Event) =>
+  progress?.escaped(describe((event as PromiseRejectionEvent).reason)),
 );
 self.onmessage = (event: MessageEvent) => {
   const message = event.data as
