@@ -60,6 +60,7 @@ export class ProcessOwnerHost {
   private nextKey = 1;
   private nextRequest = 1;
   private faulted?: unknown;
+  private terminationFailure?: { readonly error: unknown };
   private disposed = false;
   /**
    * The page's end of each image port. A guest image's end moves to its Worker, so closing it
@@ -164,11 +165,32 @@ export class ProcessOwnerHost {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
-    this.worker?.terminate();
+    if (!this.faulted) this.tryStopWorker();
     this.queued = [];
     this.closeImagePorts();
     const error = new ProcessError(29, "process owner is disposed");
     for (const request of this.takeRequests()) request.reject(error);
+  }
+
+  async retryStop(report: (error: unknown) => void): Promise<void> {
+    const failure = this.terminationFailure;
+    if (!failure) return;
+    report(failure.error);
+    this.stopWorker();
+  }
+
+  private tryStopWorker(): void {
+    try {
+      this.stopWorker();
+    } catch (error) {
+      this.terminationFailure = { error };
+    }
+  }
+
+  private stopWorker(): void {
+    this.worker?.terminate();
+    this.worker = undefined;
+    this.terminationFailure = undefined;
   }
 
   private image(
@@ -264,8 +286,7 @@ export class ProcessOwnerHost {
   private enterFault(error: unknown): void {
     if (this.faulted || this.disposed) return;
     this.faulted = error;
-    // Stop the owner's writes before anything relies on its half-written state.
-    this.worker?.terminate();
+    this.tryStopWorker();
     this.queued = [];
     this.closeImagePorts();
     Atomics.store(new Int32Array(this.fault), 0, 1);

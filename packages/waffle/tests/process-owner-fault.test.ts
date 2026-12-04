@@ -218,6 +218,34 @@ test("terminating the owner while it waits on SPAWN_FDS fences the port that cre
   }
 });
 
+test("a failed owner stop still rejects pending spawns and fences kernel admission", async () => {
+  const park = parkAt("prepared");
+  const f = await fixture({ barrier: park.barrier });
+  const failure = new Error("process owner terminate failed");
+  const spawn = f.spawn();
+  void spawn.catch(() => {});
+  try {
+    await until(() => park.reached.includes("prepared"), "the prepare turn");
+    const worker = f.worker();
+    const stop = spyOn(worker, "terminate").mockImplementation(() => {
+      throw failure;
+    });
+    try {
+      worker.fail();
+      expect(f.broker.processFault()?.error).toMatchObject({ name: "ProcessOwnerFault" });
+      await expectTornDown(f, spawn);
+      expect(f.kernel.fenced).toEqual([7]);
+      await expect(f.broker.dispose()).rejects.toMatchObject({ errors: [failure] });
+      expect(stop).toHaveBeenCalledTimes(2);
+    } finally {
+      stop.mockRestore();
+      worker.terminate();
+    }
+  } finally {
+    await f.close();
+  }
+}, 30_000);
+
 test("a launch payload that races the fault notice never launches its child", async () => {
   const f = await fixture();
   try {

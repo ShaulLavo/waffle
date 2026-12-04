@@ -60,6 +60,79 @@ test("a failed filesystem stop keeps the runtime's charges and the page guard", 
   `);
 });
 
+for (const persistent of [false, true]) {
+  const outcome = persistent ? "retains the page" : "releases the page after retry";
+  test(`a failed process-owner stop still fences and stops other processes and ${outcome}`, () => {
+    const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+    runScript(`
+    import assert from "node:assert/strict";
+    import {createRuntime} from ${url("../runtime.ts")};
+    import {createWorkerProcessTransport,workerProcessState} from ${url("../proc/worker-client.ts")};
+    import {readOutcome} from ${url("../proc/outcome.ts")};
+    import {BrowserProcessBroker} from ${url("../browser/process-broker.ts")};
+    const failure=new Error("process owner terminate failed");
+    const events=[];
+    const diagnostics=[];
+    let attempts=0;
+    let worker;
+    const runtime=createRuntime({
+      processHost:(options)=>new BrowserProcessBroker({...options,onError:(error)=>diagnostics.push(error)}),
+      workers:{processOwner:()=>{
+        worker=new Worker(new URL(${url("../browser/process-owner-worker.ts")}));
+        worker.terminate=()=>{
+          attempts++;
+          if(attempts===1||${persistent})throw failure;
+          Worker.prototype.terminate.call(worker);
+        };
+        return worker;
+      }},
+    });
+    try {
+      await runtime.filesystem.ready();
+      const service=await runtime.processes();
+      const root=createWorkerProcessTransport({identity:runtime.identities.buffer});
+      root.data={filesystem:runtime.filesystem.createIdentity()};
+      await service.adoptRuntimeRoot(root,{
+        memory:[],
+        revoke(){events.push("revoke")},
+        quiesce(){events.push("fence")},
+        stop(){events.push("stop")},
+      });
+      service.processOwner(root.pid);
+      const lanes=()=>runtime.sharedMemory.snapshot().holders.filter((holder)=>holder.label==="filesystem-root");
+      const before=lanes();
+      assert.ok(before.length>0);
+      const disposal=runtime.dispose();
+      const reported=await disposal.catch((error)=>error);
+      const retained=JSON.stringify(lanes())===JSON.stringify(before);
+      let successorRefused=false;
+      try {
+        await createRuntime().dispose();
+      } catch (error) {
+        successorRefused=/live page runtime/.test(error.message);
+      }
+      assert.deepEqual({
+        events,
+        attempts,
+        signal:readOutcome(workerProcessState(root).signals.outcome)?.code,
+        diagnosed:diagnostics.includes(failure),
+        rejected:reported?.errors?.includes(failure)??false,
+        retained,
+        successorRefused,
+      },{
+        events:["revoke","fence","stop"],attempts:2,signal:9,diagnosed:true,
+        rejected:${persistent},retained:${persistent},successorRefused:${persistent},
+      });
+      assert.equal(reported===undefined,!${persistent});
+      assert.equal(runtime.dispose(),disposal);
+    } finally {
+      if(worker) Worker.prototype.terminate.call(worker);
+    }
+    process.exit(0);
+  `);
+  });
+}
+
 test("a startup observer that throws after the filesystem Worker exists stops that Worker", () => {
   const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
   runScript(`
