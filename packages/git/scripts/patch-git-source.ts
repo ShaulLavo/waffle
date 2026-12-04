@@ -5,12 +5,24 @@ import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const original = "  return staleness\n}";
-const replacement = `  // Full precision plus the racy-index window: coarse or equal timestamps cannot
-  // prove equal content immediately after a write. Rehash these recent files.
+const replacement = `  // Waffle: full precision, so a same-sized rewrite within one second differs.
   return staleness ||
     e.mtimeNanoseconds !== s.mtimeNanoseconds ||
-    e.ctimeNanoseconds !== s.ctimeNanoseconds ||
-    s.mtimeSeconds >= Math.floor(Date.now() / 1000) - 1
+    e.ctimeNanoseconds !== s.ctimeNanoseconds
+}
+
+// Waffle: native Git's racy-git rule (read-cache.c, is_racy_timestamp). An index entry whose
+// recorded mtime is not older than the index file it was read from may have changed again
+// within that timestamp, so matching stats cannot prove its content unchanged.
+function isRacy(index, entry) {
+  if (!index._stamp) return false
+  const stamp = normalizeStats(index._stamp);
+  const recorded = normalizeStats(entry);
+  return (
+    recorded.mtimeSeconds > stamp.mtimeSeconds ||
+    (recorded.mtimeSeconds === stamp.mtimeSeconds &&
+      recorded.mtimeNanoseconds >= stamp.mtimeNanoseconds)
+  )
 }`;
 
 const incompleteMerge = `        trees: [TREE({ ref: results.oid })],
@@ -206,6 +218,69 @@ interface SourceHunk {
   readonly core?: boolean;
 }
 
+/**
+ * Native Git's racy-index rule in place of a wall-clock window. The index records the stats of
+ * the file it was read from, and an entry is rehashed when its recorded mtime is not older than
+ * that file's. The index file's own freshness no longer makes the index manager re-read it.
+ */
+const racyHunks: SourceHunk[] = [
+  {
+    pristine: `      const index = theIndexCache.map.get(filepath);
+      unmergedPaths = index.unmergedPaths;`,
+    patched: `      const index = theIndexCache.map.get(filepath);
+      // Waffle: the stats of the index file this copy matches, for isRacy.
+      index._stamp = theIndexCache.stats.get(filepath);
+      unmergedPaths = index.unmergedPaths;`,
+  },
+  {
+    pristine: `          if (!stage || compareStats(stats, stage, filemode, trustino)) {`,
+    patched: `          // Waffle: a racily clean entry's stats prove nothing, so hash the file.
+          const racy = !!stage && isRacy(index, stage);
+          if (!stage || racy || compareStats(stats, stage, filemode, trustino)) {`,
+  },
+  {
+    pristine: `                (!filemode || stats.mode === stage.mode) &&
+                compareStats(stats, stage, filemode, trustino)`,
+    patched: `                (!filemode || stats.mode === stage.mode) &&
+                // Waffle: rewriting the index also ends a racy entry's window.
+                (racy || compareStats(stats, stage, filemode, trustino)) &&
+                // Waffle: like native refresh_index, never refresh an unmerged entry; inserting
+                // it would replace the conflict stages with a resolved stage-0 entry.
+                stage.flags.stage === 0`,
+  },
+  {
+    pristine: `    const indexEntry = await GitIndexManager.acquire(
+      { fs, gitdir: updatedGitdir, cache },
+      async function (index) {
+        for (const entry of index) {
+          if (entry.path === filepath) return entry
+        }
+        return null
+      }
+    );`,
+    patched: `    // Waffle: whether the entry is racily clean; see isRacy.
+    let racy = false;
+    const indexEntry = await GitIndexManager.acquire(
+      { fs, gitdir: updatedGitdir, cache },
+      async function (index) {
+        for (const entry of index) {
+          if (entry.path !== filepath) continue
+          racy = isRacy(index, entry);
+          return entry
+        }
+        return null
+      }
+    );`,
+    core: true,
+  },
+  {
+    pristine: `      if (I && !compareStats(indexEntry, stats)) {`,
+    patched: `      if (I && !racy && !compareStats(indexEntry, stats)) {`,
+    core: true,
+  },
+];
+const hunks = rawPathHunks.concat(racyHunks);
+
 /** How often a hunk's pristine text appears in a file: once where it applies, else never. */
 function hunkCount(file: string, hunk: SourceHunk) {
   if (file.startsWith("models/")) return 0;
@@ -234,7 +309,7 @@ export function patchGitSource(root = resolve(import.meta.dirname, "..")) {
   const changes = sources.map(([file, expected]) => {
     const path = resolve(directory, file);
     const source = readFileSync(path, "utf8");
-    const unpatched = rawPathHunks.reduce(
+    const unpatched = hunks.reduce(
       (text, hunk) => text.replace(hunk.patched, () => hunk.pristine),
       source.includes(replacement) ? source.replace(replacement, original) : source,
     );
@@ -256,11 +331,11 @@ export function patchGitSource(root = resolve(import.meta.dirname, "..")) {
     assert.equal(pristine.split(original).length, file.startsWith("models/") ? 1 : 2);
     if (file === "index.js" || file === "index.cjs")
       assert.equal(pristine.split(incompleteMerge).length, 2);
-    for (const hunk of rawPathHunks)
+    for (const hunk of hunks)
       assert.equal(pristine.split(hunk.pristine).length, hunkCount(file, hunk) + 1);
     const patched =
       (file.endsWith(".js") ? browserBuffer : "") +
-      rawPathHunks
+      hunks
         .reduce((text, hunk) => text.replace(hunk.pristine, () => hunk.patched), pristine)
         .replace(original, replacement)
         .replace(mergeLabel, headLabel)

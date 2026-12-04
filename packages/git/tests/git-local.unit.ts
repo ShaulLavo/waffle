@@ -10,6 +10,7 @@ import { runGit } from "../src/git-command";
 import { nodeGitFilesystem as filesystem } from "../src/node-filesystem";
 import { gitSnapshot } from "./helpers/git-snapshot";
 import { captureGit } from "./helpers/git-output";
+import type { GitFilesystem, GitStat } from "../src/git-types";
 
 const commitEnvironment = {
   ...fixture.provenance.environment,
@@ -195,6 +196,109 @@ test("same-sized edits with subsecond timestamps are never reported clean", asyn
   const result = await command(["status", "--porcelain"]);
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, " M story\n");
+});
+
+/** Run the local backend on `filesystem`, which may wrap the host's. */
+function commandOn(root: string, filesystem: GitFilesystem) {
+  return async (...argv: string[]) => {
+    const result = await captureGit((invocation) => runGit(filesystem, invocation), {
+      argv,
+      cwd: root,
+      env: fixture.provenance.environment,
+    });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout;
+  };
+}
+
+/** The host filesystem with every file's mtime and ctime frozen at one instant, as on a
+ * filesystem whose clock does not advance between a write, an index write and an edit. */
+function frozenClock(time: number): GitFilesystem {
+  const freeze = (stat: GitStat): GitStat =>
+    Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, {
+      mtimeMs: time,
+      ctimeMs: time,
+      mtime: new Date(time),
+      ctime: new Date(time),
+    });
+  const { promises } = filesystem;
+  return {
+    promises: {
+      ...promises,
+      stat: async (path) => freeze(await promises.stat(path)),
+      lstat: async (path) => freeze(await promises.lstat(path)),
+    },
+  };
+}
+
+test("an edit that keeps every stat is found while the index is as new as the entry", async (context) => {
+  const root = await fs.mkdtemp(join(tmpdir(), "waffle-git-racy-"));
+  context.after(() => fs.rm(root, { recursive: true, force: true }));
+  // Long before now, so no wall-clock window covers it: only the index's own mtime does.
+  const git = commandOn(root, frozenClock(1_000_000_000_000));
+  await git("init");
+  await fs.writeFile(`${root}/story`, "first\n");
+  await git("add", "story");
+  await git("commit", "-m", "base");
+  assert.equal(await git("status", "--porcelain"), "");
+  await fs.writeFile(`${root}/story`, "other\n");
+  assert.equal(await git("status", "--porcelain"), " M story\n");
+  assert.equal(await git("diff", "--name-only"), "story\n");
+});
+
+test("a just-written index is read once per command, not once per file", async (context) => {
+  const root = await fs.mkdtemp(join(tmpdir(), "waffle-git-racy-"));
+  context.after(() => fs.rm(root, { recursive: true, force: true }));
+  let reads = 0;
+  const counting: GitFilesystem = {
+    promises: {
+      ...filesystem.promises,
+      readFile: async (path, options) => {
+        if (path.endsWith("/.git/index")) reads += 1;
+        return filesystem.promises.readFile(path, options);
+      },
+    },
+  };
+  const git = commandOn(root, counting);
+  await git("init");
+  const old = new Date(Date.now() - 60_000);
+  for (let index = 0; index < 50; index++) {
+    await fs.writeFile(`${root}/file${index}`, `${index}\n`);
+    await fs.utimes(`${root}/file${index}`, old, old);
+  }
+  await git("add", "-A");
+  reads = 0;
+  assert.equal((await git("status", "--porcelain")).split("\n").length, 51);
+  // The preflight, the conflict scan and the status walk each read it once at most.
+  assert.ok(reads <= 3, `status read the index ${reads} times`);
+});
+
+test("status keeps conflict stages once the index is older than the conflicted file", async (context) => {
+  const { root, ok } = await repository(context);
+  await ok("init");
+  await fs.writeFile(`${root}/story`, "base\n");
+  await ok("add", "story");
+  await ok("commit", "-m", "base");
+  await ok("checkout", "-b", "side");
+  await fs.writeFile(`${root}/story`, "side\n");
+  await ok("add", "story");
+  await ok("commit", "-m", "side");
+  await ok("checkout", "main");
+  await fs.writeFile(`${root}/story`, "main\n");
+  await ok("add", "story");
+  await ok("commit", "-m", "main");
+  const merged = await captureGit((invocation) => runGit(filesystem, invocation), {
+    argv: ["merge", "side"],
+    cwd: root,
+    env: fixture.provenance.environment,
+  });
+  assert.equal(merged.status, 1, merged.stderr);
+  // The base stage's content, with stats no stage recorded, in an index no longer just written.
+  await fs.writeFile(`${root}/story`, "base\n");
+  const old = new Date(Date.now() - 60_000);
+  await fs.utimes(`${root}/.git/index`, old, old);
+  assert.equal((await ok("status", "--porcelain")).stdout, "UU story\n");
+  assert.equal((await ok("status", "--porcelain")).stdout, "UU story\n");
 });
 
 test("add force stages an explicitly ignored file", async (context) => {

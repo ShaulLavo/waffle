@@ -135,8 +135,8 @@ function staleStats(host: string, paths: readonly string[]) {
 }
 const STALE = 1600000000;
 
-/** Write worktree files and date them and `.git/index` like `staleStats`. Outside the
- * racy-index window, a command that refreshes the index rewrites it, as on a native filesystem. */
+/** Write worktree files and date them and `.git/index` like `staleStats`, so the index's
+ * cached stats no longer match and a command that refreshes the index rewrites it. */
 async function writeStale(runtime: Runtime, files: Readonly<Record<string, string>>) {
   const root = await runtime.filesystem.root("/repo");
   const time = BigInt(STALE) * 1_000_000_000n;

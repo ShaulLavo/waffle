@@ -15,7 +15,9 @@
     },
     "patch": "scripts/patch-git-source.ts",
     "changes": [
-      "Compare nanosecond timestamps and rehash the racy-index window in core and exported index manager",
+      "Compare nanosecond timestamps in core and exported index manager",
+      "Rehash index entries that are racily clean by native Git's rule, against the index file's own mtime",
+      "Never refresh the stats of an unmerged index entry",
       "Import browser Buffer inside the ESM core, managers and filesystem model without a global assignment",
       "Use HEAD as the local merge conflict marker label",
       "Keep original bytes when abortMerge restores binary files, instead of decoding them as UTF-8",
