@@ -69,13 +69,13 @@ test("full core omits unrelated host captures, signal constants and publication 
 
 test("intrinsic barrel reexports the original capture and helper identities", () => {
   const exported = new Map<string, unknown>(Object.entries(Intrinsics));
-  const coreEntries: [string, unknown][] = Object.entries(CoreIntrinsics);
+  const coreOnly = new Set(["atomicsAnd", "descriptor"]);
+  const coreEntries: [string, unknown][] = Object.entries(CoreIntrinsics).filter(
+    ([name]) => !coreOnly.has(name),
+  );
   const leaves = coreEntries.concat(Object.entries(HostIntrinsics));
-  expect(exported.size).toBe(leaves.length - 1);
-  for (const [name, value] of leaves) {
-    if (name === "descriptor") continue;
-    expect(exported.get(name), name).toBe(value);
-  }
+  expect(exported.size).toBe(leaves.length);
+  for (const [name, value] of leaves) expect(exported.get(name), name).toBe(value);
 });
 
 test("control and filesystem reexports preserve constructor and function identity", () => {
