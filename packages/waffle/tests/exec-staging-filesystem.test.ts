@@ -48,7 +48,7 @@ import { VFS_LANE_BYTES, type VfsIdentity } from "../vfs/runtime-bridge.js";
 import type { KernelWorkerRequest } from "../vfs/worker/protocol.js";
 import { hookKernelRequests, kernelWorkerClass } from "./fixtures/runtime-kernel-worker.js";
 import { testReservations } from "./fixtures/shared-memory-platform.js";
-import { attachOwner, ownerWorker } from "./owner-page-helpers.js";
+import { attachOwner, onlyAdoptedRootLane, ownerWorker } from "./owner-page-helpers.js";
 
 // Above collectGarbage's 10 s hang cap, so it, not Bun's 5 s default, decides a failure.
 setDefaultTimeout(30_000);
@@ -430,15 +430,9 @@ function withheldFinalization() {
   );
 }
 
-/** Charged lanes on the ledger, attached or not. */
-/**
- * Every launched image's stop and the owner Worker's drop, which it reports in its own turn,
- * have both settled: no owner lane is still tracked.
- */
+/** Every launched image's stop and the owner Worker's drop have both settled. */
 async function ownerLanesReturned(f: Fixture): Promise<void> {
-  const host = Reflect.get(Reflect.get(f.broker, "owners") as object, "host") as object;
-  const lanes = Reflect.get(host, "guestLanes") as Map<number, unknown>;
-  await until(() => lanes.size === 0, "owner lanes returned");
+  await until(() => onlyAdoptedRootLane(f.broker, f.root.pid), "launched owner lanes returned");
 }
 
 /** The kernel's release of a lane settles in its own turn: wait for the budget to come back. */
@@ -449,6 +443,7 @@ async function budgetReturns(reservations: RuntimeReservations, baseline: number
   );
 }
 
+/** Charged lanes on the ledger, attached or not. */
 function chargedLanes(reservations: RuntimeReservations): number {
   return reservations.snapshot().holders.filter((holder) => holder.label === "filesystem-root")
     .length;

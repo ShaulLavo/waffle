@@ -138,6 +138,14 @@ export function attachOwner(broker: BrowserProcessBroker, client: WorkerProcessC
   client.options.processOwner ??= broker.processOwner(client.pid);
 }
 
+/** The fixture's launched images have retired when only its adopted root lane remains. */
+export function onlyAdoptedRootLane(broker: BrowserProcessBroker, pid: number): boolean {
+  const rootLane = broker.processOwner(pid).lane;
+  const owner = Reflect.get(Reflect.get(broker, "owners") as object, "host") as object;
+  const lanes = Reflect.get(owner, "guestLanes") as Map<number, { lane: SharedArrayBuffer }>;
+  return lanes.size === 1 && lanes.values().next().value?.lane === rootLane;
+}
+
 /**
  * The shipped process-owner Worker, built with `WorkerCtor`. Tests that swap `globalThis.Worker`
  * to observe guest workers pass the original so the owner stays out of their counts. Bundled
