@@ -1,6 +1,7 @@
 import * as git from "#isomorphic-git";
 import { GitConfigManager } from "#isomorphic-git";
 import { FileSystem } from "#isomorphic-git/models";
+import { checkoutWorktree } from "./git-worktree";
 import {
   arity,
   clean,
@@ -317,8 +318,9 @@ async function mergeCommit(
     fastForwardOnly: fastForward === "--ff-only",
     message,
   };
-  // The checkout preflight prevents an untracked file from being overwritten.
-  await git.checkout({ ...context, ref: target.commit, dryRun: true, noUpdateHead: true });
+  // The checkout preflight prevents a local change or untracked file from being overwritten, and
+  // refuses with exit 1 as native's merge does.
+  await checkoutWorktree(context, { ref: target.commit, dryRun: true, noUpdateHead: true });
   await recordHead(context, head);
   // Native merge-ort records every merge it makes, clean or not, as `AUTO_MERGE`, and a lock it
   // cannot take fails the strategy before the result is kept. Waffle takes the lock before it
@@ -328,7 +330,7 @@ async function mergeCommit(
     fastForwards || fastForward === "--ff-only" ? undefined : await lockAutoMerge(context);
   try {
     await git.merge({ ...merge, abortOnConflict: false });
-    await git.checkout({ ...context, ref: ours });
+    await checkoutWorktree(context, { ref: ours });
     await autoMerge?.release();
     await removeMergeState(context);
   } catch (error) {

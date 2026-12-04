@@ -7,6 +7,7 @@ import {
   unresolved,
 } from "./git-merge";
 import { conflictStatus, requireMergedIndex, withIndexLock } from "./git-index";
+import { checkoutWorktree } from "./git-worktree";
 import { requireRefNames, requireSafeNames } from "./git-names";
 import {
   commitOf,
@@ -314,7 +315,7 @@ async function switchTo(context: GitContext, name: string, detach: boolean, gues
 async function install(context: GitContext, ref: string, commit: string) {
   await withIndexLock(context, async () => {
     await preflight(context, commit);
-    await git.checkout({ ...context, ref });
+    await checkoutWorktree(context, { ref });
   });
 }
 
@@ -424,5 +425,5 @@ async function createAndCheckout(
   await git.checkout({ ...context, ref: commit, dryRun: true });
   await git.branch({ ...context, ref: branch, object: commit });
   await configure?.();
-  await git.checkout({ ...context, ref: `refs/heads/${branch}` });
+  await checkoutWorktree(context, { ref: `refs/heads/${branch}` });
 }

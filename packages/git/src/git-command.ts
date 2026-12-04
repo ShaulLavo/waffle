@@ -19,6 +19,7 @@ import { gitDiff } from "./git-diff";
 import { gitMerge } from "./git-merge";
 import { requireNewPaths, requireSafeNames } from "./git-names";
 import { gitStash } from "./git-stash";
+import { checkConversions, commandFilesystem } from "./git-convert";
 import { conflictStatus, heldFiles, stagePaths, withIndexLock } from "./git-index";
 import { gitRevParse } from "./git-revision";
 
@@ -53,10 +54,11 @@ export async function runGit(fs: GitFilesystem, invocation: GitInvocation): Prom
     // Work-tree paths are compared by name, so every command sees one canonical spelling.
     const cwd = await workingDirectory(fs, invocation.cwd);
     const dir = await git.findRoot({ fs, filepath: cwd });
+    const gitdir = await findGitdir(fs, dir);
     const context = {
-      fs,
+      fs: await commandFilesystem({ fs, dir, gitdir, warn: (message) => warning(invocation, message) }),
       dir,
-      gitdir: await findGitdir(fs, dir),
+      gitdir,
       invocation: { ...invocation, cwd },
       cache: { heldFiles },
     };
@@ -69,6 +71,11 @@ export async function runGit(fs: GitFilesystem, invocation: GitInvocation): Prom
     await invocation.stderr(new TextEncoder().encode(text));
     return error instanceof GitFailure ? error.status : 128;
   }
+}
+
+/** One `warning:` line on the command's stderr, as native `warning()` prints it. */
+async function warning(invocation: GitInvocation, message: string) {
+  await invocation.stderr(new TextEncoder().encode(`warning: ${message}\n`));
 }
 
 /** Upstream gathers errors from parallel writes into one; report a refused name directly. */
@@ -163,8 +170,15 @@ async function requireDirectoryOperand(context: GitContext, spec: string, path: 
  */
 async function addPaths(context: GitContext, specs: string[], update: boolean, force: boolean) {
   await requireSafeNames(context);
-  // Upstream's scan writes refreshed stats to the index; `add` may still refuse a new path.
-  const rows = await git.statusMatrix({ ...context, ignored: force, refresh: false });
+  // Upstream's scan writes refreshed stats to the index; `add` may still refuse a new path. Like
+  // native `ie_match_stat`, a file whose stats match its stage-0 entry outside the racy window is
+  // not read again, so `core.safecrlf` never judges it; changed stats list it as modified.
+  const rows = await git.statusMatrix({
+    ...context,
+    ignored: force,
+    refresh: false,
+    statChanges: true,
+  });
   const ignored = force ? new Set<string>() : await ignoredUntracked(context, rows);
   const refused: string[] = [];
   for (const spec of specs) if (await ignoredOperand(context, spec, rows, ignored)) refused.push(spec);
@@ -174,17 +188,25 @@ async function addPaths(context: GitContext, specs: string[], update: boolean, f
       selected(filepath, specs) &&
       !(update && head === 0 && stage === 0),
   );
+  // An unmerged path has no stage-0 entry to match, so adding it always resolves it.
+  const unmerged = await conflictStatus(context);
+  const added = chosen.filter(
+    ([filepath, , work, stage]) => work !== 0 && (work !== stage || unmerged.has(filepath)),
+  );
   // Native `add_files_to_cache` stores changed tracked files before `add_files` lists the
-  // ignored operands and adds new files; each phase goes in full-path byte order.
+  // ignored operands and adds new files; each phase goes in full-path byte order, and
+  // `core.safecrlf` judges each file as its phase reaches it.
   const paths = (rows: git.StatusRow[]) => rows.map(([filepath]) => filepath).sort(byteOrder);
-  const tracked = paths(chosen.filter(([, , work, stage]) => work !== 0 && stage !== 0));
-  const created = paths(chosen.filter(([, , work, stage]) => work !== 0 && stage === 0));
+  const tracked = paths(added.filter(([, , , stage]) => stage !== 0));
+  const created = paths(added.filter(([, , , stage]) => stage === 0));
   const removed = chosen.filter(([, , work]) => work === 0).map(([filepath]) => filepath);
   requireNewPaths(context, tracked.concat(created));
-  const listRefused = async () => {
+  await checkConversions(context.fs, tracked);
+  const beforeCreated = async () => {
     if (refused.length) await listIgnored(context, refused);
+    await checkConversions(context.fs, created);
   };
-  await stagePaths(context, { tracked, created, removed }, listRefused);
+  await stagePaths(context, { tracked, created, removed }, beforeCreated);
   return refused.length ? 1 : 0;
 }
 
