@@ -1318,12 +1318,13 @@ test("R3 P1 #1: disposal cancels a dynamic mount waiting on a busy workspace", a
   cleanup.push(() => runtime.dispose());
   await runtime.filesystem.ready();
   const mounting = rejection(runtime.mounts.mount(diskMount(workspace, "/busy")));
-  await Bun.sleep(20);
-  expect(locks.held(lockName)).toBe(true);
+  // Cancel only once the mount's own lock request waits behind the holder.
+  expect(await settlesWithin(locks.whenQueued(lockName))).toBe(true);
   expect(await settlesWithin(runtime.dispose())).toBe(true);
   expect(runtime.disposed).toBe(true);
   expect(await settlesWithin(mounting)).toBe(true);
   expect(await mounting).toMatchObject({ errno: Errno.ECANCELED });
+  expect(locks.abandoned).toEqual([lockName]);
 });
 
 test("R3 P1 #2: once takeover begins, no guest lane or RuntimeView write reaches the commit", async () => {
@@ -1593,13 +1594,14 @@ test("R4 P1 #1: takeover unwinds a mount waiting on a lock and a guest blocked i
   await holding.flock(held, "exclusive");
   const blocked = rejection(waiting.flock(contended, "exclusive"));
   const mounting = rejection(fs.mounts.mount(diskMount(elsewhere, "/elsewhere")));
-  await Bun.sleep(20);
-  expect(locks.held(elsewhereLock)).toBe(true);
+  // Take over only once the mount's own lock request waits behind the holder.
+  expect(await settlesWithin(locks.whenQueued(elsewhereLock))).toBe(true);
   const takeover = workspaces.requestTakeover(workspace.id, { timeoutMs: 1_000 });
   expect(await takeover).toMatchObject({ status: "released", lastCommit: { kind: "durable" } });
   expect(fs.ownershipLost).toBe(true);
   expect(await settlesWithin(mounting)).toBe(true);
   expect(await mounting).toMatchObject({ errno: Errno.ECANCELED });
+  expect(locks.abandoned).toEqual([elsewhereLock]);
   expect(await settlesWithin(blocked)).toBe(true);
   expect(await readFromSession(workspaces, workspace.id, "lock")).toBe("");
 });

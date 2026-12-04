@@ -68,6 +68,12 @@ worker takes an exclusive Web Lock on the workspace before mounting it. With `on
 held lock fails startup with `VfsError` code `WORKSPACE_BUSY`. With `onBusy: "wait"`, startup waits
 until the owner releases it.
 
+A mount checks the workspace catalog before it asks for the lock, and checks it again once it
+holds the lock. A workspace ID the catalog never issued, or one whose removal has already been
+recorded, fails with `ENOENT` straight away under either `onBusy` setting, even while a queued
+removal still holds the lock. A named root outside the catalog is still formatted on first open. A removal that lands while the mount waits for the lock is caught
+by the second check, so the mount never opens a removed workspace.
+
 After a lock handoff, an OPFS successor retries opening the metadata handle for up to three
 seconds while the previous worker shuts down. It must acquire that handle before it can use
 the volume. Initial extent opens have a separate one-second retry window.
