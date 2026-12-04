@@ -549,9 +549,10 @@ export class VfsWorkerHostClient {
 
   private async refreshMountTable(): Promise<void> {
     try {
-      this.mountTable = await this.callPaged<MountInfo[]>({ type: "mountList" }, appendPage);
-    } catch {
-      if (this.disposed) return;
+      const mounts = await this.callPaged<MountInfo[]>({ type: "mountList" }, appendPage);
+      if (!this.fatal && !this.disposed) this.mountTable = mounts;
+    } catch (error) {
+      if (this.disposed || (error instanceof VfsErrnoError && error.errno === Errno.EBUSY)) return;
       isolate(() =>
         this.fail(new VfsOwnerLostError("Could not reconcile the filesystem worker mount table")),
       );
