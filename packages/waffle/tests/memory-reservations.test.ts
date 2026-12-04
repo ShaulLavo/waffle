@@ -5,6 +5,7 @@ import {
   CONTROL_GRANT_STATE_BYTES,
 } from "../memory/control.js";
 import { expect, test } from "bun:test";
+import { collectGarbage } from "./collect-garbage.ts";
 import {
   SharedMemoryLedger,
   SharedMemoryAdmissionError,
@@ -280,17 +281,6 @@ test("a group with an unproven member exit keeps its backing and every posted bu
   promise();
 });
 
-/**
- * A full collection from `depth` extra frames down. JSC scans the native stack conservatively,
- * so a stale slot below the caller can keep a dead target alive. Under CPU load that held one for
- * 128 passes from a fixed depth, and 12 at most when the depth varies.
- */
-function collectFromDepth(depth: number): number {
-  if (depth > 0) return collectFromDepth(depth - 1) + 1;
-  Bun.gc(true);
-  return 0;
-}
-
 test("the ledger keeps no reference that would stop a group memory's receipt", async () => {
   const platform = bounded(PAGE_BYTES * 4);
   const targets: WeakRef<object>[] = [];
@@ -313,13 +303,7 @@ test("the ledger keeps no reference that would stop a group memory's receipt", a
     first.groups.create({ kind: "fixed", pages: pages(1) }, null);
   })();
   first.dispose();
-  // A hang cap, not a timing: a strong reference from the ledger keeps a target past it.
-  const deadline = performance.now() + 10_000;
-  for (let pass = 0; targets.some((target) => target.deref()); pass++) {
-    if (performance.now() > deadline) break;
-    collectFromDepth(pass % 16);
-    await Bun.sleep(5);
-  }
+  await collectGarbage(() => targets.every((target) => target.deref() === undefined));
   expect(targets.filter((target) => target.deref() !== undefined)).toEqual([]);
   for (const id of ids) deliver(id);
   expect(ledger.openRuntime(platform).snapshot().reservedBytes).toBe(0);
@@ -428,7 +412,16 @@ test("publication failure after native control allocation remains consumed debt"
   expect(consumedControlBytes(ticket.control)).toBe(16);
   launched.stopped();
   expect(runtime.snapshot().debtBytes).toBe(16);
-  expect(runtime.snapshot().reservedBytes).toBe(24); // The 8-byte grant state remains runtime-owned.
+  // The 8-byte grant state went only to the stopped Worker, so it returned with the stop.
+  expect(runtime.snapshot().reservedBytes).toBe(16);
+});
+
+test("a memory group member's control grant state keeps its charge through the member's stop", () => {
+  const platform = bounded();
+  const runtime = new SharedMemoryLedger(platform).openRuntime(platform);
+  const ticket = runtime.admit({ ...plan(0), controls: true, group: "join" });
+  ticket.launched().stopped();
+  expect(runtime.snapshot().reservedBytes).toBe(CONTROL_GRANT_STATE_BYTES);
 });
 
 test("transferred backing survives its creator stop without returning consumed quota", () => {
@@ -926,7 +919,8 @@ test("F7 a finite cap preserves bounded control admission and existing quota set
   expect(runtime.snapshot()).toMatchObject({
     effectiveBudgetBytes: cap,
     debtBytes: 32,
-    reservedBytes: capacity * CONTROL_GRANT_STATE_BYTES + 32,
+    // Each grant state returned: one with its stopped Worker, the rest never left the page.
+    reservedBytes: 32,
   });
   expect(runtime.snapshot().contradictions).toHaveLength(1);
   const before = runtime.snapshot().reservedBytes;
@@ -950,4 +944,27 @@ test("F7 a finite cap still refuses undeclared guests after an unbounded declara
   expect(uncapped.check(unknown)).toEqual({ kind: "admitted" });
   expect(uncapped.admit({ ...plan(0), controls: true }).control.kind).toBe("unbounded");
   uncapped.dispose();
+});
+
+test("release returns a live buffer's charge once, and never an exposed buffer's", () => {
+  const platform = bounded(PAGE_BYTES * 4);
+  const { ledger, collect } = withheldFinalization(platform);
+  const runtime = ledger.openRuntime(platform);
+  const lane = () =>
+    runtime.buffer("filesystem-root", { kind: "fixed-buffer", length: bytes(PAGE_BYTES) });
+  const kept = lane();
+  const handed = lane();
+  runtime.expose(handed);
+  // A label that does not match is ignored.
+  runtime.release("control", kept);
+  expect(runtime.snapshot().reservedBytes).toBe(PAGE_BYTES * 2);
+  runtime.release("filesystem-root", kept);
+  runtime.release("filesystem-root", handed);
+  expect(runtime.snapshot().reservedBytes).toBe(PAGE_BYTES);
+  // A second release and a late receipt change nothing; the exposed buffer needs its own.
+  runtime.release("filesystem-root", kept);
+  collect(kept);
+  expect(runtime.snapshot().reservedBytes).toBe(PAGE_BYTES);
+  collect(handed);
+  expect(runtime.snapshot().reservedBytes).toBe(0);
 });

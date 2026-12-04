@@ -85,9 +85,13 @@ export function createOwnerHarness(options: OwnerHarnessOptions) {
     discard: (token) => options.discard?.(token),
     report: (error) => errors.push(error),
   });
+  /** Image keys the owner reported dropped, and each channel's key. */
+  const retired: number[] = [];
+  const keys = new Map<WorkerProcessOwner, number>();
   const page = {
     postMessage(message: OwnerPageMessage) {
       if (message.type === "fault") errors.push(new Error(message.message));
+      if (message.type === "image-retired") retired.push(message.key);
       if (message.type !== "launch") return;
       payloads.set(message.payload.transport.pid, message.payload);
       if (holding) held.push(message.payload);
@@ -122,10 +126,11 @@ export function createOwnerHarness(options: OwnerHarnessOptions) {
     const lane = allocateOwnerLane((length) => new SharedArrayBuffer(length));
     const { port1, port2 } = new MessageChannel();
     ports.push(port1, port2);
+    const key = nextKey++;
     send(
       {
         type: "image",
-        key: nextKey++,
+        key,
         root: 1,
         directory: transport.directory,
         slot: transport.slot,
@@ -140,7 +145,9 @@ export function createOwnerHarness(options: OwnerHarnessOptions) {
       },
       [port2],
     );
-    return { port: port1, lane, fault };
+    const owner = { port: port1, lane, fault };
+    keys.set(owner, key);
+    return owner;
   }
 
   return {
@@ -150,6 +157,14 @@ export function createOwnerHarness(options: OwnerHarnessOptions) {
     errors,
     fault,
     channel,
+    /** Retire `owner`'s image, as the page does when its process is revoked. */
+    retire(owner: WorkerProcessOwner) {
+      send({ type: "retire-image", key: keys.get(owner)! });
+    },
+    /** Whether the owner reported `owner`'s image dropped. */
+    dropped(owner: WorkerProcessOwner): boolean {
+      return retired.includes(keys.get(owner)!);
+    },
     /** The child's launch transport, as the page admitted it. */
     transport(pid: number): WorkerProcessTransport {
       const payload = payloads.get(pid);
