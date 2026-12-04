@@ -56,15 +56,21 @@ export interface WorkspaceCatalogStore extends WorkspaceCatalogSink {
     change: (info: WorkspaceInfo) => WorkspaceInfo,
   ): Promise<WorkspaceInfo>;
   createDraftRecord(name: string): Promise<WorkspaceInfo>;
-  listRecords(): Promise<readonly WorkspaceInfo[]>;
-  /**
-   * Ids whose removal started and never finished, for example one still queued when its page
-   * closed. They are hidden from `listRecords`, so only this read can find them.
-   */
-  pendingRemovals(): Promise<readonly WorkspaceId[]>;
+  /** The published records, and the unfinished removals the same read found. */
+  listRecords(): Promise<WorkspaceCatalogListing>;
   getRecord(id: WorkspaceId): Promise<WorkspaceInfo | undefined>;
   publishImportedRecord(info: WorkspaceInfo): Promise<void>;
   deleteDraftRecord(id: WorkspaceId): Promise<void>;
+}
+
+/** One read of the catalog. */
+export interface WorkspaceCatalogListing {
+  readonly records: readonly WorkspaceInfo[];
+  /**
+   * Ids whose removal started and never finished, for example one still queued when its page
+   * closed. They are hidden from `records`, so only this read can find them.
+   */
+  readonly pendingRemovals: readonly WorkspaceId[];
 }
 
 /** How `requestTakeover` reaches other owners and sees a workspace freed. */
@@ -183,10 +189,23 @@ export function createWorkspacesApi(deps: WorkspacesBackendDeps): WorkspacesApi 
     id: WorkspaceId,
     backend: TombstoneRemovalBackend,
   ): Promise<void> => {
-    const outcome = removeWorkspaceTombstoned(id, backend, { catalog: deps.catalog });
+    const locked = Promise.withResolvers<void>();
+    void locked.promise.catch(() => undefined);
+    // Reports when the exclusive lock is held, or the refusal, before the removal goes on.
+    const observed: TombstoneRemovalBackend = {
+      openExclusiveExisting: (volumeId) =>
+        backend.openExclusiveExisting(volumeId).then(
+          (session) => (locked.resolve(), session),
+          (error: unknown) => {
+            locked.reject(error);
+            throw error;
+          },
+        ),
+    };
+    const outcome = removeWorkspaceTombstoned(id, observed, { catalog: deps.catalog });
     const done = outcome.then((result) => result.settled);
     void done.catch(() => undefined);
-    resumed.set(id, { outcome, done, claimed: false });
+    resumed.set(id, { locked: locked.promise, outcome, done, claimed: false });
     try {
       await done;
     } finally {
@@ -199,17 +218,13 @@ export function createWorkspacesApi(deps: WorkspacesBackendDeps): WorkspacesApi 
    * `remove` takes. A workspace another owner holds fails EBUSY and waits for a later sweep; any
    * failure leaves its tombstone for the next one, since every removal step is idempotent.
    */
-  const finishPendingRemovals = async (): Promise<void> => {
+  const finishPendingRemovals = (pending: readonly WorkspaceId[]): void => {
     const backend = deps.removalBackend;
     if (!backend) return;
-    const pending = await deps.catalog.pendingRemovals();
-    const fresh = pending.filter((id) => !resumed.has(id));
-    await Promise.allSettled(fresh.map((id) => resumeRemoval(id, backend)));
-  };
-
-  /** Runs in the background: a sweep never delays or fails the call that started it. */
-  const sweepRemovals = (): void => {
-    void finishPendingRemovals().catch(() => undefined);
+    // Runs in the background: a sweep never delays or fails the call that started it.
+    for (const id of pending.filter((pendingId) => !resumed.has(pendingId))) {
+      void resumeRemoval(id, backend).catch(() => undefined);
+    }
   };
 
   return {
@@ -226,7 +241,12 @@ export function createWorkspacesApi(deps: WorkspacesBackendDeps): WorkspacesApi 
         checkedWorkspaceMetadata(options.metadata === undefined ? {} : options.metadata),
       );
       // After the record lands: the sweep's catalog scan would make the draft write wait.
-      sweepRemovals();
+      if (deps.removalBackend) {
+        void deps.catalog.listRecords().then(
+          (listing) => finishPendingRemovals(listing.pendingRemovals),
+          () => undefined,
+        );
+      }
       return info;
     },
 
@@ -235,8 +255,8 @@ export function createWorkspacesApi(deps: WorkspacesBackendDeps): WorkspacesApi 
     // back/forward cache), so a plain read, an empty catalog and a missing id never ask. The
     // removal sweep takes a workspace lock only for a row a closed page left mid-removal.
     async list(options?: WorkspaceReadOptions): Promise<readonly WorkspaceListing[]> {
-      sweepRemovals();
-      const records = await deps.catalog.listRecords();
+      const { records, pendingRemovals } = await deps.catalog.listRecords();
+      finishPendingRemovals(pendingRemovals);
       if (!options?.liveness || records.length === 0) return records;
       const held = await heldElsewhere();
       return records.map((info) => ({ ...info, openElsewhere: held.has(info.id) }));
@@ -446,6 +466,8 @@ type ArchiveModule = typeof import("../archive/index.js");
 
 /** A removal the API resumed on its own, while its native deletion runs. */
 interface ResumedRemoval {
+  /** Resolves once the removal holds the workspace's exclusive lock; rejects if refused. */
+  readonly locked: Promise<void>;
   readonly outcome: Promise<RemovalResult>;
   /** Settles once the native deletion finishes and the workspace lock is released. */
   readonly done: Promise<void>;
@@ -460,14 +482,20 @@ const publicRemoval = (result: RemovalResult): WorkspaceRemovalResult =>
 
 /**
  * The resumed removal's result for the `remove(id)` caller that claimed it. The caller's own
- * deadline reports `queued` with the removal's settlement, while the lock stays held until the
- * native delete finishes. A removal that fails before it reports yields undefined, so the caller
- * removes the workspace itself.
+ * deadline starts once the removal holds the lock, and reports `queued` with the removal's
+ * settlement while the lock stays held until the native delete finishes. A removal refused the
+ * lock, or failing before it reports, yields undefined, so the caller removes the workspace
+ * itself and sees that failure directly.
  */
 async function joinResumed(
   removal: ResumedRemoval,
   timeoutMs: number | undefined,
 ): Promise<WorkspaceRemovalResult | undefined> {
+  const locked = await removal.locked.then(
+    () => true,
+    () => false,
+  );
+  if (!locked) return undefined;
   const reported = removal.outcome.then(publicRemoval, () => undefined);
   if (timeoutMs === undefined) return reported;
   let timer: ReturnType<typeof setTimeout> | undefined;

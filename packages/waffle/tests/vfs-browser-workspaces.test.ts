@@ -604,9 +604,8 @@ test("remove honors its own timeout when it takes over the sweep's removal", asy
   expect(removalFinished(id)).toBe(true);
 });
 
-test("create writes its record before the removal sweep scans the catalog", async () => {
-  const api = createBrowserWorkspacesApi();
-  await api.create({ name: "first" });
+/** Log each `getAll` and `put` the catalog database runs from now on. */
+function logCatalogOps(): string[] {
   const db = idb.databases.get(CATALOG)! as unknown as {
     transaction(...args: unknown[]): { objectStore(name: string): Record<string, unknown> };
   };
@@ -625,9 +624,56 @@ test("create writes its record before the removal sweep scans the catalog", asyn
     };
     return tx;
   };
+  return log;
+}
+
+test("create writes its record before the removal sweep scans the catalog", async () => {
+  const api = createBrowserWorkspacesApi();
+  await api.create({ name: "first" });
+  const log = logCatalogOps();
 
   // The draft and the published row are written before any scan could hold the write back.
   await api.create({ name: "second" });
   await until(() => log.includes("getAll"));
   expect(log).toEqual(["put", "put", "getAll"]);
+});
+
+test("list reads the catalog once, and its sweep reuses that read", async () => {
+  const api = createBrowserWorkspacesApi();
+  const keep = await api.create({ name: "keep" });
+  const { id } = await api.create({ name: "orphan" });
+  await interruptRemoval(id, ["deleting", "deleting"]);
+  const log = logCatalogOps();
+
+  expect(await api.list()).toEqual([keep]);
+  await until(() => removalFinished(id));
+  expect(removalFinished(id)).toBe(true);
+  expect(log.filter((op) => op === "getAll")).toEqual(["getAll"]);
+});
+
+test("remove fails EBUSY when the sweep it would take over is refused the lock late", async () => {
+  const api = createBrowserWorkspacesApi({ deleteTimeoutMs: 10_000 });
+  const { id } = await api.create({ name: "held-late" });
+  await interruptRemoval(id, ["deleting", "deleting"]);
+  const lockName = `waffle-diskfs-lock-${id}`;
+  const holder = Promise.withResolvers<void>();
+  void locks.request(lockName, { mode: "exclusive" }, () => holder.promise);
+  // The browser's lock manager answers an `ifAvailable` request for this lock only after a delay.
+  const request = locks.request.bind(locks);
+  locks.request = (name, options, callback) => {
+    if (name !== lockName || !options.ifAvailable) return request(name, options, callback);
+    return new Promise((resolve) => setTimeout(resolve, 50)).then(() =>
+      request(name, options, callback),
+    );
+  };
+
+  expect(await api.list()).toEqual([]);
+  expectErrno(await rejection(api.remove(id, { timeoutMs: 0 })), Errno.EBUSY);
+  expect(idb.databases.has(`waffle-diskfs-${id}`)).toBe(true);
+  expect(slotsOf(id)).toEqual(["deleting", "deleting"]);
+
+  holder.resolve();
+  await until(() => !locks.held(lockName));
+  expect(await api.remove(id, { timeoutMs: 0 })).toEqual({ status: "deleted" });
+  expect(removalFinished(id)).toBe(true);
 });

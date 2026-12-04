@@ -15,7 +15,11 @@ import type {
   WorkspaceTakeoverDeps,
 } from "../../vfs/public/workspaces.js";
 import type { VolumeId } from "../../vfs/types.js";
-import type { WorkspaceCatalogStore, WorkspaceInfo } from "../../workspaces.js";
+import type {
+  WorkspaceCatalogListing,
+  WorkspaceCatalogStore,
+  WorkspaceInfo,
+} from "../../workspaces.js";
 
 export function makeInMemoryWorkspaceEnv() {
   const disks = new Map<string, FaultingMemoryDisk>();
@@ -66,13 +70,13 @@ export function makeInMemoryWorkspaceEnv() {
       drafts.set(id, info);
       return info;
     },
-    async listRecords(): Promise<readonly WorkspaceInfo[]> {
-      return Array.from(published.values());
-    },
-    async pendingRemovals(): Promise<readonly string[]> {
-      return Array.from(slotStates)
-        .filter(([, slots]) => removalPending(slots))
-        .map(([id]) => id);
+    async listRecords(): Promise<WorkspaceCatalogListing> {
+      return {
+        records: Array.from(published.values()),
+        pendingRemovals: Array.from(slotStates)
+          .filter(([, slots]) => removalPending(slots))
+          .map(([id]) => id),
+      };
     },
     async getRecord(id: string): Promise<WorkspaceInfo | undefined> {
       return published.get(id);

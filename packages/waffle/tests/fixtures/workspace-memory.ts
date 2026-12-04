@@ -86,11 +86,10 @@ export function memoryWorkspaces(): MemoryWorkspaces {
       drafts.set(info.id, info);
       return info;
     },
-    async listRecords() {
-      return Array.from(published.values());
-    },
     // No removal backend, so no removal can stop halfway.
-    pendingRemovals: async () => [],
+    async listRecords() {
+      return { records: Array.from(published.values()), pendingRemovals: [] };
+    },
     async getRecord(id) {
       return published.get(id);
     },

@@ -212,8 +212,6 @@ function createCatalog(deleteTimeoutMs: number): WorkspaceCatalogStore & {
   };
   const get = (id: WorkspaceId): Promise<CatalogRow | undefined> =>
     transact("readonly", (store) => store.get(id) as IDBRequest<CatalogRow | undefined>);
-  const allRows = (): Promise<CatalogRow[]> =>
-    transact("readonly", (store) => store.getAll() as IDBRequest<CatalogRow[]>);
   const put = async (row: CatalogRow): Promise<void> => {
     await transact("readwrite", (store) => store.put(row, row.info.id));
   };
@@ -265,10 +263,14 @@ function createCatalog(deleteTimeoutMs: number): WorkspaceCatalogStore & {
       }
     },
     async listRecords() {
-      return (await allRows()).filter(isVisibleRow).map(rowInfo);
-    },
-    async pendingRemovals() {
-      return (await allRows()).filter(isPendingRemoval).map((row) => row.info.id);
+      const rows = await transact(
+        "readonly",
+        (store) => store.getAll() as IDBRequest<CatalogRow[]>,
+      );
+      return {
+        records: rows.filter(isVisibleRow).map(rowInfo),
+        pendingRemovals: rows.filter(isPendingRemoval).map((row) => row.info.id),
+      };
     },
     async getRecord(id) {
       const row = await get(id);
