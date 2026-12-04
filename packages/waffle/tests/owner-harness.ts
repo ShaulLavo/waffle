@@ -101,11 +101,14 @@ export function createOwnerHarness(options: OwnerHarnessOptions) {
   });
   /** Image keys the owner reported dropped, and each channel's key. */
   const retired: number[] = [];
+  /** Root keys the owner reported dropped. */
+  const retiredRoots: number[] = [];
   const keys = new Map<WorkerProcessOwner, number>();
   const page = {
     postMessage(message: OwnerPageMessage) {
       if (message.type === "fault") errors.push(new Error(message.message));
       if (message.type === "image-retired") retired.push(message.key);
+      if (message.type === "root-retired") retiredRoots.push(message.key);
       if (message.type !== "launch") return;
       payloads.set(message.payload.transport.pid, message.payload);
       if (holding) held.push(message.payload);
@@ -195,6 +198,14 @@ export function createOwnerHarness(options: OwnerHarnessOptions) {
     /** Retire `owner`'s image, as the page does when its process is revoked. */
     retire(owner: WorkerProcessOwner) {
       send({ type: "retire-image", key: keys.get(owner)! });
+    },
+    /** Release the root, as the page does once its tree is reaped. */
+    releaseRoot() {
+      send({ type: "release-root", key: 1 });
+    },
+    /** Whether the owner reported the root dropped. */
+    rootDropped(): boolean {
+      return retiredRoots.includes(1);
     },
     /** Whether the owner reported `owner`'s image dropped. */
     dropped(owner: WorkerProcessOwner): boolean {

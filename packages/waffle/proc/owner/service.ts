@@ -5,6 +5,7 @@ import { ProcessIdentityAllocator } from "../identity.js";
 import { attachPipePublicationRegistry, type PipePublicationRegistryHandle } from "../pipes.js";
 import { ProcessErrno, ProcessError } from "../types.js";
 import { OwnerLaneView } from "./lane.js";
+import { sharedSpawnBacking, type OwnerSpawnSource } from "./backing.js";
 import {
   serveSpawn,
   type OwnerImage,
@@ -50,20 +51,28 @@ export type OwnerControlMessage =
       readonly id: number;
       readonly image: number;
       readonly request: unknown;
+      readonly backing?: readonly SharedArrayBuffer[];
     };
 
 /** Owner to page. */
 export type OwnerPageMessage =
   | { readonly type: "launch"; readonly payload: OwnerLaunchPayload }
   | { readonly type: "spawn-reply"; readonly id: number; readonly result: number }
-  /** The owner dropped a retired image, and no request it accepted can still write its lane. */
+  | { readonly type: "image-spawn-complete"; readonly key: number; readonly id: number }
+  /** The owner dropped a retired image and finished every accepted turn using it. */
   | { readonly type: "image-retired"; readonly key: number }
+  /**
+   * The owner dropped a released root, and no work it accepted for any of that root's images
+   * can still touch the root's buffers.
+   */
+  | { readonly type: "root-retired"; readonly key: number }
   | { readonly type: "fault"; readonly message: string };
 
 /** A guest's request on its own image port; the lane holds the same id. */
 export interface OwnerImageMessage {
   readonly id: number;
   readonly request: unknown;
+  readonly backing?: readonly SharedArrayBuffer[];
 }
 
 export interface OwnerPage {
@@ -79,8 +88,10 @@ export interface OwnerPage {
 export class ProcessOwnerService {
   private readonly roots = new Map<number, OwnerRoot>();
   private readonly images = new Map<number, OwnerImage & { readonly port?: MessagePort }>();
-  /** Accepted image requests by image key, each of which may still complete on its lane. */
-  private readonly inflight = new Map<number, Set<Promise<void>>>();
+  /** Accepted guest and host spawn turns by image key. */
+  private readonly inflight = new Map<number, Set<Promise<unknown>>>();
+  /** Released roots whose receipt waits until the final image finishes retirement. */
+  private readonly releasedRoots = new Set<number>();
   private kernel?: PortKernel;
   private faulted = false;
 
@@ -110,7 +121,7 @@ export class ProcessOwnerService {
         });
         return;
       case "release-root":
-        this.roots.delete(message.key);
+        this.releaseRoot(message.key);
         return;
       case "image":
         this.register(message);
@@ -149,50 +160,105 @@ export class ProcessOwnerService {
   }
 
   private serve(image: OwnerImage, message: OwnerImageMessage): void {
-    const requests = this.inflight.get(image.key) ?? new Set<Promise<void>>();
-    this.inflight.set(image.key, requests);
+    if (image.retired) return;
     const request = this.imageRequest(image, message);
+    this.track(image.key, request);
+    if (Array.isArray(message?.backing)) {
+      void request.then(() => {
+        this.page.postMessage({ type: "image-spawn-complete", key: image.key, id: message.id });
+      }, reportError);
+    }
+  }
+
+  private track(key: number, request: Promise<unknown>): void {
+    const requests = this.inflight.get(key) ?? new Set<Promise<unknown>>();
+    this.inflight.set(key, requests);
     requests.add(request);
     const settled = () => void requests.delete(request);
     void request.then(settled, settled);
   }
 
+  /**
+   * Closed to new work at once. The page hears of it once every image of the root is retired,
+   * so nothing here still holds the root's buffers, and the work they accepted has finished.
+   */
+  private releaseRoot(key: number): void {
+    this.roots.delete(key);
+    this.releasedRoots.add(key);
+    this.rootUnreferenced(key);
+  }
+
+  private rootUnreferenced(key: number): void {
+    if (!this.releasedRoots.has(key)) return;
+    for (const image of this.images.values()) if (image.root.key === key) return;
+    this.releasedRoots.delete(key);
+    if (!this.faulted) this.page.postMessage({ type: "root-retired", key });
+  }
+
+  /** False once the page released `root`: its buffers take no new work. */
+  private live(root: OwnerRoot): boolean {
+    return this.roots.get(root.key) === root;
+  }
+
   /** Closed to new claims at once; a turn already accepted finishes and its reply goes nowhere. */
   private retire(key: number): void {
     const image = this.images.get(key);
+    if (image?.retired) return;
     if (image) {
       image.retired = true;
       image.port?.close();
-      this.images.delete(key);
     }
-    // A request accepted before retirement may still complete on the lane: the page may treat
-    // the lane as dropped here only once none can.
     const requests = Array.from(this.inflight.get(key) ?? []);
-    this.inflight.delete(key);
     void Promise.allSettled(requests).then(() => {
+      this.images.delete(key);
+      this.inflight.delete(key);
       if (!this.faulted) this.page.postMessage({ type: "image-retired", key });
+      if (image) this.rootUnreferenced(image.root.key);
     });
   }
 
   private async imageRequest(image: OwnerImage, message: OwnerImageMessage): Promise<void> {
-    if (this.faulted || image.retired || !image.lane) return;
+    if (this.faulted || image.retired || !image.lane || !this.live(image.root)) return;
     // Bind the body to the exact pending request; a cancelled or stale id claims nothing.
     if (!message || typeof message !== "object" || !image.lane.claim(message.id)) return;
-    const result = await this.spawn(image, message.request);
+    const result = await this.spawn(
+      image,
+      message.request,
+      { id: message.id, image: image.key },
+      message.backing,
+    );
     image.lane.complete(message.id, result);
     wakeDirectory(image.handle.directory);
   }
 
   private async hostSpawn(message: Extract<OwnerControlMessage, { type: "spawn" }>): Promise<void> {
     const image = this.images.get(message.image);
-    const result = image ? await this.spawn(image, message.request) : -ProcessErrno.SRCH;
+    if (!image || image.retired || !this.live(image.root)) {
+      this.page.postMessage({ type: "spawn-reply", id: message.id, result: -ProcessErrno.SRCH });
+      return;
+    }
+    const pending = this.spawn(image, message.request, { id: message.id }, message.backing);
+    this.track(image.key, pending);
+    const result = await pending;
     if (!this.faulted) this.page.postMessage({ type: "spawn-reply", id: message.id, result });
   }
 
-  private spawn(image: OwnerImage, request: unknown): Promise<number> {
+  private spawn(
+    image: OwnerImage,
+    request: unknown,
+    source: OwnerSpawnSource,
+    backing?: readonly SharedArrayBuffer[],
+  ): Promise<number> {
     return serveSpawn(image, request, {
       ...(this.kernel ? { kernel: this.kernel } : {}),
-      launch: (payload) => this.launch(payload),
+      launch: (payload) => {
+        if (!Array.isArray(backing) || !backing.length) return this.launch(payload);
+        const forwarded = sharedSpawnBacking(payload);
+        const aliases = backing.flatMap((buffer, index) =>
+          forwarded.has(buffer) ? [{ index, buffer }] : [],
+        );
+        this.launch({ ...payload, forwardedBacking: { source, aliases } });
+      },
       report: (error) => reportError(error),
       ...(this.barrier ? { barrier: this.barrier } : {}),
     });

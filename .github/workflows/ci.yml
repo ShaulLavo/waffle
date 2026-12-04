@@ -720,6 +720,16 @@ jobs:
       - run: bun run relay:check
       - name: Prepare pinned ledger-free allocation reference
         run: bun packages/waffle/tooling/prepare-allocation-reference.ts
+      # One apt setup for this job: strace for the root collector's death tests, which trace their
+      # child as production does, and awk's build tools when awk is selected.
+      - uses: ./.github/actions/ubuntu-main-archive
+      - name: Install apt packages
+        env:
+          AWK_SELECTED: ${{ steps.select.outputs.awk }}
+        run: |
+          packages=(strace)
+          if [[ "$AWK_SELECTED" == "true" ]]; then packages+=(bison ninja-build); fi
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends "${packages[@]}"
       # A stalled run fails with its files in flight and thread stacks instead of hanging the job.
       - run: bun packages/waffle/tooling/test-stall/reporter.ts ./tests --parallel=2 && bun run test:ci
       - run: bun run pack
@@ -995,11 +1005,6 @@ jobs:
           SED_PACKAGE_ARCHIVE=$(tail -n 1 <<< "$pack_output") bun run --cwd packages/sed test:wasi
 
       # awk
-      - uses: ./.github/actions/ubuntu-main-archive
-        if: steps.select.outputs.awk == 'true'
-      - name: Install awk build dependencies
-        if: steps.select.outputs.awk == 'true'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends bison ninja-build
       - name: Build and qualify only awk
         if: steps.select.outputs.awk == 'true'
         run: bun run programs:awk

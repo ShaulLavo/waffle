@@ -46,6 +46,7 @@ export class OwnerRoots {
     { readonly key: number; readonly channel?: ProcessOwnerChannel }
   >();
   private failure?: unknown;
+  private disposal?: Promise<void>;
   /** Settles with the fault once the process layer it tore down has stopped. */
   private readonly faultTeardown = Promise.withResolvers<unknown>();
 
@@ -77,9 +78,33 @@ export class OwnerRoots {
       allocate: (length) =>
         options.reservations.buffer("control", { kind: "fixed-buffer", length: bytes(length) }),
       release: (buffer) => options.reservations.release("control", buffer),
+      retainAlias: (original, alias) =>
+        options.reservations.retainAlias(original, alias, !options.processesPrivate?.()),
+      reportStopFailure: (error) => queueMicrotask(() => broker.report(error)),
       launch: (payload) => this.receipts.receive(payload),
       fault: (error, fence) => this.enterFault(error, fence),
     });
+  }
+
+  dispose(teardown: () => Promise<void>): Promise<void> {
+    if (this.disposal) return this.disposal;
+    const { promise, resolve, reject } = Promise.withResolvers<void>();
+    this.disposal = promise;
+    const fail = (error: unknown) => {
+      if (this.host.stopFailure) this.disposal = undefined;
+      reject(error);
+    };
+    const earlierFailure = this.host.stopFailure;
+    const pending = teardown();
+    // Suspension may already have retried an owner that faulted before disposal.
+    if (!earlierFailure || earlierFailure === this.host.stopFailure) this.host.retryStop();
+    void pending.then(() => {
+      this.releaseAll();
+      const failure = this.host.stopFailure;
+      if (failure) fail(new AggregateError([failure.error], "Process broker cleanup failed"));
+      else resolve();
+    }, fail);
+    return promise;
   }
 
   registerRoot(transport: WorkerProcessTransport): void {
@@ -123,9 +148,10 @@ export class OwnerRoots {
     return this.host.registerImage(root.key, transport, filesystem, true);
   }
 
-  release(pid: number): void {
+  /** Resolves `true` once the process owner proved it dropped the root; see `releaseRoot`. */
+  release(pid: number): Promise<boolean> {
     const root = this.roots.get(pid);
-    if (!root) return;
+    if (!root) return Promise.resolve(false);
     const image = this.images.get(pid);
     this.images.delete(pid);
     this.roots.delete(pid);
@@ -133,11 +159,16 @@ export class OwnerRoots {
     this.receipts.forgetRoot(root.key);
     try {
       if (image) this.host.retireImage(image.key);
-      this.host.releaseRoot(root.key);
+      return this.host.releaseRoot(root.key);
     } catch (error) {
-      // A faulted or disposed owner no longer holds the root.
+      // Suspension closes registration traffic. The host retains the Worker's backing.
       if (this.host.failed === undefined && !this.broker.suspended()) this.broker.report(error);
+      return Promise.resolve(false);
     }
+  }
+
+  private releaseAll(): void {
+    for (const pid of this.roots.keys()) void this.release(pid);
   }
 
   /**
@@ -155,7 +186,7 @@ export class OwnerRoots {
   }
 
   /**
-   * §4.7: the owner is terminated, its fault word set and its requests rejected. Close
+   * §4.7: the owner stop was attempted, the fault word set and the requests rejected. Close
    * admission, fence its kernel port, settle every receipt, then tear the process layer down
    * as runtime disposal does, so every running process retires and releases its filesystem
    * identity, report the fault, and forget every root the dead owner served.
@@ -175,8 +206,7 @@ export class OwnerRoots {
     })()
       .catch((teardown: unknown) => this.broker.report(teardown))
       .finally(() => {
-        // Broker disposal drops its directory table, not the dead owner's registrations.
-        for (const pid of Array.from(this.roots.keys())) this.release(pid);
+        this.releaseAll();
         this.faultTeardown.resolve(error);
       });
   }
