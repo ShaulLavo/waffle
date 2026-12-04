@@ -1,5 +1,13 @@
 import { expect, test } from "bun:test";
-import { claimBootstrap, retireBootstrap } from "../core/control/bootstrap-claim.ts";
+import {
+  claimBootstrap,
+  clearPipeReservation,
+  closePipeReservationAdmission,
+  enterPipeReservation,
+  initializeBootstrapClaim,
+  pipeReservationOwner,
+  retireBootstrap,
+} from "../core/control/bootstrap-claim.ts";
 import { reviveTaggedCells } from "../core/control/cells.ts";
 import type { RuntimeWorkerRequest } from "../browser/worker.js";
 import { claimBootstrapCapabilities } from "../browser/process-broker/bootstrap-claims.js";
@@ -45,6 +53,20 @@ test("a Worker's bootstrap claim and the broker's retirement exclude each other"
   expect(claimBootstrap(undefined)).toBe(true);
   expect(claimBootstrap({})).toBe(true);
   expect(() => claimBootstrap({ bootstrapClaim: new SharedArrayBuffer(8) })).toThrow(TypeError);
+});
+
+test("a late Worker release preserves the owner tag after the broker clears the reservation", () => {
+  const claim = allocateBootstrapClaim();
+  initializeBootstrapClaim(claim);
+  const owner = pipeReservationOwner(claim);
+  expect(claimBootstrap(claimed(claim))).toBe(true);
+  enterPipeReservation(claim);
+  expect(closePipeReservationAdmission(claim)).toBeDefined();
+  expect(clearPipeReservation(claim)).toBe(true);
+  const stopped = Atomics.load(claim, 0);
+  expect(clearPipeReservation(claim)).toBe(false);
+  expect(pipeReservationOwner(claim)).toBe(owner);
+  expect(Atomics.load(claim, 0)).toBe(stopped);
 });
 
 const unusedCodec = (): never => {

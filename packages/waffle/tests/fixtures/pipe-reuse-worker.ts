@@ -1,17 +1,38 @@
 import type { PipeEndpointHandle } from "../../proc/pipes.js";
 
+function reclaim(
+  endpoint: ReturnType<typeof import("../../proc/pipes.js").attachPipeEndpoint>,
+): string {
+  try {
+    endpoint.forProcess(endpoint.pid + 1).close();
+    return "reclaimed";
+  } catch (error) {
+    if (error instanceof Error && error.message.includes("revoked")) return "revoked";
+    throw error;
+  }
+}
+
 const isolated = import("./pipes-intrinsics.ts").then(({ isolatedPipes }) => isolatedPipes());
 self.onmessage = async ({
   data,
 }: MessageEvent<{
   handle: PipeEndpointHandle;
   gate: Int32Array;
-  operation: "pause" | "read" | "hold";
+  operation: "pause" | "read" | "hold" | "reclaim";
   /** For "hold": the pause point to stop at, holding whatever the operation holds there. */
   point?: string;
 }>) => {
   const { pipes, atomics: A, hooks } = await isolated;
   const endpoint = pipes.attachPipeEndpoint(data.handle);
+  if (data.operation === "reclaim") {
+    hooks.pipePause = (point) => {
+      if (point !== "reclaim.advanced") return;
+      self.postMessage("paused");
+      Atomics.wait(data.gate, 0, 0);
+    };
+    self.postMessage(reclaim(endpoint));
+    return;
+  }
   if (data.operation === "hold") {
     let paused = false;
     hooks.pipePause = (point) => {

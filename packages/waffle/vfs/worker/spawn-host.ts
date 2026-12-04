@@ -2,7 +2,8 @@ import { Errno, VfsErrnoError } from "../errno.js";
 import type { KernelProcessTable } from "../kernel/process-table.js";
 import type { VfsKernelDispatcher } from "../transport/kernel-dispatcher.js";
 import type { LaneSupervisor } from "../transport/supervisor.js";
-import type { KernelWorkerRequest, KernelWorkerResponse } from "./protocol.js";
+import type { PostReply } from "./page-replies.js";
+import type { KernelWorkerRequest } from "./protocol.js";
 
 /** The only requests a bound spawn port may send. */
 const SPAWN_PORT_REQUESTS: ReadonlySet<KernelWorkerRequest["type"]> = new Set([
@@ -12,7 +13,7 @@ const SPAWN_PORT_REQUESTS: ReadonlySet<KernelWorkerRequest["type"]> = new Set([
 
 type SpawnRequest = Extract<
   KernelWorkerRequest,
-  { type: "spawnFds" | "attachSpawnedLane" | "publishProcess" | "bindSpawnPort" | "fenceSpawnPort" }
+  { type: "spawnFds" | "attachSpawnedLane" | "publishProcess" | "fenceSpawnPort" }
 >;
 
 interface SpawnKernel {
@@ -22,10 +23,7 @@ interface SpawnKernel {
 }
 
 /** Answers one request that arrived on `tag`, the way the page port's requests are answered. */
-type Serve = (
-  req: KernelWorkerRequest,
-  tag: number,
-) => Promise<{ readonly response: KernelWorkerResponse; readonly transfer?: Transferable[] }>;
+type Serve = (req: KernelWorkerRequest, tag: number, post: PostReply) => Promise<unknown>;
 
 /**
  * Spawn records and their host ports. The page's own port is tag 0: it is never fenced and may
@@ -36,6 +34,7 @@ export class SpawnHost {
   /** Admitted requests that have not settled yet, per bound port. */
   private readonly ops = new Map<number, Set<Promise<void>>>();
   private readonly fenced = new Set<number>();
+  private nextTag = 1;
 
   constructor(
     private readonly kernel: SpawnKernel,
@@ -64,8 +63,6 @@ export class SpawnHost {
         return this.attach(req);
       case "publishProcess":
         return table.publishProcess(req.pid);
-      case "bindSpawnPort":
-        return this.bind(req.port);
       case "fenceSpawnPort":
         await this.fence(req.spawnPort);
         return table.reapPending(req.spawnPort);
@@ -92,15 +89,23 @@ export class SpawnHost {
     }
   }
 
-  private bind(port: MessagePort): number {
-    const tag = this.ops.size + 1;
+  bind(port: MessagePort): number {
+    const tag = this.nextTag++;
     this.ops.set(tag, new Set());
+    const post: PostReply = (response, transfer = []) => port.postMessage(response, transfer);
     port.onmessage = (event: MessageEvent) => {
-      void this.serve(event.data as KernelWorkerRequest, tag).then((handled) => {
-        port.postMessage(handled.response, handled.transfer ?? []);
-      });
+      void this.serve(event.data as KernelWorkerRequest, tag, post);
     };
     return tag;
+  }
+
+  async discardPort(tag: number, port: MessagePort): Promise<void> {
+    port.onmessage = null;
+    port.close();
+    await this.fence(tag);
+    await this.kernel.processTable.reapPending(tag);
+    this.ops.delete(tag);
+    this.fenced.delete(tag);
   }
 
   /** Each request on the port lands wholly before the fence or is refused after it. */

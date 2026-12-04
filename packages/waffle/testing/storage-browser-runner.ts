@@ -107,20 +107,17 @@ async function runBrowserCases(name: string, browser: Browser, failures: string[
     () => lifecycle.close(),
   );
   const passed: TestList = { indexeddb: [], opfs: [] };
-  let selected = 0;
   const cases = storageCases(listed).filter(
     ({ label }) =>
       !process.env.STORAGE_TEST_FILTER || label.includes(process.env.STORAGE_TEST_FILTER),
   );
+  if (!cases.length)
+    throw new Error(`No storage cases match ${JSON.stringify(process.env.STORAGE_TEST_FILTER)}`);
   // STORAGE_TEST_REPEAT reruns the selected cases in one browser to reproduce intermittents.
   const repeat = storageRepeat(process.env.STORAGE_TEST_REPEAT);
   for (let round = 0; round < repeat; round++)
-    for (const { backend, label } of cases) {
-      selected++;
+    for (const { backend, label } of cases)
       await runCase(browser, name, backend, label, passed, failures);
-    }
-  if (!selected)
-    throw new Error(`No storage cases match ${JSON.stringify(process.env.STORAGE_TEST_FILTER)}`);
   console.log(
     `${name} ${browser.version()}: ${passed.indexeddb.length} IndexedDB and ${passed.opfs.length} OPFS storage tests passed`,
   );

@@ -52,6 +52,7 @@ import {
 } from "./legacy-format.js";
 import { diskTarget, lockWorkspaceDisk } from "./disk-open.js";
 import { lookupPath, readlinkPath } from "./path-metadata.js";
+import { postPageReply, type HandledRequest } from "./page-replies.js";
 import {
   UnsupportedFormatError,
   type HostResolvedPath,
@@ -62,17 +63,16 @@ import {
   type KernelWorkerMountConfig,
   type KernelWorkerRequest,
   type KernelWorkerResponse,
-  type MountTableResult,
-  type RemoteHandleArg,
-  type RemoteObjectRef,
-  type RemoteReadArg,
   type RemoteValue,
 } from "./protocol.js";
+import { RemoteObjectTable } from "./remote-objects.js";
 import { SocketScopeRegistry, unlinkSocketEntry } from "./socket-scopes.js";
 import { WorkspaceTakeover, type MountedDiskHandle } from "./workspace-takeover.js";
 
 const DEFAULT_TMPFS_BUDGET_BYTES = 512 * 1024 * 1024;
 const MAX_WRITE_SYMLINK_HOPS = 40;
+const MAX_WORKSPACE_ID_BYTES = 1024;
+const workspaceIdEncoder = new TextEncoder();
 const HOST_CREATE_CALLER: CallerContext = {
   uid: DEFAULT_GUEST_UID,
   gid: DEFAULT_GUEST_GID,
@@ -103,176 +103,6 @@ const UNJOINED_REQUESTS: ReadonlySet<KernelWorkerRequest["type"]> = new Set([
   "dispose",
   "cancelLockWaits",
 ]);
-
-type HandledRequest = {
-  readonly response: KernelWorkerResponse;
-  readonly transfer?: Transferable[];
-};
-
-/** Public Spec §12 members the page may invoke on a kernel object; nothing TS-private. */
-const REMOTE_METHODS = new Set([
-  "stat",
-  "open",
-  "openRevision",
-  "readFile",
-  "mkdir",
-  "link",
-  "linkFrom",
-  "symlink",
-  "readlink",
-  "chmod",
-  "setTimes",
-  "stageFile",
-  "stageTree",
-  "replaceFile",
-  "replaceContent",
-  "replaceSymlink",
-  "publishTree",
-  "unpublishTree",
-  "rename",
-  "unlink",
-  "rmdir",
-  "readdir",
-  "watch",
-  "reconcile",
-  "sync",
-  "close",
-  "read",
-  "write",
-  "seek",
-  "truncate",
-  "lock",
-  "duplicate",
-  "finish",
-  "seal",
-  "abort",
-  "release",
-  "next",
-  "return",
-]);
-const REMOTE_PROPS = ["volume", "version", "size", "identity", "root"] as const;
-const RELEASING_METHODS = new Set(["close", "release", "abort", "return"]);
-
-function isRemotable(value: unknown): value is object {
-  if (typeof value !== "object" || value === null) return false;
-  const record = value as Record<string, unknown>;
-  if (typeof record[Symbol.asyncIterator as unknown as string] === "function") return true;
-  return ["close", "release", "abort"].some((name) => typeof record[name] === "function");
-}
-
-/**
- * Kernel objects (roots, stages, trees, open files, iterators) held for the page by handle.
- * Arguments name page proxies by handle; results that carry methods come back as handles.
- */
-class RemoteObjectTable {
-  private readonly objects = new Map<number, object>();
-  /** Watch iterators: a `next` on one parks until a change, so it is never a drained request. */
-  private readonly watches = new Set<number>();
-  private nextHandle = 1;
-
-  encode(value: unknown): RemoteValue {
-    if (!isRemotable(value)) return { kind: "value", value };
-    const iterable = (value as Partial<AsyncIterable<unknown>>)[Symbol.asyncIterator];
-    const target = iterable ? iterable.call(value) : value;
-    const handle = this.nextHandle++;
-    this.objects.set(handle, target);
-    const props: Record<string, RemoteValue> = {};
-    const record = value as Record<string, unknown>;
-    for (const name of REMOTE_PROPS) {
-      if (!(name in record) || typeof record[name] === "function") continue;
-      props[name] = this.encode(record[name]);
-    }
-    const ref: RemoteObjectRef = { handle, props, iterator: iterable !== undefined };
-    return { kind: "remote", ref };
-  }
-
-  get(handle: number): object {
-    const value = this.objects.get(handle);
-    if (!value) throw new VfsErrnoError(Errno.EBADF, "Unknown or released kernel object");
-    return value;
-  }
-
-  release(handle: number): void {
-    this.objects.delete(handle);
-    this.watches.delete(handle);
-  }
-
-  /** True for a `next` parked on a watch iterator. */
-  parks(req: KernelWorkerRequest): boolean {
-    return req.type === "objectCall" && req.method === "next" && this.watches.has(req.handle);
-  }
-
-  /** End every watch iterator, settling each parked `next` with `done`. */
-  async closeWatches(): Promise<void> {
-    const handles = Array.from(this.watches);
-    this.watches.clear();
-    for (const handle of handles) {
-      const value = this.objects.get(handle);
-      this.objects.delete(handle);
-      if (value) await closeRemote(value);
-    }
-  }
-
-  async call(handle: number, method: string, args: readonly unknown[]): Promise<RemoteValue> {
-    if (!REMOTE_METHODS.has(method)) {
-      throw new VfsErrnoError(Errno.ENOTSUP, `Kernel object has no public method ${method}`);
-    }
-    const target = this.get(handle) as Record<string, unknown>;
-    const fn = target[method];
-    if (typeof fn !== "function") {
-      throw new VfsErrnoError(Errno.ENOTSUP, `Kernel object has no method ${method}`);
-    }
-    const readInto = readBuffer(args[0]);
-    const resolved = Array.from(args, (arg, index) =>
-      index === 0 && readInto ? readInto : this.resolveArg(arg),
-    );
-    const result: unknown = await (fn as (...a: unknown[]) => unknown).apply(target, resolved);
-    if (RELEASING_METHODS.has(method) || isFinishedStep(method, result)) this.release(handle);
-    if (readInto) return { kind: "read", bytes: readInto.subarray(0, Number(result)) };
-    const encoded = this.encode(result);
-    if (method === "watch" && encoded.kind === "remote") this.watches.add(encoded.ref.handle);
-    return encoded;
-  }
-
-  private resolveArg(arg: unknown): unknown {
-    if (typeof arg !== "object" || arg === null || !("remoteHandle" in arg)) return arg;
-    return this.get(Number((arg as RemoteHandleArg).remoteHandle));
-  }
-
-  /** Close what the page left open, so mounts and stages release before disks close. */
-  async closeAll(): Promise<void> {
-    const remaining = Array.from(this.objects.values());
-    this.objects.clear();
-    this.watches.clear();
-    for (const value of remaining) await closeRemote(value);
-  }
-}
-
-function readBuffer(arg: unknown): Uint8Array | undefined {
-  if (typeof arg !== "object" || arg === null || !("remoteReadLength" in arg)) return undefined;
-  const length = Number((arg as RemoteReadArg).remoteReadLength);
-  if (!Number.isSafeInteger(length) || length < 0) {
-    throw new VfsErrnoError(Errno.EINVAL, "Invalid read length");
-  }
-  return new Uint8Array(length);
-}
-
-function isFinishedStep(method: string, result: unknown): boolean {
-  return method === "next" && (result as IteratorResult<unknown> | undefined)?.done === true;
-}
-
-async function closeRemote(value: object): Promise<void> {
-  const record = value as Record<string, unknown>;
-  for (const name of ["close", "abort", "return"]) {
-    const fn = record[name];
-    if (typeof fn !== "function") continue;
-    // Caller-retained objects close best-effort: their owner already dropped them.
-    await Promise.resolve()
-      .then(() => (fn as () => unknown).call(value))
-      .catch(() => {});
-    return;
-  }
-}
 
 function bytePathText(path: BytePath): string {
   return typeof path === "string" ? path : decodePathBytes(path);
@@ -336,7 +166,10 @@ export class VfsKernelWorkerHost {
   /** Aborted when a takeover starts; renewed when that takeover fails and the runtime stays. */
   private takeoverLockWaits = new AbortController();
   private takeover: WorkspaceTakeover | undefined;
-  private readonly hostWatches = new Map<number, AbortController>();
+  private readonly hostWatches = new Map<
+    number,
+    { readonly controller: AbortController; readonly done: Promise<void> }
+  >();
   private nextHostWatchId = 1;
   private readonly emitEvent: ((msg: KernelWorkerNotification) => void) | undefined;
   private readonly unsubAutoSync: () => void;
@@ -369,7 +202,10 @@ export class VfsKernelWorkerHost {
     });
     this.spawns = new SpawnHost(
       { supervisor: this.supervisor, dispatcher: this.dispatcher, processTable: this.processTable },
-      (req, tag) => this.handleRequest(req, tag),
+      (req, tag, post) =>
+        this.handleRequest(req, tag, (handled) => postPageReply(post, req, handled)).catch(
+          reportPageReplyFailure,
+        ),
     );
     this.socketScopes = new SocketScopeRegistry(this.engine, this.processTable);
     this.viewHost = new RuntimeViewHost(this.engine, this.supervisor);
@@ -388,8 +224,19 @@ export class VfsKernelWorkerHost {
     }, 40);
   }
 
-  async handleRequest(req: KernelWorkerRequest, port = 0): Promise<HandledRequest> {
-    const task = this.dispatchRequest(req, port);
+  async handleRequest(
+    req: KernelWorkerRequest,
+    port = 0,
+    deliver?: (handled: HandledRequest) => Promise<void>,
+  ): Promise<HandledRequest> {
+    const response = this.dispatchRequest(req, port).catch((err: unknown): HandledRequest => ({
+      response: formatErrorResponse(req.id, err),
+    }));
+    const task = response.then(async (handled) => {
+      if (deliver) await deliver(handled);
+      else if (handled.settle) await handled.settle(true);
+      return handled;
+    });
     if (!UNJOINED_REQUESTS.has(req.type) && !this.remote.parks(req)) {
       const settled = task.then(
         () => {},
@@ -399,11 +246,7 @@ export class VfsKernelWorkerHost {
       this.spawns.track(port, settled);
       void settled.finally(() => this.hostOps.delete(settled));
     }
-    try {
-      return await task;
-    } catch (err) {
-      return { response: formatErrorResponse(req.id, err) };
-    }
+    return task;
   }
 
   /** The page is disposing: a waiting or later workspace lock fails instead of waiting. */
@@ -456,27 +299,37 @@ export class VfsKernelWorkerHost {
   private async dispatchSpecRequest(req: KernelWorkerRequest): Promise<HandledRequest | undefined> {
     switch (req.type) {
       case "rootOpen":
-        return ok(req.id, this.remote.encode(await this.openPublicRoot(req.path, req.options)));
+        return this.remoteReply(
+          req.id,
+          this.remote.encode(await this.openPublicRoot(req.path, req.options)),
+        );
       case "objectCall":
-        return ok(req.id, await this.remote.call(req.handle, req.method, req.args));
+        return this.remoteReply(req.id, await this.remote.call(req.handle, req.method, req.args));
       case "objectRelease":
         this.remote.release(req.handle);
         return ok(req.id);
       case "reconcile":
         return ok(req.id, await this.reconcile(req.volume, req.operation));
+      case "mountList":
+        return ok(req.id, this.engine.listMounts());
       case "mountAdd":
         return ok(req.id, this.withMounts(await this.mountSpec(req.spec)));
       case "mountBind":
         return ok(req.id, this.withMounts(await this.bindRoot(req.source, req.at, req.readOnly)));
       case "mountRemove":
         await this.unmountById(req.mountId, req.detach ?? false);
-        return ok(req.id, this.withMounts(undefined));
+        return ok(req.id, this.engine.listMounts());
       case "viewPort":
-        this.openViewPort(req);
+        await this.openViewPort(req);
         return ok(req.id);
       default:
         return undefined;
     }
+  }
+
+  private remoteReply(id: number, value: RemoteValue): HandledRequest {
+    if (value.kind !== "remote") return ok(id, value);
+    return ok(id, value, () => this.remote.discardUndelivered(value));
   }
 
   private async dispatchHostRequest(
@@ -490,15 +343,21 @@ export class VfsKernelWorkerHost {
         const admitted = this.supervisor.registerExternalLane(req.laneId, req.sab);
         const laneCaller: CallerContext = { ...(req.caller ?? HOST_CREATE_CALLER), pid: req.pid };
         this.dispatcher.attachLane(admitted.view, req.doorbellPort, { caller: laneCaller });
-        return { response: { id: req.id, ok: true } };
+        return ok(req.id, undefined, () => this.dispatcher.detachLaneSettled(req.laneId));
       }
       case "detachLane":
         await this.dispatcher.detachLaneSettled(req.laneId);
         return { response: { id: req.id, ok: true } };
       case "spawnFds":
+        return ok(req.id, await this.spawns.handle(req, port), () =>
+          this.processTable.exitProcess(req.childPid),
+        );
+      case "bindSpawnPort": {
+        const tag = this.spawns.bind(req.port);
+        return ok(req.id, tag, () => this.spawns.discardPort(tag, req.port));
+      }
       case "attachSpawnedLane":
       case "publishProcess":
-      case "bindSpawnPort":
       case "fenceSpawnPort":
         return ok(req.id, await this.spawns.handle(req, port));
       case "exitProcess":
@@ -564,10 +423,10 @@ export class VfsKernelWorkerHost {
       }
       case "watchOpen": {
         const watchId = await this.openHostWatch(req.path, req.recursive ?? true);
-        return { response: { id: req.id, ok: true, result: watchId } };
+        return ok(req.id, watchId, () => this.closeHostWatch(watchId));
       }
       case "watchClose": {
-        this.closeHostWatch(req.watchId);
+        await this.closeHostWatch(req.watchId);
         return { response: { id: req.id, ok: true } };
       }
       case "discardFd": {
@@ -587,10 +446,8 @@ export class VfsKernelWorkerHost {
         );
         return { response: { id: req.id, ok: true, result: res } };
       }
-      case "bindSocketPath": {
-        const created = await this.engine.createSocketNode(encodeBytePath(req.path), ROOT_CALLER);
-        return { response: { id: req.id, ok: true, result: Number(created.ino) } };
-      }
+      case "bindSocketPath":
+        return this.bindSocketPath(req.id, req.path);
       case "connectSocketPath": {
         const resolved = await this.engine.resolveSocketNode(encodeBytePath(req.path), ROOT_CALLER);
         return { response: { id: req.id, ok: true, result: Number(resolved.ino) } };
@@ -601,7 +458,7 @@ export class VfsKernelWorkerHost {
       }
       case "openDirHandle": {
         const result = await this.socketScopes.openDirHandle(req.path);
-        return { response: { id: req.id, ok: true, result } };
+        return ok(req.id, result, () => this.socketScopes.closeDirHandle(result.handle));
       }
       case "closeDirHandle": {
         await this.socketScopes.closeDirHandle(req.handle);
@@ -609,11 +466,14 @@ export class VfsKernelWorkerHost {
       }
       case "openSocketScope": {
         const result = await this.socketScopes.openScope(req.pid, req.dirHandle, req.caller);
-        return { response: { id: req.id, ok: true, result } };
+        return ok(req.id, result, () => this.socketScopes.closeScope(result.scopeId));
       }
       case "scopeBindSocket": {
         const result = await this.socketScopes.bind(req.scopeId, req.path);
-        return { response: { id: req.id, ok: true, result } };
+        if ("error" in result) return ok(req.id, result);
+        return ok(req.id, result, () =>
+          this.socketScopes.discardBinding(req.scopeId, result.binding.node),
+        );
       }
       case "scopeConnectSocket": {
         const result = await this.socketScopes.connect(req.scopeId, req.path);
@@ -661,8 +521,9 @@ export class VfsKernelWorkerHost {
     return reconcileOperationOnDriver(volume, driver, operation);
   }
 
-  private withMounts<T>(value: T): MountTableResult<T> {
-    return { value, mounts: this.engine.listMounts() };
+  private withMounts(value: MountInfo): readonly MountInfo[] {
+    // The first row is the mutation's result, followed by the current table.
+    return [value].concat(this.engine.listMounts());
   }
 
   private mountSpec(spec: MountSpec): Promise<MountInfo> {
@@ -731,12 +592,16 @@ export class VfsKernelWorkerHost {
   }
 
   /** Answer on `req.port`: a view bound directly to the granted root, or the refusal. */
-  private openViewPort(req: Extract<KernelWorkerRequest, { readonly type: "viewPort" }>): void {
+  private async openViewPort(
+    req: Extract<KernelWorkerRequest, { readonly type: "viewPort" }>,
+  ): Promise<void> {
     const init = { kind: "view-init", terminals: req.terminals, surfaces: req.surfaces };
     if (req.root === undefined) {
       req.port.postMessage({ ...init, hasFs: false });
       return;
     }
+    let discard: (() => Promise<void>) | undefined;
+    let unsentPort: MessagePort | undefined;
     try {
       const internals = this.ownedRoot(req.root);
       // A tree stage keeps its own engine and resolves its external links itself, so a view
@@ -752,11 +617,18 @@ export class VfsKernelWorkerHost {
         readOnly: !req.writable,
         caller: ROOT_CALLER,
       });
-      internals.onClose(() => {
+      unsentPort = clientPort;
+      const unsubscribe = internals.onClose(() => {
         void this.viewHost.revokeView(viewId);
       });
+      discard = async () => {
+        unsubscribe();
+        await this.viewHost.revokeView(viewId);
+      };
       req.port.postMessage({ ...init, hasFs: true, fsPort: clientPort }, [clientPort]);
     } catch (err) {
+      unsentPort?.close();
+      await discard?.();
       req.port.postMessage({
         kind: "view-error",
         message: err instanceof Error ? err.message : String(err),
@@ -771,6 +643,9 @@ export class VfsKernelWorkerHost {
     this.config = config;
     if (config.tmpfsBytes !== undefined) this.tmpfsBudget = new TmpfsBudget(config.tmpfsBytes);
     const mounts = config.mounts.length > 0 ? config.mounts : defaultMounts();
+    for (const spec of mounts) {
+      if (spec.type === "diskfs") diskWorkspaceId(spec);
+    }
     try {
       for (const spec of mounts) {
         await this.mountOne(spec, config);
@@ -831,7 +706,7 @@ export class VfsKernelWorkerHost {
     spec: KernelWorkerMountConfig,
     config: KernelWorkerInitConfig,
   ): Promise<MountInfo> {
-    const workspace = spec.workspace ?? "waffle-workspace";
+    const workspace = diskWorkspaceId(spec);
     const openSignal = this.openCancelSignal();
     // The catalog is read under the workspace lock, which `workspaces.remove` holds while it
     // tombstones a row, so a removal can never land between the check and the open.
@@ -1103,7 +978,7 @@ export class VfsKernelWorkerHost {
     reqId: number,
     pid: number,
     caller: CallerContext = { ...HOST_CREATE_CALLER, pid },
-  ): { readonly response: KernelWorkerResponse; readonly transfer: Transferable[] } {
+  ): HandledRequest {
     const laneCaller: CallerContext = { ...caller, pid };
     const admitted = this.supervisor.admitLane();
     const channel = new MessageChannel();
@@ -1122,6 +997,11 @@ export class VfsKernelWorkerHost {
         },
       },
       transfer: [channel.port2],
+      settle: async (delivered) => {
+        if (delivered) return;
+        channel.port2.close();
+        await this.dispatcher.detachLaneSettled(admitted.view.laneId);
+      },
     };
   }
 
@@ -1358,6 +1238,35 @@ export class VfsKernelWorkerHost {
     }
   }
 
+  private async bindSocketPath(id: number, path: string): Promise<HandledRequest> {
+    const { parentRoot, leaf, mountId, trailingSlash } = await this.engine.openParentRootForPath(
+      path,
+      ROOT_CALLER,
+    );
+    try {
+      if (trailingSlash) throw new VfsErrnoError(Errno.ENOTDIR, "Trailing '/' on socket bind");
+      const { ino } = await this.engine.createSocketNode(
+        leaf,
+        ROOT_CALLER,
+        { mountId, dirIno: parentRoot.rootInode },
+        true,
+      );
+      return {
+        response: { id, ok: true, result: Number(ino) },
+        settle: async (delivered) => {
+          try {
+            if (!delivered) await unlinkSocketEntry(parentRoot, leaf, ino);
+          } finally {
+            await parentRoot.close();
+          }
+        },
+      };
+    } catch (error) {
+      await parentRoot.close();
+      throw error;
+    }
+  }
+
   private async unbindSocketPath(path: string, expectedIno?: number): Promise<void> {
     if (expectedIno === undefined) {
       await this.unlinkPath(path);
@@ -1547,8 +1456,10 @@ export class VfsKernelWorkerHost {
     }
     const watchId = this.nextHostWatchId++;
     const ac = new AbortController();
-    this.hostWatches.set(watchId, ac);
-    void this.pumpHostWatch(watchId, root, watchRecursive, filterFile, ac.signal);
+    const done = Promise.resolve().then(() =>
+      this.pumpHostWatch(watchId, root, watchRecursive, filterFile, ac.signal),
+    );
+    this.hostWatches.set(watchId, { controller: ac, done });
     return watchId;
   }
 
@@ -1566,9 +1477,9 @@ export class VfsKernelWorkerHost {
     } catch {
       // Aborted or unmounted
     } finally {
+      await root.close().catch(() => {});
       this.hostWatches.delete(watchId);
       this.emitEvent?.({ type: "watch-event", watchId, kind: "closed", events: [] });
-      await root.close().catch(() => {});
     }
   }
 
@@ -1581,11 +1492,11 @@ export class VfsKernelWorkerHost {
     if (events) this.emitEvent?.({ type: "watch-event", watchId, kind: "events", events });
   }
 
-  private closeHostWatch(watchId: number): void {
-    const ac = this.hostWatches.get(watchId);
-    if (!ac) return;
-    this.hostWatches.delete(watchId);
-    ac.abort();
+  private async closeHostWatch(watchId: number): Promise<void> {
+    const watch = this.hostWatches.get(watchId);
+    if (!watch) return;
+    watch.controller.abort();
+    await watch.done;
   }
 
   /**
@@ -1612,7 +1523,7 @@ export class VfsKernelWorkerHost {
     };
     // Settle what never ends by itself first: waiting workspace locks and parked watches.
     this.cancelLockWaits();
-    for (const ac of this.hostWatches.values()) ac.abort();
+    for (const { controller } of this.hostWatches.values()) controller.abort();
     this.hostWatches.clear();
     await this.remote.closeWatches();
     // A takeover under way closes the disks itself; its requesters hear before the channel shuts.
@@ -1715,8 +1626,28 @@ function concatBytes(a: Uint8Array, b: Uint8Array): Uint8Array {
   return out;
 }
 
-function ok(id: number, result?: unknown): HandledRequest {
-  return { response: { id, ok: true, result } };
+function ok(
+  id: number,
+  result?: unknown,
+  onUndelivered?: () => void | Promise<void>,
+): HandledRequest {
+  const response = { id, ok: true, result } as const;
+  if (!onUndelivered) return { response };
+  return { response, settle: (delivered) => (delivered ? undefined : onUndelivered()) };
+}
+
+function diskWorkspaceId(spec: KernelWorkerMountConfig): string {
+  const id = spec.workspace ?? "waffle-workspace";
+  if (
+    id.length > MAX_WORKSPACE_ID_BYTES ||
+    workspaceIdEncoder.encode(id).byteLength > MAX_WORKSPACE_ID_BYTES
+  ) {
+    throw new VfsErrnoError(
+      Errno.ENAMETOOLONG,
+      `Workspace ID exceeds ${MAX_WORKSPACE_ID_BYTES} UTF-8 bytes`,
+    );
+  }
+  return id;
 }
 
 function defaultMounts(): readonly KernelWorkerMountConfig[] {
@@ -1744,11 +1675,21 @@ export function installVfsKernelWorker(scope: WorkerMessageScope): VfsKernelWork
   const host = new VfsKernelWorkerHost((event) => {
     scope.postMessage(event);
   });
+  const post = (response: KernelWorkerResponse, transfer?: Transferable[]) => {
+    scope.postMessage(response, transfer ?? []);
+  };
   scope.onmessage = (event: MessageEvent) => {
     const req = event.data as KernelWorkerRequest;
-    void host.handleRequest(req).then(({ response, transfer }) => {
-      scope.postMessage(response, transfer ?? []);
-    });
+    void host
+      .handleRequest(req, 0, (handled) => postPageReply(post, req, handled))
+      .catch(reportPageReplyFailure);
   };
   return host;
+}
+
+function reportPageReplyFailure(error: unknown): void {
+  // Surface a failed fallback through Worker.onerror, which fences all pending calls.
+  queueMicrotask(() => {
+    throw error;
+  });
 }
