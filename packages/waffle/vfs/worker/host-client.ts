@@ -238,17 +238,30 @@ export class VfsWorkerHostClient {
    * Start the kernel in `options.worker`. The caller created that Worker and terminates it; a
    * bundler only emits a Worker it can see as `new Worker(new URL(...))` where it is created.
    * A failed startup withdraws the exit watch, so the caller may keep the Worker and start it
-   * again, unless `retainExitWatch` says the caller withdraws it once it stopped or disposed a
-   * kernel that may still run.
+   * again.
    */
   static create(
     config: KernelWorkerInitConfig,
-    options: { readonly worker: Worker; readonly retainExitWatch?: boolean },
-  ): {
-    readonly client: VfsWorkerHostClient;
-    readonly ready: Promise<KernelWorkerInitResult["value"]>;
-  } {
-    const client = new VfsWorkerHostClient(options.worker);
+    options: { readonly worker: Worker },
+  ): StartedKernelClient {
+    return VfsWorkerHostClient.start(config, options.worker, false);
+  }
+
+  /**
+   * `create` for the filesystem facade, which owns the Worker's whole life: a failed startup keeps
+   * the exit watch, since the kernel may still run, and the facade withdraws it once it stopped or
+   * disposed the Worker. No `create` or `open` option reaches this.
+   */
+  static createForOwner(config: KernelWorkerInitConfig, worker: Worker): StartedKernelClient {
+    return VfsWorkerHostClient.start(config, worker, true);
+  }
+
+  private static start(
+    config: KernelWorkerInitConfig,
+    worker: Worker,
+    retainExitWatch: boolean,
+  ): StartedKernelClient {
+    const client = new VfsWorkerHostClient(worker);
     client.watchExit();
     const transfer: Transferable[] = [];
     for (const m of config.mounts) {
@@ -268,7 +281,7 @@ export class VfsWorkerHostClient {
         },
         (err: unknown) => {
           // A failed startup is not a loss to report; the Worker's owner stops it.
-          if (!options.retainExitWatch) client.stopExitWatch();
+          if (!retainExitWatch) client.stopExitWatch();
           throw err;
         },
       );
@@ -279,7 +292,7 @@ export class VfsWorkerHostClient {
     config: KernelWorkerInitConfig,
     options: { readonly worker: Worker },
   ): Promise<VfsWorkerHostClient> {
-    const { client, ready } = VfsWorkerHostClient.create(config, options);
+    const { client, ready } = VfsWorkerHostClient.create(config, { worker: options.worker });
     await ready;
     return client;
   }
@@ -776,6 +789,11 @@ export class VfsWorkerHostClient {
       this.worker.postMessage({ ...body, id }, transfer);
     });
   }
+}
+
+interface StartedKernelClient {
+  readonly client: VfsWorkerHostClient;
+  readonly ready: Promise<KernelWorkerInitResult["value"]>;
 }
 
 type DistributiveOmit<T, K extends keyof T> = T extends unknown ? Omit<T, K> : never;

@@ -496,7 +496,7 @@ export class SharedFilesystem {
     }
     this.kernelWorker = worker;
     const { client, ready } = this.startupStep(() =>
-      VfsWorkerHostClient.create(
+      VfsWorkerHostClient.createForOwner(
         {
           mounts,
           ...(options.filesystemBudget?.tmpfsBytes !== undefined
@@ -508,8 +508,7 @@ export class SharedFilesystem {
             : {}),
           ...(releaseHandler ? { releaseTimeoutMs } : {}),
         },
-        // Until disposal or a stop: a kernel left running by a failed startup may still exit.
-        { worker, retainExitWatch: true },
+        worker,
       ),
     );
     this.host = client;
@@ -525,7 +524,14 @@ export class SharedFilesystem {
         this.admit(() => client.mounts.bind(source, at, bindOptions)),
       unmount: (id, unmountOptions) => this.admit(() => client.mounts.unmount(id, unmountOptions)),
     };
-    this.startupStep(() => onStartupStage?.("opening"));
+    this.startupStep(
+      () => onStartupStage?.("opening"),
+      () => {
+        // Construction aborts: nothing will own this client's readiness or its exit watch.
+        ready.catch(() => {});
+        client.stopExitWatch();
+      },
+    );
     const abandoned = Promise.withResolvers<never>();
     this.abandonStartup = abandoned.reject;
     this.readyPromise = Promise.race([ready, abandoned.promise]).then(
@@ -571,11 +577,15 @@ export class SharedFilesystem {
     attemptStop(() => this.stopWorkers());
   }
 
-  /** A startup step after the Workers exist: a throw stops them before it escapes. */
-  private startupStep<T>(step: () => T): T {
+  /**
+   * A startup step after the Workers exist: a throw runs `abort`, then stops them before it
+   * escapes.
+   */
+  private startupStep<T>(step: () => T, abort?: () => void): T {
     try {
       return step();
     } catch (error) {
+      abort?.();
       stopAfterFailure(error, () => this.stopWorkers());
       throw error;
     }

@@ -1,8 +1,9 @@
 import { expect, test } from "bun:test";
-import { SharedFilesystem } from "../browser/shared-fs.js";
+import { FilesystemStartupStopError, SharedFilesystem } from "../browser/shared-fs.js";
 import { createRuntime } from "../index.js";
 import { Errno } from "../vfs/errno.js";
 import type { MountSpec } from "../vfs/public/types.js";
+import { VfsWorkerHostClient } from "../vfs/worker/host-client.js";
 import { postPageReply } from "../vfs/worker/page-replies.js";
 import {
   REPLY_SEND_FAILED,
@@ -101,8 +102,13 @@ function lostReadyKernel(terminate: () => void = () => {}) {
     holding = undefined;
     for (const reply of held.splice(0)) reply();
   };
-  releases.push(release);
+  let opfsClosed = Promise.withResolvers<void>();
+  opfsClosed.resolve();
+  const releaseOpfsClose = () => opfsClosed.resolve();
+  releases.push(release, releaseOpfsClose);
   class LostReadyKernel {
+    /** The page's OPFS I/O Worker control port, from `init`: the kernel retires the Worker. */
+    private opfsControl: MessagePort | undefined;
     onmessage: ((event: MessageEvent) => void) | null = null;
     onerror: ((event: ErrorEvent) => void) | null = null;
     onmessageerror: (() => void) | null = null;
@@ -116,7 +122,12 @@ function lostReadyKernel(terminate: () => void = () => {}) {
         held.push(() => this.reply({ id: message.id, ok: true }));
         return;
       }
+      if (message.type === "dispose" && this.opfsControl) {
+        void this.closeOpfs(this.opfsControl).then(() => this.reply({ id: message.id, ok: true }));
+        return;
+      }
       if (message.type !== "init") return this.reply({ id: message.id, ok: true });
+      this.opfsControl = message.config.mounts.find((mount) => mount.opfsControl)?.opfsControl;
       this.reply({
         id: message.id,
         ok: false,
@@ -129,6 +140,17 @@ function lostReadyKernel(terminate: () => void = () => {}) {
     terminate(): void {
       events.push("kernel:stop");
       terminate();
+    }
+    /** As the kernel's OPFS close: the disk closes over the I/O Worker, then retires it. */
+    private async closeOpfs(control: MessagePort): Promise<void> {
+      await opfsClosed.promise;
+      const retired = Promise.withResolvers<void>();
+      control.onmessage = (event: MessageEvent) => {
+        if (event.data === "retired") retired.resolve();
+      };
+      control.postMessage("retire");
+      await retired.promise;
+      events.push("kernel:opfs-retired");
     }
     private holdExitLock(name: string): void {
       void navigator.locks.request(name, {}, () => exit.promise);
@@ -146,6 +168,11 @@ function lostReadyKernel(terminate: () => void = () => {}) {
       holding = type;
     },
     release,
+    /** Hold the OPFS disk's close, which still needs the I/O Worker, until `releaseOpfsClose`. */
+    holdOpfsClose: () => {
+      opfsClosed = Promise.withResolvers<void>();
+    },
+    releaseOpfsClose,
     /** The Worker's thread ends without an error event: only its exit lock reports it. */
     exitSilently: () => exit.resolve(),
   };
@@ -347,7 +374,7 @@ test("a started kernel whose ready reply was lost keeps answering, and dispose c
   expect(stops).toBe(1);
 });
 
-test("a kernel whose ready reply was lost is closed before its OPFS I/O Worker stops", async () => {
+test("a kernel whose ready reply was lost keeps its OPFS I/O Worker until its disk closed", async () => {
   withBrowserStorage();
   const kernel = lostReadyKernel();
   const original = globalThis.Worker;
@@ -379,18 +406,19 @@ test("a kernel whose ready reply was lost is closed before its OPFS I/O Worker s
   expect(await rejection(fs.ready())).toMatchObject({ errno: Errno.EIO, succeeded: true });
   // Nothing is stopped yet: the kernel is live and its final sync needs the I/O Worker.
   expect(kernel.events).not.toContain("opfs:stop");
-  kernel.hold("dispose");
+  kernel.holdOpfsClose();
   const disposal = fs.dispose();
-  // The kernel has the shutdown request but has not answered: its I/O Worker stays up.
+  // The kernel is closing its disk over the I/O Worker: the page must keep that Worker up.
   expect(await settled(disposal, 200)).toBe(hung);
   expect(kernel.events).toContain("kernel:dispose");
   expect(kernel.events).not.toContain("opfs:stop");
-  kernel.release();
+  kernel.releaseOpfsClose();
   expect(await settled(disposal)).toBe("resolved");
   const order = kernel.events.filter((event) =>
-    ["kernel:dispose", "opfs:stop", "kernel:stop"].includes(event),
+    ["kernel:dispose", "opfs:stop", "kernel:opfs-retired", "kernel:stop"].includes(event),
   );
-  expect(order).toEqual(["kernel:dispose", "opfs:stop", "kernel:stop"]);
+  // The kernel retires the I/O Worker once its disk closed, then the page stops the kernel.
+  expect(order).toEqual(["kernel:dispose", "opfs:stop", "kernel:opfs-retired", "kernel:stop"]);
 });
 
 test("a kernel whose ready reply was lost and that exits silently during disposal settles it", async () => {
@@ -415,3 +443,68 @@ test("a kernel whose ready reply was lost and that exits silently during disposa
   expect(await settled(disposal)).toBe("resolved");
   expect(runtime.disposed).toBe(true);
 }, 30_000);
+
+/** The real kernel Worker stand-in, holding its exit lock as `exit-lock.ts` does. */
+function exitLockKernel(options: Parameters<typeof kernelWorkerClass>[0] = {}) {
+  const requests: string[] = [];
+  const exitLocks = new Map<string, () => void>();
+  const Kernel = kernelWorkerClass(options);
+  class ExitLockKernel extends Kernel {
+    override postMessage(message: KernelWorkerRequest | KernelExitLockMessage): void {
+      requests.push(message.type);
+      if (message.type === "releaseExitLock") return exitLocks.get(message.name)?.();
+      if (message.type !== "holdExitLock") return super.postMessage(message);
+      const released = Promise.withResolvers<void>();
+      exitLocks.set(message.name, released.resolve);
+      void navigator.locks.request(message.name, {}, () => released.promise);
+      const data = { type: "exit-lock", name: message.name, held: true };
+      queueMicrotask(() => this.onmessage?.(new MessageEvent("message", { data })));
+    }
+  }
+  return { Kernel: ExitLockKernel, requests };
+}
+
+test("open() never keeps a refused startup's exit watch, whatever its options carry", async () => {
+  const { locks } = withBrowserStorage();
+  const { Kernel } = exitLockKernel();
+  const worker = new Kernel() as unknown as Worker;
+  // A caller's options object that also carries the owner-only retention.
+  const options = { worker, retainExitWatch: true } as { readonly worker: Worker };
+  const refused = { mounts: [{ at: "/", type: "diskfs" as const, workspace: "w".repeat(2048) }] };
+  expect(await rejection(VfsWorkerHostClient.open(refused, options))).toBeInstanceOf(Error);
+  // The caller keeps the Worker and starts it again.
+  const client = await VfsWorkerHostClient.open(
+    { mounts: [{ at: "/", type: "tmpfs" }] },
+    { worker },
+  );
+  await client.dispose();
+  // Released exit locks leave the lock manager a few microtasks after their holder resolves.
+  await Bun.sleep(10);
+  expect((await locks.query()).held).toEqual([]);
+});
+
+test("a constructor aborted by its opening observer withdraws the exit watch of an unstoppable kernel", async () => {
+  const { locks } = withBrowserStorage();
+  const { mounts } = await secondMountFails();
+  const stuck = new Error("terminate failed");
+  const kernel = exitLockKernel({
+    onStop: () => {
+      throw stuck;
+    },
+  });
+  const opening = new Error("opening observer failed");
+  const construct = () =>
+    new SharedFilesystem(
+      { mounts, worker: () => new kernel.Kernel() as unknown as Worker },
+      (stage) => {
+        if (stage === "opening") throw opening;
+      },
+    );
+  expect(construct).toThrow(FilesystemStartupStopError);
+  // The refused startup settles with no owner left to observe it; the watch is withdrawn.
+  await Bun.sleep(50);
+  expect(kernel.requests).toContain("releaseExitLock");
+  expect(
+    (await locks.query()).held.filter(({ name }) => name.startsWith("waffle-vfs-kernel-exit-")),
+  ).toEqual([]);
+});
