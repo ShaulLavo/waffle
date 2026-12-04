@@ -448,9 +448,10 @@ function checkedBinding(value: unknown, resources: number): WorkerDescriptorBind
 
 function checkedEnv(value: unknown): Record<string, string> {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw malformed();
-  const env: Record<string, string> = {};
-  for (const [key, entry] of Object.entries(value)) env[key] = checkedString(entry);
-  return env;
+  // Defined, not assigned: an own `__proto__` key is a valid variable name.
+  return Object.fromEntries(
+    Object.entries(value).map(([key, entry]) => [key, checkedString(entry)]),
+  );
 }
 
 /** The requester is untrusted: accept only the documented shape, as a copy the owner owns. */

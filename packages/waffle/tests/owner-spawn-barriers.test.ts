@@ -375,6 +375,21 @@ test("R1 #7: a shadowed array method in the request cannot fail the spawn after 
   await expectSettled(f, slots);
 });
 
+test("R2 #5: an own `__proto__` environment entry reaches the child's launch request", async () => {
+  const f = fixture();
+  // The command API accepts any own string key; JSON.parse creates `__proto__` as one.
+  const env = JSON.parse('{"__proto__":"kept","PATH":"/bin"}') as Record<string, string>;
+  const pid = await f.client.spawnAsync(f.root.pid, { ...request, env });
+  await f.owner.admitted(pid);
+  const launched = f.owner.payloads.get(pid)!.request.env;
+  expect(Object.hasOwn(launched, "__proto__")).toBe(true);
+  expect(Object.entries(launched)).toEqual([
+    ["__proto__", "kept"],
+    ["PATH", "/bin"],
+  ]);
+  expect(Object.getPrototypeOf(launched)).toBe(Object.prototype);
+});
+
 test("R1 #7: a malformed fd mapping is refused before the owner retains the pipe end", async () => {
   const f = fixture();
   const slots = directorySlots(f.root.directory).length;
