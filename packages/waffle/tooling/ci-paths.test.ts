@@ -331,9 +331,8 @@ const consumerFilters = [
 test("relay image inputs stay out of unrelated consumer gates", () => {
   for (const path of [
     ".github/workflows/relay-image.yml",
-    "packages/waffle-relay/Dockerfile",
-    "packages/waffle-relay/.dockerignore",
-    "packages/waffle-relay/scripts/prepare-relay-image.ts",
+    "packages/waffle-relay/server/Dockerfile",
+    "packages/waffle-relay/scripts/stage-server.ts",
   ])
     for (const name of consumerFilters)
       expect(selected(name, path), `${name}: ${path}`).toBe(false);
@@ -1095,6 +1094,13 @@ test("relay-server checks, builds the candidate image once and runs the rows on 
   const matches = (path: string) =>
     patterns.some((pattern) => new Glob(String(pattern)).match(path));
   for (const path of [
+    ".github/workflows/relay-image.yml",
+    ".github/workflows/release.yml",
+    ".github/actions/relay-cargo-cache/action.yml",
+    "tools/ci-relay-oci.ts",
+    "packages/waffle-relay/server/Dockerfile",
+    "packages/waffle-relay/server/about.toml",
+    "packages/waffle-relay/scripts/stage-server.ts",
     "packages/waffle-relay/server/src/policy.rs",
     "packages/waffle-relay/server/Cargo.lock",
     "packages/waffle-relay/server/rust-toolchain.toml",
@@ -1145,11 +1151,13 @@ test("relay-server checks, builds the candidate image once and runs the rows on 
   );
   expect(producer?.if).toBe("steps.select.outputs.server == 'true'");
   const builds = serverSteps.filter((step) =>
-    /cargo build|build-server\.ts|docker buildx build/.test(String(step.run ?? "")),
+    /cargo build|build-server\.ts|stage-server\.ts|ci-relay-oci\.ts build/.test(
+      String(step.run ?? ""),
+    ),
   );
   expect(builds).toHaveLength(1);
   expect(builds[0]?.id).toBe("image");
-  expect(String(builds[0]?.run)).toContain("docker buildx build --load --platform linux/amd64");
+  expect(String(builds[0]?.run)).toContain('bun tools/ci-relay-oci.ts build "$out"');
   const rows = serverSteps.find((step) => step.name === "Conformance rows on the candidate image");
   expect(rows?.if).toBe("steps.select.outputs.server == 'true'");
   // The rows import the generated network module: the job restores the core job's exact-input
@@ -1167,10 +1175,20 @@ test("relay-server checks, builds the candidate image once and runs the rows on 
   expect(verify).toBeGreaterThan(serverSteps.indexOf(restored!));
   expect(verify).toBeLessThan(serverSteps.indexOf(rows!));
   expect(serverSteps[verify]?.if).toBe("steps.select.outputs.server == 'true'");
-  expect(record(rows?.env).WAFFLE_RELAY_SERVER_IMAGE).toBe("${{ steps.image.outputs.tag }}");
+  expect(record(rows?.env).WAFFLE_RELAY_SERVER_IMAGE).toBe("${{ steps.image.outputs.reference }}");
   expect(String(rows?.run)).toContain("conformance/rows");
+  const roundTrip = serverSteps.find(
+    (step) => step.name === "Prove candidate image digest round trip",
+  );
+  expect(serverSteps.indexOf(roundTrip!)).toBeGreaterThan(serverSteps.indexOf(rows!));
+  expect(roundTrip?.if).toBe(rows?.if);
+  expect(record(roundTrip?.env).DIGEST).toBe("${{ steps.image.outputs.digest }}");
+  expect(String(roundTrip?.run)).toContain('"$REGISTRY/waffle-relay-published@$DIGEST"');
+  expect(String(roundTrip?.run)).toContain(
+    'bun tools/ci-relay-oci.ts readback "$STAGE" "$reference"',
+  );
   const upload = serverSteps.find((step) => step.uses === "actions/upload-artifact@v4");
   expect(String(record(upload?.with).path)).toContain(
-    "${{ steps.image.outputs.dir }}/waffle-relay\n",
+    "${{ steps.image.outputs.dir }}/x86_64-unknown-linux-musl/waffle-relay\n",
   );
 });

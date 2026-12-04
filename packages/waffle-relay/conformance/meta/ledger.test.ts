@@ -92,7 +92,7 @@ export function needles(entry: Entry): string[] {
   if (entry.symbol) return [entry.symbol].concat(own);
   if (!entry.path) return own.slice();
   const relative = /^packages\/[^/]+\/(.+)$/.exec(entry.path)?.[1];
-  return [entry.path].concat(relative ? [relative] : [], own);
+  return [entry.path].concat(relative?.includes("/") ? [relative] : [], own);
 }
 
 test("ledger entries are well formed", () => {
@@ -238,6 +238,9 @@ test("retired entries are gone and unreferenced; pending entries still exist", (
 test("matchers are exact, lockfiles are scanned, and the check never scans itself", () => {
   // Synthetic entries and files: nothing here names a real retirement, so this test stays valid
   // after every slice.
+  expect(needles({ path: "packages/example/container", slice: "S1" })).toEqual([
+    "packages/example/container",
+  ]);
   expect(needles({ path: "packages/example/src/gone.ts", slice: "S1" })).toEqual([
     "packages/example/src/gone.ts",
     "src/gone.ts",

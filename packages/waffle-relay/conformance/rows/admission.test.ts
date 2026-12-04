@@ -1,9 +1,9 @@
 // Group 3 admission and gate A7: the unmodified default (16 concurrent per subject, 30 per minute)
-// and the checkpoint image's full limits (4 and 12, from container/relay.json) accept the expected
+// and the checkpoint's full limits (4 and 12) accept the expected
 // opens, refuse the next with a `limit` reply and one denial log entry without dialling the target,
 // and admit again after release.
 import { expect } from "bun:test";
-import { readFileSync } from "node:fs";
+import checkpointLimits from "../fixtures/checkpoint-limits.json" with { type: "json" };
 import { launch, type RunningServer } from "../launcher.ts";
 import type { Limits } from "../contract.ts";
 import { admissionLogMismatch, denialLogMismatch } from "../support/logs.ts";
@@ -15,12 +15,7 @@ import { open, type WireStream } from "../support/websocket.ts";
 const HOST = "relay.conformance.test";
 const destinationOf = { host: HOST, port: 9000 };
 
-const limitsOf = (path: string): Limits =>
-  JSON.parse(readFileSync(new URL(`../../${path}`, import.meta.url), "utf8")).tcp.limits;
-/** The checkpoint image's limits. The native image must ship the same ones. */
-const CHECKPOINT = limitsOf("container/relay.json");
-if (JSON.stringify(limitsOf("container/native/relay.json")) !== JSON.stringify(CHECKPOINT))
-  throw new Error("container/relay.json and container/native/relay.json limits differ");
+const CHECKPOINT: Limits = checkpointLimits;
 
 async function attempt(
   server: RunningServer,
