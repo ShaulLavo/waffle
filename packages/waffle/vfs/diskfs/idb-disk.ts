@@ -32,10 +32,11 @@ function describeField(value: unknown): string {
  * is CORRUPT_DISK, so damage is never reported as a format the caller may discard.
  */
 export function decodeEpochControl(raw: unknown): EpochControlRecord {
-  if (typeof raw !== "object" || raw === null) {
+  if (!isPlainRecord(raw)) {
     throw new CorruptDiskError("CORRUPT_DISK", "IndexedDB adapter control record is malformed");
   }
-  const { schema, epoch } = raw as Partial<Record<keyof EpochControlRecord, unknown>>;
+  const schema = ownField(raw, "schema");
+  const epoch = ownField(raw, "epoch");
   if (!Number.isSafeInteger(schema) || (schema as number) < ADAPTER_SCHEMA_V1) {
     throw new CorruptDiskError(
       "CORRUPT_DISK",
@@ -57,8 +58,24 @@ export function decodeEpochControl(raw: unknown): EpochControlRecord {
   return { schema, epoch: epoch as number };
 }
 
-/** The epoch the next owner records over `raw`, the stored control record or undefined. */
-function nextOwnerEpoch(raw: unknown): number {
+/** A record IndexedDB stored from an object literal: not an array, class instance or primitive. */
+function isPlainRecord(raw: unknown): raw is object {
+  if (typeof raw !== "object" || raw === null) return false;
+  const prototype: unknown = Object.getPrototypeOf(raw);
+  return prototype === Object.prototype || prototype === null;
+}
+
+/** `key` only as the record's own property; nothing inherited stands in for a stored field. */
+function ownField(record: object, key: keyof EpochControlRecord): unknown {
+  return Object.hasOwn(record, key) ? (record as Record<string, unknown>)[key] : undefined;
+}
+
+/**
+ * The epoch the next owner records over `raw`, the stored control record or undefined for a new
+ * volume. Every reader of the control record goes through here, so validation, classification
+ * and the overflow guard stay in one place.
+ */
+export function nextOwnerEpoch(raw: unknown): number {
   const previous = raw === undefined ? 0 : decodeEpochControl(raw).epoch;
   const next = previous + 1;
   if (!Number.isSafeInteger(next)) {

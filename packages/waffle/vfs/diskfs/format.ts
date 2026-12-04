@@ -11,6 +11,8 @@ export const BLOCKS_PER_EXTENT = EXTENT_SIZE / BLOCK_SIZE; // 2048
 export const NULL_PBN = 0xffff_ffff_ffff_ffffn;
 const MAX_EXTENT_ID = 0xffff_ffff;
 const MAX_COMMIT_SEQUENCE = 0xffff_ffff_ffff_fffen;
+/** One past the last version 1 PBN: 43 address bits. */
+const MAX_HIGH_WATER_MARK = 1n << 43n;
 
 export const LifecycleState = {
   ACTIVE: 1,
@@ -188,7 +190,22 @@ export function encodeSuperblockSlot(env: SuperblockEnvelope): Uint8Array {
  * Decode and CRC-verify a 4 KiB superblock slot BEFORE semantic version/feature/lifecycle checks
  * so selectSuperblock never silently bypasses a newer CRC-valid slot (Spec Section 6.1).
  */
-export function decodeSuperblockSlot(slot: Uint8Array): SuperblockEnvelope | undefined {
+/** A decoded slot with the reserved space the envelope fields leave out. */
+export interface DecodedSuperblock extends SuperblockEnvelope {
+  /** The reserved u32 at offset 92; zero in every version. */
+  readonly reservedWord: number;
+  /** Whether every byte from the end of the header to the CRC is zero. */
+  readonly paddingZero: boolean;
+}
+
+function isZeroRange(bytes: Uint8Array, start: number, end: number): boolean {
+  for (let i = start; i < end; i++) {
+    if (bytes[i] !== 0) return false;
+  }
+  return true;
+}
+
+export function decodeSuperblockSlot(slot: Uint8Array): DecodedSuperblock | undefined {
   if (slot.byteLength !== BLOCK_SIZE) return undefined;
   for (let i = 0; i < SUPERBLOCK_MAGIC.byteLength; i++) {
     if (slot[i] !== SUPERBLOCK_MAGIC[i]) return undefined;
@@ -216,6 +233,8 @@ export function decodeSuperblockSlot(slot: Uint8Array): SuperblockEnvelope | und
     roCompatFeatures: view.getUint32(80, true),
     incompatFeatures: view.getUint32(84, true),
     lifecycle: view.getUint32(88, true) as LifecycleCode,
+    reservedWord: view.getUint32(92, true),
+    paddingZero: isZeroRange(slot, headerLength, BLOCK_SIZE - 4),
   };
 }
 
@@ -227,12 +246,12 @@ export interface SelectedSuperblock {
 }
 
 function chooseNewerSlot(
-  s0: SuperblockEnvelope | undefined,
-  s1: SuperblockEnvelope | undefined,
+  s0: DecodedSuperblock | undefined,
+  s1: DecodedSuperblock | undefined,
 ): {
   readonly activeSlot: 0 | 1;
-  readonly chosen: SuperblockEnvelope;
-  readonly fallback: SuperblockEnvelope | undefined;
+  readonly chosen: DecodedSuperblock;
+  readonly fallback: DecodedSuperblock | undefined;
 } {
   if (!s0 && !s1) {
     throw new CorruptDiskError("CORRUPT_DISK", "Both superblock slots are invalid or torn");
@@ -241,6 +260,10 @@ function chooseNewerSlot(
   if (!s0 && s1) return { activeSlot: 1, chosen: s1, fallback: undefined };
   const a = s0!;
   const b = s1!;
+  // A slot naming another volume must not decide this volume's format, whichever is newer.
+  if (!bytesEqual(a.uuid, b.uuid)) {
+    throw new CorruptDiskError("CORRUPT_DISK", "Superblock slots name different volumes");
+  }
   if (a.commitSequence === b.commitSequence) {
     if (!envelopesEqual(a, b)) {
       throw new CorruptDiskError("CORRUPT_DISK", "Conflicting equal-sequence superblock slots");
@@ -277,12 +300,14 @@ export function selectSuperblock(
 }
 
 /**
- * Classify a CRC-valid superblock. Every stable envelope invariant is checked first and fails
- * CORRUPT_DISK; only a well-formed envelope whose sole difference is a newer major version,
- * incompatible feature bit or lifecycle code is UNSUPPORTED_FORMAT, which callers may discard.
+ * Classify a CRC-valid superblock. The whole fixed envelope, and for version 1 the whole version 1
+ * layout, is checked first and fails CORRUPT_DISK. Only a fully well-formed slot whose sole
+ * difference is a newer major version or an unknown incompatible feature is UNSUPPORTED_FORMAT,
+ * which callers may discard.
  */
-function validateSelectedEnvelope(env: SuperblockEnvelope, expectedUuid?: Uint8Array): void {
+function validateSelectedEnvelope(env: DecodedSuperblock, expectedUuid?: Uint8Array): void {
   validateStableEnvelope(env, expectedUuid);
+  if (env.majorVersion === FORMAT_MAJOR_V1) validateV1Layout(env);
   if (env.majorVersion !== FORMAT_MAJOR_V1) {
     throw new CorruptDiskError(
       "UNSUPPORTED_FORMAT",
@@ -295,20 +320,6 @@ function validateSelectedEnvelope(env: SuperblockEnvelope, expectedUuid?: Uint8A
       `Unsupported incompatible feature mask: 0x${env.incompatFeatures.toString(16)}`,
     );
   }
-  if (!isKnownLifecycle(env.lifecycle)) {
-    throw new CorruptDiskError(
-      "UNSUPPORTED_FORMAT",
-      `Unknown superblock lifecycle state: ${String(env.lifecycle)}`,
-    );
-  }
-  // Version 1 without unknown features fixes the geometry and the PBN layout.
-  if (env.blockSize !== BLOCK_SIZE || env.extentSize !== EXTENT_SIZE) {
-    throw new CorruptDiskError(
-      "CORRUPT_DISK",
-      `Version 1 superblock has foreign geometry: block=${env.blockSize}, extent=${env.extentSize}`,
-    );
-  }
-  if (env.lifecycle === LifecycleState.ACTIVE) unpackPbn(env.rootRef.pbn);
 }
 
 function isKnownLifecycle(lifecycle: number): boolean {
@@ -323,8 +334,8 @@ function isPowerOfTwo(value: number): boolean {
   return value > 0 && (value & (value - 1)) === 0;
 }
 
-/** Invariants every diskfs version keeps; a violation is damage, never a newer format. */
-function validateStableEnvelope(env: SuperblockEnvelope, expectedUuid?: Uint8Array): void {
+/** The fixed envelope every diskfs version keeps (Spec 6.1); a violation is damage. */
+function validateStableEnvelope(env: DecodedSuperblock, expectedUuid?: Uint8Array): void {
   if (isAllZeroBytes(env.uuid)) {
     throw new CorruptDiskError("CORRUPT_DISK", "Superblock UUID cannot be all-zero");
   }
@@ -333,6 +344,12 @@ function validateStableEnvelope(env: SuperblockEnvelope, expectedUuid?: Uint8Arr
   }
   if (env.majorVersion === 0) {
     throw new CorruptDiskError("CORRUPT_DISK", "Superblock major version 0 is reserved");
+  }
+  if (env.reservedWord !== 0 || !env.paddingZero) {
+    throw new CorruptDiskError("CORRUPT_DISK", "Superblock reserved space is not zero");
+  }
+  if (env.commitSequence > MAX_COMMIT_SEQUENCE) {
+    throw new CorruptDiskError("CORRUPT_DISK", "Superblock commit sequence is out of range");
   }
   if (
     !isPowerOfTwo(env.blockSize) ||
@@ -344,8 +361,11 @@ function validateStableEnvelope(env: SuperblockEnvelope, expectedUuid?: Uint8Arr
       `Malformed superblock geometry: block=${env.blockSize}, extent=${env.extentSize}`,
     );
   }
-  if ((env.lifecycle as number) === 0) {
-    throw new CorruptDiskError("CORRUPT_DISK", "Superblock lifecycle state 0 is reserved");
+  if (!isKnownLifecycle(env.lifecycle)) {
+    throw new CorruptDiskError(
+      "CORRUPT_DISK",
+      `Unassigned superblock lifecycle state: ${String(env.lifecycle)}`,
+    );
   }
   validateRootBounds(env);
 }
@@ -355,17 +375,39 @@ function validateRootBounds(env: SuperblockEnvelope): void {
     if (env.rootRef.pbn === NULL_PBN) {
       throw new CorruptDiskError("CORRUPT_DISK", "ACTIVE superblock has null root reference");
     }
+    if (env.rootRef.incarnation === 0n) {
+      throw new CorruptDiskError("CORRUPT_DISK", "ACTIVE superblock root incarnation is zero");
+    }
     if (env.rootRef.pbn >= env.highWaterMark) {
       throw new CorruptDiskError("CORRUPT_DISK", "ACTIVE superblock rootRef exceeds highWaterMark");
     }
     return;
   }
-  if (!isKnownLifecycle(env.lifecycle)) return;
   if (env.rootRef.pbn !== 0n || env.rootRef.incarnation !== 0n || env.rootRef.crc !== 0) {
     throw new CorruptDiskError(
       "CORRUPT_DISK",
       "Non-ACTIVE superblock must have zero root reference fields",
     );
+  }
+}
+
+/** The version 1 layout, whatever features the slot names: fixed header, geometry and PBNs. */
+function validateV1Layout(env: SuperblockEnvelope): void {
+  if (env.headerLength !== SUPERBLOCK_HEADER_LENGTH) {
+    throw new CorruptDiskError(
+      "CORRUPT_DISK",
+      `Version 1 superblock header length is ${env.headerLength}, not ${SUPERBLOCK_HEADER_LENGTH}`,
+    );
+  }
+  if (env.blockSize !== BLOCK_SIZE || env.extentSize !== EXTENT_SIZE) {
+    throw new CorruptDiskError(
+      "CORRUPT_DISK",
+      `Version 1 superblock has foreign geometry: block=${env.blockSize}, extent=${env.extentSize}`,
+    );
+  }
+  if (env.lifecycle === LifecycleState.ACTIVE) unpackPbn(env.rootRef.pbn);
+  if (env.highWaterMark > MAX_HIGH_WATER_MARK) {
+    throw new CorruptDiskError("CORRUPT_DISK", "Superblock highWaterMark exceeds the PBN space");
   }
 }
 

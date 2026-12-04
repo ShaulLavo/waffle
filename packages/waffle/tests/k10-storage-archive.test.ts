@@ -17,7 +17,7 @@ import {
 } from "../vfs/archive/format.js";
 import { Sha256Hasher } from "../vfs/diskfs/crc32.js";
 import { CorruptDiskError } from "../vfs/diskfs/format.js";
-import { decodeEpochControl } from "../vfs/diskfs/idb-disk.js";
+import { decodeEpochControl, nextOwnerEpoch } from "../vfs/diskfs/idb-disk.js";
 import { Errno } from "../vfs/errno.js";
 import {
   legacyOpfsDirectoryName,
@@ -109,6 +109,21 @@ describe("IndexedDB control schema reaches the page as UNSUPPORTED_FORMAT only w
       "Malformed IndexedDB adapter control schema: an object",
     ],
     [
+      "array holding the record's fields",
+      Object.assign([], { schema: 2, epoch: 1 }),
+      "IndexedDB adapter control record is malformed",
+    ],
+    [
+      "record whose fields are inherited",
+      Object.create({ schema: 2, epoch: 1 }) as object,
+      "IndexedDB adapter control record is malformed",
+    ],
+    [
+      "null-prototype record without an own schema",
+      Object.assign(Object.create(null) as object, { epoch: 1 }),
+      "Malformed IndexedDB adapter control schema: undefined",
+    ],
+    [
       "epoch object whose conversion throws",
       { schema: 1, epoch: { toString: 1 } },
       "Malformed IndexedDB adapter ownership epoch: an object",
@@ -124,6 +139,14 @@ describe("IndexedDB control schema reaches the page as UNSUPPORTED_FORMAT only w
       code: "UNSUPPORTED_FORMAT",
       message: "Unknown IndexedDB adapter control schema: 2",
     });
+  });
+
+  test("a new volume starts at epoch 1 and the last safe epoch cannot advance", () => {
+    expect(nextOwnerEpoch(undefined)).toBe(1);
+    expect(nextOwnerEpoch({ schema: 1, epoch: 41 })).toBe(42);
+    expect(() => nextOwnerEpoch({ schema: 1, epoch: Number.MAX_SAFE_INTEGER })).toThrow(
+      "IndexedDB adapter ownership epoch is exhausted",
+    );
   });
 
   test("the current schema decodes", () => {

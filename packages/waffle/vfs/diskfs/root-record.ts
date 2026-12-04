@@ -123,6 +123,10 @@ export function decodeRootRecord(page: Uint8Array, expected: PhysicalRef): RootR
   }
   // The magic, CRC, version and incarnation form the envelope every root record version keeps.
   const incarnation = view.getBigUint64(8, true);
+  // Root allocations start at a positive incarnation.
+  if (incarnation === 0n || expected.incarnation === 0n) {
+    throw new CorruptDiskError("CORRUPT_DISK", "Root record incarnation is zero");
+  }
   if (incarnation !== expected.incarnation) {
     throw new CorruptDiskError("CORRUPT_DISK", "Root record incarnation mismatch");
   }

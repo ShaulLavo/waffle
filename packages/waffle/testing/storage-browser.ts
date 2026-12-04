@@ -409,6 +409,11 @@ function controlRecordCases(): readonly WorkspaceCase[] {
       expectCorrupt("Malformed IndexedDB adapter ownership epoch: Infinity"),
     ],
     [
+      `an array control record as ${corrupt}`,
+      Object.assign([], { schema: 2, epoch: 1 }),
+      expectCorrupt("IndexedDB adapter control record is malformed"),
+    ],
+    [
       "a future control schema as UNSUPPORTED_FORMAT",
       { schema: 2, epoch: 1 },
       expectUnsupported("Unknown IndexedDB adapter control schema: 2"),
