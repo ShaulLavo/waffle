@@ -124,6 +124,36 @@ function looseRef(dir: string, ref: string, contents: string) {
   writeFileSync(join(dir, ".git", ref), contents);
 }
 
+/**
+ * `sides`, with every ref packed, then `packed-refs` rewritten by `edit`, which receives its
+ * text. By default, lookups, listing, creating, deleting and the commands that resolve a branch.
+ */
+function packedRecipe(
+  edit: (text: string) => string | Buffer,
+  commands: Recipe["commands"] = PACKED_COMMANDS,
+): Recipe {
+  return {
+    setup(git, dir) {
+      sides(git, dir);
+      git("pack-refs", "--all");
+      const path = join(dir, ".git/packed-refs");
+      writeFileSync(path, edit(readFileSync(path, "utf8")));
+    },
+    commands,
+  };
+}
+
+const PACKED_COMMANDS = [
+  ["rev-parse", "side1"],
+  ["rev-parse", "side2"],
+  ["checkout", "side1"],
+  ["checkout", "side2"],
+  ["merge", "side2"],
+  ["branch"],
+  ["branch", "fresh"],
+  ["branch", "-D", "side2"],
+];
+
 /** `line` is `base`, `one`, `two`, with a shallow boundary at `one` written as `shallow`
  * makes it from that commit's ID. */
 function shallowRecipe(shallow: (oid: string) => string): Recipe {
@@ -619,6 +649,65 @@ const recipes: Record<string, Recipe> = {
       ["checkout", "s5"],
     ],
   },
+  "a symbolic ref whose target is spelled like an object ID": {
+    setup(git, dir) {
+      sides(git, dir);
+      const one = git("rev-parse", "side1").trim();
+      const two = git("rev-parse", "side2").trim();
+      // A one-level ref named after side2's commit, pointing at side1's.
+      looseRef(dir, two, `${one}\n`);
+      looseRef(dir, "refs/heads/probe", `ref: ${two}\0\n`);
+      looseRef(dir, "refs/heads/plain", `ref: ${two}\n`);
+    },
+    commands: [
+      ["rev-parse", "probe"],
+      ["checkout", "probe"],
+      ["merge", "probe"],
+      ["rev-parse", "plain"],
+      ["checkout", "plain"],
+    ],
+  },
+  "a symbolic ref whose target is a short branch name": {
+    setup(git, dir) {
+      sides(git, dir);
+      looseRef(dir, "refs/heads/short", "ref: side1\0\n");
+      looseRef(dir, "refs/heads/bare", "ref: side2\n");
+    },
+    commands: [
+      ["rev-parse", "short"],
+      ["checkout", "short"],
+      ["branch", "fresh", "short"],
+      ["merge", "bare"],
+    ],
+  },
+  "packed-refs without a final newline": packedRecipe((text) => text.slice(0, -1)),
+  "packed-refs with a tab between object and name": packedRecipe((text) =>
+    text.replace(" refs/heads/side1\n", "\trefs/heads/side1\n"),
+  ),
+  "packed-refs with a comment after the header": packedRecipe((text) =>
+    text.replace("\n", "\n# comment\n"),
+  ),
+  // Native finds refs past the comment by binary search, but `checkout` dies after switching.
+  "packed-refs with a long comment after the header": packedRecipe(
+    (text) => text.replace("\n", "\n# a comment long enough to fill a whole packed-refs record\n"),
+    [["rev-parse", "side1"], ["rev-parse", "side2"], ["branch"], ["branch", "fresh"]],
+  ),
+  "unsorted packed-refs with a comment": packedRecipe((text) =>
+    text.replace(/^.*\n/u, "# pack-refs with: peeled\n# comment\n"),
+  ),
+  "packed-refs whose first line is another comment": packedRecipe((text) =>
+    text.replace(/^.*\n/u, "# hello\n"),
+  ),
+  "packed-refs with a CRLF line": packedRecipe((text) =>
+    text.replace(" refs/heads/side2\n", " refs/heads/side2\r\n"),
+  ),
+  "packed-refs with a raw byte in an unknown header trait": packedRecipe((text) =>
+    Buffer.concat([
+      Buffer.from(text.replace(/^(.*)\n/u, "$1")),
+      Buffer.from([0xff, 0x0a]),
+      Buffer.from(text.replace(/^.*\n/u, "")),
+    ]),
+  ),
   "checkout.defaultRemote choosing among remotes that have a branch": {
     setup(git, dir) {
       sides(git, dir);

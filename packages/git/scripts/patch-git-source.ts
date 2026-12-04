@@ -148,26 +148,239 @@ function looseRefTarget(contents) {
   return oid ? oid[0].toLowerCase() : text
 }
 
-// Waffle: packed-refs holds ref names, which must be valid UTF-8 like tree and index names.
-// The refusal names the first ref whose name is not.
-function decodePackedRefs(bytes) {
-  if (bytes === null) return null
-  try {
-    return strictGitPathDecoder.decode(bytes)
-  } catch (_) {
-    for (let start = 0; start < bytes.length; ) {
-      const newline = bytes.indexOf(10, start);
-      const end = newline === -1 ? bytes.length : newline;
-      const line = bytes.subarray(start, end);
-      start = end + 1;
-      try {
-        strictGitPathDecoder.decode(line);
-      } catch (_) {
-        throw invalidGitPathError(showRawGitPath(line.subarray(line.indexOf(32) + 1)))
-      }
-    }
-    throw invalidGitPathError(showRawGitPath(bytes))
+// Waffle: native check_refname_format with REFNAME_ALLOW_ONELEVEL (refs.c).
+function checkRefnameFormat(name) {
+  return (
+    name !== '' &&
+    name !== '@' &&
+    !/[~^:?*[\\]/.test(name) &&
+    !Array.from(name).some(character => {
+      const code = character.charCodeAt(0);
+      return code <= 32 || code === 127
+    }) &&
+    !name.includes('..') &&
+    !name.includes('@{') &&
+    !name.endsWith('.') &&
+    name.split('/').every(part => part && !part.startsWith('.') && !part.endsWith('.lock'))
+  )
+}
+
+// Waffle: native refname_is_safe (refs.c). A name that fails the format but stays inside refs/,
+// or is all capitals and underscores, is a broken ref rather than a fatal error.
+function refnameIsSafe(name) {
+  if (!name.startsWith('refs/')) return /^[A-Z_]+$/.test(name)
+  const rest = name.slice('refs/'.length);
+  return rest.split('/').every(part => part !== '' && part !== '.' && part !== '..')
+}
+
+// Waffle: a packed-refs file read as native refs/packed-backend.c reads it (Git v2.56.0).
+// The file may start with a '# pack-refs with:' header, whose unknown traits are ignored, and
+// must end in LF. Without the 'sorted' trait, its records are sorted first, and each line that
+// is not a peeled line must be long enough to hold one. A record is '<oid><space><name>', the
+// space any of Git's ASCII isspace and the object ID in either case, optionally followed by a
+// '^<oid>' peeled line. A lookup finds a name by binary search and reads only that record; a
+// listing reads every record from the first one at its prefix to the last, and fails on any
+// line that is not one. Waffle also refuses the file if any name is not valid UTF-8.
+function readPackedRefs(bytes, path) {
+  const snapshot = packedRefsSnapshot(bytes || new Uint8Array(), path);
+  return {
+    get: name => packedRefLookup(snapshot, name),
+    has: name => packedRefLookup(snapshot, name) !== undefined,
+    list: (prefix, includeBroken) => packedRefList(snapshot, prefix, includeBroken),
+    // The file without the named records, as native writes it, or null when none is there.
+    without(names) {
+      const records = packedRefList(snapshot, '', true);
+      const kept = records.filter(record => !names.includes(record.name));
+      if (kept.length === records.length) return null
+      const header = new TextEncoder().encode('# pack-refs with: peeled fully-peeled sorted \n');
+      const parts = [header].concat(kept.map(record => snapshot.bytes.subarray(record.start, record.end)));
+      return Buffer.concat(parts)
+    },
   }
+}
+
+function packedRefsSnapshot(bytes, path) {
+  const snapshot = { bytes, start: 0, path };
+  if (bytes.length === 0) return snapshot
+  let sorted = false;
+  if (bytes[0] === 0x23) {
+    const eol = bytes.indexOf(0x0a);
+    if (eol === -1) throw packedRefsLineError(bytes, 0, path)
+    const header = asciiAt(bytes, 0, eol);
+    if (!header.startsWith('# pack-refs with:')) throw packedRefsLineError(bytes, 0, path)
+    sorted = header.slice('# pack-refs with:'.length).split(' ').includes('sorted');
+    snapshot.start = eol + 1;
+  }
+  // verify_buffer_safe: the last record ends in LF and is long enough to hold an object ID.
+  const last = packedRecordStart(bytes, snapshot.start, bytes.length - 1);
+  if (snapshot.start < bytes.length && (bytes[bytes.length - 1] !== 0x0a || bytes.length - last < 42))
+    throw packedRefsLineError(bytes, last, path)
+  if (!sorted) sortPackedRecords(snapshot);
+  requirePackedNamesUtf8(snapshot);
+  return snapshot
+}
+
+// Waffle: native sort_snapshot. Each record keeps its peeled line.
+function sortPackedRecords(snapshot) {
+  const { bytes, path } = snapshot;
+  const records = [];
+  for (let pos = snapshot.start; pos < bytes.length; ) {
+    const eol = bytes.indexOf(0x0a, pos);
+    if (eol - pos < 42) throw packedRefsLineError(bytes, pos, path)
+    const end = bytes[eol + 1] === 0x5e ? bytes.indexOf(0x0a, eol + 1) + 1 : eol + 1;
+    records.push(bytes.subarray(pos, end));
+    pos = end;
+  }
+  records.sort((left, right) => compareRecordNames(left, 41, right, 41));
+  snapshot.bytes = Buffer.concat(records);
+  snapshot.start = 0;
+}
+
+// Waffle: every record's name must be valid UTF-8, as every tree and index name must.
+function requirePackedNamesUtf8(snapshot) {
+  const { bytes, path } = snapshot;
+  for (let pos = snapshot.start; pos < bytes.length; ) {
+    const eol = bytes.indexOf(0x0a, pos);
+    if (bytes[pos] !== 0x5e && eol - pos >= 42) decodePackedName(bytes.subarray(pos + 41, eol), path);
+    pos = eol + 1;
+  }
+}
+
+// Native cmp_packed_ref_records: compare two records' names, each ending at LF.
+function compareRecordNames(left, leftStart, right, rightStart) {
+  for (let i = 0; ; i++) {
+    const l = left[leftStart + i] ?? 0x0a;
+    const r = right[rightStart + i] ?? 0x0a;
+    if (l === 0x0a) return r === 0x0a ? 0 : -1
+    if (r === 0x0a) return 1
+    if (l !== r) return l < r ? -1 : 1
+  }
+}
+
+// Native cmp_record_to_refname: a record that only starts with name sorts after it.
+function compareRecordToName(bytes, start, name) {
+  for (let i = 0; ; i++) {
+    const byte = bytes[start + i] ?? 0x0a;
+    if (byte === 0x0a) return i < name.length ? -1 : 0
+    if (i === name.length) return 1
+    if (byte !== name[i]) return byte < name[i] ? -1 : 1
+  }
+}
+
+// Native find_start_of_record and find_end_of_record: a peeled line belongs to its record.
+function packedRecordStart(bytes, lo, p) {
+  while (p > lo && (bytes[p - 1] !== 0x0a || bytes[p] === 0x5e)) p--;
+  return p
+}
+
+function packedRecordEnd(bytes, p, hi) {
+  do p++;
+  while (p < hi && (bytes[p - 1] !== 0x0a || bytes[p] === 0x5e))
+  return p
+}
+
+// Native find_reference_location: the record named name, or where it would be.
+function findPackedRecord(snapshot, name, mustExist) {
+  const { bytes } = snapshot;
+  const wanted = new TextEncoder().encode(name);
+  let lo = snapshot.start;
+  let hi = bytes.length;
+  while (lo !== hi) {
+    const mid = lo + Math.floor((hi - lo) / 2);
+    const record = packedRecordStart(bytes, lo, mid);
+    const order = compareRecordToName(bytes, record + 41, wanted);
+    if (order === 0) return record
+    if (order < 0) lo = packedRecordEnd(bytes, mid, hi);
+    else hi = record;
+  }
+  return mustExist ? -1 : lo
+}
+
+// Native packed_read_raw_ref: the object the record named name holds, or undefined.
+function packedRefLookup(snapshot, name) {
+  const record = findPackedRecord(snapshot, name, true);
+  if (record === -1) return undefined
+  const oid = asciiAt(snapshot.bytes, record, 40);
+  if (!/^[0-9a-fA-F]{40}$/.test(oid)) throw packedRefsLineError(snapshot.bytes, record, snapshot.path)
+  return oid.toLowerCase()
+}
+
+// Native packed_ref_iterator with a prefix: every record from the first at the prefix through
+// the last that starts with it, each read as next_record reads it. Broken names are left out
+// unless includeBroken, as native DO_FOR_EACH_INCLUDE_BROKEN.
+function packedRefList(snapshot, prefix, includeBroken) {
+  const { bytes, path } = snapshot;
+  const refs = [];
+  const wanted = new TextEncoder().encode(prefix);
+  let pos = prefix ? findPackedRecord(snapshot, prefix, false) : snapshot.start;
+  while (pos < bytes.length) {
+    const record = packedRefRecord(bytes, pos, path);
+    pos = record.end;
+    const order = comparePrefix(bytes, record.start + 41, wanted);
+    if (order > 0) break
+    if (order === 0 && (includeBroken || !record.broken)) refs.push(record);
+  }
+  return refs
+}
+
+// Native compare_prefix: how a name's first bytes order against a prefix.
+function comparePrefix(bytes, start, prefix) {
+  for (let i = 0; i < prefix.length; i++) {
+    const byte = bytes[start + i];
+    if (byte !== prefix[i]) return byte < prefix[i] ? -1 : 1
+  }
+  return 0
+}
+
+// Waffle: one packed-refs record at pos, as native next_record reads it.
+function packedRefRecord(bytes, pos, path) {
+  const oid = asciiAt(bytes, pos, 40);
+  if (bytes.length - pos < 42 || !/^[0-9a-fA-F]{40}$/.test(oid) || !isGitSpace(bytes[pos + 40]))
+    throw packedRefsLineError(bytes, pos, path)
+  const eol = bytes.indexOf(0x0a, pos + 41);
+  if (eol === -1) throw packedRefsLineError(bytes, pos, path)
+  const raw = bytes.subarray(pos + 41, eol);
+  const nul = raw.indexOf(0);
+  if (nul !== -1)
+    throw new Error('packed refname contains embedded NULL: ' + decodePackedName(raw.subarray(0, nul), path))
+  const name = decodePackedName(raw, path);
+  const broken = !checkRefnameFormat(name);
+  if (broken && !refnameIsSafe(name)) throw new Error('packed refname is dangerous: ' + name)
+  const record = { name, oid: oid.toLowerCase(), peeled: undefined, broken, start: pos, end: eol + 1 };
+  if (bytes[record.end] !== 0x5e) return record
+  const peeled = asciiAt(bytes, record.end + 1, 40);
+  if (!/^[0-9a-fA-F]{40}$/.test(peeled) || bytes[record.end + 41] !== 0x0a)
+    throw packedRefsLineError(bytes, record.end, path)
+  record.peeled = peeled.toLowerCase();
+  record.end += 42;
+  return record
+}
+
+function decodePackedName(raw, path) {
+  try {
+    return strictGitPathDecoder.decode(raw)
+  } catch (_) {
+    throw invalidGitPathError(path + ': ' + showRawGitPath(raw))
+  }
+}
+
+// Git's ASCII isspace: space, tab, LF and CR.
+function isGitSpace(byte) {
+  return byte === 0x20 || byte === 0x09 || byte === 0x0a || byte === 0x0d
+}
+
+function asciiAt(bytes, start, length) {
+  return String.fromCharCode.apply(null, bytes.subarray(start, start + length))
+}
+
+// Waffle: native die_invalid_line and die_unterminated_line, showing at most 75 bytes.
+function packedRefsLineError(bytes, start, path) {
+  const eol = bytes.indexOf(0x0a, start);
+  const end = eol === -1 ? bytes.length : eol;
+  const line = new TextDecoder().decode(bytes.subarray(start, Math.min(end, start + 75)));
+  const shown = end - start < 80 ? line : line + '...';
+  const kind = eol === -1 ? 'unterminated line in ' : 'unexpected line in ';
+  return new Error(kind + path + ': ' + shown)
 }
 
 function invalidGitPathError(path) {
@@ -202,43 +415,69 @@ function parseBuffer(buffer) {
       files = [];`,
   },
   {
-    // packed-refs was read as lossy UTF-8, so a raw byte in a packed name became U+FFFD, and
-    // deleting another packed branch wrote that name back changed.
+    // packed-refs was read as lossy UTF-8 and parsed loosely, so a raw byte in a packed name
+    // became U+FFFD, and deleting another packed branch wrote that name back changed.
     pristine: `    let text = await acquireLock('packed-refs', async () =>
       fs.read(\`\${gitdir}/packed-refs\`, { encoding: 'utf8' })
     );
     const packed = GitPackedRefs.from(text);
-    const beforeSize = packed.refs.size;`,
-    patched: `    // Waffle: refuse a packed name that is not valid UTF-8 rather than rewrite it.
-    let text = await acquireLock('packed-refs', async () =>
-      decodePackedRefs(await fs.read(\`\${gitdir}/packed-refs\`))
-    );
-    const packed = GitPackedRefs.from(text);
-    const beforeSize = packed.refs.size;`,
+    const beforeSize = packed.refs.size;
+    for (const ref of refs) {
+      if (packed.refs.has(ref)) {
+        packed.delete(ref);
+      }
+    }
+    if (packed.refs.size < beforeSize) {
+      text = packed.toString();
+      await acquireLock('packed-refs', async () =>
+        fs.write(\`\${gitdir}/packed-refs\`, text, { encoding: 'utf8' })
+      );
+    }`,
+    patched: `    // Waffle: rewrite the file as native Git does; see readPackedRefs.
+    const packedPath = \`\${gitdir}/packed-refs\`;
+    await acquireLock('packed-refs', async () => {
+      const rewritten = readPackedRefs(await fs.read(packedPath), packedPath).without(refs);
+      if (rewritten) await fs.write(packedPath, rewritten);
+    });`,
   },
   {
     pristine: `  static async packedRefs({ fs, gitdir }) {
     const text = await acquireLock('packed-refs', async () =>
       fs.read(\`\${gitdir}/packed-refs\`, { encoding: 'utf8' })
-    );`,
+    );
+    const packed = GitPackedRefs.from(text);
+    return packed.refs
+  }`,
     patched: `  static async packedRefs({ fs, gitdir }) {
-    // Waffle: refuse a packed name that is not valid UTF-8; see decodePackedRefs.
-    const text = await acquireLock('packed-refs', async () =>
-      decodePackedRefs(await fs.read(\`\${gitdir}/packed-refs\`))
-    );`,
+    // Waffle: look refs up and list them as native Git does; see readPackedRefs.
+    const packedPath = \`\${gitdir}/packed-refs\`;
+    return acquireLock('packed-refs', async () =>
+      readPackedRefs(await fs.read(packedPath), packedPath)
+    )
+  }`,
   },
   {
-    // The parser trimmed the whole file with \`String#trim\`, which also strips U+2028 and
-    // U+2029, so a last packed ref named \`zz<U+2029>\` read as \`zz\` and replaced that
-    // branch's object: checkout attached HEAD to \`zz\` but installed the other tree. Native
-    // packed-refs lines end at LF and nothing else is stripped.
-    pristine: `      this.parsedConfig = text
-        .trim()
-        .split('\\n')`,
-    patched: `      // Waffle: drop only the final newline; a name may end in any other character.
-      this.parsedConfig = text
-        .replace(/\\n$/, '')
-        .split('\\n')`,
+    // Listing read every packed name and kept those that started with the directory's name.
+    // Native lists the records under the directory's prefix, and fails on a malformed one.
+    pristine: `    for (let key of packedMap.keys()) {
+      // filter by prefix
+      if (key.startsWith(filepath)) {
+        // remove prefix
+        key = key.replace(filepath + '/', '');
+        // Don't include duplicates; the loose files have precedence anyway
+        if (!files.includes(key)) {
+          files.push(key);
+        }
+      }
+    }`,
+    patched: `    // Waffle: list as native iteration does; see readPackedRefs.
+    for (const record of packedMap.list(filepath + '/')) {
+      const key = record.name.slice(filepath.length + 1);
+      // Don't include duplicates; the loose files have precedence anyway
+      if (!files.includes(key)) {
+        files.push(key);
+      }
+    }`,
   },
   {
     // Checkout descended into untracked directories it cannot change, reading them late.
@@ -333,27 +572,77 @@ const VARIABLE_LINE_REGEX = /^([A-Za-z][A-Za-z0-9-]*)(?:[ \\t]*=(.*))?$/s;`,
     // The loose-ref reader trimmed every Unicode space, so a symbolic ref to `tail<U+2029>`
     // resolved `tail`, and it required a space after `ref:`. Native `parse_loose_ref_contents`
     // strips trailing whitespace, and the whitespace after `ref:`, with Git's ASCII `isspace`:
-    // space, tab, LF and CR (refs/files-backend.c, ctype.c).
-    pristine: `    // Is it a ref pointer?
+    // space, tab, LF and CR (refs/files-backend.c, ctype.c). Upstream also passed a symbolic
+    // ref's target back through its revision lookup, so a target spelled like an object ID
+    // resolved as that object, and a short target expanded to `refs/heads/<target>`. Native
+    // `refs_resolve_ref_unsafe` reads the target as one exact ref name.
+    pristine: `    visited = new Set(),
+  }) {
+    if (depth !== undefined) {
+      depth--;
+      if (depth === -1) {
+        return ref
+      }
+    }
+
+    // Is it a ref pointer?
     if (ref.startsWith('ref: ')) {
       ref = ref.slice('ref: '.length);
-      return GitRefManager.resolve({ fs, gitdir, ref, depth, visited })`,
-    patched: `    // Is it a ref pointer?
+      return GitRefManager.resolve({ fs, gitdir, ref, depth, visited })
+    }
+    // Is it a complete and valid SHA?
+    if (ref.length === 40 && /[0-9a-f]{40}/.test(ref)) {
+      return ref
+    }
+    // We need to alternate between the file system and the packed-refs
+    const packedMap = await GitRefManager.packedRefs({ fs, gitdir });
+    // Look in all the proper paths, in this order
+    const allpaths = refpaths(ref).filter(p => !GIT_FILES.includes(p)); // exclude git system files (#709)`,
+    patched: `    visited = new Set(),
+    // Waffle: a symbolic ref's target is one exact ref name, never a revision to look up.
+    exact = false,
+  }) {
+    if (depth !== undefined) {
+      depth--;
+      if (depth === -1) {
+        return ref
+      }
+    }
+
+    // Is it a ref pointer?
     // Waffle: \`ref:\` then optional ASCII whitespace, as native Git reads it.
     if (ref.startsWith('ref:')) {
       ref = ref.slice('ref:'.length).replace(/^[\\t\\n\\r ]+/, '');
-      return GitRefManager.resolve({ fs, gitdir, ref, depth, visited })`,
+      return GitRefManager.resolve({ fs, gitdir, ref, depth, visited, exact: true })
+    }
+    // Is it a complete and valid SHA?
+    if (!exact && ref.length === 40 && /[0-9a-f]{40}/.test(ref)) {
+      return ref
+    }
+    // We need to alternate between the file system and the packed-refs
+    const packedMap = await GitRefManager.packedRefs({ fs, gitdir });
+    // Look in all the proper paths, in this order
+    // Waffle: an exact target names only itself, and only when it is a ref name.
+    const candidates = exact ? [ref].filter(checkRefnameFormat) : refpaths(ref);
+    const allpaths = candidates.filter(p => !GIT_FILES.includes(p)); // exclude git system files (#709)`,
   },
   {
-    pristine: `        return GitRefManager.resolve({
+    pristine: `        visited.add(ref);
+        return GitRefManager.resolve({
           fs,
           gitdir,
           ref: sha.trim(),`,
-    patched: `        return GitRefManager.resolve({
+    patched: `        visited.add(ref);
+        // Waffle: read the contents as native parse_loose_ref_contents does; see looseRefTarget.
+        // Contents that are neither an object ID nor a symbolic ref make the ref broken.
+        const target = looseRefTarget(sha);
+        if (!target.startsWith('ref:') && !/^[0-9a-f]{40}$/.test(target)) {
+          throw new NotFoundError(ref)
+        }
+        return GitRefManager.resolve({
           fs,
           gitdir,
-          // Waffle: read the contents as native parse_loose_ref_contents does; see looseRefTarget.
-          ref: looseRefTarget(sha),`,
+          ref: target,`,
   },
   {
     // The config reader trimmed each line with `String#trim`, so a value ending in U+2028 or
@@ -421,11 +710,13 @@ const SECTION_LINE_REGEX =
   },
 ];
 
-/** One upstream edit. `core` hunks exist only in the main entry, not in `managers`. */
+/** One upstream edit. `core` hunks exist only in the main entry, not in `managers`; a hunk
+ * with `files` exists only in those files. */
 interface SourceHunk {
   readonly pristine: string;
   readonly patched: string;
   readonly core?: boolean;
+  readonly files?: readonly string[];
 }
 
 /**
@@ -515,10 +806,30 @@ const racyHunks: SourceHunk[] = [
                   index.entriesMap.get(entry._fullpath)._verified = true;`,
   },
 ];
-const hunks = rawPathHunks.concat(racyHunks);
+/**
+ * Waffle's own ref lookups parse `packed-refs` and check ref names with the same functions as
+ * upstream's patched ref manager, so the two can never disagree. `managers` exports them.
+ */
+const exportHunks: SourceHunk[] = [
+  {
+    pristine:
+      "export { GitConfigManager, GitIgnoreManager, GitIndexManager, GitRefManager, GitRemoteHTTP, GitRemoteManager, GitShallowManager, GitStashManager };",
+    patched:
+      "export { GitConfigManager, GitIgnoreManager, GitIndexManager, GitRefManager, GitRemoteHTTP, GitRemoteManager, GitShallowManager, GitStashManager, checkRefnameFormat, readPackedRefs };",
+    files: ["managers/index.js"],
+  },
+  {
+    pristine: "exports.GitStashManager = GitStashManager;",
+    patched:
+      "exports.GitStashManager = GitStashManager;\nexports.checkRefnameFormat = checkRefnameFormat;\nexports.readPackedRefs = readPackedRefs;",
+    files: ["managers/index.cjs"],
+  },
+];
+const hunks = rawPathHunks.concat(racyHunks, exportHunks);
 
 /** How often a hunk's pristine text appears in a file: once where it applies, else never. */
 function hunkCount(file: string, hunk: SourceHunk) {
+  if (hunk.files) return hunk.files.includes(file) ? 1 : 0;
   if (file.startsWith("models/")) return 0;
   return hunk.core && file.startsWith("managers/") ? 0 : 1;
 }
