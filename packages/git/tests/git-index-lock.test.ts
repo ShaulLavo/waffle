@@ -3,11 +3,14 @@ import { execFileSync, spawn, spawnSync } from "node:child_process";
 import {
   cpSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   rmSync,
   statSync,
+  symlinkSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
@@ -408,7 +411,10 @@ test("a signal that ends the CLI removes the index lock and temporary index", as
       const exited = new Promise<NodeJS.Signals | null>((resolve) =>
         child.on("exit", (_, received) => resolve(received)),
       );
-      await new Promise((resolve) => child.stdout.once("data", resolve));
+      await new Promise((resolve, reject) => {
+        child.stdout.once("data", resolve);
+        child.once("exit", () => reject(new Error("the probe ended before it stalled")));
+      });
       const held = ["index.lock", "index.waffle-new"].map((name) => join(root, ".git", name));
       assert.deepEqual(held.map(existsSync), [true, true], "the probe stalled under the lock");
       child.kill(signal);
@@ -574,6 +580,36 @@ test("add takes the lock beside the index a .git file names", async () => {
     assert.equal(result.status, 0, result.stderr);
     assert.equal(native(work, ["ls-files"]), "f\n");
     assert.equal(existsSync(join(meta, "index.lock")), false);
+    writeFileSync(join(meta, "index.lock"), "");
+    const locked = await waffle(work, ["add", "f"]);
+    assert.equal(locked.status, 128);
+    assert.ok(locked.stderr.includes(`Unable to create '${meta}/index.lock': File exists.`));
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+/**
+ * A gitfile's path is resolved as given, so `../alias/../meta` leaves the directory `alias`
+ * links to, as native `read_gitfile` does. The lock sits beside the index upstream writes there.
+ */
+test("the lock sits beside the index when the gitfile's path passes through a symbolic link", async () => {
+  const scratch = realpathSync(mkdtempSync(join(tmpdir(), "waffle-git-lock-")));
+  try {
+    const work = join(scratch, "work");
+    const meta = join(scratch, "deep/meta");
+    mkdirSync(join(scratch, "deep/x"), { recursive: true });
+    symlinkSync(join(scratch, "deep/x"), join(scratch, "alias"));
+    execFileSync("git", ["init", "-q", "-b", "main", `--separate-git-dir=${meta}`, work], {
+      env: environment,
+    });
+    writeFileSync(join(work, ".git"), "gitdir: ../alias/../meta\n");
+    writeFileSync(join(work, "f"), "f\n");
+    const result = await waffle(work, ["add", "f"]);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(native(work, ["ls-files"]), "f\n");
+    assert.deepEqual(readdirSync(meta).filter((name) => name.startsWith("index.")), []);
+    assert.equal(existsSync(join(scratch, "meta")), false);
     writeFileSync(join(meta, "index.lock"), "");
     const locked = await waffle(work, ["add", "f"]);
     assert.equal(locked.status, 128);
