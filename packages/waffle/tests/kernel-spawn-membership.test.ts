@@ -110,12 +110,12 @@ test("PR924 #1: a session's last exit with no staged member visits no other reco
   const records = Reflect.get(processes, "processes") as Map<number, unknown>;
   const values = records.values.bind(records);
   let visited = 0;
-  records.values = function* () {
+  Reflect.set(records, "values", function* () {
     for (const record of values()) {
       visited++;
       yield record;
     }
-  };
+  });
   await processes.exitProcess(30);
   expect(processes.ptyManager.getPair(pty.id)!.sessionId).toBe(0);
   expect(visited).toBe(0);
