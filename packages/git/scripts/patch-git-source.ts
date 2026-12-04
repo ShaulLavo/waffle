@@ -197,6 +197,24 @@ function parseBuffer(buffer) {
 `,
     core: true,
   },
+  {
+    // The work-tree walker listed Git metadata as content: a forced walk did not ignore `.git`,
+    // and a separate gitdir inside the work tree was never ignored. Native `treat_path` (dir.c)
+    // skips every entry named `.git`.
+    pristine: `    const { fs, dir } = this;
+    const names = await fs.readdir(join(dir, filepath));
+    if (names === null) return null
+    return names.map(name => join(filepath, name))`,
+    patched: `    const { fs, dir, gitdir } = this;
+    const names = await fs.readdir(join(dir, filepath));
+    if (names === null) return null
+    // Waffle: Git metadata is never work-tree content, so no status, add, checkout or stash
+    // walk lists an entry named .git, nor the metadata directory wherever it lives.
+    return names
+      .filter(name => name !== '.git')
+      .map(name => join(filepath, name))
+      .filter(path => join(dir, path) !== join(gitdir))`,
+  },
 ];
 
 /** One upstream edit. `core` hunks exist only in the main entry, not in `managers`. */

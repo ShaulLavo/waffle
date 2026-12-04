@@ -87,7 +87,8 @@ export function pathspec(context: GitContext, path: string): string {
   const prefix = context.dir === "/" ? "/" : `${context.dir}/`;
   if (!resolved.startsWith(prefix)) throw new GitFailure(`'${path}' is outside the repository`);
   const relative = resolved.slice(prefix.length);
-  if (relative === ".git" || relative.startsWith(".git/"))
+  const metadata = (root: string) => resolved === root || resolved.startsWith(`${root}/`);
+  if (metadata(`${prefix}.git`) || metadata(context.gitdir))
     throw new GitFailure("cannot add Git metadata");
   if (/[*?[\]:]/.test(relative))
     throw new GitFailure("wildcard and magic pathspecs are unsupported", 129);
@@ -109,20 +110,36 @@ export async function text(fs: GitFilesystem, path: string): Promise<string> {
 /**
  * The metadata directory of the work tree at `dir`, as native `read_gitfile` finds it. `.git` is
  * either that directory or a file holding `gitdir: <path>`, which `git init --separate-git-dir`
- * writes; a relative path is relative to `dir`. Every metadata path comes from here, and the
- * context passes it to every upstream call.
+ * writes; a relative path is relative to `dir`. Like native, only trailing line ends are
+ * stripped, so `gitdir: meta ` names `meta `, and the target must look like a Git directory.
+ * Every metadata path comes from here, and the context passes it to every upstream call.
  */
 export async function findGitdir(fs: GitFilesystem, dir: string): Promise<string> {
   const dotgit = `${dir}/.git`;
   if (((await fs.promises.stat(dotgit)).mode & 0o170000) === 0o040000) return dotgit;
-  const line = String(await fs.promises.readFile(dotgit, "utf8")).replace(/\s+$/u, "");
-  if (!line.startsWith("gitdir: ")) throw new GitFailure(`invalid gitfile format: ${dotgit}`);
-  const gitdir = absolute(dir, line.slice("gitdir: ".length));
+  const contents = await text(fs, dotgit);
+  if (!contents.startsWith("gitdir: ")) throw new GitFailure(`invalid gitfile format: ${dotgit}`);
+  const path = contents.slice("gitdir: ".length).replace(/[\r\n]+$/u, "");
+  if (!path) throw new GitFailure(`no path in gitfile: ${dotgit}`);
+  const gitdir = absolute(dir, path);
   // A linked worktree's metadata shares refs and objects through `commondir`, which upstream
   // does not read; refuse it rather than show an empty repository.
   if (await exists(fs, `${gitdir}/commondir`))
     throw new GitFailure("linked worktrees are unsupported", 129);
+  if (!(await isGitDirectory(fs, gitdir)))
+    throw new GitFailure(`gitfile does not point to a valid repository: ${dotgit}`);
   return gitdir;
+}
+
+/**
+ * Native `is_git_directory`: `HEAD` is a symbolic ref into `refs/` or an object ID, and `objects`
+ * and `refs` exist.
+ */
+async function isGitDirectory(fs: GitFilesystem, gitdir: string) {
+  if (!(await exists(fs, `${gitdir}/objects`)) || !(await exists(fs, `${gitdir}/refs`)))
+    return false;
+  const head = await text(fs, `${gitdir}/HEAD`).catch(() => "");
+  return /^ref:\s*refs\//u.test(head) || /^[0-9a-f]{40}/iu.test(head);
 }
 
 export async function exists(fs: GitFilesystem, path: string): Promise<boolean> {
