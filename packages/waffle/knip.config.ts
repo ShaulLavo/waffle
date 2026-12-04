@@ -41,7 +41,7 @@ export default {
         "tooling/fixtures/page-runner-error-consumer.ts",
         // CI runs the package tests through the stall reporter, which preloads the progress marks.
         "tooling/test-stall/{reporter,supervisor,progress-preload}.ts",
-        "tooling/fixtures/stall-{hang,pass}.fixture.ts",
+        "tooling/fixtures/stall-{hang,pass,release}.fixture.ts",
         "tests/network-{failure,growth,resource}-control.ts",
         // Launched in a separate Bun process: OPFS handles reserve a process-wide budget.
         "tests/fixtures/opfs-{runtime-budget,takeover}-probe.ts",

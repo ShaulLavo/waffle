@@ -36,11 +36,14 @@ export interface OwnerHarnessOptions {
   readonly discard?: (token: unknown) => void;
   /**
    * Run the owner on its own Worker thread, so a guest client on this thread can use the
-   * blocking `spawn`; `settle` then waits for every launch it already committed. Barrier and
-   * kernel options need the in-process owner.
+   * blocking `spawn`; `settle` then waits for every launch it already committed. Await `ready()`
+   * before the first `channel()`. Barrier and kernel options need the in-process owner.
    */
   readonly thread?: boolean;
-  /** The threaded owner's hang cap (see `owner-watch.ts`); tests of the watchdog shorten it. */
+  /**
+   * The threaded owner's hang cap for one spawn request (see `owner-watch.ts`); tests of the
+   * watchdog shorten it. It never shortens the owner thread's start.
+   */
   readonly hangCap?: number;
   /** Test hook for the watchdog: the threaded owner holds each commit until it is probed. */
   readonly holdUntilProbe?: boolean;
@@ -143,7 +146,7 @@ export function createOwnerHarness(options: OwnerHarnessOptions) {
   /** Register `transport` as a guest image; the result goes into its client's options. */
   function channel(transport: WorkerProcessTransport): WorkerProcessOwner {
     // A guest may block on the owner only once its thread started; a failed start throws here.
-    owner.watch?.awaitStart(options.hangCap ?? OWNER_START_CAP_MS);
+    owner.watch?.requireStarted();
     const lane = allocateOwnerLane((length) => new SharedArrayBuffer(length));
     const { port1, port2 } = new MessageChannel();
     ports.push(port1, port2);
@@ -220,9 +223,17 @@ export function createOwnerHarness(options: OwnerHarnessOptions) {
     hang(): string | undefined {
       return owner.watch?.record();
     },
-    /** Resolves once a threaded owner's thread started; rejects with its start failure. */
+    /**
+     * Resolves once a threaded owner's thread started; rejects with its start failure. A
+     * threaded harness needs it before its first `channel()`: only a thread that is not blocked
+     * receives the owner Worker's error event.
+     */
     ready(): Promise<void> {
-      return owner.watch?.started(options.hangCap ?? OWNER_START_CAP_MS) ?? Promise.resolve();
+      return owner.watch?.started(OWNER_START_CAP_MS) ?? Promise.resolve();
+    },
+    /** How many times the watchdog judged a lane past the cap and left it alone. */
+    spared(): number {
+      return owner.watch?.spared() ?? 0;
     },
     /** The error that escaped the threaded owner, which faulted it. */
     ownerError(): string | undefined {

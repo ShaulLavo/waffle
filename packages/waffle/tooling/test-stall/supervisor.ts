@@ -7,11 +7,13 @@
  * with SIGKILL, notices the reporter is gone and tears the run down. A SIGKILL of this
  * supervisor itself is out of scope.
  *
- * Stall: no test started or ended for `WAFFLE_TEST_STALL_SECONDS` (default 300). It prints each
- * test process's file in flight at once, then every thread's state and native stack, collected
- * under one deadline that a signal also cuts short, and stops the run whether or not collection
- * succeeded; it exits 1. A SIGTERM or SIGINT stops the run and exits 143 or 130. Otherwise it
- * exits with `bun test`'s code.
+ * Stall: no test started or ended for `WAFFLE_TEST_STALL_SECONDS` (default 300). The run has
+ * failed from then on, even if the stalled test later finishes. It prints each test process's
+ * file in flight at once, then every thread's state and native stack, collected under one
+ * deadline that a signal or the run's end cuts short, and stops the run whether or not
+ * collection succeeded; it exits 1. The stack tools run as owned commands too, so none outlives
+ * the supervisor or holds its output open. A SIGTERM or SIGINT stops the run and exits 143 or
+ * 130, whatever else happened. Otherwise it exits with `bun test`'s code.
  */
 import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -37,22 +39,28 @@ const progress = join(scratch, "marks");
 writeFileSync(progress, "");
 
 const stop = new AbortController();
-let exit: number | undefined;
-const stopWith = (code: number) => {
-  exit ??= code;
+/** A signal's exit code, which wins over every other outcome. */
+let signalled: number | undefined;
+/** The supervisor failed the run itself: a declared stall, or a reporter that died. */
+let failed = false;
+const fail = () => {
+  failed = true;
   stop.abort();
 };
 for (const signal of ["SIGINT", "SIGTERM"] as const)
-  process.on(signal, () => stopWith(SIGNAL_EXIT[signal]));
+  process.on(signal, () => {
+    signalled ??= SIGNAL_EXIT[signal];
+    stop.abort();
+  });
 
 const tests = launch();
 let seen = 0;
-let stalled = false;
+let stacks = Promise.resolve();
 let since = performance.now();
 const timer = setInterval(() => {
   if (stop.signal.aborted) return;
-  if (!reporterAlive()) return stopWith(1);
-  if (stalled) return;
+  if (!reporterAlive()) return fail();
+  if (failed) return;
   const size = statSync(progress).size;
   const now = performance.now();
   if (size !== seen) {
@@ -61,12 +69,12 @@ const timer = setInterval(() => {
     return;
   }
   if (now - since < stallMs) return;
-  stalled = true;
+  failed = true;
   const quiet = Math.round((now - since) / 1000);
   console.error(
     [`\n[test-stall] no test started or ended for ${quiet} s.`].concat(inFlight()).join("\n"),
   );
-  void reportStacks();
+  stacks = reportStacks();
 }, POLL_MS);
 process.exitCode = await settle();
 
@@ -99,22 +107,23 @@ async function reportStacks(): Promise<void> {
     console.error(`[test-stall] stack collection failed: ${String(error)}`);
   } finally {
     console.error("[test-stall] stopping the test run.");
-    stopWith(1);
+    stop.abort();
   }
 }
 
 async function settle(): Promise<number> {
-  try {
-    const { exitCode } = await tests.result;
+  const [outcome] = await Promise.allSettled([tests.result]);
+  clearInterval(timer);
+  // The run is over: cut any stack collection short and wait until its tools retired.
+  stop.abort();
+  await stacks;
+  if (outcome.status === "fulfilled") {
     rmSync(scratch, { recursive: true, force: true });
-    return exit ?? exitCode;
-  } catch (error) {
-    if (!(error instanceof CommandCleanupError)) throw error;
-    console.error(`[test-stall] ${error.message}: ${scratch}`);
-    return 1;
-  } finally {
-    clearInterval(timer);
+    return signalled ?? (failed ? 1 : outcome.value.exitCode);
   }
+  if (!(outcome.reason instanceof CommandCleanupError)) throw outcome.reason;
+  console.error(`[test-stall] ${outcome.reason.message}: ${scratch}`);
+  return 1;
 }
 
 /** The reporter is this supervisor's parent until it dies; then the run has no one to report to. */
@@ -188,23 +197,21 @@ function withoutGdbNoise(stacks: string): string {
     .join("\n");
 }
 
-/** A tool's stdout, or undefined when it is missing; killed when `signal` aborts. */
+/**
+ * A tool's stdout, or undefined when it is missing or was stopped. It runs as an owned command:
+ * stopping it when `signal` aborts retires everything it started, and its output drains within
+ * a bound even if something else kept the pipe.
+ */
 async function capture(command: string[], signal: AbortSignal): Promise<string | undefined> {
   if (signal.aborted) return undefined;
-  let child: Bun.Subprocess<"ignore", "pipe", "ignore">;
+  let tool: OwnedCommand;
   try {
-    child = Bun.spawn(command, { stdin: "ignore", stdout: "pipe", stderr: "ignore" });
+    tool = startOwned(command, { output: "pipe", timeoutMs: STACKS_MS, signal });
   } catch {
     return undefined;
   }
-  const kill = () => child.kill("SIGKILL");
-  signal.addEventListener("abort", kill, { once: true });
-  try {
-    const [output] = await Promise.all([new Response(child.stdout).text(), child.exited]);
-    return output;
-  } finally {
-    signal.removeEventListener("abort", kill);
-  }
+  const { stdout, stopped } = await tool.result;
+  return stopped ? undefined : stdout;
 }
 
 function commandLine(pid: number): string {

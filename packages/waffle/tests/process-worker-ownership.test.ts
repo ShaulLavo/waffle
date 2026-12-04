@@ -171,7 +171,7 @@ function fakeCodec() {
     },
   };
 }
-function fixture(
+async function fixture(
   options: {
     capacity?: number;
     launch?(context: ProcessContext): ProcessHandle | Promise<ProcessHandle>;
@@ -238,6 +238,7 @@ function fixture(
     discard: (token) => codec.discard(token),
   });
   cleanups.push(() => owner.dispose());
+  await owner.ready();
   const client = (value: WorkerProcessTransport) => {
     const descriptors = new DescriptorTable();
     cleanups.push(() => descriptors.dispose());
@@ -280,7 +281,7 @@ test("worker spawn synchronously retains arbitrary bindings across lazy activati
   const loading = new Promise<ProcessSupervisor>((resolve) => {
     activate = resolve;
   });
-  const f = fixture({ activate: () => loading });
+  const f = await fixture({ activate: () => loading });
   const { fd, counts } = f.source(f.root.options.descriptors, "directory");
   const pid = f.root.spawn(1, request({ fds: [{ child: 19, parent: fd }] }));
   f.root.options.descriptors.close(fd);
@@ -305,7 +306,7 @@ test("worker spawn synchronously retains arbitrary bindings across lazy activati
 });
 
 test("the typed Worker field reaches the adapter as an owned copy, and only an object counts", async () => {
-  const f = fixture();
+  const f = await fixture();
   const worker: Record<string, unknown> = { resourceLimits: {} };
   const thread = f.root.spawn(1, request({ worker }));
   worker.resourceLimits = "changed after the synchronous spawn";
@@ -389,7 +390,7 @@ test("spawned pipe writers survive parent exit before the child worker starts", 
 });
 
 test("worker spawn validates both fd bindings within the signed WASM success range before exporting", async () => {
-  const f = fixture();
+  const f = await fixture();
   const table = f.root.options.descriptors;
   const { fd, counts } = f.source(table);
   for (const invalid of [0x80000000, 0xffffffff, -1, 1.5, NaN]) {
@@ -422,7 +423,7 @@ test("worker spawn validates both fd bindings within the signed WASM success ran
 });
 
 test("duplicate inherited bindings share one exported lifetime and one child description", async () => {
-  const f = fixture();
+  const f = await fixture();
   const { fd, counts } = f.source(f.root.options.descriptors);
   const alias = f.root.options.descriptors.dup(fd);
   const pid = f.root.spawn(
@@ -713,7 +714,7 @@ test("broker import and staged release failures finish admission with typed outc
 });
 
 test("fatal selection freezes resources synchronously but wait stays pending until broker revocation completes", async () => {
-  const f = fixture();
+  const f = await fixture();
   const { fd } = f.source(f.root.options.descriptors);
   const pid = f.root.spawn(1, request({ fds: [{ child: 1, parent: fd }] }));
   await f.flush();
@@ -732,7 +733,7 @@ test("fatal selection freezes resources synchronously but wait stays pending unt
 });
 
 test("handled and ignored signals preserve resource authority and share the disposition state", async () => {
-  const f = fixture();
+  const f = await fixture();
   const pid = f.root.spawn(1, request());
   await f.flush();
   await f.supervisor.start(pid);
@@ -752,7 +753,7 @@ test("handled and ignored signals preserve resource authority and share the disp
 });
 
 test("a kill before lazy activation prevents launch and releases all inherited endpoint refs", async () => {
-  const f = fixture();
+  const f = await fixture();
   const { fd, counts } = f.source(f.root.options.descriptors);
   const pid = f.root.spawn(1, request({ fds: [{ child: 8, parent: fd }] }));
   f.root.options.descriptors.close(fd);
@@ -766,7 +767,7 @@ test("a kill before lazy activation prevents launch and releases all inherited e
 });
 
 test("worker authority permits self and descendants but not sibling processes or unowned jobs", async () => {
-  const f = fixture();
+  const f = await fixture();
   const a = f.root.spawn(1, request()),
     b = f.root.spawn(1, request());
   await f.flush();
@@ -785,7 +786,7 @@ test("worker authority permits self and descendants but not sibling processes or
 });
 
 test("uncollected zombies retain bounded capacity and keep unique process identities", async () => {
-  const f = fixture({ capacity: 2 });
+  const f = await fixture({ capacity: 2 });
   const pid = f.root.spawn(1, request());
   await f.flush();
   await f.supervisor.start(pid);
@@ -796,7 +797,7 @@ test("uncollected zombies retain bounded capacity and keep unique process identi
 });
 
 test("a failed descriptor description sends nothing to the owner and reserves nothing", async () => {
-  const f = fixture();
+  const f = await fixture();
   const one = f.source(f.root.options.descriptors),
     two = f.source(f.root.options.descriptors);
   let exports = 0;
@@ -831,7 +832,7 @@ test("a failed descriptor description sends nothing to the owner and reserves no
 });
 
 test("spawn adapter data reaches the child and its spawned hook runs only after the owner commits", async () => {
-  const f = fixture();
+  const f = await fixture();
   const order: string[] = [];
   const client = new WorkerProcessClient({
     ...f.root.options,
@@ -853,7 +854,7 @@ test("spawn adapter data reaches the child and its spawned hook runs only after 
 });
 
 test("lazy activation failure releases transferred lifetimes before confirming EIO", async () => {
-  const f = fixture({
+  const f = await fixture({
     activate: async () => {
       throw new Error("chunk failed");
     },
@@ -872,7 +873,7 @@ test("lazy activation failure releases transferred lifetimes before confirming E
 });
 
 test("an admitted independent child survives its parent's exit before lazy activation", async () => {
-  const f = fixture();
+  const f = await fixture();
   const { fd, counts } = f.source(f.root.options.descriptors, "directory");
   const pid = f.root.spawn(1, request({ job: -1, fds: [{ child: 11, parent: fd }] }));
   f.root.options.descriptors.close(fd);
@@ -886,7 +887,7 @@ test("an admitted independent child survives its parent's exit before lazy activ
 });
 
 test("replayed and unpublished owner requests claim nothing and cannot replace the first child", async () => {
-  const f = fixture();
+  const f = await fixture();
   const { fd, counts } = f.source(f.root.options.descriptors);
   const channel = f.owner.channel(f.transport);
   const sent: unknown[] = [];
@@ -918,7 +919,7 @@ test("replayed and unpublished owner requests claim nothing and cannot replace t
 });
 
 test("an ordinary exit with a signal-shaped code remains ordinary after a late kill", async () => {
-  const f = fixture();
+  const f = await fixture();
   const pid = f.root.spawn(1, request());
   await f.flush();
   await f.supervisor.start(pid);
@@ -932,7 +933,7 @@ test("an ordinary exit with a signal-shaped code remains ordinary after a late k
 });
 
 test("worker job wait requires confirmed descendants and retains the directly-reaped leader outcome", async () => {
-  const f = fixture();
+  const f = await fixture();
   const leaderPid = f.root.spawn(1, request());
   await f.flush();
   const leader = f.client(f.broker.get(leaderPid)!);
@@ -963,7 +964,7 @@ test("worker job wait requires confirmed descendants and retains the directly-re
 });
 
 test("pump skips a shared job collected after listing and before its lifetime load", async () => {
-  const f = fixture();
+  const f = await fixture();
   const pid = f.root.spawn(1, request());
   await f.flush();
   const child = f.client(f.broker.get(pid)!);
@@ -996,7 +997,7 @@ test("worker process and job completion both await the host-work fence", async (
   const fence = new Promise<void>((resolve) => {
     finish = resolve;
   });
-  const f = fixture({ quiesce: () => fence });
+  const f = await fixture({ quiesce: () => fence });
   const pid = f.root.spawn(1, request());
   await f.flush();
   const child = f.client(f.broker.get(pid)!);
@@ -1028,7 +1029,7 @@ test("rejected worker admissions fence host work before publishing safe job comp
   const started = new Promise<void>((resolve) => {
     began = resolve;
   });
-  const f = fixture({
+  const f = await fixture({
     activate: async () => {
       throw new Error("chunk failed");
     },
@@ -1050,7 +1051,7 @@ test("rejected worker admissions fence host work before publishing safe job comp
 });
 
 test("worker job wait has retained owner ancestry and rejects siblings and unknown jobs", async () => {
-  const f = fixture();
+  const f = await fixture();
   const ownerPid = f.root.spawn(1, request()),
     siblingPid = f.root.spawn(1, request());
   await f.flush();
@@ -1077,7 +1078,7 @@ test("worker job wait has retained owner ancestry and rejects siblings and unkno
 });
 
 test("queued worker reap notices retain authority after their caller is itself reaped", async () => {
-  const f = fixture();
+  const f = await fixture();
   const ownerPid = f.root.spawn(1, request());
   await f.flush();
   const owner = f.client(f.broker.get(ownerPid)!);
@@ -1100,7 +1101,7 @@ test("queued worker reap notices retain authority after their caller is itself r
 });
 
 test("reaping one job keeps another directly reaped process collectable by its own notice", async () => {
-  const f = fixture();
+  const f = await fixture();
   const reapedPid = f.root.spawn(1, request()),
     claimedPid = f.root.spawn(1, request());
   await f.flush();
@@ -1119,7 +1120,7 @@ test("reaping one job keeps another directly reaped process collectable by its o
 });
 
 test("accepted separate-job spawns keep their descriptors after the parent job is reaped", async () => {
-  const f = fixture();
+  const f = await fixture();
   const ownerPid = f.root.spawn(1, request());
   await f.flush();
   const owner = f.client(f.broker.get(ownerPid)!);
@@ -1147,7 +1148,7 @@ test("accepted separate-job spawns keep their descriptors after the parent job i
 });
 
 test("worker job membership cannot reopen safely completed or reaped jobs", async () => {
-  const f = fixture();
+  const f = await fixture();
   const pid = f.root.spawn(1, request());
   await f.flush();
   const child = f.client(f.broker.get(pid)!);
@@ -1172,7 +1173,7 @@ test("worker job membership cannot reopen safely completed or reaped jobs", asyn
 });
 
 test("an owner refusal on directory exhaustion leaves the joined job's membership unchanged", async () => {
-  const f = fixture({ capacity: 1 });
+  const f = await fixture({ capacity: 1 });
   expectErrno(() => f.root.spawn(1, request({ job: f.root.job })), 6);
   await f.owner.settle();
   expect(f.owner.payloads.size).toBe(0);
@@ -1181,7 +1182,7 @@ test("an owner refusal on directory exhaustion leaves the joined job's membershi
 });
 
 test("failed leader imports retain host leader identity and outcome for queued job members", async () => {
-  const f = fixture();
+  const f = await fixture();
   const { fd } = f.source(f.root.options.descriptors, "directory");
   const leaderPid = f.root.spawn(1, request({ fds: [{ child: 19, parent: fd }] }));
   const job = f.root.jobOf(leaderPid);
@@ -1213,7 +1214,7 @@ test("failed leader imports retain host leader identity and outcome for queued j
 });
 
 test("guest job claims exclude host consumers until the broker acknowledges them", async () => {
-  const f = fixture();
+  const f = await fixture();
   const pid = f.root.spawn(1, request());
   await f.flush();
   const child = f.client(f.broker.get(pid)!);
@@ -1230,7 +1231,7 @@ test("guest job claims exclude host consumers until the broker acknowledges them
 
 test("guest claims racing after host readiness win before host metadata is consumed", async () => {
   let race: (() => void) | undefined;
-  const f = fixture({
+  const f = await fixture({
     beforeActivation(supervisor) {
       supervisor.registerJobReapClaim(() => {
         const claim = race;
@@ -1257,7 +1258,7 @@ test("guest claims racing after host readiness win before host metadata is consu
 });
 
 test("host job reap tombstones worker-visible processes synchronously", async () => {
-  const f = fixture();
+  const f = await fixture();
   const pid = f.root.spawn(1, request());
   await f.flush();
   const child = f.client(f.broker.get(pid)!);
@@ -1276,7 +1277,7 @@ test("host job reap tombstones worker-visible processes synchronously", async ()
 });
 
 test("failed synchronous worker transfers release inaccessible process and job reservations", async () => {
-  const f = fixture();
+  const f = await fixture();
   const { fd } = f.source(f.root.options.descriptors);
   const client = new WorkerProcessClient({
     ...f.root.options,
@@ -1301,7 +1302,7 @@ test("failed synchronous worker transfers release inaccessible process and job r
 
 test("shared job leader, owner and foreground survive reordered successful admissions", async () => {
   for (const selection of [0, -1]) {
-    const f = fixture();
+    const f = await fixture();
     const ownerPid = f.root.spawn(1, request({ job: -1 }));
     await f.flush();
     const owner = f.client(f.broker.get(ownerPid)!);
@@ -1344,7 +1345,7 @@ test("broker disposal preserves safe confirmation after listener cleanup without
   });
   let terminationStarted = false,
     physicallyTerminated = false;
-  const f = fixture({
+  const f = await fixture({
     quiesce: () => fence,
     terminate() {
       terminationStarted = true;
@@ -1393,7 +1394,7 @@ test("broker disposal remains unconfirmed when the host-work fence fails", async
   const fence = new Promise<void>((_resolve, reject) => {
     failFence = reject;
   });
-  const f = fixture({ quiesce: () => fence });
+  const f = await fixture({ quiesce: () => fence });
   const pid = f.root.spawn(1, request());
   await f.flush();
   const state = workerProcessState(f.broker.get(pid)!);
@@ -1409,7 +1410,7 @@ test("broker disposal remains unconfirmed when the host-work fence fails", async
 });
 
 test("more than three thousand same-job child lifetimes recycle bounded process slots", async () => {
-  const f = fixture({ capacity: 3 });
+  const f = await fixture({ capacity: 3 });
   for (let cycle = 0; cycle < 3101; cycle++) {
     const pid = f.root.spawn(1, request({ job: f.root.job }));
     await f.flush();
@@ -1427,7 +1428,7 @@ test("more than three thousand same-job child lifetimes recycle bounded process 
 }, 60_000);
 
 test("more than three thousand distinct job lifetimes recycle process and job slots", async () => {
-  const f = fixture({ capacity: 3 });
+  const f = await fixture({ capacity: 3 });
   for (let cycle = 0; cycle < 3101; cycle++) {
     const pid = f.root.spawn(1, request());
     const job = f.root.jobOf(pid);
@@ -1446,7 +1447,7 @@ test("more than three thousand distinct job lifetimes recycle process and job sl
 
 for (const hostOperation of ["wait", "reap", "childExited", "waitForExit"] as const) {
   test(`host ${hostOperation} rejects shared child collection before the Worker receipt`, async () => {
-    const f = fixture({ capacity: 2 });
+    const f = await fixture({ capacity: 2 });
     const pid = f.root.spawn(1, request({ job: f.root.job }));
     await f.flush();
     f.supervisor.exit(pid, 7);
@@ -1462,7 +1463,7 @@ for (const hostOperation of ["wait", "reap", "childExited", "waitForExit"] as co
 }
 
 test("a host consuming claim rejects a Worker that wins after host observation", async () => {
-  const f = fixture({ capacity: 2 });
+  const f = await fixture({ capacity: 2 });
   const pid = f.root.spawn(1, request({ job: f.root.job }));
   await f.flush();
   f.supervisor.exit(pid, 8);
@@ -1483,7 +1484,7 @@ test("a host consuming claim rejects a Worker that wins after host observation",
 });
 
 test("collected process and job controls fail immediately before their slots are reused", async () => {
-  const f = fixture({ capacity: 2 });
+  const f = await fixture({ capacity: 2 });
   const pid = f.root.spawn(1, request());
   await f.flush();
   const old = workerProcessState(f.broker.get(pid)!);
@@ -1516,7 +1517,7 @@ test("collected process and job controls fail immediately before their slots are
 });
 
 test("captured signals, outcomes and confirmation cells cannot write a reused process slot", async () => {
-  const f = fixture({ capacity: 2 });
+  const f = await fixture({ capacity: 2 });
   const oldPid = f.root.spawn(1, request({ job: f.root.job }));
   await f.flush();
   const oldTransport = f.broker.get(oldPid)!;
@@ -1629,7 +1630,7 @@ test("a job collector completes when an individual collector wins after its slot
 });
 
 test("a pending wait resolves its captured immutable result after another collector reuses the slot", async () => {
-  const f = fixture({ capacity: 2 });
+  const f = await fixture({ capacity: 2 });
   const pid = f.root.spawn(1, request({ job: f.root.job }));
   await f.flush();
   const transport = f.broker.get(pid)!;
@@ -1661,7 +1662,7 @@ test("a pending launch stops only its captured old handle while another slot is 
   const pending = new Promise<ProcessHandle>((resolve) => {
     finishLaunch = resolve;
   });
-  const f = fixture({
+  const f = await fixture({
     capacity: 3,
     launch() {
       if (first) {
@@ -1710,7 +1711,7 @@ test("a pending launch stops only its captured old handle while another slot is 
 test("host waits in an early exit observer return before native capacity is reusable", async () => {
   let pid = 0,
     replacement = 0;
-  const f = fixture({
+  const f = await fixture({
     capacity: 2,
     beforeActivation(supervisor) {
       supervisor.onChildExit((event) => {
@@ -1734,7 +1735,7 @@ test("host waits in an early exit observer return before native capacity is reus
 });
 
 test("numeric admitted identities cannot reuse collected rows but captured out-of-order admissions remain valid", async () => {
-  const f = fixture({ capacity: 3 });
+  const f = await fixture({ capacity: 3 });
   f.owner.hold();
   const earlier = f.root.spawn(1, request());
   const later = f.root.spawn(1, request());
@@ -1775,7 +1776,7 @@ test("numeric admitted identities cannot reuse collected rows but captured out-o
 
 for (const stopAt of ["seal", "job-retiring", "member-retiring", "member-freed"] as const) {
   test(`another host pump completes job retirement after collector stops at ${stopAt}`, async () => {
-    const f = fixture({ capacity: 4 });
+    const f = await fixture({ capacity: 4 });
     const leader = f.root.spawn(1, request());
     await f.flush();
     const leaderTransport = f.broker.get(leader)!,
@@ -1852,7 +1853,7 @@ for (const stopAt of ["seal", "job-retiring", "member-retiring", "member-freed"]
 }
 
 test("host metadata reconciles a consumed job without the worker's final reap notification", async () => {
-  const f = fixture({ capacity: 2 });
+  const f = await fixture({ capacity: 2 });
   const pid = f.root.spawn(1, request());
   await f.flush();
   const job = f.root.jobOf(pid);
@@ -1934,7 +1935,7 @@ test("job lookup skips a different job collected during its captured header read
 });
 
 test("process and job authorization follow a retiring ancestor before its forwarding scan", async () => {
-  const f = fixture({ capacity: 3 });
+  const f = await fixture({ capacity: 3 });
   const parent = f.root.spawn(1, request());
   await f.flush();
   const parentTransport = f.broker.get(parent)!,
@@ -1980,7 +1981,7 @@ test("process and job authorization follow a retiring ancestor before its forwar
 });
 
 test("collecting a captured completed member cannot interrupt signal delivery to live job members", async () => {
-  const f = fixture({ capacity: 3 });
+  const f = await fixture({ capacity: 3 });
   const old = f.root.spawn(1, request({ job: f.root.job }));
   const live = f.root.spawn(1, request({ job: f.root.job }));
   await f.flush();
@@ -2085,7 +2086,7 @@ test("job recovery after partial freeing preserves internal-chain forwarding des
 
 test("an internal readiness SRCH race cannot skip physical termination or orphan collection", async () => {
   let terminated = 0;
-  const f = fixture({
+  const f = await fixture({
     capacity: 3,
     terminate() {
       terminated++;
@@ -2111,7 +2112,7 @@ test("an internal readiness SRCH race cannot skip physical termination or orphan
 });
 
 test("host collective signaling ignores collection between its retained-record check and outcome snapshot", async () => {
-  const f = fixture({ capacity: 3 });
+  const f = await fixture({ capacity: 3 });
   const leader = f.root.spawn(1, request());
   await f.flush();
   const job = f.root.jobOf(leader);
@@ -2154,7 +2155,7 @@ test("host collective signaling ignores collection between its retained-record c
 
 test("supervisor disposal skips unacknowledged collected records and still stops live members", async () => {
   let terminated = 0;
-  const f = fixture({
+  const f = await fixture({
     capacity: 3,
     terminate() {
       terminated++;
@@ -2335,7 +2336,7 @@ test("a new job stays private when its leader's full process-slot scan races a p
 });
 
 test("a successfully published new job is joinable with its original leader and typed outcome", async () => {
-  const f = fixture({ capacity: 3 });
+  const f = await fixture({ capacity: 3 });
   const leader = f.root.spawn(1, request());
   await f.flush();
   const job = f.root.jobOf(leader);
@@ -2408,7 +2409,7 @@ for (const joining of [false, true]) {
 
 for (const completion of ["exit", "kill"] as const) {
   test(`worker wait collects direct child but wait_job retains a live grandchild until ${completion}`, async () => {
-    const f = fixture({ capacity: 3 });
+    const f = await fixture({ capacity: 3 });
     const memory = new WebAssembly.Memory({ initial: 1 });
     const abi = new ProcessABI({
       processIdentity: f.root.processIdentity,
@@ -2452,7 +2453,7 @@ for (const completion of ["exit", "kill"] as const) {
 }
 
 test("worker child polling is observational and the consuming wait releases capacity before its receipt", async () => {
-  const f = fixture({ capacity: 2 });
+  const f = await fixture({ capacity: 2 });
   const memory = new WebAssembly.Memory({ initial: 1 });
   const abi = new ProcessABI({
     processIdentity: f.root.processIdentity,
@@ -2485,7 +2486,7 @@ test("worker child polling is observational and the consuming wait releases capa
 });
 
 test("failed executable spawns release their slots through individual waits beyond directory capacity", async () => {
-  const f = fixture({ capacity: 2 });
+  const f = await fixture({ capacity: 2 });
   for (let iteration = 0; iteration < 32; iteration++) {
     const pid = f.root.spawn(f.root.pid, request({ executable: "missing", job: f.root.job }));
     await f.flush();
@@ -2674,7 +2675,7 @@ for (const phase of ["before disposal", "after disposal", "failed fence"] as con
 for (const ordering of ["before-claim", "after-claim", "helper-header"] as const)
   for (const recycle of [false, true]) {
     test(`wait_job preserves its claim result when a helper retires ${ordering}${recycle ? " and recycles the slot" : ""}`, async () => {
-      const f = fixture({ capacity: 2 });
+      const f = await fixture({ capacity: 2 });
       const memory = new WebAssembly.Memory({ initial: 1 });
       const abi = new ProcessABI({
         processIdentity: f.root.processIdentity,
@@ -2770,7 +2771,7 @@ for (const [snapshot, field, selectedRead] of [
   ["collection-readiness", "pending", 3],
 ] as const) {
   test(`a competing collector during the ${snapshot} snapshot reports ECHILD`, async () => {
-    const f = fixture({ capacity: 2 });
+    const f = await fixture({ capacity: 2 });
     const pid = f.root.spawn(1, request());
     await f.flush();
     const state = workerProcessState(f.broker.get(pid)!);
@@ -2804,7 +2805,7 @@ for (const [snapshot, field, selectedRead] of [
 }
 
 test("a sealed pending job reports ECHILD while its header remains live", async () => {
-  const f = fixture({ capacity: 2 });
+  const f = await fixture({ capacity: 2 });
   const memory = new WebAssembly.Memory({ initial: 1 });
   const view = new DataView(memory.buffer);
   view.setInt32(64, -99, true);
@@ -2865,7 +2866,7 @@ for (const boundary of ["load", "compareExchange"] as const) {
   test(`failed-start retirement tolerates a public job reap racing its ${boundary}`, async () => {
     const launch = Promise.withResolvers<ProcessHandle>();
     const errors: unknown[] = [];
-    const f = fixture({
+    const f = await fixture({
       capacity: 3,
       launch: () => launch.promise,
       onError: (error) => errors.push(error),
@@ -2928,7 +2929,10 @@ for (const boundary of ["load", "compareExchange"] as const) {
 test("retirement publication preserves physical-stop debt and failure", async () => {
   const stopping = Promise.withResolvers<void>();
   const errors: unknown[] = [];
-  const f = fixture({ terminate: () => stopping.promise, onError: (error) => errors.push(error) });
+  const f = await fixture({
+    terminate: () => stopping.promise,
+    onError: (error) => errors.push(error),
+  });
   const pid = f.root.spawn(1, request());
   await f.flush();
   await f.supervisor.start(pid);
@@ -2951,7 +2955,7 @@ test("a late handle acquired after cancellation remains retirement debt until ph
   const stopping = Promise.withResolvers<void>();
   const launched = Promise.withResolvers<void>();
   let stops = 0;
-  const f = fixture({
+  const f = await fixture({
     launch() {
       launched.resolve();
       return admission.promise;
@@ -2988,7 +2992,7 @@ test("a late handle acquired after cancellation remains retirement debt until ph
 test("retirement publication reports SRCH while its captured job remains live", async () => {
   const launch = Promise.withResolvers<ProcessHandle>();
   const errors: unknown[] = [];
-  const f = fixture({ launch: () => launch.promise, onError: (error) => errors.push(error) });
+  const f = await fixture({ launch: () => launch.promise, onError: (error) => errors.push(error) });
   const pid = f.root.spawn(1, request());
   await f.flush();
   const state = workerProcessState(f.broker.get(pid)!);

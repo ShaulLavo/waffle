@@ -9,11 +9,17 @@ import {
   type WorkerProcessTransport,
 } from "../proc/worker-client.ts";
 import { fixtureSpawnRequest } from "./fixtures/spawn-request.ts";
-import { createOwnerCommits } from "./owner-harness.js";
-import { watchdogRunning } from "./owner-watch.js";
+import { createOwnerCommits, type OwnerHarness } from "./owner-harness.js";
+import { readRecord } from "./owner-record.js";
+import { OWNER_PROGRESS, watchdogRunning, type OwnerWatchMessage } from "./owner-watch.js";
 
-/** Short enough to keep the test quick; the watchdog polls each second. */
+/**
+ * The spawn hang cap these tests give the watchdog: short enough to keep them quick (it polls
+ * each second). It applies to one spawn request only; the owner thread's start keeps its own.
+ */
 const HANG_CAP = 300;
+/** A hang cap on waiting for the watchdog, not a timing assertion. */
+const SETTLE_MS = 20_000;
 
 const codec = {
   export(): never {
@@ -25,6 +31,20 @@ const codec = {
   discard() {},
 };
 
+/** Wait, up to the hang cap, until the watchdog judged a lane past the cap and left it alone. */
+async function untilSpared(owner: OwnerHarness): Promise<void> {
+  const capped = Date.now() + SETTLE_MS;
+  while (!owner.spared() && Date.now() < capped) await Bun.sleep(20);
+  expect(owner.spared()).toBeGreaterThan(0);
+}
+
+/** A threaded harness whose owner thread started, as every threaded call site awaits. */
+async function started(...args: Parameters<typeof createOwnerCommits>): Promise<OwnerHarness> {
+  const owner = createOwnerCommits(...args);
+  await owner.ready();
+  return owner;
+}
+
 function parentClient(root: WorkerProcessTransport, processOwner: WorkerProcessOwner) {
   return new WorkerProcessClient({
     transport: root,
@@ -35,9 +55,9 @@ function parentClient(root: WorkerProcessTransport, processOwner: WorkerProcessO
   });
 }
 
-test("a blocking spawn the owner never receives fails with the watchdog's record", () => {
+test("a blocking spawn the owner never receives fails with the watchdog's record", async () => {
   const root = createWorkerProcessTransport({ pid: 1, job: 1, capacity: 3 });
-  const owner = createOwnerCommits(root, { thread: true, hangCap: HANG_CAP });
+  const owner = await started(root, { thread: true, hangCap: HANG_CAP });
   const channel = owner.channel(root);
   // The request goes to a port nobody reads, as if the owner never received it.
   const lost = new MessageChannel();
@@ -63,12 +83,12 @@ test("a blocking spawn the owner never receives fails with the watchdog's record
 
 test("the watchdog leaves an answered spawn alone after the cap passes", async () => {
   const root = createWorkerProcessTransport({ pid: 1, job: 1, capacity: 3 });
-  const owner = createOwnerCommits(root, { thread: true, hangCap: HANG_CAP });
+  const owner = await started(root, { thread: true, hangCap: HANG_CAP });
   const parent = parentClient(root, owner.channel(root));
   const pid = parent.spawn(1, fixtureSpawnRequest());
   expect(pid).toBeGreaterThan(0);
-  // Two watchdog polls past the cap: a finished lane never counts as a hang.
-  await Bun.sleep(HANG_CAP + 2500);
+  // The watchdog acknowledges the finished lane once the cap passed: never a hang.
+  await untilSpared(owner);
   expect(owner.hang()).toBeUndefined();
   owner.dispose();
 }, 30_000);
@@ -77,7 +97,7 @@ test("a spawn the owner finishes while the watchdog probes it is never faulted",
   const root = createWorkerProcessTransport({ pid: 1, job: 1, capacity: 3 });
   // The owner holds the claimed spawn until the watchdog probes, then finishes it before it
   // answers: the watchdog decides after the guest already read the child's pid.
-  const owner = createOwnerCommits(root, {
+  const owner = await started(root, {
     thread: true,
     hangCap: HANG_CAP,
     holdUntilProbe: true,
@@ -85,19 +105,20 @@ test("a spawn the owner finishes while the watchdog probes it is never faulted",
   const parent = parentClient(root, owner.channel(root));
   const pid = parent.spawn(1, fixtureSpawnRequest());
   expect(pid).toBeGreaterThan(0);
-  // Two watchdog polls past its verdict: it must not have recorded a hang or faulted.
-  await Bun.sleep(HANG_CAP + 2500);
+  // The verdict lost to the owner's completion; once the watchdog acknowledges that, it must
+  // not have recorded a hang or faulted.
+  await untilSpared(owner);
   expect(owner.hang()).toBeUndefined();
   expect(Atomics.load(new Int32Array(owner.fault), 0)).toBe(0);
   owner.dispose();
 }, 30_000);
 
-test("an error that escapes the owner thread fails the harness's teardown with it", () => {
+test("an error that escapes the owner thread fails the harness's teardown with it", async () => {
   const root = createWorkerProcessTransport({ pid: 1, job: 1, capacity: 3 });
   const identity = root.identity;
   // The owner reads a malformed identity buffer; the guest's own transport stays valid.
   root.identity = new SharedArrayBuffer(4);
-  const owner = createOwnerCommits(root, { thread: true });
+  const owner = await started(root, { thread: true });
   root.identity = identity;
   const parent = parentClient(root, owner.channel(root));
   let failure: unknown;
@@ -148,28 +169,115 @@ test("a claimed request cancelled before the owner completes it never reads as f
 
 const failing = new URL("./fixtures/owner-harness-failing.ts", import.meta.url);
 
-test("an owner service that fails to load fails the first channel with its error", () => {
+test("an owner service that fails to load fails the start and every channel with its error", async () => {
   const root = createWorkerProcessTransport({ pid: 1, job: 1, capacity: 3 });
   const owner = createOwnerCommits(root, { thread: true, ownerModule: failing });
   // Before any guest could block on the owner: the start failure, not a hang.
-  expect(() => owner.channel(root)).toThrow("named owner start failure");
-  expect(() => owner.dispose()).toThrow("named owner start failure");
-}, 30_000);
-
-test("an owner Worker that fails before its watch setup rejects its start with the error", async () => {
-  const root = createWorkerProcessTransport({ pid: 1, job: 1, capacity: 3 });
-  // A short cap: without the Worker's error, the start would only time out.
-  const owner = createOwnerCommits(root, { thread: true, ownerWorker: failing, hangCap: 2000 });
   await expect(owner.ready()).rejects.toThrow("named owner start failure");
   expect(() => owner.channel(root)).toThrow("named owner start failure");
   expect(() => owner.dispose()).toThrow("named owner start failure");
+}, 90_000);
+
+test("an owner Worker that fails before its watch setup rejects its start with the error", async () => {
+  const root = createWorkerProcessTransport({ pid: 1, job: 1, capacity: 3 });
+  const owner = createOwnerCommits(root, { thread: true, ownerWorker: failing });
+  await expect(owner.ready()).rejects.toThrow("named owner start failure");
+  expect(() => owner.channel(root)).toThrow("named owner start failure");
+  expect(() => owner.dispose()).toThrow("named owner start failure");
+}, 90_000);
+
+test("a channel before the owner thread started refuses at once, and the start still reports its failure", async () => {
+  const root = createWorkerProcessTransport({ pid: 1, job: 1, capacity: 3 });
+  const owner = createOwnerCommits(root, { thread: true, ownerWorker: failing });
+  // Blocking here would keep this thread from receiving the Worker's error event.
+  expect(() => owner.channel(root)).toThrow("await the owner harness's ready()");
+  await expect(owner.ready()).rejects.toThrow("named owner start failure");
+  expect(() => owner.dispose()).toThrow("named owner start failure");
+}, 90_000);
+
+test("a lane registered after the watchdog faulted the harness wakes its directory at once", async () => {
+  const watchdog = new Worker(new URL("./fixtures/owner-watchdog-worker.ts", import.meta.url), {
+    type: "module",
+  });
+  const probe = new MessageChannel();
+  // The verdict already faulted the harness and woke the directories it knew of.
+  const fault = new SharedArrayBuffer(4);
+  Atomics.store(new Int32Array(fault), 0, 1);
+  const late = createWorkerProcessTransport({ pid: 1, job: 1, capacity: 3 });
+  const wake = new Int32Array(late.directory, 4, 1);
+  const before = Atomics.load(wake, 0);
+  const watch: OwnerWatchMessage = {
+    type: "watch",
+    id: 1,
+    deadline: 60_000,
+    fault,
+    progress: new SharedArrayBuffer(4 * (Object.keys(OWNER_PROGRESS).length + 1)),
+    record: new SharedArrayBuffer(64),
+    probe: probe.port1,
+  };
+  try {
+    watchdog.postMessage(watch, [probe.port1]);
+    const lane = allocateOwnerLane((length) => new SharedArrayBuffer(length));
+    const registration: OwnerWatchMessage = {
+      type: "lane",
+      id: 1,
+      lane,
+      directory: late.directory,
+      label: "late image",
+    };
+    watchdog.postMessage(registration);
+    const capped = Date.now() + SETTLE_MS;
+    while (Atomics.load(wake, 0) === before && Date.now() < capped) await Bun.sleep(20);
+    expect(Atomics.load(wake, 0)).not.toBe(before);
+  } finally {
+    watchdog.terminate();
+    probe.port2.close();
+  }
 }, 30_000);
+
+test("racing writers publish one whole first error, and only its writer reports the win", async () => {
+  const rounds = 500;
+  const records = Array.from({ length: rounds }, () => new SharedArrayBuffer(4096));
+  const arrivals = new SharedArrayBuffer(4 * rounds);
+  // Different lengths and bytes, so an overwrite or a torn copy cannot pass for either.
+  const texts = ["a".repeat(4000), "b".repeat(100)];
+  const wins = texts.map(() => new SharedArrayBuffer(4 * rounds));
+  const writers = texts.map(
+    () =>
+      new Worker(new URL("./fixtures/record-writer-worker.ts", import.meta.url), {
+        type: "module",
+      }),
+  );
+  try {
+    await Promise.all(
+      writers.map(
+        (writer, index) =>
+          new Promise((resolve) => {
+            writer.onmessage = resolve;
+            writer.postMessage({ records, arrivals, won: wins[index], text: texts[index] });
+          }),
+      ),
+    );
+  } finally {
+    for (const writer of writers) writer.terminate();
+  }
+  const won = wins.map((cells) => new Int32Array(cells));
+  const wrong = records.flatMap((record, round) => {
+    const winners = won.flatMap((cells, index) => (cells[round] ? [index] : []));
+    const text = readRecord(record);
+    if (winners.length === 1 && text === texts[winners[0]!]) return [];
+    return [
+      `round ${round}: winners ${winners.join(",")}, record ${text?.slice(0, 8)}…(${text?.length})`,
+    ];
+  });
+  expect(wrong).toEqual([]);
+}, 60_000);
 
 test("the watchdog's fault reaches every guest of the harness, in every directory", async () => {
   const first = createWorkerProcessTransport({ pid: 1, job: 1, capacity: 3 });
   const second = createWorkerProcessTransport({ pid: 1, job: 1, capacity: 3 });
   expect(second.directory).not.toBe(first.directory);
-  const owner = createOwnerCommits(first, { thread: true, hangCap: HANG_CAP });
+  const owner = await started(first, { thread: true, hangCap: HANG_CAP });
   // Both requests go to ports nobody reads. The blocked guest's lane is registered first, so
   // the watchdog's verdict names it; the parked async guest lives in the other directory.
   const blockedChannel = owner.channel(first);

@@ -345,27 +345,28 @@ test("broker admission failures reach a blocked guest through shared storage wit
   broker.adoptRoot(root);
   // The owner runs on its own thread so the guest keeps its blocking spawn.
   const owner = createOwnerHarness({ broker, root, thread: true });
-  const parent = new WorkerProcessClient({
-    transport: root,
-    descriptors,
-    codec,
-    postMessage() {},
-    processOwner: owner.channel(root),
-  });
-  const memory = new WebAssembly.Memory({ initial: 1 });
-  const abi = new ProcessABI({
-    processIdentity: parent.processIdentity,
-    memory,
-    pid: parent.pid,
-    service: parent,
-    descriptors,
-    signals: parent.signals,
-    wake: parent.wake,
-    fs: testFilesystem(),
-  });
-  const guest = spawnDiagnosticGuest(abi, memory);
-  new Uint8Array(memory.buffer).set(bytes, 128);
   try {
+    await owner.ready();
+    const parent = new WorkerProcessClient({
+      transport: root,
+      descriptors,
+      codec,
+      postMessage() {},
+      processOwner: owner.channel(root),
+    });
+    const memory = new WebAssembly.Memory({ initial: 1 });
+    const abi = new ProcessABI({
+      processIdentity: parent.processIdentity,
+      memory,
+      pid: parent.pid,
+      service: parent,
+      descriptors,
+      signals: parent.signals,
+      wake: parent.wake,
+      fs: testFilesystem(),
+    });
+    const guest = spawnDiagnosticGuest(abi, memory);
+    new Uint8Array(memory.buffer).set(bytes, 128);
     const pid = guest.spawn(128, bytes.length);
     // The page receipt fails admission: broker activation rejects.
     await owner.settle();

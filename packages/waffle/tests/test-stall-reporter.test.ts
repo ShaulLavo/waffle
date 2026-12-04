@@ -31,7 +31,12 @@ function scratchDir(prefix: string): string {
  * A reporter run with its own temporary root and a mark every process it starts inherits.
  * `path` replaces PATH, to stand in or leave out the tools the stall report runs.
  */
-function start(fixture: string, stallSeconds: string, path = process.env.PATH) {
+function start(
+  fixture: string,
+  stallSeconds: string,
+  path = process.env.PATH,
+  extra: Record<string, string> = {},
+) {
   const root = scratchDir("stall-reporter-test-");
   const temp = join(root, "tmp");
   mkdirSync(temp);
@@ -45,6 +50,7 @@ function start(fixture: string, stallSeconds: string, path = process.env.PATH) {
       STALL_REPORTER_MARK: mark,
       STALL_READY: ready,
       WAFFLE_TEST_STALL_SECONDS: stallSeconds,
+      ...extra,
     },
     stdout: "pipe",
     stderr: "pipe",
@@ -146,14 +152,23 @@ test.skipIf(!linux)(
   60_000,
 );
 
+/** A stand-in gdb that never finishes and whose own child inherits its stdout. */
+function hangingGdb(started?: string): string {
+  const tools = scratchDir("stall-tools-");
+  const mark = started ? `: > '${started}'\n` : "";
+  writeFileSync(join(tools, "gdb"), `#!/bin/sh\n${mark}/bin/sleep 600\n`, { mode: 0o755 });
+  return tools;
+}
+
 test.skipIf(!linux)(
   "a stack tool that hangs cannot keep SIGTERM from stopping a stalled run",
   async () => {
-    // A gdb that never finishes in time: the stall report must still yield to the signal.
-    const tools = scratchDir("stall-tools-");
-    writeFileSync(join(tools, "gdb"), "#!/bin/sh\nexec /bin/sleep 6\n", { mode: 0o755 });
+    // The stall report must yield to the signal and retire the tool's child, which holds the
+    // tool's output pipe open.
+    const started = join(scratchDir("stall-tool-"), "started");
+    const tools = hangingGdb(started);
     const stubbed = start("stall-hang.fixture.ts", "1", `${tools}:${process.env.PATH}`);
-    await until(() => stubbed.printed("[test-stall] no test started or ended"), "the stall report");
+    await until(() => existsSync(started), "the stack tool to start");
     stubbed.run.kill("SIGTERM");
     expect(await stubbed.run.exited).toBe(143);
     expect(stubbed.marked()).toEqual([]);
@@ -174,6 +189,27 @@ test.skipIf(!linux)(
     );
     expect(output).toContain("(gdb could not attach)");
     expect(output).toContain("[test-stall] stopping the test run.");
+    expect(reported.marked()).toEqual([]);
+    expect(readdirSync(reported.temp)).toEqual([]);
+  },
+  60_000,
+);
+
+test.skipIf(!linux)(
+  "a stall stays a failure when its test finishes while the stacks are collected",
+  async () => {
+    const root = scratchDir("stall-release-");
+    const started = join(root, "tool-started");
+    const release = join(root, "release");
+    const tools = hangingGdb(started);
+    const reported = start("stall-release.fixture.ts", "1", `${tools}:${process.env.PATH}`, {
+      STALL_RELEASE: release,
+    });
+    await until(() => existsSync(started), "the stack tool to start");
+    // The stalled test passes now, while the stack tool still runs.
+    writeFileSync(release, "");
+    expect(await reported.run.exited).toBe(1);
+    expect(await reported.output()).toContain("[test-stall] no test started or ended");
     expect(reported.marked()).toEqual([]);
     expect(readdirSync(reported.temp)).toEqual([]);
   },

@@ -41,10 +41,11 @@ afterEach(() => {
  * A guest's real ProcessABI spawns, committed by the process owner on its own thread (the
  * guest blocks this one) and held there; `spawned` reads the one child's launch transport.
  */
-function ownerSpawns(transport = createWorkerProcessTransport()) {
+async function ownerSpawns(transport = createWorkerProcessTransport()) {
   const runtimeProcess = standaloneRuntimeProcess(transport);
   const owner = createOwnerCommits(runtimeProcess, { thread: true });
   owners.push(owner);
+  await owner.ready();
   return {
     runtimeProcess,
     // The harness channel's port is a real MessagePort.
@@ -1083,7 +1084,7 @@ function extensionModule(): WebAssembly.Module {
 }
 
 test("executor hooks link extra namespaces after setup and before instantiation, preserving reserved spawn authority", async () => {
-  const owner = ownerSpawns();
+  const owner = await ownerSpawns();
   const { runtimeProcess, processOwner } = owner;
   const order: string[] = [];
   const metadata = new SharedArrayBuffer(8);
@@ -1757,7 +1758,7 @@ function spawnWithFds(
 
 for (const moved of [false, true])
   test(`default terminal provenance survives beforeBindings relocation (stdio-slot=${moved})`, async () => {
-    const owner = ownerSpawns();
+    const owner = await ownerSpawns();
     await fixture(
       {
         namespaces: () => ({ guest_extension: { value: () => 0 } }),
@@ -1782,7 +1783,7 @@ for (const moved of [false, true])
 
 test("terminal provenance outranks a real resolved PipeEndpoint when spawning the next generation", async () => {
   const { PipeController } = await import("../proc/pipes.js");
-  const owner = ownerSpawns();
+  const owner = await ownerSpawns();
   const runtimeProcess = owner.runtimeProcess,
     pipe = new PipeController({ relay: "manual" });
   const pid = workerProcessState(runtimeProcess).pid,

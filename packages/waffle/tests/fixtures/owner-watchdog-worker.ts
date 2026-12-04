@@ -33,6 +33,8 @@ interface Lane {
   readonly label: string;
   seen: bigint;
   since: number;
+  /** The watchdog already acknowledged this state as finished past the cap. */
+  spared: boolean;
 }
 
 const watches = new Map<number, Watch>();
@@ -54,13 +56,18 @@ self.onmessage = (event: MessageEvent) => {
     return;
   }
   if (message.type === "lane") {
-    watches.get(message.id)?.lanes.push({
+    const watch = watches.get(message.id);
+    if (!watch) return;
+    watch.lanes.push({
       state: new BigInt64Array(message.lane, 0, 1),
       directory: message.directory,
       label: message.label,
       seen: 0n,
       since: performance.now(),
+      spared: false,
     });
+    // A lane registered after the verdict missed its wake: its guest may already be parked.
+    if (Atomics.load(new Int32Array(watch.fault), 0)) wakeDirectory(message.directory);
     return;
   }
   watches.get(message.id)?.probe.close();
@@ -74,21 +81,33 @@ function scan(): void {
   const now = performance.now();
   for (const watch of watches.values()) {
     if (watch.firing) continue;
-    const stuck = watch.lanes.find((lane) => stalled(lane, now, watch.deadline));
+    const stuck = watch.lanes.find((lane) => stalled(watch, lane, now));
     if (stuck) void fire(watch, stuck, now);
   }
 }
 
-/** A lane whose request stayed PENDING or CLAIMED, unchanged, for the whole cap. */
-function stalled(lane: Lane, now: number, deadline: number): boolean {
+/**
+ * A lane whose request stayed PENDING or CLAIMED, unchanged, for the whole cap. A lane that
+ * sat in any other state for the cap is acknowledged once as spared.
+ */
+function stalled(watch: Watch, lane: Lane, now: number): boolean {
   const state = Atomics.load(lane.state, 0);
   if (state !== lane.seen) {
     lane.seen = state;
     lane.since = now;
+    lane.spared = false;
     return false;
   }
+  if (now - lane.since < watch.deadline) return false;
   const phase = Number(state & 0xffn);
-  return (phase === 1 || phase === 2) && now - lane.since >= deadline;
+  if (phase === 1 || phase === 2) return true;
+  if (!lane.spared) spare(watch, lane);
+  return false;
+}
+
+function spare(watch: Watch, lane: Lane): void {
+  lane.spared = true;
+  Atomics.add(watch.progress, OWNER_PROGRESS.SPARED, 1);
 }
 
 async function fire(watch: Watch, lane: Lane, now: number): Promise<void> {
@@ -100,6 +119,7 @@ async function fire(watch: Watch, lane: Lane, now: number): Promise<void> {
   const cancelled = (seen & ~0xffn) | BigInt(CANCELLED);
   if (Atomics.compareExchange(lane.state, 0, seen, cancelled) !== seen) {
     watch.firing = false;
+    spare(watch, lane);
     return;
   }
   const progress = watch.progress;
