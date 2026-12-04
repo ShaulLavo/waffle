@@ -54,17 +54,34 @@ export const heldFiles = new (class HeldFiles extends Set<string> {
  * Git command's lock fails this one before it changes anything.
  */
 export async function withIndexLock<T>(context: GitContext, run: () => Promise<T>): Promise<T> {
-  const lock = `${context.gitdir}/index.lock`;
+  return withLockFile(context, `${context.gitdir}/index.lock`, async () => {
+    const hold = { held: true };
+    context.cache.indexLock = hold;
+    try {
+      return await run();
+    } finally {
+      hold.held = false;
+    }
+  });
+}
+
+/**
+ * Hold one lock file, as native `hold_lock_file_for_update` and `rollback_lock_file` do: created
+ * exclusively before `run`, removed after it however it ends, and removed by the CLI's signal
+ * handlers meanwhile. A lock another command holds fails before `run` starts. The lock is given
+ * up before it is removed, so a signal in between never removes another command's new lock.
+ */
+export async function withLockFile<T>(
+  context: GitContext,
+  lock: string,
+  run: () => Promise<T>,
+): Promise<T> {
   await createLock(context, lock);
-  context.cache.heldFiles?.add(lock);
-  const hold = { held: true };
-  context.cache.indexLock = hold;
   try {
     return await run();
   } finally {
-    hold.held = false;
-    await releaseLock(context, lock);
     context.cache.heldFiles?.delete(lock);
+    await releaseLock(context, lock);
   }
 }
 
@@ -84,7 +101,7 @@ async function releaseLock(context: GitContext, lock: string) {
 }
 
 /** A warning that cannot be written is dropped; it never changes the command's result. */
-async function warn(context: GitContext, text: string) {
+export async function warn(context: GitContext, text: string) {
   try {
     await context.invocation.stderr(new TextEncoder().encode(text));
   } catch {
@@ -92,10 +109,22 @@ async function warn(context: GitContext, text: string) {
   }
 }
 
+/**
+ * Create `path` empty and exclusively, and hold it in the turn the create returns, with nothing
+ * awaited in between, as native's tempfile becomes active once `open` returns. Only a file this
+ * process created is ever held, so a signal never removes another command's file of the same
+ * name. A signal that ends the process between the create and the hold leaves the file behind,
+ * as it can in native.
+ */
+export async function createHeld(context: GitContext, path: string) {
+  await context.fs.promises.writeFile(path, new Uint8Array(), { flag: "wx" });
+  context.cache.heldFiles?.add(path);
+}
+
 /** Create the empty lock exclusively. A failed create is never ours to remove. */
 async function createLock(context: GitContext, lock: string) {
   try {
-    await context.fs.promises.writeFile(lock, new Uint8Array(), { flag: "wx" });
+    await createHeld(context, lock);
   } catch (error) {
     if (!error || typeof error !== "object" || !("code" in error) || error.code !== "EEXIST")
       throw error;
@@ -118,8 +147,9 @@ const STAGE_FILES = 16;
 const STAGE_BYTES = 4 << 20;
 
 /**
- * Stage `added` from the work tree and remove `removed` from the index in one index write, as
- * native `add` does: every file is read and stored before the index changes, so a file that
+ * Stage `tracked`, then `created`, from the work tree and remove `removed` from the index in one
+ * index write, as native `add` does: every file is read and stored before the index changes, and
+ * the tracked files before `add_files` reports anything, so a file that
  * cannot be read fails the command with the index unchanged. Upstream's `add` and `remove`
  * each read and rewrite the whole index, and its `add` reads every file at once. A removal
  * deletes only that exact entry: upstream's `delete` of a path with no entry removes every
@@ -127,18 +157,30 @@ const STAGE_BYTES = 4 << 20;
  */
 export async function stagePaths(
   context: GitContext,
-  added: readonly string[],
-  removed: readonly string[],
+  { tracked, created, removed }: StagedPaths,
+  /** Runs once the tracked files are stored, before any new file is read. */
+  beforeCreated: () => Promise<void>,
 ) {
+  if (!tracked.length && !created.length && !removed.length) return beforeCreated();
   const files = new FileSystem(context.fs);
   const autocrlf = await git.getConfig({ ...context, path: "core.autocrlf" });
   await GitIndexManager.acquire(
     { fs: files, gitdir: context.gitdir, cache: context.cache },
     async (index) => {
-      for (const blob of await storeBlobs(context, files, added, autocrlf)) index.insert(blob);
+      const stored = await storeBlobs(context, files, tracked, autocrlf);
+      await beforeCreated();
+      for (const blob of stored.concat(await storeBlobs(context, files, created, autocrlf)))
+        index.insert(blob);
       for (const filepath of removed) if (index.has({ filepath })) index.delete({ filepath });
     },
   );
+}
+
+/** What `add` stages: changed tracked files, then new ones, and the paths it removes. */
+interface StagedPaths {
+  readonly tracked: readonly string[];
+  readonly created: readonly string[];
+  readonly removed: readonly string[];
 }
 
 interface StoredBlob {
@@ -218,7 +260,10 @@ async function readBlob(
   autocrlf: unknown,
 ) {
   const path = `${context.dir}/${filepath}`;
-  const blob = stats.isSymbolicLink() ? await files.readlink(path) : await files.read(path, { autocrlf });
+  // Stored, so `core.safecrlf` refuses what it would; `add` already printed the warnings.
+  const blob = stats.isSymbolicLink()
+    ? await files.readlink(path)
+    : await files.read(path, { autocrlf, waffleWrite: "checked" });
   // Read without an encoding, the file comes back as bytes.
   if (!blob || typeof blob === "string") throw new git.Errors.NotFoundError(filepath);
   return blob;

@@ -76,6 +76,7 @@ import {
   finalizeDiskfsPublicCommit,
   reclaimDetachedSubtreeIfDir,
   restoreDiskfsArchiveMetadata,
+  validateAndClaimDiskfsVolume,
   type DiskfsPublicCommitMeta,
   type DiskfsPublicOpResult,
   type DiskfsPublishTreeOptions,
@@ -294,8 +295,7 @@ export class DiskfsDriver implements FilesystemDriver {
   static async open(disk: ExtentDisk, options: DiskfsOpenOptions = {}): Promise<DiskfsDriver> {
     // Validate before fencing, so a refused volume is left as it was. Then reload under the fence:
     // an earlier owner that ignored the workspace lock may have committed in between.
-    await bootstrapDiskfsVolume(disk, options);
-    await disk.claimOwnership();
+    await validateAndClaimDiskfsVolume(disk, options);
     const boot = await bootstrapDiskfsVolume(disk, options);
     if (boot.fresh) {
       const driver = new DiskfsDriver(disk, boot.uuid, 1, 0n, boot.rootRecord, false, options);
@@ -1287,7 +1287,8 @@ export class DiskfsDriver implements FilesystemDriver {
       this.openOrphanCount = savedOrphanCount;
       this.persistedStageCount = savedStageCount;
       revertPendingBlockUndo(this.pendingBlocks, this.btree, undoNew, undoReplaced);
-      this.inodeCache.clear();
+      // The outermost op's overlay goes with `endOp`; reads never saw it.
+      if (!outermost) this.inodeCache.forgetOpWrites();
       throw err;
     } finally {
       this.opUndoNewPbns = prevUndoNew;

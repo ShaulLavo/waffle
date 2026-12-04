@@ -5,11 +5,13 @@ import {
   DiskfsDriver,
   FORMAT_MAJOR_V1,
   FaultingMemoryDisk,
+  LifecycleState,
   decodeSuperblockSlot,
   encodeSuperblockSlot,
   unpackPbn,
 } from "../vfs/diskfs/index.js";
 import type { ExtentDisk, SelectVolumeRoot } from "../vfs/diskfs/disk.js";
+import { crc32 } from "../vfs/diskfs/crc32.js";
 import { IndexedDbExtentDisk, metaSlotImage } from "../vfs/diskfs/idb-disk.js";
 import { readVolumeHeadInOrder } from "../vfs/diskfs/volume-head.js";
 import { applyDiskRecords, type DiskRecord } from "../testing/indexeddb-disk-records.js";
@@ -260,7 +262,8 @@ describe("IndexedDB volumes refuse a mount without changing it", () => {
   for (const [label, stored] of damaged) {
     test(`${label} beside an absent slot is refused, never formatted`, async () => {
       await (await openDisk()).close();
-      await writeRecords(stored);
+      // Every root publish runs under a claimed epoch, so a damaged volume still has its record.
+      await writeRecords([[EPOCH_KEY, { schema: 1, epoch: 1 }], ...stored]);
       const before = await records();
       const disk = await openDisk();
       await expectCorrupt(DiskfsDriver.open(disk, { formatIfEmpty: true }), "CORRUPT_DISK");
@@ -296,6 +299,277 @@ describe("IndexedDB volumes refuse a mount without changing it", () => {
     expect(await epoch()).toEqual({ schema: 1, epoch: 1 });
   });
 
+  /** Mount through the real open path, closing the disk when diskfs refuses the volume. */
+  async function mount(options: { readonly create?: boolean } = {}): Promise<DiskfsDriver> {
+    const disk = await openDisk(options);
+    try {
+      return await DiskfsDriver.open(disk, { formatIfEmpty: options.create ?? true });
+    } catch (error) {
+      await disk.close();
+      throw error;
+    }
+  }
+
+  const FUTURE_CONTROL = { schema: 2, epoch: 1 };
+
+  test("a newer control schema over an intact volume is refused, writing nothing", async () => {
+    await volumeHistory(0);
+    await writeRecords([[EPOCH_KEY, FUTURE_CONTROL]]);
+    const before = await records();
+    await expectCorrupt(mount(), "UNSUPPORTED_FORMAT");
+    await expectCorrupt(mount({ create: false }), "UNSUPPORTED_FORMAT");
+    expect(await records()).toEqual(before);
+  });
+
+  test("a newer control schema never hides a missing root block", async () => {
+    const [formatted] = await volumeHistory(0);
+    await writeRecords([[EPOCH_KEY, FUTURE_CONTROL]], [newestRootKey(slotsOf(formatted!))]);
+    const before = await records();
+    await expectCorrupt(mount(), "CORRUPT_DISK");
+    await expectCorrupt(mount({ create: false }), "CORRUPT_DISK");
+    expect(await records()).toEqual(before);
+  });
+
+  test("a newer control schema never hides a damaged superblock slot", async () => {
+    await volumeHistory(0);
+    await writeRecords([
+      [EPOCH_KEY, FUTURE_CONTROL],
+      [META_KEYS[0], new Uint8Array(16)],
+      [META_KEYS[1], new Uint8Array(16)],
+    ]);
+    const before = await records();
+    await expectCorrupt(mount(), "CORRUPT_DISK");
+    expect(await records()).toEqual(before);
+  });
+
+  /** A formatted volume whose newest slot is superseded by a valid DELETING slot. */
+  async function deletingVolume(): Promise<void> {
+    const [formatted] = await volumeHistory(0);
+    const slots = slotsOf(formatted!);
+    const envelope = newest(slots);
+    const deleting = encodeSuperblockSlot({
+      ...envelope,
+      commitSequence: envelope.commitSequence + 1n,
+      lifecycle: LifecycleState.DELETING,
+      rootRef: { pbn: 0n, incarnation: 0n, crc: 0 },
+    });
+    await writeRecords([[META_KEYS[1 - newestSlot(slots)]!, deleting]]);
+  }
+
+  test("a deleting volume under a newer control schema is unsupported, not deleted", async () => {
+    await deletingVolume();
+    await expectCorrupt(mount(), "DELETED_WORKSPACE");
+    await writeRecords([[EPOCH_KEY, FUTURE_CONTROL]]);
+    const before = await records();
+    await expectCorrupt(mount(), "UNSUPPORTED_FORMAT");
+    await expectCorrupt(mount({ create: false }), "UNSUPPORTED_FORMAT");
+    expect(await records()).toEqual(before);
+  });
+
+  test("a newer control schema never hides blocks that lost both slots", async () => {
+    await volumeHistory(1);
+    await writeRecords([[EPOCH_KEY, FUTURE_CONTROL]], META_KEYS);
+    const before = await records();
+    expect(before.some(([key]) => (key as unknown[])[0] === "block")).toBe(true);
+    await expectCorrupt(mount(), "CORRUPT_DISK");
+    await expectCorrupt(mount({ create: false }), "CORRUPT_DISK");
+    expect(await records()).toEqual(before);
+  });
+
+  /** Keys a slot reader must never take for a superblock slot. */
+  const strayKeys: readonly (readonly [string, IDBValidKey])[] = [
+    ["between the slots", ["meta", 0.5]],
+    ["extending slot 0", ["meta", 0, "stray"]],
+  ];
+  for (const [label, stray] of strayKeys) {
+    test(`a newer control schema never hides a superblock at a key ${label}`, async () => {
+      const [formatted] = await volumeHistory(1);
+      const slots = slotsOf(formatted!);
+      await writeRecords(
+        [
+          [EPOCH_KEY, FUTURE_CONTROL],
+          [stray, slots[newestSlot(slots)]!],
+        ],
+        META_KEYS,
+      );
+      const before = await records();
+      await expectCorrupt(mount(), "CORRUPT_DISK");
+      expect(await records()).toEqual(before);
+    });
+  }
+
+  test("a newer control schema never hides a root of another version", async () => {
+    const [formatted] = await volumeHistory(0);
+    const slots = slotsOf(formatted!);
+    const envelope = newest(slots);
+    const rootKey = newestRootKey(slots);
+    const root = new Uint8Array(
+      formatted!.find(([key]) => sameKey(key, rootKey))![1] as Uint8Array,
+    );
+    const view = new DataView(root.buffer);
+    view.setUint32(4, 2, true);
+    const crc = crc32(root, 0, BLOCK_SIZE - 4);
+    view.setUint32(BLOCK_SIZE - 4, crc, true);
+    const slot = encodeSuperblockSlot({ ...envelope, rootRef: { ...envelope.rootRef, crc } });
+    await writeRecords([
+      [rootKey, root],
+      [META_KEYS[newestSlot(slots)]!, slot],
+    ]);
+    await expectCorrupt(mount(), "CORRUPT_DISK");
+    await writeRecords([[EPOCH_KEY, FUTURE_CONTROL]]);
+    const before = await records();
+    await expectCorrupt(mount(), "CORRUPT_DISK");
+    expect(await records()).toEqual(before);
+  });
+
+  /** `disk`, running `between` once, right after its first volume head read. */
+  function afterFirstHeadRead(disk: ExtentDisk, between: () => Promise<void>): ExtentDisk {
+    let pending: (() => Promise<void>) | undefined = between;
+    const readVolumeHead = async (select: SelectVolumeRoot) => {
+      const head = await disk.readVolumeHead(select);
+      const run = pending;
+      pending = undefined;
+      await run?.();
+      return head;
+    };
+    return new Proxy(disk, {
+      get(target, key) {
+        if (key === "readVolumeHead") return readVolumeHead;
+        const value: unknown = Reflect.get(target, key, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+  }
+
+  test("a control schema written after the open is read with the slots it governs", async () => {
+    await deletingVolume();
+    const disk = await openDisk();
+    await writeRecords([[EPOCH_KEY, FUTURE_CONTROL]]);
+    const before = await records();
+    await expectCorrupt(DiskfsDriver.open(disk, { formatIfEmpty: true }), "UNSUPPORTED_FORMAT");
+    await disk.close();
+    expect(await records()).toEqual(before);
+  });
+
+  /** Mount `disk`, running `between` right after its first volume head read. */
+  async function mountRacing(disk: ExtentDisk, between: () => Promise<void>): Promise<unknown> {
+    const racing = afterFirstHeadRead(disk, between);
+    const error = await DiskfsDriver.open(racing, { formatIfEmpty: true }).then(
+      () => undefined,
+      (reason: unknown) => reason,
+    );
+    await disk.close();
+    return error;
+  }
+
+  test("a control schema written before the claim is validated again under the lock", async () => {
+    await volumeHistory(1);
+    // A newer schema over an intact volume: the second look reports it.
+    const intact = await mountRacing(await openDisk(), () =>
+      writeRecords([[EPOCH_KEY, FUTURE_CONTROL]]),
+    );
+    expect(intact).toBeInstanceOf(CorruptDiskError);
+    expect((intact as CorruptDiskError).code).toBe("UNSUPPORTED_FORMAT");
+    // A newer schema over slots removed with it: the second look finds the damage.
+    await writeRecords([[EPOCH_KEY, { schema: 1, epoch: 2 }]]);
+    const damaged = await mountRacing(await openDisk(), () =>
+      writeRecords([[EPOCH_KEY, FUTURE_CONTROL]], META_KEYS),
+    );
+    expect(damaged).toBeInstanceOf(CorruptDiskError);
+    expect((damaged as CorruptDiskError).code).toBe("CORRUPT_DISK");
+    expect(await epoch()).toEqual(FUTURE_CONTROL);
+  });
+
+  test("a mount cancelled as the control schema changes is not retried", async () => {
+    await volumeHistory(1);
+    const controller = new AbortController();
+    const reason = new VfsErrnoError(Errno.ECANCELED, "mount cancelled");
+    const error = await mountRacing(await openDisk({ signal: controller.signal }), async () => {
+      await writeRecords([[EPOCH_KEY, FUTURE_CONTROL]]);
+      controller.abort(reason);
+    });
+    expect(error).toBe(reason);
+    expect(await epoch()).toEqual(FUTURE_CONTROL);
+  });
+
+  test("an empty store under a newer control schema keeps its refusals", async () => {
+    await (await openDisk()).close();
+    await writeRecords([[EPOCH_KEY, FUTURE_CONTROL]]);
+    const before = await records();
+    await expectCorrupt(mount(), "UNSUPPORTED_FORMAT");
+    await expectCorrupt(mount({ create: false }), "CORRUPT_DISK");
+    expect(await records()).toEqual(before);
+  });
+
+  /**
+   * Volumes with a slot key and no control record: the setup leaves a claimable volume, and the
+   * damage then removes the record and leaves the slot.
+   */
+  const lostControl: readonly (readonly [string, () => Promise<unknown>, DiskRecords])[] = [
+    ["a formatted volume", () => volumeHistory(1), []],
+    [
+      "a lone slot that stores undefined",
+      async () => (await openDisk()).close(),
+      [[META_KEYS[0], undefined]],
+    ],
+  ];
+  for (const [label, setup, damage] of lostControl) {
+    test(`${label} without its control record is refused at open`, async () => {
+      await setup();
+      await writeRecords(damage, [EPOCH_KEY]);
+      const before = await records();
+      await expectCorrupt(openDisk(), "CORRUPT_DISK");
+      await expectCorrupt(openDisk({ create: false }), "CORRUPT_DISK");
+      expect(await records()).toEqual(before);
+    });
+
+    test(`${label} losing its control record before the claim fails it, writing nothing`, async () => {
+      await setup();
+      const disk = await openDisk();
+      await writeRecords(damage, [EPOCH_KEY]);
+      const before = await records();
+      await expectCorrupt(disk.claimOwnership(), "CORRUPT_DISK");
+      await disk.close();
+      expect(await records()).toEqual(before);
+    });
+  }
+
+  // A valid superblock left only at a longer key, which no slot read takes, with or without the
+  // blocks: any record without a control record or slots is a lost volume, never an empty one.
+  test.each([
+    ["with its blocks", false],
+    ["alone", true],
+  ] as const)(
+    "a stray superblock %s and no control record or slots is refused, never formatted",
+    async (_what, alone) => {
+      const [formatted] = await volumeHistory(1);
+      const slots = slotsOf(formatted!);
+      const others = alone ? (await records()).map(([key]) => key) : [EPOCH_KEY, ...META_KEYS];
+      const damage = () =>
+        writeRecords([[["meta", 0, "stray"], slots[newestSlot(slots)]!]], others);
+      const claiming = await openDisk();
+      await damage();
+      const before = await records();
+      expect(before.map(([key]) => key).some((key) => sameKey(key, EPOCH_KEY))).toBe(false);
+      expect(before.length > 1).toBe(!alone);
+      await expectCorrupt(claiming.claimOwnership(), "CORRUPT_DISK");
+      await claiming.close();
+      expect(await records()).toEqual(before);
+      for (const create of [true, false]) {
+        const error = await openDisk({ create }).then(
+          () => undefined,
+          (reason: unknown) => reason,
+        );
+        expect(error).toBeInstanceOf(CorruptDiskError);
+        expect((error as CorruptDiskError).message).toContain(
+          "has a record but no ownership control record or superblock slots",
+        );
+        await expectCorrupt(mount({ create }), "CORRUPT_DISK");
+      }
+      expect(await records()).toEqual(before);
+    },
+  );
+
   test("a volume with both slots absent formats and claims epoch 1", async () => {
     const driver = await DiskfsDriver.open(await openDisk(), { formatIfEmpty: true });
     await driver.release();
@@ -330,7 +604,7 @@ describe("IndexedDB volumes refuse a mount without changing it", () => {
     }
   });
 
-  test("cancelling the mount while the claim is pending leaves the epoch", async () => {
+  test("cancelling the mount while its claim is pending keeps the epoch", async () => {
     await volumeHistory(0);
     const cancel = new AbortController();
     const disk = await openDisk({ create: false, signal: cancel.signal });
