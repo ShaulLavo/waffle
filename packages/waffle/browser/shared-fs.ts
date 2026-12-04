@@ -149,6 +149,27 @@ const textDecoder = new TextDecoder();
 const defaultFilesystemWorker = (): Worker =>
   new Worker(new URL("./fs-worker.ts", import.meta.url), { type: "module", name: "waffle-fs" });
 
+/**
+ * Filesystem startup failed, and a Worker it had started could not be proven stopped. That
+ * Worker may still map the runtime's lanes, so the runtime keeps their charges and the page.
+ */
+export class FilesystemStartupStopError extends AggregateError {
+  constructor(failure: unknown, stop: unknown) {
+    super([failure, stop], "filesystem startup failed and its Workers could not be stopped", {
+      cause: failure,
+    });
+  }
+}
+
+/** Stops what a failed startup started; a stop that throws replaces `failure` with proof of it. */
+function stopAfterFailure(failure: unknown, stop: () => void): void {
+  try {
+    stop();
+  } catch (error) {
+    throw new FilesystemStartupStopError(failure, error);
+  }
+}
+
 function resolveStorageKind(
   requested: StorageKind | undefined,
   mounts: readonly MountSpec[] | undefined,
@@ -413,9 +434,9 @@ export class SharedFilesystem {
       worker = createModuleWorker(options.worker ?? defaultFilesystemWorker);
     } catch (error) {
       // The kernel Worker would have owned the OPFS I/O Worker and its ports.
-      opfsIo?.stop();
       opfsIo?.mount.opfsPort.close();
       opfsIo?.mount.opfsControl.close();
+      stopAfterFailure(error, () => opfsIo?.stop());
       throw error;
     }
     this.kernelWorker = worker;
@@ -482,7 +503,7 @@ export class SharedFilesystem {
     try {
       return step();
     } catch (error) {
-      this.stopWorkers();
+      stopAfterFailure(error, () => this.stopWorkers());
       throw error;
     }
   }

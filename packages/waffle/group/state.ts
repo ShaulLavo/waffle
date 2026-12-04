@@ -296,6 +296,11 @@ export class MemoryGroupOwner {
   private readonly retiredWaits: Int32Array[] = [];
   /** Unproven exits. They outlive group end: the backing is retired once they drain. */
   private readonly exits = new Set<Exit>();
+  /**
+   * False once a member was released without an exit proof (parked in a closed wait, or no lock
+   * manager). Its pages may be reused, but its Worker may still map the backing.
+   */
+  private unmapProven = true;
   private quarantinedPages = 0;
   /** Memory of regions whose handle died while an exiting incarnation still held them. */
   private quarantinedRegionBytes = 0;
@@ -340,10 +345,11 @@ export class MemoryGroupOwner {
     this.memory = memory;
     const buffer = (): SharedArrayBuffer => {
       if (this.ended) throw new ProcessError(ProcessErrno.SRCH, "memory group has ended");
-      if (backing) backing.exposed = true;
       const current = memory.buffer;
       if (!(current instanceof SharedArrayBuffer))
         throw new TypeError("group memory is not shared");
+      // This wrapper leaves the runtime here; its own receipt keeps the backing charged.
+      if (backing) source?.expose(backing, current);
       return current;
     };
     this.handle = Object.freeze({ id, buffer });
@@ -935,6 +941,7 @@ export class MemoryGroupOwner {
     }
     member.chunks.length = 0;
     if (exit) this.awaitExit(member.exitLock!, exit);
+    else this.unmapProven = false;
     this.clearWatches(member.index);
     member.port?.close();
     member.port = undefined;
@@ -1010,7 +1017,7 @@ export class MemoryGroupOwner {
 
   /** Pooled backing goes to another group, so it waits until every exit is proven. */
   private retire(): void {
-    if (this.backing) this.source?.retire(this.backing);
+    if (this.backing) this.source?.retire(this.backing, this.unmapProven);
     this.onRetired(this);
   }
 
@@ -1080,7 +1087,8 @@ export class MemoryGroups {
         terminalAdmission,
       );
     } catch (error) {
-      if (backing) this.memories?.retire(backing);
+      // No member ever received it.
+      if (backing) this.memories?.retire(backing, true);
       throw error;
     }
     this.groups.set(id, group);

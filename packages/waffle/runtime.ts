@@ -42,7 +42,11 @@ type RuntimeNetworkOwner = Awaited<
   ReturnType<(typeof import("./browser/net/runtime.js"))["createRuntimeNetwork"]>
 >;
 
-import { SharedFilesystem, type SharedFilesystemOptions } from "./browser/shared-fs.js";
+import {
+  FilesystemStartupStopError,
+  SharedFilesystem,
+  type SharedFilesystemOptions,
+} from "./browser/shared-fs.js";
 import type {
   FilesystemRuntimeOptions,
   MountManager,
@@ -558,6 +562,8 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
     };
     filesystem = new SharedFilesystem(settings, options.onStartupStage, reservations);
   } catch (error) {
+    // As in a failed disposal, Workers that did not stop keep the charges and this page's guard.
+    if (error instanceof FilesystemStartupStopError) throw error;
     reservations.dispose();
     restoreControlAllocator();
     if (owners[ownerKey] === token) delete owners[ownerKey];

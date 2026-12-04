@@ -28,6 +28,12 @@ import { ProcessError } from "../core/control/errors.js";
 import { MemoryGroups } from "../group/state.js";
 import { GroupOp } from "../group/protocol.js";
 const counts = { fixedBuffer: true, sharedMemory: true, privateMemory: true };
+/** A group memory's current buffer, as `MemoryGroupHandle.buffer()` hands it out. */
+function sharedBuffer(memory: WebAssembly.Memory): SharedArrayBuffer {
+  const buffer = memory.buffer;
+  if (!(buffer instanceof SharedArrayBuffer)) throw new TypeError("group memory is not shared");
+  return buffer;
+}
 /** The advertised filesystem cap beyond the root's own first segment: 95 segments of 16 MiB. */
 const SEGMENT_CAPACITY = 95 * 16 * 1024 ** 2;
 const bounded = (n = 6 * 1024 ** 3) =>
@@ -124,14 +130,14 @@ test("exact group shapes are distinct and all addressable dirty pages are scrubb
   const runtime = new SharedMemoryLedger(bounded()).openRuntime(bounded());
   const first = runtime.groups.create({ kind: "fixed", pages: pages(4) }, null);
   new Uint8Array(first.memory.buffer)[3 * PAGE_BYTES + 7] = 123;
-  runtime.groups.retire(first);
+  runtime.groups.retire(first, true);
   const other = runtime.groups.create({ kind: "fixed", pages: pages(3) }, null);
   expect(other.memory).not.toBe(first.memory);
   const reused = runtime.groups.create({ kind: "fixed", pages: pages(4) }, null);
   expect(reused.memory).toBe(first.memory);
   expect(new Uint8Array(reused.memory.buffer)[3 * PAGE_BYTES + 7]).toBe(0);
-  reused.exposed = true;
-  runtime.groups.retire(reused);
+  runtime.groups.expose(reused, sharedBuffer(reused.memory));
+  runtime.groups.retire(reused, true);
   expect(runtime.groups.create({ kind: "fixed", pages: pages(4) }, null).memory).not.toBe(
     reused.memory,
   );
@@ -203,7 +209,7 @@ test("disposal returns what only the runtime held, with no finalization callback
   });
   const arena = first.arenas.create(null);
   const idle = first.groups.create({ kind: "fixed", pages: pages(1) }, null);
-  first.groups.retire(idle);
+  first.groups.retire(idle, true);
   first.dispose();
   // The page still reaches every backing, and no receipt is ever delivered.
   expect([lane.byteLength, arena.maxByteLength, idle.memory.buffer.byteLength]).toEqual([
@@ -238,8 +244,8 @@ test("a buffer handed out beyond the runtime keeps its charge through disposal",
   first.expose(handed);
   // An exposed group is recorded as such when it retires; an idle one never was exposed.
   const group = first.groups.create({ kind: "growable", maximumPages: pages(2) }, null);
-  group.exposed = true;
-  first.groups.retire(group);
+  first.groups.expose(group, sharedBuffer(group.memory));
+  first.groups.retire(group, true);
   first.dispose();
   const second = ledger.openRuntime(platform);
   expect(second.snapshot().awaitingReleaseBytes).toBe(PAGE_BYTES * 3);
@@ -291,8 +297,8 @@ test("the ledger keeps no reference that would stop a group memory's receipt", a
   const first = ledger.openRuntime(platform);
   (() => {
     const exposed = first.groups.create({ kind: "growable", maximumPages: pages(2) }, null);
-    exposed.exposed = true;
-    first.groups.retire(exposed);
+    first.groups.expose(exposed, sharedBuffer(exposed.memory));
+    first.groups.retire(exposed, true);
     first.groups.create({ kind: "fixed", pages: pages(1) }, null);
   })();
   first.dispose();

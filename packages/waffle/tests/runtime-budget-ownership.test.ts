@@ -75,3 +75,62 @@ test("a startup observer that throws after the filesystem Worker exists stops th
     await runtime.dispose();
   `);
 });
+
+test("an adopted root's control buffers stay charged while its embedder still holds them", () => {
+  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+  runScript(`
+    import assert from "node:assert/strict";
+    import {createRuntime} from ${url("../index.ts")};
+    import {createWorkerProcessTransport} from ${url("../proc/worker-client.ts")};
+    const runtime=createRuntime({workers:{fs:new URL(${url("../browser/fs-worker.ts")})},filesystem:{storage:"memory"}});
+    const service=await runtime.processes();
+    const transport=createWorkerProcessTransport({pid:runtime.identities.pid(),job:runtime.identities.job(),identity:runtime.identities.buffer});
+    const identity=runtime.filesystem.createIdentity();
+    transport.data={filesystem:identity};
+    await service.adoptRuntimeRoot(transport,{memory:[],output:()=>{}});
+    const ledger=globalThis[Symbol.for("waffle.shared-memory.ledger")];
+    const values=Reflect.get(ledger,"values");
+    const holders=Reflect.get(ledger,"holders");
+    const held={
+      directory:transport.directory,
+      identities:runtime.identities.buffer,
+      allocator:identity.allocator,
+      revocation:identity.revocations[0],
+      ownerStates:identity.ownerStates,
+      lane:identity.sab,
+    };
+    const charged=()=>Object.entries(held).filter(([,buffer])=>{
+      const holder=values.get(buffer);
+      return holder!==undefined&&holders.get(holder.id)===holder;
+    }).map(([name])=>name);
+    const before=charged();
+    assert.ok(before.length>=4,"most of the embedder's buffers are ledger charged: "+before);
+    await runtime.dispose();
+    // No finalization ran: the embedder still reaches every one of them.
+    assert.deepEqual(charged(),before);
+    assert.ok(Object.values(held).every((buffer)=>buffer.byteLength>0));
+  `);
+});
+
+test("a startup whose Worker cannot be stopped keeps the runtime's charges and the page guard", () => {
+  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+  runScript(`
+    import assert from "node:assert/strict";
+    const Native=globalThis.Worker;
+    globalThis.Worker=class extends Native{terminate(){throw new Error("terminate failed")}};
+    const {createRuntime}=await import(${url("../runtime.ts")});
+    const {declareSharedMemoryPlatform,bytes}=await import(${url("../memory/index.ts")});
+    const platform=declareSharedMemoryPlatform({kind:"bounded",budgetBytes:bytes(3*1024**3),counts:{fixedBuffer:true,sharedMemory:true,privateMemory:true}});
+    const observer=(stage)=>{if(stage==="opening")throw new Error("observer failed")};
+    let failure;
+    try {createRuntime({sharedMemory:platform,onStartupStage:observer})} catch (error) {failure=error}
+    assert.throws(()=>createRuntime({sharedMemory:platform}),/live page runtime/);
+    assert.deepEqual(failure.errors.map((each)=>each.message),["observer failed","terminate failed"]);
+    const ledger=globalThis[Symbol.for("waffle.shared-memory.ledger")];
+    const lanes=Array.from(Reflect.get(ledger,"holders").values()).filter((holder)=>holder.label==="filesystem-root");
+    assert.ok(lanes.length>0);
+    assert.ok(lanes.every((holder)=>holder.state==="live"));
+    // The kernel Worker this page could not stop keeps the process alive.
+    process.exit(0);
+  `);
+});

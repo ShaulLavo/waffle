@@ -84,6 +84,8 @@ interface Holder {
   state: HolderState;
   /** Handed out beyond the runtime: only its own proof returns it, never disposal. */
   exposed: boolean;
+  /** A group backing some member's Worker may still map: never refunded at disposal. */
+  unproven: boolean;
 }
 export interface SharedMemorySnapshot {
   readonly platform: SharedMemoryPlatform;
@@ -285,7 +287,13 @@ export type GroupBacking =
 export interface GroupMemorySource {
   control(length: number): SharedArrayBuffer;
   create(shape: GroupMemoryShape, headroom: Headroom | null): GroupBacking;
-  retire(backing: GroupBacking): void;
+  /**
+   * The group ended and every exit it waits for is proven. `unmapped` is false when a member
+   * was released without that proof: the backing may still be pooled, but never refunded.
+   */
+  retire(backing: GroupBacking, unmapped: boolean): void;
+  /** `buffer` was handed out beyond the runtime: it keeps the backing charged until collected. */
+  expose(backing: GroupBacking, buffer: SharedArrayBuffer): void;
   failed(backing: GroupBacking): void;
 }
 export interface ReservationSizing {
@@ -406,16 +414,20 @@ function shapeKey(shape: GroupMemoryShape): string {
 }
 
 /**
- * Whether disposal can return a charge at once. Admission headroom and the filesystem's capacity
- * promise have no backing. A pooled group is idle or retired after every member exit was proven.
- * Any other buffer went only to runtime Workers, which are stopped, unless a group exit is still
- * unproven. Nothing handed out beyond the runtime qualifies.
+ * Whether disposal can return a charge at once, which needs proof that nothing maps or reaches
+ * its backing. Admission headroom and the filesystem's capacity promise have no backing. A
+ * group qualifies once retired (idle or awaiting collection) with every member exit proven.
+ * A lane the runtime minted itself and a request arena go only to the runtime's own Workers,
+ * all stopped, unless a group exit is still unproven. Any other buffer, control buffers from
+ * the shared allocator included, may be reachable from a public bootstrap object, so it waits
+ * for its receipt.
  */
 function refundable(holder: Holder, unproven: boolean): boolean {
   if (!holder.value && !holder.memory) return true;
-  if (holder.exposed) return false;
+  if (holder.exposed || holder.unproven) return false;
   if (holder.label === "memory-group")
     return holder.state === "idle" || holder.state === "awaiting-collection";
+  if (holder.label !== "filesystem-root" && holder.label !== "request-arena") return false;
   return !unproven;
 }
 
@@ -433,6 +445,8 @@ export class SharedMemoryLedger {
    * may still hold it, so a native refusal while any remains records no cap.
    */
   private readonly uncollected = new Set<Holder>();
+  /** Group memory wrappers already handed out, each with its own receipt. */
+  private readonly exposedWrappers = new WeakSet<SharedArrayBuffer>();
   private readonly finalizer: { register(target: object, id: number): void };
   private ceiling: number | null = null;
   private readonly contradictions: SharedMemoryContradiction[] = [];
@@ -496,7 +510,8 @@ export class SharedMemoryLedger {
             () => this.allocations.buffer({ kind: "fixed-buffer", length: bytes(length) }),
           ),
         create: (shape, headroom) => this.group(runtime, idle, shape, headroom),
-        retire: (backing) => this.retireGroup(idle, backing),
+        retire: (backing, unmapped) => this.retireGroup(idle, backing, unmapped),
+        expose: (backing, buffer) => this.exposeGroup(backing, buffer),
         failed: (backing) => this.debt(backing.memory),
       },
       sharedGuests: { create: (input) => this.createSharedGuest(runtime, input) },
@@ -601,6 +616,7 @@ export class SharedMemoryLedger {
       state,
       receipts: 0,
       exposed: false,
+      unproven: false,
       ...(memory ? { memory: new WeakRef(memory) } : {}),
       ...(value ? { value: new WeakRef(value) } : {}),
     };
@@ -758,14 +774,17 @@ export class SharedMemoryLedger {
       ? { kind: "fixed", memory, pages: shape.pages, exposed: false }
       : { kind: "growable", memory, maximumPages: shape.maximumPages, exposed: false };
   }
-  private retireGroup(idle: Map<string, GroupBacking[]>, backing: GroupBacking): void {
+  private retireGroup(
+    idle: Map<string, GroupBacking[]>,
+    backing: GroupBacking,
+    unmapped: boolean,
+  ): void {
     const holder = this.values.get(backing.memory);
-    if (!holder || holder.state !== "live") return;
+    if (!holder) return;
+    // Pool reuse keeps it: a later group's proofs say nothing about this one's Workers.
+    if (!unmapped) holder.unproven = true;
+    if (holder.state !== "live") return;
     if (backing.kind !== "fixed" || backing.exposed) {
-      if (backing.exposed) {
-        holder.exposed = true;
-        this.registerReceipt(holder, backing.memory.buffer);
-      }
       holder.state = "awaiting-collection";
       return;
     }
@@ -774,6 +793,14 @@ export class SharedMemoryLedger {
     const pool = idle.get(key) ?? [];
     pool.push(backing);
     idle.set(key, pool);
+  }
+  private exposeGroup(backing: GroupBacking, buffer: SharedArrayBuffer): void {
+    backing.exposed = true;
+    const holder = this.values.get(backing.memory);
+    if (!holder || this.exposedWrappers.has(buffer)) return;
+    holder.exposed = true;
+    this.exposedWrappers.add(buffer);
+    this.registerReceipt(holder, buffer);
   }
   private debt(value: object): void {
     const holder = this.values.get(value);
@@ -1445,7 +1472,7 @@ export class SharedMemoryLedger {
     // A group not retired may still have a member whose native exit is unproven (WebKit can keep
     // a terminated Worker parked). That Worker may still map anything the runtime posted to it.
     const unproven = owned.some(
-      (holder) => holder.label === "memory-group" && holder.state === "live",
+      (holder) => holder.label === "memory-group" && (holder.state === "live" || holder.unproven),
     );
     for (const holder of owned) {
       if (holder.scope === "worker") holder.state = "debt";
