@@ -1,6 +1,7 @@
 import { clearMerge } from "./git-merge";
 import { withIndexLock } from "./git-index";
 import { requireSafeNames } from "./git-names";
+import { shorten } from "./git-revision";
 import {
   commitOf,
   exactRef,
@@ -69,12 +70,10 @@ export async function gitLog(context: GitContext, args: readonly string[]) {
     ["--format", "--pretty", "-n", "--max-count"],
   );
   arity(parsed.paths, 0, 1);
-  const format =
-    parsed.named.get("--format") ??
-    parsed.named.get("--pretty")?.replace(/^format:/, "") ??
-    (parsed.flags.has("--oneline") ? "%h %s" : "medium");
-  if (!new Set(["medium", "%s", "%H", "%h %s", "%H %s"]).has(format))
-    throw new GitFailure("unsupported log format", 129);
+  const format = logFormat(
+    parsed.named.get("--format") ?? parsed.named.get("--pretty"),
+    parsed.flags.has("--oneline"),
+  );
   const count = Number(
     parsed.named.get("-n") ?? parsed.named.get("--max-count") ?? Number.MAX_SAFE_INTEGER,
   );
@@ -85,15 +84,60 @@ export async function gitLog(context: GitContext, args: readonly string[]) {
     ? await firstParent(context, ref, count)
     : await git.log({ ...context, ref, depth: count });
   if (format === "medium") return output(context, commits.map(medium).join("\n"));
-  await output(
-    context,
-    commits
-      .map(
-        ({ oid, commit }) =>
-          `${format.replace("%H", oid).replace("%h", oid.slice(0, 7)).replace("%s", commit.message.split("\n")[0])}\n`,
-      )
-      .join(""),
-  );
+  const entries: string[] = [];
+  for (const { oid, commit } of commits) {
+    const values: Record<string, string> = {
+      H: oid,
+      h: await shorten(context, oid, 7),
+      s: subject(commit.message),
+      n: "\n",
+      "%": "%",
+    };
+    // A function replacement, so `$&` and the other patterns in a subject stay literal.
+    entries.push(format.text.replace(PLACEHOLDER, (_, key: string) => values[key]!));
+  }
+  if (!format.terminator) return output(context, entries.join("\n"));
+  // Native ends each entry with a newline only when the format can print something.
+  if (format.text !== "") await output(context, entries.map((entry) => `${entry}\n`).join(""));
+}
+
+/**
+ * The layout `--format` or `--pretty` names, as native `get_commit_format` reads it: `medium`,
+ * `format:` text separated by newlines, or `tformat:` text, or bare text that is empty or holds
+ * a `%`, each ended by one. Only the placeholders below are supported; anything else is refused.
+ */
+function logFormat(value: string | undefined, oneline: boolean) {
+  if (value === undefined && !oneline) return "medium";
+  if (value === "medium") return value;
+  const spec = value ?? "tformat:%h %s";
+  const terminator = !spec.startsWith("format:");
+  const text = spec.replace(/^t?format:/, "");
+  const named = text === spec && text !== "" && !text.includes("%");
+  if (named || !SUPPORTED_FORMAT.test(text)) throw new GitFailure("unsupported log format", 129);
+  return { text, terminator };
+}
+
+/** The placeholders `--format` supports: `%H`, `%h`, `%s`, `%n` and `%%`. */
+const PLACEHOLDER = /%([Hhsn%])/g;
+/** A format whose every `%` starts a supported placeholder; any other is refused. */
+const SUPPORTED_FORMAT = /^(?:[^%]|%[Hhsn%])*$/s;
+
+/** Git's `isspace`: space, tab, LF and CR. */
+const BLANK_LINE = /^[\t\n\r ]*$/;
+
+/**
+ * Native `format_subject`: after any leading blank lines, the lines up to the next blank line,
+ * each without trailing whitespace, joined by a space.
+ */
+function subject(message: string) {
+  const lines = message.split("\n");
+  const start = lines.findIndex((line) => !BLANK_LINE.test(line));
+  if (start < 0) return "";
+  const end = lines.findIndex((line, index) => index > start && BLANK_LINE.test(line));
+  return lines
+    .slice(start, end < 0 ? undefined : end)
+    .map((line) => line.replace(/[\t\n\r ]+$/, ""))
+    .join(" ");
 }
 
 /** Git's default `log` layout: header, author, author date in its own zone, indented message. */

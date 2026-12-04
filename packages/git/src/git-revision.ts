@@ -130,7 +130,9 @@ async function resolveRevision(context: GitContext, ref: string): Promise<string
   return matches[0]?.oid ?? (await abbreviatedObject(context, ref)) ?? null;
 }
 
-async function shorten(context: GitContext, oid: string, minimum: number): Promise<string> {
+/** The shortest prefix of `oid`, at least `minimum` long, that names only it, as native
+ * `repo_find_unique_abbrev` finds it. */
+export async function shorten(context: GitContext, oid: string, minimum: number): Promise<string> {
   for (let length = minimum; length < 40; length++) {
     const prefix = oid.slice(0, length);
     if (await isUniquePrefix(context, oid, prefix)) return prefix;

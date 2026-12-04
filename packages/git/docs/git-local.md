@@ -34,7 +34,7 @@ Arguments exclude the executable name. Streams receive bytes and may return prom
 | `add`      | Literal files/directories, `.`, `-A`, `-u`, `-f`; stages deletions                                                                                                 |
 | `commit`   | Required `-m`, optional `--allow-empty`; environment identity/date or repository user config                                                                       |
 | `status`   | Porcelain v1 with all untracked files, also the default output                                                                                                     |
-| `log`      | Git's default layout (commit, author, author-zone date, indented message), `%s`, `%H`, `%h %s`, `%H %s` formats, `--oneline`, `--first-parent`, `-n`/`--max-count` |
+| `log`      | Git's default layout (commit, author, author-zone date, indented message); `--format`/`--pretty` with `%H`, `%h`, `%s`, `%n`, `%%`, as `format:`, `tformat:` or bare text; `--oneline`, `--first-parent`, `-n`/`--max-count` |
 | `diff`     | Index/worktree or `--cached`/`--staged`; unified UTF-8 text diff, binary notice, `--name-only`, `--no-prefix`, `--quiet`, `--exit-code`                            |
 | `branch`   | List/current, create, delete `-d`/`-D`; no patterns                                                                                                                |
 | `checkout` | Branch, revision (detached), remote-only branch guess, `-b`; refuses tracked edits that could be lost                                                              |
