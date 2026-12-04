@@ -12,6 +12,7 @@ import {
   type RuntimeReservations,
 } from "../memory/reservations.js";
 import { testReservations } from "./fixtures/shared-memory-platform.js";
+import { CONTROL_GRANT_STATE_BYTES } from "../memory/control.js";
 import {
   attachOwner,
   ownerWorker,
@@ -413,9 +414,20 @@ test("bounded declarations run the real guest and keep its reservation until phy
     await f.supervisor.waitForExit(f.root.pid, f.pid);
     expect(reservations.snapshot().reservedBytes).toBe(before);
     stopped.resolve();
-    await until(() => f.broker.workerMemory().length === 0);
+    // The owner Worker reports the image dropped in its own turn, which may come after the
+    // physical stop: wait for both before reading the exact bytes.
+    const owner = Reflect.get(Reflect.get(f.broker, "owners") as object, "host") as object;
+    const ownerLanes = Reflect.get(owner, "guestLanes") as Map<number, unknown>;
+    await until(() => f.broker.workerMemory().length === 0 && ownerLanes.size === 0);
+    // The physical stop also returns the process's control grant state and its 16-byte
+    // process-owner lane, which went only to its stopped Workers.
     expect(reservations.snapshot().reservedBytes).toBe(
-      before - 8 * 65_536 - 64 * 1024 * 1024 + reservations.snapshot().debtBytes,
+      before -
+        8 * 65_536 -
+        64 * 1024 * 1024 -
+        CONTROL_GRANT_STATE_BYTES -
+        16 +
+        reservations.snapshot().debtBytes,
     );
     expect(f.errors).toEqual([]);
   } finally {

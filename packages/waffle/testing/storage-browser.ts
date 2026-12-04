@@ -634,9 +634,30 @@ async function entryNames(dir: FileSystemDirectoryHandle): Promise<string[]> {
   return names.sort();
 }
 
-const workspaceCases: readonly WorkspaceCase[] = [
-  {
-    label: "reports a diskfs meta entry of the wrong kind beside a legacy layout as an I/O error",
+type VolumeDamage = (volume: FileSystemDirectoryHandle) => Promise<unknown>;
+
+/**
+ * Damage to an OPFS diskfs volume that the legacy probe must report as an I/O error, never as a
+ * missing volume: each case leaves the extents and seeds a legacy `metadata` directory beside it.
+ */
+function legacyProbeDamageCases(): readonly WorkspaceCase[] {
+  const table: readonly (readonly [string, VolumeDamage, (name: string) => string])[] = [
+    [
+      "a diskfs meta entry of the wrong kind",
+      async (volume) => {
+        await volume.removeEntry("meta");
+        await volume.getDirectoryHandle("meta", { create: true });
+      },
+      () => 'OPFS entry "meta" is not a file',
+    ],
+    [
+      "diskfs extents without their meta file",
+      (volume) => volume.removeEntry("meta"),
+      (name) => `OPFS diskfs volume "${name}" has extent files but no "meta" file`,
+    ],
+  ];
+  return table.map(([what, damage, message]) => ({
+    label: `reports ${what} beside a legacy layout as an I/O error`,
     workspaces: 1,
     backends: ["opfs"],
     async run(open, _physical, workspace) {
@@ -646,9 +667,7 @@ const workspaceCases: readonly WorkspaceCase[] = [
       const name = workspace(0);
       const volume = await opfsVolumeDirectory(name);
       check(volume, `No OPFS volume for ${name}`);
-      // The volume's `meta` lease becomes a directory; its extents stay.
-      await volume.removeEntry("meta");
-      await volume.getDirectoryHandle("meta", { create: true });
+      await damage(volume);
       const legacyName = legacyOpfsDirectoryName(name);
       try {
         const root = await navigator.storage.getDirectory();
@@ -659,15 +678,19 @@ const workspaceCases: readonly WorkspaceCase[] = [
           (filesystem) => filesystem.dispose().then(() => undefined),
           (error: unknown) => error,
         );
-        check(refused !== undefined, "A volume with a directory for meta mounted");
-        expectCorrupt('OPFS entry "meta" is not a file')(refused);
+        check(refused !== undefined, `A volume with ${what} mounted`);
+        expectCorrupt(message(name))(refused);
         const after = await entryNames(volume);
         check(after.join() === before.join(), `The refusal changed the volume: ${after.join()}`);
       } finally {
         await removeOpfsDirectoryEntry(legacyName);
       }
     },
-  },
+  }));
+}
+
+const workspaceCases: readonly WorkspaceCase[] = [
+  ...legacyProbeDamageCases(),
   {
     label: "reports UNSUPPORTED_FORMAT when opening a future diskfs format",
     workspaces: 1,

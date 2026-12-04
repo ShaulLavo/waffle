@@ -1,4 +1,5 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, setDefaultTimeout, test } from "bun:test";
+import { collectGarbage } from "./collect-garbage.ts";
 import type { HostCommand } from "../proc/command.js";
 import { controlLoad } from "../proc/control.js";
 import { directoryAdmissionVersion, directorySlots } from "../proc/directory.js";
@@ -15,6 +16,9 @@ import {
   type OwnerVfsFixture,
   type OwnerVfsImage,
 } from "./owner-spawn-vfs-fixture.js";
+
+// Above collectGarbage's 10 s hang cap, so it, not Bun's 5 s default, decides a failure.
+setDefaultTimeout(30_000);
 
 // §7 owner-spawn checks that need the real kernel: SPAWN_FDS, attachSpawnedLane, procfs and
 // the runtime lane ledger, behind the real page broker and process owner.
@@ -61,19 +65,6 @@ function clonedChildren(f: OwnerVfsFixture): number[] {
     if (req.type === "spawnFds") children.push(req.childPid);
   };
   return children;
-}
-
-/** Collect until the ledger settles; receipts for unreachable lanes arrive asynchronously. */
-/**
- * Collect until `settled` holds; lane receipts arrive asynchronously, later when other suites
- * share the heap. Resolves either way; the caller asserts the outcome.
- */
-async function collect(settled: () => boolean = () => true): Promise<void> {
-  const deadline = performance.now() + 10_000;
-  for (let round = 0; round < 5 || (!settled() && performance.now() < deadline); round++) {
-    Bun.gc(true);
-    await Bun.sleep(5);
-  }
 }
 
 async function procPids(image: OwnerVfsImage): Promise<number[]> {
@@ -214,13 +205,13 @@ test("R2 #6: a child whose parent stops before page receipt takes its lane from 
   // The parent stops and is reaped while the launch payload is still in flight.
   expect(await f.retire(parent)).toMatchObject({ kind: "signaled", code: 9 });
   await f.fs.drain();
-  await collect();
+  await collectGarbage();
   const settled = f.charges();
   await f.owner.deliver();
   const lane = await useOrphan(f, childPid, parent, settled);
   // The child retired: the page released its lane, and the ledger charge returns with it.
   await until(() => !f.pageLanes().includes(lane), "the page's lane release");
-  await collect(() => f.charges() <= settled);
+  await collectGarbage(() => f.charges() <= settled);
   expect(f.charges()).toBeLessThanOrEqual(settled);
   expect(f.diagnostics).toEqual([]);
 });
