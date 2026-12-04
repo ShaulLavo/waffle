@@ -42,6 +42,19 @@ async function list(): Promise<void> {
     },
   });
 }
+function unresponsiveDuringProbe(): Promise<never> {
+  // The case-start ACK can arrive while the driver still waits for navigation.
+  Object.defineProperty(window, "__pageRunner", {
+    get() {
+      const until = performance.now() + 4500;
+      while (performance.now() < until) {
+        /* Hold the renderer through the probe, then let the browser close. */
+      }
+      return reporter.observation;
+    },
+  });
+  return unsettled();
+}
 async function oneCase(request: Extract<WorkerRequest, { kind: "run" }>): Promise<void> {
   const caseId = `${request.backend}: ${request.label}`;
   if (mode === "empty-complete") return;
@@ -54,13 +67,7 @@ async function oneCase(request: Extract<WorkerRequest, { kind: "run" }>): Promis
     caseId: mode === "cross-group" ? "opfs: wrong group" : caseId,
   });
   if (mode === "case-hang") return unsettled();
-  if (mode === "page-unresponsive") {
-    const until = performance.now() + 8000;
-    while (performance.now() < until) {
-      /* Outlast the actual probe, then release the fixture so teardown can join WebKit. */
-    }
-    return unsettled();
-  }
+  if (mode === "page-unresponsive") return unresponsiveDuringProbe();
   if (mode === "wrong-label" || mode === "worker-timeout" || mode === "aggregate-error") {
     await failedWorker(request, caseId);
     return;

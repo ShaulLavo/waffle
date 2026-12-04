@@ -235,6 +235,15 @@ export class BrowserRunnerLifecycle {
   }
   async launch(name: keyof typeof engines): Promise<Browser> {
     this.assertLive();
+    if (name === "firefox") {
+      // Playwright allocates the temporary profile before checking its bundled executable.
+      const executable = engines.firefox.executablePath();
+      if (!(await Bun.file(executable).exists()))
+        throw new Error(
+          `Firefox executable doesn't exist at ${executable}. Run bunx playwright install firefox.`,
+        );
+      this.assertLive();
+    }
     const owner: Owner<Browser> = {
       confirmFailedLaunch: this.failedLaunchConfirmation(name),
       observeClose: this.observeBrowserClose,

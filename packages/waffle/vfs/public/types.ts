@@ -206,6 +206,7 @@ export interface RootedFilesystem extends RootedCommonOperations {
 }
 
 export interface MountManager {
+  /** Snapshot of the kernel's mount table. Throws the latched error after owner loss. */
   list(): readonly MountInfo[];
   mount(spec: MountSpec): Promise<MountInfo>;
   bind(
