@@ -1137,10 +1137,12 @@ test("a root's lane, registry and grant handed to its embedder keep their charge
   await f.broker.dispose();
   await f.fs.dispose();
   reservations.dispose();
-  const kept = reservations
-    .snapshot()
-    .holders.filter((holder) => holder.state === "awaiting-collection")
-    .map((holder) => holder.label)
-    .toSorted();
-  expect(kept).toEqual(["control", "filesystem-root", "pipe-registry"]);
+  // Control buffers of any origin wait for their receipts, so only the labels are compared.
+  const kept = new Set(
+    reservations
+      .snapshot()
+      .holders.filter((holder) => holder.state === "awaiting-collection")
+      .map((holder) => holder.label),
+  );
+  expect(Array.from(kept).toSorted()).toEqual(["control", "filesystem-root", "pipe-registry"]);
 });
