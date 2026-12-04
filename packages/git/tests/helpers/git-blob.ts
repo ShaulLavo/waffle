@@ -1,4 +1,4 @@
-import * as git from "isomorphic-git";
+import * as git from "#isomorphic-git";
 import type { GitFilesystem } from "../../src/git-types";
 
 export async function gitBlob(fs: GitFilesystem, dir: string, ref: "HEAD" | "INDEX", path: string) {
