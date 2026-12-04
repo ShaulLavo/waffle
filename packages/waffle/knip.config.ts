@@ -95,6 +95,9 @@ export default {
         // Guests that end right after start (scripts/test-browser.ts). Its runner bundles the page.
         "tests/fast-exit-browser{,-runner}.ts",
         "tests/fixtures/fast-exit-worker.ts",
+        // Silent filesystem Worker exit (scripts/test-browser.ts). Its runner bundles the page.
+        "tests/vfs-silent-exit-browser{,-runner}.ts",
+        "tests/fixtures/silent-exit-fs-worker.ts",
         // Wasm trap frame symbol diagnostics browser test (scripts/test-browser.ts).
         "tests/interrupt-symbols-browser{,-runner}.ts",
         "tests/fixtures/interrupt-symbols-worker.ts",

@@ -428,3 +428,25 @@ test("the page's end of a root image port closes when the image retires or the o
     }
   }
 });
+
+test("R4 #3: a root refused during the fault fence leaves no host directory behind", () => {
+  const host = new ProcessOwnerHost({
+    worker: () => new InProcessOwnerWorker() as unknown as Worker,
+    allocate: (length) => new SharedArrayBuffer(length),
+    launch() {},
+    // The kernel fence stays pending: a root can still reach registration in this window.
+    fault() {},
+  });
+  const root = (pid: number) => {
+    const transport = createWorkerProcessTransport({ capacity: 4, pid });
+    transport.data = { pipeRegistry: new PipePublicationRegistry().handle() };
+    return transport;
+  };
+  const filesystem = createTestVfsIdentity();
+  host.registerRoot(root(1), filesystem);
+  host.terminate();
+  expect(() => host.registerRoot(root(2), filesystem)).toThrow("process owner was terminated");
+  // Only the root registered before the fault is woken by it and released after teardown.
+  expect((Reflect.get(host, "roots") as Map<number, unknown>).size).toBe(1);
+  host.dispose();
+});

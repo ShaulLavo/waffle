@@ -76,6 +76,7 @@ import {
   type VolumeId,
 } from "./types.js";
 import { VfsWatchManager } from "./watch.js";
+import { retainWalkedInode, retryVanishedInode, useWalkedInode } from "./walk-retry.js";
 
 export interface MountDriverOptions {
   readonly at: BytePath;
@@ -347,7 +348,11 @@ export class VfsEngine {
   }
 
   /** Resolve a host lookup once, keeping the selected inode for any further reads. */
-  async lookupPath(path: Uint8Array) {
+  lookupPath(path: Uint8Array) {
+    return retryVanishedInode(() => this.lookupPathOnce(path));
+  }
+
+  private async lookupPathOnce(path: Uint8Array) {
     const caller = ROOT_CALLER;
     const target = await this.resolveExisting(
       path,
@@ -419,18 +424,20 @@ export class VfsEngine {
     cwd?: RetainedDirRef,
   ): Promise<FusedReadStream> {
     const root = this.requireRootMount();
-    const target = await this.resolveExisting(
-      encodeBytePath(path),
-      this.unconfinedPolicy(root, caller, true, cwd),
-    );
-    this.retainMountRef(target.mount.id);
-    return openFusedRevisionStream(
-      this.toRootedMountView(target.mount),
-      target,
-      maxBytes,
-      caller,
-      () => this.releaseMountRef(target.mount.id),
-    );
+    return retryVanishedInode(async () => {
+      const target = await this.resolveExisting(
+        encodeBytePath(path),
+        this.unconfinedPolicy(root, caller, true, cwd),
+      );
+      this.retainMountRef(target.mount.id);
+      return openFusedRevisionStream(
+        this.toRootedMountView(target.mount),
+        target,
+        maxBytes,
+        caller,
+        () => this.releaseMountRef(target.mount.id),
+      );
+    });
   }
 
   /** Read symlink target across mounts (ordinary guest VFS traversal). */
@@ -440,19 +447,21 @@ export class VfsEngine {
     cwd?: RetainedDirRef,
   ): Promise<Uint8Array> {
     const root = this.requireRootMount();
-    const target = await this.resolveExisting(
-      encodeBytePath(path),
-      this.unconfinedPolicy(root, caller, false, cwd),
-    );
-    return this.readResolvedLink(target, caller);
+    return retryVanishedInode(async () => {
+      const target = await this.resolveExisting(
+        encodeBytePath(path),
+        this.unconfinedPolicy(root, caller, false, cwd),
+      );
+      return this.readResolvedLink(target, caller);
+    });
   }
 
   private async readResolvedLink({ mount, inode }: ExistingTarget, caller: CallerContext) {
     this.retainMountRef(mount.id);
     try {
-      mount.driver.retainOpen(inode.ino);
+      retainWalkedInode(mount.driver, inode.ino);
       try {
-        return (await mount.driver.readlink(caller, inode.ino)).target;
+        return (await useWalkedInode(mount.driver.readlink(caller, inode.ino))).target;
       } finally {
         mount.driver.releaseOpen(inode.ino);
       }
@@ -1002,7 +1011,14 @@ export class VfsEngine {
    * Single canonical pathname walker shared by stat, open, O_CREAT, mutations, and mkdir -p.
    * Crosses stacked mounts cleanly and preserves accurate entry & symlink-chain bindings.
    */
-  private async resolveUnified(
+  private resolveUnified(
+    rawPath: Uint8Array,
+    policy: ResolvePolicy,
+  ): Promise<UnifiedResolveResult> {
+    return retryVanishedInode(() => this.resolveUnifiedOnce(rawPath, policy));
+  }
+
+  private async resolveUnifiedOnce(
     rawPath: Uint8Array,
     policy: ResolvePolicy,
   ): Promise<UnifiedResolveResult> {
@@ -1159,7 +1175,8 @@ export class VfsEngine {
     readonly entryVersion: string;
     readonly requireDir: boolean;
   }> {
-    const link = await curMount.driver.readlink(policy.caller, symlinkIno);
+    // A link retargeted after the walk found it is freed; walk the path again to follow the new one.
+    const link = await useWalkedInode(curMount.driver.readlink(policy.caller, symlinkIno));
     if (link.magicLink) rejectMagicSymlink(policy);
     const { nextMount, nextInode, trailingSlash } = applySymlinkTarget(
       link.target,
@@ -1224,9 +1241,10 @@ export class VfsEngine {
     policy: ResolvePolicy,
     assertLive?: () => Promise<void>,
   ): Promise<VfsOpenFile> {
+    // O_CREAT walks under the mutation chain, where no rename or unlink can free its target.
     const opened = options.create
       ? await this.runSerializedMutation(() => this.openInner(rawPath, options, policy, assertLive))
-      : await this.openInner(rawPath, options, policy, assertLive);
+      : await retryVanishedInode(() => this.openInner(rawPath, options, policy, assertLive));
     if (!opened.pendingTruncate) return opened.file;
     const { mount, inode, caller } = opened.pendingTruncate;
     try {
@@ -1293,14 +1311,19 @@ export class VfsEngine {
 
     // Pin mount and inode refs BEFORE awaiting async device open or serialized O_TRUNC.
     this.retainMountRef(target.mount.id);
-    target.mount.driver.retainOpen(target.inode.ino);
     let ptyHandle: DevfsPtyHandle | undefined;
+    let inodeRetained = false;
     try {
+      retainWalkedInode(target.mount.driver, target.inode.ino);
+      inodeRetained = true;
+      if (!options.create) {
+        await useWalkedInode(target.mount.driver.getattr(policy.caller, target.inode.ino));
+      }
       if (isDevice && target.mount.driver instanceof DevfsDriver) {
         ptyHandle = await target.mount.driver.openDeviceResource(policy.caller, target.inode.ino);
       }
     } catch (err) {
-      target.mount.driver.releaseOpen(target.inode.ino);
+      if (inodeRetained) target.mount.driver.releaseOpen(target.inode.ino);
       await this.releaseMountRef(target.mount.id);
       throw err;
     }

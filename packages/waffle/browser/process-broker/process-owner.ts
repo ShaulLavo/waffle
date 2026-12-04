@@ -85,7 +85,6 @@ export class ProcessOwnerHost {
       .pipeRegistry;
     if (!registry) throw new TypeError("process root has no pipe registry");
     const key = this.nextKey++;
-    this.roots.set(key, transport.directory);
     this.post({
       type: "root",
       key,
@@ -94,6 +93,8 @@ export class ProcessOwnerHost {
       pipeRegistry: registry,
       vfsAllocator: filesystem.allocator,
     });
+    // Only a root the owner accepted is woken on fault and released after teardown.
+    this.roots.set(key, transport.directory);
     return key;
   }
 
