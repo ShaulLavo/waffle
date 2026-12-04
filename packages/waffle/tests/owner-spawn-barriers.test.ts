@@ -403,7 +403,8 @@ test("R1 #7: a malformed fd mapping is refused before the owner retains the pipe
   expect(f.kernel.cloned).toEqual([]);
 });
 
-test("a retired image is reported dropped only once the request it accepted has completed", async () => {
+/** A spawn the owner holds after cloning: its image's request is still being served. */
+async function heldSpawn() {
   const f = fixture();
   const held = Promise.withResolvers<void>();
   let reached = false;
@@ -414,12 +415,42 @@ test("a retired image is reported dropped only once the request it accepted has 
   f.steps.hold = held.promise;
   const spawning = f.spawn();
   await until(() => reached, "the held spawn");
+  const finish = () => {
+    held.resolve();
+    return spawning;
+  };
+  return { f, channel: f.spawnChannel, finish };
+}
+
+test("a retired image is reported dropped only once the request it accepted has completed", async () => {
+  const { f, channel, finish } = await heldSpawn();
   // The spawning image's lane: the page retires it while its request is still being served.
-  const channel = f.spawnChannel;
   f.owner.retire(channel);
   await f.owner.settle();
   expect(f.owner.dropped(channel)).toBe(false);
-  held.resolve();
-  await spawning;
+  await finish();
   await until(() => f.owner.dropped(channel), "the owner's drop report");
+});
+
+test("a released root is reported dropped only once the work its images accepted has completed", async () => {
+  const { f, channel, finish } = await heldSpawn();
+  // The page retires the images and releases their root while the spawn still writes the root.
+  f.owner.retire(channel);
+  f.owner.retire(f.rootChannel);
+  f.owner.releaseRoot();
+  await f.owner.settle();
+  expect(f.owner.rootDropped()).toBe(false);
+  await finish();
+  await until(() => f.owner.rootDropped(), "the owner's root drop report");
+});
+
+test("a released root with no work in flight is reported dropped once its images are retired", async () => {
+  const f = fixture();
+  f.owner.retire(f.spawnChannel);
+  f.owner.releaseRoot();
+  await f.owner.settle();
+  // The root's own image is still registered, and holds the root's directory and pipe registry.
+  expect(f.owner.rootDropped()).toBe(false);
+  f.owner.retire(f.rootChannel);
+  await until(() => f.owner.rootDropped(), "the owner's root drop report");
 });

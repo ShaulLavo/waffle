@@ -621,7 +621,7 @@ export class BrowserProcessBroker {
       if (root && !this.options.table.job(root.job)?.members.size)
         this.options.table.removeJob(root.job);
       this.rootDirectories.forgetCompleted(pid);
-      this.commands.delete(pid);
+      const command = this.commands.delete(pid);
       this.rootDirectories.forgetReservation(pid);
       this.preparations.removeRoot(pid);
       this.commandLaunch.remove(pid);
@@ -631,7 +631,8 @@ export class BrowserProcessBroker {
       this.capturedControllerRevocations.delete(pid);
       this.quiescedControllers.delete(pid);
       this.revokedControllers.delete(pid);
-      this.owners.release(pid);
+      const transport = this.rootDirectories.transportFor(pid);
+      this.images.rootRetired(transport, command, this.owners.release(pid));
       this.rootDirectories.forgetTransport(pid);
       this.terminalOutputs.retire(pid);
       this.rootDirectories.forgetRegistry(pid);
@@ -678,6 +679,7 @@ export class BrowserProcessBroker {
     this.commands.register(transport, options, programs, this.options);
     try {
       await this.adoptRuntimeRoot(transport, options);
+      if (!this.options.processesPrivate?.()) this.images.exposeCommandRoot(transport);
       this.owners.registerCommandImage(transport);
     } catch (error) {
       if (!this.rootDirectories.transportFor(transport.pid)) this.commands.delete(transport.pid);
@@ -742,6 +744,10 @@ export class BrowserProcessBroker {
   /** Settles once a latched process-owner fault has torn this broker down. */
   processFaultSettled(): Promise<unknown> {
     return this.owners.faultSettled();
+  }
+  /** Embedder code may now reach every live command root: their buffers keep their charges. */
+  exposeCommandRoots(): void {
+    for (const root of this.commands.roots()) this.images.exposeCommandRoot(root);
   }
   /**
    * A command root whose adoption failed never ran: its lanes return once the kernel let go and

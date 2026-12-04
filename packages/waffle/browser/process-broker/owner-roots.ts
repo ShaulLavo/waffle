@@ -126,9 +126,10 @@ export class OwnerRoots {
     return this.host.registerImage(root.key, transport, filesystem, true);
   }
 
-  release(pid: number): void {
+  /** Resolves `true` once the process owner proved it dropped the root; see `releaseRoot`. */
+  release(pid: number): Promise<boolean> {
     const root = this.roots.get(pid);
-    if (!root) return;
+    if (!root) return Promise.resolve(false);
     const image = this.images.get(pid);
     this.images.delete(pid);
     this.roots.delete(pid);
@@ -136,10 +137,11 @@ export class OwnerRoots {
     this.receipts.forgetRoot(root.key);
     try {
       if (image) this.host.retireImage(image.key);
-      this.host.releaseRoot(root.key);
+      return this.host.releaseRoot(root.key);
     } catch (error) {
       // A faulted or disposed owner no longer holds the root.
       if (this.host.failed === undefined && !this.broker.suspended()) this.broker.report(error);
+      return Promise.resolve(false);
     }
   }
 

@@ -1,6 +1,8 @@
+import { commandRootReleased } from "../command-owner.js";
 import { checkGuestImage } from "./guest-admission.js";
 import { filesystemIdentity } from "./descriptor-transport.js";
 import { HeldLanes } from "./held-lanes.js";
+import { MappedDirectories } from "./mapped-directories.js";
 import { initializeBootstrapClaim } from "../../core/control/bootstrap-claim.ts";
 import { WorkerStartError } from "../../proc/start-diagnostic.ts";
 import { requireGroupPlan } from "../../link/issuance.js";
@@ -239,6 +241,7 @@ export class ProcessImages {
       | "memoryGroups"
       | "notificationWorker"
       | "observeOperations"
+      | "processesPrivate"
     >,
     private readonly owners: {
       readonly transport: WorkerProcessBroker;
@@ -285,6 +288,46 @@ export class ProcessImages {
     const served = this.#heldLanes.serves(pid, staged.identity);
     await staged.rollback(!served);
     if (served) this.lanesStopped(pid, staged.identity, true);
+  }
+
+  readonly #directories = new MappedDirectories();
+
+  /**
+   * A retired root. A command root's process directory, exec transfer buffer and pipe registry:
+   * `runtime.run` minted them, so they return once the process owner dropped the root, every
+   * image of its tree physically stopped, run-command let go of it, and no embedder code could
+   * have reached them. Until then only weak references wait here, so a proof that never comes
+   * leaves them to receipts.
+   */
+  rootRetired(
+    root: WorkerProcessTransport | undefined,
+    command: boolean,
+    ownerDropped: Promise<boolean>,
+  ): void {
+    if (!root) return;
+    if (!command) {
+      this.#directories.forget(workerProcessDirectoryId(root));
+      return;
+    }
+    const held = Array.from(commandRootBuffers(root), ({ label, buffer }) => ({
+      label,
+      buffer: new WeakRef(buffer),
+    }));
+    const unmapped = this.#directories.unmapped(workerProcessDirectoryId(root));
+    void Promise.all([ownerDropped, unmapped, commandRootReleased(root)]).then(
+      ([dropped, stopped]) => {
+        if (!dropped || !stopped || !this.options.processesPrivate?.()) return;
+        for (const { label, buffer } of held) {
+          const backing = buffer.deref();
+          if (backing) this.options.reservations.release(label, backing);
+        }
+      },
+    );
+  }
+
+  /** Embedder code may reach `root`'s buffers: they keep their charges until their receipts. */
+  exposeCommandRoot(root: WorkerProcessTransport): void {
+    for (const { buffer } of commandRootBuffers(root)) this.options.reservations.expose(buffer);
   }
 
   /** `pid`'s admitted transport was replaced or dropped. */
@@ -728,6 +771,7 @@ export class ProcessImages {
     };
     this.captureImageState(child);
     this.children.set(context.pid, child);
+    this.#directories.mapped(child.identity.directory, child);
     context.registerRevocation(() => {
       this.options.filesystem.revoke(filesystem);
       void child.threads
@@ -838,6 +882,7 @@ export class ProcessImages {
     };
     this.captureImageState(child);
     this.children.set(context.pid, child);
+    this.#directories.mapped(child.identity.directory, child);
     const operations = this.captureOperations(child, options, diagnostics);
     context.registerRevocation(() => this.disposeNetwork(child));
     let connection: FilesystemConnection | undefined;
@@ -1276,6 +1321,7 @@ export class ProcessImages {
         .then(() => {
           child.stopped = true;
           this.lanesStopped(child.context.pid, child.filesystem, true);
+          this.#directories.stopped(child.identity.directory, child, true);
           if (child.ownerImage !== undefined)
             this.host.processOwnerImageStopped(child.ownerImage, true);
           if (this.children.get(child.context.pid) === child)
@@ -1303,6 +1349,7 @@ export class ProcessImages {
       child.workerImage?.retireAllocation();
       // A group member's stop is no exit proof: its Worker may still map its lanes.
       this.lanesStopped(child.context.pid, child.filesystem, !child.group);
+      this.#directories.stopped(child.identity.directory, child, !child.group);
       if (child.ownerImage !== undefined)
         this.host.processOwnerImageStopped(child.ownerImage, !child.group);
       if (this.children.get(child.context.pid) === child) this.children.delete(child.context.pid);
@@ -1369,4 +1416,14 @@ export class ProcessImages {
       this.host.report(error);
     }
   }
+}
+
+/** A command root's own buffers: its process directory, exec transfer buffer and pipe registry. */
+function* commandRootBuffers(
+  root: WorkerProcessTransport,
+): Iterable<{ readonly label: "control" | "pipe-registry"; readonly buffer: SharedArrayBuffer }> {
+  yield { label: "control", buffer: root.directory };
+  if (root.commandTransfer) yield { label: "control", buffer: root.commandTransfer };
+  const data = root.data as { pipeRegistry?: { buffer: SharedArrayBuffer } } | undefined;
+  if (data?.pipeRegistry) yield { label: "pipe-registry", buffer: data.pipeRegistry.buffer };
 }
