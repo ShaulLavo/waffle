@@ -39,8 +39,10 @@
       "Keep form feed and vertical tab in config values, as Git's isspace does",
       "Write a symbolic ref's target without trimming it",
       "Read loose refs as native parse_loose_ref_contents does: ASCII whitespace, ref: with optional space, NUL-ended targets, either-case IDs with trailing metadata",
-      "Drop only the final newline of packed-refs instead of trimming it",
-      "Decode packed-refs as strict UTF-8 and refuse a raw packed name with EILSEQ",
+      "Follow a symbolic ref's target by its exact ref name, and treat other loose contents as broken",
+      "Read, list and rewrite packed-refs with one byte-level reader following refs/packed-backend.c, exported from managers with checkRefnameFormat",
+      "Refuse packed-refs with EILSEQ when a record's name is not valid UTF-8",
+      "Read a config variable with no '=' as boolean true",
       "Read .git/shallow in native fgets records and refuse one without an object ID"
     ],
     "licenseSha256": "b916888fb16893c3a1df138543f994b96bb6892d74b6777c3a080d9cd2520c48"

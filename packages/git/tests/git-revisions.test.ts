@@ -724,6 +724,30 @@ const recipes: Record<string, Recipe> = {
       ["checkout", "solo"],
     ],
   },
+  "checkout.defaultRemote with no value": {
+    setup(git, dir) {
+      sides(git, dir);
+      git("remote", "add", "origin", "https://example.invalid/origin.git");
+      git("update-ref", "refs/remotes/origin/solo", "side1");
+      writeFileSync(join(dir, ".git/config"), `${readFileSync(join(dir, ".git/config"), "utf8")}[checkout]\n\tdefaultRemote\n`);
+    },
+    commands: [
+      ["checkout", "solo"],
+      ["switch", "solo"],
+      ["checkout", "side1"],
+    ],
+  },
+  "branch with a start point that names nothing, and deleting a missing branch": {
+    setup(git, dir) {
+      sides(git, dir);
+    },
+    commands: [
+      ["branch", "fresh", "missing"],
+      ["branch", "fresh", "side1"],
+      ["branch", "-D", "missing"],
+      ["branch", "-d", "missing"],
+    ],
+  },
   "checkout.defaultRemote naming a remote without the branch": {
     setup(git, dir) {
       sides(git, dir);

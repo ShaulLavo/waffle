@@ -5,11 +5,6 @@ import { GitFailure, type GitContext } from "./git-context";
 import { NOT_UTF8 } from "./git-filesystem";
 import { packedRefs } from "./git-refs";
 
-declare module "isomorphic-git/managers" {
-  /** The tree parser's reserved-name rule, which the patched managers entry exports. */
-  export function isReservedEntryName(name: string): boolean;
-}
-
 /**
  * Refuse, before a command changes anything, every name it could not safely write back or
  * install. A command that reads trees or the index calls this first: it reads the index without

@@ -141,9 +141,14 @@ export async function gitBranch(context: GitContext, args: readonly string[]) {
   arity(parsed.paths, 1, parsed.flags.has("-d") || parsed.flags.has("-D") ? 1 : 2);
   if (parsed.flags.has("--list")) throw new GitFailure("branch list patterns are unsupported", 129);
   const ref = parsed.paths[0];
-  if (!parsed.flags.has("-d") && !parsed.flags.has("-D"))
-    return git.branch({ ...context, ref, object: parsed.paths[1] });
+  if (!parsed.flags.has("-d") && !parsed.flags.has("-D")) {
+    const start = parsed.paths[1] ?? "HEAD";
+    const commit = await startCommit(context, start, `not a valid object name: '${start}'`);
+    return git.branch({ ...context, ref, object: commit });
+  }
   if (ref === current) throw new GitFailure("cannot delete the checked out branch", 1);
+  if ((await exactRef(context, `refs/heads/${ref}`)) === undefined)
+    throw new GitFailure(`branch '${ref}' not found`, 1);
   if (!parsed.flags.has("-D")) await requireMerged(context, ref);
   await git.deleteBranch({ ...context, ref });
 }
@@ -250,9 +255,12 @@ async function checkoutGuess(context: GitContext, name: string, detach: boolean,
  * only remote that has the branch, else the one `checkout.defaultRemote` names among several.
  */
 async function uniqueTracking(context: GitContext, name: string) {
+  // Native reads the setting first, as a string, so a key with no value fails every guess.
+  const preferred: unknown = await git.getConfig({ ...context, path: "checkout.defaultRemote" });
+  if (preferred === true)
+    throw new GitFailure("missing value for 'checkout.defaultremote'", 128);
   const found = await trackingRefs(context, name);
   if (found.length < 2) return found[0];
-  const preferred: unknown = await git.getConfig({ ...context, path: "checkout.defaultRemote" });
   const chosen = found.find(({ remote }) => remote === preferred);
   if (chosen) return chosen;
   const remotes = found.map(({ remote }) => remote).join(", ");
@@ -264,16 +272,23 @@ async function uniqueTracking(context: GitContext, name: string) {
  * also names refs, the one ref it names. Native refuses a start point that names several refs.
  */
 async function createBranch(context: GitContext, branch: string, start: string) {
-  const revision = await resolveRevision(context, start);
   const notCommit = `'${start}' is not a commit and a branch '${branch}' cannot be created from it`;
-  if (revision === undefined) throw new GitFailure(notCommit, 128);
-  const refs = await matchingRefs(context, start);
-  if (refs.length > 1) throw new GitFailure(`ambiguous object name: '${start}'`, 128);
-  const commit = await commitOf(context, refs[0]?.oid ?? revision.oid);
-  if (commit === undefined) throw new GitFailure(notCommit, 128);
+  const commit = await startCommit(context, start, notCommit);
   await requireSafeNames(context, [commit]);
   await clean(context);
   await createAndCheckout(context, branch, commit);
+}
+
+/** The commit a new branch starts at, resolved once by Waffle's lookup, as native
+ * `create_branch` does, so the ref is written with the commit the command checked. */
+async function startCommit(context: GitContext, start: string, invalid: string) {
+  const revision = await resolveRevision(context, start);
+  if (revision === undefined) throw new GitFailure(invalid, 128);
+  const refs = await matchingRefs(context, start);
+  if (refs.length > 1) throw new GitFailure(`ambiguous object name: '${start}'`, 128);
+  const commit = await commitOf(context, refs[0]?.oid ?? revision.oid);
+  if (commit === undefined) throw new GitFailure(invalid, 128);
+  return commit;
 }
 
 async function requireCommit(context: GitContext, oid: string, name: string) {

@@ -681,6 +681,16 @@ exports.readPackedRefs = readPackedRefs;`,
 const VARIABLE_LINE_REGEX = /^([A-Za-z][A-Za-z0-9-]*)(?:[ \\t]*=(.*))?$/s;`,
   },
   {
+    // A variable with no '=' read as the string 'true', the same as '= true'. Native keeps it
+    // valueless: a boolean reads it as true, but a string such as \`checkout.defaultRemote\`
+    // refuses it (\`config_error_nonbool\`). Upstream's own \`bool\` schema accepts a boolean.
+    pristine: `    const [name, rawValue = 'true'] = matches.slice(1);
+    return [name, parseValue(rawValue)]`,
+    patched: `    const [name, rawValue] = matches.slice(1);
+    // Waffle: a name with no '=' is valueless, which reads as boolean true, not the string.
+    return [name, rawValue === undefined ? true : parseValue(rawValue)]`,
+  },
+  {
     // The symbolic-ref writer trimmed its target with `String#trim`, which strips U+2028 and
     // U+2029, so checking out `tail<U+2029>` pointed HEAD at `refs/heads/tail`. Native
     // `create_symref` writes the name as given.
