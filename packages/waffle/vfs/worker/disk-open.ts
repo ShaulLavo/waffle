@@ -1,10 +1,7 @@
-import type { ParsedBytePath } from "../bytes.js";
-import type { DiskfsDriver } from "../diskfs/engine.js";
-import type { VfsEngine } from "../engine.js";
-import { ROOT_CALLER, type MountInfo } from "../types.js";
 import { readCatalogRow } from "../diskfs/workspace-catalog.js";
 import { acquireWorkspaceLock, hasWebLocks } from "../diskfs/workspace-lock.js";
 import { Errno, VfsErrnoError } from "../errno.js";
+import { raceAbort } from "./legacy-format.js";
 import type { KernelWorkerInitConfig, KernelWorkerMountConfig } from "./protocol.js";
 
 const MAX_WORKSPACE_ID_BYTES = 1024;
@@ -52,6 +49,29 @@ export async function diskTarget(
 }
 
 /**
+ * Take the workspace lock for a mount the catalog allows. The first catalog read refuses an
+ * unknown or removed workspace before the mount requests, or waits on, the lock. The second runs
+ * under the lock, which `workspaces.remove` holds while it tombstones a row, so a removal can never
+ * land between the check and the open. A refused recheck releases the lock.
+ */
+export async function lockEligibleDisk(
+  workspace: string,
+  spec: KernelWorkerMountConfig,
+  config: KernelWorkerInitConfig,
+  cancelled: AbortSignal,
+): Promise<{ readonly target: DiskTarget; readonly releaseLock: (() => void) | undefined }> {
+  await raceAbort(diskTarget(workspace, spec), cancelled, "Diskfs open cancelled");
+  const releaseLock = await lockWorkspaceDisk(workspace, config, cancelled);
+  try {
+    const target = await raceAbort(diskTarget(workspace, spec), cancelled, "Diskfs open cancelled");
+    return { target, releaseLock };
+  } catch (error) {
+    releaseLock?.();
+    throw error;
+  }
+}
+
+/**
  * Hold the exclusive workspace lock for a mount, or undefined where Web Locks are missing. The
  * release is safe to call more than once. `onBusy: "wait"` waits until `cancelled`; `onBusy:
  * "error"` with a reload grace waits that long for a reloading page's owner to let go, then fails
@@ -87,25 +107,4 @@ async function acquireDiskLock(
     if (cancelled.aborted || !expired.aborted) throw error;
     throw new VfsErrnoError(Errno.EBUSY, "Workspace is open in another owner");
   }
-}
-
-export function attachDiskfs(
-  engine: VfsEngine,
-  spec: KernelWorkerMountConfig,
-  driver: DiskfsDriver,
-  parsed: ParsedBytePath,
-): Promise<MountInfo> {
-  return engine.mount(
-    {
-      at: spec.at,
-      driver,
-      type: "diskfs",
-      readOnly: spec.readOnly ?? false,
-      noexec: spec.noexec ?? false,
-      nodev: spec.nodev ?? false,
-      createMountPoint: false,
-    },
-    ROOT_CALLER,
-    parsed,
-  );
 }

@@ -158,6 +158,26 @@ test("dry-run detects read-only and file components after a missing directory", 
   expect(await runtime.filesystem.lookup("/missing")).toBeUndefined();
 });
 
+test("a mount under a removed bind root fails before locking or reading the catalog", async () => {
+  const { idb, locks } = withBrowserStorage();
+  const { id } = await createBrowserWorkspacesApi().create({ name: "removed bind root" });
+  const runtime = memoryRuntime();
+  await runtime.filesystem.ready();
+  await runtime.filesystem.mkdirp("/source");
+  await runtime.filesystem.mkdirp("/bind");
+  const source = await runtime.filesystem.root("/source");
+  await runtime.mounts.bind(source, "/bind", { readOnly: false });
+  await source.close();
+  expect(await runtime.filesystem.remove("/source")).toBe(true);
+  const opened = idb.opened.length;
+  const requested = locks.requested.length;
+  expect(await rejection(runtime.mounts.mount(diskMount(id, "/bind/child")))).toMatchObject({
+    errno: Errno.ENOENT,
+  });
+  expect(locks.requested.length).toBe(requested);
+  expect(idb.opened.length).toBe(opened);
+});
+
 test("workspace length errors precede invalid mount path errors", async () => {
   withBrowserStorage();
   const runtime = memoryRuntime();
@@ -339,7 +359,8 @@ test("a named root in an origin without a catalog opens only its own volume", as
   await runtime.filesystem.ready();
   idb.opened.length = 0;
   await runtime.mounts.mount(diskMount(id));
-  expect(idb.opened).toEqual([WORKSPACE_CATALOG_NAME, volumeName(id)]);
+  // One catalog read checks the row before the lock, the other re-reads it under the lock.
+  expect(idb.opened).toEqual([WORKSPACE_CATALOG_NAME, WORKSPACE_CATALOG_NAME, volumeName(id)]);
 });
 
 test("create then mount opens the created volume, and the data reaches workspaces.open", async () => {
@@ -387,16 +408,69 @@ test("the mount reads the catalog under the workspace lock and keeps it while mo
   await runtime.filesystem.ready();
   heldAtCatalogRead.length = 0;
   await runtime.mounts.mount(diskMount(id));
-  // The kernel's catalog read happened with the lease `workspaces.open` and `remove` take.
-  expect(heldAtCatalogRead).toEqual([true]);
+  // The kernel checks the catalog before it requests the lock, then reads it again under the
+  // lease `workspaces.open` and `remove` take.
+  expect(heldAtCatalogRead).toEqual([false, true]);
   expect(locks.held(lockName)).toBe(true);
   const busy = await rejection(workspaces.open(id));
   expect(busy).toMatchObject({ errno: Errno.EBUSY });
   expect(await rejection(workspaces.remove(id))).toMatchObject({ errno: Errno.EBUSY });
 });
 
+test.each(["error", "wait"] as const)(
+  "an unknown workspace with its lock held fails ENOENT without requesting the lock (onBusy %s)",
+  async (onBusy) => {
+    const { locks } = withBrowserStorage();
+    const unknown = crypto.randomUUID();
+    const lockName = `waffle-diskfs-lock-${unknown}`;
+    const holding = Promise.withResolvers<void>();
+    cleanup.push(() => holding.resolve());
+    void locks.request(lockName, {}, () => holding.promise);
+    const fs = new SharedFilesystem({
+      storage: "memory",
+      onBusy,
+      worker: () => new (kernelWorkerClass())() as unknown as Worker,
+    });
+    cleanup.push(() => fs.dispose());
+    await fs.ready();
+    const requested = locks.requested.filter((name) => name === lockName).length;
+    expect(await rejection(fs.mounts.mount(diskMount(unknown)))).toMatchObject({
+      errno: Errno.ENOENT,
+    });
+    expect(locks.requested.filter((name) => name === lockName).length).toBe(requested);
+    expect(locks.held(lockName)).toBe(true);
+  },
+);
+
+test("a removal that lands between the catalog check and the lock refuses the mount", async () => {
+  const { idb, locks } = withBrowserStorage();
+  const workspaces = createBrowserWorkspacesApi();
+  const { id } = await workspaces.create({ name: "racing removal" });
+  const lockName = `waffle-diskfs-lock-${id}`;
+  const runtime = memoryRuntime();
+  await runtime.filesystem.ready();
+  const request = locks.request.bind(locks);
+  const removal = Promise.withResolvers<unknown>();
+  let armed = true;
+  // The mount's lock request runs the removal to completion first, after its catalog check passed.
+  locks.request = (name, options, callback) => {
+    if (name !== lockName || !armed) return request(name, options, callback);
+    armed = false;
+    removal.resolve(workspaces.remove(id));
+    return removal.promise.then(() => request(name, options, callback));
+  };
+  // The re-read under the lock sees the tombstone, so the mount never reaches the deleted volume.
+  expect(await rejection(runtime.mounts.mount(diskMount(id)))).toMatchObject({
+    errno: Errno.ENOENT,
+    message: `Workspace ${id} was removed`,
+  });
+  expect(await removal.promise).toEqual({ status: "deleted" });
+  expect(idb.databases.has(volumeName(id))).toBe(false);
+  expect(locks.held(lockName)).toBe(false);
+});
+
 test("a queued remove refuses the mount and stays retryable after its deletion fails", async () => {
-  const { idb } = withBrowserStorage();
+  const { idb, locks } = withBrowserStorage();
   const workspaces = createBrowserWorkspacesApi({ deleteTimeoutMs: 0 });
   const { id } = await workspaces.create({ name: "queued" });
   const failDelete = Promise.withResolvers<void>();
@@ -412,10 +486,12 @@ test("a queued remove refuses the mount and stays retryable after its deletion f
   expect(removed.status).toBe("queued");
   const runtime = memoryRuntime();
   await runtime.filesystem.ready();
-  // The queued removal still holds the workspace lock.
+  // The queued removal still holds the workspace lock; its tombstone refuses the mount first.
+  const requested = locks.requested.length;
   expect(await rejection(runtime.mounts.mount(diskMount(id)))).toMatchObject({
-    errno: Errno.EBUSY,
+    errno: Errno.ENOENT,
   });
+  expect(locks.requested.length).toBe(requested);
   failDelete.resolve();
   if (removed.status === "queued") await removed.settled.catch(() => undefined);
   // The tombstone stands: the volume is never mounted again, but removal can finish.

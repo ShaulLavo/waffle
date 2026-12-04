@@ -11,6 +11,7 @@ import {
 import { DevfsDriver, type DevfsPtyHandle } from "./devfs.js";
 import {
   applySymlinkTarget,
+  assertDirectoryCreatable,
   buildSharedOfdState,
   computeEntryVersionForDir,
   createFileInMissingParent,
@@ -44,13 +45,7 @@ import {
   type OfdHost,
   type VfsOpenFile,
 } from "./ofd.js";
-import {
-  ACCESS_EXEC,
-  ACCESS_READ,
-  ACCESS_WRITE,
-  assertUnsealedDirectory,
-  checkInodeAccess,
-} from "./permissions.js";
+import { ACCESS_EXEC, ACCESS_READ, ACCESS_WRITE, checkInodeAccess } from "./permissions.js";
 import {
   compactLinkChainTag,
   createRootedHandle,
@@ -1135,9 +1130,7 @@ export class VfsEngine {
 
       const found = await curMount.driver.lookup(policy.caller, curInode, comp);
       if (!found && policy.dryRunCreateDirs) {
-        validateEntryName(comp);
-        checkInodeAccess(policy.caller, curRecord, ACCESS_WRITE | ACCESS_EXEC, curMount.flags);
-        assertUnsealedDirectory(curRecord);
+        assertDirectoryCreatable(policy.caller, curRecord, comp, curMount.flags);
         missing = {
           kind: "missing",
           mount: curMount,

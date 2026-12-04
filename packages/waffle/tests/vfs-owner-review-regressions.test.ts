@@ -986,12 +986,13 @@ test("R2 P1 #2: an idle rooted watch never blocks drain or disposal", async () =
 
 test("R2 P1 #2: disposal cancels a startup waiting on a busy workspace", async () => {
   const { locks } = withBrowserStorage();
+  const workspace = await issuedWorkspace("busy-ws");
   const holder = gate();
-  void locks.request("waffle-diskfs-lock-busy-ws", {}, () => holder.promise);
+  void locks.request(`waffle-diskfs-lock-${workspace}`, {}, () => holder.promise);
   cleanup.push(() => holder.open());
   const Kernel = kernelWorkerClass();
   const runtime = createRuntime({
-    mounts: [{ at: "/", type: "diskfs", workspace: "busy-ws" }],
+    mounts: [{ at: "/", type: "diskfs", workspace }],
     workspaceOwnership: { onBusy: "wait" },
     workers: { fs: () => new Kernel() as unknown as Worker },
   });
@@ -1235,11 +1236,12 @@ test("R2 P1 #8: reloadGraceMs waits for a reloading owner, then fails busy", asy
 
 test("R2 P1 #8: an aborted ownership signal abandons a waiting startup", async () => {
   const { locks } = withBrowserStorage();
+  const workspace = await issuedWorkspace("abandon-ws");
   const holder = gate();
-  void locks.request("waffle-diskfs-lock-abandon-ws", {}, () => holder.promise);
+  void locks.request(`waffle-diskfs-lock-${workspace}`, {}, () => holder.promise);
   cleanup.push(() => holder.open());
   const abandon = new AbortController();
-  const runtime = workspaceRuntime("abandon-ws", { onBusy: "wait", signal: abandon.signal });
+  const runtime = workspaceRuntime(workspace, { onBusy: "wait", signal: abandon.signal });
   await Bun.sleep(20);
   abandon.abort(new Error("page left"));
   expect(String(await rejection(runtime.filesystem.ready()))).toContain("page left");
@@ -1302,8 +1304,10 @@ async function readFromSession(
 
 test("R3 P1 #1: disposal cancels a dynamic mount waiting on a busy workspace", async () => {
   const { locks } = withBrowserStorage();
+  const workspace = await issuedWorkspace("busy-mount-ws");
+  const lockName = `waffle-diskfs-lock-${workspace}`;
   const holder = gate();
-  void locks.request("waffle-diskfs-lock-busy-mount-ws", {}, () => holder.promise);
+  void locks.request(lockName, {}, () => holder.promise);
   cleanup.push(() => holder.open());
   const Kernel = kernelWorkerClass();
   const runtime = createRuntime({
@@ -1313,9 +1317,9 @@ test("R3 P1 #1: disposal cancels a dynamic mount waiting on a busy workspace", a
   });
   cleanup.push(() => runtime.dispose());
   await runtime.filesystem.ready();
-  const mounting = rejection(runtime.mounts.mount(diskMount("busy-mount-ws", "/busy")));
+  const mounting = rejection(runtime.mounts.mount(diskMount(workspace, "/busy")));
   await Bun.sleep(20);
-  expect(locks.held("waffle-diskfs-lock-busy-mount-ws")).toBe(true);
+  expect(locks.held(lockName)).toBe(true);
   expect(await settlesWithin(runtime.dispose())).toBe(true);
   expect(runtime.disposed).toBe(true);
   expect(await settlesWithin(mounting)).toBe(true);
@@ -1574,8 +1578,10 @@ test("R4 P1 #1: takeover unwinds a mount waiting on a lock and a guest blocked i
   const { locks } = withBrowserStorage();
   const workspaces = createBrowserWorkspacesApi();
   const workspace = await workspaces.create({ name: "blocked" });
+  const elsewhere = await issuedWorkspace("elsewhere-ws");
+  const elsewhereLock = `waffle-diskfs-lock-${elsewhere}`;
   const holder = gate();
-  void locks.request("waffle-diskfs-lock-elsewhere-ws", {}, () => holder.promise);
+  void locks.request(elsewhereLock, {}, () => holder.promise);
   cleanup.push(() => holder.open());
   const { fs } = await workspaceFilesystem([{ at: "/", type: "diskfs", workspace: workspace.id }], {
     workspaceOwnership: { onBusy: "wait" },
@@ -1586,9 +1592,9 @@ test("R4 P1 #1: takeover unwinds a mount waiting on a lock and a guest blocked i
   const contended = await waiting.open("/lock", { access: "readwrite" });
   await holding.flock(held, "exclusive");
   const blocked = rejection(waiting.flock(contended, "exclusive"));
-  const mounting = rejection(fs.mounts.mount(diskMount("elsewhere-ws", "/elsewhere")));
+  const mounting = rejection(fs.mounts.mount(diskMount(elsewhere, "/elsewhere")));
   await Bun.sleep(20);
-  expect(locks.held("waffle-diskfs-lock-elsewhere-ws")).toBe(true);
+  expect(locks.held(elsewhereLock)).toBe(true);
   const takeover = workspaces.requestTakeover(workspace.id, { timeoutMs: 1_000 });
   expect(await takeover).toMatchObject({ status: "released", lastCommit: { kind: "durable" } });
   expect(fs.ownershipLost).toBe(true);
@@ -1940,19 +1946,19 @@ test("R5 P2 #1: a detached volume released before takeover hands over its final 
 
 // Sol Round 6.
 
-type AttachDiskfs = (spec: unknown, driver: DiskfsDriver) => Promise<unknown>;
+type AttachDiskfs = (spec: unknown, driver: DiskfsDriver, parsed: unknown) => Promise<unknown>;
 
 /** Hold the kernel's next diskfs mount after it took its workspace lock, before it attaches. */
 function holdAttach(kernel: object, onAttach: (driver: DiskfsDriver) => void = () => {}) {
   const attach = Reflect.get(kernel, "attachDiskfs") as AttachDiskfs;
   const attaching = gate();
   const resume = gate();
-  Reflect.set(kernel, "attachDiskfs", async (spec: unknown, driver: DiskfsDriver) => {
+  Reflect.set(kernel, "attachDiskfs", async (...args: Parameters<AttachDiskfs>) => {
     Reflect.deleteProperty(kernel, "attachDiskfs");
     attaching.open();
     await resume.promise;
-    onAttach(driver);
-    return attach.call(kernel, spec, driver);
+    onAttach(args[1]);
+    return attach.apply(kernel, args);
   });
   cleanup.push(() => resume.open());
   return { attaching: attaching.promise, resume: resume.open };

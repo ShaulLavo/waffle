@@ -1,5 +1,5 @@
 import { decodePathBytes } from "../../core/path-bytes.js";
-import { bytesEqual, concatBytes, encodeBytePath } from "../bytes.js";
+import { bytesEqual, concatBytes, encodeBytePath, type ParsedBytePath } from "../bytes.js";
 import { DevfsDriver } from "../devfs.js";
 import { DiskfsDriver } from "../diskfs/engine.js";
 import { workspaceDatabaseName } from "../diskfs/workspace-database.js";
@@ -51,7 +51,7 @@ import {
   rejectLegacyIndexedDbWorkspace,
   rejectLegacyOpfsWorkspace,
 } from "./legacy-format.js";
-import { attachDiskfs, diskTarget, diskWorkspaceId, lockWorkspaceDisk } from "./disk-open.js";
+import { diskWorkspaceId, lockEligibleDisk } from "./disk-open.js";
 import { lookupPath, readlinkPath } from "./path-metadata.js";
 import { formatErrorResponse, postPageReply, type HandledRequest } from "./page-replies.js";
 import {
@@ -742,15 +742,11 @@ export class VfsKernelWorkerHost {
     const workspace = diskWorkspaceId(spec);
     // A takeover holding mounts refuses a new one before it waits on any workspace lock.
     if (this.mountsHeld) throw new VfsErrnoError(Errno.EBUSY, "Workspaces are being handed over");
-    const parsed = await this.engine.prepareMount(
-      spec.at,
-      spec.createMountPoint ?? spec.at !== "/",
-    );
+    const createMountPoint = spec.createMountPoint ?? spec.at !== "/";
+    const parsed = await this.engine.prepareMount(spec.at, createMountPoint);
     if (this.mountsHeld) throw new VfsErrnoError(Errno.EBUSY, "Workspaces are being handed over");
     const openSignal = this.openCancelSignal();
-    // The catalog is read under the workspace lock, which `workspaces.remove` holds while it
-    // tombstones a row, so a removal can never land between the check and the open.
-    const releaseLock = await lockWorkspaceDisk(workspace, config, openSignal);
+    const { target, releaseLock } = await lockEligibleDisk(workspace, spec, config, openSignal);
     let opened: OpenedDisk | undefined;
     let driver: DiskfsDriver | undefined;
     let openingDriver: Promise<DiskfsDriver> | undefined;
@@ -758,13 +754,7 @@ export class VfsKernelWorkerHost {
       opened?.abort?.(abortError(openSignal, "Diskfs bootstrap cancelled"));
     };
     try {
-      const target = await raceAbort(
-        diskTarget(workspace, spec),
-        openSignal,
-        "Diskfs open cancelled",
-      );
-      if (spec.createMountPoint ?? spec.at !== "/")
-        await this.engine.createMountPoint(spec.at, parsed);
+      if (createMountPoint) await this.engine.createMountPoint(spec.at, parsed);
       // The page's OPFS I/O Worker serves only a root whose storage resolved to OPFS.
       if (target.backend !== "opfs") {
         spec.opfsPort?.close();
@@ -1010,9 +1000,21 @@ export class VfsKernelWorkerHost {
   private attachDiskfs(
     spec: KernelWorkerMountConfig,
     driver: DiskfsDriver,
-    parsed: import("../bytes.js").ParsedBytePath,
+    parsed: ParsedBytePath,
   ): Promise<MountInfo> {
-    return attachDiskfs(this.engine, spec, driver, parsed);
+    return this.engine.mount(
+      {
+        at: spec.at,
+        driver,
+        type: "diskfs",
+        readOnly: spec.readOnly ?? false,
+        noexec: spec.noexec ?? false,
+        nodev: spec.nodev ?? false,
+        createMountPoint: false,
+      },
+      ROOT_CALLER,
+      parsed,
+    );
   }
 
   private admitLane(
