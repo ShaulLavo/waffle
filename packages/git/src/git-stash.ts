@@ -585,6 +585,26 @@ export async function applyStash(context: GitContext, oid: string, restoreIndex:
   if (refused) throw await fail(refused);
   // The merge writes only the paths whose work-tree file the stash changes.
   const writes = changes.filter(({ base: before, work }) => !sameFile(before, work));
+  // With none, the stash's work tree is its base, and native's `merge_ort_nonrecursive` stops
+  // there: it prints "Already up to date." and neither records `AUTO_MERGE` nor writes a path.
+  if (writes.length) await mergeWorktree(context, oid, rows, writes, fail);
+  else await output(context, "Already up to date.\n");
+  await restage(context, changes, restoreIndex);
+  await restoreUntracked();
+}
+
+/**
+ * Native's merge of the stash's work tree at `writes`: refuse local work it would overwrite,
+ * record `AUTO_MERGE`, then write the paths. `fail` restores the untracked files and returns the
+ * apply's error.
+ */
+async function mergeWorktree(
+  context: GitContext,
+  oid: string,
+  rows: readonly git.StatusRow[],
+  writes: readonly StashChange[],
+  fail: (message: string) => Promise<GitFailure>,
+) {
   const overwritten = await requireUpToDate(context, rows, writes);
   if (overwritten) throw await fail(overwritten);
   const result = await autoMergeTree(context, writes);
@@ -598,8 +618,6 @@ export async function applyStash(context: GitContext, oid: string, restoreIndex:
     throw await fail(`error: update_ref failed for ref 'AUTO_MERGE': ${error.text}\n`);
   }
   await writeWorktree(context, oid, writes, rows);
-  await restage(context, changes, restoreIndex);
-  await restoreUntracked();
 }
 
 /** The index the apply starts from with the stash's work tree at each path it writes. */
