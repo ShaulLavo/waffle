@@ -31,6 +31,10 @@ Every runtime also mounts tmpfs at `/run`, procfs at `/proc` and devfs at `/dev`
 in one runtime, including a memory root, share a 512 MiB budget. A write past it fails with
 `ENOSPC`.
 
+With `createMountPoint: true`, disk mounts check the path and workspace before creating missing
+directories. Once created, those directories remain if opening or attaching the disk fails, as
+they would after `mkdir -p` followed by a failed mount.
+
 OPFS work runs in a second worker, the OPFS I/O worker, so synchronous access handles never block
 the kernel worker's turn.
 
@@ -71,6 +75,12 @@ Only one runtime at a time may own a persistent workspace. For both IndexedDB an
 worker takes an exclusive Web Lock on the workspace before mounting it. With `onBusy: "error"`, a
 held lock fails startup with `VfsError` code `WORKSPACE_BUSY`. With `onBusy: "wait"`, startup waits
 until the owner releases it.
+
+A mount checks the workspace catalog before it asks for the lock, and checks it again once it
+holds the lock. A workspace ID the catalog never issued, or one whose removal has already been
+recorded, fails with `ENOENT` straight away under either `onBusy` setting, even while a queued
+removal still holds the lock. A named root outside the catalog is still formatted on first open. A removal that lands while the mount waits for the lock is caught
+by the second check, so the mount never opens a removed workspace.
 
 If the OPFS I/O worker fails to answer a close request within the 1.5-second takeover grace
 period, the kernel retires that volume’s worker, fails its pending I/O, and releases its workspace

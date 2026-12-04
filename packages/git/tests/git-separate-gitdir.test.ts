@@ -989,8 +989,8 @@ test("on a Waffle filesystem, realpath follows a final symbolic link", async () 
   }
 });
 
-/** `stash push` smudges the paths it saved in the index the `.git` file names. */
-test("stash push with a separate gitdir saves and smudges a changed file", async () => {
+/** `stash push` builds the stash from the index the `.git` file names. */
+test("stash push with a separate gitdir saves a changed file", async () => {
   const scratch = mkdtempSync(join(tmpdir(), "waffle-git-separate-"));
   try {
     const [ours, theirs] = sides(scratch, (root) => {
