@@ -143,14 +143,15 @@ async function gitAdd(context: GitContext, args: readonly string[]) {
     ([filepath, head, , stage]) =>
       selected(filepath, specs) && !(update && head === 0 && stage === 0),
   );
-  requireNewPaths(
-    context,
-    chosen.filter(([, , work]) => work !== 0).map(([filepath]) => filepath),
-  );
-  for (const [filepath, , work] of chosen) {
-    if (work === 0) await git.remove({ ...context, filepath });
-    else await git.add({ ...context, filepath, force });
-  }
+  const added = chosen.filter(([, , work]) => work !== 0).map(([filepath]) => filepath);
+  const removed = chosen.filter(([, , work]) => work === 0).map(([filepath]) => filepath);
+  requireNewPaths(context, added);
+  // One index write for each kind of change: upstream's `add` and `remove` each read and rewrite
+  // the whole index, so a call per path made staging quadratic in the number of paths. Additions
+  // go first: upstream writes the index only once every path is stored, so a file `add` cannot
+  // read leaves the index unchanged, as in native Git.
+  if (added.length) await git.add({ ...context, filepath: added, force });
+  if (removed.length) await git.remove({ ...context, filepath: removed });
 }
 
 async function requirePath(context: GitContext, spec: string, rows: git.StatusRow[]) {

@@ -465,6 +465,66 @@ test("a just-written index is read once per command, not once per file", async (
   assert.ok(reads <= 3, `status read the index ${reads} times`);
 });
 
+/** `count` changed, deleted and new files beside a commit of `2 * count` files. */
+async function mixedChanges(root: string, git: (...argv: string[]) => Promise<string>, count: number) {
+  await git("init");
+  for (let index = 0; index < 2 * count; index++)
+    await fs.writeFile(`${root}/file${index}`, `${index}\n`);
+  await git("add", "-A");
+  await git("commit", "-m", "base");
+  for (let index = 0; index < count; index++) {
+    await fs.writeFile(`${root}/file${index}`, `${index} changed\n`);
+    await fs.rm(`${root}/file${count + index}`);
+    await fs.writeFile(`${root}/new${index}`, `new ${index}\n`);
+  }
+}
+
+test("add -A writes the index once for its additions and once for its deletions", async (context) => {
+  const root = await fs.mkdtemp(join(tmpdir(), "waffle-git-add-"));
+  context.after(() => fs.rm(root, { recursive: true, force: true }));
+  let writes = 0;
+  const counting: GitFilesystem = {
+    promises: {
+      ...filesystem.promises,
+      writeFile: async (path, ...rest) => {
+        if (path.endsWith("/.git/index")) writes += 1;
+        return filesystem.promises.writeFile(path, ...rest);
+      },
+    },
+  };
+  const git = commandOn(root, counting);
+  await mixedChanges(root, git, 20);
+  writes = 0;
+  await git("add", "-A");
+  assert.equal(writes, 2);
+  const staged = await git("status", "--porcelain");
+  const lines = staged.split("\n").filter(Boolean);
+  assert.equal(lines.length, 60);
+  assert.ok(lines.every((line) => /^[MDA] {2}/.test(line)), staged);
+});
+
+async function addAll(engine: "waffle" | "native", root: string) {
+  const env = fixture.provenance.environment;
+  if (engine === "native") return spawnSync("git", ["add", "-A"], { cwd: root, env }).status;
+  const invocation = { argv: ["add", "-A"], cwd: root, env };
+  return (await captureGit((run) => runGit(filesystem, run), invocation)).status;
+}
+
+test("add -A that cannot read a file leaves the index as native Git does", async (context) => {
+  if (process.getuid?.() === 0) return context.skip("root reads files without permission");
+  const index = async (engine: "waffle" | "native") => {
+    const root = await fs.mkdtemp(join(tmpdir(), "waffle-git-add-"));
+    context.after(() => fs.rm(root, { recursive: true, force: true }));
+    await mixedChanges(root, commandOn(root, filesystem), 3);
+    await fs.chmod(`${root}/new1`, 0);
+    const before = await fs.readFile(`${root}/.git/index`);
+    const status = await addAll(engine, root);
+    return { status, unchanged: before.equals(await fs.readFile(`${root}/.git/index`)) };
+  };
+  assert.deepEqual(await index("waffle"), await index("native"));
+  assert.deepEqual(await index("waffle"), { status: 128, unchanged: true });
+});
+
 test("status keeps conflict stages once the index is older than the conflicted file", async (context) => {
   const { root, ok } = await repository(context);
   await ok("init");

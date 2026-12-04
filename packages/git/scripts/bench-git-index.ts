@@ -3,7 +3,8 @@
  * tracked files in 40 directories and no ignored tree:
  *
  * - `checkout` to a branch that changes one file, and to one that changes every file;
- * - `status` after `git add -A` staged a new version of every file.
+ * - `status` after `git add -A` staged a new version of every file;
+ * - `add -A` of a new version of every file, and of every file deleted.
  *
  * Each run gets a fresh copy whose index stats native Git has just written and whose files are
  * older than any racy-index window. The index itself is timed twice: just written, as right after
@@ -49,6 +50,8 @@ const cases = [
   { name: "checkout one", argv: ["checkout", "one"], prepare: refresh },
   { name: "checkout all", argv: ["checkout", "all"], prepare: refresh },
   { name: "status after add", argv: ["status", "--porcelain"], prepare: stageAll },
+  { name: "add -A, all changed", argv: ["add", "-A"], prepare: changeAll },
+  { name: "add -A, all deleted", argv: ["add", "-A"], prepare: deleteAll },
 ];
 
 function refresh(copy: string) {
@@ -58,6 +61,16 @@ function refresh(copy: string) {
 function stageAll(copy: string) {
   write(copy, "staged", files);
   execFileSync("git", ["add", "-A"], { cwd: copy, env });
+}
+
+function changeAll(copy: string) {
+  refresh(copy);
+  write(copy, "staged", files);
+}
+
+function deleteAll(copy: string) {
+  refresh(copy);
+  rmSync(join(copy, "t"), { recursive: true });
 }
 
 const scratch = mkdtempSync(join(process.env.GIT_BENCH_SCRATCH ?? "/work/tmp", "git-bench-index-"));
