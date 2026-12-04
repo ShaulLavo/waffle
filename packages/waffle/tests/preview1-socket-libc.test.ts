@@ -1,8 +1,9 @@
+import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync } from "node:fs";
 import { join } from "node:path";
 import { socketGuest, scriptedSocket, bytes } from "./preview1-socket-support.js";
-import { runOwned } from "../scripts/owned-command.js";
+import { SubprocessBudget } from "./owned-subprocess.ts";
 
 const sdk = process.env.WASI_SDK_PATH ?? "/work/cache/wasm-tools/wasi-sdk";
 const sysroot =
@@ -15,10 +16,11 @@ const available =
   (existsSync(join(sdk, "bin/clang")) && existsSync(join(sysroot, "lib/wasm32-wasip1/libc.a")));
 let scratch: string | undefined;
 let module: WebAssembly.Module;
+// Only the uncached fixture compile spawns: 90 s inside the hook's 100 s share.
+const budget = new SubprocessBudget("preview1-socket-libc.test.ts", 120_000);
 
-afterAll(() => {
-  if (scratch) rmSync(scratch, { recursive: true, force: true });
-});
+// Waits only for the bounded compile; a group that did not retire keeps the scratch.
+afterAll(() => budget.removeScratch(scratch), 30_000);
 beforeAll(async () => {
   if (!available) return;
   let fixture = cached;
@@ -27,21 +29,25 @@ beforeAll(async () => {
       join(process.env.WASI_LIBC_SCRATCH_ROOT ?? "/work/tmp", "waffle-n4-libc-"),
     );
     fixture = join(scratch, "socket.wasm");
-    await runOwned(
-      [
-        join(sdk, "bin/clang"),
-        "--target=wasm32-wasip1",
-        `--sysroot=${sysroot}`,
-        "-O2",
-        new URL("./fixtures/preview1-socket.c", import.meta.url).pathname,
-        "-o",
-        fixture,
-      ],
-      { cwd: import.meta.dir, env: process.env },
-    );
+    const compiled = await budget
+      .child("socket fixture", 100_000)
+      .run(
+        [
+          join(sdk, "bin/clang"),
+          "--target=wasm32-wasip1",
+          `--sysroot=${sysroot}`,
+          "-O2",
+          fileURLToPath(new URL("./fixtures/preview1-socket.c", import.meta.url)),
+          "-o",
+          fixture,
+        ],
+        { cwd: import.meta.dir, limitMs: 90_000 },
+      );
+    if (compiled.exitCode !== 0)
+      throw new Error(`socket fixture compile failed\n${compiled.stderr}`);
   }
   module = new WebAssembly.Module(await Bun.file(fixture).arrayBuffer());
-});
+}, 120_000);
 
 for (const nonblocking of [false, true])
   test.skipIf(!available)(
@@ -62,4 +68,6 @@ for (const nonblocking of [false, true])
         await guest.close();
       }
     },
+    // Hang cap only: network and guest worker startup starve on a loaded host.
+    60_000,
   );

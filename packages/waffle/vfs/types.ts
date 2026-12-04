@@ -344,6 +344,8 @@ export type PreparedMutation =
       readonly offset: bigint;
       readonly bytes: Uint8Array;
       readonly append: boolean;
+      /** A streamed synchronous write may only continue if this prefix survives. */
+      readonly afterWrite?: Promise<CommitReceipt>;
     }
   | {
       readonly kind: "truncate";
@@ -377,6 +379,8 @@ export type PreparedMutation =
 
 export interface AppliedMutation {
   readonly mutationSeq: bigint;
+  /** In-process outcome of the diskfs epoch that received this write. */
+  readonly writeWatermark?: Promise<CommitReceipt>;
   readonly inode?: InodeRecord;
   readonly entryVersion?: NamespaceVersion;
   readonly bytesWritten?: number;
@@ -431,7 +435,7 @@ export interface FilesystemDriver {
    */
   peekDirectory?(inode: InodeId, limit: number): readonly DirectoryEntry[];
   apply(context: CallerContext, transaction: PreparedMutation): Promise<AppliedMutation>;
-  sync(throughMutation: bigint): Promise<SyncResult>;
+  sync(throughMutation: bigint, writeWatermark?: Promise<CommitReceipt>): Promise<SyncResult>;
 
   /** Pin an immutable content snapshot for openRevision / executable leases. */
   captureRevision(context: CallerContext, inode: InodeId): Promise<ContentRoot>;

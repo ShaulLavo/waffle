@@ -21,7 +21,7 @@ import {
   type RetainIntent,
   type SocketBinding,
   type WatchBatch,
-  type WatchEvent,
+  type WatchDrainResult,
   type WatchFileSystem,
 } from "../../core/filesystem.js";
 import { validateMachineId } from "../../core/devices.js";
@@ -30,6 +30,10 @@ import { decodePathBytes, encodePathBytes } from "../../core/path-bytes.js";
 import { Errno } from "../errno.js";
 import { decodeDirectoryEntries, decodePathStat, encodeTwoPaths } from "../transport/codec.js";
 import type { VfsGuestClient } from "../transport/guest-client.js";
+import type {
+  SerializedGuestWatchBatch,
+  SerializedGuestWatchEntry,
+} from "../transport/kernel-ops-wasi-ext.js";
 import {
   FcntlLockCmd,
   LaneState,
@@ -1480,6 +1484,21 @@ export class VfsWasiFileSystem implements FileSystem {
     const ctrl = this.client.view.ctrl;
     const ownerEpoch = this.client.ownerEpoch;
     const decoder = new TextDecoder();
+    const read = (id: number): WatchBatch => {
+      const reply = this.client.invokeSync(VfsOpcode.WATCH_READ, 0, BigInt(id), 0n, 0n);
+      if (reply.errno !== 0) throw new FilesystemError(posixToWasiErrno(reply.errno));
+      return decodeWatchBatch(JSON.parse(decoder.decode(reply.payload)));
+    };
+    // An event too large for a drain page alone is fetched with that watch's own WATCH_READ.
+    const drainEntry = (entry: SerializedGuestWatchEntry): WatchDrainResult["entries"][number] => {
+      if (entry.kind !== "read") return { id: entry.id, batch: decodeWatchBatch(entry) };
+      try {
+        return { id: entry.id, batch: read(entry.id) };
+      } catch (error) {
+        if (!(error instanceof FilesystemError)) throw error;
+        return { id: entry.id, errno: error.errno };
+      }
+    };
     return {
       cells,
       // Readiness runs between guest code; captured intrinsics keep a guest that replaced
@@ -1490,42 +1509,46 @@ export class VfsWasiFileSystem implements FileSystem {
           atomicsLoad(ctrl, WORD_STATE) === LaneState.OWNER_LOST
         );
       },
-      open: (handle, recursive) => {
+      open: (handle, recursive, group) => {
         const fd = this.requireOpenFd(handle);
         if (fd === null) throw new FilesystemError(8, "Invalid watch directory handle");
         const reply = this.client.invokeSync(
           VfsOpcode.WATCH_OPEN,
           recursive ? 1 : 0,
           BigInt(fd),
-          0n,
+          BigInt(group),
           0n,
         );
         if (reply.errno !== 0) throw new FilesystemError(posixToWasiErrno(reply.errno));
         return Number(reply.res);
       },
-      read: (id): WatchBatch => {
-        const reply = this.client.invokeSync(VfsOpcode.WATCH_READ, 0, BigInt(id), 0n, 0n);
+      read,
+      // One kernel call returns only the group's ready watches, however many are open.
+      drain: (group): WatchDrainResult => {
+        const reply = this.client.invokeSync(VfsOpcode.WATCH_DRAIN, 0, BigInt(group), 0n, 0n);
         if (reply.errno !== 0) throw new FilesystemError(posixToWasiErrno(reply.errno));
-        const raw = JSON.parse(decoder.decode(reply.payload)) as {
-          readonly kind: "events" | "overflow" | "closed";
-          readonly events: readonly {
-            readonly type: "change" | "rename";
-            readonly id: string;
-            readonly name: string | null;
-          }[];
+        const entries = JSON.parse(decoder.decode(reply.payload)) as SerializedGuestWatchEntry[];
+        return {
+          more: reply.res === 1n,
+          entries: entries.map(drainEntry),
         };
-        if (raw.kind === "overflow") return { kind: "overflow", events: [] };
-        if (raw.kind === "closed") return { kind: "closed", events: [] };
-        const events: WatchEvent[] = raw.events.map((e) => ({
-          type: e.type,
-          id: BigInt(e.id),
-          name: e.name,
-        }));
-        return { kind: "events", events };
       },
       close: (id) => {
         this.client.invokeSync(VfsOpcode.WATCH_CLOSE, 0, BigInt(id), 0n, 0n);
       },
     };
   }
+}
+
+function decodeWatchBatch(raw: SerializedGuestWatchBatch): WatchBatch {
+  if (raw.kind === "overflow") return { kind: "overflow", events: [] };
+  if (raw.kind === "closed") return { kind: "closed", events: [] };
+  return {
+    kind: "events",
+    events: raw.events.map((event) => ({
+      type: event.type,
+      id: BigInt(event.id),
+      name: event.name,
+    })),
+  };
 }

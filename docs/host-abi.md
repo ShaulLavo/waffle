@@ -663,12 +663,14 @@ already had its only failure condition (a missing memory export) checked.
 A broker-launched Worker claims its bootstrap automatically. Every runtime-owned capability
 record the bootstrap carries holds one claim word for that Worker image: the process
 transport, the filesystem connection and the filesystem identity nested in the transport,
-the pipe registry handle, inherited pipe and pty tokens, the startup stderr endpoint, and the
-serialized outcome. User spawn metadata is published unchanged. The first use of any of them
-claims it: constructing `WorkerProcessClient`, `attachTerminal`,
+the pipe registry handle, inherited pipe, pty, and virtual machine-ID tokens, the startup stderr
+endpoint, and the serialized outcome and its tagged diagnostic. The broker publishes user
+spawn metadata unchanged. The first use of a capability claims the Worker image. This includes
+constructing `WorkerProcessClient`, `attachTerminal`,
 `workerProcessPipeRegistry`, `installWorkerBindings`, the filesystem client or a
-`FilesystemSection`, attaching the pipe registry or a pipe or pty endpoint (including
-importing an inherited token), or reviving the outcome (and so `started()` or
+`FilesystemSection`, importing a descriptor with the filesystem identity or a virtual
+machine-ID token, attaching the pipe registry or a pipe or pty endpoint (including
+importing an inherited token), or reviving the diagnostic or outcome (and so `started()` or
 `markStarted()`). A sibling identity derived from a claimed identity carries its claim.
 Custom workers need no extra call. Before the broker releases the peer of a port the
 bootstrap carried, it retires an unclaimed image and terminates its Worker, because Firefox
@@ -1379,7 +1381,10 @@ calls (`path_open_cooperative`, `path_permissions_get`, `path_filestat_set_mode`
   from each other and from literal UTF-8 `0xef 0xbf 0xbd`.
 - Host and workspace APIs use one canonical string codec (valid UTF-8 plus low-surrogate byte
   escapes for invalid bytes) and reject alternate spellings of the same byte sequence with
-  `EINVAL` (28).
+  `EINVAL` (28). This covers the page filesystem's path arguments and the names it returns:
+  `lookup()` children, `listFiles()`, `stat()` and `resolvePath()` results, symlink targets, and
+  watch event names. Raw `0xff` is `"\uDCFF"`, distinct from a literal `"\uFFFD"`, and a leading
+  `U+FEFF` stays part of the name, so every listed key looks up the entry it came from.
 - Process JSON (`spawn` and `exec`), `runtime_proc.cwd`, and executable lookup or access queries
   (`runtime_proc.access_start`) remain strict UTF-8.
 
@@ -1568,6 +1573,8 @@ u8[name_len]  relative path bytes, '/'-separated, no NUL; zero padding to 4
 ```
 
 Watch behavior and delivery are implemented by the VFS kernel and WASI adapter. Overflow reports lost events; consumers must refresh their view.
+`watch_next` collects the watches with pending records in one kernel call, however many watches are
+open. Records that don't fit one kernel reply arrive on later calls in order.
 
 `watch_open` checks read permission on the node, plus search for a directory, once at
 registration as `inotify_add_watch` does (`EACCES` 2), and refuses an unlinked node (`ENOENT` 44).

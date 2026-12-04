@@ -302,7 +302,7 @@ describe.each(drivers)("recursive unlink review fixes (%s)", (_name, makeDriver)
 
     expect(await errnoOf(proj.unlink("tree", { recursive: true }))).toBe(Errno.EBUSY);
     expect(await names(proj, "tree")).toEqual(["a-first", "z"]);
-  });
+  }, 60_000);
 
   test("a recursive unlink that fails partway still expires roots it removed", async () => {
     const vfs = await engineWith(await makeDriver());

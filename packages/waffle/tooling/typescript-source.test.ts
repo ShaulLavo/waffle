@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
-import { findHandwrittenJavaScript } from "./typescript-source.ts";
+import { bootstrapLookupScript } from "./bootstrap-lookup-script.ts";
+import { fileUrlPathnameLines, findHandwrittenJavaScript } from "./typescript-source.ts";
 
 test("rejects handwritten JavaScript in source, provenance, and fixture directories", () => {
   const paths = [
@@ -35,4 +36,49 @@ test("ignores TypeScript sources and declarations", () => {
       "docs/architecture.md",
     ]),
   ).toEqual([]);
+});
+
+test("rejects direct module URL pathname expressions, including multiline syntax", () => {
+  const source = `const first = new URL("./file", import.meta.url).pathname;
+const second = new URL(
+  "./file",
+  import . meta
+    . url,
+).pathname;
+const route = new URL(request.url).pathname;
+const local = new URL("./file", import.meta.url);
+const indirect = local.pathname;
+const example = "new URL(path, import.meta.url).pathname";`;
+  expect(fileUrlPathnameLines(source, "sample.ts")).toEqual([1, 2]);
+});
+
+test("installed bootstrap lookup runs under Node and Bun from a spaced path", async () => {
+  const { mkdtemp, mkdir, rm, writeFile } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const { execFileSync } = await import("node:child_process");
+  const dir = await mkdtemp(join(tmpdir(), "waffle bootstrap space "));
+  try {
+    const runtime = join(dir, "node_modules/@waffle-os/runtime");
+    const pageRunner = join(runtime, "dist/testing/page-runner");
+    await mkdir(pageRunner, { recursive: true });
+    await writeFile(
+      join(runtime, "package.json"),
+      JSON.stringify({
+        type: "module",
+        exports: { "./testing/page-runner/framework": "./dist/testing/page-runner/framework.js" },
+      }),
+    );
+    const bootstrap = "x".repeat(1100);
+    await writeFile(join(pageRunner, "framework-bootstrap.js"), bootstrap);
+    await writeFile(
+      join(pageRunner, "framework.js"),
+      `export function createFrameworkHost() { return { mount() {}, async run(fn) { await fn(() => {}); }, instrumentDocument() { return '<head><script>window.__waffleFrameworkConfiguration=' + ${JSON.stringify(bootstrap)}; } }; }`,
+    );
+    await writeFile(join(dir, "bootstrap-lookup.mjs"), bootstrapLookupScript);
+    for (const runtime of ["node", "bun"])
+      execFileSync(runtime, ["bootstrap-lookup.mjs"], { cwd: dir });
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

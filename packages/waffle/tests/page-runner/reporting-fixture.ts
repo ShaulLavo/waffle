@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import { createContext, runInContext } from "node:vm";
 import { installFrameworkBootstrap } from "../../testing/page-runner/framework-bootstrap.js";
 import {
@@ -27,7 +28,7 @@ export async function reportingPage(
   release: () => void = () => {},
 ): Promise<void> {
   const build = await Bun.build({
-    entrypoints: [new URL("./reporting-realm.ts", import.meta.url).pathname],
+    entrypoints: [fileURLToPath(new URL("./reporting-realm.ts", import.meta.url))],
     format: "iife",
     target: "browser",
   });

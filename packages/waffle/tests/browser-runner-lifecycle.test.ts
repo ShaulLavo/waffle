@@ -5,6 +5,7 @@ import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { engines, BrowserRunnerLifecycle } from "../testing/browser-runner-lifecycle.ts";
+import { browserLaunchTimeoutMs } from "../testing/browser-timeouts.ts";
 import type { BrowserResourceOwner } from "../testing/process-recycling-browser-runner-control.ts";
 
 function nextTurn(): Promise<void> {
@@ -136,6 +137,7 @@ for (const engine of ["chromium", "firefox", "webkit"] as const) {
           handleSIGTERM: false,
           handleSIGHUP: false,
           headless: true,
+          timeout: browserLaunchTimeoutMs,
           downloadsPath: lifecycle.scratch,
           tracesDir: lifecycle.scratch,
         };

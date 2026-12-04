@@ -11,8 +11,6 @@ const publicIssues = Object.fromEntries(
 
 export default {
   includeEntryExports: true,
-  // The schema fixture compiles the generated C header with the host toolchain.
-  ignoreBinaries: ["cc"],
   ignoreIssues: {
     ...publicIssues,
     // Generated factory declaration pairs with ignored JS; both tsc modes check its consumers.
@@ -21,7 +19,7 @@ export default {
     "tests/network-browser-service-worker.ts": ["exports"],
     // Browser fixtures invoke this export through the routed module name.
     "tests/fixtures/gpu/async-native.ts": ["exports"],
-    // tooling/runtime-size.ts measures this aggregation as the core size-budget entry.
+    // tooling/runtime-size.ts measures this aggregation as the core size entry.
     "core/index.ts": ["exports", "types"],
     // The size-flow fixture exports its requests so the bundler keeps every lazy chunk.
     "tests/fixtures/size-flows/entry.ts": ["exports"],
@@ -37,10 +35,11 @@ export default {
         "tests/**/*.test.ts",
         "tooling/network-translator.test.ts",
         "tooling/network-source-smoke.ts",
+        "tooling/artifact-sizes.ts",
         "tooling/fixtures/page-runner-error-consumer.ts",
         "tests/network-{failure,growth,resource}-control.ts",
         // Launched in a separate Bun process: OPFS handles reserve a process-wide budget.
-        "tests/fixtures/opfs-takeover-probe.ts",
+        "tests/fixtures/opfs-{runtime-budget,takeover}-probe.ts",
         // tests/runtime-size.test.ts bundles this split-build fixture by path.
         "tests/fixtures/size-flows/entry.ts",
         // Bundled and launched in a separate Node --expose-gc process.

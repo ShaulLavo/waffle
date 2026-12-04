@@ -24,6 +24,7 @@ const SECRET: [u8; 32] = [9; 32];
 #[derive(Clone)]
 enum Reply {
     Answers(Vec<IpAddr>),
+    Records(Vec<Record>),
     Code(ResponseCode),
     /// Answers under a response code other than NOERROR.
     Coded(ResponseCode, Vec<IpAddr>),
@@ -101,6 +102,10 @@ fn answer(
             Vec::new()
         }
         Reply::Answers(addresses) => addresses,
+        Reply::Records(records) => {
+            message.add_answers(records);
+            Vec::new()
+        }
         Reply::Coded(code, addresses) => {
             message.metadata.response_code = code;
             addresses
@@ -462,6 +467,91 @@ async fn a_cname_target_fails_over_to_the_next_nameserver_on_its_own() {
     );
 }
 
+#[tokio::test]
+async fn an_inline_cname_chain_is_limited_to_eight_hops() {
+    async fn open_chain(hops: usize) -> Result<String, TcpErrorCode> {
+        let host = "hop-0.relay.test";
+        let name = |hop| Name::from_ascii(format!("hop-{hop}.relay.test.")).unwrap();
+        let mut records: Vec<_> = (0..hops)
+            .map(|hop| Record::from_rdata(name(hop), 60, RData::CNAME(CNAME(name(hop + 1)))))
+            .collect();
+        records.push(Record::from_rdata(
+            name(hops),
+            60,
+            RData::A(A("8.8.8.8".parse().unwrap())),
+        ));
+        let fixture = fixture(zone(&[(host, Reply::Records(records), ips(&[]))])).await;
+        open(&relay(&fixture, &[host]), host).await
+    }
+
+    assert_eq!(open_chain(8).await, Ok("8.8.8.8:5432".into()));
+    assert_eq!(open_chain(9).await, Err(TcpErrorCode::DnsFailed));
+}
+
+#[tokio::test]
+async fn an_unrelated_address_in_an_alias_reply_is_ignored() {
+    let host = "owner.relay.test";
+    let target = "target.relay.test";
+    let alias = Record::from_rdata(
+        Name::from_ascii(format!("{host}.")).unwrap(),
+        60,
+        RData::CNAME(CNAME(Name::from_ascii(format!("{target}.")).unwrap())),
+    );
+    let unrelated = Record::from_rdata(
+        Name::from_ascii("unrelated.relay.test.").unwrap(),
+        60,
+        RData::A(A("8.8.8.8".parse().unwrap())),
+    );
+    let fixture = fixture(zone(&[
+        (host, Reply::Records(vec![alias, unrelated]), ips(&[])),
+        (target, ips(&["8.8.4.4"]), ips(&[])),
+    ]))
+    .await;
+    assert_eq!(
+        open(&relay(&fixture, &[host]), host).await,
+        Ok("8.8.4.4:5432".into())
+    );
+    assert!(
+        fixture
+            .queries
+            .lock()
+            .unwrap()
+            .contains(&(format!("{target}."), RecordType::A))
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_closed_udp_port_fails_over_and_exhausted_refusals_are_dns_failed() {
+    let host = "closed.relay.test";
+    // Reserve the port on a different loopback IP so Hickory cannot bind it on the wildcard.
+    let guard = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let port = guard.local_addr().unwrap().port();
+    let ip = std::net::Ipv4Addr::new(127, 0, 0, 2);
+    let retry = Retry::capped(30, 2);
+    for closed in [
+        SocketAddr::from((ip, port)),
+        SocketAddr::from((ip.to_ipv6_mapped(), port)),
+    ] {
+        let standby = fixture(zone(&[(host, ips(&["8.8.4.4"]), ips(&[]))])).await;
+        let fallback = SystemResolver::with(vec![closed, standby.address], retry);
+        let refused = SystemResolver::with(vec![closed], retry);
+
+        // A silent query would spend the open's entire budget before it could fail over.
+        assert_eq!(
+            open(&relay_on(fallback, &[host], 5_000), host).await,
+            Ok("8.8.4.4:5432".into()),
+            "closed nameserver {closed}"
+        );
+        assert_eq!(count(&standby), 2);
+        assert_eq!(
+            open(&relay_on(refused, &[host], 5_000), host).await,
+            Err(TcpErrorCode::DnsFailed),
+            "closed nameserver {closed}"
+        );
+    }
+}
+
 async fn pair(name: &str, first: Reply, second: Reply) -> (Fixture, Fixture) {
     let one = fixture(zone(&[(name, first.clone(), first_family(&first))])).await;
     let two = fixture(zone(&[(name, second.clone(), first_family(&second))])).await;
@@ -471,7 +561,11 @@ async fn pair(name: &str, first: Reply, second: Reply) -> (Fixture, Fixture) {
 /// The AAAA reply that goes with an A reply: the same failure, or an empty answer.
 fn first_family(reply: &Reply) -> Reply {
     match reply {
-        Reply::Answers(_) | Reply::Slow(..) | Reply::Coded(..) | Reply::Alias(..) => ips(&[]),
+        Reply::Answers(_)
+        | Reply::Records(_)
+        | Reply::Slow(..)
+        | Reply::Coded(..)
+        | Reply::Alias(..) => ips(&[]),
         other => other.clone(),
     }
 }

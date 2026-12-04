@@ -19,10 +19,21 @@ interface WorkspaceCase {
   readonly label: string;
   /** Number of independent workspaces the case opens, suffixed `-0`, `-1`, ... */
   readonly workspaces: number;
-  run(
-    open: (index: number) => Promise<SharedFilesystem>,
-    physicalBytes: (index: number) => Promise<number>,
-  ): Promise<void>;
+  /** Backends the case applies to; every backend when absent. */
+  readonly backends?: readonly Backend[];
+  run(open: OpenWorkspace, physicalBytes: (index: number) => Promise<number>): Promise<void>;
+}
+
+/**
+ * Open workspace `index`. With `contendExtent`, the filesystem's OPFS I/O Worker holds the first
+ * extent it asks for until its own request for it is refused, and reports that refusal on the
+ * BroadcastChannel of that name.
+ */
+type OpenWorkspace = (index: number, contendExtent?: string) => Promise<SharedFilesystem>;
+
+/** The extent file whose sync access handle the new owner was first refused. */
+interface ExtentRefusal {
+  readonly file: string;
 }
 
 const textEncoder = new TextEncoder();
@@ -94,6 +105,50 @@ async function deleteStorage(entry: StorageEntry): Promise<void> {
     return;
   }
   if (entry.kind === "opfs-directory") await removeOpfsDirectoryEntry(entry.name);
+}
+
+/**
+ * A module Worker URL that runs `workerURL` after wrapping `createSyncAccessHandle()`: the first
+ * request for an extent file is made while this Worker already holds that file, as the last
+ * owner still does for a moment after its Web Lock is gone. The held handle closes as soon as
+ * the native request settles, before its refusal reaches the caller, and the refusal is posted
+ * to `channel`. Revoke the returned URLs.
+ */
+function extentContentionURLs(workerURL: string | URL, channel: string): string[] {
+  const target = new URL(workerURL, globalThis.location.href).href;
+  const probe = `const channel = new BroadcastChannel(${JSON.stringify(channel)});
+const prototype = FileSystemFileHandle.prototype;
+const create = prototype.createSyncAccessHandle;
+let contended = false;
+prototype.createSyncAccessHandle = async function () {
+  if (contended || this.name === "meta") return create.call(this);
+  contended = true;
+  const held = await create.call(this);
+  let refused = true;
+  try {
+    const handle = await create.call(this);
+    refused = false;
+    return handle;
+  } finally {
+    held.close();
+    if (refused) channel.postMessage({ file: this.name });
+  }
+};`;
+  const probeURL = URL.createObjectURL(new Blob([probe], { type: "text/javascript" }));
+  // Static imports evaluate in order, so the wrapper is in place before the Worker installs.
+  const entry = `import ${JSON.stringify(probeURL)};\nimport ${JSON.stringify(target)};\n`;
+  return [URL.createObjectURL(new Blob([entry], { type: "text/javascript" })), probeURL];
+}
+
+/** The first message on `channel`, or undefined after `ms`. */
+function firstMessage<T>(channel: BroadcastChannel, ms: number): Promise<T | undefined> {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => resolve(undefined), ms);
+    channel.onmessage = (event: MessageEvent<T>) => {
+      clearTimeout(timer);
+      resolve(event.data);
+    };
+  });
 }
 
 const workspaceCases: readonly WorkspaceCase[] = [
@@ -173,6 +228,30 @@ const workspaceCases: readonly WorkspaceCase[] = [
       await reopened.dispose();
     },
   },
+  {
+    // WebKit releases a closing tab's Web Lock before its storage process has closed every sync
+    // access handle the tab held: `meta` can be free while an extent is still locked. The new
+    // owner's first extent request is refused, so its open succeeds only by retrying.
+    label: "a new owner opens while the last owner's extent handles are still closing",
+    workspaces: 1,
+    backends: ["opfs"],
+    async run(open) {
+      const first = await open(0);
+      await first.writeFile("/handoff.txt", "kept");
+      await first.dispose();
+      const channel = new BroadcastChannel(`waffle-extent-contention-${crypto.randomUUID()}`);
+      try {
+        // The refusal report is only for the check below; the hold never waits on it.
+        const refusal = firstMessage<ExtentRefusal>(channel, 30_000);
+        const second = await open(0, channel.name);
+        check(await refusal, "The new owner opened without being refused a held extent");
+        check((await second.readText("/handoff.txt")) === "kept", "Handoff lost committed data");
+        await second.dispose();
+      } finally {
+        channel.close();
+      }
+    },
+  },
 ];
 
 const MIB = 1024 * 1024;
@@ -229,7 +308,8 @@ function backendCases(
   if (filesystemWorkerURL === undefined) return [];
   const prefix = backend === "indexeddb" ? "bun-wasm-storage-test" : "bun-wasm-opfs-test";
   const name = backend === "indexeddb" ? "IndexedDB" : "OPFS";
-  return workspaceCases.map(({ label, workspaces, run }) => ({
+  const cases = workspaceCases.filter((item) => !item.backends || item.backends.includes(backend));
+  return cases.map(({ label, workspaces, run }) => ({
     label: `${name} ${label}`,
     async run() {
       const base = allocation?.name() ?? `${prefix}-${crypto.randomUUID()}`;
@@ -242,27 +322,31 @@ function backendCases(
         allocated.push(entry);
         names.push(workspace);
       }
-      const open = async (index: number) => {
+      const workspace = (index: number) => {
         const name = names[index];
-        check(name !== undefined, `Case opened unallocated workspace ${index}`);
-        const filesystem = new SharedFilesystem({
-          storage: backend,
-          name,
-          worker: filesystemWorkerURL,
-        });
+        check(name !== undefined, `Case used unallocated workspace ${index}`);
+        return name;
+      };
+      const workerURLs: string[] = [];
+      const open: OpenWorkspace = async (index, contendExtent) => {
+        const name = workspace(index);
+        let worker = filesystemWorkerURL;
+        if (contendExtent !== undefined) {
+          const urls = extentContentionURLs(filesystemWorkerURL, contendExtent);
+          workerURLs.push(...urls);
+          worker = urls[0]!;
+        }
+        const filesystem = new SharedFilesystem({ storage: backend, name, worker });
         opened.push(filesystem);
         await filesystem.ready();
         return filesystem;
       };
-      const measure = (index: number) => {
-        const name = names[index];
-        check(name !== undefined, `Case measured unallocated workspace ${index}`);
-        return physicalBytes(backend, name);
-      };
+      const measure = (index: number) => physicalBytes(backend, workspace(index));
       await withStorageCleanup(
         () => run(open, measure),
         async () => {
           for (const filesystem of opened) await filesystem.dispose().catch(() => {});
+          for (const url of workerURLs) URL.revokeObjectURL(url);
           for (const entry of allocated) await deleteStorage(entry);
         },
       );

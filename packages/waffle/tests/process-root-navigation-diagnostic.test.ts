@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import { expect, test } from "bun:test";
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -262,7 +263,7 @@ test("source provenance accepts the frozen historical reference and rejects wron
     expect(readFileSync(runner)).toHaveLength(14_361);
     expect(() => assertSourceProvenance(lockfile, runner)).not.toThrow();
     // A live diagnostic run checks the actual root lockfile, which has moved on since approval.
-    const current = new URL("../../../bun.lock", import.meta.url).pathname;
+    const current = fileURLToPath(new URL("../../../bun.lock", import.meta.url));
     expect(() => assertSourceProvenance(current, runner)).toThrow("Lockfile");
     const wrongLockfile = join(root, "bun.lock");
     writeFileSync(wrongLockfile, `${readFileSync(lockfile, "utf8")}\n`);
@@ -331,7 +332,7 @@ async function collectorControl(interrupt: boolean, breakSink = false): Promise<
     child = Bun.spawn(
       [
         process.execPath,
-        new URL("./fixtures/navigation-wire-child.ts", import.meta.url).pathname,
+        fileURLToPath(new URL("./fixtures/navigation-wire-child.ts", import.meta.url)),
         "--collector",
       ],
       {
@@ -339,8 +340,9 @@ async function collectorControl(interrupt: boolean, breakSink = false): Promise<
           ...process.env,
           TMPDIR: scratch,
           ROOT_NAVIGATION_EVIDENCE: evidence,
-          ROOT_DIAGNOSTIC_PATH: new URL("./process-root-navigation-diagnostic.ts", import.meta.url)
-            .pathname,
+          ROOT_DIAGNOSTIC_PATH: fileURLToPath(
+            new URL("./process-root-navigation-diagnostic.ts", import.meta.url),
+          ),
           ROOT_COLLECTION_MODE: interrupt ? "wait" : "complete",
         },
         stdin: "ignore",

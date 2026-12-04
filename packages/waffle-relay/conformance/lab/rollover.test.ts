@@ -2,7 +2,7 @@
 // the lab rows (conformance/lab/run.ts) so core CI keeps its fast same-minute check
 // (g3.same-minute-limits) without a 61 s wait.
 import { expect } from "bun:test";
-import { readFileSync } from "node:fs";
+import checkpointLimits from "../fixtures/checkpoint-limits.json" with { type: "json" };
 import type { Limits } from "../contract.ts";
 import { launch, type RunningServer } from "../launcher.ts";
 import { admissionLogMismatch, denialLogMismatch } from "../support/logs.ts";
@@ -67,10 +67,7 @@ row(
   90_000,
 );
 
-/** The checkpoint image's limits, as the A7 rows read them. */
-const CHECKPOINT: Limits = JSON.parse(
-  readFileSync(new URL("../../container/relay.json", import.meta.url), "utf8"),
-).tcp.limits;
+const CHECKPOINT: Limits = checkpointLimits;
 
 /** Uses up a minute's attempts one stream at a time, then the next must be refused with its denial. */
 async function exhaust(

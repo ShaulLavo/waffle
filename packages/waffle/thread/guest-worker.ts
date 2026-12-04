@@ -4,7 +4,7 @@ import {
   type ProcessObservationTransfer,
 } from "../proc/observation.js";
 import { ExecutionUnwind } from "../core/unwind.ts";
-import { createSupervisedWaitImports, WAIT_REGISTRATION_WORDS } from "../interrupt/wait.ts";
+import { createSupervisedWaitImports } from "../interrupt/wait.ts";
 import {
   Int32ArrayConstructor,
   reflectApply,
@@ -16,7 +16,12 @@ import {
 import { reviveOutcome, type OutcomeTransfer } from "../proc/outcome.ts";
 import { enterGuest, GuestTerminal, type GuestEntry, type GuestReport } from "./entry.ts";
 import { guestImports } from "./guest-imports.ts";
-import { ThreadLane, type ThreadLaneTransfer, type ThreadWaitEvent } from "./lane.ts";
+import {
+  ThreadLane,
+  THREAD_GUEST_CONTROL_LAYOUT,
+  type ThreadLaneTransfer,
+  type ThreadWaitEvent,
+} from "./lane.ts";
 import type { ThreadKey } from "./protocol.ts";
 
 const Instance = WebAssembly.Instance;
@@ -145,8 +150,8 @@ function validate(request: GuestWorkerRequest): void {
   )
     throw new TypeError("thread controls require distinct backings");
   if (
-    sharedArrayBufferByteLength(request.signal) !== 4 ||
-    sharedArrayBufferByteLength(request.waits) !== WAIT_REGISTRATION_WORDS * 4
+    sharedArrayBufferByteLength(request.signal) !== THREAD_GUEST_CONTROL_LAYOUT.signal ||
+    sharedArrayBufferByteLength(request.waits) !== THREAD_GUEST_CONTROL_LAYOUT.waits
   )
     throw new TypeError("invalid thread control shape");
   const imports = wasmModuleImports(request.module);
