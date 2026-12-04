@@ -51,7 +51,7 @@ export async function runBrowserSuite(command: string[]) {
   }
 }
 
-for (const failure of ["", "--prepare", "chromium", "webkit"])
+for (const failure of ["", "--prepare", "chromium", "firefox", "webkit"])
   test(`reporter controls prepare once and keep engine failures blocking: ${failure || "pass"}`, async () => {
     const result = await discover(failure);
     expect(result.code).toBe(failure ? 1 : 0);
@@ -60,6 +60,7 @@ for (const failure of ["", "--prepare", "chromium", "webkit"])
       result.commands.slice(1).toSorted((a, b) => a.join(" ").localeCompare(b.join(" "))),
     ).toEqual([
       [controls, "chromium", "--prepared"],
+      [controls, "firefox", "--prepared"],
       [controls, "webkit", "--prepared"],
     ]);
   });
