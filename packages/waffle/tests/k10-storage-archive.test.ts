@@ -435,16 +435,42 @@ describe("K10 legacy fs/ storage is refused with UNSUPPORTED_FORMAT, never migra
       },
     };
     let pulls = 0;
+    // A second read ends the listing, so a scan that ignores the abort settles at once.
     volume.entries = () => ({
       [Symbol.asyncIterator]: () => ({
         next: async () => {
           pulls++;
+          if (pulls > 1) return { value: undefined, done: true };
           return { value: ["notes", entry] as const, done: false };
         },
       }),
     });
     expect(await rejection(rejectLegacyOpfsWorkspace("ws", root, controller.signal))).toBe(reason);
     expect(pulls).toBe(1);
+  });
+
+  test("a probe cancelled after its meta lookup never starts the listing", async () => {
+    const { root, volume } = metaLessVolume();
+    const controller = new AbortController();
+    const reason = new Error("mount cancelled");
+    // The probe reads the lookup error's name once it has checked the signal, so this cancels
+    // after the check and before the scan begins.
+    class CancellingNotFound extends DOMException {
+      override get name(): string {
+        controller.abort(reason);
+        return "NotFoundError";
+      }
+    }
+    volume.getFileHandle = async () => {
+      throw new CancellingNotFound("meta");
+    };
+    let listings = 0;
+    volume.entries = () => {
+      listings++;
+      return (async function* () {})();
+    };
+    expect(await rejection(rejectLegacyOpfsWorkspace("ws", root, controller.signal))).toBe(reason);
+    expect(listings).toBe(0);
   });
 
   test("a legacy IndexedDB workspace is refused without upgrading or creating databases", async () => {
