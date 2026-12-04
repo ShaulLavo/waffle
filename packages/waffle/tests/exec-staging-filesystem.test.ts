@@ -35,6 +35,7 @@ import { Errno, VfsErrnoError } from "../vfs/errno.js";
 import { CanonicalOfd } from "../vfs/kernel/ofd.js";
 import type { KernelProcessTable } from "../vfs/kernel/process-table.js";
 import { VfsGuestClient } from "../vfs/transport/guest-client.js";
+import type { VfsKernelDispatcher } from "../vfs/transport/kernel-dispatcher.js";
 import type { LaneSupervisor } from "../vfs/transport/supervisor.js";
 import { ROOT_CALLER } from "../vfs/types.js";
 import { VFS_LANE_BYTES, type VfsIdentity } from "../vfs/runtime-bridge.js";
@@ -210,6 +211,14 @@ async function fixture(
         unknown
       >
     ).size;
+  /** Lanes the kernel dispatcher still holds an attachment record for. */
+  const dispatcherLanes = () =>
+    (
+      Reflect.get(Reflect.get(kernel, "dispatcher") as VfsKernelDispatcher, "attached") as Map<
+        number,
+        unknown
+      >
+    ).size;
 
   /** Spawn and start one guest source image; returns its process client. */
   async function source() {
@@ -298,6 +307,7 @@ async function fixture(
     workers,
     diagnostics,
     lanes,
+    dispatcherLanes,
     reservations,
     source,
     exec,
@@ -376,6 +386,7 @@ async function expectExecReleased(f: Fixture, outcome: Outcome): Promise<void> {
   expect(f.alive(successor.pid)).toBe(false);
   expect(f.pageLanes()).toBe(0);
   expect(f.lanes()).toBe(0);
+  expect(f.dispatcherLanes()).toBe(0);
   expect(f.diagnostics).toEqual([]);
   // Finalization receipts can lag behind teardown. Check the facade's live pool directly.
   const spares = f.spareLanes();
@@ -439,6 +450,7 @@ test("a rolled-back successor's lane is capacity an immediate retry uses at the 
   descriptors.dispose();
   await f.fs.drain();
   expect(f.lanes()).toBe(0);
+  expect(f.dispatcherLanes()).toBe(0);
   expect(f.diagnostics).toEqual([]);
   expect(filler.byteLength).toBe(available - VFS_LANE_BYTES);
 });
@@ -487,6 +499,7 @@ test("a failed exec reports its result only after the successor's kernel exit se
   descriptors.dispose();
   await f.fs.drain();
   expect(f.lanes()).toBe(0);
+  expect(f.dispatcherLanes()).toBe(0);
   expect(f.pageLanes()).toBe(0);
   expect(f.diagnostics).toEqual([]);
 });
@@ -577,6 +590,7 @@ for (const refusal of refusals)
     descriptors.dispose();
     await f.fs.drain();
     expect(f.lanes()).toBe(0);
+    expect(f.dispatcherLanes()).toBe(0);
     expect(f.diagnostics).toEqual([]);
   });
 
@@ -605,6 +619,7 @@ test("an exec description naming an unknown resource is refused before any clone
   descriptors.dispose();
   await f.fs.drain();
   expect(f.lanes()).toBe(0);
+  expect(f.dispatcherLanes()).toBe(0);
   expect(f.diagnostics).toEqual([]);
 });
 
@@ -654,6 +669,7 @@ test("a host-command successor appends to an inherited file through its own lane
   expect(watch.attaches).toEqual(["attachSpawnedLane"]);
   expect(f.alive(watch.successor())).toBe(false);
   expect(f.lanes()).toBe(0);
+  expect(f.dispatcherLanes()).toBe(0);
   expect(f.pageLanes()).toBe(0);
   expect(f.diagnostics).toEqual([]);
 });
@@ -714,6 +730,7 @@ test("stopping a host-command successor during a pending stdin read releases its
   await f.fs.drain();
   expect(f.alive(watch.successor())).toBe(false);
   expect(f.lanes()).toBe(0);
+  expect(f.dispatcherLanes()).toBe(0);
   expect(f.pageLanes()).toBe(0);
   expect(await f.readFile("/out")).toBe("zero\none\n");
   expect(watch.imports).not.toHaveBeenCalled();
@@ -759,6 +776,7 @@ test("a source killed while its successor's attach is held finishes retiring onl
   descriptors.dispose();
   await f.fs.drain();
   expect(f.lanes()).toBe(0);
+  expect(f.dispatcherLanes()).toBe(0);
   expect(f.pageLanes()).toBe(0);
 });
 
@@ -915,6 +933,7 @@ test("a second exec from an image whose first exec is resolving is refused befor
   await f.fs.drain();
   expect(f.alive(run.successors[0]!)).toBe(false);
   expect(f.lanes()).toBe(0);
+  expect(f.dispatcherLanes()).toBe(0);
   expect(f.pageLanes()).toBe(0);
   expect(f.diagnostics).toEqual([]);
 });
@@ -939,6 +958,7 @@ test("a source killed while its first exec resolves retires after every staged h
   run.descriptors.dispose();
   await f.fs.drain();
   expect(f.lanes()).toBe(0);
+  expect(f.dispatcherLanes()).toBe(0);
   expect(f.pageLanes()).toBe(0);
 });
 
