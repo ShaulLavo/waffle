@@ -1,6 +1,7 @@
 use std::cmp;
 use std::fmt;
 use std::io::{self, IoSlice};
+use std::mem::MaybeUninit;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
@@ -221,15 +222,49 @@ where
                     self.partial_len = None;
                 }
             }
-            if ready!(self.poll_read_from_io(cx)).map_err(crate::Error::new_io)? == 0 {
+            let read = if S::is_server() {
+                self.poll_read_request_head(cx)
+            } else {
+                self.poll_read_from_io(cx)
+            };
+            if ready!(read).map_err(crate::Error::new_io)? == 0 {
                 trace!("parse eof");
                 return Poll::Ready(Err(crate::Error::new_incomplete()));
             }
         }
     }
 
+    fn poll_read_request_head(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
+        let max = self.read_buf_strategy.max();
+        let remaining = max - self.read_buf.len();
+        let spare = self.read_buf_remaining_mut();
+        if spare != 0 {
+            return self.poll_read_into_buffer(cx, remaining.min(spare));
+        }
+
+        // Keep the probe on the polling thread's stack so a pending read leaves
+        // the connection's owned buffer unchanged.
+        let mut scratch = [MaybeUninit::uninit(); INIT_BUFFER_SIZE];
+        let mut buf = ReadBuf::uninit(&mut scratch[..remaining.min(INIT_BUFFER_SIZE)]);
+        let n = ready!(Self::poll_read(
+            &mut self.io,
+            &mut self.read_blocked,
+            cx,
+            &mut buf,
+        ))?;
+        if n != 0 {
+            let needed = self.read_buf.len() + n;
+            let capacity = needed.checked_next_power_of_two().unwrap_or(max).min(max);
+            let mut grown = BytesMut::with_capacity(capacity);
+            grown.extend_from_slice(&self.read_buf);
+            grown.extend_from_slice(buf.filled());
+            self.read_buf = grown;
+        }
+        self.read_buf_strategy.record(n);
+        Poll::Ready(Ok(n))
+    }
+
     pub(crate) fn poll_read_from_io(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<usize>> {
-        self.read_blocked = false;
         // Get the next amount to allocate, but make sure we don't go over
         // the max read buf size configured.
         let next = cmp::min(
@@ -241,30 +276,45 @@ where
         if self.read_buf_remaining_mut() < next {
             self.read_buf.reserve(next);
         }
+        self.poll_read_into_buffer(cx, usize::MAX)
+    }
 
+    fn poll_read_into_buffer(
+        &mut self,
+        cx: &mut Context<'_>,
+        limit: usize,
+    ) -> Poll<io::Result<usize>> {
         // SAFETY: ReadBuf and poll_read promise not to set any uninitialized
         // bytes onto `dst`.
         let dst = unsafe { self.read_buf.chunk_mut().as_uninit_slice_mut() };
-        let mut buf = ReadBuf::uninit(dst);
-        match Pin::new(&mut self.io).poll_read(cx, buf.unfilled()) {
-            Poll::Ready(Ok(())) => {
-                let n = buf.filled().len();
-                trace!("received {} bytes", n);
-                // Safety: we just read that many bytes into the
-                // uninitialized part of the buffer, so this is okay.
-                // @tokio pls give me back `poll_read_buf` thanks
-                unsafe {
-                    self.read_buf.advance_mut(n);
-                }
-                self.read_buf_strategy.record(n);
-                Poll::Ready(Ok(n))
-            }
-            Poll::Pending => {
-                self.read_blocked = true;
-                Poll::Pending
-            }
-            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+        let limit = limit.min(dst.len());
+        let mut buf = ReadBuf::uninit(&mut dst[..limit]);
+        let n = ready!(Self::poll_read(
+            &mut self.io,
+            &mut self.read_blocked,
+            cx,
+            &mut buf,
+        ))?;
+        // SAFETY: the read initialized exactly n bytes in the spare capacity.
+        unsafe {
+            self.read_buf.advance_mut(n);
         }
+        self.read_buf_strategy.record(n);
+        Poll::Ready(Ok(n))
+    }
+
+    fn poll_read(
+        io: &mut T,
+        read_blocked: &mut bool,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<usize>> {
+        let read = Pin::new(io).poll_read(cx, buf.unfilled());
+        *read_blocked = read.is_pending();
+        ready!(read)?;
+        let n = buf.filled().len();
+        trace!("received {} bytes", n);
+        Poll::Ready(Ok(n))
     }
 
     pub(crate) fn into_inner(self) -> (T, Bytes) {
@@ -552,7 +602,7 @@ pub(super) struct WriteBuf<B> {
 impl<B: Buf> WriteBuf<B> {
     fn new(strategy: WriteStrategy) -> WriteBuf<B> {
         WriteBuf {
-            headers: Cursor::new(Vec::with_capacity(INIT_BUFFER_SIZE)),
+            headers: Cursor::new(Vec::new()),
             max_buf_size: DEFAULT_MAX_BUFFER_SIZE,
             queue: BufList::new(),
             strategy,
@@ -611,6 +661,9 @@ impl<B: Buf> WriteBuf<B> {
 
     fn headers_mut(&mut self) -> &mut Cursor<Vec<u8>> {
         debug_assert!(!self.queue.has_remaining());
+        if self.headers.bytes.capacity() == 0 {
+            self.headers.bytes.reserve_exact(INIT_BUFFER_SIZE);
+        }
         &mut self.headers
     }
 }
