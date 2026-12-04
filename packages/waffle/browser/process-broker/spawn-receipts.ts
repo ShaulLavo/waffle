@@ -29,6 +29,8 @@ export interface SpawnReceiptsHost {
   registered(pid: number): boolean;
   /** Release the child-side pipe and PTY references a dropped payload carries. */
   discard(token: unknown): void;
+  /** Undo a refused child's attach: its lane returns once no admitted transport serves it. */
+  rollback(pid: number, staged: StagedSuccessor): Promise<void>;
   report(error: unknown): void;
 }
 
@@ -153,7 +155,7 @@ export class SpawnReceipts {
     let undo: Promise<void> | undefined;
     const rollback = () =>
       (undo ??= attached.then(
-        () => (registered ? undefined : staged!.rollback()),
+        () => (registered ? undefined : this.host.rollback(payload.transport.pid, staged!)),
         () => {
           if (failedUndo) throw failedUndo.error;
         },

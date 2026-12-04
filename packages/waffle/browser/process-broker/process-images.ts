@@ -84,6 +84,7 @@ import type {
   BrowserProcessBrokerOptions,
   MemoryGroupLaunch,
   ProcessController,
+  StagedSuccessor,
   WorkerLaunchOptions,
   WorkerMemoryObservation,
 } from "./contracts.js";
@@ -262,6 +263,16 @@ export class ProcessImages {
   /** Every Worker that held a process's lanes stopped; see `HeldLanes`. */
   lanesStopped(pid: number, identity: FilesystemIdentity, unmapped: boolean): void {
     this.#heldLanes.stopped(pid, identity, unmapped);
+  }
+
+  /**
+   * Undo a refused child's attach. A lane its admitted transport still serves may be handed out
+   * through `transportFor`, so it never joins the spare pool: it returns once that transport goes.
+   */
+  async rollbackSpawn(pid: number, staged: StagedSuccessor): Promise<void> {
+    const served = this.#heldLanes.serves(pid, staged.identity);
+    await staged.rollback(!served);
+    if (served) this.lanesStopped(pid, staged.identity, true);
   }
 
   /** `pid`'s admitted transport was replaced or dropped. */

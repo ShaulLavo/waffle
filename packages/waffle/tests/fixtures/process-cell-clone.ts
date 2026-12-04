@@ -308,6 +308,7 @@ function nodeOwner(root: WorkerProcessTransport, broker: () => WorkerProcessBrok
     remembers: (parentPid) => parentPid === root.pid,
     registered: (pid) => broker().get(pid) !== undefined,
     discard() {},
+    rollback: (_pid, staged) => staged.rollback(),
     report: (error) => errors.push(error),
   };
   const receipts = new SpawnReceipts(host);

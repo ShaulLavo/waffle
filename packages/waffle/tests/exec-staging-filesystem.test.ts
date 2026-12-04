@@ -1314,3 +1314,35 @@ test("a memory group member's lanes are forgotten at its stop, never refunded", 
   f.fs.releaseLanes(identity, true);
   expect(chargedLanes(reservations)).toBe(before + 1);
 });
+
+test("a refused spawn's lane never reaches the spare pool while its transport is served", async () => {
+  const f = await fixture();
+  const reserve = f.supervisor.reserveAdmittedSpawn.bind(f.supervisor);
+  // The page admitted the child's transport; its supervisor reservation then refuses once.
+  let refused: SharedArrayBuffer | undefined;
+  f.supervisor.reserveAdmittedSpawn = (...args) => {
+    f.supervisor.reserveAdmittedSpawn = reserve;
+    const data = f.broker.transportFor(args[2].pid!)?.data as { filesystem?: VfsIdentity };
+    refused = data.filesystem?.sab;
+    throw new Error("reservation refused");
+  };
+  // An embedder that asks for the refused child's transport after its attach rolled back.
+  const served: SharedArrayBuffer[] = [];
+  const spareLane = Reflect.get(f.fs, "spareLane") as (identity: VfsIdentity) => void;
+  Reflect.set(f.fs, "spareLane", (identity: VfsIdentity) => {
+    spareLane.call(f.fs, identity);
+    for (let pid = 1; pid < 64; pid++) {
+      const data = f.broker.transportFor(pid)?.data as { filesystem?: VfsIdentity } | undefined;
+      if (data?.filesystem?.pid !== identity.pid) continue;
+      // What the public process service does when it hands the transport out.
+      f.fs.exposeProcess(data.filesystem.pid);
+      served.push(data.filesystem.sab);
+    }
+  });
+  await f.source().catch(() => {});
+  await f.fs.drain();
+  const next = await f.source();
+  // The refused child's transport served its lane; the next process's lane is its own.
+  expect(refused).toBeDefined();
+  expect(served.includes(next.identity.sab)).toBe(false);
+});

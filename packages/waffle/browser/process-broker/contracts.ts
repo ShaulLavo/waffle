@@ -35,8 +35,11 @@ export interface StagedSuccessor {
   readonly kernelFds: readonly number[];
   /** Exec committed: the successor's record becomes visible. */
   publish(): void;
-  /** Exec failed before its commit: exit the staged record and drop its lane. */
-  rollback(): Promise<void>;
+  /**
+   * Exec or spawn failed before its commit: exit the staged record and drop its lane. A lane no
+   * Worker claimed joins the spare pool unless `spare` is false.
+   */
+  rollback(spare?: boolean): Promise<void>;
 }
 /** What the page knows of a spawned child's filesystem when the process owner hands it over. */
 export interface SpawnedFilesystem {

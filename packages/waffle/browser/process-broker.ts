@@ -198,6 +198,7 @@ export class BrowserProcessBroker {
       registered: (pid) => this.transport.get(pid) !== undefined,
       executableName: (parentPid, executable) => this.images.executableName(parentPid, executable),
       discard: (token) => this.descriptors.discard().discard(token),
+      rollbackSpawn: (pid, staged) => this.images.rollbackSpawn(pid, staged),
       admit: (transport, request, receipt) =>
         this.transport.admitSpawned(transport, request, receipt).finally(() => {
           this.retireRoots();

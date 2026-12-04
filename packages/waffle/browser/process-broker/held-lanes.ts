@@ -20,9 +20,14 @@ export class HeldLanes {
     private readonly release: (identity: VfsIdentity, unmapped: boolean) => void,
   ) {}
 
+  /** True while `pid`'s admitted transport names `identity`'s lane. */
+  serves(pid: number, identity: VfsIdentity): boolean {
+    return this.named(pid) === identity.pid;
+  }
+
   /** Every Worker that held the lanes stopped: return them now, or once the transport goes. */
   stopped(pid: number, identity: VfsIdentity, unmapped: boolean): void {
-    if (this.named(pid) !== identity.pid) {
+    if (!this.serves(pid, identity)) {
       this.release(identity, unmapped);
       return;
     }

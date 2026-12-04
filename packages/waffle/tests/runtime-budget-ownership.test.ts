@@ -28,6 +28,16 @@ test("rejected construction cannot disable the active bounded platform or its ad
   expect(result.status).toBe(0);
 });
 
+/**
+ * Script lines, with `runtime`, `service` and `commandOwners` in scope: every image's stop and
+ * owner drop settled, and so did the kernel's releases.
+ */
+const settled = `
+  const owner=Reflect.get(Reflect.get(commandOwners.get(service).broker,"owners"),"host");
+  while (Reflect.get(owner,"guestLanes").size) await new Promise((resolve)=>setTimeout(resolve,5));
+  await runtime.filesystem.drain();
+`;
+
 function runScript(source: string) {
   const result = spawnSync(process.execPath, ["--eval", source], {
     encoding: "utf8",
@@ -249,10 +259,7 @@ for (const handle of ["transportFor", "networkPathScope", "launchWorker"] as con
       await installPrograms(runtime,[cat],"${handle}"==="launchWorker"?{launcher}:undefined);
       await runtime.filesystem.writeFile("/hello","hello");
       assert.deepEqual((await runtime.run("/usr/bin/cat",["/hello"])).exit,{kind:"exited",code:0,status:0});
-      // Every image's stop and owner drop settled, and so did the kernel's releases.
-      const owner=Reflect.get(Reflect.get(commandOwners.get(service).broker,"owners"),"host");
-      while (Reflect.get(owner,"guestLanes").size) await new Promise((resolve)=>setTimeout(resolve,5));
-      await runtime.filesystem.drain();
+      ${settled}
       // The lanes left the runtime: only their receipts return them.
       assert.ok(kept.length>=1);
       const values=Reflect.get(ledger,"values");
@@ -291,8 +298,7 @@ test("an embedder launch that throws keeps the lane it was handed", () => {
     const {wasiCat}=await import(${url("./fixtures/wasi-cat.ts")});
     await installPrograms(runtime,[defineProgramPackage({name:"cat",programs:[{path:"/usr/bin/cat",source:async()=>wasiCat()}]})],{launcher});
     await runtime.run("/usr/bin/cat",[]).catch(()=>{});
-    await runtime.filesystem.drain();
-    for (let turn=0;turn<20;turn++) await new Promise((resolve)=>setTimeout(resolve,0));
+    ${settled}
     assert.ok(lane);
     assert.ok(errors.some((error)=>String(error).includes("no Worker")));
     assert.equal(Reflect.get(ledger,"values").get(lane)?.state,"live");
@@ -350,8 +356,7 @@ test("a command root whose adoption fails after admission keeps its lane while i
     const runtime=createRuntime({sharedMemory:platform});
     const service=await runtime.processes();
     await assert.rejects(runtime.run("/usr/bin/true",[]),/owner refused the root/);
-    await runtime.filesystem.drain();
-    for (let turn=0;turn<20;turn++) await new Promise((resolve)=>setTimeout(resolve,0));
+    ${settled}
     // The partial adoption left the root's transport, lane included, where transportFor serves it.
     const lane=commandOwners.get(service).broker.transportFor(root)?.data.filesystem.sab;
     assert.ok(lane);

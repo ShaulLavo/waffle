@@ -839,14 +839,14 @@ export class SharedFilesystem {
     this.lanes.set(identity.laneId, identity);
     this.stagedPorts.set(identity.laneId, channel.port2);
     let attaching = false;
-    const rollback = async () => {
+    const rollback = async (spare = true) => {
       revokeVfsIdentity(identity);
       const unclaimed = this.stagedPorts.has(identity.laneId);
       this.dropStagedPort(identity.laneId);
       if (!attaching) channel.port1.close();
       await this.exitSpawned(identity.pid);
       this.lanes.delete(identity.laneId);
-      if (unclaimed) this.spareLane(identity);
+      if (unclaimed && spare) this.spareLane(identity);
     };
     try {
       attaching = true;
