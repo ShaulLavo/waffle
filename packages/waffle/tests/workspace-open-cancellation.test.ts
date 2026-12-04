@@ -506,3 +506,58 @@ test("FakeLocks.whenFree waits for shared holders too", async () => {
   await free;
   expect(Bun.peek.status(locks.whenFree("shared-lock"))).toBe("fulfilled");
 });
+
+/** An already-aborted signal and a later option whose getter throws once it sees the abort. */
+function abortedWithThrowingGetter(): WorkspaceOpenOptions {
+  const controller = new AbortController();
+  controller.abort();
+  const signal = controller.signal;
+  return {
+    signal,
+    get releaseTimeoutMs() {
+      signal.throwIfAborted();
+      return 1_000;
+    },
+  };
+}
+
+test("an abort that already fired wins over an option getter that throws", async () => {
+  const env = memoryWorkspaces();
+  const { id } = await env.workspaces.create({ name: "aborted-getter" });
+  expectEintr(await rejection(env.workspaces.open(id, abortedWithThrowingGetter())));
+  expect(env.probe.acquires).toBe(0);
+
+  const storage = installFakeBrowserStorage();
+  try {
+    const api = createBrowserWorkspacesApi();
+    const created = await api.create({ name: "browser-aborted-getter" });
+    expectEintr(await rejection(api.open(created.id, abortedWithThrowingGetter())));
+    expect(storage.locks.held(`waffle-diskfs-lock-${created.id}`)).toBe(false);
+  } finally {
+    storage.restore();
+  }
+});
+
+test("takeover setup that fails after its channel opens closes the channel", async () => {
+  const storage = installFakeBrowserStorage();
+  const randomUUID = crypto.randomUUID;
+  const channelName = "takeover-setup-channel";
+  try {
+    const api = createBrowserWorkspacesApi({ channelName });
+    const { id } = await api.create({ name: "takeover-uuid" });
+    const openChannels = (): number => storage.channels.get(channelName)?.size ?? 0;
+    const before = openChannels();
+    const failure = new Error("randomUUID failed");
+    // The owner id is the first random id the open asks for, after the channel subscribed.
+    crypto.randomUUID = () => {
+      crypto.randomUUID = randomUUID;
+      throw failure;
+    };
+    expect(await rejection(api.open(id))).toBe(failure);
+    expect(openChannels()).toBe(before);
+    await storage.locks.whenFree(`waffle-diskfs-lock-${id}`);
+  } finally {
+    crypto.randomUUID = randomUUID;
+    storage.restore();
+  }
+});

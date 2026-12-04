@@ -97,12 +97,15 @@ const OPEN_ABORTED = "Workspace open aborted";
 export type WorkspaceOpenOptions = NonNullable<Parameters<WorkspacesApi["open"]>[1]>;
 
 /**
- * Read every open option exactly once, before any work starts, into a plain object. A getter can
- * then neither change an option partway through an open nor throw after work has begun.
+ * Read every open option but `signal` exactly once into a plain object, given the `signal` the
+ * caller already read. A getter can then neither change an option partway through an open nor
+ * throw after work has begun.
  */
-export function readOpenOptions(options: WorkspaceOpenOptions | undefined): WorkspaceOpenOptions {
-  if (options === undefined) return {};
-  const { writable, onBusy, signal, onReleaseRequest, releaseTimeoutMs } = options;
+function readOpenOptions(
+  options: WorkspaceOpenOptions,
+  signal: AbortSignal | undefined,
+): WorkspaceOpenOptions {
+  const { writable, onBusy, onReleaseRequest, releaseTimeoutMs } = options;
   return {
     ...(writable === undefined ? {} : { writable }),
     ...(onBusy === undefined ? {} : { onBusy }),
@@ -110,6 +113,26 @@ export function readOpenOptions(options: WorkspaceOpenOptions | undefined): Work
     ...(onReleaseRequest === undefined ? {} : { onReleaseRequest }),
     ...(releaseTimeoutMs === undefined ? {} : { releaseTimeoutMs }),
   };
+}
+
+/**
+ * Run `open` over the caller's options, each read once before any work starts. `signal` is read
+ * first, so an option getter that throws still gives way to an abort that already fired; every
+ * outcome settles through `settleOpen`, and nothing throws synchronously.
+ */
+export function startOpen(
+  options: WorkspaceOpenOptions | undefined,
+  open: (options: WorkspaceOpenOptions) => Promise<WorkspaceSession>,
+): Promise<WorkspaceSession> {
+  let signal: AbortSignal | undefined;
+  let read: WorkspaceOpenOptions;
+  try {
+    signal = options?.signal;
+    read = options === undefined ? {} : readOpenOptions(options, signal);
+  } catch (error) {
+    return settleOpen(Promise.reject(error as Error), signal);
+  }
+  return settleOpen(open(read), signal);
 }
 
 export function closeAbandonedSession(session: WorkspaceSession): void {
@@ -122,7 +145,7 @@ export function closeAbandonedSession(session: WorkspaceSession): void {
  * the abort (a missing record, a failed read) gives way to it. An abort after this settles is
  * the caller's to handle on the session it holds.
  */
-export async function settleOpen(
+async function settleOpen(
   opening: Promise<WorkspaceSession>,
   signal: AbortSignal | undefined,
 ): Promise<WorkspaceSession> {
@@ -301,13 +324,7 @@ export function createWorkspacesApi(deps: WorkspacesBackendDeps): WorkspacesApi 
     },
 
     open(id, options) {
-      let read: WorkspaceOpenOptions;
-      try {
-        read = readOpenOptions(options);
-      } catch (error) {
-        return Promise.reject(error as Error);
-      }
-      return settleOpen(openWorkspace(id, read), read.signal);
+      return startOpen(options, (read) => openWorkspace(id, read));
     },
 
     async requestTakeover(

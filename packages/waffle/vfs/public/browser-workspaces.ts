@@ -17,6 +17,7 @@ import type {
 } from "../ownership/removal.js";
 import {
   TakeoverCoordinator,
+  type CoordinationChannel,
   WORKSPACE_TAKEOVER_CHANNEL,
   broadcastCoordination,
   consentToRelease,
@@ -33,8 +34,7 @@ import type {
 import {
   closeAbandonedSession,
   createWorkspacesApi,
-  readOpenOptions,
-  settleOpen,
+  startOpen,
   type WorkspaceOpenOptions,
   type VolumeLeaseProvider,
   type WorkspaceCatalogStore,
@@ -300,13 +300,22 @@ function serveTakeover(
 ): WorkspaceSession {
   const channel = broadcastCoordination(name);
   if (!channel) return session;
-  let coordinator: TakeoverCoordinator;
   try {
-    coordinator = new TakeoverCoordinator(channel);
+    return serveOnChannel(channel, session, driver, release);
   } catch (error) {
+    // Setup failed after the channel opened; the caller closes the session.
     channel.close();
     throw error;
   }
+}
+
+function serveOnChannel(
+  channel: CoordinationChannel,
+  session: WorkspaceSession,
+  driver: DiskfsDriver,
+  release: SessionRelease,
+): WorkspaceSession {
+  const coordinator = new TakeoverCoordinator(channel);
   const { handler, timeoutMs } = release;
   let closing: Promise<void> | undefined;
   let closed = false;
@@ -457,15 +466,7 @@ export function createBrowserWorkspacesApi(options: BrowserWorkspacesOptions = {
   });
   return {
     ...api,
-    open: (id, openOptions) => {
-      let options: WorkspaceOpenOptions;
-      try {
-        options = readOpenOptions(openOptions);
-      } catch (error) {
-        return Promise.reject(error as Error);
-      }
-      return settleOpen(openServed(id, options), options.signal);
-    },
+    open: (id, openOptions) => startOpen(openOptions, (options) => openServed(id, options)),
   };
 }
 
