@@ -2,6 +2,7 @@ import { decodePathBytes } from "../../core/path-bytes.js";
 import { encodeBytePath } from "../bytes.js";
 import { DevfsDriver } from "../devfs.js";
 import { DiskfsDriver } from "../diskfs/engine.js";
+import { workspaceDatabaseName } from "../diskfs/workspace-database.js";
 import { VfsEngine } from "../engine.js";
 import { realpathAt } from "../engine-wasi-ops.js";
 import { validateRenameTrailingSlash } from "../engine-helpers.js";
@@ -792,7 +793,7 @@ export class VfsKernelWorkerHost {
     openSignal: AbortSignal,
     heldLockRelease: (() => void) | undefined,
   ): Promise<OpenedDisk> {
-    const dbName = `waffle-diskfs-${workspace}`;
+    const dbName = workspaceDatabaseName(workspace);
     await rejectLegacyIndexedDbWorkspace(workspace, dbName, globalThis.indexedDB, openSignal);
     const { IndexedDbExtentDisk } = await import("../diskfs/idb-disk.js");
     if (openSignal.aborted) throw abortError(openSignal, "IndexedDB open cancelled");

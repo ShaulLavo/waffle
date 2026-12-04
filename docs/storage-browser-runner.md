@@ -103,9 +103,12 @@ An adapter's `assets({ scratch, signal })` prepares its complete same-origin ass
 the owned scratch directory. The callback settles only after its producer has stopped.
 Unconfirmed producers retain scratch. File blobs retain their MIME types. `page.path` and
 `page.script` select local document and module paths; reserved reporting routes take precedence.
-Keep `requireResult: true` in a result-bearing consumer policy. `ownedDatabase(prefix)` accepts
-only IndexedDB with the exact name `${prefix}-${run}` during a running case. Await allocation
-before opening it, reuse that name sequentially, and finish with exact-ledger cleanup.
+Keep `requireResult: true` in a result-bearing consumer policy. During a running case,
+`ownedDatabase(prefix)` accepts only the IndexedDB entry named
+`waffle-diskfs-${prefix}-${run}`. Report that physical database name and await the
+allocation ACK before opening the runtime with the logical filesystem name
+`${prefix}-${run}`. Reuse the workspace sequentially and call `cleanupStorage(ledger)`
+at finish.
 
 Pass a finite same-process `performance.now()` value as `startedAt` to include earlier setup
 in the absolute budget. An explicit `port` is validated and probed before preparation, then
@@ -126,7 +129,8 @@ work. `host.sleep(ms)`, `host.signal`, and `host.remainingMs()` share the origin
 setup/body deadline. Task completion uses ordered reports, not a long WebDriver
 request. Scripts return complete values up to the 4 MiB WebDriver response limit.
 
-`await host.allocateDatabase("prompt-costs")` returns exactly `prompt-costs-${run}`.
+`await host.allocateDatabase("prompt-costs")` records `waffle-diskfs-prompt-costs-${run}`
+in the ledger and returns the logical filesystem name `prompt-costs-${run}`.
 The adapter must select `allocation: ownedDatabase("prompt-costs")`. Prefixes must
 be nonempty and at most 900 characters. The bound page awaits its allocation ACK
 and reports task completion before the host returns. Allocation shares the task
