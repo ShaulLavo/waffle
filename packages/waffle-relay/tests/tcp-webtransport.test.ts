@@ -1362,6 +1362,33 @@ test("a cached allocation failure falls back once in either close notification o
   }
 });
 
+test("a cached session close after header submission fails without replay", async () => {
+  const warm = mockStream();
+  const silent = mockStream(new Uint8Array());
+  const ended = Promise.withResolvers<void>();
+  let allocations = 0;
+  const run = fixture(() => ({
+    ready: Promise.resolve(),
+    closed: ended.promise,
+    createBidirectionalStream: async () => (++allocations === 1 ? warm : silent),
+    close: () => ended.resolve(),
+  }));
+  const connect = () => run.relay.connect(target, new AbortController().signal);
+  try {
+    await (await connect()).writable.abort();
+    const opening = connect();
+    void opening.catch(ignoreOutcome);
+    await headerSubmitted(silent, opening);
+    ended.resolve();
+    await expect(opening).rejects.toHaveProperty("code", "ECONNRESET");
+    expect(silent.headers).toHaveLength(1);
+    expect(run.discoveries()).toBe(1);
+    expect(run.sockets()).toBe(0);
+  } finally {
+    await run.relay.close();
+  }
+});
+
 test("a full draining slot keeps the next session selectable and preserves both streams", async () => {
   const second = allocationLimitedSession();
   const run = cachedAllocation(() => second.transport);
