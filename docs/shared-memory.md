@@ -69,7 +69,7 @@ Root adoption constructs the charged pipe registry and publishes it into `transp
 
 `runtime.sharedMemory.snapshot()` returns tracked holders, their declared sizes and states, available capacity, awaiting-collection bytes and debt. `effectiveBudgetBytes` is the admission cap after counted contradictions. The cap and contradiction history survive runtime disposal and later declarations, including the default. `check(plan)` is advisory and allocates nothing.
 
-While a runtime runs, backing it retires stays charged until a finalization receipt, which proves local reachability only. Disposal runs only after every Worker the runtime started has stopped and its filesystem stopped cleanly. If the filesystem stop fails, disposal keeps every charge and the page guard, and rejects. Otherwise it returns at once each charge whose backing is provably unmapped and unreachable:
+While a runtime runs, backing it retires stays charged until a finalization receipt, which proves local reachability only. Disposal runs only after every Worker the runtime started has stopped, including the filesystem's own Workers. If those did not stop, disposal keeps every charge and the page guard, and rejects. A failure after they stopped, such as the final sync, is reported without holding the page. Otherwise it returns at once each charge whose backing is provably unmapped and unreachable:
 
 - admission headroom and the filesystem's capacity promise, which have no backing;
 - idle pooled groups, and retired groups the application was never handed, because every member exit is proven before a group retires;

@@ -45,8 +45,8 @@ test("a failed filesystem stop keeps the runtime's charges and the page guard", 
     import {createRuntime} from ${url("../runtime.ts")};
     import {declareSharedMemoryPlatform,bytes} from ${url("../memory/index.ts")};
     import {SharedFilesystem} from ${url("../browser/shared-fs.ts")};
-    const stop=SharedFilesystem.prototype.dispose;
-    SharedFilesystem.prototype.dispose=async function(){await stop.call(this);throw new Error("filesystem stop failed")};
+    // A stop that fails before the Workers are terminated, as a throw in teardown would.
+    SharedFilesystem.prototype.dispose=async function(){throw new Error("filesystem stop failed")};
     const platform=declareSharedMemoryPlatform({kind:"bounded",budgetBytes:bytes(3*1024**3),counts:{fixedBuffer:true,sharedMemory:true,privateMemory:true}});
     const runtime=createRuntime({sharedMemory:platform});
     await runtime.filesystem.ready();
@@ -55,6 +55,8 @@ test("a failed filesystem stop keeps the runtime's charges and the page guard", 
     assert.ok(lanes.length>0);
     assert.ok(lanes.every((holder)=>holder.state==="live"));
     assert.throws(()=>createRuntime({sharedMemory:platform}),/live page runtime/);
+    // The kernel Worker this page could not stop keeps the process alive.
+    process.exit(0);
   `);
 });
 

@@ -129,6 +129,7 @@ export type RuntimeFilesystem = Omit<
   | "connectObserved"
   | "connectSibling"
   | "stageSuccessor"
+  | "stopped"
   | "detachSibling"
   | "beginRuntimeDispose"
   | "stopWatches"
@@ -1164,11 +1165,11 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
         disposalHooks.clear();
         await Promise.all(hooks.map(attempt));
         consumers.clear();
-        const beforeFilesystem = failures.length;
         await attempt(() => filesystem.dispose());
-        // A filesystem that did not stop cleanly may still map its lanes: keep their charges and
-        // this page's guard, so no successor runtime starts over it.
-        if (failures.length !== beforeFilesystem) throwFailures();
+        // Workers that did not stop may still map their lanes: keep the charges and this page's
+        // guard, so no successor starts over them. A failure after they stopped, such as the
+        // final sync, is still reported below.
+        if (!filesystem.stopped) throwFailures();
         reservations.dispose();
         restoreControlAllocator();
         adapters.clear();

@@ -765,8 +765,8 @@ export class SharedFilesystem {
     this.disposed = true;
     // Spare lanes go with the facade; the runtime's ledger disposal returns their charges.
     this.spareLanes.length = 0;
-    this.beginRuntimeDispose();
     try {
+      this.beginRuntimeDispose();
       // Admitted operations wait for startup. A persistent startup still waiting on its
       // workspace lock is cancelled by the kernel's disposal first, or joining them never ends.
       const abandoned = this.startupPending() ? this.host.dispose() : undefined;
@@ -787,9 +787,18 @@ export class SharedFilesystem {
   /** The facade created the Workers, so it terminates them, exactly once. */
   private stopWorkers(): void {
     if (this.workersStopped) return;
+    try {
+      this.opfsIo?.stop();
+    } finally {
+      this.kernelWorker.terminate();
+    }
+    // Only once both stopped: `stopped` is the runtime's proof that nothing here maps a lane.
     this.workersStopped = true;
-    this.opfsIo?.stop();
-    this.kernelWorker.terminate();
+  }
+
+  /** Whether this facade terminated its kernel and OPFS I/O Workers. */
+  get stopped(): boolean {
+    return this.workersStopped;
   }
 
   /**
