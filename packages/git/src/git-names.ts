@@ -1,6 +1,6 @@
-import * as git from "isomorphic-git";
-import { GitIndexManager, isReservedEntryName } from "isomorphic-git/managers";
-import { FileSystem } from "isomorphic-git/models";
+import * as git from "#isomorphic-git";
+import { GitIndexManager, isReservedEntryName } from "#isomorphic-git/managers";
+import { FileSystem } from "#isomorphic-git/models";
 import { GitFailure, type GitContext } from "./git-context";
 import { NOT_UTF8 } from "./git-filesystem";
 

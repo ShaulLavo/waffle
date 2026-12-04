@@ -5,7 +5,7 @@ import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } f
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import * as isomorphic from "isomorphic-git";
+import * as isomorphic from "#isomorphic-git";
 import { runGit } from "../src/git-command.ts";
 import { nodeGitFilesystem } from "../src/node-filesystem.ts";
 import { captureGit } from "./helpers/git-output.ts";
