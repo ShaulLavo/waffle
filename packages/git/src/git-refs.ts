@@ -756,3 +756,227 @@ function matchPattern(key: string, name: string, value: string) {
   const middle = name.slice(prefix.length, name.length - suffix.length);
   return at < 0 ? value : value.slice(0, at) + middle + value.slice(at + 1);
 }
+
+/**
+ * A ref update that another command's lock refused. `text` is native's message without its
+ * `error: ` or `fatal: ` prefix. Thrown, it ends the command as native `die` does; a step that
+ * native only reports prints it as an error instead.
+ */
+export class RefLockFailure extends GitFailure {
+  constructor(readonly text: string) {
+    super(`fatal: ${text}\n`, 128, true);
+  }
+}
+
+/** A loose ref file held under its lock, as native `lock_ref_for_update` holds it. */
+export interface RefLock {
+  /** Store `value` unless the ref already holds it, read through a link, as native
+   * `lock_ref_for_update` skips an update to the value a ref has. */
+  update(value: string): Promise<void>;
+  /** Write `contents` to the lock, as native `write_ref_to_lockfile` prepares an update. */
+  write(contents: string): Promise<void>;
+  /** Rename the written lock over the ref, as native `commit_ref` does. */
+  rename(): Promise<void>;
+  /** `write`, then `rename`. */
+  commit(contents: string): Promise<void>;
+  /** Remove the lock unless it was committed. */
+  release(): Promise<void>;
+}
+
+/**
+ * Take `<path>.lock`, created exclusively, for the ref `name` stored at `path`. The value is
+ * renamed into place, so a symbolic link at `path` is replaced, never written through. Another
+ * command's lock fails with native's `cannot lock ref` message and is never removed. As native
+ * `lock_raw_ref` does once it holds the lock, a tree of empty directories at `path` is removed
+ * and any other directory there refuses the lock, before anything is written.
+ */
+export async function lockRef(
+  context: GitContext,
+  name: string,
+  path = `${context.gitdir}/${name}`,
+): Promise<RefLock> {
+  const lock = `${path}.lock`;
+  try {
+    await createHeld(context, lock);
+  } catch (error) {
+    if (errorCode(error) !== "EEXIST") throw error;
+    throw new RefLockFailure(
+      `cannot lock ref '${name}': Unable to create '${lock}': File exists.\n\nAnother git process seems to be running in this repository, or the lock file may be stale`,
+    );
+  }
+  let held = true;
+  const give = () => {
+    held = false;
+    context.cache.heldFiles?.delete(lock);
+  };
+  try {
+    await clearRefDirectory(context, name, path);
+  } catch (error) {
+    give();
+    await context.fs.promises.unlink(lock).catch(() => undefined);
+    throw error;
+  }
+  const write = (contents: string) => context.fs.promises.writeFile(lock, contents);
+  const rename = async () => {
+    await context.fs.promises.rename(lock, path);
+    give();
+  };
+  const commit = async (contents: string) => {
+    await write(contents);
+    await rename();
+  };
+  return {
+    write,
+    rename,
+    commit,
+    async update(value) {
+      if ((await currentValue(path)) !== value) await commit(`${value}\n`);
+    },
+    async release() {
+      if (!held) return;
+      give();
+      await context.fs.promises.unlink(lock).catch(() => undefined);
+    },
+  };
+
+  async function currentValue(file: string) {
+    try {
+      return String(await context.fs.promises.readFile(file, "utf8")).trim();
+    } catch {
+      return undefined;
+    }
+  }
+}
+
+/** Run `step` holding `name`'s lock, which is released however `step` ends. */
+/**
+ * Native `lock_raw_ref` on a directory in a ref's place: a tree of empty directories is removed,
+ * and anything else blocks the ref. Native names the directory from the work tree's top level.
+ */
+async function clearRefDirectory(context: GitContext, name: string, path: string) {
+  const stats = await context.fs.promises.lstat(path).catch(() => undefined);
+  if (!stats?.isDirectory()) return;
+  if (await removeEmptyTree(context, path)) return;
+  const shown = path.startsWith(`${context.dir}/`) ? path.slice(context.dir.length + 1) : path;
+  throw new RefLockFailure(
+    `cannot lock ref '${name}': there is a non-empty directory '${shown}' blocking reference '${name}'`,
+  );
+}
+
+/** Remove a tree of empty directories; whether it was one. */
+async function removeEmptyTree(context: GitContext, path: string): Promise<boolean> {
+  for (const name of await context.fs.promises.readdir(path)) {
+    const child = `${path}/${name}`;
+    if (!(await context.fs.promises.lstat(child)).isDirectory()) return false;
+    if (!(await removeEmptyTree(context, child))) return false;
+  }
+  await context.fs.promises.rmdir(path);
+  return true;
+}
+
+export async function withRefLock<T>(
+  context: GitContext,
+  name: string,
+  step: (lock: RefLock) => Promise<T>,
+  path?: string,
+): Promise<T> {
+  const lock = await lockRef(context, name, path);
+  try {
+    return await step(lock);
+  } finally {
+    await lock.release();
+  }
+}
+
+/**
+ * Native `refs_update_ref` without `REF_NO_DEREF`, as `merge` and `reset` record `ORIG_HEAD`:
+ * under the ref's lock, a symbolic `ref: <name>` stays and the ref it names is updated under
+ * that ref's own lock; otherwise `name` itself gets the value. The referent's reflog is not
+ * written yet. A lock another command holds fails with native's `update_ref failed` message.
+ */
+export async function updateRefThrough(context: GitContext, name: string, value: string) {
+  try {
+    await withRefLock(context, name, async (lock) => {
+      const referent = symbolicReferent(await looseRef(context, name));
+      if (referent === undefined) return lock.update(value);
+      await makeParents(context, referent);
+      await withRefLock(context, referent, (target) => target.update(value));
+    });
+  } catch (error) {
+    if (!(error instanceof RefLockFailure)) throw error;
+    throw new RefLockFailure(`update_ref failed for ref '${name}': ${error.text}`);
+  }
+}
+
+/** The ref a loose `ref:` value names, read as `readRef` reads it, when it is a valid name. */
+function symbolicReferent(value: string | undefined) {
+  if (!value?.startsWith("ref:")) return undefined;
+  const target = symbolicTarget(value);
+  return isRefName(target) ? target : undefined;
+}
+
+/**
+ * Native `reset` records where HEAD was as `ORIG_HEAD` and only reports a ref it cannot lock:
+ * the reset stands, and so does the command it is part of.
+ */
+export async function recordOrigHead(context: GitContext, head: string) {
+  try {
+    await updateRefThrough(context, "ORIG_HEAD", head);
+  } catch (error) {
+    if (!(error instanceof RefLockFailure)) throw error;
+    await warn(context, `error: ${error.text}\n`);
+  }
+}
+
+/**
+ * Native `refs_delete_ref` with `REF_NO_DEREF` for a pseudoref, as the merge and sequencer
+ * cleanups run it: under `<name>.lock`, remove `name` itself, a link included, and only while it
+ * still holds `oid` when one is given, so a value another command stored since stays. A lock
+ * another command holds is only reported, as those callers report it, and both the ref and the
+ * lock stay. Whether this removed the ref.
+ */
+export async function deletePseudoref(context: GitContext, name: string, oid?: string) {
+  const path = `${context.gitdir}/${name}`;
+  try {
+    return await withRefLock(context, name, async () => {
+      if (oid !== undefined && (await exactRef(context, name)) !== oid) return false;
+      // Like native's unchecked unlink, a file that cannot be removed stays.
+      return context.fs.promises.unlink(path).then(
+        () => true,
+        () => false,
+      );
+    });
+  } catch (error) {
+    if (!(error instanceof RefLockFailure)) throw error;
+    await warn(context, `error: ${error.text}\n`);
+    return false;
+  }
+}
+
+/**
+ * Whether another command holds `name`'s lock, reported as native reports a delete it could not
+ * lock. The lock this takes to find out is released at once.
+ */
+export async function refLocked(context: GitContext, name: string) {
+  try {
+    await withRefLock(context, name, async () => undefined);
+    return false;
+  } catch (error) {
+    if (!(error instanceof RefLockFailure)) throw error;
+    await warn(context, `error: ${error.text}\n`);
+    return true;
+  }
+}
+
+/**
+ * Delete `ref` as `deleteRef` does, for a caller that already holds `<ref>.lock`: the loose ref,
+ * its packed entry under `packed-refs.lock`, and its reflog.
+ */
+export async function deleteHeldRef(context: GitContext, ref: string) {
+  try {
+    await refStep(ref, () => deleteLocked(context, ref, `${context.gitdir}/${ref}`));
+  } catch (error) {
+    throw error instanceof RefsUnreadable ? error.cause : error;
+  }
+  await removeEmptyParents(context, "", ref);
+}

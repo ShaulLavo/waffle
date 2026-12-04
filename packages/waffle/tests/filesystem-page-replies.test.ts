@@ -243,6 +243,33 @@ test("failed socket bind reply removes the socket from its renamed parent", asyn
   }
 });
 
+test("a refused view request whose refusal reply is lost still settles the handshake", async () => {
+  const worker = new Worker(fixture, { type: "module" });
+  const mounts: KernelWorkerMountConfig[] = [
+    { at: "/", type: "diskfs", workspace: "w".repeat(2048), backend: "indexeddb" },
+  ];
+  const { client, ready } = VfsWorkerHostClient.create({ mounts }, { worker });
+  try {
+    expect(await ready.catch((error: unknown) => error)).toMatchObject(workspaceTooLong);
+    // The kernel that failed startup refuses the request before any handshake, and the first
+    // send of that refusal fails: only its fallback reply reaches the page.
+    const port = client.createViewPort({ terminals: [{ id: "fail-first-reply" }] as never });
+    const outcome = await Promise.race([
+      connectRuntimeView(port).then(
+        () => "connected",
+        (error: unknown) => error,
+      ),
+      Bun.sleep(5_000).then(() => "hung"),
+    ]);
+    expect(outcome).toMatchObject({ errno: Errno.EACCES });
+  } finally {
+    await client
+      .dispose()
+      .catch(() => {})
+      .finally(() => worker.terminate());
+  }
+}, 30_000);
+
 test("a failed page acknowledgment leaves a delivered RuntimeView readable", async () => {
   const fs = new SharedFilesystem({ storage: "memory", worker: fixture });
   try {

@@ -331,8 +331,9 @@ test("a metadata directory inside the work tree is never work-tree content", asy
     writeFileSync(join(work, "file"), "base\n");
     native(work, "add", "file");
     native(work, "commit", "-q", "-m", "base");
-    // What a stash or commit legitimately rewrites: the index, refs, logs and new objects.
-    const kept = /^(index|ORIG_HEAD|COMMIT_EDITMSG|logs\/|refs\/|objects\/)/u;
+    // What a stash or commit legitimately rewrites: the index, refs, logs, new objects, and the
+    // `AUTO_MERGE` result a stash apply records as native's does.
+    const kept = /^(index|ORIG_HEAD|AUTO_MERGE|COMMIT_EDITMSG|logs\/|refs\/|objects\/)/u;
     const before = snapshot(meta, kept);
     writeFileSync(join(work, "untracked"), "new\n");
     writeFileSync(join(work, "file"), "edited\n");
