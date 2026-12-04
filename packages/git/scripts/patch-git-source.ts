@@ -912,15 +912,15 @@ const continuedValue = text => {
   return variable != null && variable[2]
 };
 
-// Waffle: the line at lines[index] joined with the lines its value continues onto, trimmed of
-// ASCII whitespace, and the number of lines it takes. A continuation at the end of the file
-// ends the value, as native's reader returns a newline there.
+// Waffle: the line at lines[index], trimmed of ASCII whitespace, joined with the lines its
+// value continues onto as written, the backslash and newline kept for the value parser, and
+// the number of lines it takes. A continuation at the end of the file takes one more line and
+// ends the value, as native's reader counts a line and returns a newline there.
 const logicalLine = (lines, index, first) => {
-  const trim = text => text.replace(/^[\\t\\r ]+|[\\t\\r ]+$/g, '');
   let count = 1;
-  for (let text = trim(first); ; count++) {
+  for (let text = first.replace(/^[\\t\\r ]+|[\\t\\r ]+$/g, ''); ; count++) {
     if (!continuedValue(text)) return { text, count }
-    text = trim(text.slice(0, -1) + (lines[index + count] ?? ''));
+    text += '\\n' + (lines[index + count] ?? '').replace(/\\r$/, '');
   }
 };
 
@@ -1090,9 +1090,8 @@ const SECTION_LINE_REGEX =
   return null
 };`,
     patched: `// Waffle: every header on the line, then a comment or one variable, as native
-// parse_source reads it. The last header owns the variable; the first is the one native's
-// section removal matches. Returns [section, subsection, variable, first header], the first
-// header as [section, subsection].
+// parse_source reads it. The last header owns the variable. Returns [section, subsection,
+// variable].
 const extractSectionLine = line => {
   const headers = [];
   let rest = line;
@@ -1106,31 +1105,32 @@ const extractSectionLine = line => {
   const ends = /^(?:[#;]|$)/.test(rest);
   const variable = ends ? null : extractVariableLine(rest);
   if (!ends && variable === null) return null
-  return headers[headers.length - 1].concat([variable, headers[0]])
+  return headers[headers.length - 1].concat([variable])
 };`,
   },
   {
     pristine: `          if (isSection) {
             ;[section, subsection] = extractedSection;
           } else {`,
-    patched: `          let head;
-          if (isSection) {
+    patched: `          if (isSection) {
             ;[section, subsection] = extractedSection;
             // Waffle: a variable on the header's line belongs to that section.
             if (extractedSection[2]) [name, value] = extractedSection[2];
-            head = extractedSection[3];
           } else {`,
   },
   {
     pristine: `          return { line, isSection, section, subsection, name, value, path }`,
-    patched: `          return { line, isSection, section, subsection, name, value, path, head }`,
+    // \`span\` is how many lines the entry took, past the end of the file included.
+    patched: `          const span = logical.count;
+          return { line, isSection, section, subsection, name, value, path, span }`,
   },
   {
     // Removing a section dropped every entry whose own section matched. Native
     // `repo_config_copy_or_rename_section_in_file` works by line: a line starting with `[`
     // begins removal when its first header matches and ends it otherwise. So
     // `[branch "side"]` followed by `[user][user] name = x` keeps the identity, and
-    // `[user][branch "side"] remote = .` is kept with the lines below it.
+    // `[user][branch "side"] remote = .` is kept with the lines below it. It reads lines as
+    // written, so a header line a continued value holds still ends or begins removal.
     pristine: `  async deleteSection(section, subsection) {
     this.parsedConfig = this.parsedConfig.filter(
       config =>
@@ -1138,14 +1138,20 @@ const extractSectionLine = line => {
     );
   }`,
     patched: `  async deleteSection(section, subsection) {
-    // Waffle: by line, from a header line whose first header matches to the next header line.
+    // Waffle: by line as written, from a line whose first header matches to the next line
+    // starting with '['; what is left is read again.
     let removing = false;
-    this.parsedConfig = this.parsedConfig.filter(config => {
-      if (!config.isSection) return !removing
-      const [first, firstSubsection] = config.head || [config.section, config.subsection];
-      removing = first === section && firstSubsection === subsection;
-      return !removing
-    });
+    const kept = this.toString()
+      .split('\\n')
+      .filter(line => {
+        const start = line.replace(/^[\\t\\r ]+/, '');
+        if (!start.startsWith('[')) return !removing
+        const header = SECTION_LINE_REGEX.exec(start);
+        const sub = header && header[2] && header[2].replace(/\\\\(.)/g, '$1');
+        removing = header != null && header[1] === section && sub === subsection;
+        return !removing
+      });
+    this.parsedConfig = new GitConfig(kept.join('\\n')).parsedConfig;
   }`,
   },
   {
@@ -1209,6 +1215,15 @@ const extractSectionLine = line => {
     pristine: `    if (!inQuotes && /[ \\t\\r\\v\\f]/.test(c)) {`,
     patched: `    // Waffle: Git's isspace, which excludes \\v and \\f.
     if (!inQuotes && /[ \\t\\r]/.test(c)) {`,
+  },
+  {
+    // A continued value's lines are joined with the backslash and newline kept, which the value
+    // parser drops after writing the spaces before them, as native parse_value does.
+    pristine: `    if (c === '\\\\' && ESCAPED_CHARS.has(rawValue[i + 1])) {`,
+    patched: `    // Waffle: a continuation onto the next line.
+    if (c === '\\\\' && rawValue[i + 1] === '\\n') {
+      i++;
+    } else if (c === '\\\\' && ESCAPED_CHARS.has(rawValue[i + 1])) {`,
   },
   {
     // The shallow reader kept each whole line, so a CRLF line or an uppercase ID never matched

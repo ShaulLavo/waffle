@@ -693,13 +693,16 @@ export async function configLines(context: GitContext): Promise<readonly ConfigL
   // A value continued with a backslash is one entry over several lines; native reports the
   // line it ends on, as its reader has counted those newlines when the value is complete.
   return Array.from(lines, (entry) => {
-    line += (entry.line ?? "").split("\n").length;
+    line += entry.span ?? 1;
     return { ...entry, line };
   });
 }
 
-/** An entry of upstream's parser, whose `line` is the text of the lines it read. */
-type ParsedLine = Omit<ConfigLine, "line"> & { readonly line?: string };
+/**
+ * An entry of upstream's parser and how many lines it took, one past the end of the file for a
+ * continuation there, as native counts one.
+ */
+type ParsedLine = Omit<ConfigLine, "line"> & { readonly span?: number };
 
 /**
  * A config callback's failure, after the `error()` it printed if any, which native's config

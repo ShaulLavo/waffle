@@ -560,10 +560,16 @@ async function withErrors(dir: string, argv: readonly string[]) {
   };
 }
 
-/** A bare `--format` is refused by the option parser, before the revisions are counted. */
+/**
+ * A bare `--format` is refused by the option parser once every option has been read, so an
+ * invalid layout after it is reported first, and before the revisions are counted.
+ */
 for (const argv of [
   ["log", "--format", "HEAD", "HEAD"],
   ["log", "--format", "HEAD"],
+  ["log", "--format", "--pretty=bogus"],
+  ["log", "--pretty=bogus", "--format"],
+  ["log", "--format", "--pretty=medium"],
 ])
   test(`git ${argv.join(" ")} matches native Git`, async (context) => {
     const { dir, native } = scratch(context);
@@ -605,6 +611,10 @@ for (const [label, config, argv] of [
     '[i18n]\n\tx = "a\\\nb\\\nc"\n\tlogOutputEncoding\n',
     ["log", "--format=%s"],
   ],
+  ["a space before a continuation", "[log]\n\tabbrevCommit = true \\\n\n", ["log", "--oneline"]],
+  ["core.abbrev=1 continued at the end of the file", "[core]\n\tabbrev = 1\\", ["log"]],
+  ["core.abbrev=1 continued onto the last line", "[core]\n\tabbrev = 1\\\n", ["log"]],
+  ["a valueless encoding at the end of the file", "[i18n]\n\tlogOutputEncoding", ["log"]],
 ] as const)
   test(`git ${argv.join(" ")} with ${label} matches native Git`, async (context) => {
     const { dir, native } = scratch(context);
@@ -626,6 +636,7 @@ for (const [label, config, argv] of [
   ["an escaped backslash", "[pretty]\n\tx = format:%s\\\\\n\ty = %H\n", ["log", "--pretty=y"]],
   ["a comment", "[pretty]\n\tx = format:%s ; c\\\n\ty = format:%H\n", ["log", "--pretty=y"]],
   ["a CRLF line", "[pretty]\n\tx = format:%H\\\r\n%s\r\n", ["log", "--pretty=x"]],
+  ["spaces before the backslash", "[pretty]\n\tx = format:%s  \\\n  %H\n", ["log", "--pretty=x"]],
   ["the last line", "[pretty]\n\tx = format:%s\\", ["log", "--pretty=x"]],
 ] as const)
   test(`git ${argv.join(" ")} with ${label} continued matches native Git`, async (context) => {
@@ -652,3 +663,39 @@ test("git config reads and replaces a continued value as native Git does", async
   const read = (dir: string) => readFileSync(join(dir, ".git/config"), "utf8");
   assert.equal(read(ours!.dir), read(theirs!.dir));
 });
+
+/**
+ * Native removes a section by line as written: a header line a continued value holds still
+ * ends the removal, or begins it, though the reader took that line as part of the value.
+ */
+for (const [label, config] of [
+  [
+    "a continued value holding the next header",
+    '[branch "side"]\n\tdescription = hi\\\n[user]\n\tname = kept\n',
+  ],
+  [
+    "a continued value holding its header",
+    '[user]\n\tx = a\\\n[branch "side"]\n\tremote = .\n[core]\n\ty = z\n',
+  ],
+] as const)
+  test(`git branch -D after ${label} leaves the config as native Git does`, async (context) => {
+    const copies = [scratch(context), scratch(context)];
+    for (const { native } of copies) {
+      commitBytes(native, Buffer.from("one\n"));
+      native(["branch", "side"]);
+    }
+    for (const { dir } of copies) appendFileSync(join(dir, ".git/config"), config);
+    const [ours, theirs] = copies;
+    const argv = ["branch", "-D", "side"];
+    const status = await runGit(nodeGitFilesystem, {
+      argv,
+      cwd: ours!.dir,
+      env: environment,
+      stdout: () => undefined,
+      stderr: () => undefined,
+    });
+    assert.equal(status, 0);
+    theirs!.native(argv);
+    const read = (dir: string) => readFileSync(join(dir, ".git/config"), "utf8");
+    assert.equal(read(ours!.dir), read(theirs!.dir));
+  });
