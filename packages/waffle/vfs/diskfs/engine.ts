@@ -64,6 +64,7 @@ import { ReadEpochs, type GcPacerOptions } from "./gc-pacer.js";
 import { DiskfsGcSchedule, type DiskfsGcScheduleHost } from "./gc-schedule.js";
 import { KeyTag, encodeDirEntryKey, encodeFileBlockPrefix, encodeU64Key } from "./keys.js";
 import { DiskInodeCache } from "./inode-cache.js";
+import { DiskReadView } from "./read-view.js";
 import { applyDiskfsMutation, type DiskfsMutationHost } from "./mutations.js";
 import {
   applyDiskfsPublishSealedTree,
@@ -73,7 +74,6 @@ import {
   bootstrapDiskfsVolume,
   compareWriteItems,
   finalizeDiskfsPublicCommit,
-  ReclaimClaims,
   reclaimDetachedSubtreeIfDir,
   restoreDiskfsArchiveMetadata,
   type DiskfsPublicCommitMeta,
@@ -210,7 +210,6 @@ export class DiskfsDriver implements FilesystemDriver {
   private readonly openRefs = new Map<InodeId, number>();
   /** Former parents of removed directories that are still open, for `..` (Linux keeps d_parent). */
   private readonly removedDirParents = new Map<InodeId, InodeId>();
-  private readonly reclaiming = new ReclaimClaims();
   private readonly revisions = new Map<bigint, PinnedDiskRevision>();
   private readonly activeStages = new Map<bigint, FileStageHandle>();
   private opUndoNewPbns: bigint[] | undefined;
@@ -228,7 +227,9 @@ export class DiskfsDriver implements FilesystemDriver {
   private nextIncarnation: bigint;
   private mutationSeq: bigint;
   private ownerEpoch: bigint;
+  /** Working roots: ops change them as they go. */
   private roots: DiskfsRoots;
+  private readonly view: DiskReadView;
   private openOrphanCount = 0;
   private persistedStageCount = 0;
   private inRecovery = false;
@@ -282,6 +283,7 @@ export class DiskfsDriver implements FilesystemDriver {
     this.btree = new CowBTree(storage, {
       maxCachedPages: options.nodeCacheLimit ?? DEFAULT_NODE_CACHE_LIMIT,
     });
+    this.view = new DiskReadView(this.btree, this.reads, this.inodeCache, () => this.roots);
     this.committed = this.captureSnapshot();
     if (!readOnly && options.autoGc !== false) {
       this.gcSchedule = new DiskfsGcSchedule(this.gcScheduleHost(), options.autoGc);
@@ -416,12 +418,12 @@ export class DiskfsDriver implements FilesystemDriver {
   ): Promise<LookupResult | undefined> {
     return this.reads.run(async () => {
       // One snapshot for the entry and its inode: a rename between the two may free the old target.
-      const { dirEntries, inodes } = this.roots;
-      const dir = await this.requireDirectoryReadOnly(directory);
+      const { dirEntries, inodes } = this.view.roots;
+      const dir = await this.view.directory(directory, inodes);
       const raw = await this.btree.getRaw(dirEntries, encodeDirEntryKey(dir.ino, name));
       if (!raw) return undefined;
       const entry = decodeDirEntry(raw);
-      const target = await this.requireInodeReadOnly(entry.targetIno, inodes);
+      const target = await this.view.inode(entry.targetIno, inodes);
       return {
         inode: this.toRecord(target),
         entryVersion: this.formatEntryVersion(dir.ino, entry.entryVersion),
@@ -430,12 +432,12 @@ export class DiskfsDriver implements FilesystemDriver {
   }
 
   getattr(_context: CallerContext, inode: InodeId): Promise<InodeRecord> {
-    return this.reads.run(async () => this.toRecord(await this.requireInodeReadOnly(inode)));
+    return this.reads.run(async () => this.toRecord(await this.view.inode(inode)));
   }
 
   readlink(_context: CallerContext, inode: InodeId): Promise<ReadlinkResult> {
     return this.reads.run(async () => {
-      const node = await this.requireInodeReadOnly(inode);
+      const node = await this.view.inode(inode);
       if (node.kind !== "symlink" || !node.inlineData) {
         throw new VfsErrnoError(Errno.EINVAL, "Not a symlink");
       }
@@ -463,8 +465,9 @@ export class DiskfsDriver implements FilesystemDriver {
     into: Uint8Array,
   ): Promise<number> {
     return this.reads.run(async () => {
-      const node = await this.requireInodeReadOnly(inode);
-      return readDiskFileRange(this.readHelperHost(), node, this.roots.fileBlocks, offset, into);
+      const { inodes, fileBlocks } = this.view.roots;
+      const node = await this.view.inode(inode, inodes);
+      return readDiskFileRange(this.readHelperHost(), node, fileBlocks, offset, into);
     });
   }
 
@@ -475,8 +478,9 @@ export class DiskfsDriver implements FilesystemDriver {
     limit: number,
   ): Promise<DirectoryPage> {
     return this.reads.run(async () => {
-      await this.requireDirectoryReadOnly(inode);
-      return readDiskDirectoryPage(this.btree, this.roots.dirEntries, inode, cursor, limit);
+      const { inodes, dirEntries } = this.view.roots;
+      await this.view.directory(inode, inodes);
+      return readDiskDirectoryPage(this.btree, dirEntries, inode, cursor, limit);
     });
   }
 
@@ -682,7 +686,7 @@ export class DiskfsDriver implements FilesystemDriver {
   }
 
   tryRetainOpen(inode: InodeId): boolean {
-    if (this.reclaiming.has(inode)) return false;
+    if (this.view.isClaimed(inode)) return false;
     this.retainOpen(inode);
     return true;
   }
@@ -721,13 +725,16 @@ export class DiskfsDriver implements FilesystemDriver {
   }
 
   getDirectoryParent(inode: InodeId): Promise<ParentLink | undefined> {
-    return this.reads.run(() => this.parentLinkOf(inode));
+    return this.reads.run(() => this.parentLinkOf(inode, this.view.roots.reverseLinks));
   }
 
   /** Ops call this directly: a read entered inside an op would wait on the op's own read hold. */
-  private async parentLinkOf(inode: InodeId): Promise<ParentLink | undefined> {
+  private async parentLinkOf(
+    inode: InodeId,
+    reverseLinks = this.roots.reverseLinks,
+  ): Promise<ParentLink | undefined> {
     if (inode === this.rootInode) return undefined;
-    const { links } = await readDiskParentLinks(this.btree, this.roots.reverseLinks, inode, 1);
+    const { links } = await readDiskParentLinks(this.btree, reverseLinks, inode, 1);
     return links[0];
   }
 
@@ -741,7 +748,7 @@ export class DiskfsDriver implements FilesystemDriver {
   ): Promise<{ readonly links: readonly ParentLink[]; readonly truncated: boolean }> {
     const max = Math.max(1, limit);
     return this.reads.run(() =>
-      readDiskParentLinks(this.btree, this.roots.reverseLinks, inode, max),
+      readDiskParentLinks(this.btree, this.view.roots.reverseLinks, inode, max),
     );
   }
 
@@ -777,8 +784,8 @@ export class DiskfsDriver implements FilesystemDriver {
       putInode: (node) => this.putInode(node),
       ...this.dirEntryOps(),
       beginReclaiming: (ino) =>
-        !this.openRefs.has(ino) && !this.hasActiveRevision(ino) && this.reclaiming.begin(ino),
-      endReclaiming: (ino) => this.reclaiming.end(ino),
+        !this.openRefs.has(ino) && !this.hasActiveRevision(ino) && this.view.claim(ino),
+      endReclaiming: (ino) => this.view.releaseClaim(ino),
       deleteInodeAndBlocks: (ino) => this.deleteInodeAndBlocks(ino),
       allocateDataBlock: (bytes) => this.allocateDataBlock(bytes),
       flushPendingBlocksToDiskOnly: () => this.flushPendingBlocksToDiskOnly(),
@@ -833,7 +840,7 @@ export class DiskfsDriver implements FilesystemDriver {
       stages: this.stageHost(),
       withOpRollback: (fn) => this.withOpRollback(fn),
       tryGetInodeRecord: async (ino) => {
-        const node = await this.inodeCache.load(this.btree, this.roots.inodes, ino);
+        const node = await this.inodeCache.loadWorking(this.btree, this.roots.inodes, ino);
         return node && this.toRecord(node);
       },
       finishCommit: (durable) => this.finishPublicDiskfsCommit(durable),
@@ -1262,9 +1269,13 @@ export class DiskfsDriver implements FilesystemDriver {
     const undoReplaced = new Map<bigint, Uint8Array>();
     this.opUndoNewPbns = undoNew;
     this.opUndoPrevBlocks = undoReplaced;
+    const outermost = !prevUndoReplaced;
+    if (outermost) this.view.beginOp();
+    let published = false;
     try {
       const result = await fn();
       mergeNestedUndoLog(prevUndoNew, prevUndoReplaced, undoNew, undoReplaced);
+      published = outermost;
       return result;
     } catch (err) {
       this.syncDiskFault();
@@ -1282,7 +1293,7 @@ export class DiskfsDriver implements FilesystemDriver {
     } finally {
       this.opUndoNewPbns = prevUndoNew;
       this.opUndoPrevBlocks = prevUndoReplaced;
-      if (!prevUndoReplaced) this.reads.admitReads();
+      if (outermost) this.view.endOp(published);
     }
   }
 
@@ -1313,17 +1324,13 @@ export class DiskfsDriver implements FilesystemDriver {
     );
   }
 
-  /**
-   * A read walks the root it captured, so only a page no read can reach is rewritten in place:
-   * one allocated this epoch, inside an op that holds new reads until it publishes or rolls back,
-   * while no read is in flight.
-   */
+  /** Only an op rewrites a page in place: one allocated this epoch that no read can reach. */
   private canUpdatePendingNodeInPlace(pbn: bigint): boolean {
     return (
       !this.inCommit &&
       this.opUndoPrevBlocks !== undefined &&
       this.revisions.size === 0 &&
-      !this.reads.busy &&
+      this.view.canRewrite(pbn) &&
       this.pendingBlocks.has(pbn) &&
       !this.frozenPbns.has(pbn)
     );
@@ -1345,7 +1352,7 @@ export class DiskfsDriver implements FilesystemDriver {
     incarnation: bigint,
     crc: number,
   ): PhysicalRef {
-    this.reads.holdNewReads();
+    this.view.rewriting(pbn);
     this.setPendingBlock(pbn, bytes);
     return { pbn, incarnation, crc };
   }
@@ -1360,6 +1367,7 @@ export class DiskfsDriver implements FilesystemDriver {
     }
     const pbn = await this.reservePbn(EXTENT_GROUP_METADATA);
     this.epochAllocatedPbns.add(pbn);
+    this.view.noteOpPage(pbn);
     const stored = precomputedCrc !== undefined ? bytes : new Uint8Array(bytes);
     this.setPendingBlock(pbn, stored);
     const checksum = precomputedCrc ?? crc32(stored, 0, BLOCK_SIZE - 4);
@@ -1627,20 +1635,10 @@ export class DiskfsDriver implements FilesystemDriver {
     this.inodeCache.remember(node);
   }
 
-  private async requireInodeReadOnly(ino: InodeId, root = this.roots.inodes): Promise<DiskInode> {
-    const node = await this.inodeCache.load(this.btree, root, ino, root === this.roots.inodes);
-    if (!node) throw new VfsErrnoError(Errno.ENOENT, "Inode does not exist");
-    return node;
-  }
-
-  private async requireDirectoryReadOnly(ino: InodeId): Promise<DiskInode> {
-    const node = await this.requireInodeReadOnly(ino);
-    if (node.kind !== "directory") throw new VfsErrnoError(Errno.ENOTDIR, "Not a directory");
-    return node;
-  }
-
+  /** The op's own copy of an inode, from the working tree. */
   private async requireInode(ino: InodeId): Promise<DiskInode> {
-    const node = await this.requireInodeReadOnly(ino);
+    const node = await this.inodeCache.loadWorking(this.btree, this.roots.inodes, ino);
+    if (!node) throw new VfsErrnoError(Errno.ENOENT, "Inode does not exist");
     return { ...node };
   }
 

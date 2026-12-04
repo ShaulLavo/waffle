@@ -114,10 +114,12 @@ export class SpawnReceipts {
 
   /**
    * Join every receipt in progress, then reap whatever the received set still names. Admission
-   * is closed first, so a receipt that has not attached yet refuses instead of launching.
+   * is closed first, so a receipt that has not attached yet refuses instead of launching. A
+   * registered child leaves the received set before its receipt settles, so join by pid: only
+   * waiters whose child was never received are refused.
    */
   async fence(): Promise<void> {
-    await Promise.allSettled(Array.from(this.received.values(), (entry) => entry.settled));
+    await Promise.allSettled(Array.from(this.byPid.values(), (entry) => entry.settled));
     await Promise.allSettled(Array.from(this.received.values(), (entry) => this.drop(entry)));
     const closed = new ProcessError(ProcessErrno.SRCH, "process admission is closed");
     for (const pid of Array.from(this.waiters.keys()))

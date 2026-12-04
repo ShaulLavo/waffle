@@ -961,26 +961,6 @@ async function writeSealedFilePayload(
   return { blocks };
 }
 
-/** Inodes an op is deleting, counted per claim; `tryRetainOpen` refuses them until it finishes. */
-export class ReclaimClaims {
-  private readonly counts = new Map<InodeId, number>();
-
-  has(ino: InodeId): boolean {
-    return this.counts.has(ino);
-  }
-
-  begin(ino: InodeId): true {
-    this.counts.set(ino, (this.counts.get(ino) ?? 0) + 1);
-    return true;
-  }
-
-  end(ino: InodeId): void {
-    const next = (this.counts.get(ino) ?? 1) - 1;
-    if (next > 0) this.counts.set(ino, next);
-    else this.counts.delete(ino);
-  }
-}
-
 /**
  * Reclaim a detached (unpinned, nlink === 0) inode; if it is a directory, iteratively detach
  * all unpinned descendant subtrees bottom-up while preserving any still-pinned child directories
