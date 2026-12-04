@@ -7,7 +7,10 @@
  * OPFS handle budget, so the regression runs this in its own Bun process.
  */
 import { SharedFilesystem } from "../../browser/shared-fs.js";
+import type { ExtentDisk } from "../../vfs/diskfs/disk.js";
 import { attachOpfsIoWorkerPort } from "../../vfs/diskfs/opfs-io-worker.js";
+import { Errno, VfsErrnoError } from "../../vfs/errno.js";
+import { VfsWorkerHostClient } from "../../vfs/worker/host-client.js";
 import { createBrowserWorkspacesApi } from "../../workspaces.js";
 import { installFakeBrowserStorage } from "./fake-browser-storage.js";
 import { FakeOpfsDirectory } from "./fake-opfs.js";
@@ -38,7 +41,11 @@ class PageWorker {
   static readonly io: PageWorker[] = [];
   /** Fail each I/O Worker as soon as anything listens for its errors. */
   static failEarly = false;
-  terminated = false;
+  terminateCalls = 0;
+  onTerminate?: () => void;
+  get terminated(): boolean {
+    return this.terminateCalls !== 0;
+  }
   readonly listeners = new Map<string, Set<(event: Event) => void>>();
   constructor(_url: URL | string, options?: WorkerOptions) {
     if (options?.name !== "waffle-opfs-io") return new Kernel() as unknown as PageWorker;
@@ -57,7 +64,8 @@ class PageWorker {
     if (message.type === "attach-port" && message.port) attachOpfsIoWorkerPort(message.port);
   }
   terminate(): void {
-    this.terminated = true;
+    this.terminateCalls++;
+    this.onTerminate?.();
   }
   fail(): void {
     for (const listener of this.listeners.get("error") ?? []) listener(new Event("error"));
@@ -174,6 +182,155 @@ async function probeLostWhileStartupWaits() {
   letGo();
   await kernel.kernel.handleRequest({ id: 2, type: "dispose" }).catch(() => {});
   return seen;
+}
+
+async function probeUnmountCloseError() {
+  const workspace = "opfs-unmount-close-failure";
+  const lock = `waffle-diskfs-lock-${workspace}`;
+  const fake = new Kernel();
+  const { client, ready } = VfsWorkerHostClient.create(
+    {
+      mounts: [
+        { at: "/", type: "tmpfs" },
+        { at: "/mnt", type: "diskfs", backend: "opfs", workspace, createMountPoint: true },
+      ],
+    },
+    { worker: fake as unknown as Worker },
+  );
+  try {
+    await ready;
+    const mount = client.mounts.list().find(({ volume }) => volume === `diskfs:${workspace}`)!;
+    const [mounted] = Reflect.get(fake.kernel, "mountedDisks") as { driver: object }[];
+    const disk = Reflect.get(mounted!.driver, "disk") as ExtentDisk;
+    const close = disk.close.bind(disk);
+    disk.close = async () => {
+      disk.close = close;
+      await close();
+      throw new VfsErrnoError(Errno.EIO, "OPFS disk close failed");
+    };
+    const heldBefore = locks.held(lock);
+    const result = await outcome(client.mounts.unmount(mount.id));
+    return {
+      heldBefore,
+      result,
+      listed: client.mounts.list().some(({ id }) => id === mount.id),
+      heldAfter: locks.held(lock),
+      workerStopped: PageWorker.io[0]?.terminated,
+      disposed: await outcome(client.dispose()),
+    };
+  } finally {
+    await client.dispose().catch(() => {});
+  }
+}
+
+if (process.argv[2] === "unmount-close-error") {
+  console.log(JSON.stringify(await probeUnmountCloseError()));
+  process.exit(0);
+}
+
+function interceptDiskClose(
+  kernel: InstanceType<typeof Kernel>["kernel"],
+  intercept: () => void,
+): void {
+  const [mounted] = Reflect.get(kernel, "mountedDisks") as { driver: object }[];
+  const disk = Reflect.get(mounted!.driver, "disk") as object;
+  const port = Reflect.get(disk, "port") as MessagePort;
+  port.postMessage = new Proxy(port.postMessage, {
+    apply(send, target, args) {
+      if (args[0]?.kind === "close") return intercept();
+      return Reflect.apply(send, target, args);
+    },
+  });
+}
+
+async function probePageClose(withholdReply: boolean) {
+  const name = withholdReply ? "page-close-withheld-reply" : "page-close-send-error";
+  const lock = `waffle-diskfs-lock-${name}`;
+  const fs = new SharedFilesystem({
+    storage: "opfs",
+    name,
+    worker: "./kernel-worker.js",
+  });
+  // Capture the in-realm kernel that SharedFilesystem actually launched.
+  const kernel = Reflect.get(fs, "kernelWorker") as InstanceType<typeof Kernel>;
+  const io = PageWorker.io[0]!;
+  const stopped = Promise.withResolvers<string>();
+  io.onTerminate = () => stopped.resolve("ok");
+  const post = MessagePort.prototype.postMessage;
+  try {
+    await fs.ready();
+    for (const support of fs.mounts.list().slice(1).reverse()) await fs.mounts.unmount(support.id);
+    if (withholdReply) {
+      MessagePort.prototype.postMessage = new Proxy(post, {
+        apply(send, target, args) {
+          if (args[0] === "retired") return;
+          return Reflect.apply(send, target, args);
+        },
+      });
+    } else {
+      interceptDiskClose(kernel.kernel, () => {
+        throw new VfsErrnoError(Errno.EIO, "close send failed before reaching the I/O worker");
+      });
+    }
+    const mount = fs.mounts.list()[0]!;
+    const result = await settled(outcome(fs.mounts.unmount(mount.id)), 1_500);
+    return {
+      result,
+      listed: fs.mounts.list().some(({ id }) => id === mount.id),
+      heldAfter: locks.held(lock),
+      stopped: (await settled(stopped.promise, 1_500)) === "ok",
+    };
+  } finally {
+    MessagePort.prototype.postMessage = post;
+    await fs.dispose().catch(() => {});
+  }
+}
+
+async function probeLossDuringKernelClose() {
+  const fake = new Kernel();
+  const { client, ready } = VfsWorkerHostClient.create(
+    {
+      mounts: [
+        { at: "/", type: "tmpfs" },
+        {
+          at: "/mnt",
+          type: "diskfs",
+          backend: "opfs",
+          workspace: "kernel-close-loss",
+          createMountPoint: true,
+        },
+      ],
+    },
+    { worker: fake as unknown as Worker },
+  );
+  try {
+    await ready;
+    const io = PageWorker.io[0]!;
+    interceptDiskClose(fake.kernel, () => queueMicrotask(() => io.fail()));
+    const mount = client.mounts.list().find(({ type }) => type === "diskfs")!;
+    const { response } = await fake.kernel.handleRequest({
+      id: -1,
+      type: "mountRemove",
+      mountId: mount.id,
+    });
+    return { result: response.ok ? "ok" : response.errno, terminateCalls: io.terminateCalls };
+  } finally {
+    await fake.kernel.dispose().catch(() => {});
+  }
+}
+
+if (
+  process.argv[2] === "page-close-send-error" ||
+  process.argv[2] === "page-close-withheld-reply"
+) {
+  console.log(
+    JSON.stringify(await probePageClose(process.argv[2] === "page-close-withheld-reply")),
+  );
+  process.exit(0);
+}
+if (process.argv[2] === "kernel-close-loss") {
+  console.log(JSON.stringify(await probeLossDuringKernelClose()));
+  process.exit(0);
 }
 
 const { id } = await createBrowserWorkspacesApi().create({ name: "on IndexedDB" });
