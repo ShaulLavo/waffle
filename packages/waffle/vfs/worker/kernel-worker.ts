@@ -285,12 +285,7 @@ export class VfsKernelWorkerHost {
       throw new VfsErrnoError(Errno.EBADF, "VFS Kernel Worker is not active");
     }
     // A failed, already-committed unmount can reconcile while takeover drains.
-    if (req.type === "mountList") {
-      if (this.takeover?.releasing) {
-        throw new VfsErrnoError(Errno.EBUSY, "Workspace takeover is releasing disks");
-      }
-      return ok(req.id, this.engine.listMounts());
-    }
+    if (req.type === "mountList") return ok(req.id, this.engine.listMounts());
     if (this.takeover?.takenOver) throw new VfsErrnoError(Errno.EIO, "Workspace was taken over");
     if (req.type === "drain") {
       await this.joinAdmitted();

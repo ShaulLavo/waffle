@@ -112,6 +112,7 @@ export class VfsWorkerHostClient {
   fail(error: Error): void {
     if (this.fatal) return;
     this.fatal = error;
+    this.mountTable = [];
     this.rejectPending(error);
     const listeners = Array.from(this.watchListeners);
     this.watchListeners.clear();
@@ -167,7 +168,7 @@ export class VfsWorkerHostClient {
       )
       .then(
         (init) => {
-          client.mountTable = init.mounts;
+          client.publishMountTable(init.mounts);
           return init.value;
         },
         (err: unknown) => {
@@ -471,9 +472,12 @@ export class VfsWorkerHostClient {
     return this.call({ type: "reconcile", volume, operation }) as Promise<ReconcileResult>;
   }
 
-  /** `MountManager` over the kernel's mount table; `list()` reads the last published table. */
+  /** Page access to the current kernel owner's mount table. */
   readonly mounts: MountManager = {
-    list: () => this.mountTable,
+    list: () => {
+      if (this.fatal) throw this.fatal;
+      return this.mountTable;
+    },
     mount: (spec: MountSpec) => this.mountCall({ type: "mountAdd", spec }),
     bind: (source, at, options) =>
       this.mountCall({
@@ -543,16 +547,21 @@ export class VfsWorkerHostClient {
       },
     );
     const value = body.type === "mountRemove" ? undefined : mounts.shift();
-    this.mountTable = mounts;
+    this.publishMountTable(mounts);
     return value;
+  }
+
+  private publishMountTable(mounts: readonly MountInfo[]): void {
+    if (this.fatal) throw this.fatal;
+    if (!this.disposed) this.mountTable = mounts;
   }
 
   private async refreshMountTable(): Promise<void> {
     try {
       const mounts = await this.callPaged<MountInfo[]>({ type: "mountList" }, appendPage);
-      if (!this.fatal && !this.disposed) this.mountTable = mounts;
-    } catch (error) {
-      if (this.disposed || (error instanceof VfsErrnoError && error.errno === Errno.EBUSY)) return;
+      this.publishMountTable(mounts);
+    } catch {
+      if (this.fatal || this.disposed) return;
       isolate(() =>
         this.fail(new VfsOwnerLostError("Could not reconcile the filesystem worker mount table")),
       );

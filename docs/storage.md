@@ -81,6 +81,9 @@ catalog is read, so the two load in parallel. It reports that Worker's failure t
 fails startup with `EIO` or ends a running runtime, but only if its disk opened over it. When the
 backend is IndexedDB, the page stops the Worker once the runtime is ready.
 
+`runtime.mounts.list()` returns the kernel's mount table. Once the page detects owner loss or a
+filesystem worker failure, `list()` throws the same error that mount operations reject with.
+
 ```ts
 const { id } = await workspaces.create({ name: "project" });
 const runtime = createRuntime({ mounts: [{ at: "/", type: "diskfs", workspace: id }] });

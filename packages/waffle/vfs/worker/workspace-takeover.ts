@@ -45,19 +45,11 @@ interface Retirement {
  * workspace's last commit. A failed retirement is forgotten, so a later request tries again.
  */
 export class WorkspaceTakeover {
-  private phase: "active" | "draining" | "releasing" = "active";
+  /** Another owner took a workspace over: the kernel refuses every later request. */
+  takenOver = false;
   private retirement: Retirement | undefined;
   private closing = false;
   private readonly coordinator: TakeoverCoordinator;
-
-  get takenOver(): boolean {
-    return this.phase !== "active";
-  }
-
-  /** Once disk release begins, a successor can acquire a workspace before we report owner loss. */
-  get releasing(): boolean {
-    return this.phase === "releasing";
-  }
 
   private constructor(
     private readonly kernel: RetiringKernel,
@@ -131,7 +123,7 @@ export class WorkspaceTakeover {
   private async commitAndClose(
     owned: readonly MountedDiskHandle[],
   ): Promise<{ readonly receipts: Map<string, CommitReceipt>; readonly failures: unknown[] }> {
-    this.phase = "draining";
+    this.takenOver = true;
     const receipts = new Map<string, CommitReceipt>();
     try {
       await this.kernel.quiesce();
@@ -140,12 +132,11 @@ export class WorkspaceTakeover {
         receipts.set(disk.workspace, await lastCommitOf(disk.driver));
       }
     } catch (error) {
-      this.phase = "active";
+      this.takenOver = false;
       this.retirement = undefined;
       this.kernel.resume();
       throw error;
     }
-    this.phase = "releasing";
     const failures = await this.kernel.closeDisks();
     return { receipts, failures };
   }
