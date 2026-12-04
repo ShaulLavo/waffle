@@ -3,10 +3,10 @@ import { FileSystem } from "isomorphic-git/models";
 import { exists, GitFailure, type GitContext } from "./git-context";
 
 /** Read upstream's parsed conflict stages rather than infer them from worktree text. */
-export async function conflictStatus(context: Pick<GitContext, "fs" | "dir" | "cache">) {
+export async function conflictStatus(context: Pick<GitContext, "fs" | "gitdir" | "cache">) {
   const result = new Map<string, string>();
   await GitIndexManager.acquire(
-    { fs: new FileSystem(context.fs), gitdir: `${context.dir}/.git`, cache: context.cache },
+    { fs: new FileSystem(context.fs), gitdir: context.gitdir, cache: context.cache },
     (index) => {
       for (const entry of index.entries) addConflict(result, entry);
     },
@@ -28,20 +28,6 @@ function addConflict(result: Map<string, string>, entry: unknown) {
 }
 
 /**
- * The metadata directory upstream writes the index in: `.git`, or the directory a `.git` file
- * names, read as upstream's `discoverGitdir` reads it, so the lock sits beside that index.
- */
-export async function indexGitdir(context: Pick<GitContext, "fs" | "dir">): Promise<string> {
-  const dotgit = `${context.dir}/.git`;
-  const stats = await context.fs.promises.stat(dotgit).catch(() => undefined);
-  if (!stats?.isFile()) return dotgit;
-  const contents = await context.fs.promises.readFile(dotgit, "utf8");
-  const text = typeof contents === "string" ? contents : new TextDecoder().decode(contents);
-  const path = text.trimEnd().slice("gitdir: ".length);
-  return path.startsWith("/") ? path : `${context.dir}/${path}`;
-}
-
-/**
  * The lock and temporary files this process has created and not yet renamed into place or
  * removed. Like native `tempfile.c`, the CLI removes them when a signal ends the process, so an
  * interrupted command does not leave `index.lock` blocking every later one.
@@ -56,7 +42,7 @@ export const heldFiles = new Set<string>();
  * Git command's lock fails this one before it changes anything.
  */
 export async function withIndexLock<T>(context: GitContext, run: () => Promise<T>): Promise<T> {
-  const lock = `${await indexGitdir(context)}/index.lock`;
+  const lock = `${context.gitdir}/index.lock`;
   await createLock(context, lock);
   context.cache.heldFiles?.add(lock);
   const hold = { held: true };
@@ -82,7 +68,7 @@ function ignoreMissing(error: unknown) {
  */
 export async function replaceIndex(context: GitContext, bytes: Uint8Array | string | undefined) {
   if (!context.cache.indexLock?.held) throw new Error("replaceIndex needs the command's index lock");
-  const index = `${await indexGitdir(context)}/index`;
+  const index = `${context.gitdir}/index`;
   const { promises } = context.fs;
   if (bytes === undefined) {
     if (await exists(context.fs, index)) await promises.unlink(index);
@@ -124,7 +110,7 @@ export async function smudgeEntries(
 ) {
   if (!paths.size) return;
   await GitIndexManager.acquire(
-    { fs: new FileSystem(context.fs), gitdir: await indexGitdir(context), cache: context.cache },
+    { fs: new FileSystem(context.fs), gitdir: context.gitdir, cache: context.cache },
     (index) => {
       for (const entry of index.entriesFlat) if (paths.has(entry.path)) entry.size = 0;
       index._dirty = true;

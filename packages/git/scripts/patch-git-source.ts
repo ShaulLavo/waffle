@@ -359,6 +359,124 @@ function parseBuffer(buffer) {
       for (const { filepath, stage, stats, oid } of refreshQueue) {`,
   },
   {
+    // The work-tree walker listed Git metadata as content: a forced walk did not ignore `.git`,
+    // and a separate gitdir inside the work tree was never ignored. Native `treat_path` (dir.c)
+    // skips every entry named `.git`.
+    pristine: `    const { fs, dir } = this;
+    const names = await fs.readdir(join(dir, filepath));
+    if (names === null) return null
+    return names.map(name => join(filepath, name))`,
+    patched: `    const { fs, dir, gitdir } = this;
+    const names = await fs.readdir(join(dir, filepath));
+    if (names === null) return null
+    // Waffle: Git metadata is never work-tree content, so no status, add, checkout or stash
+    // walk lists an entry named .git, nor the metadata directory wherever it lives.
+    return names
+      .filter(name => name !== '.git')
+      .map(name => join(filepath, name))
+      .filter(path => join(dir, path) !== join(gitdir))`,
+  },
+  {
+    // The tree parser's reserved-name rule (native verify_path with protectNTFS and protectHFS)
+    // was inline, so nothing could check an index or work-tree path against it, and Waffle
+    // staged names such as `.GIT/x` or `git~1` that it then could not read back from its own
+    // commit. The rule becomes one function, unchanged, which the managers entry exports.
+    pristine: `UnsafeFilepathError.code = 'UnsafeFilepathError';`,
+    patched: `UnsafeFilepathError.code = 'UnsafeFilepathError';
+
+// Waffle: the reserved-name rule of the tree parser below, shared with index and work-tree
+// paths so a name Waffle could not read back from a tree is never staged.
+function isReservedEntryName(path) {
+  // Reserved entry names, matching git's verify_path(): path separators,
+  // "." and ".." (which resolve outside the working directory), and ".git" (which git
+  // disallows as a path component). Checks mirror git's is_ntfs_dotgit() and
+  // is_hfs_dotgit(): case-insensitive, trailing dots/spaces stripped (NTFS),
+  // NTFS 8.3 short name aliases (git~1..git~9), NTFS Alternate Data Streams, and
+  // HFS+ ignorable Unicode characters stripped (zero-width joiners, directional
+  // marks, BOM, etc.).
+  const hfsClean = path.replace(
+    /[\\u200C-\\u200F\\u202A-\\u202E\\u206A-\\u206F\\uFEFF]/g,
+    ''
+  );
+  // NTFS Alternate Data Streams are referenced as \`<name>:<stream>:<type>\`, and a
+  // directory's default stream lets \`.git::$INDEX_ALLOCATION\` resolve to the \`.git\`
+  // directory itself. git forbids *any* ADS, so only the portion before the first
+  // colon names the actual entry we normalize and check.
+  const ntfsClean = hfsClean.split(':')[0];
+  const normalized = ntfsClean.toLowerCase().replace(/[. ]+$/, '');
+  return (
+    path.includes('\\\\') ||
+    path.includes('/') ||
+    hfsClean === '.' ||
+    hfsClean === '..' ||
+    normalized === '.git' ||
+    /^\\.?git~[1-9]$/.test(normalized)
+  )
+}`,
+  },
+  {
+    pristine: `    // Reject reserved entry names, matching git's verify_path(): path separators,
+    // "." and ".." (which resolve outside the working directory), and ".git" (which git
+    // disallows as a path component). Checks mirror git's is_ntfs_dotgit() and
+    // is_hfs_dotgit(): case-insensitive, trailing dots/spaces stripped (NTFS),
+    // NTFS 8.3 short name aliases (git~1..git~9), NTFS Alternate Data Streams, and
+    // HFS+ ignorable Unicode characters stripped (zero-width joiners, directional
+    // marks, BOM, etc.).
+    const hfsClean = path.replace(
+      /[\\u200C-\\u200F\\u202A-\\u202E\\u206A-\\u206F\\uFEFF]/g,
+      ''
+    );
+    // NTFS Alternate Data Streams are referenced as \`<name>:<stream>:<type>\`, and a
+    // directory's default stream lets \`.git::$INDEX_ALLOCATION\` resolve to the \`.git\`
+    // directory itself. git forbids *any* ADS, so only the portion before the first
+    // colon names the actual entry we normalize and check.
+    const ntfsClean = hfsClean.split(':')[0];
+    const normalized = ntfsClean.toLowerCase().replace(/[. ]+$/, '');
+    if (
+      path.includes('\\\\') ||
+      path.includes('/') ||
+      hfsClean === '.' ||
+      hfsClean === '..' ||
+      normalized === '.git' ||
+      /^\\.?git~[1-9]$/.test(normalized)
+    ) {
+      throw new UnsafeFilepathError(path)
+    }`,
+    patched: `    // Waffle: the rule is isReservedEntryName, shared with index and work-tree paths.
+    if (isReservedEntryName(path)) {
+      throw new UnsafeFilepathError(path)
+    }`,
+  },
+  {
+    pristine: `export { GitConfigManager, GitIgnoreManager, GitIndexManager, GitRefManager, GitRemoteHTTP, GitRemoteManager, GitShallowManager, GitStashManager };`,
+    patched: `export { GitConfigManager, GitIgnoreManager, GitIndexManager, GitRefManager, GitRemoteHTTP, GitRemoteManager, GitShallowManager, GitStashManager, isReservedEntryName };`,
+    only: ["managers/index.js"],
+  },
+  {
+    pristine: `exports.GitStashManager = GitStashManager;`,
+    patched: `exports.GitStashManager = GitStashManager;
+exports.isReservedEntryName = isReservedEntryName;`,
+    only: ["managers/index.cjs"],
+  },
+  {
+    // statusMatrix checked ignore rules without its resolved gitdir, so upstream looked for
+    // `<dir>/.git/info/exclude` through a `.git` file: ENOTDIR on Waffle's filesystem, and
+    // the separate gitdir's exclude rules silently skipped on Node.
+    pristine: `            const isIgnored = await GitIgnoreManager.isIgnored({
+              fs,
+              dir,
+              filepath,
+            });`,
+    patched: `            const isIgnored = await GitIgnoreManager.isIgnored({
+              fs,
+              dir,
+              // Waffle: the resolved gitdir, which a .git file may name.
+              gitdir: updatedGitdir,
+              filepath,
+            });`,
+    core: true,
+  },
+  {
     // Writing a config section did not escape its subsection, so a branch named `a"b` wrote
     // `[branch "a"b"]`, which native Git cannot parse. The reader already unescapes `\x`.
     pristine: `        if (subsection != null) {
@@ -483,6 +601,8 @@ interface SourceHunk {
   readonly pristine: string;
   readonly patched: string;
   readonly core?: boolean;
+  /** The only files the hunk applies to, for text that exists in one build alone. */
+  readonly only?: readonly string[];
 }
 
 /**
@@ -576,6 +696,7 @@ const hunks = rawPathHunks.concat(racyHunks);
 
 /** How often a hunk's pristine text appears in a file: once where it applies, else never. */
 function hunkCount(file: string, hunk: SourceHunk) {
+  if (hunk.only) return hunk.only.includes(file) ? 1 : 0;
   if (file.startsWith("models/")) return 0;
   return hunk.core && file.startsWith("managers/") ? 0 : 1;
 }

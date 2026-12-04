@@ -42,6 +42,27 @@ function errno(error: unknown) {
   return error && typeof error === "object" && "errno" in error ? error.errno : undefined;
 }
 
+/** Linux's `MAXSYMLINKS`: how many symbolic links one path resolution may follow. */
+const MAXSYMLINKS = 40;
+
+/**
+ * POSIX `realpath`. The kernel walks the path, resolving every intermediate symbolic link, and
+ * reports a final one with its target; that target is resolved against the link's directory in
+ * turn, as many times as Linux allows.
+ */
+async function realpath(filesystem: Runtime["filesystem"], path: string): Promise<string> {
+  let current = path;
+  for (let hops = 0; hops <= MAXSYMLINKS; hops++) {
+    const resolved = await filesystem.resolvePath(gitPath(current));
+    if (!resolved) throw new GitFilesystemError("ENOENT", path);
+    if (resolved.kind !== "symlink") return resolved.path;
+    const parent = resolved.path.slice(0, resolved.path.lastIndexOf("/")) || "/";
+    const { target } = resolved;
+    current = target.startsWith("/") ? target : `${parent === "/" ? "" : parent}/${target}`;
+  }
+  throw new GitFilesystemError("ELOOP", path);
+}
+
 /** Adapt only the caller's public Waffle filesystem capability, never its owner. */
 export function gitFilesystem(filesystem: Runtime["filesystem"]): GitFilesystem {
   const entry = async (path: string) => {
@@ -129,6 +150,7 @@ export function gitFilesystem(filesystem: Runtime["filesystem"]): GitFilesystem 
       async symlink(_target, path) {
         throw new GitFilesystemError("ENOTSUP", path);
       },
+      realpath: (path) => realpath(filesystem, path),
     },
   };
 }
