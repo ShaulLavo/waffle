@@ -1,8 +1,9 @@
 import { Errno, VfsErrnoError } from "../errno.js";
 import { BLOCK_SIZE } from "../types.js";
-import type { ExtentDisk, ExtentWriteBatchItem } from "./disk.js";
+import type { ExtentDisk, ExtentWriteBatchItem, SelectVolumeRoot, VolumeHead } from "./disk.js";
 import { CorruptDiskError, type BlockAddress } from "./format.js";
 import type { OpfsIoRequest, OpfsIoResponse } from "./opfs-io-worker.js";
+import { readVolumeHeadInOrder } from "./volume-head.js";
 
 /**
  * Aggregate OPFS sync-handle budget shared across all open volumes in a runtime (§6.2).
@@ -311,6 +312,16 @@ export class OpfsExtentDisk implements ExtentDisk {
     const runs = coalesceWriteRuns(sorted);
     const transfer = runs.map((r) => r.bytes);
     await this.send({ id: 0, incarnation: this.incarnation, kind: "write-runs", runs }, transfer);
+  }
+
+  /**
+   * OPFS fences at open: the I/O Worker holds the volume's exclusive `meta` sync access handle,
+   * so no earlier owner can still publish a root.
+   */
+  async claimOwnership(): Promise<void> {}
+
+  readVolumeHead(selectRoot: SelectVolumeRoot): Promise<VolumeHead> {
+    return readVolumeHeadInOrder(this, selectRoot);
   }
 
   async readMeta(slot: 0 | 1, into: Uint8Array): Promise<void> {
