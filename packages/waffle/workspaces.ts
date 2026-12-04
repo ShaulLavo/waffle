@@ -22,6 +22,9 @@ export type {
   WorkspaceListing,
   WorkspaceMetadata,
   WorkspaceReadOptions,
+  WorkspaceReleaseHandler,
+  WorkspaceReleaseOptions,
+  WorkspaceReleaseRequest,
   WorkspaceRemovalResult,
   WorkspaceSession,
   WorkspacesApi,
@@ -52,6 +55,7 @@ export type {
 export type {
   CoordinationChannel,
   CoordinationMessage,
+  Refusal,
   WireCommitReceipt,
 } from "./vfs/ownership/takeover.js";
 export type { ArchiveMetadata } from "./vfs/archive/format.js";

@@ -1,4 +1,5 @@
 import { SharedFilesystem } from "../browser/shared-fs.js";
+import { workspaceDatabaseName } from "../vfs/diskfs/workspace-database.js";
 import {
   opfsVolumeDirectory,
   removeOpfsDirectoryEntry,
@@ -60,7 +61,10 @@ function workspaceStorage(
   readonly entry: StorageEntry;
 } {
   if (backend === "indexeddb")
-    return { workspace: logical, entry: { kind: "indexeddb", name: `waffle-diskfs-${logical}` } };
+    return {
+      workspace: logical,
+      entry: { kind: "indexeddb", name: workspaceDatabaseName(logical) },
+    };
   const workspace = `bun-wasm-${encodedName(logical)}`;
   return { workspace, entry: { kind: "opfs-directory", name: workspace } };
 }
@@ -77,7 +81,7 @@ function idbRequest<T>(request: IDBRequest<T>): Promise<T> {
 /** Bytes a closed diskfs volume occupies: its IndexedDB block records or its OPFS files. */
 async function physicalBytes(backend: Backend, workspace: string): Promise<number> {
   if (backend === "indexeddb") {
-    const open = indexedDB.open(`waffle-diskfs-${workspace}`);
+    const open = indexedDB.open(workspaceDatabaseName(workspace));
     const db = await idbRequest(open);
     try {
       const store = db.transaction("disk", "readonly").objectStore("disk");

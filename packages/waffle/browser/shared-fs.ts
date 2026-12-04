@@ -12,6 +12,7 @@ import type {
   ReconcileResult,
   RootedFilesystem,
   RuntimeViewGrants,
+  WorkspaceReleaseHandler,
 } from "../vfs/public/types.js";
 import {
   DurableWriteError,
@@ -50,6 +51,7 @@ import type {
   PathStat as VfsPathStat,
   VolumeId,
 } from "../vfs/types.js";
+import { consentToRelease, releaseTimeout } from "../vfs/ownership/takeover.js";
 import { VfsOwnerLostError } from "../vfs/transport/lane-layout.js";
 import { VfsWorkerHostClient } from "../vfs/worker/host-client.js";
 import type {
@@ -305,6 +307,23 @@ function kernelMount(spec: MountSpec): KernelWorkerMountConfig {
 }
 
 /**
+ * The page's answer to a kernel release request. A request delivered after the kernel's deadline
+ * declines without calling the handler, and the handler gets only the time the kernel has left.
+ */
+function answerRelease(
+  handler: WorkspaceReleaseHandler,
+  workspace: string,
+  expiresAt: number,
+): Promise<"release" | "decline"> {
+  const remainingMs = expiresAt - Date.now();
+  if (remainingMs <= 0) return Promise.resolve("decline");
+  return consentToRelease(handler, workspace, remainingMs).then(
+    () => "release" as const,
+    () => "decline" as const,
+  );
+}
+
+/**
  * Page-side async filesystem façade backed by the authoritative `VfsKernelWorker`.
  * Owns no filesystem tree on the main thread; every mutation and guest lane routes
  * through the single kernel owner worker.
@@ -365,6 +384,8 @@ export class SharedFilesystem {
     const storage = resolveStorageKind(options.storage, options.mounts);
     const ownership = options.workspaceOwnership;
     const onBusy = ownership?.onBusy ?? options.onBusy;
+    const releaseHandler = ownership?.onReleaseRequest;
+    const releaseTimeoutMs = releaseTimeout(ownership);
     this.allocateLane = reservations
       ? () =>
           this.spareLanes.pop() ??
@@ -405,10 +426,15 @@ export class SharedFilesystem {
         ...(ownership?.reloadGraceMs !== undefined
           ? { reloadGraceMs: ownership.reloadGraceMs }
           : {}),
+        ...(releaseHandler ? { releaseTimeoutMs } : {}),
       },
       { worker },
     );
     this.host = client;
+    if (releaseHandler) {
+      client.onReleaseRequest = (workspace, expiresAt) =>
+        answerRelease(releaseHandler, workspace, expiresAt);
+    }
     client.onFatal = (error) => this.failOwner(error);
     this.mounts = {
       list: () => client.mounts.list(),

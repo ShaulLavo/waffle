@@ -27,7 +27,8 @@ declare global {
   }
 }
 const config = window.__suiteConfiguration;
-const foreign = `host-storage-${config.run}-foreign`;
+const owned = `waffle-diskfs-host-storage-${config.run}`;
+const foreign = `${owned}-foreign`;
 const sentinels = [foreign, "waffle-diskfs-waffle-workspace"];
 const allocationRelease = Promise.withResolvers<void>();
 const lateAllocationSettled = Promise.withResolvers<string>();
@@ -126,7 +127,7 @@ async function exercise(name: string): Promise<void> {
   state.constructors++;
   runtime = createRuntime({
     workers: { fs: `/storage-worker.js?channel=${encodeURIComponent(channelName)}` },
-    filesystem: { storage: "indexeddb", name: name.slice("waffle-diskfs-".length) },
+    filesystem: { storage: "indexeddb", name },
   });
   try {
     await runtime.filesystem.writeFile(
@@ -191,11 +192,9 @@ startPage<Request>({
       blocked?.close();
     }
 
+    if (!remaining.length && (await indexedDB.databases()).some(({ name }) => name === owned))
+      throw new Error("Owned workspace database survived ledger cleanup");
     await checkSentinels();
-    const fixtureRemaining = await cleanupStorage(
-      sentinels.map((name) => ({ kind: "indexeddb", name })),
-    );
-    if (fixtureRemaining.length) throw new Error("Fixture sentinel cleanup failed");
     channel.close();
     return remaining;
   },

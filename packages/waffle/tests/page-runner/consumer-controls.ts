@@ -113,6 +113,7 @@ async function removeSentinel(): Promise<void> {
   });
 }
 class ConsumerDriver extends PlaywrightDriver {
+  protected override readonly contextPersistence = "ephemeral";
   seeded = false;
   verified = false;
   bodyVerified = false;
@@ -263,7 +264,7 @@ export async function consumerControl(
         id,
         label: "default",
         request: (run) => ({
-          databaseName: `consumer-${run}`,
+          databaseName: `waffle-diskfs-consumer-${run}`,
           encoded: '</script><script>throw "unsafe"</script>',
         }),
       },
