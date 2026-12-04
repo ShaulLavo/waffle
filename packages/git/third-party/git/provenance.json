@@ -52,6 +52,7 @@
       "Refuse packed-refs with EILSEQ when a record's name is not valid UTF-8",
       "Read a config variable with no '=' as boolean true",
       "Read .git/shallow in native fgets records and refuse one without an object ID",
+      "Return a conflicted merge's result tree, conflict markers included, on the MergeConflictError, for native's AUTO_MERGE",
       "Replace an existing path and keep the target's bytes when writing a symbolic link",
       "Restore the mode in a forced checkout unless only the executable bit differs and the command's core.fileMode is false",
       "Read core.fileMode in the work-tree walker from the command's hook, parsed as native does",

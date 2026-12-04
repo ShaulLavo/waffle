@@ -49,7 +49,7 @@ function signalOwned(target: number, signal: NodeJS.Signals | 0): boolean {
   }
 }
 
-function ownerTokens(pid: string): string[] {
+function ownerTokens(pid: string, variable: string): string[] {
   let environ: string;
   try {
     environ = readFileSync(`/proc/${pid}/environ`, "latin1");
@@ -57,16 +57,17 @@ function ownerTokens(pid: string): string[] {
     // Exited, a zombie's empty environment, or another user's process: none carry our tokens.
     return [];
   }
-  const prefix = `${OWNER_VARIABLE}=`;
-  const variable = environ.split("\0").find((entry) => entry.startsWith(prefix));
-  return variable ? variable.slice(prefix.length).split(":") : [];
+  const prefix = `${variable}=`;
+  const entry = environ.split("\0").find((each) => each.startsWith(prefix));
+  return entry ? entry.slice(prefix.length).split(":") : [];
 }
 
 /** Linux only: elsewhere an owned command's reach is its process group. */
-function tokenHolders(token: string | undefined): number[] {
+function tokenHolders(owned: Owned): number[] {
+  const { token, variable } = owned;
   if (!token || process.platform !== "linux") return [];
   return readdirSync("/proc")
-    .filter((entry) => /^\d+$/.test(entry) && ownerTokens(entry).includes(token))
+    .filter((entry) => /^\d+$/.test(entry) && ownerTokens(entry, variable).includes(token))
     .map(Number);
 }
 
@@ -74,12 +75,14 @@ function tokenHolders(token: string | undefined): number[] {
 interface Owned {
   readonly pid: number;
   readonly token: string | undefined;
+  /** The environment variable that carries the token. */
+  readonly variable: string;
   readonly group: boolean;
 }
 
 function signalCommand(owned: Owned, signal: NodeJS.Signals): void {
   signalOwned(owned.group ? -owned.pid : owned.pid, signal);
-  for (const holder of tokenHolders(owned.token)) signalOwned(holder, signal);
+  for (const holder of tokenHolders(owned)) signalOwned(holder, signal);
 }
 
 /** Settles with the work's value, or `undefined` after `ms`; the timer never outlives it. */
@@ -94,7 +97,7 @@ function within<T>(work: Promise<T>, ms: number): Promise<T | undefined> {
 async function retireOwned(owned: Owned, deadline: number) {
   for (;;) {
     const group = owned.group && signalOwned(-owned.pid, 0) && signalOwned(-owned.pid, "SIGKILL");
-    const holders = tokenHolders(owned.token);
+    const holders = tokenHolders(owned);
     for (const holder of holders) signalOwned(holder, "SIGKILL");
     if (!group && !holders.length) return;
     if (Date.now() >= deadline)
@@ -107,7 +110,10 @@ async function retireOwned(owned: Owned, deadline: number) {
 
 /** Retire descendants even when their command leader has already exited. */
 export async function retireCommandGroup(pid: number): Promise<void> {
-  await retireOwned({ pid, token: undefined, group: true }, Date.now() + RETIRE_MS);
+  await retireOwned(
+    { pid, token: undefined, variable: OWNER_VARIABLE, group: true },
+    Date.now() + RETIRE_MS,
+  );
 }
 
 type Read = { text: string } | { error: unknown };
@@ -136,6 +142,13 @@ export interface OwnedOptions {
   onDeadline?: () => void;
   /** Start a command's deadline after its readiness handshake, rather than spawn. */
   timeoutStartsAfter?: Promise<void>;
+  /**
+   * An environment variable to carry this command's token instead of the owner variable. The
+   * processes the command starts then see no owner, so each owns its own commands as an
+   * outermost owner would, while teardown still reaches every process carrying the marker. For
+   * a test runner whose tests own commands themselves.
+   */
+  marker?: string;
 }
 
 export interface OwnedResult {
@@ -166,13 +179,12 @@ export function startOwned(command: readonly string[], options: OwnedOptions): O
   const inherited = process.env[OWNER_VARIABLE];
   // Only the outermost owner leaves its parent's group; see the ownership boundary above.
   const group = !inherited;
+  const variable = options.marker ?? OWNER_VARIABLE;
+  const carried = !options.marker && inherited ? `${inherited}:${token}` : token;
   const pipe = options.output === "pipe";
   const child = Bun.spawn(Array.from(command), {
     cwd: options.cwd,
-    env: {
-      ...(options.env ?? process.env),
-      [OWNER_VARIABLE]: inherited ? `${inherited}:${token}` : token,
-    },
+    env: { ...(options.env ?? process.env), [variable]: carried },
     detached: group,
     stdin: options.stdin === undefined ? "ignore" : new Blob([options.stdin]),
     stdout: pipe ? "pipe" : "inherit",
@@ -183,7 +195,7 @@ export function startOwned(command: readonly string[], options: OwnedOptions): O
   return {
     pid: child.pid,
     exited: child.exited,
-    result: settle(child, { pid: child.pid, token, group }, options, stdout, stderr),
+    result: settle(child, { pid: child.pid, token, variable, group }, options, stdout, stderr),
   };
 }
 
@@ -242,7 +254,7 @@ async function settle(
   options.signal?.removeEventListener("abort", stop);
   if (exitCode === undefined) {
     // A leader in uninterruptible I/O: report it rather than wait past the cleanup reserve.
-    for (const holder of tokenHolders(owned.token)) signalOwned(holder, "SIGKILL");
+    for (const holder of tokenHolders(owned)) signalOwned(holder, "SIGKILL");
     throw new CommandCleanupError(
       `owned command ${child.pid} outlived SIGKILL; retain its scratch`,
     );

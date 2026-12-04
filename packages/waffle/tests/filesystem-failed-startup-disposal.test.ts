@@ -2,7 +2,6 @@ import { expect, test } from "bun:test";
 import { FilesystemStartupStopError, SharedFilesystem } from "../browser/shared-fs.js";
 import { createRuntime } from "../index.js";
 import { Errno } from "../vfs/errno.js";
-import type { MountSpec } from "../vfs/public/types.js";
 import { connectRuntimeView } from "../vfs/public/view.js";
 import { VfsWorkerHostClient } from "../vfs/worker/host-client.js";
 import { postPageReply } from "../vfs/worker/page-replies.js";
@@ -19,6 +18,7 @@ import {
   rejection,
   volumeName,
 } from "./fixtures/catalog-mount-harness.js";
+import { keptPageStartupPath, secondMountFails } from "./fixtures/kept-page-startup.js";
 import { kernelWorkerClass } from "./fixtures/runtime-kernel-worker.js";
 
 const { cleanup, releases, withBrowserStorage, memoryRuntime } = catalogMountHarness();
@@ -41,21 +41,6 @@ const pageOwner = Symbol.for("waffle.runtime.owner");
 /** A runtime that keeps the page because a Worker never stopped; the test must free it. */
 function releaseRetainedPage(): void {
   Reflect.deleteProperty(globalThis, pageOwner);
-}
-
-/** A startup whose root opens and whose second mount names a removed workspace. */
-async function secondMountFails(): Promise<{
-  readonly mounts: readonly MountSpec[];
-  readonly removed: string;
-}> {
-  const workspaces = createBrowserWorkspacesApi();
-  const root = await workspaces.create({ name: "root" });
-  const { id: removed } = await workspaces.create({ name: "removed" });
-  await workspaces.remove(removed);
-  return {
-    mounts: [{ at: "/", type: "diskfs", workspace: root.id }, diskMount(removed)],
-    removed,
-  };
 }
 
 /** A real kernel Worker stand-in that records every request type and can hold some of them. */
@@ -231,37 +216,34 @@ test("dispose after a failed startup still reports a new teardown failure", asyn
 });
 
 test("a refused startup whose kernel cannot stop is shut down, unlocked, and keeps the page", async () => {
-  const { locks } = withBrowserStorage();
-  const { mounts } = await secondMountFails();
-  const stuck = new Error("terminate failed");
-  let stops = 0;
-  const kernel = recordingKernel({
-    onStop: () => {
-      stops++;
-      throw stuck;
-    },
+  // A kept page keeps its realm's shared-control allocator, so this page runs in its own process.
+  const page = Bun.spawn([process.execPath, keptPageStartupPath], {
+    stdout: "pipe",
+    stderr: "pipe",
+    timeout: 30_000,
+    killSignal: "SIGKILL",
   });
-  const stages: [string, unknown][] = [];
-  const runtime = createRuntime({
-    mounts,
-    workers: { fs: () => new kernel.Kernel() as unknown as Worker },
-    onStartupStage: (stage, detail) => stages.push([stage, detail]),
+  const [exitCode, stdout, stderr] = await Promise.all([
+    page.exited,
+    new Response(page.stdout).text(),
+    new Response(page.stderr).text(),
+  ]);
+  expect({ exitCode, stderr }).toEqual({ exitCode: 0, stderr: "" });
+  expect(JSON.parse(stdout)).toEqual({
+    // The open error reaches both readiness channels, not the stop failure.
+    readyErrno: true,
+    failedStageErrno: true,
+    lastStage: "failed",
+    // The unstopped Worker is a new teardown failure: disposal retries the stop, then rejects
+    // with exactly that failure and keeps the page.
+    disposalIsStopFailure: true,
+    stops: 2,
+    // The live kernel still gets its shutdown request, which releases the root's workspace lock.
+    shutdownRequested: true,
+    heldLocks: 0,
+    guardHeld: true,
   });
-  cleanup.push(releaseRetainedPage);
-  // The open error reaches both readiness channels, not the stop failure.
-  expect(await rejection(runtime.filesystem.ready())).toMatchObject({ errno: Errno.ENOENT });
-  expect(stages.at(-1)).toMatchObject(["failed", { errno: Errno.ENOENT }]);
-  // The live kernel still gets its shutdown request, which releases the root's workspace lock.
-  // The unstopped Worker is a new teardown failure: disposal retries the stop, then rejects with
-  // exactly that failure and keeps the page.
-  expect(await rejection(runtime.dispose())).toBe(stuck);
-  expect(stops).toBe(2);
-  expect(kernel.requests).toContain("dispose");
-  expect((await locks.query()).held).toEqual([]);
-  expect(() => createRuntime({ filesystem: { storage: "memory" } })).toThrow(
-    "A live page runtime already owns this page",
-  );
-});
+}, 40_000);
 
 test("dispose retries a kernel stop that failed at startup and then frees the page", async () => {
   withBrowserStorage();
