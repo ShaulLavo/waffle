@@ -96,8 +96,8 @@ async function configString(context: GitContext, key: string, { value, line }: C
  * The layout `git log` prints with, as native's option parser reaches it: `log.abbrevCommit`
  * first, then each `--pretty=` and `--format=` value through `get_commit_format` in order, so an
  * invalid one exits 128 even when a later one is valid, and the last one wins. A bare `--pretty`
- * is the default layout, and a bare `--format` is not an option, reported after every layout
- * option has been read. `--oneline` looks up the
+ * is the default layout; a bare `--format` is not an option, which `gitLog` reports after the
+ * options and revisions. `--oneline` looks up the
  * `oneline` format and abbreviates object IDs from then on, whatever layout follows. Waffle
  * renders `medium`, and formats made of `%H`, `%h`, `%s`, `%n` and `%%`; any other layout it
  * reaches is refused with exit 129.
@@ -109,13 +109,11 @@ export async function logFormat(
 ): Promise<LogFormat | MediumLayout> {
   let abbrevCommit = config.abbrevCommit;
   let layout = MEDIUM;
-  let bare = false;
   let named: Promise<readonly NamedFormat[]> | undefined;
   const formats = () => (named ??= namedFormats(context));
   for (let index = 0; index < args.length && args[index] !== "--"; index++) {
     const arg = args[index]!;
     if (arg === "-n" || arg === "--max-count") index++;
-    bare ||= arg === "--format";
     if (arg === "--pretty") layout = MEDIUM;
     if (arg === "--oneline") {
       layout = await commitFormat("oneline", formats);
@@ -124,8 +122,6 @@ export async function logFormat(
     if (arg.startsWith("--format=") || arg.startsWith("--pretty="))
       layout = await commitFormat(arg.slice(9), formats);
   }
-  // Native reports an argument it does not know once every option has been read.
-  if (bare) throw new GitFailure("unrecognized argument: --format", 128);
   return compile(layout, abbrevCommit);
 }
 

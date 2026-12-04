@@ -561,8 +561,9 @@ async function withErrors(dir: string, argv: readonly string[]) {
 }
 
 /**
- * A bare `--format` is refused by the option parser once every option has been read, so an
- * invalid layout after it is reported first, and before the revisions are counted.
+ * A bare `--format` is refused once every option and revision has been read, so an invalid
+ * layout after it is reported first, and the revisions are resolved but not counted; the
+ * operands after `--` are paths.
  */
 for (const argv of [
   ["log", "--format", "HEAD", "HEAD"],
@@ -570,12 +571,33 @@ for (const argv of [
   ["log", "--format", "--pretty=bogus"],
   ["log", "--pretty=bogus", "--format"],
   ["log", "--format", "--pretty=medium"],
+  ["log", "--format", "-n", "0"],
+  ["log", "--format", "HEAD", "--", "no-such-file"],
 ])
   test(`git ${argv.join(" ")} matches native Git`, async (context) => {
     const { dir, native } = scratch(context);
     commitBytes(native, Buffer.from("one\n"));
     const { waffle, native: expected } = await withErrors(dir, argv);
     assert.deepEqual(waffle, expected);
+  });
+
+/**
+ * A bare `--format` masks no error native reports before it: a bad count or an unknown revision
+ * reads the same with and without it, in native Git and in Waffle.
+ */
+for (const argv of [
+  ["log", "-n", "bogus"],
+  ["log", "--max-count=bogus"],
+  ["log", "no-such-ref", "--"],
+  ["log", "no-such-ref"],
+])
+  test(`git log --format ${argv.slice(1).join(" ")} reports as without it`, async (context) => {
+    const { dir, native } = scratch(context);
+    commitBytes(native, Buffer.from("one\n"));
+    const plain = await withErrors(dir, argv);
+    const bare = await withErrors(dir, ["log", "--format"].concat(argv.slice(1)));
+    assert.deepEqual(bare.native, plain.native);
+    assert.deepEqual(bare.waffle, plain.waffle);
   });
 
 /**
@@ -638,6 +660,7 @@ for (const [label, config, argv] of [
   ["a CRLF line", "[pretty]\n\tx = format:%H\\\r\n%s\r\n", ["log", "--pretty=x"]],
   ["spaces before the backslash", "[pretty]\n\tx = format:%s  \\\n  %H\n", ["log", "--pretty=x"]],
   ["the last line", "[pretty]\n\tx = format:%s\\", ["log", "--pretty=x"]],
+  ["a quoted comment character", '[pretty]\n\tx = "format:%s\\\n#%H"\n', ["log", "--pretty=x"]],
 ] as const)
   test(`git ${argv.join(" ")} with ${label} continued matches native Git`, async (context) => {
     const { dir, native } = scratch(context);
@@ -645,6 +668,37 @@ for (const [label, config, argv] of [
     appendFileSync(join(dir, ".git/config"), config);
     const { waffle, native: expected } = await withErrors(dir, argv);
     assert.deepEqual(waffle, expected);
+  });
+
+/**
+ * The reader takes each line of a continued value once, so a value over 65,536 lines reads as
+ * native's does; reading each line again from the first took minutes at this length.
+ */
+test("git config reads a value continued over 65,536 lines as native Git does", async (context) => {
+  const { dir } = scratch(context);
+  const lines = Array.from({ length: 65_536 }, (_, index) => `\\\n${index % 10}`);
+  appendFileSync(join(dir, ".git/config"), `[user]\n\tname = x${lines.join("")}\n`);
+  const { waffle, native: expected } = await withErrors(dir, ["config", "user.name"]);
+  assert.equal(expected.stdout.length, 65_538);
+  assert.deepEqual(waffle, expected);
+});
+
+/**
+ * A backslash before a space or tab escapes it, which native refuses as a bad config line; it
+ * is no continuation, so the line below stays a line of its own. Waffle reads such a file
+ * without refusing it, as it reads every bad config line.
+ */
+for (const [label, ending] of [
+  ["a space", " "],
+  ["a tab", "\t"],
+  ["a space and CRLF", " \r"],
+] as const)
+  test(`a backslash before ${label} does not continue a config value`, async (context) => {
+    const { dir } = scratch(context);
+    appendFileSync(join(dir, ".git/config"), `[user]\n\tname = a\\${ending}\n\temail = e@x\n`);
+    const { waffle, native } = await withErrors(dir, ["config", "user.email"]);
+    assert.equal(native.status, 128);
+    assert.deepEqual(waffle, { status: 0, stdout: "e@x\n", stderr: "" });
   });
 
 /** Reading a continued value, and replacing it, gives what native Git gives. */
@@ -666,9 +720,11 @@ test("git config reads and replaces a continued value as native Git does", async
 
 /**
  * Native removes a section by line as written: a header line a continued value holds still
- * ends the removal, or begins it, though the reader took that line as part of the value.
+ * ends the removal, or begins it, though the reader took that line as part of the value. A
+ * header names the section as native `section_name_match` reads it, case and all, and each
+ * kept line keeps its own line ending.
  */
-for (const [label, config] of [
+for (const [label, config, branch = "side"] of [
   [
     "a continued value holding the next header",
     '[branch "side"]\n\tdescription = hi\\\n[user]\n\tname = kept\n',
@@ -677,16 +733,36 @@ for (const [label, config] of [
     "a continued value holding its header",
     '[user]\n\tx = a\\\n[branch "side"]\n\tremote = .\n[core]\n\ty = z\n',
   ],
+  [
+    "a continued value holding its header with a space before ']'",
+    '[user]\n\tname = a\\\n[branch "side" ]\n\tdescription = a\n',
+  ],
+  ["a dotted header", "[branch.side]\n\tdescription = a\n"],
+  ["an escaped subsection", '[branch "si\\de"]\n\tdescription = a\n'],
+  [
+    "headers in another case",
+    '[branch "side"]\n\ta = b\n[Branch "side"]\n\tx = y\n[branch "Side"]\n\tz = w\n',
+  ],
+  ["a header holding ']'", '[branch "a]b"]\n\tdescription = a\n', "a]b"],
+  [
+    "a final continued section",
+    '[user]\n\tname = kept\n[branch "side"] description = a\\\nb\n',
+  ],
+  [
+    "a final continued section in CRLF",
+    '[user]\r\n\tname = kept\r\n[branch "side"]\r\n\tdescription = a\\\r\nb\r\n',
+  ],
+  ["a final section in CRLF", '[user]\r\n\tname = kept\r\n[branch "side"]\r\n\tx = a\r\n'],
 ] as const)
   test(`git branch -D after ${label} leaves the config as native Git does`, async (context) => {
     const copies = [scratch(context), scratch(context)];
     for (const { native } of copies) {
       commitBytes(native, Buffer.from("one\n"));
-      native(["branch", "side"]);
+      native(["branch", branch]);
     }
     for (const { dir } of copies) appendFileSync(join(dir, ".git/config"), config);
     const [ours, theirs] = copies;
-    const argv = ["branch", "-D", "side"];
+    const argv = ["branch", "-D", branch];
     const status = await runGit(nodeGitFilesystem, {
       argv,
       cwd: ours!.dir,

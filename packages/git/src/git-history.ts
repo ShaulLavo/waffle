@@ -107,19 +107,16 @@ export async function gitLog(context: GitContext, args: readonly string[]) {
   // Native reads the config, then the options, before it looks at any revision.
   const config = await logConfig(context);
   const format = await logFormat(context, args, config);
-  // A bare `--pretty` is the default layout and a bare `--format` is refused by `logFormat`;
-  // neither takes the next argument.
-  const parsed = options(
-    args,
-    ["--oneline", "--first-parent", "--pretty", "--format"],
-    ["--format", "--pretty", "-n", "--max-count"],
-  );
-  arity(parsed.paths, 0, 1);
-  const encoding = logOutputEncoding(config.encoding);
+  // A bare `--pretty` is the default layout and a bare `--format` is not an option; neither
+  // takes the next argument.
+  const parsed = logOptions(args);
   const count = Number(
     parsed.named.get("-n") ?? parsed.named.get("--max-count") ?? Number.MAX_SAFE_INTEGER,
   );
   if (!Number.isSafeInteger(count) || count < 0) throw new GitFailure("invalid log count", 129);
+  if (parsed.flags.has("--format")) await refuseBareFormat(context, args);
+  arity(parsed.paths, 0, 1);
+  const encoding = logOutputEncoding(config.encoding);
   const ref = parsed.paths[0] ?? "HEAD";
   if (count === 0) return;
   const commits = parsed.flags.has("--first-parent")
@@ -133,6 +130,26 @@ export async function gitLog(context: GitContext, args: readonly string[]) {
   }
   const bytes = await renderLog(context, commits, format, encoding);
   if (bytes.length > 0) await context.invocation.stdout(bytes);
+}
+
+function logOptions(args: readonly string[]) {
+  return options(
+    args,
+    ["--oneline", "--first-parent", "--pretty", "--format"],
+    ["--format", "--pretty", "-n", "--max-count"],
+  );
+}
+
+/**
+ * Native `cmd_log_init_finish` reports an argument it does not know only after
+ * `setup_revisions` has read every option and revision, so a bad count or revision is reported
+ * first. The operands after `--` are paths, which native does not resolve.
+ */
+async function refuseBareFormat(context: GitContext, args: readonly string[]) {
+  const end = args.indexOf("--");
+  const revisions = logOptions(end === -1 ? args : args.slice(0, end)).paths;
+  for (const ref of revisions) await git.resolveRef({ ...context, ref });
+  throw new GitFailure("unrecognized argument: --format", 128);
 }
 
 /** The ID `medium` prints: abbreviated as `%h` is when `abbrev_commit` is set. */
