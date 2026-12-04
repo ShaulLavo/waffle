@@ -1,4 +1,14 @@
+#[cfg(target_os = "linux")]
 use std::io;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+/// Every listener test in the binary holds this through socket teardown, including
+/// the gap where a same-address rebind needs the kernel to release the old listener.
+pub fn lock_listener_ports() -> MutexGuard<'static, ()> {
+    static LISTENERS: Mutex<()> = Mutex::new(());
+    LISTENERS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 #[cfg(target_os = "linux")]
 pub fn deny_ipv6_socket() -> io::Result<()> {
     let mut filter = [

@@ -132,7 +132,11 @@ export class VfsEngine {
 
   private notifyNamespaceChange(): void {
     for (const listener of this.namespaceListeners) {
-      listener();
+      try {
+        listener();
+      } catch {
+        // Keep delivering invalidations after a listener fails.
+      }
     }
   }
 

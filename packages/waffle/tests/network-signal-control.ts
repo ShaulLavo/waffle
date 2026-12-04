@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import { runPageSuite, type SuiteAdapter } from "@waffle-os/runtime/testing/page-runner";
 import { PlaywrightDriver } from "@waffle-os/runtime/testing/page-runner/playwright";
@@ -79,7 +80,9 @@ const adapter: SuiteAdapter<null> = {
 };
 async function bootstrap(): Promise<Blob> {
   const built = await Bun.build({
-    entrypoints: [new URL("../testing/page-runner/consumer-page.ts", import.meta.url).pathname],
+    entrypoints: [
+      fileURLToPath(new URL("../testing/page-runner/consumer-page.ts", import.meta.url)),
+    ],
     target: "browser",
   });
   if (!built.success || !built.outputs[0]) throw new AggregateError(built.logs);

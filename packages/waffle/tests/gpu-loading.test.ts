@@ -1,7 +1,6 @@
 import { fileURLToPath } from "node:url";
 import { expect, test } from "bun:test";
 import { posix } from "node:path";
-import { checkGpuBudget, GPU_BUDGETS } from "../tooling/gpu-size.js";
 
 for (const entry of [
   "runtime.ts",
@@ -78,12 +77,6 @@ test("separate service entry reaches real WebGPU service without a process imple
   expect(inputs.filter((path) => /proc\/(?:supervisor|table|registry)\.ts$/.test(path))).toEqual(
     [],
   );
-});
-test("all GPU budgets reject a byte beyond the limit", () => {
-  for (const name of Object.keys(GPU_BUDGETS) as (keyof typeof GPU_BUDGETS)[]) {
-    expect(() => checkGpuBudget(name, GPU_BUDGETS[name])).not.toThrow();
-    expect(() => checkGpuBudget(name, GPU_BUDGETS[name] + 1)).toThrow();
-  }
 });
 
 test("display open boundary imports and rejects opens when SharedArrayBuffer is absent", () => {

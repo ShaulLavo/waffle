@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import { expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { runInNewContext } from "node:vm";
@@ -67,7 +68,7 @@ test("a replacement word cannot be read or overwritten by a captured incarnation
 
 test("validity fences surround the actual native load and compare-exchange", async () => {
   const built = await Bun.build({
-    entrypoints: [new URL("../proc/control.ts", import.meta.url).pathname],
+    entrypoints: [fileURLToPath(new URL("../proc/control.ts", import.meta.url))],
     target: "browser",
     format: "cjs",
   });

@@ -1,20 +1,23 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { cpSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { cpSync, mkdtempSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join, relative, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { cThreadSafariRunner } from "./c-threads-packet.js";
+import { SubprocessBudget } from "./owned-subprocess.ts";
 
 const packageRoot = resolve(import.meta.dir, "..");
 const omitted = new Set(["node_modules", "dist", "target"]);
 const locations = ["plain", "space root", "literal%20root", "café日本語"];
 let scratch = "";
+// The four nested discoveries share one deadline, and the first one to hit its own 60 s limit
+// spends it, so a hang costs one limit rather than four. Worst case for this file in the Core
+// job: 60 s copy, 60 + 8 s for one hung discovery, 4 x 30 s bundling, 60 s removal: 5.1 min.
+const budget = new SubprocessBudget("c-threads-paths.test.ts", 180_000);
 
-afterAll(() => {
-  if (scratch) rmSync(scratch, { recursive: true, force: true });
-});
 // Four full package copies: under a second when idle, 5.7 s on a loaded PC (Bun hook default: 5 s).
-// A hang cap, not a speed check.
+// Both hooks get a hang cap, not a speed check: removing the copies is just as load-sensitive.
+afterAll(() => budget.removeScratch(scratch || undefined), { timeout: 60_000 });
 beforeAll(
   () => {
     scratch = mkdtempSync(join(tmpdir(), "waffle-c-thread-paths-"));
@@ -27,40 +30,31 @@ beforeAll(
       symlinkSync(join(packageRoot, "node_modules"), join(root, "node_modules"), "dir");
     }
   },
-  { timeout: 120_000 },
+  { timeout: 60_000 },
 );
 
 for (const location of locations) {
   test(`C-thread subprocess tests discover from ${location}`, async () => {
-    const root = join(scratch, location);
-    const child = Bun.spawn(
-      [
-        process.execPath,
-        "test",
-        "./tests/c-threads-runtime.test.ts",
-        "./tests/c-threads-fixture.test.ts",
-      ],
-      {
-        cwd: root,
-        env: { ...process.env, C_THREAD_FIXTURE_DIR: "", C_THREADS_FIXTURE_PRODUCER_TESTS: "0" },
-        stdout: "pipe",
-        stderr: "pipe",
-      },
-    );
-    try {
-      const [output, errors] = await Promise.all([
-        new Response(child.stdout).text(),
-        new Response(child.stderr).text(),
-      ]);
-      expect(await child.exited, output.concat(errors)).toBe(0);
-      expect(errors).toContain("9 pass");
-      expect(errors).toContain("3 skip");
-      expect(errors).toContain("0 fail");
-    } finally {
-      child.kill();
-      await child.exited;
-    }
-  }, 30_000);
+    const nested = await budget
+      .child(location, 60_000)
+      .run(
+        [
+          process.execPath,
+          "test",
+          "./tests/c-threads-runtime.test.ts",
+          "./tests/c-threads-fixture.test.ts",
+        ],
+        {
+          cwd: join(scratch, location),
+          env: { ...process.env, C_THREAD_FIXTURE_DIR: "", C_THREADS_FIXTURE_PRODUCER_TESTS: "0" },
+          limitMs: 60_000,
+        },
+      );
+    expect(nested.exitCode, nested.stdout.concat(nested.stderr)).toBe(0);
+    expect(nested.stderr).toContain("10 pass");
+    expect(nested.stderr).toContain("3 skip");
+    expect(nested.stderr).toContain("0 fail");
+  }, 75_000);
 
   test(`C-thread browser and Safari packet inputs bundle from ${location}`, async () => {
     const packet: typeof import("./c-threads-packet.js") = await import(

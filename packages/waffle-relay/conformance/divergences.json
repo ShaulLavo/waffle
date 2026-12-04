@@ -10,6 +10,14 @@
       "enforcedFrom": "S3"
     },
     {
+      "row": "g1.wt.drain-expiry",
+      "server": "typescript",
+      "summary": "Drain expiry on WebTransport resets as a target reset and is logged as carrier loss",
+      "typescript": "the stream is reset on the wire with code 1 (target reset) and logged as carrier-loss with resetCode 3; the row records whether the admission was released, and a leaked one makes the graceful SIGTERM stop exit 1, as on WebSocket (g1.ws.drain-expiry)",
+      "native": "the stream is reset with code 3 and logged as drain-expired with resetCode 3, admission released (A3)",
+      "enforcedFrom": "S4"
+    },
+    {
       "row": "g1.ws.denial-log-destination-denied",
       "server": "typescript",
       "summary": "S2: a policy denial is logged as a close event",
@@ -118,7 +126,7 @@
       "row": "g5.wt.concurrency-64",
       "server": "typescript",
       "summary": "Only 63 streams fit beside the CONNECT stream on one WebTransport session",
-      "typescript": "with all 64 opens issued before any I/O, exactly one createBidirectionalStream rejects (the connection's 64 bidirectional streams include the CONNECT stream); the server refuses none and the 63 admitted streams complete intact",
+      "typescript": "with all 64 opens issued before any I/O, one createBidirectionalStream cannot be created (the connection's 64 bidirectional streams include the CONNECT stream): Chromium rejects it; Firefox keeps it waiting for stream credit, it never reaches the server, and it opens and completes after the other 63 end. The server refuses none and the 63 admitted streams complete intact",
       "native": "all 64 streams are created and admitted and complete their I/O on one session",
       "enforcedFrom": "S4"
     },

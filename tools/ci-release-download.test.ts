@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import { releaseCacheInventory } from "./ci-release-cache.ts";
 import { nativePrebuild, prebuildCachePath, seedNativePrebuild } from "./ci-native-prebuild.ts";
 import { expect, test } from "bun:test";
@@ -173,7 +174,7 @@ test("Node CLI consumes cached bytes without Bun and keeps machine-readable stdo
     const destination = join(cache, "output");
     const result = spawnSync(
       "node",
-      [new URL("./ci-release-download.ts", import.meta.url).pathname, url, destination],
+      [fileURLToPath(new URL("./ci-release-download.ts", import.meta.url)), url, destination],
       {
         env: { ...process.env, CI_RELEASE_CACHE: cache, GITHUB_ACTIONS: "true", GITHUB_TOKEN: "" },
         encoding: "utf8",
@@ -189,7 +190,7 @@ test("Node CLI consumes cached bytes without Bun and keeps machine-readable stdo
 test("CI without a token fails closed on a cold cache", () => {
   const result = spawnSync(
     "node",
-    [new URL("./ci-release-download.ts", import.meta.url).pathname, url, "/unused"],
+    [fileURLToPath(new URL("./ci-release-download.ts", import.meta.url)), url, "/unused"],
     {
       env: { ...process.env, CI_RELEASE_CACHE: "", GITHUB_ACTIONS: "true", GITHUB_TOKEN: "" },
       encoding: "utf8",
@@ -281,7 +282,7 @@ test("cache CLI does not request a save for an unchanged warm inventory", async 
   await scratch(async (cache) => {
     const initial = await releaseCacheInventory(cache);
     const output = join(cache, "output");
-    const script = new URL("./ci-release-cache.ts", import.meta.url).pathname;
+    const script = fileURLToPath(new URL("./ci-release-cache.ts", import.meta.url));
     const env = {
       ...process.env,
       CI_RELEASE_CACHE: cache,
@@ -335,7 +336,7 @@ test("bootstrap exposes bunx and can provision the same Bun version twice", asyn
       GITHUB_ACTIONS: "true",
       GITHUB_TOKEN: "",
     };
-    const script = new URL("./ci-bootstrap-tools.ts", import.meta.url).pathname;
+    const script = fileURLToPath(new URL("./ci-bootstrap-tools.ts", import.meta.url));
     for (let attempt = 0; attempt < 2; attempt++) {
       const install = spawnSync("node", [script], { env, encoding: "utf8" });
       expect(install.status, install.stderr).toBe(0);

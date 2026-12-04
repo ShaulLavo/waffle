@@ -463,6 +463,10 @@ test("a WebTransport refusal sends the reply and FIN before any STOP_SENDING", a
     16384,
     (code) => ({ code }),
   );
+  // A started sink writes as soon as it is called; a fresh one queues until it starts, which can
+  // hide a stop issued a microtask after the reply write began.
+  await tick();
   await transport.handoffHeader({ v: 1, ok: false, code: "destination-denied" }, () => {});
+  await tick();
   expect(order).toEqual(["reply", "fin"]);
 });

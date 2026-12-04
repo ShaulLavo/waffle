@@ -1,8 +1,9 @@
+import { fileURLToPath } from "node:url";
 import { expect, test } from "bun:test";
 
 test("thread random_get copies bounded native random bytes into ordinary and shared guest memory", async () => {
   const child = Bun.spawn(
-    ["bun", new URL("./threads-random-control.ts", import.meta.url).pathname],
+    ["bun", fileURLToPath(new URL("./threads-random-control.ts", import.meta.url))],
     {
       stdout: "pipe",
       stderr: "pipe",
