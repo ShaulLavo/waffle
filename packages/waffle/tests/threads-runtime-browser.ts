@@ -31,6 +31,7 @@ import {
   until,
 } from "./threads-runtime-regression-controls.js";
 import { RuntimeDescriptorCase } from "./threads-runtime-fd-browser.js";
+import { poisonMessageChannel } from "./fixtures/poison-message-channel.js";
 export type { RuntimeThreadCase } from "./threads-runtime-cases.js";
 
 /** A pipe read returns at most one writer's record, so read until the pipe has nothing queued. */
@@ -351,6 +352,7 @@ export async function runThreadsRuntime(
     return { fds, writer };
   }
 
+  const restoreMessageChannel = selected === "join" ? poisonMessageChannel() : undefined;
   try {
     recordCausal("runtime-start", { selected });
     const stock = stockThreadCase(selected);
@@ -610,6 +612,7 @@ export async function runThreadsRuntime(
       restore: () => {
         backingMemory = undefined;
         globalThis.Worker = NativeWorker;
+        restoreMessageChannel?.();
         allocator?.restore();
       },
     }).catch((cleanup: unknown) => {

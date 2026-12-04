@@ -1,3 +1,4 @@
+import { MessageChannelConstructor } from "../../proc/intrinsics/host.js";
 import { Errno, VfsErrnoError, type ErrnoCode } from "../errno.js";
 import type {
   MountManager,
@@ -67,6 +68,10 @@ export class VfsWorkerHostClient {
   private mountTable: readonly MountInfo[] = [];
   /** Called once when the kernel Worker is lost; the client is already fenced by then. */
   onFatal: ((error: Error) => void) | undefined;
+  /** Answers the kernel's release requests: `"release"` or `"decline"` for `workspace`. */
+  onReleaseRequest:
+    | ((workspace: string, expiresAt: number) => Promise<"release" | "decline">)
+    | undefined;
 
   private constructor(worker: Worker, ownsWorker: boolean) {
     this.worker = worker;
@@ -129,9 +134,22 @@ export class VfsWorkerHostClient {
       this.fail(new VfsOwnerLostError(data.message));
       return;
     }
+    if (data.type === "release-request") {
+      this.answerRelease(data.workspace, data.expiresAt, data.reply);
+      return;
+    }
     const listener = this.watchListeners.get(data.watchId);
     if (data.kind === "closed") this.watchListeners.delete(data.watchId);
     if (listener) isolate(() => listener(data));
+  }
+
+  private answerRelease(workspace: string, expiresAt: number, reply: MessagePort): void {
+    const answer =
+      this.onReleaseRequest?.(workspace, expiresAt) ?? Promise.resolve("decline" as const);
+    void answer.then((value) => {
+      reply.postMessage(value);
+      reply.close();
+    });
   }
 
   private rejectPending(error: Error): void {
@@ -501,7 +519,7 @@ export class VfsWorkerHostClient {
    */
   createViewPort(grants: RuntimeViewGrants): MessagePort {
     const root = grants.filesystem ? this.handleOf(grants.filesystem.root) : undefined;
-    const channel = new MessageChannel();
+    const channel = new MessageChannelConstructor();
     void this.call(
       {
         type: "viewPort",
