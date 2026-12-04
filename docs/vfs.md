@@ -21,6 +21,12 @@ a diskfs root, which stores file data in extents in the database `waffle-diskfs-
 OPFS directory named after the workspace. `"auto"` picks OPFS when
 `navigator.storage.getDirectory` exists, then IndexedDB, then memory.
 
+Persistent workspace IDs can be up to 1,024 UTF-8 bytes. This applies to the root's
+`filesystem.name` and to `workspace` on a diskfs mount. Waffle rejects longer IDs with
+`ENAMETOOLONG` before opening storage. The limit keeps each mount row small enough for a
+worker reply even when its path is at the filesystem limit. The catalog issues UUIDs as
+workspace IDs and stores display names separately.
+
 Every runtime also mounts tmpfs at `/run`, procfs at `/proc` and devfs at `/dev`. All tmpfs mounts
 in one runtime, including a memory root, share a 512 MiB budget. A write past it fails with
 `ENOSPC`.
@@ -34,10 +40,10 @@ the kernel worker's turn.
 of one mount. `..` stops at the root, and a path that would cross into another mount fails with
 `EXDEV`. Symlinks are followed inside the root by default. Two options tighten that:
 
-| Option             | Effect                                                                                                      |
-| ------------------ | ----------------------------------------------------------------------------------------------------------- |
+| Option             | Effect                                                                                                               |
+| ------------------ | -------------------------------------------------------------------------------------------------------------------- |
 | `absoluteSymlinks` | `"reject"` refuses a link whose target is absolute with `EACCES`. The default `"in-root"` resolves it from the root. |
-| `symlinks`         | `"reject"` refuses to traverse any link, anywhere in a path, with `ELOOP`, like Linux `RESOLVE_NO_SYMLINKS`.  |
+| `symlinks`         | `"reject"` refuses to traverse any link, anywhere in a path, with `ELOOP`, like Linux `RESOLVE_NO_SYMLINKS`.         |
 
 Under `symlinks: "reject"`, calls that act on a final link itself still work: `stat` with
 `follow: false`, `readlink`, `rename` and `unlink`.
