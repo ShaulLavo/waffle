@@ -5,7 +5,11 @@ import {
   initializeCommandExec,
   recordCommandTransferFailure,
 } from "./command-transfer.js";
-import { captureNativeReturn } from "./observation.js";
+import {
+  captureNativeReturn,
+  captureProcessObserver,
+  type ProcessObservation,
+} from "./observation.js";
 import { EXEC_COMPLETION_BYTES } from "./exec.js";
 import type { PipePublicationRegistryHandle } from "./pipes.js";
 import { allocateSharedControl } from "../memory/control.ts";
@@ -1093,6 +1097,41 @@ export class WorkerProcessClient {
       targets: [this.pid],
     });
     return true;
+  }
+  /**
+   * Select this process's terminal outcome and complete its bookkeeping, for an adapter whose
+   * process ends outside a runtime bootstrap. Once the outcome is published, the parent may reap
+   * and collect this incarnation at any point, even inside the selecting claim. This then returns
+   * the exit that was selected and sends nothing for the slot's next occupant. Callback
+   * failures still propagate, whatever their errno.
+   */
+  finish(result: Pick<ProcessExit, "kind" | "code">): ProcessExit {
+    let winner: ProcessExit;
+    try {
+      winner = claimOutcome(this.signals.outcome, result);
+    } catch (error) {
+      const selected = this.collectedOutcome(error);
+      this.retireAccesses();
+      return selected;
+    }
+    this.completeSelectedOutcome(winner);
+    return winner;
+  }
+  /** The selected exit of this collected incarnation, or the original error when it is not that. */
+  private collectedOutcome(error: unknown): ProcessExit {
+    const outcome = this.signals.outcome;
+    if (!isCollectedProcess(error) || !isInstance(outcome, OutcomeCell) || outcome.valid())
+      throw error;
+    // Observation authority outlives logical collection and still refuses a recycled row, so
+    // capturing it only on this path costs ordinary clients nothing.
+    let observed: ProcessObservation;
+    try {
+      observed = captureProcessObserver(this.options.transport).read();
+    } catch {
+      throw error;
+    }
+    if (observed.kind !== "selected") throw error;
+    return observed.result;
   }
   exit(code: number): void {
     claimOutcome(this.signals.outcome, { kind: "exited", code });
