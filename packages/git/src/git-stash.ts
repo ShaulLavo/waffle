@@ -96,10 +96,10 @@ async function push(context: GitContext, parsed: ReturnType<typeof options>) {
   await requireSafeNames(context);
   // Upstream's scan writes refreshed stats to the index; the push may still refuse a new path.
   const rows = await git.statusMatrix({ ...context, refresh: false });
-  const untracked =
-    parsed.flags.has("-u") || parsed.flags.has("--include-untracked")
-      ? rows.filter(([, head, , stage]) => head === 0 && stage === 0).map(([path]) => path)
-      : [];
+  const includeUntracked = parsed.flags.has("-u") || parsed.flags.has("--include-untracked");
+  const untracked = includeUntracked
+    ? rows.filter(([, head, , stage]) => head === 0 && stage === 0).map(([path]) => path)
+    : [];
   // Native `stash push -u` skips a reserved name and then deletes it with the other untracked
   // files, so the stash loses it. Refuse instead, before saving anything.
   requireNewPaths(context, untracked);
@@ -118,7 +118,7 @@ async function push(context: GitContext, parsed: ReturnType<typeof options>) {
     : `WIP on ${branch}: ${head.slice(0, 7)} ${subject}`;
   // The snapshot only reads `.git/index`, so a failed push leaves it, and every entry's racy
   // window, exactly as it was.
-  const oid = await snapshot(context, head, tracked, untracked, label);
+  const oid = await snapshot(context, head, tracked, includeUntracked ? untracked : undefined, label);
   await saveEntry(context, oid, label);
   await checkoutWorktree(context, { ref: head, noUpdateHead: true, force: true });
   for (const path of untracked) await context.fs.promises.unlink(`${context.dir}/${path}`);
@@ -136,7 +136,8 @@ async function snapshot(
   context: GitContext,
   head: string,
   tracked: git.StatusRow[],
-  untracked: string[],
+  /** The untracked files to save, with `-u`; even none give the stash its third parent. */
+  untracked: readonly string[] | undefined,
   message: string,
 ) {
   const author = await identity(context, "AUTHOR");
@@ -147,12 +148,14 @@ async function snapshot(
   const index = await commit([head], await writeTree(context, staged), "index on stash base");
   const autocrlf = await git.getConfig({ ...context, path: "core.autocrlf" });
   const work = new Map(staged);
-  for (const [filepath, , status] of tracked) {
-    if (status === 0) work.delete(filepath);
-    else work.set(filepath, await worktreeBlob(context, filepath, autocrlf));
+  for (const [filepath, inHead, status] of tracked) {
+    // Native lists the work tree's changes with `diff-index HEAD`, which skips a path missing
+    // from both HEAD and the work tree, so a staged new file deleted since keeps its staged blob.
+    if (status === 0 && inHead !== 0) work.delete(filepath);
+    else if (status !== 0) work.set(filepath, await worktreeBlob(context, filepath, autocrlf));
   }
   const parent = [head, index];
-  if (untracked.length) {
+  if (untracked) {
     const files = new Map<string, TreeFile>();
     for (const filepath of untracked)
       files.set(filepath, await worktreeBlob(context, filepath, autocrlf));

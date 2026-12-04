@@ -78,6 +78,7 @@ function state(dir: string, exit: number | null) {
     index: read("ls-files", "--stage"),
     stash: read("rev-parse", "-q", "--verify", "stash@{0}^{tree}"),
     head: read("rev-parse", "HEAD"),
+    parents: read("rev-list", "--no-walk", "--parents", "stash@{0}").split(" ").length,
   };
 }
 
@@ -289,6 +290,22 @@ const cases: Record<string, Case> = {
     },
     cwd: "d/sub",
     argv: ["checkout", "main"],
+  },
+  "stash push -u with no untracked files": {
+    setup(git, dir) {
+      base(git, dir);
+      write(dir, "f", "edited\n");
+    },
+    argv: ["stash", "push", "-u"],
+  },
+  "stash push with a staged new file deleted from the work tree": {
+    setup(git, dir) {
+      base(git, dir);
+      write(dir, "n/new", "new\n");
+      git("add", "n/new");
+      rmSync(join(dir, "n/new"));
+    },
+    argv: ["stash", "push"],
   },
   "stash push -u keeps the directory it runs in": {
     setup(git, dir) {
