@@ -11,12 +11,12 @@ import type { ExtentDisk } from "../../vfs/diskfs/disk.js";
 import { attachOpfsIoWorkerPort } from "../../vfs/diskfs/opfs-io-worker.js";
 import { Errno, VfsErrnoError } from "../../vfs/errno.js";
 import {
-  TakeoverCoordinator,
-  TakeoverDeclinedError,
+  DEFAULT_TAKEOVER_GRACE_MS,
   WORKSPACE_TAKEOVER_CHANNEL,
   broadcastCoordination,
 } from "../../vfs/ownership/takeover.js";
 import { VfsWorkerHostClient } from "../../vfs/worker/host-client.js";
+import type { KernelWorkerRequest } from "../../vfs/worker/protocol.js";
 import { createBrowserWorkspacesApi } from "../../workspaces.js";
 import { installFakeBrowserStorage } from "./fake-browser-storage.js";
 import { FakeOpfsDirectory } from "./fake-opfs.js";
@@ -47,8 +47,9 @@ class PageWorker {
   static readonly io: PageWorker[] = [];
   /** Fail each I/O Worker as soon as anything listens for its errors. */
   static failEarly = false;
-  static onUnansweredClose: (() => void) | undefined;
+  onUnansweredClose?: () => void;
   terminateCalls = 0;
+  commits = 0;
   onTerminate?: () => void;
   get terminated(): boolean {
     return this.terminateCalls !== 0;
@@ -70,12 +71,11 @@ class PageWorker {
   postMessage(message: { readonly type?: string; readonly port?: MessagePort }): void {
     if (message.type !== "attach-port" || !message.port) return;
     const engine = attachOpfsIoWorkerPort(message.port);
-    const onClose = PageWorker.onUnansweredClose;
-    if (!onClose) return;
     const handle = engine.handle.bind(engine);
     engine.handle = (request) => {
-      if (request.kind !== "close") return handle(request);
-      onClose();
+      if (request.kind === "publish-root") this.commits++;
+      if (request.kind !== "close" || !this.onUnansweredClose) return handle(request);
+      this.onUnansweredClose();
       return new Promise(() => {});
     };
   }
@@ -344,59 +344,158 @@ if (
   );
   process.exit(0);
 }
-async function requestTakeover(name: string, lock: string): Promise<string> {
+async function requestTakeover(workspace: string): Promise<string> {
   const channel = broadcastCoordination(WORKSPACE_TAKEOVER_CHANNEL);
   if (!channel) throw new Error("Missing workspace coordination channel");
-  const coordinator = new TakeoverCoordinator(channel);
+  const requestId = "close-timeout-probe";
+  const reply = Promise.withResolvers<string>();
+  const unsubscribe = channel.subscribe((message) => {
+    if (message.requestId !== requestId) return;
+    if (message.kind === "takeover-busy") reply.resolve(message.refusal);
+    if (message.kind === "takeover-released") reply.resolve("ok");
+  });
   try {
-    await coordinator.requestRelease(
-      name,
-      "close-timeout-probe",
-      async () => {
-        if (locks.held(lock)) throw new VfsErrnoError(Errno.EBUSY, "Workspace is held");
-      },
-      { graceMs: 3_500 },
-    );
-    return "ok";
-  } catch (error) {
-    if (error instanceof TakeoverDeclinedError) return error.reason;
-    throw error;
+    channel.postMessage({
+      kind: "takeover-request",
+      requestId,
+      requesterId: requestId,
+      volumeId: workspace,
+    });
+    return await reply.promise;
   } finally {
-    coordinator.close();
+    unsubscribe();
     channel.close();
   }
+}
+
+/** Let the I/O Worker receive the close before expiring its deadline. */
+function holdCloseDeadline() {
+  const set = globalThis.setTimeout;
+  const deadline = Promise.withResolvers<() => void>();
+  globalThis.setTimeout = new Proxy(set, {
+    apply(target, receiver, args) {
+      if (args[1] !== DEFAULT_TAKEOVER_GRACE_MS) return Reflect.apply(target, receiver, args);
+      const token = set(() => {}, 0);
+      clearTimeout(token);
+      deadline.resolve(args[0]);
+      return token;
+    },
+  });
+  return {
+    restore: () => {
+      globalThis.setTimeout = set;
+    },
+    expire: async () => (await deadline.promise)(),
+  };
 }
 
 async function probeUnansweredClose(operation: "unmount" | "dispose" | "takeover") {
   const name = `opfs-unanswered-close-${operation}`;
   const lock = `waffle-diskfs-lock-${name}`;
-  let closeRequests = 0;
-  PageWorker.onUnansweredClose = () => closeRequests++;
   const fs = new SharedFilesystem({ storage: "opfs", name, worker: "./kernel-worker.js" });
   await fs.ready();
-  // Remove support mounts so the named root can be unmounted by the page.
   const [root, ...support] = fs.mounts.list();
   for (const mount of support.reverse()) await fs.mounts.unmount(mount.id);
   const heldBefore = locks.held(lock);
-  const lost = Promise.withResolvers<string>();
-  fs.onOwnershipLost = () => lost.resolve("ok");
+  const lost = Promise.withResolvers<void>();
+  fs.onOwnershipLost = () => lost.resolve();
+  const io = PageWorker.io[0]!;
+  const received = Promise.withResolvers<void>();
+  io.onUnansweredClose = () => received.resolve();
+  const stopped = Promise.withResolvers<void>();
+  io.onTerminate = () => stopped.resolve();
   const close = {
     unmount: () => outcome(fs.mounts.unmount(root!.id)),
     dispose: () => outcome(fs.dispose()),
-    takeover: () => requestTakeover(name, lock),
+    takeover: () => requestTakeover(name),
   };
-  const result = await settled(close[operation](), 4_000);
-  if (operation === "takeover" && result === "flush-failed") await settled(lost.promise, 1_000);
-  const seen = {
-    result,
-    closeRequests,
-    heldBefore,
-    heldAfter: locks.held(lock),
-    ownerLost: fs.ownershipLost,
-    terminateCalls: PageWorker.io[0]?.terminateCalls,
-  };
-  if (!seen.heldAfter) await fs.dispose().catch(() => {});
-  return seen;
+  const clock = holdCloseDeadline();
+  try {
+    const closing = close[operation]();
+    await received.promise;
+    await clock.expire();
+    const result = await closing;
+    await stopped.promise;
+    if (operation === "takeover") await lost.promise;
+    return {
+      result,
+      heldBefore,
+      heldAfter: locks.held(lock),
+      ownerLost: fs.ownershipLost,
+      terminateCalls: io.terminateCalls,
+    };
+  } finally {
+    clock.restore();
+    await fs.dispose().catch(() => {});
+  }
+}
+
+async function probeDetachedClose() {
+  const healthy = "healthy-root";
+  const stuck = "detached-stuck";
+  const kernel = new (class extends Kernel {
+    override postMessage(message: KernelWorkerRequest): void {
+      if (message.type !== "init") return super.postMessage(message);
+      const mounts = message.config.mounts.concat({
+        at: "/stuck",
+        type: "diskfs",
+        workspace: stuck,
+        backend: "opfs",
+        createMountPoint: true,
+      });
+      super.postMessage({ ...message, config: { ...message.config, mounts } });
+    }
+  })();
+  const fs = new SharedFilesystem({
+    storage: "opfs",
+    name: healthy,
+    worker: () => kernel as unknown as Worker,
+  });
+  await fs.ready();
+  // Leave the acknowledged write pending until the test explicitly flushes it.
+  (Reflect.get(kernel.kernel, "unsubAutoSync") as () => void)();
+  const [healthyIo, stuckIo] = PageWorker.io;
+  if (!healthyIo || !stuckIo) throw new Error("Expected an I/O Worker for each workspace");
+  const root = await fs.root("/stuck");
+  const mount = fs.mounts.list().find(({ volume }) => volume === `diskfs:${stuck}`)!;
+  await fs.mounts.unmount(mount.id, { detach: true });
+  healthyIo.commits = 0;
+  const write = await fs.host.writeFile("/pending.txt", new TextEncoder().encode("kept"), {
+    durable: false,
+  });
+  const commitsBeforeClose = healthyIo.commits;
+  const lock = `waffle-diskfs-lock-${stuck}`;
+  const heldBefore = locks.held(lock);
+  const received = Promise.withResolvers<void>();
+  stuckIo.onUnansweredClose = () => received.resolve();
+  const stopped = Promise.withResolvers<void>();
+  stuckIo.onTerminate = () => stopped.resolve();
+  const clock = holdCloseDeadline();
+  try {
+    const closing = outcome(root.close());
+    await received.promise;
+    await clock.expire();
+    await closing;
+    await stopped.promise;
+    const flushed = await outcome(fs.flush());
+    const text = await fs.readText("/pending.txt").catch((error) => error.constructor.name);
+    return {
+      write,
+      commitsBeforeClose,
+      committed: healthyIo.commits > commitsBeforeClose,
+      flushed,
+      text,
+      heldBefore,
+      heldAfter: locks.held(lock),
+      healthyLeaseHeld: locks.held(`waffle-diskfs-lock-${healthy}`),
+      healthyWorkerRunning: !healthyIo.terminated,
+      ownerLost: fs.ownershipLost,
+      terminateCalls: stuckIo.terminateCalls,
+    };
+  } finally {
+    clock.restore();
+    await fs.dispose().catch(() => {});
+  }
 }
 
 switch (process.argv[2]) {
@@ -404,6 +503,9 @@ switch (process.argv[2]) {
   case "dispose":
   case "takeover":
     console.log(JSON.stringify(await probeUnansweredClose(process.argv[2])));
+    process.exit(0);
+  case "detached":
+    console.log(JSON.stringify(await probeDetachedClose()));
     process.exit(0);
 }
 

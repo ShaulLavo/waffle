@@ -347,7 +347,7 @@ test.each([
 );
 
 test.each([
-  ["unmount", "VfsOwnerLostError", true],
+  ["unmount", Errno.EIO, false],
   ["dispose", Errno.EIO, false],
   ["takeover", "flush-failed", true],
 ] as const)(
@@ -363,7 +363,6 @@ test.each([
     expect(await probe.exited).toBe(0);
     expect(JSON.parse(output)).toEqual({
       result,
-      closeRequests: 1,
       heldBefore: true,
       heldAfter: false,
       ownerLost,
@@ -372,6 +371,30 @@ test.each([
   },
   8_000,
 );
+
+test("a detached OPFS close timeout preserves an acknowledged write on a healthy workspace", async () => {
+  const script = fileURLToPath(new URL("./fixtures/opfs-backend-probe.ts", import.meta.url));
+  const probe = Bun.spawn([process.execPath, script, "detached"], {
+    stdout: "pipe",
+    stderr: "inherit",
+    signal: AbortSignal.timeout(4_000),
+  });
+  const output = await new Response(probe.stdout).text();
+  expect(await probe.exited).toBe(0);
+  expect(JSON.parse(output)).toEqual({
+    write: { durable: false },
+    commitsBeforeClose: 0,
+    committed: true,
+    flushed: "ok",
+    text: "kept",
+    heldBefore: true,
+    heldAfter: false,
+    healthyLeaseHeld: true,
+    healthyWorkerRunning: true,
+    ownerLost: false,
+    terminateCalls: 1,
+  });
+});
 
 test("an OPFS worker failure, early, mid-probe or late, ends only a root whose disk uses that worker", async () => {
   const script = fileURLToPath(new URL("./fixtures/opfs-backend-probe.ts", import.meta.url));

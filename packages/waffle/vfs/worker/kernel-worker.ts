@@ -922,14 +922,7 @@ export class VfsKernelWorkerHost {
     }
     return {
       disk,
-      close: () =>
-        close().finally(() => {
-          releaseLock?.();
-          const timeout = disk?.closeTimeoutError;
-          if (!timeout || !this.initialized) return;
-          if (!this.takeover) return this.reportOwnerLost(timeout.message);
-          void this.takeover.reportLossAfterClose(timeout.message);
-        }),
+      close: () => close().finally(releaseLock),
       abort: (error) => disk?.fail(error),
     };
   }

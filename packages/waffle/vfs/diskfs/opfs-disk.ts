@@ -74,12 +74,6 @@ export function configureRuntimeOpfsHandleBudget(maxTotalHandles: number): void 
   runtimeOpfsBudgetLocked = true;
 }
 
-class OpfsCloseTimeoutError extends VfsErrnoError {
-  constructor() {
-    super(Errno.EIO, "OPFS I/O worker close timed out");
-  }
-}
-
 export interface OpfsExtentDiskOptions {
   readonly port: MessagePort;
   readonly dirName: string;
@@ -160,10 +154,6 @@ export class OpfsExtentDisk implements ExtentDisk {
 
   get faulted(): boolean {
     return this._faulted;
-  }
-
-  get closeTimeoutError(): Error | undefined {
-    return this.lost instanceof OpfsCloseTimeoutError ? this.lost : undefined;
   }
 
   static async open(options: OpfsExtentDiskOptions): Promise<OpfsExtentDisk> {
@@ -384,7 +374,7 @@ export class OpfsExtentDisk implements ExtentDisk {
     if (this.closed) return;
     this.closed = true;
     const timer = setTimeout(
-      () => this.fail(new OpfsCloseTimeoutError()),
+      () => this.fail(new VfsErrnoError(Errno.EIO, "OPFS I/O worker close timed out")),
       DEFAULT_TAKEOVER_GRACE_MS,
     );
     try {
