@@ -32,10 +32,7 @@ interface DiskTarget {
  * only while the row is published: `workspaces.create` alone formats one. A removed or unknown
  * catalog id fails ENOENT. Only a named root volume outside the catalog is formatted on mount.
  */
-async function diskTarget(
-  workspace: string,
-  spec: KernelWorkerMountConfig,
-): Promise<DiskTarget> {
+async function diskTarget(workspace: string, spec: KernelWorkerMountConfig): Promise<DiskTarget> {
   const row = await readCatalogRow(workspace, { listFirst: !spec.catalog });
   if (row?.slots) throw new VfsErrnoError(Errno.ENOENT, `Workspace ${workspace} was removed`);
   if (row?.state === "draft") {
