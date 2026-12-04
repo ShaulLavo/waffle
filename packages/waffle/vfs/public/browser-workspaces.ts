@@ -11,10 +11,11 @@ import {
 import { workspaceDatabaseName } from "../diskfs/workspace-database.js";
 import { heldWorkspaceLocks, workspaceLockName } from "../diskfs/workspace-lock.js";
 import { Errno, VfsErrnoError } from "../errno.js";
-import type {
-  RemoveExtentContext,
-  RemovalSlotStates,
-  TombstoneRemovalBackend,
+import {
+  removalFinished,
+  type RemoveExtentContext,
+  type RemovalSlotStates,
+  type TombstoneRemovalBackend,
 } from "../ownership/removal.js";
 import {
   TakeoverCoordinator,
@@ -158,13 +159,17 @@ function probeWorkspaceFree(id: WorkspaceId): Promise<void> {
   );
 }
 
+/** Whether `row`'s removal published DELETED in both slots, so its database is gone. */
+const rowRemovalFinished = (row: CatalogRow): boolean =>
+  row.slots !== undefined && removalFinished(row.slots);
+
 /**
  * Fail UNSUPPORTED_FORMAT, before any slot is published, for a volume on a newer control schema,
  * leaving the row and its tombstone for a build that can read it. Once both slots read DELETED
  * the database is gone, so there is nothing left to read.
  */
 async function refuseNewerVolume(id: WorkspaceId, row: CatalogRow): Promise<void> {
-  if (row.slots?.every((slot) => slot === "deleted")) return;
+  if (rowRemovalFinished(row)) return;
   const { refuseNewerSchemaRemoval } = await import("./browser-workspace-disk.js");
   await refuseNewerSchemaRemoval(workspaceDatabaseName(id));
 }
@@ -240,14 +245,16 @@ function createCatalog(deleteTimeoutMs: number): WorkspaceCatalogStore & {
   };
   /**
    * Delete a draft's storage, then its row, under the workspace lock and from a row read there,
-   * so a removal sweep finishing the same draft can never write the row back once it is gone.
+   * so a removal sweep finishing the same draft can never write the row back once it is gone. A
+   * volume on a newer control schema fails UNSUPPORTED_FORMAT first, keeping its storage and row.
    */
   const deleteDraftRecord = async (id: WorkspaceId): Promise<void> => {
     const release = await lockWorkspace(id, { wait: true });
     try {
       const row = await get(id);
       if (!row) return;
-      if (!row.slots?.every((slot) => slot === "deleted")) {
+      await refuseNewerVolume(id, row);
+      if (!rowRemovalFinished(row)) {
         await deleteDatabaseBounded(workspaceDatabaseName(id), deleteTimeoutMs);
       }
       await transact("readwrite", (store) => store.delete(id));
