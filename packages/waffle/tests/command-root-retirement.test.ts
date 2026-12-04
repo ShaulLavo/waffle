@@ -173,19 +173,21 @@ test(
   async () => {
     const f = await fixture();
     // Count every reaction on the fault-teardown promise itself, whichever path reaches it. A
-    // foreign `constructor` makes `await` and `Promise.race` go through its own `then`, as
-    // `.catch` and `.finally` already do.
+    // foreign `constructor` makes `await` and `Promise.race` look `then` up, as `.catch` and
+    // `.finally` already do, so every one goes through the counting `then`.
     const { promise } = Reflect.get(f.owners(), "faultTeardown") as PromiseWithResolvers<unknown>;
-    const then = promise.then.bind(promise);
-    let reactions = 0;
     Object.defineProperty(promise, "constructor", { value: Object });
-    Object.defineProperty(promise, "then", {
-      value: (...args: Parameters<typeof then>) => {
-        reactions++;
-        return then(...args);
-      },
+    const nativeThen = Promise.prototype.then;
+    let reactions = 0;
+    Reflect.set(Promise.prototype, "then", function (this: Promise<unknown>, ...args: unknown[]) {
+      if (this === promise) reactions++;
+      return Reflect.apply(nativeThen, this, args);
     });
-    for (let i = 0; i < 4; i++) expect(await f.run()).toMatchObject({ kind: "exited", code: 0 });
+    try {
+      for (let i = 0; i < 4; i++) expect(await f.run()).toMatchObject({ kind: "exited", code: 0 });
+    } finally {
+      Reflect.set(Promise.prototype, "then", nativeThen);
+    }
     expect(reactions).toBe(0);
   },
   TIMEOUT,
