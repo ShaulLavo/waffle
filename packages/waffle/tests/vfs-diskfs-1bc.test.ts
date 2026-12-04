@@ -13,6 +13,7 @@ import {
   unpackPbn,
 } from "../vfs/diskfs/index.js";
 import { decodeRootRecord } from "../vfs/diskfs/root-record.js";
+import type { SelectVolumeRoot } from "../vfs/diskfs/disk.js";
 
 async function writePatternFile(
   root: Awaited<ReturnType<VfsEngine["openRoot"]>>,
@@ -646,6 +647,8 @@ describe("Diskfs Storage 1B & 1C: allocator reserve, bounded tracing GC, extent 
         write: (a: Parameters<FaultingMemoryDisk["write"]>[0], b: Uint8Array) =>
           baseDisk.write(a, b),
         readMeta: (s: 0 | 1, into: Uint8Array) => baseDisk.readMeta(s, into),
+        claimOwnership: () => baseDisk.claimOwnership(),
+        readVolumeHead: (select: SelectVolumeRoot) => baseDisk.readVolumeHead(select),
         publishRoot: (
           seq: bigint,
           s: 0 | 1,
