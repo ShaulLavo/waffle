@@ -1,5 +1,5 @@
-import { afterEach, expect, setDefaultTimeout, test } from "bun:test";
-import { existsSync, writeFileSync } from "node:fs";
+import { expect, setDefaultTimeout, test } from "bun:test";
+import { closeSync, existsSync, openSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -21,7 +21,7 @@ setDefaultTimeout(120_000);
 function testEnv(extra: Record<string, string | undefined> = {}) {
   return {
     ...process.env,
-    BROWSER_CONTROLS_STALL_OWNER: undefined,
+    BROWSER_CONTROLS_STALL_FIFO: undefined,
     WAFFLE_BROWSER_TIMEOUT: undefined,
     ...extra,
   };
@@ -121,73 +121,50 @@ test.skipIf(process.platform !== "linux")(
 
 const fixture = join(import.meta.dir, "browser-controls-process-fixture.ts");
 
-/** Releases a control waiting at its stall checkpoint. Idempotent; scratch may be gone. */
-function releaseStall(resultPath: string): void {
-  try {
-    writeFileSync(`${resultPath}.controls.json.stall-release`, "");
-  } catch {
-    // Without its scratch directory the control releases itself.
-  }
-}
-
-/** Stalls a test has not released yet; `afterEach` releases them even after a Bun timeout. */
-const unreleased = new Set<string>();
-afterEach(() => {
-  for (const resultPath of unreleased) releaseStall(resultPath);
-  unreleased.clear();
-});
-
 /**
  * Owns one control-process stall: holds the control at its checkpoint for `ms`, as a loaded host
- * would stall it, then releases it. The control waits on this test, not on a signal, so it can
- * never outlive it: `dispose` releases it on every exit path, `afterEach` after a timeout, and
- * the control releases itself once the test process or its scratch is gone.
+ * would stall it, then releases it. The control reads a pipe private to this stall until end of
+ * file, and this test holds its only write end (close-on-exec, so no child inherits it). Closing
+ * it releases this control and no other; if the test dies, the kernel closes it.
  */
 function ownStall(resultPath: string, ms: number) {
-  let disposed = false;
-  if (ms > 0) unreleased.add(resultPath);
+  if (ms <= 0) return { env: {}, held: Promise.resolve(), dispose() {} };
+  const pipe = `${resultPath}.stall-pipe`;
+  const made = Bun.spawnSync(["mkfifo", pipe]);
+  if (!made.success) throw new Error(`mkfifo failed: ${made.stderr.toString()}`);
+  // Opening read-write never blocks; this descriptor is the pipe's only writer.
+  let writer: number | undefined = openSync(pipe, "r+");
   const release = () => {
-    releaseStall(resultPath);
-    unreleased.delete(resultPath);
+    if (writer === undefined) return;
+    closeSync(writer);
+    writer = undefined;
   };
   const hold = async () => {
-    if (ms <= 0) return;
     const start = performance.now();
     while (!existsSync(`${resultPath}.controls.json.stalled-pid`)) {
-      if (disposed) return;
+      if (writer === undefined) return;
       if (performance.now() - start > childCapMs) throw new Error("Control process never stalled");
       await Bun.sleep(5);
     }
     await Bun.sleep(ms);
-    release();
   };
-  const held = hold();
+  const held = hold().finally(release);
   held.catch(() => {});
-  return {
-    held,
-    dispose() {
-      disposed = true;
-      if (ms > 0) release();
-    },
-  };
-}
-
-function stallEnv(stallMs: number): Record<string, string> {
-  return stallMs > 0 ? { BROWSER_CONTROLS_STALL_OWNER: String(process.pid) } : {};
+  return { env: { BROWSER_CONTROLS_STALL_FIFO: pipe }, held, dispose: release };
 }
 
 async function synthetic(root: string, mode: string, stallMs = 0) {
   const resultPath = join(root, "result.json");
+  const stall = ownStall(resultPath, stallMs);
   const child = Bun.spawn([process.execPath, fixture, "supervise", mode, resultPath], {
     env: testEnv({
       ...(mode === "native-diagnostics" ? { DEBUG: "pw:protocol", DEBUG_COLORS: "1" } : {}),
-      ...stallEnv(stallMs),
+      ...stall.env,
     }),
     timeout: childCapMs,
     stdout: "pipe",
     stderr: "pipe",
   });
-  const stall = ownStall(resultPath, stallMs);
   try {
     const [code, stdout, stderr] = await Promise.all([
       child.exited,
@@ -332,6 +309,7 @@ function expectStopped(pid: number): void {
 function orphanStderr(stallMs: number): Promise<void> {
   return temporary(async (root) => {
     const resultPath = join(root, "result.json");
+    const stall = ownStall(resultPath, stallMs);
     const child = Bun.spawn(
       [
         process.execPath,
@@ -347,14 +325,13 @@ function orphanStderr(stallMs: number): Promise<void> {
         env: testEnv({
           WAFFLE_BROWSER_PARENT: String(process.pid),
           STORAGE_SCRATCH_ROOT: root,
-          ...stallEnv(stallMs),
+          ...stall.env,
         }),
         timeout: childCapMs,
         stdout: "pipe",
         stderr: "pipe",
       },
     );
-    const stall = ownStall(resultPath, stallMs);
     try {
       const [code, stdout, stderr] = await Promise.all([
         child.exited,
