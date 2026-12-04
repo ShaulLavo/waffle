@@ -1133,7 +1133,9 @@ const racyHunks: SourceHunk[] = [
  * entries the new one conflicts with instead. Upstream inserted beside them, so `add d/x`, after
  * the tracked file `d` became a directory, kept both. `insert` takes the flag as `replace`, and
  * only the callers whose native counterpart passes it set it; upstream's `updateIndex`, like
- * native `update-index --add` without `--replace`, refuses.
+ * native `update-index --add` without `--replace`, refuses. Upstream's library `stash` apply
+ * refuses too, before it changes the work tree (see `stashApplyHunks`): native records such a
+ * path as a conflict, which upstream's apply cannot.
  */
 const replacingCallers: SourceHunk[] = (
   [
@@ -1170,14 +1172,6 @@ const replacingCallers: SourceHunk[] = (
     ],
     // A merge's clean entries: unpack_trees.
     [`index.insert({ filepath, oid: r.mergeResult.oid, stage: 0 });`, "stage: 0 }", "stage: 0, replace: true }"],
-    // Stash apply: unpack_trees. The managers entry bundles this one too.
-    [
-      `    stageUpdated.forEach(({ filepath, stats, oid }) => {
-      index.insert({ filepath, stats, oid });`,
-      "stats, oid });",
-      "stats, oid, replace: true });",
-      false,
-    ],
     // `reset -- <path>`: native update_index_from_diff.
     [
       `        if (oid) {
@@ -1191,6 +1185,33 @@ const replacingCallers: SourceHunk[] = (
   patched: pristine.replace(from, to),
   core,
 }));
+
+/**
+ * Upstream's library `stash` apply (`applyTreeChanges`) writes the work tree before it stages
+ * anything. A staged path that would be both a file and a directory, such as a stashed file `d`
+ * over a staged `d/x`, is refused first, so the work tree and index stay as they were. Native
+ * Git 2.56 keeps `d/x` staged, records `d~Stashed changes` at stage 3 and exits 1. The CLI's own
+ * `stash apply` does not use this path. The managers entry bundles it too.
+ */
+const stashApplyHunks: SourceHunk[] = [
+  {
+    pristine: `  // apply the changes to work dir
+  await acquireLock(gitdir, async () => {
+    for (const op of ops) {`,
+    patched: `  // Waffle: refuse a file/directory conflict in the index before the work tree changes. A
+  // deletion is queued without a stats key; a file the stash writes has one, null when absent.
+  const staged = stageUpdated.filter(update => 'stats' in update);
+  if (staged.length) {
+    await GitIndexManager.acquire({ fs, gitdir, cache: {} }, async index => {
+      for (const { filepath } of staged) index._replaceConflicts(filepath, false);
+    });
+  }
+
+  // apply the changes to work dir
+  await acquireLock(gitdir, async () => {
+    for (const op of ops) {`,
+  },
+];
 
 const fileDirectoryHunks: SourceHunk[] = [
   {
@@ -1269,7 +1290,7 @@ const fileDirectoryHunks: SourceHunk[] = [
 `,
   },
 ];
-const hunks = rawPathHunks.concat(racyHunks, fileDirectoryHunks, replacingCallers);
+const hunks = rawPathHunks.concat(racyHunks, fileDirectoryHunks, replacingCallers, stashApplyHunks);
 
 /** How often a hunk's pristine text appears in a file: once where it applies, else never. */
 function hunkCount(file: string, hunk: SourceHunk) {

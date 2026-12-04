@@ -50,7 +50,8 @@
       "Refuse packed-refs with EILSEQ when a record's name is not valid UTF-8",
       "Read a config variable with no '=' as boolean true",
       "Read .git/shallow in native fgets records and refuse one without an object ID",
-      "Remove the same-stage entries a new stage-0 index entry conflicts with as a file or a directory, only for callers that pass native ADD_CACHE_OK_TO_REPLACE"
+      "Remove the same-stage entries a new stage-0 index entry conflicts with as a file or a directory, only in add, checkout, merge, merge --abort and reset -- <path>, whose native counterparts pass ADD_CACHE_OK_TO_REPLACE",
+      "Refuse a file/directory index conflict in the library stash apply before it changes the work tree"
     ],
     "licenseSha256": "b916888fb16893c3a1df138543f994b96bb6892d74b6777c3a080d9cd2520c48"
   },

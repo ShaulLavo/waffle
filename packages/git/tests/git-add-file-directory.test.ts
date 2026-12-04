@@ -251,3 +251,37 @@ test("updateIndex refuses a path below a tracked file, as update-index --add doe
     rmSync(scratch, { recursive: true, force: true });
   }
 });
+
+/**
+ * Upstream's library `stash` apply stages what the stash's index commit staged. A stashed file
+ * `d` over a staged `d/x` is both a file and a directory: native Git 2.56 keeps `d/x`, records
+ * `d~Stashed changes` at stage 3 and exits 1. Upstream cannot record that conflict, so it refuses
+ * before it changes the work tree or the index.
+ */
+test("library stash apply refuses a stashed file over a staged directory and changes nothing", async () => {
+  const scratch = mkdtempSync(join(tmpdir(), "waffle-git-stash-apply-"));
+  try {
+    const native = nativeIn(scratch);
+    native("init", "-q", "-b", "main");
+    write(scratch, "f", "f\n");
+    native("add", "f");
+    native("commit", "-q", "-m", "base");
+    native("config", "user.name", "Adding");
+    native("config", "user.email", "adding@example.invalid");
+    write(scratch, "d", "d\n");
+    native("add", "d");
+    await git.stash({ fs: nodeGitFilesystem, dir: scratch, op: "push" });
+    write(scratch, "d/x", "x\n");
+    native("add", "d/x");
+    rmSync(join(scratch, "d"), { recursive: true });
+    const before = native("ls-files", "--stage");
+    await assert.rejects(git.stash({ fs: nodeGitFilesystem, dir: scratch, op: "apply" }), {
+      message: "'d' appears as both a file and as a directory",
+    });
+    assert.equal(native("ls-files", "--stage"), before);
+    assert.match(before, /\td\/x\n/u);
+    assert.equal(spawnSync("test", ["-e", join(scratch, "d")]).status, 1, "the work tree changed");
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
