@@ -779,6 +779,24 @@ const workspaceCases: readonly WorkspaceCase[] = [
     },
   },
   {
+    label: "refuses a volume whose control record is gone instead of restarting its epoch",
+    workspaces: 1,
+    backends: ["indexeddb"],
+    async run(open, _physical, workspace) {
+      const first = await open(0);
+      await first.writeFile("/kept.txt", "kept");
+      await first.dispose();
+      const name = workspace(0);
+      await writeDiskRecords(name, [], [EPOCH_KEY]);
+      await expectRefusedUnchanged(
+        open,
+        name,
+        [EPOCH_KEY, ...META_KEYS],
+        expectCorrupt("IndexedDB volume has superblock slots but no ownership control record"),
+      );
+    },
+  },
+  {
     label: "refuses a superblock slot that stores undefined instead of reformatting",
     workspaces: 1,
     backends: ["indexeddb"],
