@@ -6,6 +6,7 @@ import {
   ACCESS_EXEC,
   ACCESS_READ,
   ACCESS_WRITE,
+  assertUnsealedDirectory,
   checkInodeAccess,
   computeCreationAttributes,
 } from "./permissions.js";
@@ -93,6 +94,8 @@ export interface ResolvePolicy {
   readonly followFinal: boolean;
   readonly allowMissingLeaf: boolean;
   readonly createMissingDirsMode?: number;
+  readonly dryRunCreateDirs?: boolean;
+  readonly checkDirectoryComponents?: boolean;
   readonly confineToMount: boolean;
   readonly rejectDotDotEscape?: boolean;
   readonly allowMagicLinks: boolean;
@@ -375,6 +378,24 @@ export async function createFileInMissingParent(params: {
   const entryVersion = `${applied.entryVersion!}${compactLinkChainTag(params.linkChainTag)}`;
   return { inode: created, entryVersion };
 }
+/**
+ * Refuse a new directory `name` under `parent` the way the create would. The mount dry run and
+ * `mkdir -p` share it so the dry run never passes a parent the create then refuses. A removed
+ * directory (still reachable through a bind mount or an open handle) takes no new entries: ENOENT,
+ * checked before access as Linux `may_create` does.
+ */
+export function assertDirectoryCreatable(
+  caller: CallerContext,
+  parent: InodeRecord,
+  name: Uint8Array,
+  flags: MountFlags,
+): void {
+  validateEntryName(name);
+  if (parent.nlink === 0n) throw new VfsErrnoError(Errno.ENOENT, "Parent directory was removed");
+  checkInodeAccess(caller, parent, ACCESS_WRITE | ACCESS_EXEC, flags);
+  assertUnsealedDirectory(parent);
+}
+
 /** Create an intermediate directory during recursive `mkdir -p` walk. */
 export async function createIntermediateDirectory(params: {
   readonly mountId: MountId;
@@ -386,8 +407,7 @@ export async function createIntermediateDirectory(params: {
   readonly caller: CallerContext;
   readonly emitMutation: (event: MutationWatchEvent) => Promise<void>;
 }): Promise<{ readonly inode: InodeRecord; readonly entryVersion: string }> {
-  validateEntryName(params.name);
-  checkInodeAccess(params.caller, params.parent, ACCESS_WRITE | ACCESS_EXEC, params.flags);
+  assertDirectoryCreatable(params.caller, params.parent, params.name, params.flags);
   const attrs = computeCreationAttributes(params.caller, params.parent, params.mode, "directory");
   const applied = await params.driver.apply(params.caller, {
     kind: "create",

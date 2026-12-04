@@ -206,6 +206,7 @@ interface DiskfsInternals {
   btree: {
     getRaw(root: Ref, key: Uint8Array): Promise<unknown>;
     put(root: Ref, key: Uint8Array, value: Uint8Array): Promise<Ref>;
+    delete(root: Ref, key: Uint8Array): Promise<Ref>;
   };
   updatePendingNodeInPlace(...args: unknown[]): Ref;
   deleteInodeAndBlocks(ino: bigint): Promise<void>;
@@ -434,6 +435,120 @@ describe("diskfs reads racing a replacement", () => {
       await root.unlink("link");
       walked.release();
       expect(await lookup).toBeUndefined();
+    },
+    HANG_CAP_MS,
+  );
+});
+
+describe("diskfs reads during an op see the state before it", () => {
+  /** Committed `index` and `index.lock`, so the rename copies every page it changes. */
+  async function committedPair(): Promise<{
+    readonly driver: DiskfsDriver;
+    readonly root: Root;
+    readonly rootIno: bigint;
+    readonly oldIno: bigint;
+    readonly newIno: bigint;
+  }> {
+    const driver = await openDiskfs();
+    const root = await mountRoot(driver);
+    await writeBytes(root, "index", enc.encode("old"));
+    await writeBytes(root, "index.lock", enc.encode("new"));
+    await root.sync();
+    const [rootIno, oldIno, newIno] = await Promise.all(
+      [".", "index", "index.lock"].map(async (path) => (await root.stat(path)).ino),
+    );
+    return { driver, root, rootIno: rootIno!, oldIno: oldIno!, newIno: newIno! };
+  }
+
+  function lookupIno(driver: DiskfsDriver, dir: bigint, name: string) {
+    return driver.lookup(ROOT_CALLER, dir, enc.encode(name)).then((found) => found?.inode.ino);
+  }
+
+  test(
+    "a lookup that started inside an op that rolls back reads the roots from before it",
+    async () => {
+      const { driver, root, rootIno, oldIno } = await committedPair();
+      const { btree } = internals(driver);
+
+      // Fail the rename at its first delete, after its destination put changed the working tree.
+      const failing = gate();
+      const del = btree.delete.bind(btree);
+      let armed = true;
+      btree.delete = async (tree, key) => {
+        if (!armed) return del(tree, key);
+        armed = false;
+        await failing.pause();
+        throw new VfsErrnoError(Errno.EIO, "injected fault");
+      };
+      // Park the lookup at its entry read, holding whatever roots it captured.
+      const entryKey = encodeDirEntryKey(rootIno, enc.encode("index"));
+      const getRaw = btree.getRaw.bind(btree);
+      const parked = gate();
+      let parkLookup = false;
+      btree.getRaw = async (tree, key) => {
+        if (parkLookup && Buffer.from(key).equals(entryKey)) {
+          parkLookup = false;
+          await parked.pause();
+        }
+        return getRaw(tree, key);
+      };
+
+      const rename = root.rename("index.lock", "index").then(
+        () => "renamed",
+        (err: unknown) => errorLabel(err),
+      );
+      await failing.reached;
+      parkLookup = true;
+      const lookup = lookupIno(driver, rootIno, "index");
+      await parked.reached;
+      failing.release();
+      expect(await rename).toBe(`errno ${Errno.EIO}: injected fault`);
+      // A later op allocates again, reusing what the rollback gave back.
+      await writeBytes(root, "other", enc.encode("x".repeat(100)));
+      parked.release();
+
+      expect(await lookup).toBe(oldIno);
+      expect(dec.decode((await root.readFile("index")).bytes)).toBe("old");
+      expect(dec.decode((await root.readFile("index.lock")).bytes)).toBe("new");
+    },
+    HANG_CAP_MS,
+  );
+
+  test(
+    "reads during a rename see neither name moved, and an fd they open keeps the old file",
+    async () => {
+      const { driver, root, rootIno, oldIno, newIno } = await committedPair();
+      // Park the rename at its first delete, after its destination put changed the working tree.
+      const { btree } = internals(driver);
+      const del = btree.delete.bind(btree);
+      const parked = gate();
+      let armed = true;
+      btree.delete = async (tree, key) => {
+        if (armed) {
+          armed = false;
+          await parked.pause();
+        }
+        return del(tree, key);
+      };
+
+      const rename = root.rename("index.lock", "index");
+      await parked.reached;
+      expect(await lookupIno(driver, rootIno, "index")).toBe(oldIno);
+      expect(await lookupIno(driver, rootIno, "index.lock")).toBe(newIno);
+      const fd = await root.open("index", { access: "read" });
+      expect((await fd.stat()).ino).toBe(oldIno);
+      parked.release();
+      await rename;
+
+      expect(await lookupIno(driver, rootIno, "index")).toBe(newIno);
+      expect(await lookupIno(driver, rootIno, "index.lock")).toBeUndefined();
+      expect((await fd.stat()).nlink).toBe(0n);
+      expect(dec.decode(await readAll(fd))).toBe("old");
+      await fd.close();
+      await root.sync();
+      await expect(driver.getattr(ROOT_CALLER, oldIno)).rejects.toMatchObject({
+        errno: Errno.ENOENT,
+      });
     },
     HANG_CAP_MS,
   );

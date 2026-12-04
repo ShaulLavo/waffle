@@ -379,6 +379,8 @@ export class RootDirectories {
               }),
           });
       const bootstrap = { ...data, pipeRegistry: registry.handle() };
+      // An embedder's root reads its registry through `workerProcessPipeRegistry`.
+      if (guestControls) this.options.reservations.expose(bootstrap.pipeRegistry.buffer);
       const registered = !registry.isRevoked(state.pid);
       registry.registerProcess(state.pid);
       if (!registered) registeredRegistry = registry;
@@ -440,6 +442,8 @@ export class RootDirectories {
   rootControlGrant(pid: number): SharedControlGrant {
     const grant = this.#rootGrants.get(pid);
     if (!grant) throw new ProcessError(ProcessErrno.SRCH, "Root is not admitted");
+    // The embedder posts it to a Worker the runtime cannot stop on its own.
+    if (grant.kind === "bounded") this.options.reservations.expose(grant.state);
     return grant;
   }
   /** Trusted root launcher must enroll before its bootstrap post or graphics port transfer. */

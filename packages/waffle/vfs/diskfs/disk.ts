@@ -326,6 +326,15 @@ export class FaultingMemoryDisk implements ExtentDisk {
     this.durableMeta[slot] = new Uint8Array(bytes);
   }
 
+  /** Replace a durable block directly for root-record fault tests. */
+  overwriteDurableBlock(address: BlockAddress, bytes: Uint8Array): void {
+    const blocks = this.durableExtents.get(address.extent);
+    if (!blocks?.has(address.block)) {
+      throw new Error(`No durable block at e${address.extent}:${address.block}`);
+    }
+    blocks.set(address.block, new Uint8Array(bytes));
+  }
+
   /** Drop all unflushed writes and return a fresh reopenable view over the durable disk image. */
   cloneAfterCrash(options: { readonly readOnly?: boolean } = {}): FaultingMemoryDisk {
     const next = new FaultingMemoryDisk(options);
