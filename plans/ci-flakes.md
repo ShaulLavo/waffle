@@ -546,7 +546,17 @@ Ruled out so far:
   Worker, with the sender then blocked: 1,000 rounds idle and 6,000 rounds on two cores with
   CPU and disk load, no loss.
 - No local reproduction: the full suite at `--parallel=2` (also pinned to two cores), the file
-  alone 2,600 times and 3,900 times on one loaded core.
+  alone 2,600 times and 3,900 times on one loaded core. With the watchdog in place: six full
+  suites through the stall reporter on four pinned cores at `--parallel=2`, with the chromium
+  storage matrix and disk churn competing on the same cores, and the hung CI worker's exact
+  128-file sequence ten times in one isolated worker on three loaded cores. No hang, and the
+  watchdog never fired on a spawn that was making progress.
+- The owner thread cannot fault a blocked guest in the harness on its own: before this PR, an
+  owner error or `fault` message went to the page, which shares the blocked thread. That gap
+  now closes (see above), so a hang that recurs with an owner error fails at once with EIO.
 
 Still open: the cause. Next time CI hangs, the failure carries the watchdog record or the
-stall report; start there.
+stall report; start there. A PENDING record with no request delivered and a live owner points
+at MessagePort delivery to a freshly started owner Worker; CLAIMED points inside
+`serveSpawn`; a dead owner points at the Worker itself. If the record shows the request reached
+the owner and the lane went DONE, the client missed its wake.
