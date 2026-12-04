@@ -745,7 +745,26 @@ async function seedStraySuperblock(workspace: string): Promise<void> {
   await writeDiskRecords(workspace, [[["meta", 0, "stray"], stored!.value]], META_KEYS);
 }
 
+/** Leave only that stray superblock: every other record, the blocks included, is gone. */
+async function seedLoneStraySuperblock(workspace: string): Promise<void> {
+  await seedStraySuperblock(workspace);
+  const db = await openDiskDatabase(workspace);
+  const keys = await new Promise<IDBValidKey[]>((resolve, reject) => {
+    const req = db.transaction("disk", "readonly").objectStore("disk").getAllKeys();
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  }).finally(() => db.close());
+  const stray = JSON.stringify(["meta", 0, "stray"]);
+  await writeDiskRecords(
+    workspace,
+    [],
+    keys.filter((key) => JSON.stringify(key) !== stray),
+  );
+}
+
 const SLOTLESS_BLOCKS = "IndexedDB volume has blocks but no superblock slots";
+const RECORD_WITHOUT_CONTROL =
+  "IndexedDB volume has a record but no ownership control record or superblock slots";
 
 /**
  * Damage a mount must report as an I/O error, never as a newer format or an empty volume. Each
@@ -779,7 +798,18 @@ function controlRecordDamageCases(): readonly WorkspaceCase[] {
       "Root record version 2 under a version 1 superblock",
       future,
     ],
-    ["a superblock at a key extending slot 0", seedStraySuperblock, SLOTLESS_BLOCKS, undefined],
+    [
+      "a superblock at a key extending slot 0",
+      seedStraySuperblock,
+      RECORD_WITHOUT_CONTROL,
+      undefined,
+    ],
+    [
+      "a lone superblock at a key extending slot 0",
+      seedLoneStraySuperblock,
+      RECORD_WITHOUT_CONTROL,
+      undefined,
+    ],
   ];
   return table.map(([what, damage, message, control]) => ({
     label: control

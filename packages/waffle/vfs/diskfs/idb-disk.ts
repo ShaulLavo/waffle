@@ -110,23 +110,20 @@ function newerControlSchema(stored: StoredRecord | undefined): string | undefine
 }
 
 /**
- * Run `done` unless the store holds a block; what `done` throws aborts the transaction. Blocks
- * left without either superblock slot are damage when the control record is missing or newer
- * than this build. Under a version 1 record they are a first format that crashed before
- * publishing, which formats again.
+ * Run `done` unless the store holds a key in `range`, the whole store when undefined; a surviving
+ * key fails with CORRUPT_DISK `message`. What `done` throws aborts the transaction.
  */
-function refuseSlotlessBlocks(
+function refuseSurvivingKeys(
   store: IDBObjectStore,
+  range: IDBKeyRange | undefined,
+  message: string,
   abortWith: (err: Error) => void,
   done: () => void,
 ): void {
-  // Every block key sorts between ["block"] and ["block", []]: arrays sort after numbers.
-  const blockKeys = store.getAllKeys(IDBKeyRange.bound(["block"], ["block", []]), 1);
-  blockKeys.onsuccess = () => {
-    if (blockKeys.result.length > 0) {
-      abortWith(
-        new CorruptDiskError("CORRUPT_DISK", "IndexedDB volume has blocks but no superblock slots"),
-      );
+  const keys = store.getAllKeys(range, 1);
+  keys.onsuccess = () => {
+    if (keys.result.length > 0) {
+      abortWith(new CorruptDiskError("CORRUPT_DISK", message));
       return;
     }
     try {
@@ -135,6 +132,26 @@ function refuseSlotlessBlocks(
       abortWith(error instanceof Error ? error : new Error(String(error)));
     }
   };
+}
+
+/**
+ * Blocks left without either superblock slot under a newer control schema are damage. Under a
+ * version 1 record they are a first format that crashed before publishing, which formats again.
+ */
+function refuseSlotlessBlocks(
+  store: IDBObjectStore,
+  abortWith: (err: Error) => void,
+  done: () => void,
+): void {
+  // Every block key sorts between ["block"] and ["block", []]: arrays sort after numbers.
+  const blocks = IDBKeyRange.bound(["block"], ["block", []]);
+  refuseSurvivingKeys(
+    store,
+    blocks,
+    "IndexedDB volume has blocks but no superblock slots",
+    abortWith,
+    done,
+  );
 }
 
 function abortReason(signal: AbortSignal, fallback: string): Error {
@@ -652,8 +669,9 @@ type MetaRecords = readonly [StoredRecord | undefined, StoredRecord | undefined]
 /**
  * The stored control record and both superblock slots, by key presence: `get` cannot tell an
  * absent key from a stored `undefined`. Every write follows a claim, which stores the control
- * record first, so slots or blocks without one are a lost record, never an empty volume to format.
- * A volume opened without `create` must have one. What `done` throws aborts the transaction.
+ * record first, so slots or any other record without one are a lost record, never an empty volume
+ * to format. Only a store with no record at all is absent without `create`, or formats with it.
+ * What `done` throws aborts the transaction.
  */
 function readControlRecord(
   store: IDBObjectStore,
@@ -670,8 +688,11 @@ function readControlRecord(
       return;
     }
     if (slots[0] || slots[1]) throw lostControlRecord();
-    if (!create) throw new VfsErrnoError(Errno.ENOENT, "IndexedDB workspace does not exist");
-    refuseSlotlessBlocks(store, abortWith, () => done(undefined, slots));
+    // Only a store with no record at all is a volume never claimed: absent, or one to format.
+    refuseSurvivingKeys(store, undefined, RECORD_WITHOUT_CONTROL, abortWith, () => {
+      if (!create) throw new VfsErrnoError(Errno.ENOENT, "IndexedDB workspace does not exist");
+      done(undefined, slots);
+    });
   });
 }
 
@@ -777,6 +798,9 @@ function requestControlRow(store: IDBObjectStore): IDBRequest {
  * Superblock slots without a control record: every root publish runs under a claimed epoch, so
  * the record is gone, and claiming epoch 1 again would let an earlier owner's writes through.
  */
+const RECORD_WITHOUT_CONTROL =
+  "IndexedDB volume has a record but no ownership control record or superblock slots";
+
 function lostControlRecord(): CorruptDiskError {
   return new CorruptDiskError(
     "CORRUPT_DISK",
