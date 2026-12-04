@@ -2,13 +2,16 @@ import * as git from "#isomorphic-git";
 import type { GitFilesystem, GitInvocation } from "./git-types";
 import {
   absolute,
+  advice,
   arity,
+  directoryOperands,
   findGitdir,
   GitFailure,
   options,
   output,
   pathspec,
   selected,
+  selectedRow,
   porcelain,
   requireNoLeadingSymlink,
   workingDirectory,
@@ -20,7 +23,15 @@ import { gitMerge } from "./git-merge";
 import { requireNewPaths, requireSafeNames } from "./git-names";
 import { gitStash } from "./git-stash";
 import { checkConversions, commandFilesystem } from "./git-convert";
-import { conflictStatus, heldFiles, stagePaths, withIndexLock } from "./git-index";
+import {
+  conflictStatus,
+  gitlink,
+  heldFiles,
+  stagePaths,
+  warn,
+  withIndexLock,
+  type StoredBlob,
+} from "./git-index";
 import { gitRevParse } from "./git-revision";
 
 export async function runGit(fs: GitFilesystem, invocation: GitInvocation): Promise<number> {
@@ -144,7 +155,8 @@ async function gitAdd(context: GitContext, args: readonly string[]) {
     specs.push(spec);
   }
   const force = flags.has("-f") || flags.has("--force");
-  return withIndexLock(context, () => addPaths(context, specs, update, force));
+  const exact = directoryOperands(paths, specs);
+  return withIndexLock(context, () => addPaths(context, specs, exact, update, force));
 }
 
 /**
@@ -168,7 +180,13 @@ async function requireDirectoryOperand(context: GitContext, spec: string, path: 
  * ignored one is listed, the rest staged, and the command exits 1 once staging succeeded; a
  * staging failure after the list still exits 128.
  */
-async function addPaths(context: GitContext, specs: string[], update: boolean, force: boolean) {
+async function addPaths(
+  context: GitContext,
+  specs: string[],
+  exact: ReadonlySet<string>,
+  update: boolean,
+  force: boolean,
+) {
   await requireSafeNames(context);
   // Upstream's scan writes refreshed stats to the index; `add` may still refuse a new path. Like
   // native `ie_match_stat`, a file whose stats match its stage-0 entry outside the racy window is
@@ -185,7 +203,7 @@ async function addPaths(context: GitContext, specs: string[], update: boolean, f
   const chosen = rows.filter(
     ([filepath, head, , stage]) =>
       !ignored.has(filepath) &&
-      selected(filepath, specs) &&
+      selectedRow(filepath, specs, exact) &&
       !(update && head === 0 && stage === 0),
   );
   // An unmerged path has no stage-0 entry to match, so adding it always resolves it.
@@ -200,15 +218,60 @@ async function addPaths(context: GitContext, specs: string[], update: boolean, f
   const tracked = paths(added.filter(([, , , stage]) => stage !== 0));
   const created = paths(added.filter(([, , , stage]) => stage === 0));
   const removed = chosen.filter(([, , work]) => work === 0).map(([filepath]) => filepath);
-  requireNewPaths(context, tracked.concat(created));
+  // An embedded repository is a new path `sub/`, whose name is `sub`.
+  requireNewPaths(context, tracked.concat(created.map((path) => path.replace(/\/$/u, ""))));
   await checkConversions(context.fs, tracked);
   const beforeCreated = async () => {
     if (refused.length) await listIgnored(context, refused);
-    await checkConversions(context.fs, created);
+    return await addCreated(context, created);
   };
   await stagePaths(context, { tracked, created, removed }, beforeCreated);
   return refused.length ? 1 : 0;
 }
+
+/**
+ * Native `add_files` over the new paths, in order: `core.safecrlf` judges each file, and an
+ * embedded repository (`sub/`) becomes a gitlink to its HEAD commit, then is warned about, with
+ * `advice.addEmbeddedRepo`'s hint once per command. One without a commit stops the command.
+ */
+async function addCreated(context: GitContext, created: readonly string[]) {
+  const gitlinks: StoredBlob[] = [];
+  for (const path of created) {
+    if (!path.endsWith("/")) {
+      await checkConversions(context.fs, [path]);
+      continue;
+    }
+    const name = path.slice(0, -1);
+    const entry = await gitlink(context, name);
+    if (!entry) throw new GitFailure(unborn(path), 128, true);
+    const hint = gitlinks.length ? "" : await advice(context, "addEmbeddedRepo", embedded(name));
+    await warn(context, `warning: adding embedded git repository: ${name}\n${hint}`);
+    gitlinks.push(entry);
+  }
+  return gitlinks;
+}
+
+const unborn = (path: string) =>
+  `error: '${path}' does not have a commit checked out\n` +
+  `error: unable to index file '${path}'\nfatal: adding files failed\n`;
+
+/** Native `embedded_advice` (builtin/add.c). */
+const embedded = (name: string) =>
+  [
+    "You've added another git repository inside your current repository.",
+    "Clones of the outer repository will not contain the contents of",
+    "the embedded repository and will not know how to obtain it.",
+    "If you meant to add a submodule, use:",
+    "",
+    `\tgit submodule add <url> ${name}`,
+    "",
+    "If you added this path by mistake, you can remove it from the",
+    "index with:",
+    "",
+    `\tgit rm --cached ${name}`,
+    "",
+    'See "git help submodule" for more information.',
+  ].join("\n");
 
 /** Native `add_files`' list of ignored operands, printed before it stages the others. */
 async function listIgnored(context: GitContext, paths: readonly string[]) {
@@ -261,9 +324,13 @@ async function ignoredOperand(
 ) {
   if (ignored.has(spec)) return true;
   if (spec === "." || rows.some(([path]) => selected(path, [spec]))) return false;
-  if ((await present(context, spec)) && (await git.isIgnored({ ...context, filepath: spec })))
-    return true;
-  throw new GitFailure(`pathspec '${spec}' did not match any files`);
+  const missing = new GitFailure(`pathspec '${spec}' did not match any files`);
+  if (!(await present(context, spec))) throw missing;
+  // Native's walk never enters an embedded repository (`sub/`), so a path inside it is neither
+  // matched nor ignored, but it exists, so naming it is no error either.
+  if (rows.some(([path]) => path.endsWith("/") && spec.startsWith(path))) return false;
+  if (await git.isIgnored({ ...context, filepath: spec })) return true;
+  throw missing;
 }
 
 async function present(context: GitContext, spec: string) {
@@ -284,12 +351,13 @@ async function gitStatus(context: GitContext, args: readonly string[]) {
   if (parsed.named.has("--untracked-files") && parsed.named.get("--untracked-files") !== "all")
     throw new GitFailure("only --untracked-files=all is supported", 129);
   const specs = await Promise.all(parsed.paths.map((path) => pathspec(context, path)));
+  const exact = directoryOperands(parsed.paths, specs);
   await requireSafeNames(context);
   const rows = await git.statusMatrix(context);
   await output(
     context,
     porcelain(
-      rows.filter(([path]) => selected(path, specs)),
+      rows.filter(([path]) => selectedRow(path, specs, exact)),
       await conflictStatus(context),
     ),
   );

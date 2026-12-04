@@ -726,6 +726,117 @@ function parseBuffer(buffer) {
       .filter(path => join(dir, path) !== join(gitdir))`,
   },
   {
+    // The work-tree walker entered every directory, a repository of its own included, so its
+    // files read as the outer repository's: `status` listed them, `add` staged them as regular
+    // files, and `stash push -u` saved them into the outer stash and deleted them. Native
+    // `treat_directory` (dir.c) enters a directory the index has entries under; any other
+    // directory holding a repository is one untracked entry that no command enters.
+    pristine: `class GitWalkerFs {`,
+    patched: `// Waffle: native is_nonbare_repository_dir (setup.c): whether the directory
+// \`path\` holds a repository of its own, as a \`.git\` directory is_git_directory accepts,
+// a \`.git\` file naming one, or a \`.git\` file that cannot be read.
+const nestedRepository = async (fs, path) => {
+  const dotgit = \`\${path}/.git\`;
+  const stats = await fs.lstat(dotgit);
+  if (!stats) return false
+  if (stats.isDirectory()) return gitDirectory(fs, dotgit)
+  const text = await fs.read(dotgit, 'utf8');
+  if (text === null) return true
+  if (!text.startsWith('gitdir: ')) return false
+  const named = text.slice('gitdir: '.length).replace(/[\\t\\n\\v\\f\\r ]+$/, '');
+  if (!named) return false
+  return gitDirectory(fs, named.startsWith('/') ? named : join(path, named))
+};
+
+// Waffle: native is_git_directory: a valid HEAD, then \`objects\` and \`refs\` in the common
+// directory, which \`commondir\` names when it exists.
+const gitDirectory = async (fs, dir) => {
+  if (!(await validHead(fs, \`\${dir}/HEAD\`))) return false
+  const common = await fs.read(\`\${dir}/commondir\`, 'utf8');
+  let base = dir;
+  if (common !== null) {
+    const named = common.replace(/[\\n\\r]+$/, '');
+    base = named.startsWith('/') ? named : join(dir, named);
+  }
+  return (await fs.exists(\`\${base}/objects\`)) && (await fs.exists(\`\${base}/refs\`))
+};
+
+// Waffle: native validate_headref: a link to \`refs/\`, \`ref:\` and a name under \`refs/\`, or an
+// object ID, read from the first 255 bytes.
+const validHead = async (fs, path) => {
+  const stats = await fs.lstat(path);
+  if (!stats) return false
+  if (stats.isSymbolicLink()) {
+    const target = await fs.readlink(path);
+    return target !== null && target.toString().startsWith('refs/')
+  }
+  const text = await fs.read(path, 'utf8');
+  if (text === null) return false
+  const head = text.slice(0, 255);
+  if (head.startsWith('ref:') && head.slice(4).replace(/^[\\t\\n\\r ]+/, '').startsWith('refs/')) {
+    return true
+  }
+  return /^[0-9a-fA-F]{40}/.test(head)
+};
+
+class GitWalkerFs {`,
+  },
+  {
+    pristine: `  async readdir(entry) {
+    if ((await entry.type()) !== 'tree') return null
+    const filepath = entry._fullpath;
+`,
+    patched: `  // Waffle: the directories the index has entries under, read once per walk.
+  async _indexDirectories() {
+    const { fs, gitdir, cache } = this;
+    this._directories ??= GitIndexManager.acquire({ fs, gitdir, cache }, async index => {
+      const directories = new Set();
+      for (const path of index.entriesMap.keys()) {
+        let end = path.lastIndexOf('/');
+        while (end > 0 && !directories.has(path.slice(0, end))) {
+          directories.add(path.slice(0, end));
+          end = path.lastIndexOf('/', end - 1);
+        }
+      }
+      return directories
+    });
+    return this._directories
+  }
+
+  async readdir(entry) {
+    if ((await entry.type()) !== 'tree') return null
+    const filepath = entry._fullpath;
+    // Waffle: native treat_directory. A directory the index has nothing under that holds a
+    // repository of its own is one untracked entry, which no walk enters.
+    if (filepath !== '.' && !(await this._indexDirectories()).has(filepath)) {
+      if (await nestedRepository(this.fs, join(this.dir, filepath))) {
+        entry._nested = true;
+        return null
+      }
+    }
+`,
+  },
+  {
+    // An untracked repository is one row, named with its '/' as native lists it, so `status`
+    // prints `?? sub/`, `add` stages a gitlink and `stash push -u` leaves it.
+    pristine: `        // Late filter against file names
+        if (filter) {
+          if (!filter(filepath)) return
+        }
+
+        const [headType, workdirType, stageType] = await Promise.all([`,
+    patched: `        // Late filter against file names
+        if (filter) {
+          if (!filter(filepath)) return
+        }
+
+        // Waffle: an untracked repository inside the work tree; see GitWalkerFs#readdir.
+        if (!head && !stage && workdir?._nested) return [\`\${filepath}/\`, 0, 2, 0]
+
+        const [headType, workdirType, stageType] = await Promise.all([`,
+    core: true,
+  },
+  {
     // The tree parser's reserved-name rule (native verify_path with protectNTFS and protectHFS)
     // was inline, so nothing could check an index or work-tree path against it, and Waffle
     // staged names such as `.GIT/x` or `git~1` that it then could not read back from its own

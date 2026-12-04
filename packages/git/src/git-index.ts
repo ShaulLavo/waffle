@@ -1,7 +1,7 @@
 import * as git from "#isomorphic-git";
 import { GitIndexManager } from "#isomorphic-git/managers";
 import { FileSystem } from "#isomorphic-git/models";
-import { GitFailure, output, type GitContext } from "./git-context";
+import { findGitdir, GitFailure, output, text, type GitContext } from "./git-context";
 import type { GitStat } from "./git-types";
 
 /** Read upstream's parsed conflict stages rather than infer them from worktree text. */
@@ -169,32 +169,73 @@ const STAGE_BYTES = 4 << 20;
 export async function stagePaths(
   context: GitContext,
   { tracked, created, removed }: StagedPaths,
-  /** Runs once the tracked files are stored, before any new file is read. */
-  beforeCreated: () => Promise<void>,
+  /**
+   * Runs once the tracked files are stored, before any new file is read, and gives the gitlinks
+   * of the new paths that are embedded repositories (`sub/`).
+   */
+  beforeCreated: () => Promise<readonly StoredBlob[]>,
 ) {
-  if (!tracked.length && !created.length && !removed.length) return beforeCreated();
+  if (!tracked.length && !created.length && !removed.length) {
+    await beforeCreated();
+    return;
+  }
   const files = new FileSystem(context.fs);
   const autocrlf = await git.getConfig({ ...context, path: "core.autocrlf" });
+  const createdFiles = created.filter((path) => !path.endsWith("/"));
   await GitIndexManager.acquire(
     { fs: files, gitdir: context.gitdir, cache: context.cache },
     async (index) => {
       const stored = await storeBlobs(context, files, tracked, autocrlf);
-      await beforeCreated();
-      for (const blob of stored.concat(await storeBlobs(context, files, created, autocrlf)))
-        index.insert(blob);
+      const gitlinks = await beforeCreated();
+      const blobs = await storeBlobs(context, files, createdFiles, autocrlf);
+      for (const blob of stored.concat(blobs, gitlinks)) index.insert(blob);
       for (const filepath of removed) if (index.has({ filepath })) index.delete({ filepath });
     },
   );
 }
 
-/** What `add` stages: changed tracked files, then new ones, and the paths it removes. */
+/**
+ * What `add` stages: changed tracked files, then new ones, and the paths it removes. A new path
+ * ending in `/` is an embedded repository, which `beforeCreated` stages as a gitlink.
+ */
 interface StagedPaths {
   readonly tracked: readonly string[];
   readonly created: readonly string[];
   readonly removed: readonly string[];
 }
 
-interface StoredBlob {
+/**
+ * Native `index_path` for an embedded repository (object-file.c): the gitlink entry for `path`,
+ * without its trailing `/`, naming the commit its HEAD resolves to, which
+ * `repo_resolve_gitlink_ref` reads as a loose or packed ref. A HEAD without a commit gives none.
+ */
+export async function gitlink(context: GitContext, path: string): Promise<StoredBlob | undefined> {
+  const dir = `${context.dir}/${path}`;
+  const gitdir = await findGitdir(context.fs, dir).catch(() => undefined);
+  if (gitdir === undefined) return undefined;
+  const head = await text(context.fs, `${gitdir}/HEAD`).catch(() => "");
+  const ref = /^ref:\s*(\S+)/u.exec(head)?.[1];
+  const oid = ref
+    ? await git
+        .resolveRef({ fs: context.fs, gitdir: await commonDir(context, gitdir), ref })
+        .catch(() => undefined)
+    : /^[0-9a-fA-F]{40}/u.exec(head)?.[0].toLowerCase();
+  if (oid === undefined) return undefined;
+  const stats = await new FileSystem(context.fs).lstat(dir);
+  // The directory's own stats, as native `fill_stat_cache_info` records, with the gitlink mode.
+  const entry: GitStat = Object.assign(Object.create(stats) as GitStat, { mode: 0o160000 });
+  return { filepath: path, stats: entry, oid };
+}
+
+/** A linked work tree's `commondir` names the directory holding the refs, as native reads it. */
+async function commonDir(context: GitContext, gitdir: string) {
+  const named = await text(context.fs, `${gitdir}/commondir`).catch(() => undefined);
+  const path = named?.replace(/[\r\n]+$/u, "");
+  if (!path) return gitdir;
+  return path.startsWith("/") ? path : `${gitdir}/${path}`;
+}
+
+export interface StoredBlob {
   readonly filepath: string;
   readonly stats: GitStat;
   readonly oid: string;

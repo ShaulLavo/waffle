@@ -201,6 +201,21 @@ export function selected(path: string, specs: readonly string[]) {
   );
 }
 
+/**
+ * Whether the pathspecs select a status row. Native `treat_directory` skips an embedded
+ * repository's row (`sub/`) when its best match is a pathspec leading into it (`sub/t`), which
+ * ranks above `sub` or `.`; only an operand written as `sub/`, in `exact`, names it exactly.
+ */
+export function selectedRow(path: string, specs: readonly string[], exact: ReadonlySet<string>) {
+  if (!path.endsWith("/") || exact.has(path)) return selected(path, specs);
+  return selected(path, specs) && !specs.some((spec) => spec.startsWith(path));
+}
+
+/** The operands written with a trailing `/`, as `selectedRow` takes them. */
+export function directoryOperands(paths: readonly string[], specs: readonly string[]) {
+  return new Set(specs.filter((_, at) => paths[at]!.endsWith("/")).map((spec) => `${spec}/`));
+}
+
 export async function text(fs: GitFilesystem, path: string): Promise<string> {
   const contents = await fs.promises.readFile(path, "utf8");
   return typeof contents === "string" ? contents : new TextDecoder().decode(contents);
