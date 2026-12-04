@@ -87,26 +87,35 @@ const MEMBER_SLOTS = 3;
 const now = () => performance.now();
 const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
-/** When this page queried its locks. Only the owner's exit checks query here. */
-const queries: number[] = [];
-const nativeQuery = LockManager.prototype.query;
-navigator.locks.query = function (this: LockManager) {
-  queries.push(now());
-  return nativeQuery.call(this);
-};
-
 /**
- * Yields until the owner's backstop re-read an unproven exit released at `since`, and that check
- * settled, or the owner counted the exit unprovable and stopped checking: an unproven run is
- * judged only after the check that time alone triggers.
+ * Watches one member's own exit proof, never an earlier repetition's: a terminated WebKit guest
+ * keeps running, so its owner keeps re-checking it. `backstop(since)` resolves once a check that
+ * started at least `RECHECK_MS` after `since` (the check time alone triggers) has finished, or
+ * the proof is over because it was proven or lost. Private on purpose: test-only.
  */
-async function backstopRan(since: number, unprovable: () => boolean): Promise<void> {
-  const cap = now() + 10_000;
-  while (!unprovable() && !queries.some((at) => at >= since + RECHECK_MS)) {
-    if (now() > cap) throw new Error("the owner never re-checked the unproven exit");
-    await pause(10);
-  }
-  await pause(50);
+/** Coarsened `performance.now()` and timer clamping can read a timer as firing slightly early. */
+const CLOCK_SLACK_MS = 5;
+
+function watchProof(owner: MemoryGroupOwner, lease: MemberLease) {
+  const member = (Reflect.get(owner, "members") as object[])[lease.index]!;
+  const lifetime = Reflect.get(member, "lifetime") as object;
+  const check = Reflect.get(lifetime, "check") as () => Promise<void>;
+  const finished: number[] = [];
+  Reflect.set(lifetime, "check", async function (this: object) {
+    const startedAt = now();
+    await check.call(this);
+    finished.push(startedAt);
+  });
+  return async (since: number): Promise<void> => {
+    const cap = now() + 10_000;
+    const done = () =>
+      Reflect.get(lifetime, "over") === true ||
+      finished.some((startedAt) => startedAt >= since + RECHECK_MS - CLOCK_SLACK_MS);
+    while (!done()) {
+      if (now() > cap) throw new Error("the owner never re-checked the unproven exit");
+      await pause(5);
+    }
+  };
 }
 
 function nonZero(view: Int32Array): boolean {
@@ -350,17 +359,18 @@ async function busyRepetition(
       await guestLeft(started.left);
     }
     worker.terminate();
+    const backstop = watchProof(group.owner, busy.lease);
     busy.lease.stopRequested();
     await releaseAfter(timing);
-    busy.lease.stopped();
+    // Before stopped(), which starts the backstop timer.
     const released = now();
+    busy.lease.stopped();
     // A sibling growing at once is the tightest reuse window.
     const early = keeper.grow(pages);
     const held = group.exiting();
     await attack?.finish();
     const provenMs = await group.proven(start, options.proofCapMs);
-    if (provenMs === undefined)
-      await backstopRan(released, () => group.owner.snapshot().exitFailures > 0);
+    if (provenMs === undefined) await backstop(released);
     const late = tryGrow(group.owner, keeper.lease, pages);
     const view = new Int32Array(group.memory.buffer, page * PAGE_BYTES, pages * WORDS_PER_PAGE);
     const hitAtMs =

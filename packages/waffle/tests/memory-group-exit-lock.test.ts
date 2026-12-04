@@ -547,7 +547,16 @@ test("proof queries that keep failing count the exit unprovable and keep its pag
   stop(busy.lease);
   locks.exit(busy.agent);
   locks.queryFailures = Infinity;
-  await until(() => owner.snapshot().exitFailures === 1, "the exit is counted unprovable", 12_000);
+  // Only the backstop checks, one query each; the exit counts on exactly the third rejection.
+  const queries = locks.queries;
+  for (const rejected of [1, 2]) {
+    await until(() => locks.queries - queries === rejected, `rejection ${rejected}`, 6_000);
+    await settle();
+    expect(owner.snapshot().exitFailures).toBe(0);
+  }
+  await until(() => locks.queries - queries === 3, "the third rejection", 6_000);
+  await settle();
+  expect(owner.snapshot().exitFailures).toBe(1);
   locks.queryFailures = 0;
   await rechecks();
   expect(owner.snapshot()).toMatchObject({ exiting: 1, quarantinedBytes: PAGE_BYTES });
