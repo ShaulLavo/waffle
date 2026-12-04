@@ -549,3 +549,85 @@ test("remove reports a removal the sweep is finishing instead of failing EBUSY",
   await until(() => removalFinished(id));
   expect(removalFinished(id)).toBe(true);
 });
+
+/** Stall the native delete of `id`'s database until the returned `finish` runs. */
+function stallDelete(id: string): () => (() => void) | undefined {
+  let finishDelete: (() => void) | undefined;
+  idb.onDelete = (name, _request, finish) => {
+    if (name !== `waffle-diskfs-${id}`) return finish();
+    finishDelete = finish;
+  };
+  return () => finishDelete;
+}
+
+test("only one remove caller takes over a removal the sweep is finishing", async () => {
+  const { id } = await createBrowserWorkspacesApi().create({ name: "contended" });
+  await interruptRemoval(id, ["deleting", "deleting"]);
+  const stalled = stallDelete(id);
+
+  const api = createBrowserWorkspacesApi({ deleteTimeoutMs: 25 });
+  expect(await api.list()).toEqual([]);
+  await until(() => stalled() !== undefined);
+  const [first, second] = await Promise.allSettled([api.remove(id), api.remove(id)]);
+  if (first.status !== "fulfilled" || first.value.status !== "queued") {
+    throw new Error("expected the first caller to take over the queued removal");
+  }
+  if (second.status !== "rejected") throw new Error("expected the second caller to fail");
+  expectErrno(second.reason, Errno.EBUSY);
+  expectErrno(await rejection(api.remove(id)), Errno.EBUSY);
+
+  stalled()!();
+  await first.value.settled;
+  await until(() => removalFinished(id));
+  expect(removalFinished(id)).toBe(true);
+  expect(await api.remove(id)).toEqual({ status: "deleted" });
+});
+
+test("remove honors its own timeout when it takes over the sweep's removal", async () => {
+  const { id } = await createBrowserWorkspacesApi().create({ name: "deadline" });
+  await interruptRemoval(id, ["deleting", "deleting"]);
+  const stalled = stallDelete(id);
+
+  const api = createBrowserWorkspacesApi({ deleteTimeoutMs: 10_000 });
+  expect(await api.list()).toEqual([]);
+  await until(() => stalled() !== undefined);
+  const pending = Symbol("pending");
+  const late = new Promise<typeof pending>((resolve) => setTimeout(() => resolve(pending), 500));
+  const result = await Promise.race([api.remove(id, { timeoutMs: 0 }), late]);
+  if (result === pending) throw new Error("remove waited past its own timeout");
+  expect(result.status).toBe("queued");
+  if (result.status !== "queued") throw new Error("expected queued removal");
+  expect(locks.held(`waffle-diskfs-lock-${id}`)).toBe(true);
+
+  stalled()!();
+  await result.settled;
+  expect(removalFinished(id)).toBe(true);
+});
+
+test("create writes its record before the removal sweep scans the catalog", async () => {
+  const api = createBrowserWorkspacesApi();
+  await api.create({ name: "first" });
+  const db = idb.databases.get(CATALOG)! as unknown as {
+    transaction(...args: unknown[]): { objectStore(name: string): Record<string, unknown> };
+  };
+  const transaction = db.transaction.bind(db);
+  const log: string[] = [];
+  db.transaction = (...args) => {
+    const tx = transaction(...args);
+    const objectStore = tx.objectStore.bind(tx);
+    tx.objectStore = (name) => {
+      const store = objectStore(name);
+      for (const op of ["getAll", "put"]) {
+        const call = (store[op] as (...a: unknown[]) => unknown).bind(store);
+        store[op] = (...a: unknown[]) => (log.push(op), call(...a));
+      }
+      return store;
+    };
+    return tx;
+  };
+
+  // The draft and the published row are written before any scan could hold the write back.
+  await api.create({ name: "second" });
+  await until(() => log.includes("getAll"));
+  expect(log).toEqual(["put", "put", "getAll"]);
+});

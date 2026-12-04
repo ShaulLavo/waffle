@@ -177,17 +177,18 @@ export function createWorkspacesApi(deps: WorkspacesBackendDeps): WorkspacesApi 
     deps.heldElsewhere?.() ?? Promise.resolve(new Set());
 
   /** Removals this API resumed on its own, by id, until their deletion settles. */
-  const resumed = new Map<WorkspaceId, Promise<RemovalResult>>();
+  const resumed = new Map<WorkspaceId, ResumedRemoval>();
 
   const resumeRemoval = async (
     id: WorkspaceId,
     backend: TombstoneRemovalBackend,
   ): Promise<void> => {
     const outcome = removeWorkspaceTombstoned(id, backend, { catalog: deps.catalog });
-    resumed.set(id, outcome);
+    const done = outcome.then((result) => result.settled);
+    void done.catch(() => undefined);
+    resumed.set(id, { outcome, done, claimed: false });
     try {
-      const result = await outcome;
-      await result.settled;
+      await done;
     } finally {
       resumed.delete(id);
     }
@@ -216,15 +217,17 @@ export function createWorkspacesApi(deps: WorkspacesBackendDeps): WorkspacesApi 
       readonly name: string;
       readonly metadata?: WorkspaceMetadata;
     }): Promise<WorkspaceInfo> {
-      sweepRemovals();
       if (options.name.trim().length === 0) {
         throw new VfsErrnoError(Errno.EINVAL, "Workspace name must be non-empty");
       }
-      return deps.catalog.createRecord(
+      const info = await deps.catalog.createRecord(
         options.name,
         // Only an omitted bag defaults; `null` is not a JSON object and fails EINVAL.
         checkedWorkspaceMetadata(options.metadata === undefined ? {} : options.metadata),
       );
+      // After the record lands: the sweep's catalog scan would make the draft write wait.
+      sweepRemovals();
+      return info;
     },
 
     // Lock state is read only when the caller asks, and only once there is a workspace to report
@@ -344,18 +347,20 @@ export function createWorkspacesApi(deps: WorkspacesBackendDeps): WorkspacesApi 
       if (!deps.removalBackend) {
         throw new VfsErrnoError(Errno.ENOTSUP, "Workspace removal backend is not configured");
       }
-      // A removal the sweep is finishing reports here instead of failing EBUSY on its lock.
-      const joined = await resumed.get(id)?.catch(() => undefined);
-      const result =
-        joined ??
-        (await removeWorkspaceTombstoned(id, deps.removalBackend, {
-          catalog: deps.catalog,
-          ...(options?.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
-        }));
-      if (result.state === "queued") {
-        return { status: "queued", settled: result.settled! };
+      // One caller takes over a removal the sweep is finishing instead of failing EBUSY on its
+      // lock; a second caller fails EBUSY, as it would against a removal a caller started.
+      const sweeping = resumed.get(id);
+      if (sweeping?.claimed) {
+        throw new VfsErrnoError(Errno.EBUSY, `Workspace ${id} is being removed`);
       }
-      return { status: "deleted" };
+      if (sweeping) sweeping.claimed = true;
+      const joined = sweeping && (await joinResumed(sweeping, options?.timeoutMs));
+      if (joined) return joined;
+      const result = await removeWorkspaceTombstoned(id, deps.removalBackend, {
+        catalog: deps.catalog,
+        ...(options?.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+      });
+      return publicRemoval(result);
     },
 
     export(
@@ -438,6 +443,43 @@ export function createWorkspacesApi(deps: WorkspacesBackendDeps): WorkspacesApi 
 }
 
 type ArchiveModule = typeof import("../archive/index.js");
+
+/** A removal the API resumed on its own, while its native deletion runs. */
+interface ResumedRemoval {
+  readonly outcome: Promise<RemovalResult>;
+  /** Settles once the native deletion finishes and the workspace lock is released. */
+  readonly done: Promise<void>;
+  /** Whether a `remove(id)` caller has taken this removal over. */
+  claimed: boolean;
+}
+
+const publicRemoval = (result: RemovalResult): WorkspaceRemovalResult =>
+  result.state === "queued"
+    ? { status: "queued", settled: result.settled! }
+    : { status: "deleted" };
+
+/**
+ * The resumed removal's result for the `remove(id)` caller that claimed it. The caller's own
+ * deadline reports `queued` with the removal's settlement, while the lock stays held until the
+ * native delete finishes. A removal that fails before it reports yields undefined, so the caller
+ * removes the workspace itself.
+ */
+async function joinResumed(
+  removal: ResumedRemoval,
+  timeoutMs: number | undefined,
+): Promise<WorkspaceRemovalResult | undefined> {
+  const reported = removal.outcome.then(publicRemoval, () => undefined);
+  if (timeoutMs === undefined) return reported;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<WorkspaceRemovalResult>((resolve) => {
+    timer = setTimeout(() => resolve({ status: "queued", settled: removal.done }), timeoutMs);
+  });
+  try {
+    return await Promise.race([reported, deadline]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 async function removeDraftVolume(deps: WorkspacesBackendDeps, draftId: WorkspaceId): Promise<void> {
   if (!deps.removalBackend) {
