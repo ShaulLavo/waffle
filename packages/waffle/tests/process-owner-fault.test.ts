@@ -75,6 +75,8 @@ function parkAt(step: OwnerSpawnStep) {
 interface FixtureOptions {
   readonly barrier?: (step: OwnerSpawnStep) => Promise<void> | void;
   readonly worker?: () => Worker;
+  readonly quiesce?: () => void;
+  readonly stop?: () => void;
   /** Page receipt runs this before it mints the child's identity. */
   readonly attach?: (child: SpawnedFilesystem) => void | Promise<void>;
 }
@@ -142,7 +144,12 @@ async function fixture(options: FixtureOptions = {}) {
   await broker.ready();
   await broker.adoptCommandRoot(
     root,
-    { memory: [], filesystem: createTestVfsIdentity(), stop() {} },
+    {
+      memory: [],
+      filesystem: createTestVfsIdentity(),
+      ...(options.quiesce ? { quiesce: options.quiesce } : {}),
+      stop: options.stop ?? (() => {}),
+    },
     "byte-backed",
   );
   const descriptors = new DescriptorTable();
@@ -227,6 +234,7 @@ test("a failed owner stop still rejects pending spawns and fences kernel admissi
   try {
     await until(() => park.reached.includes("prepared"), "the prepare turn");
     const worker = f.worker();
+    const terminate = worker.terminate.bind(worker);
     const stop = spyOn(worker, "terminate").mockImplementation(() => {
       throw failure;
     });
@@ -235,13 +243,56 @@ test("a failed owner stop still rejects pending spawns and fences kernel admissi
       expect(f.broker.processFault()?.error).toMatchObject({ name: "ProcessOwnerFault" });
       await expectTornDown(f, spawn);
       expect(f.kernel.fenced).toEqual([7]);
-      await expect(f.broker.dispose()).rejects.toMatchObject({ errors: [failure] });
+      await f.broker.processFaultSettled();
       expect(stop).toHaveBeenCalledTimes(2);
+      f.broker.suspend();
+      expect(stop).toHaveBeenCalledTimes(3);
+      const retry = f.broker.dispose();
+      expect(f.broker.dispose()).toBe(retry);
+      await expect(retry).rejects.toMatchObject({ errors: [failure] });
+      expect(stop).toHaveBeenCalledTimes(4);
+      stop.mockImplementation(terminate);
+      await f.broker.dispose();
+      expect(worker.terminated).toBe(true);
     } finally {
       stop.mockRestore();
       worker.terminate();
     }
   } finally {
+    await f.close();
+  }
+}, 30_000);
+
+test("broker disposal retries the owner even when a controller fence rejects", async () => {
+  const park = parkAt("prepared");
+  const failure = new Error("owner stop failed");
+  const fenceFailure = new Error("controller fence failed");
+  let stopped = false;
+  const f = await fixture({
+    barrier: park.barrier,
+    quiesce() {
+      throw fenceFailure;
+    },
+    stop() {
+      stopped = true;
+    },
+  });
+  const spawn = f.spawn();
+  void spawn.catch(() => {});
+  try {
+    await until(() => park.reached.includes("prepared"), "the prepare turn");
+    const worker = f.worker();
+    const stop = spyOn(worker, "terminate").mockImplementationOnce(() => {
+      throw failure;
+    });
+    await expect(settles(f.broker.dispose(), "disposal")).rejects.toBe(fenceFailure);
+    expect(stop).toHaveBeenCalledTimes(2);
+    expect(worker.terminated).toBe(true);
+    expect(f.diagnostics).toContain(failure);
+    expect(stopped).toBe(false);
+    await expect(settles(spawn, "the pending spawn")).rejects.toThrow();
+  } finally {
+    f.owner.workers[0]?.terminate();
     await f.close();
   }
 }, 30_000);
@@ -448,7 +499,7 @@ test("R4 #3: a root refused during the fault fence leaves no host directory behi
   host.dispose();
 });
 
-test("a launched group member's owner lane is forgotten at its stop, and only other images' lanes return", async () => {
+test("a group member's owner lane stays charged after both sides retire the image", async () => {
   const worker = new InProcessOwnerWorker({});
   const released: SharedArrayBuffer[] = [];
   const host = new ProcessOwnerHost({
@@ -466,9 +517,9 @@ test("a launched group member's owner lane is forgotten at its stop, and only ot
   const single = host.registerImage(rootKey, root, filesystem, true);
   const lanes = Reflect.get(host, "guestLanes") as Map<number, unknown>;
   try {
-    // A member's stop is no exit proof: nothing keeps tracking, or later refunds, its lane.
+    // The owner still has the lane. The member's stop cannot prove its guest view is gone.
     host.imageStopped(member.key, false);
-    expect(lanes.has(member.key)).toBe(false);
+    expect(lanes.has(member.key)).toBe(true);
     host.imageStopped(single.key, true);
     host.retireImage(member.key);
     host.retireImage(single.key);
@@ -480,3 +531,50 @@ test("a launched group member's owner lane is forgotten at its stop, and only ot
     host.dispose();
   }
 });
+
+for (const end of ["disposal", "fault"] as const) {
+  test(`an owner that survives ${end} retains its image lanes until it stops`, async () => {
+    const worker = new Worker(new URL("./fixtures/owner-harness-worker.ts", import.meta.url));
+    const realStop = worker.terminate.bind(worker);
+    const stop = spyOn(worker, "terminate").mockImplementation(() => {
+      throw new Error("owner still running");
+    });
+    const released: SharedArrayBuffer[] = [];
+    const host = new ProcessOwnerHost({
+      worker: () => worker,
+      allocate: (length) => new SharedArrayBuffer(length),
+      release: (lane) => void released.push(lane),
+      launch() {},
+      fault() {},
+    });
+    const root = createWorkerProcessTransport({ capacity: 4 });
+    root.data = { pipeRegistry: new PipePublicationRegistry().handle() };
+    const filesystem = createTestVfsIdentity();
+    const key = host.registerRoot(root, filesystem);
+    const guest = host.registerImage(key, root, filesystem, true);
+    const member = host.registerImage(key, root, filesystem, true);
+    const lanes = Reflect.get(host, "guestLanes") as Map<number, unknown>;
+    try {
+      const ready = Promise.withResolvers<void>();
+      worker.addEventListener("message", (event: MessageEvent) => {
+        if (event.data.type === "echo") ready.resolve();
+      });
+      worker.postMessage({ type: "echo", id: 1 });
+      await settles(ready.promise, "owner received the lanes");
+      if (end === "fault") host.terminate();
+      else host.dispose();
+      host.imageStopped(guest.key, true);
+      host.imageStopped(member.key, false);
+      expect(lanes.has(guest.key)).toBe(true);
+      expect(lanes.has(member.key)).toBe(true);
+      expect(released).toEqual([]);
+      stop.mockImplementation(realStop);
+      host.retryStop();
+      expect(lanes.size).toBe(0);
+      expect(released).toEqual([guest.channel.lane]);
+    } finally {
+      stop.mockRestore();
+      realStop();
+    }
+  }, 30_000);
+}

@@ -1359,7 +1359,7 @@ export class BrowserProcessBroker {
     }, 4);
   }
   suspend(): void {
-    if (this.suspended) return;
+    if (this.suspended) return this.owners.host.retryStop();
     this.suspended = true;
     this.owners.host.dispose();
     this.preparations.cancel();
@@ -1469,16 +1469,19 @@ export class BrowserProcessBroker {
       }
     }
   }
+  get ownerStopFailure() {
+    return this.owners.host.stopFailure;
+  }
   dispose(): Promise<void> {
+    return this.owners.dispose(() => this.disposeProcesses());
+  }
+  private disposeProcesses(): Promise<void> {
     if (this.disposing) return this.disposing;
-    let resolve!: () => void, reject!: (error: unknown) => void;
-    const disposal = (this.disposing = new Promise<void>((accept, fail) => {
-      resolve = accept;
-      reject = fail;
-    }));
+    const { promise: disposal, resolve, reject } = Promise.withResolvers<void>();
+    this.disposing = disposal;
     // Revocation callbacks may synchronously dispose their owner again.
     try {
-      this.suspend();
+      if (!this.suspended) this.suspend();
     } catch (error) {
       reject(error);
       return disposal;
@@ -1520,7 +1523,6 @@ export class BrowserProcessBroker {
         ),
       );
       if (physicalHandles) stops.push(physicalHandles);
-      stops.push(this.owners.host.retryStop((error) => this.report(error)));
       const errors: unknown[] = [];
       for (const result of await Promise.allSettled(stops))
         if (result.status === "rejected") errors.push(result.reason);

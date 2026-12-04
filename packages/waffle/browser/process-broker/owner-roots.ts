@@ -46,6 +46,7 @@ export class OwnerRoots {
     { readonly key: number; readonly channel?: ProcessOwnerChannel }
   >();
   private failure?: unknown;
+  private disposal?: Promise<void>;
   /** Settles with the fault once the process layer it tore down has stopped. */
   private readonly faultTeardown = Promise.withResolvers<unknown>();
 
@@ -77,9 +78,28 @@ export class OwnerRoots {
       allocate: (length) =>
         options.reservations.buffer("control", { kind: "fixed-buffer", length: bytes(length) }),
       release: (buffer) => options.reservations.release("control", buffer),
+      reportStopFailure: (error) => queueMicrotask(() => broker.report(error)),
       launch: (payload) => this.receipts.receive(payload),
       fault: (error, fence) => this.enterFault(error, fence),
     });
+  }
+
+  dispose(teardown: () => Promise<void>): Promise<void> {
+    if (this.disposal) return this.disposal;
+    const { promise, resolve, reject } = Promise.withResolvers<void>();
+    this.disposal = promise;
+    const fail = (error: unknown) => {
+      if (this.host.stopFailure) this.disposal = undefined;
+      reject(error);
+    };
+    const pending = teardown();
+    this.host.retryStop();
+    void pending.then(() => {
+      const failure = this.host.stopFailure;
+      if (failure) fail(new AggregateError([failure.error], "Process broker cleanup failed"));
+      else resolve();
+    }, fail);
+    return promise;
   }
 
   registerRoot(transport: WorkerProcessTransport): void {

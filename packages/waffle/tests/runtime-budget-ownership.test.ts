@@ -60,9 +60,14 @@ test("a failed filesystem stop keeps the runtime's charges and the page guard", 
   `);
 });
 
-for (const persistent of [false, true]) {
-  const outcome = persistent ? "retains the page" : "releases the page after retry";
-  test(`a failed process-owner stop still fences and stops other processes and ${outcome}`, () => {
+for (const { stopFailures, fenceFails } of [
+  { stopFailures: 1, fenceFails: false },
+  { stopFailures: 4, fenceFails: false },
+  { stopFailures: 1, fenceFails: true },
+  { stopFailures: 3, fenceFails: true },
+]) {
+  const fence = fenceFails ? "a rejected controller fence" : "a working controller fence";
+  test(`runtime retries ${stopFailures} failed owner stops with ${fence}`, () => {
     const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
     runScript(`
     import assert from "node:assert/strict";
@@ -70,7 +75,8 @@ for (const persistent of [false, true]) {
     import {createWorkerProcessTransport,workerProcessState} from ${url("../proc/worker-client.ts")};
     import {readOutcome} from ${url("../proc/outcome.ts")};
     import {BrowserProcessBroker} from ${url("../browser/process-broker.ts")};
-    const failure=new Error("process owner terminate failed");
+    const failures=Array.from({length:${stopFailures}},(_,index)=>new Error("owner stop "+(index+1)));
+    const fenceFailure=new Error("controller fence failed");
     const events=[];
     const diagnostics=[];
     let attempts=0;
@@ -81,7 +87,7 @@ for (const persistent of [false, true]) {
         worker=new Worker(new URL(${url("../browser/process-owner-worker.ts")}));
         worker.terminate=()=>{
           attempts++;
-          if(attempts===1||${persistent})throw failure;
+          if(attempts<=failures.length)throw failures[attempts-1];
           Worker.prototype.terminate.call(worker);
         };
         return worker;
@@ -95,35 +101,49 @@ for (const persistent of [false, true]) {
       await service.adoptRuntimeRoot(root,{
         memory:[],
         revoke(){events.push("revoke")},
-        quiesce(){events.push("fence")},
+        quiesce(){events.push("fence");if(${fenceFails})throw fenceFailure},
         stop(){events.push("stop")},
       });
       service.processOwner(root.pid);
       const lanes=()=>runtime.sharedMemory.snapshot().holders.filter((holder)=>holder.label==="filesystem-root");
       const before=lanes();
       assert.ok(before.length>0);
-      const disposal=runtime.dispose();
-      const reported=await disposal.catch((error)=>error);
-      const retained=JSON.stringify(lanes())===JSON.stringify(before);
-      let successorRefused=false;
-      try {
-        await createRuntime().dispose();
-      } catch (error) {
-        successorRefused=/live page runtime/.test(error.message);
+      runtime.onDispose(()=>events.push("hook"));
+      let disposal=runtime.dispose();
+      assert.equal(runtime.dispose(),disposal);
+      for (;;) {
+        const reported=await disposal.catch((error)=>error);
+        assert.equal(readOutcome(workerProcessState(root).signals.outcome)?.code,9);
+        if (${fenceFails}) {
+          assert.equal(reported,fenceFailure);
+        } else if (attempts<=failures.length) {
+          assert.ok(reported?.errors?.includes(failures[attempts-1]));
+        } else {
+          assert.equal(reported,undefined);
+        }
+        if (attempts>failures.length) break;
+        assert.deepEqual(lanes(),before);
+        assert.throws(()=>createRuntime(),/live page runtime/);
+        const completedAttempts=attempts;
+        const retry=runtime.dispose();
+        assert.notEqual(retry,disposal);
+        assert.equal(runtime.dispose(),retry);
+        disposal=retry;
+        await disposal.catch(()=>{});
+        assert.equal(attempts,completedAttempts+1);
       }
-      assert.deepEqual({
-        events,
-        attempts,
-        signal:readOutcome(workerProcessState(root).signals.outcome)?.code,
-        diagnosed:diagnostics.includes(failure),
-        rejected:reported?.errors?.includes(failure)??false,
-        retained,
-        successorRefused,
-      },{
-        events:["revoke","fence","stop"],attempts:2,signal:9,diagnosed:true,
-        rejected:${persistent},retained:${persistent},successorRefused:${persistent},
-      });
-      assert.equal(reported===undefined,!${persistent});
+      assert.equal(attempts,failures.length+1);
+      for(const failure of failures) assert.ok(diagnostics.includes(failure));
+      if (${fenceFails}) {
+        assert.deepEqual(events,["revoke","fence"]);
+        assert.deepEqual(lanes(),before);
+        assert.throws(()=>createRuntime(),/live page runtime/);
+      } else {
+        assert.deepEqual(events,["revoke","fence","stop","hook"]);
+        assert.ok(lanes().length<before.length);
+        assert.ok(lanes().every((holder)=>holder.state==="awaiting-collection"));
+        await createRuntime().dispose();
+      }
       assert.equal(runtime.dispose(),disposal);
     } finally {
       if(worker) Worker.prototype.terminate.call(worker);

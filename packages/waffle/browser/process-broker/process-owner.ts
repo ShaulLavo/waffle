@@ -29,6 +29,7 @@ export interface ProcessOwnerHostOptions {
   allocate(length: number): SharedArrayBuffer;
   /** Returns a guest image lane's charge once neither the guest nor the owner can map it. */
   release?(buffer: SharedArrayBuffer): void;
+  reportStopFailure?(error: unknown): void;
   launch(payload: OwnerLaunchPayload): void;
   /** Runs once, after every internal request promise has already been rejected. */
   fault(error: unknown, fence: Promise<void>): void;
@@ -63,6 +64,7 @@ export class ProcessOwnerHost {
   private nextRequest = 1;
   private faulted?: unknown;
   private terminationFailure?: { readonly error: unknown };
+  private stopping = false;
   private disposed = false;
   /**
    * The page's end of each image port. A guest image's end moves to its Worker, so closing it
@@ -75,7 +77,11 @@ export class ProcessOwnerHost {
    */
   private readonly guestLanes = new Map<
     number,
-    { readonly lane: SharedArrayBuffer; guestStopped: boolean; ownerDropped: boolean }
+    {
+      readonly lane: SharedArrayBuffer;
+      guest: "running" | "unmapped" | "unproven";
+      ownerDropped: boolean;
+    }
   >();
   private readonly requests = new Map<
     number,
@@ -126,7 +132,7 @@ export class ProcessOwnerHost {
   ): { readonly key: number; readonly channel: ProcessOwnerChannel } {
     const key = this.nextKey++;
     const lane = allocateOwnerLane(this.options.allocate);
-    if (launched) this.guestLanes.set(key, { lane, guestStopped: false, ownerDropped: false });
+    if (launched) this.guestLanes.set(key, { lane, guest: "running", ownerDropped: false });
     const { port1, port2 } = new MessageChannelConstructor();
     this.post({ ...this.image(key, root, transport, filesystem), lane, port: port2 }, [port2]);
     this.imagePorts.set(key, port1);
@@ -148,11 +154,7 @@ export class ProcessOwnerHost {
   imageStopped(key: number, unmapped: boolean): void {
     const entry = this.guestLanes.get(key);
     if (!entry) return;
-    if (!unmapped) {
-      this.guestLanes.delete(key);
-      return;
-    }
-    entry.guestStopped = true;
+    entry.guest = unmapped ? "unmapped" : "unproven";
     this.settleLane(key);
   }
 
@@ -165,9 +167,9 @@ export class ProcessOwnerHost {
 
   private settleLane(key: number): void {
     const entry = this.guestLanes.get(key);
-    if (!entry?.guestStopped || !entry.ownerDropped) return;
+    if (!entry?.ownerDropped || entry.guest === "running") return;
     this.guestLanes.delete(key);
-    this.options.release?.(entry.lane);
+    if (entry.guest === "unmapped") this.options.release?.(entry.lane);
   }
 
   retireImage(key: number): void {
@@ -208,35 +210,38 @@ export class ProcessOwnerHost {
 
   /** Runtime disposal: stop the Worker without reporting a fault. */
   dispose(): void {
-    if (this.disposed) return;
+    if (this.disposed) return this.retryStop();
     this.disposed = true;
     if (!this.faulted) this.tryStopWorker();
-    this.guestLanes.clear();
     this.queued = [];
     this.closeImagePorts();
     const error = new ProcessError(29, "process owner is disposed");
     for (const request of this.takeRequests()) request.reject(error);
   }
 
-  async retryStop(report: (error: unknown) => void): Promise<void> {
-    const failure = this.terminationFailure;
-    if (!failure) return;
-    report(failure.error);
-    this.stopWorker();
+  get stopFailure() {
+    return this.terminationFailure;
+  }
+
+  retryStop(): void {
+    if (this.terminationFailure) this.tryStopWorker();
   }
 
   private tryStopWorker(): void {
+    if (!this.worker || this.stopping) return;
+    this.stopping = true;
     try {
-      this.stopWorker();
+      this.worker.terminate();
     } catch (error) {
       this.terminationFailure = { error };
+      this.options.reportStopFailure?.(error);
+      return;
+    } finally {
+      this.stopping = false;
     }
-  }
-
-  private stopWorker(): void {
-    this.worker?.terminate();
     this.worker = undefined;
     this.terminationFailure = undefined;
+    for (const key of this.guestLanes.keys()) this.imageDropped(key);
   }
 
   private image(
@@ -337,8 +342,6 @@ export class ProcessOwnerHost {
     if (this.faulted || this.disposed) return;
     this.faulted = error;
     this.tryStopWorker();
-    // No drop can be reported now: the lanes keep their charges until their receipts.
-    this.guestLanes.clear();
     this.queued = [];
     this.closeImagePorts();
     Atomics.store(new Int32Array(this.fault), 0, 1);
