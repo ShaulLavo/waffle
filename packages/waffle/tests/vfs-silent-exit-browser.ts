@@ -41,7 +41,7 @@ function openFilesystem(hash = ""): SharedFilesystem {
 
 async function report(fs: SharedFilesystem, calls: readonly string[]): Promise<SilentExitReport> {
   const state = fs.state;
-  const error = state.status === "failed" ? state.error.message : "";
+  const error = state.status === "failed" ? (state.error?.message ?? "") : "";
   const dispose = await outcome(fs.dispose());
   return { calls, status: state.status, error, dispose, final: fs.state.status };
 }
