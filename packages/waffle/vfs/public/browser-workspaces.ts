@@ -3,6 +3,7 @@ import {
   WORKSPACE_CATALOG_NAME,
   WORKSPACE_CATALOG_STORE,
   catalogFailure,
+  isPendingRemoval,
   isVisibleRow,
   rowInfo,
   type CatalogRow,
@@ -115,18 +116,26 @@ async function retention(): Promise<WorkspaceInfo["retention"]> {
   return persisted ? "persistent" : "best-effort";
 }
 
-/** Take the workspace's exclusive Web Lock without waiting; the IndexedDB disk uses the same name. */
-function tryLockWorkspace(id: WorkspaceId): Promise<() => Promise<void>> {
+/**
+ * Take the workspace's exclusive Web Lock, failing EBUSY at once unless `wait`; the IndexedDB disk
+ * uses the same name. `onLocked` runs inside the lock's callback, before the caller can do
+ * anything under it.
+ */
+function lockWorkspace(
+  id: WorkspaceId,
+  options: { readonly wait: boolean; readonly onLocked?: () => void },
+): Promise<() => Promise<void>> {
   const acquired = Promise.withResolvers<() => Promise<void>>();
   const released = Promise.withResolvers<void>();
   const done = navigator.locks.request(
     workspaceLockName(id),
-    { mode: "exclusive", ifAvailable: true },
+    { mode: "exclusive", ifAvailable: !options.wait },
     (lock) => {
       if (!lock) {
         acquired.reject(new VfsErrnoError(Errno.EBUSY, `Workspace ${id} is open`));
         return;
       }
+      options.onLocked?.();
       acquired.resolve(() => {
         released.resolve();
         return done.then(() => undefined);
@@ -218,9 +227,22 @@ function createCatalog(deleteTimeoutMs: number): WorkspaceCatalogStore & {
   const put = async (row: CatalogRow): Promise<void> => {
     await transact("readwrite", (store) => store.put(row, row.info.id));
   };
+  /**
+   * Delete a draft's storage, then its row, under the workspace lock and from a row read there,
+   * so a removal sweep finishing the same draft can never write the row back once it is gone.
+   */
   const deleteDraftRecord = async (id: WorkspaceId): Promise<void> => {
-    await transact("readwrite", (store) => store.delete(id));
-    await deleteDatabaseBounded(workspaceDatabaseName(id), deleteTimeoutMs);
+    const release = await lockWorkspace(id, { wait: true });
+    try {
+      const row = await get(id);
+      if (!row) return;
+      if (!row.slots?.every((slot) => slot === "deleted")) {
+        await deleteDatabaseBounded(workspaceDatabaseName(id), deleteTimeoutMs);
+      }
+      await transact("readwrite", (store) => store.delete(id));
+    } finally {
+      await release();
+    }
   };
   const issue = async (
     workspaceName: string,
@@ -270,7 +292,10 @@ function createCatalog(deleteTimeoutMs: number): WorkspaceCatalogStore & {
         "readonly",
         (store) => store.getAll() as IDBRequest<CatalogRow[]>,
       );
-      return rows.filter(isVisibleRow).map(rowInfo);
+      return {
+        records: rows.filter(isVisibleRow).map(rowInfo),
+        pendingRemovals: rows.filter(isPendingRemoval).map((row) => row.info.id),
+      };
     },
     async getRecord(id) {
       const row = await get(id);
@@ -399,8 +424,8 @@ export function createBrowserWorkspacesApi(options: BrowserWorkspacesOptions = {
   };
 
   const removalBackend: TombstoneRemovalBackend = {
-    async openExclusiveExisting(id) {
-      const release = await tryLockWorkspace(id);
+    async openExclusiveExisting(id, onLocked) {
+      const release = await lockWorkspace(id, { wait: false, ...(onLocked ? { onLocked } : {}) });
       const row = await catalog.get(id).catch(async (error: unknown) => {
         await release();
         throw error;

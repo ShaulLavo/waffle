@@ -1287,7 +1287,8 @@ export class DiskfsDriver implements FilesystemDriver {
       this.openOrphanCount = savedOrphanCount;
       this.persistedStageCount = savedStageCount;
       revertPendingBlockUndo(this.pendingBlocks, this.btree, undoNew, undoReplaced);
-      this.inodeCache.clear();
+      // The outermost op's overlay goes with `endOp`; reads never saw it.
+      if (!outermost) this.inodeCache.forgetOpWrites();
       throw err;
     } finally {
       this.opUndoNewPbns = prevUndoNew;

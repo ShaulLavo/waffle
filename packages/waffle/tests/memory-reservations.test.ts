@@ -280,6 +280,17 @@ test("a group with an unproven member exit keeps its backing and every posted bu
   promise();
 });
 
+/**
+ * A full collection from `depth` extra frames down. JSC scans the native stack conservatively,
+ * so a stale slot below the caller can keep a dead target alive. Under CPU load that held one for
+ * 128 passes from a fixed depth, and 12 at most when the depth varies.
+ */
+function collectFromDepth(depth: number): number {
+  if (depth > 0) return collectFromDepth(depth - 1) + 1;
+  Bun.gc(true);
+  return 0;
+}
+
 test("the ledger keeps no reference that would stop a group memory's receipt", async () => {
   const platform = bounded(PAGE_BYTES * 4);
   const targets: WeakRef<object>[] = [];
@@ -302,14 +313,17 @@ test("the ledger keeps no reference that would stop a group memory's receipt", a
     first.groups.create({ kind: "fixed", pages: pages(1) }, null);
   })();
   first.dispose();
-  for (let round = 0; round < 10 && targets.some((target) => target.deref()); round++) {
-    Bun.gc(true);
+  // A hang cap, not a timing: a strong reference from the ledger keeps a target past it.
+  const deadline = performance.now() + 10_000;
+  for (let pass = 0; targets.some((target) => target.deref()); pass++) {
+    if (performance.now() > deadline) break;
+    collectFromDepth(pass % 16);
     await Bun.sleep(5);
   }
   expect(targets.filter((target) => target.deref() !== undefined)).toEqual([]);
   for (const id of ids) deliver(id);
   expect(ledger.openRuntime(platform).snapshot().reservedBytes).toBe(0);
-});
+}, 15_000);
 
 for (const pending of ["refunded", "exposed"] as const)
   test(`a native refusal while ${pending} backing awaits collection still learns a cap that counts it`, () => {

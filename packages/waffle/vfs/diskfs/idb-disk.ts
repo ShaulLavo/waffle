@@ -288,7 +288,11 @@ export class IndexedDbExtentDisk implements ExtentDisk {
 
   private readonly db: IDBDatabase;
   private readonly create: boolean;
-  /** The open's cancellation, which also cancels the claim that completes the open. */
+  /**
+   * The open's cancellation, which also cancels the claim that completes the open. A claim
+   * cancelled before IndexedDB commits rolls back. One cancelled while the commit is landing may
+   * still store its epoch; no session holds that epoch, and the next owner's claim fences it.
+   */
   private readonly openSignal: AbortSignal | undefined;
   /** The epoch this session claimed; 0 until `claimOwnership()`, matching no durable epoch. */
   private ownerEpoch = 0;
@@ -356,8 +360,8 @@ export class IndexedDbExtentDisk implements ExtentDisk {
   async readVolumeHead(selectRoot: SelectVolumeRoot): Promise<VolumeHead> {
     this.assertOpen();
     return runTx<VolumeHead>(this.db, "readonly", undefined, (store, setResult, abortWith) => {
-      readControlRecord(store, this.create, abortWith, (stored) => {
-        readSlotsAndRoot(store, newerControlSchema(stored), selectRoot, abortWith, setResult);
+      readControlRecord(store, this.create, abortWith, (stored, slots) => {
+        readHead(store, slots, newerControlSchema(stored), selectRoot, abortWith, setResult);
       });
     });
   }
@@ -625,30 +629,30 @@ export class IndexedDbExtentDisk implements ExtentDisk {
   }
 }
 
+type MetaRecords = readonly [StoredRecord | undefined, StoredRecord | undefined];
+
 /**
- * The stored control record by key presence: `get` cannot tell an absent key from a stored
- * `undefined`. A volume opened without `create` must have one. What `done` throws aborts.
+ * The stored control record and both superblock slots, by key presence: `get` cannot tell an
+ * absent key from a stored `undefined`. Slots without a control record are a lost record; a volume
+ * opened without `create` must have one. What `done` throws aborts the transaction.
  */
 function readControlRecord(
   store: IDBObjectStore,
   create: boolean,
   abortWith: (err: Error) => void,
-  done: (stored: StoredRecord | undefined) => void,
+  done: (stored: StoredRecord | undefined, slots: MetaRecords) => void,
 ): void {
   const req = store.getAll(["ctrl", "epoch"]);
-  req.onsuccess = () => {
+  // Requests in one transaction complete in order, so the control row is in with the slots.
+  readMetaRecords(store, abortWith, (slots) => {
     const rows = req.result as unknown[];
     const stored = rows.length > 0 ? { value: rows[0] } : undefined;
+    if (!stored && (slots[0] || slots[1])) throw lostControlRecord();
     if (!stored && !create) {
-      abortWith(new VfsErrnoError(Errno.ENOENT, "IndexedDB workspace does not exist"));
-      return;
+      throw new VfsErrnoError(Errno.ENOENT, "IndexedDB workspace does not exist");
     }
-    try {
-      done(stored);
-    } catch (error) {
-      abortWith(error instanceof Error ? error : new Error(String(error)));
-    }
-  };
+    done(stored, slots);
+  });
 }
 
 /**
@@ -700,6 +704,17 @@ function claimOwnerEpoch(db: IDBDatabase, create: boolean, signal?: AbortSignal)
   );
 }
 
+/**
+ * Superblock slots without a control record: every root publish runs under a claimed epoch, so
+ * the record is gone, and claiming epoch 1 again would let an earlier owner's writes through.
+ */
+function lostControlRecord(): CorruptDiskError {
+  return new CorruptDiskError(
+    "CORRUPT_DISK",
+    "IndexedDB volume has superblock slots but no ownership control record",
+  );
+}
+
 /** A stored record, present even when the value stored under its key is `undefined`. */
 export interface StoredRecord {
   readonly value: unknown;
@@ -712,7 +727,7 @@ export interface StoredRecord {
 function readMetaRecords(
   store: IDBObjectStore,
   abortWith: (err: Error) => void,
-  done: (records: readonly [StoredRecord | undefined, StoredRecord | undefined]) => void,
+  done: (records: MetaRecords) => void,
 ): void {
   const range = IDBKeyRange.bound(["meta", 0], ["meta", 1]);
   const keysReq = store.getAllKeys(range);
@@ -732,31 +747,30 @@ function readMetaRecords(
   };
 }
 
-/** Read both slots and the root `selectRoot` picks from them, in the caller's transaction. */
-function readSlotsAndRoot(
+/** The volume head over `slots`, reading the root `selectRoot` picks in the caller's transaction. */
+function readHead(
   store: IDBObjectStore,
+  slots: MetaRecords,
   unsupportedFormat: string | undefined,
   selectRoot: SelectVolumeRoot,
   abortWith: (err: Error) => void,
   done: (head: VolumeHead) => void,
 ): void {
-  readMetaRecords(store, abortWith, (records) => {
-    const slot0 = metaSlotImage(records[0]);
-    const slot1 = metaSlotImage(records[1]);
-    const address = selectRoot(slot0, slot1, unsupportedFormat);
-    const head: VolumeHead = unsupportedFormat
-      ? { slot0, slot1, unsupportedFormat }
-      : { slot0, slot1 };
-    if (address) {
-      readRootBlock(store, address, abortWith, (root) => done({ ...head, root }));
-      return;
-    }
-    if (!unsupportedFormat || records[0] || records[1]) {
-      done(head);
-      return;
-    }
-    refuseSlotlessBlocks(store, abortWith, () => done(head));
-  });
+  const slot0 = metaSlotImage(slots[0]);
+  const slot1 = metaSlotImage(slots[1]);
+  const address = selectRoot(slot0, slot1, unsupportedFormat);
+  const head: VolumeHead = unsupportedFormat
+    ? { slot0, slot1, unsupportedFormat }
+    : { slot0, slot1 };
+  if (address) {
+    readRootBlock(store, address, abortWith, (root) => done({ ...head, root }));
+    return;
+  }
+  if (!unsupportedFormat || slots[0] || slots[1]) {
+    done(head);
+    return;
+  }
+  refuseSlotlessBlocks(store, abortWith, () => done(head));
 }
 
 function readRootBlock(

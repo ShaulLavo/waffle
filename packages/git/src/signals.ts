@@ -14,9 +14,18 @@ export function removeHeldFilesOnSignal() {
 function installHandlers() {
   for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const)
     process.once(signal, () => {
-      for (const path of heldFiles) removeQuietly(path);
+      removeHeldFiles();
       process.kill(process.pid, signal);
     });
+}
+
+/**
+ * Remove the held files newest first. A staging file is held after the lock that guards its
+ * name, so it goes first: once the lock is gone, another command may create its own staging
+ * file under that name.
+ */
+export function removeHeldFiles(remove: (path: string) => void = removeQuietly) {
+  for (const path of Array.from(heldFiles).reverse()) remove(path);
 }
 
 function removeQuietly(path: string) {
