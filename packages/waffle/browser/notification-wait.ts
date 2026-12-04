@@ -15,8 +15,7 @@ import {
   atomicsWait,
   atomicsWaitAsync,
   Int32ArrayConstructor,
-  closePort,
-  postPortMessage,
+  reflectApply,
   typedArrayBuffer,
   typedArrayByteOffset,
 } from "../proc/intrinsics.js";
@@ -24,6 +23,8 @@ import {
 const now = performance.now.bind(performance);
 const maximum = Math.max;
 const minimum = Math.min;
+const post = MessagePort.prototype.postMessage;
+const close = MessagePort.prototype.close;
 
 interface NotificationSample {
   readonly sequence: number;
@@ -81,7 +82,7 @@ export class NotificationWaitScope {
     private readonly fs: VfsRuntimeClient,
   ) {
     this.wake = sequenceView(connection.state);
-    this.send = (request) => postPortMessage(connection.port, request);
+    this.send = (request) => reflectApply(post, connection.port, [request]);
     this.closedPromise = new Promise((resolve) => {
       this.resolveClosed = resolve;
     });
@@ -244,7 +245,7 @@ export class NotificationWaitScope {
       () => detach?.(),
       () => reject?.(new Error("notification scope closed during arming")),
       () => this.send({ type: "dispose" }),
-      () => closePort(this.connection.port),
+      () => reflectApply(close, this.connection.port, []),
       () => atomicsAdd(this.wake, 0, 1),
       () => atomicsNotify(this.wake, 0),
       () => this.resolveClosed(),

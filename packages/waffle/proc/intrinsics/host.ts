@@ -15,7 +15,7 @@ const noArguments: readonly unknown[] = [];
 const hostRealm = globalThis;
 const nativeClone = hostRealm.structuredClone;
 export function cloneStructured<T>(value: T): T {
-  return apply(nativeClone, hostRealm, [value]);
+  return apply(nativeClone<T>, hostRealm, [value]);
 }
 const portPrototype = globalThis.MessagePort?.prototype;
 const nativePortPostMessage = portPrototype?.postMessage;
