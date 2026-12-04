@@ -561,9 +561,6 @@ export async function applyDiskfsReplaceSymlinkWithReceipt(
   if (existingRaw && decodeDirEntry(existingRaw).kind === "directory") {
     throw new VfsErrnoError(Errno.EISDIR, "Cannot replace directory with symlink");
   }
-  if (existingRaw) {
-    await host.detachEntry(parent, name, decodeDirEntry(existingRaw).targetIno);
-  }
   const now = nowNs();
   const ino = host.allocIno();
   const node: DiskInode = {
@@ -587,7 +584,9 @@ export async function applyDiskfsReplaceSymlinkWithReceipt(
     inlineData: new Uint8Array(targetBytes),
   };
   await host.putInode(node);
-  const entrySeq = await host.attachEntry(parent, name, node);
+  const entrySeq = existingRaw
+    ? (await host.replaceEntry(parent, name, decodeDirEntry(existingRaw).targetIno, node)).entrySeq
+    : await host.attachEntry(parent, name, node);
   const mutSeq = host.nextMutationSeq();
   const rec = host.toRecord(node);
   const entryVersion = appendLinkChainTag(
@@ -959,6 +958,26 @@ async function writeSealedFilePayload(
   return { blocks };
 }
 
+/** Inodes an op is deleting, counted per claim; `tryRetainOpen` refuses them until it finishes. */
+export class ReclaimClaims {
+  private readonly counts = new Map<InodeId, number>();
+
+  has(ino: InodeId): boolean {
+    return this.counts.has(ino);
+  }
+
+  begin(ino: InodeId): true {
+    this.counts.set(ino, (this.counts.get(ino) ?? 0) + 1);
+    return true;
+  }
+
+  end(ino: InodeId): void {
+    const next = (this.counts.get(ino) ?? 1) - 1;
+    if (next > 0) this.counts.set(ino, next);
+    else this.counts.delete(ino);
+  }
+}
+
 /**
  * Reclaim a detached (unpinned, nlink === 0) inode; if it is a directory, iteratively detach
  * all unpinned descendant subtrees bottom-up while preserving any still-pinned child directories
@@ -973,18 +992,14 @@ export async function reclaimDetachedSubtreeIfDir(
   if (!raw) return true;
   const decoded = decodeInode(raw);
   if (decoded.nlink > 0n) return true;
-  if (decoded.kind !== "directory") {
-    if (host.isInodePinned(ino)) return false;
-    await host.deleteInodeAndBlocks(ino);
-    return true;
-  }
-  if (!host.beginReclaimingDir(ino)) return false;
+  // The claim keeps a concurrent open from pinning the inode while its deletion is under way.
+  if (!host.beginReclaiming(ino)) return false;
   try {
-    await deleteSubtreeChildrenFromDiskfs(host, ino);
+    if (decoded.kind === "directory") await deleteSubtreeChildrenFromDiskfs(host, ino);
     await host.deleteInodeAndBlocks(ino);
     return true;
   } finally {
-    host.endReclaimingDir(ino);
+    host.endReclaiming(ino);
   }
 }
 
@@ -1009,7 +1024,7 @@ async function deleteSubtreeChildrenFromDiskfs(
     }
   } finally {
     for (const dirIno of claimedChildren) {
-      host.endReclaimingDir(dirIno);
+      host.endReclaiming(dirIno);
     }
   }
 }
@@ -1026,7 +1041,7 @@ async function collectAndClaimChildDirs(
     const batch = await host.btree.scanPrefix(host.roots.dirEntries, prefix, afterKey, 128);
     for (const entry of batch) {
       const child = decodeDirEntry(entry.value);
-      if (child.kind !== "directory" || !host.beginReclaimingDir(child.targetIno)) continue;
+      if (child.kind !== "directory" || !host.beginReclaiming(child.targetIno)) continue;
       claimedChildren.push(child.targetIno);
       visitStack.push(child.targetIno);
     }
