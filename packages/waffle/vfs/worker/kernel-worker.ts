@@ -351,8 +351,12 @@ export class VfsKernelWorkerHost {
       case "attachSpawnedLane":
       case "publishProcess":
       case "fenceSpawnLane":
-      case "exitProcess":
         return ok(req.id, await this.spawns.handle(req, 0));
+      case "exitProcess":
+        await this.spawns.handle(req, 0);
+        // The acknowledgement proves no request of the process can still write its lanes.
+        await this.dispatcher.processExitSettled(req.pid);
+        return { response: { id: req.id, ok: true } };
       case "attachAuthorityLane":
         await this.spawns.handle(req, 0);
         return ok(req.id, undefined, async () => {

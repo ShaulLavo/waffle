@@ -532,3 +532,36 @@ test("a stop proof the page fails to send faults the owner instead of leaving it
   expect(fences).toBe(1);
   host.dispose();
 });
+
+test("a launched group member's owner lane is forgotten at its stop, and only other images' lanes return", async () => {
+  const worker = new InProcessOwnerWorker({});
+  const released: SharedArrayBuffer[] = [];
+  const host = new ProcessOwnerHost({
+    worker: () => worker as unknown as Worker,
+    allocate: (length) => new SharedArrayBuffer(length),
+    release: (buffer) => void released.push(buffer),
+    launch() {},
+    fault() {},
+  });
+  const root = createWorkerProcessTransport({ capacity: 4 });
+  root.data = { pipeRegistry: new PipePublicationRegistry().handle() };
+  const filesystem = createTestVfsIdentity();
+  const rootKey = host.registerRoot(root, filesystem);
+  const member = host.registerImage(rootKey, root, filesystem, true);
+  const single = host.registerImage(rootKey, root, filesystem, true);
+  const lanes = Reflect.get(host, "guestLanes") as Map<number, unknown>;
+  try {
+    // A member's stop is no exit proof: nothing keeps tracking, or later refunds, its lane.
+    host.imageStopped(member.key, false);
+    expect(lanes.has(member.key)).toBe(false);
+    host.imageStopped(single.key, true);
+    host.retireImage(member.key);
+    host.retireImage(single.key);
+    // The owner answers in order, so the member's drop was handled before this one's.
+    await until(() => released.includes(single.channel.lane), "the single image's lane");
+    expect(released).toEqual([single.channel.lane]);
+    expect(lanes.size).toBe(0);
+  } finally {
+    host.dispose();
+  }
+});

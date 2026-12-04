@@ -87,6 +87,13 @@ export interface ProcessFilesystem {
   revoke(identity: FilesystemIdentity): void;
   reap(identity: FilesystemIdentity): void;
   quiesce(identity: FilesystemIdentity): Promise<void>;
+  /**
+   * Every Worker that held the process's lanes has physically stopped. Called once per process,
+   * after its fence and its ticket's physical stop. With `unmapped` false (a memory group
+   * member, whose stop is no exit proof) the lanes are only forgotten, and keep their charges
+   * until disposal or their receipts.
+   */
+  releaseLanes?(identity: FilesystemIdentity, unmapped: boolean): void;
   sweep?(): void;
 }
 export interface ProcessController {

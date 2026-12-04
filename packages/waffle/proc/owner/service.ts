@@ -56,6 +56,8 @@ export type OwnerControlMessage =
 export type OwnerPageMessage =
   | { readonly type: "launch"; readonly payload: OwnerLaunchPayload }
   | { readonly type: "spawn-reply"; readonly id: number; readonly result: number }
+  /** The owner dropped a retired image, and no request it accepted can still write its lane. */
+  | { readonly type: "image-retired"; readonly key: number }
   | { readonly type: "fault"; readonly message: string }
   /** After `kernel-stopped`: the owner holds no view of its lane, so the page may free it. */
   | { readonly type: "kernel-released" };
@@ -79,6 +81,8 @@ export interface OwnerPage {
 export class ProcessOwnerService {
   private readonly roots = new Map<number, OwnerRoot>();
   private readonly images = new Map<number, OwnerImage & { readonly port?: MessagePort }>();
+  /** Accepted image requests by image key, each of which may still complete on its lane. */
+  private readonly inflight = new Map<number, Set<Promise<void>>>();
   private kernel?: LaneKernel;
   /** The stop can arrive before the lane when the kernel was already stopped at its opening. */
   private kernelStopped = false;
@@ -148,16 +152,33 @@ export class ProcessOwnerService {
     this.images.set(message.key, image);
     if (message.port)
       message.port.onmessage = (event: MessageEvent) =>
-        void this.imageRequest(image, event.data as OwnerImageMessage);
+        this.serve(image, event.data as OwnerImageMessage);
+  }
+
+  private serve(image: OwnerImage, message: OwnerImageMessage): void {
+    const requests = this.inflight.get(image.key) ?? new Set<Promise<void>>();
+    this.inflight.set(image.key, requests);
+    const request = this.imageRequest(image, message);
+    requests.add(request);
+    const settled = () => void requests.delete(request);
+    void request.then(settled, settled);
   }
 
   /** Closed to new claims at once; a turn already accepted finishes and its reply goes nowhere. */
   private retire(key: number): void {
     const image = this.images.get(key);
-    if (!image) return;
-    image.retired = true;
-    image.port?.close();
-    this.images.delete(key);
+    if (image) {
+      image.retired = true;
+      image.port?.close();
+      this.images.delete(key);
+    }
+    // A request accepted before retirement may still complete on the lane: the page may treat
+    // the lane as dropped here only once none can.
+    const requests = Array.from(this.inflight.get(key) ?? []);
+    this.inflight.delete(key);
+    void Promise.allSettled(requests).then(() => {
+      if (!this.faulted) this.page.postMessage({ type: "image-retired", key });
+    });
   }
 
   private async imageRequest(image: OwnerImage, message: OwnerImageMessage): Promise<void> {

@@ -75,6 +75,7 @@ export class OwnerRoots {
         : {}),
       allocate: (length) =>
         options.reservations.buffer("control", { kind: "fixed-buffer", length: bytes(length) }),
+      release: (buffer) => options.reservations.release("control", buffer),
       launch: (payload) => this.receipts.receive(payload),
       fault: (error, fence) => this.enterFault(error, fence),
     });
@@ -118,7 +119,7 @@ export class OwnerRoots {
   image(transport: WorkerProcessTransport, filesystem: FilesystemIdentity) {
     const root = this.roots.get(workerProcessState(transport).rootPid);
     if (!root || this.failure !== undefined) return undefined;
-    return this.host.registerImage(root.key, transport, filesystem);
+    return this.host.registerImage(root.key, transport, filesystem, true);
   }
 
   release(pid: number): void {
