@@ -1114,6 +1114,14 @@ const mergingOverStash = then(stashWithStaged, (dir) =>
   nativeIn(dir)("merge", "-q", "--no-ff", "--no-commit", "ahead"),
 );
 
+/** `stashWithStaged`, then a directory at `n`, which the stash adds: empty, or holding a file. */
+function newPathDirectory(holding: boolean) {
+  return then(stashWithStaged, (dir) => {
+    mkdirSync(join(dir, "n"));
+    if (holding) writeFileSync(join(dir, "n/inside"), "inside\n");
+  });
+}
+
 /**
  * `stash apply` and `pop` that fail, or leave the stash's work tree without its index, compared
  * with native Git. Native refuses local work the merge would overwrite with exit 128, restores
@@ -1146,6 +1154,14 @@ const applies: [string, (dir: string) => unknown, string[]][] = [
   ["staged work beside the stash", stagedBesideStash, ["stash", "apply", "--index"]],
   ["a resolved merge", mergingOverStash, ["stash", "apply", "--index"]],
   ["a resolved merge", mergingOverStash, ["stash", "apply"]],
+  ["an empty directory where the stash adds a file", newPathDirectory(false), ["stash", "pop", "--index"]],
+  ["an empty directory where the stash adds a file", newPathDirectory(false), ["stash", "pop"]],
+  ["a directory of untracked files where the stash adds a file", newPathDirectory(true), ["stash", "pop"]],
+  [
+    "a directory of untracked files and a local change",
+    then(newPathDirectory(true), (dir) => writeFileSync(join(dir, "u"), "u local\n")),
+    ["stash", "apply", "--index"],
+  ],
 ];
 
 for (const [name, setup, argv] of applies)

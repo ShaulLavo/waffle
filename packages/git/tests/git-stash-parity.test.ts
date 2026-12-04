@@ -750,6 +750,23 @@ const cases: Record<string, Case> = {
     },
     argv: ["stash", "pop"],
   },
+  "stash push saves a staged change of mode alone": {
+    setup(git, dir) {
+      base(git, dir);
+      chmodSync(join(dir, "f"), 0o755);
+      git("add", "f");
+    },
+    argv: ["stash", "push"],
+  },
+  "stash push saves a staged change of mode alone after core.fileMode is turned off": {
+    setup(git, dir) {
+      base(git, dir);
+      chmodSync(join(dir, "f"), 0o755);
+      git("add", "f");
+      git("config", "core.fileMode", "false");
+    },
+    argv: ["stash", "push"],
+  },
   "stash pop --index restores a staged change of mode alone": {
     setup(git, dir) {
       base(git, dir);
@@ -809,6 +826,35 @@ function fileToDirectory(git: Native, dir: string) {
   git("add", "f");
 }
 
+/** `f` and `a` committed, `f` replaced by an empty directory and `a` edited. */
+function emptyDirectoryForFile(git: Native, dir: string) {
+  base(git, dir, () => write(dir, "a", "a\n"));
+  rmSync(join(dir, "f"));
+  mkdirSync(join(dir, "f"));
+  write(dir, "a", "edited\n");
+}
+
+/** `emptyDirectoryForFile` with only an ignored file in the directory. */
+function ignoredDirectoryForFile(git: Native, dir: string) {
+  emptyDirectoryForFile(git, dir);
+  write(dir, "f/ignored", "ignored\n");
+  write(dir, ".git/info/exclude", "f/ignored\n");
+}
+
+/**
+ * A new `d/x` staged, then `d` replaced by an untracked file and `f` edited, stashed by native
+ * `stash push -u`: the index tree has `d/x`, the untracked tree has `d`, and HEAD has neither.
+ */
+function stagedDirectoryForUntrackedFile(git: Native, dir: string) {
+  base(git, dir);
+  write(dir, "d/x", "x\n");
+  git("add", "d/x");
+  rmSync(join(dir, "d"), { recursive: true });
+  write(dir, "d", "untracked\n");
+  write(dir, "f", "edited\n");
+  git("stash", "-q", "-u");
+}
+
 /** `setup`, then stashed by native Git. */
 function stashed(setup: (git: Native, dir: string) => void) {
   return (git: Native, dir: string) => {
@@ -828,6 +874,9 @@ for (const [name, setup, argv] of [
   ["a stashed directory replaced by a file", stashed(directoryToFile), ["stash", "pop"]],
   ["a stashed directory replaced by a file", stashed(directoryToFile), ["stash", "apply", "--index"]],
   ["a stashed file replaced by a directory", stashed(fileToDirectory), ["stash", "pop"]],
+  ["a file replaced by an empty directory", emptyDirectoryForFile, ["stash", "push"]],
+  ["a file replaced by a directory of ignored files", ignoredDirectoryForFile, ["stash", "push"]],
+  ["a staged directory replaced by an untracked file", stagedDirectoryForUntrackedFile, ["stash", "pop", "--index"]],
 ] as const)
   test(`git ${argv.join(" ")} of ${name} is refused before anything changes`, async () => {
     const dir = mkdtempSync(join(tmpdir(), "waffle-git-stash-parity-"));

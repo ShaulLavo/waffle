@@ -557,7 +557,6 @@ export async function lockRef(
   }
 }
 
-/** Run `step` holding `name`'s lock, which is released however `step` ends. */
 /**
  * Native `lock_raw_ref` on a directory in a ref's place: a tree of empty directories is removed,
  * and anything else blocks the ref. Native names the directory from the work tree's top level.
@@ -583,6 +582,7 @@ async function removeEmptyTree(context: GitContext, path: string): Promise<boole
   return true;
 }
 
+/** Run `step` holding `name`'s lock, which is released however `step` ends. */
 export async function withRefLock<T>(
   context: GitContext,
   name: string,
