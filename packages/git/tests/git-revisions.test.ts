@@ -1,7 +1,17 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -124,6 +134,36 @@ function looseRef(dir: string, ref: string, contents: string) {
   writeFileSync(join(dir, ".git", ref), contents);
 }
 
+/**
+ * `sides`, with every ref packed, then `packed-refs` rewritten by `edit`, which receives its
+ * text. By default, lookups, listing, creating, deleting and the commands that resolve a branch.
+ */
+function packedRecipe(
+  edit: (text: string) => string | Buffer,
+  commands: Recipe["commands"] = PACKED_COMMANDS,
+): Recipe {
+  return {
+    setup(git, dir) {
+      sides(git, dir);
+      git("pack-refs", "--all");
+      const path = join(dir, ".git/packed-refs");
+      writeFileSync(path, edit(readFileSync(path, "utf8")));
+    },
+    commands,
+  };
+}
+
+const PACKED_COMMANDS = [
+  ["rev-parse", "side1"],
+  ["rev-parse", "side2"],
+  ["checkout", "side1"],
+  ["checkout", "side2"],
+  ["merge", "side2"],
+  ["branch"],
+  ["branch", "fresh"],
+  ["branch", "-D", "side2"],
+];
+
 /** `line` is `base`, `one`, `two`, with a shallow boundary at `one` written as `shallow`
  * makes it from that commit's ID. */
 function shallowRecipe(shallow: (oid: string) => string): Recipe {
@@ -166,6 +206,13 @@ interface Recipe {
   setup(git: Native, dir: string): void;
   /** Commands to compare; a function receives native Git in the fixture to name objects. */
   commands: readonly (readonly string[] | ((git: Native) => readonly string[]))[];
+}
+
+/** Put a record whose object ID is 40 `z` bytes first in the sorted `packed-refs`. */
+function malformedFirstRecord(dir: string) {
+  const path = join(dir, ".git/packed-refs");
+  const [header, ...records] = readFileSync(path, "utf8").split(/(?<=\n)/u);
+  writeFileSync(path, [header, `${"z".repeat(40)} refs/heads/aaa\n`].concat(records).join(""));
 }
 
 const recipes: Record<string, Recipe> = {
@@ -614,6 +661,297 @@ const recipes: Record<string, Recipe> = {
       ["switch", "feat"],
     ],
   },
+  "a packed branch whose name ends in U+2029, last in packed-refs": {
+    setup(git, dir) {
+      sides(git, dir);
+      git("branch", "zz", "side1");
+      git("branch", "zz ", "side2");
+      git("pack-refs", "--all");
+    },
+    commands: [
+      ["checkout", "zz"],
+      ["rev-parse", "zz"],
+      ["merge", "zz"],
+      ["checkout", "zz "],
+    ],
+  },
+  "loose refs in each form native reads": {
+    setup(git, dir) {
+      sides(git, dir);
+      const two = git("rev-parse", "side2").trim();
+      looseRef(dir, "FETCH_HEAD", `${two}\t\tbranch 'side2' of https://example.invalid/origin\n`);
+      looseRef(dir, "refs/heads/nul", `${two}\0junk\n`);
+      looseRef(dir, "refs/heads/symnul", "ref: refs/heads/side1\0junk\n");
+      looseRef(dir, "refs/heads/upper", `${two.toUpperCase()}\n`);
+    },
+    commands: [
+      ["rev-parse", "FETCH_HEAD"],
+      ["merge", "FETCH_HEAD"],
+      ["checkout", "nul"],
+      ["rev-parse", "symnul"],
+      ["merge", "symnul"],
+      ["checkout", "upper"],
+      ["switch", "upper"],
+      ["rev-parse", "upper"],
+    ],
+  },
+  "symbolic refs four and five deep": {
+    setup(git, dir) {
+      sides(git, dir);
+      looseRef(dir, "refs/heads/s1", "ref: refs/heads/side1\n");
+      for (const depth of [2, 3, 4, 5])
+        looseRef(dir, `refs/heads/s${depth}`, `ref: refs/heads/s${depth - 1}\n`);
+    },
+    commands: [
+      ["rev-parse", "s4"],
+      ["rev-parse", "s5"],
+      ["merge", "s4"],
+      ["merge", "s5"],
+      ["checkout", "s5"],
+    ],
+  },
+  "a symbolic ref whose target is spelled like an object ID": {
+    setup(git, dir) {
+      sides(git, dir);
+      const one = git("rev-parse", "side1").trim();
+      const two = git("rev-parse", "side2").trim();
+      // A one-level ref named after side2's commit, pointing at side1's.
+      looseRef(dir, two, `${one}\n`);
+      looseRef(dir, "refs/heads/probe", `ref: ${two}\0\n`);
+      looseRef(dir, "refs/heads/plain", `ref: ${two}\n`);
+    },
+    commands: [
+      ["rev-parse", "probe"],
+      ["checkout", "probe"],
+      ["merge", "probe"],
+      ["rev-parse", "plain"],
+      ["checkout", "plain"],
+    ],
+  },
+  "a symbolic ref whose target is a short branch name": {
+    setup(git, dir) {
+      sides(git, dir);
+      looseRef(dir, "refs/heads/short", "ref: side1\0\n");
+      looseRef(dir, "refs/heads/bare", "ref: side2\n");
+    },
+    commands: [
+      ["rev-parse", "short"],
+      ["checkout", "short"],
+      ["branch", "fresh", "short"],
+      ["merge", "bare"],
+    ],
+  },
+  "packed-refs without a final newline": packedRecipe((text) => text.slice(0, -1)),
+  "packed-refs with a tab between object and name": packedRecipe((text) =>
+    text.replace(" refs/heads/side1\n", "\trefs/heads/side1\n"),
+  ),
+  "packed-refs with a comment after the header": packedRecipe((text) =>
+    text.replace("\n", "\n# comment\n"),
+  ),
+  // Native finds refs past the comment by binary search, but `checkout` dies after switching.
+  "packed-refs with a long comment after the header": packedRecipe(
+    (text) => text.replace("\n", "\n# a comment long enough to fill a whole packed-refs record\n"),
+    [["rev-parse", "side1"], ["rev-parse", "side2"], ["branch"], ["branch", "fresh"]],
+  ),
+  "unsorted packed-refs with a comment": packedRecipe((text) =>
+    text.replace(/^.*\n/u, "# pack-refs with: peeled\n# comment\n"),
+  ),
+  "packed-refs whose first line is another comment": packedRecipe((text) =>
+    text.replace(/^.*\n/u, "# hello\n"),
+  ),
+  "packed-refs with a CRLF line": packedRecipe((text) =>
+    text.replace(" refs/heads/side2\n", " refs/heads/side2\r\n"),
+  ),
+  "packed-refs with a raw byte in an unknown header trait": packedRecipe((text) =>
+    Buffer.concat([
+      Buffer.from(text.replace(/^(.*)\n/u, "$1")),
+      Buffer.from([0xff, 0x0a]),
+      Buffer.from(text.replace(/^.*\n/u, "")),
+    ]),
+  ),
+  // Native rewrites packed-refs before it removes a loose ref, so a file it cannot read fails
+  // the delete with the loose branch kept. (`branch -d` dies earlier in native, when parsing a
+  // commit lists `refs/replace/` and reads the record after it; Waffle has no replace refs.)
+  // Native reads the packed record a delete names, and every record only when it rewrites the
+  // file, so a malformed record fails only a delete that rewrites packed-refs.
+  "deleting a packed branch beside an unreadable packed-refs record": {
+    setup(git, dir) {
+      sides(git, dir);
+      git("branch", "drop", "side2");
+      git("pack-refs", "--all");
+      git("update-ref", "refs/heads/drop", "side1");
+      malformedFirstRecord(dir);
+    },
+    commands: [
+      ["branch", "-D", "drop"],
+      ["branch", "-d", "drop"],
+    ],
+  },
+  // Native locks `<ref>.lock` and `packed-refs.lock` before it publishes anything, and rewrites
+  // packed-refs through `packed-refs.new`, so a delete that cannot finish changes nothing.
+  "deleting a packed branch with an empty directory in its loose place": {
+    setup(git, dir) {
+      sides(git, dir);
+      git("branch", "drop", "side1");
+      git("pack-refs", "--all");
+      mkdirSync(join(dir, ".git/refs/heads/drop"));
+    },
+    commands: [
+      ["branch", "-D", "drop"],
+      ["branch", "-d", "drop"],
+    ],
+  },
+  "deleting a branch whose loose ref is locked": {
+    setup(git, dir) {
+      sides(git, dir);
+      git("branch", "drop", "side1");
+      git("pack-refs", "--all");
+      git("update-ref", "refs/heads/drop", "side2");
+      writeFileSync(join(dir, ".git/refs/heads/drop.lock"), "");
+    },
+    commands: [["branch", "-D", "drop"]],
+  },
+  "deleting a branch while packed-refs is locked": {
+    setup(git, dir) {
+      sides(git, dir);
+      git("config", "core.packedRefsTimeout", "0");
+      git("branch", "drop", "side1");
+      git("pack-refs", "--all");
+      git("update-ref", "refs/heads/drop", "side2");
+      git("branch", "loose", "side1");
+      writeFileSync(join(dir, ".git/packed-refs.lock"), "");
+    },
+    commands: [
+      ["branch", "-D", "drop"],
+      ["branch", "-D", "loose"],
+    ],
+  },
+  "deleting nested branches removes the directories they emptied": {
+    setup(git, dir) {
+      sides(git, dir);
+      git("branch", "a/b/packed", "side1");
+      git("branch", "a/b/kept", "side1");
+      git("pack-refs", "--all");
+      git("branch", "x/y/loose", "side1");
+      git("branch", "x/kept", "side1");
+      git("branch", "p/q/alone", "side1");
+    },
+    commands: [
+      ["branch", "-D", "a/b/packed"],
+      ["branch", "-D", "x/y/loose"],
+      ["branch", "-D", "p/q/alone"],
+    ],
+  },
+  "deleting a loose branch beside an unreadable packed-refs record": {
+    setup(git, dir) {
+      sides(git, dir);
+      git("pack-refs", "--all");
+      git("branch", "drop", "side1");
+      malformedFirstRecord(dir);
+    },
+    commands: [["branch", "-D", "drop"]],
+  },
+  "deleting a symbolic branch": {
+    setup(git, dir) {
+      sides(git, dir);
+      looseRef(dir, "refs/heads/drop", "ref: refs/heads/missing\n");
+      looseRef(dir, "refs/heads/alias", "ref: refs/heads/side2\n");
+    },
+    commands: [
+      ["branch", "-D", "drop"],
+      ["branch", "-d", "drop"],
+      ["branch", "-d", "alias"],
+    ],
+  },
+  // Native copies the header as a C string, so its traits end at a NUL: this file is unsorted.
+  "packed-refs whose sorted trait follows a NUL": packedRecipe(
+    (text) => {
+      const records = text.replace(/^.*\n/u, "");
+      return `# pack-refs with: ignored\0 sorted \n${records.slice(0, 40)} refs/heads/zz\n${records}`;
+    },
+    [["rev-parse", "zz"], ["checkout", "zz"], ["branch", "-D", "zz"], ["branch", "-D", "side2"]],
+  ),
+  "packed-refs with no space after the header's colon": packedRecipe((text) =>
+    text.replace("# pack-refs with: ", "# pack-refs with:"),
+  ),
+  // Native writes every kept record anew: a lowercase object ID, a space, a zero object ID and
+  // no peeled line for a broken name, and a tag's peeled line.
+  "deleting from packed-refs that native writes differently": {
+    setup(git, dir) {
+      sides(git, dir);
+      git("tag", "-a", "-m", "annotated", "annotated", "side1");
+      git("pack-refs", "--all");
+      const path = join(dir, ".git/packed-refs");
+      const text = readFileSync(path, "utf8");
+      const oid = git("rev-parse", "side1").trim();
+      const broken = `${oid.toUpperCase()} refs/heads/keep..bad\n^${oid}\n`;
+      writeFileSync(
+        path,
+        text
+          .replace(`${oid} refs/heads/side1\n`, `${oid.toUpperCase()}\trefs/heads/side1\n`)
+          .replace(/(.* refs\/heads\/main\n)/u, `${broken}$1`),
+      );
+    },
+    commands: [
+      ["branch", "-D", "side2"],
+      ["rev-parse", "side1"],
+      ["rev-parse", "annotated"],
+    ],
+  },
+  "checkout.defaultRemote choosing among remotes that have a branch": {
+    setup(git, dir) {
+      sides(git, dir);
+      for (const remote of ["origin", "mirror"])
+        git("remote", "add", remote, `https://example.invalid/${remote}.git`);
+      git("update-ref", "refs/remotes/origin/feat", "side1");
+      git("update-ref", "refs/remotes/mirror/feat", "side2");
+      git("update-ref", "refs/remotes/origin/solo", "side1");
+      git("config", "checkout.defaultRemote", "mirror");
+    },
+    commands: [
+      ["checkout", "feat"],
+      ["switch", "feat"],
+      ["checkout", "solo"],
+    ],
+  },
+  "checkout.defaultRemote with no value": {
+    setup(git, dir) {
+      sides(git, dir);
+      git("remote", "add", "origin", "https://example.invalid/origin.git");
+      git("update-ref", "refs/remotes/origin/solo", "side1");
+      writeFileSync(join(dir, ".git/config"), `${readFileSync(join(dir, ".git/config"), "utf8")}[checkout]\n\tdefaultRemote\n`);
+    },
+    commands: [
+      ["checkout", "solo"],
+      ["switch", "solo"],
+      ["checkout", "side1"],
+    ],
+  },
+  "branch with a start point that names nothing, and deleting a missing branch": {
+    setup(git, dir) {
+      sides(git, dir);
+    },
+    commands: [
+      ["branch", "fresh", "missing"],
+      ["branch", "fresh", "side1"],
+      ["branch", "-D", "missing"],
+      ["branch", "-d", "missing"],
+    ],
+  },
+  "checkout.defaultRemote naming a remote without the branch": {
+    setup(git, dir) {
+      sides(git, dir);
+      for (const remote of ["origin", "mirror"])
+        git("remote", "add", remote, `https://example.invalid/${remote}.git`);
+      git("update-ref", "refs/remotes/origin/feat", "side1");
+      git("update-ref", "refs/remotes/mirror/feat", "side2");
+      git("config", "checkout.defaultRemote", "elsewhere");
+    },
+    commands: [
+      ["checkout", "feat"],
+      ["switch", "feat"],
+    ],
+  },
   "HEAD and names that match nothing": {
     setup(git, dir) {
       commit(git, dir, "base");
@@ -643,7 +981,25 @@ function state(dir: string) {
     refs: read("for-each-ref", "--format=%(refname) %(objectname) %(symref)"),
     config: read("config", "--get-regexp", "^branch\\."),
     worktree: read("status", "--porcelain", "--untracked-files=all"),
+    // Read directly, since `for-each-ref` fails on a packed-refs file native cannot read.
+    loose: looseRefs(dir),
+    locks: readdirSync(join(dir, ".git")).filter((name) => /\.(lock|new)$/u.test(name)),
+    packed: existsSync(join(dir, ".git/packed-refs"))
+      ? readFileSync(join(dir, ".git/packed-refs")).toString("latin1")
+      : undefined,
   };
+}
+
+/** Every loose ref file under `.git/refs` with its bytes, and every directory. */
+function looseRefs(dir: string) {
+  const root = join(dir, ".git/refs");
+  return readdirSync(root, { recursive: true, encoding: "utf8" })
+    .sort()
+    .map((path) =>
+      statSync(join(root, path)).isFile()
+        ? `${path} ${readFileSync(join(root, path)).toString("latin1")}`
+        : `${path}/`,
+    );
 }
 
 /** Commands whose output is the result, so the comparison includes stdout. */

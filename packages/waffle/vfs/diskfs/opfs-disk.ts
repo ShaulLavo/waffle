@@ -1,8 +1,10 @@
 import { Errno, VfsErrnoError } from "../errno.js";
+import { DEFAULT_TAKEOVER_GRACE_MS } from "../ownership/takeover.js";
 import { BLOCK_SIZE } from "../types.js";
-import type { ExtentDisk, ExtentWriteBatchItem } from "./disk.js";
+import type { ExtentDisk, ExtentWriteBatchItem, SelectVolumeRoot, VolumeHead } from "./disk.js";
 import { CorruptDiskError, type BlockAddress } from "./format.js";
 import type { OpfsIoRequest, OpfsIoResponse } from "./opfs-io-worker.js";
+import { readVolumeHeadInOrder } from "./volume-head.js";
 
 /**
  * Aggregate OPFS sync-handle budget shared across all open volumes in a runtime (§6.2).
@@ -105,6 +107,8 @@ export class OpfsExtentDisk implements ExtentDisk {
   >();
   private nextId = 1;
   private closed = false;
+  private _handlesClosed = false;
+  private handlesReleased = false;
   private _faulted = false;
   /** Terminal I/O-worker loss: every pending and later request rejects with it. */
   private lost: Error | undefined;
@@ -153,6 +157,16 @@ export class OpfsExtentDisk implements ExtentDisk {
 
   get faulted(): boolean {
     return this._faulted;
+  }
+
+  /** True from the moment close() begins, before its request reaches the I/O Worker. */
+  get closing(): boolean {
+    return this.closed;
+  }
+
+  /** True once the I/O Worker answered close, so it holds no OPFS handle for this volume. */
+  get handlesClosed(): boolean {
+    return this._handlesClosed;
   }
 
   static async open(options: OpfsExtentDiskOptions): Promise<OpfsExtentDisk> {
@@ -313,6 +327,16 @@ export class OpfsExtentDisk implements ExtentDisk {
     await this.send({ id: 0, incarnation: this.incarnation, kind: "write-runs", runs }, transfer);
   }
 
+  /**
+   * OPFS fences at open: the I/O Worker holds the volume's exclusive `meta` sync access handle,
+   * so no earlier owner can still publish a root.
+   */
+  async claimOwnership(): Promise<void> {}
+
+  readVolumeHead(selectRoot: SelectVolumeRoot): Promise<VolumeHead> {
+    return readVolumeHeadInOrder(this, selectRoot);
+  }
+
   async readMeta(slot: 0 | 1, into: Uint8Array): Promise<void> {
     this.assertOpen();
     if (into.byteLength !== BLOCK_SIZE) {
@@ -368,24 +392,41 @@ export class OpfsExtentDisk implements ExtentDisk {
     await this.send({ id: 0, incarnation: this.incarnation, kind: "reclaim-extent", extent });
   }
 
-  /** Close the volume. A failed close (or an earlier worker loss) rejects after cleanup. */
+  /**
+   * Close the volume. A failed close (or an earlier worker loss) rejects after cleanup and keeps
+   * the handle reservation for `releaseHandles()`.
+   */
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
-    const failure: unknown =
-      this.lost ??
-      (await this.send({ id: 0, incarnation: this.incarnation, kind: "close" }).then(
-        () => undefined,
-        (error: unknown) => error,
-      ));
-    for (const [id, entry] of this.pending) {
-      this.pending.delete(id);
-      entry.reject(new VfsErrnoError(Errno.EIO, "OPFS disk closed"));
+    const timer = setTimeout(
+      () => this.fail(new VfsErrnoError(Errno.EIO, "OPFS I/O worker close timed out")),
+      DEFAULT_TAKEOVER_GRACE_MS,
+    );
+    try {
+      await this.send({ id: 0, incarnation: this.incarnation, kind: "close" });
+      this._handlesClosed = true;
+      this.releaseHandles();
+    } finally {
+      clearTimeout(timer);
+      for (const [id, entry] of this.pending) {
+        this.pending.delete(id);
+        entry.reject(new VfsErrnoError(Errno.EIO, "OPFS disk closed"));
+      }
+      this.port.close();
     }
-    this.port.close();
+  }
+
+  /**
+   * Return this volume's handle reservation, once. A close the I/O Worker answered returns it; a
+   * Worker that never answered may still hold every handle, so its owner returns it only after
+   * that Worker is retired.
+   */
+  releaseHandles(): void {
+    if (this.handlesReleased) return;
+    this.handlesReleased = true;
     this.extraHandleBudget?.release(this.reservedHandles);
     this.runtimeHandleBudget.release(this.reservedHandles);
-    if (failure) throw failure;
   }
 
   private assertOpen(): void {

@@ -31,6 +31,7 @@
       "Pass EILSEQ from listing refs on instead of returning an empty list",
       "Do not walk into untracked directories that checkout cannot change",
       "Do not walk into a submodule's work tree during checkout",
+      "Write the index through index.lock, failing on another writer's lock or change, and skip a stat refresh that cannot take it",
       "Skip .git entries and the metadata directory in the work-tree walker",
       "Share the tree parser's reserved-name rule as isReservedEntryName, exported from managers",
       "Pass the resolved gitdir to statusMatrix's ignore check",
@@ -40,7 +41,11 @@
       "Read a config section header's comment up to the end of the line",
       "Keep form feed and vertical tab in config values, as Git's isspace does",
       "Write a symbolic ref's target without trimming it",
-      "Read loose refs with native's ASCII whitespace rules and an optional space after ref:",
+      "Read loose refs as native parse_loose_ref_contents does: ASCII whitespace, ref: with optional space, NUL-ended targets, either-case IDs with trailing metadata",
+      "Follow a symbolic ref's target by its exact ref name, and treat other loose contents as broken",
+      "Read, list and rewrite packed-refs with one byte-level reader following refs/packed-backend.c, exported from the core entry with checkRefnameFormat and GitConfigManager",
+      "Refuse packed-refs with EILSEQ when a record's name is not valid UTF-8",
+      "Read a config variable with no '=' as boolean true",
       "Read .git/shallow in native fgets records and refuse one without an object ID"
     ],
     "licenseSha256": "b916888fb16893c3a1df138543f994b96bb6892d74b6777c3a080d9cd2520c48"

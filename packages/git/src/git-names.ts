@@ -3,11 +3,7 @@ import { GitIndexManager, isReservedEntryName } from "#isomorphic-git/managers";
 import { FileSystem } from "#isomorphic-git/models";
 import { GitFailure, type GitContext } from "./git-context";
 import { NOT_UTF8 } from "./git-filesystem";
-
-declare module "isomorphic-git/managers" {
-  /** The tree parser's reserved-name rule, which the patched managers entry exports. */
-  export function isReservedEntryName(name: string): boolean;
-}
+import { packedRefs } from "./git-refs";
 
 /**
  * Refuse, before a command changes anything, every name it could not safely write back or
@@ -31,7 +27,7 @@ export async function requireSafeNames(
   commits: readonly string[] = [],
   { head: readsHead = true } = {},
 ) {
-  await listDeep(context, `${context.gitdir}/refs`);
+  await requireRefNames(context);
   await list(context, `${context.gitdir}/objects/pack`);
   const metadata = metadataPath(context);
   try {
@@ -73,6 +69,15 @@ function requirePath(path: string, metadata: string | undefined) {
   const reserved = path.split("/").some(isReservedEntryName);
   const inside = metadata !== undefined && (path === metadata || path.startsWith(`${metadata}/`));
   if (reserved || inside) throw new GitFailure(`invalid path '${path}'`, 128);
+}
+
+/**
+ * Refuse a ref name that is not valid UTF-8, loose or packed, before upstream lists or rewrites
+ * refs: deleting one packed branch would write every other packed name back.
+ */
+export async function requireRefNames(context: GitContext) {
+  await listDeep(context, `${context.gitdir}/refs`);
+  await packedRefs(context);
 }
 
 /**
