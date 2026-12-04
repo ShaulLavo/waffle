@@ -115,14 +115,12 @@ async function deleteStorage(entry: StorageEntry): Promise<void> {
 }
 
 /**
- * A module Worker URL that runs `workerURL` after wrapping `createSyncAccessHandle()`: the first
- * request for an extent file is made while this Worker already holds that file, as the last
- * owner still does for a moment after its Web Lock is gone. The held handle closes as soon as
- * the native request settles, before its refusal reaches the caller, and the refusal is posted
- * to `channel`. Revoke the returned URLs.
+ * Wrap `createSyncAccessHandle()` so the first extent request runs while the Worker already
+ * holds that file, as the last owner can after losing its Web Lock. Release the held handle
+ * before returning the refusal and report it on `channel`.
  */
-function extentContentionURLs(workerURL: string | URL, channel: string): string[] {
-  const probe = `const channel = new BroadcastChannel(${JSON.stringify(channel)});
+function extentContentionProbe(channel: string): string {
+  return `const channel = new BroadcastChannel(${JSON.stringify(channel)});
 const prototype = FileSystemFileHandle.prototype;
 const create = prototype.createSyncAccessHandle;
 let contended = false;
@@ -140,13 +138,11 @@ prototype.createSyncAccessHandle = async function () {
     if (refused) channel.postMessage({ file: this.name });
   }
 };`;
-  return instrumentWorker(workerURL, probe);
 }
 
 const CLOSE_SEND_FAILURE = "Injected OPFS close send failure";
 
-function closeSendFailureURLs(workerURL: string | URL): string[] {
-  const probe = `if (self.location.hash !== "#opfs-io") {
+const CLOSE_SEND_FAILURE_PROBE = `if (self.location.hash !== "#opfs-io") {
   const send = MessagePort.prototype.postMessage;
   MessagePort.prototype.postMessage = new Proxy(send, {
     apply(target, port, args) {
@@ -155,8 +151,6 @@ function closeSendFailureURLs(workerURL: string | URL): string[] {
     },
   });
 }`;
-  return instrumentWorker(workerURL, probe);
-}
 
 function instrumentWorker(workerURL: string | URL, probe: string): string[] {
   const target = new URL(workerURL, globalThis.location.href).href;
@@ -193,7 +187,9 @@ async function remountAfterFailedClose(open: OpenWorkspace): Promise<void> {
     }
   };
   try {
-    const first = await open(0, closeSendFailureURLs);
+    const first = await open(0, (workerURL) =>
+      instrumentWorker(workerURL, CLOSE_SEND_FAILURE_PROBE),
+    );
     await first.writeFileDurable("/handoff.txt", "kept");
     const [root, ...support] = first.mounts.list();
     check(root && held, "Expected a named OPFS root and its page-owned Worker");
@@ -326,7 +322,9 @@ const workspaceCases: readonly WorkspaceCase[] = [
       try {
         // The refusal report is only for the check below; the hold never waits on it.
         const refusal = firstMessage<ExtentRefusal>(channel, 30_000);
-        const second = await open(0, (source) => extentContentionURLs(source, channel.name));
+        const second = await open(0, (source) =>
+          instrumentWorker(source, extentContentionProbe(channel.name)),
+        );
         check(await refusal, "The new owner opened without being refused a held extent");
         check((await second.readText("/handoff.txt")) === "kept", "Handoff lost committed data");
         await second.dispose();
