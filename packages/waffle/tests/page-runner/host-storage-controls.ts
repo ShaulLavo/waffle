@@ -44,81 +44,83 @@ async function rejectedReceiver(host: HostCase, source: string): Promise<void> {
   );
   check(result === true, "Receiver admitted overlapping or duplicate operation");
 }
+function observePending(operation: Promise<unknown>): () => boolean {
+  let pending = true;
+  const settle = () => {
+    pending = false;
+  };
+  void operation.then(settle, settle);
+  return () => pending;
+}
 async function waitingAllocation(host: HostCase, mode: string): Promise<string> {
   // Capture the real registered operation, not a fabricated completion or report.
   await host.script(`const receiver=window.__hostCase, allocate=receiver.allocateDatabase.bind(receiver), task=receiver.task.bind(receiver);
 receiver.allocateDatabase=(operation,name)=>{allocate(operation,name); window.__storageControl.operation=operation;};
 receiver.task=(operation,source)=>{task(operation,source); window.__storageControl.operation=operation;};`);
   const allocation = host.allocateDatabase(ownedPrefix);
-  let settled = false;
-  void allocation.then(
-    () => {
-      settled = true;
-    },
-    () => {
-      settled = true;
-    },
-  );
-  try {
-    while (!(await host.script("return window.__storageControl.allocationSeen;")))
-      await host.sleep(10);
-    await noConstruction(host);
-    check(!settled, "Host returned before actual allocation ACK");
-    if (mode === "slot") {
-      await rejectedReceiver(
-        host,
-        "window.__hostCase.task('overlap-task', 'throw new Error(\"MUST_NOT_RUN\")')",
-      );
-      await rejectedReceiver(
-        host,
-        "window.__hostCase.allocateDatabase('overlap-allocation', 'waffle-workspace')",
-      );
-    }
-    await host.script("window.__storageControl.release();");
-    const name = await allocation;
-    await rejectedReceiver(
-      host,
-      "window.__hostCase.allocateDatabase(window.__storageControl.operation, 'waffle-workspace')",
-    );
-    await rejectedReceiver(
-      host,
-      "window.__hostCase.task(window.__storageControl.operation, 'throw new Error(\"MUST_NOT_RUN\")')",
-    );
-    return name;
-  } finally {
-    // The registered promise remains owned even if an observer assertion fails.
-    void allocation.catch(() => {});
+  const isPending = observePending(allocation);
+  while (!(await host.script("return window.__storageControl.allocationSeen;")))
+    await host.sleep(10);
+  await noConstruction(host);
+  check(isPending(), "Host returned before actual allocation ACK");
+  if (mode === "late") {
+    // Expire the body clock once the ledger contains the allocation and the ACK is held.
+    host.setTimeout(1);
+    return allocation;
   }
+  if (mode === "slot") {
+    await rejectedReceiver(
+      host,
+      "window.__hostCase.task('overlap-task', 'throw new Error(\"MUST_NOT_RUN\")')",
+    );
+    await rejectedReceiver(
+      host,
+      "window.__hostCase.allocateDatabase('overlap-allocation', 'waffle-workspace')",
+    );
+  }
+  await host.script("window.__storageControl.releaseAllocation();");
+  const name = await allocation;
+  await rejectedReceiver(
+    host,
+    "window.__hostCase.allocateDatabase(window.__storageControl.operation, 'waffle-workspace')",
+  );
+  await rejectedReceiver(
+    host,
+    "window.__hostCase.task(window.__storageControl.operation, 'throw new Error(\"MUST_NOT_RUN\")')",
+  );
+  return name;
 }
-async function ordinarySlot(host: HostCase): Promise<void> {
+async function ordinaryTask(host: HostCase, mode: "slot" | "live"): Promise<void> {
   const task = host.task(
-    "await new Promise(resolve => { window.__storageControl.release = resolve; });",
+    "await new Promise(resolve => { window.__storageControl.releaseTask = resolve; });",
   );
-  try {
-    await host.sleep(30);
-    await rejectedReceiver(
-      host,
-      "window.__hostCase.allocateDatabase('ordinary-overlap', 'waffle-workspace')",
-    );
-    await host.script("window.__storageControl.release();");
-    await task;
-    await rejectedReceiver(
-      host,
-      "window.__hostCase.allocateDatabase(window.__storageControl.operation, 'waffle-workspace')",
-    );
-  } finally {
-    void task.catch(() => {});
+  const isPending = observePending(task);
+  while (!(await host.script("return typeof window.__storageControl.releaseTask === 'function';")))
+    await host.sleep(10);
+  check(isPending(), "Host returned before the ordinary task completed");
+  if (mode === "live") {
+    host.setTimeout(1);
+    return task;
   }
+  await rejectedReceiver(
+    host,
+    "window.__hostCase.allocateDatabase('ordinary-overlap', 'waffle-workspace')",
+  );
+  await host.script("window.__storageControl.releaseTask();");
+  await task;
+  await rejectedReceiver(
+    host,
+    "window.__hostCase.allocateDatabase(window.__storageControl.operation, 'waffle-workspace')",
+  );
 }
 async function drive(host: HostCase, mode: string): Promise<unknown> {
-  const name = ["delayed", "slot"].includes(mode)
+  const name = ["delayed", "slot", "late"].includes(mode)
     ? await waitingAllocation(host, mode)
     : await host.allocateDatabase(ownedPrefix);
   await host.script(
     "window.__storageControl.returned = true; window.__storageControl.returnedAt=performance.timeOrigin+performance.now();",
   );
-  if (mode === "slot") await ordinarySlot(host);
-  if (mode === "live") await host.task("await new Promise(() => {});");
+  if (mode === "slot" || mode === "live") await ordinaryTask(host, mode);
   await host.task(`await window.__storageControl.exercise(${JSON.stringify(name)});`);
   const reused = await host.allocateDatabase(ownedPrefix);
   check(reused === name, "Allocation changed exact name");
@@ -143,21 +145,25 @@ async function drive(host: HostCase, mode: string): Promise<unknown> {
   return actual;
 }
 class StorageDriver extends PlaywrightDriver {
+  // The storage assertions span page navigations within one context.
+  protected override readonly contextPersistence = "ephemeral";
   observation: unknown;
   admissionRejected = false;
   terminalRejected = false;
   override async script(source: string, signal: AbortSignal): Promise<unknown> {
     if (!this.admissionRejected && source.includes("Host receiver admission repeated")) {
       const rejected = await super.script(
-        "try { window.__hostCase.allocateDatabase('before-admission', 'waffle-workspace'); return false; } catch(error) { return String(error).includes('Duplicate or out-of-phase task'); }",
+        "if (window.__suiteConfiguration.caseId !== 'storage') return null; try { window.__hostCase.allocateDatabase('before-admission', 'waffle-workspace'); return false; } catch(error) { return String(error).includes('Duplicate or out-of-phase task'); }",
         signal,
       );
-      check(rejected === true, "Receiver allocated before host admission");
-      this.admissionRejected = true;
+      if (rejected !== null) {
+        check(rejected === true, "Receiver allocated before host admission");
+        this.admissionRejected = true;
+      }
     }
     if (source.includes("r.retired = true")) {
       const rejected = await super.script(
-        "if (window.__suiteConfiguration.role !== 'case') return null; try { window.__hostCase.allocateDatabase('after-case', 'waffle-workspace'); return false; } catch(error) { return String(error).includes('Duplicate or out-of-phase task'); }",
+        "if (window.__suiteConfiguration.caseId !== 'storage') return null; try { window.__hostCase.allocateDatabase('after-case', 'waffle-workspace'); return false; } catch(error) { return String(error).includes('Duplicate or out-of-phase task'); }",
         signal,
       );
       if (rejected !== null) {
@@ -207,6 +213,15 @@ export async function hostStorageControl(
     suite: "host-storage-control",
     inventory: () => [
       {
+        id: "seed",
+        label: "seed sentinels",
+        request: () => ({ mode: "seed" }),
+        drive: async (host) => {
+          await host.task("await window.__storageControl.seedSentinels();");
+          return true;
+        },
+      },
+      {
         id: "storage",
         label: "storage",
         request: () => ({ mode }),
@@ -214,7 +229,7 @@ export async function hostStorageControl(
       },
     ],
     policy: {
-      listIds: () => ["storage"],
+      listIds: () => ["seed", "storage"],
       requireResult: true,
       allocation: ownedDatabase(mode === "policy" ? "not-host-storage" : ownedPrefix),
       check() {},
@@ -223,7 +238,7 @@ export async function hostStorageControl(
     budgets: () => ({
       hello: 4000,
       heartbeat: 2000,
-      case: ["late", "live"].includes(mode) ? 200 : 15_000,
+      case: 15_000,
       teardown: 2000,
       caseDocument: 25_000,
       group: 5000,
@@ -241,6 +256,15 @@ export async function hostStorageControl(
   );
   checkStorageResult(result, driver, mode, infra);
 }
+function checkHeldOperationTimeout(outcome: unknown, mode: "late" | "live"): void {
+  check(
+    record(outcome) &&
+      record(outcome.body) &&
+      outcome.body.status === "fail" &&
+      outcome.body.error === "Error: Host setup/body timed out",
+    `Expected the held ${mode} operation to time out: ${JSON.stringify(outcome)}`,
+  );
+}
 function checkStorageResult(
   result: Awaited<ReturnType<typeof runPageSuite>>,
   driver: StorageDriver | undefined,
@@ -251,7 +275,14 @@ function checkStorageResult(
   if (infra) expectedExit = 2;
   else if (mode === "ordinary") expectedExit = 1;
   check(result.exit === expectedExit, `Storage ${mode} wrong exit: ${JSON.stringify(result)}`);
-  check(result.ledger.length === (mode === "policy" ? 0 : 1), "Incorrect accepted ledger");
+  check(
+    result.outcomes.seed?.status === "pass",
+    `Sentinel setup failed: ${JSON.stringify(result.failures)}`,
+  );
+  check(
+    result.ledger.length === (mode === "policy" ? 0 : 1),
+    `Incorrect accepted ledger: ${JSON.stringify(result.failures)}`,
+  );
   check(driver?.admissionRejected, "Actual pre-admission receiver guard was not exercised");
   if (!infra) check(driver.terminalRejected, "Actual terminal receiver guard was not exercised");
   const observed = driver.observation;
@@ -259,6 +290,7 @@ function checkStorageResult(
     record(observed) && observed.sentinelsChecked === 2,
     `Sentinel contents were not verified: ${JSON.stringify(observed)}`,
   );
+  if (mode === "late" || mode === "live") checkHeldOperationTimeout(result.results.storage, mode);
   if (["exhausted", "late", "policy", "live"].includes(mode)) {
     check(
       observed.constructors === 0 &&
@@ -277,7 +309,7 @@ function checkStorageResult(
           (mode === "policy" &&
             typeof observed.reporter.pending === "number" &&
             observed.reporter.pending > 0)),
-      "Poisoned reporter was fabricated as settled",
+      "Allocation reported task completion with a poisoned reporter",
     );
   }
   if (["late", "live", "exhausted", "policy"].includes(mode))
@@ -300,7 +332,7 @@ function checkStorageResult(
   if (mode === "blocked") {
     check(
       JSON.stringify(result.storageRemaining) === JSON.stringify(result.ledger),
-      "Blocked deletion lost the exact remaining entry",
+      `Blocked deletion lost the exact remaining entry: ${JSON.stringify(result.failures)}`,
     );
     check(
       result.failures.some((failure) => failure.category === "storage-cleanup"),
