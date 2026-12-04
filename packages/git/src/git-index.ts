@@ -99,7 +99,7 @@ async function releaseLock(context: GitContext, lock: string) {
 }
 
 /** A warning that cannot be written is dropped; it never changes the command's result. */
-async function warn(context: GitContext, text: string) {
+export async function warn(context: GitContext, text: string) {
   try {
     await context.invocation.stderr(new TextEncoder().encode(text));
   } catch {
