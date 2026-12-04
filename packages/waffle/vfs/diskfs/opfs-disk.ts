@@ -157,6 +157,11 @@ export class OpfsExtentDisk implements ExtentDisk {
     return this._faulted;
   }
 
+  /** True from the moment close() begins, before its request reaches the I/O Worker. */
+  get closing(): boolean {
+    return this.closed;
+  }
+
   /** True once the I/O Worker answered close, so it holds no OPFS handle for this volume. */
   get handlesClosed(): boolean {
     return this._handlesClosed;

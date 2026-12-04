@@ -873,13 +873,13 @@ export class VfsKernelWorkerHost {
     let disk: OpfsDisk | undefined;
     let retiring = false;
     // A lost I/O Worker fails the disk terminally. A running filesystem is fenced, unless the
-    // volume was already retiring; during startup the mount, or else `init`, fails with `EIO`.
+    // volume had begun closing; during startup the mount, or else `init`, fails with `EIO`.
     const onLost = () => {
       const error = new VfsErrnoError(Errno.EIO, "OPFS I/O worker failed");
       lost.abort(error);
       disk?.fail(error);
       this.retireIoWorker(io.worker);
-      if (retiring) return;
+      if (retiring || disk?.closing) return;
       if (this.initialized) {
         this.reportOwnerLost(error.message);
         return;

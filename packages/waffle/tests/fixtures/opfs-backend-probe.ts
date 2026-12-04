@@ -600,13 +600,15 @@ async function probeLockHandoff() {
 }
 
 /**
- * Detach the page-owned OPFS root behind an open reference, mount an IndexedDB replacement, and
- * time out the reference's close. The old I/O Worker then fails before the page handles
- * "retire", so the page reports "lost" first. Only that volume ends: the replacement keeps
- * serving, and the old lock waits for the page's stop.
+ * Close a page-owned OPFS root whose I/O Worker then fails, and report whether only that volume
+ * ended. `after-deadline` and `mid-close` detach the root behind an open reference, mount an
+ * IndexedDB replacement and close the reference; the Worker fails after the close deadline (the
+ * page reports "lost" before it handles "retire") or after it received the close but before the
+ * deadline. `last-volume` unmounts the root, the only volume, and fails the Worker mid-close; the
+ * replacement mounts afterwards.
  */
-async function probeLossWhileRetiring() {
-  const name = "opfs-loss-while-retiring";
+async function probeLossWhileRetiring(mode: "after-deadline" | "mid-close" | "last-volume") {
+  const name = `opfs-loss-while-retiring-${mode}`;
   const lock = `waffle-diskfs-lock-${name}`;
   const { id: replacement } = await createBrowserWorkspacesApi().create({ name: "replacement" });
   const fs = new SharedFilesystem({ storage: "opfs", name, worker: "./kernel-worker.js" });
@@ -616,22 +618,29 @@ async function probeLossWhileRetiring() {
   const io = PageWorker.io.at(-1)!;
   const received = Promise.withResolvers<void>();
   io.onUnansweredClose = () => received.resolve();
-  const reference = await fs.root("/");
-  await fs.mounts.unmount(root!.id, { detach: true });
-  await fs.mounts.mount({ at: "/", type: "diskfs", workspace: replacement });
+  const reference = mode === "last-volume" ? undefined : await fs.root("/");
+  if (reference) {
+    await fs.mounts.unmount(root!.id, { detach: true });
+    await fs.mounts.mount({ at: "/", type: "diskfs", workspace: replacement });
+  }
   const retire = holdRetire();
   const clock = holdCloseDeadline();
   try {
     let closeSettled = false;
-    const closing = outcome(reference.close()).finally(() => (closeSettled = true));
+    const closing = outcome(reference ? reference.close() : fs.mounts.unmount(root!.id)).finally(
+      () => (closeSettled = true),
+    );
     await received.promise;
-    await clock.expire();
-    const deliver = await retire.sent;
+    if (mode === "after-deadline") {
+      await clock.expire();
+      await retire.sent;
+    }
     io.fail();
     await drain();
     const afterLoss = { closeSettled, lockHeld: locks.held(lock), ownerLost: fs.ownershipLost };
-    deliver();
+    (await retire.sent)();
     const closed = await closing;
+    if (!reference) await fs.mounts.mount({ at: "/", type: "diskfs", workspace: replacement });
     const write = await outcome(fs.writeFile("/after.txt", "fresh"));
     return {
       afterLoss,
@@ -650,8 +659,10 @@ async function probeLossWhileRetiring() {
 }
 
 switch (process.argv[2]) {
-  case "loss-while-retiring":
-    console.log(JSON.stringify(await probeLossWhileRetiring()));
+  case "after-deadline":
+  case "mid-close":
+  case "last-volume":
+    console.log(JSON.stringify(await probeLossWhileRetiring(process.argv[2])));
     process.exit(0);
   case "handoff":
     console.log(JSON.stringify(await probeLockHandoff()));
