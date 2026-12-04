@@ -479,27 +479,43 @@ async function mixedChanges(root: string, git: (...argv: string[]) => Promise<st
   }
 }
 
-test("add -A writes the index once for its additions and once for its deletions", async (context) => {
+/** Index writes: the bytes `.git/index` gets, directly or through a file renamed over it. */
+const INDEX_WRITE = /\/\.git\/index(\.lock|\.waffle-new)?$/u;
+
+test("add -A writes the index once and reads a bounded number of files at once", async (context) => {
   const root = await fs.mkdtemp(join(tmpdir(), "waffle-git-add-"));
   context.after(() => fs.rm(root, { recursive: true, force: true }));
   let writes = 0;
+  let reading = 0;
+  let mostReading = 0;
   const counting: GitFilesystem = {
     promises: {
       ...filesystem.promises,
-      writeFile: async (path, ...rest) => {
-        if (path.endsWith("/.git/index")) writes += 1;
-        return filesystem.promises.writeFile(path, ...rest);
+      writeFile: async (path, data, ...rest) => {
+        if (INDEX_WRITE.test(path) && data.length) writes += 1;
+        return filesystem.promises.writeFile(path, data, ...rest);
+      },
+      readFile: async (path, ...rest) => {
+        if (!/\/new\d+$/u.test(path)) return filesystem.promises.readFile(path, ...rest);
+        mostReading = Math.max(mostReading, ++reading);
+        try {
+          return await filesystem.promises.readFile(path, ...rest);
+        } finally {
+          reading -= 1;
+        }
       },
     },
   };
   const git = commandOn(root, counting);
-  await mixedChanges(root, git, 20);
+  await mixedChanges(root, git, 40);
   writes = 0;
+  mostReading = 0;
   await git("add", "-A");
-  assert.equal(writes, 2);
+  assert.equal(writes, 1);
+  assert.ok(mostReading > 1 && mostReading <= 16, `${mostReading} files read at once`);
   const staged = await git("status", "--porcelain");
   const lines = staged.split("\n").filter(Boolean);
-  assert.equal(lines.length, 60);
+  assert.equal(lines.length, 120);
   assert.ok(lines.every((line) => /^[MDA] {2}/.test(line)), staged);
 });
 
@@ -524,6 +540,30 @@ test("add -A that cannot read a file leaves the index as native Git does", async
   assert.deepEqual(await index("waffle"), await index("native"));
   assert.deepEqual(await index("waffle"), { status: 128, unchanged: true });
 });
+
+/** A file `d` deleted and replaced by a directory `d/x`, staged or not before `add -A`. */
+for (const staged of [true, false])
+  test(`add -A keeps a directory that replaced a deleted file, as native Git does (staged: ${staged})`, async (context) => {
+    const entries = async (engine: "waffle" | "native") => {
+      const root = await fs.mkdtemp(join(tmpdir(), "waffle-git-add-"));
+      context.after(() => fs.rm(root, { recursive: true, force: true }));
+      const env = fixture.provenance.environment;
+      const native = (...argv: string[]) => spawnSync("git", argv, { cwd: root, env, encoding: "utf8" });
+      native("init", "-q");
+      await fs.writeFile(`${root}/d`, "d\n");
+      await fs.writeFile(`${root}/k`, "k\n");
+      native("add", "-A");
+      native("commit", "-q", "-m", "base");
+      await fs.rm(`${root}/d`);
+      if (staged) native("rm", "-q", "--cached", "d");
+      await fs.mkdir(`${root}/d`);
+      await fs.writeFile(`${root}/d/x`, "x\n");
+      if (staged) native("add", "d/x");
+      const status = await addAll(engine, root);
+      return { status, index: native("ls-files", "--stage").stdout };
+    };
+    assert.deepEqual(await entries("waffle"), await entries("native"));
+  });
 
 test("status keeps conflict stages once the index is older than the conflicted file", async (context) => {
   const { root, ok } = await repository(context);

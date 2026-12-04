@@ -19,7 +19,7 @@ import { gitDiff } from "./git-diff";
 import { gitMerge } from "./git-merge";
 import { requireNewPaths, requireSafeNames } from "./git-names";
 import { gitStash } from "./git-stash";
-import { conflictStatus } from "./git-index";
+import { conflictStatus, stagePaths } from "./git-index";
 import { gitRevParse } from "./git-revision";
 
 export async function runGit(fs: GitFilesystem, invocation: GitInvocation): Promise<number> {
@@ -146,12 +146,7 @@ async function gitAdd(context: GitContext, args: readonly string[]) {
   const added = chosen.filter(([, , work]) => work !== 0).map(([filepath]) => filepath);
   const removed = chosen.filter(([, , work]) => work === 0).map(([filepath]) => filepath);
   requireNewPaths(context, added);
-  // One index write for each kind of change: upstream's `add` and `remove` each read and rewrite
-  // the whole index, so a call per path made staging quadratic in the number of paths. Additions
-  // go first: upstream writes the index only once every path is stored, so a file `add` cannot
-  // read leaves the index unchanged, as in native Git.
-  if (added.length) await git.add({ ...context, filepath: added, force });
-  if (removed.length) await git.remove({ ...context, filepath: removed });
+  if (added.length || removed.length) await stagePaths(context, added, removed);
 }
 
 async function requirePath(context: GitContext, spec: string, rows: git.StatusRow[]) {
