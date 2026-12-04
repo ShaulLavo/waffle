@@ -441,7 +441,8 @@ for (const [name, failing] of [
 /**
  * Native `git stash push` builds its commits in a temporary index file, so `.git/index` keeps
  * its bytes while the stash is written: another command reading it meanwhile, or a push that
- * stops partway, never sees it emptied or rewritten. Only the reset after the save writes it.
+ * stops partway, never sees it emptied or rewritten. Like native, the push may refresh the index
+ * before it writes objects, and the reset after the save writes it again; nothing in between does.
  */
 test("stash push -u leaves .git/index alone until the stash is saved", async (context) => {
   const root = await fs.mkdtemp(join(tmpdir(), "waffle-git-stash-"));
@@ -449,15 +450,16 @@ test("stash push -u leaves .git/index alone until the stash is saved", async (co
   const index = resolve(root, ".git/index");
   const { promises } = filesystem;
   let watching = false;
-  let original: Uint8Array | string = "";
+  let original: Buffer | undefined;
   const touched: string[] = [];
   const check = async (operation: string, path: string) => {
     if (!watching) return;
-    if (resolve(path) === index) touched.push(`${operation} .git/index`);
+    if (original && resolve(path) === index) touched.push(`${operation} .git/index`);
     if (resolve(path) === resolve(root, ".git/refs/stash")) watching = false;
     if (!path.includes("/.git/objects/")) return;
-    const bytes = await promises.readFile(index).catch(() => "missing");
-    if (!Buffer.from(bytes).equals(Buffer.from(original)))
+    const bytes = Buffer.from(await promises.readFile(index).catch(() => "missing"));
+    original ??= bytes;
+    if (!bytes.equals(original))
       touched.push(`.git/index changed before writing ${path.slice(root.length + 1)}`);
   };
   const watched: GitFilesystem = {
@@ -484,10 +486,9 @@ test("stash push -u leaves .git/index alone until the stash is saved", async (co
   await fs.writeFile(`${root}/dir/staged`, "two\n");
   await git("add", "dir/staged");
   await fs.writeFile(`${root}/untracked`, "new\n");
-  original = await promises.readFile(index);
   watching = true;
   await git("stash", "push", "-u");
-  assert.equal(watching, false, "the stash ref was written");
+  assert.ok(original && !watching, "the push wrote objects, then the stash ref");
   assert.deepEqual(touched, []);
   assert.equal(await git("status", "--porcelain"), "");
   await git("stash", "pop", "--index");
