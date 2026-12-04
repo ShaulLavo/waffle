@@ -1,4 +1,4 @@
-import { afterEach, expect, spyOn, test } from "bun:test";
+import { afterEach, expect, setDefaultTimeout, spyOn, test } from "bun:test";
 import { BrowserProcessBroker } from "../browser/process-broker.js";
 import { SharedFilesystem } from "../browser/shared-fs.js";
 import type { RuntimeWorkerRequest } from "../browser/worker.js";
@@ -52,6 +52,9 @@ const cleanup: (() => unknown)[] = [];
 afterEach(async () => {
   for (const step of cleanup.splice(0).reverse()) await step();
 });
+
+// Outlasts `until`'s hang cap, so a stuck wait fails with its label rather than Bun's 5s timeout.
+setDefaultTimeout(30_000);
 
 async function until(check: () => boolean, label: string): Promise<void> {
   const deadline = performance.now() + 10_000;
@@ -317,12 +320,15 @@ function request(executable: string, fds: ExecRequest["fds"] = []): ExecRequest 
   return { executable, argv: [executable], env: {}, cwd: "/", fds };
 }
 
-/** Collect until the ledger settles; receipts for unreachable lanes arrive asynchronously. */
-async function collect(): Promise<void> {
-  for (let round = 0; round < 5; round++) {
+/**
+ * Collect until `released` holds. Lane charges and spare buffers are released by finalization,
+ * which runs only after a collection finds them unreachable, so no fixed number of rounds is enough.
+ */
+async function collectUntil(released: () => boolean, label: string): Promise<void> {
+  await until(() => {
     Bun.gc(true);
-    await Bun.sleep(5);
-  }
+    return released();
+  }, `collection did not release ${label}`);
 }
 
 type Fixture = Awaited<ReturnType<typeof fixture>>;
@@ -380,9 +386,9 @@ for (const outcome of ["attach-refused", "killed-in-clone", "retired"] as const)
     expect(f.pageLanes()).toBe(0);
     expect(f.lanes()).toBe(0);
     expect(f.diagnostics).toEqual([]);
-    await collect();
     // Only the root's lane stays charged, plus one rolled-back lane the facade keeps to reuse.
-    expect(f.charges()).toBeLessThanOrEqual(charges + (outcome === "retired" ? 0 : 1));
+    const kept = charges + (outcome === "retired" ? 0 : 1);
+    await collectUntil(() => f.charges() <= kept, "the successor's lane charge");
   });
 
 test("repeated execs return every successor's lane charge to the runtime ledger", async () => {
@@ -391,9 +397,8 @@ test("repeated execs return every successor's lane charge to the runtime ledger"
   const cycles = ["attach-refused", "killed-in-clone", "retired"] as const;
   for (let round = 0; round < 8; round++)
     for (const outcome of cycles) expect(f.alive(await execOnce(f, outcome))).toBe(false);
-  await collect();
   // 24 execs stage 24 successor lanes and 24 source lanes; a leak in any path would keep 8+.
-  expect(f.charges()).toBeLessThanOrEqual(charges + 2);
+  await collectUntil(() => f.charges() <= charges + 2, "the successors' lane charges");
   expect(f.lanes()).toBe(0);
   expect(f.pageLanes()).toBe(0);
 });
@@ -797,10 +802,9 @@ test("disposal empties the spare lanes, and a rollback that settles later does n
   await disposed;
   expect(spares()).toHaveLength(0);
   f.hooks.onRequest = undefined;
-  await collect();
   // The facade is still reachable; the spare's buffer is not.
+  await collectUntil(() => spare.deref() === undefined, "the rolled-back spare lane");
   expect(f.fs).toBeDefined();
-  expect(spare.deref()).toBeUndefined();
 });
 
 test("disposal releases an idle spare lane", async () => {
@@ -818,10 +822,9 @@ test("disposal releases an idle spare lane", async () => {
   const spare = new WeakRef(spares()[0]!);
   await f.fs.dispose();
   expect(spares()).toHaveLength(0);
-  await collect();
   // The facade is still reachable; the idle spare's buffer is not.
+  await collectUntil(() => spare.deref() === undefined, "the idle spare lane");
   expect(f.fs).toBeDefined();
-  expect(spare.deref()).toBeUndefined();
 });
 
 /**
