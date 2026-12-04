@@ -8,6 +8,7 @@ export {
   createWorkspacesApi,
   type AcquiredVolumeLease,
   type VolumeLeaseProvider,
+  type WorkspaceCatalogListing,
   type WorkspaceCatalogStore,
   type WorkspacesBackendDeps,
   type WorkspaceTakeoverDeps,
