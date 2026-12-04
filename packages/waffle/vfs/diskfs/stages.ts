@@ -34,6 +34,7 @@ import {
   encodeFileBlockKey,
   encodeU64Key,
 } from "./keys.js";
+import type { DiskDirEntryOps } from "./read-helpers.js";
 import type { DiskfsRoots } from "./root-record.js";
 
 const BLOCK_SIZE_BIG = BigInt(BLOCK_SIZE);
@@ -68,7 +69,7 @@ export interface StageCommitOptions {
   readonly linkChainTag?: string;
 }
 
-export interface DiskfsStageHost {
+export interface DiskfsStageHost extends DiskDirEntryOps {
   readonly volumeId: VolumeId;
   readonly btree: CowBTree;
   readonly roots: DiskfsRoots;
@@ -89,14 +90,6 @@ export interface DiskfsStageHost {
   requireInode(ino: InodeId): Promise<DiskInode>;
   requireDirectory(ino: InodeId): Promise<DiskInode>;
   putInode(node: DiskInode): Promise<void>;
-  attachEntry(parent: DiskInode, name: Uint8Array, child: DiskInode): Promise<bigint>;
-  detachEntry(parent: DiskInode, name: Uint8Array, targetIno: InodeId): Promise<DiskInode>;
-  replaceEntry(
-    parent: DiskInode,
-    name: Uint8Array,
-    oldIno: InodeId,
-    child: DiskInode,
-  ): Promise<{ readonly entrySeq: bigint; readonly replaced: DiskInode }>;
   isInodePinned(ino: InodeId): boolean;
   beginReclaimingDir(ino: InodeId): boolean;
   endReclaimingDir(ino: InodeId): void;

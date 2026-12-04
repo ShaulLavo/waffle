@@ -32,11 +32,12 @@ import {
   encodeFileBlockPrefix,
   encodeReverseLinkKey,
 } from "./keys.js";
+import type { DiskDirEntryOps } from "./read-helpers.js";
 import type { DiskfsRoots } from "./root-record.js";
 
 const BLOCK_SIZE_BIG = BigInt(BLOCK_SIZE);
 
-export interface DiskfsMutationHost {
+export interface DiskfsMutationHost extends DiskDirEntryOps {
   readonly btree: CowBTree;
   readonly roots: DiskfsRoots;
   allocIno(): bigint;
@@ -49,14 +50,6 @@ export interface DiskfsMutationHost {
   requireInode(ino: InodeId): Promise<DiskInode>;
   requireDirectory(ino: InodeId): Promise<DiskInode>;
   putInode(node: DiskInode): Promise<void>;
-  attachEntry(parent: DiskInode, name: Uint8Array, child: DiskInode): Promise<bigint>;
-  detachEntry(parent: DiskInode, name: Uint8Array, targetIno: InodeId): Promise<DiskInode>;
-  replaceEntry(
-    parent: DiskInode,
-    name: Uint8Array,
-    oldIno: InodeId,
-    child: DiskInode,
-  ): Promise<{ readonly entrySeq: bigint; readonly replaced: DiskInode }>;
   /** Drop the link a repointed entry gave `ino`; reclaim or orphan it at zero links. */
   releaseEntryTarget(parent: InodeId, ino: InodeId): Promise<DiskInode>;
   allocateDataBlock(bytes: Uint8Array, owned?: boolean): Promise<PhysicalRef>;

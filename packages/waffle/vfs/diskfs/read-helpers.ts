@@ -312,6 +312,18 @@ export async function warmDiskMetadataTrees(
   }
 }
 
+/** Directory entry edits that mutations and stage commits make on the working roots. */
+export interface DiskDirEntryOps {
+  attachEntry(parent: DiskInode, name: Uint8Array, child: DiskInode): Promise<bigint>;
+  detachEntry(parent: DiskInode, name: Uint8Array, targetIno: InodeId): Promise<DiskInode>;
+  replaceEntry(
+    parent: DiskInode,
+    name: Uint8Array,
+    oldIno: InodeId,
+    child: DiskInode,
+  ): Promise<{ readonly entrySeq: bigint; readonly replaced: DiskInode }>;
+}
+
 export interface DiskDirEntryHost {
   readonly btree: CowBTree;
   readonly roots: DiskfsRoots;
