@@ -27,7 +27,15 @@
       "Do not walk into a submodule's work tree during checkout",
       "Skip .git entries and the metadata directory in the work-tree walker",
       "Share the tree parser's reserved-name rule as isReservedEntryName, exported from managers",
-      "Pass the resolved gitdir to statusMatrix's ignore check"
+      "Pass the resolved gitdir to statusMatrix's ignore check",
+      "Escape quotes and backslashes in config subsection names when writing",
+      "Read config values with U+2028 or U+2029 up to the end of the line",
+      "Trim config lines of ASCII whitespace only, skipping a leading UTF-8 BOM",
+      "Read a config section header's comment up to the end of the line",
+      "Keep form feed and vertical tab in config values, as Git's isspace does",
+      "Write a symbolic ref's target without trimming it",
+      "Read loose refs with native's ASCII whitespace rules and an optional space after ref:",
+      "Read .git/shallow in native fgets records and refuse one without an object ID"
     ],
     "licenseSha256": "b916888fb16893c3a1df138543f994b96bb6892d74b6777c3a080d9cd2520c48"
   },
