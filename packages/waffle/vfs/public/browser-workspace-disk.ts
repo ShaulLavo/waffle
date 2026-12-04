@@ -1,5 +1,8 @@
 import { DiskfsDriver } from "../diskfs/engine.js";
 import { IndexedDbExtentDisk } from "../diskfs/idb-disk.js";
+
+// Removal reads the control record from the same chunk an open loads.
+export { refuseNewerSchemaRemoval } from "../diskfs/idb-disk.js";
 import { DEFAULT_GUEST_GID, DEFAULT_GUEST_UID } from "../types.js";
 import type { WorkspaceId } from "./types.js";
 
