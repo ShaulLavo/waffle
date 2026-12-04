@@ -227,7 +227,7 @@ const STRERROR = new Map([
 ]);
 
 /** C `strerror` for the errors a read of a Git file meets. */
-function strerror(error: unknown) {
+export function strerror(error: unknown) {
   const code = errorCode(error);
   const text = typeof code === "string" ? STRERROR.get(code) : undefined;
   return text ?? (error instanceof Error ? error.message : String(error));

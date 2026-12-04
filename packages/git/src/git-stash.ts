@@ -12,7 +12,7 @@ import {
 } from "./git-context";
 import { trustsExecutableBit } from "./git-convert";
 import { requireMergedIndex, withIndexLock } from "./git-index";
-import { byteOrder, errorCode, removeBranchState } from "./git-merge";
+import { byteOrder, errorCode, removeBranchState, strerror } from "./git-merge";
 import { requireNewPaths, requireSafeNames } from "./git-names";
 import {
   deleteHeldRef,
@@ -596,8 +596,9 @@ export async function applyStash(context: GitContext, oid: string, restoreIndex:
  * of the untracked commit: in the index's byte order, and never through a link. A file whose
  * leading directory is a link or a file stops the restore, after the files before it; anything
  * already at a file's own path, a dangling link included, is left with `already exists, no
- * checkout`, and the rest are restored. Either fails the apply with exit 128. Returns native's
- * messages, or nothing when every file was restored.
+ * checkout`, and the rest are restored. Either fails the apply with exit 128. An error reading
+ * or writing the work tree, such as EIO, stops the restore after the messages collected before
+ * it. Returns native's messages, or nothing when every file was restored.
  */
 async function restoreFiles(context: GitContext, untracked: string, loose: string[]) {
   const failed = "error: could not restore untracked files from stash\n";
@@ -605,18 +606,36 @@ async function restoreFiles(context: GitContext, untracked: string, loose: strin
   const directories = new Set<string>();
   let kept = "";
   for (const filepath of loose.sort(byteOrder)) {
-    const blocked = await blockingDirectory(context, filepath, directories);
-    if (blocked !== undefined)
-      return `${kept}fatal: cannot create directory at '${blocked}': File exists\n${failed}`;
-    if (await worktreeEntry(context, filepath)) {
-      kept += `${filepath} already exists, no checkout\n`;
-      continue;
-    }
-    const { blob } = await git.readBlob({ ...context, oid: untracked, filepath });
-    await new FileSystem(context.fs).write(`${context.dir}/${filepath}`, blob);
-    for (const directory of leadingDirectories(filepath)) directories.add(directory);
+    const outcome = await restoreFile(context, untracked, filepath, directories).catch(stopped);
+    if (outcome instanceof RestoreFailure) return `${kept}${outcome.message}${failed}`;
+    if (outcome) kept += outcome;
   }
   return kept && `${kept}${failed}`;
+}
+
+/** A work-tree error that stops the untracked restore, with its message. */
+class RestoreFailure extends Error {}
+
+function stopped(error: unknown) {
+  if (error instanceof RestoreFailure) return error;
+  throw error;
+}
+
+/**
+ * Restore one untracked file. Returns the line for a file already there; throws a
+ * `RestoreFailure` for a blocked leading directory or a work-tree error.
+ */
+async function restoreFile(context: GitContext, untracked: string, filepath: string, directories: Set<string>) {
+  const blocked = await blockingDirectory(context, filepath, directories);
+  if (blocked !== undefined)
+    throw new RestoreFailure(`fatal: cannot create directory at '${blocked}': File exists\n`);
+  if (await worktreeEntry(context, filepath)) return `${filepath} already exists, no checkout\n`;
+  const { blob } = await git.readBlob({ ...context, oid: untracked, filepath });
+  await new FileSystem(context.fs).write(`${context.dir}/${filepath}`, blob).catch((error: unknown) => {
+    throw new RestoreFailure(`error: unable to create file ${filepath}: ${strerror(error)}\n`);
+  });
+  for (const directory of leadingDirectories(filepath)) directories.add(directory);
+  return "";
 }
 
 /** The first leading directory of `path` that is a link or a file, skipping `directories`. */
@@ -639,14 +658,14 @@ function leadingDirectories(path: string) {
 }
 
 /** The work tree's entry at `path`, not followed if it is a link, or nothing when it is missing;
- * another error, such as EIO, stops the command. */
+ * another error, such as EIO, stops the restore. */
 async function worktreeEntry(context: GitContext, path: string) {
   try {
     return await context.fs.promises.lstat(`${context.dir}/${path}`);
   } catch (error) {
     const code = errorCode(error);
     if (code === "ENOENT" || code === "ENOTDIR") return undefined;
-    throw error;
+    throw new RestoreFailure(`error: unable to stat '${path}': ${strerror(error)}\n`);
   }
 }
 

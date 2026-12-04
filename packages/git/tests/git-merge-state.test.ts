@@ -1255,9 +1255,37 @@ test("git stash pop stops on an I/O error reading an untracked file's directory"
     const { filesystem } = faultyLstat(join(dir, "d"));
     const actual = await waffleIn(dir, filesystem)("stash", "pop");
     assert.equal(actual.status, 128, actual.stderr);
-    assert.match(actual.stderr, /EIO/u);
+    assert.match(actual.stderr, /unable to stat 'd': Input\/output error/u);
     assert.equal(existsSync(join(dir, "d")), false);
     assert.notEqual(state(dir).stash, "");
+  }));
+
+/**
+ * An I/O error partway through the restore comes after the messages collected before it, in
+ * native's order: the merge's refusal of a local change to `u`, then `d-early already exists`.
+ * Native cannot be made to see EIO, so its output up to there is compared, and the rest is
+ * Waffle's error and native's closing line.
+ */
+test("git stash pop prints the refusals before an I/O error in the untracked restore", () =>
+  inScratch(async (scratch) => {
+    const { ours, theirs } = copies(scratch, (dir) => {
+      stashWithUntrackedDirectory(dir);
+      writeFileSync(join(dir, "u"), "u local\n");
+      writeFileSync(join(dir, "d-early"), "early local\n");
+    });
+    const { filesystem } = faultyLstat(join(ours, "d"));
+    const actual = await waffleIn(ours, filesystem)("stash", "pop");
+    const expected = spawnSync("git", ["stash", "pop"], { cwd: theirs, env: environment, encoding: "utf8" });
+    const collected = expected.stderr.slice(0, expected.stderr.indexOf("d-early already exists, no checkout\n"));
+    assert.equal(actual.status, 128, actual.stderr);
+    assert.equal(
+      actual.stderr,
+      `${collected}d-early already exists, no checkout\nerror: unable to stat 'd': Input/output error\nerror: could not restore untracked files from stash\n`,
+    );
+    assert.match(collected, /^error: Your local changes to the following files would be overwritten by merge:\n\tu\n/u);
+    assert.equal(existsSync(join(ours, "d")), false);
+    assert.equal(readFileSync(join(ours, "d-early"), "utf8"), "early local\n");
+    assert.notEqual(state(ours).stash, "");
   }));
 
 /**
