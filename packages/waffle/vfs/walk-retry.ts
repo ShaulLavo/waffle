@@ -1,4 +1,5 @@
 import { Errno, VfsErrnoError, isVfsErrnoError } from "./errno.js";
+import type { FilesystemDriver, InodeId } from "./types.js";
 
 /**
  * A path walk returns an inode that nothing pins yet, so a concurrent rename or unlink can free it
@@ -34,4 +35,16 @@ export async function useWalkedInode<T>(call: Promise<T>): Promise<T> {
     if (isVfsErrnoError(err) && err.errno === Errno.ENOENT) throw new VanishedInodeError();
     throw err;
   }
+}
+
+/** Pin a walked inode, reporting one the driver is already reclaiming as vanished. */
+export function retainWalkedInode(
+  driver: Pick<FilesystemDriver, "retainOpen" | "tryRetainOpen">,
+  ino: InodeId,
+): void {
+  if (!driver.tryRetainOpen) {
+    driver.retainOpen(ino);
+    return;
+  }
+  if (!driver.tryRetainOpen(ino)) throw new VanishedInodeError();
 }

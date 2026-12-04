@@ -259,6 +259,36 @@ async function readWholeFd(root: RootedFilesystem, path: string): Promise<string
   }
 }
 
+/** What one read of `/index` saw that is not a whole valid replacement. */
+function replacementFailure(
+  what: string,
+  text: string | undefined,
+  valid: ReadonlySet<string>,
+): readonly string[] {
+  if (text === undefined) return [`${what} found no file`];
+  if (valid.has(text)) return [];
+  return [`${what} saw ${JSON.stringify(text.slice(0, 24))}`];
+}
+
+/** One reader pass over `/index`; records its failures and reports whether it completed. */
+async function readReplacementOnce(
+  filesystem: SharedFilesystem,
+  root: RootedFilesystem,
+  valid: ReadonlySet<string>,
+  failures: string[],
+): Promise<boolean> {
+  try {
+    if ((await filesystem.stat("/index")) === undefined) failures.push("stat found no file");
+    failures.push(...replacementFailure("fd read", await readWholeFd(root, "index"), valid));
+    const bytes = await filesystem.readFile("/index");
+    failures.push(...replacementFailure("readFile", bytes && textDecoder.decode(bytes), valid));
+    return true;
+  } catch (error) {
+    failures.push(String(error));
+    return false;
+  }
+}
+
 /** Readers stat, open, read and readFile `/index` while a writer renames fresh files over it. */
 async function raceReplacements(filesystem: SharedFilesystem): Promise<void> {
   const root = await filesystem.root("/");
@@ -267,21 +297,9 @@ async function raceReplacements(filesystem: SharedFilesystem): Promise<void> {
   const failures: string[] = [];
   let reads = 0;
   let done = false;
-  const observe = (what: string, text: string | undefined) => {
-    if (text === undefined) failures.push(`${what} found no file`);
-    else if (!valid.has(text)) failures.push(`${what} saw ${JSON.stringify(text.slice(0, 24))}`);
-  };
   const reader = async () => {
     while (!done) {
-      try {
-        if ((await filesystem.stat("/index")) === undefined) failures.push("stat found no file");
-        observe("fd read", await readWholeFd(root, "index"));
-        const bytes = await filesystem.readFile("/index");
-        observe("readFile", bytes && textDecoder.decode(bytes));
-        reads++;
-      } catch (error) {
-        failures.push(String(error));
-      }
+      if (await readReplacementOnce(filesystem, root, valid, failures)) reads++;
     }
   };
   const writer = async () => {

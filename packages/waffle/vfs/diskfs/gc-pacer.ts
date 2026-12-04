@@ -181,6 +181,8 @@ export class ReadEpochs {
   private epoch = 0;
   private readonly active = [0, 0];
   private drained: (() => void) | undefined;
+  private held: Promise<void> | undefined;
+  private admit: (() => void) | undefined;
 
   enter(): number {
     const bucket = this.epoch & 1;
@@ -201,10 +203,32 @@ export class ReadEpochs {
     resolve?.();
   }
 
-  /** Run one read inside the current epoch. */
+  /**
+   * Hold reads that enter from now on until `admitReads`. A writer that rewrites a page in place
+   * holds them until it publishes or rolls back its roots, so no read captures a root that still
+   * names the page's previous incarnation.
+   */
+  holdNewReads(): void {
+    this.held ??= new Promise((resolve) => {
+      this.admit = resolve;
+    });
+  }
+
+  admitReads(): void {
+    const admit = this.admit;
+    this.held = undefined;
+    this.admit = undefined;
+    admit?.();
+  }
+
+  /**
+   * Run one read inside the current epoch. It counts as busy before it waits on a hold, so the
+   * writer rewrites no further page in place once the read is queued.
+   */
   async run<T>(read: () => Promise<T>): Promise<T> {
     const bucket = this.enter();
     try {
+      if (this.held) await this.held;
       return await read();
     } finally {
       this.exit(bucket);

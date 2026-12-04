@@ -10,6 +10,7 @@ import {
 } from "../vfs/index.js";
 import { DiskfsDriver, FaultingMemoryDisk } from "../vfs/diskfs/index.js";
 import { encodeDirEntryKey } from "../vfs/diskfs/keys.js";
+import { lookupPath } from "../vfs/worker/path-metadata.js";
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -27,10 +28,14 @@ function payload(round: number): string {
   return `generation-${round}:`.padEnd(64 + (round % 7) * 1024, fill);
 }
 
-async function mountRoot(driver: FilesystemDriver): Promise<Root> {
+async function mountEngine(driver: FilesystemDriver): Promise<VfsEngine> {
   const engine = new VfsEngine();
   await engine.mount({ at: "/", driver });
-  return engine.openRoot("/");
+  return engine;
+}
+
+async function mountRoot(driver: FilesystemDriver): Promise<Root> {
+  return (await mountEngine(driver)).openRoot("/");
 }
 
 function openDiskfs(disk = new FaultingMemoryDisk()): Promise<DiskfsDriver> {
@@ -69,6 +74,20 @@ function errorLabel(err: unknown): string {
   return String(err);
 }
 
+/** One read pass; records its failures and reports whether it completed. */
+async function readOnce(
+  read: () => Promise<readonly string[]>,
+  failures: string[],
+): Promise<boolean> {
+  try {
+    failures.push(...(await read()));
+    return true;
+  } catch (err) {
+    failures.push(errorLabel(err));
+    return false;
+  }
+}
+
 /** Run `readers` until `writer` finishes; return every reader failure. */
 async function race(
   writer: () => Promise<void>,
@@ -79,12 +98,7 @@ async function race(
   let done = false;
   const reader = async () => {
     while (!done) {
-      try {
-        failures.push(...(await read()));
-        reads++;
-      } catch (err) {
-        failures.push(errorLabel(err));
-      }
+      if (await readOnce(read, failures)) reads++;
     }
   };
   const write = async () => {
@@ -164,9 +178,77 @@ describe("rename over an existing file", () => {
   }
 });
 
-describe("diskfs lookup during rename over an existing file", () => {
+/** A one-shot gate: `pause()` parks its caller until `release()`. */
+function gate(): {
+  readonly reached: Promise<void>;
+  readonly pause: () => Promise<void>;
+  readonly release: () => void;
+} {
+  let reach: () => void = () => {};
+  let release: () => void = () => {};
+  const reached = new Promise<void>((resolve) => {
+    reach = resolve;
+  });
+  const released = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const pause = async () => {
+    reach();
+    await released;
+  };
+  return { reached, pause, release };
+}
+
+type Ref = unknown;
+/** The driver internals these tests hold at a chosen point. */
+interface DiskfsInternals {
+  roots: { dirEntries: Ref };
+  btree: {
+    getRaw(root: Ref, key: Uint8Array): Promise<unknown>;
+    put(root: Ref, key: Uint8Array, value: Uint8Array): Promise<Ref>;
+  };
+  updatePendingNodeInPlace(...args: unknown[]): Ref;
+  deleteInodeAndBlocks(ino: bigint): Promise<void>;
+}
+
+function internals(driver: DiskfsDriver): DiskfsInternals {
+  return driver as unknown as DiskfsInternals;
+}
+
+/** Park the first `driver.lookup` of `name` after it resolves, before the walk uses its inode. */
+function holdLookup(driver: DiskfsDriver, name: string): ReturnType<typeof gate> {
+  const held = gate();
+  const lookup = driver.lookup.bind(driver);
+  let armed = true;
+  driver.lookup = async (caller, dir, entry) => {
+    const found = await lookup(caller, dir, entry);
+    if (armed && dec.decode(entry) === name) {
+      armed = false;
+      await held.pause();
+    }
+    return found;
+  };
+  return held;
+}
+
+/** Park the first `driver.readlink` of `ino` before it reads the link. */
+function holdReadlink(driver: DiskfsDriver, ino: bigint): ReturnType<typeof gate> {
+  const held = gate();
+  const readlink = driver.readlink.bind(driver);
+  let armed = true;
+  driver.readlink = async (caller, target) => {
+    if (armed && target === ino) {
+      armed = false;
+      await held.pause();
+    }
+    return readlink(caller, target);
+  };
+  return held;
+}
+
+describe("diskfs reads racing a replacement", () => {
   test(
-    "a lookup that read the old entry returns the old inode after the rename frees it",
+    "a lookup that read the old entry returns the old inode without reviving it",
     async () => {
       const driver = await openDiskfs();
       const root = await mountRoot(driver);
@@ -177,34 +259,169 @@ describe("diskfs lookup during rename over an existing file", () => {
       // Hold the lookup inside its entry read, the window a whole rename can land in.
       const rootIno = (await root.stat(".")).ino;
       const entryKey = encodeDirEntryKey(rootIno, enc.encode("index"));
-      type GetRaw = (root: unknown, key: Uint8Array) => Promise<unknown>;
-      const btree = (driver as unknown as { btree: { getRaw: GetRaw } }).btree;
+      const { btree } = internals(driver);
       const getRaw = btree.getRaw.bind(btree);
-      let resume: () => void = () => {};
-      let held: () => void = () => {};
-      const reachedEntry = new Promise<void>((resolve) => {
-        held = resolve;
-      });
+      const held = gate();
       let armed = true;
       btree.getRaw = async (tree, key) => {
         if (armed && Buffer.from(key).equals(entryKey)) {
           armed = false;
-          held();
-          await new Promise<void>((resolve) => {
-            resume = resolve;
-          });
+          await held.pause();
         }
         return getRaw(tree, key);
       };
 
       const lookup = driver.lookup(ROOT_CALLER, rootIno, enc.encode("index"));
-      await reachedEntry;
+      await held.reached;
       await root.rename("index.lock", "index");
-      await expect(driver.getattr(ROOT_CALLER, oldIno)).rejects.toMatchObject({
+      const freed = { errno: Errno.ENOENT };
+      await expect(driver.getattr(ROOT_CALLER, oldIno)).rejects.toMatchObject(freed);
+      held.release();
+      expect((await lookup)?.inode.ino).toBe(oldIno);
+      // The snapshot read must not put the freed inode back where later reads find it.
+      await expect(driver.getattr(ROOT_CALLER, oldIno)).rejects.toMatchObject(freed);
+      expect(dec.decode((await root.readFile("index")).bytes)).toBe("new");
+    },
+    HANG_CAP_MS,
+  );
+
+  test(
+    "a lookup that starts after a page rewrite and before its root is published sees a whole tree",
+    async () => {
+      const driver = await openDiskfs();
+      const root = await mountRoot(driver);
+      // The first create leaves the directory's entry page pending, so the next rewrites it.
+      await writeBytes(root, "a", enc.encode("a"));
+      const aIno = (await root.stat("a")).ino;
+      const rootIno = (await root.stat(".")).ino;
+
+      const inner = internals(driver);
+      let rewrites = 0;
+      const rewrite = inner.updatePendingNodeInPlace.bind(driver);
+      inner.updatePendingNodeInPlace = (...args) => {
+        rewrites++;
+        return rewrite(...args);
+      };
+      const put = inner.btree.put.bind(inner.btree);
+      const held = gate();
+      let armed = true;
+      inner.btree.put = async (tree, key, value) => {
+        const entries = tree === inner.roots.dirEntries;
+        const before = rewrites;
+        const next = await put(tree, key, value);
+        if (armed && entries && rewrites > before) {
+          armed = false;
+          await held.pause();
+        }
+        return next;
+      };
+
+      const create = writeBytes(root, "b", enc.encode("b"));
+      await held.reached;
+      const lookup = driver.lookup(ROOT_CALLER, rootIno, enc.encode("a"));
+      held.release();
+      await create;
+      expect((await lookup)?.inode.ino).toBe(aIno);
+      expect(dec.decode((await root.readFile("b")).bytes)).toBe("b");
+    },
+    HANG_CAP_MS,
+  );
+
+  test(
+    "an open that races the old file's reclamation returns an fd on the new file",
+    async () => {
+      const driver = await openDiskfs();
+      const root = await mountRoot(driver);
+      await writeBytes(root, "index", enc.encode("old"));
+      await writeBytes(root, "index.lock", enc.encode("new"));
+      const oldIno = (await root.stat("index")).ino;
+      const newIno = (await root.stat("index.lock")).ino;
+
+      const walked = holdLookup(driver, "index");
+      const open = root.open("index", { access: "read" });
+      await walked.reached;
+
+      // Park the rename inside the old inode's deletion, after its last pin check.
+      const inner = internals(driver);
+      const deleteInode = inner.deleteInodeAndBlocks.bind(driver);
+      const deleting = gate();
+      inner.deleteInodeAndBlocks = async (ino) => {
+        if (ino === oldIno) await deleting.pause();
+        return deleteInode(ino);
+      };
+      const rename = root.rename("index.lock", "index");
+      await deleting.reached;
+
+      // Let the open pin the walked inode, then finish the deletion.
+      const pinned = gate();
+      const tryRetain = driver.tryRetainOpen.bind(driver);
+      driver.tryRetainOpen = (ino) => {
+        const retained = tryRetain(ino);
+        if (ino === oldIno) void pinned.pause();
+        return retained;
+      };
+      const getattr = driver.getattr.bind(driver);
+      driver.getattr = async (caller, ino) => {
+        const record = await getattr(caller, ino);
+        if (ino === oldIno) void pinned.pause();
+        return record;
+      };
+      walked.release();
+      await pinned.reached;
+      deleting.release();
+
+      const fd = await open;
+      await rename;
+      expect((await fd.stat()).ino).toBe(newIno);
+      expect(dec.decode(await readAll(fd))).toBe("new");
+      await fd.close();
+    },
+    HANG_CAP_MS,
+  );
+
+  test(
+    "a walk through a symlink retargeted mid-walk follows the new target",
+    async () => {
+      const driver = await openDiskfs();
+      const root = await mountRoot(driver);
+      for (const version of ["v1", "v2"]) {
+        await root.mkdir(version);
+        await writeBytes(root, `${version}/file`, enc.encode(version));
+      }
+      for (const read of [
+        async () => dec.decode((await root.readFile("current/file")).bytes),
+        async () => String((await root.stat("current/file")).size),
+      ]) {
+        await root.replaceSymlink("current", "v1");
+        const linkIno = (await root.stat("current", { follow: false })).ino;
+        const linked = holdReadlink(driver, linkIno);
+        const result = read();
+        await linked.reached;
+        await root.replaceSymlink("current", "v2");
+        linked.release();
+        expect(["v2", "2"]).toContain(await result);
+      }
+      await expect(root.readFile("current/missing")).rejects.toMatchObject({
         errno: Errno.ENOENT,
       });
-      resume();
-      expect((await lookup)?.inode.ino).toBe(oldIno);
+    },
+    HANG_CAP_MS,
+  );
+
+  test(
+    "a worker path lookup reports a symlink unlinked after the walk as missing",
+    async () => {
+      const driver = await openDiskfs();
+      const engine = await mountEngine(driver);
+      const root = await engine.openRoot("/");
+      await root.symlink("target", "link");
+
+      const walked = holdLookup(driver, "link");
+      const lookup = lookupPath(engine, "/link");
+      await walked.reached;
+      await root.unlink("link");
+      walked.release();
+      expect(await lookup).toBeUndefined();
     },
     HANG_CAP_MS,
   );
@@ -291,7 +508,10 @@ describe("diskfs rename over an existing file is crash consistent", () => {
     const index = dec.decode((await root.readFile("index")).bytes);
     const lock = await root.readFile("index.lock").then(
       ({ bytes }) => dec.decode(bytes),
-      () => undefined,
+      (err: unknown) => {
+        if (err instanceof VfsErrnoError && err.errno === Errno.ENOENT) return undefined;
+        throw err;
+      },
     );
     expect(index === OLD ? [OLD, NEW] : [NEW, undefined]).toEqual([index, lock]);
     return index;
@@ -336,6 +556,8 @@ describe("diskfs rename over an existing file is crash consistent", () => {
         const { disk, root } = await prepare();
         disk.faults.failWriteCount = disk.writeCount + write;
         await commitRename(root);
+        // The disk clears a fault once it fires.
+        expect(disk.faults.failWriteCount).toBeUndefined();
         outcomes.push(await expectOldOrNew(disk));
       }
       const publicationFaults = [
@@ -348,6 +570,7 @@ describe("diskfs rename over an existing file is crash consistent", () => {
         const { disk, root } = await prepare();
         disk.faults[fault] = true;
         await commitRename(root);
+        expect(disk.faults[fault]).toBe(false);
         outcomes.push(await expectOldOrNew(disk));
       }
       expect(outcomes).toContain(OLD);
