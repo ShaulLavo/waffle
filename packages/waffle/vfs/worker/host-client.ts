@@ -18,6 +18,8 @@ import type {
   VolumeId,
 } from "../types.js";
 import {
+  REPLY_SEND_FAILED,
+  ReplySendError,
   UnsupportedFormatError,
   type AdmittedGuestLane,
   type Entry,
@@ -28,14 +30,19 @@ import {
   type KernelWorkerNotification,
   type KernelWorkerRequest,
   type KernelWorkerResponse,
-  type MountTableResult,
   type RemoteObjectRef,
   type RemoteValue,
 } from "./protocol.js";
 
+type MountMutation = DistributiveOmit<
+  Extract<KernelWorkerRequest, { type: "mountAdd" | "mountBind" | "mountRemove" }>,
+  "id"
+>;
+
 interface PendingRequest {
   readonly resolve: (value: unknown) => void;
   readonly reject: (err: Error) => void;
+  readonly onPart: ((value: unknown) => void) | undefined;
 }
 
 /**
@@ -67,6 +74,10 @@ export class VfsWorkerHostClient {
       const msg = data;
       const entry = this.pending.get(msg.id);
       if (!entry) return;
+      if (msg.ok && msg.more) {
+        entry.onPart?.(msg.result);
+        return;
+      }
       this.pending.delete(msg.id);
       if (msg.ok) {
         entry.resolve(msg.result);
@@ -141,17 +152,22 @@ export class VfsWorkerHostClient {
       if (m.opfsPort) transfer.push(m.opfsPort);
       if (m.opfsLost) transfer.push(m.opfsLost);
     }
-    const ready = client.call({ type: "init", config }, transfer).then(
-      (result) => {
-        const init = result as KernelWorkerInitResult;
-        client.mountTable = init.mounts;
-        return init.value;
-      },
-      (err: unknown) => {
-        if (ownsWorker) worker.terminate();
-        throw err;
-      },
-    );
+    const ready = client
+      .callPaged<KernelWorkerInitResult & { mounts: MountInfo[] }>(
+        { type: "init", config },
+        (init, page) => appendPage(init.mounts, page.mounts),
+        transfer,
+      )
+      .then(
+        (init) => {
+          client.mountTable = init.mounts;
+          return init.value;
+        },
+        (err: unknown) => {
+          if (ownsWorker) worker.terminate();
+          throw err;
+        },
+      );
     return { client, ready };
   }
 
@@ -306,11 +322,14 @@ export class VfsWorkerHostClient {
   }
 
   lookup(path: string): Promise<Entry | undefined> {
-    return this.call({ type: "lookup", path }) as Promise<Entry | undefined>;
+    return this.callPaged<Entry | undefined>({ type: "lookup", path }, (entry, page) => {
+      if (entry?.kind !== "dir" || page?.kind !== "dir") return;
+      for (const [name, child] of page.children) entry.children.set(name, child);
+    });
   }
 
   listFiles(path: string): Promise<readonly string[]> {
-    return this.call({ type: "listFiles", path }) as Promise<readonly string[]>;
+    return this.callPaged<string[]>({ type: "listFiles", path }, appendPage);
   }
 
   readlink(path: string): Promise<string> {
@@ -419,7 +438,7 @@ export class VfsWorkerHostClient {
   }
 
   sync(): Promise<readonly SyncResult[]> {
-    return this.call({ type: "sync" }) as Promise<readonly SyncResult[]>;
+    return this.callPaged<SyncResult[]>({ type: "sync" }, appendPage);
   }
 
   /** Cancel every workspace lock the kernel waits on, so a disposal drain cannot join one. */
@@ -482,7 +501,10 @@ export class VfsWorkerHostClient {
         ...(root !== undefined ? { root } : {}),
       },
       [channel.port1],
-    ).catch(() => channel.port2.close());
+    ).catch((error: unknown) => {
+      // The worker delivers the grant or refusal on the view channel itself.
+      if (!(error instanceof ReplySendError)) channel.port2.close();
+    });
     return channel.port2;
   }
 
@@ -502,10 +524,26 @@ export class VfsWorkerHostClient {
     }
   }
 
-  private async mountCall(body: DistributiveOmit<KernelWorkerRequest, "id">): Promise<MountInfo> {
-    const result = (await this.call(body)) as MountTableResult<MountInfo>;
-    this.mountTable = result.mounts;
-    return result.value;
+  private mountCall(body: Exclude<MountMutation, { type: "mountRemove" }>): Promise<MountInfo>;
+  private mountCall(body: Extract<MountMutation, { type: "mountRemove" }>): Promise<void>;
+  private async mountCall(body: MountMutation): Promise<MountInfo | void> {
+    const mounts = await this.callPaged<MountInfo[]>(body, appendPage).catch(
+      async (error: unknown) => {
+        if (error instanceof ReplySendError) await this.refreshMountTable();
+        throw error;
+      },
+    );
+    const value = body.type === "mountRemove" ? undefined : mounts.shift();
+    this.mountTable = mounts;
+    return value;
+  }
+
+  private async refreshMountTable(): Promise<void> {
+    try {
+      this.mountTable = await this.callPaged<MountInfo[]>({ type: "mountList" }, appendPage);
+    } catch {
+      this.fail(new VfsOwnerLostError("Could not reconcile the filesystem worker mount table"));
+    }
   }
 
   private handleOf(value: unknown): number {
@@ -611,15 +649,35 @@ export class VfsWorkerHostClient {
     return this.revive(value);
   }
 
+  private async callPaged<T>(
+    body: DistributiveOmit<KernelWorkerRequest, "id">,
+    append: (result: T, page: T) => void,
+    transfer: Transferable[] = [],
+  ): Promise<T> {
+    let result: T | undefined;
+    const last = (await this.call(body, transfer, (value) => {
+      const page = value as T;
+      if (result !== undefined) {
+        append(result, page);
+        return;
+      }
+      result = page;
+    })) as T;
+    if (result === undefined) return last;
+    append(result, last);
+    return result;
+  }
+
   private call(
     body: DistributiveOmit<KernelWorkerRequest, "id">,
     transfer: Transferable[] = [],
+    onPart?: PendingRequest["onPart"],
   ): Promise<unknown> {
     if (this.fatal) return Promise.reject(this.fatal);
     if (this.disposed) return Promise.reject(disposedError());
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
+      this.pending.set(id, { resolve, reject, onPart });
       this.worker.postMessage({ ...body, id }, transfer);
     });
   }
@@ -642,8 +700,13 @@ function isolate(callback: () => void): void {
 
 function decodeWorkerError(msg: Extract<KernelWorkerResponse, { readonly ok: false }>): Error {
   if (msg.code === "UNSUPPORTED_FORMAT") return new UnsupportedFormatError(msg.message);
+  if (msg.code === REPLY_SEND_FAILED) return new ReplySendError(msg.message);
   if (msg.errno !== undefined) return new VfsErrnoError(msg.errno as ErrnoCode, msg.message);
   return new Error(msg.message);
+}
+
+function appendPage<T>(entries: T[], page: readonly T[]): void {
+  for (const entry of page) entries.push(entry);
 }
 
 /** Copy only the options a caller set, so absent keys never cross the Worker boundary. */
