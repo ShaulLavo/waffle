@@ -65,6 +65,8 @@ async function sessionLeaderExitsDuringSpawn() {
   processes.setControllingTerminal(30, pty.id);
   processes.spawnProcess(30, 31, [], 1);
   await processes.exitProcess(30);
+  // R4 #1: the staged child's lane can open /dev/tty before publication; it must not resolve.
+  expect(processes.getControllingPtyId(31)).toBeUndefined();
   const pair = processes.ptyManager.getPair(pty.id)!;
   // TIOCGPGRP reads these: the dead session no longer owns the terminal.
   expect({ sessionId: pair.sessionId, foregroundPgid: pair.foregroundPgid }).toEqual({
@@ -74,6 +76,7 @@ async function sessionLeaderExitsDuringSpawn() {
   // TIOCSCTTY from another session leader succeeds while the child is still staged.
   processes.setControllingTerminal(40, pty.id);
   expect(pair.sessionId).toBe(40);
+  expect(processes.getControllingPtyId(31)).toBeUndefined();
   return { processes, pair };
 }
 
