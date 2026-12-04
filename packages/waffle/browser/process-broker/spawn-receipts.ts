@@ -136,6 +136,13 @@ export class SpawnReceipts {
     });
     // The admission or the cleanup below joins it; nothing else may observe its rejection.
     attached.catch(() => {});
+    // One undo per receipt. A failed attach already undid itself.
+    let undo: Promise<void> | undefined;
+    const rollback = () =>
+      (undo ??= attached.then(
+        () => (registered ? undefined : staged!.rollback()),
+        () => {},
+      ));
     const parentPid = workerProcessState(payload.transport).parentPid;
     const request = {
       ...payload.request,
@@ -145,6 +152,7 @@ export class SpawnReceipts {
       await this.host.admit(payload.transport, request, {
         attached,
         open: () => this.host.open(),
+        rollback,
         registered: () => {
           registered = true;
           staged!.publish();
@@ -154,9 +162,12 @@ export class SpawnReceipts {
     } catch {
       // The child's start failure is its outcome; the admission already reported it.
     } finally {
-      // A refusal that came before the attach finished must still undo that attach.
-      await attached.catch(() => {});
-      if (!registered) await this.rollback(staged);
+      // A refusal the broker settled joined the undo and owns its failure; any other refusal,
+      // even one before the attach finished, still undoes that attach here.
+      const joined = undo !== undefined;
+      await rollback().catch((error: unknown) => {
+        if (!joined) this.host.report(error);
+      });
       this.release(entry);
     }
   }
@@ -177,14 +188,6 @@ export class SpawnReceipts {
     if (this.host.open()) return staged;
     await staged.rollback();
     throw new ProcessError(ProcessErrno.SRCH, "process admission is closed");
-  }
-
-  private async rollback(staged: StagedSuccessor | undefined): Promise<void> {
-    try {
-      await staged?.rollback();
-    } catch (error) {
-      this.host.report(error);
-    }
   }
 
   /** A payload the page never admits: drop its pipe holds and its kernel record. */

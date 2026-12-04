@@ -8,6 +8,7 @@ import { controlLoad } from "../proc/control.js";
 import { readExecCompletion } from "../proc/exec.js";
 import { findDirectoryJob } from "../proc/directory.js";
 import { ProcessIdentityAllocator } from "../proc/identity.js";
+import type { ProcessAdmissionEvent } from "../proc/admission.js";
 import { readOutcome } from "../proc/outcome.js";
 import { ExecutableRegistry, type CommandPrograms } from "../proc/registry.js";
 import { ProcessTable } from "../proc/table.js";
@@ -29,6 +30,7 @@ import {
   inProcessOwner,
   noDescriptors,
   spawnableFilesystem,
+  type SpawnableHooks,
 } from "./owner-page-helpers.js";
 
 const ready = () => {};
@@ -42,6 +44,9 @@ interface FixtureOptions {
   capacity?: number;
   programs?: CommandPrograms;
   barrier?: (step: OwnerSpawnStep) => Promise<void> | void;
+  /** The page receipt's filesystem hooks for spawned children. */
+  spawned?: SpawnableHooks;
+  admission?: (event: ProcessAdmissionEvent) => void;
 }
 /** Cleanup strictness belongs to the command root, whichever programs it admits. */
 const policies = ["byte-backed", "guest"] as const;
@@ -72,28 +77,32 @@ async function fixture(options: FixtureOptions = {}) {
     launch,
     reservations: testReservations(),
     processOwnerWorker: owner.source,
-    filesystem: spawnableFilesystem({
-      connect() {
-        throw Error("this control never starts a Worker");
+    filesystem: spawnableFilesystem(
+      {
+        connect() {
+          throw Error("this control never starts a Worker");
+        },
+        revoke: ready,
+        reap: ready,
+        async quiesce(filesystem) {
+          await options.quiesce?.(filesystem);
+        },
+        async stageSuccessor(source) {
+          const identity = createFilesystemIdentity(source);
+          return {
+            identity,
+            kernelFds: [],
+            publish() {},
+            rollback: async () => {
+              await options.rollbackSuccessor?.(identity);
+            },
+          };
+        },
       },
-      revoke: ready,
-      reap: ready,
-      async quiesce(filesystem) {
-        await options.quiesce?.(filesystem);
-      },
-      async stageSuccessor(source) {
-        const identity = createFilesystemIdentity(source);
-        return {
-          identity,
-          kernelFds: [],
-          publish() {},
-          rollback: async () => {
-            await options.rollbackSuccessor?.(identity);
-          },
-        };
-      },
-    }),
+      options.spawned,
+    ),
     onProcessAdmission(event) {
+      options.admission?.(event);
       if (event.stage === "queued") options.queued?.(root, broker);
     },
     onError(error) {
@@ -412,6 +421,71 @@ test("the leader can exit while an independent child's real retirement fences re
     await f.broker.retireCommandRoot(f.root);
   } finally {
     release.resolve();
+    await f.close();
+  }
+});
+
+/** A host spawn refused at page admission while its filesystem attach is still held. */
+async function refusedWhileAttaching(spawned: SpawnableHooks = {}) {
+  const held = Promise.withResolvers<void>();
+  const exited: number[] = [];
+  let rejected = false;
+  const f = await fixture({
+    spawned: {
+      ...spawned,
+      exited,
+      attach: () => held.promise,
+    },
+    admission: (event) => {
+      if (event.stage === "rejected") rejected = true;
+    },
+  });
+  const child = await f.commit();
+  // A stopped command refuses the child at admission, before its attach settles.
+  f.broker.stopCommandRoot(f.root);
+  await f.owner.deliver();
+  await until(() => rejected);
+  return { f, child, exited, release: () => held.resolve() };
+}
+
+test("R1 #4: a refused child stays unwaitable until its filesystem rollback finishes", async () => {
+  const { f, child, exited, release } = await refusedWhileAttaching();
+  try {
+    const state = workerProcessState(child.transport);
+    const host = f.client();
+    // The rejection may not confirm the child while the attach holds its kernel record.
+    for (let turn = 0; turn < 50 && !controlLoad(state.confirmed); turn++) await Bun.sleep(1);
+    expect(controlLoad(state.confirmed)).toBe(0);
+    expect(host.wait(f.root.pid, child.pid)).toBeNull();
+    release();
+    await until(() => controlLoad(state.confirmed) === 1);
+    // Confirmed only once the attach was undone.
+    expect(exited).toContain(child.payload.vfsPid);
+    // The stop's kill selected the outcome before the refusal could.
+    expect(host.wait(f.root.pid, child.pid)).toMatchObject({ kind: "signaled", code: 9 });
+    await until(() => f.broker.checkCommandCleanup(f.root, true));
+    expect(f.calls).toEqual([]);
+  } finally {
+    release();
+    await f.close();
+  }
+});
+
+test("R1 #4: a refused child's failed filesystem rollback stays a command cleanup failure", async () => {
+  const fail = new Error("spawned attach rollback failed");
+  const { f, child, release } = await refusedWhileAttaching({
+    rollback: () => {
+      throw fail;
+    },
+  });
+  try {
+    release();
+    await until(() => f.diagnostics.includes(fail));
+    expect(controlLoad(workerProcessState(child.transport).confirmed)).toBe(0);
+    expect(() => f.broker.checkCommandCleanup(f.root, true)).toThrow("transfer cleanup failed");
+    expect(f.calls).toEqual([]);
+  } finally {
+    release();
     await f.close();
   }
 });

@@ -117,6 +117,12 @@ export interface SpawnReceipt {
   readonly attached: Promise<void>;
   /** False once the page closed process admission, as a process-owner fault does. */
   open(): boolean;
+  /**
+   * Join the filesystem attach and undo it, unless the child registered. A refusal joins it
+   * before it confirms the child, so no wait sees the child while the attach still holds its
+   * kernel record; a rejection is a cleanup failure.
+   */
+  rollback(): Promise<void>;
   /** The child is registered: publish its kernel record and release its stamp unit. */
   registered(): void;
 }
@@ -728,7 +734,7 @@ export class WorkerProcessBroker {
     } catch (error) {
       this.trace(transport, "rejected", reason);
       await this.cleanupTransfer(transport, () =>
-        this.rejectSpawn(transport, error, codec, admitted),
+        this.rejectSpawn(transport, error, codec, admitted, receipt),
       );
       throw error;
     }
@@ -909,11 +915,14 @@ export class WorkerProcessBroker {
     error: unknown,
     codec: WorkerDescriptorCodec | undefined,
     admitted: boolean,
+    receipt: SpawnReceipt,
   ): Promise<void> {
     const state = workerProcessState(transport);
     if (admitted) {
       // Discard is idempotent with imported descriptions released by failStart.
-      const errors = this.discardResources(transport, codec);
+      const errors = (await this.rollbackAttach(receipt)).concat(
+        this.discardResources(transport, codec),
+      );
       if (errors.length) this.failedCleanup.add(state.pid);
       this.supervisor!.failStart(state.pid, error);
       if (transport.commandTransfer)
@@ -923,7 +932,9 @@ export class WorkerProcessBroker {
     this.transports.set(state.pid, transport);
     this.failedCleanup.add(state.pid);
     claimOutcome(state.signals.outcome, startFailure(error), undefined, describeStartError(error));
-    const errors = this.discardResources(transport, codec);
+    const errors = (await this.rollbackAttach(receipt)).concat(
+      this.discardResources(transport, codec),
+    );
     const cleanup = { resourcesReleased: errors.length === 0, fenced: false };
     this.rejectedCleanup.set(state.pid, cleanup);
     if (transport.commandTransfer) {
@@ -946,6 +957,16 @@ export class WorkerProcessBroker {
     this.rejectedCleanup.delete(state.pid);
     confirmRejectedProcess(transport, cleanup);
     this.publishRetirement(state.job);
+  }
+  /** The receipt's attach rollback, with its failure as a cleanup error. */
+  private async rollbackAttach(receipt: SpawnReceipt): Promise<unknown[]> {
+    try {
+      await receipt.rollback();
+      return [];
+    } catch (error) {
+      this.report(error);
+      return [error];
+    }
   }
   private discardResources(
     transport: WorkerProcessTransport,

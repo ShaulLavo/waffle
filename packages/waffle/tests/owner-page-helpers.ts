@@ -66,6 +66,8 @@ export interface SpawnableHooks {
   attach?(child: SpawnedFilesystem): void | Promise<void>;
   /** Every spawned VFS pid the page exited without attaching, or rolled back. */
   readonly exited?: number[];
+  /** Runs as an attached child's rollback finishes; a throw is the rollback's failure. */
+  rollback?(child: SpawnedFilesystem): void | Promise<void>;
 }
 
 /**
@@ -92,6 +94,7 @@ export function spawnableFilesystem<T extends ProcessFilesystem>(
         publish() {},
         rollback: async () => {
           exited?.push(child.pid);
+          await hooks.rollback?.(child);
         },
       };
     },
