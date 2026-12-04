@@ -1,4 +1,5 @@
 import { clearMerge } from "./git-merge";
+import { withIndexLock } from "./git-index";
 import { requireRefNames, requireSafeNames } from "./git-names";
 import {
   commitOf,
@@ -31,6 +32,10 @@ export async function gitCommit(context: GitContext, args: readonly string[]) {
       "commit requires a nonempty -m message; editors and hooks are unsupported",
       129,
     );
+  return withIndexLock(context, () => commit(context, message, parsed.flags.has("--allow-empty")));
+}
+
+async function commit(context: GitContext, message: string, allowEmpty: boolean) {
   await requireSafeNames(context);
   const mergeHead = `${context.gitdir}/MERGE_HEAD`;
   const parent = (await exists(context.fs, mergeHead))
@@ -47,7 +52,7 @@ export async function gitCommit(context: GitContext, args: readonly string[]) {
       message,
       author,
       committer,
-      disallowEmpty: parent === undefined && !parsed.flags.has("--allow-empty"),
+      disallowEmpty: parent === undefined && !allowEmpty,
       parent,
     });
     if (parent) await clearMerge(context);
@@ -169,7 +174,7 @@ export async function gitCheckout(context: GitContext, args: readonly string[]) 
   await requireNoMerge(context);
   arity(parsed.paths, parsed.named.has("-b") ? 0 : 1, 1);
   const created = parsed.named.get("-b");
-  if (created !== undefined) return createBranch(context, created, parsed.paths[0] ?? "HEAD");
+  if (created !== undefined) return createBranch(context, created, parsed.paths[0]);
   const name = parsed.paths[0]!;
   if (name === "HEAD" || name === "@") return checkoutHead(context, name);
   return switchTo(context, name, true, guess);
@@ -183,8 +188,8 @@ async function checkoutHead(context: GitContext, name: string) {
   const head = await resolveRevision(context, "HEAD");
   if (head === undefined)
     throw new GitFailure(`pathspec '${name}' did not match a local revision`, 1);
-  // Native parses HEAD's commit, and with it `.git/shallow`.
-  await commitOf(context, head.oid);
+  // Native parses HEAD's commit, and with it `.git/shallow`, holding the index lock.
+  await withIndexLock(context, () => commitOf(context, head.oid));
 }
 
 /** `switch` is checkout restricted to branches: `-c` creates, otherwise the name must be a
@@ -223,9 +228,11 @@ async function switchTo(context: GitContext, name: string, detach: boolean, gues
 
 /** Install a full branch ref, or a commit to detach at, after the preflight. */
 async function install(context: GitContext, ref: string, commit: string) {
-  await requireSafeNames(context, [commit]);
-  await clean(context);
-  await git.checkout({ ...context, ref });
+  await withIndexLock(context, async () => {
+    await requireSafeNames(context, [commit]);
+    await clean(context);
+    await git.checkout({ ...context, ref });
+  });
 }
 
 /** Native's `checkout.guess`, which checkout and switch read before anything else. Native's
@@ -244,12 +251,14 @@ async function checkoutGuess(context: GitContext, name: string, detach: boolean,
     throw new GitFailure(`pathspec '${name}' did not match a local revision`, 1);
   if (tracking === undefined) throw new GitFailure(`invalid reference: ${name}`, 128);
   const commit = await requireCommit(context, tracking.oid, name);
-  await requireSafeNames(context, [commit]);
-  await clean(context);
-  await createAndCheckout(context, name, commit, async () => {
-    // Upstream inserts each new key at the top of its section; this leaves native's order.
-    await git.setConfig({ ...context, path: `branch.${name}.merge`, value: `refs/heads/${name}` });
-    await git.setConfig({ ...context, path: `branch.${name}.remote`, value: tracking.remote });
+  await withIndexLock(context, async () => {
+    await requireSafeNames(context, [commit]);
+    await clean(context);
+    await createAndCheckout(context, name, commit, async () => {
+      // Upstream inserts each new key at the top of its section; this leaves native's order.
+      await git.setConfig({ ...context, path: `branch.${name}.merge`, value: `refs/heads/${name}` });
+      await git.setConfig({ ...context, path: `branch.${name}.remote`, value: tracking.remote });
+    });
   });
 }
 
@@ -273,13 +282,20 @@ async function uniqueTracking(context: GitContext, name: string) {
 /**
  * A `-b`/`-c` start point resolves as native `create_branch` does: as a revision, and when it
  * also names refs, the one ref it names. Native refuses a start point that names several refs.
+ * With no start point, native skips `merge_working_tree`: it creates the branch at HEAD and
+ * attaches HEAD to it, and leaves the index and work tree alone, with no index lock.
  */
-async function createBranch(context: GitContext, branch: string, start: string) {
+async function createBranch(context: GitContext, branch: string, given: string | undefined) {
+  const start = given ?? "HEAD";
   const notCommit = `'${start}' is not a commit and a branch '${branch}' cannot be created from it`;
   const commit = await startCommit(context, start, notCommit);
-  await requireSafeNames(context, [commit]);
-  await clean(context);
-  await createAndCheckout(context, branch, commit);
+  if (given === undefined)
+    return git.branch({ ...context, ref: branch, object: commit, checkout: true });
+  return withIndexLock(context, async () => {
+    await requireSafeNames(context, [commit]);
+    await clean(context);
+    await createAndCheckout(context, branch, commit);
+  });
 }
 
 /** The commit a new branch starts at, resolved once by Waffle's lookup, as native
