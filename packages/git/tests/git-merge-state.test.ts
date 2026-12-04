@@ -46,7 +46,8 @@ function nativeIn(dir: string) {
 }
 
 /**
- * `main` and `side` each change `f` from `base`, so merging `side` into `main` conflicts.
+ * `main` and `side` each change `f` from `base`, so merging `side` into `main` conflicts. `side`
+ * has its own author and author date.
  * `twin` is at `main`, and `ahead` adds `g` on top of it, so merging it fast-forwards.
  */
 function diverged(dir: string) {
@@ -65,7 +66,15 @@ function diverged(dir: string) {
   git("commit", "-q", "-m", "ahead");
   git("checkout", "-q", "side");
   writeFileSync(join(dir, "f"), "side\n");
-  git("commit", "-q", "-am", "side");
+  // Another author, so a commit that concludes a pick of it shows whose authorship it keeps.
+  execFileSync("git", ["commit", "-q", "-am", "side"], {
+    cwd: dir,
+    env: Object.assign({}, environment, {
+      GIT_AUTHOR_NAME: "Side",
+      GIT_AUTHOR_EMAIL: "side@example.invalid",
+      GIT_AUTHOR_DATE: "1600000000 +0530",
+    }),
+  });
   git("checkout", "-q", "main");
   return git;
 }

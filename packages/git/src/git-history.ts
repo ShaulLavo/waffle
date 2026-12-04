@@ -64,7 +64,8 @@ async function commit(context: GitContext, message: string, allowEmpty: boolean,
         (await text(context.fs, mergeHead)).trim(),
       ]
     : undefined;
-  const author = await identity(context, "AUTHOR");
+  const picked = parent === undefined ? await pickedAuthor(context) : undefined;
+  const author = picked ?? (await identity(context, "AUTHOR"));
   const committer = await identity(context, "COMMITTER");
   try {
     await git.commit({
@@ -81,6 +82,17 @@ async function commit(context: GitContext, message: string, allowEmpty: boolean,
     throw error;
   }
   await removeCommitState(context);
+}
+
+/**
+ * Native `commit` concluding a cherry-pick (`CHERRY_PICK_HEAD` without `MERGE_HEAD`) keeps the
+ * picked commit's author, name, email and date, over `GIT_AUTHOR_*` (`determine_author_info`
+ * in builtin/commit.c, Git v2.56.0).
+ */
+async function pickedAuthor(context: GitContext) {
+  const picked = await exactRef(context, "CHERRY_PICK_HEAD");
+  if (picked === undefined) return undefined;
+  return (await git.readCommit({ ...context, oid: picked })).commit.author;
 }
 
 export async function gitLog(context: GitContext, args: readonly string[]) {
