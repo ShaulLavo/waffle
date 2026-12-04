@@ -10,6 +10,8 @@ import {
   pathspec,
   selected,
   porcelain,
+  requireNoLeadingSymlink,
+  workingDirectory,
   type GitContext,
 } from "./git-context";
 import { gitBranch, gitCheckout, gitCommit, gitLog, gitSwitch } from "./git-history";
@@ -49,7 +51,7 @@ export async function runGit(fs: GitFilesystem, invocation: GitInvocation): Prom
     )
       throw new GitFailure(`unsupported local command '${command ?? ""}'`, 129);
     // Work-tree paths are compared by name, so every command sees one canonical spelling.
-    const cwd = await fs.promises.realpath(invocation.cwd);
+    const cwd = await workingDirectory(fs, invocation.cwd);
     const dir = await git.findRoot({ fs, filepath: cwd });
     const context = {
       fs,
@@ -126,7 +128,12 @@ async function gitAdd(context: GitContext, args: readonly string[]) {
   const update = flags.has("-u") || flags.has("--update");
   if (!paths.length && !update && !flags.has("-A") && !flags.has("--all"))
     throw new GitFailure("nothing specified to add", 129);
-  const specs = await Promise.all(paths.map((path) => pathspec(context, path)));
+  const specs: string[] = [];
+  for (const path of paths) {
+    const spec = await pathspec(context, path);
+    await requireNoLeadingSymlink(context, spec, path);
+    specs.push(spec);
+  }
   const force = flags.has("-f") || flags.has("--force");
   await requireSafeNames(context);
   // Upstream's scan writes refreshed stats to the index; `add` may still refuse a new path.

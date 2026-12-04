@@ -83,26 +83,79 @@ export function absolute(base: string, path: string): string {
 }
 
 /**
- * `path` from the working directory, with the directories on it resolved as the filesystem
- * resolves them. Native `prefix_path` compares the real path of an operand with the work tree, so
- * `/alias/file` names `file` when `/alias` links to the work tree. The last component stays as
- * named: a symbolic link in the work tree is a path of its own.
+ * An operand as native `prefix_path_gently` reads it (setup.c, Git v2.56.0). A relative operand
+ * is the working directory's real path plus the operand, by name: a symbolic link in it is a path
+ * of its own, never followed. An absolute operand is normalized by name, then
+ * `abspath_part_inside_repo` finds the work tree in it: by name, else at the first `/`-ended prefix
+ * or the whole path whose real path is the work tree. A path with neither is outside.
  */
 async function operand(context: GitContext, path: string) {
-  const raw = path.startsWith("/") ? path : `${context.invocation.cwd}/${path}`;
-  const slash = raw.lastIndexOf("/");
-  const name = raw.slice(slash + 1);
-  if (["", ".", ".."].includes(name)) return await realOrNamed(context.fs, raw);
-  return absolute(await realOrNamed(context.fs, raw.slice(0, slash) || "/"), name);
+  if (!path.startsWith("/")) return absolute(context.invocation.cwd, path);
+  const named = absolute("/", path);
+  if (within(named, context.dir)) return named;
+  const parts = named.split("/").slice(1);
+  for (let end = 1; end <= parts.length; end++) {
+    const prefix = `/${parts.slice(0, end).join("/")}`;
+    if ((await realpathOf(context.fs, prefix)) === context.dir)
+      return absolute(context.dir, parts.slice(end).join("/"));
+  }
+  return named;
 }
 
-/** The real path of `path`, or of its longest existing prefix followed by the rest by name. */
-async function realOrNamed(fs: GitFilesystem, path: string): Promise<string> {
+export function within(path: string, base: string) {
+  return path === base || path.startsWith(base === "/" ? "/" : `${base}/`);
+}
+
+/** Native `strbuf_realpath` with `die_on_error`: only the last component may be missing. */
+async function realpathOf(fs: GitFilesystem, path: string): Promise<string> {
   const real = await fs.promises.realpath(path).catch(() => undefined);
   if (real !== undefined) return real;
   const slash = path.lastIndexOf("/");
-  if (slash <= 0) return absolute("/", path);
-  return absolute(await realOrNamed(fs, path.slice(0, slash)), path.slice(slash + 1));
+  const parent = await fs.promises.realpath(path.slice(0, slash) || "/").catch(() => undefined);
+  if (parent !== undefined) return absolute(parent, path.slice(slash + 1));
+  throw new GitFailure(`Invalid path '${await firstMissing(fs, path)}': No such file or directory`);
+}
+
+/** The real path of `path`'s longest existing prefix, then its first missing component. */
+async function firstMissing(fs: GitFilesystem, path: string) {
+  const parts = path.split("/").slice(1);
+  let real = "/";
+  for (const part of parts) {
+    const next = await fs.promises.realpath(absolute(real, part)).catch(() => undefined);
+    if (next === undefined) return absolute(real, part);
+    real = next;
+  }
+  return real;
+}
+
+/**
+ * Native `add` refuses a pathspec with a symbolic link among its leading directories
+ * (`has_symlink_leading_path`, `PATHSPEC_SYMLINK_LEADING_PATH`), since the file it names is not
+ * the work-tree path it spells. A missing or non-directory component ends the check.
+ */
+export async function requireNoLeadingSymlink(context: GitContext, spec: string, path: string) {
+  const parts = spec === "." ? [] : spec.split("/").slice(0, -1);
+  let current = context.dir;
+  for (const part of parts) {
+    current = `${current === "/" ? "" : current}/${part}`;
+    const stats = await context.fs.promises.lstat(current).catch(() => undefined);
+    if (stats === undefined) return;
+    const kind = stats.mode & 0o170000;
+    if (kind === 0o120000)
+      throw new GitFailure(`pathspec '${path}' is beyond a symbolic link`, 128);
+    if (kind !== 0o040000) return;
+  }
+}
+
+/**
+ * The working directory's real path, which every command uses as is: native reads it with
+ * `getcwd`, which spells it without symbolic links, `.` or `..`.
+ */
+export async function workingDirectory(fs: GitFilesystem, cwd: string): Promise<string> {
+  const real = await fs.promises.realpath(cwd).catch(() => undefined);
+  if (real === undefined)
+    throw new GitFailure("Unable to read current working directory: No such file or directory");
+  return real;
 }
 
 export async function pathspec(context: GitContext, path: string): Promise<string> {

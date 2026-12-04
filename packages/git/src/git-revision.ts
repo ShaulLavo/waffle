@@ -1,5 +1,14 @@
 import * as git from "isomorphic-git";
-import { absolute, exists, findGitdir, GitFailure, output, type GitContext } from "./git-context";
+import {
+  absolute,
+  exists,
+  findGitdir,
+  GitFailure,
+  output,
+  within,
+  workingDirectory,
+  type GitContext,
+} from "./git-context";
 import { abbreviatedObject, isRefName, matchingRefs } from "./git-refs";
 import type { GitFilesystem, GitInvocation } from "./git-types";
 
@@ -17,8 +26,7 @@ export async function gitRevParse(
   invocation: GitInvocation,
   args: readonly string[],
 ): Promise<number> {
-  const named = absolute("/", invocation.cwd);
-  const cwd = await fs.promises.realpath(named).catch(() => named);
+  const cwd = await workingDirectory(fs, invocation.cwd);
   const dir = await findRoot(fs, cwd);
   if (dir === null)
     return fatal(invocation, "not a git repository (or any of the parent directories): .git");
@@ -42,10 +50,6 @@ export async function gitRevParse(
     await output(context, `${value}\n`);
   }
   return 0;
-}
-
-function within(path: string, base: string) {
-  return path === base || path.startsWith(base === "/" ? "/" : `${base}/`);
 }
 
 async function findRoot(fs: GitFilesystem, cwd: string): Promise<string | null> {

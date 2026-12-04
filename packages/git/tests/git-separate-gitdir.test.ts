@@ -24,6 +24,11 @@ const environment = {
   LC_ALL: "C",
   GIT_CONFIG_NOSYSTEM: "1",
   GIT_CONFIG_GLOBAL: "/dev/null",
+  // Native `commit` starts a detached `git maintenance run --auto`, which creates and removes
+  // `objects/maintenance.lock` while a test compares the repository's bytes.
+  GIT_CONFIG_COUNT: "1",
+  GIT_CONFIG_KEY_0: "maintenance.auto",
+  GIT_CONFIG_VALUE_0: "false",
   GIT_AUTHOR_NAME: "Separate",
   GIT_AUTHOR_EMAIL: "separate@example.invalid",
   GIT_COMMITTER_NAME: "Separate",
@@ -793,6 +798,190 @@ test("on a Waffle filesystem, the work tree is found through a symbolic link", a
     assert.deepEqual(await run("/alias/work", "status", "--porcelain"), {
       status: 0,
       stdout: "?? kept\n",
+      stderr: "",
+    });
+  } finally {
+    await runtime.dispose();
+  }
+});
+
+/**
+ * Run `argv` natively from `theirs` and in Waffle from `ours`. The exit status and stdout must
+ * match, and stderr too once native's `fatal: ` and each side's scratch root are normalized.
+ */
+async function sameAsNative(
+  scratch: string,
+  [ours, theirs]: readonly [string, string],
+  argv: readonly string[],
+  stderr = true,
+) {
+  const label = `git ${argv.join(" ")}`;
+  const expected = spawnSync("git", argv, { cwd: theirs, env: environment, encoding: "utf8" });
+  const actual = await waffle(ours, ...argv.map((arg) => arg.replaceAll("/theirs", "/ours")));
+  assert.equal(actual.status, expected.status, `${label}: ${actual.stderr}`);
+  const shown = (text: string, side: string) => text.replaceAll(join(scratch, side), "<root>");
+  assert.equal(shown(actual.stdout, "ours"), shown(expected.stdout, "theirs"), label);
+  if (!stderr) return;
+  const message = expected.stderr.replace(/^fatal: /u, "git: ");
+  assert.equal(shown(actual.stderr, "ours"), shown(message, "theirs"), label);
+}
+
+/** `.git/shallow` is read from the metadata directory a `.git` file names, as every ref is. */
+test("a separate gitdir's shallow file bounds revisions and refuses a bad record", async () => {
+  const scratch = mkdtempSync(join(tmpdir(), "waffle-git-separate-"));
+  try {
+    const sidesOf = sides(scratch, (root) => fixture(root));
+    const head = native(sidesOf[1], "rev-parse", "HEAD").trim();
+    for (const [shallow, argv] of [
+      [`${head}\n`, ["checkout", "HEAD~1"]],
+      [`${head}\n`, ["rev-parse", "HEAD"]],
+      ["bad\n", ["checkout", "HEAD~1"]],
+      ["bad\n", ["checkout", "side"]],
+    ] as const) {
+      for (const side of ["ours", "theirs"])
+        writeFileSync(join(scratch, side, "meta", "shallow"), shallow);
+      await sameAsNative(scratch, sidesOf, argv, false);
+    }
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+/**
+ * A relative operand names a work-tree path by name, as native `prefix_path` does. Through a
+ * symbolic link to a directory it names no tracked path, and `add` refuses it, as native
+ * `has_symlink_leading_path` does; an absolute one inside the work tree by name is the same.
+ */
+test("add refuses an operand beyond a symbolic link in the work tree, as native does", async () => {
+  const scratch = mkdtempSync(join(tmpdir(), "waffle-git-separate-"));
+  try {
+    const sidesOf = sides(scratch, (root) => {
+      const work = fixture(root);
+      mkdirSync(join(work, "sub"));
+      writeFileSync(join(work, "sub", "g"), "g\n");
+      symlinkSync("sub", join(work, "dirlink"));
+      symlinkSync(join(work, "sub"), join(work, "subalias"));
+      return work;
+    });
+    const subalias = join(sidesOf[1], "subalias", "g");
+    for (const argv of [
+      ["add", "dirlink/g"],
+      ["add", subalias],
+      ["status", "--porcelain", "dirlink/g"],
+      ["status", "--porcelain", subalias],
+    ])
+      await sameAsNative(scratch, sidesOf, argv);
+    const [ours, theirs] = sidesOf.map((work) => join(work, "sub"));
+    await sameAsNative(scratch, [ours!, theirs!], ["add", "../dirlink/g"]);
+    assert.equal(native(sidesOf[0], "ls-files"), native(sidesOf[1], "ls-files"));
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+/**
+ * An absolute operand names the work tree only by name or through a prefix whose real path is
+ * the work tree. One through a link to a subdirectory of it is outside the repository, and one
+ * through a missing directory is an invalid path, as in native `abspath_part_inside_repo`.
+ */
+test("an absolute operand reaches the work tree only through a link to the work tree itself", async () => {
+  const scratch = mkdtempSync(join(tmpdir(), "waffle-git-separate-"));
+  try {
+    const sidesOf = sides(scratch, (root) => {
+      const work = fixture(root);
+      mkdirSync(join(work, "sub"));
+      writeFileSync(join(work, "sub", "g"), "g\n");
+      symlinkSync(join(work, "sub"), join(root, "subalias"));
+      symlinkSync(work, join(root, "alias"));
+      writeFileSync(join(work, "new.txt"), "new\n");
+      return work;
+    });
+    const root = join(scratch, "theirs");
+    for (const argv of [
+      ["status", "--porcelain", join(root, "subalias", "g")],
+      ["add", join(root, "subalias", "g")],
+      ["add", join(root, "missing", "a", "b")],
+      ["add", join(root, "alias", "new.txt")],
+      ["status", "--porcelain", join(root, "alias", "new.txt")],
+    ])
+      await sameAsNative(scratch, sidesOf, argv, argv.includes(join(root, "missing", "a", "b")));
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+/**
+ * Every command reads the working directory as native `getcwd` does: through its symbolic links,
+ * before `..`, and a directory that does not exist is an error.
+ */
+test("rev-parse reads the working directory as the other commands do", async () => {
+  const scratch = mkdtempSync(join(tmpdir(), "waffle-git-separate-"));
+  try {
+    const sidesOf = sides(scratch, (root) => {
+      const work = fixture(root);
+      mkdirSync(join(work, "sub"));
+      symlinkSync(join(work, "sub"), join(root, "outlink"));
+      return work;
+    });
+    // Not `join`, which would cancel `outlink/..` by name.
+    const through = sidesOf.map((work) => `${work}/../outlink/..`) as [string, string];
+    for (const argv of [["rev-parse", "--show-prefix"], ["status", "--porcelain"]])
+      await sameAsNative(scratch, through, argv, false);
+    for (const argv of [["rev-parse", "--show-toplevel"], ["status", "--porcelain"]]) {
+      const result = await waffle(join(sidesOf[0], "gone"), ...argv);
+      assert.equal(result.status, 128, `${argv.join(" ")}: ${result.stderr}`);
+      assert.equal(
+        result.stderr,
+        "git: Unable to read current working directory: No such file or directory\n",
+      );
+    }
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+/**
+ * The Waffle adapter's `realpath` follows a final symbolic link as POSIX does, so a gitfile can
+ * name its metadata directory through one, and an operand can reach the work tree through one.
+ */
+test("on a Waffle filesystem, realpath follows a final symbolic link", async () => {
+  const runtime = createRuntime({ filesystem: { storage: "memory" } });
+  try {
+    const files = runtime.filesystem;
+    const fs = gitFilesystem(files);
+    const run = (cwd: string, ...argv: string[]) =>
+      captureGit((invocation) => runGit(fs, invocation), { argv, cwd, env: environment });
+    await files.mkdirp("/work");
+    assert.equal((await run("/work", "init", "-b", "main")).status, 0);
+    await files.move("/work/.git", "/work/meta");
+    await files.writeFile("/work/.git", "gitdir: /metalink\n");
+    await files.writeFile("/work/kept", "keep\n");
+    const root = await files.root("/");
+    try {
+      await root.symlink("/work/meta", "metalink");
+      await root.symlink("work", "alias");
+      await root.symlink("/loop2", "loop1");
+      await root.symlink("loop1", "loop2");
+    } finally {
+      await root.close();
+    }
+    assert.equal(await fs.promises.realpath("/metalink"), "/work/meta");
+    assert.equal(await fs.promises.realpath("/alias"), "/work");
+    await assert.rejects(fs.promises.realpath("/loop1"), { code: "ELOOP" });
+    assert.deepEqual(await run("/work", "status", "--porcelain"), {
+      status: 0,
+      stdout: "?? kept\n",
+      stderr: "",
+    });
+    await files.writeFile("/work/new.txt", "new\n");
+    assert.deepEqual(await run("/work", "add", "/alias/new.txt"), {
+      status: 0,
+      stdout: "",
+      stderr: "",
+    });
+    assert.deepEqual(await run("/work", "status", "--porcelain"), {
+      status: 0,
+      stdout: "A  new.txt\n?? kept\n",
       stderr: "",
     });
   } finally {
