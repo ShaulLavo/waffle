@@ -802,7 +802,7 @@ export class VfsKernelWorkerHost {
       // An open that started before the hold stops short of attaching.
       if (this.mountsHeld) throw new VfsErrnoError(Errno.EBUSY, "Workspaces are being handed over");
       const mounted = { workspace, driver, closeDisk: opened.close };
-      const attaching = attachDiskfs(this.engine, spec, driver, parsed).then((info) => {
+      const attaching = this.attachDiskfs(spec, driver, parsed).then((info) => {
         this.mountedDisks.push(mounted);
         return info;
       });
@@ -1005,6 +1005,14 @@ export class VfsKernelWorkerHost {
     // A startup the takeover cancelled settles before anything commits.
     if (!this.initialized) await this.initPromise?.catch(() => {});
     await this.joinAdmitted();
+  }
+
+  private attachDiskfs(
+    spec: KernelWorkerMountConfig,
+    driver: DiskfsDriver,
+    parsed: import("../bytes.js").ParsedBytePath,
+  ): Promise<MountInfo> {
+    return attachDiskfs(this.engine, spec, driver, parsed);
   }
 
   private admitLane(
