@@ -25,6 +25,8 @@ export default {
     "tests/fixtures/size-flows/entry.ts": ["exports"],
     // The CLI runner also exports its entry for aggregate consumers.
     "tests/gpu-async-browser-runner.ts": ["exports"],
+    // The spawn-latency page calls this export through its served module path.
+    "tests/fixtures/spawn-latency.ts": ["exports"],
   },
   tags: ["-@browserEntry", "-@compileFixture", "-@public"],
   workspaces: {
@@ -37,6 +39,9 @@ export default {
         "tooling/network-source-smoke.ts",
         "tooling/artifact-sizes.ts",
         "tooling/fixtures/page-runner-error-consumer.ts",
+        // CI runs the package tests through the stall reporter, which preloads the progress marks.
+        "tooling/test-stall/{reporter,supervisor,progress-preload}.ts",
+        "tooling/fixtures/stall-{hang,owner,pass,release}.fixture.ts",
         "tests/network-{failure,growth,resource}-control.ts",
         // Launched in a separate Bun process: OPFS handles reserve a process-wide budget.
         "tests/fixtures/opfs-{runtime-budget,takeover}-probe.ts",
@@ -47,6 +52,8 @@ export default {
         "tests/fixtures/exec-{browser-worker,node-control}.ts",
         // Pre-import native getter control and the separate shared-memory growing Worker.
         "tests/fixtures/stable-memory-{reader,grow-worker}.ts",
+        // The spawn-latency gate's CLI; it bundles its page fixture by path.
+        "tests/spawn-latency-benchmark.ts",
         "tests/page-runner/*-page.ts",
         // The Console control runner bundles these Worker scripts by path.
         "tests/page-runner/console-controls.ts",
@@ -92,6 +99,9 @@ export default {
         // Guests that end right after start (scripts/test-browser.ts). Its runner bundles the page.
         "tests/fast-exit-browser{,-runner}.ts",
         "tests/fixtures/fast-exit-worker.ts",
+        // Silent filesystem Worker exit (scripts/test-browser.ts). Its runner bundles the page.
+        "tests/vfs-silent-exit-browser{,-runner}.ts",
+        "tests/fixtures/silent-exit-fs-worker.ts",
         // Wasm trap frame symbol diagnostics browser test (scripts/test-browser.ts).
         "tests/interrupt-symbols-browser{,-runner}.ts",
         "tests/fixtures/interrupt-symbols-worker.ts",

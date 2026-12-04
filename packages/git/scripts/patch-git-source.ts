@@ -1,7 +1,21 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
-import { readFileSync, writeFileSync, renameSync, rmSync } from "node:fs";
-import { resolve } from "node:path";
+import { createHash, randomBytes } from "node:crypto";
+import {
+  existsSync,
+  mkdirSync,
+  lstatSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  readlinkSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { basename, dirname, join, posix, relative, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 
 const original = "  return staleness\n}";
@@ -42,6 +56,87 @@ function smudgeRacy(index) {
     if (!entry._verified && isRacy(index, entry)) entry.size = 0;
     delete entry._verified;
   }
+}
+
+// Waffle: native Git writes the index through \`index.lock\` (lockfile.c,
+// hold_lock_file_for_update). A command that writes the index takes the lock before it reads
+// anything, passes it here as \`cache.indexLock\`, and keeps it until the command ends: each
+// write goes to a temporary file renamed over the index, so no other Git command can write
+// between them. Any other write takes the lock now and, as native \`verify_index\`
+// (read-cache.c) does, writes only if the trailing checksum of the index on disk is still the
+// one this copy was read with. Another writer's lock or write fails the command instead of
+// being clobbered, and a gentle write, the stat refresh that native \`status\` makes only when
+// it can, skips instead. Returns the new index's stats, or null when the write was skipped or
+// another writer replaced the index right after it, so the caller reads it again.
+async function writeIndexLocked(fs, filepath, checksum, bytes, cache, gentle) {
+  const promises = fs._original_unwrapped_fs.promises ?? fs._original_unwrapped_fs;
+  if (cache.indexLock?.held) return replaceIndexHeld(fs, promises, filepath, bytes, cache)
+  const lock = \`\${filepath}.lock\`;
+  // Create the lock empty and exclusively first: a failed create is never ours to remove.
+  try {
+    await promises.writeFile(lock, new Uint8Array(), { flag: 'wx' });
+  } catch (error) {
+    if (error?.code !== 'EEXIST') throw error
+    if (gentle) return null
+    throw new Error(\`Unable to create '\${lock}': File exists. Another git process seems to be running in this repository; if not, remove the file and try again.\`)
+  }
+  cache.heldFiles?.add(lock);
+  let renamed = false;
+  try {
+    await promises.writeFile(lock, bytes);
+    if ((await indexChecksum(fs, filepath)) !== checksum) {
+      if (gentle) return null
+      throw new Error(\`\${filepath} changed while this command was using it; not overwriting it\`)
+    }
+    const ours = await fs.lstat(lock);
+    await promises.rename(lock, filepath);
+    renamed = true;
+    // Released in the turn the rename returns: the name is free for another command now.
+    cache.heldFiles?.delete(lock);
+    return ownStats(fs, filepath, ours)
+  } finally {
+    // Given up before it is removed, so a signal in between never removes another command's.
+    cache.heldFiles?.delete(lock);
+    if (!renamed) await promises.unlink(lock).catch(() => {});
+  }
+}
+
+// Waffle: under the command's lock, replace the index through a temporary file and keep the lock.
+async function replaceIndexHeld(fs, promises, filepath, bytes, cache) {
+  const temporary = \`\${filepath}.waffle-new\`;
+  let renamed = false;
+  try {
+    // The index lock guards this name, so it is held from the turn the write returns.
+    await promises.writeFile(temporary, bytes);
+    cache.heldFiles?.add(temporary);
+    await promises.rename(temporary, filepath);
+    renamed = true;
+  } finally {
+    cache.heldFiles?.delete(temporary);
+    if (!renamed) await promises.unlink(temporary).catch(() => {});
+  }
+  return fs.lstat(filepath)
+}
+
+// Waffle: the stats of the index just renamed into place, or null when another writer has
+// already replaced it: every writer renames a new file, so the inode tells them apart.
+async function ownStats(fs, filepath, ours) {
+  const stats = await fs.lstat(filepath);
+  return stats && stats.ino === ours.ino ? stats : null
+}
+
+// Waffle: what names the index file's contents, or null without an index.
+async function indexChecksum(fs, filepath) {
+  return indexIdentity(await fs.read(filepath))
+}
+
+// Waffle: an index's trailing SHA-1 names its contents. An index written with index.skipHash
+// has an all-zero trailer, which names nothing: another writer's index, a split index included,
+// can have one too. Such an index is named by the SHA-1 of all its bytes instead.
+async function indexIdentity(bytes) {
+  if (!bytes || bytes.length < 20) return null
+  const tail = Buffer.from(bytes.subarray(bytes.length - 20)).toString('hex');
+  return /^0+$/.test(tail) ? \`bytes:\${await shasum(bytes)}\` : tail
 }`;
 
 const incompleteMerge = `        trees: [TREE({ ref: results.oid })],
@@ -136,6 +231,297 @@ function showRawGitPath(bytes) {
   return shown
 }
 
+// Waffle: a loose ref's contents as native parse_loose_ref_contents reads them (Git v2.56.0,
+// refs/files-backend.c): trailing ASCII whitespace stripped; after 'ref:' and optional
+// whitespace, a symbolic target that ends at a NUL; otherwise an object ID in either case that
+// ends the contents or is followed by a NUL or whitespace, as FETCH_HEAD's metadata is. Anything
+// else is returned as it was, and fails to resolve as before.
+function looseRefTarget(contents) {
+  const text = contents.replace(/[\t\n\r ]+$/, '');
+  if (text.startsWith('ref:')) return 'ref: ' + text.slice(4).replace(/^[\t\n\r ]+/, '').split('\0')[0]
+  const oid = /^[0-9a-fA-F]{40}(?![^\0\t\n\r ])/.exec(text);
+  return oid ? oid[0].toLowerCase() : text
+}
+
+// Waffle: native files_read_raw_ref (refs/files-backend.c, Git v2.56.0), the one loose ref
+// reader for upstream's resolve and Waffle's own lookups, on the raw filesystem's promises.
+// Returns the contents without trailing ASCII whitespace, or undefined when packed-refs decides:
+// nothing at the path, or a directory there. A symbolic link whose target is a ref name under
+// refs/ is a symbolic ref to that name, and any other link is read through. A link that cannot
+// be read, or a path below a file, is a broken ref, '', which never falls back to packed-refs.
+async function readLooseRef(promises, gitdir, ref) {
+  const path = gitdir + '/' + ref;
+  let stats;
+  try {
+    stats = await promises.lstat(path);
+  } catch (error) {
+    if (error && error.code === 'ENOENT') return undefined
+    if (error && error.code === 'ENOTDIR') return ''
+    throw error
+  }
+  if (stats.isDirectory()) return undefined
+  const link = stats.isSymbolicLink();
+  if (link) {
+    const target = String(await promises.readlink(path));
+    if (target.startsWith('refs/') && checkRefnameFormat(target)) return 'ref: ' + target
+  }
+  try {
+    return String(await promises.readFile(path, 'utf8')).replace(/[\t\n\r ]+$/, '')
+  } catch (error) {
+    const code = error && error.code;
+    // A file removed since lstat: native looks again and finds nothing there.
+    if (!link && code === 'ENOENT') return undefined
+    if (link && (code === 'ENOENT' || code === 'ENOTDIR' || code === 'EISDIR' || code === 'ELOOP')) return ''
+    throw error
+  }
+}
+
+// Waffle: native check_refname_format with REFNAME_ALLOW_ONELEVEL (refs.c).
+function checkRefnameFormat(name) {
+  return (
+    name !== '' &&
+    name !== '@' &&
+    !/[~^:?*[\\]/.test(name) &&
+    !Array.from(name).some(character => {
+      const code = character.charCodeAt(0);
+      return code <= 32 || code === 127
+    }) &&
+    !name.includes('..') &&
+    !name.includes('@{') &&
+    !name.endsWith('.') &&
+    name.split('/').every(part => part && !part.startsWith('.') && !part.endsWith('.lock'))
+  )
+}
+
+// Waffle: native refname_is_safe (refs.c). A name that fails the format but stays inside refs/,
+// or is all capitals and underscores, is a broken ref rather than a fatal error.
+function refnameIsSafe(name) {
+  if (!name.startsWith('refs/')) return /^[A-Z_]+$/.test(name)
+  const rest = name.slice('refs/'.length);
+  return rest.split('/').every(part => part !== '' && part !== '.' && part !== '..')
+}
+
+// Waffle: a packed-refs file read as native refs/packed-backend.c reads it (Git v2.56.0).
+// The file may start with a '# pack-refs with:' header, whose unknown traits are ignored, and
+// must end in LF. Without the 'sorted' trait, its records are sorted first, and each line that
+// is not a peeled line must be long enough to hold one. A record is '<oid><space><name>', the
+// space any of Git's ASCII isspace and the object ID in either case, optionally followed by a
+// '^<oid>' peeled line. A lookup finds a name by binary search and reads only that record; a
+// listing reads every record from the first one at its prefix to the last, and fails on any
+// line that is not one. Waffle also refuses the file if any name is not valid UTF-8.
+function readPackedRefs(bytes, path) {
+  const snapshot = packedRefsSnapshot(bytes || new Uint8Array(), path);
+  return {
+    get: name => packedRefLookup(snapshot, name),
+    has: name => packedRefLookup(snapshot, name) !== undefined,
+    list: (prefix, includeBroken) => packedRefList(snapshot, prefix, includeBroken),
+    // The file without the named records, as native write_with_updates writes it, or null when
+    // none is there. As native is_packed_transaction_needed, only the named records are read
+    // until one is found, so a malformed record elsewhere fails only a delete that rewrites the
+    // file. Every kept record is written anew by write_packed_entry: a lowercase object ID, one
+    // space and the name, and its peeled line if it had one. A broken name keeps its place with
+    // a zero object ID and no peeled line. As native merges the sorted records with the sorted
+    // deletions, each name removes one record: of two identical records, one stays.
+    without(names) {
+      if (!names.some(name => packedRefLookup(snapshot, name) !== undefined)) return null
+      const pending = new Set(names);
+      const kept = packedRefList(snapshot, '', true).filter(record => !pending.delete(record.name));
+      const lines = kept.map(record =>
+        record.oid + ' ' + record.name + '\n' + (record.peeled ? '^' + record.peeled + '\n' : '')
+      );
+      return new TextEncoder().encode('# pack-refs with: peeled fully-peeled sorted \n' + lines.join(''))
+    },
+  }
+}
+
+function packedRefsSnapshot(bytes, path) {
+  const snapshot = { bytes, start: 0, path };
+  if (bytes.length === 0) return snapshot
+  let sorted = false;
+  if (bytes[0] === 0x23) {
+    const eol = bytes.indexOf(0x0a);
+    if (eol === -1) throw packedRefsLineError(bytes, 0, path)
+    // Native copies the line as a C string, so its traits end at a NUL.
+    const nul = bytes.subarray(0, eol).indexOf(0);
+    const header = asciiAt(bytes, 0, nul === -1 ? eol : nul);
+    if (!header.startsWith('# pack-refs with: ')) throw packedRefsLineError(bytes, 0, path)
+    sorted = header.slice('# pack-refs with: '.length).split(' ').includes('sorted');
+    snapshot.start = eol + 1;
+  }
+  // verify_buffer_safe: the last record ends in LF and is long enough to hold an object ID.
+  const last = packedRecordStart(bytes, snapshot.start, bytes.length - 1);
+  if (snapshot.start < bytes.length && (bytes[bytes.length - 1] !== 0x0a || bytes.length - last < 42))
+    throw packedRefsLineError(bytes, last, path)
+  if (!sorted) sortPackedRecords(snapshot);
+  requirePackedNamesUtf8(snapshot);
+  return snapshot
+}
+
+// Waffle: native sort_snapshot. Each record keeps its peeled line.
+function sortPackedRecords(snapshot) {
+  const { bytes, path } = snapshot;
+  const records = [];
+  for (let pos = snapshot.start; pos < bytes.length; ) {
+    const eol = bytes.indexOf(0x0a, pos);
+    if (eol - pos < 42) throw packedRefsLineError(bytes, pos, path)
+    const end = bytes[eol + 1] === 0x5e ? bytes.indexOf(0x0a, eol + 1) + 1 : eol + 1;
+    records.push(bytes.subarray(pos, end));
+    pos = end;
+  }
+  records.sort((left, right) => compareRecordNames(left, 41, right, 41));
+  snapshot.bytes = Buffer.concat(records);
+  snapshot.start = 0;
+}
+
+// Waffle: every record's name must be valid UTF-8, as every tree and index name must.
+function requirePackedNamesUtf8(snapshot) {
+  const { bytes, path } = snapshot;
+  for (let pos = snapshot.start; pos < bytes.length; ) {
+    const eol = bytes.indexOf(0x0a, pos);
+    if (bytes[pos] !== 0x5e && eol - pos >= 42) decodePackedName(bytes.subarray(pos + 41, eol), path);
+    pos = eol + 1;
+  }
+}
+
+// Native cmp_packed_ref_records: compare two records' names, each ending at LF.
+function compareRecordNames(left, leftStart, right, rightStart) {
+  for (let i = 0; ; i++) {
+    const l = left[leftStart + i] ?? 0x0a;
+    const r = right[rightStart + i] ?? 0x0a;
+    if (l === 0x0a) return r === 0x0a ? 0 : -1
+    if (r === 0x0a) return 1
+    if (l !== r) return l < r ? -1 : 1
+  }
+}
+
+// Native cmp_record_to_refname: a record that only starts with name sorts after it.
+function compareRecordToName(bytes, start, name) {
+  for (let i = 0; ; i++) {
+    const byte = bytes[start + i] ?? 0x0a;
+    if (byte === 0x0a) return i < name.length ? -1 : 0
+    if (i === name.length) return 1
+    if (byte !== name[i]) return byte < name[i] ? -1 : 1
+  }
+}
+
+// Native find_start_of_record and find_end_of_record: a peeled line belongs to its record.
+function packedRecordStart(bytes, lo, p) {
+  while (p > lo && (bytes[p - 1] !== 0x0a || bytes[p] === 0x5e)) p--;
+  return p
+}
+
+function packedRecordEnd(bytes, p, hi) {
+  do p++;
+  while (p < hi && (bytes[p - 1] !== 0x0a || bytes[p] === 0x5e))
+  return p
+}
+
+// Native find_reference_location: the record named name, or where it would be.
+function findPackedRecord(snapshot, name, mustExist) {
+  const { bytes } = snapshot;
+  const wanted = new TextEncoder().encode(name);
+  let lo = snapshot.start;
+  let hi = bytes.length;
+  while (lo !== hi) {
+    const mid = lo + Math.floor((hi - lo) / 2);
+    const record = packedRecordStart(bytes, lo, mid);
+    const order = compareRecordToName(bytes, record + 41, wanted);
+    if (order === 0) return record
+    if (order < 0) lo = packedRecordEnd(bytes, mid, hi);
+    else hi = record;
+  }
+  return mustExist ? -1 : lo
+}
+
+// Native packed_read_raw_ref: the object the record named name holds, or undefined.
+function packedRefLookup(snapshot, name) {
+  const record = findPackedRecord(snapshot, name, true);
+  if (record === -1) return undefined
+  const oid = asciiAt(snapshot.bytes, record, 40);
+  if (!/^[0-9a-fA-F]{40}$/.test(oid)) throw packedRefsLineError(snapshot.bytes, record, snapshot.path)
+  return oid.toLowerCase()
+}
+
+// Native packed_ref_iterator with a prefix: every record from the first at the prefix through
+// the last that starts with it, each read as next_record reads it. Broken names are left out
+// unless includeBroken, as native DO_FOR_EACH_INCLUDE_BROKEN.
+function packedRefList(snapshot, prefix, includeBroken) {
+  const { bytes, path } = snapshot;
+  const refs = [];
+  const wanted = new TextEncoder().encode(prefix);
+  let pos = prefix ? findPackedRecord(snapshot, prefix, false) : snapshot.start;
+  while (pos < bytes.length) {
+    const record = packedRefRecord(bytes, pos, path);
+    pos = record.end;
+    const order = comparePrefix(bytes, record.start + 41, wanted);
+    if (order > 0) break
+    if (order === 0 && (includeBroken || !record.broken)) refs.push(record);
+  }
+  return refs
+}
+
+// Native compare_prefix: how a name's first bytes order against a prefix.
+function comparePrefix(bytes, start, prefix) {
+  for (let i = 0; i < prefix.length; i++) {
+    const byte = bytes[start + i];
+    if (byte !== prefix[i]) return byte < prefix[i] ? -1 : 1
+  }
+  return 0
+}
+
+// Waffle: one packed-refs record at pos, as native next_record reads it.
+function packedRefRecord(bytes, pos, path) {
+  const oid = asciiAt(bytes, pos, 40);
+  if (bytes.length - pos < 42 || !/^[0-9a-fA-F]{40}$/.test(oid) || !isGitSpace(bytes[pos + 40]))
+    throw packedRefsLineError(bytes, pos, path)
+  const eol = bytes.indexOf(0x0a, pos + 41);
+  if (eol === -1) throw packedRefsLineError(bytes, pos, path)
+  const raw = bytes.subarray(pos + 41, eol);
+  const nul = raw.indexOf(0);
+  if (nul !== -1)
+    throw new Error('packed refname contains embedded NULL: ' + decodePackedName(raw.subarray(0, nul), path))
+  const name = decodePackedName(raw, path);
+  const broken = !checkRefnameFormat(name);
+  if (broken && !refnameIsSafe(name)) throw new Error('packed refname is dangerous: ' + name)
+  // Native clears a broken record's object ID and suppresses its peeled line.
+  const value = broken ? '0'.repeat(40) : oid.toLowerCase();
+  const record = { name, oid: value, peeled: undefined, broken, start: pos, end: eol + 1 };
+  if (bytes[record.end] !== 0x5e) return record
+  const peeled = asciiAt(bytes, record.end + 1, 40);
+  if (!/^[0-9a-fA-F]{40}$/.test(peeled) || bytes[record.end + 41] !== 0x0a)
+    throw packedRefsLineError(bytes, record.end, path)
+  if (!broken) record.peeled = peeled.toLowerCase();
+  record.end += 42;
+  return record
+}
+
+function decodePackedName(raw, path) {
+  try {
+    return strictGitPathDecoder.decode(raw)
+  } catch (_) {
+    throw invalidGitPathError(path + ': ' + showRawGitPath(raw))
+  }
+}
+
+// Git's ASCII isspace: space, tab, LF and CR.
+function isGitSpace(byte) {
+  return byte === 0x20 || byte === 0x09 || byte === 0x0a || byte === 0x0d
+}
+
+function asciiAt(bytes, start, length) {
+  return String.fromCharCode.apply(null, bytes.subarray(start, start + length))
+}
+
+// Waffle: native die_invalid_line and die_unterminated_line, showing at most 75 bytes.
+function packedRefsLineError(bytes, start, path) {
+  const eol = bytes.indexOf(0x0a, start);
+  const end = eol === -1 ? bytes.length : eol;
+  const line = new TextDecoder().decode(bytes.subarray(start, Math.min(end, start + 75)));
+  const shown = end - start < 80 ? line : line + '...';
+  const kind = eol === -1 ? 'unterminated line in ' : 'unexpected line in ';
+  return new Error(kind + path + ': ' + shown)
+}
+
 function invalidGitPathError(path) {
   const error = new Error(
     'EILSEQ: ' + path + ": name is not valid UTF-8, and Waffle's Git requires UTF-8 names"
@@ -166,6 +552,45 @@ function parseBuffer(buffer) {
       // Waffle: a name that is not valid UTF-8 is an error, not an empty ref list.
       if (err.code === 'EILSEQ') throw err
       files = [];`,
+  },
+  {
+    pristine: `  static async packedRefs({ fs, gitdir }) {
+    const text = await acquireLock('packed-refs', async () =>
+      fs.read(\`\${gitdir}/packed-refs\`, { encoding: 'utf8' })
+    );
+    const packed = GitPackedRefs.from(text);
+    return packed.refs
+  }`,
+    patched: `  static async packedRefs({ fs, gitdir }) {
+    // Waffle: look refs up and list them as native Git does; see readPackedRefs.
+    const packedPath = \`\${gitdir}/packed-refs\`;
+    return acquireLock('packed-refs', async () =>
+      readPackedRefs(await fs.read(packedPath), packedPath)
+    )
+  }`,
+  },
+  {
+    // Listing read every packed name and kept those that started with the directory's name.
+    // Native lists the records under the directory's prefix, and fails on a malformed one.
+    pristine: `    for (let key of packedMap.keys()) {
+      // filter by prefix
+      if (key.startsWith(filepath)) {
+        // remove prefix
+        key = key.replace(filepath + '/', '');
+        // Don't include duplicates; the loose files have precedence anyway
+        if (!files.includes(key)) {
+          files.push(key);
+        }
+      }
+    }`,
+    patched: `    // Waffle: list as native iteration does; see readPackedRefs.
+    for (const record of packedMap.list(filepath + '/')) {
+      const key = record.name.slice(filepath.length + 1);
+      // Don't include duplicates; the loose files have precedence anyway
+      if (!files.includes(key)) {
+        files.push(key);
+      }
+    }`,
   },
   {
     // Checkout descended into untracked directories it cannot change, reading them late.
@@ -229,6 +654,194 @@ function parseBuffer(buffer) {
     core: true,
   },
   {
+    // The index was written in place, with only an in-process lock: a concurrent native Git
+    // command could interleave with it or have its own index write clobbered.
+    pristine: `  static async acquire({ fs, gitdir, cache, allowUnmerged = true }, closure) {`,
+    patched: `  // Waffle: \`gentle\` marks a stat refresh, written only if the index lock can be taken.
+  static async acquire({ fs, gitdir, cache, allowUnmerged = true, gentle = false }, closure) {`,
+  },
+  {
+    pristine: `        const buffer = await index.toObject();
+        await fs.write(filepath, buffer);
+        // Update cached stat value
+        theIndexCache.stats.set(filepath, await fs.lstat(filepath));
+        index._dirty = false;`,
+    patched: `        const buffer = await index.toObject();
+        // Waffle: write through index.lock; see writeIndexLocked.
+        let written = null;
+        try {
+          written = await writeIndexLocked(
+            fs, filepath, theIndexCache.checksums?.get(filepath) ?? null, buffer, cache, gentle
+          );
+        } finally {
+          index._dirty = false;
+          // A write that failed, was skipped or was replaced leaves this copy unproven: read the
+          // file again.
+          if (written === null) {
+            theIndexCache.map.delete(filepath);
+            theIndexCache.stats.delete(filepath);
+          }
+        }
+        // Update cached stat value
+        if (written !== null) {
+          theIndexCache.stats.set(filepath, written);
+          (theIndexCache.checksums ??= new Map()).set(filepath, await indexIdentity(buffer));
+        }`,
+  },
+  {
+    // The cache kept only the index's stats, which cannot tell its own write from another
+    // writer's that follows at once. Keep the checksum of the bytes read, as native does.
+    pristine: `  const index = await GitIndex.from(rawIndexFile);
+  // cache the GitIndex object so we don't need to re-read it every time.
+  cache.map.set(filepath, index);`,
+    patched: `  const index = await GitIndex.from(rawIndexFile);
+  // cache the GitIndex object so we don't need to re-read it every time.
+  cache.map.set(filepath, index);
+  // Waffle: the checksum writeIndexLocked compares, as native verify_index does.
+  (cache.checksums ??= new Map()).set(filepath, await indexIdentity(rawIndexFile));`,
+  },
+  {
+    pristine: `    await GitIndexManager.acquire({ fs, gitdir, cache }, async index => {
+      for (const { filepath, stage, stats, oid } of refreshQueue) {`,
+    patched: `    // Waffle: a refresh only records stats, so like native it is skipped when the lock is held.
+    await GitIndexManager.acquire({ fs, gitdir, cache, gentle: true }, async index => {
+      for (const { filepath, stage, stats, oid } of refreshQueue) {`,
+  },
+  {
+    // The work-tree walker listed Git metadata as content: a forced walk did not ignore `.git`,
+    // and a separate gitdir inside the work tree was never ignored. Native `treat_path` (dir.c)
+    // skips every entry named `.git`.
+    pristine: `    const { fs, dir } = this;
+    const names = await fs.readdir(join(dir, filepath));
+    if (names === null) return null
+    return names.map(name => join(filepath, name))`,
+    patched: `    const { fs, dir, gitdir } = this;
+    const names = await fs.readdir(join(dir, filepath));
+    if (names === null) return null
+    // Waffle: Git metadata is never work-tree content, so no status, add, checkout or stash
+    // walk lists an entry named .git, nor the metadata directory wherever it lives.
+    return names
+      .filter(name => name !== '.git')
+      .map(name => join(filepath, name))
+      .filter(path => join(dir, path) !== join(gitdir))`,
+  },
+  {
+    // The tree parser's reserved-name rule (native verify_path with protectNTFS and protectHFS)
+    // was inline, so nothing could check an index or work-tree path against it, and Waffle
+    // staged names such as `.GIT/x` or `git~1` that it then could not read back from its own
+    // commit. The rule becomes one function, unchanged, which the managers entry exports.
+    pristine: `UnsafeFilepathError.code = 'UnsafeFilepathError';`,
+    patched: `UnsafeFilepathError.code = 'UnsafeFilepathError';
+
+// Waffle: the reserved-name rule of the tree parser below, shared with index and work-tree
+// paths so a name Waffle could not read back from a tree is never staged.
+function isReservedEntryName(path) {
+  // Reserved entry names, matching git's verify_path(): path separators,
+  // "." and ".." (which resolve outside the working directory), and ".git" (which git
+  // disallows as a path component). Checks mirror git's is_ntfs_dotgit() and
+  // is_hfs_dotgit(): case-insensitive, trailing dots/spaces stripped (NTFS),
+  // NTFS 8.3 short name aliases (git~1..git~9), NTFS Alternate Data Streams, and
+  // HFS+ ignorable Unicode characters stripped (zero-width joiners, directional
+  // marks, BOM, etc.).
+  const hfsClean = path.replace(
+    /[\\u200C-\\u200F\\u202A-\\u202E\\u206A-\\u206F\\uFEFF]/g,
+    ''
+  );
+  // NTFS Alternate Data Streams are referenced as \`<name>:<stream>:<type>\`, and a
+  // directory's default stream lets \`.git::$INDEX_ALLOCATION\` resolve to the \`.git\`
+  // directory itself. git forbids *any* ADS, so only the portion before the first
+  // colon names the actual entry we normalize and check.
+  const ntfsClean = hfsClean.split(':')[0];
+  const normalized = ntfsClean.toLowerCase().replace(/[. ]+$/, '');
+  return (
+    path.includes('\\\\') ||
+    path.includes('/') ||
+    hfsClean === '.' ||
+    hfsClean === '..' ||
+    normalized === '.git' ||
+    /^\\.?git~[1-9]$/.test(normalized)
+  )
+}`,
+  },
+  {
+    pristine: `    // Reject reserved entry names, matching git's verify_path(): path separators,
+    // "." and ".." (which resolve outside the working directory), and ".git" (which git
+    // disallows as a path component). Checks mirror git's is_ntfs_dotgit() and
+    // is_hfs_dotgit(): case-insensitive, trailing dots/spaces stripped (NTFS),
+    // NTFS 8.3 short name aliases (git~1..git~9), NTFS Alternate Data Streams, and
+    // HFS+ ignorable Unicode characters stripped (zero-width joiners, directional
+    // marks, BOM, etc.).
+    const hfsClean = path.replace(
+      /[\\u200C-\\u200F\\u202A-\\u202E\\u206A-\\u206F\\uFEFF]/g,
+      ''
+    );
+    // NTFS Alternate Data Streams are referenced as \`<name>:<stream>:<type>\`, and a
+    // directory's default stream lets \`.git::$INDEX_ALLOCATION\` resolve to the \`.git\`
+    // directory itself. git forbids *any* ADS, so only the portion before the first
+    // colon names the actual entry we normalize and check.
+    const ntfsClean = hfsClean.split(':')[0];
+    const normalized = ntfsClean.toLowerCase().replace(/[. ]+$/, '');
+    if (
+      path.includes('\\\\') ||
+      path.includes('/') ||
+      hfsClean === '.' ||
+      hfsClean === '..' ||
+      normalized === '.git' ||
+      /^\\.?git~[1-9]$/.test(normalized)
+    ) {
+      throw new UnsafeFilepathError(path)
+    }`,
+    patched: `    // Waffle: the rule is isReservedEntryName, shared with index and work-tree paths.
+    if (isReservedEntryName(path)) {
+      throw new UnsafeFilepathError(path)
+    }`,
+  },
+  {
+    pristine: `export { GitConfigManager, GitIgnoreManager, GitIndexManager, GitRefManager, GitRemoteHTTP, GitRemoteManager, GitShallowManager, GitStashManager };`,
+    patched: `export { GitConfigManager, GitIgnoreManager, GitIndexManager, GitRefManager, GitRemoteHTTP, GitRemoteManager, GitShallowManager, GitStashManager, isReservedEntryName };`,
+    only: ["managers/index.js"],
+  },
+  {
+    pristine: `exports.GitStashManager = GitStashManager;`,
+    patched: `exports.GitStashManager = GitStashManager;
+exports.isReservedEntryName = isReservedEntryName;`,
+    only: ["managers/index.cjs"],
+  },
+  {
+    // Waffle reads packed-refs, checks ref names and edits config with the core entry's copies,
+    // so the managers entry's copies, which only its GitRefManager uses, drop out of the bundle.
+    pristine: `writeRef, writeTag, writeTree };`,
+    patched: `writeRef, writeTag, writeTree, GitConfigManager, checkRefnameFormat, readLooseRef, readPackedRefs };`,
+    only: ["index.js"],
+  },
+  {
+    pristine: `exports.version = version;`,
+    patched: `exports.version = version;
+exports.GitConfigManager = GitConfigManager;
+exports.checkRefnameFormat = checkRefnameFormat;
+exports.readLooseRef = readLooseRef;
+exports.readPackedRefs = readPackedRefs;`,
+    only: ["index.cjs"],
+  },
+  {
+    // statusMatrix checked ignore rules without its resolved gitdir, so upstream looked for
+    // `<dir>/.git/info/exclude` through a `.git` file: ENOTDIR on Waffle's filesystem, and
+    // the separate gitdir's exclude rules silently skipped on Node.
+    pristine: `            const isIgnored = await GitIgnoreManager.isIgnored({
+              fs,
+              dir,
+              filepath,
+            });`,
+    patched: `            const isIgnored = await GitIgnoreManager.isIgnored({
+              fs,
+              dir,
+              // Waffle: the resolved gitdir, which a .git file may name.
+              gitdir: updatedGitdir,
+              filepath,
+            });`,
+    core: true,
+  },
+  {
     // Writing a config section did not escape its subsection, so a branch named `a"b` wrote
     // `[branch "a"b"]`, which native Git cannot parse. The reader already unescapes `\x`.
     pristine: `        if (subsection != null) {
@@ -249,6 +862,16 @@ function parseBuffer(buffer) {
 const VARIABLE_LINE_REGEX = /^([A-Za-z][A-Za-z0-9-]*)(?:[ \\t]*=(.*))?$/s;`,
   },
   {
+    // A variable with no '=' read as the string 'true', the same as '= true'. Native keeps it
+    // valueless: a boolean reads it as true, but a string such as \`checkout.defaultRemote\`
+    // refuses it (\`config_error_nonbool\`). Upstream's own \`bool\` schema accepts a boolean.
+    pristine: `    const [name, rawValue = 'true'] = matches.slice(1);
+    return [name, parseValue(rawValue)]`,
+    patched: `    const [name, rawValue] = matches.slice(1);
+    // Waffle: a name with no '=' is valueless, which reads as boolean true, not the string.
+    return [name, rawValue === undefined ? true : parseValue(rawValue)]`,
+  },
+  {
     // The symbolic-ref writer trimmed its target with `String#trim`, which strips U+2028 and
     // U+2029, so checking out `tail<U+2029>` pointed HEAD at `refs/heads/tail`. Native
     // `create_symref` writes the name as given.
@@ -260,27 +883,86 @@ const VARIABLE_LINE_REGEX = /^([A-Za-z][A-Za-z0-9-]*)(?:[ \\t]*=(.*))?$/s;`,
     // The loose-ref reader trimmed every Unicode space, so a symbolic ref to `tail<U+2029>`
     // resolved `tail`, and it required a space after `ref:`. Native `parse_loose_ref_contents`
     // strips trailing whitespace, and the whitespace after `ref:`, with Git's ASCII `isspace`:
-    // space, tab, LF and CR (refs/files-backend.c, ctype.c).
-    pristine: `    // Is it a ref pointer?
+    // space, tab, LF and CR (refs/files-backend.c, ctype.c). Upstream also passed a symbolic
+    // ref's target back through its revision lookup, so a target spelled like an object ID
+    // resolved as that object, and a short target expanded to `refs/heads/<target>`. Native
+    // `refs_resolve_ref_unsafe` reads the target as one exact ref name.
+    pristine: `    visited = new Set(),
+  }) {
+    if (depth !== undefined) {
+      depth--;
+      if (depth === -1) {
+        return ref
+      }
+    }
+
+    // Is it a ref pointer?
     if (ref.startsWith('ref: ')) {
       ref = ref.slice('ref: '.length);
-      return GitRefManager.resolve({ fs, gitdir, ref, depth, visited })`,
-    patched: `    // Is it a ref pointer?
+      return GitRefManager.resolve({ fs, gitdir, ref, depth, visited })
+    }
+    // Is it a complete and valid SHA?
+    if (ref.length === 40 && /[0-9a-f]{40}/.test(ref)) {
+      return ref
+    }
+    // We need to alternate between the file system and the packed-refs
+    const packedMap = await GitRefManager.packedRefs({ fs, gitdir });
+    // Look in all the proper paths, in this order
+    const allpaths = refpaths(ref).filter(p => !GIT_FILES.includes(p)); // exclude git system files (#709)`,
+    patched: `    visited = new Set(),
+    // Waffle: a symbolic ref's target is one exact ref name, never a revision to look up.
+    exact = false,
+  }) {
+    if (depth !== undefined) {
+      depth--;
+      if (depth === -1) {
+        return ref
+      }
+    }
+
+    // Is it a ref pointer?
     // Waffle: \`ref:\` then optional ASCII whitespace, as native Git reads it.
     if (ref.startsWith('ref:')) {
       ref = ref.slice('ref:'.length).replace(/^[\\t\\n\\r ]+/, '');
-      return GitRefManager.resolve({ fs, gitdir, ref, depth, visited })`,
+      return GitRefManager.resolve({ fs, gitdir, ref, depth, visited, exact: true })
+    }
+    // Is it a complete and valid SHA?
+    if (!exact && ref.length === 40 && /[0-9a-f]{40}/.test(ref)) {
+      return ref
+    }
+    // We need to alternate between the file system and the packed-refs
+    const packedMap = await GitRefManager.packedRefs({ fs, gitdir });
+    // Look in all the proper paths, in this order
+    // Waffle: an exact target names only itself, and only when it is a ref name.
+    const candidates = exact ? [ref].filter(checkRefnameFormat) : refpaths(ref);
+    const allpaths = candidates.filter(p => !GIT_FILES.includes(p)); // exclude git system files (#709)`,
   },
   {
-    pristine: `        return GitRefManager.resolve({
+    pristine: `        visited.add(ref);
+        return GitRefManager.resolve({
           fs,
           gitdir,
           ref: sha.trim(),`,
-    patched: `        return GitRefManager.resolve({
+    patched: `        visited.add(ref);
+        // Waffle: read the contents as native parse_loose_ref_contents does; see looseRefTarget.
+        // Contents that are neither an object ID nor a symbolic ref make the ref broken.
+        const target = looseRefTarget(sha);
+        if (!target.startsWith('ref:') && !/^[0-9a-f]{40}$/.test(target)) {
+          throw new NotFoundError(ref)
+        }
+        return GitRefManager.resolve({
           fs,
           gitdir,
-          // Waffle: strip only trailing ASCII whitespace, as native Git does.
-          ref: sha.replace(/[\\t\\n\\r ]+$/, ''),`,
+          ref: target,`,
+  },
+  {
+    // Upstream read a loose ref through any symbolic link and fell back to packed-refs whenever
+    // the read failed, so a link-form symbolic ref resolved to whatever its literal path named,
+    // and a dangling link let the packed record show through. See readLooseRef.
+    pristine: `          (await fs.read(\`\${gitdir}/\${ref}\`, { encoding: 'utf8' })) ||
+          packedMap.get(ref)`,
+    patched: `          (await readLooseRef(fs._original_unwrapped_fs.promises ?? fs._original_unwrapped_fs, gitdir, ref)) ??
+          packedMap.get(ref)`,
   },
   {
     // The config reader trimmed each line with `String#trim`, so a value ending in U+2028 or
@@ -348,11 +1030,14 @@ const SECTION_LINE_REGEX =
   },
 ];
 
-/** One upstream edit. `core` hunks exist only in the main entry, not in `managers`. */
+/** One upstream edit. `core` hunks exist only in the main entry, not in `managers`; a hunk
+ * with `files` exists only in those files. */
 interface SourceHunk {
   readonly pristine: string;
   readonly patched: string;
   readonly core?: boolean;
+  /** The only files the hunk applies to, for text that exists in one build alone. */
+  readonly only?: readonly string[];
 }
 
 /**
@@ -373,6 +1058,8 @@ const racyHunks: SourceHunk[] = [
     pristine: `          if (!stage || compareStats(stats, stage, filemode, trustino)) {`,
     patched: `          // Waffle: a racily clean or smudged entry's stats prove nothing, so hash the file.
           const racy = !!stage && statsUnproven(index, stage);
+          // Waffle: stats that prove a change, as native ie_match_stat decides before reading.
+          entry._statChanged = !!stage && !racy && compareStats(stats, stage, filemode, trustino);
           if (!stage || racy || compareStats(stats, stage, filemode, trustino)) {`,
   },
   {
@@ -432,20 +1119,389 @@ const racyHunks: SourceHunk[] = [
         index.insert({ filepath, stats, oid });`,
     patched: `        if (index.entriesMap.get(filepath) !== stage) continue
         index.insert({ filepath, stats, oid });
+        const refreshed = index.entriesMap.get(filepath);
         // Waffle: the walk hashed this file clean, so smudgeRacy keeps its stats.
-        index.entriesMap.get(filepath)._verified = true;`,
+        refreshed._verified = true;
+        // Waffle: like native refresh_cache_ent, a refresh records stats and never changes the
+        // mode; with core.fileMode false the work tree's executable bit would otherwise land.
+        refreshed.mode = stage.mode;`,
   },
   {
     pristine: `                  index.insert({ filepath: entry._fullpath, stats, oid });`,
     patched: `                  index.insert({ filepath: entry._fullpath, stats, oid });
-                  // Waffle: hashed clean just now; see smudgeRacy.
-                  index.entriesMap.get(entry._fullpath)._verified = true;`,
+                  const refreshed = index.entriesMap.get(entry._fullpath);
+                  // Waffle: hashed clean just now; see smudgeRacy. A refresh keeps the mode.
+                  refreshed._verified = true;
+                  refreshed.mode = stage.mode;`,
   },
 ];
-const hunks = rawPathHunks.concat(racyHunks);
+/**
+ * Native merge-ort records the tree of a conflicted merge's result, conflict markers included,
+ * as `AUTO_MERGE`. Upstream builds that tree and drops it; the conflict error now carries it.
+ */
+const mergeStateHunks: SourceHunk[] = [
+  {
+    pristine: `    return new MergeConflictError(
+      unmergedFiles,
+      bothModified,
+      deleteByUs,
+      deleteByTheirs
+    )
+  }
+
+  return results.oid`,
+    patched: `    const error = new MergeConflictError(
+      unmergedFiles,
+      bothModified,
+      deleteByUs,
+      deleteByTheirs
+    );
+    // Waffle: the result's tree, conflict markers included, for native's AUTO_MERGE.
+    error.data.tree = results.oid;
+    return error
+  }
+
+  return results.oid`,
+    core: true,
+  },
+];
+
+/**
+ * What `stash push` and every checkout need to leave the work tree as native Git does, and the
+ * index entries Waffle refuses instead of misreading.
+ */
+const checkoutParityHunks: SourceHunk[] = [
+  {
+    // Upstream decoded the target as UTF-8 and called symlink over whatever was there, so a
+    // retargeted link failed with EEXIST and a raw target was written changed.
+    pristine: `  async writelink(filename, buffer) {
+    return this._symlink(buffer.toString('utf8'), filename)
+  }`,
+    patched: `  async writelink(filename, buffer) {
+    // Waffle: replace what is there, as native checkout unlinks before it writes, and keep the
+    // target's bytes: a POSIX target need not be UTF-8.
+    await this.rm(filename);
+    return this._symlink(buffer, filename)
+  }`,
+    only: ["index.js", "index.cjs", "models/index.js"],
+  },
+  {
+    // Upstream converted CRLF only for core.autocrlf 'true', decoding the bytes as UTF-8 (which
+    // stripped a BOM) and ignoring .gitattributes. Native decides per path from its attributes
+    // and core.autocrlf, and never converts content it calls binary (convert.c crlf_to_git).
+    pristine: `    if (options.autocrlf === 'true') {
+      try {
+        buffer = new TextDecoder('utf8', { fatal: true }).decode(buffer);
+        buffer = buffer.replace(/\\r\\n/g, '\\n');
+        buffer = new TextEncoder().encode(buffer);
+      } catch (error) {
+        // non utf8 file
+      }
+    }`,
+    patched: `    // Waffle: the command's filesystem converts as native convert_to_git does; see
+    // packages/git/src/git-convert.ts. Without it, content is read as it is. A read whose blob
+    // is stored passes waffleWrite, as native passes INDEX_WRITE_OBJECT, for core.safecrlf:
+    // true, or 'checked' when the command already printed the path's warnings in native order.
+    const waffleCommand = this._original_unwrapped_fs.waffleCommand;
+    if (waffleCommand && typeof options === 'object' && 'autocrlf' in options && typeof buffer !== 'string')
+      buffer = await waffleCommand.toGit(filepath, buffer, options.waffleWrite ?? false);`,
+    only: ["index.js", "index.cjs", "models/index.js"],
+  },
+  {
+    // Upstream's config schema reads core.filemode with a stricter boolean than native's, so a
+    // value such as 0 failed every walk. The command parsed it as native does when it started.
+    pristine: `          const filemode = await config.get('core.filemode');`,
+    patched: `          // Waffle: the command's core.fileMode, parsed as native git_config_bool does.
+          const waffleCommand = fs._original_unwrapped_fs?.waffleCommand;
+          const filemode = waffleCommand ? waffleCommand.fileMode : await config.get('core.filemode');`,
+  },
+  {
+    // Native checks the version before the checksum, and skips the checksum when it is all
+    // zeros, as index.skipHash and feature.manyFiles write it (read-cache.c verify_hdr).
+    pristine: `    // Verify shasum after we ensured that the file has a magic number
+    const shaComputed = await shasum(buffer.slice(0, -20));
+    const shaClaimed = buffer.slice(-20).toString('hex');
+    if (shaClaimed !== shaComputed) {
+      throw new InternalError(
+        \`Invalid checksum in GitIndex buffer: expected \${shaClaimed} but saw \${shaComputed}\`
+      )
+    }
+
+    const version = reader.readUInt32BE();
+    if (version !== 2) {
+      throw new InternalError(\`Unsupported dircache version: \${version}\`)
+    }`,
+    patched: `    const version = reader.readUInt32BE();
+    if (version !== 2) {
+      // Waffle: name the index this parser cannot read instead of reporting an internal error.
+      // Native writes version 3 for intent-to-add and skip-worktree entries, which sparse
+      // checkouts use, and version 4 when index.version or feature.manyFiles asks for it.
+      throw new Error(
+        \`index version \${version} is not supported: Waffle's Git reads version 2, without \` +
+          'intent-to-add, skip-worktree or sparse entries'
+      )
+    }
+
+    // Verify shasum after we ensured that the file has a magic number
+    // Waffle: an all-zero checksum is not verified, as in native verify_hdr.
+    const shaComputed = await shasum(buffer.slice(0, -20));
+    const shaClaimed = buffer.slice(-20).toString('hex');
+    if (shaClaimed !== '0'.repeat(40) && shaClaimed !== shaComputed) {
+      throw new InternalError(
+        \`Invalid checksum in GitIndex buffer: expected \${shaClaimed} but saw \${shaComputed}\`
+      )
+    }`,
+  },
+  {
+    // Upstream stopped after the entries. Native refuses an extension whose signature does not
+    // start with A-Z, which a reader must understand: a split index ('link') keeps most entries
+    // in a shared file, and a sparse index ('sdir') keeps directories as entries, so dropping
+    // either on the next write would lose entries (read-cache.c read_index_extension).
+    pristine: `      i++;
+    }
+    return index
+  }`,
+    patched: `      i++;
+    }
+    // Waffle: refuse an extension a reader must understand.
+    while (reader.tell() + 8 <= buffer.length - 20) {
+      const signature = reader.toString('latin1', 4);
+      const size = reader.readUInt32BE();
+      if (signature[0] < 'A' || signature[0] > 'Z')
+        throw new Error(
+          \`index uses the \${signature} extension, which Waffle's Git does not support\` +
+            (signature === 'link' ? '; turn it off with git update-index --no-split-index' : '')
+        )
+      reader.seek(reader.tell() + size);
+    }
+    return index
+  }`,
+  },
+  {
+    // Native leaves an assume-unchanged entry's file alone: status and stash ignore its edits.
+    // Upstream compared it like any other, so a stash saved the edit a native one ignores.
+    pristine: `      entry.flags = parseCacheEntryFlags(flags);`,
+    patched: `      entry.flags = parseCacheEntryFlags(flags);
+      // Waffle: refuse an assume-unchanged entry rather than compare it as native would not.
+      if (entry.flags.assumeValid)
+        throw new Error(
+          'assume-unchanged index entries are not supported; clear them with ' +
+            'git update-index --no-assume-unchanged'
+        )`,
+  },
+  {
+    // A forced checkout rewrote a file only when its content differed, so `stash push` left a
+    // stashed mode change (chmod +x) in the work tree.
+    pristine: `                  } else {
+                    return ['conflict', fullpath]
+                  }
+                }
+              } else if (force) {`,
+    patched: `                  } else {
+                    return ['conflict', fullpath]
+                  }
+                }
+                // Waffle: a forced checkout restores the mode too, as native reset --hard does,
+                // a change of file type included. With core.fileMode false, native ignores only
+                // the executable bit, the one difference between 100644 and 100755.
+                const workdirMode = await workdir.mode();
+                const commitMode = await commit.mode();
+                const executableOnly = (workdirMode ^ commitMode) === 0o111;
+                const fileMode = fs._original_unwrapped_fs.waffleCommand?.fileMode !== false;
+                if (force && workdirMode !== commitMode && (fileMode || !executableOnly))
+                  return ['update', fullpath, await commit.oid(), commitMode, true]
+              } else if (force) {`,
+    core: true,
+  },
+  {
+    // Native ie_match_stat (read-cache.c) calls a file changed when its size is not the nonzero
+    // size the index recorded, without reading it. Upstream hashed the converted content, so a
+    // CRLF edit to a file its attributes make LF read as clean: status listed nothing, stash
+    // skipped it, a refresh recorded the new size, and checkout overwrote it.
+    pristine: `              // Update the stats in the index so we will get a "cache hit" next time
+              // 1) if we can (because the oid and mode are the same)
+              // 2) and only if we need to (because other stats differ)
+              // 3) and only if the caller opted in to refreshing the index
+              if (
+                self.refresh &&
+                stage &&
+                oid === stage.oid &&`,
+    patched: `              // Waffle: a size other than the recorded nonzero one is a change, whatever the
+              // converted content hashes to, as native ie_match_stat decides.
+              entry._sizeChanged = !!stage && stage.size !== 0 && stats.size !== stage.size;
+              // Update the stats in the index so we will get a "cache hit" next time
+              // 1) if we can (because the oid and mode are the same)
+              // 2) and only if we need to (because other stats differ)
+              // 3) and only if the caller opted in to refreshing the index
+              if (
+                self.refresh &&
+                stage &&
+                oid === stage.oid &&
+                !entry._sizeChanged &&`,
+  },
+  {
+    pristine: `          workdirOid = await workdir.oid();
+        }`,
+    patched: `          workdirOid = await workdir.oid();
+          // Waffle: a changed size lists the file as modified, as in native status.
+          if (workdir._sizeChanged && sizeChanges) workdirOid = 'waffle-size-changed';
+          // Waffle: \`statChanges\` lists a file whose stats changed as modified, as native
+          // \`add\` re-reads it, whatever its content hashes to.
+          if (workdir._statChanged && statChanges) workdirOid = 'waffle-stat-changed';
+        }`,
+    core: true,
+  },
+  {
+    // `sizeChanges: false` compares converted content alone. Checkout's whole-tree guard uses it,
+    // so a file native would carry across the switch is not refused; the per-path checkout checks
+    // still treat a changed size as a local change.
+    pristine: `  ignored: shouldIgnore = false,
+  refresh = true,
+}) {`,
+    patched: `  ignored: shouldIgnore = false,
+  refresh = true,
+  sizeChanges = true,
+  statChanges = false,
+}) {`,
+    core: true,
+  },
+  {
+    pristine: `                if (
+                  (await workdir.oid()) !== (await stage.oid()) &&
+                  (await workdir.oid()) !== (await commit.oid())
+                ) {`,
+    patched: `                // Waffle: a changed size is a local change, as native verify_uptodate finds it.
+                const workdirOid = await workdir.oid();
+                if (
+                  workdir._sizeChanged ||
+                  (workdirOid !== (await stage.oid()) && workdirOid !== (await commit.oid()))
+                ) {`,
+    core: true,
+  },
+  {
+    pristine: `              if ((await stage.oid()) !== (await workdir.oid())) {`,
+    patched: `              // Waffle: a changed size is a local change, as native verify_uptodate finds it.
+              if ((await stage.oid()) !== (await workdir.oid()) || workdir._sizeChanged) {`,
+    core: true,
+  },
+  {
+    // Native ce_permissions (read-cache.c) makes a regular file executable when its owner may
+    // execute it. Upstream counted any execute bit, so a 0654 file read as 100755: status listed
+    // it as changed, and a forced checkout rewrote it and dropped its group execute bit.
+    pristine: `  if (permissions & 0b001001001) {`,
+    patched: `  // Waffle: only the owner's execute bit, as native ce_permissions decides.
+  if (permissions & 0o100) {`,
+  },
+];
+
+/**
+ * Native `write_loose_object` (`odb/source-loose.c`, Git v2.56.0) writes a temporary file beside
+ * the object and renames it into place with `finalize_object_file` (`object-file.c`). Upstream
+ * wrote the object's own path, so a write cut short, by ENOSPC or a crash, left a truncated
+ * object that every later write took as present. Like native `create_tmpfile`
+ * (`git_mkstemps_mode`, `wrapper.c`), the temporary name is created empty and exclusively, and
+ * another is tried when it is taken, up to 16384 names, so a file another process made is never
+ * written or removed. Only then is the object written into it. A failed write or rename removes
+ * the file and reports its own error, as native `unlink_or_warn` keeps it; Waffle drops the
+ * removal's error where native prints a warning. The file is in the command's `heldFiles` from
+ * its create until the rename returns, so the CLI removes it on a signal. Native leaves a
+ * temporary object behind on a signal for `git gc` to collect; Waffle has no `git prune`.
+ * `writeBlob` passes its cache down for that set.
+ */
+const looseObjectHunks: SourceHunk[] = [
+  {
+    pristine: "async function writeObjectLoose({ fs, gitdir, object, format, oid }) {",
+    patched: "async function writeObjectLoose({ fs, gitdir, object, format, oid, cache }) {",
+  },
+  {
+    pristine: `  if (!(await fs.exists(filepath))) await fs.write(filepath, object);
+}`,
+    patched: `  if (await fs.exists(filepath)) return
+  // Waffle: write an exclusive temporary file and rename it into place, as native
+  // finalize_object_file does, so the object's path never holds a partial write.
+  const promises = fs._original_unwrapped_fs.promises ?? fs._original_unwrapped_fs;
+  const temporary = await createTemporaryObject(fs, dirname(filepath), cache);
+  try {
+    await promises.writeFile(temporary, object);
+    await promises.rename(temporary, filepath);
+  } catch (error) {
+    // The write's own error is the one to report, whatever the removal meets.
+    await promises.unlink(temporary).catch(() => {});
+    throw error
+  } finally {
+    cache?.heldFiles?.delete(temporary);
+  }
+}
+
+// Waffle: native git_mkstemps_mode creates a new name exclusively, trying up to TMP_MAX (16384)
+// names, so it never writes or removes a file it did not create.
+async function createTemporaryObject(fs, directory, cache) {
+  for (let attempt = 0; attempt < 16384; attempt++) {
+    const temporary = \`\${directory}/tmp_obj_\${Math.random().toString(36).slice(2)}\`;
+    if (!(await createExclusive(fs, directory, temporary))) continue
+    cache?.heldFiles?.add(temporary);
+    return temporary
+  }
+  throw new Error('unable to create temporary file: File exists')
+}
+
+// Waffle: create an empty file only if the name is free, and the object's fan-out directory
+// only when the create finds it missing. False when another file has the name.
+async function createExclusive(fs, directory, temporary) {
+  const promises = fs._original_unwrapped_fs.promises ?? fs._original_unwrapped_fs;
+  const create = () => promises.writeFile(temporary, new Uint8Array(), { flag: 'wx' }).then(
+    () => true,
+    error => {
+      if (error?.code === 'EEXIST') return false
+      throw error
+    },
+  );
+  try {
+    return await create()
+  } catch (error) {
+    if (error?.code !== 'ENOENT') throw error
+  }
+  await fs.mkdir(directory);
+  return create()
+}`,
+  },
+  {
+    pristine: `  oid = undefined,
+  dryRun = false,
+}) {`,
+    patched: `  oid = undefined,
+  dryRun = false,
+  cache,
+}) {`,
+  },
+  {
+    pristine: "    await writeObjectLoose({ fs, gitdir, object, format: 'deflated', oid });",
+    patched: "    await writeObjectLoose({ fs, gitdir, object, format: 'deflated', oid, cache });",
+  },
+  {
+    pristine: `async function writeBlob({ fs, dir, gitdir = join(dir, '.git'), blob }) {`,
+    patched: `async function writeBlob({ fs, dir, gitdir = join(dir, '.git'), blob, cache }) {`,
+    core: true,
+  },
+  {
+    pristine: `      type: 'blob',
+      object: blob,
+      format: 'content',
+    })`,
+    patched: `      type: 'blob',
+      object: blob,
+      format: 'content',
+      cache,
+    })`,
+    core: true,
+  },
+];
+
+const hunks = rawPathHunks.concat(racyHunks, mergeStateHunks, checkoutParityHunks, looseObjectHunks);
 
 /** How often a hunk's pristine text appears in a file: once where it applies, else never. */
 function hunkCount(file: string, hunk: SourceHunk) {
+  if (hunk.only) return hunk.only.includes(file) ? 1 : 0;
   if (file.startsWith("models/")) return 0;
   return hunk.core && file.startsWith("managers/") ? 0 : 1;
 }
@@ -463,67 +1519,376 @@ const decodedAbort = "const content = new TextDecoder().decode(entry.content);";
 const binaryAbort = "const content = entry.content;";
 const browserBuffer = "import { Buffer } from 'buffer';\n";
 
-/** One bounded upstream correctness patch, applied before bundling or running Git. */
+/** Unpatched upstream files the copy needs, with their SHA-256 digests: the manifest (module type,
+ * `sideEffects`, dependencies) and the CommonJS models entry that the `require` condition names. */
+const unchanged = [
+  ["package.json", "a73d5ae691fc61f15c26cb2f16113c5810eb4f6c8446b1cb73994f91c35df326"],
+  ["models/index.cjs", "93373aa065d21950742ac5a6eee28d159cea6407d0a1005a2f188532ffa890f4"],
+];
+
+/**
+ * The patched copies, one directory per content digest. The install is only read: Bun's global
+ * store shares one copy of each package between every checkout on the machine, so a write into
+ * `node_modules` would change Git for every other project. Each copy sits at
+ * `<digest>/node_modules/isomorphic-git`, so bundlers still file its license comments under the
+ * package's name. A build never deletes a copy, so a reader keeps whichever one it resolved.
+ */
+export const patchedCopies = ".build/patched";
+/** The link to the current copy that `#isomorphic-git` in `package.json` names. Node refuses an
+ * `imports` target with a `node_modules` segment. */
+export const patchedPackage = ".build/isomorphic-git";
+/** The build lock: an exclusive SQLite transaction on this file serializes publishing a copy and
+ * swapping the link. SQLite takes an OS file lock, which the OS drops when its holder exits. */
+export const buildLock = ".build/isomorphic-git.lock";
+const copyPath = "node_modules/isomorphic-git";
+/** Written last into a copy, so a directory without it is not a copy. */
+const completeMarker = "complete";
+
+type Files = readonly (readonly [string, Buffer])[];
+type Links = readonly (readonly [string, string])[];
+
+/**
+ * One bounded upstream correctness patch, applied before bundling or running Git. Reads and
+ * checks the package from wherever `root` resolves it and writes a complete copy under a
+ * temporary name. Then, holding the build lock, renames the copy into place unless a complete one
+ * is already there, and repoints the `#isomorphic-git` link with one rename. A build never
+ * deletes or replaces a published directory: when the digest's name is taken by an incomplete
+ * one, the copy gets a name of its own.
+ */
 export function patchGitSource(root = resolve(import.meta.dirname, "..")) {
-  const directory = resolve(root, "node_modules/isomorphic-git");
-  const manifest: unknown = JSON.parse(readFileSync(resolve(directory, "package.json"), "utf8"));
-  assert.ok(manifest && typeof manifest === "object" && "version" in manifest);
-  assert.equal(manifest.version, "1.44.5");
-  const changes = sources.map(([file, expected]) => {
-    const path = resolve(directory, file);
-    const source = readFileSync(path, "utf8");
-    const unpatched = hunks.reduce(
-      (text, hunk) => text.replace(hunk.patched, () => hunk.pristine),
-      source.includes(replacement) ? source.replace(replacement, original) : source,
+  assert.notEqual(
+    process.platform,
+    "win32",
+    "building waffle-git from source needs Linux or macOS; Windows is not supported",
+  );
+  const installed = installedPackage(root);
+  assertEntriesInPlace(
+    root,
+    installed,
+    unchanged.concat(sources).map(([file]) => file),
+  );
+  // Check every file before the first write.
+  const files = unchanged
+    .map(
+      ([file, expected]) =>
+        [file, verified(root, file, readFileSync(join(installed, file)), expected)] as const,
+    )
+    .concat(
+      sources.map(([file, expected]) => {
+        const source = readFileSync(join(installed, file), "utf8");
+        return [file, Buffer.from(patchSource(root, file, source, expected))] as const;
+      }),
     );
-    const withoutLabel = unpatched
-      .replace(headLabel, mergeLabel)
-      .replace(binaryAbort, decodedAbort)
-      .replace(completeMerge, incompleteMerge)
-      .replace(preservedAbortPath, missingAbortPath)
-      .replace(completeAbortRemoval, missingAbortRemoval);
-    const pristine =
-      file.endsWith(".js") && withoutLabel.startsWith(browserBuffer)
-        ? withoutLabel.slice(browserBuffer.length)
-        : withoutLabel;
-    assert.equal(
-      createHash("sha256").update(pristine).digest("hex"),
-      expected,
-      `unrecognized Git source: ${file}`,
-    );
-    assert.equal(pristine.split(original).length, file.startsWith("models/") ? 1 : 2);
-    if (file === "index.js" || file === "index.cjs")
-      assert.equal(pristine.split(incompleteMerge).length, 2);
-    for (const hunk of hunks)
-      assert.equal(pristine.split(hunk.pristine).length, hunkCount(file, hunk) + 1);
-    const patched =
-      (file.endsWith(".js") ? browserBuffer : "") +
-      hunks
-        .reduce((text, hunk) => text.replace(hunk.pristine, () => hunk.patched), pristine)
-        .replace(original, replacement)
-        .replace(mergeLabel, headLabel)
-        .replace(decodedAbort, binaryAbort)
-        .replace(incompleteMerge, completeMerge)
-        .replace(missingAbortPath, preservedAbortPath)
-        .replace(missingAbortRemoval, completeAbortRemoval);
-    return { path, source, patched };
+  const manifest = JSON.parse(files[0][1].toString("utf8")) as {
+    dependencies: Record<string, string>;
+  };
+  const links = dependencyLinks(installed, root, Object.keys(manifest.dependencies), files);
+  const copies = resolve(root, patchedCopies);
+  const name = digest(files, links);
+  mkdirSync(copies, { recursive: true });
+  const reusable = () =>
+    readdirSync(copies)
+      .sort()
+      .find(
+        (entry) =>
+          (entry === name || entry.startsWith(`${name}.`)) &&
+          complete(join(copies, entry), files, links),
+      );
+  const built = reusable() ? undefined : buildCopy(copies, files, links);
+  const link = resolve(root, patchedPackage);
+  withBuildLock(resolve(root, buildLock), () => {
+    const entry = reusable() ?? publish(built ?? buildCopy(copies, files, links), name);
+    const directory = join(copies, entry);
+    linkAtomically(link, relative(dirname(link), join(directory, copyPath)), copies);
+    assert.equal(realpathSync(link), join(realpathSync(directory), copyPath));
+    assert.ok(complete(directory, files, links), `${directory} is not a complete copy`);
   });
-  for (const { path, source, patched } of changes)
-    if (source !== patched) replacePatchedFile(path, patched);
+  // Left over only when another build published the same copy first.
+  if (built) rmSync(built, { recursive: true, force: true });
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url))
-  patchGitSource();
+/**
+ * Rename the finished copy at `temporary` to the digest `name`, or to a new name beside it when
+ * an incomplete directory holds that one, and return the name it got.
+ */
+function publish(temporary: string, name: string) {
+  const copies = dirname(temporary);
+  const taken = unlessMissing(() => lstatSync(join(copies, name)));
+  const published = taken ? `${name}.${randomBytes(8).toString("hex")}` : name;
+  renameSync(temporary, join(copies, published));
+  return published;
+}
 
-/** Replace the install-local directory entry, leaving cached hard links unchanged. */
-export function replacePatchedFile(path: string, content: string) {
-  const temporary = `${path}.waffle-patch-${process.pid}`;
-  let created = false;
-  try {
-    writeFileSync(temporary, content, { flag: "wx" });
-    created = true;
-    renameSync(temporary, path);
-  } finally {
-    if (created) rmSync(temporary, { force: true });
+/**
+ * Remove every copy but the one the link names, and whatever a killed build left. Run it only
+ * when no build runs and nothing reads an older copy.
+ */
+export function cleanPatchedCopies(root = resolve(import.meta.dirname, "..")) {
+  const copies = resolve(root, patchedCopies);
+  if (!existsSync(copies)) return;
+  withBuildLock(resolve(root, buildLock), () => {
+    const link = resolve(root, patchedPackage);
+    const current = unlessMissing(() => realpathSync(link));
+    for (const entry of readdirSync(copies))
+      if (current !== join(realpathSync(copies), entry, copyPath))
+        rmSync(join(copies, entry), { recursive: true, force: true });
+  });
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  if (process.argv[2] === "clean") cleanPatchedCopies();
+  else patchGitSource();
+}
+
+/** The real directory of the isomorphic-git that Node's lookup finds from `root`. */
+export function installedPackage(root: string) {
+  const directory = lookup("isomorphic-git", resolve(root));
+  assert.ok(directory, `isomorphic-git is not installed for ${root}`);
+  return directory;
+}
+
+/**
+ * The real directory of package `name` as Node's lookup finds it from a module in `from`:
+ * `from/node_modules` first, then each ancestor that is not itself a `node_modules`. This walks
+ * the directories itself because `buffer` names a built-in module.
+ */
+function lookup(name: string, from: string) {
+  for (let directory = from; ; directory = dirname(directory)) {
+    const candidate = join(directory, "node_modules", name);
+    if (basename(directory) !== "node_modules" && existsSync(join(candidate, "package.json")))
+      return realpathSync(candidate);
+    if (dirname(directory) === directory) return undefined;
   }
+}
+
+/**
+ * Where the copy's entries find their dependencies, resolved as Node resolves them for the
+ * installed entries: from each entry's real directory, nested `node_modules` first. The copy's
+ * `node_modules` holds the package root's; an entry directory that resolves a dependency
+ * elsewhere, such as `managers/node_modules` or a `managers` linked outside the package, gets its
+ * own link at `<directory>/node_modules/<name>`. `buffer`, which the patch imports, comes from
+ * `root`, whose package declares it.
+ */
+function dependencyLinks(
+  installed: string,
+  root: string,
+  dependencies: readonly string[],
+  files: Files,
+): Links {
+  const top = new Map(
+    dependencies.map((name) => {
+      const target = lookup(name, installed);
+      assert.ok(target, `${name} is not installed for ${installed}`);
+      return [name, target] as const;
+    }),
+  );
+  const buffer = lookup("buffer", resolve(root));
+  assert.ok(buffer, `buffer is not installed for ${root}`);
+  const directories = new Set(files.map(([file]) => posix.dirname(file)).filter((d) => d !== "."));
+  const nested = Array.from(directories)
+    .sort()
+    .flatMap((directory) => {
+      const real = realpathSync(join(installed, directory));
+      return dependencies.flatMap((name) => {
+        const target = lookup(name, real);
+        return target && target !== top.get(name)
+          ? [[`${directory}/node_modules/${name}`, target] as const]
+          : [];
+      });
+    });
+  const links: Links = Array.from(top, ([name, target]) => [`node_modules/${name}`, target]);
+  return links.concat([["node_modules/buffer", buffer]], nested);
+}
+
+/**
+ * Node resolves an entry's dependencies from its real directory, which the copy mirrors per
+ * directory. A registry package never links an entry file elsewhere, so such an install is
+ * refused rather than mirrored.
+ */
+function assertEntriesInPlace(root: string, installed: string, files: readonly string[]) {
+  for (const file of files) {
+    const real = realpathSync(join(installed, file));
+    const directory = realpathSync(join(installed, posix.dirname(file)));
+    assert.equal(
+      dirname(real),
+      directory,
+      `isomorphic-git's ${file} links to ${real}, outside ${directory}. A registry install ` +
+        `never links an entry file; reinstall it:\n  ${reinstall(root)}`,
+    );
+  }
+}
+
+function verified(root: string, file: string, content: Buffer, expected: string) {
+  if (sha256(content) === expected) return content;
+  assert.ok(!inPlaceMarks.some((mark) => content.includes(mark)), patchedInPlace(root, file));
+  assert.fail(`unrecognized Git source: ${file}`);
+}
+
+/** Text that only an in-place Waffle patch puts into the upstream files: every hunk's comment,
+ * the browser `Buffer` import, and the racy-index comment from before native Git's rule. */
+const inPlaceMarks = ["// Waffle: ", browserBuffer, "racy-index window"];
+
+/**
+ * Earlier builds patched the installed files in place, and through Bun's global store possibly
+ * every checkout that shares them. The only way back is a reinstall from a cache no such build
+ * used.
+ */
+function patchedInPlace(root: string, file: string) {
+  return (
+    `isomorphic-git's ${file} was patched in place by an earlier Waffle build, which may also ` +
+    `have changed Bun's shared store. Reinstall from a new cache, and keep that directory:\n` +
+    `  ${reinstall(root)}`
+  );
+}
+
+/** The shell command that reinstalls the workspace holding `root` from a new Bun cache. */
+function reinstall(root: string) {
+  let install = resolve(root);
+  while (!existsSync(join(install, "bun.lock")) && dirname(install) !== install)
+    install = dirname(install);
+  if (!existsSync(join(install, "bun.lock"))) install = resolve(root);
+  return (
+    `cd '${install.replaceAll("'", "'\\''")}' && rm -rf node_modules packages/*/node_modules && ` +
+    `BUN_INSTALL_CACHE_DIR="$(mktemp -d)" bun install --frozen-lockfile`
+  );
+}
+
+function sha256(content: string | Buffer) {
+  return createHash("sha256").update(content).digest("hex");
+}
+
+/** Names a copy by everything in it, so a changed hunk or dependency gets a new directory. */
+function digest(files: Files, links: Links) {
+  const hash = createHash("sha256");
+  for (const [file, content] of files) hash.update(`${file}\0${sha256(content)}\0`);
+  for (const [path, target] of links) hash.update(`${path}\0${target}\0`);
+  return hash.digest("hex").slice(0, 16);
+}
+
+/** Apply every hunk to one upstream file after checking its pristine bytes. */
+function patchSource(root: string, file: string, pristine: string, expected: string) {
+  verified(root, file, Buffer.from(pristine), expected);
+  assert.equal(pristine.split(original).length, file.startsWith("models/") ? 1 : 2);
+  if (file === "index.js" || file === "index.cjs")
+    assert.equal(pristine.split(incompleteMerge).length, 2);
+  for (const hunk of hunks)
+    assert.equal(pristine.split(hunk.pristine).length, hunkCount(file, hunk) + 1);
+  return (
+    (file.endsWith(".js") ? browserBuffer : "") +
+    hunks
+      .reduce((text, hunk) => text.replace(hunk.pristine, () => hunk.patched), pristine)
+      .replace(original, replacement)
+      .replace(mergeLabel, headLabel)
+      .replace(decodedAbort, binaryAbort)
+      .replace(incompleteMerge, completeMerge)
+      .replace(missingAbortPath, preservedAbortPath)
+      .replace(missingAbortRemoval, completeAbortRemoval)
+  );
+}
+
+/**
+ * Whether `directory` holds this exact copy and nothing else: the same entries of the same kinds,
+ * completion marker included, the same file contents and the same link targets.
+ */
+function complete(directory: string, files: Files, links: Links) {
+  const copy = join(directory, copyPath);
+  try {
+    return (
+      sameEntries(inventory(directory), expectedInventory(files, links)) &&
+      files.every(([file, content]) => readFileSync(join(copy, file)).equals(content)) &&
+      links.every(([path, target]) => readlinkSync(join(copy, path)) === target)
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** Every entry under `directory`, without following links, by relative path and kind. */
+function inventory(directory: string, prefix = "", found = new Map<string, string>()) {
+  for (const entry of readdirSync(join(directory, prefix), { withFileTypes: true })) {
+    const path = posix.join(prefix, entry.name);
+    found.set(path, kind(entry));
+    if (entry.isDirectory()) inventory(directory, path, found);
+  }
+  return found;
+}
+
+function kind(entry: { isDirectory(): boolean; isFile(): boolean; isSymbolicLink(): boolean }) {
+  if (entry.isSymbolicLink()) return "link";
+  if (entry.isDirectory()) return "directory";
+  return entry.isFile() ? "file" : "other";
+}
+
+function sameEntries(found: ReadonlyMap<string, string>, expected: ReadonlyMap<string, string>) {
+  if (found.size !== expected.size) return false;
+  for (const [path, type] of found) if (expected.get(path) !== type) return false;
+  return true;
+}
+
+/** The entries `inventory` finds in a complete copy. */
+function expectedInventory(files: Files, links: Links) {
+  const expected = new Map([[completeMarker, "file"]]);
+  const add = (path: string, type: string) => {
+    expected.set(path, type);
+    for (let parent = posix.dirname(path); parent !== "."; parent = posix.dirname(parent))
+      expected.set(parent, "directory");
+  };
+  for (const [file] of files) add(posix.join(copyPath, file), "file");
+  for (const [path] of links) add(posix.join(copyPath, path), "link");
+  return expected;
+}
+
+/** Write the copy into a new temporary directory, completion marker last, and return it. */
+function buildCopy(copies: string, files: Files, links: Links) {
+  const temporary = mkdtempSync(join(copies, "tmp-"));
+  for (const [file, content] of files) {
+    const path = join(temporary, copyPath, file);
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, content);
+  }
+  for (const [path, target] of links) {
+    mkdirSync(dirname(join(temporary, copyPath, path)), { recursive: true });
+    symlinkSync(target, join(temporary, copyPath, path));
+  }
+  writeFileSync(join(temporary, completeMarker), "");
+  return temporary;
+}
+
+/** Run `task` holding the build lock at `path`. */
+function withBuildLock(path: string, task: () => void) {
+  const lock = new DatabaseSync(path);
+  try {
+    lock.exec("PRAGMA busy_timeout = 120000");
+    lock.exec("BEGIN EXCLUSIVE");
+    try {
+      task();
+    } finally {
+      lock.exec("ROLLBACK");
+    }
+  } finally {
+    lock.close();
+  }
+}
+
+/** Point the link at `path` to `target`, replacing an older link with one rename. */
+function linkAtomically(path: string, target: string, copies: string) {
+  if (unlessMissing(() => readlinkSync(path)) === target) return;
+  const temporary = join(copies, "link.tmp");
+  rmSync(temporary, { force: true });
+  symlinkSync(target, temporary);
+  renameSync(temporary, path);
+}
+
+/** `read()`, or `undefined` when the path does not exist yet. */
+function unlessMissing<T>(read: () => T) {
+  try {
+    return read();
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return undefined;
+    throw error;
+  }
+}
+
+function errorCode(error: unknown) {
+  return error instanceof Error && "code" in error ? error.code : undefined;
 }

@@ -3,6 +3,7 @@ import { BrowserProcessBroker } from "../browser/process-broker.js";
 import { RingWriter, createRing } from "../browser/net/ring.js";
 import { Kind } from "../browser/net/protocol.js";
 import { createProcessVfsIdentity } from "../vfs/runtime-bridge.js";
+import { attachOwner, ownerWorker } from "./owner-page-helpers.js";
 import { SharedFilesystem } from "../browser/shared-fs.js";
 import { ProcessIdentityAllocator } from "../proc/identity.js";
 import { ProcessTable } from "../proc/table.js";
@@ -106,6 +107,13 @@ export async function guestWatchCase(
     typeof document === "undefined"
       ? new URL("../browser/fs-worker.ts", import.meta.url)
       : new URL("/vfs-kernel.js", location.href);
+  // Pages load the runner's owner bundle; Bun runs the owner's source.
+  const processOwnerWorker = ownerWorker(
+    globalThis.Worker,
+    typeof document === "undefined"
+      ? undefined
+      : new URL("/process-owner-worker.js", location.href),
+  );
   const page = new SharedFilesystem({ storage: "memory", worker });
   await page.ready();
   const identity = page.rootIdentity;
@@ -131,6 +139,7 @@ export async function guestWatchCase(
     identities,
     table: new ProcessTable(identities),
     registry,
+    processOwnerWorker,
     filesystem: {
       connect(identity) {
         return page.connect(identity);
@@ -138,6 +147,10 @@ export async function guestWatchCase(
       revoke: (identity) => page.revoke(identity),
       reap: (identity) => page.reap(identity),
       quiesce: (identity) => page.quiesce(identity),
+      attachSpawned: (template, child) => page.attachSpawned(template, child),
+      exitSpawned: (pid) => page.exitSpawned(pid),
+      bindSpawnPort: (port, lost) => page.bindSpawnPort(port, lost),
+      fenceSpawnPort: (tag) => page.fenceSpawnPort(tag),
     },
     launch(context) {
       return broker.launchWorker<GuestWatchRuntimeRequest>(context, {
@@ -173,7 +186,6 @@ export async function guestWatchCase(
       discard() {},
     },
     postMessage: (message) => messages.push(message),
-    prepareSpawn: () => ({ data: { filesystem: createProcessVfsIdentity(identity) } }),
   });
   const writerConnection = page.fork();
   const timeout = setTimeout(() => guest.fail(Error("guest watch proof timed out")), 25000);
@@ -189,7 +201,8 @@ export async function guestWatchCase(
     await ready;
     stage = "spawn";
     await broker.adoptRuntimeRoot(transport, { memory: [] });
-    const pid = client.spawn(client.pid, {
+    attachOwner(broker, client);
+    const pid = await client.spawnAsync(client.pid, {
       executable: "watcher",
       argv: [],
       env: {},
@@ -198,6 +211,7 @@ export async function guestWatchCase(
       fds: [],
     });
     for (const message of messages) await broker.runtimeMessage(message, client.pid);
+    await broker.admitted(pid);
     await (await broker.ready()).start(pid);
     const { listener } = await guest.take(notice("watch-listening"));
     const quietWakes: number[] = [];

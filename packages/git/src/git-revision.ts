@@ -1,6 +1,16 @@
-import * as git from "isomorphic-git";
-import { absolute, exists, GitFailure, output, type GitContext } from "./git-context";
+import * as git from "#isomorphic-git";
+import {
+  absolute,
+  exists,
+  findGitdir,
+  GitFailure,
+  output,
+  within,
+  workingDirectory,
+  type GitContext,
+} from "./git-context";
 import { abbreviatedObject, isRefName, matchingRefs } from "./git-refs";
+import { requireRefNames } from "./git-names";
 import type { GitFilesystem, GitInvocation } from "./git-types";
 
 type LocationQuery = "--show-toplevel" | "--show-prefix" | "--is-inside-work-tree";
@@ -17,14 +27,15 @@ export async function gitRevParse(
   invocation: GitInvocation,
   args: readonly string[],
 ): Promise<number> {
-  const cwd = absolute("/", invocation.cwd);
+  const cwd = await workingDirectory(fs, invocation.cwd);
   const dir = await findRoot(fs, cwd);
   if (dir === null)
     return fatal(invocation, "not a git repository (or any of the parent directories): .git");
-  const context = { fs, dir, invocation, cache: {} };
+  const gitdir = await findGitdir(fs, dir);
+  const context = { fs, dir, gitdir, invocation, cache: {} };
   const query = parseQuery(args);
-  const gitdir = absolute(dir, ".git");
-  const metadata = cwd === gitdir || cwd.startsWith(`${gitdir}/`);
+  // The innermost of the two holds `cwd`: a gitdir above the work tree contains it too.
+  const metadata = within(cwd, gitdir) && (!within(cwd, dir) || gitdir.length > dir.length);
   const inside = !metadata && (await git.getConfig({ ...context, path: "core.bare" })) !== true;
   for (const location of query.locations) {
     if (location === "--show-toplevel" && !inside)
@@ -112,8 +123,8 @@ function locationValue(location: LocationQuery, dir: string, cwd: string, inside
 /** Native's lookup, except that a name abbreviating several refs is refused, not warned about. */
 async function resolveRevision(context: GitContext, ref: string): Promise<string | null> {
   if (/^[0-9a-fA-F]{40}$/.test(ref)) return ref.toLowerCase();
-  // Listing refs refuses a ref whose name is not valid UTF-8 before any lookup reads around it.
-  await git.listRefs({ ...context, filepath: "refs" });
+  // Refuse a ref whose name is not valid UTF-8, loose or packed, before any lookup reads around it.
+  await requireRefNames(context);
   const matches = await matchingRefs(context, ref);
   if (matches.length > 1)
     throw new GitFailure(`ambiguous ref '${ref}'; use its full ref name`, 129);

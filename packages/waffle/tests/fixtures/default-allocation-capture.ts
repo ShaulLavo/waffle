@@ -90,6 +90,8 @@ globalThis.Worker = new Proxy(nativeWorker, {
     if (raw === "https://fixture.invalid/fs-worker.js" || raw === fsWorker.href)
       purpose = "filesystem-worker";
     else if (raw === pathToFileURL(join(scratch, "guest.ts")).href) purpose = "guest-worker";
+    else if (raw === pathToFileURL(join(root, "browser/process-owner-worker.ts")).href)
+      purpose = "process-owner-worker";
     const descriptor = {
       url: purpose === "unknown-worker" ? raw : purpose,
       options: args[1] ?? null,
@@ -190,20 +192,20 @@ try {
   const unused = () => {
     throw new Error("unexpected descriptor transfer");
   };
+  const service = await active.processes();
+  await service.adoptRuntimeRoot(rootTransport, { memory: [] });
   const client = new WorkerProcessClient({
     transport: rootTransport,
     descriptors,
     codec: { export: unused, import: unused, discard: unused },
     postMessage: (message: WorkerProcessMessage) => notices.push(message),
-    prepareSpawn: () => ({ data: { filesystem: active.filesystem.createIdentity() } }),
+    processOwner: service.processOwner(rootTransport.pid),
   });
-  const service = await active.processes();
-  await service.adoptRuntimeRoot(rootTransport, { memory: [] });
   const supervisor = await service.ready();
   const parent = rootTransport.pid;
   for (const purpose of ["guest", "group"]) {
     phase = purpose;
-    const pid = client.spawn(parent, {
+    const pid = await client.spawnAsync(parent, {
       executable: purpose === "group" ? "/group" : "/guest",
       argv: [purpose],
       env: {},
@@ -212,6 +214,7 @@ try {
       fds: [],
     });
     while (notices.length) await service.runtimeMessage(notices.shift()!, parent);
+    await service.admitted(pid);
     await supervisor.start(pid);
     const exit = await supervisor.waitForExit(parent, pid);
     assert.equal(exit.status, 0, purpose + JSON.stringify(exit));

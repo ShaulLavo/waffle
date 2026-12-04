@@ -17,6 +17,16 @@ await runtime.filesystem.ready();
 such as `VfsError` code `WORKSPACE_BUSY` or `UNSUPPORTED_FORMAT`. `runtime.filesystem.state.status`
 moves through `"opening"`, `"ready"`, `"failed"` and `"disposed"`.
 
+If the kernel worker stops by an uncaught error or a silent `self.close()`, pending and later calls
+reject, the status becomes `"failed"`, and `dispose()` still completes. The page learns of a silent
+exit from a Web Lock the worker holds for its whole life. The watch starts when the worker's answer
+that it holds the lock reaches the page: an answer the worker sent before it stopped still counts,
+so only a worker whose answer never arrives goes undetected, and a script that fails to load still
+reports an error. Other code on the origin can steal that lock, which fails the filesystem the same
+way; it cannot let a second kernel write to the workspace while the first one runs. Code that
+steals the lock can also hide a later silent exit, since the worker reports the theft only while it
+runs; the workspace lease, which the worker holds until it really ends, keeps the data safe.
+
 `flush()` syncs the root. `writeFileDurable()` writes and syncs one file. `runtime.dispose()` stops
 the processes, retires the guest lanes, closes the volumes and releases the lease, so the next
 owner can open the workspace.
@@ -43,6 +53,22 @@ and removal backend.
 `{ status: "busy", reason }` with `reason` `"unresponsive"`, `"flush-failed"` or `"declined"`. It returns with the
 lease free; call `open` to take it. `remove` needs the optional removal backend and fails with
 `ENOTSUP` without one. An interrupted removal finishes on the next attempt.
+
+A removal can also stop before it finishes, for example when the page closes while `remove` is
+still `queued`. The catalog keeps the removed id hidden from `list()` and `open`, and its
+`listRecords()` read reports it as `pendingRemovals` beside the records. The next `list()` or
+`create()` finishes those removals in the background, without delaying the call, under the same
+exclusive lock `remove` takes. A workspace another owner holds is left alone until a later sweep.
+Once the sweep holds `id`'s lock, the first `remove(id)` returns that removal's result or failure,
+honoring its own `timeoutMs`, and any other caller fails `EBUSY` until it settles. A sweep refused
+the lock leaves `remove(id)` to try the removal itself, unless its `signal` aborted meanwhile.
+
+`remove` and the sweep never delete a volume that a newer Waffle wrote. Under the lock, a browser
+workspace whose IndexedDB control record names a newer schema fails with `UNSUPPORTED_FORMAT`
+before anything changes, and its tombstone stays pending for a build that can read it. The control
+record alone decides: lost superblock slots or a missing root under a newer schema still refuse,
+even though opening that volume reports `CORRUPT_DISK`. A malformed control record counts as damage
+to a version 1 volume, as it does when opening one, so the removal goes ahead.
 
 ## Consenting to a takeover
 

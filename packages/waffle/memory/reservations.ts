@@ -82,6 +82,10 @@ interface Holder {
   readonly memory?: WeakRef<WebAssembly.Memory>;
   receipts: number;
   state: HolderState;
+  /** Handed out beyond the runtime: only its own proof returns it, never disposal. */
+  exposed: boolean;
+  /** A group backing some member's Worker may still map: never refunded at disposal. */
+  unproven: boolean;
 }
 export interface SharedMemorySnapshot {
   readonly platform: SharedMemoryPlatform;
@@ -283,7 +287,13 @@ export type GroupBacking =
 export interface GroupMemorySource {
   control(length: number): SharedArrayBuffer;
   create(shape: GroupMemoryShape, headroom: Headroom | null): GroupBacking;
-  retire(backing: GroupBacking): void;
+  /**
+   * The group ended and every exit it waits for is proven. `unmapped` is false when a member
+   * was released without that proof: the backing may still be pooled, but never refunded.
+   */
+  retire(backing: GroupBacking, unmapped: boolean): void;
+  /** `buffer` was handed out beyond the runtime: it keeps the backing charged until collected. */
+  expose(backing: GroupBacking, buffer: SharedArrayBuffer): void;
   failed(backing: GroupBacking): void;
 }
 export interface ReservationSizing {
@@ -335,6 +345,18 @@ export interface RuntimeReservations {
    * function withdraws the promise when construction of the tree fails afterwards. */
   dataCapacity(root: SharedArrayBuffer, bytes: ReservedBytes): () => void;
   ownsBuffer(label: RuntimeBufferLabel, buffer: SharedArrayBuffer): boolean;
+  /**
+   * Records that a buffer this runtime constructed was handed out beyond it, to the application
+   * or an embedder's Worker. Disposal then leaves its charge to finalization.
+   */
+  expose(buffer: SharedArrayBuffer): void;
+  /**
+   * Returns the charge for a buffer this runtime constructed, once nothing it started can reach
+   * it any more: its owner dropped it and every Worker it was posted to has physically stopped.
+   * A later finalization receipt only clears the record. An exposed buffer, or anything
+   * else, is ignored: only its own receipt can prove it unreachable.
+   */
+  release(label: RuntimeBufferLabel, buffer: SharedArrayBuffer): void;
   admit(plan: ProcessPlan): Ticket;
   snapshot(): SharedMemorySnapshot;
   check(
@@ -398,6 +420,24 @@ function shapeKey(shape: GroupMemoryShape): string {
   return shape.kind === "fixed" ? `fixed:${shape.pages}` : `growable:${shape.maximumPages}`;
 }
 
+/**
+ * Whether disposal can return a charge at once, which needs proof that nothing maps or reaches
+ * its backing. Admission headroom and the filesystem's capacity promise have no backing. A
+ * group qualifies once retired (idle or awaiting collection) with every member exit proven.
+ * A lane the runtime minted itself and a request arena go only to the runtime's own Workers,
+ * all stopped, unless a group exit is still unproven. Any other buffer, control buffers from
+ * the shared allocator included, may be reachable from a public bootstrap object, so it waits
+ * for its receipt.
+ */
+function refundable(holder: Holder, unproven: boolean): boolean {
+  if (!holder.value && !holder.memory) return true;
+  if (holder.exposed || holder.unproven) return false;
+  if (holder.label === "memory-group")
+    return holder.state === "idle" || holder.state === "awaiting-collection";
+  if (holder.label !== "filesystem-root" && holder.label !== "request-arena") return false;
+  return !unproven;
+}
+
 export class SharedMemoryLedger {
   private next = 1;
   private readonly holders = new Map<number, Holder>();
@@ -407,6 +447,13 @@ export class SharedMemoryLedger {
   private readonly weakReceipts = new Map<number, Holder>();
   private readonly values = new WeakMap<object, Holder>();
   private readonly headrooms = new WeakMap<Headroom, Holder>();
+  /**
+   * Page backing that disposal returned to admission before its collection receipt. The engine
+   * may still hold it, so a native refusal counts it toward the cap it records.
+   */
+  private readonly uncollected = new Set<Holder>();
+  /** Group memory wrappers already handed out, each with its own receipt. */
+  private readonly exposedWrappers = new WeakSet<SharedArrayBuffer>();
   private readonly finalizer: { register(target: object, id: number): void };
   private ceiling: number | null = null;
   private readonly contradictions: SharedMemoryContradiction[] = [];
@@ -426,6 +473,10 @@ export class SharedMemoryLedger {
     if (!holder) return;
     this.weakReceipts.delete(id);
     holder.receipts--;
+    if (this.uncollected.has(holder)) {
+      if (!holder.receipts) this.uncollected.delete(holder);
+      return;
+    }
     if (holder.receipts || holder.state === "debt") return;
     if (holder.scope === "shared-guest" && holder.state !== "awaiting-collection") return;
     this.holders.delete(holder.id);
@@ -466,7 +517,8 @@ export class SharedMemoryLedger {
             () => this.allocations.buffer({ kind: "fixed-buffer", length: bytes(length) }),
           ),
         create: (shape, headroom) => this.group(runtime, idle, shape, headroom),
-        retire: (backing) => this.retireGroup(idle, backing),
+        retire: (backing, unmapped) => this.retireGroup(idle, backing, unmapped),
+        expose: (backing, buffer) => this.exposeGroup(backing, buffer),
         failed: (backing) => this.debt(backing.memory),
       },
       sharedGuests: { create: (input) => this.createSharedGuest(runtime, input) },
@@ -477,6 +529,11 @@ export class SharedMemoryLedger {
         const holder = this.values.get(buffer);
         return holder?.runtime === runtime && holder.label === label && holder.state === "live";
       },
+      expose: (buffer) => {
+        const holder = this.values.get(buffer);
+        if (holder?.runtime === runtime) holder.exposed = true;
+      },
+      release: (label, buffer) => this.releaseLive(buffer, runtime, label),
       admit: (plan) => this.admit(runtime, sizing, plan),
       snapshot: () => this.snapshot(),
       check: (plan) => {
@@ -566,6 +623,8 @@ export class SharedMemoryLedger {
       chargedBytes,
       state,
       receipts: 0,
+      exposed: false,
+      unproven: false,
       ...(memory ? { memory: new WeakRef(memory) } : {}),
       ...(value ? { value: new WeakRef(value) } : {}),
     };
@@ -723,13 +782,17 @@ export class SharedMemoryLedger {
       ? { kind: "fixed", memory, pages: shape.pages, exposed: false }
       : { kind: "growable", memory, maximumPages: shape.maximumPages, exposed: false };
   }
-  private retireGroup(idle: Map<string, GroupBacking[]>, backing: GroupBacking): void {
+  private retireGroup(
+    idle: Map<string, GroupBacking[]>,
+    backing: GroupBacking,
+    unmapped: boolean,
+  ): void {
     const holder = this.values.get(backing.memory);
-    if (!holder || holder.state !== "live") return;
+    if (!holder) return;
+    // Pool reuse keeps it: a later group's proofs say nothing about this one's Workers.
+    if (!unmapped) holder.unproven = true;
+    if (holder.state !== "live") return;
     if (backing.kind !== "fixed" || backing.exposed) {
-      if (backing.exposed) {
-        this.registerReceipt(holder, backing.memory.buffer);
-      }
       holder.state = "awaiting-collection";
       return;
     }
@@ -738,6 +801,14 @@ export class SharedMemoryLedger {
     const pool = idle.get(key) ?? [];
     pool.push(backing);
     idle.set(key, pool);
+  }
+  private exposeGroup(backing: GroupBacking, buffer: SharedArrayBuffer): void {
+    backing.exposed = true;
+    const holder = this.values.get(backing.memory);
+    if (!holder || this.exposedWrappers.has(buffer)) return;
+    holder.exposed = true;
+    this.exposedWrappers.add(buffer);
+    this.registerReceipt(holder, buffer);
   }
   private debt(value: object): void {
     const holder = this.values.get(value);
@@ -780,7 +851,7 @@ export class SharedMemoryLedger {
     const group = typeof plan.group === "object" ? this.headroom(runtime, plan.group.create) : null;
     let control: ReturnType<SharedMemoryLedger["controlGrant"]>;
     try {
-      control = this.controlGrant(runtime, plan.controls);
+      control = this.controlGrant(runtime, plan.controls, plan.group === "none");
     } catch (error) {
       this.release(arena);
       this.release(group);
@@ -858,7 +929,7 @@ export class SharedMemoryLedger {
       ? 0
       : length;
   }
-  private controlGrant(runtime: symbol, enabled: boolean) {
+  private controlGrant(runtime: symbol, enabled: boolean, stopUnmaps: boolean) {
     const counted = this.controlCharge(1) !== 0;
     const charge = (length: number) => (counted ? length : 0);
     let retention: GraphicsControlRetention | undefined;
@@ -938,6 +1009,9 @@ export class SharedMemoryLedger {
         if (settled) return;
         settled = true;
         this.holders.delete(holder.id);
+        // The grant's state word went only to the stopped Worker. A memory group member's stop
+        // is no exit proof, so its Worker may still map the word: it waits for its receipt.
+        if (stopUnmaps) this.releaseLive(state);
         const consumed = consumedControlBytes(grant);
         if (!consumed) return;
         const debt = this.record(
@@ -1391,22 +1465,61 @@ export class SharedMemoryLedger {
       chargedBytes: record.holder.chargedBytes,
     };
   }
+  /**
+   * The runtime calls this only after every Worker it started is physically stopped and its
+   * filesystem stopped, so a charge returns now when its backing is provably unmapped and
+   * unreachable, the way process exit unaccounts an address space at once. See `refundable`.
+   * Everything else waits for its own proof: an exit receipt, a release or finalization.
+   */
   private disposeRuntime(runtime: symbol): void {
     this.runtimes.delete(runtime);
     for (const record of this.sharedGuests.values())
       if (record.runtime === runtime && record.phase !== "awaiting-collection")
         this.failSharedGuest(record);
-    for (const holder of this.holders.values()) {
-      if (holder.runtime !== runtime || holder.state === "debt" || holder.scope === "shared-guest")
-        continue;
-      holder.state = holder.scope === "worker" ? "debt" : "awaiting-collection";
+    const owned = Array.from(this.holders.values()).filter(
+      (holder) => holder.runtime === runtime && holder.scope !== "shared-guest",
+    );
+    // A group not retired, or one whose stop failed, may still have a member whose native exit
+    // is unproven (WebKit can keep a terminated Worker parked). That Worker may still map
+    // anything the runtime posted to it.
+    const unproven = owned.some(
+      (holder) =>
+        holder.label === "memory-group" &&
+        (holder.state === "live" || holder.state === "debt" || holder.unproven),
+    );
+    for (const holder of owned) {
+      if (holder.state === "debt") continue;
+      if (holder.scope === "worker") holder.state = "debt";
+      else if (refundable(holder, unproven)) this.releaseOwned(holder);
+      else holder.state = "awaiting-collection";
     }
+  }
+  /** Return a live buffer's charge, if it is still live and matches the given owner. */
+  private releaseLive(buffer: SharedArrayBuffer, runtime?: symbol, label?: HolderLabel): void {
+    const holder = this.values.get(buffer);
+    if (!holder || holder.state !== "live" || holder.exposed) return;
+    if (runtime !== undefined && holder.runtime !== runtime) return;
+    if (label !== undefined && holder.label !== label) return;
+    this.releaseOwned(holder);
+  }
+  private releaseOwned(holder: Holder): void {
+    this.holders.delete(holder.id);
+    holder.state = "awaiting-collection";
+    // Only page-constructed backing can outlive the release; a promise or headroom has none.
+    if (holder.receipts && (holder.value || holder.memory)) this.uncollected.add(holder);
+  }
+  private uncollectedBytes(): number {
+    let total = 0;
+    for (const holder of this.uncollected) total += holder.chargedBytes;
+    return total;
   }
   private contradiction(label: HolderLabel, requestedBytes: number): void {
     const budget = this.effectiveBudget();
     // Preserve the unbounded arena ladder until a bounded contradiction set a page cap.
     if (budget === null) return;
-    const totalChargedBytesAfterRefund = this.total();
+    // Backing the engine has not reclaimed yet still occupies it, so it counts toward the cap:
+    // once collected, its bytes return below the cap instead of being lost to it.
+    const totalChargedBytesAfterRefund = this.total() + this.uncollectedBytes();
     this.ceiling = Math.min(budget, totalChargedBytesAfterRefund);
     this.contradictions.push(
       Object.freeze({ label, requestedBytes, totalChargedBytesAfterRefund }),

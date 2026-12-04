@@ -91,11 +91,12 @@ test("an external root's logical exit keeps its charge until its physical-stop r
     await broker.rootExit(pid, 0);
     expect(reservations.snapshot().reservedBytes).toBe(charged);
     broker.rootStopped(pid);
-    expect(reservations.snapshot().reservedBytes).toBe(40);
+    // 40 bytes of root control, plus the process owner's 4-byte fault word for the broker's life.
+    expect(reservations.snapshot().reservedBytes).toBe(44);
     expect(reservations.snapshot().debtBytes).toBe(32);
     expect(escaped.byteLength).toBe(32);
     broker.rootStopped(pid);
-    expect(reservations.snapshot().reservedBytes).toBe(40);
+    expect(reservations.snapshot().reservedBytes).toBe(44);
   } finally {
     await broker.dispose();
   }

@@ -2,7 +2,7 @@ import { commandDisposals, commandOwners } from "./browser/command-owner.js";
 import type { WorkerSource } from "./browser/worker/source.js";
 import { snapshotCommand } from "./proc/command-options.js";
 import type { CommandResult, RunningCommand, SpawnCommandOptions } from "./proc/start-command.js";
-import { preview1Workers } from "./programs/preview1.js";
+import { preview1Launch, preview1Workers } from "./programs/preview1.js";
 
 export type { WorkerSource } from "./browser/worker/source.js";
 export type { CommandResult, RunningCommand, SpawnCommandOptions } from "./proc/start-command.js";
@@ -42,7 +42,11 @@ type RuntimeNetworkOwner = Awaited<
   ReturnType<(typeof import("./browser/net/runtime.js"))["createRuntimeNetwork"]>
 >;
 
-import { SharedFilesystem, type SharedFilesystemOptions } from "./browser/shared-fs.js";
+import {
+  FilesystemStartupStopError,
+  SharedFilesystem,
+  type SharedFilesystemOptions,
+} from "./browser/shared-fs.js";
 import type {
   FilesystemRuntimeOptions,
   MountManager,
@@ -53,6 +57,9 @@ import type {
   BrowserProcessBrokerOptions,
 } from "./browser/process-broker.js";
 export type { WorkerMemoryObservation } from "./browser/process-broker.js";
+import type { WorkerLaunchOptions } from "./browser/process-broker/contracts.js";
+import type { RuntimeWorkerRequest } from "./browser/worker.js";
+import type { WorkerProcessTransport } from "./proc/worker-client.js";
 import type { OperationDiagnostics } from "./browser/operations/types.js";
 export type {
   OperationDiagnostics,
@@ -129,10 +136,18 @@ export type RuntimeFilesystem = Omit<
   | "connectObserved"
   | "connectSibling"
   | "stageSuccessor"
+  | "stopped"
+  | "attachSpawned"
+  | "exitSpawned"
+  | "bindSpawnPort"
+  | "fenceSpawnPort"
+  | "releaseLanes"
+  | "createPrivateIdentity"
+  | "exposeProcess"
   | "detachSibling"
   | "beginRuntimeDispose"
+  | "drainForDisposal"
   | "stopWatches"
-  | "discardFd"
   | "mounts"
   | "createViewPort"
 >;
@@ -158,10 +173,14 @@ export type ProcessService = Omit<
   | "operationDiagnostics"
   | "prepareOperationDiagnostics"
   | "adoptCommandRoot"
+  | "commandSpawn"
   | "retireCommandRoot"
+  | "commandRootFailed"
   | "commandPipeHost"
   | "checkCommandCleanup"
   | "stopCommandRoot"
+  | "processFault"
+  | "processFaultSettled"
 > & {
   ready(): Promise<RuntimeSupervisor>;
 };
@@ -235,6 +254,7 @@ export interface RuntimeOptions extends FilesystemRuntimeOptions {
     readonly fs?: WorkerSource;
     readonly preview1?: WorkerSource;
     readonly notification?: WorkerSource;
+    readonly processOwner?: WorkerSource;
     readonly gpu?: WorkerSource;
   };
   /** Inject a host, not a second runtime. The factory receives this runtime's exact owners. */
@@ -341,6 +361,8 @@ const processCapabilities = {
   retainRoot: "method",
   adoptRoot: "async",
   adoptRuntimeRoot: "async",
+  processOwner: "method",
+  admitted: "async",
   revokeRuntimeProcess: "method",
   runtimeMessage: "async",
   rejectRuntimeMessage: "method",
@@ -557,6 +579,8 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
     };
     filesystem = new SharedFilesystem(settings, options.onStartupStage, reservations);
   } catch (error) {
+    // As in a failed disposal, Workers that did not stop keep the charges and this page's guard.
+    if (error instanceof FilesystemStartupStopError) throw error;
     reservations.dispose();
     restoreControlAllocator();
     if (owners[ownerKey] === token) delete owners[ownerKey];
@@ -995,8 +1019,12 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
             revoke: (identity) => filesystem.revoke(identity),
             reap: (identity) => filesystem.reap(identity),
             quiesce: (identity) => filesystem.quiesce(identity),
+            releaseLanes: (identity, unmapped) => filesystem.releaseLanes(identity, unmapped),
             stageSuccessor: (source, keptFds) => filesystem.stageSuccessor(source, keptFds),
-            discardFd: (transferId) => filesystem.discardFd(transferId),
+            attachSpawned: (template, child) => filesystem.attachSpawned(template, child),
+            exitSpawned: (pid) => filesystem.exitSpawned(pid),
+            bindSpawnPort: (port, lost) => filesystem.bindSpawnPort(port, lost),
+            fenceSpawnPort: (tag) => filesystem.fenceSpawnPort(tag),
           },
           identities,
           registry: activeRegistry,
@@ -1004,6 +1032,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
           onProcessAdmission: options.onProcessAdmission,
           observeOperations,
           notificationWorker: options.workers?.notification,
+          processOwnerWorker: options.workers?.processOwner,
           memoryGroups: options.memoryGroups,
           assertProgramsCoherent: () => programCollection.assertCoherent(),
           launchCommand: (context, capabilities) =>
@@ -1051,13 +1080,49 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
             }
             return borrowed;
           };
+          const exposeLanes = (transport: WorkerProcessTransport | undefined) => {
+            const lanes = (transport?.data as { filesystem?: { pid: number } } | undefined)
+              ?.filesystem;
+            if (lanes) filesystem.exposeProcess(lanes.pid);
+          };
           service = borrow<ProcessService>(
             owner,
             processCapabilities,
             assertLive,
-            new Map([["ready", ready]]),
+            new Map<PropertyKey, unknown>([
+              ["ready", ready],
+              // A public handle carries the process's lanes beyond the runtime.
+              [
+                "transportFor",
+                (pid: number) => {
+                  const transport = owner.transportFor(pid);
+                  exposeLanes(transport);
+                  return transport;
+                },
+              ],
+              [
+                "launchWorker",
+                (context: ProcessContext, options: WorkerLaunchOptions<RuntimeWorkerRequest>) => {
+                  // An embedder's own Worker script receives the lanes and may pass them on;
+                  // only the runtime's Preview 1 Worker is known to keep them.
+                  if (!options[preview1Launch]) exposeLanes(owner.transportFor(context.pid));
+                  return owner.launchWorker(context, options);
+                },
+              ],
+              [
+                "networkPathScope",
+                (context: ProcessContext, directory: number) => {
+                  const scope = owner.networkPathScope(context, directory);
+                  filesystem.exposeProcess(scope.filesystem.pid);
+                  return scope;
+                },
+              ],
+            ]),
           );
-          commandOwners.set(service, owner);
+          commandOwners.set(service, {
+            broker: owner,
+            identity: () => filesystem.createPrivateIdentity(),
+          });
           return service;
         },
         (error: unknown) => {
@@ -1110,13 +1175,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
         await attempt(() => watchRetirement);
         if (!pendingStartup && !filesystem.ownershipLost) {
           filesystem.beginRuntimeDispose();
-          await attempt(async () => {
-            try {
-              await filesystem.drain();
-            } catch (error) {
-              if (!filesystem.ownershipLost) throw error;
-            }
-          });
+          await attempt(() => filesystem.drainForDisposal());
         }
         // Keep the backend and relays alive while every admitted filesystem request fences.
         const failuresBeforeFences = failures.length;
@@ -1165,6 +1224,10 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
         await Promise.all(hooks.map(attempt));
         consumers.clear();
         await attempt(() => filesystem.dispose());
+        // Workers that did not stop may still map their lanes: keep the charges and this page's
+        // guard, so no successor starts over them. A failure after they stopped, such as the
+        // final sync, is still reported below.
+        if (!filesystem.stopped) throwFailures();
         reservations.dispose();
         restoreControlAllocator();
         adapters.clear();

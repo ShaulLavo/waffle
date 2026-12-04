@@ -31,6 +31,10 @@ Every runtime also mounts tmpfs at `/run`, procfs at `/proc` and devfs at `/dev`
 in one runtime, including a memory root, share a 512 MiB budget. A write past it fails with
 `ENOSPC`.
 
+With `createMountPoint: true`, disk mounts check the path and workspace before creating missing
+directories. Once created, those directories remain if opening or attaching the disk fails, as
+they would after `mkdir -p` followed by a failed mount.
+
 OPFS work runs in a second worker, the OPFS I/O worker, so synchronous access handles never block
 the kernel worker's turn.
 
@@ -57,12 +61,32 @@ it removes an empty directory the caller cannot read, as `rmdir` would. Another 
 `EACCES` on a nonempty directory the caller cannot read, stops it partway and leaves what it had
 not reached yet.
 
+## Replacing a file
+
+`rename` over an existing file replaces it atomically on every root, as POSIX `rename(2)` does. A
+concurrent `stat`, `open`, `readFile` or `readlink` of the destination sees the old file or the new
+one, never `ENOENT`. `replaceSymlink` and file stage commits replace their destination the same
+way. A file descriptor open on the replaced file keeps reading it until it closes, and its storage
+is freed after that.
+
 ## Workspace leases
 
 Only one runtime at a time may own a persistent workspace. For both IndexedDB and OPFS, the kernel
 worker takes an exclusive Web Lock on the workspace before mounting it. With `onBusy: "error"`, a
 held lock fails startup with `VfsError` code `WORKSPACE_BUSY`. With `onBusy: "wait"`, startup waits
 until the owner releases it.
+
+A mount checks the workspace catalog before it asks for the lock, and checks it again once it
+holds the lock. A workspace ID the catalog never issued, or one whose removal has already been
+recorded, fails with `ENOENT` straight away under either `onBusy` setting, even while a queued
+removal still holds the lock. A named root outside the catalog is still formatted on first open. A removal that lands while the mount waits for the lock is caught
+by the second check, so the mount never opens a removed workspace.
+
+If the OPFS I/O worker fails to answer a close request within the 1.5-second takeover grace
+period, the kernel retires that volume’s worker, fails its pending I/O, and releases its workspace
+lock. When the page owns that worker, the lock stays held until the page confirms it stopped the
+worker, so the next owner never opens the volume while the old worker still holds its handles.
+The volume's share of the runtime OPFS handle budget stays reserved until the same point.
 
 After a lock handoff, an OPFS successor retries opening the metadata handle for up to three
 seconds while the previous worker shuts down. It must acquire that handle before it can use

@@ -27,3 +27,358 @@ test("rejected construction cannot disable the active bounded platform or its ad
   expect(result.stderr).toBe("");
   expect(result.status).toBe(0);
 });
+
+function runScript(source: string) {
+  const result = spawnSync(process.execPath, ["--eval", source], {
+    encoding: "utf8",
+    timeout: 20_000,
+  });
+  expect(result.error).toBeUndefined();
+  expect(result.stderr).toBe("");
+  expect(result.status).toBe(0);
+}
+
+test("a failed filesystem stop keeps the runtime's charges and the page guard", () => {
+  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+  runScript(`
+    import assert from "node:assert/strict";
+    import {createRuntime} from ${url("../runtime.ts")};
+    import {declareSharedMemoryPlatform,bytes} from ${url("../memory/index.ts")};
+    import {SharedFilesystem} from ${url("../browser/shared-fs.ts")};
+    // A stop that fails before the Workers are terminated, as a throw in teardown would.
+    SharedFilesystem.prototype.dispose=async function(){throw new Error("filesystem stop failed")};
+    const platform=declareSharedMemoryPlatform({kind:"bounded",budgetBytes:bytes(3*1024**3),counts:{fixedBuffer:true,sharedMemory:true,privateMemory:true}});
+    const runtime=createRuntime({sharedMemory:platform});
+    await runtime.filesystem.ready();
+    await assert.rejects(runtime.dispose(),/filesystem stop failed/);
+    const lanes=runtime.sharedMemory.snapshot().holders.filter((holder)=>holder.label==="filesystem-root");
+    assert.ok(lanes.length>0);
+    assert.ok(lanes.every((holder)=>holder.state==="live"));
+    assert.throws(()=>createRuntime({sharedMemory:platform}),/live page runtime/);
+    // The kernel Worker this page could not stop keeps the process alive.
+    process.exit(0);
+  `);
+});
+
+test("a startup observer that throws after the filesystem Worker exists stops that Worker", () => {
+  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+  runScript(`
+    import assert from "node:assert/strict";
+    let terminated=0;
+    const Native=globalThis.Worker;
+    globalThis.Worker=class extends Native{terminate(){terminated++;return super.terminate()}};
+    const {createRuntime}=await import(${url("../runtime.ts")});
+    const observer=(stage)=>{if(stage==="opening")throw new Error("observer failed")};
+    assert.throws(()=>createRuntime({onStartupStage:observer}),/observer failed/);
+    assert.equal(terminated,1);
+    const runtime=createRuntime();
+    await runtime.dispose();
+  `);
+});
+
+test("an adopted root's control buffers stay charged while its embedder still holds them", () => {
+  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+  runScript(`
+    import assert from "node:assert/strict";
+    import {createRuntime} from ${url("../index.ts")};
+    import {createWorkerProcessTransport} from ${url("../proc/worker-client.ts")};
+    const runtime=createRuntime({workers:{fs:new URL(${url("../browser/fs-worker.ts")})},filesystem:{storage:"memory"}});
+    const service=await runtime.processes();
+    const transport=createWorkerProcessTransport({pid:runtime.identities.pid(),job:runtime.identities.job(),identity:runtime.identities.buffer});
+    const identity=runtime.filesystem.createIdentity();
+    transport.data={filesystem:identity};
+    await service.adoptRuntimeRoot(transport,{memory:[],output:()=>{}});
+    const ledger=globalThis[Symbol.for("waffle.shared-memory.ledger")];
+    const values=Reflect.get(ledger,"values");
+    const holders=Reflect.get(ledger,"holders");
+    const held={
+      directory:transport.directory,
+      identities:runtime.identities.buffer,
+      allocator:identity.allocator,
+      revocation:identity.revocations[0],
+      ownerStates:identity.ownerStates,
+      lane:identity.sab,
+    };
+    const charged=()=>Object.entries(held).filter(([,buffer])=>{
+      const holder=values.get(buffer);
+      return holder!==undefined&&holders.get(holder.id)===holder;
+    }).map(([name])=>name);
+    const before=charged();
+    assert.ok(before.length>=4,"most of the embedder's buffers are ledger charged: "+before);
+    await runtime.dispose();
+    // No finalization ran: the embedder still reaches every one of them.
+    assert.deepEqual(charged(),before);
+    assert.ok(Object.values(held).every((buffer)=>buffer.byteLength>0));
+  `);
+});
+
+test("a startup whose Worker cannot be stopped keeps the runtime's charges and the page guard", () => {
+  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+  runScript(`
+    import assert from "node:assert/strict";
+    const Native=globalThis.Worker;
+    globalThis.Worker=class extends Native{terminate(){throw new Error("terminate failed")}};
+    const {createRuntime}=await import(${url("../runtime.ts")});
+    const {declareSharedMemoryPlatform,bytes}=await import(${url("../memory/index.ts")});
+    const platform=declareSharedMemoryPlatform({kind:"bounded",budgetBytes:bytes(3*1024**3),counts:{fixedBuffer:true,sharedMemory:true,privateMemory:true}});
+    const observer=(stage)=>{if(stage==="opening")throw new Error("observer failed")};
+    let failure;
+    try {createRuntime({sharedMemory:platform,onStartupStage:observer})} catch (error) {failure=error}
+    assert.throws(()=>createRuntime({sharedMemory:platform}),/live page runtime/);
+    assert.deepEqual(failure.errors.map((each)=>each.message),["observer failed","terminate failed"]);
+    const ledger=globalThis[Symbol.for("waffle.shared-memory.ledger")];
+    const lanes=Array.from(Reflect.get(ledger,"holders").values()).filter((holder)=>holder.label==="filesystem-root");
+    assert.ok(lanes.length>0);
+    assert.ok(lanes.every((holder)=>holder.state==="live"));
+    // The kernel Worker this page could not stop keeps the process alive.
+    process.exit(0);
+  `);
+});
+
+for (const failures of [1, Infinity])
+  test(`an OPFS Worker whose ${failures === 1 ? "first stop" : "every stop"} throws is stopped before the runtime lets go`, () => {
+    const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+    runScript(`
+      import assert from "node:assert/strict";
+      let attempts=0;
+      const terminated=[];
+      const Native=globalThis.Worker;
+      globalThis.Worker=class extends Native{
+        constructor(source,options){super(source,options);this.waffleName=options?.name}
+        terminate(){
+          terminated.push(this.waffleName);
+          if(this.waffleName==="waffle-opfs-io"&&attempts++<${failures === 1 ? 1 : "Infinity"})throw new Error("terminate failed");
+          return super.terminate();
+        }
+      };
+      const {createRuntime}=await import(${url("../runtime.ts")});
+      const {declareSharedMemoryPlatform,bytes}=await import(${url("../memory/index.ts")});
+      const platform=declareSharedMemoryPlatform({kind:"bounded",budgetBytes:bytes(3*1024**3),counts:{fixedBuffer:true,sharedMemory:true,privateMemory:true}});
+      // Bun has no OPFS: startup fails after the kernel retired the OPFS Worker.
+      const runtime=createRuntime({sharedMemory:platform,filesystem:{storage:"opfs"}});
+      // The kernel holds its startup failure until the page confirms the stop it asked for, so
+      // ready settles only once disposal retried that stop, or gave up waiting on the kernel.
+      // A ready that never settles fails this script on its timeout.
+      const ready=runtime.filesystem.ready().then(()=>"ready",()=>"rejected");
+      await runtime.dispose().catch(()=>{});
+      assert.equal(await ready,"rejected");
+      const ledger=globalThis[Symbol.for("waffle.shared-memory.ledger")];
+      const lanes=Array.from(Reflect.get(ledger,"holders").values()).filter((holder)=>holder.label==="filesystem-root");
+      if (${failures === 1}) {
+        // The stop was retried, and only then were the lanes and the page returned.
+        assert.equal(attempts,2);
+        assert.deepEqual(lanes,[]);
+        createRuntime().dispose();
+        process.exit(0);
+      }
+      assert.ok(attempts>=2);
+      // The kernel keeps the workspace lock while the I/O Worker may still hold its handles.
+      assert.ok(!terminated.includes("waffle-fs"));
+      assert.ok(lanes.length>0);
+      assert.ok(lanes.every((holder)=>holder.state==="live"));
+      assert.throws(()=>createRuntime({sharedMemory:platform}),/live page runtime/);
+      process.exit(0);
+    `);
+  });
+
+test("repeated runtime.run commands return their filesystem lanes with finalization withheld", () => {
+  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+  runScript(`
+    import assert from "node:assert/strict";
+    const {SharedMemoryLedger,declareSharedMemoryPlatform,bytes}=await import(${url("../memory/reservations.ts")});
+    const platform=declareSharedMemoryPlatform({kind:"bounded",budgetBytes:bytes(64*1024**3),counts:{fixedBuffer:true,sharedMemory:true,privateMemory:true}});
+    // The page ledger, installed first, never receives a finalization callback.
+    globalThis[Symbol.for("waffle.shared-memory.ledger")]=new SharedMemoryLedger(platform,undefined,()=>({register(){}}));
+    const {createRuntime}=await import(${url("../runtime.ts")});
+    const runtime=createRuntime({sharedMemory:platform});
+    const {defineProgramPackage,installPrograms}=await import(${url("../programs/index.ts")});
+    const {wasiCat}=await import(${url("./fixtures/wasi-cat.ts")});
+    await installPrograms(runtime,[defineProgramPackage({name:"cat",programs:[{path:"/usr/bin/cat",source:async()=>wasiCat()}]})]);
+    await runtime.filesystem.writeFile("/hello","hello");
+    const lanes=()=>runtime.sharedMemory.snapshot().holders.filter((holder)=>holder.label==="filesystem-root").length;
+    assert.deepEqual((await runtime.run("/usr/bin/cat",["/hello"])).exit,{kind:"exited",code:0,status:0});
+    const settled=lanes();
+    // Each run's command root and its child each had a lane of their own.
+    for (let cycle=0;cycle<6;cycle++) await runtime.run("/usr/bin/cat",["/hello"]);
+    assert.equal(lanes(),settled);
+    await runtime.dispose();
+  `);
+});
+
+for (const handle of ["transportFor", "networkPathScope", "launchWorker"] as const)
+  test(`a lane the process service's ${handle} handed out keeps its charge after the run`, () => {
+    const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+    runScript(`
+      import assert from "node:assert/strict";
+      const {SharedMemoryLedger,declareSharedMemoryPlatform,bytes}=await import(${url("../memory/reservations.ts")});
+      const platform=declareSharedMemoryPlatform({kind:"bounded",budgetBytes:bytes(64*1024**3),counts:{fixedBuffer:true,sharedMemory:true,privateMemory:true}});
+      const ledger=new SharedMemoryLedger(platform,undefined,()=>({register(){}}));
+      globalThis[Symbol.for("waffle.shared-memory.ledger")]=ledger;
+      const {createRuntime}=await import(${url("../runtime.ts")});
+      const {commandOwners}=await import(${url("../browser/command-owner.ts")});
+      let service, supervisor;
+      const kept=[];
+      const take={
+        transportFor:(pid)=>service.transportFor(pid)?.data.filesystem.sab,
+        networkPathScope:(pid)=>service.networkPathScope(supervisor.get(pid),3).filesystem.sab,
+        launchWorker:()=>undefined,
+      };
+      // An embedder's launcher hands the lanes to its own Worker script.
+      const launcher=(context,processes)=>{
+        const handle=processes.launchWorker(context,{
+          worker:${url("../browser/preview1-worker.ts")},
+          request:{module:context.module,args:context.request.argv,env:context.request.env,interruptible:context.interruptible},
+        });
+        kept.push(commandOwners.get(service).broker.transportFor(context.pid).data.filesystem.sab);
+        return handle;
+      };
+      const runtime=createRuntime({
+        sharedMemory:platform,
+        onProcessAdmission:(event)=>{
+          try {
+            const sab=take.${handle}(event.pid);
+            if (sab&&!kept.includes(sab)) kept.push(sab);
+          } catch {}
+        },
+      });
+      service=await runtime.processes();
+      supervisor=await service.ready();
+      const {defineProgramPackage,installPrograms}=await import(${url("../programs/index.ts")});
+      const {wasiCat}=await import(${url("./fixtures/wasi-cat.ts")});
+      const cat=defineProgramPackage({name:"cat",programs:[{path:"/usr/bin/cat",source:async()=>wasiCat()}]});
+      await installPrograms(runtime,[cat],"${handle}"==="launchWorker"?{launcher}:undefined);
+      await runtime.filesystem.writeFile("/hello","hello");
+      assert.deepEqual((await runtime.run("/usr/bin/cat",["/hello"])).exit,{kind:"exited",code:0,status:0});
+      // Every image's stop and owner drop settled, and so did the kernel's releases.
+      const owner=Reflect.get(Reflect.get(commandOwners.get(service).broker,"owners"),"host");
+      while (Reflect.get(owner,"guestLanes").size) await new Promise((resolve)=>setTimeout(resolve,5));
+      await runtime.filesystem.drain();
+      // The lanes left the runtime: only their receipts return them.
+      assert.ok(kept.length>=1);
+      const values=Reflect.get(ledger,"values");
+      for (const sab of kept) assert.equal(values.get(sab)?.state,"live");
+      await runtime.dispose();
+    `);
+  });
+
+test("an embedder launch that throws keeps the lane it was handed", () => {
+  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+  runScript(`
+    import assert from "node:assert/strict";
+    const {SharedMemoryLedger,declareSharedMemoryPlatform,bytes}=await import(${url("../memory/reservations.ts")});
+    const platform=declareSharedMemoryPlatform({kind:"bounded",budgetBytes:bytes(64*1024**3),counts:{fixedBuffer:true,sharedMemory:true,privateMemory:true}});
+    const ledger=new SharedMemoryLedger(platform,undefined,()=>({register(){}}));
+    globalThis[Symbol.for("waffle.shared-memory.ledger")]=ledger;
+    const {createRuntime}=await import(${url("../runtime.ts")});
+    const {commandOwners}=await import(${url("../browser/command-owner.ts")});
+    const {BrowserProcessBroker}=await import(${url("../browser/process-broker.ts")});
+    const errors=[];
+    const runtime=createRuntime({
+      sharedMemory:platform,
+      processHost:(options)=>new BrowserProcessBroker({...options,onError:(error)=>errors.push(error)}),
+    });
+    const service=await runtime.processes();
+    let lane;
+    // The embedder may already have passed the lanes on when its launch fails.
+    const launcher=(context,processes)=>{
+      lane=commandOwners.get(service).broker.transportFor(context.pid).data.filesystem.sab;
+      return processes.launchWorker(context,{
+        worker:()=>{throw new Error("no Worker")},
+        request:{module:context.module,args:context.request.argv,env:context.request.env},
+      });
+    };
+    const {defineProgramPackage,installPrograms}=await import(${url("../programs/index.ts")});
+    const {wasiCat}=await import(${url("./fixtures/wasi-cat.ts")});
+    await installPrograms(runtime,[defineProgramPackage({name:"cat",programs:[{path:"/usr/bin/cat",source:async()=>wasiCat()}]})],{launcher});
+    await runtime.run("/usr/bin/cat",[]).catch(()=>{});
+    await runtime.filesystem.drain();
+    for (let turn=0;turn<20;turn++) await new Promise((resolve)=>setTimeout(resolve,0));
+    assert.ok(lane);
+    assert.ok(errors.some((error)=>String(error).includes("no Worker")));
+    assert.equal(Reflect.get(ledger,"values").get(lane)?.state,"live");
+    await runtime.dispose();
+  `);
+});
+
+test("a supervisor record's observation carries no filesystem lane", () => {
+  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+  runScript(`
+    import assert from "node:assert/strict";
+    const {createRuntime}=await import(${url("../runtime.ts")});
+    let supervisor;
+    const observed=[];
+    const runtime=createRuntime({
+      onProcessAdmission:(event)=>{
+        const observation=supervisor?.get(event.pid)?.observation;
+        if (observation) observed.push(structuredClone(observation));
+      },
+    });
+    supervisor=await (await runtime.processes()).ready();
+    const {defineProgramPackage,installPrograms}=await import(${url("../programs/index.ts")});
+    const {wasiCat}=await import(${url("./fixtures/wasi-cat.ts")});
+    await installPrograms(runtime,[defineProgramPackage({name:"cat",programs:[{path:"/usr/bin/cat",source:async()=>wasiCat()}]})]);
+    await runtime.filesystem.writeFile("/hello","hello");
+    assert.deepEqual((await runtime.run("/usr/bin/cat",["/hello"])).exit,{kind:"exited",code:0,status:0});
+    assert.ok(observed.length>=1);
+    for (const observation of observed) {
+      assert.equal(observation.data,undefined);
+      assert.deepEqual(Object.keys(observation).filter((key)=>!["kind","pid","lifetime","directory","slot","domain","source","bootstrapClaim"].includes(key)),[]);
+    }
+    await runtime.dispose();
+  `);
+});
+
+test("a command root whose adoption fails after admission keeps its lane while its transport is served", () => {
+  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+  runScript(`
+    import assert from "node:assert/strict";
+    const {SharedMemoryLedger,declareSharedMemoryPlatform,bytes}=await import(${url("../memory/reservations.ts")});
+    const platform=declareSharedMemoryPlatform({kind:"bounded",budgetBytes:bytes(64*1024**3),counts:{fixedBuffer:true,sharedMemory:true,privateMemory:true}});
+    const ledger=new SharedMemoryLedger(platform,undefined,()=>({register(){}}));
+    globalThis[Symbol.for("waffle.shared-memory.ledger")]=ledger;
+    const {createRuntime}=await import(${url("../runtime.ts")});
+    const {commandOwners}=await import(${url("../browser/command-owner.ts")});
+    const {OwnerRoots}=await import(${url("../browser/process-broker/owner-roots.ts")});
+    // The root's transport is admitted; the process owner then refuses it once.
+    const registerRoot=OwnerRoots.prototype.registerRoot;
+    let root;
+    OwnerRoots.prototype.registerRoot=function(transport){
+      OwnerRoots.prototype.registerRoot=registerRoot;
+      root=transport.pid;
+      throw new Error("owner refused the root");
+    };
+    const runtime=createRuntime({sharedMemory:platform});
+    const service=await runtime.processes();
+    await assert.rejects(runtime.run("/usr/bin/true",[]),/owner refused the root/);
+    await runtime.filesystem.drain();
+    for (let turn=0;turn<20;turn++) await new Promise((resolve)=>setTimeout(resolve,0));
+    // The partial adoption left the root's transport, lane included, where transportFor serves it.
+    const lane=commandOwners.get(service).broker.transportFor(root)?.data.filesystem.sab;
+    assert.ok(lane);
+    const values=Reflect.get(ledger,"values");
+    assert.equal(values.get(lane)?.state,"live");
+    await runtime.dispose();
+    assert.notEqual(values.get(lane)?.state,"live");
+  `);
+});
+
+test("a command root whose admission fails returns its private lane", () => {
+  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+  runScript(`
+    import assert from "node:assert/strict";
+    const {SharedMemoryLedger,declareSharedMemoryPlatform,bytes}=await import(${url("../memory/reservations.ts")});
+    // Room for a lane, not for the root's process directory.
+    const platform=declareSharedMemoryPlatform({kind:"bounded",budgetBytes:bytes(9_800_000),counts:{fixedBuffer:true,sharedMemory:true,privateMemory:true}});
+    globalThis[Symbol.for("waffle.shared-memory.ledger")]=new SharedMemoryLedger(platform,undefined,()=>({register(){}}));
+    const {createRuntime}=await import(${url("../runtime.ts")});
+    const runtime=createRuntime({sharedMemory:platform});
+    await runtime.filesystem.ready();
+    const lanes=()=>runtime.sharedMemory.snapshot().holders.filter((holder)=>holder.label==="filesystem-root").length;
+    const before=lanes();
+    await assert.rejects(runtime.run("/usr/bin/true",[]));
+    const deadline=Date.now()+2000;
+    while (lanes()!==before&&Date.now()<deadline) await new Promise((resolve)=>setTimeout(resolve,10));
+    assert.equal(lanes(),before);
+    await runtime.dispose();
+  `);
+});

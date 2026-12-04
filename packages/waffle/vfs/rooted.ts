@@ -48,6 +48,7 @@ import {
   type RootSymlinkPolicy,
   type RootedCommonOperations,
 } from "./types.js";
+import { retryVanishedInode, useWalkedInode } from "./walk-retry.js";
 import type { MutationWatchEvent, VfsWatchManager } from "./watch.js";
 
 export interface VfsRootedFilesystem extends RootedCommonOperations {
@@ -349,25 +350,30 @@ export function createRootedHandle(
     },
     openRevision: async (path) => {
       await assertLive();
-      const target = await resolvePath(path, true);
-      if (target.inode.kind !== "file") throw new VfsErrnoError(Errno.EISDIR, "Not a regular file");
-      checkInodeAccess(caller, target.inode, ACCESS_READ, mount.flags);
-      host.retainMountRef(mount.id);
-      try {
-        const rev = await mount.driver.captureRevision(caller, target.inode.ino);
-        return createRevisionReader(mount.driver, target.inode, rev, () =>
-          host.releaseMountRef(mount.id),
-        );
-      } catch (err) {
-        await host.releaseMountRef(mount.id);
-        throw err;
-      }
+      return retryVanishedInode(async () => {
+        const target = await resolvePath(path, true);
+        if (target.inode.kind !== "file") {
+          throw new VfsErrnoError(Errno.EISDIR, "Not a regular file");
+        }
+        checkInodeAccess(caller, target.inode, ACCESS_READ, mount.flags);
+        host.retainMountRef(mount.id);
+        try {
+          const rev = await useWalkedInode(mount.driver.captureRevision(caller, target.inode.ino));
+          return createRevisionReader(mount.driver, target.inode, rev, () =>
+            host.releaseMountRef(mount.id),
+          );
+        } catch (err) {
+          await host.releaseMountRef(mount.id);
+          throw err;
+        }
+      });
     },
     readFile: async (path, options) => {
       await assertLive();
       const maxBytes = validateReadFileMaxBytes(options?.maxBytes);
-      const target = await resolvePath(path, true);
-      return readFileAtomically(mount, target, maxBytes, caller);
+      return retryVanishedInode(async () =>
+        readFileAtomically(mount, await resolvePath(path, true), maxBytes, caller),
+      );
     },
     mkdir: async (path, options) => {
       assertWritableMount(mount.flags);
@@ -436,8 +442,10 @@ export function createRootedHandle(
     },
     readlink: async (path) => {
       await assertLive();
-      const target = await resolvePath(path, false);
-      return (await mount.driver.readlink(caller, target.inode.ino)).target;
+      return retryVanishedInode(async () => {
+        const target = await resolvePath(path, false);
+        return (await useWalkedInode(mount.driver.readlink(caller, target.inode.ino))).target;
+      });
     },
     chmod: async (path, mode, options) => {
       assertWritableMount(mount.flags);
@@ -617,7 +625,7 @@ async function tryCaptureRevisionOrUndefined(
   ino: InodeId,
 ) {
   try {
-    return await mount.driver.captureRevision(caller, ino);
+    return await useWalkedInode(mount.driver.captureRevision(caller, ino));
   } catch (err) {
     if (isVfsErrnoError(err) && err.errno === Errno.ENOTSUP) return undefined;
     throw err;
@@ -735,7 +743,7 @@ async function readFileAtomically(
   if (target.inode.kind !== "file") throw new VfsErrnoError(Errno.EISDIR, "Not a regular file");
   checkInodeAccess(caller, target.inode, ACCESS_READ, mount.flags);
   try {
-    const rev = await mount.driver.captureRevision(caller, target.inode.ino);
+    const rev = await useWalkedInode(mount.driver.captureRevision(caller, target.inode.ino));
     try {
       if (rev.size > BigInt(maxBytes)) {
         throw new VfsErrnoError(Errno.ERANGE, `File exceeds maxBytes (${maxBytes})`);
@@ -761,7 +769,7 @@ async function readFileAtomically(
     throw new VfsErrnoError(Errno.ERANGE, `File exceeds maxBytes (${maxBytes})`);
   }
   const buf = new Uint8Array(Number(target.inode.size));
-  const n = await mount.driver.readRange(caller, target.inode.ino, 0n, buf);
+  const n = await useWalkedInode(mount.driver.readRange(caller, target.inode.ino, 0n, buf));
   return {
     bytes: n === buf.byteLength ? buf : buf.subarray(0, n),
     version: toPathStat(target.inode, target.entryVersion).version,

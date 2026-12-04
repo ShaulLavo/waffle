@@ -1,4 +1,4 @@
-import * as git from "isomorphic-git";
+import * as git from "#isomorphic-git";
 import type { GitFilesystem } from "../../src/git-types";
 import type { GitLocalState } from "../../scripts/record-git-local";
 import { conflictStatus } from "../../src/git-index";
@@ -42,7 +42,7 @@ export async function gitSnapshot(
         },
       ]),
     ),
-    status: porcelain(rows, await conflictStatus({ fs, dir, cache: {} })),
+    status: porcelain(rows, await conflictStatus({ fs, gitdir: `${dir}/.git`, cache: {} })),
     stash: await stash(fs, dir),
   };
 }

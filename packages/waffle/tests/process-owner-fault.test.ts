@@ -1,0 +1,454 @@
+import { expect, spyOn, test } from "bun:test";
+import { BrowserProcessBroker } from "../browser/process-broker.js";
+import type { OwnerRoots } from "../browser/process-broker/owner-roots.js";
+import { ProcessOwnerHost } from "../browser/process-broker/process-owner.js";
+import type { SpawnedFilesystem } from "../browser/process-broker/contracts.js";
+import { DescriptorTable } from "../core/descriptors.js";
+import { commandTransferBytes } from "../proc/command-transfer.js";
+import { directoryAdmissionVersion } from "../proc/directory.js";
+import { ProcessIdentityAllocator } from "../proc/identity.js";
+import { readOutcome } from "../proc/outcome.js";
+import type { OwnerSpawnRequest, OwnerSpawnStep } from "../proc/owner/spawn.js";
+import { PipePublicationRegistry } from "../proc/pipes.js";
+import { ExecutableRegistry } from "../proc/registry.js";
+import { ProcessTable } from "../proc/table.js";
+import type { ProcessContext } from "../proc/types.js";
+import {
+  createWorkerProcessTransport,
+  WorkerProcessClient,
+  workerProcessState,
+} from "../proc/worker-client.js";
+import { testReservations } from "./fixtures/shared-memory-platform.js";
+import {
+  emptyModule as executable,
+  guestRequest as request,
+  InProcessOwnerWorker,
+  inProcessOwner,
+  noDescriptors,
+  spawnableFilesystem,
+} from "./owner-page-helpers.js";
+import { createTestVfsIdentity } from "./vfs-test-fs.js";
+
+/** A host spawn whose one binding is a kernel fd, so the owner waits on `SPAWN_FDS`. */
+const vfsRequest = {
+  ...request,
+  bindings: [{ fd: 3, reference: 0, rightsBase: 0n, rightsInheriting: 0n }],
+  resources: [{ kind: "filesystem", resource: "file", kernelFd: 4 }],
+  cells: [],
+} as unknown as OwnerSpawnRequest;
+
+/** Outcomes, not durations: the cap only turns a hang into a failure. */
+async function settles<T>(promise: Promise<T>, what: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const cap = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => reject(new Error(`${what} did not settle`)), 10_000);
+  });
+  try {
+    return await Promise.race([promise, cap]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function until(condition: () => boolean, what: string): Promise<void> {
+  const deadline = performance.now() + 10_000;
+  while (!condition()) {
+    if (performance.now() > deadline) throw new Error(`${what} never happened`);
+    await new Promise((resolve) => setTimeout(resolve, 1));
+  }
+}
+
+const never = new Promise<void>(() => {});
+
+/** A barrier that parks the owner forever at `step` and reports when it got there. */
+function parkAt(step: OwnerSpawnStep) {
+  const reached: OwnerSpawnStep[] = [];
+  return {
+    reached,
+    barrier: (at: OwnerSpawnStep) => {
+      reached.push(at);
+      return at === step ? never : undefined;
+    },
+  };
+}
+
+interface FixtureOptions {
+  readonly barrier?: (step: OwnerSpawnStep) => Promise<void> | void;
+  readonly worker?: () => Worker;
+  /** Page receipt runs this before it mints the child's identity. */
+  readonly attach?: (child: SpawnedFilesystem) => void | Promise<void>;
+}
+
+async function fixture(options: FixtureOptions = {}) {
+  const diagnostics: unknown[] = [];
+  const launched: number[] = [];
+  const exited: number[] = [];
+  const kernel = {
+    requests: [] as { type: string }[],
+    fenced: [] as number[],
+    /** Loses the VFS kernel Worker, as the page's filesystem reports it to the owner. */
+    lose: () => {},
+  };
+  const identities = new ProcessIdentityAllocator();
+  const table = new ProcessTable(identities);
+  const registry = new ExecutableRegistry();
+  const launch = (context: ProcessContext) => {
+    launched.push(context.pid);
+    return { terminate() {} };
+  };
+  registry.register("/guest", {
+    module: executable,
+    adapter: "test",
+    interruptible: true,
+    execution: { kind: "guest", launch },
+  });
+  const owner = inProcessOwner(options.barrier ? { barrier: options.barrier } : {});
+  const broker = new BrowserProcessBroker({
+    identities,
+    table,
+    registry,
+    launch,
+    reservations: testReservations(),
+    processOwnerWorker: options.worker ?? owner.source,
+    filesystem: spawnableFilesystem(
+      {
+        connect() {
+          throw Error("this control never starts a Worker");
+        },
+        revoke() {},
+        reap() {},
+        async quiesce() {},
+        // The owner's kernel port: it records requests and never answers them.
+        async bindSpawnPort(port: MessagePort, lost: () => void) {
+          port.onmessage = (event: MessageEvent) => kernel.requests.push(event.data);
+          kernel.lose = lost;
+          return 7;
+        },
+        async fenceSpawnPort(tag: number) {
+          kernel.fenced.push(tag);
+        },
+      },
+      { exited, ...(options.attach ? { attach: options.attach } : {}) },
+    ),
+    onError(error) {
+      diagnostics.push(error);
+    },
+  });
+  const transport = createWorkerProcessTransport({ identity: identities.buffer, capacity: 6 });
+  const root = {
+    ...transport,
+    commandTransfer: new SharedArrayBuffer(commandTransferBytes(transport.directory)),
+  };
+  await broker.ready();
+  await broker.adoptCommandRoot(
+    root,
+    { memory: [], filesystem: createTestVfsIdentity(), stop() {} },
+    "byte-backed",
+  );
+  const descriptors = new DescriptorTable();
+  const host = new WorkerProcessClient({
+    transport: root,
+    descriptors,
+    codec: noDescriptors,
+    postMessage() {},
+  });
+  return {
+    broker,
+    root,
+    owner,
+    kernel,
+    diagnostics,
+    launched,
+    exited,
+    /** A host spawn from the command root, as `runCommand` sends it. */
+    spawn: async (input?: OwnerSpawnRequest) =>
+      broker.commandSpawn(root, input ?? host.ownerRequest(root.pid, request)),
+    worker: () => owner.workers[0]!,
+    async close() {
+      descriptors.dispose();
+      await broker.dispose().catch(() => {});
+    },
+  };
+}
+
+type Fixture = Awaited<ReturnType<typeof fixture>>;
+
+/** Every fault case ends the same way: the process layer is gone and the embedder knows. */
+async function expectTornDown(f: Fixture, spawn: Promise<number>) {
+  await expect(settles(spawn, "the pending spawn")).rejects.toMatchObject({
+    name: "ProcessOwnerFault",
+  });
+  await until(
+    () => f.diagnostics.some((error) => (error as Error).name === "ProcessOwnerFault"),
+    "the embedder's fault report",
+  );
+  expect(readOutcome(workerProcessState(f.root).signals.outcome)).toMatchObject({
+    kind: "signaled",
+    code: 9,
+  });
+  await expect(f.spawn()).rejects.toThrow();
+  expect(f.launched).toEqual([]);
+}
+
+test("an owner error between the prepare and commit turns refuses the spawn and fences the kernel port", async () => {
+  const park = parkAt("prepared");
+  const f = await fixture({ barrier: park.barrier });
+  try {
+    const spawn = f.spawn();
+    await until(() => park.reached.includes("prepared"), "the prepare turn");
+    f.worker().fail();
+    await expectTornDown(f, spawn);
+    expect(f.kernel.fenced).toEqual([7]);
+  } finally {
+    await f.close();
+  }
+});
+
+test("terminating the owner while it waits on SPAWN_FDS fences the port that created the record", async () => {
+  const f = await fixture();
+  try {
+    const spawn = f.spawn(vfsRequest);
+    await until(() => f.kernel.requests.some((r) => r.type === "spawnFds"), "SPAWN_FDS");
+    f.worker().fail("terminated during SPAWN_FDS");
+    await expectTornDown(f, spawn);
+    // The kernel reaps whatever is still pending under the fenced tag.
+    expect(f.kernel.fenced).toEqual([7]);
+  } finally {
+    await f.close();
+  }
+});
+
+test("a launch payload that races the fault notice never launches its child", async () => {
+  const f = await fixture();
+  try {
+    f.owner.hold();
+    const child = await f.spawn();
+    const payload = f.worker().payloads.get(child)!;
+    expect(payload).toBeDefined();
+    f.worker().fail();
+    // The payload arrives after the page noticed the fault: it is dropped, not admitted.
+    await f.owner.deliver();
+    await until(() => f.diagnostics.length > 0, "the embedder's fault report");
+    expect(f.launched).toEqual([]);
+    expect(readOutcome(workerProcessState(payload.transport).signals.outcome)).toMatchObject({
+      kind: "signaled",
+      code: 9,
+    });
+    await expect(f.spawn()).rejects.toThrow();
+  } finally {
+    await f.close();
+  }
+});
+
+test("a fault while a receipt waits between attach and registration rolls the attach back", async () => {
+  let attached!: () => void;
+  const gate = new Promise<void>((resolve) => (attached = resolve));
+  let attaching = false;
+  const f = await fixture({
+    attach: async () => {
+      attaching = true;
+      await gate;
+    },
+  });
+  try {
+    const child = await f.spawn();
+    const payload = f.worker().payloads.get(child)!;
+    await until(() => attaching, "the page's attach");
+    f.worker().fail();
+    attached();
+    await until(() => f.exited.includes(payload.vfsPid), "the receipt's rollback");
+    await until(() => f.diagnostics.length > 0, "the embedder's fault report");
+    expect(f.launched).toEqual([]);
+  } finally {
+    await f.close();
+  }
+});
+
+test("R1 #2: a receipt that attached before the fault refuses when its admission turn comes", async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => (release = resolve));
+  const attaching: number[] = [];
+  const attached: number[] = [];
+  const f = await fixture({
+    attach: async (child) => {
+      attaching.push(child.pid);
+      // The first child's attach holds the shared admission queue; the second's finishes.
+      if (attaching.length === 1) await gate;
+      attached.push(child.pid);
+    },
+  });
+  try {
+    await f.spawn();
+    await until(() => attaching.length === 1, "the first attach");
+    const second = await f.spawn();
+    const payload = f.worker().payloads.get(second)!;
+    await until(() => attached.includes(payload.vfsPid), "the second attach");
+    f.worker().fail();
+    release();
+    const receipts = (Reflect.get(f.broker, "owners") as OwnerRoots).receipts;
+    await until(() => receipts.size === 0, "both receipts");
+    await until(() => f.diagnostics.length > 0, "the embedder's fault report");
+    // The page saw the fault before the second child's turn: it rolls back, never launches.
+    expect(f.launched).toEqual([]);
+    expect(f.exited).toContain(payload.vfsPid);
+  } finally {
+    release();
+    await f.close();
+  }
+});
+
+test("R1 #3: losing the VFS kernel while the owner waits on SPAWN_FDS refuses that spawn", async () => {
+  const f = await fixture();
+  try {
+    const spawn = f.spawn(vfsRequest).catch((error: unknown) => error);
+    await until(() => f.kernel.requests.some((r) => r.type === "spawnFds"), "SPAWN_FDS");
+    f.kernel.lose();
+    // EIO from the lost kernel, not a process-owner fault.
+    expect(await settles(spawn, "the claimed spawn")).toMatchObject({ errno: 29 });
+    // The rollback released the stamp unit: a drain sees no admission in flight.
+    expect(() => directoryAdmissionVersion(f.root.directory)).not.toThrow();
+    // The owner still serves: a spawn that needs no kernel fds succeeds.
+    expect(await settles(f.spawn(), "a later spawn")).toBeGreaterThan(0);
+    expect(f.diagnostics).toEqual([]);
+  } finally {
+    await f.close();
+  }
+});
+
+test("an owner that fails to start is a fault: the spawn fails and the embedder hears it", async () => {
+  const f = await fixture({
+    worker: () => {
+      throw new Error("no process owner for you");
+    },
+  });
+  try {
+    await expect(f.spawn()).rejects.toMatchObject({ name: "ProcessOwnerFault" });
+    await until(() => f.diagnostics.length > 0, "the embedder's fault report");
+    await expect(f.spawn()).rejects.toThrow();
+  } finally {
+    await f.close();
+  }
+});
+
+test("R3 #3: a fault rejects every pending host spawn before teardown can join its command", async () => {
+  const park = parkAt("prepared");
+  const worker = new InProcessOwnerWorker({ barrier: park.barrier });
+  let command: Promise<unknown> = Promise.resolve();
+  let teardown: Promise<void> | undefined;
+  const host: ProcessOwnerHost = new ProcessOwnerHost({
+    worker: () => worker as unknown as Worker,
+    allocate: (length) => new SharedArrayBuffer(length),
+    launch() {
+      throw new Error("a parked spawn launched");
+    },
+    // Teardown joins the command before it disposes the owner, as broker disposal joins the
+    // physical handles of host commands. Only an early rejection lets that join finish.
+    fault: (_error, fence) => {
+      teardown = fence.then(() => command).then(() => host.dispose());
+    },
+  });
+  const root = createWorkerProcessTransport({ capacity: 4 });
+  root.data = { pipeRegistry: new PipePublicationRegistry().handle() };
+  const filesystem = createTestVfsIdentity();
+  const image = host.registerHostImage(host.registerRoot(root, filesystem), root, filesystem);
+  const client = new WorkerProcessClient({
+    transport: root,
+    descriptors: new DescriptorTable(),
+    codec: noDescriptors,
+    postMessage() {},
+  });
+  // A host command waits on its spawn reply, as `runCommand` does.
+  command = host.spawn(image, client.ownerRequest(root.pid, request)).then(
+    () => "spawned",
+    (error: unknown) => error,
+  );
+  await until(() => park.reached.includes("prepared"), "the prepare turn");
+  worker.fail();
+  expect(teardown).toBeDefined();
+  await settles(teardown!, "fault teardown");
+  expect(await command).toMatchObject({ name: "ProcessOwnerFault" });
+});
+
+test("the page's end of a root image port closes when the image retires or the owner stops", async () => {
+  for (const stop of ["retire", "dispose", "fault"] as const) {
+    const worker = new InProcessOwnerWorker({});
+    const host: ProcessOwnerHost = new ProcessOwnerHost({
+      worker: () => worker as unknown as Worker,
+      allocate: (length) => new SharedArrayBuffer(length),
+      launch() {},
+      fault() {},
+    });
+    const root = createWorkerProcessTransport({ capacity: 4 });
+    root.data = { pipeRegistry: new PipePublicationRegistry().handle() };
+    const filesystem = createTestVfsIdentity();
+    const image = host.registerImage(host.registerRoot(root, filesystem), root, filesystem);
+    const closed = spyOn(image.channel.port, "close");
+    const stops = {
+      retire: () => host.retireImage(image.key),
+      dispose: () => host.dispose(),
+      fault: () => worker.fail(),
+    };
+    try {
+      stops[stop]();
+      // Checked before disposal, which closes every port itself and would hide a missing close.
+      await until(() => closed.mock.calls.length > 0, `the port close on ${stop}`);
+    } finally {
+      host.dispose();
+    }
+  }
+});
+
+test("R4 #3: a root refused during the fault fence leaves no host directory behind", () => {
+  const host = new ProcessOwnerHost({
+    worker: () => new InProcessOwnerWorker() as unknown as Worker,
+    allocate: (length) => new SharedArrayBuffer(length),
+    launch() {},
+    // The kernel fence stays pending: a root can still reach registration in this window.
+    fault() {},
+  });
+  const root = (pid: number) => {
+    const transport = createWorkerProcessTransport({ capacity: 4, pid });
+    transport.data = { pipeRegistry: new PipePublicationRegistry().handle() };
+    return transport;
+  };
+  const filesystem = createTestVfsIdentity();
+  host.registerRoot(root(1), filesystem);
+  host.terminate();
+  expect(() => host.registerRoot(root(2), filesystem)).toThrow("process owner was terminated");
+  // Only the root registered before the fault is woken by it and released after teardown.
+  expect((Reflect.get(host, "roots") as Map<number, unknown>).size).toBe(1);
+  host.dispose();
+});
+
+test("a launched group member's owner lane is forgotten at its stop, and only other images' lanes return", async () => {
+  const worker = new InProcessOwnerWorker({});
+  const released: SharedArrayBuffer[] = [];
+  const host = new ProcessOwnerHost({
+    worker: () => worker as unknown as Worker,
+    allocate: (length) => new SharedArrayBuffer(length),
+    release: (buffer) => void released.push(buffer),
+    launch() {},
+    fault() {},
+  });
+  const root = createWorkerProcessTransport({ capacity: 4 });
+  root.data = { pipeRegistry: new PipePublicationRegistry().handle() };
+  const filesystem = createTestVfsIdentity();
+  const rootKey = host.registerRoot(root, filesystem);
+  const member = host.registerImage(rootKey, root, filesystem, true);
+  const single = host.registerImage(rootKey, root, filesystem, true);
+  const lanes = Reflect.get(host, "guestLanes") as Map<number, unknown>;
+  try {
+    // A member's stop is no exit proof: nothing keeps tracking, or later refunds, its lane.
+    host.imageStopped(member.key, false);
+    expect(lanes.has(member.key)).toBe(false);
+    host.imageStopped(single.key, true);
+    host.retireImage(member.key);
+    host.retireImage(single.key);
+    // The owner answers in order, so the member's drop was handled before this one's.
+    await until(() => released.includes(single.channel.lane), "the single image's lane");
+    expect(released).toEqual([single.channel.lane]);
+    expect(lanes.size).toBe(0);
+  } finally {
+    host.dispose();
+  }
+});

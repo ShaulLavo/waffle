@@ -19,24 +19,10 @@ import { deliveredTerminalOutput } from "../terminal-output.js";
 import type { BrowserProcessBrokerOptions } from "./contracts.js";
 import type { TerminalOutputs } from "./terminal-outputs.js";
 
+/** The page or the embedder set it: a spawned child's at receipt, a root's at adoption. */
 export function filesystemIdentity(transport: WorkerProcessTransport): FilesystemIdentity {
   const identity = (transport.data as { filesystem?: FilesystemIdentity } | undefined)?.filesystem;
-  if (
-    !identity ||
-    typeof identity !== "object" ||
-    !Number.isSafeInteger(identity.owner) ||
-    identity.owner <= 0 ||
-    !(identity.sab instanceof SharedArrayBuffer) ||
-    !(identity.ownerStates instanceof SharedArrayBuffer) ||
-    !(identity.sections instanceof SharedArrayBuffer) ||
-    !(identity.allocator instanceof SharedArrayBuffer) ||
-    !Array.isArray(identity.revocations) ||
-    !identity.revocations.length ||
-    !identity.revocations.every(
-      (buffer) => buffer instanceof SharedArrayBuffer && buffer.byteLength >= 4,
-    )
-  )
-    throw new TypeError("runtime process has no valid filesystem identity");
+  if (!identity) throw new TypeError("runtime process has no filesystem identity");
   return identity;
 }
 
@@ -53,11 +39,7 @@ export class DescriptorTransport {
   forProcess(transport: WorkerProcessTransport) {
     return this.pipes.codec(
       createRuntimeTerminalCodec({
-        fallback: createFilesystemDescriptorCodec(
-          filesystemIdentity(transport),
-          undefined,
-          (transferId) => this.options.filesystem.discardFd?.(transferId),
-        ),
+        fallback: createFilesystemDescriptorCodec(filesystemIdentity(transport)),
         output: deliveredTerminalOutput((target, data) => {
           const destination = this.terminalOutputs.forProcess(workerProcessState(transport).pid);
           return destination ? destination(target, data) : data.length;
@@ -68,9 +50,7 @@ export class DescriptorTransport {
   discard() {
     return (this.cleanupCodec ??= this.pipes.codec(
       createRuntimeTerminalCodec({
-        fallback: createFilesystemDescriptorCodec(undefined, undefined, (transferId) =>
-          this.options.filesystem.discardFd?.(transferId),
-        ),
+        fallback: createFilesystemDescriptorCodec(undefined),
       }),
     ));
   }

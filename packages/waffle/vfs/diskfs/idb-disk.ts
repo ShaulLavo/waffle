@@ -1,10 +1,17 @@
 import { Errno, VfsErrnoError, type ErrnoCode } from "../errno.js";
 import { BLOCK_SIZE } from "../types.js";
-import type { ExtentDisk, ExtentWriteBatchItem } from "./disk.js";
+import {
+  VolumeChangedError,
+  type ExtentDisk,
+  type ExtentWriteBatchItem,
+  type SelectVolumeRoot,
+  type VolumeHead,
+} from "./disk.js";
 import {
   BLOCKS_PER_EXTENT,
   CorruptDiskError,
   decodeSuperblockSlot,
+  isAllZeroBytes,
   type BlockAddress,
 } from "./format.js";
 import { acquireWorkspaceLock } from "./workspace-lock.js";
@@ -16,6 +23,135 @@ const ADAPTER_SCHEMA_V1 = 1;
 interface EpochControlRecord {
   readonly schema: number;
   readonly epoch: number;
+}
+
+/** A control-record field for a diagnostic: primitives verbatim, never a value's own code. */
+function describeField(value: unknown): string {
+  if (value === null || (typeof value !== "object" && typeof value !== "function")) {
+    return String(value);
+  }
+  return typeof value === "function" ? "a function" : "an object";
+}
+
+/**
+ * Validates the stored ownership-epoch control record. Only a record whose every stable field is
+ * well formed, whose epoch can still advance, and whose schema is newer than this build is
+ * UNSUPPORTED_FORMAT; anything else is CORRUPT_DISK, so damage is never reported as a format the
+ * caller may discard.
+ */
+export function decodeEpochControl(raw: unknown): EpochControlRecord {
+  if (!isPlainRecord(raw)) {
+    throw new CorruptDiskError("CORRUPT_DISK", "IndexedDB adapter control record is malformed");
+  }
+  const schema = ownField(raw, "schema");
+  const epoch = ownField(raw, "epoch");
+  if (!Number.isSafeInteger(schema) || (schema as number) < ADAPTER_SCHEMA_V1) {
+    throw new CorruptDiskError(
+      "CORRUPT_DISK",
+      `Malformed IndexedDB adapter control schema: ${describeField(schema)}`,
+    );
+  }
+  if (!Number.isSafeInteger(epoch) || (epoch as number) < 1) {
+    throw new CorruptDiskError(
+      "CORRUPT_DISK",
+      `Malformed IndexedDB adapter ownership epoch: ${describeField(epoch)}`,
+    );
+  }
+  if ((epoch as number) >= Number.MAX_SAFE_INTEGER) {
+    throw new CorruptDiskError("CORRUPT_DISK", "IndexedDB adapter ownership epoch is exhausted");
+  }
+  if (schema !== ADAPTER_SCHEMA_V1) {
+    throw new CorruptDiskError(
+      "UNSUPPORTED_FORMAT",
+      `Unknown IndexedDB adapter control schema: ${String(schema)}`,
+    );
+  }
+  return { schema, epoch: epoch as number };
+}
+
+/** A record IndexedDB stored from an object literal: not an array, class instance or primitive. */
+function isPlainRecord(raw: unknown): raw is object {
+  if (typeof raw !== "object" || raw === null) return false;
+  const prototype: unknown = Object.getPrototypeOf(raw);
+  return prototype === Object.prototype || prototype === null;
+}
+
+/** `key` only as the record's own property; nothing inherited stands in for a stored field. */
+function ownField(record: object, key: keyof EpochControlRecord): unknown {
+  return Object.hasOwn(record, key) ? (record as Record<string, unknown>)[key] : undefined;
+}
+
+/**
+ * The epoch the next owner records over `stored`. Only an absent key starts a new volume; any
+ * stored value, `undefined` included, must decode. Every reader of the control record goes
+ * through here, so validation and classification stay in one place.
+ */
+export function nextOwnerEpoch(stored: StoredRecord | undefined): number {
+  if (!stored) return 1;
+  return decodeEpochControl(stored.value).epoch + 1;
+}
+
+function isUnsupportedFormat(error: unknown): boolean {
+  return error instanceof CorruptDiskError && error.code === "UNSUPPORTED_FORMAT";
+}
+
+/**
+ * The reason a well-formed control record is from a newer build, or undefined for version 1.
+ * Malformed or exhausted records throw CORRUPT_DISK.
+ */
+function newerControlSchema(stored: StoredRecord | undefined): string | undefined {
+  try {
+    nextOwnerEpoch(stored);
+    return undefined;
+  } catch (error) {
+    if (isUnsupportedFormat(error)) return (error as Error).message;
+    throw error;
+  }
+}
+
+/**
+ * Run `done` unless the store holds a key in `range`, the whole store when undefined; a surviving
+ * key fails with CORRUPT_DISK `message`. What `done` throws aborts the transaction.
+ */
+function refuseSurvivingKeys(
+  store: IDBObjectStore,
+  range: IDBKeyRange | undefined,
+  message: string,
+  abortWith: (err: Error) => void,
+  done: () => void,
+): void {
+  const keys = store.getAllKeys(range, 1);
+  keys.onsuccess = () => {
+    if (keys.result.length > 0) {
+      abortWith(new CorruptDiskError("CORRUPT_DISK", message));
+      return;
+    }
+    try {
+      done();
+    } catch (error) {
+      abortWith(error instanceof Error ? error : new Error(String(error)));
+    }
+  };
+}
+
+/**
+ * Blocks left without either superblock slot under a newer control schema are damage. Under a
+ * version 1 record they are a first format that crashed before publishing, which formats again.
+ */
+function refuseSlotlessBlocks(
+  store: IDBObjectStore,
+  abortWith: (err: Error) => void,
+  done: () => void,
+): void {
+  // Every block key sorts between ["block"] and ["block", []]: arrays sort after numbers.
+  const blocks = IDBKeyRange.bound(["block"], ["block", []]);
+  refuseSurvivingKeys(
+    store,
+    blocks,
+    "IndexedDB volume has blocks but no superblock slots",
+    abortWith,
+    done,
+  );
 }
 
 function abortReason(signal: AbortSignal, fallback: string): Error {
@@ -150,10 +286,23 @@ export interface IdbDiskOpenOptions {
   readonly heldLockRelease?: () => void;
 }
 
+/** What an open learned before constructing the disk. */
+interface IdbDiskState {
+  readonly create: boolean;
+  readonly openSignal: AbortSignal | undefined;
+  readonly readOnly: boolean;
+  readonly releaseLock: (() => void) | undefined;
+}
+
 /**
  * IndexedDB ExtentDisk fallback (Spec Section 8):
  * - Single object store ("disk") holding ["block", extent, block], ["meta", slot], and ["ctrl", "epoch"].
- * - Lifetime Web Lock + strict readwrite epoch-increment fence before recovery/allocation.
+ * - Lifetime Web Lock + strict readwrite epoch-increment fence before recovery/allocation. Open
+ *   only checks the control record; `claimOwnership()` advances the epoch once diskfs has
+ *   validated the superblock and root record, so those refusals change nothing.
+ * - `readVolumeHead` reads the control record, both slots and the selected root in one readonly
+ *   transaction, a snapshot no earlier owner's commit or schema change can split. A newer
+ *   control schema is reported through it, after diskfs checks the slots and root.
  * - Every mutating transaction checks the durable epoch synchronously inside IDB callbacks (never
  *   awaiting Promises mid-transaction so WebKit/Firefox/Chromium never auto-commit prematurely).
  * - publishRoot adds root sequence CAS and coalesces its final bounded data batch into one
@@ -163,24 +312,28 @@ export class IndexedDbExtentDisk implements ExtentDisk {
   readonly backend = "indexeddb" as const;
   readonly readOnly: boolean;
   readonly dbName: string;
-  readonly ownerEpoch: number;
 
   private readonly db: IDBDatabase;
+  private readonly create: boolean;
+  /**
+   * The open's cancellation, which also cancels the volume head reads and the claim that
+   * complete the open. A claim cancelled before IndexedDB commits rolls back. One cancelled while
+   * the commit is landing may still store its epoch; no session holds that epoch, and the next
+   * owner's claim fences it.
+   */
+  private readonly openSignal: AbortSignal | undefined;
+  /** The epoch this session claimed; 0 until `claimOwnership()`, matching no durable epoch. */
+  private ownerEpoch = 0;
   private releaseLock: (() => void) | undefined;
   private closed = false;
 
-  private constructor(
-    dbName: string,
-    db: IDBDatabase,
-    ownerEpoch: number,
-    readOnly: boolean,
-    releaseLock: (() => void) | undefined,
-  ) {
+  private constructor(dbName: string, db: IDBDatabase, state: IdbDiskState) {
     this.dbName = dbName;
     this.db = db;
-    this.ownerEpoch = ownerEpoch;
-    this.readOnly = readOnly;
-    this.releaseLock = releaseLock;
+    this.create = state.create;
+    this.openSignal = state.openSignal;
+    this.readOnly = state.readOnly;
+    this.releaseLock = state.releaseLock;
   }
 
   static async open(options: IdbDiskOpenOptions): Promise<IndexedDbExtentDisk> {
@@ -204,10 +357,14 @@ export class IndexedDbExtentDisk implements ExtentDisk {
     try {
       const db = await openDatabase(dbName, create, options.signal);
       try {
-        // Section 8: even read-only sessions execute the adapter's ownership-epoch fence
-        // (without changing filesystem data, roots, or lifecycle) and reject unknown control schema.
-        const epoch = await fenceOwnerEpoch(db, create, options.signal);
-        return new IndexedDbExtentDisk(dbName, db, epoch, readOnly, releaseLock);
+        // A missing volume and a malformed control record fail before diskfs reads anything.
+        await checkOwnerControl(db, create, options.signal);
+        return new IndexedDbExtentDisk(dbName, db, {
+          create,
+          openSignal: options.signal,
+          readOnly,
+          releaseLock,
+        });
       } catch (error) {
         db.close();
         throw error;
@@ -216,6 +373,32 @@ export class IndexedDbExtentDisk implements ExtentDisk {
       releaseLock?.();
       throw error;
     }
+  }
+
+  /**
+   * Section 8: advance the ownership epoch so a previous owner that lost its Web Lock can no longer
+   * write. Read-only sessions claim too, without changing filesystem data, roots, or lifecycle.
+   */
+  async claimOwnership(): Promise<void> {
+    this.assertOpen();
+    if (this.ownerEpoch !== 0) return;
+    this.ownerEpoch = await claimOwnerEpoch(this.db, this.create, this.openSignal);
+  }
+
+  async readVolumeHead(selectRoot: SelectVolumeRoot): Promise<VolumeHead> {
+    this.assertOpen();
+    // The head is read only while opening, so the open's cancellation stops it.
+    return runTx<VolumeHead>(
+      this.db,
+      "readonly",
+      undefined,
+      (store, setResult, abortWith) => {
+        readControlRecord(store, this.create, abortWith, (stored, slots) => {
+          readHead(store, slots, newerControlSchema(stored), selectRoot, abortWith, setResult);
+        });
+      },
+      this.openSignal,
+    );
   }
 
   async provisionExtent(_extent: number): Promise<void> {
@@ -377,22 +560,15 @@ export class IndexedDbExtentDisk implements ExtentDisk {
     if (into.byteLength !== BLOCK_SIZE) {
       throw new VfsErrnoError(Errno.EINVAL, "Meta buffer must be 4 KiB");
     }
-    const val = await runTx<Uint8Array | ArrayBuffer | undefined>(
+    const record = await runTx<StoredRecord | undefined>(
       this.db,
       "readonly",
       undefined,
-      (store, setResult) => {
-        const req = store.get(["meta", slot]);
-        req.onsuccess = () => setResult(req.result as Uint8Array | ArrayBuffer | undefined);
+      (store, setResult, abortWith) => {
+        readMetaRecords(store, abortWith, (records) => setResult(records[slot]));
       },
     );
-    if (!val) {
-      into.fill(0);
-      return;
-    }
-    const bytes = val instanceof Uint8Array ? val : new Uint8Array(val);
-    into.fill(0);
-    into.set(bytes.subarray(0, Math.min(BLOCK_SIZE, bytes.byteLength)), 0);
+    into.set(metaSlotImage(record));
   }
 
   async publishRoot(
@@ -468,6 +644,9 @@ export class IndexedDbExtentDisk implements ExtentDisk {
   private assertWritable(): void {
     this.assertOpen();
     if (this.readOnly) throw new VfsErrnoError(Errno.EROFS, "IndexedDB disk is read-only");
+    if (this.ownerEpoch === 0) {
+      throw new VfsErrnoError(Errno.ESTALE, "IndexedDB ownership is not claimed");
+    }
   }
 
   private runFencedWrite(fn: (store: IDBObjectStore) => void): Promise<void> {
@@ -485,38 +664,235 @@ export class IndexedDbExtentDisk implements ExtentDisk {
   }
 }
 
-function fenceOwnerEpoch(db: IDBDatabase, create: boolean, signal?: AbortSignal): Promise<number> {
+type MetaRecords = readonly [StoredRecord | undefined, StoredRecord | undefined];
+
+/**
+ * The stored control record and both superblock slots, by key presence: `get` cannot tell an
+ * absent key from a stored `undefined`. Every write follows a claim, which stores the control
+ * record first, so slots or any other record without one are a lost record, never an empty volume
+ * to format. Only a store with no record at all is absent without `create`, or formats with it.
+ * What `done` throws aborts the transaction.
+ */
+function readControlRecord(
+  store: IDBObjectStore,
+  create: boolean,
+  abortWith: (err: Error) => void,
+  done: (stored: StoredRecord | undefined, slots: MetaRecords) => void,
+): void {
+  const req = requestControlRow(store);
+  // Requests in one transaction complete in order, so the control row is in with the slots.
+  readMetaRecords(store, abortWith, (slots) => {
+    const stored = storedRow(req.result as unknown[]);
+    if (stored) {
+      done(stored, slots);
+      return;
+    }
+    if (slots[0] || slots[1]) throw lostControlRecord();
+    // Only a store with no record at all is a volume never claimed: absent, or one to format.
+    refuseSurvivingKeys(store, undefined, RECORD_WITHOUT_CONTROL, abortWith, () => {
+      if (!create) throw new VfsErrnoError(Errno.ENOENT, "IndexedDB workspace does not exist");
+      done(undefined, slots);
+    });
+  });
+}
+
+/**
+ * Check the control record before diskfs reads anything, in a readonly transaction: a missing
+ * volume and a malformed record fail here. A well-formed newer schema passes; `readVolumeHead`
+ * reports it once diskfs has checked the slots and root.
+ */
+function checkOwnerControl(db: IDBDatabase, create: boolean, signal?: AbortSignal): Promise<void> {
+  return runTx<void>(
+    db,
+    "readonly",
+    undefined,
+    (store, _setResult, abortWith) => {
+      readControlRecord(store, create, abortWith, (stored) => {
+        newerControlSchema(stored);
+      });
+    },
+    signal,
+  );
+}
+
+/**
+ * The epoch a claim stores over `stored`. Diskfs claims only after a volume head read under
+ * version 1, so a newer schema here was written since then, over a volume diskfs never validated.
+ */
+function claimedEpoch(stored: StoredRecord | undefined): number {
+  if (newerControlSchema(stored)) {
+    throw new VolumeChangedError("IndexedDB control schema changed during the mount");
+  }
+  return nextOwnerEpoch(stored);
+}
+
+/** Store the next ownership epoch in a strict readwrite transaction and return it. */
+function claimOwnerEpoch(db: IDBDatabase, create: boolean, signal?: AbortSignal): Promise<number> {
   return runTx<number>(
     db,
     "readwrite",
     "strict",
     (store, setResult, abortWith) => {
-      const req = store.get(["ctrl", "epoch"]);
-      req.onsuccess = () => {
-        const existing = req.result as EpochControlRecord | undefined;
-        if (existing === undefined && !create) {
-          abortWith(new VfsErrnoError(Errno.ENOENT, "IndexedDB workspace does not exist"));
-          return;
-        }
-        if (existing !== undefined && existing.schema !== ADAPTER_SCHEMA_V1) {
-          abortWith(
-            new CorruptDiskError(
-              "UNSUPPORTED_FORMAT",
-              `Unknown IndexedDB adapter control schema: ${String(existing.schema)}`,
-            ),
-          );
-          return;
-        }
-        const nextEpoch = (existing?.epoch ?? 0) + 1;
-        store.put({ schema: ADAPTER_SCHEMA_V1, epoch: nextEpoch } satisfies EpochControlRecord, [
+      readControlRecord(store, create, abortWith, (stored) => {
+        const epoch = claimedEpoch(stored);
+        store.put({ schema: ADAPTER_SCHEMA_V1, epoch } satisfies EpochControlRecord, [
           "ctrl",
           "epoch",
         ]);
-        setResult(nextEpoch);
-      };
+        setResult(epoch);
+      });
     },
     signal,
   );
+}
+
+/**
+ * Refuse to remove a volume whose control record names a newer adapter schema: a version 1
+ * build never touches it, so a compatible build can finish the removal. The caller holds the
+ * workspace lock. The control record alone decides, read by the same exact-key request and
+ * decoder as `readVolumeHead`, never by the head's verdict: a newer schema over torn slots, a
+ * missing root or slotless blocks still refuses, since a newer build may read them. A missing
+ * database, store or record has nothing to protect, and a malformed record is damage to a
+ * version 1 volume, which never blocks removal.
+ */
+export async function refuseNewerSchemaRemoval(dbName: string): Promise<void> {
+  const db = await openDatabase(dbName, false).catch((error: unknown) => {
+    if (error instanceof VfsErrnoError && error.errno === Errno.ENOENT) return undefined;
+    throw error;
+  });
+  if (!db) return;
+  try {
+    if (!db.objectStoreNames.contains(STORE_NAME)) return;
+    const stored = await runTx<StoredRecord | undefined>(
+      db,
+      "readonly",
+      undefined,
+      (store, setResult) => {
+        const req = requestControlRow(store);
+        req.onsuccess = () => setResult(storedRow(req.result as unknown[]));
+      },
+    );
+    const newer = removalBlockingSchema(stored);
+    if (newer) throw new CorruptDiskError("UNSUPPORTED_FORMAT", newer);
+  } finally {
+    db.close();
+  }
+}
+
+/** A well-formed newer schema's reason; a malformed or exhausted record is version 1 damage. */
+function removalBlockingSchema(stored: StoredRecord | undefined): string | undefined {
+  try {
+    return newerControlSchema(stored);
+  } catch (error) {
+    if (error instanceof CorruptDiskError) return undefined;
+    throw error;
+  }
+}
+
+/** The control record by exact key: `getAll` returns [] when absent, unlike `get`. */
+function requestControlRow(store: IDBObjectStore): IDBRequest {
+  return store.getAll(["ctrl", "epoch"], 1);
+}
+
+/**
+ * Superblock slots without a control record: every root publish runs under a claimed epoch, so
+ * the record is gone, and claiming epoch 1 again would let an earlier owner's writes through.
+ */
+const RECORD_WITHOUT_CONTROL =
+  "IndexedDB volume has a record but no ownership control record or superblock slots";
+
+function lostControlRecord(): CorruptDiskError {
+  return new CorruptDiskError(
+    "CORRUPT_DISK",
+    "IndexedDB volume has superblock slots but no ownership control record",
+  );
+}
+
+/** A stored record, present even when the value stored under its key is `undefined`. */
+export interface StoredRecord {
+  readonly value: unknown;
+}
+
+/** The record stored under exactly `rows`' key: `getAll` returns [] when absent. */
+function storedRow(rows: unknown[]): StoredRecord | undefined {
+  return rows.length > 0 ? { value: rows[0] } : undefined;
+}
+
+/**
+ * Collect the stored superblock slots by exact key, since `get()` cannot tell an absent key from
+ * a stored `undefined` and a key range also holds longer keys such as `["meta", 0, "x"]`. What
+ * `done` throws aborts the transaction.
+ */
+function readMetaRecords(
+  store: IDBObjectStore,
+  abortWith: (err: Error) => void,
+  done: (records: MetaRecords) => void,
+): void {
+  const slot0 = store.getAll(["meta", 0], 1);
+  const slot1 = store.getAll(["meta", 1], 1);
+  // Requests in one transaction complete in order, so slot 0 is in when slot 1 arrives.
+  slot1.onsuccess = () => {
+    try {
+      done([storedRow(slot0.result as unknown[]), storedRow(slot1.result as unknown[])]);
+    } catch (error) {
+      abortWith(error instanceof Error ? error : new Error(String(error)));
+    }
+  };
+}
+
+/** The volume head over `slots`, reading the root `selectRoot` picks in the caller's transaction. */
+function readHead(
+  store: IDBObjectStore,
+  slots: MetaRecords,
+  unsupportedFormat: string | undefined,
+  selectRoot: SelectVolumeRoot,
+  abortWith: (err: Error) => void,
+  done: (head: VolumeHead) => void,
+): void {
+  const slot0 = metaSlotImage(slots[0]);
+  const slot1 = metaSlotImage(slots[1]);
+  const address = selectRoot(slot0, slot1, unsupportedFormat);
+  const head: VolumeHead = unsupportedFormat
+    ? { slot0, slot1, unsupportedFormat }
+    : { slot0, slot1 };
+  if (address) {
+    readRootBlock(store, address, abortWith, (root) => done({ ...head, root }));
+    return;
+  }
+  if (!unsupportedFormat || slots[0] || slots[1]) {
+    done(head);
+    return;
+  }
+  refuseSlotlessBlocks(store, abortWith, () => done(head));
+}
+
+function readRootBlock(
+  store: IDBObjectStore,
+  address: BlockAddress,
+  abortWith: (err: Error) => void,
+  done: (root: Uint8Array) => void,
+): void {
+  const req = store.get(["block", address.extent, address.block]);
+  req.onsuccess = () => {
+    const root = toBytesOrUndefined(req.result);
+    if (root?.byteLength === BLOCK_SIZE) done(root);
+    else abortWith(new CorruptDiskError("CORRUPT_DISK", "Missing root record block"));
+  };
+}
+
+/**
+ * The image of a stored superblock slot. Only an absent slot reads as zeros, which diskfs
+ * treats as empty. `publishRoot` stores full, non-zero blocks, so any other stored value is
+ * damage: it reads as 0xff, which never passes superblock validation and never looks empty, as
+ * a torn OPFS slot does.
+ */
+export function metaSlotImage(record: StoredRecord | undefined): Uint8Array {
+  const image = new Uint8Array(BLOCK_SIZE);
+  if (!record) return image;
+  const bytes = toBytesOrUndefined(record.value);
+  if (!bytes || bytes.byteLength !== BLOCK_SIZE || isAllZeroBytes(bytes)) return image.fill(0xff);
+  image.set(bytes);
+  return image;
 }
 
 function verifyMetaAndPutRoot(

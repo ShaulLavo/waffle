@@ -63,6 +63,20 @@ function encodeCmdline(args: readonly string[]): Uint8Array {
   return out;
 }
 
+function adjustCount(counts: Map<number, number>, key: number, delta: number): void {
+  const next = (counts.get(key) ?? 0) + delta;
+  if (next <= 0) counts.delete(key);
+  else counts.set(key, next);
+}
+
+/**
+ * A staged spawn or exec successor carries its parent's group and session but joins neither
+ * until it is published: turn C may still refuse it.
+ */
+function groupVisible(proc: KernelProcessState): boolean {
+  return proc.alive && !proc.staged;
+}
+
 /**
  * Authoritative canonical kernel process table uniting K5–K9 semantics (Spec §14 Phase 2):
  * - K5: multiple thread lanes share ONE `ProcessFdTable`, inode-bound `cwdRef`, `caller`, and `ctty`
@@ -88,6 +102,8 @@ export class KernelProcessTable {
   private readonly exiting = new Map<KernelProcessState, Promise<void>>();
   private readonly sessionCtty = new Map<number, number>();
   private readonly liveSidCounts = new Map<number, number>();
+  /** Published members per session: only these hold the session's controlling terminal. */
+  private readonly publishedSidCounts = new Map<number, number>();
   private readonly livePgidCounts = new Map<number, number>();
   private readonly signalListeners = new Set<(pid: number, signal: number) => void>();
   private readonly exitListeners = new Set<(pid: number, incarnation: bigint) => void>();
@@ -120,6 +136,17 @@ export class KernelProcessTable {
   }
 
   createProcess(options: CreateProcessOptions, fds?: ProcessFdTable): KernelProcessState {
+    return this.commitChild(this.buildProcess(options, fds));
+  }
+
+  /** A spawn or exec successor's record: it reserves its ids but joins nothing until published. */
+  private createStaged(options: CreateProcessOptions, fds?: ProcessFdTable): KernelProcessState {
+    const proc = this.buildProcess(options, fds);
+    proc.staged = true;
+    return this.commitChild(proc);
+  }
+
+  private buildProcess(options: CreateProcessOptions, fds?: ProcessFdTable): KernelProcessState {
     this.assertPidAvailable(options.pid);
     const caller = cloneCaller(options.caller ?? ROOT_CALLER, options.pid);
     const proc: KernelProcessState = {
@@ -139,7 +166,7 @@ export class KernelProcessTable {
       threadCancels: new Map(),
       alive: true,
     };
-    return this.commitChild(proc);
+    return proc;
   }
 
   /**
@@ -157,11 +184,10 @@ export class KernelProcessTable {
     this.assertUnusedPid(childPid);
     this.assertPidAvailable(childPid);
     const table = parent.fds.cloneSelected(childPid, fds);
-    const child = this.createProcess(
-      { pid: childPid, ppid: parentPid, caller: parent.caller },
+    const child = this.createStaged(
+      { pid: childPid, ppid: parentPid, caller: parent.caller, ...this.membership(parent) },
       table,
     );
-    child.staged = true;
     child.pendingPort = port;
     return Array.from(fds, (_fd, index) => index);
   }
@@ -182,15 +208,33 @@ export class KernelProcessTable {
       throw new VfsErrnoError(Errno.ESRCH, `No such process ${pid}`);
     }
     this.assertUnusedPid(pid);
-    const created = this.createProcess({ pid, ppid, caller });
-    created.staged = true;
-    return created;
+    const parent = this.processes.get(ppid);
+    return this.createStaged({ pid, ppid, caller, ...this.membership(parent) });
   }
 
-  /** Make a live staged record visible. A record that already exited stays gone. */
+  /**
+   * A spawned child joins its parent's process group and session, as a fork child does. The
+   * spawn linearized while the parent was a member, so an exited parent's record still names
+   * them; the terminal is whichever one the session holds now.
+   */
+  private membership(
+    parent: KernelProcessState | undefined,
+  ): Pick<CreateProcessOptions, "pgid" | "sid" | "cttyPtyId"> {
+    if (!parent) return {};
+    const cttyPtyId = parent.alive ? parent.cttyPtyId : this.sessionCtty.get(parent.sid);
+    return { pgid: parent.pgid, sid: parent.sid, cttyPtyId };
+  }
+
+  /**
+   * Make a live staged record visible. A record that already exited stays gone. If its session
+   * lost the terminal while it was staged, it joins without one.
+   */
   publishProcess(pid: number): void {
     const proc = this.processes.get(pid);
-    if (proc?.alive) proc.staged = false;
+    if (!proc?.alive || !proc.staged) return;
+    proc.staged = false;
+    adjustCount(this.publishedSidCounts, proc.sid, 1);
+    if (this.sessionCtty.get(proc.sid) !== proc.cttyPtyId) proc.cttyPtyId = undefined;
   }
 
   /**
@@ -284,7 +328,7 @@ export class KernelProcessTable {
     }
   }
 
-  /** Set PTY foreground process group (POSIX `TIOCSPGRP`) verifying session & live group membership. */
+  /** Set PTY foreground process group (POSIX `TIOCSPGRP`) verifying session & published group membership. */
   setForegroundProcessGroup(pid: number, ptyId: number, pgid: number): void {
     const proc = this.requireProcess(pid);
     if (!Number.isInteger(pgid) || pgid <= 0) {
@@ -299,7 +343,7 @@ export class KernelProcessTable {
     }
     let hasMember = false;
     for (const candidate of this.processes.values()) {
-      if (candidate.alive && candidate.sid === pair.sessionId && candidate.pgid === pgid) {
+      if (groupVisible(candidate) && candidate.sid === pair.sessionId && candidate.pgid === pgid) {
         hasMember = true;
         break;
       }
@@ -396,11 +440,11 @@ export class KernelProcessTable {
     }
   }
 
-  /** Deliver a signal (e.g. PTY `SIGINT`/`SIGQUIT`/`SIGTSTP`/`SIGWINCH`) to live members of `pgid` (optionally scoped to `requiredSid`). */
+  /** Deliver a signal (e.g. PTY `SIGINT`/`SIGQUIT`/`SIGTSTP`/`SIGWINCH`) to published members of `pgid` (optionally scoped to `requiredSid`). */
   deliverSignalToGroup(pgid: number, signal: number, requiredSid?: number): number {
     let delivered = 0;
     for (const proc of this.processes.values()) {
-      if (!proc.alive || proc.pgid !== pgid) continue;
+      if (!groupVisible(proc) || proc.pgid !== pgid) continue;
       if (requiredSid !== undefined && proc.sid !== requiredSid) continue;
       this.deliverSignal(proc.pid, signal);
       delivered++;
@@ -470,7 +514,7 @@ export class KernelProcessTable {
   /**
    * K6 process exit: mark exited, release ALL PID-scoped POSIX locks, detach FDs,
    * and release session controlling-terminal ownership when the last
-   * session member exits — all synchronously BEFORE yielding or admitting PID/SID reuse.
+   * published session member exits — all synchronously BEFORE yielding or admitting PID/SID reuse.
    */
   exitProcess(pid: number): Promise<void> {
     const proc = this.processes.get(pid);
@@ -487,6 +531,7 @@ export class KernelProcessTable {
     const pid = proc.pid;
     proc.alive = false;
     this.decrementLiveGroupCounts(proc.sid, proc.pgid);
+    if (!proc.staged) adjustCount(this.publishedSidCounts, proc.sid, -1);
     const detachedFds = proc.fds.detachAllForExit();
     this.cleanupEmptySessionCtty(proc.sid);
     for (const listener of Array.from(this.exitListeners)) {
@@ -551,6 +596,7 @@ export class KernelProcessTable {
   private commitChild(proc: KernelProcessState): KernelProcessState {
     this.processes.set(proc.pid, proc);
     this.incrementLiveGroupCounts(proc.sid, proc.pgid);
+    if (!proc.staged) adjustCount(this.publishedSidCounts, proc.sid, 1);
     return proc;
   }
 
@@ -590,8 +636,11 @@ export class KernelProcessTable {
 
   private cleanupEmptySessionCtty(sid: number): void {
     const ptyId = this.sessionCtty.get(sid);
-    if (ptyId === undefined || this.liveSidCounts.has(sid)) return;
-    this.sessionCtty.delete(sid);
+    if (ptyId === undefined || this.publishedSidCounts.has(sid)) return;
+    // Only staged members can remain, and they still cache the terminal: drop it as master
+    // hangup does. With no live member left, no record caches it.
+    if (this.liveSidCounts.has(sid)) this.clearControllingTerminalForSession(ptyId, sid);
+    else this.sessionCtty.delete(sid);
     this.ptyManager.getPair(ptyId)?.detachSession(sid);
   }
 

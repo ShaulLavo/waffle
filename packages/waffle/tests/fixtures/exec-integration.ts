@@ -10,6 +10,16 @@ import { VfsKernelDispatcher } from "../../vfs/transport/kernel-dispatcher.js";
 import { LaneSupervisor } from "../../vfs/transport/supervisor.js";
 import { ROOT_CALLER } from "../../vfs/types.js";
 import { createTestIdentity, localProcessFilesystem } from "./vfs-test-identity.js";
+import { attachOwner, inProcessOwner } from "../owner-page-helpers.js";
+import type { SpawnedFilesystem, StagedSuccessor } from "../../browser/process-broker/contracts.js";
+import { Errno, isVfsErrnoError, VfsErrnoError } from "../../vfs/errno.js";
+import { SpawnHost } from "../../vfs/worker/spawn-host.js";
+import type { KernelWorkerRequest } from "../../vfs/worker/protocol.js";
+import {
+  createSpawnedVfsIdentity,
+  revokeVfsIdentity,
+  type VfsIdentity,
+} from "../../vfs/runtime-bridge.js";
 import {
   SharedMemoryLedger,
   declareSharedMemoryPlatform,
@@ -38,6 +48,62 @@ export type ExecIntegrationMode =
   | "omit-preopen"
   | "capacity-exec"
   | "capacity-control";
+interface LocalKernel {
+  readonly supervisor: LaneSupervisor;
+  readonly dispatcher: VfsKernelDispatcher;
+  readonly processTable: KernelProcessTable;
+}
+
+/**
+ * Owner spawn against the in-thread kernel, as `SharedFilesystem` does against the kernel
+ * Worker: the owner's spawn port clones kernel fds through the production `SpawnHost`, and page
+ * receipt claims the child's record, which its lane adopts when the child connects. The bound
+ * port joins `ports`, which teardown closes, as the kernel Worker's exit would.
+ */
+function ownerSpawnKernel(kernel: LocalKernel, ports: MessagePort[]) {
+  const table = kernel.processTable;
+  // A bound port may send only `spawnFds` and `exitProcess`; `admit` refuses the rest.
+  const answer = (req: KernelWorkerRequest, tag: number): Promise<unknown> | unknown => {
+    spawns.admit(tag, req.type);
+    if (req.type === "spawnFds") return spawns.handle(req, tag);
+    if (req.type === "exitProcess") return table.exitProcess(req.pid);
+    throw new VfsErrnoError(Errno.EBADF, "Spawn port refused");
+  };
+  const spawns: SpawnHost = new SpawnHost(kernel, async (req, tag, post) => {
+    try {
+      post({ id: req.id, ok: true, result: await answer(req, tag) });
+    } catch (error) {
+      const errno = isVfsErrnoError(error) ? error.errno : undefined;
+      post({ id: req.id, ok: false, errno, message: String(error) });
+    }
+  });
+  return {
+    async bindSpawnPort(port: MessagePort) {
+      ports.push(port);
+      return spawns.bind(port);
+    },
+    async fenceSpawnPort(tag: number) {
+      await spawns.handle({ id: 0, type: "fenceSpawnPort", spawnPort: tag }, 0);
+    },
+    async attachSpawned(template: VfsIdentity, child: SpawnedFilesystem): Promise<StagedSuccessor> {
+      const identity = createSpawnedVfsIdentity(template, child.pid, child.parentCaller);
+      const mode = child.cloned ? "adopt" : "create";
+      table.claimSpawned(child.pid, mode, child.parentPid, child.parentCaller).pendingPort =
+        undefined;
+      return {
+        identity,
+        kernelFds: [],
+        publish: () => table.publishProcess(child.pid),
+        rollback: async () => {
+          revokeVfsIdentity(identity);
+          await table.exitProcess(child.pid);
+        },
+      };
+    },
+    exitSpawned: (pid: number) => table.exitProcess(pid),
+  };
+}
+
 function assert(value: unknown, message: string): asserts value {
   if (!value) throw new Error(message);
 }
@@ -132,6 +198,7 @@ export async function runExecIntegration(options: {
     processTable: kernelProcessTable,
     useWaitAsyncDoorbell: true,
   });
+  const kernel = { supervisor: laneSupervisor, dispatcher, processTable: kernelProcessTable };
 
   const group = capacity ? await groupLinkProgram() : undefined;
   let pid = 0;
@@ -188,9 +255,13 @@ export async function runExecIntegration(options: {
     registry,
     memoryGroups: { maximumPages: 1024, stackBytes: 65536 },
     onError: (error) => errors.push(error),
-    filesystem: localProcessFilesystem(
-      { supervisor: laneSupervisor, dispatcher, processTable: kernelProcessTable },
-      ports,
+    // The production owner on this thread: it stays out of the guest Worker counts, and the
+    // installed Node Worker host runs guests only.
+    processOwnerWorker: inProcessOwner().source,
+    // Page receipt claims each child's kernel record; its lane adopts it on first connect.
+    filesystem: Object.assign(
+      localProcessFilesystem(kernel, ports),
+      ownerSpawnKernel(kernel, ports),
     ),
     launch(context) {
       launching = `${context.pid}:${context.generation}`;
@@ -231,7 +302,6 @@ export async function runExecIntegration(options: {
     descriptors,
     codec: createRuntimeTerminalCodec({ descriptors, fallback: createWorkerPipeCodec() }),
     postMessage: (message) => notices.push(message),
-    prepareSpawn: () => ({ data: { filesystem: createTestIdentity(rootFilesystem) } }),
   });
   try {
     await broker.adoptRuntimeRoot(root, {
@@ -242,7 +312,8 @@ export async function runExecIntegration(options: {
     });
     const supervisor = await broker.ready();
     supervisor.onChildExit((event) => exits.push(event));
-    pid = parent.spawn(root.pid, {
+    attachOwner(broker, parent);
+    pid = await parent.spawnAsync(root.pid, {
       executable: "caller",
       argv: ["caller"],
       env: {},
@@ -255,6 +326,7 @@ export async function runExecIntegration(options: {
       ],
     });
     for (const message of notices.splice(0)) await broker.runtimeMessage(message, root.pid);
+    await broker.admitted(pid);
     await supervisor.start(pid);
     const record = table.require(pid);
     const result = await bounded(supervisor.waitForExit(root.pid, pid));

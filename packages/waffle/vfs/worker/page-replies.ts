@@ -1,3 +1,4 @@
+import { CorruptDiskError } from "../diskfs/format.js";
 import { Errno, isVfsErrnoError } from "../errno.js";
 import type { MountInfo, SyncResult } from "../types.js";
 import {
@@ -28,7 +29,10 @@ export function formatErrorResponse(
   id: number,
   err: unknown,
 ): Extract<KernelWorkerResponse, { ok: false }> {
-  if (err instanceof UnsupportedFormatError) {
+  if (
+    err instanceof UnsupportedFormatError ||
+    (err instanceof CorruptDiskError && err.code === "UNSUPPORTED_FORMAT")
+  ) {
     return { id, ok: false, code: err.code, message: err.message };
   }
   if (isVfsErrnoError(err)) {
@@ -53,6 +57,7 @@ export async function postPageReply(
         ok: false,
         errno: Errno.EIO,
         code: REPLY_SEND_FAILED,
+        ...(response.ok ? { succeeded: true as const } : {}),
         message: SEND_ERROR,
       });
     } catch (cause) {

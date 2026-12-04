@@ -1,11 +1,8 @@
 import { ProcessErrno, ProcessError } from "../../proc/types.js";
-import {
-  isFilesystemDescriptorToken,
-  isFilesystemKernelFdToken,
-} from "../../proc/filesystem-codec.js";
+import { isFilesystemKernelFdToken } from "../../proc/filesystem-codec.js";
 import type { WorkerProcessTransport } from "../../proc/worker-client.js";
 import type { WorkerPipeBroker } from "../../proc/worker-pipes.js";
-import { ExecRollbackError } from "../exec-rollback.js";
+import { RollbackError } from "../rollback-error.js";
 import type { ProcessFilesystem, StagedSuccessor } from "./contracts.js";
 import { filesystemIdentity, type DescriptorTransport } from "./descriptor-transport.js";
 
@@ -37,8 +34,6 @@ export class ExecStaging {
       throw new ProcessError(ProcessErrno.NOTSUP, "filesystem cannot stage an exec successor");
     const kept: number[] = [];
     for (const token of described) {
-      if (isFilesystemDescriptorToken(token))
-        throw new ProcessError(ProcessErrno.INVAL, "exec descriptors carry no transfer tokens");
       if (isFilesystemKernelFdToken(token)) kept.push(token.kernelFd);
       else if (claimsFilesystem(token))
         throw new ProcessError(ProcessErrno.INVAL, "exec filesystem descriptor is malformed");
@@ -46,7 +41,7 @@ export class ExecStaging {
     const staged = await this.filesystem
       .stageSuccessor(filesystemIdentity(source), kept)
       .catch((error: unknown) => {
-        if (!(error instanceof ExecRollbackError)) throw error;
+        if (!(error instanceof RollbackError)) throw error;
         this.failedRollbacks.set(transport, error.cleanup);
         throw error.refusal;
       });

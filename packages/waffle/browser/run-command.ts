@@ -2,11 +2,10 @@ import { allocateSharedControl } from "../memory/control.js";
 import { commandTransferBytes } from "../proc/command-transfer.js";
 import { DescriptorTable, type Stream } from "../core/descriptors.js";
 import type { Runtime } from "../runtime.js";
-import { commandDisposals, commandOwners } from "./command-owner.js";
+import { commandDisposals, commandOwners, type CommandOwner } from "./command-owner.js";
 import { controlLoad } from "../proc/control.js";
-import { directoryJob } from "../proc/directory.js";
+import { directoryJob, findDirectoryProcess } from "../proc/directory.js";
 import type { PipeEndpoint } from "../proc/pipes.js";
-import type { WorkerPipeHost } from "../proc/worker-pipes.js";
 import { waitAsync } from "../memory/wait-async.js";
 import { readOutcome } from "../proc/outcome.js";
 import type { CommandOptions, CommandOutput, CommandOutputOptions } from "../proc/start-command.js";
@@ -18,7 +17,6 @@ import {
   workerProcessState,
   type WorkerProcessMessage,
   type WorkerProcessTransport,
-  type WorkerSpawnTransfer,
 } from "../proc/worker-client.js";
 import type { BrowserProcessBroker } from "./process-broker.js";
 import { createRuntimeTerminalCodec, hostPipeDestination } from "./runtime-terminals.js";
@@ -174,13 +172,13 @@ class Command {
     if (!service || this.stopped.aborted) return null;
     const owner = commandOwners.get(service);
     if (!owner) throw new Error("Process service has no command owner");
-    await Promise.race([owner.ready(), this.abortSetup.promise]);
+    await Promise.race([owner.broker.ready(), this.abortSetup.promise]);
     if (this.runtime.disposed) return this.disposed();
     if (this.stopped.aborted) return null;
     return this.runInRoot(owner);
   }
 
-  private async runInRoot(owner: BrowserProcessBroker): Promise<ProcessExit | null> {
+  private async runInRoot({ broker: owner, identity }: CommandOwner): Promise<ProcessExit | null> {
     const transport = createWorkerProcessTransport({
       identity: this.runtime.identities.buffer,
       foreground: false,
@@ -189,7 +187,7 @@ class Command {
       ...transport,
       commandTransfer: allocateSharedControl(commandTransferBytes(transport.directory)),
     };
-    const filesystem = this.runtime.filesystem.createIdentity();
+    const filesystem = identity();
     this.owner = owner;
     this.root = root;
     let adopted = false;
@@ -207,14 +205,19 @@ class Command {
       );
       adopted = true;
       if (this.runtime.disposed) return this.disposed();
-      if (!this.stopped.aborted) leader = this.spawn(owner, root);
+      // The source descriptors stay open until the owner's reply: they back the request.
+      if (!this.stopped.aborted) leader = await this.spawn(owner, root);
     } catch (error) {
       if (this.runtime.disposed) return this.disposed();
       if (!adopted) {
         this.runtime.filesystem.revoke(filesystem);
         this.runtime.filesystem.reap(filesystem);
+        // The kernel's release of the reaped pid fences any attachment the adoption made.
+        owner.commandRootFailed(root.pid, filesystem);
         throw error;
       }
+      // The adopted root holds registrations, so a failure before or after the leader still
+      // stops, joins and retires it; the command reports the failure once that has settled.
       this.failIO(error);
     } finally {
       try {
@@ -230,6 +233,8 @@ class Command {
       if (this.runtime.disposed) return this.disposed();
       await this.input?.stop();
       await owner.retireCommandRoot(root);
+      // A result is reported only if the owner had not faulted before it was final.
+      await this.rejectIfFaulted(owner);
       return result;
     } catch (error) {
       if (this.runtime.disposed) return this.disposed();
@@ -240,20 +245,15 @@ class Command {
     }
   }
 
-  private spawn(owner: BrowserProcessBroker, root: WorkerProcessTransport): Leader {
-    let leader: Leader | undefined;
+  private async spawn(owner: BrowserProcessBroker, root: WorkerProcessTransport): Promise<Leader> {
     let writer: PipeEndpoint | undefined;
+    // Only pipe notices travel as messages; the spawn itself is an owner request.
     const post = (message: WorkerProcessMessage) => {
-      if (message.operation === "spawn") {
-        const { job, jobSlot } = workerProcessState(message.transport);
-        leader = { job, state: directoryJob(root.directory, jobSlot, job) };
-      }
-      void owner.runtimeMessage(message, root.pid).catch((error) => {
-        if (message.operation !== "spawn") this.failIO(error);
-      });
+      void owner.runtimeMessage(message, root.pid).catch((error) => this.failIO(error));
     };
     const pipes = owner.commandPipeHost(root, post);
     const stdin = this.options.stdin;
+    let pid: number;
     try {
       if (stdin !== undefined && stdin !== "closed") {
         const [reader, input] = pipes.createPipe();
@@ -270,9 +270,8 @@ class Command {
         descriptors: this.descriptors,
         codec,
         postMessage: post,
-        prepareSpawn: (pid, cleanupFailed) => this.prepareChild(pipes, pid, cleanupFailed),
       });
-      client.spawn(root.pid, {
+      const request = client.ownerRequest(root.pid, {
         executable: this.executable,
         argv: [this.executable].concat(this.options.args ?? []),
         env: { ...this.options.env },
@@ -281,41 +280,16 @@ class Command {
         jobLifetime: "caller-fatal",
         fds: this.descriptors.inheritable().map((fd) => ({ parent: fd, child: fd })),
       });
-      if (writer && stdin !== undefined && stdin !== "closed")
-        this.input = new CommandInput(writer, stdin, this.failIO);
+      pid = await owner.commandSpawn(root, request);
     } catch (error) {
       writer?.close();
-      if (!leader) throw error;
-      this.failIO(error);
-    }
-    if (!leader) throw new Error("Command leader was not published");
-    return leader;
-  }
-
-  private prepareChild(
-    pipes: WorkerPipeHost,
-    pid: number,
-    cleanupFailed?: (error: unknown) => void,
-  ): WorkerSpawnTransfer {
-    const filesystem = this.runtime.filesystem.createIdentity();
-    let enrolled = false;
-    const cancel = () => {
-      this.runtime.filesystem.revoke(filesystem);
-      this.runtime.filesystem.reap(filesystem);
-      if (enrolled) pipes.registry.collectProcess(pid);
-    };
-    try {
-      pipes.registry.registerProcess(pid);
-      enrolled = true;
-      return { data: { filesystem, pipeRegistry: pipes.registry.handle() }, cancel };
-    } catch (error) {
-      try {
-        cancel();
-      } catch (cleanup) {
-        cleanupFailed?.(cleanup);
-      }
       throw error;
     }
+    if (writer && stdin !== undefined && stdin !== "closed")
+      this.input = new CommandInput(writer, stdin, this.failIO);
+    const state = findDirectoryProcess(root, pid);
+    if (!state) throw new Error("Command leader was not published");
+    return { job: state.job, state: directoryJob(root.directory, state.jobSlot, state.job) };
   }
 
   private openTerminals(stdin: CommandOptions["stdin"]): void {
@@ -374,12 +348,24 @@ class Command {
     return exit;
   }
 
+  /**
+   * A process-owner fault tears the process layer down under the command. The page latches it
+   * and wakes the command's directory at once; the command rejects once teardown has settled.
+   */
+  private async rejectIfFaulted(owner: BrowserProcessBroker): Promise<void> {
+    const fault = owner.processFault();
+    if (!fault) return;
+    await owner.processFaultSettled();
+    throw fault.error;
+  }
+
   private async join(owner: BrowserProcessBroker, root: WorkerProcessTransport, leader?: Leader) {
     const wake = workerProcessState(root).wake;
     let exit: ProcessExit | null = null;
     for (;;) {
       const expected = Atomics.load(wake, 0);
       if (this.runtime.disposed) return this.disposed();
+      await this.rejectIfFaulted(owner);
       if (this.stopped.aborted || this.ioFailure) this.stopInput();
       if (leader && !exit) exit = this.leaderExit(leader);
       if (owner.checkCommandCleanup(root, !leader || exit !== null)) {

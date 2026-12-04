@@ -104,6 +104,7 @@ test("stock and hosted commands use the shared complete function and original se
     "/helper.js": "../browser/notification-worker.ts",
     "/vfs-test-fs-worker.ts": "vfs-test-fs-worker.ts",
     "/vfs-kernel.js": "../browser/fs-worker.ts",
+    "/process-owner-worker.js": "../browser/process-owner-worker.ts",
   });
 });
 
