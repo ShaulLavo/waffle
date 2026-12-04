@@ -64,7 +64,10 @@ export class OwnerRoots {
     this.host = new ProcessOwnerHost({
       ...(options.processOwnerWorker ? { worker: options.processOwnerWorker } : {}),
       ...(filesystem.bindSpawnPort
-        ? { bindKernel: (port: MessagePort) => filesystem.bindSpawnPort!(port) }
+        ? {
+            bindKernel: (port: MessagePort, lost: () => void) =>
+              filesystem.bindSpawnPort!(port, lost),
+          }
         : {}),
       ...(filesystem.fenceSpawnPort
         ? { fenceKernel: (tag: number) => filesystem.fenceSpawnPort!(tag) }

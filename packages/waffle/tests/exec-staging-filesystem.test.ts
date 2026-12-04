@@ -137,7 +137,7 @@ async function fixture(
       stageSuccessor: (source, keptFds) => fs.stageSuccessor(source, keptFds),
       attachSpawned: (template, child) => fs.attachSpawned(template, child),
       exitSpawned: (pid) => fs.exitSpawned(pid),
-      bindSpawnPort: (port) => fs.bindSpawnPort(port),
+      bindSpawnPort: (port, lost) => fs.bindSpawnPort(port, lost),
       fenceSpawnPort: (tag) => fs.fenceSpawnPort(tag),
     },
     launch: (context) => launchImage(context),

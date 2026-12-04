@@ -5,6 +5,7 @@ import { ProcessOwnerHost } from "../browser/process-broker/process-owner.js";
 import type { SpawnedFilesystem } from "../browser/process-broker/contracts.js";
 import { DescriptorTable } from "../core/descriptors.js";
 import { commandTransferBytes } from "../proc/command-transfer.js";
+import { directoryAdmissionVersion } from "../proc/directory.js";
 import { ProcessIdentityAllocator } from "../proc/identity.js";
 import { readOutcome } from "../proc/outcome.js";
 import type { OwnerSpawnRequest, OwnerSpawnStep } from "../proc/owner/spawn.js";
@@ -82,7 +83,12 @@ async function fixture(options: FixtureOptions = {}) {
   const diagnostics: unknown[] = [];
   const launched: number[] = [];
   const exited: number[] = [];
-  const kernel = { requests: [] as { type: string }[], fenced: [] as number[] };
+  const kernel = {
+    requests: [] as { type: string }[],
+    fenced: [] as number[],
+    /** Loses the VFS kernel Worker, as the page's filesystem reports it to the owner. */
+    lose: () => {},
+  };
   const identities = new ProcessIdentityAllocator();
   const table = new ProcessTable(identities);
   const registry = new ExecutableRegistry();
@@ -113,8 +119,9 @@ async function fixture(options: FixtureOptions = {}) {
         reap() {},
         async quiesce() {},
         // The owner's kernel port: it records requests and never answers them.
-        async bindSpawnPort(port: MessagePort) {
+        async bindSpawnPort(port: MessagePort, lost: () => void) {
           port.onmessage = (event: MessageEvent) => kernel.requests.push(event.data);
+          kernel.lose = lost;
           return 7;
         },
         async fenceSpawnPort(tag: number) {
@@ -286,6 +293,24 @@ test("R1 #2: a receipt that attached before the fault refuses when its admission
     expect(f.exited).toContain(payload.vfsPid);
   } finally {
     release();
+    await f.close();
+  }
+});
+
+test("R1 #3: losing the VFS kernel while the owner waits on SPAWN_FDS refuses that spawn", async () => {
+  const f = await fixture();
+  try {
+    const spawn = f.spawn(vfsRequest).catch((error: unknown) => error);
+    await until(() => f.kernel.requests.some((r) => r.type === "spawnFds"), "SPAWN_FDS");
+    f.kernel.lose();
+    // EIO from the lost kernel, not a process-owner fault.
+    expect(await settles(spawn, "the claimed spawn")).toMatchObject({ errno: 29 });
+    // The rollback released the stamp unit: a drain sees no admission in flight.
+    expect(() => directoryAdmissionVersion(f.root.directory)).not.toThrow();
+    // The owner still serves: a spawn that needs no kernel fds succeeds.
+    expect(await settles(f.spawn(), "a later spawn")).toBeGreaterThan(0);
+    expect(f.diagnostics).toEqual([]);
+  } finally {
     await f.close();
   }
 });

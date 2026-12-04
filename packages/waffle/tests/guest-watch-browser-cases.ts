@@ -149,7 +149,7 @@ export async function guestWatchCase(
       quiesce: (identity) => page.quiesce(identity),
       attachSpawned: (template, child) => page.attachSpawned(template, child),
       exitSpawned: (pid) => page.exitSpawned(pid),
-      bindSpawnPort: (port) => page.bindSpawnPort(port),
+      bindSpawnPort: (port, lost) => page.bindSpawnPort(port, lost),
       fenceSpawnPort: (tag) => page.fenceSpawnPort(tag),
     },
     launch(context) {

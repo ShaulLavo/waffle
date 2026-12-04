@@ -312,6 +312,8 @@ export class SharedFilesystem {
   /** Spec §12 mount manager over the kernel Worker's namespace. */
   readonly mounts: MountManager;
   ownershipLost = false;
+  /** Owner kernel ports to tell when the kernel Worker is lost. */
+  private readonly spawnPortLosses = new Set<() => void>();
   onOwnershipLost?: () => void;
   onStateChange?: SharedFilesystemStateObserver;
 
@@ -614,8 +616,14 @@ export class SharedFilesystem {
   }
 
   /** Give the process owner its own kernel host port; resolves to the port's fence tag. */
-  bindSpawnPort(port: MessagePort): Promise<number> {
-    return this.admit(() => this.host.bindSpawnPort(port));
+  bindSpawnPort(port: MessagePort, lost: () => void): Promise<number> {
+    return this.admit(async () => {
+      const tag = await this.host.bindSpawnPort(port);
+      // A loss during the bind already ran; the owner's port must still hear of it.
+      if (this.ownershipLost) lost();
+      else this.spawnPortLosses.add(lost);
+      return tag;
+    });
   }
 
   /** Refuse the owner port's later requests, join its admitted ones and reap its pending records. */
@@ -815,6 +823,9 @@ export class SharedFilesystem {
     }
     this.stopWatches();
     this.stopWorkers();
+    // The process owner waits on its own kernel port, which no lane wake reaches.
+    for (const lost of Array.from(this.spawnPortLosses)) notifyLost(lost);
+    this.spawnPortLosses.clear();
     if (!this.disposed) this.transitionState({ status: "failed", error });
     this.onOwnershipLost?.();
   }
@@ -1241,5 +1252,14 @@ export class SharedFilesystem {
   private transitionState(next: SharedFilesystemState): void {
     this._state = Object.freeze(next);
     void this.onStateChange?.(this._state);
+  }
+}
+
+/** A loss listener's throw must not stop the rest of the loss handling. */
+function notifyLost(lost: () => void): void {
+  try {
+    lost();
+  } catch {
+    // The listener's owner reports its own failure.
   }
 }

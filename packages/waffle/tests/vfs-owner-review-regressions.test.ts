@@ -282,6 +282,21 @@ test("P1 #4: a kernel Worker crash fences every call, lane and watch", async () 
   await fs.dispose();
 });
 
+test("R1 #3: a kernel Worker crash reaches the process owner's bound spawn port", async () => {
+  const { fs, fake } = inRealm();
+  await fs.ready();
+  let lost = 0;
+  const { port1, port2 } = new MessageChannel();
+  await fs.bindSpawnPort(port1, () => lost++);
+  fake.onerror?.({ message: "kernel crashed" } as ErrorEvent);
+  // The owner waits on this port, which no lane wake reaches: the page tells it once.
+  expect(lost).toBe(1);
+  fake.onerror?.({ message: "again" } as ErrorEvent);
+  expect(lost).toBe(1);
+  port2.close();
+  await fs.dispose();
+});
+
 // Opening an OPFS disk locks the process-wide OPFS handle budget, which vfs-diskfs-1a configures
 // before its first open, so this probe runs in its own process.
 const OPFS_LOST_PROBE = `

@@ -18,8 +18,11 @@ export interface ProcessOwnerChannel {
 
 export interface ProcessOwnerHostOptions {
   readonly worker?: WorkerSource;
-  /** Bind `port` as the owner's own kernel host port; resolves to its fence tag. */
-  readonly bindKernel?: (port: MessagePort) => Promise<number>;
+  /**
+   * Bind `port` as the owner's own kernel host port; resolves to its fence tag. `lost` runs if
+   * the kernel Worker is lost later.
+   */
+  readonly bindKernel?: (port: MessagePort, lost: () => void) => Promise<number>;
   readonly fenceKernel?: (tag: number) => Promise<void>;
   /** Charged control memory for lanes and the fault word. */
   allocate(length: number): SharedArrayBuffer;
@@ -215,15 +218,24 @@ export class ProcessOwnerHost {
     for (const { message, transfer } of queued) worker.postMessage(message, transfer);
   }
 
-  private bindKernel(worker: Worker, bind: (port: MessagePort) => Promise<number>): void {
+  private bindKernel(
+    worker: Worker,
+    bind: (port: MessagePort, lost: () => void) => Promise<number>,
+  ): void {
     const { port1, port2 } = new MessageChannel();
-    const tag = bind(port1);
+    const tag = bind(port1, () => this.kernelLost());
     this.kernelTag = tag;
     // A startup failure is a fault too; the owner then serves nothing.
     tag.catch((error: unknown) =>
       this.enterFault(new ProcessOwnerFault(`process owner kernel port failed: ${String(error)}`)),
     );
     worker.postMessage({ type: "kernel", port: port2 } satisfies OwnerControlMessage, [port2]);
+  }
+
+  /** The kernel will answer nothing more: the owner settles what it waits on from it. */
+  private kernelLost(): void {
+    if (this.faulted || this.disposed || !this.worker) return;
+    this.worker.postMessage({ type: "kernel-lost" } satisfies OwnerControlMessage);
   }
 
   private message(message: OwnerPageMessage): void {

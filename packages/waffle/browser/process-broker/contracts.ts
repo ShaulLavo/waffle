@@ -59,7 +59,11 @@ export interface ProcessFilesystem {
   attachSpawned?(template: FilesystemIdentity, child: SpawnedFilesystem): Promise<StagedSuccessor>;
   /** Exit a spawned pid that never attached. */
   exitSpawned?(pid: number): Promise<void>;
-  bindSpawnPort?(port: MessagePort): Promise<number>;
+  /**
+   * Bind the process owner's own kernel port. `lost` runs once if the kernel Worker is lost
+   * after the bind, so the owner can settle a request the kernel will never answer.
+   */
+  bindSpawnPort?(port: MessagePort, lost: () => void): Promise<number>;
   fenceSpawnPort?(tag: number): Promise<void>;
   connect(
     identity: FilesystemIdentity,

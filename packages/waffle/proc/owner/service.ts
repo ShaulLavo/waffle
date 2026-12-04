@@ -17,6 +17,8 @@ import {
 /** Page to owner, on the owner Worker's own channel. */
 export type OwnerControlMessage =
   | { readonly type: "kernel"; readonly port: MessagePort }
+  /** The VFS kernel Worker is gone: no reply will come on the kernel port. */
+  | { readonly type: "kernel-lost" }
   | {
       readonly type: "root";
       readonly key: number;
@@ -75,7 +77,7 @@ export interface OwnerPage {
 export class ProcessOwnerService {
   private readonly roots = new Map<number, OwnerRoot>();
   private readonly images = new Map<number, OwnerImage & { readonly port?: MessagePort }>();
-  private kernel?: OwnerKernel;
+  private kernel?: PortKernel;
   private faulted = false;
 
   constructor(
@@ -88,6 +90,9 @@ export class ProcessOwnerService {
     switch (message.type) {
       case "kernel":
         this.kernel = new PortKernel(message.port);
+        return;
+      case "kernel-lost":
+        this.kernel?.lose();
         return;
       case "root":
         this.roots.set(message.key, {
@@ -205,6 +210,9 @@ type KernelReply =
 /** The owner's own kernel host port: it may send only `spawnFds` and `exitProcess`. */
 class PortKernel implements OwnerKernel {
   private next = 1;
+  private lost = false;
+  /** Pending ids that are exits: a lost kernel has already released them. */
+  private readonly exits = new Set<number>();
   private readonly pending = new Map<
     number,
     { resolve(value: unknown): void; reject(error: unknown): void }
@@ -213,28 +221,51 @@ class PortKernel implements OwnerKernel {
     port.onmessage = (event: MessageEvent) => this.reply(event.data as KernelReply);
   }
   spawnFds(parentPid: number, childPid: number, fds: readonly number[]): Promise<number[]> {
+    if (this.lost) return Promise.reject(kernelLost());
     return this.call({ type: "spawnFds", parentPid, childPid, fds }) as Promise<number[]>;
   }
   exitProcess(pid: number): Promise<void> {
-    return this.call({ type: "exitProcess", pid }) as Promise<void>;
+    if (this.lost) return Promise.resolve();
+    return this.call({ type: "exitProcess", pid }, true) as Promise<void>;
   }
-  private call(body: Record<string, unknown>): Promise<unknown> {
+  private call(body: Record<string, unknown>, exit = false): Promise<unknown> {
     const id = this.next++;
+    if (exit) this.exits.add(id);
     return new Promise((resolve, reject) => {
       this.pending.set(id, { resolve, reject });
       this.port.postMessage({ ...body, id });
     });
   }
+  /**
+   * The kernel is gone. A pending or later SPAWN_FDS fails, and an exit has nothing left to
+   * release, so the spawn waiting on either settles and rolls back.
+   */
+  lose(): void {
+    if (this.lost) return;
+    this.lost = true;
+    this.port.close();
+    for (const [id, waiter] of Array.from(this.pending)) {
+      this.pending.delete(id);
+      if (this.exits.has(id)) waiter.resolve(undefined);
+      else waiter.reject(kernelLost());
+    }
+    this.exits.clear();
+  }
   private reply(message: KernelReply): void {
     const waiter = this.pending.get(message.id);
     if (!waiter) return;
     this.pending.delete(message.id);
+    this.exits.delete(message.id);
     if (message.ok) {
       waiter.resolve(message.result);
       return;
     }
     waiter.reject(new ProcessError(kernelErrno(message.errno), message.message));
   }
+}
+
+function kernelLost(): ProcessError {
+  return new ProcessError(29, "filesystem kernel is lost");
 }
 
 /** A source record that is gone means the spawning process is gone. */
