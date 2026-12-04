@@ -7,7 +7,7 @@ import {
 import type { WorkerSource } from "./browser/worker/source.js";
 import { snapshotCommand } from "./proc/command-options.js";
 import type { CommandResult, RunningCommand, SpawnCommandOptions } from "./proc/start-command.js";
-import { preview1Launch, preview1Workers } from "./programs/preview1.js";
+import { preview1Workers } from "./programs/preview1.js";
 
 export type { WorkerSource } from "./browser/worker/source.js";
 export type { CommandResult, RunningCommand, SpawnCommandOptions } from "./proc/start-command.js";
@@ -62,8 +62,6 @@ import type {
   BrowserProcessBrokerOptions,
 } from "./browser/process-broker.js";
 export type { WorkerMemoryObservation } from "./browser/process-broker.js";
-import type { WorkerLaunchOptions } from "./browser/process-broker/contracts.js";
-import type { RuntimeWorkerRequest } from "./browser/worker.js";
 import type { OperationDiagnostics } from "./browser/operations/types.js";
 export type {
   OperationDiagnostics,
@@ -883,31 +881,13 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
           }
           return borrowed;
         };
+        // Every caller but the runtime's own Preview 1 launcher holds a handed-out service, and the
+        // hand-out latch already keeps every lane its transports and launches carry charged.
         service = borrow<ProcessService>(
           owner,
           processCapabilities,
           assertLive,
-          new Map<PropertyKey, unknown>([
-            ["ready", ready],
-            [
-              "launchWorker",
-              (context: ProcessContext, options: WorkerLaunchOptions<RuntimeWorkerRequest>) => {
-                // An embedder's own Worker script receives the lanes and may pass them on;
-                // only the runtime's Preview 1 Worker is known to keep them. The broker's
-                // transportFor records that exposure.
-                if (!options[preview1Launch]) owner.transportFor(context.pid);
-                return owner.launchWorker(context, options);
-              },
-            ],
-            [
-              "networkPathScope",
-              (context: ProcessContext, directory: number) => {
-                const scope = owner.networkPathScope(context, directory);
-                filesystem.exposeProcess(scope.filesystem.pid);
-                return scope;
-              },
-            ],
-          ]),
+          new Map<PropertyKey, unknown>([["ready", ready]]),
         );
         commandOwner = {
           broker: owner,

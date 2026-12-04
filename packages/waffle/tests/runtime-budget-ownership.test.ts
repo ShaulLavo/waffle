@@ -237,11 +237,11 @@ const handOuts = {
     program: "",
   },
   installProgramsLauncher: { runtime: "", setup: "", install: ",{launcher}", program: "" },
-  // A getter that names the custom launcher only on its first read.
+  // An inherited getter that names the custom launcher only on its first read.
   installProgramsLauncherGetter: {
     runtime: "",
     setup: "",
-    install: ",{get launcher(){return launcherReads++<1?launcher:undefined}}",
+    install: ",Object.create({get launcher(){return launcherReads++<1?launcher:undefined}})",
     program: "",
   },
   programLaunchHook: {
@@ -289,10 +289,11 @@ function commandRootScript(handOut: keyof typeof handOuts, body: string): string
     const {defineProgramPackage,installPrograms}=await import(${url("../programs/index.ts")});
     const {wasiCat}=await import(${url("./fixtures/wasi-cat.ts")});
     // An embedder's own launcher receives the process service with each launch.
-    const launcher=(context,processes)=>processes.launchWorker(context,{
+    let launched=0;
+    const launcher=(context,processes)=>(launched++,processes.launchWorker(context,{
       worker:${url("../browser/preview1-worker.ts")},
       request:{module:context.module,args:context.request.argv,env:context.request.env,interruptible:context.interruptible},
-    });
+    }));
     let launcherReads=0;
     await installPrograms(runtime,[defineProgramPackage({name:"cat",programs:[{path:"/usr/bin/cat",source:async()=>wasiCat()${program}}]})]${install});
     await runtime.filesystem.writeFile("/hello","hello");
@@ -326,6 +327,7 @@ for (const handOut of Object.keys(handOuts) as (keyof typeof handOuts)[])
           await settled();
         }
         assert.equal(handedOut(),${handOut !== "none"});
+        assert.equal(launched,${handOut.startsWith("installProgramsLauncher") ? 4 : 0});
         assert.equal(directories(),before+${handOut === "none" ? 0 : 8});
       `,
       ),
