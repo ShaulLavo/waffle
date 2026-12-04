@@ -5,12 +5,43 @@ import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const original = "  return staleness\n}";
-const replacement = `  // Full precision plus the racy-index window: coarse or equal timestamps cannot
-  // prove equal content immediately after a write. Rehash these recent files.
+const replacement = `  // Waffle: full precision, so a same-sized rewrite within one second differs.
   return staleness ||
     e.mtimeNanoseconds !== s.mtimeNanoseconds ||
-    e.ctimeNanoseconds !== s.ctimeNanoseconds ||
-    s.mtimeSeconds >= Math.floor(Date.now() / 1000) - 1
+    e.ctimeNanoseconds !== s.ctimeNanoseconds
+}
+
+// Waffle: native Git's racy-git rule (read-cache.c, is_racy_timestamp). An index entry whose
+// recorded mtime is not older than the index file it was read from may have changed again
+// within that timestamp, so matching stats cannot prove its content unchanged.
+function isRacy(index, entry) {
+  if (!index._stamp) return false
+  const stamp = normalizeStats(index._stamp);
+  const recorded = normalizeStats(entry);
+  return (
+    recorded.mtimeSeconds > stamp.mtimeSeconds ||
+    (recorded.mtimeSeconds === stamp.mtimeSeconds &&
+      recorded.mtimeNanoseconds >= stamp.mtimeNanoseconds)
+  )
+}
+
+// Waffle: native Git's smudged-entry check (read-cache.c, ce_match_stat_basic and ie_modified).
+// An entry recorded with size 0 whose blob is not the empty blob was smudged, or its stats were
+// never read, so they prove nothing, even against an empty file: only its content can.
+function statsUnproven(index, entry) {
+  const smudged = entry.size === 0 && entry.oid !== 'e69de29bb2d1d6434b8b29ae775ad8c2e48c5391';
+  return smudged || isRacy(index, entry)
+}
+
+// Waffle: native Git's ce_smudge_racily_clean_entry. A newer index ends every entry's racy
+// window, so before writing one, an entry that was racy against the index it was read from and
+// has not been hashed clean since gets size 0: its stats can no longer match, and the next
+// reader hashes it instead of trusting them. A hash vouches only for the write that follows it.
+function smudgeRacy(index) {
+  for (const entry of index.entriesFlat) {
+    if (!entry._verified && isRacy(index, entry)) entry.size = 0;
+    delete entry._verified;
+  }
 }`;
 
 const incompleteMerge = `        trees: [TREE({ ref: results.oid })],
@@ -197,6 +228,124 @@ function parseBuffer(buffer) {
 `,
     core: true,
   },
+  {
+    // Writing a config section did not escape its subsection, so a branch named `a"b` wrote
+    // `[branch "a"b"]`, which native Git cannot parse. The reader already unescapes `\x`.
+    pristine: `        if (subsection != null) {
+          return \`[\${section} "\${subsection}"]\`
+        }`,
+    patched: `        if (subsection != null) {
+          // Waffle: escape '"' and '\\\\' in the subsection, as native Git writes it.
+          return \`[\${section} "\${subsection.replace(/["\\\\]/g, '\\\\$&')}"]\`
+        }`,
+  },
+  {
+    // The config reader dropped a variable line whose value held U+2028 or U+2029, which `.`
+    // does not match, so a branch named with one lost its `branch.<name>.merge` on the next
+    // write. Native `parse_value` takes every byte up to the newline; the value parser
+    // already skips the whitespace around `=`.
+    pristine: `const VARIABLE_LINE_REGEX = /^([A-Za-z][A-Za-z0-9-]*)(?:\\s*=\\s*(.*))?$/;`,
+    patched: `// Waffle: a value runs to the end of the line, U+2028 and U+2029 included, as in native Git.
+const VARIABLE_LINE_REGEX = /^([A-Za-z][A-Za-z0-9-]*)(?:[ \\t]*=(.*))?$/s;`,
+  },
+  {
+    // The symbolic-ref writer trimmed its target with `String#trim`, which strips U+2028 and
+    // U+2029, so checking out `tail<U+2029>` pointed HEAD at `refs/heads/tail`. Native
+    // `create_symref` writes the name as given.
+    pristine: `      fs.write(join(gitdir, ref), 'ref: ' + \`\${value.trim()}\\n\`, 'utf8')`,
+    patched: `      // Waffle: write the target as given, as native Git does.
+      fs.write(join(gitdir, ref), 'ref: ' + \`\${value}\\n\`, 'utf8')`,
+  },
+  {
+    // The loose-ref reader trimmed every Unicode space, so a symbolic ref to `tail<U+2029>`
+    // resolved `tail`, and it required a space after `ref:`. Native `parse_loose_ref_contents`
+    // strips trailing whitespace, and the whitespace after `ref:`, with Git's ASCII `isspace`:
+    // space, tab, LF and CR (refs/files-backend.c, ctype.c).
+    pristine: `    // Is it a ref pointer?
+    if (ref.startsWith('ref: ')) {
+      ref = ref.slice('ref: '.length);
+      return GitRefManager.resolve({ fs, gitdir, ref, depth, visited })`,
+    patched: `    // Is it a ref pointer?
+    // Waffle: \`ref:\` then optional ASCII whitespace, as native Git reads it.
+    if (ref.startsWith('ref:')) {
+      ref = ref.slice('ref:'.length).replace(/^[\\t\\n\\r ]+/, '');
+      return GitRefManager.resolve({ fs, gitdir, ref, depth, visited })`,
+  },
+  {
+    pristine: `        return GitRefManager.resolve({
+          fs,
+          gitdir,
+          ref: sha.trim(),`,
+    patched: `        return GitRefManager.resolve({
+          fs,
+          gitdir,
+          // Waffle: strip only trailing ASCII whitespace, as native Git does.
+          ref: sha.replace(/[\\t\\n\\r ]+$/, ''),`,
+  },
+  {
+    // The config reader trimmed each line with `String#trim`, so a value ending in U+2028 or
+    // U+2029, such as `branch.tail<U+2029>.merge`, read back without it. Native config.c skips
+    // only Git's ASCII `isspace` around names and values. `String#trim` also hid a leading
+    // UTF-8 BOM, which native skips; once the trim was ASCII-only, a BOM before the first
+    // section hid that section, so the BOM is skipped explicitly. The line itself keeps it.
+    pristine: `      ? text.split('\\n').map(line => {
+          let name = null;
+          let value = null;
+
+          const trimmedLine = line.trim();`,
+    patched: `      ? text.split('\\n').map((line, index) => {
+          let name = null;
+          let value = null;
+
+          // Waffle: skip a leading UTF-8 BOM, and trim only ASCII whitespace, as native Git does.
+          const unmarked = index === 0 ? line.replace(/^\\uFEFF/, '') : line;
+          const trimmedLine = unmarked.replace(/^[\\t\\r ]+|[\\t\\r ]+$/g, '');`,
+  },
+  {
+    // The section header's comment used `.`, which stops at U+2028 and U+2029, so a header
+    // such as `[checkout] # a<U+2028>b` was not a header and its variables joined the section
+    // above. Native `get_base_var` reads a header and ignores the rest of the line.
+    pristine: `const SECTION_LINE_REGEX =
+  /^\\[([A-Za-z0-9-.]+)(?:[ \\t]+"((?:[^"\\\\]|\\\\.)*)")?\\][ \\t]*(?:[#;].*)?$/;`,
+    patched: `// Waffle: a comment runs to the end of the line, U+2028 and U+2029 included, as in native Git.
+const SECTION_LINE_REGEX =
+  /^\\[([A-Za-z0-9-.]+)(?:[ \\t]+"((?:[^"\\\\]|\\\\.)*)")?\\][ \\t]*(?:[#;].*)?$/s;`,
+  },
+  {
+    // The value parser dropped a form feed or vertical tab outside quotes as whitespace, so
+    // `guess = true<FF>` read as `true`. Native `parse_value` uses Git's `isspace` (ctype.c),
+    // which is space, tab, CR and LF only, and keeps the byte: the value is not a boolean.
+    pristine: `    if (!inQuotes && /[ \\t\\r\\v\\f]/.test(c)) {`,
+    patched: `    // Waffle: Git's isspace, which excludes \\v and \\f.
+    if (!inQuotes && /[ \\t\\r]/.test(c)) {`,
+  },
+  {
+    // The shallow reader kept each whole line, so a CRLF line or an uppercase ID never matched
+    // a commit and ancestry walks crossed the boundary, and any other line was kept silently.
+    // Native `is_repository_shallow` (shallow.c) reads each record with `fgets` into a 1024-byte
+    // buffer, so a longer line is several records. It reads an ID in either case at the start of
+    // each record, ignores the rest, and dies on a record without one.
+    pristine: `      const text = await fs.read(filepath, { encoding: 'utf8' });
+      if (text === null) return oids // no file
+      if (text.trim() === '') return oids // empty file
+      text
+        .trim()
+        .split('\\n')
+        .map(oid => oids.add(oid));`,
+    patched: `      // Waffle: read the bytes as native Git does, with fgets into a 1024-byte buffer: a record
+      // ends after a newline or 1023 bytes, and one without an object ID is refused.
+      const bytes = await fs.read(filepath);
+      if (bytes === null) return oids // no file
+      for (let start = 0; start < bytes.length; ) {
+        const newline = bytes.indexOf(10, start);
+        const end = Math.min(newline === -1 ? bytes.length : newline + 1, start + 1023);
+        const record = bytes.slice(start, end);
+        start = end;
+        const text = record.toString('latin1');
+        if (!/^[0-9a-fA-F]{40}/.test(text)) throw new Error(\`bad shallow line: \${record.toString()}\`)
+        oids.add(text.slice(0, 40).toLowerCase());
+      }`,
+  },
 ];
 
 /** One upstream edit. `core` hunks exist only in the main entry, not in `managers`. */
@@ -205,6 +354,95 @@ interface SourceHunk {
   readonly patched: string;
   readonly core?: boolean;
 }
+
+/**
+ * Native Git's racy-index rule in place of a wall-clock window. The index records the stats of
+ * the file it was read from, and an entry is rehashed when its recorded mtime is not older than
+ * that file's. The index file's own freshness no longer makes the index manager re-read it.
+ */
+const racyHunks: SourceHunk[] = [
+  {
+    pristine: `      const index = theIndexCache.map.get(filepath);
+      unmergedPaths = index.unmergedPaths;`,
+    patched: `      const index = theIndexCache.map.get(filepath);
+      // Waffle: the stats of the index file this copy matches, for isRacy.
+      index._stamp = theIndexCache.stats.get(filepath);
+      unmergedPaths = index.unmergedPaths;`,
+  },
+  {
+    pristine: `          if (!stage || compareStats(stats, stage, filemode, trustino)) {`,
+    patched: `          // Waffle: a racily clean or smudged entry's stats prove nothing, so hash the file.
+          const racy = !!stage && statsUnproven(index, stage);
+          if (!stage || racy || compareStats(stats, stage, filemode, trustino)) {`,
+  },
+  {
+    pristine: `                (!filemode || stats.mode === stage.mode) &&
+                compareStats(stats, stage, filemode, trustino)`,
+    patched: `                (!filemode || stats.mode === stage.mode) &&
+                // Waffle: rewriting the index also ends a racy entry's window.
+                (racy || compareStats(stats, stage, filemode, trustino)) &&
+                // Waffle: like native refresh_index, never refresh an unmerged entry; inserting
+                // it would replace the conflict stages with a resolved stage-0 entry.
+                stage.flags.stage === 0`,
+  },
+  {
+    pristine: `    const indexEntry = await GitIndexManager.acquire(
+      { fs, gitdir: updatedGitdir, cache },
+      async function (index) {
+        for (const entry of index) {
+          if (entry.path === filepath) return entry
+        }
+        return null
+      }
+    );`,
+    patched: `    // Waffle: whether the entry's stats prove nothing; see statsUnproven.
+    let racy = false;
+    const indexEntry = await GitIndexManager.acquire(
+      { fs, gitdir: updatedGitdir, cache },
+      async function (index) {
+        for (const entry of index) {
+          if (entry.path !== filepath) continue
+          racy = statsUnproven(index, entry);
+          return entry
+        }
+        return null
+      }
+    );`,
+    core: true,
+  },
+  {
+    pristine: `      if (I && !compareStats(indexEntry, stats)) {`,
+    patched: `      if (I && !racy && !compareStats(indexEntry, stats)) {`,
+    core: true,
+  },
+  {
+    pristine: `      if (index._dirty) {
+        // Acquire a file lock while we're writing the index file
+        // let fileLock = await Lock(filepath)
+        const buffer = await index.toObject();`,
+    patched: `      if (index._dirty) {
+        // Acquire a file lock while we're writing the index file
+        // let fileLock = await Lock(filepath)
+        // Waffle: keep racy entries that were not hashed clean from looking clean; see smudgeRacy.
+        smudgeRacy(index);
+        const buffer = await index.toObject();`,
+  },
+  {
+    pristine: `        if (index.entriesMap.get(filepath) !== stage) continue
+        index.insert({ filepath, stats, oid });`,
+    patched: `        if (index.entriesMap.get(filepath) !== stage) continue
+        index.insert({ filepath, stats, oid });
+        // Waffle: the walk hashed this file clean, so smudgeRacy keeps its stats.
+        index.entriesMap.get(filepath)._verified = true;`,
+  },
+  {
+    pristine: `                  index.insert({ filepath: entry._fullpath, stats, oid });`,
+    patched: `                  index.insert({ filepath: entry._fullpath, stats, oid });
+                  // Waffle: hashed clean just now; see smudgeRacy.
+                  index.entriesMap.get(entry._fullpath)._verified = true;`,
+  },
+];
+const hunks = rawPathHunks.concat(racyHunks);
 
 /** How often a hunk's pristine text appears in a file: once where it applies, else never. */
 function hunkCount(file: string, hunk: SourceHunk) {
@@ -234,7 +472,7 @@ export function patchGitSource(root = resolve(import.meta.dirname, "..")) {
   const changes = sources.map(([file, expected]) => {
     const path = resolve(directory, file);
     const source = readFileSync(path, "utf8");
-    const unpatched = rawPathHunks.reduce(
+    const unpatched = hunks.reduce(
       (text, hunk) => text.replace(hunk.patched, () => hunk.pristine),
       source.includes(replacement) ? source.replace(replacement, original) : source,
     );
@@ -256,11 +494,11 @@ export function patchGitSource(root = resolve(import.meta.dirname, "..")) {
     assert.equal(pristine.split(original).length, file.startsWith("models/") ? 1 : 2);
     if (file === "index.js" || file === "index.cjs")
       assert.equal(pristine.split(incompleteMerge).length, 2);
-    for (const hunk of rawPathHunks)
+    for (const hunk of hunks)
       assert.equal(pristine.split(hunk.pristine).length, hunkCount(file, hunk) + 1);
     const patched =
       (file.endsWith(".js") ? browserBuffer : "") +
-      rawPathHunks
+      hunks
         .reduce((text, hunk) => text.replace(hunk.pristine, () => hunk.patched), pristine)
         .replace(original, replacement)
         .replace(mergeLabel, headLabel)

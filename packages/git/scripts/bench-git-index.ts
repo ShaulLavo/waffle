@@ -1,0 +1,112 @@
+/**
+ * Time commands that read the index, with the bundled CLI on Bun, against a repository of 2,000
+ * tracked files in 40 directories and no ignored tree:
+ *
+ * - `checkout` to a branch that changes one file, and to one that changes every file;
+ * - `status` after `git add -A` staged a new version of every file.
+ *
+ * Each run gets a fresh copy whose index stats native Git has just written and whose files are
+ * older than any racy-index window. The index itself is timed twice: just written, as right after
+ * another command, and aged past that window, the steady state. Heads alternate, and the table
+ * reports the median of five runs.
+ *
+ *   bun scripts/bench-git-index.ts main=/path/to/main/git-cli.js head=dist/git-cli.js
+ */
+import { execFileSync, spawnSync } from "node:child_process";
+import { cpSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+
+const RUNS = 5;
+const heads = process.argv.slice(2).map((arg) => {
+  const [label, cli] = arg.split("=");
+  if (!label || !cli) throw new Error(`expected label=path, got '${arg}'`);
+  return { label, cli: resolve(cli) };
+});
+if (!heads.length) throw new Error("give at least one label=path/to/git-cli.js");
+
+const env = {
+  PATH: process.env.PATH ?? "/usr/bin:/bin",
+  GIT_CONFIG_NOSYSTEM: "1",
+  GIT_CONFIG_GLOBAL: "/dev/null",
+  GIT_AUTHOR_NAME: "Bench",
+  GIT_AUTHOR_EMAIL: "bench@example.invalid",
+  GIT_COMMITTER_NAME: "Bench",
+  GIT_COMMITTER_EMAIL: "bench@example.invalid",
+};
+const files = Array.from({ length: 2000 }, (_, index) => `t/${index % 40}/${index}`);
+const old = Date.now() / 1000 - 60;
+
+function write(root: string, suffix: string, paths: readonly string[]) {
+  for (const path of paths) {
+    mkdirSync(join(root, path, ".."), { recursive: true });
+    writeFileSync(join(root, path), `${path} ${suffix}\n`);
+    utimesSync(join(root, path), old, old);
+  }
+}
+
+/** How each timed command prepares its copy: native Git writes the index last. */
+const cases = [
+  { name: "checkout one", argv: ["checkout", "one"], prepare: refresh },
+  { name: "checkout all", argv: ["checkout", "all"], prepare: refresh },
+  { name: "status after add", argv: ["status", "--porcelain"], prepare: stageAll },
+];
+
+function refresh(copy: string) {
+  execFileSync("git", ["update-index", "-q", "--refresh"], { cwd: copy, env });
+}
+
+function stageAll(copy: string) {
+  write(copy, "staged", files);
+  execFileSync("git", ["add", "-A"], { cwd: copy, env });
+}
+
+const scratch = mkdtempSync(join(process.env.GIT_BENCH_SCRATCH ?? "/work/tmp", "git-bench-index-"));
+
+try {
+  const fixture = join(scratch, "fixture");
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: fixture, env });
+  mkdirSync(fixture);
+  git("init", "-q", "-b", "main");
+  write(fixture, "base", files);
+  git("add", "-A");
+  git("commit", "-q", "-m", "base");
+  for (const [branch, paths] of [
+    ["one", files.slice(0, 1)],
+    ["all", files],
+  ] as const) {
+    git("checkout", "-q", "-b", branch, "main");
+    write(fixture, branch, paths);
+    git("commit", "-q", "-am", branch);
+  }
+  git("checkout", "-q", "main");
+  write(fixture, "base", files);
+
+  const rows = [
+    "| Command | Index | " + heads.map(({ label }) => `${label} runs (ms) | median`).join(" | ") + " |",
+  ];
+  rows.push("| --- | --- | " + heads.map(() => "--- | ---").join(" | ") + " |");
+  for (const { name, argv, prepare } of cases)
+    for (const aged of [false, true]) {
+      const times = heads.map(() => [] as number[]);
+      for (let run = 0; run < RUNS; run++)
+        for (const [index, { cli }] of heads.entries()) {
+          const copy = join(scratch, "copy");
+          rmSync(copy, { recursive: true, force: true });
+          cpSync(fixture, copy, { recursive: true, preserveTimestamps: true });
+          prepare(copy);
+          if (aged) utimesSync(join(copy, ".git/index"), old, old);
+          const start = performance.now();
+          const result = spawnSync("bun", [cli].concat(argv), { cwd: copy, env });
+          times[index]!.push(Math.round(performance.now() - start));
+          if (result.status !== 0) throw new Error(`${cli} ${argv.join(" ")}: ${result.stderr}`);
+        }
+      const cells = times.map((list) => {
+        const median = list.toSorted((left, right) => left - right)[Math.floor(RUNS / 2)];
+        return `${list.join(", ")} | ${median}`;
+      });
+      rows.push(`| \`${name}\` | ${aged ? "aged" : "just written"} | ${cells.join(" | ")} |`);
+    }
+  console.log(rows.join("\n"));
+} finally {
+  rmSync(scratch, { recursive: true, force: true });
+}

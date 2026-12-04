@@ -588,18 +588,37 @@ export class VfsKernelWorkerHost {
     const driver = this.engine.getDriverForMount(mountId);
     const mounted = this.mountedDisks.find((disk) => disk.driver === driver);
     const commit = mounted ? () => mounted.driver.sync(0n).then(() => {}) : undefined;
-    await this.engine.unmount(mountId, {
+    const unmounting = this.engine.unmount(mountId, {
       detach,
       ...(commit ? { beforeDriverRelease: commit } : {}),
     });
-    if (!mounted || this.isMounted(mounted.driver)) return;
-    this.mountedDisks.splice(this.mountedDisks.indexOf(mounted), 1);
-    const retired = mounted.driver
-      .whenReleased()
-      .then(() => mounted.closeDisk())
-      .finally(() => this.retiringDisks.delete(mounted));
-    this.retiringDisks.set(mounted, retired);
-    if (!detach && mounted.driver.isReleased) return retired;
+    if (!mounted) return unmounting;
+    return unmounting.then(
+      () => this.retireUnmountedDisk(mounted, !detach),
+      async (error: unknown) => {
+        // The mount can disappear before the driver's close reports its error.
+        await this.retireUnmountedDisk(mounted, true).catch(() => {});
+        throw error;
+      },
+    );
+  }
+
+  private async retireUnmountedDisk(
+    mounted: MountedDiskHandle,
+    waitForClose: boolean,
+  ): Promise<void> {
+    let retired = this.retiringDisks.get(mounted);
+    if (!retired) {
+      const index = this.mountedDisks.indexOf(mounted);
+      if (index === -1 || this.isMounted(mounted.driver)) return;
+      this.mountedDisks.splice(index, 1);
+      retired = mounted.driver
+        .whenReleased()
+        .then(() => mounted.closeDisk())
+        .finally(() => this.retiringDisks.delete(mounted));
+      this.retiringDisks.set(mounted, retired);
+    }
+    if (waitForClose && mounted.driver.isReleased) return retired;
     void retired.catch(() => {});
   }
 
@@ -749,7 +768,7 @@ export class VfsKernelWorkerHost {
       // The page's OPFS I/O Worker serves only a root whose storage resolved to OPFS.
       if (target.backend !== "opfs") {
         spec.opfsPort?.close();
-        spec.opfsLost?.close();
+        spec.opfsControl?.close();
       }
       opened =
         target.backend === "indexeddb"
@@ -875,16 +894,20 @@ export class VfsKernelWorkerHost {
     };
     io.worker?.addEventListener("error", onLost);
     io.worker?.addEventListener("messageerror", onLost);
-    // The page reports its own I/O Worker's failure here, including one queued before this mount
-    // chose OPFS.
-    if (io.port === spec.opfsPort && spec.opfsLost) spec.opfsLost.onmessage = onLost;
+    const control = spec.opfsControl;
+    if (control) control.onmessage = onLost;
     const close = async () => {
       try {
         await disk?.close();
       } finally {
         io.port.close();
-        spec.opfsLost?.close();
         this.retireIoWorker(io.worker);
+        // The next opener acquires the physical metadata lease before it can use the volume.
+        try {
+          control?.postMessage("retire");
+        } finally {
+          control?.close();
+        }
       }
     };
     try {
@@ -931,7 +954,8 @@ export class VfsKernelWorkerHost {
   private retireIoWorker(worker: Worker | undefined): void {
     if (!worker) return;
     const index = this.ioWorkers.indexOf(worker);
-    if (index >= 0) this.ioWorkers.splice(index, 1);
+    if (index === -1) return;
+    this.ioWorkers.splice(index, 1);
     worker.terminate();
   }
 
