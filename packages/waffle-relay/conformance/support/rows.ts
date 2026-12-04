@@ -269,6 +269,16 @@ function writeResult(value: Record<string, unknown>): Error | undefined {
   return failure;
 }
 
+/** Validate the diagnostic counter before credit arithmetic at a delivery barrier. */
+export function assertTargetReadBytes(targetReadBytes: number, received: number): void {
+  if (!Number.isSafeInteger(targetReadBytes) || targetReadBytes < 0)
+    throw new Error(
+      `Invalid targetReadBytes ${targetReadBytes}: expected a nonnegative safe integer`,
+    );
+  if (targetReadBytes < received)
+    throw new Error(`targetReadBytes ${targetReadBytes} is below ${received} delivered bytes`);
+}
+
 /** A3: no active streams, sessions or leases on the server, and every target socket closed. */
 export async function expectClean(
   server: RunningServer,

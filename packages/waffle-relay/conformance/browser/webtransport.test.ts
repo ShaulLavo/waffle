@@ -6,7 +6,13 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { closeCodes } from "../contract.ts";
 import { join } from "node:path";
 import { launch, scratchRoot, type RunningServer, type ServerSpec } from "../launcher.ts";
-import { expectClean, onTeardown, row, type RowContext } from "../support/rows.ts";
+import {
+  assertTargetReadBytes,
+  expectClean,
+  onTeardown,
+  row,
+  type RowContext,
+} from "../support/rows.ts";
 import { newSeed, payloadDigest } from "../support/payload.ts";
 import { mint } from "../support/token.ts";
 import {
@@ -715,37 +721,38 @@ row(
       credit: "manual",
       seed,
     });
-    const read = async () => {
+    const read = async (received: number) => {
       const [flow] = (await server.diagnostics()).flows;
       if (!flow) throw new Error("flow missing from diagnostics");
-      return {
-        flow,
-        read: flow.targetReadBytes,
-      };
+      assertTargetReadBytes(flow.targetReadBytes, received);
+      return flow;
     };
     await page.until(id, `s.received >= ${WINDOW}`, 10_000);
     await Bun.sleep(300);
-    const full = await read();
     let status = await page.status(id);
+    const full = await read(status.received);
     expect(status.received).toBe(WINDOW);
-    expect(full.read - status.released).toBeLessThanOrEqual(WINDOW);
+    expect(full.targetReadBytes - status.released).toBeLessThanOrEqual(WINDOW);
     await Bun.sleep(300);
-    expect((await read()).read).toBe(full.read);
-    const samples: object[] = [{ barrier: 0, released: status.released, targetRead: full.read }];
-    let previous = full.read;
+    const paused = await page.status(id);
+    expect((await read(paused.received)).targetReadBytes).toBe(full.targetReadBytes);
+    const samples: object[] = [
+      { barrier: 0, released: status.released, targetRead: full.targetReadBytes },
+    ];
+    let previous = full.targetReadBytes;
     for (let step = 1; step <= 4; step++) {
       await page.release(id, STEP);
       await page.until(id, `s.received >= ${WINDOW + step * STEP}`, 10_000);
       await Bun.sleep(200);
-      const after = await read();
       status = await page.status(id);
+      const after = await read(status.received);
       expect(status.received).toBe(WINDOW + step * STEP);
-      expect(after.read - previous).toBeLessThanOrEqual(STEP);
-      expect(after.read - status.released).toBeLessThanOrEqual(WINDOW);
-      expect(after.flow.creditApplied).toBe(status.creditHanded);
+      expect(after.targetReadBytes - previous).toBeLessThanOrEqual(STEP);
+      expect(after.targetReadBytes - status.released).toBeLessThanOrEqual(WINDOW);
+      expect(after.creditApplied).toBe(status.creditHanded);
       expect(status.creditHanded).toBe(status.released);
-      samples.push({ barrier: step, released: status.released, targetRead: after.read });
-      previous = after.read;
+      samples.push({ barrier: step, released: status.released, targetRead: after.targetReadBytes });
+      previous = after.targetReadBytes;
     }
     context.evidence("barriers", samples);
     await page.resume(id);

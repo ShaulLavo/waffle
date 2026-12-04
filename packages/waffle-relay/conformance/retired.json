@@ -288,6 +288,7 @@
     },
     {
       "path": "packages/waffle-relay/src/worker.ts",
+      "references": ["@waffle-os/relay/worker", "waffle-relay/worker"],
       "exports": [
         "createWorkerRelayHandler"
       ],
@@ -440,6 +441,7 @@
     },
     {
       "path": "packages/waffle-relay/src/node-webtransport.ts",
+      "references": ["@waffle-os/relay/node-webtransport", "waffle-relay/node-webtransport"],
       "slice": "S7",
       "reason": "TypeScript relay server, launcher, or its implementation-specific tests."
     },
@@ -605,12 +607,21 @@
     {
       "file": "packages/waffle-relay/package.json",
       "text": "\"test:native\"",
+      "packageScript": "test:native",
       "slice": "S7",
       "reason": "The relay native-addon fixture retired."
     },
     {
       "file": "packages/waffle-relay/package.json",
+      "text": "\"test:worker\"",
+      "packageScript": "test:worker",
+      "slice": "S7",
+      "reason": "The Worker adapter and its test command retired."
+    },
+    {
+      "file": "packages/waffle-relay/package.json",
       "text": "\"bin\":",
+      "packageBin": "waffle-relay",
       "slice": "S7",
       "reason": "The executable ships in release archives."
     }

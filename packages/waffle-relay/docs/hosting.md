@@ -66,7 +66,7 @@ server=$(bun run --cwd packages/waffle-relay server:build)
 Development mode binds loopback, accepts explicit loopback overrides, and prints a short-lived
 token to stderr. Keep this output local. `bun run relay:check` checks the client build, types,
 tests and packed exports, including clean npm and Bun installs. The
-[conformance suite](../conformance/README.md) checks the running server.
+[conformance suite](https://github.com/ShaulLavo/waffle/blob/main/packages/waffle-relay/conformance/README.md) checks the running server.
 
 ## Publish the server image
 

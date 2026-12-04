@@ -12,7 +12,8 @@ ExecStart=/work/services/waffle-relay/current/waffle-relay serve --config /work/
 Environment=PATH=/usr/bin:/bin
 Restart=on-failure
 RestartSec=2
-TimeoutStopSec=15
+# 5 s graceful drain + 5 s cancellation + 5 s QUIC idle + 2 s log drain + 8 s headroom.
+TimeoutStopSec=25
 KillMode=control-group
 UMask=0077
 NoNewPrivileges=true

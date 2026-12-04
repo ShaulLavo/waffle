@@ -3,7 +3,7 @@
 // later release of K bytes may admit at most K bytes of new target progress.
 import { expect } from "bun:test";
 import { launch } from "../launcher.ts";
-import { expectClean, row } from "../support/rows.ts";
+import { assertTargetReadBytes, expectClean, row } from "../support/rows.ts";
 import { PayloadCheck, newSeed } from "../support/payload.ts";
 import { push, target } from "../support/targets.ts";
 import { open } from "../support/websocket.ts";
@@ -31,8 +31,10 @@ row(
     const check = new PayloadCheck(seed);
     stream.setReader((bytes) => check.push(bytes));
     const flow = async () => {
+      const received = stream.received;
       const [value] = (await server.diagnostics()).flows;
       if (!value) throw new Error("flow missing from diagnostics");
+      assertTargetReadBytes(value.targetReadBytes, received);
       return value;
     };
 
