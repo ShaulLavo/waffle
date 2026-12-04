@@ -3,6 +3,7 @@ import { GitIndexManager } from "isomorphic-git/managers";
 import { FileSystem } from "isomorphic-git/models";
 import { GitFailure, type GitContext } from "./git-context";
 import { NOT_UTF8 } from "./git-filesystem";
+import { packedRefs } from "./git-refs";
 
 /**
  * isomorphic-git holds names as strings, so a tree or index name that is not valid UTF-8 cannot
@@ -17,7 +18,7 @@ export async function requireUtf8Names(
   commits: readonly string[] = [],
   { head: readsHead = true } = {},
 ) {
-  await listDeep(context, `${context.dir}/.git/refs`);
+  await requireRefNames(context);
   await list(context, `${context.dir}/.git/objects/pack`);
   try {
     await GitIndexManager.acquire(
@@ -33,6 +34,15 @@ export async function requireUtf8Names(
     const { commit } = await git.readCommit({ ...context, oid });
     await requireTree(context, commit.tree, "", seen);
   }
+}
+
+/**
+ * Refuse a ref name that is not valid UTF-8, loose or packed, before upstream lists or rewrites
+ * refs: deleting one packed branch would write every other packed name back.
+ */
+export async function requireRefNames(context: GitContext) {
+  await listDeep(context, `${context.dir}/.git/refs`);
+  await packedRefs(context);
 }
 
 /**

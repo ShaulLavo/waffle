@@ -1,7 +1,8 @@
 import * as git from "isomorphic-git";
-import { GitShallowManager } from "isomorphic-git/managers";
+import { GitRefManager, GitShallowManager } from "isomorphic-git/managers";
 import { FileSystem } from "isomorphic-git/models";
 import { GitFailure, type GitContext } from "./git-context";
+import { NOT_UTF8 } from "./git-filesystem";
 
 /** Native Git's `ref_rev_parse_rules`: the full refs a short name can mean, in priority order. */
 const RULES = [
@@ -27,7 +28,8 @@ export interface Revision {
 
 const FULL_OID = /^[0-9a-fA-F]{40}$/;
 const SHORT_OID = /^[0-9a-fA-F]{4,39}$/;
-/** Native follows at most five symbolic refs (`SYMREF_MAXDEPTH`). */
+/** Native reads at most five refs for one lookup, the final direct ref included
+ * (`SYMREF_MAXDEPTH` in `refs_resolve_ref_unsafe`). */
 const SYMREF_DEPTH = 5;
 
 /**
@@ -73,16 +75,36 @@ export async function exactRef(context: GitContext, ref: string) {
 
 /**
  * `.git/packed-refs` maps names to objects, one `<oid> <name>` line each; `#` lines are
- * headers and `^<oid>` lines peel the tag above. Upstream's reader is reachable only through
- * its `managers` entry, which bundles a second copy of upstream code (3.3 KB gzipped).
+ * headers and `^<oid>` lines peel the tag above. Upstream's patched reader refuses a name that
+ * is not valid UTF-8 and keeps every character of a name, as native does; Waffle keeps only
+ * the lines that name an object.
  */
-async function packedRefs(context: GitContext) {
-  const lines = ((await looseRef(context, "packed-refs")) ?? "").split("\n");
+export async function packedRefs(context: GitContext) {
+  let refs: Map<string, string>;
+  try {
+    refs = await GitRefManager.packedRefs({
+      fs: new FileSystem(context.fs),
+      gitdir: `${context.dir}/.git`,
+    });
+  } catch (error) {
+    throw packedRefusal(context, error);
+  }
   return new Map(
-    lines.filter((line) => PACKED.test(line)).map((line) => [line.slice(41), line.slice(0, 40)]),
+    Array.from(refs)
+      .filter(([name, oid]) => !name.endsWith("^{}") && FULL_OID.test(oid))
+      .map(([name, oid]) => [name, oid.toLowerCase()]),
   );
 }
-const PACKED = /^[0-9a-f]{40} /u;
+
+/** A packed name that is not valid UTF-8, refused like a loose one, with the file it is in. */
+function packedRefusal(context: GitContext, error: unknown) {
+  if (!error || typeof error !== "object" || !("code" in error) || error.code !== "EILSEQ")
+    return error;
+  const data = "data" in error ? error.data : undefined;
+  const path = data && typeof data === "object" && "path" in data ? data.path : undefined;
+  if (typeof path !== "string") return error;
+  return new GitFailure(`EILSEQ: ${context.dir}/.git/packed-refs: ${path}: ${NOT_UTF8}`, 128);
+}
 
 /** Read one exact ref, loose before packed, following symbolic refs. */
 async function readRef(
@@ -91,15 +113,21 @@ async function readRef(
   ref: string,
   depth: number,
 ): Promise<string | undefined> {
-  if (depth > SYMREF_DEPTH) return undefined;
+  if (depth >= SYMREF_DEPTH) return undefined;
   const value = (await looseRef(context, ref)) ?? packed.get(ref);
   if (value === undefined) return undefined;
-  if (FULL_OID.test(value)) return value.toLowerCase();
-  if (!value.startsWith("ref:")) return undefined;
-  const target = value.slice("ref:".length).replace(/^[\t\n\r ]+/u, "");
+  if (!value.startsWith("ref:")) return LOOSE_OID.exec(value)?.[0].toLowerCase();
+  // Native copies the target as a C string, so it ends at a NUL.
+  const target = value.slice("ref:".length).replace(/^[\t\n\r ]+/u, "").split("\0")[0]!;
   if (!isRefName(target)) return undefined;
   return readRef(context, packed, target, depth + 1);
 }
+
+/**
+ * A ref's object ID as native `parse_loose_ref_contents` reads it: either case, then the end of
+ * the contents, a NUL or whitespace, so FETCH_HEAD's tab-separated metadata is allowed.
+ */
+const LOOSE_OID = /^[0-9a-fA-F]{40}(?![^\0\t\n\r ])/u;
 
 const MISSING = new Set(["ENOENT", "ENOTDIR", "EISDIR"]);
 

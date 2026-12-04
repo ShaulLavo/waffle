@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import {
+  appendFileSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -803,6 +804,38 @@ test("the host CLI refuses a raw ref name instead of listing no refs", async () 
       ["status"],
       ["checkout", "HEAD"],
       ["checkout", "@"],
+      ["rev-parse", "--verify", "HEAD"],
+    ],
+  );
+});
+
+/**
+ * A packed name that is not valid UTF-8 is refused like a loose one. Upstream read packed-refs
+ * as lossy UTF-8, so deleting another packed branch wrote the name back with U+FFFD.
+ */
+test("the host CLI refuses a raw packed ref name before it lists or rewrites packed-refs", async () => {
+  await expectHostRefusals(
+    (host, native) => {
+      commitBase(host, native);
+      native(["branch", "topic"]);
+      native(["branch", "other"]);
+      native(["pack-refs", "--all"]);
+      const line = Buffer.concat([
+        Buffer.from(`${oid(native, ["rev-parse", "HEAD"])} refs/heads/raw`),
+        Buffer.of(0xff, 0x0a),
+      ]);
+      appendFileSync(join(host, ".git/packed-refs"), line);
+      staleStats(host, ["base"]);
+    },
+    ".git/packed-refs: refs/heads/raw\\xff",
+    [
+      ["branch"],
+      ["branch", "-D", "other"],
+      ["branch", "fresh"],
+      ["checkout", "topic"],
+      ["switch", "topic"],
+      ["merge", "topic"],
+      ["status"],
       ["rev-parse", "--verify", "HEAD"],
     ],
   );

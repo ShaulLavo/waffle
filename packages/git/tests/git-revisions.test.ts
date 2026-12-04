@@ -565,6 +565,85 @@ const recipes: Record<string, Recipe> = {
       ["switch", "feat"],
     ],
   },
+  "a packed branch whose name ends in U+2029, last in packed-refs": {
+    setup(git, dir) {
+      sides(git, dir);
+      git("branch", "zz", "side1");
+      git("branch", "zz ", "side2");
+      git("pack-refs", "--all");
+    },
+    commands: [
+      ["checkout", "zz"],
+      ["rev-parse", "zz"],
+      ["merge", "zz"],
+      ["checkout", "zz "],
+    ],
+  },
+  "loose refs in each form native reads": {
+    setup(git, dir) {
+      sides(git, dir);
+      const two = git("rev-parse", "side2").trim();
+      looseRef(dir, "FETCH_HEAD", `${two}\t\tbranch 'side2' of https://example.invalid/origin\n`);
+      looseRef(dir, "refs/heads/nul", `${two}\0junk\n`);
+      looseRef(dir, "refs/heads/symnul", "ref: refs/heads/side1\0junk\n");
+      looseRef(dir, "refs/heads/upper", `${two.toUpperCase()}\n`);
+    },
+    commands: [
+      ["rev-parse", "FETCH_HEAD"],
+      ["merge", "FETCH_HEAD"],
+      ["checkout", "nul"],
+      ["rev-parse", "symnul"],
+      ["merge", "symnul"],
+      ["checkout", "upper"],
+      ["switch", "upper"],
+      ["rev-parse", "upper"],
+    ],
+  },
+  "symbolic refs four and five deep": {
+    setup(git, dir) {
+      sides(git, dir);
+      looseRef(dir, "refs/heads/s1", "ref: refs/heads/side1\n");
+      for (const depth of [2, 3, 4, 5])
+        looseRef(dir, `refs/heads/s${depth}`, `ref: refs/heads/s${depth - 1}\n`);
+    },
+    commands: [
+      ["rev-parse", "s4"],
+      ["rev-parse", "s5"],
+      ["merge", "s4"],
+      ["merge", "s5"],
+      ["checkout", "s5"],
+    ],
+  },
+  "checkout.defaultRemote choosing among remotes that have a branch": {
+    setup(git, dir) {
+      sides(git, dir);
+      for (const remote of ["origin", "mirror"])
+        git("remote", "add", remote, `https://example.invalid/${remote}.git`);
+      git("update-ref", "refs/remotes/origin/feat", "side1");
+      git("update-ref", "refs/remotes/mirror/feat", "side2");
+      git("update-ref", "refs/remotes/origin/solo", "side1");
+      git("config", "checkout.defaultRemote", "mirror");
+    },
+    commands: [
+      ["checkout", "feat"],
+      ["switch", "feat"],
+      ["checkout", "solo"],
+    ],
+  },
+  "checkout.defaultRemote naming a remote without the branch": {
+    setup(git, dir) {
+      sides(git, dir);
+      for (const remote of ["origin", "mirror"])
+        git("remote", "add", remote, `https://example.invalid/${remote}.git`);
+      git("update-ref", "refs/remotes/origin/feat", "side1");
+      git("update-ref", "refs/remotes/mirror/feat", "side2");
+      git("config", "checkout.defaultRemote", "elsewhere");
+    },
+    commands: [
+      ["checkout", "feat"],
+      ["switch", "feat"],
+    ],
+  },
   "HEAD and names that match nothing": {
     setup(git, dir) {
       commit(git, dir, "base");

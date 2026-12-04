@@ -136,6 +136,40 @@ function showRawGitPath(bytes) {
   return shown
 }
 
+// Waffle: a loose ref's contents as native parse_loose_ref_contents reads them (Git v2.56.0,
+// refs/files-backend.c): trailing ASCII whitespace stripped; after 'ref:' and optional
+// whitespace, a symbolic target that ends at a NUL; otherwise an object ID in either case that
+// ends the contents or is followed by a NUL or whitespace, as FETCH_HEAD's metadata is. Anything
+// else is returned as it was, and fails to resolve as before.
+function looseRefTarget(contents) {
+  const text = contents.replace(/[\t\n\r ]+$/, '');
+  if (text.startsWith('ref:')) return 'ref: ' + text.slice(4).replace(/^[\t\n\r ]+/, '').split('\0')[0]
+  const oid = /^[0-9a-fA-F]{40}(?![^\0\t\n\r ])/.exec(text);
+  return oid ? oid[0].toLowerCase() : text
+}
+
+// Waffle: packed-refs holds ref names, which must be valid UTF-8 like tree and index names.
+// The refusal names the first ref whose name is not.
+function decodePackedRefs(bytes) {
+  if (bytes === null) return null
+  try {
+    return strictGitPathDecoder.decode(bytes)
+  } catch (_) {
+    for (let start = 0; start < bytes.length; ) {
+      const newline = bytes.indexOf(10, start);
+      const end = newline === -1 ? bytes.length : newline;
+      const line = bytes.subarray(start, end);
+      start = end + 1;
+      try {
+        strictGitPathDecoder.decode(line);
+      } catch (_) {
+        throw invalidGitPathError(showRawGitPath(line.subarray(line.indexOf(32) + 1)))
+      }
+    }
+    throw invalidGitPathError(showRawGitPath(bytes))
+  }
+}
+
 function invalidGitPathError(path) {
   const error = new Error(
     'EILSEQ: ' + path + ": name is not valid UTF-8, and Waffle's Git requires UTF-8 names"
@@ -166,6 +200,45 @@ function parseBuffer(buffer) {
       // Waffle: a name that is not valid UTF-8 is an error, not an empty ref list.
       if (err.code === 'EILSEQ') throw err
       files = [];`,
+  },
+  {
+    // packed-refs was read as lossy UTF-8, so a raw byte in a packed name became U+FFFD, and
+    // deleting another packed branch wrote that name back changed.
+    pristine: `    let text = await acquireLock('packed-refs', async () =>
+      fs.read(\`\${gitdir}/packed-refs\`, { encoding: 'utf8' })
+    );
+    const packed = GitPackedRefs.from(text);
+    const beforeSize = packed.refs.size;`,
+    patched: `    // Waffle: refuse a packed name that is not valid UTF-8 rather than rewrite it.
+    let text = await acquireLock('packed-refs', async () =>
+      decodePackedRefs(await fs.read(\`\${gitdir}/packed-refs\`))
+    );
+    const packed = GitPackedRefs.from(text);
+    const beforeSize = packed.refs.size;`,
+  },
+  {
+    pristine: `  static async packedRefs({ fs, gitdir }) {
+    const text = await acquireLock('packed-refs', async () =>
+      fs.read(\`\${gitdir}/packed-refs\`, { encoding: 'utf8' })
+    );`,
+    patched: `  static async packedRefs({ fs, gitdir }) {
+    // Waffle: refuse a packed name that is not valid UTF-8; see decodePackedRefs.
+    const text = await acquireLock('packed-refs', async () =>
+      decodePackedRefs(await fs.read(\`\${gitdir}/packed-refs\`))
+    );`,
+  },
+  {
+    // The parser trimmed the whole file with \`String#trim\`, which also strips U+2028 and
+    // U+2029, so a last packed ref named \`zz<U+2029>\` read as \`zz\` and replaced that
+    // branch's object: checkout attached HEAD to \`zz\` but installed the other tree. Native
+    // packed-refs lines end at LF and nothing else is stripped.
+    pristine: `      this.parsedConfig = text
+        .trim()
+        .split('\\n')`,
+    patched: `      // Waffle: drop only the final newline; a name may end in any other character.
+      this.parsedConfig = text
+        .replace(/\\n$/, '')
+        .split('\\n')`,
   },
   {
     // Checkout descended into untracked directories it cannot change, reading them late.
@@ -279,8 +352,8 @@ const VARIABLE_LINE_REGEX = /^([A-Za-z][A-Za-z0-9-]*)(?:[ \\t]*=(.*))?$/s;`,
     patched: `        return GitRefManager.resolve({
           fs,
           gitdir,
-          // Waffle: strip only trailing ASCII whitespace, as native Git does.
-          ref: sha.replace(/[\\t\\n\\r ]+$/, ''),`,
+          // Waffle: read the contents as native parse_loose_ref_contents does; see looseRefTarget.
+          ref: looseRefTarget(sha),`,
   },
   {
     // The config reader trimmed each line with `String#trim`, so a value ending in U+2028 or

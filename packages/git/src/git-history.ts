@@ -1,5 +1,5 @@
 import { clearMerge } from "./git-merge";
-import { requireUtf8Names } from "./git-names";
+import { requireRefNames, requireUtf8Names } from "./git-names";
 import {
   commitOf,
   exactRef,
@@ -125,6 +125,7 @@ async function firstParent(context: GitContext, ref: string, count: number) {
 
 export async function gitBranch(context: GitContext, args: readonly string[]) {
   const parsed = options(args, ["--list", "--show-current", "-d", "-D"]);
+  await requireRefNames(context);
   const current = await git.currentBranch(context);
   if (parsed.flags.has("--show-current")) {
     arity(parsed.paths, 0);
@@ -230,12 +231,7 @@ async function guessEnabled(context: GitContext) {
 /** Unless `checkout.guess` is false, a name only one remote has becomes a local tracking
  * branch. */
 async function checkoutGuess(context: GitContext, name: string, detach: boolean, guess: boolean) {
-  const found = guess ? await trackingRefs(context, name) : [];
-  if (found.length > 1) {
-    const remotes = found.map(({ remote }) => remote).join(", ");
-    throw new GitFailure(`'${name}' is a branch on several remotes: ${remotes}`, 128);
-  }
-  const [tracking] = found;
+  const tracking = guess ? await uniqueTracking(context, name) : undefined;
   if (tracking === undefined && detach)
     throw new GitFailure(`pathspec '${name}' did not match a local revision`, 1);
   if (tracking === undefined) throw new GitFailure(`invalid reference: ${name}`, 128);
@@ -247,6 +243,20 @@ async function checkoutGuess(context: GitContext, name: string, detach: boolean,
     await git.setConfig({ ...context, path: `branch.${name}.merge`, value: `refs/heads/${name}` });
     await git.setConfig({ ...context, path: `branch.${name}.remote`, value: tracking.remote });
   });
+}
+
+/**
+ * The one remote-tracking branch a name guesses, as native `unique_tracking_name` picks it: the
+ * only remote that has the branch, else the one `checkout.defaultRemote` names among several.
+ */
+async function uniqueTracking(context: GitContext, name: string) {
+  const found = await trackingRefs(context, name);
+  if (found.length < 2) return found[0];
+  const preferred: unknown = await git.getConfig({ ...context, path: "checkout.defaultRemote" });
+  const chosen = found.find(({ remote }) => remote === preferred);
+  if (chosen) return chosen;
+  const remotes = found.map(({ remote }) => remote).join(", ");
+  throw new GitFailure(`'${name}' is a branch on several remotes: ${remotes}`, 128);
 }
 
 /**

@@ -1,6 +1,7 @@
 import * as git from "isomorphic-git";
 import { absolute, exists, GitFailure, output, type GitContext } from "./git-context";
 import { abbreviatedObject, isRefName, matchingRefs } from "./git-refs";
+import { requireRefNames } from "./git-names";
 import type { GitFilesystem, GitInvocation } from "./git-types";
 
 type LocationQuery = "--show-toplevel" | "--show-prefix" | "--is-inside-work-tree";
@@ -112,8 +113,8 @@ function locationValue(location: LocationQuery, dir: string, cwd: string, inside
 /** Native's lookup, except that a name abbreviating several refs is refused, not warned about. */
 async function resolveRevision(context: GitContext, ref: string): Promise<string | null> {
   if (/^[0-9a-fA-F]{40}$/.test(ref)) return ref.toLowerCase();
-  // Listing refs refuses a ref whose name is not valid UTF-8 before any lookup reads around it.
-  await git.listRefs({ ...context, filepath: "refs" });
+  // Refuse a ref whose name is not valid UTF-8, loose or packed, before any lookup reads around it.
+  await requireRefNames(context);
   const matches = await matchingRefs(context, ref);
   if (matches.length > 1)
     throw new GitFailure(`ambiguous ref '${ref}'; use its full ref name`, 129);
