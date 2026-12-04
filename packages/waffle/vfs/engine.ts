@@ -1077,8 +1077,9 @@ export class VfsEngine {
   private resolveUnified(
     rawPath: Uint8Array,
     policy: ResolvePolicy,
+    parsed?: ParsedBytePath,
   ): Promise<UnifiedResolveResult> {
-    return retryVanishedInode(() => this.resolveUnifiedOnce(rawPath, policy));
+    return retryVanishedInode(() => this.resolveUnifiedOnce(rawPath, policy, parsed));
   }
 
   private async resolveUnifiedOnce(
