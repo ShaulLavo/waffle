@@ -32,6 +32,7 @@ import {
   isAllZeroBytes,
   selectSuperblock,
   unpackPbn,
+  type SuperblockEnvelope,
 } from "./format.js";
 import {
   KeyTag,
@@ -43,7 +44,13 @@ import {
   encodeFileBlockPrefix,
   encodeU64Key,
 } from "./keys.js";
-import { createEmptyRoots, decodeRootRecord, type RootRecord } from "./root-record.js";
+import {
+  createEmptyRoots,
+  declaresVersion1Root,
+  decodeRootRecord,
+  verifyRootEnvelope,
+  type RootRecord,
+} from "./root-record.js";
 import {
   cleanupFileStage,
   encodeOpIdKey,
@@ -103,27 +110,20 @@ export async function bootstrapDiskfsVolume(
   // One snapshot of both slots and the root they select, validated before the root is read.
   const head = await disk.readVolumeHead((slot0, slot1) => {
     if (isAllZeroBytes(slot0) && isAllZeroBytes(slot1)) return undefined;
-    const { envelope } = selectSuperblock(slot0, slot1, options.expectedUuid);
+    const { envelope, unsupported } = selectSuperblock(slot0, slot1, options.expectedUuid);
     if (envelope.lifecycle !== LifecycleState.ACTIVE) {
+      // A newer format's volume is never reported as one this build may finish deleting.
+      if (unsupported) throw new CorruptDiskError("UNSUPPORTED_FORMAT", unsupported);
       throw new CorruptDiskError("DELETED_WORKSPACE", "Volume is deleting or deleted");
     }
     return unpackPbn(envelope.rootRef.pbn);
   });
   if (!head.root) return freshVolume(disk, options);
 
-  const { envelope, activeSlot, forcedReadOnly } = selectSuperblock(
-    head.slot0,
-    head.slot1,
-    options.expectedUuid,
-  );
+  const selection = selectSuperblock(head.slot0, head.slot1, options.expectedUuid);
+  const { envelope, activeSlot, forcedReadOnly } = selection;
   const effectiveReadOnly = Boolean(disk.readOnly || options.readOnly || forcedReadOnly);
-  const rootRecord = decodeRootRecord(head.root, envelope.rootRef);
-  if (rootRecord.highWaterMark !== envelope.highWaterMark) {
-    throw new CorruptDiskError(
-      "CORRUPT_DISK",
-      "Superblock highWaterMark does not match root record",
-    );
-  }
+  const rootRecord = classifiedRootRecord(head.root, envelope, selection.unsupported);
   return {
     fresh: false,
     uuid: envelope.uuid,
@@ -132,6 +132,34 @@ export async function bootstrapDiskfsVolume(
     rootRecord,
     effectiveReadOnly,
   };
+}
+
+/**
+ * Decode the active root record, reporting UNSUPPORTED_FORMAT (`unsupported`, from a newer
+ * major version or unknown incompatible feature) only for a volume a version 1 reader finds
+ * intact. The root's checksum and incarnation verify first under any superblock. A root that
+ * still declares itself version 1 must then decode in full and match the superblock's
+ * high-water mark, so damage there never reads as a newer format; only a root in another
+ * layout is opaque to this build.
+ */
+function classifiedRootRecord(
+  page: Uint8Array,
+  envelope: SuperblockEnvelope,
+  unsupported: string | undefined,
+): RootRecord {
+  verifyRootEnvelope(page, envelope.rootRef);
+  if (unsupported && !declaresVersion1Root(page)) {
+    throw new CorruptDiskError("UNSUPPORTED_FORMAT", unsupported);
+  }
+  const rootRecord = decodeRootRecord(page, envelope.rootRef);
+  if (rootRecord.highWaterMark !== envelope.highWaterMark) {
+    throw new CorruptDiskError(
+      "CORRUPT_DISK",
+      "Superblock highWaterMark does not match root record",
+    );
+  }
+  if (unsupported) throw new CorruptDiskError("UNSUPPORTED_FORMAT", unsupported);
+  return rootRecord;
 }
 
 /** State for formatting a volume whose superblock slots are both empty. */

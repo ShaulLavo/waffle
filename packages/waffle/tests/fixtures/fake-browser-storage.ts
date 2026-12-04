@@ -64,7 +64,9 @@ class FakeStore {
   get(key: Key): FakeRequest {
     return this.tx.request(() => structuredClone(this.data.get(JSON.stringify(key))?.value));
   }
-  getAll(range?: FakeKeyRange): FakeRequest {
+  getAll(query?: Key | FakeKeyRange): FakeRequest {
+    const range =
+      query === undefined || query instanceof FakeKeyRange ? query : new FakeKeyRange(query, query);
     return this.tx.request(() => this.matching(range).map((entry) => structuredClone(entry.value)));
   }
   getAllKeys(range?: FakeKeyRange): FakeRequest {
