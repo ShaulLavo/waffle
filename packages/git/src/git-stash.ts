@@ -105,11 +105,11 @@ async function push(context: GitContext, parsed: ReturnType<typeof options>) {
   // files, so the stash loses it. Refuse instead, before saving anything.
   requireNewPaths(context, untracked);
   const tracked = rows.filter(([, head, , stage]) => head !== 0 || stage !== 0);
-  if (
-    !untracked.length &&
-    !tracked.some(([, head, work, stage]) => head !== work || head !== stage)
-  )
-    return;
+  if (!untracked.length && (await unchanged(context, tracked))) return;
+  requireSameKinds(
+    rows.filter(([, head]) => head !== 0).map(([path]) => path),
+    rows.filter(([, , work, stage]) => work !== 0 || stage !== 0).map(([path]) => path),
+  );
   const head = await git.resolveRef({ ...context, ref: "HEAD" });
   const branch = (await git.currentBranch(context)) ?? "(no branch)";
   const message = parsed.named.get("-m") ?? parsed.named.get("--message");
@@ -124,6 +124,69 @@ async function push(context: GitContext, parsed: ReturnType<typeof options>) {
   await checkoutWorktree(context, { ref: head, noUpdateHead: true, force: true });
   for (const path of untracked) await context.fs.promises.unlink(`${context.dir}/${path}`);
   await removeEmptiedDirectories(context, untracked);
+}
+
+/**
+ * Whether no tracked path has changed, its mode included: native `stash push` saves a stash for
+ * a mode change alone (`git diff-index HEAD`). `core.fileMode` false makes a mode change none.
+ */
+async function unchanged(context: GitContext, tracked: readonly git.StatusRow[]) {
+  const staged = await indexEntries(context);
+  for (const [filepath, ...status] of tracked)
+    if (!(await untouched(context, filepath, status, staged))) return false;
+  return true;
+}
+
+/**
+ * Refuse a path that is a file in `before` and a directory in `after`, or the reverse. Native
+ * replaces one with the other, which upstream's checkout cannot: it fails partway, after the
+ * stash is saved or before a popped one is dropped. Refused before anything is written.
+ */
+function requireSameKinds(before: readonly string[], after: readonly string[]) {
+  const replaced =
+    before.find((path) => directories(after).has(path)) ??
+    after.find((path) => directories(before).has(path));
+  if (replaced === undefined) return;
+  throw new GitFailure(
+    `stash cannot replace a file with a directory or a directory with a file: '${replaced}'`,
+    1,
+  );
+}
+
+/** Every directory that holds one of `paths`. */
+function directories(paths: readonly string[]) {
+  const found = new Set<string>();
+  for (const path of paths)
+    for (let end = path.indexOf("/"); end > 0; end = path.indexOf("/", end + 1))
+      found.add(path.slice(0, end));
+  return found;
+}
+
+/**
+ * `resetIndex` takes a file's mode from the work tree when its content matches, so a stashed
+ * mode change would be staged. Give every entry the mode `ref` has, as native's unstaging does.
+ */
+async function keepModes(context: GitContext, ref: string) {
+  const modes = new Map<string, number>();
+  await git.walk({
+    ...context,
+    trees: [git.TREE({ ref })],
+    map: async (path, [entry]) => {
+      if (entry && (await entry.type()) === "blob") modes.set(path, await entry.mode());
+      return true;
+    },
+  });
+  await GitIndexManager.acquire(
+    { fs: new FileSystem(context.fs), gitdir: context.gitdir, cache: context.cache },
+    (index) => {
+      for (const entry of index.entriesFlat) {
+        const mode = modes.get(entry.path);
+        if (mode === undefined || mode === entry.mode) continue;
+        index.insert({ filepath: entry.path, oid: entry.oid, stats: entry });
+        index.entriesMap.get(entry.path).mode = mode;
+      }
+    },
+  );
 }
 
 /**
@@ -301,6 +364,8 @@ async function apply(context: GitContext, oid: string, restoreIndex: boolean) {
     if (await exists(context.fs, `${context.dir}/${path}`))
       throw new GitFailure(`untracked file '${path}' would be overwritten`, 1);
   }
+  const stashed = await Promise.all([oid, index].map((ref) => git.listFiles({ ...context, ref })));
+  requireSameKinds(await git.listFiles({ ...context, ref: base }), stashed.flat().concat(loose));
   await git.checkout({ ...context, ref: oid, noUpdateHead: true, dryRun: true });
   await checkoutWorktree(context, { ref: oid, noUpdateHead: true });
   const ref = restoreIndex ? index : base;
@@ -308,6 +373,7 @@ async function apply(context: GitContext, oid: string, restoreIndex: boolean) {
     (await git.listFiles(context)).concat(await git.listFiles({ ...context, ref })),
   );
   for (const filepath of paths) await git.resetIndex({ ...context, filepath, ref });
+  await keepModes(context, ref);
   for (const filepath of loose) {
     const { blob } = await git.readBlob({ ...context, oid: untracked, filepath });
     await new FileSystem(context.fs).write(`${context.dir}/${filepath}`, blob);
