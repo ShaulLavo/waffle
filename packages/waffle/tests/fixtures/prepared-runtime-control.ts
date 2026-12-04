@@ -1,12 +1,19 @@
 import assert from "node:assert/strict";
 import manifest from "../../package.json" with { type: "json" };
 const mode = process.argv[2]!;
-// Neither the omission default nor an explicit declaration may inspect the host.
+// Neither the omission default nor an explicit declaration may inspect the host. Only Web Locks
+// detection (the filesystem Worker's exit watch) may look, and finds none, as on Bun.
 Object.defineProperty(globalThis, "navigator", {
   configurable: true,
-  get() {
-    throw new Error("prepared shared-memory selection read navigator");
-  },
+  value: new Proxy(
+    {},
+    {
+      get(_, key) {
+        if (key === "locks") return undefined;
+        throw new Error("prepared shared-memory selection read navigator");
+      },
+    },
+  ),
 });
 const nativeWorker = Worker;
 const nativeShared = SharedArrayBuffer;
