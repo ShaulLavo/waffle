@@ -98,8 +98,9 @@ export function memoryWorkspaces(gates: MemoryWorkspaceGates = {}): MemoryWorksp
       drafts.set(info.id, info);
       return info;
     },
+    // No removal backend, so no removal can stop halfway.
     async listRecords() {
-      return Array.from(published.values());
+      return { records: Array.from(published.values()), pendingRemovals: [] };
     },
     async getRecord(id) {
       await gates.getRecord?.();

@@ -71,6 +71,9 @@ await runIsolatedPages({
   names: process.argv.length > 2 ? process.argv.slice(2) : Object.keys(engines),
   async evaluate(page) {
     const engine = page.context().browser()?.browserType().name();
+    // An unhandled rejection or page error fails the run even when every report matches.
+    const pageErrors: string[] = [];
+    page.on("pageerror", (error) => pageErrors.push(error.message));
     let found: string[] = [];
     for (const name of Object.keys(expected) as SilentExitCase[]) {
       const report = await run(page, name);
@@ -79,6 +82,7 @@ await runIsolatedPages({
         found = found.concat(`${name}: ${JSON.stringify(report)}`);
     }
     if (found.length) throw new Error(`${engine}: ${found.join("; ")}`);
+    if (pageErrors.length) throw new Error(`${engine} page errors: ${pageErrors.join("; ")}`);
     return { engine, cases: Object.keys(expected).length };
   },
 });
