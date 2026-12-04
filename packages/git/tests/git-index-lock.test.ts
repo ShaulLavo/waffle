@@ -325,8 +325,10 @@ test("another Git command cannot write the index between one command's index wri
   }
 });
 
-/** Whether `.git/index.lock` exists after `argv` runs while it is held and its exclusive
- * create fails with EMFILE, as when the process runs out of file descriptors. */
+/** Whether `.git/index.lock` exists after `argv` runs while another command takes it during
+ * this command's exclusive create, which fails with EMFILE, as when the process runs out of file
+ * descriptors. The command held the path from before the create, so it must drop it, not remove
+ * the other command's lock. */
 async function lockAfterFailedCreate(argv: readonly string[]) {
   const root = fixture();
   try {
@@ -335,18 +337,19 @@ async function lockAfterFailedCreate(argv: readonly string[]) {
     native(root, ["checkout", "-q", "--", "f"]);
     utimesSync(join(root, "f"), 1_000_000_000, 1_000_000_000);
     utimesSync(join(root, ".git/index"), 1_000_000_100, 1_000_000_100);
-    writeFileSync(join(root, ".git/index.lock"), "");
     const { writeFile } = nodeGitFilesystem.promises;
     let failed = false;
     const exhausted: GitFilesystem["promises"]["writeFile"] = async (path, data, options) => {
       if (!path.endsWith("/.git/index.lock") || options?.flag !== "wx")
         return writeFile(path, data, options);
       failed = true;
+      writeFileSync(path, "");
       throw Object.assign(new Error(`EMFILE: ${path}`), { code: "EMFILE" });
     };
     const result = await waffle(root, argv, wrapped({ writeFile: exhausted }));
     assert.ok(failed, "the exclusive create was attempted");
     assert.notEqual(result.status, 0);
+    assert.deepEqual(Array.from(heldFiles), [], "the refused create is no longer held");
     return readFileSync(join(root, ".git/index.lock"), "utf8");
   } finally {
     rmSync(root, { recursive: true, force: true });

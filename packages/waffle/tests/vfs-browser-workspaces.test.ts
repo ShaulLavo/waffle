@@ -5,6 +5,7 @@ import {
   createBrowserWorkspacesApi,
   createWorkspacesApi,
   workspaces,
+  type WorkspaceCatalogStore,
   type WorkspacesApi,
 } from "../workspaces.js";
 import {
@@ -401,4 +402,553 @@ test("queued failed import cleanup removes the draft catalog row once deletion s
   expect(locks.held(`waffle-diskfs-lock-${draftId}`)).toBe(false);
   expect(idb.databases.has(disk)).toBe(false);
   expect(idb.databases.get(CATALOG)?.row("workspaces", draftId)).toBeUndefined();
+});
+
+type SlotState = "active" | "deleting" | "deleted";
+
+function settleRequest<T>(request: IDBRequest<T>): Promise<T> {
+  return new Promise((resolve, reject) => {
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+}
+
+/** Leave `id`'s catalog row as a page that closed mid-removal would: tombstoned with `slots`. */
+async function interruptRemoval(id: string, slots: readonly [SlotState, SlotState]): Promise<void> {
+  const db = await settleRequest(indexedDB.open(CATALOG));
+  const row = idb.databases.get(CATALOG)?.row("workspaces", id) as { info: object };
+  const tx = db.transaction("workspaces", "readwrite");
+  tx.objectStore("workspaces").put({ ...row, info: { ...row.info, metadata: {} }, slots }, id);
+  await new Promise<void>((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onabort = () => reject(tx.error);
+  });
+}
+
+/** Wait for `done`, giving up after a generous bound; the caller asserts the outcome. */
+async function until(done: () => boolean): Promise<void> {
+  for (let attempt = 0; attempt < 400 && !done(); attempt++) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}
+
+const slotsOf = (id: string): unknown =>
+  (idb.databases.get(CATALOG)?.row("workspaces", id) as { slots?: unknown } | undefined)?.slots;
+
+const removalFinished = (id: string): boolean =>
+  JSON.stringify(slotsOf(id)) === JSON.stringify(["deleted", "deleted"]) &&
+  !idb.databases.has(`waffle-diskfs-${id}`) &&
+  !locks.held(`waffle-diskfs-lock-${id}`);
+
+test.each(["list", "create"] as const)(
+  "%s finishes a removal a closed page left queued, including its database",
+  async (call) => {
+    const { id } = await createBrowserWorkspacesApi().create({ name: "orphan" });
+    await interruptRemoval(id, ["deleting", "deleting"]);
+    expect(idb.databases.has(`waffle-diskfs-${id}`)).toBe(true);
+
+    const next = createBrowserWorkspacesApi();
+    if (call === "list") expect(await next.list()).toEqual([]);
+    else await next.create({ name: "fresh" });
+    await until(() => removalFinished(id));
+    expect(idb.databases.has(`waffle-diskfs-${id}`)).toBe(false);
+    expect(slotsOf(id)).toEqual(["deleted", "deleted"]);
+    expect(locks.held(`waffle-diskfs-lock-${id}`)).toBe(false);
+    expect(await next.remove(id)).toEqual({ status: "deleted" });
+  },
+);
+
+test("the sweep leaves a tombstoned workspace another owner holds, and finishes it once freed", async () => {
+  const api = createBrowserWorkspacesApi();
+  const keep = await api.create({ name: "keep" });
+  const { id } = await api.create({ name: "held" });
+  await interruptRemoval(id, ["deleting", "deleting"]);
+  const lockName = `waffle-diskfs-lock-${id}`;
+  const holder = Promise.withResolvers<void>();
+  void locks.request(lockName, { mode: "exclusive" }, () => holder.promise);
+  const attempts = (): number => locks.requested.filter((name) => name === lockName).length;
+  const before = attempts();
+
+  expect(await api.list()).toEqual([keep]);
+  await until(() => attempts() > before);
+  expect(attempts()).toBe(before + 1);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  expect(idb.databases.has(`waffle-diskfs-${id}`)).toBe(true);
+  expect(slotsOf(id)).toEqual(["deleting", "deleting"]);
+  expect(locks.held(lockName)).toBe(true);
+
+  holder.resolve();
+  await until(() => !locks.held(lockName));
+  expect(await api.list()).toEqual([keep]);
+  await until(() => removalFinished(id));
+  expect(removalFinished(id)).toBe(true);
+  expect(await api.list()).toEqual([keep]);
+});
+
+test.each([
+  { crash: "between the two DELETING publishes", slots: ["deleting", "active"], disk: true },
+  { crash: "before the native delete", slots: ["deleting", "deleting"], disk: true },
+  { crash: "after the native delete", slots: ["deleting", "deleting"], disk: false },
+  { crash: "between the two DELETED publishes", slots: ["deleted", "deleting"], disk: false },
+] as const)("a sweep that crashed $crash finishes on the next one", async ({ slots, disk }) => {
+  const { id } = await createBrowserWorkspacesApi().create({ name: "crashed" });
+  if (!disk) await settleRequest(indexedDB.deleteDatabase(`waffle-diskfs-${id}`));
+  await interruptRemoval(id, slots);
+
+  const api = createBrowserWorkspacesApi();
+  expect(await api.list()).toEqual([]);
+  await until(() => removalFinished(id));
+  expect(removalFinished(id)).toBe(true);
+  expectErrno(await rejection(api.open(id)), Errno.ENOENT);
+});
+
+test("a sweep whose native delete fails keeps the tombstone, and the next page finishes it", async () => {
+  const { id } = await createBrowserWorkspacesApi().create({ name: "failing" });
+  await interruptRemoval(id, ["deleting", "deleting"]);
+  const lockName = `waffle-diskfs-lock-${id}`;
+  let failures = 0;
+  idb.onDelete = (name, request, finish) => {
+    if (name !== `waffle-diskfs-${id}`) return finish();
+    failures++;
+    request.error = new DOMException("Native delete failed", "UnknownError");
+    request.onerror?.();
+  };
+
+  expect(await createBrowserWorkspacesApi().list()).toEqual([]);
+  await until(() => failures > 0 && !locks.held(lockName));
+  expect(failures).toBe(1);
+  expect(locks.held(lockName)).toBe(false);
+  expect(idb.databases.has(`waffle-diskfs-${id}`)).toBe(true);
+  expect(slotsOf(id)).toEqual(["deleting", "deleting"]);
+
+  idb.onDelete = undefined;
+  expect(await createBrowserWorkspacesApi().list()).toEqual([]);
+  await until(() => removalFinished(id));
+  expect(removalFinished(id)).toBe(true);
+});
+
+test("remove reports a removal the sweep is finishing instead of failing EBUSY", async () => {
+  const { id } = await createBrowserWorkspacesApi().create({ name: "joined" });
+  await interruptRemoval(id, ["deleting", "deleting"]);
+  const lockName = `waffle-diskfs-lock-${id}`;
+  let finishDelete: (() => void) | undefined;
+  idb.onDelete = (name, _request, finish) => {
+    if (name !== `waffle-diskfs-${id}`) return finish();
+    finishDelete = finish;
+  };
+
+  const api = createBrowserWorkspacesApi({ deleteTimeoutMs: 25 });
+  expect(await api.list()).toEqual([]);
+  await until(() => finishDelete !== undefined);
+  expect(locks.held(lockName)).toBe(true);
+  const result = await api.remove(id);
+  expect(result.status).toBe("queued");
+  if (result.status !== "queued") throw new Error("expected queued removal");
+
+  finishDelete!();
+  await result.settled;
+  await until(() => removalFinished(id));
+  expect(removalFinished(id)).toBe(true);
+});
+
+/** Stall the native delete of `id`'s database until the returned `finish` runs. */
+function stallDelete(id: string): () => (() => void) | undefined {
+  let finishDelete: (() => void) | undefined;
+  idb.onDelete = (name, _request, finish) => {
+    if (name !== `waffle-diskfs-${id}`) return finish();
+    finishDelete = finish;
+  };
+  return () => finishDelete;
+}
+
+test("only one remove caller takes over a removal the sweep is finishing", async () => {
+  const { id } = await createBrowserWorkspacesApi().create({ name: "contended" });
+  await interruptRemoval(id, ["deleting", "deleting"]);
+  const stalled = stallDelete(id);
+
+  const api = createBrowserWorkspacesApi({ deleteTimeoutMs: 25 });
+  expect(await api.list()).toEqual([]);
+  await until(() => stalled() !== undefined);
+  const [first, second] = await Promise.allSettled([api.remove(id), api.remove(id)]);
+  if (first.status !== "fulfilled" || first.value.status !== "queued") {
+    throw new Error("expected the first caller to take over the queued removal");
+  }
+  if (second.status !== "rejected") throw new Error("expected the second caller to fail");
+  expectErrno(second.reason, Errno.EBUSY);
+  expectErrno(await rejection(api.remove(id)), Errno.EBUSY);
+
+  stalled()!();
+  await first.value.settled;
+  // Settled means the sweep let go of `id`: a retry right away sees the finished removal.
+  expect(await api.remove(id)).toEqual({ status: "deleted" });
+  expect(removalFinished(id)).toBe(true);
+});
+
+test("remove honors its own timeout when it takes over the sweep's removal", async () => {
+  const { id } = await createBrowserWorkspacesApi().create({ name: "deadline" });
+  await interruptRemoval(id, ["deleting", "deleting"]);
+  const stalled = stallDelete(id);
+
+  const api = createBrowserWorkspacesApi({ deleteTimeoutMs: 10_000 });
+  let removal: Observed | undefined;
+  try {
+    expect(await api.list()).toEqual([]);
+    await until(() => stalled() !== undefined);
+    // The native delete stays gated, so only the caller's own deadline can answer before the
+    // sweep's 10 s timeout; `until` gives up well short of that.
+    removal = observe(api.remove(id, { timeoutMs: 0 }));
+    await until(removal.done);
+    expect(removal.done()).toBe(true);
+    expect(removal.value()).toMatchObject({ status: "queued" });
+    expect(locks.held(`waffle-diskfs-lock-${id}`)).toBe(true);
+  } finally {
+    stalled()?.();
+  }
+  await (removal.value() as { readonly settled: Promise<void> }).settled;
+  expect(await api.remove(id)).toEqual({ status: "deleted" });
+  expect(removalFinished(id)).toBe(true);
+});
+
+/**
+ * Log each `getAll` and `put` the catalog database runs from now on. `onPut` sees each written
+ * row first; a throw fails that write.
+ */
+function logCatalogOps(onPut?: (row: { readonly slots?: readonly string[] }) => void): string[] {
+  const db = idb.databases.get(CATALOG)! as unknown as {
+    transaction(...args: unknown[]): { objectStore(name: string): Record<string, unknown> };
+  };
+  const transaction = db.transaction.bind(db);
+  const log: string[] = [];
+  db.transaction = (...args) => {
+    const tx = transaction(...args);
+    const objectStore = tx.objectStore.bind(tx);
+    tx.objectStore = (name) => {
+      const store = objectStore(name);
+      for (const op of ["getAll", "put"]) {
+        const call = (store[op] as (...a: unknown[]) => unknown).bind(store);
+        store[op] = (...a: unknown[]) => {
+          log.push(op);
+          if (op === "put") onPut?.(a[0] as { readonly slots?: readonly string[] });
+          return call(...a);
+        };
+      }
+      return store;
+    };
+    return tx;
+  };
+  return log;
+}
+
+test("create writes its record before the removal sweep scans the catalog", async () => {
+  const api = createBrowserWorkspacesApi();
+  await api.create({ name: "first" });
+  const log = logCatalogOps();
+
+  // The draft and the published row are written before any scan could hold the write back.
+  await api.create({ name: "second" });
+  await until(() => log.includes("getAll"));
+  expect(log).toEqual(["put", "put", "getAll"]);
+});
+
+test("list reads the catalog once, and its sweep reuses that read", async () => {
+  const api = createBrowserWorkspacesApi();
+  const keep = await api.create({ name: "keep" });
+  const { id } = await api.create({ name: "orphan" });
+  await interruptRemoval(id, ["deleting", "deleting"]);
+  const log = logCatalogOps();
+
+  expect(await api.list()).toEqual([keep]);
+  await until(() => removalFinished(id));
+  expect(removalFinished(id)).toBe(true);
+  expect(log.filter((op) => op === "getAll")).toEqual(["getAll"]);
+});
+
+test("remove fails EBUSY when the sweep it would take over is refused the lock late", async () => {
+  const api = createBrowserWorkspacesApi({ deleteTimeoutMs: 10_000 });
+  const { id } = await api.create({ name: "held-late" });
+  await interruptRemoval(id, ["deleting", "deleting"]);
+  const lockName = `waffle-diskfs-lock-${id}`;
+  const holder = Promise.withResolvers<void>();
+  void locks.request(lockName, { mode: "exclusive" }, () => holder.promise);
+  // The browser's lock manager answers `ifAvailable` requests for this lock only once let through.
+  const refusal = Promise.withResolvers<void>();
+  const request = locks.request.bind(locks);
+  let asked = 0;
+  locks.request = (name, options, callback) => {
+    if (name !== lockName || !options.ifAvailable) return request(name, options, callback);
+    asked++;
+    return refusal.promise.then(() => request(name, options, callback));
+  };
+
+  try {
+    expect(await api.list()).toEqual([]);
+    await until(() => asked === 1);
+    let answered = false;
+    const removal = api.remove(id, { timeoutMs: 0 }).finally(() => (answered = true));
+    void removal.catch(() => undefined);
+    // `remove` joined the sweep: it waits for the sweep's answer and asks for no lock of its own.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(asked).toBe(1);
+    expect(answered).toBe(false);
+
+    refusal.resolve();
+    expectErrno(await rejection(removal), Errno.EBUSY);
+    expect(asked).toBe(2);
+    expect(idb.databases.has(`waffle-diskfs-${id}`)).toBe(true);
+    expect(slotsOf(id)).toEqual(["deleting", "deleting"]);
+  } finally {
+    holder.resolve();
+  }
+
+  await until(() => !locks.held(lockName));
+  expect(await api.remove(id, { timeoutMs: 0 })).toEqual({ status: "deleted" });
+  expect(removalFinished(id)).toBe(true);
+});
+
+interface Observed {
+  readonly value: () => unknown;
+  readonly done: () => boolean;
+}
+
+/** Settle `work` into its value or its rejection, readable without awaiting. */
+function observe(work: Promise<unknown>): Observed {
+  let done = false;
+  let value: unknown;
+  void work.then(
+    (result) => ((value = result), (done = true)),
+    (error: unknown) => ((value = error), (done = true)),
+  );
+  return { value: () => value, done: () => done };
+}
+
+test("remove reports a removal backend that throws synchronously instead of hanging", async () => {
+  const id = crypto.randomUUID();
+  const failure = new VfsErrnoError(Errno.EIO, "The removal backend threw");
+  let opens = 0;
+  const api = createWorkspacesApi({
+    catalog: {
+      listRecords: async () => ({ records: [], pendingRemovals: [id] }),
+    } as unknown as WorkspaceCatalogStore,
+    leaseProvider: { acquire: () => Promise.reject(new Error("No lease in this test")) },
+    removalBackend: {
+      openExclusiveExisting() {
+        opens++;
+        throw failure;
+      },
+    },
+  });
+
+  expect(await api.list()).toEqual([]);
+  const removal = observe(api.remove(id, { timeoutMs: 0 }));
+  await until(removal.done);
+  expect(removal.done()).toBe(true);
+  expect(removal.value()).toBe(failure);
+  expect(opens).toBe(1);
+});
+
+test("remove reports the sweep's failure after it held the lock instead of removing again", async () => {
+  const { id } = await createBrowserWorkspacesApi().create({ name: "fails-late" });
+  await interruptRemoval(id, ["deleting", "deleting"]);
+  let deletes = 0;
+  let finishDelete: (() => void) | undefined;
+  idb.onDelete = (name, _request, finish) => {
+    if (name !== `waffle-diskfs-${id}`) return finish();
+    deletes++;
+    if (deletes === 1) finishDelete = finish;
+    else finish();
+  };
+  let failNextDeleted = false;
+  logCatalogOps((row) => {
+    if (!failNextDeleted || row.slots?.[0] !== "deleted") return;
+    failNextDeleted = false;
+    throw new DOMException("Catalog write aborted", "AbortError");
+  });
+
+  const api = createBrowserWorkspacesApi({ deleteTimeoutMs: 10_000 });
+  expect(await api.list()).toEqual([]);
+  await until(() => finishDelete !== undefined);
+  const removal = observe(api.remove(id));
+  failNextDeleted = true;
+  finishDelete!();
+  await until(removal.done);
+  expectErrno(removal.value(), Errno.EIO);
+  expect(deletes).toBe(1);
+  expect(idb.databases.has(`waffle-diskfs-${id}`)).toBe(false);
+  expect(slotsOf(id)).toEqual(["deleting", "deleting"]);
+  await until(() => !locks.held(`waffle-diskfs-lock-${id}`));
+
+  expect(await api.list()).toEqual([]);
+  await until(() => removalFinished(id));
+  expect(removalFinished(id)).toBe(true);
+});
+
+test("remove starts its deadline when the sweep takes the lock, before any catalog read", async () => {
+  const { id } = await createBrowserWorkspacesApi().create({ name: "slow-catalog" });
+  await interruptRemoval(id, ["deleting", "deleting"]);
+  const lockName = `waffle-diskfs-lock-${id}`;
+  const catalog = idb.databases.get(CATALOG)!;
+  // Every catalog transaction after the sweep takes the lock waits for this gate.
+  const gate = Promise.withResolvers<void>();
+  const request = locks.request.bind(locks);
+  locks.request = (name, options, callback) =>
+    request(name, options, (lock) => {
+      if (name === lockName && lock) catalog.enqueue(() => gate.promise);
+      return callback(lock);
+    });
+
+  const api = createBrowserWorkspacesApi({ deleteTimeoutMs: 10_000 });
+  let removal: Observed | undefined;
+  try {
+    expect(await api.list()).toEqual([]);
+    await until(() => locks.held(lockName));
+    removal = observe(api.remove(id, { timeoutMs: 0 }));
+    await until(removal.done);
+    expect(removal.done()).toBe(true);
+    expect(removal.value()).toMatchObject({ status: "queued" });
+    expect(locks.held(lockName)).toBe(true);
+  } finally {
+    gate.resolve();
+  }
+  const result = removal!.value() as { readonly settled: Promise<void> };
+  await result.settled;
+  expect(removalFinished(id)).toBe(true);
+});
+
+test("remove reports a sweep's lock failure other than a refusal instead of retrying", async () => {
+  const { id } = await createBrowserWorkspacesApi().create({ name: "lock-aborted" });
+  await interruptRemoval(id, ["deleting", "deleting"]);
+  const lockName = `waffle-diskfs-lock-${id}`;
+  const failure = new DOMException("Lock request aborted", "AbortError");
+  // The sweep's lock request rejects once let through; any later request goes to the lock manager.
+  const gate = Promise.withResolvers<void>();
+  const request = locks.request.bind(locks);
+  let asked = 0;
+  locks.request = (name, options, callback) => {
+    if (name !== lockName || !options.ifAvailable) return request(name, options, callback);
+    asked++;
+    if (asked > 1) return request(name, options, callback);
+    return gate.promise.then(() => Promise.reject(failure));
+  };
+
+  const api = createBrowserWorkspacesApi();
+  let removal: Observed | undefined;
+  try {
+    expect(await api.list()).toEqual([]);
+    await until(() => asked === 1);
+    removal = observe(api.remove(id));
+  } finally {
+    gate.resolve();
+  }
+  await until(removal.done);
+  expect(removal.value()).toBe(failure);
+  expect(asked).toBe(1);
+  expect(idb.databases.has(`waffle-diskfs-${id}`)).toBe(true);
+  expect(slotsOf(id)).toEqual(["deleting", "deleting"]);
+
+  expect(await api.list()).toEqual([]);
+  await until(() => removalFinished(id));
+  expect(removalFinished(id)).toBe(true);
+});
+
+test("an aborted remove does not start its own removal when the sweep it joined is refused", async () => {
+  const { id } = await createBrowserWorkspacesApi().create({ name: "aborted-join" });
+  await interruptRemoval(id, ["deleting", "deleting"]);
+  const lockName = `waffle-diskfs-lock-${id}`;
+  const holder = Promise.withResolvers<void>();
+  void locks.request(lockName, { mode: "exclusive" }, () => holder.promise);
+  // The lock manager refuses the sweep at once, but its answer arrives only once let through.
+  const answer = Promise.withResolvers<void>();
+  const request = locks.request.bind(locks);
+  let asked = 0;
+  locks.request = (name, options, callback) => {
+    if (name !== lockName || !options.ifAvailable) return request(name, options, callback);
+    asked++;
+    return request(name, options, (lock) => answer.promise.then(() => callback(lock)));
+  };
+
+  const api = createBrowserWorkspacesApi();
+  const controller = new AbortController();
+  let removal: Observed | undefined;
+  try {
+    expect(await api.list()).toEqual([]);
+    await until(() => asked === 1);
+    removal = observe(api.remove(id, { signal: controller.signal }));
+    controller.abort();
+    holder.resolve();
+    await until(() => !locks.held(lockName) || asked > 1);
+  } finally {
+    holder.resolve();
+    answer.resolve();
+  }
+  await until(removal.done);
+  expectErrno(removal.value(), Errno.EINTR);
+  expect(asked).toBe(1);
+  expect(idb.databases.has(`waffle-diskfs-${id}`)).toBe(true);
+  expect(slotsOf(id)).toEqual(["deleting", "deleting"]);
+});
+
+test("create resolves with its published workspace when the sweep's scan throws", async () => {
+  const info = {
+    id: crypto.randomUUID(),
+    name: "published",
+    backend: "indexeddb",
+    format: "waffle-diskfs-v1",
+    retention: "unknown",
+    metadata: {},
+    metadataVersion: 1,
+  } as const;
+  let scans = 0;
+  const api = createWorkspacesApi({
+    catalog: {
+      createRecord: async () => info,
+      listRecords() {
+        scans++;
+        throw new VfsErrnoError(Errno.EIO, "The catalog scan threw");
+      },
+    } as unknown as WorkspaceCatalogStore,
+    leaseProvider: { acquire: () => Promise.reject(new Error("No lease in this test")) },
+    removalBackend: { openExclusiveExisting: () => Promise.reject(new Error("No removal")) },
+  });
+
+  expect(await api.create({ name: "published" })).toEqual(info);
+  expect(scans).toBe(1);
+});
+
+test("failed import cleanup and a concurrent sweep delete the draft once and never restore its row", async () => {
+  const api = createBrowserWorkspacesApi();
+  let draftId: string | undefined;
+  let deletes = 0;
+  let sweepAsked = 0;
+  // The sweep's lock request arrives while the cleanup holds the lock, so it is granted the
+  // moment the cleanup's failed removal lets go.
+  const request = locks.request.bind(locks);
+  locks.request = (name, options, callback) => {
+    if (!draftId || name !== `waffle-diskfs-lock-${draftId}` || !options.ifAvailable) {
+      return request(name, options, callback);
+    }
+    sweepAsked++;
+    return request(name, { mode: "exclusive" }, callback);
+  };
+  idb.onDelete = (name, request, finish) => {
+    if (!name.startsWith("waffle-diskfs-")) return finish();
+    draftId ??= name.slice("waffle-diskfs-".length);
+    deletes++;
+    if (deletes > 1) return finish();
+    // The draft's first native delete fails before it queues, once a list's sweep is waiting.
+    void (async () => {
+      void api.list();
+      await until(() => sweepAsked === 1);
+      request.error = new DOMException("Native delete failed", "UnknownError");
+      request.onerror?.();
+    })();
+  };
+
+  const garbage = new Blob([new Uint8Array([1, 2, 3, 4])]).stream();
+  await rejection(api.import(garbage, { name: "raced-draft" }));
+  await until(() => !locks.held(`waffle-diskfs-lock-${draftId}`));
+  expect(sweepAsked).toBe(1);
+  expect(deletes).toBe(2);
+  expect(idb.databases.has(`waffle-diskfs-${draftId}`)).toBe(false);
+  expect(idb.databases.get(CATALOG)?.row("workspaces", draftId!)).toBeUndefined();
+  expect(locks.held(`waffle-diskfs-lock-${draftId}`)).toBe(false);
 });

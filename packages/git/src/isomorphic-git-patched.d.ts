@@ -1,0 +1,43 @@
+// The functions Waffle's patch adds to upstream's entries; see `scripts/patch-git-source.ts`.
+import "isomorphic-git";
+import type { GitConfigManager as ConfigManager } from "isomorphic-git/managers";
+
+declare module "isomorphic-git" {
+  /** One `packed-refs` record and its byte range in the sorted file. */
+  export interface PackedRefRecord {
+    readonly name: string;
+    readonly oid: string;
+    readonly peeled: string | undefined;
+    /** The name fails the ref format but is safe, so native keeps it and no lookup finds it. */
+    readonly broken: boolean;
+    readonly start: number;
+    readonly end: number;
+  }
+  /** `packed-refs` read as native `refs/packed-backend.c` reads it; methods throw where native dies. */
+  export interface PackedRefs {
+    /** The object a full ref name holds, found by native's binary search. */
+    get(name: string): string | undefined;
+    has(name: string): boolean;
+    /** The records under a prefix, as native iteration reads them. */
+    list(prefix: string, includeBroken?: boolean): PackedRefRecord[];
+    /** The file without the named records, as native writes it, or null when none is there. */
+    without(names: readonly string[]): Uint8Array | null;
+  }
+  export function readPackedRefs(bytes: Uint8Array | null | undefined, path: string): PackedRefs;
+  /** Native `check_refname_format` with `REFNAME_ALLOW_ONELEVEL`. */
+  export function checkRefnameFormat(name: string): boolean;
+  /** Native `files_read_raw_ref`: a loose ref's contents, `undefined` when packed-refs decides,
+   * or `""` for a broken one. */
+  export function readLooseRef(
+    promises: GitFilesystem["promises"],
+    gitdir: string,
+    ref: string,
+  ): Promise<string | undefined>;
+  /** Upstream's config reader and writer, which the core entry already bundles. */
+  export const GitConfigManager: typeof ConfigManager;
+}
+
+declare module "isomorphic-git/managers" {
+  /** The tree parser's reserved-name rule, which the patched managers entry exports. */
+  export function isReservedEntryName(name: string): boolean;
+}
