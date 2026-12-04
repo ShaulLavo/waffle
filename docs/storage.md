@@ -63,6 +63,12 @@ Once the sweep holds `id`'s lock, the first `remove(id)` returns that removal's 
 honoring its own `timeoutMs`, and any other caller fails `EBUSY` until it settles. A sweep refused
 the lock leaves `remove(id)` to try the removal itself, unless its `signal` aborted meanwhile.
 
+`remove` and the sweep never delete a volume that a newer Waffle wrote. Under the lock, a browser
+workspace whose IndexedDB control record names a newer schema fails with `UNSUPPORTED_FORMAT`
+before anything changes, and its tombstone stays pending for a build that can read it. A malformed
+control record counts as damage to a version 1 volume, as it does when opening one, so the removal
+goes ahead.
+
 ## Consenting to a takeover
 
 An owner can ask to be consulted before it loses its workspace. Pass `onReleaseRequest` in
