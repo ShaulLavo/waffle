@@ -1,7 +1,7 @@
 /// <reference path="./isomorphic-git-patched.d.ts" />
 import * as git from "#isomorphic-git";
 import { checkRefnameFormat, readLooseRef, readPackedRefs, type PackedRefs } from "#isomorphic-git";
-import { GitShallowManager } from "#isomorphic-git/managers";
+import { GitConfigManager, GitShallowManager } from "#isomorphic-git/managers";
 import { FileSystem } from "#isomorphic-git/models";
 import { GitFailure, type GitContext } from "./git-context";
 import { createHeld, warn, withLockFile } from "./git-index";
@@ -477,7 +477,7 @@ export async function trackingRefs(context: GitContext, name: string) {
   const branch = `refs/heads/${name}`;
   if (!isRefName(branch)) return [];
   const found: { remote: string; ref: string; oid: string }[] = [];
-  for (const { remote } of await git.listRemotes(context)) {
+  for (const remote of (await remotes(context)).keys()) {
     // Native `query_refspecs` takes the first refspec that maps the branch.
     const ref = await remoteTracking(context, remote, branch);
     const oid = ref && (await exactRef(context, ref));
@@ -488,7 +488,8 @@ export async function trackingRefs(context: GitContext, name: string) {
 
 /**
  * The remote-tracking ref a remote's first matching fetch refspec maps `ref` to, as native
- * `remote_find_tracking` finds it; undefined when none maps it or a negative refspec excludes it.
+ * `remote_find_tracking` finds it; undefined when none maps it or a negative refspec excludes it,
+ * and `""` when the first match has an empty destination, which names no ref.
  */
 export async function remoteTracking(context: GitContext, remote: string, ref: string) {
   const specs = await fetchRefspecs(context, remote);
@@ -520,7 +521,8 @@ function parseRefspec(text: string): Refspec {
     ? colon < 0 && validNegative(source, pattern)
     : validFetch(source, destination, pattern);
   if (!valid) throw new GitFailure(`invalid refspec '${text}'`, 128);
-  return { negative, source, destination: destination || undefined, pattern };
+  // An empty destination still matches first, as native's `query_refspecs` keeps `""`.
+  return { negative, source, destination, pattern };
 }
 
 /** Native's negative refspec: one side, not empty, not an object ID, a valid ref or pattern. */
@@ -550,12 +552,92 @@ function refspecName(name: string, pattern: boolean) {
  * any branch's upstream: an invalid one ends the command.
  */
 export async function checkFetchRefspecs(context: GitContext) {
-  for (const { remote } of await git.listRemotes(context)) await fetchRefspecs(context, remote);
+  await remotes(context);
 }
 
 async function fetchRefspecs(context: GitContext, remote: string) {
-  const values: unknown[] = await git.getConfigAll({ ...context, path: `remote.${remote}.fetch` });
-  return values.map((value) => parseRefspec(String(value)));
+  return (await remotes(context)).get(remote) ?? [];
+}
+
+/** Each command's remotes, read once, so native's warnings print once. */
+const remoteConfigs = new WeakMap<object, Promise<ReadonlyMap<string, readonly Refspec[]>>>();
+
+function remotes(context: GitContext) {
+  let read = remoteConfigs.get(context.cache);
+  if (!read) remoteConfigs.set(context.cache, (read = readRemotes(context)));
+  return read;
+}
+
+/**
+ * Every remote and its fetch refspecs, in the order native `read_config` meets them in the config
+ * file (`handle_config` in `remote.c`). A key under `[remote "<name>"]` or the older
+ * `[remote.<name>]` names a remote; `[remote]` names none, and a name starting with `/` is
+ * skipped with a warning. A `fetch` without a value, or a refspec native refuses, ends the
+ * command at that line.
+ */
+async function readRemotes(context: GitContext) {
+  const found = new Map<string, Refspec[]>();
+  for (const entry of await configLines(context)) {
+    const name = remoteName(entry);
+    if (name === undefined || entry.name === null) continue;
+    const key = entry.name.toLowerCase();
+    if (name.startsWith("/")) {
+      const text = `warning: config remote shorthand cannot begin with '/': ${name}.${key}\n`;
+      await warn(context, text);
+      continue;
+    }
+    const specs = found.get(name) ?? [];
+    found.set(name, specs);
+    if (key !== "fetch") continue;
+    if (typeof entry.value !== "string") {
+      const key = `remote.${name}.fetch`;
+      await badConfigVariable(context, key, entry.line, `missing value for '${key}'`);
+    }
+    specs.push(parseRefspec(String(entry.value)));
+  }
+  return found;
+}
+
+/** A parsed config line, as upstream's `GitConfig` keeps it; a key without `=` has `true`. */
+export interface ConfigLine {
+  readonly section: string | null;
+  /** Undefined under a section line without one, null before any section line. */
+  readonly subsection: string | null | undefined;
+  readonly name: string | null;
+  readonly value: string | true | null;
+  /** The line's number in the file, from 1. */
+  readonly line: number;
+}
+
+/** Every line of the repository's config file, in order, as upstream's parser reads it. */
+export async function configLines(context: GitContext): Promise<readonly ConfigLine[]> {
+  const fs = new FileSystem(context.fs);
+  const config = await GitConfigManager.get({ fs, gitdir: context.gitdir });
+  const lines: readonly Omit<ConfigLine, "line">[] = config.parsedConfig;
+  return lines.map((entry, index) => ({ ...entry, line: index + 1 }));
+}
+
+/** The remote a config key belongs to: `[remote "<name>"]`, or `[remote.<name>]` lowercased. */
+function remoteName({ section, subsection }: ConfigLine) {
+  const lower = section?.toLowerCase();
+  if (typeof subsection === "string") return lower === "remote" ? subsection : undefined;
+  return lower?.startsWith("remote.") ? lower.slice("remote.".length) : undefined;
+}
+
+/**
+ * A config callback's `error()`, which native's config reader turns into a fatal error naming
+ * the file and line it was reading.
+ */
+export async function badConfigVariable(
+  context: GitContext,
+  key: string,
+  line: number,
+  error: string,
+): Promise<never> {
+  await warn(context, `error: ${error}\n`);
+  const local = context.gitdir === `${context.dir}/.git`;
+  const file = local ? ".git/config" : `${context.gitdir}/config`;
+  throw new GitFailure(`bad config variable '${key}' in file '${file}' at line ${line}`, 128);
 }
 
 /** Map a source ref through one positive refspec, as native `refspec_find_match` does. */

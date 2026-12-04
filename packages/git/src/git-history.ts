@@ -19,7 +19,6 @@ import * as git from "#isomorphic-git";
 import { GitConfigManager } from "#isomorphic-git";
 import { FileSystem } from "#isomorphic-git/models";
 import {
-  absolute,
   advice,
   arity,
   clean,
@@ -226,15 +225,20 @@ async function mergedBranch(context: GitContext, name: string, oid: string, head
 /**
  * Native reads `info/grafts` (or `GIT_GRAFT_FILE`) as replacement parents for every ancestry
  * check. Waffle's ancestry walk does not, so the merge check refuses rather than guess; `-D`
- * deletes without it.
+ * deletes without it. Native opens a relative `GIT_GRAFT_FILE` from the work tree's top, where
+ * setup moved it, and the filesystem resolves its `..` after any symbolic link before it.
  */
 async function refuseGrafts(context: GitContext) {
   const configured = context.invocation.env?.GIT_GRAFT_FILE;
-  const path = configured
-    ? absolute(context.invocation.cwd, configured)
-    : `${context.gitdir}/info/grafts`;
+  const path = configured ? fromTop(context.dir, configured) : `${context.gitdir}/info/grafts`;
   if (!(await exists(context.fs, path))) return;
   throw new GitFailure("Waffle does not read grafts; delete with -D instead", 129);
+}
+
+/** `path` as a process at `top` opens it: joined, never collapsed. */
+function fromTop(top: string, path: string) {
+  if (path.startsWith("/")) return path;
+  return `${top === "/" ? "" : top}/${path}`;
 }
 
 /**
@@ -294,8 +298,9 @@ async function upstreamCommit(context: GitContext, name: string) {
   const merges: unknown[] = await git.getConfigAll({ ...context, path: `branch.${name}.merge` });
   const merge = merges[0];
   if (typeof remote !== "string" || typeof merge !== "string") return undefined;
+  // An empty mapping names no ref, so native checks the branch against HEAD.
   const ref = await upstreamRef(context, remote, merge);
-  const resolved = ref === undefined ? undefined : await followRef(context, ref);
+  const resolved = ref ? await followRef(context, ref) : undefined;
   if (resolved?.oid === undefined) return undefined;
   const commit = await commitOf(context, resolved.oid);
   return commit === undefined ? undefined : { ref: resolved.ref, commit };

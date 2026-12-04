@@ -51,7 +51,7 @@
       "Read a config variable with no '=' as boolean true",
       "Read .git/shallow in native fgets records and refuse one without an object ID",
       "Stop isDescendent at a commit listed in .git/shallow before comparing its parents, as native grafts it",
-      "Check pack indexes as native load_idx does: skip one it refuses in every packed lookup and refuse a version 1 index",
+      "Check pack indexes as native add_packed_git, open_pack_index and load_idx do: skip an index without a regular pack, one that cannot be opened, or one load_idx refuses in every packed lookup, and refuse a version 1 index beside its pack",
       "Export packIndexObjects, an index's sorted object IDs through the command's pack index cache"
     ],
     "licenseSha256": "b916888fb16893c3a1df138543f994b96bb6892d74b6777c3a080d9cd2520c48"

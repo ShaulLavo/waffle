@@ -1150,14 +1150,26 @@ const historyHunks: SourceHunk[] = [
     pristine: `  const idx = await fs.read(filename);
   return GitPackIndex.fromIdx({ idx, getExternalRefDelta })
 }`,
-    patched: `  const idx = await fs.read(filename);
-  // Waffle: native load_idx. A pack whose index cannot be read or fails native's checks is
-  // skipped, as native skips it; a valid version 1 index, which upstream cannot parse, is
-  // refused rather than skipped, so no lookup misses the objects it lists.
+    patched: `  // Waffle: native add_packed_git takes an index only beside a regular .pack file,
+  // and open_pack_index skips a pack whose index it cannot open, whatever the error.
+  if (!(await isPackFile(fs, filename.replace(/\\.idx$/, '.pack')))) return undefined
+  const idx = await fs.read(filename).catch(() => null);
+  // Waffle: native load_idx. A pack whose index fails native's checks is skipped, as native
+  // skips it; a valid version 1 index, which upstream cannot parse, is refused rather than
+  // skipped, so no lookup misses the objects it lists.
   const version = idx ? packIndexVersion(idx) : 0;
   if (version === 0) return undefined
   if (version === 1) throw new Error(\`Waffle cannot read version 1 pack index \${filename}\`)
   return GitPackIndex.fromIdx({ idx, getExternalRefDelta })
+}
+
+// Waffle: whether a path is a regular file once links are followed, as native's stat checks.
+async function isPackFile(fs, path) {
+  try {
+    return (await fs._stat(path)).isFile()
+  } catch {
+    return false
+  }
 }
 
 // Waffle: native load_idx's checks on a pack index for SHA-1: 1 or 2 for an index it reads, 0

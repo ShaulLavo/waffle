@@ -1,30 +1,44 @@
-import * as git from "#isomorphic-git";
 import { packIndexObjects } from "#isomorphic-git";
 import { GitFailure, type GitContext } from "./git-context";
+import { badConfigVariable, configLines, type ConfigLine } from "./git-refs";
 
 /** An abbreviation length, or `auto` for native's length from the repository's size. */
 export type AbbrevLength = number | "auto";
 
 /**
- * `core.abbrev` as native `git_default_core_config` reads it: unset or `auto` is automatic,
- * false or empty is a full object ID, and anything else is a config integer of at least 4. A
- * length beyond 40 prints full object IDs. An invalid value ends the command with exit 128.
+ * `core.abbrev` as native `git_default_core_config` reads it, once per assignment in file order,
+ * so an invalid one ends the command with exit 128 even when a later one is valid; the last
+ * one wins. Unset or `auto` is automatic, false or empty is a full object ID, and anything else
+ * is a config integer of at least 4. A length beyond 40 prints full object IDs.
  */
 export async function abbrevSetting(context: GitContext): Promise<AbbrevLength> {
-  const value: unknown = await git.getConfig({ ...context, path: "core.abbrev" });
-  if (value === undefined) return "auto";
-  if (value === true) throw new GitFailure("missing value for 'core.abbrev'", 128);
-  if (value === false) return 40;
-  const text = String(value);
-  if (/^auto$/iu.test(text)) return "auto";
-  if (/^(?:|false|no|off)$/iu.test(text)) return 40;
-  const length = configInt(text);
-  if (length < 4) throw new GitFailure(`abbrev length out of range: ${length}`, 128);
-  return Math.min(length, 40);
+  let setting: AbbrevLength = "auto";
+  for (const entry of await configLines(context))
+    if (isCoreAbbrev(entry)) setting = await abbrevValue(context, entry);
+  return setting;
 }
 
-/** Native `git_parse_signed` for an `int`: a C integer (`0x` hex, `0` octal) and a k/m/g unit. */
-const C_INTEGER = /^[\t\n\v\f\r ]*([+-]?)(0[xX][\da-fA-F]+|0[0-7]*|[1-9]\d*)(.*)$/su;
+function isCoreAbbrev({ section, subsection, name }: ConfigLine) {
+  if (subsection != null) return false;
+  return section?.toLowerCase() === "core" && name?.toLowerCase() === "abbrev";
+}
+
+async function abbrevValue(context: GitContext, entry: ConfigLine): Promise<AbbrevLength> {
+  const { value, line } = entry;
+  if (typeof value !== "string")
+    return badConfigVariable(context, "core.abbrev", line, "missing value for 'core.abbrev'");
+  if (/^auto$/iu.test(value)) return "auto";
+  if (/^(?:|false|no|off)$/iu.test(value)) return 40;
+  const length = configInt(value);
+  if (length >= 4) return Math.min(length, 40);
+  return badConfigVariable(context, "core.abbrev", line, `abbrev length out of range: ${length}`);
+}
+
+/**
+ * Native `git_parse_signed` for an `int`: a C integer (`0x` hex, `0b` binary, as glibc's C23
+ * `strtoimax` reads it on the Linux build, `0` octal) and a k/m/g unit.
+ */
+const C_INTEGER = /^[\t\n\v\f\r ]*([+-]?)(0[xX][\da-fA-F]+|0[bB][01]+|0[0-7]*|[1-9]\d*)(.*)$/su;
 const UNITS = new Map([
   ["", 1],
   ["k", 1024],
@@ -37,13 +51,16 @@ function configInt(text: string) {
   const [, sign = "", digits = "", unit = ""] = C_INTEGER.exec(text) ?? [];
   const factor = UNITS.get(unit.toLowerCase());
   if (digits === "" || factor === undefined) throw badNumber(text, "invalid unit");
-  const value = Number.parseInt(digits, radix(digits)) * factor * (sign === "-" ? -1 : 1);
+  const base = radix(digits);
+  const magnitude = Number.parseInt(base === 2 ? digits.slice(2) : digits, base);
+  const value = magnitude * factor * (sign === "-" ? -1 : 1);
   if (value > INT_MAX || value < -INT_MAX - 1) throw badNumber(text, "out of range");
   return value;
 }
 
 function radix(digits: string) {
   if (/^0[xX]/u.test(digits)) return 16;
+  if (/^0[bB]/u.test(digits)) return 2;
   return digits.startsWith("0") ? 8 : 10;
 }
 
@@ -66,6 +83,8 @@ export function abbreviator(context: GitContext): Abbreviate {
   const fanouts = new Map<string, Promise<readonly string[]>>();
   let packs: Promise<Packs> | undefined;
   return async (oid, length) => {
+    // A full object ID names itself, so native reads no index for it.
+    if (length !== "auto" && length >= 40) return oid;
     packs ??= packIndexes(context);
     const minimum = length === "auto" ? automaticLength(await packs) : length;
     if (minimum >= 40) return oid;
@@ -121,8 +140,9 @@ async function objectsUnder(
   byte: string,
   packs: Promise<Packs>,
 ): Promise<readonly string[]> {
-  const loose = await looseObjects(context, byte);
-  const packed = (await packs).indexes.flatMap((ids) => byteRange(ids, byte));
+  // Awaited together, so a failure in either reaches the caller and neither is left unhandled.
+  const [loose, { indexes }] = await Promise.all([looseObjects(context, byte), packs]);
+  const packed = indexes.flatMap((ids) => byteRange(ids, byte));
   const sorted = loose.concat(packed).sort();
   return sorted.filter((oid, index) => oid !== sorted[index - 1]);
 }

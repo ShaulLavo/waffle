@@ -2,12 +2,17 @@ import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
+  appendFileSync,
+  chmodSync,
   cpSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -277,6 +282,40 @@ test("branch -d of a branch a negative pattern excludes from an exact mapping ch
   ));
 
 /**
+ * Native `query_refspecs` takes the first refspec that maps the merge ref, and an empty
+ * destination maps it to "", which names no ref, so the branch is checked against HEAD. The
+ * wildcard after it would map it to `origin/side`, which contains the branch.
+ */
+test("branch -d with an empty fetch destination first checks HEAD, as native Git does", () =>
+  compare(["branch", "-d", "unmerged"], (dir) =>
+    origin(dir, "refs/heads/side:", "+refs/heads/*:refs/remotes/origin/*"),
+  ));
+
+/**
+ * Native `read_config` meets the remote keys in file order: a `fetch` without a value or a
+ * refspec it refuses ends the command, `[remote.<name>]` names a remote as `[remote "<name>"]`
+ * does, a name starting with `/` is skipped with a warning per key, and `[remote]` names none.
+ */
+for (const [label, text, stderr] of [
+  // Waffle words a fatal error `git: ...`, not native's `fatal: ...`.
+  ["a fetch without a value", '[remote "other"]\n\turl = x\n\tfetch\n', false],
+  ["an invalid refspec under [remote.other]", "[remote.other]\n\tfetch = ^\n", false],
+  [
+    "an invalid refspec under a remote named /other",
+    '[remote "/other"]\n\turl = x\n\tfetch = ^\n',
+    true,
+  ],
+  ["an invalid refspec under [remote]", "[remote]\n\tfetch = ^\n", true],
+] as const)
+  test(`branch -d with ${label} in the config matches native Git`, () =>
+    compare(
+      ["branch", "-d", "merged"],
+      (dir) => appendFileSync(join(dir, ".git/config"), text),
+      undefined,
+      { stderr },
+    ));
+
+/**
  * Native skips a pack whose index it cannot read while it looks for a unique abbreviation, and
  * describes the branch before it changes anything.
  */
@@ -403,6 +442,34 @@ test("branch -d refuses while info/grafts exists and keeps the branch", async ()
   }
 });
 
+/**
+ * Native opens a relative `GIT_GRAFT_FILE` from the work tree's top, and the filesystem resolves
+ * `link/..` to the link target's parent, `a`, where the grafts are. Collapsed lexically, or taken
+ * from the subdirectory the command runs in, the path names no file. Native keeps the branch and
+ * exits 1 (checked when this case was written); Waffle refuses with 129.
+ */
+test("branch -d finds a relative GIT_GRAFT_FILE from the top through a symbolic link", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "waffle-git-branch-delete-"));
+  try {
+    fixture(dir);
+    grafted(dir);
+    mkdirSync(join(dir, "a/b"), { recursive: true });
+    symlinkSync("a/b", join(dir, "link"));
+    renameSync(join(dir, ".git/info/grafts"), join(dir, "a/grafts"));
+    const env = Object.assign({}, environment, { GIT_GRAFT_FILE: "link/../grafts" });
+    const before = state(dir, ["refs/heads/unmerged"]);
+    const result = await captureGit((invocation) => runGit(nodeGitFilesystem, invocation), {
+      argv: ["branch", "-d", "unmerged"],
+      cwd: join(dir, "a/b"),
+      env,
+    });
+    assert.equal(result.status, 129, result.stderr);
+    assert.deepEqual(state(dir, ["refs/heads/unmerged"]), before);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 /** Native also hints that grafts are deprecated, which Waffle does not print. */
 test("branch -D deletes while info/grafts exists, as native Git does", () =>
   compare(["branch", "-D", "unmerged"], grafted, undefined, { stderr: false }));
@@ -411,11 +478,12 @@ test("branch -D deletes while info/grafts exists, as native Git does", () =>
  * `core.abbrev` as native reads it: automatic when `auto`, full IDs at 40 and beyond, a C integer
  * with a unit, and exit 128 before deleting for a length below 4 or a bad number.
  */
-for (const abbrev of ["auto", "AUTO", "41", "40", "4", "0x10", " 12", "1k", "", "off"])
+const validAbbrevs = ["auto", "AUTO", "41", "40", "4", "0x10", " 12", "1k", "", "off", "0b100", "0b1k"];
+for (const abbrev of validAbbrevs)
   test(`branch -d reports the commit abbreviated to core.abbrev='${abbrev}'`, () =>
     compare(["branch", "-d", "merged"], (dir) => git(dir, "config", "core.abbrev", abbrev)));
 
-for (const abbrev of ["3", "-1", "0", "true", "12x", "08", "99999999999"])
+for (const abbrev of ["3", "-1", "0", "true", "12x", "08", "99999999999", "0b", "0b12", "-0b101"])
   test(`branch -d with core.abbrev='${abbrev}' exits 128 and keeps the branch`, () =>
     compare(
       ["branch", "-d", "merged"],
@@ -423,6 +491,25 @@ for (const abbrev of ["3", "-1", "0", "true", "12x", "08", "99999999999"])
       undefined,
       { stderr: false },
     ));
+
+/** Native checks each assignment as it reads it, so an invalid one fails before a later one. */
+test("branch -d with core.abbrev=3 before core.abbrev=12 exits 128 and keeps the branch", () =>
+  compare(
+    ["branch", "-d", "merged"],
+    (dir) => {
+      git(dir, "config", "core.abbrev", "3");
+      git(dir, "config", "--add", "core.abbrev", "12");
+    },
+    undefined,
+    { stderr: false },
+  ));
+
+/** The last assignment wins. */
+test("branch -d with core.abbrev=12 then core.abbrev=auto reports the automatic length", () =>
+  compare(["branch", "-d", "merged"], (dir) => {
+    git(dir, "config", "core.abbrev", "12");
+    git(dir, "config", "--add", "core.abbrev", "auto");
+  }));
 
 /** Native's automatic length grows to 8 digits once the packs hold 16384 objects. */
 test("branch -d abbreviates to 8 digits with 16384 packed objects, as native auto does", () =>
@@ -505,6 +592,62 @@ test("rev-parse --verify of a prefix a version 1 pack shares does not resolve", 
   }
 });
 
+/** With full object IDs native reads no pack index, so the version 1 index is never read. */
+test("branch -D with core.abbrev=40 and a version 1 pack deletes as native Git does", () =>
+  compare(["branch", "-D", "merged"], (dir) => {
+    versionOnePack(dir);
+    git(dir, "config", "core.abbrev", "40");
+  }));
+
+/** Native registers a pack index only beside its `.pack`, so this one is never read. */
+test("branch -d ignores a version 1 pack index without its pack, as native Git does", () =>
+  compare(["branch", "-d", "merged"], (dir) => {
+    versionOnePack(dir);
+    const pack = readdirSync(join(dir, ".git/objects/pack")).find((name) => name.endsWith(".pack"));
+    rmSync(join(dir, ".git/objects/pack", pack!));
+  }));
+
+/**
+ * Native skips a pack whose index it cannot open, whatever the error. The pack holds only an
+ * unrelated blob, so neither engine needs it. Each engine gets its own fixture, because a copy
+ * cannot read the index either; the fixed dates make the two identical.
+ */
+test("branch -d skips a pack index it cannot open, as native Git does", async () => {
+  const scratch = mkdtempSync(join(tmpdir(), "waffle-git-branch-delete-"));
+  const indexes: string[] = [];
+  try {
+    const run = async (engine: "native" | "waffle") => {
+      const dir = join(scratch, engine);
+      mkdirSync(dir);
+      fixture(dir);
+      const blob = execFileSync("git", ["-C", dir, "hash-object", "-w", "--stdin"], {
+        env: environment,
+        input: "packed\n",
+        encoding: "utf8",
+      });
+      execFileSync("git", ["-C", dir, "pack-objects", "-q", ".git/objects/pack/pack"], {
+        env: environment,
+        input: blob,
+      });
+      const pack = join(dir, ".git/objects/pack");
+      const index = join(pack, readdirSync(pack).find((name) => name.endsWith(".idx"))!);
+      indexes.push(index);
+      chmodSync(index, 0);
+      const argv = ["branch", "-d", "merged"];
+      if (engine === "waffle") return waffleIn(dir, argv, ["refs/heads/merged"]);
+      const native = spawnSync("git", argv, { cwd: dir, env: environment, encoding: "utf8" });
+      const { status, stdout, stderr } = native;
+      return { status, stdout, stderr, ...state(dir, ["refs/heads/merged"]) };
+    };
+    const native = await run("native");
+    assert.equal(native.status, 0, native.stderr);
+    assert.deepEqual(await run("waffle"), native);
+  } finally {
+    for (const index of indexes) chmodSync(index, 0o444);
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
 /**
  * A truncated index that sorts before a healthy pack is skipped by every lookup, so reading the
  * packed commits still works, as native's skip of an index it refuses does.
@@ -514,7 +657,9 @@ test("branch -d with a truncated pack index before a healthy pack deletes as nat
     ["branch", "-d", "merged"],
     (dir) => {
       git(dir, "repack", "-q", "-a", "-d");
+      // Native reads an index only beside its pack, so the truncated one gets a pack too.
       writeFileSync(join(dir, `.git/objects/pack/pack-${"0".repeat(40)}.idx`), "truncated");
+      writeFileSync(join(dir, `.git/objects/pack/pack-${"0".repeat(40)}.pack`), "truncated");
     },
     undefined,
     { stderr: false },
