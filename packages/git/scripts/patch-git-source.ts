@@ -810,7 +810,7 @@ exports.isReservedEntryName = isReservedEntryName;`,
     // Waffle reads packed-refs, checks ref names and edits config with the core entry's copies,
     // so the managers entry's copies, which only its GitRefManager uses, drop out of the bundle.
     pristine: `writeRef, writeTag, writeTree };`,
-    patched: `writeRef, writeTag, writeTree, GitConfigManager, checkRefnameFormat, readLooseRef, readPackedRefs };`,
+    patched: `writeRef, writeTag, writeTree, GitConfigManager, checkRefnameFormat, readLooseRef, readPackedRefs, packIndexObjects };`,
     only: ["index.js"],
   },
   {
@@ -819,7 +819,8 @@ exports.isReservedEntryName = isReservedEntryName;`,
 exports.GitConfigManager = GitConfigManager;
 exports.checkRefnameFormat = checkRefnameFormat;
 exports.readLooseRef = readLooseRef;
-exports.readPackedRefs = readPackedRefs;`,
+exports.readPackedRefs = readPackedRefs;
+exports.packIndexObjects = packIndexObjects;`,
     only: ["index.cjs"],
   },
   {
@@ -1146,21 +1147,75 @@ const historyHunks: SourceHunk[] = [
     core: true,
   },
   {
-    pristine: `    const p = await readPackIndex({
-      fs,
-      cache,
-      filename: indexFile,
-      getExternalRefDelta,
-    });
+    pristine: `  const idx = await fs.read(filename);
+  return GitPackIndex.fromIdx({ idx, getExternalRefDelta })
+}`,
+    patched: `  const idx = await fs.read(filename);
+  // Waffle: native load_idx. A pack whose index cannot be read or fails native's checks is
+  // skipped, as native skips it; a valid version 1 index, which upstream cannot parse, is
+  // refused rather than skipped, so no lookup misses the objects it lists.
+  const version = idx ? packIndexVersion(idx) : 0;
+  if (version === 0) return undefined
+  if (version === 1) throw new Error(\`Waffle cannot read version 1 pack index \${filename}\`)
+  return GitPackIndex.fromIdx({ idx, getExternalRefDelta })
+}
+
+// Waffle: native load_idx's checks on a pack index for SHA-1: 1 or 2 for an index it reads, 0
+// for one it refuses (too small, an unknown version, a decreasing fan-out table, a wrong size).
+function packIndexVersion(idx) {
+  const view = new DataView(idx.buffer, idx.byteOffset, idx.byteLength);
+  if (idx.byteLength < 4 * 256 + 40) return 0
+  const versioned = view.getUint32(0) === 0xff744f63;
+  if (versioned && view.getUint32(4) !== 2) return 0
+  const fanout = versioned ? 8 : 0;
+  let count = 0;
+  for (let byte = 0; byte < 256; byte++) {
+    const next = view.getUint32(fanout + 4 * byte);
+    if (next < count) return 0
+    count = next;
+  }
+  if (!versioned) return idx.byteLength === 4 * 256 + 40 + count * 24 ? 1 : 0
+  const least = 8 + 4 * 256 + 40 + count * 28;
+  const most = least + Math.max(count - 1, 0) * 8;
+  return idx.byteLength >= least && idx.byteLength <= most ? 2 : 0
+}
+
+// Waffle: the sorted object IDs a pack index lists, read through the command's pack index cache,
+// or undefined when native refuses the index.
+async function packIndexObjects(fs, cache, filename) {
+  const p = await readPackIndex({ fs: new FileSystem(fs), cache, filename });
+  return p ? p.hashes : undefined
+}`,
+  },
+  {
+    pristine: `    if (p.error) throw new InternalError(p.error)
+    // If the packfile DOES have the oid we're looking for...
+    if (p.offsets.has(oid)) {
+      // Derive the .pack path from the .idx path`,
+    patched: `    // Waffle: a pack whose index native refuses is skipped.
+    if (!p) continue
     if (p.error) throw new InternalError(p.error)
+    // If the packfile DOES have the oid we're looking for...
+    if (p.offsets.has(oid)) {
+      // Derive the .pack path from the .idx path`,
+  },
+  {
+    pristine: `    if (p.error) throw new InternalError(p.error)
+    // If the packfile DOES have the oid we're looking for...
+    if (p.offsets.has(oid)) {
+      return true`,
+    patched: `    // Waffle: a pack whose index native refuses is skipped.
+    if (!p) continue
+    if (p.error) throw new InternalError(p.error)
+    // If the packfile DOES have the oid we're looking for...
+    if (p.offsets.has(oid)) {
+      return true`,
+    core: true,
+  },
+  {
+    pristine: `    if (p.error) throw new InternalError(p.error)
     // Search through the list of oids in the packfile`,
-    patched: `    // Waffle: like native, skip a pack whose index cannot be read.
-    const p = await readPackIndex({
-      fs,
-      cache,
-      filename: indexFile,
-      getExternalRefDelta,
-    }).catch(() => undefined);
+    patched: `    // Waffle: a pack whose index native refuses is skipped.
     if (!p) continue
     if (p.error) throw new InternalError(p.error)
     // Search through the list of oids in the packfile`,

@@ -370,44 +370,6 @@ async function prefixObjects(context: GitContext, prefix: string): Promise<strin
   }
 }
 
-/**
- * The abbreviation length native `DEFAULT_ABBREV` gives: `core.abbrev`, or `no` for full object
- * IDs. Unset, native's automatic length is 7 below 16384 objects; Waffle uses 7.
- */
-export async function defaultAbbrev(context: GitContext): Promise<number> {
-  const value: unknown = await git.getConfig({ ...context, path: "core.abbrev" });
-  if (value === undefined) return 7;
-  if (typeof value !== "string") throw unsupportedAbbrev();
-  if (/^(?:no|false|off)$/iu.test(value)) return 40;
-  const length = /^\d+$/u.test(value) ? Number(value) : 0;
-  if (length < 4 || length > 40) throw unsupportedAbbrev();
-  return length;
-}
-
-function unsupportedAbbrev() {
-  return new GitFailure("Waffle supports only numeric core.abbrev (4..40) or no", 129);
-}
-
-/** The shortest prefix of `oid`, at least `minimum` long, that names only it, as native
- * `repo_find_unique_abbrev` finds it. */
-export async function shorten(context: GitContext, oid: string, minimum: number): Promise<string> {
-  for (let length = minimum; length < 40; length++) {
-    const prefix = oid.slice(0, length);
-    if (await isUniquePrefix(context, oid, prefix)) return prefix;
-  }
-  return oid;
-}
-
-async function isUniquePrefix(context: GitContext, oid: string, prefix: string): Promise<boolean> {
-  try {
-    return (await git.expandOid({ ...context, oid: prefix })) === oid;
-  } catch (error) {
-    if (error instanceof git.Errors.NotFoundError) return true;
-    if (error instanceof git.Errors.AmbiguousError) return false;
-    throw error;
-  }
-}
-
 /** The object a unique hexadecimal prefix names, like native `get_short_oid`; an ambiguous
  * prefix is refused. */
 export async function abbreviatedObject(context: GitContext, prefix: string) {
@@ -529,8 +491,7 @@ export async function trackingRefs(context: GitContext, name: string) {
  * `remote_find_tracking` finds it; undefined when none maps it or a negative refspec excludes it.
  */
 export async function remoteTracking(context: GitContext, remote: string, ref: string) {
-  const values: unknown[] = await git.getConfigAll({ ...context, path: `remote.${remote}.fetch` });
-  const specs = values.map((value) => parseRefspec(String(value)));
+  const specs = await fetchRefspecs(context, remote);
   if (excluded(specs, ref)) return undefined;
   return specs.map((spec) => mapRefspec(spec, ref)).find((mapped) => mapped !== undefined);
 }
@@ -542,13 +503,59 @@ interface Refspec {
   readonly pattern: boolean;
 }
 
-/** One fetch refspec as native `parse_refspec` reads it: `[+]<src>[:<dst>]`, or `^<src>`. */
+/**
+ * One fetch refspec as native `parse_refspec` reads it: `[+]<src>[:<dst>]`, or `^<src>`, with a
+ * lone `@` source meaning `HEAD`. A refspec native refuses ends the command with exit 128.
+ */
 function parseRefspec(text: string): Refspec {
-  const body = text.replace(/^[+^]/u, "");
+  const force = text.startsWith("+");
+  const negative = !force && text.startsWith("^");
+  const body = force || negative ? text.slice(1) : text;
   const colon = body.lastIndexOf(":");
-  const source = colon < 0 ? body : body.slice(0, colon);
-  const destination = colon < 0 ? undefined : body.slice(colon + 1) || undefined;
-  return { negative: text.startsWith("^"), source, destination, pattern: source.includes("*") };
+  const written = colon < 0 ? body : body.slice(0, colon);
+  const destination = colon < 0 ? undefined : body.slice(colon + 1);
+  const pattern = written.includes("*");
+  const source = written === "@" ? "HEAD" : written;
+  const valid = negative
+    ? colon < 0 && validNegative(source, pattern)
+    : validFetch(source, destination, pattern);
+  if (!valid) throw new GitFailure(`invalid refspec '${text}'`, 128);
+  return { negative, source, destination: destination || undefined, pattern };
+}
+
+/** Native's negative refspec: one side, not empty, not an object ID, a valid ref or pattern. */
+function validNegative(source: string, pattern: boolean) {
+  return source !== "" && !FULL_OID.test(source) && refspecName(source, pattern);
+}
+
+/**
+ * Native's fetch refspec: both sides patterns or neither, the source empty, an object ID or a
+ * valid ref, and the destination missing, empty or a valid ref.
+ */
+function validFetch(source: string, destination: string | undefined, pattern: boolean) {
+  if (destination === undefined && pattern) return false;
+  if (destination !== undefined && destination.includes("*") !== pattern) return false;
+  const from = source === "" || FULL_OID.test(source) || refspecName(source, pattern);
+  return from && (!destination || refspecName(destination, pattern));
+}
+
+/** Native `check_refname_format` with `REFNAME_REFSPEC_PATTERN`: a pattern has one `*`. */
+function refspecName(name: string, pattern: boolean) {
+  if (!pattern) return checkRefnameFormat(name);
+  return name.split("*").length === 2 && checkRefnameFormat(name.replace("*", "x"));
+}
+
+/**
+ * Check every remote's fetch refspecs, as native `read_config` parses them all before it reads
+ * any branch's upstream: an invalid one ends the command.
+ */
+export async function checkFetchRefspecs(context: GitContext) {
+  for (const { remote } of await git.listRemotes(context)) await fetchRefspecs(context, remote);
+}
+
+async function fetchRefspecs(context: GitContext, remote: string) {
+  const values: unknown[] = await git.getConfigAll({ ...context, path: `remote.${remote}.fetch` });
+  return values.map((value) => parseRefspec(String(value)));
 }
 
 /** Map a source ref through one positive refspec, as native `refspec_find_match` does. */

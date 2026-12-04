@@ -1,17 +1,17 @@
 /// <reference path="./isomorphic-git-patched.d.ts" />
+import { abbrevSetting, abbreviator } from "./git-abbrev";
 import { clearMerge } from "./git-merge";
 import { warn, withIndexLock } from "./git-index";
 import { requireRefNames, requireSafeNames } from "./git-names";
 import {
+  checkFetchRefspecs,
   commitOf,
-  defaultAbbrev,
   deleteRef,
   exactRef,
   followRef,
   matchingRefs,
   remoteTracking,
   resolveRevision,
-  shorten,
   storedRef,
   trackingRefs,
 } from "./git-refs";
@@ -19,6 +19,7 @@ import * as git from "#isomorphic-git";
 import { GitConfigManager } from "#isomorphic-git";
 import { FileSystem } from "#isomorphic-git/models";
 import {
+  absolute,
   advice,
   arity,
   clean,
@@ -188,7 +189,7 @@ async function deleteBranch(context: GitContext, name: string, force: boolean) {
 }
 
 async function describe(context: GitContext, oid: string) {
-  return shorten(context, oid, await defaultAbbrev(context));
+  return abbreviator(context)(oid, await abbrevSetting(context));
 }
 
 async function refuse(context: GitContext, message: string) {
@@ -207,6 +208,8 @@ async function mergedBranch(context: GitContext, name: string, oid: string, head
     await noCommit(context, name, oid);
     return false;
   }
+  await checkFetchRefspecs(context);
+  await refuseGrafts(context);
   const headCommit = head === undefined ? undefined : await commitOf(context, head);
   const upstream = await upstreamCommit(context, name);
   const reference = upstream?.commit ?? headCommit;
@@ -218,6 +221,20 @@ async function mergedBranch(context: GitContext, name: string, oid: string, head
   }
   if (!merged) await notMerged(context, name);
   return merged;
+}
+
+/**
+ * Native reads `info/grafts` (or `GIT_GRAFT_FILE`) as replacement parents for every ancestry
+ * check. Waffle's ancestry walk does not, so the merge check refuses rather than guess; `-D`
+ * deletes without it.
+ */
+async function refuseGrafts(context: GitContext) {
+  const configured = context.invocation.env?.GIT_GRAFT_FILE;
+  const path = configured
+    ? absolute(context.invocation.cwd, configured)
+    : `${context.gitdir}/info/grafts`;
+  if (!(await exists(context.fs, path))) return;
+  throw new GitFailure("Waffle does not read grafts; delete with -D instead", 129);
 }
 
 /**
