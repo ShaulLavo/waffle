@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -73,7 +74,7 @@ describe.skipIf(process.env.C_THREADS_FIXTURE_PRODUCER_TESTS !== "1")("stock C p
       const cc = process.env.C_THREADS_FIXTURE_HOST_CC;
       if (!cc) throw new Error("explicit host compiler required");
       const run = budget.child("native pthreads", 90_000);
-      const source = new URL("../tests/fixtures/threads-c.c", import.meta.url).pathname;
+      const source = fileURLToPath(new URL("../tests/fixtures/threads-c.c", import.meta.url));
       const built = await run.run([cc, "-pthread", "-O2", source, "-o", native], {
         limitMs: 30_000,
       });

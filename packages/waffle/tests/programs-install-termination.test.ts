@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import { expect, test } from "bun:test";
 
 const fixture = new URL("./programs-install-termination-debt.ts", import.meta.url);
@@ -12,7 +13,7 @@ const scenarios = [
 ];
 
 async function runChild(scenario: string) {
-  const child = Bun.spawn([process.execPath, fixture.pathname, scenario], {
+  const child = Bun.spawn([process.execPath, fileURLToPath(fixture), scenario], {
     stdout: "pipe",
     stderr: "pipe",
   });

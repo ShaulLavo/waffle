@@ -1,5 +1,17 @@
 # @waffle-os/runtime
 
+## 0.0.173
+
+### Patch Changes
+
+- 3217c6b: diskfs now reclaims space automatically. A writable volume collects garbage once its storage has grown past the live data by a share of that data. It collects during quiet periods, or immediately when writes never pause, so workspace storage follows what the workspace holds instead of growing with every byte ever written.
+- f516642: Match the virtual `/etc/machine-id` using the exact path bytes, including through symlinks.
+- 1c9d1b1: A program with many filesystem watches open, such as a dev server watching a large project, now collects changes with one kernel call per saved file instead of one call per open watch. With 1,500 directory watches and three saved files, `watch_next` used to make 1,500 kernel calls; it now makes one.
+- 253536e: Page filesystem methods now keep every file name exactly. A name that starts with U+FEFF, or holds bytes that are not valid UTF-8, used to lose that detail on its way to the page, so `link` and `﻿link` (or raw `0xff` and a literal `�`) showed up under one key in `lookup()` and `listFiles()`, and a lookup of that key could return the other file. Invalid bytes now appear as escapes `\uDC80` to `\uDCFF`, the same spelling the WASI layer uses, and any listed name can be passed back to `lookup()`, `readFile()`, `move()` or `remove()`. Recursive `remove()` of a directory holding such a name no longer fails. Ordinary UTF-8 names are unchanged.
+- 17306a8: On WebKit, opening a workspace right after another tab closes it now retries OPFS lock errors for up to one second, while the closing tab's sync handles are released. After that second, a lock error fails on the first attempt instead of being retried.
+- 3e939e8: `lookup()` on a directory now gives each listed child its own modification and change time. Before, every child reported the directory's times, so a listing and a direct `lookup()` of the same file could disagree.
+- c22c5ca: Preparing from source no longer hangs for five minutes when the registry stops sending the pinned network translator: the stalled download is dropped after about ten seconds and retried. An explicit `BUN_CONFIG_HTTP_IDLE_TIMEOUT` still applies.
+
 ## 0.0.172
 
 ### Patch Changes

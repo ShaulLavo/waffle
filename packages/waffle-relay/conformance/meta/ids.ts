@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 // Row IDs exactly as the row files declare them: a child `bun test` imports every row file in list
 // mode, where `row()` records its ID instead of running. Duplicate IDs are an error.
 import { spawnSync } from "node:child_process";
@@ -5,7 +6,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { scratchRoot } from "../launcher.ts";
 
-const relay = new URL("../..", import.meta.url).pathname;
+const relay = fileURLToPath(new URL("../..", import.meta.url));
 let cached: string[] | undefined;
 
 /** Every declared row ID, in declaration order, duplicates included. */

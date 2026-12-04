@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
@@ -166,5 +167,5 @@ function pinnedLicense(pkg: Record<string, unknown>, directory: string): string 
     receipt.sha256,
     "Pinned dependency license bytes",
   );
-  return path.pathname;
+  return fileURLToPath(path);
 }

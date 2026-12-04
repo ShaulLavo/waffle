@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { pathToFileURL } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { wasiGrep } from "./fixtures/wasi-grep.ts";
 
 function tsBlocks(docs: string): string[] {
@@ -97,7 +97,9 @@ export const base = defineProgramPackage({
     const html = await Bun.file(join(scratch, "dist/index.html")).text();
     const entry = /<script type="module"[^>]* src="([^"]+\.js)"/.exec(html)?.[1];
     if (!entry) throw new Error("Vite did not emit the page module");
-    const control = new URL("./fixtures/documented-startup-control.ts", import.meta.url).pathname;
+    const control = fileURLToPath(
+      new URL("./fixtures/documented-startup-control.ts", import.meta.url),
+    );
     const output = execFileSync(
       process.execPath,
       [control, pathToFileURL(join(scratch, "dist", entry)).href, options.mode],

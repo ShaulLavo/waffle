@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import { afterEach, expect, test } from "bun:test";
 import { Worker } from "node:worker_threads";
 import {
@@ -79,7 +80,7 @@ function guest(backing: SharedGuestBacking, tid: number): SharedGuestAlias {
 }
 const workerSource = `
 const { parentPort } = require("node:worker_threads");
-const { FilesystemSection } = require(${JSON.stringify(new URL("../core/filesystem-section.ts", import.meta.url).pathname)});
+const { FilesystemSection } = require(${JSON.stringify(fileURLToPath(new URL("../core/filesystem-section.ts", import.meta.url)))});
 let memory;
 let section;
 parentPort.on("message", message => {
