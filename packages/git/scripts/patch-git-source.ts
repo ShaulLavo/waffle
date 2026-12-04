@@ -23,6 +23,17 @@ function isRacy(index, entry) {
     (recorded.mtimeSeconds === stamp.mtimeSeconds &&
       recorded.mtimeNanoseconds >= stamp.mtimeNanoseconds)
   )
+}
+
+// Waffle: native Git's ce_smudge_racily_clean_entry. A newer index ends every entry's racy
+// window, so before writing one, an entry that was racy against the index it was read from and
+// has not been hashed clean since gets size 0: its stats can no longer match, and the next
+// reader hashes it instead of trusting them. A hash vouches only for the write that follows it.
+function smudgeRacy(index) {
+  for (const entry of index.entriesFlat) {
+    if (!entry._verified && isRacy(index, entry)) entry.size = 0;
+    delete entry._verified;
+  }
 }`;
 
 const incompleteMerge = `        trees: [TREE({ ref: results.oid })],
@@ -277,6 +288,32 @@ const racyHunks: SourceHunk[] = [
     pristine: `      if (I && !compareStats(indexEntry, stats)) {`,
     patched: `      if (I && !racy && !compareStats(indexEntry, stats)) {`,
     core: true,
+  },
+  {
+    pristine: `      if (index._dirty) {
+        // Acquire a file lock while we're writing the index file
+        // let fileLock = await Lock(filepath)
+        const buffer = await index.toObject();`,
+    patched: `      if (index._dirty) {
+        // Acquire a file lock while we're writing the index file
+        // let fileLock = await Lock(filepath)
+        // Waffle: keep racy entries that were not hashed clean from looking clean; see smudgeRacy.
+        smudgeRacy(index);
+        const buffer = await index.toObject();`,
+  },
+  {
+    pristine: `        if (index.entriesMap.get(filepath) !== stage) continue
+        index.insert({ filepath, stats, oid });`,
+    patched: `        if (index.entriesMap.get(filepath) !== stage) continue
+        index.insert({ filepath, stats, oid });
+        // Waffle: the walk hashed this file clean, so smudgeRacy keeps its stats.
+        index.entriesMap.get(filepath)._verified = true;`,
+  },
+  {
+    pristine: `                  index.insert({ filepath: entry._fullpath, stats, oid });`,
+    patched: `                  index.insert({ filepath: entry._fullpath, stats, oid });
+                  // Waffle: hashed clean just now; see smudgeRacy.
+                  index.entriesMap.get(entry._fullpath)._verified = true;`,
   },
 ];
 const hunks = rawPathHunks.concat(racyHunks);

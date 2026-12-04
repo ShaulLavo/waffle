@@ -17,6 +17,7 @@
     "changes": [
       "Compare nanosecond timestamps in core and exported index manager",
       "Rehash index entries that are racily clean by native Git's rule, against the index file's own mtime",
+      "Smudge racy entries that were not hashed clean before writing a newer index",
       "Never refresh the stats of an unmerged index entry",
       "Import browser Buffer inside the ESM core, managers and filesystem model without a global assignment",
       "Use HEAD as the local merge conflict marker label",
