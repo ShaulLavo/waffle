@@ -1,3 +1,4 @@
+import { MessageChannelConstructor } from "../proc/intrinsics/host.js";
 import { validateMachineId } from "../core/devices.js";
 import { FilesystemError, type FileHandle, type WatchBatch } from "../core/filesystem.js";
 import { allocateSharedControl } from "../memory/control.js";
@@ -185,9 +186,9 @@ function deriveOpfsWorker(source: WorkerSource | undefined): PageOpfsIo | undefi
   if (!url) return undefined;
   url.hash = "#opfs-io";
   const worker = new Worker(url, { type: "module", name: "waffle-opfs-io" });
-  const io = new MessageChannel();
+  const io = new MessageChannelConstructor();
   worker.postMessage({ type: "attach-port", port: io.port2 }, [io.port2]);
-  const lost = new MessageChannel();
+  const lost = new MessageChannelConstructor();
   return { worker, mount: { opfsPort: io.port1, opfsLost: lost.port2 }, lost: lost.port1 };
 }
 
@@ -497,7 +498,7 @@ export class SharedFilesystem {
       this.stagedPorts.delete(identity.laneId);
       return { ...identity, port: staged };
     }
-    const channel = new MessageChannel();
+    const channel = new MessageChannelConstructor();
     this.lanes.set(identity.laneId, identity);
     if (this.ownershipLost) wakeVfsLaneLost(identity);
     void this.host
@@ -518,7 +519,7 @@ export class SharedFilesystem {
       throw new FilesystemError(11, "Filesystem is revoked or disposed");
     }
     const identity = createProcessVfsIdentity(source, source.posixOwner, this.allocateLane);
-    const channel = new MessageChannel();
+    const channel = new MessageChannelConstructor();
     this.lanes.set(identity.laneId, identity);
     this.stagedPorts.set(identity.laneId, channel.port2);
     let attaching = false;
@@ -598,7 +599,7 @@ export class SharedFilesystem {
     }
     lanes.set(sibling.laneId, sibling);
     if (this.ownershipLost) wakeVfsLaneLost(sibling);
-    const channel = new MessageChannel();
+    const channel = new MessageChannelConstructor();
     void this.host
       .attachGuestLane(sibling.laneId, sibling.pid, sibling.sab, channel.port1, sibling.caller)
       .catch(() => {

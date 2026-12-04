@@ -1450,7 +1450,7 @@ test("facade initial browser graph keeps process services and interrupt compilat
   const processInputs = inputs.filter(
     (path) =>
       /(?:^|\/)proc\//.test(path) &&
-      !/(?:^|\/)proc\/(?:errors|command|command-options|intrinsics\/(?:core|host))\.ts$/.test(
+      !/(?:^|\/)proc\/(?:errors|command|command-options|intrinsics\/(?:core|host|channels))\.ts$/.test(
         path,
       ) &&
       !/(?:^|\/)(identity|stub|outcome|signals|control|types|intrinsics)\.ts$/.test(path),

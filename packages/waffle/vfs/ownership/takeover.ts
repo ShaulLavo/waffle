@@ -1,3 +1,4 @@
+import { BroadcastChannelConstructor } from "../../proc/intrinsics/channels.js";
 import { Errno, VfsErrnoError } from "../errno.js";
 import type { CommitReceipt, VolumeId } from "../types.js";
 
@@ -62,8 +63,8 @@ export const WORKSPACE_TAKEOVER_CHANNEL = "waffle-workspaces-v1";
 
 /** A `CoordinationChannel` over `BroadcastChannel`; undefined where the platform has none. */
 export function broadcastCoordination(name: string): CoordinationChannel | undefined {
-  if (typeof BroadcastChannel === "undefined") return undefined;
-  const channel = new BroadcastChannel(name);
+  if (typeof BroadcastChannelConstructor === "undefined") return undefined;
+  const channel = new BroadcastChannelConstructor(name);
   return {
     postMessage: (message) => channel.postMessage(message),
     subscribe(listener) {

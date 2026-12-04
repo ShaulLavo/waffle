@@ -5,6 +5,10 @@ import { WorkerPipeHost } from "../proc/worker-pipes.js";
 import type { ProcessStartWorkerRequest } from "./fixtures/process-start-worker.js";
 import { pageRootClient } from "./fixtures/page-root-client.js";
 import { stopOrderModule } from "./fixtures/stop-order-wasm.js";
+import { poisonMessageChannel } from "./fixtures/poison-message-channel.js";
+
+/** @browserEntry Invoked by the process-start browser runner. */
+export { hostTransportUsesNativeChannels } from "./host-transport-browser.js";
 
 // docs/process-observation.md, "Start states", through the real runtime, broker and Worker.
 
@@ -83,6 +87,7 @@ export async function processStarts(): Promise<ProcessStartReport> {
       const current = state(pid);
       return current?.step === step ? current : undefined;
     }, step);
+  const restoreMessageChannel = poisonMessageChannel();
   try {
     for (const adapter of ["normal", "held", "missing"])
       await runtime.filesystem.writeFile(`/${adapter}`, source);
@@ -177,6 +182,7 @@ export async function processStarts(): Promise<ProcessStartReport> {
     );
     return { stages: observed, normal, held, heldLater, heldKilled, missing };
   } finally {
+    restoreMessageChannel();
     for (const index of stages.keys()) release(index);
     descriptors.dispose();
     await runtime.dispose();

@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
 import { createNotificationBridge } from "../browser/notification-relay";
 import { installSharedControlAllocator } from "../memory/allocator";
 import {
@@ -18,34 +18,15 @@ test("notification control-budget refusal closes both untransferred ports", () =
   const restoreAllocator = installSharedControlAllocator((length) =>
     reservations.buffer("control", { kind: "fixed-buffer", length: bytes(length) }),
   );
-  const NativeMessageChannel = globalThis.MessageChannel;
-  const ports: MessagePort[] = [];
-  const closed = new Set<MessagePort>();
-  function track(port: MessagePort): void {
-    ports.push(port);
-    const close = port.close.bind(port);
-    port.close = () => {
-      closed.add(port);
-      close();
-    };
-  }
-  class TrackedMessageChannel extends NativeMessageChannel {
-    constructor() {
-      super();
-      track(this.port1);
-      track(this.port2);
-    }
-  }
-  globalThis.MessageChannel = TrackedMessageChannel;
+  const close = spyOn(MessagePort.prototype, "close");
   try {
     expect(() => createNotificationBridge("must-not-launch")).toThrow(SharedMemoryAdmissionError);
-    expect(ports).toHaveLength(2);
-    expect(closed.size).toBe(2);
+    expect(close).toHaveBeenCalledTimes(2);
+    expect(new Set(close.mock.contexts).size).toBe(2);
     expect(reservations.snapshot().reservedBytes).toBe(0);
   } finally {
-    globalThis.MessageChannel = NativeMessageChannel;
+    close.mockRestore();
     restoreAllocator();
-    for (const port of ports) port.close();
     reservations.dispose();
   }
 });
