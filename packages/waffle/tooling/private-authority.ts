@@ -994,6 +994,7 @@ function inference(files: readonly ast.SourceFile[], root: string) {
       (ast.isVariableDeclaration(node) ||
         ast.isParameterDeclaration(node) ||
         ast.isBindingElement(node)) &&
+      node.name &&
       ast.isIdentifier(node.name)
     )
       record(lexicalScope(node), node.name.text, node);
@@ -1330,6 +1331,7 @@ function isDestructuredTransport(
   if (!ast.isVariableDeclaration(owner) || !owner.initializer) return false;
   const property = binding.propertyName ?? binding.name;
   return (
+    property !== undefined &&
     (ast.isIdentifier(property) || ast.isStringLiteral(property)) &&
     isLiveTransportMember(owner.initializer, property.text, name, analysis)
   );
