@@ -14,6 +14,19 @@ const runner = join(import.meta.dir, "browser-controls-runner.ts");
 const childCapMs = 30_000;
 setDefaultTimeout(120_000);
 
+/**
+ * Every child's environment. The stall checkpoint and the supervisor's suite deadline are set
+ * only by the tests that want them, never inherited from whoever runs the suite.
+ */
+function testEnv(extra: Record<string, string | undefined> = {}) {
+  return {
+    ...process.env,
+    BROWSER_CONTROLS_STALL: undefined,
+    WAFFLE_BROWSER_TIMEOUT: undefined,
+    ...extra,
+  };
+}
+
 async function invoke(root: string, args: string[], supervised = false, resultBase?: string) {
   const scratch = join(root, "scratch");
   await mkdir(scratch, { recursive: true });
@@ -28,14 +41,13 @@ async function invoke(root: string, args: string[], supervised = false, resultBa
       : command,
     {
       cwd: root,
-      env: {
-        ...process.env,
+      env: testEnv({
         STORAGE_SCRATCH_ROOT: scratch,
         BROWSER_CONTROLS_RESULT:
           resultBase ?? (supervised ? join(root, "ci-results.json") : undefined),
         WAFFLE_BROWSER_PARENT: undefined,
         PAGE_RUNNER_CONTROL_FILTER: "__no_browser_control__",
-      },
+      }),
       timeout: childCapMs,
       stdout: "pipe",
       stderr: "pipe",
@@ -109,32 +121,64 @@ test.skipIf(process.platform !== "linux")(
 
 const fixture = join(import.meta.dir, "browser-controls-process-fixture.ts");
 
-/** The control process's pid once it has stopped at its stall checkpoint. */
-function stalledPid(resultPath: string): number | undefined {
+/** The control process's pid once it has recorded its stall checkpoint. */
+function recordedStall(resultPath: string): number | undefined {
   try {
     const pid = Number(readFileSync(`${resultPath}.controls.json.stalled-pid`, "utf8"));
-    const state = readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1]?.[0];
-    return state === "T" ? pid : undefined;
+    return Number.isSafeInteger(pid) && pid > 0 ? pid : undefined;
   } catch {
     return undefined;
   }
 }
 
-/**
- * Holds the control process at its checkpoint for `ms`, as a loaded host would stall it, then
- * resumes it. Linux only: it reads procfs. Without a stall it does nothing.
- */
-async function holdStalled(resultPath: string, ms: number): Promise<void> {
-  if (ms <= 0) return;
-  const start = performance.now();
-  let pid = stalledPid(resultPath);
-  while (pid === undefined) {
-    if (performance.now() - start > childCapMs) throw new Error("Control process never stalled");
-    await Bun.sleep(5);
-    pid = stalledPid(resultPath);
+function isStopped(pid: number): boolean {
+  try {
+    return readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1]?.[0] === "T";
+  } catch {
+    return false;
   }
-  await Bun.sleep(ms);
-  process.kill(pid, "SIGCONT");
+}
+
+/** Sends `signal`; a control that has already gone was reaped by its supervisor, not lost. */
+function signalControl(pid: number, signal: NodeJS.Signals): void {
+  try {
+    process.kill(pid, signal);
+  } catch (error) {
+    if (!(error instanceof Error) || !("code" in error) || error.code !== "ESRCH") throw error;
+  }
+}
+
+/**
+ * Owns one control-process stall: holds the control at its checkpoint for `ms`, as a loaded host
+ * would stall it, then resumes it. `dispose` runs on every exit path before the test stops its
+ * own child, and kills a control still stopped there, which would ignore SIGTERM. Linux only: it
+ * reads procfs. Without a stall it does nothing.
+ */
+function ownStall(resultPath: string, ms: number) {
+  let disposed = false;
+  const hold = async () => {
+    if (ms <= 0) return;
+    const start = performance.now();
+    let pid = recordedStall(resultPath);
+    while (pid === undefined || !isStopped(pid)) {
+      if (disposed) return;
+      if (performance.now() - start > childCapMs) throw new Error("Control process never stalled");
+      await Bun.sleep(5);
+      pid = recordedStall(resultPath);
+    }
+    await Bun.sleep(ms);
+    signalControl(pid, "SIGCONT");
+  };
+  const held = hold();
+  held.catch(() => {});
+  return {
+    held,
+    dispose() {
+      disposed = true;
+      const pid = recordedStall(resultPath);
+      if (pid !== undefined && isStopped(pid)) signalControl(pid, "SIGKILL");
+    },
+  };
 }
 
 function stallEnv(stallMs: number): Record<string, string> {
@@ -144,21 +188,21 @@ function stallEnv(stallMs: number): Record<string, string> {
 async function synthetic(root: string, mode: string, stallMs = 0) {
   const resultPath = join(root, "result.json");
   const child = Bun.spawn([process.execPath, fixture, "supervise", mode, resultPath], {
-    env: {
-      ...process.env,
+    env: testEnv({
       ...(mode === "native-diagnostics" ? { DEBUG: "pw:protocol", DEBUG_COLORS: "1" } : {}),
       ...stallEnv(stallMs),
-    },
+    }),
     timeout: childCapMs,
     stdout: "pipe",
     stderr: "pipe",
   });
+  const stall = ownStall(resultPath, stallMs);
   try {
     const [code, stdout, stderr] = await Promise.all([
       child.exited,
       new Response(child.stdout).text(),
       new Response(child.stderr).text(),
-      holdStalled(resultPath, stallMs),
+      stall.held,
     ]);
     const summary = await Bun.file(resultPath).json();
     expect(summary.process.exitCode).toBe(mode === "forwarded-signal" ? 0 : code);
@@ -170,6 +214,7 @@ async function synthetic(root: string, mode: string, stallMs = 0) {
     expect(summary.controls).toHaveLength(1);
     return { code, stdout, stderr, summary };
   } finally {
+    stall.dispose();
     if (child.exitCode === null) child.kill();
     await child.exited;
   }
@@ -259,6 +304,7 @@ test("a process spawn exception retains its original identity and a final report
   await temporary(async (root) => {
     const resultPath = join(root, "result.json");
     const child = Bun.spawn([process.execPath, fixture, "supervise", "spawn-failure", resultPath], {
+      env: testEnv(),
       timeout: childCapMs,
       stdout: "pipe",
       stderr: "pipe",
@@ -304,23 +350,23 @@ function orphanStderr(stallMs: number): Promise<void> {
         resultPath,
       ],
       {
-        env: {
-          ...process.env,
+        env: testEnv({
           WAFFLE_BROWSER_PARENT: String(process.pid),
           STORAGE_SCRATCH_ROOT: root,
           ...stallEnv(stallMs),
-        },
+        }),
         timeout: childCapMs,
         stdout: "pipe",
         stderr: "pipe",
       },
     );
+    const stall = ownStall(resultPath, stallMs);
     try {
       const [code, stdout, stderr] = await Promise.all([
         child.exited,
         new Response(child.stdout).text(),
         new Response(child.stderr).text(),
-        holdStalled(resultPath, stallMs),
+        stall.held,
       ]);
       expect(code).toBe(1);
       const summary = await Bun.file(resultPath).json();
@@ -338,6 +384,7 @@ function orphanStderr(stallMs: number): Promise<void> {
       expectStopped(descendant);
       expect((await readdir(root)).some((name) => name.startsWith("wb-"))).toBe(false);
     } finally {
+      stall.dispose();
       if (child.exitCode === null) child.kill();
       await child.exited;
     }
@@ -411,6 +458,7 @@ for (const signal of ["SIGINT", "SIGTERM"])
       const resultPath = join(root, "interrupted.json");
       const mode = `interrupted-${signal}`;
       const child = Bun.spawn([process.execPath, fixture, "supervise", mode, resultPath], {
+        env: testEnv(),
         timeout: childCapMs,
         stdout: "pipe",
         stderr: "pipe",

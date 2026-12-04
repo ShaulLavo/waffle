@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, setDefaultTimeout, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -162,7 +162,15 @@ async function retireTestProducer(parentFile: string): Promise<void> {
   if (Number.isSafeInteger(pid) && pid > 0 && pid !== process.pid) await retireCommandGroup(pid);
 }
 
-test("automatic fixture cancellation remains live and joins its producer before scratch removal", async () => {
+/**
+ * A hang cap, not a speed check: the fake compiler is a shell process a loaded host can take
+ * seconds to start, so the guard only catches one that never starts.
+ */
+const compilerStartCapMs = 30_000;
+setDefaultTimeout(60_000);
+
+/** Cancels the fixture's compile once the fake compiler starts, `startDelay` seconds in. */
+async function cancelFixtureCompile(startDelay: number): Promise<void> {
   const root = await mkdtemp(join(process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(), "mg-cancel-"));
   const sdk = join(root, "sdk");
   const parentFile = join(root, "compiler-parent");
@@ -180,6 +188,7 @@ test("automatic fixture cancellation remains live and joins its producer before 
     await writeFile(
       compiler,
       `#!/bin/sh
+sleep ${startDelay}
 printf '%s' "$PPID" > ${JSON.stringify(parentFile)}
 sleep 3
 printf finished > ${JSON.stringify(finishedFile)}
@@ -195,7 +204,10 @@ exit 1
       controller.abort(new Error("cancel fixture producer"));
       clearInterval(timer);
     }, 5);
-    guard = setTimeout(() => controller.abort(new Error("compiler did not start")), 2000);
+    guard = setTimeout(
+      () => controller.abort(new Error("compiler did not start")),
+      compilerStartCapMs,
+    );
     const result = await runPageSuite(
       memoryGroupAdapter,
       () => {
@@ -224,4 +236,11 @@ exit 1
     await retireTestProducer(parentFile);
     await rm(root, { recursive: true, force: true });
   }
-});
+}
+
+test("automatic fixture cancellation remains live and joins its producer before scratch removal", () =>
+  cancelFixtureCompile(0));
+
+// A loaded host can take seconds to start the compiler; cancellation must still reach it live.
+test("automatic fixture cancellation reaches a compiler that starts late", () =>
+  cancelFixtureCompile(2.5));

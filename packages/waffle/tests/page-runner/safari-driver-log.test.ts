@@ -1,4 +1,4 @@
-import { expect, spyOn, test } from "bun:test";
+import { expect, setDefaultTimeout, spyOn, test } from "bun:test";
 import * as childProcess from "node:child_process";
 import { fstatSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
@@ -7,6 +7,13 @@ import { dirname, join, resolve } from "node:path";
 import { nativeMain } from "../../testing/page-runner/native.js";
 import { SafariDriver } from "../../testing/page-runner/safari-driver.js";
 import { runPageSuite, type SuiteAdapter } from "../../testing/page-runner/suite-host.js";
+
+/**
+ * Hang caps, not speed checks: the stand-in launcher is a Bun process, which a loaded host can take
+ * seconds to start.
+ */
+const launcherCapMs = 30_000;
+setDefaultTimeout(60_000);
 
 const udid = "C4D2FFD4-A0D2-4608-B180-35854521B830";
 const output = "owned launcher stdout\nowned launcher stderr\n";
@@ -30,7 +37,8 @@ async function withRoot(run: (root: string) => Promise<void>): Promise<void> {
   }
 }
 
-function launcherBoundary(inspect: () => void = () => {}) {
+/** The launcher stand-in; `startDelayMs` stalls it before it writes, as a loaded host would. */
+function launcherBoundary(inspect: () => void = () => {}, startDelayMs = 0) {
   let descriptor: number | undefined;
   const spawn = spyOn(childProcess, "spawn").mockImplementation(
     (
@@ -50,9 +58,10 @@ function launcherBoundary(inspect: () => void = () => {}) {
         process.execPath,
         [
           "-e",
-          'process.stdout.write("owned launcher stdout\\n"); process.stderr.write("owned launcher stderr\\n");',
+          `await Bun.sleep(${startDelayMs}); ` +
+            'process.stdout.write("owned launcher stdout\\n"); process.stderr.write("owned launcher stderr\\n");',
         ],
-        { stdio, timeout: 2000 },
+        { stdio, timeout: launcherCapMs },
       );
       expect(child.error).toBeUndefined();
       expect(child.status).toBe(0);
@@ -89,11 +98,11 @@ async function nativeControl(resultPath: string, scratchRoot: string): Promise<n
   }
 }
 
-test("native launcher output survives actual SDK scratch removal beside a newly nested result", () =>
-  withRoot(async (root) => {
+function launcherOutputSurvives(startDelayMs: number): Promise<void> {
+  return withRoot(async (root) => {
     const scratch = join(root, "scratch");
     const resultPath = join(root, "results", "nested", "result.json");
-    const boundary = launcherBoundary();
+    const boundary = launcherBoundary(undefined, startDelayMs);
     try {
       expect(await nativeControl(resultPath, scratch)).toBe(2);
       expect(boundary.spawn).toHaveBeenCalledTimes(1);
@@ -113,7 +122,15 @@ test("native launcher output survives actual SDK scratch removal beside a newly 
     } finally {
       boundary.spawn.mockRestore();
     }
-  }));
+  });
+}
+
+test("native launcher output survives actual SDK scratch removal beside a newly nested result", () =>
+  launcherOutputSurvives(0));
+
+// A loaded host can stall the launcher for seconds before it writes; its output must still land.
+test("native launcher output survives a launcher stalled before it writes", () =>
+  launcherOutputSurvives(2_500));
 
 test("retained diagnostics tighten an existing file without changing the parent directory", () =>
   withRoot(async (root) => {
