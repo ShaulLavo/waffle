@@ -8,7 +8,7 @@ import {
   options,
   type GitContext,
 } from "./git-context";
-import { conflictStatus } from "./git-index";
+import { conflictStatus, withIndexLock } from "./git-index";
 import { requireSafeNames } from "./git-names";
 import { commitOf, resolveRevision, shallowCommits } from "./git-refs";
 
@@ -37,6 +37,21 @@ export async function gitMerge(context: GitContext, args: readonly string[]) {
   const head = await git.resolveRef({ ...context, ref: ours });
   const bases: string[] = await git.findMergeBase({ ...context, oids: [head, target.commit] });
   await requireSafeNames(context, [target.commit].concat(bases));
+  // Like native, a merge that is already up to date leaves the index alone and needs no lock.
+  if (bases.includes(target.commit)) return;
+  const merge = { parsed, target, ours, head };
+  return withIndexLock(context, () => mergeCommit(context, merge));
+}
+
+interface Merge {
+  readonly parsed: ReturnType<typeof options>;
+  readonly target: { readonly ref: string; readonly commit: string };
+  readonly ours: string;
+  readonly head: string;
+}
+
+async function mergeCommit(context: GitContext, { parsed, target, ours, head }: Merge) {
+  const theirs = parsed.paths[0];
   await clean(context);
   const author = await identity(context, "AUTHOR");
   const committer = await identity(context, "COMMITTER");
@@ -72,9 +87,11 @@ async function abortMerge(context: GitContext, args: readonly string[]) {
   arity(args, 1);
   if (!(await exists(context.fs, `${context.gitdir}/MERGE_HEAD`)))
     throw new GitFailure("There is no merge to abort (MERGE_HEAD missing).");
-  await requireSafeNames(context);
-  await git.abortMerge(context);
-  return clearMerge(context);
+  return withIndexLock(context, async () => {
+    await requireSafeNames(context);
+    await git.abortMerge(context);
+    await clearMerge(context);
+  });
 }
 
 /**
