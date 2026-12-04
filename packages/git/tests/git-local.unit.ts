@@ -1054,6 +1054,9 @@ test("untracked-only stash preserves nested bytes, entries and colliding caller 
   assert.equal((await ok("status")).stdout, "");
   const oid = await git.resolveRef({ fs: filesystem, dir: root, ref: "refs/stash" });
   assert.equal((await git.readCommit({ fs: filesystem, dir: root, oid })).commit.parent.length, 3);
+  // As in native Git, the push removes the directory its untracked file left empty.
+  await assert.rejects(fs.stat(`${root}/nested`), { code: "ENOENT" });
+  await fs.mkdir(`${root}/nested`);
   await fs.writeFile(`${root}/nested/loose`, "caller owns this");
   assert.equal((await command(["stash", "pop", "--index"])).status, 1);
   assert.equal(await fs.readFile(`${root}/nested/loose`, "utf8"), "caller owns this");
