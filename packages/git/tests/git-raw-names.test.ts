@@ -100,6 +100,11 @@ async function withNativeRepository(check: (host: string, native: Native) => Pro
     HOME: host,
     GIT_CONFIG_NOSYSTEM: "1",
     GIT_CONFIG_GLOBAL: "/dev/null",
+    // Native `commit` starts a detached `git maintenance run --auto`, which creates and removes
+    // `objects/maintenance.lock` while the test compares the repository's bytes.
+    GIT_CONFIG_COUNT: "1",
+    GIT_CONFIG_KEY_0: "maintenance.auto",
+    GIT_CONFIG_VALUE_0: "false",
     GIT_AUTHOR_DATE: "2026-01-01T00:00:00Z",
     GIT_COMMITTER_DATE: "2026-01-01T00:00:00Z",
     ...environment,
@@ -135,8 +140,8 @@ function staleStats(host: string, paths: readonly string[]) {
 }
 const STALE = 1600000000;
 
-/** Write worktree files and date them and `.git/index` like `staleStats`. Outside the
- * racy-index window, a command that refreshes the index rewrites it, as on a native filesystem. */
+/** Write worktree files and date them and `.git/index` like `staleStats`, so the index's
+ * cached stats no longer match and a command that refreshes the index rewrites it. */
 async function writeStale(runtime: Runtime, files: Readonly<Record<string, string>>) {
   const root = await runtime.filesystem.root("/repo");
   const time = BigInt(STALE) * 1_000_000_000n;
@@ -795,7 +800,31 @@ test("the host CLI refuses a raw ref name instead of listing no refs", async () 
       staleStats(host, ["base"]);
     },
     ".git/refs/heads/raw\\xff",
-    [["branch"], ["checkout", "topic"], ["switch", "topic"], ["merge", "topic"], ["status"]],
+    [
+      ["branch"],
+      ["checkout", "topic"],
+      ["switch", "topic"],
+      ["merge", "topic"],
+      ["status"],
+      ["checkout", "HEAD"],
+      ["checkout", "@"],
+      ["rev-parse", "--verify", "HEAD"],
+    ],
+  );
+});
+
+test("checkout HEAD on an unborn branch refuses a raw ref name before it reports no match", async () => {
+  await expectHostRefusals(
+    (host, native) => {
+      commitBase(host, native);
+      writeHostRaw(join(host, ".git/refs/heads"), Uint8Array.of(0x72, 0x61, 0x77, 0xff), oid(native, ["rev-parse", "HEAD"]));
+      native(["symbolic-ref", "HEAD", "refs/heads/unborn"]);
+    },
+    ".git/refs/heads/raw\\xff",
+    [
+      ["checkout", "HEAD"],
+      ["checkout", "@"],
+    ],
   );
 });
 

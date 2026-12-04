@@ -37,6 +37,7 @@ use std::sync::{Arc, LazyLock};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
+use bytes::Bytes;
 use futures_util::future::BoxFuture;
 
 use web_transport_quinn::generic::poll::{RecvStream as _, SendStream as _};
@@ -75,7 +76,7 @@ pub struct Wt {
     decoder: Decoder,
     read_buffer: Box<[u8]>,
     /// One queued frame and how much of it quinn has taken.
-    queued: Option<(Vec<u8>, usize)>,
+    queued: Option<(Bytes, usize)>,
     /// The client's transport FIN arrived at a frame boundary, after its logical FIN.
     input_ended: bool,
     /// Both directions are finished, reset or stopped; dropping needs nothing more.
@@ -311,11 +312,11 @@ impl Carrier for Wt {
     }
 
     fn start_reply(&mut self, reply: String) -> Result<(), End> {
-        self.queued = Some((framed_reply(&reply), 0));
+        self.queued = Some((framed_reply(&reply).into(), 0));
         Ok(())
     }
 
-    fn start_frame(&mut self, frame: Vec<u8>) -> Result<(), End> {
+    fn start_frame(&mut self, frame: Bytes) -> Result<(), End> {
         self.queued = Some((frame, 0));
         Ok(())
     }

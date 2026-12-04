@@ -36,7 +36,7 @@ impl Carrier for UploadClient {
         Poll::Ready(Ok(()))
     }
 
-    fn start_frame(&mut self, frame: Vec<u8>) -> Result<(), End> {
+    fn start_frame(&mut self, frame: Bytes) -> Result<(), End> {
         assert!(matches!(
             protocol::parse_frame(&frame),
             Ok(Frame::Credit(_) | Frame::Fin)

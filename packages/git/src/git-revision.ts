@@ -1,5 +1,6 @@
 import * as git from "isomorphic-git";
 import { absolute, exists, GitFailure, output, type GitContext } from "./git-context";
+import { abbreviatedObject, isRefName, matchingRefs } from "./git-refs";
 import type { GitFilesystem, GitInvocation } from "./git-types";
 
 type LocationQuery = "--show-toplevel" | "--show-prefix" | "--is-inside-work-tree";
@@ -96,20 +97,9 @@ async function defaultShort(context: GitContext): Promise<number> {
   throw new GitFailure("rev-parse supports only numeric core.abbrev (4..40) or no", 129);
 }
 
+/** `rev-parse` accepts plain names only, not `~`, `^` or other revision syntax. */
 function validateRevision(ref: string) {
-  if (
-    !ref ||
-    ref === "@" ||
-    /[~^:?*[\\]/.test(ref) ||
-    Array.from(ref).some(
-      (character) => character.charCodeAt(0) <= 32 || character.charCodeAt(0) === 127,
-    ) ||
-    ref.includes("..") ||
-    ref.includes("@{") ||
-    ref.split("/").some((part) => !part || part.startsWith(".") || part.endsWith(".lock")) ||
-    ref.endsWith(".")
-  )
-    throw new GitFailure(`unsupported revision syntax '${ref}'`, 129);
+  if (!isRefName(ref)) throw new GitFailure(`unsupported revision syntax '${ref}'`, 129);
 }
 
 function locationValue(location: LocationQuery, dir: string, cwd: string, inside: boolean) {
@@ -119,33 +109,15 @@ function locationValue(location: LocationQuery, dir: string, cwd: string, inside
   return `${cwd.slice(dir === "/" ? 1 : dir.length + 1)}/\n`;
 }
 
+/** Native's lookup, except that a name abbreviating several refs is refused, not warned about. */
 async function resolveRevision(context: GitContext, ref: string): Promise<string | null> {
   if (/^[0-9a-fA-F]{40}$/.test(ref)) return ref.toLowerCase();
-  const names = new Set(
-    (await git.listRefs({ ...context, filepath: "refs" })).map((name) => `refs/${name}`),
-  );
-  names.add("HEAD");
-  const matches = [
-    ref,
-    `refs/${ref}`,
-    `refs/tags/${ref}`,
-    `refs/heads/${ref}`,
-    `refs/remotes/${ref}`,
-    `refs/remotes/${ref}/HEAD`,
-  ].filter((name) => names.has(name));
+  // Listing refs refuses a ref whose name is not valid UTF-8 before any lookup reads around it.
+  await git.listRefs({ ...context, filepath: "refs" });
+  const matches = await matchingRefs(context, ref);
   if (matches.length > 1)
     throw new GitFailure(`ambiguous ref '${ref}'; use its full ref name`, 129);
-  try {
-    if (matches.length) return await git.resolveRef({ ...context, ref: matches[0] });
-    if (/^[0-9a-fA-F]{4,39}$/.test(ref))
-      return await git.expandOid({ ...context, oid: ref.toLowerCase() });
-    return null;
-  } catch (error) {
-    if (error instanceof git.Errors.NotFoundError) return null;
-    if (error instanceof git.Errors.AmbiguousError)
-      throw new GitFailure(`ambiguous object prefix '${ref}'; use a longer object ID`, 128);
-    throw error;
-  }
+  return matches[0]?.oid ?? (await abbreviatedObject(context, ref)) ?? null;
 }
 
 async function shorten(context: GitContext, oid: string, minimum: number): Promise<string> {

@@ -3,13 +3,14 @@ import { spawnSync } from "node:child_process";
 import { test, type TestContext } from "node:test";
 import * as fs from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import * as git from "isomorphic-git";
 import fixture from "../scripts/owned-fixtures/git-local.json" with { type: "json" };
 import { runGit } from "../src/git-command";
 import { nodeGitFilesystem as filesystem } from "../src/node-filesystem";
 import { gitSnapshot } from "./helpers/git-snapshot";
 import { captureGit } from "./helpers/git-output";
+import type { GitFilesystem, GitStat } from "../src/git-types";
 
 const commitEnvironment = {
   ...fixture.provenance.environment,
@@ -195,6 +196,301 @@ test("same-sized edits with subsecond timestamps are never reported clean", asyn
   const result = await command(["status", "--porcelain"]);
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, " M story\n");
+});
+
+/** Run the local backend on `filesystem`, which may wrap the host's. */
+function commandOn(root: string, filesystem: GitFilesystem) {
+  return async (...argv: string[]) => {
+    const result = await captureGit((invocation) => runGit(filesystem, invocation), {
+      argv,
+      cwd: root,
+      env: fixture.provenance.environment,
+    });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout;
+  };
+}
+
+/**
+ * The host filesystem on a coarse clock that only the test advances: every file reports the
+ * tick at which it was last written as its mtime and ctime, as on a filesystem whose
+ * timestamps cannot tell apart writes within one tick.
+ */
+function coarseClock(start: number) {
+  let now = start;
+  const written = new Map<string, number>();
+  const at = (stat: GitStat, path: string): GitStat => {
+    const time = written.get(resolve(path)) ?? start;
+    return Object.assign(Object.create(Object.getPrototypeOf(stat)), stat, {
+      mtimeMs: time,
+      ctimeMs: time,
+      mtime: new Date(time),
+      ctime: new Date(time),
+    });
+  };
+  const { promises } = filesystem;
+  const fs: GitFilesystem = {
+    promises: {
+      ...promises,
+      stat: async (path) => at(await promises.stat(path), path),
+      lstat: async (path) => at(await promises.lstat(path), path),
+      writeFile: async (path, data) => {
+        await promises.writeFile(path, data);
+        written.set(resolve(path), now);
+      },
+    },
+  };
+  return {
+    fs,
+    tick: () => {
+      now += 1000;
+    },
+    write: (path: string, text: string) => fs.promises.writeFile(path, text),
+  };
+}
+
+test("an edit that keeps every stat is found while the index is as new as the entry", async (context) => {
+  const root = await fs.mkdtemp(join(tmpdir(), "waffle-git-racy-"));
+  context.after(() => fs.rm(root, { recursive: true, force: true }));
+  // Long before now, so no wall-clock window covers it: only the index's own mtime does.
+  const clock = coarseClock(1_000_000_000_000);
+  const git = commandOn(root, clock.fs);
+  await git("init");
+  await clock.write(`${root}/story`, "first\n");
+  await git("add", "story");
+  await git("commit", "-m", "base");
+  assert.equal(await git("status", "--porcelain"), "");
+  await clock.write(`${root}/story`, "other\n");
+  assert.equal(await git("status", "--porcelain"), " M story\n");
+  assert.equal(await git("diff", "--name-only"), "story\n");
+});
+
+/** Review round 1's repro: `foo` and `bar` are committed in one tick, and `foo` is rewritten
+ * with the same size before that tick ends. A later index write must not make `foo` clean. */
+for (const [name, rewrite] of [
+  ["a status refresh", ["status", "--porcelain"]],
+  ["staging another file", ["add", "bar"]],
+] as const)
+  test(`${name} that rewrites the index keeps a racily dirty entry dirty`, async (context) => {
+    const root = await fs.mkdtemp(join(tmpdir(), "waffle-git-racy-"));
+    context.after(() => fs.rm(root, { recursive: true, force: true }));
+    const clock = coarseClock(1_000_000_000_000);
+    const git = commandOn(root, clock.fs);
+    await git("init");
+    await clock.write(`${root}/foo`, "foo one\n");
+    await clock.write(`${root}/bar`, "bar one\n");
+    await git("add", "foo", "bar");
+    await git("commit", "-m", "base");
+    await clock.write(`${root}/foo`, "foo two\n");
+    clock.tick();
+    await git(...rewrite);
+    assert.equal(await git("status", "--porcelain"), " M foo\n");
+    assert.equal(await git("status", "--porcelain"), " M foo\n");
+    assert.equal(await git("diff", "--name-only"), "foo\n");
+    await git("stash", "push");
+    assert.equal(await fs.readFile(`${root}/foo`, "utf8"), "foo one\n");
+    await git("stash", "pop");
+    assert.equal(await fs.readFile(`${root}/foo`, "utf8"), "foo two\n");
+  });
+
+/** Every other index-writing command, run on an index whose racy window still covers a same-size
+ * edit to `foo`. `side` changes only `bar`, and one stash entry changes `bar`. The commands that
+ * need a clean tree find the edit and refuse (exit 1) before they write; `commit` writes and
+ * keeps `foo` dirty. None loses the edit. */
+for (const [argv, status] of [
+  [["checkout", "side"], 1],
+  [["switch", "side"], 1],
+  [["merge", "side"], 1],
+  [["merge", "--no-ff", "side"], 1],
+  [["stash", "apply"], 1],
+  [["stash", "pop"], 1],
+  [["commit", "--allow-empty", "-m", "empty"], 0],
+] as const)
+  test(`git ${argv.join(" ")} keeps a racily dirty entry dirty or refuses`, async (context) => {
+    const root = await fs.mkdtemp(join(tmpdir(), "waffle-git-racy-"));
+    context.after(() => fs.rm(root, { recursive: true, force: true }));
+    const clock = coarseClock(1_000_000_000_000);
+    const git = commandOn(root, clock.fs);
+    await git("init");
+    await clock.write(`${root}/foo`, "foo one\n");
+    await clock.write(`${root}/bar`, "bar one\n");
+    await git("add", "foo", "bar");
+    await git("commit", "-m", "base");
+    await git("checkout", "-b", "side");
+    await clock.write(`${root}/bar`, "bar side\n");
+    await git("add", "bar");
+    await git("commit", "-m", "side");
+    await git("checkout", "main");
+    await clock.write(`${root}/bar`, "bar stash\n");
+    await git("stash", "push");
+    await clock.write(`${root}/foo`, "foo two\n");
+    clock.tick();
+    const result = await captureGit((invocation) => runGit(clock.fs, invocation), {
+      argv,
+      cwd: root,
+      env: fixture.provenance.environment,
+    });
+    assert.equal(result.status, status, result.stderr);
+    if (status === 1) assert.equal(result.stderr, "git: local changes would be overwritten\n");
+    assert.equal(await fs.readFile(`${root}/foo`, "utf8"), "foo two\n");
+    assert.match(await git("status", "--porcelain"), /^ M foo$/m);
+    assert.match(await git("status", "--porcelain"), /^ M foo$/m);
+  });
+
+/** Review round 2's repro: a file truncated to nothing in the tick it was written is smudged to
+ * size 0 by the next index write, so only a content check, as native's, shows it changed. */
+test("a same-tick truncation stays dirty once the index is rewritten, and checkout refuses it", async (context) => {
+  const root = await fs.mkdtemp(join(tmpdir(), "waffle-git-racy-"));
+  context.after(() => fs.rm(root, { recursive: true, force: true }));
+  const clock = coarseClock(1_000_000_000_000);
+  const git = commandOn(root, clock.fs);
+  await git("init");
+  await clock.write(`${root}/foo`, "foo one\n");
+  await clock.write(`${root}/bar`, "bar one\n");
+  await git("add", "foo", "bar");
+  await git("commit", "-m", "base");
+  const base = (await git("rev-parse", "HEAD")).trim();
+  await git("checkout", "-b", "side");
+  await clock.write(`${root}/foo`, "foo side\n");
+  await git("add", "foo");
+  await git("commit", "-m", "side");
+  await git("checkout", "-b", "work", base);
+  await clock.write(`${root}/foo`, "");
+  clock.tick();
+  assert.equal(await git("status", "--porcelain"), " M foo\n");
+  assert.equal(await git("status", "--porcelain"), " M foo\n");
+  const checkout = await captureGit((invocation) => runGit(clock.fs, invocation), {
+    argv: ["checkout", "side"],
+    cwd: root,
+    env: fixture.provenance.environment,
+  });
+  assert.equal(checkout.status, 1, checkout.stderr);
+  assert.equal(await fs.readFile(`${root}/foo`, "utf8"), "");
+});
+
+/** Review round 2's repro: `stash push` saves a racily dirty file, then must reset it to HEAD.
+ * The stash runs a tick later, so restoring the index bytes gives the index a newer mtime and
+ * ends the entry's racy window; the reset must not trust its stats. */
+test("stash push resets a racily dirty file it saved", async (context) => {
+  const root = await fs.mkdtemp(join(tmpdir(), "waffle-git-racy-"));
+  context.after(() => fs.rm(root, { recursive: true, force: true }));
+  const clock = coarseClock(1_000_000_000_000);
+  const git = commandOn(root, clock.fs);
+  await git("init");
+  await clock.write(`${root}/foo`, "foo one\n");
+  await git("add", "foo");
+  await git("commit", "-m", "base");
+  await clock.write(`${root}/foo`, "foo two\n");
+  clock.tick();
+  await git("stash", "push");
+  assert.equal(await fs.readFile(`${root}/foo`, "utf8"), "foo one\n");
+  assert.equal(await git("status", "--porcelain"), "");
+  await git("stash", "pop");
+  assert.equal(await fs.readFile(`${root}/foo`, "utf8"), "foo two\n");
+  assert.equal(await git("status", "--porcelain"), " M foo\n");
+});
+
+/**
+ * A stash push that fails after its snapshot restored the index bytes must still leave the
+ * racily dirty file dirty: the restore gave the index a newer mtime, so without the smudge,
+ * status and a retried push would trust the entry's unchanged stats and miss the edit.
+ */
+for (const [name, failing] of [
+  ["the stash reflog write", (path: string) => path.endsWith("/.git/logs/refs/stash")],
+  ["an object write", (path: string) => path.includes("/.git/objects/")],
+] as const)
+  test(`a stash push that fails at ${name} keeps a racily dirty file dirty`, async (context) => {
+    const root = await fs.mkdtemp(join(tmpdir(), "waffle-git-racy-"));
+    context.after(() => fs.rm(root, { recursive: true, force: true }));
+    const clock = coarseClock(1_000_000_000_000);
+    // Every matching write fails while armed: upstream retries a failed write once.
+    let armed = false;
+    let fired = false;
+    const writeFile: GitFilesystem["promises"]["writeFile"] = async (path, ...rest) => {
+      if (armed && failing(resolve(path))) {
+        fired = true;
+        throw Object.assign(new Error(`EIO: i/o error, write '${path}'`), { code: "EIO" });
+      }
+      return clock.fs.promises.writeFile(path, ...rest);
+    };
+    const failingFs: GitFilesystem = { promises: { ...clock.fs.promises, writeFile } };
+    const git = commandOn(root, failingFs);
+    await git("init");
+    await clock.write(`${root}/foo`, "foo one\n");
+    await git("add", "foo");
+    await git("commit", "-m", "base");
+    await clock.write(`${root}/foo`, "foo two\n");
+    clock.tick();
+    armed = true;
+    const failed = await captureGit((invocation) => runGit(failingFs, invocation), {
+      argv: ["stash", "push"],
+      cwd: root,
+      env: fixture.provenance.environment,
+    });
+    armed = false;
+    assert.ok(fired, "the injected failure fired");
+    assert.notEqual(failed.status, 0);
+    assert.equal(await fs.readFile(`${root}/foo`, "utf8"), "foo two\n");
+    assert.equal(await git("status", "--porcelain"), " M foo\n");
+    await git("stash", "push");
+    assert.equal(await fs.readFile(`${root}/foo`, "utf8"), "foo one\n");
+    await git("stash", "pop");
+    assert.equal(await fs.readFile(`${root}/foo`, "utf8"), "foo two\n");
+  });
+
+test("a just-written index is read once per command, not once per file", async (context) => {
+  const root = await fs.mkdtemp(join(tmpdir(), "waffle-git-racy-"));
+  context.after(() => fs.rm(root, { recursive: true, force: true }));
+  let reads = 0;
+  const counting: GitFilesystem = {
+    promises: {
+      ...filesystem.promises,
+      readFile: async (path, options) => {
+        if (path.endsWith("/.git/index")) reads += 1;
+        return filesystem.promises.readFile(path, options);
+      },
+    },
+  };
+  const git = commandOn(root, counting);
+  await git("init");
+  const old = new Date(Date.now() - 60_000);
+  for (let index = 0; index < 50; index++) {
+    await fs.writeFile(`${root}/file${index}`, `${index}\n`);
+    await fs.utimes(`${root}/file${index}`, old, old);
+  }
+  await git("add", "-A");
+  reads = 0;
+  assert.equal((await git("status", "--porcelain")).split("\n").length, 51);
+  // The preflight, the conflict scan and the status walk each read it once at most.
+  assert.ok(reads <= 3, `status read the index ${reads} times`);
+});
+
+test("status keeps conflict stages once the index is older than the conflicted file", async (context) => {
+  const { root, ok } = await repository(context);
+  await ok("init");
+  await fs.writeFile(`${root}/story`, "base\n");
+  await ok("add", "story");
+  await ok("commit", "-m", "base");
+  await ok("checkout", "-b", "side");
+  await fs.writeFile(`${root}/story`, "side\n");
+  await ok("add", "story");
+  await ok("commit", "-m", "side");
+  await ok("checkout", "main");
+  await fs.writeFile(`${root}/story`, "main\n");
+  await ok("add", "story");
+  await ok("commit", "-m", "main");
+  const merged = await captureGit((invocation) => runGit(filesystem, invocation), {
+    argv: ["merge", "side"],
+    cwd: root,
+    env: fixture.provenance.environment,
+  });
+  assert.equal(merged.status, 1, merged.stderr);
+  // The base stage's content, with stats no stage recorded, in an index no longer just written.
+  await fs.writeFile(`${root}/story`, "base\n");
+  const old = new Date(Date.now() - 60_000);
+  await fs.utimes(`${root}/.git/index`, old, old);
+  assert.equal((await ok("status", "--porcelain")).stdout, "UU story\n");
+  assert.equal((await ok("status", "--porcelain")).stdout, "UU story\n");
 });
 
 test("add force stages an explicitly ignored file", async (context) => {
