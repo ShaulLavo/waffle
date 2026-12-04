@@ -1,4 +1,5 @@
 import { Errno, VfsErrnoError } from "../errno.js";
+import { DEFAULT_TAKEOVER_GRACE_MS } from "../ownership/takeover.js";
 import { BLOCK_SIZE } from "../types.js";
 import type { ExtentDisk, ExtentWriteBatchItem } from "./disk.js";
 import { CorruptDiskError, type BlockAddress } from "./format.js";
@@ -71,6 +72,12 @@ export function configureRuntimeOpfsHandleBudget(maxTotalHandles: number): void 
   }
   runtimeOpfsHandleBudget = new OpfsHandleBudget(maxTotalHandles);
   runtimeOpfsBudgetLocked = true;
+}
+
+class OpfsCloseTimeoutError extends VfsErrnoError {
+  constructor() {
+    super(Errno.EIO, "OPFS I/O worker close timed out");
+  }
 }
 
 export interface OpfsExtentDiskOptions {
@@ -153,6 +160,10 @@ export class OpfsExtentDisk implements ExtentDisk {
 
   get faulted(): boolean {
     return this._faulted;
+  }
+
+  get closeTimeoutError(): Error | undefined {
+    return this.lost instanceof OpfsCloseTimeoutError ? this.lost : undefined;
   }
 
   static async open(options: OpfsExtentDiskOptions): Promise<OpfsExtentDisk> {
@@ -372,20 +383,22 @@ export class OpfsExtentDisk implements ExtentDisk {
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
-    const failure: unknown =
-      this.lost ??
-      (await this.send({ id: 0, incarnation: this.incarnation, kind: "close" }).then(
-        () => undefined,
-        (error: unknown) => error,
-      ));
-    for (const [id, entry] of this.pending) {
-      this.pending.delete(id);
-      entry.reject(new VfsErrnoError(Errno.EIO, "OPFS disk closed"));
+    const timer = setTimeout(
+      () => this.fail(new OpfsCloseTimeoutError()),
+      DEFAULT_TAKEOVER_GRACE_MS,
+    );
+    try {
+      await this.send({ id: 0, incarnation: this.incarnation, kind: "close" });
+    } finally {
+      clearTimeout(timer);
+      for (const [id, entry] of this.pending) {
+        this.pending.delete(id);
+        entry.reject(new VfsErrnoError(Errno.EIO, "OPFS disk closed"));
+      }
+      this.port.close();
+      this.extraHandleBudget?.release(this.reservedHandles);
+      this.runtimeHandleBudget.release(this.reservedHandles);
     }
-    this.port.close();
-    this.extraHandleBudget?.release(this.reservedHandles);
-    this.runtimeHandleBudget.release(this.reservedHandles);
-    if (failure) throw failure;
   }
 
   private assertOpen(): void {

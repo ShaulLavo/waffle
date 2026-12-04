@@ -64,6 +64,9 @@ worker takes an exclusive Web Lock on the workspace before mounting it. With `on
 held lock fails startup with `VfsError` code `WORKSPACE_BUSY`. With `onBusy: "wait"`, startup waits
 until the owner releases it.
 
+If the OPFS I/O worker fails to answer a close request within the 1.5-second takeover grace
+period, the kernel treats the worker as lost and releases the workspace lock.
+
 After a lock handoff, an OPFS successor retries opening the metadata handle for up to three
 seconds while the previous worker shuts down. It must acquire that handle before it can use
 the volume. Initial extent opens have a separate one-second retry window.

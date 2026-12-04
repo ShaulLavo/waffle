@@ -98,6 +98,16 @@ export class WorkspaceTakeover {
     await this.retirement?.settled;
   }
 
+  /** Report a timed-out close without stopping the worker before takeover sends its replies. */
+  async reportLossAfterClose(message: string): Promise<void> {
+    if (this.takenOver) {
+      await this.settled();
+      // A completed takeover already reported the loss. A failed one may have resumed.
+      if (this.takenOver) return;
+    }
+    this.kernel.reportLost(message);
+  }
+
   /**
    * Join no later request, let the retirement under way answer the requests it already joined,
    * then stop answering. Fences synchronously: a request arriving after the call is never joined.

@@ -10,6 +10,12 @@ import { SharedFilesystem } from "../../browser/shared-fs.js";
 import type { ExtentDisk } from "../../vfs/diskfs/disk.js";
 import { attachOpfsIoWorkerPort } from "../../vfs/diskfs/opfs-io-worker.js";
 import { Errno, VfsErrnoError } from "../../vfs/errno.js";
+import {
+  TakeoverCoordinator,
+  TakeoverDeclinedError,
+  WORKSPACE_TAKEOVER_CHANNEL,
+  broadcastCoordination,
+} from "../../vfs/ownership/takeover.js";
 import { VfsWorkerHostClient } from "../../vfs/worker/host-client.js";
 import { createBrowserWorkspacesApi } from "../../workspaces.js";
 import { installFakeBrowserStorage } from "./fake-browser-storage.js";
@@ -41,6 +47,7 @@ class PageWorker {
   static readonly io: PageWorker[] = [];
   /** Fail each I/O Worker as soon as anything listens for its errors. */
   static failEarly = false;
+  static onUnansweredClose: (() => void) | undefined;
   terminateCalls = 0;
   onTerminate?: () => void;
   get terminated(): boolean {
@@ -61,7 +68,16 @@ class PageWorker {
     this.listeners.get(type)?.delete(listener);
   }
   postMessage(message: { readonly type?: string; readonly port?: MessagePort }): void {
-    if (message.type === "attach-port" && message.port) attachOpfsIoWorkerPort(message.port);
+    if (message.type !== "attach-port" || !message.port) return;
+    const engine = attachOpfsIoWorkerPort(message.port);
+    const onClose = PageWorker.onUnansweredClose;
+    if (!onClose) return;
+    const handle = engine.handle.bind(engine);
+    engine.handle = (request) => {
+      if (request.kind !== "close") return handle(request);
+      onClose();
+      return new Promise(() => {});
+    };
   }
   terminate(): void {
     this.terminateCalls++;
@@ -328,6 +344,69 @@ if (
   );
   process.exit(0);
 }
+async function requestTakeover(name: string, lock: string): Promise<string> {
+  const channel = broadcastCoordination(WORKSPACE_TAKEOVER_CHANNEL);
+  if (!channel) throw new Error("Missing workspace coordination channel");
+  const coordinator = new TakeoverCoordinator(channel);
+  try {
+    await coordinator.requestRelease(
+      name,
+      "close-timeout-probe",
+      async () => {
+        if (locks.held(lock)) throw new VfsErrnoError(Errno.EBUSY, "Workspace is held");
+      },
+      { graceMs: 3_500 },
+    );
+    return "ok";
+  } catch (error) {
+    if (error instanceof TakeoverDeclinedError) return error.reason;
+    throw error;
+  } finally {
+    coordinator.close();
+    channel.close();
+  }
+}
+
+async function probeUnansweredClose(operation: "unmount" | "dispose" | "takeover") {
+  const name = `opfs-unanswered-close-${operation}`;
+  const lock = `waffle-diskfs-lock-${name}`;
+  let closeRequests = 0;
+  PageWorker.onUnansweredClose = () => closeRequests++;
+  const fs = new SharedFilesystem({ storage: "opfs", name, worker: "./kernel-worker.js" });
+  await fs.ready();
+  // Remove support mounts so the named root can be unmounted by the page.
+  const [root, ...support] = fs.mounts.list();
+  for (const mount of support.reverse()) await fs.mounts.unmount(mount.id);
+  const heldBefore = locks.held(lock);
+  const lost = Promise.withResolvers<string>();
+  fs.onOwnershipLost = () => lost.resolve("ok");
+  const close = {
+    unmount: () => outcome(fs.mounts.unmount(root!.id)),
+    dispose: () => outcome(fs.dispose()),
+    takeover: () => requestTakeover(name, lock),
+  };
+  const result = await settled(close[operation](), 4_000);
+  if (operation === "takeover" && result === "flush-failed") await settled(lost.promise, 1_000);
+  const seen = {
+    result,
+    closeRequests,
+    heldBefore,
+    heldAfter: locks.held(lock),
+    ownerLost: fs.ownershipLost,
+    terminateCalls: PageWorker.io[0]?.terminateCalls,
+  };
+  if (!seen.heldAfter) await fs.dispose().catch(() => {});
+  return seen;
+}
+
+switch (process.argv[2]) {
+  case "unmount":
+  case "dispose":
+  case "takeover":
+    console.log(JSON.stringify(await probeUnansweredClose(process.argv[2])));
+    process.exit(0);
+}
+
 if (process.argv[2] === "kernel-close-loss") {
   console.log(JSON.stringify(await probeLossDuringKernelClose()));
   process.exit(0);

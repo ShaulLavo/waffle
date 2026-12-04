@@ -346,6 +346,33 @@ test.each([
   },
 );
 
+test.each([
+  ["unmount", "VfsOwnerLostError", true],
+  ["dispose", Errno.EIO, false],
+  ["takeover", "flush-failed", true],
+] as const)(
+  "an unanswered OPFS close retires the worker and releases the lease: %s",
+  async (scenario, result, ownerLost) => {
+    const script = fileURLToPath(new URL("./fixtures/opfs-backend-probe.ts", import.meta.url));
+    const probe = Bun.spawn([process.execPath, script, scenario], {
+      stdout: "pipe",
+      stderr: "inherit",
+      signal: AbortSignal.timeout(7_000),
+    });
+    const output = await new Response(probe.stdout).text();
+    expect(await probe.exited).toBe(0);
+    expect(JSON.parse(output)).toEqual({
+      result,
+      closeRequests: 1,
+      heldBefore: true,
+      heldAfter: false,
+      ownerLost,
+      terminateCalls: 1,
+    });
+  },
+  8_000,
+);
+
 test("an OPFS worker failure, early, mid-probe or late, ends only a root whose disk uses that worker", async () => {
   const script = fileURLToPath(new URL("./fixtures/opfs-backend-probe.ts", import.meta.url));
   const probe = Bun.spawn([process.execPath, script], { stdout: "pipe", stderr: "inherit" });
