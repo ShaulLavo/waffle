@@ -1,5 +1,7 @@
 import { VfsKernelWorkerHost } from "../../vfs/worker/kernel-worker.js";
+import type { AuthorityRequest } from "../../vfs/transport/authority-lane.js";
 import type { KernelWorkerRequest } from "../../vfs/worker/protocol.js";
+import type { SpawnHost } from "../../vfs/worker/spawn-host.js";
 
 type KernelWorkerBody = KernelWorkerRequest extends infer Request
   ? Request extends KernelWorkerRequest
@@ -96,18 +98,29 @@ export function kernelWorkerClass(options: KernelWorkerFakeOptions = {}) {
 
 /** Hooks run before every request the kernel host serves. */
 export interface KernelRequestHooks {
-  /** Runs first, in arrival order; a returned promise holds the request. */
-  onRequest?: (req: KernelWorkerRequest) => void | Promise<void>;
+  /**
+   * Runs first, in arrival order; a returned promise holds the request. It sees the page's
+   * requests and the process owner's clones and exits on its authority lane.
+   */
+  onRequest?: (req: KernelWorkerRequest | AuthorityRequest) => void | Promise<void>;
 }
 
 /** Route every request `kernel` serves through the returned hooks first. */
 export function hookKernelRequests(kernel: VfsKernelWorkerHost): KernelRequestHooks {
   const hooks: KernelRequestHooks = {};
   const handle = kernel.handleRequest.bind(kernel);
-  // Forward every argument: a bound spawn port replies through `deliver`.
-  kernel.handleRequest = async (req, port, deliver) => {
+  // Forward every argument: the page's port replies through `deliver`.
+  kernel.handleRequest = async (req, deliver) => {
     await hooks.onRequest?.(req);
-    return handle(req, port, deliver);
+    return handle(req, deliver);
+  };
+  const spawns = Reflect.get(kernel, "spawns") as SpawnHost;
+  const serve = spawns.handle.bind(spawns);
+  // An authority lane's requests reach the spawn host without a page request.
+  spawns.handle = async (req, tag) => {
+    if (tag !== 0 && (req.type === "spawnFds" || req.type === "exitProcess"))
+      await hooks.onRequest?.(req);
+    return serve(req, tag);
   };
   return hooks;
 }

@@ -27,6 +27,7 @@ import type { KernelProcessTable } from "../vfs/kernel/process-table.js";
 import type { VfsConnection, VfsIdentity } from "../vfs/runtime-bridge.js";
 import { VfsGuestClient } from "../vfs/transport/guest-client.js";
 import type { LaneSupervisor } from "../vfs/transport/supervisor.js";
+import type { SpawnHost } from "../vfs/worker/spawn-host.js";
 import { hookKernelRequests, kernelWorkerClass } from "./fixtures/runtime-kernel-worker.js";
 import { testReservations } from "./fixtures/shared-memory-platform.js";
 import { inProcessOwner } from "./owner-page-helpers.js";
@@ -35,7 +36,7 @@ const moduleBytes = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 5, 4, 1, 1, 1, 
 const guestModule = new WebAssembly.Module(moduleBytes);
 declareModuleMemory(guestModule, moduleBytes);
 /** Every right a test descriptor needs, file and directory. */
-const ALL_RIGHTS = (1n << 29n) - 1n;
+export const ALL_RIGHTS = (1n << 29n) - 1n;
 
 /** Outcomes, not durations: the cap only turns a hang into a failure. */
 export async function until(check: () => boolean, label: string): Promise<void> {
@@ -106,8 +107,9 @@ const FILESYSTEM_METHODS = [
   "stageSuccessor",
   "attachSpawned",
   "exitSpawned",
-  "bindSpawnPort",
-  "fenceSpawnPort",
+  "openSpawnLane",
+  "fenceSpawnLane",
+  "releaseSpawnLane",
 ] as const;
 
 /**
@@ -308,8 +310,11 @@ export async function ownerVfsFixture(options: OwnerVfsOptions = {}) {
     return handle;
   }
 
+  const spawns = Reflect.get(kernel, "spawns") as SpawnHost;
   return {
     fs,
+    /** Clones and exits the kernel served, by transport: the page's port or an authority lane. */
+    spawnCalls: () => ({ ...spawns.calls }),
     kernel,
     engine,
     processTable,

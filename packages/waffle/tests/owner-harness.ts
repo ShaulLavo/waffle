@@ -17,12 +17,10 @@ import type { CallerContext } from "../vfs/types.js";
 import { initializeCommandExec } from "../proc/command-transfer.js";
 import { ProcessIdentityAllocator } from "../proc/identity.js";
 import { checkedJobLifetime, ProcessError, type ProcessKind } from "../proc/types.js";
+import { fakeKernelLane, type FakeKernel } from "./fixtures/authority-lane.js";
 
-/** A fake VFS kernel behind the owner's kernel port. */
-interface OwnerHarnessKernel {
-  spawnFds(parentPid: number, childPid: number, fds: readonly number[]): Promise<number[]>;
-  exitProcess(pid: number): Promise<void>;
-}
+/** A fake VFS kernel behind the owner's authority lane. */
+type OwnerHarnessKernel = FakeKernel;
 
 export interface OwnerHarnessOptions {
   readonly broker: WorkerProcessBroker;
@@ -108,10 +106,8 @@ export function createOwnerHarness(options: OwnerHarnessOptions) {
     : inProcessOwner(new ProcessOwnerService(page, options.barrier));
   const service = owner.service;
   const send = owner.send;
-  if (options.kernel) {
-    const port = kernelPort(options.kernel, ports);
-    send({ type: "kernel", port }, [port]);
-  }
+  const kernelLane = options.kernel ? fakeKernelLane(options.kernel) : undefined;
+  if (kernelLane) send({ type: "kernel", lane: kernelLane.sab, epoch: kernelLane.ownerEpoch });
   send({
     type: "root",
     key: 1,
@@ -211,6 +207,7 @@ export function createOwnerHarness(options: OwnerHarnessOptions) {
       open = false;
       owner.terminate();
       for (const port of ports) port.close();
+      kernelLane?.close();
     },
   };
 }
@@ -272,36 +269,6 @@ function ensurePipeRegistry(root: WorkerProcessTransport): PipePublicationRegist
   const handle = new PipePublicationRegistry().handle();
   root.data = { ...data, pipeRegistry: handle };
   return handle;
-}
-
-function kernelPort(kernel: OwnerHarnessKernel, ports: MessagePort[]): MessagePort {
-  const { port1, port2 } = new MessageChannel();
-  ports.push(port1, port2);
-  port1.onmessage = (event: MessageEvent) => {
-    const message = event.data as {
-      id: number;
-      type: string;
-      parentPid: number;
-      childPid: number;
-      fds: number[];
-      pid: number;
-    };
-    const call =
-      message.type === "spawnFds"
-        ? kernel.spawnFds(message.parentPid, message.childPid, message.fds)
-        : kernel.exitProcess(message.pid);
-    call.then(
-      (result) => port1.postMessage({ id: message.id, ok: true, result }),
-      (error: { errno?: number; message?: string }) =>
-        port1.postMessage({
-          id: message.id,
-          ok: false,
-          errno: error?.errno,
-          message: String(error?.message ?? error),
-        }),
-    );
-  };
-  return port2;
 }
 
 /**

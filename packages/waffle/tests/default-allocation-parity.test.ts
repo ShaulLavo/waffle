@@ -80,7 +80,8 @@ function withExecutionObservation(expected: string[]) {
 }
 /**
  * The page root spawns through the process owner: the owner's fault word, the root image's
- * request lane and the owner Worker, all made while the root is adopted.
+ * request lane, the owner Worker and the owner's 68 KiB authority lane on the VFS kernel, all
+ * made while the root is adopted.
  */
 function withProcessOwner(expected: string[]) {
   const made = (constructor: string, descriptor: unknown) =>
@@ -97,6 +98,7 @@ function withProcessOwner(expected: string[]) {
     .concat(
       made("SharedArrayBuffer", { initial: 4, maximum: 4, growable: false }),
       made("SharedArrayBuffer", { initial: 16, maximum: 16, growable: false }),
+      made("SharedArrayBuffer", { initial: 69632, maximum: 69632, growable: false }),
       made("Worker", {
         url: "process-owner-worker",
         options: { type: "module", name: "waffle-process-owner" },

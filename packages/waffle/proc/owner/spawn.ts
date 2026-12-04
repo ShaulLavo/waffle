@@ -33,6 +33,8 @@ import {
 } from "../types.js";
 import type { WorkerDescriptorBinding, WorkerProcessTransport } from "../worker-client.js";
 import { retainChildToken } from "../worker-pipes.js";
+import { MAX_SPAWN_FDS } from "../../vfs/transport/lane-layout.js";
+import { KernelLaneLost } from "./kernel-lane.js";
 import type { OwnerLaneView } from "./lane.js";
 
 /** One process directory the page adopted, with the shared allocators its spawns draw from. */
@@ -102,7 +104,7 @@ export interface OwnerKernel {
 }
 
 export interface OwnerSpawnHost {
-  /** The owner's kernel port; a runtime without a VFS kernel spawns without kernel fds. */
+  /** The owner's kernel lane; a runtime without a VFS kernel spawns without kernel fds. */
   readonly kernel?: OwnerKernel;
   /** Posts the payload to the page. A throw is a process-owner fault. */
   launch(payload: OwnerLaunchPayload): void;
@@ -166,7 +168,7 @@ export async function serveSpawn(
     if (prepared.kernelFds.length) cloned = await cloneKernelFds(image, prepared, host.kernel);
     await host.barrier?.("cloned");
   } catch (error) {
-    await rollback(prepared, cloned !== undefined, host);
+    await rollback(prepared, cloned !== undefined || kernelMayHoldClone(error), host);
     return failure(error);
   }
   let transport: WorkerProcessTransport;
@@ -198,6 +200,14 @@ function cloneKernelFds(
 ): Promise<number[]> {
   if (!kernel) throw fail(ProcessErrno.BADF, "runtime has no filesystem kernel");
   return kernel.spawnFds(image.vfsPid, prepared.vfsPid, prepared.kernelFds);
+}
+
+/**
+ * A clone the kernel took before its reply was lost may own a pending record and its
+ * descriptions; its rollback exit holds the stamp until the kernel stop proves them gone.
+ */
+function kernelMayHoldClone(error: unknown): boolean {
+  return error instanceof KernelLaneLost && error.published;
 }
 
 function failure(error: unknown): number {
@@ -278,6 +288,9 @@ function prepare(image: OwnerImage, raw: unknown, stamp: DirectoryStampUnit): Pr
   const retained: Retained = { pipeRefs: [], kernelFds: [], kernelResources: [], resources: [] };
   try {
     retainResources(image, pid, request, retained);
+    // One SPAWN_FDS carries at most this many: refused before anything reaches the kernel.
+    if (retained.kernelFds.length > MAX_SPAWN_FDS)
+      throw fail(ProcessErrno.TOOBIG, "too many filesystem descriptions to inherit");
   } catch (error) {
     for (const ref of retained.pipeRefs) ref.close();
     root.pipes.collectProcess(pid);
@@ -300,6 +313,9 @@ function prepare(image: OwnerImage, raw: unknown, stamp: DirectoryStampUnit): Pr
     data: request.data,
   };
 }
+
+/** The largest fd a SPAWN_FDS frame can carry. */
+const MAX_WIRE_FD = 0x7fff_ffff;
 
 interface Retained {
   readonly pipeRefs: { close(): void }[];
@@ -324,6 +340,9 @@ function retainResources(
   for (let index = 0; index < request.resources.length; index++) {
     const token = request.resources[index];
     if (isFilesystemKernelFdToken(token)) {
+      // SPAWN_FDS carries int32 fds: a larger number would wrap into some other descriptor.
+      if (token.kernelFd > MAX_WIRE_FD)
+        throw fail(ProcessErrno.BADF, "filesystem descriptor is out of range");
       into.kernelFds.push(token.kernelFd);
       into.kernelResources.push(index);
       into.resources.push(token);

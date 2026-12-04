@@ -12,9 +12,8 @@ import { ROOT_CALLER } from "../../vfs/types.js";
 import { createTestIdentity, localProcessFilesystem } from "./vfs-test-identity.js";
 import { attachOwner, inProcessOwner } from "../owner-page-helpers.js";
 import type { SpawnedFilesystem, StagedSuccessor } from "../../browser/process-broker/contracts.js";
-import { Errno, isVfsErrnoError, VfsErrnoError } from "../../vfs/errno.js";
 import { SpawnHost } from "../../vfs/worker/spawn-host.js";
-import type { KernelWorkerRequest } from "../../vfs/worker/protocol.js";
+import { localSpawnLanes } from "./authority-lane.js";
 import {
   createSpawnedVfsIdentity,
   revokeVfsIdentity,
@@ -56,35 +55,17 @@ interface LocalKernel {
 
 /**
  * Owner spawn against the in-thread kernel, as `SharedFilesystem` does against the kernel
- * Worker: the owner's spawn port clones kernel fds through the production `SpawnHost`, and page
- * receipt claims the child's record, which its lane adopts when the child connects. The bound
- * port joins `ports`, which teardown closes, as the kernel Worker's exit would.
+ * Worker: the owner's authority lane clones kernel fds through the production `SpawnHost`, and
+ * page receipt claims the child's record, which its lane adopts when the child connects.
+ * Teardown closes the dispatcher, as the kernel Worker's exit would.
  */
-function ownerSpawnKernel(kernel: LocalKernel, ports: MessagePort[]) {
+function ownerSpawnKernel(kernel: LocalKernel) {
   const table = kernel.processTable;
-  // A bound port may send only `spawnFds` and `exitProcess`; `admit` refuses the rest.
-  const answer = (req: KernelWorkerRequest, tag: number): Promise<unknown> | unknown => {
-    spawns.admit(tag, req.type);
-    if (req.type === "spawnFds") return spawns.handle(req, tag);
-    if (req.type === "exitProcess") return table.exitProcess(req.pid);
-    throw new VfsErrnoError(Errno.EBADF, "Spawn port refused");
-  };
-  const spawns: SpawnHost = new SpawnHost(kernel, async (req, tag, post) => {
-    try {
-      post({ id: req.id, ok: true, result: await answer(req, tag) });
-    } catch (error) {
-      const errno = isVfsErrnoError(error) ? error.errno : undefined;
-      post({ id: req.id, ok: false, errno, message: String(error) });
-    }
-  });
+  const lanes = localSpawnLanes(new SpawnHost(kernel), kernel.supervisor);
   return {
-    async bindSpawnPort(port: MessagePort) {
-      ports.push(port);
-      return spawns.bind(port);
-    },
-    async fenceSpawnPort(tag: number) {
-      await spawns.handle({ id: 0, type: "fenceSpawnPort", spawnPort: tag }, 0);
-    },
+    openSpawnLane: lanes.openSpawnLane,
+    fenceSpawnLane: lanes.fenceSpawnLane,
+    releaseSpawnLane: lanes.releaseSpawnLane,
     async attachSpawned(template: VfsIdentity, child: SpawnedFilesystem): Promise<StagedSuccessor> {
       const identity = createSpawnedVfsIdentity(template, child.pid, child.parentCaller);
       const mode = child.cloned ? "adopt" : "create";
@@ -259,10 +240,7 @@ export async function runExecIntegration(options: {
     // installed Node Worker host runs guests only.
     processOwnerWorker: inProcessOwner().source,
     // Page receipt claims each child's kernel record; its lane adopts it on first connect.
-    filesystem: Object.assign(
-      localProcessFilesystem(kernel, ports),
-      ownerSpawnKernel(kernel, ports),
-    ),
+    filesystem: Object.assign(localProcessFilesystem(kernel, ports), ownerSpawnKernel(kernel)),
     launch(context) {
       launching = `${context.pid}:${context.generation}`;
       events.push(`admitting:${launching}`);

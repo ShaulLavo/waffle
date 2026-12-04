@@ -1520,6 +1520,7 @@ export class BrowserProcessBroker {
         ),
       );
       if (physicalHandles) stops.push(physicalHandles);
+      stops.push(this.owners.host.retryStop((error) => this.report(error)));
       const errors: unknown[] = [];
       for (const result of await Promise.allSettled(stops))
         if (result.status === "rejected") errors.push(result.reason);

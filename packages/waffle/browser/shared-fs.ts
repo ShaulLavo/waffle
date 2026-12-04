@@ -29,6 +29,7 @@ import {
   createSiblingVfsIdentity,
   fsErrno,
   getVfsDescriptor,
+  initializeLane,
   isVfsIdentityRevoked,
   isVfsTemplateRevoked,
   reapVfsIdentity,
@@ -56,7 +57,7 @@ import type {
 } from "../vfs/types.js";
 import { consentToRelease, releaseTimeout } from "../vfs/ownership/takeover.js";
 import { VfsOwnerLostError } from "../vfs/transport/lane-layout.js";
-import { VfsWorkerHostClient } from "../vfs/worker/host-client.js";
+import { VfsWorkerHostClient, type LaneAdmission } from "../vfs/worker/host-client.js";
 import {
   ReplySendError,
   type Entry,
@@ -65,7 +66,7 @@ import {
 } from "../vfs/worker/protocol.js";
 import type { OperationBinding } from "./operations/protocol.js";
 import { RollbackError } from "./rollback-error.js";
-import type { SpawnedFilesystem, StagedSuccessor } from "./process-broker/contracts.js";
+import type { SpawnLane, SpawnedFilesystem, StagedSuccessor } from "./process-broker/contracts.js";
 import { createModuleWorker, type WorkerSource } from "./worker/source.js";
 
 export interface StatOptions {
@@ -411,8 +412,10 @@ export class SharedFilesystem {
   /** Spec §12 mount manager over the kernel Worker's namespace. */
   readonly mounts: MountManager;
   ownershipLost = false;
-  /** Owner kernel ports to tell when the kernel Worker is lost. */
-  private readonly spawnPortLosses = new Set<() => void>();
+  /** Run once the kernel Worker is stopped: the process owner's proof that its records died. */
+  private readonly stopListeners = new Set<() => void>();
+  /** The process owner's authority lanes, woken on loss; each stays until its fence proves it gone. */
+  private readonly authorityLanes = new Map<number, AuthorityLane>();
   onOwnershipLost?: () => void;
   onStateChange?: SharedFilesystemStateObserver;
 
@@ -533,6 +536,9 @@ export class SharedFilesystem {
       ),
     );
     this.host = client;
+    // A startup step that throws below stops the kernel, which settles `init` with nothing left
+    // to observe it; otherwise `readyPromise` reports that outcome.
+    ready.catch(() => {});
     if (releaseHandler) {
       client.onReleaseRequest = (workspace, expiresAt) =>
         answerRelease(releaseHandler, workspace, expiresAt);
@@ -879,21 +885,91 @@ export class SharedFilesystem {
     return this.released(this.track(this.kernelReleasing(pid, this.host.exitProcess(pid))));
   }
 
-  /** Give the process owner its own kernel host port; resolves to the port's fence tag. */
-  bindSpawnPort(port: MessagePort, lost: () => void): Promise<number> {
-    return this.admit(async () => {
-      const tag = await this.host.bindSpawnPort(port);
-      // A loss during the bind already ran; the owner's port must still hear of it.
-      if (this.ownershipLost) lost();
-      else this.spawnPortLosses.add(lost);
-      return tag;
+  /**
+   * The process owner's authority lane. Its id comes from the runtime identity allocator, so no
+   * guest lane can collide with it, and its 68 KiB are charged to the runtime. It is woken on
+   * loss and `stopped` is registered before the kernel admits it, so a loss at any point reaches
+   * the owner. Only the kernel's own refusal proves it holds nothing under the lane's id: the
+   * lane is then woken as lost and `stopped` runs at once. Otherwise `stopped` runs only once the
+   * kernel Worker is terminated. The lane retires by the rule at `retireAuthorityLane`.
+   */
+  openSpawnLane(stopped: () => void): SpawnLane {
+    if (this.sealed) throw new FilesystemError(11, "Filesystem is disposed");
+    const laneId = Atomics.add(new Int32Array(this.allocator), 0, 1);
+    const sab = initializeLane(this.allocateLane, this.ownerEpoch);
+    const unlisten = this.onKernelStopped(stopped);
+    const lane: AuthorityLane = { laneId, sab, ownerDone: false, kernelDone: false };
+    lane.admission = this.track(this.host.attachAuthorityLane(laneId, sab)).then((admission) => {
+      if (admission === "admitted") return admission;
+      wakeVfsLaneLost({ sab });
+      if (admission === "lost") return admission;
+      if (unlisten()) runStopListener(stopped);
+      lane.kernelDone = true;
+      this.retireAuthorityLane(lane);
+      return admission;
     });
+    this.authorityLanes.set(laneId, lane);
+    if (this.ownershipLost) wakeVfsLaneLost({ sab });
+    return { laneId, sab, ownerEpoch: this.ownerEpoch };
   }
 
-  /** Refuse the owner port's later requests, join its admitted ones and reap its pending records. */
-  fenceSpawnPort(tag: number): Promise<void> {
-    if (this.kernelStopped) return Promise.resolve();
-    return this.released(this.track(this.host.fenceSpawnPort(tag)));
+  /**
+   * Seal the lane in the kernel once the owner is stopping, even if its terminate threw: a
+   * live owner's later requests go unserved. Join its in-flight request and reap the records it
+   * left pending. Only the kernel's acknowledgement counts as the kernel letting go: a fence it
+   * never answered leaves the lane to the kernel Worker's termination. At most once.
+   */
+  async fenceSpawnLane(laneId: number): Promise<void> {
+    const lane = this.authorityLanes.get(laneId);
+    if (!lane || lane.fenced) return;
+    lane.fenced = true;
+    if ((await lane.admission) !== "admitted" || lane.kernelDone) return;
+    try {
+      await this.track(this.host.fenceSpawnLane(laneId));
+    } catch {
+      // Unproven: the kernel may still hold the lane's records until its Worker is terminated.
+      return;
+    }
+    lane.kernelDone = true;
+    this.retireAuthorityLane(lane);
+  }
+
+  /**
+   * The owner can no longer map the lane: its Worker's terminate returned, or after the kernel's
+   * stop it dropped its view (`kernel-released`).
+   */
+  releaseSpawnLane(laneId: number): void {
+    const lane = this.authorityLanes.get(laneId);
+    if (!lane) return;
+    lane.ownerDone = true;
+    this.retireAuthorityLane(lane);
+  }
+
+  /**
+   * The one retirement rule for an authority lane. Its entry, with the page's reference to the
+   * buffer and so its charge, goes exactly when both sides let go of it:
+   * - the owner: `kernel-released`, or a terminate that returned (`releaseSpawnLane`);
+   * - the kernel: its refusal, its fence acknowledgement, or a successful kernel terminate.
+   * Either order converges here, and the charge returns as `releaseLanes` returns a stopped
+   * process's lanes. After the kernel's acknowledgement its dispatcher may still hold the
+   * detached view in an idle doorbell wait, which only reads it, for a bounded time: the detach
+   * wakes it, and its recheck ends it within 250 ms. The ledger counts that backing until the
+   * engine collects it.
+   */
+  private retireAuthorityLane(lane: AuthorityLane): void {
+    if (!lane.ownerDone || !lane.kernelDone) return;
+    this.authorityLanes.delete(lane.laneId);
+    this.releaseLane?.(lane.sab);
+  }
+
+  /** Returns whether the listener was still registered, so it ran here or will run at stop. */
+  private onKernelStopped(listener: () => void): () => boolean {
+    if (this.kernelStopped) {
+      runStopListener(listener);
+      return () => false;
+    }
+    this.stopListeners.add(listener);
+    return () => this.stopListeners.delete(listener);
   }
 
   /**
@@ -1125,13 +1201,26 @@ export class SharedFilesystem {
     if (this.kernelStopped) return;
     this.kernelWorker.terminate();
     this.kernelStopped = true;
-    // Its exit is this page's own doing, not a loss. Startup may have failed before a client.
-    (this.host as VfsWorkerHostClient | undefined)?.stopExitWatch();
+    // Its exit is this page's own doing, not a loss. No reply can come now: a request in flight,
+    // such as an authority lane's admission, settles. Startup may have failed before a client.
+    const host = this.host as VfsWorkerHostClient | undefined;
+    host?.stopExitWatch();
+    host?.stopped(this.fatal ?? new VfsOwnerLostError("filesystem kernel stopped"));
+    const listeners = Array.from(this.stopListeners);
+    this.stopListeners.clear();
+    for (const listener of listeners) runStopListener(listener);
+    for (const lane of Array.from(this.authorityLanes.values())) {
+      lane.kernelDone = true;
+      this.retireAuthorityLane(lane);
+    }
   }
 
-  /** Whether this facade terminated its kernel and OPFS I/O Workers. */
+  /**
+   * Whether this facade terminated its kernel and OPFS I/O Workers, and every authority lane
+   * retired, so no process owner can still map one. The runtime refunds lanes only on this proof.
+   */
   get stopped(): boolean {
-    return this.workersStopped;
+    return this.workersStopped && this.authorityLanes.size === 0;
   }
 
   /**
@@ -1149,11 +1238,9 @@ export class SharedFilesystem {
     for (const lanes of this.siblingLanes.values()) {
       for (const sibling of lanes.values()) wakeVfsLaneLost(sibling);
     }
+    for (const lane of this.authorityLanes.values()) wakeVfsLaneLost(lane);
     this.stopWatches();
     attemptStop(() => this.stopWorkers());
-    // The process owner waits on its own kernel port, which no lane wake reaches.
-    for (const lost of Array.from(this.spawnPortLosses)) notifyLost(lost);
-    this.spawnPortLosses.clear();
     if (!this.disposed) this.transitionState({ status: "failed", error });
     this.onOwnershipLost?.();
   }
@@ -1599,10 +1686,22 @@ export class SharedFilesystem {
   }
 }
 
-/** A loss listener's throw must not stop the rest of the loss handling. */
-function notifyLost(lost: () => void): void {
+interface AuthorityLane {
+  readonly laneId: number;
+  readonly sab: SharedArrayBuffer;
+  admission?: Promise<LaneAdmission>;
+  /** The owner's host asked the kernel to seal it. */
+  fenced?: boolean;
+  /** The owner let go: it was terminated, or it dropped its view. */
+  ownerDone: boolean;
+  /** The kernel let go: it refused the lane, acknowledged its fence, or was terminated. */
+  kernelDone: boolean;
+}
+
+/** A stop listener's throw must not stop the rest of the stop handling. */
+function runStopListener(listener: () => void): void {
   try {
-    lost();
+    listener();
   } catch {
     // The listener's owner reports its own failure.
   }

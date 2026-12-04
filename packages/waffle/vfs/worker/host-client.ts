@@ -46,7 +46,16 @@ interface PendingRequest {
   readonly resolve: (value: unknown) => void;
   readonly reject: (err: Error) => void;
   readonly onPart: ((value: unknown) => void) | undefined;
+  /** Settles a request this client abandons unanswered; `reject` otherwise. */
+  readonly abandon?: (err: Error) => void;
 }
+
+/**
+ * How the kernel answered an authority lane's admission. `refused`: it answered no, or never
+ * got the request, so it holds nothing under the lane. `lost`: no answer can come, whatever the
+ * kernel did with it.
+ */
+export type LaneAdmission = "admitted" | "refused" | "lost";
 
 class MountTableChangedError extends Error {
   constructor(readonly original: Error) {
@@ -153,6 +162,18 @@ export class VfsWorkerHostClient {
     }
   }
 
+  /**
+   * The page stopped the kernel Worker without a loss (a startup failure, or disposal): reject
+   * every pending and later request, since no reply can come, and report nothing. Idempotent.
+   */
+  stopped(error: Error): void {
+    // A disposed client already refuses every request; its own disposal settles the rest.
+    if (this.fatal || this.disposed) return;
+    this.fatal = error;
+    this.stopExitWatch();
+    this.rejectPending(error);
+  }
+
   private notify(data: KernelWorkerNotification): void {
     if (data.type === "exit-lock") {
       this.armExitWatch(data.name, data.held);
@@ -231,7 +252,7 @@ export class VfsWorkerHostClient {
   private rejectPending(error: Error): void {
     const entries = Array.from(this.pending.values());
     this.pending.clear();
-    for (const entry of entries) entry.reject(error);
+    for (const entry of entries) (entry.abandon ?? entry.reject)(error);
   }
 
   /**
@@ -366,13 +387,20 @@ export class VfsWorkerHostClient {
     return this.call({ type: "publishProcess", pid }) as Promise<void>;
   }
 
-  /** Bind `port` as another host port of this kernel; resolves to its fence tag. */
-  bindSpawnPort(port: MessagePort): Promise<number> {
-    return this.call({ type: "bindSpawnPort", port }, [port]) as Promise<number>;
+  /** Admit the process owner's authority lane; its id tags the records it clones. */
+  attachAuthorityLane(laneId: number, sab: SharedArrayBuffer): Promise<LaneAdmission> {
+    const outcome = Promise.withResolvers<LaneAdmission>();
+    const request = { type: "attachAuthorityLane", laneId, sab } as const;
+    this.call(request, [], undefined, () => outcome.resolve("lost")).then(
+      () => outcome.resolve("admitted"),
+      () => outcome.resolve("refused"),
+    );
+    return outcome.promise;
   }
 
-  fenceSpawnPort(spawnPort: number): Promise<void> {
-    return this.call({ type: "fenceSpawnPort", spawnPort }) as Promise<void>;
+  /** Seal the authority lane, join its in-flight request and reap its pending records. */
+  fenceSpawnLane(laneId: number): Promise<void> {
+    return this.call({ type: "fenceSpawnLane", laneId }) as Promise<void>;
   }
 
   stat(path: string, follow = true): Promise<PathStat> {
@@ -780,12 +808,16 @@ export class VfsWorkerHostClient {
     body: DistributiveOmit<KernelWorkerRequest, "id">,
     transfer: Transferable[] = [],
     onPart?: PendingRequest["onPart"],
+    abandon?: PendingRequest["abandon"],
   ): Promise<unknown> {
     if (this.fatal && !(this.fenced && body.type === "dispose")) return Promise.reject(this.fatal);
     if (this.disposed) return Promise.reject(disposedError());
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject, onPart });
+      this.pending.set(
+        id,
+        abandon ? { resolve, reject, onPart, abandon } : { resolve, reject, onPart },
+      );
       this.worker.postMessage({ ...body, id }, transfer);
     });
   }

@@ -139,8 +139,9 @@ export type RuntimeFilesystem = Omit<
   | "stopped"
   | "attachSpawned"
   | "exitSpawned"
-  | "bindSpawnPort"
-  | "fenceSpawnPort"
+  | "openSpawnLane"
+  | "fenceSpawnLane"
+  | "releaseSpawnLane"
   | "releaseLanes"
   | "createPrivateIdentity"
   | "exposeProcess"
@@ -1023,8 +1024,9 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
             stageSuccessor: (source, keptFds) => filesystem.stageSuccessor(source, keptFds),
             attachSpawned: (template, child) => filesystem.attachSpawned(template, child),
             exitSpawned: (pid) => filesystem.exitSpawned(pid),
-            bindSpawnPort: (port, lost) => filesystem.bindSpawnPort(port, lost),
-            fenceSpawnPort: (tag) => filesystem.fenceSpawnPort(tag),
+            openSpawnLane: (stopped) => filesystem.openSpawnLane(stopped),
+            fenceSpawnLane: (laneId) => filesystem.fenceSpawnLane(laneId),
+            releaseSpawnLane: (laneId) => filesystem.releaseSpawnLane(laneId),
           },
           identities,
           registry: activeRegistry,
@@ -1224,10 +1226,14 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
         await Promise.all(hooks.map(attempt));
         consumers.clear();
         await attempt(() => filesystem.dispose());
-        // Workers that did not stop may still map their lanes: keep the charges and this page's
-        // guard, so no successor starts over them. A failure after they stopped, such as the
-        // final sync, is still reported below.
-        if (!filesystem.stopped) throwFailures();
+        // Workers that did not stop, or an owner not proven to have let go of its authority lane,
+        // may still map their lanes: keep the charges and this page's guard, so no successor
+        // starts over them, even when no stop reported an error. A failure after they stopped,
+        // such as the final sync, is still reported below.
+        if (!filesystem.stopped) {
+          if (!failures.length) failures.push(new Error("Runtime Workers may still map lanes"));
+          throwFailures();
+        }
         reservations.dispose();
         restoreControlAllocator();
         adapters.clear();
