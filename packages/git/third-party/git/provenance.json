@@ -38,10 +38,12 @@
       "Share the tree parser's reserved-name rule as isReservedEntryName, exported from managers",
       "Pass the resolved gitdir to statusMatrix's ignore check",
       "Check each leading directory of an ignored path, then the path, against the .gitignore files above it, the deepest first, as native prep_exclude does",
-      "Escape quotes and backslashes in config subsection names when writing",
+      "Escape quotes and backslashes in config subsection names in every header written",
       "Read config values with U+2028 or U+2029 up to the end of the line",
       "Trim config lines of ASCII whitespace only, skipping a leading UTF-8 BOM",
       "Read a config section header's comment up to the end of the line",
+      "Read several config section headers and a variable on one line, and keep the header when writing or removing the variable",
+      "Remove a config section by line, from a line whose first header matches, as native does",
       "Keep form feed and vertical tab in config values, as Git's isspace does",
       "Write a symbolic ref's target without trimming it",
       "Read loose refs as native parse_loose_ref_contents does: ASCII whitespace, ref: with optional space, NUL-ended targets, either-case IDs with trailing metadata",
@@ -53,6 +55,7 @@
       "Refuse packed-refs with EILSEQ when a record's name is not valid UTF-8",
       "Read a config variable with no '=' as boolean true",
       "Read .git/shallow in native fgets records and refuse one without an object ID",
+      "Return a conflicted merge's result tree, conflict markers included, on the MergeConflictError, for native's AUTO_MERGE",
       "Replace an existing path and keep the target's bytes when writing a symbolic link",
       "Restore the mode in a forced checkout unless only the executable bit differs and the command's core.fileMode is false",
       "Read core.fileMode in the work-tree walker from the command's hook, parsed as native does",
@@ -63,7 +66,10 @@
       "Make a regular file executable only when its owner may execute it",
       "Leave CRLF conversion to the command's filesystem hook instead of decoding the bytes as UTF-8",
       "Check the index version before its checksum, skip an all-zero checksum, and refuse index versions other than 2 and assume-unchanged entries with a plain error",
-      "Refuse a required index extension, such as a split index's link"
+      "Refuse a required index extension, such as a split index's link",
+      "Stop isDescendent at a commit listed in .git/shallow before comparing its parents, as native grafts it",
+      "Check pack indexes as native add_packed_git, open_pack_index and load_idx do: skip an index without a regular pack, one that cannot be opened, or one load_idx refuses in every packed lookup, and refuse a version 1 index beside its pack with the code UnsupportedPackIndex",
+      "Export packIndexObjects, an index's sorted object IDs through the command's pack index cache, or null for an index without its pack"
     ],
     "licenseSha256": "b916888fb16893c3a1df138543f994b96bb6892d74b6777c3a080d9cd2520c48"
   },
