@@ -227,11 +227,11 @@ const handOuts = {
     program: "",
   },
   installProgramsLauncher: { runtime: "", setup: "", install: ",{launcher}", program: "" },
-  // A getter that names the custom launcher only while the launcher is being chosen.
+  // A getter that names the custom launcher only on its first read.
   installProgramsLauncherGetter: {
     runtime: "",
     setup: "",
-    install: ",{get launcher(){return launcherReads++<2?launcher:undefined}}",
+    install: ",{get launcher(){return launcherReads++<1?launcher:undefined}}",
     program: "",
   },
   programLaunchHook: {
@@ -362,6 +362,40 @@ for (const midRun of [false, true])
       ),
     );
   }, 30_000);
+
+test("a command killed right after adoption keeps its root's buffers until the command settles", () => {
+  runScript(
+    commandRootScript(
+      "none",
+      `
+      const values=Reflect.get(globalThis[Symbol.for("waffle.shared-memory.ledger")],"values");
+      const prototype=Object.getPrototypeOf(broker);
+      const adopt=prototype.adoptCommandRoot;
+      const retire=prototype.retireCommandRoot;
+      let command, retiredState;
+      // Killed once adopted, before its first spawn: the process owner never starts.
+      prototype.adoptCommandRoot=async function(...args){
+        await adopt.apply(this,args);
+        void command.kill();
+      };
+      // run-command still holds the root after its retirement: give a refund every turn to land.
+      prototype.retireCommandRoot=async function(root){
+        await retire.call(this,root);
+        for (let turn=0;turn<20;turn++) await new Promise((resolve)=>setTimeout(resolve,0));
+        retiredState=values.get(root.directory)?.state;
+      };
+      const before=directories();
+      command=runtime.spawn("/usr/bin/cat",["/hello"]);
+      assert.equal((await command.result).exit,null);
+      assert.equal(Reflect.get(owner,"worker"),undefined);
+      assert.equal(retiredState,"live");
+      // Once the command settled, its root's buffers return.
+      await settled();
+      assert.equal(directories(),before);
+    `,
+    ),
+  );
+}, 30_000);
 
 test("a processHost assigned after createRuntime never receives the runtime's roots", () => {
   const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);

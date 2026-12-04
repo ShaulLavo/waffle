@@ -1,3 +1,4 @@
+import { commandRootReleased } from "../command-owner.js";
 import { checkGuestImage } from "./guest-admission.js";
 import { filesystemIdentity } from "./descriptor-transport.js";
 import { HeldLanes } from "./held-lanes.js";
@@ -271,7 +272,8 @@ export class ProcessImages {
   /**
    * A retired root. A command root's process directory, exec transfer buffer and pipe registry:
    * `runtime.run` minted them, so they return once the process owner dropped the root, every
-   * image of its tree physically stopped, and no embedder code could have reached them. Until
+   * image of its tree physically stopped, run-command let go of it, and no embedder code could
+   * have reached them. Until
    * then only weak references wait here, so a proof that never comes leaves them to receipts.
    */
   rootRetired(
@@ -289,13 +291,15 @@ export class ProcessImages {
       buffer: new WeakRef(buffer),
     }));
     const unmapped = this.#directories.unmapped(workerProcessDirectoryId(root));
-    void Promise.all([ownerDropped, unmapped]).then(([dropped, stopped]) => {
-      if (!dropped || !stopped || !this.options.processesPrivate?.()) return;
-      for (const { label, buffer } of held) {
-        const backing = buffer.deref();
-        if (backing) this.options.reservations.release(label, backing);
-      }
-    });
+    void Promise.all([ownerDropped, unmapped, commandRootReleased(root)]).then(
+      ([dropped, stopped]) => {
+        if (!dropped || !stopped || !this.options.processesPrivate?.()) return;
+        for (const { label, buffer } of held) {
+          const backing = buffer.deref();
+          if (backing) this.options.reservations.release(label, backing);
+        }
+      },
+    );
   }
 
   /** Embedder code may reach `root`'s buffers: they keep their charges until their receipts. */
