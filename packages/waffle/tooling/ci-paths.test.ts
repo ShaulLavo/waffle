@@ -331,9 +331,8 @@ const consumerFilters = [
 test("relay image inputs stay out of unrelated consumer gates", () => {
   for (const path of [
     ".github/workflows/relay-image.yml",
-    "packages/waffle-relay/Dockerfile",
-    "packages/waffle-relay/.dockerignore",
-    "packages/waffle-relay/scripts/prepare-relay-image.ts",
+    "packages/waffle-relay/server/Dockerfile",
+    "packages/waffle-relay/scripts/stage-server.ts",
   ])
     for (const name of consumerFilters)
       expect(selected(name, path), `${name}: ${path}`).toBe(false);
@@ -394,38 +393,83 @@ test("shared workflow inputs select the gates that consume them", () => {
   expect(selected("network", ".github/actions/rust-build-cache/action.yml")).toBe(false);
 });
 
-test("release workflow publishes to npm with Changesets and OIDC provenance", () => {
-  const release = record(
-    YAML.parse(
-      readFileSync(new URL("../../../.github/workflows/release.yml", import.meta.url), "utf8"),
-    ),
+const release = record(
+  YAML.parse(
+    readFileSync(new URL("../../../.github/workflows/release.yml", import.meta.url), "utf8"),
+  ),
+);
+const qualifyJob = record(record(release.jobs).qualify);
+const releaseJob = record(record(release.jobs).release);
+
+test("release workflow qualifies and publishes the same main push commit", () => {
+  expect(release.on).toEqual({ push: { branches: ["main"] } });
+  expect(release.permissions).toEqual({ contents: "read" });
+  expect(qualifyJob.permissions).toEqual({ actions: "read", contents: "read" });
+  expect(qualifyJob.if).toBe("github.repository == 'ShaulLavo/waffle'");
+  expect(releaseJob.permissions).toEqual({ contents: "write", "id-token": "write" });
+  expect(releaseJob.needs).toBe("qualify");
+  expect(releaseJob.if).toBe(
+    "needs.qualify.result == 'success' && needs.qualify.outputs.version_changed == 'true'",
   );
-  const trigger = record(record(release.on).push);
-  expect(trigger.branches).toEqual(["main"]);
-  expect(record(release.permissions).contents).toBe("write");
-  expect(record(release.permissions)["pull-requests"]).toBe("write");
-  expect(record(release.permissions)["id-token"]).toBe("write");
-  const releaseJob = record(record(release.jobs).release);
+  for (const job of [qualifyJob, releaseJob]) {
+    if (!Array.isArray(job.steps)) throw new Error("expected release steps");
+    const checkout = job.steps.map(record).find((step) => step.uses === "actions/checkout@v4");
+    expect(record(checkout?.with).ref).toBe("${{ github.sha }}");
+  }
+});
+
+test("release waits for successful CI on its exact main push", () => {
+  if (!Array.isArray(qualifyJob.steps)) throw new Error("expected qualification steps");
+  const wait = qualifyJob.steps.map(record).find((step) => step.id === "ci");
+  expect(wait?.if).toBe("steps.version.outputs.changed == 'true'");
+  const command = `
+    gh() {
+      [[ "$*" == "api --method GET repos/$GH_REPO/actions/workflows/ci.yml/runs -f branch=main -f event=push -f head_sha=$GITHUB_SHA -F per_page=1 --jq "* ]] || return 1
+      [[ "$CI_CONCLUSION" != api-error ]] || return 1
+      if [[ -n "\${CI_READY:-}" ]]; then
+        printf '%s\\thttps://github.com/%s/actions/runs/1\\n' "$CI_CONCLUSION" "$GH_REPO"
+      fi
+    }
+    sleep() {
+      echo 'Waiting for pending CI'
+      export CI_READY=1
+    }
+    ${String(wait?.run)}
+  `;
+  for (const conclusion of ["success", "failure", "cancelled", "skipped", "api-error"]) {
+    const result = Bun.spawnSync(["bash", "-eo", "pipefail", "-c", command], {
+      env: {
+        ...process.env,
+        GH_REPO: "ShaulLavo/waffle",
+        GITHUB_SHA: "532667dad7657283f6bf6150b9fbbd707a70944c",
+        CI_CONCLUSION: conclusion,
+        CI_READY: "",
+      },
+      timeout: 5_000,
+    });
+    expect(result.exitCode, conclusion).toBe(conclusion === "success" ? 0 : 1);
+    if (conclusion === "api-error") continue;
+    expect(result.stdout.toString()).toContain("Waiting for pending CI");
+    expect(result.stdout.toString()).toContain(
+      "https://github.com/ShaulLavo/waffle/actions/runs/1",
+    );
+  }
+});
+
+test("release workflow publishes to npm with Changesets and OIDC provenance", () => {
   if (!Array.isArray(releaseJob.steps)) throw new Error("expected release steps");
   const releaseSteps = releaseJob.steps.map(record);
   const authStep = releaseSteps.find((entry) => entry.name === "Configure npm authentication");
   expect(String(authStep?.run)).toContain('if [ -n "${NPM_TOKEN:-}" ]');
   const publishStep = releaseSteps.find(
-    (entry) => entry.name === "Create Release Pull Request or Publish to npm",
+    (entry) => entry.name === "Publish to npm and create GitHub releases",
   );
-  expect(publishStep?.uses).toBe("changesets/action@v2");
+  expect(publishStep?.uses).toBe("changesets/action/publish@v2");
   const inputs = record(publishStep?.with);
-  expect(inputs["version-script"]).toBe("bun run release:version");
-  expect(inputs["publish-script"]).toBe(
-    "bun run release:publish --workflow-dir .build/runtime-npm",
-  );
-  expect(inputs["create-github-releases"]).toBe(true);
-  expect(inputs.version).toBeUndefined();
-  expect(inputs.publish).toBeUndefined();
-  expect(inputs.createGithubReleases).toBeUndefined();
-  for (const command of [String(inputs["version-script"]), String(inputs["publish-script"])]) {
-    expect(command).not.toMatch(/&&|\|\||[;|]/);
-  }
+  expect(inputs).toEqual({
+    script: "bun run release:publish --workflow-dir .build/runtime-npm",
+    "create-github-releases": true,
+  });
   const rootManifest = record(
     JSON.parse(readFileSync(new URL("../../../package.json", import.meta.url), "utf8")),
   );
@@ -1050,6 +1094,13 @@ test("relay-server checks, builds the candidate image once and runs the rows on 
   const matches = (path: string) =>
     patterns.some((pattern) => new Glob(String(pattern)).match(path));
   for (const path of [
+    ".github/workflows/relay-image.yml",
+    ".github/workflows/release.yml",
+    ".github/actions/relay-cargo-cache/action.yml",
+    "tools/ci-relay-oci.ts",
+    "packages/waffle-relay/server/Dockerfile",
+    "packages/waffle-relay/server/about.toml",
+    "packages/waffle-relay/scripts/stage-server.ts",
     "packages/waffle-relay/server/src/policy.rs",
     "packages/waffle-relay/server/Cargo.lock",
     "packages/waffle-relay/server/rust-toolchain.toml",
@@ -1100,11 +1151,13 @@ test("relay-server checks, builds the candidate image once and runs the rows on 
   );
   expect(producer?.if).toBe("steps.select.outputs.server == 'true'");
   const builds = serverSteps.filter((step) =>
-    /cargo build|build-server\.ts|docker buildx build/.test(String(step.run ?? "")),
+    /cargo build|build-server\.ts|stage-server\.ts|ci-relay-oci\.ts build/.test(
+      String(step.run ?? ""),
+    ),
   );
   expect(builds).toHaveLength(1);
   expect(builds[0]?.id).toBe("image");
-  expect(String(builds[0]?.run)).toContain("docker buildx build --load --platform linux/amd64");
+  expect(String(builds[0]?.run)).toContain('bun tools/ci-relay-oci.ts build "$out"');
   const rows = serverSteps.find((step) => step.name === "Conformance rows on the candidate image");
   expect(rows?.if).toBe("steps.select.outputs.server == 'true'");
   // The rows import the generated network module: the job restores the core job's exact-input
@@ -1122,10 +1175,20 @@ test("relay-server checks, builds the candidate image once and runs the rows on 
   expect(verify).toBeGreaterThan(serverSteps.indexOf(restored!));
   expect(verify).toBeLessThan(serverSteps.indexOf(rows!));
   expect(serverSteps[verify]?.if).toBe("steps.select.outputs.server == 'true'");
-  expect(record(rows?.env).WAFFLE_RELAY_SERVER_IMAGE).toBe("${{ steps.image.outputs.tag }}");
+  expect(record(rows?.env).WAFFLE_RELAY_SERVER_IMAGE).toBe("${{ steps.image.outputs.reference }}");
   expect(String(rows?.run)).toContain("conformance/rows");
+  const roundTrip = serverSteps.find(
+    (step) => step.name === "Prove candidate image digest round trip",
+  );
+  expect(serverSteps.indexOf(roundTrip!)).toBeGreaterThan(serverSteps.indexOf(rows!));
+  expect(roundTrip?.if).toBe(rows?.if);
+  expect(record(roundTrip?.env).DIGEST).toBe("${{ steps.image.outputs.digest }}");
+  expect(String(roundTrip?.run)).toContain('"$REGISTRY/waffle-relay-published@$DIGEST"');
+  expect(String(roundTrip?.run)).toContain(
+    'bun tools/ci-relay-oci.ts readback "$STAGE" "$reference"',
+  );
   const upload = serverSteps.find((step) => step.uses === "actions/upload-artifact@v4");
   expect(String(record(upload?.with).path)).toContain(
-    "${{ steps.image.outputs.dir }}/waffle-relay\n",
+    "${{ steps.image.outputs.dir }}/x86_64-unknown-linux-musl/waffle-relay\n",
   );
 });

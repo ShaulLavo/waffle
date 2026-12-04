@@ -1,9 +1,8 @@
 //! `serve --config` loading and strict validation. The result is one immutable snapshot, fully
 //! validated before any listener binds.
 //!
-//! The file is today's TypeScript relay config plus two native-only fields: `tcp.resolver`
-//! (explicit nameservers) and `diagnostics` (an optional loopback listener). Unknown fields fail,
-//! and an explicit `null` is never the same as an absent field.
+//! The file extends the TypeScript relay config with native resolver, diagnostics and
+//! WebTransport session-idle settings. Unknown fields fail, and an explicit `null` is a type error.
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
@@ -117,6 +116,8 @@ struct RawWebTransport {
     certificate: Option<RawCertificate>,
     #[serde(default, deserialize_with = "present")]
     rotation_ms: Option<Number>,
+    #[serde(default, deserialize_with = "present")]
+    session_idle_timeout_ms: Option<Number>,
 }
 
 #[derive(Deserialize)]
@@ -354,12 +355,24 @@ fn webtransport_from(raw: &RawWebTransport) -> Result<WebTransport, String> {
         .as_ref()
         .map(|value| webtransport::rotation(js::safe_integer(value)))
         .transpose()?;
+    let session_idle_timeout_ms = raw
+        .session_idle_timeout_ms
+        .as_ref()
+        .map(|value| {
+            js::safe_integer(value)
+                .filter(|value| (1..=i64::from(i32::MAX)).contains(value))
+                .map(|value| value as u32)
+                .ok_or("tcp.webtransport.sessionIdleTimeoutMs must be an integer from 1 through 2147483647")
+        })
+        .transpose()?
+        .unwrap_or(webtransport::DEFAULT_SESSION_IDLE_TIMEOUT_MS);
     Ok(WebTransport {
         bind_host,
         bind_port,
         advertised_url,
         certificate,
         rotation_ms,
+        session_idle_timeout_ms,
     })
 }
 

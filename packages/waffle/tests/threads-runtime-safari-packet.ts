@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
 import { copyFile, mkdir, readdir, lstat, rm } from "node:fs/promises";
 import { join, relative, resolve } from "node:path";
@@ -6,17 +7,19 @@ import { verifiedThreadFixture } from "../scripts/build-thread-fixture.js";
 declare const THREAD_RUNTIME_PACKET_IDENTITY: RuntimePacketIdentity | undefined;
 
 export const runtimeSafariSources = {
-  "/runtime-page.js": new URL("./threads-runtime-browser.ts", import.meta.url).pathname,
-  "/fs-worker.js": new URL("../browser/fs-worker.ts", import.meta.url).pathname,
-  "/preview1-worker.js": new URL("../browser/preview1-worker.ts", import.meta.url).pathname,
-  "/thread-barrier.js": new URL("./threads-runtime-service-barrier.ts", import.meta.url).pathname,
-  "/thread-service.js": new URL("../thread/service-worker.ts", import.meta.url).pathname,
-  "/thread-guest.js": new URL("../thread/guest-bootstrap.ts", import.meta.url).pathname,
+  "/runtime-page.js": fileURLToPath(new URL("./threads-runtime-browser.ts", import.meta.url)),
+  "/fs-worker.js": fileURLToPath(new URL("../browser/fs-worker.ts", import.meta.url)),
+  "/preview1-worker.js": fileURLToPath(new URL("../browser/preview1-worker.ts", import.meta.url)),
+  "/thread-barrier.js": fileURLToPath(
+    new URL("./threads-runtime-service-barrier.ts", import.meta.url),
+  ),
+  "/thread-service.js": fileURLToPath(new URL("../thread/service-worker.ts", import.meta.url)),
+  "/thread-guest.js": fileURLToPath(new URL("../thread/guest-bootstrap.ts", import.meta.url)),
 } as const;
 
 export const runtimeNativeSources = {
   ...runtimeSafariSources,
-  "/page.js": new URL("./page-runner/threads-runtime-page.ts", import.meta.url).pathname,
+  "/page.js": fileURLToPath(new URL("./page-runner/threads-runtime-page.ts", import.meta.url)),
 };
 
 export type RuntimePacketIdentity = {
@@ -138,7 +141,7 @@ async function writeRuntimePacket(
   await Bun.write(join(directory, "threads.wasm"), wasm);
   await copyFile(receiptPath, join(directory, "threads.receipt.json"));
   const runner = await Bun.build({
-    entrypoints: [new URL("./threads-runtime-safari-runner.ts", import.meta.url).pathname],
+    entrypoints: [fileURLToPath(new URL("./threads-runtime-safari-runner.ts", import.meta.url))],
     target: "bun",
     define: { THREAD_RUNTIME_PACKET_IDENTITY: JSON.stringify(packetIdentity) },
   });
@@ -147,7 +150,9 @@ async function writeRuntimePacket(
   const runnerBytes = new Uint8Array(await runner.outputs[0].arrayBuffer());
   await Bun.write(join(directory, "runner.mjs"), runnerBytes);
   const native = await Bun.build({
-    entrypoints: [new URL("./page-runner/threads-runtime-native.ts", import.meta.url).pathname],
+    entrypoints: [
+      fileURLToPath(new URL("./page-runner/threads-runtime-native.ts", import.meta.url)),
+    ],
     target: "bun",
     define: { THREAD_RUNTIME_PACKET_IDENTITY: JSON.stringify(packetIdentity) },
   });

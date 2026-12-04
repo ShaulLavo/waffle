@@ -2,6 +2,7 @@ import {
   navigateTestPage,
   type NavigationPage as TestNavigationPage,
 } from "./browser-navigation.js";
+import { browserNavigationTimeoutMs } from "./browser-timeouts.js";
 import type {
   Browser,
   BrowserContext,
@@ -221,7 +222,7 @@ export async function runStoragePage<T>({
 }: StoragePageCase<T>): Promise<T> {
   const stop = observeNavigation(diagnostics, page, context, browser);
   try {
-    await navigateTestPage(page, target);
+    await navigateTestPage(page, target, { timeout: browserNavigationTimeoutMs });
     diagnostics.record("case start");
     return await run();
   } catch (error) {

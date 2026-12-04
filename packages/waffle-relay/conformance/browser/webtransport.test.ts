@@ -10,6 +10,7 @@ import { launch, scratchRoot, type RunningServer, type ServerSpec } from "../lau
 import { expectClean, onTeardown, row, type RowContext } from "../support/rows.ts";
 import { newSeed, payloadDigest } from "../support/payload.ts";
 import { mint } from "../support/token.ts";
+import { serverRole } from "../support/role.ts";
 import {
   digestAfterFin,
   echo,
@@ -60,9 +61,8 @@ const codesHidden = engine === "firefox";
  * Firefox 157 ends a closed page's WebTransport streams with a bare transport FIN, and keeps the
  * session and its QUIC connection open, answering keep-alives, until the browser exits, even after
  * the browser context is closed. Chromium stops answering with the page, so the relay ends its
- * streams and session at the QUIC idle timeout. The relay has no way to tell Firefox's session from
- * an idle one, so under Firefox the page-loss row checks the streams at page loss and the session
- * once the browser is gone.
+ * streams and session at the QUIC idle timeout. The native relay reclaims Firefox's session
+ * after its last stream closes.
  */
 const sessionOutlivesPage = engine === "firefox";
 
@@ -535,7 +535,12 @@ row(
   "abrupt page loss: targets torn down, admissions released, no graceful close",
   async (context) => {
     const destination = await target(silent);
-    const { page, server, token } = await setup({ destinations: [destination.destination(HOST)] });
+    const sessionIdleTimeoutMs = 2_000;
+    const assertSessionIdle = sessionOutlivesPage && serverRole().server === "native";
+    const { page, server, token } = await setup(
+      { destinations: [destination.destination(HOST)] },
+      assertSessionIdle ? { sessionIdleTimeoutMs } : true,
+    );
     context.carrier("webtransport");
     await Promise.all(
       Array.from({ length: 2 }, () =>
@@ -545,6 +550,10 @@ row(
     await destination.waitAccepted(2);
     const lost = performance.now();
     await page.close();
+    if (assertSessionIdle) {
+      const clean = await expectClean(server, [destination], sessionIdleTimeoutMs + 10_000);
+      context.evidence("sessionsAfterPageLoss", clean.activeSessions);
+    }
     await server.untilLog(
       (logs) => logs.filter((entry) => entry.event === "close").length === 2,
       80_000,
@@ -555,20 +564,24 @@ row(
       .filter((entry) => entry.event === "close")
       .map((entry) => ("reason" in entry ? entry.reason : ""));
     expect(reasons).not.toContain("fin");
+    if (assertSessionIdle) {
+      await server.untilLog(
+        (logs) => logs.some((entry) => entry.event === "session-idle"),
+        5_000,
+        "session-idle after page loss",
+      );
+      await server.stop();
+      return;
+    }
     if (sessionOutlivesPage) {
-      // The streams, their targets and admissions are released with the page.
-      const left = await server.until(
+      await server.until(
         (snapshot) => snapshot.activeStreams === 0 && snapshot.flows.length === 0,
         15_000,
         "streams released",
       );
       await destination.settled(destination.accepted.length, 15_000);
-      context.evidence("sessionsAfterPageLoss", left.activeSessions ?? "uncounted");
-      // Only the browser going away ends the session. Firefox sends no close on exit, so the
-      // relay reclaims the connection at its 30 s QUIC idle timeout.
       await closeBrowser();
     }
-    // Nothing is left to close.
     await expectClean(server, [destination], sessionOutlivesPage ? 90_000 : 15_000);
     await server.stop();
   },

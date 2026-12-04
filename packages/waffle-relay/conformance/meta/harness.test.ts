@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 // The row harness enforces its own rules. A row that leaves a server running, throws or records
 // no carrier fails. Every anomaly (a hang, a cleanup that fails or stalls, anything created or
 // registered after its row ended) writes FATAL and the active row's failure, exits 1 and starts no
@@ -8,8 +9,8 @@ import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node
 import { join } from "node:path";
 import { scratchRoot } from "../launcher.ts";
 
-const wrapper = new URL("../run.ts", import.meta.url).pathname;
-const fixture = new URL("../fixtures/harness-controls.fixture.ts", import.meta.url).pathname;
+const wrapper = fileURLToPath(new URL("../run.ts", import.meta.url));
+const fixture = fileURLToPath(new URL("../fixtures/harness-controls.fixture.ts", import.meta.url));
 
 interface Result {
   readonly row: string;

@@ -12,6 +12,7 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { waitForPidFile } from "./pid-file.ts";
+import { installStorageBudget } from "./browser-matrix-fixture.ts";
 
 const realTest =
   process.platform === "linux" && process.env.WAFFLE_REAL_BROWSER_CLEANUP === "1"
@@ -41,6 +42,7 @@ for (const forced of [false, true])
       mkdirSync(join(root, "scripts"));
       mkdirSync(join(root, "tests"));
       mkdirSync(join(root, "testing"));
+      await installStorageBudget(root);
       for (const file of [
         "test-browser.ts",
         "browser-command.ts",

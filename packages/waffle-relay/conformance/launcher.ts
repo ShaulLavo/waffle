@@ -55,8 +55,8 @@ export interface ServerSpec {
     readonly ttlSeconds: number;
     readonly destinations: readonly { host: string; port: number }[];
   };
-  /** Enables the WebTransport listener; `rotationMs` shortens certificate rotation for the rotation row. */
-  readonly webtransport?: boolean | { readonly rotationMs: number };
+  /** Enables the WebTransport listener, with optional overrides for browser rows. */
+  readonly webtransport?: boolean | Omit<NonNullable<ServerConfig["tcp"]["webtransport"]>, "bind">;
   /** Overrides the generated secret (vectors and mismatch rows). */
   readonly tokenSecret?: string;
 }
@@ -157,9 +157,7 @@ export async function launchWith(spec: ServerSpec, launcher: Launcher): Promise<
         ? {
             webtransport: {
               bind: { host: "127.0.0.1", port: 0 },
-              ...(typeof spec.webtransport === "object"
-                ? { rotationMs: spec.webtransport.rotationMs }
-                : {}),
+              ...(typeof spec.webtransport === "object" ? spec.webtransport : {}),
             },
           }
         : {}),
@@ -233,7 +231,12 @@ function attach(
       if (!value || typeof value !== "object") continue;
       const event = (value as { event?: unknown }).event;
       if (event === "ready") readyLine.resolve(value as ReadyLine);
-      else if (event === "open" || event === "close" || event === "denied")
+      else if (
+        event === "open" ||
+        event === "close" ||
+        event === "denied" ||
+        event === "session-idle"
+      )
         logs.push(value as LogEvent);
     }
   });
