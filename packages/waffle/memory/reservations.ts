@@ -350,6 +350,13 @@ export interface RuntimeReservations {
    * or an embedder's Worker. Disposal then leaves its charge to finalization.
    */
   expose(buffer: SharedArrayBuffer): void;
+  /**
+   * Returns the charge for a buffer this runtime constructed, once nothing it started can reach
+   * it any more: its owner dropped it and every Worker it was posted to has physically stopped.
+   * A later finalization receipt only clears the record. An exposed buffer, or anything
+   * else, is ignored: only its own receipt can prove it unreachable.
+   */
+  release(label: RuntimeBufferLabel, buffer: SharedArrayBuffer): void;
   admit(plan: ProcessPlan): Ticket;
   snapshot(): SharedMemorySnapshot;
   check(
@@ -526,6 +533,7 @@ export class SharedMemoryLedger {
         const holder = this.values.get(buffer);
         if (holder?.runtime === runtime) holder.exposed = true;
       },
+      release: (label, buffer) => this.releaseLive(buffer, runtime, label),
       admit: (plan) => this.admit(runtime, sizing, plan),
       snapshot: () => this.snapshot(),
       check: (plan) => {
@@ -843,7 +851,7 @@ export class SharedMemoryLedger {
     const group = typeof plan.group === "object" ? this.headroom(runtime, plan.group.create) : null;
     let control: ReturnType<SharedMemoryLedger["controlGrant"]>;
     try {
-      control = this.controlGrant(runtime, plan.controls);
+      control = this.controlGrant(runtime, plan.controls, plan.group === "none");
     } catch (error) {
       this.release(arena);
       this.release(group);
@@ -921,7 +929,7 @@ export class SharedMemoryLedger {
       ? 0
       : length;
   }
-  private controlGrant(runtime: symbol, enabled: boolean) {
+  private controlGrant(runtime: symbol, enabled: boolean, stopUnmaps: boolean) {
     const counted = this.controlCharge(1) !== 0;
     const charge = (length: number) => (counted ? length : 0);
     let retention: GraphicsControlRetention | undefined;
@@ -1001,6 +1009,9 @@ export class SharedMemoryLedger {
         if (settled) return;
         settled = true;
         this.holders.delete(holder.id);
+        // The grant's state word went only to the stopped Worker. A memory group member's stop
+        // is no exit proof, so its Worker may still map the word: it waits for its receipt.
+        if (stopUnmaps) this.releaseLive(state);
         const consumed = consumedControlBytes(grant);
         if (!consumed) return;
         const debt = this.record(
@@ -1482,6 +1493,14 @@ export class SharedMemoryLedger {
       else if (refundable(holder, unproven)) this.releaseOwned(holder);
       else holder.state = "awaiting-collection";
     }
+  }
+  /** Return a live buffer's charge, if it is still live and matches the given owner. */
+  private releaseLive(buffer: SharedArrayBuffer, runtime?: symbol, label?: HolderLabel): void {
+    const holder = this.values.get(buffer);
+    if (!holder || holder.state !== "live" || holder.exposed) return;
+    if (runtime !== undefined && holder.runtime !== runtime) return;
+    if (label !== undefined && holder.label !== label) return;
+    this.releaseOwned(holder);
   }
   private releaseOwned(holder: Holder): void {
     this.holders.delete(holder.id);

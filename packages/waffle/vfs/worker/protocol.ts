@@ -5,8 +5,12 @@ import { Errno, VfsErrnoError } from "../errno.js";
 export const REPLY_SEND_FAILED = "REPLY_SEND_FAILED";
 
 export class ReplySendError extends VfsErrnoError {
-  constructor(message: string) {
+  /** The request itself succeeded in the kernel; only its reply was lost. */
+  readonly succeeded: boolean;
+
+  constructor(message: string, succeeded: boolean) {
     super(Errno.EIO, message);
+    this.succeeded = succeeded;
   }
 }
 
@@ -363,6 +367,8 @@ export type KernelWorkerResponse =
       readonly code?: string;
       /** The requested unmount removed a mount before reporting its error. */
       readonly mountTableChanged?: true;
+      /** With `REPLY_SEND_FAILED`: the request succeeded, and only its reply was lost. */
+      readonly succeeded?: true;
       readonly message: string;
     };
 

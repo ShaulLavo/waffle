@@ -27,6 +27,8 @@ export interface ProcessOwnerHostOptions {
   readonly fenceKernel?: (tag: number) => Promise<void>;
   /** Charged control memory for lanes and the fault word. */
   allocate(length: number): SharedArrayBuffer;
+  /** Returns a guest image lane's charge once neither the guest nor the owner can map it. */
+  release?(buffer: SharedArrayBuffer): void;
   launch(payload: OwnerLaunchPayload): void;
   /** Runs once, after every internal request promise has already been rejected. */
   fault(error: unknown, fence: Promise<void>): void;
@@ -67,6 +69,14 @@ export class ProcessOwnerHost {
    * here is a no-op; a page root's end stays here until its image retires.
    */
   private readonly imagePorts = new Map<number, MessagePort>();
+  /**
+   * A launched guest image's lane, mapped by its guest's Worker and the owner Worker. It is
+   * released once the guest physically stopped and the owner reported the image dropped.
+   */
+  private readonly guestLanes = new Map<
+    number,
+    { readonly lane: SharedArrayBuffer; guestStopped: boolean; ownerDropped: boolean }
+  >();
   private readonly requests = new Map<
     number,
     { resolve(result: number): void; reject(error: unknown): void }
@@ -103,14 +113,20 @@ export class ProcessOwnerHost {
     if (!this.faulted && !this.disposed) this.post({ type: "release-root", key });
   }
 
-  /** A guest image: the returned channel goes into its bootstrap. */
+  /**
+   * A guest image: the returned channel goes into its bootstrap. A runtime-launched guest
+   * reports its physical stop through `imageStopped`, which with the owner's drop releases its
+   * lane; an embedder's root image never does, so its lane waits for its receipt.
+   */
   registerImage(
     root: number,
     transport: WorkerProcessTransport,
     filesystem: VfsIdentity,
+    launched = false,
   ): { readonly key: number; readonly channel: ProcessOwnerChannel } {
     const key = this.nextKey++;
     const lane = allocateOwnerLane(this.options.allocate);
+    if (launched) this.guestLanes.set(key, { lane, guestStopped: false, ownerDropped: false });
     const { port1, port2 } = new MessageChannelConstructor();
     this.post({ ...this.image(key, root, transport, filesystem), lane, port: port2 }, [port2]);
     this.imagePorts.set(key, port1);
@@ -123,6 +139,35 @@ export class ProcessOwnerHost {
     const key = this.nextKey++;
     this.post(this.image(key, root, transport, filesystem));
     return key;
+  }
+
+  /**
+   * The guest Worker of a launched image physically stopped. A memory group member's stop is
+   * no exit proof (`unmapped` false): its lane is forgotten and keeps its charge.
+   */
+  imageStopped(key: number, unmapped: boolean): void {
+    const entry = this.guestLanes.get(key);
+    if (!entry) return;
+    if (!unmapped) {
+      this.guestLanes.delete(key);
+      return;
+    }
+    entry.guestStopped = true;
+    this.settleLane(key);
+  }
+
+  private imageDropped(key: number): void {
+    const entry = this.guestLanes.get(key);
+    if (!entry) return;
+    entry.ownerDropped = true;
+    this.settleLane(key);
+  }
+
+  private settleLane(key: number): void {
+    const entry = this.guestLanes.get(key);
+    if (!entry?.guestStopped || !entry.ownerDropped) return;
+    this.guestLanes.delete(key);
+    this.options.release?.(entry.lane);
   }
 
   retireImage(key: number): void {
@@ -166,6 +211,7 @@ export class ProcessOwnerHost {
     if (this.disposed) return;
     this.disposed = true;
     if (!this.faulted) this.tryStopWorker();
+    this.guestLanes.clear();
     this.queued = [];
     this.closeImagePorts();
     const error = new ProcessError(29, "process owner is disposed");
@@ -274,6 +320,10 @@ export class ProcessOwnerHost {
       request?.resolve(message.result);
       return;
     }
+    if (message.type === "image-retired") {
+      this.imageDropped(message.key);
+      return;
+    }
     this.enterFault(new ProcessOwnerFault(`process owner faulted: ${message.message}`));
   }
 
@@ -287,6 +337,8 @@ export class ProcessOwnerHost {
     if (this.faulted || this.disposed) return;
     this.faulted = error;
     this.tryStopWorker();
+    // No drop can be reported now: the lanes keep their charges until their receipts.
+    this.guestLanes.clear();
     this.queued = [];
     this.closeImagePorts();
     Atomics.store(new Int32Array(this.fault), 0, 1);
