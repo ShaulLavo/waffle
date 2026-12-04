@@ -1,5 +1,6 @@
 import { SharedFilesystem } from "../browser/shared-fs.js";
 import { workspaceDatabaseName } from "../vfs/diskfs/workspace-database.js";
+import { VfsError } from "../vfs/runtime-bridge.js";
 import {
   opfsVolumeDirectory,
   removeOpfsDirectoryEntry,
@@ -26,11 +27,13 @@ interface WorkspaceCase {
 }
 
 /**
- * Open workspace `index`. With `contendExtent`, the filesystem's OPFS I/O Worker holds the first
- * extent it asks for until its own request for it is refused, and reports that refusal on the
- * BroadcastChannel of that name.
+ * Open workspace `index`. A wrapper can instrument the supplied Worker and returns the entry
+ * URL followed by any supporting blob URLs, all owned by the case.
  */
-type OpenWorkspace = (index: number, contendExtent?: string) => Promise<SharedFilesystem>;
+type OpenWorkspace = (
+  index: number,
+  wrap?: (workerURL: string | URL) => readonly string[],
+) => Promise<SharedFilesystem>;
 
 /** The extent file whose sync access handle the new owner was first refused. */
 interface ExtentRefusal {
@@ -112,15 +115,12 @@ async function deleteStorage(entry: StorageEntry): Promise<void> {
 }
 
 /**
- * A module Worker URL that runs `workerURL` after wrapping `createSyncAccessHandle()`: the first
- * request for an extent file is made while this Worker already holds that file, as the last
- * owner still does for a moment after its Web Lock is gone. The held handle closes as soon as
- * the native request settles, before its refusal reaches the caller, and the refusal is posted
- * to `channel`. Revoke the returned URLs.
+ * Wrap `createSyncAccessHandle()` so the first extent request runs while the Worker already
+ * holds that file, as the last owner can after losing its Web Lock. Release the held handle
+ * before returning the refusal and report it on `channel`.
  */
-function extentContentionURLs(workerURL: string | URL, channel: string): string[] {
-  const target = new URL(workerURL, globalThis.location.href).href;
-  const probe = `const channel = new BroadcastChannel(${JSON.stringify(channel)});
+function extentContentionProbe(channel: string): string {
+  return `const channel = new BroadcastChannel(${JSON.stringify(channel)});
 const prototype = FileSystemFileHandle.prototype;
 const create = prototype.createSyncAccessHandle;
 let contended = false;
@@ -138,10 +138,85 @@ prototype.createSyncAccessHandle = async function () {
     if (refused) channel.postMessage({ file: this.name });
   }
 };`;
+}
+
+const CLOSE_SEND_FAILURE = "Injected OPFS close send failure";
+
+const CLOSE_SEND_FAILURE_PROBE = `if (self.location.hash !== "#opfs-io") {
+  const send = MessagePort.prototype.postMessage;
+  MessagePort.prototype.postMessage = new Proxy(send, {
+    apply(target, port, args) {
+      if (args[0]?.kind === "close") throw new DOMException(${JSON.stringify(CLOSE_SEND_FAILURE)}, "DataCloneError");
+      return Reflect.apply(target, port, args);
+    },
+  });
+}`;
+
+function instrumentWorker(workerURL: string | URL, probe: string): string[] {
+  const target = new URL(workerURL, globalThis.location.href).href;
   const probeURL = URL.createObjectURL(new Blob([probe], { type: "text/javascript" }));
   // Static imports evaluate in order, so the wrapper is in place before the Worker installs.
   const entry = `import ${JSON.stringify(probeURL)};\nimport ${JSON.stringify(target)};\n`;
   return [URL.createObjectURL(new Blob([entry], { type: "text/javascript" })), probeURL];
+}
+
+async function remountAfterFailedClose(open: OpenWorkspace): Promise<void> {
+  const NativeWorker = globalThis.Worker;
+  let held: (() => void) | undefined;
+  let selected = false;
+  let stopTimer: ReturnType<typeof setTimeout> | undefined;
+  const stopHeld = () => {
+    const stop = held;
+    held = undefined;
+    stop?.();
+  };
+  // Keep a real Worker and its native metadata handle live past the old one-second open window.
+  globalThis.Worker = class extends NativeWorker {
+    private readonly delayed: boolean;
+
+    constructor(url: string | URL, options?: WorkerOptions) {
+      super(url, options);
+      this.delayed = !selected && options?.name === "waffle-opfs-io";
+      if (!this.delayed) return;
+      selected = true;
+      held = () => super.terminate();
+    }
+
+    override terminate(): void {
+      if (!this.delayed) super.terminate();
+    }
+  };
+  try {
+    const first = await open(0, (workerURL) =>
+      instrumentWorker(workerURL, CLOSE_SEND_FAILURE_PROBE),
+    );
+    await first.writeFileDurable("/handoff.txt", "kept");
+    const [root, ...support] = first.mounts.list();
+    check(root && held, "Expected a named OPFS root and its page-owned Worker");
+    for (const mount of support.reverse()) await first.mounts.unmount(mount.id);
+    const error: unknown = await first.mounts.unmount(root.id).catch((reason: unknown) => reason);
+    check(
+      error instanceof Error && error.message === CLOSE_SEND_FAILURE,
+      "Expected close send failure",
+    );
+    check(first.mounts.list().length === 0, "Unmount left the old root mounted");
+
+    const contention: unknown = await open(0).catch((reason: unknown) => reason);
+    check(
+      contention instanceof VfsError &&
+        contention.code === "WORKSPACE_BUSY" &&
+        /retry/i.test(contention.message),
+      `Expected retryable workspace contention while the old handle is held, got ${String(contention)}`,
+    );
+
+    stopTimer = setTimeout(stopHeld, 2_200);
+    const successor = await open(0);
+    check((await successor.readText("/handoff.txt")) === "kept", "Remount lost committed data");
+  } finally {
+    clearTimeout(stopTimer);
+    stopHeld();
+    globalThis.Worker = NativeWorker;
+  }
 }
 
 /** The first message on `channel`, or undefined after `ms`. */
@@ -271,7 +346,9 @@ const workspaceCases: readonly WorkspaceCase[] = [
       try {
         // The refusal report is only for the check below; the hold never waits on it.
         const refusal = firstMessage<ExtentRefusal>(channel, 30_000);
-        const second = await open(0, channel.name);
+        const second = await open(0, (source) =>
+          instrumentWorker(source, extentContentionProbe(channel.name)),
+        );
         check(await refusal, "The new owner opened without being refused a held extent");
         check((await second.readText("/handoff.txt")) === "kept", "Handoff lost committed data");
         await second.dispose();
@@ -279,6 +356,12 @@ const workspaceCases: readonly WorkspaceCase[] = [
         channel.close();
       }
     },
+  },
+  {
+    label: "immediate remount after a failed close send",
+    workspaces: 1,
+    backends: ["opfs"],
+    run: remountAfterFailedClose,
   },
 ];
 
@@ -356,11 +439,11 @@ function backendCases(
         return name;
       };
       const workerURLs: string[] = [];
-      const open: OpenWorkspace = async (index, contendExtent) => {
+      const open: OpenWorkspace = async (index, wrap) => {
         const name = workspace(index);
         let worker = filesystemWorkerURL;
-        if (contendExtent !== undefined) {
-          const urls = extentContentionURLs(filesystemWorkerURL, contendExtent);
+        if (wrap) {
+          const urls = wrap(filesystemWorkerURL);
           workerURLs.push(...urls);
           worker = urls[0]!;
         }

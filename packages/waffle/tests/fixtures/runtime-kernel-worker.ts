@@ -46,6 +46,7 @@ export function kernelWorkerClass(options: KernelWorkerFakeOptions = {}) {
     }
 
     terminate(): void {
+      void this.kernel.dispose().catch(() => {});
       options.onStop?.();
     }
 
