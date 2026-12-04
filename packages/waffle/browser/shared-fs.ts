@@ -448,6 +448,11 @@ export class SharedFilesystem {
    * `releaseLanes` returns them once those Workers have physically stopped and the kernel let go.
    */
   private readonly chargedLanes = new Map<number, ChargedLanes>();
+  /**
+   * VFS pids whose lanes left the runtime through a public handle. Their lanes, and an exec
+   * successor's, keep their charges until their own receipts.
+   */
+  private readonly exposedPids = new Set<number>();
   private readonly releaseLane: ((sab: SharedArrayBuffer) => void) | undefined;
   private _state: SharedFilesystemState = Object.freeze({ status: "opening" });
   private disposed = false;
@@ -637,7 +642,21 @@ export class SharedFilesystem {
     const charged = this.chargedLanes.get(identity.pid) ?? { lanes: [] };
     charged.lanes.push(new WeakRef(identity.sab));
     this.chargedLanes.set(identity.pid, charged);
+    if (this.exposedPids.has(identity.pid)) this.reservations?.expose(identity.sab);
     return identity;
+  }
+
+  /**
+   * `pid`'s lanes were handed beyond the runtime, such as through the process service's
+   * `transportFor` or `networkPathScope`: they, its later lanes and an exec successor's are
+   * never refunded before their receipts.
+   */
+  exposeProcess(pid: number): void {
+    this.exposedPids.add(pid);
+    for (const lane of this.chargedLanes.get(pid)?.lanes ?? []) {
+      const sab = lane.deref();
+      if (sab) this.reservations?.expose(sab);
+    }
   }
 
   /**
@@ -664,7 +683,8 @@ export class SharedFilesystem {
     if (identity.pid === this.rootIdentity.pid) return;
     const charged = this.chargedLanes.get(identity.pid);
     this.chargedLanes.delete(identity.pid);
-    if (!unmapped || !charged) return;
+    const exposed = this.exposedPids.delete(identity.pid);
+    if (!unmapped || exposed || !charged) return;
     const refund = () => {
       for (const lane of charged.lanes) {
         const sab = lane.deref();
@@ -708,6 +728,8 @@ export class SharedFilesystem {
       throw new FilesystemError(11, "Filesystem is revoked or disposed");
     }
     const identity = this.chargeLane(createProcessVfsIdentity(source, this.allocateLane));
+    // The successor's lane lands in the transport the source's holder already has.
+    if (this.exposedPids.has(source.pid)) this.exposeProcess(identity.pid);
     const channel = new MessageChannelConstructor();
     this.lanes.set(identity.laneId, identity);
     this.stagedPorts.set(identity.laneId, channel.port2);
@@ -843,6 +865,11 @@ export class SharedFilesystem {
   private spareLane(identity: VfsIdentity): void {
     // A rollback that settles after disposal began must not refill the emptied pool.
     if (!this.allocateLane || this.disposed) return;
+    // An exposed lane may still be reachable from a handle outside the runtime: never reuse it.
+    if (this.exposedPids.has(identity.pid)) {
+      this.releaseLanes(identity);
+      return;
+    }
     // No Worker ever held an unclaimed lane, so one the pool cannot keep returns at once.
     if (this.spareLanes.length >= SPARE_LANES) {
       this.releaseLanes(identity);
@@ -995,6 +1022,7 @@ export class SharedFilesystem {
     // Spare lanes go with the facade; the runtime's ledger disposal returns their charges.
     this.spareLanes.length = 0;
     this.chargedLanes.clear();
+    this.exposedPids.clear();
     try {
       this.beginRuntimeDispose();
       await this.kernelAnswer(this.disposeKernel());

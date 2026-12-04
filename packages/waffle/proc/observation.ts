@@ -15,6 +15,7 @@ import {
   type OutcomeTransfer,
 } from "./outcome.js";
 import { ExecutionUnwind } from "../core/unwind.js";
+import type { BootstrapClaimed } from "../core/control/bootstrap-claim.ts";
 import { ProcessError, ProcessErrno, type ProcessExit } from "./types.js";
 import {
   BigInt64ArrayConstructor,
@@ -58,7 +59,7 @@ export function admitProcessObservation(
     if (existing.pid !== pid) throw new TypeError("Process observation pid differs from admission");
     validateObservationOutcome(existing, outcome);
     captureProcessObserver(existing);
-    return existing;
+    return observationOf(existing);
   }
   if (isInstance(outcome, OutcomeCell))
     throw new TypeError("Directory outcomes require their admitted process observation");
@@ -76,6 +77,21 @@ export function admitProcessObservation(
     domain: atomicsLoad(token, 0),
     source: objectFreeze(serializeOutcome(outcome)),
   };
+}
+/**
+ * Only the observation's own fields: an admitted association is often a whole worker transport,
+ * and a supervisor record that kept it would hand its filesystem lane to every reader.
+ */
+function observationOf(transfer: ProcessObservationTransfer): ProcessObservationTransfer {
+  const { pid, lifetime } = transfer;
+  if (transfer.kind === "standalone") {
+    const { domain, source } = transfer;
+    return objectFreeze({ kind: "standalone", pid, lifetime, domain, source });
+  }
+  const { directory, slot } = transfer;
+  const claim = (transfer as BootstrapClaimed).bootstrapClaim;
+  const claimed = claim === undefined ? {} : { bootstrapClaim: claim };
+  return objectFreeze({ kind: "directory", pid, lifetime, directory, slot, ...claimed });
 }
 export interface ProcessObserver {
   read(): ProcessObservation;

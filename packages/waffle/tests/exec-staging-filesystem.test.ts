@@ -353,10 +353,12 @@ type Outcome = "attach-refused" | "killed-in-clone" | "retired";
  * One exec of a fresh source that keeps a file, into `cmd`, ending in `outcome`. Returns the
  * successor's attach request after the source exited, its parent waited and the filesystem drained.
  */
-async function execOnce(f: Fixture, outcome: Outcome) {
+async function execOnce(f: Fixture, outcome: Outcome, exposed = false) {
   const spare = f.spareLanes()[0];
   const image = await f.source();
   if (spare) expect(image.identity.sab).toBe(spare);
+  // As the process service's `transportFor` does for a transport it hands out.
+  if (exposed) f.fs.exposeProcess(image.identity.pid);
   const fd = await f.openKernelFile(image.identity.pid, "/kept");
   const descriptors = new DescriptorTable();
   descriptors.openAt(5, { kind: "file", handle: fd, offset: 0, append: true }, ALL_RIGHTS, 0n);
@@ -1267,6 +1269,16 @@ for (const kernel of ["answers late", "fails"] as const)
     await f.fs.drain().catch(() => {});
     expect(chargedLanes(reservations)).toBe(charged);
   });
+
+test("an exec successor of an exposed process keeps its lane charged after it stops", async () => {
+  const reservations = withheldFinalization();
+  const f = await fixture(async () => 0, reservations);
+  const successor = await execOnce(f, "retired", true);
+  await ownerLanesReturned(f);
+  await f.fs.drain();
+  // The successor's lane went into the transport the source's holder already had.
+  expect(reservations.ownsBuffer("filesystem-root", successor.sab)).toBe(true);
+});
 
 test("a memory group member's lanes are forgotten at its stop, never refunded", async () => {
   const reservations = withheldFinalization();

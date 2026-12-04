@@ -200,35 +200,75 @@ test("repeated runtime.run commands return their filesystem lanes with finalizat
   `);
 });
 
-test("a lane the public process service handed out keeps its charge after the run", () => {
+for (const handle of ["transportFor", "networkPathScope"] as const)
+  test(`a lane the process service's ${handle} handed out keeps its charge after the run`, () => {
+    const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+    runScript(`
+      import assert from "node:assert/strict";
+      const {SharedMemoryLedger,declareSharedMemoryPlatform,bytes}=await import(${url("../memory/reservations.ts")});
+      const platform=declareSharedMemoryPlatform({kind:"bounded",budgetBytes:bytes(64*1024**3),counts:{fixedBuffer:true,sharedMemory:true,privateMemory:true}});
+      const ledger=new SharedMemoryLedger(platform,undefined,()=>({register(){}}));
+      globalThis[Symbol.for("waffle.shared-memory.ledger")]=ledger;
+      const {createRuntime}=await import(${url("../runtime.ts")});
+      const {commandOwners}=await import(${url("../browser/command-owner.ts")});
+      let service, supervisor;
+      const kept=[];
+      const take={
+        transportFor:(pid)=>service.transportFor(pid)?.data.filesystem.sab,
+        networkPathScope:(pid)=>service.networkPathScope(supervisor.get(pid),3).filesystem.sab,
+      };
+      const runtime=createRuntime({
+        sharedMemory:platform,
+        onProcessAdmission:(event)=>{
+          try {
+            const sab=take.${handle}(event.pid);
+            if (sab&&!kept.includes(sab)) kept.push(sab);
+          } catch {}
+        },
+      });
+      service=await runtime.processes();
+      supervisor=await service.ready();
+      const {defineProgramPackage,installPrograms}=await import(${url("../programs/index.ts")});
+      const {wasiCat}=await import(${url("./fixtures/wasi-cat.ts")});
+      await installPrograms(runtime,[defineProgramPackage({name:"cat",programs:[{path:"/usr/bin/cat",source:async()=>wasiCat()}]})]);
+      await runtime.filesystem.writeFile("/hello","hello");
+      assert.deepEqual((await runtime.run("/usr/bin/cat",["/hello"])).exit,{kind:"exited",code:0,status:0});
+      // Every image's stop and owner drop settled, and so did the kernel's releases.
+      const owner=Reflect.get(Reflect.get(commandOwners.get(service).broker,"owners"),"host");
+      while (Reflect.get(owner,"guestLanes").size) await new Promise((resolve)=>setTimeout(resolve,5));
+      await runtime.filesystem.drain();
+      // The lanes left the runtime: only their receipts return them.
+      assert.ok(kept.length>=1);
+      const values=Reflect.get(ledger,"values");
+      for (const sab of kept) assert.equal(values.get(sab)?.state,"live");
+      await runtime.dispose();
+    `);
+  });
+
+test("a supervisor record's observation carries no filesystem lane", () => {
   const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
   runScript(`
     import assert from "node:assert/strict";
-    const {SharedMemoryLedger,declareSharedMemoryPlatform,bytes}=await import(${url("../memory/reservations.ts")});
-    const platform=declareSharedMemoryPlatform({kind:"bounded",budgetBytes:bytes(64*1024**3),counts:{fixedBuffer:true,sharedMemory:true,privateMemory:true}});
-    const ledger=new SharedMemoryLedger(platform,undefined,()=>({register(){}}));
-    globalThis[Symbol.for("waffle.shared-memory.ledger")]=ledger;
     const {createRuntime}=await import(${url("../runtime.ts")});
-    let service;
-    const kept=[];
+    let supervisor;
+    const observed=[];
     const runtime=createRuntime({
-      sharedMemory:platform,
       onProcessAdmission:(event)=>{
-        const transport=service?.transportFor(event.pid);
-        if (transport) kept.push(transport.data.filesystem.sab);
+        const observation=supervisor?.get(event.pid)?.observation;
+        if (observation) observed.push(structuredClone(observation));
       },
     });
-    service=await runtime.processes();
+    supervisor=await (await runtime.processes()).ready();
     const {defineProgramPackage,installPrograms}=await import(${url("../programs/index.ts")});
     const {wasiCat}=await import(${url("./fixtures/wasi-cat.ts")});
     await installPrograms(runtime,[defineProgramPackage({name:"cat",programs:[{path:"/usr/bin/cat",source:async()=>wasiCat()}]})]);
     await runtime.filesystem.writeFile("/hello","hello");
     assert.deepEqual((await runtime.run("/usr/bin/cat",["/hello"])).exit,{kind:"exited",code:0,status:0});
-    await new Promise((resolve)=>setTimeout(resolve,50));
-    // The command root's lane and its child's left the runtime: only their receipts return them.
-    assert.ok(kept.length>=2);
-    const values=Reflect.get(ledger,"values");
-    for (const sab of kept) assert.equal(values.get(sab)?.state,"live");
+    assert.ok(observed.length>=1);
+    for (const observation of observed) {
+      assert.equal(observation.data,undefined);
+      assert.deepEqual(Object.keys(observation).filter((key)=>!["kind","pid","lifetime","directory","slot","domain","source","bootstrapClaim"].includes(key)),[]);
+    }
     await runtime.dispose();
   `);
 });

@@ -1038,6 +1038,30 @@ test("R2 P1 #3: a repeated lane detach waits for the lane's active request", asy
   expect(order).toEqual(["revoke", "quiesce"]);
 });
 
+test("an exit acknowledgement waits for the request running on a lane the exit retired", async () => {
+  const { fs, fake } = inRealm();
+  await fs.ready();
+  const identity = fs.createIdentity();
+  fs.connect(identity);
+  await fs.drain();
+  const dispatcher = Reflect.get(fake.kernel, "dispatcher") as VfsKernelDispatcher;
+  const lanes = Reflect.get(dispatcher, "attached") as Map<number, { activeTask?: Promise<void> }>;
+  const active = gate();
+  lanes.get(identity.laneId)!.activeTask = active.promise;
+  const host = Reflect.get(fs, "host") as { exitProcess(pid: number): Promise<void> };
+  let acknowledged = false;
+  const exit = host.exitProcess(identity.pid).then(() => {
+    acknowledged = true;
+  });
+  await Bun.sleep(10);
+  // The request may still write the lane: the page must not take the lane back yet.
+  expect(lanes.has(identity.laneId)).toBe(false);
+  expect(acknowledged).toBe(false);
+  active.open();
+  await exit;
+  expect(acknowledged).toBe(true);
+});
+
 test("R2 P1 #3: quiesce reports a kernel release failure", async () => {
   const { fs, fake } = inRealm();
   await fs.ready();

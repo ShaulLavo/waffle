@@ -91,8 +91,6 @@ import type {
   AdapterExecution,
 } from "./proc/registry.js";
 import type { ProcessSupervisor } from "./proc/supervisor.js";
-import type { WorkerProcessTransport } from "./proc/worker-client.js";
-import { isSharedBuffer } from "./memory/wait-async.js";
 import type { ProcessContext, ProcessHandle } from "./proc/types.js";
 import type {
   RuntimeStartupObserver,
@@ -142,6 +140,7 @@ export type RuntimeFilesystem = Omit<
   | "fenceSpawnPort"
   | "releaseLanes"
   | "createPrivateIdentity"
+  | "exposeProcess"
   | "detachSibling"
   | "beginRuntimeDispose"
   | "stopWatches"
@@ -491,25 +490,6 @@ function borrow<T extends object>(
     });
   }
   return Object.freeze(projection);
-}
-
-/**
- * A transport the public process service hands out carries its process's lanes and control
- * buffers beyond the runtime: none of them may return to the budget before its own receipt.
- */
-function exposeTransport(
-  transport: WorkerProcessTransport | undefined,
-  expose: (buffer: SharedArrayBuffer) => void,
-): WorkerProcessTransport | undefined {
-  if (!transport) return transport;
-  const data = (transport.data ?? {}) as Record<string, unknown>;
-  const filesystem = (data.filesystem ?? {}) as Record<string, unknown>;
-  for (const value of Object.values(transport).concat(
-    Object.values(data),
-    Object.values(filesystem),
-  ))
-    if (isSharedBuffer(value)) expose(value);
-  return transport;
 }
 
 type PhysicalStop = () => void | Promise<void>;
@@ -1101,10 +1081,24 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
             assertLive,
             new Map<PropertyKey, unknown>([
               ["ready", ready],
+              // A public handle carries the process's lanes beyond the runtime.
               [
                 "transportFor",
-                (pid: number) =>
-                  exposeTransport(owner.transportFor(pid), (buffer) => reservations.expose(buffer)),
+                (pid: number) => {
+                  const transport = owner.transportFor(pid);
+                  const lanes = (transport?.data as { filesystem?: { pid: number } } | undefined)
+                    ?.filesystem;
+                  if (lanes) filesystem.exposeProcess(lanes.pid);
+                  return transport;
+                },
+              ],
+              [
+                "networkPathScope",
+                (context: ProcessContext, directory: number) => {
+                  const scope = owner.networkPathScope(context, directory);
+                  filesystem.exposeProcess(scope.filesystem.pid);
+                  return scope;
+                },
               ],
             ]),
           );

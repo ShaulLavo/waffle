@@ -366,6 +366,8 @@ export class VfsKernelWorkerHost {
         return ok(req.id, await this.spawns.handle(req, port));
       case "exitProcess":
         await this.processTable.exitProcess(req.pid);
+        // The acknowledgement proves no request of the process can still write its lanes.
+        await this.dispatcher.processExitSettled(req.pid);
         return { response: { id: req.id, ok: true } };
       case "stat": {
         const st = await this.engine.statPath(encodeBytePath(req.path), {
