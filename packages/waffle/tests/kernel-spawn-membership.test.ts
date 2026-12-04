@@ -53,6 +53,47 @@ test("R2 #4: a staged child does not keep its group selectable as a foreground g
   expect(processes.ptyManager.getPair(pty.id)!.foregroundPgid).toBe(20);
 });
 
+/**
+ * Session 30 owns the PTY, and its only published member spawns child 31, which stays staged
+ * after SPAWN_FDS. Session leader 40 holds the PTY's master side open and wants it next.
+ */
+async function sessionLeaderExitsDuringSpawn() {
+  const processes = new KernelProcessTable(new VfsEngine());
+  processes.createProcess({ pid: 30, caller });
+  processes.createProcess({ pid: 40, caller });
+  const pty = processes.ptyManager.allocatePair(caller);
+  processes.setControllingTerminal(30, pty.id);
+  processes.spawnProcess(30, 31, [], 1);
+  await processes.exitProcess(30);
+  const pair = processes.ptyManager.getPair(pty.id)!;
+  // TIOCGPGRP reads these: the dead session no longer owns the terminal.
+  expect({ sessionId: pair.sessionId, foregroundPgid: pair.foregroundPgid }).toEqual({
+    sessionId: 0,
+    foregroundPgid: 0,
+  });
+  // TIOCSCTTY from another session leader succeeds while the child is still staged.
+  processes.setControllingTerminal(40, pty.id);
+  expect(pair.sessionId).toBe(40);
+  return { processes, pair };
+}
+
+test("R3 #1: a staged child does not keep a dead session's terminal; refusing it leaves the new owner", async () => {
+  const { processes, pair } = await sessionLeaderExitsDuringSpawn();
+  await processes.exitProcess(31);
+  expect({ sessionId: pair.sessionId, foregroundPgid: pair.foregroundPgid }).toEqual({
+    sessionId: 40,
+    foregroundPgid: 40,
+  });
+});
+
+test("R3 #1: a staged child published after its session lost the terminal has none", async () => {
+  const { processes, pair } = await sessionLeaderExitsDuringSpawn();
+  processes.publishProcess(31);
+  expect(processes.getControllingPtyId(31)).toBeUndefined();
+  await processes.exitProcess(31);
+  expect(pair.sessionId).toBe(40);
+});
+
 test("R1 #8: a child attached without fds joins its parent's group and session", () => {
   const { processes } = table();
   processes.claimSpawned(12, "create", 10, caller);

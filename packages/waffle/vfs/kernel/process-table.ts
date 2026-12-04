@@ -63,6 +63,12 @@ function encodeCmdline(args: readonly string[]): Uint8Array {
   return out;
 }
 
+function adjustCount(counts: Map<number, number>, key: number, delta: number): void {
+  const next = (counts.get(key) ?? 0) + delta;
+  if (next <= 0) counts.delete(key);
+  else counts.set(key, next);
+}
+
 /**
  * A staged spawn or exec successor carries its parent's group and session but joins neither
  * until it is published: turn C may still refuse it.
@@ -96,6 +102,8 @@ export class KernelProcessTable {
   private readonly exiting = new Map<KernelProcessState, Promise<void>>();
   private readonly sessionCtty = new Map<number, number>();
   private readonly liveSidCounts = new Map<number, number>();
+  /** Published members per session: only these hold the session's controlling terminal. */
+  private readonly publishedSidCounts = new Map<number, number>();
   private readonly livePgidCounts = new Map<number, number>();
   private readonly signalListeners = new Set<(pid: number, signal: number) => void>();
   private readonly exitListeners = new Set<(pid: number, incarnation: bigint) => void>();
@@ -128,6 +136,17 @@ export class KernelProcessTable {
   }
 
   createProcess(options: CreateProcessOptions, fds?: ProcessFdTable): KernelProcessState {
+    return this.commitChild(this.buildProcess(options, fds));
+  }
+
+  /** A spawn or exec successor's record: it reserves its ids but joins nothing until published. */
+  private createStaged(options: CreateProcessOptions, fds?: ProcessFdTable): KernelProcessState {
+    const proc = this.buildProcess(options, fds);
+    proc.staged = true;
+    return this.commitChild(proc);
+  }
+
+  private buildProcess(options: CreateProcessOptions, fds?: ProcessFdTable): KernelProcessState {
     this.assertPidAvailable(options.pid);
     const caller = cloneCaller(options.caller ?? ROOT_CALLER, options.pid);
     const proc: KernelProcessState = {
@@ -147,7 +166,7 @@ export class KernelProcessTable {
       threadCancels: new Map(),
       alive: true,
     };
-    return this.commitChild(proc);
+    return proc;
   }
 
   /**
@@ -165,11 +184,10 @@ export class KernelProcessTable {
     this.assertUnusedPid(childPid);
     this.assertPidAvailable(childPid);
     const table = parent.fds.cloneSelected(childPid, fds);
-    const child = this.createProcess(
+    const child = this.createStaged(
       { pid: childPid, ppid: parentPid, caller: parent.caller, ...this.membership(parent) },
       table,
     );
-    child.staged = true;
     child.pendingPort = port;
     return Array.from(fds, (_fd, index) => index);
   }
@@ -191,9 +209,7 @@ export class KernelProcessTable {
     }
     this.assertUnusedPid(pid);
     const parent = this.processes.get(ppid);
-    const created = this.createProcess({ pid, ppid, caller, ...this.membership(parent) });
-    created.staged = true;
-    return created;
+    return this.createStaged({ pid, ppid, caller, ...this.membership(parent) });
   }
 
   /**
@@ -209,10 +225,16 @@ export class KernelProcessTable {
     return { pgid: parent.pgid, sid: parent.sid, cttyPtyId };
   }
 
-  /** Make a live staged record visible. A record that already exited stays gone. */
+  /**
+   * Make a live staged record visible. A record that already exited stays gone. If its session
+   * lost the terminal while it was staged, it joins without one.
+   */
   publishProcess(pid: number): void {
     const proc = this.processes.get(pid);
-    if (proc?.alive) proc.staged = false;
+    if (!proc?.alive || !proc.staged) return;
+    proc.staged = false;
+    adjustCount(this.publishedSidCounts, proc.sid, 1);
+    if (this.sessionCtty.get(proc.sid) !== proc.cttyPtyId) proc.cttyPtyId = undefined;
   }
 
   /**
@@ -492,7 +514,7 @@ export class KernelProcessTable {
   /**
    * K6 process exit: mark exited, release ALL PID-scoped POSIX locks, detach FDs,
    * and release session controlling-terminal ownership when the last
-   * session member exits — all synchronously BEFORE yielding or admitting PID/SID reuse.
+   * published session member exits — all synchronously BEFORE yielding or admitting PID/SID reuse.
    */
   exitProcess(pid: number): Promise<void> {
     const proc = this.processes.get(pid);
@@ -509,6 +531,7 @@ export class KernelProcessTable {
     const pid = proc.pid;
     proc.alive = false;
     this.decrementLiveGroupCounts(proc.sid, proc.pgid);
+    if (!proc.staged) adjustCount(this.publishedSidCounts, proc.sid, -1);
     const detachedFds = proc.fds.detachAllForExit();
     this.cleanupEmptySessionCtty(proc.sid);
     for (const listener of Array.from(this.exitListeners)) {
@@ -573,6 +596,7 @@ export class KernelProcessTable {
   private commitChild(proc: KernelProcessState): KernelProcessState {
     this.processes.set(proc.pid, proc);
     this.incrementLiveGroupCounts(proc.sid, proc.pgid);
+    if (!proc.staged) adjustCount(this.publishedSidCounts, proc.sid, 1);
     return proc;
   }
 
@@ -612,7 +636,7 @@ export class KernelProcessTable {
 
   private cleanupEmptySessionCtty(sid: number): void {
     const ptyId = this.sessionCtty.get(sid);
-    if (ptyId === undefined || this.liveSidCounts.has(sid)) return;
+    if (ptyId === undefined || this.publishedSidCounts.has(sid)) return;
     this.sessionCtty.delete(sid);
     this.ptyManager.getPair(ptyId)?.detachSession(sid);
   }
