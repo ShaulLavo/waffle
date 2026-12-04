@@ -912,7 +912,7 @@ describe("VFS Phase 1 Public API & Streaming Workspace Archive v1", () => {
 
   test("Round 2: diskfs seals, TreeStage FD revocation, cross-reopen reconcile, followFinalSymlink, and raw non-UTF-8 byte paths", async () => {
     const env = makeInMemoryWorkspaceEnv();
-    const ws = await env.catalog.createRecord("r2-diskfs");
+    const ws = await env.catalog.createRecord("r2-diskfs", {});
     const workspaces = createWorkspacesApi({
       catalog: env.catalog,
       leaseProvider: env.leaseProvider,
