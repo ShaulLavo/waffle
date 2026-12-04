@@ -434,8 +434,9 @@ test("a retired image is reported dropped only once the request it accepted has 
 
 test("a released root is reported dropped only once the work its images accepted has completed", async () => {
   const { f, channel, finish } = await heldSpawn();
-  // The page retires the image and releases its root while the spawn still writes the root.
+  // The page retires the images and releases their root while the spawn still writes the root.
   f.owner.retire(channel);
+  f.owner.retire(f.rootChannel);
   f.owner.releaseRoot();
   await f.owner.settle();
   expect(f.owner.rootDropped()).toBe(false);
@@ -443,8 +444,13 @@ test("a released root is reported dropped only once the work its images accepted
   await until(() => f.owner.rootDropped(), "the owner's root drop report");
 });
 
-test("a released root with no work in flight is reported dropped", async () => {
+test("a released root with no work in flight is reported dropped once its images are retired", async () => {
   const f = fixture();
+  f.owner.retire(f.spawnChannel);
   f.owner.releaseRoot();
+  await f.owner.settle();
+  // The root's own image is still registered, and holds the root's directory and pipe registry.
+  expect(f.owner.rootDropped()).toBe(false);
+  f.owner.retire(f.rootChannel);
   await until(() => f.owner.rootDropped(), "the owner's root drop report");
 });

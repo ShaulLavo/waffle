@@ -548,6 +548,10 @@ function sourceTime(): number | undefined {
 
 export function createRuntime(options: RuntimeOptions = {}): Runtime {
   const observeOperations = options.observeOperations === true;
+  // Read once: the hand-out latch and the hand-out itself must see the same embedder code.
+  const { processHost } = options;
+  const preview1Worker = options.workers?.preview1;
+  const processOwnerWorker = options.workers?.processOwner;
   if (owners[ownerKey] !== undefined) throw new Error("A live page runtime already owns this page");
   const token: { display?: Promise<RuntimeDisplayOwner | undefined>; disposal?: Promise<void> } =
     {};
@@ -625,11 +629,13 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
   let terminationFence: Promise<void> | undefined;
   let service: ProcessService | undefined;
   /**
-   * Latched before the process service leaves the runtime: through `processes()`, an injected
-   * host, a host adapter, or a guest adapter other than `installPrograms`' own Preview 1 launch.
+   * Latched before the process service, or a command root's buffers, reach embedder code:
+   * through `processes()`, an injected host, an embedder Preview 1 or process-owner Worker, a
+   * host adapter, or a guest adapter other than `installPrograms`' own Preview 1 launch.
    * `runtime.run` borrows the process owner through `commandOwners` and never latches.
    */
-  let processesHandedOut = options.processHost !== undefined;
+  let processesHandedOut =
+    processHost !== undefined || preview1Worker !== undefined || processOwnerWorker !== undefined;
   /** One-way: from here every live and later command root's buffers stay charged. */
   const handOutProcesses = () => {
     if (processesHandedOut) return;
@@ -825,7 +831,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
         onProcessAdmission: options.onProcessAdmission,
         observeOperations,
         notificationWorker: options.workers?.notification,
-        processOwnerWorker: options.workers?.processOwner,
+        processOwnerWorker,
         memoryGroups: options.memoryGroups,
         assertProgramsCoherent: () => programCollection.assertCoherent(),
         launchCommand: (context, capabilities) =>
@@ -840,8 +846,8 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
           return context.execution.launch(context);
         },
       };
-      const created = await (options.processHost
-        ? options.processHost(hostOptions)
+      const created = await (processHost
+        ? processHost(hostOptions)
         : import("./browser/process-broker.js").then(
             ({ BrowserProcessBroker }) => new BrowserProcessBroker(hostOptions),
           ));
@@ -1300,8 +1306,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
       return disposal;
     },
   };
-  if (options.workers?.preview1 !== undefined)
-    preview1Workers.set(runtime, options.workers.preview1);
+  if (preview1Worker !== undefined) preview1Workers.set(runtime, preview1Worker);
   const programCollection = new ProgramCollection(
     runtime,
     {

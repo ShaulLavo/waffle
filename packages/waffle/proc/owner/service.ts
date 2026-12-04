@@ -88,6 +88,8 @@ export class ProcessOwnerService {
   private readonly inflight = new Map<number, Set<Promise<void>>>();
   /** Accepted work by root key, each of which may still touch the root's buffers. */
   private readonly rootWork = new Map<number, Set<Promise<unknown>>>();
+  /** Released roots whose receipt waits until no registered image still holds them. */
+  private readonly releasedRoots = new Set<number>();
   private kernel?: PortKernel;
   private faulted = false;
 
@@ -178,9 +180,20 @@ export class ProcessOwnerService {
     return work;
   }
 
-  /** Closed to new work at once; work already accepted finishes before the page hears of it. */
+  /**
+   * Closed to new work at once. The page hears of it once every image of the root is retired,
+   * so nothing here still holds the root's buffers, and the work they accepted has finished.
+   */
   private releaseRoot(key: number): void {
     this.roots.delete(key);
+    this.releasedRoots.add(key);
+    this.rootUnreferenced(key);
+  }
+
+  private rootUnreferenced(key: number): void {
+    if (!this.releasedRoots.has(key)) return;
+    for (const image of this.images.values()) if (image.root.key === key) return;
+    this.releasedRoots.delete(key);
     const accepted = Array.from(this.rootWork.get(key) ?? []);
     this.rootWork.delete(key);
     void Promise.allSettled(accepted).then(() => {
@@ -200,6 +213,7 @@ export class ProcessOwnerService {
       image.retired = true;
       image.port?.close();
       this.images.delete(key);
+      this.rootUnreferenced(image.root.key);
     }
     // A request accepted before retirement may still complete on the lane: the page may treat
     // the lane as dropped here only once none can.

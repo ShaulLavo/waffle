@@ -370,8 +370,9 @@ function registerAdapters(
   entries: readonly Entry[],
   options: InstallProgramsOptions,
 ) {
-  const launch =
-    options.launcher === undefined ? programLauncher(installed.runtime) : options.launcher;
+  // Read once: the trust decision and the registered launcher must be the same function.
+  const custom = options.launcher;
+  const launch = custom === undefined ? programLauncher(installed.runtime) : custom;
   if (typeof launch !== "function") throw new TypeError("Program launcher is required");
   const install = ++installs;
   const adapters = new Map<ProgramLaunch | undefined, Map<string | undefined, string>>();
@@ -384,7 +385,7 @@ function registerAdapters(
     const name = `waffle:programs:${install}:${serial++}`;
     const launcher = trackedLauncher(launch, argv0, installed.activity, hook);
     // Waffle's own Preview 1 launch never hands the process service to embedder code.
-    if (options.launcher === undefined && hook === undefined) trustedLaunchers.add(launcher);
+    if (custom === undefined && hook === undefined) trustedLaunchers.add(launcher);
     installed.leases.push(installed.runtime.registerAdapter(name, launcher));
     group.set(argv0, name);
   }

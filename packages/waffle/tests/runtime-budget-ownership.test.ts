@@ -212,30 +212,59 @@ test("repeated runtime.run commands return their filesystem lanes with finalizat
  */
 const handOuts = {
   // runtime.run reaches the process layer only through the private command-owner channel.
-  none: { runtime: "", setup: "", launcher: false },
-  processes: { runtime: "", setup: "await runtime.processes();", launcher: false },
+  none: { runtime: "", setup: "", install: "", program: "" },
+  processes: { runtime: "", setup: "await runtime.processes();", install: "", program: "" },
   registerAdapter: {
     runtime: "",
     setup: `runtime.registerAdapter("embedder",()=>{throw new Error("unused")});`,
-    launcher: false,
+    install: "",
+    program: "",
   },
   registerHostAdapter: {
     runtime: "",
     setup: `runtime.registerHostAdapter("embedder",()=>{throw new Error("unused")});`,
-    launcher: false,
+    install: "",
+    program: "",
   },
-  installProgramsLauncher: { runtime: "", setup: "", launcher: true },
-  processHost: {
-    runtime: `processHost:(options)=>new BrowserProcessBroker(options),`,
+  installProgramsLauncher: { runtime: "", setup: "", install: ",{launcher}", program: "" },
+  // A getter that names the custom launcher only while the launcher is being chosen.
+  installProgramsLauncherGetter: {
+    runtime: "",
     setup: "",
-    launcher: false,
+    install: ",{get launcher(){return launcherReads++<2?launcher:undefined}}",
+    program: "",
+  },
+  programLaunchHook: {
+    runtime: "",
+    setup: "",
+    install: "",
+    program: ",launch:(context,service,fallback)=>fallback(context,service)",
+  },
+  processHost: {
+    runtime: "processHost:(options)=>new BrowserProcessBroker(options),",
+    setup: "",
+    install: "",
+    program: "",
+  },
+  // Embedder Workers that record what the runtime posts them, then run the stock script.
+  preview1Worker: {
+    runtime: `workers:{preview1:()=>new Worker(preview1Url,{type:"module"})},`,
+    setup: "",
+    install: "",
+    program: "",
+  },
+  processOwnerWorker: {
+    runtime: `workers:{processOwner:()=>new Worker(ownerUrl,{type:"module"})},`,
+    setup: "",
+    install: "",
+    program: "",
   },
 } as const;
 
 /** Script prelude: a page ledger without finalization, a runtime, and an installed cat. */
 function commandRootScript(handOut: keyof typeof handOuts, body: string): string {
   const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
-  const { runtime, setup, launcher } = handOuts[handOut];
+  const { runtime, setup, install, program } = handOuts[handOut];
   return `
     import assert from "node:assert/strict";
     const {SharedMemoryLedger,declareSharedMemoryPlatform,bytes}=await import(${url("../memory/reservations.ts")});
@@ -244,6 +273,8 @@ function commandRootScript(handOut: keyof typeof handOuts, body: string): string
     const {createRuntime}=await import(${url("../runtime.ts")});
     const {commandOwners}=await import(${url("../browser/command-owner.ts")});
     const {BrowserProcessBroker}=await import(${url("../browser/process-broker.ts")});
+    const preview1Url=new URL(${url("../browser/preview1-worker.ts")});
+    const ownerUrl=new URL(${url("../browser/process-owner-worker.ts")});
     const runtime=createRuntime({${runtime}sharedMemory:platform});
     const {defineProgramPackage,installPrograms}=await import(${url("../programs/index.ts")});
     const {wasiCat}=await import(${url("./fixtures/wasi-cat.ts")});
@@ -252,7 +283,8 @@ function commandRootScript(handOut: keyof typeof handOuts, body: string): string
       worker:${url("../browser/preview1-worker.ts")},
       request:{module:context.module,args:context.request.argv,env:context.request.env,interruptible:context.interruptible},
     });
-    await installPrograms(runtime,[defineProgramPackage({name:"cat",programs:[{path:"/usr/bin/cat",source:async()=>wasiCat()}]})]${launcher ? ",{launcher}" : ""});
+    let launcherReads=0;
+    await installPrograms(runtime,[defineProgramPackage({name:"cat",programs:[{path:"/usr/bin/cat",source:async()=>wasiCat()${program}}]})]${install});
     await runtime.filesystem.writeFile("/hello","hello");
     ${setup}
     // Each root's process directory is the run's one control buffer over a megabyte, beside
@@ -326,6 +358,52 @@ for (const midRun of [false, true])
         await settled();
         assert.equal(handedOut(),${midRun});
         assert.equal(directories(),before+${midRun ? 4 : 0});
+      `,
+      ),
+    );
+  }, 30_000);
+
+test("a processHost assigned after createRuntime never receives the runtime's roots", () => {
+  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+  runScript(`
+    import assert from "node:assert/strict";
+    const {createRuntime}=await import(${url("../runtime.ts")});
+    const {BrowserProcessBroker}=await import(${url("../browser/process-broker.ts")});
+    const {defineProgramPackage,installPrograms}=await import(${url("../programs/index.ts")});
+    const {wasiCat}=await import(${url("./fixtures/wasi-cat.ts")});
+    const options={};
+    const runtime=createRuntime(options);
+    // The latch read the options at creation; a host added later would see the roots unlatched.
+    let injected=0;
+    options.processHost=(host)=>{injected++;return new BrowserProcessBroker(host)};
+    await installPrograms(runtime,[defineProgramPackage({name:"cat",programs:[{path:"/usr/bin/cat",source:async()=>wasiCat()}]})]);
+    await runtime.filesystem.writeFile("/hello","hello");
+    assert.deepEqual((await runtime.run("/usr/bin/cat",["/hello"])).exit,{kind:"exited",code:0,status:0});
+    assert.equal(injected,0);
+    await runtime.dispose();
+  `);
+});
+
+for (const latched of [false, true])
+  test(`a retired root's buffers ${latched ? "stay charged when the service is handed out before the owner's receipt" : "return when the owner's receipt arrives late"}`, () => {
+    runScript(
+      commandRootScript(
+        "none",
+        `
+        // Hold the owner's root-retired receipts until the root has left the runtime's roots.
+        const settle=Reflect.get(owner,"settleRelease");
+        const held=[];
+        owner.settleRelease=(key,dropped)=>{held.push(()=>settle.call(owner,key,dropped))};
+        const before=directories();
+        assert.deepEqual((await runtime.run("/usr/bin/cat",["/hello"])).exit,{kind:"exited",code:0,status:0});
+        while (!held.length) await new Promise((resolve)=>setTimeout(resolve,5));
+        assert.deepEqual(Reflect.get(broker,"commands").roots(),[]);
+        ${latched ? "await runtime.processes();" : ""}
+        owner.settleRelease=settle;
+        for (const release of held) release();
+        await settled();
+        assert.equal(handedOut(),${latched});
+        assert.equal(directories(),before+${latched ? 2 : 0});
       `,
       ),
     );
