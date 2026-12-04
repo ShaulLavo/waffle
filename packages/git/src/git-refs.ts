@@ -4,7 +4,7 @@ import { checkRefnameFormat, readLooseRef, readPackedRefs, type PackedRefs } fro
 import { GitShallowManager } from "#isomorphic-git/managers";
 import { FileSystem } from "#isomorphic-git/models";
 import { GitFailure, type GitContext } from "./git-context";
-import { createHeld, warn, withLockFile } from "./git-index";
+import { createHeld, createLock, warn, withLockFile } from "./git-index";
 
 /** Native Git's `ref_rev_parse_rules`: the full refs a short name can mean, in priority order. */
 const RULES = [
@@ -464,4 +464,36 @@ function mapRefspec(spec: string, ref: string) {
   const at = destination.indexOf("*");
   const middle = ref.slice(prefix.length, ref.length - suffix.length);
   return at < 0 ? destination : destination.slice(0, at) + middle + destination.slice(at + 1);
+}
+
+/**
+ * Native `refs_update_ref` for a pseudoref such as `ORIG_HEAD` or `AUTO_MERGE`: the value goes to
+ * `<name>.lock`, created exclusively, which is renamed over the name. A symbolic link there is
+ * replaced, never written through, and another command's lock fails the update. Like native
+ * `lock_ref_for_update`, a name that already holds the value, read through a link, is left alone.
+ */
+export async function writePseudoref(context: GitContext, name: string, value: string) {
+  const path = `${context.gitdir}/${name}`;
+  const lock = `${path}.lock`;
+  await createLock(context, lock);
+  let renamed = false;
+  try {
+    if ((await currentValue(context, path)) === value) return;
+    await context.fs.promises.writeFile(lock, `${value}\n`);
+    await context.fs.promises.rename(lock, path);
+    renamed = true;
+  } finally {
+    context.cache.heldFiles?.delete(lock);
+    if (!renamed) await context.fs.promises.unlink(lock).catch(() => undefined);
+  }
+}
+
+/** A pseudoref's stored value, read through a link, or nothing when it cannot be read. */
+async function currentValue(context: GitContext, path: string) {
+  try {
+    const text = await context.fs.promises.readFile(path, "utf8");
+    return String(text).trim();
+  } catch {
+    return undefined;
+  }
 }

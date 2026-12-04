@@ -295,15 +295,16 @@ for (const [name, rewrite] of [
 
 /** Every other index-writing command, run on an index whose racy window still covers a same-size
  * edit to `foo`. `side` changes only `bar`, and one stash entry changes `bar`. The commands that
- * need a clean tree find the edit and refuse (exit 1) before they write; `commit` writes and
- * keeps `foo` dirty. None loses the edit. */
+ * need a clean tree find the edit and refuse (exit 1) before they write. `commit`, and the stash
+ * apply, which like native checks only the paths the stash changes, write and keep `foo` dirty.
+ * None loses the edit. */
 for (const [argv, status] of [
   [["checkout", "side"], 1],
   [["switch", "side"], 1],
   [["merge", "side"], 1],
   [["merge", "--no-ff", "side"], 1],
-  [["stash", "apply"], 1],
-  [["stash", "pop"], 1],
+  [["stash", "apply"], 0],
+  [["stash", "pop"], 0],
   [["commit", "--allow-empty", "-m", "empty"], 0],
 ] as const)
   test(`git ${argv.join(" ")} keeps a racily dirty entry dirty or refuses`, async (context) => {
@@ -455,7 +456,8 @@ test("stash push -u leaves .git/index alone until the stash is saved", async (co
   const check = async (operation: string, path: string) => {
     if (!watching) return;
     if (original && resolve(path) === index) touched.push(`${operation} .git/index`);
-    if (resolve(path) === resolve(root, ".git/refs/stash")) watching = false;
+    // The stash ref is written to its lock, then renamed into place.
+    if (resolve(path) === resolve(root, ".git/refs/stash.lock")) watching = false;
     if (!path.includes("/.git/objects/")) return;
     const bytes = Buffer.from(await promises.readFile(index).catch(() => "missing"));
     original ??= bytes;

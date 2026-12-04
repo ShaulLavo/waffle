@@ -3,7 +3,6 @@ import { GitIndexManager } from "#isomorphic-git/managers";
 import { FileSystem } from "#isomorphic-git/models";
 import {
   arity,
-  clean,
   exists,
   GitFailure,
   identity,
@@ -12,9 +11,10 @@ import {
   text,
   type GitContext,
 } from "./git-context";
-import { requireMergedIndex, withIndexLock } from "./git-index";
+import { createLock, requireMergedIndex, withIndexLock } from "./git-index";
 import { removeBranchState } from "./git-merge";
 import { requireNewPaths, requireSafeNames } from "./git-names";
+import { exactRef, writePseudoref } from "./git-refs";
 
 export async function gitStash(context: GitContext, args: readonly string[]) {
   const parsed = options(
@@ -133,7 +133,7 @@ async function push(context: GitContext, parsed: ReturnType<typeof options>, fai
   for (const path of untracked) await context.fs.promises.unlink(`${context.dir}/${path}`);
   // Native resets with `git reset --hard`, which records where HEAD was and ends any merge,
   // cherry-pick or revert.
-  await context.fs.promises.writeFile(`${context.gitdir}/ORIG_HEAD`, `${head}\n`);
+  await writePseudoref(context, "ORIG_HEAD", head);
   await removeBranchState(context, false);
 }
 
@@ -235,21 +235,77 @@ function treeEntry(path: string, { mode, oid }: TreeFile): git.TreeEntry {
   return { mode: mode.toString(8), path, oid, type };
 }
 
-/** Native `do_store_stash`: push `oid` onto `refs/stash` with `message` in its reflog. */
-export async function saveStash(context: GitContext, oid: string, message: string) {
-  const author = await identity(context, "AUTHOR");
-  const timestamp = author.timestamp ?? Math.floor(Date.now() / 1000);
-  const offset = author.timezoneOffset ?? new Date().getTimezoneOffset();
-  const zone = `${offset > 0 ? "-" : "+"}${String(Math.floor(Math.abs(offset) / 60)).padStart(2, "0")}${String(Math.abs(offset) % 60).padStart(2, "0")}`;
-  const old = (await stashEntries(context))[0]?.oid ?? "0".repeat(40);
-  const path = `${context.gitdir}/logs/refs/stash`;
-  const log = (await exists(context.fs, path)) ? await text(context.fs, path) : "";
-  await new FileSystem(context.fs).mkdir(`${context.gitdir}/logs/refs`);
-  await context.fs.promises.writeFile(
-    path,
-    `${log}${old} ${oid} ${author.name} <${author.email}> ${timestamp} ${zone}\t${message}\n`,
+/**
+ * The paths the stash changes: where its base, work-tree and index commits do not all hold the
+ * same blob. Applied onto its base, the stash touches only these.
+ */
+async function stashPaths(context: GitContext, commits: readonly string[]) {
+  const paths: string[] = await git.walk({
+    ...context,
+    trees: commits.map((ref) => git.TREE({ ref })),
+    map: async (filepath, entries) => {
+      const oids = await Promise.all(entries.map((entry) => blobOid(entry)));
+      return oids.every((oid) => oid === oids[0]) ? undefined : filepath;
+    },
+  });
+  return paths;
+}
+
+async function blobOid(entry: git.WalkerEntry | null) {
+  if (!entry || (await entry.type()) === "tree") return undefined;
+  return entry.oid();
+}
+
+/**
+ * Native `stash apply` merges the stash into the work tree, so a local change elsewhere stays
+ * and only a change, or an untracked file, at a path the stash changes refuses it. Waffle
+ * applies the stash onto its own base, where that merge is the stash itself.
+ */
+async function requireUntouched(context: GitContext, changed: readonly string[]) {
+  const paths = new Set(changed);
+  const rows = await git.statusMatrix({ ...context, refresh: false });
+  const touched = rows.filter(
+    ([path, head, work, stage]) => paths.has(path) && (head !== work || head !== stage),
   );
-  await git.writeRef({ ...context, ref: "refs/stash", value: oid, force: true });
+  if (touched.length) throw new GitFailure("local changes would be overwritten", 1);
+}
+
+/**
+ * Native `do_store_stash`: push `oid` onto `refs/stash` with `message` in its reflog, as one
+ * ref update under `refs/stash.lock`. The previous value is read under the lock, so another
+ * command's stash is never dropped from the reflog, and another command's lock fails this one.
+ * The reflog records the committer, as every native reflog does.
+ */
+export async function saveStash(context: GitContext, oid: string, message: string) {
+  const committer = await identity(context, "COMMITTER");
+  const timestamp = committer.timestamp ?? Math.floor(Date.now() / 1000);
+  const offset = committer.timezoneOffset ?? new Date().getTimezoneOffset();
+  const zone = `${offset > 0 ? "-" : "+"}${String(Math.floor(Math.abs(offset) / 60)).padStart(2, "0")}${String(Math.abs(offset) % 60).padStart(2, "0")}`;
+  const ref = `${context.gitdir}/refs/stash`;
+  const lock = `${ref}.lock`;
+  await createLock(context, lock);
+  let renamed = false;
+  try {
+    const old = (await exactRef(context, "refs/stash")) ?? "0".repeat(40);
+    await context.fs.promises.writeFile(lock, `${oid}\n`);
+    const who = `${committer.name} <${committer.email}> ${timestamp} ${zone}`;
+    await appendStashLog(context, `${old} ${oid} ${who}\t${message}\n`);
+    await context.fs.promises.rename(lock, ref);
+    renamed = true;
+  } finally {
+    context.cache.heldFiles?.delete(lock);
+    if (!renamed) await context.fs.promises.unlink(lock).catch(() => undefined);
+  }
+}
+
+/** Append to the stash's reflog. Native `log_ref_setup` replaces an empty directory there. */
+async function appendStashLog(context: GitContext, line: string) {
+  const path = `${context.gitdir}/logs/refs/stash`;
+  const stats = await context.fs.promises.lstat(path).catch(() => undefined);
+  if (stats?.isDirectory()) await context.fs.promises.rmdir(path);
+  const log = stats && !stats.isDirectory() ? await text(context.fs, path) : "";
+  await new FileSystem(context.fs).mkdir(`${context.gitdir}/logs/refs`);
+  await context.fs.promises.writeFile(path, `${log}${line}`);
 }
 
 export async function applyStash(context: GitContext, oid: string, restoreIndex: boolean) {
@@ -258,9 +314,10 @@ export async function applyStash(context: GitContext, oid: string, restoreIndex:
   if (!base || !index || commit.parent.length > 3) throw new GitFailure("invalid stash commit");
   await requireSafeNames(context, [oid].concat(commit.parent));
   await requireMergedIndex(context, "could not write index", 128);
-  await clean(context);
   if ((await git.resolveRef({ ...context, ref: "HEAD" })) !== base)
     throw new GitFailure("stash apply currently requires its original HEAD", 1);
+  const changed = await stashPaths(context, [base, oid, index]);
+  await requireUntouched(context, changed);
   const loose = untracked ? await git.listFiles({ ...context, ref: untracked }) : [];
   for (const path of loose) {
     if (await exists(context.fs, `${context.dir}/${path}`))
@@ -269,15 +326,12 @@ export async function applyStash(context: GitContext, oid: string, restoreIndex:
   await git.checkout({ ...context, ref: oid, noUpdateHead: true, dryRun: true });
   await git.checkout({ ...context, ref: oid, noUpdateHead: true });
   const ref = restoreIndex ? index : base;
-  const paths = new Set(
-    (await git.listFiles(context)).concat(await git.listFiles({ ...context, ref })),
-  );
-  for (const filepath of paths) await git.resetIndex({ ...context, filepath, ref });
+  for (const filepath of changed) await git.resetIndex({ ...context, filepath, ref });
   for (const filepath of loose) {
     const { blob } = await git.readBlob({ ...context, oid: untracked, filepath });
     await new FileSystem(context.fs).write(`${context.dir}/${filepath}`, blob);
   }
   // Native's merge records its result as `AUTO_MERGE`. Applied onto its own base, the stash's
   // work-tree commit is that result.
-  await context.fs.promises.writeFile(`${context.gitdir}/AUTO_MERGE`, `${commit.tree}\n`);
+  await writePseudoref(context, "AUTO_MERGE", commit.tree);
 }

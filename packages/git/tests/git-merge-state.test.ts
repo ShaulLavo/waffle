@@ -34,8 +34,9 @@ const environment = {
   GIT_CONFIG_VALUE_0: "false",
   GIT_AUTHOR_NAME: "Merging",
   GIT_AUTHOR_EMAIL: "merging@example.invalid",
-  GIT_COMMITTER_NAME: "Merging",
-  GIT_COMMITTER_EMAIL: "merging@example.invalid",
+  // A committer other than the author shows which identity each commit and reflog entry takes.
+  GIT_COMMITTER_NAME: "Committing",
+  GIT_COMMITTER_EMAIL: "committing@example.invalid",
   GIT_AUTHOR_DATE: "1700000000 +0000",
   GIT_COMMITTER_DATE: "1700000000 +0000",
 };
@@ -173,6 +174,64 @@ function withoutAdvice(setup: (dir: string) => void) {
   };
 }
 
+/** `autostashed`, then `u` edited again and the stash's reflog path an empty directory. */
+function autostashedOverReflogDirectory(dir: string) {
+  autostashed(dir);
+  writeFileSync(join(dir, "u"), "edited again\n");
+  mkdirSync(join(dir, ".git/logs/refs/stash"), { recursive: true });
+}
+
+/** `u` and `v` committed, `merge --autostash side` stashes an edit to `u` and stops on `f`,
+ * then `v` is edited: the autostash touches `u` only. */
+function autostashedThenEdited(dir: string) {
+  const git = diverged(dir);
+  for (const name of ["u", "v"]) writeFileSync(join(dir, name), `${name}\n`);
+  git("add", "u", "v");
+  git("commit", "-q", "-m", "u v");
+  writeFileSync(join(dir, "u"), "edited\n");
+  const merge = spawnSync("git", ["merge", "--autostash", "side"], { cwd: dir, env: environment });
+  assert.equal(merge.status, 1);
+  writeFileSync(join(dir, "v"), "v edited\n");
+}
+
+/** `name` a symbolic link to `.git/linked`, which holds `object`'s ID. */
+function linkedPseudoref(name: string, object: string) {
+  return (dir: string) => {
+    const git = diverged(dir);
+    writeFileSync(join(dir, ".git/linked"), git("rev-parse", object));
+    symlinkSync("linked", join(dir, ".git", name));
+  };
+}
+
+/** A cherry-pick of `side` then `ahead` stopped and resolved, with its todo list a directory. */
+function todoDirectory(dir: string) {
+  picking("picked\n", "side", "ahead")(dir);
+  rmSync(join(dir, ".git/sequencer/todo"));
+  mkdirSync(join(dir, ".git/sequencer/todo"));
+}
+
+/** Names `MERGE_MSG` must list in byte order, with a line break in one of them. */
+const ODD_NAMES = ["f", "new\nline", "\ue000", "\u{10000}"];
+
+/** `main` and `side` each change every one of `ODD_NAMES`, so all of them conflict. */
+function conflictingNames(dir: string) {
+  const git = nativeIn(dir);
+  git("init", "-q", "-b", "main");
+  const writeAll = (text: string) => {
+    for (const name of ODD_NAMES) writeFileSync(join(dir, name), text);
+  };
+  writeAll("base\n");
+  git("add", "-A");
+  git("commit", "-q", "-m", "base");
+  git("branch", "side");
+  writeAll("main\n");
+  git("commit", "-q", "-am", "main");
+  git("checkout", "-q", "side");
+  writeAll("side\n");
+  git("commit", "-q", "-am", "side");
+  git("checkout", "-q", "main");
+}
+
 const STATE_FILES = [
   "ORIG_HEAD",
   "MERGE_AUTOSTASH",
@@ -205,13 +264,15 @@ function state(dir: string) {
     head: read("symbolic-ref", "-q", "HEAD"),
     refs: read("for-each-ref", "--format=%(refname) %(objectname)", "--exclude=refs/stash"),
     stash: read("rev-parse", "-q", "--verify", "stash^{tree}"),
-    stashes: read("reflog", "show", "--format=%gs", "refs/stash"),
+    stashes: read("reflog", "show", "--format=%gs %gn <%ge>", "refs/stash"),
     sequencer: existsSync(sequencer) ? readdirSync(sequencer).sort() : undefined,
     todo: file("sequencer/todo"),
     index: read("ls-files", "--stage"),
     worktree: read("status", "--porcelain", "--untracked-files=all"),
     f: readFileSync(join(dir, "f"), "utf8"),
     files: Object.fromEntries(STATE_FILES.map((name) => [name, file(name)])),
+    // The file a linked pseudoref names, which a ref update must leave alone.
+    linked: file("linked"),
   };
 }
 
@@ -394,6 +455,17 @@ const cases: [string, (dir: string) => void, string[][]][] = [
     [["merge", "--abort"]],
   ],
   [
+    "an autostashed merge with the stashed path edited again and the stash reflog an empty directory",
+    autostashedOverReflogDirectory,
+    [["merge", "--abort"]],
+  ],
+  ["an autostashed merge with another path edited since", autostashedThenEdited, [["merge", "--abort"]]],
+  ["ORIG_HEAD a link to a file holding another commit", linkedPseudoref("ORIG_HEAD", "side"), [["merge", "ahead"]]],
+  ["ORIG_HEAD a link to a file holding HEAD's commit", linkedPseudoref("ORIG_HEAD", "main"), [["merge", "ahead"]]],
+  ["AUTO_MERGE a link to a file holding a tree", linkedPseudoref("AUTO_MERGE", "main^{tree}"), [["merge", "side"]]],
+  ["a resolved cherry-pick whose todo list is a directory", todoDirectory, [["commit", "-q", "-m", "picked"]]],
+  ["a merge of conflicting names with a line break and code points beyond U+FFFF", conflictingNames, [["merge", "side"]]],
+  [
     "a merge stopped on a conflict, with a bad advice setting",
     (dir) => {
       conflicted(dir);
@@ -405,7 +477,8 @@ const cases: [string, (dir: string) => void, string[][]][] = [
 
 /**
  * Merges whose output is not compared when they stop on a conflict: Waffle reports the conflict
- * in its own words, as on main (a known gap in docs/bun-patches.md, Native Git merge state).
+ * in its own words, as on main (a known gap in docs/bun-patches.md, Native Git merge state). The
+ * follow-up PR that prints native's conflict messages compares this output and empties the set.
  */
 const UNCOMPARED_OUTPUT = new Set(["merge side", "merge --no-ff -m joined side"]);
 
@@ -444,6 +517,57 @@ for (const [name, setup, commands] of cases)
       rmSync(scratch, { recursive: true, force: true });
     }
   });
+
+/**
+ * Another command updates `refs/stash` with native `update-ref` while `merge --abort` saves its
+ * autostash, at the moment the reflog is written. Waffle holds `refs/stash.lock` then, so the
+ * update fails on the lock as it would against native Git, or, had it gone through, both
+ * entries are kept. Either way the reflog is one chain that ends at `refs/stash`.
+ */
+test("a stash update racing the autostash save keeps the stash reflog consistent", async () => {
+  const scratch = mkdtempSync(join(tmpdir(), "waffle-git-merge-state-"));
+  try {
+    const dir = join(scratch, "repo");
+    mkdirSync(dir);
+    autostashed(dir);
+    writeFileSync(join(dir, "u"), "edited again\n");
+    let update: ReturnType<typeof spawnSync> | undefined;
+    const files = {
+      ...nodeGitFilesystem,
+      promises: {
+        ...nodeGitFilesystem.promises,
+        writeFile(path: string, data: Uint8Array | string, options?: { flag?: "wx" }) {
+          const argv = ["update-ref", "--create-reflog", "-m", "saved resolution", "refs/stash", "HEAD"];
+          if (path.endsWith("/logs/refs/stash") && !update)
+            update = spawnSync("git", argv, { cwd: dir, env: environment });
+          return nodeGitFilesystem.promises.writeFile(path, data, options);
+        },
+      },
+    };
+    const abort = await captureGit((invocation) => runGit(files, invocation), {
+      argv: ["merge", "--abort"],
+      cwd: dir,
+      env: environment,
+    });
+    assert.equal(abort.status, 0, abort.stderr);
+    assert.ok(update, "the autostash was saved");
+    const git = nativeIn(dir);
+    const entries = readFileSync(join(dir, ".git/logs/refs/stash"), "utf8").trimEnd().split("\n");
+    let previous = "0".repeat(40);
+    for (const entry of entries) {
+      const [old, oid] = entry.split(" ");
+      assert.equal(old, previous, entry);
+      previous = oid!;
+    }
+    assert.equal(git("rev-parse", "refs/stash").trim(), previous);
+    const messages = git("stash", "list", "--format=%gs");
+    assert.match(messages, /^autostash$/mu);
+    if (update.status === 0) assert.match(messages, /^saved resolution$/mu);
+    else assert.match(String(update.stderr), /refs\/stash\.lock': File exists/u);
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
 
 type WaffleFiles = ReturnType<typeof createRuntime>["filesystem"];
 
@@ -512,6 +636,75 @@ for (const live of [true, false])
             stderr: expected.stderr,
             link: kept("MERGE_HEAD"),
             target: kept("merge-head"),
+          },
+        );
+      } finally {
+        await runtime.dispose();
+        rmSync(scratch, { recursive: true, force: true });
+      }
+    });
+
+/** `setup`, then `name` replaced by a symbolic link to `linked-state`, which holds its value, or to
+ * nothing. */
+function linkedState(name: string, setup: (dir: string) => void, live: boolean) {
+  return (dir: string) => {
+    setup(dir);
+    const path = join(dir, ".git", name);
+    if (live) cpSync(path, join(dir, ".git/linked-state"));
+    rmSync(path);
+    symlinkSync(live ? "linked-state" : "nowhere", path);
+  };
+}
+
+/**
+ * `commit` and `checkout` read `MERGE_HEAD` or `CHERRY_PICK_HEAD` through a link on Waffle's
+ * in-page filesystem, as native Git does: a live link makes a merge commit or ends the pick, and
+ * a dangling one is no pick in progress. Either way the link goes and its target stays.
+ */
+// A dangling `MERGE_HEAD` is left out: native `commit` checks it with `lstat` and then fails to
+// read it, where Waffle's `stat` sees no merge. That predates the adapter change and is the
+// merge-state follow-up's.
+const COMMIT = ["commit", "-q", "-m", "done"];
+const pickLeftBehind = leftBehind("CHERRY_PICK_HEAD", "<main>\n");
+for (const [name, setup, live, argv] of [
+  ["MERGE_HEAD", resolved, true, COMMIT],
+  ["CHERRY_PICK_HEAD", picking("picked\n", "side"), true, COMMIT],
+  ["CHERRY_PICK_HEAD", picking("picked\n", "side"), false, COMMIT],
+  ["CHERRY_PICK_HEAD", pickLeftBehind, true, ["checkout", "twin"]],
+  ["CHERRY_PICK_HEAD", pickLeftBehind, false, ["checkout", "twin"]],
+] as const)
+    test(`on a Waffle filesystem, git ${argv[0]} reads a ${live ? "live" : "dangling"} ${name} link as native Git does`, async () => {
+      const scratch = mkdtempSync(join(tmpdir(), "waffle-git-merge-link-"));
+      const runtime = createRuntime({ filesystem: { storage: "memory" } });
+      try {
+        const native = join(scratch, "native");
+        mkdirSync(native);
+        linkedState(name, setup, live)(native);
+        await load(runtime.filesystem, native, "/repo");
+        const expected = spawnSync("git", argv.slice(), { cwd: native, env: environment, encoding: "utf8" });
+        const files = gitFilesystem(runtime.filesystem);
+        const waffle = (args: string[]) =>
+          captureGit((invocation) => runGit(files, invocation), { argv: args, cwd: "/repo", env: environment });
+        const actual = await waffle(argv.slice());
+        const parents = ["rev-parse", "HEAD"];
+        const kept = (file: string) => lstatExists(join(native, ".git", file));
+        const waffleKept = async (file: string) => (await runtime.filesystem.lookup(`/repo/.git/${file}`)) !== undefined;
+        assert.deepEqual(
+          {
+            status: actual.status,
+            stdout: actual.stdout,
+            stderr: notices(actual.stderr),
+            head: (await waffle(parents)).stdout,
+            link: await waffleKept(name),
+            target: await waffleKept("linked-state"),
+          },
+          {
+            status: expected.status,
+            stdout: expected.stdout,
+            stderr: notices(expected.stderr),
+            head: nativeIn(native)(...parents),
+            link: kept(name),
+            target: kept("linked-state"),
           },
         );
       } finally {

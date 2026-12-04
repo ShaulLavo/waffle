@@ -13,25 +13,29 @@ import {
 import { conflictStatus, withIndexLock } from "./git-index";
 import { requireSafeNames } from "./git-names";
 import { applyStash, saveStash } from "./git-stash";
-import { commitOf, exactRef, resolveRevision, shallowCommits } from "./git-refs";
+import { commitOf, exactRef, resolveRevision, shallowCommits, writePseudoref } from "./git-refs";
 
 /**
  * Native `remove_merge_branch_state` (branch.c). `AUTO_MERGE` is a pseudoref, a file in the Git
  * directory. A `MERGE_AUTOSTASH` that `merge --autostash` left is saved to the stash list.
  */
-export async function removeMergeState(context: GitContext) {
+export async function removeMergeState(context: GitContext, saveAutostash = true) {
   await removeFiles(context, ["MERGE_HEAD", "MERGE_RR", "MERGE_MSG", "MERGE_MODE", "AUTO_MERGE"]);
-  await autostash(context, false);
+  if (saveAutostash) await autostash(context, false);
 }
 
 /**
  * Native `remove_branch_state` (branch.c), which a checkout that switched, `reset --hard` and
  * `reset --merge` run: end a cherry-pick or revert, then remove `SQUASH_MSG` and the merge state.
  */
-export async function removeBranchState(context: GitContext, verbose: boolean) {
+export async function removeBranchState(
+  context: GitContext,
+  verbose: boolean,
+  saveAutostash = true,
+) {
   await sequencerCleanup(context, verbose);
   await removeFiles(context, ["SQUASH_MSG"]);
-  await removeMergeState(context);
+  await removeMergeState(context, saveAutostash);
 }
 
 /**
@@ -68,9 +72,17 @@ async function sequencerCleanup(context: GitContext, verbose: boolean) {
     await removeTree(context.fs, `${context.gitdir}/sequencer`);
 }
 
-/** Native `have_finished_the_last_pick`: the todo list holds at most one line. */
+/**
+ * Native `have_finished_the_last_pick`: the todo list holds at most one line. A list it cannot
+ * open is reported and read as not the last pick, so the commit or checkout that already
+ * happened still succeeds.
+ */
 async function lastPick(context: GitContext) {
-  const todo = await readTodo(context);
+  const todo = await readTodo(context).catch(async (error: unknown) => {
+    const path = shownPath(context, `${context.gitdir}/sequencer/todo`);
+    await stderr(context, `error: unable to open '${path}': ${strerror(error)}\n`);
+    return undefined;
+  });
   if (todo === undefined) return false;
   const end = todo.indexOf("\n");
   return end === -1 || end === todo.length - 1;
@@ -159,6 +171,27 @@ function removeFile(context: GitContext, name: string) {
   );
 }
 
+/** A path as native's `git_path` prints it: from the working directory when it is below it. */
+function shownPath(context: GitContext, path: string) {
+  const cwd = context.invocation.cwd;
+  return path.startsWith(`${cwd}/`) ? path.slice(cwd.length + 1) : path;
+}
+
+const STRERROR = new Map([
+  ["EACCES", "Permission denied"],
+  ["EIO", "Input/output error"],
+  ["EISDIR", "Is a directory"],
+  ["ELOOP", "Too many levels of symbolic links"],
+  ["ENOTDIR", "Not a directory"],
+]);
+
+/** C `strerror` for the errors a read of a Git file meets. */
+function strerror(error: unknown) {
+  const code = errorCode(error);
+  const text = typeof code === "string" ? STRERROR.get(code) : undefined;
+  return text ?? (error instanceof Error ? error.message : String(error));
+}
+
 function errorCode(error: unknown) {
   return error && typeof error === "object" && "code" in error ? error.code : undefined;
 }
@@ -199,7 +232,7 @@ export async function gitMerge(context: GitContext, args: readonly string[]) {
  * it after its own checks instead, so a merge Waffle refuses changes nothing.
  */
 function recordHead(context: GitContext, head: string) {
-  return context.fs.promises.writeFile(`${context.gitdir}/ORIG_HEAD`, `${head}\n`);
+  return writePseudoref(context, "ORIG_HEAD", head);
 }
 
 /** Native's `advice.resolveConflict`, which `merge`, `commit` and the checkouts read first. */
@@ -278,16 +311,40 @@ async function writeMergeState(
 ) {
   const write = (name: string, value: string) =>
     context.fs.promises.writeFile(`${context.gitdir}/${name}`, value);
-  const listed = state.conflicts.toSorted().map((path) => `#\t${path}\n`);
-  await write("AUTO_MERGE", `${state.tree}\n`);
+  const listed = state.conflicts.toSorted(byteOrder).map((path) => commented(`\t${path}`));
+  await writePseudoref(context, "AUTO_MERGE", state.tree);
   await write("MERGE_HEAD", `${state.commit}\n`);
   await write("MERGE_MODE", state.noFastForward ? "no-ff" : "");
   await write("MERGE_MSG", `${state.message}\n\n# Conflicts:\n${listed.join("")}`);
 }
 
 /**
+ * Native `strbuf_add_commented_lines`: `#` before each line, and a space before a line that is
+ * neither empty nor starts with a tab.
+ */
+function commented(text: string) {
+  return text
+    .split("\n")
+    .map((line) => (line === "" || line.startsWith("\t") ? `#${line}\n` : `# ${line}\n`))
+    .join("");
+}
+
+const encoder = new TextEncoder();
+
+/** Compare two paths by their UTF-8 bytes, as the index orders them. */
+function byteOrder(a: string, b: string) {
+  const left = encoder.encode(a);
+  const right = encoder.encode(b);
+  const at = left.findIndex((byte, index) => byte !== right[index]);
+  if (at >= 0 && at < right.length) return left[at]! - right[at]!;
+  return left.length - right.length;
+}
+
+/**
  * Native `merge --abort`: take the autostash aside, `reset --merge`, which ends the merge and
- * any cherry-pick or revert and removes `SQUASH_MSG`, then apply the autostash.
+ * any cherry-pick or revert and removes `SQUASH_MSG`, then apply the autostash. Native deletes
+ * `MERGE_AUTOSTASH` first; Waffle keeps it until the stash is applied or saved, so a failure on
+ * the way never leaves the autostash unreachable.
  */
 async function abortMerge(context: GitContext, args: readonly string[]) {
   arity(args, 1);
@@ -296,13 +353,14 @@ async function abortMerge(context: GitContext, args: readonly string[]) {
   return withIndexLock(context, async () => {
     await requireSafeNames(context);
     const stash = await exactRef(context, AUTOSTASH);
-    await removeFiles(context, [AUTOSTASH]);
     await git.abortMerge(context);
     // `reset --merge` records where HEAD was, as every reset does.
     const head = await git.resolveRef({ ...context, ref: "HEAD" });
-    await context.fs.promises.writeFile(`${context.gitdir}/ORIG_HEAD`, `${head}\n`);
-    await removeBranchState(context, false);
-    if (stash !== undefined) await applyOrSave(context, stash, true);
+    await writePseudoref(context, "ORIG_HEAD", head);
+    await removeBranchState(context, false, false);
+    if (stash === undefined) return;
+    await applyOrSave(context, stash, true);
+    await removeFiles(context, [AUTOSTASH]);
   });
 }
 

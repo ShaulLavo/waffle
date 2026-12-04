@@ -131,7 +131,7 @@ export async function createHeld(context: GitContext, path: string) {
 }
 
 /** Create the empty lock exclusively. A failed create is never ours to remove. */
-async function createLock(context: GitContext, lock: string) {
+export async function createLock(context: GitContext, lock: string) {
   try {
     await createHeld(context, lock);
   } catch (error) {
