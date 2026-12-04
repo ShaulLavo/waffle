@@ -1116,12 +1116,16 @@ export class SharedFilesystem {
 
   /**
    * Barrier: startup, every admitted host operation, then the kernel's join of every admitted
-   * host and guest request.
+   * host and guest request. A failed startup was already reported through `ready()` and
+   * stopped the kernel Worker, so it leaves nothing to join and is not reported again.
    */
   async drain(): Promise<void> {
-    await this.readyPromise;
+    const started = await this.readyPromise.then(
+      () => true,
+      () => false,
+    );
     await this.joinAdmitted();
-    if (!this.ownershipLost) await this.host.drain();
+    if (started && !this.ownershipLost) await this.host.drain();
   }
 
   stat(path: string, options: StatOptions = {}): Promise<PathStat | undefined> {

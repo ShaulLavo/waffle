@@ -89,6 +89,57 @@ test("a startup mount list naming a removed workspace fails ENOENT", async () =>
   expect(idb.databases.has(volumeName(id))).toBe(false);
 });
 
+test("dispose after a startup that failed ENOENT resolves and frees the page for a retry", async () => {
+  const { idb, locks } = withBrowserStorage();
+  const workspaces = createBrowserWorkspacesApi();
+  const { id } = await workspaces.create({ name: "looked up" });
+  // The embedder's lookup sees the workspace; it is removed before the runtime opens it.
+  const listed = await workspaces.list();
+  expect(listed.map((workspace) => workspace.id)).toContain(id);
+  await workspaces.remove(id);
+  const Kernel = kernelWorkerClass();
+  const failed = createRuntime({
+    mounts: [{ at: "/", type: "diskfs", workspace: id }],
+    workers: { fs: () => new Kernel() as unknown as Worker },
+  });
+  cleanup.push(() => failed.dispose());
+  expect(await rejection(failed.filesystem.ready())).toMatchObject({ errno: Errno.ENOENT });
+  // The open failure was reported once, by ready(); teardown has nothing new to report.
+  expect(await failed.dispose()).toBeUndefined();
+  expect(failed.disposed).toBe(true);
+  expect(failed.filesystem.state.status).toBe("disposed");
+  expect((await locks.query()).held).toEqual([]);
+  expect(idb.databases.has(volumeName(id))).toBe(false);
+  const fresh = await workspaces.create({ name: "fresh" });
+  const retry = createRuntime({
+    mounts: [{ at: "/", type: "diskfs", workspace: fresh.id }],
+    workers: { fs: () => new Kernel() as unknown as Worker },
+  });
+  cleanup.push(() => retry.dispose());
+  await retry.filesystem.ready();
+  await retry.filesystem.writeFile("/retry.txt", "ok");
+  await retry.dispose();
+});
+
+test("dispose after a failed startup still reports a new teardown failure", async () => {
+  withBrowserStorage();
+  const workspaces = createBrowserWorkspacesApi();
+  const { id } = await workspaces.create({ name: "removed" });
+  await workspaces.remove(id);
+  const Kernel = kernelWorkerClass();
+  const runtime = createRuntime({
+    mounts: [{ at: "/", type: "diskfs", workspace: id }],
+    workers: { fs: () => new Kernel() as unknown as Worker },
+  });
+  cleanup.push(() => runtime.dispose());
+  const teardown = new Error("cleanup hook failed");
+  runtime.onDispose(() => {
+    throw teardown;
+  });
+  expect(await rejection(runtime.filesystem.ready())).toMatchObject({ errno: Errno.ENOENT });
+  expect(await rejection(runtime.dispose())).toBe(teardown);
+});
+
 test("a named root reusing a removed catalog id fails ENOENT instead of formatting", async () => {
   const { idb } = withBrowserStorage();
   const workspaces = createBrowserWorkspacesApi();
