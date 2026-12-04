@@ -207,6 +207,40 @@ for (const failures of [1, Infinity])
     `);
   });
 
+test("a process owner whose first terminate throws is stopped again, and its lane then frees the page", () => {
+  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+  runScript(`
+    import assert from "node:assert/strict";
+    // The process owner's Worker fails its first stop; a later one succeeds.
+    let owner, attempts=0;
+    const Base=globalThis.Worker;
+    globalThis.Worker=class extends Base{
+      constructor(source,options){
+        super(source,options);
+        if(options?.name!=="waffle-process-owner")return;
+        owner=this;
+        const terminate=this.terminate.bind(this);
+        this.terminate=()=>{if(attempts++===0)throw new Error("owner stop failed");terminate();};
+      }
+    };
+    const {declareSharedMemoryPlatform,bytes}=await import(${url("../memory/index.ts")});
+    const {createRuntime}=await import(${url("../runtime.ts")});
+    const {defineProgramPackage,installPrograms}=await import(${url("../programs/index.ts")});
+    const {wasiCat}=await import(${url("./fixtures/wasi-cat.ts")});
+    const platform=declareSharedMemoryPlatform({kind:"bounded",budgetBytes:bytes(64*1024**3),counts:{fixedBuffer:true,sharedMemory:true,privateMemory:true}});
+    const runtime=createRuntime({sharedMemory:platform});
+    await installPrograms(runtime,[defineProgramPackage({name:"cat",programs:[{path:"/usr/bin/cat",source:async()=>wasiCat()}]})]);
+    await runtime.filesystem.writeFile("/hello","hello");
+    assert.deepEqual((await runtime.run("/usr/bin/cat",["/hello"])).exit,{kind:"exited",code:0,status:0});
+    assert.ok(owner,"the run started the process owner");
+    // The failure is reported, but the retried stop proves the owner gone.
+    await assert.rejects(runtime.dispose(),/owner stop failed/);
+    assert.equal(attempts,2);
+    const next=createRuntime({sharedMemory:platform});
+    await next.dispose();
+  `);
+});
+
 test("repeated runtime.run commands return their filesystem lanes with finalization withheld", () => {
   const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
   runScript(`

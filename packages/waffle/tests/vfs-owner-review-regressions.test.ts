@@ -609,45 +609,157 @@ function authorityLane(fs: SharedFilesystem) {
   return Array.from(lanes.values())[0]!;
 }
 
-test("an admission reply lost with a kernel that did not stop proves nothing to the owner", async () => {
-  const { fs, fake } = await ledgerRealm();
-  // The kernel admits the lane, but its reply never reaches the page.
-  const deliver = Reflect.get(fake, "deliver") as (data: unknown) => void;
-  const attaches = new Set<number>();
-  const post = fake.postMessage.bind(fake);
-  fake.postMessage = (message: KernelWorkerRequest) => {
-    if (message.type === "attachAuthorityLane") attaches.add(message.id);
-    post(message);
-  };
-  Reflect.set(fake, "deliver", (data: { id?: number }) => {
-    if (!attaches.has(data.id ?? 0)) deliver.call(fake, data);
-  });
-  // The first stop fails: the kernel, and every record it holds, lives on.
+/** The kernel fails its first `terminate`: it, and every record it holds, lives on. */
+function kernelStopFailsOnce(fake: FakeWorker) {
   const terminate = fake.terminate.bind(fake);
   let failures = 1;
   fake.terminate = () => {
     if (failures-- > 0) throw new Error("terminate failed");
     terminate();
   };
+}
+
+/** The kernel serves `type` but its reply never reaches the page. */
+function dropReplies(fake: FakeWorker, type: KernelWorkerRequest["type"]) {
+  const deliver = Reflect.get(fake, "deliver") as (data: unknown) => void;
+  const dropped = new Set<number>();
+  const post = fake.postMessage.bind(fake);
+  fake.postMessage = (message: KernelWorkerRequest) => {
+    if (message.type === type) dropped.add(message.id);
+    post(message);
+  };
+  Reflect.set(fake, "deliver", (data: { id?: number }) => {
+    if (!dropped.has(data.id ?? 0)) deliver.call(fake, data);
+  });
+  return dropped;
+}
+
+/** The kernel never receives `type`: the request is held for good. */
+function holdRequests(fake: FakeWorker, type: KernelWorkerRequest["type"]) {
+  const held: KernelWorkerRequest[] = [];
+  const post = fake.postMessage.bind(fake);
+  fake.postMessage = (message: KernelWorkerRequest) => {
+    if (message.type === type) held.push(message);
+    else post(message);
+  };
+  return held;
+}
+
+const authorityLaneCount = (fs: SharedFilesystem) =>
+  (Reflect.get(fs, "authorityLanes") as Map<number, unknown>).size;
+
+test("an admission reply lost before the owner stops retires the lane once the kernel stops", async () => {
+  const { fs, fake, charges } = await ledgerRealm();
+  dropReplies(fake, "attachAuthorityLane");
+  kernelStopFailsOnce(fake);
   const { owner, sent } = recordedOwner({
     open: (stopped) => fs.openSpawnLane(stopped),
     fence: (laneId) => fs.fenceSpawnLane(laneId),
   });
   cleanup.push(() => owner.dispose());
   const identity = startOwner(fs, owner);
+  // The root identity's lane stays charged; only the authority lane comes and goes.
+  const before = charges() - 1;
   await until(() => laneCount(fake) === 1, "the kernel's admission of the owner's lane");
   fake.onerror?.({ message: "kernel crashed" } as ErrorEvent);
   const admission = await authorityLane(fs).admission;
   // No stop proof: the owner's held exits and rollbacks keep waiting for a real stop.
   expect(sent).not.toContain("kernel-stopped");
   expect(admission).toBe("lost");
-  // The owner is gone, but nothing proves the kernel's records are: the lane stays held.
+  // The owner let go first; nothing proves the kernel did: the lane and its charge stay.
   owner.dispose();
+  await Promise.resolve();
   authorityLane(fs);
+  expect(charges()).toBe(before + 1);
+  // The kernel's stop is the other half: the lane retires and its charge returns.
   await fs.dispose().catch(() => {});
+  expect(authorityLaneCount(fs)).toBe(0);
+  expect(charges()).toBe(before);
   expect(fs.stopped).toBe(true);
   expect(identity.laneId).toBeGreaterThan(0);
 });
+
+test("a fence reply lost after admission keeps the lane until the kernel Worker stops", async () => {
+  const { fs, fake, charges } = await ledgerRealm();
+  const fences = holdRequests(fake, "fenceSpawnLane");
+  kernelStopFailsOnce(fake);
+  const { owner } = recordedOwner({
+    open: (stopped) => fs.openSpawnLane(stopped),
+    fence: (laneId) => fs.fenceSpawnLane(laneId),
+  });
+  cleanup.push(() => owner.dispose());
+  const identity = startOwner(fs, owner);
+  const before = charges() - 1;
+  expect(await authorityLane(fs).admission).toBe("admitted");
+  // The owner stopped and the fence went out, but its acknowledgement never comes back.
+  owner.dispose();
+  await until(() => fences.length === 1, "the fence request");
+  // The kernel is lost to the page, but its stop fails: it still holds the lane.
+  fake.onerror?.({ message: "kernel crashed" } as ErrorEvent);
+  for (let turn = 0; turn < 10; turn++) await Promise.resolve();
+  expect(laneCount(fake)).toBe(1);
+  authorityLane(fs);
+  expect(charges()).toBe(before + 1);
+  expect(fs.stopped).toBe(false);
+  await fs.dispose().catch(() => {});
+  expect(authorityLaneCount(fs)).toBe(0);
+  expect(charges()).toBe(before);
+  expect(fs.stopped).toBe(true);
+  expect(identity.laneId).toBeGreaterThan(0);
+});
+
+test("a refusal that arrives before the host is lost still reads as refused", async () => {
+  const { fs, fake } = await ledgerRealm();
+  kernelStopFailsOnce(fake);
+  const taken = fs.openSpawnLane(() => {});
+  await until(() => laneCount(fake) === 1, "the first lane's admission");
+  Atomics.store(new Int32Array(Reflect.get(fs, "allocator") as SharedArrayBuffer), 0, taken.laneId);
+  // The host is lost right after the refusal arrives, before its continuation runs.
+  const deliver = Reflect.get(fake, "deliver") as (data: unknown) => void;
+  Reflect.set(fake, "deliver", (data: { ok?: boolean }) => {
+    deliver.call(fake, data);
+    if (data.ok === false)
+      queueMicrotask(() => fake.onerror?.({ message: "kernel crashed" } as ErrorEvent));
+  });
+  let told = 0;
+  fs.openSpawnLane(() => told++);
+  const lanes = Reflect.get(fs, "authorityLanes") as Map<number, { admission: Promise<string> }>;
+  const refused = lanes.get(taken.laneId)!;
+  expect(await refused.admission).toBe("refused");
+  // The kernel did not stop, but its refusal proves it holds nothing under the lane.
+  expect(told).toBe(1);
+});
+
+for (const first of ["dispose", "fault"] as const)
+  test(`an owner terminate that throws once in ${first} is retried, and the stop then retires its lane`, async () => {
+    const { fs, charges } = await ledgerRealm();
+    const { worker, owner } = recordedOwner({
+      open: (stopped) => fs.openSpawnLane(stopped),
+      fence: (laneId) => fs.fenceSpawnLane(laneId),
+    });
+    const identity = startOwner(fs, owner);
+    const before = charges() - 1;
+    expect(await authorityLane(fs).admission).toBe("admitted");
+    const terminate = worker.terminate.bind(worker);
+    let attempts = 0;
+    worker.terminate = () => {
+      if (attempts++ === 0) throw new Error("terminate failed");
+      terminate();
+    };
+    const stop = () => (first === "dispose" ? owner.dispose() : owner.terminate());
+    expect(stop).toThrow("terminate failed");
+    // The owner may still map its lane: nothing let go of it.
+    await Promise.resolve();
+    authorityLane(fs);
+    expect(charges()).toBe(before + 1);
+    owner.dispose();
+    expect(attempts).toBe(2);
+    await until(() => authorityLaneCount(fs) === 0, "the lane's retirement");
+    expect(charges()).toBe(before);
+    await fs.dispose();
+    expect(fs.stopped).toBe(true);
+    expect(identity.laneId).toBeGreaterThan(0);
+  });
 
 test("a process owner whose stop throws keeps the filesystem's lanes from the runtime's refund", async () => {
   const { fs } = await ledgerRealm();

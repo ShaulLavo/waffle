@@ -46,7 +46,16 @@ interface PendingRequest {
   readonly resolve: (value: unknown) => void;
   readonly reject: (err: Error) => void;
   readonly onPart: ((value: unknown) => void) | undefined;
+  /** Settles a request this client abandons unanswered; `reject` otherwise. */
+  readonly abandon?: (err: Error) => void;
 }
+
+/**
+ * How the kernel answered an authority lane's admission. `refused`: it answered no, or never
+ * got the request, so it holds nothing under the lane. `lost`: no answer can come, whatever the
+ * kernel did with it.
+ */
+export type LaneAdmission = "admitted" | "refused" | "lost";
 
 class MountTableChangedError extends Error {
   constructor(readonly original: Error) {
@@ -114,14 +123,6 @@ export class VfsWorkerHostClient {
   /** The terminal failure, once the kernel Worker or its storage worker is lost. */
   get failure(): Error | undefined {
     return this.fatal;
-  }
-
-  /**
-   * Whether a reply can still arrive. A request rejected while this holds was refused by the
-   * kernel; one rejected after it was abandoned here, whatever the kernel did with it.
-   */
-  get answering(): boolean {
-    return !this.fatal && !this.disposed;
   }
 
   /**
@@ -251,7 +252,7 @@ export class VfsWorkerHostClient {
   private rejectPending(error: Error): void {
     const entries = Array.from(this.pending.values());
     this.pending.clear();
-    for (const entry of entries) entry.reject(error);
+    for (const entry of entries) (entry.abandon ?? entry.reject)(error);
   }
 
   /**
@@ -387,8 +388,14 @@ export class VfsWorkerHostClient {
   }
 
   /** Admit the process owner's authority lane; its id tags the records it clones. */
-  attachAuthorityLane(laneId: number, sab: SharedArrayBuffer): Promise<void> {
-    return this.call({ type: "attachAuthorityLane", laneId, sab }) as Promise<void>;
+  attachAuthorityLane(laneId: number, sab: SharedArrayBuffer): Promise<LaneAdmission> {
+    const outcome = Promise.withResolvers<LaneAdmission>();
+    const request = { type: "attachAuthorityLane", laneId, sab } as const;
+    this.call(request, [], undefined, () => outcome.resolve("lost")).then(
+      () => outcome.resolve("admitted"),
+      () => outcome.resolve("refused"),
+    );
+    return outcome.promise;
   }
 
   /** Seal the authority lane, join its in-flight request and reap its pending records. */
@@ -801,12 +808,16 @@ export class VfsWorkerHostClient {
     body: DistributiveOmit<KernelWorkerRequest, "id">,
     transfer: Transferable[] = [],
     onPart?: PendingRequest["onPart"],
+    abandon?: PendingRequest["abandon"],
   ): Promise<unknown> {
     if (this.fatal && !(this.fenced && body.type === "dispose")) return Promise.reject(this.fatal);
     if (this.disposed) return Promise.reject(disposedError());
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject, onPart });
+      this.pending.set(
+        id,
+        abandon ? { resolve, reject, onPart, abandon } : { resolve, reject, onPart },
+      );
       this.worker.postMessage({ ...body, id }, transfer);
     });
   }

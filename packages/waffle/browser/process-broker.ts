@@ -1359,7 +1359,8 @@ export class BrowserProcessBroker {
     }, 4);
   }
   suspend(): void {
-    if (this.suspended) return;
+    // A process owner whose terminate threw is stopped again; its lane goes once it stops.
+    if (this.suspended) return this.owners.host.dispose();
     this.suspended = true;
     this.owners.host.dispose();
     this.preparations.cancel();
