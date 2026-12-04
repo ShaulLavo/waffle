@@ -4,7 +4,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpSocket;
 
 const WINDOW: u32 = 64 * 1024;
-const PAYLOAD: [u8; WINDOW as usize] = [7; WINDOW as usize];
+static PAYLOAD: [u8; WINDOW as usize] = [7; WINDOW as usize];
 
 struct UploadClient;
 
