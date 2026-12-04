@@ -1,5 +1,5 @@
 import * as git from "isomorphic-git";
-import { GitRefManager, GitShallowManager } from "isomorphic-git/managers";
+import { GitShallowManager } from "isomorphic-git/managers";
 import { FileSystem } from "isomorphic-git/models";
 import { GitFailure, type GitContext } from "./git-context";
 import { NOT_UTF8 } from "./git-filesystem";
@@ -75,35 +75,72 @@ export async function exactRef(context: GitContext, ref: string) {
 
 /**
  * `.git/packed-refs` maps names to objects, one `<oid> <name>` line each; `#` lines are
- * headers and `^<oid>` lines peel the tag above. Upstream's patched reader refuses a name that
- * is not valid UTF-8 and keeps every character of a name, as native does; Waffle keeps only
- * the lines that name an object.
+ * headers and `^<oid>` lines peel the tag above. Lines end at LF and nothing else is stripped,
+ * so a name may end in U+2029. A name that is not valid UTF-8 is refused like a loose one.
+ * Upstream's patched reader does the same, but importing it would bundle a second copy of
+ * upstream's ref manager.
  */
 export async function packedRefs(context: GitContext) {
-  let refs: Map<string, string>;
-  try {
-    refs = await GitRefManager.packedRefs({
-      fs: new FileSystem(context.fs),
-      gitdir: `${context.dir}/.git`,
-    });
-  } catch (error) {
-    throw packedRefusal(context, error);
+  const path = `${context.dir}/.git/packed-refs`;
+  const bytes = await readBytes(context, path);
+  const refs = new Map<string, string>();
+  for (const line of lines(bytes ?? new Uint8Array())) {
+    const space = line.indexOf(0x20);
+    const oid = new TextDecoder().decode(line.subarray(0, space));
+    if (space !== 40 || !FULL_OID.test(oid)) continue;
+    refs.set(packedName(path, line.subarray(space + 1)), oid.toLowerCase());
   }
-  return new Map(
-    Array.from(refs)
-      .filter(([name, oid]) => !name.endsWith("^{}") && FULL_OID.test(oid))
-      .map(([name, oid]) => [name, oid.toLowerCase()]),
-  );
+  return refs;
 }
 
-/** A packed name that is not valid UTF-8, refused like a loose one, with the file it is in. */
-function packedRefusal(context: GitContext, error: unknown) {
-  if (!error || typeof error !== "object" || !("code" in error) || error.code !== "EILSEQ")
-    return error;
-  const data = "data" in error ? error.data : undefined;
-  const path = data && typeof data === "object" && "path" in data ? data.path : undefined;
-  if (typeof path !== "string") return error;
-  return new GitFailure(`EILSEQ: ${context.dir}/.git/packed-refs: ${path}: ${NOT_UTF8}`, 128);
+/** The lines of a file, without their LF; a final LF ends the last line. */
+function lines(bytes: Uint8Array) {
+  const result: Uint8Array[] = [];
+  for (let start = 0; start < bytes.length; ) {
+    const newline = bytes.indexOf(0x0a, start);
+    const end = newline < 0 ? bytes.length : newline;
+    result.push(bytes.subarray(start, end));
+    start = end + 1;
+  }
+  return result;
+}
+
+const strictUtf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+function packedName(path: string, name: Uint8Array) {
+  try {
+    return strictUtf8.decode(name);
+  } catch {
+    throw new GitFailure(`EILSEQ: ${path}: ${showRaw(name)}: ${NOT_UTF8}`, 128);
+  }
+}
+
+/** A name with each byte that is not part of a valid UTF-8 sequence spelled `\xNN`. */
+function showRaw(bytes: Uint8Array) {
+  let shown = "";
+  for (let start = 0; start < bytes.length; ) {
+    // The count of leading one bits in the lead byte is the sequence length.
+    const size = Math.max(1, Math.clz32(~(bytes[start]! << 24)));
+    try {
+      shown += strictUtf8.decode(bytes.subarray(start, start + size));
+      start += size;
+    } catch {
+      shown += `\\x${bytes[start]!.toString(16).padStart(2, "0")}`;
+      start += 1;
+    }
+  }
+  return shown;
+}
+
+async function readBytes(context: GitContext, path: string) {
+  try {
+    const contents = await context.fs.promises.readFile(path);
+    return typeof contents === "string" ? new TextEncoder().encode(contents) : contents;
+  } catch (error) {
+    if (error && typeof error === "object" && "code" in error && MISSING.has(String(error.code)))
+      return undefined;
+    throw error;
+  }
 }
 
 /** Read one exact ref, loose before packed, following symbolic refs. */
