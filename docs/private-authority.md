@@ -52,17 +52,16 @@ A callback that closes over a private endpoint is authority too.
 
 ## Regression guard
 
-`tooling/private-authority.ts` loads the repository's TypeScript AST and follows
-runtime imports to build its declaration inventory. The default command checks
-the enforced process boundary; `bun tooling/private-authority.ts
---audit-dependencies` additionally prints reachable out-of-scope audit findings
-for filesystem and WASI code outside that boundary. It uses local lexical type
-inference: annotations, type aliases, collection arguments, initializers,
-constructor aliases, runtime fields and callback captures. It distinguishes
-private collection elements from the collection's own API. Imported captured
-constructors remain recognized when renamed locally. Only those four exact
-module paths are recognized as manually reviewed capture implementations. A
-similarly named module receives no capture or implementation trust.
+`tooling/private-authority.ts` builds a read-only TypeScript Program from the
+guest entry points and test fixtures. The compiler resolves declarations,
+aliases and native transport receiver types. The guard follows runtime import
+edges for enforcement and tracks private authority through value initializers,
+container elements and callback captures. Arrow functions, function expressions,
+and locally referenced function declarations include captures from their bodies and
+parameter defaults. The guard resolves JavaScript private field declarations
+through their compiler symbols. Only the four reviewed capture module
+paths may supply trusted intrinsic captures. The `--audit-dependencies`
+command also reports the broader authority rules in reachable dependencies.
 
 Enforcement is intentionally an explicit process boundary, not a claim that all
 filesystem and WASI code is hardened. `enforcedModules` covers the guest-facing
@@ -71,11 +70,25 @@ transport and terminal lifetime helpers, and
 `core/descriptors.ts`. New `proc/*.ts` implementations must be classified as
 checked or trusted; they do not silently escape an old file list.
 
-The guest's VFS doorbell posts through a captured port method when there is no
-atomic waiter. The kernel-side OPFS listener runs in the dedicated VFS kernel
-Worker and receives messages from the separate OPFS I/O Worker. The default
-module Worker launcher runs in the trusted embedding realm and uses that realm's
-Worker constructor.
+The default scan checks transport calls in every module reachable from the guest
+entry points, including the exported Preview 1 Worker, the VFS client, and the
+guest-owned memory view helper. The memory view helper receives only the transport
+checks, including in dependency audit mode. The VFS doorbell uses a captured port
+method when there is no atomic waiter.
+
+The transport scan follows `const` initializers and `const` object destructuring
+with identifier, string, and computed string or no-substitution template keys.
+The compiler also resolves named imports and namespace members through
+re-exports. The receiver type at the call site accounts for annotations,
+assertions, constraints, narrowing, and optional chaining. The scan checks
+worker-global and typed-port sends through direct calls, `call`, `apply`, and
+`Reflect.apply`, and Worker construction through `new` or `Reflect.construct`.
+The runtime import graph includes literal dynamic imports and excludes type-only
+edges.
+
+The kernel-side OPFS listener runs in the dedicated VFS kernel Worker and
+receives messages from the separate OPFS I/O Worker. The default module Worker
+launcher runs in the trusted embedding realm and uses that realm's constructor.
 
 The TypeScript source check also rejects direct construction through the live
 `MessageChannel` and `BroadcastChannel` globals in runtime code. The dedicated
@@ -135,8 +148,7 @@ bun tooling/private-authority.ts
 `bun test ./tests` and the existing CI `bun test` discover the guard automatically;
 there is no optional flag that disables production findings. The test also
 requires unsafe examples to be rejected and safe examples to remain accepted.
-The checker closes its compiler API process and snapshot in `finally` blocks;
-it writes no build outputs or temporary projects.
+The checker reads source files and in-memory test overlays without emitting build outputs.
 
 ## Explicit payload boundaries
 
@@ -168,14 +180,20 @@ words and diagnostic byte copying are not silently grandfathered into the
 process enforcement set. An audit finding needs classification as private
 control authority or guest/file payload before deciding its fix.
 
-Local AST inference is not a full information-flow proof. Erased `any`/`unknown`
-values, computed dynamic names, unusual destructuring, cross-module aliasing and
-custom iterator behavior still require review. It is deliberately not a sandbox
-or a substitute for runtime evidence. TypeScript's unstable semantic API is not
-used for inference: its tuple serialization currently fails on real process ABI
-code. Keep transparent browser observers as the end-to-end proof: poison native
-entry points while delegating to the originals, confirm positive canaries, and
-require zero private-authority observations during real process lifecycles.
+The checker tracks source-level references and types. Manual review still covers:
+
+- Transport functions stored in instance fields, including `readonly` fields.
+- Generic returns that can drop provenance, such as passing a private `Stream`
+  through an identity function.
+- Explicit type erasure, such as casting a native receiver through `unknown`
+  to an unrelated structural type.
+- Dynamic computed keys, mutable function identities, custom iterators, comma
+  expressions such as `(0, self.postMessage)(0)`, and higher-order calls such as
+  `Function.prototype.call.call(...)`.
+
+Keep transparent browser observers as the end-to-end proof. Replace native entry
+points with wrappers that delegate to the originals, confirm the wrappers detect
+known calls, and check that real process lifecycles expose zero private values.
 
 ## Trusted page commands
 
