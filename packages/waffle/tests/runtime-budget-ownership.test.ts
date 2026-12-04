@@ -141,10 +141,12 @@ for (const failures of [1, Infinity])
     runScript(`
       import assert from "node:assert/strict";
       let attempts=0;
+      const terminated=[];
       const Native=globalThis.Worker;
       globalThis.Worker=class extends Native{
         constructor(source,options){super(source,options);this.waffleName=options?.name}
         terminate(){
+          terminated.push(this.waffleName);
           if(this.waffleName==="waffle-opfs-io"&&attempts++<${failures === 1 ? 1 : "Infinity"})throw new Error("terminate failed");
           return super.terminate();
         }
@@ -155,10 +157,11 @@ for (const failures of [1, Infinity])
       // Bun has no OPFS: startup fails after the kernel retired the OPFS Worker.
       const runtime=createRuntime({sharedMemory:platform,filesystem:{storage:"opfs"}});
       // The kernel holds its startup failure until the page confirms the stop it asked for, so
-      // ready settles only once disposal retried that stop.
-      const ready=runtime.filesystem.ready().catch(()=>{});
+      // ready settles only once disposal retried that stop, or gave up waiting on the kernel.
+      // A ready that never settles fails this script on its timeout.
+      const ready=runtime.filesystem.ready().then(()=>"ready",()=>"rejected");
       await runtime.dispose().catch(()=>{});
-      if (${failures === 1}) await ready;
+      assert.equal(await ready,"rejected");
       const ledger=globalThis[Symbol.for("waffle.shared-memory.ledger")];
       const lanes=Array.from(Reflect.get(ledger,"holders").values()).filter((holder)=>holder.label==="filesystem-root");
       if (${failures === 1}) {
@@ -169,6 +172,8 @@ for (const failures of [1, Infinity])
         process.exit(0);
       }
       assert.ok(attempts>=2);
+      // The kernel keeps the workspace lock while the I/O Worker may still hold its handles.
+      assert.ok(!terminated.includes("waffle-fs"));
       assert.ok(lanes.length>0);
       assert.ok(lanes.every((holder)=>holder.state==="live"));
       assert.throws(()=>createRuntime({sharedMemory:platform}),/live page runtime/);
