@@ -529,7 +529,9 @@ export class VfsWorkerHostClient {
   private async mountCall(body: MountMutation): Promise<MountInfo | void> {
     const mounts = await this.callPaged<MountInfo[]>(body, appendPage).catch(
       async (error: unknown) => {
-        if (error instanceof ReplySendError) await this.refreshMountTable();
+        if (body.type === "mountRemove" || error instanceof ReplySendError) {
+          await this.refreshMountTable();
+        }
         throw error;
       },
     );
@@ -542,7 +544,9 @@ export class VfsWorkerHostClient {
     try {
       this.mountTable = await this.callPaged<MountInfo[]>({ type: "mountList" }, appendPage);
     } catch {
-      this.fail(new VfsOwnerLostError("Could not reconcile the filesystem worker mount table"));
+      if (!this.disposed) {
+        this.fail(new VfsOwnerLostError("Could not reconcile the filesystem worker mount table"));
+      }
     }
   }
 

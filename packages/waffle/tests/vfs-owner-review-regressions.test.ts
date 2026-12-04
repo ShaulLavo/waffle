@@ -648,6 +648,32 @@ test("R2 P1 #1: a visible write survives an immediate unmount", async () => {
   expect(await runtime.filesystem.readText("/again/file")).toBe("kept");
 });
 
+test("a disk close failure rejects unmount and clears the page mount table", async () => {
+  withBrowserStorage();
+  const workspace = await issuedWorkspace("unmount-close-fails");
+  const spec = diskMount(workspace, "/mnt");
+  const { fs, mounted } = await workspaceFilesystem([{ at: "/", type: "tmpfs" }, spec]);
+  const mount = fs.mounts.list().find(({ volume }) => volume === `diskfs:${workspace}`)!;
+  await fs.writeFile("/mnt/kept.txt", "kept");
+
+  const disk = mounted[0]!;
+  mounted[0] = {
+    ...disk,
+    closeDisk: async () => {
+      await disk.closeDisk();
+      throw new VfsErrnoError(Errno.EIO, "disk close failed");
+    },
+  };
+
+  const failed = await rejection(fs.mounts.unmount(mount.id));
+  expect(failed).toMatchObject({ errno: Errno.EIO, message: "disk close failed" });
+  expect(fs.mounts.list()).not.toContainEqual(mount);
+
+  const reopened = await fs.mounts.mount(spec);
+  expect(reopened.id).not.toBe(mount.id);
+  expect(await fs.readText("/mnt/kept.txt")).toBe("kept");
+});
+
 test("R2 P1 #1: a detached disk serves open files until the last one closes", async () => {
   withBrowserStorage();
   const runtime = runtimeWith(new (kernelWorkerClass())());
