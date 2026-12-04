@@ -90,7 +90,7 @@ export interface DiskfsStageHost extends DiskDirEntryOps {
   requireInode(ino: InodeId): Promise<DiskInode>;
   requireDirectory(ino: InodeId): Promise<DiskInode>;
   putInode(node: DiskInode): Promise<void>;
-  /** Claim an unpinned inode for reclamation; `tryRetainOpen` fails on it until `endReclaiming`. */
+  /** Claim an unpinned inode for reclamation; `tryRetainOpen` fails on it while claimed. */
   beginReclaiming(ino: InodeId): boolean;
   endReclaiming(ino: InodeId): void;
   deleteInodeAndBlocks(ino: InodeId): Promise<void>;
