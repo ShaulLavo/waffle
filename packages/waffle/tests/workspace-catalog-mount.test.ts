@@ -12,7 +12,7 @@ import {
 } from "./fixtures/fake-browser-storage.js";
 import { kernelWorkerClass } from "./fixtures/runtime-kernel-worker.js";
 import type { MountSpec } from "../vfs/public/types.js";
-import type { KernelWorkerRequest } from "../vfs/worker/protocol.js";
+import type { KernelWorkerRequest, KernelWorkerResponse } from "../vfs/worker/protocol.js";
 import { postPageReply } from "../vfs/worker/page-replies.js";
 
 const cleanup: (() => unknown)[] = [];
@@ -444,16 +444,14 @@ test("a started kernel whose ready reply was lost keeps answering, and dispose c
     override postMessage(message: KernelWorkerRequest): void {
       requests.push(message.type);
       if (message.type !== "init") return super.postMessage(message);
-      void this.kernel.handleRequest(message).then((handled) =>
-        postPageReply(
-          (reply) => {
-            if (reply.id === message.id && reply.ok) throw new DOMException("lost", "DataCloneError");
-            queueMicrotask(() => this.onmessage?.(new MessageEvent("message", { data: reply })));
-          },
-          message,
-          handled,
-        ),
-      );
+      void this.replyLost(message);
+    }
+    private async replyLost(init: KernelWorkerRequest): Promise<void> {
+      const post = (reply: KernelWorkerResponse) => {
+        if (reply.id === init.id && reply.ok) throw new DOMException("lost", "DataCloneError");
+        queueMicrotask(() => this.onmessage?.(new MessageEvent("message", { data: reply })));
+      };
+      await postPageReply(post, init, await this.kernel.handleRequest(init));
     }
     override terminate(): void {
       stops++;
