@@ -206,6 +206,7 @@ export interface RootedFilesystem extends RootedCommonOperations {
 }
 
 export interface MountManager {
+  /** Snapshot of the kernel's mount table. Throws the latched error after owner loss. */
   list(): readonly MountInfo[];
   mount(spec: MountSpec): Promise<MountInfo>;
   bind(
@@ -279,6 +280,28 @@ export interface WorkspaceInfo {
   readonly metadataVersion: number;
 }
 
+/** How `list()` and `inspect()` read. */
+export interface WorkspaceReadOptions {
+  /**
+   * Also report `openElsewhere`. This asks `navigator.locks.query()`, which in Chromium evicts
+   * every page of the origin that holds a Web Lock from the back/forward cache. Without it a read
+   * touches only the catalog.
+   */
+  readonly liveness?: boolean;
+}
+
+/** A catalog row as `list()` and `inspect()` report it. */
+export interface WorkspaceListing extends WorkspaceInfo {
+  /**
+   * Present when the read asked for `liveness`. Another owner held the workspace when `list()` or
+   * `inspect()` read it: a runtime or session in some page, tab or worker of this origin, other
+   * than a session or export this API object holds itself. A snapshot for display only: the owner
+   * may let go at once, and a true value says nothing about whether it would answer a takeover.
+   * `open()` and its `EBUSY` decide ownership.
+   */
+  readonly openElsewhere?: boolean;
+}
+
 export interface WorkspaceSession {
   readonly filesystem: RootedFilesystem;
   readonly info: WorkspaceInfo;
@@ -306,8 +329,8 @@ export interface WorkspacesApi {
     readonly name: string;
     readonly metadata?: WorkspaceMetadata;
   }): Promise<WorkspaceInfo>;
-  list(): Promise<readonly WorkspaceInfo[]>;
-  inspect(id: WorkspaceId): Promise<WorkspaceInfo>;
+  list(options?: WorkspaceReadOptions): Promise<readonly WorkspaceListing[]>;
+  inspect(id: WorkspaceId, options?: WorkspaceReadOptions): Promise<WorkspaceListing>;
   /**
    * Replace a workspace's metadata without opening it. Last write wins, unless `ifVersion` is
    * given: then the write fails `ESTALE` when another write landed first. Data JSON cannot carry

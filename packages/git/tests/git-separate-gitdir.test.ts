@@ -154,3 +154,17 @@ test("a linked worktree and a malformed .git file are refused", async () => {
     rmSync(scratch, { recursive: true, force: true });
   }
 });
+
+test("the raw-name preflight lists refs in the metadata directory a .git file names", async () => {
+  const scratch = mkdtempSync(join(tmpdir(), "waffle-git-separate-"));
+  try {
+    const work = fixture(scratch);
+    const meta = join(scratch, "meta");
+    writeFileSync(Buffer.concat([Buffer.from(`${meta}/refs/heads/raw`), Buffer.of(0xff)]), "");
+    const result = await waffle(work, "status", "--porcelain");
+    assert.equal(result.status, 128);
+    assert.match(result.stderr, /^git: EILSEQ: .*\/meta\/refs\/heads\/raw\\xff: /u);
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});

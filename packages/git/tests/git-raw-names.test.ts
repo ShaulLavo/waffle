@@ -1,21 +1,25 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import {
   mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
+  statSync,
+  symlinkSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { test } from "node:test";
 import * as git from "isomorphic-git";
 import { createRuntime, type Runtime } from "@waffle-os/runtime";
 import { runGit } from "../src/git-command.ts";
 import { gitFilesystem, NOT_UTF8 } from "../src/git-filesystem.ts";
+import { nodeGitFilesystem } from "../src/node-filesystem.ts";
 import { captureGit } from "./helpers/git-output.ts";
 
 const environment = {
@@ -624,4 +628,348 @@ test("a native branch with a literal U+FFFD, a leading BOM and plain names check
     assert.equal(native(["rev-list", "--count", "incoming"]).toString(), "3\n");
     native(["fsck", "--strict"]);
   });
+});
+
+/** Every file below a host directory, keyed by its raw name bytes, with its bytes. */
+function hostSnapshot(directory: Buffer, result = new Map<string, string>()) {
+  for (const name of readdirSync(directory, { encoding: "buffer" })) {
+    const path = Buffer.concat([directory, Buffer.from("/"), name]);
+    if (statSync(path).isDirectory()) hostSnapshot(path, result);
+    else result.set(path.toString("hex"), readFileSync(path).toString("hex"));
+  }
+  return result;
+}
+
+/** Run the host CLI's backend in process, and the bundled CLI on Bun, on two copies. */
+function hostRuns(host: string) {
+  return [
+    async (argv: readonly string[]) =>
+      captureGit((invocation) => runGit(nodeGitFilesystem, invocation), {
+        argv,
+        cwd: host,
+        env: environment,
+      }),
+    async (argv: readonly string[]) => {
+      const cli = resolve(import.meta.dirname, "../dist/git-cli.js");
+      const result = spawnSync("bun", [cli].concat(argv), {
+        cwd: host,
+        env: { ...environment, PATH: process.env.PATH ?? "/usr/bin:/bin" },
+        encoding: "utf8",
+      });
+      if (result.error) throw result.error;
+      return { status: result.status, stdout: result.stdout, stderr: result.stderr };
+    },
+  ];
+}
+
+test("the host CLI refuses a raw worktree name instead of staging a U+FFFD twin", async () => {
+  // Each recipe writes its files into a native repository and lists the commands to run.
+  const recipes = [
+    {
+      write(host: string) {
+        writeHostRaw(host, Uint8Array.of(0x61, 0xff), "raw\n");
+        writeFileSync(join(host, "a\uFFFD"), "replacement\n");
+      },
+      shown: "a\\xff",
+      commands: [["add", "-A"], ["status", "--porcelain"], ["add", "."]],
+    },
+    {
+      write(host: string) {
+        mkdirSync(join(host, "sub"));
+        writeHostRaw(join(host, "sub"), Uint8Array.of(0x62, 0xc3, 0x28), "nested\n");
+      },
+      shown: "sub/b\\xc3(",
+      commands: [["add", "sub"], ["add", "-A"]],
+    },
+  ];
+  for (const recipe of recipes)
+    await withNativeRepository(async (host, native) => {
+      commitBase(host, native);
+      recipe.write(host);
+      const before = hostSnapshot(Buffer.from(host));
+      for (const [index, run] of hostRuns(host).entries())
+        for (const argv of recipe.commands) {
+          const label = `${index ? "bundled" : "backend"}: git ${argv.join(" ")}`;
+          const result = await run(argv);
+          assert.equal(result.stderr, notUtf8(`${host}/${recipe.shown}`), label);
+          assert.equal(result.status, 128, label);
+          assert.deepEqual(hostSnapshot(Buffer.from(host)), before, label);
+        }
+    });
+});
+
+test("the host CLI stages literal U+FFFD and BOM names under their own bytes", async () => {
+  await withNativeRepository(async (host, native) => {
+    commitBase(host, native);
+    mkdirSync(join(host, "sub"));
+    const names = ["\uFFFD", "\uFEFFname", "name", "sub/\uFFFD"];
+    for (const name of names) writeFileSync(join(host, name), `${name}\n`);
+    const [run] = hostRuns(host);
+    assert.equal((await run!(["add", "-A"])).status, 0);
+    assert.equal((await run!(["commit", "-m", "names"])).status, 0);
+    assert.deepEqual(nativeTree(native, "HEAD"), names.concat("base").map(hex).toSorted());
+    assert.equal(native(["status", "--porcelain"]).toString(), "");
+    native(["fsck", "--strict"]);
+  });
+});
+
+/** Build a native fixture, then require each command, through both host runners, to refuse
+ * the raw name with exit 128 and leave every byte of the repository, `.git` included, as is. */
+async function expectHostRefusals(
+  build: (host: string, native: Native) => void,
+  shown: string,
+  commands: readonly (readonly string[])[],
+) {
+  await withNativeRepository(async (host, native) => {
+    build(host, native);
+    const before = hostSnapshot(Buffer.from(host));
+    for (const [index, run] of hostRuns(host).entries())
+      for (const argv of commands) {
+        const label = `${index ? "bundled" : "backend"}: git ${argv.join(" ")}`;
+        const result = await run(argv);
+        assert.equal(result.stderr, notUtf8(`${host}/${shown}`), label);
+        assert.equal(result.status, 128, label);
+        assert.deepEqual(hostSnapshot(Buffer.from(host)), before, label);
+      }
+  });
+}
+
+/** `main` ignores `ignored`; `other` adds `o`, and with `tracksIgnored`, `ignored/keep` too.
+ * The worktree holds `ignored/nested/raw\xff`, and stale stats make `clean` refresh the index. */
+function ignoredFixture(tracksIgnored: boolean) {
+  return (host: string, native: Native) => {
+    writeFileSync(join(host, ".gitignore"), "ignored\n");
+    native(["add", ".gitignore"]);
+    commitBase(host, native);
+    native(["checkout", "-q", "-b", "other"]);
+    writeFileSync(join(host, "o"), "o\n");
+    if (tracksIgnored) {
+      mkdirSync(join(host, "ignored"));
+      writeFileSync(join(host, "ignored/keep"), "keep\n");
+    }
+    native(["add", "-f", "-A"]);
+    native(["commit", "-q", "-m", "other"]);
+    native(["checkout", "-q", "main"]);
+    mkdirSync(join(host, "ignored/nested"), { recursive: true });
+    writeHostRaw(join(host, "ignored/nested"), Uint8Array.of(0x72, 0x61, 0x77, 0xff), "raw\n");
+    staleStats(host, ["base", ".gitignore"]);
+  };
+}
+
+test("the host CLI refuses before any write when the target lists an ignored raw name", async () => {
+  await expectHostRefusals(ignoredFixture(true), "ignored/nested/raw\\xff", [
+    ["checkout", "other"],
+    ["switch", "other"],
+    ["checkout", "-b", "fresh", "other"],
+    ["merge", "other"],
+  ]);
+});
+
+test("checkout, merge and stash leave an ignored raw name they do not need alone", async () => {
+  const raw = Buffer.concat([Buffer.from("ignored/nested/raw"), Buffer.of(0xff)]);
+  for (const argv of [["checkout", "other"], ["merge", "other"], ["stash", "push"]])
+    for (const index of [0, 1])
+      await withNativeRepository(async (host, native) => {
+        ignoredFixture(false)(host, native);
+        writeFileSync(join(host, "base"), "changed\n");
+        if (argv[0] !== "stash") native(["checkout", "-q", "--", "base"]);
+        const label = `${index ? "bundled" : "backend"}: git ${argv.join(" ")}`;
+        const result = await hostRuns(host)[index]!(argv);
+        assert.equal(result.stderr, "", label);
+        assert.equal(result.status, 0, label);
+        assert.equal(readFileSync(Buffer.concat([Buffer.from(`${host}/`), raw])).toString(), "raw\n");
+      });
+});
+
+test("the host CLI refuses a raw ref name instead of listing no refs", async () => {
+  await expectHostRefusals(
+    (host, native) => {
+      commitBase(host, native);
+      native(["checkout", "-q", "-b", "topic"]);
+      writeFileSync(join(host, "t"), "t\n");
+      native(["add", "t"]);
+      native(["commit", "-q", "-m", "topic"]);
+      native(["checkout", "-q", "main"]);
+      native(["tag", "topic", "main"]);
+      writeHostRaw(join(host, ".git/refs/heads"), Uint8Array.of(0x72, 0x61, 0x77, 0xff), oid(native, ["rev-parse", "HEAD"]));
+      staleStats(host, ["base"]);
+    },
+    ".git/refs/heads/raw\\xff",
+    [["branch"], ["checkout", "topic"], ["switch", "topic"], ["merge", "topic"], ["status"]],
+  );
+});
+
+/**
+ * Every commit and tree the commands walk is loose, but the blob `other` installs as `o`, and
+ * the commit `side` that `MERGE_HEAD` names, are only in a pack, so upstream lists the pack
+ * directory late: after checkout has removed `base`, after `-b` has written the branch, after a
+ * fast-forward has moved `main`, after commit has written its tree, or after stash has saved
+ * the changed `base`. The pack directory is a symlink, and it also holds a raw name.
+ */
+function packFixture(merging: boolean) {
+  return (host: string, native: Native) => {
+    commitBase(host, native);
+    native(["checkout", "-q", "-b", "other"]);
+    native(["rm", "-q", "base"]);
+    writeFileSync(join(host, "o"), "kept\n");
+    native(["add", "o"]);
+    native(["commit", "-q", "-m", "other"]);
+    native(["checkout", "-q", "-b", "side", "main"]);
+    writeFileSync(join(host, "s"), "s\n");
+    native(["add", "s"]);
+    native(["commit", "-q", "-m", "side"]);
+    native(["checkout", "-q", "main"]);
+    const packed = `${oid(native, ["rev-parse", "other:o"])}\n${oid(native, ["rev-parse", "side"])}\n`;
+    execFileSync("git", ["-C", host, "pack-objects", "-q", ".git/objects/pack/pack"], {
+      input: packed,
+    });
+    native(["prune-packed"]);
+    const packs = join(host, "..", "packs");
+    renameSync(join(host, ".git/objects/pack"), packs);
+    symlinkSync(packs, join(host, ".git/objects/pack"));
+    writeHostRaw(packs, Uint8Array.of(0x72, 0x61, 0x77, 0xff), "raw\n");
+    if (merging) {
+      writeFileSync(join(host, ".git/MERGE_HEAD"), `${oid(native, ["rev-parse", "side"])}\n`);
+      writeFileSync(join(host, "n"), "new\n");
+      native(["add", "n"]);
+    } else writeFileSync(join(host, "base"), "changed\n");
+    staleStats(host, ["base"]);
+  };
+}
+
+test("the host CLI refuses a raw name beside the packs before any write", async () => {
+  const shown = ".git/objects/pack/raw\\xff";
+  await expectHostRefusals(packFixture(false), shown, [
+    ["checkout", "other"],
+    ["checkout", "-b", "fresh", "other"],
+    ["merge", "other"],
+    ["stash", "push"],
+  ]);
+  await expectHostRefusals(packFixture(true), shown, [["commit", "-m", "merged"]]);
+});
+
+/**
+ * The review's fixture: `base` changes on `other`, `main` has moved on, `ahead` is one commit
+ * past `main`, a stash holds a change to `base`, and `base` and `.git/index` carry stale stats,
+ * so any walk that hashes `base` would rewrite the index. `untracked/nested/raw\xff` is listed
+ * only by the clean-tree scan.
+ */
+function staleBaseFixture(host: string, native: Native) {
+  commitBase(host, native);
+  native(["checkout", "-q", "-b", "other"]);
+  writeFileSync(join(host, "base"), "other\n");
+  native(["commit", "-q", "-am", "other"]);
+  native(["checkout", "-q", "main"]);
+  writeFileSync(join(host, "m"), "m\n");
+  native(["add", "m"]);
+  native(["commit", "-q", "-m", "m"]);
+  native(["checkout", "-q", "-b", "ahead"]);
+  writeFileSync(join(host, "a"), "a\n");
+  native(["add", "a"]);
+  native(["commit", "-q", "-m", "ahead"]);
+  native(["checkout", "-q", "main"]);
+  writeFileSync(join(host, "base"), "stashed\n");
+  native(["stash", "push", "-q"]);
+  mkdirSync(join(host, "untracked/nested"), { recursive: true });
+  writeHostRaw(join(host, "untracked/nested"), Uint8Array.of(0x72, 0x61, 0x77, 0xff), "raw\n");
+  staleStats(host, ["base", "m"]);
+}
+
+test("a stale index is not refreshed before the clean-tree scan refuses a raw name", async () => {
+  await expectHostRefusals(staleBaseFixture, "untracked/nested/raw\\xff", [
+    ["checkout", "other"],
+    ["switch", "other"],
+    ["checkout", "-b", "fresh", "other"],
+    ["merge", "ahead"],
+    ["merge", "other"],
+    ["stash", "apply"],
+    ["stash", "pop"],
+  ]);
+});
+
+test("the pack preflight lists the pack directory once, as upstream does", async () => {
+  for (const index of [0, 1])
+    await withNativeRepository(async (host, native) => {
+      commitBase(host, native);
+      native(["repack", "-a", "-d", "-q"]);
+      symlinkSync(".", join(host, ".git/objects/pack/loop"));
+      const result = await hostRuns(host)[index]!(["status", "--porcelain"]);
+      assert.deepEqual(result, { status: 0, stdout: "", stderr: "" });
+    });
+});
+
+/**
+ * An initialized submodule at `sub` holding the untracked raw name `sub/<path>`, beside a
+ * branch `other` that adds `o`. A submodule's work tree is not the superproject's to walk.
+ */
+function submoduleFixture(path: string) {
+  return (host: string, native: Native) => {
+    const source = join(host, "../source");
+    execFileSync("git", ["init", "-q", "-b", "main", source]);
+    writeFileSync(join(source, "s"), "s\n");
+    execFileSync("git", ["-C", source, "add", "s"]);
+    execFileSync("git", ["-C", source, "commit", "-q", "-m", "s"], { env: { ...process.env, ...environment } });
+    commitBase(host, native);
+    native(["-c", "protocol.file.allow=always", "submodule", "add", "-q", source, "sub"]);
+    native(["commit", "-q", "-m", "sub"]);
+    native(["checkout", "-q", "-b", "other"]);
+    writeFileSync(join(host, "o"), "o\n");
+    native(["add", "o"]);
+    native(["commit", "-q", "-m", "other"]);
+    native(["checkout", "-q", "main"]);
+    const directory = join(host, "sub", path, "..");
+    mkdirSync(directory, { recursive: true });
+    writeHostRaw(directory, Buffer.concat([Buffer.from(path.split("/").at(-1)!), raw]), "raw\n");
+  };
+}
+
+test("checkout, merge and stash leave a submodule's work tree alone, as native Git does", async () => {
+  const name = Buffer.concat([Buffer.from("sub/nested/raw"), raw]);
+  for (const argv of [["checkout", "other"], ["merge", "other"], ["stash", "push"]])
+    for (const index of [0, 1])
+      await withNativeRepository(async (host, native) => {
+        submoduleFixture("nested/raw")(host, native);
+        if (argv[0] === "stash") writeFileSync(join(host, "base"), "changed\n");
+        const twin = `${host}-native`;
+        // Bun's cpSync cannot copy a raw name.
+        execFileSync("cp", ["-a", host, twin]);
+        try {
+          execFileSync("git", argv, {
+            cwd: twin,
+            env: { ...process.env, ...environment },
+            stdio: "pipe",
+          });
+          const label = `${index ? "bundled" : "backend"}: git ${argv.join(" ")}`;
+          const result = await hostRuns(host)[index]!(argv);
+          assert.equal(result.stderr, "", label);
+          assert.equal(result.status, 0, label);
+          const read = (cwd: string, args: readonly string[]) =>
+            execFileSync("git", args, { cwd, encoding: "utf8" });
+          for (const args of [
+            ["status", "--porcelain", "--untracked-files=all"],
+            ["for-each-ref", "--format=%(refname) %(tree)"],
+            ["symbolic-ref", "HEAD"],
+            ["ls-files", "--stage"],
+          ])
+            assert.equal(read(host, args), read(twin, args), `${label}: git ${args.join(" ")}`);
+          assert.equal(readFileSync(Buffer.concat([Buffer.from(`${host}/`), name])).toString(), "raw\n");
+        } finally {
+          rmSync(twin, { recursive: true, force: true });
+        }
+      });
+});
+
+test("a raw name at the top of a submodule's work tree is refused before any write", async () => {
+  await expectHostRefusals(
+    (host, native) => {
+      submoduleFixture("raw")(host, native);
+      writeFileSync(join(host, "base"), "changed\n");
+    },
+    "sub/raw\\xff",
+    [["stash", "push"], ["status", "--porcelain"]],
+  );
+  await expectHostRefusals(submoduleFixture("raw"), "sub/raw\\xff", [
+    ["checkout", "other"],
+    ["merge", "other"],
+  ]);
 });

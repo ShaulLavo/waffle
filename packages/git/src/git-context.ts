@@ -175,9 +175,14 @@ function timezoneOffset(sign: string, hours: number, minutes: number): number {
   return Object.is(offset, -0) ? 0 : offset;
 }
 
+/**
+ * Refuse local changes a checkout could lose. The scan only reads: it does not refresh index
+ * stats, so a raw name found by the checkout that follows is refused while nothing has been
+ * written. That checkout's own walk refreshes the stats, after every directory has been listed.
+ */
 export async function clean(context: GitContext) {
   if ((await conflictStatus(context)).size) throw new GitFailure("unresolved merge conflicts", 1);
-  const rows = await git.statusMatrix(context);
+  const rows = await git.statusMatrix({ ...context, refresh: false });
   if (
     rows.some(
       ([, head, work, stage]) => (head !== 0 || stage !== 0) && (head !== work || head !== stage),
