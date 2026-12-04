@@ -2,10 +2,7 @@ import { testReservations } from "./fixtures/shared-memory-platform.js";
 import { BrowserProcessBroker } from "../browser/process-broker.js";
 import { createRuntimeTerminalCodec } from "../browser/runtime-terminals.js";
 import { DescriptorTable } from "../core/descriptors.js";
-import {
-  connectTestIdentity as connectFilesystemIdentity,
-  createTestIdentity as createFilesystemIdentity,
-} from "./fixtures/vfs-test-identity.js";
+import { createTestIdentity as createFilesystemIdentity } from "./fixtures/vfs-test-identity.js";
 import { ProcessIdentityAllocator } from "../proc/identity.js";
 import { PipeController } from "../proc/pipes.js";
 import { ExecutableRegistry } from "../proc/registry.js";
@@ -18,6 +15,7 @@ import {
 import { createWorkerPipeCodec } from "../proc/worker-pipes.js";
 import { fixtureSpawnRequest } from "./fixtures/spawn-request.js";
 import type { QuietFailureRequest } from "./fixtures/start-failure-quiet-worker.js";
+import { attachOwner, portedFilesystem } from "./owner-page-helpers.js";
 
 export type QuietFailureStage =
   | "lazy-loader"
@@ -149,7 +147,6 @@ export async function browserQuietStartFailure(
     descriptors,
     codec,
     postMessage: (message) => notices.push(message),
-    prepareSpawn: () => ({ data: { filesystem: createFilesystemIdentity() } }),
   });
   const reader = pipe.retain(root.pid, "read");
   let launched = 0,
@@ -161,16 +158,7 @@ export async function browserQuietStartFailure(
     table,
     registry,
     onError: (error) => errors.push(error),
-    filesystem: {
-      connect(identity) {
-        const pair = connectFilesystemIdentity(identity);
-        ports.push(pair.client.port, pair.server.port);
-        return pair.client;
-      },
-      revoke() {},
-      reap() {},
-      async quiesce() {},
-    },
+    filesystem: portedFilesystem(ports),
     launch(context) {
       launched++;
       if (controllerHook)
@@ -204,7 +192,8 @@ export async function browserQuietStartFailure(
       memory: [],
       output: (_fd, bytes) => output.push(bytes.slice()),
     });
-    const pid = parent.spawn(
+    attachOwner(broker, parent);
+    const pid = await parent.spawnAsync(
       parent.pid,
       fixtureSpawnRequest({
         executable: stage,
@@ -218,6 +207,7 @@ export async function browserQuietStartFailure(
     descriptors.dispose();
     for (const notice of notices) await broker.runtimeMessage(notice, parent.pid);
     const supervisor = await broker.ready();
+    await broker.admitted(pid);
     await supervisor.start(pid);
     const result = await supervisor.waitForExit(parent.pid, pid);
     if (stage === "nested") {

@@ -14,14 +14,18 @@ import {
   WorkerProcessClient,
   workerProcessState,
   type WorkerDescriptorCodec,
-  type WorkerProcessMessage,
+  type WorkerProcessTransport,
 } from "../proc/worker-client.js";
+import { createOwnerCommits, createOwnerHarness, type OwnerHarness } from "./owner-harness.js";
 
 const ALL = (1n << 29n) - 1n;
 const INPUT = 256;
 const OUTPUT = 512;
 
-function fixture() {
+type OwnerFor = (transport: WorkerProcessTransport, codec: WorkerDescriptorCodec) => OwnerHarness;
+
+/** Without `ownerFor`, spawns commit in the owner and their payloads stay in flight. */
+function fixture(ownerFor: OwnerFor = (transport) => createOwnerCommits(transport)) {
   const transport = createWorkerProcessTransport({ capacity: 4 });
   const descriptors = new DescriptorTable();
   const codec: WorkerDescriptorCodec = {
@@ -33,14 +37,13 @@ function fixture() {
     },
     discard() {},
   };
-  const messages: WorkerProcessMessage[] = [];
+  const owner = ownerFor(transport, codec);
   const service = new WorkerProcessClient({
     transport,
     descriptors,
     codec,
-    postMessage(message) {
-      messages.push(message);
-    },
+    postMessage() {},
+    processOwner: owner.channel(transport),
   });
   const controller = new PipeController({ capacity: 8, wake: service.wake });
   const reader = descriptors.open(controller.retain(service.pid, "read"), ALL, ALL);
@@ -72,8 +75,8 @@ function fixture() {
     view.setBigUint64(INPUT + index * 16 + 8, BigInt(index + 1), true);
   };
   const poll = (count: number, timeout: number) => abi.imports.poll!(INPUT, count, timeout, OUTPUT);
-  const spawn = () => {
-    const child = service.spawn(service.pid, {
+  const spawn = async () => {
+    const child = await service.spawnAsync(service.pid, {
       executable: "idle",
       argv: [],
       env: {},
@@ -81,7 +84,7 @@ function fixture() {
       job: 0,
       fds: [],
     });
-    return { child, job: service.jobOf(child) };
+    return { child, job: service.jobOf(child), transport: owner.transport(child) };
   };
   return {
     abi,
@@ -89,7 +92,7 @@ function fixture() {
     codec,
     descriptors,
     service,
-    messages,
+    owner,
     memory,
     reader,
     writer,
@@ -102,15 +105,16 @@ function fixture() {
     },
     close() {
       descriptors.dispose();
+      owner.dispose();
     },
   };
 }
 
-test("fully notified mixed subscriptions park once across multiple idle processes", () => {
+test("fully notified mixed subscriptions park once across multiple idle processes", async () => {
   const processes = Array.from({ length: 4 }, () => fixture());
   try {
     for (const process of processes) {
-      const { child, job } = process.spawn();
+      const { child, job } = await process.spawn();
       process.subscribe(0, 0, process.reader);
       process.subscribe(1, 2, child);
       process.subscribe(2, 4, job);
@@ -122,12 +126,11 @@ test("fully notified mixed subscriptions park once across multiple idle processe
   }
 });
 
-test("confirmed directory lifecycle publication wakes child and job subscriptions", () => {
+test("confirmed directory lifecycle publication wakes child and job subscriptions", async () => {
   const process = fixture();
   try {
-    const { child, job } = process.spawn();
-    const message = process.messages.at(-1);
-    if (message?.operation !== "spawn") throw new Error("spawn transport missing");
+    const { child, job, transport } = await process.spawn();
+    const message = { transport };
     process.subscribe(0, 2, child);
     process.subscribe(1, 4, job);
     process.act(() => {
@@ -198,11 +201,11 @@ test("an independent stream cell retains the bounded readiness fallback", () => 
   }
 });
 
-test("mixed CHILD_START subscriptions retain bounded rescans across idle processes", () => {
+test("mixed CHILD_START subscriptions retain bounded rescans across idle processes", async () => {
   const processes = Array.from({ length: 4 }, () => fixture());
   try {
     for (const process of processes) {
-      const { child, job } = process.spawn();
+      const { child, job } = await process.spawn();
       process.subscribe(0, 0, process.reader);
       process.subscribe(1, 2, child);
       process.subscribe(2, 4, job);
@@ -224,24 +227,28 @@ function workerDeadline() {
 }
 
 async function brokerStartupFailure(mixed: boolean) {
-  const process = fixture();
   const cleanup = Promise.withResolvers<void>();
   const atFence = Promise.withResolvers<void>();
-  const broker = new WorkerProcessBroker({
-    supervisor: async () => {
-      throw new Error("activation failed");
-    },
-    codec: process.codec,
-    quiesce() {
-      atFence.resolve();
-      return cleanup.promise;
-    },
-    onError() {},
+  let broker!: WorkerProcessBroker;
+  const process = fixture((transport, codec) => {
+    broker = new WorkerProcessBroker({
+      supervisor: async () => {
+        throw new Error("activation failed");
+      },
+      codec,
+      quiesce() {
+        atFence.resolve();
+        return cleanup.promise;
+      },
+      onError() {},
+    });
+    broker.adoptRoot(transport);
+    const owner = createOwnerHarness({ broker, root: transport });
+    owner.hold();
+    return owner;
   });
-  broker.adoptRoot(process.transport);
-  const { child } = process.spawn();
-  const spawn = process.messages.at(-1);
-  if (spawn?.operation !== "spawn") throw new Error("spawn transport missing");
+  const { child, transport: childTransport } = await process.spawn();
+  const spawn = { transport: childTransport };
   const worker = new Worker(new URL("./fixtures/process-poll-start-failure.ts", import.meta.url), {
     workerData: { transport: process.transport, childTransport: spawn.transport, child, mixed },
   });
@@ -252,7 +259,8 @@ async function brokerStartupFailure(mixed: boolean) {
     expect(waiting).toEqual({ phase: "waiting" });
     const completed = once(worker, "message");
     const sequence = Atomics.load(process.service.wake, 0);
-    pending = broker.handle(spawn, process.service.pid).catch((error: unknown) => error);
+    process.owner.deliver();
+    pending = process.owner.admitted(child).catch((error: unknown) => error);
     await Promise.race([atFence.promise, deadline.expired]);
     const state = workerProcessState(spawn.transport);
     expect(process.service.startStatus(process.service.pid, child)).toBe(29);
@@ -306,7 +314,7 @@ function registeredStream(log: string[], label: string, failRegistration = false
   };
 }
 
-test("poll registrations span all rescans, deduplicate streams and release in reverse order", () => {
+test("poll registrations span all rescans, deduplicate streams and release in reverse order", async () => {
   const process = fixture();
   const log: string[] = [];
   const first = process.descriptors.open(registeredStream(log, "first"), ALL, ALL);
@@ -315,7 +323,7 @@ test("poll registrations span all rescans, deduplicate streams and release in re
     process.subscribe(0, 0, first);
     process.subscribe(1, 0, first);
     process.subscribe(2, 0, second);
-    const { child } = process.spawn();
+    const { child } = await process.spawn();
     process.subscribe(3, 6, child);
     process.act(() => {
       expect(log).toEqual(["register:first", "register:second"]);

@@ -312,6 +312,18 @@ export async function warmDiskMetadataTrees(
   }
 }
 
+/** Directory entry edits that mutations and stage commits make on the working roots. */
+export interface DiskDirEntryOps {
+  attachEntry(parent: DiskInode, name: Uint8Array, child: DiskInode): Promise<bigint>;
+  detachEntry(parent: DiskInode, name: Uint8Array, targetIno: InodeId): Promise<DiskInode>;
+  replaceEntry(
+    parent: DiskInode,
+    name: Uint8Array,
+    oldIno: InodeId,
+    child: DiskInode,
+  ): Promise<{ readonly entrySeq: bigint; readonly replaced: DiskInode }>;
+}
+
 export interface DiskDirEntryHost {
   readonly btree: CowBTree;
   readonly roots: DiskfsRoots;
@@ -325,6 +337,8 @@ export interface DiskDirEntryHost {
   stageHost(): DiskfsStageHost;
   /** Count a newly recorded open orphan; reclaim it if its last pin went away meanwhile. */
   recordOpenOrphan(ino: InodeId): void;
+  /** `parent` no longer names `child`, which may be an open directory that needs to know. */
+  noteUnlinked(child: DiskInode, parent: InodeId): void;
 }
 
 export async function attachDiskDirEntry(
@@ -345,10 +359,7 @@ export async function attachDiskDirEntry(
     encodeReverseLinkKey(child.ino, parent.ino, name),
     new Uint8Array(0),
   );
-  parent.dirRevision++;
-  parent.metadataVersion++;
-  parent.mtimeNs = now;
-  parent.ctimeNs = now;
+  touchDiskParent(parent, now);
   if (child.kind === "directory") parent.nlink++;
   await host.putInode(parent);
   return seq;
@@ -370,16 +381,76 @@ export async function detachDiskDirEntry(
     host.roots.reverseLinks,
     encodeReverseLinkKey(child.ino, parent.ino, name),
   );
+  touchDiskParent(parent, now);
+  parent.nlink = child.kind === "directory" && parent.nlink > 0n ? parent.nlink - 1n : parent.nlink;
+  await host.putInode(parent);
+  return releaseDiskEntryTarget(host, child, parent.ino, now);
+}
+
+/**
+ * Point the existing entry `parent/name` at `child` with one B-tree put, as Linux's `d_move` does
+ * under the rename lock: a concurrent lookup sees the old target or the new one, never a gap.
+ * Then drop the link the old target held, freeing it unless an open file or revision pins it.
+ */
+export async function replaceDiskDirEntry(
+  host: DiskDirEntryHost,
+  parent: DiskInode,
+  name: Uint8Array,
+  oldIno: InodeId,
+  child: DiskInode,
+): Promise<{ readonly entrySeq: bigint; readonly replaced: DiskInode }> {
+  const now = nowNs();
+  const old = await host.requireInode(oldIno);
+  const entrySeq = host.allocIncarnation();
+  host.roots.dirEntries = await host.btree.put(
+    host.roots.dirEntries,
+    encodeDirEntryKey(parent.ino, name),
+    encodeDirEntry({ targetIno: child.ino, entryVersion: entrySeq, kind: child.kind }),
+  );
+  host.roots.reverseLinks = await host.btree.delete(
+    host.roots.reverseLinks,
+    encodeReverseLinkKey(oldIno, parent.ino, name),
+  );
+  host.roots.reverseLinks = await host.btree.put(
+    host.roots.reverseLinks,
+    encodeReverseLinkKey(child.ino, parent.ino, name),
+    new Uint8Array(0),
+  );
+  touchDiskParent(parent, now);
+  if (old.kind === "directory" && parent.nlink > 0n) parent.nlink--;
+  if (child.kind === "directory") parent.nlink++;
+  await host.putInode(parent);
+  return { entrySeq, replaced: await releaseDiskEntryTarget(host, old, parent.ino, now) };
+}
+
+function touchDiskParent(parent: DiskInode, now: bigint): void {
   parent.dirRevision++;
   parent.metadataVersion++;
   parent.mtimeNs = now;
   parent.ctimeNs = now;
-  parent.nlink = child.kind === "directory" && parent.nlink > 0n ? parent.nlink - 1n : parent.nlink;
+}
+
+/** Drop the link `parent` gave `ino` after its entry was removed or repointed. */
+export async function releaseDiskDirEntryTarget(
+  host: DiskDirEntryHost,
+  parent: InodeId,
+  ino: InodeId,
+): Promise<DiskInode> {
+  return releaseDiskEntryTarget(host, await host.requireInode(ino), parent, nowNs());
+}
+
+/** Drop one link from `child`; reclaim it at zero links, or orphan it while something pins it. */
+async function releaseDiskEntryTarget(
+  host: DiskDirEntryHost,
+  child: DiskInode,
+  parent: InodeId,
+  now: bigint,
+): Promise<DiskInode> {
   child.nlink = decrementedChildLinkCount(child);
   child.ctimeNs = now;
   child.metadataVersion++;
-  await host.putInode(parent);
   await host.putInode(child);
+  host.noteUnlinked(child, parent);
   if (child.nlink !== 0n || child.ino === host.rootInode) return child;
   const reclaimed =
     (host.openRefs.get(child.ino) ?? 0) === 0 &&

@@ -366,6 +366,12 @@ try {
   });
   if (!wasiWorkerBuild.success)
     throw new AggregateError(wasiWorkerBuild.logs, "WASI Worker bundle failed");
+  const ownerWorkerBuild = await Bun.build({
+    entrypoints: [resolve(import.meta.dir, "../browser/process-owner-worker.ts")],
+    target: "browser",
+  });
+  if (!ownerWorkerBuild.success)
+    throw new AggregateError(ownerWorkerBuild.logs, "Process owner Worker bundle failed");
   const testFsWorkerBuild = await Bun.build({
     entrypoints: [resolve(import.meta.dir, "vfs-test-fs-worker.ts")],
     target: "browser",
@@ -389,6 +395,9 @@ try {
       if (path === "/exec-worker.js") return new Response(execWorkerBuild.outputs[0]!, { headers });
       if (path === "/process-recycling-wasi-worker.js")
         return new Response(wasiWorkerBuild.outputs[0]!, { headers });
+      // A broker without `processOwnerWorker` resolves its default owner Worker beside `/tests.js`.
+      if (path === "/process-owner-worker.ts" || path === "/process-owner-worker.js")
+        return new Response(ownerWorkerBuild.outputs[0]!, { headers });
       if (path === "/vfs-test-fs-worker.ts")
         return new Response(testFsWorkerBuild.outputs[0]!, { headers });
       if (path === "/startup-pool-worker.js")

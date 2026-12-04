@@ -29,8 +29,10 @@ import {
   WorkerProcessClient,
   workerProcessState,
   type WorkerProcessMessage,
+  type WorkerProcessOwner,
 } from "../proc/worker-client.js";
 import { testReservations } from "./fixtures/shared-memory-platform.js";
+import { guestChannel, inProcessOwner, spawnableFilesystem } from "./owner-page-helpers.js";
 
 const emptyModule = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
 
@@ -47,19 +49,21 @@ async function fixture() {
   const messages: WorkerProcessMessage[] = [];
   const descriptorTables: DescriptorTable[] = [];
   let rootStops = 0;
+  const owner = inProcessOwner();
   const broker = new BrowserProcessBroker({
     reservations: testReservations(),
     identities,
     table,
     registry,
-    filesystem: {
+    processOwnerWorker: owner.source,
+    filesystem: spawnableFilesystem({
       connect() {
         throw new Error("No filesystem service or real worker belongs to this control");
       },
       revoke: revokeVfsIdentity,
       reap: reapVfsIdentity,
       quiesce: waitForVfsQuiescence,
-    },
+    }),
     onError(error) {
       diagnostics.push(error);
     },
@@ -83,7 +87,7 @@ async function fixture() {
     capacity: 12,
   });
   root.data = { filesystem: createTestIdentity() };
-  function client(transport: typeof root) {
+  function client(transport: typeof root, processOwner: WorkerProcessOwner) {
     const descriptors = new DescriptorTable();
     descriptorTables.push(descriptors);
     return new WorkerProcessClient({
@@ -98,7 +102,7 @@ async function fixture() {
         },
         discard() {},
       },
-      prepareSpawn: () => ({ data: { filesystem: createTestIdentity() } }),
+      processOwner,
       postMessage(message) {
         messages.push(message);
       },
@@ -111,21 +115,17 @@ async function fixture() {
     },
   });
   const supervisor = await broker.ready();
-  const shell = client(root);
+  const shell = client(root, broker.processOwner(root.pid));
   setSignalDisposition(shell.signals.signalState, 2, 2);
   async function drain() {
     while (messages.length) {
       const message = messages.shift();
       if (!message) throw new Error("Missing queued message");
-      const sender =
-        message.operation === "spawn"
-          ? workerProcessState(message.transport).parentPid
-          : message.transport.pid;
-      await broker.runtimeMessage(message, sender);
+      await broker.runtimeMessage(message, message.transport.pid);
     }
   }
   async function spawn(parent: WorkerProcessClient, job: number) {
-    const pid = parent.spawn(parent.pid, {
+    const pid = await parent.spawnAsync(parent.pid, {
       executable: "fixture",
       argv: [],
       env: {},
@@ -133,12 +133,15 @@ async function fixture() {
       job,
       fds: [],
     });
-    await drain();
+    await broker.admitted(pid);
     await supervisor.start(pid);
     const transport = broker.transportFor(pid);
     if (!transport) throw new Error("Missing admitted child");
     const state = workerProcessState(transport);
-    return { pid, parent, transport, state, client: client(transport) };
+    // The fake launch starts no guest Worker, so register the child's image as one would.
+    const filesystem = (transport.data as { filesystem: VfsIdentity }).filesystem;
+    const channel = guestChannel(owner.workers[0]!, transport, filesystem);
+    return { pid, parent, transport, state, client: client(transport, channel) };
   }
   async function close() {
     acknowledgements.clear();

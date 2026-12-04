@@ -42,7 +42,11 @@ type RuntimeNetworkOwner = Awaited<
   ReturnType<(typeof import("./browser/net/runtime.js"))["createRuntimeNetwork"]>
 >;
 
-import { SharedFilesystem, type SharedFilesystemOptions } from "./browser/shared-fs.js";
+import {
+  FilesystemStartupStopError,
+  SharedFilesystem,
+  type SharedFilesystemOptions,
+} from "./browser/shared-fs.js";
 import type {
   FilesystemRuntimeOptions,
   MountManager,
@@ -129,11 +133,16 @@ export type RuntimeFilesystem = Omit<
   | "connectObserved"
   | "connectSibling"
   | "stageSuccessor"
+  | "stopped"
+  | "attachSpawned"
+  | "exitSpawned"
+  | "bindSpawnPort"
+  | "fenceSpawnPort"
   | "releaseLanes"
+  | "createProcessIdentity"
   | "detachSibling"
   | "beginRuntimeDispose"
   | "stopWatches"
-  | "discardFd"
   | "mounts"
   | "createViewPort"
 >;
@@ -159,10 +168,14 @@ export type ProcessService = Omit<
   | "operationDiagnostics"
   | "prepareOperationDiagnostics"
   | "adoptCommandRoot"
+  | "commandIdentity"
+  | "commandSpawn"
   | "retireCommandRoot"
   | "commandPipeHost"
   | "checkCommandCleanup"
   | "stopCommandRoot"
+  | "processFault"
+  | "processFaultSettled"
 > & {
   ready(): Promise<RuntimeSupervisor>;
 };
@@ -236,6 +249,7 @@ export interface RuntimeOptions extends FilesystemRuntimeOptions {
     readonly fs?: WorkerSource;
     readonly preview1?: WorkerSource;
     readonly notification?: WorkerSource;
+    readonly processOwner?: WorkerSource;
     readonly gpu?: WorkerSource;
   };
   /** Inject a host, not a second runtime. The factory receives this runtime's exact owners. */
@@ -342,6 +356,8 @@ const processCapabilities = {
   retainRoot: "method",
   adoptRoot: "async",
   adoptRuntimeRoot: "async",
+  processOwner: "method",
+  admitted: "async",
   revokeRuntimeProcess: "method",
   runtimeMessage: "async",
   rejectRuntimeMessage: "method",
@@ -558,6 +574,8 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
     };
     filesystem = new SharedFilesystem(settings, options.onStartupStage, reservations);
   } catch (error) {
+    // As in a failed disposal, Workers that did not stop keep the charges and this page's guard.
+    if (error instanceof FilesystemStartupStopError) throw error;
     reservations.dispose();
     restoreControlAllocator();
     if (owners[ownerKey] === token) delete owners[ownerKey];
@@ -997,8 +1015,12 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
             reap: (identity) => filesystem.reap(identity),
             quiesce: (identity) => filesystem.quiesce(identity),
             releaseLanes: (identity) => filesystem.releaseLanes(identity),
+            createProcessIdentity: () => filesystem.createProcessIdentity(),
             stageSuccessor: (source, keptFds) => filesystem.stageSuccessor(source, keptFds),
-            discardFd: (transferId) => filesystem.discardFd(transferId),
+            attachSpawned: (template, child) => filesystem.attachSpawned(template, child),
+            exitSpawned: (pid) => filesystem.exitSpawned(pid),
+            bindSpawnPort: (port, lost) => filesystem.bindSpawnPort(port, lost),
+            fenceSpawnPort: (tag) => filesystem.fenceSpawnPort(tag),
           },
           identities,
           registry: activeRegistry,
@@ -1006,6 +1028,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
           onProcessAdmission: options.onProcessAdmission,
           observeOperations,
           notificationWorker: options.workers?.notification,
+          processOwnerWorker: options.workers?.processOwner,
           memoryGroups: options.memoryGroups,
           assertProgramsCoherent: () => programCollection.assertCoherent(),
           launchCommand: (context, capabilities) =>
@@ -1167,6 +1190,10 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
         await Promise.all(hooks.map(attempt));
         consumers.clear();
         await attempt(() => filesystem.dispose());
+        // Workers that did not stop may still map their lanes: keep the charges and this page's
+        // guard, so no successor starts over them. A failure after they stopped, such as the
+        // final sync, is still reported below.
+        if (!filesystem.stopped) throwFailures();
         reservations.dispose();
         restoreControlAllocator();
         adapters.clear();

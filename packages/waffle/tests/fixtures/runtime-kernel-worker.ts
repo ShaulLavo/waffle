@@ -23,6 +23,22 @@ export interface KernelWorkerFake {
 }
 
 /**
+ * Give this realm the `location` of the filesystem Worker script, as a kernel Worker has: the
+ * kernel starts its own OPFS I/O Worker from that URL with `#opfs-io`. Returns the restore.
+ */
+export function useKernelWorkerLocation(): () => void {
+  const previous = Object.getOwnPropertyDescriptor(globalThis, "location");
+  Object.defineProperty(globalThis, "location", {
+    configurable: true,
+    value: { href: new URL("../../browser/fs-worker.ts", import.meta.url).href },
+  });
+  return () => {
+    if (previous) Object.defineProperty(globalThis, "location", previous);
+    else Reflect.deleteProperty(globalThis, "location");
+  };
+}
+
+/**
  * A `Worker` stand-in that runs the real VFS kernel worker host in this realm. Page calls stay
  * asynchronous, so the page facade, lanes it attaches and async guest calls behave as with a
  * dedicated kernel Worker. Synchronous guest calls would block this realm and are not supported.
@@ -72,4 +88,22 @@ export function kernelWorkerClass(options: KernelWorkerFakeOptions = {}) {
       queueMicrotask(() => this.onmessage?.(new MessageEvent("message", { data })));
     }
   };
+}
+
+/** Hooks run before every request the kernel host serves. */
+export interface KernelRequestHooks {
+  /** Runs first, in arrival order; a returned promise holds the request. */
+  onRequest?: (req: KernelWorkerRequest) => void | Promise<void>;
+}
+
+/** Route every request `kernel` serves through the returned hooks first. */
+export function hookKernelRequests(kernel: VfsKernelWorkerHost): KernelRequestHooks {
+  const hooks: KernelRequestHooks = {};
+  const handle = kernel.handleRequest.bind(kernel);
+  // Forward every argument: a bound spawn port replies through `deliver`.
+  kernel.handleRequest = async (req, port, deliver) => {
+    await hooks.onRequest?.(req);
+    return handle(req, port, deliver);
+  };
+  return hooks;
 }

@@ -71,7 +71,7 @@ export function localProcessFilesystem(kernel: LocalKernel, ports: MessagePort[]
       source: VfsIdentity,
       keptFds: readonly number[],
     ): Promise<StagedSuccessor> {
-      const identity = createProcessVfsIdentity(source, source.posixOwner);
+      const identity = createProcessVfsIdentity(source);
       const table = kernel.processTable;
       const kernelFds = keptFds.length
         ? table.spawnProcess(source.pid, identity.pid, keptFds, 0)

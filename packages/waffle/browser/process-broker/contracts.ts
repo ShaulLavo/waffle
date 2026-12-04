@@ -38,14 +38,36 @@ export interface StagedSuccessor {
   /** Exec failed before its commit: exit the staged record and drop its lane. */
   rollback(): Promise<void>;
 }
+/** What the page knows of a spawned child's filesystem when the process owner hands it over. */
+export interface SpawnedFilesystem {
+  /** The VFS pid the owner drew from the shared allocator. */
+  readonly pid: number;
+  /** SPAWN_FDS created the record, so the attach adopts it. */
+  readonly cloned: boolean;
+  readonly parentPid: number;
+  readonly parentCaller: FilesystemIdentity["caller"];
+}
 export interface ProcessFilesystem {
   fork?(): FilesystemConnection;
   /**
    * Mint an exec successor's identity, clone the kept kernel fds into its staged record and
    * attach its lane. A rejection has already undone every step, or rejects with
-   * `ExecRollbackError` when that undo failed.
+   * `RollbackError` when that undo failed.
    */
   stageSuccessor?(source: FilesystemIdentity, keptFds: readonly number[]): Promise<StagedSuccessor>;
+  /**
+   * Page receipt: attach a spawned child's lane. A rejection has exited the pid, or rejects
+   * with `RollbackError` when that exit failed.
+   */
+  attachSpawned?(template: FilesystemIdentity, child: SpawnedFilesystem): Promise<StagedSuccessor>;
+  /** Exit a spawned pid that never attached. */
+  exitSpawned?(pid: number): Promise<void>;
+  /**
+   * Bind the process owner's own kernel port. `lost` runs once if the kernel Worker is lost
+   * after the bind, so the owner can settle a request the kernel will never answer.
+   */
+  bindSpawnPort?(port: MessagePort, lost: () => void): Promise<number>;
+  fenceSpawnPort?(tag: number): Promise<void>;
   connect(
     identity: FilesystemIdentity,
     headroom?: Headroom | null,
@@ -56,12 +78,13 @@ export interface ProcessFilesystem {
   revoke(identity: FilesystemIdentity): void;
   reap(identity: FilesystemIdentity): void;
   quiesce(identity: FilesystemIdentity): Promise<void>;
+  /** Mint an identity whose lane never leaves the runtime, for a root it adopts itself. */
+  createProcessIdentity?(): FilesystemIdentity;
   /**
    * Every Worker that held the process's lanes has physically stopped: return their charges.
    * Called once per process, after its fence and its ticket's physical stop.
    */
   releaseLanes?(identity: FilesystemIdentity): void;
-  discardFd?(transferId: bigint): void;
   sweep?(): void;
 }
 export interface ProcessController {
@@ -99,6 +122,8 @@ export interface BrowserProcessBrokerOptions {
   onProcessAdmission?: ProcessAdmissionObserver;
   observeOperations?: boolean;
   notificationWorker?: WorkerSource;
+  /** The process-owner Worker; the default resolves the package's own entry. */
+  processOwnerWorker?: WorkerSource;
   /** Memory group policy (W1-W3). Groups are created only by a launch that asks for one. */
   memoryGroups?: MemoryGroupPolicyOptions;
   /** Fails closed on new process admission once program rollback/uninstall leaves dirty state. */

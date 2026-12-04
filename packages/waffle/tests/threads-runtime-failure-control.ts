@@ -1,4 +1,5 @@
 import { captureProcessObserver } from "../proc/observation.ts";
+import { ownerWorker } from "./owner-page-helpers.ts";
 import { ProcessError } from "../proc/types.ts";
 import { createRuntime } from "../runtime.ts";
 import { BrowserProcessBroker } from "../browser/process-broker.ts";
@@ -80,7 +81,11 @@ const runtime = createRuntime({
     budgetBytes: bytes(3 * 1024 ** 3),
     counts: { fixedBuffer: true, sharedMemory: true, privateMemory: false },
   }),
-  workers: { fs: new URL("../browser/fs-worker.ts", import.meta.url) },
+  // The owner Worker uses the native constructor, so the Worker counts skip it.
+  workers: {
+    fs: new URL("../browser/fs-worker.ts", import.meta.url),
+    processOwner: ownerWorker(NativeWorker),
+  },
   filesystem: { storage: "memory" },
   processHost: (options) => {
     filesystem = options.filesystem;
@@ -256,18 +261,14 @@ try {
     descriptors,
     codec: createWorkerPipeCodec(),
     postMessage: (message) => notices.push(message),
-    prepareSpawn: () => {
-      const target = runtime.filesystem.createIdentity();
-      return {
-        data: { filesystem: target },
-        codec: createWorkerPipeCodec({
-          fallback: createFilesystemDescriptorCodec(fileClient, target),
-        }),
-      };
-    },
+    // The late-read payload is the root's own kernel fd; the owner clones it for the child.
+    describeSpawn: () => ({
+      codec: createWorkerPipeCodec({ fallback: createFilesystemDescriptorCodec(fileClient) }),
+    }),
   });
   await service.adoptRuntimeRoot(root, { memory: [], stop: () => descriptors.dispose() });
-  const pid = client.spawn(root.pid, {
+  client.options.processOwner = service.processOwner(root.pid);
+  const pid = await client.spawnAsync(root.pid, {
     executable: "/failure",
     argv: ["failure"],
     env: {},
@@ -276,6 +277,7 @@ try {
     fds: selected === "late-read" ? [{ parent: 0, child: 0 }] : [],
   });
   while (notices.length) await service.runtimeMessage(notices.shift()!, root.pid);
+  await service.admitted(pid);
   const observer = captureProcessObserver(service.rootObservation(pid));
   await supervisor.start(pid);
   let publication: unknown;

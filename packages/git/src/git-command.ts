@@ -1,20 +1,23 @@
-import * as git from "isomorphic-git";
+import * as git from "#isomorphic-git";
 import type { GitFilesystem, GitInvocation } from "./git-types";
 import {
   absolute,
   arity,
+  findGitdir,
   GitFailure,
   options,
   output,
   pathspec,
   selected,
   porcelain,
+  requireNoLeadingSymlink,
+  workingDirectory,
   type GitContext,
 } from "./git-context";
 import { gitBranch, gitCheckout, gitCommit, gitLog, gitSwitch } from "./git-history";
 import { gitDiff } from "./git-diff";
 import { gitMerge } from "./git-merge";
-import { requireUtf8Names } from "./git-names";
+import { requireNewPaths, requireSafeNames } from "./git-names";
 import { gitStash } from "./git-stash";
 import { conflictStatus } from "./git-index";
 import { gitRevParse } from "./git-revision";
@@ -47,8 +50,16 @@ export async function runGit(fs: GitFilesystem, invocation: GitInvocation): Prom
       ].includes(command)
     )
       throw new GitFailure(`unsupported local command '${command ?? ""}'`, 129);
-    const dir = await git.findRoot({ fs, filepath: invocation.cwd });
-    const context = { fs, dir, invocation, cache: {} };
+    // Work-tree paths are compared by name, so every command sees one canonical spelling.
+    const cwd = await workingDirectory(fs, invocation.cwd);
+    const dir = await git.findRoot({ fs, filepath: cwd });
+    const context = {
+      fs,
+      dir,
+      gitdir: await findGitdir(fs, dir),
+      invocation: { ...invocation, cwd },
+      cache: {},
+    };
     const status = await dispatch(context, command, args);
     return typeof status === "number" ? status : 0;
   } catch (thrown) {
@@ -117,13 +128,26 @@ async function gitAdd(context: GitContext, args: readonly string[]) {
   const update = flags.has("-u") || flags.has("--update");
   if (!paths.length && !update && !flags.has("-A") && !flags.has("--all"))
     throw new GitFailure("nothing specified to add", 129);
-  const specs = paths.map((path) => pathspec(context, path));
+  const specs: string[] = [];
+  for (const path of paths) {
+    const spec = await pathspec(context, path);
+    await requireNoLeadingSymlink(context, spec, path);
+    specs.push(spec);
+  }
   const force = flags.has("-f") || flags.has("--force");
-  await requireUtf8Names(context);
-  const rows = await git.statusMatrix({ ...context, ignored: force });
+  await requireSafeNames(context);
+  // Upstream's scan writes refreshed stats to the index; `add` may still refuse a new path.
+  const rows = await git.statusMatrix({ ...context, ignored: force, refresh: false });
   for (const spec of specs) await requirePath(context, spec, rows);
-  for (const [filepath, head, work, stage] of rows) {
-    if (!selected(filepath, specs) || (update && head === 0 && stage === 0)) continue;
+  const chosen = rows.filter(
+    ([filepath, head, , stage]) =>
+      selected(filepath, specs) && !(update && head === 0 && stage === 0),
+  );
+  requireNewPaths(
+    context,
+    chosen.filter(([, , work]) => work !== 0).map(([filepath]) => filepath),
+  );
+  for (const [filepath, , work] of chosen) {
     if (work === 0) await git.remove({ ...context, filepath });
     else await git.add({ ...context, filepath, force });
   }
@@ -146,8 +170,8 @@ async function gitStatus(context: GitContext, args: readonly string[]) {
     throw new GitFailure("only porcelain v1 is supported", 129);
   if (parsed.named.has("--untracked-files") && parsed.named.get("--untracked-files") !== "all")
     throw new GitFailure("only --untracked-files=all is supported", 129);
-  const specs = parsed.paths.map((path) => pathspec(context, path));
-  await requireUtf8Names(context);
+  const specs = await Promise.all(parsed.paths.map((path) => pathspec(context, path)));
+  await requireSafeNames(context);
   const rows = await git.statusMatrix(context);
   await output(
     context,

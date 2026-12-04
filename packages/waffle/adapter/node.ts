@@ -45,7 +45,7 @@ export {
   outcomeWord,
   startStatus,
 } from "../proc/outcome.js";
-export { waitStatus } from "../proc/wait-status.js";
+export { waitStatus } from "../proc/outcome.js";
 export { captureProcessObserver, captureNativeReturn } from "../proc/observation.js";
 export { drainDiagnostic, DIAGNOSTIC_STALL_TIMEOUT_MS } from "../browser/diagnostic.js";
 export { DescriptorTable } from "../core/descriptors.js";

@@ -1,5 +1,6 @@
 import { decodePathBytes } from "../../core/path-bytes.js";
 import { bytesEqual, concatBytes, encodeBytePath } from "../bytes.js";
+import { admitAfterExitLock } from "./exit-lock.js";
 import { DevfsDriver } from "../devfs.js";
 import { DiskfsDriver } from "../diskfs/engine.js";
 import { workspaceDatabaseName } from "../diskfs/workspace-database.js";
@@ -432,23 +433,6 @@ export class VfsKernelWorkerHost {
         await this.closeHostWatch(req.watchId);
         return { response: { id: req.id, ok: true } };
       }
-      case "discardFd": {
-        await this.dispatcher.discardExportedFd(req.transferId);
-        return { response: { id: req.id, ok: true } };
-      }
-      case "readExportedFd": {
-        const bytes = await this.dispatcher.readExportedFd(req.transferId, req.offset, req.length);
-        return { response: { id: req.id, ok: true, result: bytes } };
-      }
-      case "writeExportedFd": {
-        const res = await this.dispatcher.writeExportedFd(
-          req.transferId,
-          req.offset,
-          req.bytes,
-          req.append,
-        );
-        return { response: { id: req.id, ok: true, result: res } };
-      }
       case "bindSocketPath":
         return this.bindSocketPath(req.id, req.path);
       case "connectSocketPath": {
@@ -766,14 +750,7 @@ export class VfsKernelWorkerHost {
       opened =
         target.backend === "indexeddb"
           ? await this.openIndexedDbDisk(workspace, target.create, spec, openSignal, releaseLock)
-          : await this.openOpfsDisk(
-              workspace,
-              target.create,
-              spec,
-              config,
-              openSignal,
-              releaseLock,
-            );
+          : await this.openOpfsDisk(workspace, target.create, spec, openSignal, releaseLock);
       const disk = opened.disk;
       openSignal.addEventListener("abort", onBootstrapAbort, { once: true });
       try {
@@ -860,14 +837,13 @@ export class VfsKernelWorkerHost {
     workspace: string,
     create: boolean,
     spec: KernelWorkerMountConfig,
-    config: KernelWorkerInitConfig,
     openSignal: AbortSignal,
     releaseLock: (() => void) | undefined,
   ): Promise<OpenedDisk> {
     if (openSignal.aborted) throw abortError(openSignal, "OPFS open cancelled");
     const io: { readonly port: MessagePort; readonly worker?: Worker } = spec.opfsPort
       ? { port: spec.opfsPort }
-      : this.spawnOpfsWorker(config);
+      : this.spawnOpfsWorker();
     const lost = new AbortController();
     const signal = AbortSignal.any([openSignal, lost.signal]);
     let disk: OpfsDisk | undefined;
@@ -927,15 +903,12 @@ export class VfsKernelWorkerHost {
     };
   }
 
-  private spawnOpfsWorker(config: KernelWorkerInitConfig): {
+  private spawnOpfsWorker(): {
     readonly port: MessagePort;
     readonly worker: Worker;
   } {
-    const selfHref =
-      typeof globalThis.location !== "undefined" && globalThis.location?.href
-        ? new URL("#opfs-io", globalThis.location.href).href
-        : new URL("../diskfs/opfs-io-worker.ts", import.meta.url).href;
-    const worker = new Worker(config.opfsIoWorkerUrl ?? selfHref, {
+    // The kernel's own script starts the OPFS I/O engine instead when its URL ends in `#opfs-io`.
+    const worker = new Worker(new URL("#opfs-io", globalThis.location.href), {
       type: "module",
       name: "waffle-opfs-io",
     });
@@ -1686,12 +1659,11 @@ export function installVfsKernelWorker(scope: WorkerMessageScope): VfsKernelWork
   const post = (response: KernelWorkerResponse, transfer?: Transferable[]) => {
     scope.postMessage(response, transfer ?? []);
   };
-  scope.onmessage = (event: MessageEvent) => {
-    const req = event.data as KernelWorkerRequest;
+  scope.onmessage = admitAfterExitLock(scope, (req) => {
     void host
       .handleRequest(req, 0, (handled) => postPageReply(post, req, handled))
       .catch(reportPageReplyFailure);
-  };
+  });
   return host;
 }
 

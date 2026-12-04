@@ -1,6 +1,6 @@
-import * as git from "isomorphic-git";
-import { GitShallowManager } from "isomorphic-git/managers";
-import { FileSystem } from "isomorphic-git/models";
+import * as git from "#isomorphic-git";
+import { GitShallowManager } from "#isomorphic-git/managers";
+import { FileSystem } from "#isomorphic-git/models";
 import { GitFailure, type GitContext } from "./git-context";
 
 /** Native Git's `ref_rev_parse_rules`: the full refs a short name can mean, in priority order. */
@@ -110,7 +110,7 @@ const MISSING = new Set(["ENOENT", "ENOTDIR", "EISDIR"]);
  */
 async function looseRef(context: GitContext, ref: string) {
   try {
-    const text = await context.fs.promises.readFile(`${context.dir}/.git/${ref}`, "utf8");
+    const text = await context.fs.promises.readFile(`${context.gitdir}/${ref}`, "utf8");
     return String(text).replace(/[\t\n\r ]+$/u, "");
   } catch (error) {
     if (error && typeof error === "object" && "code" in error && MISSING.has(String(error.code)))
@@ -213,7 +213,7 @@ async function parents(context: GitContext, shallow: ReadonlySet<string>, commit
  * before it resolves its argument, reads it first.
  */
 export async function shallowCommits(context: GitContext): Promise<ReadonlySet<string>> {
-  return GitShallowManager.read({ fs: new FileSystem(context.fs), gitdir: `${context.dir}/.git` });
+  return GitShallowManager.read({ fs: new FileSystem(context.fs), gitdir: context.gitdir });
 }
 
 /** The commit a resolved object names, peeling annotated tags; undefined for a missing

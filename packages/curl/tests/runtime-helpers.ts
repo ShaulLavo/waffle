@@ -68,7 +68,7 @@ export async function shell(runtime: Runtime) {
     transport,
     descriptors,
     codec,
-    prepareSpawn: () => ({ data: { filesystem: runtime.filesystem.createIdentity() } }),
+    processOwner: service.processOwner(transport.pid),
     postMessage: (message) => notices.push(message),
   });
   const supervisor = await service.ready();
@@ -91,7 +91,7 @@ export async function shell(runtime: Runtime) {
         { parent: 2, child: 2 },
       ],
     ) {
-      const pid = client.spawn(transport.pid, {
+      const pid = await client.spawnAsync(transport.pid, {
         executable,
         argv: [executable].concat(args),
         cwd,
@@ -100,8 +100,8 @@ export async function shell(runtime: Runtime) {
         fds,
       });
       await flush();
+      await service.admitted(pid);
       const exit = supervisor.waitForExit(transport.pid, pid);
-      await supervisor.start(pid);
       return {
         pid,
         exit,

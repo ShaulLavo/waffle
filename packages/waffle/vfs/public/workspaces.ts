@@ -1,6 +1,5 @@
 import type { ArchiveMetadata } from "../archive/format.js";
 import { Errno, VfsErrnoError } from "../errno.js";
-import { VfsEngine } from "../engine.js";
 import {
   removeWorkspaceTombstoned,
   type TombstoneRemovalBackend,
@@ -13,11 +12,8 @@ import {
   type CoordinationChannel,
 } from "../ownership/takeover.js";
 import type { CommitReceipt, FilesystemDriver, InodeId, VolumeId } from "../types.js";
-import { PublicRootedHandle } from "./handles.js";
 import type {
   ArchiveLimits,
-  OperationId,
-  OperationReceipt,
   WorkspaceId,
   WorkspaceInfo,
   WorkspaceListing,
@@ -93,6 +89,39 @@ export interface WorkspacesBackendDeps {
 }
 
 /**
+ * Settle with `work`, or reject EINTR as soon as `signal` aborts. A value that arrives after the
+ * abort goes to `discard`, so nothing `work` acquired outlives the cancelled caller.
+ */
+function untilAborted<T>(
+  work: Promise<T>,
+  signal: AbortSignal | undefined,
+  message: string,
+  discard?: (late: T) => void,
+): Promise<T> {
+  if (!signal) return work;
+  return new Promise<T>((resolve, reject) => {
+    let aborted = false;
+    const onAbort = (): void => {
+      aborted = true;
+      reject(new VfsErrnoError(Errno.EINTR, message));
+    };
+    work.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        if (aborted) discard?.(value);
+        else resolve(value);
+      },
+      (error: unknown) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+    if (signal.aborted) onAbort();
+    else signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+/**
  * Create the standalone `@waffle-os/runtime/workspaces` API surface (Spec §12).
  * - `list()` and `inspect(id)` read the catalog, and who holds each workspace only when asked for
  *   `liveness`. They never open disk handles or take a lease.
@@ -112,85 +141,14 @@ export function createWorkspacesApi(deps: WorkspacesBackendDeps): WorkspacesApi 
       readonly signal?: AbortSignal;
     },
   ): Promise<AcquiredVolumeLease> => {
-    const signal = options.signal;
-    if (signal?.aborted) throw new VfsErrnoError(Errno.EINTR, "Workspace open aborted");
+    if (options.signal?.aborted) throw new VfsErrnoError(Errno.EINTR, "Workspace open aborted");
     const acquirePromise = deps.leaseProvider.acquire(volumeId, {
       tryOnly: options.tryOnly,
       readOnly: options.readOnly,
     });
-    if (!signal) return acquirePromise;
-
-    let aborted = false;
-    return new Promise<AcquiredVolumeLease>((resolve, reject) => {
-      const onAbort = (): void => {
-        aborted = true;
-        reject(new VfsErrnoError(Errno.EINTR, "Workspace open aborted"));
-      };
-      signal.addEventListener("abort", onAbort, { once: true });
-      acquirePromise.then(
-        (lease) => {
-          signal.removeEventListener("abort", onAbort);
-          if (aborted) {
-            void lease.releaseLease().catch(() => undefined);
-            return;
-          }
-          resolve(lease);
-        },
-        (err) => {
-          signal.removeEventListener("abort", onAbort);
-          if (!aborted) reject(err);
-        },
-      );
+    return untilAborted(acquirePromise, options.signal, "Workspace open aborted", (lease) => {
+      void lease.releaseLease().catch(() => undefined);
     });
-  };
-
-  const openInternalSession = async (
-    info: WorkspaceInfo,
-    options: {
-      readonly writable?: boolean;
-      readonly onBusy?: "error" | "wait";
-      readonly signal?: AbortSignal;
-    },
-  ): Promise<{
-    readonly lease: AcquiredVolumeLease;
-    readonly engine: VfsEngine;
-    readonly rooted: PublicRootedHandle;
-    readonly receipts: Map<OperationId, OperationReceipt>;
-    readonly close: () => Promise<void>;
-  }> => {
-    const readOnly = options.writable === false;
-    const tryOnly = options.onBusy !== "wait";
-    const lease = await acquireWithSignal(info.id, {
-      tryOnly,
-      readOnly,
-      ...(options.signal ? { signal: options.signal } : {}),
-    });
-    const engine = new VfsEngine();
-    const receipts = new Map<OperationId, OperationReceipt>();
-    let closed = false;
-
-    try {
-      await engine.mount({ at: "/", driver: lease.driver, readOnly });
-      const inner = await engine.openRoot("/");
-      const rooted = new PublicRootedHandle(ownerId, engine, inner, lease.driver, receipts);
-      const close = async (): Promise<void> => {
-        if (closed) return;
-        closed = true;
-        try {
-          await rooted.close();
-          if (!readOnly && lease.syncBeforeRelease) {
-            await lease.syncBeforeRelease();
-          }
-          await engine.unmount(inner.mountId, { detach: true });
-        } finally {
-          await lease.releaseLease();
-        }
-      };
-      return { lease, engine, rooted, receipts, close };
-    } catch (err) {
-      await lease.releaseLease();
-      throw err;
-    }
   };
 
   /** No owner answered: the volume was already free, so read its last commit under a lease. */
@@ -275,18 +233,18 @@ export function createWorkspacesApi(deps: WorkspacesBackendDeps): WorkspacesApi 
       }
       const info = await deps.catalog.getRecord(id);
       if (!info) throw new VfsErrnoError(Errno.ENOENT, `Workspace ${id} not found`);
-      const session = await openInternalSession(info, {
-        ...(options?.writable !== undefined ? { writable: options.writable } : {}),
-        ...(options?.onBusy !== undefined ? { onBusy: options.onBusy } : {}),
-        ...(options?.signal !== undefined ? { signal: options.signal } : {}),
+      const { openWorkspaceSession } = await untilAborted(
+        import("./workspace-session.js"),
+        options?.signal,
+        "Workspace open aborted",
+      );
+      const readOnly = options?.writable === false;
+      const lease = await acquireWithSignal(info.id, {
+        tryOnly: options?.onBusy !== "wait",
+        readOnly,
+        ...(options?.signal ? { signal: options.signal } : {}),
       });
-      return {
-        filesystem: session.rooted,
-        info,
-        volume: info.id,
-        reconcile: (operation) => session.rooted.reconcile(operation),
-        close: session.close,
-      };
+      return openWorkspaceSession(ownerId, info, lease, readOnly);
     },
 
     async requestTakeover(

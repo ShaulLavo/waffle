@@ -11,45 +11,20 @@ import { claimOutcome, OutcomeCell, readOutcome } from "../proc/outcome.js";
 import { ProcessError } from "../core/control/errors.js";
 import {
   createWorkerProcessTransport,
-  WorkerProcessClient,
   workerProcessState,
   type WorkerProcessTransport,
 } from "../proc/worker-client.js";
 import { standaloneRuntimeProcess } from "./fixtures/standalone-runtime-process.js";
 import { preview1CommandModule as module } from "./fixtures/preview1-command.js";
+import { reserveOwnerChild } from "./owner-harness.js";
 
 function childFixture() {
   const descriptors = new DescriptorTable();
   const root = createWorkerProcessTransport({ capacity: 3 });
-  let child: WorkerProcessTransport | undefined;
-  const parent = new WorkerProcessClient({
-    transport: root,
-    descriptors,
-    codec: {
-      export() {
-        throw new Error("unexpected descriptor export");
-      },
-      import() {
-        throw new Error("unexpected descriptor import");
-      },
-      discard() {},
-    },
-    postMessage(message) {
-      if (message.operation === "spawn") child = message.transport;
-    },
-  });
-  const spawn = () => {
-    parent.spawn(parent.pid, {
-      executable: "fixture",
-      argv: [],
-      env: {},
-      cwd: "/",
-      job: parent.job,
-      fds: [],
-    });
-    if (!child) throw new Error("missing child transport");
-    return child;
-  };
+  const job = workerProcessState(root).job;
+  // Successor rows are reserved inside synchronous hooks, so this uses the owner's commit-turn
+  // reservation directly.
+  const spawn = () => reserveOwnerChild(root, { job });
   return { descriptors, spawn, transport: standaloneRuntimeProcess(spawn()) };
 }
 

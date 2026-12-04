@@ -508,7 +508,7 @@ describe("generic preview1 Worker terminal output", () => {
       transport,
       descriptors,
       codec: createRuntimeTerminalCodec({ descriptors, fallback: createWorkerPipeCodec() }),
-      prepareSpawn: () => ({ data: { filesystem: runtime.filesystem.createIdentity() } }),
+      processOwner: service.processOwner(transport.pid),
       postMessage: (message) => notices.push(message),
     });
     const supervisor = await service.ready();
@@ -522,7 +522,7 @@ describe("generic preview1 Worker terminal output", () => {
       reap: (child: number) => client.wait(pid, child),
       async spawn() {
         const fds = [{ parent: 1, child: 1 }];
-        const child = client.spawn(pid, {
+        const child = await client.spawnAsync(pid, {
           executable: "/bin/writer",
           argv: ["writer"],
           env: {},
@@ -531,6 +531,7 @@ describe("generic preview1 Worker terminal output", () => {
           fds,
         });
         while (notices.length) await service.runtimeMessage(notices.shift()!, pid);
+        await service.admitted(child);
         await supervisor.start(child);
         return child;
       },
