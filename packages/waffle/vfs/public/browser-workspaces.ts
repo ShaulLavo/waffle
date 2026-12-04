@@ -31,8 +31,11 @@ import type {
   WorkspacesApi,
 } from "./types.js";
 import {
+  closeAbandonedSession,
   createWorkspacesApi,
+  readOpenOptions,
   settleOpen,
+  type WorkspaceOpenOptions,
   type VolumeLeaseProvider,
   type WorkspaceCatalogStore,
 } from "./workspaces.js";
@@ -297,7 +300,13 @@ function serveTakeover(
 ): WorkspaceSession {
   const channel = broadcastCoordination(name);
   if (!channel) return session;
-  const coordinator = new TakeoverCoordinator(channel);
+  let coordinator: TakeoverCoordinator;
+  try {
+    coordinator = new TakeoverCoordinator(channel);
+  } catch (error) {
+    channel.close();
+    throw error;
+  }
   const { handler, timeoutMs } = release;
   let closing: Promise<void> | undefined;
   let closed = false;
@@ -423,15 +432,18 @@ export function createBrowserWorkspacesApi(options: BrowserWorkspacesOptions = {
   /** Open through the core API and answer takeover requests; `settleOpen` owns settlement. */
   const openServed = async (
     id: WorkspaceId,
-    openOptions: Parameters<WorkspacesApi["open"]>[1],
+    options: WorkspaceOpenOptions,
   ): Promise<WorkspaceSession> => {
-    const timeoutMs = releaseTimeout(openOptions);
-    const session = await api.open(id, openOptions);
-    // The session holds the workspace's exclusive lease, so the leased driver is its own.
-    return serveTakeover(channelName, session, leased.get(id)!, {
-      handler: openOptions?.onReleaseRequest,
-      timeoutMs,
-    });
+    // Takeover settings are read and checked before the open holds anything.
+    const release = { handler: options.onReleaseRequest, timeoutMs: releaseTimeout(options) };
+    const session = await api.open(id, options);
+    try {
+      // The session holds the workspace's exclusive lease, so the leased driver is its own.
+      return serveTakeover(channelName, session, leased.get(id)!, release);
+    } catch (error) {
+      closeAbandonedSession(session);
+      throw error;
+    }
   };
 
   const api = createWorkspacesApi({
@@ -445,7 +457,15 @@ export function createBrowserWorkspacesApi(options: BrowserWorkspacesOptions = {
   });
   return {
     ...api,
-    open: (id, openOptions) => settleOpen(openServed(id, openOptions), openOptions?.signal),
+    open: (id, openOptions) => {
+      let options: WorkspaceOpenOptions;
+      try {
+        options = readOpenOptions(openOptions);
+      } catch (error) {
+        return Promise.reject(error as Error);
+      }
+      return settleOpen(openServed(id, options), options.signal);
+    },
   };
 }
 

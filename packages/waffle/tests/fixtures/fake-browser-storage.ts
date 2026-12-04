@@ -276,9 +276,9 @@ export class FakeLocks {
   waiting(name: string): number {
     return this.queues.get(name)?.length ?? 0;
   }
-  /** Resolves once nobody holds `name`: at once when it is free. */
+  /** Resolves once nobody holds `name`, exclusively or shared: at once when it is free. */
   whenFree(name: string): Promise<void> {
-    if (!this.queues.has(name)) return Promise.resolve();
+    if (!this.queues.has(name) && !this.shared.has(name)) return Promise.resolve();
     const { promise, resolve } = Promise.withResolvers<void>();
     this.onFree.set(name, (this.onFree.get(name) ?? []).concat(resolve));
     return promise;
@@ -312,12 +312,17 @@ export class FakeLocks {
         const left = (this.shared.get(name) ?? 1) - 1;
         if (left > 0) this.shared.set(name, left);
         else this.shared.delete(name);
+        this.notifyIfFree(name);
       });
   }
   private release(name: string): void {
     const next = this.queues.get(name)?.shift();
     if (next) return next();
     this.queues.delete(name);
+    this.notifyIfFree(name);
+  }
+  private notifyIfFree(name: string): void {
+    if (this.queues.has(name) || this.shared.has(name)) return;
     this.onFree.get(name)?.forEach((notify) => notify());
     this.onFree.delete(name);
   }

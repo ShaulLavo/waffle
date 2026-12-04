@@ -94,7 +94,25 @@ export interface WorkspacesBackendDeps {
 
 const OPEN_ABORTED = "Workspace open aborted";
 
-function closeAbandonedSession(session: WorkspaceSession): void {
+export type WorkspaceOpenOptions = NonNullable<Parameters<WorkspacesApi["open"]>[1]>;
+
+/**
+ * Read every open option exactly once, before any work starts, into a plain object. A getter can
+ * then neither change an option partway through an open nor throw after work has begun.
+ */
+export function readOpenOptions(options: WorkspaceOpenOptions | undefined): WorkspaceOpenOptions {
+  if (options === undefined) return {};
+  const { writable, onBusy, signal, onReleaseRequest, releaseTimeoutMs } = options;
+  return {
+    ...(writable === undefined ? {} : { writable }),
+    ...(onBusy === undefined ? {} : { onBusy }),
+    ...(signal === undefined ? {} : { signal }),
+    ...(onReleaseRequest === undefined ? {} : { onReleaseRequest }),
+    ...(releaseTimeoutMs === undefined ? {} : { releaseTimeoutMs }),
+  };
+}
+
+export function closeAbandonedSession(session: WorkspaceSession): void {
   void session.close().catch(() => undefined);
 }
 
@@ -183,7 +201,7 @@ export function createWorkspacesApi(deps: WorkspacesBackendDeps): WorkspacesApi 
   /** Every step of open() but its settlement, which `settleOpen` owns. */
   const openWorkspace = async (
     id: WorkspaceId,
-    options?: Parameters<WorkspacesApi["open"]>[1],
+    options: WorkspaceOpenOptions,
   ): Promise<WorkspaceSession> => {
     const signal = options?.signal;
     if (signal?.aborted) throw new VfsErrnoError(Errno.EINTR, OPEN_ABORTED);
@@ -283,7 +301,13 @@ export function createWorkspacesApi(deps: WorkspacesBackendDeps): WorkspacesApi 
     },
 
     open(id, options) {
-      return settleOpen(openWorkspace(id, options), options?.signal);
+      let read: WorkspaceOpenOptions;
+      try {
+        read = readOpenOptions(options);
+      } catch (error) {
+        return Promise.reject(error as Error);
+      }
+      return settleOpen(openWorkspace(id, read), read.signal);
     },
 
     async requestTakeover(

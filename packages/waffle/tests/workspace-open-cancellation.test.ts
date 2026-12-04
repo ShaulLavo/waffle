@@ -1,8 +1,9 @@
 import { afterEach, expect, test } from "bun:test";
 import { VfsEngine } from "../vfs/engine.js";
 import { Errno, VfsErrnoError } from "../vfs/errno.js";
+import type { WorkspaceOpenOptions } from "../vfs/public/workspaces.js";
 import { createBrowserWorkspacesApi, type WorkspaceSession } from "../workspaces.js";
-import { installFakeBrowserStorage } from "./fixtures/fake-browser-storage.js";
+import { FakeLocks, installFakeBrowserStorage } from "./fixtures/fake-browser-storage.js";
 import { memoryWorkspaces } from "./fixtures/workspace-memory.js";
 
 /*
@@ -281,34 +282,155 @@ test.each([
   expect(Array.from(seen).toSorted()).toEqual(["pending", "rejected"]);
 });
 
-test("the browser API gives way to an abort before it settles and frees the workspace", async () => {
+type BrowserApi = ReturnType<typeof createBrowserWorkspacesApi>;
+type FakeStorage = ReturnType<typeof installFakeBrowserStorage>;
+
+/**
+ * Open a fresh browser workspace with the abort placed `delay` microtasks into the mount race's
+ * settlement. Whoever wins, the workspace must not be stranded: a session the caller got is
+ * live, and after EINTR the lock frees and a fail-fast open succeeds.
+ */
+async function browserOpenAcrossAbort(
+  storage: FakeStorage,
+  api: BrowserApi,
+  delay: number,
+  options: (signal: AbortSignal) => WorkspaceOpenOptions,
+): Promise<PromiseState> {
+  const { id } = await api.create({ name: `browser-race-${delay}` });
+  const lock = `waffle-diskfs-lock-${id}`;
+  const { atAbort, outcome } = await openAcrossAbort(
+    (signal) => api.open(id, options(signal)),
+    delay,
+    armWhenMounted,
+  );
+  if (atAbort !== "pending") {
+    expect(atAbort).toBe("fulfilled");
+    expect(storage.locks.held(lock)).toBe(true);
+    await (outcome as WorkspaceSession).close();
+    return atAbort;
+  }
+  expectEintr(outcome);
+  // The abandoned session closes in the background; once its lock is free, a fail-fast open
+  // succeeds. A stranded session never frees it, and the test times out here.
+  await storage.locks.whenFree(lock);
+  const session = await api.open(id);
+  await session.close();
+  return atAbort;
+}
+
+async function browserSweep(
+  options: (signal: AbortSignal) => WorkspaceOpenOptions,
+): Promise<readonly PromiseState[]> {
   const storage = installFakeBrowserStorage();
   try {
     const api = createBrowserWorkspacesApi();
     const seen = new Set<PromiseState>();
     for (const delay of ABORT_DELAYS) {
-      const { id } = await api.create({ name: `browser-race-${delay}` });
-      const lock = `waffle-diskfs-lock-${id}`;
-      const { atAbort, outcome } = await openAcrossAbort(
-        (signal) => api.open(id, { signal }),
-        delay,
-        armWhenMounted,
-      );
-      seen.add(atAbort);
-      if (atAbort !== "pending") {
-        expect(atAbort).toBe("fulfilled");
-        expect(storage.locks.held(lock)).toBe(true);
-        await (outcome as WorkspaceSession).close();
-        continue;
-      }
-      expectEintr(outcome);
-      // The abandoned session closes in the background; once its lock is free, a fail-fast
-      // open succeeds.
-      await storage.locks.whenFree(lock);
-      const session = await api.open(id);
-      await session.close();
+      seen.add(await browserOpenAcrossAbort(storage, api, delay, options));
     }
-    expect(Array.from(seen).toSorted()).toEqual(["fulfilled", "pending"]);
+    return Array.from(seen).toSorted();
+  } finally {
+    storage.restore();
+  }
+}
+
+test("the browser API gives way to an abort before it settles and frees the workspace", async () => {
+  expect(await browserSweep((signal) => ({ signal }))).toEqual(["fulfilled", "pending"]);
+});
+
+test("browser takeover settings are read before the open, so an abort never strands it", async () => {
+  let reads = 0;
+  const seen = await browserSweep((signal) => ({
+    signal,
+    // Reading this after the abort would throw while the core session holds the lock.
+    get onReleaseRequest() {
+      reads++;
+      signal.throwIfAborted();
+      return undefined;
+    },
+  }));
+  expect(seen).toEqual(["fulfilled", "pending"]);
+  expect(reads).toBe(ABORT_DELAYS.length);
+});
+
+test("a failed browser takeover setup closes the session it was given", async () => {
+  const storage = installFakeBrowserStorage();
+  const addListener = BroadcastChannel.prototype.addEventListener;
+  try {
+    const api = createBrowserWorkspacesApi();
+    const { id } = await api.create({ name: "takeover-setup" });
+    const failure = new Error("takeover setup failed");
+    BroadcastChannel.prototype.addEventListener = function (this: BroadcastChannel) {
+      BroadcastChannel.prototype.addEventListener = addListener;
+      throw failure;
+    };
+    expect(await rejection(api.open(id))).toBe(failure);
+    // A stranded session never frees the lock, and the test times out here.
+    await storage.locks.whenFree(`waffle-diskfs-lock-${id}`);
+    const session = await api.open(id);
+    await session.close();
+  } finally {
+    BroadcastChannel.prototype.addEventListener = addListener;
+    storage.restore();
+  }
+});
+
+/** Options whose every read is counted, and whose `signal` getter throws when `failSignal`. */
+function countedOptions(reads: Map<string, number>, failSignal: boolean): WorkspaceOpenOptions {
+  const count = (key: string): void => {
+    reads.set(key, (reads.get(key) ?? 0) + 1);
+  };
+  return {
+    get writable() {
+      count("writable");
+      return true;
+    },
+    get onBusy() {
+      count("onBusy");
+      return "error" as const;
+    },
+    get releaseTimeoutMs() {
+      count("releaseTimeoutMs");
+      return 1_000;
+    },
+    get onReleaseRequest() {
+      count("onReleaseRequest");
+      return undefined;
+    },
+    get signal() {
+      count("signal");
+      if (failSignal) throw new Error("signal getter failed");
+      return undefined;
+    },
+  };
+}
+
+async function expectOptionContract(api: { open: BrowserApi["open"] }, id: string): Promise<void> {
+  const reads = new Map<string, number>();
+  const session = await api.open(id, countedOptions(reads, false));
+  await session.close();
+  expect(Array.from(reads.values()).every((count) => count === 1)).toBe(true);
+  expect(reads.size).toBe(5);
+
+  let opening: Promise<WorkspaceSession> | undefined;
+  expect(() => {
+    opening = api.open(id, countedOptions(new Map(), true));
+  }).not.toThrow();
+  const error = await rejection(opening!);
+  expect((error as Error).message).toBe("signal getter failed");
+}
+
+test("open() reads each option once and rejects, never throws, when reading one fails", async () => {
+  const env = memoryWorkspaces();
+  const { id } = await env.workspaces.create({ name: "options" });
+  await expectOptionContract(env.workspaces, id);
+  expect(env.leased.size).toBe(0);
+
+  const storage = installFakeBrowserStorage();
+  try {
+    const api = createBrowserWorkspacesApi();
+    const created = await api.create({ name: "browser-options" });
+    await expectOptionContract(api, created.id);
   } finally {
     storage.restore();
   }
@@ -367,4 +489,20 @@ test("an abort queued as the lease resolves rejects without waiting for the rele
   releaseGate.reject(new Error("release failed"));
   await releaseGate.promise.catch(() => undefined);
   expect(releases).toBe(1);
+});
+
+test("FakeLocks.whenFree waits for shared holders too", async () => {
+  const locks = new FakeLocks();
+  const gate = Promise.withResolvers<void>();
+  const holding = locks.request(
+    "shared-lock",
+    { mode: "shared", ifAvailable: true },
+    () => gate.promise,
+  );
+  const free = locks.whenFree("shared-lock");
+  expect(Bun.peek.status(free)).toBe("pending");
+  gate.resolve();
+  await holding;
+  await free;
+  expect(Bun.peek.status(locks.whenFree("shared-lock"))).toBe("fulfilled");
 });
