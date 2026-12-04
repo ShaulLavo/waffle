@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test, type TestContext } from "node:test";
@@ -261,6 +261,7 @@ for (const [label, object] of [
   ["a NUL after a Latin-1 subject", `tree ${TREE}\n${PEOPLE}encoding l1\n\n\xe9\0\xe8\n`],
   ["a NUL that starts a header line", `tree ${TREE}\n${PEOPLE}\0x\n\nsubject\n`],
   ["an encoding header after an empty line", `tree ${TREE}\n${PEOPLE}\nencoding latin1\n\xe9\n`],
+  ["a NUL after a UTF-8 encoding header", `tree ${TREE}\n${PEOPLE}encoding UTF-8\nx\0later\n\nsubject\n`],
 ] as const)
   test(`git log --format=%s with ${label} matches native Git`, async (context) => {
     const { dir, native } = scratch(context);
@@ -422,6 +423,7 @@ for (const [label, object] of [
   ["a NUL that starts a header line", `tree ${TREE}\n${PEOPLE}\0x\n\nsubject\n`],
   ["a NUL in the subject", `tree ${TREE}\n${PEOPLE}\nab\0cd\nmore\n`],
   ["a padded two-line subject", `tree ${TREE}\n${PEOPLE}\n  sub  \n line2\t\n\nbody\n`],
+  ["a NUL after a UTF-8 encoding header", `tree ${TREE}\n${PEOPLE}encoding UTF-8\nx\0later\n\nsubject\n`],
 ] as const)
   for (const argv of [["log", "--oneline"], ["log", "--pretty=oneline"]])
     test(`git ${argv.join(" ")} with ${label} matches native Git`, async (context) => {
@@ -535,4 +537,118 @@ test("git log --format=%h refuses a pack directory it cannot list", async (conte
   const dir = strayPackEntry(context);
   const { waffle } = await both(dir, ["log", "--format=%h"]);
   assert.deepEqual(waffle, { status: 128, stdout: "" });
+});
+
+/**
+ * Waffle's and native's exit status, stdout and stderr for `argv` in `dir`. Waffle names itself
+ * where native says `fatal:`.
+ */
+async function withErrors(dir: string, argv: readonly string[]) {
+  let stdout = "";
+  let stderr = "";
+  const status = await runGit(nodeGitFilesystem, {
+    argv,
+    cwd: dir,
+    env: environment,
+    stdout: (bytes) => void (stdout += Buffer.from(bytes).toString()),
+    stderr: (bytes) => void (stderr += Buffer.from(bytes).toString()),
+  });
+  const result = spawnSync("git", argv, { cwd: dir, env: environment, encoding: "utf8" });
+  return {
+    waffle: { status, stdout, stderr: stderr.replace(/^git: /gm, "fatal: ") },
+    native: { status: result.status, stdout: result.stdout, stderr: result.stderr },
+  };
+}
+
+/** A bare `--format` is refused by the option parser, before the revisions are counted. */
+for (const argv of [
+  ["log", "--format", "HEAD", "HEAD"],
+  ["log", "--format", "HEAD"],
+])
+  test(`git ${argv.join(" ")} matches native Git`, async (context) => {
+    const { dir, native } = scratch(context);
+    commitBytes(native, Buffer.from("one\n"));
+    const { waffle, native: expected } = await withErrors(dir, argv);
+    assert.deepEqual(waffle, expected);
+  });
+
+/**
+ * Native reads the config in one pass, in file order, before the options: the first bad
+ * assignment of `core.abbrev`, `log.abbrevCommit` or an output encoding exits 128, whatever
+ * the layout prints and whatever a later assignment says.
+ */
+for (const [label, config, argv] of [
+  ["core.abbrev=1 with %H", "[core]\n\tabbrev = 1\n", ["log", "--format=%H"]],
+  ["core.abbrev=1 with medium", "[core]\n\tabbrev = 1\n", ["log"]],
+  [
+    "a valueless logOutputEncoding before a valid one",
+    "[i18n]\n\tlogOutputEncoding\n\tlogOutputEncoding = UTF-8\n",
+    ["log", "--format=%s"],
+  ],
+  [
+    "a valueless commitEncoding before a valid logOutputEncoding",
+    "[i18n]\n\tcommitEncoding\n[i18n]\n\tlogOutputEncoding = UTF-8\n",
+    ["log", "--oneline"],
+  ],
+  [
+    "a bad log.abbrevCommit before a valueless encoding",
+    "[log]\n\tabbrevCommit = bogus\n[i18n]\n\tlogOutputEncoding\n",
+    ["log", "--format=%H"],
+  ],
+  [
+    "a valueless encoding before core.abbrev=1",
+    "[i18n]\n\tlogOutputEncoding\n[core]\n\tabbrev = 1\n",
+    ["log", "--format=%H"],
+  ],
+  [
+    "a valueless encoding after a value continued over three lines",
+    '[i18n]\n\tx = "a\\\nb\\\nc"\n\tlogOutputEncoding\n',
+    ["log", "--format=%s"],
+  ],
+] as const)
+  test(`git ${argv.join(" ")} with ${label} matches native Git`, async (context) => {
+    const { dir, native } = scratch(context);
+    commitBytes(native, Buffer.from("one\n"));
+    appendFileSync(join(dir, ".git/config"), config);
+    const { waffle, native: expected } = await withErrors(dir, argv);
+    assert.deepEqual(waffle, expected);
+  });
+
+/**
+ * A backslash before a newline continues a config value onto the next line, inside quotes or
+ * not, as native `parse_value` reads it; one in a comment does not.
+ */
+for (const [label, config, argv] of [
+  ["an unquoted alias", "[pretty]\n\tx = format:%H\\\n%s\n", ["log", "--pretty=x"]],
+  ["a quoted alias", '[pretty]\n\tx = "format:%s\\\n  %H"\n', ["log", "--pretty=x"]],
+  ["an alias over three lines", "[pretty]\n\tx = format:%s\\\n|\\\n%h\n", ["log", "--pretty=x"]],
+  ["an alias on its header's line", "[pretty] x = format:<%s\\\n>\n", ["log", "--pretty=x"]],
+  ["an escaped backslash", "[pretty]\n\tx = format:%s\\\\\n\ty = %H\n", ["log", "--pretty=y"]],
+  ["a comment", "[pretty]\n\tx = format:%s ; c\\\n\ty = format:%H\n", ["log", "--pretty=y"]],
+  ["a CRLF line", "[pretty]\n\tx = format:%H\\\r\n%s\r\n", ["log", "--pretty=x"]],
+  ["the last line", "[pretty]\n\tx = format:%s\\", ["log", "--pretty=x"]],
+] as const)
+  test(`git ${argv.join(" ")} with ${label} continued matches native Git`, async (context) => {
+    const { dir, native } = scratch(context);
+    commitBytes(native, Buffer.from("one\n"));
+    appendFileSync(join(dir, ".git/config"), config);
+    const { waffle, native: expected } = await withErrors(dir, argv);
+    assert.deepEqual(waffle, expected);
+  });
+
+/** Reading a continued value, and replacing it, gives what native Git gives. */
+test("git config reads and replaces a continued value as native Git does", async (context) => {
+  const config = '[user]\n\tname = "a\\\n b"\n\temail = e\\\n@x\n[core]\n\tbare = false\n';
+  const copies = [scratch(context), scratch(context)];
+  for (const { dir } of copies) appendFileSync(join(dir, ".git/config"), config);
+  const [ours, theirs] = copies;
+  for (const key of ["user.name", "user.email"]) {
+    const { waffle, native: expected } = await withErrors(ours!.dir, ["config", key]);
+    assert.deepEqual(waffle, expected);
+  }
+  const set = ["config", "user.name", "c"];
+  assert.equal((await withErrors(ours!.dir, set)).waffle.status, 0);
+  theirs!.native(set);
+  const read = (dir: string) => readFileSync(join(dir, ".git/config"), "utf8");
+  assert.equal(read(ours!.dir), read(theirs!.dir));
 });

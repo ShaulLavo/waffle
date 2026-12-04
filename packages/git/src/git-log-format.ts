@@ -1,7 +1,6 @@
-import * as git from "#isomorphic-git";
-import { abbrevSetting, abbreviator } from "./git-abbrev";
+import { abbrevSetting, abbrevValue, abbreviator } from "./git-abbrev";
 import { configBool, GitFailure, type GitContext } from "./git-context";
-import { badConfigVariable, configLines, type ConfigLine } from "./git-refs";
+import { badConfigVariable, configKey, configLines, type ConfigLine } from "./git-refs";
 
 /**
  * A compiled `--format` layout: literal bytes and the placeholders `%H`, `%h` and `%s`, encoded
@@ -60,6 +59,39 @@ const BUILTIN_FORMATS: readonly NamedFormat[] = [
     layout: { kind: "user", text: "%C(auto)%h (%s, %ad)", terminator: true },
   });
 
+/** The settings `git log` takes from the config; see `logConfig`. */
+export interface LogConfig {
+  readonly abbrevCommit: boolean;
+  /** `i18n.logOutputEncoding`, else `i18n.commitEncoding`, else UTF-8. */
+  readonly encoding: string;
+}
+
+/**
+ * Native reads the config in one pass, in file order, before any option, so the first bad
+ * assignment exits 128 even when a later one is valid: `core.abbrev` out of range even when
+ * nothing abbreviates, `log.abbrevCommit` not a boolean, or either encoding without a value.
+ */
+export async function logConfig(context: GitContext): Promise<LogConfig> {
+  let abbrevCommit = false;
+  const encodings = new Map<string, string>();
+  for (const entry of await configLines(context)) {
+    const key = configKey(entry);
+    if (key === "core.abbrev") await abbrevValue(context, entry);
+    if (key === "log.abbrevcommit") abbrevCommit = configBool(key, String(entry.value));
+    if (key === "i18n.logoutputencoding" || key === "i18n.commitencoding")
+      encodings.set(key, await configString(context, key, entry));
+  }
+  const encoding =
+    encodings.get("i18n.logoutputencoding") ?? encodings.get("i18n.commitencoding") ?? "UTF-8";
+  return { abbrevCommit, encoding };
+}
+
+/** Native `git_config_string`, which refuses a key written without `=`. */
+async function configString(context: GitContext, key: string, { value, line }: ConfigLine) {
+  if (typeof value === "string") return value;
+  return badConfigVariable(context, key, line, `missing value for '${key}'`);
+}
+
 /**
  * The layout `git log` prints with, as native's option parser reaches it: `log.abbrevCommit`
  * first, then each `--pretty=` and `--format=` value through `get_commit_format` in order, so an
@@ -72,8 +104,9 @@ const BUILTIN_FORMATS: readonly NamedFormat[] = [
 export async function logFormat(
   context: GitContext,
   args: readonly string[],
+  config: LogConfig,
 ): Promise<LogFormat | MediumLayout> {
-  let abbrevCommit = await defaultAbbrevCommit(context);
+  let abbrevCommit = config.abbrevCommit;
   let layout = MEDIUM;
   let named: Promise<readonly NamedFormat[]> | undefined;
   const formats = () => (named ??= namedFormats(context));
@@ -92,11 +125,6 @@ export async function logFormat(
   return compile(layout, abbrevCommit);
 }
 
-/** Native `git_log_config`'s `log.abbrevCommit`, a boolean read before any option. */
-async function defaultAbbrevCommit(context: GitContext) {
-  const values: unknown[] = await git.getConfigAll({ ...context, path: "log.abbrevCommit" });
-  return values.reduce<boolean>((_, value) => configBool("log.abbrevcommit", String(value)), false);
-}
 
 /** Native `get_commit_format` for one value. */
 async function commitFormat(value: string, formats: () => Promise<readonly NamedFormat[]>) {
@@ -268,16 +296,12 @@ export async function renderLog(
 }
 
 /**
- * Native re-encodes log output to `i18n.logOutputEncoding`, else `i18n.commitEncoding`, else
- * UTF-8; an empty name turns a built-in layout's conversion off, while a user format still
- * converts the message to UTF-8. Waffle writes UTF-8 only, and refuses another output encoding
- * before `log` prints anything, whatever the layout.
+ * Native re-encodes log output to the configured encoding (see `LogConfig`); an empty name turns
+ * a built-in layout's conversion off, while a user format still converts the message to UTF-8.
+ * Waffle writes UTF-8 only, and refuses another output encoding before `log` prints anything,
+ * whatever the layout.
  */
-export async function logOutputEncoding(context: GitContext) {
-  const configured =
-    (await git.getConfig({ ...context, path: "i18n.logOutputEncoding" })) ??
-    (await git.getConfig({ ...context, path: "i18n.commitEncoding" }));
-  const name = configured === undefined ? "UTF-8" : String(configured);
+export function logOutputEncoding(name: string) {
   if (name === "" || isUtf8(name)) return name;
   throw new GitFailure("Waffle writes log output only in UTF-8", 129);
 }
@@ -315,18 +339,19 @@ const LATIN1_NAMES = new Set([
 
 /**
  * The commit buffer native `repo_logmsg_reencode` gives the formatter. It finds the `encoding`
- * header in the buffer as a C string, up to the first NUL. When that names another encoding than
- * the output's, the C string is converted whole, so the result ends at that NUL; otherwise the
- * buffer is used as it is. Waffle converts only from ISO-8859-1, and refuses any other encoding
- * with exit 128 rather than print bytes native would have converted.
+ * header in the buffer as a C string, up to the first NUL. Without that header, in the output's
+ * encoding, the buffer is used as it is. Otherwise native converts the C string, or copies it to
+ * rewrite the header, so the result ends at that NUL. Waffle converts only from ISO-8859-1, and
+ * refuses any other encoding with exit 128 rather than print bytes native would have converted.
  */
 function logMessage(commit: WalkedCommit, output: string) {
   const bytes = (commit as { readonly bytes?: Uint8Array }).bytes;
   if (!bytes) throw new Error(`the walk did not keep the bytes of commit ${commit.oid}`);
   if (output === "") return bytes;
   const string = cString(bytes);
-  const encoding = headerValue(string, "encoding") ?? "UTF-8";
-  if (sameEncoding(encoding, output)) return bytes;
+  const header = headerValue(string, "encoding");
+  const encoding = header ?? "UTF-8";
+  if (sameEncoding(encoding, output)) return header === undefined ? bytes : string;
   if (LATIN1_NAMES.has(encoding.toLowerCase())) return encoder.encode(latin1(string));
   throw new GitFailure(
     `Waffle cannot convert commit ${commit.oid} from encoding '${encoding}' to UTF-8`,

@@ -44,6 +44,7 @@
       "Read several config section headers and a variable on one line, and keep the header when writing or removing the variable",
       "Remove a config section by line, from a line whose first header matches, as native does",
       "Keep form feed and vertical tab in config values, as Git's isspace does",
+      "Join a config value continued with a backslash before a newline into one entry holding its lines",
       "Write a symbolic ref's target without trimming it",
       "Read loose refs as native parse_loose_ref_contents does: ASCII whitespace, ref: with optional space, NUL-ended targets, either-case IDs with trailing metadata",
       "Follow a symbolic ref's target by its exact ref name, and treat other loose contents as broken",

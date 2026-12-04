@@ -880,7 +880,51 @@ const VARIABLE_LINE_REGEX = /^([A-Za-z][A-Za-z0-9-]*)(?:[ \\t]*=(.*))?$/s;`,
     return [name, parseValue(rawValue)]`,
     patched: `    const [name, rawValue] = matches.slice(1);
     // Waffle: a name with no '=' is valueless, which reads as boolean true, not the string.
-    return [name, rawValue === undefined ? true : parseValue(rawValue)]`,
+    // The third element says whether the value continues on the next line.
+    if (rawValue === undefined) return [name, true, false]
+    return [name, parseValue(rawValue), continues(rawValue)]`,
+  },
+  {
+    // The helpers for continued values; see the config reader's line hunk.
+    pristine: `const ESCAPED_CHARS = new Map([`,
+    patched: `// Waffle: whether a value ends in a backslash that is neither escaped nor in a comment,
+// which native parse_value reads as a continuation onto the next line.
+const continues = rawValue => {
+  let inQuotes = false;
+  for (let i = 0; i < rawValue.length; i++) {
+    const c = rawValue[i];
+    if (c === '\\\\') {
+      if (i === rawValue.length - 1) return true
+      i++;
+    } else if (c === '"') {
+      inQuotes = !inQuotes;
+    } else if (!inQuotes && (c === '#' || c === ';')) {
+      return false
+    }
+  }
+  return false
+};
+
+// Waffle: whether a trimmed line holds a variable whose value continues.
+const continuedValue = text => {
+  const section = extractSectionLine(text);
+  const variable = section ? section[2] : extractVariableLine(text);
+  return variable != null && variable[2]
+};
+
+// Waffle: the line at lines[index] joined with the lines its value continues onto, trimmed of
+// ASCII whitespace, and the number of lines it takes. A continuation at the end of the file
+// ends the value, as native's reader returns a newline there.
+const logicalLine = (lines, index, first) => {
+  const trim = text => text.replace(/^[\\t\\r ]+|[\\t\\r ]+$/g, '');
+  let count = 1;
+  for (let text = trim(first); ; count++) {
+    if (!continuedValue(text)) return { text, count }
+    text = trim(text.slice(0, -1) + (lines[index + count] ?? ''));
+  }
+};
+
+const ESCAPED_CHARS = new Map([`,
   },
   {
     // The symbolic-ref writer trimmed its target with `String#trim`, which strips U+2028 and
@@ -981,18 +1025,46 @@ const VARIABLE_LINE_REGEX = /^([A-Za-z][A-Za-z0-9-]*)(?:[ \\t]*=(.*))?$/s;`,
     // only Git's ASCII `isspace` around names and values. `String#trim` also hid a leading
     // UTF-8 BOM, which native skips; once the trim was ASCII-only, a BOM before the first
     // section hid that section, so the BOM is skipped explicitly. The line itself keeps it.
+    //
+    // Upstream also read every line alone, so a value ending in a backslash, such as
+    // `x = format:%H\` above `%s`, kept the backslash and the next line was read as a line of
+    // its own. Native `parse_value` reads a backslash before a newline as a continuation, inside
+    // quotes or not, but not in a comment. Such a value is one entry holding all its lines.
     pristine: `      ? text.split('\\n').map(line => {
           let name = null;
           let value = null;
 
           const trimmedLine = line.trim();`,
-    patched: `      ? text.split('\\n').map((line, index) => {
+    patched: `      ? text.split('\\n').map((line, index, lines) => {
           let name = null;
           let value = null;
 
+          // Waffle: a line the continued value above it took.
+          if (joined > 0) {
+            joined--;
+            return null
+          }
           // Waffle: skip a leading UTF-8 BOM, and trim only ASCII whitespace, as native Git does.
           const unmarked = index === 0 ? line.replace(/^\\uFEFF/, '') : line;
-          const trimmedLine = unmarked.replace(/^[\\t\\r ]+|[\\t\\r ]+$/g, '');`,
+          const logical = logicalLine(lines, index, unmarked);
+          joined = logical.count - 1;
+          line = lines.slice(index, index + logical.count).join('\\n');
+          const trimmedLine = logical.text;`,
+  },
+  {
+    pristine: `    let subsection = null;
+    this.parsedConfig = text`,
+    patched: `    let subsection = null;
+    // Waffle: how many lines after this one a continued value still holds.
+    let joined = 0;
+    this.parsedConfig = text`,
+  },
+  {
+    pristine: `        })
+      : [];`,
+    patched: `        })
+          .filter(Boolean)
+      : [];`,
   },
   {
     // The section header's comment used `.`, which stops at U+2028 and U+2029, so a header

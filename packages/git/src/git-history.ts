@@ -4,7 +4,7 @@ import { checkoutWorktree } from "./git-worktree";
 import { clearMerge } from "./git-merge";
 import { warn, withIndexLock } from "./git-index";
 import { requireRefNames, requireSafeNames } from "./git-names";
-import { logFormat, logOutputEncoding, renderLog } from "./git-log-format";
+import { logConfig, logFormat, logOutputEncoding, renderLog } from "./git-log-format";
 import {
   branchUpstreamConfig,
   checkFetchRefspecs,
@@ -76,6 +76,9 @@ async function commit(context: GitContext, message: string, allowEmpty: boolean)
 }
 
 export async function gitLog(context: GitContext, args: readonly string[]) {
+  // Native reads the config, then the options, before it looks at any revision.
+  const config = await logConfig(context);
+  const format = await logFormat(context, args, config);
   // A bare `--pretty` is the default layout and a bare `--format` is refused by `logFormat`;
   // neither takes the next argument.
   const parsed = options(
@@ -84,8 +87,7 @@ export async function gitLog(context: GitContext, args: readonly string[]) {
     ["--format", "--pretty", "-n", "--max-count"],
   );
   arity(parsed.paths, 0, 1);
-  const format = await logFormat(context, args);
-  const encoding = await logOutputEncoding(context);
+  const encoding = logOutputEncoding(config.encoding);
   const count = Number(
     parsed.named.get("-n") ?? parsed.named.get("--max-count") ?? Number.MAX_SAFE_INTEGER,
   );
