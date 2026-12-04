@@ -3,12 +3,18 @@
 //! Hyper's HTTP/1 server reserves a 16 KiB read buffer and an 8 KiB response buffer while it
 //! waits for a head, and its builder has no setting that shrinks either. A peer that opens a
 //! connection and sends part of a head would hold both. The relay instead buffers the head itself,
-//! growing by [`STEP`] as bytes arrive, until the head is complete, cannot parse, reaches the
-//! limit or the peer closes. [`Replay`] then hands Hyper the buffered bytes before the socket, so
-//! Hyper parses, routes and refuses (400, 431, a silent close at EOF) exactly as before.
+//! growing by [`STEP`] as bytes arrive, and hands Hyper the connection only once Hyper would act on
+//! what it has: a complete or malformed head, or a head at the limit. [`Replay`] gives Hyper the
+//! buffered bytes before the socket, so Hyper parses, routes and refuses (400, 431) as before.
 //!
-//! The parse uses Hyper's parser, `httparse`, with Hyper's defaults: the default parser config
-//! and Hyper's default of 100 headers. Both therefore agree on when a head is complete.
+//! The reader follows the order in which Hyper reads and parses, so both reach the same verdict on
+//! the same bytes. Hyper's first read takes up to [`FIRST_READ`] bytes and parses them in full.
+//! After a partial head, Hyper parses again only when newly read bytes hold a head terminator
+//! ([`ends`]). A malformed line in a later fragment therefore goes unnoticed until the blank line
+//! arrives, and a peer that closes first gets no reply. [`read`] does the same, and [`Replay`]
+//! hands Hyper the same first read. A peer that closes before Hyper would act is closed here,
+//! without a reply, as Hyper closed it. The parse uses Hyper's parser, `httparse`, with Hyper's
+//! defaults: the default parser config and 100 headers.
 
 use std::io;
 use std::pin::Pin;
@@ -19,29 +25,67 @@ use tokio::net::TcpStream;
 
 /// How much the head buffer grows per read. Most request heads fit in one step.
 pub const STEP: usize = 1024;
+/// The most Hyper's first read takes: its initial read size.
+pub const FIRST_READ: usize = 8192;
 /// Hyper's default header count limit.
 const MAX_HEADERS: usize = 100;
 
-/// Reads from `stream` until the bytes read hold a complete head, fail to parse, reach `limit`, or
-/// the peer closes, and returns them. Bytes after the head that arrived in the same read are
-/// included. Capacity grows by at most [`STEP`] and never past `limit`.
-pub async fn read(stream: &TcpStream, limit: usize) -> io::Result<Vec<u8>> {
-    let mut buffer = Vec::new();
+/// A head ready for Hyper: complete, malformed or at the limit, with any bytes that came after it.
+pub struct Head {
+    bytes: Vec<u8>,
+    /// How many of `bytes` Hyper's first read took.
+    first_read: usize,
+}
+
+/// Reads from `stream` until Hyper would act on the bytes read: a complete or malformed head, or a
+/// partial head that reaches `limit`. Returns `None` if the peer closes first. Capacity grows by at
+/// most [`STEP`] and never past `limit`.
+pub async fn read(stream: &TcpStream, limit: usize) -> io::Result<Option<Head>> {
+    let mut bytes = Vec::new();
+    let mut first_read = None;
     loop {
         stream.readable().await?;
-        if buffer.len() == buffer.capacity() {
-            buffer.reserve_exact(STEP.min(limit - buffer.len()));
+        let checked = bytes.len();
+        let cap = match first_read {
+            None => FIRST_READ.min(limit),
+            Some(_) => limit,
+        };
+        let open = fill(stream, &mut bytes, cap)?;
+        if bytes.len() == checked && open {
+            continue;
         }
-        match stream.try_read_buf(&mut buffer) {
-            Ok(0) => return Ok(buffer),
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
-            Err(error) => return Err(error),
+        if bytes.len() > checked {
+            let first = *first_read.get_or_insert(bytes.len());
+            // Hyper's first read parses in full; later reads parse only once a terminator arrives.
+            let decided = (first == bytes.len() || ends(&bytes, checked)) && !partial(&bytes);
+            if decided || bytes.len() >= limit {
+                return Ok(Some(Head {
+                    bytes,
+                    first_read: first,
+                }));
+            }
         }
-        if buffer.len() >= limit || !partial(&buffer) {
-            return Ok(buffer);
+        if !open {
+            return Ok(None);
         }
     }
+}
+
+/// Reads what the socket holds into `bytes`, up to `cap` bytes in all, growing by [`STEP`].
+/// Returns false once the peer has closed.
+fn fill(stream: &TcpStream, bytes: &mut Vec<u8>, cap: usize) -> io::Result<bool> {
+    while bytes.len() < cap {
+        if bytes.len() == bytes.capacity() {
+            bytes.reserve_exact(STEP.min(cap - bytes.len()));
+        }
+        match stream.try_read_buf(bytes) {
+            Ok(0) => return Ok(false),
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(true),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(true)
 }
 
 /// Whether `bytes` are the start of a request head that is not yet complete.
@@ -51,18 +95,35 @@ fn partial(bytes: &[u8]) -> bool {
     matches!(parsed, Ok(httparse::Status::Partial))
 }
 
-/// `io` with `prefix` read first. The prefix is freed once it has been read.
+/// Whether the bytes after `checked`, with the three before them, hold a head terminator: Hyper
+/// 1.13's `is_complete_fast` (`src/proto/h1/role.rs`). See `docs/bun-patches.md`.
+fn ends(bytes: &[u8], checked: usize) -> bool {
+    let bytes = &bytes[checked.saturating_sub(3)..];
+    bytes.iter().enumerate().any(|(index, &byte)| {
+        let rest = &bytes[index + 1..];
+        match byte {
+            b'\r' => rest.starts_with(b"\n\r\n"),
+            b'\n' => rest.starts_with(b"\n") || rest.starts_with(b"\r\n"),
+            _ => false,
+        }
+    })
+}
+
+/// `io` with a head's bytes read first. The first read returns no more than Hyper's first read took
+/// from the socket. The bytes are freed once they have been read.
 pub struct Replay<T> {
     prefix: Vec<u8>,
     offset: usize,
+    first_read: usize,
     io: T,
 }
 
 impl<T> Replay<T> {
-    pub fn new(prefix: Vec<u8>, io: T) -> Replay<T> {
+    pub fn new(head: Head, io: T) -> Replay<T> {
         Replay {
-            prefix,
+            prefix: head.bytes,
             offset: 0,
+            first_read: head.first_read,
             io,
         }
     }
@@ -79,7 +140,10 @@ impl<T: AsyncRead + Unpin> AsyncRead for Replay<T> {
         if rest.is_empty() {
             return Pin::new(&mut this.io).poll_read(cx, buf);
         }
-        let count = rest.len().min(buf.remaining());
+        let mut count = rest.len().min(buf.remaining());
+        if this.offset < this.first_read {
+            count = count.min(this.first_read - this.offset);
+        }
         buf.put_slice(&rest[..count]);
         this.offset += count;
         if this.offset == this.prefix.len() {
@@ -155,48 +219,94 @@ mod tests {
         assert!(!partial(&head));
     }
 
-    #[tokio::test]
-    async fn a_trickled_head_and_its_trailing_bytes_are_read_in_steps() {
+    #[test]
+    fn the_terminator_scan_matches_hyper() {
+        assert!(ends(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n", 20));
+        assert!(ends(b"GET / HTTP/1.1\nHost: a\n\n", 20));
+        assert!(ends(b"GET / HTTP/1.1\nHost: a\n\r\n", 20));
+        // A terminator split by the previous check is still found.
+        assert!(ends(b"GET / HTTP/1.1\r\nHost: a\r\n\r\n", 26));
+        assert!(!ends(b"GET / HTTP/1.1\r\nHost: a\r\nX: b", 20));
+        // Bytes more than three before the previous check are not scanned again.
+        assert!(!ends(b"\r\n\r\nGET / HTTP/1.1\r\n", 8));
+    }
+
+    /// Sends `fragments` with a pause after each, then closes if `close`, and returns the read.
+    async fn fragmented(fragments: &[&[u8]], close: bool) -> Option<Head> {
         let (mut client, server) = pair().await;
-        let head = format!("GET / HTTP/1.1\r\nX-Fill: {}\r\n\r\n", "a".repeat(3000));
         let sending = async {
-            for chunk in head.as_bytes().chunks(700) {
-                client.write_all(chunk).await.unwrap();
-                tokio::task::yield_now().await;
+            for fragment in fragments {
+                client.write_all(fragment).await.unwrap();
+                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
             }
-            client.write_all(b"tail").await.unwrap();
+            if close {
+                client.shutdown().await.unwrap();
+            }
         };
         let (read, ()) = tokio::join!(read(&server, 16 * 1024), sending);
-        let read = read.unwrap();
-        assert!(read.starts_with(head.as_bytes()));
-        assert!(read.capacity() <= read.len() + STEP);
+        read.unwrap()
     }
 
     #[tokio::test]
-    async fn the_read_stops_at_the_limit_and_at_eof() {
+    async fn a_malformed_line_in_a_later_fragment_waits_for_the_blank_line() {
+        let start: &[u8] = b"GET / HTTP/1.1\r\nHost: a\r\n";
+        let malformed: &[u8] = b"Bad Header: x\r\n";
+        assert!(fragmented(&[start, malformed], true).await.is_none());
+        let head = fragmented(&[start, malformed, b"\r\n"], false)
+            .await
+            .unwrap();
+        assert_eq!(head.first_read, start.len());
+        assert!(head.bytes.ends_with(b"x\r\n\r\n"));
+    }
+
+    #[tokio::test]
+    async fn a_malformed_first_read_is_handed_over_at_once() {
+        let first: &[u8] = b"GET / HTTP/1.1\r\nBad Header: x\r\n";
+        let head = fragmented(&[first], false).await.unwrap();
+        assert_eq!(
+            (head.bytes.as_slice(), head.first_read),
+            (first, first.len())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_trickled_head_and_its_trailing_bytes_are_read_in_steps() {
+        let head = format!("GET / HTTP/1.1\r\nX-Fill: {}\r\n\r\n", "a".repeat(3000));
+        let mut fragments: Vec<&[u8]> = head.as_bytes().chunks(700).collect();
+        fragments.push(b"tail");
+        let read = fragmented(&fragments, false).await.unwrap();
+        assert!(read.bytes.starts_with(head.as_bytes()));
+        assert!(read.bytes.capacity() <= read.bytes.len() + STEP);
+        assert!(read.first_read < head.len());
+    }
+
+    #[tokio::test]
+    async fn the_read_stops_at_the_limit_and_closes_at_eof() {
         let (mut client, server) = pair().await;
         client.write_all(&[b'a'; 5000]).await.unwrap();
-        let read = read(&server, 4096).await.unwrap();
-        assert_eq!((read.len(), read.capacity()), (4096, 4096));
+        let head = read(&server, 4096).await.unwrap().unwrap();
+        assert_eq!((head.bytes.len(), head.bytes.capacity()), (4096, 4096));
 
-        let (mut client, server) = pair().await;
-        client.write_all(b"GET / HT").await.unwrap();
-        client.shutdown().await.unwrap();
-        assert_eq!(super::read(&server, 4096).await.unwrap(), b"GET / HT");
+        assert!(fragmented(&[b"GET / HT"], true).await.is_none());
+        assert!(fragmented(&[], true).await.is_none());
     }
 
     #[tokio::test]
-    async fn replay_reads_the_prefix_then_the_stream() {
+    async fn replay_reads_the_first_read_then_the_rest_then_the_stream() {
         let (mut client, server) = pair().await;
-        let mut replay = Replay::new(b"head|".to_vec(), server);
+        let head = Head {
+            bytes: b"head|".to_vec(),
+            first_read: 2,
+        };
+        let mut replay = Replay::new(head, server);
         client.write_all(b"socket").await.unwrap();
         client.shutdown().await.unwrap();
-        let mut first = [0; 3];
-        replay.read_exact(&mut first).await.unwrap();
-        assert_eq!(&first, b"hea");
+        let mut first = [0; 4];
+        assert_eq!(replay.read(&mut first).await.unwrap(), 2);
+        assert_eq!(&first[..2], b"he");
         let mut rest = Vec::new();
         replay.read_to_end(&mut rest).await.unwrap();
-        assert_eq!(rest, b"d|socket");
+        assert_eq!(rest, b"ad|socket");
         assert_eq!(replay.prefix.capacity(), 0);
         replay.write_all(b"reply").await.unwrap();
     }

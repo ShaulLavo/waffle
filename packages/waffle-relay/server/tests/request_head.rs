@@ -16,6 +16,8 @@ use waffle_relay_server::server::{self, MAX_HEAD_BYTES};
 
 const HANG_CAP: Duration = Duration::from_secs(20);
 const ORIGIN: &str = "https://app.example";
+/// A pause between fragments, so the relay reads each one on its own.
+const PAUSE: Duration = Duration::from_millis(30);
 
 struct Relay {
     address: SocketAddr,
@@ -134,6 +136,33 @@ async fn a_malformed_head_is_refused_with_400() {
     relay.stop().await;
 }
 
+/// Like Hyper, the relay parses a fragment after the first only once it holds a blank line. A
+/// malformed header in a later fragment, then EOF, closes without a reply; the same header followed
+/// by the blank line gets 400. A malformed first read gets 400 even when EOF follows it.
+#[tokio::test]
+async fn a_malformed_later_fragment_is_judged_only_at_the_blank_line() {
+    let relay = Relay::start(5000).await;
+    let cases: [(&[u8], &[u8]); 2] = [(b"", b""), (b"\r\n", b"HTTP/1.1 400 Bad Request")];
+    for (end, expected) in cases {
+        let mut client = send(&relay, b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n").await;
+        tokio::time::sleep(PAUSE).await;
+        client.write_all(b"Bad Header: x\r\n").await.unwrap();
+        tokio::time::sleep(PAUSE).await;
+        client.write_all(end).await.unwrap();
+        if end.is_empty() {
+            client.shutdown().await.unwrap();
+        }
+        assert_eq!(status_line(&reply(&mut client).await), expected);
+    }
+    let mut client = send(&relay, b"GET /healthz HTTP/1.1\r\nBad Header: x\r\n").await;
+    client.shutdown().await.unwrap();
+    assert_eq!(
+        status_line(&reply(&mut client).await),
+        b"HTTP/1.1 400 Bad Request"
+    );
+    relay.stop().await;
+}
+
 #[tokio::test]
 async fn a_head_cut_off_by_eof_closes_without_a_reply() {
     let relay = Relay::start(5000).await;
@@ -164,7 +193,7 @@ async fn an_upgrade_receives_the_bytes_sent_with_its_head() {
     );
     let (start, end) = head.as_bytes().split_at(40);
     let mut client = send(&relay, start).await;
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    tokio::time::sleep(PAUSE).await;
     // A masked text frame holding `{}`, with a zero mask.
     let mut rest = end.to_vec();
     rest.extend([0x81, 0x82, 0, 0, 0, 0, b'{', b'}']);
