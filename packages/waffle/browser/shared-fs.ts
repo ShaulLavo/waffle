@@ -420,6 +420,8 @@ export class SharedFilesystem {
   private readonly rootRevocation = allocateSharedControl(4);
   private readonly ownerEpoch = 1;
   private readonly readyPromise: Promise<void>;
+  /** Settles a startup the kernel never answered, once disposal is done waiting on it. */
+  private readonly abandonStartup: (reason: Error) => void;
   /** The page's OPFS I/O Worker, kept only while the named root's disk uses it. */
   private readonly opfsIo: PageOpfsIo | undefined;
   private readonly kernelWorker: Worker;
@@ -537,7 +539,9 @@ export class SharedFilesystem {
       unmount: (id, unmountOptions) => this.admit(() => client.mounts.unmount(id, unmountOptions)),
     };
     this.startupStep(() => onStartupStage?.("opening"));
-    this.readyPromise = ready.then(
+    const abandoned = Promise.withResolvers<never>();
+    this.abandonStartup = abandoned.reject;
+    this.readyPromise = Promise.race([ready, abandoned.promise]).then(
       ({ rootBackend }) => {
         if (opfsIo && rootBackend !== "opfs") attemptStop(opfsIo.stop);
         if (rootBackend) this.descriptor = getVfsDescriptor(rootBackend);
@@ -556,7 +560,8 @@ export class SharedFilesystem {
         this.fatal = mapped;
         // A disposal in flight is awaiting the kernel's answer; it stops the Workers itself.
         if (!this.disposed) attemptStop(() => this.stopWorkers());
-        this.transitionState({ status: "failed", error: mapped });
+        if (this._state.status !== "disposed")
+          this.transitionState({ status: "failed", error: mapped });
         onStartupStage?.("failed", mapped);
         throw mapped;
       },
@@ -1030,6 +1035,8 @@ export class SharedFilesystem {
       try {
         this.stopWorkers();
       } finally {
+        // A disposal that stopped waiting on the kernel leaves no one to settle its startup.
+        this.abandonStartup(new Error("Filesystem was disposed before its startup settled"));
         this.transitionState({ status: "disposed" });
       }
     }
@@ -1073,11 +1080,10 @@ export class SharedFilesystem {
    */
   private stopWorkers(): void {
     if (this.workersStopped) return;
-    try {
-      this.opfsIo?.stop();
-    } finally {
-      this.stopKernel();
-    }
+    // A failed OPFS stop leaves the kernel, and the workspace lock it holds, alive (#911): the
+    // I/O Worker may still hold the workspace's handles.
+    this.opfsIo?.stop();
+    this.stopKernel();
     // Only once both stopped: `stopped` is the runtime's proof that nothing here maps a lane.
     this.workersStopped = true;
   }

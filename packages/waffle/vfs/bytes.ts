@@ -122,6 +122,12 @@ export function parseBytePath(raw: Uint8Array): ParsedBytePath {
   return { absolute, trailingSlash, components };
 }
 
+export function parseMountPath(raw: Uint8Array): ParsedBytePath {
+  const parsed = parseBytePath(raw);
+  if (!parsed.absolute) throw new VfsErrnoError(Errno.EINVAL, "Mount path must be absolute");
+  return parsed;
+}
+
 /** Join raw path components with '/' (leading '/' when absolute). */
 export function joinPathComponents(
   components: readonly Uint8Array[],
