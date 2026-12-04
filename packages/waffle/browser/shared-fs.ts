@@ -210,6 +210,8 @@ function deriveOpfsWorker(source: WorkerSource | undefined): PageOpfsIo | undefi
     retiring.removeEventListener("error", reportLoss);
     retiring.removeEventListener("messageerror", reportLoss);
     retiring.terminate();
+    // The kernel keeps a workspace lock past an unanswered close until this confirms the stop.
+    control.port1.postMessage("retired");
     control.port1.close();
   };
   const reportLoss = () => {

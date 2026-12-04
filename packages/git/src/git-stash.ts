@@ -11,7 +11,7 @@ import {
   text,
   type GitContext,
 } from "./git-context";
-import { smudgeEntries } from "./git-index";
+import { replaceIndex, smudgeEntries, withIndexLock } from "./git-index";
 import { requireNewPaths, requireSafeNames } from "./git-names";
 
 export async function gitStash(context: GitContext, args: readonly string[]) {
@@ -41,13 +41,15 @@ export async function gitStash(context: GitContext, args: readonly string[]) {
   const refIdx = stashIndex(parsed.paths[1]);
   if (op !== "push" && op !== "clear" && refIdx >= entries.length)
     throw new GitFailure("no stash entry found", 1);
-  if (op === "push") return push(context, parsed);
+  if (op === "push") return withIndexLock(context, () => push(context, parsed));
   if (op === "clear" || op === "drop") {
     await git.stash({ ...context, op, refIdx });
     return;
   }
-  await apply(context, entries[refIdx].oid, parsed.flags.has("--index"));
-  if (op === "pop") await git.stash({ ...context, op: "drop", refIdx });
+  return withIndexLock(context, async () => {
+    await apply(context, entries[refIdx].oid, parsed.flags.has("--index"));
+    if (op === "pop") await git.stash({ ...context, op: "drop", refIdx });
+  });
 }
 
 function stashIndex(value?: string) {
@@ -113,13 +115,15 @@ async function push(context: GitContext, parsed: ReturnType<typeof options>) {
     ? `On ${branch}: ${message}`
     : `WIP on ${branch}: ${head.slice(0, 7)} ${subject}`;
   // The snapshot rewrites or removes `.git/index` behind upstream's back, and upstream's index
-  // cache treats a removed index as unchanged, so it runs on a cache of its own.
-  // Restoring the index bytes gives it a new mtime, which ends every entry's racy window without
-  // smudging it. Smudge what the stash saves, so the reset compares those files by content, and
-  // so do it even when saving fails: otherwise status and a retried push would miss the edit.
+  // cache treats a removed index as unchanged, so it runs on a cache of its own that shares the
+  // command's index lock. Restoring the index bytes gives it a new mtime, which ends every
+  // entry's racy window without smudging it. Smudge what the stash saves, under the same lock, so
+  // the reset compares those files by content, and do it even when saving fails: otherwise
+  // status and a retried push would miss the edit.
   const saved = tracked.filter(([, head, work, stage]) => head !== work || head !== stage);
   try {
-    const oid = await snapshot({ ...context, cache: {} }, head, tracked, untracked, label);
+    const cache = { indexLock: context.cache.indexLock, heldFiles: context.cache.heldFiles };
+    const oid = await snapshot({ ...context, cache }, head, tracked, untracked, label);
     await saveEntry(context, oid, label);
   } finally {
     await smudgeEntries(context, new Set(saved.map(([path]) => path)));
@@ -160,8 +164,7 @@ async function snapshot(
       noUpdateBranch: true,
     });
   } finally {
-    if (original !== undefined) await context.fs.promises.writeFile(indexPath, original);
-    else if (await exists(context.fs, indexPath)) await context.fs.promises.unlink(indexPath);
+    await replaceIndex(context, original);
   }
 }
 

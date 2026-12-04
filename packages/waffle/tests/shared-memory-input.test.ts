@@ -28,9 +28,15 @@ test("only omission selects the default; recovered, null and foreign inputs are 
     import assert from "node:assert/strict";
     import {createRuntime} from ${url("../runtime.ts")};
     import {declareSharedMemoryPlatform} from ${url("../memory/index.ts")};
+    // Only Web Locks detection (the filesystem Worker's exit watch) may look, and finds none.
     Object.defineProperty(globalThis, "navigator", {
       configurable: true,
-      get() { throw new Error("shared-memory selection read navigator"); },
+      value: new Proxy({}, {
+        get(_, key) {
+          if (key === "locks") return undefined;
+          throw new Error("shared-memory selection read navigator");
+        },
+      }),
     });
     globalThis.Worker=class {
       onmessage;
