@@ -927,7 +927,8 @@ test.each(["before", "after"] as const)(
         await successor.dispose();
       }
       finishTakeover.open();
-      await loss.promise;
+      if (!(await settlesWithin(loss.promise)))
+        throw new Error("Timed out waiting for owner-loss notice");
       const lost = fs.host.failure;
       expect(lost).toBeInstanceOf(VfsOwnerLostError);
       expect(mountListOutcome(fs)).toBe(lost);
