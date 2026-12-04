@@ -1473,6 +1473,37 @@ async function packIndexObjects(fs, cache, filename) {
 ];
 
 /**
+ * Native merge-ort records the tree of a conflicted merge's result, conflict markers included,
+ * as `AUTO_MERGE`. Upstream builds that tree and drops it; the conflict error now carries it.
+ */
+const mergeStateHunks: SourceHunk[] = [
+  {
+    pristine: `    return new MergeConflictError(
+      unmergedFiles,
+      bothModified,
+      deleteByUs,
+      deleteByTheirs
+    )
+  }
+
+  return results.oid`,
+    patched: `    const error = new MergeConflictError(
+      unmergedFiles,
+      bothModified,
+      deleteByUs,
+      deleteByTheirs
+    );
+    // Waffle: the result's tree, conflict markers included, for native's AUTO_MERGE.
+    error.data.tree = results.oid;
+    return error
+  }
+
+  return results.oid`,
+    core: true,
+  },
+];
+
+/**
  * What `stash push` and every checkout need to leave the work tree as native Git does, and the
  * index entries Waffle refuses instead of misreading.
  */
@@ -1839,6 +1870,7 @@ const commitBytesHunks: SourceHunk[] = [
 ];
 const hunks = rawPathHunks.concat(
   racyHunks,
+  mergeStateHunks,
   checkoutParityHunks,
   historyHunks,
   looseObjectHunks,
