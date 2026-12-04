@@ -1188,28 +1188,61 @@ const replacingCallers: SourceHunk[] = (
 
 /**
  * Upstream's library `stash` apply (`applyTreeChanges`) writes the work tree before it stages
- * anything. A staged path that would be both a file and a directory, such as a stashed file `d`
- * over a staged `d/x`, is refused first, so the work tree and index stay as they were. Native
- * Git 2.56 keeps `d/x` staged, records `d~Stashed changes` at stage 3 and exits 1. The CLI's own
- * `stash apply` does not use this path. The managers entry bundles it too.
+ * anything. Like native `stash apply`, which holds `index.lock` from its first index read to its
+ * index write, it now takes the lock exclusively first, refuses every queued index change that
+ * would make a path both a file and a directory, deletions included, and only then writes the
+ * work tree and the index under the same lock. So a refusal, or a lock another Git command
+ * holds, leaves the work tree and index as they were, and no other command stages in between.
+ * Native Git 2.56 records a stashed file `d` over a staged `d/x` as a conflict at stage 3 and
+ * exits 1, which upstream's apply cannot. The CLI's own `stash apply` does not use this path.
+ * The managers entry bundles it too.
  */
 const stashApplyHunks: SourceHunk[] = [
   {
     pristine: `  // apply the changes to work dir
   await acquireLock(gitdir, async () => {
     for (const op of ops) {`,
-    patched: `  // Waffle: refuse a file/directory conflict in the index before the work tree changes. A
-  // deletion is queued without a stats key; a file the stash writes has one, null when absent.
-  const staged = stageUpdated.filter(update => 'stats' in update);
-  if (staged.length) {
-    await GitIndexManager.acquire({ fs, gitdir, cache: {} }, async index => {
-      for (const { filepath } of staged) index._replaceConflicts(filepath, false);
-    });
+    patched: `  // Waffle: hold index.lock from the check through the index write; see stashApplyHunks.
+  const promises = fs._original_unwrapped_fs.promises ?? fs._original_unwrapped_fs;
+  const indexLock = join(gitdir, 'index.lock');
+  try {
+    await promises.writeFile(indexLock, new Uint8Array(), { flag: 'wx' });
+  } catch (error) {
+    if (error?.code !== 'EEXIST') throw error
+    throw new Error(\`Unable to create '\${indexLock}': File exists. Another git process seems to be running in this repository; if not, remove the file and try again.\`)
   }
+  const indexCache = { indexLock: { held: true } };
+  try {
+  // Waffle: refuse a file/directory conflict in any queued index change before the work tree
+  // changes.
+  await GitIndexManager.acquire({ fs, gitdir, cache: indexCache }, async index => {
+    for (const { filepath } of stageUpdated) index._replaceConflicts(filepath, false);
+  });
 
   // apply the changes to work dir
   await acquireLock(gitdir, async () => {
     for (const op of ops) {`,
+  },
+  {
+    pristine: `  // update the stage
+  await GitIndexManager.acquire({ fs, gitdir, cache: {} }, async index => {
+    stageUpdated.forEach(({ filepath, stats, oid }) => {
+      index.insert({ filepath, stats, oid });
+    });
+  });
+}`,
+    patched: `  // update the stage
+  await GitIndexManager.acquire({ fs, gitdir, cache: indexCache }, async index => {
+    stageUpdated.forEach(({ filepath, stats, oid }) => {
+      index.insert({ filepath, stats, oid });
+    });
+  });
+  } finally {
+    // Waffle: give up the lock this apply took, after its last index write.
+    indexCache.indexLock.held = false;
+    await promises.unlink(indexLock).catch(() => {});
+  }
+}`,
   },
 ];
 
