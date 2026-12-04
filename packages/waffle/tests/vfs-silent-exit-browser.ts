@@ -209,9 +209,10 @@ async function retryHealth(
 }
 
 /**
- * An earlier client's exit lock is taken, and its `owner-lost` is still queued when the retry takes
- * over the shared Worker's port. That loss names the earlier lock, so the retry ignores it. The
- * kernel is already initialized, so the retry's `init` is refused, but it still serves.
+ * An earlier client's exit lock is taken after the retry took over the shared Worker's port, so
+ * the Worker's `owner-lost` for it reaches the retry. That loss names the earlier lock, so the
+ * retry ignores it. The kernel is already initialized, so the retry's `init` is refused, but it
+ * still serves.
  */
 async function retryIgnoresEarlierOwnerLost(): Promise<SilentExitReport> {
   const worker = new Worker("/silent-exit-fs-worker.js", { type: "module" });
@@ -220,14 +221,20 @@ async function retryIgnoresEarlierOwnerLost(): Promise<SilentExitReport> {
     await VfsWorkerHostClient.open({ mounts: [{ at: "/", type: "tmpfs" }] }, { worker });
     const { held = [] } = await navigator.locks.query();
     const name = held.find((lock) => (lock.name ?? "").startsWith(LOCK_PREFIX))?.name;
-    const retry = Promise.withResolvers<ReturnType<typeof VfsWorkerHostClient.create>>();
-    void navigator.locks.request(name ?? `${LOCK_PREFIX}missing`, { steal: true }, () => {
-      // Same task as the steal: the Worker's `owner-lost` arrives after the retry took the port.
-      const config = { mounts: [{ at: "/", type: "tmpfs" as const }] };
-      retry.resolve(VfsWorkerHostClient.create(config, { worker }));
-      return giveBack.promise;
+    const lost = Promise.withResolvers<void>();
+    worker.addEventListener("message", (event: MessageEvent) => {
+      const data = event.data as { type?: string; exitLock?: string };
+      if (data.type === "owner-lost" && data.exitLock === name) lost.resolve();
     });
-    return await retryHealth(await retry.promise, [name ? "taken" : "not held"]);
+    // The retry owns the port before the steal: a loss sent any time after reaches only it.
+    const retry = VfsWorkerHostClient.create({ mounts: [{ at: "/", type: "tmpfs" }] }, { worker });
+    void navigator.locks.request(
+      name ?? `${LOCK_PREFIX}missing`,
+      { steal: true },
+      () => giveBack.promise,
+    );
+    const loss = await outcome(lost.promise);
+    return await retryHealth(retry, [name && loss === "resolved" ? "taken" : `lost: ${loss}`]);
   } finally {
     giveBack.resolve();
     worker.terminate();
