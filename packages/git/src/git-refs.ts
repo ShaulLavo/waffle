@@ -1,7 +1,13 @@
 /// <reference path="./isomorphic-git-patched.d.ts" />
 import * as git from "#isomorphic-git";
-import { checkRefnameFormat, readLooseRef, readPackedRefs, type PackedRefs } from "#isomorphic-git";
-import { GitConfigManager, GitShallowManager } from "#isomorphic-git/managers";
+import {
+  checkRefnameFormat,
+  GitConfigManager,
+  readLooseRef,
+  readPackedRefs,
+  type PackedRefs,
+} from "#isomorphic-git";
+import { GitShallowManager } from "#isomorphic-git/managers";
 import { FileSystem } from "#isomorphic-git/models";
 import { GitFailure, type GitContext } from "./git-context";
 import { createHeld, warn, withLockFile } from "./git-index";
