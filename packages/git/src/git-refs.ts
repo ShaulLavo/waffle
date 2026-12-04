@@ -482,7 +482,11 @@ export interface RefLock {
   /** Store `value` unless the ref already holds it, read through a link, as native
    * `lock_ref_for_update` skips an update to the value a ref has. */
   update(value: string): Promise<void>;
-  /** Write `contents` to the lock and rename it over the ref, as native `commit_ref` does. */
+  /** Write `contents` to the lock, as native `write_ref_to_lockfile` prepares an update. */
+  write(contents: string): Promise<void>;
+  /** Rename the written lock over the ref, as native `commit_ref` does. */
+  rename(): Promise<void>;
+  /** `write`, then `rename`. */
   commit(contents: string): Promise<void>;
   /** Remove the lock unless it was committed. */
   release(): Promise<void>;
@@ -512,12 +516,18 @@ export async function lockRef(
     held = false;
     context.cache.heldFiles?.delete(lock);
   };
-  const commit = async (contents: string) => {
-    await context.fs.promises.writeFile(lock, contents);
+  const write = (contents: string) => context.fs.promises.writeFile(lock, contents);
+  const rename = async () => {
     await context.fs.promises.rename(lock, path);
     give();
   };
+  const commit = async (contents: string) => {
+    await write(contents);
+    await rename();
+  };
   return {
+    write,
+    rename,
     commit,
     async update(value) {
       if ((await currentValue(path)) !== value) await commit(`${value}\n`);
@@ -581,12 +591,54 @@ export async function recordOrigHead(context: GitContext, head: string) {
 }
 
 /**
- * Native `refs_delete_ref` with an expected old value: under `<name>.lock`, remove `name` only
- * while it still holds `oid`, so a value another command stored since stays.
+ * Native `refs_delete_ref` with `REF_NO_DEREF` for a pseudoref, as the merge and sequencer
+ * cleanups run it: under `<name>.lock`, remove `name` itself, a link included, and only while it
+ * still holds `oid` when one is given, so a value another command stored since stays. A lock
+ * another command holds is only reported, as those callers report it, and both the ref and the
+ * lock stay. Whether this removed the ref.
  */
-export async function deletePseudoref(context: GitContext, name: string, oid: string) {
+export async function deletePseudoref(context: GitContext, name: string, oid?: string) {
   const path = `${context.gitdir}/${name}`;
-  await withRefLock(context, name, async () => {
-    if ((await exactRef(context, name)) === oid) await unlinkIfPresent(context, path);
-  });
+  try {
+    return await withRefLock(context, name, async () => {
+      if (oid !== undefined && (await exactRef(context, name)) !== oid) return false;
+      // Like native's unchecked unlink, a file that cannot be removed stays.
+      return context.fs.promises.unlink(path).then(
+        () => true,
+        () => false,
+      );
+    });
+  } catch (error) {
+    if (!(error instanceof RefLockFailure)) throw error;
+    await warn(context, `error: ${error.text}\n`);
+    return false;
+  }
+}
+
+/**
+ * Whether another command holds `name`'s lock, reported as native reports a delete it could not
+ * lock. The lock this takes to find out is released at once.
+ */
+export async function refLocked(context: GitContext, name: string) {
+  try {
+    await withRefLock(context, name, async () => undefined);
+    return false;
+  } catch (error) {
+    if (!(error instanceof RefLockFailure)) throw error;
+    await warn(context, `error: ${error.text}\n`);
+    return true;
+  }
+}
+
+/**
+ * Delete `ref` as `deleteRef` does, for a caller that already holds `<ref>.lock`: the loose ref,
+ * its packed entry under `packed-refs.lock`, and its reflog.
+ */
+export async function deleteHeldRef(context: GitContext, ref: string) {
+  try {
+    await refStep(ref, () => deleteLocked(context, ref, `${context.gitdir}/${ref}`));
+  } catch (error) {
+    throw error instanceof RefsUnreadable ? error.cause : error;
+  }
+  await removeEmptyParents(context, "", ref);
 }

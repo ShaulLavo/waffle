@@ -286,6 +286,14 @@ function commentStringSet(dir: string) {
   diverged(dir)("config", "core.commentString", "//");
 }
 
+/** `diverged` with each `core.<key>` comment setting written in order. */
+function commentSettings(...settings: [string, string][]) {
+  return (dir: string) => {
+    const git = diverged(dir);
+    for (const [key, value] of settings) git("config", `core.${key}`, value);
+  };
+}
+
 /** A cherry-pick of `side` then `ahead` stopped and resolved, with a file at `.git/sequencer`. */
 function sequencerFile(dir: string) {
   picking("picked\n", "side", "ahead")(dir);
@@ -330,6 +338,7 @@ const STATE_FILES = [
   "AUTO_MERGE.lock",
   "ORIG_HEAD.lock",
   "MERGE_AUTOSTASH.lock",
+  "CHERRY_PICK_HEAD.lock",
   "refs/stash.lock",
 ];
 
@@ -613,6 +622,24 @@ const cases: [string, (dir: string) => void, string[][]][] = [
   ["ORIG_HEAD locked by another command during a stash", locked("ORIG_HEAD", edited), [["stash", "push"]]],
   ["a merge with core.commentString set", commentStringSet, [["merge", "side"]]],
   ["a resolved cherry-pick with a file at .git/sequencer", sequencerFile, [["commit", "-q", "-m", "picked"]]],
+  [
+    "MERGE_AUTOSTASH locked by another command",
+    locked("MERGE_AUTOSTASH", autostashed),
+    [["merge", "--abort"], ["merge", "--quit"]],
+  ],
+  [
+    "CHERRY_PICK_HEAD locked by another command at the pick's commit",
+    locked("CHERRY_PICK_HEAD", picking("picked\n", "side")),
+    [["commit", "-q", "-m", "picked"]],
+  ],
+  [
+    "CHERRY_PICK_HEAD locked by another command at a checkout",
+    locked("CHERRY_PICK_HEAD", leftBehind("CHERRY_PICK_HEAD", "<main>\n")),
+    [["checkout", "twin"]],
+  ],
+  ["core.commentChar set after core.commentString", commentSettings(["commentString", "//"], ["commentChar", ";"]), [["merge", "side"]]],
+  ["core.commentString set after core.commentChar", commentSettings(["commentChar", ";"], ["commentString", "//"]), [["merge", "side"]]],
+  ["an empty core.commentString", commentSettings(["commentString", ""]), [["merge", "side"], ["merge", "--quit"]]],
 ];
 
 /**
@@ -846,6 +873,12 @@ test("merge --quit that cannot grow the stash reflog keeps it whole, as native G
     const before = stashRecord(ours);
     const autostash = readFileSync(join(ours, ".git/MERGE_AUTOSTASH"), "utf8");
     const actual = await waffleIn(ours, limited)("merge", "--quit");
+    assert.equal(actual.status, 0, actual.stderr);
+    assert.deepEqual(notices(actual.stderr), [`error: cannot store ${autostash.trim()}`, ""]);
+    assert.deepEqual(stashRecord(ours), before);
+    assert.equal(readFileSync(join(ours, ".git/MERGE_AUTOSTASH"), "utf8"), autostash);
+    // Native runs under `prlimit --fsize` where the host has it.
+    if (spawnSync("prlimit", ["--version"]).status !== 0) return;
     const expected = spawnSync("sh", ["-c", `trap '' XFSZ; exec prlimit --fsize=${limit} git merge --quit`], {
       cwd: theirs,
       env: environment,
@@ -853,9 +886,7 @@ test("merge --quit that cannot grow the stash reflog keeps it whole, as native G
     });
     assert.equal(actual.status, expected.status, actual.stderr);
     assert.deepEqual(notices(actual.stderr), notices(expected.stderr));
-    assert.deepEqual(stashRecord(ours), before);
     assert.deepEqual(stashRecord(theirs), before);
-    assert.equal(readFileSync(join(ours, ".git/MERGE_AUTOSTASH"), "utf8"), autostash);
     assert.equal(existsSync(join(theirs, ".git/MERGE_AUTOSTASH")), false);
     const { files: ourFiles, ...ourState } = state(ours);
     const { files: nativeFiles, ...nativeState } = state(theirs);
@@ -941,6 +972,108 @@ test("merge --abort keeps a MERGE_AUTOSTASH another command stored meanwhile, as
     assert.equal(readFileSync(join(ours, ".git/MERGE_AUTOSTASH"), "utf8"), `${other}\n`);
     assert.deepEqual(state(ours), state(theirs));
   }));
+
+/**
+ * A native `stash push` saves a stash the moment Waffle's drop of the last entry releases
+ * `refs/stash.lock`. The drop deleted the ref and its reflog while it held the lock, so the new
+ * stash is kept, as when the two run one after the other.
+ */
+test("a stash saved right after the last entry is dropped stays, as native Git keeps it", () =>
+  inScratch(async (scratch) => {
+    const { ours, theirs } = copies(scratch, (dir) => {
+      const git = diverged(dir);
+      writeFileSync(join(dir, "f"), "stashed\n");
+      git("stash", "-q");
+      writeFileSync(join(dir, "f"), "edited\n");
+    });
+    let push: ReturnType<typeof spawnSync> | undefined;
+    const { promises } = nodeGitFilesystem;
+    const racing = {
+      ...nodeGitFilesystem,
+      promises: {
+        ...promises,
+        async unlink(path: string) {
+          await promises.unlink(path);
+          if (path.endsWith("/.git/refs/stash.lock") && !push)
+            push = spawnSync("git", ["stash", "push", "-q"], { cwd: ours, env: environment });
+        },
+      },
+    };
+    const drop = await waffleIn(ours, racing)("stash", "drop");
+    assert.equal(drop.status, 0, drop.stderr);
+    assert.equal(push?.status, 0, String(push?.stderr));
+    const git = nativeIn(theirs);
+    git("stash", "drop", "-q");
+    git("stash", "push", "-q");
+    assert.deepEqual(state(ours), state(theirs));
+  }));
+
+/** `fs` with every non-empty write to `refs/stash.lock`, the ref's new value, failing ENOSPC. */
+function refWriteFails() {
+  const { promises } = nodeGitFilesystem;
+  return {
+    ...nodeGitFilesystem,
+    promises: {
+      ...promises,
+      async writeFile(path: string, data: Uint8Array | string, options?: { flag?: "wx" }) {
+        if (path.endsWith("/.git/refs/stash.lock") && data.length)
+          throw Object.assign(new Error(`ENOSPC: no space left on device, write '${path}'`), { code: "ENOSPC" });
+        return promises.writeFile(path, data, options);
+      },
+    },
+  };
+}
+
+/**
+ * Native writes the stash ref's new value to its lock before it touches the reflog, so a write
+ * that fails there publishes neither: `stash push` keeps the work tree and the stash list, and
+ * `stash drop` keeps every entry.
+ */
+for (const [setup, argv] of [
+  [edited, ["stash", "push"]],
+  [threeStashes, ["stash", "drop"]],
+  [threeStashes, ["stash", "drop", "stash@{1}"]],
+] as const)
+  test(`git ${argv.join(" ")} whose ref write fails changes neither the ref nor the stash reflog`, () =>
+    inScratch(async (scratch) => {
+      const { ours } = copies(scratch, setup);
+      const before = { record: stashRecord(ours), state: state(ours) };
+      const actual = await waffleIn(ours, refWriteFails())(...argv);
+      assert.notEqual(actual.status, 0);
+      assert.deepEqual({ record: stashRecord(ours), state: state(ours) }, before);
+    }));
+
+/** `stashWithStaged` stashed with an untracked `q` too (`stash -u`). */
+function stashWithUntracked(dir: string) {
+  const git = stashWithStaged(dir);
+  git("stash", "pop", "-q", "--index");
+  writeFileSync(join(dir, "q"), "q untracked\n");
+  git("stash", "-q", "-u");
+}
+
+/**
+ * Native's merge cannot take `AUTO_MERGE.lock`, so `stash apply` and `pop` fail with exit 128
+ * before the index is written: the stash's work tree is in place, its new file `n` untracked,
+ * its untracked `q` restored, and `pop` keeps the entry. Native prints `git status` on stdout,
+ * which Waffle does not, so stdout is compared only for `pop`'s last line.
+ */
+for (const [setup, argv] of [
+  [stashWithStaged, ["stash", "pop"]],
+  [stashWithStaged, ["stash", "apply"]],
+  [stashWithStaged, ["stash", "pop", "--index"]],
+  [stashWithUntracked, ["stash", "apply"]],
+] as const)
+  test(`git ${argv.join(" ")} with AUTO_MERGE locked leaves what native Git leaves${setup === stashWithUntracked ? ", with untracked files" : ""}`, () =>
+    inScratch(async (scratch) => {
+      const { ours, theirs } = copies(scratch, locked("AUTO_MERGE", (dir) => void setup(dir)));
+      const actual = await waffleIn(ours)(...argv);
+      const expected = spawnSync("git", argv, { cwd: theirs, env: environment, encoding: "utf8" });
+      assert.equal(actual.status, expected.status, actual.stderr);
+      assert.equal(actual.stderr.replaceAll(ours, "<repo>"), expected.stderr.replaceAll(theirs, "<repo>"));
+      const kept = "The stash entry is kept in case you need it again.\n";
+      assert.equal(actual.stdout.endsWith(kept), expected.stdout.endsWith(kept));
+      assert.deepEqual(state(ours), state(theirs));
+    }));
 
 type WaffleFiles = ReturnType<typeof createRuntime>["filesystem"];
 

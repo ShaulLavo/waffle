@@ -1,4 +1,6 @@
 import * as git from "#isomorphic-git";
+import { GitConfigManager } from "#isomorphic-git";
+import { FileSystem } from "#isomorphic-git/models";
 import {
   arity,
   clean,
@@ -17,12 +19,12 @@ import {
   commitOf,
   deletePseudoref,
   exactRef,
+  refLocked,
   lockRef,
   recordOrigHead,
   RefLockFailure,
   resolveRevision,
   shallowCommits,
-  withRefLock,
   writePseudoref,
   type RefLock,
 } from "./git-refs";
@@ -42,14 +44,7 @@ export async function removeMergeState(context: GitContext, saveAutostash = true
  * command holds is reported and the command goes on.
  */
 async function deleteAutoMerge(context: GitContext) {
-  const path = `${context.gitdir}/AUTO_MERGE`;
-  try {
-    const unlink = () => context.fs.promises.unlink(path).catch(() => undefined);
-    await withRefLock(context, "AUTO_MERGE", unlink);
-  } catch (error) {
-    if (!(error instanceof RefLockFailure)) throw error;
-    await stderr(context, `error: ${error.text}\n`);
-  }
+  await deletePseudoref(context, "AUTO_MERGE");
 }
 
 /**
@@ -83,8 +78,9 @@ const SEQUENCER_HEADS = [
 ] as const;
 
 /**
- * Native `sequencer_post_commit_cleanup`: remove a `CHERRY_PICK_HEAD` or `REVERT_HEAD` that
- * resolves, and `AUTO_MERGE`. When one was there and the sequencer's todo list is down to its
+ * Native `sequencer_post_commit_cleanup`: delete a `CHERRY_PICK_HEAD` or `REVERT_HEAD` that
+ * resolves, and `AUTO_MERGE`, each as a ref under its lock. A lock another command holds is
+ * reported, and the ref and the lock stay. When one was there and the sequencer's todo list is down to its
  * last line, the pick or revert just concluded was the last one, so `.git/sequencer` goes too.
  */
 async function sequencerCleanup(context: GitContext, verbose: boolean) {
@@ -92,7 +88,7 @@ async function sequencerCleanup(context: GitContext, verbose: boolean) {
   for (const [name, operation] of SEQUENCER_HEADS) {
     if ((await exactRef(context, name)) === undefined) continue;
     concluded = true;
-    if ((await removeFile(context, name)) && verbose)
+    if ((await deletePseudoref(context, name)) && verbose)
       await warn(context, `cancelling a ${operation} in progress`);
   }
   await deleteAutoMerge(context);
@@ -155,8 +151,8 @@ const AUTOSTASH = "MERGE_AUTOSTASH";
  * goes on; unlike native, which already deleted the ref, Waffle keeps `MERGE_AUTOSTASH`, so the
  * changes stay reachable.
  */
-async function applyOrSave(context: GitContext, oid: string, apply: boolean) {
-  if (!(await applyOrStore(context, oid, apply))) return;
+async function applyOrSave(context: GitContext, oid: string, apply: boolean, remove = true) {
+  if (!(await applyOrStore(context, oid, apply)) || !remove) return;
   await deletePseudoref(context, AUTOSTASH, oid);
 }
 
@@ -246,6 +242,7 @@ export async function gitMerge(context: GitContext, args: readonly string[]) {
   const parsed = options(args, FAST_FORWARD.concat("--abort", "--quit"), ["-m", "--message"]);
   // Native reads its config before it looks at any option, so a bad value stops every form.
   const advice = await resolveConflictAdvice(context);
+  const comment = await commentString(context);
   if (parsed.flags.has("--abort")) return abortMerge(context, args);
   // Native `--quit` forgets the merge and leaves the index and work tree alone.
   if (parsed.flags.has("--quit")) {
@@ -271,7 +268,7 @@ export async function gitMerge(context: GitContext, args: readonly string[]) {
     await recordHead(context, head);
     return removeMergeState(context);
   }
-  const merge = { parsed, target, ours, head, ancestor: bases.includes(head) };
+  const merge = { parsed, target, ours, head, ancestor: bases.includes(head), comment };
   return withIndexLock(context, () => mergeCommit(context, merge));
 }
 
@@ -295,9 +292,14 @@ interface Merge {
   readonly head: string;
   /** Whether HEAD is a merge base, so the merge can fast-forward. */
   readonly ancestor: boolean;
+  /** The prefix that comments `MERGE_MSG`'s conflict list. */
+  readonly comment: string;
 }
 
-async function mergeCommit(context: GitContext, { parsed, target, ours, head, ancestor }: Merge) {
+async function mergeCommit(
+  context: GitContext,
+  { parsed, target, ours, head, ancestor, comment }: Merge,
+) {
   const theirs = parsed.paths[0];
   await clean(context);
   const author = await identity(context, "AUTHOR");
@@ -339,6 +341,7 @@ async function mergeCommit(context: GitContext, { parsed, target, ours, head, an
       conflicts: error.data.filepaths,
       // The patched merge adds the result's tree; see scripts/patch-git-source.ts.
       tree: (error.data as typeof error.data & { readonly tree: string }).tree,
+      comment,
     });
     throw new GitFailure(error.message, 1);
   } finally {
@@ -382,11 +385,12 @@ async function writeMergeState(
     readonly noFastForward: boolean;
     readonly conflicts: readonly string[];
     readonly tree: string;
+    readonly comment: string;
   },
 ) {
   const write = (name: string, value: string) =>
     context.fs.promises.writeFile(`${context.gitdir}/${name}`, value);
-  const comment = await commentString(context);
+  const { comment } = state;
   const listed = state.conflicts
     .toSorted(byteOrder)
     .map((path) => commented(`\t${path}`, comment))
@@ -398,17 +402,38 @@ async function writeMergeState(
 }
 
 /**
- * Native's `comment_line_str`: `core.commentString` or `core.commentChar`, `#` when neither is
- * set, and `#` for `auto`, which only `commit` resolves to another character.
+ * Native's `comment_line_str`, which `git_default_core_config` reads before any command runs:
+ * the last `core.commentChar` or `core.commentString` in the config, `#` when neither is set,
+ * and `#` for `auto`, which only `commit` resolves to another character. An empty value is a
+ * bad config variable, which stops the command before it changes anything.
  */
 async function commentString(context: GitContext) {
-  const values = await Promise.all(
-    ["core.commentChar", "core.commentString"].map(
-      async (path): Promise<unknown[]> => git.getConfigAll({ ...context, path }),
-    ),
-  );
-  const value = values.flat().map(String).at(-1);
-  return value === undefined || value === "" || value.toLowerCase() === "auto" ? "#" : value;
+  const path = `${context.gitdir}/config`;
+  const fs = new FileSystem(context.fs);
+  const config = await GitConfigManager.get({ fs, gitdir: context.gitdir });
+  let comment = "#";
+  for (const [index, entry] of (config as unknown as ParsedConfig).parsedConfig.entries()) {
+    const key = `${entry.section}.${entry.name}`.toLowerCase();
+    if (key !== "core.commentchar" && key !== "core.commentstring") continue;
+    const value = String(entry.value ?? "");
+    if (value === "")
+      throw new GitFailure(
+        `error: ${key} must have at least one character\nfatal: bad config variable '${key}' in file '${shownPath(context, path)}' at line ${index + 1}\n`,
+        128,
+        true,
+      );
+    comment = value.toLowerCase() === "auto" ? "#" : value;
+  }
+  return comment;
+}
+
+/** Upstream's parsed config lines, in file order. */
+interface ParsedConfig {
+  readonly parsedConfig: readonly {
+    readonly section: string | null;
+    readonly name: string | null;
+    readonly value: unknown;
+  }[];
 }
 
 /**
@@ -449,11 +474,14 @@ async function abortMerge(context: GitContext, args: readonly string[]) {
   return withIndexLock(context, async () => {
     await requireSafeNames(context);
     const stash = await exactRef(context, AUTOSTASH);
+    // Native deletes `MERGE_AUTOSTASH` here. When another command holds its lock, native reports
+    // it, and the ref stays for the reset to save before the abort applies it.
+    const locked = stash !== undefined && (await refLocked(context, AUTOSTASH));
     await git.abortMerge(context);
     // `reset --merge` records where HEAD was, as every reset does, and only reports a lock.
     await recordOrigHead(context, await git.resolveRef({ ...context, ref: "HEAD" }));
-    await removeBranchState(context, false, false);
-    if (stash !== undefined) await applyOrSave(context, stash, true);
+    await removeBranchState(context, false, locked);
+    if (stash !== undefined) await applyOrSave(context, stash, true, !locked);
   });
 }
 
