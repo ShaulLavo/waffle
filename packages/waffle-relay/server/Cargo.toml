@@ -46,10 +46,9 @@ hickory-proto = { version = "0.26", default-features = false, features = ["std"]
 proptest = "1"
 tokio = { version = "1", features = ["test-util"] }
 
+# The pinned WebTransport decoder normalizes the CONNECT `:path` into a URL, so a server cannot
+# check the raw route. The vendored copy keeps the received bytes; see docs/bun-patches.md.
 [patch.crates-io]
-# Keep the HTTP/1 request and response buffers off idle connections. See docs/bun-patches.md.
-hyper = { path = "vendor/hyper" }
-# Keep the raw CONNECT `:path` alongside the normalized URL.
 web-transport-proto = { path = "vendor/web-transport-proto" }
 
 [profile.release]
