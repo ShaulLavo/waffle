@@ -19,7 +19,7 @@ import { gitDiff } from "./git-diff";
 import { gitMerge } from "./git-merge";
 import { requireNewPaths, requireSafeNames } from "./git-names";
 import { gitStash } from "./git-stash";
-import { conflictStatus, stagePaths } from "./git-index";
+import { conflictStatus, heldFiles, stagePaths, withIndexLock } from "./git-index";
 import { gitRevParse } from "./git-revision";
 
 export async function runGit(fs: GitFilesystem, invocation: GitInvocation): Promise<number> {
@@ -58,7 +58,7 @@ export async function runGit(fs: GitFilesystem, invocation: GitInvocation): Prom
       dir,
       gitdir: await findGitdir(fs, dir),
       invocation: { ...invocation, cwd },
-      cache: {},
+      cache: { heldFiles },
     };
     const status = await dispatch(context, command, args);
     return typeof status === "number" ? status : 0;
@@ -135,6 +135,10 @@ async function gitAdd(context: GitContext, args: readonly string[]) {
     specs.push(spec);
   }
   const force = flags.has("-f") || flags.has("--force");
+  return withIndexLock(context, () => addPaths(context, specs, update, force));
+}
+
+async function addPaths(context: GitContext, specs: string[], update: boolean, force: boolean) {
   await requireSafeNames(context);
   // Upstream's scan writes refreshed stats to the index; `add` may still refuse a new path.
   const rows = await git.statusMatrix({ ...context, ignored: force, refresh: false });

@@ -1,0 +1,5 @@
+---
+"@waffle-os/git": patch
+---
+
+Git now writes `.git/index` through `.git/index.lock`, as native Git does. `add`, `commit`, `checkout`, `switch`, `merge`, `merge --abort`, `stash push`, `stash apply` and `stash pop` take the lock before they read the index and hold it until they finish, so no other Git command can write the index between their writes. A `.git` file's gitdir holds the lock beside its index. If another Git command holds it, they exit 128 with `Unable to create '<repository>/.git/index.lock': File exists.` and change nothing; before, they wrote the index in place and could overwrite the other command's write. A write outside a command's lock checks the index's checksum and fails instead of overwriting an index another command changed, and the stat refresh in `status` and `diff` skips its write when the lock is held or the index changed. An up-to-date `merge` no longer refuses a dirty worktree, and `merge` with unmerged index entries exits 128, as in native Git. A failed index write leaves no lock behind.
