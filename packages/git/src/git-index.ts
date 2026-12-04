@@ -2,6 +2,7 @@ import * as git from "#isomorphic-git";
 import { GitIndexManager } from "#isomorphic-git/managers";
 import { FileSystem } from "#isomorphic-git/models";
 import type { GitContext } from "./git-context";
+import type { GitStat } from "./git-types";
 
 /** Read upstream's parsed conflict stages rather than infer them from worktree text. */
 export async function conflictStatus(context: Pick<GitContext, "fs" | "gitdir" | "cache">) {
@@ -46,9 +47,14 @@ export async function smudgeEntries(
   );
 }
 
-/** How many files `stagePaths` reads and stores at once: enough to overlap filesystem waits,
- * few enough that the bytes in flight stay small. */
-const STAGE_READS = 16;
+/**
+ * How much `stagePaths` reads and stores at once: up to `STAGE_FILES` files whose sizes sum to at
+ * most `STAGE_BYTES`, and a larger file alone. Storing a file holds several copies of its bytes
+ * (read, framed, hashed and compressed), so the bound is on bytes; many small files still
+ * overlap their filesystem waits.
+ */
+const STAGE_FILES = 16;
+const STAGE_BYTES = 4 << 20;
 
 /**
  * Stage `added` from the work tree and remove `removed` from the index in one index write, as
@@ -68,45 +74,63 @@ export async function stagePaths(
   await GitIndexManager.acquire(
     { fs: files, gitdir: context.gitdir, cache: context.cache },
     async (index) => {
-      const blobs = await mapBounded(added, STAGE_READS, (filepath) =>
-        storeBlob(context, files, filepath, autocrlf),
-      );
-      for (const blob of blobs) index.insert(blob);
+      for (const blob of await storeBlobs(context, files, added, autocrlf)) index.insert(blob);
       for (const filepath of removed) if (index.has({ filepath })) index.delete({ filepath });
     },
   );
 }
 
+interface StoredBlob {
+  readonly filepath: string;
+  readonly stats: GitStat;
+  readonly oid: string;
+}
+
+/** Store every path within the `STAGE_FILES` and `STAGE_BYTES` bound. The first failure stops
+ * new work and is thrown once the work already started settles. */
+async function storeBlobs(
+  context: GitContext,
+  files: FileSystem,
+  paths: readonly string[],
+  autocrlf: unknown,
+) {
+  const stored: StoredBlob[] = [];
+  const running = new Set<Promise<void>>();
+  let bytes = 0;
+  let failure: { error: unknown } | undefined;
+  for (const filepath of paths) {
+    const path = `${context.dir}/${filepath}`;
+    const stats = await files.lstat(path);
+    if (!stats) throw new git.Errors.NotFoundError(filepath);
+    while (running.size >= STAGE_FILES || (running.size && bytes + stats.size > STAGE_BYTES))
+      await Promise.race(running);
+    if (failure) break;
+    bytes += stats.size;
+    const job: Promise<void> = storeBlob(context, files, filepath, stats, autocrlf)
+      .then((blob) => void stored.push(blob))
+      .catch((error: unknown) => void (failure ??= { error }))
+      .finally(() => {
+        bytes -= stats.size;
+        running.delete(job);
+      });
+    running.add(job);
+  }
+  await Promise.all(running);
+  if (failure) throw failure.error;
+  return stored;
+}
+
 /** Store one work-tree file or symbolic link as a blob, with the stats the index records. */
-async function storeBlob(context: GitContext, files: FileSystem, filepath: string, autocrlf: unknown) {
+async function storeBlob(
+  context: GitContext,
+  files: FileSystem,
+  filepath: string,
+  stats: GitStat,
+  autocrlf: unknown,
+): Promise<StoredBlob> {
   const path = `${context.dir}/${filepath}`;
-  const stats = await files.lstat(path);
-  if (!stats) throw new git.Errors.NotFoundError(filepath);
   const blob = stats.isSymbolicLink() ? await files.readlink(path) : await files.read(path, { autocrlf });
   // Read without an encoding, the file comes back as bytes.
   if (!blob || typeof blob === "string") throw new git.Errors.NotFoundError(filepath);
   return { filepath, stats, oid: await git.writeBlob({ ...context, blob }) };
-}
-
-/** `work` over `items`, at most `limit` at once, in order. The first failure stops new work and
- * is thrown once the work already started settles. */
-async function mapBounded<T, R>(items: readonly T[], limit: number, work: (item: T) => Promise<R>) {
-  const results: R[] = [];
-  let next = 0;
-  let failed = false;
-  const worker = async () => {
-    while (!failed && next < items.length) {
-      const index = next++;
-      try {
-        results[index] = await work(items[index]!);
-      } catch (error) {
-        failed = true;
-        throw error;
-      }
-    }
-  };
-  const workers = Array.from({ length: Math.min(limit, items.length) }, worker);
-  const rejected = (await Promise.allSettled(workers)).find((result) => result.status === "rejected");
-  if (rejected) throw rejected.reason;
-  return results;
 }

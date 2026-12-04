@@ -4,17 +4,27 @@
  *
  * - `checkout` to a branch that changes one file, and to one that changes every file;
  * - `status` after `git add -A` staged a new version of every file;
- * - `add -A` of a new version of every file, and of every file deleted.
+ * - `add -A` of a new version of every file, of every file deleted, and of 64 new 2 MiB files,
+ *   whose peak memory shows how many files `add` holds at once.
  *
  * Each run gets a fresh copy whose index stats native Git has just written and whose files are
  * older than any racy-index window. The index itself is timed twice: just written, as right after
  * another command, and aged past that window, the steady state. Heads alternate, and the table
- * reports the median of five runs.
+ * reports the median of five runs, and the median peak resident memory, which a preloaded hook
+ * reads from `process.resourceUsage()` as the command exits.
  *
  *   bun scripts/bench-git-index.ts main=/path/to/main/git-cli.js head=dist/git-cli.js
  */
 import { execFileSync, spawnSync } from "node:child_process";
-import { cpSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import {
+  cpSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { join, resolve } from "node:path";
 
 const RUNS = 5;
@@ -52,6 +62,7 @@ const cases = [
   { name: "status after add", argv: ["status", "--porcelain"], prepare: stageAll },
   { name: "add -A, all changed", argv: ["add", "-A"], prepare: changeAll },
   { name: "add -A, all deleted", argv: ["add", "-A"], prepare: deleteAll },
+  { name: "add -A, 64 new 2 MiB files", argv: ["add", "-A"], prepare: addLarge },
 ];
 
 function refresh(copy: string) {
@@ -66,6 +77,13 @@ function stageAll(copy: string) {
 function changeAll(copy: string) {
   refresh(copy);
   write(copy, "staged", files);
+}
+
+function addLarge(copy: string) {
+  refresh(copy);
+  mkdirSync(join(copy, "large"));
+  for (let index = 0; index < 64; index++)
+    writeFileSync(join(copy, "large", `${index}`), Buffer.alloc(2 << 20, `${index} `));
 }
 
 function deleteAll(copy: string) {
@@ -95,12 +113,21 @@ try {
   write(fixture, "base", files);
 
   const rows = [
-    "| Command | Index | " + heads.map(({ label }) => `${label} runs (ms) | median`).join(" | ") + " |",
+    "| Command | Index | " +
+      heads.map(({ label }) => `${label} runs (ms) | median | peak MiB`).join(" | ") +
+      " |",
   ];
-  rows.push("| --- | --- | " + heads.map(() => "--- | ---").join(" | ") + " |");
+  rows.push("| --- | --- | " + heads.map(() => "--- | --- | ---").join(" | ") + " |");
+  const peakFile = join(scratch, "peak");
+  const hook = join(scratch, "peak-hook.js");
+  writeFileSync(
+    hook,
+    `process.on("exit", () => require("node:fs").writeFileSync(${JSON.stringify(peakFile)}, String(process.resourceUsage().maxRSS)));\n`,
+  );
   for (const { name, argv, prepare } of cases)
     for (const aged of [false, true]) {
       const times = heads.map(() => [] as number[]);
+      const peaks = heads.map(() => [] as number[]);
       for (let run = 0; run < RUNS; run++)
         for (const [index, { cli }] of heads.entries()) {
           const copy = join(scratch, "copy");
@@ -109,17 +136,22 @@ try {
           prepare(copy);
           if (aged) utimesSync(join(copy, ".git/index"), old, old);
           const start = performance.now();
-          const result = spawnSync("bun", [cli].concat(argv), { cwd: copy, env });
+          const result = spawnSync("bun", ["--preload", hook, cli].concat(argv), { cwd: copy, env });
           times[index]!.push(Math.round(performance.now() - start));
           if (result.status !== 0) throw new Error(`${cli} ${argv.join(" ")}: ${result.stderr}`);
+          peaks[index]!.push(Number(readFileSync(peakFile, "utf8")) / 1024);
         }
-      const cells = times.map((list) => {
-        const median = list.toSorted((left, right) => left - right)[Math.floor(RUNS / 2)];
-        return `${list.join(", ")} | ${median}`;
-      });
+      const cells = times.map(
+        (list, index) =>
+          `${list.join(", ")} | ${median(list)} | ${Math.round(median(peaks[index]!))}`,
+      );
       rows.push(`| \`${name}\` | ${aged ? "aged" : "just written"} | ${cells.join(" | ")} |`);
     }
   console.log(rows.join("\n"));
 } finally {
   rmSync(scratch, { recursive: true, force: true });
+}
+
+function median(list: readonly number[]) {
+  return list.toSorted((left, right) => left - right)[Math.floor(RUNS / 2)]!;
 }
