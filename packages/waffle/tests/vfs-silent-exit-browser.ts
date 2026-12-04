@@ -209,25 +209,44 @@ async function retryHealth(
 }
 
 /**
- * An earlier client's exit lock is taken, and its `owner-lost` is still queued when the retry takes
- * over the shared Worker's port. That loss names the earlier lock, so the retry ignores it. The
- * kernel is already initialized, so the retry's `init` is refused, but it still serves.
+ * Resolves once the Worker's `owner-lost` for exit lock `name` has reached the page. The page's
+ * `onmessage` was registered first, so the client owning the port has already handled it.
+ */
+function ownerLostReported(worker: Worker, name: string): Promise<void> {
+  const reported = Promise.withResolvers<void>();
+  const seen = (event: MessageEvent) => {
+    const data = event.data as { readonly type?: string; readonly exitLock?: string } | null;
+    if (data?.type !== "owner-lost" || data.exitLock !== name) return;
+    worker.removeEventListener("message", seen);
+    reported.resolve();
+  };
+  worker.addEventListener("message", seen);
+  return reported.promise;
+}
+
+/**
+ * A retry takes over the shared Worker's port, then the earlier client's exit lock is taken. The
+ * Worker's `owner-lost` names the earlier lock, so the retry ignores it. The kernel is already
+ * initialized, so the retry's `init` is refused, but it still serves.
+ *
+ * The retry takes the port before the steal. Web Locks do not order the Worker's loss of a stolen
+ * lock against the thief's grant, so a retry made in the grant callback can find that the earlier
+ * client already received the `owner-lost` and failed.
  */
 async function retryIgnoresEarlierOwnerLost(): Promise<SilentExitReport> {
   const worker = new Worker("/silent-exit-fs-worker.js", { type: "module" });
   const giveBack = Promise.withResolvers<void>();
   try {
-    await VfsWorkerHostClient.open({ mounts: [{ at: "/", type: "tmpfs" }] }, { worker });
+    const config = { mounts: [{ at: "/", type: "tmpfs" as const }] };
+    await VfsWorkerHostClient.open(config, { worker });
     const { held = [] } = await navigator.locks.query();
     const name = held.find((lock) => (lock.name ?? "").startsWith(LOCK_PREFIX))?.name;
-    const retry = Promise.withResolvers<ReturnType<typeof VfsWorkerHostClient.create>>();
-    void navigator.locks.request(name ?? `${LOCK_PREFIX}missing`, { steal: true }, () => {
-      // Same task as the steal: the Worker's `owner-lost` arrives after the retry took the port.
-      const config = { mounts: [{ at: "/", type: "tmpfs" as const }] };
-      retry.resolve(VfsWorkerHostClient.create(config, { worker }));
-      return giveBack.promise;
-    });
-    return await retryHealth(await retry.promise, [name ? "taken" : "not held"]);
+    const retry = VfsWorkerHostClient.create(config, { worker });
+    if (name === undefined) return await retryHealth(retry, ["not held"]);
+    const lost = ownerLostReported(worker, name);
+    void navigator.locks.request(name, { steal: true }, () => giveBack.promise);
+    const taken = (await outcome(lost)) === "resolved" ? "taken" : "loss not reported";
+    return await retryHealth(retry, [taken]);
   } finally {
     giveBack.resolve();
     worker.terminate();
