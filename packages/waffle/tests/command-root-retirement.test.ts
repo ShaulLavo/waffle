@@ -162,15 +162,21 @@ test(
   "R2 #1: a healthy runtime keeps no fault subscription per command",
   async () => {
     const f = await fixture();
-    // The teardown promise is the only fault subscription a command could hold.
-    let subscriptions = 0;
-    const settled = f.owners().faultSettled.bind(f.owners());
-    Reflect.set(f.owners(), "faultSettled", () => {
-      subscriptions++;
-      return settled();
+    // Count every reaction on the fault-teardown promise itself, whichever path reaches it. A
+    // foreign `constructor` makes `await` and `Promise.race` go through its own `then`, as
+    // `.catch` and `.finally` already do.
+    const { promise } = Reflect.get(f.owners(), "faultTeardown") as PromiseWithResolvers<unknown>;
+    const then = promise.then.bind(promise);
+    let reactions = 0;
+    Object.defineProperty(promise, "constructor", { value: Object });
+    Object.defineProperty(promise, "then", {
+      value: (...args: Parameters<typeof then>) => {
+        reactions++;
+        return then(...args);
+      },
     });
     for (let i = 0; i < 4; i++) expect(await f.run()).toMatchObject({ kind: "exited", code: 0 });
-    expect(subscriptions).toBe(0);
+    expect(reactions).toBe(0);
   },
   TIMEOUT,
 );
