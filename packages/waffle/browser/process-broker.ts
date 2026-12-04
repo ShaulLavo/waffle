@@ -682,12 +682,6 @@ export class BrowserProcessBroker {
       throw error;
     }
   }
-  /** The filesystem identity of a command root: its lane stays inside the runtime. */
-  commandIdentity(): FilesystemIdentity {
-    const mint = this.options.filesystem.createProcessIdentity;
-    if (!mint) throw new Error("Process filesystem cannot mint a command identity");
-    return mint.call(this.options.filesystem);
-  }
   private async retireRejectedCommand(transport: WorkerProcessTransport): Promise<void> {
     const returned = this.processNativeReturn(transport);
     if (this.acquiredProcesses.get(transport.pid) === this.processLifetime(transport)) {

@@ -1245,7 +1245,7 @@ test("a memory group member's lanes are forgotten at its stop, never refunded", 
   const reservations = withheldFinalization();
   const f = await fixture(async () => 0, reservations);
   const before = chargedLanes(reservations);
-  const identity = f.fs.createProcessIdentity();
+  const identity = f.fs.createPrivateIdentity();
   expect(chargedLanes(reservations)).toBe(before + 1);
   // Its stop is no exit proof: the Worker may still map the lane.
   f.fs.releaseLanes(identity, false);

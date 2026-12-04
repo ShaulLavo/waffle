@@ -139,7 +139,7 @@ export type RuntimeFilesystem = Omit<
   | "bindSpawnPort"
   | "fenceSpawnPort"
   | "releaseLanes"
-  | "createProcessIdentity"
+  | "createPrivateIdentity"
   | "detachSibling"
   | "beginRuntimeDispose"
   | "stopWatches"
@@ -168,7 +168,6 @@ export type ProcessService = Omit<
   | "operationDiagnostics"
   | "prepareOperationDiagnostics"
   | "adoptCommandRoot"
-  | "commandIdentity"
   | "commandSpawn"
   | "retireCommandRoot"
   | "commandPipeHost"
@@ -1015,7 +1014,6 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
             reap: (identity) => filesystem.reap(identity),
             quiesce: (identity) => filesystem.quiesce(identity),
             releaseLanes: (identity, unmapped) => filesystem.releaseLanes(identity, unmapped),
-            createProcessIdentity: () => filesystem.createProcessIdentity(),
             stageSuccessor: (source, keptFds) => filesystem.stageSuccessor(source, keptFds),
             attachSpawned: (template, child) => filesystem.attachSpawned(template, child),
             exitSpawned: (pid) => filesystem.exitSpawned(pid),
@@ -1082,7 +1080,10 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
             assertLive,
             new Map([["ready", ready]]),
           );
-          commandOwners.set(service, owner);
+          commandOwners.set(service, {
+            broker: owner,
+            identity: () => filesystem.createPrivateIdentity(),
+          });
           return service;
         },
         (error: unknown) => {

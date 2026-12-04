@@ -606,7 +606,7 @@ export class SharedFilesystem {
    * A process identity whose lane stays inside the runtime, for a root the runtime adopts
    * itself. Its process's physical stop returns the lane's charge; see `releaseLanes`.
    */
-  createProcessIdentity(): VfsIdentity {
+  createPrivateIdentity(): VfsIdentity {
     return this.chargeLane(this.mintIdentity());
   }
 

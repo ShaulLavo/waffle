@@ -78,8 +78,6 @@ export interface ProcessFilesystem {
   revoke(identity: FilesystemIdentity): void;
   reap(identity: FilesystemIdentity): void;
   quiesce(identity: FilesystemIdentity): Promise<void>;
-  /** Mint an identity whose lane never leaves the runtime, for a root it adopts itself. */
-  createProcessIdentity?(): FilesystemIdentity;
   /**
    * Every Worker that held the process's lanes has physically stopped. Called once per process,
    * after its fence and its ticket's physical stop. With `unmapped` false (a memory group
