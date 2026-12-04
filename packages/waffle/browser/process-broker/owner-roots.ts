@@ -92,8 +92,10 @@ export class OwnerRoots {
       if (this.host.stopFailure) this.disposal = undefined;
       reject(error);
     };
+    const earlierFailure = this.host.stopFailure;
     const pending = teardown();
-    this.host.retryStop();
+    // Suspension may already have retried an owner that faulted before disposal.
+    if (!earlierFailure || earlierFailure === this.host.stopFailure) this.host.retryStop();
     void pending.then(() => {
       const failure = this.host.stopFailure;
       if (failure) fail(new AggregateError([failure.error], "Process broker cleanup failed"));
@@ -175,7 +177,7 @@ export class OwnerRoots {
   }
 
   /**
-   * §4.7: the owner is terminated, its fault word set and its requests rejected. Close
+   * §4.7: the owner stop was attempted, the fault word set and the requests rejected. Close
    * admission, fence its kernel port, settle every receipt, then tear the process layer down
    * as runtime disposal does, so every running process retires and releases its filesystem
    * identity, report the fault, and forget every root the dead owner served.

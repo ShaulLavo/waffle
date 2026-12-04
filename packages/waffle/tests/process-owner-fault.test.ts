@@ -569,7 +569,7 @@ for (const end of ["disposal", "fault"] as const) {
       expect(lanes.has(member.key)).toBe(true);
       expect(released).toEqual([]);
       stop.mockImplementation(realStop);
-      host.retryStop();
+      host.dispose();
       expect(lanes.size).toBe(0);
       expect(released).toEqual([guest.channel.lane]);
     } finally {

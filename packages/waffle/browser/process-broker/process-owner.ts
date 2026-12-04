@@ -148,8 +148,8 @@ export class ProcessOwnerHost {
   }
 
   /**
-   * The guest Worker of a launched image physically stopped. A memory group member's stop is
-   * no exit proof (`unmapped` false): its lane is forgotten and keeps its charge.
+   * Record the guest stop independently of the owner's drop. An unproven guest exit keeps
+   * the charge until collection even after the owner has dropped the lane.
    */
   imageStopped(key: number, unmapped: boolean): void {
     const entry = this.guestLanes.get(key);
@@ -212,7 +212,7 @@ export class ProcessOwnerHost {
   dispose(): void {
     if (this.disposed) return this.retryStop();
     this.disposed = true;
-    if (!this.faulted) this.tryStopWorker();
+    this.tryStopWorker();
     this.queued = [];
     this.closeImagePorts();
     const error = new ProcessError(29, "process owner is disposed");
