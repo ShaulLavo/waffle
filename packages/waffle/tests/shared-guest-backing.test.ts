@@ -176,9 +176,8 @@ test("L1 native initial 17 grows to 512 under one 32 MiB charge and initial-firs
   ).toMatchObject({ declaredBytes: heapBytes, grownBytes: heapBytes });
   expect(() => initialWorker.running.stopped()).toThrow("physical stop");
   await initial.stop(initialWorker.lifecycle);
-  expect(runtime.snapshot().reservedBytes).toBe(
-    heapBytes + 2 * workerBytes + CONTROL_GRANT_STATE_BYTES,
-  );
+  // Its control grant state went only to the stopped Worker, so the stop returns it too.
+  expect(runtime.snapshot().reservedBytes).toBe(heapBytes + 2 * workerBytes);
   expect(runtime.snapshot().sharedGuests[0]?.aliases.transferred).toBe(2);
   backing.seal(exit);
   await child.stop(childWorker.lifecycle);
@@ -271,7 +270,8 @@ test("L3 kill before transfer cancels reserved admission, never a launched possi
   initial.abortBeforeTransfer();
   await backing.fence({ kind: "no-agent" });
   expect(backing.retire().kind).toBe("awaiting-collection");
-  expect(runtime.snapshot().reservedBytes).toBe(heapBytes + CONTROL_GRANT_STATE_BYTES);
+  // The aborted ticket never posted its control grant state, so its charge returned too.
+  expect(runtime.snapshot().reservedBytes).toBe(heapBytes);
 });
 
 test("L3 uncertain transfer cannot abort, repeated failure retains only one heap holder", async () => {
