@@ -384,6 +384,21 @@ async function deadline<T>(operation: Promise<T>, milliseconds: number, label: s
 export interface CollectionCheckpoints {
   /** Runs once the probe is durable, before the collector acknowledges it. */
   readonly beforeAcknowledge?: () => void;
+  /** Runs once the child exited, as the collector starts draining its output. */
+  readonly draining?: () => void;
+}
+
+/** Test checkpoint in the collection child's preflight. */
+export interface PreflightCheckpoints {
+  /** Runs once the child waits for the collector's acknowledgement. */
+  readonly waiting?: () => void;
+}
+
+/** The root child's command under strace, as the collector runs it. */
+export function tracedCommand(command: readonly string[], strace = "/usr/bin/strace"): string[] {
+  return [strace, "--kill-on-exit", "-f", "-ttt", "-s", "256", "-e", "trace=process,signal"].concat(
+    command,
+  );
 }
 
 export async function collectChild(
@@ -436,6 +451,7 @@ export async function collectChild(
       600_000,
       "Original runner overall deadline exceeded",
     );
+    checkpoints.draining?.();
     await drainStreams(streams, progress);
   } catch (error) {
     failures.fail(error);
@@ -612,10 +628,13 @@ async function collectStream(
   }
 }
 
-export async function collectionPreflight(root: string): Promise<void> {
+export async function collectionPreflight(
+  root: string,
+  checkpoints: PreflightCheckpoints = {},
+): Promise<void> {
   const token = randomUUID();
   writeSync(1, `ROOT_COLLECTION_PROBE ${token}\n`);
-  await waitForCollection(root, token);
+  await waitForCollection(root, token, checkpoints);
 }
 
 /** Settles once stdin, the collector's lifeline, ends: the collector has exited. */
@@ -639,11 +658,16 @@ function collectorExit(): { readonly exited: () => boolean; readonly release: ()
  * lifeline reports even when a wrapper such as strace is the parent. The cap only catches a hung
  * collector: it stays below the tests' 40 s readiness cap.
  */
-async function waitForCollection(root: string, token: string): Promise<void> {
+async function waitForCollection(
+  root: string,
+  token: string,
+  checkpoints: PreflightCheckpoints,
+): Promise<void> {
   const ack = Bun.file(join(root, "collection-ack.json"));
   const collector = collectorExit();
   const start = performance.now();
   try {
+    checkpoints.waiting?.();
     while (!(await ack.exists())) {
       if (collector.exited()) throw new Error("Collector exited before acknowledging");
       if (performance.now() - start >= 30_000)
@@ -1204,20 +1228,7 @@ async function main(): Promise<void> {
   const failures = new Failures();
   try {
     status = await collectChild(
-      [
-        "/usr/bin/strace",
-        "--kill-on-exit",
-        "-f",
-        "-ttt",
-        "-s",
-        "256",
-        "-e",
-        "trace=process,signal",
-        process.execPath,
-        import.meta.filename,
-        "--run-root-control",
-        "--root-child",
-      ],
+      tracedCommand([process.execPath, import.meta.filename, "--run-root-control", "--root-child"]),
       root,
     );
   } catch (error) {

@@ -22,10 +22,27 @@ export async function whenStopped(pid: number): Promise<void> {
   }
 }
 
-/** Holds `pid` at its checkpoint for `ms`, as a storage or scheduler stall would, then resumes it. */
-export async function holdAtCheckpoint(pid: number, ms: number): Promise<void> {
+/** Resolves once a fixture checkpoint has recorded `path`. */
+export async function whenRecorded(path: string): Promise<void> {
+  const start = performance.now();
+  while (!(await Bun.file(path).exists())) {
+    if (performance.now() - start > 30_000) throw new Error(`${path} was never recorded`);
+    await Bun.sleep(5);
+  }
+}
+
+/**
+ * Holds `pid` at its checkpoint for `ms`, as a storage or scheduler stall would, then resumes it.
+ * The stall starts only once `entered` settles, so it always lands inside the wait it targets.
+ */
+export async function holdAtCheckpoint(
+  pid: number,
+  ms: number,
+  entered: Promise<void> = Promise.resolve(),
+): Promise<void> {
   await whenStopped(pid);
   try {
+    await entered;
     await Bun.sleep(ms);
   } finally {
     process.kill(pid, "SIGCONT");
@@ -119,8 +136,12 @@ async function runCollection(): Promise<void> {
   const root = process.env.ROOT_NAVIGATION_EVIDENCE;
   if (!path || !root) throw new Error("Missing synthetic collection paths");
   const diagnostic: typeof import("../process-root-navigation-diagnostic.ts") = await import(path);
+  const held = process.env.ROOT_COLLECTOR_HOLD === "1";
+  if (held) diagnostic.durableJSON(`${root}/collection-pid.json`, { pid: process.pid });
   try {
-    await diagnostic.collectionPreflight(root);
+    await diagnostic.collectionPreflight(root, {
+      waiting: () => held && diagnostic.durableJSON(`${root}/admission-waiting.json`, {}),
+    });
   } catch (error) {
     diagnostic.durableJSON(`${root}/preflight-error.json`, { message: String(error) });
     throw error;
@@ -132,14 +153,16 @@ async function runCollection(): Promise<void> {
   process.once("SIGTERM", () => interrupted.reject(primary));
   diagnostic.durableJSON(`${root}/fixture-ready.json`, { pid: process.pid });
   // A descendant that outlives this process keeps the output pipes open without writing, as a
-  // stalled writer would, so the collector's drain outlasts the child's exit.
-  const linger = Number(process.env.ROOT_COLLECTION_LINGER_MS ?? 0);
-  if (linger > 0)
-    Bun.spawn(["sleep", String(linger / 1000)], {
+  // stalled writer would. The test releases it once the collector is draining.
+  if (process.env.ROOT_COLLECTION_HOLD_WRITER === "1") {
+    const writer = Bun.spawn(["sleep", "600"], {
       stdin: "ignore",
       stdout: "inherit",
       stderr: "inherit",
-    }).unref();
+    });
+    writer.unref();
+    diagnostic.durableJSON(`${root}/writer.json`, { pid: writer.pid });
+  }
   const keepAlive = setInterval(() => {}, 1000);
   try {
     if (process.env.ROOT_COLLECTION_MODE === "wait") await interrupted.promise;
@@ -153,19 +176,39 @@ async function runCollection(): Promise<void> {
   }
 }
 
+/**
+ * The collection child's command, optionally under a wrapper that stays its parent: `sh`, or
+ * strace with the root child's own flags (`strace`), or with its trace in a file (`strace-file`).
+ */
+function wrapped(
+  diagnostic: typeof import("../process-root-navigation-diagnostic.ts"),
+  root: string,
+): string[] {
+  const collection = [process.execPath, import.meta.filename, "--collection"];
+  const strace = process.env.ROOT_COLLECTION_STRACE;
+  switch (process.env.ROOT_COLLECTION_WRAPPER) {
+    case "sh":
+      return ["/bin/sh", "-c", '"$@"; exit $?', "wrapper"].concat(collection);
+    case "strace":
+      return diagnostic.tracedCommand(collection, strace);
+    case "strace-file":
+      return diagnostic.tracedCommand(["-o", `${root}/../trace.txt`].concat(collection), strace);
+    default:
+      return collection;
+  }
+}
+
 async function runCollector(): Promise<void> {
   const path = process.env.ROOT_DIAGNOSTIC_PATH;
   const root = process.env.ROOT_NAVIGATION_EVIDENCE;
   if (!path || !root) throw new Error("Missing synthetic collector paths");
   const diagnostic: typeof import("../process-root-navigation-diagnostic.ts") = await import(path);
-  const collection = [process.execPath, import.meta.filename, "--collection"];
-  // A wrapper that stays the child's parent, as strace does for the real root child.
-  const wrapper = ["/bin/sh", "-c", '"$@"; exit $?', "wrapper"];
-  process.exitCode = await diagnostic.collectChild(
-    process.env.ROOT_COLLECTION_WRAPPER === "1" ? wrapper.concat(collection) : collection,
-    root,
-    { beforeAcknowledge: () => checkpoint("ROOT_COLLECTOR_HOLD") },
-  );
+  process.exitCode = await diagnostic.collectChild(wrapped(diagnostic, root), root, {
+    beforeAcknowledge: () => checkpoint("ROOT_COLLECTOR_HOLD"),
+    draining: () =>
+      process.env.ROOT_COLLECTION_HOLD_WRITER === "1" &&
+      diagnostic.durableJSON(`${root}/collector-draining.json`, {}),
+  });
 }
 
 if (import.meta.main) {

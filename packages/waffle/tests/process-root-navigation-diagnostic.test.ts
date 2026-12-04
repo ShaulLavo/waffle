@@ -1,6 +1,6 @@
 import { fileURLToPath } from "node:url";
 import { expect, test } from "bun:test";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
@@ -32,7 +32,7 @@ import {
   rootHTML,
   sha256,
 } from "./process-root-navigation-diagnostic.ts";
-import { holdAtCheckpoint, whenStopped } from "./fixtures/navigation-wire-child.ts";
+import { holdAtCheckpoint, whenRecorded, whenStopped } from "./fixtures/navigation-wire-child.ts";
 
 const receipt = { navigationId: "page-1-target", clientPort: 34567, serverPort: 43037 };
 const request = `GET / HTTP/1.1\r\nx-waffle-navigation-id: ${receipt.navigationId}\r\n\r\n`;
@@ -351,10 +351,18 @@ function spawnCollector(
 interface CollectorControl {
   readonly interrupt?: boolean;
   readonly breakSink?: boolean;
-  /** Hold the collector this long at its checkpoint before it acknowledges the probe. */
+  /** Hold the collector this long before it acknowledges, once the child waits for it. */
   readonly pauseMs?: number;
-  /** Keep the child's output pipes open this long after it exits. */
+  /** Keep the child's output pipes open this long once the collector is draining them. */
   readonly lingerMs?: number;
+}
+
+/** Releases the fixture's held writer `ms` after the collector starts draining its output. */
+async function releaseWriter(evidence: string, ms: number): Promise<void> {
+  await whenRecorded(join(evidence, "collector-draining.json"));
+  await Bun.sleep(ms);
+  const { pid } = JSON.parse(readFileSync(join(evidence, "writer.json"), "utf8"));
+  killIfAlive(pid);
 }
 
 async function collectorControl({
@@ -376,12 +384,18 @@ async function collectorControl({
     if (breakSink) mkdirSync(join(evidence, "stdout.bin"));
     child = spawnCollector(scratch, evidence, {
       ROOT_COLLECTION_MODE: interrupt ? "wait" : "complete",
-      ROOT_COLLECTION_LINGER_MS: String(lingerMs),
+      ROOT_COLLECTION_HOLD_WRITER: lingerMs > 0 ? "1" : "0",
       ROOT_COLLECTOR_HOLD: pauseMs > 0 ? "1" : "0",
     });
     const output = new Response(child.stdout).text();
     const errors = new Response(child.stderr).text();
-    if (pauseMs > 0) await holdAtCheckpoint(child.pid, pauseMs);
+    if (pauseMs > 0)
+      await holdAtCheckpoint(
+        child.pid,
+        pauseMs,
+        whenRecorded(join(evidence, "admission-waiting.json")),
+      );
+    const writer = lingerMs > 0 ? releaseWriter(evidence, lingerMs) : undefined;
     if (!breakSink) {
       await waitForReady(join(evidence, "fixture-ready.json"), child, errors);
       const owner = JSON.parse(readFileSync(join(evidence, "collector-owner.json"), "utf8"));
@@ -389,6 +403,7 @@ async function collectorControl({
       if (interrupt) child.kill("SIGTERM");
     }
     const status = await child.exited;
+    await writer;
     const stderr = await errors;
     expect(await output).toBe("");
     if (breakSink) {
@@ -462,44 +477,79 @@ test.if(process.platform === "linux")(
   () => collectorControl({ pauseMs: 6_000 }),
   60_000,
 );
+const strace = process.env.ROOT_COLLECTION_STRACE ?? "/usr/bin/strace";
+const hasStrace = process.platform === "linux" && existsSync(strace);
+
+/** Whether `pid` has ended: gone, or a zombie its parent has not reaped yet. */
+function ended(pid: number): boolean {
+  try {
+    const state = readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1]?.[0];
+    return state === "Z" || state === "X";
+  } catch {
+    return true;
+  }
+}
+
 /**
- * The real root child runs under strace, so its parent is the tracer, not the collector. A
- * collector killed before acknowledging must still end the child's preflight wait at once.
+ * Kills the collector before it acknowledges the probe, with `wrapper` as the collection child's
+ * parent, and reports how the child ended: its lifeline receipt, or killed by its tracer. Either
+ * way the child must end, never wait out the preflight's 30 s cap.
  */
+async function collectorDies(wrapper: string): Promise<"receipt" | "killed"> {
+  const root = mkdtempSync(
+    join(process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(), "waffle-root-collector-"),
+  );
+  const evidence = join(root, "evidence");
+  const scratch = join(root, "scratch");
+  mkdirSync(evidence);
+  mkdirSync(scratch);
+  const child = spawnCollector(scratch, evidence, {
+    ROOT_COLLECTION_MODE: "complete",
+    ROOT_COLLECTOR_HOLD: "1",
+    ROOT_COLLECTION_WRAPPER: wrapper,
+    ROOT_COLLECTION_STRACE: strace,
+  });
+  try {
+    await whenStopped(child.pid);
+    await whenRecorded(join(evidence, "admission-waiting.json"));
+    const { pid } = JSON.parse(readFileSync(join(evidence, "collection-pid.json"), "utf8"));
+    child.kill("SIGKILL");
+    await child.exited;
+    const start = performance.now();
+    while (!ended(pid) && performance.now() - start < 40_000) await Bun.sleep(20);
+    expect(ended(pid)).toBe(true);
+    const failure = join(evidence, "preflight-error.json");
+    if (!(await Bun.file(failure).exists())) return "killed";
+    expect(JSON.parse(readFileSync(failure, "utf8"))).toEqual({
+      message: "Error: Collector exited before acknowledging",
+    });
+    return "receipt";
+  } finally {
+    await stopCollector(child, evidence, undefined);
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+// The real root child runs under strace, so its parent is the tracer, not the collector.
 test.if(process.platform === "linux")(
   "collection preflight ends when its collector dies behind a wrapper before acknowledging",
-  async () => {
-    const root = mkdtempSync(
-      join(process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(), "waffle-root-collector-"),
-    );
-    const evidence = join(root, "evidence");
-    const scratch = join(root, "scratch");
-    mkdirSync(evidence);
-    mkdirSync(scratch);
-    const child = spawnCollector(scratch, evidence, {
-      ROOT_COLLECTION_MODE: "complete",
-      ROOT_COLLECTOR_HOLD: "1",
-      ROOT_COLLECTION_WRAPPER: "1",
-    });
-    try {
-      await whenStopped(child.pid);
-      child.kill("SIGKILL");
-      await child.exited;
-      // The preflight's own cap is 30 s; the lifeline must end the wait well before it.
-      const failure = join(evidence, "preflight-error.json");
-      const start = performance.now();
-      while (!(await Bun.file(failure).exists()) && performance.now() - start < 40_000)
-        await Bun.sleep(20);
-      expect(JSON.parse(readFileSync(failure, "utf8"))).toEqual({
-        message: "Error: Collector exited before acknowledging",
-      });
-    } finally {
-      await stopCollector(child, evidence, undefined);
-      rmSync(root, { recursive: true, force: true });
-    }
-  },
+  async () => expect(await collectorDies("sh")).toBe("receipt"),
   60_000,
 );
+test.if(hasStrace)(
+  "collection preflight ends through strace's lifeline when its collector dies before acknowledging",
+  async () => expect(await collectorDies("strace-file")).toBe("receipt"),
+  60_000,
+);
+// With the root child's own flags, strace's trace goes to the dead collector's pipe. The tracee
+// then ends by whichever comes first: its lifeline, or strace's --kill-on-exit once its next
+// trace write hits the closed pipe. Both end the root child; nothing is left to collect evidence.
+test.if(hasStrace)(
+  "a root child traced as in production ends when its collector dies before acknowledging",
+  async () => expect(["receipt", "killed"]).toContain(await collectorDies("strace")),
+  60_000,
+);
+
 test(
   "collector rejects an unwritable durable sink before spawning its fixture",
   () => collectorControl({ breakSink: true }),
