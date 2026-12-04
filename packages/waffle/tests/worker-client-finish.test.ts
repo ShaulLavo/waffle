@@ -334,10 +334,83 @@ test("a revocation hook that recycles the slot and reassigns the transport canno
       status: 143,
     });
     expect(holder.successor).toBeDefined();
-    const notices = exits(messages);
-    expect(notices).toHaveLength(1);
-    expect(notices[0]!.transport).toBe(f.transport);
-    expect(notices[0]!.targets).toEqual([f.state.pid]);
+    expectOwnNotice(exits(messages), f);
+  } finally {
+    f.descriptors.dispose();
+  }
+});
+
+/** Exactly one exit notice, naming the original incarnation by value in a frozen transport. */
+function expectOwnNotice(notices: readonly ExitNotice[], f: ReturnType<typeof childClient>) {
+  expect(notices).toHaveLength(1);
+  const { transport, targets } = notices[0]!;
+  expect(targets).toEqual([f.state.pid]);
+  expect(Object.isFrozen(transport)).toBe(true);
+  expect(transport.pid).toBe(f.state.pid);
+  expect(transport.slot).toBe(f.state.slot);
+  expect(transport.directory).toBe(f.transport.directory);
+  expect(transport.lifetime).toBe(f.transport.lifetime);
+}
+
+test("a revocation hook that rebinds postMessage cannot take the exit notice", () => {
+  const original: WorkerProcessMessage[] = [];
+  const replacement: WorkerProcessMessage[] = [];
+  const holder: { f?: ReturnType<typeof childClient> } = {};
+  const f = childClient(
+    (message) => original.push(message),
+    () => {
+      const fixture = holder.f!;
+      recycle(fixture);
+      fixture.client.options.postMessage = (message) => replacement.push(message);
+    },
+  );
+  holder.f = f;
+  try {
+    expect(f.client.finish({ kind: "signaled", code: 15 }).code).toBe(15);
+    expectOwnNotice(exits(original), f);
+    expect(replacement).toEqual([]);
+  } finally {
+    f.descriptors.dispose();
+  }
+});
+
+test("rebinding revokeProcess after creation cannot replace the revocation", () => {
+  const revoked: { pid: number; transportPid: number }[] = [];
+  const replaced: number[] = [];
+  const f = childClient(
+    () => {},
+    (pid, transport) => revoked.push({ pid, transportPid: transport.pid }),
+  );
+  const injection = atSelectedCheck(f.state.pid, 1, () => {
+    f.client.options.revokeProcess = (pid) => replaced.push(pid);
+  });
+  try {
+    expect(f.client.finish({ kind: "signaled", code: 15 }).code).toBe(15);
+    expect(injection.ran()).toBe(true);
+    expect(revoked).toEqual([{ pid: f.state.pid, transportPid: f.state.pid }]);
+    expect(replaced).toEqual([]);
+  } finally {
+    injection.restore();
+    f.descriptors.dispose();
+  }
+});
+
+test("a revocation hook that rewrites transport.pid in place cannot change the exit notice", () => {
+  const messages: WorkerProcessMessage[] = [];
+  const holder: { f?: ReturnType<typeof childClient> } = {};
+  const f = childClient(
+    (message) => messages.push(message),
+    () => {
+      const fixture = holder.f!;
+      const successor = recycle(fixture);
+      fixture.transport.pid = successor.pid;
+    },
+  );
+  holder.f = f;
+  try {
+    expect(f.client.finish({ kind: "signaled", code: 15 }).code).toBe(15);
+    expect(f.transport.pid).not.toBe(f.state.pid);
+    expectOwnNotice(exits(messages), f);
   } finally {
     f.descriptors.dispose();
   }

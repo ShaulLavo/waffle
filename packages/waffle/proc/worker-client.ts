@@ -17,6 +17,8 @@ import { allocateSharedControl } from "../memory/control.ts";
 import {
   arrayAppend,
   objectFreeze,
+  objectHasOwn,
+  reflectApply,
   Int32ArrayConstructor,
   isSharedArrayBuffer,
   isInstance,
@@ -360,6 +362,62 @@ function snapshotSpawnRequest(
     ...(cgroup === undefined ? {} : { cgroup }),
   };
 }
+/**
+ * Everything selection and completion read, captured once when the client is created. Later
+ * writes to `options`, to its transport object or to `signals` cannot redirect completion to
+ * another process: the transport is a frozen copy of its identity fields, and the callbacks
+ * are bound to the options object they came from.
+ */
+interface CompletionContext {
+  readonly pid: number;
+  readonly outcome: SignalTransport["outcome"];
+  readonly requestedSignal: SignalTransport["requestedSignal"];
+  readonly transport: WorkerProcessTransport;
+  readonly observation: ProcessObservationTransfer;
+  /** `options.postMessage`, bound to the options object it came from. */
+  readonly notify: (message: WorkerProcessMessage) => void;
+  readonly revokeProcess?: (pid: number, transport: WorkerProcessTransport) => void;
+}
+function completionContext(
+  options: WorkerProcessClientOptions,
+  state: ReturnType<typeof workerProcessState>,
+): CompletionContext {
+  const live = options.transport;
+  // Optional fields are read only as own properties, so no inherited getter runs here.
+  const transport: WorkerProcessTransport = objectFreeze({
+    kind: "directory",
+    bootstrapClaim: objectHasOwn(live, "bootstrapClaim") ? live.bootstrapClaim : undefined,
+    generation: live.generation,
+    directory: live.directory,
+    lifetime: live.lifetime,
+    identity: live.identity,
+    slot: live.slot,
+    pid: live.pid,
+    bindings: [],
+    resources: [],
+    cwd: live.cwd,
+  });
+  const post = options.postMessage;
+  const revoke = options.revokeProcess;
+  return objectFreeze({
+    pid: state.pid,
+    outcome: state.signals.outcome,
+    requestedSignal: state.signals.requestedSignal,
+    transport,
+    observation: objectFreeze({
+      kind: "directory",
+      directory: live.directory,
+      slot: live.slot,
+      pid: live.pid,
+      lifetime: live.lifetime,
+    }),
+    notify: (message: WorkerProcessMessage) => reflectApply(post, options, [message]),
+    revokeProcess: revoke
+      ? (pid: number, target: WorkerProcessTransport) =>
+          reflectApply(revoke, options, [pid, target])
+      : undefined,
+  });
+}
 /** Synchronous guest-side process service; only notifications cross the message boundary. */
 export class WorkerProcessClient {
   readonly processIdentity: LogicalProcessIdentity;
@@ -369,12 +427,7 @@ export class WorkerProcessClient {
   readonly wake: Int32Array;
   readonly registerRevocation?: (pid: number, hook: () => void) => () => void;
   private readonly identities: ProcessIdentityAllocator;
-  /** This incarnation's observation identity, copied so a later transport reassignment cannot redirect recovery. */
-  private readonly incarnation: ProcessObservationTransfer;
-  /** The transport this client was created for. Completion bookkeeping and its exit notice use
-   * it, never a later `options.transport`, so a callback that reassigns the transport cannot
-   * redirect them to another occupant of the slot. */
-  private readonly ownTransport: WorkerProcessTransport;
+  private readonly completion: CompletionContext;
   private readonly initialCwd: string;
   private readonly cgroup: string | undefined;
   private accesses?: Map<number, Int32Array>;
@@ -386,15 +439,7 @@ export class WorkerProcessClient {
     this.job = state.job;
     this.signals = state.signals;
     this.wake = state.wake;
-    const transport = options.transport;
-    this.ownTransport = transport;
-    this.incarnation = objectFreeze({
-      kind: "directory",
-      directory: transport.directory,
-      slot: transport.slot,
-      pid: transport.pid,
-      lifetime: transport.lifetime,
-    });
+    this.completion = completionContext(options, state);
     this.identities = new ProcessIdentityAllocator(options.transport.identity);
     this.initialCwd = checkedProcessCwd(options.transport.cwd);
     this.cgroup = checkedCgroup(ownCgroup(options.transport));
@@ -1073,50 +1118,42 @@ export class WorkerProcessClient {
     });
   }
   defaultSignal(pid: number, signal: number): void {
-    if (pid !== this.pid)
+    if (pid !== this.completion.pid)
       throw new ProcessError(ProcessErrno.SRCH, "invalid default signal process");
     checkedSignal(signal);
     this.complete(() => this.defaultSignalWinner(signal));
   }
   /** Null when the signal's default action leaves an unsettled, unkilled process running. */
   private defaultSignalWinner(signal: number): ProcessExit | null {
-    const settled = readOutcome(this.signals.outcome);
-    const killed = controlLoad(this.signals.requestedSignal, 0) === 9;
+    const { outcome, requestedSignal } = this.completion;
+    const settled = readOutcome(outcome);
+    const killed = controlLoad(requestedSignal, 0) === 9;
     if (!settled && !killed && !defaultSignalTerminates(signal)) return null;
-    return claimOutcome(this.signals.outcome, {
+    return claimOutcome(outcome, {
       kind: "signaled",
-      code: controlLoad(this.signals.requestedSignal, 0) === 9 ? 9 : signal,
+      code: controlLoad(requestedSignal, 0) === 9 ? 9 : signal,
     });
   }
   /** @internal Bootstrap already authenticated this immutable outcome before bookkeeping. */
   completeSelectedOutcome(winner: ProcessExit): boolean {
+    const { pid, outcome, requestedSignal, transport, notify, revokeProcess } = this.completion;
     try {
       // These captured controls can be collected after the caller selected its winner.
       // Keep callback errors outside this catch, even when they use the same errno.
-      readOutcome(this.signals.outcome);
-      controlLoad(this.signals.requestedSignal, 0);
+      readOutcome(outcome);
+      controlLoad(requestedSignal, 0);
     } catch (error) {
-      if (
-        !isCollectedProcess(error) ||
-        !isInstance(this.signals.outcome, OutcomeCell) ||
-        this.signals.outcome.valid()
-      )
+      if (!isCollectedProcess(error) || !isInstance(outcome, OutcomeCell) || outcome.valid())
         throw error;
       this.retireAccesses();
       return false;
     }
-    const transport = this.ownTransport;
     settleDirectoryJobLifetimes(transport.directory);
     this.retireAccesses();
-    if (winner.kind === "signaled") this.options.revokeProcess?.(this.pid, transport);
+    if (winner.kind === "signaled") revokeProcess?.(pid, transport);
     wakeWorkerProcess(transport);
     settleDirectoryJobLifetimes(transport.directory);
-    this.options.postMessage({
-      type: "runtime-proc",
-      operation: "exit",
-      transport,
-      targets: [this.pid],
-    });
+    notify({ type: "runtime-proc", operation: "exit", transport, targets: [pid] });
     return true;
   }
   /**
@@ -1127,7 +1164,7 @@ export class WorkerProcessClient {
    * failures still propagate, whatever their errno.
    */
   finish(result: Pick<ProcessExit, "kind" | "code">): ProcessExit {
-    return this.complete(() => claimOutcome(this.signals.outcome, result));
+    return this.complete(() => claimOutcome(this.completion.outcome, result));
   }
   exit(code: number): void {
     this.finish({ kind: "exited", code });
@@ -1140,7 +1177,7 @@ export class WorkerProcessClient {
     // This first atomic validity read is the cutoff. A collection it already observes makes the
     // call stale: it keeps its original error, even when an earlier winner (such as SIGKILL) was
     // selected before the call. Only a collection that lands after this read is recovered.
-    const outcome = this.signals.outcome;
+    const outcome = this.completion.outcome;
     const liveAtEntry = !isInstance(outcome, OutcomeCell) || outcome.valid();
     let winner: T;
     try {
@@ -1156,14 +1193,14 @@ export class WorkerProcessClient {
   }
   /** The selected exit of this collected incarnation, or the original error when it is not that. */
   private collectedOutcome(error: unknown): ProcessExit {
-    const outcome = this.signals.outcome;
+    const { outcome, observation } = this.completion;
     if (!isCollectedProcess(error) || !isInstance(outcome, OutcomeCell) || outcome.valid())
       throw error;
     // Observation authority outlives logical collection and still refuses a recycled row, so
     // capturing it only on this path costs ordinary clients nothing.
     let observed: ProcessObservation;
     try {
-      observed = captureProcessObserver(this.incarnation).read();
+      observed = captureProcessObserver(observation).read();
     } catch {
       throw error;
     }
