@@ -114,6 +114,8 @@ await runIsolatedPages({
   names: process.argv.length > 2 ? process.argv.slice(2) : Object.keys(engines),
   async evaluate(page) {
     page.on("crash", () => console.error(JSON.stringify({ engine: engineOf(page), crash: true })));
+    if (process.env.DIAG_NO_WAIT) await page.evaluate(() => { (globalThis as { DIAG_NO_WAIT?: boolean }).DIAG_NO_WAIT = true; });
+    if (process.env.DIAG_ONLY_STOPPING) { let f: string[] = []; for (const p of pageSizes) f = f.concat(await stoppingCases(page, p)); if (f.length) throw new Error(f.join("; ")); return []; }
     let found: string[] = [];
     for (const pages of pageSizes) found = found.concat(await stoppingCases(page, pages));
     for (const pages of pageSizes) found = found.concat(await busyCase(page, pages));

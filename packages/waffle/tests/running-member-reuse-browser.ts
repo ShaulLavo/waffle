@@ -247,7 +247,7 @@ async function busyRepetition(
     const start = now();
     if (interrupt) {
       Atomics.store(new Int32Array(interrupt), 0, 9);
-      await guestLeft(started.left);
+      if (!(globalThis as { DIAG_NO_WAIT?: boolean }).DIAG_NO_WAIT) await guestLeft(started.left);
     }
     worker.terminate();
     busy.lease.stopRequested();
