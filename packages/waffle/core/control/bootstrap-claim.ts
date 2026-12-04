@@ -1,6 +1,6 @@
 import {
   Int32ArrayConstructor,
-  atomicsAdd,
+  atomicsAnd,
   atomicsCompareExchange,
   atomicsLoad,
   atomicsNotify,
@@ -86,10 +86,6 @@ export function enterPipeReservation(claim: Int32Array | undefined): void {
   }
 }
 
-export function leavePipeReservation(claim: Int32Array | undefined): void {
-  if (claim && atomicsAdd(claim, 0, -RESERVING_PIPE) & RETIRED) atomicsNotify(claim, 0);
-}
-
 /** Page side. Close admission and return the value to wait on if the Worker is in a reservation. */
 export function closePipeReservationAdmission(
   claim: Int32Array<SharedArrayBuffer>,
@@ -98,9 +94,11 @@ export function closePipeReservationAdmission(
   if (state & RESERVING_PIPE) return state | RETIRED;
 }
 
-/** Page side, after native termination has returned. */
-export function abandonPipeReservation(claim: Int32Array<SharedArrayBuffer>): boolean {
-  if (!(Atomics.and(claim, 0, ~RESERVING_PIPE) & RESERVING_PIPE)) return false;
-  atomicsNotify(claim, 0);
+/** Clear only the reservation bit. A late Worker release can race the broker's clear. */
+export function clearPipeReservation(claim: Int32Array | undefined): boolean {
+  if (!claim) return false;
+  const previous = atomicsAnd(claim, 0, ~RESERVING_PIPE);
+  if (!(previous & RESERVING_PIPE)) return false;
+  if (previous & RETIRED) atomicsNotify(claim, 0);
   return true;
 }

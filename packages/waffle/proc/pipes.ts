@@ -24,8 +24,8 @@ import {
 import type { Readiness, Stream } from "../core/descriptors.js";
 import { ProcessError } from "./types.js";
 import {
+  clearPipeReservation,
   enterPipeReservation,
-  leavePipeReservation,
   pipeReservationOwner,
   requireBootstrapClaim,
   type BootstrapClaimed,
@@ -486,7 +486,7 @@ class PipeState {
     try {
       return this.retainSlot(pid, mode, lifetime, flags);
     } finally {
-      leavePipeReservation(this.bootstrap);
+      clearPipeReservation(this.bootstrap);
     }
   }
   private retainSlot(
@@ -573,7 +573,8 @@ class PipeState {
     }
   }
   private claimFresh(ring: Ring, pid: number, mode: PipeMode): boolean {
-    if (!ring.beginReservation(this.reservationOwner, pid)) return false;
+    const reservation = ring.beginReservation(this.reservationOwner, pid);
+    if (reservation === undefined) return false;
     try {
       if (atomicsCompareExchange(ring.pid, 0, 0, -pid) !== 0) return false;
       this.occupy(ring, pid, mode);
@@ -582,7 +583,7 @@ class PipeState {
       this.abandon(ring, pid, mode);
       throw error;
     } finally {
-      ring.releaseReservation();
+      ring.releaseReservation(reservation);
     }
   }
   private reclaim(ring: Ring, pid: number, mode: PipeMode): number | undefined {
@@ -598,11 +599,12 @@ class PipeState {
       (ring.available !== 0 || recordCounter(ring.load(1)) !== recordCounter(ring.load(0)))
     )
       return undefined;
-    if (!ring.beginReservation(this.reservationOwner, pid)) return undefined;
+    const reservation = ring.beginReservation(this.reservationOwner, pid);
+    if (reservation === undefined) return undefined;
     try {
       return this.reclaimReserved(ring, owner, incarnation, pid, mode);
     } finally {
-      ring.releaseReservation();
+      ring.releaseReservation(reservation);
     }
   }
   private reclaimReserved(

@@ -10,7 +10,7 @@ import { markStart, startMessage, type ProcessStartRecord } from "../process-sta
 import type { RuntimeWorkerMessage, RuntimeWorkerRequest } from "../worker.js";
 import type { ReadyWorkerPool } from "./worker-pool.js";
 import {
-  abandonPipeReservation,
+  clearPipeReservation,
   closePipeReservationAdmission,
   pipeReservationOwner,
   retireBootstrap,
@@ -34,6 +34,7 @@ export class WorkerImage {
   #guestEnded = false;
   #posted = false;
   #retiredUnstarted = false;
+  readonly #reservationOwner: number;
   /** The one native terminate() of this Worker, started early or by the stop path. */
   #ended?: Promise<void>;
   #endGuest?: () => void;
@@ -44,7 +45,9 @@ export class WorkerImage {
     private readonly claim: Int32Array<SharedArrayBuffer>,
     private readonly context: Pick<ProcessContext, "outcome">,
     private readonly pipes: Pick<WorkerPipeBroker, "recoverReservations">,
-  ) {}
+  ) {
+    this.#reservationOwner = pipeReservationOwner(claim);
+  }
 
   construct(
     pool: ReadyWorkerPool,
@@ -159,8 +162,7 @@ export class WorkerImage {
       group?.stopRequested();
     }
     await ended;
-    if (abandonPipeReservation(this.claim))
-      this.pipes.recoverReservations(pipeReservationOwner(this.claim));
+    if (clearPipeReservation(this.claim)) this.pipes.recoverReservations(this.#reservationOwner);
     worker.onmessage = null;
     worker.onerror = null;
     this.#worker = undefined;

@@ -635,36 +635,36 @@ export class Ring {
     const epoch = incarnation << INCARNATION_SHIFT;
     return atomicsCompareExchange(this.epoch, 0, epoch, epoch + 256) === epoch;
   }
-  beginReservation(owner: number, pid: number): boolean {
-    const previous = atomicsCompareExchange(
-      this.reservation,
-      0,
-      0n,
-      pack(pid, owner || HOST_RESERVATION),
-    );
-    if (previous === 0n) return true;
+  beginReservation(owner: number, pid: number): bigint | undefined {
+    const reservation = pack(pid, owner || HOST_RESERVATION);
+    const previous = atomicsCompareExchange(this.reservation, 0, 0n, reservation);
+    if (previous === 0n) return reservation;
     if (low(previous) === pid) throw new Error("pipe process reservation is in progress");
-    return false;
   }
-  releaseReservation(): void {
-    atomicsStore(this.reservation, 0, 0n);
+  releaseReservation(reservation: bigint): void {
+    atomicsCompareExchange(this.reservation, 0, reservation, 0n);
   }
   get abandoned(): boolean {
     return atomicsLoad(this.reservation, 0) === ABANDONED_RESERVATION;
   }
   /** Called only after the exact reserving image's native stop has returned. */
   recoverReservation(owner: number, reader: boolean): boolean {
-    if (high(atomicsLoad(this.reservation, 0)) !== owner) return false;
+    const reservation = atomicsLoad(this.reservation, 0);
+    if (high(reservation) !== owner) return false;
     if (this.owner >= 0) {
-      this.releaseReservation();
+      this.releaseReservation(reservation);
       return false;
     }
+    if (
+      atomicsCompareExchange(this.reservation, 0, reservation, ABANDONED_RESERVATION) !==
+      reservation
+    )
+      return false;
     // Keep any committed bytes and mappings. An interrupted reopen may still hold an old pin.
     this.freezeWriter();
     if (reader) this.freezeReader();
     atomicsStore(this.refs, 0, -1);
     atomicsStore(this.pid, 0, RECLAIMING);
-    atomicsStore(this.reservation, 0, ABANDONED_RESERVATION);
     return true;
   }
   reopen(pid: number, kind: "published" | "consumed"): void {
