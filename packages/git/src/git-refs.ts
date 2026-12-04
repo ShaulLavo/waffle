@@ -61,18 +61,56 @@ export async function exactRef(context: GitContext, ref: string) {
   return isRefName(ref) ? readRef(context, await packedRefs(context), ref, 0) : undefined;
 }
 
+/** How one ref is stored: a symbolic ref's target, whatever it names, or an object ID. */
+export type StoredRef = { readonly target: string } | { readonly oid: string };
+
 /**
  * How `ref` itself is stored, read as native `refs_resolve_ref_unsafe` reads it with
- * `RESOLVE_REF_NO_RECURSE`: "symbolic" for a loose `ref:` file, whatever its target,
- * "direct" for an object ID, loose or packed, and undefined when there is no such ref or its
- * loose file holds neither.
+ * `RESOLVE_REF_NO_RECURSE`: a loose `ref:` file's target, or an object ID, loose or packed.
+ * Undefined when there is no such ref or its loose file holds neither.
  */
-export async function ownRef(context: GitContext, ref: string) {
+export async function storedRef(context: GitContext, ref: string): Promise<StoredRef | undefined> {
   if (!isRefName(ref)) return undefined;
-  const loose = await looseRef(context, ref);
-  if (loose === undefined) return (await packedRefs(context)).has(ref) ? "direct" : undefined;
-  if (loose.startsWith("ref:")) return "symbolic";
-  return LOOSE_OID.test(loose) ? "direct" : undefined;
+  const value = await rawRef(context, ref);
+  return value === undefined ? undefined : parseStored(value);
+}
+
+/**
+ * Where a ref's symbolic chain ends, as native `refs_resolve_ref_unsafe` follows it: the last
+ * name, with its object ID when that ref exists. Undefined past native's depth limit, at a
+ * target that is not a ref name, or at a loose file that is not a ref.
+ */
+export async function followRef(
+  context: GitContext,
+  ref: string,
+): Promise<{ readonly ref: string; readonly oid?: string } | undefined> {
+  let name = ref;
+  for (let depth = 0; depth < SYMREF_DEPTH; depth++) {
+    if (!isRefName(name)) return undefined;
+    const value = await rawRef(context, name);
+    if (value === undefined) return { ref: name };
+    const stored = parseStored(value);
+    if (stored === undefined) return undefined;
+    if ("oid" in stored) return { ref: name, oid: stored.oid };
+    name = stored.target;
+  }
+  return undefined;
+}
+
+/** A ref's stored value, loose before packed. */
+async function rawRef(context: GitContext, ref: string) {
+  return (await looseRef(context, ref)) ?? (await packedRefs(context)).get(ref);
+}
+
+function parseStored(value: string): StoredRef | undefined {
+  if (value.startsWith("ref:")) return { target: symbolicTarget(value) };
+  const oid = LOOSE_OID.exec(value)?.[0].toLowerCase();
+  return oid === undefined ? undefined : { oid };
+}
+
+/** A `ref:` value's target; native copies it as a C string, so it ends at a NUL. */
+function symbolicTarget(value: string) {
+  return value.slice("ref:".length).replace(/^[\t\n\r ]+/u, "").split("\0")[0]!;
 }
 
 /**
@@ -291,8 +329,7 @@ async function readRef(
   const value = (await looseRef(context, ref)) ?? packed.get(ref);
   if (value === undefined) return undefined;
   if (!value.startsWith("ref:")) return LOOSE_OID.exec(value)?.[0].toLowerCase();
-  // Native copies the target as a C string, so it ends at a NUL.
-  const target = value.slice("ref:".length).replace(/^[\t\n\r ]+/u, "").split("\0")[0]!;
+  const target = symbolicTarget(value);
   if (!isRefName(target)) return undefined;
   return readRef(context, packed, target, depth + 1);
 }
@@ -328,6 +365,26 @@ async function prefixObjects(context: GitContext, prefix: string): Promise<strin
   } catch (error) {
     if (error instanceof git.Errors.NotFoundError) return [];
     if (error instanceof git.Errors.AmbiguousError) return error.data.matches;
+    throw error;
+  }
+}
+
+/** The shortest prefix of `oid`, at least `minimum` long, that names only it, as native
+ * `repo_find_unique_abbrev` finds it. */
+export async function shorten(context: GitContext, oid: string, minimum: number): Promise<string> {
+  for (let length = minimum; length < 40; length++) {
+    const prefix = oid.slice(0, length);
+    if (await isUniquePrefix(context, oid, prefix)) return prefix;
+  }
+  return oid;
+}
+
+async function isUniquePrefix(context: GitContext, oid: string, prefix: string): Promise<boolean> {
+  try {
+    return (await git.expandOid({ ...context, oid: prefix })) === oid;
+  } catch (error) {
+    if (error instanceof git.Errors.NotFoundError) return true;
+    if (error instanceof git.Errors.AmbiguousError) return false;
     throw error;
   }
 }
@@ -440,13 +497,19 @@ export async function trackingRefs(context: GitContext, name: string) {
   if (!isRefName(branch)) return [];
   const found: { remote: string; ref: string; oid: string }[] = [];
   for (const { remote } of await git.listRemotes(context)) {
-    const specs: unknown[] = await git.getConfigAll({ ...context, path: `remote.${remote}.fetch` });
     // Native `query_refspecs` takes the first refspec that maps the branch.
-    const ref = specs.map((spec) => mapRefspec(String(spec), branch)).find(Boolean);
+    const ref = await remoteTracking(context, remote, branch);
     const oid = ref && (await exactRef(context, ref));
     if (ref && oid) found.push({ remote, ref, oid });
   }
   return found;
+}
+
+/** The remote-tracking ref a remote's first matching fetch refspec maps `ref` to, as native
+ * `remote_find_tracking` finds it; undefined when none maps it. */
+export async function remoteTracking(context: GitContext, remote: string, ref: string) {
+  const specs: unknown[] = await git.getConfigAll({ ...context, path: `remote.${remote}.fetch` });
+  return specs.map((spec) => mapRefspec(String(spec), ref)).find(Boolean);
 }
 
 /** Map a ref through one fetch refspec (`[+]<src>:<dst>`, with at most one `*` each side). */

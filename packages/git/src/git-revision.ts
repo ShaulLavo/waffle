@@ -9,7 +9,7 @@ import {
   workingDirectory,
   type GitContext,
 } from "./git-context";
-import { abbreviatedObject, isRefName, matchingRefs } from "./git-refs";
+import { abbreviatedObject, isRefName, matchingRefs, shorten } from "./git-refs";
 import { requireRefNames } from "./git-names";
 import type { GitFilesystem, GitInvocation } from "./git-types";
 
@@ -129,24 +129,6 @@ async function resolveRevision(context: GitContext, ref: string): Promise<string
   if (matches.length > 1)
     throw new GitFailure(`ambiguous ref '${ref}'; use its full ref name`, 129);
   return matches[0]?.oid ?? (await abbreviatedObject(context, ref)) ?? null;
-}
-
-async function shorten(context: GitContext, oid: string, minimum: number): Promise<string> {
-  for (let length = minimum; length < 40; length++) {
-    const prefix = oid.slice(0, length);
-    if (await isUniquePrefix(context, oid, prefix)) return prefix;
-  }
-  return oid;
-}
-
-async function isUniquePrefix(context: GitContext, oid: string, prefix: string): Promise<boolean> {
-  try {
-    return (await git.expandOid({ ...context, oid: prefix })) === oid;
-  } catch (error) {
-    if (error instanceof git.Errors.NotFoundError) return true;
-    if (error instanceof git.Errors.AmbiguousError) return false;
-    throw error;
-  }
 }
 
 async function missingRevision(context: GitContext, query: RevisionQuery, ref: string) {
