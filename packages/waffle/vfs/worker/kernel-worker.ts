@@ -53,9 +53,8 @@ import {
 } from "./legacy-format.js";
 import { diskTarget, lockWorkspaceDisk } from "./disk-open.js";
 import { lookupPath, readlinkPath } from "./path-metadata.js";
-import { postPageReply, type HandledRequest } from "./page-replies.js";
+import { formatErrorResponse, postPageReply, type HandledRequest } from "./page-replies.js";
 import {
-  UnsupportedFormatError,
   type HostResolvedPath,
   type HostWatchNotification,
   type KernelWorkerInitConfig,
@@ -286,6 +285,8 @@ export class VfsKernelWorkerHost {
     if (!this.initialized || this.disposed) {
       throw new VfsErrnoError(Errno.EBADF, "VFS Kernel Worker is not active");
     }
+    // A failed, already-committed unmount can reconcile while takeover drains.
+    if (req.type === "mountList") return ok(req.id, this.engine.listMounts());
     if (this.takeover?.takenOver) throw new VfsErrnoError(Errno.EIO, "Workspace was taken over");
     if (req.type === "drain") {
       await this.joinAdmitted();
@@ -311,15 +312,12 @@ export class VfsKernelWorkerHost {
         return ok(req.id);
       case "reconcile":
         return ok(req.id, await this.reconcile(req.volume, req.operation));
-      case "mountList":
-        return ok(req.id, this.engine.listMounts());
       case "mountAdd":
         return ok(req.id, this.withMounts(await this.mountSpec(req.spec)));
       case "mountBind":
         return ok(req.id, this.withMounts(await this.bindRoot(req.source, req.at, req.readOnly)));
       case "mountRemove":
-        await this.unmountById(req.mountId, req.detach ?? false);
-        return ok(req.id, this.engine.listMounts());
+        return this.unmountReply(req);
       case "viewPort":
         await this.openViewPort(req);
         return ok(req.id);
@@ -558,6 +556,21 @@ export class VfsKernelWorkerHost {
 
   private bindRoot(source: number, at: BytePath, readOnly: boolean): Promise<MountInfo> {
     return this.engine.bindMount(this.ownedRoot(source).inner, at, { readOnly });
+  }
+
+  private async unmountReply(
+    req: Extract<KernelWorkerRequest, { type: "mountRemove" }>,
+  ): Promise<HandledRequest> {
+    const existed = this.engine.getDriverForMount(req.mountId) !== undefined;
+    try {
+      await this.unmountById(req.mountId, req.detach ?? false);
+    } catch (error) {
+      if (existed && !this.engine.getDriverForMount(req.mountId)) {
+        return { response: { ...formatErrorResponse(req.id, error), mountTableChanged: true } };
+      }
+      throw error;
+    }
+    return ok(req.id, this.engine.listMounts());
   }
 
   /**
@@ -1659,16 +1672,6 @@ function defaultMounts(): readonly KernelWorkerMountConfig[] {
     { at: "/proc", type: "procfs", createMountPoint: true },
     { at: "/dev", type: "devfs", createMountPoint: true },
   ];
-}
-
-function formatErrorResponse(id: number, err: unknown): KernelWorkerResponse {
-  if (err instanceof UnsupportedFormatError) {
-    return { id, ok: false, code: err.code, message: err.message };
-  }
-  if (isVfsErrnoError(err)) {
-    return { id, ok: false, errno: err.errno, message: err.message };
-  }
-  return { id, ok: false, message: err instanceof Error ? err.message : String(err) };
 }
 
 /** Attach a `VfsKernelWorkerHost` to a Web Worker global scope or `MessagePort`. */

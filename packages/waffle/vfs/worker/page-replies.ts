@@ -1,7 +1,8 @@
-import { Errno } from "../errno.js";
+import { Errno, isVfsErrnoError } from "../errno.js";
 import type { MountInfo, SyncResult } from "../types.js";
 import {
   REPLY_SEND_FAILED,
+  UnsupportedFormatError,
   type Entry,
   type EntryMetadata,
   type KernelWorkerInitResult,
@@ -21,6 +22,19 @@ export interface HandledRequest {
   readonly response: KernelWorkerResponse;
   readonly transfer?: Transferable[];
   readonly settle?: (delivered: boolean) => void | Promise<void>;
+}
+
+export function formatErrorResponse(
+  id: number,
+  err: unknown,
+): Extract<KernelWorkerResponse, { ok: false }> {
+  if (err instanceof UnsupportedFormatError) {
+    return { id, ok: false, code: err.code, message: err.message };
+  }
+  if (isVfsErrnoError(err)) {
+    return { id, ok: false, errno: err.errno, message: err.message };
+  }
+  return { id, ok: false, message: err instanceof Error ? err.message : String(err) };
 }
 
 export async function postPageReply(

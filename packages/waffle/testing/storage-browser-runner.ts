@@ -59,8 +59,10 @@ async function inWorker<T>(
     });
   } finally {
     if (activeDiagnostics === diagnostics) activeDiagnostics = undefined;
-    if (context) await closeStorageContext(context, persistent);
-    if (profile) await lifecycle.removeDirectory(profile);
+    if (context) {
+      await closeStorageContext(context, persistent);
+      if (profile) await lifecycle.removeDirectory(profile);
+    }
   }
 }
 async function closeStorageContext(context: BrowserContext, persistent: boolean): Promise<void> {
