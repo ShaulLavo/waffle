@@ -508,7 +508,8 @@ export class SharedFilesystem {
             : {}),
           ...(releaseHandler ? { releaseTimeoutMs } : {}),
         },
-        { worker },
+        // Until disposal or a stop: a kernel left running by a failed startup may still exit.
+        { worker, retainExitWatch: true },
       ),
     );
     this.host = client;

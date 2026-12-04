@@ -6,11 +6,14 @@ import { kernelWorkerClass } from "./runtime-kernel-worker.js";
 /**
  * Per-test cleanup for runtime and workspace tests on fake browser storage. Call once at the top
  * of a test file: cleanups run after each test, last registered first, and a failing one does
- * not skip the rest.
+ * not skip the rest. `releases` run before every cleanup, so a disposal never joins a request
+ * a test still holds.
  */
 export function catalogMountHarness() {
   const cleanup: (() => unknown)[] = [];
+  const releases: (() => void)[] = [];
   afterEach(async () => {
+    for (const release of releases.splice(0)) release();
     for (const stop of cleanup.splice(0).reverse())
       await Promise.resolve()
         .then(stop)
@@ -33,7 +36,7 @@ export function catalogMountHarness() {
     return runtime;
   };
 
-  return { cleanup, withBrowserStorage, memoryRuntime };
+  return { cleanup, releases, withBrowserStorage, memoryRuntime };
 }
 
 // Settle through `.then`: Bun's `expect(promise).rejects` does not pump Worker replies.

@@ -19,7 +19,7 @@ import {
 } from "./fixtures/catalog-mount-harness.js";
 import { kernelWorkerClass } from "./fixtures/runtime-kernel-worker.js";
 
-const { cleanup, withBrowserStorage, memoryRuntime } = catalogMountHarness();
+const { cleanup, releases, withBrowserStorage, memoryRuntime } = catalogMountHarness();
 
 const hung = Symbol("hung");
 
@@ -75,8 +75,7 @@ function recordingKernel(options: Parameters<typeof kernelWorkerClass>[0] = {}) 
     holding.delete(type);
     for (const send of held.get(type)?.splice(0) ?? []) send();
   };
-  // Runs before the disposals pushed earlier: a disposal joining a held request settles.
-  cleanup.push(() => {
+  releases.push(() => {
     for (const type of Array.from(holding)) release(type);
   });
   return {
@@ -90,12 +89,19 @@ function recordingKernel(options: Parameters<typeof kernelWorkerClass>[0] = {}) 
 /**
  * A scripted kernel Worker whose kernel starts but whose ready reply cannot be sent: it answers
  * `init` with the fallback for a successful request. It holds its exit lock as a real kernel
- * Worker does, answers every other request, and can hold `drain` or exit silently.
+ * Worker does, answers every other request, and can hold the replies of one request type or
+ * exit silently.
  */
 function lostReadyKernel(terminate: () => void = () => {}) {
   const events: string[] = [];
   const exit = Promise.withResolvers<void>();
-  let holdDrain = false;
+  let holding: string | undefined;
+  const held: (() => void)[] = [];
+  const release = () => {
+    holding = undefined;
+    for (const reply of held.splice(0)) reply();
+  };
+  releases.push(release);
   class LostReadyKernel {
     onmessage: ((event: MessageEvent) => void) | null = null;
     onerror: ((event: ErrorEvent) => void) | null = null;
@@ -106,7 +112,10 @@ function lostReadyKernel(terminate: () => void = () => {}) {
       events.push(`kernel:${message.type}`);
       if (message.type === "holdExitLock") return this.holdExitLock(message.name);
       if (message.type === "releaseExitLock") return exit.resolve();
-      if (message.type === "drain" && holdDrain) return;
+      if (message.type === holding) {
+        held.push(() => this.reply({ id: message.id, ok: true }));
+        return;
+      }
       if (message.type !== "init") return this.reply({ id: message.id, ok: true });
       this.reply({
         id: message.id,
@@ -132,9 +141,11 @@ function lostReadyKernel(terminate: () => void = () => {}) {
   return {
     Kernel: LostReadyKernel,
     events,
-    holdDrain: () => {
-      holdDrain = true;
+    /** Hold the replies to `type` until `release`. */
+    hold: (type: string) => {
+      holding = type;
     },
+    release,
     /** The Worker's thread ends without an error event: only its exit lock reports it. */
     exitSilently: () => exit.resolve(),
   };
@@ -368,7 +379,14 @@ test("a kernel whose ready reply was lost is closed before its OPFS I/O Worker s
   expect(await rejection(fs.ready())).toMatchObject({ errno: Errno.EIO, succeeded: true });
   // Nothing is stopped yet: the kernel is live and its final sync needs the I/O Worker.
   expect(kernel.events).not.toContain("opfs:stop");
-  await fs.dispose();
+  kernel.hold("dispose");
+  const disposal = fs.dispose();
+  // The kernel has the shutdown request but has not answered: its I/O Worker stays up.
+  expect(await settled(disposal, 200)).toBe(hung);
+  expect(kernel.events).toContain("kernel:dispose");
+  expect(kernel.events).not.toContain("opfs:stop");
+  kernel.release();
+  expect(await settled(disposal)).toBe("resolved");
   const order = kernel.events.filter((event) =>
     ["kernel:dispose", "opfs:stop", "kernel:stop"].includes(event),
   );
@@ -388,7 +406,7 @@ test("a kernel whose ready reply was lost and that exits silently during disposa
   });
   cleanup.push(releaseRetainedPage);
   expect(await rejection(runtime.filesystem.ready())).toMatchObject({ succeeded: true });
-  kernel.holdDrain();
+  kernel.hold("drain");
   const disposal = runtime.dispose();
   expect(await settled(disposal, 200)).toBe(hung);
   expect(kernel.events).toContain("kernel:drain");

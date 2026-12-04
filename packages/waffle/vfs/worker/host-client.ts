@@ -237,10 +237,13 @@ export class VfsWorkerHostClient {
   /**
    * Start the kernel in `options.worker`. The caller created that Worker and terminates it; a
    * bundler only emits a Worker it can see as `new Worker(new URL(...))` where it is created.
+   * A failed startup withdraws the exit watch, so the caller may keep the Worker and start it
+   * again, unless `retainExitWatch` says the caller withdraws it once it stopped or disposed a
+   * kernel that may still run.
    */
   static create(
     config: KernelWorkerInitConfig,
-    options: { readonly worker: Worker },
+    options: { readonly worker: Worker; readonly retainExitWatch?: boolean },
   ): {
     readonly client: VfsWorkerHostClient;
     readonly ready: Promise<KernelWorkerInitResult["value"]>;
@@ -264,8 +267,8 @@ export class VfsWorkerHostClient {
           return init.value;
         },
         (err: unknown) => {
-          // A failed startup is not a loss to report. The Worker's owner stops it, or disposes a
-          // kernel that started, and withdraws the exit watch then: until then it may still exit.
+          // A failed startup is not a loss to report; the Worker's owner stops it.
+          if (!options.retainExitWatch) client.stopExitWatch();
           throw err;
         },
       );
