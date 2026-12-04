@@ -4,6 +4,7 @@ import { warn, withIndexLock } from "./git-index";
 import { requireRefNames, requireSafeNames } from "./git-names";
 import {
   commitOf,
+  defaultAbbrev,
   deleteRef,
   exactRef,
   followRef,
@@ -18,6 +19,7 @@ import * as git from "#isomorphic-git";
 import { GitConfigManager } from "#isomorphic-git";
 import { FileSystem } from "#isomorphic-git/models";
 import {
+  advice,
   arity,
   clean,
   configBool,
@@ -177,11 +179,16 @@ async function deleteBranch(context: GitContext, name: string, force: boolean) {
   if (stored === undefined) return refuse(context, `branch '${name}' not found`);
   if ("oid" in stored && !force && !(await mergedBranch(context, name, stored.oid, head?.oid)))
     return 1;
+  // Native describes the branch before it deletes anything, so a failed lookup changes nothing.
+  const was = "oid" in stored ? await describe(context, stored.oid) : stored.target;
   await deleteRef(context, branch);
   await deleteBranchConfig(context, name);
-  const was = "oid" in stored ? await shorten(context, stored.oid, 7) : stored.target;
   await output(context, `Deleted branch ${name} (was ${was}).\n`);
   return 0;
+}
+
+async function describe(context: GitContext, oid: string) {
+  return shorten(context, oid, await defaultAbbrev(context));
 }
 
 async function refuse(context: GitContext, message: string) {
@@ -204,8 +211,9 @@ async function mergedBranch(context: GitContext, name: string, oid: string, head
   const upstream = await upstreamCommit(context, name);
   const reference = upstream?.commit ?? headCommit;
   const merged = reference !== undefined && (await contains(context, reference, commit));
-  if (upstream !== undefined && upstream.commit !== headCommit) {
-    const inHead = headCommit !== undefined && (await contains(context, headCommit, commit));
+  // Native `branch_merged` warns only when HEAD is a commit other than the upstream.
+  if (upstream !== undefined && headCommit !== undefined && upstream.commit !== headCommit) {
+    const inHead = await contains(context, headCommit, commit);
     if (inHead !== merged) await warn(context, mergeWarning(name, upstream.ref, merged));
   }
   if (!merged) await notMerged(context, name);
@@ -248,11 +256,8 @@ function mergeWarning(name: string, upstream: string, merged: boolean) {
 }
 
 async function notMerged(context: GitContext, name: string) {
-  const advice: unknown = await git.getConfig({ ...context, path: "advice.forceDeleteBranch" });
-  const quiet = advice !== undefined && !configBool("advice.forceDeleteBranch", String(advice));
-  const hint = quiet
-    ? ""
-    : `hint: If you are sure you want to delete it, run 'git branch -D ${name}'\nhint: Disable this message with "git config set advice.forceDeleteBranch false"\n`;
+  const text = `If you are sure you want to delete it, run 'git branch -D ${name}'`;
+  const hint = await advice(context, "forceDeleteBranch", text);
   await warn(context, `error: the branch '${name}' is not fully merged\n${hint}`);
 }
 

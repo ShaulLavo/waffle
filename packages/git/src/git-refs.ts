@@ -370,6 +370,24 @@ async function prefixObjects(context: GitContext, prefix: string): Promise<strin
   }
 }
 
+/**
+ * The abbreviation length native `DEFAULT_ABBREV` gives: `core.abbrev`, or `no` for full object
+ * IDs. Unset, native's automatic length is 7 below 16384 objects; Waffle uses 7.
+ */
+export async function defaultAbbrev(context: GitContext): Promise<number> {
+  const value: unknown = await git.getConfig({ ...context, path: "core.abbrev" });
+  if (value === undefined) return 7;
+  if (typeof value !== "string") throw unsupportedAbbrev();
+  if (/^(?:no|false|off)$/iu.test(value)) return 40;
+  const length = /^\d+$/u.test(value) ? Number(value) : 0;
+  if (length < 4 || length > 40) throw unsupportedAbbrev();
+  return length;
+}
+
+function unsupportedAbbrev() {
+  return new GitFailure("Waffle supports only numeric core.abbrev (4..40) or no", 129);
+}
+
 /** The shortest prefix of `oid`, at least `minimum` long, that names only it, as native
  * `repo_find_unique_abbrev` finds it. */
 export async function shorten(context: GitContext, oid: string, minimum: number): Promise<string> {
@@ -506,25 +524,78 @@ export async function trackingRefs(context: GitContext, name: string) {
   return found;
 }
 
-/** The remote-tracking ref a remote's first matching fetch refspec maps `ref` to, as native
- * `remote_find_tracking` finds it; undefined when none maps it. */
+/**
+ * The remote-tracking ref a remote's first matching fetch refspec maps `ref` to, as native
+ * `remote_find_tracking` finds it; undefined when none maps it or a negative refspec excludes it.
+ */
 export async function remoteTracking(context: GitContext, remote: string, ref: string) {
-  const specs: unknown[] = await git.getConfigAll({ ...context, path: `remote.${remote}.fetch` });
-  return specs.map((spec) => mapRefspec(String(spec), ref)).find(Boolean);
+  const values: unknown[] = await git.getConfigAll({ ...context, path: `remote.${remote}.fetch` });
+  const specs = values.map((value) => parseRefspec(String(value)));
+  if (excluded(specs, ref)) return undefined;
+  return specs.map((spec) => mapRefspec(spec, ref)).find((mapped) => mapped !== undefined);
 }
 
-/** Map a ref through one fetch refspec (`[+]<src>:<dst>`, with at most one `*` each side). */
-function mapRefspec(spec: string, ref: string) {
-  const [source, destination] = spec.replace(/^\+/u, "").split(":");
-  if (!source || !destination || source.startsWith("^")) return undefined;
-  const star = source.indexOf("*");
-  if (star < 0) return source === ref ? destination : undefined;
-  const prefix = source.slice(0, star);
-  const suffix = source.slice(star + 1);
-  if (!ref.startsWith(prefix) || !ref.endsWith(suffix) || ref.length < source.length - 1)
-    return undefined;
+interface Refspec {
+  readonly negative: boolean;
+  readonly source: string;
+  readonly destination: string | undefined;
+  readonly pattern: boolean;
+}
+
+/** One fetch refspec as native `parse_refspec` reads it: `[+]<src>[:<dst>]`, or `^<src>`. */
+function parseRefspec(text: string): Refspec {
+  const body = text.replace(/^[+^]/u, "");
+  const colon = body.lastIndexOf(":");
+  const source = colon < 0 ? body : body.slice(0, colon);
+  const destination = colon < 0 ? undefined : body.slice(colon + 1) || undefined;
+  return { negative: text.startsWith("^"), source, destination, pattern: source.includes("*") };
+}
+
+/** Map a source ref through one positive refspec, as native `refspec_find_match` does. */
+function mapRefspec(spec: Refspec, ref: string) {
+  if (spec.negative || spec.destination === undefined) return undefined;
+  if (!spec.pattern) return spec.source === ref ? spec.destination : undefined;
+  return matchPattern(spec.source, ref, spec.destination);
+}
+
+/**
+ * Native `refspec_find_negative_match` for a source query: each positive refspec maps the
+ * queried name back to a source, and a negative refspec matching one excludes the query. The
+ * reverse match compares a pattern's destination with the source name, so native excludes an
+ * exact mapping this way but not a wildcard one.
+ */
+function excluded(specs: readonly Refspec[], ref: string) {
+  const negatives = specs.filter((spec) => spec.negative);
+  if (negatives.length === 0) return false;
+  const reversed = specs.flatMap((spec) => reversedSource(spec, ref));
+  return reversed.some((name) => negatives.some((negative) => omits(negative, name)));
+}
+
+function reversedSource(spec: Refspec, ref: string): string[] {
+  if (spec.negative) return [];
+  if (!spec.pattern) return spec.source === ref ? [spec.source] : [];
+  const name = matchPattern(spec.destination ?? spec.source, ref, spec.source);
+  return name === undefined ? [] : [name];
+}
+
+/** Native `refname_matches_negative_refspec_item` for one negative refspec. */
+function omits(negative: Refspec, name: string) {
+  if (negative.pattern) return matchPattern(negative.source, name, "") !== undefined;
+  return negative.source === name;
+}
+
+/**
+ * Native `match_refname_with_pattern`: whether `name` matches `key`'s one `*`, and if so `value`
+ * with its `*` replaced by the part of `name` the star matched.
+ */
+function matchPattern(key: string, name: string, value: string) {
+  const star = key.indexOf("*");
+  const prefix = key.slice(0, star);
+  const suffix = key.slice(star + 1);
+  if (name.length < prefix.length + suffix.length) return undefined;
+  if (!name.startsWith(prefix) || !name.endsWith(suffix)) return undefined;
   // Splice rather than `String#replace`, whose replacement string would expand `$$` and `$&`.
-  const at = destination.indexOf("*");
-  const middle = ref.slice(prefix.length, ref.length - suffix.length);
-  return at < 0 ? destination : destination.slice(0, at) + middle + destination.slice(at + 1);
+  const at = value.indexOf("*");
+  const middle = name.slice(prefix.length, name.length - suffix.length);
+  return at < 0 ? value : value.slice(0, at) + middle + value.slice(at + 1);
 }

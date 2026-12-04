@@ -9,7 +9,7 @@ import {
   workingDirectory,
   type GitContext,
 } from "./git-context";
-import { abbreviatedObject, isRefName, matchingRefs, shorten } from "./git-refs";
+import { abbreviatedObject, defaultAbbrev, isRefName, matchingRefs, shorten } from "./git-refs";
 import { requireRefNames } from "./git-names";
 import type { GitFilesystem, GitInvocation } from "./git-types";
 
@@ -43,7 +43,7 @@ export async function gitRevParse(
     await output(context, locationValue(location, dir, cwd, inside));
   }
   if (query.verify && query.refs.length !== 1) return fatal(invocation, "Needed a single revision");
-  const minimum = query.short === "default" ? await defaultShort(context) : query.short;
+  const minimum = query.short === "default" ? await defaultAbbrev(context) : query.short;
   for (const ref of query.refs) {
     const oid = await resolveRevision(context, ref);
     if (oid === null) return missingRevision(context, query, ref);
@@ -97,15 +97,6 @@ function shortLength(arg: string): number | "default" {
   const value = arg.slice("--short=".length);
   if (!/^\d+$/.test(value)) throw new GitFailure("--short needs a nonnegative integer", 129);
   return Math.max(4, Math.min(40, Number(value)));
-}
-
-async function defaultShort(context: GitContext): Promise<number> {
-  const value: unknown = await git.getConfig({ ...context, path: "core.abbrev" });
-  if (value === undefined) return 7;
-  if (value === "no") return 40;
-  if (typeof value === "string" && /^\d+$/.test(value) && Number(value) >= 4 && Number(value) <= 40)
-    return Number(value);
-  throw new GitFailure("rev-parse supports only numeric core.abbrev (4..40) or no", 129);
 }
 
 /** `rev-parse` accepts plain names only, not `~`, `^` or other revision syntax. */

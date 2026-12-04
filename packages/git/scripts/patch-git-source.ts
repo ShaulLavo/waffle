@@ -1126,7 +1126,48 @@ const racyHunks: SourceHunk[] = [
                   index.entriesMap.get(entry._fullpath)._verified = true;`,
   },
 ];
-const hunks = rawPathHunks.concat(racyHunks);
+/**
+ * Native history walks treat a commit listed in `.git/shallow` as having no parents
+ * (`register_shallow` grafts it, `shallow.c`), and skip a pack whose index cannot be read
+ * (`open_pack_index` in `packfile.c`). Upstream's `isDescendent` compared a shallow commit's
+ * recorded parents before it stopped there, so a branch past the boundary looked merged, and
+ * its prefix lookup failed on the first unreadable index.
+ */
+const historyHunks: SourceHunk[] = [
+  {
+    pristine: `    const commit = GitCommit.from(object).parse();
+    // Are any of the parents the sought-after ancestor?
+    for (const parent of commit.parent) {`,
+    patched: `    const commit = GitCommit.from(object).parse();
+    // Waffle: a shallow commit has no parents, as native's graft says.
+    if (shallows.has(oid)) continue
+    // Are any of the parents the sought-after ancestor?
+    for (const parent of commit.parent) {`,
+    core: true,
+  },
+  {
+    pristine: `    const p = await readPackIndex({
+      fs,
+      cache,
+      filename: indexFile,
+      getExternalRefDelta,
+    });
+    if (p.error) throw new InternalError(p.error)
+    // Search through the list of oids in the packfile`,
+    patched: `    // Waffle: like native, skip a pack whose index cannot be read.
+    const p = await readPackIndex({
+      fs,
+      cache,
+      filename: indexFile,
+      getExternalRefDelta,
+    }).catch(() => undefined);
+    if (!p) continue
+    if (p.error) throw new InternalError(p.error)
+    // Search through the list of oids in the packfile`,
+    core: true,
+  },
+];
+const hunks = rawPathHunks.concat(racyHunks, historyHunks);
 
 /** How often a hunk's pristine text appears in a file: once where it applies, else never. */
 function hunkCount(file: string, hunk: SourceHunk) {
