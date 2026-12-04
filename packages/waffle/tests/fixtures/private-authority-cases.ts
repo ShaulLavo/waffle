@@ -15,6 +15,7 @@ import {
   typedArraySubarray,
   mapGet,
   MapConstructor,
+  postPortMessage as sendCapturedPort,
 } from "../../proc/intrinsics.ts";
 
 type PrivateAlias = SharedArrayBuffer;
@@ -210,6 +211,34 @@ export function liveMessage(
   message: import("../../browser/worker.js").RuntimeWorkerMessage,
 ): void {
   host.postMessage(message);
+}
+/** @compileFixture Parsed by the authority guard, never called. */
+export function liveGlobalMessage(): void {
+  globalThis.postMessage(0);
+}
+/** @compileFixture Parsed by the authority guard, never called. */
+export function liveSelfMessage(): void {
+  self.postMessage(0);
+}
+/** @compileFixture Parsed by the authority guard, never called. */
+export function liveTypedPortMessage(port: MessagePort): void {
+  port.postMessage(0);
+}
+/** @compileFixture Parsed by the authority guard, never called. */
+export function liveWorkerConstructor(): Worker {
+  return new Worker("./worker.js");
+}
+/** @compileFixture Parsed by the authority guard, never called. */
+export function liveQualifiedWorkerConstructor(): Worker {
+  return new self["Worker"]("./worker.js");
+}
+/** @compileFixture Parsed by the authority guard, never called. */
+export function capturedPortMessage(port: MessagePort): void {
+  sendCapturedPort(port, 0);
+}
+/** @compileFixture Parsed by the authority guard, never called. */
+export function ownedTransportMessage(port: { postMessage(value: number): void }): void {
+  port.postMessage(0);
 }
 /** @compileFixture Parsed by the authority guard, never called. */
 export function capturedDescriptor(stream: Stream): void {

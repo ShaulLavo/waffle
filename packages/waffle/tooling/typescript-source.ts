@@ -82,6 +82,7 @@ function isLiveTransportConstructor(target: ts.Expression): boolean {
   return ts.isStringLiteral(name) && transportConstructorNames.has(name.text);
 }
 
+// private-authority.ts checks Worker construction in the guest import graph.
 const transportConstructorNames = new Set(["MessageChannel", "BroadcastChannel"]);
 
 function readExisting(path: string): string | undefined {

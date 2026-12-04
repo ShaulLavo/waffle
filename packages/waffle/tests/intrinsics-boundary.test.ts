@@ -381,6 +381,11 @@ describe("private process authority builtin boundary", () => {
       "inheritedProxyHandler",
       "liveIdentity",
       "liveMessage",
+      "liveGlobalMessage",
+      "liveSelfMessage",
+      "liveTypedPortMessage",
+      "liveWorkerConstructor",
+      "liveQualifiedWorkerConstructor",
       "liveTerminalLifetimes",
       "liveTerminalInputs",
       "liveTerminalContexts",
@@ -399,6 +404,8 @@ describe("private process authority builtin boundary", () => {
       "ordinaryNamedCall",
       "renamedCaptured",
       "capturedDescriptor",
+      "capturedPortMessage",
+      "ownedTransportMessage",
       "indexedTerminalLifetimes",
     ])
       expect(rejected.has(name), name).toBe(false);
@@ -416,6 +423,24 @@ describe("private process authority builtin boundary", () => {
       "browser/terminal-input.ts",
     ])
       expect(enforcedModules).toContain(module);
+  }, 20_000);
+
+  test("the default guest transport scan catches a reverted VFS doorbell", async () => {
+    const client = resolve(root, "vfs/transport/guest-client.ts");
+    const source = await Bun.file(client).text();
+    const reverted = source.replace("postPortMessage(this.port, 0)", "this.port.postMessage(0)");
+    expect(reverted).not.toBe(source);
+    const findings = await scanAuthorityProject(root, [], false, (path) =>
+      path === client ? reverted : undefined,
+    );
+    expect(findings).toEqual([
+      expect.objectContaining({
+        file: "vfs/transport/guest-client.ts",
+        scope: "VfsGuestClient.ringDoorbell",
+        rule: "authority-global",
+        expression: "this.port.postMessage(0)",
+      }),
+    ]);
   }, 20_000);
 
   test("exceptions explain a precise payload boundary, not a whole implementation", () => {

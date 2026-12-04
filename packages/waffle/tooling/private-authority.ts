@@ -1062,9 +1062,9 @@ function collectAuthorityFindings(
   const findings: AuthorityFinding[] = [];
   for (const { file } of files.values()) {
     const path = relative(root, file.fileName);
-    if (!auditDependencies && !enforcedModules.includes(path) && !extraFiles.includes(path))
-      continue;
-    findings.push(...scanSource(analysis, file, path));
+    const enforceAllRules =
+      auditDependencies || enforcedModules.includes(path) || extraFiles.includes(path);
+    findings.push(...scanSource(analysis, file, path, enforceAllRules));
   }
   return findings;
 }
@@ -1073,8 +1073,9 @@ export async function scanAuthorityProject(
   root: string,
   extraFiles: readonly string[] = [],
   auditDependencies = false,
+  readFile?: (path: string) => string | undefined,
 ): Promise<AuthorityFinding[]> {
-  const api = new API({ cwd: root });
+  const api = new API({ cwd: root, fs: readFile ? { readFile } : undefined });
   try {
     const snapshot = await api.updateSnapshot({
       openProjects: [resolve(root, "tsconfig.json")],
@@ -1187,6 +1188,7 @@ function checkNativeConversions(
 }
 
 interface ScanContext {
+  enforceAllRules: boolean;
   analysis: ReturnType<typeof inference>;
   path: string;
   report: (node: ast.Node, rule: AuthorityFinding["rule"]) => void;
@@ -1267,25 +1269,36 @@ function hasPrivateArgument(
   return Array.from(node.arguments ?? []).some((argument) => analysis.isPrivate(argument));
 }
 
-function isAuthorityGlobal(
+function isHostGlobal(node: ast.Node, analysis: ReturnType<typeof inference>): boolean {
+  node = unwrap(node);
+  return (
+    ast.isIdentifier(node) &&
+    ["globalThis", "self", "window"].includes(node.text) &&
+    !analysis.declaration(node, node.text)
+  );
+}
+
+function isLiveTransportCall(
   node: ast.CallExpression | ast.NewExpression,
-  callee: { receiver: ast.Expression; name: string } | undefined,
+  target: ast.Node,
+  callee: ReturnType<typeof member>,
   analysis: ReturnType<typeof inference>,
 ): boolean {
-  const callText = node.expression.getText();
+  const name = ast.isNewExpression(node) ? "Worker" : "postMessage";
+  if (ast.isIdentifier(target)) return target.text === name && !analysis.declaration(target, name);
+  if (callee?.name !== name) return false;
+  if (isHostGlobal(callee.receiver, analysis)) return true;
+  if (ast.isNewExpression(node)) return false;
+  const receiver = analysis.infer(unwrap(callee.receiver));
+  return receiver.has("MessagePort") || receiver.has("RuntimeWorkerHost");
+}
+
+function isAuthorityGlobal(node: ast.CallExpression | ast.NewExpression): boolean {
   return (
-    [
-      "setTimeout",
-      "clearTimeout",
-      "queueMicrotask",
-      "structuredClone",
-      "postMessage",
-      "Date",
-    ].includes(callText) ||
-    /^(?:globalThis\.)?(?:crypto\.(?:randomUUID|getRandomValues)|performance\.now|Date\.now|setTimeout|clearTimeout|queueMicrotask|structuredClone|postMessage)$/.test(
-      callText,
-    ) ||
-    (callee?.name === "postMessage" && analysis.infer(callee.receiver).has("RuntimeWorkerHost"))
+    node.expression.getText() === "Date" ||
+    /^(?:globalThis\.)?(?:crypto\.(?:randomUUID|getRandomValues)|performance\.now|Date\.now|setTimeout|clearTimeout|queueMicrotask|structuredClone)$/.test(
+      node.expression.getText(),
+    )
   );
 }
 
@@ -1333,9 +1346,15 @@ function isMutableBuiltinCall(
 }
 
 function scanCall(node: ast.CallExpression | ast.NewExpression, context: ScanContext): void {
-  const callee = member(node.expression);
-  if (isAuthorityGlobal(node, callee, context.analysis)) context.report(node, "authority-global");
-  if (isMutableBuiltinCall(node, callee, context.analysis)) context.report(node, "mutable-builtin");
+  const target = unwrap(node.expression);
+  const callee = member(target);
+  if (
+    isLiveTransportCall(node, target, callee, context.analysis) ||
+    (context.enforceAllRules && isAuthorityGlobal(node))
+  )
+    context.report(node, "authority-global");
+  if (context.enforceAllRules && isMutableBuiltinCall(node, callee, context.analysis))
+    context.report(node, "mutable-builtin");
 }
 
 function arrayBindingSource(pattern: ast.ArrayBindingPattern): ast.Node | undefined {
@@ -1353,20 +1372,23 @@ function arrayBindingSource(pattern: ast.ArrayBindingPattern): ast.Node | undefi
 }
 
 function scanNode(node: ast.Node, context: ScanContext): void {
-  checkNativeConversions(context.analysis, node, (argument) => {
-    const literal = argument && initializer(context.analysis, argument);
-    if (!literal || !ast.isObjectLiteralExpression(literal)) return;
-    const hasNullPrototype = literal.properties.some(
-      (property) =>
-        ast.isPropertyAssignment(property) &&
-        property.name.getText() === "__proto__" &&
-        property.initializer.kind === ast.SyntaxKind.NullKeyword,
-    );
-    if (!hasNullPrototype) context.report(literal, "native-conversion");
-  });
+  if (context.enforceAllRules)
+    checkNativeConversions(context.analysis, node, (argument) => {
+      const literal = argument && initializer(context.analysis, argument);
+      if (!literal || !ast.isObjectLiteralExpression(literal)) return;
+      const hasNullPrototype = literal.properties.some(
+        (property) =>
+          ast.isPropertyAssignment(property) &&
+          property.name.getText() === "__proto__" &&
+          property.initializer.kind === ast.SyntaxKind.NullKeyword,
+      );
+      if (!hasNullPrototype) context.report(literal, "native-conversion");
+    });
   if (Object.hasOwn(intrinsicModules, context.path)) return;
   if (context.path === "proc/worker-pipes.ts" && scopeOf(node).split(".")[0] === "WorkerPipeBroker")
     return;
+  if (ast.isCallExpression(node) || ast.isNewExpression(node)) scanCall(node, context);
+  if (!context.enforceAllRules) return;
   if (ast.isArrayBindingPattern(node)) {
     const source = arrayBindingSource(node);
     if (source && context.analysis.isPrivate(source)) context.report(node, "private-iteration");
@@ -1379,24 +1401,24 @@ function scanNode(node: ast.Node, context: ScanContext): void {
   }
   const access = member(node);
   if (access) scanAccess(node, access, context);
-  if (!ast.isCallExpression(node) && !ast.isNewExpression(node)) return;
-  scanCall(node, context);
 }
 
 function scanSource(
   analysis: ReturnType<typeof inference>,
   file: ast.SourceFile,
   path: string,
+  enforceAllRules: boolean,
 ): AuthorityFinding[] {
   const nodes: ast.Node[] = [];
   function visit(node: ast.Node): void {
     if (
       ast.isCallExpression(node) ||
       ast.isNewExpression(node) ||
-      member(node) ||
-      ast.isForOfStatement(node) ||
-      ast.isArrayBindingPattern(node) ||
-      ast.isSpreadElement(node)
+      (enforceAllRules &&
+        (member(node) ||
+          ast.isForOfStatement(node) ||
+          ast.isArrayBindingPattern(node) ||
+          ast.isSpreadElement(node)))
     )
       nodes.push(node);
     node.forEachChild(visit);
@@ -1422,7 +1444,7 @@ function scanSource(
     )
       findings.push(finding);
   };
-  const context: ScanContext = { analysis, path, report };
+  const context: ScanContext = { analysis, path, report, enforceAllRules };
   for (const node of nodes) scanNode(node, context);
   return findings;
 }
