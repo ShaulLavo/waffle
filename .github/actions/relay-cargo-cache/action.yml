@@ -1,0 +1,19 @@
+name: Relay Cargo cache
+description: Share locked Cargo downloads and musl build inputs between relay workflows
+inputs:
+  targets:
+    description: Target coverage of the saved cache
+    default: x86_64
+runs:
+  using: composite
+  steps:
+    - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      with:
+        path: |
+          ~/.cargo/registry
+          ~/.cargo/git
+          packages/waffle-relay/server/target
+        key: relay-cargo-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('packages/waffle-relay/server/Cargo.lock', 'packages/waffle-relay/server/rust-toolchain.toml') }}-${{ hashFiles('packages/waffle-relay/server/src/**', 'packages/waffle-relay/server/vendor/**', 'packages/waffle-relay/server/.cargo/config.toml', 'packages/waffle-relay/server/Cargo.toml') }}-${{ inputs.targets }}
+        restore-keys: |
+          relay-cargo-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('packages/waffle-relay/server/Cargo.lock', 'packages/waffle-relay/server/rust-toolchain.toml') }}-${{ hashFiles('packages/waffle-relay/server/src/**', 'packages/waffle-relay/server/vendor/**', 'packages/waffle-relay/server/.cargo/config.toml', 'packages/waffle-relay/server/Cargo.toml') }}-
+          relay-cargo-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('packages/waffle-relay/server/Cargo.lock', 'packages/waffle-relay/server/rust-toolchain.toml') }}-

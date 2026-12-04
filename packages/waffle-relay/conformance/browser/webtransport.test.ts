@@ -1,6 +1,7 @@
-// WebTransport rows in headless Chromium. Each row forces the WebTransport carrier by speaking it
-// directly; nothing here can fall back to WebSocket. Needs Playwright Chromium and, for the
-// TypeScript server, the native addon prebuild (`bun scripts/prepare-native.ts`).
+// WebTransport rows in a headless browser: Chromium, or Firefox with RELAY_ENGINE=firefox. Each row
+// forces the WebTransport carrier by speaking it directly; nothing here can fall back to WebSocket.
+// Needs the Playwright engine and, for the TypeScript server, the native addon prebuild
+// (`bun scripts/prepare-native.ts`).
 import { afterAll, expect } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { closeCodes } from "../contract.ts";
@@ -9,7 +10,9 @@ import { launch, scratchRoot, type RunningServer, type ServerSpec } from "../lau
 import { expectClean, onTeardown, row, type RowContext } from "../support/rows.ts";
 import { newSeed, payloadDigest } from "../support/payload.ts";
 import { mint } from "../support/token.ts";
+import { serverRole } from "../support/role.ts";
 import {
+  digestAfterFin,
   echo,
   paused,
   push,
@@ -23,6 +26,7 @@ import {
 } from "../support/targets.ts";
 import {
   closeBrowser,
+  engine,
   readNetLog,
   wtPage,
   type WtOpen,
@@ -43,6 +47,41 @@ async function setup(
   const server = await launch({ ...spec, origins: [page.origin], webtransport });
   expect(server.ready.webtransport).toBeTruthy();
   return { page, server, token: mint(server.secret) };
+}
+
+/**
+ * Firefox 157 (the Playwright pin) rejects a read or write on a reset or stopped WebTransport stream
+ * with a generic "Error in input stream" that carries no application code. Under Firefox the rows
+ * assert that the server ended the stream without a graceful close, and keep the exact code for
+ * Chromium.
+ */
+const codesHidden = engine === "firefox";
+
+/**
+ * Firefox 157 ends a closed page's WebTransport streams with a bare transport FIN, and keeps the
+ * session and its QUIC connection open, answering keep-alives, until the browser exits, even after
+ * the browser context is closed. Chromium stops answering with the page, so the relay ends its
+ * streams and session at the QUIC idle timeout. The native relay reclaims Firefox's session
+ * after its last stream closes.
+ */
+const sessionOutlivesPage = engine === "firefox";
+
+/** A stream end that is the server's reset with `code`. */
+function expectReset(end: string | null, code: number) {
+  if (!codesHidden) return expect(end).toBe(`reset:${code}`);
+  expect(end ?? "open").toMatch(new RegExp(`^(reset:${code}|error:.+)$`));
+}
+
+/** An open the server reset with `code` before any reply. */
+function expectResetOpen(result: WtOpen, code: number) {
+  if (!codesHidden) {
+    expect(result).toMatchObject({ ok: false, code: "reset", error: String(code) });
+    return;
+  }
+  expect(result.ok).toBe(false);
+  // Without the code, a reset read and a write failed by the server's stop both stand for it.
+  expect(["reset", "write"]).toContain(result.code ?? "missing");
+  if (result.code === "reset") expect(["null", String(code)]).toContain(result.error ?? "missing");
 }
 
 /** A page the row owns: closed by the row's teardown, before the harness counts what is left. */
@@ -167,7 +206,7 @@ row(
     context.carrier("webtransport");
     const id = await opened(page, stream(server, token));
     await page.writeText(id, "RESET");
-    expect((await page.until(id, "s.end", 10_000)).end).toBe("reset:1");
+    expectReset((await page.until(id, "s.end", 10_000)).end, 1);
     expect(await closeLog(server)).toMatchObject({
       reason: "target-reset",
       resetCode: 1,
@@ -189,7 +228,7 @@ row(
     });
     context.carrier("webtransport");
     const id = await opened(page, stream(server, token));
-    expect((await page.until(id, "s.end", 10_000)).end).toBe("reset:2");
+    expectReset((await page.until(id, "s.end", 10_000)).end, 2);
     expect(await closeLog(server)).toMatchObject({
       reason: "idle-timeout",
       resetCode: 2,
@@ -198,6 +237,49 @@ row(
     await clean(page, server, [destination]);
     await server.stop();
   },
+);
+
+row(
+  "g1.wt.drain-expiry",
+  "both FINs with credit withheld: the drain deadline resets the stream as a relay limit",
+  async (context) => {
+    const destination = await target(digestAfterFin);
+    const { page, server, token } = await setup({ destinations: [destination.destination(HOST)] });
+    context.carrier("webtransport");
+    // Manual credit: the target's digest reply is never credited, so the close cannot complete.
+    const id = await opened(page, { ...stream(server, token), credit: "manual", text: true });
+    await page.writeText(id, "abc");
+    await page.fin(id);
+    await page.until(id, "s.peerFin", 5000);
+    const status = await page.until(id, "s.end", 15_000);
+    context.evidence("end", status.end);
+    const close = await closeLog(server);
+    if (!context.divergence) {
+      expectReset(status.end, 3);
+      expect(close).toMatchObject({
+        reason: "drain-expired",
+        resetCode: 3,
+        carrier: "webtransport",
+      });
+      await clean(page, server, [destination]);
+      await server.stop();
+      return;
+    }
+    // Recorded TypeScript result: the wire reset is code 1 (target reset), while the log names
+    // carrier loss with reset code 3. As on WebSocket the admission may be left unreleased; record
+    // which one this run saw.
+    expectReset(status.end, 1);
+    expect(close).toMatchObject({ reason: "carrier-loss", resetCode: 3, carrier: "webtransport" });
+    await Bun.sleep(500);
+    const leaked = (await server.diagnostics()).activeStreams !== 0;
+    context.evidence("admissionLeaked", leaked);
+    await destination.settled(1);
+    await page.closeSessions();
+    // The leaked admission leaves relay.close() with unsettled cleanup, so the graceful stop exits 1
+    // exactly when it leaked. The stop still checks every port.
+    await server.stop("SIGTERM", leaked ? { code: 1, signal: null } : undefined);
+  },
+  30_000,
 );
 
 row(
@@ -217,7 +299,7 @@ row(
       session: "shared",
       resetOnWriteFailure: true,
     });
-    expect(excess).toMatchObject({ ok: false, code: "reset", error: "3" });
+    expectResetOpen(excess, 3);
     await page.writeText(first, "still-open");
     expect((await page.until(first, "s.text === 'still-open'", 10_000)).text).toBe("still-open");
     await page.fin(first);
@@ -246,10 +328,8 @@ row(
     const ends = await Promise.all(
       ids.map(async (id) => (await page.until(id, "s.end", 10_000)).end),
     );
-    expect({ code: status.code, ends }).toEqual({
-      code: 0,
-      ends: ["reset:4", "reset:4", "reset:4"],
-    });
+    expect(status.code).toBe(0);
+    for (const end of ends) expectReset(end, 4);
     await destination.settled(3);
   },
   60_000,
@@ -296,12 +376,15 @@ row(
  * closes nothing until it has seen both. The stop follows the FIN, so a busy Chromium tab can
  * report it without its code (upstream candidate: "Chromium drops a WebTransport STOP_SENDING
  * code when the tab handles it after the same stream's FIN"); only that exact abort stands in.
+ * Firefox reports every stop without its code, so under Firefox any stop stands in.
  */
 const chromiumCodelessStop = "stopped:NetworkError: The stream was aborted by the remote server";
 function expectServerEnded(context: RowContext, result: WtOpen) {
   context.evidence("terminal", result.terminal);
   expect(result.terminal).toMatchObject({ readable: "fin", extraBytes: 0 });
-  expect(["stopped:1", chromiumCodelessStop]).toContain(result.terminal?.writable ?? "missing");
+  const writable = result.terminal?.writable ?? "missing";
+  if (codesHidden) return expect(writable).toStartWith("stopped:");
+  expect(["stopped:1", chromiumCodelessStop]).toContain(writable);
 }
 
 /** One log event for a stream refused while opening, and never an open event. */
@@ -331,11 +414,7 @@ row(
       after: { ms: 300, bytes: [0, 0, 0, 0, 1, 7] },
     });
     // No reply: the stream is reset with the protocol code, as WebSocket closes 1008.
-    expect(result).toMatchObject({
-      ok: false,
-      code: "reset",
-      error: String(closeCodes.protocol.webtransport),
-    });
+    expectResetOpen(result, closeCodes.protocol.webtransport);
     await clean(page, server, []);
     await refusedOnce(server);
     await server.stop();
@@ -456,7 +535,12 @@ row(
   "abrupt page loss: targets torn down, admissions released, no graceful close",
   async (context) => {
     const destination = await target(silent);
-    const { page, server, token } = await setup({ destinations: [destination.destination(HOST)] });
+    const sessionIdleTimeoutMs = 2_000;
+    const assertSessionIdle = sessionOutlivesPage && serverRole().server === "native";
+    const { page, server, token } = await setup(
+      { destinations: [destination.destination(HOST)] },
+      assertSessionIdle ? { sessionIdleTimeoutMs } : true,
+    );
     context.carrier("webtransport");
     await Promise.all(
       Array.from({ length: 2 }, () =>
@@ -466,6 +550,10 @@ row(
     await destination.waitAccepted(2);
     const lost = performance.now();
     await page.close();
+    if (assertSessionIdle) {
+      const clean = await expectClean(server, [destination], sessionIdleTimeoutMs + 10_000);
+      context.evidence("sessionsAfterPageLoss", clean.activeSessions);
+    }
     await server.untilLog(
       (logs) => logs.filter((entry) => entry.event === "close").length === 2,
       80_000,
@@ -476,11 +564,28 @@ row(
       .filter((entry) => entry.event === "close")
       .map((entry) => ("reason" in entry ? entry.reason : ""));
     expect(reasons).not.toContain("fin");
-    // The page is gone with its sessions; nothing is left to close.
-    await expectClean(server, [destination], 15_000);
+    if (assertSessionIdle) {
+      await server.untilLog(
+        (logs) => logs.some((entry) => entry.event === "session-idle"),
+        5_000,
+        "session-idle after page loss",
+      );
+      await server.stop();
+      return;
+    }
+    if (sessionOutlivesPage) {
+      await server.until(
+        (snapshot) => snapshot.activeStreams === 0 && snapshot.flows.length === 0,
+        15_000,
+        "streams released",
+      );
+      await destination.settled(destination.accepted.length, 15_000);
+      await closeBrowser();
+    }
+    await expectClean(server, [destination], sessionOutlivesPage ? 90_000 : 15_000);
     await server.stop();
   },
-  120_000,
+  150_000,
 );
 
 row(
@@ -550,6 +655,13 @@ row(
     // session.ready reported.
     await allowed.close();
     await refused.close();
+    // Only Chromium writes a net log; elsewhere the session results above are the evidence. The
+    // refusal is an answer, so the session fails before the page's 10 s ready cap.
+    if (engine !== "chromium") {
+      if (!context.divergence) expect(result.error).not.toContain("not ready in 10 s");
+      await server.stop(context.divergence ? "SIGKILL" : "SIGTERM");
+      return;
+    }
     const seen = {
       allowed: await readNetLog(join(scratch, "allowed.json")),
       refused: await readNetLog(join(scratch, "refused.json")),
@@ -678,6 +790,69 @@ row(
   60_000,
 );
 
+/**
+ * Chromium rejects createBidirectionalStream when the peer's stream limit is used up. Firefox waits
+ * for more stream credit, as the WebTransport spec says, so with the TypeScript server's 63 usable
+ * streams the 64th open never settles while the other 63 stay open.
+ */
+const creditWaits = engine === "firefox";
+
+type Admitted = { id: number; seed: number; size: number };
+
+function admittedStream(open: WtOpen, seed: number, i: number): Admitted[] {
+  if (!open.ok || open.id === undefined) return [];
+  return [{ id: open.id, seed, size: 64 * 1024 + i }];
+}
+
+async function expectIntact(page: WtPage, admitted: readonly Admitted[]) {
+  const ends = await Promise.all(
+    admitted.map(async ({ id, seed, size }) => {
+      await page.write(id, seed, size);
+      await page.fin(id);
+      const status = await page.until(id, "s.end", 30_000);
+      return { received: status.received - size, mismatch: status.mismatch, end: status.end };
+    }),
+  );
+  expect(ends).toEqual(admitted.map(() => ({ received: 0, mismatch: -1, end: "graceful" })));
+}
+
+/**
+ * The TypeScript divergence under Firefox: 63 opens are admitted, the 64th waits for stream credit
+ * without reaching the server, and it opens and completes once the other 63 have ended.
+ */
+async function waitsForCredit(
+  context: RowContext,
+  page: WtPage,
+  destination: Target,
+  pending: readonly Promise<WtOpen>[],
+  seeds: readonly number[],
+) {
+  const settled: (WtOpen | undefined)[] = pending.map(() => undefined);
+  let count = 0;
+  let reached63: () => void = () => {};
+  const sixtyThree = new Promise<void>((resolve) => (reached63 = resolve));
+  pending.forEach((open, i) =>
+    open.then((result) => {
+      settled[i] = result;
+      count += 1;
+      if (count === 63) reached63();
+    }),
+  );
+  await sixtyThree;
+  const waiting = settled.flatMap((open, i) => (open ? [] : [i]));
+  context.evidence("waiting", waiting);
+  expect(waiting).toHaveLength(1);
+  const first = settled.flatMap((open, i) => (open ? admittedStream(open, seeds[i]!, i) : []));
+  expect(first).toHaveLength(63);
+  expect(destination.accepted).toHaveLength(63);
+  await expectIntact(page, first);
+  const last = waiting[0]!;
+  const late = admittedStream(await pending[last]!, seeds[last]!, last);
+  expect(late).toHaveLength(1);
+  expect(destination.accepted).toHaveLength(64);
+  await expectIntact(page, late);
+}
+
 row(
   "g5.wt.concurrency-64",
   "64 admitted streams doing I/O on one WebTransport session",
@@ -690,20 +865,23 @@ row(
     context.carrier("webtransport");
     const seeds = Array.from({ length: 64 }, () => newSeed());
     // Admission barrier: every stream is created and answered before any stream writes data.
-    const opens = await Promise.all(
-      seeds.map((seed) => page.open({ ...stream(server, token), session: "shared", seed })),
+    const pending = seeds.map((seed) =>
+      page.open({ ...stream(server, token), session: "shared", seed }),
     );
+    if (context.divergence && creditWaits) {
+      await waitsForCredit(context, page, destination, pending, seeds);
+      await clean(page, server, [destination], 20_000);
+      await server.stop();
+      return;
+    }
+    const opens = await Promise.all(pending);
     const refused = opens.flatMap((open, i) => (open.ok ? [] : [{ i, code: open.code }]));
     context.evidence("refused", refused);
     context.evidence(
       "errors",
       opens.flatMap((open) => (open.error ? [open.error] : [])),
     );
-    const admitted = opens.flatMap((open, i) =>
-      open.ok && open.id !== undefined
-        ? [{ id: open.id, seed: seeds[i]!, size: 64 * 1024 + i }]
-        : [],
-    );
+    const admitted = opens.flatMap((open, i) => admittedStream(open, seeds[i]!, i));
     if (context.divergence) {
       // Recorded TypeScript result: exactly one stream is never created; the server refuses none.
       expect(refused).toHaveLength(1);
@@ -713,15 +891,7 @@ row(
     }
     expect(destination.accepted).toHaveLength(admitted.length);
     // Every admitted stream then completes its I/O intact.
-    const ends = await Promise.all(
-      admitted.map(async ({ id, seed, size }) => {
-        await page.write(id, seed, size);
-        await page.fin(id);
-        const status = await page.until(id, "s.end", 30_000);
-        return { received: status.received - size, mismatch: status.mismatch, end: status.end };
-      }),
-    );
-    expect(ends).toEqual(admitted.map(() => ({ received: 0, mismatch: -1, end: "graceful" })));
+    await expectIntact(page, admitted);
     await clean(page, server, [destination], 20_000);
     await server.stop();
   },
@@ -795,7 +965,7 @@ row(
     const liveStatus = await page.until(live, "s.end || s.text === 'live'", 10_000);
     context.evidence("liveSession", liveStatus.end ?? "survived");
     // Recorded TypeScript result: the swap resets the live session with code 4 (shutdown/rotation).
-    if (context.divergence) expect(liveStatus.end).toBe("reset:4");
+    if (context.divergence) expectReset(liveStatus.end, 4);
     else
       expect({ end: liveStatus.end, text: liveStatus.text }).toEqual({ end: null, text: "live" });
     for (const id of [fresh].concat(liveStatus.end ? [] : [live])) {
@@ -828,6 +998,97 @@ row(
     expect(body.webtransport.certificateHashes[0]!.algorithm).toBe("sha-256");
     const denied = await page.discovery(server.endpoint, "v1.garbage.token");
     expect(denied.status).toBe(401);
+    await server.stop();
+  },
+);
+
+/** A WebSocket echo stream from the page's origin, proven live. */
+async function webSocketStream(server: RunningServer, page: WtPage, token: string) {
+  const ws = await openWebSocket(
+    server,
+    { host: HOST, port: 9000 },
+    { origin: page.origin, token },
+  );
+  if (!ws.ok) throw new Error(JSON.stringify(ws));
+  return ws.stream;
+}
+
+async function closeWebSocket(stream: Awaited<ReturnType<typeof webSocketStream>>) {
+  stream.fin();
+  expect((await stream.close()).code).toBe(1000);
+}
+
+row(
+  "g3.wt.cross-carrier-global",
+  "maxConnections counts WebSocket and WebTransport streams together",
+  async (context) => {
+    const destination = await target(echo);
+    const { page, server } = await setup({
+      destinations: [destination.destination(HOST)],
+      limits: { maxConnections: 2 },
+    });
+    context.carrier("webtransport");
+    context.carrier("websocket");
+    const tokenFor = (sub: string) => mint(server.secret, { sub });
+    const ws = await webSocketStream(server, page, tokenFor("a"));
+    const wt = await opened(page, { ...stream(server, tokenFor("b")), session: "shared" });
+    // Both carriers' slots are taken: a third stream is refused on either carrier.
+    const excessWt = await page.open({
+      ...stream(server, tokenFor("c")),
+      session: "shared",
+      resetOnWriteFailure: true,
+    });
+    expectResetOpen(excessWt, 3);
+    const excessWs = await openWebSocket(
+      server,
+      { host: HOST, port: 9000 },
+      { origin: page.origin, token: tokenFor("c") },
+    );
+    expect(excessWs.ok ? "open" : excessWs.code).toBe("limit");
+    // Ending the WebSocket stream frees a slot a WebTransport stream can take.
+    await closeWebSocket(ws);
+    await server.until((value) => value.activeStreams === 1, 5000, "WebSocket slot released");
+    const next = await opened(page, { ...stream(server, tokenFor("c")), session: "shared" });
+    for (const id of [wt, next]) {
+      await page.fin(id);
+      expect((await page.until(id, "s.end", 10_000)).end).toBe("graceful");
+    }
+    await clean(page, server, [destination]);
+    await server.stop();
+  },
+);
+
+row(
+  "g3.wt.cross-carrier-subject",
+  "maxConnectionsPerSubject counts one subject's streams on both carriers together",
+  async (context) => {
+    const destination = await target(echo);
+    const { page, server } = await setup({
+      destinations: [destination.destination(HOST)],
+      limits: { maxConnectionsPerSubject: 1 },
+    });
+    context.carrier("webtransport");
+    context.carrier("websocket");
+    const subject = mint(server.secret, { sub: "shared-subject" });
+    const ws = await webSocketStream(server, page, subject);
+    const denied = await page.open({ ...stream(server, subject), session: "s" });
+    expectServerEnded(context, denied);
+    expect(denied).toMatchObject({ ok: false, code: "limit" });
+    // Another subject is not affected, and the subject's slot comes back when its stream ends.
+    const other = await opened(page, {
+      ...stream(server, mint(server.secret, { sub: "other" })),
+      session: "s",
+    });
+    await closeWebSocket(ws);
+    await server.until((value) => value.activeStreams === 1, 5000, "subject slot released");
+    const again = await opened(page, { ...stream(server, subject), session: "s" });
+    for (const id of [other, again]) {
+      await page.fin(id);
+      expect((await page.until(id, "s.end", 10_000)).end).toBe("graceful");
+    }
+    // The denied WebTransport open never reached the target.
+    expect(destination.accepted).toHaveLength(3);
+    await clean(page, server, [destination]);
     await server.stop();
   },
 );

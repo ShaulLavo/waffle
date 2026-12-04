@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import {
   closeSync,
   fsyncSync,
@@ -607,17 +608,15 @@ export function assertIdentity(actual: Record<string, string>, expected: unknown
 
 /** Inert original runner from c312af63a554602906b462a2b49c7d5e14a97c5b, not executed by
  * this self-contained root control. The live process suite evolves independently. */
-export const historicalRunnerPath = new URL(
-  "./fixtures/process-root-navigation-original-runner.txt",
-  import.meta.url,
-).pathname;
+export const historicalRunnerPath = fileURLToPath(
+  new URL("./fixtures/process-root-navigation-original-runner.txt", import.meta.url),
+);
 
 /** Inert copy of the root bun.lock that #101 approved for this diagnostic (2c3dc3a, unchanged
  * through c312af63). Tests check provenance against it; a live run checks the actual lockfile. */
-export const historicalLockfilePath = new URL(
-  "./fixtures/process-root-navigation-original-bun-lock.txt",
-  import.meta.url,
-).pathname;
+export const historicalLockfilePath = fileURLToPath(
+  new URL("./fixtures/process-root-navigation-original-bun-lock.txt", import.meta.url),
+);
 
 export function assertSourceProvenance(lockfilePath: string, runnerPath: string): void {
   if (

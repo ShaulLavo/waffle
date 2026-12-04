@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import { expect, test } from "bun:test";
 import {
   BrowserProcessBroker,
@@ -96,14 +97,14 @@ test("kill joins a late adapter handle and its physical stop", async () => {
 
 test("a real generic command Worker can start within the bounded runtime and exit 130", () => {
   // A fresh page ledger keeps backing retained by another test outside this budget.
-  const entry = new URL("./fixtures/command-bounded-admission.ts", import.meta.url).pathname;
+  const entry = fileURLToPath(new URL("./fixtures/command-bounded-admission.ts", import.meta.url));
   const attempt = Bun.spawnSync([process.execPath, entry], { timeout: 30_000 });
   expect(attempt.exitCode, attempt.stderr.toString()).toBe(0);
   expect(attempt.stderr.toString()).toBe("");
 }, 35_000);
 
 test("guest programs and leader exit follow the command's policies in real Workers", () => {
-  const entry = new URL("./fixtures/command-policies.ts", import.meta.url).pathname;
+  const entry = fileURLToPath(new URL("./fixtures/command-policies.ts", import.meta.url));
   const attempt = Bun.spawnSync([process.execPath, entry], { timeout: 60_000 });
   // The two refused starts are reported on stderr by design, so only the status is the verdict.
   expect(attempt.exitCode, attempt.stderr.toString()).toBe(0);
@@ -127,7 +128,7 @@ test("command policies reject unknown values before any process is reserved", as
 });
 
 test("runtime disposal failure rejects the command before broker disposal and cancels stdin", () => {
-  const entry = new URL("./fixtures/command-disposal.ts", import.meta.url).pathname;
+  const entry = fileURLToPath(new URL("./fixtures/command-disposal.ts", import.meta.url));
   const attempt = Bun.spawnSync([process.execPath, entry], { timeout: 5000 });
   expect(attempt.stderr.toString()).toBe("");
   expect(attempt.exitCode).toBe(0);

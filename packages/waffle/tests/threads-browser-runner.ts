@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
 import { mkdir, copyFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
@@ -6,10 +7,12 @@ import { threadBrowserModes, type ThreadBrowserMode } from "./threads-browser-co
 import { runIsolatedPages } from "./isolated-page-runner.ts";
 
 export const threadBrowserSources = {
-  "/threads-page.js": new URL("./threads-browser-page.ts", import.meta.url).pathname,
-  "/threads-guest.js": new URL("./threads-browser-guest-worker.ts", import.meta.url).pathname,
-  "/threads-service.js": new URL("./threads-browser-service-worker.ts", import.meta.url).pathname,
-  "/fs-worker.js": new URL("../browser/fs-worker.ts", import.meta.url).pathname,
+  "/threads-page.js": fileURLToPath(new URL("./threads-browser-page.ts", import.meta.url)),
+  "/threads-guest.js": fileURLToPath(new URL("./threads-browser-guest-worker.ts", import.meta.url)),
+  "/threads-service.js": fileURLToPath(
+    new URL("./threads-browser-service-worker.ts", import.meta.url),
+  ),
+  "/fs-worker.js": fileURLToPath(new URL("../browser/fs-worker.ts", import.meta.url)),
 };
 /** @public Prepare a portable, compiler-free packet for the actual Safari runner. */
 export async function prepareThreadsBrowser(directory: string, receiptDirectory: string) {
@@ -56,7 +59,7 @@ export async function prepareThreadsBrowser(directory: string, receiptDirectory:
   };
   await Bun.write(join(directory, "manifest.json"), JSON.stringify(manifest, null, 2) + "\n");
   const runner = await Bun.build({
-    entrypoints: [new URL("./threads-safari-runner.ts", import.meta.url).pathname],
+    entrypoints: [fileURLToPath(new URL("./threads-safari-runner.ts", import.meta.url))],
     target: "bun",
     minify: true,
   });

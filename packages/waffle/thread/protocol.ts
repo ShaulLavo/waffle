@@ -1,5 +1,7 @@
 import type { FileStat } from "../core/filesystem.ts";
 
+export const THREAD_TERMINAL_SIGNAL_BYTES = Int32Array.BYTES_PER_ELEMENT;
+
 export type ThreadKey = Readonly<{ directory: string; pid: number; tid: number }>;
 export type CallKey = Readonly<{ thread: ThreadKey; sequence: number }>;
 export type GuestSpan = Readonly<{ address: number; length: number }>;

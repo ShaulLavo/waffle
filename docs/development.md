@@ -2,7 +2,7 @@
 
 How to build, check and change Waffle. For using it, start with [Getting started](getting-started.md).
 
-The runtime package lives in `packages/waffle`. The repository root is a private Bun workspace. Existing consumers retain their exact pre-move Git pins ([ADR 001](adr/001-install-as-an-exact-commit-git-dependency.md)); future pins use a prepared runtime release archive after it exists. No npm publication is configured.
+The runtime package lives in `packages/waffle`. The repository root is a private Bun workspace. Existing consumers retain their exact Git pins ([ADR 001](adr/001-install-as-an-exact-commit-git-dependency.md)). The runtime and relay are also published to npm.
 
 ## Set up
 
@@ -14,7 +14,7 @@ bun install --cwd site --frozen-lockfile
 bun run prepare:package
 ```
 
-`bun run build:network` builds the Rust Wasm and its translated ArrayBuffer factory with pinned npm Binaryen 132 invoked by Bun. `bun run size:network` reports its independent budgets. Native and compiled-module tests run with `WAFFLE_TCP_MODULE=$PWD/packages/waffle/browser/net/network.wasm bun run test:network:rust`.
+`bun run build:network` builds the Rust Wasm and its translated ArrayBuffer factory with pinned npm Binaryen 132 invoked by Bun. `bun run size:network` measures its Wasm and JavaScript artifacts. Native and compiled-module tests run with `WAFFLE_TCP_MODULE=$PWD/packages/waffle/browser/net/network.wasm bun run test:network:rust`.
 
 `bun run --cwd packages/waffle tooling/build-network.ts --verify` checks the artifact against all producer inputs, both SHA-256 checksums and the 136-slab allocator trace without running Cargo or the translator. CI restores this artifact outside `packages/waffle/dist/` and sets `WAFFLE_NETWORK_PREBUILT=1`, so missing, stale or corrupt assets fail before dist changes rather than building again.
 
@@ -36,7 +36,8 @@ bun run size
 
 - `bun run quality` runs lint, format check, three TypeScript configurations, the landing site's type check, unused-code detection, duplicate detection and the probes that prove each gate fails when it should. [Quality gates](quality.md) lists what each one covers.
 - `bun run test` runs the unit tests. To run one file, pass its path: `bun test packages/waffle/tests/runtime-ergonomics.test.ts`.
-- `bun run size` bundles `packages/waffle/core`, the VFS guest adapter, the OPFS I/O Worker, the kernel Worker, `packages/waffle/proc`, `workspaces.ts` and the preview service Worker. It fails if `core`, the guest adapter, the OPFS Worker, the single-file kernel Worker, the persistent runtime union or `workspaces.ts` exceeds its gzip budget in `packages/waffle/tooling/runtime-size.ts`, and prints each size in bytes. `kernelWorkerFlowsGzip` reports, without a budget, what the kernel Worker loads for IDB and OPFS: page-only, after the first rooted handle (`rootOpen`, not scoped views), after the first guest, the install union with page code and guest adapter, and every emitted chunk. Each flow row is the static-import closure of the worker entry chunk plus the dynamic-entry chunks for the modules that request passes to `import()`, with each chunk counted once. Single-file sizes come from `Bun.build({ target: "browser", format: "esm", minify: true })`. Split rows add `splitting: true, metafile: true`. Every `.js` output is measured with gzip level 9.
+- `bun run size` measures the core, VFS guest adapter, OPFS I/O Worker, kernel Worker, process bundle, workspaces and preview service Worker. The kernel Worker rows show what IDB and OPFS load on a page, after the first rooted handle, after the first guest, and for the install union with the page code and guest adapter. Each flow counts the static imports of its entry and selected dynamic entries once. Bun builds minified browser ESM and uses code splitting for flow rows. JavaScript is measured with gzip level 9.
+- `bun run size:gpu` measures the gzip sizes of the display, GPU guest and GPU service bundles. CI combines the three measurements in the core job summary and compares each result with the pull request merge base.
 - `bun run --cwd packages/waffle format` rewrites files that `bun run format:check` rejects. The formatter covers every page in `docs/`, so run it after editing Markdown.
 - `bun run test:ci` checks which paths trigger which CI jobs.
 
@@ -227,10 +228,31 @@ Run `bun run format:check` and `bun run test:ci` after a docs change. Public pag
 
 ## Release the runtime
 
-Changesets versions `@waffle-os/runtime` and `@waffle-os/relay` together. The release workflow
-packs the versioned commit on `main`, checks the exact retained archives, and publishes them to
-npm with provenance. Changesets pushes the package tags after npm readback confirms the archive
-digests and `gitHead`.
+Cut a release from a clean checkout when you are ready to publish. Changesets versions
+`@waffle-os/runtime` and `@waffle-os/relay` together and updates the lockfile and changelogs.
+
+```sh
+git fetch origin main
+git switch -c "release/runtime-$(date -u +%Y%m%d-%H%M%S)" origin/main
+bun install --frozen-lockfile --ignore-scripts
+bun run release:version
+git add -A
+git diff --cached --stat
+git commit -m "Version Packages"
+git push -u origin HEAD
+gh pr create --base main --title "Version Packages"
+```
+
+Merge the PR after **Complete CI gate** passes. Other PRs can merge while the release PR runs
+CI. Changesets added to `main` after the cut stay available for the next release.
+
+The Release workflow waits for push CI to pass on the versioned commit on `main`. It packs that
+commit, checks the retained archives, and publishes them to npm with provenance. Changesets pushes
+the package tags after npm readback confirms the archive digests and `gitHead`.
+
+If infrastructure interrupts CI, rerun the push CI for the versioned commit. Once it passes,
+rerun the failed Release workflow for that same commit. If publication is interrupted after CI
+passes, rerun the failed Release job. If CI finds a code defect, fix it and cut a new patch release.
 
 From a clean checkout, pack and verify candidate archives without publishing.
 

@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import assert from "node:assert/strict";
 import { mock } from "bun:test";
 import type { NodeWebTransportRelayOptions } from "../src/node-webtransport-options.js";
@@ -9,7 +10,7 @@ else await verifyConstructionBoundary(mode);
 
 async function verifyBrowserFixture(): Promise<void> {
   const { createNodeRelayServer } = await import("../src/node.js");
-  const entry = new URL("../src/node-webtransport.ts", import.meta.url).pathname;
+  const entry = fileURLToPath(new URL("../src/node-webtransport.ts", import.meta.url));
   mock.module(entry, () => ({
     createNodeWebTransportRelayServer(options: NodeWebTransportRelayOptions) {
       snapshotWebTransportAddress(options.tcp.webtransport);
@@ -31,7 +32,7 @@ async function verifyConstructionBoundary(mode: string | undefined): Promise<voi
   let constructions = 0;
   const reached = new Error("HTTP construction reached");
   mock.module("@fails-components/webtransport", () => ({ Http3Server: class {} }));
-  const entry = new URL("../src/node-server.ts", import.meta.url).pathname;
+  const entry = fileURLToPath(new URL("../src/node-server.ts", import.meta.url));
   mock.module(entry, () => ({
     createNodeServer() {
       constructions++;

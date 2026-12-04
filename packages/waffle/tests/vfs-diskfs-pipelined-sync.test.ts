@@ -1,5 +1,19 @@
 import { describe, expect, test } from "bun:test";
-import { BLOCK_SIZE, Errno, VfsEngine, VfsErrnoError, type ErrnoCode } from "../vfs/index.js";
+import {
+  BLOCK_SIZE,
+  Errno,
+  ROOT_CALLER,
+  TmpfsDriver,
+  VfsEngine,
+  VfsErrnoError,
+  type ErrnoCode,
+} from "../vfs/index.js";
+import {
+  LANE_PAYLOAD_BYTES,
+  LaneSupervisor,
+  VfsGuestClient,
+  VfsKernelDispatcher,
+} from "../vfs/transport/index.js";
 import { DiskfsDriver, FaultingMemoryDisk } from "../vfs/diskfs/index.js";
 import type { ExtentWriteBatchItem } from "../vfs/diskfs/disk.js";
 import { VfsKernelWorkerHost } from "../vfs/worker/kernel-worker.js";
@@ -86,7 +100,7 @@ async function mount(disk: FaultingMemoryDisk, formatIfEmpty = true) {
   const engine = new VfsEngine();
   await engine.mount({ at: "/", driver });
   const root = await engine.openRoot("/");
-  return { driver, root };
+  return { driver, engine, root };
 }
 
 type Root = Awaited<ReturnType<typeof mount>>["root"];
@@ -409,6 +423,317 @@ describe("diskfs pipelined sync: root barriers run off the mutation path", () =>
     await driver.rotateFallbackSlot();
     expect((await driver.sync(BigInt(Number.MAX_SAFE_INTEGER))).throughMutation).toBe(kept);
   });
+
+  test("O_SYNC rejects a rolled-back write even after its sequence is reused", async () => {
+    const disk = new HeldBarrierDisk();
+    const { driver, root } = await mount(disk);
+    const file = await root.open("sync.txt", { access: "write", create: true, sync: true });
+    const durable = await driver.sync(0n);
+    const apply = driver.apply.bind(driver);
+    driver.apply = async (caller, operation) => {
+      const applied = await apply(caller, operation);
+      if (operation.kind !== "write") return applied;
+      disk.faults.shortWriteNext = true;
+      expect(await errnoOf(driver.sync(0n))).toBe(Errno.EIO);
+      await apply(caller, { ...operation, bytes: enc.encode("other") });
+      expect((await driver.sync(0n)).throughMutation).toBe(durable.throughMutation + 1n);
+      return applied;
+    };
+
+    try {
+      expect(await errnoOf(file.write(enc.encode("discarded")))).toBe(Errno.EIO);
+      expect(await file.seek(0n, "current")).toBe(0n);
+      const reopened = await mount(disk.cloneAfterCrash(), false);
+      expect(await readText(reopened.root, "sync.txt")).toBe("other");
+    } finally {
+      await file.close();
+      await driver.release();
+    }
+  });
+
+  test("streamed O_SYNC append places its first frame at the surviving EOF", async () => {
+    const disk = new FaultingMemoryDisk();
+    const { driver, root } = await mount(disk);
+    await writeText(root, "append.txt", "a");
+    await driver.sync(0n);
+    const pending = await root.open("append.txt", { access: "write", append: true });
+    await pending.write(enc.encode("zzz"));
+    await pending.close();
+    const file = await root.open("append.txt", { access: "write", append: true, sync: true });
+    const frames = [enc.encode("x"), enc.encode("y")];
+    let frame = 0;
+
+    const pullFrame = async () => {
+      if (frame === 0) {
+        disk.faults.shortWriteNext = true;
+        expect(await errnoOf(driver.sync(0n))).toBe(Errno.EIO);
+      }
+      return frames[frame++];
+    };
+
+    try {
+      const count = await file.writeFramed(pullFrame);
+      expect(count).toBe(2);
+      expect(await file.seek(0n, "current")).toBe(3n);
+      const reopened = await mount(disk.cloneAfterCrash(), false);
+      expect(await readText(reopened.root, "append.txt")).toBe("axy");
+    } finally {
+      await file.close();
+      await driver.release();
+    }
+  });
+
+  test("streamed append resumes at EOF when a mounted driver returns no newOffset", async () => {
+    const engine = new VfsEngine();
+    const driver = new TmpfsDriver({ budget: engine.tmpfsBudget });
+    await engine.mount({ at: "/", driver });
+    const root = await engine.openRoot("/");
+    await writeText(root, "append.txt", "abc");
+    const file = await root.open("append.txt", { access: "write", append: true, sync: true });
+    const apply = driver.apply.bind(driver);
+    driver.apply = async (caller, operation) => ({
+      ...(await apply(caller, operation)),
+      inode: undefined,
+      newOffset: undefined,
+    });
+
+    try {
+      const frames = [enc.encode("x"), enc.encode("y")];
+      expect(await file.writeFramed(async () => frames.shift())).toBe(2);
+      expect(await file.seek(0n, "current")).toBe(5n);
+      expect(await readText(root, "append.txt")).toBe("abcxy");
+    } finally {
+      await file.close();
+      await driver.release();
+    }
+  });
+
+  test.each(["inode returned", "no inode returned"])(
+    "streamed O_SYNC keeps the first append frame when EOF lookup fails (%s)",
+    async (shape) => {
+      const returnsInode = shape === "inode returned";
+      const disk = new FaultingMemoryDisk();
+      const { driver, root } = await mount(disk);
+      await writeText(root, "append.txt", "abc");
+      await driver.sync(0n);
+      const file = await root.open("append.txt", { access: "write", append: true, sync: true });
+      const apply = driver.apply.bind(driver);
+      const getattr = driver.getattr.bind(driver);
+      let failLookup = false;
+      driver.apply = async (caller, operation) => {
+        const applied = await apply(caller, operation);
+        if (operation.kind !== "write") return applied;
+        failLookup = true;
+        return {
+          ...applied,
+          newOffset: undefined,
+          inode: returnsInode ? applied.inode : undefined,
+        };
+      };
+      driver.getattr = async (caller, inode) => {
+        if (failLookup) throw new VfsErrnoError(Errno.EIO, "EOF lookup failed");
+        return getattr(caller, inode);
+      };
+
+      try {
+        const frames = [enc.encode("x"), enc.encode("y")];
+        const write = file.writeFramed(async () => frames.shift());
+        if (returnsInode) expect(await write).toBe(2);
+        else expect(await errnoOf(write)).toBe(Errno.EIO);
+        const reopened = await mount(disk.cloneAfterCrash(), false);
+        expect(await readText(reopened.root, "append.txt")).toBe(returnsInode ? "abcxy" : "abcx");
+      } finally {
+        await file.close();
+        await driver.release();
+      }
+    },
+  );
+
+  test("streamed O_SYNC reports a watch change before a rename during its barrier", async () => {
+    const disk = new HeldBarrierDisk();
+    const { driver, root } = await mount(disk);
+    const file = await root.open("before.txt", { access: "write", create: true, sync: true });
+    await driver.sync(0n);
+    const watcher = root.watch({ recursive: true })[Symbol.asyncIterator]();
+    const first = watcher.next();
+    disk.holdPublishAt = disk.publishes + 1;
+    const frames = [enc.encode("hello")];
+    const write = track(file.writeFramed(async () => frames.shift()));
+
+    try {
+      await disk.barrierHeld();
+      await root.rename("before.txt", "after.txt");
+      disk.releaseBarriers();
+      expect(await write.promise).toBe(5);
+      const batch = await first;
+      if (batch.done || batch.value.kind !== "changes") throw new Error("Expected a watch change");
+      expect(batch.value.changes.map(({ kind, path }) => [kind, dec.decode(path)])).toEqual([
+        ["modify", "before.txt"],
+      ]);
+      const reopened = await mount(disk.cloneAfterCrash(), false);
+      expect(await readText(reopened.root, "before.txt")).toBe("hello");
+    } finally {
+      disk.releaseBarriers();
+      await write.promise.catch(() => undefined);
+      await watcher.return?.();
+      await file.close();
+      await driver.release();
+    }
+  });
+
+  test("streamed O_SYNC counts applied bytes when a watch lookup fails", async () => {
+    const disk = new HeldBarrierDisk();
+    const { driver, root } = await mount(disk);
+    const file = await root.open("watched.txt", { access: "write", create: true, sync: true });
+    await driver.sync(0n);
+    const watcher = root.watch({ recursive: true })[Symbol.asyncIterator]();
+    const first = watcher.next();
+    const getParentLinks = driver.getParentLinks.bind(driver);
+    let lookups = 0;
+    driver.getParentLinks = async (inode, limit) => {
+      if (++lookups === 2) throw new VfsErrnoError(Errno.EIO, "watch read failed");
+      return getParentLinks(inode, limit);
+    };
+
+    try {
+      const frames = [enc.encode("x"), enc.encode("y")];
+      expect(await file.writeFramed(async () => frames.shift())).toBe(2);
+      expect(await file.seek(0n, "current")).toBe(2n);
+      expect((await first).value?.kind).toBe("changes");
+      expect((await watcher.next()).value).toEqual({ kind: "gap", reason: "overflow" });
+      const reopened = await mount(disk.cloneAfterCrash(), false);
+      expect(await readText(reopened.root, "watched.txt")).toBe("xy");
+    } finally {
+      await watcher.return?.();
+      await file.close();
+      await driver.release();
+    }
+  });
+
+  test("streamed O_SYNC counts applied bytes when a namespace listener throws", async () => {
+    const disk = new HeldBarrierDisk();
+    const { driver, engine, root } = await mount(disk);
+    const file = await root.open("listener.txt", { access: "write", create: true, sync: true });
+    await driver.sync(0n);
+    let calls = 0;
+    let delivered = 0;
+    const stopThrowing = engine.onNamespaceChange(() => {
+      if (++calls === 2) throw new Error("listener failed");
+    });
+    const stopCounting = engine.onNamespaceChange(() => {
+      delivered++;
+    });
+
+    try {
+      const frames = [enc.encode("x"), enc.encode("y")];
+      expect(await file.writeFramed(async () => frames.shift())).toBe(2);
+      expect(await file.seek(0n, "current")).toBe(2n);
+      expect(delivered).toBe(2);
+      const reopened = await mount(disk.cloneAfterCrash(), false);
+      expect(await readText(reopened.root, "listener.txt")).toBe("xy");
+    } finally {
+      stopThrowing();
+      stopCounting();
+      await file.close();
+      await driver.release();
+    }
+  });
+
+  test("streamed O_SYNC settles the accepted prefix when the next pull rejects", async () => {
+    const disk = new HeldBarrierDisk();
+    const { driver, root } = await mount(disk);
+    const file = await root.open("partial.txt", { access: "write", create: true, sync: true });
+    await driver.sync(0n);
+    let first = true;
+
+    try {
+      const count = await file.writeFramed(async () => {
+        if (!first) throw new VfsErrnoError(Errno.EIO, "continuation failed");
+        first = false;
+        return enc.encode("x");
+      });
+      expect(count).toBe(1);
+      expect(await file.seek(0n, "current")).toBe(1n);
+      const prefix = await mount(disk.cloneAfterCrash(), false);
+      expect(await readText(prefix.root, "partial.txt")).toBe("x");
+      expect(await file.write(enc.encode("z"))).toBe(1);
+      const reopened = await mount(disk.cloneAfterCrash(), false);
+      expect(await readText(reopened.root, "partial.txt")).toBe("xz");
+    } finally {
+      await file.close();
+      await driver.release();
+    }
+  });
+
+  test.each([1, 2, 3])(
+    "streamed O_SYNC counts only the durable prefix after frame %i rolls back",
+    async (failFrame) => {
+      const disk = new HeldBarrierDisk();
+      const { driver, engine } = await mount(disk);
+      const supervisor = new LaneSupervisor();
+      const dispatcher = new VfsKernelDispatcher(engine, supervisor, {
+        maxFramedWriteBytes: LANE_PAYLOAD_BYTES,
+      });
+      const lane = supervisor.admitLane();
+      const channel = new MessageChannel();
+      dispatcher.attachLane(lane.view, channel.port1, { caller: ROOT_CALLER });
+      const guest = new VfsGuestClient({
+        laneId: lane.view.laneId,
+        sab: lane.view.sab,
+        doorbellPort: channel.port2,
+        ownerEpoch: lane.ownerEpoch,
+        caller: ROOT_CALLER,
+      });
+
+      try {
+        const fd = await guest.open("/framed.bin", { access: "write", create: true, sync: true });
+        await driver.sync(0n);
+        const apply = driver.apply.bind(driver);
+        let frames = 0;
+        let failedBarrier: Promise<ErrnoCode | undefined> | undefined;
+        driver.apply = async (caller, operation) => {
+          const applied = await apply(caller, operation);
+          if (operation.kind !== "write") return applied;
+          frames++;
+          if (failedBarrier) {
+            disk.releaseBarriers();
+            expect(await failedBarrier).toBe(Errno.EIO);
+            return applied;
+          }
+          if (failFrame === 3 && frames === 2) {
+            disk.holdPublishAt = disk.publishes + 1;
+            disk.failPublishAt = disk.holdPublishAt;
+            failedBarrier = errnoOf(driver.sync(0n));
+            await disk.barrierHeld();
+            return applied;
+          }
+          if (frames === failFrame) {
+            disk.faults.shortWriteNext = true;
+            expect(await errnoOf(driver.sync(0n))).toBe(Errno.EIO);
+            return applied;
+          }
+          if (frames < failFrame) await driver.sync(0n);
+          return applied;
+        };
+        const prefix = new Uint8Array(LANE_PAYLOAD_BYTES).fill(0x61);
+        const tail = new Uint8Array(LANE_PAYLOAD_BYTES).fill(0x62);
+        const chunks = failFrame === 3 ? [prefix, tail, tail] : [prefix, tail];
+        const write = guest.writev(fd, chunks);
+        const expected = failFrame === 1 ? 0 : prefix.length;
+        if (expected === 0) expect(await errnoOf(write)).toBe(Errno.EIO);
+        else expect(await write).toBe(expected);
+        expect(await guest.seek(fd, 0n, "current")).toBe(BigInt(expected));
+        const reopened = await mount(disk.cloneAfterCrash(), false);
+        const actual = (await reopened.root.readFile("framed.bin")).bytes;
+        expect(actual).toEqual(prefix.subarray(0, expected));
+      } finally {
+        disk.releaseBarriers();
+        guest.close();
+        await dispatcher.close();
+        await driver.release();
+      }
+    },
+  );
 
   test("release covers a mutation admitted while an earlier freeze was writing", async () => {
     const disk = new HeldBarrierDisk();

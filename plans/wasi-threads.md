@@ -305,7 +305,7 @@ Proposed new TypeScript modules may live under `packages/waffle/thread/`: protoc
 process-owned controller, worker client, backing owner, and shared descriptor views. File names
 are provisional; ownership boundaries are not. Keep the ABI adapter separate from scheduling,
 accounting, and resource sharing. Load the implementation only for a threaded launch. Preserve
-source-only consumers, prepared Node exports, and the existing bundle-size gates.
+source-only consumers, prepared Node exports, and the bundle size report.
 
 ## Ownership model
 

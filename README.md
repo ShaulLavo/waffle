@@ -20,7 +20,7 @@
 
 Waffle is a browser kernel written directly for WebAssembly programs. A page creates one runtime with `createRuntime()`. Every guest process borrows its shared filesystem, process table, pipes, sockets, terminal control, and loopback network instead of bringing its own isolated sandbox.
 
-Most "OS in the browser" runtimes take one of two paths. Whole-machine emulators (v86, QEMU) emulate a full PC and pay for every instruction. Linux-in-Wasm kernels (such as unkernel) compile Linux itself to WebAssembly and emulate an ARM64 CPU on top, which gives real Linux syscalls at the cost of a ~10 MB browser boot (kernel plus Alpine image) and an emulated user space. Waffle takes the native WebAssembly path: an 18.6 KB gzipped WASI core with lazy VFS and process services and zero CPU emulation, running compiled WebAssembly programs at native browser engine speed.
+Most "OS in the browser" runtimes take one of two paths. Whole-machine emulators (v86, QEMU) emulate a full PC and pay for every instruction. Linux-in-Wasm kernels (such as unkernel) compile Linux itself to WebAssembly and emulate an ARM64 CPU on top, which gives real Linux syscalls at the cost of a ~10 MB browser boot (kernel plus Alpine image) and an emulated user space. Waffle takes the native WebAssembly path: a WASI core with lazy VFS and process services and zero CPU emulation, running compiled WebAssembly programs at native browser engine speed.
 
 Shells ([Bash Web](https://github.com/ShaulLavo/bash-web)), languages (CPython 3.15, [Bun in the browser](https://bun.shaulavo.dev/)), developer tools (Git, ripgrep, jq, bsdtar, coreutils), and WASI ports of C/Rust applications run as ordinary processes on the same Waffle kernel, hosted inside applications such as [Sprockt](https://sprockt.dev/).
 
@@ -36,7 +36,7 @@ Shells ([Bash Web](https://github.com/ShaulLavo/bash-web)), languages (CPython 3
 | Whole-machine emulators (v86, QEMU) | Linux, emulated | Unmodified x86/ARM, emulated | 10+ MB | Emulated kernel and user CPU | Slow syscalls and compute |
 | Linux-in-Wasm + CPU emulator (unkernel) | Linux, native Wasm | Unmodified ARM64, emulated + JIT | ~10 MB (kernel + Alpine) | Fast syscalls, emulated user code | CPU-heavy userland lags native |
 | Per-tool WASI shims | None | Rebuilt for Wasm | Per-tool shim only | Native Wasm | No shared PIDs, pipes, signals, or VFS |
-| **Waffle** | **Native browser OS kernel** | **Native Wasm / WASI** | **18.6 KB core (+104 KB VFS worker, +71 KB lazy proc)** | **Native Wasm speed, zero CPU emulation** | **Programs target WASI; `fork()` is upcoming** |
+| **Waffle** | **Native browser OS kernel** | **Native Wasm / WASI** | **[Standalone bundle sizes](#performance-and-footprint)** | **Native Wasm speed, zero CPU emulation** | **Programs target WASI; `fork()` is upcoming** |
 
 Waffle skips hardware emulation completely. Guest code executes directly on V8, SpiderMonkey, or JavaScriptCore. Blocking POSIX and WASI calls stay synchronous inside guest workers via `Atomics.wait` on shared memory, so unmodified WASI Preview 1 binaries using supported imports run without Asyncify or JSPI today.
 
@@ -44,19 +44,20 @@ Waffle skips hardware emulation completely. Guest code executes directly on V8, 
 
 Every service loads on first use. A page that only opens the filesystem never downloads or parses the process supervisor, the Rust network module, or the GPU bridge.
 
-Measured on 2026-12-02 (Bun 1.4.4, Linux x64, `bun run size` and `bun run size:gpu`):
+Standalone minified bundles measured on 2026-12-03 (Bun 1.4.4, Linux x64, `bun run size`, `bun run size:gpu`, and `bun run size:network`). Downloads depend on chunking and which services a page uses.
 
-| Component | Measured gzip size | Notes |
+| Component | Gzip size | Notes |
 | --- | ---: | --- |
-| WASI core (`core/index.ts`) | 18,631 B | Budget-gated at 19,500 B in CI (`bun run size`) |
-| Preview service worker (`preview/sw.ts`) | 1,391 B | Standalone service worker entry, zero runtime-owner imports |
-| `@waffle-os/runtime/workspaces` | 79,208 B | Standalone workspace admin bundle, zero `runtime.ts` imports, budget 81,920 B |
-| Process supervisor (`proc/index.ts`) | 70,662 B | Loaded only on the first spawn |
-| VFS kernel worker (`browser/fs-worker.ts`) | 103,679 B | One worker owning every volume; not budget-gated |
-| VFS guest adapter (`vfs/wasi/adapter.ts`) | 10,294 B | Guest side of the 68 KiB lanes, budget 12,288 B |
-| OPFS I/O worker (`vfs/diskfs/opfs-io-worker.ts`) | 3,679 B | Loaded only for OPFS roots, budget 10,240 B |
-| Rust TCP/IP stack (`network.wasm`) | <= 28,000 B | Budget-gated `wasm32-unknown-unknown` module, loaded at `runtime.network()` |
-| Display bridge (`display` / `guest`) | 4,652 B / 5,881 B | Loaded only on `runtime.display()` |
+| WASI core (`core/index.ts`) | 18,885 B | |
+| Preview service worker (`preview/sw.ts`) | 1,391 B | Standalone service worker |
+| `@waffle-os/runtime/workspaces` | 85,523 B | Standalone workspace administration bundle |
+| Process supervisor (`proc/index.ts`) | 75,393 B | Loaded when the process service starts |
+| VFS kernel worker (`browser/fs-worker.ts`) | 120,264 B | One worker owns every volume |
+| VFS guest adapter (`vfs/wasi/adapter.ts`) | 13,075 B | Guest side of the shared-memory lanes |
+| OPFS I/O worker (`vfs/diskfs/opfs-io-worker.ts`) | 3,877 B | Loaded for OPFS roots |
+| Network module (`network.buffer.js`) | 35,277 B | Loaded on `runtime.network()` |
+| Display bridge (`display` / `guest`) | 4,652 B / 5,881 B | Display owner loads on `runtime.display()`; guest bridge loads with a graphics connection |
+
 
 Core kernel operations measured on 2026-11-29 (Bun 1.4.4, Linux x64, in-process `PipeController` and `Wasi`):
 
