@@ -169,6 +169,28 @@ interface Recipe {
 }
 
 const recipes: Record<string, Recipe> = {
+  // Native deletes `refs/heads/<name>` whatever else the name could mean.
+  "deleting a branch that a tag of the same name would hide": {
+    setup(git, dir) {
+      sides(git, dir);
+      git("tag", "side1", "main");
+    },
+    commands: [
+      ["branch", "-d", "side1"],
+      ["branch", "-D", "side1"],
+    ],
+  },
+  "deleting a branch named like another branch's full ref": {
+    setup(git, dir) {
+      sides(git, dir);
+      git("branch", "refs/heads/side1", "side2");
+    },
+    commands: [
+      ["branch", "-d", "refs/heads/side1"],
+      ["branch", "-D", "refs/heads/side1"],
+      ["branch", "-D", "side1"],
+    ],
+  },
   "a tag named like the current branch": {
     setup(git, dir) {
       commit(git, dir, "base");
