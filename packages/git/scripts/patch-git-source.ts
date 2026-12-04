@@ -1,17 +1,16 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import {
-  cpSync,
   existsSync,
-  lstatSync,
+  mkdirSync,
   readFileSync,
-  readlinkSync,
   realpathSync,
   renameSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, join, relative, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const original = "  return staleness\n}";
@@ -235,115 +234,135 @@ const decodedAbort = "const content = new TextDecoder().decode(entry.content);";
 const binaryAbort = "const content = entry.content;";
 const browserBuffer = "import { Buffer } from 'buffer';\n";
 
-/** One bounded upstream correctness patch, applied before bundling or running Git. */
+/**
+ * The patched package, which `#isomorphic-git` in `package.json` names. The install is only read:
+ * Bun's global store shares one copy of each package between every checkout on the machine, so
+ * writing into `node_modules` could change Git for other projects.
+ */
+export const PATCHED = ".build/isomorphic-git";
+
+/** Package files the patched copy needs beside the patched sources, copied unchanged. */
+const unchanged = ["package.json", "LICENSE.md", "models/index.cjs"];
+
+/**
+ * Read the pristine package from wherever `root` resolves it, patch it, and publish the result at
+ * `<root>/.build/isomorphic-git`: a link to `node_modules/isomorphic-git` inside a directory
+ * named by its content, laid out as Bun lays out a store entry. Beside the package, that
+ * `node_modules` links each dependency to the copy the original resolves, so dependencies still
+ * load from the install, and bundlers still attribute the package's license comments to it.
+ */
 export function patchGitSource(root = resolve(import.meta.dirname, "..")) {
-  const directory = privatePackage(installRoot(root), resolve(root, "node_modules/isomorphic-git"));
-  const manifest: unknown = JSON.parse(readFileSync(resolve(directory, "package.json"), "utf8"));
+  const source = realpathSync(resolve(root, "node_modules/isomorphic-git"));
+  const manifest: unknown = JSON.parse(readFileSync(join(source, "package.json"), "utf8"));
   assert.ok(manifest && typeof manifest === "object" && "version" in manifest);
   assert.equal(manifest.version, "1.44.5");
-  const changes = sources.map(([file, expected]) => {
-    const path = resolve(directory, file);
-    const source = readFileSync(path, "utf8");
-    const unpatched = rawPathHunks.reduce(
-      (text, hunk) => text.replace(hunk.patched, () => hunk.pristine),
-      source.includes(replacement) ? source.replace(replacement, original) : source,
-    );
-    const withoutLabel = unpatched
-      .replace(headLabel, mergeLabel)
-      .replace(binaryAbort, decodedAbort)
-      .replace(completeMerge, incompleteMerge)
-      .replace(preservedAbortPath, missingAbortPath)
-      .replace(completeAbortRemoval, missingAbortRemoval);
-    const pristine =
-      file.endsWith(".js") && withoutLabel.startsWith(browserBuffer)
-        ? withoutLabel.slice(browserBuffer.length)
-        : withoutLabel;
-    assert.equal(
-      createHash("sha256").update(pristine).digest("hex"),
-      expected,
-      `unrecognized Git source: ${file}`,
-    );
-    assert.equal(pristine.split(original).length, file.startsWith("models/") ? 1 : 2);
-    if (file === "index.js" || file === "index.cjs")
-      assert.equal(pristine.split(incompleteMerge).length, 2);
-    for (const hunk of rawPathHunks)
-      assert.equal(pristine.split(hunk.pristine).length, hunkCount(file, hunk) + 1);
-    const patched =
-      (file.endsWith(".js") ? browserBuffer : "") +
-      rawPathHunks
-        .reduce((text, hunk) => text.replace(hunk.pristine, () => hunk.patched), pristine)
-        .replace(original, replacement)
-        .replace(mergeLabel, headLabel)
-        .replace(decodedAbort, binaryAbort)
-        .replace(incompleteMerge, completeMerge)
-        .replace(missingAbortPath, preservedAbortPath)
-        .replace(missingAbortRemoval, completeAbortRemoval);
-    return { path, source, patched };
-  });
-  for (const { path, source, patched } of changes)
-    if (source !== patched) replacePatchedFile(path, patched);
+  const files = sources
+    .map(([file, expected]) => [file, patchFile(file, readFileSync(join(source, file), "utf8"), expected)])
+    .concat(unchanged.map((file) => [file, readFileSync(join(source, file), "utf8")]));
+  const dependencies = "dependencies" in manifest && manifest.dependencies ? manifest.dependencies : {};
+  const links = Object.keys(dependencies)
+    .concat("buffer")
+    .flatMap((name) => {
+      const target = installedPackage(name, [source, root]);
+      return target ? [[name, target]] : [];
+    });
+  publish(resolve(root, PATCHED), files as [string, string][], links as [string, string][]);
+}
+
+function patchFile(file: string, pristine: string, expected: string) {
+  assert.equal(
+    createHash("sha256").update(pristine).digest("hex"),
+    expected,
+    `unrecognized Git source: ${file}; reinstall node_modules if an earlier build patched it in place`,
+  );
+  assert.equal(pristine.split(original).length, file.startsWith("models/") ? 1 : 2);
+  if (file === "index.js" || file === "index.cjs")
+    assert.equal(pristine.split(incompleteMerge).length, 2);
+  for (const hunk of rawPathHunks)
+    assert.equal(pristine.split(hunk.pristine).length, hunkCount(file, hunk) + 1);
+  return (
+    (file.endsWith(".js") ? browserBuffer : "") +
+    rawPathHunks
+      .reduce((text, hunk) => text.replace(hunk.pristine, () => hunk.patched), pristine)
+      .replace(original, replacement)
+      .replace(mergeLabel, headLabel)
+      .replace(decodedAbort, binaryAbort)
+      .replace(incompleteMerge, completeMerge)
+      .replace(missingAbortPath, preservedAbortPath)
+      .replace(missingAbortRemoval, completeAbortRemoval)
+  );
+}
+
+/**
+ * The real directory of package `name` as Node's lookup finds it from the first of `from` that
+ * can: `<ancestor>/node_modules/<name>` for each ancestor that is not itself a `node_modules`.
+ * Names like `buffer` shadow a built-in, so this walks the directories itself.
+ */
+function installedPackage(name: string, from: readonly string[]) {
+  for (const start of from)
+    for (let directory = start; ; directory = dirname(directory)) {
+      const candidate = join(directory, "node_modules", name);
+      if (basename(directory) !== "node_modules" && existsSync(join(candidate, "package.json")))
+        return realpathSync(candidate);
+      if (dirname(directory) === directory) break;
+    }
+  return undefined;
+}
+
+/**
+ * Publish the patched package at `output` without a partial state: write it under a temporary
+ * name, rename it to a directory named by its content, then repoint the `output` link with a
+ * rename. An interrupted run leaves only a temporary directory; concurrent runs write the same
+ * content and the first rename wins.
+ */
+export function publish(
+  output: string,
+  files: readonly (readonly [string, string])[],
+  links: readonly (readonly [string, string])[],
+) {
+  // The script's own bytes name the layout, so a changed layout never reuses an older directory.
+  const digest = createHash("sha256").update(readFileSync(fileURLToPath(import.meta.url)));
+  for (const [file, content] of files) digest.update(`${file}\0${content}\0`);
+  for (const [name, target] of links) digest.update(`${name}\0${target}\0`);
+  const published = `${output}-${digest.digest("hex").slice(0, 16)}`;
+  const unique = `${process.pid}-${randomUUID()}`;
+  if (!existsSync(published)) {
+    const temporary = `${output}.tmp-${unique}`;
+    try {
+      for (const [file, content] of files) {
+        const path = join(temporary, "node_modules/isomorphic-git", file);
+        mkdirSync(dirname(path), { recursive: true });
+        writeFileSync(path, content);
+      }
+      for (const [name, target] of links) {
+        const path = join(temporary, "node_modules", name);
+        mkdirSync(dirname(path), { recursive: true });
+        symlinkSync(target, path, "junction");
+      }
+      renameInto(temporary, published);
+    } finally {
+      rmSync(temporary, { recursive: true, force: true });
+    }
+  }
+  const link = `${output}.link-${unique}`;
+  symlinkSync(join(published, "node_modules/isomorphic-git"), link, "junction");
+  try {
+    renameSync(link, output);
+  } finally {
+    rmSync(link, { force: true });
+  }
+}
+
+/** Rename a finished directory into place; a concurrent run that got there first wrote the same
+ * content, so its copy stands. */
+function renameInto(temporary: string, published: string) {
+  try {
+    renameSync(temporary, published);
+  } catch (error) {
+    const code = error && typeof error === "object" && "code" in error ? error.code : undefined;
+    if ((code !== "EEXIST" && code !== "ENOTEMPTY") || !existsSync(published)) throw error;
+  }
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url))
   patchGitSource();
-
-/** Replace the install-local directory entry, leaving cached hard links unchanged. */
-export function replacePatchedFile(path: string, content: string) {
-  const temporary = `${path}.waffle-patch-${process.pid}`;
-  let created = false;
-  try {
-    writeFileSync(temporary, content, { flag: "wx" });
-    created = true;
-    renameSync(temporary, path);
-  } finally {
-    if (created) rmSync(temporary, { force: true });
-  }
-}
-
-/** The install that owns `root`'s packages: the nearest directory with Bun's `node_modules/.bun`. */
-function installRoot(root: string) {
-  for (let directory = resolve(root); ; directory = dirname(directory)) {
-    if (existsSync(join(directory, "node_modules/.bun"))) return directory;
-    if (dirname(directory) === directory) return resolve(root);
-  }
-}
-
-/**
- * Return `directory` with every link on its path kept inside `owner`. Bun's global store
- * (`install.globalStore`) links `node_modules/.bun/<package>` to a directory that every install on
- * the machine shares, so patching through that link would change the package for every other
- * checkout. Walk the path one link at a time and replace a link that leaves `owner` with a private
- * copy. The copy keeps the store's dependency links, made absolute so they still resolve.
- */
-export function privatePackage(owner: string, directory: string) {
-  const home = realpathSync(owner);
-  const inside = (path: string) => path === home || path.startsWith(`${home}/`);
-  let pending = relative(owner, directory).split("/");
-  let path = home;
-  for (let hops = 0; pending.length; ) {
-    path = join(path, pending.shift()!);
-    if (!lstatSync(path).isSymbolicLink()) continue;
-    const target = resolve(dirname(path), readlinkSync(path));
-    if (!inside(target)) {
-      privateCopy(path, realpathSync(target));
-      continue;
-    }
-    assert.ok(++hops <= 40, `too many links resolving ${directory}`);
-    pending = relative(home, target).split("/").concat(pending);
-    path = home;
-  }
-  return path;
-}
-
-/** Replace the link at `link` with a copy of `target`. Node's copy rewrites relative links in
- * it to absolute ones, and its files are new, so later patches cannot reach the store. */
-function privateCopy(link: string, target: string) {
-  const temporary = `${link}.waffle-private-${process.pid}`;
-  try {
-    cpSync(target, temporary, { recursive: true });
-    rmSync(link);
-    renameSync(temporary, link);
-  } finally {
-    rmSync(temporary, { recursive: true, force: true });
-  }
-}

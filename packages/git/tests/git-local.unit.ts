@@ -4,7 +4,7 @@ import { test, type TestContext } from "node:test";
 import * as fs from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import * as git from "isomorphic-git";
+import * as git from "#isomorphic-git";
 import fixture from "../scripts/owned-fixtures/git-local.json" with { type: "json" };
 import { runGit } from "../src/git-command";
 import { nodeGitFilesystem as filesystem } from "../src/node-filesystem";

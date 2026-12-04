@@ -12,6 +12,8 @@ try {
     outfile: `${output}/tests.mjs`,
     bundle: true,
     packages: "external",
+    // Node resolves the patched package through `imports`, beside the dependencies it links.
+    external: ["#isomorphic-git", "#isomorphic-git/*"],
     platform: "node",
     format: "esm",
     target: "node26",

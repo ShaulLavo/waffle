@@ -5,7 +5,7 @@ import * as fs from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test, type TestContext } from "node:test";
-import * as git from "isomorphic-git";
+import * as git from "#isomorphic-git";
 import { runGit } from "../dist/git-command.js";
 import { nodeGitFilesystem as filesystem } from "../src/node-filesystem.ts";
 import type { GitFilesystem } from "../src/git-types.ts";

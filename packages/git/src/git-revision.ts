@@ -1,4 +1,4 @@
-import * as git from "isomorphic-git";
+import * as git from "#isomorphic-git";
 import { absolute, exists, GitFailure, output, type GitContext } from "./git-context";
 import type { GitFilesystem, GitInvocation } from "./git-types";
 

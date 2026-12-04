@@ -1,6 +1,6 @@
 import { clearMerge } from "./git-merge";
 import { requireUtf8Names } from "./git-names";
-import * as git from "isomorphic-git";
+import * as git from "#isomorphic-git";
 import {
   arity,
   clean,
