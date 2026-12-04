@@ -78,6 +78,7 @@ export class OwnerRoots {
       allocate: (length) =>
         options.reservations.buffer("control", { kind: "fixed-buffer", length: bytes(length) }),
       release: (buffer) => options.reservations.release("control", buffer),
+      retainAlias: (original, alias) => options.reservations.retainAlias(original, alias),
       reportStopFailure: (error) => queueMicrotask(() => broker.report(error)),
       launch: (payload) => this.receipts.receive(payload),
       fault: (error, fence) => this.enterFault(error, fence),

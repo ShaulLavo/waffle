@@ -4,12 +4,13 @@ import type { OwnerRoots } from "../browser/process-broker/owner-roots.js";
 import { ProcessOwnerHost } from "../browser/process-broker/process-owner.js";
 import type { SpawnedFilesystem } from "../browser/process-broker/contracts.js";
 import { DescriptorTable } from "../core/descriptors.js";
-import { bytes } from "../memory/reservations.js";
+import { SharedMemoryLedger, bytes, declareSharedMemoryPlatform } from "../memory/reservations.js";
 import { commandTransferBytes } from "../proc/command-transfer.js";
 import { directoryAdmissionVersion } from "../proc/directory.js";
 import { ProcessIdentityAllocator } from "../proc/identity.js";
 import { readOutcome } from "../proc/outcome.js";
 import type { OwnerSpawnRequest, OwnerSpawnStep } from "../proc/owner/spawn.js";
+import type { OwnerControlMessage } from "../proc/owner/service.js";
 import { PipePublicationRegistry } from "../proc/pipes.js";
 import { ExecutableRegistry } from "../proc/registry.js";
 import { ProcessTable } from "../proc/table.js";
@@ -501,8 +502,7 @@ test("R4 #3: a root refused during the fault fence leaves no host directory behi
   host.dispose();
 });
 
-function chargedOwner(worker: () => Worker) {
-  const reservations = testReservations();
+function chargedOwner(worker: () => Worker, reservations = testReservations()) {
   const host = new ProcessOwnerHost({
     worker,
     allocate: (length) =>
@@ -571,6 +571,88 @@ test("a failed owner startup returns the image lane it never shared", () => {
     host.dispose();
   }
 });
+
+for (const phase of ["direct", "startup"] as const) {
+  for (const delivery of ["rejected", "uncertain"] as const) {
+    test(`a ${delivery} ${phase} image send keeps only backing the owner could hold`, async () => {
+      const platform = declareSharedMemoryPlatform({
+        kind: "bounded",
+        budgetBytes: bytes(1024 ** 3),
+        counts: { fixedBuffer: true, sharedMemory: true, privateMemory: true },
+      });
+      const reservations = new SharedMemoryLedger(platform).openRuntime(platform);
+      const worker = new Worker(new URL("./fixtures/owner-harness-worker.ts", import.meta.url));
+      const nativeStop = worker.terminate.bind(worker);
+      const stop = spyOn(worker, "terminate").mockImplementation(() => {
+        throw new Error("owner still running");
+      });
+      const { host, root, filesystem, key } = chargedOwner(() => worker, reservations);
+      try {
+        if (phase === "direct") host.registerImage(key, root, filesystem);
+        const before = reservations.snapshot().reservedBytes;
+        const invalid = { ...filesystem, caller: { ...filesystem.caller, rejectClone() {} } };
+        if (delivery === "uncertain") {
+          const send = worker.postMessage.bind(worker);
+          worker.postMessage = (message: OwnerControlMessage, ...args: unknown[]) => {
+            Reflect.apply(send, undefined, Array.of<unknown>(message).concat(args));
+            if (message.type === "image") throw new Error("delivery not confirmed");
+          };
+        }
+        expect(() =>
+          host.registerImage(key, root, delivery === "rejected" ? invalid : filesystem),
+        ).toThrow();
+        await collectGarbage();
+        expect(reservations.snapshot().reservedBytes).toBe(
+          before + (delivery === "uncertain" ? 16 : 0),
+        );
+        if (phase === "direct" && delivery === "rejected") {
+          expect(host.failed).toBeUndefined();
+          expect(stop).not.toHaveBeenCalled();
+        } else {
+          expect(host.failed).toMatchObject({ name: "ProcessOwnerFault" });
+          expect(stop).toHaveBeenCalledTimes(1);
+        }
+        stop.mockImplementation(nativeStop);
+        host.dispose();
+        if (delivery === "uncertain") expect(reservations.snapshot().reservedBytes).toBe(before);
+      } finally {
+        stop.mockRestore();
+        nativeStop();
+      }
+    }, 30_000);
+  }
+}
+
+test("a failed startup flush drops later spawn backing it never sent", async () => {
+  const platform = declareSharedMemoryPlatform({
+    kind: "bounded",
+    budgetBytes: bytes(1024 ** 3),
+    counts: { fixedBuffer: true, sharedMemory: true, privateMemory: true },
+  });
+  const reservations = new SharedMemoryLedger(platform).openRuntime(platform);
+  const worker = new Worker(new URL("./fixtures/owner-harness-worker.ts", import.meta.url));
+  const nativeStop = worker.terminate.bind(worker);
+  const stop = spyOn(worker, "terminate").mockImplementation(() => {
+    throw new Error("owner still running");
+  });
+  const { host, root, filesystem, key } = chargedOwner(() => worker, reservations);
+  const invalid = { ...filesystem, caller: { ...filesystem.caller, rejectClone() {} } };
+  const image = host.registerHostImage(key, root, invalid);
+  const before = reservations.snapshot().reservedBytes;
+  const spawn = () => {
+    const cell = reservations.buffer("control", { kind: "fixed-buffer", length: bytes(4) });
+    return host.spawn(image, { ...request, bindings: [], resources: [], cells: [cell] });
+  };
+  try {
+    await expect(spawn()).rejects.toMatchObject({ name: "ProcessOwnerFault" });
+    expect(stop).toHaveBeenCalledTimes(1);
+    await collectGarbage(() => reservations.snapshot().reservedBytes === before);
+    expect(reservations.snapshot().reservedBytes).toBe(before);
+  } finally {
+    stop.mockRestore();
+    nativeStop();
+  }
+}, 30_000);
 
 test("a group member's owner lane stays charged after both sides retire the image", async () => {
   const worker = new InProcessOwnerWorker({});

@@ -1,4 +1,8 @@
-import { ProcessOwnerService, type OwnerControlMessage } from "../../proc/owner/service.ts";
+import {
+  ProcessOwnerService,
+  type OwnerControlMessage,
+  type OwnerImageMessage,
+} from "../../proc/owner/service.ts";
 import type { OwnerImage } from "../../proc/owner/spawn.ts";
 
 /**
@@ -7,20 +11,42 @@ import type { OwnerImage } from "../../proc/owner/spawn.ts";
  * spawn without a kernel call finishes within the turn that claimed it.
  */
 declare const self: Worker;
-const service = new ProcessOwnerService({ postMessage: (message) => self.postMessage(message) });
+let spawnProbe: MessagePort | undefined;
+let capturedSpawn: OwnerImageMessage | undefined;
+const releaseSpawn = Promise.withResolvers<void>();
+const service = new ProcessOwnerService(
+  { postMessage: (message) => self.postMessage(message) },
+  (step) => {
+    if (step !== "prepared" || !spawnProbe) return;
+    spawnProbe.postMessage("prepared");
+    return releaseSpawn.promise;
+  },
+);
 let registrationProbe: MessagePort | undefined;
 self.onmessage = (event: MessageEvent) => {
   const message = event.data as
     | OwnerControlMessage
     | { type: "echo"; id: number }
-    | { type: "observe-registration"; port: MessagePort };
+    | { type: "observe-registration"; port: MessagePort }
+    | { type: "observe-spawn"; port: MessagePort };
   if (message.type === "observe-registration") {
     registrationProbe = message.port;
+    return;
+  }
+  if (message.type === "observe-spawn") {
+    spawnProbe = message.port;
+    spawnProbe.onmessage = observeSpawn;
     return;
   }
   if (message.type === "echo") {
     self.postMessage(message);
     return;
+  }
+  if (spawnProbe && message.type === "spawn") capturedSpawn = message;
+  if (spawnProbe && message.type === "image" && message.port) {
+    message.port.addEventListener("message", (event: MessageEvent<OwnerImageMessage>) => {
+      capturedSpawn = event.data;
+    });
   }
   service.handle(message);
   if (message.type === "image" && registrationProbe) {
@@ -28,6 +54,34 @@ self.onmessage = (event: MessageEvent) => {
     registrationProbe = undefined;
   }
 };
+
+function observeSpawn(event: MessageEvent): void {
+  if (event.data === "fault") {
+    self.postMessage({ type: "fault", message: "owner fault injected during spawn" });
+    return;
+  }
+  if (event.data === "release") {
+    capturedSpawn = undefined;
+    releaseSpawn.resolve();
+    return;
+  }
+  const request = capturedSpawn?.request as
+    | {
+        resources: { endpoint: { buffer: SharedArrayBuffer } }[];
+        cells: SharedArrayBuffer[];
+        worker?: { probe?: SharedArrayBuffer };
+      }
+    | undefined;
+  if (!request) throw new Error("No accepted spawn request");
+  if (request.worker?.probe) {
+    spawnProbe?.postMessage({ probe: readShared(request.worker.probe) });
+    return;
+  }
+  spawnProbe?.postMessage({
+    ring: readShared(request.resources[0]!.endpoint.buffer),
+    cell: readShared(request.cells[0]!),
+  });
+}
 
 function observeRegistration(key: number, port: MessagePort): void {
   port.onmessage = (event: MessageEvent) => {

@@ -5,6 +5,7 @@ import { ProcessIdentityAllocator } from "../identity.js";
 import { attachPipePublicationRegistry, type PipePublicationRegistryHandle } from "../pipes.js";
 import { ProcessErrno, ProcessError } from "../types.js";
 import { OwnerLaneView } from "./lane.js";
+import { sharedSpawnBacking, type OwnerSpawnSource } from "./backing.js";
 import {
   serveSpawn,
   type OwnerImage,
@@ -50,12 +51,14 @@ export type OwnerControlMessage =
       readonly id: number;
       readonly image: number;
       readonly request: unknown;
+      readonly backing?: readonly SharedArrayBuffer[];
     };
 
 /** Owner to page. */
 export type OwnerPageMessage =
   | { readonly type: "launch"; readonly payload: OwnerLaunchPayload }
   | { readonly type: "spawn-reply"; readonly id: number; readonly result: number }
+  | { readonly type: "image-spawn-complete"; readonly key: number; readonly id: number }
   /** The root is unregistered. Each image still owns its reference to the root. */
   | { readonly type: "root-released"; readonly key: number }
   /** The owner dropped a retired image and finished every accepted turn using it. */
@@ -66,6 +69,7 @@ export type OwnerPageMessage =
 export interface OwnerImageMessage {
   readonly id: number;
   readonly request: unknown;
+  readonly backing?: readonly SharedArrayBuffer[];
 }
 
 export interface OwnerPage {
@@ -153,7 +157,13 @@ export class ProcessOwnerService {
 
   private serve(image: OwnerImage, message: OwnerImageMessage): void {
     if (image.retired) return;
-    this.track(image.key, this.imageRequest(image, message));
+    const request = this.imageRequest(image, message);
+    this.track(image.key, request);
+    if (Array.isArray(message?.backing)) {
+      void request.then(() => {
+        this.page.postMessage({ type: "image-spawn-complete", key: image.key, id: message.id });
+      }, reportError);
+    }
   }
 
   private track(key: number, request: Promise<unknown>): void {
@@ -184,7 +194,12 @@ export class ProcessOwnerService {
     if (this.faulted || image.retired || !image.lane) return;
     // Bind the body to the exact pending request; a cancelled or stale id claims nothing.
     if (!message || typeof message !== "object" || !image.lane.claim(message.id)) return;
-    const result = await this.spawn(image, message.request);
+    const result = await this.spawn(
+      image,
+      message.request,
+      { id: message.id, image: image.key },
+      message.backing,
+    );
     image.lane.complete(message.id, result);
     wakeDirectory(image.handle.directory);
   }
@@ -195,16 +210,28 @@ export class ProcessOwnerService {
       this.page.postMessage({ type: "spawn-reply", id: message.id, result: -ProcessErrno.SRCH });
       return;
     }
-    const pending = this.spawn(image, message.request);
+    const pending = this.spawn(image, message.request, { id: message.id }, message.backing);
     this.track(image.key, pending);
     const result = await pending;
     if (!this.faulted) this.page.postMessage({ type: "spawn-reply", id: message.id, result });
   }
 
-  private spawn(image: OwnerImage, request: unknown): Promise<number> {
+  private spawn(
+    image: OwnerImage,
+    request: unknown,
+    source: OwnerSpawnSource,
+    backing?: readonly SharedArrayBuffer[],
+  ): Promise<number> {
     return serveSpawn(image, request, {
       ...(this.kernel ? { kernel: this.kernel } : {}),
-      launch: (payload) => this.launch(payload),
+      launch: (payload) => {
+        if (!Array.isArray(backing) || !backing.length) return this.launch(payload);
+        const forwarded = sharedSpawnBacking(payload);
+        const aliases = backing.flatMap((buffer, index) =>
+          forwarded.has(buffer) ? [{ index, buffer }] : [],
+        );
+        this.launch({ ...payload, forwardedBacking: { source, aliases } });
+      },
       report: (error) => reportError(error),
       ...(this.barrier ? { barrier: this.barrier } : {}),
     });
