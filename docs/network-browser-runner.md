@@ -38,9 +38,9 @@ The native entry validates its CLI, Darwin, and UDID before preparing inputs. It
 
 The owner selected the production WebSocket relay path for Safari on November 10, 2026. The complete native command retains both phases, all eleven first-phase labels, and the full WebSocket relay workload. The result must contain exactly the WebSocket mode and carrier, zero WebTransport constructions, 98,317 helper bytes, and the original Preview 1 echo, denied, and reset results. Fixture verification and full command teardown remain required.
 
-Safari's WebTransport-only selected and bad-certificate branches are deferred by that decision, not passed. The adapter logs this deferral explicitly. The pinned fails-components relay libraries remain at 1.6.11. Their native peer supports draft 02/07, while the saved desktop Safari observation identifies draft 6-9 and a zero session-credit wait. This is an interoperability mismatch, not a proved build-matched platform root cause. A native upgrade is estimated at 4 to 7 agent hours before additional platform qualification. No library upgrade is included, and the upstream draft remains unposted.
+Safari's WebTransport-only selected and bad-certificate branches are deferred by that decision, not passed. The adapter logs this deferral explicitly. The deferral was recorded against the retired TypeScript relay, whose WebTransport peer supported draft 02/07 while the saved desktop Safari observation identifies draft 6-9 and a zero session-credit wait. The native relay serves WebTransport through `web-transport-quinn` and has not been qualified on Safari.
 
-Safari does not need the optional native WebTransport peers for this WebSocket profile. Reachable loopback, the prepared network artifact, the normal Worker assets, and the native host's Darwin and simulator prerequisites remain required. This source entry and desktop Playwright profile parity are not native Safari acceptance evidence.
+Reachable loopback, the native relay binary, the prepared network artifact, the normal Worker assets, and the native host's Darwin and simulator prerequisites remain required. This source entry and desktop Playwright profile parity are not native Safari acceptance evidence.
 
 ## Failure controls
 
