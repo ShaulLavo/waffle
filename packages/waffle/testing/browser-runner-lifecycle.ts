@@ -221,10 +221,20 @@ export class BrowserRunnerLifecycle {
       tracesDir: this.scratch,
     };
   }
+  private failedLaunchConfirmation(name: keyof typeof engines) {
+    return (error: unknown, deadline: number) =>
+      confirmPlaywrightLaunchExit(
+        name,
+        error,
+        deadline,
+        // The embedded host reports the original launch failure through start().
+        this.interruption === "standalone" ? { cause: error } : undefined,
+      );
+  }
   async launch(name: keyof typeof engines): Promise<Browser> {
     this.assertLive();
     const owner: Owner<Browser> = {
-      confirmFailedLaunch: (error, deadline) => confirmPlaywrightLaunchExit(name, error, deadline),
+      confirmFailedLaunch: this.failedLaunchConfirmation(name),
       observeClose: this.observeBrowserClose,
       creation: engines[name]
         .launch(this.launchOptions())
@@ -243,7 +253,7 @@ export class BrowserRunnerLifecycle {
   ): Promise<BrowserContext> {
     this.assertLive();
     const owner: Owner<BrowserContext> = {
-      confirmFailedLaunch: (error, deadline) => confirmPlaywrightLaunchExit(name, error, deadline),
+      confirmFailedLaunch: this.failedLaunchConfirmation(name),
       creation: engines[name]
         .launchPersistentContext(profile, {
           ...this.launchOptions(),

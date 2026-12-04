@@ -1,7 +1,5 @@
-function launchProcessGroups(error: unknown): number[] {
-  const unconfirmed = new Error("Playwright launch failed without a complete process log", {
-    cause: error,
-  });
+function launchProcessGroups(error: unknown, options: ErrorOptions | undefined): number[] {
+  const unconfirmed = new Error("Playwright launch failed without a complete process log", options);
   if (!(error instanceof Error) || !("log" in error) || !Array.isArray(error.log))
     throw unconfirmed;
   const log: readonly unknown[] = error.log;
@@ -44,23 +42,23 @@ export async function confirmPlaywrightLaunchExit(
   engine: string,
   error: unknown,
   deadline: number,
+  options: ErrorOptions | undefined,
 ): Promise<void> {
-  const groups = launchProcessGroups(error);
+  const groups = launchProcessGroups(error, options);
   const platform = process.platform;
   const macWebKit = engine === "webkit" && platform === "darwin";
   if (!groups.length && !macWebKit) return;
   if (engine !== "firefox" || (platform !== "linux" && platform !== "darwin"))
-    throw new Error(`Cannot confirm ${engine} shutdown from process groups on ${platform}`, {
-      cause: error,
-    });
+    throw new Error(
+      `Cannot confirm ${engine} shutdown from process groups on ${platform}`,
+      options,
+    );
   while (groups.some(groupExists)) {
     const remaining = deadline - performance.now();
     if (remaining <= 0) {
       throw new Error(
         `Playwright process groups still live after launch failure (${groups.join(", ")})`,
-        {
-          cause: error,
-        },
+        options,
       );
     }
     await Bun.sleep(Math.min(25, remaining));
