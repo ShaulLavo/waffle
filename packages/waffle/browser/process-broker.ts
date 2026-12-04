@@ -300,6 +300,7 @@ export class BrowserProcessBroker {
         suspended: () => this.suspended,
         processOwnerImage: (transport, filesystem) => this.owners.image(transport, filesystem),
         retireProcessOwnerImage: (key) => this.owners.host.retireImage(key),
+        processOwnerImageStopped: (key) => this.owners.host.imageStopped(key),
         launchState: (context) => this.launchState(context),
         nativeReturn: (pid) => this.nativeLaunchReturns.get(pid),
         takeController: (pid) => this.takeImageController(pid),
@@ -751,6 +752,8 @@ export class BrowserProcessBroker {
     await this.quiesceProcess(root.pid);
     await this.rootExit(root.pid, 0);
     this.rootStopped(root.pid);
+    // A command root runs in this page: once the kernel let go, nothing else holds its lanes.
+    this.options.filesystem.releaseLanes?.(filesystemIdentity(root), true);
     await owner?.join();
     this.pipes.pump();
   }
@@ -1013,21 +1016,6 @@ export class BrowserProcessBroker {
       return;
     }
     this.rootDirectories.allocationStopped(pid);
-    const filesystem = this.rootFilesystem(pid);
-    if (filesystem) this.options.filesystem.releaseLanes?.(filesystem);
-  }
-  /** The lanes a root's controller or bootstrap was handed, if it still has a record. */
-  private rootFilesystem(pid: number): FilesystemIdentity | undefined {
-    const controlled = this.controllerFor(pid)?.filesystem;
-    if (controlled) return controlled;
-    const transport = this.transport.get(pid);
-    if (!transport) return undefined;
-    try {
-      return filesystemIdentity(transport);
-    } catch {
-      // A root without filesystem metadata holds no lane of ours.
-      return undefined;
-    }
   }
   rootControlAllocated(pid: number, buffer: SharedArrayBuffer): void {
     this.rootDirectories.rootControlAllocated(pid, buffer);
@@ -1158,7 +1146,10 @@ export class BrowserProcessBroker {
         const filesystem = filesystemIdentity(transport);
         // An adapter acknowledgement covers only its own identity, not another transport.
         if (!controller?.filesystem || filesystem.sections !== controller.filesystem.sections) {
-          pending.push(this.options.filesystem.quiesce(filesystem));
+          // No Worker of this runtime holds a page-hosted process's lanes: once the kernel let
+          // go of them, they return. An embedder's lanes are exposed and wait for receipts.
+          const released = () => this.options.filesystem.releaseLanes?.(filesystem, true);
+          pending.push(this.options.filesystem.quiesce(filesystem).then(released));
         }
       }
     }

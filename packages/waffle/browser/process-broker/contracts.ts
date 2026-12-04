@@ -81,10 +81,12 @@ export interface ProcessFilesystem {
   /** Mint an identity whose lane never leaves the runtime, for a root it adopts itself. */
   createProcessIdentity?(): FilesystemIdentity;
   /**
-   * Every Worker that held the process's lanes has physically stopped: return their charges.
-   * Called once per process, after its fence and its ticket's physical stop.
+   * Every Worker that held the process's lanes has physically stopped. Called once per process,
+   * after its fence and its ticket's physical stop. With `unmapped` false (a memory group
+   * member, whose stop is no exit proof) the lanes are only forgotten, and keep their charges
+   * until disposal or their receipts.
    */
-  releaseLanes?(identity: FilesystemIdentity): void;
+  releaseLanes?(identity: FilesystemIdentity, unmapped: boolean): void;
   sweep?(): void;
 }
 export interface ProcessController {

@@ -135,7 +135,7 @@ async function fixture(
       revoke: (identity) => fs.revoke(identity),
       reap: (identity) => fs.reap(identity),
       quiesce: (identity) => fs.quiesce(identity),
-      releaseLanes: (identity) => fs.releaseLanes(identity),
+      releaseLanes: (identity, unmapped) => fs.releaseLanes(identity, unmapped),
       stageSuccessor: (source, keptFds) => fs.stageSuccessor(source, keptFds),
       attachSpawned: (template, child) => fs.attachSpawned(template, child),
       exitSpawned: (pid) => fs.exitSpawned(pid),
@@ -433,6 +433,19 @@ function withheldFinalization() {
 }
 
 /** Charged lanes on the ledger, attached or not. */
+/**
+ * The owner Worker reports a retired image dropped in its own turn, after the image's exit:
+ * wait until every stopped image's owner lane has come back before reading the budget.
+ */
+async function ownerLanesReturned(f: Fixture): Promise<void> {
+  const host = Reflect.get(Reflect.get(f.broker, "owners") as object, "host") as object;
+  const lanes = Reflect.get(host, "guestLanes") as Map<number, { guestStopped: boolean }>;
+  await until(
+    () => Array.from(lanes.values()).every((lane) => !lane.guestStopped),
+    "owner lanes returned",
+  );
+}
+
 function chargedLanes(reservations: RuntimeReservations): number {
   return reservations.snapshot().holders.filter((holder) => holder.label === "filesystem-root")
     .length;
@@ -451,8 +464,14 @@ test("spawn and exit cycles return every lane at physical stop, with finalizatio
     await image.exit;
     await f.fs.drain();
     expect(f.alive(image.identity.pid)).toBe(false);
+    await ownerLanesReturned(f);
     steady.push(reservations.snapshot().availableBytes!);
-    console.error('CYCLE', JSON.stringify(reservations.snapshot().holders.map((h) => [h.label, h.scope, h.state, h.declaredBytes])));
+    console.error(
+      "CYCLE",
+      JSON.stringify(
+        reservations.snapshot().holders.map((h) => [h.label, h.scope, h.state, h.declaredBytes]),
+      ),
+    );
   }
   // Only the roots' lanes are left, and the budget never ratchets down.
   expect(chargedLanes(reservations)).toBe(roots);
@@ -468,6 +487,7 @@ for (const outcome of ["attach-refused", "killed-in-clone", "retired"] as const)
     const steady: number[] = [];
     for (let cycle = 0; cycle < 6; cycle++) {
       expect(f.alive((await execOnce(f, outcome)).pid)).toBe(false);
+      await ownerLanesReturned(f);
       steady.push(reservations.snapshot().availableBytes!);
     }
     // The roots' lanes, plus one rolled-back spare kept for reuse.
@@ -1219,4 +1239,18 @@ test("a root's lane, registry and grant handed to its embedder keep their charge
       .map((holder) => holder.label),
   );
   expect(Array.from(kept).toSorted()).toEqual(["control", "filesystem-root", "pipe-registry"]);
+});
+
+test("a memory group member's lanes are forgotten at its stop, never refunded", async () => {
+  const reservations = withheldFinalization();
+  const f = await fixture(async () => 0, reservations);
+  const before = chargedLanes(reservations);
+  const identity = f.fs.createProcessIdentity();
+  expect(chargedLanes(reservations)).toBe(before + 1);
+  // Its stop is no exit proof: the Worker may still map the lane.
+  f.fs.releaseLanes(identity, false);
+  expect(chargedLanes(reservations)).toBe(before + 1);
+  // Forgotten, so no later stop of the same pid can refund it either.
+  f.fs.releaseLanes(identity, true);
+  expect(chargedLanes(reservations)).toBe(before + 1);
 });

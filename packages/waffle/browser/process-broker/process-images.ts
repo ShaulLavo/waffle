@@ -133,6 +133,8 @@ interface RuntimeChild {
   wake?(): void;
   output?: TerminalOutputReader;
   group?: MemberLease;
+  /** The process-owner image key of its owner lane, released after its physical stop. */
+  ownerImage?: number;
   ticket?: Ticket;
 }
 
@@ -190,6 +192,7 @@ interface ImageHost {
     filesystem: FilesystemIdentity,
   ): { readonly key: number; readonly channel: ProcessOwnerChannel } | undefined;
   retireProcessOwnerImage(key: number): void;
+  processOwnerImageStopped(key: number): void;
   launchState(context: ProcessContext): ImageLaunch;
   nativeReturn(pid: number): (() => void) | undefined;
   takeController(pid: number): ImageControllerBindings;
@@ -829,7 +832,7 @@ export class ProcessImages {
       connection?.port.close();
       throw error;
     }
-    const processOwner = this.registerOwnerImage(context, transport, filesystem);
+    const processOwner = this.registerOwnerImage(child, transport, filesystem);
     const request = {
       ...options.request,
       ...(processOwner ? { processOwner } : {}),
@@ -866,13 +869,14 @@ export class ProcessImages {
   }
   /** The image's own owner port: closed to new claims once the image is revoked. */
   private registerOwnerImage(
-    context: ProcessContext,
+    child: RuntimeChild,
     transport: WorkerProcessTransport,
     filesystem: FilesystemIdentity,
   ): ProcessOwnerChannel | undefined {
     const owner = this.host.processOwnerImage(transport, filesystem);
     if (!owner) return undefined;
-    context.registerRevocation(() => this.host.retireProcessOwnerImage(owner.key));
+    child.ownerImage = owner.key;
+    child.context.registerRevocation(() => this.host.retireProcessOwnerImage(owner.key));
     return owner.channel;
   }
   private childMessage<T extends RuntimeWorkerRequest>(
@@ -1212,7 +1216,8 @@ export class ProcessImages {
         .then((owner) => (owner ? owner.stop() : this.stopUnstartedThread(child)))
         .then(() => {
           child.stopped = true;
-          this.options.filesystem.releaseLanes?.(child.filesystem);
+          this.options.filesystem.releaseLanes?.(child.filesystem, true);
+          if (child.ownerImage !== undefined) this.host.processOwnerImageStopped(child.ownerImage);
           if (this.children.get(child.context.pid) === child)
             this.children.delete(child.context.pid);
           this.host.retireController(child.context.pid, child.controller);
@@ -1236,7 +1241,10 @@ export class ProcessImages {
       if (child.replacementAcknowledged) this.options.filesystem.reap(child.filesystem);
       child.group?.stopped();
       child.workerImage?.retireAllocation();
-      this.options.filesystem.releaseLanes?.(child.filesystem);
+      // A group member's stop is no exit proof: its Worker may still map its lanes.
+      this.options.filesystem.releaseLanes?.(child.filesystem, !child.group);
+      if (child.ownerImage !== undefined && !child.group)
+        this.host.processOwnerImageStopped(child.ownerImage);
       if (this.children.get(child.context.pid) === child) this.children.delete(child.context.pid);
       // Its accepted bytes stay with the root; its unused credit returns to other writers.
       child.output?.retire();

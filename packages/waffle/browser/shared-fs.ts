@@ -625,10 +625,11 @@ export class SharedFilesystem {
    * now instead of waiting for a finalization callback that may never run. The root lane lives
    * as long as the runtime; disposal returns it.
    */
-  releaseLanes(identity: Pick<VfsIdentity, "pid">): void {
+  releaseLanes(identity: Pick<VfsIdentity, "pid">, unmapped = true): void {
     if (identity.pid === this.rootIdentity.pid) return;
     const lanes = this.chargedLanes.get(identity.pid);
     this.chargedLanes.delete(identity.pid);
+    if (!unmapped) return;
     for (const lane of lanes ?? []) {
       const sab = lane.deref();
       if (sab) this.releaseLane?.(sab);

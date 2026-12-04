@@ -851,7 +851,7 @@ export class SharedMemoryLedger {
     const group = typeof plan.group === "object" ? this.headroom(runtime, plan.group.create) : null;
     let control: ReturnType<SharedMemoryLedger["controlGrant"]>;
     try {
-      control = this.controlGrant(runtime, plan.controls);
+      control = this.controlGrant(runtime, plan.controls, plan.group === "none");
     } catch (error) {
       this.release(arena);
       this.release(group);
@@ -929,7 +929,7 @@ export class SharedMemoryLedger {
       ? 0
       : length;
   }
-  private controlGrant(runtime: symbol, enabled: boolean) {
+  private controlGrant(runtime: symbol, enabled: boolean, stopUnmaps: boolean) {
     const counted = this.controlCharge(1) !== 0;
     const charge = (length: number) => (counted ? length : 0);
     let retention: GraphicsControlRetention | undefined;
@@ -1009,8 +1009,9 @@ export class SharedMemoryLedger {
         if (settled) return;
         settled = true;
         this.holders.delete(holder.id);
-        // The grant's state word went only to the stopped Worker.
-        this.releaseLive(state);
+        // The grant's state word went only to the stopped Worker. A memory group member's stop
+        // is no exit proof, so its Worker may still map the word: it waits for its receipt.
+        if (stopUnmaps) this.releaseLive(state);
         const consumed = consumedControlBytes(grant);
         if (!consumed) return;
         const debt = this.record(
