@@ -1,5 +1,5 @@
 import { decodePathBytes } from "../../core/path-bytes.js";
-import { bytesEqual, concatBytes, encodeBytePath } from "../bytes.js";
+import { bytesEqual, concatBytes, encodeBytePath, type ParsedBytePath } from "../bytes.js";
 import { admitAfterExitLock } from "./exit-lock.js";
 import { DevfsDriver } from "../devfs.js";
 import { DiskfsDriver } from "../diskfs/engine.js";
@@ -52,7 +52,7 @@ import {
   rejectLegacyIndexedDbWorkspace,
   rejectLegacyOpfsWorkspace,
 } from "./legacy-format.js";
-import { diskTarget, diskWorkspaceId, lockWorkspaceDisk, pageOpfsControl } from "./disk-open.js";
+import { diskWorkspaceId, lockEligibleDisk, pageOpfsControl } from "./disk-open.js";
 import { lookupPath, readlinkPath } from "./path-metadata.js";
 import { formatErrorResponse, postPageReply, type HandledRequest } from "./page-replies.js";
 import {
@@ -726,10 +726,11 @@ export class VfsKernelWorkerHost {
     const workspace = diskWorkspaceId(spec);
     // A takeover holding mounts refuses a new one before it waits on any workspace lock.
     if (this.mountsHeld) throw new VfsErrnoError(Errno.EBUSY, "Workspaces are being handed over");
+    const createMountPoint = spec.createMountPoint ?? spec.at !== "/";
+    const parsed = await this.engine.prepareMount(spec.at, createMountPoint);
+    if (this.mountsHeld) throw new VfsErrnoError(Errno.EBUSY, "Workspaces are being handed over");
     const openSignal = this.openCancelSignal();
-    // The catalog is read under the workspace lock, which `workspaces.remove` holds while it
-    // tombstones a row, so a removal can never land between the check and the open.
-    const releaseLock = await lockWorkspaceDisk(workspace, config, openSignal);
+    const { target, releaseLock } = await lockEligibleDisk(workspace, spec, config, openSignal);
     let opened: OpenedDisk | undefined;
     let driver: DiskfsDriver | undefined;
     let openingDriver: Promise<DiskfsDriver> | undefined;
@@ -737,11 +738,7 @@ export class VfsKernelWorkerHost {
       opened?.abort?.(abortError(openSignal, "Diskfs bootstrap cancelled"));
     };
     try {
-      const target = await raceAbort(
-        diskTarget(workspace, spec),
-        openSignal,
-        "Diskfs open cancelled",
-      );
+      if (createMountPoint) await this.engine.createMountPoint(spec.at, parsed);
       // The page's OPFS I/O Worker serves only a root whose storage resolved to OPFS.
       if (target.backend !== "opfs") {
         spec.opfsPort?.close();
@@ -772,7 +769,7 @@ export class VfsKernelWorkerHost {
       // An open that started before the hold stops short of attaching.
       if (this.mountsHeld) throw new VfsErrnoError(Errno.EBUSY, "Workspaces are being handed over");
       const mounted = { workspace, driver, closeDisk: opened.close };
-      const attaching = this.attachDiskfs(spec, driver).then((info) => {
+      const attaching = this.attachDiskfs(spec, driver, parsed).then((info) => {
         this.mountedDisks.push(mounted);
         return info;
       });
@@ -784,7 +781,6 @@ export class VfsKernelWorkerHost {
       return info;
     } catch (error) {
       if (!driver && openSignal.aborted) onBootstrapAbort();
-      // A refused or cancelled mount releases the workspace lock now, not at runtime disposal.
       if (driver) await driver.release().catch(() => {});
       else
         void openingDriver?.then(
@@ -973,16 +969,24 @@ export class VfsKernelWorkerHost {
     await this.joinAdmitted();
   }
 
-  private attachDiskfs(spec: KernelWorkerMountConfig, driver: DiskfsDriver): Promise<MountInfo> {
-    return this.engine.mount({
-      at: spec.at,
-      driver,
-      type: "diskfs",
-      readOnly: spec.readOnly ?? false,
-      noexec: spec.noexec ?? false,
-      nodev: spec.nodev ?? false,
-      createMountPoint: spec.createMountPoint ?? spec.at !== "/",
-    });
+  private attachDiskfs(
+    spec: KernelWorkerMountConfig,
+    driver: DiskfsDriver,
+    parsed: ParsedBytePath,
+  ): Promise<MountInfo> {
+    return this.engine.mount(
+      {
+        at: spec.at,
+        driver,
+        type: "diskfs",
+        readOnly: spec.readOnly ?? false,
+        noexec: spec.noexec ?? false,
+        nodev: spec.nodev ?? false,
+        createMountPoint: false,
+      },
+      ROOT_CALLER,
+      parsed,
+    );
   }
 
   private admitLane(
