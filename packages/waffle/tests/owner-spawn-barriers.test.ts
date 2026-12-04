@@ -173,9 +173,10 @@ function fixture() {
     },
     /**
      * A spawn that inherits a pipe writer at fd 1 and a VFS file at fd 3. Returns the
-     * pipe's reader, the pid the owner draws, and the owner's result.
+     * pipe's reader, the pid the owner draws, and the owner's result. `shape` edits the
+     * cloned body before it is sent, as an untrusted requester could.
      */
-    async spawn() {
+    async spawn(shape?: (body: OwnerSpawnRequest) => void) {
       const [reader, writer] = pipes.createPipe();
       const fd = descriptors.open(writer, WRITE, 0n);
       const body = client.ownerRequest(root.pid, { ...request, fds: [{ parent: fd, child: 1 }] });
@@ -186,6 +187,7 @@ function fixture() {
         rightsBase: 0n,
         rightsInheriting: 0n,
       } as (typeof body.bindings)[number]);
+      shape?.(body);
       const pid = identities.pid() + 1;
       const result = await publish(channel, body);
       // The parent closes its own writer once the spawn returned, as a shell would.
@@ -356,4 +358,28 @@ test("R2 #1: a refused spawn keeps its stamp unit until its held rollback exit s
   held.resolve();
   const spawned = await spawning;
   await expectRefused(f, spawned, slots, ProcessErrno.SRCH);
+});
+
+test("R1 #7: a shadowed array method in the request cannot fail the spawn after enrollment", async () => {
+  const f = fixture();
+  const slots = directorySlots(f.root.directory).length;
+  f.owner.hold();
+  // A structured clone keeps own string-keyed properties, so `fds.map` arrives as data.
+  const spawned = await f.spawn((body) => Object.assign(body.fds, { map: 1 }));
+  expect(spawned.result).toBe(spawned.pid);
+  const payload = f.owner.payloads.get(spawned.pid)!;
+  expect(payload.request.fds).toHaveLength(1);
+  expect(Object.hasOwn(payload.request.fds, "map")).toBe(false);
+  f.owner.deliver();
+  await f.owner.admitted(spawned.pid);
+  await expectSettled(f, slots);
+});
+
+test("R1 #7: a malformed fd mapping is refused before the owner retains the pipe end", async () => {
+  const f = fixture();
+  const slots = directorySlots(f.root.directory).length;
+  const spawned = await f.spawn((body) => (body.fds as unknown[]).push(7));
+  await expectRefused(f, spawned, slots, ProcessErrno.INVAL);
+  // Refused in turn P: nothing was cloned for the inherited file.
+  expect(f.kernel.cloned).toEqual([]);
 });

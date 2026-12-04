@@ -260,6 +260,7 @@ function joinedJob(image: OwnerImage, selector: number) {
 /** Turn P. Nothing it takes is visible to process, job or group lookups. */
 function prepare(image: OwnerImage, raw: unknown, stamp: DirectoryStampUnit): Prepared {
   checkSource(image);
+  // Copy and check the whole request before enrolling anything, so no later read can throw.
   const request = checkedRequest(raw);
   const processKind = checkedProcessKind(request.processKind);
   const selector = request.job;
@@ -268,38 +269,17 @@ function prepare(image: OwnerImage, raw: unknown, stamp: DirectoryStampUnit): Pr
   const jobLifetime = checkedJobLifetime(selector, request.jobLifetime);
   const cwd = checkedProcessCwd(request.cwd);
   const cgroup = inheritedCgroup(checkedCgroup(image.cgroup), request, processKind);
+  const snapshot = snapshotRequest(request, processKind, cwd, cgroup);
   joinedJob(image, selector);
   const root = image.root;
   const job = selector > 0 ? selector : root.identities.job();
   const pid = root.identities.pid();
-  const pipeRefs: { close(): void }[] = [];
-  const kernelFds: number[] = [];
-  const kernelResources: number[] = [];
-  const resources: unknown[] = [];
   root.pipes.registerProcess(pid);
+  const retained: Retained = { pipeRefs: [], kernelFds: [], kernelResources: [], resources: [] };
   try {
-    const cells = request.cells.slice();
-    const allocateShared = () => {
-      const cell = cells.pop();
-      if (!cell) throw fail(ProcessErrno.INVAL, "spawn request is missing pipe lifetime cells");
-      return cell;
-    };
-    for (let index = 0; index < request.resources.length; index++) {
-      const token = request.resources[index];
-      if (isFilesystemKernelFdToken(token)) {
-        kernelFds.push(token.kernelFd);
-        kernelResources.push(index);
-        resources.push(token);
-        continue;
-      }
-      const retained = retainChildToken(token, image.handle.pid, pid, { allocateShared });
-      if (retained) {
-        pipeRefs.push(retained.endpoint);
-        resources.push(retained.token);
-      } else resources.push(token);
-    }
+    retainResources(image, pid, request, retained);
   } catch (error) {
-    for (const ref of pipeRefs) ref.close();
+    for (const ref of retained.pipeRefs) ref.close();
     root.pipes.collectProcess(pid);
     throw error;
   }
@@ -307,7 +287,7 @@ function prepare(image: OwnerImage, raw: unknown, stamp: DirectoryStampUnit): Pr
   return {
     stamp,
     pipes: root.pipes,
-    request: snapshotRequest(request, processKind, cwd, cgroup),
+    request: snapshot,
     processKind,
     pid,
     job,
@@ -315,13 +295,44 @@ function prepare(image: OwnerImage, raw: unknown, stamp: DirectoryStampUnit): Pr
     cwd,
     cgroup,
     vfsPid,
-    bindings: request.bindings.map((binding) => ({ ...binding })),
-    resources,
-    pipeRefs,
-    kernelFds,
-    kernelResources,
+    bindings: request.bindings,
+    ...retained,
     data: request.data,
   };
+}
+
+interface Retained {
+  readonly pipeRefs: { close(): void }[];
+  readonly kernelFds: number[];
+  readonly kernelResources: number[];
+  readonly resources: unknown[];
+}
+
+/** Retain each child-side description, filling `into` so the caller can release a partial run. */
+function retainResources(
+  image: OwnerImage,
+  pid: number,
+  request: OwnerSpawnRequest,
+  into: Retained,
+): void {
+  const cells = request.cells.slice();
+  const allocateShared = () => {
+    const cell = cells.pop();
+    if (!cell) throw fail(ProcessErrno.INVAL, "spawn request is missing pipe lifetime cells");
+    return cell;
+  };
+  for (let index = 0; index < request.resources.length; index++) {
+    const token = request.resources[index];
+    if (isFilesystemKernelFdToken(token)) {
+      into.kernelFds.push(token.kernelFd);
+      into.kernelResources.push(index);
+      into.resources.push(token);
+      continue;
+    }
+    const held = retainChildToken(token, image.handle.pid, pid, { allocateShared });
+    if (held) into.pipeRefs.push(held.endpoint);
+    into.resources.push(held ? held.token : token);
+  }
 }
 
 /** Turn C: recheck, then publish. After the reservation nothing here can fail. */
@@ -382,38 +393,88 @@ function snapshotRequest(
   };
 }
 
-/** The requester is untrusted: accept only the documented shape. */
+const malformed = () => fail(ProcessErrno.INVAL, "malformed spawn request");
+
+/**
+ * Copy a cloned array index by index. A structured clone keeps own string-keyed properties,
+ * so the requester can shadow `map` or `every`; nothing here calls a method on its arrays.
+ */
+function copiedArray<T>(value: unknown, item: (entry: unknown) => T): T[] {
+  if (!Array.isArray(value)) throw malformed();
+  const length = value.length;
+  const copy: T[] = [];
+  for (let index = 0; index < length; index++) copy.push(item(value[index]));
+  return copy;
+}
+
+function checkedString(value: unknown): string {
+  if (typeof value !== "string") throw malformed();
+  return value;
+}
+
+function checkedCell(value: unknown): SharedArrayBuffer {
+  if (!(value instanceof SharedArrayBuffer) || value.byteLength !== 4) throw malformed();
+  return value;
+}
+
+function checkedFd(value: unknown): DescriptorBinding {
+  const binding = value as DescriptorBinding;
+  if (!binding || typeof binding !== "object") throw malformed();
+  return { child: binding.child, parent: binding.parent };
+}
+
+function checkedBinding(value: unknown, resources: number): WorkerDescriptorBinding {
+  const binding = value as WorkerDescriptorBinding;
+  if (
+    !binding ||
+    !Number.isInteger(binding.fd) ||
+    binding.fd < 0 ||
+    !Number.isInteger(binding.reference) ||
+    binding.reference < 0 ||
+    binding.reference >= resources ||
+    typeof binding.rightsBase !== "bigint" ||
+    typeof binding.rightsInheriting !== "bigint" ||
+    (binding.preopen !== undefined && typeof binding.preopen !== "string")
+  )
+    throw fail(ProcessErrno.INVAL, "malformed spawn descriptor binding");
+  return {
+    fd: binding.fd,
+    reference: binding.reference,
+    rightsBase: binding.rightsBase,
+    rightsInheriting: binding.rightsInheriting,
+    ...(binding.preopen === undefined ? {} : { preopen: binding.preopen }),
+  };
+}
+
+function checkedEnv(value: unknown): Record<string, string> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw malformed();
+  const env: Record<string, string> = {};
+  for (const [key, entry] of Object.entries(value)) env[key] = checkedString(entry);
+  return env;
+}
+
+/** The requester is untrusted: accept only the documented shape, as a copy the owner owns. */
 function checkedRequest(raw: unknown): OwnerSpawnRequest {
   const request = raw as OwnerSpawnRequest;
-  if (
-    !request ||
-    typeof request !== "object" ||
-    typeof request.executable !== "string" ||
-    !Array.isArray(request.argv) ||
-    !request.argv.every((arg) => typeof arg === "string") ||
-    !request.env ||
-    typeof request.env !== "object" ||
-    !Object.values(request.env).every((value) => typeof value === "string") ||
-    !Array.isArray(request.fds) ||
-    !Array.isArray(request.bindings) ||
-    !Array.isArray(request.resources) ||
-    !Array.isArray(request.cells) ||
-    !request.cells.every((cell) => cell instanceof SharedArrayBuffer && cell.byteLength === 4) ||
-    (request.data !== undefined && (typeof request.data !== "object" || request.data === null))
-  )
-    throw fail(ProcessErrno.INVAL, "malformed spawn request");
-  for (const binding of request.bindings) {
-    if (
-      !binding ||
-      !Number.isInteger(binding.fd) ||
-      binding.fd < 0 ||
-      !Number.isInteger(binding.reference) ||
-      binding.reference < 0 ||
-      binding.reference >= request.resources.length ||
-      typeof binding.rightsBase !== "bigint" ||
-      typeof binding.rightsInheriting !== "bigint"
-    )
-      throw fail(ProcessErrno.INVAL, "malformed spawn descriptor binding");
-  }
-  return request;
+  if (!request || typeof request !== "object" || typeof request.executable !== "string")
+    throw malformed();
+  if (request.data !== undefined && (typeof request.data !== "object" || request.data === null))
+    throw malformed();
+  const resources = copiedArray(request.resources, (resource) => resource);
+  return {
+    executable: request.executable,
+    ...(request.processKind === undefined ? {} : { processKind: request.processKind }),
+    argv: copiedArray(request.argv, checkedString),
+    env: checkedEnv(request.env),
+    cwd: request.cwd,
+    job: request.job,
+    ...(request.jobLifetime === undefined ? {} : { jobLifetime: request.jobLifetime }),
+    fds: copiedArray(request.fds, checkedFd),
+    ...snapshotSpawnWorker(request.worker),
+    ...(request.cgroup === undefined ? {} : { cgroup: request.cgroup }),
+    bindings: copiedArray(request.bindings, (binding) => checkedBinding(binding, resources.length)),
+    resources,
+    cells: copiedArray(request.cells, checkedCell),
+    ...(request.data === undefined ? {} : { data: request.data }),
+  };
 }
