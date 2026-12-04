@@ -32,6 +32,7 @@ import {
   type MemoryGroupMemberRequest,
 } from "./protocol.js";
 import { ProcessError } from "../core/control/errors.js";
+import { holdLifetimeLock } from "../core/lifetime-lock.js";
 
 // Captured before any guest code runs in this worker.
 const postPort = MessagePort.prototype.postMessage;
@@ -113,20 +114,11 @@ interface Watch {
  * exits, which is the owner's proof that the agent stopped writing group memory. The owner
  * takes the lock when it retires an incarnation, so an agent that arrives later refuses to run.
  */
-export function holdExitLock(name: string | undefined): Promise<void> {
-  if (name === undefined) return Promise.resolve();
-  const held = Promise.withResolvers<void>();
-  navigator.locks
-    .request(name, { ifAvailable: true }, (lock) => {
-      if (!lock) {
-        held.reject(new ProcessError(GroupErrno.SRCH, "memory group member was already retired"));
-        return undefined;
-      }
-      held.resolve();
-      return new Promise<never>(() => {});
-    })
-    .catch(held.reject);
-  return held.promise;
+export async function holdExitLock(name: string | undefined): Promise<void> {
+  if (name === undefined) return;
+  if (!(await holdLifetimeLock(name))) {
+    throw new ProcessError(GroupErrno.SRCH, "memory group member was already retired");
+  }
 }
 
 /** Worker side of one member incarnation. Owner state stays on the page; see group/state.ts. */

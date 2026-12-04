@@ -90,6 +90,8 @@ export interface AdmittedGuestLane {
 
 export type KernelWorkerRequest =
   | { readonly id: number; readonly type: "init"; readonly config: KernelWorkerInitConfig }
+  /** Hold `name` as the Worker's lifetime lock, so the page learns of a silent exit. */
+  | { readonly id: number; readonly type: "holdExitLock"; readonly name: string }
   | {
       readonly id: number;
       readonly type: "admitLane";

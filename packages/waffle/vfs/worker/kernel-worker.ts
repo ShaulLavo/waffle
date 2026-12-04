@@ -1,4 +1,5 @@
 import { decodePathBytes } from "../../core/path-bytes.js";
+import { holdLifetimeLock } from "../../core/lifetime-lock.js";
 import { encodeBytePath } from "../bytes.js";
 import { DevfsDriver } from "../devfs.js";
 import { DiskfsDriver } from "../diskfs/engine.js";
@@ -102,6 +103,7 @@ const UNJOINED_REQUESTS: ReadonlySet<KernelWorkerRequest["type"]> = new Set([
   "drain",
   "dispose",
   "cancelLockWaits",
+  "holdExitLock",
 ]);
 
 function bytePathText(path: BytePath): string {
@@ -270,6 +272,12 @@ export class VfsKernelWorkerHost {
         mounts: this.engine.listMounts(),
       };
       return { response: { id: req.id, ok: true, result } };
+    }
+    if (req.type === "holdExitLock") {
+      if (!(await holdLifetimeLock(req.name))) {
+        throw new VfsErrnoError(Errno.EBUSY, "VFS Kernel Worker exit lock is already held");
+      }
+      return ok(req.id);
     }
     if (req.type === "dispose") {
       await this.dispose();

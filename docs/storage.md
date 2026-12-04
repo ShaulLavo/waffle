@@ -15,7 +15,10 @@ await runtime.filesystem.ready();
 
 `ready()` resolves once the kernel worker has mounted the root, and rejects with the startup error,
 such as `VfsError` code `WORKSPACE_BUSY` or `UNSUPPORTED_FORMAT`. `runtime.filesystem.state.status`
-moves through `"opening"`, `"ready"`, `"failed"` and `"disposed"`.
+moves through `"opening"`, `"ready"`, `"failed"` and `"disposed"`. If the kernel worker stops after
+startup, by an uncaught error or a silent `self.close()`, pending and later calls reject, the status
+becomes `"failed"`, and `dispose()` still completes. The page learns of a silent exit from a Web Lock
+the worker holds for its whole life.
 
 `flush()` syncs the root. `writeFileDurable()` writes and syncs one file. `runtime.dispose()` stops
 the processes, retires the guest lanes, closes the volumes and releases the lease, so the next

@@ -1,3 +1,4 @@
+import { lifetimeLocks } from "../../core/lifetime-lock.js";
 import { Errno, VfsErrnoError, type ErrnoCode } from "../errno.js";
 import type {
   MountManager,
@@ -59,6 +60,8 @@ export class VfsWorkerHostClient {
   private disposed = false;
   private fatal: Error | undefined;
   private mountTable: readonly MountInfo[] = [];
+  /** Withdraws the exit-lock request once the page itself stops or disposes the Worker. */
+  private readonly exitWatch = new AbortController();
   /** Called once when the kernel Worker is lost; the client is already fenced by then. */
   onFatal: ((error: Error) => void) | undefined;
 
@@ -105,6 +108,7 @@ export class VfsWorkerHostClient {
   fail(error: Error): void {
     if (this.fatal) return;
     this.fatal = error;
+    this.exitWatch.abort();
     this.rejectPending(error);
     const listeners = Array.from(this.watchListeners);
     this.watchListeners.clear();
@@ -124,6 +128,25 @@ export class VfsWorkerHostClient {
     const listener = this.watchListeners.get(data.watchId);
     if (data.kind === "closed") this.watchListeners.delete(data.watchId);
     if (listener) isolate(() => listener(data));
+  }
+
+  /**
+   * The Worker holds a fresh lock for its whole life (`holdExitLock`), so the page's grant proves
+   * it exited. An uncaught error reaches `onerror`; this catches `self.close()` and any other
+   * silent exit. Resolves once the page waits on the lock. Bun has no Web Locks: no watch.
+   */
+  private async armExitWatch(): Promise<void> {
+    const locks = lifetimeLocks();
+    if (!locks) return;
+    const name = `waffle-vfs-kernel-exit-${crypto.randomUUID()}`;
+    await this.call({ type: "holdExitLock", name });
+    void locks
+      .request(name, { signal: this.exitWatch.signal }, () => {
+        this.fail(new VfsOwnerLostError("VFS Kernel Worker exited"));
+      })
+      .catch(() => {
+        // Withdrawn by dispose or an earlier failure, or refused: no exit report is owed.
+      });
   }
 
   private rejectPending(error: Error): void {
@@ -147,6 +170,9 @@ export class VfsWorkerHostClient {
         name: "waffle-vfs-kernel",
       });
     const client = new VfsWorkerHostClient(worker, ownsWorker);
+    const watching = client.armExitWatch();
+    // Observed below once init settles; a refusal before then is not an unhandled rejection.
+    watching.catch(() => {});
     const transfer: Transferable[] = [];
     for (const m of config.mounts) {
       if (m.opfsPort) transfer.push(m.opfsPort);
@@ -158,12 +184,19 @@ export class VfsWorkerHostClient {
         (init, page) => appendPage(init.mounts, page.mounts),
         transfer,
       )
+      // `ready` waits for the exit watch too: init can finish before the Worker holds its lock.
+      .then(async (init) => {
+        await watching;
+        return init;
+      })
       .then(
         (init) => {
           client.mountTable = init.mounts;
           return init.value;
         },
         (err: unknown) => {
+          // A failed startup stops the Worker, which is not a loss to report.
+          client.exitWatch.abort();
           if (ownsWorker) worker.terminate();
           throw err;
         },
@@ -519,6 +552,7 @@ export class VfsWorkerHostClient {
     try {
       await disposing;
     } finally {
+      this.exitWatch.abort();
       if (this.ownsWorker) this.worker.terminate();
       this.rejectPending(disposedError());
     }

@@ -6,6 +6,7 @@ import type {
   ReservationSizing,
 } from "../memory/reservations.js";
 import { ProcessErrno, ProcessError } from "../core/control/errors.js";
+import { lifetimeLocks } from "../core/lifetime-lock.js";
 import { RangeAllocator } from "./ranges.js";
 import {
   GroupErrno,
@@ -157,15 +158,6 @@ export interface MemoryGroupSnapshot {
    * snapshot until its backing is retired.
    */
   readonly ended: boolean;
-}
-
-/**
- * Web Locks prove that a terminated agent's thread exited. Bun has none. The owner and its
- * member workers must share one LockManager (same origin); a member worker from another origin
- * would let the owner's request succeed at once.
- */
-function exitLocks(): LockManager | undefined {
-  return (globalThis as { navigator?: { locks?: LockManager } }).navigator?.locks;
 }
 
 type Phase = "reserved" | "launched" | "released" | "retained";
@@ -502,7 +494,7 @@ export class MemoryGroupOwner {
     member.port = channel.port1;
     member.reply = new Int32Array(reply);
     member.phase = "launched";
-    if (exitLocks()) member.exitLock = `waffle-group-exit-${crypto.randomUUID()}`;
+    if (lifetimeLocks()) member.exitLock = `waffle-group-exit-${crypto.randomUUID()}`;
     channel.port1.onmessage = ({ data }: MessageEvent<GroupRequestMessage>) =>
       this.answer(member, data);
     const request: MemoryGroupMemberRequest = {
@@ -965,7 +957,7 @@ export class MemoryGroupOwner {
     this.exits.add(exit);
     for (const chunk of exit.chunks) this.quarantinedPages += chunk.pages;
     let granted = false;
-    exitLocks()!
+    lifetimeLocks()!
       .request(name, () => {
         granted = true;
         return this.exited(exit);
