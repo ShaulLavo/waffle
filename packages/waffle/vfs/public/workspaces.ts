@@ -201,14 +201,11 @@ export function createWorkspacesApi(deps: WorkspacesBackendDeps): WorkspacesApi 
       () => locked.resolve(),
       (error: unknown) => locked.reject(error),
     );
-    const done = outcome.then((result) => result.settled);
+    // Settles only once the entry is gone, so a caller that awaited it can remove `id` again.
+    const done = outcome.then((result) => result.settled).finally(() => resumed.delete(id));
     void done.catch(() => undefined);
     resumed.set(id, { locked: locked.promise, outcome, done, claimed: false });
-    try {
-      await done;
-    } finally {
-      resumed.delete(id);
-    }
+    await done;
   };
 
   /**
@@ -472,7 +469,7 @@ interface ResumedRemoval {
   /** Resolves once the removal holds the workspace's exclusive lock; rejects if refused. */
   readonly locked: Promise<void>;
   readonly outcome: Promise<RemovalResult>;
-  /** Settles once the native deletion finishes and the workspace lock is released. */
+  /** Settles once the native deletion finishes, the lock is released and the API forgets it. */
   readonly done: Promise<void>;
   /** Whether a `remove(id)` caller has taken this removal over. */
   claimed: boolean;
@@ -503,7 +500,13 @@ async function joinResumed(
     },
   );
   if (refused) return undefined;
-  const reported = removal.outcome.then(publicRemoval);
+  // Both answers wait on the removal's own completion, never the backend's settlement alone.
+  const reported = removal.outcome.then(
+    (result): WorkspaceRemovalResult | Promise<WorkspaceRemovalResult> =>
+      result.state === "queued"
+        ? { status: "queued", settled: removal.done }
+        : removal.done.then(() => ({ status: "deleted" })),
+  );
   if (timeoutMs === undefined) return reported;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const deadline = new Promise<WorkspaceRemovalResult>((resolve) => {

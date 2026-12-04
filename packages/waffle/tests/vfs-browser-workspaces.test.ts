@@ -579,9 +579,9 @@ test("only one remove caller takes over a removal the sweep is finishing", async
 
   stalled()!();
   await first.value.settled;
-  await until(() => removalFinished(id));
-  expect(removalFinished(id)).toBe(true);
+  // Settled means the sweep let go of `id`: a retry right away sees the finished removal.
   expect(await api.remove(id)).toEqual({ status: "deleted" });
+  expect(removalFinished(id)).toBe(true);
 });
 
 test("remove honors its own timeout when it takes over the sweep's removal", async () => {
@@ -605,6 +605,7 @@ test("remove honors its own timeout when it takes over the sweep's removal", asy
     stalled()?.();
   }
   await (removal.value() as { readonly settled: Promise<void> }).settled;
+  expect(await api.remove(id)).toEqual({ status: "deleted" });
   expect(removalFinished(id)).toBe(true);
 });
 
@@ -911,4 +912,43 @@ test("create resolves with its published workspace when the sweep's scan throws"
 
   expect(await api.create({ name: "published" })).toEqual(info);
   expect(scans).toBe(1);
+});
+
+test("failed import cleanup and a concurrent sweep delete the draft once and never restore its row", async () => {
+  const api = createBrowserWorkspacesApi();
+  let draftId: string | undefined;
+  let deletes = 0;
+  let sweepAsked = 0;
+  // The sweep's lock request arrives while the cleanup holds the lock, so it is granted the
+  // moment the cleanup's failed removal lets go.
+  const request = locks.request.bind(locks);
+  locks.request = (name, options, callback) => {
+    if (!draftId || name !== `waffle-diskfs-lock-${draftId}` || !options.ifAvailable) {
+      return request(name, options, callback);
+    }
+    sweepAsked++;
+    return request(name, { mode: "exclusive" }, callback);
+  };
+  idb.onDelete = (name, request, finish) => {
+    if (!name.startsWith("waffle-diskfs-")) return finish();
+    draftId ??= name.slice("waffle-diskfs-".length);
+    deletes++;
+    if (deletes > 1) return finish();
+    // The draft's first native delete fails before it queues, once a list's sweep is waiting.
+    void (async () => {
+      void api.list();
+      await until(() => sweepAsked === 1);
+      request.error = new DOMException("Native delete failed", "UnknownError");
+      request.onerror?.();
+    })();
+  };
+
+  const garbage = new Blob([new Uint8Array([1, 2, 3, 4])]).stream();
+  await rejection(api.import(garbage, { name: "raced-draft" }));
+  await until(() => !locks.held(`waffle-diskfs-lock-${draftId}`));
+  expect(sweepAsked).toBe(1);
+  expect(deletes).toBe(2);
+  expect(idb.databases.has(`waffle-diskfs-${draftId}`)).toBe(false);
+  expect(idb.databases.get(CATALOG)?.row("workspaces", draftId!)).toBeUndefined();
+  expect(locks.held(`waffle-diskfs-lock-${draftId}`)).toBe(false);
 });
