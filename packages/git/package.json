@@ -43,6 +43,7 @@
   },
   "scripts": {
     "build": "node scripts/build-git.ts",
+    "clean:patched": "node scripts/patch-git-source.ts clean",
     "notices": "node scripts/git-notices.ts",
     "typecheck": "tsc --noEmit",
     "test:unit": "node scripts/test-git-local.ts && node --test scripts/test-git-review.ts tests/git-rev-parse.test.ts && bun test ./tests/git-raw-names.test.ts ./tests/git-revisions.test.ts",

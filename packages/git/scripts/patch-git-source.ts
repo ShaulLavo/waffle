@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
+  mkdtempSync,
   readdirSync,
   readFileSync,
   readlinkSync,
@@ -487,58 +488,88 @@ const unchanged = [
  * store shares one copy of each package between every checkout on the machine, so a write into
  * `node_modules` would change Git for every other project. Each copy sits at
  * `<digest>/node_modules/isomorphic-git`, so bundlers still file its license comments under the
- * package's name.
+ * package's name. A build never deletes a copy, so a reader keeps whichever one it resolved.
  */
 export const patchedCopies = ".build/patched";
 /** The link to the current copy that `#isomorphic-git` in `package.json` names. Node refuses an
  * `imports` target with a `node_modules` segment. */
 export const patchedPackage = ".build/isomorphic-git";
+/** The build lock: an exclusive SQLite transaction on this file serializes publishing a copy and
+ * swapping the link. SQLite takes an OS file lock, which the OS drops when its holder exits. */
+export const buildLock = ".build/isomorphic-git.lock";
 const copyPath = "node_modules/isomorphic-git";
+/** Written last into a copy, so a directory without it is not a copy. */
+const completeMarker = "complete";
+
+type Files = readonly (readonly [string, Buffer])[];
+type Links = readonly (readonly [string, string])[];
 
 /**
  * One bounded upstream correctness patch, applied before bundling or running Git. Reads and
- * checks the package from wherever `root` resolves it. Then, holding the build lock, builds the
- * patched copy under a temporary name, renames it into place and repoints the `#isomorphic-git`
- * link with one rename, so readers see the previous copy or the new one, never a mix. The copy
- * links each dependency to where the installed package resolves it.
+ * checks the package from wherever `root` resolves it and writes a complete copy under a
+ * temporary name. Then, holding the build lock, renames the copy into place unless a complete one
+ * is already there, and repoints the `#isomorphic-git` link with one rename.
  */
 export function patchGitSource(root = resolve(import.meta.dirname, "..")) {
+  assert.notEqual(
+    process.platform,
+    "win32",
+    "building waffle-git from source needs Linux or macOS; Windows is not supported",
+  );
   const installed = installedPackage(root);
   // Check every file before the first write.
   const files = unchanged
     .map(
       ([file, expected]) =>
-        [file, verified(file, readFileSync(join(installed, file)), expected)] as const,
+        [file, verified(root, file, readFileSync(join(installed, file)), expected)] as const,
     )
     .concat(
       sources.map(([file, expected]) => {
-        const patched = patchSource(file, readFileSync(join(installed, file), "utf8"), expected);
-        return [file, Buffer.from(patched)] as const;
+        const source = readFileSync(join(installed, file), "utf8");
+        return [file, Buffer.from(patchSource(root, file, source, expected))] as const;
       }),
     );
   const manifest = JSON.parse(files[0][1].toString("utf8")) as {
     dependencies: Record<string, string>;
   };
-  const links = dependencyLinks(installed, root, Object.keys(manifest.dependencies)).concat(
-    nestedModules(installed, files),
-  );
+  const links = dependencyLinks(installed, root, Object.keys(manifest.dependencies), files);
   const copies = resolve(root, patchedCopies);
-  const link = resolve(root, patchedPackage);
-  const name = digest(files, links);
+  const directory = join(copies, digest(files, links));
   mkdirSync(copies, { recursive: true });
-  withBuildLock(`${link}.lock`, () => {
-    const directory = join(copies, name);
-    if (!existsSync(directory)) publishCopy(copies, directory, files, links);
-    const previous = unlessMissing(() => readlinkSync(link));
+  const built = complete(directory, files, links) ? undefined : buildCopy(copies, files, links);
+  const link = resolve(root, patchedPackage);
+  withBuildLock(resolve(root, buildLock), () => {
+    if (built && !complete(directory, files, links)) {
+      rmSync(directory, { recursive: true, force: true });
+      renameSync(built, directory);
+    }
     linkAtomically(link, relative(dirname(link), join(directory, copyPath)), copies);
-    // A reader may have resolved the link just before the swap, so its old copy stays too.
-    const old = previous && relative(copies, resolve(dirname(link), previous)).split(/[\\/]/)[0];
-    removeStaleCopies(copies, [name].concat(old ?? []));
+    assert.equal(realpathSync(link), join(realpathSync(directory), copyPath));
+    assert.ok(complete(directory, files, links), `${directory} is not a complete copy`);
+  });
+  if (built) rmSync(built, { recursive: true, force: true });
+}
+
+/**
+ * Remove every copy but the one the link names, and whatever a killed build left. Run it only
+ * when no build runs and nothing reads an older copy.
+ */
+export function cleanPatchedCopies(root = resolve(import.meta.dirname, "..")) {
+  const copies = resolve(root, patchedCopies);
+  if (!existsSync(copies)) return;
+  withBuildLock(resolve(root, buildLock), () => {
+    const link = resolve(root, patchedPackage);
+    const current = unlessMissing(() => realpathSync(link));
+    for (const entry of readdirSync(copies))
+      if (!current?.startsWith(join(realpathSync(copies), entry, copyPath)))
+        rmSync(join(copies, entry), { recursive: true, force: true });
   });
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url))
-  patchGitSource();
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  if (process.argv[2] === "clean") cleanPatchedCopies();
+  else patchGitSource();
+}
 
 /** The real directory of the isomorphic-git that Node's lookup finds from `root`. */
 export function installedPackage(root: string) {
@@ -562,52 +593,68 @@ function lookup(name: string, from: string) {
 }
 
 /**
- * Each dependency of the installed package where that package resolves it, nested
- * `node_modules` first, and `buffer`, which the patch imports, where `root` resolves it: the Git
- * package declares that dependency.
+ * Where the copy's entries find their dependencies, resolved as Node resolves them for the
+ * installed entries: from each entry's real directory, nested `node_modules` first. The copy's
+ * `node_modules` holds the package root's; an entry directory that resolves a dependency
+ * elsewhere, such as `managers/node_modules` or a `managers` linked outside the package, gets its
+ * own link at `<directory>/node_modules/<name>`. `buffer`, which the patch imports, comes from
+ * `root`, whose package declares it.
  */
 function dependencyLinks(
   installed: string,
   root: string,
   dependencies: readonly string[],
-): (readonly [string, string])[] {
-  return dependencies
-    .map((name) => [name, lookup(name, installed)] as const)
-    .concat([["buffer", lookup("buffer", resolve(root))]])
-    .map(([name, target]) => {
+  files: Files,
+): Links {
+  const top = new Map(
+    dependencies.map((name) => {
+      const target = lookup(name, installed);
       assert.ok(target, `${name} is not installed for ${installed}`);
-      return [`node_modules/${name}`, target];
-    });
-}
-
-/**
- * The `node_modules` directories inside the installed package that Node searches before the
- * package root's for a copied file, such as `managers/node_modules` for `managers/index.cjs`.
- * The copy links each one at the same path.
- */
-function nestedModules(installed: string, files: readonly (readonly [string, Buffer])[]) {
-  const directories = new Set(
-    files.flatMap(([file]) => {
-      const ancestors: string[] = [];
-      for (
-        let directory = posix.dirname(file);
-        directory !== ".";
-        directory = posix.dirname(directory)
-      )
-        ancestors.push(directory);
-      return ancestors;
+      return [name, target] as const;
     }),
   );
-  return Array.from(directories)
+  const buffer = lookup("buffer", resolve(root));
+  assert.ok(buffer, `buffer is not installed for ${root}`);
+  const directories = new Set(files.map(([file]) => posix.dirname(file)).filter((d) => d !== "."));
+  const nested = Array.from(directories)
     .sort()
-    .map((directory) => posix.join(directory, "node_modules"))
-    .filter((modules) => existsSync(join(installed, modules)))
-    .map((modules) => [modules, realpathSync(join(installed, modules))] as const);
+    .flatMap((directory) => {
+      const real = realpathSync(join(installed, directory));
+      return dependencies.flatMap((name) => {
+        const target = lookup(name, real);
+        return target && target !== top.get(name)
+          ? [[`${directory}/node_modules/${name}`, target] as const]
+          : [];
+      });
+    });
+  const links: Links = Array.from(top, ([name, target]) => [`node_modules/${name}`, target]);
+  return links.concat([["node_modules/buffer", buffer]], nested);
 }
 
-function verified(file: string, content: Buffer, expected: string) {
-  assert.equal(sha256(content), expected, `unrecognized Git source: ${file}`);
-  return content;
+function verified(root: string, file: string, content: Buffer, expected: string) {
+  if (sha256(content) === expected) return content;
+  assert.ok(!inPlaceMarks.some((mark) => content.includes(mark)), patchedInPlace(root, file));
+  assert.fail(`unrecognized Git source: ${file}`);
+}
+
+/** Text that only an in-place Waffle patch puts into the upstream files: every hunk's comment,
+ * the browser `Buffer` import, and the racy-index comment from before native Git's rule. */
+const inPlaceMarks = ["// Waffle: ", browserBuffer, "racy-index window"];
+
+/**
+ * Earlier builds patched the installed files in place, and through Bun's global store every
+ * checkout that shares them. The only way back is a reinstall from a cache no such build used.
+ */
+function patchedInPlace(root: string, file: string) {
+  let install = resolve(root);
+  while (!existsSync(join(install, "bun.lock")) && dirname(install) !== install)
+    install = dirname(install);
+  return (
+    `isomorphic-git's ${file} was patched in place by an earlier Waffle build, which also ` +
+    `changed Bun's shared store. Reinstall from a new cache, and keep that directory:\n` +
+    `  cd ${install} && rm -rf node_modules packages/*/node_modules && ` +
+    `BUN_INSTALL_CACHE_DIR="$(mktemp -d)" bun install --frozen-lockfile`
+  );
 }
 
 function sha256(content: string | Buffer) {
@@ -615,10 +662,7 @@ function sha256(content: string | Buffer) {
 }
 
 /** Names a copy by everything in it, so a changed hunk or dependency gets a new directory. */
-function digest(
-  files: readonly (readonly [string, Buffer])[],
-  links: readonly (readonly [string, string])[],
-) {
+function digest(files: Files, links: Links) {
   const hash = createHash("sha256");
   for (const [file, content] of files) hash.update(`${file}\0${sha256(content)}\0`);
   for (const [path, target] of links) hash.update(`${path}\0${target}\0`);
@@ -626,9 +670,8 @@ function digest(
 }
 
 /** Apply every hunk to one upstream file after checking its pristine bytes. */
-function patchSource(file: string, source: string, expected: string) {
-  const pristine = pristineSource(file, source);
-  verified(file, Buffer.from(pristine), expected);
+function patchSource(root: string, file: string, pristine: string, expected: string) {
+  verified(root, file, Buffer.from(pristine), expected);
   assert.equal(pristine.split(original).length, file.startsWith("models/") ? 1 : 2);
   if (file === "index.js" || file === "index.cjs")
     assert.equal(pristine.split(incompleteMerge).length, 2);
@@ -647,28 +690,37 @@ function patchSource(file: string, source: string, expected: string) {
   );
 }
 
-/** `source` without any hunk, so an install that an earlier in-place build patched still reads as
- * pristine. Such a build could have changed the shared store, which this keeps working. */
-export function pristineSource(file: string, source: string) {
-  const unpatched = hunks.reduce(
-    (text, hunk) => text.replace(hunk.patched, () => hunk.pristine),
-    source.includes(replacement) ? source.replace(replacement, original) : source,
-  );
-  const withoutLabel = unpatched
-    .replace(headLabel, mergeLabel)
-    .replace(binaryAbort, decodedAbort)
-    .replace(completeMerge, incompleteMerge)
-    .replace(preservedAbortPath, missingAbortPath)
-    .replace(completeAbortRemoval, missingAbortRemoval);
-  return file.endsWith(".js") && withoutLabel.startsWith(browserBuffer)
-    ? withoutLabel.slice(browserBuffer.length)
-    : withoutLabel;
+/** Whether `directory` holds this exact copy, completion marker included. */
+function complete(directory: string, files: Files, links: Links) {
+  const copy = join(directory, copyPath);
+  try {
+    return (
+      existsSync(join(directory, completeMarker)) &&
+      files.every(([file, content]) => readFileSync(join(copy, file)).equals(content)) &&
+      links.every(([path, target]) => readlinkSync(join(copy, path)) === target)
+    );
+  } catch {
+    return false;
+  }
 }
 
-/**
- * Run `task` holding the build lock: an exclusive SQLite transaction on the file at `path`. SQLite
- * takes an OS file lock, which the OS drops when its holder exits, even when it is killed.
- */
+/** Write the copy into a new temporary directory, completion marker last, and return it. */
+function buildCopy(copies: string, files: Files, links: Links) {
+  const temporary = mkdtempSync(join(copies, "tmp-"));
+  for (const [file, content] of files) {
+    const path = join(temporary, copyPath, file);
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, content);
+  }
+  for (const [path, target] of links) {
+    mkdirSync(dirname(join(temporary, copyPath, path)), { recursive: true });
+    symlinkSync(target, join(temporary, copyPath, path));
+  }
+  writeFileSync(join(temporary, completeMarker), "");
+  return temporary;
+}
+
+/** Run `task` holding the build lock at `path`. */
 function withBuildLock(path: string, task: () => void) {
   const lock = new DatabaseSync(path);
   try {
@@ -684,43 +736,13 @@ function withBuildLock(path: string, task: () => void) {
   }
 }
 
-/** Write the copy under a temporary name and rename the finished directory to `directory`. */
-function publishCopy(
-  copies: string,
-  directory: string,
-  files: readonly (readonly [string, Buffer])[],
-  links: readonly (readonly [string, string])[],
-) {
-  const temporary = join(copies, "copy.tmp");
-  rmSync(temporary, { recursive: true, force: true });
-  for (const [file, content] of files) {
-    const path = join(temporary, copyPath, file);
-    mkdirSync(dirname(path), { recursive: true });
-    writeFileSync(path, content);
-  }
-  for (const [path, target] of links) {
-    mkdirSync(dirname(join(temporary, copyPath, path)), { recursive: true });
-    symlinkSync(target, join(temporary, copyPath, path), "junction");
-  }
-  renameSync(temporary, directory);
-}
-
 /** Point the link at `path` to `target`, replacing an older link with one rename. */
 function linkAtomically(path: string, target: string, copies: string) {
   if (unlessMissing(() => readlinkSync(path)) === target) return;
   const temporary = join(copies, "link.tmp");
   rmSync(temporary, { force: true });
-  symlinkSync(target, temporary, "junction");
+  symlinkSync(target, temporary);
   renameSync(temporary, path);
-}
-
-/**
- * With the build lock held, remove every copy but `kept`, and whatever a killed build left: no
- * other build is writing.
- */
-function removeStaleCopies(copies: string, kept: readonly string[]) {
-  for (const entry of readdirSync(copies))
-    if (!kept.includes(entry)) rmSync(join(copies, entry), { recursive: true, force: true });
 }
 
 /** `read()`, or `undefined` when the path does not exist yet. */
