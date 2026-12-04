@@ -23,6 +23,40 @@ async function rejection(work: Promise<unknown>): Promise<unknown> {
   );
 }
 
+/**
+ * Abort `controller` `depth` microtasks after the first listener removal once armed: depth 0
+ * fires inside the race's settle handler, just after it stops listening and before open()
+ * resumes, and each further depth lands one continuation later.
+ */
+function abortAfterListenerRemoval(controller: AbortController, depth: number): () => void {
+  const signal = controller.signal;
+  const remove = signal.removeEventListener.bind(signal);
+  let armed = false;
+  const fire = (left: number): void => {
+    if (left === 0) controller.abort();
+    else queueMicrotask(() => fire(left - 1));
+  };
+  signal.removeEventListener = (...args: Parameters<AbortSignal["removeEventListener"]>) => {
+    remove(...args);
+    if (!armed) return;
+    armed = false;
+    fire(depth);
+  };
+  return () => {
+    armed = true;
+  };
+}
+
+/** Arm `arm` as soon as the next mount's root opens, the last step before the mount race ends. */
+function armWhenMounted(arm: () => void): void {
+  VfsEngine.prototype.openRoot = async function (this: VfsEngine, ...args) {
+    const root = await openRoot.apply(this, args);
+    VfsEngine.prototype.openRoot = openRoot;
+    arm();
+    return root;
+  };
+}
+
 function expectEintr(error: unknown): void {
   expect(error).toBeInstanceOf(VfsErrnoError);
   expect<number>((error as VfsErrnoError).errno).toBe(Errno.EINTR);
@@ -48,8 +82,13 @@ test("an open aborted during its catalog read rejects without waiting for the re
   controller.abort();
   expectEintr(await opening);
 
+  // Barrier: a second open reads the catalog after the aborted one's read settles and
+  // continues, so a lease leaked by the aborted open would show up as a second acquire or EBUSY.
+  holdReads = false;
   readGate.resolve();
-  expect(env.probe.acquires).toBe(0);
+  const session = await env.workspaces.open(id);
+  await session.close();
+  expect(env.probe.acquires).toBe(1);
 });
 
 test("an open aborted while its lease resolves releases the late lease and never mounts", async () => {
@@ -143,4 +182,89 @@ test("an open aborted while queued for the workspace lock withdraws its lock req
   } finally {
     storage.restore();
   }
+});
+
+test("an abort that lands as the mount race settles closes the session instead of returning it", async () => {
+  // Depths 0 and 1 land before open() returns; depth 2 lands after it fulfilled.
+  for (const depth of [0, 1]) {
+    const releases: string[] = [];
+    const released = Promise.withResolvers<void>();
+    const env = memoryWorkspaces({
+      released(volumeId) {
+        releases.push(volumeId);
+        released.resolve();
+      },
+    });
+    const { id } = await env.workspaces.create({ name: `race-${depth}` });
+    const controller = new AbortController();
+    armWhenMounted(abortAfterListenerRemoval(controller, depth));
+    expectEintr(await rejection(env.workspaces.open(id, { signal: controller.signal })));
+    await released.promise;
+    expect(releases).toEqual([id]);
+    expect(env.leased.has(id)).toBe(false);
+  }
+
+  const env = memoryWorkspaces();
+  const { id } = await env.workspaces.create({ name: "race-after" });
+  const controller = new AbortController();
+  armWhenMounted(abortAfterListenerRemoval(controller, 2));
+  const session = await env.workspaces.open(id, { signal: controller.signal });
+  expect(controller.signal.aborted).toBe(true);
+  expect(env.leased.has(id)).toBe(true);
+  await session.close();
+  expect(env.leased.has(id)).toBe(false);
+});
+
+test("the browser API closes a session the abort reached before its own return", async () => {
+  const storage = installFakeBrowserStorage();
+  try {
+    const api = createBrowserWorkspacesApi();
+    // Depth 2 lands after the core open returned but before the browser wrapper resumes.
+    for (const depth of [0, 1, 2]) {
+      const { id } = await api.create({ name: `browser-race-${depth}` });
+      const lock = `waffle-diskfs-lock-${id}`;
+      const controller = new AbortController();
+      armWhenMounted(abortAfterListenerRemoval(controller, depth));
+      expectEintr(await rejection(api.open(id, { signal: controller.signal })));
+      // The workspace is free again: a fail-fast open succeeds.
+      const session = await api.open(id);
+      expect(storage.locks.held(lock)).toBe(true);
+      await session.close();
+    }
+  } finally {
+    storage.restore();
+  }
+});
+
+test("an abort queued as the lease resolves rejects without waiting for the release", async () => {
+  const releaseGate = Promise.withResolvers<void>();
+  const releaseStarted = Promise.withResolvers<void>();
+  let releases = 0;
+  const controller = new AbortController();
+  const arm = abortAfterListenerRemoval(controller, 0);
+  const env = memoryWorkspaces({
+    // The next listener removal is the lease race's: abort just after it stops listening.
+    acquired: async () => arm(),
+    async releasing() {
+      releases++;
+      releaseStarted.resolve();
+      await releaseGate.promise;
+    },
+  });
+  const { id } = await env.workspaces.create({ name: "pre-mount" });
+
+  let mounts = 0;
+  VfsEngine.prototype.openRoot = async function (this: VfsEngine, ...args) {
+    mounts++;
+    return openRoot.apply(this, args);
+  };
+  expectEintr(await rejection(env.workspaces.open(id, { signal: controller.signal })));
+  await releaseStarted.promise;
+  expect(releases).toBe(1);
+  expect(mounts).toBe(0);
+
+  // A failed release stays inside open(): the caller already has its EINTR.
+  releaseGate.reject(new Error("release failed"));
+  await releaseGate.promise.catch(() => undefined);
+  expect(releases).toBe(1);
 });

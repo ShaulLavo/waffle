@@ -32,6 +32,7 @@ import type {
 } from "./types.js";
 import {
   createWorkspacesApi,
+  sessionUnlessAborted,
   type VolumeLeaseProvider,
   type WorkspaceCatalogStore,
 } from "./workspaces.js";
@@ -432,7 +433,7 @@ export function createBrowserWorkspacesApi(options: BrowserWorkspacesOptions = {
     ...api,
     open: async (id, openOptions) => {
       const timeoutMs = releaseTimeout(openOptions);
-      const session = await api.open(id, openOptions);
+      const session = sessionUnlessAborted(await api.open(id, openOptions), openOptions?.signal);
       // The session holds the workspace's exclusive lease, so the leased driver is its own.
       return serveTakeover(channelName, session, leased.get(id)!, {
         handler: openOptions?.onReleaseRequest,

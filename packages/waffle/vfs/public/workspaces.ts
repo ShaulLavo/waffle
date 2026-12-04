@@ -95,6 +95,24 @@ export interface WorkspacesBackendDeps {
 
 const OPEN_ABORTED = "Workspace open aborted";
 
+function closeAbandonedSession(session: WorkspaceSession): void {
+  void session.close().catch(() => undefined);
+}
+
+/**
+ * Hand an opened session to the caller, unless `signal` aborted before this return: then close
+ * it and reject, since the caller has stopped waiting. An abort after this returns is the
+ * caller's to handle on the session it holds.
+ */
+export function sessionUnlessAborted(
+  session: WorkspaceSession,
+  signal: AbortSignal | undefined,
+): WorkspaceSession {
+  if (!signal?.aborted) return session;
+  closeAbandonedSession(session);
+  throw new VfsErrnoError(Errno.EINTR, OPEN_ABORTED);
+}
+
 /**
  * Settle with `work`, or reject EINTR as soon as `signal` aborts. A value that arrives after the
  * abort goes to `discard`, so nothing `work` acquired outlives the cancelled caller.
@@ -248,18 +266,17 @@ export function createWorkspacesApi(deps: WorkspacesBackendDeps): WorkspacesApi 
         ...(signal ? { signal } : {}),
       });
       if (signal?.aborted) {
-        await lease.releaseLease();
+        void lease.releaseLease().catch(() => undefined);
         throw new VfsErrnoError(Errno.EINTR, OPEN_ABORTED);
       }
       // A session that finishes mounting after the abort is closed, which releases its lease.
-      return untilAborted(
+      const session = await untilAborted(
         openWorkspaceSession(ownerId, info, lease, readOnly),
         signal,
         OPEN_ABORTED,
-        (session) => {
-          void session.close().catch(() => undefined);
-        },
+        closeAbandonedSession,
       );
+      return sessionUnlessAborted(session, signal);
     },
 
     async requestTakeover(

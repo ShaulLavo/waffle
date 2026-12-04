@@ -25,6 +25,8 @@ export interface MemoryWorkspaceGates {
   readonly getRecord?: () => Promise<void>;
   /** After the lease is taken, before `acquire()` returns it. */
   readonly acquired?: () => Promise<void>;
+  /** When a lease release starts, before it releases anything; a rejection fails the release. */
+  readonly releasing?: () => Promise<void>;
   /** After a lease is released. */
   readonly released?: (volumeId: string) => void;
 }
@@ -138,6 +140,7 @@ export function memoryWorkspaces(gates: MemoryWorkspaceGates = {}): MemoryWorksp
         return result.kind === "durable" ? result.commit : 0n;
       },
       async releaseLease() {
+        await gates.releasing?.();
         try {
           disks.set(volumeId, disk.cloneAfterCrash());
           await driver.release();
