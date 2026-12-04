@@ -1,4 +1,4 @@
-import { forwardBrowserLog } from "../testing/webkit-diagnostics.js";
+import { forwardBrowserLog } from "../testing/browser-log.js";
 
 const browserPrefix = "pw:browser ";
 const colorReset = "\x1b[0m";

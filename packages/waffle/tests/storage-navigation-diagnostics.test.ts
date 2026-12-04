@@ -1,7 +1,9 @@
 import { expect, mock, setDefaultTimeout, test } from "bun:test";
+import { createRequire } from "node:module";
 import { resolve } from "node:path";
 import type { Browser, BrowserContext, Page } from "playwright";
 import { BrowserRunnerLifecycle } from "../testing/browser-runner-lifecycle.ts";
+import { forwardBrowserLog } from "../testing/browser-log.ts";
 import { browserNavigationTimeoutMs } from "../testing/browser-timeouts.ts";
 import {
   NavigationDiagnostics,
@@ -52,6 +54,25 @@ test("a case keeps the newest browser log bytes and reports them after its event
   expect(report.indexOf("case start")).toBeLessThan(report.indexOf("Browser log (pw:browser)"));
   const kept = report.slice(report.indexOf("Browser log (pw:browser)"));
   expect(Buffer.byteLength(kept)).toBeLessThan(66 * 1024);
+});
+
+test("the browser log forwarder hands Playwright's pw:browser lines to its sink until restored", () => {
+  const { debug } = createRequire(import.meta.resolve("playwright"))(
+    "playwright-core/lib/utilsBundle",
+  ) as { debug: (namespace: string) => (message: string) => void };
+  const lines: string[] = [];
+  const restore = forwardBrowserLog((line) => lines.push(line));
+  try {
+    debug("pw:browser")("[pid=7][err] FORWARDED");
+    debug("pw:protocol")("NOT_BROWSER");
+  } finally {
+    restore();
+  }
+  debug("pw:browser")("[pid=7][err] AFTER_RESTORE");
+
+  expect(lines.some((line) => line.includes("pw:browser [pid=7][err] FORWARDED"))).toBe(true);
+  expect(lines.some((line) => line.includes("NOT_BROWSER"))).toBe(false);
+  expect(lines.some((line) => line.includes("AFTER_RESTORE"))).toBe(false);
 });
 
 function navigationFixture() {

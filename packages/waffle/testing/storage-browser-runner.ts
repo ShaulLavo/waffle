@@ -19,7 +19,7 @@ import {
   NavigationDiagnostics,
   runStoragePage,
 } from "./storage-navigation-diagnostics.js";
-import { forwardBrowserLog } from "./webkit-diagnostics.js";
+import { forwardBrowserLog } from "./browser-log.js";
 
 function storageCases(listed: TestList) {
   return (["indexeddb", "opfs"] as const).flatMap((backend) =>
