@@ -162,13 +162,13 @@ test(
   "R2 #1: a healthy runtime keeps no fault subscription per command",
   async () => {
     const f = await fixture();
-    const teardown = Reflect.get(f.owners(), "faultTeardown") as PromiseWithResolvers<unknown>;
+    // The teardown promise is the only fault subscription a command could hold.
     let subscriptions = 0;
-    const then = teardown.promise.then.bind(teardown.promise);
-    teardown.promise.then = ((...args: Parameters<typeof then>) => {
+    const settled = f.owners().faultSettled.bind(f.owners());
+    Reflect.set(f.owners(), "faultSettled", () => {
       subscriptions++;
-      return then(...args);
-    }) as typeof teardown.promise.then;
+      return settled();
+    });
     for (let i = 0; i < 4; i++) expect(await f.run()).toMatchObject({ kind: "exited", code: 0 });
     expect(subscriptions).toBe(0);
   },
