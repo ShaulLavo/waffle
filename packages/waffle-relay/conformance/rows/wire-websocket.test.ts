@@ -365,7 +365,7 @@ row(
 
 row(
   "g1.ws.carrier-loss",
-  "abrupt client loss: target torn down, admission released, no graceful close",
+  "abrupt client loss (TCP closed, no close frame): target torn down, admission released, logged as carrier-loss",
   async (context) => {
     const destination = await target(silent);
     const server = await launch({ destinations: [destination.destination(HOST)] });
@@ -373,11 +373,13 @@ row(
     context.carrier(stream.carrier);
     await destination.waitAccepted(1);
     await server.until((value) => value.activeStreams === 1, 5000, "stream admitted");
+    // Destroys the TCP socket without a WebSocket close frame.
     stream.terminate();
     await expectClean(server, [destination]);
     await server.untilLog((logs) => logs.some((entry) => entry.event === "close"));
-    const close = server.logs.find((entry) => entry.event === "close");
-    expect(close && "reason" in close && close.reason).not.toBe("fin");
+    expect(server.logs.filter((entry) => entry.event === "close")).toEqual([
+      expect.objectContaining({ reason: "carrier-loss", carrier: "websocket" }),
+    ]);
     await server.stop();
   },
 );
