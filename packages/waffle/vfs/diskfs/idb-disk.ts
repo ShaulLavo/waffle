@@ -85,6 +85,10 @@ export function nextOwnerEpoch(stored: StoredRecord | undefined): number {
   return decodeEpochControl(stored.value).epoch + 1;
 }
 
+function isUnsupportedFormat(error: unknown): boolean {
+  return error instanceof CorruptDiskError && error.code === "UNSUPPORTED_FORMAT";
+}
+
 /** The next ownership epoch from the stored control record, stored when claiming; else abort. */
 function advanceOwnerEpoch(
   store: IDBObjectStore,
@@ -102,6 +106,12 @@ function advanceOwnerEpoch(
   try {
     nextEpoch = nextOwnerEpoch(stored);
   } catch (error) {
+    // The check passes a well-formed newer schema, so diskfs first checks what a version 1
+    // reader can (slots and root); the claim then refuses it before storing an epoch.
+    if (!claim && isUnsupportedFormat(error)) {
+      setResult(0);
+      return;
+    }
     abortWith(error as Error);
     return;
   }
@@ -310,7 +320,8 @@ export class IndexedDbExtentDisk implements ExtentDisk {
     try {
       const db = await openDatabase(dbName, create, options.signal);
       try {
-        // A missing volume and an unknown control schema fail here, before diskfs reads anything.
+        // A missing volume and a malformed control record fail here, before diskfs reads anything.
+        // A newer control schema is refused by the claim, once diskfs has checked the volume.
         await ownerControl(db, create, "check", options.signal);
         return new IndexedDbExtentDisk(dbName, db, create, options.signal, readOnly, releaseLock);
       } catch (error) {
@@ -614,7 +625,8 @@ export class IndexedDbExtentDisk implements ExtentDisk {
 
 /**
  * Validate the ownership control record and return the next epoch. `claim` also stores it, in a
- * strict readwrite transaction; `check` only reads.
+ * strict readwrite transaction; `check` only reads, and resolves 0 for a newer schema, which
+ * only the claim refuses.
  */
 function ownerControl(
   db: IDBDatabase,

@@ -296,6 +296,49 @@ describe("IndexedDB volumes refuse a mount without changing it", () => {
     expect(await epoch()).toEqual({ schema: 1, epoch: 1 });
   });
 
+  /** Mount through the real open path, closing the disk when diskfs refuses the volume. */
+  async function mount(options: { readonly create?: boolean } = {}): Promise<DiskfsDriver> {
+    const disk = await openDisk(options);
+    try {
+      return await DiskfsDriver.open(disk, { formatIfEmpty: options.create ?? true });
+    } catch (error) {
+      await disk.close();
+      throw error;
+    }
+  }
+
+  const FUTURE_CONTROL = { schema: 2, epoch: 1 };
+
+  test("a newer control schema over an intact volume is refused, writing nothing", async () => {
+    await volumeHistory(0);
+    await writeRecords([[EPOCH_KEY, FUTURE_CONTROL]]);
+    const before = await records();
+    await expectCorrupt(mount(), "UNSUPPORTED_FORMAT");
+    await expectCorrupt(mount({ create: false }), "UNSUPPORTED_FORMAT");
+    expect(await records()).toEqual(before);
+  });
+
+  test("a newer control schema never hides a missing root block", async () => {
+    const [formatted] = await volumeHistory(0);
+    await writeRecords([[EPOCH_KEY, FUTURE_CONTROL]], [newestRootKey(slotsOf(formatted!))]);
+    const before = await records();
+    await expectCorrupt(mount(), "CORRUPT_DISK");
+    await expectCorrupt(mount({ create: false }), "CORRUPT_DISK");
+    expect(await records()).toEqual(before);
+  });
+
+  test("a newer control schema never hides a damaged superblock slot", async () => {
+    await volumeHistory(0);
+    await writeRecords([
+      [EPOCH_KEY, FUTURE_CONTROL],
+      [META_KEYS[0], new Uint8Array(16)],
+      [META_KEYS[1], new Uint8Array(16)],
+    ]);
+    const before = await records();
+    await expectCorrupt(mount(), "CORRUPT_DISK");
+    expect(await records()).toEqual(before);
+  });
+
   test("a volume with both slots absent formats and claims epoch 1", async () => {
     const driver = await DiskfsDriver.open(await openDisk(), { formatIfEmpty: true });
     await driver.release();

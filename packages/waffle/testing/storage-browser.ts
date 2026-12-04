@@ -7,6 +7,7 @@ import {
   decodeSuperblockSlot,
   encodeSuperblockSlot,
   selectSuperblock,
+  unpackPbn,
 } from "../vfs/diskfs/format.js";
 import { IndexedDbExtentDisk } from "../vfs/diskfs/idb-disk.js";
 import { OpfsExtentDisk } from "../vfs/diskfs/opfs-disk.js";
@@ -160,6 +161,19 @@ function sameValue(left: unknown, right: unknown): boolean {
 function sameRecord(left: StoredRecord | undefined, right: StoredRecord | undefined): boolean {
   if (!left || !right) return left === right;
   return sameValue(left.value, right.value);
+}
+
+/** The key of the root block the newest superblock slot of a closed volume points at. */
+async function activeRootKey(workspace: string): Promise<IDBValidKey> {
+  const slots = await readDiskRecords(workspace, META_KEYS);
+  const envelopes = slots.flatMap((slot) => {
+    const bytes = slot?.value;
+    const envelope = bytes instanceof Uint8Array ? decodeSuperblockSlot(bytes) : undefined;
+    return envelope ? [envelope] : [];
+  });
+  const newest = envelopes.reduce((a, b) => (b.commitSequence > a.commitSequence ? b : a));
+  const { extent, block } = unpackPbn(newest.rootRef.pbn);
+  return ["block", extent, block];
 }
 
 /** Mount workspace 0, expect the mount to be refused, and expect `keys` to hold what they held. */
@@ -773,6 +787,25 @@ const workspaceCases: readonly WorkspaceCase[] = [
       check(future.length > 0, "The volume has no superblock to rewrite");
       await writeDiskRecords(name, future);
       await expectRefusedUnchanged(open, name, [EPOCH_KEY, ...META_KEYS]);
+    },
+  },
+  {
+    label: "reports a future control schema over a missing root block as an I/O error",
+    workspaces: 1,
+    backends: ["indexeddb"],
+    async run(open, _physical, workspace) {
+      const first = await open(0);
+      await first.writeFile("/kept.txt", "kept");
+      await first.dispose();
+      const name = workspace(0);
+      const root = await activeRootKey(name);
+      await writeDiskRecords(name, [[EPOCH_KEY, { schema: 2, epoch: 1 }]], [root]);
+      await expectRefusedUnchanged(
+        open,
+        name,
+        [EPOCH_KEY, ...META_KEYS, root],
+        expectCorrupt("Missing root record block"),
+      );
     },
   },
   {
