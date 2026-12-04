@@ -109,11 +109,14 @@ describe("diskfs compaction keeps the blocks reads still reach", () => {
     disk.parkNextRead(SPARSE_EXTENT, release.promise);
     const into = new Uint8Array(KEEP_BLOCKS * BLOCK_SIZE);
     const read = driver.readRange(CONTEXT, ino, 0n, into);
+    // Settled in `finally`, so a failed assertion never leaves a rejected read or compaction behind.
+    const pending: Promise<unknown>[] = [read];
     await eventually(() => disk.parkedReads > 0, "the read to reach extent 1");
 
     const drains = countDrains();
     try {
       const compaction = driver.compact({ maxFillRatio: 0.5 });
+      pending.push(compaction);
       const settled = tracked(compaction);
       // Checkpoint: compaction either waits for the read, or (the bug) reclaimed its extent.
       await eventually(() => drains.count() > 0 || settled(), "compaction to wait for the read");
@@ -128,8 +131,9 @@ describe("diskfs compaction keeps the blocks reads still reach", () => {
     } finally {
       drains.restore();
       release.resolve();
+      await Promise.allSettled(pending);
+      await driver.release();
     }
-    await driver.release();
   });
 
   test("a read that starts while compaction copies the extent finishes before it is reclaimed", async () => {
@@ -137,10 +141,13 @@ describe("diskfs compaction keeps the blocks reads still reach", () => {
     const copy = Promise.withResolvers<void>();
     const reader = Promise.withResolvers<void>();
     const drains = countDrains();
+    // Settled in `finally`, so a failed assertion never leaves a rejected read or compaction behind.
+    const pending: Promise<unknown>[] = [];
     try {
       // Park compaction on its first copy out of extent 1, after its first collection drained.
       disk.parkNextRead(SPARSE_EXTENT, copy.promise);
       const compaction = driver.compact({ maxFillRatio: 0.5 });
+      pending.push(compaction);
       const settled = tracked(compaction);
       await eventually(() => disk.parkedReads === 1, "compaction to copy from extent 1");
       const before = drains.count();
@@ -149,6 +156,7 @@ describe("diskfs compaction keeps the blocks reads still reach", () => {
       disk.parkNextRead(SPARSE_EXTENT, reader.promise);
       const into = new Uint8Array(KEEP_BLOCKS * BLOCK_SIZE);
       const read = driver.readRange(CONTEXT, ino, 0n, into);
+      pending.push(read);
       await eventually(() => disk.parkedReads === 2, "the read to reach extent 1");
       copy.resolve();
 
@@ -167,8 +175,9 @@ describe("diskfs compaction keeps the blocks reads still reach", () => {
       drains.restore();
       copy.resolve();
       reader.resolve();
+      await Promise.allSettled(pending);
+      await driver.release();
     }
-    await driver.release();
   });
 
   test("a pinned revision keeps the blocks compaction moved its file away from", async () => {
