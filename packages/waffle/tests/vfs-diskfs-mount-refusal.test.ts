@@ -297,24 +297,38 @@ describe("IndexedDB volumes refuse a mount without changing it", () => {
     expect(await epoch()).toEqual({ schema: 1, epoch: 1 });
   });
 
-  test("a formatted volume whose control record is gone is refused at open", async () => {
-    await volumeHistory(1);
-    await writeRecords([], [EPOCH_KEY]);
-    const before = await records();
-    await expectCorrupt(openDisk(), "CORRUPT_DISK");
-    await expectCorrupt(openDisk({ create: false }), "CORRUPT_DISK");
-    expect(await records()).toEqual(before);
-  });
+  /**
+   * Volumes with a slot key and no control record: the setup leaves a claimable volume, and the
+   * damage then removes the record and leaves the slot.
+   */
+  const lostControl: readonly (readonly [string, () => Promise<unknown>, DiskRecords])[] = [
+    ["a formatted volume", () => volumeHistory(1), []],
+    [
+      "a lone slot that stores undefined",
+      async () => (await openDisk()).close(),
+      [[META_KEYS[0], undefined]],
+    ],
+  ];
+  for (const [label, setup, damage] of lostControl) {
+    test(`${label} without its control record is refused at open`, async () => {
+      await setup();
+      await writeRecords(damage, [EPOCH_KEY]);
+      const before = await records();
+      await expectCorrupt(openDisk(), "CORRUPT_DISK");
+      await expectCorrupt(openDisk({ create: false }), "CORRUPT_DISK");
+      expect(await records()).toEqual(before);
+    });
 
-  test("a control record lost before the claim fails the claim and writes nothing", async () => {
-    await volumeHistory(0);
-    const disk = await openDisk();
-    await writeRecords([], [EPOCH_KEY]);
-    const before = await records();
-    await expectCorrupt(disk.claimOwnership(), "CORRUPT_DISK");
-    await disk.close();
-    expect(await records()).toEqual(before);
-  });
+    test(`${label} losing its control record before the claim fails it, writing nothing`, async () => {
+      await setup();
+      const disk = await openDisk();
+      await writeRecords(damage, [EPOCH_KEY]);
+      const before = await records();
+      await expectCorrupt(disk.claimOwnership(), "CORRUPT_DISK");
+      await disk.close();
+      expect(await records()).toEqual(before);
+    });
+  }
 
   test("a volume with both slots absent formats and claims epoch 1", async () => {
     const driver = await DiskfsDriver.open(await openDisk(), { formatIfEmpty: true });
@@ -350,7 +364,7 @@ describe("IndexedDB volumes refuse a mount without changing it", () => {
     }
   });
 
-  test("cancelling the mount before the claim commits rolls the epoch back", async () => {
+  test("cancelling the mount while its claim is pending keeps the epoch", async () => {
     await volumeHistory(0);
     const cancel = new AbortController();
     const disk = await openDisk({ create: false, signal: cancel.signal });
