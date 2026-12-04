@@ -11,9 +11,9 @@ import {
   text,
   type GitContext,
 } from "./git-context";
-import { trustsExecutableBit } from "./git-convert";
+import { trustsExecutableBit, trustsSymlinks } from "./git-convert";
 import { requireMergedIndex, withIndexLock } from "./git-index";
-import { removeBranchState, removeTree } from "./git-merge";
+import { errorCode, removeBranchState } from "./git-merge";
 import { requireNewPaths, requireSafeNames } from "./git-names";
 import {
   deleteHeldRef,
@@ -425,9 +425,8 @@ function sameFile(a?: TreeFile, b?: TreeFile) {
  * its own base, so a path the stash changes that is staged differently would need a real merge:
  * that is refused instead, before anything is written.
  */
-function requireBaseIndex(rows: readonly git.StatusRow[], changed: readonly StashChange[]) {
+function requireBaseIndex(staged: readonly string[], changed: readonly StashChange[]) {
   const paths = changed.map(({ path }) => path);
-  const staged = rows.filter(([, head, , stage]) => head !== stage).map(([path]) => path);
   // So would an index entry inside a directory where the stash writes a file, or a file where it
   // writes inside a directory: native's merge records a file/directory conflict for either.
   const changing = new Set(paths.concat(Array.from(directories(paths))));
@@ -437,12 +436,30 @@ function requireBaseIndex(rows: readonly git.StatusRow[], changed: readonly Stas
 }
 
 /**
+ * The paths whose index entry differs from HEAD's. Upstream's status lists no gitlink, so the
+ * index's gitlinks are compared with HEAD's entries here.
+ */
+async function stagedPaths(
+  context: GitContext,
+  head: string,
+  rows: readonly git.StatusRow[],
+  indexed: ReadonlyMap<string, TreeFile>,
+) {
+  const staged = rows.filter(([, inHead, , stage]) => inHead !== stage).map(([path]) => path);
+  const links = Array.from(indexed).filter(([, { mode }]) => mode === GITLINK);
+  if (!links.length) return staged;
+  const committed = await treeFiles(context, head, links.map(([path]) => path));
+  const moved = links.filter(([path, entry]) => !sameFile(committed.get(path), entry));
+  return staged.concat(moved.map(([path]) => path));
+}
+
+/**
  * Native `stash apply --index` first applies the stash's index changes with `git apply --cached`,
  * which cannot add a file where the index has a directory, or the reverse: it fails with exit
  * 128 before anything changes, naming the first such file.
  */
-function requireIndexApplies(rows: readonly git.StatusRow[], changed: readonly StashChange[]) {
-  const current = new Set(rows.filter(([, , , stage]) => stage !== 0).map(([path]) => path));
+function requireIndexApplies(indexed: ReadonlyMap<string, TreeFile>, changed: readonly StashChange[]) {
+  const current = new Set(indexed.keys());
   const holding = directories(Array.from(current));
   const clashes = (path: string) =>
     holding.has(path) || Array.from(directories([path])).some((above) => current.has(above));
@@ -468,23 +485,26 @@ async function requireUpToDate(
   writes: readonly StashChange[],
 ) {
   const status = new Map(rows.map((row) => [row[0], row]));
-  // Native's merge replaces a directory of ignored files or empty directories, which status
-  // does not list, and refuses one holding a file status lists as untracked.
+  // Native's merge refuses a directory holding a file status lists as untracked.
   const holds = directories(
     rows.filter(([, head, work, stage]) => head === 0 && stage === 0 && work !== 0).map(([path]) => path),
   );
   const staged = await indexEntries(context);
   const changed: string[] = [];
   const untracked: string[] = [];
-  const kept = { lost: [] as string[], cwd: [] as string[] };
+  const kept = { lost: [] as string[], cwd: [] as string[], unsafe: [] as string[] };
   const here = once(() => worktreeCwd(context));
+  const leading = leadingBlocks(context, status);
   for (const { path, work: stashed } of writes) {
     const [, head, work] = status.get(path) ?? [path, 0, 0, 0];
-    if (head === 0 && work !== 0) untracked.push(path);
+    const blocked = await leading(path);
+    if (blocked?.found === "unsafe") kept.unsafe.push(blocked.dir);
+    else if (blocked) untracked.push(blocked.dir);
+    else if (head === 0 && work !== 0) untracked.push(path);
     else if (head !== 0 && (work === 2 || (await modeChanged(context, path, staged.get(path)))))
       changed.push(path);
     else if (head === 0 && stashed) {
-      const reason = await directoryInTheWay(context, path, holds, here);
+      const reason = await directoryInTheWay(context, path, stashed, holds, here);
       if (reason) kept[reason].push(path);
     }
   }
@@ -498,48 +518,117 @@ async function requireUpToDate(
   const cwd = kept.cwd.length
     ? `error: Refusing to remove the current working directory:\n${list(kept.cwd)}\n`
     : "";
-  const loose = untracked.length
-    ? `error: The following untracked working tree files would be overwritten by merge:\n${list(untracked)}Please move or remove them before you merge.\n`
+  const unsafe = kept.unsafe.length
+    ? `error: Applying the stash would remove these paths or what they hold, which Waffle does not do:\n${list(Array.from(new Set(kept.unsafe)))}\n`
     : "";
-  const messages = `${local}${lost}${cwd}${loose}`;
+  const loose = untracked.length
+    ? `error: The following untracked working tree files would be overwritten by merge:\n${list(Array.from(new Set(untracked)))}Please move or remove them before you merge.\n`
+    : "";
+  const messages = `${local}${lost}${cwd}${unsafe}${loose}`;
   return messages ? `${messages}Aborting\n` : undefined;
+}
+
+/**
+ * Native's checkout writes no path through a link or a file where one of its leading directories
+ * should be (`has_symlink_leading_path`), but removes that link or file. An untracked one refuses
+ * the merge as untracked work it would overwrite, named by its own path. Waffle refuses any other,
+ * an ignored one included, where native removes it. Each leading directory is read once.
+ */
+function leadingBlocks(context: GitContext, status: ReadonlyMap<string, git.StatusRow>) {
+  const seen = new Map<string, Promise<Leading>>();
+  const verdict = (dir: string) => {
+    let known = seen.get(dir);
+    if (!known) seen.set(dir, (known = leadingVerdict(context, dir, status)));
+    return known;
+  };
+  return async (path: string) => {
+    for (let end = path.indexOf("/"); end > 0; end = path.indexOf("/", end + 1)) {
+      const dir = path.slice(0, end);
+      const found = await verdict(dir);
+      if (found === "absent") return undefined;
+      if (found !== "directory") return { found, dir };
+    }
+    return undefined;
+  };
+}
+
+type Leading = "absent" | "directory" | "untracked" | "unsafe";
+
+async function leadingVerdict(
+  context: GitContext,
+  dir: string,
+  status: ReadonlyMap<string, git.StatusRow>,
+): Promise<Leading> {
+  const stats = await lstatIfThere(context, dir);
+  if (!stats) return "absent";
+  if (stats.isDirectory()) return "directory";
+  const [, head, work] = status.get(dir) ?? [dir, 0, 0, 0];
+  return head === 0 && work !== 0 ? "untracked" : "unsafe";
+}
+
+/** The work-tree entry at `path`, not followed; only a missing one is undefined. */
+async function lstatIfThere(context: GitContext, path: string) {
+  try {
+    return await context.fs.promises.lstat(`${context.dir}/${path}`);
+  } catch (error) {
+    if (errorCode(error) === "ENOENT" || errorCode(error) === "ENOTDIR") return undefined;
+    throw error;
+  }
 }
 
 /**
  * Native `verify_clean_subdirectory` for a directory where the stash writes a file. It would lose
  * an untracked file in it, which status lists, or a Git repository at any depth, which status
  * skips (`read_directory` lists a nested repository as untracked); and it is never the
- * directory the command runs in. Native's merge replaces any other directory, so an empty one
- * or one of ignored files and empty directories.
+ * directory the command runs in.
+ *
+ * Native's merge removes any other directory with everything in it, and keeps the directory
+ * where it writes a gitlink with everything in it. Waffle removes only a tree of empty
+ * directories, and refuses one holding anything else, such as ignored files or links, or holding
+ * the directory the command runs in.
  */
 async function directoryInTheWay(
   context: GitContext,
   path: string,
+  stashed: TreeFile,
   holds: ReadonlySet<string>,
   here: () => Promise<string | undefined>,
 ) {
-  if (holds.has(path)) return "lost";
-  const stats = await context.fs.promises.lstat(`${context.dir}/${path}`).catch(() => undefined);
-  if (!stats?.isDirectory()) return undefined;
-  if (await holdsRepository(context, path)) return "lost";
-  return path === (await here()) ? "cwd" : undefined;
+  const gitlink = stashed.mode === GITLINK;
+  if (holds.has(path) && !gitlink) return "lost";
+  if (!(await lstatIfThere(context, path))?.isDirectory()) return undefined;
+  const held = await heldIn(context, path);
+  if (held === "repository" && !gitlink) return "lost";
+  const cwd = await here();
+  if (cwd === path && !gitlink) return "cwd";
+  const inside = cwd === path || cwd?.startsWith(`${path}/`);
+  return held === "empty" && !inside ? undefined : "unsafe";
 }
 
-/** Whether the directory `path` holds a `.git` entry at any depth. */
-async function holdsRepository(context: GitContext, path: string): Promise<boolean> {
+const GITLINK = 0o160000;
+
+/**
+ * What the directory `path` holds at any depth: a `.git` entry, else any file or link, else
+ * only directories.
+ */
+async function heldIn(context: GitContext, path: string): Promise<"repository" | "files" | "empty"> {
+  let held: "files" | "empty" = "empty";
   for (const name of await context.fs.promises.readdir(`${context.dir}/${path}`)) {
-    if (name === ".git") return true;
+    if (name === ".git") return "repository";
     const stats = await context.fs.promises.lstat(`${context.dir}/${path}/${name}`);
-    if (stats.isDirectory() && (await holdsRepository(context, `${path}/${name}`))) return true;
+    const inner = stats.isDirectory() ? await heldIn(context, `${path}/${name}`) : "files";
+    if (inner === "repository") return inner;
+    if (inner === "files") held = "files";
   }
-  return false;
+  return held;
 }
 
 /** The command's working directory within the work tree, as native's `original_cwd`. */
 async function worktreeCwd(context: GitContext) {
   const cwd = await context.fs.promises.realpath(context.invocation.cwd).catch(() => undefined);
   const root = await context.fs.promises.realpath(context.dir);
-  return cwd?.startsWith(`${root}/`) ? cwd.slice(root.length + 1) : undefined;
+  const prefix = root.endsWith("/") ? root : `${root}/`;
+  return cwd?.startsWith(prefix) ? cwd.slice(prefix.length) : undefined;
 }
 
 /** `make`, run at most once. */
@@ -723,12 +812,13 @@ export async function applyStash(context: GitContext, oid: string, restoreIndex:
   const stashIndex = await treeOf(context, index);
   // Native restores the stash's own index only when it differs from its base and from the index
   // the apply starts from.
+  const indexed = await indexEntries(context);
   const ownIndex =
     restoreIndex &&
     stashIndex !== (await treeOf(context, base)) &&
-    stashIndex !== (await writeTree(context, await indexEntries(context)));
-  if (ownIndex) requireIndexApplies(rows, changes);
-  else requireBaseIndex(rows, changes);
+    stashIndex !== (await writeTree(context, indexed));
+  if (ownIndex) requireIndexApplies(indexed, changes);
+  else requireBaseIndex(await stagedPaths(context, base, rows, indexed), changes);
   const refused = ownIndex ? await resetToHead(context, rows) : undefined;
   if (refused) throw await fail(refused);
   const overwritten = await requireUpToDate(context, rows, writes);
@@ -751,13 +841,15 @@ export async function applyStash(context: GitContext, oid: string, restoreIndex:
 /**
  * Write a file from a tree where the work tree has nothing, as upstream's checkout writes it: a
  * symbolic link as a link, its target's bytes kept, and an executable file with its executable
- * bit, which the creating write sets.
+ * bit, which the creating write sets. With `core.symlinks` false a link is written as a regular
+ * file holding its target, as native's checkout writes it.
  */
 async function writeFile(context: GitContext, { path, mode, oid }: TreeFile & { readonly path: string }) {
   const files = new FileSystem(context.fs);
   const full = `${context.dir}/${path}`;
   const { blob } = await git.readBlob({ ...context, oid });
-  if (mode !== 0o120000) return files.write(full, blob, mode === 0o100755 ? { mode: 0o777 } : {});
+  if (mode !== 0o120000 || !trustsSymlinks(context.fs))
+    return files.write(full, blob, mode === 0o100755 ? { mode: 0o777 } : {});
   await files.mkdir(full.slice(0, full.lastIndexOf("/")));
   await context.fs.promises.symlink(blob, full);
 }
@@ -774,8 +866,8 @@ async function autoMergeTree(context: GitContext, writes: readonly StashChange[]
 
 /**
  * Check the stash's work tree out at `writes`, as native's merge writes it. Native overwrites an
- * ignored file in the way and replaces a directory of ignored files or empty directories, which
- * upstream's checkout refuses, so either is removed first.
+ * ignored file in the way and replaces a directory, which upstream's checkout refuses, so what
+ * `requireUpToDate` allowed there is removed first.
  */
 async function writeWorktree(
   context: GitContext,
@@ -792,12 +884,31 @@ async function writeWorktree(
   await checkoutWorktree(context, { ref: oid, noUpdateHead: true, filepaths });
 }
 
-/** Remove an ignored file at `path`, or a directory `requireUpToDate` allowed. */
+/**
+ * Remove what `requireUpToDate` allowed where the stash writes `path`: an ignored file or link,
+ * or a tree of empty directories, one level at a time with `rmdir`, which fails on anything else.
+ * Nothing is reached through a link: every leading directory must be a directory.
+ */
 async function clearPath(context: GitContext, files: FileSystem, path: string) {
+  for (const dir of directories([path])) {
+    const stats = await lstatIfThere(context, dir);
+    if (!stats) return;
+    if (!stats.isDirectory()) throw new GitFailure(`'${dir}' is no longer a directory`, 128);
+  }
   const full = `${context.dir}/${path}`;
-  const stats = await context.fs.promises.lstat(full).catch(() => undefined);
-  if (stats?.isDirectory()) await removeTree(context.fs, full);
-  else await files.rm(full);
+  const stats = await lstatIfThere(context, path);
+  if (!stats) return;
+  if (!stats.isDirectory()) return files.rm(full);
+  await removeEmptyDirectories(context.fs, full);
+}
+
+/** Remove the directory `path` and the directories in it, each with `rmdir`. */
+async function removeEmptyDirectories(fs: GitContext["fs"], path: string): Promise<void> {
+  for (const name of await fs.promises.readdir(path)) {
+    const inner = `${path}/${name}`;
+    if ((await fs.promises.lstat(inner)).isDirectory()) await removeEmptyDirectories(fs, inner);
+  }
+  await fs.promises.rmdir(path);
 }
 
 /** Run `step`, then put back every index entry it changed, as native rolls back its lock. */

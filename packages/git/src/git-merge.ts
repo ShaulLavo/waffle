@@ -126,7 +126,7 @@ export async function readTodo(context: GitContext) {
 }
 
 /** Native `remove_dir_recursively`. */
-export async function removeTree(fs: GitContext["fs"], path: string): Promise<void> {
+async function removeTree(fs: GitContext["fs"], path: string): Promise<void> {
   const stats = await fs.promises.lstat(path).catch(() => undefined);
   if (!stats) return;
   if (!stats.isDirectory()) return void (await fs.promises.unlink(path));
@@ -233,7 +233,7 @@ function strerror(error: unknown) {
   return text ?? (error instanceof Error ? error.message : String(error));
 }
 
-function errorCode(error: unknown) {
+export function errorCode(error: unknown) {
   return error && typeof error === "object" && "code" in error ? error.code : undefined;
 }
 

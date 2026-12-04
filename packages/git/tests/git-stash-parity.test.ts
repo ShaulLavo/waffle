@@ -997,6 +997,35 @@ test("checkout keeps the directory it runs in when the work tree is the filesyst
 });
 
 /**
+ * Native's merge refuses to replace the directory the command runs in. With the work tree at `/`
+ * that directory is still found below it, and kept.
+ */
+test("stash pop keeps the directory it runs in when the work tree is the filesystem root", async () => {
+  const scratch = realpathSync(mkdtempSync(join(tmpdir(), "waffle-git-stash-parity-")));
+  try {
+    const fixture = join(scratch, "fixture");
+    mkdirSync(fixture);
+    const git = nativeIn(fixture);
+    git("init", "-q", "-b", "main");
+    base(git, fixture);
+    write(fixture, "n", "n stashed\n");
+    git("add", "n");
+    git("stash", "-q");
+    mkdirSync(join(fixture, "n"));
+    const ours = join(scratch, "waffle");
+    const theirs = join(scratch, "native");
+    cpSync(fixture, ours, { recursive: true });
+    cpSync(fixture, theirs, { recursive: true });
+    const result = await waffle("/n", ["stash", "pop"], rooted(ours));
+    const native = spawnSync("git", ["stash", "pop"], { cwd: join(theirs, "n"), env: environment, encoding: "utf8" });
+    assert.equal(result.stderr, native.stderr);
+    assert.deepEqual(state(ours, result.status, result.stderr), state(theirs, native.status, native.stderr));
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+/**
  * Upstream joins `${dir}/${path}`, so a work tree at `/` gives the conversion `//sub/f`. Its
  * repository path must still be `sub/f`, for anchored attributes and the index's CRLF check.
  */
