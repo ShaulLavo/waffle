@@ -42,13 +42,12 @@ import {
   type ProcessContext,
   type CommandProcessContext,
   type ProcessHandle,
-  type SpawnRequest,
   ProcessErrno,
   ProcessError,
 } from "../proc/types.js";
 import { type SignalTransport } from "../proc/signals.js";
 import { claimOutcome, readOutcome } from "../proc/outcome.js";
-import { WorkerProcessBroker, type SpawnReceipt } from "../proc/worker-broker.js";
+import { WorkerProcessBroker } from "../proc/worker-broker.js";
 import {
   captureTerminalLifetime,
   type TerminalProcessLifetime,
@@ -199,7 +198,11 @@ export class BrowserProcessBroker {
       registered: (pid) => this.transport.get(pid) !== undefined,
       executableName: (parentPid, executable) => this.images.executableName(parentPid, executable),
       discard: (token) => this.descriptors.discard().discard(token),
-      admit: (transport, request, receipt) => this.admitSpawned(transport, request, receipt),
+      admit: (transport, request, receipt) =>
+        this.transport.admitSpawned(transport, request, receipt).finally(() => {
+          this.retireRoots();
+          this.watch();
+        }),
       report: (error) => this.report(error),
       dispose: () => this.dispose(),
     });
@@ -705,18 +708,6 @@ export class BrowserProcessBroker {
   /** Resolves once a child spawned through the owner is registered or refused on the page. */
   admitted(pid: number): Promise<void> {
     return this.owners.receipts.admitted(pid);
-  }
-  private async admitSpawned(
-    transport: WorkerProcessTransport,
-    request: SpawnRequest,
-    receipt: SpawnReceipt,
-  ): Promise<void> {
-    try {
-      await this.transport.admitSpawned(transport, request, receipt);
-    } finally {
-      this.retireRoots();
-      this.watch();
-    }
   }
   commandPipeHost(
     transport: WorkerProcessTransport,
