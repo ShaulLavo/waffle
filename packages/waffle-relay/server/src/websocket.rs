@@ -23,6 +23,7 @@ use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::error::ProtocolError;
 use tokio_tungstenite::tungstenite::handshake::derive_accept_key;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role, WebSocketConfig};
@@ -277,9 +278,12 @@ fn peer_closed(frame: Option<CloseFrame>, inbox: &Inbox) -> End {
     End::PeerClosed("carrier-loss")
 }
 
-/// A message that is not allowed in its phase, or a failed read.
+/// A message that is not allowed in its phase, or a failed read. A carrier that ends without a
+/// close frame (EOF, a reset, or tungstenite's `ResetWithoutClosingHandshake`) is carrier loss,
+/// not a protocol violation.
 fn carrier_failure(message: Option<Result<Message, WsError>>) -> End {
     match message {
+        Some(Err(WsError::Protocol(ProtocolError::ResetWithoutClosingHandshake))) => End::Lost,
         Some(Ok(_)) | Some(Err(WsError::Capacity(_) | WsError::Protocol(_) | WsError::Utf8(_))) => {
             PROTOCOL
         }
@@ -403,6 +407,7 @@ mod tests {
     use std::pin::Pin;
     use std::time::{SystemTime, UNIX_EPOCH};
     use tokio::net::TcpStream;
+    use tokio_tungstenite::tungstenite::error::CapacityError;
 
     fn unix_seconds() -> i64 {
         SystemTime::now()
@@ -455,6 +460,41 @@ mod tests {
         assert_eq!(Socket::reset_code(PROTOCOL), None);
         assert_eq!(close_code(End::Fin), Some(CloseCode::Normal));
         assert_eq!(close_code(End::Lost), None);
+    }
+
+    #[test]
+    fn a_carrier_dropped_without_a_close_frame_is_carrier_loss() {
+        let lost = [
+            None,
+            Some(Err(WsError::Protocol(
+                ProtocolError::ResetWithoutClosingHandshake,
+            ))),
+            Some(Err(WsError::ConnectionClosed)),
+            Some(Err(WsError::AlreadyClosed)),
+            Some(Err(WsError::Io(io::ErrorKind::ConnectionReset.into()))),
+            Some(Err(WsError::Io(io::ErrorKind::UnexpectedEof.into()))),
+        ];
+        for message in lost {
+            let label = format!("{message:?}");
+            assert_eq!(carrier_failure(message), End::Lost, "{label}");
+        }
+        let violations = [
+            Some(Ok(Message::text("hello"))),
+            Some(Ok(Message::Binary(Bytes::from_static(&[0])))),
+            Some(Err(WsError::Protocol(ProtocolError::InvalidOpcode(3)))),
+            Some(Err(WsError::Protocol(
+                ProtocolError::UnmaskedFrameFromClient,
+            ))),
+            Some(Err(WsError::Capacity(CapacityError::MessageTooLong {
+                size: MAX_MESSAGE_BYTES + 1,
+                max_size: MAX_MESSAGE_BYTES,
+            }))),
+            Some(Err(WsError::Utf8(String::from("invalid")))),
+        ];
+        for message in violations {
+            let label = format!("{message:?}");
+            assert_eq!(carrier_failure(message), PROTOCOL, "{label}");
+        }
     }
 
     /// A relay whose one destination dials `target`, with one stream per subject.
