@@ -651,6 +651,48 @@ function ownerControl(
 }
 
 /**
+ * Refuse to remove a volume whose control record names a newer adapter schema: a version 1
+ * build never touches it, so a compatible build can finish the removal. The caller holds the
+ * workspace lock. Nothing else refuses: a missing database, store or record has nothing to
+ * protect, and a malformed record is damage to a version 1 volume, which `decodeEpochControl`
+ * classifies as CORRUPT_DISK, never as a newer format.
+ */
+export async function refuseNewerSchemaRemoval(dbName: string): Promise<void> {
+  const db = await openDatabase(dbName, false).catch((error: unknown) => {
+    if (error instanceof VfsErrnoError && error.errno === Errno.ENOENT) return undefined;
+    throw error;
+  });
+  if (!db) return;
+  try {
+    if (!db.objectStoreNames.contains(STORE_NAME)) return;
+    const stored = await runTx<StoredRecord | undefined>(
+      db,
+      "readonly",
+      undefined,
+      (store, setResult) => {
+        const req = store.getAll(["ctrl", "epoch"]);
+        req.onsuccess = () => {
+          const rows = req.result as unknown[];
+          setResult(rows.length > 0 ? { value: rows[0] } : undefined);
+        };
+      },
+    );
+    if (stored) refuseNewerSchema(stored.value);
+  } finally {
+    db.close();
+  }
+}
+
+/** Rethrow only a well-formed newer schema; every other decode failure is a version 1 volume's. */
+function refuseNewerSchema(record: unknown): void {
+  try {
+    decodeEpochControl(record);
+  } catch (error) {
+    if (error instanceof CorruptDiskError && error.code === "UNSUPPORTED_FORMAT") throw error;
+  }
+}
+
+/**
  * Superblock slots without a control record: every root publish runs under a claimed epoch, so
  * the record is gone, and claiming epoch 1 again would let an earlier owner's writes through.
  */

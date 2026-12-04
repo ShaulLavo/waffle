@@ -19,9 +19,12 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import * as isomorphicGit from "#isomorphic-git";
+import { createRuntime } from "@waffle-os/runtime";
 import { runGit } from "../src/git-command.ts";
+import type { GitContext } from "../src/git-context.ts";
 import { commandFilesystem, recordIndex } from "../src/git-convert.ts";
+import { gitFilesystem } from "../src/git-filesystem.ts";
+import { stagePaths } from "../src/git-index.ts";
 import type { GitFilesystem } from "../src/git-types.ts";
 import { nodeGitFilesystem } from "../src/node-filesystem.ts";
 import { captureGit } from "./helpers/git-output.ts";
@@ -991,7 +994,44 @@ test("add -A publishes deletions and additions in one index write", async () => 
   }
 });
 
-test("upstream add refuses under core.safecrlf the bytes it would store, as native add does", async () => {
+test("the Waffle filesystem adapter's index matches its own files, so add reads none again", async () => {
+  // The adapter reports whole-millisecond times and no exact seconds and nanoseconds, so the
+  // entries Waffle writes and the stats it compares come from the same milliseconds.
+  const runtime = createRuntime({ filesystem: { storage: "memory" } });
+  try {
+    await runtime.filesystem.mkdirp("/repo");
+    const adapter = gitFilesystem(runtime.filesystem);
+    const read: string[] = [];
+    const fs: GitFilesystem = {
+      promises: {
+        ...adapter.promises,
+        readFile(path, encoding) {
+          // Upstream probes the filesystem with a call that names no path.
+          if (typeof path === "string" && !path.includes("/.git/")) read.push(path);
+          return adapter.promises.readFile(path, encoding);
+        },
+      },
+    };
+    const run = (argv: readonly string[]) =>
+      captureGit((invocation) => runGit(fs, invocation), { argv, cwd: "/repo", env: environment });
+    assert.equal((await run(["init", "-b", "main"])).status, 0);
+    await runtime.filesystem.writeFile("/repo/f", "a\n");
+    await runtime.filesystem.writeFile("/repo/g", "b\n");
+    // A later index write keeps the entries out of the racy window, which compares content.
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal((await run(["add", "-A"])).status, 0);
+    assert.equal((await run(["commit", "-q", "-m", "a"])).status, 0);
+    read.length = 0;
+    assert.equal((await run(["add", "-A"])).status, 0);
+    assert.equal((await run(["add", "f", "g"])).status, 0);
+    assert.deepEqual(read, []);
+    assert.equal((await run(["status", "--porcelain"])).stdout, "");
+  } finally {
+    await runtime.dispose();
+  }
+});
+
+test("add's staging refuses under core.safecrlf the bytes it would store, as native add does", async () => {
   const { dir, git } = repository();
   try {
     git("config", "core.autocrlf", "input");
@@ -1006,7 +1046,11 @@ test("upstream add refuses under core.safecrlf the bytes it would store, as nati
     });
     // What the command's preflight records, for `has_crlf_in_index`.
     recordIndex(fs, new Map([["g", git("rev-parse", ":g").trim()]]));
-    await assert.rejects(isomorphicGit.add({ fs, dir, filepath: ["g"] }), /CRLF would be replaced by LF in g/u);
+    // Staging alone, as when the file changed after `add` checked it: the read it stores refuses.
+    // `stagePaths` uses no invocation.
+    const context = { fs, dir, gitdir: join(dir, ".git"), cache: {} } as unknown as GitContext;
+    const staged = stagePaths(context, { tracked: ["g"], created: [], removed: [] }, async () => {});
+    await assert.rejects(staged, /CRLF would be replaced by LF in g/u);
     assert.deepEqual(gitFiles(dir), before);
     const native = spawnSync("git", ["add", "g"], { cwd: dir, env: environment, encoding: "utf8" });
     assert.equal(native.status, 128);

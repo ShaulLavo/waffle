@@ -1177,15 +1177,6 @@ const checkoutParityHunks: SourceHunk[] = [
     only: ["index.js", "index.cjs", "models/index.js"],
   },
   {
-    // add stores the blob it reads, so core.safecrlf refuses these very bytes, as native's
-    // index_path passes INDEX_WRITE_OBJECT; a file that changed after the command's check is
-    // never stored unchecked. The check already printed the warnings, in native's path order.
-    pristine: `        : await fs.read(join(dir, currentFilepath), { autocrlf });`,
-    patched: `        // Waffle: stored, so core.safecrlf refuses what it would; see git-convert.ts.
-        : await fs.read(join(dir, currentFilepath), { autocrlf, waffleWrite: 'checked' });`,
-    core: true,
-  },
-  {
     // Upstream's config schema reads core.filemode with a stricter boolean than native's, so a
     // value such as 0 failed every walk. The command parsed it as native does when it started.
     pristine: `          const filemode = await config.get('core.filemode');`,
@@ -1370,47 +1361,112 @@ const checkoutParityHunks: SourceHunk[] = [
     patched: `  // Waffle: only the owner's execute bit, as native ce_permissions decides.
   if (permissions & 0o100) {`,
   },
+];
+
+/**
+ * Native `write_loose_object` (`odb/source-loose.c`, Git v2.56.0) writes a temporary file beside
+ * the object and renames it into place with `finalize_object_file` (`object-file.c`). Upstream
+ * wrote the object's own path, so a write cut short, by ENOSPC or a crash, left a truncated
+ * object that every later write took as present. Like native `create_tmpfile`
+ * (`git_mkstemps_mode`, `wrapper.c`), the temporary name is created empty and exclusively, and
+ * another is tried when it is taken, up to 16384 names, so a file another process made is never
+ * written or removed. Only then is the object written into it. A failed write or rename removes
+ * the file and reports its own error, as native `unlink_or_warn` keeps it; Waffle drops the
+ * removal's error where native prints a warning. The file is in the command's `heldFiles` from
+ * its create until the rename returns, so the CLI removes it on a signal. Native leaves a
+ * temporary object behind on a signal for `git gc` to collect; Waffle has no `git prune`.
+ * `writeBlob` passes its cache down for that set.
+ */
+const looseObjectHunks: SourceHunk[] = [
   {
-    // Native \`add -A\` removes deleted entries and adds changed files in one index write. Upstream
-    // \`remove\` wrote the index again, and deleted every entry under a path it did not hold.
-    pristine: `  force = false,
-  parallel = true,
-}) {
+    pristine: "async function writeObjectLoose({ fs, gitdir, object, format, oid }) {",
+    patched: "async function writeObjectLoose({ fs, gitdir, object, format, oid, cache }) {",
+  },
+  {
+    pristine: `  if (!(await fs.exists(filepath))) await fs.write(filepath, object);
+}`,
+    patched: `  if (await fs.exists(filepath)) return
+  // Waffle: write an exclusive temporary file and rename it into place, as native
+  // finalize_object_file does, so the object's path never holds a partial write.
+  const promises = fs._original_unwrapped_fs.promises ?? fs._original_unwrapped_fs;
+  const temporary = await createTemporaryObject(fs, dirname(filepath), cache);
   try {
-    assertParameter('fs', _fs);`,
-    patched: `  force = false,
-  parallel = true,
-  remove = [],
-}) {
+    await promises.writeFile(temporary, object);
+    await promises.rename(temporary, filepath);
+  } catch (error) {
+    // The write's own error is the one to report, whatever the removal meets.
+    await promises.unlink(temporary).catch(() => {});
+    throw error
+  } finally {
+    cache?.heldFiles?.delete(temporary);
+  }
+}
+
+// Waffle: native git_mkstemps_mode creates a new name exclusively, trying up to TMP_MAX (16384)
+// names, so it never writes or removes a file it did not create.
+async function createTemporaryObject(fs, directory, cache) {
+  for (let attempt = 0; attempt < 16384; attempt++) {
+    const temporary = \`\${directory}/tmp_obj_\${Math.random().toString(36).slice(2)}\`;
+    if (!(await createExclusive(fs, directory, temporary))) continue
+    cache?.heldFiles?.add(temporary);
+    return temporary
+  }
+  throw new Error('unable to create temporary file: File exists')
+}
+
+// Waffle: create an empty file only if the name is free, and the object's fan-out directory
+// only when the create finds it missing. False when another file has the name.
+async function createExclusive(fs, directory, temporary) {
+  const promises = fs._original_unwrapped_fs.promises ?? fs._original_unwrapped_fs;
+  const create = () => promises.writeFile(temporary, new Uint8Array(), { flag: 'wx' }).then(
+    () => true,
+    error => {
+      if (error?.code === 'EEXIST') return false
+      throw error
+    },
+  );
   try {
-    assertParameter('fs', _fs);`,
+    return await create()
+  } catch (error) {
+    if (error?.code !== 'ENOENT') throw error
+  }
+  await fs.mkdir(directory);
+  return create()
+}`,
+  },
+  {
+    pristine: `  oid = undefined,
+  dryRun = false,
+}) {`,
+    patched: `  oid = undefined,
+  dryRun = false,
+  cache,
+}) {`,
+  },
+  {
+    pristine: "    await writeObjectLoose({ fs, gitdir, object, format: 'deflated', oid });",
+    patched: "    await writeObjectLoose({ fs, gitdir, object, format: 'deflated', oid, cache });",
+  },
+  {
+    pristine: `async function writeBlob({ fs, dir, gitdir = join(dir, '.git'), blob }) {`,
+    patched: `async function writeBlob({ fs, dir, gitdir = join(dir, '.git'), blob, cache }) {`,
     core: true,
   },
   {
-    pristine: `        const autocrlf = await config.get('core.autocrlf');
-        return addToIndex({
-          dir,
-          gitdir: updatedGitdir,
-          fs,
-          filepath,
-          index,
-          force,`,
-    patched: `        const autocrlf = await config.get('core.autocrlf');
-        // Waffle: remove exactly the named entries, all their stages, in the same index write;
-        // a refused add below writes nothing.
-        for (const path of remove) if (index._entries.has(path)) index.delete({ filepath: path });
-        return addToIndex({
-          dir,
-          gitdir: updatedGitdir,
-          fs,
-          filepath,
-          index,
-          force,`,
+    pristine: `      type: 'blob',
+      object: blob,
+      format: 'content',
+    })`,
+    patched: `      type: 'blob',
+      object: blob,
+      format: 'content',
+      cache,
+    })`,
     core: true,
   },
 ];
 
-const hunks = rawPathHunks.concat(racyHunks, checkoutParityHunks);
+const hunks = rawPathHunks.concat(racyHunks, checkoutParityHunks, looseObjectHunks);
 
 /** How often a hunk's pristine text appears in a file: once where it applies, else never. */
 function hunkCount(file: string, hunk: SourceHunk) {

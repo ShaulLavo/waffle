@@ -56,6 +56,8 @@ const example = "new URL(path, import.meta.url).pathname";`;
   expect(fileUrlPathnameLines(source, "sample.ts")).toEqual([1, 2]);
 });
 
+// A hang cap, not a timing: each check type-checks a program against lib.dom.d.ts, about 1.6 s
+// unloaded and 9 to 10 s on a contended CPU.
 test("requires captured channel constructors in runtime source outside dedicated services", () => {
   const source = `new MessageChannel();
 new globalThis
@@ -81,13 +83,17 @@ const example = "new MessageChannel()";`;
     [],
   );
   expect(liveTransportConstructorLines(source, "packages/waffle/tests/host.ts")).toEqual([]);
-});
+}, 60_000);
 
+// A hang cap, not a timing: it starts Node and Bun cold. Each runtime is killed after
+// `childLimitMs`, so both fit inside the test's cap and `finally` still removes the fixture.
+const childLimitMs = 12_000;
 test("installed bootstrap lookup runs under Node and Bun from a spaced path", async () => {
   const { mkdtemp, mkdir, rm, writeFile } = await import("node:fs/promises");
   const { tmpdir } = await import("node:os");
   const { join } = await import("node:path");
-  const { execFileSync } = await import("node:child_process");
+  const { execFile } = await import("node:child_process");
+  const { promisify } = await import("node:util");
   const dir = await mkdtemp(join(tmpdir(), "waffle bootstrap space "));
   try {
     const runtime = join(dir, "node_modules/@waffle-os/runtime");
@@ -108,8 +114,12 @@ test("installed bootstrap lookup runs under Node and Bun from a spaced path", as
     );
     await writeFile(join(dir, "bootstrap-lookup.mjs"), bootstrapLookupScript);
     for (const runtime of ["node", "bun"])
-      execFileSync(runtime, ["bootstrap-lookup.mjs"], { cwd: dir });
+      await promisify(execFile)(runtime, ["bootstrap-lookup.mjs"], {
+        cwd: dir,
+        timeout: childLimitMs,
+        killSignal: "SIGKILL",
+      });
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
-});
+}, 30_000);

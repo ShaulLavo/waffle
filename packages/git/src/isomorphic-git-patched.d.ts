@@ -53,17 +53,6 @@ declare module "isomorphic-git" {
     sizeChanges?: boolean;
     statChanges?: boolean;
   }): Promise<StatusRow[]>;
-  /** `remove` names index entries to delete exactly, with all their stages, in the same write. */
-  export function add(args: {
-    fs: FsClient;
-    dir: string;
-    gitdir?: string;
-    filepath: string | string[];
-    cache?: object;
-    force?: boolean;
-    parallel?: boolean;
-    remove?: readonly string[];
-  }): Promise<void>;
 }
 
 declare module "isomorphic-git/managers" {
