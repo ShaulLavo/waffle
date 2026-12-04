@@ -684,7 +684,9 @@ export class SharedFilesystem {
    * guest lane can collide with it, and its 68 KiB are charged to the runtime. It is woken on
    * loss and `stopped` is registered before the kernel admits it, so a loss at any point reaches
    * the owner. A refused admission served nothing under the lane's id: the lane is woken as lost
-   * and `stopped` runs at once.
+   * and `stopped` runs at once. The lane stays here until `fenceSpawnLane`, which the owner's
+   * host calls once the owner has dropped its own view or is terminated, so its charge never
+   * returns while the owner still holds the memory.
    */
   openSpawnLane(stopped: () => void): SpawnLane {
     if (this.sealed) throw new FilesystemError(11, "Filesystem is disposed");
@@ -695,7 +697,6 @@ export class SharedFilesystem {
       () => true,
       () => {
         wakeVfsLaneLost({ sab });
-        this.authorityLanes.delete(laneId);
         if (unlisten()) runStopListener(stopped);
         return false;
       },

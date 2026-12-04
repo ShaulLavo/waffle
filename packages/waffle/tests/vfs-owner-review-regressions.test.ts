@@ -34,6 +34,7 @@ import { SocketScopeRegistry, unlinkSocketEntry } from "../vfs/worker/socket-sco
 import type { WorkspaceTakeover } from "../vfs/worker/workspace-takeover.js";
 import { createBrowserWorkspacesApi } from "../workspaces.js";
 import { ProcessOwnerHost } from "../browser/process-broker/process-owner.js";
+import type { OwnerControlMessage } from "../proc/owner/service.js";
 import { PipePublicationRegistry } from "../proc/pipes.js";
 import { createWorkerProcessTransport } from "../proc/worker-client.js";
 import { InProcessOwnerWorker } from "./owner-page-helpers.js";
@@ -513,13 +514,21 @@ for (const stop of ["dispose", "fault"] as const) {
   });
 }
 
-test("a refused owner lane admission frees the lane on both sides while the owner keeps serving", async () => {
+test("a refused owner lane admission keeps its charge until the owner drops its own view", async () => {
   const { fs, fake, charges } = await ledgerRealm();
   // An admitted lane's id is handed out again below, so the owner's admission is refused.
   const taken = fs.openSpawnLane(() => {});
   await until(() => laneCount(fake) === 1, "the first lane's admission");
-  // A real owner service in this realm: it keeps whatever its boot messages hand it.
+  // A real owner service in this realm. Like a Worker, it gets its own wrapper of the lane, which
+  // the ledger never sees, and the stop proof waits until the test delivers it.
   const worker = new InProcessOwnerWorker();
+  const post = worker.postMessage.bind(worker);
+  const stops: OwnerControlMessage[] = [];
+  worker.postMessage = (message: OwnerControlMessage) => {
+    if (message.type === "kernel-stopped") stops.push(message);
+    else if (message.type === "kernel") post({ ...message, lane: structuredClone(message.lane) });
+    else post(message);
+  };
   const host = new ProcessOwnerHost({
     worker: () => worker as unknown as Worker,
     kernel: {
@@ -538,12 +547,23 @@ test("a refused owner lane admission frees the lane on both sides while the owne
   const before = charges();
   host.registerImage(host.registerRoot(root, identity), root, identity);
   expect(charges()).toBe(before + 1);
+  await until(() => stops.length === 1, "the refusal's stop proof");
+  await until(() => Reflect.get(worker.service, "kernel") !== undefined, "the owner's lane");
+  // The owner still holds the lane: the page keeps it, and its charge, through every collection.
+  for (let round = 0; round < 50; round++) {
+    Bun.gc(true);
+    await Bun.sleep(5);
+  }
+  expect(charges()).toBe(before + 1);
+  post(stops[0]!);
   await until(() => Reflect.get(worker.service, "kernelStopped") === true, "the stop proof");
   for (let round = 0; round < 500 && charges() > before; round++) {
     Bun.gc(true);
     await Bun.sleep(5);
   }
   expect(charges()).toBe(before);
+  // The owner's lane reused the first lane's id, so the page tracked only the owner's: now none.
+  expect((Reflect.get(fs, "authorityLanes") as Map<number, unknown>).size).toBe(0);
   // Still running: the refusal is not an owner fault.
   expect(host.failed).toBeUndefined();
   // Both stay reachable through the collection: the admitted lane and the root's identity.

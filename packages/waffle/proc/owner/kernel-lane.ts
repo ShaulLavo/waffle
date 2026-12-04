@@ -38,6 +38,8 @@ import type { OwnerKernel } from "./spawn.js";
 const REPLY_RECHECK_MS = 250;
 /** Int32 word where the lane's 64 KiB payload starts, after the 4 KiB control header. */
 const PAYLOAD_WORD = 1024;
+/** The fds of every reply other than a successful clone, which no caller reads. */
+const NO_FDS: number[] = [];
 /**
  * Test barriers; production passes none. `publishing` sits between the state read and the
  * publication CAS, `waiting` before each reply park, and `held` marks an exit that waits for the
@@ -64,13 +66,13 @@ type Reply =
  * doorbell and sequence-before-state reply wait, without a port. Calls run one at a time. The
  * lane's epoch word is a durable loss latch: the page clears it before it marks the lane lost.
  * Loss settles clones at once; an exit stays pending until `stopped`, the page's proof that the
- * kernel Worker and every record it owned are gone. `stopped` also drops the lane's views, so a
- * lane the page gave up on, such as one whose admission was refused, is not kept alive here.
+ * kernel Worker and every record it owned are gone. `stopped` also drops the lane's view and
+ * resolves once no call still holds one, so the page can then let the lane and its charge go.
  */
 export class LaneKernel implements OwnerKernel {
   /** The whole lane: control words, then the payload. Dropped once the kernel is stopped. */
   private ctrl: Int32Array | undefined;
-  private tail: Promise<unknown> = PromiseConstructor.resolve();
+  private tail: Promise<void> = PromiseConstructor.resolve();
   private incarnation = 0;
   private lost = false;
   private resolveStop!: () => void;
@@ -108,11 +110,17 @@ export class LaneKernel implements OwnerKernel {
     return this.stop;
   }
 
-  /** The page stopped the kernel Worker: every record is gone, so held exits resolve. */
-  stopped(): void {
+  /**
+   * The page stopped the kernel Worker: every record is gone, so held exits resolve. Resolves once
+   * every call has settled: each sees the loss at its next check and drops its view of the lane.
+   */
+  stopped(): Promise<void> {
     this.lost = true;
+    // A call parked on the reply rechecks now, sees the loss and lets its view go.
+    if (this.ctrl) atomicsNotify(this.ctrl, WORD_WAIT_SEQ);
     this.ctrl = undefined;
     this.resolveStop();
+    return this.tail;
   }
 
   /** Lane use is serial; a call that sees loss frees its turn before waiting for the stop. */
@@ -160,11 +168,11 @@ export class LaneKernel implements OwnerKernel {
       ) === DoorbellState.IDLE
     )
       atomicsNotify(ctrl, WORD_DOORBELL_STATE, 1);
-    return this.reply(ctrl, inc);
+    return this.reply(ctrl, inc, opcode === VfsOpcode.SPAWN_FDS);
   }
 
   /** Sequence before state, then the epoch: a reply or a loss after the read changes the sequence. */
-  private async reply(ctrl: Int32Array, inc: number): Promise<Reply> {
+  private async reply(ctrl: Int32Array, inc: number, clone: boolean): Promise<Reply> {
     while (true) {
       const seq = atomicsLoad(ctrl, WORD_WAIT_SEQ);
       const state = atomicsLoad(ctrl, WORD_STATE);
@@ -172,6 +180,8 @@ export class LaneKernel implements OwnerKernel {
         // A reply read under a cleared epoch belongs to a lost kernel.
         const errno = atomicsLoad(ctrl, WORD_ERRNO);
         if (this.isLost() || errno === ERRNO_OWNER_LOST) return { kind: "lost", published: true };
+        // Only a successful clone wrote fds; an error leaves the previous reply's count.
+        if (errno !== 0 || !clone) return { kind: "done", errno, fds: NO_FDS };
         const count = atomicsLoad(ctrl, WORD_RES_LO);
         return {
           kind: "done",

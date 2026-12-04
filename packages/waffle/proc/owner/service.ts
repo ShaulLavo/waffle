@@ -56,7 +56,9 @@ export type OwnerControlMessage =
 export type OwnerPageMessage =
   | { readonly type: "launch"; readonly payload: OwnerLaunchPayload }
   | { readonly type: "spawn-reply"; readonly id: number; readonly result: number }
-  | { readonly type: "fault"; readonly message: string };
+  | { readonly type: "fault"; readonly message: string }
+  /** After `kernel-stopped`: the owner holds no view of its lane, so the page may free it. */
+  | { readonly type: "kernel-released" };
 
 /** A guest's request on its own image port; the lane holds the same id. */
 export interface OwnerImageMessage {
@@ -93,11 +95,11 @@ export class ProcessOwnerService {
     switch (message.type) {
       case "kernel":
         this.kernel = new LaneKernel(message.lane, message.epoch, this.kernelBarrier);
-        if (this.kernelStopped) this.kernel.stopped();
+        if (this.kernelStopped) this.releaseKernel(this.kernel);
         return;
       case "kernel-stopped":
         this.kernelStopped = true;
-        this.kernel?.stopped();
+        if (this.kernel) this.releaseKernel(this.kernel);
         return;
       case "root":
         this.roots.set(message.key, {
@@ -191,6 +193,20 @@ export class ProcessOwnerService {
       this.reportFault(error);
       throw error;
     }
+  }
+
+  /** Drop the lane, then tell the page once no call holds it: the page then frees its charge. */
+  private releaseKernel(kernel: LaneKernel): void {
+    void kernel.stopped().then(() => {
+      if (this.faulted) return;
+      try {
+        this.page.postMessage({ type: "kernel-released" });
+      } catch (error) {
+        // The page would keep the lane until it stops this owner: report that as the fault it is.
+        this.faulted = true;
+        this.reportFault(error);
+      }
+    });
   }
 
   private reportFault(error: unknown): void {

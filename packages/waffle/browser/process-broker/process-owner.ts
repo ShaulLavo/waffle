@@ -237,16 +237,25 @@ export class ProcessOwnerHost {
    * meanwhile is served once the lane attaches, and a loss wakes it either way.
    */
   private openKernel(worker: Worker, kernel: NonNullable<ProcessOwnerHostOptions["kernel"]>): void {
+    // A kernel already stopped reports so inside `open`: the proof follows the lane, once the
+    // lane is tracked here for the fence.
+    const opening = { done: false, stopped: false };
     let lane: SpawnLane;
     try {
-      lane = kernel.open(() => this.kernelStopped());
+      lane = kernel.open(() => {
+        if (opening.done) this.kernelStopped();
+        else opening.stopped = true;
+      });
     } catch (error) {
       this.enterFault(new ProcessOwnerFault(`process owner kernel lane failed: ${String(error)}`));
       throw this.faulted;
     }
     this.kernelLane = lane.laneId;
+    opening.done = true;
     const message: OwnerControlMessage = { type: "kernel", lane: lane.sab, epoch: lane.ownerEpoch };
     if (!this.sendKernel(worker, message)) throw this.faulted;
+    if (opening.stopped) this.kernelStopped();
+    if (this.faulted) throw this.faulted;
   }
 
   /** No record the lane cloned can still be live: the owner may settle the exits it holds. */
@@ -275,6 +284,11 @@ export class ProcessOwnerHost {
     if (this.faulted || this.disposed) return;
     if (message.type === "launch") {
       this.options.launch(message.payload);
+      return;
+    }
+    if (message.type === "kernel-released") {
+      // The owner dropped its view of the lane: the lane and its charge can go now.
+      void this.fenceKernel().catch(() => {});
       return;
     }
     if (message.type === "spawn-reply") {

@@ -239,3 +239,25 @@ test("an exit after loss stays pending until the kernel stop, and a clone fails 
   expect(exited).toBe(true);
   expect(lane.served).toEqual([]);
 });
+
+test("the owner's release waits for a parked clone to drop its view of the lane", async () => {
+  // The kernel never answers; teardown releases it so the dispatcher's close can settle.
+  const never = gate();
+  const lane = authority(() => never.opened);
+  cleanup.push(never.open);
+  const parked = gate();
+  const owner = lane.owner((step) => {
+    if (step === "waiting") parked.open();
+  });
+  const order: string[] = [];
+  const spawned = owner.spawnFds(10, 11, [3]).then(
+    () => order.push("clone resolved"),
+    (thrown: unknown) =>
+      order.push(`clone lost, published ${(thrown as KernelLaneLost).published}`),
+  );
+  await parked.opened;
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  await owner.stopped().then(() => order.push("released"));
+  await spawned;
+  expect(order).toEqual(["clone lost, published true", "released"]);
+});

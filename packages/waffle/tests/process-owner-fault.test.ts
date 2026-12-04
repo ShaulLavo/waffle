@@ -452,6 +452,48 @@ test("R4 #3: a root refused during the fault fence leaves no host directory behi
   host.dispose();
 });
 
+test("a stop proof sent inside the lane's opening that fails faults the owner before registration", () => {
+  const worker = new InProcessOwnerWorker();
+  const post = worker.postMessage.bind(worker);
+  const sent: string[] = [];
+  worker.postMessage = (message: OwnerControlMessage) => {
+    sent.push(worker.terminated ? `${message.type} after terminate` : message.type);
+    if (message.type === "kernel-stopped") throw new Error("send refused");
+    post(message);
+  };
+  const fenced: number[] = [];
+  let faults = 0;
+  const host = new ProcessOwnerHost({
+    worker: () => worker as unknown as Worker,
+    kernel: {
+      // A kernel already stopped runs the callback inside `open`.
+      open(onStopped) {
+        onStopped();
+        return { laneId: 7, sab: new SharedArrayBuffer(LANE_TOTAL_BYTES), ownerEpoch: 1 };
+      },
+      async fence(laneId) {
+        fenced.push(laneId);
+      },
+    },
+    allocate: (length) => new SharedArrayBuffer(length),
+    launch() {},
+    fault() {
+      faults++;
+    },
+  });
+  const root = createWorkerProcessTransport({ capacity: 4 });
+  root.data = { pipeRegistry: new PipePublicationRegistry().handle() };
+  const filesystem = createTestVfsIdentity();
+  const key = host.registerRoot(root, filesystem);
+  expect(() => host.registerImage(key, root, filesystem)).toThrow("kernel message failed");
+  expect(host.failed).toMatchObject({ name: "ProcessOwnerFault" });
+  expect(faults).toBe(1);
+  // The lane was tracked when the fault fenced it, and nothing went to the stopped owner.
+  expect(fenced).toEqual([7]);
+  expect(sent).toEqual(["kernel", "kernel-stopped"]);
+  host.dispose();
+});
+
 test("a stop proof the page fails to send faults the owner instead of leaving it waiting", async () => {
   const worker = new InProcessOwnerWorker();
   const post = worker.postMessage.bind(worker);
