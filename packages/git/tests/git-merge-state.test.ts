@@ -1114,6 +1114,44 @@ const mergingOverStash = then(stashWithStaged, (dir) =>
   nativeIn(dir)("merge", "-q", "--no-ff", "--no-commit", "ahead"),
 );
 
+/** A stash of only an untracked file `q` (`stash -u`): its work tree is its base. */
+function stashOfUntrackedOnly(dir: string) {
+  const git = diverged(dir);
+  writeFileSync(join(dir, "q"), "q untracked\n");
+  git("stash", "-q", "-u");
+}
+
+/**
+ * HEAD a commit whose tree holds an empty subtree `e` beside `f`, then a stash of a staged edit to
+ * `f` that the work tree reverted. The stash's work-tree tree has no `e`, so its ID differs from
+ * its base's though no path does.
+ */
+function stashBesideEmptySubtree(dir: string) {
+  const git = diverged(dir);
+  const empty = execFileSync("git", ["mktree"], { cwd: dir, env: environment, input: "", encoding: "utf8" }).trim();
+  const blob = git("hash-object", "-w", "f").trim();
+  const listing = `100644 blob ${blob}\tf\n040000 tree ${empty}\te\n`;
+  const tree = execFileSync("git", ["mktree"], { cwd: dir, env: environment, input: listing, encoding: "utf8" }).trim();
+  git("update-ref", "refs/heads/main", git("commit-tree", tree, "-p", "HEAD", "-m", "empty subtree").trim());
+  git("read-tree", "HEAD");
+  const committed = readFileSync(join(dir, "f"));
+  writeFileSync(join(dir, "f"), "f staged\n");
+  git("add", "f");
+  writeFileSync(join(dir, "f"), committed);
+  git("stash", "-q");
+}
+
+/** A stash of a staged edit to `f` that the work tree reverted: only its index differs from
+ * its base. */
+function stashOfIndexOnly(dir: string) {
+  const git = diverged(dir);
+  const committed = readFileSync(join(dir, "f"));
+  writeFileSync(join(dir, "f"), "f staged\n");
+  git("add", "f");
+  writeFileSync(join(dir, "f"), committed);
+  git("stash", "-q");
+}
+
 /**
  * `stashWithStaged` stashed with untracked `d-early`, `d/x` and `z` too (`stash -u`). Native
  * restores them in the index's byte order: `d-early` before `d/x`, since `-` sorts before `/`.
@@ -1169,7 +1207,8 @@ function untrackedPathTaken(kind: "file" | "dangling link" | "directory") {
  * the untracked files and keeps a popped entry. A merge that cannot update `AUTO_MERGE` (another
  * command's lock, a directory in its place) leaves the merged work tree with the index rolled
  * back. `--index` first resets the index to HEAD, which ends a merge in progress. Native prints
- * `git status` on stdout, which Waffle does not, so stdout is compared only for `pop`'s last line.
+ * `git status` on stdout, which Waffle does not, so stdout is compared only for its first line,
+ * "Already up to date." when the stash's work tree is its base, and `pop`'s last line.
  */
 const applies: [string, (dir: string) => unknown, string[]][] = [
   ["AUTO_MERGE locked", locked("AUTO_MERGE", stashWithStaged), ["stash", "pop"]],
@@ -1203,6 +1242,14 @@ const applies: [string, (dir: string) => unknown, string[]][] = [
   ["a file where an untracked file was", untrackedPathTaken("file"), ["stash", "pop"]],
   ["a dangling link where an untracked file was", untrackedPathTaken("dangling link"), ["stash", "pop"]],
   ["an empty directory where an untracked file was", untrackedPathTaken("directory"), ["stash", "apply"]],
+  ["a stash of untracked files only", stashOfUntrackedOnly, ["stash", "pop"]],
+  ["a stash of untracked files only", stashOfUntrackedOnly, ["stash", "pop", "--index"]],
+  ["a stash of untracked files only", stashOfUntrackedOnly, ["stash", "apply"]],
+  ["a stash of untracked files only and AUTO_MERGE locked", locked("AUTO_MERGE", stashOfUntrackedOnly), ["stash", "pop"]],
+  ["a stash of a staged edit the work tree reverted", stashOfIndexOnly, ["stash", "pop", "--index"]],
+  ["a stash of a staged edit the work tree reverted", stashOfIndexOnly, ["stash", "pop"]],
+  ["a stash whose base has an empty subtree", stashBesideEmptySubtree, ["stash", "pop"]],
+  ["a stash whose base has an empty subtree and AUTO_MERGE locked", locked("AUTO_MERGE", stashBesideEmptySubtree), ["stash", "pop"]],
 ];
 
 for (const [name, setup, argv] of applies)
@@ -1215,14 +1262,15 @@ for (const [name, setup, argv] of applies)
       assert.equal(actual.stderr.replaceAll(ours, "<repo>"), expected.stderr.replaceAll(theirs, "<repo>"));
       const kept = "The stash entry is kept in case you need it again.\n";
       assert.equal(actual.stdout.endsWith(kept), expected.stdout.endsWith(kept));
+      const upToDate = "Already up to date.\n";
+      assert.equal(actual.stdout.startsWith(upToDate), expected.stdout.startsWith(upToDate));
       assert.deepEqual(state(ours), state(theirs));
     }));
 
 /**
  * A stash of only an untracked `d/x`, then `d` a link to the directory `other`: native's
  * `checkout-index` will not write through the link, so `pop --index` fails with exit 128 and
- * keeps the entry. Native's merge of a stash whose work tree is its base stops at "Already up to
- * date" without recording `AUTO_MERGE`, which Waffle records, so that file is not compared.
+ * keeps the entry. The stash's work tree is its base, so neither records `AUTO_MERGE`.
  */
 test("git stash pop --index of untracked files behind a link writes nothing through it", () =>
   inScratch(async (scratch) => {
@@ -1239,11 +1287,7 @@ test("git stash pop --index of untracked files behind a link writes nothing thro
     const expected = spawnSync("git", argv, { cwd: theirs, env: environment, encoding: "utf8" });
     assert.equal(actual.status, expected.status, actual.stderr);
     assert.equal(actual.stderr, expected.stderr);
-    const compared = (dir: string) => {
-      const { files, ...rest } = state(dir);
-      return { ...rest, files: { ...files, AUTO_MERGE: undefined } };
-    };
-    assert.deepEqual(compared(ours), compared(theirs));
+    assert.deepEqual(state(ours), state(theirs));
     assert.deepEqual(readdirSync(join(ours, "other")), []);
   }));
 
