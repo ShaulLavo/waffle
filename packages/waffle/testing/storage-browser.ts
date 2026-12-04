@@ -700,6 +700,15 @@ function futureControlDamageCases(): readonly WorkspaceCase[] {
       "IndexedDB volume has blocks but no superblock slots",
     ],
     [
+      "a superblock at a key extending slot 0",
+      async (name) => {
+        const { slot } = await newestSlot(name);
+        const [stored] = await readDiskRecords(name, [META_KEYS[slot]!]);
+        await writeDiskRecords(name, [[["meta", 0, "stray"], stored!.value]], META_KEYS);
+      },
+      "IndexedDB volume has blocks but no superblock slots",
+    ],
+    [
       "a root of another version",
       seedRootVersion2,
       "Root record version 2 under a version 1 superblock",

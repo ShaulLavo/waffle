@@ -376,19 +376,27 @@ describe("IndexedDB volumes refuse a mount without changing it", () => {
     expect(await records()).toEqual(before);
   });
 
-  test("a newer control schema never hides a stray key among the slots", async () => {
-    await volumeHistory(1);
-    await writeRecords(
-      [
-        [EPOCH_KEY, FUTURE_CONTROL],
-        [["meta", 0.5], new Uint8Array(BLOCK_SIZE)],
-      ],
-      META_KEYS,
-    );
-    const before = await records();
-    await expectCorrupt(mount(), "CORRUPT_DISK");
-    expect(await records()).toEqual(before);
-  });
+  /** Keys a slot reader must never take for a superblock slot. */
+  const strayKeys: readonly (readonly [string, IDBValidKey])[] = [
+    ["between the slots", ["meta", 0.5]],
+    ["extending slot 0", ["meta", 0, "stray"]],
+  ];
+  for (const [label, stray] of strayKeys) {
+    test(`a newer control schema never hides a superblock at a key ${label}`, async () => {
+      const [formatted] = await volumeHistory(1);
+      const slots = slotsOf(formatted!);
+      await writeRecords(
+        [
+          [EPOCH_KEY, FUTURE_CONTROL],
+          [stray, slots[newestSlot(slots)]!],
+        ],
+        META_KEYS,
+      );
+      const before = await records();
+      await expectCorrupt(mount(), "CORRUPT_DISK");
+      expect(await records()).toEqual(before);
+    });
+  }
 
   test("a newer control schema never hides a root of another version", async () => {
     const [formatted] = await volumeHistory(0);
@@ -443,22 +451,45 @@ describe("IndexedDB volumes refuse a mount without changing it", () => {
     expect(await records()).toEqual(before);
   });
 
-  test("a control schema written before the claim fails the mount for a retry", async () => {
-    await volumeHistory(1);
-    const disk = await openDisk();
-    const racing = afterFirstHeadRead(disk, () =>
-      writeRecords([[EPOCH_KEY, FUTURE_CONTROL]], META_KEYS),
-    );
+  /** Mount `disk`, running `between` right after its first volume head read. */
+  async function mountRacing(disk: ExtentDisk, between: () => Promise<void>): Promise<unknown> {
+    const racing = afterFirstHeadRead(disk, between);
     const error = await DiskfsDriver.open(racing, { formatIfEmpty: true }).then(
       () => undefined,
       (reason: unknown) => reason,
     );
     await disk.close();
-    expect(error).toBeInstanceOf(VfsErrnoError);
-    expect((error as VfsErrnoError).errno).toBe(Errno.ESTALE);
+    return error;
+  }
+
+  test("a control schema written before the claim is validated again under the lock", async () => {
+    await volumeHistory(1);
+    // A newer schema over an intact volume: the second look reports it.
+    const intact = await mountRacing(await openDisk(), () =>
+      writeRecords([[EPOCH_KEY, FUTURE_CONTROL]]),
+    );
+    expect(intact).toBeInstanceOf(CorruptDiskError);
+    expect((intact as CorruptDiskError).code).toBe("UNSUPPORTED_FORMAT");
+    // A newer schema over slots removed with it: the second look finds the damage.
+    await writeRecords([[EPOCH_KEY, { schema: 1, epoch: 2 }]]);
+    const damaged = await mountRacing(await openDisk(), () =>
+      writeRecords([[EPOCH_KEY, FUTURE_CONTROL]], META_KEYS),
+    );
+    expect(damaged).toBeInstanceOf(CorruptDiskError);
+    expect((damaged as CorruptDiskError).code).toBe("CORRUPT_DISK");
     expect(await epoch()).toEqual(FUTURE_CONTROL);
-    // The retry reads the damaged volume as it now is.
-    await expectCorrupt(mount(), "CORRUPT_DISK");
+  });
+
+  test("a mount cancelled as the control schema changes is not retried", async () => {
+    await volumeHistory(1);
+    const controller = new AbortController();
+    const reason = new VfsErrnoError(Errno.ECANCELED, "mount cancelled");
+    const error = await mountRacing(await openDisk({ signal: controller.signal }), async () => {
+      await writeRecords([[EPOCH_KEY, FUTURE_CONTROL]]);
+      controller.abort(reason);
+    });
+    expect(error).toBe(reason);
+    expect(await epoch()).toEqual(FUTURE_CONTROL);
   });
 
   test("an empty store under a newer control schema keeps its refusals", async () => {

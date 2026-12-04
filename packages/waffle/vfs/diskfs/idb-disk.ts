@@ -1,6 +1,12 @@
 import { Errno, VfsErrnoError, type ErrnoCode } from "../errno.js";
 import { BLOCK_SIZE } from "../types.js";
-import type { ExtentDisk, ExtentWriteBatchItem, SelectVolumeRoot, VolumeHead } from "./disk.js";
+import {
+  VolumeChangedError,
+  type ExtentDisk,
+  type ExtentWriteBatchItem,
+  type SelectVolumeRoot,
+  type VolumeHead,
+} from "./disk.js";
 import {
   BLOCKS_PER_EXTENT,
   CorruptDiskError,
@@ -289,9 +295,10 @@ export class IndexedDbExtentDisk implements ExtentDisk {
   private readonly db: IDBDatabase;
   private readonly create: boolean;
   /**
-   * The open's cancellation, which also cancels the claim that completes the open. A claim
-   * cancelled before IndexedDB commits rolls back. One cancelled while the commit is landing may
-   * still store its epoch; no session holds that epoch, and the next owner's claim fences it.
+   * The open's cancellation, which also cancels the volume head reads and the claim that
+   * complete the open. A claim cancelled before IndexedDB commits rolls back. One cancelled while
+   * the commit is landing may still store its epoch; no session holds that epoch, and the next
+   * owner's claim fences it.
    */
   private readonly openSignal: AbortSignal | undefined;
   /** The epoch this session claimed; 0 until `claimOwnership()`, matching no durable epoch. */
@@ -359,11 +366,18 @@ export class IndexedDbExtentDisk implements ExtentDisk {
 
   async readVolumeHead(selectRoot: SelectVolumeRoot): Promise<VolumeHead> {
     this.assertOpen();
-    return runTx<VolumeHead>(this.db, "readonly", undefined, (store, setResult, abortWith) => {
-      readControlRecord(store, this.create, abortWith, (stored, slots) => {
-        readHead(store, slots, newerControlSchema(stored), selectRoot, abortWith, setResult);
-      });
-    });
+    // The head is read only while opening, so the open's cancellation stops it.
+    return runTx<VolumeHead>(
+      this.db,
+      "readonly",
+      undefined,
+      (store, setResult, abortWith) => {
+        readControlRecord(store, this.create, abortWith, (stored, slots) => {
+          readHead(store, slots, newerControlSchema(stored), selectRoot, abortWith, setResult);
+        });
+      },
+      this.openSignal,
+    );
   }
 
   async provisionExtent(_extent: number): Promise<void> {
@@ -642,11 +656,10 @@ function readControlRecord(
   abortWith: (err: Error) => void,
   done: (stored: StoredRecord | undefined, slots: MetaRecords) => void,
 ): void {
-  const req = store.getAll(["ctrl", "epoch"]);
+  const req = store.getAll(["ctrl", "epoch"], 1);
   // Requests in one transaction complete in order, so the control row is in with the slots.
   readMetaRecords(store, abortWith, (slots) => {
-    const rows = req.result as unknown[];
-    const stored = rows.length > 0 ? { value: rows[0] } : undefined;
+    const stored = storedRow(req.result as unknown[]);
     if (!stored && (slots[0] || slots[1])) throw lostControlRecord();
     if (!stored && !create) {
       throw new VfsErrnoError(Errno.ENOENT, "IndexedDB workspace does not exist");
@@ -675,10 +688,17 @@ function checkOwnerControl(db: IDBDatabase, create: boolean, signal?: AbortSigna
 }
 
 /**
- * Store the next ownership epoch in a strict readwrite transaction and return it. Diskfs claims
- * only after a volume head read under version 1, so a newer schema here was written since then:
- * the volume it describes was never validated, so the mount fails with a retryable ESTALE.
+ * The epoch a claim stores over `stored`. Diskfs claims only after a volume head read under
+ * version 1, so a newer schema here was written since then, over a volume diskfs never validated.
  */
+function claimedEpoch(stored: StoredRecord | undefined): number {
+  if (newerControlSchema(stored)) {
+    throw new VolumeChangedError("IndexedDB control schema changed during the mount");
+  }
+  return nextOwnerEpoch(stored);
+}
+
+/** Store the next ownership epoch in a strict readwrite transaction and return it. */
 function claimOwnerEpoch(db: IDBDatabase, create: boolean, signal?: AbortSignal): Promise<number> {
   return runTx<number>(
     db,
@@ -686,13 +706,7 @@ function claimOwnerEpoch(db: IDBDatabase, create: boolean, signal?: AbortSignal)
     "strict",
     (store, setResult, abortWith) => {
       readControlRecord(store, create, abortWith, (stored) => {
-        if (newerControlSchema(stored)) {
-          abortWith(
-            new VfsErrnoError(Errno.ESTALE, "IndexedDB control schema changed during the mount"),
-          );
-          return;
-        }
-        const epoch = nextOwnerEpoch(stored);
+        const epoch = claimedEpoch(stored);
         store.put({ schema: ADAPTER_SCHEMA_V1, epoch } satisfies EpochControlRecord, [
           "ctrl",
           "epoch",
@@ -720,27 +734,27 @@ export interface StoredRecord {
   readonly value: unknown;
 }
 
+/** The record stored under exactly `rows`' key: `getAll` returns [] when absent. */
+function storedRow(rows: unknown[]): StoredRecord | undefined {
+  return rows.length > 0 ? { value: rows[0] } : undefined;
+}
+
 /**
- * Collect the stored superblock slots by key presence, since `get()` cannot tell an absent key
- * from a stored `undefined`. What `done` throws aborts the transaction.
+ * Collect the stored superblock slots by exact key, since `get()` cannot tell an absent key from
+ * a stored `undefined` and a key range also holds longer keys such as `["meta", 0, "x"]`. What
+ * `done` throws aborts the transaction.
  */
 function readMetaRecords(
   store: IDBObjectStore,
   abortWith: (err: Error) => void,
   done: (records: MetaRecords) => void,
 ): void {
-  const range = IDBKeyRange.bound(["meta", 0], ["meta", 1]);
-  const keysReq = store.getAllKeys(range);
-  const valuesReq = store.getAll(range);
-  // Requests in one transaction complete in order, so the keys are in when the values arrive.
-  valuesReq.onsuccess = () => {
-    const records: [StoredRecord | undefined, StoredRecord | undefined] = [undefined, undefined];
-    keysReq.result.forEach((key, i) => {
-      const slot = (key as [string, number])[1];
-      if (slot === 0 || slot === 1) records[slot] = { value: valuesReq.result[i] as unknown };
-    });
+  const slot0 = store.getAll(["meta", 0], 1);
+  const slot1 = store.getAll(["meta", 1], 1);
+  // Requests in one transaction complete in order, so slot 0 is in when slot 1 arrives.
+  slot1.onsuccess = () => {
     try {
-      done(records);
+      done([storedRow(slot0.result as unknown[]), storedRow(slot1.result as unknown[])]);
     } catch (error) {
       abortWith(error instanceof Error ? error : new Error(String(error)));
     }

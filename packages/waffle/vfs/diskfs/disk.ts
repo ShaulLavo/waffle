@@ -38,6 +38,16 @@ export interface VolumeHead {
 }
 
 /**
+ * `claimOwnership` found the backend's own format changed since diskfs last read the volume head,
+ * so the volume it would claim was never validated. Diskfs validates and claims again once.
+ */
+export class VolumeChangedError extends VfsErrnoError {
+  constructor(message: string) {
+    super(Errno.ESTALE, message);
+  }
+}
+
+/**
  * Canonical physical disk adapter boundary shared by OPFS, IndexedDB, and fault-injection
  * test disks (Spec Section 6.1).
  */
@@ -50,7 +60,9 @@ export interface ExtentDisk {
    * Fence out every earlier owner before this one writes. Diskfs calls it once the superblock and
    * root record validate, so those refusals change nothing, then reloads the volume under the
    * fence; allocator setup and crash recovery run after it, so their refusals follow the fence.
-   * A backend whose open already excludes every other writer makes it a no-op.
+   * A backend whose open already excludes every other writer makes it a no-op. It rejects with
+   * `VolumeChangedError`, storing nothing, when the backend's own format changed since the last
+   * `readVolumeHead`.
    */
   claimOwnership(): Promise<void>;
   /**

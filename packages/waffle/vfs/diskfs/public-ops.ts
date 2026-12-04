@@ -24,7 +24,7 @@ import {
   type DiskInode,
 } from "./codec.js";
 import { Sha256Hasher } from "./crc32.js";
-import type { ExtentDisk, ExtentWriteBatchItem } from "./disk.js";
+import { VolumeChangedError, type ExtentDisk, type ExtentWriteBatchItem } from "./disk.js";
 import {
   CorruptDiskError,
   FORMAT_MAJOR_V1,
@@ -100,6 +100,26 @@ interface BootstrapOptions {
   readonly rootMode?: number;
   readonly uid?: number;
   readonly gid?: number;
+}
+
+/**
+ * Validate the volume, then claim the disk, so a refused volume is left as it was. A claim that
+ * finds the backend's format changed since the validation validates and claims once more, under
+ * the same workspace lock; a second change, or cancellation, rejects.
+ */
+export async function validateAndClaimDiskfsVolume(
+  disk: ExtentDisk,
+  options: BootstrapOptions,
+): Promise<void> {
+  await bootstrapDiskfsVolume(disk, options);
+  try {
+    await disk.claimOwnership();
+    return;
+  } catch (error) {
+    if (!(error instanceof VolumeChangedError)) throw error;
+  }
+  await bootstrapDiskfsVolume(disk, options);
+  await disk.claimOwnership();
 }
 
 /** Validate and load existing diskfs superblock + root record, or prepare fresh volume state. */
