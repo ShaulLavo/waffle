@@ -10,7 +10,7 @@ import type {
 } from "../../vfs/worker/protocol.js";
 
 const scope = self as unknown as Parameters<typeof installVfsKernelWorker>[0];
-const failures = new Map<number, "final" | "all">();
+const failures = new Map<number, "final" | "all" | "first">();
 
 // Run the real diskfs mount and reply path without a browser storage dependency.
 Object.defineProperty(VfsKernelWorkerHost.prototype, "openIndexedDbDisk", {
@@ -27,7 +27,13 @@ const worker = {
   postMessage(message: unknown, transfer: Transferable[] = []) {
     const reply = message as KernelWorkerResponse;
     const failure = failures.get(reply.id);
-    if (failure === "all" || (failure === "final" && reply.ok && !("more" in reply))) {
+    // "first" fails only the first send, so the kernel's small fallback reply gets through.
+    if (failure === "first") failures.delete(reply.id);
+    if (
+      failure === "all" ||
+      failure === "first" ||
+      (failure === "final" && reply.ok && !("more" in reply))
+    ) {
       throw new DOMException("Injected reply send failure", "DataCloneError");
     }
     if (reply.ok && replyTextUnits(reply.result) > 128 * 1024) {
@@ -77,7 +83,10 @@ scope.onmessage = (event: MessageEvent<KernelWorkerRequest>) => {
   if (request.type === "rootOpen" && request.path === "/ref-leak")
     failures.set(request.id, "final");
   if (request.type === "mountBind" && request.at === "/fail-ack") failures.set(request.id, "final");
-  if (request.type === "viewPort") failures.set(request.id, "final");
+  if (request.type === "viewPort") {
+    const first = request.terminals.some(({ id }) => id === "fail-first-reply");
+    failures.set(request.id, first ? "first" : "final");
+  }
   if (request.type === "bindSocketPath" && request.path === "/before/sock") {
     failures.set(request.id, "final");
   }

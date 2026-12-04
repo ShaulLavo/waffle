@@ -614,8 +614,9 @@ export class VfsWorkerHostClient {
       },
       [kernel.port1],
     ).catch((error: unknown) => {
-      // A lost reply still means the worker answered on the view channel.
-      if (error instanceof ReplySendError) return;
+      // A lost success reply still means the worker answered on the view channel; a lost
+      // refusal reply means it never did.
+      if (error instanceof ReplySendError && error.succeeded) return;
       const message = error instanceof Error ? error.message : String(error);
       answer({ kind: "view-error", message });
     });
