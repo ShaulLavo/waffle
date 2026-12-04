@@ -1,7 +1,9 @@
 /**
  * The supervisor behind `reporter.ts`. It runs `bun test` as an owned command
  * (`scripts/owned-command.ts`): its own process group and, on Linux, every process that carries
- * the command's owner token, so a child a test starts through a shell is retired too. Everything
+ * the run's token, so a child a test starts through a shell is retired too. The token travels in
+ * `WAFFLE_TEST_RUN`, not the owner variable, so each test still owns the commands it starts as an
+ * outermost owner, exactly as under a plain `bun test`. Everything
  * it started is retired before it exits, after a pass, a failure, a stall, a signal, or the
  * reporter's own death: it runs in a process group of its own, so it outlives a reporter killed
  * with SIGKILL, notices the reporter is gone and tears the run down. A SIGKILL of this
@@ -95,6 +97,7 @@ function launch(): OwnedCommand {
     return startOwned([process.execPath, "test", "--preload", PRELOAD].concat(Bun.argv.slice(2)), {
       cwd: PACKAGE,
       env: { ...process.env, WAFFLE_TEST_PROGRESS: progress },
+      marker: "WAFFLE_TEST_RUN",
       output: "inherit",
       timeoutMs: NO_DEADLINE_MS,
       signal: stop.signal,

@@ -197,18 +197,15 @@ Each passed on rerun with no code change, and none touches the code those PRs ch
   assertion: --corrupt-range`. It recurred for `--malformed-map` in run 47312742410, and the
   cause is now found and fixed: see "GPU completions terminal decision" below.
 
-## Collector fixture exit before admission, 2026-12-04
+## WebKit IndexedDB page crash, 2026-12-04
 
-During the full `bun run test` gate for PR 941 under the heavy runner (merge with main
-428f7cc0), `tests/process-root-navigation-diagnostic.test.ts`, "collector drains owned child
-cleanup after interruption and retains primary failure", failed after 11,887 ms with
-`Collector fixture exited before admission:` and an empty stderr. The fixture
-(`fixtures/navigation-wire-child.ts --collector`) exited before it wrote `fixture-ready.json`
-and printed nothing. PR 941 touches neither file. The file passed 56 of 56, 3 times out of 3,
-on its own under the same runner. An exit with no output suggests a signal from outside, such
-as an OOM kill inside the suite's memory ceiling, but the runner kept no per-job OOM record
-for this run. Next step: have the test report the fixture's exit code and signal, so the next
-occurrence names the cause.
+Run 47418842800 (job 145341688090, PR 941 at fd9340c9), browser matrix,
+`testing/storage-browser-runner.ts webkit`: "IndexedDB independent workspaces never observe each
+other's files" failed when the WebKit page crashed (`page crash` in the case diagnostics, right
+after it loaded `/fs-worker.js`), then `evaluate: Target page, context or browser has been
+closed`. The other 20 IndexedDB and 12 OPFS WebKit cases passed. PR 941 changes no storage or
+browser code, and this job passed at its four earlier heads, including d92d8773 with the same
+production change. No owner yet; the next occurrence needs WebKit stderr from the runner.
 
 ## Known cleanup limit
 

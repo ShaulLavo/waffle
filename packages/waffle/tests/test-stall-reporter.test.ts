@@ -128,6 +128,17 @@ test("a run that passes keeps its exit code and retires the children its tests l
 }, 60_000);
 
 test.skipIf(!linux)(
+  "each test owns the commands it starts as it would under a plain bun test",
+  async () => {
+    const reported = start("stall-owner.fixture.ts", "300");
+    expect(await reported.run.exited).toBe(0);
+    expect(await reported.output()).toContain("1 pass");
+    expect(reported.marked()).toEqual([]);
+  },
+  60_000,
+);
+
+test.skipIf(!linux)(
   "SIGTERM to the reporter stops the run and retires all of it",
   async () => {
     const reported = start("stall-hang.fixture.ts", "300");
