@@ -59,6 +59,8 @@ export class ProcessOwnerHost {
   /** Control messages sent before the Worker started, replayed in order when it starts. */
   private queued: { message: OwnerControlMessage; transfer: Transferable[] }[] = [];
   private readonly roots = new Map<number, SharedArrayBuffer>();
+  /** Released roots whose drop the owner has not reported yet. */
+  private readonly releasing = new Map<number, (dropped: boolean) => void>();
   private nextKey = 1;
   private nextRequest = 1;
   private faulted?: unknown;
@@ -107,9 +109,22 @@ export class ProcessOwnerHost {
     return key;
   }
 
-  releaseRoot(key: number): void {
+  /**
+   * Resolves `true` once the owner dropped the root and no work it accepted for the root can
+   * still touch its buffers, or `false` when the owner faulted or was disposed first: no proof.
+   */
+  releaseRoot(key: number): Promise<boolean> {
     this.roots.delete(key);
-    if (!this.faulted && !this.disposed) this.post({ type: "release-root", key });
+    if (this.faulted || this.disposed) return Promise.resolve(false);
+    if (!this.worker) {
+      // The owner never started, so it never saw the root: it never will now.
+      this.queued = this.queued.filter(({ message }) => !namesRoot(message, key));
+      return Promise.resolve(true);
+    }
+    const dropped = Promise.withResolvers<boolean>();
+    this.releasing.set(key, dropped.resolve);
+    this.post({ type: "release-root", key });
+    return dropped.promise;
   }
 
   /**
@@ -175,6 +190,11 @@ export class ProcessOwnerHost {
     if (!this.faulted && !this.disposed) this.post({ type: "retire-image", key });
   }
 
+  private settleRelease(key: number, dropped: boolean): void {
+    this.releasing.get(key)?.(dropped);
+    this.releasing.delete(key);
+  }
+
   private closeImagePorts(): void {
     for (const port of this.imagePorts.values()) port.close();
     this.imagePorts.clear();
@@ -211,6 +231,7 @@ export class ProcessOwnerHost {
     this.disposed = true;
     this.worker?.terminate();
     this.guestLanes.clear();
+    for (const key of Array.from(this.releasing.keys())) this.settleRelease(key, false);
     this.queued = [];
     this.closeImagePorts();
     const error = new ProcessError(29, "process owner is disposed");
@@ -302,6 +323,10 @@ export class ProcessOwnerHost {
       this.imageDropped(message.key);
       return;
     }
+    if (message.type === "root-retired") {
+      this.settleRelease(message.key, true);
+      return;
+    }
     this.enterFault(new ProcessOwnerFault(`process owner faulted: ${message.message}`));
   }
 
@@ -318,6 +343,7 @@ export class ProcessOwnerHost {
     this.worker?.terminate();
     // No drop can be reported now: the lanes keep their charges until their receipts.
     this.guestLanes.clear();
+    for (const key of Array.from(this.releasing.keys())) this.settleRelease(key, false);
     this.queued = [];
     this.closeImagePorts();
     Atomics.store(new Int32Array(this.fault), 0, 1);
@@ -335,4 +361,10 @@ export class ProcessOwnerHost {
         : Promise.resolve();
     this.options.fault(error, fence);
   }
+}
+
+/** A queued message that hands the owner `root` or one of its images. */
+function namesRoot(message: OwnerControlMessage, root: number): boolean {
+  if (message.type === "root") return message.key === root;
+  return message.type === "image" && message.root === root;
 }
