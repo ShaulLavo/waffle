@@ -145,3 +145,49 @@ test("a claimed request cancelled before the owner completes it never reads as f
   expect(Atomics.load(state, 0)).toBe((BigInt(id) << 8n) | 4n);
   expect(new Int32Array(buffer)[2]).toBe(0);
 });
+
+const failing = new URL("./fixtures/owner-harness-failing.ts", import.meta.url);
+
+test("an owner service that fails to load fails the first channel with its error", () => {
+  const root = createWorkerProcessTransport({ pid: 1, job: 1, capacity: 3 });
+  const owner = createOwnerCommits(root, { thread: true, ownerModule: failing });
+  // Before any guest could block on the owner: the start failure, not a hang.
+  expect(() => owner.channel(root)).toThrow("named owner start failure");
+  expect(() => owner.dispose()).toThrow("named owner start failure");
+}, 30_000);
+
+test("an owner Worker that fails before its watch setup rejects its start with the error", async () => {
+  const root = createWorkerProcessTransport({ pid: 1, job: 1, capacity: 3 });
+  // A short cap: without the Worker's error, the start would only time out.
+  const owner = createOwnerCommits(root, { thread: true, ownerWorker: failing, hangCap: 2000 });
+  await expect(owner.ready()).rejects.toThrow("named owner start failure");
+  expect(() => owner.channel(root)).toThrow("named owner start failure");
+  expect(() => owner.dispose()).toThrow("named owner start failure");
+}, 30_000);
+
+test("the watchdog's fault reaches every guest of the harness, in every directory", async () => {
+  const first = createWorkerProcessTransport({ pid: 1, job: 1, capacity: 3 });
+  const second = createWorkerProcessTransport({ pid: 1, job: 1, capacity: 3 });
+  expect(second.directory).not.toBe(first.directory);
+  const owner = createOwnerCommits(first, { thread: true, hangCap: HANG_CAP });
+  // Both requests go to ports nobody reads. The blocked guest's lane is registered first, so
+  // the watchdog's verdict names it; the parked async guest lives in the other directory.
+  const blockedChannel = owner.channel(first);
+  const parkedChannel = owner.channel(second);
+  const lost = new MessageChannel();
+  const blocked = parentClient(first, { ...blockedChannel, port: lost.port1 });
+  const parked = parentClient(second, { ...parkedChannel, port: lost.port2 });
+  const waiting = parked.spawnAsync(1, fixtureSpawnRequest());
+  // The other directory's wake word: a guest parked there wakes only when it changes.
+  const wake = new Int32Array(second.directory, 4, 1);
+  const before = Atomics.load(wake, 0);
+  expect(() => blocked.spawn(1, fixtureSpawnRequest())).toThrow();
+  // The watchdog wakes the directories one after another; wait for this one, up to a hang cap.
+  const capped = Date.now() + 10_000;
+  while (Atomics.load(wake, 0) === before && Date.now() < capped) await Bun.sleep(20);
+  expect(Atomics.load(wake, 0)).not.toBe(before);
+  expect(await waiting.catch((error: ProcessError) => error.errno)).toBe(29);
+  expect(() => owner.dispose()).toThrow("stayed PENDING");
+  lost.port1.close();
+  lost.port2.close();
+}, 30_000);

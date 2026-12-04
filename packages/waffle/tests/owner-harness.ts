@@ -44,9 +44,14 @@ export interface OwnerHarnessOptions {
   readonly hangCap?: number;
   /** Test hook for the watchdog: the threaded owner holds each commit until it is probed. */
   readonly holdUntilProbe?: boolean;
+  /** Test hooks for a failed owner start: the owner service module, or the Worker itself. */
+  readonly ownerModule?: URL;
+  readonly ownerWorker?: URL;
 }
 
 const caller: CallerContext = { pid: 1, uid: 0, gid: 0, umask: 0o022 };
+/** A hang cap on the owner thread's start, not a timing assertion: it takes milliseconds. */
+const OWNER_START_CAP_MS = 60_000;
 
 /**
  * The production process owner and page receipt, run in-process for proc-level tests. The
@@ -111,8 +116,13 @@ export function createOwnerHarness(options: OwnerHarnessOptions) {
   const owner = options.thread
     ? threadOwner(
         page,
-        watchOwner(fault, { deadline: options.hangCap, holdUntilProbe: options.holdUntilProbe }),
+        watchOwner(fault, {
+          deadline: options.hangCap,
+          holdUntilProbe: options.holdUntilProbe,
+          module: options.ownerModule,
+        }),
         faultOwner,
+        options.ownerWorker,
       )
     : inProcessOwner(new ProcessOwnerService(page, options.barrier));
   const service = owner.service;
@@ -132,6 +142,8 @@ export function createOwnerHarness(options: OwnerHarnessOptions) {
 
   /** Register `transport` as a guest image; the result goes into its client's options. */
   function channel(transport: WorkerProcessTransport): WorkerProcessOwner {
+    // A guest may block on the owner only once its thread started; a failed start throws here.
+    owner.watch?.awaitStart(options.hangCap ?? OWNER_START_CAP_MS);
     const lane = allocateOwnerLane((length) => new SharedArrayBuffer(length));
     const { port1, port2 } = new MessageChannel();
     ports.push(port1, port2);
@@ -208,6 +220,10 @@ export function createOwnerHarness(options: OwnerHarnessOptions) {
     hang(): string | undefined {
       return owner.watch?.record();
     },
+    /** Resolves once a threaded owner's thread started; rejects with its start failure. */
+    ready(): Promise<void> {
+      return owner.watch?.started(options.hangCap ?? OWNER_START_CAP_MS) ?? Promise.resolve();
+    },
     /** The error that escaped the threaded owner, which faulted it. */
     ownerError(): string | undefined {
       return owner.watch?.ownerError();
@@ -254,10 +270,9 @@ function threadOwner(
   page: { postMessage(message: OwnerPageMessage): void },
   watch: OwnerWatch,
   fault: () => void,
+  url = new URL("./fixtures/owner-harness-worker.ts", import.meta.url),
 ): OwnerEndpoint {
-  const worker = new Worker(new URL("./fixtures/owner-harness-worker.ts", import.meta.url), {
-    type: "module",
-  });
+  const worker = new Worker(url, { type: "module" });
   worker.postMessage(watch.setup, [watch.setup.probe]);
   // As the page does: a failed owner thread is an owner fault.
   worker.onerror = (event: ErrorEvent) => {
@@ -339,7 +354,10 @@ function kernelPort(kernel: OwnerHarnessKernel, ports: MessagePort[]): MessagePo
  */
 export function createOwnerCommits(
   root: WorkerProcessTransport,
-  options: Pick<OwnerHarnessOptions, "thread" | "hangCap" | "holdUntilProbe"> = {},
+  options: Pick<
+    OwnerHarnessOptions,
+    "thread" | "hangCap" | "holdUntilProbe" | "ownerModule" | "ownerWorker"
+  > = {},
 ): OwnerHarness {
   const broker = {
     admitSpawned: () => Promise.reject(new Error("this test has no page admission")),

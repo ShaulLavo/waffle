@@ -1,5 +1,6 @@
 import { wakeDirectory } from "../../proc/directory.ts";
-import { OWNER_PROGRESS, writeRecord, type OwnerWatchMessage } from "../owner-watch.ts";
+import { writeRecord } from "../owner-record.ts";
+import { OWNER_PROGRESS, type OwnerWatchMessage } from "../owner-watch.ts";
 
 /**
  * The owner harness watchdog, on a thread of its own. A blocking spawn parks the test thread in
@@ -111,8 +112,9 @@ async function fire(watch: Watch, lane: Lane, now: number): Promise<void> {
     `owner thread answered a probe within ${PROBE_MS / 1000} s: ${answered ? "yes" : "no"}.`,
   ].join(" ");
   writeRecord(watch.record, record);
+  // The fault is the whole owner's: every guest of this harness, in any directory, sees it.
   Atomics.store(new Int32Array(watch.fault), 0, 1);
-  wakeDirectory(lane.directory);
+  for (const each of new Set(watch.lanes.map((watched) => watched.directory))) wakeDirectory(each);
 }
 
 /** Whether the owner's event loop still runs: it answers on its own probe port. */

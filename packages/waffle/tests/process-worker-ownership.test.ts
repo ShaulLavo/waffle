@@ -74,7 +74,17 @@ const { ProcessErrno, ProcessError } = isolated.load<typeof import("../proc/type
 
 const cleanups: (() => void)[] = [];
 afterEach(() => {
-  while (cleanups.length) cleanups.pop()!();
+  // Every cleanup runs; one that throws (the owner harness reports a hang) must not skip the rest.
+  const failures: unknown[] = [];
+  while (cleanups.length) {
+    try {
+      cleanups.pop()!();
+    } catch (error) {
+      failures.push(error);
+    }
+  }
+  if (failures.length === 1) throw failures[0];
+  if (failures.length) throw new AggregateError(failures, "cleanup failed");
 });
 const emptyModule = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
 

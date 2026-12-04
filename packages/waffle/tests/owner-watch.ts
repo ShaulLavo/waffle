@@ -1,4 +1,6 @@
+import { waitAsync } from "../memory/wait-async.js";
 import { wakeDirectory } from "../proc/directory.js";
+import { failStart, OWNER_START, publishOnce, readRecord } from "./owner-record.js";
 import type { OwnerSpawnStep } from "../proc/owner/spawn.js";
 
 /**
@@ -54,6 +56,10 @@ export interface OwnerWatchSetup {
   /** Where the owner thread writes an error that escaped it, before it faults the harness. */
   readonly diagnostic: SharedArrayBuffer;
   readonly probe: MessagePort;
+  /** The owner thread's start: see `OWNER_START`. */
+  readonly ready: SharedArrayBuffer;
+  /** The owner service module the thread's bootstrap loads. */
+  readonly module: string;
   /** Test hook: hold each committed spawn until the watchdog probes the owner. */
   readonly holdUntilProbe: boolean;
 }
@@ -61,7 +67,11 @@ export interface OwnerWatchSetup {
 export interface OwnerWatchOptions {
   readonly deadline?: number;
   readonly holdUntilProbe?: boolean;
+  /** The owner service module; tests of a failed start substitute one. */
+  readonly module?: URL;
 }
+
+const SERVICE = new URL("./fixtures/owner-harness-service.ts", import.meta.url);
 
 /** One watchdog thread for the open watches of a test file; it ends with the last one. */
 let watchdog: Worker | undefined;
@@ -81,8 +91,18 @@ export interface OwnerWatch {
   record(): string | undefined;
   /** The error that escaped the owner thread, if one did. */
   ownerError(): string | undefined;
-  /** Publish an owner failure seen from outside its thread, such as the Worker's error event. */
+  /**
+   * An owner failure seen from outside its thread, such as the Worker's error event: published,
+   * and a start still pending fails with it.
+   */
   ownerFailed(error: string): void;
+  /**
+   * Block until the owner thread started, at most `cap` ms, before a guest may block on it.
+   * Throws the start failure, or that the start did not finish.
+   */
+  awaitStart(cap: number): void;
+  /** Resolves once the owner thread started; rejects with its start failure, or after `cap` ms. */
+  started(cap: number): Promise<void>;
   close(): void;
 }
 
@@ -94,6 +114,10 @@ export function watchOwner(fault: SharedArrayBuffer, options: OwnerWatchOptions 
   const progress = new SharedArrayBuffer(PROGRESS_BYTES);
   const record = new SharedArrayBuffer(RECORD_BYTES);
   const diagnostic = new SharedArrayBuffer(RECORD_BYTES);
+  const ready = new SharedArrayBuffer(4);
+  const start = new Int32Array(ready);
+  const failure = (cap: number) =>
+    new Error(readRecord(diagnostic) ?? `owner thread did not start within ${cap / 1000} s`);
   const { port1, port2 } = new MessageChannel();
   const watch: OwnerWatchMessage = {
     type: "watch",
@@ -113,6 +137,8 @@ export function watchOwner(fault: SharedArrayBuffer, options: OwnerWatchOptions 
       progress,
       diagnostic,
       probe: port2,
+      ready,
+      module: (options.module ?? SERVICE).href,
       holdUntilProbe: options.holdUntilProbe ?? false,
     },
     lane(lane, directory, label) {
@@ -120,7 +146,18 @@ export function watchOwner(fault: SharedArrayBuffer, options: OwnerWatchOptions 
     },
     record: () => readRecord(record),
     ownerError: () => readRecord(diagnostic),
-    ownerFailed: (error) => publishOnce(diagnostic, error),
+    ownerFailed(error) {
+      if (Atomics.load(start, 0) === OWNER_START.PENDING) failStart(ready, diagnostic, error);
+      else publishOnce(diagnostic, error);
+    },
+    awaitStart(cap) {
+      Atomics.wait(start, 0, OWNER_START.PENDING, cap);
+      if (Atomics.load(start, 0) !== OWNER_START.READY) throw failure(cap);
+    },
+    async started(cap) {
+      await waitAsync(start, 0, OWNER_START.PENDING, cap).value;
+      if (Atomics.load(start, 0) !== OWNER_START.READY) throw failure(cap);
+    },
     close() {
       if (!open) return;
       open = false;
@@ -141,24 +178,6 @@ function startWatchdog(): Worker {
   // Bun's Worker: an idle watchdog never keeps the test process alive.
   (worker as Worker & { unref(): void }).unref();
   return worker;
-}
-
-/** Text in a shared record: an Int32 byte length, then UTF-8. The length is published last. */
-export function writeRecord(record: SharedArrayBuffer, text: string): void {
-  const bytes = new TextEncoder().encode(text).slice(0, record.byteLength - 4);
-  new Uint8Array(record, 4).set(bytes);
-  Atomics.store(new Int32Array(record, 0, 1), 0, bytes.length);
-}
-
-/** The first failure is the cause; later ones follow from it. */
-function publishOnce(record: SharedArrayBuffer, text: string): void {
-  if (!readRecord(record)) writeRecord(record, text);
-}
-
-function readRecord(record: SharedArrayBuffer): string | undefined {
-  const length = Atomics.load(new Int32Array(record, 0, 1), 0);
-  if (!length) return undefined;
-  return new TextDecoder().decode(new Uint8Array(record, 4, length).slice());
 }
 
 /** Owner-thread side: count progress and turn an escaped error into an owner fault. */
@@ -190,6 +209,13 @@ export class OwnerProgress {
   /** Directories whose waiters must see a fault. */
   directory(directory: SharedArrayBuffer): void {
     this.directories.add(directory);
+  }
+
+  /** The service is up: release whoever waits for the owner thread's start. */
+  started(): void {
+    const cell = new Int32Array(this.setup.ready);
+    Atomics.store(cell, 0, OWNER_START.READY);
+    Atomics.notify(cell, 0);
   }
 
   /** An error escaped the owner: publish it for the harness's teardown, then fault. */

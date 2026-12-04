@@ -8,14 +8,15 @@
  * supervisor itself is out of scope.
  *
  * Stall: no test started or ended for `WAFFLE_TEST_STALL_SECONDS` (default 300). It prints each
- * test process's file in flight and every thread's state and native stack, stops the run, and
- * exits 1. A SIGTERM or SIGINT stops the run and exits 143 or 130. Otherwise it exits with
- * `bun test`'s code.
+ * test process's file in flight at once, then every thread's state and native stack, collected
+ * under one deadline that a signal also cuts short, and stops the run whether or not collection
+ * succeeded; it exits 1. A SIGTERM or SIGINT stops the run and exits 143 or 130. Otherwise it
+ * exits with `bun test`'s code.
  */
 import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
-import { CommandCleanupError, startOwned } from "../../scripts/owned-command.ts";
+import { CommandCleanupError, startOwned, type OwnedCommand } from "../../scripts/owned-command.ts";
 
 const PACKAGE = join(import.meta.dir, "..", "..");
 const PRELOAD = join(import.meta.dir, "progress-preload.ts");
@@ -23,6 +24,8 @@ const POLL_MS = 1000;
 /** The longest timer the runtime keeps; the run has no deadline of its own. */
 const NO_DEADLINE_MS = 2 ** 31 - 1;
 const SIGNAL_EXIT = { SIGINT: 130, SIGTERM: 143 } as const;
+/** One deadline for all stack collection; the run stops when it passes. */
+const STACKS_MS = 60_000;
 
 const stallMs = Number(process.env.WAFFLE_TEST_STALL_SECONDS ?? 300) * 1000;
 if (!(stallMs > 0)) throw new Error("WAFFLE_TEST_STALL_SECONDS must be a positive number");
@@ -42,18 +45,14 @@ const stopWith = (code: number) => {
 for (const signal of ["SIGINT", "SIGTERM"] as const)
   process.on(signal, () => stopWith(SIGNAL_EXIT[signal]));
 
-const tests = startOwned(["bun", "test", "--preload", PRELOAD].concat(Bun.argv.slice(2)), {
-  cwd: PACKAGE,
-  env: { ...process.env, WAFFLE_TEST_PROGRESS: progress },
-  output: "inherit",
-  timeoutMs: NO_DEADLINE_MS,
-  signal: stop.signal,
-});
+const tests = launch();
 let seen = 0;
+let stalled = false;
 let since = performance.now();
 const timer = setInterval(() => {
   if (stop.signal.aborted) return;
   if (!reporterAlive()) return stopWith(1);
+  if (stalled) return;
   const size = statSync(progress).size;
   const now = performance.now();
   if (size !== seen) {
@@ -62,10 +61,47 @@ const timer = setInterval(() => {
     return;
   }
   if (now - since < stallMs) return;
-  console.error(`\n${stallReport(now - since)}\n[test-stall] stopping the test run.`);
-  stopWith(1);
+  stalled = true;
+  const quiet = Math.round((now - since) / 1000);
+  console.error(
+    [`\n[test-stall] no test started or ended for ${quiet} s.`].concat(inFlight()).join("\n"),
+  );
+  void reportStacks();
 }, POLL_MS);
 process.exitCode = await settle();
+
+/** `bun test` as an owned command; scratch goes with a launch that fails. */
+function launch(): OwnedCommand {
+  try {
+    return startOwned([process.execPath, "test", "--preload", PRELOAD].concat(Bun.argv.slice(2)), {
+      cwd: PACKAGE,
+      env: { ...process.env, WAFFLE_TEST_PROGRESS: progress },
+      output: "inherit",
+      timeoutMs: NO_DEADLINE_MS,
+      signal: stop.signal,
+    });
+  } catch (error) {
+    rmSync(scratch, { recursive: true, force: true });
+    throw error;
+  }
+}
+
+/** Stacks of every test process, then stop the run, even if collecting them failed. */
+async function reportStacks(): Promise<void> {
+  const deadline = AbortSignal.any([stop.signal, AbortSignal.timeout(STACKS_MS)]);
+  try {
+    for (const pid of await processTree(tests.pid, deadline)) {
+      if (deadline.aborted) break;
+      console.error(await nativeStacks(pid, deadline));
+    }
+    if (deadline.aborted) console.error("[test-stall] stack collection was cut short.");
+  } catch (error) {
+    console.error(`[test-stall] stack collection failed: ${String(error)}`);
+  } finally {
+    console.error("[test-stall] stopping the test run.");
+    stopWith(1);
+  }
+}
 
 async function settle(): Promise<number> {
   try {
@@ -97,14 +133,8 @@ function parentOf(pid: number): number {
   return Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]);
 }
 
-function stallReport(quiet: number): string {
-  return [`[test-stall] no test started or ended for ${Math.round(quiet / 1000)} s.`]
-    .concat(inFlight(progress), Array.from(processTree(tests.pid), nativeStacks))
-    .join("\n");
-}
-
 /** Each test process's last mark: a test in flight, or between tests of a file. */
-function inFlight(progress: string): string[] {
+function inFlight(): string[] {
   const last = new Map<string, { sign: string; at: number; file: string }>();
   for (const line of readFileSync(progress, "utf8").split("\n")) {
     const [sign, pid, at, ...file] = line.split(" ");
@@ -119,11 +149,21 @@ function inFlight(progress: string): string[] {
   });
 }
 
-/** `root` and its descendants, parents first. */
-function processTree(root: number): number[] {
-  const children = Bun.spawnSync(["pgrep", "-P", String(root)]).stdout.toString();
-  const pids = children.split("\n").filter(Boolean).map(Number);
-  return [root].concat(pids.flatMap(processTree));
+/** `root` and its descendants, parents first: from /proc on Linux, else from pgrep. */
+async function processTree(root: number, signal: AbortSignal): Promise<number[]> {
+  const listed =
+    process.platform === "linux"
+      ? procChildren(root)
+      : ((await capture(["pgrep", "-P", String(root)], signal)) ?? "");
+  const children = listed.split(/\s+/).filter(Boolean).map(Number);
+  const subtrees = await Promise.all(children.map((child) => processTree(child, signal)));
+  return [root].concat(subtrees.flat());
+}
+
+function procChildren(pid: number): string {
+  return procTasks(pid)
+    .map((task) => readProc(`/proc/${pid}/task/${task}/children`))
+    .join(" ");
 }
 
 /**
@@ -131,11 +171,11 @@ function processTree(root: number): number[] {
  * (with sudo where ptrace needs it) when gdb can attach. Bun's release binary is stripped, so
  * its own frames show as addresses; thread names and libc frames still tell a futex wait apart.
  */
-function nativeStacks(pid: number): string {
+async function nativeStacks(pid: number, signal: AbortSignal): Promise<string> {
   const header = `[test-stall] threads of pid ${pid}: ${commandLine(pid)}\n${procThreads(pid)}`;
   const gdb = ["gdb", "-p", String(pid), "-batch", "-ex", "thread apply all bt 30"];
   for (const command of [gdb, ["sudo", "-n"].concat(gdb)]) {
-    const stacks = run(command);
+    const stacks = await capture(command, signal);
     if (stacks?.includes("\nThread ")) return `${header}\n${withoutGdbNoise(stacks)}`;
   }
   return `${header}\n(gdb could not attach)`;
@@ -148,12 +188,22 @@ function withoutGdbNoise(stacks: string): string {
     .join("\n");
 }
 
-function run(command: string[]): string | undefined {
+/** A tool's stdout, or undefined when it is missing; killed when `signal` aborts. */
+async function capture(command: string[], signal: AbortSignal): Promise<string | undefined> {
+  if (signal.aborted) return undefined;
+  let child: Bun.Subprocess<"ignore", "pipe", "ignore">;
   try {
-    const result = Bun.spawnSync(command, { timeout: 120_000, stderr: "pipe" });
-    return result.stdout.toString();
+    child = Bun.spawn(command, { stdin: "ignore", stdout: "pipe", stderr: "ignore" });
   } catch {
     return undefined;
+  }
+  const kill = () => child.kill("SIGKILL");
+  signal.addEventListener("abort", kill, { once: true });
+  try {
+    const [output] = await Promise.all([new Response(child.stdout).text(), child.exited]);
+    return output;
+  } finally {
+    signal.removeEventListener("abort", kill);
   }
 }
 

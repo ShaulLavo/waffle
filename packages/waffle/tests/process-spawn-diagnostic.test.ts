@@ -390,11 +390,39 @@ test("broker admission failures reach a blocked guest through shared storage wit
     claimOutcome(parent.signals.outcome, { kind: "exited", code: 0 });
     expect(guest.spawn_error(0, 0, 0)).toBe(-71);
   } finally {
-    owner.dispose();
-    await broker.dispose();
-    descriptors.dispose();
+    // Every step runs; the owner's diagnostic throw must not skip the broker or descriptors.
+    await teardown([() => owner.dispose(), () => broker.dispose(), () => descriptors.dispose()]);
   }
 });
+
+test("teardown runs every step after one throws, then throws what failed", async () => {
+  const ran: string[] = [];
+  const failure = new Error("owner watchdog: hung");
+  const steps = [
+    () => {
+      ran.push("owner");
+      throw failure;
+    },
+    async () => ran.push("broker"),
+    () => ran.push("descriptors"),
+  ];
+  await expect(teardown(steps)).rejects.toBe(failure);
+  expect(ran).toEqual(["owner", "broker", "descriptors"]);
+});
+
+/** Run every step, then throw what failed. */
+async function teardown(steps: readonly (() => unknown)[]): Promise<void> {
+  const failures: unknown[] = [];
+  for (const step of steps) {
+    try {
+      await step();
+    } catch (error) {
+      failures.push(error);
+    }
+  }
+  if (failures.length === 1) throw failures[0];
+  if (failures.length) throw new AggregateError(failures, "teardown failed");
+}
 
 const testFilesystems: TestVfs[] = [];
 function testFilesystem(): TestVfs {

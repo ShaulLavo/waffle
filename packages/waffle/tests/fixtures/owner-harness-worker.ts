@@ -1,62 +1,47 @@
-import {
-  ProcessOwnerService,
-  type OwnerControlMessage,
-  type OwnerPageMessage,
-} from "../../proc/owner/service.ts";
-import { OWNER_PROGRESS, OwnerProgress, type OwnerWatchSetup } from "../owner-watch.ts";
+import { describeFailure, failStart } from "../owner-record.ts";
+import type { OwnerControlMessage } from "../../proc/owner/service.ts";
+import type { OwnerWatchSetup } from "../owner-watch.ts";
 
 /**
- * The production process owner on its own thread, for tests whose guest client spawns with the
- * blocking `spawn`. An `echo` returns after every launch the owner already posted, because each
- * spawn without a kernel call finishes within the turn that claimed it. The harness's `watch`
- * message comes first: it starts the service and lets this thread count its progress for the
- * harness watchdog.
+ * The bootstrap of the harness's owner thread, for tests whose guest client spawns with the
+ * blocking `spawn`. It imports nothing that can fail to load: once the harness's `watch` setup
+ * arrives it loads the owner service (`owner-harness-service.ts`), and a failure to load or
+ * start it is written to the shared diagnostic and marks the start failed. The harness waits
+ * for that start before a guest may block on the owner, so a failed start throws its own error
+ * instead of leaving the guest parked. Messages that arrive meanwhile wait for the service.
+ *
+ * An `echo` returns after every launch the owner already posted, because each spawn without a
+ * kernel call finishes within the turn that claimed it.
  */
 declare const self: Worker;
-let progress: OwnerProgress | undefined;
-let service: ProcessOwnerService | undefined;
-const page = {
-  postMessage(message: OwnerPageMessage) {
-    self.postMessage(message);
-    // The page faults the owner on this message; here it shares a thread with blocked guests.
-    if (message.type === "fault") progress?.escaped(`owner faulted: ${message.message}`);
-  },
-};
-self.addEventListener("error", (event: ErrorEvent) =>
-  progress?.escaped(describe(event.error ?? event.message)),
-);
-self.addEventListener("unhandledrejection", (event: Event) =>
-  progress?.escaped(describe((event as PromiseRejectionEvent).reason)),
-);
+type HarnessMessage = OwnerControlMessage | OwnerWatchSetup | { type: "echo"; id: number };
+
+let handle: ((message: OwnerControlMessage) => void) | undefined;
+const waiting: HarnessMessage[] = [];
 self.onmessage = (event: MessageEvent) => {
-  const message = event.data as
-    | OwnerControlMessage
-    | OwnerWatchSetup
-    | { type: "echo"; id: number };
-  if (message.type === "echo") {
-    self.postMessage(message);
-    return;
-  }
+  const message = event.data as HarnessMessage;
   if (message.type === "watch") {
-    progress = new OwnerProgress(message);
-    service = new ProcessOwnerService(page, progress.barrier());
+    void start(message);
     return;
   }
-  observe(message);
-  service!.handle(message);
+  if (handle) dispatch(handle, message);
+  else waiting.push(message);
 };
 
-function observe(message: OwnerControlMessage): void {
-  if (!progress) return;
-  const watched = progress;
-  if (message.type === "root") watched.directory(message.directory);
-  if (message.type !== "image") return;
-  watched.count(OWNER_PROGRESS.IMAGES);
-  watched.directory(message.directory);
-  message.port?.addEventListener("message", () => watched.count(OWNER_PROGRESS.DELIVERED));
+async function start(setup: OwnerWatchSetup): Promise<void> {
+  let serve: (message: OwnerControlMessage) => void;
+  try {
+    const module = (await import(setup.module)) as typeof import("./owner-harness-service.ts");
+    serve = module.serveOwner(setup);
+  } catch (error) {
+    failStart(setup.ready, setup.diagnostic, describeFailure(error));
+    return;
+  }
+  handle = serve;
+  for (const message of waiting.splice(0)) dispatch(serve, message);
 }
 
-function describe(error: unknown): string {
-  if (error instanceof Error) return `uncaught owner error: ${error.stack ?? error.message}`;
-  return `uncaught owner error: ${String(error)}`;
+function dispatch(serve: (message: OwnerControlMessage) => void, message: HarnessMessage): void {
+  if (message.type === "echo") self.postMessage(message);
+  else if (message.type !== "watch") serve(message);
 }
