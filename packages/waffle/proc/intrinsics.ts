@@ -29,6 +29,9 @@ export {
 } from "./intrinsics/core.ts";
 export {
   MessageChannelConstructor,
+  cloneStructured,
+  postPortMessage,
+  closePort,
   atomicsOr,
   atomicsWaitAsync,
   atomicsWaitAsyncFor,

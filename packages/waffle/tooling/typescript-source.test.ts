@@ -69,6 +69,11 @@ const example = "new MessageChannel()";`;
   expect(
     liveTransportConstructorLines(source, "packages/waffle/vfs/worker/kernel-worker.ts"),
   ).toEqual([]);
+  const jsx = "const host = <Widget channel={new MessageChannel()} />;";
+  expect(liveTransportConstructorLines(jsx, "packages/waffle/browser/host.tsx")).toEqual([1]);
+  expect(liveTransportConstructorLines(source, "packages/waffle/browser/host.test.tsx")).toEqual(
+    [],
+  );
   expect(liveTransportConstructorLines(source, "packages/waffle/tests/host.ts")).toEqual([]);
 });
 

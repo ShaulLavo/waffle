@@ -1,12 +1,5 @@
 import { createRuntime, type Runtime } from "../runtime.js";
-import { BrowserProcessBroker } from "../browser/process-broker.js";
 import type { ProcessFilesystem } from "../browser/process-broker/contracts.js";
-import { createNotificationBridge } from "../browser/notification-relay.js";
-import { createPreview1Network } from "../browser/preview1-network.js";
-import { yieldTask } from "../browser/yield-task.js";
-import { GroupOp, PAGE_BYTES } from "../group/protocol.js";
-import { MemoryGroups } from "../group/state.js";
-import { broadcastCoordination } from "../vfs/ownership/takeover.js";
 import { connectRuntimeView } from "../vfs/public/view.js";
 import { createProcessVfsIdentity, type VfsIdentity } from "../vfs/runtime-bridge.js";
 import { poisonMessageChannel } from "./fixtures/poison-message-channel.js";
@@ -87,6 +80,7 @@ async function runtimeView(runtime: Runtime): Promise<void> {
 }
 
 async function notificationRoundTrip(): Promise<void> {
+  const { createNotificationBridge } = await import("../browser/notification-relay.js");
   const bridge = createNotificationBridge("/notification-worker.js");
   try {
     const { port } = bridge.connection;
@@ -101,6 +95,7 @@ async function notificationRoundTrip(): Promise<void> {
 }
 
 async function listenRoundTrip(runtime: Runtime): Promise<void> {
+  const { createPreview1Network } = await import("../browser/preview1-network.js");
   const launch = await createPreview1Network(runtime, {
     sockets: [{ fd: 3, socket: { listen: { host: "127.0.0.1", port: 0 } } }],
   });
@@ -123,6 +118,8 @@ async function listenRoundTrip(runtime: Runtime): Promise<void> {
 }
 
 async function groupRoundTrip(): Promise<void> {
+  const { MemoryGroups } = await import("../group/state.js");
+  const { GroupOp, PAGE_BYTES } = await import("../group/protocol.js");
   const groups = new MemoryGroups({ maximumPages: 4 });
   const member = groups.admit(1, "conformance", "new");
   let port: MessagePort | undefined;
@@ -137,7 +134,7 @@ async function groupRoundTrip(): Promise<void> {
   }
 }
 
-function workspaceCoordination(): void {
+async function workspaceCoordination(): Promise<void> {
   const NativeChannel = globalThis.BroadcastChannel;
   Reflect.set(
     globalThis,
@@ -149,6 +146,7 @@ function workspaceCoordination(): void {
     },
   );
   try {
+    const { broadcastCoordination } = await import("../vfs/ownership/takeover.js");
     const channel = broadcastCoordination(`waffle-conformance-${crypto.randomUUID()}`);
     check(channel, "missing workspace coordination channel");
     channel.close();
@@ -162,7 +160,8 @@ export async function hostTransportUsesNativeChannels(): Promise<void> {
   let filesystemTransport: ProcessFilesystem | undefined;
   const runtime = createRuntime({
     workers: { fs: "/fs-worker.js" },
-    processHost(options) {
+    async processHost(options) {
+      const { BrowserProcessBroker } = await import("../browser/process-broker.js");
       filesystemTransport = options.filesystem;
       return new BrowserProcessBroker(options);
     },
@@ -174,11 +173,12 @@ export async function hostTransportUsesNativeChannels(): Promise<void> {
     check(filesystemTransport, "runtime did not start its filesystem transport");
     await filesystemLanes(runtime, filesystemTransport);
     await runtimeView(runtime);
+    const { yieldTask } = await import("../browser/yield-task.js");
     await yieldTask();
     await notificationRoundTrip();
     await listenRoundTrip(runtime);
     await groupRoundTrip();
-    workspaceCoordination();
+    await workspaceCoordination();
     const display = await runtime.display();
     const grant = display.grant({ surfaces: [], gpu: false });
     grant.connection.port.close();
