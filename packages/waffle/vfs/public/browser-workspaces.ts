@@ -1,4 +1,4 @@
-import { DiskfsDriver } from "../diskfs/engine.js";
+import type { DiskfsDriver } from "../diskfs/engine.js";
 import {
   WORKSPACE_CATALOG_NAME,
   WORKSPACE_CATALOG_STORE,
@@ -22,7 +22,6 @@ import {
   consentToRelease,
   releaseTimeout,
 } from "../ownership/takeover.js";
-import { DEFAULT_GUEST_GID, DEFAULT_GUEST_UID } from "../types.js";
 import type {
   WorkspaceId,
   WorkspaceInfo,
@@ -146,31 +145,6 @@ function probeWorkspaceFree(id: WorkspaceId): Promise<void> {
   );
 }
 
-async function openDriver(
-  id: WorkspaceId,
-  options: { readonly create: boolean; readonly readOnly: boolean; readonly wait: boolean },
-): Promise<DiskfsDriver> {
-  const { IndexedDbExtentDisk } = await import("../diskfs/idb-disk.js");
-  const disk = await IndexedDbExtentDisk.open({
-    workspaceId: id,
-    create: options.create,
-    readOnly: options.readOnly,
-    onBusy: options.wait ? "wait" : "error",
-  });
-  try {
-    return await DiskfsDriver.open(disk, {
-      volumeId: id,
-      readOnly: options.readOnly,
-      formatIfEmpty: options.create,
-      uid: DEFAULT_GUEST_UID,
-      gid: DEFAULT_GUEST_GID,
-    });
-  } catch (error) {
-    await disk.close();
-    throw error;
-  }
-}
-
 /** `row`'s workspace after `change`, for a published row; anything else fails ENOENT. */
 function changedInfo(
   id: WorkspaceId,
@@ -260,7 +234,13 @@ function createCatalog(deleteTimeoutMs: number): WorkspaceCatalogStore & {
     };
     await put({ info, state: "draft" });
     try {
-      await (await openDriver(info.id, { create: true, readOnly: false, wait: false })).release();
+      const { openWorkspaceDisk } = await import("./browser-workspace-disk.js");
+      const driver = await openWorkspaceDisk(info.id, {
+        create: true,
+        readOnly: false,
+        wait: false,
+      });
+      await driver.release();
     } catch (error) {
       await deleteDraftRecord(info.id).catch(() => undefined);
       throw error;
@@ -379,7 +359,8 @@ export function createBrowserWorkspacesApi(options: BrowserWorkspacesOptions = {
 
   const leaseProvider: VolumeLeaseProvider = {
     async acquire(id, { tryOnly, readOnly }) {
-      const driver = await openDriver(id, { create: false, readOnly, wait: !tryOnly });
+      const { openWorkspaceDisk } = await import("./browser-workspace-disk.js");
+      const driver = await openWorkspaceDisk(id, { create: false, readOnly, wait: !tryOnly });
       leased.set(id, driver);
       return {
         volumeId: id,
