@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 // Group 7 bench: drives the selected server through the launcher and measures throughput, server
 // CPU per GiB, sequential open latency and an open burst. The server, every target and every
 // client run in separate processes (bench/endpoint.ts), so each one's CPU is measured apart.
@@ -38,7 +39,7 @@ import { perStreamBytes, workload } from "./workload.ts";
 import { describe } from "../support/describe.ts";
 
 const HOST = "bench.conformance.test";
-const ENDPOINT = new URL("./endpoint.ts", import.meta.url).pathname;
+const ENDPOINT = fileURLToPath(new URL("./endpoint.ts", import.meta.url));
 const argv = process.argv.slice(2);
 const output = argv.includes("--output") ? argv[argv.indexOf("--output") + 1] : undefined;
 const requested = workload(argv);

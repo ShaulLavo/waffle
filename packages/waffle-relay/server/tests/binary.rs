@@ -331,6 +331,38 @@ fn config_errors_exit_before_binding() {
 }
 
 #[test]
+fn webtransport_session_idle_config_is_validated_and_logged() {
+    let scratch = Scratch::new("session-idle-config");
+    let mut config = base_config(&scratch);
+    config["tcp"]["webtransport"] = json!({ "bind": { "host": "127.0.0.1", "port": 0 } });
+    let path = scratch.config(&config);
+    check_session_idle_budget(&path, 30_000);
+
+    config["tcp"]["webtransport"]["sessionIdleTimeoutMs"] = json!(2000);
+    let path = scratch.config(&config);
+    check_session_idle_budget(&path, 2000);
+
+    for invalid in [json!(0), json!(-1), json!(1.5), json!(2_147_483_648u32)] {
+        config["tcp"]["webtransport"]["sessionIdleTimeoutMs"] = invalid;
+        let path = scratch.config(&config);
+        let stderr = startup_failure(&mut relay(&["serve", "--config", &path], &[]));
+        assert!(
+            stderr.contains("tcp.webtransport.sessionIdleTimeoutMs must be an integer"),
+            "{stderr}"
+        );
+    }
+}
+
+fn check_session_idle_budget(path: &str, expected: u32) {
+    let mut running = Running::start(&mut relay(&["serve", "--config", path], &[]));
+    let budget = next_event(&running.lines);
+    assert_eq!(budget["event"], "budget");
+    assert_eq!(budget["sessionIdleTimeoutMs"], expected);
+    running.signal(libc::SIGTERM);
+    assert!(running.wait().success());
+}
+
+#[test]
 fn rejected_strings_and_unknown_keys_stay_out_of_stderr() {
     let scratch = Scratch::new("redaction");
     let cases: Vec<ConfigCase> = vec![

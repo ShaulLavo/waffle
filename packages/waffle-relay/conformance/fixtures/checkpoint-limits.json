@@ -1,0 +1,11 @@
+{
+  "maxConnections": 16,
+  "maxConnectionsPerSubject": 4,
+  "attemptsPerMinute": 12,
+  "maxSubjects": 128,
+  "maxOpenBytes": 8192,
+  "headerTimeoutMs": 3000,
+  "connectTimeoutMs": 5000,
+  "idleTimeoutMs": 60000,
+  "windowBytes": 65536
+}

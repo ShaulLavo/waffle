@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import { YAML } from "bun";
 import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -140,7 +141,7 @@ test("every workflow apt-get install runs right after the main-archive action", 
 });
 
 const cacheKeyName = "Resolve the Playwright browser cache key";
-const repositoryRoot = new URL("../../../", import.meta.url).pathname;
+const repositoryRoot = fileURLToPath(new URL("../../../", import.meta.url));
 
 function browserJob() {
   return record(record(record(YAML.parse(workflow)).jobs).browser);

@@ -57,7 +57,7 @@ The HTTP fetch relay remains HTTP-only. TCP is a separate opt-in capability desc
 
 `createRelayConnect({ endpoint, getToken, carriers?, webSocket?, windowBytes?, connectTimeoutMs? })` returns `{ connect, carrier, revoke, close }`. It imports no Waffle outbound connector module. Its stream shape is structurally compatible with a page-owned connector.
 
-`endpoint` is an HTTPS root URL without credentials, query or fragment. HTTP is accepted only for `localhost`, `127.0.0.1` and `[::1]`. `getToken` runs for every connect. Tokens never enter the URL or guest state. Both carrier implementations load dynamically on the first connection. The default order is `["webtransport", "websocket"]`. WebTransport selection includes authenticated discovery, a ready session and creation of a bidirectional stream. That carrier setup has a three-second deadline. An unavailable API, invalid hash, discovery failure, session failure, stream-creation failure or setup timeout can select one WebSocket attempt before the open header is submitted. That preference lasts five minutes. Submitting the open header hands the target dial to the relay. From then on only the client deadline below applies, so a target that takes longer than three seconds to accept still opens over WebTransport, and a target timeout reports `ETIMEDOUT`. A failure after header submission is final, even if no reply arrived: the client never sends a second header and never falls back to WebSocket for that connect. A later independent connect can establish a fresh session. No established byte stream is replayed.
+`endpoint` is an HTTPS root URL without credentials, query or fragment. HTTP is accepted only for `localhost`, `127.0.0.1` and `[::1]`. `getToken` runs for every connect. Tokens never enter the URL or guest state. Both carrier implementations load dynamically on the first connection. The default order is `["webtransport", "websocket"]`. WebTransport selection includes authenticated discovery, a ready session and creation of a bidirectional stream. That carrier setup has a three-second deadline. An unavailable API, invalid hash, discovery failure, session failure, stream-creation failure or setup timeout can select one WebSocket attempt before the open header is submitted. If setup fails on a reused WebTransport session, that connect falls back without starting cooldown. The client takes the old session out of selection and lets its streams drain while the next connect opens a fresh session. One retired session can drain at a time. While that slot is occupied, another session with a failed allocation stays selectable. Only a failed probe on a session created for that connect can start the five-minute WebSocket preference. Submitting the open header hands the target dial to the relay. From then on only the client deadline below applies, so a target that takes longer than three seconds to accept still opens over WebTransport, and a target timeout reports `ETIMEDOUT`. A failure after header submission is final, even if no reply arrived: the client never sends a second header and never falls back to WebSocket for that connect. A later independent connect can establish a fresh session. No established byte stream is replayed.
 
 Browsers supply Origin. Node and Bun pass `webSocket: createNodeWebSocket(origin)`, imported from `waffle-relay/node`. This adapter sets the exact page origin, disables compression and redirects, and caps messages at 64 KiB plus one type byte. A custom `webSocket` factory is a trusted host adapter, not guest input.
 
@@ -214,18 +214,22 @@ key names, so a misplaced secret is not echoed. An unknown key is reported by li
 
 **Resolution.** The Node server called `getaddrinfo`. The native server asks the system nameservers
 (or `tcp.resolver`) for A and AAAA together and reads the hosts file. It appends no search domain,
-because grant keys are exact names, and caches nothing between opens. A reply that holds only a CNAME
-is followed with a query for its target, and each family uses the addresses of its own record type
-from a NOERROR reply. "No records"
-(NXDOMAIN or NODATA) is an empty family. Any other outcome in either family (SERVFAIL, REFUSED, the
-resolver's own timeout, a malformed reply or another response code) fails the open with
+because grant keys are exact names, and caches nothing between opens. Each family uses addresses of
+its requested type owned by the final name in a NOERROR reply. The resolver follows up to eight
+CNAME hops within a reply. If a CNAME chain ends at a name with no address of the requested type,
+the resolver queries that name separately, with up to eight follow-up questions per family.
+Exceeding either limit fails resolution. "No records" (NXDOMAIN or NODATA) is an empty family.
+Any other outcome in either family (SERVFAIL, REFUSED, the resolver's own timeout, a malformed reply
+or another response code) fails the open with
 `dns-failed`, even when the other family answered, and so does an empty answer in both families.
 After the hosts file, the resolver asks the nameservers one at a time, in order. Each attempt sends
 one query to each nameserver and waits up to `timeout` for it, and moves to the next nameserver only
-after a failure: no reply in time, SERVFAIL, NOTIMP or REFUSED. NXDOMAIN is an answer. Each question,
-the name and then each CNAME target, is asked on its own: one query to one nameserver gets one
-`timeout`, which also covers the TCP retry after a truncated reply, and a question that runs out of
-it goes to the next nameserver. With the
+after a failure. On Linux, a UDP port refusal that quotes the complete outgoing DNS question
+and its destination ends that attempt immediately. Other UDP error notifications leave the
+resolver waiting for a reply within the question's timeout. NXDOMAIN is an answer.
+Each question, the name and then each CNAME target, is asked on its own. One query to one nameserver
+gets one `timeout`, which also covers the TCP retry after a truncated reply. A question that runs
+out of time goes to the next nameserver. With the
 system configuration, `timeout` (capped at 30 seconds), `attempts` (capped at 5) and `edns0` come
 from `resolv.conf`, as resolv.conf(5) defines them; `tcp.resolver` uses 5 seconds and 2 attempts. The whole resolution also
 runs under the open's `connectTimeoutMs` budget: a lookup still unfinished when the budget runs out,
@@ -264,8 +268,8 @@ close 4001; a refused upgrade (origin or limit) closes with 1000 after its reply
 [TCP tokens and issuer](#tcp-tokens-and-issuer). Without `tcp.webtransport`, discovery returns
 `{ v: 1, webtransport: null }`.
 
-**WebTransport.** With `tcp.webtransport` (the same fields as the Node CLI), a QUIC endpoint binds
-the configured UDP address before the TCP listener, and a busy port is a startup error. Without
+**WebTransport.** With `tcp.webtransport`, a QUIC endpoint binds the configured UDP address
+before the TCP listener, and a busy port is a startup error. Without
 `advertisedUrl` the URL is derived from the bound loopback address and port.
 
 - *Connections.* quinn queues at most 144 connection attempts of up to 64 KiB each. The relay takes
@@ -285,10 +289,14 @@ the configured UDP address before the TCP listener, and a busy port is a startup
   global admission when it arrives, so WebSocket and WebTransport streams share `maxConnections`. A
   stream that finds every admission taken is reset and stopped with code 3 and logged as `denied`
   with reason `limit`. Unidirectional streams are stopped with code 3; datagrams are discarded,
-  including one naming another session. After authentication a session lasts until the client
-  closes it or its connection is lost (30 seconds without an answer to the relay's keep-alives); a
-  session with no streams is not closed. Firefox 157 keeps a closed page's session open until the
-  browser exits.
+  including one naming another session. After authentication, the relay closes the session with
+  application code 2 and logs `session-idle` when no admitted bidirectional streams remain for
+  `tcp.webtransport.sessionIdleTimeoutMs`. The default is 30,000 ms to allow reuse between
+  connects. The setting accepts integers from 1 through 2,147,483,647 and applies even if the
+  per-stream `idleTimeoutMs` is 0. A new admitted stream restarts the idle period after its
+  cleanup. Once the browser reports the idle close, the client makes a new WebTransport session
+  on the next connect. QUIC still closes a connection after 30 seconds without a response to
+  keep-alives.
 - *Streams.* The open header must arrive within `headerTimeoutMs`, or the stream is reset with code
   3 (`header-timeout`). A graceful close sends the transport FIN after both logical FINs, then waits
   up to five seconds for the client's transport FIN and its acknowledgement of everything sent;
@@ -325,7 +333,8 @@ is full, events are dropped and the next line is a `log-dropped` event with the 
 after `ready` is a `budget` event: the count cap and per-unit byte figure of each phase (connection
 leases, QUIC connection leases with `tcp.webtransport`, admitted streams, DNS lookups and the log
 queue) and their sum, the application's worst
-case. Each admitted stream logs one `open` when its reply is handed to the carrier and one `close`
+case. With WebTransport enabled, the budget also includes the effective `sessionIdleTimeoutMs`.
+Each admitted stream logs one `open` when its reply is handed to the carrier and one `close`
 after cleanup, with `reason` (`fin`, `target-reset`, `idle-timeout`, `drain-expired`, `shutdown`,
 `protocol`, `header-timeout` or `carrier-loss`) and `resetCode` for 4001 to 4004. A refused open,
 including a refused upgrade, is one `denied` event with its `reason`, never a `close`. Shutdown

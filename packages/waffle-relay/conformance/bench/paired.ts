@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 // Gate B statistic (design: Gates, part B). Runs the bench for a candidate and a baseline in
 // alternating pairs (ABBA order), then an A/A session of the baseline against itself. Each row's
 // statistic is the median of per-pair ratios, oriented so above 1 means the candidate is better.
@@ -91,7 +92,7 @@ const option = (name: string) => {
 };
 const pairs = Number(option("--pairs") ?? 5);
 if (!Number.isInteger(pairs) || pairs < 5) throw new TypeError("--pairs is at least 5");
-const script = option("--bench") ?? new URL("./run.ts", import.meta.url).pathname;
+const script = option("--bench") ?? fileURLToPath(new URL("./run.ts", import.meta.url));
 /** What every report must state it ran. */
 const requested = workload(benchArgs);
 const scenarios = requested.scenarios;

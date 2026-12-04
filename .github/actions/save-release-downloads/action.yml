@@ -6,7 +6,7 @@ runs:
     - id: inventory
       shell: bash
       run: node "$GITHUB_WORKSPACE/tools/ci-release-cache.ts" save
-    - uses: actions/cache/save@v4
+    - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
       if: steps.inventory.outputs.changed == 'true'
       with:
         path: ${{ runner.temp }}/github-release-assets

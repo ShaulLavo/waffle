@@ -1,9 +1,10 @@
+import { fileURLToPath } from "node:url";
 // Run only in the Rust producer, never package/browser jobs.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 
-const root = new URL("../", import.meta.url).pathname;
+const root = fileURLToPath(new URL("../", import.meta.url));
 const metadata: unknown = JSON.parse(
   execFileSync("cargo", ["metadata", "--locked", "--no-deps", "--format-version", "1"], {
     cwd: root,
