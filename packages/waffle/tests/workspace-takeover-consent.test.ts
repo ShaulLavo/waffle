@@ -385,18 +385,18 @@ test("a page answer that reaches the kernel after its deadline declines", async 
   ).toBeInstanceOf(TakeoverDeclinedError);
 });
 
-type AttachDiskfs = (spec: unknown, driver: DiskfsDriver) => Promise<unknown>;
+type AttachDiskfs = (spec: unknown, driver: DiskfsDriver, parsed: unknown) => Promise<unknown>;
 
 /** Pause the kernel's next diskfs attach until `resume()`. */
 function holdAttach(kernel: object) {
   const attach = Reflect.get(kernel, "attachDiskfs") as AttachDiskfs;
   const attaching = Promise.withResolvers<void>();
   const resumed = Promise.withResolvers<void>();
-  Reflect.set(kernel, "attachDiskfs", async (spec: unknown, driver: DiskfsDriver) => {
+  Reflect.set(kernel, "attachDiskfs", async (...args: Parameters<AttachDiskfs>) => {
     Reflect.deleteProperty(kernel, "attachDiskfs");
     attaching.resolve();
     await resumed.promise;
-    return attach.call(kernel, spec, driver);
+    return attach.apply(kernel, args);
   });
   cleanup.push(() => resumed.resolve());
   return { attaching: attaching.promise, resume: () => resumed.resolve() };

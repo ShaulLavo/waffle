@@ -1155,3 +1155,30 @@ test("a filesystem worker fault during a command exec's staging settles the exec
   await until(() => retirementOf(f, job) !== undefined, "source retirement");
   descriptors.dispose();
 });
+
+test("a root's lane, registry and grant handed to its embedder keep their charges through disposal", async () => {
+  const platform = declareSharedMemoryPlatform({
+    kind: "bounded",
+    budgetBytes: bytes(256 * 1024 ** 2),
+    counts: { fixedBuffer: true, sharedMemory: true, privateMemory: true },
+  });
+  // Finalization never runs, so only disposal could return a charge.
+  const reservations = new SharedMemoryLedger(platform, undefined, () => ({
+    register() {},
+  })).openRuntime(platform);
+  // The fixture adopts its root as an embedder does: a lane from `createIdentity`, a registry it
+  // reads back, and no `stop`, so the runtime cannot prove that root's Worker is gone.
+  const f = await fixture(async () => 0, reservations);
+  expect(f.broker.rootControlGrant(f.root.pid).kind).toBe("bounded");
+  await f.broker.dispose();
+  await f.fs.dispose();
+  reservations.dispose();
+  // Control buffers of any origin wait for their receipts, so only the labels are compared.
+  const kept = new Set(
+    reservations
+      .snapshot()
+      .holders.filter((holder) => holder.state === "awaiting-collection")
+      .map((holder) => holder.label),
+  );
+  expect(Array.from(kept).toSorted()).toEqual(["control", "filesystem-root", "pipe-registry"]);
+});

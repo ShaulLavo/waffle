@@ -1,5 +1,6 @@
 import { Errno, VfsErrnoError } from "../errno.js";
 import { BLOCK_SIZE } from "../types.js";
+import { readVolumeHeadInOrder } from "./volume-head.js";
 import {
   BLOCKS_PER_EXTENT,
   CorruptDiskError,
@@ -12,6 +13,17 @@ export interface ExtentWriteBatchItem {
   readonly bytes: Uint8Array;
 }
 
+/** Picks the root block from the two superblock slot images; undefined reads no root. */
+export type SelectVolumeRoot = (slot0: Uint8Array, slot1: Uint8Array) => BlockAddress | undefined;
+
+/** Both superblock slots and the root block they select, as one consistent snapshot. */
+export interface VolumeHead {
+  readonly slot0: Uint8Array;
+  readonly slot1: Uint8Array;
+  /** Present exactly when the selector returned an address. */
+  readonly root?: Uint8Array;
+}
+
 /**
  * Canonical physical disk adapter boundary shared by OPFS, IndexedDB, and fault-injection
  * test disks (Spec Section 6.1).
@@ -21,6 +33,19 @@ export interface ExtentDisk {
   readonly readOnly: boolean;
   /** True when the underlying backend experienced a fatal flush/barrier fault requiring reopen. */
   readonly faulted?: boolean;
+  /**
+   * Fence out every earlier owner before this one writes. Diskfs calls it once the superblock and
+   * root record validate, so those refusals change nothing, then reloads the volume under the
+   * fence; allocator setup and crash recovery run after it, so their refusals follow the fence.
+   * A backend whose open already excludes every other writer makes it a no-op.
+   */
+  claimOwnership(): Promise<void>;
+  /**
+   * Read both superblock slots and the root block `selectRoot` picks from them as one
+   * snapshot, so a commit by an earlier owner can never land between the reads. `selectRoot`
+   * runs synchronously; what it throws rejects the read. A missing root block is CORRUPT_DISK.
+   */
+  readVolumeHead(selectRoot: SelectVolumeRoot): Promise<VolumeHead>;
   provisionExtent(extent: number): Promise<void>;
   read(address: BlockAddress, into: Uint8Array): Promise<void>;
   readBatch?(addresses: readonly BlockAddress[]): Promise<readonly Uint8Array[]>;
@@ -30,6 +55,7 @@ export interface ExtentDisk {
   ): Promise<readonly { readonly block: number; readonly bytes: Uint8Array }[]>;
   write(address: BlockAddress, bytes: Uint8Array): Promise<void>;
   writeBatch?(items: readonly ExtentWriteBatchItem[]): Promise<void>;
+  /** Zeros only for a slot never written; a damaged slot reads as invalid non-zero bytes. */
   readMeta(slot: 0 | 1, into: Uint8Array): Promise<void>;
   publishRoot(
     expectedSequence: bigint,
@@ -173,6 +199,13 @@ export class FaultingMemoryDisk implements ExtentDisk {
     }
   }
 
+  /** Memory holds no durable state another owner could share, so there is nothing to fence. */
+  async claimOwnership(): Promise<void> {}
+
+  readVolumeHead(selectRoot: SelectVolumeRoot): Promise<VolumeHead> {
+    return readVolumeHeadInOrder(this, selectRoot);
+  }
+
   async readMeta(slot: 0 | 1, into: Uint8Array): Promise<void> {
     if (this.closed) throw new VfsErrnoError(Errno.EIO, "Disk is closed");
     if (into.byteLength !== BLOCK_SIZE) {
@@ -291,6 +324,15 @@ export class FaultingMemoryDisk implements ExtentDisk {
   /** Replace a durable meta slot directly for feature-mask / lifecycle fault tests. */
   overwriteDurableMeta(slot: 0 | 1, bytes: Uint8Array): void {
     this.durableMeta[slot] = new Uint8Array(bytes);
+  }
+
+  /** Replace a durable block directly for root-record fault tests. */
+  overwriteDurableBlock(address: BlockAddress, bytes: Uint8Array): void {
+    const blocks = this.durableExtents.get(address.extent);
+    if (!blocks?.has(address.block)) {
+      throw new Error(`No durable block at e${address.extent}:${address.block}`);
+    }
+    blocks.set(address.block, new Uint8Array(bytes));
   }
 
   /** Drop all unflushed writes and return a fresh reopenable view over the durable disk image. */

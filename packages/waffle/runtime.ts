@@ -42,7 +42,11 @@ type RuntimeNetworkOwner = Awaited<
   ReturnType<(typeof import("./browser/net/runtime.js"))["createRuntimeNetwork"]>
 >;
 
-import { SharedFilesystem, type SharedFilesystemOptions } from "./browser/shared-fs.js";
+import {
+  FilesystemStartupStopError,
+  SharedFilesystem,
+  type SharedFilesystemOptions,
+} from "./browser/shared-fs.js";
 import type {
   FilesystemRuntimeOptions,
   MountManager,
@@ -129,6 +133,7 @@ export type RuntimeFilesystem = Omit<
   | "connectObserved"
   | "connectSibling"
   | "stageSuccessor"
+  | "stopped"
   | "attachSpawned"
   | "exitSpawned"
   | "openSpawnLane"
@@ -566,6 +571,8 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
     };
     filesystem = new SharedFilesystem(settings, options.onStartupStage, reservations);
   } catch (error) {
+    // As in a failed disposal, Workers that did not stop keep the charges and this page's guard.
+    if (error instanceof FilesystemStartupStopError) throw error;
     reservations.dispose();
     restoreControlAllocator();
     if (owners[ownerKey] === token) delete owners[ownerKey];
@@ -1178,6 +1185,10 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
         await Promise.all(hooks.map(attempt));
         consumers.clear();
         await attempt(() => filesystem.dispose());
+        // Workers that did not stop may still map their lanes: keep the charges and this page's
+        // guard, so no successor starts over them. A failure after they stopped, such as the
+        // final sync, is still reported below.
+        if (!filesystem.stopped) throwFailures();
         reservations.dispose();
         restoreControlAllocator();
         adapters.clear();

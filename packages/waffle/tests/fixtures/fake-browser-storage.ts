@@ -64,7 +64,9 @@ class FakeStore {
   get(key: Key): FakeRequest {
     return this.tx.request(() => structuredClone(this.data.get(JSON.stringify(key))?.value));
   }
-  getAll(range?: FakeKeyRange): FakeRequest {
+  getAll(query?: Key | FakeKeyRange): FakeRequest {
+    const range =
+      query === undefined || query instanceof FakeKeyRange ? query : new FakeKeyRange(query, query);
     return this.tx.request(() => this.matching(range).map((entry) => structuredClone(entry.value)));
   }
   getAllKeys(range?: FakeKeyRange): FakeRequest {
@@ -217,6 +219,9 @@ export class FakeIndexedDb {
 
 export class FakeLocks {
   readonly requested: string[] = [];
+  /** Names of queued exclusive requests their signal abandoned before they were granted. */
+  readonly abandoned: string[] = [];
+  private readonly queueWatchers = new Map<string, (() => void)[]>();
   /** How many times `query()` ran. */
   queries = 0;
   private readonly queues = new Map<string, (() => void)[]>();
@@ -253,12 +258,17 @@ export class FakeLocks {
       const abandon = (): void => {
         const queue = this.queues.get(name) ?? [];
         const index = queue.indexOf(grant);
-        if (index >= 0) queue.splice(index, 1);
+        if (index >= 0) {
+          queue.splice(index, 1);
+          this.abandoned.push(name);
+        }
         reject(options.signal?.reason);
       };
       if (waiters) {
         options.signal?.addEventListener("abort", abandon, { once: true });
         waiters.push(grant);
+        for (const notify of this.queueWatchers.get(name) ?? []) notify();
+        this.queueWatchers.delete(name);
         return;
       }
       this.queues.set(name, []);
@@ -267,6 +277,13 @@ export class FakeLocks {
   }
   held(name: string): boolean {
     return this.queues.has(name);
+  }
+  /** Resolves once an exclusive request for `name` waits in its queue behind the holder. */
+  whenQueued(name: string): Promise<void> {
+    if (this.queues.get(name)?.length) return Promise.resolve();
+    const queued = Promise.withResolvers<void>();
+    this.queueWatchers.set(name, (this.queueWatchers.get(name) ?? []).concat(queued.resolve));
+    return queued.promise;
   }
   /** Like `LockManager.query`: each held lock with its mode. */
   async query(): Promise<{
