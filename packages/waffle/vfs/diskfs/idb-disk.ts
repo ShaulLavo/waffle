@@ -661,7 +661,7 @@ function readControlRecord(
   abortWith: (err: Error) => void,
   done: (stored: StoredRecord | undefined, slots: MetaRecords) => void,
 ): void {
-  const req = store.getAll(["ctrl", "epoch"], 1);
+  const req = requestControlRow(store);
   // Requests in one transaction complete in order, so the control row is in with the slots.
   readMetaRecords(store, abortWith, (slots) => {
     const stored = storedRow(req.result as unknown[]);
@@ -728,9 +728,11 @@ function claimOwnerEpoch(db: IDBDatabase, create: boolean, signal?: AbortSignal)
 /**
  * Refuse to remove a volume whose control record names a newer adapter schema: a version 1
  * build never touches it, so a compatible build can finish the removal. The caller holds the
- * workspace lock. Nothing else refuses: a missing database, store or record has nothing to
- * protect, and a malformed record is damage to a version 1 volume, which `decodeEpochControl`
- * classifies as CORRUPT_DISK, never as a newer format.
+ * workspace lock. The control record alone decides, read by the same exact-key request and
+ * decoder as `readVolumeHead`, never by the head's verdict: a newer schema over torn slots, a
+ * missing root or slotless blocks still refuses, since a newer build may read them. A missing
+ * database, store or record has nothing to protect, and a malformed record is damage to a
+ * version 1 volume, which never blocks removal.
  */
 export async function refuseNewerSchemaRemoval(dbName: string): Promise<void> {
   const db = await openDatabase(dbName, false).catch((error: unknown) => {
@@ -745,26 +747,30 @@ export async function refuseNewerSchemaRemoval(dbName: string): Promise<void> {
       "readonly",
       undefined,
       (store, setResult) => {
-        const req = store.getAll(["ctrl", "epoch"]);
-        req.onsuccess = () => {
-          const rows = req.result as unknown[];
-          setResult(rows.length > 0 ? { value: rows[0] } : undefined);
-        };
+        const req = requestControlRow(store);
+        req.onsuccess = () => setResult(storedRow(req.result as unknown[]));
       },
     );
-    if (stored) refuseNewerSchema(stored.value);
+    const newer = removalBlockingSchema(stored);
+    if (newer) throw new CorruptDiskError("UNSUPPORTED_FORMAT", newer);
   } finally {
     db.close();
   }
 }
 
-/** Rethrow only a well-formed newer schema; every other decode failure is a version 1 volume's. */
-function refuseNewerSchema(record: unknown): void {
+/** A well-formed newer schema's reason; a malformed or exhausted record is version 1 damage. */
+function removalBlockingSchema(stored: StoredRecord | undefined): string | undefined {
   try {
-    decodeEpochControl(record);
+    return newerControlSchema(stored);
   } catch (error) {
-    if (error instanceof CorruptDiskError && error.code === "UNSUPPORTED_FORMAT") throw error;
+    if (error instanceof CorruptDiskError) return undefined;
+    throw error;
   }
+}
+
+/** The control record by exact key: `getAll` returns [] when absent, unlike `get`. */
+function requestControlRow(store: IDBObjectStore): IDBRequest {
+  return store.getAll(["ctrl", "epoch"], 1);
 }
 
 /**
