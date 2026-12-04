@@ -387,6 +387,7 @@ export async function collectChild(command: string[], directory: string): Promis
   const readers: ReadableStreamDefaultReader<Uint8Array>[] = [];
   let child: Bun.Subprocess<"ignore", "pipe", "pipe"> | undefined;
   let streams: Promise<unknown> = Promise.resolve();
+  const progress: StreamProgress = { at: performance.now() };
   const failures = new Failures();
   let status = 1;
   const interrupted = Promise.withResolvers<never>();
@@ -405,8 +406,8 @@ export async function collectChild(command: string[], directory: string): Promis
     });
     readers.push(child.stdout.getReader(), child.stderr.getReader());
     streams = Promise.all([
-      collectStream(readers[0]!, journals[0]!, stdoutPath, root),
-      collectStream(readers[1]!, journals[1]!),
+      collectStream(readers[0]!, journals[0]!, progress, stdoutPath, root),
+      collectStream(readers[1]!, journals[1]!, progress),
     ]);
     void streams.catch(() => {});
     durableJSON(join(root, "collector-owner.json"), {
@@ -419,7 +420,7 @@ export async function collectChild(command: string[], directory: string): Promis
       600_000,
       "Original runner overall deadline exceeded",
     );
-    await deadline(streams, 2000, "Collector stream drain failed");
+    await drainStreams(streams, progress);
   } catch (error) {
     failures.fail(error);
   } finally {
@@ -530,9 +531,38 @@ export async function finishStreams(
   );
 }
 
+/** When either output stream last made bytes durable. */
+interface StreamProgress {
+  at: number;
+}
+
+/**
+ * Join the output streams after the child exited. A loaded host can stall the journal's fsyncs,
+ * or a writer that outlives the child can hold the pipes open for a while, so the drain waits as
+ * long as output keeps becoming durable. The idle limit catches a descendant that holds the pipes
+ * without writing, the overall cap one that never stops; both stay below the tests' caps.
+ */
+async function drainStreams(streams: Promise<unknown>, progress: StreamProgress): Promise<void> {
+  const start = performance.now();
+  progress.at = Math.max(progress.at, start);
+  let settled = false;
+  const done = streams.finally(() => {
+    settled = true;
+  });
+  done.catch(() => {});
+  while (!settled) {
+    const now = performance.now();
+    if (now - progress.at > 15_000) throw new Error("Collector stream drain failed: output idle");
+    if (now - start > 30_000) throw new Error("Collector stream drain failed: output never ended");
+    await Promise.race([done, Bun.sleep(100)]).catch(() => {});
+  }
+  await streams;
+}
+
 async function collectStream(
   reader: ReadableStreamDefaultReader<Uint8Array>,
   journal: Journal,
+  progress: StreamProgress,
   stdoutPath?: string,
   root?: string,
 ): Promise<void> {
@@ -542,6 +572,7 @@ async function collectStream(
     const { value, done } = await reader.read();
     if (done) return;
     journal.append(value);
+    progress.at = performance.now();
     if (!stdoutPath || !root || acknowledged) continue;
     prefix += Buffer.from(value).toString("utf8");
     const match = /ROOT_COLLECTION_PROBE ([a-f0-9-]+)\n/.exec(prefix);

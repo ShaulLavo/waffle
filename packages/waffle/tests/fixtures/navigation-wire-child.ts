@@ -101,6 +101,15 @@ async function runCollection(): Promise<void> {
   const primary = new Error("synthetic primary interruption");
   process.once("SIGTERM", () => interrupted.reject(primary));
   diagnostic.durableJSON(`${root}/fixture-ready.json`, { pid: process.pid });
+  // A descendant that outlives this process keeps the output pipes open without writing, as a
+  // stalled writer would, so the collector's drain outlasts the child's exit.
+  const linger = Number(process.env.ROOT_COLLECTION_LINGER_MS ?? 0);
+  if (linger > 0)
+    Bun.spawn(["sleep", String(linger / 1000)], {
+      stdin: "ignore",
+      stdout: "inherit",
+      stderr: "inherit",
+    }).unref();
   const keepAlive = setInterval(() => {}, 1000);
   try {
     if (process.env.ROOT_COLLECTION_MODE === "wait") await interrupted.promise;

@@ -336,7 +336,21 @@ async function pauseCollector(collector: number, ms: number): Promise<void> {
   }
 }
 
-async function collectorControl(interrupt: boolean, breakSink = false, pauseMs = 0): Promise<void> {
+interface CollectorControl {
+  readonly interrupt?: boolean;
+  readonly breakSink?: boolean;
+  /** Freeze the collector this long once its child exists. */
+  readonly pauseMs?: number;
+  /** Keep the child's output pipes open this long after it exits. */
+  readonly lingerMs?: number;
+}
+
+async function collectorControl({
+  interrupt = false,
+  breakSink = false,
+  pauseMs = 0,
+  lingerMs = 0,
+}: CollectorControl = {}): Promise<void> {
   const root = mkdtempSync(
     join(process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(), "waffle-root-collector-"),
   );
@@ -363,6 +377,7 @@ async function collectorControl(interrupt: boolean, breakSink = false, pauseMs =
             new URL("./process-root-navigation-diagnostic.ts", import.meta.url),
           ),
           ROOT_COLLECTION_MODE: interrupt ? "wait" : "complete",
+          ROOT_COLLECTION_LINGER_MS: String(lingerMs),
         },
         stdin: "ignore",
         stdout: "pipe",
@@ -440,22 +455,27 @@ async function stopCollector(
 
 test(
   "collector retains exact bytes, primary failure and cleanup across normal completion",
-  () => collectorControl(false),
+  () => collectorControl(),
   60_000,
 );
 test(
   "collector drains owned child cleanup after interruption and retains primary failure",
-  () => collectorControl(true),
+  () => collectorControl({ interrupt: true }),
   60_000,
 );
 test.if(process.platform === "linux")(
   "collector admission waits out a collector stalled past five seconds before its acknowledgement",
-  () => collectorControl(false, false, 6_000),
+  () => collectorControl({ pauseMs: 6_000 }),
   60_000,
 );
 test(
   "collector rejects an unwritable durable sink before spawning its fixture",
-  () => collectorControl(false, true),
+  () => collectorControl({ breakSink: true }),
+  60_000,
+);
+test.if(process.platform === "linux")(
+  "collector drains output a stalled writer holds open past the child's exit",
+  () => collectorControl({ lingerMs: 3_000 }),
   60_000,
 );
 
