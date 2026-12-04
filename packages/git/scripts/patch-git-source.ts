@@ -845,13 +845,23 @@ exports.packIndexObjects = packIndexObjects;`,
   {
     // Writing a config section did not escape its subsection, so a branch named `a"b` wrote
     // `[branch "a"b"]`, which native Git cannot parse. The reader already unescapes `\x`.
+    // Every header Waffle writes goes through \`sectionHeader\`.
     pristine: `        if (subsection != null) {
           return \`[\${section} "\${subsection}"]\`
-        }`,
-    patched: `        if (subsection != null) {
-          // Waffle: escape '"' and '\\\\' in the subsection, as native Git writes it.
-          return \`[\${section} "\${subsection.replace(/["\\\\]/g, '\\\\$&')}"]\`
-        }`,
+        }
+        return \`[\${section}]\``,
+    patched: `        return sectionHeader(section, subsection)`,
+  },
+  {
+    pristine: `const lower = text => {`,
+    patched: `// Waffle: a section header as native store_create_section writes it, escaping '"' and
+// '\\\\' in the subsection.
+const sectionHeader = (section, subsection) => {
+  if (subsection == null) return \`[\${section}]\`
+  return \`[\${section} "\${subsection.replace(/["\\\\]/g, '\\\\$&')}"]\`
+};
+
+const lower = text => {`,
   },
   {
     // The config reader dropped a variable line whose value held U+2028 or U+2029, which `.`
@@ -988,36 +998,83 @@ const VARIABLE_LINE_REGEX = /^([A-Za-z][A-Za-z0-9-]*)(?:[ \\t]*=(.*))?$/s;`,
     // The section header's comment used `.`, which stops at U+2028 and U+2029, so a header
     // such as `[checkout] # a<U+2028>b` was not a header and its variables joined the section
     // above. Native `get_base_var` ends a header at its `]`, and `parse_source` then reads the
-    // rest of the line: nothing, a comment, or one variable, as in `[remote "origin"] fetch = x`.
-    // Upstream refused such a line as a header, so the variable was lost and the ones below it
-    // joined the section above.
+    // rest of the line: nothing, a comment, another header, or one variable, as in
+    // `[remote "origin"] fetch = x` or `[core][user] name = x`. Upstream refused such a line as
+    // a header, so the variable was lost and the ones below it joined the section above.
     pristine: `const SECTION_LINE_REGEX =
   /^\\[([A-Za-z0-9-.]+)(?:[ \\t]+"((?:[^"\\\\]|\\\\.)*)")?\\][ \\t]*(?:[#;].*)?$/;`,
-    patched: `// Waffle: the header ends at \`]\`; the rest of the line, U+2028 and U+2029 included, follows.
+    patched: `// Waffle: one header, which ends at \`]\`; the rest of the line follows it.
 const SECTION_LINE_REGEX =
-  /^\\[([A-Za-z0-9-.]+)(?:[ \\t]+"((?:[^"\\\\]|\\\\.)*)")?\\][ \\t]*(.*)$/s;`,
+  /^\\[([A-Za-z0-9-.]+)(?:[ \\t]+"((?:[^"\\\\]|\\\\.)*)")?\\][ \\t]*/;`,
   },
   {
-    pristine: `    const [section, subsection] = matches.slice(1);
+    pristine: `const extractSectionLine = line => {
+  const matches = SECTION_LINE_REGEX.exec(line);
+  if (matches != null) {
+    const [section, subsection] = matches.slice(1);
     // Like canonical git, drop the backslash of an escaped character
-    return [section, subsection && subsection.replace(/\\\\(.)/g, '$1')]`,
-    patched: `    const [section, subsection, rest] = matches.slice(1);
-    // Waffle: after the header, a comment or one variable, as native parse_source reads it.
-    const ends = /^(?:[#;]|$)/.test(rest);
-    const variable = ends ? null : extractVariableLine(rest);
-    if (!ends && variable === null) return null
+    return [section, subsection && subsection.replace(/\\\\(.)/g, '$1')]
+  }
+  return null
+};`,
+    patched: `// Waffle: every header on the line, then a comment or one variable, as native
+// parse_source reads it. The last header owns the variable; the first is the one native's
+// section removal matches. Returns [section, subsection, variable, first header], the first
+// header as [section, subsection].
+const extractSectionLine = line => {
+  const headers = [];
+  let rest = line;
+  for (let matches = SECTION_LINE_REGEX.exec(rest); matches != null; ) {
     // Like canonical git, drop the backslash of an escaped character
-    return [section, subsection && subsection.replace(/\\\\(.)/g, '$1'), variable]`,
+    headers.push([matches[1], matches[2] && matches[2].replace(/\\\\(.)/g, '$1')]);
+    rest = rest.slice(matches[0].length);
+    matches = SECTION_LINE_REGEX.exec(rest);
+  }
+  if (headers.length === 0) return null
+  const ends = /^(?:[#;]|$)/.test(rest);
+  const variable = ends ? null : extractVariableLine(rest);
+  if (!ends && variable === null) return null
+  return headers[headers.length - 1].concat([variable, headers[0]])
+};`,
   },
   {
     pristine: `          if (isSection) {
             ;[section, subsection] = extractedSection;
           } else {`,
-    patched: `          if (isSection) {
+    patched: `          let head;
+          if (isSection) {
             ;[section, subsection] = extractedSection;
             // Waffle: a variable on the header's line belongs to that section.
             if (extractedSection[2]) [name, value] = extractedSection[2];
+            head = extractedSection[3];
           } else {`,
+  },
+  {
+    pristine: `          return { line, isSection, section, subsection, name, value, path }`,
+    patched: `          return { line, isSection, section, subsection, name, value, path, head }`,
+  },
+  {
+    // Removing a section dropped every entry whose own section matched. Native
+    // `repo_config_copy_or_rename_section_in_file` works by line: a line starting with `[`
+    // begins removal when its first header matches and ends it otherwise. So
+    // `[branch "side"]` followed by `[user][user] name = x` keeps the identity, and
+    // `[user][branch "side"] remote = .` is kept with the lines below it.
+    pristine: `  async deleteSection(section, subsection) {
+    this.parsedConfig = this.parsedConfig.filter(
+      config =>
+        !(config.section === section && config.subsection === subsection)
+    );
+  }`,
+    patched: `  async deleteSection(section, subsection) {
+    // Waffle: by line, from a header line whose first header matches to the next header line.
+    let removing = false;
+    this.parsedConfig = this.parsedConfig.filter(config => {
+      if (!config.isSection) return !removing
+      const [first, firstSubsection] = config.head || [config.section, config.subsection];
+      removing = first === section && firstSubsection === subsection;
+      return !removing
+    });
+  }`,
   },
   {
     // A header line that also holds a variable is one entry, so writing that variable keeps the
@@ -1063,9 +1120,10 @@ const SECTION_LINE_REGEX =
         if (!modified) {
           return line
         }
-        // Waffle: a header line that also held a variable keeps its header.
+        // Waffle: a header line that also held a variable keeps its header, written as a new
+        // section is.
         if (isSection && name != null && value != null) {
-          const header = subsection != null ? \`[\${section} "\${subsection}"]\` : \`[\${section}]\`;
+          const header = sectionHeader(section, subsection);
           return \`\${header}\\n\\t\${name} = \${serializeValue(value)}\`
         }
         if (name != null && value != null) {
@@ -1247,7 +1305,10 @@ const historyHunks: SourceHunk[] = [
   // skipped, so no lookup misses the objects it lists.
   const version = idx ? packIndexVersion(idx) : 0;
   if (version === 0) return undefined
-  if (version === 1) throw new Error(\`Waffle cannot read version 1 pack index \${filename}\`)
+  if (version === 1) {
+    const message = \`Waffle cannot read version 1 pack index \${filename}\`;
+    throw Object.assign(new Error(message), { code: 'UnsupportedPackIndex' })
+  }
   return GitPackIndex.fromIdx({ idx, getExternalRefDelta })
 }
 

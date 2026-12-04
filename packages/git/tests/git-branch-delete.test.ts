@@ -708,6 +708,64 @@ test("branch -D removes a branch section whose header line holds a variable", ()
     appendFileSync(join(dir, ".git/config"), `[branch "unmerged"] remote = .\n\tmerge = x\n`),
   ));
 
+/**
+ * Native `parse_source` reads any number of headers on a line before its one variable, and the
+ * last header owns it. Native's section removal works by line: a line starting with `[` begins
+ * removal when its first header matches, and ends it otherwise.
+ */
+for (const [label, text] of [
+  [
+    "keeps the identity two headers on the next line hold",
+    '[branch "unmerged"] remote = .\n[user][user] name = Keep\n\temail = keep@example.invalid\n',
+  ],
+  [
+    "keeps a branch section a line's second header opens",
+    '[user][branch "unmerged"] remote = .\n\tmerge = refs/heads/x\n',
+  ],
+  [
+    "removes a line whose first header is the branch's",
+    '[branch "unmerged"][user] name = Gone\n\temail = gone@example.invalid\n[core]\n',
+  ],
+] as const)
+  test(`branch -D ${label}, as native Git does`, () =>
+    compare(["branch", "-D", "unmerged"], (dir) => appendFileSync(join(dir, ".git/config"), text)));
+
+test("branch -d reads an upstream whose section a line's second header opens", () =>
+  compare(["branch", "-d", "unmerged"], (dir) => {
+    const text = '[core][branch "unmerged"] remote = .\n\tmerge = refs/heads/base\n';
+    appendFileSync(join(dir, ".git/config"), text);
+    git(dir, "branch", "base");
+    git(dir, "merge", "-q", "--ff-only", "unmerged");
+  }));
+
+/** Checkout's tracking setup rewrites a header line's variable with the header escaped. */
+test("checkout writes a header line's escaped subsection back escaped", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "waffle-git-branch-delete-"));
+  try {
+    fixture(dir);
+    git(dir, "config", "remote.origin.url", "/nonexistent");
+    git(dir, "config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*");
+    git(dir, "update-ref", 'refs/remotes/origin/topic"x', "unmerged");
+    const text = '[branch "topic\\"x"] merge = refs/heads/old\n';
+    appendFileSync(join(dir, ".git/config"), text);
+    const result = await waffleIn(dir, ["checkout", 'topic"x']);
+    assert.equal(result.status, 0, result.stderr);
+    const status = spawnSync("git", ["status", "--short"], { cwd: dir, env: environment });
+    assert.equal(status.status, 0, String(status.stderr));
+    assert.equal(git(dir, "config", 'branch.topic"x.merge'), 'refs/heads/topic"x\n');
+    assert.equal(git(dir, "config", 'branch.topic"x.remote'), "origin\n");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+/** `-D` looks the commit up only to report a non-commit, so a version 1 pack cannot stop it. */
+test("branch -D of a branch only in a version 1 pack deletes it, as native Git does", () =>
+  compare(["branch", "-D", "unmerged"], (dir) => {
+    git(dir, "-c", "pack.indexVersion=1", "repack", "-adq");
+    git(dir, "config", "core.abbrev", "40");
+  }));
+
 /** Writing a variable that shares its header's line keeps the header and replaces the value. */
 test("config replaces a variable on its section's header line and keeps the header", async () => {
   const dir = mkdtempSync(join(tmpdir(), "waffle-git-branch-delete-"));

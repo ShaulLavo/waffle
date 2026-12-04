@@ -213,12 +213,28 @@ async function checkBranchCommit(
   force: boolean,
   head?: string,
 ) {
+  if (force) {
+    await reportNonCommit(context, oid);
+    return true;
+  }
   const commit = await commitOf(context, oid);
-  if (commit === undefined) await notCommit(context, oid);
-  if (force) return true;
   if (commit !== undefined) return mergedBranch(context, name, commit, head);
+  await notCommit(context, oid);
   await refuse(context, `couldn't look up commit object for 'refs/heads/${name}'`);
   return false;
+}
+
+/**
+ * `-D`'s lookup only reports what the branch names. A version 1 pack index, which Waffle cannot
+ * read, leaves nothing to report and must not stop a deletion that needs no object.
+ */
+async function reportNonCommit(context: GitContext, oid: string) {
+  try {
+    if ((await commitOf(context, oid)) === undefined) await notCommit(context, oid);
+  } catch (error) {
+    if (!(error instanceof Error && "code" in error && error.code === "UnsupportedPackIndex"))
+      throw error;
+  }
 }
 
 /**
