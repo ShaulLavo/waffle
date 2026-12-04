@@ -4,6 +4,7 @@ import {
   isDotDot,
   joinPathComponents,
   parseBytePath,
+  parseMountPath,
   validateEntryName,
 } from "./bytes.js";
 import { DevfsDriver, type DevfsPtyHandle } from "./devfs.js";
@@ -164,8 +165,7 @@ export class VfsEngine {
   ): Promise<MountInfo> {
     return this.runSerializedMutation(async () => {
       const rawPath = encodeBytePath(options.at);
-      const parsed = parseBytePath(rawPath);
-      if (!parsed.absolute) throw new VfsErrnoError(Errno.EINVAL, "Mount path must be absolute");
+      const parsed = parseMountPath(rawPath);
       const flags: MountFlags = {
         readOnly: Boolean(options.readOnly || options.driver.readOnlyDriver),
         noexec: Boolean(options.noexec),

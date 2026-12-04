@@ -1,5 +1,5 @@
 import { decodePathBytes } from "../../core/path-bytes.js";
-import { bytesEqual, concatBytes, encodeBytePath } from "../bytes.js";
+import { bytesEqual, concatBytes, encodeBytePath, parseMountPath } from "../bytes.js";
 import { DevfsDriver } from "../devfs.js";
 import { DiskfsDriver } from "../diskfs/engine.js";
 import { workspaceDatabaseName } from "../diskfs/workspace-database.js";
@@ -664,7 +664,7 @@ export class VfsKernelWorkerHost {
     if (config.tmpfsBytes !== undefined) this.tmpfsBudget = new TmpfsBudget(config.tmpfsBytes);
     const mounts = config.mounts.length > 0 ? config.mounts : defaultMounts();
     for (const spec of mounts) {
-      if (spec.type === "diskfs") diskWorkspaceId(spec);
+      if (spec.type === "diskfs") validateDiskMount(spec);
     }
     try {
       for (const spec of mounts) {
@@ -722,7 +722,7 @@ export class VfsKernelWorkerHost {
     spec: KernelWorkerMountConfig,
     config: KernelWorkerInitConfig,
   ): Promise<MountInfo> {
-    const workspace = diskWorkspaceId(spec);
+    const workspace = validateDiskMount(spec);
     // A takeover holding mounts refuses a new one before it waits on any workspace lock.
     if (this.mountsHeld) throw new VfsErrnoError(Errno.EBUSY, "Workspaces are being handed over");
     const openSignal = this.openCancelSignal();
@@ -1646,7 +1646,8 @@ function ok(
   return { response, settle: (delivered) => (delivered ? undefined : onUndelivered()) };
 }
 
-function diskWorkspaceId(spec: KernelWorkerMountConfig): string {
+function validateDiskMount(spec: KernelWorkerMountConfig): string {
+  parseMountPath(encodeBytePath(spec.at));
   const id = spec.workspace ?? "waffle-workspace";
   if (
     id.length > MAX_WORKSPACE_ID_BYTES ||

@@ -49,6 +49,34 @@ const diskMount = (workspace: string, at = "/mnt") =>
 
 const volumeName = (id: string): string => `waffle-diskfs-${id}`;
 
+test("invalid disk mount paths fail before locking or opening storage", async () => {
+  const { idb, locks } = withBrowserStorage();
+  const { id } = await createBrowserWorkspacesApi().create({ name: "invalid mount" });
+  const runtime = memoryRuntime();
+  await runtime.filesystem.ready();
+  const opened = idb.opened.length;
+  const requested = locks.requested.length;
+  const at = new TextEncoder().encode("relative");
+  const refused = await rejection(runtime.mounts.mount({
+    at,
+    type: "diskfs",
+    workspace: id,
+  }));
+  expect(refused).toMatchObject({ errno: Errno.EINVAL });
+  expect(locks.requested.length).toBe(requested);
+  expect(idb.opened.length).toBe(opened);
+
+  const fs = new SharedFilesystem({
+    storage: "indexeddb",
+    mounts: [{ at, type: "diskfs", workspace: id }],
+    worker: () => new (kernelWorkerClass())() as unknown as Worker,
+  });
+  cleanup.push(() => fs.dispose());
+  expect(await rejection(fs.ready())).toMatchObject({ errno: Errno.EINVAL });
+  expect(locks.requested.length).toBe(requested);
+  expect(idb.opened.length).toBe(opened);
+});
+
 test("a runtime mount of a removed catalog workspace fails ENOENT and formats nothing", async () => {
   const { idb } = withBrowserStorage();
   const workspaces = createBrowserWorkspacesApi();
