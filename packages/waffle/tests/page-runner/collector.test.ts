@@ -52,7 +52,9 @@ test("inventory includes each case reported by both storage factories", () => {
   const indexeddb = storageTests(worker).map(({ label }) => label);
   const opfs = opfsStorageTests(worker).map(({ label }) => label);
   expect(indexeddb.length).toBeGreaterThan(0);
-  expect(opfs.length).toBeGreaterThan(0);
+  expect(opfs).toContain(
+    "OPFS root starts through native channels after MessageChannel is replaced",
+  );
 
   const required = listIds({ indexeddb, opfs });
   const inventory = storageInventory();

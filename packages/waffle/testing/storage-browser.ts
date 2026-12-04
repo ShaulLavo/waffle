@@ -232,6 +232,30 @@ function firstMessage<T>(channel: BroadcastChannel, ms: number): Promise<T | und
 
 const workspaceCases: readonly WorkspaceCase[] = [
   {
+    label: "root starts through native channels after MessageChannel is replaced",
+    workspaces: 1,
+    backends: ["opfs"],
+    async run(open) {
+      const native = globalThis.MessageChannel;
+      Reflect.set(
+        globalThis,
+        "MessageChannel",
+        class {
+          constructor() {
+            throw new Error("replacement MessageChannel used to start the OPFS root");
+          }
+        },
+      );
+      try {
+        const filesystem = await open(0);
+        await filesystem.writeFileDurable("/note", textEncoder.encode("native OPFS transport"));
+        check((await filesystem.readText("/note")) === "native OPFS transport", "OPFS read failed");
+      } finally {
+        globalThis.MessageChannel = native;
+      }
+    },
+  },
+  {
     label: "diskfs commit survives a full kernel Worker restart",
     workspaces: 1,
     async run(open) {
