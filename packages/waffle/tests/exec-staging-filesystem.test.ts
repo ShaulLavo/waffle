@@ -321,8 +321,8 @@ function request(executable: string, fds: ExecRequest["fds"] = []): ExecRequest 
 }
 
 /**
- * Collect until `released` holds. Lane charges and spare buffers are released by finalization,
- * which runs only after a collection finds them unreachable, so no fixed number of rounds is enough.
+ * Collect until `released` holds. A collection clears a spare buffer's `WeakRef`, and the finalization
+ * callback that follows removes a lane's ledger charge; neither happens within a fixed number of rounds.
  */
 async function collectUntil(released: () => boolean, label: string): Promise<void> {
   await until(() => {
