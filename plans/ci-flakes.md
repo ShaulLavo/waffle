@@ -558,5 +558,6 @@ Ruled out so far:
 Still open: the cause. Next time CI hangs, the failure carries the watchdog record or the
 stall report; start there. A PENDING record with no request delivered and a live owner points
 at MessagePort delivery to a freshly started owner Worker; CLAIMED points inside
-`serveSpawn`; a dead owner points at the Worker itself. If the record shows the request reached
-the owner and the lane went DONE, the client missed its wake.
+`serveSpawn`; a dead owner points at the Worker itself. A lane that went DONE never trips the
+watchdog: if the client missed its wake, the stall reporter fires instead, with the test file
+in flight and its main thread in a futex wait.
