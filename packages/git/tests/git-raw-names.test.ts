@@ -897,3 +897,79 @@ test("the pack preflight lists the pack directory once, as upstream does", async
       assert.deepEqual(result, { status: 0, stdout: "", stderr: "" });
     });
 });
+
+/**
+ * An initialized submodule at `sub` holding the untracked raw name `sub/<path>`, beside a
+ * branch `other` that adds `o`. A submodule's work tree is not the superproject's to walk.
+ */
+function submoduleFixture(path: string) {
+  return (host: string, native: Native) => {
+    const source = join(host, "../source");
+    execFileSync("git", ["init", "-q", "-b", "main", source]);
+    writeFileSync(join(source, "s"), "s\n");
+    execFileSync("git", ["-C", source, "add", "s"]);
+    execFileSync("git", ["-C", source, "commit", "-q", "-m", "s"], { env: { ...process.env, ...environment } });
+    commitBase(host, native);
+    native(["-c", "protocol.file.allow=always", "submodule", "add", "-q", source, "sub"]);
+    native(["commit", "-q", "-m", "sub"]);
+    native(["checkout", "-q", "-b", "other"]);
+    writeFileSync(join(host, "o"), "o\n");
+    native(["add", "o"]);
+    native(["commit", "-q", "-m", "other"]);
+    native(["checkout", "-q", "main"]);
+    const directory = join(host, "sub", path, "..");
+    mkdirSync(directory, { recursive: true });
+    writeHostRaw(directory, Buffer.concat([Buffer.from(path.split("/").at(-1)!), raw]), "raw\n");
+  };
+}
+
+test("checkout, merge and stash leave a submodule's work tree alone, as native Git does", async () => {
+  const name = Buffer.concat([Buffer.from("sub/nested/raw"), raw]);
+  for (const argv of [["checkout", "other"], ["merge", "other"], ["stash", "push"]])
+    for (const index of [0, 1])
+      await withNativeRepository(async (host, native) => {
+        submoduleFixture("nested/raw")(host, native);
+        if (argv[0] === "stash") writeFileSync(join(host, "base"), "changed\n");
+        const twin = `${host}-native`;
+        // Bun's cpSync cannot copy a raw name.
+        execFileSync("cp", ["-a", host, twin]);
+        try {
+          execFileSync("git", argv, {
+            cwd: twin,
+            env: { ...process.env, ...environment },
+            stdio: "pipe",
+          });
+          const label = `${index ? "bundled" : "backend"}: git ${argv.join(" ")}`;
+          const result = await hostRuns(host)[index]!(argv);
+          assert.equal(result.stderr, "", label);
+          assert.equal(result.status, 0, label);
+          const read = (cwd: string, args: readonly string[]) =>
+            execFileSync("git", args, { cwd, encoding: "utf8" });
+          for (const args of [
+            ["status", "--porcelain", "--untracked-files=all"],
+            ["for-each-ref", "--format=%(refname) %(tree)"],
+            ["symbolic-ref", "HEAD"],
+            ["ls-files", "--stage"],
+          ])
+            assert.equal(read(host, args), read(twin, args), `${label}: git ${args.join(" ")}`);
+          assert.equal(readFileSync(Buffer.concat([Buffer.from(`${host}/`), name])).toString(), "raw\n");
+        } finally {
+          rmSync(twin, { recursive: true, force: true });
+        }
+      });
+});
+
+test("a raw name at the top of a submodule's work tree is refused before any write", async () => {
+  await expectHostRefusals(
+    (host, native) => {
+      submoduleFixture("raw")(host, native);
+      writeFileSync(join(host, "base"), "changed\n");
+    },
+    "sub/raw\\xff",
+    [["stash", "push"], ["status", "--porcelain"]],
+  );
+  await expectHostRefusals(submoduleFixture("raw"), "sub/raw\\xff", [
+    ["checkout", "other"],
+    ["merge", "other"],
+  ]);
+});

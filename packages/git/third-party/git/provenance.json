@@ -23,7 +23,8 @@
       "Carry merged additions through abortMerge traversal so abort removes their worktree and index entries",
       "Decode tree and index names as strict UTF-8 and refuse other names with EILSEQ",
       "Pass EILSEQ from listing refs on instead of returning an empty list",
-      "Do not walk into untracked directories that checkout cannot change"
+      "Do not walk into untracked directories that checkout cannot change",
+      "Do not walk into a submodule's work tree during checkout"
     ],
     "licenseSha256": "b916888fb16893c3a1df138543f994b96bb6892d74b6777c3a080d9cd2520c48"
   },

@@ -150,6 +150,53 @@ function parseBuffer(buffer) {
         // New entries`,
     core: true,
   },
+  {
+    // Checkout walked into a submodule's work tree under its gitlink; status does not.
+    pristine: `  let count = 0;
+  return _walk({
+    fs,
+    cache,
+    dir,
+    gitdir,
+    trees: [restoreFromIndex ? STAGE() : TREE({ ref }), WORKDIR(), STAGE()],
+    map: async function (fullpath, [commit, workdir, stage]) {
+      if (fullpath === '.') return
+      // match against base paths
+      if (filepaths && !filepaths.some(base => worthWalking(fullpath, base))) {
+        return null
+      }
+`,
+    patched: `  let count = 0;
+  // Waffle: a gitlink's directory is a submodule's work tree, which checkout leaves alone like
+  // native Git. Analyze still emits the gitlink's own operation but does not walk under it.
+  const gitlinks = new Set();
+  return _walk({
+    fs,
+    cache,
+    dir,
+    gitdir,
+    trees: [restoreFromIndex ? STAGE() : TREE({ ref }), WORKDIR(), STAGE()],
+    iterate: (walk, children) =>
+      Promise.all(
+        [...children]
+          .filter(paths => {
+            const path = paths.find(path => path);
+            return !gitlinks.has(path.slice(0, Math.max(path.lastIndexOf('/'), 0)))
+          })
+          .map(walk)
+      ),
+    map: async function (fullpath, [commit, workdir, stage]) {
+      if (fullpath === '.') return
+      // match against base paths
+      if (filepaths && !filepaths.some(base => worthWalking(fullpath, base))) {
+        return null
+      }
+      if ((await commit?.type()) === 'commit' || (await stage?.type()) === 'commit') {
+        gitlinks.add(fullpath);
+      }
+`,
+    core: true,
+  },
 ];
 
 /** One upstream edit. `core` hunks exist only in the main entry, not in `managers`. */

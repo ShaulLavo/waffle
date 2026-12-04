@@ -2,8 +2,9 @@
  * Time `git checkout` with the bundled CLI on Bun against a repository of 2,000 tracked files
  * in 40 directories and no ignored tree: once to a branch that changes one file, once to a
  * branch that changes every file. Each run gets a fresh copy whose index stats native Git has
- * refreshed and whose files are older than the racy-index window, so the timing is a
- * steady-state checkout. Heads alternate, and the table reports the median of five runs.
+ * refreshed and whose files are older than the racy-index window. The index itself is timed
+ * twice: just written, as after any command, and aged past that window too, the steady state.
+ * Heads alternate, and the table reports the median of five runs.
  *
  *   bun scripts/bench-git-checkout.ts main=/path/to/main/git-cli.js head=dist/git-cli.js
  */
@@ -57,9 +58,16 @@ try {
   const old = Date.now() / 1000 - 60;
   for (const path of files) utimesSync(join(fixture, path), old, old);
 
-  const rows = ["| Checkout | " + heads.map(({ label }) => `${label} runs (ms) | median`).join(" | ") + " |"];
-  rows.push("| --- | " + heads.map(() => "--- | ---").join(" | ") + " |");
-  for (const branch of ["one", "all"]) {
+  const rows = [
+    "| Checkout | Index | " + heads.map(({ label }) => `${label} runs (ms) | median`).join(" | ") + " |",
+  ];
+  rows.push("| --- | --- | " + heads.map(() => "--- | ---").join(" | ") + " |");
+  for (const [branch, aged] of [
+    ["one", false],
+    ["one", true],
+    ["all", false],
+    ["all", true],
+  ] as const) {
     const times = heads.map(() => [] as number[]);
     for (let run = 0; run < RUNS; run++)
       for (const [index, { cli }] of heads.entries()) {
@@ -67,6 +75,7 @@ try {
         rmSync(copy, { recursive: true, force: true });
         cpSync(fixture, copy, { recursive: true, preserveTimestamps: true });
         execFileSync("git", ["update-index", "-q", "--refresh"], { cwd: copy, env });
+        if (aged) utimesSync(join(copy, ".git/index"), old, old);
         const start = performance.now();
         const result = spawnSync("bun", [cli, "checkout", branch], { cwd: copy, env });
         times[index]!.push(Math.round(performance.now() - start));
@@ -76,7 +85,7 @@ try {
       const median = list.toSorted((left, right) => left - right)[Math.floor(RUNS / 2)];
       return `${list.join(", ")} | ${median}`;
     });
-    rows.push(`| \`checkout ${branch}\` | ${cells.join(" | ")} |`);
+    rows.push(`| \`checkout ${branch}\` | ${aged ? "aged" : "just written"} | ${cells.join(" | ")} |`);
   }
   console.log(rows.join("\n"));
 } finally {
