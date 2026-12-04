@@ -1368,6 +1368,7 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
     ]);
     const attempts = new Map<string, number>();
     let openHandles = 0;
+    let exhaustMetaWindow = false;
     const makeHandle = () => {
       openHandles++;
       return {
@@ -1388,6 +1389,7 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
           attempts.set(fileName, (attempts.get(fileName) ?? 0) + 1);
           const nextErr = errorsByFile.get(fileName)?.shift();
           if (nextErr && fileName === "e3") setTimeout(() => (now += 30), 0);
+          if (nextErr && fileName === "meta" && exhaustMetaWindow) now += 3_000;
           if (nextErr) throw nextErr;
           return makeHandle();
         },
@@ -1451,6 +1453,20 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
 
       await io.handle({ id: 7, incarnation: 2, kind: "close" });
       expect(openHandles).toBe(0);
+
+      exhaustMetaWindow = true;
+      errorsByFile.set("meta", [lockError("InvalidStateError")]);
+      expect((await open(9, 3)).response).toMatchObject({
+        ok: false,
+        code: "EBUSY",
+        message: expect.stringMatching(/retry/i),
+      });
+      errorsByFile.set("meta", [new DOMException("Permission denied", "NotAllowedError")]);
+      expect((await open(10, 3)).response).toMatchObject({
+        ok: false,
+        code: "EIO",
+        message: "Permission denied",
+      });
     } finally {
       Object.defineProperty(globalThis, "navigator", { configurable: true, value: origNavigator });
       Object.defineProperty(globalThis, "performance", {

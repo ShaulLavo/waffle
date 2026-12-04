@@ -1,3 +1,4 @@
+import { Errno, VfsErrnoError, isVfsErrnoError } from "../errno.js";
 import { BLOCK_SIZE } from "../types.js";
 import { BLOCKS_PER_EXTENT, decodeSuperblockSlot } from "./format.js";
 
@@ -204,8 +205,12 @@ export class OpfsIoWorkerEngine {
     } catch (error) {
       const err = error as { name?: string; message?: string };
       let code = "EIO";
-      if (err?.name === "NoModificationAllowedError") code = "EBUSY";
-      else if (err?.name === "QuotaExceededError") code = "ENOSPC";
+      if (
+        (isVfsErrnoError(error) && error.errno === Errno.EBUSY) ||
+        err?.name === "NoModificationAllowedError"
+      ) {
+        code = "EBUSY";
+      } else if (err?.name === "QuotaExceededError") code = "ENOSPC";
       return {
         response: {
           id: req.id,
@@ -299,7 +304,13 @@ export class OpfsIoWorkerEngine {
     const meta = await openSyncAccessHandle(
       metaFile as OpfsSyncFileHandle,
       performance.now() + SYNC_META_HANDOFF_MS,
-    );
+    ).catch((error: unknown) => {
+      if (!isSyncHandleLockError(error)) throw error;
+      throw new VfsErrnoError(
+        Errno.EBUSY,
+        "OPFS metadata handle is busy. Retry opening the workspace.",
+      );
+    });
     this.handoffDeadline = performance.now() + SYNC_HANDLE_HANDOFF_MS;
     this.dirHandle = dir;
     this.metaHandle = meta;
