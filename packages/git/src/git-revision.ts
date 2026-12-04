@@ -9,8 +9,8 @@ import {
   workingDirectory,
   type GitContext,
 } from "./git-context";
+import { abbrevSetting, abbreviator } from "./git-abbrev";
 import { abbreviatedObject, isRefName, matchingRefs } from "./git-refs";
-import { abbreviator, defaultAbbrev } from "./git-abbrev";
 import { requireRefNames } from "./git-names";
 import type { GitFilesystem, GitInvocation } from "./git-types";
 
@@ -44,7 +44,7 @@ export async function gitRevParse(
     await output(context, locationValue(location, dir, cwd, inside));
   }
   if (query.verify && query.refs.length !== 1) return fatal(invocation, "Needed a single revision");
-  const minimum = query.short === "default" ? await defaultAbbrev(context) : query.short;
+  const minimum = query.short === "default" ? await abbrevSetting(context) : query.short;
   const abbreviate = abbreviator(context);
   for (const ref of query.refs) {
     const oid = await resolveRevision(context, ref);

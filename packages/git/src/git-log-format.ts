@@ -1,5 +1,5 @@
 import * as git from "#isomorphic-git";
-import { abbreviator, defaultAbbrev } from "./git-abbrev";
+import { abbrevSetting, abbreviator, type AbbrevLength } from "./git-abbrev";
 import { GitFailure, type GitContext } from "./git-context";
 
 /** A `--format` layout: literal byte runs and the placeholders `%H`, `%h` and `%s`. */
@@ -77,7 +77,7 @@ export async function renderLog(
 ) {
   const keys = new Set(format.parts.map((part) => (typeof part === "string" ? "" : part.key)));
   const abbreviate = keys.has("h") ? abbreviator(context) : undefined;
-  const minimum = abbreviate ? await defaultAbbrev(context) : 0;
+  const minimum: AbbrevLength = abbreviate ? await abbrevSetting(context) : 40;
   if (keys.has("s")) await requireUtf8Output(context);
   const entries: Uint8Array[] = [];
   for (const { oid } of commits) {

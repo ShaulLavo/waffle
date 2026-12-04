@@ -240,8 +240,9 @@ test("git log --format=%h reads each object directory and pack index once", asyn
   const packListings = (abbreviated.listed.get(pack) ?? 0) - (plain.listed.get(pack) ?? 0);
   assert.equal(packListings, 1, `%h listed objects/pack ${packListings} more times than %H`);
   assert.ok(abbreviated.read.size > 0, "no pack index was read");
+  // The walk and the abbreviation share upstream's pack index cache: one read in all.
   for (const [path, times] of abbreviated.read)
-    assert.equal(times - (plain.read.get(path) ?? 0), 1, `${path} was read ${times} times`);
+    assert.equal(times, 1, `${path} was read ${times} times`);
 });
 
 /** A format without `%h` makes no abbreviation lookup: no loose fan-out directory is listed. */

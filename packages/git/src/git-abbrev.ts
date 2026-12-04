@@ -1,48 +1,111 @@
-import * as git from "#isomorphic-git";
+import { packIndexObjects } from "#isomorphic-git";
 import { GitFailure, type GitContext } from "./git-context";
+import { badConfigVariable, configLines, type ConfigLine } from "./git-refs";
+
+/** An abbreviation length, or `auto` for native's length from the repository's size. */
+export type AbbrevLength = number | "auto";
 
 /**
- * The abbreviation length native `DEFAULT_ABBREV` gives: `core.abbrev`, or `no` for full object
- * IDs. Unset, native's automatic length is 7 below 16384 objects; Waffle uses 7.
+ * `core.abbrev` as native `git_default_core_config` reads it, once per assignment in file order,
+ * so an invalid one ends the command with exit 128 even when a later one is valid; the last
+ * one wins. Unset or `auto` is automatic, false or empty is a full object ID, and anything else
+ * is a config integer of at least 4. A length beyond 40 prints full object IDs.
  */
-export async function defaultAbbrev(context: GitContext): Promise<number> {
-  const value: unknown = await git.getConfig({ ...context, path: "core.abbrev" });
-  if (value === undefined) return 7;
-  if (typeof value !== "string") throw unsupportedAbbrev();
-  if (/^(?:no|false|off)$/iu.test(value)) return 40;
-  const length = /^\d+$/u.test(value) ? Number(value) : 0;
-  if (length < 4 || length > 40) throw unsupportedAbbrev();
-  return length;
+export async function abbrevSetting(context: GitContext): Promise<AbbrevLength> {
+  let setting: AbbrevLength = "auto";
+  for (const entry of await configLines(context))
+    if (isCoreAbbrev(entry)) setting = await abbrevValue(context, entry);
+  return setting;
 }
 
-function unsupportedAbbrev() {
-  return new GitFailure("Waffle supports only numeric core.abbrev (4..40) or no", 129);
+function isCoreAbbrev({ section, subsection, name }: ConfigLine) {
+  if (subsection != null) return false;
+  return section?.toLowerCase() === "core" && name?.toLowerCase() === "abbrev";
+}
+
+async function abbrevValue(context: GitContext, entry: ConfigLine): Promise<AbbrevLength> {
+  const { value, line } = entry;
+  if (typeof value !== "string")
+    return badConfigVariable(context, "core.abbrev", line, "missing value for 'core.abbrev'");
+  if (/^auto$/iu.test(value)) return "auto";
+  if (/^(?:|false|no|off)$/iu.test(value)) return 40;
+  const length = configInt(value);
+  if (length >= 4) return Math.min(length, 40);
+  return badConfigVariable(context, "core.abbrev", line, `abbrev length out of range: ${length}`);
+}
+
+/**
+ * Native `git_parse_signed` for an `int`: a C integer (`0x` hex, `0b` binary, as glibc's C23
+ * `strtoimax` reads it on the Linux build, `0` octal) and a k/m/g unit.
+ */
+const C_INTEGER = /^[\t\n\v\f\r ]*([+-]?)(0[xX][\da-fA-F]+|0[bB][01]+|0[0-7]*|[1-9]\d*)(.*)$/su;
+const UNITS = new Map([
+  ["", 1],
+  ["k", 1024],
+  ["m", 1024 ** 2],
+  ["g", 1024 ** 3],
+]);
+const INT_MAX = 2 ** 31 - 1;
+
+function configInt(text: string) {
+  const [, sign = "", digits = "", unit = ""] = C_INTEGER.exec(text) ?? [];
+  const factor = UNITS.get(unit.toLowerCase());
+  if (digits === "" || factor === undefined) throw badNumber(text, "invalid unit");
+  const base = radix(digits);
+  const magnitude = Number.parseInt(base === 2 ? digits.slice(2) : digits, base);
+  const value = magnitude * factor * (sign === "-" ? -1 : 1);
+  if (value > INT_MAX || value < -INT_MAX - 1) throw badNumber(text, "out of range");
+  return value;
+}
+
+function radix(digits: string) {
+  if (/^0[xX]/u.test(digits)) return 16;
+  if (/^0[bB]/u.test(digits)) return 2;
+  return digits.startsWith("0") ? 8 : 10;
+}
+
+function badNumber(text: string, reason: string) {
+  return new GitFailure(`bad numeric config value '${text}' for 'core.abbrev': ${reason}`, 128);
 }
 
 /** Abbreviates object IDs for one command. */
-export type Abbreviate = (oid: string, minimum: number) => Promise<string>;
+export type Abbreviate = (oid: string, length: AbbrevLength) => Promise<string>;
 
 /**
- * The shortest prefix of an object ID, at least `minimum` long, that names only that object, as
+ * The shortest prefix of an object ID, at least `length` long, that names only that object, as
  * native `repo_find_unique_abbrev` finds it. Two IDs that share four or more hexadecimal digits
  * share their first byte, so a lookup needs only the objects under that byte: one loose fan-out
  * directory and that byte's range of each pack index. Each is read once per command, and the
- * pack indexes only when the first lookup needs them. A pack whose index cannot be read is
- * skipped, as native `open_pack_index` skips it.
+ * pack indexes through upstream's cache, which object reads share. A pack whose index native
+ * refuses is skipped, and a version 1 index is refused.
  */
 export function abbreviator(context: GitContext): Abbreviate {
   const fanouts = new Map<string, Promise<readonly string[]>>();
-  let packs: Promise<readonly PackIndex[]> | undefined;
-  return async (oid, minimum) => {
+  let packs: Promise<Packs> | undefined;
+  return async (oid, length) => {
+    // A full object ID names itself, so native reads no index for it.
+    if (length !== "auto" && length >= 40) return oid;
+    packs ??= packIndexes(context);
+    const minimum = length === "auto" ? automaticLength(await packs) : length;
+    if (minimum >= 40) return oid;
     const byte = oid.slice(0, 2);
     let objects = fanouts.get(byte);
     if (!objects) {
-      packs ??= packIndexes(context);
       objects = objectsUnder(context, byte, packs);
       fanouts.set(byte, objects);
     }
     return unique(await objects, oid, minimum);
   };
+}
+
+/**
+ * Native's automatic length: half the bits of the packed object count, rounded up, and at least
+ * 7. Like native `odb_count_objects`, the count is 0 when a pack index cannot be read.
+ */
+function automaticLength(packs: Packs) {
+  const count = packs.complete ? packs.indexes.reduce((total, ids) => total + ids.length, 0) : 0;
+  const bits = Math.max(Math.floor(Math.log2(count)), 0) + 1;
+  return Math.max(Math.ceil(bits / 2), 7);
 }
 
 /** The prefix of `oid` one digit longer than it shares with either neighbour in `objects`. */
@@ -75,10 +138,11 @@ function commonPrefix(oid: string, other: string | undefined) {
 async function objectsUnder(
   context: GitContext,
   byte: string,
-  packs: Promise<readonly PackIndex[]>,
+  packs: Promise<Packs>,
 ): Promise<readonly string[]> {
-  const loose = await looseObjects(context, byte);
-  const packed = (await packs).flatMap((pack) => packRange(pack, Number.parseInt(byte, 16)));
+  // Awaited together, so a failure in either reaches the caller and neither is left unhandled.
+  const [loose, { indexes }] = await Promise.all([looseObjects(context, byte), packs]);
+  const packed = indexes.flatMap((ids) => byteRange(ids, byte));
   const sorted = loose.concat(packed).sort();
   return sorted.filter((oid, index) => oid !== sorted[index - 1]);
 }
@@ -103,74 +167,30 @@ async function list(context: GitContext, path: string): Promise<readonly string[
   }
 }
 
-interface PackIndex {
-  readonly bytes: Uint8Array;
-  readonly view: DataView;
-  /** Where the 256-entry fan-out table starts. */
-  readonly fanout: number;
-  /** Where the first object ID starts, and the distance between two. */
-  readonly first: number;
-  readonly stride: number;
+interface Packs {
+  /** Each readable pack index's sorted object IDs. */
+  readonly indexes: readonly (readonly string[])[];
+  /** Whether every pack index could be read. */
+  readonly complete: boolean;
 }
 
-async function packIndexes(context: GitContext): Promise<readonly PackIndex[]> {
+async function packIndexes(context: GitContext): Promise<Packs> {
   const directory = `${context.gitdir}/objects/pack`;
-  const names = await list(context, directory);
-  const indexes = await Promise.all(
-    names
-      .filter((name) => name.endsWith(".idx"))
-      .map((name) => readPackIndex(context, `${directory}/${name}`)),
+  const names = (await list(context, directory)).filter((name) => name.endsWith(".idx"));
+  const cache = context.cache ?? {};
+  const read = await Promise.all(
+    names.map((name) => packIndexObjects(context.fs, cache, `${directory}/${name}`)),
   );
-  return indexes.filter((index) => index !== undefined);
+  const indexes = read.filter((ids) => ids !== undefined);
+  return { indexes, complete: indexes.length === read.length };
 }
 
-async function readPackIndex(context: GitContext, path: string) {
-  const bytes = await context.fs.promises.readFile(path).catch(() => undefined);
-  if (!(bytes instanceof Uint8Array)) return undefined;
-  return parsePackIndex(bytes);
+/** The IDs in a sorted list that start with one fan-out byte. */
+function byteRange(ids: readonly string[], byte: string) {
+  return ids.slice(lowerBound(ids, byte), lowerBound(ids, nextByte(byte)));
 }
 
-const PACK_INDEX_SIGNATURE = 0xff744f63;
-
-/**
- * A version 1 or 2 pack index, checked as native `check_packed_git_idx` checks it: the version,
- * a fan-out table that never decreases, and a size that holds every entry and both checksums.
- * Anything else is unreadable.
- */
-function parsePackIndex(bytes: Uint8Array): PackIndex | undefined {
-  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const versioned = bytes.length >= 8 && view.getUint32(0) === PACK_INDEX_SIGNATURE;
-  if (versioned && view.getUint32(4) !== 2) return undefined;
-  const fanout = versioned ? 8 : 0;
-  if (bytes.length < fanout + 1024) return undefined;
-  if (!monotonic(view, fanout)) return undefined;
-  const count = view.getUint32(fanout + 1020);
-  // Version 2: names, CRCs and 4-byte offsets in separate tables; version 1: offset then name.
-  const entries = versioned ? count * 28 : count * 24;
-  if (bytes.length < fanout + 1024 + entries + 40) return undefined;
-  const first = versioned ? fanout + 1024 : fanout + 1028;
-  return { bytes, view, fanout, first, stride: versioned ? 20 : 24 };
-}
-
-function monotonic(view: DataView, fanout: number) {
-  for (let byte = 1; byte < 256; byte++)
-    if (view.getUint32(fanout + 4 * byte) < view.getUint32(fanout + 4 * (byte - 1))) return false;
-  return true;
-}
-
-function packRange(pack: PackIndex, byte: number) {
-  const start = byte === 0 ? 0 : pack.view.getUint32(pack.fanout + 4 * (byte - 1));
-  const end = pack.view.getUint32(pack.fanout + 4 * byte);
-  return Array.from({ length: end - start }, (_, entry) => {
-    const offset = pack.first + (start + entry) * pack.stride;
-    return hex(pack.bytes.subarray(offset, offset + 20));
-  });
-}
-
-const HEX = Array.from({ length: 256 }, (_, byte) => byte.toString(16).padStart(2, "0"));
-
-function hex(bytes: Uint8Array) {
-  let text = "";
-  for (const byte of bytes) text += HEX[byte];
-  return text;
+function nextByte(byte: string) {
+  const value = Number.parseInt(byte, 16) + 1;
+  return value > 255 ? "g" : value.toString(16).padStart(2, "0");
 }

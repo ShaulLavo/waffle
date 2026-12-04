@@ -810,7 +810,7 @@ exports.isReservedEntryName = isReservedEntryName;`,
     // Waffle reads packed-refs, checks ref names and edits config with the core entry's copies,
     // so the managers entry's copies, which only its GitRefManager uses, drop out of the bundle.
     pristine: `writeRef, writeTag, writeTree };`,
-    patched: `writeRef, writeTag, writeTree, GitConfigManager, checkRefnameFormat, readLooseRef, readPackedRefs };`,
+    patched: `writeRef, writeTag, writeTree, GitConfigManager, checkRefnameFormat, readLooseRef, readPackedRefs, packIndexObjects };`,
     only: ["index.js"],
   },
   {
@@ -819,7 +819,8 @@ exports.isReservedEntryName = isReservedEntryName;`,
 exports.GitConfigManager = GitConfigManager;
 exports.checkRefnameFormat = checkRefnameFormat;
 exports.readLooseRef = readLooseRef;
-exports.readPackedRefs = readPackedRefs;`,
+exports.readPackedRefs = readPackedRefs;
+exports.packIndexObjects = packIndexObjects;`,
     only: ["index.cjs"],
   },
   {
@@ -1126,7 +1127,252 @@ const racyHunks: SourceHunk[] = [
                   index.entriesMap.get(entry._fullpath)._verified = true;`,
   },
 ];
-const hunks = rawPathHunks.concat(racyHunks);
+/**
+ * Native history walks treat a commit listed in `.git/shallow` as having no parents
+ * (`register_shallow` grafts it, `shallow.c`), and skip a pack whose index cannot be read
+ * (`open_pack_index` in `packfile.c`). Upstream's `isDescendent` compared a shallow commit's
+ * recorded parents before it stopped there, so a branch past the boundary looked merged, and
+ * its prefix lookup failed on the first unreadable index.
+ */
+const historyHunks: SourceHunk[] = [
+  {
+    pristine: `    const commit = GitCommit.from(object).parse();
+    // Are any of the parents the sought-after ancestor?
+    for (const parent of commit.parent) {`,
+    patched: `    const commit = GitCommit.from(object).parse();
+    // Waffle: a shallow commit has no parents, as native's graft says.
+    if (shallows.has(oid)) continue
+    // Are any of the parents the sought-after ancestor?
+    for (const parent of commit.parent) {`,
+    core: true,
+  },
+  {
+    pristine: `  const idx = await fs.read(filename);
+  return GitPackIndex.fromIdx({ idx, getExternalRefDelta })
+}`,
+    patched: `  // Waffle: native add_packed_git takes an index only beside a regular .pack file,
+  // and open_pack_index skips a pack whose index it cannot open, whatever the error.
+  if (!(await isPackFile(fs, filename.replace(/\\.idx$/, '.pack')))) return undefined
+  const idx = await fs.read(filename).catch(() => null);
+  // Waffle: native load_idx. A pack whose index fails native's checks is skipped, as native
+  // skips it; a valid version 1 index, which upstream cannot parse, is refused rather than
+  // skipped, so no lookup misses the objects it lists.
+  const version = idx ? packIndexVersion(idx) : 0;
+  if (version === 0) return undefined
+  if (version === 1) throw new Error(\`Waffle cannot read version 1 pack index \${filename}\`)
+  return GitPackIndex.fromIdx({ idx, getExternalRefDelta })
+}
+
+// Waffle: whether a path is a regular file once links are followed, as native's stat checks.
+async function isPackFile(fs, path) {
+  try {
+    return (await fs._stat(path)).isFile()
+  } catch {
+    return false
+  }
+}
+
+// Waffle: native load_idx's checks on a pack index for SHA-1: 1 or 2 for an index it reads, 0
+// for one it refuses (too small, an unknown version, a decreasing fan-out table, a wrong size).
+function packIndexVersion(idx) {
+  const view = new DataView(idx.buffer, idx.byteOffset, idx.byteLength);
+  if (idx.byteLength < 4 * 256 + 40) return 0
+  const versioned = view.getUint32(0) === 0xff744f63;
+  if (versioned && view.getUint32(4) !== 2) return 0
+  const fanout = versioned ? 8 : 0;
+  let count = 0;
+  for (let byte = 0; byte < 256; byte++) {
+    const next = view.getUint32(fanout + 4 * byte);
+    if (next < count) return 0
+    count = next;
+  }
+  if (!versioned) return idx.byteLength === 4 * 256 + 40 + count * 24 ? 1 : 0
+  const least = 8 + 4 * 256 + 40 + count * 28;
+  const most = least + Math.max(count - 1, 0) * 8;
+  return idx.byteLength >= least && idx.byteLength <= most ? 2 : 0
+}
+
+// Waffle: the sorted object IDs a pack index lists, read through the command's pack index cache,
+// or undefined when native refuses the index.
+async function packIndexObjects(fs, cache, filename) {
+  const p = await readPackIndex({ fs: new FileSystem(fs), cache, filename });
+  return p ? p.hashes : undefined
+}`,
+  },
+  {
+    pristine: `    if (p.error) throw new InternalError(p.error)
+    // If the packfile DOES have the oid we're looking for...
+    if (p.offsets.has(oid)) {
+      // Derive the .pack path from the .idx path`,
+    patched: `    // Waffle: a pack whose index native refuses is skipped.
+    if (!p) continue
+    if (p.error) throw new InternalError(p.error)
+    // If the packfile DOES have the oid we're looking for...
+    if (p.offsets.has(oid)) {
+      // Derive the .pack path from the .idx path`,
+  },
+  {
+    pristine: `    if (p.error) throw new InternalError(p.error)
+    // If the packfile DOES have the oid we're looking for...
+    if (p.offsets.has(oid)) {
+      return true`,
+    patched: `    // Waffle: a pack whose index native refuses is skipped.
+    if (!p) continue
+    if (p.error) throw new InternalError(p.error)
+    // If the packfile DOES have the oid we're looking for...
+    if (p.offsets.has(oid)) {
+      return true`,
+    core: true,
+  },
+  {
+    pristine: `    if (p.error) throw new InternalError(p.error)
+    // Search through the list of oids in the packfile`,
+    patched: `    // Waffle: a pack whose index native refuses is skipped.
+    if (!p) continue
+    if (p.error) throw new InternalError(p.error)
+    // Search through the list of oids in the packfile`,
+    core: true,
+  },
+];
+
+/**
+ * Native `write_loose_object` (`odb/source-loose.c`, Git v2.56.0) writes a temporary file beside
+ * the object and renames it into place with `finalize_object_file` (`object-file.c`). Upstream
+ * wrote the object's own path, so a write cut short, by ENOSPC or a crash, left a truncated
+ * object that every later write took as present. Like native `create_tmpfile`
+ * (`git_mkstemps_mode`, `wrapper.c`), the temporary name is created empty and exclusively, and
+ * another is tried when it is taken, up to 16384 names, so a file another process made is never
+ * written or removed. Only then is the object written into it. A failed write or rename removes
+ * the file and reports its own error, as native `unlink_or_warn` keeps it; Waffle drops the
+ * removal's error where native prints a warning. The file is in the command's `heldFiles` from
+ * its create until the rename returns, so the CLI removes it on a signal. Native leaves a
+ * temporary object behind on a signal for `git gc` to collect; Waffle has no `git prune`.
+ * `writeBlob` passes its cache down for that set.
+ */
+const looseObjectHunks: SourceHunk[] = [
+  {
+    pristine: "async function writeObjectLoose({ fs, gitdir, object, format, oid }) {",
+    patched: "async function writeObjectLoose({ fs, gitdir, object, format, oid, cache }) {",
+  },
+  {
+    pristine: `  if (!(await fs.exists(filepath))) await fs.write(filepath, object);
+}`,
+    patched: `  if (await fs.exists(filepath)) return
+  // Waffle: write an exclusive temporary file and rename it into place, as native
+  // finalize_object_file does, so the object's path never holds a partial write.
+  const promises = fs._original_unwrapped_fs.promises ?? fs._original_unwrapped_fs;
+  const temporary = await createTemporaryObject(fs, dirname(filepath), cache);
+  try {
+    await promises.writeFile(temporary, object);
+    await promises.rename(temporary, filepath);
+  } catch (error) {
+    // The write's own error is the one to report, whatever the removal meets.
+    await promises.unlink(temporary).catch(() => {});
+    throw error
+  } finally {
+    cache?.heldFiles?.delete(temporary);
+  }
+}
+
+// Waffle: native git_mkstemps_mode creates a new name exclusively, trying up to TMP_MAX (16384)
+// names, so it never writes or removes a file it did not create.
+async function createTemporaryObject(fs, directory, cache) {
+  for (let attempt = 0; attempt < 16384; attempt++) {
+    const temporary = \`\${directory}/tmp_obj_\${Math.random().toString(36).slice(2)}\`;
+    if (!(await createExclusive(fs, directory, temporary))) continue
+    cache?.heldFiles?.add(temporary);
+    return temporary
+  }
+  throw new Error('unable to create temporary file: File exists')
+}
+
+// Waffle: create an empty file only if the name is free, and the object's fan-out directory
+// only when the create finds it missing. False when another file has the name.
+async function createExclusive(fs, directory, temporary) {
+  const promises = fs._original_unwrapped_fs.promises ?? fs._original_unwrapped_fs;
+  const create = () => promises.writeFile(temporary, new Uint8Array(), { flag: 'wx' }).then(
+    () => true,
+    error => {
+      if (error?.code === 'EEXIST') return false
+      throw error
+    },
+  );
+  try {
+    return await create()
+  } catch (error) {
+    if (error?.code !== 'ENOENT') throw error
+  }
+  await fs.mkdir(directory);
+  return create()
+}`,
+  },
+  {
+    pristine: `  oid = undefined,
+  dryRun = false,
+}) {`,
+    patched: `  oid = undefined,
+  dryRun = false,
+  cache,
+}) {`,
+  },
+  {
+    pristine: "    await writeObjectLoose({ fs, gitdir, object, format: 'deflated', oid });",
+    patched: "    await writeObjectLoose({ fs, gitdir, object, format: 'deflated', oid, cache });",
+  },
+  {
+    pristine: `async function writeBlob({ fs, dir, gitdir = join(dir, '.git'), blob }) {`,
+    patched: `async function writeBlob({ fs, dir, gitdir = join(dir, '.git'), blob, cache }) {`,
+    core: true,
+  },
+  {
+    pristine: `      type: 'blob',
+      object: blob,
+      format: 'content',
+    })`,
+    patched: `      type: 'blob',
+      object: blob,
+      format: 'content',
+      cache,
+    })`,
+    core: true,
+  },
+];
+
+/**
+ * A read commit keeps its object's bytes, so `log --format` prints a subject from the bytes the
+ * walk already read, as native does from its commit buffer, instead of reading the commit again.
+ * `resolveCommit` and `_readCommit` ship in the managers entry too, so both entries get them.
+ */
+const commitBytesHunks: SourceHunk[] = [
+  {
+    pristine: `  return { commit: GitCommit.from(object), oid }
+}`,
+    patched: `  // Waffle: the object's own bytes, which the parsed commit decodes as UTF-8.
+  return { commit: GitCommit.from(object), oid, object }
+}`,
+  },
+  {
+    pristine: `  const { commit, oid: commitOid } = await resolveCommit({
+    fs,
+    cache,
+    gitdir,
+    oid,
+  });
+  const result = {
+    oid: commitOid,`,
+    patched: `  const { commit, oid: commitOid, object } = await resolveCommit({
+    fs,
+    cache,
+    gitdir,
+    oid,
+  });
+  const result = {
+    oid: commitOid,
+    // Waffle: the commit object's bytes.
+    bytes: object,`,
+  },
+];
+const hunks = rawPathHunks.concat(racyHunks, historyHunks, looseObjectHunks, commitBytesHunks);
 
 /** How often a hunk's pristine text appears in a file: once where it applies, else never. */
 function hunkCount(file: string, hunk: SourceHunk) {

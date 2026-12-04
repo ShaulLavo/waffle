@@ -1,6 +1,12 @@
 /// <reference path="./isomorphic-git-patched.d.ts" />
 import * as git from "#isomorphic-git";
-import { checkRefnameFormat, readLooseRef, readPackedRefs, type PackedRefs } from "#isomorphic-git";
+import {
+  checkRefnameFormat,
+  GitConfigManager,
+  readLooseRef,
+  readPackedRefs,
+  type PackedRefs,
+} from "#isomorphic-git";
 import { GitShallowManager } from "#isomorphic-git/managers";
 import { FileSystem } from "#isomorphic-git/models";
 import { GitFailure, type GitContext } from "./git-context";
@@ -62,18 +68,56 @@ export async function exactRef(context: GitContext, ref: string) {
   return isRefName(ref) ? readRef(context, await packedRefs(context), ref, 0) : undefined;
 }
 
+/** How one ref is stored: a symbolic ref's target, whatever it names, or an object ID. */
+export type StoredRef = { readonly target: string } | { readonly oid: string };
+
 /**
  * How `ref` itself is stored, read as native `refs_resolve_ref_unsafe` reads it with
- * `RESOLVE_REF_NO_RECURSE`: "symbolic" for a loose `ref:` file, whatever its target,
- * "direct" for an object ID, loose or packed, and undefined when there is no such ref or its
- * loose file holds neither.
+ * `RESOLVE_REF_NO_RECURSE`: a loose `ref:` file's target, or an object ID, loose or packed.
+ * Undefined when there is no such ref or its loose file holds neither.
  */
-export async function ownRef(context: GitContext, ref: string) {
+export async function storedRef(context: GitContext, ref: string): Promise<StoredRef | undefined> {
   if (!isRefName(ref)) return undefined;
-  const loose = await looseRef(context, ref);
-  if (loose === undefined) return (await packedRefs(context)).has(ref) ? "direct" : undefined;
-  if (loose.startsWith("ref:")) return "symbolic";
-  return LOOSE_OID.test(loose) ? "direct" : undefined;
+  const value = await rawRef(context, ref);
+  return value === undefined ? undefined : parseStored(value);
+}
+
+/**
+ * Where a ref's symbolic chain ends, as native `refs_resolve_ref_unsafe` follows it: the last
+ * name, with its object ID when that ref exists. Undefined past native's depth limit, at a
+ * target that is not a ref name, or at a loose file that is not a ref.
+ */
+export async function followRef(
+  context: GitContext,
+  ref: string,
+): Promise<{ readonly ref: string; readonly oid?: string } | undefined> {
+  let name = ref;
+  for (let depth = 0; depth < SYMREF_DEPTH; depth++) {
+    if (!isRefName(name)) return undefined;
+    const value = await rawRef(context, name);
+    if (value === undefined) return { ref: name };
+    const stored = parseStored(value);
+    if (stored === undefined) return undefined;
+    if ("oid" in stored) return { ref: name, oid: stored.oid };
+    name = stored.target;
+  }
+  return undefined;
+}
+
+/** A ref's stored value, loose before packed. */
+async function rawRef(context: GitContext, ref: string) {
+  return (await looseRef(context, ref)) ?? (await packedRefs(context)).get(ref);
+}
+
+function parseStored(value: string): StoredRef | undefined {
+  if (value.startsWith("ref:")) return { target: symbolicTarget(value) };
+  const oid = LOOSE_OID.exec(value)?.[0].toLowerCase();
+  return oid === undefined ? undefined : { oid };
+}
+
+/** A `ref:` value's target; native copies it as a C string, so it ends at a NUL. */
+function symbolicTarget(value: string) {
+  return value.slice("ref:".length).replace(/^[\t\n\r ]+/u, "").split("\0")[0]!;
 }
 
 /**
@@ -292,8 +336,7 @@ async function readRef(
   const value = (await looseRef(context, ref)) ?? packed.get(ref);
   if (value === undefined) return undefined;
   if (!value.startsWith("ref:")) return LOOSE_OID.exec(value)?.[0].toLowerCase();
-  // Native copies the target as a C string, so it ends at a NUL.
-  const target = value.slice("ref:".length).replace(/^[\t\n\r ]+/u, "").split("\0")[0]!;
+  const target = symbolicTarget(value);
   if (!isRefName(target)) return undefined;
   return readRef(context, packed, target, depth + 1);
 }
@@ -440,28 +483,214 @@ export async function trackingRefs(context: GitContext, name: string) {
   const branch = `refs/heads/${name}`;
   if (!isRefName(branch)) return [];
   const found: { remote: string; ref: string; oid: string }[] = [];
-  for (const { remote } of await git.listRemotes(context)) {
-    const specs: unknown[] = await git.getConfigAll({ ...context, path: `remote.${remote}.fetch` });
+  for (const remote of (await remotes(context)).keys()) {
     // Native `query_refspecs` takes the first refspec that maps the branch.
-    const ref = specs.map((spec) => mapRefspec(String(spec), branch)).find(Boolean);
+    const ref = await remoteTracking(context, remote, branch);
     const oid = ref && (await exactRef(context, ref));
     if (ref && oid) found.push({ remote, ref, oid });
   }
   return found;
 }
 
-/** Map a ref through one fetch refspec (`[+]<src>:<dst>`, with at most one `*` each side). */
-function mapRefspec(spec: string, ref: string) {
-  const [source, destination] = spec.replace(/^\+/u, "").split(":");
-  if (!source || !destination || source.startsWith("^")) return undefined;
-  const star = source.indexOf("*");
-  if (star < 0) return source === ref ? destination : undefined;
-  const prefix = source.slice(0, star);
-  const suffix = source.slice(star + 1);
-  if (!ref.startsWith(prefix) || !ref.endsWith(suffix) || ref.length < source.length - 1)
-    return undefined;
+/**
+ * The remote-tracking ref a remote's first matching fetch refspec maps `ref` to, as native
+ * `remote_find_tracking` finds it; undefined when none maps it or a negative refspec excludes it,
+ * and `""` when the first match has an empty destination, which names no ref.
+ */
+export async function remoteTracking(context: GitContext, remote: string, ref: string) {
+  const specs = await fetchRefspecs(context, remote);
+  if (excluded(specs, ref)) return undefined;
+  return specs.map((spec) => mapRefspec(spec, ref)).find((mapped) => mapped !== undefined);
+}
+
+interface Refspec {
+  readonly negative: boolean;
+  readonly source: string;
+  readonly destination: string | undefined;
+  readonly pattern: boolean;
+}
+
+/**
+ * One fetch refspec as native `parse_refspec` reads it: `[+]<src>[:<dst>]`, or `^<src>`, with a
+ * lone `@` source meaning `HEAD`. A refspec native refuses ends the command with exit 128.
+ */
+function parseRefspec(text: string): Refspec {
+  const force = text.startsWith("+");
+  const negative = !force && text.startsWith("^");
+  const body = force || negative ? text.slice(1) : text;
+  const colon = body.lastIndexOf(":");
+  const written = colon < 0 ? body : body.slice(0, colon);
+  const destination = colon < 0 ? undefined : body.slice(colon + 1);
+  const pattern = written.includes("*");
+  const source = written === "@" ? "HEAD" : written;
+  const valid = negative
+    ? colon < 0 && validNegative(source, pattern)
+    : validFetch(source, destination, pattern);
+  if (!valid) throw new GitFailure(`invalid refspec '${text}'`, 128);
+  // An empty destination still matches first, as native's `query_refspecs` keeps `""`.
+  return { negative, source, destination, pattern };
+}
+
+/** Native's negative refspec: one side, not empty, not an object ID, a valid ref or pattern. */
+function validNegative(source: string, pattern: boolean) {
+  return source !== "" && !FULL_OID.test(source) && refspecName(source, pattern);
+}
+
+/**
+ * Native's fetch refspec: both sides patterns or neither, the source empty, an object ID or a
+ * valid ref, and the destination missing, empty or a valid ref.
+ */
+function validFetch(source: string, destination: string | undefined, pattern: boolean) {
+  if (destination === undefined && pattern) return false;
+  if (destination !== undefined && destination.includes("*") !== pattern) return false;
+  const from = source === "" || FULL_OID.test(source) || refspecName(source, pattern);
+  return from && (!destination || refspecName(destination, pattern));
+}
+
+/** Native `check_refname_format` with `REFNAME_REFSPEC_PATTERN`: a pattern has one `*`. */
+function refspecName(name: string, pattern: boolean) {
+  if (!pattern) return checkRefnameFormat(name);
+  return name.split("*").length === 2 && checkRefnameFormat(name.replace("*", "x"));
+}
+
+/**
+ * Check every remote's fetch refspecs, as native `read_config` parses them all before it reads
+ * any branch's upstream: an invalid one ends the command.
+ */
+export async function checkFetchRefspecs(context: GitContext) {
+  await remotes(context);
+}
+
+async function fetchRefspecs(context: GitContext, remote: string) {
+  return (await remotes(context)).get(remote) ?? [];
+}
+
+/** Each command's remotes, read once, so native's warnings print once. */
+const remoteConfigs = new WeakMap<object, Promise<ReadonlyMap<string, readonly Refspec[]>>>();
+
+function remotes(context: GitContext) {
+  let read = remoteConfigs.get(context.cache);
+  if (!read) remoteConfigs.set(context.cache, (read = readRemotes(context)));
+  return read;
+}
+
+/**
+ * Every remote and its fetch refspecs, in the order native `read_config` meets them in the config
+ * file (`handle_config` in `remote.c`). A key under `[remote "<name>"]` or the older
+ * `[remote.<name>]` names a remote; `[remote]` names none, and a name starting with `/` is
+ * skipped with a warning. A `fetch` without a value, or a refspec native refuses, ends the
+ * command at that line.
+ */
+async function readRemotes(context: GitContext) {
+  const found = new Map<string, Refspec[]>();
+  for (const entry of await configLines(context)) {
+    const name = remoteName(entry);
+    if (name === undefined || entry.name === null) continue;
+    const key = entry.name.toLowerCase();
+    if (name.startsWith("/")) {
+      const text = `warning: config remote shorthand cannot begin with '/': ${name}.${key}\n`;
+      await warn(context, text);
+      continue;
+    }
+    const specs = found.get(name) ?? [];
+    found.set(name, specs);
+    if (key !== "fetch") continue;
+    if (typeof entry.value !== "string") {
+      const key = `remote.${name}.fetch`;
+      await badConfigVariable(context, key, entry.line, `missing value for '${key}'`);
+    }
+    specs.push(parseRefspec(String(entry.value)));
+  }
+  return found;
+}
+
+/** A parsed config line, as upstream's `GitConfig` keeps it; a key without `=` has `true`. */
+export interface ConfigLine {
+  readonly section: string | null;
+  /** Undefined under a section line without one, null before any section line. */
+  readonly subsection: string | null | undefined;
+  readonly name: string | null;
+  readonly value: string | true | null;
+  /** The line's number in the file, from 1. */
+  readonly line: number;
+}
+
+/** Every line of the repository's config file, in order, as upstream's parser reads it. */
+export async function configLines(context: GitContext): Promise<readonly ConfigLine[]> {
+  const fs = new FileSystem(context.fs);
+  const config = await GitConfigManager.get({ fs, gitdir: context.gitdir });
+  const lines: readonly Omit<ConfigLine, "line">[] = config.parsedConfig;
+  return lines.map((entry, index) => ({ ...entry, line: index + 1 }));
+}
+
+/** The remote a config key belongs to: `[remote "<name>"]`, or `[remote.<name>]` lowercased. */
+function remoteName({ section, subsection }: ConfigLine) {
+  const lower = section?.toLowerCase();
+  if (typeof subsection === "string") return lower === "remote" ? subsection : undefined;
+  return lower?.startsWith("remote.") ? lower.slice("remote.".length) : undefined;
+}
+
+/**
+ * A config callback's `error()`, which native's config reader turns into a fatal error naming
+ * the file and line it was reading.
+ */
+export async function badConfigVariable(
+  context: GitContext,
+  key: string,
+  line: number,
+  error: string,
+): Promise<never> {
+  await warn(context, `error: ${error}\n`);
+  const local = context.gitdir === `${context.dir}/.git`;
+  const file = local ? ".git/config" : `${context.gitdir}/config`;
+  throw new GitFailure(`bad config variable '${key}' in file '${file}' at line ${line}`, 128);
+}
+
+/** Map a source ref through one positive refspec, as native `refspec_find_match` does. */
+function mapRefspec(spec: Refspec, ref: string) {
+  if (spec.negative || spec.destination === undefined) return undefined;
+  if (!spec.pattern) return spec.source === ref ? spec.destination : undefined;
+  return matchPattern(spec.source, ref, spec.destination);
+}
+
+/**
+ * Native `refspec_find_negative_match` for a source query: each positive refspec maps the
+ * queried name back to a source, and a negative refspec matching one excludes the query. The
+ * reverse match compares a pattern's destination with the source name, so native excludes an
+ * exact mapping this way but not a wildcard one.
+ */
+function excluded(specs: readonly Refspec[], ref: string) {
+  const negatives = specs.filter((spec) => spec.negative);
+  if (negatives.length === 0) return false;
+  const reversed = specs.flatMap((spec) => reversedSource(spec, ref));
+  return reversed.some((name) => negatives.some((negative) => omits(negative, name)));
+}
+
+function reversedSource(spec: Refspec, ref: string): string[] {
+  if (spec.negative) return [];
+  if (!spec.pattern) return spec.source === ref ? [spec.source] : [];
+  const name = matchPattern(spec.destination ?? spec.source, ref, spec.source);
+  return name === undefined ? [] : [name];
+}
+
+/** Native `refname_matches_negative_refspec_item` for one negative refspec. */
+function omits(negative: Refspec, name: string) {
+  if (negative.pattern) return matchPattern(negative.source, name, "") !== undefined;
+  return negative.source === name;
+}
+
+/**
+ * Native `match_refname_with_pattern`: whether `name` matches `key`'s one `*`, and if so `value`
+ * with its `*` replaced by the part of `name` the star matched.
+ */
+function matchPattern(key: string, name: string, value: string) {
+  const star = key.indexOf("*");
+  const prefix = key.slice(0, star);
+  const suffix = key.slice(star + 1);
+  if (name.length < prefix.length + suffix.length) return undefined;
+  if (!name.startsWith(prefix) || !name.endsWith(suffix)) return undefined;
   // Splice rather than `String#replace`, whose replacement string would expand `$$` and `$&`.
-  const at = destination.indexOf("*");
-  const middle = ref.slice(prefix.length, ref.length - suffix.length);
-  return at < 0 ? destination : destination.slice(0, at) + middle + destination.slice(at + 1);
+  const at = value.indexOf("*");
+  const middle = name.slice(prefix.length, name.length - suffix.length);
+  return at < 0 ? value : value.slice(0, at) + middle + value.slice(at + 1);
 }
