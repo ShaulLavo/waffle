@@ -16,6 +16,9 @@ import {
   type ArchiveMetadata,
 } from "../vfs/archive/format.js";
 import { Sha256Hasher } from "../vfs/diskfs/crc32.js";
+import { CorruptDiskError } from "../vfs/diskfs/format.js";
+import { decodeEpochControl, nextOwnerEpoch } from "../vfs/diskfs/idb-disk.js";
+import { Errno } from "../vfs/errno.js";
 import {
   legacyOpfsDirectoryName,
   rejectLegacyIndexedDbWorkspace,
@@ -23,6 +26,7 @@ import {
   type ProbeDatabaseFactory,
   type ProbeDirectory,
 } from "../vfs/worker/legacy-format.js";
+import { formatErrorResponse } from "../vfs/worker/page-replies.js";
 import { UnsupportedFormatError } from "../vfs/worker/protocol.js";
 import { memoryWorkspaces } from "./fixtures/workspace-memory.js";
 
@@ -41,6 +45,135 @@ function expectUnsupported(error: unknown): void {
   expect(error).toBeInstanceOf(UnsupportedFormatError);
   expect((error as UnsupportedFormatError).code).toBe("UNSUPPORTED_FORMAT");
 }
+
+test("worker replies distinguish unsupported disk formats from corrupt disks", () => {
+  const unsupported = new CorruptDiskError("UNSUPPORTED_FORMAT", "Unsupported diskfs version");
+  expect(formatErrorResponse(1, unsupported)).toEqual({
+    id: 1,
+    ok: false,
+    code: "UNSUPPORTED_FORMAT",
+    message: unsupported.message,
+  });
+
+  const corrupt = new CorruptDiskError("CORRUPT_DISK", "Invalid superblock");
+  expect(formatErrorResponse(2, corrupt)).toEqual({
+    id: 2,
+    ok: false,
+    errno: Errno.EIO,
+    message: corrupt.message,
+  });
+});
+
+function controlReply(record: unknown): ReturnType<typeof formatErrorResponse> {
+  try {
+    decodeEpochControl(record);
+  } catch (error) {
+    return formatErrorResponse(1, error);
+  }
+  throw new Error("control record was accepted");
+}
+
+describe("IndexedDB control schema reaches the page as UNSUPPORTED_FORMAT only when well formed", () => {
+  test.each([
+    ["missing schema", { epoch: 1 }, "Malformed IndexedDB adapter control schema: undefined"],
+    [
+      "non-numeric schema",
+      { schema: "1", epoch: 1 },
+      "Malformed IndexedDB adapter control schema: 1",
+    ],
+    [
+      "fractional schema",
+      { schema: 1.5, epoch: 1 },
+      "Malformed IndexedDB adapter control schema: 1.5",
+    ],
+    [
+      "non-positive schema",
+      { schema: 0, epoch: 1 },
+      "Malformed IndexedDB adapter control schema: 0",
+    ],
+    ["non-object record", 7, "IndexedDB adapter control record is malformed"],
+    ["missing epoch", { schema: 1 }, "Malformed IndexedDB adapter ownership epoch: undefined"],
+    [
+      "future schema without an epoch",
+      { schema: 2 },
+      "Malformed IndexedDB adapter ownership epoch: undefined",
+    ],
+    [
+      "future schema with an infinite epoch",
+      { schema: 2, epoch: Infinity },
+      "Malformed IndexedDB adapter ownership epoch: Infinity",
+    ],
+    [
+      "schema object whose conversion throws",
+      { schema: { toString: 1 }, epoch: 1 },
+      "Malformed IndexedDB adapter control schema: an object",
+    ],
+    [
+      "array holding the record's fields",
+      Object.assign([], { schema: 2, epoch: 1 }),
+      "IndexedDB adapter control record is malformed",
+    ],
+    [
+      "record whose fields are inherited",
+      Object.create({ schema: 2, epoch: 1 }) as object,
+      "IndexedDB adapter control record is malformed",
+    ],
+    [
+      "null-prototype record without an own schema",
+      Object.assign(Object.create(null) as object, { epoch: 1 }),
+      "Malformed IndexedDB adapter control schema: undefined",
+    ],
+    [
+      "epoch object whose conversion throws",
+      { schema: 1, epoch: { toString: 1 } },
+      "Malformed IndexedDB adapter ownership epoch: an object",
+    ],
+  ])("%s is a corrupt disk (EIO)", (_label, record, message) => {
+    expect(controlReply(record)).toEqual({ id: 1, ok: false, errno: Errno.EIO, message });
+  });
+
+  test("a future schema is UNSUPPORTED_FORMAT", () => {
+    expect(controlReply({ schema: 2, epoch: 1 })).toEqual({
+      id: 1,
+      ok: false,
+      code: "UNSUPPORTED_FORMAT",
+      message: "Unknown IndexedDB adapter control schema: 2",
+    });
+  });
+
+  test("only an absent key starts a new volume, and the last safe epoch cannot advance", () => {
+    expect(nextOwnerEpoch(undefined)).toBe(1);
+    expect(nextOwnerEpoch({ value: { schema: 1, epoch: 41 } })).toBe(42);
+    expect(() => nextOwnerEpoch({ value: { schema: 1, epoch: Number.MAX_SAFE_INTEGER } })).toThrow(
+      "IndexedDB adapter ownership epoch is exhausted",
+    );
+  });
+
+  test("a stored undefined control value is a corrupt disk (EIO), never a new volume", () => {
+    expect(controlReply(undefined)).toEqual({
+      id: 1,
+      ok: false,
+      errno: Errno.EIO,
+      message: "IndexedDB adapter control record is malformed",
+    });
+    expect(() => nextOwnerEpoch({ value: undefined })).toThrow(
+      "IndexedDB adapter control record is malformed",
+    );
+  });
+
+  test("an exhausted epoch is a corrupt disk (EIO) even under a future schema", () => {
+    expect(controlReply({ schema: 2, epoch: Number.MAX_SAFE_INTEGER })).toEqual({
+      id: 1,
+      ok: false,
+      errno: Errno.EIO,
+      message: "IndexedDB adapter ownership epoch is exhausted",
+    });
+  });
+
+  test("the current schema decodes", () => {
+    expect(decodeEpochControl({ schema: 1, epoch: 3 })).toEqual({ schema: 1, epoch: 3 });
+  });
+});
 
 /* ---- Read-only fakes of the browser storage the legacy probe inspects. ---- */
 

@@ -5,13 +5,20 @@ import type { WorkspaceId } from "./types.js";
 
 export async function openWorkspaceDisk(
   id: WorkspaceId,
-  options: { readonly create: boolean; readonly readOnly: boolean; readonly wait: boolean },
+  options: {
+    readonly create: boolean;
+    readonly readOnly: boolean;
+    readonly wait: boolean;
+    /** Withdraws the request while it waits for the workspace lock or the database. */
+    readonly signal?: AbortSignal;
+  },
 ): Promise<DiskfsDriver> {
   const disk = await IndexedDbExtentDisk.open({
     workspaceId: id,
     create: options.create,
     readOnly: options.readOnly,
     onBusy: options.wait ? "wait" : "error",
+    ...(options.signal ? { signal: options.signal } : {}),
   });
   try {
     return await DiskfsDriver.open(disk, {

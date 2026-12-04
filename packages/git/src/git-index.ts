@@ -1,7 +1,7 @@
 import * as git from "#isomorphic-git";
 import { GitIndexManager } from "#isomorphic-git/managers";
 import { FileSystem } from "#isomorphic-git/models";
-import { exists, GitFailure, type GitContext } from "./git-context";
+import { GitFailure, type GitContext } from "./git-context";
 import type { GitStat } from "./git-types";
 
 /** Read upstream's parsed conflict stages rather than infer them from worktree text. */
@@ -92,31 +92,6 @@ async function warn(context: GitContext, text: string) {
   }
 }
 
-/**
- * Put `bytes` in place as the index, or remove the index when there are none, under the
- * command's lock: through a temporary file renamed over the index, which keeps the lock held.
- */
-export async function replaceIndex(context: GitContext, bytes: Uint8Array | string | undefined) {
-  if (!context.cache.indexLock?.held) throw new Error("replaceIndex needs the command's index lock");
-  const index = `${context.gitdir}/index`;
-  const { promises } = context.fs;
-  if (bytes === undefined) {
-    if (await exists(context.fs, index)) await promises.unlink(index);
-    return;
-  }
-  const temporary = `${index}.waffle-new`;
-  context.cache.heldFiles?.add(temporary);
-  let renamed = false;
-  try {
-    await promises.writeFile(temporary, bytes);
-    await promises.rename(temporary, index);
-    renamed = true;
-  } finally {
-    if (!renamed) await promises.unlink(temporary).catch(() => undefined);
-    context.cache.heldFiles?.delete(temporary);
-  }
-}
-
 /** Create the empty lock exclusively. A failed create is never ours to remove. */
 async function createLock(context: GitContext, lock: string) {
   try {
@@ -128,24 +103,6 @@ async function createLock(context: GitContext, lock: string) {
       `Unable to create '${lock}': File exists. Another git process seems to be running in this repository; if not, remove the file and try again.`,
     );
   }
-}
-
-/**
- * Record size 0 for `paths` in the index, as native Git smudges an entry it cannot vouch for:
- * the next reader compares those files by content instead of trusting their stats.
- */
-export async function smudgeEntries(
-  context: GitContext,
-  paths: ReadonlySet<string>,
-) {
-  if (!paths.size) return;
-  await GitIndexManager.acquire(
-    { fs: new FileSystem(context.fs), gitdir: context.gitdir, cache: context.cache },
-    (index) => {
-      for (const entry of index.entriesFlat) if (paths.has(entry.path)) entry.size = 0;
-      index._dirty = true;
-    },
-  );
 }
 
 /**
