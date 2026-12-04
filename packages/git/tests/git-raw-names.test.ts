@@ -808,6 +808,21 @@ test("the host CLI refuses a raw ref name instead of listing no refs", async () 
   );
 });
 
+test("checkout HEAD on an unborn branch refuses a raw ref name before it reports no match", async () => {
+  await expectHostRefusals(
+    (host, native) => {
+      commitBase(host, native);
+      writeHostRaw(join(host, ".git/refs/heads"), Uint8Array.of(0x72, 0x61, 0x77, 0xff), oid(native, ["rev-parse", "HEAD"]));
+      native(["symbolic-ref", "HEAD", "refs/heads/unborn"]);
+    },
+    ".git/refs/heads/raw\\xff",
+    [
+      ["checkout", "HEAD"],
+      ["checkout", "@"],
+    ],
+  );
+});
+
 /**
  * Every commit and tree the commands walk is loose, but the blob `other` installs as `o`, and
  * the commit `side` that `MERGE_HEAD` names, are only in a pack, so upstream lists the pack

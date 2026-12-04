@@ -5,6 +5,7 @@ import * as git from "isomorphic-git";
 import {
   arity,
   clean,
+  configBool,
   GitFailure,
   identity,
   exists,
@@ -149,22 +150,23 @@ async function requireMerged(context: GitContext, ref: string) {
 
 export async function gitCheckout(context: GitContext, args: readonly string[]) {
   const parsed = options(args, [], ["-b"]);
+  const guess = await guessEnabled(context);
   await requireNoMerge(context);
   arity(parsed.paths, parsed.named.has("-b") ? 0 : 1, 1);
   const created = parsed.named.get("-b");
   if (created !== undefined) return createBranch(context, created, parsed.paths[0] ?? "HEAD");
   const name = parsed.paths[0]!;
   if (name === "HEAD" || name === "@") return checkoutHead(context, name);
-  return switchTo(context, name, true);
+  return switchTo(context, name, true, guess);
 }
 
 /** Native checks out `HEAD` (and `@`) in place: HEAD stays attached and local changes stay. An
- * unborn HEAD names nothing, so like native the name falls through to an unmatched pathspec. */
+ * unborn HEAD names nothing, so like native the name falls through to an unmatched pathspec,
+ * after the refs are listed and a raw name among them is refused. */
 async function checkoutHead(context: GitContext, name: string) {
-  const head = await resolveRevision(context, "HEAD");
-  if (head === undefined)
+  await requireUtf8Names(context);
+  if ((await resolveRevision(context, "HEAD")) === undefined)
     throw new GitFailure(`pathspec '${name}' did not match a local revision`, 1);
-  await requireUtf8Names(context, [head.oid]);
 }
 
 /** `switch` is checkout restricted to branches: `-c` creates, otherwise the name must be a
@@ -174,8 +176,9 @@ export async function gitSwitch(context: GitContext, args: readonly string[]) {
   const created = parsed.named.get("-c") ?? parsed.named.get("--create");
   if (created !== undefined) return gitCheckout(context, ["-b", created].concat(parsed.paths));
   arity(parsed.paths, 1, 1);
+  const guess = await guessEnabled(context);
   await requireNoMerge(context);
-  return switchTo(context, parsed.paths[0]!, false);
+  return switchTo(context, parsed.paths[0]!, false, guess);
 }
 
 async function requireNoMerge(context: GitContext) {
@@ -188,13 +191,13 @@ async function requireNoMerge(context: GitContext) {
  * detaches HEAD (checkout only), and a name that resolves to nothing becomes a new branch
  * tracking the one remote-tracking branch it maps to.
  */
-async function switchTo(context: GitContext, name: string, detach: boolean) {
+async function switchTo(context: GitContext, name: string, detach: boolean, guess: boolean) {
   const branch = `refs/heads/${name}`;
   const local = await exactRef(context, branch);
   if (local !== undefined)
     return install(context, branch, await requireCommit(context, local, name));
   const revision = await resolveRevision(context, name);
-  if (revision === undefined) return checkoutGuess(context, name, detach);
+  if (revision === undefined) return checkoutGuess(context, name, detach, guess);
   const commit = await requireCommit(context, revision.oid, name);
   if (!detach) throw new GitFailure(`a branch is expected, got '${name}'`, 128);
   return install(context, commit, commit);
@@ -207,13 +210,16 @@ async function install(context: GitContext, ref: string, commit: string) {
   await git.checkout({ ...context, ref });
 }
 
-/** How native `git_config_bool` spells false; upstream returns an unknown key as text. */
-const FALSE = new Set(["false", "no", "off", "0", ""]);
+/** Native's `checkout.guess`, which checkout and switch read before anything else, so a value
+ * that is not a boolean fails them all. */
+async function guessEnabled(context: GitContext) {
+  const value: unknown = await git.getConfig({ ...context, path: "checkout.guess" });
+  return value === undefined || configBool("checkout.guess", String(value));
+}
 
-/** Native's `checkout.guess`: unless that config is false, a name only one remote has becomes
- * a local tracking branch. */
-async function checkoutGuess(context: GitContext, name: string, detach: boolean) {
-  const guess = !FALSE.has(String(await git.getConfig({ ...context, path: "checkout.guess" })));
+/** Unless `checkout.guess` is false, a name only one remote has becomes a local tracking
+ * branch. */
+async function checkoutGuess(context: GitContext, name: string, detach: boolean, guess: boolean) {
   const found = guess ? await trackingRefs(context, name) : [];
   if (found.length > 1) {
     const remotes = found.map(({ remote }) => remote).join(", ");

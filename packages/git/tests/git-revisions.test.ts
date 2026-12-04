@@ -5,6 +5,7 @@ import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import * as isomorphic from "isomorphic-git";
 import { runGit } from "../src/git-command.ts";
 import { nodeGitFilesystem } from "../src/node-filesystem.ts";
 import { captureGit } from "./helpers/git-output.ts";
@@ -46,16 +47,68 @@ function sides(git: Native, dir: string) {
   git("checkout", "-q", "main");
 }
 
-/** Write a blob whose object ID starts with `prefix`, so the prefix names it and a commit. */
-function collidingBlob(dir: string, prefix: string) {
+/** Write an object whose ID starts with `prefix`, so the prefix names it and a commit. */
+function collidingObject(dir: string, prefix: string, type: "blob" | "tag", body: (index: number) => string) {
   for (let index = 0; ; index++) {
-    const content = `collide ${index}\n`;
-    const header = `blob ${Buffer.byteLength(content)}\0`;
+    const content = body(index);
+    const header = `${type} ${Buffer.byteLength(content)}\0`;
     const oid = createHash("sha1").update(header + content).digest("hex");
     if (!oid.startsWith(prefix)) continue;
-    execFileSync("git", ["hash-object", "-w", "--stdin"], { cwd: dir, env: environment, input: content });
+    const argv = ["hash-object", "-t", type, "-w", "--stdin"];
+    execFileSync("git", argv, { cwd: dir, env: environment, input: content });
     return;
   }
+}
+
+function collidingBlob(dir: string, prefix: string) {
+  collidingObject(dir, prefix, "blob", (index) => `collide ${index}\n`);
+}
+
+/** An annotated tag object, named by no ref, for `target` with an ID that starts with `prefix`. */
+function collidingTag(dir: string, prefix: string, target: string) {
+  collidingObject(
+    dir,
+    prefix,
+    "tag",
+    (index) =>
+      `object ${target}\ntype commit\ntag collide${index}\n` +
+      "tagger Revisions <revisions@example.invalid> 1700000000 +0000\n\ncollide\n",
+  );
+}
+
+/** `main` at `base` and `origin/<name>` at `side1`, with `checkout.guess` set to `guess`. */
+function guessRecipe(guess: string): Recipe {
+  return {
+    setup(git, dir) {
+      sides(git, dir);
+      git("remote", "add", "origin", "https://example.invalid/origin.git");
+      git("update-ref", "refs/remotes/origin/feat", "side1");
+      git("config", "checkout.guess", guess);
+    },
+    // Native reads the setting before any checkout or switch, so a bad value fails them all.
+    commands: [
+      ["checkout", "feat"],
+      ["checkout", "side1"],
+      ["switch", "-c", "fresh"],
+    ],
+  };
+}
+
+/** A remote-only branch `name`, and `decoy`, a branch the name would become after a wrong
+ * substitution. */
+function remoteOnly(name: string, decoy?: string): Recipe {
+  return {
+    setup(git, dir) {
+      sides(git, dir);
+      git("remote", "add", "origin", "https://example.invalid/origin.git");
+      git("update-ref", `refs/remotes/origin/${name}`, "side1");
+      if (decoy) git("update-ref", `refs/remotes/origin/${decoy}`, "side2");
+    },
+    commands: [
+      ["switch", name],
+      ["checkout", name],
+    ],
+  };
 }
 
 interface Recipe {
@@ -290,6 +343,49 @@ const recipes: Record<string, Recipe> = {
       ["switch", "feat"],
     ],
   },
+  "a remote-only branch whose name has $$": remoteOnly("feat$$tail", "feat$tail"),
+  "a remote-only branch whose name has $&": remoteOnly("feat$&tail"),
+  "a remote-only branch whose name has U+2028": remoteOnly("feat\u2028line"),
+  "a remote-only branch whose name has U+2029": remoteOnly("feat\u2029para"),
+  ...Object.fromEntries(
+    ["FALSE", "Off", "00", "0k", "0x0", "-0", "Yes", "1g", "2g", "nope"].map((guess) => [
+      `a remote-only branch with checkout.guess ${guess}`,
+      guessRecipe(guess),
+    ]),
+  ),
+  "ancestry steps after a prefix that a commit and its annotated tag share": {
+    setup(git, dir) {
+      commit(git, dir, "base");
+      git("checkout", "-q", "-b", "line");
+      commit(git, dir, "one");
+      commit(git, dir, "two");
+      git("checkout", "-q", "main");
+      const line = git("rev-parse", "line").trim();
+      collidingTag(dir, line.slice(0, 4), line);
+    },
+    commands: [
+      (git) => ["merge", `${git("rev-parse", "line").trim().slice(0, 4)}~1`],
+      (git) => ["checkout", `${git("rev-parse", "line").trim().slice(0, 4)}^`],
+      (git) => ["checkout", "-b", "fresh", `${git("rev-parse", "line").trim().slice(0, 4)}~1`],
+    ],
+  },
+  "ancestry steps past a shallow boundary": {
+    setup(git, dir) {
+      commit(git, dir, "base");
+      git("checkout", "-q", "-b", "line");
+      commit(git, dir, "one");
+      commit(git, dir, "two");
+      git("checkout", "-q", "main");
+      writeFileSync(join(dir, ".git/shallow"), git("rev-parse", "line~1"));
+    },
+    commands: [
+      ["merge", "line~1"],
+      ["merge", "line~2"],
+      ["checkout", "line^2"],
+      ["checkout", "line~2"],
+      ["checkout", "-b", "fresh", "line~2"],
+    ],
+  },
   "a remote whose two fetch refspecs both map a branch": {
     setup(git, dir) {
       sides(git, dir);
@@ -379,3 +475,27 @@ for (const [name, recipe] of Object.entries(recipes))
       rmSync(scratch, { recursive: true, force: true });
     }
   });
+
+/** Native reads a config value up to the newline, U+2028 and U+2029 included; so must Waffle,
+ * both for `git config` and for the tracking config a guessed branch writes. */
+test("config values with U+2028 or U+2029 read back as native Git reads them", async () => {
+  const scratch = mkdtempSync(join(tmpdir(), "waffle-git-revisions-"));
+  try {
+    const git = nativeIn(scratch);
+    git("init", "-q", "-b", "main");
+    remoteOnly("feat line").setup(git, scratch);
+    git("config", "user.name", "Line Para Graph");
+    const name = await captureGit((invocation) => runGit(nodeGitFilesystem, invocation), {
+      argv: ["config", "user.name"],
+      cwd: scratch,
+      env: environment,
+    });
+    assert.deepEqual(name, { status: 0, stdout: git("config", "user.name"), stderr: "" });
+    assert.equal((await waffle(scratch, ["switch", "feat line"])).exit, 0);
+    const path = "branch.feat line.merge";
+    const merge = await isomorphic.getConfig({ fs: nodeGitFilesystem, dir: scratch, path });
+    assert.equal(`${merge}\n`, git("config", path));
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});

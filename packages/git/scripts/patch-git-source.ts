@@ -208,6 +208,15 @@ function parseBuffer(buffer) {
           return \`[\${section} "\${subsection.replace(/["\\\\]/g, '\\\\$&')}"]\`
         }`,
   },
+  {
+    // The config reader dropped a variable line whose value held U+2028 or U+2029, which `.`
+    // does not match, so a branch named with one lost its `branch.<name>.merge` on the next
+    // write. Native `parse_value` takes every byte up to the newline; the value parser
+    // already skips the whitespace around `=`.
+    pristine: `const VARIABLE_LINE_REGEX = /^([A-Za-z][A-Za-z0-9-]*)(?:\\s*=\\s*(.*))?$/;`,
+    patched: `// Waffle: a value runs to the end of the line, U+2028 and U+2029 included, as in native Git.
+const VARIABLE_LINE_REGEX = /^([A-Za-z][A-Za-z0-9-]*)(?:[ \\t]*=(.*))?$/s;`,
+  },
 ];
 
 /** One upstream edit. `core` hunks exist only in the main entry, not in `managers`. */

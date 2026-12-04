@@ -1,5 +1,5 @@
 import * as git from "isomorphic-git";
-import { GitFailure, type GitContext } from "./git-context";
+import { exists, GitFailure, text, type GitContext } from "./git-context";
 
 /** Native Git's `ref_rev_parse_rules`: the full refs a short name can mean, in priority order. */
 const RULES = [
@@ -146,16 +146,18 @@ export async function resolveRevision(
   const [, base = "", steps = ""] = /^(.+?)((?:[~^]\d*)*)$/u.exec(revision) ?? [];
   const named = await baseRevision(context, base === "@" ? "HEAD" : base, steps !== "");
   if (!named || !steps) return named;
+  const shallow = await shallowCommits(context);
   let oid: string | undefined = named.oid;
   for (const [, kind, count] of steps.matchAll(/([~^])(\d*)/gu)) {
     if (oid === undefined) return undefined;
-    oid = await ancestor(context, oid, kind, count === "" ? 1 : Number(count));
+    oid = await ancestor(context, shallow, oid, kind, count === "" ? 1 : Number(count));
   }
   return oid === undefined ? undefined : { oid };
 }
 
 /** A base followed by steps must be a commit, so like native `GET_OID_COMMITTISH` an ambiguous
- * prefix resolves when exactly one candidate peels to a commit. */
+ * prefix resolves when exactly one candidate object peels to a commit. Candidates are counted
+ * before peeling, so a tag and the commit it names are two. */
 async function baseRevision(
   context: GitContext,
   name: string,
@@ -168,23 +170,38 @@ async function baseRevision(
   if (candidates.length === 1) return { oid: candidates[0]! };
   if (!committish) return undefined;
   const commits = await Promise.all(Array.from(candidates, (oid) => commitOf(context, oid)));
-  const [commit, ...others] = new Set(commits.filter((oid) => oid !== undefined));
+  const [commit, ...others] = commits.filter((oid) => oid !== undefined);
   return commit === undefined || others.length ? undefined : { oid: commit };
 }
 
 /** `~<n>` follows first parents n times; `^<n>` takes the nth parent, and `^0` the commit. */
-async function ancestor(context: GitContext, oid: string, kind: string | undefined, count: number) {
+async function ancestor(
+  context: GitContext,
+  shallow: ReadonlySet<string>,
+  oid: string,
+  kind: string | undefined,
+  count: number,
+) {
   const commit = await commitOf(context, oid);
   if (commit === undefined || count === 0) return commit;
-  if (kind === "^") return (await parents(context, commit))[count - 1];
+  if (kind === "^") return (await parents(context, shallow, commit))[count - 1];
   let current: string | undefined = commit;
   for (let step = 0; step < count && current !== undefined; step++)
-    current = (await parents(context, current))[0];
+    current = (await parents(context, shallow, current))[0];
   return current;
 }
 
-async function parents(context: GitContext, commit: string) {
+/** A commit's parents; like native's shallow grafts, a commit in `.git/shallow` has none. */
+async function parents(context: GitContext, shallow: ReadonlySet<string>, commit: string) {
+  if (shallow.has(commit)) return [];
   return (await git.readCommit({ ...context, oid: commit })).commit.parent;
+}
+
+/** The boundary commits of a shallow repository, one object ID per line of `.git/shallow`. */
+async function shallowCommits(context: GitContext): Promise<ReadonlySet<string>> {
+  const path = `${context.dir}/.git/shallow`;
+  if (!(await exists(context.fs, path))) return new Set();
+  return new Set((await text(context.fs, path)).split("\n").filter(Boolean));
 }
 
 /** The commit a resolved object names, peeling annotated tags; undefined for a missing
@@ -227,5 +244,8 @@ function mapRefspec(spec: string, ref: string) {
   const suffix = source.slice(star + 1);
   if (!ref.startsWith(prefix) || !ref.endsWith(suffix) || ref.length < source.length - 1)
     return undefined;
-  return destination.replace("*", ref.slice(prefix.length, ref.length - suffix.length));
+  // Splice rather than `String#replace`, whose replacement string would expand `$$` and `$&`.
+  const at = destination.indexOf("*");
+  const middle = ref.slice(prefix.length, ref.length - suffix.length);
+  return at < 0 ? destination : destination.slice(0, at) + middle + destination.slice(at + 1);
 }
