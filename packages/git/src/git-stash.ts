@@ -3,7 +3,6 @@ import { GitIndexManager } from "#isomorphic-git/managers";
 import { FileSystem } from "#isomorphic-git/models";
 import {
   arity,
-  exists,
   GitFailure,
   identity,
   options,
@@ -558,21 +557,27 @@ export async function applyStash(context: GitContext, oid: string, restoreIndex:
   const rows = await git.statusMatrix({ ...context, refresh: false });
   const loose = untracked ? await git.listFiles({ ...context, ref: untracked }) : [];
   for (const path of loose) {
-    if (await exists(context.fs, `${context.dir}/${path}`))
+    // A path behind a link or a file is left to the restore, which fails on it as native's does.
+    if ((await blockingDirectory(context, path)) !== undefined) continue;
+    if (await lexists(context, path))
       throw new GitFailure(`untracked file '${path}' would be overwritten`, 1);
   }
-  // Native restores the untracked files after its merge, whether or not the merge failed.
+  // Native restores the untracked files after its merge, whether or not the merge failed, with
+  // `checkout-index`. It never writes through a link: it stops at the first file whose leading
+  // directory is a link or a file, and the apply fails with exit 128. Returns that error.
   const restoreUntracked = async () => {
     for (const filepath of loose) {
+      const blocked = await blockingDirectory(context, filepath);
+      if (blocked !== undefined)
+        return `fatal: cannot create directory at '${blocked}': File exists\nerror: could not restore untracked files from stash\n`;
       const { blob } = await git.readBlob({ ...context, oid: untracked, filepath });
       await new FileSystem(context.fs).write(`${context.dir}/${filepath}`, blob);
     }
+    return "";
   };
   const note = restoreIndex ? "Index was not unstashed.\n" : "";
-  const fail = async (message: string) => {
-    await restoreUntracked();
-    return new GitFailure(`${message}${note}`, 128, true);
-  };
+  const fail = async (message: string) =>
+    new GitFailure(`${message}${note}${await restoreUntracked()}`, 128, true);
   const stashIndex = await treeOf(context, index);
   // Native restores the stash's own index only when it differs from its base and from the index
   // the apply starts from.
@@ -599,7 +604,23 @@ export async function applyStash(context: GitContext, oid: string, restoreIndex:
   }
   await writeWorktree(context, oid, writes, rows);
   await restage(context, changes, restoreIndex);
-  await restoreUntracked();
+  const restored = await restoreUntracked();
+  if (restored) throw new GitFailure(restored, 128, true);
+}
+
+/** The first leading directory of `path` that is a link or a file in the work tree, if any. */
+async function blockingDirectory(context: GitContext, path: string) {
+  for (let end = path.indexOf("/"); end > 0; end = path.indexOf("/", end + 1)) {
+    const stats = await context.fs.promises.lstat(`${context.dir}/${path.slice(0, end)}`).catch(() => undefined);
+    if (!stats) return undefined;
+    if (!stats.isDirectory()) return path.slice(0, end);
+  }
+  return undefined;
+}
+
+/** Whether the work tree has anything at `path`, a dangling link included. */
+async function lexists(context: GitContext, path: string) {
+  return (await context.fs.promises.lstat(`${context.dir}/${path}`).catch(() => undefined)) !== undefined;
 }
 
 /** The index the apply starts from with the stash's work tree at each path it writes. */

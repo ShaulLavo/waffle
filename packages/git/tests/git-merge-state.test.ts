@@ -1115,6 +1115,23 @@ const mergingOverStash = then(stashWithStaged, (dir) =>
 );
 
 /**
+ * `stashWithStaged` stashed with an untracked `d/x` too (`stash -u`), then a link to the
+ * directory `other`, or a file, where the directory `d` was.
+ */
+function untrackedDirectoryReplaced(link: boolean) {
+  return (dir: string) => {
+    const git = stashWithStaged(dir);
+    git("stash", "pop", "-q", "--index");
+    mkdirSync(join(dir, "d"));
+    writeFileSync(join(dir, "d/x"), "x untracked\n");
+    git("stash", "-q", "-u");
+    if (!link) return writeFileSync(join(dir, "d"), "d local\n");
+    mkdirSync(join(dir, "other"));
+    symlinkSync("other", join(dir, "d"));
+  };
+}
+
+/**
  * `stash apply` and `pop` that fail, or leave the stash's work tree without its index, compared
  * with native Git. Native refuses local work the merge would overwrite with exit 128, restores
  * the untracked files and keeps a popped entry. A merge that cannot update `AUTO_MERGE` (another
@@ -1146,6 +1163,10 @@ const applies: [string, (dir: string) => unknown, string[]][] = [
   ["staged work beside the stash", stagedBesideStash, ["stash", "apply", "--index"]],
   ["a resolved merge", mergingOverStash, ["stash", "apply", "--index"]],
   ["a resolved merge", mergingOverStash, ["stash", "apply"]],
+  ["a link where a directory of untracked files was", untrackedDirectoryReplaced(true), ["stash", "pop"]],
+  ["a link where a directory of untracked files was", untrackedDirectoryReplaced(true), ["stash", "pop", "--index"]],
+  ["a link where a directory of untracked files was", untrackedDirectoryReplaced(true), ["stash", "apply"]],
+  ["a file where a directory of untracked files was", untrackedDirectoryReplaced(false), ["stash", "pop"]],
 ];
 
 for (const [name, setup, argv] of applies)
@@ -1160,6 +1181,53 @@ for (const [name, setup, argv] of applies)
       assert.equal(actual.stdout.endsWith(kept), expected.stdout.endsWith(kept));
       assert.deepEqual(state(ours), state(theirs));
     }));
+
+/**
+ * A stash of only an untracked `d/x`, then `d` a link to the directory `other`: native's
+ * `checkout-index` will not write through the link, so `pop --index` fails with exit 128 and
+ * keeps the entry. Native's merge of a stash whose work tree is its base stops at "Already up to
+ * date" without recording `AUTO_MERGE`, which Waffle records, so that file is not compared.
+ */
+test("git stash pop --index of untracked files behind a link writes nothing through it", () =>
+  inScratch(async (scratch) => {
+    const { ours, theirs } = copies(scratch, (dir) => {
+      const git = diverged(dir);
+      mkdirSync(join(dir, "d"));
+      writeFileSync(join(dir, "d/x"), "x untracked\n");
+      git("stash", "-q", "-u");
+      mkdirSync(join(dir, "other"));
+      symlinkSync("other", join(dir, "d"));
+    });
+    const argv = ["stash", "pop", "--index"];
+    const actual = await waffleIn(ours)(...argv);
+    const expected = spawnSync("git", argv, { cwd: theirs, env: environment, encoding: "utf8" });
+    assert.equal(actual.status, expected.status, actual.stderr);
+    assert.equal(actual.stderr, expected.stderr);
+    const compared = (dir: string) => {
+      const { files, ...rest } = state(dir);
+      return { ...rest, files: { ...files, AUTO_MERGE: undefined } };
+    };
+    assert.deepEqual(compared(ours), compared(theirs));
+    assert.deepEqual(readdirSync(join(ours, "other")), []);
+  }));
+
+/** A link at a path the stash's untracked files hold, even one to nothing, refuses the apply
+ * before anything is written, as a file there does: the link's target is never created. */
+test("git stash pop of an untracked file where a dangling link is refuses before writing", () =>
+  inScratch(async (scratch) => {
+    const dir = join(scratch, "repo");
+    mkdirSync(dir);
+    const git = diverged(dir);
+    writeFileSync(join(dir, "d"), "d untracked\n");
+    git("stash", "-q", "-u");
+    symlinkSync("nowhere", join(dir, "d"));
+    const before = state(dir);
+    const actual = await waffleIn(dir)("stash", "pop");
+    assert.equal(actual.status, 1, actual.stderr);
+    assert.match(actual.stderr, /untracked file 'd' would be overwritten/u);
+    assert.equal(existsSync(join(dir, "nowhere")), false);
+    assert.deepEqual(state(dir), before);
+  }));
 
 type WaffleFiles = ReturnType<typeof createRuntime>["filesystem"];
 
