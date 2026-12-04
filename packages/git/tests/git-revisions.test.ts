@@ -15,6 +15,11 @@ const environment = {
   LC_ALL: "C",
   GIT_CONFIG_NOSYSTEM: "1",
   GIT_CONFIG_GLOBAL: "/dev/null",
+  // Native `commit` starts a detached `git maintenance run --auto`, which creates and removes
+  // `objects/maintenance.lock` while a test copies the repository.
+  GIT_CONFIG_COUNT: "1",
+  GIT_CONFIG_KEY_0: "maintenance.auto",
+  GIT_CONFIG_VALUE_0: "false",
   GIT_AUTHOR_NAME: "Revisions",
   GIT_AUTHOR_EMAIL: "revisions@example.invalid",
   GIT_COMMITTER_NAME: "Revisions",
