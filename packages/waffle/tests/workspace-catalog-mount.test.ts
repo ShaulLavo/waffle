@@ -416,6 +416,27 @@ test("a workspace lock waits for the page to stop an I/O Worker whose close time
   });
 });
 
+test("an I/O Worker lost while its volume retires ends only that volume", async () => {
+  const script = fileURLToPath(new URL("./fixtures/opfs-backend-probe.ts", import.meta.url));
+  const probe = Bun.spawn([process.execPath, script, "loss-while-retiring"], {
+    stdout: "pipe",
+    stderr: "inherit",
+    signal: AbortSignal.timeout(6_000),
+  });
+  const output = await new Response(probe.stdout).text();
+  expect(await probe.exited).toBe(0);
+  expect(JSON.parse(output)).toEqual({
+    // The page's stop after the loss confirms retirement, so the lock is free once it lands.
+    afterLoss: { closeSettled: true, lockHeld: false, ownerLost: false },
+    closed: Errno.EIO,
+    heldAfter: false,
+    ownerLost: false,
+    write: "ok",
+    text: "fresh",
+    terminateCalls: 1,
+  });
+});
+
 test("an OPFS worker failure, early, mid-probe or late, ends only a root whose disk uses that worker", async () => {
   const script = fileURLToPath(new URL("./fixtures/opfs-backend-probe.ts", import.meta.url));
   const probe = Bun.spawn([process.execPath, script], { stdout: "pipe", stderr: "inherit" });

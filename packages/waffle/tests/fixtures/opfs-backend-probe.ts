@@ -588,7 +588,67 @@ async function probeLockHandoff() {
   }
 }
 
+/**
+ * Detach the page-owned OPFS root behind an open reference, mount an IndexedDB replacement, and
+ * time out the reference's close. The old I/O Worker then fails before the page handles
+ * "retire", so the page reports "lost" first. Only that volume ends: the replacement keeps
+ * serving, and the old lock waits for the page's stop.
+ */
+async function probeLossWhileRetiring() {
+  const name = "opfs-loss-while-retiring";
+  const lock = `waffle-diskfs-lock-${name}`;
+  const { id: replacement } = await createBrowserWorkspacesApi().create({ name: "replacement" });
+  const fs = new SharedFilesystem({ storage: "opfs", name, worker: "./kernel-worker.js" });
+  await fs.ready();
+  const [root, ...support] = fs.mounts.list();
+  for (const mount of support.reverse()) await fs.mounts.unmount(mount.id);
+  const io = PageWorker.io.at(-1)!;
+  const received = Promise.withResolvers<void>();
+  io.onUnansweredClose = () => received.resolve();
+  const reference = await fs.root("/");
+  await fs.mounts.unmount(root!.id, { detach: true });
+  await fs.mounts.mount({ at: "/", type: "diskfs", workspace: replacement });
+  const retire = Promise.withResolvers<() => void>();
+  const post = MessagePort.prototype.postMessage;
+  MessagePort.prototype.postMessage = new Proxy(post, {
+    apply(send, port, args) {
+      if (args[0] !== "retire") return Reflect.apply(send, port, args);
+      retire.resolve(() => Reflect.apply(send, port, args));
+    },
+  });
+  const clock = holdCloseDeadline();
+  try {
+    let closeSettled = false;
+    const closing = outcome(reference.close()).finally(() => (closeSettled = true));
+    await received.promise;
+    await clock.expire();
+    const deliver = await retire.promise;
+    io.fail();
+    await drain();
+    const afterLoss = { closeSettled, lockHeld: locks.held(lock), ownerLost: fs.ownershipLost };
+    deliver();
+    const closed = await closing;
+    const write = await outcome(fs.writeFile("/after.txt", "fresh"));
+    return {
+      afterLoss,
+      closed,
+      heldAfter: locks.held(lock),
+      ownerLost: fs.ownershipLost,
+      write,
+      text: await fs.readText("/after.txt").catch((error: Error) => error.constructor.name),
+      terminateCalls: io.terminateCalls,
+    };
+  } finally {
+    clock.restore();
+    MessagePort.prototype.postMessage = post;
+    await fs.dispose().catch(() => {});
+  }
+}
+
 switch (process.argv[2]) {
+  case "loss-while-retiring":
+    console.log(JSON.stringify(await probeLossWhileRetiring()));
+    process.exit(0);
   case "handoff":
     console.log(JSON.stringify(await probeLockHandoff()));
     process.exit(0);
