@@ -313,6 +313,124 @@ for (const argv of [
     assert.deepEqual(waffle, expected);
   });
 
+/**
+ * A bare `--pretty` is the default layout and takes no value, and a bare `--format` is not an
+ * option at all, whatever follows it.
+ */
+for (const argv of [
+  ["log", "--pretty", "--format=%s"],
+  ["log", "--format=%s", "--pretty"],
+  ["log", "--pretty"],
+  ["log", "--format"],
+  ["log", "--format", "%s"],
+  ["log", "--format=%s", "--format"],
+  ["log", "--pretty=bogus", "--format"],
+])
+  test(`git ${argv.join(" ")} matches native Git`, async (context) => {
+    const { dir, native } = scratch(context);
+    commitBytes(native, Buffer.from("one\n\nbody\n"));
+    commitBytes(native, Buffer.from("two\n"));
+    const { waffle, native: expected } = await both(dir, argv);
+    assert.deepEqual(waffle, expected);
+  });
+
+/**
+ * `--oneline` abbreviates commit IDs for the rest of the command, so `medium` after it prints an
+ * abbreviated `commit` line; `log.abbrevCommit` does the same for every layout but `%H`, and a
+ * value that is not a boolean exits 128 before any layout is read.
+ */
+for (const [argv, config] of [
+  [["log", "--oneline", "--pretty=medium"], []],
+  [["log", "--pretty=medium", "--oneline"], []],
+  [["log", "--oneline", "--pretty"], []],
+  [["log", "--pretty=oneline"], ["log.abbrevCommit", "true"]],
+  [["log"], ["log.abbrevCommit", "yes"]],
+  [["log", "--format=%H %h"], ["log.abbrevCommit", "1"]],
+  [["log", "--format=%H"], ["log.abbrevCommit", "maybe"]],
+  [["log", "--pretty=bogus"], ["log.abbrevCommit", "maybe"]],
+] as const)
+  test(`git ${argv.join(" ")} with ${config.join("=") || "defaults"} matches native`, async (t) => {
+    const { dir, native } = scratch(t);
+    if (config.length) native(["config"].concat(config));
+    commitBytes(native, Buffer.from("one\n"));
+    commitBytes(native, Buffer.from("two\n"));
+    const { waffle, native: expected } = await both(dir, argv);
+    assert.deepEqual(waffle, expected);
+  });
+
+/**
+ * `pretty.<name>` keeps native's quirks: a name once an alias stays one, so a later user format
+ * becomes the alias's target; prefixes ignore ASCII case only; and the shortest name is counted
+ * in bytes, the earlier one winning a tie. `--oneline` looks its format up too, so a valueless
+ * alias ends it.
+ */
+for (const [label, text, argv] of [
+  ["an alias redefined as a user format", "[pretty]\n\tx = oneline\n\tx = %s\n", "--pretty=x"],
+  ["a user format redefined as an alias", "[pretty]\n\tx = %s\n\tx = oneline\n", "--pretty=x"],
+  ["a user format redefined as another", "[pretty]\n\tx = %H\n\tx = %s\n", "--pretty=x"],
+  ["a non-ASCII name in another case", '[pretty "\u00c9"]\n\tx = %s\n', "--pretty=\u00e9"],
+  [
+    "names of equal byte length",
+    '[pretty "zab"]\n\tx = %H\n[pretty "z\u00e9"]\n\tx = %s\n',
+    "--pretty=z",
+  ],
+  ["a valueless alias", "[pretty]\n\tbare\n", "--oneline"],
+] as const)
+  test(`git log ${argv} with ${label} matches native Git`, async (context) => {
+    const { dir, native } = scratch(context);
+    commitBytes(native, Buffer.from("one\n"));
+    appendFileSync(join(dir, ".git/config"), text);
+    const { waffle, native: expected } = await both(dir, ["log", argv]);
+    assert.deepEqual(waffle, expected);
+  });
+
+/**
+ * An empty output encoding turns off conversion for built-in `oneline`, which prints the raw
+ * bytes, but a user format still converts the message to UTF-8. Waffle still refuses a commit
+ * encoding it cannot convert when a user format asks for UTF-8.
+ */
+for (const argv of [
+  ["log", "--format=%s"],
+  ["log", "--oneline"],
+  ["log", "--pretty=oneline"],
+])
+  test(`git ${argv.join(" ")} with an empty output encoding matches native Git`, async (t) => {
+    const { dir, native } = scratch(t);
+    commitBytes(native, Buffer.from([0x63, 0x61, 0x66, 0xe9, 0x0a]), "ISO-8859-1");
+    native(["config", "i18n.logOutputEncoding", ""]);
+    const { waffle, native: expected } = await both(dir, argv);
+    assert.deepEqual(waffle, expected);
+  });
+
+test("git log --format=%s with an empty output encoding refuses Shift_JIS", async (context) => {
+  const { dir, native } = scratch(context);
+  commitBytes(native, Buffer.from([0x93, 0xfa, 0x0a]), "Shift_JIS");
+  native(["config", "i18n.logOutputEncoding", ""]);
+  const { waffle } = await both(dir, ["log", "--format=%s"]);
+  assert.deepEqual(waffle, { status: 128, stdout: "" });
+  const oneline = await both(dir, ["log", "--oneline"]);
+  assert.deepEqual(oneline.waffle, oneline.native);
+});
+
+/**
+ * Built-in `oneline` scans the header as native `pp_header` does: a NUL anywhere in it leaves the
+ * subject empty, where `%s`'s `parse_commit_header` reads past it.
+ */
+for (const [label, object] of [
+  ["a one-byte header line before a NUL", `tree ${TREE}\n${PEOPLE}x\0y\n\nsubject\n`],
+  ["a NUL inside a header line", `tree ${TREE}\n${PEOPLE}xy\0z\n\nsubject\n`],
+  ["a NUL that starts a header line", `tree ${TREE}\n${PEOPLE}\0x\n\nsubject\n`],
+  ["a NUL in the subject", `tree ${TREE}\n${PEOPLE}\nab\0cd\nmore\n`],
+  ["a padded two-line subject", `tree ${TREE}\n${PEOPLE}\n  sub  \n line2\t\n\nbody\n`],
+] as const)
+  for (const argv of [["log", "--oneline"], ["log", "--pretty=oneline"]])
+    test(`git ${argv.join(" ")} with ${label} matches native Git`, async (context) => {
+      const { dir, native } = scratch(context);
+      rawCommit(native, Buffer.from(object, "latin1"));
+      const { waffle, native: expected } = await both(dir, argv);
+      assert.deepEqual(waffle, expected);
+    });
+
 /** Reads under `.git/objects`, by path: directory listings and file reads. */
 function countingObjects() {
   const listed = new Map<string, number>();
