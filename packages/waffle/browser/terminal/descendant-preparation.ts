@@ -1,3 +1,4 @@
+import { cloneStructured } from "../../proc/intrinsics/host.js";
 import { wakeDirectory } from "../../proc/directory.js";
 import { waitAsync } from "../../memory/wait-async.js";
 import type { ProcessObservationTransfer } from "../../proc/observation.js";
@@ -233,7 +234,7 @@ export class RootDescendantPreparations {
       pid: state.pid,
       parentPid: state.parentPid,
       job: state.job,
-      data: Object.freeze(structuredClone(claims)),
+      data: Object.freeze(cloneStructured(claims)),
     });
     const initial = terminalPreparationReceipt(hook.prepare.terminal, root);
     const record = this.beginPreparation(context, state.rootPid, initial, hook, descendant);

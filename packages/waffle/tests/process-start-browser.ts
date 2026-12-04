@@ -7,9 +7,6 @@ import { pageRootClient } from "./fixtures/page-root-client.js";
 import { stopOrderModule } from "./fixtures/stop-order-wasm.js";
 import { poisonMessageChannel } from "./fixtures/poison-message-channel.js";
 
-/** @browserEntry Invoked by the process-start browser runner. */
-export { hostTransportUsesNativeChannels } from "./host-transport-browser.js";
-
 // docs/process-observation.md, "Start states", through the real runtime, broker and Worker.
 
 export interface ProcessStartReport {

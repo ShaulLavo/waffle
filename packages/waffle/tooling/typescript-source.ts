@@ -10,7 +10,7 @@ export interface JavaScriptExceptions {
 
 const javascriptPath = /\.(?:js|mjs|cjs)$/;
 const runtimeSource =
-  /^packages\/waffle\/(?!(?:scripts|testing|tests|tooling)\/)(?!.*\.(?:test|spec)\.ts$).*\.ts$/;
+  /^packages\/waffle\/(?!(?:scripts|testing|tests|tooling)\/)(?!.*\.(?:test|spec)\.tsx?$).*\.tsx?$/;
 // These constructors run in dedicated service realms that never execute guest code.
 const dedicatedTransports = new Set([
   "packages/waffle/browser/gpu/service.ts",
