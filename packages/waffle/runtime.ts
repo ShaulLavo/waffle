@@ -140,6 +140,7 @@ export type RuntimeFilesystem = Omit<
   | "fenceSpawnPort"
   | "detachSibling"
   | "beginRuntimeDispose"
+  | "drainForDisposal"
   | "stopWatches"
   | "mounts"
   | "createViewPort"
@@ -1130,13 +1131,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
         await attempt(() => watchRetirement);
         if (!pendingStartup && !filesystem.ownershipLost) {
           filesystem.beginRuntimeDispose();
-          await attempt(async () => {
-            try {
-              await filesystem.drain();
-            } catch (error) {
-              if (!filesystem.ownershipLost) throw error;
-            }
-          });
+          await attempt(() => filesystem.drainForDisposal());
         }
         // Keep the backend and relays alive while every admitted filesystem request fences.
         const failuresBeforeFences = failures.length;

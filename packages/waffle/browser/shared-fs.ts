@@ -444,6 +444,11 @@ export class SharedFilesystem {
   private workersStopped = false;
   /** The kernel Worker is terminated: nothing it would answer can arrive. */
   private kernelStopped = false;
+  /**
+   * The kernel refused startup, and `ready()` reported it. The host client is fenced with it, so
+   * nothing the kernel was asked can still settle. Not proof that the kernel Worker stopped.
+   */
+  private startupFailed = false;
   private fatal: Error | undefined;
   private disposal: Promise<void> | undefined;
 
@@ -538,7 +543,12 @@ export class SharedFilesystem {
         const mapped = normalizeError(abandoned ?? err, this.vfs.implementation);
         this.fatal = mapped;
         // A disposal in flight is awaiting the kernel's answer; it stops the Workers itself.
-        if (!this.disposed) attemptStop(() => this.stopWorkers());
+        if (!this.disposed) {
+          this.startupFailed = true;
+          // Requests already posted to the kernel would wait for an answer that never comes.
+          client.fence(mapped);
+          attemptStop(() => this.stopWorkers());
+        }
         if (this._state.status !== "disposed")
           this.transitionState({ status: "failed", error: mapped });
         onStartupStage?.("failed", mapped);
@@ -937,9 +947,9 @@ export class SharedFilesystem {
     // workspace lock is cancelled by the kernel's disposal first, or joining them never ends.
     const abandoned = this.startupPending() ? this.host.dispose() : undefined;
     await this.joinAdmitted();
-    // A failed startup or a lost owner already stopped the kernel Worker.
+    // A failed startup or a lost owner fenced the client; the final stop terminates the Worker.
     if (abandoned) await abandoned;
-    else if (!this.kernelStopped) await this.host.dispose();
+    else if (!this.kernelStopped && !this.startupFailed) await this.host.dispose();
   }
 
   /**
@@ -1241,16 +1251,28 @@ export class SharedFilesystem {
 
   /**
    * Barrier: startup, every admitted host operation, then the kernel's join of every admitted
-   * host and guest request. A failed startup was already reported through `ready()` and
-   * stopped the kernel Worker, so it leaves nothing to join and is not reported again.
+   * host and guest request.
    */
   async drain(): Promise<void> {
-    const started = await this.readyPromise.then(
-      () => true,
-      () => false,
-    );
+    await this.readyPromise;
     await this.joinAdmitted();
-    if (started && !this.ownershipLost) await this.host.drain();
+    if (!this.ownershipLost) await this.host.drain();
+  }
+
+  /**
+   * Runtime disposal's barrier. A startup failure or a readiness error was already reported by
+   * `ready()`, and a lost owner by the state change, so neither is reported again. A kernel that
+   * failed startup or was lost has nothing left to join; one still running is joined.
+   */
+  async drainForDisposal(): Promise<void> {
+    await this.readyPromise.catch(() => {});
+    await this.joinAdmitted();
+    if (this.startupFailed || this.ownershipLost) return;
+    try {
+      await this.host.drain();
+    } catch (error) {
+      if (!this.ownershipLost) throw error;
+    }
   }
 
   stat(path: string, options: StatOptions = {}): Promise<PathStat | undefined> {

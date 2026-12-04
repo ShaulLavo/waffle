@@ -118,17 +118,26 @@ export class VfsWorkerHostClient {
    */
   fail(error: Error): void {
     if (this.fatal) return;
+    this.fence(error);
+    this.onFatal?.(error);
+  }
+
+  /**
+   * Reject every pending and every later request with `error`, and end every watch, without
+   * reporting a loss: the owner already knows why the kernel is gone. Idempotent.
+   */
+  fence(error: Error): void {
+    if (this.fatal) return;
     this.fatal = error;
     this.stopExitWatch();
     this.mountTable = [];
     this.rejectPending(error);
     const listeners = Array.from(this.watchListeners);
     this.watchListeners.clear();
-    // A throwing watch callback must not skip the remaining watches or the loss report.
+    // A throwing watch callback must not skip the remaining watches or the caller's loss report.
     for (const [watchId, listener] of listeners) {
       isolate(() => listener({ type: "watch-event", watchId, kind: "closed", events: [] }));
     }
-    this.onFatal?.(error);
   }
 
   private notify(data: KernelWorkerNotification): void {
