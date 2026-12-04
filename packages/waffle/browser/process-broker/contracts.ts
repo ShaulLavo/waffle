@@ -105,6 +105,11 @@ export interface ProcessController {
 }
 export interface BrowserProcessBrokerOptions {
   readonly reservations: RuntimeReservations;
+  /**
+   * True while no embedder code could have reached a process directory through the public
+   * process service. A retired command root's directory and transfer buffer return only then.
+   */
+  processesPrivate?: () => boolean;
   hostIdentity?: RuntimeHostIdentity | null;
   filesystem: ProcessFilesystem;
   /** Injectable lazy supervisor module loader; pipe-only roots never invoke it. */

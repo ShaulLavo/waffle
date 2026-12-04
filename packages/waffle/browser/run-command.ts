@@ -2,7 +2,12 @@ import { allocateSharedControl } from "../memory/control.js";
 import { commandTransferBytes } from "../proc/command-transfer.js";
 import { DescriptorTable, type Stream } from "../core/descriptors.js";
 import type { Runtime } from "../runtime.js";
-import { commandDisposals, commandOwners, type CommandOwner } from "./command-owner.js";
+import {
+  commandDisposals,
+  commandOwners,
+  releaseCommandRoot,
+  type CommandOwner,
+} from "./command-owner.js";
 import { controlLoad } from "../proc/control.js";
 import { directoryJob, findDirectoryProcess } from "../proc/directory.js";
 import type { PipeEndpoint } from "../proc/pipes.js";
@@ -156,6 +161,9 @@ class Command {
       this.leader.resolve(undefined);
       this.stopped.removeEventListener("abort", this.stop);
       this.disposeSignal.removeEventListener("abort", this.dispose);
+      // Nothing here reaches the root any more: no stop, wake or output drain.
+      if (this.root) releaseCommandRoot(this.root);
+      this.root = undefined;
     }
   }
 
@@ -167,11 +175,11 @@ class Command {
   private async run(): Promise<ProcessExit | null> {
     if (this.runtime.disposed) return this.disposed();
     if (this.stopped.aborted) return null;
-    const service = await Promise.race([this.runtime.processes(), this.abortSetup.promise]);
+    const channel = commandOwners.get(this.runtime);
+    if (!channel) throw new Error("Runtime has no command owner");
+    const owner = await Promise.race([channel(), this.abortSetup.promise]);
     if (this.runtime.disposed) return this.disposed();
-    if (!service || this.stopped.aborted) return null;
-    const owner = commandOwners.get(service);
-    if (!owner) throw new Error("Process service has no command owner");
+    if (!owner || this.stopped.aborted) return null;
     await Promise.race([owner.broker.ready(), this.abortSetup.promise]);
     if (this.runtime.disposed) return this.disposed();
     if (this.stopped.aborted) return null;

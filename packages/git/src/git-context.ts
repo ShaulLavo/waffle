@@ -311,6 +311,24 @@ export function configBool(name: string, value: string): boolean {
   return number !== 0n;
 }
 
+/**
+ * Native `advise_if_enabled` (advice.c): the `hint:` lines for `advice.<key>`. A false
+ * `advice.<key>` or `GIT_ADVICE` turns them off, and the line saying how to turn them off is
+ * shown only while the key is unset.
+ */
+export async function advice(context: GitContext, key: string, text: string) {
+  const value: unknown = await git.getConfig({ ...context, path: `advice.${key}` });
+  if (value !== undefined && !configBool(`advice.${key}`, String(value))) return "";
+  const global = context.invocation.env?.GIT_ADVICE;
+  if (global !== undefined && !configBool("GIT_ADVICE", global)) return "";
+  const off = `\nDisable this message with "git config set advice.${key} false"`;
+  const lines = value === undefined ? text + off : text;
+  return lines
+    .split("\n")
+    .map((line) => (line ? `hint: ${line}\n` : "hint:\n"))
+    .join("");
+}
+
 export async function exists(fs: GitFilesystem, path: string): Promise<boolean> {
   try {
     await fs.promises.stat(path);
