@@ -47,6 +47,7 @@ async function runClosedWorkerRound(
       (globalThis as unknown as PageHandle).__waffleWorkspaceDelete.createAndOpenWorker(label),
     `closed-worker-${round}`,
   );
+  await expectOpenElsewhere(deleter, id, true);
   await owner.close();
 
   await deleter.evaluate(
@@ -57,6 +58,7 @@ async function runClosedWorkerRound(
       ),
     [id],
   );
+  await expectOpenElsewhere(deleter, id, false);
 
   const outcome = await deleter.evaluate(
     (targetId) =>
@@ -83,6 +85,19 @@ async function runClosedWorkerRound(
     assert(!settled.lockHeldAfterSettled, "Lock stayed held after queued removal settled");
   }
   await verifyRemovedStaysRemoved(deleter, id);
+}
+
+/** Another page's view of whether a workspace is open, through `list()` and `inspect()`. */
+async function expectOpenElsewhere(page: Page, id: string, open: boolean): Promise<void> {
+  const seen = await page.evaluate(
+    (targetId) =>
+      (globalThis as unknown as PageHandle).__waffleWorkspaceDelete.openElsewhere(targetId),
+    id,
+  );
+  assert(
+    seen.listed === open && seen.inspected === open,
+    `Expected openElsewhere ${open} for ${id}, saw ${JSON.stringify(seen)}`,
+  );
 }
 
 /** A stale route to a removed workspace fails to mount instead of formatting an empty one. */
@@ -159,6 +174,49 @@ async function verifyDanglingIdbConnectionQueuesAndSettles(
   }
 }
 
+/**
+ * A page whose runtime declines one takeover and then releases: the other page hears busy
+ * `declined`, then gets the workspace with the checkpoint the owner wrote while still open.
+ */
+async function verifyConsentingTakeover(context: BrowserContext, origin: string): Promise<void> {
+  const owner = await openReadyPage(context, origin);
+  const requester = await openReadyPage(context, origin);
+  try {
+    const id = await owner.evaluate(() =>
+      (globalThis as unknown as PageHandle).__waffleWorkspaceDelete.openConsentingWorker(
+        "consenting",
+        ["decline", "release"],
+      ),
+    );
+    const takeOver = () =>
+      requester.evaluate(
+        (targetId) =>
+          (globalThis as unknown as PageHandle).__waffleWorkspaceDelete.takeOver(targetId),
+        id,
+      );
+    const declined = await takeOver();
+    assert(
+      declined.status === "busy" && declined.reason === "declined",
+      `Expected a declined takeover, got ${JSON.stringify(declined)}`,
+    );
+    await expectOpenElsewhere(requester, id, true);
+    const released = await takeOver();
+    assert(released.status === "released", `Expected a release, got ${JSON.stringify(released)}`);
+    const checkpoint = await requester.evaluate(
+      (targetId) =>
+        (globalThis as unknown as PageHandle).__waffleWorkspaceDelete.readWorkspaceFile(
+          targetId,
+          "checkpoint.txt",
+        ),
+      id,
+    );
+    assert(checkpoint === "round 2", `Expected the second checkpoint, read ${checkpoint}`);
+  } finally {
+    await owner.close();
+    await requester.close();
+  }
+}
+
 async function closeBrowserContext(
   lifecycle: BrowserRunnerLifecycle,
   context: BrowserContext | undefined,
@@ -196,12 +254,13 @@ async function runBrowser(
     }
     await verifyClosedPageWorkerDelete(context, origin);
     await verifyDanglingIdbConnectionQueuesAndSettles(context, origin);
+    await verifyConsentingTakeover(context, origin);
     console.log(
-      `PASS ${engine} ${browser.version()}: closed-page worker delete & dangling-IDB queued delete`,
+      `PASS ${engine} ${browser.version()}: closed-page worker delete, dangling-IDB queued delete, consenting takeover`,
     );
   } finally {
     await closeBrowserContext(lifecycle, context, Boolean(profile));
-    if (profile) await lifecycle.removeDirectory(profile);
+    if (profile && context) await lifecycle.removeDirectory(profile);
     await lifecycle.closeBrowser(browser);
     if (previousTmp === undefined) delete process.env.TMPDIR;
     else process.env.TMPDIR = previousTmp;

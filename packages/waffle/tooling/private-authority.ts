@@ -23,6 +23,7 @@ export interface AuthorityFinding {
 // New modules are NOT implicitly excluded.
 const intrinsicModules: Readonly<Record<string, string>> = {
   "proc/intrinsics.ts": "Reexports the manually reviewed initialization-time capture modules.",
+  "proc/intrinsics/channels.ts": "Native channel constructors captured before guest execution.",
   "proc/intrinsics/core.ts":
     "Initialization-time core collection, typed-array and atomic captures, before guest execution.",
   "proc/intrinsics/host.ts":

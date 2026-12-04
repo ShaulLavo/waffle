@@ -7,7 +7,8 @@ import {
   rowInfo,
   type CatalogRow,
 } from "../diskfs/workspace-catalog.js";
-import { workspaceLockName } from "../diskfs/workspace-lock.js";
+import { workspaceDatabaseName } from "../diskfs/workspace-database.js";
+import { heldWorkspaceLocks, workspaceLockName } from "../diskfs/workspace-lock.js";
 import { Errno, VfsErrnoError } from "../errno.js";
 import type {
   RemoveExtentContext,
@@ -18,12 +19,15 @@ import {
   TakeoverCoordinator,
   WORKSPACE_TAKEOVER_CHANNEL,
   broadcastCoordination,
+  consentToRelease,
+  releaseTimeout,
 } from "../ownership/takeover.js";
 import { DEFAULT_GUEST_GID, DEFAULT_GUEST_UID } from "../types.js";
 import type {
   WorkspaceId,
   WorkspaceInfo,
   WorkspaceMetadata,
+  WorkspaceReleaseHandler,
   WorkspaceSession,
   WorkspacesApi,
 } from "./types.js";
@@ -44,8 +48,6 @@ export interface BrowserWorkspacesOptions {
    */
   readonly deleteTimeoutMs?: number;
 }
-
-const diskName = (id: WorkspaceId): string => `waffle-diskfs-${id}`;
 
 function settle<T>(request: IDBRequest<T>): Promise<T> {
   return new Promise((resolve, reject) => {
@@ -240,7 +242,7 @@ function createCatalog(deleteTimeoutMs: number): WorkspaceCatalogStore & {
   };
   const deleteDraftRecord = async (id: WorkspaceId): Promise<void> => {
     await transact("readwrite", (store) => store.delete(id));
-    await deleteDatabaseBounded(diskName(id), deleteTimeoutMs);
+    await deleteDatabaseBounded(workspaceDatabaseName(id), deleteTimeoutMs);
   };
   const issue = async (
     workspaceName: string,
@@ -294,22 +296,42 @@ function createCatalog(deleteTimeoutMs: number): WorkspaceCatalogStore & {
   };
 }
 
+/** The session's release handler and its checked timeout, resolved once when it opens. */
+interface SessionRelease {
+  readonly handler: WorkspaceReleaseHandler | undefined;
+  readonly timeoutMs: number;
+}
+
 /**
- * Answer takeover requests for an open session by closing it and reporting the commit its
- * release left durable. A release that left none declines the takeover. The channel stays open
- * until every joined request's reply is posted on it.
+ * Answer takeover requests for an open session: ask its release handler first, one round at a time, while the session
+ * is still open, then close it and report the commit its release left durable. A declined
+ * request keeps the session open; it and a release that left no commit reply busy. The channel
+ * stays open until every joined request's reply is posted on it.
  */
 function serveTakeover(
   name: string,
   session: WorkspaceSession,
   driver: DiskfsDriver,
+  release: SessionRelease,
 ): WorkspaceSession {
   const channel = broadcastCoordination(name);
   if (!channel) return session;
   const coordinator = new TakeoverCoordinator(channel);
+  const { handler, timeoutMs } = release;
   let closing: Promise<void> | undefined;
   let closed = false;
   let retiring: Promise<void> | undefined;
+  let consenting: Promise<void> | undefined;
+  // Concurrent requests join the round in flight. A declined round is forgotten so a later
+  // request asks again; a released one stays settled while the session closes.
+  const consent = (): Promise<void> => {
+    if (!handler || closing) return Promise.resolve();
+    consenting ??= consentToRelease(handler, session.volume, timeoutMs).catch((error: unknown) => {
+      consenting = undefined;
+      throw error;
+    });
+    return consenting;
+  };
   const closeSession = (): Promise<void> =>
     (closing ??= session.close().finally(() => {
       closed = true;
@@ -326,6 +348,7 @@ function serveTakeover(
     ownerId: crypto.randomUUID(),
     ownsVolume: (volume) => volume === session.volume && !closed,
     drainAndRelease: async () => {
+      await consent();
       void retireChannel();
       await closeSession();
       const receipt = driver.releaseReceipt;
@@ -394,7 +417,7 @@ export function createBrowserWorkspacesApi(options: BrowserWorkspacesOptions = {
         },
         listExtentIds: async () => [0],
         removeExtent: (_extentId, context) =>
-          deleteDatabase(diskName(id), {
+          deleteDatabase(workspaceDatabaseName(id), {
             ...(context?.onBlocked ? { onBlocked: context.onBlocked } : {}),
             timeoutMs: context?.timeoutMs ?? deleteTimeoutMs,
           }),
@@ -404,10 +427,17 @@ export function createBrowserWorkspacesApi(options: BrowserWorkspacesOptions = {
   };
 
   const coordinationChannel = broadcastCoordination(channelName);
+  /** Held by some owner, minus the leases this API object holds itself. */
+  const heldElsewhere = async (): Promise<ReadonlySet<WorkspaceId>> => {
+    const held = await heldWorkspaceLocks();
+    return new Set(Array.from(held).filter((id) => !leased.has(id)));
+  };
+
   const api = createWorkspacesApi({
     catalog,
     leaseProvider,
     removalBackend,
+    heldElsewhere,
     ...(coordinationChannel
       ? { takeover: { channel: coordinationChannel, probeFree: probeWorkspaceFree } }
       : {}),
@@ -415,9 +445,13 @@ export function createBrowserWorkspacesApi(options: BrowserWorkspacesOptions = {
   return {
     ...api,
     open: async (id, openOptions) => {
+      const timeoutMs = releaseTimeout(openOptions);
       const session = await api.open(id, openOptions);
       // The session holds the workspace's exclusive lease, so the leased driver is its own.
-      return serveTakeover(channelName, session, leased.get(id)!);
+      return serveTakeover(channelName, session, leased.get(id)!, {
+        handler: openOptions?.onReleaseRequest,
+        timeoutMs,
+      });
     },
   };
 }
@@ -428,8 +462,8 @@ const browserApi = (): WorkspacesApi => (defaultApi ??= createBrowserWorkspacesA
 /** The page's workspaces. Nothing touches IndexedDB, locks or channels until the first call. */
 export const workspaces: WorkspacesApi = {
   create: (options) => browserApi().create(options),
-  list: () => browserApi().list(),
-  inspect: (id) => browserApi().inspect(id),
+  list: (options) => browserApi().list(options),
+  inspect: (id, options) => browserApi().inspect(id, options),
   setMetadata: (id, metadata, options) => browserApi().setMetadata(id, metadata, options),
   open: (id, options) => browserApi().open(id, options),
   requestTakeover: (id, options) => browserApi().requestTakeover(id, options),

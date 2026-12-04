@@ -29,7 +29,11 @@ export type {
   TreePublishOptions,
   TreeStage,
   WorkspaceId,
+  WorkspaceReleaseHandler,
+  WorkspaceReleaseOptions,
+  WorkspaceReleaseRequest,
 } from "./vfs/public/types.js";
+export type { Refusal } from "./vfs/ownership/takeover.js";
 export type {
   BytePath,
   CommitReceipt,

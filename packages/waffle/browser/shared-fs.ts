@@ -1,3 +1,4 @@
+import { MessageChannelConstructor } from "../proc/intrinsics/host.js";
 import { validateMachineId } from "../core/devices.js";
 import { FilesystemError, type FileHandle, type WatchBatch } from "../core/filesystem.js";
 import { allocateSharedControl } from "../memory/control.js";
@@ -11,6 +12,7 @@ import type {
   ReconcileResult,
   RootedFilesystem,
   RuntimeViewGrants,
+  WorkspaceReleaseHandler,
 } from "../vfs/public/types.js";
 import {
   DurableWriteError,
@@ -51,6 +53,7 @@ import type {
   PathStat as VfsPathStat,
   VolumeId,
 } from "../vfs/types.js";
+import { consentToRelease, releaseTimeout } from "../vfs/ownership/takeover.js";
 import { VfsOwnerLostError } from "../vfs/transport/lane-layout.js";
 import { VfsWorkerHostClient } from "../vfs/worker/host-client.js";
 import type {
@@ -187,9 +190,9 @@ function deriveOpfsWorker(source: WorkerSource | undefined): PageOpfsIo | undefi
   if (!url) return undefined;
   url.hash = "#opfs-io";
   const worker = new Worker(url, { type: "module", name: "waffle-opfs-io" });
-  const io = new MessageChannel();
+  const io = new MessageChannelConstructor();
   worker.postMessage({ type: "attach-port", port: io.port2 }, [io.port2]);
-  const lost = new MessageChannel();
+  const lost = new MessageChannelConstructor();
   return { worker, mount: { opfsPort: io.port1, opfsLost: lost.port2 }, lost: lost.port1 };
 }
 
@@ -289,6 +292,23 @@ function kernelMount(spec: MountSpec): KernelWorkerMountConfig {
 }
 
 /**
+ * The page's answer to a kernel release request. A request delivered after the kernel's deadline
+ * declines without calling the handler, and the handler gets only the time the kernel has left.
+ */
+function answerRelease(
+  handler: WorkspaceReleaseHandler,
+  workspace: string,
+  expiresAt: number,
+): Promise<"release" | "decline"> {
+  const remainingMs = expiresAt - Date.now();
+  if (remainingMs <= 0) return Promise.resolve("decline");
+  return consentToRelease(handler, workspace, remainingMs).then(
+    () => "release" as const,
+    () => "decline" as const,
+  );
+}
+
+/**
  * Page-side async filesystem façade backed by the authoritative `VfsKernelWorker`.
  * Owns no filesystem tree on the main thread; every mutation and guest lane routes
  * through the single kernel owner worker.
@@ -351,6 +371,8 @@ export class SharedFilesystem {
     const storage = resolveStorageKind(options.storage, options.mounts);
     const ownership = options.workspaceOwnership;
     const onBusy = ownership?.onBusy ?? options.onBusy;
+    const releaseHandler = ownership?.onReleaseRequest;
+    const releaseTimeoutMs = releaseTimeout(ownership);
     this.allocateLane = reservations
       ? () =>
           this.spareLanes.pop() ??
@@ -392,10 +414,15 @@ export class SharedFilesystem {
         ...(ownership?.reloadGraceMs !== undefined
           ? { reloadGraceMs: ownership.reloadGraceMs }
           : {}),
+        ...(releaseHandler ? { releaseTimeoutMs } : {}),
       },
       { worker },
     );
     this.host = client;
+    if (releaseHandler) {
+      client.onReleaseRequest = (workspace, expiresAt) =>
+        answerRelease(releaseHandler, workspace, expiresAt);
+    }
     client.onFatal = (error) => this.failOwner(error);
     // The page-created OPFS I/O Worker starts before the catalog has chosen a backend. Its failure
     // goes to the kernel, which fails the runtime only if a disk opened over it.
@@ -501,7 +528,7 @@ export class SharedFilesystem {
       this.stagedPorts.delete(identity.laneId);
       return { ...identity, port: staged };
     }
-    const channel = new MessageChannel();
+    const channel = new MessageChannelConstructor();
     this.lanes.set(identity.laneId, identity);
     if (this.ownershipLost) wakeVfsLaneLost(identity);
     void this.host
@@ -522,7 +549,7 @@ export class SharedFilesystem {
       throw new FilesystemError(11, "Filesystem is revoked or disposed");
     }
     const identity = createProcessVfsIdentity(source, this.allocateLane);
-    const channel = new MessageChannel();
+    const channel = new MessageChannelConstructor();
     this.lanes.set(identity.laneId, identity);
     this.stagedPorts.set(identity.laneId, channel.port2);
     let attaching = false;
@@ -590,7 +617,7 @@ export class SharedFilesystem {
       });
       throw error;
     }
-    const channel = new MessageChannel();
+    const channel = new MessageChannelConstructor();
     this.lanes.set(identity.laneId, identity);
     this.stagedPorts.set(identity.laneId, channel.port2);
     let attaching = false;
@@ -687,7 +714,7 @@ export class SharedFilesystem {
     }
     lanes.set(sibling.laneId, sibling);
     if (this.ownershipLost) wakeVfsLaneLost(sibling);
-    const channel = new MessageChannel();
+    const channel = new MessageChannelConstructor();
     void this.host
       .attachGuestLane(sibling.laneId, sibling.pid, sibling.sab, channel.port1, sibling.caller)
       .catch(() => {

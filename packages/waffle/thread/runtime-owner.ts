@@ -1,3 +1,4 @@
+import { MessageChannelConstructor } from "../proc/intrinsics/host.js";
 import { captureProcessObserver, type ProcessObserver } from "../proc/observation.js";
 import { createSharedControlAllocator } from "../memory/control.js";
 import {
@@ -328,7 +329,7 @@ export class RuntimeThreadOwner {
     let siblingFs: FilesystemConnection | undefined;
     let siblingTransferred = false;
     try {
-      channel = new MessageChannel();
+      channel = new MessageChannelConstructor();
       worker = this.createNativeWorker(this.options.urls.guestWorkerUrl);
       const launched = ticket.launched();
       if (this.phase !== "open" || this.winner())

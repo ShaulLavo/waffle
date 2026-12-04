@@ -1,5 +1,21 @@
 # @waffle-os/runtime
 
+## 0.0.174
+
+### Patch Changes
+
+- b23ddfa: Keep filesystem forks and runtime host transports working after an embedding application replaces browser globals such as `MessageChannel`.
+- e3fc537: Large directory lookups and recursive file listings now arrive in smaller messages and still return the complete listing. If the filesystem worker cannot send a reply, the request rejects with an error.
+- 9b2f7b0: The browser runner checks for the bundled Firefox executable before starting a non-persistent launch. A missing installation now reports the install command without leaving a temporary profile in the caller's directory.
+- 2fa6bc5: The Playwright page runner waits for pending launches and removes browser profiles and artifacts after shutdown is confirmed. If a launch hangs or the runner cannot confirm process exit within the cleanup deadline, it reports unconfirmed cleanup and retains the scratch directory for the supervisor.
+- 355dca0: Page-runner cleanup now deletes the IndexedDB database created by a named filesystem. When reporting an allocation directly, pass the physical `waffle-diskfs-${prefix}-${run}` name to match `ownedDatabase(prefix)`. Host-driven cases still receive the logical filesystem name from `host.allocateDatabase(prefix)`.
+- 6fe58f7: Finish an in-flight pipe slot reservation before stopping its Worker so surviving writers receive the hangup when the last reader exits.
+- `mounts.list()` shows an unmount's removal even when the disk close afterwards fails, and clears the page's mount table once owner loss or worker failure is latched (#882).
+- a1c2d39: Require the Worker bootstrap claim when decoding inherited filesystem identities, virtual machine-ID files, and tagged outcome diagnostics.
+- Workspace catalog rows can hold a small app-defined JSON object (up to 4 KiB, optionally conditional on the version the caller read), so a landing page can list workspaces with their titles or icons without mounting a disk (#808).
+- `workspaces.list({ liveness: true })` and `inspect()` with the same option report `openElsewhere`: whether another page, tab or runtime has the workspace open (#810).
+- The page that owns a workspace is asked before another tab takes it over. `workspaceOwnership.onReleaseRequest` and `releaseTimeoutMs` (and the same options on `workspaces.open`) let it save its work and answer `"release"` or `"decline"`; a decline, a failed checkpoint or a timeout keeps the workspace and reports `busy` with reason `"declined"` (#811).
+
 ## 0.0.173
 
 ### Patch Changes

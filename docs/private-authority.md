@@ -20,9 +20,10 @@ A callback that closes over a private endpoint is authority too.
 
 - Capture native constructors, functions and prototype getters in
   `proc/intrinsics/core.ts` and `proc/intrinsics/host.ts`, before executing guest code.
-  `proc/intrinsics.ts` reexports the same captures. Core-only consumers import the
-  core group without initializing unrelated host capabilities. Call the captured helper,
-  rather than looking up the global or receiver method again.
+  The host group loads `proc/intrinsics/channels.ts` with the native channel constructors.
+  `proc/intrinsics.ts` reexports the core and host groups. Consumers can import only the
+  group they need. Call the captured helper without looking up the global or receiver
+  method again.
 - Invoke captured prototype methods/getters through captured `Reflect.apply` or
   an equivalent captured uncurried helper. `captured.call(...)`, `.apply(...)`
   and `.bind(...)` still look up mutable `Function.prototype` methods.
@@ -59,7 +60,7 @@ for filesystem and WASI code outside that boundary. It uses local lexical type
 inference: annotations, type aliases, collection arguments, initializers,
 constructor aliases, runtime fields and callback captures. It distinguishes
 private collection elements from the collection's own API. Imported captured
-constructors remain recognized when renamed locally. Only those three exact
+constructors remain recognized when renamed locally. Only those four exact
 module paths are recognized as manually reviewed capture implementations. A
 similarly named module receives no capture or implementation trust.
 
@@ -69,6 +70,10 @@ process modules, `browser/worker.ts`, guarded streams, terminal provenance, Sess
 transport and terminal lifetime helpers, and
 `core/descriptors.ts`. New `proc/*.ts` implementations must be classified as
 checked or trusted; they do not silently escape an old file list.
+
+The TypeScript source check also rejects direct construction through the live
+`MessageChannel` and `BroadcastChannel` globals in runtime code. The dedicated
+VFS, GPU and preview service workers run in their own realms and are exempt.
 
 Terminal modules remain enforced even when an individual entry point is intended for a
 trusted host. Their runtime graph is reachable from guest bootstrap imports, and their

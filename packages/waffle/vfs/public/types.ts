@@ -69,7 +69,30 @@ interface FilesystemBudget {
   readonly tmpfsBytes: number;
 }
 
-interface WorkspaceOwnershipOptions {
+/** What an owner is asked before another owner takes its workspace over. */
+export interface WorkspaceReleaseRequest {
+  readonly workspace: WorkspaceId;
+  /** Aborts when the owner ran out of `releaseTimeoutMs`: the takeover is declined by then. */
+  readonly signal: AbortSignal;
+}
+
+/**
+ * Consent to `workspaces.requestTakeover`, asked while the workspace is still fully open: run a
+ * checkpoint, then answer `"release"` to let it go or `"decline"` to keep it. A throw, a
+ * rejection, or no answer within `releaseTimeoutMs` declines too.
+ */
+export type WorkspaceReleaseHandler = (
+  request: WorkspaceReleaseRequest,
+) => "release" | "decline" | Promise<"release" | "decline">;
+
+export interface WorkspaceReleaseOptions {
+  /** Without it, a takeover request releases the workspace at once. */
+  readonly onReleaseRequest?: WorkspaceReleaseHandler;
+  /** How long `onReleaseRequest` may take before it counts as a decline (default 1,000 ms). */
+  readonly releaseTimeoutMs?: number;
+}
+
+interface WorkspaceOwnershipOptions extends WorkspaceReleaseOptions {
   readonly onBusy?: "error" | "wait";
   readonly reloadGraceMs?: number;
   readonly signal?: AbortSignal;
@@ -206,6 +229,7 @@ export interface RootedFilesystem extends RootedCommonOperations {
 }
 
 export interface MountManager {
+  /** Snapshot of the kernel's mount table. Throws the latched error after owner loss. */
   list(): readonly MountInfo[];
   mount(spec: MountSpec): Promise<MountInfo>;
   bind(
@@ -279,6 +303,28 @@ export interface WorkspaceInfo {
   readonly metadataVersion: number;
 }
 
+/** How `list()` and `inspect()` read. */
+export interface WorkspaceReadOptions {
+  /**
+   * Also report `openElsewhere`. This asks `navigator.locks.query()`, which in Chromium evicts
+   * every page of the origin that holds a Web Lock from the back/forward cache. Without it a read
+   * touches only the catalog.
+   */
+  readonly liveness?: boolean;
+}
+
+/** A catalog row as `list()` and `inspect()` report it. */
+export interface WorkspaceListing extends WorkspaceInfo {
+  /**
+   * Present when the read asked for `liveness`. Another owner held the workspace when `list()` or
+   * `inspect()` read it: a runtime or session in some page, tab or worker of this origin, other
+   * than a session or export this API object holds itself. A snapshot for display only: the owner
+   * may let go at once, and a true value says nothing about whether it would answer a takeover.
+   * `open()` and its `EBUSY` decide ownership.
+   */
+  readonly openElsewhere?: boolean;
+}
+
 export interface WorkspaceSession {
   readonly filesystem: RootedFilesystem;
   readonly info: WorkspaceInfo;
@@ -306,8 +352,8 @@ export interface WorkspacesApi {
     readonly name: string;
     readonly metadata?: WorkspaceMetadata;
   }): Promise<WorkspaceInfo>;
-  list(): Promise<readonly WorkspaceInfo[]>;
-  inspect(id: WorkspaceId): Promise<WorkspaceInfo>;
+  list(options?: WorkspaceReadOptions): Promise<readonly WorkspaceListing[]>;
+  inspect(id: WorkspaceId, options?: WorkspaceReadOptions): Promise<WorkspaceListing>;
   /**
    * Replace a workspace's metadata without opening it. Last write wins, unless `ifVersion` is
    * given: then the write fails `ESTALE` when another write landed first. Data JSON cannot carry
@@ -320,7 +366,7 @@ export interface WorkspacesApi {
   ): Promise<WorkspaceInfo>;
   open(
     id: WorkspaceId,
-    options?: {
+    options?: WorkspaceReleaseOptions & {
       readonly writable?: boolean;
       readonly onBusy?: "error" | "wait";
       readonly signal?: AbortSignal;
@@ -331,7 +377,10 @@ export interface WorkspacesApi {
     options?: { readonly timeoutMs?: number; readonly signal?: AbortSignal },
   ): Promise<
     | { readonly status: "released"; readonly lastCommit: CommitReceipt }
-    | { readonly status: "busy"; readonly reason: "unresponsive" | "flush-failed" }
+    | {
+        readonly status: "busy";
+        readonly reason: "unresponsive" | "flush-failed" | "declined";
+      }
   >;
   remove(
     id: WorkspaceId,

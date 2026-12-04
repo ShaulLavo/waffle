@@ -1,4 +1,5 @@
 import { wakeDirectory } from "../../proc/directory.js";
+import { MessageChannelConstructor } from "../../proc/intrinsics/host.js";
 import { allocateOwnerLane } from "../../proc/owner/lane.js";
 import type { OwnerControlMessage, OwnerPageMessage } from "../../proc/owner/service.js";
 import type { OwnerLaunchPayload, OwnerSpawnRequest } from "../../proc/owner/spawn.js";
@@ -108,7 +109,7 @@ export class ProcessOwnerHost {
   ): { readonly key: number; readonly channel: ProcessOwnerChannel } {
     const key = this.nextKey++;
     const lane = allocateOwnerLane(this.options.allocate);
-    const { port1, port2 } = new MessageChannel();
+    const { port1, port2 } = new MessageChannelConstructor();
     this.post({ ...this.image(key, root, transport, filesystem), lane, port: port2 }, [port2]);
     this.imagePorts.set(key, port1);
     this.start();
@@ -222,7 +223,7 @@ export class ProcessOwnerHost {
     worker: Worker,
     bind: (port: MessagePort, lost: () => void) => Promise<number>,
   ): void {
-    const { port1, port2 } = new MessageChannel();
+    const { port1, port2 } = new MessageChannelConstructor();
     const tag = bind(port1, () => this.kernelLost());
     this.kernelTag = tag;
     // A startup failure is a fault too; the owner then serves nothing.

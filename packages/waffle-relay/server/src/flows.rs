@@ -13,7 +13,7 @@ use serde::Serialize;
 /// The conformance contract's `FlowDiagnostics`. Each field names the rows that read it.
 #[derive(Default, Debug)]
 pub struct FlowCounters {
-    /// Upload bytes admitted and not yet written to the target (group 6, A2).
+    /// Upload bytes still held by the upload pump, including writes awaiting writability (A2).
     pub to_target: AtomicU64,
     /// Download bytes handed to the carrier and not yet credited by the client (group 6, A4).
     pub to_client: AtomicU64,

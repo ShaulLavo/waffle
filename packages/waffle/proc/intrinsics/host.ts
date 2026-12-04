@@ -9,6 +9,8 @@ import {
   typedArrayByteOffset,
   typedArrayLength,
 } from "./core.ts";
+export { MessageChannelConstructor } from "./channels.ts";
+
 const noArguments: readonly unknown[] = [];
 export const atomicsOr = Atomics.or;
 export const atomicsWaitAsync = (

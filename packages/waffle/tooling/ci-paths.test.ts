@@ -751,6 +751,9 @@ test("programs, program leaves and oracles preserve path selection and ordering"
     "tools/program-family-manifest.test.ts",
     "tools/family-acceptance.ts",
     "tools/program-package.ts",
+    "tools/prepare-program-source-archive-tests.ts",
+    ".github/actions/program-source-archive-fixtures/action.yml",
+    "packages/diffutils/sources.lock.json",
     "scripts/program-release.ts",
     "scripts/program-release.test.ts",
     "scripts/program-rebind.test.ts",
@@ -767,6 +770,14 @@ test("programs, program leaves and oracles preserve path selection and ordering"
     (step) => step.uses === "./.github/actions/program-optimizer",
   );
   const sdk = coreSteps.findIndex((step) => step.id === "sdk");
+  const archiveFixtures = coreSteps.findIndex(
+    (step) => step.uses === "./.github/actions/program-source-archive-fixtures",
+  );
+  const archiveTests = coreSteps.findIndex((step) =>
+    String(step.run).includes("bun run programs:tools"),
+  );
+  expect(coreSteps[archiveFixtures]?.if).toBe("steps.select.outputs.programs == 'true'");
+  expect(archiveTests).toBeGreaterThan(archiveFixtures);
   const fetchCargo = coreSteps.findIndex(
     (step) =>
       typeof step.run === "string" && step.run.split(/\r?\n/).includes("cargo fetch --locked"),

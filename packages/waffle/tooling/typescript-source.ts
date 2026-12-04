@@ -9,6 +9,15 @@ export interface JavaScriptExceptions {
 }
 
 const javascriptPath = /\.(?:js|mjs|cjs)$/;
+const runtimeSource =
+  /^packages\/waffle\/(?!(?:scripts|testing|tests|tooling)\/)(?!.*\.(?:test|spec)\.ts$).*\.ts$/;
+// These constructors run in dedicated service realms that never execute guest code.
+const dedicatedTransports = new Set([
+  "packages/waffle/browser/gpu/service.ts",
+  "packages/waffle/browser/service-worker.ts",
+  "packages/waffle/vfs/ownership/runtime-view.ts",
+  "packages/waffle/vfs/worker/kernel-worker.ts",
+]);
 
 export function findHandwrittenJavaScript(
   paths: readonly string[],
@@ -47,6 +56,34 @@ export function fileUrlPathnameLines(source: string, path: string): number[] {
   return lines;
 }
 
+export function liveTransportConstructorLines(source: string, path: string): number[] {
+  if (!runtimeSource.test(path) || dedicatedTransports.has(path)) return [];
+  if (!/\b(?:MessageChannel|BroadcastChannel)\b/.test(source)) return [];
+  const file = ts.createSourceFile(path, source, ts.ScriptTarget.Latest, true);
+  const lines: number[] = [];
+  function visit(node: ts.Node): void {
+    if (ts.isNewExpression(node) && isLiveTransportConstructor(node.expression))
+      lines.push(file.getLineAndCharacterOfPosition(node.getStart(file)).line + 1);
+    ts.forEachChild(node, visit);
+  }
+  visit(file);
+  return lines;
+}
+
+function isLiveTransportConstructor(target: ts.Expression): boolean {
+  while (ts.isParenthesizedExpression(target)) target = target.expression;
+  if (ts.isIdentifier(target)) return transportConstructorNames.has(target.text);
+  if (!ts.isPropertyAccessExpression(target) && !ts.isElementAccessExpression(target)) return false;
+  const receiver = target.expression;
+  if (!ts.isIdentifier(receiver) || !["globalThis", "self", "window"].includes(receiver.text))
+    return false;
+  if (ts.isPropertyAccessExpression(target)) return transportConstructorNames.has(target.name.text);
+  const name = target.argumentExpression;
+  return ts.isStringLiteral(name) && transportConstructorNames.has(name.text);
+}
+
+const transportConstructorNames = new Set(["MessageChannel", "BroadcastChannel"]);
+
 function readExisting(path: string): string | undefined {
   try {
     return readFileSync(path, "utf8");
@@ -77,14 +114,20 @@ if (import.meta.main) {
   )
     .split("\0")
     .filter(Boolean);
+  const liveTransports: string[] = [];
   const urlPaths = paths
     .filter((path) => /\.tsx?$/.test(path))
     .flatMap((path) => {
       const source = readExisting(resolve(repository, path));
-      return source === undefined
-        ? []
-        : fileUrlPathnameLines(source, path).map((line) => `${path}:${line}`);
+      if (source === undefined) return [];
+      for (const line of liveTransportConstructorLines(source, path))
+        liveTransports.push(`${path}:${line}`);
+      return fileUrlPathnameLines(source, path).map((line) => `${path}:${line}`);
     });
+  if (liveTransports.length) {
+    console.error(`Use captured host transport constructors:\n${liveTransports.join("\n")}`);
+    process.exitCode = 1;
+  }
   if (urlPaths.length) {
     console.error(`Use fileURLToPath for filesystem paths:\n${urlPaths.join("\n")}`);
     process.exitCode = 1;

@@ -1,6 +1,11 @@
 import { FilesystemError, type WatchBatch } from "../core/filesystem.js";
 import { isRevoked } from "../core/filesystem-section.js";
 import { claimBootstrap } from "../core/control/bootstrap-claim.ts";
+import { Int32ArrayConstructor, atomicsAdd, atomicsStore } from "../proc/intrinsics/core.js";
+import {
+  SharedArrayBufferConstructor,
+  sharedArrayBufferByteLength,
+} from "../proc/intrinsics/host.js";
 import { VfsErrnoError, isVfsErrnoError } from "./errno.js";
 import { VfsGuestClient } from "./transport/guest-client.js";
 import {
@@ -137,28 +142,29 @@ const VFS_OWNER_STATE_SLOTS = 4096;
 export type LaneAllocator = () => SharedArrayBuffer;
 
 function initializeLane(allocateLane: LaneAllocator | undefined, ownerEpoch: number) {
-  const sab = allocateLane ? allocateLane() : new SharedArrayBuffer(LANE_TOTAL_BYTES);
-  if (sab.byteLength !== LANE_TOTAL_BYTES) throw new RangeError("VFS lane has the wrong size");
-  const ctrl = new Int32Array(sab, 0, 64);
-  Atomics.store(ctrl, WORD_STATE, LaneState.IDLE);
-  Atomics.store(ctrl, WORD_DOORBELL_STATE, DoorbellState.IDLE);
-  Atomics.store(ctrl, WORD_OWNER_EPOCH, ownerEpoch);
-  Atomics.store(ctrl, WORD_NAMESPACE_EPOCH, NAMESPACE_EPOCH_DISABLED);
+  const sab = allocateLane ? allocateLane() : new SharedArrayBufferConstructor(LANE_TOTAL_BYTES);
+  if (sharedArrayBufferByteLength(sab) !== LANE_TOTAL_BYTES)
+    throw new RangeError("VFS lane has the wrong size");
+  const ctrl = new Int32ArrayConstructor(sab, 0, 64);
+  atomicsStore(ctrl, WORD_STATE, LaneState.IDLE);
+  atomicsStore(ctrl, WORD_DOORBELL_STATE, DoorbellState.IDLE);
+  atomicsStore(ctrl, WORD_OWNER_EPOCH, ownerEpoch);
+  atomicsStore(ctrl, WORD_NAMESPACE_EPOCH, NAMESPACE_EPOCH_DISABLED);
   return sab;
 }
 
 /** Allocate the 8-byte atomic counter SAB shared by one `SharedFilesystem` instance. */
 export function createIdentityAllocator(): SharedArrayBuffer {
-  const sab = new SharedArrayBuffer(8);
-  const view = new Int32Array(sab);
-  Atomics.store(view, 0, 1); // next laneId
-  Atomics.store(view, 1, 2); // next pid (pid 1 = host root)
+  const sab = new SharedArrayBufferConstructor(8);
+  const view = new Int32ArrayConstructor(sab);
+  atomicsStore(view, 0, 1); // next laneId
+  atomicsStore(view, 1, 2); // next pid (pid 1 = host root)
   return sab;
 }
 
 /** Allocate the shared owner-state table (1 word per owner slot) for one `SharedFilesystem`. */
 export function createOwnerStatesBuffer(): SharedArrayBuffer {
-  return new SharedArrayBuffer(VFS_OWNER_STATE_SLOTS * 4);
+  return new SharedArrayBufferConstructor(VFS_OWNER_STATE_SLOTS * 4);
 }
 
 /** Synchronously allocate a new `VfsIdentity` (safe from both page and guest workers). */
@@ -176,14 +182,14 @@ export function allocateVfsIdentity(options: {
 }): VfsIdentity {
   // Allocate before taking ids, so a refused reservation consumes nothing.
   const sab = initializeLane(options.allocateLane, options.ownerEpoch);
-  const counter = new Int32Array(options.allocator);
-  const laneId = Atomics.add(counter, 0, 1);
-  const pid = options.pid ?? Atomics.add(counter, 1, 1);
+  const counter = new Int32ArrayConstructor(options.allocator);
+  const laneId = atomicsAdd(counter, 0, 1);
+  const pid = options.pid ?? atomicsAdd(counter, 1, 1);
   const owner = ((laneId - 1) % (VFS_OWNER_STATE_SLOTS - 1)) + 1;
   const ownerStates = options.ownerStates ?? createOwnerStatesBuffer();
-  Atomics.store(new Int32Array(ownerStates), owner, 1);
-  const sections = new SharedArrayBuffer(4);
-  const ownRevocation = new SharedArrayBuffer(4);
+  atomicsStore(new Int32ArrayConstructor(ownerStates), owner, 1);
+  const sections = new SharedArrayBufferConstructor(4);
+  const ownRevocation = new SharedArrayBufferConstructor(4);
   const caller: CallerContext = {
     uid: options.caller?.uid ?? ROOT_CALLER.uid,
     gid: options.caller?.gid ?? ROOT_CALLER.gid,
@@ -253,8 +259,8 @@ export function createSiblingVfsIdentity(
   allocateLane?: LaneAllocator,
 ): VfsIdentity {
   const sab = initializeLane(allocateLane, parent.ownerEpoch);
-  const counter = new Int32Array(parent.allocator);
-  const laneId = Atomics.add(counter, 0, 1);
+  const counter = new Int32ArrayConstructor(parent.allocator);
+  const laneId = atomicsAdd(counter, 0, 1);
   return {
     owner: parent.owner,
     laneId,

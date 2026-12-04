@@ -28,6 +28,7 @@ export {
   arrayAppend,
 } from "./intrinsics/core.ts";
 export {
+  MessageChannelConstructor,
   atomicsOr,
   atomicsWaitAsync,
   atomicsWaitAsyncFor,

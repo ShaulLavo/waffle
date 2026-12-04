@@ -52,6 +52,11 @@ export interface KernelWorkerInitConfig {
   readonly reloadGraceMs?: number;
   /** Aggregate tmpfs memory budget in bytes (default 512 MiB). */
   readonly tmpfsBytes?: number;
+  /**
+   * Set when the page answers release requests: how long a takeover waits for its answer before
+   * counting the silence as a decline. Without it, a takeover releases at once.
+   */
+  readonly releaseTimeoutMs?: number;
 }
 
 /** A kernel object the page reaches only through its table handle (Spec §12 proxies). */
@@ -298,8 +303,28 @@ interface HostOwnerLostNotification {
   readonly message: string;
 }
 
+/**
+ * Another owner asked to take `workspace` over. The page answers `"release"` or `"decline"` on
+ * `reply` once its release handler settles; the kernel closes no disk before then. `reply` is
+ * this attempt's own port, closed once the kernel decides, so a late answer reaches nobody. The
+ * kernel declines at `expiresAt` (epoch ms): the page skips a request it receives later and gives
+ * its handler only the time left.
+ */
+interface HostReleaseRequestNotification {
+  readonly type: "release-request";
+  readonly workspace: string;
+  readonly expiresAt: number;
+  readonly reply: MessagePort;
+}
+
 /** Unsolicited kernel-to-page messages. */
-export type KernelWorkerNotification = HostWatchNotification | HostOwnerLostNotification;
+export type KernelWorkerNotification =
+  | HostWatchNotification
+  | HostOwnerLostNotification
+  | HostReleaseRequestNotification;
+
+/** Posts one notification to the page, moving `transfer` with it. */
+export type KernelEventSink = (msg: KernelWorkerNotification, transfer?: Transferable[]) => void;
 
 export type KernelWorkerResponse =
   | {
@@ -314,6 +339,8 @@ export type KernelWorkerResponse =
       readonly ok: false;
       readonly errno?: number;
       readonly code?: string;
+      /** The requested unmount removed a mount before reporting its error. */
+      readonly mountTableChanged?: true;
       readonly message: string;
     };
 
