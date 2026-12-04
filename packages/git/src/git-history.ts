@@ -153,9 +153,18 @@ export async function gitCheckout(context: GitContext, args: readonly string[]) 
   arity(parsed.paths, parsed.named.has("-b") ? 0 : 1, 1);
   const created = parsed.named.get("-b");
   if (created !== undefined) return createBranch(context, created, parsed.paths[0] ?? "HEAD");
-  // Native checks out `HEAD` in place: HEAD stays attached and local changes stay.
-  if (parsed.paths[0] === "HEAD") return;
-  return switchTo(context, parsed.paths[0]!, true);
+  const name = parsed.paths[0]!;
+  if (name === "HEAD" || name === "@") return checkoutHead(context, name);
+  return switchTo(context, name, true);
+}
+
+/** Native checks out `HEAD` (and `@`) in place: HEAD stays attached and local changes stay. An
+ * unborn HEAD names nothing, so like native the name falls through to an unmatched pathspec. */
+async function checkoutHead(context: GitContext, name: string) {
+  const head = await resolveRevision(context, "HEAD");
+  if (head === undefined)
+    throw new GitFailure(`pathspec '${name}' did not match a local revision`, 1);
+  await requireUtf8Names(context, [head.oid]);
 }
 
 /** `switch` is checkout restricted to branches: `-c` creates, otherwise the name must be a
@@ -198,9 +207,14 @@ async function install(context: GitContext, ref: string, commit: string) {
   await git.checkout({ ...context, ref });
 }
 
-/** Native's `checkout.guess`: a name only one remote has becomes a local tracking branch. */
+/** How native `git_config_bool` spells false; upstream returns an unknown key as text. */
+const FALSE = new Set(["false", "no", "off", "0", ""]);
+
+/** Native's `checkout.guess`: unless that config is false, a name only one remote has becomes
+ * a local tracking branch. */
 async function checkoutGuess(context: GitContext, name: string, detach: boolean) {
-  const found = await trackingRefs(context, name);
+  const guess = !FALSE.has(String(await git.getConfig({ ...context, path: "checkout.guess" })));
+  const found = guess ? await trackingRefs(context, name) : [];
   if (found.length > 1) {
     const remotes = found.map(({ remote }) => remote).join(", ");
     throw new GitFailure(`'${name}' is a branch on several remotes: ${remotes}`, 128);

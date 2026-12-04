@@ -112,30 +112,39 @@ async function looseRef(context: GitContext, ref: string) {
   }
 }
 
-/** The object a unique hexadecimal prefix of 4 to 39 digits names, like native `get_short_oid`. */
-export async function abbreviatedObject(context: GitContext, prefix: string) {
-  if (!SHORT_OID.test(prefix)) return undefined;
+/** The objects a hexadecimal prefix of 4 to 39 digits could name: none, one, or all of them. */
+async function prefixObjects(context: GitContext, prefix: string): Promise<string[]> {
+  if (!SHORT_OID.test(prefix)) return [];
   try {
-    return await git.expandOid({ ...context, oid: prefix.toLowerCase() });
+    return [await git.expandOid({ ...context, oid: prefix.toLowerCase() })];
   } catch (error) {
-    if (error instanceof git.Errors.NotFoundError) return undefined;
-    if (error instanceof git.Errors.AmbiguousError)
-      throw new GitFailure(`ambiguous object prefix '${prefix}'; use a longer object ID`, 128);
+    if (error instanceof git.Errors.NotFoundError) return [];
+    if (error instanceof git.Errors.AmbiguousError) return error.data.matches;
     throw error;
   }
+}
+
+/** The object a unique hexadecimal prefix names, like native `get_short_oid`; an ambiguous
+ * prefix is refused. */
+export async function abbreviatedObject(context: GitContext, prefix: string) {
+  const [oid, ...others] = await prefixObjects(context, prefix);
+  if (others.length)
+    throw new GitFailure(`ambiguous object prefix '${prefix}'; use a longer object ID`, 128);
+  return oid;
 }
 
 /**
  * Resolve a revision as native `get_oid` does: a full object ID, else the first ref the name
  * abbreviates, else a unique object ID prefix, optionally followed by `~<n>` and `^<n>` steps.
- * `@` means `HEAD`. Returns undefined when nothing matches.
+ * `@` means `HEAD`. Returns undefined when nothing matches, when a prefix is ambiguous, and when
+ * a step reaches a missing object or one that is not a commit.
  */
 export async function resolveRevision(
   context: GitContext,
   revision: string,
 ): Promise<Revision | undefined> {
   const [, base = "", steps = ""] = /^(.+?)((?:[~^]\d*)*)$/u.exec(revision) ?? [];
-  const named = await baseRevision(context, base === "@" ? "HEAD" : base);
+  const named = await baseRevision(context, base === "@" ? "HEAD" : base, steps !== "");
   if (!named || !steps) return named;
   let oid: string | undefined = named.oid;
   for (const [, kind, count] of steps.matchAll(/([~^])(\d*)/gu)) {
@@ -145,22 +154,37 @@ export async function resolveRevision(
   return oid === undefined ? undefined : { oid };
 }
 
-async function baseRevision(context: GitContext, name: string): Promise<Revision | undefined> {
+/** A base followed by steps must be a commit, so like native `GET_OID_COMMITTISH` an ambiguous
+ * prefix resolves when exactly one candidate peels to a commit. */
+async function baseRevision(
+  context: GitContext,
+  name: string,
+  committish: boolean,
+): Promise<Revision | undefined> {
   if (FULL_OID.test(name)) return { oid: name.toLowerCase() };
   const [match] = await matchingRefs(context, name);
   if (match) return match;
-  const oid = await abbreviatedObject(context, name);
-  return oid === undefined ? undefined : { oid };
+  const candidates = await prefixObjects(context, name);
+  if (candidates.length === 1) return { oid: candidates[0]! };
+  if (!committish) return undefined;
+  const commits = await Promise.all(Array.from(candidates, (oid) => commitOf(context, oid)));
+  const [commit, ...others] = new Set(commits.filter((oid) => oid !== undefined));
+  return commit === undefined || others.length ? undefined : { oid: commit };
 }
 
 /** `~<n>` follows first parents n times; `^<n>` takes the nth parent, and `^0` the commit. */
 async function ancestor(context: GitContext, oid: string, kind: string | undefined, count: number) {
-  const { oid: commit, commit: parsed } = await git.readCommit({ ...context, oid });
-  if (kind === "^") return count === 0 ? commit : parsed.parent[count - 1];
-  let current = count === 0 ? commit : parsed.parent[0];
-  for (let step = 1; step < count && current !== undefined; step++)
-    current = (await git.readCommit({ ...context, oid: current })).commit.parent[0];
+  const commit = await commitOf(context, oid);
+  if (commit === undefined || count === 0) return commit;
+  if (kind === "^") return (await parents(context, commit))[count - 1];
+  let current: string | undefined = commit;
+  for (let step = 0; step < count && current !== undefined; step++)
+    current = (await parents(context, current))[0];
   return current;
+}
+
+async function parents(context: GitContext, commit: string) {
+  return (await git.readCommit({ ...context, oid: commit })).commit.parent;
 }
 
 /** The commit a resolved object names, peeling annotated tags; undefined for a missing
@@ -185,11 +209,10 @@ export async function trackingRefs(context: GitContext, name: string) {
   const found: { remote: string; ref: string; oid: string }[] = [];
   for (const { remote } of await git.listRemotes(context)) {
     const specs: unknown[] = await git.getConfigAll({ ...context, path: `remote.${remote}.fetch` });
-    const refs = new Set(specs.flatMap((spec) => mapRefspec(String(spec), branch) ?? []));
-    for (const ref of refs) {
-      const oid = await exactRef(context, ref);
-      if (oid) found.push({ remote, ref, oid });
-    }
+    // Native `query_refspecs` takes the first refspec that maps the branch.
+    const ref = specs.map((spec) => mapRefspec(String(spec), branch)).find(Boolean);
+    const oid = ref && (await exactRef(context, ref));
+    if (ref && oid) found.push({ remote, ref, oid });
   }
   return found;
 }

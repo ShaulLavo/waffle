@@ -795,7 +795,16 @@ test("the host CLI refuses a raw ref name instead of listing no refs", async () 
       staleStats(host, ["base"]);
     },
     ".git/refs/heads/raw\\xff",
-    [["branch"], ["checkout", "topic"], ["switch", "topic"], ["merge", "topic"], ["status"]],
+    [
+      ["branch"],
+      ["checkout", "topic"],
+      ["switch", "topic"],
+      ["merge", "topic"],
+      ["status"],
+      ["checkout", "HEAD"],
+      ["checkout", "@"],
+      ["rev-parse", "--verify", "HEAD"],
+    ],
   );
 });
 

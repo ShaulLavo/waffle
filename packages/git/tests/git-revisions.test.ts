@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -43,6 +44,18 @@ function sides(git: Native, dir: string) {
   git("checkout", "-q", "-b", "side2", "main");
   commit(git, dir, "two");
   git("checkout", "-q", "main");
+}
+
+/** Write a blob whose object ID starts with `prefix`, so the prefix names it and a commit. */
+function collidingBlob(dir: string, prefix: string) {
+  for (let index = 0; ; index++) {
+    const content = `collide ${index}\n`;
+    const header = `blob ${Buffer.byteLength(content)}\0`;
+    const oid = createHash("sha1").update(header + content).digest("hex");
+    if (!oid.startsWith(prefix)) continue;
+    execFileSync("git", ["hash-object", "-w", "--stdin"], { cwd: dir, env: environment, input: content });
+    return;
+  }
 }
 
 interface Recipe {
@@ -216,6 +229,78 @@ const recipes: Record<string, Recipe> = {
       ["switch", "both"],
       ["checkout", "lost"],
       ["switch", "lost"],
+    ],
+  },
+  "a remote-only branch whose name has a quote": {
+    setup(git, dir) {
+      sides(git, dir);
+      git("remote", "add", "origin", "https://example.invalid/origin.git");
+      git("update-ref", 'refs/remotes/origin/feat"quote', "side1");
+    },
+    commands: [
+      ["switch", 'feat"quote'],
+      ["checkout", 'feat"quote'],
+    ],
+  },
+  "HEAD spelled @ with an unstaged edit": {
+    setup(git, dir) {
+      commit(git, dir, "base");
+      writeFileSync(join(dir, "base"), "changed\n");
+    },
+    commands: [
+      ["checkout", "@"],
+      ["checkout", "HEAD"],
+    ],
+  },
+  "HEAD in a repository with no commits": {
+    setup() {},
+    commands: [
+      ["checkout", "HEAD"],
+      ["checkout", "@"],
+    ],
+  },
+  "ancestry steps after a prefix that a commit and a blob share": {
+    setup(git, dir) {
+      commit(git, dir, "base");
+      git("checkout", "-q", "-b", "line");
+      commit(git, dir, "one");
+      commit(git, dir, "two");
+      git("checkout", "-q", "main");
+      collidingBlob(dir, git("rev-parse", "line").trim().slice(0, 4));
+    },
+    commands: [
+      (git) => ["merge", `${git("rev-parse", "line").trim().slice(0, 4)}~1`],
+      (git) => ["checkout", `${git("rev-parse", "line").trim().slice(0, 4)}^`],
+      (git) => ["checkout", "-b", "fresh", `${git("rev-parse", "line").trim().slice(0, 4)}~1`],
+      (git) => ["merge", git("rev-parse", "line").trim().slice(0, 4)],
+      (git) => ["checkout", git("rev-parse", "line").trim().slice(0, 4)],
+      ["merge", `${"1".repeat(40)}~1`],
+      ["checkout", `${"1".repeat(40)}~1`],
+    ],
+  },
+  "a remote-only branch with checkout.guess off": {
+    setup(git, dir) {
+      sides(git, dir);
+      git("remote", "add", "origin", "https://example.invalid/origin.git");
+      git("update-ref", "refs/remotes/origin/feat", "side1");
+      git("config", "checkout.guess", "false");
+    },
+    commands: [
+      ["checkout", "feat"],
+      ["switch", "feat"],
+    ],
+  },
+  "a remote whose two fetch refspecs both map a branch": {
+    setup(git, dir) {
+      sides(git, dir);
+      git("remote", "add", "origin", "https://example.invalid/origin.git");
+      git("config", "--add", "remote.origin.fetch", "+refs/heads/feat:refs/remotes/mirror/feat");
+      git("update-ref", "refs/remotes/origin/feat", "side1");
+      git("update-ref", "refs/remotes/mirror/feat", "side2");
+    },
+    commands: [
+      ["checkout", "feat"],
+      ["switch", "feat"],
     ],
   },
   "HEAD and names that match nothing": {

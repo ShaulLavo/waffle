@@ -197,6 +197,17 @@ function parseBuffer(buffer) {
 `,
     core: true,
   },
+  {
+    // Writing a config section did not escape its subsection, so a branch named `a"b` wrote
+    // `[branch "a"b"]`, which native Git cannot parse. The reader already unescapes `\x`.
+    pristine: `        if (subsection != null) {
+          return \`[\${section} "\${subsection}"]\`
+        }`,
+    patched: `        if (subsection != null) {
+          // Waffle: escape '"' and '\\\\' in the subsection, as native Git writes it.
+          return \`[\${section} "\${subsection.replace(/["\\\\]/g, '\\\\$&')}"]\`
+        }`,
+  },
 ];
 
 /** One upstream edit. `core` hunks exist only in the main entry, not in `managers`. */
