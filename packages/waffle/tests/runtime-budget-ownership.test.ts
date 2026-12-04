@@ -76,6 +76,32 @@ test("a startup observer that throws after the filesystem Worker exists stops th
   `);
 });
 
+test("an exit-watch post that throws before the filesystem client exists stops the Worker and keeps that error", () => {
+  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+  runScript(`
+    import assert from "node:assert/strict";
+    let terminated=0;
+    let refuse=true;
+    const Native=globalThis.Worker;
+    globalThis.Worker=class extends Native{
+      postMessage(message,transfer){
+        if(refuse&&message?.type==="holdExitLock"){refuse=false;throw new Error("exit lock post failed")}
+        return super.postMessage(message,transfer);
+      }
+      terminate(){terminated++;return super.terminate()}
+    };
+    // Bun has no Web Locks; the page watches its kernel's exit only where they exist.
+    Object.defineProperty(navigator,"locks",{configurable:true,value:{request:()=>new Promise(()=>{}),query:async()=>({held:[],pending:[]})}});
+    const {createRuntime}=await import(${url("../runtime.ts")});
+    assert.throws(()=>createRuntime(),(error)=>error.message==="exit lock post failed");
+    delete navigator.locks;
+    assert.equal(terminated,1);
+    // The Worker stopped, so the page and its charges were released.
+    const runtime=createRuntime();
+    await runtime.dispose();
+  `);
+});
+
 test("an adopted root's control buffers stay charged while its embedder still holds them", () => {
   const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
   runScript(`

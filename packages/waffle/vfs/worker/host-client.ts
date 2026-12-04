@@ -113,6 +113,14 @@ export class VfsWorkerHostClient {
   }
 
   /**
+   * Whether a reply can still arrive. A request rejected while this holds was refused by the
+   * kernel; one rejected after it was abandoned here, whatever the kernel did with it.
+   */
+  get answering(): boolean {
+    return !this.fatal && !this.disposed;
+  }
+
+  /**
    * Terminal failure fence: reject every pending and every later request, end every watch,
    * and report the loss once. Idempotent.
    */

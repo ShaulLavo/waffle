@@ -571,6 +571,100 @@ test("a refused owner lane admission keeps its charge until the owner drops its 
   expect(identity.laneId).toBeGreaterThan(0);
 });
 
+/** A real owner service behind a recording page port; `sent` lists what the page posted it. */
+function recordedOwner(host: ConstructorParameters<typeof ProcessOwnerHost>[0]["kernel"]) {
+  const worker = new InProcessOwnerWorker();
+  const post = worker.postMessage.bind(worker);
+  const sent: string[] = [];
+  worker.postMessage = (message: OwnerControlMessage) => {
+    sent.push(message.type);
+    // A Worker gets its own wrapper of the lane, which the page's ledger never sees.
+    if (message.type === "kernel") post({ ...message, lane: structuredClone(message.lane) });
+    else post(message);
+  };
+  const owner = new ProcessOwnerHost({
+    worker: () => worker as unknown as Worker,
+    kernel: host,
+    allocate: (length) => new SharedArrayBuffer(length),
+    launch() {},
+    fault() {},
+  });
+  return { worker, owner, sent };
+}
+
+function startOwner(fs: SharedFilesystem, owner: ProcessOwnerHost) {
+  const root = createWorkerProcessTransport({ capacity: 4 });
+  root.data = { pipeRegistry: new PipePublicationRegistry().handle() };
+  const identity = fs.createIdentity();
+  owner.registerImage(owner.registerRoot(root, identity), root, identity);
+  return identity;
+}
+
+/** The one authority lane `fs` tracks. */
+function authorityLane(fs: SharedFilesystem) {
+  const lanes = Reflect.get(fs, "authorityLanes") as Map<number, { admission: Promise<string> }>;
+  expect(lanes.size).toBe(1);
+  return Array.from(lanes.values())[0]!;
+}
+
+test("an admission reply lost with a kernel that did not stop proves nothing to the owner", async () => {
+  const { fs, fake } = await ledgerRealm();
+  // The kernel admits the lane, but its reply never reaches the page.
+  const deliver = Reflect.get(fake, "deliver") as (data: unknown) => void;
+  const attaches = new Set<number>();
+  const post = fake.postMessage.bind(fake);
+  fake.postMessage = (message: KernelWorkerRequest) => {
+    if (message.type === "attachAuthorityLane") attaches.add(message.id);
+    post(message);
+  };
+  Reflect.set(fake, "deliver", (data: { id?: number }) => {
+    if (!attaches.has(data.id ?? 0)) deliver.call(fake, data);
+  });
+  // The first stop fails: the kernel, and every record it holds, lives on.
+  const terminate = fake.terminate.bind(fake);
+  let failures = 1;
+  fake.terminate = () => {
+    if (failures-- > 0) throw new Error("terminate failed");
+    terminate();
+  };
+  const { owner, sent } = recordedOwner({
+    open: (stopped) => fs.openSpawnLane(stopped),
+    fence: (laneId) => fs.fenceSpawnLane(laneId),
+  });
+  cleanup.push(() => owner.dispose());
+  const identity = startOwner(fs, owner);
+  await until(() => laneCount(fake) === 1, "the kernel's admission of the owner's lane");
+  fake.onerror?.({ message: "kernel crashed" } as ErrorEvent);
+  const admission = await authorityLane(fs).admission;
+  // No stop proof: the owner's held exits and rollbacks keep waiting for a real stop.
+  expect(sent).not.toContain("kernel-stopped");
+  expect(admission).toBe("lost");
+  // The owner is gone, but nothing proves the kernel's records are: the lane stays held.
+  owner.dispose();
+  authorityLane(fs);
+  await fs.dispose().catch(() => {});
+  expect(fs.stopped).toBe(true);
+  expect(identity.laneId).toBeGreaterThan(0);
+});
+
+test("a process owner whose stop throws keeps the filesystem's lanes from the runtime's refund", async () => {
+  const { fs } = await ledgerRealm();
+  const { worker, owner } = recordedOwner({
+    open: (stopped) => fs.openSpawnLane(stopped),
+    fence: (laneId) => fs.fenceSpawnLane(laneId),
+  });
+  const identity = startOwner(fs, owner);
+  expect(await authorityLane(fs).admission).toBe("admitted");
+  worker.terminate = () => {
+    throw new Error("terminate failed");
+  };
+  expect(() => owner.dispose()).toThrow("terminate failed");
+  await fs.dispose();
+  // Both filesystem Workers stopped, but the owner may still map its lane.
+  expect(fs.stopped).toBe(false);
+  expect(identity.laneId).toBeGreaterThan(0);
+});
+
 const OPFS_LOST_PROBE = `
 const { OpfsExtentDisk } = await import(process.argv[1]);
 const settle = (promise) => promise.then(() => "resolved", (error) => error.errno);
