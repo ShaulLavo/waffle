@@ -2,7 +2,7 @@ import { commandDisposals, commandOwners } from "./browser/command-owner.js";
 import type { WorkerSource } from "./browser/worker/source.js";
 import { snapshotCommand } from "./proc/command-options.js";
 import type { CommandResult, RunningCommand, SpawnCommandOptions } from "./proc/start-command.js";
-import { preview1Workers } from "./programs/preview1.js";
+import { preview1Launch, preview1Workers } from "./programs/preview1.js";
 
 export type { WorkerSource } from "./browser/worker/source.js";
 export type { CommandResult, RunningCommand, SpawnCommandOptions } from "./proc/start-command.js";
@@ -57,6 +57,9 @@ import type {
   BrowserProcessBrokerOptions,
 } from "./browser/process-broker.js";
 export type { WorkerMemoryObservation } from "./browser/process-broker.js";
+import type { WorkerLaunchOptions } from "./browser/process-broker/contracts.js";
+import type { RuntimeWorkerRequest } from "./browser/worker.js";
+import type { WorkerProcessTransport } from "./proc/worker-client.js";
 import type { OperationDiagnostics } from "./browser/operations/types.js";
 export type {
   OperationDiagnostics,
@@ -138,8 +141,12 @@ export type RuntimeFilesystem = Omit<
   | "exitSpawned"
   | "bindSpawnPort"
   | "fenceSpawnPort"
+  | "releaseLanes"
+  | "createPrivateIdentity"
+  | "exposeProcess"
   | "detachSibling"
   | "beginRuntimeDispose"
+  | "drainForDisposal"
   | "stopWatches"
   | "mounts"
   | "createViewPort"
@@ -168,6 +175,7 @@ export type ProcessService = Omit<
   | "adoptCommandRoot"
   | "commandSpawn"
   | "retireCommandRoot"
+  | "commandRootFailed"
   | "commandPipeHost"
   | "checkCommandCleanup"
   | "stopCommandRoot"
@@ -1011,6 +1019,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
             revoke: (identity) => filesystem.revoke(identity),
             reap: (identity) => filesystem.reap(identity),
             quiesce: (identity) => filesystem.quiesce(identity),
+            releaseLanes: (identity, unmapped) => filesystem.releaseLanes(identity, unmapped),
             stageSuccessor: (source, keptFds) => filesystem.stageSuccessor(source, keptFds),
             attachSpawned: (template, child) => filesystem.attachSpawned(template, child),
             exitSpawned: (pid) => filesystem.exitSpawned(pid),
@@ -1071,13 +1080,49 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
             }
             return borrowed;
           };
+          const exposeLanes = (transport: WorkerProcessTransport | undefined) => {
+            const lanes = (transport?.data as { filesystem?: { pid: number } } | undefined)
+              ?.filesystem;
+            if (lanes) filesystem.exposeProcess(lanes.pid);
+          };
           service = borrow<ProcessService>(
             owner,
             processCapabilities,
             assertLive,
-            new Map([["ready", ready]]),
+            new Map<PropertyKey, unknown>([
+              ["ready", ready],
+              // A public handle carries the process's lanes beyond the runtime.
+              [
+                "transportFor",
+                (pid: number) => {
+                  const transport = owner.transportFor(pid);
+                  exposeLanes(transport);
+                  return transport;
+                },
+              ],
+              [
+                "launchWorker",
+                (context: ProcessContext, options: WorkerLaunchOptions<RuntimeWorkerRequest>) => {
+                  // An embedder's own Worker script receives the lanes and may pass them on;
+                  // only the runtime's Preview 1 Worker is known to keep them.
+                  if (!options[preview1Launch]) exposeLanes(owner.transportFor(context.pid));
+                  return owner.launchWorker(context, options);
+                },
+              ],
+              [
+                "networkPathScope",
+                (context: ProcessContext, directory: number) => {
+                  const scope = owner.networkPathScope(context, directory);
+                  filesystem.exposeProcess(scope.filesystem.pid);
+                  return scope;
+                },
+              ],
+            ]),
           );
-          commandOwners.set(service, owner);
+          commandOwners.set(service, {
+            broker: owner,
+            identity: () => filesystem.createPrivateIdentity(),
+          });
           return service;
         },
         (error: unknown) => {
@@ -1130,13 +1175,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
         await attempt(() => watchRetirement);
         if (!pendingStartup && !filesystem.ownershipLost) {
           filesystem.beginRuntimeDispose();
-          await attempt(async () => {
-            try {
-              await filesystem.drain();
-            } catch (error) {
-              if (!filesystem.ownershipLost) throw error;
-            }
-          });
+          await attempt(() => filesystem.drainForDisposal());
         }
         // Keep the backend and relays alive while every admitted filesystem request fences.
         const failuresBeforeFences = failures.length;

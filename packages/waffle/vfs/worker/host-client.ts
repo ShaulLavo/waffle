@@ -66,6 +66,10 @@ export class VfsWorkerHostClient {
   private nextId = 1;
   private disposed = false;
   private fatal: Error | undefined;
+  /** The Worker is lost: not even its shutdown can be asked for. */
+  private lost = false;
+  /** Fenced by its owner: only the shutdown request still reaches a Worker that may be live. */
+  private fenced = false;
   private mountTable: readonly MountInfo[] = [];
   /** The Worker's exit lock this page watches, and the withdrawal of its wait. */
   private exitWatch: { readonly name: string; readonly withdraw: AbortController } | undefined;
@@ -117,18 +121,36 @@ export class VfsWorkerHostClient {
    * and report the loss once. Idempotent.
    */
   fail(error: Error): void {
-    if (this.fatal) return;
-    this.fatal = error;
+    if (this.lost) return;
+    this.lost = true;
+    this.fenced = false;
     this.stopExitWatch();
+    this.close(error);
+    this.onFatal?.(error);
+  }
+
+  /**
+   * The owner's fence after a refused startup: reject every pending and later request with
+   * `error` and end every watch, but still admit the shutdown request, since the Worker may live
+   * on. The exit watch stays armed until the owner stops the Worker or disposes it. No loss is
+   * reported. Idempotent.
+   */
+  fence(error: Error): void {
+    if (this.fatal) return;
+    this.fenced = true;
+    this.close(error);
+  }
+
+  private close(error: Error): void {
+    this.fatal ??= error;
     this.mountTable = [];
     this.rejectPending(error);
     const listeners = Array.from(this.watchListeners);
     this.watchListeners.clear();
-    // A throwing watch callback must not skip the remaining watches or the loss report.
+    // A throwing watch callback must not skip the remaining watches or the caller's loss report.
     for (const [watchId, listener] of listeners) {
       isolate(() => listener({ type: "watch-event", watchId, kind: "closed", events: [] }));
     }
-    this.onFatal?.(error);
   }
 
   private notify(data: KernelWorkerNotification): void {
@@ -180,12 +202,15 @@ export class VfsWorkerHostClient {
     const watch = this.exitWatch;
     const locks = (globalThis as { navigator?: { locks?: LockManager } }).navigator?.locks;
     if (!held || !locks || watch?.name !== name) return;
-    const exited = () => this.fail(new VfsOwnerLostError(KERNEL_EXITED));
+    const exited = () => {
+      // A grant racing a withdrawal is not a loss: the owner already stopped the Worker.
+      if (this.exitWatch === watch) this.fail(new VfsOwnerLostError(KERNEL_EXITED));
+    };
     void locks.request(name, { signal: watch.withdraw.signal }, exited).catch(() => {});
   }
 
   /** Withdraw the page's wait, and let the Worker drop its lock (its owner may keep it running). */
-  private stopExitWatch(): void {
+  stopExitWatch(): void {
     const watch = this.exitWatch;
     if (!watch) return;
     watch.withdraw.abort();
@@ -212,15 +237,31 @@ export class VfsWorkerHostClient {
   /**
    * Start the kernel in `options.worker`. The caller created that Worker and terminates it; a
    * bundler only emits a Worker it can see as `new Worker(new URL(...))` where it is created.
+   * A failed startup withdraws the exit watch, so the caller may keep the Worker and start it
+   * again.
    */
   static create(
     config: KernelWorkerInitConfig,
     options: { readonly worker: Worker },
-  ): {
-    readonly client: VfsWorkerHostClient;
-    readonly ready: Promise<KernelWorkerInitResult["value"]>;
-  } {
-    const client = new VfsWorkerHostClient(options.worker);
+  ): StartedKernelClient {
+    return VfsWorkerHostClient.start(config, options.worker, false);
+  }
+
+  /**
+   * `create` for the filesystem facade, which owns the Worker's whole life: a failed startup keeps
+   * the exit watch, since the kernel may still run, and the facade withdraws it once it stopped or
+   * disposed the Worker. No `create` or `open` option reaches this.
+   */
+  static createForOwner(config: KernelWorkerInitConfig, worker: Worker): StartedKernelClient {
+    return VfsWorkerHostClient.start(config, worker, true);
+  }
+
+  private static start(
+    config: KernelWorkerInitConfig,
+    worker: Worker,
+    retainExitWatch: boolean,
+  ): StartedKernelClient {
+    const client = new VfsWorkerHostClient(worker);
     client.watchExit();
     const transfer: Transferable[] = [];
     for (const m of config.mounts) {
@@ -240,7 +281,7 @@ export class VfsWorkerHostClient {
         },
         (err: unknown) => {
           // A failed startup is not a loss to report; the Worker's owner stops it.
-          client.stopExitWatch();
+          if (!retainExitWatch) client.stopExitWatch();
           throw err;
         },
       );
@@ -251,7 +292,7 @@ export class VfsWorkerHostClient {
     config: KernelWorkerInitConfig,
     options: { readonly worker: Worker },
   ): Promise<VfsWorkerHostClient> {
-    const { client, ready } = VfsWorkerHostClient.create(config, options);
+    const { client, ready } = VfsWorkerHostClient.create(config, { worker: options.worker });
     await ready;
     return client;
   }
@@ -740,7 +781,7 @@ export class VfsWorkerHostClient {
     transfer: Transferable[] = [],
     onPart?: PendingRequest["onPart"],
   ): Promise<unknown> {
-    if (this.fatal) return Promise.reject(this.fatal);
+    if (this.fatal && !(this.fenced && body.type === "dispose")) return Promise.reject(this.fatal);
     if (this.disposed) return Promise.reject(disposedError());
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
@@ -748,6 +789,11 @@ export class VfsWorkerHostClient {
       this.worker.postMessage({ ...body, id }, transfer);
     });
   }
+}
+
+interface StartedKernelClient {
+  readonly client: VfsWorkerHostClient;
+  readonly ready: Promise<KernelWorkerInitResult["value"]>;
 }
 
 type DistributiveOmit<T, K extends keyof T> = T extends unknown ? Omit<T, K> : never;
@@ -767,7 +813,8 @@ function isolate(callback: () => void): void {
 
 function decodeWorkerError(msg: Extract<KernelWorkerResponse, { readonly ok: false }>): Error {
   if (msg.code === "UNSUPPORTED_FORMAT") return new UnsupportedFormatError(msg.message);
-  if (msg.code === REPLY_SEND_FAILED) return new ReplySendError(msg.message);
+  if (msg.code === REPLY_SEND_FAILED)
+    return new ReplySendError(msg.message, msg.succeeded === true);
   if (msg.errno !== undefined) return new VfsErrnoError(msg.errno as ErrnoCode, msg.message);
   return new Error(msg.message);
 }
