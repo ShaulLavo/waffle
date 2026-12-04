@@ -300,33 +300,39 @@ test("failed control verdict and its original error remain blocking", async () =
   });
 });
 
+/** Runs the supervising fixture once for `mode`, joins it, and returns its exit and output. */
+async function superviseOnce(mode: string, resultPath: string) {
+  const child = Bun.spawn([process.execPath, fixture, "supervise", mode, resultPath], {
+    env: testEnv(),
+    timeout: childCapMs,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  try {
+    const [code, stdout, stderr] = await Promise.all([
+      child.exited,
+      new Response(child.stdout).text(),
+      new Response(child.stderr).text(),
+    ]);
+    return { code, stdout, stderr };
+  } finally {
+    if (child.exitCode === null) child.kill();
+    await child.exited;
+  }
+}
+
 test("a process spawn exception retains its original identity and a final report", async () => {
   await temporary(async (root) => {
     const resultPath = join(root, "result.json");
-    const child = Bun.spawn([process.execPath, fixture, "supervise", "spawn-failure", resultPath], {
-      env: testEnv(),
-      timeout: childCapMs,
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    try {
-      const [code, stdout, stderr] = await Promise.all([
-        child.exited,
-        new Response(child.stdout).text(),
-        new Response(child.stderr).text(),
-      ]);
-      expect(code).toBe(1);
-      const summary = await Bun.file(resultPath).json();
-      expect(summary.controls).toEqual([]);
-      expect(summary.exitCode).toBe(1);
-      expect(summary.process).toEqual({ kind: "not-started" });
-      expect(summary.supervisorError).toContain("ENOENT");
-      expect(stderr).toContain("ENOENT");
-      expect(stdout).toContain('"browserControls":');
-    } finally {
-      if (child.exitCode === null) child.kill();
-      await child.exited;
-    }
+    const { code, stdout, stderr } = await superviseOnce("spawn-failure", resultPath);
+    expect(code).toBe(1);
+    const summary = await Bun.file(resultPath).json();
+    expect(summary.controls).toEqual([]);
+    expect(summary.exitCode).toBe(1);
+    expect(summary.process).toEqual({ kind: "not-started" });
+    expect(summary.supervisorError).toContain("ENOENT");
+    expect(stderr).toContain("ENOENT");
+    expect(stdout).toContain('"browserControls":');
   });
 });
 
@@ -457,38 +463,23 @@ for (const signal of ["SIGINT", "SIGTERM"])
     await temporary(async (root) => {
       const resultPath = join(root, "interrupted.json");
       const mode = `interrupted-${signal}`;
-      const child = Bun.spawn([process.execPath, fixture, "supervise", mode, resultPath], {
-        env: testEnv(),
-        timeout: childCapMs,
-        stdout: "pipe",
-        stderr: "pipe",
-      });
-      try {
-        const [code, stdout, stderr] = await Promise.all([
-          child.exited,
-          new Response(child.stdout).text(),
-          new Response(child.stderr).text(),
-        ]);
-        expect(code).toBe(1);
-        const summary = await Bun.file(resultPath).json();
-        expect(summary.signals).toEqual([signal]);
-        expect(summary.process).toEqual({ kind: "exited", exitCode: 1, signalCode: null });
-        expect(summary.supervisorError).toBeNull();
-        expect(summary.controls).toEqual([
-          {
-            engine: "synthetic",
-            control: mode,
-            status: "fail",
-            error: "Error: Browser controls interrupted",
-          },
-        ]);
-        expect(await Bun.file(`${resultPath}.controls.json`).json()).toEqual(summary.controls);
-        expect(await Bun.file(summary.stderrPath).text()).toBe(stderr);
-        expect(stderr).toContain("Browser controls interrupted");
-        expect(stdout).not.toContain('"control":"later"');
-      } finally {
-        if (child.exitCode === null) child.kill();
-        await child.exited;
-      }
+      const { code, stdout, stderr } = await superviseOnce(mode, resultPath);
+      expect(code).toBe(1);
+      const summary = await Bun.file(resultPath).json();
+      expect(summary.signals).toEqual([signal]);
+      expect(summary.process).toEqual({ kind: "exited", exitCode: 1, signalCode: null });
+      expect(summary.supervisorError).toBeNull();
+      expect(summary.controls).toEqual([
+        {
+          engine: "synthetic",
+          control: mode,
+          status: "fail",
+          error: "Error: Browser controls interrupted",
+        },
+      ]);
+      expect(await Bun.file(`${resultPath}.controls.json`).json()).toEqual(summary.controls);
+      expect(await Bun.file(summary.stderrPath).text()).toBe(stderr);
+      expect(stderr).toContain("Browser controls interrupted");
+      expect(stdout).not.toContain('"control":"later"');
     });
   });
