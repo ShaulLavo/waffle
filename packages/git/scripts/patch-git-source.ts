@@ -11,6 +11,50 @@ const replacement = `  // Full precision plus the racy-index window: coarse or e
     e.mtimeNanoseconds !== s.mtimeNanoseconds ||
     e.ctimeNanoseconds !== s.ctimeNanoseconds ||
     s.mtimeSeconds >= Math.floor(Date.now() / 1000) - 1
+}
+
+// Waffle: native Git writes the index through \`index.lock\` (lockfile.c,
+// hold_lock_file_for_update): create the lock exclusively, then rename it over the index. A
+// command that writes the index takes the lock before it reads anything and passes it here as
+// \`cache.indexLock\`; renaming the lock gives it up. Any other write takes the lock now and,
+// as native \`repo_update_index_if_able\` (read-cache.c) verifies, writes only over the index
+// this copy was read from. Another writer's lock or write fails the command instead of being
+// clobbered, and a gentle write, the stat refresh that native \`status\` makes only when it can,
+// skips instead. Returns the new index's stats, or null when it skipped.
+async function writeIndexLocked(fs, filepath, read, index, cache, gentle) {
+  const promises = fs._original_unwrapped_fs.promises ?? fs._original_unwrapped_fs;
+  const lock = \`\${filepath}.lock\`;
+  const held = cache.indexLock?.held === true;
+  try {
+    if (held) cache.indexLock.held = false;
+    await promises.writeFile(lock, await index.toObject(), held ? undefined : { flag: 'wx' });
+  } catch (error) {
+    if (held || error?.code !== 'EEXIST') throw error
+    if (gentle) return null
+    throw new Error(\`Unable to create '\${lock}': File exists. Another git process seems to be running in this repository; if not, remove the file and try again.\`)
+  }
+  let renamed = false;
+  try {
+    if (!sameStats(read, await fs.lstat(filepath))) {
+      if (gentle) return null
+      throw new Error(\`\${filepath} changed while this command was using it; not overwriting it\`)
+    }
+    await promises.rename(lock, filepath);
+    renamed = true;
+  } finally {
+    if (!renamed) await promises.unlink(lock);
+  }
+  return fs.lstat(filepath)
+}
+
+// Waffle: whether two stats of the index name the same file contents: inode, size and full
+// timestamps. Both absent means the index did not exist either time.
+function sameStats(a, b) {
+  if (!a || !b) return !a && !b
+  const x = normalizeStats(a);
+  const y = normalizeStats(b);
+  return ['ino', 'size', 'mtimeSeconds', 'mtimeNanoseconds', 'ctimeSeconds', 'ctimeNanoseconds']
+    .every(key => x[key] === y[key])
 }`;
 
 const incompleteMerge = `        trees: [TREE({ ref: results.oid })],
@@ -196,6 +240,43 @@ function parseBuffer(buffer) {
       }
 `,
     core: true,
+  },
+  {
+    // The index was written in place, with only an in-process lock: a concurrent native Git
+    // command could interleave with it or have its own index write clobbered.
+    pristine: `  static async acquire({ fs, gitdir, cache, allowUnmerged = true }, closure) {`,
+    patched: `  // Waffle: \`gentle\` marks a stat refresh, written only if the index lock can be taken.
+  static async acquire({ fs, gitdir, cache, allowUnmerged = true, gentle = false }, closure) {`,
+  },
+  {
+    pristine: `        const buffer = await index.toObject();
+        await fs.write(filepath, buffer);
+        // Update cached stat value
+        theIndexCache.stats.set(filepath, await fs.lstat(filepath));
+        index._dirty = false;`,
+    patched: `        // Waffle: write through index.lock; see writeIndexLocked.
+        let written = null;
+        try {
+          written = await writeIndexLocked(
+            fs, filepath, theIndexCache.stats.get(filepath), index, cache, gentle
+          );
+        } finally {
+          index._dirty = false;
+          // A write that failed or was skipped leaves this copy ahead of the file: read it again.
+          if (written === null) {
+            theIndexCache.map.delete(filepath);
+            theIndexCache.stats.delete(filepath);
+          }
+        }
+        // Update cached stat value
+        if (written !== null) theIndexCache.stats.set(filepath, written);`,
+  },
+  {
+    pristine: `    await GitIndexManager.acquire({ fs, gitdir, cache }, async index => {
+      for (const { filepath, stage, stats, oid } of refreshQueue) {`,
+    patched: `    // Waffle: a refresh only records stats, so like native it is skipped when the lock is held.
+    await GitIndexManager.acquire({ fs, gitdir, cache, gentle: true }, async index => {
+      for (const { filepath, stage, stats, oid } of refreshQueue) {`,
   },
 ];
 

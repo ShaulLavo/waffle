@@ -16,7 +16,15 @@ export interface GitContext {
   readonly dir: string;
   readonly invocation: GitInvocation;
   /** isomorphic-git's cache for one command, so each packfile is parsed once. */
-  readonly cache: object;
+  readonly cache: GitCache;
+}
+
+/**
+ * Upstream's per-command cache. `indexLock` is this command's hold on `.git/index.lock`, which
+ * the patched index writer gives up when it renames the lock over the index.
+ */
+export interface GitCache {
+  indexLock?: { held: boolean };
 }
 
 export function options(

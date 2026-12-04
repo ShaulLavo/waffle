@@ -16,7 +16,7 @@ import { gitDiff } from "./git-diff";
 import { gitMerge } from "./git-merge";
 import { requireUtf8Names } from "./git-names";
 import { gitStash } from "./git-stash";
-import { conflictStatus } from "./git-index";
+import { conflictStatus, withIndexLock } from "./git-index";
 import { gitRevParse } from "./git-revision";
 
 export async function runGit(fs: GitFilesystem, invocation: GitInvocation): Promise<number> {
@@ -119,6 +119,10 @@ async function gitAdd(context: GitContext, args: readonly string[]) {
     throw new GitFailure("nothing specified to add", 129);
   const specs = paths.map((path) => pathspec(context, path));
   const force = flags.has("-f") || flags.has("--force");
+  return withIndexLock(context, () => addPaths(context, specs, update, force));
+}
+
+async function addPaths(context: GitContext, specs: string[], update: boolean, force: boolean) {
   await requireUtf8Names(context);
   const rows = await git.statusMatrix({ ...context, ignored: force });
   for (const spec of specs) await requirePath(context, spec, rows);

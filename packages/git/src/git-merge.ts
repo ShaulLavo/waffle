@@ -8,6 +8,7 @@ import {
   options,
   type GitContext,
 } from "./git-context";
+import { withIndexLock } from "./git-index";
 import { requireUtf8Names } from "./git-names";
 
 export async function clearMerge(context: GitContext) {
@@ -23,9 +24,7 @@ export async function gitMerge(context: GitContext, args: readonly string[]) {
   if (parsed.flags.has("--abort")) {
     arity(args, 1);
     if (!merging) throw new GitFailure("no merge to abort");
-    await requireUtf8Names(context);
-    await git.abortMerge(context);
-    return clearMerge(context);
+    return withIndexLock(context, () => abort(context));
   }
   arity(parsed.paths, 1);
   if (merging) throw new GitFailure("finish or abort the current merge first", 1);
@@ -42,6 +41,27 @@ export async function gitMerge(context: GitContext, args: readonly string[]) {
   const head = await git.resolveRef({ ...context, ref: ours });
   const bases: string[] = await git.findMergeBase({ ...context, oids: [head, target.commit] });
   await requireUtf8Names(context, [target.commit].concat(bases));
+  // Like native, a merge that is already up to date leaves the index alone and needs no lock.
+  if (bases.includes(target.commit)) return;
+  const merge = { parsed, target, ours, head };
+  return withIndexLock(context, () => mergeCommit(context, merge));
+}
+
+async function abort(context: GitContext) {
+  await requireUtf8Names(context);
+  await git.abortMerge(context);
+  await clearMerge(context);
+}
+
+interface Merge {
+  readonly parsed: ReturnType<typeof options>;
+  readonly target: { readonly ref: string; readonly commit: string };
+  readonly ours: string;
+  readonly head: string;
+}
+
+async function mergeCommit(context: GitContext, { parsed, target, ours, head }: Merge) {
+  const theirs = parsed.paths[0];
   await clean(context);
   const author = await identity(context, "AUTHOR");
   const committer = await identity(context, "COMMITTER");

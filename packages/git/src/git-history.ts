@@ -1,4 +1,5 @@
 import { clearMerge } from "./git-merge";
+import { withIndexLock } from "./git-index";
 import { requireUtf8Names } from "./git-names";
 import * as git from "isomorphic-git";
 import {
@@ -22,6 +23,10 @@ export async function gitCommit(context: GitContext, args: readonly string[]) {
       "commit requires a nonempty -m message; editors and hooks are unsupported",
       129,
     );
+  return withIndexLock(context, () => commit(context, message, parsed.flags.has("--allow-empty")));
+}
+
+async function commit(context: GitContext, message: string, allowEmpty: boolean) {
   await requireUtf8Names(context);
   const mergeHead = `${context.dir}/.git/MERGE_HEAD`;
   const parent = (await exists(context.fs, mergeHead))
@@ -38,7 +43,7 @@ export async function gitCommit(context: GitContext, args: readonly string[]) {
       message,
       author,
       committer,
-      disallowEmpty: parent === undefined && !parsed.flags.has("--allow-empty"),
+      disallowEmpty: parent === undefined && !allowEmpty,
       parent,
     });
     if (parent) await clearMerge(context);
@@ -155,6 +160,17 @@ export async function gitCheckout(context: GitContext, args: readonly string[]) 
   const name = parsed.paths[0] ?? "HEAD";
   const target =
     created === undefined ? await checkoutTarget(context, name) : await startPoint(context, name);
+  const install = () => checkoutCommit(context, target, created);
+  // Like native, only a new branch at HEAD leaves the index alone and needs no index lock.
+  if (created !== undefined && !parsed.paths.length) return install();
+  return withIndexLock(context, install);
+}
+
+async function checkoutCommit(
+  context: GitContext,
+  target: { ref: string; commit: string },
+  created: string | undefined,
+) {
   await requireUtf8Names(context, [target.commit]);
   await clean(context);
   if (created !== undefined) return createAndCheckout(context, created, target.ref);

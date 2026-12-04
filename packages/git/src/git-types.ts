@@ -32,7 +32,10 @@ export interface GitStat {
 export interface GitFilesystem {
   readonly promises: {
     readFile(path: string, encoding?: string | { encoding?: string }): Promise<Uint8Array | string>;
-    writeFile(path: string, data: Uint8Array | string): Promise<void>;
+    /** `flag: "wx"` creates the file exclusively, failing with code `EEXIST` if it exists. */
+    writeFile(path: string, data: Uint8Array | string, options?: { flag?: "wx" }): Promise<void>;
+    /** Replace `to` with `from` in one step, as POSIX `rename` does. */
+    rename(from: string, to: string): Promise<void>;
     unlink(path: string): Promise<void>;
     readdir(path: string): Promise<string[]>;
     mkdir(path: string): Promise<void>;
