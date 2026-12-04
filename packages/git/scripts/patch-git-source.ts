@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
@@ -12,7 +12,8 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { basename, dirname, join, relative, resolve } from "node:path";
+import { basename, dirname, join, posix, relative, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 
 const original = "  return staleness\n}";
@@ -375,11 +376,11 @@ export const patchedPackage = ".build/isomorphic-git";
 const copyPath = "node_modules/isomorphic-git";
 
 /**
- * One bounded upstream correctness patch, applied before bundling or running Git. Reads the
- * package from wherever `root` resolves it, builds the patched copy whole under a temporary name,
- * renames it into place and then repoints the `#isomorphic-git` link with one rename, so readers
- * see the previous copy or the new one, never a mix. The copy's `node_modules` links each
- * dependency to where the installed package resolves it.
+ * One bounded upstream correctness patch, applied before bundling or running Git. Reads and
+ * checks the package from wherever `root` resolves it. Then, holding the build lock, builds the
+ * patched copy under a temporary name, renames it into place and repoints the `#isomorphic-git`
+ * link with one rename, so readers see the previous copy or the new one, never a mix. The copy
+ * links each dependency to where the installed package resolves it.
  */
 export function patchGitSource(root = resolve(import.meta.dirname, "..")) {
   const installed = installedPackage(root);
@@ -398,13 +399,22 @@ export function patchGitSource(root = resolve(import.meta.dirname, "..")) {
   const manifest = JSON.parse(files[0][1].toString("utf8")) as {
     dependencies: Record<string, string>;
   };
-  const links = dependencyLinks(installed, root, Object.keys(manifest.dependencies));
+  const links = dependencyLinks(installed, root, Object.keys(manifest.dependencies)).concat(
+    nestedModules(installed, files),
+  );
   const copies = resolve(root, patchedCopies);
-  const name = digest(files, links);
-  publishCopy(join(copies, name), files, links);
   const link = resolve(root, patchedPackage);
-  linkAtomically(link, relative(dirname(link), join(copies, name, copyPath)), copies);
-  removeStaleCopies(copies, name);
+  const name = digest(files, links);
+  mkdirSync(copies, { recursive: true });
+  withBuildLock(`${link}.lock`, () => {
+    const directory = join(copies, name);
+    if (!existsSync(directory)) publishCopy(copies, directory, files, links);
+    const previous = unlessMissing(() => readlinkSync(link));
+    linkAtomically(link, relative(dirname(link), join(directory, copyPath)), copies);
+    // A reader may have resolved the link just before the swap, so its old copy stays too.
+    const old = previous && relative(copies, resolve(dirname(link), previous)).split(/[\\/]/)[0];
+    removeStaleCopies(copies, [name].concat(old ?? []));
+  });
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url))
@@ -436,14 +446,43 @@ function lookup(name: string, from: string) {
  * `node_modules` first, and `buffer`, which the patch imports, where `root` resolves it: the Git
  * package declares that dependency.
  */
-function dependencyLinks(installed: string, root: string, dependencies: readonly string[]) {
+function dependencyLinks(
+  installed: string,
+  root: string,
+  dependencies: readonly string[],
+): (readonly [string, string])[] {
   return dependencies
     .map((name) => [name, lookup(name, installed)] as const)
     .concat([["buffer", lookup("buffer", resolve(root))]])
     .map(([name, target]) => {
       assert.ok(target, `${name} is not installed for ${installed}`);
-      return [name, target] as const;
+      return [`node_modules/${name}`, target];
     });
+}
+
+/**
+ * The `node_modules` directories inside the installed package that Node searches before the
+ * package root's for a copied file, such as `managers/node_modules` for `managers/index.cjs`.
+ * The copy links each one at the same path.
+ */
+function nestedModules(installed: string, files: readonly (readonly [string, Buffer])[]) {
+  const directories = new Set(
+    files.flatMap(([file]) => {
+      const ancestors: string[] = [];
+      for (
+        let directory = posix.dirname(file);
+        directory !== ".";
+        directory = posix.dirname(directory)
+      )
+        ancestors.push(directory);
+      return ancestors;
+    }),
+  );
+  return Array.from(directories)
+    .sort()
+    .map((directory) => posix.join(directory, "node_modules"))
+    .filter((modules) => existsSync(join(installed, modules)))
+    .map((modules) => [modules, realpathSync(join(installed, modules))] as const);
 }
 
 function verified(file: string, content: Buffer, expected: string) {
@@ -462,7 +501,7 @@ function digest(
 ) {
   const hash = createHash("sha256");
   for (const [file, content] of files) hash.update(`${file}\0${sha256(content)}\0`);
-  for (const [name, target] of links) hash.update(`node_modules/${name}\0${target}\0`);
+  for (const [path, target] of links) hash.update(`${path}\0${target}\0`);
   return hash.digest("hex").slice(0, 16);
 }
 
@@ -507,71 +546,61 @@ export function pristineSource(file: string, source: string) {
 }
 
 /**
- * Write the copy under a temporary name and rename the finished directory to `directory`. A
- * concurrent build that published the same digest first wrote the same bytes, so its copy stands.
+ * Run `task` holding the build lock: an exclusive SQLite transaction on the file at `path`. SQLite
+ * takes an OS file lock, which the OS drops when its holder exits, even when it is killed.
  */
+function withBuildLock(path: string, task: () => void) {
+  const lock = new DatabaseSync(path);
+  try {
+    lock.exec("PRAGMA busy_timeout = 120000");
+    lock.exec("BEGIN EXCLUSIVE");
+    try {
+      task();
+    } finally {
+      lock.exec("ROLLBACK");
+    }
+  } finally {
+    lock.close();
+  }
+}
+
+/** Write the copy under a temporary name and rename the finished directory to `directory`. */
 function publishCopy(
+  copies: string,
   directory: string,
   files: readonly (readonly [string, Buffer])[],
   links: readonly (readonly [string, string])[],
 ) {
-  if (existsSync(directory)) return;
-  const temporary = `${directory}.tmp-${process.pid}-${randomUUID()}`;
-  try {
-    for (const [file, content] of files) {
-      const path = join(temporary, copyPath, file);
-      mkdirSync(dirname(path), { recursive: true });
-      writeFileSync(path, content);
-    }
-    for (const [name, target] of links) {
-      const path = join(temporary, copyPath, "node_modules", name);
-      mkdirSync(dirname(path), { recursive: true });
-      symlinkSync(target, path, "junction");
-    }
-    renameInto(temporary, directory);
-  } finally {
-    rmSync(temporary, { recursive: true, force: true });
+  const temporary = join(copies, "copy.tmp");
+  rmSync(temporary, { recursive: true, force: true });
+  for (const [file, content] of files) {
+    const path = join(temporary, copyPath, file);
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, content);
   }
+  for (const [path, target] of links) {
+    mkdirSync(dirname(join(temporary, copyPath, path)), { recursive: true });
+    symlinkSync(target, join(temporary, copyPath, path), "junction");
+  }
+  renameSync(temporary, directory);
 }
 
-function renameInto(temporary: string, directory: string) {
-  try {
-    renameSync(temporary, directory);
-  } catch (error) {
-    const code = errorCode(error);
-    if ((code !== "EEXIST" && code !== "ENOTEMPTY") || !existsSync(directory)) throw error;
-  }
-}
-
-/** Point the link at `path` to `target`, replacing an older link with one rename. The temporary
- * link lives in `scratch`, where a killed run's leftover is removed as stale. */
-function linkAtomically(path: string, target: string, scratch: string) {
+/** Point the link at `path` to `target`, replacing an older link with one rename. */
+function linkAtomically(path: string, target: string, copies: string) {
   if (unlessMissing(() => readlinkSync(path)) === target) return;
-  const temporary = join(scratch, `link.tmp-${process.pid}-${randomUUID()}`);
+  const temporary = join(copies, "link.tmp");
+  rmSync(temporary, { force: true });
   symlinkSync(target, temporary, "junction");
-  try {
-    renameSync(temporary, path);
-  } finally {
-    rmSync(temporary, { force: true });
-  }
+  renameSync(temporary, path);
 }
 
-/** Remove copies of other digests, and temporary directories whose build has exited. */
-function removeStaleCopies(copies: string, current: string) {
-  for (const entry of readdirSync(copies)) {
-    const builder = /\.tmp-(\d+)-/.exec(entry)?.[1];
-    if (entry === current || (builder && running(Number(builder)))) continue;
-    rmSync(join(copies, entry), { recursive: true, force: true });
-  }
-}
-
-function running(pid: number) {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return errorCode(error) === "EPERM";
-  }
+/**
+ * With the build lock held, remove every copy but `kept`, and whatever a killed build left: no
+ * other build is writing.
+ */
+function removeStaleCopies(copies: string, kept: readonly string[]) {
+  for (const entry of readdirSync(copies))
+    if (!kept.includes(entry)) rmSync(join(copies, entry), { recursive: true, force: true });
 }
 
 /** `read()`, or `undefined` when the path does not exist yet. */

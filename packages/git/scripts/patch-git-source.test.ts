@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
+  cpSync,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -78,7 +79,7 @@ test("a linked directory inside the package is read, not written", async (contex
 
 test("a nested dependency wins over a hoisted one, as for the installed package", async (context) => {
   // Bun's hoisted layout when the root needs ignore@7: isomorphic-git gets its own ignore@5.
-  const { root, store } = fixture(context, "hoisted", { nestedIgnore: true });
+  const { root, store } = fixture(context, "hoisted", { nestedIgnore: "package" });
   const before = snapshot(store);
   patchGitSource(root);
   assert.deepEqual(snapshot(store), before);
@@ -88,6 +89,24 @@ test("a nested dependency wins over a hoisted one, as for the installed package"
   );
   // The hoisted ignore throws when loaded.
   await assertPatched(root);
+});
+
+test("each copied entry resolves dependencies from its own directory first", (context) => {
+  const { root, store } = fixture(context, "hoisted", { nestedIgnore: "managers" });
+  const before = snapshot(store);
+  patchGitSource(root);
+  assert.deepEqual(snapshot(store), before);
+  const installed = installedPackage(root);
+  for (const entry of ["index.cjs", "managers/index.cjs"])
+    assert.equal(
+      createRequire(join(root, patchedPackage, entry)).resolve("ignore"),
+      createRequire(join(installed, entry)).resolve("ignore"),
+      entry,
+    );
+  assert.notEqual(
+    createRequire(join(installed, "index.cjs")).resolve("ignore"),
+    createRequire(join(installed, "managers/index.cjs")).resolve("ignore"),
+  );
 });
 
 test("a second run rewrites nothing", (context) => {
@@ -110,9 +129,7 @@ test(
     const reference = fixture(context, "store");
     patchGitSource(reference.root);
     const fresh = copySnapshot(reference.root);
-    const published = basename(
-      dirname(dirname(realpathSync(join(reference.root, patchedPackage)))),
-    );
+    const published = copyName(reference.root);
     // Count the filesystem changes of a full rebuild, then kill one rebuild before each of the
     // first steps, one in the middle and each of the last steps: publishing, relinking, cleanup.
     const steps = Number((await killedBuild(withPreviousCopy(context).root, 0)).stdout);
@@ -129,11 +146,58 @@ test(
         isDeepStrictEqual(copy, previous) || isDeepStrictEqual(copy, fresh),
         `step ${step} left a mixed copy`,
       );
-      // The next build completes the copy and removes the previous one and any leftovers.
+      // The next build completes the copy and removes what the killed one left. Only the copy
+      // the link named before, here the previous one, may stay beside it.
       patchGitSource(root);
       assert.deepEqual(copySnapshot(root), fresh);
-      assert.deepEqual(readdirSync(join(root, patchedCopies)), [published]);
+      assert.deepEqual(
+        readdirSync(join(root, patchedCopies)).filter((entry) => entry !== "node_modules"),
+        [published],
+      );
     }
+  },
+);
+
+test(
+  "interleaved builds always leave the link on a complete copy",
+  { timeout: 60_000 },
+  async (context) => {
+    const { root, modules, scratch } = fixture(context, "store");
+    patchGitSource(root);
+    // Each build sees another install of crc-32, so each publishes a copy of its own.
+    relink(modules, "crc-32", join(scratch, "crc-32-first"));
+    const paused = join(scratch, "paused");
+    const resume = join(scratch, "resume");
+    const started = join(scratch, "started");
+    const reads = watchLink(root);
+    const first = run(pausedBuild(root, paused, resume));
+    const builds = [first];
+    try {
+      // The first build has published its copy and stops before it swaps the link.
+      await waitFor(() => existsSync(paused), builds, 20_000, "the first build to pause");
+      relink(modules, "crc-32", join(scratch, "crc-32-second"));
+      builds.push(run(startedBuild(root, started)));
+      await waitFor(() => existsSync(started), builds, 20_000, "the second build to start");
+      // Give the second build time to reach the build lock before the first one goes on.
+      await new Promise((done) => setTimeout(done, 300));
+      writeFileSync(resume, "");
+      const results = await within(
+        Promise.all(builds.map((build) => build.exited)),
+        30_000,
+        "both builds to finish",
+      );
+      for (const result of results) assert.equal(result.code, 0, result.stderr);
+    } finally {
+      for (const build of builds) build.child.kill("SIGKILL");
+      await reads.stop();
+    }
+    assert.deepEqual(reads.failures, []);
+    assert.equal(brokenLink(root), undefined);
+    // The second build keeps the first one's copy, which the link named before its swap.
+    const entries = readdirSync(join(root, patchedCopies));
+    assert.equal(entries.length, 2, entries.join(", "));
+    assert.ok(entries.includes(copyName(root)));
+    await assertPatched(root);
   },
 );
 
@@ -142,22 +206,40 @@ test("concurrent builds publish one complete copy", { timeout: 60_000 }, async (
   const before = snapshot(store);
   const gate = join(root, "go");
   const builds = Array.from({ length: 4 }, (_, index) => run(gatedBuild(root, gate, index)));
-  const exits: unknown[] = [];
-  builds.forEach((build, index) => build.exited.then((result) => (exits[index] = result)));
   try {
     // Start every build at once, after each has loaded the script.
-    while (!builds.every((_, index) => existsSync(`${gate}-${index}`))) {
-      assert.deepEqual(exits.filter(Boolean), [], "a build exited before the gate opened");
-      await new Promise((done) => setTimeout(done, 10));
-    }
+    await waitFor(
+      () => builds.every((_, index) => existsSync(`${gate}-${index}`)),
+      builds,
+      20_000,
+      "every build to load",
+    );
     writeFileSync(gate, "");
-    for (const result of await Promise.all(builds.map((build) => build.exited)))
+    const results = await within(
+      Promise.all(builds.map((build) => build.exited)),
+      30_000,
+      "every build to finish",
+    );
+    for (const result of results)
       assert.deepEqual(result, { code: 0, signal: null, stdout: "", stderr: "" });
   } finally {
     for (const build of builds) build.child.kill("SIGKILL");
   }
   assert.deepEqual(snapshot(store), before);
   await assertPatched(root);
+});
+
+test("a build that never starts ends the wait, and the child is killed", async () => {
+  const stalled = run([process.execPath, "-e", "setInterval(() => {}, 1000)"]);
+  try {
+    await assert.rejects(
+      waitFor(() => false, [stalled], 300, "the stalled build to start"),
+      /the stalled build to start did not happen within 300 ms/,
+    );
+  } finally {
+    stalled.child.kill("SIGKILL");
+  }
+  assert.equal((await stalled.exited).signal, "SIGKILL");
 });
 
 for (const [file, change] of [
@@ -179,12 +261,13 @@ for (const [file, change] of [
  * An install of isomorphic-git. `store` keeps the package in a fake Bun global store and links it
  * through `node_modules/.bun` as Bun does, `direct` links `node_modules/isomorphic-git` straight to
  * the store entry, and `hoisted` installs it in the checkout's own `node_modules`. The package's
- * dependencies link to the real ones of this checkout.
+ * dependencies link to the real ones of this checkout. `nestedIgnore` nests the real `ignore` in
+ * the package, or in its `managers` directory, and hoists an `ignore@7.0.5` beside it.
  */
 function fixture(
   context: TestContext,
   layout: "store" | "direct" | "hoisted",
-  options: { linkManagers?: boolean; nestedIgnore?: boolean } = {},
+  options: { linkManagers?: boolean; nestedIgnore?: "package" | "managers" } = {},
 ) {
   const scratch = mkdtempSync(join(tmpdir(), "waffle-git-patch-"));
   context.after(() => rmSync(scratch, { recursive: true, force: true }));
@@ -209,12 +292,9 @@ function fixture(
     if (name !== "isomorphic-git" && !name.startsWith(".") && !existsSync(join(modules, name)))
       symlinkSync(realpathSync(join(dirname(upstream), name)), join(modules, name), "junction");
   if (options.nestedIgnore) {
-    mkdirSync(join(pkg, "node_modules"));
-    symlinkSync(
-      realpathSync(join(modules, "ignore")),
-      join(pkg, "node_modules/ignore"),
-      "junction",
-    );
+    const nested = join(pkg, options.nestedIgnore === "managers" ? "managers" : "", "node_modules");
+    mkdirSync(nested, { recursive: true });
+    symlinkSync(realpathSync(join(modules, "ignore")), join(nested, "ignore"), "junction");
     rmSync(join(modules, "ignore"));
     mkdirSync(join(modules, "ignore"));
     writeFileSync(
@@ -223,7 +303,9 @@ function fixture(
     );
     writeFileSync(
       join(modules, "ignore/index.js"),
-      'throw new Error("loaded the hoisted ignore");\n',
+      options.nestedIgnore === "managers"
+        ? "module.exports = () => ({});\n"
+        : 'throw new Error("loaded the hoisted ignore");\n',
     );
   }
 
@@ -236,7 +318,14 @@ function fixture(
       "junction",
     );
   }
-  return { root, store };
+  return { root, store, modules, scratch };
+}
+
+/** Point dependency `name` in `modules` at a fresh copy of it at `copy`. */
+function relink(modules: string, name: string, copy: string) {
+  cpSync(realpathSync(join(modules, name)), copy, { recursive: true, dereference: true });
+  rmSync(join(modules, name));
+  symlinkSync(copy, join(modules, name), "junction");
 }
 
 /**
@@ -272,6 +361,43 @@ function copySnapshot(root: string) {
   return snapshot(realpathSync(join(root, patchedPackage)));
 }
 
+/** The directory in `.build/patched` that holds the copy the link names. */
+function copyName(root: string) {
+  return basename(dirname(dirname(realpathSync(join(root, patchedPackage)))));
+}
+
+/** Why the link does not name a complete copy, or `undefined` when it does. */
+function brokenLink(root: string) {
+  try {
+    const copy = realpathSync(join(root, patchedPackage));
+    const missing = packageFiles.filter((file) => !existsSync(join(copy, file)));
+    return missing.length ? `${copy} lacks ${missing.join(", ")}` : undefined;
+  } catch (error) {
+    return String(error);
+  }
+}
+
+/** Check the link as a reader would, every millisecond, until `stop`. A failure must persist
+ * for a second look, so a check that straddles two swaps does not count. */
+function watchLink(root: string) {
+  const failures: string[] = [];
+  let watching = true;
+  const loop = (async () => {
+    while (watching) {
+      const failure = brokenLink(root) && brokenLink(root);
+      if (failure) failures.push(failure);
+      await new Promise((done) => setTimeout(done, 1));
+    }
+  })();
+  return {
+    failures,
+    stop: async () => {
+      watching = false;
+      await loop;
+    },
+  };
+}
+
 /** The copy carries the hunks and loads with its dependencies from the install. */
 async function assertPatched(root: string) {
   const copy = join(root, patchedPackage);
@@ -299,6 +425,40 @@ function gatedBuild(root: string, gate: string, index: number) {
   ];
 }
 
+/** `patchGitSource(root)` in its own process, after it writes `started`. */
+function startedBuild(root: string, started: string) {
+  return [
+    process.execPath,
+    "-e",
+    `import(${JSON.stringify(script)}).then(({ patchGitSource }) => {
+      require("node:fs").writeFileSync(${JSON.stringify(started)}, "");
+      patchGitSource(${JSON.stringify(root)});
+    });`,
+  ];
+}
+
+/**
+ * `patchGitSource(root)` under Node, stopped before its second rename, after it has published its
+ * copy and before it swaps the link: it writes `paused` and waits for `resume`.
+ */
+function pausedBuild(root: string, paused: string, resume: string) {
+  const code = `const fs = require("node:fs");
+    const { existsSync, renameSync, writeFileSync } = fs;
+    let renames = 0;
+    fs.renameSync = (...args) => {
+      if (++renames === 2) {
+        writeFileSync(${JSON.stringify(paused)}, "");
+        while (!existsSync(${JSON.stringify(resume)}));
+      }
+      return renameSync(...args);
+    };
+    require("node:module").syncBuiltinESMExports();
+    import(${JSON.stringify(script)}).then(({ patchGitSource }) =>
+      patchGitSource(${JSON.stringify(root)}),
+    );`;
+  return ["node", "-e", code];
+}
+
 /**
  * `patchGitSource(root)` under Node, killed just before its `step`th filesystem change; with step
  * 0 it finishes and prints how many changes it made. `syncBuiltinESMExports` carries the counting
@@ -324,6 +484,40 @@ async function killedBuild(root: string, step: number) {
   const result = await run(["node", "-e", code]).exited;
   if (step === 0) assert.deepEqual([result.code, result.stderr], [0, ""]);
   return result;
+}
+
+type Build = ReturnType<typeof run>;
+
+/** Poll `ready` until it holds; fail when a build exits first or `timeout` ms pass. */
+async function waitFor(
+  ready: () => boolean,
+  builds: readonly Build[],
+  timeout: number,
+  what: string,
+) {
+  const deadline = Date.now() + timeout;
+  while (!ready()) {
+    const exited = builds.find((build) => build.child.exitCode !== null || build.child.signalCode);
+    if (exited) throw new Error(`a build exited before ${what}`);
+    if (Date.now() > deadline) throw new Error(`${what} did not happen within ${timeout} ms`);
+    await new Promise((done) => setTimeout(done, 10));
+  }
+}
+
+/** `promise`, or a failure once `timeout` ms pass. */
+async function within<T>(promise: Promise<T>, timeout: number, what: string) {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const expired = new Promise<never>((_, fail) => {
+    timer = setTimeout(
+      () => fail(new Error(`${what} did not happen within ${timeout} ms`)),
+      timeout,
+    );
+  });
+  try {
+    return await Promise.race([promise, expired]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 function run([command, ...args]: readonly string[]) {
