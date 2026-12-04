@@ -317,7 +317,26 @@ function recordedCollectionPid(evidence: string): number | undefined {
   return typeof owner.pid === "number" ? owner.pid : undefined;
 }
 
-async function collectorControl(interrupt: boolean, breakSink = false): Promise<void> {
+/**
+ * Freeze the collector once its collection child exists, as a loaded host can deschedule it or
+ * stall its fsyncs, so the child's preflight waits `ms` for the collector's acknowledgement.
+ */
+async function pauseCollector(collector: number, ms: number): Promise<void> {
+  const children = `/proc/${collector}/task/${collector}/children`;
+  const start = performance.now();
+  while (readFileSync(children, "utf8").trim() === "") {
+    if (performance.now() - start > 20_000) throw new Error("Collector never spawned its child");
+    await Bun.sleep(1);
+  }
+  process.kill(collector, "SIGSTOP");
+  try {
+    await Bun.sleep(ms);
+  } finally {
+    process.kill(collector, "SIGCONT");
+  }
+}
+
+async function collectorControl(interrupt: boolean, breakSink = false, pauseMs = 0): Promise<void> {
   const root = mkdtempSync(
     join(process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(), "waffle-root-collector-"),
   );
@@ -353,6 +372,7 @@ async function collectorControl(interrupt: boolean, breakSink = false): Promise<
     );
     const output = new Response(child.stdout).text();
     const errors = new Response(child.stderr).text();
+    if (pauseMs > 0) await pauseCollector(child.pid, pauseMs);
     if (!breakSink) {
       await waitForReady(join(evidence, "fixture-ready.json"), child, errors);
       const owner = JSON.parse(readFileSync(join(evidence, "collector-owner.json"), "utf8"));
@@ -426,6 +446,11 @@ test(
 test(
   "collector drains owned child cleanup after interruption and retains primary failure",
   () => collectorControl(true),
+  60_000,
+);
+test.if(process.platform === "linux")(
+  "collector admission waits out a collector stalled past five seconds before its acknowledgement",
+  () => collectorControl(false, false, 6_000),
   60_000,
 );
 test(

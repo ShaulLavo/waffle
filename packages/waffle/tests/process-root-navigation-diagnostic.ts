@@ -565,11 +565,18 @@ export async function collectionPreflight(root: string): Promise<void> {
   await waitForCollection(root, token);
 }
 
+/**
+ * Wait for the collector, the parent process, to acknowledge the probe once it is durable. A loaded
+ * host can stall its fsyncs or deschedule it for seconds, so the wait lasts while the collector
+ * lives. The cap only catches a hung collector: it stays below the tests' 40 s readiness cap.
+ */
 async function waitForCollection(root: string, token: string): Promise<void> {
   const ack = Bun.file(join(root, "collection-ack.json"));
+  const collector = process.ppid;
   const start = performance.now();
   while (!(await ack.exists())) {
-    if (performance.now() - start >= 5000) throw new Error("Durable collection preflight failed");
+    if (process.ppid !== collector) throw new Error("Collector exited before acknowledging");
+    if (performance.now() - start >= 30_000) throw new Error("Durable collection preflight failed");
     await Bun.sleep(20);
   }
   const value: unknown = JSON.parse(readFileSync(join(root, "collection-ack.json"), "utf8"));
