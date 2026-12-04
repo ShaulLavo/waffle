@@ -1,4 +1,5 @@
 import * as git from "#isomorphic-git";
+import { GitIndexManager } from "#isomorphic-git/managers";
 import { FileSystem } from "#isomorphic-git/models";
 import {
   arity,
@@ -11,7 +12,7 @@ import {
   text,
   type GitContext,
 } from "./git-context";
-import { replaceIndex, smudgeEntries, withIndexLock } from "./git-index";
+import { withIndexLock } from "./git-index";
 import { requireNewPaths, requireSafeNames } from "./git-names";
 
 export async function gitStash(context: GitContext, args: readonly string[]) {
@@ -114,24 +115,21 @@ async function push(context: GitContext, parsed: ReturnType<typeof options>) {
   const label = message
     ? `On ${branch}: ${message}`
     : `WIP on ${branch}: ${head.slice(0, 7)} ${subject}`;
-  // The snapshot rewrites or removes `.git/index` behind upstream's back, and upstream's index
-  // cache treats a removed index as unchanged, so it runs on a cache of its own that shares the
-  // command's index lock. Restoring the index bytes gives it a new mtime, which ends every
-  // entry's racy window without smudging it. Smudge what the stash saves, under the same lock, so
-  // the reset compares those files by content, and do it even when saving fails: otherwise
-  // status and a retried push would miss the edit.
-  const saved = tracked.filter(([, head, work, stage]) => head !== work || head !== stage);
-  try {
-    const cache = { indexLock: context.cache.indexLock, heldFiles: context.cache.heldFiles };
-    const oid = await snapshot({ ...context, cache }, head, tracked, untracked, label);
-    await saveEntry(context, oid, label);
-  } finally {
-    await smudgeEntries(context, new Set(saved.map(([path]) => path)));
-  }
+  // The snapshot only reads `.git/index`, so a failed push leaves it, and every entry's racy
+  // window, exactly as it was.
+  const oid = await snapshot(context, head, tracked, untracked, label);
+  await saveEntry(context, oid, label);
   await git.checkout({ ...context, ref: head, noUpdateHead: true, force: true });
   for (const path of untracked) await context.fs.promises.unlink(`${context.dir}/${path}`);
 }
 
+/**
+ * Write the stash commits as native `git stash` does with a temporary index file
+ * (`GIT_INDEX_FILE`): the index commit holds the index's tree, the work-tree commit that tree
+ * with each tracked path's work-tree file, and the untracked commit only the untracked files.
+ * The trees are built from the index entries and new blobs, so `.git/index` is never written:
+ * another Git command, or a push that stops partway, never sees it emptied or rewritten.
+ */
 async function snapshot(
   context: GitContext,
   head: string,
@@ -139,50 +137,92 @@ async function snapshot(
   untracked: string[],
   message: string,
 ) {
-  const indexPath = `${context.gitdir}/index`;
-  const original = (await exists(context.fs, indexPath))
-    ? await context.fs.promises.readFile(indexPath)
-    : undefined;
   const author = await identity(context, "AUTHOR");
   const committer = await identity(context, "COMMITTER");
-  const commit = (parent: string[], message: string) =>
-    git.commit({ ...context, parent, message, author, committer, noUpdateBranch: true });
-  try {
-    const index = await commit([head], "index on stash base");
-    await stageWorktree(context, tracked);
-    const work = await commit([head], message);
-    const tree = (await git.readCommit({ ...context, oid: work })).commit.tree;
-    const parent = [head, index];
-    if (untracked.length) parent.push(await untrackedCommit(context, untracked, commit));
-    return await git.commit({
-      ...context,
-      parent,
-      tree,
-      message,
-      author,
-      committer,
-      noUpdateBranch: true,
-    });
-  } finally {
-    await replaceIndex(context, original);
+  const commit = (parent: string[], tree: string, message: string) =>
+    git.commit({ ...context, parent, tree, message, author, committer, noUpdateBranch: true });
+  const staged = await indexEntries(context);
+  const index = await commit([head], await writeTree(context, staged), "index on stash base");
+  const autocrlf = await git.getConfig({ ...context, path: "core.autocrlf" });
+  const work = new Map(staged);
+  for (const [filepath, , status] of tracked) {
+    if (status === 0) work.delete(filepath);
+    else work.set(filepath, await worktreeBlob(context, filepath, autocrlf));
   }
+  const parent = [head, index];
+  if (untracked.length) {
+    const files = new Map<string, TreeFile>();
+    for (const filepath of untracked)
+      files.set(filepath, await worktreeBlob(context, filepath, autocrlf));
+    parent.push(await commit([], await writeTree(context, files), "untracked files on stash base"));
+  }
+  return commit(parent, await writeTree(context, work), message);
 }
 
-async function stageWorktree(context: GitContext, rows: git.StatusRow[]) {
-  for (const [filepath, , work] of rows) {
-    if (work === 0) await git.remove({ ...context, filepath });
-    else await git.add({ ...context, filepath, force: true });
-  }
+interface TreeFile {
+  readonly mode: number;
+  readonly oid: string;
 }
 
-async function untrackedCommit(
-  context: GitContext,
-  paths: string[],
-  commit: (parent: string[], message: string) => Promise<string>,
-) {
-  await git.remove({ ...context, filepath: await git.listFiles(context) });
-  for (const filepath of paths) await git.add({ ...context, filepath });
-  return commit([], "untracked files on stash base");
+/** The index's stage-0 entries. Like `git.commit` from the index, refuse unmerged paths. */
+async function indexEntries(context: GitContext) {
+  const entries = new Map<string, TreeFile>();
+  const unmerged: string[] = [];
+  await GitIndexManager.acquire(
+    { fs: new FileSystem(context.fs), gitdir: context.gitdir, cache: context.cache },
+    (index) => {
+      for (const entry of index.entriesFlat) {
+        if (entry.flags.stage) unmerged.push(entry.path);
+        else entries.set(entry.path, { mode: entry.mode, oid: entry.oid });
+      }
+    },
+  );
+  if (unmerged.length) throw new git.Errors.UnmergedPathsError(unmerged);
+  return entries;
+}
+
+/** Store a work-tree file as native `git add` would: its bytes with `core.autocrlf` applied,
+ * and the mode upstream's `normalizeMode` gives its stats, or a symbolic link's target. */
+async function worktreeBlob(context: GitContext, filepath: string, autocrlf: unknown) {
+  const path = `${context.dir}/${filepath}`;
+  const stats = await context.fs.promises.lstat(path);
+  const files = new FileSystem(context.fs);
+  if (stats.isSymbolicLink()) {
+    // The target's bytes, as native stores them: a target that is not valid UTF-8 must not be
+    // decoded, and a backslash is part of a POSIX target, not a separator to rewrite.
+    const blob = await files.readlink(path);
+    if (!blob) throw new git.Errors.NotFoundError(filepath);
+    return { mode: 0o120000, oid: await git.writeBlob({ ...context, blob }) };
+  }
+  const blob = await files.read(path, { autocrlf });
+  if (!(blob instanceof Uint8Array)) throw new git.Errors.NotFoundError(filepath);
+  const mode = stats.mode & 0o111 ? 0o100755 : 0o100644;
+  return { mode, oid: await git.writeBlob({ ...context, blob }) };
+}
+
+/** Write the nested trees for flat paths, as `git.commit` writes them from an index. */
+async function writeTree(context: GitContext, files: ReadonlyMap<string, TreeFile>) {
+  const entries: git.TreeEntry[] = [];
+  const directories = new Map<string, Map<string, TreeFile>>();
+  for (const [filepath, file] of files) {
+    const slash = filepath.indexOf("/");
+    if (slash < 0) {
+      entries.push(treeEntry(filepath, file));
+      continue;
+    }
+    const name = filepath.slice(0, slash);
+    const children = directories.get(name) ?? new Map<string, TreeFile>();
+    children.set(filepath.slice(slash + 1), file);
+    directories.set(name, children);
+  }
+  for (const [name, children] of directories)
+    entries.push({ mode: "040000", path: name, oid: await writeTree(context, children), type: "tree" });
+  return git.writeTree({ ...context, tree: entries });
+}
+
+function treeEntry(path: string, { mode, oid }: TreeFile): git.TreeEntry {
+  const type = mode === 0o160000 ? "commit" : "blob";
+  return { mode: mode.toString(8), path, oid, type };
 }
 
 async function saveEntry(context: GitContext, oid: string, message: string) {
