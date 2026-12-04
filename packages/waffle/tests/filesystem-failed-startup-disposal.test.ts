@@ -1,6 +1,6 @@
-import { afterEach, expect, test } from "bun:test";
+import { expect, test } from "bun:test";
 import { SharedFilesystem } from "../browser/shared-fs.js";
-import { createRuntime, type Runtime } from "../index.js";
+import { createRuntime } from "../index.js";
 import { Errno } from "../vfs/errno.js";
 import type { MountSpec } from "../vfs/public/types.js";
 import { postPageReply } from "../vfs/worker/page-replies.js";
@@ -12,32 +12,14 @@ import {
 } from "../vfs/worker/protocol.js";
 import { createBrowserWorkspacesApi } from "../workspaces.js";
 import {
-  installFakeBrowserStorage,
-  type FakeBrowserStorage,
-} from "./fixtures/fake-browser-storage.js";
+  catalogMountHarness,
+  diskMount,
+  rejection,
+  volumeName,
+} from "./fixtures/catalog-mount-harness.js";
 import { kernelWorkerClass } from "./fixtures/runtime-kernel-worker.js";
 
-const cleanup: (() => unknown)[] = [];
-afterEach(async () => {
-  for (const stop of cleanup.splice(0).reverse())
-    await Promise.resolve()
-      .then(stop)
-      .catch(() => {});
-});
-
-function withBrowserStorage(): FakeBrowserStorage {
-  const storage = installFakeBrowserStorage();
-  cleanup.push(() => storage.restore());
-  return storage;
-}
-
-// Settle through `.then`: Bun's `expect(promise).rejects` does not pump Worker replies.
-function rejection(promise: Promise<unknown>): Promise<unknown> {
-  return promise.then(
-    () => new Error("expected a rejection"),
-    (error: unknown) => error,
-  );
-}
+const { cleanup, withBrowserStorage, memoryRuntime } = catalogMountHarness();
 
 const hung = Symbol("hung");
 
@@ -51,21 +33,6 @@ function settled(pending: Promise<unknown>, capMs = 5_000): Promise<unknown> {
     Bun.sleep(capMs).then(() => hung),
   ]);
 }
-
-function memoryRuntime(): Runtime {
-  const Kernel = kernelWorkerClass();
-  const runtime = createRuntime({
-    filesystem: { storage: "memory" },
-    workers: { fs: () => new Kernel() as unknown as Worker },
-  });
-  cleanup.push(() => runtime.dispose());
-  return runtime;
-}
-
-const diskMount = (workspace: string, at = "/mnt") =>
-  ({ at, type: "diskfs", workspace, createMountPoint: true }) as const;
-
-const volumeName = (id: string): string => `waffle-diskfs-${id}`;
 
 const pageOwner = Symbol.for("waffle.runtime.owner");
 
