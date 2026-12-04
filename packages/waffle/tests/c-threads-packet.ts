@@ -12,6 +12,9 @@ export const cThreadBrowserSources = {
   "preview1-worker.js": fileURLToPath(new URL("../browser/preview1-worker.ts", import.meta.url)),
   "thread-service.js": fileURLToPath(new URL("../thread/service-worker.ts", import.meta.url)),
   "thread-guest.js": fileURLToPath(new URL("./c-threads-runtime-guest.ts", import.meta.url)),
+  "process-owner-worker.js": fileURLToPath(
+    new URL("../browser/process-owner-worker.ts", import.meta.url),
+  ),
 };
 export const cThreadSafariRunner = fileURLToPath(
   new URL("./c-threads-safari-runner.ts", import.meta.url),

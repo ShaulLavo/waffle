@@ -73,6 +73,7 @@ for (const location of locations) {
       "preview1-worker.js",
       "thread-service.js",
       "thread-guest.js",
+      "process-owner-worker.js",
     ]);
     for (const source of Object.values(packet.cThreadBrowserSources)) {
       const result = await Bun.build({ entrypoints: [source], target: "browser" });
