@@ -43,8 +43,7 @@
       "Write a symbolic ref's target without trimming it",
       "Read loose refs as native parse_loose_ref_contents does: ASCII whitespace, ref: with optional space, NUL-ended targets, either-case IDs with trailing metadata",
       "Follow a symbolic ref's target by its exact ref name, and treat other loose contents as broken",
-      "Read, list and rewrite packed-refs with one byte-level reader following refs/packed-backend.c, exported from managers with checkRefnameFormat",
-      "Delete refs by rewriting packed-refs as write_packed_entry does before removing the loose refs",
+      "Read, list and rewrite packed-refs with one byte-level reader following refs/packed-backend.c, exported from the core entry with checkRefnameFormat and GitConfigManager",
       "Refuse packed-refs with EILSEQ when a record's name is not valid UTF-8",
       "Read a config variable with no '=' as boolean true",
       "Read .git/shallow in native fgets records and refuse one without an object ID"
