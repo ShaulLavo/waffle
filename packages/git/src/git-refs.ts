@@ -1,3 +1,4 @@
+/// <reference path="./isomorphic-git-patched.d.ts" />
 import * as git from "#isomorphic-git";
 import { checkRefnameFormat, readLooseRef, readPackedRefs, type PackedRefs } from "#isomorphic-git";
 import { GitShallowManager } from "#isomorphic-git/managers";
