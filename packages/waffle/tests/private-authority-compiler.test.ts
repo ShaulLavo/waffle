@@ -47,6 +47,25 @@ const probes = [
     "reflectApplyAlias",
     "function reflectApplyAlias() { const apply = Reflect.apply; apply(self.postMessage, self, [0]); }",
   ],
+  ["optionalPort", "function optionalPort(port?: MessagePort) { port?.postMessage(0); }"],
+  ["optionalElement", 'function optionalElement(port?: MessagePort) { port?.["postMessage"](0); }'],
+  ["optionalCall", "function optionalCall(port?: MessagePort) { port?.postMessage?.(0); }"],
+  [
+    "privateBytes",
+    "class privateBytes { readonly #bytes = new Int32ArrayConstructor(1); read() { return this.#bytes.buffer; } }",
+  ],
+  [
+    "computedBinding",
+    'function computedBinding() { const { ["postMessage"]: send } = self; send.call(self, 0); }',
+  ],
+  [
+    "computedTemplateBinding",
+    "function computedTemplateBinding() { const { [`postMessage`]: send } = self; send.call(self, 0); }",
+  ],
+  [
+    "namedDeclaration",
+    "function namedDeclaration(stream: Stream) { function callback() { return stream; } callback.bind(null); }",
+  ],
   ["templateKey", "function templateKey() { self[`postMessage`](0); }"],
 ] as const;
 
@@ -59,7 +78,13 @@ async function scanProbe(source: string) {
 }
 
 test("compiler transport and capture regressions", async () => {
-  const findings = await scanProbe(probes.map(([, source]) => source).join("\n"));
+  const local =
+    "function safeNamedDeclaration() { function callback(stream: Stream) { return stream; } callback.bind(null); }";
+  const source = probes
+    .map<string>(([, probe]) => probe)
+    .concat(local)
+    .join("\n");
+  const findings = await scanProbe(source);
   const scopes = findings.map((finding) => finding.scope);
   expect(
     probes
@@ -68,6 +93,13 @@ test("compiler transport and capture regressions", async () => {
       )
       .map(([scope]) => scope),
   ).toEqual(probes.map(([scope]) => scope));
+  expect(scopes).not.toContain("safeNamedDeclaration");
+  expect(findings.filter((finding) => finding.scope.startsWith("privateBytes"))).toEqual([
+    expect.objectContaining({ rule: "mutable-getter", expression: "this.#bytes.buffer" }),
+  ]);
+  expect(findings.filter((finding) => finding.scope === "optionalPort")).toEqual([
+    expect.objectContaining({ rule: "authority-global", expression: "port?.postMessage(0)" }),
+  ]);
 }, 20_000);
 
 test("an erased ambient declaration leaves the live global send", async () => {
@@ -104,6 +136,35 @@ test("the transport scan resolves a const alias imported from another module", a
       expression: "liveSend(0)",
     }),
   );
+}, 20_000);
+
+test("the transport scan resolves a namespace member through a re-export", async () => {
+  const path = resolve(root, fixture);
+  const reexport = resolve(root, "tests/fixtures/intrinsics.ts");
+  const origin = resolve(root, "tests/fixtures/shared-memory-platform.ts");
+  const overlays = new Map([
+    [
+      path,
+      (await Bun.file(path).text()) +
+        '\nimport * as bridge from "./intrinsics.ts"; function namespaceSend() { bridge.liveSend(0); } function nestedNamespaceSend() { bridge.nested.liveSend(0); }\n',
+    ],
+    [
+      reexport,
+      (await Bun.file(reexport).text()) +
+        '\nexport { liveSend } from "./shared-memory-platform.ts"; export * as nested from "./shared-memory-platform.ts";\n',
+    ],
+    [
+      origin,
+      (await Bun.file(origin).text()) + "\nexport const liveSend = globalThis.postMessage;\n",
+    ],
+  ]);
+  const findings = await scanAuthorityProject(root, [fixture], false, (file) => overlays.get(file));
+  expect(findings.filter((finding) => finding.scope === "namespaceSend")).toEqual([
+    expect.objectContaining({ rule: "authority-global", expression: "bridge.liveSend(0)" }),
+  ]);
+  expect(findings.filter((finding) => finding.scope === "nestedNamespaceSend")).toEqual([
+    expect.objectContaining({ rule: "authority-global", expression: "bridge.nested.liveSend(0)" }),
+  ]);
 }, 20_000);
 
 test("qualified MessageChannel construction uses the ambient constructor", () => {

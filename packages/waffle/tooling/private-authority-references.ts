@@ -5,7 +5,7 @@ import { intrinsicModules } from "./private-authority-program.ts";
 
 const globalScopes = new Set(["globalThis", "self", "window"]);
 const globalMeaning = ts.SymbolFlags.Value | ts.SymbolFlags.Namespace;
-type Access = { name: string; receiver?: ts.Expression };
+type Access = { name: string; receiver?: ts.Expression; optionalReceiver?: boolean };
 
 export function createNativeReferences(checker: ts.TypeChecker, root: string) {
   function ambientIdentifier(node: ts.Identifier, symbol: ts.Symbol): boolean {
@@ -31,16 +31,16 @@ export function createNativeReferences(checker: ts.TypeChecker, root: string) {
 
   function reference(expression: ts.Node, seen = new Set<ts.Symbol>()): Access | undefined {
     const target = unwrap(expression);
-    if (!ts.isIdentifier(target)) return member(target);
-    const symbol = checker.getSymbolAtLocation(target);
-    if (!symbol || seen.has(symbol)) return;
-    if (ambientIdentifier(target, symbol)) return { name: target.text };
+    const access = transportAccess(target);
+    const symbol = referenceSymbol(checker, target, access);
+    if (!symbol || seen.has(symbol)) return access;
+    if (ts.isIdentifier(target) && ambientIdentifier(target, symbol)) return { name: target.text };
     seen.add(symbol);
     const declaration = aliasDeclaration(symbol);
-    if (!declaration) return;
-    if (ts.isBindingElement(declaration)) return bindingAccess(declaration);
+    if (!declaration) return access;
+    if (ts.isBindingElement(declaration)) return bindingAccess(declaration) ?? access;
     const initializer = constInitializer(declaration);
-    if (initializer) return reference(initializer, seen);
+    return initializer ? (reference(initializer, seen) ?? access) : access;
   }
 
   function globalName(access: Access | undefined): string | undefined {
@@ -58,6 +58,22 @@ export function createNativeReferences(checker: ts.TypeChecker, root: string) {
   return { reference, globalName };
 }
 
+function transportAccess(node: ts.Node): Access | undefined {
+  const access = member(node);
+  if (!access) return;
+  return { ...access, optionalReceiver: ts.isOptionalChain(node) };
+}
+
+function referenceSymbol(
+  checker: ts.TypeChecker,
+  node: ts.Node,
+  access: Access | undefined,
+): ts.Symbol | undefined {
+  if (ts.isIdentifier(node)) return checker.getSymbolAtLocation(node);
+  if (ts.isPropertyAccessExpression(node)) return checker.getSymbolAtLocation(node.name);
+  if (access?.receiver) return checker.getTypeAtLocation(access.receiver).getProperty(access.name);
+}
+
 function constInitializer(node: ts.Declaration): ts.Expression | undefined {
   if (
     ts.isVariableDeclaration(node) &&
@@ -73,7 +89,9 @@ function bindingAccess(binding: ts.BindingElement): Access | undefined {
   const declaration = pattern.parent;
   if (!ts.isVariableDeclaration(declaration)) return;
   const receiver = constInitializer(declaration);
-  const property = binding.propertyName ?? binding.name;
+  const key = binding.propertyName ?? binding.name;
+  const property = ts.isComputedPropertyName(key) ? unwrap(key.expression) : key;
+  if (ts.isComputedPropertyName(key) && !ts.isStringLiteralLike(property)) return;
   if (receiver && (ts.isIdentifier(property) || ts.isStringLiteralLike(property)))
     return { receiver, name: property.text };
 }

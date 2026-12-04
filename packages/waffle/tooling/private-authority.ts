@@ -489,9 +489,12 @@ function declarationAt(checker: ast.TypeChecker, node: ast.Node): ast.Declaratio
 
 function memberDeclaration(
   context: InferenceContext,
+  access: ast.Node,
   receiver: ast.Expression,
   name: string,
 ): ast.Declaration | undefined {
+  if (ast.isPropertyAccessExpression(access) && ast.isPrivateIdentifier(access.name))
+    return declarationAt(context.checker, access.name);
   const property = context.checker.getTypeAtLocation(receiver).getProperty(name);
   return property?.valueDeclaration ?? property?.declarations?.[0];
 }
@@ -633,12 +636,15 @@ function inferObjectLiteral(
   return result;
 }
 
+type CapturingFunction = ast.ArrowFunction | ast.FunctionExpression | ast.FunctionDeclaration;
+
 function inferFunctionCaptures(
   context: InferenceContext,
-  node: ast.ArrowFunction | ast.FunctionExpression,
+  node: CapturingFunction,
   seen: Set<ast.Node>,
 ): Set<string> {
   const result = new Set(["Function"]);
+  if (!node.body) return result;
   function visit(child: ast.Node): void {
     if (ast.isTypeNode(child)) return;
     if (capturesPrivateValue(context, child, node, seen)) result.add("#private");
@@ -652,7 +658,7 @@ function inferFunctionCaptures(
 function capturesPrivateValue(
   context: InferenceContext,
   child: ast.Node,
-  owner: ast.ArrowFunction | ast.FunctionExpression,
+  owner: CapturingFunction,
   seen: Set<ast.Node>,
 ): boolean {
   if (!ast.isIdentifier(child) && child.kind !== ast.SyntaxKind.ThisKeyword) return false;
@@ -696,7 +702,7 @@ function inferCall(
   const access = member(node.expression);
   if (access) {
     const receiver = inferNode(context, access.receiver, new Set(seen));
-    const method = memberDeclaration(context, access.receiver, access.name);
+    const method = memberDeclaration(context, node.expression, access.receiver, access.name);
     if (method) mergeNames(result, inferNode(context, method, new Set(seen)));
     if (["slice", "subarray", "filter", "map", "concat", "splice"].includes(access.name))
       mergeNames(result, receiver);
@@ -732,7 +738,7 @@ function inferMember(context: InferenceContext, node: ast.Node, seen: Set<ast.No
       ? elementTypes(inferNode(context, node.expression, new Set(seen)))
       : result;
   const receiver = inferNode(context, access.receiver, new Set(seen));
-  const property = memberDeclaration(context, access.receiver, access.name);
+  const property = memberDeclaration(context, node, access.receiver, access.name);
   if (property) inferMemberProperty(context, result, receiver, property, seen);
   applySpecialMemberRules(result, receiver, access.name, node);
   return result;
@@ -850,7 +856,8 @@ function inferNode(
     const declared = declarationAt(context.checker, node);
     if (!declared || context.program.isSourceFileDefaultLibrary(declared.getSourceFile()))
       result = new Set([node.text]);
-    else if (ast.isFunctionDeclaration(declared)) result = new Set(["Function"]);
+    else if (ast.isFunctionDeclaration(declared))
+      result = inferFunctionCaptures(context, declared, seen);
     else result = inferNode(context, declared, seen);
   } else if (node.kind === ast.SyntaxKind.ThisKeyword) {
     const name = context.checker.getTypeAtLocation(node).getSymbol()?.getName();

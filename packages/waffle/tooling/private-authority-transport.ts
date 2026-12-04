@@ -32,13 +32,20 @@ export function createTransportCheck(program: ts.Program, checker: ts.TypeChecke
   const references = createNativeReferences(checker, root);
   const receiverTypes = resolveReceiverTypes(program, checker, root);
 
-  function isLiveReference(expression: ts.Node, name: "Worker" | "postMessage"): boolean {
+  function isLiveReference(
+    expression: ts.Node,
+    name: "Worker" | "postMessage",
+    optionalCall = false,
+  ): boolean {
     const access = references.reference(expression);
     if (references.globalName(access) === name) return true;
     if (name !== "postMessage" || access?.name !== name || !access.receiver) return false;
     const type = checker.getTypeAtLocation(access.receiver);
-    if (type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.Never)) return false;
-    return receiverTypes.some((receiver) => checker.isTypeAssignableTo(type, receiver));
+    const receiverType =
+      access.optionalReceiver || optionalCall ? checker.getNonNullableType(type) : type;
+    if (receiverType.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown | ts.TypeFlags.Never))
+      return false;
+    return receiverTypes.some((receiver) => checker.isTypeAssignableTo(receiverType, receiver));
   }
 
   return (node: ts.CallExpression | ts.NewExpression): boolean => {
@@ -59,6 +66,6 @@ export function createTransportCheck(program: ts.Program, checker: ts.TypeChecke
       }
       return isLiveReference(access.receiver, "postMessage");
     }
-    return isLiveReference(node.expression, "postMessage");
+    return isLiveReference(node.expression, "postMessage", ts.isCallChain(node));
   };
 }

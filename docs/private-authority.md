@@ -56,7 +56,10 @@ A callback that closes over a private endpoint is authority too.
 guest entry points and test fixtures. The compiler resolves declarations,
 aliases and native transport receiver types. The guard follows runtime import
 edges for enforcement and tracks private authority through value initializers,
-container elements and callback captures. Only the four reviewed capture module
+container elements and callback captures. Arrow functions, function expressions,
+and locally referenced function declarations include captures from their bodies and
+parameter defaults. The guard resolves JavaScript private field declarations
+through their compiler symbols. Only the four reviewed capture module
 paths may supply trusted intrinsic captures. The `--audit-dependencies`
 command also reports the broader authority rules in reachable dependencies.
 
@@ -73,14 +76,15 @@ guest-owned memory view helper. The memory view helper receives only the transpo
 checks, including in dependency audit mode. The VFS doorbell uses a captured port
 method when there is no atomic waiter.
 
-The transport scan follows `const` initializers, object destructuring and
-compiler-resolved named imports. It uses the receiver type at the call site,
-including annotations, assertions, generic constraints and narrowing. It
-checks live worker-global and typed-port sends, including `call`, `apply`,
-and `Reflect.apply`, and Worker construction through `new` or
-`Reflect.construct`. It resolves literal property names and chains of
-`globalThis` or `self` qualifiers. The runtime import graph includes literal
-dynamic imports and excludes type-only edges.
+The transport scan follows `const` initializers and `const` object destructuring
+with identifier, string, and computed string or no-substitution template keys.
+The compiler also resolves named imports and namespace members through
+re-exports. The receiver type at the call site accounts for annotations,
+assertions, constraints, narrowing, and optional chaining. The scan checks
+worker-global and typed-port sends through direct calls, `call`, `apply`, and
+`Reflect.apply`, and Worker construction through `new` or `Reflect.construct`.
+The runtime import graph includes literal dynamic imports and excludes type-only
+edges.
 
 The kernel-side OPFS listener runs in the dedicated VFS kernel Worker and
 receives messages from the separate OPFS I/O Worker. The default module Worker
@@ -176,13 +180,20 @@ words and diagnostic byte copying are not silently grandfathered into the
 process enforcement set. An audit finding needs classification as private
 control authority or guest/file payload before deciding its fix.
 
-The checker tracks source-level references and types. It still requires review
-for erased types, computed dynamic names, mutable function identities,
-custom iterator behavior, comma expressions such as `(0, self.postMessage)(0)`,
-and higher-order calls such as `Function.prototype.call.call(...)`. Keep
-transparent browser observers as the end-to-end proof: poison native entry
-points while delegating to the originals, confirm positive canaries, and
-require zero private-authority observations during real process lifecycles.
+The checker tracks source-level references and types. Manual review still covers:
+
+- Transport functions stored in instance fields, including `readonly` fields.
+- Generic returns that can drop provenance, such as passing a private `Stream`
+  through an identity function.
+- Explicit type erasure, such as casting a native receiver through `unknown`
+  to an unrelated structural type.
+- Dynamic computed keys, mutable function identities, custom iterators, comma
+  expressions such as `(0, self.postMessage)(0)`, and higher-order calls such as
+  `Function.prototype.call.call(...)`.
+
+Keep transparent browser observers as the end-to-end proof. Replace native entry
+points with wrappers that delegate to the originals, confirm the wrappers detect
+known calls, and check that real process lifecycles expose zero private values.
 
 ## Trusted page commands
 
