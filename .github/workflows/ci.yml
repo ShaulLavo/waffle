@@ -730,7 +730,8 @@ jobs:
           packages=(strace)
           if [[ "$AWK_SELECTED" == "true" ]]; then packages+=(bison ninja-build); fi
           sudo apt-get update && sudo apt-get install -y --no-install-recommends "${packages[@]}"
-      - run: bun run test --parallel=2 && bun run test:ci
+      # A stalled run fails with its files in flight and thread stacks instead of hanging the job.
+      - run: bun packages/waffle/tooling/test-stall/reporter.ts ./tests --parallel=2 && bun run test:ci
       - run: bun run pack
       - uses: actions/upload-artifact@v4
         with:

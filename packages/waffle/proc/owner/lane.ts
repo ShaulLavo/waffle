@@ -89,9 +89,15 @@ export class OwnerLaneView {
       atomicsCompareExchange(this.state, 0, pending, packed(id, OwnerLanePhase.CLAIMED)) === pending
     );
   }
-  /** Publish the result of a claimed request. The caller then wakes the sender. */
+  /**
+   * Publish the result of a claimed request. The caller then wakes the sender. Only the exact
+   * claimed word becomes DONE, so a request cancelled after its claim (the test harness's hang
+   * watchdog does that) never also reads as finished.
+   */
   complete(id: number, result: number): void {
+    const claimed = packed(id, OwnerLanePhase.CLAIMED);
+    if (atomicsLoad(this.state, 0) !== claimed) return;
     atomicsStore(this.words, RESULT, result);
-    atomicsStore(this.state, 0, packed(id, OwnerLanePhase.DONE));
+    atomicsCompareExchange(this.state, 0, claimed, packed(id, OwnerLanePhase.DONE));
   }
 }
