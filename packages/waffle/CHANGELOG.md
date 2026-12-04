@@ -1,5 +1,17 @@
 # @waffle-os/runtime
 
+## 0.0.174
+
+### Patch Changes
+
+- b23ddfa: Keep filesystem forks and runtime host transports working after an embedding application replaces browser globals such as `MessageChannel`.
+- e3fc537: Large directory lookups and recursive file listings now arrive in smaller messages and still return the complete listing. If the filesystem worker cannot send a reply, the request rejects with an error.
+- 9b2f7b0: The browser runner checks for the bundled Firefox executable before starting a non-persistent launch. A missing installation now reports the install command without leaving a temporary profile in the caller's directory.
+- 2fa6bc5: The Playwright page runner waits for pending launches and removes browser profiles and artifacts after shutdown is confirmed. If a launch hangs or the runner cannot confirm process exit within the cleanup deadline, it reports unconfirmed cleanup and retains the scratch directory for the supervisor.
+- 355dca0: Page-runner cleanup now deletes the IndexedDB database created by a named filesystem. When reporting an allocation directly, pass the physical `waffle-diskfs-${prefix}-${run}` name to match `ownedDatabase(prefix)`. Host-driven cases still receive the logical filesystem name from `host.allocateDatabase(prefix)`.
+- 6fe58f7: Finish an in-flight pipe slot reservation before stopping its Worker so surviving writers receive the hangup when the last reader exits.
+- a1c2d39: Require the Worker bootstrap claim when decoding inherited filesystem identities, virtual machine-ID files, and tagged outcome diagnostics.
+
 ## 0.0.173
 
 ### Patch Changes
