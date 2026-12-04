@@ -17,6 +17,16 @@ await runtime.filesystem.ready();
 such as `VfsError` code `WORKSPACE_BUSY` or `UNSUPPORTED_FORMAT`. `runtime.filesystem.state.status`
 moves through `"opening"`, `"ready"`, `"failed"` and `"disposed"`.
 
+If the kernel worker stops by an uncaught error or a silent `self.close()`, pending and later calls
+reject, the status becomes `"failed"`, and `dispose()` still completes. The page learns of a silent
+exit from a Web Lock the worker holds for its whole life. The watch starts when the worker's answer
+that it holds the lock reaches the page: an answer the worker sent before it stopped still counts,
+so only a worker whose answer never arrives goes undetected, and a script that fails to load still
+reports an error. Other code on the origin can steal that lock, which fails the filesystem the same
+way; it cannot let a second kernel write to the workspace while the first one runs. Code that
+steals the lock can also hide a later silent exit, since the worker reports the theft only while it
+runs; the workspace lease, which the worker holds until it really ends, keeps the data safe.
+
 `flush()` syncs the root. `writeFileDurable()` writes and syncs one file. `runtime.dispose()` stops
 the processes, retires the guest lanes, closes the volumes and releases the lease, so the next
 owner can open the workspace.
