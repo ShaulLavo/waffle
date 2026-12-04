@@ -309,6 +309,43 @@ test("a catalog that cannot be read fails EIO, or EACCES where storage is denied
   });
 });
 
+test("unmount releases an OPFS workspace lock and worker when the disk close rejects", async () => {
+  const script = fileURLToPath(new URL("./fixtures/opfs-backend-probe.ts", import.meta.url));
+  const probe = Bun.spawn([process.execPath, script, "unmount-close-error"], {
+    stdout: "pipe",
+    stderr: "inherit",
+  });
+  const output = await new Response(probe.stdout).text();
+  expect(await probe.exited).toBe(0);
+  expect(JSON.parse(output)).toEqual({
+    heldBefore: true,
+    result: Errno.EIO,
+    listed: false,
+    heldAfter: false,
+    workerStopped: true,
+    disposed: "ok",
+  });
+});
+
+test.each([
+  ["page-close-send-error", { result: Errno.EIO, listed: false, heldAfter: false, stopped: true }],
+  ["page-close-withheld-reply", { result: "ok", listed: false, heldAfter: false, stopped: true }],
+  ["kernel-close-loss", { result: Errno.EIO, terminateCalls: 1 }],
+] as const)(
+  "OPFS close retires its worker and releases the lease: %s",
+  async (scenario, expected) => {
+    const script = fileURLToPath(new URL("./fixtures/opfs-backend-probe.ts", import.meta.url));
+    const probe = Bun.spawn([process.execPath, script, scenario], {
+      stdout: "pipe",
+      stderr: "inherit",
+      signal: AbortSignal.timeout(4_000),
+    });
+    const output = await new Response(probe.stdout).text();
+    expect(await probe.exited).toBe(0);
+    expect(JSON.parse(output)).toEqual(expected);
+  },
+);
+
 test("an OPFS worker failure, early, mid-probe or late, ends only a root whose disk uses that worker", async () => {
   const script = fileURLToPath(new URL("./fixtures/opfs-backend-probe.ts", import.meta.url));
   const probe = Bun.spawn([process.execPath, script], { stdout: "pipe", stderr: "inherit" });

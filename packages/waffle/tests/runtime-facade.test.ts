@@ -194,8 +194,9 @@ test("kernel Worker constructor failure stops the OPFS I/O Worker and closes its
   const transferred: MessagePort[] = [];
   let constructed = 0;
   try {
-    globalThis.Worker = class {
+    globalThis.Worker = class extends EventTarget {
       constructor() {
+        super();
         // The OPFS I/O Worker starts first; the kernel Worker that would own its port fails.
         if (++constructed > 1) throw new Error("worker unavailable");
       }

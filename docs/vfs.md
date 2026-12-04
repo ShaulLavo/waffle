@@ -64,8 +64,9 @@ worker takes an exclusive Web Lock on the workspace before mounting it. With `on
 held lock fails startup with `VfsError` code `WORKSPACE_BUSY`. With `onBusy: "wait"`, startup waits
 until the owner releases it.
 
-After a lock handoff, Waffle retries OPFS sync access handle lock errors for up to one second.
-WebKit can release the Web Lock before it finishes closing the previous tab's handles.
+After a lock handoff, an OPFS successor retries opening the metadata handle for up to three
+seconds while the previous worker shuts down. It must acquire that handle before it can use
+the volume. Initial extent opens have a separate one-second retry window.
 
 There is no multi-tab sharing of one workspace. To move a workspace to a new owner, the old owner
 disposes its runtime first, or a coordinating owner asks it to let go through
