@@ -1,6 +1,7 @@
 mod support;
+use socket2::{Domain, Protocol, Socket, Type};
 use std::io::{self, Read, Write};
-use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpStream};
+use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpStream};
 use std::thread;
 use std::time::{Duration, Instant};
 use waffle_tcp::{Tcp, native::NativeHost};
@@ -192,29 +193,39 @@ fn listener_close_terminates_unaccepted_peer_with_eof_or_reset() {
     tcp.listen(address).unwrap();
 }
 
+fn ipv6_only_control() -> Option<(Socket, Socket, SocketAddr)> {
+    let open_ipv6 = || Socket::new(Domain::IPV6, Type::STREAM, Some(Protocol::TCP));
+    let Ok(first) = open_ipv6() else {
+        eprintln!("SKIP IPv6-only control: IPv6 unavailable");
+        return None;
+    };
+    let ipv6_address = SocketAddr::new(Ipv6Addr::UNSPECIFIED.into(), 0);
+    let candidates = std::iter::once(first).chain(std::iter::repeat_with(|| open_ipv6().unwrap()));
+    let mut occupied = Vec::new();
+    for control in candidates.take(16) {
+        control.set_only_v6(true).unwrap();
+        control.bind(&ipv6_address.into()).unwrap();
+        let port = control.local_addr().unwrap().as_socket().unwrap().port();
+        let address = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port);
+        // The IPv6-only bind leaves IPv4 free. Bind without listening so the probe
+        // cannot connect to another test's listener on the same port.
+        let reservation = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
+        match reservation.bind(&address.into()) {
+            Ok(()) => return Some((control, reservation, address)),
+            // Keep this IPv6 port occupied so the next candidate gets a different one.
+            Err(error) if error.kind() == io::ErrorKind::AddrInUse => occupied.push(control),
+            Err(error) => panic!("cannot reserve IPv4 control address {address}: {error}"),
+        }
+    }
+    panic!("could not reserve a port for the IPv6-only control and the IPv4 probe");
+}
+
 #[test]
 fn ipv6_only_os_default_is_overridden_for_unspecified_listener() {
-    let control = socket2::Socket::new(
-        socket2::Domain::IPV6,
-        socket2::Type::STREAM,
-        Some(socket2::Protocol::TCP),
-    );
-    let Ok(control) = control else {
-        eprintln!("SKIP IPv6-only control: IPv6 unavailable");
+    let Some((control, _ipv4_reservation, address)) = ipv6_only_control() else {
         return;
     };
-    control.set_only_v6(true).unwrap();
-    control
-        .bind(&"[::]:0".parse::<SocketAddr>().unwrap().into())
-        .unwrap();
     control.listen(8).unwrap();
-    let port = control.local_addr().unwrap().as_socket().unwrap().port();
-    assert!(
-        TcpStream::connect_timeout(
-            &SocketAddr::new(Ipv4Addr::LOCALHOST.into(), port),
-            Duration::from_secs(1)
-        )
-        .is_err()
-    );
+    assert!(TcpStream::connect_timeout(&address, Duration::from_secs(1)).is_err());
     unspecified_listener_accepts_ipv4();
 }
