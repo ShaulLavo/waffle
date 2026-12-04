@@ -60,6 +60,7 @@ await runIsolatedPages({
   port: 0,
   sources: {
     "/tests.js": "process-start-browser.ts",
+    "/host-transport.js": "host-transport-browser.ts",
     "/worker.js": "fixtures/process-start-worker.ts",
     "/fs-worker.js": "../browser/fs-worker.ts",
     "/notification-worker.js": "../browser/notification-worker.ts",
@@ -77,10 +78,15 @@ await runIsolatedPages({
   dispose: async () => release(),
   names: process.argv.length > 2 ? process.argv.slice(2) : Object.keys(engines),
   async evaluate(page) {
+    await page.evaluate(async () => {
+      const path = "/host-transport.js";
+      const fixture: typeof import("./host-transport-browser.js") = await import(path);
+      await fixture.hostTransportUsesNativeChannels();
+    });
+    await page.reload();
     const report = await page.evaluate(async () => {
       const path = "/tests.js";
       const fixture: typeof import("./process-start-browser.js") = await import(path);
-      await fixture.hostTransportUsesNativeChannels();
       return fixture.processStarts();
     });
     const engine = page.context().browser()?.browserType().name();
