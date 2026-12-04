@@ -145,15 +145,7 @@ async function createSession(runtime: Runtime) {
       transport,
       descriptors,
       codec: createRuntimeTerminalCodec({ descriptors, fallback: pipes.codec() }),
-      prepareSpawn(pid) {
-        pipes.registry.registerProcess(pid);
-        return {
-          data: {
-            filesystem: runtime.filesystem.createIdentity(),
-            pipeRegistry: pipes.registry.handle(),
-          },
-        };
-      },
+      processOwner: service.processOwner(transport.pid),
       postMessage,
     });
     const supervisor = await service.ready();
@@ -175,7 +167,7 @@ async function createSession(runtime: Runtime) {
         return { fd, write, close: () => descriptors.close(fd) };
       },
       async spawn(args: string[], stdin = 0) {
-        const pid = client.spawn(transport.pid, {
+        const pid = await client.spawnAsync(transport.pid, {
           executable: "/usr/bin/cat",
           argv: ["cat"].concat(args),
           cwd: "/",
@@ -184,6 +176,7 @@ async function createSession(runtime: Runtime) {
           fds: [stdin, 1, 2].map((parent, child) => ({ parent, child })),
         });
         await flush();
+        await service.admitted(pid);
         await supervisor.start(pid);
         const exit = supervisor.waitForExit(transport.pid, pid).then(async (result) => {
           client.wait(transport.pid, pid);
@@ -448,7 +441,10 @@ async function auditGuestAuthority(runtime: Runtime, session: Session) {
 }
 const runtime = createRuntime({
   observeOperations,
-  workers: { fs: new URL("/operation-fs-worker.js?control=" + controlName, location.href) },
+  workers: {
+    fs: new URL("/operation-fs-worker.js?control=" + controlName, location.href),
+    processOwner: new URL("/process-owner-worker.js", location.href),
+  },
   filesystem: {
     storage: "memory",
   },

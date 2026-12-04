@@ -31,6 +31,7 @@ import { createBrowserWorkspacesApi } from "../workspaces.js";
 import { installFakeBrowserStorage } from "./fixtures/fake-browser-storage.js";
 import {
   kernelWorkerClass,
+  useKernelWorkerLocation,
   type KernelWorkerFake,
   type KernelWorkerFakeOptions,
 } from "./fixtures/runtime-kernel-worker.js";
@@ -288,6 +289,21 @@ test("P1 #4: a kernel Worker crash fences every call, lane and watch", async () 
   }
   fake.onerror?.({ message: "again" } as ErrorEvent);
   expect(lost).toBe(1);
+  await fs.dispose();
+});
+
+test("R1 #3: a kernel Worker crash reaches the process owner's bound spawn port", async () => {
+  const { fs, fake } = inRealm();
+  await fs.ready();
+  let lost = 0;
+  const { port1, port2 } = new MessageChannel();
+  await fs.bindSpawnPort(port1, () => lost++);
+  fake.onerror?.({ message: "kernel crashed" } as ErrorEvent);
+  // The owner waits on this port, which no lane wake reaches: the page tells it once.
+  expect(lost).toBe(1);
+  fake.onerror?.({ message: "again" } as ErrorEvent);
+  expect(lost).toBe(1);
+  port2.close();
   await fs.dispose();
 });
 
@@ -1057,7 +1073,8 @@ test("R2 P1 #4: a throwing watch callback cannot skip the crash fence", async ()
 const KERNEL_OPFS_LOST_PROBE = `
 const [sharedFsModule, fixtureModule] = process.argv.slice(1);
 const { SharedFilesystem } = await import(sharedFsModule);
-const { kernelWorkerClass } = await import(fixtureModule);
+const { kernelWorkerClass, useKernelWorkerLocation } = await import(fixtureModule);
+useKernelWorkerLocation();
 const fixtures = "file://" + fixtureModule;
 const { attachOpfsIoWorkerPort } = await import(new URL("../../vfs/diskfs/opfs-io-worker.ts", fixtures).href);
 const { FakeOpfsDirectory } = await import(new URL("./fake-opfs.ts", fixtures).href);
@@ -2789,6 +2806,7 @@ test("OPFS disposal cancels hung legacy probe, hung bootstrap, and cancelled han
   cleanup.push(() => {
     Object.defineProperty(navigator, "storage", { configurable: true, value: origStorage });
   });
+  cleanup.push(useKernelWorkerLocation());
   const Kernel = kernelWorkerClass();
   // A named root outside the catalog reaches the OPFS legacy probe under its workspace lock.
   const probeStalled = createRuntime({

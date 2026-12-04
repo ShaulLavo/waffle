@@ -1,7 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { processBindingOptions } from "../browser/worker/process-bindings.js";
 import { createRuntimeTerminalCodec } from "../browser/runtime-terminals.js";
-import { ProcessError, ProcessErrno } from "../core/control/errors.js";
 import { DescriptorTable } from "../core/descriptors.js";
 import { FDFLAG_NONBLOCK } from "../core/fd-flags.js";
 import { sameInode } from "../core/fd-reopen.js";
@@ -18,20 +17,11 @@ import { SharedMemoryLedger, bytes, declareSharedMemoryPlatform } from "../memor
 import { createFilesystemDescriptorCodec } from "../proc/filesystem-codec.js";
 import { ProcessIdentityAllocator } from "../proc/identity.js";
 import { PipePublicationRegistry } from "../proc/pipes.js";
-import {
-  createWorkerProcessTransport,
-  workerProcessPipeRegistry,
-  type WorkerSpawnTransfer,
-} from "../proc/worker-client.js";
+import { createWorkerProcessTransport, workerProcessPipeRegistry } from "../proc/worker-client.js";
 import { WorkerPipeHost } from "../proc/worker-pipes.js";
 import { VfsEngine } from "../vfs/engine.js";
 import { Errno } from "../vfs/errno.js";
-import {
-  VFS_LANE_BYTES,
-  VfsRuntimeClient,
-  createProcessVfsIdentity,
-  type VfsIdentity,
-} from "../vfs/runtime-bridge.js";
+import { VFS_LANE_BYTES, VfsRuntimeClient } from "../vfs/runtime-bridge.js";
 import { TmpfsBudget, TmpfsDriver } from "../vfs/tmpfs.js";
 import { dispatchWasiOp } from "../vfs/transport/kernel-ops-wasi.js";
 import type { Phase2DispatchHost } from "../vfs/transport/kernel-ops-p2.js";
@@ -484,7 +474,7 @@ describe("trailing-slash metadata mutations are atomic", () => {
   });
 });
 
-describe("guest spawn lanes are charged to the admitted control grant", () => {
+describe("guest spawn and exec take no filesystem lane from the admitted control grant", () => {
   function admittedGrant() {
     const platform = declareSharedMemoryPlatform({
       kind: "bounded",
@@ -555,45 +545,36 @@ describe("guest spawn lanes are charged to the admitted control grant", () => {
       {
         WorkerPipeHost,
         createFilesystemDescriptorCodec,
-        createProcessFilesystemIdentity: createProcessVfsIdentity,
         createRuntimeTerminalCodec,
         workerProcessPipeRegistry,
       },
     );
-    return { fs, options, identities, pid };
+    return { fs, options };
   }
 
-  function childLane(transfer: WorkerSpawnTransfer): SharedArrayBuffer {
-    return (transfer.data as { filesystem: VfsIdentity }).filesystem.sab;
-  }
-
-  test("a child's lane comes out of the grant and is reported to the ledger", () => {
+  test("a guest spawn description mints no child lane; the page attaches it from its own reservation", () => {
     const { reservations, launched, grant, receipts, allocateShared } = admittedGrant();
-    const { options, identities } = guestBindings(allocateShared);
+    const { options } = guestBindings(allocateShared);
     const charged = reservations.snapshot();
     expect(charged.holders).toContainEqual(
       expect.objectContaining({ label: "guest-control", declaredBytes: CONTROL_GRANT_BYTES }),
     );
 
-    const spawn = options.prepareSpawn!(identities.pid());
-    expect(childLane(spawn).byteLength).toBe(VFS_LANE_BYTES);
-    expect(receipts).toContain(childLane(spawn));
-    expect(consumedControlBytes(grant)).toBe(VFS_LANE_BYTES);
-    // The page stages an exec successor's lane from its own reservation, never from the grant.
+    const spawn = options.describeSpawn!("process");
+    expect(spawn.data ?? {}).not.toHaveProperty("filesystem");
     const exec = options.prepareExec!([]);
     expect(exec.data).not.toHaveProperty("filesystem");
-    expect(receipts).toHaveLength(1);
-    expect(consumedControlBytes(grant)).toBe(VFS_LANE_BYTES);
+    expect(receipts).toEqual([]);
+    expect(consumedControlBytes(grant)).toBe(0);
     expect(reservations.snapshot().reservedBytes).toBe(charged.reservedBytes);
-    spawn.cancel?.();
 
     launched.stopped();
-    expect(reservations.snapshot().debtBytes).toBe(VFS_LANE_BYTES);
+    expect(reservations.snapshot().debtBytes).toBe(0);
   });
 
-  test("spawn is refused when the grant cannot fit another lane, and exec needs none", () => {
+  test("a grant that cannot fit another lane still describes spawn and exec", () => {
     const { grant, receipts, allocateShared } = admittedGrant();
-    const { fs, options, identities } = guestBindings(allocateShared);
+    const { fs, options } = guestBindings(allocateShared);
     Atomics.store(
       new BigInt64Array(grant.state),
       0,
@@ -601,17 +582,7 @@ describe("guest spawn lanes are charged to the admitted control grant", () => {
     );
     const counter = new Int32Array(fs.connection.allocator);
     const nextLane = Atomics.load(counter, 0);
-    const refused = (prepare: () => unknown) => {
-      try {
-        prepare();
-      } catch (error) {
-        return error;
-      }
-      throw new Error("expected a refusal");
-    };
-    const error = refused(() => options.prepareSpawn!(identities.pid()));
-    expect(error).toBeInstanceOf(ProcessError);
-    expect((error as ProcessError).errno).toBe(ProcessErrno.NOMEM);
+    expect(options.describeSpawn!("process").data ?? {}).not.toHaveProperty("filesystem");
     expect(options.prepareExec!([]).data).not.toHaveProperty("filesystem");
     expect(receipts).toEqual([]);
     expect(Atomics.load(counter, 0)).toBe(nextLane);

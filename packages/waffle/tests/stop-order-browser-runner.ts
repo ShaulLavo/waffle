@@ -122,6 +122,7 @@ await runIsolatedPages({
     "/tests.js": "stop-order-browser.ts",
     "/worker.js": "fixtures/stop-order-worker.ts",
     "/fs-worker.js": "../browser/fs-worker.ts",
+    "/process-owner-worker.js": "../browser/process-owner-worker.ts",
   },
   names: process.argv.length > 2 ? process.argv.slice(2) : Object.keys(engines),
   async evaluate(page) {

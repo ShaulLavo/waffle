@@ -24,7 +24,7 @@ import {
 } from "../browser/runtime-terminals.js";
 import { DescriptorTable } from "../core/descriptors.js";
 import { createTestVfsIdentity as createFilesystemIdentity } from "./vfs-test-fs.js";
-import { revokeVfsIdentity as revokeFilesystem } from "../vfs/runtime-bridge.js";
+import { revokeVfsIdentity as revokeFilesystem, type VfsIdentity } from "../vfs/runtime-bridge.js";
 import { ProcessIdentityAllocator } from "../proc/identity.js";
 import { readOutcome } from "../proc/outcome.js";
 import { ExecutableRegistry } from "../proc/registry.js";
@@ -37,14 +37,19 @@ import {
   createWorkerProcessTransport,
   WorkerProcessClient,
   workerProcessState,
-  type WorkerProcessMessage,
   type WorkerProcessTransport,
 } from "../proc/worker-client.js";
+import { guestChannel, inProcessOwner, spawnableFilesystem } from "./owner-page-helpers.js";
 
 const cleanups: (() => void | Promise<void>)[] = [];
 afterEach(async () => {
   while (cleanups.length) await cleanups.pop()!();
 });
+/** The process owner's key for an adopted root, which a guest image registers under. */
+function ownerRootKey(broker: BrowserProcessBroker, rootPid: number): number {
+  const roots: Map<number, { key: number }> = Reflect.get(Reflect.get(broker, "owners"), "roots");
+  return roots.get(rootPid)!.key;
+}
 const module = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
 
 function must<T>(result: TerminalResult<T>): T {
@@ -68,19 +73,24 @@ function fixture(
   const launched: number[] = [],
     terminated: number[] = [],
     errors: unknown[] = [];
+  const owner = inProcessOwner();
+  /** Each adopted root's owner key, and the root each spawned child descends from. */
+  const rootKeys = new Map<number, number>();
+  const rootOf = new Map<number, number>();
   const broker = new BrowserProcessBroker({
     reservations: testReservations(),
     identities,
     table,
     registry,
-    filesystem: {
+    processOwnerWorker: owner.source,
+    filesystem: spawnableFilesystem({
       connect() {
         throw new Error("unused");
       },
       revoke: revokeFilesystem,
       reap: revokeFilesystem,
       async quiesce() {},
-    },
+    }),
     launch(context) {
       launched.push(context.pid);
       const handle = options.launch?.(context);
@@ -120,9 +130,17 @@ function fixture(
     });
     root.data = { filesystem: createFilesystemIdentity() };
     await broker.adoptRuntimeRoot(root, { memory: [], ...options(root) });
+    rootKeys.set(root.pid, ownerRootKey(broker, root.pid));
     return root;
   }
-  /** Reserve in the parent's directory exactly as a guest would, then post to the page. */
+  /** A root's own channel; a spawned child's image registered as its fake launch would. */
+  function channel(parent: WorkerProcessTransport) {
+    if (rootKeys.has(parent.pid)) return broker.processOwner(parent.pid);
+    const root = rootOf.get(parent.pid)!;
+    const filesystem = (parent.data as { filesystem: VfsIdentity }).filesystem;
+    return guestChannel(owner.workers[0]!, parent, filesystem, ownerRootKey(broker, root));
+  }
+  /** Spawn through the process owner exactly as a guest would, then admit on the page. */
   async function spawn(
     parent: WorkerProcessTransport,
     data: Record<string, unknown> = {},
@@ -130,7 +148,6 @@ function fixture(
     argv: string[] = [],
   ) {
     const descriptors = new DescriptorTable();
-    let message: WorkerProcessMessage | undefined;
     const unused = (): never => {
       throw new Error("no descriptors");
     };
@@ -138,12 +155,11 @@ function fixture(
       transport: parent,
       descriptors,
       codec: { import: unused, export: unused, discard: unused },
-      prepareSpawn: () => ({ data: { ...data, filesystem: createFilesystemIdentity() } }),
-      postMessage(posted) {
-        message = posted;
-      },
+      processOwner: channel(parent),
+      describeSpawn: () => ({ data }),
+      postMessage() {},
     });
-    const pid = client.spawn(parent.pid, {
+    const pid = await client.spawnAsync(parent.pid, {
       executable: "fixture",
       argv,
       env: {},
@@ -152,11 +168,11 @@ function fixture(
       fds: [],
     });
     descriptors.dispose();
-    if (message?.operation !== "spawn") throw new Error("expected spawn");
-    await broker.runtimeMessage(message, parent.pid);
+    rootOf.set(pid, rootOf.get(parent.pid) ?? parent.pid);
+    await broker.admitted(pid);
     const supervisor = await broker.ready();
     await supervisor.start(pid);
-    return { pid, transport: message.transport, supervisor };
+    return { pid, transport: owner.workers[0]!.payloads.get(pid)!.transport, supervisor };
   }
   return { broker, launched, terminated, errors, adopt, spawn };
 }
@@ -331,9 +347,10 @@ test("a same-job grandchild admitted by the root reads its inherited terminal", 
   expect(Object.isFrozen(t.seen[1])).toBe(true);
   expect(Object.isFrozen(t.seen[1]!.data)).toBe(true);
   expect(t.seen[1]!.data).not.toHaveProperty("filesystem");
-  // No metadata rewrite: the guest receives the parent's identity-only context unchanged.
-  expect((grandchild.transport.data as { terminalContext: unknown }).terminalContext).toBe(
-    inherited,
+  // No metadata rewrite: the guest receives the parent's identity-only context unchanged, as
+  // the owner's realm clones it.
+  expect((grandchild.transport.data as { terminalContext: unknown }).terminalContext).toEqual(
+    structuredClone(inherited),
   );
   const attachment = attachTerminal({
     context: inherited,
@@ -632,6 +649,9 @@ for (const count of [1, 2])
     const run = (data: TerminalControlWorkerData) => {
       const worker = new Worker(new URL("./fixtures/terminal-control-worker.ts", import.meta.url), {
         workerData: data,
+        transferList: data.processOwner
+          ? [data.processOwner.port as unknown as import("node:worker_threads").MessagePort]
+          : [],
       });
       workers.push(worker);
       worker.on("message", (message) => {
@@ -706,7 +726,7 @@ for (const count of [1, 2])
         input: t.input.buffer,
         flags: flags.buffer,
         count,
-        childFilesystem: createFilesystemIdentity(),
+        processOwner: f.broker.processOwner(t.root.pid),
       }).worker;
       await until(
         () => Atomics.load(flags, 2) === 1 && notices.some((notice) => notice.kind === "waiting"),

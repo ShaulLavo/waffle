@@ -19,10 +19,10 @@ import {
   readOutcome,
   markStarted,
   reviveOutcome,
+  waitStatus,
 } from "../proc/outcome.js";
 import { ExecutableFormatError, startFailure } from "../proc/start-failure.js";
 import { describeStartError } from "../proc/start-diagnostic.ts";
-import { waitStatus } from "../proc/wait-status.js";
 import type {
   RuntimeWorkerRequest,
   RuntimeWorkerMessage,

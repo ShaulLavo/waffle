@@ -12,6 +12,12 @@ import {
   type RuntimeReservations,
 } from "../memory/reservations.js";
 import { testReservations } from "./fixtures/shared-memory-platform.js";
+import {
+  attachOwner,
+  ownerWorker,
+  spawnableFilesystem,
+  spawnFromRoot,
+} from "./owner-page-helpers.js";
 import { nodeWorkerTransfers } from "./fixtures/node-worker-transfers.js";
 import { expect, test } from "bun:test";
 import { Worker as NodeWorker } from "node:worker_threads";
@@ -122,7 +128,8 @@ async function fixture(
     table,
     registry,
     onError: (error) => errors.push(error),
-    filesystem: {
+    processOwnerWorker: ownerWorker(previousWorker),
+    filesystem: spawnableFilesystem({
       connect(identity) {
         const connection = connectTestVfsIdentity(identity);
         connections.push(connection);
@@ -131,7 +138,7 @@ async function fixture(
       revoke: revokeVfsIdentity,
       reap: reapVfsIdentity,
       quiesce: waitForVfsQuiescence,
-    },
+    }),
     launch: (context) => {
       const gate = launchGate?.();
       return gate ? gate.then(() => launch(context)) : launch(context);
@@ -163,7 +170,6 @@ async function fixture(
     postMessage: (message) => {
       notices.push(message);
     },
-    prepareSpawn: () => ({ data: { filesystem: createTestVfsIdentity(rootFilesystem) } }),
   });
   const dispose = async () => {
     try {
@@ -178,20 +184,13 @@ async function fixture(
   globalThis.Worker = EmbeddingWorker as unknown as typeof Worker;
   try {
     await broker.adoptRuntimeRoot(root, { memory: [], retired: rootRetired });
+    attachOwner(broker, parent);
     const supervisor = await broker.ready();
     let handled = 0;
     const spawn = async () => {
-      const pid = parent.spawn(parent.pid, {
-        executable: "fixture",
-        argv: [],
-        env: {},
-        cwd: "/",
-        job: -1,
-        fds: [],
-      });
+      const pid = await spawnFromRoot(broker, parent);
       for (; handled < notices.length; handled++)
         await broker.runtimeMessage(notices[handled]!, parent.pid);
-      await supervisor.start(pid);
       return pid;
     };
     const pid = await spawn();

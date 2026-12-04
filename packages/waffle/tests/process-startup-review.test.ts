@@ -27,6 +27,7 @@ import {
 } from "../proc/worker-client.js";
 import { readOutcome } from "../proc/outcome.js";
 import { failFirstWorkerImport } from "./first-worker-import.js";
+import { inProcessOwner, spawnableFilesystem } from "./owner-page-helpers.js";
 
 const expectedFailure = { kind: "start-failed", code: 5, error: "EIO", status: null } as const;
 type Shape = "valid" | "missing-start" | "invalid-start" | "missing-memory" | "invalid-memory";
@@ -93,7 +94,9 @@ async function fixture(
     identities,
     table,
     registry,
-    filesystem: {
+    // The owner stays out of the swapped Worker constructor.
+    processOwnerWorker: inProcessOwner().source,
+    filesystem: spawnableFilesystem({
       connect(identity) {
         if (failure?.at === "connect") throw failure.error;
         const pair = connectFilesystemIdentity(identity);
@@ -103,7 +106,7 @@ async function fixture(
       revoke() {},
       reap() {},
       async quiesce() {},
-    },
+    }),
     launch(context) {
       return broker.launchWorker(
         {
@@ -128,8 +131,7 @@ async function fixture(
     identity: identities.buffer,
   });
   root.data = { filesystem: createFilesystemIdentity() };
-  const descriptors = new DescriptorTable(),
-    notices: WorkerProcessMessage[] = [];
+  const descriptors = new DescriptorTable();
   const codec = {
     export() {
       throw new Error("no inherited descriptors");
@@ -139,15 +141,6 @@ async function fixture(
     },
     discard() {},
   };
-  const parent = new WorkerProcessClient({
-    transport: root,
-    descriptors,
-    codec,
-    postMessage(message) {
-      notices.push(message);
-    },
-    prepareSpawn: () => ({ data: { filesystem: createFilesystemIdentity() } }),
-  });
   async function dispose() {
     globalThis.Worker = previousWorker;
     try {
@@ -160,7 +153,14 @@ async function fixture(
   globalThis.Worker = TestWorker as unknown as typeof Worker;
   try {
     await broker.adoptRuntimeRoot(root, { memory: [] });
-    const pid = parent.spawn(parent.pid, {
+    const parent = new WorkerProcessClient({
+      transport: root,
+      descriptors,
+      codec,
+      postMessage() {},
+      processOwner: broker.processOwner(root.pid),
+    });
+    const pid = await parent.spawnAsync(parent.pid, {
       executable: "fixture",
       argv: [],
       env: {},
@@ -168,11 +168,11 @@ async function fixture(
       job: -1,
       fds: [],
     });
-    for (const notice of notices) await broker.runtimeMessage(notice, parent.pid);
+    await broker.admitted(pid);
     const supervisor = await broker.ready();
     await supervisor.start(pid);
     const worker = workers[0]!,
-      transport = notices.find((message) => message.operation === "spawn")!.transport,
+      transport = broker.transportFor(pid)!,
       state = workerProcessState(transport);
     const childDescriptors = new DescriptorTable();
     const childNotices: WorkerProcessMessage[] = [];

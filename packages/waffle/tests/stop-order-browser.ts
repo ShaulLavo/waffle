@@ -82,7 +82,7 @@ function observeWorkers(): { byPid: Map<number, Observed>; restore(): void } {
 export async function stopOrder(options: StopOrderOptions): Promise<StopOrderReport> {
   const workers = observeWorkers();
   const runtime = createRuntime({
-    workers: { fs: "/fs-worker.js" },
+    workers: { fs: "/fs-worker.js", processOwner: "/process-owner-worker.js" },
     filesystem: { storage: "memory" },
   });
   const memories = new Map<number, WebAssembly.Memory>();
@@ -105,7 +105,7 @@ export async function stopOrder(options: StopOrderOptions): Promise<StopOrderRep
   // the busy guest must make no host call at all.
   const module = await WebAssembly.compile(source);
   runtime.registerProgram("/spin", { adapter: "stop-order", module, cooperative: true });
-  const { root, client, descriptors, notices } = pageRootClient(runtime);
+  const { root, connect, descriptors, notices } = pageRootClient(runtime);
   const service = await runtime.processes();
   const flush = async () => {
     while (notices.length) await service.runtimeMessage(notices.shift()!, root.pid);
@@ -116,9 +116,10 @@ export async function stopOrder(options: StopOrderOptions): Promise<StopOrderRep
   try {
     await runtime.filesystem.writeFile("/spin", source);
     await service.adoptRuntimeRoot(root, { memory: [] });
+    const client = connect(service);
     const supervisor: RuntimeSupervisor = await service.ready();
     for (let run = 0; run < options.repetitions; run++) {
-      const pid = client.spawn(root.pid, {
+      const pid = await client.spawnAsync(root.pid, {
         executable: "/spin",
         argv: ["spin"],
         env: {},
@@ -127,6 +128,7 @@ export async function stopOrder(options: StopOrderOptions): Promise<StopOrderRep
         fds: [],
       });
       await flush();
+      await service.admitted(pid);
       await supervisor.start(pid);
       // The guest is in its loop once its heartbeat moved twice.
       await until(() => {

@@ -19,13 +19,9 @@ import { ProcessIdentityAllocator } from "../proc/identity.js";
 import { claimOutcome } from "../proc/outcome.js";
 import { requestSignal, setSignalDisposition, SignalDisposition } from "../proc/signals.js";
 import { Signal } from "../proc/types.js";
-import {
-  createWorkerProcessTransport,
-  WorkerProcessClient,
-  workerProcessState,
-  type WorkerProcessMessage,
-} from "../proc/worker-client.js";
+import { createWorkerProcessTransport, workerProcessState } from "../proc/worker-client.js";
 import type { TerminalControlWorkerData } from "./fixtures/terminal-control-worker.js";
+import { reserveOwnerChild } from "./owner-harness.js";
 import type {
   TerminalModeReply,
   TerminalModeRequest,
@@ -50,31 +46,9 @@ function interruptFixture(
     claimTerminalAuthority({ identity: display.identity, process: root, checkActive() {}, policy }),
   );
   const descriptors = new DescriptorTable();
-  const messages: WorkerProcessMessage[] = [];
-  const client = new WorkerProcessClient({
-    transport: root,
-    descriptors,
-    codec: {
-      export() {
-        throw Error("unused");
-      },
-      import() {
-        throw Error("unused");
-      },
-      discard() {},
-    },
-    postMessage: (message) => messages.push(message),
-  });
-  const pid = client.spawn(root.pid, {
-    executable: "repl",
-    argv: [],
-    env: {},
-    cwd: "/",
-    job: -1,
-    fds: [],
-  });
-  const spawned = messages.find((item) => item.operation === "spawn" && item.transport.pid === pid);
-  if (!spawned || spawned.operation !== "spawn") throw Error("spawn failed");
+  // The child row comes from the owner's commit-turn reservation alone.
+  const spawned = reserveOwnerChild(root);
+  const pid = spawned.pid;
   const editor = must(authority.createGroup({ initialMode: editorMode }));
   const rootMember = must(authority.admitExisting({ group: editor, pid: root.pid }));
   const editorLease = must(authority.acquire({ group: editor, expected: null }));
@@ -87,7 +61,7 @@ function interruptFixture(
     input,
     policy,
     root,
-    child: spawned.transport,
+    child: spawned,
     display,
     authority,
     descriptors,
