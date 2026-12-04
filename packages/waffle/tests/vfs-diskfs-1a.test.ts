@@ -1369,6 +1369,7 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
     const attempts = new Map<string, number>();
     let openHandles = 0;
     let exhaustMetaWindow = false;
+    let closedMetaFile: DOMException | undefined;
     const makeHandle = () => {
       openHandles++;
       return {
@@ -1385,6 +1386,10 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
     const dirMock = {
       getDirectoryHandle: async () => dirMock,
       getFileHandle: async (fileName: string) => ({
+        getFile: async () => {
+          if (fileName === "meta" && closedMetaFile) throw closedMetaFile;
+          return new File([], fileName);
+        },
         createSyncAccessHandle: async () => {
           attempts.set(fileName, (attempts.get(fileName) ?? 0) + 1);
           const nextErr = errorsByFile.get(fileName)?.shift();
@@ -1461,8 +1466,16 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
         code: "EBUSY",
         message: expect.stringMatching(/retry/i),
       });
-      errorsByFile.set("meta", [new DOMException("Permission denied", "NotAllowedError")]);
+      closedMetaFile = new DOMException("Handle is closed", "InvalidStateError");
+      errorsByFile.set("meta", [closedMetaFile]);
       expect((await open(10, 3)).response).toMatchObject({
+        ok: false,
+        code: "EIO",
+        message: "Handle is closed",
+      });
+
+      errorsByFile.set("meta", [new DOMException("Permission denied", "NotAllowedError")]);
+      expect((await open(11, 3)).response).toMatchObject({
         ok: false,
         code: "EIO",
         message: "Permission denied",

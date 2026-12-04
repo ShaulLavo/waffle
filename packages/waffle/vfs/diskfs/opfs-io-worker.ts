@@ -131,7 +131,7 @@ interface OpfsSyncFileHandle extends FileSystemFileHandle {
 const SYNC_META_HANDOFF_MS = 3_000;
 const SYNC_HANDLE_HANDOFF_MS = 1_000;
 const SYNC_HANDLE_RETRY_MS = 20;
-const SYNC_HANDLE_LOCK_ERRORS = new Set([
+const RETRYABLE_SYNC_HANDLE_ERRORS = new Set([
   "InvalidStateError",
   "NoModificationAllowedError",
   "NotReadableError",
@@ -143,10 +143,19 @@ class OpfsMetadataBusyError extends Error {
   }
 }
 
-function isSyncHandleLockError(error: unknown): boolean {
+function canRetrySyncHandleOpen(error: unknown): boolean {
   if (!error || typeof error !== "object") return false;
   const name = (error as { readonly name?: unknown }).name;
-  return typeof name === "string" && SYNC_HANDLE_LOCK_ERRORS.has(name);
+  return typeof name === "string" && RETRYABLE_SYNC_HANDLE_ERRORS.has(name);
+}
+
+async function isMetadataContention(file: FileSystemFileHandle, error: unknown): Promise<boolean> {
+  if (!(error instanceof DOMException)) return false;
+  if (error.name === "NoModificationAllowedError") return true;
+  if (error.name !== "InvalidStateError") return false;
+  // WebKit uses InvalidStateError for lock contention and for invalid file handles.
+  // getFile checks the same handle without acquiring the sync access lock.
+  return file.getFile().then(() => true, () => false);
 }
 
 async function openSyncAccessHandle(
@@ -157,7 +166,7 @@ async function openSyncAccessHandle(
     try {
       return await handle.createSyncAccessHandle();
     } catch (error) {
-      if (!isSyncHandleLockError(error) || performance.now() >= handoffDeadline) throw error;
+      if (!canRetrySyncHandleOpen(error) || performance.now() >= handoffDeadline) throw error;
       await new Promise((resolve) => setTimeout(resolve, SYNC_HANDLE_RETRY_MS));
       if (performance.now() >= handoffDeadline) throw error;
     }
@@ -306,8 +315,8 @@ export class OpfsIoWorkerEngine {
     const meta = await openSyncAccessHandle(
       metaFile as OpfsSyncFileHandle,
       performance.now() + SYNC_META_HANDOFF_MS,
-    ).catch((error: unknown) => {
-      if (!isSyncHandleLockError(error)) throw error;
+    ).catch(async (error: unknown) => {
+      if (!(await isMetadataContention(metaFile, error))) throw error;
       throw new OpfsMetadataBusyError();
     });
     this.handoffDeadline = performance.now() + SYNC_HANDLE_HANDOFF_MS;

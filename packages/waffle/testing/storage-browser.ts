@@ -1,5 +1,6 @@
 import { SharedFilesystem } from "../browser/shared-fs.js";
 import { workspaceDatabaseName } from "../vfs/diskfs/workspace-database.js";
+import { VfsError } from "../vfs/runtime-bridge.js";
 import {
   opfsVolumeDirectory,
   removeOpfsDirectoryEntry,
@@ -203,6 +204,14 @@ async function remountAfterFailedClose(open: OpenWorkspace): Promise<void> {
       "Expected close send failure",
     );
     check(first.mounts.list().length === 0, "Unmount left the old root mounted");
+
+    const contention: unknown = await open(0).catch((reason: unknown) => reason);
+    check(
+      contention instanceof VfsError &&
+        contention.code === "WORKSPACE_BUSY" &&
+        /retry/i.test(contention.message),
+      `Expected retryable workspace contention while the old handle is held, got ${String(contention)}`,
+    );
 
     stopTimer = setTimeout(stopHeld, 2_200);
     const successor = await open(0);
