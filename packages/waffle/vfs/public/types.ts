@@ -69,7 +69,30 @@ interface FilesystemBudget {
   readonly tmpfsBytes: number;
 }
 
-interface WorkspaceOwnershipOptions {
+/** What an owner is asked before another owner takes its workspace over. */
+export interface WorkspaceReleaseRequest {
+  readonly workspace: WorkspaceId;
+  /** Aborts when the owner ran out of `releaseTimeoutMs`: the takeover is declined by then. */
+  readonly signal: AbortSignal;
+}
+
+/**
+ * Consent to `workspaces.requestTakeover`, asked while the workspace is still fully open: run a
+ * checkpoint, then answer `"release"` to let it go or `"decline"` to keep it. A throw, a
+ * rejection, or no answer within `releaseTimeoutMs` declines too.
+ */
+export type WorkspaceReleaseHandler = (
+  request: WorkspaceReleaseRequest,
+) => "release" | "decline" | Promise<"release" | "decline">;
+
+export interface WorkspaceReleaseOptions {
+  /** Without it, a takeover request releases the workspace at once. */
+  readonly onReleaseRequest?: WorkspaceReleaseHandler;
+  /** How long `onReleaseRequest` may take before it counts as a decline (default 1,000 ms). */
+  readonly releaseTimeoutMs?: number;
+}
+
+interface WorkspaceOwnershipOptions extends WorkspaceReleaseOptions {
   readonly onBusy?: "error" | "wait";
   readonly reloadGraceMs?: number;
   readonly signal?: AbortSignal;
@@ -343,7 +366,7 @@ export interface WorkspacesApi {
   ): Promise<WorkspaceInfo>;
   open(
     id: WorkspaceId,
-    options?: {
+    options?: WorkspaceReleaseOptions & {
       readonly writable?: boolean;
       readonly onBusy?: "error" | "wait";
       readonly signal?: AbortSignal;
@@ -354,7 +377,10 @@ export interface WorkspacesApi {
     options?: { readonly timeoutMs?: number; readonly signal?: AbortSignal },
   ): Promise<
     | { readonly status: "released"; readonly lastCommit: CommitReceipt }
-    | { readonly status: "busy"; readonly reason: "unresponsive" | "flush-failed" }
+    | {
+        readonly status: "busy";
+        readonly reason: "unresponsive" | "flush-failed" | "declined";
+      }
   >;
   remove(
     id: WorkspaceId,

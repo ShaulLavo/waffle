@@ -1,15 +1,68 @@
 import { BroadcastChannelConstructor } from "../../proc/intrinsics/channels.js";
 import { Errno, VfsErrnoError } from "../errno.js";
+import type { WorkspaceReleaseHandler, WorkspaceReleaseOptions } from "../public/types.js";
 import type { CommitReceipt, VolumeId } from "../types.js";
 
 export const DEFAULT_TAKEOVER_GRACE_MS = 1_500;
+/** How long an owner's release handler may run before its silence declines the takeover. */
+const DEFAULT_RELEASE_TIMEOUT_MS = 1_000;
+
+/** Why an owner kept its workspace: its final commit failed, or it declined to let go. */
+export type Refusal = "flush-failed" | "declined";
 
 export class TakeoverDeclinedError extends VfsErrnoError {
-  readonly reason: "flush-failed" | "unresponsive";
-  constructor(reason: "flush-failed" | "unresponsive", message: string) {
+  readonly reason: Refusal | "unresponsive";
+  constructor(reason: Refusal | "unresponsive", message: string) {
     super(Errno.EBUSY, message);
     this.reason = reason;
   }
+}
+
+/** `options.releaseTimeoutMs`, defaulted and checked: a negative or non-finite one fails EINVAL. */
+export function releaseTimeout(options: WorkspaceReleaseOptions | undefined): number {
+  const timeoutMs = options?.releaseTimeoutMs ?? DEFAULT_RELEASE_TIMEOUT_MS;
+  if (Number.isFinite(timeoutMs) && timeoutMs >= 0) return timeoutMs;
+  throw new VfsErrnoError(Errno.EINVAL, "releaseTimeoutMs must be a non-negative finite number");
+}
+
+/** The answer a release handler gave, or `"decline"` when it threw or ran out of time. */
+async function answerOf(
+  handler: WorkspaceReleaseHandler,
+  workspace: VolumeId,
+  signal: AbortSignal,
+): Promise<"release" | "decline"> {
+  const timedOut = new Promise<"decline">((resolve) =>
+    signal.addEventListener("abort", () => resolve("decline"), { once: true }),
+  );
+  const answered = Promise.resolve()
+    .then(() => handler({ workspace, signal }))
+    .catch(() => "decline" as const);
+  return Promise.race([answered, timedOut]);
+}
+
+/**
+ * Ask `handler` whether `workspace` may go, within `timeoutMs`. Resolves once it answers
+ * `"release"` before the deadline; any other outcome fails with a `"declined"`
+ * `TakeoverDeclinedError`. The handler's signal aborts at the deadline, or when a late answer
+ * arrives before the timer could run.
+ */
+export async function consentToRelease(
+  handler: WorkspaceReleaseHandler,
+  workspace: VolumeId,
+  timeoutMs: number,
+): Promise<void> {
+  const expiresAt = Date.now() + timeoutMs;
+  const deadline = new AbortController();
+  const timer = setTimeout(() => deadline.abort(), timeoutMs);
+  let answer: "release" | "decline";
+  try {
+    answer = await answerOf(handler, workspace, deadline.signal);
+  } finally {
+    clearTimeout(timer);
+  }
+  if (answer === "release" && Date.now() < expiresAt) return;
+  if (Date.now() >= expiresAt) deadline.abort();
+  throw new TakeoverDeclinedError("declined", `The owner of ${workspace} declined to release it`);
 }
 
 export type CoordinationMessage =
@@ -37,6 +90,7 @@ export type CoordinationMessage =
       readonly requestId: string;
       readonly volumeId: VolumeId;
       readonly ownerId: string;
+      readonly refusal: Refusal;
       readonly reason: string;
     };
 
@@ -147,7 +201,7 @@ export class TakeoverCoordinator {
     const requestId = `tk-${requesterId}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 
     const receiptsByOwner = new Map<string, CommitReceipt>();
-    let busyFailure: string | undefined;
+    let busyFailure: { readonly refusal: Refusal; readonly reason: string } | undefined;
     const pendingOwners = new Set<string>();
     const settledOwners = new Set<string>();
     const staleOwners = new Set<string>();
@@ -167,7 +221,7 @@ export class TakeoverCoordinator {
           newest(receiptsByOwner.get(msg.ownerId), fromWire(msg.receipt)),
         );
       }
-      if (msg.kind === "takeover-busy") busyFailure = msg.reason;
+      if (msg.kind === "takeover-busy") busyFailure = { refusal: msg.refusal, reason: msg.reason };
       signalReply?.();
     });
     const pause = (ms: number) =>
@@ -181,8 +235,11 @@ export class TakeoverCoordinator {
         signalReply = undefined;
       });
     const deadline = Date.now() + graceMs;
-    const declined = (reason: string) =>
-      new TakeoverDeclinedError("flush-failed", `Cooperative takeover declined: ${reason}`);
+    const declined = (failure: { readonly refusal: Refusal; readonly reason: string }) =>
+      new TakeoverDeclinedError(
+        failure.refusal,
+        `Cooperative takeover declined: ${failure.reason}`,
+      );
     const markStale = (ownerIds: readonly string[]): void => {
       for (const ownerId of ownerIds) {
         staleOwners.add(ownerId);
@@ -299,6 +356,10 @@ async function releaseReply(
     return {
       kind: "takeover-busy",
       ...addressed,
+      refusal:
+        err instanceof TakeoverDeclinedError && err.reason === "declined"
+          ? "declined"
+          : "flush-failed",
       reason: err instanceof Error ? err.message : String(err),
     };
   }
