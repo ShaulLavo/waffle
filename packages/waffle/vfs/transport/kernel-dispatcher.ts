@@ -223,6 +223,8 @@ export class VfsKernelDispatcher {
   readonly processTable: KernelProcessTable;
   private readonly attached = new Map<number, AttachedLaneState>();
   private readonly detaching = new Map<number, Promise<void>>();
+  /** Requests still running on lanes a process exit retired, by pid; each leaves as it settles. */
+  private readonly exitingTasks = new Map<number, Set<Promise<void>>>();
   private readonly inFlightPromises = new Set<Promise<void>>();
   private readonly maxFusedReadBytes: number;
   private readonly scratchBudget: ScratchByteBudget;
@@ -330,6 +332,26 @@ export class VfsKernelDispatcher {
     await task;
   }
 
+  /**
+   * Wait for every request still running on a lane `pid`'s exit retired. The exit interrupts
+   * them, but one may still be writing its lane, so an exit acknowledgement waits for this.
+   */
+  async processExitSettled(pid: number): Promise<void> {
+    const tasks = this.exitingTasks.get(pid);
+    if (tasks) await Promise.allSettled(Array.from(tasks));
+  }
+
+  private joinOnExit(pid: number, task: Promise<void>): void {
+    const tasks = this.exitingTasks.get(pid) ?? new Set<Promise<void>>();
+    this.exitingTasks.set(pid, tasks);
+    tasks.add(task);
+    const settled = () => {
+      tasks.delete(task);
+      if (!tasks.size && this.exitingTasks.get(pid) === tasks) this.exitingTasks.delete(pid);
+    };
+    void task.then(settled, settled);
+  }
+
   /** Takeover: claim no new guest request (in-flight ones finish, so `drain` settles), or resume. */
   sealAdmission(sealed: boolean): void {
     this.admissionSealed = sealed;
@@ -384,6 +406,8 @@ export class VfsKernelDispatcher {
   }
 
   private retireLaneState(state: AttachedLaneState, wakeGuest: boolean): void {
+    // However the lane left, a revoke or the exit itself, its pid's exit waits for its request.
+    if (state.activeTask) this.joinOnExit(state.pid, state.activeTask);
     state.detached = true;
     this.attached.delete(state.view.laneId);
     state.unsubCancel?.();

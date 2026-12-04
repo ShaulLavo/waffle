@@ -12,7 +12,10 @@ export interface KernelWorkerFakeOptions {
   readonly seed?: readonly string[];
   /** Called once per constructed Worker, before it can receive a message. */
   readonly onStart?: () => void;
-  /** Called on every `terminate()`. A throw propagates to the terminating owner. */
+  /**
+   * Called on every `terminate()`, before the kernel stops. A throw propagates to the terminating
+   * owner and leaves the kernel running.
+   */
   readonly onStop?: () => void;
 }
 
@@ -62,8 +65,9 @@ export function kernelWorkerClass(options: KernelWorkerFakeOptions = {}) {
     }
 
     terminate(): void {
-      void this.kernel.dispose().catch(() => {});
+      // A throwing stop leaves the kernel running, as a Worker whose terminate threw.
       options.onStop?.();
+      void this.kernel.dispose().catch(() => {});
     }
 
     async request(body: KernelWorkerBody): Promise<unknown> {

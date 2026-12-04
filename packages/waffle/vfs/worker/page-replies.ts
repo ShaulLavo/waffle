@@ -57,6 +57,7 @@ export async function postPageReply(
         ok: false,
         errno: Errno.EIO,
         code: REPLY_SEND_FAILED,
+        ...(response.ok ? { succeeded: true as const } : {}),
         message: SEND_ERROR,
       });
     } catch (cause) {
