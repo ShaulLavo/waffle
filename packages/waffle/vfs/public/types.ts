@@ -250,12 +250,33 @@ export interface RuntimeView {
   disconnect(): void;
 }
 
+/**
+ * @public Re-exported from `@waffle-os/runtime/workspaces` so apps can type metadata values.
+ * A value JSON can carry exactly: no `undefined`, functions, non-finite numbers or class instances.
+ */
+export type JsonValue =
+  | null
+  | boolean
+  | number
+  | string
+  | readonly JsonValue[]
+  | { readonly [key: string]: JsonValue };
+
+/**
+ * App-defined data stored on a workspace's catalog row, so a page can show it from `list()`
+ * without opening the workspace. At most `MAX_WORKSPACE_METADATA_BYTES` of UTF-8 JSON.
+ */
+export type WorkspaceMetadata = { readonly [key: string]: JsonValue };
+
 export interface WorkspaceInfo {
   readonly id: WorkspaceId;
   readonly name: string;
   readonly backend: "opfs" | "indexeddb";
   readonly format: "waffle-diskfs-v1";
   readonly retention: "best-effort" | "persistent" | "unknown";
+  readonly metadata: WorkspaceMetadata;
+  /** Starts at 1 when the workspace is created and grows by one with every metadata write. */
+  readonly metadataVersion: number;
 }
 
 export interface WorkspaceSession {
@@ -281,9 +302,22 @@ export type WorkspaceRemovalResult =
     };
 
 export interface WorkspacesApi {
-  create(options: { readonly name: string }): Promise<WorkspaceInfo>;
+  create(options: {
+    readonly name: string;
+    readonly metadata?: WorkspaceMetadata;
+  }): Promise<WorkspaceInfo>;
   list(): Promise<readonly WorkspaceInfo[]>;
   inspect(id: WorkspaceId): Promise<WorkspaceInfo>;
+  /**
+   * Replace a workspace's metadata without opening it. Last write wins, unless `ifVersion` is
+   * given: then the write fails `ESTALE` when another write landed first. Data JSON cannot carry
+   * exactly fails `EINVAL`; more than `MAX_WORKSPACE_METADATA_BYTES` fails `EFBIG`.
+   */
+  setMetadata(
+    id: WorkspaceId,
+    metadata: WorkspaceMetadata,
+    options?: { readonly ifVersion?: number },
+  ): Promise<WorkspaceInfo>;
   open(
     id: WorkspaceId,
     options?: {

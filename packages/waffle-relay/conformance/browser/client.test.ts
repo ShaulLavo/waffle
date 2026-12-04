@@ -1,9 +1,10 @@
 // The published browser client (`createRelayConnect` from src/tcp-client.ts, bundled for the
-// browser) against the server under test, in headless Chromium. These rows keep the coverage the
+// browser) against the server under test, in headless Chromium or Firefox. These rows keep the coverage the
 // old WebTransport fixture gave the shipped client, on each forced carrier: echo with half-close,
 // a paused reader and a backpressured writer across many windows, both slow half-close orders,
 // and rediscovery across real certificate rotations.
 import { afterAll, expect } from "bun:test";
+import { closeCodes } from "../contract.ts";
 import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -13,6 +14,7 @@ import { newSeed, payload, payloadDigest } from "../support/payload.ts";
 import { expectClean, onTeardown, row } from "../support/rows.ts";
 import { echo, paused, push, slowHalfClose, target } from "../support/targets.ts";
 import { mint } from "../support/token.ts";
+import { serverRole } from "../support/role.ts";
 import type { Page } from "playwright";
 import { closeBrowser, wtPage } from "../support/webtransport.ts";
 
@@ -120,6 +122,68 @@ for (const carrier of ["webtransport", "websocket"] as const)
       expect(destination.accepted.map((entry) => ({ bytes: entry.bytes, eof: entry.eof }))).toEqual(
         [0, 1, 2].map(() => ({ bytes: 7, eof: true })),
       );
+      await server.stop();
+    },
+  );
+
+if (serverRole().server === "native")
+  row(
+    "g1.client.reconnect-after-idle",
+    "published client negotiates WebTransport again on its next connect after session idle",
+    async (context) => {
+      const destination = await target(echo);
+      const { page, server, token } = await setup({
+        destinations: [destination.destination(HOST)],
+        limits: { idleTimeoutMs: 0 },
+        webtransport: { sessionIdleTimeoutMs: 2_000 },
+      });
+      context.carrier("webtransport");
+      const proof = await page.page.evaluate(
+        async ({ endpoint, token, host }) => {
+          const path = "/client.js";
+          const { createRelayConnect }: typeof import("../../src/tcp-client.ts") = await import(
+            path
+          );
+          const sessions: WebTransport[] = [];
+          const relay = createRelayConnect({
+            endpoint,
+            getToken: () => token,
+            webTransport: (url, options) => {
+              const transport = new WebTransport(url, {
+                serverCertificateHashes: options.serverCertificateHashes?.slice(),
+              });
+              sessions.push(transport);
+              return transport;
+            },
+          });
+          const exchange = async (message: string) => {
+            const stream = await relay.connect({ host, port: 9000 }, new AbortController().signal);
+            const writer = stream.writable.getWriter();
+            await writer.write(new TextEncoder().encode(message));
+            await writer.close();
+            const reply = await new Response(stream.readable).text();
+            return { carrier: relay.carrier, reply };
+          };
+          try {
+            const before = await exchange("before idle");
+            const first = sessions[0];
+            if (!first) throw new Error("the first connect made no WebTransport session");
+            const closed = await first.closed;
+            const after = await exchange("after idle");
+            return { before, closed, after, sessions: sessions.length };
+          } finally {
+            await relay.close();
+          }
+        },
+        { endpoint: server.endpoint, token, host: HOST },
+      );
+      expect(proof).toEqual({
+        before: { carrier: "webtransport", reply: "before idle" },
+        closed: { closeCode: closeCodes.idle.webtransport, reason: "session-idle" },
+        after: { carrier: "webtransport", reply: "after idle" },
+        sessions: 2,
+      });
+      await expectClean(server, [destination]);
       await server.stop();
     },
   );

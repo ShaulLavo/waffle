@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import { navigateTestPage } from "../testing/browser-navigation.js";
 import { runIsolatedPages } from "./isolated-page-runner.js";
 import {
@@ -23,10 +24,15 @@ const browserCases: readonly BrowserRuntimeThreadCase[] =
 
 const browserRuntimeSources = {
   ...runtimeSafariSources,
-  "/thread-fd-filesystem.js": new URL("./threads-runtime-fd-filesystem.ts", import.meta.url)
-    .pathname,
-  "/thread-fd-service.js": new URL("./threads-runtime-fd-service.ts", import.meta.url).pathname,
-  "/thread-growth.js": new URL("./threads-runtime-growth-worker.ts", import.meta.url).pathname,
+  "/thread-fd-filesystem.js": fileURLToPath(
+    new URL("./threads-runtime-fd-filesystem.ts", import.meta.url),
+  ),
+  "/thread-fd-service.js": fileURLToPath(
+    new URL("./threads-runtime-fd-service.ts", import.meta.url),
+  ),
+  "/thread-growth.js": fileURLToPath(
+    new URL("./threads-runtime-growth-worker.ts", import.meta.url),
+  ),
 };
 
 export function parseRuntimeThreadCommand(args: readonly string[]): RuntimeThreadCommand {

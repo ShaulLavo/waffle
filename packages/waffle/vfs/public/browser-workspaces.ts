@@ -2,7 +2,9 @@ import { DiskfsDriver } from "../diskfs/engine.js";
 import {
   WORKSPACE_CATALOG_NAME,
   WORKSPACE_CATALOG_STORE,
+  catalogFailure,
   isVisibleRow,
+  rowInfo,
   type CatalogRow,
 } from "../diskfs/workspace-catalog.js";
 import { workspaceLockName } from "../diskfs/workspace-lock.js";
@@ -18,7 +20,13 @@ import {
   broadcastCoordination,
 } from "../ownership/takeover.js";
 import { DEFAULT_GUEST_GID, DEFAULT_GUEST_UID } from "../types.js";
-import type { WorkspaceId, WorkspaceInfo, WorkspaceSession, WorkspacesApi } from "./types.js";
+import type {
+  WorkspaceId,
+  WorkspaceInfo,
+  WorkspaceMetadata,
+  WorkspaceSession,
+  WorkspacesApi,
+} from "./types.js";
 import {
   createWorkspacesApi,
   type VolumeLeaseProvider,
@@ -46,7 +54,8 @@ function settle<T>(request: IDBRequest<T>): Promise<T> {
   });
 }
 
-function openCatalogDatabase(): Promise<IDBDatabase> {
+/** Async, so an `indexedDB.open` that throws synchronously rejects like any other failure. */
+async function openCatalogDatabase(): Promise<IDBDatabase> {
   const request = indexedDB.open(WORKSPACE_CATALOG_NAME, 1);
   request.onupgradeneeded = () => request.result.createObjectStore(WORKSPACE_CATALOG_STORE);
   return settle(request);
@@ -160,27 +169,69 @@ async function openDriver(
   }
 }
 
+/** `row`'s workspace after `change`, for a published row; anything else fails ENOENT. */
+function changedInfo(
+  id: WorkspaceId,
+  row: CatalogRow | undefined,
+  change: (info: WorkspaceInfo) => WorkspaceInfo,
+): WorkspaceInfo {
+  if (!isVisibleRow(row)) throw new VfsErrnoError(Errno.ENOENT, `Workspace ${id} not found`);
+  return change(rowInfo(row));
+}
+
+/** Read, change and write one row in a single transaction; a failed change writes nothing. */
+function updateRow(
+  db: IDBDatabase,
+  id: WorkspaceId,
+  change: (info: WorkspaceInfo) => WorkspaceInfo,
+): Promise<WorkspaceInfo> {
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(WORKSPACE_CATALOG_STORE, "readwrite", { durability: "strict" });
+    const store = tx.objectStore(WORKSPACE_CATALOG_STORE);
+    const read = store.get(id) as IDBRequest<CatalogRow | undefined>;
+    let next: WorkspaceInfo | undefined;
+    let failure: unknown;
+    read.onsuccess = () => {
+      try {
+        next = changedInfo(id, read.result, change);
+        store.put({ ...read.result!, info: next }, id);
+      } catch (error) {
+        failure = error;
+        tx.abort();
+      }
+    };
+    tx.oncomplete = () => resolve(next!);
+    tx.onabort = () => reject(failure ?? tx.error ?? "Catalog write aborted");
+  });
+}
+
 /** IndexedDB catalog: `list()` and `inspect()` read only these rows, never a disk or a lock. */
 function createCatalog(deleteTimeoutMs: number): WorkspaceCatalogStore & {
   get(id: WorkspaceId): Promise<CatalogRow | undefined>;
   put(row: CatalogRow): Promise<void>;
 } {
   let database: Promise<IDBDatabase> | undefined;
+  const connect = (): Promise<IDBDatabase> =>
+    (database ??= openCatalogDatabase().catch((error: unknown) => {
+      database = undefined;
+      throw error;
+    }));
   const transact = async <T>(
     mode: IDBTransactionMode,
     body: (store: IDBObjectStore) => IDBRequest<T>,
   ): Promise<T> => {
-    database ??= openCatalogDatabase().catch((error: unknown) => {
-      database = undefined;
-      throw error;
-    });
-    const db = await database;
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction(WORKSPACE_CATALOG_STORE, mode, { durability: "strict" });
-      const request = body(tx.objectStore(WORKSPACE_CATALOG_STORE));
-      tx.oncomplete = () => resolve(request.result);
-      tx.onabort = () => reject(tx.error ?? new VfsErrnoError(Errno.EIO, "Catalog write aborted"));
-    });
+    // One errno boundary for the connection and the transaction alike.
+    try {
+      const db = await connect();
+      return await new Promise<T>((resolve, reject) => {
+        const tx = db.transaction(WORKSPACE_CATALOG_STORE, mode, { durability: "strict" });
+        const request = body(tx.objectStore(WORKSPACE_CATALOG_STORE));
+        tx.oncomplete = () => resolve(request.result);
+        tx.onabort = () => reject(tx.error ?? "Catalog write aborted");
+      });
+    } catch (error) {
+      throw catalogFailure(error);
+    }
   };
   const get = (id: WorkspaceId): Promise<CatalogRow | undefined> =>
     transact("readonly", (store) => store.get(id) as IDBRequest<CatalogRow | undefined>);
@@ -191,13 +242,19 @@ function createCatalog(deleteTimeoutMs: number): WorkspaceCatalogStore & {
     await transact("readwrite", (store) => store.delete(id));
     await deleteDatabaseBounded(diskName(id), deleteTimeoutMs);
   };
-  const issue = async (workspaceName: string, state: CatalogRow["state"]) => {
+  const issue = async (
+    workspaceName: string,
+    state: CatalogRow["state"],
+    metadata: WorkspaceMetadata,
+  ) => {
     const info: WorkspaceInfo = {
       id: crypto.randomUUID(),
       name: workspaceName,
       backend: "indexeddb",
       format: "waffle-diskfs-v1",
       retention: await retention(),
+      metadata,
+      metadataVersion: 1,
     };
     await put({ info, state: "draft" });
     try {
@@ -213,18 +270,25 @@ function createCatalog(deleteTimeoutMs: number): WorkspaceCatalogStore & {
     get,
     put,
     deleteDraftRecord,
-    createRecord: (workspaceName) => issue(workspaceName, "active"),
-    createDraftRecord: (workspaceName) => issue(workspaceName, "draft"),
+    createRecord: (workspaceName, metadata) => issue(workspaceName, "active", metadata),
+    createDraftRecord: (workspaceName) => issue(workspaceName, "draft", {}),
+    async updateRecord(id, change) {
+      try {
+        return await updateRow(await connect(), id, change);
+      } catch (error) {
+        throw catalogFailure(error);
+      }
+    },
     async listRecords() {
       const rows = await transact(
         "readonly",
         (store) => store.getAll() as IDBRequest<CatalogRow[]>,
       );
-      return rows.filter(isVisibleRow).map((row) => row.info);
+      return rows.filter(isVisibleRow).map(rowInfo);
     },
     async getRecord(id) {
       const row = await get(id);
-      return isVisibleRow(row) ? row.info : undefined;
+      return isVisibleRow(row) ? rowInfo(row) : undefined;
     },
     publishImportedRecord: (info) => put({ info, state: "active" }),
   };
@@ -323,7 +387,9 @@ export function createBrowserWorkspacesApi(options: BrowserWorkspacesOptions = {
         readLifecycleSlots: async () => slots,
         async publishLifecycleSlot(slot, state) {
           const next: RemovalSlotStates = slot === 0 ? [state, slots[1]] : [slots[0], state];
-          await catalog.put({ info: row.info, state: row.state, slots: next });
+          // A tombstone keeps the id, never the app's metadata.
+          const info = { ...row.info, metadata: {} };
+          await catalog.put({ info, state: row.state, slots: next });
           slots = next;
         },
         listExtentIds: async () => [0],
@@ -364,6 +430,7 @@ export const workspaces: WorkspacesApi = {
   create: (options) => browserApi().create(options),
   list: () => browserApi().list(),
   inspect: (id) => browserApi().inspect(id),
+  setMetadata: (id, metadata, options) => browserApi().setMetadata(id, metadata, options),
   open: (id, options) => browserApi().open(id, options),
   requestTakeover: (id, options) => browserApi().requestTakeover(id, options),
   remove: (id, options) => browserApi().remove(id, options),

@@ -8,7 +8,6 @@ import {
   mkdtempSync,
   readFileSync,
   readdirSync,
-  rmSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -23,7 +22,7 @@ import {
 import { gpuStream } from "../browser/gpu/generated/tables.ts";
 import { encodeGpuCommand } from "../tooling/gpu-stream-layout.ts";
 import expected from "./fixtures/gpu/expected.json";
-import { retireCommandGroup } from "../scripts/owned-command.ts";
+import { SubprocessBudget } from "./owned-subprocess.ts";
 
 const packageRoot = resolve(import.meta.dir, "..");
 const scratchRoot = process.env.GPU_SCRATCH_ROOT ?? tmpdir();
@@ -33,23 +32,28 @@ const compiled = Boolean(fixtureDirectory || sdk);
 let scratch: string;
 let artifactDirectory: string;
 let wasm: Uint8Array<ArrayBuffer>;
-let safeToRemove = true;
+const builder = join(packageRoot, "tooling/build-gpu-fixture.ts");
+// Every subprocess runs through one file budget. Each test or hook takes a child share, and its
+// Bun cap is that share plus 15–20 s for in-process work. In the Core job, without an SDK, only the
+// vector, no-SDK, failure and interrupt cases spawn: 75 + 60 + 60 + 60 s at most.
+const budget = new SubprocessBudget("gpu-fixture.test.ts", 300_000);
 
 beforeAll(async () => {
   scratch = mkdtempSync(join(scratchRoot, "gpu-fixture-"));
   artifactDirectory = fixtureDirectory ?? join(scratch, "artifact");
-  if (!fixtureDirectory && sdk) await buildGpuFixture(artifactDirectory);
+  // One deadline covers the version probe, both formatter launches and every compile.
+  const build = budget.child("fixture build", 150_000);
+  if (!fixtureDirectory && sdk)
+    await build.operation(150_000, (signal) => buildGpuFixture(artifactDirectory, signal));
   if (compiled) wasm = verifiedGpuFixture(artifactDirectory);
-});
-afterAll(() => {
-  if (safeToRemove) rmSync(scratch, { recursive: true, force: true });
-  else console.error(`Compiler retirement unconfirmed; retained scratch: ${scratch}`);
-});
+}, 170_000);
+// Waits only for already-bounded commands; a group that did not retire keeps the scratch.
+afterAll(() => budget.removeScratch(scratch), 30_000);
 
-function run(command: string[]): string {
-  const result = Bun.spawnSync(command, { stdout: "pipe", stderr: "pipe", timeout: 30_000 });
-  if (result.exitCode !== 0) throw new Error(result.stderr.toString());
-  return result.stdout.toString();
+async function runVectors(run: SubprocessBudget, executable: string): Promise<string> {
+  const result = await run.run([executable], { limitMs: 20_000 });
+  if (result.exitCode !== 0) throw new Error(result.stderr);
+  return result.stdout;
 }
 function hex(bytes: Uint8Array): string {
   return Buffer.from(bytes).toString("hex");
@@ -109,22 +113,28 @@ function renderCommands(
   return Buffer.concat(records);
 }
 
-test("the actual C encoders match ten independent vectors and the nested render layout", () => {
+test("the actual C encoders match ten independent vectors and the nested render layout", async () => {
   const executable = join(scratch, "vectors");
-  run([
-    "cc",
-    "-std=c11",
-    "-O2",
-    "-Wall",
-    "-Wextra",
-    "-Werror",
-    "-DGPU_FIXTURE_VECTORS_ONLY",
-    join(import.meta.dir, "fixtures/gpu/triangle.c"),
-    "-o",
-    executable,
-  ]);
+  const run = budget.child("C vectors", 75_000);
+  const compiled = await run.run(
+    [
+      "cc",
+      "-std=c11",
+      "-O2",
+      "-Wall",
+      "-Wextra",
+      "-Werror",
+      "-DGPU_FIXTURE_VECTORS_ONLY",
+      join(import.meta.dir, "fixtures/gpu/triangle.c"),
+      "-o",
+      executable,
+    ],
+    { cwd: scratch, limitMs: 45_000 },
+  );
+  expect(compiled.stderr).toBe("");
+  expect(compiled.exitCode).toBe(0);
   const vectors = new Map(
-    run([executable])
+    (await runVectors(run, executable))
       .trim()
       .split("\n")
       .map((line) => {
@@ -203,17 +213,19 @@ test("the actual C encoders match ten independent vectors and the nested render 
       }),
     ),
   );
-});
+}, 90_000);
 
 test("an explicit pinned SDK is required, with no ambient compiler fallback", async () => {
-  const result = Bun.spawnSync(
-    [process.execPath, join(packageRoot, "tooling/build-gpu-fixture.ts"), join(scratch, "no-sdk")],
-    { env: { ...process.env, WASI_SDK_PATH: "" }, stderr: "pipe" },
-  );
+  const result = await budget
+    .child("no SDK", 60_000)
+    .run([process.execPath, builder, join(scratch, "no-sdk")], {
+      env: { ...process.env, WASI_SDK_PATH: "" },
+      limitMs: 60_000,
+    });
   expect(result.exitCode).not.toBe(0);
-  expect(result.stderr.toString()).toContain("WASI_SDK_PATH must be an absolute path");
+  expect(result.stderr).toContain("WASI_SDK_PATH must be an absolute path");
   expect(readdirSync(scratch)).not.toContain("no-sdk");
-});
+}, 75_000);
 
 test("a compiler failure removes scratch and never replaces an earlier artifact", async () => {
   const failed = join(scratch, "failed");
@@ -228,30 +240,51 @@ test("a compiler failure removes scratch and never replaces an earlier artifact"
   chmodSync(clang, 0o755);
   mkdirSync(failed);
   writeFileSync(join(failed, GPU_FIXTURE_WASM), "earlier artifact");
-  const child = Bun.spawnSync(
-    [process.execPath, join(packageRoot, "tooling/build-gpu-fixture.ts"), failed],
-    {
-      env: { ...process.env, WASI_SDK_PATH: fakeSdk },
-      stdout: "pipe",
-      stderr: "pipe",
-    },
-  );
+  const run = budget.child("compiler failure", 60_000);
+  const child = await run.run([process.execPath, builder, failed], {
+    env: { ...process.env, WASI_SDK_PATH: fakeSdk },
+    limitMs: 60_000,
+  });
   expect(child.exitCode).not.toBe(0);
-  expect(child.stderr.toString()).toContain("intentional compile failure");
+  expect(child.stderr).toContain("intentional compile failure");
+  await removeStaging(run, failed);
   expect(readdirSync(failed)).toEqual([GPU_FIXTURE_WASM]);
   expect(readFileSync(join(failed, GPU_FIXTURE_WASM), "utf8")).toBe("earlier artifact");
-});
+}, 75_000);
 
-async function retireRecordedCompiler(path: string): Promise<void> {
-  if (!existsSync(path)) return;
-  const pid = Number(readFileSync(path, "utf8").trim());
-  if (!Number.isSafeInteger(pid) || pid <= 0) throw new Error("Invalid owned compiler PID");
+/**
+ * A nested builder leaves its staging to the owner of its group. This test holds that owner's
+ * handle, so it removes the staging once the builder's result has settled.
+ */
+async function removeStaging(run: SubprocessBudget, directory: string): Promise<void> {
+  for (const name of readdirSync(directory).filter((entry) => entry.startsWith(".gpu-build-")))
+    await run.removeScratch(join(directory, name));
+}
+
+function gone(pid: number): boolean {
   try {
-    await retireCommandGroup(pid);
+    process.kill(pid, 0);
+    return false;
   } catch (error) {
-    safeToRemove = false;
+    if ((error as NodeJS.ErrnoException).code === "ESRCH") return true;
     throw error;
   }
+}
+
+/**
+ * The PID the fake compiler records, or undefined once the builder has exited without one. The
+ * budget's `exited` also ends the wait when the builder outlives its cleanup.
+ */
+async function compilerPid(path: string, exited: Promise<number>): Promise<number | undefined> {
+  let done = false;
+  const stop = () => (done = true);
+  void exited.then(stop, stop);
+  while (!done) {
+    const text = existsSync(path) ? readFileSync(path, "utf8") : "";
+    if (text.endsWith("\n")) return Number(text.trim());
+    await Bun.sleep(20);
+  }
+  return undefined;
 }
 
 test("an interrupted compiler retires its process group before removing scratch", async () => {
@@ -261,35 +294,70 @@ test("an interrupted compiler retires its process group before removing scratch"
   writeFileSync(join(fakeSdk, "VERSION"), "34.0\nwasi-libc: 2e6fb9d8ee0c\n");
   const clang = join(fakeSdk, "bin/clang");
   const pidFile = join(scratch, "interrupt-compiler.pid");
+  const signalFile = join(scratch, "interrupt-compiler.signal");
+  // The fake compiler never exits by itself, so only the builder's SIGTERM can stop it.
   writeFileSync(
     clang,
-    '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "clang version 23.1.0-wasi-sdk interrupt-test"; exit 0; fi\necho "$$" > "$GPU_FIXTURE_INTERRUPT_PID"\necho compiler-ready\nexec sleep 30\n',
+    '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "clang version 23.1.0-wasi-sdk interrupt-test"; exit 0; fi\ntrap \'echo TERM > "$GPU_FIXTURE_INTERRUPT_SIGNAL"; exit 143\' TERM\necho "$$" > "$GPU_FIXTURE_INTERRUPT_PID"\nwhile :; do sleep 1 & wait $!; done\n',
   );
   chmodSync(clang, 0o755);
-  const child = Bun.spawn(
-    [process.execPath, join(packageRoot, "tooling/build-gpu-fixture.ts"), directory],
-    {
-      env: { ...process.env, WASI_SDK_PATH: fakeSdk, GPU_FIXTURE_INTERRUPT_PID: pidFile },
-      stdout: "pipe",
-      stderr: "pipe",
+  // The builder's deadline bounds the readiness wait too: if the compiler stalls before writing
+  // its PID, the deadline stops the builder and retires the compiler, which shares its group.
+  const run = budget.child("interrupted builder", 60_000);
+  const child = run.start([process.execPath, builder, directory], {
+    env: {
+      ...process.env,
+      WASI_SDK_PATH: fakeSdk,
+      GPU_FIXTURE_INTERRUPT_PID: pidFile,
+      GPU_FIXTURE_INTERRUPT_SIGNAL: signalFile,
     },
+    limitMs: 50_000,
+  });
+  const pid = await compilerPid(pidFile, child.exited);
+  if (pid === undefined)
+    throw new Error(`builder exited with ${await child.exited} before its compiler started`);
+  process.kill(child.pid, "SIGTERM");
+  expect(await child.exited).not.toBe(0);
+  // At the builder's own exit, before the owner retires anything it left behind.
+  expect(gone(pid)).toBe(true);
+  const result = await child.result;
+  expect(result.timedOut).toBe(false);
+  expect(readFileSync(signalFile, "utf8")).toBe("TERM\n");
+  await removeStaging(run, directory);
+  expect(readdirSync(directory)).toEqual([]);
+}, 75_000);
+
+test("a nested builder leaves staging to its owner while a linker without its token lives", async () => {
+  const directory = join(scratch, "unconfirmed");
+  const fakeSdk = join(scratch, "unconfirmed-sdk");
+  mkdirSync(join(fakeSdk, "bin"), { recursive: true });
+  writeFileSync(join(fakeSdk, "VERSION"), "34.0\nwasi-libc: 2e6fb9d8ee0c\n");
+  const pidFile = join(scratch, "unconfirmed-linker.pid");
+  // The driver dies on SIGTERM. Its linker stand-in stays in the builder's group with a cleared
+  // environment, so no token names it to the nested owner, only the group to the outer one.
+  writeFileSync(
+    join(fakeSdk, "bin/clang"),
+    '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "clang version 23.1.0-wasi-sdk unconfirmed-test"; exit 0; fi\nenv -i "$(command -v sleep)" 2999 & echo "$!" > "$GPU_FIXTURE_LINKER_PID"\nwait\n',
   );
-  const timeout = setTimeout(() => child.kill("SIGKILL"), 8000);
-  try {
-    const reader = child.stdout.getReader();
-    const first = await reader.read();
-    expect(new TextDecoder().decode(first.value)).toContain("compiler-ready");
-    reader.releaseLock();
-    child.kill("SIGTERM");
-    expect(await child.exited).not.toBe(0);
-    expect(readdirSync(directory)).toEqual([]);
-  } finally {
-    clearTimeout(timeout);
-    if (child.exitCode === null) child.kill("SIGKILL");
-    await child.exited;
-    await retireRecordedCompiler(pidFile);
-  }
-}, 10000);
+  chmodSync(join(fakeSdk, "bin/clang"), 0o755);
+  const run = budget.child("unconfirmed builder", 60_000);
+  const child = run.start([process.execPath, builder, directory], {
+    env: { ...process.env, WASI_SDK_PATH: fakeSdk, GPU_FIXTURE_LINKER_PID: pidFile },
+    limitMs: 50_000,
+  });
+  const linker = await compilerPid(pidFile, child.exited);
+  if (linker === undefined)
+    throw new Error(`builder exited with ${await child.exited} before linking`);
+  process.kill(child.pid, "SIGTERM");
+  expect(await child.exited).not.toBe(0);
+  // The builder's own cleanup ran while its linker was alive, so it kept the staging.
+  expect(readdirSync(directory).filter((name) => name.startsWith(".gpu-build-"))).toHaveLength(1);
+  expect((await child.result).timedOut).toBe(false);
+  // The owner retired the group, so only now is the staging safe to remove.
+  expect(gone(linker)).toBe(true);
+  await removeStaging(run, directory);
+  expect(readdirSync(directory)).toEqual([]);
+}, 75_000);
 
 describe.skipIf(!compiled)("compiled Preview 1 C fixture", () => {
   test("has exactly the real custom imports and the expected WASI command imports", () => {
@@ -325,7 +393,7 @@ describe.skipIf(!compiled)("compiled Preview 1 C fixture", () => {
       "wasi_snapshot_preview1.proc_exit",
     ]);
   });
-  test("cache verification needs no SDK and rejects corrupt artifacts", () => {
+  test("cache verification needs no SDK and rejects corrupt artifacts", async () => {
     const copy = join(scratch, "corrupt");
     mkdirSync(copy);
     for (const file of [GPU_FIXTURE_WASM, "triangle.inputs.json"])
@@ -333,32 +401,31 @@ describe.skipIf(!compiled)("compiled Preview 1 C fixture", () => {
     expect(verifiedGpuFixture(copy)).toEqual(wasm);
     writeFileSync(join(copy, GPU_FIXTURE_WASM), wasm.subarray(0, 16));
     expect(() => verifiedGpuFixture(copy)).toThrow("artifact changed");
-    const result = Bun.spawnSync(
-      [
-        process.execPath,
-        join(packageRoot, "tooling/build-gpu-fixture.ts"),
-        artifactDirectory,
-        "--verify",
-      ],
-      { env: { ...process.env, WASI_SDK_PATH: "" } },
-    );
+    const result = await budget
+      .child("cache verification", 60_000)
+      .run([process.execPath, builder, artifactDirectory, "--verify"], {
+        env: { ...process.env, WASI_SDK_PATH: "" },
+        limitMs: 60_000,
+      });
     expect(result.exitCode).toBe(0);
-  });
-  test("a corrupt scene fails the complete producer verification even when triangle is intact", () => {
+  }, 75_000);
+  test("a corrupt scene fails the complete producer verification even when triangle is intact", async () => {
     const copy = join(scratch, "corrupt-scene");
     cpSync(artifactDirectory, copy, { recursive: true });
     expect(verifiedGpuSceneFixture(copy).length).toBeGreaterThan(0);
     writeFileSync(join(copy, GPU_SCENE_FIXTURE_WASM), "corrupt scene");
     expect(verifiedGpuFixture(copy)).toEqual(wasm);
     expect(() => verifiedGpuSceneFixture(copy)).toThrow("artifact changed");
-    const checked = Bun.spawnSync(
-      [process.execPath, join(packageRoot, "tooling/build-gpu-fixture.ts"), copy, "--verify"],
-      { env: { ...process.env, WASI_SDK_PATH: "" }, stderr: "pipe" },
-    );
+    const checked = await budget
+      .child("corrupt scene", 60_000)
+      .run([process.execPath, builder, copy, "--verify"], {
+        env: { ...process.env, WASI_SDK_PATH: "" },
+        limitMs: 60_000,
+      });
     expect(checked.exitCode).not.toBe(0);
-    expect(checked.stderr.toString()).toContain("artifact changed");
-  });
-  test("a second-command compiler failure preserves both previously published artifacts", () => {
+    expect(checked.stderr).toContain("artifact changed");
+  }, 75_000);
+  test("a second-command compiler failure preserves both previously published artifacts", async () => {
     const copy = join(scratch, "second-command-failure");
     cpSync(artifactDirectory, copy, { recursive: true });
     const before = readdirSync(copy).map((name) => [name, readFileSync(join(copy, name))] as const);
@@ -371,22 +438,22 @@ describe.skipIf(!compiled)("compiled Preview 1 C fixture", () => {
       '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "clang version 23.1.0-wasi-sdk producer-test"; exit 0; fi\nfor arg do case "$arg" in */scene.c) echo "intentional scene compile failure" >&2; exit 42;; esac; destination="$arg"; done\ncp "$GPU_FIXTURE_FIRST_COMMAND" "$destination"\n',
     );
     chmodSync(clang, 0o755);
-    const failed = Bun.spawnSync(
-      [process.execPath, join(packageRoot, "tooling/build-gpu-fixture.ts"), copy],
-      {
-        env: {
-          ...process.env,
-          WASI_SDK_PATH: fakeSdk,
-          GPU_FIXTURE_FIRST_COMMAND: join(artifactDirectory, GPU_FIXTURE_WASM),
-        },
-        stderr: "pipe",
+    const run = budget.child("second command", 60_000);
+    const failed = await run.run([process.execPath, builder, copy], {
+      env: {
+        ...process.env,
+        WASI_SDK_PATH: fakeSdk,
+        GPU_FIXTURE_FIRST_COMMAND: join(artifactDirectory, GPU_FIXTURE_WASM),
       },
-    );
+      limitMs: 60_000,
+    });
     expect(failed.exitCode).not.toBe(0);
-    expect(failed.stderr.toString()).toContain("intentional scene compile failure");
+    expect(failed.stderr).toContain("intentional scene compile failure");
+    await removeStaging(run, copy);
     expect(readdirSync(copy)).toEqual(before.map(([name]) => name));
     for (const [name, bytes] of before) expect(readFileSync(join(copy, name))).toEqual(bytes);
-  });
+  }, 75_000);
+  // Hang cap only: rehashing every input twice per input is CPU-bound and starves on a loaded host.
   test("all compiler, schema, golden and generated layout inputs invalidate the cache", () => {
     const sourceRoot = join(scratch, "source");
     const metadata = record(
@@ -418,7 +485,7 @@ describe.skipIf(!compiled)("compiled Preview 1 C fixture", () => {
     expect(paths).toContain("tests/fixtures/gpu/waffle_gpu_stream.h");
     expect(paths).toContain("tooling/gpu-stream.ts");
     expect(paths).toContain("tests/fixtures/gpu/gpu_encode.h");
-  });
+  }, 60_000);
 });
 
 describe.skipIf(!compiled)("compiled C completion handling, not GPU acceptance", () => {

@@ -1340,7 +1340,8 @@ jobs:
     name: Browser and libc
     # Playwright 1.64.1 browsers are proven on Ubuntu 24.04; move the pin deliberately with a green run.
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    # Runner-pool cost guard; storage has case/phase hang guards (stage sum 124 min; observed 11–13 min).
+    timeout-minutes: 60
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     steps:
       - uses: actions/checkout@v4
@@ -1798,13 +1799,19 @@ jobs:
           filters: |
             server:
               - ".github/workflows/ci.yml"
+              - ".github/workflows/relay-image.yml"
+              - ".github/workflows/release.yml"
               - ".github/actions/release-downloads/**"
               - ".github/actions/save-release-downloads/**"
               - ".github/actions/setup-tools/**"
+              - ".github/actions/relay-cargo-cache/**"
               - "tools/ci-*.ts"
               - "packages/waffle-relay/server/**"
               - "packages/waffle-relay/scripts/build-server.ts"
               - "packages/waffle-relay/scripts/build-server.test.ts"
+              - "packages/waffle-relay/scripts/stage-server.ts"
+              - "packages/waffle-relay/tests/relay-image-workflow.test.ts"
+              - "packages/waffle-relay/LICENSE"
               - "packages/waffle-relay/conformance/**"
               - "packages/waffle-relay/src/tcp-*.ts"
               - "packages/waffle-relay/src/node-websocket.ts"
@@ -1833,17 +1840,8 @@ jobs:
             server=true
           fi
           echo "server=$server" >> "$GITHUB_OUTPUT"
-      - name: Cache Rust toolchain and relay server build
+      - uses: ./.github/actions/relay-cargo-cache
         if: steps.select.outputs.server == 'true'
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.rustup/toolchains
-            ~/.cargo/registry
-            ~/.cargo/git
-            packages/waffle-relay/server/target
-          key: ${{ runner.os }}-${{ runner.arch }}-relay-server-${{ hashFiles('packages/waffle-relay/server/Cargo.lock', 'packages/waffle-relay/server/rust-toolchain.toml') }}-${{ hashFiles('packages/waffle-relay/server/**/*.rs') }}
-          restore-keys: ${{ runner.os }}-${{ runner.arch }}-relay-server-${{ hashFiles('packages/waffle-relay/server/Cargo.lock', 'packages/waffle-relay/server/rust-toolchain.toml') }}-
       - uses: dtolnay/rust-toolchain@stable
         if: steps.select.outputs.server == 'true'
         with:
@@ -1866,25 +1864,15 @@ jobs:
       - name: Check that the build producer and Cargo agree on the target directory
         if: steps.select.outputs.server == 'true'
         run: bun test ./packages/waffle-relay/scripts/build-server.test.ts
-      # The candidate image is the one release build: its builder stage runs the same locked
-      # `cargo build --release --target x86_64-unknown-linux-musl` as the producer script, and the
-      # binary artifact is copied out of the image, so the rows below test the bytes it ships.
       - name: Build the candidate image once
         if: steps.select.outputs.server == 'true'
         id: image
+        shell: bash
         run: |
-          set -euo pipefail
           out="$RUNNER_TEMP/relay-candidate"
-          mkdir -p "$out"
-          tag="waffle-relay:candidate-$GITHUB_SHA"
-          docker buildx build --load --platform linux/amd64 --build-arg "SOURCE_COMMIT=$GITHUB_SHA" -t "$tag" packages/waffle-relay/server
-          container=$(docker create "$tag")
-          docker cp "$container:/usr/local/bin/waffle-relay" "$out/waffle-relay"
-          docker rm "$container" > /dev/null
-          file "$out/waffle-relay" | tee /dev/stderr | grep -q "static"
-          docker image inspect "$tag" --format '{{.Id}}' | tee "$out/image-id"
-          docker save "$tag" | gzip > "$out/waffle-relay-candidate.tar.gz"
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          bun packages/waffle-relay/scripts/stage-server.ts "$out" x86_64-unknown-linux-musl
+          file "$out/x86_64-unknown-linux-musl/waffle-relay" | grep 'static'
+          bun tools/ci-relay-oci.ts build "$out"
           echo "dir=$out" >> "$GITHUB_OUTPUT"
       # The kernel rows import the network module. The core job produces it under this exact-input
       # key; a miss rebuilds it here the same way, and either way it is verified before use.
@@ -1935,19 +1923,36 @@ jobs:
         working-directory: packages/waffle-relay
         env:
           WAFFLE_RELAY_CONFORMANCE_SERVER: native
-          WAFFLE_RELAY_SERVER_IMAGE: ${{ steps.image.outputs.tag }}
+          WAFFLE_RELAY_SERVER_IMAGE: ${{ steps.image.outputs.reference }}
           CONFORMANCE_CONTAINER_PREFIX: relay-ci-
           CONFORMANCE_SCRATCH_ROOT: ${{ runner.temp }}
-        run: bun test --timeout 300000 conformance/rows
+        run: bun conformance/run.ts -- bun test --timeout 300000 conformance/rows
+      - name: Prove candidate image digest round trip
+        if: steps.select.outputs.server == 'true'
+        env:
+          STAGE: ${{ steps.image.outputs.dir }}
+          REGISTRY: ${{ steps.image.outputs.registry }}
+          DIGEST: ${{ steps.image.outputs.digest }}
+        run: |
+          reference="$REGISTRY/waffle-relay-published@$DIGEST"
+          skopeo copy --dest-tls-verify=false --preserve-digests "oci-archive:$STAGE/image.tar" "docker://$reference"
+          bun tools/ci-relay-oci.ts readback "$STAGE" "$reference"
       - uses: actions/upload-artifact@v4
         if: steps.select.outputs.server == 'true'
         with:
           name: waffle-relay-x86_64-linux-musl
           path: |
-            ${{ steps.image.outputs.dir }}/waffle-relay
-            ${{ steps.image.outputs.dir }}/image-id
-            ${{ steps.image.outputs.dir }}/waffle-relay-candidate.tar.gz
+            ${{ steps.image.outputs.dir }}/x86_64-unknown-linux-musl/waffle-relay
+            ${{ steps.image.outputs.dir }}/manifest.json
+            ${{ steps.image.outputs.dir }}/image.tar
           if-no-files-found: error
           retention-days: 7
+      - name: Remove local candidate resources
+        if: always() && steps.select.outputs.server == 'true'
+        run: |
+          out="$RUNNER_TEMP/relay-candidate"
+          if [[ ! -d "$out" ]]; then exit 0; fi
+          trap 'rm -rf "$out"' EXIT
+          bun tools/ci-relay-oci.ts cleanup "$out"
       - uses: ./.github/actions/save-release-downloads
         if: always() && env.CI_RELEASE_CACHE_INITIAL != ''

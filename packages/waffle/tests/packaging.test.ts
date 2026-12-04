@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import { expect, test } from "bun:test";
 import { cp, copyFile, mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
@@ -56,7 +57,7 @@ const pattern = /import('keep')/;`;
 test("framework browser controls prepare only their bootstrap in a clean output", async () => {
   const root = await mkdtemp(join(process.env.TMPDIR ?? tmpdir(), "framework-bootstrap-"));
   try {
-    const source = new URL("../", import.meta.url).pathname;
+    const source = fileURLToPath(new URL("../", import.meta.url));
     await buildFrameworkBootstrap(source, root);
     const output = join(root, "testing/page-runner/framework-bootstrap.js");
     const script = await Bun.file(output).text();
@@ -76,7 +77,7 @@ test("WASI libc package-input check rejects a missing patch", async () => {
       "waffle-package-inputs-",
     ),
   );
-  const packageRoot = new URL("../", import.meta.url).pathname;
+  const packageRoot = fileURLToPath(new URL("../", import.meta.url));
   const builder = join(root, "scripts/build-wasi-libc.sh");
   try {
     await mkdir(join(root, "scripts"), { recursive: true });
@@ -111,7 +112,7 @@ async function networkFixture(): Promise<string> {
       "waffle-network-package-",
     ),
   );
-  const source = new URL("../", import.meta.url).pathname;
+  const source = fileURLToPath(new URL("../", import.meta.url));
   try {
     await mkdir(join(root, "tooling"));
     await mkdir(join(root, "browser/net"), { recursive: true });
@@ -138,7 +139,7 @@ async function networkFixture(): Promise<string> {
 }
 
 async function seedNetwork(root: string): Promise<Uint8Array<ArrayBuffer>> {
-  const source = new URL("../browser/net/", import.meta.url).pathname;
+  const source = fileURLToPath(new URL("../browser/net/", import.meta.url));
   for (const asset of NETWORK_ASSETS)
     await cp(join(source, asset), join(root, "browser/net", asset));
   const bytes = new Uint8Array(await Bun.file(join(source, "network.wasm")).arrayBuffer());
@@ -205,7 +206,7 @@ test("artifact verification rejects changed bytes and stale input without compil
 });
 
 test("generated network artifacts stay ignored and untracked", () => {
-  const root = new URL("../", import.meta.url).pathname;
+  const root = fileURLToPath(new URL("../", import.meta.url));
   const paths = [
     "browser/net/network.wasm",
     "browser/net/network.input-hash",

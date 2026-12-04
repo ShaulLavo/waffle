@@ -2,7 +2,7 @@
 
 How to build, check and change Waffle. For using it, start with [Getting started](getting-started.md).
 
-The runtime package lives in `packages/waffle`. The repository root is a private Bun workspace. Existing consumers retain their exact pre-move Git pins ([ADR 001](adr/001-install-as-an-exact-commit-git-dependency.md)); future pins use a prepared runtime release archive after it exists. No npm publication is configured.
+The runtime package lives in `packages/waffle`. The repository root is a private Bun workspace. Existing consumers retain their exact Git pins ([ADR 001](adr/001-install-as-an-exact-commit-git-dependency.md)). The runtime and relay are also published to npm.
 
 ## Set up
 
@@ -241,10 +241,31 @@ Run `bun run format:check` and `bun run test:ci` after a docs change. Public pag
 
 ## Release the runtime
 
-Changesets versions `@waffle-os/runtime` and `@waffle-os/relay` together. The release workflow
-packs the versioned commit on `main`, checks the exact retained archives, and publishes them to
-npm with provenance. Changesets pushes the package tags after npm readback confirms the archive
-digests and `gitHead`.
+Cut a release from a clean checkout when you are ready to publish. Changesets versions
+`@waffle-os/runtime` and `@waffle-os/relay` together and updates the lockfile and changelogs.
+
+```sh
+git fetch origin main
+git switch -c "release/runtime-$(date -u +%Y%m%d-%H%M%S)" origin/main
+bun install --frozen-lockfile --ignore-scripts
+bun run release:version
+git add -A
+git diff --cached --stat
+git commit -m "Version Packages"
+git push -u origin HEAD
+gh pr create --base main --title "Version Packages"
+```
+
+Merge the PR after **Complete CI gate** passes. Other PRs can merge while the release PR runs
+CI. Changesets added to `main` after the cut stay available for the next release.
+
+The Release workflow waits for push CI to pass on the versioned commit on `main`. It packs that
+commit, checks the retained archives, and publishes them to npm with provenance. Changesets pushes
+the package tags after npm readback confirms the archive digests and `gitHead`.
+
+If infrastructure interrupts CI, rerun the push CI for the versioned commit. Once it passes,
+rerun the failed Release workflow for that same commit. If publication is interrupted after CI
+passes, rerun the failed Release job. If CI finds a code defect, fix it and cut a new patch release.
 
 From a clean checkout, pack and verify candidate archives without publishing.
 

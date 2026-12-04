@@ -13,7 +13,7 @@ IOS_UDID=<simulator-udid> bun packages/waffle/testing/storage-browser-runner.ts 
 The runner checks the returned Safari, iOS, Simulator, and device capabilities before
 using the session. It runs the IndexedDB and OPFS diskfs cases, each through its own VFS
 kernel Worker. Each case runs in a dedicated Worker in a fresh document. The Worker
-timeout remains 45 seconds.
+timeout is 180 seconds.
 
 Read the result outside the disposable scratch directory. The result includes the
 required and selected cases, outcomes, document retirement cutoffs, exact storage
