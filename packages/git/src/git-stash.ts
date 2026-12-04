@@ -75,7 +75,6 @@ async function stashEntries(context: GitContext) {
   const path = `${context.dir}/.git/logs/refs/stash`;
   if (!(await exists(context.fs, path))) return [];
   return (await text(context.fs, path))
-    .trimEnd()
     .split("\n")
     .reverse()
     .filter(Boolean)
