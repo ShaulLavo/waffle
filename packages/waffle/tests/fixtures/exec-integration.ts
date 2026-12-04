@@ -65,6 +65,7 @@ function ownerSpawnKernel(kernel: LocalKernel) {
   return {
     openSpawnLane: lanes.openSpawnLane,
     fenceSpawnLane: lanes.fenceSpawnLane,
+    releaseSpawnLane: lanes.releaseSpawnLane,
     async attachSpawned(template: VfsIdentity, child: SpawnedFilesystem): Promise<StagedSuccessor> {
       const identity = createSpawnedVfsIdentity(template, child.pid, child.parentCaller);
       const mode = child.cloned ? "adopt" : "create";

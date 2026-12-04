@@ -24,7 +24,10 @@ export interface ProcessOwnerHostOptions {
   readonly kernel?: {
     /** `stopped` runs once the kernel Worker is stopped, or when admission is refused. */
     open(stopped: () => void): SpawnLane;
+    /** Seal the lane in the kernel: a live owner's later requests go unserved. */
     fence(laneId: number): Promise<void>;
+    /** The owner can no longer map the lane: its Worker stopped, or it dropped its view. */
+    release(laneId: number): void;
   };
   /** Charged control memory for lanes and the fault word. */
   allocate(length: number): SharedArrayBuffer;
@@ -57,15 +60,15 @@ export class ProcessOwnerHost {
   readonly fault: SharedArrayBuffer;
   private worker?: Worker;
   private kernelLane?: number;
-  /** Set once a terminate returned. Until then a terminate that threw is tried again. */
-  private ownerStopped = false;
-  private kernelFence?: Promise<void>;
+  /** The authority lane, until the owner is proven to have let go of it. */
+  private heldLane?: number;
   /** Control messages sent before the Worker started, replayed in order when it starts. */
   private queued: { message: OwnerControlMessage; transfer: Transferable[] }[] = [];
   private readonly roots = new Map<number, SharedArrayBuffer>();
   private nextKey = 1;
   private nextRequest = 1;
   private faulted?: unknown;
+  private terminationFailure?: { readonly error: unknown };
   private disposed = false;
   /**
    * The page's end of each image port. A guest image's end moves to its Worker, so closing it
@@ -209,44 +212,59 @@ export class ProcessOwnerHost {
     this.enterFault(reason);
   }
 
-  /**
-   * Runtime disposal: stop the Worker without reporting a fault. A terminate that throws leaves
-   * the owner running, and its authority lane held; the next call tries the stop again.
-   */
+  /** Runtime disposal: stop the Worker without reporting a fault. */
   dispose(): void {
-    if (!this.disposed) {
-      this.disposed = true;
-      this.guestLanes.clear();
-      this.queued = [];
-      this.closeImagePorts();
-      const error = new ProcessError(29, "process owner is disposed");
-      for (const request of this.takeRequests()) request.reject(error);
-    }
-    this.stopOwner();
-    // The owner can publish nothing more: let go of its lane. A fence the kernel does not
-    // acknowledge leaves the lane to the kernel Worker's stop.
+    if (this.disposed) return;
+    this.disposed = true;
+    if (!this.faulted) this.tryStopWorker();
+    this.guestLanes.clear();
+    this.queued = [];
+    this.closeImagePorts();
+    const error = new ProcessError(29, "process owner is disposed");
+    for (const request of this.takeRequests()) request.reject(error);
+    // Seal the lane even if the stop threw. A fence the kernel does not acknowledge leaves the
+    // lane to the kernel Worker's stop.
     void this.fenceKernel().catch(() => {});
   }
 
-  /** Terminate the owner Worker once; only a terminate that returned counts. */
-  private stopOwner(): void {
-    if (this.ownerStopped) return;
-    this.worker?.terminate();
-    this.ownerStopped = true;
-  }
-
   /**
-   * Let go of the authority lane, once the owner is terminated or dropped its view. The
-   * filesystem retires the lane once its kernel lets go too. At most once.
+   * Seal the authority lane in the kernel once the owner is stopping, even when its terminate
+   * threw. At most once. The lane retires once the owner is also proven to have let go of it.
    */
   private fenceKernel(): Promise<void> {
-    if (this.kernelFence) return this.kernelFence;
     const lane = this.kernelLane;
     this.kernelLane = undefined;
-    const fence =
-      lane === undefined || !this.options.kernel ? undefined : this.options.kernel.fence(lane);
-    this.kernelFence = fence ?? Promise.resolve();
-    return this.kernelFence;
+    if (lane === undefined || !this.options.kernel) return Promise.resolve();
+    return this.options.kernel.fence(lane);
+  }
+
+  async retryStop(report: (error: unknown) => void): Promise<void> {
+    const failure = this.terminationFailure;
+    if (!failure) return;
+    report(failure.error);
+    this.stopWorker();
+  }
+
+  private tryStopWorker(): void {
+    try {
+      this.stopWorker();
+    } catch (error) {
+      this.terminationFailure = { error };
+    }
+  }
+
+  private stopWorker(): void {
+    this.worker?.terminate();
+    this.worker = undefined;
+    this.terminationFailure = undefined;
+    // Only a terminate that returned proves the owner can no longer map its lane.
+    this.releaseLane();
+  }
+
+  private releaseLane(): void {
+    const lane = this.heldLane;
+    this.heldLane = undefined;
+    if (lane !== undefined) this.options.kernel?.release(lane);
   }
 
   private image(
@@ -317,6 +335,7 @@ export class ProcessOwnerHost {
       throw this.faulted;
     }
     this.kernelLane = lane.laneId;
+    this.heldLane = lane.laneId;
     opening.done = true;
     const message: OwnerControlMessage = { type: "kernel", lane: lane.sab, epoch: lane.ownerEpoch };
     if (!this.sendKernel(worker, message)) throw this.faulted;
@@ -353,8 +372,8 @@ export class ProcessOwnerHost {
       return;
     }
     if (message.type === "kernel-released") {
-      // The owner dropped its view of the lane: the lane and its charge can go now.
-      void this.fenceKernel().catch(() => {});
+      // After the kernel's stop the owner dropped its view: it can no longer map the lane.
+      this.releaseLane();
       return;
     }
     if (message.type === "spawn-reply") {
@@ -379,9 +398,7 @@ export class ProcessOwnerHost {
   private enterFault(error: unknown): void {
     if (this.faulted || this.disposed) return;
     this.faulted = error;
-    // Stop the owner's writes before anything relies on its half-written state. A terminate
-    // that throws is tried again by `dispose`, which then lets go of the lane.
-    this.stopOwner();
+    this.tryStopWorker();
     // No drop can be reported now: the lanes keep their charges until their receipts.
     this.guestLanes.clear();
     this.queued = [];

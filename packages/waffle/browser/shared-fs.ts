@@ -914,16 +914,15 @@ export class SharedFilesystem {
   }
 
   /**
-   * The owner's host calls this once it let go of the lane: the owner was terminated, or it
-   * dropped its view (`kernel-released`). Then seal the lane in the kernel, join its in-flight
-   * request and reap the records it left pending. Only the kernel's acknowledgement counts: a
-   * fence the kernel never answered leaves the lane to the kernel Worker's termination.
+   * Seal the lane in the kernel once the owner is stopping, even if its terminate threw: a
+   * live owner's later requests go unserved. Join its in-flight request and reap the records it
+   * left pending. Only the kernel's acknowledgement counts as the kernel letting go: a fence it
+   * never answered leaves the lane to the kernel Worker's termination. At most once.
    */
   async fenceSpawnLane(laneId: number): Promise<void> {
     const lane = this.authorityLanes.get(laneId);
-    if (!lane || lane.ownerDone) return;
-    lane.ownerDone = true;
-    this.retireAuthorityLane(lane);
+    if (!lane || lane.fenced) return;
+    lane.fenced = true;
     if ((await lane.admission) !== "admitted" || lane.kernelDone) return;
     try {
       await this.track(this.host.fenceSpawnLane(laneId));
@@ -936,9 +935,20 @@ export class SharedFilesystem {
   }
 
   /**
+   * The owner can no longer map the lane: its Worker's terminate returned, or after the kernel's
+   * stop it dropped its view (`kernel-released`).
+   */
+  releaseSpawnLane(laneId: number): void {
+    const lane = this.authorityLanes.get(laneId);
+    if (!lane) return;
+    lane.ownerDone = true;
+    this.retireAuthorityLane(lane);
+  }
+
+  /**
    * The one retirement rule for an authority lane. Its entry, with the page's reference to the
    * buffer and so its charge, goes exactly when both sides let go of it:
-   * - the owner: `kernel-released`, or a successful owner terminate (`fenceSpawnLane`);
+   * - the owner: `kernel-released`, or a terminate that returned (`releaseSpawnLane`);
    * - the kernel: its refusal, its fence acknowledgement, or a successful kernel terminate.
    * Either order converges here, and the charge returns as `releaseLanes` returns a stopped
    * process's lanes. After the kernel's acknowledgement its dispatcher may still hold the
@@ -1680,6 +1690,8 @@ interface AuthorityLane {
   readonly laneId: number;
   readonly sab: SharedArrayBuffer;
   admission?: Promise<LaneAdmission>;
+  /** The owner's host asked the kernel to seal it. */
+  fenced?: boolean;
   /** The owner let go: it was terminated, or it dropped its view. */
   ownerDone: boolean;
   /** The kernel let go: it refused the lane, acknowledged its fence, or was terminated. */

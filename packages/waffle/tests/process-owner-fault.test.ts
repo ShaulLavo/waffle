@@ -154,6 +154,7 @@ async function fixture(options: FixtureOptions = {}) {
         async fenceSpawnLane(laneId: number) {
           kernel.fenced.push(laneId);
         },
+        releaseSpawnLane() {},
       },
       { exited, ...(options.attach ? { attach: options.attach } : {}) },
     ),
@@ -244,6 +245,34 @@ test("terminating the owner while it waits on SPAWN_FDS fences the port that cre
     await f.close();
   }
 });
+
+test("a failed owner stop still rejects pending spawns and fences kernel admission", async () => {
+  const park = parkAt("prepared");
+  const f = await fixture({ barrier: park.barrier });
+  const failure = new Error("process owner terminate failed");
+  const spawn = f.spawn();
+  void spawn.catch(() => {});
+  try {
+    await until(() => park.reached.includes("prepared"), "the prepare turn");
+    const worker = f.worker();
+    const stop = spyOn(worker, "terminate").mockImplementation(() => {
+      throw failure;
+    });
+    try {
+      worker.fail();
+      expect(f.broker.processFault()?.error).toMatchObject({ name: "ProcessOwnerFault" });
+      await expectTornDown(f, spawn);
+      expect(f.kernel.fenced).toEqual([7]);
+      await expect(f.broker.dispose()).rejects.toMatchObject({ errors: [failure] });
+      expect(stop).toHaveBeenCalledTimes(2);
+    } finally {
+      stop.mockRestore();
+      worker.terminate();
+    }
+  } finally {
+    await f.close();
+  }
+}, 30_000);
 
 test("a launch payload that races the fault notice never launches its child", async () => {
   const f = await fixture();
@@ -471,6 +500,7 @@ test("a stop proof sent inside the lane's opening that fails faults the owner be
         onStopped();
         return { laneId: 7, sab: new SharedArrayBuffer(LANE_TOTAL_BYTES), ownerEpoch: 1 };
       },
+      release() {},
       async fence(laneId) {
         fenced.push(laneId);
       },
@@ -511,6 +541,7 @@ test("a stop proof the page fails to send faults the owner instead of leaving it
         stopped = onStopped;
         return { laneId: 7, sab: new SharedArrayBuffer(LANE_TOTAL_BYTES), ownerEpoch: 1 };
       },
+      release() {},
       async fence() {
         fences++;
       },

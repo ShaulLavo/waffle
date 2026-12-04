@@ -151,6 +151,7 @@ export async function guestWatchCase(
       exitSpawned: (pid) => page.exitSpawned(pid),
       openSpawnLane: (stopped) => page.openSpawnLane(stopped),
       fenceSpawnLane: (laneId) => page.fenceSpawnLane(laneId),
+      releaseSpawnLane: (laneId) => page.releaseSpawnLane(laneId),
     },
     launch(context) {
       return broker.launchWorker<GuestWatchRuntimeRequest>(context, {

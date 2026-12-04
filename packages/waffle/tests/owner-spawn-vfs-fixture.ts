@@ -109,6 +109,7 @@ const FILESYSTEM_METHODS = [
   "exitSpawned",
   "openSpawnLane",
   "fenceSpawnLane",
+  "releaseSpawnLane",
 ] as const;
 
 /**

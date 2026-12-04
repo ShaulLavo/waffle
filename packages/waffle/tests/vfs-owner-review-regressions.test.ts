@@ -105,6 +105,9 @@ function laneCount(fake: KernelWorkerFake): number {
   return (Reflect.get(supervisor, "lanes") as ReadonlyMap<number, unknown>).size;
 }
 
+const authorityLaneCount = (fs: SharedFilesystem) =>
+  (Reflect.get(fs, "authorityLanes") as Map<number, unknown>).size;
+
 async function mountMemoryDisk(engine: VfsEngine, at: string) {
   const driver = await DiskfsDriver.open(new FaultingMemoryDisk(), {
     formatIfEmpty: true,
@@ -393,7 +396,10 @@ test("the fence returns the owner's lane: the kernel forgets it and a late reque
   await fs.fenceSpawnLane(lane.laneId);
   expect(laneCount(fake)).toBe(0);
   expect(laneWords(lane).state).toBe(LaneState.OWNER_LOST);
-  expect((Reflect.get(fs, "authorityLanes") as Map<number, unknown>).size).toBe(0);
+  // The kernel let go; the lane retires once the owner is proven to have let go too.
+  expect(authorityLaneCount(fs)).toBe(1);
+  fs.releaseSpawnLane(lane.laneId);
+  expect(authorityLaneCount(fs)).toBe(0);
 });
 
 /** A kernel Worker that answers only `init`, refusing it when the test says so. */
@@ -438,7 +444,8 @@ for (const when of ["outstanding", "after"] as const)
     // The admission settles as refused: the lane reads lost, and the fence and disposal finish.
     expect(await settlesWithin(fs.fenceSpawnLane(lane.laneId))).toBe(true);
     expect(laneWords(lane)).toEqual({ epoch: 0, state: LaneState.OWNER_LOST });
-    expect((Reflect.get(fs, "authorityLanes") as Map<number, unknown>).size).toBe(0);
+    fs.releaseSpawnLane(lane.laneId);
+    expect(authorityLaneCount(fs)).toBe(0);
     expect(await settlesWithin(fs.dispose())).toBe(true);
     expect(told).toBe(1);
   });
@@ -481,6 +488,7 @@ for (const stop of ["dispose", "fault"] as const) {
       kernel: {
         open: (stopped) => fs.openSpawnLane(stopped),
         fence: (laneId) => fs.fenceSpawnLane(laneId),
+        release: (laneId) => fs.releaseSpawnLane(laneId),
       },
       allocate: (length) => new SharedArrayBuffer(length),
       launch() {},
@@ -536,6 +544,7 @@ test("a refused owner lane admission keeps its charge until the owner drops its 
     kernel: {
       open: (stopped) => fs.openSpawnLane(stopped),
       fence: (laneId) => fs.fenceSpawnLane(laneId),
+      release: (laneId) => fs.releaseSpawnLane(laneId),
     },
     allocate: (length) => new SharedArrayBuffer(length),
     launch() {},
@@ -645,9 +654,6 @@ function holdRequests(fake: FakeWorker, type: KernelWorkerRequest["type"]) {
   return held;
 }
 
-const authorityLaneCount = (fs: SharedFilesystem) =>
-  (Reflect.get(fs, "authorityLanes") as Map<number, unknown>).size;
-
 test("an admission reply lost before the owner stops retires the lane once the kernel stops", async () => {
   const { fs, fake, charges } = await ledgerRealm();
   dropReplies(fake, "attachAuthorityLane");
@@ -655,6 +661,7 @@ test("an admission reply lost before the owner stops retires the lane once the k
   const { owner, sent } = recordedOwner({
     open: (stopped) => fs.openSpawnLane(stopped),
     fence: (laneId) => fs.fenceSpawnLane(laneId),
+    release: (laneId) => fs.releaseSpawnLane(laneId),
   });
   cleanup.push(() => owner.dispose());
   const identity = startOwner(fs, owner);
@@ -686,6 +693,7 @@ test("a fence reply lost after admission keeps the lane until the kernel Worker 
   const { owner } = recordedOwner({
     open: (stopped) => fs.openSpawnLane(stopped),
     fence: (laneId) => fs.fenceSpawnLane(laneId),
+    release: (laneId) => fs.releaseSpawnLane(laneId),
   });
   cleanup.push(() => owner.dispose());
   const identity = startOwner(fs, owner);
@@ -731,11 +739,12 @@ test("a refusal that arrives before the host is lost still reads as refused", as
 });
 
 for (const first of ["dispose", "fault"] as const)
-  test(`an owner terminate that throws once in ${first} is retried, and the stop then retires its lane`, async () => {
-    const { fs, charges } = await ledgerRealm();
+  test(`an owner terminate that throws in ${first} is retried, and the stop then retires its lane`, async () => {
+    const { fs, fake, charges } = await ledgerRealm();
     const { worker, owner } = recordedOwner({
       open: (stopped) => fs.openSpawnLane(stopped),
       fence: (laneId) => fs.fenceSpawnLane(laneId),
+      release: (laneId) => fs.releaseSpawnLane(laneId),
     });
     const identity = startOwner(fs, owner);
     const before = charges() - 1;
@@ -746,14 +755,18 @@ for (const first of ["dispose", "fault"] as const)
       if (attempts++ === 0) throw new Error("terminate failed");
       terminate();
     };
-    const stop = () => (first === "dispose" ? owner.dispose() : owner.terminate());
-    expect(stop).toThrow("terminate failed");
-    // The owner may still map its lane: nothing let go of it.
-    await Promise.resolve();
+    if (first === "dispose") owner.dispose();
+    else owner.terminate();
+    // The kernel sealed the lane, but the owner may still map it: it stays, with its charge.
+    await until(() => laneCount(fake) === 0, "the kernel's fence");
+    await authorityLane(fs).admission;
+    for (let turn = 0; turn < 10; turn++) await Promise.resolve();
     authorityLane(fs);
     expect(charges()).toBe(before + 1);
-    owner.dispose();
+    const reported: unknown[] = [];
+    await owner.retryStop((error) => reported.push(error));
     expect(attempts).toBe(2);
+    expect(reported).toMatchObject([{ message: "terminate failed" }]);
     await until(() => authorityLaneCount(fs) === 0, "the lane's retirement");
     expect(charges()).toBe(before);
     await fs.dispose();
@@ -766,13 +779,15 @@ test("a process owner whose stop throws keeps the filesystem's lanes from the ru
   const { worker, owner } = recordedOwner({
     open: (stopped) => fs.openSpawnLane(stopped),
     fence: (laneId) => fs.fenceSpawnLane(laneId),
+    release: (laneId) => fs.releaseSpawnLane(laneId),
   });
   const identity = startOwner(fs, owner);
   expect(await authorityLane(fs).admission).toBe("admitted");
   worker.terminate = () => {
     throw new Error("terminate failed");
   };
-  expect(() => owner.dispose()).toThrow("terminate failed");
+  // The failure is kept for the broker's retry, and the stop stays unproven meanwhile.
+  owner.dispose();
   await fs.dispose();
   // Both filesystem Workers stopped, but the owner may still map its lane.
   expect(fs.stopped).toBe(false);

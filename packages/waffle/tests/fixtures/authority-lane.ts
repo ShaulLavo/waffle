@@ -41,7 +41,7 @@ export function fakeKernelLane(kernel: FakeKernel): SpawnLane & { close(): void 
 }
 
 /**
- * `openSpawnLane` and `fenceSpawnLane` over an in-thread kernel's `SpawnHost`, as
+ * `openSpawnLane`, `fenceSpawnLane` and `releaseSpawnLane` over an in-thread kernel's `SpawnHost`, as
  * `SharedFilesystem` does over the kernel Worker. `stop()` stands in for the kernel Worker's
  * stop and runs every registered listener once.
  */
@@ -59,6 +59,8 @@ export function localSpawnLanes(spawns: SpawnHost, supervisor: LaneSupervisor) {
     async fenceSpawnLane(laneId: number): Promise<void> {
       await spawns.handle({ id: 0, type: "fenceSpawnLane", laneId }, 0);
     },
+    /** No page-side charge to return here. */
+    releaseSpawnLane(): void {},
     stop(): void {
       const taken = Array.from(listeners);
       listeners.clear();

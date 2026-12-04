@@ -65,11 +65,13 @@ export class OwnerRoots {
     const filesystem = options.filesystem;
     this.host = new ProcessOwnerHost({
       ...(options.processOwnerWorker ? { worker: options.processOwnerWorker } : {}),
-      ...(filesystem.openSpawnLane && filesystem.fenceSpawnLane
+      // A filesystem with an authority lane serves all three; a missing one fails loudly.
+      ...(filesystem.openSpawnLane
         ? {
             kernel: {
               open: (stopped: () => void) => filesystem.openSpawnLane!(stopped),
               fence: (laneId: number) => filesystem.fenceSpawnLane!(laneId),
+              release: (laneId: number) => filesystem.releaseSpawnLane!(laneId),
             },
           }
         : {}),

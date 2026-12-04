@@ -77,6 +77,8 @@ export interface ProcessFilesystem {
   openSpawnLane?(stopped: () => void): SpawnLane;
   /** Seal the authority lane, join its in-flight request and reap what it left pending. */
   fenceSpawnLane?(laneId: number): Promise<void>;
+  /** The process owner can no longer map the authority lane. */
+  releaseSpawnLane?(laneId: number): void;
   connect(
     identity: FilesystemIdentity,
     headroom?: Headroom | null,

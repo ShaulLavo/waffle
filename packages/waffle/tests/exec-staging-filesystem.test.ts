@@ -146,6 +146,7 @@ async function fixture(
       exitSpawned: (pid) => fs.exitSpawned(pid),
       openSpawnLane: (stopped) => fs.openSpawnLane(stopped),
       fenceSpawnLane: (laneId) => fs.fenceSpawnLane(laneId),
+      releaseSpawnLane: (laneId) => fs.releaseSpawnLane(laneId),
     },
     launch: (context) => launchImage(context),
     launchCommand: (context, capabilities) => runCommand(context, capabilities),

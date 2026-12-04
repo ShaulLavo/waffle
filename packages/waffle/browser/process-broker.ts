@@ -1359,8 +1359,7 @@ export class BrowserProcessBroker {
     }, 4);
   }
   suspend(): void {
-    // A process owner whose terminate threw is stopped again; its lane goes once it stops.
-    if (this.suspended) return this.owners.host.dispose();
+    if (this.suspended) return;
     this.suspended = true;
     this.owners.host.dispose();
     this.preparations.cancel();
@@ -1521,6 +1520,7 @@ export class BrowserProcessBroker {
         ),
       );
       if (physicalHandles) stops.push(physicalHandles);
+      stops.push(this.owners.host.retryStop((error) => this.report(error)));
       const errors: unknown[] = [];
       for (const result of await Promise.allSettled(stops))
         if (result.status === "rejected") errors.push(result.reason);
