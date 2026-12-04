@@ -6,7 +6,7 @@ import { Errno, VfsErrnoError, isVfsErrnoError } from "./errno.js";
  * a walked inode means it vanished in that gap. Like Linux's `retry_estale`, the caller then walks
  * the path again and gets whatever the entry names now.
  */
-export class VanishedInodeError extends VfsErrnoError {
+class VanishedInodeError extends VfsErrnoError {
   constructor() {
     super(Errno.ESTALE, "Inode was freed between path lookup and use");
   }
