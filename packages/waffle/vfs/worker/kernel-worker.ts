@@ -1,5 +1,6 @@
 import { decodePathBytes } from "../../core/path-bytes.js";
 import { bytesEqual, concatBytes, encodeBytePath } from "../bytes.js";
+import { admitAfterExitLock } from "./exit-lock.js";
 import { DevfsDriver } from "../devfs.js";
 import { DiskfsDriver } from "../diskfs/engine.js";
 import { workspaceDatabaseName } from "../diskfs/workspace-database.js";
@@ -1658,12 +1659,11 @@ export function installVfsKernelWorker(scope: WorkerMessageScope): VfsKernelWork
   const post = (response: KernelWorkerResponse, transfer?: Transferable[]) => {
     scope.postMessage(response, transfer ?? []);
   };
-  scope.onmessage = (event: MessageEvent) => {
-    const req = event.data as KernelWorkerRequest;
+  scope.onmessage = admitAfterExitLock(scope, (req) => {
     void host
       .handleRequest(req, 0, (handled) => postPageReply(post, req, handled))
       .catch(reportPageReplyFailure);
-  };
+  });
   return host;
 }
 
