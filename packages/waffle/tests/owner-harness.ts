@@ -17,6 +17,7 @@ import type { CallerContext } from "../vfs/types.js";
 import { initializeCommandExec } from "../proc/command-transfer.js";
 import { ProcessIdentityAllocator } from "../proc/identity.js";
 import { checkedJobLifetime, ProcessError, type ProcessKind } from "../proc/types.js";
+import { OWNER_HANG_MS, watchOwner, type OwnerWatch } from "./owner-watch.js";
 
 /** A fake VFS kernel behind the owner's kernel port. */
 interface OwnerHarnessKernel {
@@ -39,6 +40,8 @@ export interface OwnerHarnessOptions {
    * kernel options need the in-process owner.
    */
   readonly thread?: boolean;
+  /** The threaded owner's hang cap (see `owner-watch.ts`); tests of the watchdog shorten it. */
+  readonly hangCap?: number;
 }
 
 const caller: CallerContext = { pid: 1, uid: 0, gid: 0, umask: 0o022 };
@@ -99,8 +102,12 @@ export function createOwnerHarness(options: OwnerHarnessOptions) {
     receipts.receive(payload);
     admissions.set(pid, receipts.admitted(pid));
   }
+  function faultOwner() {
+    Atomics.store(new Int32Array(fault), 0, 1);
+    wakeDirectory(root.directory);
+  }
   const owner = options.thread
-    ? threadOwner(page)
+    ? threadOwner(page, watchOwner(fault, options.hangCap ?? OWNER_HANG_MS), faultOwner)
     : inProcessOwner(new ProcessOwnerService(page, options.barrier));
   const service = owner.service;
   const send = owner.send;
@@ -122,10 +129,11 @@ export function createOwnerHarness(options: OwnerHarnessOptions) {
     const lane = allocateOwnerLane((length) => new SharedArrayBuffer(length));
     const { port1, port2 } = new MessageChannel();
     ports.push(port1, port2);
+    const key = nextKey++;
     send(
       {
         type: "image",
-        key: nextKey++,
+        key,
         root: 1,
         directory: transport.directory,
         slot: transport.slot,
@@ -140,6 +148,7 @@ export function createOwnerHarness(options: OwnerHarnessOptions) {
       },
       [port2],
     );
+    owner.watch?.lane(lane, transport.directory, `image ${key} (pid ${transport.pid})`);
     return { port: port1, lane, fault };
   }
 
@@ -188,14 +197,19 @@ export function createOwnerHarness(options: OwnerHarnessOptions) {
       open = false;
     },
     /** The owner faulted: waiting guests see EIO. */
-    faultOwner() {
-      Atomics.store(new Int32Array(fault), 0, 1);
-      wakeDirectory(root.directory);
+    faultOwner,
+    /** The watchdog's record of a spawn the threaded owner never answered. */
+    hang(): string | undefined {
+      return owner.watch?.record();
     },
+    /** Throws the watchdog's record, so a test whose spawn hung fails with it. */
     dispose() {
       open = false;
       owner.terminate();
       for (const port of ports) port.close();
+      owner.watch?.close();
+      const hang = owner.watch?.record();
+      if (hang) throw new Error(hang);
     },
   };
 }
@@ -205,6 +219,8 @@ export type OwnerHarness = ReturnType<typeof createOwnerHarness>;
 interface OwnerEndpoint {
   /** The in-process service, when the owner runs on this thread. */
   readonly service?: ProcessOwnerService;
+  /** The watchdog of a threaded owner. */
+  readonly watch?: OwnerWatch;
   send(message: OwnerControlMessage, transfer?: Transferable[]): void;
   echo(): Promise<void>;
   terminate(): void;
@@ -221,10 +237,21 @@ function inProcessOwner(service: ProcessOwnerService): OwnerEndpoint & {
   };
 }
 
-function threadOwner(page: { postMessage(message: OwnerPageMessage): void }): OwnerEndpoint {
+function threadOwner(
+  page: { postMessage(message: OwnerPageMessage): void },
+  watch: OwnerWatch,
+  fault: () => void,
+): OwnerEndpoint {
   const worker = new Worker(new URL("./fixtures/owner-harness-worker.ts", import.meta.url), {
     type: "module",
   });
+  worker.postMessage(watch.setup, [watch.setup.probe]);
+  // As the page does: a failed owner thread is an owner fault.
+  worker.onerror = (event: ErrorEvent) => {
+    event.preventDefault();
+    page.postMessage({ type: "fault", message: `owner thread failed: ${event.message}` });
+    fault();
+  };
   const echoes = new Map<number, () => void>();
   let nextEcho = 1;
   worker.onmessage = (event: MessageEvent) => {
@@ -237,6 +264,7 @@ function threadOwner(page: { postMessage(message: OwnerPageMessage): void }): Ow
     echoes.delete(message.id);
   };
   return {
+    watch,
     send: (message, transfer = []) => worker.postMessage(message, transfer),
     echo() {
       const id = nextEcho++;
@@ -296,12 +324,12 @@ function kernelPort(kernel: OwnerHarnessKernel, ports: MessagePort[]): MessagePo
  */
 export function createOwnerCommits(
   root: WorkerProcessTransport,
-  options: { readonly thread?: boolean } = {},
+  options: { readonly thread?: boolean; readonly hangCap?: number } = {},
 ): OwnerHarness {
   const broker = {
     admitSpawned: () => Promise.reject(new Error("this test has no page admission")),
   } as unknown as WorkerProcessBroker;
-  const owner = createOwnerHarness({ broker, root, thread: options.thread });
+  const owner = createOwnerHarness({ broker, root, ...options });
   owner.hold();
   return owner;
 }

@@ -1,0 +1,127 @@
+import { wakeDirectory } from "../../proc/directory.ts";
+import { OWNER_PROGRESS, type OwnerWatchMessage } from "../owner-watch.ts";
+
+/**
+ * The owner harness watchdog, on a thread of its own. A blocking spawn parks the test thread in
+ * an untimed `atomicsWait` until the owner answers on the lane; if the owner never does, the
+ * test file hangs until the CI job's timeout and nobody learns why. Past the hang cap this
+ * thread records how far the owner got, sets the harness fault cell and wakes the directory, so
+ * the waiting spawn fails with EIO and the harness reports the record. It never shortens a
+ * spawn that is making progress: only a lane state that stays the same for the whole cap counts.
+ */
+declare const self: Worker;
+
+const PHASES = ["none", "PENDING", "CLAIMED", "DONE", "CANCELLED"];
+const POLL_MS = 1000;
+const PROBE_MS = 5000;
+
+interface Watch {
+  readonly deadline: number;
+  readonly fault: SharedArrayBuffer;
+  readonly progress: Int32Array;
+  readonly record: SharedArrayBuffer;
+  readonly probe: MessagePort;
+  readonly lanes: Lane[];
+  firing: boolean;
+}
+
+interface Lane {
+  readonly state: BigInt64Array;
+  readonly directory: SharedArrayBuffer;
+  readonly label: string;
+  seen: bigint;
+  since: number;
+}
+
+const watches = new Map<number, Watch>();
+let timer: ReturnType<typeof setInterval> | undefined;
+
+self.onmessage = (event: MessageEvent) => {
+  const message = event.data as OwnerWatchMessage;
+  if (message.type === "watch") {
+    watches.set(message.id, {
+      deadline: message.deadline,
+      fault: message.fault,
+      progress: new Int32Array(message.progress),
+      record: message.record,
+      probe: message.probe,
+      lanes: [],
+      firing: false,
+    });
+    timer ??= setInterval(scan, POLL_MS);
+    return;
+  }
+  if (message.type === "lane") {
+    watches.get(message.id)?.lanes.push({
+      state: new BigInt64Array(message.lane, 0, 1),
+      directory: message.directory,
+      label: message.label,
+      seen: 0n,
+      since: performance.now(),
+    });
+    return;
+  }
+  watches.get(message.id)?.probe.close();
+  watches.delete(message.id);
+  if (watches.size) return;
+  clearInterval(timer);
+  timer = undefined;
+};
+
+function scan(): void {
+  const now = performance.now();
+  for (const watch of watches.values()) {
+    if (watch.firing) continue;
+    const stuck = watch.lanes.find((lane) => stalled(lane, now, watch.deadline));
+    if (stuck) void fire(watch, stuck, now);
+  }
+}
+
+/** A lane whose request stayed PENDING or CLAIMED, unchanged, for the whole cap. */
+function stalled(lane: Lane, now: number, deadline: number): boolean {
+  const state = Atomics.load(lane.state, 0);
+  if (state !== lane.seen) {
+    lane.seen = state;
+    lane.since = now;
+    return false;
+  }
+  const phase = Number(state & 0xffn);
+  return (phase === 1 || phase === 2) && now - lane.since >= deadline;
+}
+
+async function fire(watch: Watch, lane: Lane, now: number): Promise<void> {
+  watch.firing = true;
+  const answered = await probeOwner(watch);
+  const phase = Number(lane.seen & 0xffn);
+  const progress = watch.progress;
+  const record = [
+    `owner watchdog: ${lane.label} request ${lane.seen >> 8n} stayed ${PHASES[phase]}`,
+    `for ${Math.round((now - lane.since) / 1000)} s.`,
+    `Owner images registered: ${Atomics.load(progress, OWNER_PROGRESS.IMAGES)};`,
+    `spawn requests delivered to its image ports: ${Atomics.load(progress, OWNER_PROGRESS.DELIVERED)};`,
+    `uncaught owner errors: ${Atomics.load(progress, OWNER_PROGRESS.ERRORS)};`,
+    `owner thread answered a probe within ${PROBE_MS / 1000} s: ${answered ? "yes" : "no"}.`,
+  ].join(" ");
+  writeRecord(watch.record, record);
+  Atomics.store(new Int32Array(watch.fault), 0, 1);
+  wakeDirectory(lane.directory);
+}
+
+/** Whether the owner's event loop still runs: it answers on its own probe port. */
+function probeOwner(watch: Watch): Promise<boolean> {
+  const before = Atomics.load(watch.progress, OWNER_PROGRESS.PROBES);
+  const answered = Promise.withResolvers<boolean>();
+  const timeout = setTimeout(() => answered.resolve(false), PROBE_MS);
+  watch.probe.onmessage = () => {
+    clearTimeout(timeout);
+    answered.resolve(Atomics.load(watch.progress, OWNER_PROGRESS.PROBES) > before);
+  };
+  watch.probe.postMessage("probe");
+  return answered.promise;
+}
+
+function writeRecord(record: SharedArrayBuffer, text: string): void {
+  const bytes = new TextEncoder().encode(text).slice(0, record.byteLength - 4);
+  new Uint8Array(record, 4).set(bytes);
+  Atomics.store(new Int32Array(record, 0, 1), 0, bytes.length);
+}
