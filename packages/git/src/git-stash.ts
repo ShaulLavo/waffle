@@ -52,8 +52,14 @@ export async function gitStash(context: GitContext, args: readonly string[]) {
     return;
   }
   return withIndexLock(context, async () => {
-    await apply(context, entries[refIdx].oid, parsed.flags.has("--index"));
-    if (op === "pop") await git.stash({ ...context, op: "drop", refIdx });
+    const applied = applyStash(context, entries[refIdx].oid, parsed.flags.has("--index"));
+    if (op === "apply") return applied;
+    // Native `pop` keeps the entry when the apply fails, and says so on stdout.
+    await applied.catch(async (error: unknown) => {
+      await output(context, "The stash entry is kept in case you need it again.\n");
+      throw error;
+    });
+    await git.stash({ ...context, op: "drop", refIdx });
   });
 }
 
@@ -122,10 +128,12 @@ async function push(context: GitContext, parsed: ReturnType<typeof options>, fai
   // The snapshot only reads `.git/index`, so a failed push leaves it, and every entry's racy
   // window, exactly as it was.
   const oid = await snapshot(context, head, tracked, untracked, label);
-  await saveEntry(context, oid, label);
+  await saveStash(context, oid, label);
   await git.checkout({ ...context, ref: head, noUpdateHead: true, force: true });
   for (const path of untracked) await context.fs.promises.unlink(`${context.dir}/${path}`);
-  // Native resets with `git reset --hard`, which ends any merge, cherry-pick or revert.
+  // Native resets with `git reset --hard`, which records where HEAD was and ends any merge,
+  // cherry-pick or revert.
+  await context.fs.promises.writeFile(`${context.gitdir}/ORIG_HEAD`, `${head}\n`);
   await removeBranchState(context, false);
 }
 
@@ -227,7 +235,8 @@ function treeEntry(path: string, { mode, oid }: TreeFile): git.TreeEntry {
   return { mode: mode.toString(8), path, oid, type };
 }
 
-async function saveEntry(context: GitContext, oid: string, message: string) {
+/** Native `do_store_stash`: push `oid` onto `refs/stash` with `message` in its reflog. */
+export async function saveStash(context: GitContext, oid: string, message: string) {
   const author = await identity(context, "AUTHOR");
   const timestamp = author.timestamp ?? Math.floor(Date.now() / 1000);
   const offset = author.timezoneOffset ?? new Date().getTimezoneOffset();
@@ -243,7 +252,7 @@ async function saveEntry(context: GitContext, oid: string, message: string) {
   await git.writeRef({ ...context, ref: "refs/stash", value: oid, force: true });
 }
 
-async function apply(context: GitContext, oid: string, restoreIndex: boolean) {
+export async function applyStash(context: GitContext, oid: string, restoreIndex: boolean) {
   const { commit } = await git.readCommit({ ...context, oid });
   const [base, index, untracked] = commit.parent;
   if (!base || !index || commit.parent.length > 3) throw new GitFailure("invalid stash commit");
@@ -268,4 +277,7 @@ async function apply(context: GitContext, oid: string, restoreIndex: boolean) {
     const { blob } = await git.readBlob({ ...context, oid: untracked, filepath });
     await new FileSystem(context.fs).write(`${context.dir}/${filepath}`, blob);
   }
+  // Native's merge records its result as `AUTO_MERGE`. Applied onto its own base, the stash's
+  // work-tree commit is that result.
+  await context.fs.promises.writeFile(`${context.gitdir}/AUTO_MERGE`, `${commit.tree}\n`);
 }

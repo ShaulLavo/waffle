@@ -22,7 +22,7 @@ export async function requireMergedIndex(context: GitContext, message: string, s
   const paths = Array.from((await conflictStatus(context)).keys());
   if (!paths.length) return;
   await output(context, paths.map((path) => `${path}: needs merge\n`).join(""));
-  throw new GitFailure(message, status);
+  throw new GitFailure(`error: ${message}\n`, status, true);
 }
 
 function addConflict(result: Map<string, string>, entry: unknown) {

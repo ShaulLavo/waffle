@@ -1,6 +1,12 @@
 /// <reference path="./isomorphic-git-patched.d.ts" />
-import { removeBranchState, removeMergeState } from "./git-merge";
-import { requireMergedIndex, withIndexLock } from "./git-index";
+import {
+  readTodo,
+  removeBranchState,
+  removeCommitState,
+  resolveConflictAdvice,
+  unresolved,
+} from "./git-merge";
+import { conflictStatus, requireMergedIndex, withIndexLock } from "./git-index";
 import { requireRefNames, requireSafeNames } from "./git-names";
 import {
   commitOf,
@@ -18,6 +24,7 @@ import {
   arity,
   clean,
   configFlag,
+  fatal,
   GitFailure,
   identity,
   exists,
@@ -36,11 +43,20 @@ export async function gitCommit(context: GitContext, args: readonly string[]) {
       "commit requires a nonempty -m message; editors and hooks are unsupported",
       129,
     );
-  return withIndexLock(context, () => commit(context, message, parsed.flags.has("--allow-empty")));
+  const advice = await resolveConflictAdvice(context);
+  return withIndexLock(context, () =>
+    commit(context, message, parsed.flags.has("--allow-empty"), advice),
+  );
 }
 
-async function commit(context: GitContext, message: string, allowEmpty: boolean) {
+async function commit(context: GitContext, message: string, allowEmpty: boolean, advice: boolean) {
   await requireSafeNames(context);
+  // Native's index refresh lists each unmerged path on stdout, then the commit dies.
+  const unmerged = Array.from((await conflictStatus(context)).keys());
+  if (unmerged.length) {
+    await output(context, unmerged.map((path) => `U\t${path}\n`).join(""));
+    throw unresolved("Committing", advice);
+  }
   const mergeHead = `${context.gitdir}/MERGE_HEAD`;
   const parent = (await exists(context.fs, mergeHead))
     ? [
@@ -59,12 +75,12 @@ async function commit(context: GitContext, message: string, allowEmpty: boolean)
       disallowEmpty: parent === undefined && !allowEmpty,
       parent,
     });
-    if (parent) await removeMergeState(context);
   } catch (error) {
     if (error && typeof error === "object" && "code" in error && error.code === "EmptyCommitError")
       throw new GitFailure("nothing to commit", 1);
     throw error;
   }
+  await removeCommitState(context);
 }
 
 export async function gitLog(context: GitContext, args: readonly string[]) {
@@ -202,7 +218,7 @@ async function checkoutHead(context: GitContext, name: string) {
   await requireSafeNames(context);
   const head = await resolveRevision(context, "HEAD");
   if (head === undefined)
-    throw new GitFailure(`pathspec '${name}' did not match a local revision`, 1);
+    throw unmatched(name);
   // Native parses HEAD's commit, and with it `.git/shallow`, holding the index lock.
   await withIndexLock(context, async () => {
     await commitOf(context, head.oid);
@@ -225,20 +241,40 @@ export async function gitSwitch(context: GitContext, args: readonly string[]) {
 /**
  * Native `die_if_some_operation_in_progress`, which `switch` runs once the name is resolved and
  * `checkout` never does. It sees a merge when `MERGE_HEAD` passes `stat`, and a cherry-pick or
- * revert when its head resolves.
+ * revert when its head resolves or the sequencer's todo list starts with one
+ * (`wt_status_get_state`, `sequencer_get_last_command`).
  */
 async function requireNoOperation(context: GitContext) {
   if (await exists(context.fs, `${context.gitdir}/MERGE_HEAD`))
     throw inProgress("merging", "merge");
-  if ((await exactRef(context, "CHERRY_PICK_HEAD")) !== undefined)
+  const next = await nextSequencerCommand(context);
+  if ((await exactRef(context, "CHERRY_PICK_HEAD")) !== undefined || next === "pick")
     throw inProgress("cherry-picking", "cherry-pick");
-  if ((await exactRef(context, "REVERT_HEAD")) !== undefined)
+  if ((await exactRef(context, "REVERT_HEAD")) !== undefined || next === "revert")
     throw inProgress("reverting", "revert");
 }
 
+/** Native `sequencer_get_last_command`: `pick` (or `p`) or `revert` at the start of the todo
+ * list, after leading whitespace, followed by a space or tab. */
+async function nextSequencerCommand(context: GitContext) {
+  const todo = await readTodo(context);
+  const command = todo?.match(/^[ \t\r\n]*(pick|p|revert)[ \t]/u)?.[1];
+  if (command === "p") return "pick";
+  return command;
+}
+
 function inProgress(operation: string, command: string) {
-  return new GitFailure(
+  return fatal(
     `cannot switch branch while ${operation}\nConsider "git ${command} --quit" or "git worktree add".`,
+  );
+}
+
+/** Native checkout's refusal of a name that is neither a revision nor a path. */
+function unmatched(name: string) {
+  return new GitFailure(
+    `error: pathspec '${name}' did not match any file(s) known to git\n`,
+    1,
+    true,
   );
 }
 
@@ -282,8 +318,8 @@ function guessEnabled(context: GitContext) {
 async function checkoutGuess(context: GitContext, name: string, detach: boolean, guess: boolean) {
   const tracking = guess ? await uniqueTracking(context, name) : undefined;
   if (tracking === undefined && detach)
-    throw new GitFailure(`pathspec '${name}' did not match a local revision`, 1);
-  if (tracking === undefined) throw new GitFailure(`invalid reference: ${name}`, 128);
+    throw unmatched(name);
+  if (tracking === undefined) throw fatal(`invalid reference: ${name}`);
   const commit = await requireCommit(context, tracking.oid, name);
   if (!detach) await requireNoOperation(context);
   await withIndexLock(context, async () => {
@@ -351,17 +387,17 @@ async function preflight(context: GitContext, commit: string) {
  * `create_branch` does, so the ref is written with the commit the command checked. */
 async function startCommit(context: GitContext, start: string, invalid: string) {
   const revision = await resolveRevision(context, start);
-  if (revision === undefined) throw new GitFailure(invalid, 128);
+  if (revision === undefined) throw fatal(invalid);
   const refs = await matchingRefs(context, start);
-  if (refs.length > 1) throw new GitFailure(`ambiguous object name: '${start}'`, 128);
+  if (refs.length > 1) throw fatal(`ambiguous object name: '${start}'`);
   const commit = await commitOf(context, refs[0]?.oid ?? revision.oid);
-  if (commit === undefined) throw new GitFailure(invalid, 128);
+  if (commit === undefined) throw fatal(invalid);
   return commit;
 }
 
 async function requireCommit(context: GitContext, oid: string, name: string) {
   const commit = await commitOf(context, oid);
-  if (commit === undefined) throw new GitFailure(`reference is not a tree: ${name}`, 128);
+  if (commit === undefined) throw fatal(`reference is not a tree: ${name}`);
   return commit;
 }
 

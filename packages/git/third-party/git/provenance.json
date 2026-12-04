@@ -49,7 +49,8 @@
       "Read, list and rewrite packed-refs with one byte-level reader following refs/packed-backend.c, exported from the core entry with checkRefnameFormat and GitConfigManager",
       "Refuse packed-refs with EILSEQ when a record's name is not valid UTF-8",
       "Read a config variable with no '=' as boolean true",
-      "Read .git/shallow in native fgets records and refuse one without an object ID"
+      "Read .git/shallow in native fgets records and refuse one without an object ID",
+      "Return a conflicted merge's result tree, conflict markers included, on the MergeConflictError, for native's AUTO_MERGE"
     ],
     "licenseSha256": "b916888fb16893c3a1df138543f994b96bb6892d74b6777c3a080d9cd2520c48"
   },

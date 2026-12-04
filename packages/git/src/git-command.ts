@@ -65,7 +65,8 @@ export async function runGit(fs: GitFilesystem, invocation: GitInvocation): Prom
   } catch (thrown) {
     const error = unwrap(thrown);
     const message = error instanceof Error ? error.message : String(error);
-    await invocation.stderr(new TextEncoder().encode(`git: ${message}\n`));
+    const text = error instanceof GitFailure && error.verbatim ? message : `git: ${message}\n`;
+    await invocation.stderr(new TextEncoder().encode(text));
     return error instanceof GitFailure ? error.status : 128;
   }
 }

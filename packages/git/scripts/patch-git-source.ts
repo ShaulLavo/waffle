@@ -1126,7 +1126,37 @@ const racyHunks: SourceHunk[] = [
                   index.entriesMap.get(entry._fullpath)._verified = true;`,
   },
 ];
-const hunks = rawPathHunks.concat(racyHunks);
+/**
+ * Native merge-ort records the tree of a conflicted merge's result, conflict markers included,
+ * as `AUTO_MERGE`. Upstream builds that tree and drops it; the conflict error now carries it.
+ */
+const mergeStateHunks: SourceHunk[] = [
+  {
+    pristine: `    return new MergeConflictError(
+      unmergedFiles,
+      bothModified,
+      deleteByUs,
+      deleteByTheirs
+    )
+  }
+
+  return results.oid`,
+    patched: `    const error = new MergeConflictError(
+      unmergedFiles,
+      bothModified,
+      deleteByUs,
+      deleteByTheirs
+    );
+    // Waffle: the result's tree, conflict markers included, for native's AUTO_MERGE.
+    error.data.tree = results.oid;
+    return error
+  }
+
+  return results.oid`,
+    core: true,
+  },
+];
+const hunks = rawPathHunks.concat(racyHunks, mergeStateHunks);
 
 /** How often a hunk's pristine text appears in a file: once where it applies, else never. */
 function hunkCount(file: string, hunk: SourceHunk) {

@@ -2,10 +2,12 @@ import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import {
   cpSync,
+  existsSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  readdirSync,
   readlinkSync,
   rmSync,
   symlinkSync,
@@ -14,7 +16,9 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { createRuntime } from "@waffle-os/runtime";
 import { runGit } from "../src/git-command.ts";
+import { gitFilesystem } from "../src/git-filesystem.ts";
 import { nodeGitFilesystem } from "../src/node-filesystem.ts";
 import { captureGit } from "./helpers/git-output.ts";
 
@@ -113,6 +117,45 @@ function leftBehind(name: string, value: string | { link: string }) {
   };
 }
 
+/** `u`, committed on `main`, is edited when `merge --autostash side` stops on a conflict, so
+ * `MERGE_AUTOSTASH` holds the edit. */
+function autostashed(dir: string) {
+  const git = diverged(dir);
+  writeFileSync(join(dir, "u"), "u\n");
+  git("add", "u");
+  git("commit", "-q", "-m", "u");
+  writeFileSync(join(dir, "u"), "edited\n");
+  const merge = spawnSync("git", ["merge", "--autostash", "side"], { cwd: dir, env: environment });
+  assert.equal(merge.status, 1);
+}
+
+/**
+ * `git cherry-pick <first> <second>` stops on `side`'s commit, which conflicts with `main`, and
+ * the conflict is resolved to `resolution` and staged. With `side` first, `ahead` is left in the
+ * todo list; with `side` last, the stopped pick is the last one.
+ */
+function picking(resolution: string, ...picks: string[]) {
+  return (dir: string) => {
+    const git = diverged(dir);
+    const pick = spawnSync("git", ["cherry-pick"].concat(picks), { cwd: dir, env: environment });
+    assert.equal(pick.status, 1);
+    writeFileSync(join(dir, "f"), resolution);
+    git("add", "f");
+  };
+}
+
+/** The first of two picks committed, so only the todo list says a cherry-pick is in progress. */
+function pickCommitted(dir: string) {
+  picking("picked\n", "side", "ahead")(dir);
+  nativeIn(dir)("commit", "-q", "-m", "picked");
+}
+
+/** A tracked edit, for `stash push`. */
+function edited(dir: string) {
+  diverged(dir);
+  writeFileSync(join(dir, "f"), "edited\n");
+}
+
 /** The same fixture with `advice.resolveConflict` off. */
 function withoutAdvice(setup: (dir: string) => void) {
   return (dir: string) => {
@@ -122,6 +165,8 @@ function withoutAdvice(setup: (dir: string) => void) {
 }
 
 const STATE_FILES = [
+  "ORIG_HEAD",
+  "MERGE_AUTOSTASH",
   "MERGE_HEAD",
   "MERGE_MSG",
   "MERGE_MODE",
@@ -146,10 +191,14 @@ function state(dir: string) {
       return undefined;
     }
   };
+  const sequencer = join(dir, ".git/sequencer");
   return {
     head: read("symbolic-ref", "-q", "HEAD"),
     refs: read("for-each-ref", "--format=%(refname) %(objectname)", "--exclude=refs/stash"),
     stash: read("rev-parse", "-q", "--verify", "stash^{tree}"),
+    stashes: read("reflog", "show", "--format=%gs", "refs/stash"),
+    sequencer: existsSync(sequencer) ? readdirSync(sequencer).sort() : undefined,
+    todo: file("sequencer/todo"),
     index: read("ls-files", "--stage"),
     worktree: read("status", "--porcelain", "--untracked-files=all"),
     f: readFileSync(join(dir, "f"), "utf8"),
@@ -157,17 +206,13 @@ function state(dir: string) {
   };
 }
 
-/** Native's message without its `fatal:`/`error:` prefixes, `hint:` and `warning:` lines. */
-function nativeMessage(stderr: string) {
-  return stderr
-    .split("\n")
-    .filter((line) => line && !line.startsWith("hint:") && !line.startsWith("warning:"))
-    .map((line) => line.replace(/^(fatal|error): /, ""))
-    .join("\n");
-}
+/** Native's progress lines after a command that succeeded, which Waffle does not print. */
+const PROGRESS = ["Switched to ", "Already on ", "Already up to date.", "Updating ", "Fast-forward"];
 
-function warnings(stderr: string) {
-  return stderr.split("\n").filter((line) => line.startsWith("warning:"));
+/** What a successful command reported on stderr besides progress: warnings and autostash
+ * messages. */
+function notices(stderr: string) {
+  return stderr.split("\n").filter((line) => !PROGRESS.some((prefix) => line.startsWith(prefix)));
 }
 
 const MERGES = [["merge", "side"], ["merge"], ["merge", "--ff-only", "side"], ["merge", "side", "main"]];
@@ -290,7 +335,70 @@ const cases: [string, (dir: string) => void, string[][]][] = [
     ],
   ],
   ["a squash message", leftBehind("SQUASH_MSG", "squashed\n"), [["checkout", "twin"]]],
+  [
+    "a merge stopped with an autostash",
+    autostashed,
+    [
+      ["merge", "--quit"],
+      ["merge", "--abort"],
+      ["checkout", "-b", "new"],
+      ["switch", "-c", "new"],
+    ],
+  ],
+  [
+    "a cherry-pick stopped before its last pick",
+    picking("picked\n", "side", "ahead"),
+    [
+      ["commit", "-q", "-m", "picked"],
+      ["switch", "twin"],
+    ],
+  ],
+  [
+    // Resolved to HEAD's content, so the tree is clean and checkout may switch.
+    "a cherry-pick stopped before its last pick, resolved to HEAD's content",
+    picking("main\n", "side", "ahead"),
+    [["checkout", "twin"]],
+  ],
+  [
+    "a cherry-pick stopped at its last pick",
+    picking("picked\n", "ahead", "side"),
+    [["commit", "-q", "-m", "picked"]],
+  ],
+  ["a cherry-pick with picks left in its todo list", pickCommitted, [["switch", "twin"]]],
+  [
+    "a merge that records where HEAD was",
+    (dir) => void diverged(dir),
+    [
+      ["merge", "ahead"],
+      ["merge", "twin"],
+      ["merge", "side"],
+      ["merge", "--no-ff", "-m", "joined", "side"],
+    ],
+  ],
+  ["a tracked edit to stash", edited, [["stash", "push"]]],
+  [
+    "a merge stopped on a conflict, with a squash message",
+    (dir) => {
+      conflicted(dir);
+      writeFileSync(join(dir, ".git/SQUASH_MSG"), "squashed\n");
+    },
+    [["merge", "--abort"]],
+  ],
+  [
+    "a merge stopped on a conflict, with a bad advice setting",
+    (dir) => {
+      conflicted(dir);
+      nativeIn(dir)("config", "advice.resolveConflict", "maybe");
+    },
+    [["merge", "--quit"], ["merge", "--abort"], ["commit", "-q", "-m", "x"]],
+  ],
 ];
+
+/**
+ * Merges whose output is not compared when they stop on a conflict: Waffle reports the conflict
+ * in its own words, as on main (a known gap in docs/bun-patches.md, Native Git merge state).
+ */
+const UNCOMPARED_OUTPUT = new Set(["merge side", "merge --no-ff -m joined side"]);
 
 for (const [name, setup, commands] of cases)
   test(`merge state after a command matches native Git: ${name}`, async () => {
@@ -299,7 +407,6 @@ for (const [name, setup, commands] of cases)
       const fixture = join(scratch, "fixture");
       mkdirSync(fixture);
       setup(fixture);
-      const before = state(fixture);
       for (const [index, argv] of commands.entries()) {
         const label = `git ${argv.join(" ")}`;
         const ours = join(scratch, `waffle-${index}`);
@@ -314,16 +421,101 @@ for (const [name, setup, commands] of cases)
         const expected = spawnSync("git", argv, { cwd: theirs, env: environment, encoding: "utf8" });
         assert.equal(actual.status, expected.status, `${label}: ${actual.stderr}`);
         assert.deepEqual(state(ours), state(theirs), label);
-        assert.deepEqual(warnings(actual.stderr), warnings(expected.stderr), label);
-        if (expected.status === 0) continue;
-        assert.deepEqual(state(ours), before, label);
+        if (expected.status === 0) {
+          assert.deepEqual(notices(actual.stderr), notices(expected.stderr), label);
+          continue;
+        }
+        if (expected.status === 1 && UNCOMPARED_OUTPUT.has(argv.join(" "))) continue;
         assert.equal(actual.stdout, expected.stdout, label);
         // Waffle prints one `git: ` line for a usage error, where native prints its usage text.
         if (expected.status === 129) continue;
-        const message = actual.stderr.replace(/^git: /, "").trimEnd();
-        assert.equal(message, nativeMessage(expected.stderr), label);
+        assert.equal(actual.stderr, expected.stderr, label);
       }
     } finally {
       rmSync(scratch, { recursive: true, force: true });
     }
   });
+
+type WaffleFiles = ReturnType<typeof createRuntime>["filesystem"];
+
+/** Copy the directory `from` on disk to `to` in a Waffle filesystem, with links as links. */
+async function load(files: WaffleFiles, from: string, to: string) {
+  await files.mkdirp(to);
+  const root = await files.root("/");
+  try {
+    for (const entry of readdirSync(from, { withFileTypes: true, recursive: true })) {
+      const source = join(entry.parentPath, entry.name);
+      const target = `${to}${source.slice(from.length)}`;
+      if (entry.isSymbolicLink()) await root.symlink(readlinkSync(source), target.slice(1));
+      else if (entry.isDirectory()) await files.mkdirp(target);
+      else await files.writeFile(target, readFileSync(source));
+    }
+  } finally {
+    await root.close();
+  }
+}
+
+/** A merge stopped on a conflict whose `MERGE_HEAD` is a symbolic link: to `merge-head` beside
+ * it, which holds the commit, or to nothing. */
+function linkedMergeHead(live: boolean) {
+  return (dir: string) => {
+    conflicted(dir);
+    const head = join(dir, ".git/MERGE_HEAD");
+    if (live) cpSync(head, join(dir, ".git/merge-head"));
+    rmSync(head);
+    symlinkSync(live ? "merge-head" : "nowhere", head);
+  };
+}
+
+/**
+ * Waffle's in-page filesystem adapter gives `lstat`, `stat` and `unlink` POSIX meaning for a
+ * symbolic link, so a linked `MERGE_HEAD` is seen, followed and removed as native Git does.
+ */
+for (const live of [true, false])
+  for (const argv of [["merge", "--quit"], ["merge", "--abort"], ["switch", "twin"], ["checkout", "twin"]])
+    test(`on a Waffle filesystem, git ${argv.join(" ")} treats a ${live ? "live" : "dangling"} MERGE_HEAD link as native Git does`, async () => {
+      const scratch = mkdtempSync(join(tmpdir(), "waffle-git-merge-link-"));
+      const runtime = createRuntime({ filesystem: { storage: "memory" } });
+      try {
+        const native = join(scratch, "native");
+        mkdirSync(native);
+        linkedMergeHead(live)(native);
+        await load(runtime.filesystem, native, "/repo");
+        const expected = spawnSync("git", argv, { cwd: native, env: environment, encoding: "utf8" });
+        const actual = await captureGit((invocation) => runGit(gitFilesystem(runtime.filesystem), invocation), {
+          argv,
+          cwd: "/repo",
+          env: environment,
+        });
+        const kept = (name: string) => lstatExists(join(native, ".git", name));
+        const waffleKept = async (name: string) => (await runtime.filesystem.lookup(`/repo/.git/${name}`)) !== undefined;
+        assert.deepEqual(
+          {
+            status: actual.status,
+            stdout: actual.stdout,
+            stderr: actual.stderr,
+            link: await waffleKept("MERGE_HEAD"),
+            target: await waffleKept("merge-head"),
+          },
+          {
+            status: expected.status,
+            stdout: expected.stdout,
+            stderr: expected.stderr,
+            link: kept("MERGE_HEAD"),
+            target: kept("merge-head"),
+          },
+        );
+      } finally {
+        await runtime.dispose();
+        rmSync(scratch, { recursive: true, force: true });
+      }
+    });
+
+function lstatExists(path: string) {
+  try {
+    lstatSync(path);
+    return true;
+  } catch {
+    return false;
+  }
+}

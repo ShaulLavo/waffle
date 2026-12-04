@@ -5,9 +5,16 @@ export class GitFailure extends Error {
   constructor(
     message: string,
     readonly status = 128,
+    /** The message is native's whole stderr text, printed as is instead of after `git: `. */
+    readonly verbatim = false,
   ) {
     super(message);
   }
+}
+
+/** Native `die`: `fatal: ` and the message, exit 128. */
+export function fatal(message: string) {
+  return new GitFailure(`fatal: ${message}\n`, 128, true);
 }
 
 export interface GitContext {
@@ -293,7 +300,8 @@ export function configBool(name: string, value: string): boolean {
   const word = value.toLowerCase();
   if (["true", "yes", "on"].includes(word)) return true;
   if (["false", "no", "off", ""].includes(word)) return false;
-  const refusal = new GitFailure(`bad boolean config value '${value}' for '${name}'`);
+  // Native names the key as it canonicalizes it: section and key in lowercase.
+  const refusal = fatal(`bad boolean config value '${value}' for '${name.toLowerCase()}'`);
   const match = CONFIG_INT.exec(value);
   if (!match) throw refusal;
   const [, sign = "", digits = "0", unit = ""] = match;
