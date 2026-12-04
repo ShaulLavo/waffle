@@ -165,6 +165,31 @@ function createInMemoryCoordinationBus(): () => CoordinationChannel {
   };
 }
 
+test("a guest filesystem request rings the native port with no atomic waiter", async () => {
+  const engine = new VfsEngine();
+  await engine.mount({ at: "/", driver: new TmpfsDriver({ budget: engine.tmpfsBudget }) });
+  const supervisor = new LaneSupervisor({ maxLanes: 1, ownerEpoch: 7 });
+  const dispatcher = new VfsKernelDispatcher(engine, supervisor, { useWaitAsyncDoorbell: false });
+  const { guest, laneId } = attachGuest(supervisor, dispatcher, ROOT_CALLER);
+  const { postMessage, close } = MessagePort.prototype;
+  MessagePort.prototype.postMessage = () => {
+    throw new Error("replacement MessagePort.postMessage used by the VFS doorbell");
+  };
+  try {
+    await guest.mkdir("/doorbell", 0o755);
+    expect((await guest.stat("/doorbell")).kind).toBe("directory");
+    MessagePort.prototype.close = () => {
+      throw new Error("replacement MessagePort.close used by the VFS client");
+    };
+    guest.close();
+  } finally {
+    MessagePort.prototype.postMessage = postMessage;
+    MessagePort.prototype.close = close;
+    guest.close();
+    dispatcher.detachLane(laneId);
+  }
+});
+
 describe("VFS Phase 1 Transport & Ownership", () => {
   test("68 KiB lane budget, coalesced doorbell, multi-frame >64 KiB readv/writev, and fused readFile", async () => {
     const engine = new VfsEngine();
