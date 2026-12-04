@@ -104,8 +104,12 @@ export async function text(fs: GitFilesystem, path: string): Promise<string> {
   return typeof contents === "string" ? contents : new TextDecoder().decode(contents);
 }
 
-/** Native `strtoimax` with base 0, then an optional `k`, `m` or `g` unit (`git_parse_signed`). */
-const CONFIG_INT = /^[\t\n\v\f\r ]*([+-]?)(0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)([kKmMgG]?)$/u;
+/**
+ * Native `strtoimax` with base 0, then an optional `k`, `m` or `g` unit (`git_parse_signed`).
+ * glibc 2.38 and later also take a `0b` binary prefix there, and Git as built on Linux accepts it.
+ */
+const CONFIG_INT =
+  /^[\t\n\v\f\r ]*([+-]?)(0[xX][0-9a-fA-F]+|0[bB][01]+|0[0-7]*|[1-9][0-9]*)([kKmMgG]?)$/u;
 const UNITS: Record<string, bigint> = { "": 1n, k: 1024n, m: 1024n ** 2n, g: 1024n ** 3n };
 
 /**

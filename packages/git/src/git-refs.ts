@@ -1,5 +1,7 @@
 import * as git from "isomorphic-git";
-import { exists, GitFailure, text, type GitContext } from "./git-context";
+import { GitShallowManager } from "isomorphic-git/managers";
+import { FileSystem } from "isomorphic-git/models";
+import { GitFailure, type GitContext } from "./git-context";
 
 /** Native Git's `ref_rev_parse_rules`: the full refs a short name can mean, in priority order. */
 const RULES = [
@@ -93,18 +95,23 @@ async function readRef(
   const value = (await looseRef(context, ref)) ?? packed.get(ref);
   if (value === undefined) return undefined;
   if (FULL_OID.test(value)) return value.toLowerCase();
-  if (!value.startsWith("ref: ")) return undefined;
-  const target = value.slice("ref: ".length);
+  if (!value.startsWith("ref:")) return undefined;
+  const target = value.slice("ref:".length).replace(/^[\t\n\r ]+/u, "");
   if (!isRefName(target)) return undefined;
   return readRef(context, packed, target, depth + 1);
 }
 
 const MISSING = new Set(["ENOENT", "ENOTDIR", "EISDIR"]);
 
+/**
+ * A loose ref file's contents without trailing whitespace, which native
+ * `parse_loose_ref_contents` strips with Git's ASCII `isspace`: space, tab, LF and CR. U+2028
+ * and U+2029 are part of a ref name. `packed-refs` lines end at LF.
+ */
 async function looseRef(context: GitContext, ref: string) {
   try {
     const text = await context.fs.promises.readFile(`${context.dir}/.git/${ref}`, "utf8");
-    return String(text).replace(/\n$/, "");
+    return String(text).replace(/[\t\n\r ]+$/u, "");
   } catch (error) {
     if (error && typeof error === "object" && "code" in error && MISSING.has(String(error.code)))
       return undefined;
@@ -143,10 +150,12 @@ export async function resolveRevision(
   context: GitContext,
   revision: string,
 ): Promise<Revision | undefined> {
-  const [, base = "", steps = ""] = /^(.+?)((?:[~^]\d*)*)$/u.exec(revision) ?? [];
+  // `s`: a ref name may hold U+2028 or U+2029, which `.` would not match.
+  const [, base = "", steps = ""] = /^(.+?)((?:[~^]\d*)*)$/su.exec(revision) ?? [];
+  // Native parses `.git/shallow` the first time it reads any commit, so a bad line fails here.
+  const shallow = await shallowCommits(context);
   const named = await baseRevision(context, base === "@" ? "HEAD" : base, steps !== "");
   if (!named || !steps) return named;
-  const shallow = await shallowCommits(context);
   let oid: string | undefined = named.oid;
   for (const [, kind, count] of steps.matchAll(/([~^])(\d*)/gu)) {
     if (oid === undefined) return undefined;
@@ -197,11 +206,14 @@ async function parents(context: GitContext, shallow: ReadonlySet<string>, commit
   return (await git.readCommit({ ...context, oid: commit })).commit.parent;
 }
 
-/** The boundary commits of a shallow repository, one object ID per line of `.git/shallow`. */
-async function shallowCommits(context: GitContext): Promise<ReadonlySet<string>> {
-  const path = `${context.dir}/.git/shallow`;
-  if (!(await exists(context.fs, path))) return new Set();
-  return new Set((await text(context.fs, path)).split("\n").filter(Boolean));
+/**
+ * The boundary commits of a shallow repository, through upstream's reader, which the merge base
+ * walk also uses. Patched, it reads `.git/shallow` as native `is_repository_shallow` does and
+ * fails the command on a line without an object ID. Native reads the file the first time it
+ * parses any commit, so checkout, switch and merge read it before they resolve anything.
+ */
+export async function shallowCommits(context: GitContext): Promise<ReadonlySet<string>> {
+  return GitShallowManager.read({ fs: new FileSystem(context.fs), gitdir: `${context.dir}/.git` });
 }
 
 /** The commit a resolved object names, peeling annotated tags; undefined for a missing

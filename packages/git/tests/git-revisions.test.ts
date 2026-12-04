@@ -76,20 +76,47 @@ function collidingTag(dir: string, prefix: string, target: string) {
   );
 }
 
-/** `main` at `base` and `origin/<name>` at `side1`, with `checkout.guess` set to `guess`. */
-function guessRecipe(guess: string): Recipe {
+/** `main` at `base` and `origin/<name>` at `side1`, with one `checkout.guess` entry for each
+ * value, in order. */
+function guessRecipe(...values: string[]): Recipe {
   return {
     setup(git, dir) {
       sides(git, dir);
       git("remote", "add", "origin", "https://example.invalid/origin.git");
       git("update-ref", "refs/remotes/origin/feat", "side1");
-      git("config", "checkout.guess", guess);
+      for (const value of values) git("config", "--add", "checkout.guess", value);
     },
     // Native reads the setting before any checkout or switch, so a bad value fails them all.
     commands: [
       ["checkout", "feat"],
       ["checkout", "side1"],
       ["switch", "-c", "fresh"],
+    ],
+  };
+}
+
+/** A loose ref file holding `contents`, as another Git implementation or an editor may write it. */
+function looseRef(dir: string, ref: string, contents: string) {
+  writeFileSync(join(dir, ".git", ref), contents);
+}
+
+/** `line` is `base`, `one`, `two`, with a shallow boundary at `one` written as `shallow`
+ * makes it from that commit's ID. */
+function shallowRecipe(shallow: (oid: string) => string): Recipe {
+  return {
+    setup(git, dir) {
+      commit(git, dir, "base");
+      git("checkout", "-q", "-b", "line");
+      commit(git, dir, "one");
+      commit(git, dir, "two");
+      git("checkout", "-q", "main");
+      writeFileSync(join(dir, ".git/shallow"), shallow(git("rev-parse", "line~1").trim()));
+    },
+    commands: [
+      ["merge", "line~1"],
+      ["checkout", "line~2"],
+      ["checkout", "line"],
+      ["switch", "line"],
     ],
   };
 }
@@ -347,10 +374,79 @@ const recipes: Record<string, Recipe> = {
   "a remote-only branch whose name has $&": remoteOnly("feat$&tail"),
   "a remote-only branch whose name has U+2028": remoteOnly("feat\u2028line"),
   "a remote-only branch whose name has U+2029": remoteOnly("feat\u2029para"),
+  // The symbolic-ref writer and the config reader both trimmed a trailing separator.
+  "a remote-only branch whose name ends in U+2029": remoteOnly("tail\u2029", "tail"),
+  "a remote-only branch whose name ends in U+2028": remoteOnly("tail\u2028", "tail"),
+  "a new branch whose name ends in U+2029": {
+    setup: sides,
+    commands: [
+      ["checkout", "-b", "tail\u2029"],
+      ["switch", "-c", "tail\u2029", "side1"],
+      ["checkout", "-b", "tail\u2028", "side2"],
+    ],
+  },
+  "a remote-tracking ref whose name has U+2028": {
+    setup(git, dir) {
+      sides(git, dir);
+      git("update-ref", "refs/remotes/origin/line\u2028sep", "side1");
+    },
+    commands: [
+      ["checkout", "origin/line\u2028sep"],
+      ["checkout", "origin/line\u2028sep~1"],
+      ["merge", "origin/line\u2028sep"],
+      ["checkout", "-b", "fresh", "origin/line\u2028sep^"],
+    ],
+  },
+  "loose refs that end in CRLF, and symbolic refs spaced as native allows": {
+    setup(git, dir) {
+      sides(git, dir);
+      looseRef(dir, "refs/heads/crlf", `${git("rev-parse", "side1").trim()}\r\n`);
+      looseRef(dir, "refs/heads/spaced", `${git("rev-parse", "side2").trim()} \t\n`);
+      looseRef(dir, "refs/heads/tight", "ref:refs/heads/side1\n");
+      looseRef(dir, "refs/heads/loose", "ref: \t refs/heads/crlf\r\n");
+    },
+    commands: [
+      ["checkout", "crlf"],
+      ["checkout", "crlf~1"],
+      ["merge", "crlf"],
+      ["checkout", "-b", "fresh", "crlf"],
+      ["switch", "spaced"],
+      ["checkout", "spaced^"],
+      ["checkout", "tight~1"],
+      ["merge", "loose"],
+    ],
+  },
+  "a shallow file with CRLF lines and an uppercase object ID": shallowRecipe(
+    (oid) => `${oid.toUpperCase()}\r\n`,
+  ),
+  "a shallow file with text after the object ID and no final newline": shallowRecipe(
+    (oid) => `${oid} trailing`,
+  ),
   ...Object.fromEntries(
-    ["FALSE", "Off", "00", "0k", "0x0", "-0", "Yes", "1g", "2g", "nope"].map((guess) => [
-      `a remote-only branch with checkout.guess ${guess}`,
-      guessRecipe(guess),
+    [
+      ["an empty line", (oid: string) => `${oid}\n\n`],
+      ["a short object ID", (oid: string) => `${oid.slice(0, 39)}\n`],
+      ["a line that is not an object ID", () => "shallow\n"],
+    ].map(([name, shallow]) => [
+      `a shallow file with ${name}`,
+      shallowRecipe(shallow as (oid: string) => string),
+    ]),
+  ),
+  ...Object.fromEntries(
+    ["FALSE", "Off", "00", "0k", "0x0", "-0", "Yes", "1g", "2g", "nope"]
+      .concat(["0b1", "0B1", "0b0", "0b", "0b2", "0b1k"])
+      .map((guess) => [`a remote-only branch with checkout.guess ${guess}`, guessRecipe(guess)]),
+  ),
+  ...Object.fromEntries(
+    [
+      ["nope", "true"],
+      ["true", "nope"],
+      ["false", "true"],
+      ["true", "false"],
+      ["0b1", "off"],
+    ].map((values) => [
+      `a remote-only branch with checkout.guess entries ${values.join(", ")}`,
+      guessRecipe(...values),
     ]),
   ),
   "ancestry steps after a prefix that a commit and its annotated tag share": {

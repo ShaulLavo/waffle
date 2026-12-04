@@ -217,6 +217,65 @@ function parseBuffer(buffer) {
     patched: `// Waffle: a value runs to the end of the line, U+2028 and U+2029 included, as in native Git.
 const VARIABLE_LINE_REGEX = /^([A-Za-z][A-Za-z0-9-]*)(?:[ \\t]*=(.*))?$/s;`,
   },
+  {
+    // The symbolic-ref writer trimmed its target with `String#trim`, which strips U+2028 and
+    // U+2029, so checking out `tail<U+2029>` pointed HEAD at `refs/heads/tail`. Native
+    // `create_symref` writes the name as given.
+    pristine: `      fs.write(join(gitdir, ref), 'ref: ' + \`\${value.trim()}\\n\`, 'utf8')`,
+    patched: `      // Waffle: write the target as given, as native Git does.
+      fs.write(join(gitdir, ref), 'ref: ' + \`\${value}\\n\`, 'utf8')`,
+  },
+  {
+    // The loose-ref reader trimmed every Unicode space, so a symbolic ref to `tail<U+2029>`
+    // resolved `tail`, and it required a space after `ref:`. Native `parse_loose_ref_contents`
+    // strips trailing whitespace, and the whitespace after `ref:`, with Git's ASCII `isspace`:
+    // space, tab, LF and CR (refs/files-backend.c, ctype.c).
+    pristine: `    // Is it a ref pointer?
+    if (ref.startsWith('ref: ')) {
+      ref = ref.slice('ref: '.length);
+      return GitRefManager.resolve({ fs, gitdir, ref, depth, visited })`,
+    patched: `    // Is it a ref pointer?
+    // Waffle: \`ref:\` then optional ASCII whitespace, as native Git reads it.
+    if (ref.startsWith('ref:')) {
+      ref = ref.slice('ref:'.length).replace(/^[\\t\\n\\r ]+/, '');
+      return GitRefManager.resolve({ fs, gitdir, ref, depth, visited })`,
+  },
+  {
+    pristine: `        return GitRefManager.resolve({
+          fs,
+          gitdir,
+          ref: sha.trim(),`,
+    patched: `        return GitRefManager.resolve({
+          fs,
+          gitdir,
+          // Waffle: strip only trailing ASCII whitespace, as native Git does.
+          ref: sha.replace(/[\\t\\n\\r ]+$/, ''),`,
+  },
+  {
+    // The config reader trimmed each line with `String#trim`, so a value ending in U+2028 or
+    // U+2029, such as `branch.tail<U+2029>.merge`, read back without it. Native config.c skips
+    // only Git's ASCII `isspace` around names and values.
+    pristine: `          const trimmedLine = line.trim();`,
+    patched: `          // Waffle: trim only ASCII whitespace, as native Git does.
+          const trimmedLine = line.replace(/^[\\t\\r ]+|[\\t\\r ]+$/g, '');`,
+  },
+  {
+    // The shallow reader kept each whole line, so a CRLF line or an uppercase ID never matched
+    // a commit and ancestry walks crossed the boundary, and any other line was kept silently.
+    // Native `is_repository_shallow` (shallow.c) reads an ID in either case at the start of each
+    // line, ignores the rest, and dies on a line without one.
+    pristine: `      if (text.trim() === '') return oids // empty file
+      text
+        .trim()
+        .split('\\n')
+        .map(oid => oids.add(oid));`,
+    patched: `      if (text === '') return oids // empty file
+      // Waffle: read each line as native Git does, and refuse one without an object ID.
+      for (const line of text.split(/(?<=\\n)/)) {
+        if (!/^[0-9a-fA-F]{40}/.test(line)) throw new Error(\`bad shallow line: \${line}\`)
+        oids.add(line.slice(0, 40).toLowerCase());
+      }`,
+  },
 ];
 
 /** One upstream edit. `core` hunks exist only in the main entry, not in `managers`. */

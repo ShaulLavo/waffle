@@ -1,6 +1,13 @@
 import { clearMerge } from "./git-merge";
 import { requireUtf8Names } from "./git-names";
-import { commitOf, exactRef, matchingRefs, resolveRevision, trackingRefs } from "./git-refs";
+import {
+  commitOf,
+  exactRef,
+  matchingRefs,
+  resolveRevision,
+  shallowCommits,
+  trackingRefs,
+} from "./git-refs";
 import * as git from "isomorphic-git";
 import {
   arity,
@@ -152,6 +159,7 @@ export async function gitCheckout(context: GitContext, args: readonly string[]) 
   const parsed = options(args, [], ["-b"]);
   const guess = await guessEnabled(context);
   await requireNoMerge(context);
+  await shallowCommits(context);
   arity(parsed.paths, parsed.named.has("-b") ? 0 : 1, 1);
   const created = parsed.named.get("-b");
   if (created !== undefined) return createBranch(context, created, parsed.paths[0] ?? "HEAD");
@@ -178,6 +186,7 @@ export async function gitSwitch(context: GitContext, args: readonly string[]) {
   arity(parsed.paths, 1, 1);
   const guess = await guessEnabled(context);
   await requireNoMerge(context);
+  await shallowCommits(context);
   return switchTo(context, parsed.paths[0]!, false, guess);
 }
 
@@ -210,11 +219,12 @@ async function install(context: GitContext, ref: string, commit: string) {
   await git.checkout({ ...context, ref });
 }
 
-/** Native's `checkout.guess`, which checkout and switch read before anything else, so a value
- * that is not a boolean fails them all. */
+/** Native's `checkout.guess`, which checkout and switch read before anything else. Native's
+ * config callback parses every entry in order, so any value that is not a boolean fails them
+ * all, and the last one wins. */
 async function guessEnabled(context: GitContext) {
-  const value: unknown = await git.getConfig({ ...context, path: "checkout.guess" });
-  return value === undefined || configBool("checkout.guess", String(value));
+  const values: unknown[] = await git.getConfigAll({ ...context, path: "checkout.guess" });
+  return values.reduce<boolean>((_, value) => configBool("checkout.guess", String(value)), true);
 }
 
 /** Unless `checkout.guess` is false, a name only one remote has becomes a local tracking

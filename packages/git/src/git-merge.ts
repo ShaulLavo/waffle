@@ -9,7 +9,7 @@ import {
   type GitContext,
 } from "./git-context";
 import { requireUtf8Names } from "./git-names";
-import { commitOf, resolveRevision } from "./git-refs";
+import { commitOf, resolveRevision, shallowCommits } from "./git-refs";
 
 export async function clearMerge(context: GitContext) {
   for (const name of ["MERGE_HEAD", "MERGE_MSG"]) {
@@ -32,6 +32,7 @@ export async function gitMerge(context: GitContext, args: readonly string[]) {
   if (merging) throw new GitFailure("finish or abort the current merge first", 1);
   if (parsed.flags.has("--ff-only") && parsed.flags.has("--no-ff"))
     throw new GitFailure("incompatible merge flags", 129);
+  await shallowCommits(context);
   const theirs = parsed.paths[0];
   // Resolve each side once and pass only these values on. Upstream's own lookup differs from
   // native Git's, and a tag named like the current branch would win over the branch.
