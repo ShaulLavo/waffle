@@ -292,16 +292,7 @@ export class WebTransportCarrier {
       const failedReuse =
         lease?.createdForConnect === false && !admitted && !options.signal.aborted;
       // A failed reused setup falls back once. A full draining slot leaves this session selectable.
-      if (
-        lease &&
-        failedReuse &&
-        !this.retired &&
-        this.current === lease.session &&
-        lease.session.retire()
-      ) {
-        this.retired = lease.session;
-        this.current = undefined;
-      }
+      if (failedReuse && lease) this.retire(lease.session);
       lease?.release(!replied && !failedReuse);
       finish();
       if (options.signal.aborted) throw options.signal.reason;
@@ -312,15 +303,19 @@ export class WebTransportCarrier {
       if (resetOnEnd) lease?.session.ended.removeEventListener("abort", resetOnEnd);
     }
   }
-  /** Selects the shared session, creating one if none is usable, and reserves it at once. */
+  private retire(session: SharedSession): void {
+    if (this.retired || this.current !== session || !session.retire()) return;
+    this.retired = session;
+    this.current = undefined;
+  }
+  /** Selects an open session or starts a fresh one without waiting on a retired transport. */
   private acquire(token: string): Lease {
     if (this.revocation.signal.aborted) throw new RelayConnectError("EACCES");
-    if (this.current) {
-      // A close already in progress holds the selectable slot through abort handoff. Fall back
-      // before discovery so the connect never subscribes to cleanup.
-      if (!this.current.usable) throw new WebTransportAttemptError(true, false);
-      return this.current.reserve(false);
-    }
+    if (this.current?.usable) return this.current.reserve(false);
+    if (this.current) this.retire(this.current);
+    // If both slots are occupied, fall back before discovery. The closing session keeps its
+    // slot through abort handoff, and no caller subscribes to its cleanup.
+    if (this.current) throw new WebTransportAttemptError(true, false);
     this.current = new SharedSession(this.host(token));
     return this.current.reserve(true);
   }
