@@ -18,8 +18,12 @@ const fsWorker = new URL("../browser/fs-worker.ts", import.meta.url);
 const guestWorker = new URL("./fixtures/owner-spawn-start-worker.ts", import.meta.url).href;
 const TIMEOUT = 30_000;
 const cleanups: (() => Promise<void> | void)[] = [];
+/** The prototype `then` at load: no case may leave it patched, even one that timed out. */
+const nativeThen = Promise.prototype.then;
+
 afterEach(async () => {
   for (const step of cleanups.splice(0).reverse()) await step();
+  expect(Promise.prototype.then).toBe(nativeThen);
 });
 
 /** Spins until its Worker is terminated: a leader that is still running when the owner dies. */
@@ -172,22 +176,21 @@ test(
   "R2 #1: a healthy runtime keeps no fault subscription per command",
   async () => {
     const f = await fixture();
-    // Count every reaction on the fault-teardown promise itself, whichever path reaches it. A
-    // foreign `constructor` makes `await` and `Promise.race` look `then` up, as `.catch` and
-    // `.finally` already do, so every one goes through the counting `then`.
-    const { promise } = Reflect.get(f.owners(), "faultTeardown") as PromiseWithResolvers<unknown>;
-    Object.defineProperty(promise, "constructor", { value: Object });
-    const nativeThen = Promise.prototype.then;
+    // Every reaction on the fault-teardown promise looks up `then` on it: `.then`, `.catch`,
+    // `.finally`, and, because a proxy is no native promise, `await` and `Promise.race` too. A
+    // captured native `then` called on the proxy throws instead. The proxy stays local to this
+    // owner, so a timed-out case leaves nothing patched.
+    const teardown = Reflect.get(f.owners(), "faultTeardown") as PromiseWithResolvers<unknown>;
     let reactions = 0;
-    Reflect.set(Promise.prototype, "then", function (this: Promise<unknown>, ...args: unknown[]) {
-      if (this === promise) reactions++;
-      return Reflect.apply(nativeThen, this, args);
+    const counted = new Proxy(teardown.promise, {
+      get(target, key) {
+        if (key === "then") reactions++;
+        const value: unknown = Reflect.get(target, key);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
     });
-    try {
-      for (let i = 0; i < 4; i++) expect(await f.run()).toMatchObject({ kind: "exited", code: 0 });
-    } finally {
-      Reflect.set(Promise.prototype, "then", nativeThen);
-    }
+    Reflect.set(f.owners(), "faultTeardown", { ...teardown, promise: counted });
+    for (let i = 0; i < 4; i++) expect(await f.run()).toMatchObject({ kind: "exited", code: 0 });
     expect(reactions).toBe(0);
   },
   TIMEOUT,
