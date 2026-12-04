@@ -20,8 +20,8 @@ export interface GitContext {
 }
 
 /**
- * Upstream's per-command cache. `indexLock` is this command's hold on `.git/index.lock`, which
- * the patched index writer gives up when it renames the lock over the index.
+ * Upstream's per-command cache. `indexLock` is this command's hold on `index.lock`, which it
+ * keeps until it ends; while it is held, the patched index writer writes without taking the lock.
  */
 export interface GitCache {
   indexLock?: { held: boolean };

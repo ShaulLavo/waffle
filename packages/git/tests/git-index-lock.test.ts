@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import {
+  cpSync,
   existsSync,
   mkdtempSync,
   readdirSync,
@@ -14,6 +15,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { createRuntime } from "@waffle-os/runtime";
+import * as git from "isomorphic-git";
 import { runGit } from "../src/git-command.ts";
 import { gitFilesystem } from "../src/git-filesystem.ts";
 import type { GitFilesystem } from "../src/git-types.ts";
@@ -24,6 +26,11 @@ const environment = {
   PATH: process.env.PATH ?? "/usr/bin:/bin",
   GIT_CONFIG_NOSYSTEM: "1",
   GIT_CONFIG_GLOBAL: "/dev/null",
+  // Native `commit` starts a detached `git maintenance run --auto`, which creates and removes
+  // `objects/maintenance.lock` while a test compares the repository's bytes.
+  GIT_CONFIG_COUNT: "1",
+  GIT_CONFIG_KEY_0: "maintenance.auto",
+  GIT_CONFIG_VALUE_0: "false",
   GIT_AUTHOR_NAME: "Index lock",
   GIT_AUTHOR_EMAIL: "lock@example.invalid",
   GIT_COMMITTER_NAME: "Index lock",
@@ -236,26 +243,190 @@ test("a stat refresh skips its write when another Git command changed the index 
   }
 });
 
-test("a later write in one command fails rather than clobber an index another command changed", async () => {
+/** The Node adapter, with `rename` and `writeFile` replaced by the given wrappers. */
+function wrapped(
+  wrap: Partial<Pick<GitFilesystem["promises"], "rename" | "writeFile">>,
+): GitFilesystem {
+  return { promises: { ...nodeGitFilesystem.promises, ...wrap } };
+}
+
+/** Run `interpose` once, just after the first rename that replaces `<root>/.git/index`. */
+function afterFirstIndexRename(root: string, interpose: () => void) {
+  const { rename } = nodeGitFilesystem.promises;
+  let pending = true;
+  return async (from: string, to: string) => {
+    await rename(from, to);
+    if (!pending || to !== `${root}/.git/index`) return;
+    pending = false;
+    interpose();
+  };
+}
+
+test("another Git command cannot write the index between one command's index writes", async () => {
   const root = fixture();
   try {
     rmSync(join(root, ".git/index.lock"));
     writeFileSync(join(root, "n"), "n\n");
     writeFileSync(join(root, "o"), "o\n");
-    // `add` stages one path per upstream write: the first gives up the command's lock, and
-    // another command stages `p` before the second.
     writeFileSync(join(root, "p"), "p\n");
-    let exclusive = 0;
-    const { promises } = nodeGitFilesystem;
-    const writeFile: GitFilesystem["promises"]["writeFile"] = async (path, data, options) => {
-      if (options?.flag === "wx" && ++exclusive === 2) native(root, ["add", "p"]);
-      return promises.writeFile(path, data, options);
-    };
-    const result = await waffle(root, ["add", "n", "o"], { promises: { ...promises, writeFile } });
-    assert.equal(result.status, 128, result.stderr);
-    assert.match(result.stderr, /changed while this command was using it; not overwriting it/);
-    assert.equal(native(root, ["ls-files"]), "f\nh\nn\np\n");
+    // `add` stages one path per upstream write; another command tries to stage `p` between them.
+    let other: number | null = null;
+    const rename = afterFirstIndexRename(root, () => {
+      other = nativeStatus(root, ["add", "p"]);
+    });
+    const result = await waffle(root, ["add", "n", "o"], wrapped({ rename }));
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(other, 128, "the other command found the lock held");
+    assert.equal(native(root, ["ls-files"]), "f\nh\nn\no\n");
     assert.equal(existsSync(join(root, ".git/index.lock")), false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+/**
+ * `stash push` writes the index several times and then restores the bytes it saved. Between the
+ * first write and the restore, another command must not be able to stage anything, or the
+ * restore would erase it.
+ */
+test("stash push holds the index lock from its first index write through the restore", async () => {
+  const root = fixture();
+  try {
+    rmSync(join(root, ".git/index.lock"));
+    writeFileSync(join(root, "p"), "p\n");
+    let other: number | null = null;
+    const rename = afterFirstIndexRename(root, () => {
+      other = nativeStatus(root, ["add", "p"]);
+    });
+    const result = await waffle(root, ["stash", "push"], wrapped({ rename }));
+    assert.equal(result.status, 0, result.stderr);
+    const staged = native(root, ["ls-files"]).split("\n").includes("p");
+    assert.ok(other === 128 || staged, `the other add exited ${other} and p is not staged`);
+    assert.equal(existsSync(join(root, ".git/index.lock")), false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+/**
+ * A write outside a command's lock checks the index it replaces by checksum, as native
+ * `verify_index` does, and after the rename caches the stats only of its own file. Here a stat
+ * refresh publishes its index, another command at once stages `p` and leaves the index looking
+ * old, and a later write through the same cache must still see `p`.
+ */
+test("a write outside a command's lock never takes another writer's index for its own", async () => {
+  const root = fixture();
+  try {
+    rmSync(join(root, ".git/index.lock"));
+    native(root, ["checkout", "-q", "--", "f"]);
+    utimesSync(join(root, "f"), 1_000_000_000, 1_000_000_000);
+    utimesSync(join(root, ".git/index"), 1_000_000_100, 1_000_000_100);
+    writeFileSync(join(root, "p"), "p\n");
+    writeFileSync(join(root, "q"), "q\n");
+    const rename = afterFirstIndexRename(root, () => {
+      native(root, ["add", "p"]);
+      // Old timestamps: no racy-window rule makes the cache read the index again.
+      utimesSync(join(root, ".git/index"), 1_000_000_200, 1_000_000_200);
+    });
+    const fs = wrapped({ rename });
+    const cache = {};
+    await git.statusMatrix({ fs, dir: root, cache });
+    await git.add({ fs, dir: root, filepath: "q", cache });
+    assert.equal(native(root, ["ls-files"]), "f\nh\np\nq\n");
+    assert.equal(existsSync(join(root, ".git/index.lock")), false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("an index write that fails leaves no lock or temporary file behind", async () => {
+  const root = fixture();
+  try {
+    rmSync(join(root, ".git/index.lock"));
+    writeFileSync(join(root, "n"), "n\n");
+    const { writeFile } = nodeGitFilesystem.promises;
+    const failing: GitFilesystem["promises"]["writeFile"] = async (path, data, options) => {
+      const exclusive = options?.flag === "wx";
+      const index = path.endsWith("/.git/index.lock") || path.endsWith("/.git/index.waffle-new");
+      if (index && !exclusive) throw Object.assign(new Error(`EIO: ${path}`), { code: "EIO" });
+      return writeFile(path, data, options);
+    };
+    const result = await waffle(root, ["add", "n"], wrapped({ writeFile: failing }));
+    assert.notEqual(result.status, 0);
+    assert.deepEqual(
+      readdirSync(join(root, ".git")).filter((name) => name.startsWith("index.")),
+      [],
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a stash push whose index restore fails leaves no lock or temporary file behind", async () => {
+  const root = fixture();
+  try {
+    rmSync(join(root, ".git/index.lock"));
+    const original = readFileSync(join(root, ".git/index"));
+    const { rename } = nodeGitFilesystem.promises;
+    // The restore is the rename that would put the saved index bytes back.
+    const failing = async (from: string, to: string) => {
+      if (to.endsWith("/.git/index") && readFileSync(from).equals(original))
+        throw Object.assign(new Error(`EIO: ${to}`), { code: "EIO" });
+      return rename(from, to);
+    };
+    const result = await waffle(root, ["stash", "push"], wrapped({ rename: failing }));
+    assert.notEqual(result.status, 0);
+    assert.deepEqual(
+      readdirSync(join(root, ".git")).filter((name) => name.startsWith("index.")),
+      [],
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("add takes the lock beside the index a .git file names", async () => {
+  const scratch = mkdtempSync(join(tmpdir(), "waffle-git-lock-"));
+  try {
+    const work = join(scratch, "work");
+    const meta = join(scratch, "meta");
+    execFileSync("git", ["init", "-q", "-b", "main", `--separate-git-dir=${meta}`, work], {
+      env: environment,
+    });
+    writeFileSync(join(work, "f"), "f\n");
+    const result = await waffle(work, ["add", "f"]);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(native(work, ["ls-files"]), "f\n");
+    assert.equal(existsSync(join(meta, "index.lock")), false);
+    writeFileSync(join(meta, "index.lock"), "");
+    const locked = await waffle(work, ["add", "f"]);
+    assert.equal(locked.status, 128);
+    assert.ok(locked.stderr.includes(`Unable to create '${meta}/index.lock': File exists.`));
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+/** Native refuses a merge while the index has conflict stages, even one already up to date. */
+test("a merge with unmerged index entries exits as native does", async () => {
+  const root = fixture("merging");
+  try {
+    rmSync(join(root, ".git/index.lock"));
+    // Conflict stages without a merge in progress, as a conflicted `stash pop` leaves them.
+    for (const name of ["MERGE_HEAD", "MERGE_MSG", "MERGE_MODE"])
+      rmSync(join(root, ".git", name), { force: true });
+    for (const argv of [["merge", "HEAD"], ["merge", "--no-ff", "up"], ["merge", "side"]]) {
+      const ours = mkdtempSync(join(tmpdir(), "waffle-git-lock-"));
+      try {
+        cpSync(root, ours, { recursive: true });
+        const expected = nativeStatus(root, argv);
+        const result = await waffle(ours, argv);
+        assert.equal(result.status, expected, `git ${argv.join(" ")}: ${result.stderr}`);
+        assert.equal(native(ours, ["ls-files", "-u"]), native(root, ["ls-files", "-u"]));
+      } finally {
+        rmSync(ours, { recursive: true, force: true });
+      }
+    }
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

@@ -28,47 +28,65 @@ function addConflict(result: Map<string, string>, entry: unknown) {
 }
 
 /**
- * Take `.git/index.lock` as native Git does before a command reads the index it will write
- * (lockfile.c, `hold_lock_file_for_update`), run the command, and give the lock up unless a write
- * already renamed it over the index. Another Git command's lock fails this one before it changes
- * anything.
+ * The metadata directory upstream writes the index in: `.git`, or the directory a `.git` file
+ * names, read as upstream's `discoverGitdir` reads it, so the lock sits beside that index.
+ */
+export async function indexGitdir(context: Pick<GitContext, "fs" | "dir">): Promise<string> {
+  const dotgit = `${context.dir}/.git`;
+  const stats = await context.fs.promises.stat(dotgit).catch(() => undefined);
+  if (!stats?.isFile()) return dotgit;
+  const contents = await context.fs.promises.readFile(dotgit, "utf8");
+  const text = typeof contents === "string" ? contents : new TextDecoder().decode(contents);
+  const path = text.trimEnd().slice("gitdir: ".length);
+  return path.startsWith("/") ? path : `${context.dir}/${path}`;
+}
+
+/**
+ * Take `index.lock` as native Git does before a command reads the index it will write
+ * (lockfile.c, `hold_lock_file_for_update`), run the command, and give the lock up when it ends,
+ * however it ends. Every index write in between keeps the lock (see `writeIndexLocked` in
+ * `scripts/patch-git-source.ts`), so no other Git command writes the index meanwhile. Another
+ * Git command's lock fails this one before it changes anything.
  */
 export async function withIndexLock<T>(context: GitContext, run: () => Promise<T>): Promise<T> {
-  const lock = `${context.dir}/.git/index.lock`;
-  await createLock(context, lock, new Uint8Array());
+  const lock = `${await indexGitdir(context)}/index.lock`;
+  await createLock(context, lock);
   const hold = { held: true };
   context.cache.indexLock = hold;
   try {
     return await run();
   } finally {
-    if (hold.held) {
-      hold.held = false;
-      await context.fs.promises.unlink(lock);
-    }
+    hold.held = false;
+    await context.fs.promises.unlink(lock);
   }
 }
 
 /**
- * Put `bytes` in place as the index, or remove the index when there are none, through
- * `index.lock`: the command's own hold when it still has one, else a lock taken now.
+ * Put `bytes` in place as the index, or remove the index when there are none, under the
+ * command's lock: through a temporary file renamed over the index, which keeps the lock held.
  */
 export async function replaceIndex(context: GitContext, bytes: Uint8Array | string | undefined) {
-  const index = `${context.dir}/.git/index`;
-  const lock = `${index}.lock`;
+  if (!context.cache.indexLock?.held) throw new Error("replaceIndex needs the command's index lock");
+  const index = `${await indexGitdir(context)}/index`;
   const { promises } = context.fs;
-  const hold = context.cache.indexLock;
-  if (hold?.held) {
-    hold.held = false;
-    await promises.writeFile(lock, bytes ?? new Uint8Array());
-  } else await createLock(context, lock, bytes ?? new Uint8Array());
-  if (bytes !== undefined) return promises.rename(lock, index);
-  if (await exists(context.fs, index)) await promises.unlink(index);
-  await promises.unlink(lock);
+  if (bytes === undefined) {
+    if (await exists(context.fs, index)) await promises.unlink(index);
+    return;
+  }
+  const temporary = `${index}.waffle-new`;
+  let renamed = false;
+  try {
+    await promises.writeFile(temporary, bytes);
+    await promises.rename(temporary, index);
+    renamed = true;
+  } finally {
+    if (!renamed) await promises.unlink(temporary).catch(() => undefined);
+  }
 }
 
-async function createLock(context: GitContext, lock: string, bytes: Uint8Array | string) {
+async function createLock(context: GitContext, lock: string) {
   try {
-    await context.fs.promises.writeFile(lock, bytes, { flag: "wx" });
+    await context.fs.promises.writeFile(lock, new Uint8Array(), { flag: "wx" });
   } catch (error) {
     if (!error || typeof error !== "object" || !("code" in error) || error.code !== "EEXIST")
       throw error;

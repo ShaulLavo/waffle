@@ -11,7 +11,7 @@ import {
   text,
   type GitContext,
 } from "./git-context";
-import { replaceIndex, withIndexLock } from "./git-index";
+import { indexGitdir, replaceIndex, withIndexLock } from "./git-index";
 import { requireUtf8Names } from "./git-names";
 
 export async function gitStash(context: GitContext, args: readonly string[]) {
@@ -128,7 +128,7 @@ async function snapshot(
   untracked: string[],
   message: string,
 ) {
-  const indexPath = `${context.dir}/.git/index`;
+  const indexPath = `${await indexGitdir(context)}/index`;
   const original = (await exists(context.fs, indexPath))
     ? await context.fs.promises.readFile(indexPath)
     : undefined;

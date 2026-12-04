@@ -8,7 +8,7 @@ import {
   options,
   type GitContext,
 } from "./git-context";
-import { withIndexLock } from "./git-index";
+import { conflictStatus, withIndexLock } from "./git-index";
 import { requireUtf8Names } from "./git-names";
 
 export async function clearMerge(context: GitContext) {
@@ -41,6 +41,9 @@ export async function gitMerge(context: GitContext, args: readonly string[]) {
   const head = await git.resolveRef({ ...context, ref: ours });
   const bases: string[] = await git.findMergeBase({ ...context, oids: [head, target.commit] });
   await requireUtf8Names(context, [target.commit].concat(bases));
+  // Native refuses any merge while the index has conflict stages, even one already up to date.
+  if ((await conflictStatus(context)).size)
+    throw new GitFailure("Merging is not possible because you have unmerged files.", 128);
   // Like native, a merge that is already up to date leaves the index alone and needs no lock.
   if (bases.includes(target.commit)) return;
   const merge = { parsed, target, ours, head };
