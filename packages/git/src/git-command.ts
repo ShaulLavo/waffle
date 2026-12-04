@@ -166,7 +166,7 @@ async function requireDirectoryOperand(context: GitContext, spec: string, path: 
 /**
  * Native `cmd_add`: an operand that matches nothing exits 128 before anything is staged, and an
  * ignored one is listed, the rest staged, and the command exits 1 once staging succeeded; a
- * staging failure after the list still exits 128.
+ * staging failure after the list still exits 128. `-u` takes only index entries.
  */
 async function addPaths(context: GitContext, specs: string[], update: boolean, force: boolean) {
   await requireSafeNames(context);
@@ -179,14 +179,16 @@ async function addPaths(context: GitContext, specs: string[], update: boolean, f
     refresh: false,
     statChanges: true,
   });
-  const ignored = force ? new Set<string>() : await ignoredUntracked(context, rows);
-  const refused: string[] = [];
-  for (const spec of specs) if (await ignoredOperand(context, spec, rows, ignored)) refused.push(spec);
-  const chosen = rows.filter(
-    ([filepath, head, , stage]) =>
-      !ignored.has(filepath) &&
-      selected(filepath, specs) &&
-      !(update && head === 0 && stage === 0),
+  const indexed = rows.filter(([, , , stage]) => stage !== 0);
+  // Without -u, native's directory scan also matches operands, but a file only HEAD has and
+  // the work tree lacks is in neither; with -u only the index matches.
+  const scanned = rows.filter(([, , work, stage]) => stage !== 0 || work !== 0);
+  await requireOperands(context, specs, update ? indexed : scanned, update);
+  const collect = !force && !update;
+  const ignored = collect ? await ignoredUntracked(context, rows) : new Set<string>();
+  const refused = collect ? await ignoredEntries(context, specs, rows, ignored) : [];
+  const chosen = (update ? indexed : rows).filter(
+    ([filepath]) => !ignored.has(filepath) && selected(filepath, specs),
   );
   // An unmerged path has no stage-0 entry to match, so adding it always resolves it.
   const unmerged = await conflictStatus(context);
@@ -208,6 +210,30 @@ async function addPaths(context: GitContext, specs: string[], update: boolean, f
   };
   await stagePaths(context, { tracked, created, removed }, beforeCreated);
   return refused.length ? 1 : 0;
+}
+
+/**
+ * Native `cmd_add`'s operand checks. First, in order, an operand that nothing matches and that
+ * does not exist dies. Then, with `-u`, `report_path_error` prints an error for each operand no
+ * index entry matches, existing or not, and the command exits 128 before writing the index.
+ */
+async function requireOperands(
+  context: GitContext,
+  specs: readonly string[],
+  matches: readonly git.StatusRow[],
+  update: boolean,
+) {
+  const unmatched = specs.filter(
+    (spec) => spec !== "." && !matches.some(([path]) => selected(path, [spec])),
+  );
+  for (const spec of unmatched)
+    if (!(await entry(context, spec)))
+      throw new GitFailure(`pathspec '${spec}' did not match any files`);
+  if (!update || unmatched.length === 0) return;
+  const errors = unmatched.map(
+    (spec) => `error: pathspec '${spec}' did not match any file(s) known to git\n`,
+  );
+  throw new GitFailure(errors.join(""), 128, true);
 }
 
 /** Native `add_files`' list of ignored operands, printed before it stages the others. */
@@ -249,28 +275,55 @@ async function ignoredUntracked(context: GitContext, rows: git.StatusRow[]) {
 }
 
 /**
- * Whether an operand names only ignored paths; one that names nothing exits 128. Native lists an
- * ignored operand only when the path exists (`file_exists` in `cmd_add`), so a missing one fails
- * the whole command before anything is staged, even when an ignore rule matches it.
+ * The ignored paths native `fill_directory` collects for the operands, each once: the
+ * shallowest excluded directory at or above an operand, even one holding tracked files, else
+ * the operand itself when it is an untracked ignored file. `listIgnored` sorts them.
  */
-async function ignoredOperand(
+async function ignoredEntries(
   context: GitContext,
-  spec: string,
-  rows: git.StatusRow[],
+  specs: readonly string[],
+  rows: readonly git.StatusRow[],
   ignored: ReadonlySet<string>,
 ) {
-  if (ignored.has(spec)) return true;
-  if (spec === "." || rows.some(([path]) => selected(path, [spec]))) return false;
-  if ((await present(context, spec)) && (await git.isIgnored({ ...context, filepath: spec })))
-    return true;
-  throw new GitFailure(`pathspec '${spec}' did not match any files`);
+  const found = new Set<string>();
+  for (const spec of specs) {
+    const path = await ignoredEntry(context, spec, rows, ignored);
+    if (path !== undefined) found.add(path);
+  }
+  return Array.from(found);
 }
 
-async function present(context: GitContext, spec: string) {
-  return context.fs.promises.lstat(`${context.dir}/${spec}`).then(
-    () => true,
-    () => false,
-  );
+/** The scan leaves out untracked ignored files, so a file among its rows is not one. */
+async function ignoredEntry(
+  context: GitContext,
+  spec: string,
+  rows: readonly git.StatusRow[],
+  ignored: ReadonlySet<string>,
+) {
+  if (spec === ".") return undefined;
+  const parts = spec.split("/");
+  for (let end = 1; end <= parts.length; end++) {
+    const path = parts.slice(0, end).join("/");
+    if (await ignoredDirectory(context, path)) return path;
+  }
+  if (ignored.has(spec)) return spec;
+  if (rows.some(([path]) => path === spec)) return undefined;
+  const found = await entry(context, spec);
+  if (found && (await git.isIgnored({ ...context, filepath: spec }))) return spec;
+  return undefined;
+}
+
+/** A directory is checked with a trailing '/', so a directory-only pattern such as `d/` applies. */
+async function ignoredDirectory(context: GitContext, path: string) {
+  const stats = await entry(context, path);
+  if (!stats || (stats.mode & 0o170000) !== 0o040000) return false;
+  return git.isIgnored({ ...context, filepath: `${path}/` });
+}
+
+/** The work-tree entry at a repository path, as native `file_exists` sees it, or undefined. */
+function entry(context: GitContext, path: string) {
+  const full = `${context.dir === "/" ? "" : context.dir}/${path}`;
+  return context.fs.promises.lstat(full).catch(() => undefined);
 }
 
 async function gitStatus(context: GitContext, args: readonly string[]) {

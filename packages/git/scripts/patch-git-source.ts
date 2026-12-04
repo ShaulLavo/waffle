@@ -833,14 +833,107 @@ exports.packIndexObjects = packIndexObjects;`,
               dir,
               filepath,
             });`,
+    //
+    // It also asked about a directory by its bare name, so a directory-only pattern never
+    // matched it: with a root `/cache/**` and `!allowed/` in `cache/.gitignore`, the walk pruned
+    // `cache/allowed`, which native's `treat_directory` keeps, as it tests `allowed/`.
     patched: `            const isIgnored = await GitIgnoreManager.isIgnored({
               fs,
               dir,
               // Waffle: the resolved gitdir, which a .git file may name.
               gitdir: updatedGitdir,
-              filepath,
+              // Waffle: a directory with its '/', as native tests it.
+              filepath: (await workdir.type()) === 'tree' ? filepath + '/' : filepath,
             });`,
     core: true,
+  },
+  {
+    // The parent check asked `ignore` about `d`, which a directory pattern such as `d/` never
+    // matches, so `!x` in `d/.gitignore` re-included `d/x` although `d/` excludes `d`. And
+    // each .gitignore was asked about the parent alone, so a deeper file could not re-include a
+    // directory a higher one excludes: `!s/` in `e/.gitignore` against a root `s/`. Native
+    // `prep_exclude` tests each leading directory as a directory against every exclude file
+    // above it, the deepest first, and stops at an excluded one.
+    pristine: `    // Find all the .gitignore files that could affect this file
+    const pairs = [
+      {
+        gitignore: join(dir, '.gitignore'),
+        filepath,
+      },
+    ];
+    const pieces = filepath.split('/').filter(Boolean);
+    for (let i = 1; i < pieces.length; i++) {
+      const folder = pieces.slice(0, i).join('/');
+      const file = pieces.slice(i).join('/');
+      pairs.push({
+        gitignore: join(dir, folder, '.gitignore'),
+        filepath: file,
+      });
+    }
+    let ignoredStatus = false;
+    for (const [index, p] of pairs.entries()) {
+      const file = await fs.read(p.gitignore, 'utf8');
+      const ign = ignore();
+      // The patterns in .git/info/exclude are relative to the working directory,
+      // so only the first pair, which holds the full filepath, can use them.
+      if (index === 0) ign.add(excludes);
+      ign.add(file);
+      // If the parent directory is excluded, we are done.
+      // "It is not possible to re-include a file if a parent directory of that file is excluded. Git doesn’t list excluded directories for performance reasons, so any patterns on contained files have no effect, no matter where they are defined."
+      // source: https://git-scm.com/docs/gitignore
+      const parentdir = dirname(p.filepath);
+      if (parentdir !== '.' && ign.ignores(parentdir)) return true
+      // If the file is currently ignored, test for UNignoring.
+      if (ignoredStatus) {
+        ignoredStatus = !ign.test(p.filepath).unignored;
+      } else {
+        ignoredStatus = ign.test(p.filepath).ignored;
+      }
+    }
+    return ignoredStatus`,
+    patched: `    // Waffle: native's layered check (dir.c). Each leading directory is tested as a directory,
+    // then the path itself; an excluded directory excludes everything under it. A path is
+    // tested against the .gitignore files above it, the deepest first, and the first file
+    // with a matching pattern decides; .git/info/exclude ranks below every .gitignore. Names
+    // match in any case only with core.ignoreCase, which the command parsed; native's default
+    // is false, where \`ignore\`'s is true.
+    const ignorecase = fs._original_unwrapped_fs?.waffleCommand?.ignoreCase === true;
+    const pieces = filepath.split('/').filter(Boolean);
+    const layers = [];
+    for (let i = 0; i < pieces.length; i++) {
+      const folder = pieces.slice(0, i).join('/');
+      const ign = ignore({ ignorecase });
+      if (i === 0) ign.add(excludes);
+      ign.add(await fs.read(join(dir, folder, '.gitignore'), 'utf8'));
+      layers.unshift({ ign, folder });
+      const leaf = i === pieces.length - 1 && !filepath.endsWith('/');
+      const path = pieces.slice(0, i + 1).join('/') + (leaf ? '' : '/');
+      if (excludedByLayers(layers, path)) return true
+    }
+    return false`,
+  },
+  {
+    // A directory now comes with its trailing '/', which upstream's `basename` reads as an empty
+    // name, so a nested `.git` directory was no longer skipped.
+    pristine: `    if (basename(filepath) === '.git') return true`,
+    patched: `    // Waffle: a directory's name without its trailing '/'.
+    if (basename(filepath.replace(/\\/$/, '')) === '.git') return true`,
+  },
+  {
+    pristine: `class GitIgnoreManager {`,
+    patched: `// Waffle: native last_matching_pattern_from_lists for one path: the deepest file whose last
+// matching pattern is found decides. \`_testOne\` is \`ignore\`'s test of the path alone,
+// without the parent directories that \`test\` checks in the same file first.
+const excludedByLayers = (layers, path) => {
+  for (const { ign, folder } of layers) {
+    const result = ign._testOne(folder ? path.slice(folder.length + 1) : path, true);
+    if (result.ignored) return true
+    if (result.unignored) return false
+  }
+  return false
+};
+
+class GitIgnoreManager {`,
   },
   {
     // Writing a config section did not escape its subsection, so a branch named `a"b` wrote
