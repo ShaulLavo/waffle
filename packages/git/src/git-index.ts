@@ -147,8 +147,9 @@ const STAGE_FILES = 16;
 const STAGE_BYTES = 4 << 20;
 
 /**
- * Stage `added` from the work tree and remove `removed` from the index in one index write, as
- * native `add` does: every file is read and stored before the index changes, so a file that
+ * Stage `tracked`, then `created`, from the work tree and remove `removed` from the index in one
+ * index write, as native `add` does: every file is read and stored before the index changes, and
+ * the tracked files before `add_files` reports anything, so a file that
  * cannot be read fails the command with the index unchanged. Upstream's `add` and `remove`
  * each read and rewrite the whole index, and its `add` reads every file at once. A removal
  * deletes only that exact entry: upstream's `delete` of a path with no entry removes every
@@ -156,18 +157,30 @@ const STAGE_BYTES = 4 << 20;
  */
 export async function stagePaths(
   context: GitContext,
-  added: readonly string[],
-  removed: readonly string[],
+  { tracked, created, removed }: StagedPaths,
+  /** Runs once the tracked files are stored, before any new file is read. */
+  beforeCreated: () => Promise<void>,
 ) {
+  if (!tracked.length && !created.length && !removed.length) return beforeCreated();
   const files = new FileSystem(context.fs);
   const autocrlf = await git.getConfig({ ...context, path: "core.autocrlf" });
   await GitIndexManager.acquire(
     { fs: files, gitdir: context.gitdir, cache: context.cache },
     async (index) => {
-      for (const blob of await storeBlobs(context, files, added, autocrlf)) index.insert(blob);
+      const stored = await storeBlobs(context, files, tracked, autocrlf);
+      await beforeCreated();
+      for (const blob of stored.concat(await storeBlobs(context, files, created, autocrlf)))
+        index.insert(blob);
       for (const filepath of removed) if (index.has({ filepath })) index.delete({ filepath });
     },
   );
+}
+
+/** What `add` stages: changed tracked files, then new ones, and the paths it removes. */
+interface StagedPaths {
+  readonly tracked: readonly string[];
+  readonly created: readonly string[];
+  readonly removed: readonly string[];
 }
 
 interface StoredBlob {

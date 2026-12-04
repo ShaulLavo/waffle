@@ -1130,11 +1130,15 @@ const racyHunks: SourceHunk[] = [
  * Native `write_loose_object` (`odb/source-loose.c`, Git v2.56.0) writes a temporary file beside
  * the object and renames it into place with `finalize_object_file` (`object-file.c`). Upstream
  * wrote the object's own path, so a write cut short, by ENOSPC or a crash, left a truncated
- * object that every later write took as present. Like native `create_tmpfile`, the temporary
- * name is created exclusively and another is tried when it is taken, so a file of that name that
- * another process made is never written or removed. The file is held in the command's
- * `heldFiles` from its create until its rename, so the CLI removes it on a signal: Waffle has no
- * `git prune` to collect a stranded one. `writeBlob` passes its cache down for that set.
+ * object that every later write took as present. Like native `create_tmpfile`
+ * (`git_mkstemps_mode`, `wrapper.c`), the temporary name is created empty and exclusively, and
+ * another is tried when it is taken, up to 16384 names, so a file another process made is never
+ * written or removed. Only then is the object written into it. A failed write or rename removes
+ * the file and reports its own error, as native `unlink_or_warn` keeps it; Waffle drops the
+ * removal's error where native prints a warning. The file is in the command's `heldFiles` from
+ * its create until the rename returns, so the CLI removes it on a signal. Native leaves a
+ * temporary object behind on a signal for `git gc` to collect; Waffle has no `git prune`.
+ * `writeBlob` passes its cache down for that set.
  */
 const looseObjectHunks: SourceHunk[] = [
   {
@@ -1148,45 +1152,49 @@ const looseObjectHunks: SourceHunk[] = [
   // Waffle: write an exclusive temporary file and rename it into place, as native
   // finalize_object_file does, so the object's path never holds a partial write.
   const promises = fs._original_unwrapped_fs.promises ?? fs._original_unwrapped_fs;
-  const temporary = await writeTemporaryObject(fs, dirname(filepath), object, cache);
+  const temporary = await createTemporaryObject(fs, dirname(filepath), cache);
   try {
+    await promises.writeFile(temporary, object);
     await promises.rename(temporary, filepath);
   } catch (error) {
-    await fs.rm(temporary);
+    // The write's own error is the one to report, whatever the removal meets.
+    await promises.unlink(temporary).catch(() => {});
     throw error
   } finally {
     cache?.heldFiles?.delete(temporary);
   }
 }
 
-// Waffle: native create_tmpfile opens a new name exclusively and tries another when the name is
-// taken, so it never writes or removes a file it did not create.
-async function writeTemporaryObject(fs, directory, object, cache) {
-  for (let attempt = 1; ; attempt++) {
+// Waffle: native git_mkstemps_mode creates a new name exclusively, trying up to TMP_MAX (16384)
+// names, so it never writes or removes a file it did not create.
+async function createTemporaryObject(fs, directory, cache) {
+  for (let attempt = 0; attempt < 16384; attempt++) {
     const temporary = \`\${directory}/tmp_obj_\${Math.random().toString(36).slice(2)}\`;
-    try {
-      await createExclusive(fs, directory, temporary, object);
-      cache?.heldFiles?.add(temporary);
-      return temporary
-    } catch (error) {
-      if (error?.code === 'EEXIST' && attempt < 100) continue
-      // Only a create that succeeded leaves a file, and that file is this command's.
-      if (error?.code !== 'EEXIST') await fs.rm(temporary);
-      throw error
-    }
+    if (!(await createExclusive(fs, directory, temporary))) continue
+    cache?.heldFiles?.add(temporary);
+    return temporary
   }
+  throw new Error('unable to create temporary file: File exists')
 }
 
-// Waffle: create the object's fan-out directory only when the create finds it missing.
-async function createExclusive(fs, directory, temporary, object) {
+// Waffle: create an empty file only if the name is free, and the object's fan-out directory
+// only when the create finds it missing. False when another file has the name.
+async function createExclusive(fs, directory, temporary) {
   const promises = fs._original_unwrapped_fs.promises ?? fs._original_unwrapped_fs;
+  const create = () => promises.writeFile(temporary, new Uint8Array(), { flag: 'wx' }).then(
+    () => true,
+    error => {
+      if (error?.code === 'EEXIST') return false
+      throw error
+    },
+  );
   try {
-    await promises.writeFile(temporary, object, { flag: 'wx' });
+    return await create()
   } catch (error) {
     if (error?.code !== 'ENOENT') throw error
-    await fs.mkdir(directory);
-    await promises.writeFile(temporary, object, { flag: 'wx' });
   }
+  await fs.mkdir(directory);
+  return create()
 }`,
   },
   {

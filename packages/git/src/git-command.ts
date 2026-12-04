@@ -132,10 +132,27 @@ async function gitAdd(context: GitContext, args: readonly string[]) {
   for (const path of paths) {
     const spec = await pathspec(context, path);
     await requireNoLeadingSymlink(context, spec, path);
+    await requireDirectoryOperand(context, spec, path);
     specs.push(spec);
   }
   const force = flags.has("-f") || flags.has("--force");
   return withIndexLock(context, () => addPaths(context, specs, update, force));
+}
+
+/**
+ * Native matches an operand that ends in `/` only as a directory: a work-tree directory, or one
+ * the index has entries under. Any other such operand matches nothing and exits 128 before
+ * anything is staged, and a symbolic link is one the operand reaches beyond.
+ */
+async function requireDirectoryOperand(context: GitContext, spec: string, path: string) {
+  if (!path.endsWith("/") || spec === ".") return;
+  const stats = await context.fs.promises.lstat(`${context.dir}/${spec}`).catch(() => undefined);
+  if (stats?.isDirectory()) return;
+  if (stats?.isSymbolicLink())
+    throw new GitFailure(`pathspec '${path}' is beyond a symbolic link`);
+  const prefix = `${spec}/`;
+  if ((await git.listFiles(context)).some((file) => file.startsWith(prefix))) return;
+  throw new GitFailure(`pathspec '${path}' did not match any files`);
 }
 
 /**
@@ -156,14 +173,17 @@ async function addPaths(context: GitContext, specs: string[], update: boolean, f
       selected(filepath, specs) &&
       !(update && head === 0 && stage === 0),
   );
-  // Native `add_files_to_cache` stores changed tracked files before `add_files` adds new ones.
-  const changed = chosen.filter(([, , work, stage]) => work !== 0 && stage !== 0);
-  const created = chosen.filter(([, , work, stage]) => work !== 0 && stage === 0);
-  const added = changed.concat(created).map(([filepath]) => filepath);
+  // Native `add_files_to_cache` stores changed tracked files before `add_files` lists the
+  // ignored operands and adds new files; each phase goes in full-path byte order.
+  const paths = (rows: git.StatusRow[]) => rows.map(([filepath]) => filepath).sort(byteOrder);
+  const tracked = paths(chosen.filter(([, , work, stage]) => work !== 0 && stage !== 0));
+  const created = paths(chosen.filter(([, , work, stage]) => work !== 0 && stage === 0));
   const removed = chosen.filter(([, , work]) => work === 0).map(([filepath]) => filepath);
-  if (refused.length) await listIgnored(context, refused);
-  requireNewPaths(context, added);
-  if (added.length || removed.length) await stagePaths(context, added, removed);
+  requireNewPaths(context, tracked.concat(created));
+  const listRefused = async () => {
+    if (refused.length) await listIgnored(context, refused);
+  };
+  await stagePaths(context, { tracked, created, removed }, listRefused);
   return refused.length ? 1 : 0;
 }
 
