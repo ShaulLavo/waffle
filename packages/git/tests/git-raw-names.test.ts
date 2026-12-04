@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import {
+  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -10,12 +11,13 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { test } from "node:test";
 import * as git from "isomorphic-git";
 import { createRuntime, type Runtime } from "@waffle-os/runtime";
 import { runGit } from "../src/git-command.ts";
 import { gitFilesystem, NOT_UTF8 } from "../src/git-filesystem.ts";
+import { nodeGitFilesystem } from "../src/node-filesystem.ts";
 import { captureGit } from "./helpers/git-output.ts";
 
 const environment = {
@@ -622,6 +624,89 @@ test("a native branch with a literal U+FFFD, a leading BOM and plain names check
     });
     assert.deepEqual(nativeTree(native, "incoming"), names.map(hex).toSorted());
     assert.equal(native(["rev-list", "--count", "incoming"]).toString(), "3\n");
+    native(["fsck", "--strict"]);
+  });
+});
+
+/** Every file below a host directory, keyed by its raw name bytes, with its bytes. */
+function hostSnapshot(directory: Buffer, result = new Map<string, string>()) {
+  for (const name of readdirSync(directory, { encoding: "buffer" })) {
+    const path = Buffer.concat([directory, Buffer.from("/"), name]);
+    if (lstatSync(path).isDirectory()) hostSnapshot(path, result);
+    else result.set(path.toString("hex"), readFileSync(path).toString("hex"));
+  }
+  return result;
+}
+
+/** Run the host CLI's backend in process, and the bundled CLI on Bun, on two copies. */
+function hostRuns(host: string) {
+  return [
+    async (argv: readonly string[]) =>
+      captureGit((invocation) => runGit(nodeGitFilesystem, invocation), {
+        argv,
+        cwd: host,
+        env: environment,
+      }),
+    async (argv: readonly string[]) => {
+      const cli = resolve(import.meta.dirname, "../dist/git-cli.js");
+      const result = spawnSync("bun", [cli].concat(argv), {
+        cwd: host,
+        env: { ...environment, PATH: process.env.PATH ?? "/usr/bin:/bin" },
+        encoding: "utf8",
+      });
+      if (result.error) throw result.error;
+      return { status: result.status, stdout: result.stdout, stderr: result.stderr };
+    },
+  ];
+}
+
+test("the host CLI refuses a raw worktree name instead of staging a U+FFFD twin", async () => {
+  // Each recipe writes its files into a native repository and lists the commands to run.
+  const recipes = [
+    {
+      write(host: string) {
+        writeHostRaw(host, Uint8Array.of(0x61, 0xff), "raw\n");
+        writeFileSync(join(host, "a\uFFFD"), "replacement\n");
+      },
+      shown: "a\\xff",
+      commands: [["add", "-A"], ["status", "--porcelain"], ["add", "."]],
+    },
+    {
+      write(host: string) {
+        mkdirSync(join(host, "sub"));
+        writeHostRaw(join(host, "sub"), Uint8Array.of(0x62, 0xc3, 0x28), "nested\n");
+      },
+      shown: "sub/b\\xc3(",
+      commands: [["add", "sub"], ["add", "-A"]],
+    },
+  ];
+  for (const recipe of recipes)
+    await withNativeRepository(async (host, native) => {
+      commitBase(host, native);
+      recipe.write(host);
+      const before = hostSnapshot(Buffer.from(host));
+      for (const [index, run] of hostRuns(host).entries())
+        for (const argv of recipe.commands) {
+          const label = `${index ? "bundled" : "backend"}: git ${argv.join(" ")}`;
+          const result = await run(argv);
+          assert.equal(result.stderr, notUtf8(`${host}/${recipe.shown}`), label);
+          assert.equal(result.status, 128, label);
+          assert.deepEqual(hostSnapshot(Buffer.from(host)), before, label);
+        }
+    });
+});
+
+test("the host CLI stages literal U+FFFD and BOM names under their own bytes", async () => {
+  await withNativeRepository(async (host, native) => {
+    commitBase(host, native);
+    mkdirSync(join(host, "sub"));
+    const names = ["\uFFFD", "\uFEFFname", "name", "sub/\uFFFD"];
+    for (const name of names) writeFileSync(join(host, name), `${name}\n`);
+    const [run] = hostRuns(host);
+    assert.equal((await run!(["add", "-A"])).status, 0);
+    assert.equal((await run!(["commit", "-m", "names"])).status, 0);
+    assert.deepEqual(nativeTree(native, "HEAD"), names.concat("base").map(hex).toSorted());
+    assert.equal(native(["status", "--porcelain"]).toString(), "");
     native(["fsck", "--strict"]);
   });
 });

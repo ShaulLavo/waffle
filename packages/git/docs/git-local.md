@@ -47,7 +47,7 @@ Waffle's high-level filesystem API exposes regular files and directories, withou
 
 ## The `git` program
 
-`waffle-git/program` installs `/usr/bin/git` as an interpreter script: `#!/bin/bun` followed by `dist/git-cli.js`. Waffle's shebang admission runs it with the JavaScript interpreter already registered on the caller's Runtime (bun-wasm's `/bin/bun`), so shells, `Bun.spawn("git")` and any other process reach it on `PATH`. The CLI calls the same `runGit` backend with process argv, cwd, env and stdio, and uses the interpreter's `node:fs`, which is the shared Waffle filesystem. It registers no executable, adapter or worker of its own.
+`waffle-git/program` installs `/usr/bin/git` as an interpreter script: `#!/bin/bun` followed by `dist/git-cli.js`. Waffle's shebang admission runs it with the JavaScript interpreter already registered on the caller's Runtime (bun-wasm's `/bin/bun`), so shells, `Bun.spawn("git")` and any other process reach it on `PATH`. The CLI calls the same `runGit` backend with process argv, cwd, env and stdio, and uses the interpreter's `node:fs`, which is the shared Waffle filesystem. `node:fs` decodes directory entries lossily, so the CLI reads them as bytes and refuses a name that is not valid UTF-8 with the same `EILSEQ` message and exit 128; otherwise `add -A` would fail to find a file named `a\xff` as `a�`, or silently stage only a real `a�` beside it. Command-line arguments reach the CLI already decoded by the interpreter, so a raw byte typed in a path argument still arrives as U+FFFD. It registers no executable, adapter or worker of its own.
 
 ```ts
 import { installGitProgram, GIT_CLI_URL } from "waffle-git/program";
