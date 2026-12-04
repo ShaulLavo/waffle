@@ -1114,11 +1114,17 @@ const mergingOverStash = then(stashWithStaged, (dir) =>
   nativeIn(dir)("merge", "-q", "--no-ff", "--no-commit", "ahead"),
 );
 
-/** `stashWithStaged`, then a directory at `n`, which the stash adds: empty, or holding a file. */
-function newPathDirectory(holding: boolean) {
-  return then(stashWithStaged, (dir) => {
-    mkdirSync(join(dir, "n"));
-    if (holding) writeFileSync(join(dir, "n/inside"), "inside\n");
+/**
+ * `setup`, then a directory at `n`, which the stash adds: empty, holding only empty directories,
+ * holding only an ignored file, or holding an untracked file.
+ */
+function newPathDirectory(holding: "nothing" | "directories" | "ignored" | "file", setup = stashWithStaged) {
+  return then(setup, (dir) => {
+    mkdirSync(join(dir, holding === "directories" ? "n/x/y" : "n"), { recursive: true });
+    if (holding === "file") writeFileSync(join(dir, "n/inside"), "inside\n");
+    if (holding !== "ignored") return;
+    writeFileSync(join(dir, "n/ignored"), "ignored\n");
+    writeFileSync(join(dir, ".git/info/exclude"), "ignored\n");
   });
 }
 
@@ -1154,12 +1160,29 @@ const applies: [string, (dir: string) => unknown, string[]][] = [
   ["staged work beside the stash", stagedBesideStash, ["stash", "apply", "--index"]],
   ["a resolved merge", mergingOverStash, ["stash", "apply", "--index"]],
   ["a resolved merge", mergingOverStash, ["stash", "apply"]],
-  ["an empty directory where the stash adds a file", newPathDirectory(false), ["stash", "pop", "--index"]],
-  ["an empty directory where the stash adds a file", newPathDirectory(false), ["stash", "pop"]],
-  ["a directory of untracked files where the stash adds a file", newPathDirectory(true), ["stash", "pop"]],
+  ["an empty directory where the stash adds a file", newPathDirectory("nothing"), ["stash", "pop", "--index"]],
+  ["an empty directory where the stash adds a file", newPathDirectory("nothing"), ["stash", "pop"]],
+  ["a tree of empty directories where the stash adds a file", newPathDirectory("directories"), ["stash", "pop"]],
+  [
+    "a tree of empty directories where the stash adds a file",
+    newPathDirectory("directories"),
+    ["stash", "pop", "--index"],
+  ],
+  ["a directory of ignored files where the stash adds a file", newPathDirectory("ignored"), ["stash", "pop"]],
+  [
+    "a directory of ignored files where a stash with untracked files adds a file",
+    newPathDirectory("ignored", stashWithUntracked),
+    ["stash", "pop", "--index"],
+  ],
+  ["a directory of untracked files where the stash adds a file", newPathDirectory("file"), ["stash", "pop"]],
+  [
+    "a directory of untracked files where a stash with untracked files adds a file",
+    newPathDirectory("file", stashWithUntracked),
+    ["stash", "pop", "--index"],
+  ],
   [
     "a directory of untracked files and a local change",
-    then(newPathDirectory(true), (dir) => writeFileSync(join(dir, "u"), "u local\n")),
+    then(newPathDirectory("file"), (dir) => writeFileSync(join(dir, "u"), "u local\n")),
     ["stash", "apply", "--index"],
   ],
 ];

@@ -126,7 +126,7 @@ export async function readTodo(context: GitContext) {
 }
 
 /** Native `remove_dir_recursively`. */
-async function removeTree(fs: GitContext["fs"], path: string): Promise<void> {
+export async function removeTree(fs: GitContext["fs"], path: string): Promise<void> {
   const stats = await fs.promises.lstat(path).catch(() => undefined);
   if (!stats) return;
   if (!stats.isDirectory()) return void (await fs.promises.unlink(path));

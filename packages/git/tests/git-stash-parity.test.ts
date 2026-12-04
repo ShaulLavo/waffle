@@ -767,6 +767,16 @@ const cases: Record<string, Case> = {
     },
     argv: ["stash", "push"],
   },
+  "stash push without -u saves a staged new file whose directory is now an untracked file": {
+    setup(git, dir) {
+      base(git, dir);
+      write(dir, "d/x", "x\n");
+      git("add", "d/x");
+      rmSync(join(dir, "d"), { recursive: true });
+      write(dir, "d", "untracked\n");
+    },
+    argv: ["stash", "push"],
+  },
   "stash pop --index restores a staged change of mode alone": {
     setup(git, dir) {
       base(git, dir);
@@ -855,6 +865,16 @@ function stagedDirectoryForUntrackedFile(git: Native, dir: string) {
   git("stash", "-q", "-u");
 }
 
+/** A new `d` staged, then replaced by an empty directory, and `f` edited. */
+function stagedFileToEmptyDirectory(git: Native, dir: string) {
+  base(git, dir);
+  write(dir, "d", "d\n");
+  git("add", "d");
+  rmSync(join(dir, "d"));
+  mkdirSync(join(dir, "d"));
+  write(dir, "f", "edited\n");
+}
+
 /** `setup`, then stashed by native Git. */
 function stashed(setup: (git: Native, dir: string) => void) {
   return (git: Native, dir: string) => {
@@ -877,6 +897,7 @@ for (const [name, setup, argv] of [
   ["a file replaced by an empty directory", emptyDirectoryForFile, ["stash", "push"]],
   ["a file replaced by a directory of ignored files", ignoredDirectoryForFile, ["stash", "push"]],
   ["a staged directory replaced by an untracked file", stagedDirectoryForUntrackedFile, ["stash", "pop", "--index"]],
+  ["a staged new file replaced by an empty directory", stagedFileToEmptyDirectory, ["stash", "push"]],
 ] as const)
   test(`git ${argv.join(" ")} of ${name} is refused before anything changes`, async () => {
     const dir = mkdtempSync(join(tmpdir(), "waffle-git-stash-parity-"));
