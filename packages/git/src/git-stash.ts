@@ -12,8 +12,10 @@ import {
   text,
   type GitContext,
 } from "./git-context";
+import { trustsExecutableBit } from "./git-convert";
 import { withIndexLock } from "./git-index";
 import { requireNewPaths, requireSafeNames } from "./git-names";
+import { checkoutWorktree, removeEmptiedDirectories } from "./git-worktree";
 
 export async function gitStash(context: GitContext, args: readonly string[]) {
   const parsed = options(
@@ -95,10 +97,10 @@ async function push(context: GitContext, parsed: ReturnType<typeof options>) {
   await requireSafeNames(context);
   // Upstream's scan writes refreshed stats to the index; the push may still refuse a new path.
   const rows = await git.statusMatrix({ ...context, refresh: false });
-  const untracked =
-    parsed.flags.has("-u") || parsed.flags.has("--include-untracked")
-      ? rows.filter(([, head, , stage]) => head === 0 && stage === 0).map(([path]) => path)
-      : [];
+  const includeUntracked = parsed.flags.has("-u") || parsed.flags.has("--include-untracked");
+  const untracked = includeUntracked
+    ? rows.filter(([, head, , stage]) => head === 0 && stage === 0).map(([path]) => path)
+    : [];
   // Native `stash push -u` skips a reserved name and then deletes it with the other untracked
   // files, so the stash loses it. Refuse instead, before saving anything.
   requireNewPaths(context, untracked);
@@ -117,10 +119,11 @@ async function push(context: GitContext, parsed: ReturnType<typeof options>) {
     : `WIP on ${branch}: ${head.slice(0, 7)} ${subject}`;
   // The snapshot only reads `.git/index`, so a failed push leaves it, and every entry's racy
   // window, exactly as it was.
-  const oid = await snapshot(context, head, tracked, untracked, label);
+  const oid = await snapshot(context, head, tracked, includeUntracked ? untracked : undefined, label);
   await saveEntry(context, oid, label);
-  await git.checkout({ ...context, ref: head, noUpdateHead: true, force: true });
+  await checkoutWorktree(context, { ref: head, noUpdateHead: true, force: true });
   for (const path of untracked) await context.fs.promises.unlink(`${context.dir}/${path}`);
+  await removeEmptiedDirectories(context, untracked);
 }
 
 /**
@@ -134,7 +137,8 @@ async function snapshot(
   context: GitContext,
   head: string,
   tracked: git.StatusRow[],
-  untracked: string[],
+  /** The untracked files to save, with `-u`; even none give the stash its third parent. */
+  untracked: readonly string[] | undefined,
   message: string,
 ) {
   const author = await identity(context, "AUTHOR");
@@ -143,17 +147,21 @@ async function snapshot(
     git.commit({ ...context, parent, tree, message, author, committer, noUpdateBranch: true });
   const staged = await indexEntries(context);
   const index = await commit([head], await writeTree(context, staged), "index on stash base");
-  const autocrlf = await git.getConfig({ ...context, path: "core.autocrlf" });
   const work = new Map(staged);
-  for (const [filepath, , status] of tracked) {
-    if (status === 0) work.delete(filepath);
-    else work.set(filepath, await worktreeBlob(context, filepath, autocrlf));
+  for (const [filepath, inHead, status, stage] of tracked) {
+    // Native lists the work tree's changes with `diff-index HEAD` and stores only those
+    // (builtin/stash.c stash_working_tree), so a file the index and work tree keep as HEAD has
+    // it keeps its staged blob and is not converted again. `diff-index` also skips a path missing
+    // from both HEAD and the work tree, so a staged new file deleted since keeps its staged blob.
+    if (status === 0 && inHead !== 0) work.delete(filepath);
+    else if (status !== 0 && !(await untouched(context, filepath, [inHead, status, stage], staged)))
+      work.set(filepath, await worktreeBlob(context, filepath, staged.get(filepath)));
   }
   const parent = [head, index];
-  if (untracked.length) {
+  if (untracked) {
     const files = new Map<string, TreeFile>();
     for (const filepath of untracked)
-      files.set(filepath, await worktreeBlob(context, filepath, autocrlf));
+      files.set(filepath, await worktreeBlob(context, filepath, undefined));
     parent.push(await commit([], await writeTree(context, files), "untracked files on stash base"));
   }
   return commit(parent, await writeTree(context, work), message);
@@ -181,9 +189,46 @@ async function indexEntries(context: GitContext) {
   return entries;
 }
 
-/** Store a work-tree file as native `git add` would: its bytes with `core.autocrlf` applied,
- * and the mode upstream's `normalizeMode` gives its stats, or a symbolic link's target. */
-async function worktreeBlob(context: GitContext, filepath: string, autocrlf: unknown) {
+/** Whether the index and the work tree both hold HEAD's content and mode for a path. */
+async function untouched(
+  context: GitContext,
+  filepath: string,
+  [head, work, stage]: readonly number[],
+  staged: ReadonlyMap<string, TreeFile>,
+) {
+  if (head !== 1 || work !== 1 || stage !== 1) return false;
+  const stats = await context.fs.promises.lstat(`${context.dir}/${filepath}`);
+  const entry = staged.get(filepath);
+  return entry?.mode === worktreeMode(context, stats, entry);
+}
+
+/**
+ * A work-tree entry's index mode, as native `ce_mode_from_stat` gives it: a link, or a file
+ * executable when its owner may execute it (`ce_permissions`). With `core.fileMode` false, a
+ * file keeps the mode of the regular file it replaces in the index, else it is 100644, so a
+ * chmod alone is no change.
+ */
+function worktreeMode(
+  context: GitContext,
+  stats: { isSymbolicLink(): boolean; mode: number },
+  staged: TreeFile | undefined,
+) {
+  if (stats.isSymbolicLink()) return 0o120000;
+  if (!trustsExecutableBit(context.fs)) return regular(staged) ? staged.mode : 0o100644;
+  return stats.mode & 0o100 ? 0o100755 : 0o100644;
+}
+
+function regular(file: TreeFile | undefined): file is TreeFile {
+  return file?.mode === 0o100644 || file?.mode === 0o100755;
+}
+
+/** Store a work-tree file as native `git add` would: its converted bytes and its index mode (see
+ * `worktreeMode`), or a symbolic link's target. */
+async function worktreeBlob(
+  context: GitContext,
+  filepath: string,
+  staged: TreeFile | undefined,
+) {
   const path = `${context.dir}/${filepath}`;
   const stats = await context.fs.promises.lstat(path);
   const files = new FileSystem(context.fs);
@@ -194,9 +239,11 @@ async function worktreeBlob(context: GitContext, filepath: string, autocrlf: unk
     if (!blob) throw new git.Errors.NotFoundError(filepath);
     return { mode: 0o120000, oid: await git.writeBlob({ ...context, blob }) };
   }
-  const blob = await files.read(path, { autocrlf });
+  // The `autocrlf` key marks a work-tree read, which the command's filesystem converts. The blob
+  // is stored, so `core.safecrlf` applies, as for native stash's `update-index`.
+  const blob = await files.read(path, { autocrlf: undefined, waffleWrite: true });
   if (!(blob instanceof Uint8Array)) throw new git.Errors.NotFoundError(filepath);
-  const mode = stats.mode & 0o111 ? 0o100755 : 0o100644;
+  const mode = worktreeMode(context, stats, staged);
   return { mode, oid: await git.writeBlob({ ...context, blob }) };
 }
 
@@ -255,7 +302,7 @@ async function apply(context: GitContext, oid: string, restoreIndex: boolean) {
       throw new GitFailure(`untracked file '${path}' would be overwritten`, 1);
   }
   await git.checkout({ ...context, ref: oid, noUpdateHead: true, dryRun: true });
-  await git.checkout({ ...context, ref: oid, noUpdateHead: true });
+  await checkoutWorktree(context, { ref: oid, noUpdateHead: true });
   const ref = restoreIndex ? index : base;
   const paths = new Set(
     (await git.listFiles(context)).concat(await git.listFiles({ ...context, ref })),

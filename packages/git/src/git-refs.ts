@@ -483,7 +483,7 @@ export async function trackingRefs(context: GitContext, name: string) {
   const branch = `refs/heads/${name}`;
   if (!isRefName(branch)) return [];
   const found: { remote: string; ref: string; oid: string }[] = [];
-  for (const remote of (await remotes(context)).keys()) {
+  for (const remote of (await remoteConfig(context)).remotes.keys()) {
     // Native `query_refspecs` takes the first refspec that maps the branch.
     const ref = await remoteTracking(context, remote, branch);
     const oid = ref && (await exactRef(context, ref));
@@ -558,50 +558,119 @@ function refspecName(name: string, pattern: boolean) {
  * any branch's upstream: an invalid one ends the command.
  */
 export async function checkFetchRefspecs(context: GitContext) {
-  await remotes(context);
+  await remoteConfig(context);
 }
 
 async function fetchRefspecs(context: GitContext, remote: string) {
-  return (await remotes(context)).get(remote) ?? [];
+  return (await remoteConfig(context)).remotes.get(remote) ?? [];
 }
 
-/** Each command's remotes, read once, so native's warnings print once. */
-const remoteConfigs = new WeakMap<object, Promise<ReadonlyMap<string, readonly Refspec[]>>>();
+/** What `branch.<name>.remote` and the first `branch.<name>.merge` say, as native reads them. */
+export async function branchUpstreamConfig(context: GitContext, name: string) {
+  return (await remoteConfig(context)).branches.get(name);
+}
 
-function remotes(context: GitContext) {
+interface RemoteConfig {
+  /** Each remote's fetch refspecs. */
+  readonly remotes: ReadonlyMap<string, readonly Refspec[]>;
+  readonly branches: ReadonlyMap<string, BranchConfig>;
+}
+
+interface BranchConfig {
+  /** The last `remote` value. */
+  remote?: string;
+  /** Every `merge` value, in order. */
+  readonly merges: string[];
+}
+
+/** Each command's remote config, read once, so native's warnings print once. */
+const remoteConfigs = new WeakMap<object, Promise<RemoteConfig>>();
+
+function remoteConfig(context: GitContext) {
   let read = remoteConfigs.get(context.cache);
-  if (!read) remoteConfigs.set(context.cache, (read = readRemotes(context)));
+  if (!read) remoteConfigs.set(context.cache, (read = readRemoteConfig(context)));
   return read;
 }
 
+/** Remote keys whose callback refuses a missing value (`config_error_nonbool`). */
+const REMOTE_STRINGS = new Set(
+  "url pushurl push fetch receivepack uploadpack proxy proxyauthmethod vcs".split(" "),
+);
+const TRANSPORT_OPTIONS = new Set(["serveroption", "negotiationrestrict", "negotiationinclude"]);
+const BRANCH_STRINGS = new Set(["remote", "pushremote", "merge"]);
+
 /**
- * Every remote and its fetch refspecs, in the order native `read_config` meets them in the config
- * file (`handle_config` in `remote.c`). A key under `[remote "<name>"]` or the older
- * `[remote.<name>]` names a remote; `[remote]` names none, and a name starting with `/` is
- * skipped with a warning. A `fetch` without a value, or a refspec native refuses, ends the
- * command at that line.
+ * The remotes and branches native `read_config` reads, in the order its callback `handle_config`
+ * (`remote.c`) meets them in the config file. A key under `[remote "<name>"]` or the older
+ * `[remote.<name>]` names a remote, and `[branch "<name>"]` a branch; a name starting with `/` is
+ * skipped with a warning. A string key without a value, an empty branch name, or a refspec native
+ * refuses ends the command at that line, whichever branch or remote it belongs to.
  */
-async function readRemotes(context: GitContext) {
-  const found = new Map<string, Refspec[]>();
+async function readRemoteConfig(context: GitContext): Promise<RemoteConfig> {
+  const remotes = new Map<string, Refspec[]>();
+  const branches = new Map<string, BranchConfig>();
   for (const entry of await configLines(context)) {
-    const name = remoteName(entry);
-    if (name === undefined || entry.name === null) continue;
-    const key = entry.name.toLowerCase();
-    if (name.startsWith("/")) {
-      const text = `warning: config remote shorthand cannot begin with '/': ${name}.${key}\n`;
-      await warn(context, text);
+    const key = configKey(entry);
+    if (key === undefined) continue;
+    const { line, value } = entry;
+    const string = typeof value === "string" ? value : undefined;
+    const nonbool = () => badConfigVariable(context, key, line, `missing value for '${key}'`);
+    const branch = keyParts(key, "branch");
+    if (branch !== undefined) {
+      if (branch.name === undefined) continue;
+      if (branch.name === "") await badConfigVariable(context, key, line);
+      const known = branches.get(branch.name) ?? { merges: [] };
+      branches.set(branch.name, known);
+      if (BRANCH_STRINGS.has(branch.subkey) && string === undefined) await nonbool();
+      if (branch.subkey === "remote") known.remote = string;
+      if (branch.subkey === "merge") known.merges.push(string!);
       continue;
     }
-    const specs = found.get(name) ?? [];
-    found.set(name, specs);
-    if (key !== "fetch") continue;
-    if (typeof entry.value !== "string") {
-      const key = `remote.${name}.fetch`;
-      await badConfigVariable(context, key, entry.line, `missing value for '${key}'`);
+    const url = keyParts(key, "url");
+    if (url?.name !== undefined && /^(push)?insteadof$/u.test(url.subkey) && string === undefined)
+      await nonbool();
+    const remote = keyParts(key, "remote");
+    if (remote === undefined) continue;
+    if (remote.name === undefined) {
+      if (remote.subkey === "pushdefault" && string === undefined) await nonbool();
+      continue;
     }
-    specs.push(parseRefspec(String(entry.value)));
+    if (remote.name.startsWith("/")) {
+      const text = `${remote.name}.${remote.subkey}`;
+      await warn(context, `warning: config remote shorthand cannot begin with '/': ${text}\n`);
+      continue;
+    }
+    const specs = remotes.get(remote.name) ?? [];
+    remotes.set(remote.name, specs);
+    const required = REMOTE_STRINGS.has(remote.subkey) || TRANSPORT_OPTIONS.has(remote.subkey);
+    if (required && string === undefined) await nonbool();
+    if (remote.subkey === "fetch") specs.push(parseRefspec(string!));
   }
-  return found;
+  return { remotes, branches };
+}
+
+/**
+ * The key native's config reader passes its callbacks: the section lowercased, a quoted
+ * subsection as written, and the variable name lowercased, so `[remote.Origin "West"]` holds
+ * `remote.origin.West.fetch`.
+ */
+function configKey({ section, subsection, name }: ConfigLine) {
+  if (section === null || name === null) return undefined;
+  const lower = section.toLowerCase();
+  const base = typeof subsection === "string" ? `${lower}.${subsection}` : lower;
+  return `${base}.${name.toLowerCase()}`;
+}
+
+/**
+ * Native `parse_config_key`: a key in `section` splits at its last dot into a name, which is
+ * undefined when there is none, and a subkey.
+ */
+function keyParts(key: string, section: string) {
+  if (!key.startsWith(`${section}.`)) return undefined;
+  const rest = key.slice(section.length + 1);
+  const dot = rest.lastIndexOf(".");
+  if (dot < 0) return { name: undefined, subkey: rest };
+  return { name: rest.slice(0, dot), subkey: rest.slice(dot + 1) };
 }
 
 /** A parsed config line, as upstream's `GitConfig` keeps it; a key without `=` has `true`. */
@@ -623,24 +692,17 @@ export async function configLines(context: GitContext): Promise<readonly ConfigL
   return lines.map((entry, index) => ({ ...entry, line: index + 1 }));
 }
 
-/** The remote a config key belongs to: `[remote "<name>"]`, or `[remote.<name>]` lowercased. */
-function remoteName({ section, subsection }: ConfigLine) {
-  const lower = section?.toLowerCase();
-  if (typeof subsection === "string") return lower === "remote" ? subsection : undefined;
-  return lower?.startsWith("remote.") ? lower.slice("remote.".length) : undefined;
-}
-
 /**
- * A config callback's `error()`, which native's config reader turns into a fatal error naming
- * the file and line it was reading.
+ * A config callback's failure, after the `error()` it printed if any, which native's config
+ * reader turns into a fatal error naming the file and line it was reading.
  */
 export async function badConfigVariable(
   context: GitContext,
   key: string,
   line: number,
-  error: string,
+  error?: string,
 ): Promise<never> {
-  await warn(context, `error: ${error}\n`);
+  if (error !== undefined) await warn(context, `error: ${error}\n`);
   const local = context.gitdir === `${context.dir}/.git`;
   const file = local ? ".git/config" : `${context.gitdir}/config`;
   throw new GitFailure(`bad config variable '${key}' in file '${file}' at line ${line}`, 128);

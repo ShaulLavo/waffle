@@ -1,10 +1,12 @@
 /// <reference path="./isomorphic-git-patched.d.ts" />
-import { abbrevSetting, abbreviator } from "./git-abbrev";
+import { abbrevSetting, abbreviator, type AbbrevLength } from "./git-abbrev";
+import { checkoutWorktree } from "./git-worktree";
 import { clearMerge } from "./git-merge";
 import { warn, withIndexLock } from "./git-index";
 import { requireRefNames, requireSafeNames } from "./git-names";
 import { logFormat, logOutputEncoding, renderLog } from "./git-log-format";
 import {
+  branchUpstreamConfig,
   checkFetchRefspecs,
   commitOf,
   deleteRef,
@@ -129,6 +131,9 @@ async function firstParent(context: GitContext, ref: string, count: number) {
 }
 
 export async function gitBranch(context: GitContext, args: readonly string[]) {
+  // Native reads core.abbrev with the rest of its config before it parses arguments, so an
+  // invalid value ends every `branch` command, whatever it would have printed.
+  const abbrev = await abbrevSetting(context);
   const parsed = options(args, ["--list", "--show-current", "-d", "-D"]);
   await requireRefNames(context);
   const current = await git.currentBranch(context);
@@ -151,7 +156,7 @@ export async function gitBranch(context: GitContext, args: readonly string[]) {
     const commit = await startCommit(context, start, `not a valid object name: '${start}'`);
     return git.branch({ ...context, ref, object: commit });
   }
-  return deleteBranch(context, ref, parsed.flags.has("-D"));
+  return deleteBranch(context, ref, parsed.flags.has("-D"), abbrev);
 }
 
 /**
@@ -160,25 +165,26 @@ export async function gitBranch(context: GitContext, args: readonly string[]) {
  * branch. A branch is read without following it, so a symbolic branch is deleted without a merge
  * check, and its target is what the message reports.
  */
-async function deleteBranch(context: GitContext, name: string, force: boolean) {
+async function deleteBranch(
+  context: GitContext,
+  name: string,
+  force: boolean,
+  abbrev: AbbrevLength,
+) {
   const branch = `refs/heads/${name}`;
   const head = await followRef(context, "HEAD");
   if (head?.ref === branch)
     return refuse(context, `cannot delete branch '${name}' used by worktree at '${context.dir}'`);
   const stored = await storedRef(context, branch);
   if (stored === undefined) return refuse(context, `branch '${name}' not found`);
-  if ("oid" in stored && !force && !(await mergedBranch(context, name, stored.oid, head?.oid)))
+  if ("oid" in stored && !(await checkBranchCommit(context, name, stored.oid, force, head?.oid)))
     return 1;
   // Native describes the branch before it deletes anything, so a failed lookup changes nothing.
-  const was = "oid" in stored ? await describe(context, stored.oid) : stored.target;
+  const was = "oid" in stored ? await abbreviator(context)(stored.oid, abbrev) : stored.target;
   await deleteRef(context, branch);
   await deleteBranchConfig(context, name);
   await output(context, `Deleted branch ${name} (was ${was}).\n`);
   return 0;
-}
-
-async function describe(context: GitContext, oid: string) {
-  return abbreviator(context)(oid, await abbrevSetting(context));
 }
 
 async function refuse(context: GitContext, message: string) {
@@ -187,16 +193,30 @@ async function refuse(context: GitContext, message: string) {
 }
 
 /**
- * Native `check_branch_commit` and `branch_merged`: the branch must be merged into its upstream
- * when that resolves to a commit, else into HEAD. When the upstream and HEAD differ and only one
- * of them has the branch, native warns either way.
+ * Native `check_branch_commit`: the branch's commit is looked up even with `-D`, which reports a
+ * branch that names something else and deletes it anyway; without `-D` it must be merged.
  */
-async function mergedBranch(context: GitContext, name: string, oid: string, head?: string) {
+async function checkBranchCommit(
+  context: GitContext,
+  name: string,
+  oid: string,
+  force: boolean,
+  head?: string,
+) {
   const commit = await commitOf(context, oid);
-  if (commit === undefined) {
-    await noCommit(context, name, oid);
-    return false;
-  }
+  if (commit === undefined) await notCommit(context, oid);
+  if (force) return true;
+  if (commit !== undefined) return mergedBranch(context, name, commit, head);
+  await refuse(context, `couldn't look up commit object for 'refs/heads/${name}'`);
+  return false;
+}
+
+/**
+ * Native `branch_merged`: the branch must be merged into its upstream when that resolves to a
+ * commit, else into HEAD. When the upstream and HEAD differ and only one of them has the branch,
+ * native warns either way.
+ */
+async function mergedBranch(context: GitContext, name: string, commit: string, head?: string) {
   await checkFetchRefspecs(context);
   await refuseGrafts(context);
   const headCommit = head === undefined ? undefined : await commitOf(context, head);
@@ -232,13 +252,12 @@ function fromTop(top: string, path: string) {
 }
 
 /**
- * Native `lookup_commit_reference` reports a branch that peels to something else first, naming
- * the branch's own object with the type its tags end at.
+ * Native `lookup_commit_reference` reports a branch that peels to something else, naming the
+ * branch's own object with the type its tags end at; a missing object it reports as nothing.
  */
-async function noCommit(context: GitContext, name: string, oid: string) {
+async function notCommit(context: GitContext, oid: string) {
   const type = await peeledType(context, oid);
   if (type !== undefined) await warn(context, `error: object ${oid} is a ${type}, not a commit\n`);
-  await refuse(context, `couldn't look up commit object for 'refs/heads/${name}'`);
 }
 
 /** The type of the object a chain of annotated tags ends at, or undefined when one is missing. */
@@ -284,10 +303,10 @@ async function contains(context: GitContext, tip: string, commit: string) {
  * end of that ref's symbolic chain.
  */
 async function upstreamCommit(context: GitContext, name: string) {
-  const remote: unknown = await git.getConfig({ ...context, path: `branch.${name}.remote` });
-  const merges: unknown[] = await git.getConfigAll({ ...context, path: `branch.${name}.merge` });
-  const merge = merges[0];
-  if (typeof remote !== "string" || typeof merge !== "string") return undefined;
+  const config = await branchUpstreamConfig(context, name);
+  const remote = config?.remote;
+  const merge = config?.merges[0];
+  if (remote === undefined || merge === undefined) return undefined;
   // An empty mapping names no ref, so native checks the branch against HEAD.
   const ref = await upstreamRef(context, remote, merge);
   const resolved = ref ? await followRef(context, ref) : undefined;
@@ -374,7 +393,7 @@ async function install(context: GitContext, ref: string, commit: string) {
   await withIndexLock(context, async () => {
     await requireSafeNames(context, [commit]);
     await clean(context);
-    await git.checkout({ ...context, ref });
+    await checkoutWorktree(context, { ref });
   });
 }
 
@@ -470,5 +489,5 @@ async function createAndCheckout(
   await git.checkout({ ...context, ref: commit, dryRun: true });
   await git.branch({ ...context, ref: branch, object: commit });
   await configure?.();
-  await git.checkout({ ...context, ref: `refs/heads/${branch}` });
+  await checkoutWorktree(context, { ref: `refs/heads/${branch}` });
 }

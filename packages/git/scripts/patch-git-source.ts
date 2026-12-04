@@ -125,14 +125,18 @@ async function ownStats(fs, filepath, ours) {
   return stats && stats.ino === ours.ino ? stats : null
 }
 
-// Waffle: the index file's trailing SHA-1, which names its contents, or null without an index.
+// Waffle: what names the index file's contents, or null without an index.
 async function indexChecksum(fs, filepath) {
-  const bytes = await fs.read(filepath);
-  return bytes && bytes.length >= 20 ? trailer(bytes) : null
+  return indexIdentity(await fs.read(filepath))
 }
 
-function trailer(bytes) {
-  return Buffer.from(bytes.subarray(bytes.length - 20)).toString('hex')
+// Waffle: an index's trailing SHA-1 names its contents. An index written with index.skipHash
+// has an all-zero trailer, which names nothing: another writer's index, a split index included,
+// can have one too. Such an index is named by the SHA-1 of all its bytes instead.
+async function indexIdentity(bytes) {
+  if (!bytes || bytes.length < 20) return null
+  const tail = Buffer.from(bytes.subarray(bytes.length - 20)).toString('hex');
+  return /^0+$/.test(tail) ? \`bytes:\${await shasum(bytes)}\` : tail
 }`;
 
 const incompleteMerge = `        trees: [TREE({ ref: results.oid })],
@@ -681,7 +685,7 @@ function parseBuffer(buffer) {
         // Update cached stat value
         if (written !== null) {
           theIndexCache.stats.set(filepath, written);
-          (theIndexCache.checksums ??= new Map()).set(filepath, trailer(buffer));
+          (theIndexCache.checksums ??= new Map()).set(filepath, await indexIdentity(buffer));
         }`,
   },
   {
@@ -694,10 +698,7 @@ function parseBuffer(buffer) {
   // cache the GitIndex object so we don't need to re-read it every time.
   cache.map.set(filepath, index);
   // Waffle: the checksum writeIndexLocked compares, as native verify_index does.
-  (cache.checksums ??= new Map()).set(
-    filepath,
-    rawIndexFile && rawIndexFile.length >= 20 ? trailer(rawIndexFile) : null
-  );`,
+  (cache.checksums ??= new Map()).set(filepath, await indexIdentity(rawIndexFile));`,
   },
   {
     pristine: `    await GitIndexManager.acquire({ fs, gitdir, cache }, async index => {
@@ -986,12 +987,90 @@ const VARIABLE_LINE_REGEX = /^([A-Za-z][A-Za-z0-9-]*)(?:[ \\t]*=(.*))?$/s;`,
   {
     // The section header's comment used `.`, which stops at U+2028 and U+2029, so a header
     // such as `[checkout] # a<U+2028>b` was not a header and its variables joined the section
-    // above. Native `get_base_var` reads a header and ignores the rest of the line.
+    // above. Native `get_base_var` ends a header at its `]`, and `parse_source` then reads the
+    // rest of the line: nothing, a comment, or one variable, as in `[remote "origin"] fetch = x`.
+    // Upstream refused such a line as a header, so the variable was lost and the ones below it
+    // joined the section above.
     pristine: `const SECTION_LINE_REGEX =
   /^\\[([A-Za-z0-9-.]+)(?:[ \\t]+"((?:[^"\\\\]|\\\\.)*)")?\\][ \\t]*(?:[#;].*)?$/;`,
-    patched: `// Waffle: a comment runs to the end of the line, U+2028 and U+2029 included, as in native Git.
+    patched: `// Waffle: the header ends at \`]\`; the rest of the line, U+2028 and U+2029 included, follows.
 const SECTION_LINE_REGEX =
-  /^\\[([A-Za-z0-9-.]+)(?:[ \\t]+"((?:[^"\\\\]|\\\\.)*)")?\\][ \\t]*(?:[#;].*)?$/s;`,
+  /^\\[([A-Za-z0-9-.]+)(?:[ \\t]+"((?:[^"\\\\]|\\\\.)*)")?\\][ \\t]*(.*)$/s;`,
+  },
+  {
+    pristine: `    const [section, subsection] = matches.slice(1);
+    // Like canonical git, drop the backslash of an escaped character
+    return [section, subsection && subsection.replace(/\\\\(.)/g, '$1')]`,
+    patched: `    const [section, subsection, rest] = matches.slice(1);
+    // Waffle: after the header, a comment or one variable, as native parse_source reads it.
+    const ends = /^(?:[#;]|$)/.test(rest);
+    const variable = ends ? null : extractVariableLine(rest);
+    if (!ends && variable === null) return null
+    // Like canonical git, drop the backslash of an escaped character
+    return [section, subsection && subsection.replace(/\\\\(.)/g, '$1'), variable]`,
+  },
+  {
+    pristine: `          if (isSection) {
+            ;[section, subsection] = extractedSection;
+          } else {`,
+    patched: `          if (isSection) {
+            ;[section, subsection] = extractedSection;
+            // Waffle: a variable on the header's line belongs to that section.
+            if (extractedSection[2]) [name, value] = extractedSection[2];
+          } else {`,
+  },
+  {
+    // A header line that also holds a variable is one entry, so writing that variable keeps the
+    // header, removing it leaves the header, and a new variable in its section goes below it.
+    pristine: `      if (configIndex !== -1) {
+        this.parsedConfig.splice(configIndex, 1);
+      }`,
+    patched: `      if (configIndex !== -1) {
+        // Waffle: a header line keeps its header when its variable goes.
+        const config = this.parsedConfig[configIndex];
+        if (config.isSection) {
+          this.parsedConfig[configIndex] = Object.assign({}, config, {
+            name: null,
+            value: null,
+            path: sectionPath,
+            modified: true,
+          });
+        } else {
+          this.parsedConfig.splice(configIndex, 1);
+        }
+      }`,
+  },
+  {
+    pristine: `        const sectionIndex = this.parsedConfig.findIndex(
+          config => config.path === sectionPath
+        );`,
+    patched: `        // Waffle: a header line, whether or not it also holds a variable.
+        const sectionIndex = this.parsedConfig.findIndex(
+          config =>
+            config.isSection &&
+            getPath(config.section, config.subsection, null) === sectionPath
+        );`,
+  },
+  {
+    pristine: `      .map(({ line, section, subsection, name, value, modified = false }) => {
+        if (!modified) {
+          return line
+        }
+        if (name != null && value != null) {
+          return \`\\t\${name} = \${serializeValue(value)}\`
+        }`,
+    patched: `      .map(({ line, isSection, section, subsection, name, value, modified = false }) => {
+        if (!modified) {
+          return line
+        }
+        // Waffle: a header line that also held a variable keeps its header.
+        if (isSection && name != null && value != null) {
+          const header = subsection != null ? \`[\${section} "\${subsection}"]\` : \`[\${section}]\`;
+          return \`\${header}\\n\\t\${name} = \${serializeValue(value)}\`
+        }
+        if (name != null && value != null) {
+          return \`\\t\${name} = \${serializeValue(value)}\`
+        }`,
   },
   {
     // The value parser dropped a form feed or vertical tab outside quotes as whitespace, so
@@ -1058,6 +1137,8 @@ const racyHunks: SourceHunk[] = [
     pristine: `          if (!stage || compareStats(stats, stage, filemode, trustino)) {`,
     patched: `          // Waffle: a racily clean or smudged entry's stats prove nothing, so hash the file.
           const racy = !!stage && statsUnproven(index, stage);
+          // Waffle: stats that prove a change, as native ie_match_stat decides before reading.
+          entry._statChanged = !!stage && !racy && compareStats(stats, stage, filemode, trustino);
           if (!stage || racy || compareStats(stats, stage, filemode, trustino)) {`,
   },
   {
@@ -1117,14 +1198,20 @@ const racyHunks: SourceHunk[] = [
         index.insert({ filepath, stats, oid });`,
     patched: `        if (index.entriesMap.get(filepath) !== stage) continue
         index.insert({ filepath, stats, oid });
+        const refreshed = index.entriesMap.get(filepath);
         // Waffle: the walk hashed this file clean, so smudgeRacy keeps its stats.
-        index.entriesMap.get(filepath)._verified = true;`,
+        refreshed._verified = true;
+        // Waffle: like native refresh_cache_ent, a refresh records stats and never changes the
+        // mode; with core.fileMode false the work tree's executable bit would otherwise land.
+        refreshed.mode = stage.mode;`,
   },
   {
     pristine: `                  index.insert({ filepath: entry._fullpath, stats, oid });`,
     patched: `                  index.insert({ filepath: entry._fullpath, stats, oid });
-                  // Waffle: hashed clean just now; see smudgeRacy.
-                  index.entriesMap.get(entry._fullpath)._verified = true;`,
+                  const refreshed = index.entriesMap.get(entry._fullpath);
+                  // Waffle: hashed clean just now; see smudgeRacy. A refresh keeps the mode.
+                  refreshed._verified = true;
+                  refreshed.mode = stage.mode;`,
   },
 ];
 /**
@@ -1150,9 +1237,10 @@ const historyHunks: SourceHunk[] = [
     pristine: `  const idx = await fs.read(filename);
   return GitPackIndex.fromIdx({ idx, getExternalRefDelta })
 }`,
-    patched: `  // Waffle: native add_packed_git takes an index only beside a regular .pack file,
-  // and open_pack_index skips a pack whose index it cannot open, whatever the error.
-  if (!(await isPackFile(fs, filename.replace(/\\.idx$/, '.pack')))) return undefined
+    patched: `  // Waffle: native add_packed_git takes an index only beside a regular .pack file, so
+  // without one there is no pack (null), and open_pack_index skips a pack whose index it
+  // cannot open, whatever the error (undefined).
+  if (!(await isPackFile(fs, filename.replace(/\\.idx$/, '.pack')))) return null
   const idx = await fs.read(filename).catch(() => null);
   // Waffle: native load_idx. A pack whose index fails native's checks is skipped, as native
   // skips it; a valid version 1 index, which upstream cannot parse, is refused rather than
@@ -1192,11 +1280,12 @@ function packIndexVersion(idx) {
   return idx.byteLength >= least && idx.byteLength <= most ? 2 : 0
 }
 
-// Waffle: the sorted object IDs a pack index lists, read through the command's pack index cache,
-// or undefined when native refuses the index.
+// Waffle: the sorted object IDs a pack index lists, read through the command's pack index cache;
+// null when there is no regular pack beside it, so native never registers it, and undefined
+// when native refuses the index of a pack it registered.
 async function packIndexObjects(fs, cache, filename) {
   const p = await readPackIndex({ fs: new FileSystem(fs), cache, filename });
-  return p ? p.hashes : undefined
+  return p ? p.hashes : p
 }`,
   },
   {
@@ -1232,6 +1321,234 @@ async function packIndexObjects(fs, cache, filename) {
     if (p.error) throw new InternalError(p.error)
     // Search through the list of oids in the packfile`,
     core: true,
+  },
+];
+
+/**
+ * What `stash push` and every checkout need to leave the work tree as native Git does, and the
+ * index entries Waffle refuses instead of misreading.
+ */
+const checkoutParityHunks: SourceHunk[] = [
+  {
+    // Upstream decoded the target as UTF-8 and called symlink over whatever was there, so a
+    // retargeted link failed with EEXIST and a raw target was written changed.
+    pristine: `  async writelink(filename, buffer) {
+    return this._symlink(buffer.toString('utf8'), filename)
+  }`,
+    patched: `  async writelink(filename, buffer) {
+    // Waffle: replace what is there, as native checkout unlinks before it writes, and keep the
+    // target's bytes: a POSIX target need not be UTF-8.
+    await this.rm(filename);
+    return this._symlink(buffer, filename)
+  }`,
+    only: ["index.js", "index.cjs", "models/index.js"],
+  },
+  {
+    // Upstream converted CRLF only for core.autocrlf 'true', decoding the bytes as UTF-8 (which
+    // stripped a BOM) and ignoring .gitattributes. Native decides per path from its attributes
+    // and core.autocrlf, and never converts content it calls binary (convert.c crlf_to_git).
+    pristine: `    if (options.autocrlf === 'true') {
+      try {
+        buffer = new TextDecoder('utf8', { fatal: true }).decode(buffer);
+        buffer = buffer.replace(/\\r\\n/g, '\\n');
+        buffer = new TextEncoder().encode(buffer);
+      } catch (error) {
+        // non utf8 file
+      }
+    }`,
+    patched: `    // Waffle: the command's filesystem converts as native convert_to_git does; see
+    // packages/git/src/git-convert.ts. Without it, content is read as it is. A read whose blob
+    // is stored passes waffleWrite, as native passes INDEX_WRITE_OBJECT, for core.safecrlf:
+    // true, or 'checked' when the command already printed the path's warnings in native order.
+    const waffleCommand = this._original_unwrapped_fs.waffleCommand;
+    if (waffleCommand && typeof options === 'object' && 'autocrlf' in options && typeof buffer !== 'string')
+      buffer = await waffleCommand.toGit(filepath, buffer, options.waffleWrite ?? false);`,
+    only: ["index.js", "index.cjs", "models/index.js"],
+  },
+  {
+    // Upstream's config schema reads core.filemode with a stricter boolean than native's, so a
+    // value such as 0 failed every walk. The command parsed it as native does when it started.
+    pristine: `          const filemode = await config.get('core.filemode');`,
+    patched: `          // Waffle: the command's core.fileMode, parsed as native git_config_bool does.
+          const waffleCommand = fs._original_unwrapped_fs?.waffleCommand;
+          const filemode = waffleCommand ? waffleCommand.fileMode : await config.get('core.filemode');`,
+  },
+  {
+    // Native checks the version before the checksum, and skips the checksum when it is all
+    // zeros, as index.skipHash and feature.manyFiles write it (read-cache.c verify_hdr).
+    pristine: `    // Verify shasum after we ensured that the file has a magic number
+    const shaComputed = await shasum(buffer.slice(0, -20));
+    const shaClaimed = buffer.slice(-20).toString('hex');
+    if (shaClaimed !== shaComputed) {
+      throw new InternalError(
+        \`Invalid checksum in GitIndex buffer: expected \${shaClaimed} but saw \${shaComputed}\`
+      )
+    }
+
+    const version = reader.readUInt32BE();
+    if (version !== 2) {
+      throw new InternalError(\`Unsupported dircache version: \${version}\`)
+    }`,
+    patched: `    const version = reader.readUInt32BE();
+    if (version !== 2) {
+      // Waffle: name the index this parser cannot read instead of reporting an internal error.
+      // Native writes version 3 for intent-to-add and skip-worktree entries, which sparse
+      // checkouts use, and version 4 when index.version or feature.manyFiles asks for it.
+      throw new Error(
+        \`index version \${version} is not supported: Waffle's Git reads version 2, without \` +
+          'intent-to-add, skip-worktree or sparse entries'
+      )
+    }
+
+    // Verify shasum after we ensured that the file has a magic number
+    // Waffle: an all-zero checksum is not verified, as in native verify_hdr.
+    const shaComputed = await shasum(buffer.slice(0, -20));
+    const shaClaimed = buffer.slice(-20).toString('hex');
+    if (shaClaimed !== '0'.repeat(40) && shaClaimed !== shaComputed) {
+      throw new InternalError(
+        \`Invalid checksum in GitIndex buffer: expected \${shaClaimed} but saw \${shaComputed}\`
+      )
+    }`,
+  },
+  {
+    // Upstream stopped after the entries. Native refuses an extension whose signature does not
+    // start with A-Z, which a reader must understand: a split index ('link') keeps most entries
+    // in a shared file, and a sparse index ('sdir') keeps directories as entries, so dropping
+    // either on the next write would lose entries (read-cache.c read_index_extension).
+    pristine: `      i++;
+    }
+    return index
+  }`,
+    patched: `      i++;
+    }
+    // Waffle: refuse an extension a reader must understand.
+    while (reader.tell() + 8 <= buffer.length - 20) {
+      const signature = reader.toString('latin1', 4);
+      const size = reader.readUInt32BE();
+      if (signature[0] < 'A' || signature[0] > 'Z')
+        throw new Error(
+          \`index uses the \${signature} extension, which Waffle's Git does not support\` +
+            (signature === 'link' ? '; turn it off with git update-index --no-split-index' : '')
+        )
+      reader.seek(reader.tell() + size);
+    }
+    return index
+  }`,
+  },
+  {
+    // Native leaves an assume-unchanged entry's file alone: status and stash ignore its edits.
+    // Upstream compared it like any other, so a stash saved the edit a native one ignores.
+    pristine: `      entry.flags = parseCacheEntryFlags(flags);`,
+    patched: `      entry.flags = parseCacheEntryFlags(flags);
+      // Waffle: refuse an assume-unchanged entry rather than compare it as native would not.
+      if (entry.flags.assumeValid)
+        throw new Error(
+          'assume-unchanged index entries are not supported; clear them with ' +
+            'git update-index --no-assume-unchanged'
+        )`,
+  },
+  {
+    // A forced checkout rewrote a file only when its content differed, so `stash push` left a
+    // stashed mode change (chmod +x) in the work tree.
+    pristine: `                  } else {
+                    return ['conflict', fullpath]
+                  }
+                }
+              } else if (force) {`,
+    patched: `                  } else {
+                    return ['conflict', fullpath]
+                  }
+                }
+                // Waffle: a forced checkout restores the mode too, as native reset --hard does,
+                // a change of file type included. With core.fileMode false, native ignores only
+                // the executable bit, the one difference between 100644 and 100755.
+                const workdirMode = await workdir.mode();
+                const commitMode = await commit.mode();
+                const executableOnly = (workdirMode ^ commitMode) === 0o111;
+                const fileMode = fs._original_unwrapped_fs.waffleCommand?.fileMode !== false;
+                if (force && workdirMode !== commitMode && (fileMode || !executableOnly))
+                  return ['update', fullpath, await commit.oid(), commitMode, true]
+              } else if (force) {`,
+    core: true,
+  },
+  {
+    // Native ie_match_stat (read-cache.c) calls a file changed when its size is not the nonzero
+    // size the index recorded, without reading it. Upstream hashed the converted content, so a
+    // CRLF edit to a file its attributes make LF read as clean: status listed nothing, stash
+    // skipped it, a refresh recorded the new size, and checkout overwrote it.
+    pristine: `              // Update the stats in the index so we will get a "cache hit" next time
+              // 1) if we can (because the oid and mode are the same)
+              // 2) and only if we need to (because other stats differ)
+              // 3) and only if the caller opted in to refreshing the index
+              if (
+                self.refresh &&
+                stage &&
+                oid === stage.oid &&`,
+    patched: `              // Waffle: a size other than the recorded nonzero one is a change, whatever the
+              // converted content hashes to, as native ie_match_stat decides.
+              entry._sizeChanged = !!stage && stage.size !== 0 && stats.size !== stage.size;
+              // Update the stats in the index so we will get a "cache hit" next time
+              // 1) if we can (because the oid and mode are the same)
+              // 2) and only if we need to (because other stats differ)
+              // 3) and only if the caller opted in to refreshing the index
+              if (
+                self.refresh &&
+                stage &&
+                oid === stage.oid &&
+                !entry._sizeChanged &&`,
+  },
+  {
+    pristine: `          workdirOid = await workdir.oid();
+        }`,
+    patched: `          workdirOid = await workdir.oid();
+          // Waffle: a changed size lists the file as modified, as in native status.
+          if (workdir._sizeChanged && sizeChanges) workdirOid = 'waffle-size-changed';
+          // Waffle: \`statChanges\` lists a file whose stats changed as modified, as native
+          // \`add\` re-reads it, whatever its content hashes to.
+          if (workdir._statChanged && statChanges) workdirOid = 'waffle-stat-changed';
+        }`,
+    core: true,
+  },
+  {
+    // `sizeChanges: false` compares converted content alone. Checkout's whole-tree guard uses it,
+    // so a file native would carry across the switch is not refused; the per-path checkout checks
+    // still treat a changed size as a local change.
+    pristine: `  ignored: shouldIgnore = false,
+  refresh = true,
+}) {`,
+    patched: `  ignored: shouldIgnore = false,
+  refresh = true,
+  sizeChanges = true,
+  statChanges = false,
+}) {`,
+    core: true,
+  },
+  {
+    pristine: `                if (
+                  (await workdir.oid()) !== (await stage.oid()) &&
+                  (await workdir.oid()) !== (await commit.oid())
+                ) {`,
+    patched: `                // Waffle: a changed size is a local change, as native verify_uptodate finds it.
+                const workdirOid = await workdir.oid();
+                if (
+                  workdir._sizeChanged ||
+                  (workdirOid !== (await stage.oid()) && workdirOid !== (await commit.oid()))
+                ) {`,
+    core: true,
+  },
+  {
+    pristine: `              if ((await stage.oid()) !== (await workdir.oid())) {`,
+    patched: `              // Waffle: a changed size is a local change, as native verify_uptodate finds it.
+              if ((await stage.oid()) !== (await workdir.oid()) || workdir._sizeChanged) {`,
+    core: true,
+  },
+  {
+    // Native ce_permissions (read-cache.c) makes a regular file executable when its owner may
+    // execute it. Upstream counted any execute bit, so a 0654 file read as 100755: status listed
+    // it as changed, and a forced checkout rewrote it and dropped its group execute bit.
+    pristine: `  if (permissions & 0b001001001) {`,
+    patched: `  // Waffle: only the owner's execute bit, as native ce_permissions decides.
+  if (permissions & 0o100) {`,
   },
 ];
 
@@ -1372,7 +1689,13 @@ const commitBytesHunks: SourceHunk[] = [
     bytes: object,`,
   },
 ];
-const hunks = rawPathHunks.concat(racyHunks, historyHunks, looseObjectHunks, commitBytesHunks);
+const hunks = rawPathHunks.concat(
+  racyHunks,
+  checkoutParityHunks,
+  historyHunks,
+  looseObjectHunks,
+  commitBytesHunks,
+);
 
 /** How often a hunk's pristine text appears in a file: once where it applies, else never. */
 function hunkCount(file: string, hunk: SourceHunk) {

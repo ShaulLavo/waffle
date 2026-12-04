@@ -18,7 +18,9 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { createRuntime, type Runtime } from "@waffle-os/runtime";
 import { runGit } from "../src/git-command.ts";
+import { gitFilesystem } from "../src/git-filesystem.ts";
 import { nodeGitFilesystem } from "../src/node-filesystem.ts";
 import { captureGit } from "./helpers/git-output.ts";
 
@@ -664,3 +666,199 @@ test("branch -d with a truncated pack index before a healthy pack deletes as nat
     undefined,
     { stderr: false },
   ));
+
+/**
+ * `unmerged` is merged into HEAD but not into its upstream, `refs/heads/side` of the remote the
+ * config text names, which maps it to `refs/remotes/west/side` at `main`'s first commit. Native
+ * keeps the branch with a warning only when it reads that upstream.
+ */
+function remoteUpstream(dir: string, text: string, remote: string) {
+  appendFileSync(join(dir, ".git/config"), text);
+  git(dir, "update-ref", "refs/remotes/west/side", "main");
+  upstream(dir, "unmerged", remote, "refs/heads/side");
+  git(dir, "merge", "-q", "--ff-only", "unmerged");
+}
+
+const WEST = "fetch = +refs/heads/*:refs/remotes/west/*";
+
+/**
+ * Native's config key keeps a quoted subsection's case and lowercases the section, so
+ * `[remote.Origin "West"]` holds the remote `origin.West`, and a variable may follow a header on
+ * its line.
+ */
+for (const [label, text, remote] of [
+  ["[remote.Origin \"West\"]", `[remote.Origin "West"]\n\turl = x\n\t${WEST}\n`, "origin.West"],
+  ["[remote.origin \"West\"] named in another case", `[remote.origin "West"]\n\t${WEST}\n`, "origin.west"],
+  ["a fetch refspec on its section's header line", `[remote "west"] ${WEST}\n`, "west"],
+  ["a fetch refspec after a header and a tab", `[remote "west"]\t${WEST} # c\n`, "west"],
+] as const)
+  test(`branch -d reads an upstream remote from ${label} as native Git does`, () =>
+    compare(["branch", "-d", "unmerged"], (dir) => remoteUpstream(dir, text, remote)));
+
+test("branch -d reads a branch's merge from its section's header line", () =>
+  compare(["branch", "-d", "unmerged"], (dir) => {
+    const text = `[branch "unmerged"] merge = refs/heads/upstream\n\tremote = .\n`;
+    appendFileSync(join(dir, ".git/config"), text);
+    git(dir, "branch", "upstream");
+    git(dir, "merge", "-q", "--ff-only", "unmerged");
+  }));
+
+test("branch -D removes a branch section whose header line holds a variable", () =>
+  compare(["branch", "-D", "unmerged"], (dir) =>
+    appendFileSync(join(dir, ".git/config"), `[branch "unmerged"] remote = .\n\tmerge = x\n`),
+  ));
+
+/** Writing a variable that shares its header's line keeps the header and replaces the value. */
+test("config replaces a variable on its section's header line and keeps the header", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "waffle-git-branch-delete-"));
+  try {
+    fixture(dir);
+    appendFileSync(join(dir, ".git/config"), "[user] name = Old\n\temail = old@example.invalid\n");
+    const result = await waffleIn(dir, ["config", "user.name", "New"]);
+    assert.equal(result.status, 0);
+    assert.equal(git(dir, "config", "--get-all", "user.name"), "New\n");
+    assert.equal(git(dir, "config", "user.email"), "old@example.invalid\n");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+/**
+ * Native `read_config` runs `handle_config` over the whole file before `-d` checks a branch, so
+ * a string key without a value ends the command whichever branch, remote or URL it belongs to,
+ * and an empty branch name does too, without an `error:` line. `-D` reads none of it.
+ */
+for (const [label, text] of [
+  ["a merge without a value", '[branch "merged"]\n\tmerge\n'],
+  ["a remote without a value", '[branch "merged"]\n\tremote\n'],
+  ["a pushRemote without a value", '[branch "merged"]\n\tpushRemote\n'],
+  ["another branch's remote without a value", '[branch "other"]\n\tremote\n'],
+  ["an empty branch name", '[branch ""]\n\tremote = x\n'],
+  ["a URL's insteadOf without a value", '[url "x"]\n\tinsteadOf\n'],
+  ["a remote's pushurl without a value", '[remote "o"]\n\tpushurl\n'],
+] as const) {
+  // Waffle words a fatal error `git: ...`, not native's `fatal: ...`.
+  test(`branch -d with ${label} exits 128 and keeps the branch`, () =>
+    compare(
+      ["branch", "-d", "merged"],
+      (dir) => appendFileSync(join(dir, ".git/config"), text),
+      undefined,
+      { stderr: false },
+    ));
+  test(`branch -D with ${label} deletes the branch, as native Git does`, () =>
+    compare(["branch", "-D", "merged"], (dir) => appendFileSync(join(dir, ".git/config"), text)));
+}
+
+test("branch -d with a valueless branch merge prints native's error line", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "waffle-git-branch-delete-"));
+  try {
+    fixture(dir);
+    appendFileSync(join(dir, ".git/config"), '[branch "merged"]\n\tmerge\n');
+    const result = await waffleIn(dir, ["branch", "-d", "merged"], ["refs/heads/merged"]);
+    assert.equal(result.status, 128);
+    assert.match(result.stderr, /^error: missing value for 'branch\.merged\.merge'\n/u);
+    assert.match(result.stderr, /bad config variable 'branch\.merged\.merge' in file '\.git\/config' at line 7/u);
+    assert.notEqual(result.refs[0], "-");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+/** Native registers no pack for an index without its `.pack`, so it does not lower the count. */
+test("branch -d abbreviates to 8 digits with 16384 packed objects beside an orphan index", () =>
+  compare(["branch", "-d", "merged"], (dir) => {
+    const blob = (index: number) => `blob\ndata ${`${index}`.length}\n${index}\n`;
+    const blobs = Array.from({ length: 16384 }, (_, index) => blob(index));
+    execFileSync("git", ["-C", dir, "fast-import", "--quiet"], {
+      env: environment,
+      input: blobs.join(""),
+    });
+    writeFileSync(join(dir, `.git/objects/pack/pack-${"0".repeat(40)}.idx`), "orphan");
+  }));
+
+/** Native reads core.abbrev before it parses arguments, so every `branch` command checks it. */
+for (const argv of [
+  ["branch", "-D", "alias"],
+  ["branch", "-D", "merged"],
+  ["branch"],
+  ["branch", "--bogus"],
+])
+  test(`git ${argv.join(" ")} with core.abbrev=3 exits 128 and changes nothing`, () =>
+    compare(
+      argv,
+      (dir) => {
+        git(dir, "symbolic-ref", "refs/heads/alias", "refs/heads/main");
+        git(dir, "config", "core.abbrev", "3");
+      },
+      ["refs/heads/alias", "refs/heads/merged"],
+      { stderr: false },
+    ));
+
+/** Native looks up the branch's commit even with `-D`, reports what it is instead, and deletes. */
+test("branch -D of a branch at a blob reports the blob and deletes it, as native Git does", () =>
+  compare(["branch", "-D", "blob"], (dir) => {
+    const blob = execFileSync("git", ["-C", dir, "hash-object", "-w", "--stdin"], {
+      env: environment,
+      input: "blob\n",
+      encoding: "utf8",
+    }).trim();
+    writeFileSync(join(dir, ".git/refs/heads/blob"), `${blob}\n`);
+  }));
+
+test("branch -D of a branch whose object is missing deletes it silently, as native Git does", () =>
+  compare(["branch", "-D", "missing"], (dir) =>
+    writeFileSync(join(dir, ".git/refs/heads/missing"), `${"1234567890".repeat(4)}\n`),
+  ));
+
+/** Copy a native repository on disk into a Waffle filesystem, file by file. */
+async function copyInto(filesystem: Runtime["filesystem"], from: string, to: string) {
+  await filesystem.mkdirp(to);
+  for (const entry of readdirSync(from, { withFileTypes: true })) {
+    const source = join(from, entry.name);
+    const target = `${to}/${entry.name}`;
+    if (entry.isDirectory()) await copyInto(filesystem, source, target);
+    else await filesystem.writeFile(target, readFileSync(source));
+  }
+}
+
+/**
+ * Whether a pack is registered is a metadata check, as native's `stat`: the in-page adapter's
+ * `stat` reads no file bytes, so a pack that holds none of the objects is never read.
+ */
+test("branch -d reads no pack file through the Waffle filesystem adapter", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "waffle-git-branch-delete-"));
+  const runtime = createRuntime({ filesystem: { storage: "memory" } });
+  try {
+    fixture(dir);
+    const blob = execFileSync("git", ["-C", dir, "hash-object", "-w", "--stdin"], {
+      env: environment,
+      input: "x".repeat(1 << 20),
+      encoding: "utf8",
+    });
+    execFileSync("git", ["-C", dir, "pack-objects", "-q", ".git/objects/pack/pack"], {
+      env: environment,
+      input: blob,
+    });
+    await copyInto(runtime.filesystem, dir, "/repo");
+    const read: string[] = [];
+    // The capability is frozen, and its methods are its own, so a copy can replace one.
+    const filesystem: Runtime["filesystem"] = {
+      ...runtime.filesystem,
+      readFile(path) {
+        read.push(path);
+        return runtime.filesystem.readFile(path);
+      },
+    };
+    const fs = gitFilesystem(filesystem);
+    const result = await captureGit((invocation) => runGit(fs, invocation), {
+      argv: ["branch", "-d", "merged"],
+      cwd: "/repo",
+      env: environment,
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(read.filter((path) => path.endsWith(".pack")), []);
+  } finally {
+    await runtime.dispose();
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

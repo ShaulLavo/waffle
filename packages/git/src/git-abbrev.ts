@@ -170,7 +170,7 @@ async function list(context: GitContext, path: string): Promise<readonly string[
 interface Packs {
   /** Each readable pack index's sorted object IDs. */
   readonly indexes: readonly (readonly string[])[];
-  /** Whether every pack index could be read. */
+  /** Whether the index of every pack native registers could be read. */
   readonly complete: boolean;
 }
 
@@ -181,8 +181,10 @@ async function packIndexes(context: GitContext): Promise<Packs> {
   const read = await Promise.all(
     names.map((name) => packIndexObjects(context.fs, cache, `${directory}/${name}`)),
   );
-  const indexes = read.filter((ids) => ids !== undefined);
-  return { indexes, complete: indexes.length === read.length };
+  // An index without its pack is no pack at all, so only a registered pack's refused index makes
+  // the count incomplete.
+  const indexes = read.filter((ids) => ids !== undefined && ids !== null);
+  return { indexes, complete: !read.includes(undefined) };
 }
 
 /** The IDs in a sorted list that start with one fan-out byte. */
