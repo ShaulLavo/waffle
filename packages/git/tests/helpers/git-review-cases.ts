@@ -116,24 +116,15 @@ export async function indexOnlyStash(repository: GitReviewRepository) {
   };
 }
 
+/** As in native Git, the stash saves the staged addition in its work tree too, so pop restores it. */
 export const indexOnlyStashExpected = {
   before: { status: "AD new.txt\n", staged: "valuable staged bytes\n", worktree: null },
   saved: { status: "", entries: "On main: index-only addition\n" },
   restored: {
-    status: "AD new.txt\n",
-    staged: "valuable staged bytes\n",
-    worktree: null,
-    entries: "",
-  },
-};
-
-// Native Git recreates the staged addition; our saved worktree contract preserves its deletion.
-export const indexOnlyStashNativeExpected = {
-  ...indexOnlyStashExpected,
-  restored: {
-    ...indexOnlyStashExpected.restored,
     status: "A  new.txt\n",
+    staged: "valuable staged bytes\n",
     worktree: "valuable staged bytes\n",
+    entries: "",
   },
 };
 
