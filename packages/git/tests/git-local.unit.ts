@@ -4,7 +4,7 @@ import { test, type TestContext } from "node:test";
 import * as fs from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import * as git from "isomorphic-git";
+import * as git from "#isomorphic-git";
 import fixture from "../scripts/owned-fixtures/git-local.json" with { type: "json" };
 import { runGit } from "../src/git-command";
 import { nodeGitFilesystem as filesystem } from "../src/node-filesystem";
@@ -461,8 +461,10 @@ test("a just-written index is read once per command, not once per file", async (
   await git("add", "-A");
   reads = 0;
   assert.equal((await git("status", "--porcelain")).split("\n").length, 51);
-  // The preflight, the conflict scan and the status walk each read it once at most.
-  assert.ok(reads <= 3, `status read the index ${reads} times`);
+  // The preflight, the conflict scan and the status walk each read it once at most, and the
+  // walk's stat refresh reads it once more before its write, to compare its checksum as native
+  // verify_index does.
+  assert.ok(reads <= 4, `status read the index ${reads} times`);
 });
 
 test("status keeps conflict stages once the index is older than the conflicted file", async (context) => {

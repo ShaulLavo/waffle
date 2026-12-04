@@ -1,7 +1,7 @@
 import { serviceAccess, enrollGraphics } from "./fixtures/gpu/service-access.js";
 import { gpuPayloadLayout } from "../browser/display/generated/graphics-layout.js";
 import { validGraphicsOpen } from "../browser/display/open.js";
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { createGraphicsGuest } from "../browser/gpu/guest.js";
 import { RuntimeWorkerSignal } from "../browser/worker.js";
 import { WasiExit } from "../core/index.js";
@@ -17,6 +17,8 @@ import { RecordRing } from "../browser/gpu/ring.js";
 import { completionBytes } from "../browser/gpu/codec.js";
 import { createDisplayOwner } from "../browser/display/owner.js";
 import { GpuService } from "../browser/gpu/service.js";
+import { GpuConnection } from "../browser/gpu/scheduler.js";
+import { GPU_TERMINAL, ServiceCredit } from "../browser/gpu/protocol.js";
 import type { GraphicsOpen } from "../browser/display/protocol.js";
 import { command, deferred, handle, ROOT, settle } from "./fixtures/gpu/core-fixture.js";
 
@@ -138,6 +140,78 @@ test("committed completions drain before resource terminal becomes ENOMEM", () =
   expect(rig.invoke("completions", 1, 64, 64, 0n, 4)).toBe(0);
   expect(new DataView(rig.memory.buffer).getUint32(4, true)).toBe(24);
   expect(rig.invoke("completions", 1, 64, 64, 0n, 4)).toBe(-48);
+});
+test("a blocked guest drains the malformed map's closed reply before EPIPE", () => {
+  const rig = guest();
+  expect(rig.invoke("open", 0, 0)).toBe(0);
+  const open = rig.opened()!;
+  const replies = new RecordRing(open.replies, 16);
+  const commands = new RecordRing(open.commands, 8);
+  const service = new GpuConnection(commands, replies, { root: {} }, new ServiceCredit(), {
+    access: serviceAccess(),
+  });
+  cleanups.push(() => service.close());
+  const map = command("buffer.map_async", {
+    token: 1,
+    receiver: handle(21),
+    mode: 1,
+    offset: 0,
+    size: 64,
+  });
+  // async.c --malformed-map sets the reserved upper word of the u64 token at offset 8.
+  map[12] = 1;
+  new Uint8Array(rig.memory.buffer).set(map, 64);
+  expect(rig.invoke("append", 1, 64, map.byteLength)).toBe(0);
+
+  const read = RecordRing.prototype.readInto;
+  let replayed: string | undefined;
+  const interleave = spyOn(RecordRing.prototype, "readInto").mockImplementationOnce(function (
+    this: RecordRing,
+    output: Uint8Array,
+  ) {
+    const snapshot = read.call(this, output);
+    // Run replay to terminal between the guest's empty reply snapshot and its terminal decision.
+    // A frozen clock keeps a descheduled slice from yielding before it publishes closed.
+    const budget = { bytes: 1024 * 1024, milliseconds: 1, now: () => 0 };
+    for (let slices = 0; slices < 16 && service.state.kind !== "terminal"; slices++)
+      service.slice(budget);
+    replayed = service.state.kind;
+    return snapshot;
+  });
+  let status: number;
+  try {
+    // The deadline only bounds a failure; a terminal replay has already published closed.
+    status = rig.invoke("completions", 1, 64, 64, 1_000_000_000n, 4);
+  } finally {
+    interleave.mockRestore();
+  }
+  expect(replayed).toBe("terminal");
+  expect(replies.terminal()?.reason).toBe(GPU_TERMINAL.protocol);
+  expect(status).toBe(0);
+  const closed = completionBytes("closed", 0, 0, { reason: GPU_TERMINAL.protocol }, 4096);
+  expect(new DataView(rig.memory.buffer).getUint32(4, true)).toBe(closed.byteLength);
+  expect(new Uint8Array(rig.memory.buffer, 64, closed.byteLength)).toEqual(Uint8Array.from(closed));
+  expect(rig.invoke("completions", 1, 64, 64, 0n, 4)).toBe(-64);
+});
+test("a terminal command ring alone does not end completions before the closed reply", () => {
+  const rig = guest();
+  expect(rig.invoke("open", 0, 0)).toBe(0);
+  const open = rig.opened()!;
+  const replies = new RecordRing(open.replies, 16);
+  // The service terminates the command ring first, then publishes closed and ends the replies.
+  new RecordRing(open.commands, 8).terminate(GPU_TERMINAL.protocol);
+  new DataView(rig.memory.buffer).setUint32(4, 99, true);
+  expect(rig.invoke("completions", 1, 64, 64, 0n, 4)).toBe(0);
+  expect(new DataView(rig.memory.buffer).getUint32(4, true)).toBe(0);
+  const writer = replies.tryAcquireWriter();
+  if (writer.kind !== "acquired") throw new Error("Missing writer");
+  const closed = completionBytes("closed", 0, 0, { reason: GPU_TERMINAL.protocol }, 4096);
+  writer.writer.tryWrite(closed);
+  writer.writer.release();
+  replies.terminate(GPU_TERMINAL.protocol);
+  expect(rig.invoke("completions", 1, 64, 64, 0n, 4)).toBe(0);
+  expect(new Uint8Array(rig.memory.buffer, 64, closed.byteLength)).toEqual(Uint8Array.from(closed));
+  expect(rig.invoke("completions", 1, 64, 64, 0n, 4)).toBe(-64);
 });
 test("display-only creates no worker; constructor failure settles pending open", async () => {
   let creates = 0;
