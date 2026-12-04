@@ -57,11 +57,13 @@ test("invalid disk mount paths fail before locking or opening storage", async ()
   const opened = idb.opened.length;
   const requested = locks.requested.length;
   const at = new TextEncoder().encode("relative");
-  const refused = await rejection(runtime.mounts.mount({
-    at,
-    type: "diskfs",
-    workspace: id,
-  }));
+  const refused = await rejection(
+    runtime.mounts.mount({
+      at,
+      type: "diskfs",
+      workspace: id,
+    }),
+  );
   expect(refused).toMatchObject({ errno: Errno.EINVAL });
   expect(locks.requested.length).toBe(requested);
   expect(idb.opened.length).toBe(opened);
@@ -76,6 +78,60 @@ test("invalid disk mount paths fail before locking or opening storage", async ()
   expect(locks.requested.length).toBe(requested);
   expect(idb.opened.length).toBe(opened);
 });
+
+test("missing mount ancestors fail before storage opens at runtime and startup", async () => {
+  const { idb, locks } = withBrowserStorage();
+  const { id } = await createBrowserWorkspacesApi().create({ name: "missing parent" });
+  const runtime = memoryRuntime();
+  await runtime.filesystem.ready();
+  const opened = idb.opened.length;
+  const requested = locks.requested.length;
+  const spec = {
+    at: "/missing/../target",
+    type: "diskfs",
+    workspace: id,
+    createMountPoint: false,
+  } as const;
+  expect(await rejection(runtime.mounts.mount(spec))).toMatchObject({ errno: Errno.ENOENT });
+  expect(locks.requested.length).toBe(requested);
+  expect(idb.opened.length).toBe(opened);
+  const fs = new SharedFilesystem({
+    storage: "memory",
+    mounts: [{ at: "/", type: "tmpfs", rootMode: 0o755 }, spec],
+    worker: () => new (kernelWorkerClass())() as unknown as Worker,
+  });
+  cleanup.push(() => fs.dispose());
+  expect(await rejection(fs.ready())).toMatchObject({ errno: Errno.ENOENT });
+  expect(locks.requested.length).toBe(requested);
+  expect(idb.opened.length).toBe(opened);
+});
+
+test("workspace length errors precede invalid mount path errors", async () => {
+  withBrowserStorage();
+  const runtime = memoryRuntime();
+  await runtime.filesystem.ready();
+  expect(
+    await rejection(
+      runtime.mounts.mount({
+        at: "relative",
+        type: "diskfs",
+        workspace: "w".repeat(1025),
+      }),
+    ),
+  ).toMatchObject({ errno: Errno.ENAMETOOLONG });
+});
+
+test.each(["/made/../mounted", "/partial//child"])(
+  "mount creation follows normal path traversal for %s",
+  async (at) => {
+    withBrowserStorage();
+    const { id } = await createBrowserWorkspacesApi().create({ name: "mount path" });
+    const runtime = memoryRuntime();
+    await runtime.filesystem.ready();
+    const mounted = await runtime.mounts.mount(diskMount(id, at));
+    expect(mounted.type).toBe("diskfs");
+  },
+);
 
 test("a runtime mount of a removed catalog workspace fails ENOENT and formats nothing", async () => {
   const { idb } = withBrowserStorage();

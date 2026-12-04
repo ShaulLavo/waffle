@@ -6,6 +6,7 @@ import {
   parseBytePath,
   parseMountPath,
   validateEntryName,
+  type ParsedBytePath,
 } from "./bytes.js";
 import { DevfsDriver, type DevfsPtyHandle } from "./devfs.js";
 import {
@@ -162,10 +163,11 @@ export class VfsEngine {
   async mount(
     options: MountDriverOptions,
     caller: CallerContext = ROOT_CALLER,
+    prepared?: ParsedBytePath,
   ): Promise<MountInfo> {
     return this.runSerializedMutation(async () => {
       const rawPath = encodeBytePath(options.at);
-      const parsed = parseMountPath(rawPath);
+      const parsed = prepared ?? parseMountPath(rawPath);
       const flags: MountFlags = {
         readOnly: Boolean(options.readOnly || options.driver.readOnlyDriver),
         noexec: Boolean(options.noexec),
@@ -173,17 +175,12 @@ export class VfsEngine {
       };
       const mountType = options.type ?? options.driver.kind;
       if (parsed.components.length === 0) return this.mountRoot(options.driver, mountType, flags);
-      const root = this.requireRootMount();
-      const target = await this.resolveExisting(rawPath, {
-        ...this.unconfinedPolicy(root, caller, true),
-        ...(options.createMountPoint ? { createMissingDirsMode: 0o755 } : {}),
-      });
-      if (target.inode.kind !== "directory") {
-        throw new VfsErrnoError(Errno.ENOTDIR, "Mount point must be a directory");
-      }
-      if (target.mount.children.has(target.inode.ino)) {
-        throw new VfsErrnoError(Errno.EBUSY, "Directory already has a child mount");
-      }
+      const target = await this.resolveMountPoint(
+        rawPath,
+        parsed,
+        options.createMountPoint,
+        caller,
+      );
       return this.attachChildMount(
         target.mount,
         target.inode.ino,
@@ -195,6 +192,42 @@ export class VfsEngine {
         joinPathComponents(parsed.components, true),
       );
     });
+  }
+
+  async prepareMount(at: BytePath, createMountPoint: boolean): Promise<ParsedBytePath> {
+    const rawPath = encodeBytePath(at);
+    const parsed = parseMountPath(rawPath);
+    await this.runSerializedMutation(async () => {
+      if (parsed.components.length === 0) {
+        if (this.rootMount)
+          throw new VfsErrnoError(Errno.EBUSY, "Root filesystem is already mounted");
+        return;
+      }
+      await this.resolveMountPoint(rawPath, parsed, createMountPoint, ROOT_CALLER);
+    });
+    return parsed;
+  }
+
+  private async resolveMountPoint(
+    rawPath: Uint8Array,
+    parsed: ParsedBytePath,
+    createMountPoint: boolean | undefined,
+    caller: CallerContext,
+  ): Promise<ExistingTarget> {
+    const root = this.requireRootMount();
+    const target = await this.resolveExisting(
+      rawPath,
+      {
+        ...this.unconfinedPolicy(root, caller, true),
+        ...(createMountPoint ? { createMissingDirsMode: 0o755 } : {}),
+      },
+      parsed,
+    );
+    if (target.inode.kind !== "directory")
+      throw new VfsErrnoError(Errno.ENOTDIR, "Mount point must be a directory");
+    if (target.mount.children.has(target.inode.ino))
+      throw new VfsErrnoError(Errno.EBUSY, "Directory already has a child mount");
+    return target;
   }
 
   /** Create a bind mount referencing an owner-issued directory capability (Spec Section 3.1). */
@@ -992,8 +1025,9 @@ export class VfsEngine {
   private async resolveExisting(
     rawPath: Uint8Array,
     policy: ResolvePolicy,
+    parsed?: ParsedBytePath,
   ): Promise<ExistingTarget> {
-    const res = await this.resolveUnified(rawPath, { ...policy, allowMissingLeaf: false });
+    const res = await this.resolveUnified(rawPath, { ...policy, allowMissingLeaf: false }, parsed);
     if (res.kind === "missing") throw new VfsErrnoError(Errno.ENOENT, "Path does not exist");
     return res;
   }
@@ -1005,8 +1039,9 @@ export class VfsEngine {
   private async resolveUnified(
     rawPath: Uint8Array,
     policy: ResolvePolicy,
+    prepared?: ParsedBytePath,
   ): Promise<UnifiedResolveResult> {
-    const parsed = parseBytePath(rawPath);
+    const parsed = prepared ?? parseBytePath(rawPath);
     const curMount = parsed.absolute ? policy.rootMount : policy.startMount;
     policy.onMountVisit?.(curMount.driver.kind);
     const curInode = parsed.absolute ? policy.rootDir : policy.startDir;

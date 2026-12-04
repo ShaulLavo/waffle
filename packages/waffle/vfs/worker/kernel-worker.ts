@@ -1,5 +1,5 @@
 import { decodePathBytes } from "../../core/path-bytes.js";
-import { bytesEqual, concatBytes, encodeBytePath, parseMountPath } from "../bytes.js";
+import { bytesEqual, concatBytes, encodeBytePath } from "../bytes.js";
 import { DevfsDriver } from "../devfs.js";
 import { DiskfsDriver } from "../diskfs/engine.js";
 import { workspaceDatabaseName } from "../diskfs/workspace-database.js";
@@ -51,7 +51,7 @@ import {
   rejectLegacyIndexedDbWorkspace,
   rejectLegacyOpfsWorkspace,
 } from "./legacy-format.js";
-import { diskTarget, lockWorkspaceDisk } from "./disk-open.js";
+import { diskTarget, diskWorkspaceId, lockWorkspaceDisk } from "./disk-open.js";
 import { lookupPath, readlinkPath } from "./path-metadata.js";
 import { formatErrorResponse, postPageReply, type HandledRequest } from "./page-replies.js";
 import {
@@ -77,8 +77,6 @@ import {
 
 const DEFAULT_TMPFS_BUDGET_BYTES = 512 * 1024 * 1024;
 const MAX_WRITE_SYMLINK_HOPS = 40;
-const MAX_WORKSPACE_ID_BYTES = 1024;
-const workspaceIdEncoder = new TextEncoder();
 const HOST_CREATE_CALLER: CallerContext = {
   uid: DEFAULT_GUEST_UID,
   gid: DEFAULT_GUEST_GID,
@@ -664,7 +662,7 @@ export class VfsKernelWorkerHost {
     if (config.tmpfsBytes !== undefined) this.tmpfsBudget = new TmpfsBudget(config.tmpfsBytes);
     const mounts = config.mounts.length > 0 ? config.mounts : defaultMounts();
     for (const spec of mounts) {
-      if (spec.type === "diskfs") validateDiskMount(spec);
+      if (spec.type === "diskfs") diskWorkspaceId(spec);
     }
     try {
       for (const spec of mounts) {
@@ -722,8 +720,13 @@ export class VfsKernelWorkerHost {
     spec: KernelWorkerMountConfig,
     config: KernelWorkerInitConfig,
   ): Promise<MountInfo> {
-    const workspace = validateDiskMount(spec);
+    const workspace = diskWorkspaceId(spec);
     // A takeover holding mounts refuses a new one before it waits on any workspace lock.
+    if (this.mountsHeld) throw new VfsErrnoError(Errno.EBUSY, "Workspaces are being handed over");
+    const parsed = await this.engine.prepareMount(
+      spec.at,
+      spec.createMountPoint ?? spec.at !== "/",
+    );
     if (this.mountsHeld) throw new VfsErrnoError(Errno.EBUSY, "Workspaces are being handed over");
     const openSignal = this.openCancelSignal();
     // The catalog is read under the workspace lock, which `workspaces.remove` holds while it
@@ -778,7 +781,7 @@ export class VfsKernelWorkerHost {
       // An open that started before the hold stops short of attaching.
       if (this.mountsHeld) throw new VfsErrnoError(Errno.EBUSY, "Workspaces are being handed over");
       const mounted = { workspace, driver, closeDisk: opened.close };
-      const attaching = this.attachDiskfs(spec, driver).then((info) => {
+      const attaching = this.attachDiskfs(spec, driver, parsed).then((info) => {
         this.mountedDisks.push(mounted);
         return info;
       });
@@ -979,16 +982,24 @@ export class VfsKernelWorkerHost {
     await this.joinAdmitted();
   }
 
-  private attachDiskfs(spec: KernelWorkerMountConfig, driver: DiskfsDriver): Promise<MountInfo> {
-    return this.engine.mount({
-      at: spec.at,
-      driver,
-      type: "diskfs",
-      readOnly: spec.readOnly ?? false,
-      noexec: spec.noexec ?? false,
-      nodev: spec.nodev ?? false,
-      createMountPoint: spec.createMountPoint ?? spec.at !== "/",
-    });
+  private attachDiskfs(
+    spec: KernelWorkerMountConfig,
+    driver: DiskfsDriver,
+    parsed: import("../bytes.js").ParsedBytePath,
+  ): Promise<MountInfo> {
+    return this.engine.mount(
+      {
+        at: spec.at,
+        driver,
+        type: "diskfs",
+        readOnly: spec.readOnly ?? false,
+        noexec: spec.noexec ?? false,
+        nodev: spec.nodev ?? false,
+        createMountPoint: spec.createMountPoint ?? spec.at !== "/",
+      },
+      ROOT_CALLER,
+      parsed,
+    );
   }
 
   private admitLane(
@@ -1644,21 +1655,6 @@ function ok(
   const response = { id, ok: true, result } as const;
   if (!onUndelivered) return { response };
   return { response, settle: (delivered) => (delivered ? undefined : onUndelivered()) };
-}
-
-function validateDiskMount(spec: KernelWorkerMountConfig): string {
-  parseMountPath(encodeBytePath(spec.at));
-  const id = spec.workspace ?? "waffle-workspace";
-  if (
-    id.length > MAX_WORKSPACE_ID_BYTES ||
-    workspaceIdEncoder.encode(id).byteLength > MAX_WORKSPACE_ID_BYTES
-  ) {
-    throw new VfsErrnoError(
-      Errno.ENAMETOOLONG,
-      `Workspace ID exceeds ${MAX_WORKSPACE_ID_BYTES} UTF-8 bytes`,
-    );
-  }
-  return id;
 }
 
 function defaultMounts(): readonly KernelWorkerMountConfig[] {
