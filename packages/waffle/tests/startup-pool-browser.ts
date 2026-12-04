@@ -1,5 +1,6 @@
 import { createRuntime, type RuntimeSupervisor } from "../runtime.js";
 import { pageRootClient } from "./fixtures/page-root-client.js";
+import type { WorkerProcessClient } from "../proc/worker-client.js";
 import { preview1CommandBytes } from "./fixtures/preview1-command.js";
 
 function assert(value: unknown, message: string): asserts value {
@@ -34,12 +35,13 @@ export async function browserStartupPool(): Promise<void> {
     }
   };
   const runtime = createRuntime({
-    workers: { fs: "/cell-fs-worker.js" },
+    workers: { fs: "/cell-fs-worker.js", processOwner: "/process-owner-worker.js" },
     filesystem: { storage: "memory" },
   });
   const reports: string[] = [],
     modules: WebAssembly.Module[] = [];
-  const { root, client, descriptors, notices } = pageRootClient(runtime);
+  const { root, connect, descriptors, notices } = pageRootClient(runtime);
+  let client!: WorkerProcessClient;
   const demandConstructions: number[] = [];
   let loads = 0;
   runtime.registerAdapter("fixture", (context, service) => {
@@ -84,7 +86,7 @@ export async function browserStartupPool(): Promise<void> {
   };
   let supervisor: RuntimeSupervisor;
   const spawn = async (token: string, path = "/app") => {
-    const pid = client.spawn(root.pid, {
+    const pid = await client.spawnAsync(root.pid, {
       executable: path,
       argv: [token],
       env: { TOKEN: token },
@@ -93,6 +95,7 @@ export async function browserStartupPool(): Promise<void> {
       fds: [],
     });
     await flush();
+    await service.admitted(pid);
     await supervisor.start(pid);
     return pid;
   };
@@ -106,6 +109,7 @@ export async function browserStartupPool(): Promise<void> {
     await runtime.filesystem.writeFile("/app", source);
     await runtime.filesystem.writeFile("/loop", preview1CommandBytes({ loop: true }));
     await service.adoptRuntimeRoot(root, { memory: [] });
+    client = connect(service);
     supervisor = await service.ready();
     await wait(await spawn("first"));
     await assertIdle(1);

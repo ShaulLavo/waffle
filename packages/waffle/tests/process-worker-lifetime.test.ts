@@ -30,7 +30,6 @@ async function runChild(runtime: ReturnType<typeof createRuntime>): Promise<void
     });
     transport.data = { filesystem: runtime.filesystem.createIdentity() };
     await service.adoptRuntimeRoot(transport, { memory: [] });
-    const admissions: Promise<void>[] = [];
     const client = new WorkerProcessClient({
       transport,
       descriptors,
@@ -43,10 +42,10 @@ async function runChild(runtime: ReturnType<typeof createRuntime>): Promise<void
         },
         discard() {},
       },
-      postMessage: (message) => admissions.push(service.runtimeMessage(message, client.pid)),
-      prepareSpawn: () => ({ data: { filesystem: runtime.filesystem.createIdentity() } }),
+      postMessage: () => {},
+      processOwner: service.processOwner(transport.pid),
     });
-    const pid = client.spawn(client.pid, {
+    const pid = await client.spawnAsync(client.pid, {
       executable: "/bin/fixture",
       argv: [],
       env: {},
@@ -54,7 +53,7 @@ async function runChild(runtime: ReturnType<typeof createRuntime>): Promise<void
       job: -1,
       fds: [],
     });
-    await Promise.all(admissions);
+    await service.admitted(pid);
     const supervisor = await service.ready();
     expect(await supervisor.waitForExit(client.pid, pid)).toEqual({
       kind: "exited",

@@ -1,5 +1,14 @@
 import * as git from "#isomorphic-git";
-import { absolute, exists, GitFailure, output, type GitContext } from "./git-context";
+import {
+  absolute,
+  exists,
+  findGitdir,
+  GitFailure,
+  output,
+  within,
+  workingDirectory,
+  type GitContext,
+} from "./git-context";
 import { abbreviatedObject, isRefName, matchingRefs } from "./git-refs";
 import type { GitFilesystem, GitInvocation } from "./git-types";
 
@@ -17,14 +26,15 @@ export async function gitRevParse(
   invocation: GitInvocation,
   args: readonly string[],
 ): Promise<number> {
-  const cwd = absolute("/", invocation.cwd);
+  const cwd = await workingDirectory(fs, invocation.cwd);
   const dir = await findRoot(fs, cwd);
   if (dir === null)
     return fatal(invocation, "not a git repository (or any of the parent directories): .git");
-  const context = { fs, dir, invocation, cache: {} };
+  const gitdir = await findGitdir(fs, dir);
+  const context = { fs, dir, gitdir, invocation, cache: {} };
   const query = parseQuery(args);
-  const gitdir = absolute(dir, ".git");
-  const metadata = cwd === gitdir || cwd.startsWith(`${gitdir}/`);
+  // The innermost of the two holds `cwd`: a gitdir above the work tree contains it too.
+  const metadata = within(cwd, gitdir) && (!within(cwd, dir) || gitdir.length > dir.length);
   const inside = !metadata && (await git.getConfig({ ...context, path: "core.bare" })) !== true;
   for (const location of query.locations) {
     if (location === "--show-toplevel" && !inside)

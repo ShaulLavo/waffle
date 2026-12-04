@@ -1,8 +1,11 @@
 import { parentPort, workerData } from "node:worker_threads";
 import { pauseInputAcquisition, pauseInputRelease } from "./terminal-input-pause.js";
 import type { TerminalContext, TerminalTurn } from "../../browser/runtime-terminals.js";
-import type { WorkerProcessTransport, WorkerProcessMessage } from "../../proc/worker-client.js";
-import type { VfsIdentity } from "../../vfs/runtime-bridge.js";
+import type {
+  WorkerProcessMessage,
+  WorkerProcessOwner,
+  WorkerProcessTransport,
+} from "../../proc/worker-client.js";
 
 export interface TerminalControlWorkerData {
   role: "holder" | "parent" | "child";
@@ -11,7 +14,8 @@ export interface TerminalControlWorkerData {
   input: SharedArrayBuffer;
   flags: SharedArrayBuffer;
   count?: number;
-  childFilesystem?: VfsIdentity;
+  /** The image's process-owner channel; a parent spawns through it. Transfer its port. */
+  processOwner?: WorkerProcessOwner;
   inputPause?: boolean;
   inputReleasePause?: boolean;
   readOnlyPause?: boolean;
@@ -43,7 +47,6 @@ const { WorkerProcessClient } = await import("../../proc/worker-client.js");
 const { DescriptorTable } = await import("../../core/descriptors.js");
 const { ProcessABI } = await import("../../proc/abi.js");
 const { noFilesystem } = await import("./no-filesystem.js");
-const { createTestIdentity } = await import("./vfs-test-identity.js");
 const descriptors = new DescriptorTable();
 const postMessage = (message: WorkerProcessMessage) => port.postMessage(message);
 const client = new WorkerProcessClient({
@@ -59,12 +62,9 @@ const client = new WorkerProcessClient({
     discard() {},
   },
   postMessage,
-  prepareSpawn: () => ({
-    data: {
-      filesystem: createTestIdentity(data.childFilesystem),
-      terminalContext: data.context,
-      terminalInput: data.input,
-    },
+  ...(data.processOwner ? { processOwner: data.processOwner } : {}),
+  describeSpawn: () => ({
+    data: { terminalContext: data.context, terminalInput: data.input },
   }),
 });
 const base = createTerminalInputPolicy({ input: data.input });

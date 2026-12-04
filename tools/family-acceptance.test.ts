@@ -274,12 +274,22 @@ test("maintained root cancels pipe enrollment after preparation, export and snap
   const restoreMocks: Array<() => void> = [];
   try {
     const owner = await fixture.start();
-    const identity = spyOn(SharedFilesystem.prototype, "createIdentity");
+    const identity = spyOn(SharedFilesystem.prototype, "attachSpawned");
     restoreMocks.push(() => identity.mockRestore());
-    identity.mockImplementationOnce(() => {
+    identity.mockImplementationOnce(async function (
+      this: InstanceType<typeof SharedFilesystem>,
+      _template,
+      child,
+    ) {
+      await this.exitSpawned(child.pid);
       throw new Error("identity preparation failed");
     });
-    await assert.rejects(owner.exec(pipeRequest), /identity preparation failed/);
+    // The page mints the child's identity at receipt, after spawn returned: a failure there is
+    // the child's start failure, and the owner's pipe enrollment must still be cancelled.
+    const prepared = await owner.exec(pipeRequest);
+    assert.equal(prepared.status, 127);
+    assert.match(prepared.stderr, /^start-failed /);
+    assert.equal(identity.mock.calls.length, 1, "the receipt did not prepare an identity");
     identity.mockRestore();
     await fixture.idle();
     const transfer = PipeEndpoint.prototype.forProcess;

@@ -10,6 +10,7 @@ import {
   reapVfsIdentity as reapFilesystem,
   revokeVfsIdentity as revokeFilesystem,
   waitForVfsQuiescence as waitForFilesystemQuiescence,
+  type VfsIdentity,
 } from "../../vfs/runtime-bridge.js";
 import { ProcessIdentityAllocator } from "../../proc/identity.js";
 import { ExecutableRegistry } from "../../proc/registry.js";
@@ -23,6 +24,8 @@ import {
 } from "../../proc/worker-client.js";
 import { observationModule, awaitObservationBarrier } from "./process-observation-controls.js";
 import { testReservations } from "./shared-memory-platform.js";
+import type { StagedSuccessor } from "../../browser/process-broker/contracts.js";
+import { attachOwner, guestChannel, inProcessOwner } from "../owner-page-helpers.js";
 
 type Options = {
   owned?: boolean;
@@ -33,6 +36,7 @@ type Options = {
 };
 type Event = { phase: string; pid: number; serial: number };
 type AdmissionActor = ReturnType<typeof actor>;
+/** The actor's pid is bound when the page registers the child; see `entryFor`. */
 function actor(pid: number, options: Options) {
   const adapter = Promise.withResolvers<void>();
   const native = Promise.withResolvers<void>();
@@ -100,6 +104,8 @@ export async function admissionControl(capacity = 16) {
   let constructing: AdmissionActor | undefined;
   let attempts = 0;
   let injected: Error | undefined;
+  // The production owner on this thread, so guest-side test clients can get image channels.
+  const owner = inProcessOwner();
   registry.register("fixture", {
     adapter: "fixture",
     module: observationModule,
@@ -144,7 +150,20 @@ export async function admissionControl(capacity = 16) {
     table,
     registry,
     onError: (error) => errors.push(error),
+    processOwnerWorker: owner.source,
     filesystem: {
+      // Page receipt mints each spawned child's identity; its sections name the child's actor.
+      async attachSpawned(): Promise<StagedSuccessor> {
+        const entry = actor(0, supplied);
+        sections.set(entry.filesystem.sections, entry);
+        return {
+          identity: entry.filesystem,
+          kernelFds: [],
+          publish() {},
+          rollback: async () => {},
+        };
+      },
+      async exitSpawned() {},
       connect(identity) {
         const pair = connectFilesystemIdentity(identity);
         ports.push(pair.client.port, pair.server.port);
@@ -160,8 +179,7 @@ export async function admissionControl(capacity = 16) {
       },
     },
     launch(context): ProcessHandle | Promise<ProcessHandle> {
-      const entry = actors.get(context.pid);
-      if (!entry) throw new Error("missing actor");
+      const entry = entryFor(context.pid);
       broker.registerController(context.pid, { quiesce: () => entry.adapter.promise });
       constructing = entry;
       let handle: ProcessHandle;
@@ -177,7 +195,26 @@ export async function admissionControl(capacity = 16) {
     },
   });
 
+  /** The actor whose identity page receipt attached to the registered child `pid`. */
+  function entryFor(pid: number): AdmissionActor {
+    const known = actors.get(pid);
+    if (known) return known;
+    const data = broker.transportFor(pid)?.data as { filesystem?: VfsIdentity } | undefined;
+    const entry = data?.filesystem && sections.get(data.filesystem.sections);
+    if (!entry) throw new Error("missing actor");
+    entry.pid = pid;
+    actors.set(pid, entry);
+    return entry;
+  }
+  /** A page-side client for an admitted child registers its own image on the owner. */
   function client(transport: WorkerProcessTransport) {
+    const filesystem = (transport.data as { filesystem: VfsIdentity }).filesystem;
+    return processClient(transport, guestChannel(owner.workers[0]!, transport, filesystem));
+  }
+  function processClient(
+    transport: WorkerProcessTransport,
+    processOwner?: ReturnType<typeof guestChannel>,
+  ) {
     const fds = new DescriptorTable();
     descriptors.push(fds);
     return new WorkerProcessClient({
@@ -193,12 +230,7 @@ export async function admissionControl(capacity = 16) {
         discard() {},
       },
       postMessage: (message) => notices.push({ sender: transport.pid, message }),
-      prepareSpawn(pid) {
-        const entry = actor(pid, supplied);
-        actors.set(pid, entry);
-        sections.set(entry.filesystem.sections, entry);
-        return { data: { filesystem: entry.filesystem } };
-      },
+      ...(processOwner ? { processOwner } : {}),
     });
   }
   const root = createWorkerProcessTransport({
@@ -208,7 +240,7 @@ export async function admissionControl(capacity = 16) {
     capacity,
   });
   root.data = { filesystem: createFilesystemIdentity() };
-  const parent = client(root);
+  const parent = processClient(root);
   const dispose = async () => {
     for (const entry of actors.values()) {
       releaseSection(entry);
@@ -235,10 +267,11 @@ export async function admissionControl(capacity = 16) {
   globalThis.Worker = ControlledWorker;
   try {
     await broker.adoptRuntimeRoot(root, { memory: [] });
+    attachOwner(broker, parent);
     const supervisor = await broker.ready();
-    async function spawn(owner = parent, options: Options = {}) {
+    async function spawn(spawner = parent, options: Options = {}) {
       supplied = options;
-      const pid = owner.spawn(owner.pid, {
+      const pid = await spawner.spawnAsync(spawner.pid, {
         executable: "fixture",
         argv: [],
         env: {},
@@ -247,11 +280,8 @@ export async function admissionControl(capacity = 16) {
         fds: [],
         ...(options.owned ? { jobLifetime: "caller-fatal" } : {}),
       });
-      const notice = notices.shift();
-      if (!notice) throw new Error("missing accepted notice");
-      await broker.runtimeMessage(notice.message, notice.sender);
-      const entry = actors.get(pid);
-      if (!entry) throw new Error("missing reserved actor");
+      await broker.admitted(pid);
+      const entry = entryFor(pid);
       entry.starting = supervisor.start(pid);
       return entry;
     }

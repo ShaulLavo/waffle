@@ -19,6 +19,7 @@ import {
   type TerminalContext,
   type TerminalResult,
 } from "../browser/runtime-terminals.js";
+import { createOwnerCommits } from "./owner-harness.js";
 
 function must<T>(result: TerminalResult<T>): T {
   if (result.kind === "error") throw new Error(result.code);
@@ -32,10 +33,10 @@ function controlBuffer(identity: unknown): SharedArrayBuffer {
   return identity.buffer;
 }
 
-function fixture() {
+async function fixture() {
   const root = createWorkerProcessTransport({ capacity: 8 });
+  const owner = createOwnerCommits(root);
   const descriptors = new DescriptorTable();
-  let child: WorkerProcessTransport | undefined;
   const unused = (): never => {
     throw new Error("no descriptor transfer expected");
   };
@@ -43,11 +44,10 @@ function fixture() {
     transport: root,
     descriptors,
     codec: { export: unused, import: unused, discard: unused },
-    postMessage(message) {
-      if (message.operation === "spawn") child = message.transport;
-    },
+    postMessage() {},
+    processOwner: owner.channel(root),
   });
-  client.spawn(root.pid, {
+  const pid = await client.spawnAsync(root.pid, {
     executable: "/background",
     argv: [],
     env: {},
@@ -55,8 +55,7 @@ function fixture() {
     job: -1,
     fds: [],
   });
-  if (!child) throw new Error("background process not reserved");
-  const background = child;
+  const background = owner.transport(pid);
   const input = createTerminalInput();
   const policy = createTerminalInputPolicy({ input });
   const display = createTerminalSession({ controller: root, geometry: { columns: 80, rows: 24 } });
@@ -98,12 +97,13 @@ function fixture() {
       descriptors.dispose();
       attachment.dispose();
       display.close("disposed");
+      owner.dispose();
     },
   };
 }
 
-test("a background no-op release wakes the fully notified infinite terminal poll", () => {
-  const f = fixture();
+test("a background no-op release wakes the fully notified infinite terminal poll", async () => {
+  const f = await fixture();
   const memory = new WebAssembly.Memory({ initial: 1 });
   const view = new DataView(memory.buffer);
   view.setUint32(128, 0, true);
@@ -157,8 +157,8 @@ test("a background no-op release wakes the fully notified infinite terminal poll
   }
 });
 
-test("uncontended no-op terminal transactions remain silent", () => {
-  const f = fixture();
+test("uncontended no-op terminal transactions remain silent", async () => {
+  const f = await fixture();
   const background = attachTerminal({
     context: f.backgroundContext,
     process: f.background,
@@ -302,7 +302,7 @@ function release(barrier: Int32Array, index: number): void {
 
 for (const order of ["before-hint", "before-wait", "registered"] as const)
   test(`terminal contention wake crosses Workers when release is ${order}`, async () => {
-    const f = fixture();
+    const f = await fixture();
     const barrier = new Int32Array(new SharedArrayBuffer(16));
     const shared = {
       order,

@@ -35,18 +35,14 @@ export async function commandShell(
     transport,
     descriptors,
     codec,
-    prepareSpawn: () => {
-      const filesystemIdentity = runtime.filesystem.createIdentity();
-      return {
-        data: { filesystem: filesystemIdentity },
-        codec: createRuntimeTerminalCodec({
-          descriptors,
-          fallback: createWorkerPipeCodec({
-            fallback: createFilesystemDescriptorCodec(filesystem, filesystemIdentity),
-          }),
-        }),
-      };
-    },
+    processOwner: service.processOwner(transport.pid),
+    // Redirected files are the root's own kernel fds; the owner clones them for the child.
+    describeSpawn: () => ({
+      codec: createRuntimeTerminalCodec({
+        descriptors,
+        fallback: createWorkerPipeCodec({ fallback: createFilesystemDescriptorCodec(filesystem) }),
+      }),
+    }),
     postMessage: (message) => notices.push(message),
   });
   const supervisor = await service.ready();
@@ -66,7 +62,7 @@ export async function commandShell(
       argv = [executable],
       fds: { parent: number; child: number }[] = [],
     ) {
-      const pid = client.spawn(transport.pid, {
+      const pid = await client.spawnAsync(transport.pid, {
         executable,
         argv,
         env: {},
@@ -75,7 +71,9 @@ export async function commandShell(
         fds,
       });
       await flush();
+      await service.admitted(pid);
       const exit = supervisor.waitForExit(transport.pid, pid);
+      // Join the launch the page admission started, so callers see the child's context.
       await supervisor.start(pid);
       return {
         pid,

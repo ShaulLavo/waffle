@@ -50,6 +50,9 @@ try {
       resolve(import.meta.dir, "vfs-test-fs-worker.ts"),
     ),
     "/vfs-kernel.js": await browserBundle(resolve(import.meta.dir, "../browser/fs-worker.ts")),
+    "/process-owner-worker.js": await browserBundle(
+      resolve(import.meta.dir, "../browser/process-owner-worker.ts"),
+    ),
     "/race.js": await browserBundle(resolve(import.meta.dir, "notification-race-cases.ts")),
     "/guest.js": await browserBundle(
       resolve(import.meta.dir, "fixtures/guest-watch-runtime-worker.ts"),

@@ -42,7 +42,7 @@ export async function gitSnapshot(
         },
       ]),
     ),
-    status: porcelain(rows, await conflictStatus({ fs, dir, cache: {} })),
+    status: porcelain(rows, await conflictStatus({ fs, gitdir: `${dir}/.git`, cache: {} })),
     stash: await stash(fs, dir),
   };
 }

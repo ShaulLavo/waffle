@@ -39,6 +39,7 @@ import {
   type ProcessImage,
   type ProcessReplacement,
   createProcessImage,
+  retainReplacementCleanup,
 } from "./table.js";
 import {
   OutcomeCell,
@@ -1013,7 +1014,7 @@ export class ProcessSupervisor {
     if (record.staging || record.replacement)
       throw new ProcessError(ProcessErrno.NOTSUP, "process image is already being replaced");
     const image = (record.staging = record.image);
-    record.replacementCleanup = settled;
+    retainReplacementCleanup(record, settled);
     return () => {
       if (record.staging === image) record.staging = undefined;
     };
@@ -1062,8 +1063,11 @@ export class ProcessSupervisor {
         if (replacement.state.phase === "done") return;
         if (replacement.state.phase === "resolving") replacement.admission?.rollback();
         replacement.state = { phase: "cancelled" };
+        const discarding = replacement.discard();
+        // A discard that fails while the source lives stays owed to the source's retirement.
+        retainReplacementCleanup(record, discarding);
         try {
-          await replacement.discard();
+          await discarding;
         } finally {
           staged.complete(
             -(error instanceof ProcessError
