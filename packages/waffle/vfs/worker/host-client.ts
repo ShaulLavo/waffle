@@ -158,7 +158,7 @@ export class VfsWorkerHostClient {
     const transfer: Transferable[] = [];
     for (const m of config.mounts) {
       if (m.opfsPort) transfer.push(m.opfsPort);
-      if (m.opfsLost) transfer.push(m.opfsLost);
+      if (m.opfsControl) transfer.push(m.opfsControl);
     }
     const ready = client
       .callPaged<KernelWorkerInitResult & { mounts: MountInfo[] }>(

@@ -50,7 +50,7 @@ import {
   rejectLegacyIndexedDbWorkspace,
   rejectLegacyOpfsWorkspace,
 } from "./legacy-format.js";
-import { diskTarget, diskWorkspaceId, lockWorkspaceDisk } from "./disk-open.js";
+import { diskTarget, diskWorkspaceId, lockWorkspaceDisk, pageOpfsRetirement } from "./disk-open.js";
 import { lookupPath, readlinkPath } from "./path-metadata.js";
 import { formatErrorResponse, postPageReply, type HandledRequest } from "./page-replies.js";
 import {
@@ -756,7 +756,7 @@ export class VfsKernelWorkerHost {
       // The page's OPFS I/O Worker serves only a root whose storage resolved to OPFS.
       if (target.backend !== "opfs") {
         spec.opfsPort?.close();
-        spec.opfsLost?.close();
+        spec.opfsControl?.close();
       }
       opened =
         target.backend === "indexeddb"
@@ -875,16 +875,15 @@ export class VfsKernelWorkerHost {
     };
     io.worker?.addEventListener("error", onLost);
     io.worker?.addEventListener("messageerror", onLost);
-    // The page reports its own I/O Worker's failure here, including one queued before this mount
-    // chose OPFS.
-    if (io.port === spec.opfsPort && spec.opfsLost) spec.opfsLost.onmessage = onLost;
+    const retirePageWorker = pageOpfsRetirement(spec.opfsControl, onLost);
     const close = async () => {
       try {
         await disk?.close();
       } finally {
         io.port.close();
-        spec.opfsLost?.close();
         this.retireIoWorker(io.worker);
+        if (retirePageWorker) await retirePageWorker();
+        releaseLock?.();
       }
     };
     try {
@@ -905,7 +904,7 @@ export class VfsKernelWorkerHost {
     }
     return {
       disk,
-      close: () => close().finally(releaseLock),
+      close,
       abort: (error) => disk?.fail(error),
     };
   }
@@ -931,7 +930,8 @@ export class VfsKernelWorkerHost {
   private retireIoWorker(worker: Worker | undefined): void {
     if (!worker) return;
     const index = this.ioWorkers.indexOf(worker);
-    if (index >= 0) this.ioWorkers.splice(index, 1);
+    if (index === -1) return;
+    this.ioWorkers.splice(index, 1);
     worker.terminate();
   }
 

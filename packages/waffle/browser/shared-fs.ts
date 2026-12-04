@@ -165,12 +165,10 @@ function resolveStorageKind(
   return "memory";
 }
 
-/** The page's OPFS I/O Worker, the kernel's ends of its I/O and failure channels, and ours. */
+/** The page's OPFS I/O Worker and the channels handed to the kernel. */
 interface PageOpfsIo {
-  readonly worker: Worker;
-  readonly mount: { readonly opfsPort: MessagePort; readonly opfsLost: MessagePort };
-  /** Posted to when the Worker fails; the kernel decides whether that matters. */
-  readonly lost: MessagePort;
+  readonly mount: { readonly opfsPort: MessagePort; readonly opfsControl: MessagePort };
+  stop(): void;
 }
 
 function deriveOpfsWorker(source: WorkerSource | undefined): PageOpfsIo | undefined {
@@ -187,8 +185,28 @@ function deriveOpfsWorker(source: WorkerSource | undefined): PageOpfsIo | undefi
   const worker = new Worker(url, { type: "module", name: "waffle-opfs-io" });
   const io = new MessageChannel();
   worker.postMessage({ type: "attach-port", port: io.port2 }, [io.port2]);
-  const lost = new MessageChannel();
-  return { worker, mount: { opfsPort: io.port1, opfsLost: lost.port2 }, lost: lost.port1 };
+  const control = new MessageChannel();
+  let stopped = false;
+  const stop = () => {
+    if (stopped) return;
+    stopped = true;
+    worker.removeEventListener("error", reportLoss);
+    worker.removeEventListener("messageerror", reportLoss);
+    worker.terminate();
+    control.port1.postMessage("retired");
+    control.port1.close();
+  };
+  const reportLoss = () => {
+    if (stopped) return;
+    control.port1.postMessage("lost");
+    stop();
+  };
+  control.port1.onmessage = (event: MessageEvent<string>) => {
+    if (event.data === "retire") stop();
+  };
+  worker.addEventListener("error", reportLoss);
+  worker.addEventListener("messageerror", reportLoss);
+  return { mount: { opfsPort: io.port1, opfsControl: control.port2 }, stop };
 }
 
 /** A memory root has no workspace identity to derive from: it gets one random id for its
@@ -312,7 +330,7 @@ export class SharedFilesystem {
   private readonly ownerEpoch = 1;
   private readonly readyPromise: Promise<void>;
   /** The page's OPFS I/O Worker, kept only while the named root's disk uses it. */
-  private opfsIoWorker: Worker | undefined;
+  private readonly opfsIo: PageOpfsIo | undefined;
   private readonly kernelWorker: Worker;
   private readonly activeWatches = new Set<() => void>();
   /** Primary lanes attached through `connect` or `stageSuccessor`, keyed by lane id. */
@@ -364,17 +382,16 @@ export class SharedFilesystem {
     // Only a named OPFS root opens at startup; a catalog workspace's row names its backend.
     const opfsIo =
       storage === "opfs" && !options.mounts ? deriveOpfsWorker(options.worker) : undefined;
-    this.opfsIoWorker = opfsIo?.worker;
+    this.opfsIo = opfsIo;
     const mounts = kernelMounts(options, storage, workspace, opfsIo?.mount);
     let worker: Worker;
     try {
       worker = createModuleWorker(options.worker ?? defaultFilesystemWorker);
     } catch (error) {
       // The kernel Worker would have owned the OPFS I/O Worker and its ports.
-      opfsIo?.worker.terminate();
+      opfsIo?.stop();
       opfsIo?.mount.opfsPort.close();
-      opfsIo?.mount.opfsLost.close();
-      opfsIo?.lost.close();
+      opfsIo?.mount.opfsControl.close();
       throw error;
     }
     this.kernelWorker = worker;
@@ -393,22 +410,6 @@ export class SharedFilesystem {
     );
     this.host = client;
     client.onFatal = (error) => this.failOwner(error);
-    // The page-created OPFS I/O Worker starts before the catalog has chosen a backend. Its failure
-    // goes to the kernel, which fails the runtime only if a disk opened over it.
-    const ioLost = () => opfsIo?.lost.postMessage("lost");
-    this.opfsIoWorker?.addEventListener("error", ioLost);
-    this.opfsIoWorker?.addEventListener("messageerror", ioLost);
-    // A root the catalog stores on IndexedDB never used the OPFS I/O Worker: it stops, and its
-    // failures no longer concern this runtime.
-    const retireUnusedIo = (rootBackend: "opfs" | "indexeddb" | undefined) => {
-      const io = this.opfsIoWorker;
-      if (rootBackend === "opfs" || !io) return;
-      this.opfsIoWorker = undefined;
-      io.removeEventListener("error", ioLost);
-      io.removeEventListener("messageerror", ioLost);
-      io.terminate();
-      opfsIo?.lost.close();
-    };
     this.mounts = {
       list: () => client.mounts.list(),
       mount: (spec) => this.admit(() => client.mounts.mount(spec)),
@@ -419,7 +420,7 @@ export class SharedFilesystem {
     onStartupStage?.("opening");
     this.readyPromise = ready.then(
       ({ rootBackend }) => {
-        retireUnusedIo(rootBackend);
+        if (rootBackend !== "opfs") opfsIo?.stop();
         if (rootBackend) this.descriptor = getVfsDescriptor(rootBackend);
         if (this.disposed) return;
         // Only persistent workspaces take the cross-tab writer lock.
@@ -736,8 +737,8 @@ export class SharedFilesystem {
   private stopWorkers(): void {
     if (this.workersStopped) return;
     this.workersStopped = true;
+    this.opfsIo?.stop();
     this.kernelWorker.terminate();
-    this.opfsIoWorker?.terminate();
   }
 
   /**

@@ -41,7 +41,11 @@ class PageWorker {
   static readonly io: PageWorker[] = [];
   /** Fail each I/O Worker as soon as anything listens for its errors. */
   static failEarly = false;
-  terminated = false;
+  terminateCalls = 0;
+  onTerminate?: () => void;
+  get terminated(): boolean {
+    return this.terminateCalls !== 0;
+  }
   readonly listeners = new Map<string, Set<(event: Event) => void>>();
   constructor(_url: URL | string, options?: WorkerOptions) {
     if (options?.name !== "waffle-opfs-io") return new Kernel() as unknown as PageWorker;
@@ -60,7 +64,8 @@ class PageWorker {
     if (message.type === "attach-port" && message.port) attachOpfsIoWorkerPort(message.port);
   }
   terminate(): void {
-    this.terminated = true;
+    this.terminateCalls++;
+    this.onTerminate?.();
   }
   fail(): void {
     for (const listener of this.listeners.get("error") ?? []) listener(new Event("error"));
@@ -220,6 +225,98 @@ async function probeUnmountCloseError() {
 
 if (process.argv[2] === "unmount-close-error") {
   console.log(JSON.stringify(await probeUnmountCloseError()));
+  process.exit(0);
+}
+
+function interceptDiskClose(
+  kernel: InstanceType<typeof Kernel>["kernel"],
+  intercept: () => void,
+): void {
+  const [mounted] = Reflect.get(kernel, "mountedDisks") as { driver: object }[];
+  const disk = Reflect.get(mounted!.driver, "disk") as object;
+  const port = Reflect.get(disk, "port") as MessagePort;
+  port.postMessage = new Proxy(port.postMessage, {
+    apply(send, target, args) {
+      if (args[0]?.kind === "close") return intercept();
+      return Reflect.apply(send, target, args);
+    },
+  });
+}
+
+async function probePageCloseSendError() {
+  const name = "page-close-send-error";
+  const lock = `waffle-diskfs-lock-${name}`;
+  const fs = new SharedFilesystem({
+    storage: "opfs",
+    name,
+    worker: "./kernel-worker.js",
+  });
+  // Capture the in-realm kernel that SharedFilesystem actually launched.
+  const kernel = Reflect.get(fs, "kernelWorker") as InstanceType<typeof Kernel>;
+  const io = PageWorker.io[0]!;
+  let heldAtTermination: boolean | undefined;
+  io.onTerminate = () => {
+    heldAtTermination = locks.held(lock);
+  };
+  try {
+    await fs.ready();
+    for (const support of fs.mounts.list().slice(1).reverse()) await fs.mounts.unmount(support.id);
+    interceptDiskClose(kernel.kernel, () => {
+      throw new VfsErrnoError(Errno.EIO, "close send failed before reaching the I/O worker");
+    });
+    const mount = fs.mounts.list()[0]!;
+    const result = await outcome(fs.mounts.unmount(mount.id));
+    return {
+      result,
+      listed: fs.mounts.list().some(({ id }) => id === mount.id),
+      heldAfter: locks.held(lock),
+      heldAtTermination,
+      stopped: io.terminated,
+    };
+  } finally {
+    await fs.dispose().catch(() => {});
+  }
+}
+
+async function probeLossDuringKernelClose() {
+  const fake = new Kernel();
+  const { client, ready } = VfsWorkerHostClient.create(
+    {
+      mounts: [
+        { at: "/", type: "tmpfs" },
+        {
+          at: "/mnt",
+          type: "diskfs",
+          backend: "opfs",
+          workspace: "kernel-close-loss",
+          createMountPoint: true,
+        },
+      ],
+    },
+    { worker: fake as unknown as Worker },
+  );
+  try {
+    await ready;
+    const io = PageWorker.io[0]!;
+    interceptDiskClose(fake.kernel, () => queueMicrotask(() => io.fail()));
+    const mount = client.mounts.list().find(({ type }) => type === "diskfs")!;
+    const { response } = await fake.kernel.handleRequest({
+      id: -1,
+      type: "mountRemove",
+      mountId: mount.id,
+    });
+    return { result: response.ok ? "ok" : response.errno, terminateCalls: io.terminateCalls };
+  } finally {
+    await fake.kernel.dispose().catch(() => {});
+  }
+}
+
+if (process.argv[2] === "page-close-send-error") {
+  console.log(JSON.stringify(await probePageCloseSendError()));
+  process.exit(0);
+}
+if (process.argv[2] === "kernel-close-loss") {
+  console.log(JSON.stringify(await probeLossDuringKernelClose()));
   process.exit(0);
 }
 

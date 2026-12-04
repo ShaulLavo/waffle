@@ -20,6 +20,24 @@ export function diskWorkspaceId(spec: KernelWorkerMountConfig): string {
   return id;
 }
 
+/** The page owns this Worker. Wait for its stop before releasing the workspace lease. */
+export function pageOpfsRetirement(
+  control: MessagePort | undefined,
+  onLost: () => void,
+): (() => Promise<void>) | undefined {
+  if (!control) return undefined;
+  const stopped = Promise.withResolvers<void>();
+  control.onmessage = (event: MessageEvent<string>) => {
+    if (event.data === "lost") onLost();
+    if (event.data === "retired") stopped.resolve();
+  };
+  return async () => {
+    control.postMessage("retire");
+    await stopped.promise;
+    control.close();
+  };
+}
+
 /** Where a diskfs mount's volume lives, and whether the mount may format it. */
 interface DiskTarget {
   readonly backend: "opfs" | "indexeddb";
