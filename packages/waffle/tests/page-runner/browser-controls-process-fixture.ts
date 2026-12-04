@@ -56,6 +56,12 @@ if (mode === "supervise") {
       : [process.execPath, join(import.meta.dir, "browser-controls-process-fixture.ts"), argument];
   process.exitCode = await runControlProcess(command, resultPath);
 } else {
+  // A test checkpoint: the control process stops itself, as a loaded host would stall it, and
+  // the test resumes it.
+  if (process.env.BROWSER_CONTROLS_STALL === "1") {
+    await Bun.write(`${resultPath}.stalled-pid`, String(process.pid));
+    process.kill(process.pid, "SIGSTOP");
+  }
   const controls = new ControlRun();
   const results = { path: resultPath, run: controls };
   if (mode === "inherited") process.exitCode = 23;

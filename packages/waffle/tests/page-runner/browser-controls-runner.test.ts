@@ -1,9 +1,18 @@
-import { expect, test } from "bun:test";
+import { expect, setDefaultTimeout, test } from "bun:test";
+import { readFileSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const runner = join(import.meta.dir, "browser-controls-runner.ts");
+
+/**
+ * Hang caps, not speed checks: each test starts two or three Bun processes, and a loaded host can
+ * take many seconds to do so. A child that outlives its cap is killed, and the test then fails on
+ * the outcome it checks.
+ */
+const childCapMs = 30_000;
+setDefaultTimeout(120_000);
 
 async function invoke(root: string, args: string[], supervised = false, resultBase?: string) {
   const scratch = join(root, "scratch");
@@ -27,7 +36,7 @@ async function invoke(root: string, args: string[], supervised = false, resultBa
         WAFFLE_BROWSER_PARENT: undefined,
         PAGE_RUNNER_CONTROL_FILTER: "__no_browser_control__",
       },
-      timeout: 4000,
+      timeout: childCapMs,
       stdout: "pipe",
       stderr: "pipe",
     },
@@ -100,14 +109,47 @@ test.skipIf(process.platform !== "linux")(
 
 const fixture = join(import.meta.dir, "browser-controls-process-fixture.ts");
 
-async function synthetic(root: string, mode: string) {
+/** The control process's pid once it has stopped at its stall checkpoint. */
+function stalledPid(resultPath: string): number | undefined {
+  try {
+    const pid = Number(readFileSync(`${resultPath}.controls.json.stalled-pid`, "utf8"));
+    const state = readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1]?.[0];
+    return state === "T" ? pid : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Holds the control process at its checkpoint for `ms`, as a loaded host would stall it, then
+ * resumes it. Linux only: it reads procfs. Without a stall it does nothing.
+ */
+async function holdStalled(resultPath: string, ms: number): Promise<void> {
+  if (ms <= 0) return;
+  const start = performance.now();
+  let pid = stalledPid(resultPath);
+  while (pid === undefined) {
+    if (performance.now() - start > childCapMs) throw new Error("Control process never stalled");
+    await Bun.sleep(5);
+    pid = stalledPid(resultPath);
+  }
+  await Bun.sleep(ms);
+  process.kill(pid, "SIGCONT");
+}
+
+function stallEnv(stallMs: number): Record<string, string> {
+  return stallMs > 0 ? { BROWSER_CONTROLS_STALL: "1" } : {};
+}
+
+async function synthetic(root: string, mode: string, stallMs = 0) {
   const resultPath = join(root, "result.json");
   const child = Bun.spawn([process.execPath, fixture, "supervise", mode, resultPath], {
-    env:
-      mode === "native-diagnostics"
-        ? { ...process.env, DEBUG: "pw:protocol", DEBUG_COLORS: "1" }
-        : process.env,
-    timeout: 4000,
+    env: {
+      ...process.env,
+      ...(mode === "native-diagnostics" ? { DEBUG: "pw:protocol", DEBUG_COLORS: "1" } : {}),
+      ...stallEnv(stallMs),
+    },
+    timeout: childCapMs,
     stdout: "pipe",
     stderr: "pipe",
   });
@@ -116,6 +158,7 @@ async function synthetic(root: string, mode: string) {
       child.exited,
       new Response(child.stdout).text(),
       new Response(child.stderr).text(),
+      holdStalled(resultPath, stallMs),
     ]);
     const summary = await Bun.file(resultPath).json();
     expect(summary.process.exitCode).toBe(mode === "forwarded-signal" ? 0 : code);
@@ -185,6 +228,18 @@ for (const [mode, expected] of [
     assertProcessOutcome(mode, expected));
 }
 
+// A loaded host can stall the control process for seconds; its outcome must still be reported.
+test.skipIf(process.platform !== "linux")(
+  "a control process stalled past four seconds still reports its passing outcome",
+  () =>
+    temporary(async (root) => {
+      const { code, summary } = await synthetic(root, "pass", 5_000);
+      expect(code).toBe(0);
+      expect(summary.process).toEqual({ kind: "exited", exitCode: 0, signalCode: null });
+      expect(summary.controls).toEqual([{ engine: "synthetic", control: "pass", status: "pass" }]);
+    }),
+);
+
 test("failed control verdict and its original error remain blocking", async () => {
   await temporary(async (root) => {
     const { code, summary } = await synthetic(root, "verdict-failure");
@@ -204,7 +259,7 @@ test("a process spawn exception retains its original identity and a final report
   await temporary(async (root) => {
     const resultPath = join(root, "result.json");
     const child = Bun.spawn([process.execPath, fixture, "supervise", "spawn-failure", resultPath], {
-      timeout: 4000,
+      timeout: childCapMs,
       stdout: "pipe",
       stderr: "pipe",
     });
@@ -233,61 +288,72 @@ function expectStopped(pid: number): void {
   expect(() => process.kill(pid, 0)).toThrow();
 }
 
+/** The orphan-stderr control under the outer browser supervisor, stalled for `stallMs`. */
+function orphanStderr(stallMs: number): Promise<void> {
+  return temporary(async (root) => {
+    const resultPath = join(root, "result.json");
+    const child = Bun.spawn(
+      [
+        process.execPath,
+        join(import.meta.dir, "../../scripts/browser-supervisor.ts"),
+        "500",
+        process.execPath,
+        fixture,
+        "supervise",
+        "orphan-stderr",
+        resultPath,
+      ],
+      {
+        env: {
+          ...process.env,
+          WAFFLE_BROWSER_PARENT: String(process.pid),
+          STORAGE_SCRATCH_ROOT: root,
+          ...stallEnv(stallMs),
+        },
+        timeout: childCapMs,
+        stdout: "pipe",
+        stderr: "pipe",
+      },
+    );
+    try {
+      const [code, stdout, stderr] = await Promise.all([
+        child.exited,
+        new Response(child.stdout).text(),
+        new Response(child.stderr).text(),
+        holdStalled(resultPath, stallMs),
+      ]);
+      expect(code).toBe(1);
+      const summary = await Bun.file(resultPath).json();
+      expect(summary.process).toEqual({ kind: "exited", exitCode: 23, signalCode: null });
+      expect(summary.exitCode).toBe(1);
+      expect(summary.controls).toEqual([
+        { engine: "synthetic", control: "orphan-stderr", status: "pass" },
+      ]);
+      expect(summary.supervisorError).toContain("stderr did not close");
+      expect(stdout).toContain('"browserControls":');
+      expect(stderr).toContain("CONTROL_ORPHAN_EXIT_23");
+      expect(await Bun.file(summary.stderrPath).text()).toBe("CONTROL_ORPHAN_EXIT_23\n");
+      const descendant = Number(await Bun.file(`${resultPath}.controls.json.orphan-pid`).text());
+      expect(Number.isSafeInteger(descendant) && descendant > 0).toBe(true);
+      expectStopped(descendant);
+      expect((await readdir(root)).some((name) => name.startsWith("wb-"))).toBe(false);
+    } finally {
+      if (child.exitCode === null) child.kill();
+      await child.exited;
+    }
+  });
+}
+
 test.skipIf(process.platform !== "linux")(
   "a descendant-held stderr pipe cannot block final results and outer cleanup",
-  async () => {
-    await temporary(async (root) => {
-      const resultPath = join(root, "result.json");
-      const child = Bun.spawn(
-        [
-          process.execPath,
-          join(import.meta.dir, "../../scripts/browser-supervisor.ts"),
-          "500",
-          process.execPath,
-          fixture,
-          "supervise",
-          "orphan-stderr",
-          resultPath,
-        ],
-        {
-          env: {
-            ...process.env,
-            WAFFLE_BROWSER_TIMEOUT: "2000",
-            WAFFLE_BROWSER_PARENT: String(process.pid),
-            STORAGE_SCRATCH_ROOT: root,
-          },
-          timeout: 4000,
-          stdout: "pipe",
-          stderr: "pipe",
-        },
-      );
-      try {
-        const [code, stdout, stderr] = await Promise.all([
-          child.exited,
-          new Response(child.stdout).text(),
-          new Response(child.stderr).text(),
-        ]);
-        expect(code).toBe(1);
-        const summary = await Bun.file(resultPath).json();
-        expect(summary.process).toEqual({ kind: "exited", exitCode: 23, signalCode: null });
-        expect(summary.exitCode).toBe(1);
-        expect(summary.controls).toEqual([
-          { engine: "synthetic", control: "orphan-stderr", status: "pass" },
-        ]);
-        expect(summary.supervisorError).toContain("stderr did not close");
-        expect(stdout).toContain('"browserControls":');
-        expect(stderr).toContain("CONTROL_ORPHAN_EXIT_23");
-        expect(await Bun.file(summary.stderrPath).text()).toBe("CONTROL_ORPHAN_EXIT_23\n");
-        const descendant = Number(await Bun.file(`${resultPath}.controls.json.orphan-pid`).text());
-        expect(Number.isSafeInteger(descendant) && descendant > 0).toBe(true);
-        expectStopped(descendant);
-        expect((await readdir(root)).some((name) => name.startsWith("wb-"))).toBe(false);
-      } finally {
-        if (child.exitCode === null) child.kill();
-        await child.exited;
-      }
-    });
-  },
+  () => orphanStderr(0),
+);
+
+// The outer supervisor's own deadline is not the test's: a stall must not turn the orphan's
+// pipe outcome into a supervisor stop.
+test.skipIf(process.platform !== "linux")(
+  "a stalled control under the outer supervisor still reports its descendant-held stderr pipe",
+  () => orphanStderr(5_000),
 );
 
 test("one-time control preparation remains a successful reported process", async () => {
@@ -345,7 +411,7 @@ for (const signal of ["SIGINT", "SIGTERM"])
       const resultPath = join(root, "interrupted.json");
       const mode = `interrupted-${signal}`;
       const child = Bun.spawn([process.execPath, fixture, "supervise", mode, resultPath], {
-        timeout: 4000,
+        timeout: childCapMs,
         stdout: "pipe",
         stderr: "pipe",
       });
