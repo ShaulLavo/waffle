@@ -27,8 +27,7 @@ import type { KernelProcessTable } from "../vfs/kernel/process-table.js";
 import type { VfsConnection, VfsIdentity } from "../vfs/runtime-bridge.js";
 import { VfsGuestClient } from "../vfs/transport/guest-client.js";
 import type { LaneSupervisor } from "../vfs/transport/supervisor.js";
-import type { KernelWorkerRequest } from "../vfs/worker/protocol.js";
-import { kernelWorkerClass } from "./fixtures/runtime-kernel-worker.js";
+import { hookKernelRequests, kernelWorkerClass } from "./fixtures/runtime-kernel-worker.js";
 import { testReservations } from "./fixtures/shared-memory-platform.js";
 import { inProcessOwner } from "./owner-page-helpers.js";
 
@@ -215,13 +214,7 @@ export async function ownerVfsFixture(options: OwnerVfsOptions = {}) {
   });
   const supervisor = await broker.ready();
   const kernel = host.kernel;
-  const hooks: { onRequest?: (req: KernelWorkerRequest) => void | Promise<void> } = {};
-  const handle = kernel.handleRequest.bind(kernel);
-  kernel.handleRequest = async (req, port, deliver) => {
-    await hooks.onRequest?.(req);
-    // Forward every argument: a bound spawn port replies through `deliver`.
-    return handle(req, port, deliver);
-  };
+  const hooks = hookKernelRequests(kernel);
   const processTable = Reflect.get(kernel, "processTable") as KernelProcessTable;
   const engine = Reflect.get(kernel, "engine") as VfsEngine;
   const kernelLanes = Reflect.get(

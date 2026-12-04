@@ -44,7 +44,7 @@ import type { LaneSupervisor } from "../vfs/transport/supervisor.js";
 import { ROOT_CALLER } from "../vfs/types.js";
 import { VFS_LANE_BYTES, type VfsIdentity } from "../vfs/runtime-bridge.js";
 import type { KernelWorkerRequest } from "../vfs/worker/protocol.js";
-import { kernelWorkerClass } from "./fixtures/runtime-kernel-worker.js";
+import { hookKernelRequests, kernelWorkerClass } from "./fixtures/runtime-kernel-worker.js";
 import { testReservations } from "./fixtures/shared-memory-platform.js";
 import { attachOwner, ownerWorker } from "./owner-page-helpers.js";
 
@@ -206,14 +206,7 @@ async function fixture(
       : parent.spawnAsync(root.pid, spec);
   const supervisor = await broker.ready();
   const kernel = fake.kernel;
-  // Every page request passes this hook first, in arrival order; a returned promise holds it.
-  const hooks: { onRequest?: (req: KernelWorkerRequest) => void | Promise<void> } = {};
-  const handle = kernel.handleRequest.bind(kernel);
-  kernel.handleRequest = async (req, port, deliver) => {
-    await hooks.onRequest?.(req);
-    // Forward every argument: a bound spawn port replies through `deliver`.
-    return handle(req, port, deliver);
-  };
+  const hooks = hookKernelRequests(kernel);
   const processTable = Reflect.get(kernel, "processTable") as KernelProcessTable;
   const engine = Reflect.get(kernel, "engine") as VfsEngine;
   const lanes = () =>
