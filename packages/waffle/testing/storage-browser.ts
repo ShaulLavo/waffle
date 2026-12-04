@@ -6,6 +6,7 @@ import {
 } from "../vfs/diskfs/format.js";
 import { workspaceDatabaseName } from "../vfs/diskfs/workspace-database.js";
 import { VfsError } from "../vfs/runtime-bridge.js";
+import { applyDiskRecords, type DiskRecord } from "./indexeddb-disk-records.js";
 import {
   opfsVolumeDirectory,
   removeOpfsDirectoryEntry,
@@ -88,8 +89,6 @@ function idbRequest<T>(request: IDBRequest<T>): Promise<T> {
   });
 }
 
-type DiskRecord = readonly [key: IDBValidKey, value: unknown];
-
 const EPOCH_KEY = ["ctrl", "epoch"];
 const META_KEYS = [
   ["meta", 0],
@@ -102,41 +101,54 @@ function openDiskDatabase(workspace: string): Promise<IDBDatabase> {
   return idbRequest(request);
 }
 
-/** Raw records of a closed IndexedDB diskfs volume, undefined where absent. */
+/** A stored record, present even when the value stored under its key is `undefined`. */
+interface StoredRecord {
+  readonly value: unknown;
+}
+
+async function readRecord(store: IDBObjectStore, key: IDBValidKey) {
+  const [count, value] = await Promise.all([
+    idbRequest(store.count(key)),
+    idbRequest<unknown>(store.get(key)),
+  ]);
+  return count === 0 ? undefined : ({ value } satisfies StoredRecord);
+}
+
+/** Raw records of a closed IndexedDB diskfs volume, undefined where the key is absent. */
 async function readDiskRecords(workspace: string, keys: readonly IDBValidKey[]) {
   const db = await openDiskDatabase(workspace);
   try {
     const store = db.transaction("disk", "readonly").objectStore("disk");
-    return await Promise.all(keys.map((key) => idbRequest<unknown>(store.get(key))));
+    return await Promise.all(keys.map((key) => readRecord(store, key)));
   } finally {
     db.close();
   }
 }
 
-/** Put raw records into a closed IndexedDB diskfs volume; an undefined value deletes the key. */
-async function writeDiskRecords(workspace: string, records: readonly DiskRecord[]): Promise<void> {
+/** Store `puts` (an `undefined` value included) and remove `deletes` in a closed volume. */
+async function writeDiskRecords(
+  workspace: string,
+  puts: readonly DiskRecord[],
+  deletes: readonly IDBValidKey[] = [],
+): Promise<void> {
   const db = await openDiskDatabase(workspace);
   try {
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction("disk", "readwrite");
-      const store = tx.objectStore("disk");
-      for (const [key, value] of records) {
-        if (value === undefined) store.delete(key);
-        else store.put(value, key);
-      }
-      tx.oncomplete = () => resolve();
-      tx.onabort = () => reject(tx.error);
-    });
+    await applyDiskRecords(db, puts, deletes);
   } finally {
     db.close();
   }
 }
 
-function sameRecord(left: unknown, right: unknown): boolean {
+function sameValue(left: unknown, right: unknown): boolean {
   if (!(left instanceof Uint8Array) || !(right instanceof Uint8Array)) {
     return JSON.stringify(left) === JSON.stringify(right);
   }
   return left.byteLength === right.byteLength && left.every((byte, i) => byte === right[i]);
+}
+
+function sameRecord(left: StoredRecord | undefined, right: StoredRecord | undefined): boolean {
+  if (!left || !right) return left === right;
+  return sameValue(left.value, right.value);
 }
 
 /** Mount workspace 0, expect the mount to be refused, and expect `keys` to hold what they held. */
@@ -318,10 +330,20 @@ const workspaceCases: readonly WorkspaceCase[] = [
       await first.writeFile("/kept.txt", "kept");
       await first.dispose();
       const name = workspace(0);
-      await writeDiskRecords(name, [
-        [META_KEYS[0]!, new Uint8Array(16)],
-        [META_KEYS[1]!, undefined],
-      ]);
+      await writeDiskRecords(name, [[META_KEYS[0]!, new Uint8Array(16)]], [META_KEYS[1]!]);
+      await expectRefusedUnchanged(open, name, [EPOCH_KEY, ...META_KEYS]);
+    },
+  },
+  {
+    label: "refuses a superblock slot that stores undefined instead of reformatting",
+    workspaces: 1,
+    backends: ["indexeddb"],
+    async run(open, _physical, workspace) {
+      const first = await open(0);
+      await first.writeFile("/kept.txt", "kept");
+      await first.dispose();
+      const name = workspace(0);
+      await writeDiskRecords(name, [[META_KEYS[0]!, undefined]], [META_KEYS[1]!]);
       await expectRefusedUnchanged(open, name, [EPOCH_KEY, ...META_KEYS]);
     },
   },
@@ -335,18 +357,14 @@ const workspaceCases: readonly WorkspaceCase[] = [
       await first.dispose();
       const name = workspace(0);
       const slots = await readDiskRecords(name, META_KEYS);
-      const future = slots.map((slot, i): DiskRecord => {
-        const envelope = slot instanceof Uint8Array ? decodeSuperblockSlot(slot) : undefined;
-        if (!envelope) return [META_KEYS[i]!, slot];
-        return [
-          META_KEYS[i]!,
-          encodeSuperblockSlot({ ...envelope, majorVersion: FORMAT_MAJOR_V1 + 1 }),
-        ];
+      const future = slots.flatMap((slot, i): DiskRecord[] => {
+        const bytes = slot?.value;
+        const envelope = bytes instanceof Uint8Array ? decodeSuperblockSlot(bytes) : undefined;
+        if (!envelope) return [];
+        const next = encodeSuperblockSlot({ ...envelope, majorVersion: FORMAT_MAJOR_V1 + 1 });
+        return [[META_KEYS[i]!, next]];
       });
-      check(
-        future.some(([, slot]) => slot !== undefined),
-        "The volume has no superblock to rewrite",
-      );
+      check(future.length > 0, "The volume has no superblock to rewrite");
       await writeDiskRecords(name, future);
       await expectRefusedUnchanged(open, name, [EPOCH_KEY, ...META_KEYS]);
     },
@@ -363,7 +381,7 @@ const workspaceCases: readonly WorkspaceCase[] = [
       await filesystem.dispose();
       const [epoch] = await readDiskRecords(workspace(0), [EPOCH_KEY]);
       check(
-        (epoch as { epoch?: number } | undefined)?.epoch === 2,
+        (epoch?.value as { epoch?: number } | undefined)?.epoch === 2,
         `Expected the mount to claim epoch 2, found ${JSON.stringify(epoch)}`,
       );
     },

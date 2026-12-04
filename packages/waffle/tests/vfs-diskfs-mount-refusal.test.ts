@@ -1,5 +1,5 @@
-import { describe, expect, test } from "bun:test";
-import { BLOCK_SIZE } from "../vfs/index.js";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { BLOCK_SIZE, Errno, VfsErrnoError } from "../vfs/index.js";
 import {
   CorruptDiskError,
   DiskfsDriver,
@@ -7,25 +7,67 @@ import {
   FaultingMemoryDisk,
   decodeSuperblockSlot,
   encodeSuperblockSlot,
+  unpackPbn,
 } from "../vfs/diskfs/index.js";
-import type { ExtentDisk } from "../vfs/diskfs/disk.js";
-import { copyMetaSlot } from "../vfs/diskfs/idb-disk.js";
+import type { ExtentDisk, SelectVolumeRoot } from "../vfs/diskfs/disk.js";
+import { IndexedDbExtentDisk, metaSlotImage } from "../vfs/diskfs/idb-disk.js";
+import { readVolumeHeadInOrder } from "../vfs/diskfs/volume-head.js";
+import { applyDiskRecords, type DiskRecord } from "../testing/indexeddb-disk-records.js";
+import {
+  installFakeBrowserStorage,
+  type FakeBrowserStorage,
+} from "./fixtures/fake-browser-storage.js";
 
 const enc = new TextEncoder();
+const EPOCH_KEY = ["ctrl", "epoch"];
+const META_KEYS: readonly [IDBValidKey, IDBValidKey] = [
+  ["meta", 0],
+  ["meta", 1],
+];
 
 type Slots = readonly [Uint8Array, Uint8Array];
+/** Stored slot bytes, undefined where the slot is absent. */
+type StoredSlots = readonly [Uint8Array | undefined, Uint8Array | undefined];
+type DiskRecords = readonly DiskRecord[];
+
+async function expectCorrupt(promise: Promise<unknown>, code: CorruptDiskError["code"]) {
+  const error = await promise.then(
+    () => undefined,
+    (reason: unknown) => reason,
+  );
+  expect(error).toBeInstanceOf(CorruptDiskError);
+  expect((error as CorruptDiskError).code).toBe(code);
+}
+
+function decodeStored(slot: Uint8Array | undefined) {
+  return slot ? decodeSuperblockSlot(slot) : undefined;
+}
+
+function newestSlot([slot0, slot1]: StoredSlots): 0 | 1 {
+  const sequence0 = decodeStored(slot0)?.commitSequence ?? -1n;
+  const sequence1 = decodeStored(slot1)?.commitSequence ?? -1n;
+  return sequence0 > sequence1 ? 0 : 1;
+}
+
+function newest(slots: StoredSlots) {
+  const envelope = decodeStored(slots[newestSlot(slots)]);
+  if (!envelope) throw new Error("No valid superblock slot");
+  return envelope;
+}
+
+function newestRootKey(slots: StoredSlots): IDBValidKey {
+  const { extent, block } = unpackPbn(newest(slots).rootRef.pbn);
+  return ["block", extent, block];
+}
 
 /**
- * A memory disk with IndexedDB's two mount-time behaviours: superblock slots stored as raw values
- * (absent, or whatever was put) and an ownership claim. `events` records the claim and every
- * superblock read and write in order.
+ * A memory disk with an observable ownership claim. `events` records the claim, every volume
+ * head read, and every root publish in order.
  */
 interface ClaimingDisk {
   readonly disk: ExtentDisk;
   readonly image: FaultingMemoryDisk;
   readonly events: string[];
-  /** Raw stored slots; when unset, the memory image's own slots serve reads. */
-  stored?: readonly [unknown, unknown];
   /** Runs inside the claim, as an earlier owner's late commit would land just before the fence. */
   onClaim?: () => void;
 }
@@ -42,10 +84,9 @@ function claiming(image = new FaultingMemoryDisk()): ClaimingDisk {
       events.push("claim");
       state.onClaim?.();
     },
-    async readMeta(slot, into) {
-      events.push("read-meta");
-      if (state.stored) copyMetaSlot(state.stored[slot], into);
-      else await image.readMeta(slot, into);
+    readVolumeHead(selectRoot: SelectVolumeRoot) {
+      events.push("read-head");
+      return readVolumeHeadInOrder(image, selectRoot);
     },
     async publishRoot(...args) {
       events.push("publish");
@@ -62,15 +103,6 @@ function claiming(image = new FaultingMemoryDisk()): ClaimingDisk {
   return state;
 }
 
-async function expectCorrupt(promise: Promise<unknown>, code: CorruptDiskError["code"]) {
-  const error = await promise.then(
-    () => undefined,
-    (reason: unknown) => reason,
-  );
-  expect(error).toBeInstanceOf(CorruptDiskError);
-  expect((error as CorruptDiskError).code).toBe(code);
-}
-
 async function readSlots(disk: ExtentDisk): Promise<Slots> {
   const slot0 = new Uint8Array(BLOCK_SIZE);
   const slot1 = new Uint8Array(BLOCK_SIZE);
@@ -84,53 +116,29 @@ function setSlots(disk: FaultingMemoryDisk, [slot0, slot1]: Slots): void {
   disk.overwriteDurableMeta(1, slot1);
 }
 
-/** A formatted volume with `files` committed: its image and its slots after each commit. */
-async function volumeHistory(files: number) {
+async function commitFile(driver: DiskfsDriver, file: number): Promise<void> {
+  const stage = await driver.openFileStage({ mode: 0o644 });
+  await driver.appendFileStage(stage, new Uint8Array(BLOCK_SIZE).fill(file + 1));
+  await driver.commitFileStage(stage, 1n, enc.encode(`f${file}`));
+}
+
+/** A formatted memory volume with `files` committed: its image and its slots after each commit. */
+async function memoryHistory(files: number) {
   const disk = new FaultingMemoryDisk();
   const driver = await DiskfsDriver.open(disk, { formatIfEmpty: true, autoGc: false });
   const history = [await readSlots(disk)];
   for (let file = 0; file < files; file++) {
-    const stage = await driver.openFileStage({ mode: 0o644 });
-    await driver.appendFileStage(stage, new Uint8Array(BLOCK_SIZE).fill(file + 1));
-    await driver.commitFileStage(stage, 1n, enc.encode(`f${file}`));
+    await commitFile(driver, file);
     history.push(await readSlots(disk));
   }
-  const uuid = driver.uuid;
   const sequence = driver.currentCommitSequence;
   await driver.release();
-  return { image: disk.cloneAfterCrash(), history, uuid, sequence };
+  return { image: disk.cloneAfterCrash(), history, sequence };
 }
 
-describe("diskfs refuses a mount without touching the volume", () => {
-  const damaged: readonly (readonly [string, readonly [unknown, unknown]])[] = [
-    ["a 16-byte zero-filled slot 0 beside an absent slot 1", [new Uint8Array(16), undefined]],
-    ["a full zero-filled slot 0 beside an absent slot 1", [new Uint8Array(BLOCK_SIZE), undefined]],
-    ["a torn 4,095-byte slot 1 beside an absent slot 0", [undefined, new Uint8Array(4095)]],
-    ["a slot that holds no bytes", [undefined, "not a block"]],
-  ];
-  for (const [label, stored] of damaged) {
-    test(`${label} is refused, never formatted`, async () => {
-      const volume = claiming();
-      volume.stored = stored;
-      await expectCorrupt(DiskfsDriver.open(volume.disk, { formatIfEmpty: true }), "CORRUPT_DISK");
-      expect(volume.events).not.toContain("claim");
-      expect(volume.events).not.toContain("publish");
-      expect(volume.image.totalStoredBlocks()).toBe(0);
-    });
-  }
-
-  test("a damaged slot beside a valid one keeps the volume and its UUID", async () => {
-    const { image, history, uuid } = await volumeHistory(0);
-    const valid = history[0]!.find((slot) => decodeSuperblockSlot(slot));
-    const volume = claiming(image);
-    volume.stored = [valid, new Uint8Array(16)];
-    const driver = await DiskfsDriver.open(volume.disk, { formatIfEmpty: true, autoGc: false });
-    expect(driver.uuid).toEqual(uuid);
-    await driver.release();
-  });
-
-  test("a future-format volume is refused before ownership is claimed", async () => {
-    const { image, history } = await volumeHistory(1);
+describe("diskfs claims ownership only after the volume validates", () => {
+  test("a future-format volume is refused before the claim", async () => {
+    const { image, history } = await memoryHistory(1);
     const [slot0, slot1] = history.at(-1)!.map((slot) => {
       const envelope = decodeSuperblockSlot(slot);
       if (!envelope) return slot;
@@ -142,23 +150,18 @@ describe("diskfs refuses a mount without touching the volume", () => {
       DiskfsDriver.open(volume.disk, { formatIfEmpty: true }),
       "UNSUPPORTED_FORMAT",
     );
-    expect(volume.events).not.toContain("claim");
-    expect(volume.events).not.toContain("publish");
+    expect(volume.events).toEqual(["read-head"]);
   });
 
-  test("a volume with both slots absent still formats, after the claim", async () => {
+  test("an empty volume is claimed before it is formatted", async () => {
     const volume = claiming();
-    volume.stored = [undefined, undefined];
     const driver = await DiskfsDriver.open(volume.disk, { formatIfEmpty: true, autoGc: false });
-    const claim = volume.events.indexOf("claim");
-    expect(claim).toBeGreaterThan(-1);
-    expect(claim).toBeLessThan(volume.events.indexOf("publish"));
-    expect(driver.currentCommitSequence).toBeGreaterThan(0n);
+    expect(volume.events.slice(0, 4)).toEqual(["read-head", "claim", "read-head", "publish"]);
     await driver.release();
   });
 
   test("an accepted volume is reloaded under the claim", async () => {
-    const { image, history, sequence } = await volumeHistory(2);
+    const { image, history, sequence } = await memoryHistory(2);
     // Validation sees an older root; an earlier owner's commit lands just before the fence.
     setSlots(image, history[1]!);
     const volume = claiming(image);
@@ -169,23 +172,202 @@ describe("diskfs refuses a mount without touching the volume", () => {
   });
 });
 
+describe("IndexedDB volumes refuse a mount without changing it", () => {
+  const name = "mount-refusal";
+  let storage: FakeBrowserStorage;
+
+  beforeEach(() => {
+    storage = installFakeBrowserStorage();
+  });
+  afterEach(() => storage.restore());
+
+  function openDisk(options: { readonly create?: boolean; readonly signal?: AbortSignal } = {}) {
+    return IndexedDbExtentDisk.open({ workspaceId: name, dbName: name, ...options });
+  }
+
+  function sameKey(left: IDBValidKey, right: IDBValidKey): boolean {
+    return JSON.stringify(left) === JSON.stringify(right);
+  }
+
+  function request<T>(req: IDBRequest<T>): Promise<T> {
+    return new Promise((resolve, reject) => {
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  function rawDatabase(): Promise<IDBDatabase> {
+    return request(indexedDB.open(name, 1));
+  }
+
+  /** Every record in the volume, keys and values in key order. */
+  async function records(): Promise<DiskRecords> {
+    const db = await rawDatabase();
+    try {
+      const store = db.transaction("disk", "readonly").objectStore("disk");
+      const [keys, values] = await Promise.all([
+        request(store.getAllKeys()),
+        request(store.getAll()),
+      ]);
+      return keys.map((key, i) => [key, values[i]] as const);
+    } finally {
+      db.close();
+    }
+  }
+
+  async function epoch(): Promise<unknown> {
+    const all = await records();
+    return all.find(([key]) => sameKey(key, EPOCH_KEY))?.[1];
+  }
+
+  async function writeRecords(puts: DiskRecords, deletes: readonly IDBValidKey[] = []) {
+    const db = await rawDatabase();
+    try {
+      await applyDiskRecords(db, puts, deletes);
+    } finally {
+      db.close();
+    }
+  }
+
+  /** A formatted IndexedDB volume with `files` committed, and its records after each commit. */
+  async function volumeHistory(files: number) {
+    const driver = await DiskfsDriver.open(await openDisk(), {
+      formatIfEmpty: true,
+      autoGc: false,
+    });
+    const history = [await records()];
+    for (let file = 0; file < files; file++) {
+      await commitFile(driver, file);
+      history.push(await records());
+    }
+    await driver.release();
+    return history;
+  }
+
+  function slotsOf(all: DiskRecords): StoredSlots {
+    const slot = (key: IDBValidKey) =>
+      all.find(([stored]) => sameKey(stored, key))?.[1] as Uint8Array | undefined;
+    return [slot(META_KEYS[0]), slot(META_KEYS[1])];
+  }
+
+  const damaged: readonly (readonly [string, DiskRecords])[] = [
+    ["a 16-byte zero-filled slot 0", [[META_KEYS[0], new Uint8Array(16)]]],
+    ["a full zero-filled slot 0", [[META_KEYS[0], new Uint8Array(BLOCK_SIZE)]]],
+    ["a torn 4,095-byte slot 1", [[META_KEYS[1], new Uint8Array(4095)]]],
+    ["a slot 1 that holds no bytes", [[META_KEYS[1], "not a block"]]],
+    ["a slot 0 that stores undefined", [[META_KEYS[0], undefined]]],
+  ];
+  for (const [label, stored] of damaged) {
+    test(`${label} beside an absent slot is refused, never formatted`, async () => {
+      await (await openDisk()).close();
+      await writeRecords(stored);
+      const before = await records();
+      const disk = await openDisk();
+      await expectCorrupt(DiskfsDriver.open(disk, { formatIfEmpty: true }), "CORRUPT_DISK");
+      await disk.close();
+      expect(await records()).toEqual(before);
+    });
+  }
+
+  test("a damaged slot beside a valid one keeps the volume and its UUID", async () => {
+    const [formatted] = await volumeHistory(0);
+    const slots = slotsOf(formatted!);
+    const { uuid } = newest(slots);
+    await writeRecords([[META_KEYS[1 - newestSlot(slots)]!, undefined]]);
+    const driver = await DiskfsDriver.open(await openDisk(), { formatIfEmpty: true });
+    expect(driver.uuid).toEqual(uuid);
+    await driver.release();
+  });
+
+  test("a future-format volume is refused without advancing the epoch", async () => {
+    const [formatted] = await volumeHistory(0);
+    const future = slotsOf(formatted!).flatMap((slot, i) => {
+      const envelope = decodeStored(slot);
+      if (!envelope) return [];
+      const bytes = encodeSuperblockSlot({ ...envelope, majorVersion: FORMAT_MAJOR_V1 + 1 });
+      return [[META_KEYS[i]!, bytes] as const];
+    });
+    await writeRecords(future);
+    const before = await records();
+    const disk = await openDisk();
+    await expectCorrupt(DiskfsDriver.open(disk, { formatIfEmpty: true }), "UNSUPPORTED_FORMAT");
+    await disk.close();
+    expect(await records()).toEqual(before);
+    expect(await epoch()).toEqual({ schema: 1, epoch: 1 });
+  });
+
+  test("a volume with both slots absent formats and claims epoch 1", async () => {
+    const driver = await DiskfsDriver.open(await openDisk(), { formatIfEmpty: true });
+    await driver.release();
+    expect(await epoch()).toEqual({ schema: 1, epoch: 1 });
+    const reopened = await DiskfsDriver.open(await openDisk({ create: false }));
+    expect(reopened.uuid).toEqual(driver.uuid);
+    await reopened.release();
+    expect(await epoch()).toEqual({ schema: 1, epoch: 2 });
+  });
+
+  test("a commit and collection during validation never split the volume head", async () => {
+    const history = await volumeHistory(2);
+    // Rewind to a state whose next commit rewrites slot 0, so reading the slots in separate
+    // transactions would see the older head and then find its root block collected.
+    const index = history.findIndex((state, i) => i > 0 && newestSlot(slotsOf(state)) === 0);
+    expect(index).toBeGreaterThan(0);
+    const older = history[index - 1]!;
+    const newer = history[index]!;
+    const db = await rawDatabase();
+    try {
+      await applyDiskRecords(db, older);
+      const disk = await openDisk({ create: false });
+      const opening = DiskfsDriver.open(disk, { autoGc: false });
+      // The earlier owner commits the newer head and collects the older root block.
+      const committing = applyDiskRecords(db, newer, [newestRootKey(slotsOf(older))]);
+      const driver = await opening;
+      await committing;
+      expect(driver.currentCommitSequence).toBe(newest(slotsOf(newer)).commitSequence);
+      await driver.release();
+    } finally {
+      db.close();
+    }
+  });
+
+  test("cancelling the mount while the claim is pending leaves the epoch", async () => {
+    await volumeHistory(0);
+    const cancel = new AbortController();
+    const disk = await openDisk({ create: false, signal: cancel.signal });
+    const claim = disk.claimOwnership();
+    cancel.abort(new VfsErrnoError(Errno.ECANCELED, "mount cancelled"));
+    const error = await claim.then(
+      () => undefined,
+      (reason: unknown) => reason,
+    );
+    expect((error as VfsErrnoError).errno).toBe(Errno.ECANCELED);
+    expect(await epoch()).toEqual({ schema: 1, epoch: 1 });
+    const writing = disk.write({ extent: 0, block: 0 }, new Uint8Array(BLOCK_SIZE));
+    expect(((await writing.catch((reason: unknown) => reason)) as VfsErrnoError).errno).toBe(
+      Errno.ESTALE,
+    );
+    await disk.close();
+  });
+});
+
 describe("IndexedDB superblock slot images", () => {
   test("only an absent slot reads as empty", () => {
-    const into = new Uint8Array(BLOCK_SIZE).fill(7);
-    copyMetaSlot(undefined, into);
-    expect(into.every((byte) => byte === 0)).toBe(true);
-    for (const stored of [new Uint8Array(16), new Uint8Array(BLOCK_SIZE), new ArrayBuffer(8), 0]) {
-      into.fill(7);
-      copyMetaSlot(stored, into);
-      expect(into.every((byte) => byte === 0xff)).toBe(true);
+    expect(metaSlotImage(undefined).every((byte) => byte === 0)).toBe(true);
+    const stored = [
+      undefined,
+      new Uint8Array(16),
+      new Uint8Array(BLOCK_SIZE),
+      new ArrayBuffer(8),
+      0,
+    ];
+    for (const value of stored) {
+      expect(metaSlotImage({ value }).every((byte) => byte === 0xff)).toBe(true);
     }
   });
 
   test("a stored full slot reads back unchanged", async () => {
-    const { history } = await volumeHistory(0);
-    const slot = history[0]!.find((bytes) => decodeSuperblockSlot(bytes))!;
-    const into: Uint8Array = new Uint8Array(BLOCK_SIZE);
-    copyMetaSlot(slot.buffer.slice(0), into);
-    expect(into).toEqual(slot);
+    const { history } = await memoryHistory(0);
+    const slot = history[0]![newestSlot(history[0]!)];
+    expect(metaSlotImage({ value: slot.buffer.slice(0) })).toEqual(new Uint8Array(slot));
   });
 });
