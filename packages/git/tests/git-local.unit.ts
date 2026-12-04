@@ -293,6 +293,50 @@ for (const [name, rewrite] of [
     assert.equal(await fs.readFile(`${root}/foo`, "utf8"), "foo two\n");
   });
 
+/** Every other index-writing command, run on an index whose racy window still covers a same-size
+ * edit to `foo`. `side` changes only `bar`, and one stash entry changes `bar`. The commands that
+ * need a clean tree find the edit and refuse (exit 1) before they write; `commit` writes and
+ * keeps `foo` dirty. None loses the edit. */
+for (const [argv, status] of [
+  [["checkout", "side"], 1],
+  [["switch", "side"], 1],
+  [["merge", "side"], 1],
+  [["merge", "--no-ff", "side"], 1],
+  [["stash", "apply"], 1],
+  [["stash", "pop"], 1],
+  [["commit", "--allow-empty", "-m", "empty"], 0],
+] as const)
+  test(`git ${argv.join(" ")} keeps a racily dirty entry dirty or refuses`, async (context) => {
+    const root = await fs.mkdtemp(join(tmpdir(), "waffle-git-racy-"));
+    context.after(() => fs.rm(root, { recursive: true, force: true }));
+    const clock = coarseClock(1_000_000_000_000);
+    const git = commandOn(root, clock.fs);
+    await git("init");
+    await clock.write(`${root}/foo`, "foo one\n");
+    await clock.write(`${root}/bar`, "bar one\n");
+    await git("add", "foo", "bar");
+    await git("commit", "-m", "base");
+    await git("checkout", "-b", "side");
+    await clock.write(`${root}/bar`, "bar side\n");
+    await git("add", "bar");
+    await git("commit", "-m", "side");
+    await git("checkout", "main");
+    await clock.write(`${root}/bar`, "bar stash\n");
+    await git("stash", "push");
+    await clock.write(`${root}/foo`, "foo two\n");
+    clock.tick();
+    const result = await captureGit((invocation) => runGit(clock.fs, invocation), {
+      argv,
+      cwd: root,
+      env: fixture.provenance.environment,
+    });
+    assert.equal(result.status, status, result.stderr);
+    if (status === 1) assert.equal(result.stderr, "git: local changes would be overwritten\n");
+    assert.equal(await fs.readFile(`${root}/foo`, "utf8"), "foo two\n");
+    assert.match(await git("status", "--porcelain"), /^ M foo$/m);
+    assert.match(await git("status", "--porcelain"), /^ M foo$/m);
+  });
+
 /** Review round 2's repro: a file truncated to nothing in the tick it was written is smudged to
  * size 0 by the next index write, so only a content check, as native's, shows it changed. */
 test("a same-tick truncation stays dirty once the index is rewritten, and checkout refuses it", async (context) => {
