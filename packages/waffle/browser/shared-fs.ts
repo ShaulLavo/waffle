@@ -57,10 +57,11 @@ import type {
 import { consentToRelease, releaseTimeout } from "../vfs/ownership/takeover.js";
 import { VfsOwnerLostError } from "../vfs/transport/lane-layout.js";
 import { VfsWorkerHostClient } from "../vfs/worker/host-client.js";
-import type {
-  Entry,
-  HostWatchNotification,
-  KernelWorkerMountConfig,
+import {
+  ReplySendError,
+  type Entry,
+  type HostWatchNotification,
+  type KernelWorkerMountConfig,
 } from "../vfs/worker/protocol.js";
 import type { OperationBinding } from "./operations/protocol.js";
 import { RollbackError } from "./rollback-error.js";
@@ -444,6 +445,12 @@ export class SharedFilesystem {
   private workersStopped = false;
   /** The kernel Worker is terminated: nothing it would answer can arrive. */
   private kernelStopped = false;
+  /**
+   * The kernel refused startup. The host client is fenced with the startup error: nothing the
+   * kernel was asked can still settle, and only its shutdown can be asked for. Not proof that
+   * the kernel Worker stopped.
+   */
+  private startupFenced = false;
   private fatal: Error | undefined;
   private disposal: Promise<void> | undefined;
 
@@ -489,7 +496,7 @@ export class SharedFilesystem {
     }
     this.kernelWorker = worker;
     const { client, ready } = this.startupStep(() =>
-      VfsWorkerHostClient.create(
+      VfsWorkerHostClient.createForOwner(
         {
           mounts,
           ...(options.filesystemBudget?.tmpfsBytes !== undefined
@@ -501,7 +508,7 @@ export class SharedFilesystem {
             : {}),
           ...(releaseHandler ? { releaseTimeoutMs } : {}),
         },
-        { worker },
+        worker,
       ),
     );
     this.host = client;
@@ -517,7 +524,14 @@ export class SharedFilesystem {
         this.admit(() => client.mounts.bind(source, at, bindOptions)),
       unmount: (id, unmountOptions) => this.admit(() => client.mounts.unmount(id, unmountOptions)),
     };
-    this.startupStep(() => onStartupStage?.("opening"));
+    this.startupStep(
+      () => onStartupStage?.("opening"),
+      () => {
+        // Construction aborts: nothing will own this client's readiness or its exit watch.
+        ready.catch(() => {});
+        client.stopExitWatch();
+      },
+    );
     const abandoned = Promise.withResolvers<never>();
     this.abandonStartup = abandoned.reject;
     this.readyPromise = Promise.race([ready, abandoned.promise]).then(
@@ -538,7 +552,7 @@ export class SharedFilesystem {
         const mapped = normalizeError(abandoned ?? err, this.vfs.implementation);
         this.fatal = mapped;
         // A disposal in flight is awaiting the kernel's answer; it stops the Workers itself.
-        if (!this.disposed) attemptStop(() => this.stopWorkers());
+        if (!this.disposed) this.failStartup(client, err, mapped);
         if (this._state.status !== "disposed")
           this.transitionState({ status: "failed", error: mapped });
         onStartupStage?.("failed", mapped);
@@ -549,11 +563,29 @@ export class SharedFilesystem {
     if (ownership?.signal) this.abandonStartupOn(ownership.signal);
   }
 
-  /** A startup step after the Workers exist: a throw stops them before it escapes. */
-  private startupStep<T>(step: () => T): T {
+  /**
+   * A kernel that started, but whose ready reply was lost, is disposed like a ready one: disposal
+   * joins it, closes it through its OPFS I/O Worker, then stops the Workers. A kernel that refused
+   * startup never answers the requests already posted to it, so they reject with the startup
+   * error, and its Workers stop now. A kernel that cannot be stopped still gets its shutdown
+   * request at disposal, so it releases its workspace locks.
+   */
+  private failStartup(client: VfsWorkerHostClient, cause: unknown, mapped: Error): void {
+    if (cause instanceof ReplySendError && cause.succeeded) return;
+    this.startupFenced = true;
+    client.fence(mapped);
+    attemptStop(() => this.stopWorkers());
+  }
+
+  /**
+   * A startup step after the Workers exist: a throw runs `abort`, then stops them before it
+   * escapes.
+   */
+  private startupStep<T>(step: () => T, abort?: () => void): T {
     try {
       return step();
     } catch (error) {
+      abort?.();
       stopAfterFailure(error, () => this.stopWorkers());
       throw error;
     }
@@ -937,9 +969,9 @@ export class SharedFilesystem {
     // workspace lock is cancelled by the kernel's disposal first, or joining them never ends.
     const abandoned = this.startupPending() ? this.host.dispose() : undefined;
     await this.joinAdmitted();
-    // A failed startup or a lost owner already stopped the kernel Worker.
+    // A lost owner cannot be asked; a refused startup's kernel, if still live, still can.
     if (abandoned) await abandoned;
-    else if (!this.kernelStopped) await this.host.dispose();
+    else if (!this.kernelStopped && !this.ownershipLost) await this.host.dispose();
   }
 
   /**
@@ -982,6 +1014,8 @@ export class SharedFilesystem {
     if (this.kernelStopped) return;
     this.kernelWorker.terminate();
     this.kernelStopped = true;
+    // Its exit is this page's own doing, not a loss. Startup may have failed before a client.
+    (this.host as VfsWorkerHostClient | undefined)?.stopExitWatch();
   }
 
   /** Whether this facade terminated its kernel and OPFS I/O Workers. */
@@ -1247,6 +1281,22 @@ export class SharedFilesystem {
     await this.readyPromise;
     await this.joinAdmitted();
     if (!this.ownershipLost) await this.host.drain();
+  }
+
+  /**
+   * Runtime disposal's barrier. A startup failure or a readiness error was already reported by
+   * `ready()`, and a lost owner by the state change, so neither is reported again. A kernel that
+   * failed startup or was lost has nothing left to join; one still running is joined.
+   */
+  async drainForDisposal(): Promise<void> {
+    await this.readyPromise.catch(() => {});
+    await this.joinAdmitted();
+    if (this.startupFenced || this.ownershipLost) return;
+    try {
+      await this.host.drain();
+    } catch (error) {
+      if (!this.ownershipLost) throw error;
+    }
   }
 
   stat(path: string, options: StatOptions = {}): Promise<PathStat | undefined> {

@@ -242,13 +242,8 @@ test("kernel postMessage startup failure fails the filesystem and terminates its
   await expect(runtime.filesystem.ready()).rejects.toThrow("transfer failed");
   expect(runtime.filesystem.state).toMatchObject({ status: "failed" });
   expect(events).toEqual(["filesystem:stop"]);
-  // Disposal still releases every owner and reports the startup failure it could not drain.
-  const disposal = await runtime.dispose().then(
-    () => undefined,
-    (error: unknown) => error,
-  );
-  expect(disposal).toBeInstanceOf(Error);
-  expect((disposal as Error).message).toBe("transfer failed");
+  // ready() already reported the startup failure; disposal releases every owner and resolves.
+  await runtime.dispose();
   expect(runtime.disposed).toBe(true);
   expect(create().disposed).toBe(false);
 });
