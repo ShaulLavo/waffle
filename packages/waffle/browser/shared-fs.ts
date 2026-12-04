@@ -370,6 +370,12 @@ export class SharedFilesystem {
   private readonly allocateLane: LaneAllocator | undefined;
   /** Rolled-back successor lanes, reused before the ledger is charged for a new one. */
   private readonly spareLanes: SharedArrayBuffer[] = [];
+  /**
+   * Ledger lanes by the VFS pid whose Workers they were posted to, held weakly so finalization
+   * stays the backstop. `releaseLanes` returns them once those Workers have physically stopped.
+   */
+  private readonly chargedLanes = new Map<number, WeakRef<SharedArrayBuffer>[]>();
+  private readonly releaseLane: ((sab: SharedArrayBuffer) => void) | undefined;
   private _state: SharedFilesystemState = Object.freeze({ status: "opening" });
   private disposed = false;
   private sealed = false;
@@ -394,6 +400,9 @@ export class SharedFilesystem {
             kind: "fixed-buffer",
             length: bytes(VFS_LANE_BYTES),
           })
+      : undefined;
+    this.releaseLane = reservations
+      ? (sab) => reservations.release("filesystem-root", sab)
       : undefined;
     this.machineId = machineIdFor(options.machineId, storage);
     this.onStateChange = options.onStateChange;
@@ -505,15 +514,42 @@ export class SharedFilesystem {
   }
 
   createIdentity(): VfsIdentity {
-    return allocateVfsIdentity({
-      allocator: this.allocator,
-      ownerEpoch: this.ownerEpoch,
-      rootRevocation: this.rootRevocation,
-      ownerStates: this.ownerStates,
-      caller: { uid: 1000, gid: 1000, umask: 0o022 },
-      ...(this.allocateLane ? { allocateLane: this.allocateLane } : {}),
-      ...(this.machineId !== undefined ? { machineId: this.machineId } : {}),
-    });
+    return this.chargeLane(
+      allocateVfsIdentity({
+        allocator: this.allocator,
+        ownerEpoch: this.ownerEpoch,
+        rootRevocation: this.rootRevocation,
+        ownerStates: this.ownerStates,
+        caller: { uid: 1000, gid: 1000, umask: 0o022 },
+        ...(this.allocateLane ? { allocateLane: this.allocateLane } : {}),
+        ...(this.machineId !== undefined ? { machineId: this.machineId } : {}),
+      }),
+    );
+  }
+
+  /** Record a ledger lane under the process whose Workers will hold it. */
+  private chargeLane(identity: VfsIdentity): VfsIdentity {
+    if (!this.releaseLane) return identity;
+    const lanes = this.chargedLanes.get(identity.pid) ?? [];
+    lanes.push(new WeakRef(identity.sab));
+    this.chargedLanes.set(identity.pid, lanes);
+    return identity;
+  }
+
+  /**
+   * Every Worker that held `identity`'s process lanes, primary and thread lanes alike, has
+   * physically stopped, and the filesystem fence already let go of them. Return their charges
+   * now instead of waiting for a finalization callback that may never run. The root lane lives
+   * as long as the runtime; disposal returns it.
+   */
+  releaseLanes(identity: Pick<VfsIdentity, "pid">): void {
+    if (identity.pid === this.rootIdentity.pid) return;
+    const lanes = this.chargedLanes.get(identity.pid);
+    this.chargedLanes.delete(identity.pid);
+    for (const lane of lanes ?? []) {
+      const sab = lane.deref();
+      if (sab) this.releaseLane?.(sab);
+    }
   }
 
   connect(identity: VfsIdentity, _headroom: Headroom | null = null): VfsConnection {
@@ -545,7 +581,9 @@ export class SharedFilesystem {
     if (this.disposed || isVfsIdentityRevoked(source)) {
       throw new FilesystemError(11, "Filesystem is revoked or disposed");
     }
-    const identity = createProcessVfsIdentity(source, source.posixOwner, this.allocateLane);
+    const identity = this.chargeLane(
+      createProcessVfsIdentity(source, source.posixOwner, this.allocateLane),
+    );
     const channel = new MessageChannelConstructor();
     this.lanes.set(identity.laneId, identity);
     this.stagedPorts.set(identity.laneId, channel.port2);
@@ -559,7 +597,7 @@ export class SharedFilesystem {
       // Tracked like a reap, so `drain` joins it; the lane stays ours until the kernel confirms.
       await this.released(this.track(this.host.exitProcess(identity.pid)));
       this.lanes.delete(identity.laneId);
-      if (unclaimed) this.spareLane(identity.sab);
+      if (unclaimed) this.spareLane(identity);
     };
     try {
       const kernelFds = keptFds.length
@@ -594,11 +632,18 @@ export class SharedFilesystem {
    * Keep a rolled-back lane for the next one, so its reservation is capacity this facade can
    * use again at once. The ledger still charges it: the buffer stays reachable from here.
    */
-  private spareLane(sab: SharedArrayBuffer): void {
+  private spareLane(identity: VfsIdentity): void {
     // A rollback that settles after disposal began must not refill the emptied pool.
-    if (!this.allocateLane || this.disposed || this.spareLanes.length >= SPARE_LANES) return;
-    new Uint8Array(sab).fill(0);
-    this.spareLanes.push(sab);
+    if (!this.allocateLane || this.disposed) return;
+    // No Worker ever held an unclaimed lane, so one the pool cannot keep returns at once.
+    if (this.spareLanes.length >= SPARE_LANES) {
+      this.releaseLanes(identity);
+      return;
+    }
+    // A spare belongs to the next identity that takes it; this pid had no other lane.
+    this.chargedLanes.delete(identity.pid);
+    new Uint8Array(identity.sab).fill(0);
+    this.spareLanes.push(identity.sab);
   }
 
   private dropStagedPort(laneId: number): void {
@@ -618,7 +663,7 @@ export class SharedFilesystem {
     if (this.disposed || isVfsIdentityRevoked(identity)) {
       throw new FilesystemError(11, "Filesystem is revoked or disposed");
     }
-    const sibling = createSiblingVfsIdentity(identity, this.allocateLane);
+    const sibling = this.chargeLane(createSiblingVfsIdentity(identity, this.allocateLane));
     let lanes = this.siblingLanes.get(identity.pid);
     if (!lanes) {
       lanes = new Map();
@@ -741,6 +786,7 @@ export class SharedFilesystem {
     this.disposed = true;
     // Spare lanes go with the facade; the runtime's ledger disposal returns their charges.
     this.spareLanes.length = 0;
+    this.chargedLanes.clear();
     this.beginRuntimeDispose();
     try {
       // Admitted operations wait for startup. A persistent startup still waiting on its

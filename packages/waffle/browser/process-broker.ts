@@ -976,6 +976,21 @@ export class BrowserProcessBroker {
       return;
     }
     this.rootDirectories.allocationStopped(pid);
+    const filesystem = this.rootFilesystem(pid);
+    if (filesystem) this.options.filesystem.releaseLanes?.(filesystem);
+  }
+  /** The lanes a root's controller or bootstrap was handed, if it still has a record. */
+  private rootFilesystem(pid: number): FilesystemIdentity | undefined {
+    const controlled = this.controllerFor(pid)?.filesystem;
+    if (controlled) return controlled;
+    const transport = this.transport.get(pid);
+    if (!transport) return undefined;
+    try {
+      return filesystemIdentity(transport);
+    } catch {
+      // A root without filesystem metadata holds no lane of ours.
+      return undefined;
+    }
   }
   rootControlAllocated(pid: number, buffer: SharedArrayBuffer): void {
     this.rootDirectories.rootControlAllocated(pid, buffer);

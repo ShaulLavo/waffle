@@ -1155,6 +1155,7 @@ export class ProcessImages {
         .then((owner) => (owner ? owner.stop() : this.stopUnstartedThread(child)))
         .then(() => {
           child.stopped = true;
+          this.options.filesystem.releaseLanes?.(child.filesystem);
           if (this.children.get(child.context.pid) === child)
             this.children.delete(child.context.pid);
           this.host.retireController(child.context.pid, child.controller);
@@ -1178,6 +1179,7 @@ export class ProcessImages {
       if (child.replacementAcknowledged) this.options.filesystem.reap(child.filesystem);
       child.group?.stopped();
       child.workerImage?.retireAllocation();
+      this.options.filesystem.releaseLanes?.(child.filesystem);
       if (this.children.get(child.context.pid) === child) this.children.delete(child.context.pid);
       // Its accepted bytes stay with the root; its unused credit returns to other writers.
       child.output?.retire();

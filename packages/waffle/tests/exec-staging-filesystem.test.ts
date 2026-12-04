@@ -127,6 +127,7 @@ async function fixture(
       revoke: (identity) => fs.revoke(identity),
       reap: (identity) => fs.reap(identity),
       quiesce: (identity) => fs.quiesce(identity),
+      releaseLanes: (identity) => fs.releaseLanes(identity),
       stageSuccessor: (source, keptFds) => fs.stageSuccessor(source, keptFds),
       discardFd: (transferId) => fs.discardFd(transferId),
     },
@@ -397,6 +398,60 @@ test("repeated execs return every successor's lane charge to the runtime ledger"
   expect(f.lanes()).toBe(0);
   expect(f.pageLanes()).toBe(0);
 });
+
+/** A bounded ledger whose finalization callbacks never run, as ECMAScript allows. */
+function withheldFinalization() {
+  const platform = declareSharedMemoryPlatform({
+    kind: "bounded",
+    budgetBytes: bytes(256 * 1024 ** 2),
+    counts: { fixedBuffer: true, sharedMemory: true, privateMemory: true },
+  });
+  return new SharedMemoryLedger(platform, undefined, () => ({ register() {} })).openRuntime(
+    platform,
+  );
+}
+
+/** Charged lanes on the ledger, attached or not. */
+function chargedLanes(reservations: RuntimeReservations): number {
+  return reservations.snapshot().holders.filter((holder) => holder.label === "filesystem-root")
+    .length;
+}
+
+test("spawn and exit cycles return every lane at physical stop, with finalization withheld", async () => {
+  const reservations = withheldFinalization();
+  const f = await fixture(async () => 0, reservations);
+  // The filesystem's own root and the fixture's runtime root keep theirs for the runtime's life.
+  const roots = chargedLanes(reservations);
+  const steady: number[] = [];
+  for (let cycle = 0; cycle < 8; cycle++) {
+    const image = await f.source();
+    f.supervisor.kill(image.pid, 9);
+    image.unwound();
+    await image.exit;
+    await f.fs.drain();
+    expect(f.alive(image.identity.pid)).toBe(false);
+    steady.push(reservations.snapshot().availableBytes!);
+  }
+  // Only the roots' lanes are left, and the budget never ratchets down.
+  expect(chargedLanes(reservations)).toBe(roots);
+  expect(new Set(steady).size).toBe(1);
+  expect(f.diagnostics).toEqual([]);
+});
+
+for (const outcome of ["attach-refused", "killed-in-clone", "retired"] as const)
+  test(`exec cycles that end ${outcome} never ratchet the budget, with finalization withheld`, async () => {
+    const reservations = withheldFinalization();
+    const f = await fixture(async () => 0, reservations);
+    const roots = chargedLanes(reservations);
+    const steady: number[] = [];
+    for (let cycle = 0; cycle < 6; cycle++) {
+      expect(f.alive(await execOnce(f, outcome))).toBe(false);
+      steady.push(reservations.snapshot().availableBytes!);
+    }
+    // The roots' lanes, plus one rolled-back spare kept for reuse.
+    expect(chargedLanes(reservations)).toBe(roots + (outcome === "retired" ? 0 : 1));
+    expect(new Set(steady).size).toBe(1);
+  });
 
 test("a rolled-back successor's lane is capacity an immediate retry uses at the budget limit", async () => {
   const platform = declareSharedMemoryPlatform({

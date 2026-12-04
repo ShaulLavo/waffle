@@ -335,6 +335,12 @@ export interface RuntimeReservations {
    * function withdraws the promise when construction of the tree fails afterwards. */
   dataCapacity(root: SharedArrayBuffer, bytes: ReservedBytes): () => void;
   ownsBuffer(label: RuntimeBufferLabel, buffer: SharedArrayBuffer): boolean;
+  /**
+   * Returns the charge for a buffer this runtime constructed, once nothing it started can reach
+   * it any more: its owner dropped it and every Worker it was posted to has physically stopped.
+   * A later finalization receipt only clears the record. Anything else is ignored.
+   */
+  release(label: RuntimeBufferLabel, buffer: SharedArrayBuffer): void;
   admit(plan: ProcessPlan): Ticket;
   snapshot(): SharedMemorySnapshot;
   check(
@@ -488,6 +494,7 @@ export class SharedMemoryLedger {
         const holder = this.values.get(buffer);
         return holder?.runtime === runtime && holder.label === label && holder.state === "live";
       },
+      release: (label, buffer) => this.releaseLive(buffer, runtime, label),
       admit: (plan) => this.admit(runtime, sizing, plan),
       snapshot: () => this.snapshot(),
       check: (plan) => {
@@ -953,6 +960,8 @@ export class SharedMemoryLedger {
         if (settled) return;
         settled = true;
         this.holders.delete(holder.id);
+        // The grant's state word went only to the stopped Worker.
+        this.releaseLive(state);
         const consumed = consumedControlBytes(grant);
         if (!consumed) return;
         const debt = this.record(
@@ -1424,6 +1433,14 @@ export class SharedMemoryLedger {
       else if (this.groupBackings.get(holder)?.exposed) holder.state = "awaiting-collection";
       else this.releaseOwned(holder);
     }
+  }
+  /** Return a live buffer's charge, if it is still live and matches the given owner. */
+  private releaseLive(buffer: SharedArrayBuffer, runtime?: symbol, label?: HolderLabel): void {
+    const holder = this.values.get(buffer);
+    if (!holder || holder.state !== "live") return;
+    if (runtime !== undefined && holder.runtime !== runtime) return;
+    if (label !== undefined && holder.label !== label) return;
+    this.releaseOwned(holder);
   }
   private releaseOwned(holder: Holder): void {
     this.holders.delete(holder.id);

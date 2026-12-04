@@ -56,6 +56,11 @@ export interface ProcessFilesystem {
   revoke(identity: FilesystemIdentity): void;
   reap(identity: FilesystemIdentity): void;
   quiesce(identity: FilesystemIdentity): Promise<void>;
+  /**
+   * Every Worker that held the process's lanes has physically stopped: return their charges.
+   * Called once per process, after its fence and its ticket's physical stop.
+   */
+  releaseLanes?(identity: FilesystemIdentity): void;
   discardFd?(transferId: bigint): void;
   sweep?(): void;
 }
