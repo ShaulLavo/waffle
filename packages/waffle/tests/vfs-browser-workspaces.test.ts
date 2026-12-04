@@ -87,6 +87,7 @@ test("the workspaces entry point exports a lazy browser-backed API", async () =>
       "open",
       "remove",
       "requestTakeover",
+      "setMetadata",
     ].toSorted(),
   );
   expect(idb.opened).toEqual([]);
@@ -107,6 +108,8 @@ test("create formats an IndexedDB volume and list/inspect read only the catalog"
     backend: "indexeddb",
     format: "waffle-diskfs-v1",
     retention: "persistent",
+    metadata: {},
+    metadataVersion: 1,
   });
   expect(idb.databases.has(`waffle-diskfs-${info.id}`)).toBe(true);
   expectErrno(await rejection(api.create({ name: " " })), Errno.EINVAL);

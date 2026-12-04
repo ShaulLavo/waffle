@@ -20,10 +20,12 @@ import type {
   OperationReceipt,
   WorkspaceId,
   WorkspaceInfo,
+  WorkspaceMetadata,
   WorkspaceRemovalResult,
   WorkspaceSession,
   WorkspacesApi,
 } from "./types.js";
+import { checkedWorkspaceMetadata } from "./workspace-metadata.js";
 
 /** Exclusive authority over one workspace's storage, held while it is open. */
 export interface AcquiredVolumeLease {
@@ -43,7 +45,16 @@ export interface VolumeLeaseProvider {
 }
 
 export interface WorkspaceCatalogStore extends WorkspaceCatalogSink {
-  createRecord(name: string): Promise<WorkspaceInfo>;
+  /** Issue and format a workspace whose record starts at `metadataVersion` 1. */
+  createRecord(name: string, metadata: WorkspaceMetadata): Promise<WorkspaceInfo>;
+  /**
+   * Replace `id`'s published record with `change(record)` in one atomic step, and return it.
+   * Fails ENOENT when `id` is not published; a throwing `change` writes nothing.
+   */
+  updateRecord(
+    id: WorkspaceId,
+    change: (info: WorkspaceInfo) => WorkspaceInfo,
+  ): Promise<WorkspaceInfo>;
   createDraftRecord(name: string): Promise<WorkspaceInfo>;
   listRecords(): Promise<readonly WorkspaceInfo[]>;
   getRecord(id: WorkspaceId): Promise<WorkspaceInfo | undefined>;
@@ -190,11 +201,18 @@ export function createWorkspacesApi(deps: WorkspacesBackendDeps): WorkspacesApi 
     removeDraftVolume(deps, draftId);
 
   return {
-    create(options: { readonly name: string }): Promise<WorkspaceInfo> {
+    async create(options: {
+      readonly name: string;
+      readonly metadata?: WorkspaceMetadata;
+    }): Promise<WorkspaceInfo> {
       if (options.name.trim().length === 0) {
-        return Promise.reject(new VfsErrnoError(Errno.EINVAL, "Workspace name must be non-empty"));
+        throw new VfsErrnoError(Errno.EINVAL, "Workspace name must be non-empty");
       }
-      return deps.catalog.createRecord(options.name);
+      return deps.catalog.createRecord(
+        options.name,
+        // Only an omitted bag defaults; `null` is not a JSON object and fails EINVAL.
+        checkedWorkspaceMetadata(options.metadata === undefined ? {} : options.metadata),
+      );
     },
 
     list(): Promise<readonly WorkspaceInfo[]> {
@@ -205,6 +223,24 @@ export function createWorkspacesApi(deps: WorkspacesBackendDeps): WorkspacesApi 
       const record = await deps.catalog.getRecord(id);
       if (!record) throw new VfsErrnoError(Errno.ENOENT, `Workspace ${id} not found`);
       return record;
+    },
+
+    async setMetadata(
+      id: WorkspaceId,
+      metadata: WorkspaceMetadata,
+      options?: { readonly ifVersion?: number },
+    ): Promise<WorkspaceInfo> {
+      const checked = checkedWorkspaceMetadata(metadata);
+      const ifVersion = options?.ifVersion;
+      return deps.catalog.updateRecord(id, (info) => {
+        if (ifVersion !== undefined && ifVersion !== info.metadataVersion) {
+          throw new VfsErrnoError(
+            Errno.ESTALE,
+            `Workspace ${id} metadata is at version ${info.metadataVersion}, not ${ifVersion}`,
+          );
+        }
+        return { ...info, metadata: checked, metadataVersion: info.metadataVersion + 1 };
+      });
     },
 
     async open(
