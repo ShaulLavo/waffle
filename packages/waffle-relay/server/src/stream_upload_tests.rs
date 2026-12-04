@@ -79,7 +79,7 @@ fn poll_saturated(pump: &mut Pump<'_, UploadClient>, cx: &mut Context<'_>) -> Po
         }
         match step {
             Poll::Ready(step) => pump.handle(step).unwrap(),
-            Poll::Pending if queued >= window / 2 => return Poll::Ready(()),
+            Poll::Pending if queued >= window / 4 => return Poll::Ready(()),
             Poll::Pending => return Poll::Pending,
         }
     }

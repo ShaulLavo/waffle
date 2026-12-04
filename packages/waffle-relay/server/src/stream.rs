@@ -358,7 +358,7 @@ async fn dial(peer: SocketAddr, receive_window: u32) -> Result<TcpStream, TcpErr
     let _ = socket.set_tcp_keepalive(&keepalive);
     #[cfg(target_os = "linux")]
     socket
-        .set_tcp_notsent_lowat(receive_window)
+        .set_tcp_notsent_lowat(receive_window / 2)
         .map_err(|error| TcpErrorCode::from_dial(&error))?;
     #[cfg(not(target_os = "linux"))]
     let _ = receive_window;
