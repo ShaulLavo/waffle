@@ -668,6 +668,25 @@ test("a signal that is not an AbortSignal rejects with a TypeError and nothing e
   expect(catalog.env.probe.acquires).toBe(1);
 });
 
+test("the browser API rejects a signal that is not an AbortSignal with only a TypeError", async () => {
+  const storage = installFakeBrowserStorage();
+  try {
+    const api = createBrowserWorkspacesApi();
+    const { id } = await api.create({ name: "browser-bad-signal" });
+    const unhandled = await unhandledDuring(async () => {
+      const options = { signal: 1 } as unknown as WorkspaceOpenOptions;
+      expect(await rejection(api.open(id, options))).toBeInstanceOf(TypeError);
+      // A fail-fast open succeeds only once anything the rejected open started has let go.
+      await storage.locks.whenFree(`waffle-diskfs-lock-${id}`);
+      const session = await api.open(id);
+      await session.close();
+    });
+    expect(unhandled).toEqual([]);
+  } finally {
+    storage.restore();
+  }
+});
+
 test("a late lease whose release throws synchronously after EINTR stays contained", async () => {
   const info = await memoryWorkspaces().workspaces.create({ name: "throwing-release" });
   const acquiring = Promise.withResolvers<void>();
