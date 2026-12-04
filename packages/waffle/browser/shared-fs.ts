@@ -1,6 +1,7 @@
 import { MessageChannelConstructor } from "../proc/intrinsics/host.js";
 import { validateMachineId } from "../core/devices.js";
 import { FilesystemError, type FileHandle, type WatchBatch } from "../core/filesystem.js";
+import { decodePathBytes } from "../core/path-bytes.js";
 import { allocateSharedControl } from "../memory/control.js";
 import { bytes, type Headroom, type RuntimeReservations } from "../memory/reservations.js";
 import { Errno, isVfsErrnoError } from "../vfs/errno.js";
@@ -285,7 +286,7 @@ function kernelMounts(
 }
 
 function kernelMount(spec: MountSpec): KernelWorkerMountConfig {
-  const at = typeof spec.at === "string" ? spec.at : textDecoder.decode(spec.at);
+  const at = typeof spec.at === "string" ? spec.at : decodePathBytes(spec.at);
   return { ...spec, at, ...(spec.type === "diskfs" ? { catalog: true } : {}) };
 }
 
