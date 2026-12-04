@@ -1195,22 +1195,42 @@ const replacingCallers: SourceHunk[] = (
 }));
 
 /**
- * Upstream's library `stash` apply (`applyTreeChanges`) writes the work tree before it stages
- * anything. Like native `stash apply`, which holds `index.lock` from its first index read to its
- * index write, it now takes the lock exclusively first, refuses every queued index change that
- * would make a path both a file and a directory, deletions included, and only then writes the
- * work tree and the index under the same lock. So a refusal, or a lock another Git command
- * holds, leaves the work tree and index as they were, and no other command stages in between.
- * Native Git 2.56 records a stashed file `d` over a staged `d/x` as a conflict at stage 3 and
- * exits 1, which upstream's apply cannot. The CLI's own `stash apply` does not use this path.
- * The managers entry bundles it too.
+ * Upstream's library `stash` apply walks each pair of stash commits and, pass by pass, writes the
+ * work tree and then stages, each pass under its own lock. Native `stash apply` takes
+ * `index.lock` before it reads any tree, holds it to its one index write, and refuses an index
+ * update it cannot make before it changes any file. The apply now does the same: it takes the
+ * lock exclusively first, so a lock another Git command holds is reported before anything else.
+ * It then works out every pass and applies every queued index change, deletions and conflicts
+ * between the changes included, to the index in memory. Only when all of them hold does it write
+ * the work tree, pass by pass, and then the index once. A refusal leaves the work tree and index
+ * as they were, and no other command can stage between the passes. Native Git 2.56 records a
+ * stashed file `d` over a staged `d/x` as a conflict at stage 3 and exits 1, which upstream's
+ * apply cannot. The CLI's own `stash apply` does not use this path, and cherry-pick's one pass
+ * takes the same lock. The managers entry bundles it too.
  */
 const stashApplyHunks: SourceHunk[] = [
   {
-    pristine: `  // apply the changes to work dir
-  await acquireLock(gitdir, async () => {
-    for (const op of ops) {`,
-    patched: `  // Waffle: hold index.lock from the check through the index write; see stashApplyHunks.
+    pristine: `async function applyTreeChanges({
+  fs,
+  dir,
+  gitdir,
+  stashCommit,
+  parentCommit,
+  wasStaged,
+}) {
+  const dirRemoved = [];
+  const stageUpdated = [];`,
+    patched: `// Waffle: one pass, as cherry-pick applies it, under the lock; see stashApplyHunks.
+async function applyTreeChanges({ fs, dir, gitdir, stashCommit, parentCommit, wasStaged }) {
+  await withApplyLock(fs, gitdir, async cache => {
+    const pass = await analyzeTreeChanges({ fs, dir, gitdir, stashCommit, parentCommit, wasStaged });
+    await applyPasses({ fs, dir, gitdir, cache, passes: [pass] });
+  });
+}
+
+// Waffle: take index.lock exclusively before any tree is read, and hold it through the index
+// write, as native stash apply does.
+async function withApplyLock(fs, gitdir, body) {
   const promises = fs._original_unwrapped_fs.promises ?? fs._original_unwrapped_fs;
   const indexLock = join(gitdir, 'index.lock');
   try {
@@ -1219,38 +1239,119 @@ const stashApplyHunks: SourceHunk[] = [
     if (error?.code !== 'EEXIST') throw error
     throw new Error(\`Unable to create '\${indexLock}': File exists. Another git process seems to be running in this repository; if not, remove the file and try again.\`)
   }
-  const indexCache = { indexLock: { held: true } };
+  const cache = { indexLock: { held: true } };
   try {
-  // Waffle: refuse a file/directory conflict in any queued index change before the work tree
-  // changes.
-  await GitIndexManager.acquire({ fs, gitdir, cache: indexCache }, async index => {
-    for (const { filepath } of stageUpdated) index._replaceConflicts(filepath, false);
-  });
+    return await body(cache)
+  } finally {
+    cache.indexLock.held = false;
+    await promises.unlink(indexLock).catch(() => {});
+  }
+}
 
+// Waffle: every pass's index changes go into the index in memory first, so a refused one throws
+// before any file is written and nothing is published; then each pass writes the work tree, and
+// the index is written once.
+async function applyPasses({ fs, dir, gitdir, cache, passes }) {
+  await GitIndexManager.acquire({ fs, gitdir, cache }, async index => {
+    for (const { stageUpdated } of passes) {
+      stageUpdated.forEach(({ filepath, stats, oid }) => {
+        index.insert({ filepath, stats, oid });
+      });
+    }
+    for (const { ops, dirRemoved } of passes) {
+      await writeWorkdirOps({ fs, dir, gitdir, ops, dirRemoved });
+    }
+  });
+}
+
+// Waffle: what one pass changes, worked out before anything is written.
+async function analyzeTreeChanges({
+  fs,
+  dir,
+  gitdir,
+  stashCommit,
+  parentCommit,
+  wasStaged,
+}) {
+  const dirRemoved = [];
+  const stageUpdated = [];`,
+  },
+  {
+    pristine: `  // apply the changes to work dir
+  await acquireLock(gitdir, async () => {
+    for (const op of ops) {`,
+    patched: `  return { ops, dirRemoved, stageUpdated }
+}
+
+// Waffle: upstream's work-tree writes for one pass, unchanged.
+async function writeWorkdirOps({ fs, dir, gitdir, ops, dirRemoved }) {
   // apply the changes to work dir
   await acquireLock(gitdir, async () => {
     for (const op of ops) {`,
   },
   {
-    pristine: `  // update the stage
+    pristine: `  });
+
+  // update the stage
   await GitIndexManager.acquire({ fs, gitdir, cache: {} }, async index => {
     stageUpdated.forEach(({ filepath, stats, oid }) => {
       index.insert({ filepath, stats, oid });
     });
   });
 }`,
-    patched: `  // update the stage
-  await GitIndexManager.acquire({ fs, gitdir, cache: indexCache }, async index => {
-    stageUpdated.forEach(({ filepath, stats, oid }) => {
-      index.insert({ filepath, stats, oid });
+    patched: `  });
+}`,
+  },
+  {
+    pristine: `  // compare the stash commit tree with its parent commit
+  for (let i = 0; i < stashParents.length - 1; i++) {
+    const applyingCommit = await _readCommit({
+      fs,
+      cache: {},
+      gitdir,
+      oid: stashParents[i + 1],
     });
-  });
-  } finally {
-    // Waffle: give up the lock this apply took, after its last index write.
-    indexCache.indexLock.held = false;
-    await promises.unlink(indexLock).catch(() => {});
+    const wasStaged = applyingCommit.commit.message.startsWith('stash-Index');
+
+    await applyTreeChanges({
+      fs,
+      dir,
+      gitdir,
+      stashCommit: stashParents[i + 1],
+      parentCommit: stashParents[i],
+      wasStaged,
+    });
   }
 }`,
+    patched: `  // Waffle: one lock over every pass, taken before any tree is read; see stashApplyHunks.
+  await withApplyLock(fs, gitdir, async cache => {
+    const passes = [];
+    // compare the stash commit tree with its parent commit
+    for (let i = 0; i < stashParents.length - 1; i++) {
+      const applyingCommit = await _readCommit({
+        fs,
+        cache: {},
+        gitdir,
+        oid: stashParents[i + 1],
+      });
+      const wasStaged = applyingCommit.commit.message.startsWith('stash-Index');
+
+      passes.push(
+        await analyzeTreeChanges({
+          fs,
+          dir,
+          gitdir,
+          stashCommit: stashParents[i + 1],
+          parentCommit: stashParents[i],
+          wasStaged,
+        })
+      );
+    }
+    await applyPasses({ fs, dir, gitdir, cache, passes });
+  });
+}`,
+    // Only the core entry has the stash command.
+    core: true,
   },
 ];
 

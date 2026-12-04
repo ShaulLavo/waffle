@@ -64,7 +64,7 @@
       "Check the index version before its checksum, skip an all-zero checksum, and refuse index versions other than 2 and assume-unchanged entries with a plain error",
       "Refuse a required index extension, such as a split index's link",
       "Remove the same-stage entries a new stage-0 index entry conflicts with as a file or a directory, only in checkout, merge, merge --abort, reset -- <path> and Waffle's add staging, whose native counterparts pass ADD_CACHE_OK_TO_REPLACE",
-      "Hold index.lock in the library stash apply from its check through its index write, and refuse a file/directory conflict in any index change it will make before it changes the work tree"
+      "Hold one index.lock in the library stash apply from before it reads the stash trees through its one index write, and apply every index change in memory before it changes the work tree"
     ],
     "licenseSha256": "b916888fb16893c3a1df138543f994b96bb6892d74b6777c3a080d9cd2520c48"
   },
