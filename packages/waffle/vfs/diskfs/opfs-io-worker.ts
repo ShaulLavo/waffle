@@ -155,7 +155,10 @@ async function isMetadataContention(file: FileSystemFileHandle, error: unknown):
   if (error.name !== "InvalidStateError") return false;
   // WebKit uses InvalidStateError for lock contention and for invalid file handles.
   // getFile checks the same handle without acquiring the sync access lock.
-  return file.getFile().then(() => true, () => false);
+  return file.getFile().then(
+    () => true,
+    () => false,
+  );
 }
 
 async function openSyncAccessHandle(
