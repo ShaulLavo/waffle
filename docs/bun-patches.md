@@ -871,7 +871,7 @@ Two files created by the patch are original Waffle code:
 
 ## isomorphic-git source patch
 
-`packages/git/scripts/patch-git-source.ts` patches the npm package `isomorphic-git` 1.44.5 (upstream revision `dea0848b332e60945e3b588adbb368fe7daca110`, MIT) in place before `waffle-git` bundles or runs it. It refuses any file whose SHA-256, after removing its own hunks, differs from the pristine digests recorded in `packages/git/third-party/git/provenance.json`, and it is idempotent. The patched files are `index.js`, `index.cjs`, `managers/index.js`, `managers/index.cjs` and `models/index.js`. The `changes` list in that provenance file names every hunk:
+`packages/git/scripts/patch-git-source.ts` patches the npm package `isomorphic-git` 1.44.5 (upstream revision `dea0848b332e60945e3b588adbb368fe7daca110`, MIT) in place before `waffle-git` bundles or runs it. It refuses any file whose SHA-256, after removing its own hunks, differs from the pristine digests recorded in `packages/git/third-party/git/provenance.json`, and it is idempotent. When Bun's global store links the package's install directory to a store entry that every checkout shares, the script first replaces that link with a private copy, so a patch never changes another checkout's copy. The patched files are `index.js`, `index.cjs`, `managers/index.js`, `managers/index.cjs` and `models/index.js`. The `changes` list in that provenance file names every hunk:
 
 - `compareStats` compares nanosecond timestamps and rehashes files in the racy-index window.
 - The ESM builds import the browser `Buffer` module locally instead of relying on a global.

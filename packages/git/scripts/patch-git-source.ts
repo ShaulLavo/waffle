@@ -1,7 +1,17 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { readFileSync, writeFileSync, renameSync, rmSync } from "node:fs";
-import { resolve } from "node:path";
+import {
+  cpSync,
+  existsSync,
+  lstatSync,
+  readFileSync,
+  readlinkSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const original = "  return staleness\n}";
@@ -227,7 +237,7 @@ const browserBuffer = "import { Buffer } from 'buffer';\n";
 
 /** One bounded upstream correctness patch, applied before bundling or running Git. */
 export function patchGitSource(root = resolve(import.meta.dirname, "..")) {
-  const directory = resolve(root, "node_modules/isomorphic-git");
+  const directory = privatePackage(installRoot(root), resolve(root, "node_modules/isomorphic-git"));
   const manifest: unknown = JSON.parse(readFileSync(resolve(directory, "package.json"), "utf8"));
   assert.ok(manifest && typeof manifest === "object" && "version" in manifest);
   assert.equal(manifest.version, "1.44.5");
@@ -287,5 +297,53 @@ export function replacePatchedFile(path: string, content: string) {
     renameSync(temporary, path);
   } finally {
     if (created) rmSync(temporary, { force: true });
+  }
+}
+
+/** The install that owns `root`'s packages: the nearest directory with Bun's `node_modules/.bun`. */
+function installRoot(root: string) {
+  for (let directory = resolve(root); ; directory = dirname(directory)) {
+    if (existsSync(join(directory, "node_modules/.bun"))) return directory;
+    if (dirname(directory) === directory) return resolve(root);
+  }
+}
+
+/**
+ * Return `directory` with every link on its path kept inside `owner`. Bun's global store
+ * (`install.globalStore`) links `node_modules/.bun/<package>` to a directory that every install on
+ * the machine shares, so patching through that link would change the package for every other
+ * checkout. Walk the path one link at a time and replace a link that leaves `owner` with a private
+ * copy. The copy keeps the store's dependency links, made absolute so they still resolve.
+ */
+export function privatePackage(owner: string, directory: string) {
+  const home = realpathSync(owner);
+  const inside = (path: string) => path === home || path.startsWith(`${home}/`);
+  let pending = relative(owner, directory).split("/");
+  let path = home;
+  for (let hops = 0; pending.length; ) {
+    path = join(path, pending.shift()!);
+    if (!lstatSync(path).isSymbolicLink()) continue;
+    const target = resolve(dirname(path), readlinkSync(path));
+    if (!inside(target)) {
+      privateCopy(path, realpathSync(target));
+      continue;
+    }
+    assert.ok(++hops <= 40, `too many links resolving ${directory}`);
+    pending = relative(home, target).split("/").concat(pending);
+    path = home;
+  }
+  return path;
+}
+
+/** Replace the link at `link` with a copy of `target`. Node's copy rewrites relative links in
+ * it to absolute ones, and its files are new, so later patches cannot reach the store. */
+function privateCopy(link: string, target: string) {
+  const temporary = `${link}.waffle-private-${process.pid}`;
+  try {
+    cpSync(target, temporary, { recursive: true });
+    rmSync(link);
+    renameSync(temporary, link);
+  } finally {
+    rmSync(temporary, { recursive: true, force: true });
   }
 }
