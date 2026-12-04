@@ -717,7 +717,12 @@ impl<'a, C: Carrier> Pump<'a, C> {
     /// no read is waiting for the carrier.
     fn poll_target_read(&mut self, cx: &mut Context<'_>) -> Poll<Step> {
         let credit = self.inbox.state.send_credit();
-        if self.target_eof || self.pending.is_some() || self.inbox.state.local_fin || credit == 0 {
+        if self.pending.is_some() {
+            return Poll::Pending;
+        }
+        if self.target_eof || self.inbox.state.local_fin || credit == 0 {
+            // No read can follow until credit returns: a stalled stream keeps no read buffer.
+            self.read_buffer = BytesMut::new();
             return Poll::Pending;
         }
         let limit = credit.min(MAX_DATA_BYTES as u64) as usize;

@@ -5,11 +5,12 @@ use std::cell::Cell;
 use tokio::io::AsyncWriteExt;
 use tokio::net::{TcpListener, TcpSocket};
 
-/// Counts frame-sized allocations made on a thread that asked for counting.
+/// Counts frame-sized allocations made, and those still live, on a thread that asked for counting.
 struct FrameAllocations;
 
 thread_local! {
     static COUNTED: Cell<Option<usize>> = const { Cell::new(None) };
+    static LIVE: Cell<isize> = const { Cell::new(0) };
 }
 
 // SAFETY: every call forwards to the system allocator unchanged; counting touches only a
@@ -33,6 +34,7 @@ unsafe impl GlobalAlloc for FrameAllocations {
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        release(layout);
         unsafe { System.dealloc(ptr, layout) }
     }
 }
@@ -41,7 +43,22 @@ fn count(layout: Layout) {
     if layout.size() < MAX_DATA_BYTES {
         return;
     }
-    let _ = COUNTED.try_with(|counted| counted.set(counted.get().map(|seen| seen + 1)));
+    let _ = COUNTED.try_with(|counted| {
+        let Some(seen) = counted.get() else { return };
+        counted.set(Some(seen + 1));
+        LIVE.set(LIVE.get() + 1);
+    });
+}
+
+fn release(layout: Layout) {
+    if layout.size() < MAX_DATA_BYTES {
+        return;
+    }
+    let _ = COUNTED.try_with(|counted| {
+        if counted.get().is_some() {
+            LIVE.set(LIVE.get() - 1);
+        }
+    });
 }
 
 #[global_allocator]
@@ -203,6 +220,38 @@ async fn a_download_releases_its_read_buffer_at_the_target_eof() {
         drop(pump);
         assert!(client.fin);
         assert_eq!(client.payload, sent);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_download_out_of_send_credit_releases_its_read_buffer() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let sent = download();
+        let (target, _source) = queued_download(&sent).await;
+        let relay = test_relay();
+        let counters = FlowCounters::default();
+        let mut client = DownloadClient::default();
+        // Credit for half the download: the target still has data when credit runs out.
+        let credit = DOWNLOAD / 2;
+        let state = FlowState::new(64 * 1024, credit as u32);
+        client.payload.reserve(DOWNLOAD);
+        let mut pump = Pump::new(&mut client, target, state, &counters, &relay);
+        LIVE.set(0);
+        COUNTED.set(Some(0));
+        let stalled = |pump: &Pump<'_, DownloadClient>| pump.inbox.state.handed == credit as u64;
+        poll_fn(|cx| poll_until(&mut pump, cx, stalled)).await;
+
+        let live = LIVE.get();
+        COUNTED.set(None);
+
+        // The stream waits for credit with nothing pending, and the client dropped every frame, so
+        // no frame-sized allocation outlives the reads.
+        assert!(pump.pending.is_none());
+        assert_eq!(live, 0, "frame-sized allocations still live");
+        drop(pump);
+        assert_eq!(client.payload, sent[..credit]);
     })
     .await
     .unwrap();
