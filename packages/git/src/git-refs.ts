@@ -1,11 +1,11 @@
-import * as git from "isomorphic-git";
+import * as git from "#isomorphic-git";
 import {
   checkRefnameFormat,
   GitShallowManager,
   readPackedRefs,
   type PackedRefs,
-} from "isomorphic-git/managers";
-import { FileSystem } from "isomorphic-git/models";
+} from "#isomorphic-git/managers";
+import { FileSystem } from "#isomorphic-git/models";
 import { GitFailure, type GitContext } from "./git-context";
 
 /** Native Git's `ref_rev_parse_rules`: the full refs a short name can mean, in priority order. */

@@ -1,7 +1,21 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
-import { readFileSync, writeFileSync, renameSync, rmSync } from "node:fs";
-import { resolve } from "node:path";
+import { createHash, randomBytes } from "node:crypto";
+import {
+  existsSync,
+  mkdirSync,
+  lstatSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  readlinkSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { basename, dirname, join, posix, relative, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { fileURLToPath } from "node:url";
 
 const original = "  return staleness\n}";
@@ -974,67 +988,376 @@ const decodedAbort = "const content = new TextDecoder().decode(entry.content);";
 const binaryAbort = "const content = entry.content;";
 const browserBuffer = "import { Buffer } from 'buffer';\n";
 
-/** One bounded upstream correctness patch, applied before bundling or running Git. */
+/** Unpatched upstream files the copy needs, with their SHA-256 digests: the manifest (module type,
+ * `sideEffects`, dependencies) and the CommonJS models entry that the `require` condition names. */
+const unchanged = [
+  ["package.json", "a73d5ae691fc61f15c26cb2f16113c5810eb4f6c8446b1cb73994f91c35df326"],
+  ["models/index.cjs", "93373aa065d21950742ac5a6eee28d159cea6407d0a1005a2f188532ffa890f4"],
+];
+
+/**
+ * The patched copies, one directory per content digest. The install is only read: Bun's global
+ * store shares one copy of each package between every checkout on the machine, so a write into
+ * `node_modules` would change Git for every other project. Each copy sits at
+ * `<digest>/node_modules/isomorphic-git`, so bundlers still file its license comments under the
+ * package's name. A build never deletes a copy, so a reader keeps whichever one it resolved.
+ */
+export const patchedCopies = ".build/patched";
+/** The link to the current copy that `#isomorphic-git` in `package.json` names. Node refuses an
+ * `imports` target with a `node_modules` segment. */
+export const patchedPackage = ".build/isomorphic-git";
+/** The build lock: an exclusive SQLite transaction on this file serializes publishing a copy and
+ * swapping the link. SQLite takes an OS file lock, which the OS drops when its holder exits. */
+export const buildLock = ".build/isomorphic-git.lock";
+const copyPath = "node_modules/isomorphic-git";
+/** Written last into a copy, so a directory without it is not a copy. */
+const completeMarker = "complete";
+
+type Files = readonly (readonly [string, Buffer])[];
+type Links = readonly (readonly [string, string])[];
+
+/**
+ * One bounded upstream correctness patch, applied before bundling or running Git. Reads and
+ * checks the package from wherever `root` resolves it and writes a complete copy under a
+ * temporary name. Then, holding the build lock, renames the copy into place unless a complete one
+ * is already there, and repoints the `#isomorphic-git` link with one rename. A build never
+ * deletes or replaces a published directory: when the digest's name is taken by an incomplete
+ * one, the copy gets a name of its own.
+ */
 export function patchGitSource(root = resolve(import.meta.dirname, "..")) {
-  const directory = resolve(root, "node_modules/isomorphic-git");
-  const manifest: unknown = JSON.parse(readFileSync(resolve(directory, "package.json"), "utf8"));
-  assert.ok(manifest && typeof manifest === "object" && "version" in manifest);
-  assert.equal(manifest.version, "1.44.5");
-  const changes = sources.map(([file, expected]) => {
-    const path = resolve(directory, file);
-    const source = readFileSync(path, "utf8");
-    const unpatched = hunks.reduce(
-      (text, hunk) => text.replace(hunk.patched, () => hunk.pristine),
-      source.includes(replacement) ? source.replace(replacement, original) : source,
+  assert.notEqual(
+    process.platform,
+    "win32",
+    "building waffle-git from source needs Linux or macOS; Windows is not supported",
+  );
+  const installed = installedPackage(root);
+  assertEntriesInPlace(
+    root,
+    installed,
+    unchanged.concat(sources).map(([file]) => file),
+  );
+  // Check every file before the first write.
+  const files = unchanged
+    .map(
+      ([file, expected]) =>
+        [file, verified(root, file, readFileSync(join(installed, file)), expected)] as const,
+    )
+    .concat(
+      sources.map(([file, expected]) => {
+        const source = readFileSync(join(installed, file), "utf8");
+        return [file, Buffer.from(patchSource(root, file, source, expected))] as const;
+      }),
     );
-    const withoutLabel = unpatched
-      .replace(headLabel, mergeLabel)
-      .replace(binaryAbort, decodedAbort)
-      .replace(completeMerge, incompleteMerge)
-      .replace(preservedAbortPath, missingAbortPath)
-      .replace(completeAbortRemoval, missingAbortRemoval);
-    const pristine =
-      file.endsWith(".js") && withoutLabel.startsWith(browserBuffer)
-        ? withoutLabel.slice(browserBuffer.length)
-        : withoutLabel;
-    assert.equal(
-      createHash("sha256").update(pristine).digest("hex"),
-      expected,
-      `unrecognized Git source: ${file}`,
-    );
-    assert.equal(pristine.split(original).length, file.startsWith("models/") ? 1 : 2);
-    if (file === "index.js" || file === "index.cjs")
-      assert.equal(pristine.split(incompleteMerge).length, 2);
-    for (const hunk of hunks)
-      assert.equal(pristine.split(hunk.pristine).length, hunkCount(file, hunk) + 1);
-    const patched =
-      (file.endsWith(".js") ? browserBuffer : "") +
-      hunks
-        .reduce((text, hunk) => text.replace(hunk.pristine, () => hunk.patched), pristine)
-        .replace(original, replacement)
-        .replace(mergeLabel, headLabel)
-        .replace(decodedAbort, binaryAbort)
-        .replace(incompleteMerge, completeMerge)
-        .replace(missingAbortPath, preservedAbortPath)
-        .replace(missingAbortRemoval, completeAbortRemoval);
-    return { path, source, patched };
+  const manifest = JSON.parse(files[0][1].toString("utf8")) as {
+    dependencies: Record<string, string>;
+  };
+  const links = dependencyLinks(installed, root, Object.keys(manifest.dependencies), files);
+  const copies = resolve(root, patchedCopies);
+  const name = digest(files, links);
+  mkdirSync(copies, { recursive: true });
+  const reusable = () =>
+    readdirSync(copies)
+      .sort()
+      .find(
+        (entry) =>
+          (entry === name || entry.startsWith(`${name}.`)) &&
+          complete(join(copies, entry), files, links),
+      );
+  const built = reusable() ? undefined : buildCopy(copies, files, links);
+  const link = resolve(root, patchedPackage);
+  withBuildLock(resolve(root, buildLock), () => {
+    const entry = reusable() ?? publish(built ?? buildCopy(copies, files, links), name);
+    const directory = join(copies, entry);
+    linkAtomically(link, relative(dirname(link), join(directory, copyPath)), copies);
+    assert.equal(realpathSync(link), join(realpathSync(directory), copyPath));
+    assert.ok(complete(directory, files, links), `${directory} is not a complete copy`);
   });
-  for (const { path, source, patched } of changes)
-    if (source !== patched) replacePatchedFile(path, patched);
+  // Left over only when another build published the same copy first.
+  if (built) rmSync(built, { recursive: true, force: true });
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url))
-  patchGitSource();
+/**
+ * Rename the finished copy at `temporary` to the digest `name`, or to a new name beside it when
+ * an incomplete directory holds that one, and return the name it got.
+ */
+function publish(temporary: string, name: string) {
+  const copies = dirname(temporary);
+  const taken = unlessMissing(() => lstatSync(join(copies, name)));
+  const published = taken ? `${name}.${randomBytes(8).toString("hex")}` : name;
+  renameSync(temporary, join(copies, published));
+  return published;
+}
 
-/** Replace the install-local directory entry, leaving cached hard links unchanged. */
-export function replacePatchedFile(path: string, content: string) {
-  const temporary = `${path}.waffle-patch-${process.pid}`;
-  let created = false;
-  try {
-    writeFileSync(temporary, content, { flag: "wx" });
-    created = true;
-    renameSync(temporary, path);
-  } finally {
-    if (created) rmSync(temporary, { force: true });
+/**
+ * Remove every copy but the one the link names, and whatever a killed build left. Run it only
+ * when no build runs and nothing reads an older copy.
+ */
+export function cleanPatchedCopies(root = resolve(import.meta.dirname, "..")) {
+  const copies = resolve(root, patchedCopies);
+  if (!existsSync(copies)) return;
+  withBuildLock(resolve(root, buildLock), () => {
+    const link = resolve(root, patchedPackage);
+    const current = unlessMissing(() => realpathSync(link));
+    for (const entry of readdirSync(copies))
+      if (current !== join(realpathSync(copies), entry, copyPath))
+        rmSync(join(copies, entry), { recursive: true, force: true });
+  });
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  if (process.argv[2] === "clean") cleanPatchedCopies();
+  else patchGitSource();
+}
+
+/** The real directory of the isomorphic-git that Node's lookup finds from `root`. */
+export function installedPackage(root: string) {
+  const directory = lookup("isomorphic-git", resolve(root));
+  assert.ok(directory, `isomorphic-git is not installed for ${root}`);
+  return directory;
+}
+
+/**
+ * The real directory of package `name` as Node's lookup finds it from a module in `from`:
+ * `from/node_modules` first, then each ancestor that is not itself a `node_modules`. This walks
+ * the directories itself because `buffer` names a built-in module.
+ */
+function lookup(name: string, from: string) {
+  for (let directory = from; ; directory = dirname(directory)) {
+    const candidate = join(directory, "node_modules", name);
+    if (basename(directory) !== "node_modules" && existsSync(join(candidate, "package.json")))
+      return realpathSync(candidate);
+    if (dirname(directory) === directory) return undefined;
   }
+}
+
+/**
+ * Where the copy's entries find their dependencies, resolved as Node resolves them for the
+ * installed entries: from each entry's real directory, nested `node_modules` first. The copy's
+ * `node_modules` holds the package root's; an entry directory that resolves a dependency
+ * elsewhere, such as `managers/node_modules` or a `managers` linked outside the package, gets its
+ * own link at `<directory>/node_modules/<name>`. `buffer`, which the patch imports, comes from
+ * `root`, whose package declares it.
+ */
+function dependencyLinks(
+  installed: string,
+  root: string,
+  dependencies: readonly string[],
+  files: Files,
+): Links {
+  const top = new Map(
+    dependencies.map((name) => {
+      const target = lookup(name, installed);
+      assert.ok(target, `${name} is not installed for ${installed}`);
+      return [name, target] as const;
+    }),
+  );
+  const buffer = lookup("buffer", resolve(root));
+  assert.ok(buffer, `buffer is not installed for ${root}`);
+  const directories = new Set(files.map(([file]) => posix.dirname(file)).filter((d) => d !== "."));
+  const nested = Array.from(directories)
+    .sort()
+    .flatMap((directory) => {
+      const real = realpathSync(join(installed, directory));
+      return dependencies.flatMap((name) => {
+        const target = lookup(name, real);
+        return target && target !== top.get(name)
+          ? [[`${directory}/node_modules/${name}`, target] as const]
+          : [];
+      });
+    });
+  const links: Links = Array.from(top, ([name, target]) => [`node_modules/${name}`, target]);
+  return links.concat([["node_modules/buffer", buffer]], nested);
+}
+
+/**
+ * Node resolves an entry's dependencies from its real directory, which the copy mirrors per
+ * directory. A registry package never links an entry file elsewhere, so such an install is
+ * refused rather than mirrored.
+ */
+function assertEntriesInPlace(root: string, installed: string, files: readonly string[]) {
+  for (const file of files) {
+    const real = realpathSync(join(installed, file));
+    const directory = realpathSync(join(installed, posix.dirname(file)));
+    assert.equal(
+      dirname(real),
+      directory,
+      `isomorphic-git's ${file} links to ${real}, outside ${directory}. A registry install ` +
+        `never links an entry file; reinstall it:\n  ${reinstall(root)}`,
+    );
+  }
+}
+
+function verified(root: string, file: string, content: Buffer, expected: string) {
+  if (sha256(content) === expected) return content;
+  assert.ok(!inPlaceMarks.some((mark) => content.includes(mark)), patchedInPlace(root, file));
+  assert.fail(`unrecognized Git source: ${file}`);
+}
+
+/** Text that only an in-place Waffle patch puts into the upstream files: every hunk's comment,
+ * the browser `Buffer` import, and the racy-index comment from before native Git's rule. */
+const inPlaceMarks = ["// Waffle: ", browserBuffer, "racy-index window"];
+
+/**
+ * Earlier builds patched the installed files in place, and through Bun's global store possibly
+ * every checkout that shares them. The only way back is a reinstall from a cache no such build
+ * used.
+ */
+function patchedInPlace(root: string, file: string) {
+  return (
+    `isomorphic-git's ${file} was patched in place by an earlier Waffle build, which may also ` +
+    `have changed Bun's shared store. Reinstall from a new cache, and keep that directory:\n` +
+    `  ${reinstall(root)}`
+  );
+}
+
+/** The shell command that reinstalls the workspace holding `root` from a new Bun cache. */
+function reinstall(root: string) {
+  let install = resolve(root);
+  while (!existsSync(join(install, "bun.lock")) && dirname(install) !== install)
+    install = dirname(install);
+  if (!existsSync(join(install, "bun.lock"))) install = resolve(root);
+  return (
+    `cd '${install.replaceAll("'", "'\\''")}' && rm -rf node_modules packages/*/node_modules && ` +
+    `BUN_INSTALL_CACHE_DIR="$(mktemp -d)" bun install --frozen-lockfile`
+  );
+}
+
+function sha256(content: string | Buffer) {
+  return createHash("sha256").update(content).digest("hex");
+}
+
+/** Names a copy by everything in it, so a changed hunk or dependency gets a new directory. */
+function digest(files: Files, links: Links) {
+  const hash = createHash("sha256");
+  for (const [file, content] of files) hash.update(`${file}\0${sha256(content)}\0`);
+  for (const [path, target] of links) hash.update(`${path}\0${target}\0`);
+  return hash.digest("hex").slice(0, 16);
+}
+
+/** Apply every hunk to one upstream file after checking its pristine bytes. */
+function patchSource(root: string, file: string, pristine: string, expected: string) {
+  verified(root, file, Buffer.from(pristine), expected);
+  assert.equal(pristine.split(original).length, file.startsWith("models/") ? 1 : 2);
+  if (file === "index.js" || file === "index.cjs")
+    assert.equal(pristine.split(incompleteMerge).length, 2);
+  for (const hunk of hunks)
+    assert.equal(pristine.split(hunk.pristine).length, hunkCount(file, hunk) + 1);
+  return (
+    (file.endsWith(".js") ? browserBuffer : "") +
+    hunks
+      .reduce((text, hunk) => text.replace(hunk.pristine, () => hunk.patched), pristine)
+      .replace(original, replacement)
+      .replace(mergeLabel, headLabel)
+      .replace(decodedAbort, binaryAbort)
+      .replace(incompleteMerge, completeMerge)
+      .replace(missingAbortPath, preservedAbortPath)
+      .replace(missingAbortRemoval, completeAbortRemoval)
+  );
+}
+
+/**
+ * Whether `directory` holds this exact copy and nothing else: the same entries of the same kinds,
+ * completion marker included, the same file contents and the same link targets.
+ */
+function complete(directory: string, files: Files, links: Links) {
+  const copy = join(directory, copyPath);
+  try {
+    return (
+      sameEntries(inventory(directory), expectedInventory(files, links)) &&
+      files.every(([file, content]) => readFileSync(join(copy, file)).equals(content)) &&
+      links.every(([path, target]) => readlinkSync(join(copy, path)) === target)
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** Every entry under `directory`, without following links, by relative path and kind. */
+function inventory(directory: string, prefix = "", found = new Map<string, string>()) {
+  for (const entry of readdirSync(join(directory, prefix), { withFileTypes: true })) {
+    const path = posix.join(prefix, entry.name);
+    found.set(path, kind(entry));
+    if (entry.isDirectory()) inventory(directory, path, found);
+  }
+  return found;
+}
+
+function kind(entry: { isDirectory(): boolean; isFile(): boolean; isSymbolicLink(): boolean }) {
+  if (entry.isSymbolicLink()) return "link";
+  if (entry.isDirectory()) return "directory";
+  return entry.isFile() ? "file" : "other";
+}
+
+function sameEntries(found: ReadonlyMap<string, string>, expected: ReadonlyMap<string, string>) {
+  if (found.size !== expected.size) return false;
+  for (const [path, type] of found) if (expected.get(path) !== type) return false;
+  return true;
+}
+
+/** The entries `inventory` finds in a complete copy. */
+function expectedInventory(files: Files, links: Links) {
+  const expected = new Map([[completeMarker, "file"]]);
+  const add = (path: string, type: string) => {
+    expected.set(path, type);
+    for (let parent = posix.dirname(path); parent !== "."; parent = posix.dirname(parent))
+      expected.set(parent, "directory");
+  };
+  for (const [file] of files) add(posix.join(copyPath, file), "file");
+  for (const [path] of links) add(posix.join(copyPath, path), "link");
+  return expected;
+}
+
+/** Write the copy into a new temporary directory, completion marker last, and return it. */
+function buildCopy(copies: string, files: Files, links: Links) {
+  const temporary = mkdtempSync(join(copies, "tmp-"));
+  for (const [file, content] of files) {
+    const path = join(temporary, copyPath, file);
+    mkdirSync(dirname(path), { recursive: true });
+    writeFileSync(path, content);
+  }
+  for (const [path, target] of links) {
+    mkdirSync(dirname(join(temporary, copyPath, path)), { recursive: true });
+    symlinkSync(target, join(temporary, copyPath, path));
+  }
+  writeFileSync(join(temporary, completeMarker), "");
+  return temporary;
+}
+
+/** Run `task` holding the build lock at `path`. */
+function withBuildLock(path: string, task: () => void) {
+  const lock = new DatabaseSync(path);
+  try {
+    lock.exec("PRAGMA busy_timeout = 120000");
+    lock.exec("BEGIN EXCLUSIVE");
+    try {
+      task();
+    } finally {
+      lock.exec("ROLLBACK");
+    }
+  } finally {
+    lock.close();
+  }
+}
+
+/** Point the link at `path` to `target`, replacing an older link with one rename. */
+function linkAtomically(path: string, target: string, copies: string) {
+  if (unlessMissing(() => readlinkSync(path)) === target) return;
+  const temporary = join(copies, "link.tmp");
+  rmSync(temporary, { force: true });
+  symlinkSync(target, temporary);
+  renameSync(temporary, path);
+}
+
+/** `read()`, or `undefined` when the path does not exist yet. */
+function unlessMissing<T>(read: () => T) {
+  try {
+    return read();
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") return undefined;
+    throw error;
+  }
+}
+
+function errorCode(error: unknown) {
+  return error instanceof Error && "code" in error ? error.code : undefined;
 }

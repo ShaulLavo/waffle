@@ -57,6 +57,14 @@ it removes an empty directory the caller cannot read, as `rmdir` would. Another 
 `EACCES` on a nonempty directory the caller cannot read, stops it partway and leaves what it had
 not reached yet.
 
+## Replacing a file
+
+`rename` over an existing file replaces it atomically on every root, as POSIX `rename(2)` does. A
+concurrent `stat`, `open`, `readFile` or `readlink` of the destination sees the old file or the new
+one, never `ENOENT`. `replaceSymlink` and file stage commits replace their destination the same
+way. A file descriptor open on the replaced file keeps reading it until it closes, and its storage
+is freed after that.
+
 ## Workspace leases
 
 Only one runtime at a time may own a persistent workspace. For both IndexedDB and OPFS, the kernel

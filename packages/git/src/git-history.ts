@@ -8,7 +8,7 @@ import {
   resolveRevision,
   trackingRefs,
 } from "./git-refs";
-import * as git from "isomorphic-git";
+import * as git from "#isomorphic-git";
 import {
   arity,
   clean,
