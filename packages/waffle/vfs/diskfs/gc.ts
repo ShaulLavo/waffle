@@ -52,10 +52,14 @@ export interface DiskfsGcHost {
   readonly disk: ExtentDisk;
   readonly btree: CowBTree;
   readonly allocator: DiskfsAllocator;
-  readonly activeSlot: 0 | 1;
+  /** Read at the start of each cycle: a commit between cycles flips it. */
+  readonly activeSlot: () => 0 | 1;
   readonly workingRoots: DiskfsRoots;
   readonly pendingBlocks: ReadonlyMap<bigint, Uint8Array>;
+  /** Iterated once per cycle; it must yield the revisions pinned at that moment every time. */
   readonly pinnedRevisions: Iterable<GcPinnedRevision>;
+  /** Resolves once every read that started before the call has finished. */
+  readonly drainReads: () => Promise<void>;
   readonly readRawBlock: (pbn: bigint) => Promise<Uint8Array>;
   readonly readRawBlockDirect: (pbn: bigint) => Promise<Uint8Array>;
   readonly markDirty: () => void;
@@ -283,6 +287,9 @@ export async function runBoundedTracingGc(
   const minTail = Math.max(1, options.minTailTruncateBlocks ?? 16);
   const reclaimEmpty = options.reclaimEmptyExtents ?? true;
 
+  // A read in flight may still walk roots older than the ones traced below; let it finish before
+  // anything it can reach is freed. Reads that start later walk the roots this cycle marks.
+  await host.drainReads();
   const universe = host.allocator.snapshotForGc();
   const marks = new PagedMarkSet();
   const tracedNodes = new Set<bigint>();
@@ -290,7 +297,7 @@ export async function runBoundedTracingGc(
   const counters = { metadataPages: 0, dataVerified: 0 };
 
   // Mark active superblock slot + fallback superblock slot (bypassing cache on fallback!).
-  const activeSlot = host.activeSlot;
+  const activeSlot = host.activeSlot();
   const fallbackSlot: 0 | 1 = activeSlot === 0 ? 1 : 0;
   await readAndTraceSuperblockSlot(
     host,
