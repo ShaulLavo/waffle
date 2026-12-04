@@ -25,15 +25,32 @@ const generous: NonNullable<RunOptions["budgets"]> = {
   group: 8_000,
   run: 20_000,
 };
+/** Blocks the whole process once after its first document completes, as a long collection can. */
+class PausingDriver extends FakeDriver {
+  constructor(
+    mode: FakeMode,
+    command: FakeCommand,
+    private pauseMs: number,
+  ) {
+    super(mode, command);
+  }
+  protected override async completeDocument(): Promise<void> {
+    await super.completeDocument();
+    const until = performance.now() + this.pauseMs;
+    this.pauseMs = 0;
+    while (performance.now() < until);
+  }
+}
 async function control(
   adapter: SuiteAdapter<CommandRequest>,
   command: Omit<FakeCommand, "list"> & { list?: unknown },
   mode: FakeMode = "pass",
   options: Partial<RunOptions> = {},
+  pauseMs = 0,
 ) {
   const root = await mkdtemp(join(process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(), "cmd-host-"));
   const ids = adapter.inventory().map((item) => item.id);
-  const driver = new FakeDriver(mode, { list: { ids }, ...command });
+  const driver = new PausingDriver(mode, { list: { ids }, ...command }, pauseMs);
   try {
     const result = await runPageSuite(adapter, () => driver, {
       assets: {},
@@ -128,17 +145,27 @@ test("direct multibyte overflow cannot bypass the collector result bound", async
   expect(result.results).toEqual({});
   expect(result.failures.some((item) => item.detail.includes("oversized"))).toBe(true);
 });
-test("a pass without retirement is not final success", async () => {
-  const result = await control(
-    guest,
-    { result: { early: 100, late: 100, relay: { iterations: 200_000 } } },
-    "unretired",
-    // Its outcome is the group budget's expiry, so only that budget is short.
-    { budgets: { ...generous, group: 800 } },
-  );
-  expect(result.exit).toBe(2);
-  expect(Object.values(result.outcomes)).toEqual([{ status: "pass", provisional: true }]);
-});
+// A 900 ms pause exceeds both fixture deadlines that used to apply: the 500 ms heartbeat and
+// the 800 ms group budget a retirement test once relied on.
+for (const pauseMs of [0, 900]) {
+  const paused = pauseMs ? ` through a ${pauseMs} ms host pause` : "";
+  test(`a pass without retirement is not final success${paused}`, async () => {
+    const result = await control(
+      guest,
+      { result: { early: 100, late: 100, relay: { iterations: 200_000 } } },
+      "close",
+      {},
+      pauseMs,
+    );
+    expect(result.exit).toBe(2);
+    expect(Object.values(result.outcomes)).toEqual([{ status: "pass", provisional: true }]);
+  });
+  test(`a guest result check failure stays exit 1${paused}`, async () => {
+    const result = await control(guest, { result: { early: 1 } }, "pass", {}, pauseMs);
+    expect(result.exit).toBe(1);
+    expect(result.failures).toEqual([]);
+  });
+}
 test("command allocations are rejected and interrupted finish grants no cleanup authority", async () => {
   const result = await control(guest, {
     result: { early: 100, late: 100, relay: { iterations: 200_000 } },
