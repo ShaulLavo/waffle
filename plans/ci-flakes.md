@@ -257,6 +257,12 @@ prepared Node package exports", 5,013 ms) and the `beforeAll` hook of
 heavy runner, and both passed 3 of 3 when run on their own (about 1 s). Neither checks a duration.
 Next step: give each subprocess a generous explicit hang cap instead of the 5 s default.
 
+Again on 2026-12-04, during the full `bun run test` gate for PR 941 under the heavy runner:
+`packages/waffle/tests/runtime-facade.test.ts`, "a rejected disposal fence retains consumers,
+relays, filesystem ownership, and the page guard", timed out at 5,000 ms. Bun then killed its
+`evalPageReport` page subprocess (exit 143). The file passed 82 of 82, 3 times out of 3, on
+its own.
+
 ## Asset-load recovery worker wait, 2026-12-03
 
 `packages/waffle/tests/asset-load-recovery-browser-runner.ts:147` failed again in run
