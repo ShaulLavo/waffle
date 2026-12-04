@@ -26,9 +26,31 @@ test("R1 #8: a child spawned with cloned fds joins its parent's group and sessio
   const { processes, signalled } = table();
   processes.spawnProcess(10, 11, [], 1);
   expect(membership(processes, 11)).toEqual({ pgid: 5, sid: 4 });
-  // A signal to the parent's group reaches the child as well.
+  // R2 #4: staged, the child is not yet a member a group signal selects.
+  processes.deliverSignalToGroup(5, SIGTERM);
+  expect(signalled.toSorted((a, b) => a - b)).toEqual([5, 10]);
+  // Published, a signal to the parent's group reaches the child as well.
+  processes.publishProcess(11);
+  signalled.length = 0;
   processes.deliverSignalToGroup(5, SIGTERM);
   expect(signalled.toSorted((a, b) => a - b)).toEqual([5, 10, 11]);
+});
+
+test("R2 #4: a staged child does not keep its group selectable as a foreground group", async () => {
+  const processes = new KernelProcessTable(new VfsEngine());
+  processes.createProcess({ pid: 4 });
+  const pty = processes.ptyManager.allocatePair(caller);
+  processes.setControllingTerminal(4, pty.id);
+  processes.createProcess({ pid: 20, ppid: 4, pgid: 20, sid: 4, caller });
+  processes.spawnProcess(20, 21, [], 1);
+  // The group's last published member exits while the spawn is still staged.
+  await processes.exitProcess(20);
+  expect(() => processes.setForegroundProcessGroup(4, pty.id, 20)).toThrow(
+    "Process group 20 is not in terminal's session",
+  );
+  processes.publishProcess(21);
+  processes.setForegroundProcessGroup(4, pty.id, 20);
+  expect(processes.ptyManager.getPair(pty.id)!.foregroundPgid).toBe(20);
 });
 
 test("R1 #8: a child attached without fds joins its parent's group and session", () => {
@@ -42,6 +64,7 @@ test("R1 #8: a child attached after its parent exited still joins the parent's g
   await processes.exitProcess(10);
   processes.claimSpawned(13, "create", 10, caller);
   expect(membership(processes, 13)).toEqual({ pgid: 5, sid: 4 });
+  processes.publishProcess(13);
   processes.deliverSignalToGroup(5, SIGTERM);
   expect(signalled.toSorted((a, b) => a - b)).toEqual([5, 13]);
 });

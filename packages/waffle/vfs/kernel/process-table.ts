@@ -64,6 +64,14 @@ function encodeCmdline(args: readonly string[]): Uint8Array {
 }
 
 /**
+ * A staged spawn or exec successor carries its parent's group and session but joins neither
+ * until it is published: turn C may still refuse it.
+ */
+function groupVisible(proc: KernelProcessState): boolean {
+  return proc.alive && !proc.staged;
+}
+
+/**
  * Authoritative canonical kernel process table uniting K5–K9 semantics (Spec §14 Phase 2):
  * - K5: multiple thread lanes share ONE `ProcessFdTable`, inode-bound `cwdRef`, `caller`, and `ctty`
  * - K6: signal delivery cancels parked lanes (`EINTR`); `exitProcess` retires incarnation lanes, releases POSIX locks, `cwdRef`, and FDs
@@ -298,7 +306,7 @@ export class KernelProcessTable {
     }
   }
 
-  /** Set PTY foreground process group (POSIX `TIOCSPGRP`) verifying session & live group membership. */
+  /** Set PTY foreground process group (POSIX `TIOCSPGRP`) verifying session & published group membership. */
   setForegroundProcessGroup(pid: number, ptyId: number, pgid: number): void {
     const proc = this.requireProcess(pid);
     if (!Number.isInteger(pgid) || pgid <= 0) {
@@ -313,7 +321,7 @@ export class KernelProcessTable {
     }
     let hasMember = false;
     for (const candidate of this.processes.values()) {
-      if (candidate.alive && candidate.sid === pair.sessionId && candidate.pgid === pgid) {
+      if (groupVisible(candidate) && candidate.sid === pair.sessionId && candidate.pgid === pgid) {
         hasMember = true;
         break;
       }
@@ -410,11 +418,11 @@ export class KernelProcessTable {
     }
   }
 
-  /** Deliver a signal (e.g. PTY `SIGINT`/`SIGQUIT`/`SIGTSTP`/`SIGWINCH`) to live members of `pgid` (optionally scoped to `requiredSid`). */
+  /** Deliver a signal (e.g. PTY `SIGINT`/`SIGQUIT`/`SIGTSTP`/`SIGWINCH`) to published members of `pgid` (optionally scoped to `requiredSid`). */
   deliverSignalToGroup(pgid: number, signal: number, requiredSid?: number): number {
     let delivered = 0;
     for (const proc of this.processes.values()) {
-      if (!proc.alive || proc.pgid !== pgid) continue;
+      if (!groupVisible(proc) || proc.pgid !== pgid) continue;
       if (requiredSid !== undefined && proc.sid !== requiredSid) continue;
       this.deliverSignal(proc.pid, signal);
       delivered++;
