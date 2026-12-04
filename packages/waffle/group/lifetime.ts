@@ -1,0 +1,226 @@
+/**
+ * Lifetime locks prove that a memory group member's thread exited, however it exited, so the owner
+ * can reuse the pages that thread could write. The member's worker keeps Web Lock requests queued
+ * until its thread ends, like the `mm_users` reference a Linux thread drops only in `exit_mm()`.
+ * Bun has no Web Locks. Both sides must share one LockManager (same origin).
+ */
+export function lifetimeLocks(): LockManager | undefined {
+  return (globalThis as { navigator?: { locks?: LockManager } }).navigator?.locks;
+}
+
+/** What the owner sends one member incarnation: the exit lock to hold and the anchors to queue on. */
+export interface LifetimeArm {
+  readonly exit: string;
+  readonly anchors: readonly string[];
+}
+
+/** Anchors the owner holds at once, so that one stolen anchor never leaves it without a proof. */
+const ANCHORS = 2;
+/** Pace of the backstop re-check. It only re-reads the proof; time alone never reports an exit. */
+const RECHECK_MS = 2000;
+
+/**
+ * Member side of {@link LifetimeAnchors}: queue on every anchor, then take the exit lock with
+ * `ifAvailable`, and keep all of it until this thread exits. Resolves with this agent's lock client
+ * id once its exit lock is identified. That answer comes back on the agent's one ordered channel
+ * to the lock manager after its anchor requests, so the manager has them before `retired` is
+ * read. Resolves `undefined`, with every request withdrawn, when `retired()` is true then or
+ * someone already holds the exit lock.
+ */
+export async function holdLifetimeArm(
+  arm: LifetimeArm,
+  retired: () => boolean,
+): Promise<string | undefined> {
+  const locks = lifetimeLocks();
+  if (!locks) throw new Error("Web Locks API is unavailable");
+  const withdraw = new AbortController();
+  const released = Promise.withResolvers<void>();
+  const release = () => {
+    withdraw.abort();
+    released.resolve();
+  };
+  for (const anchor of arm.anchors) {
+    void locks.request(anchor, { signal: withdraw.signal }, () => released.promise).catch(() => {});
+  }
+  const client = await identifyHolder(locks, arm.exit, released.promise).catch((error: unknown) => {
+    release();
+    throw error;
+  });
+  if (client !== undefined && !retired()) return client;
+  release();
+  return undefined;
+}
+
+/**
+ * Hold `name` until `released` and resolve with the client id the lock manager reports for that
+ * hold, or `undefined` when someone already holds it. A steal before the snapshot is reported to
+ * this agent before the snapshot itself (one ordered channel per agent), so an identified id is
+ * this agent's, never a thief's.
+ */
+function identifyHolder(
+  locks: LockManager,
+  name: string,
+  released: Promise<void>,
+): Promise<string | undefined> {
+  const identified = Promise.withResolvers<string | undefined>();
+  let stolen = false;
+  void locks
+    .request(name, { ifAvailable: true }, async (granted) => {
+      if (!granted) {
+        identified.resolve(undefined);
+        return undefined;
+      }
+      const { held = [] } = await locks.query();
+      const client = held.find((lock) => lock.name === name)?.clientId;
+      if (stolen || client === undefined) {
+        identified.reject(new Error("The exit lock was taken before it was identified"));
+        return undefined;
+      }
+      identified.resolve(client);
+      return released;
+    })
+    .catch((error: unknown) => {
+      stolen = true;
+      identified.reject(error);
+    });
+  return identified.promise;
+}
+
+/**
+ * Owner side: reports once whether a member incarnation's thread exited, and never on a forged
+ * signal. The incarnation is armed once, before it runs, and can never be re-armed: by the time the
+ * owner waits it may be stuck in guest code or already terminated.
+ *
+ * Lock names are global to the origin: any same-origin script can read them with `query()`, take
+ * them with `steal`, or queue on them. So the exit lock's grant is only a hint, like a PID that may
+ * have been recycled. The proof is the anchors.
+ *
+ * - The anchors are taken at construction with `ifAvailable`, before their names leave the page, so
+ *   a grant proves the owner's request came first. The agent queues on each one before it runs.
+ * - That request leaves the queue only when the agent's thread exits, the agent lets it go, or the
+ *   anchor is granted to it, which first takes the anchor from the owner. So an anchor the owner
+ *   held before the snapshot and still holds after it, with no request of the agent's queued on
+ *   it, proves the exit. Before the query, the proof captures what it may count: anchors gained or
+ *   an id learned later never count, and an anchor lost meanwhile drops out.
+ * - The agent reports its lock client id through its private port (`identify`). Until then the
+ *   proof counts every client's requests, so a request queued by anyone delays it.
+ * - An agent that queued after the snapshot must not run: the caller closes the incarnation before
+ *   it waits, and the agent reads that only after the lock manager has its requests.
+ * - The exit lock's grant triggers a check, and a backstop re-reads the proof every `RECHECK_MS`,
+ *   so a thief that keeps the exit lock delays the report, never prevents it. Nothing accumulates
+ *   per forged hint: one timer and at most one check per grant.
+ * - A stolen anchor stops counting. Once every anchor is lost no proof can come, and the exit is
+ *   reported as unprovable, never as an exit, even if the thread had already exited.
+ */
+export class LifetimeAnchors {
+  readonly arm: LifetimeArm;
+  /** Anchors the owner holds now. */
+  private readonly held = new Set<string>();
+  /** Anchors not lost yet: held, or still being granted. */
+  private readonly live: Set<string>;
+  private readonly done = Promise.withResolvers<void>();
+  private readonly withdraw = new AbortController();
+  private agent: string | undefined;
+  private exit: { readonly onExit: () => void; readonly onLost: () => void } | undefined;
+  private recheck: ReturnType<typeof setTimeout> | undefined;
+  private over = false;
+
+  /** `prefix` names this incarnation alone. */
+  constructor(
+    private readonly locks: LockManager,
+    prefix: string,
+  ) {
+    const anchors = Array.from(
+      { length: ANCHORS },
+      () => `${prefix}-anchor-${crypto.randomUUID()}`,
+    );
+    this.arm = { exit: `${prefix}-exit-${crypto.randomUUID()}`, anchors };
+    this.live = new Set(anchors);
+    for (const anchor of anchors) this.holdAnchor(anchor);
+  }
+
+  /** The agent's own report of its lock client id. The first one counts. */
+  identify(client: string): void {
+    this.agent ??= client;
+  }
+
+  /** Let go of every lock and report nothing more. */
+  release(): void {
+    if (this.over) return;
+    this.over = true;
+    clearTimeout(this.recheck);
+    this.withdraw.abort();
+    this.done.resolve();
+  }
+
+  /**
+   * Report once whether the agent exited: `onExit` once it is proven, or `onLost` once no proof
+   * can come because every anchor was lost or the lock manager refused the exit-lock request.
+   */
+  awaitExit(onExit: () => void, onLost: () => void): void {
+    if (this.over || this.exit) return;
+    this.exit = { onExit, onLost };
+    if (!this.live.size) return this.lose();
+    let granted = false;
+    void this.locks
+      .request(this.arm.exit, { signal: this.withdraw.signal }, () => {
+        granted = true;
+        void this.check();
+        return this.done.promise;
+      })
+      .catch(() => {
+        if (!granted) this.lose();
+      });
+    this.scheduleRecheck();
+  }
+
+  private holdAnchor(name: string): void {
+    void this.locks
+      .request(name, { ifAvailable: true }, (lock) => {
+        if (!lock || this.over) return this.drop(name);
+        this.held.add(name);
+        return this.done.promise;
+      })
+      .catch(() => this.drop(name));
+  }
+
+  /** The anchor was stolen or never granted: the agent's request on it may be granted now. */
+  private drop(name: string): undefined {
+    this.held.delete(name);
+    this.live.delete(name);
+    if (!this.live.size) this.lose();
+    return undefined;
+  }
+
+  private lose(): void {
+    const exit = this.exit;
+    if (this.over || !exit) return;
+    this.release();
+    exit.onLost();
+  }
+
+  private async check(): Promise<void> {
+    if (this.over) return;
+    const agent = this.agent;
+    const before = Array.from(this.held);
+    const { pending = [] } = await this.locks.query();
+    const exit = this.exit;
+    if (this.over || !exit) return;
+    const queued = new Set(
+      pending
+        .filter((lock) => agent === undefined || lock.clientId === agent)
+        .map((lock) => lock.name),
+    );
+    const proof = before.some((anchor) => this.held.has(anchor) && !queued.has(anchor));
+    if (!proof) return;
+    this.release();
+    exit.onExit();
+  }
+
+  private scheduleRecheck(): void {
+    if (this.over) return;
+    this.recheck = setTimeout(() => {
+      void this.check().then(() => this.scheduleRecheck());
+    }, RECHECK_MS);
+  }
+}
