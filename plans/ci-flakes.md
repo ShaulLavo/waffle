@@ -205,7 +205,38 @@ other's files" failed when the WebKit page crashed (`page crash` in the case dia
 after it loaded `/fs-worker.js`), then `evaluate: Target page, context or browser has been
 closed`. The other 20 IndexedDB and 12 OPFS WebKit cases passed. PR 941 changes no storage or
 browser code, and this job passed at its four earlier heads, including d92d8773 with the same
-production change. No owner yet; the next occurrence needs WebKit stderr from the runner.
+production change.
+
+Reproduced on the PC, 2026-12-04, Linux WebKit 2370, with `stress-ng` loading all 28 cores and
+`STORAGE_TEST_FILTER="IndexedDB independent workspaces"`: 1 failure in 33, 1 in 43 and 1 in 80
+runs. 120 runs with extra kernel tracing (below) passed. Every failure has the same shape:
+
+- The case opens workspace 0, writes, disposes it, opens workspace 1, stats, writes, then calls
+  `dispose()`. The page sends the kernel its dispose request and never gets the answer.
+- 30 to 176 s later the WebContent process aborts: SIGABRT with `si_code` SI_TKILL, and WebKit
+  logs `WebProcessProxy::processDidTerminateOrFailedToLaunch: reason=Crash`. That is the
+  `page crash`. The 180 s case timeout had not fired, the host had over 15 GiB free, and WebKit
+  logged no memory-limit termination.
+- A core dump of the stripped `libWPEWebKit` shows the abort on the WebContent main thread,
+  inside a task dispatched from its GLib main loop. Naming the frame needs a WebKit build with
+  symbols.
+
+The storage runner now keeps each case's `pw:browser` log in its failure report: WebKit's
+stderr, with `WEBKIT_DEBUG=Process,MemoryPressure` sent there, and the browser's exit. It also
+records the host's free memory at a page crash.
+
+Next step: find which kernel dispose step stalls. A nested Worker's console does not reach
+Playwright, but a `BroadcastChannel` the case Worker logs does. Trace the kernel's `dispose()`
+steps that way under the same load, and keep each trace so it costs as little time as
+possible: the first traced run did not fail in 120 cases. Then decide whether the stall is a
+Waffle wait or a WebKit bug. Reproduce with, from the repository root:
+
+```sh
+stress-ng --cpu 0 --cpu-load 100 &
+STORAGE_TEST_FILTER="IndexedDB independent workspaces" STORAGE_TEST_REPEAT=80 \
+  bun packages/waffle/testing/storage-browser-runner.ts webkit
+kill %1
+```
 
 ## Known cleanup limit
 
