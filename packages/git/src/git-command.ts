@@ -142,15 +142,34 @@ async function addPaths(context: GitContext, specs: string[], update: boolean, f
   await requireSafeNames(context);
   // Upstream's scan writes refreshed stats to the index; `add` may still refuse a new path.
   const rows = await git.statusMatrix({ ...context, ignored: force, refresh: false });
-  for (const spec of specs) await requirePath(context, spec, rows);
+  const ignored = force ? new Set<string>() : await ignoredUntracked(context, rows);
+  for (const spec of specs) {
+    await requirePath(context, spec, rows);
+    if (ignored.has(spec)) throw new GitFailure(`'${spec}' is ignored`, 1);
+  }
   const chosen = rows.filter(
     ([filepath, head, , stage]) =>
-      selected(filepath, specs) && !(update && head === 0 && stage === 0),
+      !ignored.has(filepath) &&
+      selected(filepath, specs) &&
+      !(update && head === 0 && stage === 0),
   );
   const added = chosen.filter(([, , work]) => work !== 0).map(([filepath]) => filepath);
   const removed = chosen.filter(([, , work]) => work === 0).map(([filepath]) => filepath);
   requireNewPaths(context, added);
   if (added.length || removed.length) await stagePaths(context, added, removed);
+}
+
+/**
+ * Native `add` sees a file that HEAD has but the index does not as untracked, so an ignore rule
+ * skips it, as after `git rm --cached` of a file `.gitignore` now names; `-f` adds it. The scan
+ * reports untracked ignored files only with `-f`, so these are the only rows to check.
+ */
+async function ignoredUntracked(context: GitContext, rows: git.StatusRow[]) {
+  const ignored = new Set<string>();
+  for (const [filepath, head, work, stage] of rows)
+    if (head !== 0 && stage === 0 && work !== 0 && (await git.isIgnored({ ...context, filepath })))
+      ignored.add(filepath);
+  return ignored;
 }
 
 async function requirePath(context: GitContext, spec: string, rows: git.StatusRow[]) {

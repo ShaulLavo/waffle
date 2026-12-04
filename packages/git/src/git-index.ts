@@ -109,7 +109,8 @@ async function createLock(context: GitContext, lock: string) {
  * How much `stagePaths` reads and stores at once: up to `STAGE_FILES` files whose sizes sum to at
  * most `STAGE_BYTES`, and a larger file alone. Storing a file holds several copies of its bytes
  * (read, framed, hashed and compressed), so the bound is on bytes; many small files still
- * overlap their filesystem waits.
+ * overlap their filesystem waits. The sizes are the ones `lstat` reported before each read, so
+ * the bound is an estimate: a file that grows before it is read can take the total past it.
  */
 const STAGE_FILES = 16;
 const STAGE_BYTES = 4 << 20;
@@ -144,8 +145,9 @@ interface StoredBlob {
   readonly oid: string;
 }
 
-/** Store every path within the `STAGE_FILES` and `STAGE_BYTES` bound. The first failure stops
- * new work and is thrown once the work already started settles. */
+/** Store every path within the `STAGE_FILES` and `STAGE_BYTES` bound. The first failure, of a
+ * `lstat`, a read or a blob write, stops new work and is thrown once the work already started
+ * settles, so no blob is written after the command gives up its lock. */
 async function storeBlobs(
   context: GitContext,
   files: FileSystem,
@@ -157,9 +159,10 @@ async function storeBlobs(
   let bytes = 0;
   let failure: { error: unknown } | undefined;
   for (const filepath of paths) {
-    const path = `${context.dir}/${filepath}`;
-    const stats = await files.lstat(path);
-    if (!stats) throw new git.Errors.NotFoundError(filepath);
+    const stats = await workTreeStats(context, files, filepath).catch((error: unknown) => {
+      failure ??= { error };
+    });
+    if (!stats) break;
     while (running.size >= STAGE_FILES || (running.size && bytes + stats.size > STAGE_BYTES))
       await Promise.race(running);
     if (failure) break;
@@ -176,6 +179,12 @@ async function storeBlobs(
   await Promise.all(running);
   if (failure) throw failure.error;
   return stored;
+}
+
+async function workTreeStats(context: GitContext, files: FileSystem, filepath: string) {
+  const stats = await files.lstat(`${context.dir}/${filepath}`);
+  if (!stats) throw new git.Errors.NotFoundError(filepath);
+  return stats;
 }
 
 /** Store one work-tree file or symbolic link as a blob, with the stats the index records. */

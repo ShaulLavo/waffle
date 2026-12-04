@@ -550,12 +550,10 @@ const nativeEnvironment = {
   GIT_CONFIG_VALUE_0: "false",
 };
 
-test("add -A writes the index once and reads a bounded number of files at once", async (context) => {
+test("add -A writes the index once", async (context) => {
   const root = await fs.mkdtemp(join(tmpdir(), "waffle-git-add-"));
   context.after(() => fs.rm(root, { recursive: true, force: true }));
   let publications = 0;
-  let reading = 0;
-  let mostReading = 0;
   const counting: GitFilesystem = {
     promises: {
       ...filesystem.promises,
@@ -567,29 +565,194 @@ test("add -A writes the index once and reads a bounded number of files at once",
         if (INDEX.test(to)) publications += 1;
         return filesystem.promises.rename(from, to);
       },
-      readFile: async (path, ...rest) => {
-        if (!/\/new\d+$/u.test(path)) return filesystem.promises.readFile(path, ...rest);
-        mostReading = Math.max(mostReading, ++reading);
-        try {
-          return await filesystem.promises.readFile(path, ...rest);
-        } finally {
-          reading -= 1;
-        }
-      },
     },
   };
   const git = commandOn(root, counting);
   await mixedChanges(root, git, 40);
   publications = 0;
-  mostReading = 0;
   await git("add", "-A");
   assert.equal(publications, 1);
-  assert.ok(mostReading > 1 && mostReading <= 16, `${mostReading} files read at once`);
   const staged = await git("status", "--porcelain");
   const lines = staged.split("\n").filter(Boolean);
   assert.equal(lines.length, 120);
   assert.ok(lines.every((line) => /^[MDA] {2}/.test(line)), staged);
 });
+
+/** Settle `promise`, or fail after `ms`: a test that waits on the command never hangs. */
+function within<T>(promise: Promise<T>, ms: number, what: string) {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`timed out: ${what}`)), ms);
+  });
+  return Promise.race([promise, late]).finally(() => clearTimeout(timer));
+}
+
+/** A loose object write, the end of one file's blob publication. */
+const OBJECT = /\/\.git\/objects\/[0-9a-f]{2}\/[0-9a-f]{38}$/u;
+
+/**
+ * `add -A` of `count` new files of `size` bytes each, counting the files and bytes between the
+ * start of each read and the write of a blob. Every file has the same size, so the bytes in
+ * flight are the files in flight times `size`. The first read waits until a second one starts,
+ * so the reads overlap whatever the scheduling.
+ */
+async function stagedInFlight(context: TestContext, count: number, size: number) {
+  const root = await fs.mkdtemp(join(tmpdir(), "waffle-git-add-"));
+  context.after(() => fs.rm(root, { recursive: true, force: true }));
+  let started = 0;
+  let inFlight = 0;
+  let most = 0;
+  let second!: () => void;
+  const secondStarted = new Promise<void>((resolve) => (second = resolve));
+  const counting: GitFilesystem = {
+    promises: {
+      ...filesystem.promises,
+      readFile: async (path, ...rest) => {
+        if (!/\/new\d+$/u.test(path)) return filesystem.promises.readFile(path, ...rest);
+        most = Math.max(most, ++inFlight);
+        started += 1;
+        if (started === 2) second();
+        if (started === 1) await within(secondStarted, 30_000, "a second read never started");
+        return filesystem.promises.readFile(path, ...rest);
+      },
+      writeFile: async (path, data, ...rest) => {
+        await filesystem.promises.writeFile(path, data, ...rest);
+        if (OBJECT.test(path)) inFlight -= 1;
+      },
+    },
+  };
+  const git = commandOn(root, filesystem);
+  await git("init");
+  await fs.writeFile(`${root}/base`, "base\n");
+  await git("add", "base");
+  await git("commit", "-m", "base");
+  for (let index = 0; index < count; index++)
+    await fs.writeFile(`${root}/new${index}`, Buffer.alloc(size, index % 251));
+  await within(commandOn(root, counting)("add", "-A"), 120_000, "add -A");
+  assert.equal(inFlight, 0, "every read file's blob was written");
+  return { files: most, bytes: most * size };
+}
+
+/** Small files overlap up to `STAGE_FILES` (16) at once. */
+test("add -A stores at most 16 small files at once", async (context) => {
+  const { files } = await stagedInFlight(context, 40, 1024);
+  assert.ok(files > 1 && files <= 16, `${files} files between read and blob write`);
+});
+
+/** Large files overlap only while their sizes fit `STAGE_BYTES` (4 MiB). */
+test("add -A holds at most 4 MiB of files between read and blob write", async (context) => {
+  const { files, bytes } = await stagedInFlight(context, 12, 1 << 20);
+  assert.ok(files > 1, `${files} files between read and blob write`);
+  assert.ok(bytes <= 4 << 20, `${bytes} bytes between read and blob write`);
+});
+
+/**
+ * A file that disappears before its `lstat` fails the command like a failed read: the work
+ * already started settles before the lock is released, so no blob is written after the command
+ * returns. The read of `new0` is held for half a second after staging stats `new1`; the test then
+ * waits for that read and checks that it finished before the command returned. The fixed code
+ * passes however long the hold; a command that does not wait returns well within it.
+ */
+test("add -A whose lstat fails settles started reads before it releases the lock", async (context) => {
+  const root = await fs.mkdtemp(join(tmpdir(), "waffle-git-add-"));
+  context.after(() => fs.rm(root, { recursive: true, force: true }));
+  const git = commandOn(root, filesystem);
+  await git("init");
+  await fs.writeFile(`${root}/base`, "base\n");
+  await git("add", "base");
+  await git("commit", "-m", "base");
+  await fs.writeFile(`${root}/new0`, "new0\n");
+  await fs.writeFile(`${root}/new1`, "new1\n");
+  const before = await fs.readFile(`${root}/.git/index`);
+  let release!: () => void;
+  const released = new Promise<void>((resolve) => (release = resolve));
+  let finished!: () => void;
+  const readFinished = new Promise<void>((resolve) => (finished = resolve));
+  let returned = false;
+  let finishedFirst: boolean | undefined;
+  let statsOfNew1 = 0;
+  const paused: GitFilesystem = {
+    promises: {
+      ...filesystem.promises,
+      readFile: async (path, ...rest) => {
+        if (!path.endsWith("/new0")) return filesystem.promises.readFile(path, ...rest);
+        await released;
+        try {
+          return await filesystem.promises.readFile(path, ...rest);
+        } finally {
+          finishedFirst ??= !returned;
+          finished();
+        }
+      },
+      lstat: async (path) => {
+        // The scan before staging stats `new1` first; staging's own `lstat` is the second.
+        if (!path.endsWith("/new1") || ++statsOfNew1 < 2) return filesystem.promises.lstat(path);
+        await fs.rm(path);
+        setTimeout(release, 500);
+        return filesystem.promises.lstat(path);
+      },
+    },
+  };
+  const result = await within(
+    captureGit((invocation) => runGit(paused, invocation), {
+      argv: ["add", "-A"],
+      cwd: root,
+      env: fixture.provenance.environment,
+    }),
+    30_000,
+    "add -A",
+  );
+  returned = true;
+  assert.equal(statsOfNew1, 2, "staging stated new1 after the scan");
+  assert.notEqual(result.status, 0);
+  await within(readFinished, 30_000, "the read of new0 never finished");
+  assert.equal(finishedFirst, true, "the read of new0 finished after add returned");
+  assert.ok(before.equals(await fs.readFile(`${root}/.git/index`)), "the index changed");
+  await assert.rejects(fs.access(`${root}/.git/index.lock`));
+});
+
+/**
+ * Native `add` treats a file that HEAD has but the index does not as untracked, so a file
+ * removed with `git rm --cached` and then ignored stays removed. `-f` adds it again.
+ */
+for (const argv of [
+  ["add", "-A"],
+  ["add", "-u"],
+  ["add", "."],
+  ["add", "f"],
+  ["add", "d"],
+  ["add", "d/x"],
+  ["add", "-f", "f"],
+  ["add", "-f", "-A"],
+])
+  test(`git ${argv.join(" ")} of an ignored file removed from the index matches native Git`, async (context) => {
+    const entries = async (engine: "waffle" | "native") => {
+      const root = await fs.mkdtemp(join(tmpdir(), "waffle-git-add-"));
+      context.after(() => fs.rm(root, { recursive: true, force: true }));
+      const native = (...args: string[]) =>
+        spawnSync("git", args, { cwd: root, env: nativeEnvironment, encoding: "utf8" });
+      native("init", "-q");
+      await fs.mkdir(`${root}/d`);
+      for (const name of ["f", "g", "d/x"]) await fs.writeFile(`${root}/${name}`, `${name}\n`);
+      native("add", ".");
+      native("commit", "-q", "-m", "base");
+      native("rm", "-q", "--cached", "f", "d/x");
+      await fs.writeFile(`${root}/.gitignore`, "f\nd/x\n");
+      await fs.writeFile(`${root}/g`, "g changed\n");
+      const status =
+        engine === "native"
+          ? spawnSync("git", argv, { cwd: root, env: nativeEnvironment }).status
+          : (
+              await captureGit((run) => runGit(filesystem, run), {
+                argv,
+                cwd: root,
+                env: nativeEnvironment,
+              })
+            ).status;
+      return { status, index: native("ls-files", "--stage").stdout };
+    };
+    assert.deepEqual(await entries("waffle"), await entries("native"));
+  });
 
 /**
  * Native `add` publishes the index once, so a failed write leaves it as it was. Here every index
