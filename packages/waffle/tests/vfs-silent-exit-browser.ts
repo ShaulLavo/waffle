@@ -199,8 +199,9 @@ async function callerOwnedRetryStaysHealthy(): Promise<SilentExitReport> {
 async function retryHealth(
   retry: ReturnType<typeof VfsWorkerHostClient.create>,
   calls: string[],
+  ready = outcome(retry.ready),
 ): Promise<SilentExitReport> {
-  calls.push(await outcome(retry.ready));
+  calls.push(await ready);
   calls.push(await outcome(retry.client.stat("/")));
   calls.push(await watching());
   calls.push(retry.client.failure?.message ?? "healthy");
@@ -228,13 +229,16 @@ async function retryIgnoresEarlierOwnerLost(): Promise<SilentExitReport> {
     });
     // The retry owns the port before the steal: a loss sent any time after reaches only it.
     const retry = VfsWorkerHostClient.create({ mounts: [{ at: "/", type: "tmpfs" }] }, { worker });
+    // Handled at once: the refused `init` can settle before the earlier lock's loss arrives.
+    const ready = outcome(retry.ready);
     void navigator.locks.request(
       name ?? `${LOCK_PREFIX}missing`,
       { steal: true },
       () => giveBack.promise,
     );
     const loss = await outcome(lost.promise);
-    return await retryHealth(retry, [name && loss === "resolved" ? "taken" : `lost: ${loss}`]);
+    const taken = name && loss === "resolved" ? "taken" : `lost: ${loss}`;
+    return await retryHealth(retry, [taken], ready);
   } finally {
     giveBack.resolve();
     worker.terminate();
