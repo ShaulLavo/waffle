@@ -13,8 +13,15 @@ export interface ExtentWriteBatchItem {
   readonly bytes: Uint8Array;
 }
 
-/** Picks the root block from the two superblock slot images; undefined reads no root. */
-export type SelectVolumeRoot = (slot0: Uint8Array, slot1: Uint8Array) => BlockAddress | undefined;
+/**
+ * Picks the root block from the two superblock slot images; undefined reads no root.
+ * `unsupportedFormat` is the snapshot's `VolumeHead.unsupportedFormat`.
+ */
+export type SelectVolumeRoot = (
+  slot0: Uint8Array,
+  slot1: Uint8Array,
+  unsupportedFormat: string | undefined,
+) => BlockAddress | undefined;
 
 /** Both superblock slots and the root block they select, as one consistent snapshot. */
 export interface VolumeHead {
@@ -22,6 +29,12 @@ export interface VolumeHead {
   readonly slot1: Uint8Array;
   /** Present exactly when the selector returned an address. */
   readonly root?: Uint8Array;
+  /**
+   * Why the backend's own storage format, read in the same snapshot, is newer than this build;
+   * absent when it is supported. Diskfs reports it only after the superblock and root pass every
+   * check a version 1 reader can make, so damage is never reported as a newer format.
+   */
+  readonly unsupportedFormat?: string;
 }
 
 /**
@@ -33,12 +46,6 @@ export interface ExtentDisk {
   readonly readOnly: boolean;
   /** True when the underlying backend experienced a fatal flush/barrier fault requiring reopen. */
   readonly faulted?: boolean;
-  /**
-   * Why the backend's own storage format, found at open, is newer than this build; undefined
-   * when it is supported. Diskfs reports it only after the superblock and root pass every check
-   * a version 1 reader can make, so damage is never reported as a newer format.
-   */
-  readonly unsupportedFormat: string | undefined;
   /**
    * Fence out every earlier owner before this one writes. Diskfs calls it once the superblock and
    * root record validate, so those refusals change nothing, then reloads the volume under the
@@ -94,8 +101,6 @@ export interface DiskFaultConfig {
 export class FaultingMemoryDisk implements ExtentDisk {
   readonly backend = "memory" as const;
   readonly readOnly: boolean;
-  readonly unsupportedFormat = undefined;
-
   private readonly durableExtents = new Map<number, Map<number, Uint8Array>>();
   private readonly pendingExtents = new Map<number, Map<number, Uint8Array>>();
   private readonly provisionedDurable = new Set<number>();

@@ -11,6 +11,7 @@ import {
   unpackPbn,
 } from "../vfs/diskfs/index.js";
 import type { ExtentDisk, SelectVolumeRoot } from "../vfs/diskfs/disk.js";
+import { crc32 } from "../vfs/diskfs/crc32.js";
 import { IndexedDbExtentDisk, metaSlotImage } from "../vfs/diskfs/idb-disk.js";
 import { readVolumeHeadInOrder } from "../vfs/diskfs/volume-head.js";
 import { applyDiskRecords, type DiskRecord } from "../testing/indexeddb-disk-records.js";
@@ -372,6 +373,91 @@ describe("IndexedDB volumes refuse a mount without changing it", () => {
     await expectCorrupt(mount(), "CORRUPT_DISK");
     await expectCorrupt(mount({ create: false }), "CORRUPT_DISK");
     expect(await records()).toEqual(before);
+  });
+
+  test("a newer control schema never hides a stray key among the slots", async () => {
+    await volumeHistory(1);
+    await writeRecords(
+      [
+        [EPOCH_KEY, FUTURE_CONTROL],
+        [["meta", 0.5], new Uint8Array(BLOCK_SIZE)],
+      ],
+      META_KEYS,
+    );
+    const before = await records();
+    await expectCorrupt(mount(), "CORRUPT_DISK");
+    expect(await records()).toEqual(before);
+  });
+
+  test("a newer control schema never hides a root of another version", async () => {
+    const [formatted] = await volumeHistory(0);
+    const slots = slotsOf(formatted!);
+    const envelope = newest(slots);
+    const rootKey = newestRootKey(slots);
+    const root = new Uint8Array(
+      formatted!.find(([key]) => sameKey(key, rootKey))![1] as Uint8Array,
+    );
+    const view = new DataView(root.buffer);
+    view.setUint32(4, 2, true);
+    const crc = crc32(root, 0, BLOCK_SIZE - 4);
+    view.setUint32(BLOCK_SIZE - 4, crc, true);
+    const slot = encodeSuperblockSlot({ ...envelope, rootRef: { ...envelope.rootRef, crc } });
+    await writeRecords([
+      [rootKey, root],
+      [META_KEYS[newestSlot(slots)]!, slot],
+    ]);
+    await expectCorrupt(mount(), "CORRUPT_DISK");
+    await writeRecords([[EPOCH_KEY, FUTURE_CONTROL]]);
+    const before = await records();
+    await expectCorrupt(mount(), "CORRUPT_DISK");
+    expect(await records()).toEqual(before);
+  });
+
+  /** `disk`, running `between` once, right after its first volume head read. */
+  function afterFirstHeadRead(disk: ExtentDisk, between: () => Promise<void>): ExtentDisk {
+    let pending: (() => Promise<void>) | undefined = between;
+    const readVolumeHead = async (select: SelectVolumeRoot) => {
+      const head = await disk.readVolumeHead(select);
+      const run = pending;
+      pending = undefined;
+      await run?.();
+      return head;
+    };
+    return new Proxy(disk, {
+      get(target, key) {
+        if (key === "readVolumeHead") return readVolumeHead;
+        const value: unknown = Reflect.get(target, key, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+  }
+
+  test("a control schema written after the open is read with the slots it governs", async () => {
+    await deletingVolume();
+    const disk = await openDisk();
+    await writeRecords([[EPOCH_KEY, FUTURE_CONTROL]]);
+    const before = await records();
+    await expectCorrupt(DiskfsDriver.open(disk, { formatIfEmpty: true }), "UNSUPPORTED_FORMAT");
+    await disk.close();
+    expect(await records()).toEqual(before);
+  });
+
+  test("a control schema written before the claim fails the mount for a retry", async () => {
+    await volumeHistory(1);
+    const disk = await openDisk();
+    const racing = afterFirstHeadRead(disk, () =>
+      writeRecords([[EPOCH_KEY, FUTURE_CONTROL]], META_KEYS),
+    );
+    const error = await DiskfsDriver.open(racing, { formatIfEmpty: true }).then(
+      () => undefined,
+      (reason: unknown) => reason,
+    );
+    await disk.close();
+    expect(error).toBeInstanceOf(VfsErrnoError);
+    expect((error as VfsErrnoError).errno).toBe(Errno.ESTALE);
+    expect(await epoch()).toEqual(FUTURE_CONTROL);
+    // The retry reads the damaged volume as it now is.
+    await expectCorrupt(mount(), "CORRUPT_DISK");
   });
 
   test("an empty store under a newer control schema keeps its refusals", async () => {

@@ -658,17 +658,53 @@ function controlRecordCases(): readonly WorkspaceCase[] {
   }));
 }
 
-/** Damage a future control schema must never hide: each case deletes keys of a written volume. */
+/**
+ * Rewrite a closed volume's active root as root record version 2 under its version 1 superblock,
+ * with the root checksum and the superblock's copy of it recomputed.
+ */
+async function seedRootVersion2(workspace: string, rootKey: IDBValidKey): Promise<void> {
+  const { envelope, slot } = await newestSlot(workspace);
+  const [stored] = await readDiskRecords(workspace, [rootKey]);
+  check(stored?.value instanceof Uint8Array, "The active root block is missing");
+  const root = new Uint8Array(stored.value);
+  const view = new DataView(root.buffer);
+  view.setUint32(4, 2, true);
+  const crc = crc32(root, 0, BLOCK_SIZE - 4);
+  view.setUint32(BLOCK_SIZE - 4, crc, true);
+  const superblock = encodeSuperblockSlot({ ...envelope, rootRef: { ...envelope.rootRef, crc } });
+  await writeDiskRecords(workspace, [
+    [rootKey, root],
+    [META_KEYS[slot]!, superblock],
+  ]);
+}
+
+type Damage = (workspace: string, rootKey: IDBValidKey) => Promise<void>;
+
+/** Damage a future control schema must never hide, each applied to a written, closed volume. */
 function futureControlDamageCases(): readonly WorkspaceCase[] {
-  const table: readonly (readonly [string, (root: IDBValidKey) => IDBValidKey[], string])[] = [
-    ["a missing root block", (root) => [root], "Missing root record block"],
+  const table: readonly (readonly [string, Damage, string])[] = [
+    [
+      "a missing root block",
+      (name, root) => writeDiskRecords(name, [], [root]),
+      "Missing root record block",
+    ],
     [
       "blocks without superblock slots",
-      () => META_KEYS,
+      (name) => writeDiskRecords(name, [], META_KEYS),
       "IndexedDB volume has blocks but no superblock slots",
     ],
+    [
+      "a stray key between the superblock slots",
+      (name) => writeDiskRecords(name, [[["meta", 0.5], new Uint8Array(BLOCK_SIZE)]], META_KEYS),
+      "IndexedDB volume has blocks but no superblock slots",
+    ],
+    [
+      "a root of another version",
+      seedRootVersion2,
+      "Root record version 2 under a version 1 superblock",
+    ],
   ];
-  return table.map(([what, deletes, message]) => ({
+  return table.map(([what, damage, message]) => ({
     label: `reports a future control schema over ${what} as an I/O error`,
     workspaces: 1,
     backends: ["indexeddb"],
@@ -678,7 +714,8 @@ function futureControlDamageCases(): readonly WorkspaceCase[] {
       await first.dispose();
       const name = workspace(0);
       const root = await activeRootKey(name);
-      await writeDiskRecords(name, [[EPOCH_KEY, { schema: 2, epoch: 1 }]], deletes(root));
+      await damage(name, root);
+      await writeDiskRecords(name, [[EPOCH_KEY, { schema: 2, epoch: 1 }]]);
       await expectRefusedUnchanged(
         open,
         name,
