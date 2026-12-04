@@ -47,11 +47,11 @@ Snapshots report `source: "default"` for omission and `source: "application"` fo
 
 The ledger tracks pipe registries, group memories, Waffle control buffers and declared guest memory. It is a reservation budget, not a resident-memory measurement.
 
-Each VFS lane is charged at its fixed size before it exists. Standalone low-level filesystem and process construction outside a page runtime has no ledger and remains an explicit trusted embedding boundary.
+Each VFS lane is recorded at its fixed size before it exists. Like any fixed buffer, it adds to the charged total only when the declaration counts fixed buffers: under `counts.fixedBuffer: false` it is recorded with 0 charged bytes. Standalone low-level filesystem and process construction outside a page runtime has no ledger and remains an explicit trusted embedding boundary.
 
 The interrupt loader and link-plan loader record memory declarations from the bytes they compile. For cooperative modules you compile yourself, call `declareModuleMemory(module, source)` before launch. This is trusted embedder data on the page, not something a guest can call. A bounded runtime refuses undeclared modules.
 
-`SharedMemoryAdmissionError` extends `ProcessError`, with errno 48 and code `ENOMEM`; process startup reports `start-failed` with `ENOMEM`. A counted native `RangeError` refunds the failed construction, records a contradiction and lowers the effective page cap to at most the remaining charges. A failure for an uncounted kind returns `kind: "uncounted-platform"` without changing the cap, debt or history.
+`SharedMemoryAdmissionError` extends `ProcessError`, with errno 48 and code `ENOMEM`; process startup reports `start-failed` with `ENOMEM`. A counted native `RangeError` refunds the failed construction, records a contradiction and lowers the effective page cap to at most the remaining charges. When backing that is awaiting collection could explain the refusal, the request is refused but no contradiction is recorded and the cap stays: the same request can succeed once the engine reclaims that backing. A failure for an uncounted kind returns `kind: "uncounted-platform"` without changing the cap, debt or history.
 
 ## Pools, physical stops and quotas
 
@@ -69,7 +69,13 @@ Root adoption constructs the charged pipe registry and publishes it into `transp
 
 `runtime.sharedMemory.snapshot()` returns tracked holders, their declared sizes and states, available capacity, awaiting-collection bytes and debt. `effectiveBudgetBytes` is the admission cap after counted contradictions. The cap and contradiction history survive runtime disposal and later declarations, including the default. `check(plan)` is advisory and allocates nothing.
 
-While a runtime runs, backing it retires stays charged until a finalization receipt, which proves local reachability only. Disposal does not wait for one. It runs only after every Worker the runtime started has stopped, so it returns everything only the runtime could reach: lanes, arenas, control and pipe buffers, pooled groups and the filesystem's capacity promise. Group memory handed to the application through `MemoryGroupHandle.buffer()` still waits for its receipt. ECMAScript never promises that a finalization callback runs, so no other charge depends on one after disposal. A native refusal that comes before the engine collects released backing still counts those bytes toward the cap it records. Failed-stop debt never clears, through finalization or disposal.
+While a runtime runs, backing it retires stays charged until a finalization receipt, which proves local reachability only. Disposal runs only after every Worker the runtime started has stopped and its filesystem stopped cleanly. If the filesystem stop fails, disposal keeps every charge and the page guard, and rejects. Otherwise it returns at once each charge whose backing is provably unmapped and unreachable:
+
+- admission headroom and the filesystem's capacity promise, which have no backing;
+- idle pooled groups, and retired groups the application was never handed, because every member exit is proven before a group retires;
+- lanes, arenas, control and pipe buffers that went only to the runtime's own Workers, unless a group still waits for a member's exit proof.
+
+Everything else keeps its charge until its own receipt. That covers a lane from `filesystem.createIdentity()`, an adopted root's pipe registry and control grant, group memory from `MemoryGroupHandle.buffer()`, a group that is still draining and, while one drains, every buffer the runtime posted to its Workers. ECMAScript never promises that a finalization callback runs, so such a charge can stay for the page's life. Failed-stop debt never clears.
 
 ## Runtime network owner
 

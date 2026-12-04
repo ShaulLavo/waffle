@@ -227,50 +227,120 @@ test("disposal returns what only the runtime held, with no finalization callback
   expect(second.snapshot().reservedBytes).toBe(reserved);
 });
 
-test("group memory handed to the application stays charged until its receipt", () => {
-  const platform = bounded(PAGE_BYTES * 2);
+test("a buffer handed out beyond the runtime keeps its charge through disposal", () => {
+  const platform = bounded(PAGE_BYTES * 4);
   const { ledger, collect } = withheldFinalization(platform);
   const first = ledger.openRuntime(platform);
-  const exposed = first.groups.create({ kind: "fixed", pages: pages(2) }, null);
-  exposed.exposed = true;
+  const lane = () =>
+    first.buffer("filesystem-root", { kind: "fixed-buffer", length: bytes(PAGE_BYTES) });
+  const kept = lane();
+  const handed = lane();
+  first.expose(handed);
+  // An exposed group is recorded as such when it retires; an idle one never was exposed.
+  const group = first.groups.create({ kind: "growable", maximumPages: pages(2) }, null);
+  group.exposed = true;
+  first.groups.retire(group);
   first.dispose();
   const second = ledger.openRuntime(platform);
-  expect(second.snapshot().awaitingReleaseBytes).toBe(PAGE_BYTES * 2);
-  expect(() => second.admit(plan(1))).toThrow(SharedMemoryAdmissionError);
-  collect(exposed.memory);
+  expect(second.snapshot().awaitingReleaseBytes).toBe(PAGE_BYTES * 3);
+  expect(
+    second
+      .snapshot()
+      .holders.map((holder) => holder.label)
+      .toSorted(),
+  ).toEqual(["filesystem-root", "memory-group"]);
+  collect(handed);
+  collect(group.memory);
+  collect(group.memory.buffer);
+  collect(kept);
   expect(second.snapshot().reservedBytes).toBe(0);
-  second.admit(plan(1));
 });
 
-test("a native refusal before released backing is collected counts it toward the cap", () => {
-  const platform = bounded(PAGE_BYTES * 8);
-  let refuse = false;
-  const { ledger, collect } = withheldFinalization(platform, {
-    ...allocations,
-    buffer(shape) {
-      if (refuse) throw new RangeError("engine has not collected the old backing");
-      return allocations.buffer(shape);
-    },
-  });
+test("a group with an unproven member exit keeps its backing and every posted buffer charged", () => {
+  const platform = bounded(PAGE_BYTES * 8 + BOUNDED_ARENA_BYTES);
+  const { ledger, collect } = withheldFinalization(platform);
   const first = ledger.openRuntime(platform);
-  const lane = first.buffer("filesystem-root", {
-    kind: "fixed-buffer",
-    length: bytes(PAGE_BYTES * 4),
-  });
+  // Ended but draining: the group never retired, so a member Worker may still map anything.
+  const draining = first.groups.create({ kind: "fixed", pages: pages(2) }, null);
+  const lane = first.buffer("filesystem-root", { kind: "fixed-buffer", length: bytes(PAGE_BYTES) });
+  const arena = first.arenas.create(null);
+  const promise = first.dataCapacity(lane, bytes(PAGE_BYTES));
   first.dispose();
   const second = ledger.openRuntime(platform);
-  refuse = true;
-  expect(() =>
-    second.buffer("filesystem-root", { kind: "fixed-buffer", length: bytes(PAGE_BYTES) }),
-  ).toThrow(SharedMemoryAdmissionError);
-  // A collection lag is not a smaller engine: the cap keeps room for the released lane.
-  expect(second.snapshot().effectiveBudgetBytes).toBe(PAGE_BYTES * 4);
-  collect(lane);
-  expect(() =>
-    second.buffer("filesystem-root", { kind: "fixed-buffer", length: bytes(PAGE_BYTES) }),
-  ).toThrow(SharedMemoryAdmissionError);
-  expect(second.snapshot().effectiveBudgetBytes).toBe(0);
+  // Only the capacity promise, which has no backing, returned.
+  expect(second.snapshot().awaitingReleaseBytes).toBe(PAGE_BYTES * 3 + BOUNDED_ARENA_BYTES);
+  for (const target of [draining.memory, lane, arena]) collect(target);
+  expect(second.snapshot().reservedBytes).toBe(0);
+  promise();
 });
+
+test("the ledger keeps no reference that would stop a group memory's receipt", async () => {
+  const platform = bounded(PAGE_BYTES * 4);
+  const targets: WeakRef<object>[] = [];
+  const ids: number[] = [];
+  let deliver: (id: number) => void = () => {};
+  const ledger = new SharedMemoryLedger(platform, allocations, (receive) => {
+    deliver = receive;
+    return {
+      register(target, id) {
+        targets.push(new WeakRef(target));
+        ids.push(id);
+      },
+    };
+  });
+  const first = ledger.openRuntime(platform);
+  (() => {
+    const exposed = first.groups.create({ kind: "growable", maximumPages: pages(2) }, null);
+    exposed.exposed = true;
+    first.groups.retire(exposed);
+    first.groups.create({ kind: "fixed", pages: pages(1) }, null);
+  })();
+  first.dispose();
+  for (let round = 0; round < 10 && targets.some((target) => target.deref()); round++) {
+    Bun.gc(true);
+    await Bun.sleep(5);
+  }
+  expect(targets.filter((target) => target.deref() !== undefined)).toEqual([]);
+  for (const id of ids) deliver(id);
+  expect(ledger.openRuntime(platform).snapshot().reservedBytes).toBe(0);
+});
+
+for (const pending of ["refunded", "exposed"] as const)
+  test(`a native refusal that ${pending} backing awaiting collection explains keeps the cap`, () => {
+    // The engine holds 8 pages; the ledger declares 16.
+    const platform = bounded(PAGE_BYTES * 16);
+    const native = new Set<SharedArrayBuffer>();
+    const held = () => Array.from(native, (buffer) => buffer.byteLength).reduce((a, b) => a + b, 0);
+    const { ledger, collect } = withheldFinalization(platform, {
+      ...allocations,
+      buffer(shape) {
+        if (shape.kind !== "fixed-buffer") return allocations.buffer(shape);
+        if (held() + shape.length > PAGE_BYTES * 8) throw new RangeError("engine limit");
+        const buffer = allocations.buffer(shape);
+        native.add(buffer);
+        return buffer;
+      },
+    });
+    const first = ledger.openRuntime(platform);
+    const old = first.buffer("filesystem-root", {
+      kind: "fixed-buffer",
+      length: bytes(PAGE_BYTES * 4),
+    });
+    if (pending === "exposed") first.expose(old);
+    first.dispose();
+    const second = ledger.openRuntime(platform);
+    const request = () =>
+      second.buffer("filesystem-root", { kind: "fixed-buffer", length: bytes(PAGE_BYTES * 5) });
+    expect(request).toThrow(SharedMemoryAdmissionError);
+    expect(second.snapshot()).toMatchObject({
+      effectiveBudgetBytes: PAGE_BYTES * 16,
+      contradictions: [],
+    });
+    // The engine reclaims the old backing; the same request now fits.
+    native.delete(old);
+    collect(old);
+    expect(request().byteLength).toBe(PAGE_BYTES * 5);
+  });
 
 test("guest shared controls have an enforced pre-allocation byte limit", () => {
   const grant = { kind: "bounded" as const, state: new SharedArrayBuffer(8), limit: 12 };

@@ -27,3 +27,49 @@ test("rejected construction cannot disable the active bounded platform or its ad
   expect(result.stderr).toBe("");
   expect(result.status).toBe(0);
 });
+
+function runScript(source: string) {
+  const result = spawnSync(process.execPath, ["--eval", source], {
+    encoding: "utf8",
+    timeout: 20_000,
+  });
+  expect(result.error).toBeUndefined();
+  expect(result.stderr).toBe("");
+  expect(result.status).toBe(0);
+}
+
+test("a failed filesystem stop keeps the runtime's charges and the page guard", () => {
+  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+  runScript(`
+    import assert from "node:assert/strict";
+    import {createRuntime} from ${url("../runtime.ts")};
+    import {declareSharedMemoryPlatform,bytes} from ${url("../memory/index.ts")};
+    import {SharedFilesystem} from ${url("../browser/shared-fs.ts")};
+    const stop=SharedFilesystem.prototype.dispose;
+    SharedFilesystem.prototype.dispose=async function(){await stop.call(this);throw new Error("filesystem stop failed")};
+    const platform=declareSharedMemoryPlatform({kind:"bounded",budgetBytes:bytes(3*1024**3),counts:{fixedBuffer:true,sharedMemory:true,privateMemory:true}});
+    const runtime=createRuntime({sharedMemory:platform});
+    await runtime.filesystem.ready();
+    await assert.rejects(runtime.dispose(),/filesystem stop failed/);
+    const lanes=runtime.sharedMemory.snapshot().holders.filter((holder)=>holder.label==="filesystem-root");
+    assert.ok(lanes.length>0);
+    assert.ok(lanes.every((holder)=>holder.state==="live"));
+    assert.throws(()=>createRuntime({sharedMemory:platform}),/live page runtime/);
+  `);
+});
+
+test("a startup observer that throws after the filesystem Worker exists stops that Worker", () => {
+  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+  runScript(`
+    import assert from "node:assert/strict";
+    let terminated=0;
+    const Native=globalThis.Worker;
+    globalThis.Worker=class extends Native{terminate(){terminated++;return super.terminate()}};
+    const {createRuntime}=await import(${url("../runtime.ts")});
+    const observer=(stage)=>{if(stage==="opening")throw new Error("observer failed")};
+    assert.throws(()=>createRuntime({onStartupStage:observer}),/observer failed/);
+    assert.equal(terminated,1);
+    const runtime=createRuntime();
+    await runtime.dispose();
+  `);
+});

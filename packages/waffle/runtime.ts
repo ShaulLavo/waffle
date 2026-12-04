@@ -1164,7 +1164,11 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
         disposalHooks.clear();
         await Promise.all(hooks.map(attempt));
         consumers.clear();
+        const beforeFilesystem = failures.length;
         await attempt(() => filesystem.dispose());
+        // A filesystem that did not stop cleanly may still map its lanes: keep their charges and
+        // this page's guard, so no successor runtime starts over it.
+        if (failures.length !== beforeFilesystem) throwFailures();
         reservations.dispose();
         restoreControlAllocator();
         adapters.clear();

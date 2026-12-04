@@ -368,6 +368,7 @@ export class SharedFilesystem {
    * no ledger and lets the bridge allocate.
    */
   private readonly allocateLane: LaneAllocator | undefined;
+  private readonly reservations: RuntimeReservations | undefined;
   /** Rolled-back successor lanes, reused before the ledger is charged for a new one. */
   private readonly spareLanes: SharedArrayBuffer[] = [];
   private _state: SharedFilesystemState = Object.freeze({ status: "opening" });
@@ -387,6 +388,7 @@ export class SharedFilesystem {
     const onBusy = ownership?.onBusy ?? options.onBusy;
     const releaseHandler = ownership?.onReleaseRequest;
     const releaseTimeoutMs = releaseTimeout(ownership);
+    this.reservations = reservations;
     this.allocateLane = reservations
       ? () =>
           this.spareLanes.pop() ??
@@ -400,7 +402,7 @@ export class SharedFilesystem {
     this.descriptor = getVfsDescriptor(storage);
     const workspace = options.name ?? "waffle-workspace";
     // Allocate the root lane before any Worker exists, so a failed allocation owns no Worker.
-    this.rootIdentity = this.createIdentity();
+    this.rootIdentity = this.mintIdentity();
     // Only a named OPFS root opens at startup; a catalog workspace's row names its backend.
     const opfsIo =
       storage === "opfs" && !options.mounts ? deriveOpfsWorker(options.worker) : undefined;
@@ -417,19 +419,21 @@ export class SharedFilesystem {
       throw error;
     }
     this.kernelWorker = worker;
-    const { client, ready } = VfsWorkerHostClient.create(
-      {
-        mounts,
-        ...(options.filesystemBudget?.tmpfsBytes !== undefined
-          ? { tmpfsBytes: options.filesystemBudget.tmpfsBytes }
-          : {}),
-        ...(onBusy !== undefined ? { onBusy } : {}),
-        ...(ownership?.reloadGraceMs !== undefined
-          ? { reloadGraceMs: ownership.reloadGraceMs }
-          : {}),
-        ...(releaseHandler ? { releaseTimeoutMs } : {}),
-      },
-      { worker },
+    const { client, ready } = this.startupStep(() =>
+      VfsWorkerHostClient.create(
+        {
+          mounts,
+          ...(options.filesystemBudget?.tmpfsBytes !== undefined
+            ? { tmpfsBytes: options.filesystemBudget.tmpfsBytes }
+            : {}),
+          ...(onBusy !== undefined ? { onBusy } : {}),
+          ...(ownership?.reloadGraceMs !== undefined
+            ? { reloadGraceMs: ownership.reloadGraceMs }
+            : {}),
+          ...(releaseHandler ? { releaseTimeoutMs } : {}),
+        },
+        { worker },
+      ),
     );
     this.host = client;
     if (releaseHandler) {
@@ -444,7 +448,7 @@ export class SharedFilesystem {
         this.admit(() => client.mounts.bind(source, at, bindOptions)),
       unmount: (id, unmountOptions) => this.admit(() => client.mounts.unmount(id, unmountOptions)),
     };
-    onStartupStage?.("opening");
+    this.startupStep(() => onStartupStage?.("opening"));
     this.readyPromise = ready.then(
       ({ rootBackend }) => {
         if (rootBackend !== "opfs") opfsIo?.stop();
@@ -471,6 +475,16 @@ export class SharedFilesystem {
     );
     this.readyPromise.catch(() => {});
     if (ownership?.signal) this.abandonStartupOn(ownership.signal);
+  }
+
+  /** A startup step after the Workers exist: a throw stops them before it escapes. */
+  private startupStep<T>(step: () => T): T {
+    try {
+      return step();
+    } catch (error) {
+      this.stopWorkers();
+      throw error;
+    }
   }
 
   /** An aborted startup disposes the filesystem, cancelling a waiting workspace lock. */
@@ -504,7 +518,17 @@ export class SharedFilesystem {
     });
   }
 
+  /**
+   * A new process identity for the caller to hand to its own process. Its lane leaves the
+   * runtime with it, so disposal leaves that lane's charge to finalization.
+   */
   createIdentity(): VfsIdentity {
+    const identity = this.mintIdentity();
+    this.reservations?.expose(identity.sab);
+    return identity;
+  }
+
+  private mintIdentity(): VfsIdentity {
     return allocateVfsIdentity({
       allocator: this.allocator,
       ownerEpoch: this.ownerEpoch,
