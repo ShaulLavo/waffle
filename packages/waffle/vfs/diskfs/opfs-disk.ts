@@ -107,6 +107,7 @@ export class OpfsExtentDisk implements ExtentDisk {
   private nextId = 1;
   private closed = false;
   private _handlesClosed = false;
+  private handlesReleased = false;
   private _faulted = false;
   /** Terminal I/O-worker loss: every pending and later request rejects with it. */
   private lost: Error | undefined;
@@ -380,7 +381,10 @@ export class OpfsExtentDisk implements ExtentDisk {
     await this.send({ id: 0, incarnation: this.incarnation, kind: "reclaim-extent", extent });
   }
 
-  /** Close the volume. A failed close (or an earlier worker loss) rejects after cleanup. */
+  /**
+   * Close the volume. A failed close (or an earlier worker loss) rejects after cleanup and keeps
+   * the handle reservation for `releaseHandles()`.
+   */
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
@@ -391,6 +395,7 @@ export class OpfsExtentDisk implements ExtentDisk {
     try {
       await this.send({ id: 0, incarnation: this.incarnation, kind: "close" });
       this._handlesClosed = true;
+      this.releaseHandles();
     } finally {
       clearTimeout(timer);
       for (const [id, entry] of this.pending) {
@@ -398,9 +403,19 @@ export class OpfsExtentDisk implements ExtentDisk {
         entry.reject(new VfsErrnoError(Errno.EIO, "OPFS disk closed"));
       }
       this.port.close();
-      this.extraHandleBudget?.release(this.reservedHandles);
-      this.runtimeHandleBudget.release(this.reservedHandles);
     }
+  }
+
+  /**
+   * Return this volume's handle reservation, once. A close the I/O Worker answered returns it; a
+   * Worker that never answered may still hold every handle, so its owner returns it only after
+   * that Worker is retired.
+   */
+  releaseHandles(): void {
+    if (this.handlesReleased) return;
+    this.handlesReleased = true;
+    this.extraHandleBudget?.release(this.reservedHandles);
+    this.runtimeHandleBudget.release(this.reservedHandles);
   }
 
   private assertOpen(): void {

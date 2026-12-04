@@ -900,6 +900,7 @@ export class VfsKernelWorkerHost {
         // The next opener acquires the physical metadata lease before it can use the volume.
         this.retireIoWorker(io.worker);
         await control?.retire(disk?.handlesClosed === true);
+        disk?.releaseHandles();
       }
     };
     try {

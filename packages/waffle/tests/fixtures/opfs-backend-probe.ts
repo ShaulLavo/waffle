@@ -8,6 +8,7 @@
  */
 import { SharedFilesystem } from "../../browser/shared-fs.js";
 import type { ExtentDisk } from "../../vfs/diskfs/disk.js";
+import { configureRuntimeOpfsHandleBudget } from "../../vfs/diskfs/opfs-disk.js";
 import { attachOpfsIoWorkerPort } from "../../vfs/diskfs/opfs-io-worker.js";
 import { Errno, VfsErrnoError } from "../../vfs/errno.js";
 import {
@@ -658,7 +659,81 @@ async function probeLossWhileRetiring(mode: "after-deadline" | "mid-close" | "la
   }
 }
 
+/**
+ * With a 16-handle runtime budget that the page-owned root fills, unmount the root while its I/O
+ * Worker never answers close, and hold the kernel's "retire" request. Either the close times out
+ * (the Worker may still hold every handle) or the Worker is lost (the page stops it and confirms).
+ * A second OPFS workspace may spend the root's reservation only once the old Worker is retired.
+ */
+async function probeCloseHandleBudget(mode: "timeout" | "lost") {
+  configureRuntimeOpfsHandleBudget(16);
+  const name = `opfs-close-budget-${mode}`;
+  const fs = new SharedFilesystem({ storage: "opfs", name, worker: "./kernel-worker.js" });
+  await fs.ready();
+  const kernel = (Reflect.get(fs, "kernelWorker") as InstanceType<typeof Kernel>).kernel;
+  const [mounted] = Reflect.get(kernel, "mountedDisks") as { driver: object }[];
+  const budget = Reflect.get(Reflect.get(mounted!.driver, "disk"), "runtimeHandleBudget") as {
+    readonly reservedHandles: number;
+  };
+  // Workspaces the catalog issues are IndexedDB; the kernel mounts an uncatalogued OPFS one.
+  const mountSecond = (at: string) =>
+    outcome(
+      Reflect.apply(Reflect.get(kernel, "mountDiskfs"), kernel, [
+        {
+          at,
+          type: "diskfs",
+          workspace: `${name}-second`,
+          backend: "opfs",
+          createMountPoint: true,
+        },
+        Reflect.get(kernel, "config"),
+      ]),
+    );
+  const [root, ...support] = fs.mounts.list();
+  for (const mount of support.reverse()) await fs.mounts.unmount(mount.id);
+  const beforeClose = await mountSecond("/second");
+  const io = PageWorker.io[0]!;
+  const received = Promise.withResolvers<void>();
+  io.onUnansweredClose = () => received.resolve();
+  const retire = holdRetire();
+  const clock = holdCloseDeadline();
+  try {
+    const unmounting = outcome(fs.mounts.unmount(root!.id));
+    await received.promise;
+    if (mode === "timeout") await clock.expire();
+    else io.fail();
+    const deliver = await retire.sent;
+    await drain();
+    const whileRetireHeld = { reserved: budget.reservedHandles, mount: await mountSecond("/") };
+    deliver();
+    const unmounted = await unmounting;
+    const afterRetired = whileRetireHeld.mount === "ok" ? "mounted" : await mountSecond("/");
+    await fs.writeFile("/after.txt", "fresh");
+    return {
+      beforeClose,
+      whileRetireHeld,
+      unmounted,
+      afterRetired,
+      reserved: budget.reservedHandles,
+      text: await fs.readText("/after.txt"),
+      ownerLost: fs.ownershipLost,
+    };
+  } finally {
+    clock.restore();
+    retire.restore();
+    await fs.dispose().catch(() => {});
+  }
+}
+
 switch (process.argv[2]) {
+  case "budget-timeout":
+  case "budget-lost":
+    console.log(
+      JSON.stringify(
+        await probeCloseHandleBudget(process.argv[2] === "budget-lost" ? "lost" : "timeout"),
+      ),
+    );
+    process.exit(0);
   case "after-deadline":
   case "mid-close":
   case "last-volume":
