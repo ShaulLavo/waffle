@@ -162,12 +162,23 @@ interface DiskfsOps {
   putInode(node: DiskInode): Promise<void>;
 }
 
-function failingOp(): Promise<never> {
-  return Promise.reject(new Error("nested op fails"));
+/** Set `ino`'s permission bits inside the in-flight op. */
+async function setMode(ops: DiskfsOps, ino: bigint, mode: number): Promise<void> {
+  const node = await ops.requireInode(ino);
+  await ops.putInode({ ...node, mode: (node.mode & ~0o7777) | mode });
+}
+
+/** A nested op that rewrites the inode the outer op wrote, then fails. */
+function overwriteThenFail(ops: DiskfsOps, ino: bigint): Promise<never> {
+  return ops.withOpRollback(async () => {
+    await setMode(ops, ino, 0o700);
+    expect((await ops.requireInode(ino)).mode & 0o7777).toBe(0o700);
+    throw new Error("nested op fails");
+  });
 }
 
 describe("diskfs ops nested in an op", () => {
-  test("a nested op that rolls back leaves the outer op its own writes", async () => {
+  test("a nested op that rewrites an inode and rolls back leaves the outer op its own write", async () => {
     const driver = await DiskfsDriver.open(new FaultingMemoryDisk(), {
       autoGc: false,
       formatIfEmpty: true,
@@ -181,10 +192,8 @@ describe("diskfs ops nested in an op", () => {
     const ops = driver as unknown as DiskfsOps;
 
     const seen = await ops.withOpRollback(async () => {
-      const node = await ops.requireInode(ino);
-      await ops.putInode({ ...node, mode: (node.mode & ~0o7777) | 0o644 });
-      const nested = ops.withOpRollback(failingOp);
-      await expect(nested).rejects.toThrow("nested op fails");
+      await setMode(ops, ino, 0o644);
+      await expect(overwriteThenFail(ops, ino)).rejects.toThrow("nested op fails");
       // A read while the outer op is open loads the published inode from before it.
       expect((await driver.getattr(ROOT_CALLER, ino)).mode & 0o7777).toBe(0o600);
       return (await ops.requireInode(ino)).mode & 0o7777;
