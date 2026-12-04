@@ -1,5 +1,13 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import type { GroupMemorySource, ReservationSizing, WasmPages } from "../memory/reservations.js";
+import {
+  SharedMemoryLedger,
+  bytes,
+  declareSharedMemoryPlatform,
+  type GroupMemorySource,
+  type ReservationSizing,
+  type SharedMemoryPlatform,
+  type WasmPages,
+} from "../memory/reservations.js";
 import { GroupErrno, GroupOp, PAGE_BYTES, WAIT_EPOCH } from "../group/protocol.js";
 import { MemoryGroups, type MemberLease } from "../group/state.js";
 
@@ -217,6 +225,9 @@ function fixedSource() {
       exposed: false,
     }),
     retire: (backing) => retired.push({ exposed: backing.exposed }),
+    expose: (backing) => {
+      backing.exposed = true;
+    },
     failed() {},
   };
   const sizing = {
@@ -322,4 +333,151 @@ test("without a lock manager the owner issues no exit lock and reuses at stop", 
   expect(op(keeper.lease, GroupOp.GROW, 1)[0]).toBe(page!);
   stop(keeper.lease);
   end();
+});
+
+const counts = { fixedBuffer: true, sharedMemory: true, privateMemory: true };
+const boundedPlatform = declareSharedMemoryPlatform({
+  kind: "bounded",
+  budgetBytes: bytes(256 * 1024 ** 2),
+  counts,
+});
+const unboundedPlatform = declareSharedMemoryPlatform({ kind: "unbounded" });
+
+/** Groups on a real page ledger whose finalization receipts arrive only through `collect`. */
+function ledgerGroups(platform: SharedMemoryPlatform = boundedPlatform) {
+  const receipts = new Map<object, number[]>();
+  let deliver: (id: number) => void = () => {};
+  const ledger = new SharedMemoryLedger(platform, undefined, (receive) => {
+    deliver = receive;
+    return {
+      register: (target, id) => void receipts.set(target, (receipts.get(target) ?? []).concat(id)),
+    };
+  });
+  const runtime = ledger.openRuntime(platform);
+  const groups = new MemoryGroups(
+    { stackBytes: 64 * 1024, maximumPages: 16 },
+    runtime.groups,
+    runtime.sizing,
+  );
+  const collect = (target: object) => {
+    for (const id of receipts.get(target) ?? []) deliver(id);
+  };
+  /** Group backing the ledger still charges, as a later runtime on the page sees it. */
+  const groupCharges = () =>
+    ledger
+      .openRuntime(platform)
+      .snapshot()
+      .holders.filter((holder) => holder.label === "memory-group")
+      .map((holder) => holder.state);
+  /**
+   * Every charge the ledger still holds, by label, as a later runtime on the page sees it.
+   * Control buffers always wait for their receipts, so they are left out.
+   */
+  const charges = () =>
+    ledger
+      .openRuntime(platform)
+      .snapshot()
+      .holders.map((holder) => holder.label)
+      .filter((label) => label !== "control")
+      .toSorted();
+  return { runtime, groups, collect, groupCharges, charges };
+}
+
+test("a reservation aborted before launch leaves its group's backing and the runtime refundable", () => {
+  const { runtime, groups, charges } = ledgerGroups();
+  runtime.arenas.create(null);
+  const lane = runtime.buffer("filesystem-root", {
+    kind: "fixed-buffer",
+    length: bytes(PAGE_BYTES),
+  });
+  // A spawn that fails between the group reservation and its Worker: nothing mapped the backing.
+  groups.admit(1, "d", "new").abort();
+  expect(groups.snapshot()).toEqual([]);
+  runtime.dispose();
+  expect(charges()).toEqual([]);
+  expect(lane.byteLength).toBe(PAGE_BYTES);
+});
+
+test("a group whose member stop failed keeps every lane and arena charged through disposal", () => {
+  const { runtime, groups, charges } = ledgerGroups();
+  runtime.arenas.create(null);
+  runtime.buffer("filesystem-root", { kind: "fixed-buffer", length: bytes(PAGE_BYTES) });
+  const only = groups.admit(1, "d", "new");
+  only.launch().request.port.close();
+  // Its Worker's terminate threw: the group's backing is debt, and that Worker may map anything.
+  only.failed();
+  runtime.dispose();
+  expect(charges()).toEqual(["filesystem-root", "memory-group", "request-arena"]);
+});
+
+for (const proven of [true, false])
+  test(`disposal ${proven ? "returns" : "keeps"} an idle group's backing when its member ${proven ? "proved" : "never proved"} its exit`, () => {
+    const { runtime, groups, groupCharges } = ledgerGroups();
+    const only = groups.admit(1, "d", "new");
+    const { request } = only.launch();
+    request.port.close();
+    // Parked in a closed wait: its pages are reusable, but its Worker may still map them.
+    if (!proven) Atomics.store(new Int32Array(request.reply), WAIT_EPOCH, 1);
+    only.stopRequested();
+    only.stopped();
+    if (proven) locks.grant(request.exitLock!);
+    expect(groups.snapshot()).toEqual([]);
+    runtime.dispose();
+    expect(groupCharges()).toEqual(proven ? [] : ["awaiting-collection"]);
+  });
+
+test("a pooled backing a parked member mapped stays unrefundable after a later group proves its exits", () => {
+  const { runtime, groups, groupCharges } = ledgerGroups();
+  const parked = groups.admit(1, "d", "new");
+  const first = parked.launch().request;
+  first.port.close();
+  Atomics.store(new Int32Array(first.reply), WAIT_EPOCH, 1);
+  parked.stopRequested();
+  parked.stopped();
+  const later = groups.admit(2, "d", "new");
+  const second = later.launch().request;
+  second.port.close();
+  expect(second.memory).toBe(first.memory);
+  later.stopRequested();
+  later.stopped();
+  locks.grant(second.exitLock!);
+  runtime.dispose();
+  expect(groupCharges()).toEqual(["awaiting-collection"]);
+});
+
+test("a buffer handed out by a draining group keeps its charge after the memory is collected", () => {
+  const { runtime, groups, collect, groupCharges } = ledgerGroups();
+  const only = groups.admit(1, "d", "new");
+  const { request } = only.launch();
+  request.port.close();
+  const handed = only.group.buffer();
+  only.stopRequested();
+  only.stopped();
+  // Draining: the exit is unproven when the runtime goes away.
+  runtime.dispose();
+  locks.grant(request.exitLock!);
+  collect(request.memory);
+  expect(groupCharges()).toEqual(["awaiting-collection"]);
+  collect(handed);
+  expect(groupCharges()).toEqual([]);
+});
+
+test("a growable group's pre-growth buffer keeps its charge after the grown one is collected", () => {
+  const { runtime, groups, collect, groupCharges } = ledgerGroups(unboundedPlatform);
+  const only = groups.admit(1, "d", "new");
+  const { request } = only.launch();
+  request.port.close();
+  const before = only.group.buffer();
+  expect(groups.owner(only.group)!.request(only, GroupOp.GROW, 4)[0]).toBeGreaterThan(0);
+  const after = only.group.buffer();
+  expect(after).not.toBe(before);
+  only.stopRequested();
+  only.stopped();
+  locks.grant(request.exitLock!);
+  runtime.dispose();
+  collect(request.memory);
+  collect(after);
+  expect(groupCharges()).toEqual(["awaiting-collection"]);
+  collect(before);
+  expect(groupCharges()).toEqual([]);
 });

@@ -1,5 +1,5 @@
 import { Errno, VfsErrnoError, type ErrnoCode } from "../errno.js";
-import type { RemovalSlotStates } from "../ownership/removal.js";
+import { removalPending, type RemovalSlotStates } from "../ownership/removal.js";
 import type { WorkspaceId, WorkspaceInfo } from "../public/types.js";
 
 /** The origin's one workspace catalog: an IndexedDB database of one row per issued workspace. */
@@ -33,6 +33,10 @@ export const rowInfo = ({ info }: CatalogRow): WorkspaceInfo => ({
 /** A row `list`, `open` and mounts may use: published and never removed. */
 export const isVisibleRow = (row: CatalogRow | undefined): row is CatalogRow =>
   row?.state === "active" && !row.slots;
+
+/** A row whose removal started, then stopped before both slots read DELETED. */
+export const isPendingRemoval = (row: CatalogRow): boolean =>
+  row.slots !== undefined && removalPending(row.slots);
 
 /**
  * Whether the origin may have a catalog, by listing databases rather than opening one, so a named
