@@ -25,6 +25,14 @@ function isRacy(index, entry) {
   )
 }
 
+// Waffle: native Git's smudged-entry check (read-cache.c, ce_match_stat_basic and ie_modified).
+// An entry recorded with size 0 whose blob is not the empty blob was smudged, or its stats were
+// never read, so they prove nothing, even against an empty file: only its content can.
+function statsUnproven(index, entry) {
+  const smudged = entry.size === 0 && entry.oid !== 'e69de29bb2d1d6434b8b29ae775ad8c2e48c5391';
+  return smudged || isRacy(index, entry)
+}
+
 // Waffle: native Git's ce_smudge_racily_clean_entry. A newer index ends every entry's racy
 // window, so before writing one, an entry that was racy against the index it was read from and
 // has not been hashed clean since gets size 0: its stats can no longer match, and the next
@@ -245,8 +253,8 @@ const racyHunks: SourceHunk[] = [
   },
   {
     pristine: `          if (!stage || compareStats(stats, stage, filemode, trustino)) {`,
-    patched: `          // Waffle: a racily clean entry's stats prove nothing, so hash the file.
-          const racy = !!stage && isRacy(index, stage);
+    patched: `          // Waffle: a racily clean or smudged entry's stats prove nothing, so hash the file.
+          const racy = !!stage && statsUnproven(index, stage);
           if (!stage || racy || compareStats(stats, stage, filemode, trustino)) {`,
   },
   {
@@ -269,14 +277,14 @@ const racyHunks: SourceHunk[] = [
         return null
       }
     );`,
-    patched: `    // Waffle: whether the entry is racily clean; see isRacy.
+    patched: `    // Waffle: whether the entry's stats prove nothing; see statsUnproven.
     let racy = false;
     const indexEntry = await GitIndexManager.acquire(
       { fs, gitdir: updatedGitdir, cache },
       async function (index) {
         for (const entry of index) {
           if (entry.path !== filepath) continue
-          racy = isRacy(index, entry);
+          racy = statsUnproven(index, entry);
           return entry
         }
         return null

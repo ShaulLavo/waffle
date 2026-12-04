@@ -293,6 +293,59 @@ for (const [name, rewrite] of [
     assert.equal(await fs.readFile(`${root}/foo`, "utf8"), "foo two\n");
   });
 
+/** Review round 2's repro: a file truncated to nothing in the tick it was written is smudged to
+ * size 0 by the next index write, so only a content check, as native's, shows it changed. */
+test("a same-tick truncation stays dirty once the index is rewritten, and checkout refuses it", async (context) => {
+  const root = await fs.mkdtemp(join(tmpdir(), "waffle-git-racy-"));
+  context.after(() => fs.rm(root, { recursive: true, force: true }));
+  const clock = coarseClock(1_000_000_000_000);
+  const git = commandOn(root, clock.fs);
+  await git("init");
+  await clock.write(`${root}/foo`, "foo one\n");
+  await clock.write(`${root}/bar`, "bar one\n");
+  await git("add", "foo", "bar");
+  await git("commit", "-m", "base");
+  const base = (await git("rev-parse", "HEAD")).trim();
+  await git("checkout", "-b", "side");
+  await clock.write(`${root}/foo`, "foo side\n");
+  await git("add", "foo");
+  await git("commit", "-m", "side");
+  await git("checkout", "-b", "work", base);
+  await clock.write(`${root}/foo`, "");
+  clock.tick();
+  assert.equal(await git("status", "--porcelain"), " M foo\n");
+  assert.equal(await git("status", "--porcelain"), " M foo\n");
+  const checkout = await captureGit((invocation) => runGit(clock.fs, invocation), {
+    argv: ["checkout", "side"],
+    cwd: root,
+    env: fixture.provenance.environment,
+  });
+  assert.equal(checkout.status, 1, checkout.stderr);
+  assert.equal(await fs.readFile(`${root}/foo`, "utf8"), "");
+});
+
+/** Review round 2's repro: `stash push` saves a racily dirty file, then must reset it to HEAD.
+ * The stash runs a tick later, so restoring the index bytes gives the index a newer mtime and
+ * ends the entry's racy window; the reset must not trust its stats. */
+test("stash push resets a racily dirty file it saved", async (context) => {
+  const root = await fs.mkdtemp(join(tmpdir(), "waffle-git-racy-"));
+  context.after(() => fs.rm(root, { recursive: true, force: true }));
+  const clock = coarseClock(1_000_000_000_000);
+  const git = commandOn(root, clock.fs);
+  await git("init");
+  await clock.write(`${root}/foo`, "foo one\n");
+  await git("add", "foo");
+  await git("commit", "-m", "base");
+  await clock.write(`${root}/foo`, "foo two\n");
+  clock.tick();
+  await git("stash", "push");
+  assert.equal(await fs.readFile(`${root}/foo`, "utf8"), "foo one\n");
+  assert.equal(await git("status", "--porcelain"), "");
+  await git("stash", "pop");
+  assert.equal(await fs.readFile(`${root}/foo`, "utf8"), "foo two\n");
+  assert.equal(await git("status", "--porcelain"), " M foo\n");
+});
+
 test("a just-written index is read once per command, not once per file", async (context) => {
   const root = await fs.mkdtemp(join(tmpdir(), "waffle-git-racy-"));
   context.after(() => fs.rm(root, { recursive: true, force: true }));
