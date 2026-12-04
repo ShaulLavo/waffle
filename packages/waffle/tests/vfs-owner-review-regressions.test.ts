@@ -450,6 +450,8 @@ for (const stop of ["dispose", "fault"] as const) {
       await Bun.sleep(5);
     }
     expect(charges()).toBe(before);
+    // The root's identity stays charged; using it here keeps it reachable through the collection.
+    expect(identity.laneId).toBeGreaterThan(0);
     // The owner's stop is not the filesystem's: the embedder still reads and writes.
     expect(fs.ownershipLost).toBe(false);
     await fs.writeFile("/after-owner", "kept");
