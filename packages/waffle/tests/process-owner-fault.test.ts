@@ -496,8 +496,8 @@ test("R4 #3: a root refused during the fault fence leaves no host directory behi
   host.registerRoot(root(1), filesystem);
   host.terminate();
   expect(() => host.registerRoot(root(2), filesystem)).toThrow("process owner was terminated");
-  // Only the root registered before the fault is woken by it and released after teardown.
-  expect((Reflect.get(host, "roots") as Map<number, unknown>).size).toBe(1);
+  // Native stop released the accepted registration, and refusal enrolled no new backing.
+  expect((Reflect.get(host, "ownerBackings") as Map<number, unknown>).size).toBe(0);
   host.dispose();
 });
 
@@ -517,6 +517,48 @@ function chargedOwner(worker: () => Worker) {
   const key = host.registerRoot(root, filesystem);
   return { host, reservations, root, filesystem, key };
 }
+
+test("an image keeps its root backing until an accepted host spawn settles", async () => {
+  const prepared = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const worker = new InProcessOwnerWorker({
+    barrier(step) {
+      if (step !== "prepared") return;
+      prepared.resolve();
+      return release.promise;
+    },
+  });
+  const { host, root, filesystem, key } = chargedOwner(() => worker as unknown as Worker);
+  const descriptors = new DescriptorTable();
+  const client = new WorkerProcessClient({
+    transport: root,
+    descriptors,
+    codec: noDescriptors,
+    postMessage() {},
+  });
+  const image = host.registerHostImage(key, root, filesystem);
+  const backings = Reflect.get(host, "ownerBackings") as Map<number, { readonly root?: unknown }>;
+  const rootBacking = backings.get(key);
+  const pending = host.spawn(image, client.ownerRequest(root.pid, request));
+  void pending.catch(() => {});
+  try {
+    await settles(prepared.promise, "owner accepted the host spawn");
+    host.retireImage(image);
+    host.retireImage(image);
+    host.releaseRoot(key);
+    await until(() => !backings.has(key), "root release acknowledgement");
+    expect(rootBacking).toBeDefined();
+    expect(backings.get(image)?.root).toBe(rootBacking);
+    release.resolve();
+    await expect(settles(pending, "retired image spawn")).rejects.toThrow();
+    await until(() => !backings.has(image), "image retirement acknowledgement");
+  } finally {
+    release.resolve();
+    descriptors.dispose();
+    host.dispose();
+    await pending.catch(() => {});
+  }
+}, 30_000);
 
 test("a failed owner startup returns the image lane it never shared", () => {
   const { host, reservations, root, filesystem, key } = chargedOwner(() => {

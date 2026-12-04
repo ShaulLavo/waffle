@@ -142,8 +142,15 @@ export function attachOwner(broker: BrowserProcessBroker, client: WorkerProcessC
 export function onlyAdoptedRootLane(broker: BrowserProcessBroker, pid: number): boolean {
   const rootLane = broker.processOwner(pid).lane;
   const owner = Reflect.get(Reflect.get(broker, "owners") as object, "host") as object;
-  const lanes = Reflect.get(owner, "guestLanes") as Map<number, { lane: SharedArrayBuffer }>;
-  return lanes.size === 1 && lanes.values().next().value?.lane === rootLane;
+  const lanes = Reflect.get(owner, "guestLanes") as Map<number, unknown>;
+  const backing = Reflect.get(owner, "ownerBackings") as Map<
+    number,
+    { registration: OwnerControlMessage }
+  >;
+  const images = Array.from(backing.values(), (hold) => hold.registration).filter(
+    (registration) => registration.type === "image",
+  );
+  return lanes.size === 0 && images.length === 1 && images[0]?.lane === rootLane;
 }
 
 /**

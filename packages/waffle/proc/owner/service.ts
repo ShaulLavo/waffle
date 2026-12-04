@@ -56,7 +56,9 @@ export type OwnerControlMessage =
 export type OwnerPageMessage =
   | { readonly type: "launch"; readonly payload: OwnerLaunchPayload }
   | { readonly type: "spawn-reply"; readonly id: number; readonly result: number }
-  /** The owner dropped a retired image, and no request it accepted can still write its lane. */
+  /** The root is unregistered. Each image still owns its reference to the root. */
+  | { readonly type: "root-released"; readonly key: number }
+  /** The owner dropped a retired image and finished every accepted turn using it. */
   | { readonly type: "image-retired"; readonly key: number }
   | { readonly type: "fault"; readonly message: string };
 
@@ -79,8 +81,8 @@ export interface OwnerPage {
 export class ProcessOwnerService {
   private readonly roots = new Map<number, OwnerRoot>();
   private readonly images = new Map<number, OwnerImage & { readonly port?: MessagePort }>();
-  /** Accepted image requests by image key, each of which may still complete on its lane. */
-  private readonly inflight = new Map<number, Set<Promise<void>>>();
+  /** Accepted guest and host spawn turns by image key. */
+  private readonly inflight = new Map<number, Set<Promise<unknown>>>();
   private kernel?: PortKernel;
   private faulted = false;
 
@@ -111,6 +113,7 @@ export class ProcessOwnerService {
         return;
       case "release-root":
         this.roots.delete(message.key);
+        this.page.postMessage({ type: "root-released", key: message.key });
         return;
       case "image":
         this.register(message);
@@ -149,9 +152,13 @@ export class ProcessOwnerService {
   }
 
   private serve(image: OwnerImage, message: OwnerImageMessage): void {
-    const requests = this.inflight.get(image.key) ?? new Set<Promise<void>>();
-    this.inflight.set(image.key, requests);
-    const request = this.imageRequest(image, message);
+    if (image.retired) return;
+    this.track(image.key, this.imageRequest(image, message));
+  }
+
+  private track(key: number, request: Promise<unknown>): void {
+    const requests = this.inflight.get(key) ?? new Set<Promise<unknown>>();
+    this.inflight.set(key, requests);
     requests.add(request);
     const settled = () => void requests.delete(request);
     void request.then(settled, settled);
@@ -160,16 +167,15 @@ export class ProcessOwnerService {
   /** Closed to new claims at once; a turn already accepted finishes and its reply goes nowhere. */
   private retire(key: number): void {
     const image = this.images.get(key);
+    if (image?.retired) return;
     if (image) {
       image.retired = true;
       image.port?.close();
-      this.images.delete(key);
     }
-    // A request accepted before retirement may still complete on the lane: the page may treat
-    // the lane as dropped here only once none can.
     const requests = Array.from(this.inflight.get(key) ?? []);
-    this.inflight.delete(key);
     void Promise.allSettled(requests).then(() => {
+      this.images.delete(key);
+      this.inflight.delete(key);
       if (!this.faulted) this.page.postMessage({ type: "image-retired", key });
     });
   }
@@ -185,7 +191,13 @@ export class ProcessOwnerService {
 
   private async hostSpawn(message: Extract<OwnerControlMessage, { type: "spawn" }>): Promise<void> {
     const image = this.images.get(message.image);
-    const result = image ? await this.spawn(image, message.request) : -ProcessErrno.SRCH;
+    if (!image || image.retired) {
+      this.page.postMessage({ type: "spawn-reply", id: message.id, result: -ProcessErrno.SRCH });
+      return;
+    }
+    const pending = this.spawn(image, message.request);
+    this.track(image.key, pending);
+    const result = await pending;
     if (!this.faulted) this.page.postMessage({ type: "spawn-reply", id: message.id, result });
   }
 

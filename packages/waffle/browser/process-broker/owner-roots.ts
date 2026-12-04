@@ -97,6 +97,7 @@ export class OwnerRoots {
     // Suspension may already have retried an owner that faulted before disposal.
     if (!earlierFailure || earlierFailure === this.host.stopFailure) this.host.retryStop();
     void pending.then(() => {
+      this.releaseAll();
       const failure = this.host.stopFailure;
       if (failure) fail(new AggregateError([failure.error], "Process broker cleanup failed"));
       else resolve();
@@ -157,9 +158,13 @@ export class OwnerRoots {
       if (image) this.host.retireImage(image.key);
       this.host.releaseRoot(root.key);
     } catch (error) {
-      // A faulted or disposed owner no longer holds the root.
+      // Suspension closes registration traffic. The host retains the Worker's backing.
       if (this.host.failed === undefined && !this.broker.suspended()) this.broker.report(error);
     }
+  }
+
+  private releaseAll(): void {
+    for (const pid of this.roots.keys()) this.release(pid);
   }
 
   /**
@@ -197,8 +202,7 @@ export class OwnerRoots {
     })()
       .catch((teardown: unknown) => this.broker.report(teardown))
       .finally(() => {
-        // Broker disposal drops its directory table, not the dead owner's registrations.
-        for (const pid of Array.from(this.roots.keys())) this.release(pid);
+        this.releaseAll();
         this.faultTeardown.resolve(error);
       });
   }

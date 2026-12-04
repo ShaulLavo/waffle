@@ -4,7 +4,7 @@ import { allocateOwnerLane } from "../../proc/owner/lane.js";
 import type { OwnerControlMessage, OwnerPageMessage } from "../../proc/owner/service.js";
 import type { OwnerLaunchPayload, OwnerSpawnRequest } from "../../proc/owner/spawn.js";
 import type { PipePublicationRegistryHandle } from "../../proc/pipes.js";
-import { ProcessError } from "../../proc/types.js";
+import { ProcessErrno, ProcessError } from "../../proc/types.js";
 import type { WorkerProcessTransport } from "../../proc/worker-client.js";
 import type { VfsIdentity } from "../../vfs/runtime-bridge.js";
 import { createModuleWorker, type WorkerSource } from "../worker/source.js";
@@ -41,6 +41,11 @@ const defaultOwnerWorker = (): Worker =>
     name: "waffle-process-owner",
   });
 
+interface OwnerBacking {
+  readonly registration: OwnerControlMessage;
+  readonly root?: OwnerBacking;
+}
+
 /** The process owner faulted; the runtime's process layer is gone. */
 class ProcessOwnerFault extends Error {
   override readonly name = "ProcessOwnerFault";
@@ -59,7 +64,8 @@ export class ProcessOwnerHost {
   private kernelTag?: Promise<number>;
   /** Control messages sent before the Worker started, replayed in order when it starts. */
   private queued: { message: OwnerControlMessage; transfer: Transferable[] }[] = [];
-  private readonly roots = new Map<number, SharedArrayBuffer>();
+  /** Structured clones share the backing, but the ledger observes the page's wrapper. */
+  private readonly ownerBackings = new Map<number | symbol, OwnerBacking>();
   private nextKey = 1;
   private nextRequest = 1;
   private faulted?: unknown;
@@ -71,18 +77,10 @@ export class ProcessOwnerHost {
    * here is a no-op; a page root's end stays here until its image retires.
    */
   private readonly imagePorts = new Map<number, MessagePort>();
-  /**
-   * Keep every image lane alive while the owner Worker can still map it. An adopted root's
-   * exposed lane waits for collection after the owner drops it. A launched guest's lane can
-   * be refunded directly once both sides have let go.
-   */
+  /** Guest-side stop proof for lanes that can be refunded directly. */
   private readonly guestLanes = new Map<
     number,
-    {
-      readonly lane: SharedArrayBuffer;
-      guest: "running" | "unmapped" | "unproven";
-      ownerDropped: boolean;
-    }
+    { readonly lane: SharedArrayBuffer; guest: "running" | "unmapped" | "unproven" }
   >();
   private readonly requests = new Map<
     number,
@@ -110,13 +108,10 @@ export class ProcessOwnerHost {
       pipeRegistry: registry,
       vfsAllocator: filesystem.allocator,
     });
-    // Only a root the owner accepted is woken on fault and released after teardown.
-    this.roots.set(key, transport.directory);
     return key;
   }
 
   releaseRoot(key: number): void {
-    this.roots.delete(key);
     if (!this.faulted && !this.disposed) this.post({ type: "release-root", key });
   }
 
@@ -135,11 +130,7 @@ export class ProcessOwnerHost {
     const lane = allocateOwnerLane(this.options.allocate);
     const { port1, port2 } = new MessageChannelConstructor();
     this.post({ ...this.image(key, root, transport, filesystem), lane, port: port2 }, [port2]);
-    this.guestLanes.set(key, {
-      lane,
-      guest: launched ? "running" : "unproven",
-      ownerDropped: false,
-    });
+    if (launched) this.guestLanes.set(key, { lane, guest: "running" });
     this.imagePorts.set(key, port1);
     try {
       this.start();
@@ -168,16 +159,9 @@ export class ProcessOwnerHost {
     this.settleLane(key);
   }
 
-  private imageDropped(key: number): void {
-    const entry = this.guestLanes.get(key);
-    if (!entry) return;
-    entry.ownerDropped = true;
-    this.settleLane(key);
-  }
-
   private settleLane(key: number): void {
     const entry = this.guestLanes.get(key);
-    if (!entry?.ownerDropped || entry.guest === "running") return;
+    if (!entry || this.ownerBackings.has(key) || entry.guest === "running") return;
     this.guestLanes.delete(key);
     if (entry.guest === "unmapped") this.options.release?.(entry.lane);
   }
@@ -251,7 +235,8 @@ export class ProcessOwnerHost {
     }
     this.worker = undefined;
     this.terminationFailure = undefined;
-    for (const key of this.guestLanes.keys()) this.imageDropped(key);
+    this.ownerBackings.clear();
+    for (const key of this.guestLanes.keys()) this.settleLane(key);
   }
 
   private image(
@@ -278,6 +263,12 @@ export class ProcessOwnerHost {
   private post(message: OwnerControlMessage, transfer: Transferable[] = []): void {
     if (this.faulted) throw this.faulted;
     if (this.disposed) throw new ProcessError(29, "process owner is disposed");
+    if (message.type === "root") this.ownerBackings.set(message.key, { registration: message });
+    if (message.type === "image") {
+      const root = this.ownerBackings.get(message.root);
+      if (!root) throw new ProcessError(ProcessErrno.SRCH, "process owner root is retired");
+      this.ownerBackings.set(message.key, { registration: message, root });
+    }
     if (this.worker) this.worker.postMessage(message, transfer);
     else this.queued.push({ message, transfer });
   }
@@ -335,8 +326,9 @@ export class ProcessOwnerHost {
       request?.resolve(message.result);
       return;
     }
-    if (message.type === "image-retired") {
-      this.imageDropped(message.key);
+    if (message.type === "root-released" || message.type === "image-retired") {
+      this.ownerBackings.delete(message.key);
+      if (message.type === "image-retired") this.settleLane(message.key);
       return;
     }
     this.enterFault(new ProcessOwnerFault(`process owner faulted: ${message.message}`));
@@ -351,12 +343,17 @@ export class ProcessOwnerHost {
   private enterFault(error: unknown): void {
     if (this.faulted || this.disposed) return;
     this.faulted = error;
+    const directories = new Set<SharedArrayBuffer>();
+    for (const { registration } of this.ownerBackings.values()) {
+      if (registration.type === "root" || registration.type === "image")
+        directories.add(registration.directory);
+    }
     this.tryStopWorker();
     this.queued = [];
     this.closeImagePorts();
     Atomics.store(new Int32Array(this.fault), 0, 1);
     // Every guest waiting on a lane rechecks the fault word now.
-    for (const directory of this.roots.values()) wakeDirectory(directory);
+    for (const directory of directories) wakeDirectory(directory);
     // Fail every internal request at once, before any teardown can join one of them.
     for (const request of this.takeRequests()) request.reject(error);
     const fenceKernel = this.options.fenceKernel;
