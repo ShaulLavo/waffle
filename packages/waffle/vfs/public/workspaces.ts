@@ -117,7 +117,8 @@ function readOpenOptions(
 
 /**
  * Run `open` over the caller's options, each read once before any work starts. `signal` is read
- * first, so an option getter that throws still gives way to an abort that already fired; every
+ * and checked first: anything but an `AbortSignal` rejects with a TypeError and is never touched
+ * again, and an option getter that throws still gives way to an abort that already fired. Every
  * outcome settles through `settleOpen`, and nothing throws synchronously.
  */
 export function startOpen(
@@ -125,18 +126,44 @@ export function startOpen(
   open: (options: WorkspaceOpenOptions) => Promise<WorkspaceSession>,
 ): Promise<WorkspaceSession> {
   let signal: AbortSignal | undefined;
-  let read: WorkspaceOpenOptions;
   try {
-    signal = options?.signal;
-    read = options === undefined ? {} : readOpenOptions(options, signal);
+    signal = checkedSignal(options?.signal);
   } catch (error) {
-    return settleOpen(Promise.reject(error as Error), signal);
+    return Promise.reject(error as Error);
   }
-  return settleOpen(open(read), signal);
+  let opening: Promise<WorkspaceSession>;
+  try {
+    const read = options === undefined ? {} : readOpenOptions(options, signal);
+    opening = open(read);
+  } catch (error) {
+    opening = Promise.reject(error as Error);
+  }
+  return settleOpen(opening, signal);
+}
+
+function checkedSignal(signal: unknown): AbortSignal | undefined {
+  if (signal === undefined || signal instanceof AbortSignal) return signal;
+  throw new TypeError("Workspace open option `signal` must be an AbortSignal");
+}
+
+/**
+ * Run a cleanup nobody waits on. A synchronous throw and a rejection are both swallowed: the
+ * caller has already settled, so neither may surface as an unhandled rejection.
+ */
+function quietly(cleanup: () => Promise<unknown>): void {
+  try {
+    void Promise.resolve(cleanup()).catch(() => undefined);
+  } catch {
+    // The caller has settled; a failed cleanup has no one left to report to.
+  }
 }
 
 export function closeAbandonedSession(session: WorkspaceSession): void {
-  void session.close().catch(() => undefined);
+  quietly(() => session.close());
+}
+
+function releaseAbandonedLease(lease: AcquiredVolumeLease): void {
+  quietly(() => lease.releaseLease());
 }
 
 /**
@@ -164,6 +191,11 @@ async function settleOpen(
 /**
  * Settle with `work`, or reject EINTR as soon as `signal` aborts. A value that arrives after the
  * abort goes to `discard`, so nothing `work` acquired outlives the cancelled caller.
+ *
+ * `signal.aborted` is the only evidence of an abort. The listener sits on a signal derived with
+ * `AbortSignal.any`, which the platform aborts after the caller's signal whatever its other
+ * listeners do (`stopImmediatePropagation` cannot hide it), and a synthetic `abort` event
+ * dispatched on the caller's signal never reaches it.
  */
 function untilAborted<T>(
   work: Promise<T>,
@@ -173,25 +205,38 @@ function untilAborted<T>(
 ): Promise<T> {
   if (!signal) return work;
   return new Promise<T>((resolve, reject) => {
-    let aborted = false;
+    const cancel = (): void => reject(new VfsErrnoError(Errno.EINTR, message));
+    if (signal.aborted) cancel();
+    const watched = AbortSignal.any([signal]);
     const onAbort = (): void => {
-      aborted = true;
-      reject(new VfsErrnoError(Errno.EINTR, message));
+      if (signal.aborted) cancel();
     };
+    watched.addEventListener("abort", onAbort, { once: true });
     work.then(
       (value) => {
-        signal.removeEventListener("abort", onAbort);
-        if (aborted) discard?.(value);
-        else resolve(value);
+        watched.removeEventListener("abort", onAbort);
+        if (!signal.aborted) {
+          resolve(value);
+          return;
+        }
+        discardQuietly(discard, value);
+        cancel();
       },
       (error: unknown) => {
-        signal.removeEventListener("abort", onAbort);
+        watched.removeEventListener("abort", onAbort);
         reject(error);
       },
     );
-    if (signal.aborted) onAbort();
-    else signal.addEventListener("abort", onAbort, { once: true });
   });
+}
+
+/** Hand a value that arrived after the abort to `discard`; a throwing discard stays contained. */
+function discardQuietly<T>(discard: ((late: T) => void) | undefined, value: T): void {
+  try {
+    discard?.(value);
+  } catch {
+    // The caller already has EINTR; nothing is left to report a failed discard to.
+  }
 }
 
 /**
@@ -216,9 +261,7 @@ export function createWorkspacesApi(deps: WorkspacesBackendDeps): WorkspacesApi 
   ): Promise<AcquiredVolumeLease> => {
     if (options.signal?.aborted) throw new VfsErrnoError(Errno.EINTR, OPEN_ABORTED);
     const acquirePromise = deps.leaseProvider.acquire(volumeId, options);
-    return untilAborted(acquirePromise, options.signal, OPEN_ABORTED, (lease) => {
-      void lease.releaseLease().catch(() => undefined);
-    });
+    return untilAborted(acquirePromise, options.signal, OPEN_ABORTED, releaseAbandonedLease);
   };
 
   /** Every step of open() but its settlement, which `settleOpen` owns. */
@@ -242,7 +285,7 @@ export function createWorkspacesApi(deps: WorkspacesBackendDeps): WorkspacesApi 
       ...(signal ? { signal } : {}),
     });
     if (signal?.aborted) {
-      void lease.releaseLease().catch(() => undefined);
+      releaseAbandonedLease(lease);
       throw new VfsErrnoError(Errno.EINTR, OPEN_ABORTED);
     }
     // A session that finishes mounting after the abort is closed, which releases its lease.

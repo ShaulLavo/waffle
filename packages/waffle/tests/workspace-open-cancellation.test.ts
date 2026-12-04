@@ -1,7 +1,13 @@
 import { afterEach, expect, test } from "bun:test";
+import { fileURLToPath } from "node:url";
 import { VfsEngine } from "../vfs/engine.js";
 import { Errno, VfsErrnoError } from "../vfs/errno.js";
-import type { WorkspaceOpenOptions } from "../vfs/public/workspaces.js";
+import {
+  createWorkspacesApi,
+  type AcquiredVolumeLease,
+  type WorkspaceCatalogStore,
+  type WorkspaceOpenOptions,
+} from "../vfs/public/workspaces.js";
 import { createBrowserWorkspacesApi, type WorkspaceSession } from "../workspaces.js";
 import { FakeLocks, installFakeBrowserStorage } from "./fixtures/fake-browser-storage.js";
 import { memoryWorkspaces } from "./fixtures/workspace-memory.js";
@@ -25,17 +31,20 @@ async function rejection(work: Promise<unknown>): Promise<unknown> {
 }
 
 /**
- * Once armed, abort `controller` `delay` microtasks after the signal's next listener removal,
- * which is a race inside open() settling. `record` runs just before the abort, so a test can see
- * whether open() had already settled. Sweeping `delay` walks the abort across settlement.
+ * Once armed, abort `controller` `delay` microtasks after the next listener removal from its
+ * signal, or from a signal open() derived from it with `AbortSignal.any`, which is a race inside
+ * open() settling. `record` runs just before the abort, so a test can see whether open() had
+ * already settled. Sweeping `delay` walks the abort across settlement. `restore` undoes the hooks.
  */
 function abortAfterListenerRemoval(
   controller: AbortController,
   delay: number,
   record: () => void,
-): { readonly arm: () => void; readonly fired: Promise<void> } {
+): { readonly arm: () => void; readonly fired: Promise<void>; readonly restore: () => void } {
   const signal = controller.signal;
-  const remove = signal.removeEventListener.bind(signal);
+  const watched = new Set<AbortSignal>([signal]);
+  const any = AbortSignal.any.bind(AbortSignal);
+  const remove = AbortSignal.prototype.removeEventListener;
   const fired = Promise.withResolvers<void>();
   let armed = false;
   const fire = (left: number): void => {
@@ -47,9 +56,18 @@ function abortAfterListenerRemoval(
     controller.abort();
     fired.resolve();
   };
-  signal.removeEventListener = (...args: Parameters<AbortSignal["removeEventListener"]>) => {
-    remove(...args);
-    if (!armed) return;
+  AbortSignal.any = (signals: Iterable<AbortSignal>): AbortSignal => {
+    const list = Array.from(signals);
+    const derived = any(list);
+    if (list.includes(signal)) watched.add(derived);
+    return derived;
+  };
+  AbortSignal.prototype.removeEventListener = function (
+    this: AbortSignal,
+    ...args: Parameters<AbortSignal["removeEventListener"]>
+  ) {
+    remove.apply(this, args);
+    if (!armed || !watched.has(this)) return;
     armed = false;
     fire(delay);
   };
@@ -58,6 +76,10 @@ function abortAfterListenerRemoval(
       armed = true;
     },
     fired: fired.promise,
+    restore: () => {
+      AbortSignal.any = any;
+      AbortSignal.prototype.removeEventListener = remove;
+    },
   };
 }
 
@@ -77,18 +99,23 @@ async function openAcrossAbort(
 ): Promise<{ readonly atAbort: PromiseState; readonly outcome: unknown }> {
   const controller = new AbortController();
   let atAbort: PromiseState = "pending";
+  let opening: Promise<WorkspaceSession> | undefined;
   // The abort fires microtasks after open() starts, so `opening` is assigned by then.
   const abort = abortAfterListenerRemoval(controller, delay, () => {
-    atAbort = Bun.peek.status(opening);
+    atAbort = Bun.peek.status(opening!);
   });
-  armOn(abort.arm);
-  const opening = open(controller.signal);
-  const outcome = await opening.then(
-    (session) => session,
-    (error: unknown) => error,
-  );
-  await abort.fired;
-  return { atAbort, outcome };
+  try {
+    armOn(abort.arm);
+    opening = open(controller.signal);
+    const outcome = await opening.then(
+      (session) => session,
+      (error: unknown) => error,
+    );
+    await abort.fired;
+    return { atAbort, outcome };
+  } finally {
+    abort.restore();
+  }
 }
 
 /** Arm `arm` as soon as the next mount's root opens, the last step before the mount race ends. */
@@ -560,4 +587,125 @@ test("takeover setup that fails after its channel opens closes the channel", asy
     crypto.randomUUID = randomUUID;
     storage.restore();
   }
+});
+
+/** Collect unhandled rejections while `body` runs and for a macrotask after it. */
+async function unhandledDuring(body: () => Promise<void>): Promise<unknown[]> {
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown): void => {
+    unhandled.push(reason);
+  };
+  process.on("unhandledRejection", onUnhandled);
+  try {
+    await body();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  } finally {
+    process.off("unhandledRejection", onUnhandled);
+  }
+  return unhandled;
+}
+
+/** A catalog read held at `gate`, reporting through `reading` when it starts. */
+function heldCatalog() {
+  const reading = Promise.withResolvers<void>();
+  const gate = Promise.withResolvers<void>();
+  let hold = false;
+  const env = memoryWorkspaces({
+    async getRecord() {
+      if (!hold) return;
+      reading.resolve();
+      await gate.promise;
+    },
+  });
+  return { env, reading: reading.promise, gate, holdReads: () => (hold = true) };
+}
+
+test("an abort hidden from later listeners by stopImmediatePropagation still rejects at once", async () => {
+  const catalog = heldCatalog();
+  const { id } = await catalog.env.workspaces.create({ name: "hidden-abort" });
+  catalog.holdReads();
+  const controller = new AbortController();
+  controller.signal.addEventListener("abort", (event) => event.stopImmediatePropagation());
+  const opening = rejection(catalog.env.workspaces.open(id, { signal: controller.signal }));
+  await catalog.reading;
+  controller.abort();
+  // A regression waits for the held read, which only the barrier below releases.
+  expectEintr(await opening);
+  catalog.gate.resolve();
+  const session = await catalog.env.workspaces.open(id);
+  await session.close();
+  expect(catalog.env.probe.acquires).toBe(1);
+});
+
+test("a synthetic abort event on a signal that has not aborted never cancels the open", async () => {
+  const catalog = heldCatalog();
+  const { id } = await catalog.env.workspaces.create({ name: "synthetic-abort" });
+  catalog.holdReads();
+  const controller = new AbortController();
+  const opening = catalog.env.workspaces.open(id, { signal: controller.signal });
+  await catalog.reading;
+  controller.signal.dispatchEvent(new Event("abort"));
+  catalog.gate.resolve();
+  const session = await opening;
+  expect(controller.signal.aborted).toBe(false);
+  await session.close();
+});
+
+test("a signal that is not an AbortSignal rejects with a TypeError and nothing else", async () => {
+  const catalog = heldCatalog();
+  const { id } = await catalog.env.workspaces.create({ name: "bad-signal" });
+  catalog.holdReads();
+  const unhandled = await unhandledDuring(async () => {
+    const options = { signal: 1 } as unknown as WorkspaceOpenOptions;
+    const error = await rejection(catalog.env.workspaces.open(id, options));
+    expect(error).toBeInstanceOf(TypeError);
+    // Let any read the open started finish, so a late handler on the bad signal would run.
+    catalog.gate.resolve();
+    const session = await catalog.env.workspaces.open(id);
+    await session.close();
+  });
+  expect(unhandled).toEqual([]);
+  expect(catalog.env.probe.acquires).toBe(1);
+});
+
+test("a late lease whose release throws synchronously after EINTR stays contained", async () => {
+  const info = await memoryWorkspaces().workspaces.create({ name: "throwing-release" });
+  const acquiring = Promise.withResolvers<void>();
+  const late = Promise.withResolvers<AcquiredVolumeLease>();
+  let releases = 0;
+  const api = createWorkspacesApi({
+    catalog: { getRecord: async () => info } as unknown as WorkspaceCatalogStore,
+    leaseProvider: {
+      acquire() {
+        acquiring.resolve();
+        return late.promise;
+      },
+    },
+  });
+  const unhandled = await unhandledDuring(async () => {
+    const controller = new AbortController();
+    const opening = rejection(api.open(info.id, { signal: controller.signal }));
+    await acquiring.promise;
+    controller.abort();
+    expectEintr(await opening);
+    late.resolve({
+      volumeId: info.id,
+      driver: undefined as unknown as AcquiredVolumeLease["driver"],
+      releaseLease() {
+        releases++;
+        throw new Error("release failed synchronously");
+      },
+    });
+    await late.promise;
+  });
+  expect(releases).toBe(1);
+  expect(unhandled).toEqual([]);
+});
+
+test("the exported singleton rejects, never throws, when it cannot be built", async () => {
+  const script = fileURLToPath(new URL("./fixtures/workspace-singleton-init.ts", import.meta.url));
+  const probe = Bun.spawn([process.execPath, script], { stdout: "pipe", stderr: "inherit" });
+  const output = await new Response(probe.stdout).text();
+  expect(await probe.exited).toBe(0);
+  expect(JSON.parse(output)).toEqual({ outcome: "rejected with the channel error" });
 });

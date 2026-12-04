@@ -471,17 +471,31 @@ export function createBrowserWorkspacesApi(options: BrowserWorkspacesOptions = {
 }
 
 let defaultApi: WorkspacesApi | undefined;
+
+/**
+ * Call `use` on the page's API, built on first use. A failure to build it (a `BroadcastChannel`
+ * the page cannot construct, say) rejects the returned promise rather than throwing.
+ */
 const browserApi = (): WorkspacesApi => (defaultApi ??= createBrowserWorkspacesApi());
+
+function withBrowserApi<T>(use: (api: WorkspacesApi) => Promise<T>): Promise<T> {
+  try {
+    return use(browserApi());
+  } catch (error) {
+    return Promise.reject(error as Error);
+  }
+}
 
 /** The page's workspaces. Nothing touches IndexedDB, locks or channels until the first call. */
 export const workspaces: WorkspacesApi = {
-  create: (options) => browserApi().create(options),
-  list: (options) => browserApi().list(options),
-  inspect: (id, options) => browserApi().inspect(id, options),
-  setMetadata: (id, metadata, options) => browserApi().setMetadata(id, metadata, options),
-  open: (id, options) => browserApi().open(id, options),
-  requestTakeover: (id, options) => browserApi().requestTakeover(id, options),
-  remove: (id, options) => browserApi().remove(id, options),
+  create: (options) => withBrowserApi((api) => api.create(options)),
+  list: (options) => withBrowserApi((api) => api.list(options)),
+  inspect: (id, options) => withBrowserApi((api) => api.inspect(id, options)),
+  setMetadata: (id, metadata, options) =>
+    withBrowserApi((api) => api.setMetadata(id, metadata, options)),
+  open: (id, options) => withBrowserApi((api) => api.open(id, options)),
+  requestTakeover: (id, options) => withBrowserApi((api) => api.requestTakeover(id, options)),
+  remove: (id, options) => withBrowserApi((api) => api.remove(id, options)),
   export: (id, options) => browserApi().export(id, options),
-  import: (source, options) => browserApi().import(source, options),
+  import: (source, options) => withBrowserApi((api) => api.import(source, options)),
 };
