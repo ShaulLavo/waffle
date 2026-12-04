@@ -350,7 +350,7 @@ export interface RuntimeReservations {
    * or an embedder's Worker. Disposal then leaves its charge to finalization.
    */
   expose(buffer: SharedArrayBuffer): void;
-  /** Keep the original charge through a proven structured-clone handoff. */
+  /** Keep the original charge on clone. Expose aliases that can outlive the private tree's stop proof. */
   retainAlias(original: SharedArrayBuffer, alias: SharedArrayBuffer, exposed: boolean): boolean;
   /**
    * Returns the charge for a buffer this runtime constructed, once nothing it started can reach

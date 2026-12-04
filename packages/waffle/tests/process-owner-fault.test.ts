@@ -451,7 +451,7 @@ test("R3 #3: a fault rejects every pending host spawn before teardown can join i
   expect(await command).toMatchObject({ name: "ProcessOwnerFault" });
 });
 
-test("a released root is proven dropped only by the owner's report, never by its fault", async () => {
+test("a released root needs the owner's acknowledgement or a proven stop", async () => {
   for (const owner of ["unstarted", "started", "faulted"] as const) {
     const park = parkAt("prepared");
     const worker = new InProcessOwnerWorker({ barrier: park.barrier });
@@ -489,6 +489,7 @@ test("a released root is proven dropped only by the owner's report, never by its
         continue;
       }
       // A host spawn the owner accepted still writes the root's directory.
+      const lateKey = host.registerRoot(root, filesystem);
       const image = host.registerHostImage(key, root, filesystem);
       const client = new WorkerProcessClient({
         transport: root,
@@ -500,8 +501,25 @@ test("a released root is proven dropped only by the owner's report, never by its
       await until(() => park.reached.includes("prepared"), "the prepare turn");
       host.retireImage(image);
       const released = host.releaseRoot(key);
+      const stop = worker.terminate.bind(worker);
+      worker.terminate = () => {
+        worker.terminate = stop;
+        throw new Error("owner stop refused");
+      };
       worker.fail();
-      expect(await settles(released, "the root release")).toBe(false);
+      const late = host.releaseRoot(lateKey);
+      const dropped: boolean[] = [];
+      void released.then((result) => dropped.push(result));
+      void late.then((result) => dropped.push(result));
+      await Promise.resolve();
+      expect(dropped).toEqual([]);
+      expect(worker.terminated).toBe(false);
+      host.retryStop();
+      expect(await settles(Promise.all([released, late]), "the root releases")).toEqual([
+        true,
+        true,
+      ]);
+      expect(worker.terminated).toBe(true);
     } finally {
       host.dispose();
     }

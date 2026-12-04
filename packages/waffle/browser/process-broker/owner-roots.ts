@@ -78,6 +78,7 @@ export class OwnerRoots {
       allocate: (length) =>
         options.reservations.buffer("control", { kind: "fixed-buffer", length: bytes(length) }),
       release: (buffer) => options.reservations.release("control", buffer),
+      // A private command tree's aliases are covered by the proof that every image unmapped.
       retainAlias: (original, alias) =>
         options.reservations.retainAlias(original, alias, !options.processesPrivate?.()),
       reportStopFailure: (error) => queueMicrotask(() => broker.report(error)),

@@ -141,7 +141,6 @@ export class ProcessOwnerHost {
 
   /** Resolves true when no owner image or turn still holds this root's backing. */
   releaseRoot(key: number): Promise<boolean> {
-    if (this.faulted || this.disposed) return Promise.resolve(false);
     if (!this.worker) {
       this.queued = this.queued.filter(({ message, transfer }) => {
         if (!namesRoot(message, key)) return true;
@@ -152,6 +151,8 @@ export class ProcessOwnerHost {
     }
     const dropped = Promise.withResolvers<boolean>();
     this.releasing.set(key, dropped.resolve);
+    // A terminal owner can still hold the root until a stop succeeds.
+    if (this.faulted || this.disposed) return dropped.promise;
     try {
       this.post({ type: "release-root", key });
     } catch (error) {
@@ -232,11 +233,6 @@ export class ProcessOwnerHost {
     this.releasing.delete(key);
   }
 
-  private rejectReleases(): void {
-    for (const resolve of this.releasing.values()) resolve(false);
-    this.releasing.clear();
-  }
-
   private closeImagePorts(): void {
     for (const port of this.imagePorts.values()) port.close();
     this.imagePorts.clear();
@@ -274,7 +270,6 @@ export class ProcessOwnerHost {
     this.disposed = true;
     this.dropQueued();
     this.tryStopWorker();
-    this.rejectReleases();
     this.closeImagePorts();
     const error = new ProcessError(29, "process owner is disposed");
     for (const request of this.takeRequests()) request.reject(error);
@@ -303,6 +298,8 @@ export class ProcessOwnerHost {
     this.worker = undefined;
     this.terminationFailure = undefined;
     this.ownerBackings.clear();
+    for (const resolve of this.releasing.values()) resolve(true);
+    this.releasing.clear();
     for (const key of this.guestLanes.keys()) this.settleLane(key);
   }
 
@@ -331,7 +328,7 @@ export class ProcessOwnerHost {
     const send = nativePortPost ?? port.postMessage;
     const forward = (message: unknown, args: readonly unknown[]) =>
       Reflect.apply(send, port, Array.of<unknown>(message).concat(args));
-    // The native port's own methods are not transferred when the guest receives it.
+    // Patch every image port here. A transferred port uses its native method in the guest.
     port.postMessage = (message: OwnerImageMessage, ...args: unknown[]) => {
       const image = this.ownerBackings.get(key);
       if (!image || !("registration" in image) || !message || !Number.isSafeInteger(message.id))
@@ -553,7 +550,6 @@ export class ProcessOwnerHost {
     }
     this.dropQueued();
     this.tryStopWorker();
-    this.rejectReleases();
     this.closeImagePorts();
     Atomics.store(new Int32Array(this.fault), 0, 1);
     // Every guest waiting on a lane rechecks the fault word now.
