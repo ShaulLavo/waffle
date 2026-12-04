@@ -157,7 +157,7 @@ export class OwnerRoots {
    * §4.7: the owner is terminated, its fault word set and its requests rejected. Close
    * admission, fence its kernel port, settle every receipt, then tear the process layer down
    * as runtime disposal does, so every running process retires and releases its filesystem
-   * identity, and report the fault.
+   * identity, report the fault, and forget every root the dead owner served.
    */
   private enterFault(error: unknown, fence: Promise<void>): void {
     this.failure = error;
@@ -173,6 +173,10 @@ export class OwnerRoots {
       await teardown.catch((failure: unknown) => this.broker.report(failure));
     })()
       .catch((teardown: unknown) => this.broker.report(teardown))
-      .finally(() => this.faultTeardown.resolve(error));
+      .finally(() => {
+        // Broker disposal drops its directory table, not the dead owner's registrations.
+        for (const pid of Array.from(this.roots.keys())) this.release(pid);
+        this.faultTeardown.resolve(error);
+      });
   }
 }

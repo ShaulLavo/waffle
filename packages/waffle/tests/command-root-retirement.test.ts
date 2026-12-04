@@ -102,7 +102,10 @@ async function fixture() {
         (Reflect.get(broker, "rootDirectories") as RootDirectories).transports(),
       ).length,
       ownerRoots: (Reflect.get(owners, "roots") as Map<number, unknown>).size,
+      ownerTemplates: (Reflect.get(owners, "templates") as Map<number, unknown>).size,
       ownerImages: (Reflect.get(owners, "images") as Map<number, unknown>).size,
+      hostDirectories: (Reflect.get(owners.host, "roots") as Map<number, unknown>).size,
+      hostImagePorts: (Reflect.get(owners.host, "imagePorts") as Map<number, unknown>).size,
     };
   };
   const owners = () => Reflect.get(broker, "owners") as OwnerRoots;
@@ -118,7 +121,14 @@ async function fixture() {
   return { runtime, owner, refuse, run, held, launched, gates, owners, leaderExited };
 }
 
-const none = { directories: 0, ownerRoots: 0, ownerImages: 0 };
+const none = {
+  directories: 0,
+  ownerRoots: 0,
+  ownerTemplates: 0,
+  ownerImages: 0,
+  hostDirectories: 0,
+  hostImagePorts: 0,
+};
 
 test(
   "R1 #6: a host spawn the owner refuses still retires its adopted command root",
@@ -149,8 +159,8 @@ test(
     f.owner.workers[0]!.fail();
     // Not `expect().rejects`: its nested wait delivers no Worker messages.
     expect(await command).toMatchObject({ name: "ProcessOwnerFault" });
-    // The teardown retired the command root; the dead owner's own maps go with the broker.
-    expect(f.held().directories).toBe(0);
+    // Teardown retired the command root and cleared every owner registration for it.
+    expect(f.held()).toEqual(none);
     // The filesystem outlives the process layer.
     await f.runtime.filesystem.writeFile("/after-fault", "ok");
     expect(await f.runtime.filesystem.readText("/after-fault")).toBe("ok");
