@@ -48,10 +48,12 @@ export function initializeCommandExec(source: TransferSource): void {
   if (handoff) atomicsStore(handoff.cells, 0, packedControl(source.pid, 0));
 }
 
+/** The only failure a command transfer records: an exec handoff that could not be released. */
+const EXEC_FAILURE = 2;
+
 /** Publication stays inside the producer's filesystem fence, even if no message was sent. */
 export function recordCommandTransferFailure(
   source: TransferSource,
-  kind: "spawn" | "exec",
   target: number,
   error: unknown,
 ): void {
@@ -67,7 +69,7 @@ export function recordCommandTransferFailure(
     typedArraySet(new Uint8ArrayConstructor(buffer, HEADER_BYTES), bytes);
     atomicsStore(words, 4, typedArrayLength(bytes));
   } finally {
-    atomicsStore(words, 0, kind === "spawn" ? 1 : 2);
+    atomicsStore(words, 0, EXEC_FAILURE);
     wakeDirectory(source.directory);
   }
 }
@@ -85,12 +87,11 @@ export function readCommandTransferFailure(buffer: SharedArrayBuffer) {
   const target = atomicsLoad(words, 3);
   const length = atomicsLoad(words, 4);
   const cause = decodeUtf8(new Uint8ArrayConstructor(buffer, HEADER_BYTES, length));
-  const kind = operation === 1 ? "spawn" : "exec";
   const error = new Error(
-    kind === "spawn"
-      ? `Spawn transfer to process ${target} from process ${pid} image ${generation} could not be released`
-      : `Exec transfer for process ${pid} image ${target} could not be released`,
-    { cause: new Error(cause) },
+    `Exec transfer for process ${pid} image ${target} could not be released`,
+    {
+      cause: new Error(cause),
+    },
   );
-  return { kind, pid, generation, target, error };
+  return { kind: "exec" as const, pid, generation, target, error };
 }

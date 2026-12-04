@@ -1,3 +1,4 @@
+import { allocateOwnerLane } from "../proc/owner/lane.js";
 import { expect, test } from "bun:test";
 import { MemoryGroups } from "../group/state.js";
 import { GroupOp, PAGE_BYTES } from "../group/protocol.js";
@@ -96,8 +97,14 @@ test("a collected caller cannot stamp spawn intent or raw reservation into its o
     postMessage() {
       throw new Error("stale caller published");
     },
-    prepareSpawn() {
-      throw new Error("stale caller prepared an acquisition");
+    processOwner: {
+      port: {
+        postMessage() {
+          throw new Error("stale caller reached the process owner");
+        },
+      },
+      lane: allocateOwnerLane((length) => new SharedArrayBuffer(length)),
+      fault: new SharedArrayBuffer(4),
     },
   });
   try {

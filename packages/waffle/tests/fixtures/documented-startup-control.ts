@@ -45,7 +45,7 @@ if (mode === "quickstart") {
 
 const allowedWorker =
   mode === "quickstart"
-    ? /\/assets\/(fs|preview1|notification)-worker-[\w-]+\.js$/
+    ? /\/assets\/(fs|preview1|notification|process-owner)-worker-[\w-]+\.js$/
     : /\/assets\/fs-worker-[\w-]+\.js$/;
 
 globalThis.Worker = new Proxy(nativeWorker, {

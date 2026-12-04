@@ -6,6 +6,8 @@ import { FilesystemError } from "../core/filesystem.js";
 import { ProcessABI, type ProcessService } from "../proc/abi.js";
 import { createSignalState } from "../proc/signals.js";
 import { ProcessError } from "../proc/types.js";
+import { allocateOwnerLane } from "../proc/owner/lane.js";
+import type { WorkerProcessOwner } from "../proc/worker-client.js";
 
 const request = { executable: "fixture", argv: [], env: {}, cwd: "/", job: 0, fds: [] };
 for (const [name, error, errno] of [
@@ -81,7 +83,7 @@ for (const [name, error, errno] of [
   ["filesystem capability capacity", new FilesystemError(51), 6],
   ["pipe endpoint capacity", new ProcessError(41, "full"), 6],
 ] as const)
-  test(`failed ${name} rolls back its reserved process and job`, async () => {
+  test(`failed ${name} while describing publishes no owner request and reserves nothing`, async () => {
     const { WorkerProcessClient, createWorkerProcessTransport, workerProcessState } =
       await import("../proc/worker-client.js");
     const { directorySlots, directoryJobs } = await import("../proc/directory.js");
@@ -89,9 +91,7 @@ for (const [name, error, errno] of [
     const state = workerProcessState(transport);
     const descriptors = new DescriptorTable();
     const fd = descriptors.open({ kind: "directory", handle: 1 }, 0n, 0n);
-    let cancelled = 0,
-      released = 0,
-      posted = 0;
+    let posted = 0;
     const service = new WorkerProcessClient({
       transport,
       descriptors,
@@ -107,16 +107,7 @@ for (const [name, error, errno] of [
       postMessage() {
         posted++;
       },
-      prepareSpawn() {
-        return {
-          cancel() {
-            cancelled++;
-          },
-          release() {
-            released++;
-          },
-        };
-      },
+      processOwner: fakeOwner(() => posted++),
     });
     const memory = new WebAssembly.Memory({ initial: 1 });
     const abi = new ProcessABI({
@@ -127,6 +118,7 @@ for (const [name, error, errno] of [
       pid: state.pid,
       service,
       signals: state.signals,
+      wake: new Int32Array(new SharedArrayBuffer(4)),
     });
     const bytes = new TextEncoder().encode(
       JSON.stringify({ ...request, fds: [{ child: 3, parent: fd }] }),
@@ -134,7 +126,7 @@ for (const [name, error, errno] of [
     new Uint8Array(memory.buffer).set(bytes, 64);
     try {
       expect(abi.imports.spawn!(64, bytes.length)).toBe(-errno);
-      expect({ cancelled, released, posted }).toEqual({ cancelled: 1, released: 1, posted: 0 });
+      expect(posted).toBe(0);
       expect(directorySlots(transport.directory)).toEqual([state.slot]);
       expect(directoryJobs(transport.directory)).toEqual([state.jobSlot]);
     } finally {
@@ -176,7 +168,10 @@ for (const kind of ["exit", "worker signal", "process signal"] as const)
         },
         discard() {},
       },
-      prepareSpawn() {
+      processOwner: fakeOwner(() => {
+        throw new Error("must not request a spawn");
+      }),
+      describeSpawn() {
         throw error;
       },
     });
@@ -189,6 +184,7 @@ for (const kind of ["exit", "worker signal", "process signal"] as const)
       pid: state.pid,
       service,
       signals: state.signals,
+      wake: new Int32Array(new SharedArrayBuffer(4)),
     });
     const bytes = new TextEncoder().encode(JSON.stringify(request));
     new Uint8Array(memory.buffer).set(bytes, 64);
@@ -205,62 +201,14 @@ for (const kind of ["exit", "worker signal", "process signal"] as const)
     }
   });
 
-for (const hook of ["commit", "release"] as const)
-  test(`post-publication ${hook} failure reports diagnostics without failing spawn`, async () => {
-    const {
-      WorkerProcessClient,
-      createWorkerProcessTransport,
-      workerProcessState,
-      confirmWorkerProcessJob,
-    } = await import("../proc/worker-client.js");
-    const { controlStore } = await import("../proc/control.js");
-    const { claimOutcome } = await import("../proc/outcome.js");
-    const transport = createWorkerProcessTransport(),
-      descriptors = new DescriptorTable();
-    const messages: import("../proc/worker-client.js").WorkerProcessMessage[] = [],
-      errors: unknown[] = [];
-    const failure = new Error(`${hook} failed`);
-    const client = new WorkerProcessClient({
-      transport,
-      descriptors,
-      postMessage(message) {
-        messages.push(message);
-      },
-      codec: {
-        export() {},
-        import() {
-          throw new Error("unused");
-        },
-        discard() {},
-      },
-      prepareSpawn() {
-        return {
-          [hook]() {
-            throw failure;
-          },
-        };
-      },
-      onError(error) {
-        errors.push(error);
-      },
-    });
-    try {
-      const pid = client.spawn(client.pid, request);
-      expect(pid).toBeGreaterThan(client.pid);
-      expect(errors).toEqual([failure]);
-      const child = messages[0]!.transport,
-        state = workerProcessState(child);
-      expect(state.pid).toBe(pid);
-      claimOutcome(state.signals.outcome, { kind: "exited", code: 0 });
-      controlStore(state.confirmed, 0, 1);
-      confirmWorkerProcessJob(child);
-      const job = state.job;
-      expect(client.wait(client.pid, pid)).toMatchObject({ kind: "exited", code: 0 });
-      expect(client.waitJob(client.pid, job)).toMatchObject({ kind: "exited", code: 0 });
-    } finally {
-      descriptors.dispose();
-    }
-  });
+/** An owner channel whose port only reports posts; nothing serves its lane. */
+function fakeOwner(post: () => void): WorkerProcessOwner {
+  return {
+    port: { postMessage: post },
+    lane: allocateOwnerLane((length) => new SharedArrayBuffer(length)),
+    fault: new SharedArrayBuffer(4),
+  };
+}
 
 const testFilesystems: TestVfs[] = [];
 function testFilesystem(): TestVfs {

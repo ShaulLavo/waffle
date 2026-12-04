@@ -12,10 +12,10 @@ import {
   WorkerProcessClient,
   workerProcessState,
   type WorkerProcessTransport,
-  type WorkerProcessMessage,
 } from "../proc/worker-client.js";
 import { signalPending, takeSignal } from "../proc/signals.js";
 import { PipeController } from "../proc/pipes.js";
+import { reserveOwnerChild } from "./owner-harness.js";
 import { poisonProcessIntrinsics, type IntrinsicsReport } from "./fixtures/process-intrinsics.js";
 import {
   createRuntimeTerminalCodec,
@@ -97,8 +97,7 @@ function fixture(
   const editor = must(authority.createGroup({ initialMode: "raw" }));
   const editorMember = must(authority.admitExisting({ group: editor, pid: root.pid }));
   const editorLease = must(authority.acquire({ group: editor, expected: null }));
-  const descriptors = new DescriptorTable(),
-    messages: WorkerProcessMessage[] = [];
+  const descriptors = new DescriptorTable();
   const codec = {
     export() {
       throw new Error("unexpected export");
@@ -108,29 +107,10 @@ function fixture(
     },
     discard() {},
   };
-  function processClient(transport: WorkerProcessTransport) {
-    return new WorkerProcessClient({
-      transport,
-      descriptors,
-      codec,
-      postMessage: (message) => messages.push(message),
-    });
-  }
-  const client = processClient(root);
+  const client = new WorkerProcessClient({ transport: root, descriptors, codec, postMessage() {} });
+  // Children come from the owner's commit-turn reservation alone: these tests need rows only.
   function spawn(parent = root): WorkerProcessTransport {
-    const pid = (parent === root ? client : processClient(parent)).spawn(parent.pid, {
-      executable: "fixture",
-      argv: [],
-      env: {},
-      cwd: "/",
-      job: 0,
-      fds: [],
-    });
-    const message = messages.find(
-      (item) => item.operation === "spawn" && item.transport.pid === pid,
-    );
-    if (!message) throw new Error(`spawn failed ${pid}`);
-    return message.transport;
+    return reserveOwnerChild(parent, { job: 0 });
   }
   function input(tokens: readonly number[]) {
     return display.input(() => {

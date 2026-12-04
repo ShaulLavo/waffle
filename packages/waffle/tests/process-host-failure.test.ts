@@ -1,5 +1,6 @@
 import { testReservations } from "./fixtures/shared-memory-platform.js";
 import { startFixtureChild } from "./fixtures/browser-process-child.js";
+import { spawnableFilesystem } from "./owner-page-helpers.js";
 import { expect, test } from "bun:test";
 import { BrowserProcessBroker } from "../browser/process-broker.js";
 import { DescriptorTable } from "../core/descriptors.js";
@@ -78,7 +79,7 @@ test("host callback failure confirms and physically closes a worker blocked in N
     identities,
     table,
     registry,
-    filesystem: {
+    filesystem: spawnableFilesystem({
       connect(identity) {
         const { client, server } = connectFilesystemIdentity(identity);
         ports.push(client.port, server.port);
@@ -89,7 +90,7 @@ test("host callback failure confirms and physically closes a worker blocked in N
         reaps++;
       },
       async quiesce() {},
-    },
+    }),
     launch(context) {
       return broker.launchWorker(context, {
         worker: new URL("./fixtures/host-failure-worker.ts", import.meta.url).href,
@@ -118,7 +119,6 @@ test("host callback failure confirms and physically closes a worker blocked in N
     descriptors,
     codec: host.codec(),
     postMessage: (message) => messages.push(message),
-    prepareSpawn: () => ({ data: { filesystem: createFilesystemIdentity() } }),
   });
   globalThis.Worker = ObservedWorker;
   try {

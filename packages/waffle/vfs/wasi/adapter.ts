@@ -196,24 +196,6 @@ export class VfsWasiFileSystem implements FileSystem {
     return this.registerOpen(this.adoptFd(fd), kind);
   }
 
-  exportHandle(handle: FileHandle): bigint {
-    const fd = this.requireOpenFd(handle);
-    if (fd === null) throw new FilesystemError(8, "Invalid file handle");
-    const reply = this.client.invokeSync(VfsOpcode.EXPORT_FD, 0, BigInt(fd), 0n, 0n);
-    if (reply.errno !== 0) throw new FilesystemError(posixToWasiErrno(reply.errno));
-    return reply.res;
-  }
-
-  importHandle(transferId: bigint, kind: FileStat["kind"] = "file"): FileHandle {
-    const reply = this.client.invokeSync(VfsOpcode.IMPORT_FD, 0, transferId, 0n, 0n);
-    if (reply.errno !== 0) throw new FilesystemError(posixToWasiErrno(reply.errno));
-    return this.registerOpen(this.adoptFd(Number(reply.res)), kind);
-  }
-
-  discardHandle(transferId: bigint): void {
-    this.client.invokeSync(VfsOpcode.DISCARD_FD, 0, transferId, 0n, 0n);
-  }
-
   async statAsync(handle: FileHandle, client: VfsGuestClient = this.client): Promise<FileStat> {
     const fd = this.requireOpenFd(handle);
     if (fd === null) throw new FilesystemError(8, "Invalid file handle");

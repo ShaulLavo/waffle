@@ -11,6 +11,7 @@ export const notificationSources = {
   "/helper.js": "../browser/notification-worker.ts",
   "/vfs-test-fs-worker.ts": "vfs-test-fs-worker.ts",
   "/vfs-kernel.js": "../browser/fs-worker.ts",
+  "/process-owner-worker.js": "../browser/process-owner-worker.ts",
 };
 
 export async function notificationCommand() {

@@ -51,7 +51,6 @@ async function filesystemLanes(runtime: Runtime, transport: ProcessFilesystem): 
     try {
       const successor = transport.connect(staged.identity);
       successor.port.close();
-      check(successor.posixOwner === connection.posixOwner, "exec lost its filesystem owner");
     } finally {
       await staged.rollback();
     }
