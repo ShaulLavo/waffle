@@ -1,10 +1,14 @@
-import { expect, test } from "bun:test";
+import { expect, setDefaultTimeout, test } from "bun:test";
 import { bootstrapLookupScript } from "./bootstrap-lookup-script.ts";
 import {
   fileUrlPathnameLines,
   findHandwrittenJavaScript,
   liveTransportConstructorLines,
 } from "./typescript-source.ts";
+
+// A hang cap, not a timing. Each transport check type-checks against lib.dom.d.ts, about 1.6 s
+// here unloaded and 10 s on a contended CPU, and the lookup test starts Node and Bun cold.
+setDefaultTimeout(60_000);
 
 test("rejects handwritten JavaScript in source, provenance, and fixture directories", () => {
   const paths = [
@@ -87,7 +91,8 @@ test("installed bootstrap lookup runs under Node and Bun from a spaced path", as
   const { mkdtemp, mkdir, rm, writeFile } = await import("node:fs/promises");
   const { tmpdir } = await import("node:os");
   const { join } = await import("node:path");
-  const { execFileSync } = await import("node:child_process");
+  const { execFile } = await import("node:child_process");
+  const { promisify } = await import("node:util");
   const dir = await mkdtemp(join(tmpdir(), "waffle bootstrap space "));
   try {
     const runtime = join(dir, "node_modules/@waffle-os/runtime");
@@ -107,8 +112,9 @@ test("installed bootstrap lookup runs under Node and Bun from a spaced path", as
       `export function createFrameworkHost() { return { mount() {}, async run(fn) { await fn(() => {}); }, instrumentDocument() { return '<head><script>window.__waffleFrameworkConfiguration=' + ${JSON.stringify(bootstrap)}; } }; }`,
     );
     await writeFile(join(dir, "bootstrap-lookup.mjs"), bootstrapLookupScript);
+    // Asynchronous, so the test timeout can still fire if a runtime hangs.
     for (const runtime of ["node", "bun"])
-      execFileSync(runtime, ["bootstrap-lookup.mjs"], { cwd: dir });
+      await promisify(execFile)(runtime, ["bootstrap-lookup.mjs"], { cwd: dir });
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
