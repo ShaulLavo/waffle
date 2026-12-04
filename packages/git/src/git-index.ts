@@ -3,10 +3,10 @@ import { FileSystem } from "isomorphic-git/models";
 import type { GitContext } from "./git-context";
 
 /** Read upstream's parsed conflict stages rather than infer them from worktree text. */
-export async function conflictStatus(context: Pick<GitContext, "fs" | "dir" | "cache">) {
+export async function conflictStatus(context: Pick<GitContext, "fs" | "gitdir" | "cache">) {
   const result = new Map<string, string>();
   await GitIndexManager.acquire(
-    { fs: new FileSystem(context.fs), gitdir: `${context.dir}/.git`, cache: context.cache },
+    { fs: new FileSystem(context.fs), gitdir: context.gitdir, cache: context.cache },
     (index) => {
       for (const entry of index.entries) addConflict(result, entry);
     },
@@ -32,12 +32,12 @@ function addConflict(result: Map<string, string>, entry: unknown) {
  * the next reader compares those files by content instead of trusting their stats.
  */
 export async function smudgeEntries(
-  context: Pick<GitContext, "fs" | "dir" | "cache">,
+  context: Pick<GitContext, "fs" | "gitdir" | "cache">,
   paths: ReadonlySet<string>,
 ) {
   if (!paths.size) return;
   await GitIndexManager.acquire(
-    { fs: new FileSystem(context.fs), gitdir: `${context.dir}/.git`, cache: context.cache },
+    { fs: new FileSystem(context.fs), gitdir: context.gitdir, cache: context.cache },
     (index) => {
       for (const entry of index.entriesFlat) if (paths.has(entry.path)) entry.size = 0;
       index._dirty = true;
