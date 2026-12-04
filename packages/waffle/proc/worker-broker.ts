@@ -1057,7 +1057,8 @@ export class WorkerProcessBroker {
     }
     this.rejectedCleanup.clear();
     this.execOwners.clear();
-    this.transports.clear();
+    // Through dropTransport, as a reap does, so every holder of a transport's lanes hears it.
+    for (const pid of Array.from(this.transports.keys())) this.dropTransport(pid);
     this.directories.clear();
     this.failedCleanup.clear();
     this.stopListening?.();

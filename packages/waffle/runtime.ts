@@ -1023,6 +1023,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
             stageSuccessor: (source, keptFds) => filesystem.stageSuccessor(source, keptFds),
             attachSpawned: (template, child) => filesystem.attachSpawned(template, child),
             exitSpawned: (pid) => filesystem.exitSpawned(pid),
+            exposeProcess: (pid) => filesystem.exposeProcess(pid),
             bindSpawnPort: (port, lost) => filesystem.bindSpawnPort(port, lost),
             fenceSpawnPort: (tag) => filesystem.fenceSpawnPort(tag),
           },

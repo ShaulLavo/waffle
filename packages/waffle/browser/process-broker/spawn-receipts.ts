@@ -142,6 +142,10 @@ export class SpawnReceipts {
           ...(payload.transport.data as object | undefined),
           filesystem: filesystem.identity,
         };
+        // A refusal may have published the transport before its attach settled, and
+        // `transportFor` may already have handed it out without this lane.
+        if (this.host.registered(payload.transport.pid))
+          this.host.filesystem.exposeProcess?.(filesystem.identity.pid);
       },
       (error: unknown) => {
         if (!(error instanceof RollbackError)) throw error;
