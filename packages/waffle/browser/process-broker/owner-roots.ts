@@ -77,7 +77,7 @@ export class OwnerRoots {
       allocate: (length) =>
         options.reservations.buffer("control", { kind: "fixed-buffer", length: bytes(length) }),
       launch: (payload) => this.receipts.receive(payload),
-      fault: (error, fence) => this.fault(error, fence),
+      fault: (error, fence) => this.enterFault(error, fence),
     });
   }
 
@@ -140,10 +140,16 @@ export class OwnerRoots {
   }
 
   /**
-   * Settles with the owner's fault once that fault has torn the process layer down, so a
-   * command still running learns why its processes are gone. Never settles otherwise.
+   * The owner's fault, latched the moment the page receives it, before teardown starts. The
+   * owner host wakes every root directory in the same turn, so a command waiting on its
+   * directory sees it without subscribing to anything.
    */
-  faulted(): Promise<unknown> {
+  fault(): { readonly error: unknown } | undefined {
+    return this.failure === undefined ? undefined : { error: this.failure };
+  }
+
+  /** Settles once the latched fault has torn the process layer down. Await only after `fault()`. */
+  faultSettled(): Promise<unknown> {
     return this.faultTeardown.promise;
   }
 
@@ -153,7 +159,7 @@ export class OwnerRoots {
    * as runtime disposal does, so every running process retires and releases its filesystem
    * identity, and report the fault.
    */
-  private fault(error: unknown, fence: Promise<void>): void {
+  private enterFault(error: unknown, fence: Promise<void>): void {
     this.failure = error;
     void (async () => {
       try {

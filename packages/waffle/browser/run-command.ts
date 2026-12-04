@@ -231,6 +231,8 @@ class Command {
       if (this.runtime.disposed) return this.disposed();
       await this.input?.stop();
       await owner.retireCommandRoot(root);
+      // A result is reported only if the owner had not faulted before it was final.
+      await this.rejectIfFaulted(owner);
       return result;
     } catch (error) {
       if (this.runtime.disposed) return this.disposed();
@@ -344,25 +346,31 @@ class Command {
     return exit;
   }
 
+  /**
+   * A process-owner fault tears the process layer down under the command. The page latches it
+   * and wakes the command's directory at once; the command rejects once teardown has settled.
+   */
+  private async rejectIfFaulted(owner: BrowserProcessBroker): Promise<void> {
+    const fault = owner.processFault();
+    if (!fault) return;
+    await owner.processFaultSettled();
+    throw fault.error;
+  }
+
   private async join(owner: BrowserProcessBroker, root: WorkerProcessTransport, leader?: Leader) {
     const wake = workerProcessState(root).wake;
-    // A process-owner fault tears the process layer down under the command; it wakes no lane.
-    let fault: { error: unknown } | undefined;
-    const faulted = owner.processFault().then((error) => {
-      fault = { error };
-    });
     let exit: ProcessExit | null = null;
     for (;;) {
       const expected = Atomics.load(wake, 0);
       if (this.runtime.disposed) return this.disposed();
-      if (fault) throw fault.error;
+      await this.rejectIfFaulted(owner);
       if (this.stopped.aborted || this.ioFailure) this.stopInput();
       if (leader && !exit) exit = this.leaderExit(leader);
       if (owner.checkCommandCleanup(root, !leader || exit !== null)) {
         if (!leader || exit) return exit;
         throw new Error("Command leader retired without an outcome");
       }
-      await Promise.race([waitAsync(wake, 0, expected).value, faulted]);
+      await waitAsync(wake, 0, expected).value;
     }
   }
 }

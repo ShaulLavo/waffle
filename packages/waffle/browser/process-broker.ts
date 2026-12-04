@@ -732,9 +732,13 @@ export class BrowserProcessBroker {
       () => this.terminalOutputs.pending(root.pid),
     );
   }
-  /** Settles with the process-owner fault once it has torn this broker down; never otherwise. */
-  processFault(): Promise<unknown> {
-    return this.owners.faulted();
+  /** The process-owner fault, latched when the page receives it; undefined while healthy. */
+  processFault(): { readonly error: unknown } | undefined {
+    return this.owners.fault();
+  }
+  /** Settles once a latched process-owner fault has torn this broker down. */
+  processFaultSettled(): Promise<unknown> {
+    return this.owners.faultSettled();
   }
   async retireCommandRoot(root: WorkerProcessTransport): Promise<void> {
     const owner = this.observationOwners.get(root.pid);

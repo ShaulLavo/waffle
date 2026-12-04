@@ -3,6 +3,8 @@ import wabt from "wabt";
 import { BrowserProcessBroker } from "../browser/process-broker.js";
 import type { OwnerRoots } from "../browser/process-broker/owner-roots.js";
 import type { RootDirectories } from "../browser/process-broker/root-directories.js";
+import { directoryProcesses } from "../proc/directory.js";
+import { readOutcome } from "../proc/outcome.js";
 import { ProcessErrno, ProcessError } from "../proc/types.js";
 import { createRuntime } from "../runtime.js";
 import { inProcessOwner } from "./owner-page-helpers.js";
@@ -53,15 +55,26 @@ async function fixture() {
     },
   });
   let broker!: BrowserProcessBroker;
+  /** Holds the fault's kernel-port fence while set, keeping fault teardown pending. */
+  const gates: { fence?: Promise<void>; launch?: Promise<void> } = {};
   const runtime = createRuntime({
     workers: { fs: fsWorker, processOwner: owner.source },
     filesystem: { storage: "memory" },
-    processHost: (options) => (broker = new BrowserProcessBroker(options)),
+    processHost: (options) => {
+      const fence = options.filesystem.fenceSpawnPort;
+      if (fence)
+        options.filesystem.fenceSpawnPort = async (tag) => {
+          await gates.fence;
+          return fence(tag);
+        };
+      return (broker = new BrowserProcessBroker(options));
+    },
   });
   cleanups.push(() => runtime.dispose());
   const launched: string[] = [];
-  runtime.registerAdapter("true", (context, service) => {
+  runtime.registerAdapter("true", async (context, service) => {
     launched.push(context.request.executable);
+    await gates.launch;
     return service.launchWorker(context, {
       worker: guestWorker,
       request: {
@@ -92,7 +105,17 @@ async function fixture() {
       ownerImages: (Reflect.get(owners, "images") as Map<number, unknown>).size,
     };
   };
-  return { runtime, owner, refuse, run, held, launched };
+  const owners = () => Reflect.get(broker, "owners") as OwnerRoots;
+  /** True once a command leader has published a normal exit in any adopted root. */
+  const leaderExited = () =>
+    Array.from((Reflect.get(broker, "rootDirectories") as RootDirectories).transports()).some(
+      (root) =>
+        Array.from(directoryProcesses(root.directory)).some(
+          (state) =>
+            state.pid !== root.pid && readOutcome(state.signals.outcome)?.kind === "exited",
+        ),
+    );
+  return { runtime, owner, refuse, run, held, launched, gates, owners, leaderExited };
 }
 
 const none = { directories: 0, ownerRoots: 0, ownerImages: 0 };
@@ -131,6 +154,56 @@ test(
     // The filesystem outlives the process layer.
     await f.runtime.filesystem.writeFile("/after-fault", "ok");
     expect(await f.runtime.filesystem.readText("/after-fault")).toBe("ok");
+  },
+  TIMEOUT,
+);
+
+test(
+  "R2 #1: a healthy runtime keeps no fault subscription per command",
+  async () => {
+    const f = await fixture();
+    const teardown = Reflect.get(f.owners(), "faultTeardown") as PromiseWithResolvers<unknown>;
+    let subscriptions = 0;
+    const then = teardown.promise.then.bind(teardown.promise);
+    teardown.promise.then = ((...args: Parameters<typeof then>) => {
+      subscriptions++;
+      return then(...args);
+    }) as typeof teardown.promise.then;
+    for (let i = 0; i < 4; i++) expect(await f.run()).toMatchObject({ kind: "exited", code: 0 });
+    expect(subscriptions).toBe(0);
+  },
+  TIMEOUT,
+);
+
+test(
+  "R2 #2: a leader that exits normally while fault teardown is pending still rejects",
+  async () => {
+    const f = await fixture();
+    const fence = Promise.withResolvers<void>();
+    const launch = Promise.withResolvers<void>();
+    f.gates.fence = fence.promise;
+    f.gates.launch = launch.promise;
+    let settled = false;
+    const command = f.runtime.run(PROGRAM, []).then(
+      (result) => result,
+      (error: unknown) => error,
+    );
+    void command.finally(() => (settled = true));
+    await until(() => f.launched.length === 2, "the leader's launch");
+    f.owner.workers[0]!.fail();
+    expect(f.owners().fault()).toBeDefined();
+    // The page has the fault; teardown waits on the held fence while the leader runs and exits.
+    launch.resolve();
+    let parked = false;
+    const settledTeardown = f.owners().faultSettled.bind(f.owners());
+    Reflect.set(f.owners(), "faultSettled", () => {
+      parked = true;
+      return settledTeardown();
+    });
+    await until(() => settled || (parked && f.leaderExited()), "the leader's exit");
+    fence.resolve();
+    expect(await command).toMatchObject({ name: "ProcessOwnerFault" });
+    expect(f.held().directories).toBe(0);
   },
   TIMEOUT,
 );
