@@ -32,7 +32,17 @@ function addConflict(result: Map<string, string>, entry: unknown) {
  * removed. Like native `tempfile.c`, the CLI removes them when a signal ends the process, so an
  * interrupted command does not leave `index.lock` blocking every later one.
  */
-export const heldFiles = new Set<string>();
+export const heldFiles = new (class HeldFiles extends Set<string> {
+  /** Runs once, before the first file is held: the CLI installs its signal handlers here. */
+  firstHold?: () => void;
+
+  override add(path: string) {
+    const first = this.firstHold;
+    this.firstHold = undefined;
+    first?.();
+    return super.add(path);
+  }
+})();
 
 /**
  * Take `index.lock` as native Git does before a command reads the index it will write
@@ -51,15 +61,33 @@ export async function withIndexLock<T>(context: GitContext, run: () => Promise<T
     return await run();
   } finally {
     hold.held = false;
-    // As native rollback does, a lock that is already gone is not an error.
-    await context.fs.promises.unlink(lock).catch(ignoreMissing);
+    await releaseLock(context, lock);
     context.cache.heldFiles?.delete(lock);
   }
 }
 
-function ignoreMissing(error: unknown) {
-  if (!error || typeof error !== "object" || !("code" in error) || error.code !== "ENOENT")
-    throw error;
+/**
+ * Remove the command's lock as native `rollback_lock_file` does through `unlink_or_warn`: a lock
+ * that is already gone is not an error, and any other failure only warns, so it never replaces
+ * the result of a command whose index write already landed.
+ */
+async function releaseLock(context: GitContext, lock: string) {
+  try {
+    await context.fs.promises.unlink(lock);
+  } catch (error) {
+    if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") return;
+    const reason = error instanceof Error ? error.message : String(error);
+    await warn(context, `warning: unable to unlink '${lock}': ${reason}\n`);
+  }
+}
+
+/** A warning that cannot be written is dropped; it never changes the command's result. */
+async function warn(context: GitContext, text: string) {
+  try {
+    await context.invocation.stderr(new TextEncoder().encode(text));
+  } catch {
+    // Native `warning()` ignores a failed write to stderr too.
+  }
 }
 
 /**

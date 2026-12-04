@@ -20,6 +20,7 @@ import { test } from "node:test";
 import { createRuntime } from "@waffle-os/runtime";
 import * as git from "isomorphic-git";
 import { runGit } from "../src/git-command.ts";
+import { heldFiles } from "../src/git-index.ts";
 import { gitFilesystem } from "../src/git-filesystem.ts";
 import type { GitFilesystem } from "../src/git-types.ts";
 import { nodeGitFilesystem } from "../src/node-filesystem.ts";
@@ -390,6 +391,53 @@ test("a command whose index.lock disappears still reports its own result", async
     const result = await waffle(root, ["add", "n"], wrapped({ rename }));
     assert.equal(result.status, 0, result.stderr);
     assert.equal(native(root, ["ls-files"]), "f\nh\nn\n");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+/** As native `unlink_or_warn` does, a lock that will not go away warns instead of failing. */
+test("a lock that cannot be removed warns and leaves the command's result alone", async () => {
+  const root = fixture();
+  try {
+    rmSync(join(root, ".git/index.lock"));
+    writeFileSync(join(root, "n"), "n\n");
+    const lock = `${root}/.git/index.lock`;
+    const { unlink } = nodeGitFilesystem.promises;
+    let refused = false;
+    const fs: GitFilesystem = {
+      promises: {
+        ...nodeGitFilesystem.promises,
+        async unlink(path) {
+          if (path !== lock) return unlink(path);
+          refused = true;
+          throw Object.assign(new Error(`EACCES: ${path}`), { code: "EACCES" });
+        },
+      },
+    };
+    const result = await waffle(root, ["add", "n"], fs);
+    assert.ok(refused, "the command tried to remove its lock");
+    assert.equal(result.status, 0, result.stderr);
+    assert.match(result.stderr, /^warning: unable to unlink '.*\/\.git\/index\.lock': EACCES/m);
+    assert.deepEqual(Array.from(heldFiles), []);
+    rmSync(join(root, ".git/index.lock"));
+    assert.equal(native(root, ["ls-files"]), "f\nh\nn\n");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+/** Like native `tempfile.c`, the CLI handles signals only once a command holds a file. */
+test("the CLI installs its signal handlers only when a command first holds a file", () => {
+  const root = fixture();
+  try {
+    rmSync(join(root, ".git/index.lock"));
+    writeFileSync(join(root, "n"), "n\n");
+    const probe = join(import.meta.dirname, "helpers/signal-listeners.ts");
+    const run = (args: readonly string[]) =>
+      execFileSync("bun", [probe].concat(args), { cwd: root, env: environment, encoding: "utf8" });
+    assert.equal(run(["log"]).trim().split("\n").at(-1), "listeners 0");
+    assert.equal(run(["add", "n"]).trim().split("\n").at(-1), "listeners 1");
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
