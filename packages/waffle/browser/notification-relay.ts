@@ -1,3 +1,4 @@
+import { MessageChannelConstructor } from "../proc/intrinsics/host.js";
 import { allocateSharedControl } from "../memory/control.js";
 import { createModuleWorker, type WorkerSource } from "./worker/source.js";
 
@@ -133,7 +134,7 @@ function relayFor(source: WorkerSource): SharedRelay {
 export function createNotificationBridge(
   worker: WorkerSource = defaultNotificationWorker,
 ): NotificationBridge {
-  const channel = new MessageChannel();
+  const channel = new MessageChannelConstructor();
   let state: Int32Array;
   let relay: SharedRelay;
   try {

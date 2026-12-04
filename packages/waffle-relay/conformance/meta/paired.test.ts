@@ -2,7 +2,8 @@
 // one with an endpoint missing or judged over too short an interval (either side), one from another
 // role, and one that does not state the requested workload reject the session with a non-zero exit.
 // Headroom follows the design's rule: a saturated baseline is rejected; a saturated candidate is a
-// lower bound that passes only by clearing the floor and is inconclusive below it.
+// lower bound that passes only by clearing the floor and is inconclusive below it. Each row keeps
+// both sides' measured values, which absolute targets are fixed from.
 import { expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { join } from "node:path";
@@ -39,6 +40,8 @@ interface ReportRow {
   lowerBound: boolean;
   verdict: string;
   saturated: { pair: number; role: string; thread: string; cores: number }[];
+  candidate: { values: number[]; median: number };
+  baseline: { values: number[]; median: number };
 }
 
 for (const [variant, reason] of [
@@ -132,6 +135,20 @@ test("a complete session reports every scenario and metric", () => {
   ]);
   for (const row of rows) expect(row).toMatchObject({ lowerBound: false, verdict: "pass" });
   for (const row of rows) expect(row.ratios).toHaveLength(5);
+});
+
+test("each row records both sides' measured values and their medians", () => {
+  const run = session(`${NATIVE} BENCH_STUB=saturated-fast`);
+  expect(run.status).toBe(0);
+  const rows = run.report.rows as ReportRow[];
+  expect(rows.find((row) => row.row === "up1 MiB/s")).toMatchObject({
+    candidate: { values: [600, 600, 600, 600, 600], median: 600 },
+    baseline: { values: [500, 500, 500, 500, 500], median: 500 },
+  });
+  expect(rows.find((row) => row.row === "latency open p99 ms")).toMatchObject({
+    candidate: { values: [2, 2, 2, 2, 2], median: 2 },
+    baseline: { values: [2, 2, 2, 2, 2], median: 2 },
+  });
 });
 
 test("a report from another server than the role selects rejects the session", () => {
