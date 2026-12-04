@@ -654,7 +654,7 @@ async function readRemoteConfig(context: GitContext): Promise<RemoteConfig> {
  * subsection as written, and the variable name lowercased, so `[remote.Origin "West"]` holds
  * `remote.origin.West.fetch`.
  */
-function configKey({ section, subsection, name }: ConfigLine) {
+export function configKey({ section, subsection, name }: ConfigLine) {
   if (section === null || name === null) return undefined;
   const lower = section.toLowerCase();
   const base = typeof subsection === "string" ? `${lower}.${subsection}` : lower;
@@ -688,9 +688,21 @@ export interface ConfigLine {
 export async function configLines(context: GitContext): Promise<readonly ConfigLine[]> {
   const fs = new FileSystem(context.fs);
   const config = await GitConfigManager.get({ fs, gitdir: context.gitdir });
-  const lines: readonly Omit<ConfigLine, "line">[] = config.parsedConfig;
-  return lines.map((entry, index) => ({ ...entry, line: index + 1 }));
+  const lines: readonly ParsedLine[] = config.parsedConfig;
+  let line = 0;
+  // A value continued with a backslash is one entry over several lines; native reports the
+  // line it ends on, as its reader has counted those newlines when the value is complete.
+  return Array.from(lines, (entry) => {
+    line += entry.span ?? 1;
+    return { ...entry, line };
+  });
 }
+
+/**
+ * An entry of upstream's parser and how many lines it took, one past the end of the file for a
+ * continuation there, as native counts one.
+ */
+type ParsedLine = Omit<ConfigLine, "line"> & { readonly span?: number };
 
 /**
  * A config callback's failure, after the `error()` it printed if any, which native's config
