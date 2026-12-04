@@ -1,4 +1,4 @@
-import { writeFileSync, writeSync } from "node:fs";
+import { readFileSync, writeFileSync, writeSync } from "node:fs";
 
 export const wireText =
   "GET / HTTP/1.1\r\nx-waffle-navigation-id: page-1-target\r\n\r\n" +
@@ -7,6 +7,52 @@ export const wireText =
 export const captureDiagnostics = "synthetic capture warning\nlistening on lo, synthetic\n";
 export const captureTail =
   "synthetic capture error\n2 packets captured\n0 packets dropped by kernel\n";
+
+/**
+ * Records `path` once, the first time a wait is still pending `variable` milliseconds in: the
+ * wait has outlived that cutoff. Inert when `variable` is unset.
+ */
+function overdue(
+  diagnostic: typeof import("../process-root-navigation-diagnostic.ts"),
+  variable: string,
+  path: string,
+): ((elapsedMs: number) => void) | undefined {
+  const cutoff = Number(process.env[variable] ?? 0);
+  if (cutoff <= 0) return undefined;
+  let recorded = false;
+  return (elapsedMs) => {
+    if (recorded || elapsedMs < cutoff) return;
+    recorded = true;
+    diagnostic.durableJSON(path, { elapsedMs });
+  };
+}
+
+/** Stops this process at a test checkpoint when `variable` is set; the test resumes it. */
+function checkpoint(variable: string): void {
+  if (process.env[variable] === "1") process.kill(process.pid, "SIGSTOP");
+}
+
+/** Resolves once `pid` is stopped, at its checkpoint. Linux only: it reads procfs. */
+export async function whenStopped(pid: number, until = performance.now() + 30_000): Promise<void> {
+  while (readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1]?.[0] !== "T") {
+    if (performance.now() > until) throw new Error(`Process ${pid} never stopped`);
+    await Bun.sleep(1);
+  }
+}
+
+/** Holds `pid` at its checkpoint, as a storage or scheduler stall would, until `release` settles. */
+export async function holdAtCheckpoint(
+  pid: number,
+  release: () => Promise<unknown>,
+  until?: number,
+): Promise<void> {
+  await whenStopped(pid, until);
+  try {
+    await release();
+  } finally {
+    process.kill(pid, "SIGCONT");
+  }
+}
 
 function runCapture(): void {
   if (process.env.WIRE_FILL === "1") writeSync(1, "x".repeat(600 * 1024));
@@ -80,6 +126,7 @@ async function runSetup(): Promise<void> {
   const observer: typeof import("../process-navigation-observer.ts") = await import(observerPath);
   try {
     await observer.startNavigationCapture(12345);
+    checkpoint("WIRE_SETUP_HOLD");
     if (process.env.WIRE_STRICT === "1") observer.assertNavigationCaptureReady();
   } catch (error) {
     console.error(String(error));
@@ -94,13 +141,33 @@ async function runCollection(): Promise<void> {
   const root = process.env.ROOT_NAVIGATION_EVIDENCE;
   if (!path || !root) throw new Error("Missing synthetic collection paths");
   const diagnostic: typeof import("../process-root-navigation-diagnostic.ts") = await import(path);
-  await diagnostic.collectionPreflight(root);
+  const held = process.env.ROOT_COLLECTOR_HOLD === "1";
+  if (held) diagnostic.durableJSON(`${root}/collection-pid.json`, { pid: process.pid });
+  try {
+    await diagnostic.collectionPreflight(root, {
+      pending: overdue(diagnostic, "ROOT_ADMISSION_OVERDUE_MS", `${root}/admission-overdue.json`),
+    });
+  } catch (error) {
+    diagnostic.durableJSON(`${root}/preflight-error.json`, { message: String(error) });
+    throw error;
+  }
   writeSync(1, Buffer.from([0, 255, 128, 13, 10]));
   writeSync(2, "synthetic child stderr\n");
   const interrupted = Promise.withResolvers<never>();
   const primary = new Error("synthetic primary interruption");
   process.once("SIGTERM", () => interrupted.reject(primary));
   diagnostic.durableJSON(`${root}/fixture-ready.json`, { pid: process.pid });
+  // A descendant that outlives this process keeps the output pipes open without writing, as a
+  // stalled writer would. The test releases it once the collector is draining.
+  if (process.env.ROOT_COLLECTION_HOLD_WRITER === "1") {
+    const writer = Bun.spawn(["sleep", "600"], {
+      stdin: "ignore",
+      stdout: "inherit",
+      stderr: "inherit",
+    });
+    writer.unref();
+    diagnostic.durableJSON(`${root}/writer.json`, { pid: writer.pid });
+  }
   const keepAlive = setInterval(() => {}, 1000);
   try {
     if (process.env.ROOT_COLLECTION_MODE === "wait") await interrupted.promise;
@@ -114,15 +181,37 @@ async function runCollection(): Promise<void> {
   }
 }
 
+/**
+ * The collection child's command, optionally under a wrapper that stays its parent: `sh`, or
+ * strace with the root child's own flags (`strace`), or with its trace in a file (`strace-file`).
+ */
+function wrapped(
+  diagnostic: typeof import("../process-root-navigation-diagnostic.ts"),
+  root: string,
+): string[] {
+  const collection = [process.execPath, import.meta.filename, "--collection"];
+  const strace = process.env.ROOT_COLLECTION_STRACE;
+  switch (process.env.ROOT_COLLECTION_WRAPPER) {
+    case "sh":
+      return ["/bin/sh", "-c", '"$@"; exit $?', "wrapper"].concat(collection);
+    case "strace":
+      return diagnostic.tracedCommand(collection, strace);
+    case "strace-file":
+      return diagnostic.tracedCommand(["-o", `${root}/../trace.txt`].concat(collection), strace);
+    default:
+      return collection;
+  }
+}
+
 async function runCollector(): Promise<void> {
   const path = process.env.ROOT_DIAGNOSTIC_PATH;
   const root = process.env.ROOT_NAVIGATION_EVIDENCE;
   if (!path || !root) throw new Error("Missing synthetic collector paths");
   const diagnostic: typeof import("../process-root-navigation-diagnostic.ts") = await import(path);
-  process.exitCode = await diagnostic.collectChild(
-    [process.execPath, import.meta.filename, "--collection"],
-    root,
-  );
+  process.exitCode = await diagnostic.collectChild(wrapped(diagnostic, root), root, {
+    beforeAcknowledge: () => checkpoint("ROOT_COLLECTOR_HOLD"),
+    drainPending: overdue(diagnostic, "ROOT_DRAIN_OVERDUE_MS", `${root}/drain-overdue.json`),
+  });
 }
 
 if (import.meta.main) {
