@@ -1,4 +1,4 @@
-import { Errno, VfsErrnoError } from "../errno.js";
+import { Errno, VfsErrnoError, type ErrnoCode } from "../errno.js";
 import type { RemovalSlotStates } from "../ownership/removal.js";
 import type { WorkspaceId, WorkspaceInfo } from "../public/types.js";
 
@@ -7,14 +7,28 @@ export const WORKSPACE_CATALOG_NAME = "waffle-workspace-catalog-v1";
 export const WORKSPACE_CATALOG_STORE = "workspaces";
 
 /**
+ * A row's workspace as stored. A row written before workspaces carried metadata has neither
+ * metadata field; it reads as a fresh workspace's, `{}` at version 1.
+ */
+type StoredWorkspaceInfo = Omit<WorkspaceInfo, "metadata" | "metadataVersion"> &
+  Partial<Pick<WorkspaceInfo, "metadata" | "metadataVersion">>;
+
+/**
  * One catalog row per issued workspace. A row starts as a draft while its volume is formatted
  * or imported, and stays behind as the tombstone anchor once removal publishes `slots`.
  */
 export interface CatalogRow {
-  readonly info: WorkspaceInfo;
+  readonly info: StoredWorkspaceInfo;
   readonly state: "draft" | "active";
   readonly slots?: RemovalSlotStates;
 }
+
+/** `row`'s workspace with any absent metadata field at its initial value. */
+export const rowInfo = ({ info }: CatalogRow): WorkspaceInfo => ({
+  ...info,
+  metadata: info.metadata ?? {},
+  metadataVersion: info.metadataVersion ?? 1,
+});
 
 /** A row `list`, `open` and mounts may use: published and never removed. */
 export const isVisibleRow = (row: CatalogRow | undefined): row is CatalogRow =>
@@ -31,13 +45,21 @@ async function catalogMayExist(): Promise<boolean> {
   return !listed || listed.some((entry) => entry.name === WORKSPACE_CATALOG_NAME);
 }
 
-/** A storage failure as an errno: `EACCES` where the browser denies storage, else `EIO`. */
-function catalogFailure(error: unknown): VfsErrnoError {
+const STORAGE_ERRNO: ReadonlyMap<string, ErrnoCode> = new Map([
+  ["QuotaExceededError", Errno.ENOSPC],
+  ["SecurityError", Errno.EACCES],
+]);
+
+/**
+ * A catalog storage failure as an errno: `ENOSPC` when storage is full, `EACCES` where the
+ * browser denies it, else `EIO`. An errno the catalog raised itself passes through.
+ */
+export function catalogFailure(error: unknown): VfsErrnoError {
   if (error instanceof VfsErrnoError) return error;
-  const denied = error instanceof DOMException && error.name === "SecurityError";
+  const errno = error instanceof DOMException ? STORAGE_ERRNO.get(error.name) : undefined;
   return new VfsErrnoError(
-    denied ? Errno.EACCES : Errno.EIO,
-    `Reading the workspace catalog failed: ${String(error)}`,
+    errno ?? Errno.EIO,
+    `Workspace catalog storage failed: ${String(error)}`,
   );
 }
 

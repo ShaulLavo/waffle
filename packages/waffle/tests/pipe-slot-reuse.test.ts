@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import { pipeSpace, Ring } from "../proc/pipe/ring.js";
 import { isolatedPipes } from "./fixtures/pipes-intrinsics.ts";
 import type { PipeEndpointHandle } from "../proc/pipes.js";
 
@@ -41,6 +42,22 @@ function readByte(reader: ReturnType<typeof fixture>["reader"], value = 123) {
 }
 afterEach(() => {
   for (const pipe of controllers.splice(0)) pipe.dispose();
+});
+
+test("a late ring release leaves the broker's abandonment marker in place", () => {
+  const { writer } = fixture();
+  const handle = writer.handle();
+  writer.close();
+  const { buffer, capacity, maxWriters, maxReaders, slot } = handle;
+  const space = pipeSpace(buffer, capacity, maxWriters, maxReaders, () => false);
+  const ring = new Ring(space, pipes.pipeRingOffset(handle), slot, () => {});
+  const reservation = ring.beginReservation(7, 3);
+  if (reservation === undefined) throw new Error("expected an available reservation");
+  Atomics.store(ring.pid, 0, -3);
+  expect(ring.recoverReservation(7, false)).toBe(true);
+  expect(ring.abandoned).toBe(true);
+  ring.releaseReservation(reservation);
+  expect(ring.abandoned).toBe(true);
 });
 
 for (const action of ["close", "revoke"] as const) {

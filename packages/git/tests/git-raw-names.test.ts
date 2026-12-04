@@ -1,9 +1,21 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import * as git from "isomorphic-git";
 import { createRuntime, type Runtime } from "@waffle-os/runtime";
 import { runGit } from "../src/git-command.ts";
-import { gitFilesystem } from "../src/git-filesystem.ts";
+import { gitFilesystem, NOT_UTF8 } from "../src/git-filesystem.ts";
 import { captureGit } from "./helpers/git-output.ts";
 
 const environment = {
@@ -73,5 +85,543 @@ test("git stages names with a leading BOM or a literal U+FFFD under their own na
       (await git.listFiles({ fs, dir: "/repo", ref: "HEAD" })).toSorted(),
       ["﻿name", "name", "�"].toSorted(),
     );
+  });
+});
+
+/** Native Git writes the fixture, so its trees and index hold the exact bytes Git itself stores. */
+async function withNativeRepository(check: (host: string, native: Native) => Promise<void>) {
+  const host = mkdtempSync(join(tmpdir(), "waffle-git-raw-"));
+  const env = {
+    PATH: process.env.PATH ?? "/usr/bin:/bin",
+    HOME: host,
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_AUTHOR_DATE: "2026-01-01T00:00:00Z",
+    GIT_COMMITTER_DATE: "2026-01-01T00:00:00Z",
+    ...environment,
+  };
+  const native: Native = (args, extra = {}) =>
+    execFileSync("git", ["-C", join(host, "repo")].concat(args), {
+      env: { ...env, ...extra },
+      encoding: "buffer",
+    });
+  try {
+    mkdirSync(join(host, "repo"));
+    native(["init", "-q", "-b", "main"]);
+    await check(join(host, "repo"), native);
+  } finally {
+    rmSync(host, { recursive: true, force: true });
+  }
+}
+type Native = (args: readonly string[], env?: Record<string, string>) => Buffer;
+
+/** Run native Git and return its trimmed text output, such as an object id. */
+function oid(native: Native, args: readonly string[], env?: Record<string, string>) {
+  return native(args, env).toString().trim();
+}
+
+/** Write a host file whose name is given as raw bytes. */
+function writeHostRaw(directory: string, name: Uint8Array, content: string) {
+  writeFileSync(Buffer.concat([Buffer.from(`${directory}/`), name]), content);
+}
+
+/** The review's `touch -d @1600000000 <files> .git/index`: cached index stats no longer match. */
+function staleStats(host: string, paths: readonly string[]) {
+  for (const path of paths.concat(".git/index")) utimesSync(join(host, path), STALE, STALE);
+}
+const STALE = 1600000000;
+
+/** Write worktree files and date them and `.git/index` like `staleStats`. Outside the
+ * racy-index window, a command that refreshes the index rewrites it, as on a native filesystem. */
+async function writeStale(runtime: Runtime, files: Readonly<Record<string, string>>) {
+  const root = await runtime.filesystem.root("/repo");
+  const time = BigInt(STALE) * 1_000_000_000n;
+  try {
+    for (const [path, content] of Object.entries(files)) {
+      await runtime.filesystem.mkdirp(`/repo/${path}`.slice(0, `/repo/${path}`.lastIndexOf("/")));
+      await runtime.filesystem.writeFile(`/repo/${path}`, content);
+    }
+    for (const path of Object.keys(files).concat(".git/index"))
+      await root.setTimes(text.encode(path), { atimeNs: time, mtimeNs: time });
+  } finally {
+    await root.close();
+  }
+}
+
+/** Copy a host directory with ASCII names (a `.git` directory) into the Waffle filesystem. */
+async function importTree(runtime: Runtime, from: string, to: string) {
+  await runtime.filesystem.mkdirp(to);
+  for (const entry of readdirSync(from, { withFileTypes: true })) {
+    if (entry.isDirectory())
+      await importTree(runtime, join(from, entry.name), `${to}/${entry.name}`);
+    else
+      await runtime.filesystem.writeFile(
+        `${to}/${entry.name}`,
+        readFileSync(join(from, entry.name)),
+      );
+  }
+}
+
+/** Copy a Waffle directory back to the host so native Git can read what Waffle wrote. */
+async function exportTree(runtime: Runtime, from: string, to: string) {
+  const found = await runtime.filesystem.lookup(from);
+  assert.ok(found);
+  if (found.kind !== "dir") {
+    writeFileSync(to, (await runtime.filesystem.readFile(from)) ?? new Uint8Array());
+    return;
+  }
+  mkdirSync(to, { recursive: true });
+  for (const name of found.children.keys())
+    await exportTree(runtime, `${from}/${name}`, join(to, name));
+}
+
+/** Every file below a Waffle directory with its bytes, to prove a refusal changed nothing. */
+async function snapshot(runtime: Runtime, path = "/repo"): Promise<Map<string, string>> {
+  const result = new Map<string, string>();
+  const found = await runtime.filesystem.lookup(path);
+  if (!found) return result;
+  if (found.kind !== "dir") {
+    const bytes = (await runtime.filesystem.readFile(path)) ?? new Uint8Array();
+    return result.set(path, Buffer.from(bytes).toString("hex"));
+  }
+  for (const name of found.children.keys())
+    for (const [child, bytes] of await snapshot(runtime, `${path}/${name}`))
+      result.set(child, bytes);
+  return result;
+}
+
+/** The raw name bytes of every path in a native tree. */
+function nativeTree(native: Native, revision: string) {
+  // latin1 maps each byte to one code unit, so splitting on NUL keeps names byte-exact.
+  const listed = native(["ls-tree", "-r", "-z", "--name-only", revision]).toString("latin1");
+  return Array.from(listed.split("\0").filter(Boolean), (name) =>
+    Buffer.from(name, "latin1").toString("hex"),
+  ).toSorted();
+}
+
+interface Refusal {
+  /** Worktree files matching the native HEAD, written after `.git` is copied. */
+  files: Readonly<Record<string, string>>;
+  argv: readonly string[];
+  status: number;
+  stderr: string;
+  /** A command run before the snapshot, when the review's recipe has one. */
+  prime?: readonly string[];
+}
+
+/** Copy the native `.git` into a fresh Waffle runtime with stale-dated worktree files. */
+async function withCopy(
+  host: string,
+  files: Readonly<Record<string, string>>,
+  check: (run: ReturnType<typeof command>, runtime: Runtime) => Promise<void>,
+) {
+  await withRepository(async (runtime) => {
+    await importTree(runtime, join(host, ".git"), "/repo/.git");
+    await writeStale(runtime, files);
+    await check(command(runtime), runtime);
+  });
+}
+
+/** Resolve a ref in the Waffle copy. */
+async function waffleRef(runtime: Runtime, ref: string) {
+  return git.resolveRef({ fs: gitFilesystem(runtime.filesystem), dir: "/repo", ref });
+}
+
+/** Commit `base` on a fresh native `main`. */
+function commitBase(host: string, native: Native) {
+  writeFileSync(join(host, "base"), "base\n");
+  native(["add", "base"]);
+  native(["commit", "-q", "-m", "base"]);
+}
+
+/** Commit `sub/a\xffb` on the native branch that is checked out. */
+function commitNestedRaw(host: string, native: Native) {
+  mkdirSync(join(host, "sub"));
+  writeHostRaw(join(host, "sub"), Uint8Array.of(0x61, 0xff, 0x62), "nested\n");
+  native(["add", "-A"]);
+  native(["commit", "-q", "-m", "nested"]);
+}
+
+/** Copy the native repository into a fresh Waffle runtime, run one command, and require
+ * the refusal to leave every byte under `/repo` (worktree, index, objects, refs) unchanged. */
+async function expectRefusal(host: string, refusal: Refusal) {
+  await withCopy(host, refusal.files, async (run, runtime) => {
+    if (refusal.prime) assert.equal((await run(refusal.prime)).status, 0);
+    const before = await snapshot(runtime);
+    const result = await run(refusal.argv);
+    const label = refusal.argv.join(" ");
+    assert.deepEqual(await snapshot(runtime), before, label);
+    assert.equal(result.stderr, refusal.stderr, label);
+    assert.equal(result.status, refusal.status, label);
+  });
+}
+
+const notUtf8 = (shown: string) => `git: EILSEQ: ${shown}: ${NOT_UTF8}\n`;
+const raw = Uint8Array.of(0xff);
+const hex = (name: string) => Buffer.from(name).toString("hex");
+
+test("checkout, switch and merge refuse a raw-name branch before refreshing a stale index", async () => {
+  await withNativeRepository(async (host, native) => {
+    writeFileSync(join(host, "base"), "base\n");
+    native(["add", "base"]);
+    native(["commit", "-q", "-m", "base"]);
+    native(["checkout", "-q", "-b", "incoming"]);
+    writeHostRaw(host, raw, "raw\n");
+    native(["add", "-A"]);
+    native(["commit", "-q", "-m", "raw"]);
+    native(["checkout", "-q", "-b", "nested", "main"]);
+    mkdirSync(join(host, "sub"));
+    writeHostRaw(join(host, "sub"), Uint8Array.of(0x61, 0xff, 0x62), "nested\n");
+    native(["add", "-A"]);
+    native(["commit", "-q", "-m", "nested"]);
+    native(["checkout", "-q", "main"]);
+    staleStats(host, ["base"]);
+    assert.deepEqual(nativeTree(native, "incoming"), ["62617365", "ff"]);
+    assert.deepEqual(nativeTree(native, "nested"), ["62617365", "7375622f61ff62"]);
+
+    const branches = [
+      { branch: "incoming", shown: "\\xff" },
+      { branch: "nested", shown: "sub/a\\xffb" },
+    ];
+    const refusals = branches.flatMap(({ branch, shown }) =>
+      [
+        ["checkout", branch],
+        ["switch", branch],
+        ["checkout", "-b", "copy", branch],
+        ["merge", branch],
+      ].map((argv) => ({ files: { base: "base\n" }, argv, status: 128, stderr: notUtf8(shown) })),
+    );
+    for (const refusal of refusals) await expectRefusal(host, refusal);
+  });
+});
+
+test("merge of a name only a remote-tracking ref holds creates no branch or config", async () => {
+  await withNativeRepository(async (host, native) => {
+    writeFileSync(join(host, "base"), "base\n");
+    native(["add", "base"]);
+    native(["commit", "-q", "-m", "base"]);
+    native(["checkout", "-q", "-b", "incoming"]);
+    mkdirSync(join(host, "sub"));
+    writeHostRaw(join(host, "sub"), Uint8Array.of(0x61, 0xff, 0x62), "nested\n");
+    native(["add", "-A"]);
+    native(["commit", "-q", "-m", "nested"]);
+    native(["checkout", "-q", "main"]);
+    native(["update-ref", "refs/remotes/origin/incoming", oid(native, ["rev-parse", "incoming"])]);
+    native(["branch", "-q", "-D", "incoming"]);
+
+    await expectRefusal(host, {
+      files: { base: "base\n" },
+      prime: ["status", "--porcelain"],
+      argv: ["merge", "incoming"],
+      status: 1,
+      stderr: "git: merge: incoming - not something we can merge\n",
+    });
+  });
+});
+
+test("a divergent merge refuses a raw name in the merge base before writing objects", async () => {
+  await withNativeRepository(async (host, native) => {
+    const deep = Array.from({ length: 28 }, () => "z").join("/");
+    mkdirSync(join(host, "a"));
+    mkdirSync(join(host, deep), { recursive: true });
+    writeFileSync(join(host, "a/file1"), "one\n");
+    writeFileSync(join(host, "a/file2"), "two\n");
+    writeHostRaw(join(host, deep), Uint8Array.of(0x61, 0xff), "raw\n");
+    native(["add", "-A"]);
+    native(["commit", "-q", "-m", "base"]);
+    native(["branch", "incoming"]);
+    native(["rm", "-q", "-r", "z"]);
+    writeFileSync(join(host, "a/file1"), "one on main\n");
+    native(["commit", "-q", "-am", "main"]);
+    native(["checkout", "-q", "incoming"]);
+    native(["rm", "-q", "-r", "z"]);
+    writeFileSync(join(host, "a/file2"), "two on incoming\n");
+    native(["commit", "-q", "-am", "incoming"]);
+    native(["checkout", "-q", "main"]);
+    staleStats(host, ["a/file1", "a/file2"]);
+
+    await expectRefusal(host, {
+      files: { "a/file1": "one on main\n", "a/file2": "two\n" },
+      argv: ["merge", "incoming"],
+      status: 128,
+      stderr: notUtf8(`${deep}/a\\xff`),
+    });
+  });
+});
+
+test("stash apply and pop refuse raw names in the saved index or untracked commit", async () => {
+  await withNativeRepository(async (host, native) => {
+    writeFileSync(join(host, "base"), "base\n");
+    native(["add", "base"]);
+    native(["commit", "-q", "-m", "base"]);
+    const head = oid(native, ["rev-parse", "HEAD"]);
+    const tree = (name: string, paths: readonly string[]) => {
+      const env = { GIT_INDEX_FILE: join(host, ".git", name) };
+      native(["add", "--"].concat(paths), env);
+      return oid(native, ["write-tree"], env);
+    };
+    const commit = (tree: string, parents: readonly string[], message: string) =>
+      oid(native, ["commit-tree", tree, "-m", message].concat(parents.flatMap((p) => ["-p", p])));
+
+    mkdirSync(join(host, "dir"));
+    writeHostRaw(join(host, "dir"), Uint8Array.of(0x61, 0xff), "raw\n");
+    const rawIndex = commit(tree("raw-index", ["base", "dir"]), [head], "index on main");
+    const cleanIndex = commit(tree("clean-index", ["base"]), [head], "index on main");
+    const untracked = commit(tree("untracked", ["dir"]), [], "untracked files on main");
+    writeFileSync(join(host, "base"), "changed\n");
+    const work = tree("work", ["base"]);
+    const stashes = {
+      index: commit(work, [head, rawIndex], "WIP on main"),
+      untracked: commit(work, [head, cleanIndex, untracked], "WIP on main"),
+    };
+    writeFileSync(join(host, "base"), "base\n");
+    rmSync(join(host, "dir"), { recursive: true });
+    for (const name of ["raw-index", "clean-index", "untracked", "work"])
+      rmSync(join(host, ".git", name));
+    staleStats(host, ["base"]);
+
+    const cases = [
+      {
+        stash: stashes.index,
+        argv: [
+          ["stash", "apply", "--index"],
+          ["stash", "pop", "--index"],
+        ],
+      },
+      {
+        stash: stashes.untracked,
+        argv: [
+          ["stash", "apply"],
+          ["stash", "pop"],
+        ],
+      },
+    ];
+    for (const { stash, argv } of cases) {
+      native(["update-ref", "-m", "WIP on main", "--create-reflog", "refs/stash", stash]);
+      for (const command of argv)
+        await expectRefusal(host, {
+          files: { base: "base\n" },
+          argv: command,
+          status: 128,
+          stderr: notUtf8("dir/a\\xff"),
+        });
+    }
+  });
+});
+
+test("checkout and switch walk the branch they install when a tag has its name", async () => {
+  await withNativeRepository(async (host, native) => {
+    commitBase(host, native);
+    native(["tag", "incoming"]);
+    native(["checkout", "-q", "-b", "incoming"]);
+    commitNestedRaw(host, native);
+    native(["checkout", "-q", "main"]);
+    staleStats(host, ["base"]);
+
+    for (const argv of [
+      ["checkout", "incoming"],
+      ["switch", "incoming"],
+    ])
+      await expectRefusal(host, {
+        files: { base: "base\n" },
+        argv,
+        status: 128,
+        stderr: notUtf8("sub/a\\xffb"),
+      });
+  });
+});
+
+test("merge installs the current branch, not a tag named like it", async () => {
+  await withNativeRepository(async (host, native) => {
+    commitBase(host, native);
+    native(["checkout", "-q", "-b", "raw"]);
+    commitNestedRaw(host, native);
+    native(["tag", "main"]);
+    native(["checkout", "-q", "main"]);
+    native(["branch", "-q", "-D", "raw"]);
+    native(["checkout", "-q", "-b", "incoming"]);
+    writeFileSync(join(host, "next"), "next\n");
+    native(["add", "next"]);
+    native(["commit", "-q", "-m", "next"]);
+    native(["checkout", "-q", "main"]);
+    staleStats(host, ["base"]);
+    const tag = oid(native, ["rev-parse", "refs/tags/main"]);
+    const incoming = oid(native, ["rev-parse", "incoming"]);
+
+    await withCopy(host, { base: "base\n" }, async (run, runtime) => {
+      const merged = await run(["merge", "incoming"]);
+      assert.equal(merged.stderr, "");
+      assert.equal(merged.status, 0);
+      assert.equal(await waffleRef(runtime, "refs/heads/main"), incoming);
+      assert.equal(await waffleRef(runtime, "refs/tags/main"), tag);
+      assert.equal(await waffleRef(runtime, "HEAD"), incoming);
+      assert.equal(
+        new TextDecoder().decode((await runtime.filesystem.readFile("/repo/next")) ?? undefined),
+        "next\n",
+      );
+      assert.equal((await run(["status", "--porcelain"])).stdout, "");
+    });
+  });
+});
+
+test("merge fast-forwards to an annotated tag", async () => {
+  await withNativeRepository(async (host, native) => {
+    commitBase(host, native);
+    native(["checkout", "-q", "-b", "incoming"]);
+    writeFileSync(join(host, "next"), "next\n");
+    native(["add", "next"]);
+    native(["commit", "-q", "-m", "next"]);
+    native(["checkout", "-q", "main"]);
+    native(["tag", "-a", "annotated", "incoming", "-m", "annotated"]);
+    staleStats(host, ["base"]);
+    const incoming = oid(native, ["rev-parse", "incoming"]);
+
+    await withCopy(host, { base: "base\n" }, async (run, runtime) => {
+      const merged = await run(["merge", "annotated"]);
+      assert.equal(merged.stderr, "");
+      assert.equal(merged.status, 0);
+      assert.equal(await waffleRef(runtime, "refs/heads/main"), incoming);
+      assert.equal((await run(["status", "--porcelain"])).stdout, "");
+    });
+  });
+});
+
+test("merge --abort names a raw HEAD path the merge removed from the index", async () => {
+  await withNativeRepository(async (host, native) => {
+    writeFileSync(join(host, "file"), "base\n");
+    native(["add", "file"]);
+    native(["commit", "-q", "-m", "file"]);
+    commitNestedRaw(host, native);
+    native(["checkout", "-q", "-b", "incoming"]);
+    native(["rm", "-q", "-r", "sub"]);
+    writeFileSync(join(host, "file"), "incoming\n");
+    native(["commit", "-q", "-am", "incoming"]);
+    native(["checkout", "-q", "main"]);
+    writeFileSync(join(host, "file"), "main\n");
+    native(["commit", "-q", "-am", "main"]);
+    assert.throws(() => native(["merge", "-q", "incoming"]));
+    const conflicted = readFileSync(join(host, "file"), "utf8");
+
+    await expectRefusal(host, {
+      files: { file: conflicted },
+      argv: ["merge", "--abort"],
+      status: 128,
+      stderr: notUtf8("sub/a\\xffb"),
+    });
+  });
+});
+
+test("unstaged diff reads only the index; diff --cached refuses a raw HEAD path", async () => {
+  await withNativeRepository(async (host, native) => {
+    commitBase(host, native);
+    commitNestedRaw(host, native);
+    native(["rm", "-q", "-r", "sub"]);
+
+    await withCopy(host, { base: "base\n" }, async (run) => {
+      const unstaged = await run(["diff"]);
+      assert.equal(unstaged.stderr, "");
+      assert.equal(unstaged.status, 0);
+    });
+    await expectRefusal(host, {
+      files: { base: "base\n" },
+      argv: ["diff", "--cached"],
+      status: 128,
+      stderr: notUtf8("sub/a\\xffb"),
+    });
+  });
+});
+
+test("checkout and switch reach a remote's HEAD through its bare name", async () => {
+  await withNativeRepository(async (host, native) => {
+    commitBase(host, native);
+    native(["checkout", "-q", "-b", "release"]);
+    writeFileSync(join(host, "next"), "next\n");
+    native(["add", "next"]);
+    native(["commit", "-q", "-m", "next"]);
+    native(["checkout", "-q", "main"]);
+    native(["update-ref", "refs/remotes/origin/release", "release"]);
+    native(["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/release"]);
+    staleStats(host, ["base"]);
+    const release = oid(native, ["rev-parse", "release"]);
+
+    const cases = [
+      { argv: ["checkout", "origin"], branch: undefined },
+      { argv: ["checkout", "-b", "fresh", "origin"], branch: "refs/heads/fresh" },
+      { argv: ["switch", "-c", "fresh", "origin"], branch: "refs/heads/fresh" },
+    ];
+    for (const { argv, branch } of cases)
+      await withCopy(host, { base: "base\n" }, async (run, runtime) => {
+        const result = await run(argv);
+        const label = argv.join(" ");
+        assert.equal(result.stderr, "", label);
+        assert.equal(result.status, 0, label);
+        assert.equal(await waffleRef(runtime, "HEAD"), release, label);
+        if (branch) assert.equal(await waffleRef(runtime, branch), release, label);
+        assert.equal((await run(["status", "--porcelain"])).stdout, "", label);
+      });
+  });
+});
+
+test("status, commit, add, diff and stash refuse an index entry whose name is not valid UTF-8", async () => {
+  await withNativeRepository(async (host, native) => {
+    mkdirSync(join(host, "dir"));
+    writeHostRaw(join(host, "dir"), Uint8Array.of(0x61, 0xff), "raw\n");
+    native(["add", "-A"]);
+
+    const commands = [
+      ["status", "--porcelain"],
+      ["commit", "-m", "raw"],
+      ["add", "ordinary"],
+      ["diff", "--cached"],
+      ["stash", "-u"],
+    ];
+    for (const argv of commands)
+      await expectRefusal(host, {
+        files: { ordinary: "ordinary\n" },
+        argv,
+        status: 128,
+        stderr: notUtf8("dir/a\\xff"),
+      });
+  });
+});
+
+test("a native branch with a literal U+FFFD, a leading BOM and plain names checks out and commits", async () => {
+  await withNativeRepository(async (host, native) => {
+    writeFileSync(join(host, "base"), "base\n");
+    native(["add", "base"]);
+    native(["commit", "-q", "-m", "base"]);
+    native(["checkout", "-q", "-b", "incoming"]);
+    mkdirSync(join(host, "sub"));
+    for (const name of ["\uFFFD", "\uFEFFname", "name", "sub/\uFFFD"])
+      writeFileSync(join(host, name), `${name}\n`);
+    native(["add", "-A"]);
+    native(["commit", "-q", "-m", "names"]);
+    native(["checkout", "-q", "main"]);
+    const names = ["base", "\uFFFD", "\uFEFFname", "name", "sub/\uFFFD"];
+    assert.deepEqual(nativeTree(native, "incoming"), names.map(hex).toSorted());
+
+    await withRepository(async (runtime) => {
+      await importTree(runtime, join(host, ".git"), "/repo/.git");
+      await runtime.filesystem.writeFile("/repo/base", "base\n");
+      const run = command(runtime);
+      assert.equal((await run(["checkout", "incoming"])).status, 0);
+      assert.equal((await run(["status", "--porcelain"])).stdout, "");
+      for (const name of names)
+        assert.equal(
+          new TextDecoder("utf-8", { ignoreBOM: true }).decode(
+            (await runtime.filesystem.readFile(`/repo/${name}`)) ?? undefined,
+          ),
+          `${name}\n`,
+        );
+      await runtime.filesystem.writeFile("/repo/\uFFFD", "changed\n");
+      await runtime.filesystem.writeFile("/repo/\uFEFFname", "changed\n");
+      assert.equal((await run(["add", "-A"])).status, 0);
+      assert.equal((await run(["commit", "-m", "changed"])).status, 0);
+      rmSync(join(host, ".git"), { recursive: true });
+      await exportTree(runtime, "/repo/.git", join(host, ".git"));
+    });
+    assert.deepEqual(nativeTree(native, "incoming"), names.map(hex).toSorted());
+    assert.equal(native(["rev-list", "--count", "incoming"]).toString(), "3\n");
+    native(["fsck", "--strict"]);
   });
 });

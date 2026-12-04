@@ -12,7 +12,7 @@ export type CThreadsRuntimeMode = "pair" | "repeat" | "nested";
 export const cThreadArtifactSha256 =
   "3f8429eaf1e1e54fbefb843e9777eff9eb9b4a7653fc14745f96120c5197fee7";
 export const cThreadReceiptSha256 =
-  "cb19057a460797faae1b53252e5c2ae303fc699487b7dd76562e22a1a2c1d30d";
+  "eccb6d2787930071b79766bcec7f9c2f318c960f4f3755e171c399b8a50e3742";
 export const threadGuestControlBytes =
   WAIT_REGISTRATION_WORDS * Int32Array.BYTES_PER_ELEMENT +
   THREAD_TERMINAL_SIGNAL_BYTES +

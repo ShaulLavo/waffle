@@ -69,18 +69,18 @@ function ownerSpawnKernel(kernel: LocalKernel, ports: MessagePort[]) {
     if (req.type === "exitProcess") return table.exitProcess(req.pid);
     throw new VfsErrnoError(Errno.EBADF, "Spawn port refused");
   };
-  const spawns: SpawnHost = new SpawnHost(kernel, async (req, tag) => {
+  const spawns: SpawnHost = new SpawnHost(kernel, async (req, tag, post) => {
     try {
-      return { response: { id: req.id, ok: true, result: await answer(req, tag) } };
+      post({ id: req.id, ok: true, result: await answer(req, tag) });
     } catch (error) {
       const errno = isVfsErrnoError(error) ? error.errno : undefined;
-      return { response: { id: req.id, ok: false, errno, message: String(error) } };
+      post({ id: req.id, ok: false, errno, message: String(error) });
     }
   });
   return {
     async bindSpawnPort(port: MessagePort) {
       ports.push(port);
-      return (await spawns.handle({ id: 0, type: "bindSpawnPort", port }, 0)) as number;
+      return spawns.bind(port);
     },
     async fenceSpawnPort(tag: number) {
       await spawns.handle({ id: 0, type: "fenceSpawnPort", spawnPort: tag }, 0);

@@ -207,6 +207,7 @@ export class WorkerPipeHost {
       ...this.options.pipe,
       registry: this.registry,
       allocateShared: this.options.allocateShared,
+      bootstrapClaim: this.options.transport.bootstrapClaim,
       relay: "manual",
     });
     let reader: PipeEndpoint | undefined, writer: PipeEndpoint | undefined;
@@ -315,6 +316,10 @@ export class WorkerPipeBroker {
       controller.pumpRelay();
       this.retire(id, controller);
     }
+  }
+  recoverReservations(owner: number): void {
+    if (owner === 0) return;
+    for (const controller of this.controllers.values()) controller.recoverReservations(owner);
   }
   private retire(id: string, controller: PipeController): void {
     // EOF is not terminal: readers may still drain committed bytes, and inherited child

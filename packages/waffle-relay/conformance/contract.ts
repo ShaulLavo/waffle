@@ -38,6 +38,7 @@ export interface ServerConfig {
     readonly webtransport?: {
       readonly bind: { readonly host: string; readonly port: number };
       readonly rotationMs?: number;
+      readonly sessionIdleTimeoutMs?: number;
     };
   };
   /** Loopback-only diagnostics listener. The suite always enables it. */
@@ -87,6 +88,7 @@ export interface Diagnostics {
 
 /** Log events the rows read. Servers may add fields; rows read only these. */
 export type LogEvent =
+  | { readonly event: "session-idle" }
   | {
       readonly event: "open";
       readonly id: number | string;

@@ -1,4 +1,5 @@
 import { runBrowserSuite } from "./browser-command.ts";
+import { storageRepeat, storageSupervisorBudget } from "../testing/storage-run-budget.ts";
 
 const stopped = new AbortController();
 const stop = () => stopped.abort();
@@ -127,6 +128,14 @@ async function runSuiteTask(task: SuiteTask, failures: Error[]): Promise<void> {
       cwd: import.meta.dir + "/..",
       env: process.env,
       signal: stopped.signal,
+      timeoutMs:
+        task.runner === storageRunner
+          ? storageSupervisorBudget(
+              task.engines.length,
+              process.env.STORAGE_TEST_FILTER,
+              storageRepeat(process.env.STORAGE_TEST_REPEAT),
+            )
+          : undefined,
     });
   } catch (reason) {
     failures.push(new Error(`${taskLabel(task)} failed`, { cause: reason }));

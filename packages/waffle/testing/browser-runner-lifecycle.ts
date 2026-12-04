@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import { chromium, firefox, webkit, type Browser, type BrowserContext } from "playwright";
 import { SerializableAggregateError } from "./error-serialization.js";
 import { boundWebKitError } from "./webkit-diagnostics.js";
+import { browserLaunchTimeoutMs } from "./browser-timeouts.js";
 import {
   stopBrowserResource,
   type BrowserResourceOwner,
@@ -216,6 +217,7 @@ export class BrowserRunnerLifecycle {
         .launch({
           ...PLAYWRIGHT_SIGNALS_OFF,
           headless: true,
+          timeout: browserLaunchTimeoutMs,
           downloadsPath: this.scratch,
           tracesDir: this.scratch,
         })
@@ -239,6 +241,7 @@ export class BrowserRunnerLifecycle {
           ...(args === undefined ? {} : { args: Array.from(args) }),
           ...PLAYWRIGHT_SIGNALS_OFF,
           headless: true,
+          timeout: browserLaunchTimeoutMs,
           downloadsPath: this.scratch,
           tracesDir: this.scratch,
         })

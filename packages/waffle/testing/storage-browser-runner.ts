@@ -8,6 +8,12 @@ import {
 import { resolve } from "node:path";
 import type { Browser, BrowserContext } from "playwright";
 import { BrowserRunnerLifecycle, browserBundle, engines } from "./browser-runner-lifecycle.js";
+import { storageRepeat, storageRunBudget } from "./storage-run-budget.js";
+import {
+  runStorageCase,
+  StorageCaseTimeout,
+  withStorageTeardown,
+} from "./storage-case-deadline.js";
 import {
   formatNavigationServerEvent,
   NavigationDiagnostics,
@@ -77,17 +83,44 @@ async function runCase(
   // Ephemeral WebKit profiles expose getDirectory() but reject access to the OPFS root.
   const persistent = name === "webkit";
   try {
-    const returned = await inWorker<string>(browser, { kind: "run", backend, label }, persistent);
+    const returned = await runStorageCase(
+      `${name} ${backend}: ${label}`,
+      () => inWorker<string>(browser, { kind: "run", backend, label }, persistent),
+      () => lifecycle.close(),
+    );
     if (returned !== label)
       throw new Error(`Wrong Worker label: ${JSON.stringify(returned)}, expected ${label}`);
     passed[backend].push(label);
     console.log(`  PASS ${name} ${backend}: ${label}`);
   } catch (error) {
+    if (error instanceof StorageCaseTimeout) throw error;
     const failure = `${name} ${backend}: ${label}\n${String(error)}`;
     failures.push(failure);
     console.error(`  FAIL ${failure}`);
     if (persistentShutdownFailed) throw error;
   }
+}
+async function runBrowserCases(name: string, browser: Browser, failures: string[]): Promise<void> {
+  const listed = await runStorageCase(
+    `${name} storage case list`,
+    () => inWorker<TestList>(browser, { kind: "list" }),
+    () => lifecycle.close(),
+  );
+  const passed: TestList = { indexeddb: [], opfs: [] };
+  const cases = storageCases(listed).filter(
+    ({ label }) =>
+      !process.env.STORAGE_TEST_FILTER || label.includes(process.env.STORAGE_TEST_FILTER),
+  );
+  if (!cases.length)
+    throw new Error(`No storage cases match ${JSON.stringify(process.env.STORAGE_TEST_FILTER)}`);
+  // STORAGE_TEST_REPEAT reruns the selected cases in one browser to reproduce intermittents.
+  const repeat = storageRepeat(process.env.STORAGE_TEST_REPEAT);
+  for (let round = 0; round < repeat; round++)
+    for (const { backend, label } of cases)
+      await runCase(browser, name, backend, label, passed, failures);
+  console.log(
+    `${name} ${browser.version()}: ${passed.indexeddb.length} IndexedDB and ${passed.opfs.length} OPFS storage tests passed`,
+  );
 }
 async function runBrowser(name: string, failures: string[]): Promise<void> {
   if (!(name in engines)) throw new Error(`Unknown browser: ${name}`);
@@ -101,58 +134,45 @@ async function runBrowser(name: string, failures: string[]): Promise<void> {
     );
   const browser = await lifecycle.launch(engine);
   try {
-    const listed = await inWorker<TestList>(browser, { kind: "list" });
-    const passed: TestList = { indexeddb: [], opfs: [] };
-    let selected = 0;
-    const cases = storageCases(listed).filter(
-      ({ label }) =>
-        !process.env.STORAGE_TEST_FILTER || label.includes(process.env.STORAGE_TEST_FILTER),
-    );
-    // STORAGE_TEST_REPEAT reruns the selected cases in one browser to reproduce intermittents.
-    const repeat = Math.max(1, Number(process.env.STORAGE_TEST_REPEAT ?? 1));
-    for (let round = 0; round < repeat; round++)
-      for (const { backend, label } of cases) {
-        selected++;
-        await runCase(browser, name, backend, label, passed, failures);
-      }
-    if (!selected)
-      throw new Error(`No storage cases match ${JSON.stringify(process.env.STORAGE_TEST_FILTER)}`);
-    console.log(
-      `${name} ${browser.version()}: ${passed.indexeddb.length} IndexedDB and ${passed.opfs.length} OPFS storage tests passed`,
+    await withStorageTeardown(
+      () => runBrowserCases(name, browser, failures),
+      () => lifecycle.closeBrowser(browser),
     );
   } finally {
-    await lifecycle.closeBrowser(browser);
     if (previousTmp === undefined) delete process.env.TMPDIR;
     else process.env.TMPDIR = previousTmp;
   }
 }
 async function runBrowsers(names: readonly string[]): Promise<void> {
-  lifecycle = new BrowserRunnerLifecycle();
-  try {
-    await lifecycle.init();
-    origin = lifecycle.serve(
-      {
-        "/": "<!doctype html><title>Storage tests</title>",
-        "/tests.js": await browserBundle(resolve(import.meta.dir, "storage-browser.ts")),
-        "/fs-worker.js": await browserBundle(resolve(import.meta.dir, "../browser/fs-worker.ts")),
-        "/worker.js": `(${storageWorker.toString()})();`,
-      },
-      Number(process.env.STORAGE_TEST_PORT ?? 0),
-      () => {
-        const diagnostics = activeDiagnostics;
-        return (event) => diagnostics?.record(formatNavigationServerEvent(event));
-      },
-    );
-    const failures: string[] = [];
-    for (const name of names.length ? names : ["chromium"]) await runBrowser(name, failures);
-    if (failures.length)
-      throw new AggregateError(
-        failures.map((message) => new Error(message)),
-        `${failures.length} storage browser test(s) failed`,
+  const repeat = storageRepeat(process.env.STORAGE_TEST_REPEAT);
+  const timeout = storageRunBudget(names.length || 1, process.env.STORAGE_TEST_FILTER, repeat);
+  lifecycle = new BrowserRunnerLifecycle(timeout);
+  await withStorageTeardown(
+    async () => {
+      await lifecycle.init();
+      origin = lifecycle.serve(
+        {
+          "/": "<!doctype html><title>Storage tests</title>",
+          "/tests.js": await browserBundle(resolve(import.meta.dir, "storage-browser.ts")),
+          "/fs-worker.js": await browserBundle(resolve(import.meta.dir, "../browser/fs-worker.ts")),
+          "/worker.js": `(${storageWorker.toString()})();`,
+        },
+        Number(process.env.STORAGE_TEST_PORT ?? 0),
+        () => {
+          const diagnostics = activeDiagnostics;
+          return (event) => diagnostics?.record(formatNavigationServerEvent(event));
+        },
       );
-  } finally {
-    await lifecycle.close();
-  }
+      const failures: string[] = [];
+      for (const name of names.length ? names : ["chromium"]) await runBrowser(name, failures);
+      if (failures.length)
+        throw new AggregateError(
+          failures.map((message) => new Error(message)),
+          `${failures.length} storage browser test(s) failed`,
+        );
+    },
+    () => lifecycle.close(),
+  );
 }
 
 async function main(args: string[]): Promise<void> {
@@ -166,4 +186,12 @@ async function main(args: string[]): Promise<void> {
   );
 }
 
-if (import.meta.main) await main(process.argv.slice(2));
+if (import.meta.main) {
+  try {
+    await main(process.argv.slice(2));
+  } catch (error) {
+    if (!(error instanceof StorageCaseTimeout)) throw error;
+    console.error(error);
+    process.exitCode = 1;
+  }
+}

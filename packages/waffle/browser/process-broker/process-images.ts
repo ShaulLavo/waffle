@@ -1,5 +1,6 @@
 import { checkGuestImage } from "./guest-admission.js";
 import { filesystemIdentity } from "./descriptor-transport.js";
+import { initializeBootstrapClaim } from "../../core/control/bootstrap-claim.ts";
 import { WorkerStartError } from "../../proc/start-diagnostic.ts";
 import { requireGroupPlan } from "../../link/issuance.js";
 import { bindGraphicsLaunch } from "../display/launch-retention.js";
@@ -736,6 +737,7 @@ export class ProcessImages {
       Atomics.store(memory, 0, -1n);
       // The image's bootstrap claim word; see core/control/bootstrap-claim.
       claim = new Int32Array(allocateSharedControl(4));
+      initializeBootstrapClaim(claim);
     } catch (error) {
       ticket.abort();
       throw error;
@@ -744,7 +746,7 @@ export class ProcessImages {
     // Record cleanup ownership before either connection or Worker construction can throw.
     const launch = this.host.launchState(context);
     const start = launch.pending?.start ?? processStartRecord(context);
-    const workerImage = new WorkerImage(start, memory, claim, context);
+    const workerImage = new WorkerImage(start, memory, claim, context, this.owners.pipes);
     const child: RuntimeChild = {
       generation: context.generation,
       transport,
