@@ -126,7 +126,7 @@ export function requireCompiledAsyncNegative(result: unknown, control: NegativeC
   const lines = value.text.split(/\r?\n/);
   const failures = lines.filter((line) => line.startsWith("GPU_ASYNC_FAIL"));
   if (failures.length !== 1 || failures[0] !== `GPU_ASYNC_FAIL stage=${stage}`)
-    throw new Error(`Wrong negative C assertion: ${control}`);
+    throw new Error(`Wrong negative C assertion: ${control}: ${JSON.stringify(failures)}`);
   const terminals = lines.filter((line) => line.startsWith("GPU_ASYNC_TERMINAL"));
   const protocol = control === "--corrupt-range" || control === "--malformed-map";
   if (

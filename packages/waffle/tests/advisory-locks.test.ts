@@ -19,10 +19,7 @@ import {
 } from "../core/filesystem.js";
 import { releaseOriginOfd } from "../core/open-file.js";
 import { RIGHTS_ALL, RIGHT_FD_READ, RIGHT_FD_WRITE } from "../core/rights.js";
-import {
-  createFilesystemDescriptorCodec,
-  type FilesystemDescriptorToken,
-} from "../proc/filesystem-codec.js";
+import type { FilesystemKernelFdToken } from "../proc/filesystem-codec.js";
 import { VfsEngine } from "../vfs/engine.js";
 import { Errno, VfsErrnoError } from "../vfs/errno.js";
 import { KernelProcessTable } from "../vfs/kernel/index.js";
@@ -294,27 +291,24 @@ async function createLockFixture() {
     await filesystem.quiesce(handle.identity);
   };
 
-  /** Export `fd` to a fresh child process, start the child, and import the descriptor there. */
-  const inherit = async (parent: GuestWorkerHandle, fd: number) => {
-    const childIdentity = filesystem.createIdentity();
-    const token = await parent.call<FilesystemDescriptorToken>({
-      op: "export",
-      fd,
-      target: childIdentity,
-    });
-    const child = await spawnWorker(filesystem.connect(childIdentity));
-    const childFd = await child.call<number>({ op: "import", token });
-    return { child, childFd, token, childIdentity };
+  /**
+   * Describe `fd` by the parent's kernel fd and clone it into a fresh child's pending kernel
+   * record, as SPAWN_FDS does. The returned token names the child's clone.
+   */
+  const clone = async (parent: GuestWorkerHandle, fd: number) => {
+    const described = await parent.call<FilesystemKernelFdToken>({ op: "export", fd });
+    const staged = await filesystem.stageSuccessor(parent.identity, [described.kernelFd]);
+    const token: FilesystemKernelFdToken = { ...described, kernelFd: staged.kernelFds[0]! };
+    return { staged, token };
   };
 
-  /** A page-side controller that discards transfer tokens and waits for the kernel to drop them. */
-  const controllerDiscard = async (identity: VfsIdentity, token: FilesystemDescriptorToken) => {
-    const discarded: Promise<void>[] = [];
-    const codec = createFilesystemDescriptorCodec(identity, undefined, (transferId) => {
-      discarded.push(filesystem.host.discardFd(transferId));
-    });
-    codec.discard(token);
-    await Promise.all(discarded);
+  /** Clone `fd` into a fresh child process, start the child, and import the descriptor there. */
+  const inherit = async (parent: GuestWorkerHandle, fd: number) => {
+    const { staged, token } = await clone(parent, fd);
+    const child = await spawnWorker(filesystem.connect(staged.identity));
+    staged.publish();
+    const childFd = await child.call<number>({ op: "import", token });
+    return { child, childFd };
   };
 
   const pageClient = () => {
@@ -333,8 +327,8 @@ async function createLockFixture() {
     filesystem,
     spawnWorker,
     kill,
+    clone,
     inherit,
-    controllerDiscard,
     pageClient,
     cleanup,
   };
@@ -856,12 +850,10 @@ describe("runtime_fs advisory locks over the VFS WASI adapter", () => {
       const oFd = await other.open("lock.dat");
       expect(await parent.flock(pFd, LOCK_EX | LOCK_NB)).toBe(0);
 
-      const { child, childFd, token, childIdentity } = await f.inherit(parent, pFd);
+      const { child, childFd } = await f.inherit(parent, pFd);
 
       // Child closes first: the parent still holds the OFD, so the lock stays held.
       expect(await child.close(childFd)).toBe(0);
-      // A redundant controller discard of the adopted token is idempotent and keeps the lock.
-      await f.controllerDiscard(childIdentity, token);
       expect(await other.flock(oFd, LOCK_EX | LOCK_NB)).toBe(EAGAIN);
 
       // Parent closes the last live descriptor: the lock releases even while the child lives.
@@ -923,7 +915,7 @@ describe("runtime_fs advisory locks over the VFS WASI adapter", () => {
     }
   });
 
-  test("unadopted exported OFD lock releases when the controller discards the token", async () => {
+  test("an unadopted cloned OFD lock releases when the page rolls back the child's pending record", async () => {
     const f = await createLockFixture();
     try {
       const parent = await f.spawnWorker();
@@ -933,20 +925,15 @@ describe("runtime_fs advisory locks over the VFS WASI adapter", () => {
       const oFd = await other.open("lock.dat");
       expect(await parent.flock(pFd, LOCK_EX | LOCK_NB)).toBe(0);
 
-      // Export to a child identity that never connects (simulates a failed spawn).
-      const childIdentity = f.filesystem.createIdentity();
-      const token = await parent.call<FilesystemDescriptorToken>({
-        op: "export",
-        fd: pFd,
-        target: childIdentity,
-      });
+      // Clone into a child record no image ever adopts (simulates a refused spawn).
+      const { staged } = await f.clone(parent, pFd);
 
-      // The parent closes its own fd while the transfer is in flight -> the lock stays held.
+      // The parent closes its own fd while the child's clone is pending -> the lock stays held.
       expect(await parent.close(pFd)).toBe(0);
       expect(await other.flock(oFd, LOCK_EX | LOCK_NB)).toBe(EAGAIN);
 
-      // The page controller (identity only, no client) discards the token -> the lock releases.
-      await f.controllerDiscard(childIdentity, token);
+      // The page rolls the child back, exiting its record and its clone -> the lock releases.
+      await staged.rollback();
       expect(await other.flock(oFd, LOCK_EX | LOCK_NB)).toBe(0);
     } finally {
       await f.cleanup();
@@ -1134,19 +1121,14 @@ describe("runtime_fs advisory locks over the VFS WASI adapter", () => {
 
       expect(await workerA.flock(aLocked, LOCK_EX | LOCK_NB)).toBe(0);
 
-      // Export the unrelated aExported to an unadopted child so its OFD has a pending transfer.
-      const childIdentity = f.filesystem.createIdentity();
-      const unrelatedToken = await workerA.call<FilesystemDescriptorToken>({
-        op: "export",
-        fd: aExported,
-        target: childIdentity,
-      });
+      // Clone the unrelated aExported into an unadopted child, so its OFD has a second holder.
+      const { staged } = await f.clone(workerA, aExported);
 
       // Closing the unexported aLocked MUST drop its lock despite aExported's pending transfer.
       expect(await workerA.close(aLocked)).toBe(0);
       expect(await workerB.flock(bFd, LOCK_EX | LOCK_NB)).toBe(0);
 
-      await f.controllerDiscard(childIdentity, unrelatedToken);
+      await staged.rollback();
     } finally {
       await f.cleanup();
     }

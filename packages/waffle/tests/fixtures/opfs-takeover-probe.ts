@@ -11,9 +11,10 @@ import type { CommitReceipt } from "../../vfs/types.js";
 import { createBrowserWorkspacesApi } from "../../workspaces.js";
 import { installFakeBrowserStorage } from "./fake-browser-storage.js";
 import { FakeOpfsDirectory } from "./fake-opfs.js";
-import { kernelWorkerClass } from "./runtime-kernel-worker.js";
+import { kernelWorkerClass, useKernelWorkerLocation } from "./runtime-kernel-worker.js";
 
 const { idb, locks } = installFakeBrowserStorage();
+useKernelWorkerLocation();
 const opfsRoot = new FakeOpfsDirectory();
 Object.defineProperty(globalThis, "navigator", {
   configurable: true,

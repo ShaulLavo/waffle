@@ -15,6 +15,7 @@ import {
   typedArraySubarray,
   mapGet,
   MapConstructor,
+  postPortMessage as sendCapturedPort,
 } from "../../proc/intrinsics.ts";
 
 type PrivateAlias = SharedArrayBuffer;
@@ -210,6 +211,204 @@ export function liveMessage(
   message: import("../../browser/worker.js").RuntimeWorkerMessage,
 ): void {
   host.postMessage(message);
+}
+/** @compileFixture Parsed by the authority guard, never called. */
+export function liveGlobalMessage(): void {
+  globalThis.postMessage(0);
+}
+/** @compileFixture Parsed by the authority guard, never called. */
+export function liveSelfMessage(): void {
+  self.postMessage(0);
+}
+/** @compileFixture Parsed by the authority guard, never called. */
+export function liveTypedPortMessage(port: MessagePort): void {
+  port.postMessage(0);
+}
+/** @compileFixture Parsed by the authority guard, never called. */
+export function liveWorkerConstructor(): Worker {
+  return new Worker("./worker.js");
+}
+/** @compileFixture Parsed by the authority guard, never called. */
+export function liveQualifiedWorkerConstructor(): Worker {
+  return new self["Worker"]("./worker.js");
+}
+/** @compileFixture Parsed by the authority guard, never called. */
+export function aliasedWorkerGlobal(): void {
+  const scope = self;
+  scope.postMessage(0);
+}
+/** @compileFixture Parsed by the authority guard, never called. */
+export function destructuredWorkerGlobal(): void {
+  const { postMessage: send } = self;
+  send.call(self, 0);
+}
+/** @compileFixture Parsed by the authority guard, never called. */
+export function livePortCall(port: MessagePort): void {
+  port.postMessage.call(port, 0);
+}
+/** @compileFixture Parsed by the authority guard, never called. */
+export function livePortApply(port: MessagePort): void {
+  port.postMessage.apply(port, [0]);
+}
+/** @compileFixture Parsed by the authority guard, never called. */
+export function liveReflectWorker(): Worker {
+  return Reflect.construct(Worker, ["./worker.js"]);
+}
+/** @compileFixture Parsed by the authority guard, never called. */
+export function typeAliasDoesNotShadow(): void {
+  type postMessage = typeof globalThis.postMessage;
+  const captured: postMessage = globalThis.postMessage;
+  void captured;
+  postMessage(0);
+}
+/** @compileFixture Parsed by the authority guard, never called. */
+export function destructuredOwnedTransport(port: { postMessage(value: number): void }): void {
+  const { postMessage } = port;
+  postMessage(0);
+}
+/** @compileFixture Parsed by the authority guard, never called. */
+export function liveMessageAfterCatch(): void {
+  try {
+    throw new Error("fixture");
+  } catch (postMessage) {
+    if (typeof postMessage === "function") postMessage(1);
+  }
+  postMessage(0);
+}
+/** @compileFixture Parsed by the authority guard, never called. */
+export function reassignedTransportAlias(sender: { postMessage(value: number): void }): void {
+  let scope: { postMessage(value: number): void } = self;
+  void scope;
+  scope = sender;
+  scope.postMessage(0);
+}
+/** @compileFixture Parsed by the authority guard, never called. */
+export function reassignedPortAlias(
+  port: MessagePort | { postMessage(value: number): void },
+  sender: { postMessage(value: number): void },
+): void {
+  let target = port;
+  void target;
+  target = sender;
+  target.postMessage(0);
+}
+/** @compileFixture Parsed by the authority guard, never called. */
+export function liveReflectApply(): void {
+  Reflect.apply(postMessage, self, [0]);
+}
+/** @compileFixture Parsed by the authority guard, never called. */
+export function liveQualifiedSelfMessage(): void {
+  globalThis.self.postMessage(0);
+}
+/** @compileFixture Parsed by the authority guard, never called. */
+export function liveAnnotatedPortAlias(port: MessagePort): void {
+  let target = port;
+  target = port;
+  const selected: MessagePort = target;
+  selected.postMessage(0);
+}
+/** @compileFixture Parsed by the authority guard, never called. */
+export function liveAssertedPortAlias(port: MessagePort): void {
+  let target = port;
+  target = port;
+  (target as MessagePort).postMessage(0);
+}
+/** @compileFixture Parsed by the authority guard, never called. */
+export function liveRepeatedGlobalQualifier(): void {
+  globalThis.globalThis.self.postMessage(0);
+}
+/** @compileFixture Parsed by the authority guard, never called. */
+export function liveQualifiedReflectApply(): void {
+  globalThis.Reflect.apply(self.postMessage, self, [0]);
+}
+/** @compileFixture Parsed by the authority guard, never called. */
+export function liveMessageAfterFor(send: (value: number) => void): void {
+  for (let postMessage: typeof send | undefined = send; postMessage; postMessage = undefined)
+    postMessage(1);
+  postMessage(0);
+}
+/** @compileFixture Parsed by the authority guard, never called. */
+export function liveMessageAfterForIn(keys: object): void {
+  for (const postMessage in keys) void postMessage;
+  postMessage(0);
+}
+/** @compileFixture Parsed by the authority guard, never called. */
+export function liveMessageAfterForOf(callbacks: readonly ((value: number) => void)[]): void {
+  for (const postMessage of callbacks) postMessage(1);
+  postMessage(0);
+}
+/** @compileFixture Parsed by the authority guard, never called. */
+export function liveMessageAfterSwitch(key: number, send: (value: number) => void): void {
+  switch (key) {
+    case 0:
+      const postMessage = send;
+      postMessage(1);
+      break;
+    case 1:
+      return void (() => postMessage(2));
+  }
+  postMessage(0);
+}
+/** @compileFixture Parsed by the authority guard, never called. */
+export function liveMessageAfterLabel(send: (value: number) => void): void {
+  block: {
+    const postMessage = send;
+    postMessage(1);
+    break block;
+  }
+  postMessage(0);
+}
+/** @compileFixture Parsed by the authority guard, never called. */
+export function liveMessageOutsideParameter(send: (value: number) => void): void {
+  function forward(postMessage: (value: number) => void) {
+    postMessage(1);
+  }
+  forward(send);
+  postMessage(0);
+}
+/** @compileFixture Parsed by the authority guard, never called. */
+export function liveAfterNamedFunction(): void {
+  const local = function postMessage(value: number): void {
+    if (value > 0) postMessage(value - 1);
+  };
+  local(2);
+  postMessage(0);
+}
+/** @compileFixture Parsed by the authority guard, never called. */
+export function liveAfterNamedClass(): Worker {
+  const Local = class Worker {
+    make() {
+      return new Worker();
+    }
+  };
+  void Local;
+  return new Worker("./worker.js");
+}
+/** @compileFixture Parsed by the authority guard, never called. */
+export function liveMessageInsideClass(): object {
+  return new (class {
+    postMessage(): void {
+      postMessage(0);
+    }
+  })();
+}
+/** @compileFixture Parsed by the authority guard, never called. */
+export function liveCapturedFunctionBind(stream: Stream): unknown {
+  const callback = () => stream.read;
+  return callback.bind(null);
+}
+/** @compileFixture Parsed by the authority guard, never called. */
+export function localFunctionParameterBind(): unknown {
+  const callback = (stream: Stream) => stream.read;
+  return callback.bind(null);
+}
+/** @compileFixture Parsed by the authority guard, never called. */
+export function capturedPortMessage(port: MessagePort): void {
+  sendCapturedPort(port, 0);
+}
+/** @compileFixture Parsed by the authority guard, never called. */
+export function ownedTransportMessage(port: { postMessage(value: number): void }): void {
+  port.postMessage(0);
 }
 /** @compileFixture Parsed by the authority guard, never called. */
 export function capturedDescriptor(stream: Stream): void {

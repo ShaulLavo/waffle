@@ -19,6 +19,7 @@ const publicExports = [
   "./workers/fs",
   "./workers/preview1",
   "./workers/notification",
+  "./workers/process-owner",
   "./workers/gpu",
   "./tooling",
 ];
