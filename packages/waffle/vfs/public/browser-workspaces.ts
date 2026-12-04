@@ -165,7 +165,7 @@ function probeWorkspaceFree(id: WorkspaceId): Promise<void> {
  */
 async function refuseNewerVolume(id: WorkspaceId, row: CatalogRow): Promise<void> {
   if (row.slots?.every((slot) => slot === "deleted")) return;
-  const { refuseNewerSchemaRemoval } = await import("../diskfs/idb-disk.js");
+  const { refuseNewerSchemaRemoval } = await import("./browser-workspace-disk.js");
   await refuseNewerSchemaRemoval(workspaceDatabaseName(id));
 }
 
