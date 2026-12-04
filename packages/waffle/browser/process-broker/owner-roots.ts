@@ -23,8 +23,8 @@ export interface OwnerRootsHost {
     receipt: SpawnReceipt,
   ): Promise<void>;
   report(error: unknown): void;
-  /** Tear the process layer down, as a suspension does. */
-  suspend(): void;
+  /** Tear the process layer down completely, as runtime disposal does. */
+  dispose(): Promise<void>;
 }
 
 /**
@@ -46,6 +46,8 @@ export class OwnerRoots {
     { readonly key: number; readonly channel?: ProcessOwnerChannel }
   >();
   private failure?: unknown;
+  /** Settles with the fault once the process layer it tore down has stopped. */
+  private readonly faultTeardown = Promise.withResolvers<unknown>();
 
   constructor(private readonly broker: OwnerRootsHost) {
     const { options } = broker;
@@ -138,9 +140,18 @@ export class OwnerRoots {
   }
 
   /**
+   * Settles with the owner's fault once that fault has torn the process layer down, so a
+   * command still running learns why its processes are gone. Never settles otherwise.
+   */
+  faulted(): Promise<unknown> {
+    return this.faultTeardown.promise;
+  }
+
+  /**
    * §4.7: the owner is terminated, its fault word set and its requests rejected. Close
    * admission, fence its kernel port, settle every receipt, then tear the process layer down
-   * as a suspension does and report the fault.
+   * as runtime disposal does, so every running process retires and releases its filesystem
+   * identity, and report the fault.
    */
   private fault(error: unknown, fence: Promise<void>): void {
     this.failure = error;
@@ -151,8 +162,11 @@ export class OwnerRoots {
         this.broker.report(fenceError);
       }
       await this.receipts.fence();
-      this.broker.suspend();
+      const teardown = this.broker.dispose();
       this.broker.report(error);
-    })().catch((teardown: unknown) => this.broker.report(teardown));
+      await teardown.catch((failure: unknown) => this.broker.report(failure));
+    })()
+      .catch((teardown: unknown) => this.broker.report(teardown))
+      .finally(() => this.faultTeardown.resolve(error));
   }
 }

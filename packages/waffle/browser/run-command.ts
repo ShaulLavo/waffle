@@ -346,17 +346,23 @@ class Command {
 
   private async join(owner: BrowserProcessBroker, root: WorkerProcessTransport, leader?: Leader) {
     const wake = workerProcessState(root).wake;
+    // A process-owner fault tears the process layer down under the command; it wakes no lane.
+    let fault: { error: unknown } | undefined;
+    const faulted = owner.processFault().then((error) => {
+      fault = { error };
+    });
     let exit: ProcessExit | null = null;
     for (;;) {
       const expected = Atomics.load(wake, 0);
       if (this.runtime.disposed) return this.disposed();
+      if (fault) throw fault.error;
       if (this.stopped.aborted || this.ioFailure) this.stopInput();
       if (leader && !exit) exit = this.leaderExit(leader);
       if (owner.checkCommandCleanup(root, !leader || exit !== null)) {
         if (!leader || exit) return exit;
         throw new Error("Command leader retired without an outcome");
       }
-      await waitAsync(wake, 0, expected).value;
+      await Promise.race([waitAsync(wake, 0, expected).value, faulted]);
     }
   }
 }

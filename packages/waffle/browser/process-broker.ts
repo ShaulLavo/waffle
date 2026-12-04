@@ -201,7 +201,7 @@ export class BrowserProcessBroker {
       discard: (token) => this.descriptors.discard().discard(token),
       admit: (transport, request, receipt) => this.admitSpawned(transport, request, receipt),
       report: (error) => this.report(error),
-      suspend: () => this.suspend(),
+      dispose: () => this.dispose(),
     });
     const staging = new ExecStaging(options.filesystem, this.pipes, this.descriptors);
     this.transport = new WorkerProcessBroker({
@@ -740,6 +740,10 @@ export class BrowserProcessBroker {
       },
       () => this.terminalOutputs.pending(root.pid),
     );
+  }
+  /** Settles with the process-owner fault once it has torn this broker down; never otherwise. */
+  processFault(): Promise<unknown> {
+    return this.owners.faulted();
   }
   async retireCommandRoot(root: WorkerProcessTransport): Promise<void> {
     const owner = this.observationOwners.get(root.pid);

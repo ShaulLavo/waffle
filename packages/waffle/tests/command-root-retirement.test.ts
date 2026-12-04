@@ -20,6 +20,14 @@ afterEach(async () => {
   for (const step of cleanups.splice(0).reverse()) await step();
 });
 
+/** Spins until its Worker is terminated: a leader that is still running when the owner dies. */
+const spinWat = `(module
+  (import "env" "memory" (memory 1 1))
+  (export "memory" (memory 0))
+  (func (export "_start") (loop $spin (br $spin))))`;
+
+const SPIN = "/bin/spin";
+
 const trueWat = `(module
   (import "env" "memory" (memory 1 1))
   (export "memory" (memory 0))
@@ -51,8 +59,10 @@ async function fixture() {
     processHost: (options) => (broker = new BrowserProcessBroker(options)),
   });
   cleanups.push(() => runtime.dispose());
-  runtime.registerAdapter("true", (context, service) =>
-    service.launchWorker(context, {
+  const launched: string[] = [];
+  runtime.registerAdapter("true", (context, service) => {
+    launched.push(context.request.executable);
+    return service.launchWorker(context, {
       worker: guestWorker,
       request: {
         module: context.module,
@@ -60,11 +70,14 @@ async function fixture() {
         env: context.request.env,
         interruptible: context.interruptible,
       },
-    }),
-  );
+    });
+  });
   const source = await compile(trueWat);
   runtime.registerProgram(PROGRAM, { adapter: "true", source });
   await runtime.filesystem.writeFile(PROGRAM, source);
+  const spin = await compile(spinWat);
+  runtime.registerProgram(SPIN, { adapter: "true", source: spin });
+  await runtime.filesystem.writeFile(SPIN, spin);
   const run = async () => (await runtime.run(PROGRAM, [])).exit;
   // Warm the process layer so the broker exists before the case under test.
   expect(await run()).toMatchObject({ kind: "exited", code: 0 });
@@ -79,7 +92,7 @@ async function fixture() {
       ownerImages: (Reflect.get(owners, "images") as Map<number, unknown>).size,
     };
   };
-  return { runtime, refuse, run, held };
+  return { runtime, owner, refuse, run, held, launched };
 }
 
 const none = { directories: 0, ownerRoots: 0, ownerImages: 0 };
@@ -100,3 +113,32 @@ test(
   },
   TIMEOUT,
 );
+
+test(
+  "R1 #1: an owner fault settles a running command and leaves the page filesystem usable",
+  async () => {
+    const f = await fixture();
+    const command = f.runtime.run(SPIN, []).then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+    await until(() => f.launched.includes(SPIN), "the leader's launch");
+    f.owner.workers[0]!.fail();
+    // Not `expect().rejects`: its nested wait delivers no Worker messages.
+    expect(await command).toMatchObject({ name: "ProcessOwnerFault" });
+    // The teardown retired the command root; the dead owner's own maps go with the broker.
+    expect(f.held().directories).toBe(0);
+    // The filesystem outlives the process layer.
+    await f.runtime.filesystem.writeFile("/after-fault", "ok");
+    expect(await f.runtime.filesystem.readText("/after-fault")).toBe("ok");
+  },
+  TIMEOUT,
+);
+
+async function until(condition: () => boolean, what: string): Promise<void> {
+  const deadline = performance.now() + 20_000;
+  while (!condition()) {
+    if (performance.now() > deadline) throw new Error(`${what} never happened`);
+    await new Promise((resolve) => setTimeout(resolve, 2));
+  }
+}

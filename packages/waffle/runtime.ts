@@ -166,6 +166,7 @@ export type ProcessService = Omit<
   | "commandPipeHost"
   | "checkCommandCleanup"
   | "stopCommandRoot"
+  | "processFault"
 > & {
   ready(): Promise<RuntimeSupervisor>;
 };
