@@ -599,7 +599,7 @@ test("P2 #2: host paths resolve `..` after following symlinks", async () => {
 
 // Sol Round 2.
 
-/** Fake IndexedDB, Web Locks and BroadcastChannel for this test, shared by the kernel realm. */
+/** Fake storage and observe the kernel's takeover channels in this realm. */
 function withBrowserStorage() {
   const storage = installFakeBrowserStorage();
   cleanup.push(() => storage.restore());
