@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   copyFileSync,
@@ -239,20 +239,65 @@ test("concurrent builds publish one complete copy", { timeout: 60_000 }, async (
   await assertPatched(root);
 });
 
-for (const damage of [
-  "complete",
-  "node_modules/isomorphic-git/index.js",
-  "node_modules/isomorphic-git",
-])
-  test(`a published copy without ${damage} is not reused`, async (context) => {
+for (const [damage, apply] of [
+  ["without complete", (copy: string) => rmSync(join(copy, "complete"))],
+  [
+    "without index.js",
+    (copy: string) => rmSync(join(copy, "node_modules/isomorphic-git/index.js")),
+  ],
+  [
+    "without its package",
+    (copy: string) => rmSync(join(copy, "node_modules/isomorphic-git"), { recursive: true }),
+  ],
+  [
+    "with a stray managers/package.json",
+    (copy: string) =>
+      writeFileSync(
+        join(copy, "node_modules/isomorphic-git/managers/package.json"),
+        '{ "type": "commonjs" }',
+      ),
+  ],
+] as const)
+  test(`a published copy ${damage} is neither reused nor replaced`, async (context) => {
     const { root } = fixture(context, "store");
     patchGitSource(root);
-    rmSync(join(root, patchedCopies, copyName(root), damage), { recursive: true });
+    const damaged = copyName(root);
+    apply(join(root, patchedCopies, damaged));
+    const left = snapshot(join(root, patchedCopies, damaged));
     patchGitSource(root);
     assert.equal(brokenLink(root), undefined);
+    assert.match(copyName(root), new RegExp(`^${damaged}\\.[0-9a-f]{16}$`));
     assert.ok(existsSync(join(root, patchedCopies, copyName(root), "complete")));
+    // The build left the damaged directory as it was, for `clean:patched`.
+    assert.deepEqual(snapshot(join(root, patchedCopies, damaged)), left);
     await assertPatched(root);
   });
+
+test(
+  "a repair killed at any step leaves the link on a complete copy",
+  { timeout: 300_000 },
+  async (context) => {
+    // The copy the link names lost its completion marker, so the next build repairs it.
+    const damaged = () => {
+      const { root } = fixture(context, "store");
+      patchGitSource(root);
+      rmSync(join(root, patchedCopies, copyName(root), "complete"));
+      return root;
+    };
+    const fresh = copySnapshot(damaged());
+    const steps = Number((await killedBuild(damaged(), 0)).stdout);
+    assert.ok(steps > 10, `a repair made only ${steps} filesystem changes`);
+    for (let step = 1; step <= steps; step++) {
+      const root = damaged();
+      const result = await killedBuild(root, step);
+      assert.equal(result.signal, "SIGKILL", `step ${step}: ${result.stderr}`);
+      assert.equal(brokenLink(root), undefined, `step ${step}`);
+      assert.deepEqual(copySnapshot(root), fresh, `step ${step}`);
+      patchGitSource(root);
+      assert.ok(existsSync(join(root, patchedCopies, copyName(root), "complete")));
+    }
+  },
+);
 
 test("cleaning keeps only the copy the link names", async (context) => {
   const { root, modules, scratch } = fixture(context, "store");
@@ -281,29 +326,68 @@ for (const [earlier, poison] of [
   test(`an install that ${earlier} patched in place is refused with the reinstall command`, async (context) => {
     const reference = fixture(context, "store");
     patchGitSource(reference.root);
-    const { root } = fixture(context, "store");
+    const { root, scratch } = fixture(context, "store");
     const installed = join(installedPackage(root), "index.cjs");
     rmSync(installed);
     writeFileSync(installed, poison(reference.root, "index.cjs"));
-    assert.throws(
-      () => patchGitSource(root),
-      (error: Error) => {
-        assert.match(error.message, /index\.cjs was patched in place by an earlier Waffle build/);
-        assert.ok(
-          error.message.includes(
-            'rm -rf node_modules packages/*/node_modules && BUN_INSTALL_CACHE_DIR="$(mktemp -d)" bun install --frozen-lockfile',
-          ),
-        );
-        return true;
-      },
-    );
+    const message = (() => {
+      try {
+        patchGitSource(root);
+      } catch (error) {
+        return (error as Error).message;
+      }
+      assert.fail("the poisoned install was accepted");
+    })();
+    assert.match(message, /index\.cjs was patched in place by an earlier Waffle build, which may/);
     assert.equal(existsSync(join(root, ".build")), false);
-    // A reinstall from a new cache puts the upstream bytes back.
-    rmSync(installed);
-    copyFileSync(join(upstream, "index.cjs"), installed);
+    // Run the printed command as given, from elsewhere, with a stand-in `bun` that records how
+    // it was called; the fixture's path contains a space.
+    const command = message.split("\n").at(-1)!.trim();
+    mkdirSync(join(root, "packages/a b/node_modules"), { recursive: true });
+    const bin = join(scratch, "bin");
+    const record = join(scratch, "bun-call");
+    mkdirSync(bin);
+    mkdirSync(join(scratch, "tmp dir"));
+    writeFileSync(
+      join(bin, "bun"),
+      '#!/bin/sh\nprintf \'%s\\n\' "$PWD" "$*" "$BUN_INSTALL_CACHE_DIR" "$(ls -A)" > "$RECORD"\n',
+      { mode: 0o755 },
+    );
+    execFileSync("bash", ["-c", command], {
+      cwd: scratch,
+      env: {
+        ...process.env,
+        PATH: `${bin}:${process.env.PATH}`,
+        TMPDIR: join(scratch, "tmp dir"),
+        RECORD: record,
+      },
+    });
+    const [directory, args, cache, ...left] = readFileSync(record, "utf8").split("\n");
+    assert.deepEqual([directory, args], [root, "install --frozen-lockfile"]);
+    assert.ok(cache!.startsWith(join(scratch, "tmp dir/")), cache);
+    assert.deepEqual(readdirSync(cache!), []);
+    // Only the workspace files are left for the install.
+    assert.deepEqual(left.filter(Boolean).sort(), ["bun.lock", "package.json", "packages"]);
+    assert.deepEqual(readdirSync(join(root, "packages/a b")), []);
+    // Bun reinstalls from the new cache, whose store has the upstream bytes.
+    install(root, scratch, "store", {}, "new-store");
     patchGitSource(root);
     await assertPatched(root);
   });
+
+test("an entry file linked out of its directory is refused", (context) => {
+  const { root, scratch } = fixture(context, "store");
+  const entry = join(installedPackage(root), "index.cjs");
+  mkdirSync(join(scratch, "elsewhere"));
+  copyFileSync(entry, join(scratch, "elsewhere/index.cjs"));
+  rmSync(entry);
+  symlinkSync(join(scratch, "elsewhere/index.cjs"), entry);
+  assert.throws(
+    () => patchGitSource(root),
+    /isomorphic-git's index\.cjs links to .*elsewhere\/index\.cjs.*reinstall it:\n {2}cd '/s,
+  );
+  assert.equal(existsSync(join(root, ".build")), false);
+});
 
 test("source builds refuse Windows", () => {
   const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
@@ -356,14 +440,28 @@ function fixture(
   layout: "store" | "direct" | "hoisted",
   options: { linkManagers?: boolean; nestedIgnore?: "package" | "managers" | "external" } = {},
 ) {
-  const scratch = mkdtempSync(join(tmpdir(), "waffle-git-patch-"));
+  // A space in every path checks that nothing splits or unquotes one.
+  const scratch = mkdtempSync(join(tmpdir(), "waffle git-patch-"));
   context.after(() => rmSync(scratch, { recursive: true, force: true }));
   const root = join(scratch, "checkout");
-  mkdirSync(join(root, "node_modules/.bun"), { recursive: true });
+  mkdirSync(root);
   writeFileSync(join(root, "package.json"), "{}");
+  writeFileSync(join(root, "bun.lock"), "");
+  return { root, scratch, ...install(root, scratch, layout, options, "store") };
+}
+
+/** Install isomorphic-git into `root` as `fixture` describes, from the store `storeName`. */
+function install(
+  root: string,
+  scratch: string,
+  layout: "store" | "direct" | "hoisted",
+  options: { linkManagers?: boolean; nestedIgnore?: "package" | "managers" | "external" },
+  storeName: string,
+) {
+  mkdirSync(join(root, "node_modules/.bun"), { recursive: true });
   symlinkSync(buffer, join(root, "node_modules/buffer"));
 
-  const store = layout === "hoisted" ? join(root, "node_modules") : join(scratch, "store");
+  const store = layout === "hoisted" ? join(root, "node_modules") : join(scratch, storeName);
   const entry = join(store, "isomorphic-git@1.44.5-0123456789abcdef");
   const modules = layout === "hoisted" ? store : join(entry, "node_modules");
   const pkg = join(modules, "isomorphic-git");
@@ -413,7 +511,7 @@ function fixture(
       join(root, "node_modules/isomorphic-git"),
     );
   }
-  return { root, store, modules, scratch };
+  return { store, modules };
 }
 
 /** Point dependency `name` in `modules` at a fresh copy of it at `copy`. */

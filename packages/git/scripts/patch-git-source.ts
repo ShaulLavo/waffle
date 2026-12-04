@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
+  lstatSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
@@ -508,7 +509,9 @@ type Links = readonly (readonly [string, string])[];
  * One bounded upstream correctness patch, applied before bundling or running Git. Reads and
  * checks the package from wherever `root` resolves it and writes a complete copy under a
  * temporary name. Then, holding the build lock, renames the copy into place unless a complete one
- * is already there, and repoints the `#isomorphic-git` link with one rename.
+ * is already there, and repoints the `#isomorphic-git` link with one rename. A build never
+ * deletes or replaces a published directory: when the digest's name is taken by an incomplete
+ * one, the copy gets a name of its own.
  */
 export function patchGitSource(root = resolve(import.meta.dirname, "..")) {
   assert.notEqual(
@@ -517,6 +520,11 @@ export function patchGitSource(root = resolve(import.meta.dirname, "..")) {
     "building waffle-git from source needs Linux or macOS; Windows is not supported",
   );
   const installed = installedPackage(root);
+  assertEntriesInPlace(
+    root,
+    installed,
+    unchanged.concat(sources).map(([file]) => file),
+  );
   // Check every file before the first write.
   const files = unchanged
     .map(
@@ -534,20 +542,39 @@ export function patchGitSource(root = resolve(import.meta.dirname, "..")) {
   };
   const links = dependencyLinks(installed, root, Object.keys(manifest.dependencies), files);
   const copies = resolve(root, patchedCopies);
-  const directory = join(copies, digest(files, links));
+  const name = digest(files, links);
   mkdirSync(copies, { recursive: true });
-  const built = complete(directory, files, links) ? undefined : buildCopy(copies, files, links);
+  const reusable = () =>
+    readdirSync(copies)
+      .sort()
+      .find(
+        (entry) =>
+          (entry === name || entry.startsWith(`${name}.`)) &&
+          complete(join(copies, entry), files, links),
+      );
+  const built = reusable() ? undefined : buildCopy(copies, files, links);
   const link = resolve(root, patchedPackage);
   withBuildLock(resolve(root, buildLock), () => {
-    if (built && !complete(directory, files, links)) {
-      rmSync(directory, { recursive: true, force: true });
-      renameSync(built, directory);
-    }
+    const entry = reusable() ?? publish(built ?? buildCopy(copies, files, links), name);
+    const directory = join(copies, entry);
     linkAtomically(link, relative(dirname(link), join(directory, copyPath)), copies);
     assert.equal(realpathSync(link), join(realpathSync(directory), copyPath));
     assert.ok(complete(directory, files, links), `${directory} is not a complete copy`);
   });
+  // Left over only when another build published the same copy first.
   if (built) rmSync(built, { recursive: true, force: true });
+}
+
+/**
+ * Rename the finished copy at `temporary` to the digest `name`, or to a new name beside it when
+ * an incomplete directory holds that one, and return the name it got.
+ */
+function publish(temporary: string, name: string) {
+  const copies = dirname(temporary);
+  const taken = unlessMissing(() => lstatSync(join(copies, name)));
+  const published = taken ? `${name}.${randomBytes(8).toString("hex")}` : name;
+  renameSync(temporary, join(copies, published));
+  return published;
 }
 
 /**
@@ -561,7 +588,7 @@ export function cleanPatchedCopies(root = resolve(import.meta.dirname, "..")) {
     const link = resolve(root, patchedPackage);
     const current = unlessMissing(() => realpathSync(link));
     for (const entry of readdirSync(copies))
-      if (!current?.startsWith(join(realpathSync(copies), entry, copyPath)))
+      if (current !== join(realpathSync(copies), entry, copyPath))
         rmSync(join(copies, entry), { recursive: true, force: true });
   });
 }
@@ -631,6 +658,24 @@ function dependencyLinks(
   return links.concat([["node_modules/buffer", buffer]], nested);
 }
 
+/**
+ * Node resolves an entry's dependencies from its real directory, which the copy mirrors per
+ * directory. A registry package never links an entry file elsewhere, so such an install is
+ * refused rather than mirrored.
+ */
+function assertEntriesInPlace(root: string, installed: string, files: readonly string[]) {
+  for (const file of files) {
+    const real = realpathSync(join(installed, file));
+    const directory = realpathSync(join(installed, posix.dirname(file)));
+    assert.equal(
+      dirname(real),
+      directory,
+      `isomorphic-git's ${file} links to ${real}, outside ${directory}. A registry install ` +
+        `never links an entry file; reinstall it:\n  ${reinstall(root)}`,
+    );
+  }
+}
+
 function verified(root: string, file: string, content: Buffer, expected: string) {
   if (sha256(content) === expected) return content;
   assert.ok(!inPlaceMarks.some((mark) => content.includes(mark)), patchedInPlace(root, file));
@@ -642,17 +687,26 @@ function verified(root: string, file: string, content: Buffer, expected: string)
 const inPlaceMarks = ["// Waffle: ", browserBuffer, "racy-index window"];
 
 /**
- * Earlier builds patched the installed files in place, and through Bun's global store every
- * checkout that shares them. The only way back is a reinstall from a cache no such build used.
+ * Earlier builds patched the installed files in place, and through Bun's global store possibly
+ * every checkout that shares them. The only way back is a reinstall from a cache no such build
+ * used.
  */
 function patchedInPlace(root: string, file: string) {
+  return (
+    `isomorphic-git's ${file} was patched in place by an earlier Waffle build, which may also ` +
+    `have changed Bun's shared store. Reinstall from a new cache, and keep that directory:\n` +
+    `  ${reinstall(root)}`
+  );
+}
+
+/** The shell command that reinstalls the workspace holding `root` from a new Bun cache. */
+function reinstall(root: string) {
   let install = resolve(root);
   while (!existsSync(join(install, "bun.lock")) && dirname(install) !== install)
     install = dirname(install);
+  if (!existsSync(join(install, "bun.lock"))) install = resolve(root);
   return (
-    `isomorphic-git's ${file} was patched in place by an earlier Waffle build, which also ` +
-    `changed Bun's shared store. Reinstall from a new cache, and keep that directory:\n` +
-    `  cd ${install} && rm -rf node_modules packages/*/node_modules && ` +
+    `cd '${install.replaceAll("'", "'\\''")}' && rm -rf node_modules packages/*/node_modules && ` +
     `BUN_INSTALL_CACHE_DIR="$(mktemp -d)" bun install --frozen-lockfile`
   );
 }
@@ -690,18 +744,56 @@ function patchSource(root: string, file: string, pristine: string, expected: str
   );
 }
 
-/** Whether `directory` holds this exact copy, completion marker included. */
+/**
+ * Whether `directory` holds this exact copy and nothing else: the same entries of the same kinds,
+ * completion marker included, the same file contents and the same link targets.
+ */
 function complete(directory: string, files: Files, links: Links) {
   const copy = join(directory, copyPath);
   try {
     return (
-      existsSync(join(directory, completeMarker)) &&
+      sameEntries(inventory(directory), expectedInventory(files, links)) &&
       files.every(([file, content]) => readFileSync(join(copy, file)).equals(content)) &&
       links.every(([path, target]) => readlinkSync(join(copy, path)) === target)
     );
   } catch {
     return false;
   }
+}
+
+/** Every entry under `directory`, without following links, by relative path and kind. */
+function inventory(directory: string, prefix = "", found = new Map<string, string>()) {
+  for (const entry of readdirSync(join(directory, prefix), { withFileTypes: true })) {
+    const path = posix.join(prefix, entry.name);
+    found.set(path, kind(entry));
+    if (entry.isDirectory()) inventory(directory, path, found);
+  }
+  return found;
+}
+
+function kind(entry: { isDirectory(): boolean; isFile(): boolean; isSymbolicLink(): boolean }) {
+  if (entry.isSymbolicLink()) return "link";
+  if (entry.isDirectory()) return "directory";
+  return entry.isFile() ? "file" : "other";
+}
+
+function sameEntries(found: ReadonlyMap<string, string>, expected: ReadonlyMap<string, string>) {
+  if (found.size !== expected.size) return false;
+  for (const [path, type] of found) if (expected.get(path) !== type) return false;
+  return true;
+}
+
+/** The entries `inventory` finds in a complete copy. */
+function expectedInventory(files: Files, links: Links) {
+  const expected = new Map([[completeMarker, "file"]]);
+  const add = (path: string, type: string) => {
+    expected.set(path, type);
+    for (let parent = posix.dirname(path); parent !== "."; parent = posix.dirname(parent))
+      expected.set(parent, "directory");
+  };
+  for (const [file] of files) add(posix.join(copyPath, file), "file");
+  for (const [path] of links) add(posix.join(copyPath, path), "link");
+  return expected;
 }
 
 /** Write the copy into a new temporary directory, completion marker last, and return it. */
