@@ -49,6 +49,162 @@ const diskMount = (workspace: string, at = "/mnt") =>
 
 const volumeName = (id: string): string => `waffle-diskfs-${id}`;
 
+test.each(["unknown", "busy"])(
+  "a failed %s mount leaves no directories after reopen",
+  async (reason) => {
+    withBrowserStorage();
+    const workspaces = createBrowserWorkspacesApi();
+    const { id } = await workspaces.create({ name: "busy target" });
+    const held = reason === "busy" ? await workspaces.open(id) : undefined;
+    if (held) cleanup.push(() => held.close());
+    const openRoot = () =>
+      new SharedFilesystem({
+        storage: "indexeddb",
+        name: "rollback-root",
+        worker: () => new (kernelWorkerClass())() as unknown as Worker,
+      });
+    const fs = openRoot();
+    cleanup.push(() => fs.dispose());
+    await fs.ready();
+    const workspace = reason === "busy" ? id : crypto.randomUUID();
+    expect(
+      await rejection(fs.mounts.mount(diskMount(workspace, "/failed-mount/nested"))),
+    ).toMatchObject({ errno: reason === "busy" ? Errno.EBUSY : Errno.ENOENT });
+    expect(await fs.lookup("/failed-mount")).toBeUndefined();
+    await fs.sync();
+    await fs.dispose();
+    const reopened = openRoot();
+    cleanup.push(() => reopened.dispose());
+    await reopened.ready();
+    expect(await reopened.lookup("/failed-mount")).toBeUndefined();
+  },
+);
+
+test("invalid disk mount paths fail before locking or opening storage", async () => {
+  const { idb, locks } = withBrowserStorage();
+  const { id } = await createBrowserWorkspacesApi().create({ name: "invalid mount" });
+  const runtime = memoryRuntime();
+  await runtime.filesystem.ready();
+  const opened = idb.opened.length;
+  const requested = locks.requested.length;
+  const at = new TextEncoder().encode("relative");
+  const refused = await rejection(
+    runtime.mounts.mount({
+      at,
+      type: "diskfs",
+      workspace: id,
+    }),
+  );
+  expect(refused).toMatchObject({ errno: Errno.EINVAL });
+  expect(locks.requested.length).toBe(requested);
+  expect(idb.opened.length).toBe(opened);
+
+  const fs = new SharedFilesystem({
+    storage: "indexeddb",
+    mounts: [{ at, type: "diskfs", workspace: id }],
+    worker: () => new (kernelWorkerClass())() as unknown as Worker,
+  });
+  cleanup.push(() => fs.dispose());
+  expect(await rejection(fs.ready())).toMatchObject({ errno: Errno.EINVAL });
+  expect(locks.requested.length).toBe(requested);
+  expect(idb.opened.length).toBe(opened);
+});
+
+test("missing mount ancestors fail before storage opens at runtime and startup", async () => {
+  const { idb, locks } = withBrowserStorage();
+  const { id } = await createBrowserWorkspacesApi().create({ name: "missing parent" });
+  const runtime = memoryRuntime();
+  await runtime.filesystem.ready();
+  const opened = idb.opened.length;
+  const requested = locks.requested.length;
+  const spec = {
+    at: "/missing/../target",
+    type: "diskfs",
+    workspace: id,
+    createMountPoint: false,
+  } as const;
+  expect(await rejection(runtime.mounts.mount(spec))).toMatchObject({ errno: Errno.ENOENT });
+  expect(locks.requested.length).toBe(requested);
+  expect(idb.opened.length).toBe(opened);
+  const fs = new SharedFilesystem({
+    storage: "memory",
+    mounts: [{ at: "/", type: "tmpfs", rootMode: 0o755 }, spec],
+    worker: () => new (kernelWorkerClass())() as unknown as Worker,
+  });
+  cleanup.push(() => fs.dispose());
+  expect(await rejection(fs.ready())).toMatchObject({ errno: Errno.ENOENT });
+  expect(locks.requested.length).toBe(requested);
+  expect(idb.opened.length).toBe(opened);
+});
+
+test("dry-run detects read-only and file components after a missing directory", async () => {
+  const { idb, locks } = withBrowserStorage();
+  const { id } = await createBrowserWorkspacesApi().create({ name: "dry run" });
+  const runtime = memoryRuntime();
+  await runtime.filesystem.ready();
+  await runtime.filesystem.writeFile("/regular", "file");
+  const opened = idb.opened.length;
+  const requested = locks.requested.length;
+  for (const [path, errno] of [
+    ["/proc/missing", Errno.EROFS],
+    ["/missing/../regular", Errno.EEXIST],
+    ["/missing/nested/../../proc/missing", Errno.EROFS],
+    ["/missing/nested/../../regular", Errno.EEXIST],
+  ] as const) {
+    expect(await rejection(runtime.mounts.mount(diskMount(id, path)))).toMatchObject({ errno });
+    expect(locks.requested.length).toBe(requested);
+    expect(idb.opened.length).toBe(opened);
+  }
+  expect(await runtime.filesystem.lookup("/missing")).toBeUndefined();
+});
+
+test("a mount under a removed bind root fails before locking or reading the catalog", async () => {
+  const { idb, locks } = withBrowserStorage();
+  const { id } = await createBrowserWorkspacesApi().create({ name: "removed bind root" });
+  const runtime = memoryRuntime();
+  await runtime.filesystem.ready();
+  await runtime.filesystem.mkdirp("/source");
+  await runtime.filesystem.mkdirp("/bind");
+  const source = await runtime.filesystem.root("/source");
+  await runtime.mounts.bind(source, "/bind", { readOnly: false });
+  await source.close();
+  expect(await runtime.filesystem.remove("/source")).toBe(true);
+  const opened = idb.opened.length;
+  const requested = locks.requested.length;
+  expect(await rejection(runtime.mounts.mount(diskMount(id, "/bind/child")))).toMatchObject({
+    errno: Errno.ENOENT,
+  });
+  expect(locks.requested.length).toBe(requested);
+  expect(idb.opened.length).toBe(opened);
+});
+
+test("workspace length errors precede invalid mount path errors", async () => {
+  withBrowserStorage();
+  const runtime = memoryRuntime();
+  await runtime.filesystem.ready();
+  expect(
+    await rejection(
+      runtime.mounts.mount({
+        at: "relative",
+        type: "diskfs",
+        workspace: "w".repeat(1025),
+      }),
+    ),
+  ).toMatchObject({ errno: Errno.ENAMETOOLONG });
+});
+
+test.each(["/made/../mounted", "/partial//child"])(
+  "mount creation follows normal path traversal for %s",
+  async (at) => {
+    withBrowserStorage();
+    const { id } = await createBrowserWorkspacesApi().create({ name: "mount path" });
+    const runtime = memoryRuntime();
+    await runtime.filesystem.ready();
+    const mounted = await runtime.mounts.mount(diskMount(id, at));
+    expect(mounted.type).toBe("diskfs");
+  },
+);
+
 test("a runtime mount of a removed catalog workspace fails ENOENT and formats nothing", async () => {
   const { idb } = withBrowserStorage();
   const workspaces = createBrowserWorkspacesApi();
@@ -110,6 +266,7 @@ interface IndexedDbOverrides {
   readonly databases?: () => Promise<readonly { readonly name: string }[]>;
   /** Opening the catalog fails with this error. */
   readonly catalogOpenFails?: DOMException;
+  readonly volumeOpenFails?: string;
 }
 
 /** Install `idb` behind overrides of the factory's listing and catalog open. */
@@ -125,14 +282,17 @@ function overrideIndexedDb(idb: FakeIndexedDb, overrides: IndexedDbOverrides): v
     }, 0);
     return request;
   };
+  const open = (name: string) => {
+    if (name === WORKSPACE_CATALOG_NAME && overrides.catalogOpenFails)
+      return failedOpen(overrides.catalogOpenFails);
+    if (name === overrides.volumeOpenFails)
+      return failedOpen(new DOMException("open failed", "UnknownError"));
+    return idb.open(name);
+  };
   const factory = new Proxy(idb, {
     get(target, key) {
       if (key === "databases") return overrides.databases;
-      if (key === "open" && overrides.catalogOpenFails) {
-        const error = overrides.catalogOpenFails;
-        return (name: string) =>
-          name === WORKSPACE_CATALOG_NAME ? failedOpen(error) : target.open(name);
-      }
+      if (key === "open" && (overrides.catalogOpenFails || overrides.volumeOpenFails)) return open;
       const value: unknown = Reflect.get(target, key, target);
       return typeof value === "function" ? value.bind(target) : value;
     },
@@ -143,6 +303,35 @@ function overrideIndexedDb(idb: FakeIndexedDb, overrides: IndexedDbOverrides): v
     writable: true,
   });
 }
+
+test("a disk open failure leaves the created mount directories", async () => {
+  const { idb } = withBrowserStorage();
+  const { id } = await createBrowserWorkspacesApi().create({ name: "open failure" });
+  const openRoot = () =>
+    new SharedFilesystem({
+      storage: "indexeddb",
+      name: "open-failure-root",
+      worker: () => new (kernelWorkerClass())() as unknown as Worker,
+    });
+  const fs = openRoot();
+  cleanup.push(() => fs.dispose());
+  await fs.ready();
+  await fs.mkdirp("/existing");
+  overrideIndexedDb(idb, { volumeOpenFails: volumeName(id) });
+  expect(await rejection(fs.mounts.mount(diskMount(id, "/existing/new/nested")))).toMatchObject({
+    message: "open failed",
+  });
+  expect(await fs.lookup("/existing/new/nested")).toMatchObject({ kind: "dir" });
+  expect(await fs.lookup("/existing")).toMatchObject({ kind: "dir" });
+  overrideIndexedDb(idb, {});
+  await fs.sync();
+  await fs.dispose();
+  const reopened = openRoot();
+  cleanup.push(() => reopened.dispose());
+  await reopened.ready();
+  expect(await reopened.lookup("/existing/new/nested")).toMatchObject({ kind: "dir" });
+  expect(await reopened.lookup("/existing")).toMatchObject({ kind: "dir" });
+});
 
 /** Expose `indexedDB.databases()` the way browsers do, listing the fake's stored databases. */
 function listDatabases(idb: FakeIndexedDb): void {
@@ -170,7 +359,8 @@ test("a named root in an origin without a catalog opens only its own volume", as
   await runtime.filesystem.ready();
   idb.opened.length = 0;
   await runtime.mounts.mount(diskMount(id));
-  expect(idb.opened).toEqual([WORKSPACE_CATALOG_NAME, volumeName(id)]);
+  // One catalog read checks the row before the lock, the other re-reads it under the lock.
+  expect(idb.opened).toEqual([WORKSPACE_CATALOG_NAME, WORKSPACE_CATALOG_NAME, volumeName(id)]);
 });
 
 test("create then mount opens the created volume, and the data reaches workspaces.open", async () => {
@@ -218,16 +408,69 @@ test("the mount reads the catalog under the workspace lock and keeps it while mo
   await runtime.filesystem.ready();
   heldAtCatalogRead.length = 0;
   await runtime.mounts.mount(diskMount(id));
-  // The kernel's catalog read happened with the lease `workspaces.open` and `remove` take.
-  expect(heldAtCatalogRead).toEqual([true]);
+  // The kernel checks the catalog before it requests the lock, then reads it again under the
+  // lease `workspaces.open` and `remove` take.
+  expect(heldAtCatalogRead).toEqual([false, true]);
   expect(locks.held(lockName)).toBe(true);
   const busy = await rejection(workspaces.open(id));
   expect(busy).toMatchObject({ errno: Errno.EBUSY });
   expect(await rejection(workspaces.remove(id))).toMatchObject({ errno: Errno.EBUSY });
 });
 
+test.each(["error", "wait"] as const)(
+  "an unknown workspace with its lock held fails ENOENT without requesting the lock (onBusy %s)",
+  async (onBusy) => {
+    const { locks } = withBrowserStorage();
+    const unknown = crypto.randomUUID();
+    const lockName = `waffle-diskfs-lock-${unknown}`;
+    const holding = Promise.withResolvers<void>();
+    cleanup.push(() => holding.resolve());
+    void locks.request(lockName, {}, () => holding.promise);
+    const fs = new SharedFilesystem({
+      storage: "memory",
+      onBusy,
+      worker: () => new (kernelWorkerClass())() as unknown as Worker,
+    });
+    cleanup.push(() => fs.dispose());
+    await fs.ready();
+    const requested = locks.requested.filter((name) => name === lockName).length;
+    expect(await rejection(fs.mounts.mount(diskMount(unknown)))).toMatchObject({
+      errno: Errno.ENOENT,
+    });
+    expect(locks.requested.filter((name) => name === lockName).length).toBe(requested);
+    expect(locks.held(lockName)).toBe(true);
+  },
+);
+
+test("a removal that lands between the catalog check and the lock refuses the mount", async () => {
+  const { idb, locks } = withBrowserStorage();
+  const workspaces = createBrowserWorkspacesApi();
+  const { id } = await workspaces.create({ name: "racing removal" });
+  const lockName = `waffle-diskfs-lock-${id}`;
+  const runtime = memoryRuntime();
+  await runtime.filesystem.ready();
+  const request = locks.request.bind(locks);
+  const removal = Promise.withResolvers<unknown>();
+  let armed = true;
+  // The mount's lock request runs the removal to completion first, after its catalog check passed.
+  locks.request = (name, options, callback) => {
+    if (name !== lockName || !armed) return request(name, options, callback);
+    armed = false;
+    removal.resolve(workspaces.remove(id));
+    return removal.promise.then(() => request(name, options, callback));
+  };
+  // The re-read under the lock sees the tombstone, so the mount never reaches the deleted volume.
+  expect(await rejection(runtime.mounts.mount(diskMount(id)))).toMatchObject({
+    errno: Errno.ENOENT,
+    message: `Workspace ${id} was removed`,
+  });
+  expect(await removal.promise).toEqual({ status: "deleted" });
+  expect(idb.databases.has(volumeName(id))).toBe(false);
+  expect(locks.held(lockName)).toBe(false);
+});
+
 test("a queued remove refuses the mount and stays retryable after its deletion fails", async () => {
-  const { idb } = withBrowserStorage();
+  const { idb, locks } = withBrowserStorage();
   const workspaces = createBrowserWorkspacesApi({ deleteTimeoutMs: 0 });
   const { id } = await workspaces.create({ name: "queued" });
   const failDelete = Promise.withResolvers<void>();
@@ -243,10 +486,12 @@ test("a queued remove refuses the mount and stays retryable after its deletion f
   expect(removed.status).toBe("queued");
   const runtime = memoryRuntime();
   await runtime.filesystem.ready();
-  // The queued removal still holds the workspace lock.
+  // The queued removal still holds the workspace lock; its tombstone refuses the mount first.
+  const requested = locks.requested.length;
   expect(await rejection(runtime.mounts.mount(diskMount(id)))).toMatchObject({
-    errno: Errno.EBUSY,
+    errno: Errno.ENOENT,
   });
+  expect(locks.requested.length).toBe(requested);
   failDelete.resolve();
   if (removed.status === "queued") await removed.settled.catch(() => undefined);
   // The tombstone stands: the volume is never mounted again, but removal can finish.
