@@ -1081,32 +1081,19 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
             }
             return borrowed;
           };
-          const exposeLanes = (transport: WorkerProcessTransport | undefined) => {
-            const lanes = (transport?.data as { filesystem?: { pid: number } } | undefined)
-              ?.filesystem;
-            if (lanes) filesystem.exposeProcess(lanes.pid);
-          };
           service = borrow<ProcessService>(
             owner,
             processCapabilities,
             assertLive,
             new Map<PropertyKey, unknown>([
               ["ready", ready],
-              // A public handle carries the process's lanes beyond the runtime.
-              [
-                "transportFor",
-                (pid: number) => {
-                  const transport = owner.transportFor(pid);
-                  exposeLanes(transport);
-                  return transport;
-                },
-              ],
               [
                 "launchWorker",
                 (context: ProcessContext, options: WorkerLaunchOptions<RuntimeWorkerRequest>) => {
                   // An embedder's own Worker script receives the lanes and may pass them on;
-                  // only the runtime's Preview 1 Worker is known to keep them.
-                  if (!options[preview1Launch]) exposeLanes(owner.transportFor(context.pid));
+                  // only the runtime's Preview 1 Worker is known to keep them. The broker's
+                  // transportFor records that exposure.
+                  if (!options[preview1Launch]) owner.transportFor(context.pid);
                   return owner.launchWorker(context, options);
                 },
               ],

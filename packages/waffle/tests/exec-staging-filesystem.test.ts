@@ -1,6 +1,7 @@
 import { afterEach, expect, setDefaultTimeout, spyOn, test } from "bun:test";
 import { collectGarbage } from "./collect-garbage.ts";
 import { BrowserProcessBroker } from "../browser/process-broker.js";
+import type { BrowserProcessBrokerOptions } from "../browser/process-broker/contracts.js";
 import { SharedFilesystem } from "../browser/shared-fs.js";
 import type { RuntimeWorkerRequest } from "../browser/worker.js";
 import { DescriptorTable } from "../core/descriptors.js";
@@ -436,6 +437,13 @@ function withheldFinalization() {
  * Every launched image's stop and the owner Worker's drop, which it reports in its own turn,
  * have both settled: no owner lane is still tracked.
  */
+/** `pid`'s admitted transport as the broker itself sees it, without handing it out. */
+function admitted(f: Fixture, pid: number): WorkerProcessTransport | undefined {
+  return (
+    Reflect.get(f.broker, "transport") as { get(pid: number): WorkerProcessTransport | undefined }
+  ).get(pid);
+}
+
 async function ownerLanesReturned(f: Fixture): Promise<void> {
   const host = Reflect.get(Reflect.get(f.broker, "owners") as object, "host") as object;
   const lanes = Reflect.get(host, "guestLanes") as Map<number, unknown>;
@@ -1290,11 +1298,11 @@ for (const handedOut of [false, true])
     await ownerLanesReturned(f);
     await f.fs.drain();
     // A zombie keeps its admitted transport, lane included, which `transportFor` still serves.
-    const served = f.broker.transportFor(image.pid)?.data as { filesystem?: VfsIdentity };
+    const served = admitted(f, image.pid)?.data as { filesystem?: VfsIdentity };
     expect(served.filesystem?.sab).toBe(image.identity.sab);
     expect(reservations.ownsBuffer("filesystem-root", image.identity.sab)).toBe(true);
-    // What the public process service does when it hands the transport out.
-    if (handedOut) f.fs.exposeProcess(served.filesystem!.pid);
+    // The broker's public accessor hands the transport out, lane included.
+    if (handedOut) f.broker.transportFor(image.pid);
     reap.resolve();
     await image.exit;
     await f.fs.drain();
@@ -1325,7 +1333,7 @@ test("a refused spawn's lane never reaches the spare pool while its transport is
   let refused: { pid: number; sab: SharedArrayBuffer } | undefined;
   f.supervisor.reserveAdmittedSpawn = (...args) => {
     f.supervisor.reserveAdmittedSpawn = reserve;
-    const data = f.broker.transportFor(args[2].pid!)?.data as { filesystem: VfsIdentity };
+    const data = admitted(f, args[2].pid!)?.data as { filesystem: VfsIdentity };
     refused = { pid: args[2].pid!, sab: data.filesystem.sab };
     throw new Error("reservation refused");
   };
@@ -1333,8 +1341,7 @@ test("a refused spawn's lane never reaches the spare pool while its transport is
   const pooledWhileServed: SharedArrayBuffer[] = [];
   const spareLane = Reflect.get(f.fs, "spareLane") as (identity: VfsIdentity) => void;
   Reflect.set(f.fs, "spareLane", (identity: VfsIdentity) => {
-    const data =
-      refused && (f.broker.transportFor(refused.pid)?.data as { filesystem?: VfsIdentity });
+    const data = refused && (admitted(f, refused.pid)?.data as { filesystem?: VfsIdentity });
     if (data?.filesystem?.sab === identity.sab) pooledWhileServed.push(identity.sab);
     spareLane.call(f.fs, identity);
   });
@@ -1343,10 +1350,7 @@ test("a refused spawn's lane never reaches the spare pool while its transport is
   expect(refused).toBeDefined();
   expect(pooledWhileServed).toEqual([]);
   // The refused transport is gone, and nothing handed it out: its lane's charge came back.
-  await until(
-    () => f.broker.transportFor(refused!.pid) === undefined,
-    "the refused transport drop",
-  );
+  await until(() => admitted(f, refused!.pid) === undefined, "the refused transport drop");
   const spares = Reflect.get(f.fs, "spareLanes") as SharedArrayBuffer[];
   expect(spares.includes(refused!.sab)).toBe(false);
   expect(reservations.ownsBuffer("filesystem-root", refused!.sab)).toBe(false);
@@ -1375,20 +1379,15 @@ test("a lane attached after a refused spawn's transport was served stays charged
   };
   const spawning = f.source().catch(() => {});
   await until(
-    () => refused !== undefined && f.broker.transportFor(refused.pid) === refused,
+    () => refused !== undefined && admitted(f, refused.pid) === refused,
     "the refused transport's publication",
   );
-  // What the public process service does when it hands the transport out: no lane yet.
+  // The broker's public accessor hands the transport out before the attach added a lane.
   const served = f.broker.transportFor(refused!.pid)!;
-  const early = (served.data as { filesystem?: VfsIdentity } | undefined)?.filesystem;
-  if (early) f.fs.exposeProcess(early.pid);
-  expect(early).toBeUndefined();
+  expect((served.data as { filesystem?: VfsIdentity } | undefined)?.filesystem).toBeUndefined();
   held.resolve();
   await spawning;
-  await until(
-    () => f.broker.transportFor(refused!.pid) === undefined,
-    "the refused transport drop",
-  );
+  await until(() => admitted(f, refused!.pid) === undefined, "the refused transport drop");
   await f.fs.drain();
   // The embedder's transport now names the lane the attach added.
   const lane = (served.data as { filesystem?: VfsIdentity }).filesystem;
@@ -1420,4 +1419,31 @@ test("broker disposal tells the held lanes about every transport it drops", asyn
   await f.broker.dispose().catch(() => {});
   expect(f.broker.transportFor(image.pid)).toBeUndefined();
   expect(changed).toContain(image.pid);
+});
+
+test("a lane handed out through the broker's transportFor stays charged after a refusal", async () => {
+  const reservations = withheldFinalization();
+  const f = await fixture(async () => 0, reservations);
+  const reserve = f.supervisor.reserveAdmittedSpawn.bind(f.supervisor);
+  // A caller of the exported broker keeps the admitted child's transport; admission then refuses.
+  let kept: { pid: number; sab: SharedArrayBuffer } | undefined;
+  f.supervisor.reserveAdmittedSpawn = (...args) => {
+    f.supervisor.reserveAdmittedSpawn = reserve;
+    const data = f.broker.transportFor(args[2].pid!)?.data as { filesystem: VfsIdentity };
+    kept = { pid: args[2].pid!, sab: data.filesystem.sab };
+    throw new Error("reservation refused");
+  };
+  await f.source().catch(() => {});
+  await until(() => admitted(f, kept!.pid) === undefined, "the refused transport drop");
+  await f.fs.drain();
+  expect(reservations.ownsBuffer("filesystem-root", kept!.sab)).toBe(true);
+});
+
+test("the broker refuses a filesystem that releases lanes without recording their exposure", async () => {
+  const f = await fixture();
+  const options = Reflect.get(f.broker, "options") as BrowserProcessBrokerOptions;
+  const { exposeProcess: _, ...filesystem } = options.filesystem;
+  expect(() => new BrowserProcessBroker({ ...options, filesystem })).toThrow(
+    "A filesystem that releases lanes must record their exposure",
+  );
 });

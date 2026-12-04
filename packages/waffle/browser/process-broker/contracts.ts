@@ -65,7 +65,10 @@ export interface ProcessFilesystem {
   attachSpawned?(template: FilesystemIdentity, child: SpawnedFilesystem): Promise<StagedSuccessor>;
   /** Exit a spawned pid that never attached. */
   exitSpawned?(pid: number): Promise<void>;
-  /** `pid`'s lanes may have left the runtime: they keep their charges until their receipts. */
+  /**
+   * `pid`'s lanes may have left the runtime: they keep their charges until their receipts.
+   * Required with `releaseLanes`; the broker refuses a filesystem that refunds without it.
+   */
   exposeProcess?(pid: number): void;
   /**
    * Bind the process owner's own kernel port. `lost` runs once if the kernel Worker is lost

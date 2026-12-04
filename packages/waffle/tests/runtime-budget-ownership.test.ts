@@ -358,7 +358,7 @@ test("a command root whose adoption fails after admission keeps its lane while i
     await assert.rejects(runtime.run("/usr/bin/true",[]),/owner refused the root/);
     ${settled}
     // The partial adoption left the root's transport, lane included, where transportFor serves it.
-    const lane=commandOwners.get(service).broker.transportFor(root)?.data.filesystem.sab;
+    const lane=Reflect.get(commandOwners.get(service).broker,"transport").get(root)?.data.filesystem.sab;
     assert.ok(lane);
     const values=Reflect.get(ledger,"values");
     assert.equal(values.get(lane)?.state,"live");

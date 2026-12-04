@@ -171,6 +171,9 @@ export class BrowserProcessBroker {
   private readonly transport: WorkerProcessBroker;
   private readonly owners: OwnerRoots;
   constructor(private readonly options: BrowserProcessBrokerOptions) {
+    // A lane handed beyond the runtime must never be refunded, so refunds need exposure.
+    if (options.filesystem.releaseLanes && !options.filesystem.exposeProcess)
+      throw new TypeError("A filesystem that releases lanes must record their exposure");
     this.commandLaunch = new CommandLaunch(options, {
       suspended: () => this.suspended,
       transportFor: (pid) => this.transport.get(pid),
@@ -952,8 +955,15 @@ export class BrowserProcessBroker {
   rejectRuntimeMessage(message: WorkerProcessMessage, senderPid?: number): void {
     this.admission.rejectRuntimeMessage(message, senderPid);
   }
+  /**
+   * `pid`'s admitted transport. Whoever asks may pass it, lanes included, beyond the runtime, so
+   * its lanes, and an exec successor's, keep their charges until their receipts.
+   */
   transportFor(pid: number): WorkerProcessTransport | undefined {
-    return this.transport.get(pid);
+    const transport = this.transport.get(pid);
+    const lanes = (transport?.data as { filesystem?: { pid: number } } | undefined)?.filesystem;
+    if (lanes) this.options.filesystem.exposeProcess?.(lanes.pid);
+    return transport;
   }
   /** Legacy handle ABIs have no job waiter; release their empty, unshared completion metadata. */
   releaseLegacyJob(job: number): void {
