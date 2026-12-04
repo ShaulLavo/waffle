@@ -76,12 +76,21 @@ export function gitFilesystem(filesystem: Runtime["filesystem"]): GitFilesystem 
     if (found.kind !== "dir") throw new GitFilesystemError("ENOTDIR", path);
     return found;
   };
-  const stat = async (path: string): Promise<GitStat> => {
-    const found = await entry(path);
-    const bytes = found.kind === "file" ? await filesystem.readFile(path) : undefined;
+  type Found = NonNullable<Awaited<ReturnType<typeof filesystem.stat>>>;
+  /**
+   * What `stat` and `lstat` report for an entry: metadata only, as a native stat is, so checking
+   * a pack or an index entry reads no file bytes.
+   */
+  const describe = (found: Found): GitStat => {
+    const link = found.kind === "symlink";
+    let mode = 0o040755;
+    let size = 0;
+    if (found.kind === "file") [mode, size] = [0o100644, found.size];
+    // A link's size is its target's length, as POSIX `lstat` reports it.
+    if (link) [mode, size] = [0o120000, new TextEncoder().encode(found.target ?? "").byteLength];
     return {
-      mode: found.kind === "file" ? 0o100644 : 0o040755,
-      size: bytes?.byteLength ?? 0,
+      mode,
+      size,
       ino: found.ino,
       mtimeMs: found.mtime,
       ctimeMs: found.ctime,
@@ -90,15 +99,39 @@ export function gitFilesystem(filesystem: Runtime["filesystem"]): GitFilesystem 
       dev: 0,
       isFile: () => found.kind === "file",
       isDirectory: () => found.kind === "dir",
-      isSymbolicLink: () => false,
+      isSymbolicLink: () => link,
     };
+  };
+  const found = async (path: string) => {
+    const result = await filesystem.stat(gitPath(path), { follow: false });
+    if (!result) throw new GitFilesystemError("ENOENT", path);
+    return result;
+  };
+  /**
+   * The file POSIX `open` reads at `path`: a symbolic link is followed, and a dangling one is
+   * ENOENT, so a linked ref file such as `CHERRY_PICK_HEAD` reads as native Git reads it.
+   */
+  const readable = async (path: string) => {
+    const found = await filesystem.lookup(gitPath(path));
+    if (!found) throw new GitFilesystemError("ENOENT", path);
+    const file = found.kind === "symlink" ? await realpath(filesystem, path) : path;
+    const target = file === path ? found : await entry(file);
+    if (target.kind !== "file") throw new GitFilesystemError("EISDIR", path);
+    return file;
+  };
+  /** POSIX `lstat`: a symbolic link is described itself. */
+  const lstat = async (path: string) => describe(await found(path));
+  /** POSIX `stat`: a symbolic link is followed, and a dangling one is ENOENT. */
+  const stat = async (path: string): Promise<GitStat> => {
+    const result = await found(path);
+    if (result.kind !== "symlink") return describe(result);
+    return describe(await found(await realpath(filesystem, path)));
   };
   return {
     promises: {
       async readFile(path, encoding) {
-        const found = await entry(path);
-        if (found.kind !== "file") throw new GitFilesystemError("EISDIR", path);
-        const bytes = await filesystem.readFile(path);
+        const file = await readable(path);
+        const bytes = await filesystem.readFile(file);
         if (!bytes) throw new GitFilesystemError("ENOENT", path);
         const format = typeof encoding === "string" ? encoding : encoding?.encoding;
         return format ? new TextDecoder().decode(bytes) : bytes;
@@ -121,9 +154,12 @@ export function gitFilesystem(filesystem: Runtime["filesystem"]): GitFilesystem 
         await directory(to.slice(0, to.lastIndexOf("/")) || "/");
         await filesystem.move(from, gitPath(to));
       },
+      // POSIX `unlink` removes a symbolic link itself, never its target.
       async unlink(path) {
-        const found = await entry(path);
-        if (found.kind !== "file") throw new GitFilesystemError("EISDIR", path);
+        const found = await filesystem.lookup(gitPath(path));
+        if (!found) throw new GitFilesystemError("ENOENT", path);
+        if (found.kind !== "file" && found.kind !== "symlink")
+          throw new GitFilesystemError("EISDIR", path);
         await filesystem.remove(path);
       },
       async readdir(path) {
@@ -143,9 +179,13 @@ export function gitFilesystem(filesystem: Runtime["filesystem"]): GitFilesystem 
         await filesystem.remove(path);
       },
       stat,
-      lstat: stat,
+      lstat,
+      // POSIX `readlink`: a symbolic link's target, as the kernel stores it.
       async readlink(path) {
-        throw new GitFilesystemError("ENOTSUP", path);
+        const found = await filesystem.lookup(gitPath(path));
+        if (!found) throw new GitFilesystemError("ENOENT", path);
+        if (found.kind !== "symlink") throw new GitFilesystemError("EINVAL", path);
+        return found.target;
       },
       async symlink(_target, path) {
         throw new GitFilesystemError("ENOTSUP", path);

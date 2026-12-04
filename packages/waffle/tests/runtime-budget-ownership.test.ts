@@ -60,6 +60,348 @@ test("a failed filesystem stop keeps the runtime's charges and the page guard", 
   `);
 });
 
+for (const { stopFailures, fenceFails } of [
+  { stopFailures: 1, fenceFails: false },
+  { stopFailures: 4, fenceFails: false },
+  { stopFailures: 1, fenceFails: true },
+  { stopFailures: 3, fenceFails: true },
+]) {
+  const fence = fenceFails ? "a rejected controller fence" : "a working controller fence";
+  test(`runtime retries ${stopFailures} failed owner stops with ${fence}`, () => {
+    const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+    runScript(`
+    import assert from "node:assert/strict";
+    import {createRuntime} from ${url("../runtime.ts")};
+    import {createWorkerProcessTransport,workerProcessState} from ${url("../proc/worker-client.ts")};
+    import {readOutcome} from ${url("../proc/outcome.ts")};
+    import {BrowserProcessBroker} from ${url("../browser/process-broker.ts")};
+    const failures=Array.from({length:${stopFailures}},(_,index)=>new Error("owner stop "+(index+1)));
+    const fenceFailure=new Error("controller fence failed");
+    const events=[];
+    const diagnostics=[];
+    let attempts=0;
+    let worker;
+    const runtime=createRuntime({
+      processHost:(options)=>new BrowserProcessBroker({...options,onError:(error)=>diagnostics.push(error)}),
+      workers:{processOwner:()=>{
+        worker=new Worker(new URL(${url("../browser/process-owner-worker.ts")}));
+        worker.terminate=()=>{
+          attempts++;
+          if(attempts<=failures.length)throw failures[attempts-1];
+          Worker.prototype.terminate.call(worker);
+        };
+        return worker;
+      }},
+    });
+    try {
+      await runtime.filesystem.ready();
+      const service=await runtime.processes();
+      const root=createWorkerProcessTransport({identity:runtime.identities.buffer});
+      root.data={filesystem:runtime.filesystem.createIdentity()};
+      await service.adoptRuntimeRoot(root,{
+        memory:[],
+        revoke(){events.push("revoke")},
+        quiesce(){events.push("fence");if(${fenceFails})throw fenceFailure},
+        stop(){events.push("stop")},
+      });
+      service.processOwner(root.pid);
+      const lanes=()=>runtime.sharedMemory.snapshot().holders.filter((holder)=>holder.label==="filesystem-root");
+      const before=lanes();
+      assert.ok(before.length>0);
+      runtime.onDispose(()=>events.push("hook"));
+      let disposal=runtime.dispose();
+      assert.equal(runtime.dispose(),disposal);
+      await disposal.catch(()=>{});
+      assert.equal(attempts,2);
+      for (;;) {
+        const reported=await disposal.catch((error)=>error);
+        assert.equal(readOutcome(workerProcessState(root).signals.outcome)?.code,9);
+        if (${fenceFails}) {
+          assert.equal(reported,fenceFailure);
+        } else if (attempts<=failures.length) {
+          assert.ok(reported?.errors?.includes(failures[attempts-1]));
+        } else {
+          assert.equal(reported,undefined);
+        }
+        if (attempts>failures.length) break;
+        assert.deepEqual(lanes(),before);
+        assert.throws(()=>createRuntime(),/live page runtime/);
+        const completedAttempts=attempts;
+        const retry=runtime.dispose();
+        assert.notEqual(retry,disposal);
+        assert.equal(runtime.dispose(),retry);
+        disposal=retry;
+        await disposal.catch(()=>{});
+        assert.equal(attempts,completedAttempts+1);
+      }
+      assert.equal(attempts,failures.length+1);
+      for(const failure of failures) assert.ok(diagnostics.includes(failure));
+      if (${fenceFails}) {
+        assert.deepEqual(events,["revoke","fence"]);
+        assert.deepEqual(lanes(),before);
+        assert.throws(()=>createRuntime(),/live page runtime/);
+      } else {
+        assert.deepEqual(events,["revoke","fence","stop","hook"]);
+        assert.ok(lanes().length<before.length);
+        assert.ok(lanes().every((holder)=>holder.state==="awaiting-collection"));
+        await createRuntime().dispose();
+      }
+      assert.equal(runtime.dispose(),disposal);
+    } finally {
+      if(worker) Worker.prototype.terminate.call(worker);
+    }
+    process.exit(0);
+  `);
+  });
+}
+
+for (const [kind, ending] of [
+  ["adopted", "fault"],
+  ["adopted", "disposal"],
+  ["command", "fault"],
+  ["command", "disposal"],
+] as const) {
+  test(`the owner keeps its ${kind} root backing charged through failed ${ending}`, () => {
+    const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+    runScript(`
+    import assert from "node:assert/strict";
+    import {createRuntime} from ${url("../runtime.ts")};
+    import {BrowserProcessBroker} from ${url("../browser/process-broker.ts")};
+    import {declareSharedMemoryPlatform,bytes} from ${url("../memory/index.ts")};
+    import {allocateSharedControl} from ${url("../memory/control.ts")};
+    import {createWorkerProcessTransport} from ${url("../proc/worker-client.ts")};
+    import {commandTransferBytes} from ${url("../proc/command-transfer.ts")};
+    import {collectGarbage} from ${url("./collect-garbage.ts")};
+    const worker=new Worker(new URL(${url("./fixtures/owner-probe-worker.ts")}));
+    const {port1,port2}=new MessageChannel();
+    const mapped=Promise.withResolvers();
+    const accessed=Promise.withResolvers();
+    port1.onmessage=({data})=>{
+      if(data==="mapped")mapped.resolve();
+      else accessed.resolve(data);
+    };
+    worker.postMessage({type:"observe-registration",port:port2},[port2]);
+    let attempts=0;
+    worker.terminate=()=>{
+      if(++attempts<=2)throw new Error("owner still running");
+      Worker.prototype.terminate.call(worker);
+    };
+    let broker;
+    const platform=declareSharedMemoryPlatform({kind:"bounded",budgetBytes:bytes(1024**3),counts:{fixedBuffer:true,sharedMemory:true,privateMemory:true}});
+    const runtime=createRuntime({
+      sharedMemory:platform,
+      processHost:(options)=>(broker=new BrowserProcessBroker({...options,onError(){}})),
+      workers:{processOwner:()=>worker},
+    });
+    try {
+      await runtime.filesystem.ready();
+      const service=await runtime.processes();
+      const ledger=globalThis[Symbol.for("waffle.shared-memory.ledger")];
+      const values=Reflect.get(ledger,"values");
+      const holders=Reflect.get(ledger,"holders");
+      async function register() {
+        const root=createWorkerProcessTransport({identity:runtime.identities.buffer});
+        const filesystem=runtime.filesystem.createIdentity();
+        root.data={filesystem};
+        const backing={directory:root.directory};
+        if ("${kind}"==="command") {
+          root.commandTransfer=allocateSharedControl(commandTransferBytes(root.directory));
+          await broker.ready();
+          await broker.adoptCommandRoot(root,{memory:[],filesystem,stop(){}},"byte-backed");
+          // This request starts the command owner without launching another image.
+          await assert.rejects(broker.commandSpawn(root,{}));
+          backing.transfer=root.commandTransfer;
+        } else {
+          await service.adoptRuntimeRoot(root,{memory:[]});
+          backing.lane=service.processOwner(root.pid).lane;
+        }
+        backing.registry=root.data.pipeRegistry.buffer;
+        return Object.entries(backing).map(([name,buffer])=>({
+          name,id:values.get(buffer).id,charge:values.get(buffer).chargedBytes,length:buffer.byteLength,
+        }));
+      }
+      const backing=await register();
+      await mapped.promise;
+      if ("${ending}"==="fault") {
+        port1.postMessage("fault");
+        await broker.processFaultSettled();
+      } else {
+        await assert.rejects(runtime.dispose(),(error)=>error.errors.some((cause)=>cause.message==="owner still running"));
+      }
+      assert.equal(attempts,2);
+      await collectGarbage();
+      port1.postMessage("read");
+      const access=await accessed.promise;
+      for (const {name,id,charge,length} of backing) {
+        assert.equal(access[name],name==="lane"?42:length,name+" still mapped by the owner");
+        assert.equal(holders.get(id)?.chargedBytes,charge,name+" stays charged");
+      }
+      assert.throws(()=>createRuntime(),/live page runtime/);
+
+      await runtime.dispose();
+      assert.equal(attempts,3);
+      const collected=()=>backing.every(({id})=>!holders.has(id));
+      assert.ok(await collectGarbage(collected),backing.filter(({id})=>holders.has(id)).map(({name})=>name).join(", "));
+      await createRuntime().dispose();
+    } finally {
+      port1.close();
+      Worker.prototype.terminate.call(worker);
+      await runtime.dispose().catch(()=>{});
+    }
+    `);
+  }, 30_000);
+}
+
+for (const [source, ending] of [
+  ["command", "fault"],
+  ["command", "disposal"],
+  ["image port", "fault"],
+  ["image port", "disposal"],
+] as const) {
+  test(`an accepted ${source} spawn keeps its backing charged through failed ${ending}`, () => {
+    const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+    runScript(`
+    import assert from "node:assert/strict";
+    import {createRuntime} from ${url("../runtime.ts")};
+    import {BrowserProcessBroker} from ${url("../browser/process-broker.ts")};
+    import {declareSharedMemoryPlatform,bytes} from ${url("../memory/index.ts")};
+    import {allocateSharedControl} from ${url("../memory/control.ts")};
+    import {createWorkerProcessTransport} from ${url("../proc/worker-client.ts")};
+    import {OwnerRequestLane} from ${url("../proc/owner/lane.ts")};
+    import {collectGarbage} from ${url("./collect-garbage.ts")};
+    import {wasiCat} from ${url("./fixtures/wasi-cat.ts")};
+    import {defineProgramPackage,installPrograms} from ${url("../programs/index.ts")};
+    const worker=new Worker(new URL(${url("./fixtures/owner-probe-worker.ts")}));
+    const {port1,port2}=new MessageChannel();
+    const prepared=Promise.withResolvers();
+    const accessed=Promise.withResolvers();
+    port1.onmessage=({data})=>{
+      if(data==="prepared")prepared.resolve();
+      else accessed.resolve(data);
+    };
+    worker.postMessage({type:"observe-spawn",port:port2},[port2]);
+    let attempts=0;
+    worker.terminate=()=>{
+      if(++attempts<=2)throw new Error("owner still running");
+      Worker.prototype.terminate.call(worker);
+    };
+    const nativeSend=worker.postMessage.bind(worker);
+    const backing=[];
+    worker.postMessage=(message, options)=>{
+      if(message.type==="spawn") {
+        identify("ring",message.request.resources[0].endpoint.buffer);
+        identify("cell",message.request.cells[0]);
+      }
+      return nativeSend(message,options);
+    };
+    let broker;
+    const platform=declareSharedMemoryPlatform({kind:"bounded",budgetBytes:bytes(1024**3),counts:{fixedBuffer:true,sharedMemory:true,privateMemory:true}});
+    const runtime=createRuntime({
+      sharedMemory:platform,
+      processHost:(options)=>(broker=new BrowserProcessBroker({...options,onError(){}})),
+      workers:{processOwner:()=>worker},
+    });
+    const ledger=globalThis[Symbol.for("waffle.shared-memory.ledger")];
+    const values=Reflect.get(ledger,"values");
+    const holders=Reflect.get(ledger,"holders");
+    function identify(name,buffer) {
+      const {id,chargedBytes}=values.get(buffer);
+      backing.push({name,id,chargedBytes,length:buffer.byteLength});
+    }
+    async function postFromPageImage(service) {
+      const root=createWorkerProcessTransport({identity:runtime.identities.buffer});
+      root.data={filesystem:runtime.filesystem.createIdentity()};
+      await service.adoptRuntimeRoot(root,{memory:[]});
+      const owner=service.processOwner(root.pid);
+      const probe=allocateSharedControl(256);
+      identify("probe",probe);
+      const id=new OwnerRequestLane(owner.lane).publish();
+      owner.port.postMessage({id,request:{
+        executable:"/bin/cat",argv:[],env:{},cwd:"/",job:-1,fds:[],bindings:[],resources:[],cells:[],worker:{probe},
+      }});
+    }
+    try {
+      await runtime.filesystem.ready();
+      await installPrograms(runtime,[defineProgramPackage({name:"cat",programs:[{path:"/bin/cat",source:async()=>wasiCat()}]})]);
+      const service=await runtime.processes();
+      const command="${source}"==="command"
+        ? runtime.run("/bin/cat",[],{stdin:new Uint8Array([42])}).catch((error)=>error)
+        : undefined;
+      if(!command)await postFromPageImage(service);
+      await prepared.promise;
+      if ("${ending}"==="fault") {
+        port1.postMessage("fault");
+        await broker.processFaultSettled();
+      } else {
+        await assert.rejects(runtime.dispose());
+      }
+      await command;
+      assert.equal(attempts,2);
+      await collectGarbage();
+      port1.postMessage("read");
+      const access=await accessed.promise;
+      assert.equal(backing.length,command?2:1);
+      for (const {name,id,chargedBytes,length} of backing) {
+        assert.equal(access[name],length,name+" still mapped by the owner");
+        assert.equal(holders.get(id)?.chargedBytes,chargedBytes,name+" stays charged");
+      }
+      port1.postMessage("release");
+      assert.ok(await collectGarbage(()=>backing.every(({id})=>!holders.has(id))));
+      await runtime.dispose();
+      assert.equal(attempts,3);
+    } finally {
+      port1.close();
+      Worker.prototype.terminate.call(worker);
+      await runtime.dispose().catch(()=>{});
+    }
+    `);
+  }, 30_000);
+}
+
+test("a launched child's pipe and lifetime aliases inherit the page's charges", () => {
+  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+  runScript(`
+    import assert from "node:assert/strict";
+    import {createRuntime} from ${url("../runtime.ts")};
+    import {declareSharedMemoryPlatform,bytes} from ${url("../memory/index.ts")};
+    import {defineProgramPackage,installPrograms} from ${url("../programs/index.ts")};
+    import {wasiCat} from ${url("./fixtures/wasi-cat.ts")};
+    const worker=new Worker(new URL(${url("../browser/process-owner-worker.ts")}));
+    const nativeSend=worker.postMessage.bind(worker);
+    let before;
+    worker.postMessage=(message, options)=>{
+      if(message.type==="spawn") before=chargeIds(message.request.resources[0].endpoint.buffer,message.request.cells[0]);
+      return nativeSend(message,options);
+    };
+    const platform=declareSharedMemoryPlatform({kind:"bounded",budgetBytes:bytes(8*1024**3),counts:{fixedBuffer:true,sharedMemory:true,privateMemory:true}});
+    const runtime=createRuntime({workers:{processOwner:()=>worker},sharedMemory:platform});
+    const values=Reflect.get(globalThis[Symbol.for("waffle.shared-memory.ledger")],"values");
+    function chargeIds(ring,cell) {
+      return [values.get(ring)?.id,values.get(cell)?.id];
+    }
+    let forwarded;
+    try {
+      await runtime.filesystem.ready();
+      const cat=defineProgramPackage({name:"cat",programs:[{path:"/bin/cat",source:async()=>wasiCat()}]});
+      await installPrograms(runtime,[cat],{launcher:(context,service)=>{
+        const {endpoint}=service.transportFor(context.pid).resources[0];
+        forwarded=chargeIds(endpoint.buffer,endpoint.lifetime);
+        return service.launchWorker(context,{
+          worker:new URL(${url("../browser/preview1-worker.ts")}),
+          request:{module:context.module,args:context.request.argv,env:context.request.env},
+        });
+      }});
+      await runtime.filesystem.writeFile("/probe","hello");
+      const command=await runtime.run("/bin/cat",["/probe"],{stdin:new Uint8Array([42])});
+      assert.equal(command.exit.status,0);
+      assert.ok(before.every(Number.isSafeInteger));
+      assert.deepEqual(forwarded,before);
+    } finally {
+      await runtime.dispose();
+    }
+  `);
+}, 30_000);
+
 test("a startup observer that throws after the filesystem Worker exists stops that Worker", () => {
   const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
   runScript(`
@@ -205,6 +547,244 @@ test("repeated runtime.run commands return their filesystem lanes with finalizat
   `);
 });
 
+/**
+ * Every way the process service, or a record that names a process directory, leaves the
+ * runtime. Each one latches before the hand-out, and the command roots' buffers then stay
+ * charged until their receipts.
+ */
+const handOuts = {
+  // runtime.run reaches the process layer only through the private command-owner channel.
+  none: { runtime: "", setup: "", install: "", program: "" },
+  processes: { runtime: "", setup: "await runtime.processes();", install: "", program: "" },
+  registerAdapter: {
+    runtime: "",
+    setup: `runtime.registerAdapter("embedder",()=>{throw new Error("unused")});`,
+    install: "",
+    program: "",
+  },
+  registerHostAdapter: {
+    runtime: "",
+    setup: `runtime.registerHostAdapter("embedder",()=>{throw new Error("unused")});`,
+    install: "",
+    program: "",
+  },
+  installProgramsLauncher: { runtime: "", setup: "", install: ",{launcher}", program: "" },
+  // A getter that names the custom launcher only on its first read.
+  installProgramsLauncherGetter: {
+    runtime: "",
+    setup: "",
+    install: ",{get launcher(){return launcherReads++<1?launcher:undefined}}",
+    program: "",
+  },
+  programLaunchHook: {
+    runtime: "",
+    setup: "",
+    install: "",
+    program: ",launch:(context,service,fallback)=>fallback(context,service)",
+  },
+  processHost: {
+    runtime: "processHost:(options)=>new BrowserProcessBroker(options),",
+    setup: "",
+    install: "",
+    program: "",
+  },
+  // Embedder Workers that record what the runtime posts them, then run the stock script.
+  preview1Worker: {
+    runtime: `workers:{preview1:()=>new Worker(preview1Url,{type:"module"})},`,
+    setup: "",
+    install: "",
+    program: "",
+  },
+  processOwnerWorker: {
+    runtime: `workers:{processOwner:()=>new Worker(ownerUrl,{type:"module"})},`,
+    setup: "",
+    install: "",
+    program: "",
+  },
+} as const;
+
+/** Script prelude: a page ledger without finalization, a runtime, and an installed cat. */
+function commandRootScript(handOut: keyof typeof handOuts, body: string): string {
+  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+  const { runtime, setup, install, program } = handOuts[handOut];
+  return `
+    import assert from "node:assert/strict";
+    const {SharedMemoryLedger,declareSharedMemoryPlatform,bytes}=await import(${url("../memory/reservations.ts")});
+    const platform=declareSharedMemoryPlatform({kind:"bounded",budgetBytes:bytes(64*1024**3),counts:{fixedBuffer:true,sharedMemory:true,privateMemory:true}});
+    globalThis[Symbol.for("waffle.shared-memory.ledger")]=new SharedMemoryLedger(platform,undefined,()=>({register(){}}));
+    const {createRuntime}=await import(${url("../runtime.ts")});
+    const {commandOwners}=await import(${url("../browser/command-owner.ts")});
+    const {BrowserProcessBroker}=await import(${url("../browser/process-broker.ts")});
+    const preview1Url=new URL(${url("../browser/preview1-worker.ts")});
+    const ownerUrl=new URL(${url("../browser/process-owner-worker.ts")});
+    const runtime=createRuntime({${runtime}sharedMemory:platform});
+    const {defineProgramPackage,installPrograms}=await import(${url("../programs/index.ts")});
+    const {wasiCat}=await import(${url("./fixtures/wasi-cat.ts")});
+    // An embedder's own launcher receives the process service with each launch.
+    const launcher=(context,processes)=>processes.launchWorker(context,{
+      worker:${url("../browser/preview1-worker.ts")},
+      request:{module:context.module,args:context.request.argv,env:context.request.env,interruptible:context.interruptible},
+    });
+    let launcherReads=0;
+    await installPrograms(runtime,[defineProgramPackage({name:"cat",programs:[{path:"/usr/bin/cat",source:async()=>wasiCat()${program}}]})]${install});
+    await runtime.filesystem.writeFile("/hello","hello");
+    ${setup}
+    // Each root's process directory is the run's one control buffer over a megabyte, beside
+    // the root's pipe registry.
+    const directories=()=>runtime.sharedMemory.snapshot().holders.filter((holder)=>holder.label==="pipe-registry"||(holder.label==="control"&&Number(holder.declaredBytes)>1024**2)).length;
+    const broker=(await commandOwners.get(runtime)()).broker;
+    const owner=Reflect.get(Reflect.get(broker,"owners"),"host");
+    const handedOut=()=>!Reflect.get(broker,"options").processesPrivate?.();
+    // The owner's root-retired reply and every image's stop arrive in turns of their own.
+    const settled=async()=>{
+      while (Reflect.get(owner,"releasing").size||Reflect.get(owner,"guestLanes").size) await new Promise((resolve)=>setTimeout(resolve,5));
+      await runtime.filesystem.drain();
+      for (let turn=0;turn<20;turn++) await new Promise((resolve)=>setTimeout(resolve,0));
+    };
+    ${body}
+    await runtime.dispose();
+  `;
+}
+
+for (const handOut of Object.keys(handOuts) as (keyof typeof handOuts)[])
+  test(`repeated runtime.run commands ${handOut === "none" ? "return" : "keep"} their roots' process directories ${handOut === "none" ? "with finalization withheld" : `once ${handOut} handed out the process service`}`, () => {
+    runScript(
+      commandRootScript(
+        handOut,
+        `
+        const before=directories();
+        for (let cycle=0;cycle<4;cycle++) {
+          assert.deepEqual((await runtime.run("/usr/bin/cat",["/hello"])).exit,{kind:"exited",code:0,status:0});
+          await settled();
+        }
+        assert.equal(handedOut(),${handOut !== "none"});
+        assert.equal(directories(),before+${handOut === "none" ? 0 : 8});
+      `,
+      ),
+    );
+  }, 30_000);
+
+for (const midRun of [false, true])
+  test(`live command roots ${midRun ? "keep their directories once the process service is handed out mid-run" : "return their directories when nothing hands out the process service"}`, () => {
+    runScript(
+      commandRootScript(
+        "none",
+        `
+        const values=Reflect.get(globalThis[Symbol.for("waffle.shared-memory.ledger")],"values");
+        const before=directories();
+        // A cat of an open stdin stays live until its input closes; its echo proves it runs.
+        const live=()=>{
+          let input,echoed;
+          const echo=new Promise((resolve)=>{echoed=resolve});
+          const stdin=new ReadableStream({start(controller){input=controller}});
+          const command=runtime.spawn("/usr/bin/cat",["/dev/stdin"],{stdin,stdout:{onChunk:()=>{echoed()}}});
+          input.enqueue(new TextEncoder().encode("x"));
+          return {input,command,echo};
+        };
+        const first=live();
+        await first.echo;
+        ${midRun ? "await runtime.processes();" : ""}
+        // A root adopted after the hand-out is exposed at adoption.
+        const second=live();
+        await second.echo;
+        const roots=Reflect.get(broker,"commands").roots();
+        assert.equal(roots.length,2);
+        for (const root of roots) {
+          assert.equal(values.get(root.directory)?.exposed,${midRun});
+          assert.equal(values.get(root.commandTransfer)?.exposed,${midRun});
+        }
+        for (const {input,command} of [first,second]) {
+          input.close();
+          assert.deepEqual((await command.result).exit,{kind:"exited",code:0,status:0});
+        }
+        await settled();
+        assert.equal(handedOut(),${midRun});
+        assert.equal(directories(),before+${midRun ? 4 : 0});
+      `,
+      ),
+    );
+  }, 30_000);
+
+test("a command killed right after adoption keeps its root's buffers until the command settles", () => {
+  runScript(
+    commandRootScript(
+      "none",
+      `
+      const values=Reflect.get(globalThis[Symbol.for("waffle.shared-memory.ledger")],"values");
+      const prototype=Object.getPrototypeOf(broker);
+      const adopt=prototype.adoptCommandRoot;
+      const retire=prototype.retireCommandRoot;
+      let command, retiredState;
+      // Killed once adopted, before its first spawn: the process owner never starts.
+      prototype.adoptCommandRoot=async function(...args){
+        await adopt.apply(this,args);
+        void command.kill();
+      };
+      // run-command still holds the root after its retirement: give a refund every turn to land.
+      prototype.retireCommandRoot=async function(root){
+        await retire.call(this,root);
+        for (let turn=0;turn<20;turn++) await new Promise((resolve)=>setTimeout(resolve,0));
+        retiredState=values.get(root.directory)?.state;
+      };
+      const before=directories();
+      command=runtime.spawn("/usr/bin/cat",["/hello"]);
+      assert.equal((await command.result).exit,null);
+      assert.equal(Reflect.get(owner,"worker"),undefined);
+      assert.equal(retiredState,"live");
+      // Once the command settled, its root's buffers return.
+      await settled();
+      assert.equal(directories(),before);
+    `,
+    ),
+  );
+}, 30_000);
+
+test("a processHost assigned after createRuntime never receives the runtime's roots", () => {
+  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+  runScript(`
+    import assert from "node:assert/strict";
+    const {createRuntime}=await import(${url("../runtime.ts")});
+    const {BrowserProcessBroker}=await import(${url("../browser/process-broker.ts")});
+    const {defineProgramPackage,installPrograms}=await import(${url("../programs/index.ts")});
+    const {wasiCat}=await import(${url("./fixtures/wasi-cat.ts")});
+    const options={};
+    const runtime=createRuntime(options);
+    // The latch read the options at creation; a host added later would see the roots unlatched.
+    let injected=0;
+    options.processHost=(host)=>{injected++;return new BrowserProcessBroker(host)};
+    await installPrograms(runtime,[defineProgramPackage({name:"cat",programs:[{path:"/usr/bin/cat",source:async()=>wasiCat()}]})]);
+    await runtime.filesystem.writeFile("/hello","hello");
+    assert.deepEqual((await runtime.run("/usr/bin/cat",["/hello"])).exit,{kind:"exited",code:0,status:0});
+    assert.equal(injected,0);
+    await runtime.dispose();
+  `);
+});
+
+for (const latched of [false, true])
+  test(`a retired root's buffers ${latched ? "stay charged when the service is handed out before the owner's receipt" : "return when the owner's receipt arrives late"}`, () => {
+    runScript(
+      commandRootScript(
+        "none",
+        `
+        // Hold the owner's root-retired receipts until the root has left the runtime's roots.
+        const settle=Reflect.get(owner,"settleRelease");
+        const held=[];
+        owner.settleRelease=(key,dropped)=>{held.push(()=>settle.call(owner,key,dropped))};
+        const before=directories();
+        assert.deepEqual((await runtime.run("/usr/bin/cat",["/hello"])).exit,{kind:"exited",code:0,status:0});
+        while (!held.length) await new Promise((resolve)=>setTimeout(resolve,5));
+        assert.deepEqual(Reflect.get(broker,"commands").roots(),[]);
+        ${latched ? "await runtime.processes();" : ""}
+        owner.settleRelease=settle;
+        for (const release of held) release();
+        await settled();
+        assert.equal(handedOut(),${latched});
+        assert.equal(directories(),before+${latched ? 2 : 0});
+      `,
+      ),
+    );
+  }, 30_000);
+
 for (const handle of ["transportFor", "networkPathScope", "launchWorker"] as const)
   test(`a lane the process service's ${handle} handed out keeps its charge after the run`, () => {
     const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
@@ -216,7 +796,7 @@ for (const handle of ["transportFor", "networkPathScope", "launchWorker"] as con
       globalThis[Symbol.for("waffle.shared-memory.ledger")]=ledger;
       const {createRuntime}=await import(${url("../runtime.ts")});
       const {commandOwners}=await import(${url("../browser/command-owner.ts")});
-      let service, supervisor;
+      let service, supervisor, commandBroker;
       const kept=[];
       const take={
         transportFor:(pid)=>service.transportFor(pid)?.data.filesystem.sab,
@@ -229,7 +809,7 @@ for (const handle of ["transportFor", "networkPathScope", "launchWorker"] as con
           worker:${url("../browser/preview1-worker.ts")},
           request:{module:context.module,args:context.request.argv,env:context.request.env,interruptible:context.interruptible},
         });
-        kept.push(commandOwners.get(service).broker.transportFor(context.pid).data.filesystem.sab);
+        kept.push(commandBroker.transportFor(context.pid).data.filesystem.sab);
         return handle;
       };
       const runtime=createRuntime({
@@ -242,6 +822,7 @@ for (const handle of ["transportFor", "networkPathScope", "launchWorker"] as con
         },
       });
       service=await runtime.processes();
+      commandBroker=(await commandOwners.get(runtime)()).broker;
       supervisor=await service.ready();
       const {defineProgramPackage,installPrograms}=await import(${url("../programs/index.ts")});
       const {wasiCat}=await import(${url("./fixtures/wasi-cat.ts")});
@@ -250,7 +831,7 @@ for (const handle of ["transportFor", "networkPathScope", "launchWorker"] as con
       await runtime.filesystem.writeFile("/hello","hello");
       assert.deepEqual((await runtime.run("/usr/bin/cat",["/hello"])).exit,{kind:"exited",code:0,status:0});
       // Every image's stop and owner drop settled, and so did the kernel's releases.
-      const owner=Reflect.get(Reflect.get(commandOwners.get(service).broker,"owners"),"host");
+      const owner=Reflect.get(Reflect.get(commandBroker,"owners"),"host");
       while (Reflect.get(owner,"guestLanes").size) await new Promise((resolve)=>setTimeout(resolve,5));
       await runtime.filesystem.drain();
       // The lanes left the runtime: only their receipts return them.
@@ -277,11 +858,12 @@ test("an embedder launch that throws keeps the lane it was handed", () => {
       sharedMemory:platform,
       processHost:(options)=>new BrowserProcessBroker({...options,onError:(error)=>errors.push(error)}),
     });
-    const service=await runtime.processes();
+    await runtime.processes();
+    const commandBroker=(await commandOwners.get(runtime)()).broker;
     let lane;
     // The embedder may already have passed the lanes on when its launch fails.
     const launcher=(context,processes)=>{
-      lane=commandOwners.get(service).broker.transportFor(context.pid).data.filesystem.sab;
+      lane=commandBroker.transportFor(context.pid).data.filesystem.sab;
       return processes.launchWorker(context,{
         worker:()=>{throw new Error("no Worker")},
         request:{module:context.module,args:context.request.argv,env:context.request.env},
@@ -348,12 +930,13 @@ test("a command root whose adoption fails after admission keeps its lane while i
       throw new Error("owner refused the root");
     };
     const runtime=createRuntime({sharedMemory:platform});
-    const service=await runtime.processes();
+    await runtime.processes();
+    const commandBroker=(await commandOwners.get(runtime)()).broker;
     await assert.rejects(runtime.run("/usr/bin/true",[]),/owner refused the root/);
     await runtime.filesystem.drain();
     for (let turn=0;turn<20;turn++) await new Promise((resolve)=>setTimeout(resolve,0));
     // The partial adoption left the root's transport, lane included, where transportFor serves it.
-    const lane=commandOwners.get(service).broker.transportFor(root)?.data.filesystem.sab;
+    const lane=commandBroker.transportFor(root)?.data.filesystem.sab;
     assert.ok(lane);
     const values=Reflect.get(ledger,"values");
     assert.equal(values.get(lane)?.state,"live");

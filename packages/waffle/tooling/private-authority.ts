@@ -46,13 +46,15 @@ const trustedModules: Readonly<Record<string, string>> = {
   "browser/gpu/lowering.ts": "Dedicated native descriptor lowering.",
   "browser/gpu/codec.ts": "Service-only schema decoder and encoder.",
   "browser/command-owner.ts":
-    "Page-only mapping from borrowed process service to its command owner.",
+    "Page-only runtime-keyed command-owner channel and trusted Preview 1 launchers.",
   "proc/start-command.ts": "Page-only lazy installed command entry.",
   "proc/command-options.ts": "Page-only validation and snapshot of host command inputs.",
   "browser/run-command.ts": "Page-only command root and I/O ownership.",
   "browser/command-input.ts": "Page-only stream and stdin relay consumer.",
   "proc/command.ts": "Trusted page-command data contract, not imported by the guest bootstrap.",
   "proc/command-runner.ts": "Page-only trusted command execution and physical task ownership.",
+  "proc/owner/backing.ts":
+    "Page and dedicated process-owner Worker only; guests import only its types.",
   "proc/owner/service.ts": "Process-owner Worker only: its turns never run guest code.",
   "proc/owner/spawn.ts": "Process-owner Worker spawn turns; guests import only its request type.",
   "proc/command-stdio.ts": "Page-only asynchronous descriptor I/O for trusted host callbacks.",

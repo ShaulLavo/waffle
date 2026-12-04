@@ -811,7 +811,7 @@ exports.isReservedEntryName = isReservedEntryName;`,
     // Waffle reads packed-refs, checks ref names and edits config with the core entry's copies,
     // so the managers entry's copies, which only its GitRefManager uses, drop out of the bundle.
     pristine: `writeRef, writeTag, writeTree };`,
-    patched: `writeRef, writeTag, writeTree, GitConfigManager, checkRefnameFormat, readLooseRef, readPackedRefs };`,
+    patched: `writeRef, writeTag, writeTree, GitConfigManager, checkRefnameFormat, readLooseRef, readPackedRefs, packIndexObjects };`,
     only: ["index.js"],
   },
   {
@@ -820,7 +820,8 @@ exports.isReservedEntryName = isReservedEntryName;`,
 exports.GitConfigManager = GitConfigManager;
 exports.checkRefnameFormat = checkRefnameFormat;
 exports.readLooseRef = readLooseRef;
-exports.readPackedRefs = readPackedRefs;`,
+exports.readPackedRefs = readPackedRefs;
+exports.packIndexObjects = packIndexObjects;`,
     only: ["index.cjs"],
   },
   {
@@ -844,13 +845,23 @@ exports.readPackedRefs = readPackedRefs;`,
   {
     // Writing a config section did not escape its subsection, so a branch named `a"b` wrote
     // `[branch "a"b"]`, which native Git cannot parse. The reader already unescapes `\x`.
+    // Every header Waffle writes goes through \`sectionHeader\`.
     pristine: `        if (subsection != null) {
           return \`[\${section} "\${subsection}"]\`
-        }`,
-    patched: `        if (subsection != null) {
-          // Waffle: escape '"' and '\\\\' in the subsection, as native Git writes it.
-          return \`[\${section} "\${subsection.replace(/["\\\\]/g, '\\\\$&')}"]\`
-        }`,
+        }
+        return \`[\${section}]\``,
+    patched: `        return sectionHeader(section, subsection)`,
+  },
+  {
+    pristine: `const lower = text => {`,
+    patched: `// Waffle: a section header as native store_create_section writes it, escaping '"' and
+// '\\\\' in the subsection.
+const sectionHeader = (section, subsection) => {
+  if (subsection == null) return \`[\${section}]\`
+  return \`[\${section} "\${subsection.replace(/["\\\\]/g, '\\\\$&')}"]\`
+};
+
+const lower = text => {`,
   },
   {
     // The config reader dropped a variable line whose value held U+2028 or U+2029, which `.`
@@ -869,7 +880,88 @@ const VARIABLE_LINE_REGEX = /^([A-Za-z][A-Za-z0-9-]*)(?:[ \\t]*=(.*))?$/s;`,
     return [name, parseValue(rawValue)]`,
     patched: `    const [name, rawValue] = matches.slice(1);
     // Waffle: a name with no '=' is valueless, which reads as boolean true, not the string.
-    return [name, rawValue === undefined ? true : parseValue(rawValue)]`,
+    // The third element says whether the value continues on the next line; see continues.
+    if (rawValue === undefined) return [name, true, null]
+    return [name, parseValue(rawValue), continues(rawValue)]`,
+  },
+  {
+    // The helpers for continued values; see the config reader's line hunk.
+    pristine: `const ESCAPED_CHARS = new Map([`,
+    patched: `// Waffle: whether a value continues past the end of this line, as native parse_value
+// reads it: the line ends in a backslash that is neither escaped nor in a comment. A backslash before
+// any other byte is an escape, so a space after the backslash ends the value. \`inQuotes\` is
+// whether the line starts inside quotes. Returns null when the value ends on this line, else
+// whether the next line starts inside quotes.
+const continues = (rawValue, inQuotes = false) => {
+  for (let i = 0; i < rawValue.length; i++) {
+    const c = rawValue[i];
+    if (c === '\\\\') {
+      if (i === rawValue.length - 1) return { inQuotes }
+      i++;
+    } else if (c === '"') {
+      inQuotes = !inQuotes;
+    } else if (!inQuotes && (c === '#' || c === ';')) {
+      return null
+    }
+  }
+  return null
+};
+
+// Waffle: whether a line, without its leading whitespace and CR, holds a variable whose value
+// continues.
+const continuedValue = text => {
+  const section = extractSectionLine(text);
+  const variable = section ? section[2] : extractVariableLine(text);
+  return variable == null ? null : variable[2]
+};
+
+// Waffle: the line at lines[index], trimmed of ASCII whitespace, joined with the lines its
+// value continues onto as written, the backslash and newline kept for the value parser, and
+// the number of lines it takes. Each line is scanned once, from the quoting the line above left.
+// A CR before the newline is dropped, as native get_next_char reads CRLF as LF. A continuation
+// at the end of the file takes one more line and ends the value, as native's reader counts a
+// line and returns a newline there.
+const logicalLine = (lines, index, first) => {
+  const parts = [first.replace(/^[\\t\\r ]+|[\\t\\r ]+$/g, '')];
+  let state = continuedValue(first.replace(/^[\\t\\r ]+/, '').replace(/\\r$/, ''));
+  while (state) {
+    const next = (lines[index + parts.length] ?? '').replace(/\\r$/, '');
+    parts.push(next);
+    state = continues(next, state.inQuotes);
+  }
+  return { text: parts.join('\\n'), count: parts.length }
+};
+
+// Waffle: native section_name_match (config.c): whether a line starting with '[' names the
+// section \`name\`, such as \`branch.side\`, in its first header, case and all. A space starts the
+// quoted subsection, in which a backslash escapes the next byte; spaces may follow its closing
+// quote. So \`[branch.side]\` and \`[branch "side" ]\` match, and \`[branch "a]b"]\` names no
+// section, since the header ends at its first unescaped \`]\`.
+const sectionNameMatch = (line, name) => {
+  const space = c => c === ' ' || c === '\\t' || c === '\\n' || c === '\\r';
+  let i = 1;
+  let j = 0;
+  let dot = false;
+  for (; i < line.length && line[i] !== ']'; i++) {
+    if (!dot && space(line[i])) {
+      dot = true;
+      if (name[j++] !== '.') break
+      for (i++; space(line[i]); i++);
+      if (line[i] !== '"') break
+      continue
+    }
+    if (line[i] === '\\\\' && dot) {
+      i++;
+    } else if (line[i] === '"' && dot) {
+      for (i++; space(line[i]); i++);
+      break
+    }
+    if (line[i] !== name[j++]) break
+  }
+  return line[i] === ']' && j === name.length
+};
+
+const ESCAPED_CHARS = new Map([`,
   },
   {
     // The symbolic-ref writer trimmed its target with `String#trim`, which strips U+2028 and
@@ -970,28 +1062,187 @@ const VARIABLE_LINE_REGEX = /^([A-Za-z][A-Za-z0-9-]*)(?:[ \\t]*=(.*))?$/s;`,
     // only Git's ASCII `isspace` around names and values. `String#trim` also hid a leading
     // UTF-8 BOM, which native skips; once the trim was ASCII-only, a BOM before the first
     // section hid that section, so the BOM is skipped explicitly. The line itself keeps it.
+    //
+    // Upstream also read every line alone, so a value ending in a backslash, such as
+    // `x = format:%H\` above `%s`, kept the backslash and the next line was read as a line of
+    // its own. Native `parse_value` reads a backslash before a newline as a continuation, inside
+    // quotes or not, but not in a comment. Such a value is one entry holding all its lines.
     pristine: `      ? text.split('\\n').map(line => {
           let name = null;
           let value = null;
 
           const trimmedLine = line.trim();`,
-    patched: `      ? text.split('\\n').map((line, index) => {
+    patched: `      ? text.split('\\n').map((line, index, lines) => {
           let name = null;
           let value = null;
 
+          // Waffle: a line the continued value above it took.
+          if (joined > 0) {
+            joined--;
+            return null
+          }
           // Waffle: skip a leading UTF-8 BOM, and trim only ASCII whitespace, as native Git does.
           const unmarked = index === 0 ? line.replace(/^\\uFEFF/, '') : line;
-          const trimmedLine = unmarked.replace(/^[\\t\\r ]+|[\\t\\r ]+$/g, '');`,
+          const logical = logicalLine(lines, index, unmarked);
+          joined = logical.count - 1;
+          line = lines.slice(index, index + logical.count).join('\\n');
+          const trimmedLine = logical.text;`,
+  },
+  {
+    pristine: `    let subsection = null;
+    this.parsedConfig = text`,
+    patched: `    let subsection = null;
+    // Waffle: how many lines after this one a continued value still holds.
+    let joined = 0;
+    this.parsedConfig = text`,
+  },
+  {
+    pristine: `        })
+      : [];`,
+    patched: `        })
+          .filter(Boolean)
+      : [];`,
   },
   {
     // The section header's comment used `.`, which stops at U+2028 and U+2029, so a header
     // such as `[checkout] # a<U+2028>b` was not a header and its variables joined the section
-    // above. Native `get_base_var` reads a header and ignores the rest of the line.
+    // above. Native `get_base_var` ends a header at its `]`, and `parse_source` then reads the
+    // rest of the line: nothing, a comment, another header, or one variable, as in
+    // `[remote "origin"] fetch = x` or `[core][user] name = x`. Upstream refused such a line as
+    // a header, so the variable was lost and the ones below it joined the section above.
     pristine: `const SECTION_LINE_REGEX =
   /^\\[([A-Za-z0-9-.]+)(?:[ \\t]+"((?:[^"\\\\]|\\\\.)*)")?\\][ \\t]*(?:[#;].*)?$/;`,
-    patched: `// Waffle: a comment runs to the end of the line, U+2028 and U+2029 included, as in native Git.
+    patched: `// Waffle: one header, which ends at \`]\`; the rest of the line follows it.
 const SECTION_LINE_REGEX =
-  /^\\[([A-Za-z0-9-.]+)(?:[ \\t]+"((?:[^"\\\\]|\\\\.)*)")?\\][ \\t]*(?:[#;].*)?$/s;`,
+  /^\\[([A-Za-z0-9-.]+)(?:[ \\t]+"((?:[^"\\\\]|\\\\.)*)")?\\][ \\t]*/;`,
+  },
+  {
+    pristine: `const extractSectionLine = line => {
+  const matches = SECTION_LINE_REGEX.exec(line);
+  if (matches != null) {
+    const [section, subsection] = matches.slice(1);
+    // Like canonical git, drop the backslash of an escaped character
+    return [section, subsection && subsection.replace(/\\\\(.)/g, '$1')]
+  }
+  return null
+};`,
+    patched: `// Waffle: every header on the line, then a comment or one variable, as native
+// parse_source reads it. The last header owns the variable. Returns [section, subsection,
+// variable].
+const extractSectionLine = line => {
+  const headers = [];
+  let rest = line;
+  for (let matches = SECTION_LINE_REGEX.exec(rest); matches != null; ) {
+    // Like canonical git, drop the backslash of an escaped character
+    headers.push([matches[1], matches[2] && matches[2].replace(/\\\\(.)/g, '$1')]);
+    rest = rest.slice(matches[0].length);
+    matches = SECTION_LINE_REGEX.exec(rest);
+  }
+  if (headers.length === 0) return null
+  const ends = /^(?:[#;]|$)/.test(rest);
+  const variable = ends ? null : extractVariableLine(rest);
+  if (!ends && variable === null) return null
+  return headers[headers.length - 1].concat([variable])
+};`,
+  },
+  {
+    pristine: `          if (isSection) {
+            ;[section, subsection] = extractedSection;
+          } else {`,
+    patched: `          if (isSection) {
+            ;[section, subsection] = extractedSection;
+            // Waffle: a variable on the header's line belongs to that section.
+            if (extractedSection[2]) [name, value] = extractedSection[2];
+          } else {`,
+  },
+  {
+    pristine: `          return { line, isSection, section, subsection, name, value, path }`,
+    // \`span\` is how many lines the entry took, past the end of the file included.
+    patched: `          const span = logical.count;
+          return { line, isSection, section, subsection, name, value, path, span }`,
+  },
+  {
+    // Removing a section dropped every entry whose own section matched. Native
+    // `repo_config_copy_or_rename_section_in_file` works by line: a line starting with `[`
+    // begins removal when `section_name_match` finds the section's name in its first header,
+    // and ends it otherwise. So `[branch "side"]` followed by `[user][user] name = x` keeps the
+    // identity, and `[user][branch "side"] remote = .` is kept with the lines below it. It reads
+    // lines as written, so a header line a continued value holds still ends or begins removal,
+    // and each kept line keeps its own line ending.
+    pristine: `  async deleteSection(section, subsection) {
+    this.parsedConfig = this.parsedConfig.filter(
+      config =>
+        !(config.section === section && config.subsection === subsection)
+    );
+  }`,
+    patched: `  async deleteSection(section, subsection) {
+    // Waffle: by line as written, each with its LF, from a line whose first header names the
+    // section to the next line starting with '['; what is left is read again.
+    const name = subsection == null ? section : \`\${section}.\${subsection}\`;
+    let removing = false;
+    const lines = this.toString().match(/[^\\n]*\\n|[^\\n]+$/g) ?? [];
+    const kept = lines.filter(line => {
+      const start = line.replace(/^[\\t\\n\\r ]+/, '');
+      if (!start.startsWith('[')) return !removing
+      removing = sectionNameMatch(start, name);
+      return !removing
+    });
+    this.parsedConfig = new GitConfig(kept.join('')).parsedConfig;
+  }`,
+  },
+  {
+    // A header line that also holds a variable is one entry, so writing that variable keeps the
+    // header, removing it leaves the header, and a new variable in its section goes below it.
+    pristine: `      if (configIndex !== -1) {
+        this.parsedConfig.splice(configIndex, 1);
+      }`,
+    patched: `      if (configIndex !== -1) {
+        // Waffle: a header line keeps its header when its variable goes.
+        const config = this.parsedConfig[configIndex];
+        if (config.isSection) {
+          this.parsedConfig[configIndex] = Object.assign({}, config, {
+            name: null,
+            value: null,
+            path: sectionPath,
+            modified: true,
+          });
+        } else {
+          this.parsedConfig.splice(configIndex, 1);
+        }
+      }`,
+  },
+  {
+    pristine: `        const sectionIndex = this.parsedConfig.findIndex(
+          config => config.path === sectionPath
+        );`,
+    patched: `        // Waffle: a header line, whether or not it also holds a variable.
+        const sectionIndex = this.parsedConfig.findIndex(
+          config =>
+            config.isSection &&
+            getPath(config.section, config.subsection, null) === sectionPath
+        );`,
+  },
+  {
+    pristine: `      .map(({ line, section, subsection, name, value, modified = false }) => {
+        if (!modified) {
+          return line
+        }
+        if (name != null && value != null) {
+          return \`\\t\${name} = \${serializeValue(value)}\`
+        }`,
+    patched: `      .map(({ line, isSection, section, subsection, name, value, modified = false }) => {
+        if (!modified) {
+          return line
+        }
+        // Waffle: a header line that also held a variable keeps its header, written as a new
+        // section is.
+        if (isSection && name != null && value != null) {
+          const header = sectionHeader(section, subsection);
+          return \`\${header}\\n\\t\${name} = \${serializeValue(value)}\`
+        }
+        if (name != null && value != null) {
+          return \`\\t\${name} = \${serializeValue(value)}\`
+        }`,
   },
   {
     // The value parser dropped a form feed or vertical tab outside quotes as whitespace, so
@@ -1000,6 +1251,15 @@ const SECTION_LINE_REGEX =
     pristine: `    if (!inQuotes && /[ \\t\\r\\v\\f]/.test(c)) {`,
     patched: `    // Waffle: Git's isspace, which excludes \\v and \\f.
     if (!inQuotes && /[ \\t\\r]/.test(c)) {`,
+  },
+  {
+    // A continued value's lines are joined with the backslash and newline kept, which the value
+    // parser drops after writing the spaces before them, as native parse_value does.
+    pristine: `    if (c === '\\\\' && ESCAPED_CHARS.has(rawValue[i + 1])) {`,
+    patched: `    // Waffle: a continuation onto the next line.
+    if (c === '\\\\' && rawValue[i + 1] === '\\n') {
+      i++;
+    } else if (c === '\\\\' && ESCAPED_CHARS.has(rawValue[i + 1])) {`,
   },
   {
     // The shallow reader kept each whole line, so a CRLF line or an uppercase ID never matched
@@ -1584,6 +1844,150 @@ async function writeWorkdirOps({ fs, dir, gitdir, ops, dirRemoved }) {
   },
 ];
 
+/**
+ * Native history walks treat a commit listed in `.git/shallow` as having no parents
+ * (`register_shallow` grafts it, `shallow.c`), and skip a pack whose index cannot be read
+ * (`open_pack_index` in `packfile.c`). Upstream's `isDescendent` compared a shallow commit's
+ * recorded parents before it stopped there, so a branch past the boundary looked merged, and
+ * its prefix lookup failed on the first unreadable index.
+ */
+const historyHunks: SourceHunk[] = [
+  {
+    pristine: `    const commit = GitCommit.from(object).parse();
+    // Are any of the parents the sought-after ancestor?
+    for (const parent of commit.parent) {`,
+    patched: `    const commit = GitCommit.from(object).parse();
+    // Waffle: a shallow commit has no parents, as native's graft says.
+    if (shallows.has(oid)) continue
+    // Are any of the parents the sought-after ancestor?
+    for (const parent of commit.parent) {`,
+    core: true,
+  },
+  {
+    pristine: `  const idx = await fs.read(filename);
+  return GitPackIndex.fromIdx({ idx, getExternalRefDelta })
+}`,
+    patched: `  // Waffle: native add_packed_git takes an index only beside a regular .pack file, so
+  // without one there is no pack (null), and open_pack_index skips a pack whose index it
+  // cannot open, whatever the error (undefined).
+  if (!(await isPackFile(fs, filename.replace(/\\.idx$/, '.pack')))) return null
+  const idx = await fs.read(filename).catch(() => null);
+  // Waffle: native load_idx. A pack whose index fails native's checks is skipped, as native
+  // skips it; a valid version 1 index, which upstream cannot parse, is refused rather than
+  // skipped, so no lookup misses the objects it lists.
+  const version = idx ? packIndexVersion(idx) : 0;
+  if (version === 0) return undefined
+  if (version === 1) {
+    const message = \`Waffle cannot read version 1 pack index \${filename}\`;
+    throw Object.assign(new Error(message), { code: 'UnsupportedPackIndex' })
+  }
+  return GitPackIndex.fromIdx({ idx, getExternalRefDelta })
+}
+
+// Waffle: whether a path is a regular file once links are followed, as native's stat checks.
+async function isPackFile(fs, path) {
+  try {
+    return (await fs._stat(path)).isFile()
+  } catch {
+    return false
+  }
+}
+
+// Waffle: native load_idx's checks on a pack index for SHA-1: 1 or 2 for an index it reads, 0
+// for one it refuses (too small, an unknown version, a decreasing fan-out table, a wrong size).
+function packIndexVersion(idx) {
+  const view = new DataView(idx.buffer, idx.byteOffset, idx.byteLength);
+  if (idx.byteLength < 4 * 256 + 40) return 0
+  const versioned = view.getUint32(0) === 0xff744f63;
+  if (versioned && view.getUint32(4) !== 2) return 0
+  const fanout = versioned ? 8 : 0;
+  let count = 0;
+  for (let byte = 0; byte < 256; byte++) {
+    const next = view.getUint32(fanout + 4 * byte);
+    if (next < count) return 0
+    count = next;
+  }
+  if (!versioned) return idx.byteLength === 4 * 256 + 40 + count * 24 ? 1 : 0
+  const least = 8 + 4 * 256 + 40 + count * 28;
+  const most = least + Math.max(count - 1, 0) * 8;
+  return idx.byteLength >= least && idx.byteLength <= most ? 2 : 0
+}
+
+// Waffle: the sorted object IDs a pack index lists, read through the command's pack index cache;
+// null when there is no regular pack beside it, so native never registers it, and undefined
+// when native refuses the index of a pack it registered.
+async function packIndexObjects(fs, cache, filename) {
+  const p = await readPackIndex({ fs: new FileSystem(fs), cache, filename });
+  return p ? p.hashes : p
+}`,
+  },
+  {
+    pristine: `    if (p.error) throw new InternalError(p.error)
+    // If the packfile DOES have the oid we're looking for...
+    if (p.offsets.has(oid)) {
+      // Derive the .pack path from the .idx path`,
+    patched: `    // Waffle: a pack whose index native refuses is skipped.
+    if (!p) continue
+    if (p.error) throw new InternalError(p.error)
+    // If the packfile DOES have the oid we're looking for...
+    if (p.offsets.has(oid)) {
+      // Derive the .pack path from the .idx path`,
+  },
+  {
+    pristine: `    if (p.error) throw new InternalError(p.error)
+    // If the packfile DOES have the oid we're looking for...
+    if (p.offsets.has(oid)) {
+      return true`,
+    patched: `    // Waffle: a pack whose index native refuses is skipped.
+    if (!p) continue
+    if (p.error) throw new InternalError(p.error)
+    // If the packfile DOES have the oid we're looking for...
+    if (p.offsets.has(oid)) {
+      return true`,
+    core: true,
+  },
+  {
+    pristine: `    if (p.error) throw new InternalError(p.error)
+    // Search through the list of oids in the packfile`,
+    patched: `    // Waffle: a pack whose index native refuses is skipped.
+    if (!p) continue
+    if (p.error) throw new InternalError(p.error)
+    // Search through the list of oids in the packfile`,
+    core: true,
+  },
+];
+
+/**
+ * Native merge-ort records the tree of a conflicted merge's result, conflict markers included,
+ * as `AUTO_MERGE`. Upstream builds that tree and drops it; the conflict error now carries it.
+ */
+const mergeStateHunks: SourceHunk[] = [
+  {
+    pristine: `    return new MergeConflictError(
+      unmergedFiles,
+      bothModified,
+      deleteByUs,
+      deleteByTheirs
+    )
+  }
+
+  return results.oid`,
+    patched: `    const error = new MergeConflictError(
+      unmergedFiles,
+      bothModified,
+      deleteByUs,
+      deleteByTheirs
+    );
+    // Waffle: the result's tree, conflict markers included, for native's AUTO_MERGE.
+    error.data.tree = results.oid;
+    return error
+  }
+
+  return results.oid`,
+    core: true,
+  },
+];
+
 const fileDirectoryHunks: SourceHunk[] = [
   {
     pristine: `  insert({ filepath, stats, oid, stage = 0 }) {`,
@@ -1993,13 +2397,50 @@ async function createExclusive(fs, directory, temporary) {
   },
 ];
 
+/**
+ * A read commit keeps its object's bytes, so `log --format` prints a subject from the bytes the
+ * walk already read, as native does from its commit buffer, instead of reading the commit again.
+ * `resolveCommit` and `_readCommit` ship in the managers entry too, so both entries get them.
+ */
+const commitBytesHunks: SourceHunk[] = [
+  {
+    pristine: `  return { commit: GitCommit.from(object), oid }
+}`,
+    patched: `  // Waffle: the object's own bytes, which the parsed commit decodes as UTF-8.
+  return { commit: GitCommit.from(object), oid, object }
+}`,
+  },
+  {
+    pristine: `  const { commit, oid: commitOid } = await resolveCommit({
+    fs,
+    cache,
+    gitdir,
+    oid,
+  });
+  const result = {
+    oid: commitOid,`,
+    patched: `  const { commit, oid: commitOid, object } = await resolveCommit({
+    fs,
+    cache,
+    gitdir,
+    oid,
+  });
+  const result = {
+    oid: commitOid,
+    // Waffle: the commit object's bytes.
+    bytes: object,`,
+  },
+];
 const hunks = rawPathHunks.concat(
   racyHunks,
+  mergeStateHunks,
   checkoutParityHunks,
   fileDirectoryHunks,
   replacingCallers,
   stashApplyHunks,
+  historyHunks,
   looseObjectHunks,
+  commitBytesHunks,
 );
 
 /** How often a hunk's pristine text appears in a file: once where it applies, else never. */

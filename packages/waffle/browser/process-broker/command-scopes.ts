@@ -91,12 +91,18 @@ export class CommandScopes {
     });
   }
 
-  delete(pid: number): void {
-    this.#roots?.delete(pid);
+  /** Whether `pid` was a live command root. */
+  delete(pid: number): boolean {
+    return this.#roots?.delete(pid) ?? false;
   }
 
   clear(): void {
     this.#roots?.clear();
+  }
+
+  /** Every live command root's own transport. */
+  roots(): WorkerProcessTransport[] {
+    return Array.from(this.#roots?.values() ?? [], (scope) => scope.root);
   }
 
   rootFor(pid: number): WorkerProcessTransport | undefined {
