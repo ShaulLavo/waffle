@@ -390,6 +390,54 @@ test("stash push resets a racily dirty file it saved", async (context) => {
   assert.equal(await git("status", "--porcelain"), " M foo\n");
 });
 
+/**
+ * A stash push that fails after its snapshot restored the index bytes must still leave the
+ * racily dirty file dirty: the restore gave the index a newer mtime, so without the smudge,
+ * status and a retried push would trust the entry's unchanged stats and miss the edit.
+ */
+for (const [name, failing] of [
+  ["the stash reflog write", (path: string) => path.endsWith("/.git/logs/refs/stash")],
+  ["an object write", (path: string) => path.includes("/.git/objects/")],
+] as const)
+  test(`a stash push that fails at ${name} keeps a racily dirty file dirty`, async (context) => {
+    const root = await fs.mkdtemp(join(tmpdir(), "waffle-git-racy-"));
+    context.after(() => fs.rm(root, { recursive: true, force: true }));
+    const clock = coarseClock(1_000_000_000_000);
+    // Every matching write fails while armed: upstream retries a failed write once.
+    let armed = false;
+    let fired = false;
+    const writeFile: GitFilesystem["promises"]["writeFile"] = async (path, ...rest) => {
+      if (armed && failing(resolve(path))) {
+        fired = true;
+        throw Object.assign(new Error(`EIO: i/o error, write '${path}'`), { code: "EIO" });
+      }
+      return clock.fs.promises.writeFile(path, ...rest);
+    };
+    const failingFs: GitFilesystem = { promises: { ...clock.fs.promises, writeFile } };
+    const git = commandOn(root, failingFs);
+    await git("init");
+    await clock.write(`${root}/foo`, "foo one\n");
+    await git("add", "foo");
+    await git("commit", "-m", "base");
+    await clock.write(`${root}/foo`, "foo two\n");
+    clock.tick();
+    armed = true;
+    const failed = await captureGit((invocation) => runGit(failingFs, invocation), {
+      argv: ["stash", "push"],
+      cwd: root,
+      env: fixture.provenance.environment,
+    });
+    armed = false;
+    assert.ok(fired, "the injected failure fired");
+    assert.notEqual(failed.status, 0);
+    assert.equal(await fs.readFile(`${root}/foo`, "utf8"), "foo two\n");
+    assert.equal(await git("status", "--porcelain"), " M foo\n");
+    await git("stash", "push");
+    assert.equal(await fs.readFile(`${root}/foo`, "utf8"), "foo one\n");
+    await git("stash", "pop");
+    assert.equal(await fs.readFile(`${root}/foo`, "utf8"), "foo two\n");
+  });
+
 test("a just-written index is read once per command, not once per file", async (context) => {
   const root = await fs.mkdtemp(join(tmpdir(), "waffle-git-racy-"));
   context.after(() => fs.rm(root, { recursive: true, force: true }));
