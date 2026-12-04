@@ -1,0 +1,94 @@
+import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
+import { appendFileSync, cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import { runGit } from "../src/git-command.ts";
+import { nodeGitFilesystem } from "../src/node-filesystem.ts";
+import { captureGit } from "./helpers/git-output.ts";
+
+const environment = {
+  PATH: process.env.PATH ?? "/usr/bin:/bin",
+  GIT_CONFIG_NOSYSTEM: "1",
+  GIT_CONFIG_GLOBAL: "/dev/null",
+  GIT_CONFIG_COUNT: "1",
+  GIT_CONFIG_KEY_0: "maintenance.auto",
+  GIT_CONFIG_VALUE_0: "false",
+  GIT_AUTHOR_NAME: "Config write",
+  GIT_AUTHOR_EMAIL: "config@example.invalid",
+  GIT_COMMITTER_NAME: "Config write",
+  GIT_COMMITTER_EMAIL: "config@example.invalid",
+  GIT_AUTHOR_DATE: "1700000000 +0000",
+  GIT_COMMITTER_DATE: "1700000000 +0000",
+};
+
+function git(dir: string, ...args: string[]) {
+  return execFileSync("git", ["-C", dir].concat(args), { env: environment, encoding: "utf8" });
+}
+
+/** `main` with one commit, branch `x`, and a remote whose `side` branch a checkout can guess. */
+function fixture(dir: string) {
+  git(dir, "init", "-q", "-b", "main");
+  git(dir, "commit", "-q", "--allow-empty", "-m", "base");
+  git(dir, "branch", "x");
+  git(dir, "config", "remote.origin.url", "https://example.invalid/repo.git");
+  git(dir, "config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*");
+  git(dir, "update-ref", "refs/remotes/origin/side", "main");
+}
+
+/** Run `argv` through native Git and Waffle on copies of one fixture and compare `.git/config`. */
+async function compare(argv: readonly string[], setup: (dir: string) => void) {
+  const scratch = mkdtempSync(join(tmpdir(), "waffle-git-config-write-"));
+  try {
+    const source = join(scratch, "source");
+    mkdirSync(source);
+    fixture(source);
+    setup(source);
+    const run = async (engine: "native" | "waffle") => {
+      const dir = join(scratch, engine);
+      cpSync(source, dir, { recursive: true });
+      const result =
+        engine === "native"
+          ? spawnSync("git", argv, { cwd: dir, env: environment, encoding: "utf8" })
+          : await captureGit((invocation) => runGit(nodeGitFilesystem, invocation), {
+              argv,
+              cwd: dir,
+              env: environment,
+            });
+      return { status: result.status, config: readFileSync(join(dir, ".git/config"), "utf8") };
+    };
+    assert.deepEqual(await run("waffle"), await run("native"));
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+}
+
+function track(dir: string) {
+  git(dir, "config", "branch.x.remote", ".");
+  git(dir, "config", "branch.x.merge", "refs/heads/main");
+}
+
+test("branch -D of the branch whose section ends the config keeps the final newline", () =>
+  compare(["branch", "-D", "x"], track));
+
+test("branch -D of the branch whose section is not last leaves the rest as native Git does", () =>
+  compare(["branch", "-D", "x"], (dir) => {
+    track(dir);
+    git(dir, "config", "user.name", "After");
+  }));
+
+test("branch -D removes a section's trailing comment and blank line, as native Git does", () =>
+  compare(["branch", "-D", "x"], (dir) => {
+    track(dir);
+    appendFileSync(join(dir, ".git/config"), "# about x\n\n");
+  }));
+
+test("checkout that guesses a tracking branch appends its section as native Git does", () =>
+  compare(["checkout", "side"], () => undefined));
+
+test("checkout that guesses a tracking branch ends a config without a final newline", () =>
+  compare(["checkout", "side"], (dir) => {
+    const path = join(dir, ".git/config");
+    writeFileSync(path, readFileSync(path, "utf8").replace(/\n$/, ""));
+  }));

@@ -35,6 +35,7 @@
       "Skip .git entries and the metadata directory in the work-tree walker",
       "Share the tree parser's reserved-name rule as isReservedEntryName, exported from managers",
       "Pass the resolved gitdir to statusMatrix's ignore check",
+      "End every config line with LF, so the final newline is not an empty line of the last section",
       "Escape quotes and backslashes in config subsection names when writing",
       "Read config values with U+2028 or U+2029 up to the end of the line",
       "Trim config lines of ASCII whitespace only, skipping a leading UTF-8 BOM",

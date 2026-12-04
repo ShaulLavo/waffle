@@ -564,6 +564,30 @@ const VARIABLE_LINE_REGEX = /^([A-Za-z][A-Za-z0-9-]*)(?:[ \\t]*=(.*))?$/s;`,
           const trimmedLine = unmarked.replace(/^[\\t\\r ]+|[\\t\\r ]+$/g, '');`,
   },
   {
+    // The config parser split the file's final newline into an empty last line that belonged to
+    // the last section. Deleting that section dropped the newline, and a new section went after
+    // the empty line, so the file gained a blank line and lost its final newline. Native Git
+    // ends every line it writes with LF and removes a section through its last line.
+    // It follows the ASCII-trim hunk, whose patched line it changes.
+    pristine: `    this.parsedConfig = text
+      ? text.split('\\n').map((line, index) => {`,
+    patched: `    // Waffle: the final newline ends the last line; it is not an empty line of its own.
+    this.parsedConfig = text
+      ? text.replace(/\\n$/, '').split('\\n').map((line, index) => {`,
+  },
+  {
+    pristine: `        return \`[\${section}]\`
+      })
+      .join('\\n')
+  }`,
+    patched: `        return \`[\${section}]\`
+      })
+      // Waffle: end the last line with LF too, as native Git writes every line.
+      .map(line => line + '\\n')
+      .join('')
+  }`,
+  },
+  {
     // The section header's comment used `.`, which stops at U+2028 and U+2029, so a header
     // such as `[checkout] # a<U+2028>b` was not a header and its variables joined the section
     // above. Native `get_base_var` reads a header and ignores the rest of the line.
@@ -980,12 +1004,15 @@ function patchSource(root: string, file: string, pristine: string, expected: str
   assert.equal(pristine.split(original).length, file.startsWith("models/") ? 1 : 2);
   if (file === "index.js" || file === "index.cjs")
     assert.equal(pristine.split(incompleteMerge).length, 2);
-  for (const hunk of hunks)
-    assert.equal(pristine.split(hunk.pristine).length, hunkCount(file, hunk) + 1);
   return (
     (file.endsWith(".js") ? browserBuffer : "") +
     hunks
-      .reduce((text, hunk) => text.replace(hunk.pristine, () => hunk.patched), pristine)
+      .reduce((text, hunk) => {
+        // Checked against the text the earlier hunks left, so a hunk one of them changed fails
+        // the build instead of being skipped.
+        assert.equal(text.split(hunk.pristine).length, hunkCount(file, hunk) + 1, hunk.pristine);
+        return text.replace(hunk.pristine, () => hunk.patched);
+      }, pristine)
       .replace(original, replacement)
       .replace(mergeLabel, headLabel)
       .replace(decodedAbort, binaryAbort)
