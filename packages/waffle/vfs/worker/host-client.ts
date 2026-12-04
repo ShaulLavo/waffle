@@ -1,3 +1,4 @@
+import { MessageChannelConstructor } from "../../proc/intrinsics/host.js";
 import { Errno, VfsErrnoError, type ErrnoCode } from "../errno.js";
 import type {
   MountManager,
@@ -501,7 +502,7 @@ export class VfsWorkerHostClient {
    */
   createViewPort(grants: RuntimeViewGrants): MessagePort {
     const root = grants.filesystem ? this.handleOf(grants.filesystem.root) : undefined;
-    const channel = new MessageChannel();
+    const channel = new MessageChannelConstructor();
     void this.call(
       {
         type: "viewPort",

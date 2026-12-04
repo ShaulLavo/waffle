@@ -1,7 +1,7 @@
 /**
  * In-realm stand-ins for the browser storage a workspace needs: IndexedDB (transactions run one
- * at a time and roll back on abort), Web Locks (with `ifAvailable` and abortable waits) and
- * BroadcastChannel. `installFakeBrowserStorage` replaces the globals until `restore`.
+ * at a time and roll back on abort) and Web Locks (with `ifAvailable` and abortable waits).
+ * The fixture records native BroadcastChannel subscriptions and closes any left at teardown.
  */
 type Key = number | string | readonly Key[];
 interface Entry {
@@ -300,41 +300,39 @@ export class FakeLocks {
   }
 }
 
-const channels = new Map<string, Set<FakeBroadcastChannel>>();
-
-class FakeBroadcastChannel {
-  private readonly listeners = new Set<(event: { readonly data: unknown }) => void>();
-  constructor(readonly name: string) {
-    const peers = channels.get(name) ?? new Set();
+function observeChannels() {
+  const channels = new Map<string, Set<BroadcastChannel>>();
+  const prototype = BroadcastChannel.prototype;
+  const { addEventListener, close } = prototype;
+  const ownAdd = Object.getOwnPropertyDescriptor(prototype, "addEventListener");
+  prototype.addEventListener = function (
+    this: BroadcastChannel,
+    type: string,
+    listener: EventListenerOrEventListenerObject,
+    options?: boolean | AddEventListenerOptions,
+  ) {
+    addEventListener.call(this, type, listener, options);
+    if (type !== "message") return;
+    const peers = channels.get(this.name) ?? new Set();
     peers.add(this);
-    channels.set(name, peers);
-  }
-  /** Like a browser's, a closed channel refuses to post. */
-  postMessage(data: unknown): void {
-    if (!channels.get(this.name)?.has(this)) {
-      throw new DOMException("BroadcastChannel is closed", "InvalidStateError");
-    }
-    const peers = Array.from(channels.get(this.name) ?? []).filter((peer) => peer !== this);
-    setTimeout(() => {
-      for (const peer of peers) peer.deliver(structuredClone(data));
-    }, 0);
-  }
-  addEventListener(_type: string, listener: (event: { readonly data: unknown }) => void): void {
-    this.listeners.add(listener);
-  }
-  removeEventListener(_type: string, listener: (event: { readonly data: unknown }) => void): void {
-    this.listeners.delete(listener);
-  }
-  close(): void {
+    channels.set(this.name, peers);
+  };
+  prototype.close = function (this: BroadcastChannel) {
+    close.call(this);
     channels.get(this.name)?.delete(this);
-  }
-  private deliver(data: unknown): void {
-    if (!channels.get(this.name)?.has(this)) return;
-    for (const listener of this.listeners) listener({ data });
-  }
+  };
+  return {
+    channels,
+    restore() {
+      if (ownAdd) Object.defineProperty(prototype, "addEventListener", ownAdd);
+      else Reflect.deleteProperty(prototype, "addEventListener");
+      prototype.close = close;
+      for (const peers of channels.values()) for (const peer of peers) close.call(peer);
+    },
+  };
 }
 
-const globals = ["indexedDB", "IDBKeyRange", "BroadcastChannel", "navigator"] as const;
+const globals = ["indexedDB", "IDBKeyRange", "navigator"] as const;
 
 function install(name: string, value: unknown): void {
   Object.defineProperty(globalThis, name, { value, configurable: true, writable: true });
@@ -343,7 +341,7 @@ function install(name: string, value: unknown): void {
 export interface FakeBrowserStorage {
   readonly idb: FakeIndexedDb;
   readonly locks: FakeLocks;
-  /** Open BroadcastChannels by name. */
+  /** Open BroadcastChannels with a message subscription, by name. */
   readonly channels: ReadonlyMap<string, ReadonlySet<unknown>>;
   setPersisted(persisted: boolean | undefined): void;
   restore(): void;
@@ -355,10 +353,9 @@ export function installFakeBrowserStorage(): FakeBrowserStorage {
   );
   const idb = new FakeIndexedDb();
   const locks = new FakeLocks();
-  channels.clear();
+  const { channels, restore: restoreChannels } = observeChannels();
   install("indexedDB", idb);
   install("IDBKeyRange", FakeKeyRange);
-  install("BroadcastChannel", FakeBroadcastChannel);
   const setPersisted = (persisted: boolean | undefined): void => {
     const storage = persisted === undefined ? undefined : { persisted: async () => persisted };
     install("navigator", { locks, storage });
@@ -370,6 +367,7 @@ export function installFakeBrowserStorage(): FakeBrowserStorage {
     channels,
     setPersisted,
     restore() {
+      restoreChannels();
       for (const [name, descriptor] of saved) {
         if (descriptor) Object.defineProperty(globalThis, name, descriptor);
         else Reflect.deleteProperty(globalThis, name);

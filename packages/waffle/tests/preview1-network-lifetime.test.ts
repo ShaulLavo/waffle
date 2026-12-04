@@ -7,14 +7,34 @@ import {
   type RuntimeNetworkHelper,
 } from "../browser/net/runtime.js";
 
+function observeReceiver() {
+  const prototype = MessageChannel.prototype;
+  const descriptor = Object.getOwnPropertyDescriptor(prototype, "port1");
+  if (!descriptor?.get) throw new Error("Missing native port getter");
+  const get = descriptor.get;
+  let receiver: MessagePort | undefined;
+  Object.defineProperty(prototype, "port1", {
+    ...descriptor,
+    get(this: MessageChannel) {
+      const port: MessagePort = get.call(this);
+      receiver = port;
+      return port;
+    },
+  });
+  return {
+    get port() {
+      return receiver;
+    },
+    restore: () => Object.defineProperty(prototype, "port1", descriptor),
+  };
+}
+
 // A port task can already have selected its callback when the launch closes the port.
 test("a queued relay socket request cannot enter a disposed Preview 1 helper", async () => {
   let ownerFailure: Error | undefined;
   const owner = await createRuntimeNetwork(() => {
     if (ownerFailure) throw ownerFailure;
   });
-  const NativeChannel = globalThis.MessageChannel;
-  let receiver: MessagePort | undefined;
   let helper: RuntimeNetworkHelper | undefined;
   let launch: Awaited<ReturnType<typeof createPreview1Network>>;
   const network = {
@@ -24,19 +44,14 @@ test("a queued relay socket request cannot enter a disposed Preview 1 helper", a
       return helper;
     },
   };
-  globalThis.MessageChannel = class extends NativeChannel {
-    constructor() {
-      super();
-      receiver = this.port1;
-    }
-  };
+  const receiver = observeReceiver();
   try {
     launch = await createPreview1Network(
       { network: async () => network },
       { sockets: [{ fd: 3, socket: { connect: { host: "echo.waffle.test", port: 9000 } } }] },
     );
-    if (!launch || !receiver || !helper) throw new Error("Missing real network launch");
-    const port = receiver;
+    const port = receiver.port;
+    if (!launch || !port || !helper) throw new Error("Missing real network launch");
     const launchHelper = helper;
     const callback = port.onmessage;
     if (!callback) throw new Error("Missing launch request dispatcher");
@@ -64,7 +79,7 @@ test("a queued relay socket request cannot enter a disposed Preview 1 helper", a
     launch.dispose();
   } finally {
     ownerFailure = undefined;
-    globalThis.MessageChannel = NativeChannel;
+    receiver.restore();
     launch?.dispose();
     await owner.dispose();
   }
@@ -76,14 +91,7 @@ test("revocation stops a Preview 1 launch serving requests; only dispose closes 
   const revocations: (() => void)[] = [];
   let handled = 0;
   let helperDisposed = 0;
-  const NativeChannel = globalThis.MessageChannel;
-  let receiver: MessagePort | undefined;
-  globalThis.MessageChannel = class extends NativeChannel {
-    constructor() {
-      super();
-      receiver = this.port1;
-    }
-  };
+  const receiver = observeReceiver();
   let launch: Awaited<ReturnType<typeof createPreview1Network>>;
   try {
     launch = await createPreview1Network(
@@ -114,7 +122,7 @@ test("revocation stops a Preview 1 launch serving requests; only dispose closes 
         },
       },
     );
-    const port = receiver;
+    const port = receiver.port;
     const callback = port?.onmessage;
     if (!launch || !port || !callback) throw new Error("Missing network launch");
     const close = spyOn(port, "close");
@@ -129,7 +137,7 @@ test("revocation stops a Preview 1 launch serving requests; only dispose closes 
     expect(close).toHaveBeenCalledTimes(1);
     expect(helperDisposed).toBe(1);
   } finally {
-    globalThis.MessageChannel = NativeChannel;
+    receiver.restore();
     launch?.dispose();
   }
 });
