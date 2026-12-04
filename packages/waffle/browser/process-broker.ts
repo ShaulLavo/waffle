@@ -742,6 +742,13 @@ export class BrowserProcessBroker {
   processFaultSettled(): Promise<unknown> {
     return this.owners.faultSettled();
   }
+  /**
+   * A command root whose adoption failed never ran: its lanes return once the kernel let go and
+   * no admitted transport names them, since a partial adoption may have left its transport.
+   */
+  commandRootFailed(pid: number, filesystem: FilesystemIdentity): void {
+    this.images.lanesStopped(pid, filesystem, true);
+  }
   async retireCommandRoot(root: WorkerProcessTransport): Promise<void> {
     const owner = this.observationOwners.get(root.pid);
     await this.quiesceProcess(root.pid);

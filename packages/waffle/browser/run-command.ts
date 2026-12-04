@@ -178,11 +178,7 @@ class Command {
     return this.runInRoot(owner);
   }
 
-  private async runInRoot({
-    broker: owner,
-    identity,
-    release,
-  }: CommandOwner): Promise<ProcessExit | null> {
+  private async runInRoot({ broker: owner, identity }: CommandOwner): Promise<ProcessExit | null> {
     const transport = createWorkerProcessTransport({
       identity: this.runtime.identities.buffer,
       foreground: false,
@@ -217,7 +213,7 @@ class Command {
         this.runtime.filesystem.revoke(filesystem);
         this.runtime.filesystem.reap(filesystem);
         // The kernel's release of the reaped pid fences any attachment the adoption made.
-        release(filesystem);
+        owner.commandRootFailed(root.pid, filesystem);
         throw error;
       }
       // The adopted root holds registrations, so a failure before or after the leader still

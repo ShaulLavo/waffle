@@ -174,6 +174,7 @@ export type ProcessService = Omit<
   | "adoptCommandRoot"
   | "commandSpawn"
   | "retireCommandRoot"
+  | "commandRootFailed"
   | "commandPipeHost"
   | "checkCommandCleanup"
   | "stopCommandRoot"
@@ -1101,11 +1102,10 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
               [
                 "launchWorker",
                 (context: ProcessContext, options: WorkerLaunchOptions<RuntimeWorkerRequest>) => {
-                  const handle = owner.launchWorker(context, options);
                   // An embedder's own Worker script receives the lanes and may pass them on;
                   // only the runtime's Preview 1 Worker is known to keep them.
                   if (!options[preview1Launch]) exposeLanes(owner.transportFor(context.pid));
-                  return handle;
+                  return owner.launchWorker(context, options);
                 },
               ],
               [
@@ -1121,7 +1121,6 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
           commandOwners.set(service, {
             broker: owner,
             identity: () => filesystem.createPrivateIdentity(),
-            release: (identity) => filesystem.releaseLanes(identity, true),
           });
           return service;
         },

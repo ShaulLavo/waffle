@@ -261,6 +261,45 @@ for (const handle of ["transportFor", "networkPathScope", "launchWorker"] as con
     `);
   });
 
+test("an embedder launch that throws keeps the lane it was handed", () => {
+  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+  runScript(`
+    import assert from "node:assert/strict";
+    const {SharedMemoryLedger,declareSharedMemoryPlatform,bytes}=await import(${url("../memory/reservations.ts")});
+    const platform=declareSharedMemoryPlatform({kind:"bounded",budgetBytes:bytes(64*1024**3),counts:{fixedBuffer:true,sharedMemory:true,privateMemory:true}});
+    const ledger=new SharedMemoryLedger(platform,undefined,()=>({register(){}}));
+    globalThis[Symbol.for("waffle.shared-memory.ledger")]=ledger;
+    const {createRuntime}=await import(${url("../runtime.ts")});
+    const {commandOwners}=await import(${url("../browser/command-owner.ts")});
+    const {BrowserProcessBroker}=await import(${url("../browser/process-broker.ts")});
+    const errors=[];
+    const runtime=createRuntime({
+      sharedMemory:platform,
+      processHost:(options)=>new BrowserProcessBroker({...options,onError:(error)=>errors.push(error)}),
+    });
+    const service=await runtime.processes();
+    let lane;
+    // The embedder may already have passed the lanes on when its launch fails.
+    const launcher=(context,processes)=>{
+      lane=commandOwners.get(service).broker.transportFor(context.pid).data.filesystem.sab;
+      return processes.launchWorker(context,{
+        worker:()=>{throw new Error("no Worker")},
+        request:{module:context.module,args:context.request.argv,env:context.request.env},
+      });
+    };
+    const {defineProgramPackage,installPrograms}=await import(${url("../programs/index.ts")});
+    const {wasiCat}=await import(${url("./fixtures/wasi-cat.ts")});
+    await installPrograms(runtime,[defineProgramPackage({name:"cat",programs:[{path:"/usr/bin/cat",source:async()=>wasiCat()}]})],{launcher});
+    await runtime.run("/usr/bin/cat",[]).catch(()=>{});
+    await runtime.filesystem.drain();
+    for (let turn=0;turn<20;turn++) await new Promise((resolve)=>setTimeout(resolve,0));
+    assert.ok(lane);
+    assert.ok(errors.some((error)=>String(error).includes("no Worker")));
+    assert.equal(Reflect.get(ledger,"values").get(lane)?.state,"live");
+    await runtime.dispose();
+  `);
+});
+
 test("a supervisor record's observation carries no filesystem lane", () => {
   const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
   runScript(`
@@ -286,6 +325,40 @@ test("a supervisor record's observation carries no filesystem lane", () => {
       assert.deepEqual(Object.keys(observation).filter((key)=>!["kind","pid","lifetime","directory","slot","domain","source","bootstrapClaim"].includes(key)),[]);
     }
     await runtime.dispose();
+  `);
+});
+
+test("a command root whose adoption fails after admission keeps its lane while its transport is served", () => {
+  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+  runScript(`
+    import assert from "node:assert/strict";
+    const {SharedMemoryLedger,declareSharedMemoryPlatform,bytes}=await import(${url("../memory/reservations.ts")});
+    const platform=declareSharedMemoryPlatform({kind:"bounded",budgetBytes:bytes(64*1024**3),counts:{fixedBuffer:true,sharedMemory:true,privateMemory:true}});
+    const ledger=new SharedMemoryLedger(platform,undefined,()=>({register(){}}));
+    globalThis[Symbol.for("waffle.shared-memory.ledger")]=ledger;
+    const {createRuntime}=await import(${url("../runtime.ts")});
+    const {commandOwners}=await import(${url("../browser/command-owner.ts")});
+    const {OwnerRoots}=await import(${url("../browser/process-broker/owner-roots.ts")});
+    // The root's transport is admitted; the process owner then refuses it once.
+    const registerRoot=OwnerRoots.prototype.registerRoot;
+    let root;
+    OwnerRoots.prototype.registerRoot=function(transport){
+      OwnerRoots.prototype.registerRoot=registerRoot;
+      root=transport.pid;
+      throw new Error("owner refused the root");
+    };
+    const runtime=createRuntime({sharedMemory:platform});
+    const service=await runtime.processes();
+    await assert.rejects(runtime.run("/usr/bin/true",[]),/owner refused the root/);
+    await runtime.filesystem.drain();
+    for (let turn=0;turn<20;turn++) await new Promise((resolve)=>setTimeout(resolve,0));
+    // The partial adoption left the root's transport, lane included, where transportFor serves it.
+    const lane=commandOwners.get(service).broker.transportFor(root)?.data.filesystem.sab;
+    assert.ok(lane);
+    const values=Reflect.get(ledger,"values");
+    assert.equal(values.get(lane)?.state,"live");
+    await runtime.dispose();
+    assert.notEqual(values.get(lane)?.state,"live");
   `);
 });
 
