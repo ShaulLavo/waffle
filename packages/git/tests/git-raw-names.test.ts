@@ -100,6 +100,11 @@ async function withNativeRepository(check: (host: string, native: Native) => Pro
     HOME: host,
     GIT_CONFIG_NOSYSTEM: "1",
     GIT_CONFIG_GLOBAL: "/dev/null",
+    // Native `commit` starts a detached `git maintenance run --auto`, which creates and removes
+    // `objects/maintenance.lock` while the test compares the repository's bytes.
+    GIT_CONFIG_COUNT: "1",
+    GIT_CONFIG_KEY_0: "maintenance.auto",
+    GIT_CONFIG_VALUE_0: "false",
     GIT_AUTHOR_DATE: "2026-01-01T00:00:00Z",
     GIT_COMMITTER_DATE: "2026-01-01T00:00:00Z",
     ...environment,
