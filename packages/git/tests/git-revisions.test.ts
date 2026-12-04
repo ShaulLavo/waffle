@@ -184,11 +184,14 @@ const recipes: Record<string, Recipe> = {
     setup(git, dir) {
       sides(git, dir);
       git("branch", "refs/heads/side1", "side2");
+      git("branch", "refs/heads/main", "side2");
     },
     commands: [
       ["branch", "-d", "refs/heads/side1"],
       ["branch", "-D", "refs/heads/side1"],
       ["branch", "-D", "side1"],
+      ["branch", "-d", "refs/heads/main"],
+      ["branch", "-D", "refs/heads/main"],
     ],
   },
   // Upstream's delete expanded a missing `refs/heads/<name>` and removed whatever it found.
