@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import { captureNativeReturn } from "../proc/observation.js";
 import { standaloneRuntimeProcess } from "./fixtures/standalone-runtime-process.js";
 import { controlLoad, controlStore } from "../proc/control.js";
@@ -154,7 +155,7 @@ test("bootstrap captures explicit host methods before executor setup replaces th
 
 test("preview1 worker bundle has no Bun engine, native slot or legacy subprocess graph", async () => {
   const result = await Bun.build({
-    entrypoints: [new URL("../browser/preview1-worker.js", import.meta.url).pathname],
+    entrypoints: [fileURLToPath(new URL("../browser/preview1-worker.js", import.meta.url))],
     target: "browser",
   });
   expect(result.success).toBe(true);

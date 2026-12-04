@@ -1,4 +1,5 @@
 import { OpenDescription, type Descriptor, type Resource } from "../core/descriptors.js";
+import { requireBootstrapClaim } from "../core/control/bootstrap-claim.ts";
 import { shareDirectoryOfd, shareFileResource } from "../core/open-file.js";
 import { VfsRuntimeClient, type VfsIdentity } from "../vfs/runtime-bridge.js";
 import {
@@ -138,6 +139,7 @@ export function createFilesystemDescriptorCodec(
       };
     },
     import(token: unknown): OpenDescription {
+      if (!client) requireBootstrapClaim(identity);
       if (isFilesystemKernelFdToken(token)) return importKernelFd(token);
       if (!isFilesystemDescriptorToken(token)) {
         throw new TypeError("not a filesystem descriptor token");

@@ -663,12 +663,14 @@ already had its only failure condition (a missing memory export) checked.
 A broker-launched Worker claims its bootstrap automatically. Every runtime-owned capability
 record the bootstrap carries holds one claim word for that Worker image: the process
 transport, the filesystem connection and the filesystem identity nested in the transport,
-the pipe registry handle, inherited pipe and pty tokens, the startup stderr endpoint, and the
-serialized outcome. User spawn metadata is published unchanged. The first use of any of them
-claims it: constructing `WorkerProcessClient`, `attachTerminal`,
+the pipe registry handle, inherited pipe, pty, and virtual machine-ID tokens, the startup stderr
+endpoint, and the serialized outcome and its tagged diagnostic. The broker publishes user
+spawn metadata unchanged. The first use of a capability claims the Worker image. This includes
+constructing `WorkerProcessClient`, `attachTerminal`,
 `workerProcessPipeRegistry`, `installWorkerBindings`, the filesystem client or a
-`FilesystemSection`, attaching the pipe registry or a pipe or pty endpoint (including
-importing an inherited token), or reviving the outcome (and so `started()` or
+`FilesystemSection`, importing a descriptor with the filesystem identity or a virtual
+machine-ID token, attaching the pipe registry or a pipe or pty endpoint (including
+importing an inherited token), or reviving the diagnostic or outcome (and so `started()` or
 `markStarted()`). A sibling identity derived from a claimed identity carries its claim.
 Custom workers need no extra call. Before the broker releases the peer of a port the
 bootstrap carried, it retires an unclaimed image and terminates its Worker, because Firefox

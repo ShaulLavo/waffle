@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { posix } from "node:path";
 import { createRuntime, type Runtime, type RuntimeOptions } from "../index.js";
@@ -1416,7 +1417,7 @@ test("a rejected retained-consumer fence fails closed even without process activ
 
 test("facade initial browser graph keeps process services and interrupt compilation lazy", async () => {
   const result = await Bun.build({
-    entrypoints: [new URL("../index.ts", import.meta.url).pathname],
+    entrypoints: [fileURLToPath(new URL("../index.ts", import.meta.url))],
     target: "browser",
     splitting: true,
     metafile: true,

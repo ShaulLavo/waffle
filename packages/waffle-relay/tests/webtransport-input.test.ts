@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import { expect, test } from "bun:test";
 
 for (const mode of ["keys", "callback", "browser"]) {
@@ -5,7 +6,7 @@ for (const mode of ["keys", "callback", "browser"]) {
     const child = Bun.spawn(
       [
         process.execPath,
-        new URL("./webtransport-input-fixture.ts", import.meta.url).pathname,
+        fileURLToPath(new URL("./webtransport-input-fixture.ts", import.meta.url)),
         mode,
       ],
       { stdout: "pipe", stderr: "pipe", timeout: 5000 },

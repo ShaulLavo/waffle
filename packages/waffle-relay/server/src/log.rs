@@ -114,6 +114,9 @@ pub struct Budget {
     /// windows and the datagram buffers.
     pub quic_leases: u64,
     pub quic_lease_bytes: u64,
+    /// How long an authenticated WebTransport session may remain without streams.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_idle_timeout_ms: Option<u32>,
     pub total_bytes: u64,
 }
 
@@ -147,6 +150,7 @@ pub enum Event {
     Denied(Denied),
     #[serde(rename = "webtransport-endpoint")]
     WebTransport(EndpointEvent),
+    SessionIdle,
     /// Shutdown finished; listeners are closed.
     Stopped,
     LogDropped {

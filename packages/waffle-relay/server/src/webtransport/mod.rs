@@ -16,6 +16,7 @@ use url::{Host, Url};
 use crate::destination::whatwg_ipv6;
 
 pub const WEBTRANSPORT_PATH: &str = "/v1/tcp/wt";
+pub const DEFAULT_SESSION_IDLE_TIMEOUT_MS: u32 = 30_000;
 const MAX_ROTATION_MS: i64 = 12 * 86_400_000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,6 +34,7 @@ pub struct WebTransport {
     pub advertised_url: Option<String>,
     pub certificate: Certificate,
     pub rotation_ms: Option<u64>,
+    pub session_idle_timeout_ms: u32,
 }
 
 struct IpIdentity {
