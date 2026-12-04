@@ -77,8 +77,6 @@ const trustedModules: Readonly<Record<string, string>> = {
   "thread/runtime-owner.ts": "Page-only aggregate ledger and Worker lifecycle owner.",
   "thread/service-worker.ts": "Dedicated canonical service Worker, never a guest realm.",
   "thread/service.ts": "Canonical asynchronous service, never imported by guest bootstrap.",
-  "core/memory-views.ts":
-    "Guest-owned WebAssembly memory view helpers; no private runtime buffers.",
 };
 
 interface PayloadException {
@@ -209,8 +207,11 @@ export const enforcedModules = [
   "proc/worker-pipes.ts",
 ];
 
+const transportOnlyModules = new Set(["core/memory-views.ts"]);
+
 const roots = [
   "thread/guest-bootstrap.ts",
+  "browser/preview1-worker.ts",
   "browser/worker.ts",
   "proc/worker-client.ts",
   "proc/worker-pipes.ts",
@@ -427,36 +428,45 @@ function member(node: ast.Node): { receiver: ast.Expression; name: string } | un
   return undefined;
 }
 
+function runtimeImport(node: ast.Node): string | undefined {
+  if (ast.isImportDeclaration(node)) {
+    const clause = node.importClause;
+    if (clause?.phaseModifier === ast.SyntaxKind.TypeKeyword) return;
+    const bindings = clause?.namedBindings;
+    if (
+      !clause?.name &&
+      bindings &&
+      ast.isNamedImports(bindings) &&
+      bindings.elements.length &&
+      bindings.elements.every((binding) => binding.isTypeOnly)
+    )
+      return;
+    if (ast.isStringLiteral(node.moduleSpecifier)) return node.moduleSpecifier.text;
+  }
+  if (ast.isExportDeclaration(node)) {
+    if (node.isTypeOnly) return;
+    const clause = node.exportClause;
+    if (
+      clause &&
+      ast.isNamedExports(clause) &&
+      clause.elements.length &&
+      clause.elements.every((binding) => binding.isTypeOnly)
+    )
+      return;
+    if (node.moduleSpecifier && ast.isStringLiteral(node.moduleSpecifier))
+      return node.moduleSpecifier.text;
+  }
+  if (!ast.isCallExpression(node) || node.expression.kind !== ast.SyntaxKind.ImportKeyword) return;
+  const path = node.arguments[0];
+  if (path && (ast.isStringLiteral(path) || ast.isNoSubstitutionTemplateLiteral(path)))
+    return path.text;
+}
+
 function runtimeImports(file: ast.SourceFile): string[] {
   const imports: string[] = [];
   function visit(node: ast.Node): void {
-    if (
-      ast.isImportDeclaration(node) &&
-      node.importClause?.phaseModifier !== ast.SyntaxKind.TypeKeyword &&
-      ast.isStringLiteral(node.moduleSpecifier)
-    ) {
-      const bindings = node.importClause?.namedBindings;
-      if (
-        !bindings ||
-        !ast.isNamedImports(bindings) ||
-        bindings.elements.some((binding) => !binding.isTypeOnly)
-      )
-        imports.push(node.moduleSpecifier.text);
-    } else if (
-      ast.isExportDeclaration(node) &&
-      !node.isTypeOnly &&
-      node.moduleSpecifier &&
-      ast.isStringLiteral(node.moduleSpecifier)
-    ) {
-      imports.push(node.moduleSpecifier.text);
-    } else if (
-      ast.isCallExpression(node) &&
-      node.expression.kind === ast.SyntaxKind.ImportKeyword &&
-      node.arguments[0] &&
-      ast.isStringLiteral(node.arguments[0])
-    ) {
-      imports.push(node.arguments[0].text);
-    }
+    const specifier = runtimeImport(node);
+    if (specifier !== undefined) imports.push(specifier);
     node.forEachChild(visit);
   }
   visit(file);
@@ -525,7 +535,7 @@ function isMemberDeclaration(
   );
 }
 
-function lookupInference(
+function lookupValue(
   context: InferenceContext,
   node: ast.Node,
   name: string,
@@ -534,7 +544,6 @@ function lookupInference(
     const found = context.declarations.get(scope)?.get(name);
     if (found) return found;
   }
-  return context.namedTypes.get(name);
 }
 
 function typeNames(
@@ -684,7 +693,7 @@ function inferFunctionCaptures(
   function visit(child: ast.Node): void {
     if (ast.isIdentifier(child) || child.kind === ast.SyntaxKind.ThisKeyword) {
       const declared = ast.isIdentifier(child)
-        ? lookupInference(context, child, child.text)
+        ? lookupValue(context, child, child.text)
         : undefined;
       let local = false;
       for (let parent = declared; parent; parent = parent.parent) {
@@ -737,7 +746,7 @@ function inferCall(
     return result;
   }
   if (!ast.isIdentifier(node.expression)) return result;
-  const declared = lookupInference(context, node.expression, node.expression.text);
+  const declared = lookupValue(context, node.expression, node.expression.text);
   if (declared) mergeNames(result, inferNode(context, declared, seen));
   const names = new Set(result);
   mergeNames(names, inferNode(context, node.expression, new Set(seen)));
@@ -902,7 +911,7 @@ function inferNode(
     result = inferVariable(context, node, seen);
   else if (ast.isImportSpecifier(node)) result = inferImport(context, node);
   else if (ast.isIdentifier(node)) {
-    const declared = lookupInference(context, node, node.text);
+    const declared = lookupValue(context, node, node.text) ?? context.namedTypes.get(node.text);
     if (!declared) result = new Set([node.text]);
     else if (ast.isFunctionDeclaration(declared)) result = new Set(["Function"]);
     else result = inferNode(context, declared, seen);
@@ -934,6 +943,17 @@ function finalizeInference(
     result.add("#private");
   context.memo.set(node, result);
   return result;
+}
+
+function valueImportName(node: ast.Node): string | undefined {
+  if (ast.isImportClause(node))
+    return node.phaseModifier === ast.SyntaxKind.TypeKeyword ? undefined : node.name?.text;
+  if (ast.isNamespaceImport(node) && ast.isImportClause(node.parent))
+    return node.parent.phaseModifier === ast.SyntaxKind.TypeKeyword ? undefined : node.name.text;
+  if (!ast.isImportSpecifier(node) || node.isTypeOnly) return;
+  const clause = node.parent.parent;
+  if (ast.isImportClause(clause) && clause.phaseModifier !== ast.SyntaxKind.TypeKeyword)
+    return node.name.text;
 }
 
 function inference(files: readonly ast.SourceFile[], root: string) {
@@ -971,19 +991,22 @@ function inference(files: readonly ast.SourceFile[], root: string) {
     )
       context.namedTypes.set(node.name.text, node);
     if (
-      (ast.isVariableDeclaration(node) || ast.isParameterDeclaration(node)) &&
+      (ast.isVariableDeclaration(node) ||
+        ast.isParameterDeclaration(node) ||
+        ast.isBindingElement(node)) &&
       ast.isIdentifier(node.name)
     )
       record(lexicalScope(node), node.name.text, node);
-    if (ast.isFunctionDeclaration(node) && node.name)
+    if ((ast.isFunctionDeclaration(node) || ast.isClassDeclaration(node)) && node.name)
       record(lexicalScope(node), node.name.text, node);
-    if (ast.isImportSpecifier(node)) record(lexicalScope(node), node.name.text, node);
+    const imported = valueImportName(node);
+    if (imported) record(lexicalScope(node), imported, node);
     node.forEachChild(collect);
   }
   for (const file of files) collect(file);
   return {
     infer: (node: ast.Node | undefined, seen?: Set<ast.Node>) => inferNode(context, node, seen),
-    declaration: (node: ast.Node, name: string) => lookupInference(context, node, name),
+    declaration: (node: ast.Node, name: string) => lookupValue(context, node, name),
     isPrivate: (node: ast.Node) => inferNode(context, node).has("#private"),
   };
 }
@@ -1063,7 +1086,8 @@ function collectAuthorityFindings(
   for (const { file } of files.values()) {
     const path = relative(root, file.fileName);
     const enforceAllRules =
-      auditDependencies || enforcedModules.includes(path) || extraFiles.includes(path);
+      !transportOnlyModules.has(path) &&
+      (auditDependencies || enforcedModules.includes(path) || extraFiles.includes(path));
     findings.push(...scanSource(analysis, file, path, enforceAllRules));
   }
   return findings;
@@ -1269,28 +1293,82 @@ function hasPrivateArgument(
   return Array.from(node.arguments ?? []).some((argument) => analysis.isPrivate(argument));
 }
 
-function isHostGlobal(node: ast.Node, analysis: ReturnType<typeof inference>): boolean {
-  node = unwrap(node);
+type TransportName = "Worker" | "postMessage";
+
+function isAmbientIdentifier(
+  node: ast.Node,
+  names: readonly string[],
+  analysis: ReturnType<typeof inference>,
+): boolean {
   return (
-    ast.isIdentifier(node) &&
-    ["globalThis", "self", "window"].includes(node.text) &&
-    !analysis.declaration(node, node.text)
+    ast.isIdentifier(node) && names.includes(node.text) && !analysis.declaration(node, node.text)
   );
+}
+
+function isLiveTransportMember(
+  receiver: ast.Node,
+  property: string,
+  name: TransportName,
+  analysis: ReturnType<typeof inference>,
+): boolean {
+  if (property !== name) return false;
+  const origin = initializer(analysis, receiver);
+  if (isAmbientIdentifier(origin, ["globalThis", "self", "window"], analysis)) return true;
+  if (name !== "postMessage") return false;
+  const types = analysis.infer(receiver);
+  return types.has("MessagePort") || types.has("RuntimeWorkerHost");
+}
+
+function isDestructuredTransport(
+  binding: ast.BindingElement,
+  name: TransportName,
+  analysis: ReturnType<typeof inference>,
+): boolean {
+  const pattern = binding.parent;
+  if (!ast.isObjectBindingPattern(pattern) || binding.dotDotDotToken) return false;
+  const owner = pattern.parent;
+  if (!ast.isVariableDeclaration(owner) || !owner.initializer) return false;
+  const property = binding.propertyName ?? binding.name;
+  return (
+    (ast.isIdentifier(property) || ast.isStringLiteral(property)) &&
+    isLiveTransportMember(owner.initializer, property.text, name, analysis)
+  );
+}
+
+function isLiveTransportReference(
+  expression: ast.Node,
+  name: TransportName,
+  analysis: ReturnType<typeof inference>,
+): boolean {
+  const target = initializer(analysis, expression);
+  if (isAmbientIdentifier(target, [name], analysis)) return true;
+  if (ast.isIdentifier(target)) {
+    const binding = analysis.declaration(target, target.text);
+    return Boolean(
+      binding && ast.isBindingElement(binding) && isDestructuredTransport(binding, name, analysis),
+    );
+  }
+  const access = member(target);
+  return Boolean(access && isLiveTransportMember(access.receiver, access.name, name, analysis));
 }
 
 function isLiveTransportCall(
   node: ast.CallExpression | ast.NewExpression,
-  target: ast.Node,
   callee: ReturnType<typeof member>,
   analysis: ReturnType<typeof inference>,
 ): boolean {
-  const name = ast.isNewExpression(node) ? "Worker" : "postMessage";
-  if (ast.isIdentifier(target)) return target.text === name && !analysis.declaration(target, name);
-  if (callee?.name !== name) return false;
-  if (isHostGlobal(callee.receiver, analysis)) return true;
-  if (ast.isNewExpression(node)) return false;
-  const receiver = analysis.infer(unwrap(callee.receiver));
-  return receiver.has("MessagePort") || receiver.has("RuntimeWorkerHost");
+  if (ast.isNewExpression(node))
+    return isLiveTransportReference(node.expression, "Worker", analysis);
+  if (
+    callee?.name === "construct" &&
+    isAmbientIdentifier(initializer(analysis, callee.receiver), ["Reflect"], analysis)
+  ) {
+    const constructor = node.arguments[0];
+    return Boolean(constructor && isLiveTransportReference(constructor, "Worker", analysis));
+  }
+  if (callee?.name === "call" || callee?.name === "apply")
+    return isLiveTransportReference(callee.receiver, "postMessage", analysis);
+  return isLiveTransportReference(node.expression, "postMessage", analysis);
 }
 
 function isAuthorityGlobal(node: ast.CallExpression | ast.NewExpression): boolean {
@@ -1349,7 +1427,7 @@ function scanCall(node: ast.CallExpression | ast.NewExpression, context: ScanCon
   const target = unwrap(node.expression);
   const callee = member(target);
   if (
-    isLiveTransportCall(node, target, callee, context.analysis) ||
+    isLiveTransportCall(node, callee, context.analysis) ||
     (context.enforceAllRules && isAuthorityGlobal(node))
   )
     context.report(node, "authority-global");

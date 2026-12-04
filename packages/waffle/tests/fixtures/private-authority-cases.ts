@@ -233,6 +233,40 @@ export function liveQualifiedWorkerConstructor(): Worker {
   return new self["Worker"]("./worker.js");
 }
 /** @compileFixture Parsed by the authority guard, never called. */
+export function aliasedWorkerGlobal(): void {
+  const scope = self;
+  scope.postMessage(0);
+}
+/** @compileFixture Parsed by the authority guard, never called. */
+export function destructuredWorkerGlobal(): void {
+  const { postMessage: send } = self;
+  send.call(self, 0);
+}
+/** @compileFixture Parsed by the authority guard, never called. */
+export function livePortCall(port: MessagePort): void {
+  port.postMessage.call(port, 0);
+}
+/** @compileFixture Parsed by the authority guard, never called. */
+export function livePortApply(port: MessagePort): void {
+  port.postMessage.apply(port, [0]);
+}
+/** @compileFixture Parsed by the authority guard, never called. */
+export function liveReflectWorker(): Worker {
+  return Reflect.construct(Worker, ["./worker.js"]);
+}
+/** @compileFixture Parsed by the authority guard, never called. */
+export function typeAliasDoesNotShadow(): void {
+  type postMessage = typeof globalThis.postMessage;
+  const captured: postMessage = globalThis.postMessage;
+  void captured;
+  postMessage(0);
+}
+/** @compileFixture Parsed by the authority guard, never called. */
+export function destructuredOwnedTransport(port: { postMessage(value: number): void }): void {
+  const { postMessage } = port;
+  postMessage(0);
+}
+/** @compileFixture Parsed by the authority guard, never called. */
 export function capturedPortMessage(port: MessagePort): void {
   sendCapturedPort(port, 0);
 }

@@ -386,6 +386,12 @@ describe("private process authority builtin boundary", () => {
       "liveTypedPortMessage",
       "liveWorkerConstructor",
       "liveQualifiedWorkerConstructor",
+      "aliasedWorkerGlobal",
+      "destructuredWorkerGlobal",
+      "livePortCall",
+      "livePortApply",
+      "liveReflectWorker",
+      "typeAliasDoesNotShadow",
       "liveTerminalLifetimes",
       "liveTerminalInputs",
       "liveTerminalContexts",
@@ -406,6 +412,7 @@ describe("private process authority builtin boundary", () => {
       "capturedDescriptor",
       "capturedPortMessage",
       "ownedTransportMessage",
+      "destructuredOwnedTransport",
       "indexedTerminalLifetimes",
     ])
       expect(rejected.has(name), name).toBe(false);
@@ -441,6 +448,52 @@ describe("private process authority builtin boundary", () => {
         expression: "this.port.postMessage(0)",
       }),
     ]);
+  }, 20_000);
+
+  test("the Preview 1 entry and guest memory helper receive the transport scan", async () => {
+    const files = ["browser/preview1-worker.ts", "core/memory-views.ts"];
+    const sources = await Promise.all(
+      files.map(async (path) => {
+        const file = resolve(root, path);
+        return [file, (await Bun.file(file).text()) + "\nglobalThis.postMessage(908);\n"] as const;
+      }),
+    );
+    const overlays = new Map(sources);
+    const findings = await scanAuthorityProject(root, [], false, (path) => overlays.get(path));
+    expect(findings).toHaveLength(files.length);
+    for (const file of files)
+      expect(findings).toContainEqual(
+        expect.objectContaining({ file, expression: "globalThis.postMessage(908)" }),
+      );
+
+    const audit = await scanAuthorityProject(root, [], true, (path) => overlays.get(path));
+    expect(audit.filter((finding) => finding.file === "core/memory-views.ts")).toEqual([
+      expect.objectContaining({ expression: "globalThis.postMessage(908)" }),
+    ]);
+  }, 20_000);
+
+  test("only runtime module edges reach the page launcher", async () => {
+    const entry = resolve(root, "browser/worker.ts");
+    const source = await Bun.file(entry).text();
+    const withEdge = (edge: string) => (path: string) =>
+      path === entry ? source + "\n" + edge + "\n" : undefined;
+    const types = [
+      'import type { WorkerSource as DefaultSource } from "./worker/source.js";',
+      'import { type WorkerSource as InlineSource } from "./worker/source.js";',
+      'export type { WorkerSource } from "./worker/source.js";',
+      'export { type WorkerSource as InlineExport } from "./worker/source.js";',
+    ].join("\n");
+    expect(await scanAuthorityProject(root, [], false, withEdge(types))).toEqual([]);
+
+    const dynamic = await scanAuthorityProject(
+      root,
+      [],
+      false,
+      withEdge("void import(`./worker/source.js`);"),
+    );
+    expect(dynamic).toContainEqual(
+      expect.objectContaining({ file: "browser/worker/source.ts", rule: "authority-global" }),
+    );
   }, 20_000);
 
   test("exceptions explain a precise payload boundary, not a whole implementation", () => {

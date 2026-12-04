@@ -72,10 +72,18 @@ transport and terminal lifetime helpers, and
 checked or trusted; they do not silently escape an old file list.
 
 The default scan checks transport calls in every module reachable from the guest
-entry points, including the VFS client. It rejects live worker-global sends,
-sends through typed `MessagePort` receivers, and direct construction through the
-ambient `Worker`. The VFS doorbell uses a captured port method when there is no
-atomic waiter.
+entry points, including the exported Preview 1 Worker, the VFS client, and the
+guest-owned memory view helper. The memory view helper receives only the transport
+checks, including in dependency audit mode. The VFS doorbell uses a captured port
+method when there is no atomic waiter.
+
+The transport scan follows local aliases and object destructuring. It checks live
+worker-global and typed-port sends, including `call` and `apply`, and direct
+Worker construction through `new` or `Reflect.construct`. It resolves identifier
+keys and string literals. Computed property names and aliases passed between
+modules are outside its analysis. The import graph follows runtime declarations
+and literal dynamic imports, including template literals without substitutions.
+Type-only imports and exports are erased edges.
 
 The kernel-side OPFS listener runs in the dedicated VFS kernel Worker and
 receives messages from the separate OPFS I/O Worker. The default module Worker
