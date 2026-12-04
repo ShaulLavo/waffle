@@ -35,7 +35,11 @@ declare module "isomorphic-git" {
   ): Promise<string | undefined>;
   /** Upstream's config reader and writer, which the core entry already bundles. */
   export const GitConfigManager: typeof ConfigManager;
-  /** `sizeChanges: false` lists a file whose size alone changed as unmodified. */
+  /**
+   * `sizeChanges: false` lists a file whose size alone changed as unmodified. `statChanges: true`
+   * lists a file whose stats differ from its index entry outside the racy window as modified,
+   * whatever its content hashes to.
+   */
   export function statusMatrix(args: {
     fs: FsClient;
     dir: string;
@@ -47,7 +51,19 @@ declare module "isomorphic-git" {
     ignored?: boolean;
     refresh?: boolean;
     sizeChanges?: boolean;
+    statChanges?: boolean;
   }): Promise<StatusRow[]>;
+  /** `remove` names index entries to delete exactly, with all their stages, in the same write. */
+  export function add(args: {
+    fs: FsClient;
+    dir: string;
+    gitdir?: string;
+    filepath: string | string[];
+    cache?: object;
+    force?: boolean;
+    parallel?: boolean;
+    remove?: readonly string[];
+  }): Promise<void>;
 }
 
 declare module "isomorphic-git/managers" {

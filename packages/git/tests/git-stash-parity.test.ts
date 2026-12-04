@@ -634,6 +634,87 @@ const cases: Record<string, Case> = {
     ignore: "worktree",
     argv: ["stash", "push"],
   },
+  "merge --ff-only refuses with exit 1 over a CRLF edit to a file it changes": {
+    setup: crlfEdit,
+    argv: ["merge", "--ff-only", "other"],
+  },
+  "add of a conflicted file restored to the merge base's bytes resolves the conflict": {
+    setup(git, dir) {
+      base(git, dir);
+      git("checkout", "-q", "-b", "side");
+      write(dir, "f", "side\n");
+      git("commit", "-q", "-am", "side");
+      git("checkout", "-q", "main");
+      write(dir, "f", "main\n");
+      git("commit", "-q", "-am", "main");
+      spawnSync("git", ["merge", "-q", "side"], { cwd: dir, env: environment });
+      write(dir, "f", "f\n");
+    },
+    argv: ["add", "f"],
+  },
+  "add -A stages a chmod that leaves the blob alone, with core.fileMode true": {
+    setup(git, dir) {
+      base(git, dir);
+      git("config", "core.fileMode", "true");
+      chmodSync(join(dir, "f"), 0o755);
+    },
+    around: {
+      // Stats native has refreshed, so only the mode tells the file changed.
+      before(dir) {
+        chmodSync(join(dir, "f"), 0o644);
+        nativeIn(dir)("update-index", "-q", "--refresh");
+        chmodSync(join(dir, "f"), 0o755);
+      },
+      after() {},
+    },
+    argv: ["add", "-A"],
+  },
+  "add -A stages a symbolic link that replaced a file holding its target": {
+    setup(git, dir) {
+      write(dir, "f", "target");
+      write(dir, "g", "g\n");
+      git("add", "-A");
+      git("commit", "-q", "-m", "base");
+      rmSync(join(dir, "f"));
+      symlinkSync("target", join(dir, "f"));
+    },
+    argv: ["add", "-A"],
+  },
+  "add -A refuses under core.safecrlf an LF file whose mtime alone changed": {
+    setup(git, dir) {
+      base(git, dir);
+      git("config", "core.autocrlf", "true");
+      git("config", "core.safecrlf", "true");
+    },
+    around: {
+      before(dir) {
+        for (const name of ["f", "g"]) utimesSync(join(dir, name), 1_600_000_000, 1_600_000_000);
+        nativeIn(dir)("update-index", "-q", "--refresh");
+        utimesSync(join(dir, "f"), 1_600_000_100, 1_600_000_100);
+        write(dir, "g", "edited\r\n");
+      },
+      after() {},
+    },
+    argv: ["add", "-A"],
+  },
+  "add -A stages a file under a directory that replaced a removed file": {
+    setup(git, dir) {
+      base(git, dir);
+      git("rm", "-q", "f");
+      mkdirSync(join(dir, "f"));
+      write(dir, "f/x", "x\n");
+    },
+    argv: ["add", "-A"],
+  },
+  "add -A stages a file under a directory that replaced a deleted tracked file": {
+    setup(git, dir) {
+      base(git, dir);
+      rmSync(join(dir, "f"));
+      mkdirSync(join(dir, "f"));
+      write(dir, "f/x", "x\n");
+    },
+    argv: ["add", "-A"],
+  },
   "stash push keeps the indexed mode of an edited file with core.fileMode false": {
     setup(git, dir) {
       base(git, dir);
@@ -884,6 +965,27 @@ test("add -A stores only bytes core.safecrlf passed, and writes the index once",
     assert.notEqual(staged.stdout, "mixed\nlines\n", "a blob core.safecrlf would refuse was staged");
     if (result.status === 0) assert.equal(staged.stdout, "checked\n");
     else assert.equal(staged.stdout, "g\n");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("add -A publishes deletions and additions in one index write", async () => {
+  const { dir, git } = repository();
+  try {
+    write(dir, "h", "h\n");
+    git("add", "h");
+    git("commit", "-q", "-m", "h");
+    rmSync(join(dir, "f"));
+    rmSync(join(dir, "g"));
+    write(dir, "n", "n\n");
+    const { filesystem, writes } = beforeFirstWrite(() => false, () => {});
+    const result = await waffle(dir, ["add", "-A"], filesystem);
+    assert.equal(result.status, 0, result.stderr);
+    // Under the command's index lock, each publication writes `index.waffle-new` and renames it.
+    const published = writes.filter((path) => path.endsWith("/.git/index.waffle-new"));
+    assert.equal(published.length, 1, `index published ${published.length} times`);
+    assert.equal(git("ls-files"), "h\nn\n");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

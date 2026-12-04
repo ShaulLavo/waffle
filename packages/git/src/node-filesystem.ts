@@ -1,7 +1,7 @@
 import * as fs from "node:fs/promises";
 // Node runs this module directly in tests, so the import names its file.
 import { rawNameError } from "./git-filesystem.ts";
-import type { GitCaller, GitFilesystem } from "./git-types";
+import type { GitCaller, GitFilesystem, GitStat } from "./git-types";
 
 const strict = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
@@ -43,6 +43,38 @@ function showRaw(bytes: Uint8Array) {
   return shown;
 }
 
+const BILLION = 1_000_000_000n;
+
+/**
+ * Stats with exact times. Upstream derives nanoseconds from `mtimeMs` and `ctimeMs`, doubles
+ * that lose them, so the times native Git records in the index would never match and every
+ * file it refreshed would read as changed. Seconds and nanoseconds given whole are used as they
+ * are.
+ */
+async function exactStat(
+  read: (path: string, options: { bigint: true }) => Promise<import("node:fs").BigIntStats>,
+  path: string,
+): Promise<GitStat> {
+  const stats = await read(path, { bigint: true });
+  return {
+    mode: Number(stats.mode),
+    size: Number(stats.size),
+    ino: Number(stats.ino),
+    mtimeMs: Number(stats.mtimeMs),
+    ctimeMs: Number(stats.ctimeMs),
+    mtimeSeconds: Number(stats.mtimeNs / BILLION),
+    mtimeNanoseconds: Number(stats.mtimeNs % BILLION),
+    ctimeSeconds: Number(stats.ctimeNs / BILLION),
+    ctimeNanoseconds: Number(stats.ctimeNs % BILLION),
+    uid: Number(stats.uid),
+    gid: Number(stats.gid),
+    dev: Number(stats.dev),
+    isFile: () => stats.isFile(),
+    isDirectory: () => stats.isDirectory(),
+    isSymbolicLink: () => stats.isSymbolicLink(),
+  };
+}
+
 /** The process's user and groups, where the platform has them. */
 const caller: GitCaller | undefined = process.getuid
   ? { uid: process.getuid(), gid: process.getgid!(), groups: process.getgroups?.() ?? [] }
@@ -65,8 +97,8 @@ export const nodeGitFilesystem: GitFilesystem = {
       await fs.mkdir(path);
     },
     rmdir: fs.rmdir,
-    stat: fs.stat,
-    lstat: fs.lstat,
+    stat: (path) => exactStat(fs.stat, path),
+    lstat: (path) => exactStat(fs.lstat, path),
     readlink: fs.readlink,
     symlink: (target, path) =>
       fs.symlink(typeof target === "string" ? target : Buffer.from(target), path),

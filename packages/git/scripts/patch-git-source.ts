@@ -1058,6 +1058,8 @@ const racyHunks: SourceHunk[] = [
     pristine: `          if (!stage || compareStats(stats, stage, filemode, trustino)) {`,
     patched: `          // Waffle: a racily clean or smudged entry's stats prove nothing, so hash the file.
           const racy = !!stage && statsUnproven(index, stage);
+          // Waffle: stats that prove a change, as native ie_match_stat decides before reading.
+          entry._statChanged = !!stage && !racy && compareStats(stats, stage, filemode, trustino);
           if (!stage || racy || compareStats(stats, stage, filemode, trustino)) {`,
   },
   {
@@ -1321,6 +1323,9 @@ const checkoutParityHunks: SourceHunk[] = [
     patched: `          workdirOid = await workdir.oid();
           // Waffle: a changed size lists the file as modified, as in native status.
           if (workdir._sizeChanged && sizeChanges) workdirOid = 'waffle-size-changed';
+          // Waffle: \`statChanges\` lists a file whose stats changed as modified, as native
+          // \`add\` re-reads it, whatever its content hashes to.
+          if (workdir._statChanged && statChanges) workdirOid = 'waffle-stat-changed';
         }`,
     core: true,
   },
@@ -1334,6 +1339,7 @@ const checkoutParityHunks: SourceHunk[] = [
     patched: `  ignored: shouldIgnore = false,
   refresh = true,
   sizeChanges = true,
+  statChanges = false,
 }) {`,
     core: true,
   },
@@ -1363,6 +1369,44 @@ const checkoutParityHunks: SourceHunk[] = [
     pristine: `  if (permissions & 0b001001001) {`,
     patched: `  // Waffle: only the owner's execute bit, as native ce_permissions decides.
   if (permissions & 0o100) {`,
+  },
+  {
+    // Native \`add -A\` removes deleted entries and adds changed files in one index write. Upstream
+    // \`remove\` wrote the index again, and deleted every entry under a path it did not hold.
+    pristine: `  force = false,
+  parallel = true,
+}) {
+  try {
+    assertParameter('fs', _fs);`,
+    patched: `  force = false,
+  parallel = true,
+  remove = [],
+}) {
+  try {
+    assertParameter('fs', _fs);`,
+    core: true,
+  },
+  {
+    pristine: `        const autocrlf = await config.get('core.autocrlf');
+        return addToIndex({
+          dir,
+          gitdir: updatedGitdir,
+          fs,
+          filepath,
+          index,
+          force,`,
+    patched: `        const autocrlf = await config.get('core.autocrlf');
+        // Waffle: remove exactly the named entries, all their stages, in the same index write;
+        // a refused add below writes nothing.
+        for (const path of remove) if (index._entries.has(path)) index.delete({ filepath: path });
+        return addToIndex({
+          dir,
+          gitdir: updatedGitdir,
+          fs,
+          filepath,
+          index,
+          force,`,
+    core: true,
   },
 ];
 

@@ -67,8 +67,9 @@ async function mergeCommit(context: GitContext, { parsed, target, ours, head }: 
     fastForwardOnly: parsed.flags.has("--ff-only"),
     message,
   };
-  // The checkout preflight prevents an untracked file from being overwritten.
-  await git.checkout({ ...context, ref: target.commit, dryRun: true, noUpdateHead: true });
+  // The checkout preflight prevents a local change or untracked file from being overwritten, and
+  // refuses with exit 1 as native's merge does.
+  await checkoutWorktree(context, { ref: target.commit, dryRun: true, noUpdateHead: true });
   try {
     await git.merge({ ...merge, abortOnConflict: false });
     await checkoutWorktree(context, { ref: ours });

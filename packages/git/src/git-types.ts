@@ -20,6 +20,11 @@ export interface GitStat {
   readonly ino: number;
   readonly mtimeMs: number;
   readonly ctimeMs: number;
+  /** Exact times, which upstream prefers to the millisecond doubles when given. */
+  readonly mtimeSeconds?: number;
+  readonly mtimeNanoseconds?: number;
+  readonly ctimeSeconds?: number;
+  readonly ctimeNanoseconds?: number;
   readonly uid: number;
   readonly gid: number;
   readonly dev: number;

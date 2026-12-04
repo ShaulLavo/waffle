@@ -147,26 +147,36 @@ async function gitAdd(context: GitContext, args: readonly string[]) {
 
 async function addPaths(context: GitContext, specs: string[], update: boolean, force: boolean) {
   await requireSafeNames(context);
-  // Upstream's scan writes refreshed stats to the index; `add` may still refuse a new path.
-  const rows = await git.statusMatrix({ ...context, ignored: force, refresh: false });
+  // Upstream's scan writes refreshed stats to the index; `add` may still refuse a new path. Like
+  // native `ie_match_stat`, a file whose stats match its stage-0 entry outside the racy window is
+  // not read again, so `core.safecrlf` never judges it; changed stats list it as modified.
+  const rows = await git.statusMatrix({
+    ...context,
+    ignored: force,
+    refresh: false,
+    statChanges: true,
+  });
   for (const spec of specs) await requirePath(context, spec, rows);
   const chosen = rows.filter(
     ([filepath, head, , stage]) =>
       selected(filepath, specs) && !(update && head === 0 && stage === 0),
   );
-  // Like native `ie_match_stat`, a file whose content matches its index entry is not read again,
-  // so `core.safecrlf` never judges a tracked file this command does not change.
-  const added = chosen.filter(([, , work, stage]) => work !== 0 && work !== stage);
+  // An unmerged path has no stage-0 entry to match, so adding it always resolves it.
+  const unmerged = await conflictStatus(context);
+  const added = chosen.filter(
+    ([filepath, , work, stage]) => work !== 0 && (work !== stage || unmerged.has(filepath)),
+  );
   requireNewPaths(context, added.map(([filepath]) => filepath));
   // Native updates tracked files first (`add_files_to_cache`), then adds new ones (`add_files`).
   const tracked = added.filter(([, , , stage]) => stage !== 0).map(([filepath]) => filepath);
   const fresh = added.filter(([, , , stage]) => stage === 0).map(([filepath]) => filepath);
   await checkConversions(context.fs, tracked.concat(fresh));
-  // One upstream `add` stores every path and writes the index once; its read of each file runs
-  // `core.safecrlf` on the bytes it stores, so a refusal writes no index.
-  if (added.length) await git.add({ ...context, filepath: tracked.concat(fresh), force });
-  for (const [filepath, , work] of chosen)
-    if (work === 0) await git.remove({ ...context, filepath });
+  const removed = chosen.filter(([, , work]) => work === 0).map(([filepath]) => filepath);
+  if (!added.length && !removed.length) return;
+  // One upstream `add` removes the deleted entries exactly, stores every path and writes the index
+  // once; its read of each file runs `core.safecrlf` on the bytes it stores, so a refusal writes
+  // no index.
+  await git.add({ ...context, filepath: tracked.concat(fresh), force, remove: removed });
 }
 
 async function requirePath(context: GitContext, spec: string, rows: git.StatusRow[]) {
