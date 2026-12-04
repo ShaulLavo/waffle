@@ -37,13 +37,22 @@ function groupExists(pid: number): boolean {
   }
 }
 
-/** Playwright may reject while its asynchronous launch cleanup still owns the profile.
- * Its call log records the PID of each detached browser process group it started. */
-export async function confirmPlaywrightLaunchExit(error: unknown, deadline: number): Promise<void> {
+/** Playwright may reject before its browser exits. Only use its process-group
+ * records for the bundled Firefox on Linux and macOS, where Gecko launches its
+ * children in the browser's group. macOS WebKit can use launchd for XPC helpers. */
+export async function confirmPlaywrightLaunchExit(
+  engine: string,
+  error: unknown,
+  deadline: number,
+): Promise<void> {
   const groups = launchProcessGroups(error);
-  if (!groups.length) return;
-  if (process.platform === "win32")
-    throw new Error("Cannot confirm Playwright process tree exit", { cause: error });
+  const platform = process.platform;
+  const macWebKit = engine === "webkit" && platform === "darwin";
+  if (!groups.length && !macWebKit) return;
+  if (engine !== "firefox" || (platform !== "linux" && platform !== "darwin"))
+    throw new Error(`Cannot confirm ${engine} shutdown from process groups on ${platform}`, {
+      cause: error,
+    });
   while (groups.some(groupExists)) {
     const remaining = deadline - performance.now();
     if (remaining <= 0) {

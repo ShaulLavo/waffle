@@ -77,8 +77,12 @@ test("embedded driver construction and repeated stop never acquire process inter
   expect([process.listenerCount("SIGINT"), process.listenerCount("SIGTERM")]).toEqual(before);
 });
 
+function launchFixtureRoot(): Promise<string> {
+  return mkdtemp(join(process.platform === "win32" ? tmpdir() : "/tmp", "w-pw-"));
+}
+
 test("Firefox startup can reject after teardown begins and still release its profile", async () => {
-  const root = await mkdtemp(join(tmpdir(), "w-launch-"));
+  const root = await launchFixtureRoot();
   const driver = new PlaywrightDriver("firefox", join(root, "host"));
   const entered = Promise.withResolvers<void>();
   const launch = Promise.withResolvers<never>();
@@ -115,7 +119,7 @@ test("Firefox startup can reject after teardown begins and still release its pro
 });
 
 test("a launch that never settles leaves its profile and reports unconfirmed cleanup", async () => {
-  const root = await mkdtemp(join(tmpdir(), "w-hung-"));
+  const root = await launchFixtureRoot();
   const driver = new PlaywrightDriver("firefox", join(root, "host"));
   const entered = Promise.withResolvers<string>();
   const launch = Promise.withResolvers<never>();
@@ -148,6 +152,38 @@ test("a launch that never settles leaves its profile and reports unconfirmed cle
   }
 });
 
+test.skipIf(process.platform !== "darwin")(
+  "a rejected macOS WebKit launch retains its profile after its process group exits",
+  async () => {
+    const root = await launchFixtureRoot();
+    const driver = new PlaywrightDriver("webkit", join(root, "host"));
+    const profile = Promise.withResolvers<string>();
+    const child = Bun.spawn([process.execPath, "-e", ""], { detached: true });
+    await child.exited;
+    const error = Object.assign(new Error("WebKit startup failed"), {
+      log: ["  - <launching> webkit", `  - <launched> pid=${child.pid}`],
+    });
+    const launcher = spyOn(engines.webkit, "launchPersistentContext").mockImplementation(
+      async (path) => {
+        await writeFile(join(path, "keep"), "owned");
+        profile.resolve(path);
+        throw error;
+      },
+    );
+    try {
+      await expect(driver.start(new AbortController().signal)).rejects.toBe(error);
+      const result = await driver.stop();
+      expect(result.session.status).toBe("unconfirmed");
+      expect(result.session.detail).toContain("Cannot confirm webkit shutdown from process groups");
+      expect(await readFile(join(await profile.promise, "keep"), "utf8")).toBe("owned");
+    } finally {
+      await driver.stop();
+      launcher.mockRestore();
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+);
+
 function killFixture(pid: number): void {
   try {
     process.kill(pid, "SIGKILL");
@@ -157,17 +193,29 @@ function killFixture(pid: number): void {
   }
 }
 
-test.skipIf(process.platform === "win32")(
+async function waitForFixtureReady(path: string, signal: AbortSignal): Promise<void> {
+  while (!(await Bun.file(path).exists())) {
+    signal.throwIfAborted();
+    await Bun.sleep(10);
+  }
+}
+
+test.skipIf(process.platform !== "linux" && process.platform !== "darwin")(
   "a timed-out Firefox launch retains its profile until the live child exits",
   async () => {
-    const root = await mkdtemp(join(tmpdir(), "w-live-"));
+    const root = await launchFixtureRoot();
     const executablePath = join(root, "firefox.ts");
     const pidFile = join(root, "firefox.pid");
+    const readyFile = join(root, "firefox.ready");
+    const launchTimeout = 60_000;
     await writeFile(
       executablePath,
       `#!${process.execPath}
-import { writeFileSync } from "node:fs";
+import { createReadStream, writeFileSync } from "node:fs";
 writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+createReadStream("", { fd: 3, autoClose: false }).once("data", () => {
+  writeFileSync(${JSON.stringify(readyFile)}, "ready");
+});
 process.stdout.write("Juggler listening to the pipe\\n");
 setInterval(() => {}, 1000);
 `,
@@ -178,15 +226,45 @@ setInterval(() => {}, 1000);
     const launcher = spyOn(engines.firefox, "launchPersistentContext").mockImplementation(
       (profile, options) => {
         launched.resolve(profile);
-        return nativeLaunch(profile, { ...options, executablePath, timeout: 1500 });
+        return nativeLaunch(profile, { ...options, executablePath, timeout: launchTimeout });
       },
     );
     const driver = new PlaywrightDriver("firefox", join(root, "host"));
     const realKill = process.kill.bind(process);
+    const readySignal = new AbortController();
+    const nativeSetTimeout = globalThis.setTimeout;
+    let expireLaunch: (() => void) | undefined;
+    const clock = spyOn(globalThis, "setTimeout").mockImplementation(
+      new Proxy(nativeSetTimeout, {
+        apply(timer, receiver: unknown, args: unknown[]) {
+          // Capture the launch watchdog while leaving the fixture's I/O on real timers.
+          const [callback, delay] = args;
+          if (
+            typeof callback === "function" &&
+            typeof delay === "number" &&
+            delay > 30_000 &&
+            delay <= launchTimeout
+          )
+            expireLaunch = () => Reflect.apply(callback, undefined, args.slice(2));
+          return Reflect.apply(timer, receiver, args);
+        },
+      }),
+    );
     let pid: number | undefined;
     let releaseSent = false;
     try {
       const starting = driver.start(new AbortController().signal);
+      await Promise.race([
+        waitForFixtureReady(
+          readyFile,
+          AbortSignal.any([readySignal.signal, AbortSignal.timeout(15_000)]),
+        ),
+        starting,
+      ]);
+      const expire = expireLaunch;
+      if (!expire) throw new Error("Playwright did not arm the launch timeout");
+      expireLaunch = undefined;
+      expire();
       await expect(starting).rejects.toMatchObject({ name: "TimeoutError" });
       const profile = await launched.promise;
       const childPid = Number(await readFile(pidFile, "utf8"));
@@ -209,11 +287,18 @@ setInterval(() => {}, 1000);
         realKill(childPid, "SIGKILL");
         releaseSent = true;
         expect((await stopping).session.status).toBe("confirmed");
-        expect((await readdir(root)).toSorted()).toEqual(["firefox.pid", "firefox.ts"]);
+        expect((await readdir(root)).toSorted()).toEqual([
+          "firefox.pid",
+          "firefox.ready",
+          "firefox.ts",
+        ]);
       } finally {
         signal.mockRestore();
       }
     } finally {
+      readySignal.abort();
+      clock.mockRestore();
+      expireLaunch?.();
       const childPid = pid ?? Number(await readFile(pidFile, "utf8").catch(() => ""));
       if (childPid > 1 && !releaseSent) killFixture(childPid);
       await driver.stop();

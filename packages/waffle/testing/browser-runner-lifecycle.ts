@@ -224,7 +224,7 @@ export class BrowserRunnerLifecycle {
   async launch(name: keyof typeof engines): Promise<Browser> {
     this.assertLive();
     const owner: Owner<Browser> = {
-      confirmFailedLaunch: confirmPlaywrightLaunchExit,
+      confirmFailedLaunch: (error, deadline) => confirmPlaywrightLaunchExit(name, error, deadline),
       observeClose: this.observeBrowserClose,
       creation: engines[name]
         .launch(this.launchOptions())
@@ -243,7 +243,7 @@ export class BrowserRunnerLifecycle {
   ): Promise<BrowserContext> {
     this.assertLive();
     const owner: Owner<BrowserContext> = {
-      confirmFailedLaunch: confirmPlaywrightLaunchExit,
+      confirmFailedLaunch: (error, deadline) => confirmPlaywrightLaunchExit(name, error, deadline),
       creation: engines[name]
         .launchPersistentContext(profile, {
           ...this.launchOptions(),
