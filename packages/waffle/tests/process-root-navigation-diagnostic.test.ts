@@ -32,6 +32,7 @@ import {
   rootHTML,
   sha256,
 } from "./process-root-navigation-diagnostic.ts";
+import { pauseOnceSpawning } from "./fixtures/navigation-wire-child.ts";
 
 const receipt = { navigationId: "page-1-target", clientPort: 34567, serverPort: 43037 };
 const request = `GET / HTTP/1.1\r\nx-waffle-navigation-id: ${receipt.navigationId}\r\n\r\n`;
@@ -321,21 +322,6 @@ function recordedCollectionPid(evidence: string): number | undefined {
  * Freeze the collector once its collection child exists, as a loaded host can deschedule it or
  * stall its fsyncs, so the child's preflight waits `ms` for the collector's acknowledgement.
  */
-async function pauseCollector(collector: number, ms: number): Promise<void> {
-  const children = `/proc/${collector}/task/${collector}/children`;
-  const start = performance.now();
-  while (readFileSync(children, "utf8").trim() === "") {
-    if (performance.now() - start > 20_000) throw new Error("Collector never spawned its child");
-    await Bun.sleep(1);
-  }
-  process.kill(collector, "SIGSTOP");
-  try {
-    await Bun.sleep(ms);
-  } finally {
-    process.kill(collector, "SIGCONT");
-  }
-}
-
 interface CollectorControl {
   readonly interrupt?: boolean;
   readonly breakSink?: boolean;
@@ -387,7 +373,7 @@ async function collectorControl({
     );
     const output = new Response(child.stdout).text();
     const errors = new Response(child.stderr).text();
-    if (pauseMs > 0) await pauseCollector(child.pid, pauseMs);
+    if (pauseMs > 0) await pauseOnceSpawning(child.pid, pauseMs);
     if (!breakSink) {
       await waitForReady(join(evidence, "fixture-ready.json"), child, errors);
       const owner = JSON.parse(readFileSync(join(evidence, "collector-owner.json"), "utf8"));

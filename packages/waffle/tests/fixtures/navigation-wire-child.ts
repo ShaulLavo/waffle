@@ -1,4 +1,4 @@
-import { writeFileSync, writeSync } from "node:fs";
+import { readFileSync, writeFileSync, writeSync } from "node:fs";
 
 export const wireText =
   "GET / HTTP/1.1\r\nx-waffle-navigation-id: page-1-target\r\n\r\n" +
@@ -7,6 +7,25 @@ export const wireText =
 export const captureDiagnostics = "synthetic capture warning\nlistening on lo, synthetic\n";
 export const captureTail =
   "synthetic capture error\n2 packets captured\n0 packets dropped by kernel\n";
+
+/**
+ * Freezes `pid` for `ms` once it has spawned its first child, as a storage or scheduler stall
+ * would. Linux only: it reads the child list from procfs.
+ */
+export async function pauseOnceSpawning(pid: number, ms: number): Promise<void> {
+  const children = `/proc/${pid}/task/${pid}/children`;
+  const start = performance.now();
+  while (readFileSync(children, "utf8").trim() === "") {
+    if (performance.now() - start > 20_000) throw new Error(`Process ${pid} never spawned a child`);
+    await Bun.sleep(1);
+  }
+  process.kill(pid, "SIGSTOP");
+  try {
+    await Bun.sleep(ms);
+  } finally {
+    process.kill(pid, "SIGCONT");
+  }
+}
 
 function runCapture(): void {
   if (process.env.WIRE_FILL === "1") writeSync(1, "x".repeat(600 * 1024));
