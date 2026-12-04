@@ -3,7 +3,8 @@ import { fileURLToPath } from "node:url";
 // alternating pairs (ABBA order), then an A/A session of the baseline against itself. Each row's
 // statistic is the median of per-pair ratios, oriented so above 1 means the candidate is better.
 // A row's noise allowance is the largest deviation from 1 in that row's A/A ratios; the row passes
-// at its floor, 1 - allowance, or better.
+// at its floor, 1 - allowance, or better. Each row also records both sides' measured values per
+// pair and their medians, the numbers an absolute target is fixed from.
 //
 // Headroom (design: Gates, part B, "Headroom"). A saturated generator or target endpoint (main
 // thread busy HEADROOM or more of its interval) understates the server it measures:
@@ -231,6 +232,8 @@ function ratios(a: Map<string, number>, b: Map<string, number>): Map<string, num
 
 interface Session {
   readonly ratios: Map<string, number[]>;
+  /** Measured values per row key, by pair: `a` and `b` as run. */
+  readonly measured: Map<string, { readonly a: number[]; readonly b: number[] }>;
   /** Saturated `a` endpoints per row key, by pair. */
   readonly saturated: Map<string, Saturated[]>;
 }
@@ -242,6 +245,9 @@ function session(
   label: string,
 ): Session {
   const collected = new Map<string, number[]>(expectedKeys.map((key) => [key, []]));
+  const measured = new Map(
+    expectedKeys.map((key) => [key, { a: [] as number[], b: [] as number[] }]),
+  );
   const saturated = new Map<string, Saturated[]>(expectedKeys.map((key) => [key, []]));
   for (let pair = 0; pair < pairs; pair++) {
     // ABBA: alternate which side runs first so drift does not favour one side.
@@ -251,6 +257,8 @@ function session(
     const lateLeft = left ?? bench(a, `${label} pair ${pair + 1} A`, aSide);
     for (const [key, value] of ratios(lateLeft.values, right.values)) {
       collected.get(key)!.push(value);
+      measured.get(key)!.a.push(lateLeft.values.get(key)!);
+      measured.get(key)!.b.push(right.values.get(key)!);
       const busy = lateLeft.saturated.get(scenarioOf(key)) ?? [];
       saturated.get(key)!.push(...busy.map((entry) => ({ pair: pair + 1, ...entry })));
     }
@@ -258,7 +266,7 @@ function session(
   for (const [key, values] of collected)
     if (values.length !== pairs || !values.every(Number.isFinite))
       throw new Error(`${label}: ${key} has ${values.length} of ${pairs} finite ratios`);
-  return { ratios: collected, saturated };
+  return { ratios: collected, measured, saturated };
 }
 
 const median = (values: readonly number[]) => {
@@ -286,10 +294,13 @@ try {
     const floor = 1 - allowance;
     const saturated = compared.saturated.get(key)!;
     const lowerBound = saturated.length > 0;
+    const { a, b } = compared.measured.get(key)!;
     return {
       row: key,
       ratios: values,
       median: statistic,
+      candidate: { values: a, median: median(a) },
+      baseline: { values: b, median: median(b) },
       allowance,
       floor,
       lowerBound,
