@@ -388,9 +388,12 @@ test("the page's end of a root image port closes when the image retires or the o
       dispose: () => host.dispose(),
       fault: () => worker.fail(),
     };
-    stops[stop]();
-    // Checked before disposal, which closes every port itself and would hide a missing close.
-    await until(() => closed.mock.calls.length > 0, `the port close on ${stop}`);
-    host.dispose();
+    try {
+      stops[stop]();
+      // Checked before disposal, which closes every port itself and would hide a missing close.
+      await until(() => closed.mock.calls.length > 0, `the port close on ${stop}`);
+    } finally {
+      host.dispose();
+    }
   }
 });
