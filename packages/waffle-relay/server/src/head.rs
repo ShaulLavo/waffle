@@ -8,25 +8,30 @@
 //! buffered bytes before the socket, so Hyper parses, routes and refuses (400, 431) as before.
 //!
 //! The reader follows the order in which Hyper reads and parses, so both reach the same verdict on
-//! the same bytes. Hyper's first read takes up to [`FIRST_READ`] bytes and parses them in full.
-//! After a partial head, Hyper parses again only when newly read bytes hold a head terminator
-//! ([`ends`]). A malformed line in a later fragment therefore goes unnoticed until the blank line
-//! arrives, and a peer that closes first gets no reply. [`read`] does the same, and [`Replay`]
-//! hands Hyper the same first read. A peer that closes before Hyper would act is closed here,
-//! without a reply, as Hyper closed it. The parse uses Hyper's parser, `httparse`, with Hyper's
-//! defaults: the default parser config and 100 headers.
+//! the same bytes. Hyper makes one read per parse decision. Its first read takes up to
+//! [`FIRST_READ`] bytes and parses them in full. After a partial head, Hyper parses again only when
+//! newly read bytes hold a head terminator ([`ends`]). A malformed line in a later read therefore
+//! goes unnoticed until the blank line arrives, and a peer that closes first gets no reply. [`read`]
+//! makes the same reads and decisions, and [`Replay`] hands Hyper the same first read. A peer that
+//! closes before Hyper would act is closed here, without a reply, as Hyper closed it. The parse
+//! uses Hyper's parser, `httparse`, with Hyper's defaults: the default parser config and 100
+//! headers.
 
+use std::future::poll_fn;
 use std::io;
+use std::mem::MaybeUninit;
 use std::pin::Pin;
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::net::TcpStream;
 
 /// How much the head buffer grows per read. Most request heads fit in one step.
 pub const STEP: usize = 1024;
 /// The most Hyper's first read takes: its initial read size.
 pub const FIRST_READ: usize = 8192;
+/// The most a later read takes: the relay's head limit. Hyper's buffer has grown to 16 KiB by its
+/// second read.
+const MAX_READ: usize = 16 * 1024;
 /// Hyper's default header count limit.
 const MAX_HEADERS: usize = 100;
 
@@ -37,55 +42,54 @@ pub struct Head {
     first_read: usize,
 }
 
-/// Reads from `stream` until Hyper would act on the bytes read: a complete or malformed head, or a
+/// Reads from `io` until Hyper would act on the bytes read: a complete or malformed head, or a
 /// partial head that reaches `limit`. Returns `None` if the peer closes first. Capacity grows by at
-/// most [`STEP`] and never past `limit`.
-pub async fn read(stream: &TcpStream, limit: usize) -> io::Result<Option<Head>> {
+/// most [`STEP`] past the bytes read and never past `limit`.
+pub async fn read<T: AsyncRead + Unpin>(io: &mut T, limit: usize) -> io::Result<Option<Head>> {
     let mut bytes = Vec::new();
     let mut first_read = None;
     loop {
-        stream.readable().await?;
         let checked = bytes.len();
         let cap = match first_read {
             None => FIRST_READ.min(limit),
             Some(_) => limit,
         };
-        let open = fill(stream, &mut bytes, cap)?;
-        if bytes.len() == checked && open {
-            continue;
-        }
-        if bytes.len() > checked {
-            let first = *first_read.get_or_insert(bytes.len());
-            // Hyper's first read parses in full; later reads parse only once a terminator arrives.
-            let decided = (first == bytes.len() || ends(&bytes, checked)) && !partial(&bytes);
-            if decided || bytes.len() >= limit {
-                return Ok(Some(Head {
-                    bytes,
-                    first_read: first,
-                }));
-            }
-        }
-        if !open {
+        if read_once(io, &mut bytes, cap).await? == 0 {
             return Ok(None);
+        }
+        let first = *first_read.get_or_insert(bytes.len());
+        // Hyper's first read parses in full; later reads parse only once a terminator arrives.
+        let decided = (first == bytes.len() || ends(&bytes, checked)) && !partial(&bytes);
+        if decided || bytes.len() >= limit {
+            return Ok(Some(Head {
+                bytes,
+                first_read: first,
+            }));
         }
     }
 }
 
-/// Reads what the socket holds into `bytes`, up to `cap` bytes in all, growing by [`STEP`].
-/// Returns false once the peer has closed.
-fn fill(stream: &TcpStream, bytes: &mut Vec<u8>, cap: usize) -> io::Result<bool> {
-    while bytes.len() < cap {
-        if bytes.len() == bytes.capacity() {
-            bytes.reserve_exact(STEP.min(cap - bytes.len()));
-        }
-        match stream.try_read_buf(bytes) {
-            Ok(0) => return Ok(false),
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(true),
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(true)
+/// Makes one read from `io`, as Hyper makes one read per parse decision, and appends what it
+/// returns to `bytes`, up to `cap` bytes in all. Returns the count read, zero once the peer has
+/// closed. `bytes` grows to a whole number of [`STEP`]s, capped at `cap`.
+async fn read_once<T: AsyncRead + Unpin>(
+    io: &mut T,
+    bytes: &mut Vec<u8>,
+    cap: usize,
+) -> io::Result<usize> {
+    poll_fn(|cx| {
+        // The read buffer lives on the stack for one poll, so a waiting connection holds none.
+        let mut scratch = [MaybeUninit::<u8>::uninit(); MAX_READ];
+        let room = (cap - bytes.len()).min(MAX_READ);
+        let mut buf = ReadBuf::uninit(&mut scratch[..room]);
+        ready!(Pin::new(&mut *io).poll_read(cx, &mut buf))?;
+        let read = buf.filled();
+        let grown = (bytes.len() + read.len()).next_multiple_of(STEP).min(cap);
+        bytes.reserve_exact(grown - bytes.len());
+        bytes.extend_from_slice(read);
+        Poll::Ready(Ok(read.len()))
+    })
+    .await
 }
 
 /// Whether `bytes` are the start of a request head that is not yet complete.
@@ -187,8 +191,9 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Replay<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::VecDeque;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
+    use tokio::net::{TcpListener, TcpStream};
 
     async fn pair() -> (TcpStream, TcpStream) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -197,6 +202,67 @@ mod tests {
             .unwrap();
         let (server, _) = listener.accept().await.unwrap();
         (client, server)
+    }
+
+    /// What a scripted socket does on one read.
+    enum Step {
+        /// Bytes waiting in the socket. A read takes as many as fit and leaves the rest waiting.
+        Bytes(Vec<u8>),
+        /// Nothing waiting: the read is pending until the next step.
+        Wait,
+    }
+
+    /// A socket that plays its steps, one per read, then reports that the peer closed.
+    struct Script(VecDeque<Step>);
+
+    impl Script {
+        /// `fragments` arriving one at a time, each after the reader has waited for it.
+        fn fragments(fragments: &[&[u8]]) -> Script {
+            let steps = fragments
+                .iter()
+                .flat_map(|fragment| [Step::Wait, Step::Bytes(fragment.to_vec())]);
+            Script(steps.collect())
+        }
+
+        /// `fragments` each already waiting when the reader reads again.
+        fn queued(fragments: &[&[u8]]) -> Script {
+            let steps = fragments
+                .iter()
+                .map(|fragment| Step::Bytes(fragment.to_vec()));
+            Script(steps.collect())
+        }
+    }
+
+    impl AsyncRead for Script {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            match self.0.pop_front() {
+                None => Poll::Ready(Ok(())),
+                Some(Step::Wait) => {
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                }
+                Some(Step::Bytes(mut bytes)) => {
+                    let count = bytes.len().min(buf.remaining());
+                    buf.put_slice(&bytes[..count]);
+                    if count < bytes.len() {
+                        self.0.push_front(Step::Bytes(bytes.split_off(count)));
+                    }
+                    Poll::Ready(Ok(()))
+                }
+            }
+        }
+    }
+
+    async fn read_script(mut script: Script, limit: usize) -> Option<Head> {
+        read(&mut script, limit).await.unwrap()
+    }
+
+    async fn fragmented(fragments: &[&[u8]]) -> Option<Head> {
+        read_script(Script::fragments(fragments), 16 * 1024).await
     }
 
     #[test]
@@ -231,42 +297,48 @@ mod tests {
         assert!(!ends(b"\r\n\r\nGET / HTTP/1.1\r\n", 8));
     }
 
-    /// Sends `fragments` with a pause after each, then closes if `close`, and returns the read.
-    async fn fragmented(fragments: &[&[u8]], close: bool) -> Option<Head> {
-        let (mut client, server) = pair().await;
-        let sending = async {
-            for fragment in fragments {
-                client.write_all(fragment).await.unwrap();
-                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
-            }
-            if close {
-                client.shutdown().await.unwrap();
-            }
-        };
-        let (read, ()) = tokio::join!(read(&server, 16 * 1024), sending);
-        read.unwrap()
-    }
-
     #[tokio::test]
-    async fn a_malformed_line_in_a_later_fragment_waits_for_the_blank_line() {
+    async fn a_malformed_line_in_a_later_read_waits_for_the_blank_line() {
         let start: &[u8] = b"GET / HTTP/1.1\r\nHost: a\r\n";
         let malformed: &[u8] = b"Bad Header: x\r\n";
-        assert!(fragmented(&[start, malformed], true).await.is_none());
-        let head = fragmented(&[start, malformed, b"\r\n"], false)
-            .await
-            .unwrap();
+        assert!(fragmented(&[start, malformed]).await.is_none());
+        let head = fragmented(&[start, malformed, b"\r\n"]).await.unwrap();
         assert_eq!(head.first_read, start.len());
         assert!(head.bytes.ends_with(b"x\r\n\r\n"));
+    }
+
+    /// A short first read is a parse decision of its own, as in Hyper. The next fragment, already
+    /// waiting when the reader reads again, is a later read that is only scanned for a terminator.
+    #[tokio::test]
+    async fn a_short_first_read_ends_the_full_parse() {
+        let start: &[u8] = b"GET / HTTP/1.1\r\nHost: a\r\n";
+        let malformed: &[u8] = b"Bad Header: x\r\n";
+        let read = read_script(Script::queued(&[start, malformed]), 16 * 1024).await;
+        assert!(read.is_none());
+        let script = Script::queued(&[start, malformed, b"\r\n"]);
+        let head = read_script(script, 16 * 1024).await.unwrap();
+        assert_eq!(
+            (head.first_read, head.bytes.len()),
+            (start.len(), start.len() + 17)
+        );
     }
 
     #[tokio::test]
     async fn a_malformed_first_read_is_handed_over_at_once() {
         let first: &[u8] = b"GET / HTTP/1.1\r\nBad Header: x\r\n";
-        let head = fragmented(&[first], false).await.unwrap();
+        let head = fragmented(&[first]).await.unwrap();
         assert_eq!(
             (head.bytes.as_slice(), head.first_read),
             (first, first.len())
         );
+        // The first read takes up to Hyper's first read size in one read, past the first step.
+        let long = format!(
+            "GET / HTTP/1.1\r\nX-Fill: {}\r\nBad Header: x\r\n",
+            "a".repeat(5000)
+        );
+        let head = fragmented(&[long.as_bytes()]).await.unwrap();
+        assert_eq!(head.first_read, long.len());
+        assert!(head.bytes.capacity() <= long.len() + STEP);
     }
 
     #[tokio::test]
@@ -274,21 +346,21 @@ mod tests {
         let head = format!("GET / HTTP/1.1\r\nX-Fill: {}\r\n\r\n", "a".repeat(3000));
         let mut fragments: Vec<&[u8]> = head.as_bytes().chunks(700).collect();
         fragments.push(b"tail");
-        let read = fragmented(&fragments, false).await.unwrap();
-        assert!(read.bytes.starts_with(head.as_bytes()));
+        let read = fragmented(&fragments).await.unwrap();
+        assert_eq!(read.bytes, head.as_bytes());
         assert!(read.bytes.capacity() <= read.bytes.len() + STEP);
-        assert!(read.first_read < head.len());
+        assert_eq!(read.first_read, 700);
     }
 
     #[tokio::test]
     async fn the_read_stops_at_the_limit_and_closes_at_eof() {
-        let (mut client, server) = pair().await;
-        client.write_all(&[b'a'; 5000]).await.unwrap();
-        let head = read(&server, 4096).await.unwrap().unwrap();
+        let head = read_script(Script::queued(&[&[b'a'; 5000]]), 4096)
+            .await
+            .unwrap();
         assert_eq!((head.bytes.len(), head.bytes.capacity()), (4096, 4096));
 
-        assert!(fragmented(&[b"GET / HT"], true).await.is_none());
-        assert!(fragmented(&[], true).await.is_none());
+        assert!(fragmented(&[b"GET / HT"]).await.is_none());
+        assert!(fragmented(&[]).await.is_none());
     }
 
     #[tokio::test]

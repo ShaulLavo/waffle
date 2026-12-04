@@ -15,6 +15,7 @@
 
 use std::future::Future;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -22,10 +23,11 @@ use std::time::{Duration, Instant};
 use http_body_util::Full;
 use hyper::body::{Bytes, Incoming};
 use hyper::header::UPGRADE;
+use hyper::rt::{Sleep, Timer};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
 use serde_json::json;
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio_util::sync::CancellationToken;
@@ -425,7 +427,8 @@ async fn serve(
     let (task_relay, logger) = (relay.clone(), logger.clone());
     relay.spawn(async move {
         let relay = task_relay;
-        let reading = tokio::time::timeout_at(deadline, head::read(&stream, MAX_HEAD_BYTES));
+        let mut stream = stream;
+        let reading = tokio::time::timeout_at(deadline, head::read(&mut stream, MAX_HEAD_BYTES));
         let read = tokio::select! {
             read = reading => read,
             () = relay.shutdown.cancelled() => return,
@@ -440,57 +443,81 @@ async fn serve(
     });
 }
 
-/// Hands the connection and its buffered head to Hyper, which parses, refuses or routes it.
-/// Boxed by the caller so a connection still reading its head does not reserve Hyper's state.
+/// Hands the connection and its buffered head to Hyper, which parses, refuses or routes it, and
+/// returns the future that serves it. Boxed by the caller so a connection still reading its head
+/// does not reserve Hyper's state.
 ///
-/// Hyper has no timer. The head deadline stays the instant set at accept: until Hyper hands the
-/// parsed head to the service, reaching it closes the connection without a reply, as Hyper's own
-/// header timeout did. Like Hyper's timer, it never preempts a head Hyper already holds in full.
-async fn respond_once<T>(
+/// Hyper keeps its header read timeout, and with it the rules main had: the timeout closes the
+/// connection without a reply, Hyper checks it only while the head is incomplete, and a refusal
+/// Hyper has decided is written in full. [`HeadTimer`] ends that timeout at `deadline`, the
+/// instant set at accept, however late Hyper first polls.
+fn respond_once<T>(
     io: T,
     deadline: tokio::time::Instant,
     relay: Arc<Relay>,
     logger: Logger,
     route: Route,
     lease: Lease,
-) where
+) -> impl Future<Output = ()> + Send
+where
     T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
     let lease = Arc::new(lease);
     let shutdown = relay.shutdown.clone();
-    let parsed = Arc::new(AtomicBool::new(false));
-    let head_deadline = {
-        let parsed = parsed.clone();
-        async move {
-            tokio::time::sleep_until(deadline).await;
-            if parsed.load(Ordering::Acquire) {
-                std::future::pending::<()>().await;
-            }
-        }
-    };
+    let header_timeout = Duration::from_millis(u64::from(relay.policy.limits.header_timeout_ms));
     let service = service_fn(move |request| {
-        parsed.store(true, Ordering::Release);
         let (relay, logger, lease) = (relay.clone(), logger.clone(), lease.clone());
         async move {
             let response = respond(&relay, &logger, route, lease, request).await;
             Ok::<_, std::convert::Infallible>(response)
         }
     });
+    let timer = HeadTimer {
+        deadline: deadline.into_std(),
+    };
     let connection = http1::Builder::new()
-        .header_read_timeout(None)
+        .timer(timer)
+        .header_read_timeout(header_timeout)
         .keep_alive(false)
         .max_buf_size(MAX_HEAD_BYTES)
         .serve_connection(TokioIo::new(io), service)
         .with_upgrades();
-    tokio::pin!(connection);
-    tokio::select! {
-        biased;
-        _ = connection.as_mut() => {}
-        () = shutdown.cancelled() => {
-            connection.as_mut().graceful_shutdown();
-            let _ = connection.await;
+    async move {
+        tokio::pin!(connection);
+        tokio::select! {
+            _ = connection.as_mut() => {}
+            () = shutdown.cancelled() => {
+                connection.as_mut().graceful_shutdown();
+                let _ = connection.await;
+            }
         }
-        () = head_deadline => {}
+    }
+}
+
+/// Hyper's timer for one connection: Tokio's, with no sleep running past the head deadline set at
+/// accept. With keep-alive off, Hyper's HTTP/1 server sleeps only for its header read timeout,
+/// which it starts at its first head poll as that poll's time plus the configured timeout. The
+/// deadline is the accept time plus the same timeout, so it is never later and always wins.
+#[derive(Clone, Copy)]
+struct HeadTimer {
+    deadline: Instant,
+}
+
+impl Timer for HeadTimer {
+    fn sleep(&self, duration: Duration) -> Pin<Box<dyn Sleep>> {
+        self.sleep_until(self.now() + duration)
+    }
+
+    fn sleep_until(&self, deadline: Instant) -> Pin<Box<dyn Sleep>> {
+        TokioTimer::new().sleep_until(deadline.min(self.deadline))
+    }
+
+    fn now(&self) -> Instant {
+        TokioTimer::new().now()
+    }
+
+    fn reset(&self, sleep: &mut Pin<Box<dyn Sleep>>, deadline: Instant) {
+        TokioTimer::new().reset(sleep, deadline.min(self.deadline));
     }
 }
 
@@ -552,19 +579,30 @@ mod tests {
 
     use futures_util::FutureExt;
 
-    /// Hyper's stage with `head` already sent, a deadline five seconds from now, and the clock
-    /// advanced by `advance` after the handoff. Returns the virtual time the stage took and the
-    /// reply.
-    async fn handed_over(head: &[u8], advance: Duration) -> (Duration, Vec<u8>) {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let policy = Policy::new(&[7; 32], vec![], None, Limits::default(), vec![]).unwrap();
+    /// Hyper's stage for `io`, with a head deadline five seconds from now: the default header
+    /// timeout, as if the connection had just been accepted. The stage is built before it returns.
+    fn stage<T>(io: T) -> impl Future<Output = ()>
+    where
+        T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
+        let limits = Limits::default();
+        assert_eq!(limits.header_timeout_ms, 5000);
+        let policy = Policy::new(&[7; 32], vec![], None, limits, vec![]).unwrap();
         let relay = Arc::new(Relay::for_tests(policy));
         let lease = relay.leases.try_take().unwrap();
         let (logger, _writer) = Logger::start(tokio::io::sink());
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        respond_once(io, deadline, relay, logger, Route::Relay, lease)
+    }
+
+    /// Builds Hyper's stage with `head` already sent, advances the clock by `advance`, and only
+    /// then polls the stage. Returns the virtual time from that first poll to the close, and the
+    /// reply.
+    async fn handed_over(head: &[u8], advance: Duration) -> (Duration, Vec<u8>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let (mut client, server) = tokio::io::duplex(4096);
         client.write_all(head).await.unwrap();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        let stage = respond_once(server, deadline, relay, logger, Route::Relay, lease);
+        let stage = stage(server);
         tokio::time::advance(advance).await;
         let start = tokio::time::Instant::now();
         stage.await;
@@ -577,16 +615,42 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn the_head_deadline_stays_the_instant_set_at_accept() {
         let partial = b"GET /healthz HTTP/1.1\r\nHost: a\r\n";
-        // Hyper waits for the rest of the head until the original deadline, not a fresh budget.
+        // Hyper waits for the rest of the head until the original deadline, however late it
+        // first polls, not for a fresh budget.
         let (took, reply) = handed_over(partial, Duration::from_secs(2)).await;
         assert_eq!((took, reply.as_slice()), (Duration::from_secs(3), &b""[..]));
-        // A handoff that runs past the deadline closes at once.
+        // A first poll past the deadline closes at once.
         let (took, reply) = handed_over(partial, Duration::from_secs(6)).await;
         assert_eq!((took, reply.as_slice()), (Duration::ZERO, &b""[..]));
         // A head Hyper already holds in full is still answered, as Hyper's timer allowed.
         let complete = b"GET /healthz HTTP/1.1\r\nHost: a\r\n\r\n";
         let (_, reply) = handed_over(complete, Duration::from_secs(6)).await;
         assert!(reply.starts_with(b"HTTP/1.1 200 OK\r\n"));
+    }
+
+    /// A refusal Hyper has decided is written in full, even when the client takes it only after
+    /// the head deadline.
+    #[tokio::test(start_paused = true)]
+    async fn a_refusal_is_written_in_full_after_the_head_deadline() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // The pipe holds the malformed head but not the 400, so Hyper's write waits for the client.
+        let head = b"GET / HTTP/1.1\r\nA B\r\n\r\n";
+        let (mut client, server) = tokio::io::duplex(head.len());
+        client.write_all(head).await.unwrap();
+        let stage = tokio::spawn(stage(server));
+        // The clock moves only once Hyper waits on the full pipe, and moves past the deadline.
+        tokio::time::sleep(Duration::from_secs(6)).await;
+        let mut reply = Vec::new();
+        client.read_to_end(&mut reply).await.unwrap();
+        stage.await.unwrap();
+        let reply = String::from_utf8(reply).unwrap();
+        assert!(reply.len() > head.len(), "{reply:?}");
+        assert!(
+            reply.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+            "{reply:?}"
+        );
+        assert!(reply.contains("\r\ncontent-length: 0\r\n"), "{reply:?}");
+        assert!(reply.ends_with("\r\n\r\n"), "{reply:?}");
     }
 
     #[test]
