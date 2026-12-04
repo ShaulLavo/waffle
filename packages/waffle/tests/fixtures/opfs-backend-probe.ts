@@ -509,6 +509,24 @@ async function probeDetachedClose() {
   }
 }
 
+/** Hold the kernel's "retire" request to the page until the probe delivers it. */
+function holdRetire() {
+  const sent = Promise.withResolvers<() => void>();
+  const post = MessagePort.prototype.postMessage;
+  MessagePort.prototype.postMessage = new Proxy(post, {
+    apply(send, port, args) {
+      if (args[0] !== "retire") return Reflect.apply(send, port, args);
+      sent.resolve(() => Reflect.apply(send, port, args));
+    },
+  });
+  return {
+    sent: sent.promise,
+    restore: () => {
+      MessagePort.prototype.postMessage = post;
+    },
+  };
+}
+
 /** Yield whole event-loop turns, so every message and lock grant already queued is delivered. */
 async function drain(turns = 20) {
   for (let turn = 0; turn < turns; turn++) await new Promise((resolve) => setImmediate(resolve));
@@ -549,21 +567,14 @@ async function probeLockHandoff() {
     if (Date.now() > waiting) throw new Error("The successor never waited on the workspace lock");
     await Bun.sleep(1);
   }
-  const retire = Promise.withResolvers<() => void>();
-  const post = MessagePort.prototype.postMessage;
-  MessagePort.prototype.postMessage = new Proxy(post, {
-    apply(send, port, args) {
-      if (args[0] !== "retire") return Reflect.apply(send, port, args);
-      retire.resolve(() => Reflect.apply(send, port, args));
-    },
-  });
+  const retire = holdRetire();
   const clock = holdCloseDeadline();
   try {
     let unmountSettled = false;
     const unmounting = outcome(fs.mounts.unmount(root!.id)).finally(() => (unmountSettled = true));
     await received.promise;
     await clock.expire();
-    const deliver = await retire.promise;
+    const deliver = await retire.sent;
     await drain();
     const whileRetireHeld = {
       events: events.slice(),
@@ -582,7 +593,7 @@ async function probeLockHandoff() {
     };
   } finally {
     clock.restore();
-    MessagePort.prototype.postMessage = post;
+    retire.restore();
     await successor.dispose().catch(() => {});
     await fs.dispose().catch(() => {});
   }
@@ -608,21 +619,14 @@ async function probeLossWhileRetiring() {
   const reference = await fs.root("/");
   await fs.mounts.unmount(root!.id, { detach: true });
   await fs.mounts.mount({ at: "/", type: "diskfs", workspace: replacement });
-  const retire = Promise.withResolvers<() => void>();
-  const post = MessagePort.prototype.postMessage;
-  MessagePort.prototype.postMessage = new Proxy(post, {
-    apply(send, port, args) {
-      if (args[0] !== "retire") return Reflect.apply(send, port, args);
-      retire.resolve(() => Reflect.apply(send, port, args));
-    },
-  });
+  const retire = holdRetire();
   const clock = holdCloseDeadline();
   try {
     let closeSettled = false;
     const closing = outcome(reference.close()).finally(() => (closeSettled = true));
     await received.promise;
     await clock.expire();
-    const deliver = await retire.promise;
+    const deliver = await retire.sent;
     io.fail();
     await drain();
     const afterLoss = { closeSettled, lockHeld: locks.held(lock), ownerLost: fs.ownershipLost };
@@ -640,7 +644,7 @@ async function probeLossWhileRetiring() {
     };
   } finally {
     clock.restore();
-    MessagePort.prototype.postMessage = post;
+    retire.restore();
     await fs.dispose().catch(() => {});
   }
 }
