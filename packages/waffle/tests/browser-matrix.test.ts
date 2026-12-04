@@ -34,8 +34,10 @@ const assetRecovery = "asset-load-recovery";
 const notificationFairness = "notification-fairness";
 const reporterPrepare = "reporter-controls-prepare";
 const reporterChromium = "reporter-controls-chromium";
+const reporterFirefox = "reporter-controls-firefox";
 const reporterWebkit = "reporter-controls-webkit";
-const reporterControls = [reporterPrepare, reporterChromium, reporterWebkit];
+const reporterEngines = [reporterChromium, reporterFirefox, reporterWebkit];
+const reporterControls = [reporterPrepare].concat(reporterEngines);
 const processControls = "process-recycling-controls";
 const gpuAsyncControls = "gpu-async-controls";
 const runtimeIsolatedRunners = chromiumOnly.concat([
@@ -51,6 +53,7 @@ function isolatedEngines(runner: string): string {
     return "";
   if (runner === reporterPrepare) return "--prepare";
   if (runner === reporterChromium) return "chromium,--prepared";
+  if (runner === reporterFirefox) return "firefox,--prepared";
   if (runner === reporterWebkit) return "webkit,--prepared";
   if (runner === gpuAsyncControls) return "--ci,chromium,webkit";
   if (runner === processControls || runner === networkControls) return "--page-controls,chromium";
@@ -115,7 +118,7 @@ if (${JSON.stringify(isolatedRunners)}.includes(name)) {
   if (!names.every((entry) => existsSync(entry + ".webkit.finished"))) throw Error("early continuity");
   if (!existsSync("bootstrap-arrival.finished") || !existsSync("gpu-async.webkit.finished")) throw Error("early isolated before webkit");
   if (name === "reporter-controls-prepare" && !${JSON.stringify(runtimeIsolatedRunners)}.every((entry) => existsSync(entry + ".finished"))) throw Error("early reporter prepare");
-  if ((name === "reporter-controls-chromium" || name === "reporter-controls-webkit") && !existsSync("reporter-controls-prepare.finished")) throw Error("reporter engine ran before prepare");
+  if (${JSON.stringify(reporterEngines)}.includes(name) && !existsSync("reporter-controls-prepare.finished")) throw Error("reporter engine ran before prepare");
   writeFileSync(name + ".scratch", scratch);
   writeFileSync(name + ".finished", engines);
   if (process.env.MATRIX_FAIL.split("|").includes(name + ":" + engines)) throw Error("fixture failure");

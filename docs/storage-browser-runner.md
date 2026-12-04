@@ -53,13 +53,14 @@ To run the page reporter's local failure and real-storage controls from the Waff
 checkout, use the cached Playwright engines:
 
 ```sh
-bun packages/waffle/tests/page-runner/browser-controls-runner.ts chromium webkit --result /absolute/controls.json
+bun packages/waffle/tests/page-runner/browser-controls-runner.ts chromium firefox webkit --result /absolute/controls.json
 ```
 
 These controls test reporting failures, the original Worker timeout, document death,
-and exact-name cleanup without deleting foreign-prefix storage. They do not count
-as an iOS storage-suite run. The standard browser matrix and CI run these controls
-on Chromium and WebKit. Unit and fake-driver controls run under `bun run test`.
+and exact-name cleanup without deleting foreign-prefix storage. The standard browser
+matrix and CI run the reporter controls in Chromium and WebKit. Firefox runs the
+key-press and named-workspace cleanup controls. Unit and fake-driver controls run
+under `bun run test`. The iOS storage suite uses the native runner above.
 
 ## Peer documents
 

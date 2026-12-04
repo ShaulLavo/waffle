@@ -219,7 +219,7 @@ class StorageDriver extends PlaywrightDriver {
   }
 }
 export async function hostStorageControl(
-  engine: "chromium" | "webkit",
+  engine: "chromium" | "firefox" | "webkit",
   mode: string,
   root: string,
 ): Promise<void> {
