@@ -23,7 +23,7 @@ function isCoreAbbrev({ section, subsection, name }: ConfigLine) {
   return section?.toLowerCase() === "core" && name?.toLowerCase() === "abbrev";
 }
 
-async function abbrevValue(context: GitContext, entry: ConfigLine): Promise<AbbrevLength> {
+export async function abbrevValue(context: GitContext, entry: ConfigLine): Promise<AbbrevLength> {
   const { value, line } = entry;
   if (typeof value !== "string")
     return badConfigVariable(context, "core.abbrev", line, "missing value for 'core.abbrev'");
