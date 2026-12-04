@@ -470,16 +470,27 @@ async function probeDetachedClose() {
   stuckIo.onUnansweredClose = () => received.resolve();
   const stopped = Promise.withResolvers<void>();
   stuckIo.onTerminate = () => stopped.resolve();
+  const remote = Reflect.get(Reflect.get(kernel.kernel, "remote"), "objects") as Map<
+    number,
+    object
+  >;
+  const handlesBeforeClose = remote.size;
   const clock = holdCloseDeadline();
   try {
-    const closing = outcome(root.close());
+    const closing = root.close().then(
+      () => "ok",
+      (error: Error) => `${(error as { errno?: string }).errno}: ${error.message}`,
+    );
     await received.promise;
     await clock.expire();
-    await closing;
+    const closed = await closing;
+    const rootHandleReleased = remote.size === handlesBeforeClose - 1;
     await stopped.promise;
     const flushed = await outcome(fs.flush());
     const text = await fs.readText("/pending.txt").catch((error) => error.constructor.name);
     return {
+      closed,
+      rootHandleReleased,
       write,
       commitsBeforeClose,
       committed: healthyIo.commits > commitsBeforeClose,
@@ -498,7 +509,89 @@ async function probeDetachedClose() {
   }
 }
 
+/** Yield whole event-loop turns, so every message and lock grant already queued is delivered. */
+async function drain(turns = 20) {
+  for (let turn = 0; turn < turns; turn++) await new Promise((resolve) => setImmediate(resolve));
+}
+
+/**
+ * Time out the close of a page-owned root while a successor already waits on its workspace
+ * lock, and hold the kernel's "retire" request before the page sees it. The successor must not
+ * get the lock until the page has stopped the old I/O Worker; then it reads the acknowledged write.
+ */
+async function probeLockHandoff() {
+  const name = "opfs-close-timeout-handoff";
+  const lock = `waffle-diskfs-lock-${name}`;
+  const fs = new SharedFilesystem({ storage: "opfs", name, worker: "./kernel-worker.js" });
+  await fs.ready();
+  await fs.writeFile("/handoff.txt", "kept");
+  const [root, ...support] = fs.mounts.list();
+  for (const mount of support.reverse()) await fs.mounts.unmount(mount.id);
+  const events: string[] = [];
+  const io = PageWorker.io[0]!;
+  const received = Promise.withResolvers<void>();
+  io.onUnansweredClose = () => received.resolve();
+  io.onTerminate = () => events.push("old worker terminated");
+  const request = locks.request.bind(locks);
+  locks.request = (lockName, options, callback) =>
+    request(lockName, options, (granted) => {
+      if (granted && lockName === lock) events.push("successor granted");
+      return callback(granted);
+    });
+  const successor = new SharedFilesystem({
+    storage: "opfs",
+    name,
+    worker: "./kernel-worker.js",
+    onBusy: "wait",
+  });
+  const waiting = Date.now() + 2_000;
+  while (locks.requested.filter((requested) => requested === lock).length < 2) {
+    if (Date.now() > waiting) throw new Error("The successor never waited on the workspace lock");
+    await Bun.sleep(1);
+  }
+  const retire = Promise.withResolvers<() => void>();
+  const post = MessagePort.prototype.postMessage;
+  MessagePort.prototype.postMessage = new Proxy(post, {
+    apply(send, port, args) {
+      if (args[0] !== "retire") return Reflect.apply(send, port, args);
+      retire.resolve(() => Reflect.apply(send, port, args));
+    },
+  });
+  const clock = holdCloseDeadline();
+  try {
+    let unmountSettled = false;
+    const unmounting = outcome(fs.mounts.unmount(root!.id)).finally(() => (unmountSettled = true));
+    await received.promise;
+    await clock.expire();
+    const deliver = await retire.promise;
+    await drain();
+    const whileRetireHeld = {
+      events: events.slice(),
+      lockHeld: locks.held(lock),
+      unmountSettled,
+    };
+    deliver();
+    const result = await unmounting;
+    await successor.ready();
+    return {
+      whileRetireHeld,
+      result,
+      events,
+      text: await successor.readText("/handoff.txt"),
+      ownerLost: fs.ownershipLost,
+    };
+  } finally {
+    clock.restore();
+    MessagePort.prototype.postMessage = post;
+    await successor.dispose().catch(() => {});
+    await fs.dispose().catch(() => {});
+  }
+}
+
 switch (process.argv[2]) {
+  case "handoff":
+    console.log(JSON.stringify(await probeLockHandoff()));
+    process.exit(0);
   case "unmount":
   case "dispose":
   case "takeover":

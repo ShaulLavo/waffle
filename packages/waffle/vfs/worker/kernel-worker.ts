@@ -51,7 +51,7 @@ import {
   rejectLegacyIndexedDbWorkspace,
   rejectLegacyOpfsWorkspace,
 } from "./legacy-format.js";
-import { diskTarget, diskWorkspaceId, lockWorkspaceDisk } from "./disk-open.js";
+import { diskTarget, diskWorkspaceId, lockWorkspaceDisk, pageOpfsControl } from "./disk-open.js";
 import { lookupPath, readlinkPath } from "./path-metadata.js";
 import { formatErrorResponse, postPageReply, type HandledRequest } from "./page-replies.js";
 import {
@@ -888,20 +888,15 @@ export class VfsKernelWorkerHost {
     };
     io.worker?.addEventListener("error", onLost);
     io.worker?.addEventListener("messageerror", onLost);
-    const control = spec.opfsControl;
-    if (control) control.onmessage = onLost;
+    const control = spec.opfsControl && pageOpfsControl(spec.opfsControl, onLost);
     const close = async () => {
       try {
         await disk?.close();
       } finally {
         io.port.close();
-        this.retireIoWorker(io.worker);
         // The next opener acquires the physical metadata lease before it can use the volume.
-        try {
-          control?.postMessage("retire");
-        } finally {
-          control?.close();
-        }
+        this.retireIoWorker(io.worker);
+        await control?.retire(disk?.handlesClosed === true);
       }
     };
     try {

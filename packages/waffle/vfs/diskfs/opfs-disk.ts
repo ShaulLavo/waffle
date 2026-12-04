@@ -106,6 +106,7 @@ export class OpfsExtentDisk implements ExtentDisk {
   >();
   private nextId = 1;
   private closed = false;
+  private _handlesClosed = false;
   private _faulted = false;
   /** Terminal I/O-worker loss: every pending and later request rejects with it. */
   private lost: Error | undefined;
@@ -154,6 +155,11 @@ export class OpfsExtentDisk implements ExtentDisk {
 
   get faulted(): boolean {
     return this._faulted;
+  }
+
+  /** True once the I/O Worker answered close, so it holds no OPFS handle for this volume. */
+  get handlesClosed(): boolean {
+    return this._handlesClosed;
   }
 
   static async open(options: OpfsExtentDiskOptions): Promise<OpfsExtentDisk> {
@@ -379,6 +385,7 @@ export class OpfsExtentDisk implements ExtentDisk {
     );
     try {
       await this.send({ id: 0, incarnation: this.incarnation, kind: "close" });
+      this._handlesClosed = true;
     } finally {
       clearTimeout(timer);
       for (const [id, entry] of this.pending) {

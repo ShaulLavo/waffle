@@ -382,6 +382,8 @@ test("a detached OPFS close timeout preserves an acknowledged write on a healthy
   const output = await new Response(probe.stdout).text();
   expect(await probe.exited).toBe(0);
   expect(JSON.parse(output)).toEqual({
+    closed: `${Errno.EIO}: OPFS I/O worker close timed out`,
+    rootHandleReleased: true,
     write: { durable: false },
     commitsBeforeClose: 0,
     committed: true,
@@ -393,6 +395,24 @@ test("a detached OPFS close timeout preserves an acknowledged write on a healthy
     healthyWorkerRunning: true,
     ownerLost: false,
     terminateCalls: 1,
+  });
+});
+
+test("a workspace lock waits for the page to stop an I/O Worker whose close timed out", async () => {
+  const script = fileURLToPath(new URL("./fixtures/opfs-backend-probe.ts", import.meta.url));
+  const probe = Bun.spawn([process.execPath, script, "handoff"], {
+    stdout: "pipe",
+    stderr: "inherit",
+    signal: AbortSignal.timeout(6_000),
+  });
+  const output = await new Response(probe.stdout).text();
+  expect(await probe.exited).toBe(0);
+  expect(JSON.parse(output)).toEqual({
+    whileRetireHeld: { events: [], lockHeld: true, unmountSettled: false },
+    result: Errno.EIO,
+    events: ["old worker terminated", "successor granted"],
+    text: "kept",
+    ownerLost: false,
   });
 });
 
