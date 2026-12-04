@@ -1213,6 +1213,15 @@ function stashedGitlink(holding: "directories" | "ignored" | "file") {
   };
 }
 
+/** A stash that adds a tracked link `l`, then `core.symlinks` turned off. */
+function stashedLinkWithoutSymlinks(dir: string) {
+  const git = diverged(dir);
+  symlinkSync("target", join(dir, "l"));
+  git("add", "l");
+  git("stash", "-q");
+  git("config", "core.symlinks", "false");
+}
+
 /**
  * `stash apply` and `pop` that fail, or leave the stash's work tree without its index, compared
  * with native Git. Native refuses local work the merge would overwrite with exit 128, restores
@@ -1272,6 +1281,7 @@ const applies: [string, (dir: string) => unknown, string[]][] = [
   ["an untracked link where the stash adds a directory", linkedStashDirectory(false), ["stash", "pop"]],
   ["a gitlink staged inside where the stash adds a file", gitlinkInsideNewPath, ["stash", "pop", "--index"]],
   ["a tree of empty directories where the stash adds a gitlink", stashedGitlink("directories"), ["stash", "pop"]],
+  ["a stash adding a tracked link, with core.symlinks false", stashedLinkWithoutSymlinks, ["stash", "pop"]],
   [
     "a stash of an untracked executable and link, with core.symlinks false",
     then(stashWithUntrackedTypes, (dir) => nativeIn(dir)("config", "core.symlinks", "false")),
@@ -1343,14 +1353,24 @@ for (const [name, setup] of [
  * Native's merge removes what is in the way of a path it writes, an ignored file or link
  * included, and keeps the directory where it writes a gitlink. Waffle removes only an ignored
  * file or link at the path itself, or a tree of empty directories, so it refuses these with exit
- * 128. Every file stays as it was, the stash is kept, and nothing is written but what a refused
- * merge restores: the stash's untracked files, and with `--index` the reset index.
+ * 128 before it changes anything: no `--index` reset, no `ORIG_HEAD`, no untracked file restored.
+ * The work tree, index, refs and stash list stay byte for byte as they were.
  */
 const refusals: [string, (dir: string) => unknown, string[], string][] = [
   ["a directory of ignored files where the stash adds a file", newPathDirectory("ignored"), ["stash", "pop"], "n"],
   [
     "a directory of ignored files where a stash with untracked files adds a file",
     newPathDirectory("ignored", stashWithUntracked),
+    ["stash", "pop", "--index"],
+    "n",
+  ],
+  [
+    "a directory of ignored files and a staged edit, where a stash with untracked files adds a file",
+    then(newPathDirectory("ignored", stashWithUntracked), (dir) => {
+      writeFileSync(join(dir, "f"), "f staged only\n");
+      nativeIn(dir)("add", "f");
+      writeFileSync(join(dir, "f"), "f in the work tree\n");
+    }),
     ["stash", "pop", "--index"],
     "n",
   ],
@@ -1366,17 +1386,37 @@ for (const [name, setup, argv, path] of refusals)
       const before = state(ours);
       const actual = await waffleIn(ours)(...argv);
       assert.equal(actual.status, 128, actual.stderr);
-      assert.ok(actual.stderr.startsWith(refusal(path)), actual.stderr);
-      const after = state(ours);
-      for (const [file, bytes] of Object.entries(before.tree)) assert.equal(after.tree[file], bytes, file);
-      assert.equal(after.stashes, before.stashes);
-      assert.equal(after.stash, before.stash);
-      if (!argv.includes("--index")) assert.deepEqual(after, before);
+      assert.equal(actual.stderr, refusal(path));
+      assert.deepEqual(state(ours), before);
     }));
 
 function refusal(path: string) {
   return `error: Applying the stash would remove these paths or what they hold, which Waffle does not do:\n\t${path}\n\nAborting\n`;
 }
+
+/**
+ * With `core.symlinks` false, a tracked link checked out as a regular file holding its target is
+ * that link to native's status (`ce_mode_from_stat`), so a push finds nothing to save. Native
+ * prints `No local changes to save` on stdout, which Waffle does not, so stdout is not compared.
+ */
+test("git stash push with a tracked link checked out as a file and core.symlinks false saves nothing", () =>
+  inScratch(async (scratch) => {
+    const { ours, theirs } = copies(scratch, (dir) => {
+      const git = diverged(dir);
+      symlinkSync("target", join(dir, "l"));
+      git("add", "l");
+      git("commit", "-q", "-m", "link");
+      git("config", "core.symlinks", "false");
+      rmSync(join(dir, "l"));
+      writeFileSync(join(dir, "l"), "target");
+    });
+    const actual = await waffleIn(ours)("stash", "push");
+    const expected = spawnSync("git", ["stash", "push"], { cwd: theirs, env: environment, encoding: "utf8" });
+    assert.equal(actual.status, expected.status, actual.stderr);
+    assert.equal(actual.stderr, expected.stderr);
+    assert.deepEqual(state(ours), state(theirs));
+    assert.equal(lstatSync(join(ours, "l")).isFile(), true);
+  }));
 
 /** Below the directory where the stash writes a file, the command refuses as above. */
 test("git stash pop run below a directory where the stash adds a file refuses and keeps it", () =>

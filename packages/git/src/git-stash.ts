@@ -307,6 +307,9 @@ function worktreeMode(
   staged: TreeFile | undefined,
 ) {
   if (stats.isSymbolicLink()) return 0o120000;
+  // Native `ce_mode_from_stat`: with `core.symlinks` false a file where the index has a link is
+  // that link.
+  if (!trustsSymlinks(context.fs) && staged?.mode === 0o120000) return 0o120000;
   if (!trustsExecutableBit(context.fs)) return regular(staged) ? staged.mode : 0o100644;
   return stats.mode & 0o100 ? 0o100755 : 0o100644;
 }
@@ -474,12 +477,13 @@ function requireIndexApplies(indexed: ReadonlyMap<string, TreeFile>, changed: re
 }
 
 /**
- * Native's merge refuses to overwrite local work at a path it writes, as `unpack-trees.c`
- * `verify_uptodate` and `verify_absent` check it, with exit 128: a tracked file whose content
- * or mode differs from the index, and an untracked file that is not ignored. A missing tracked
- * file is written again, and an ignored one is overwritten. The index matches HEAD at `writes`.
+ * What is in the way of the paths the merge writes. Native's merge refuses to overwrite local
+ * work, as `unpack-trees.c` `verify_uptodate` and `verify_absent` check it, with exit 128: a
+ * tracked file whose content or mode differs from the index, and an untracked file that is not
+ * ignored. A missing tracked file is written again, and an ignored one is overwritten. `unsafe`
+ * holds what Waffle refuses to remove where native would. The index matches HEAD at `writes`.
  */
-async function requireUpToDate(
+async function classifyWrites(
   context: GitContext,
   rows: readonly git.StatusRow[],
   writes: readonly StashChange[],
@@ -508,23 +512,44 @@ async function requireUpToDate(
       if (reason) kept[reason].push(path);
     }
   }
-  const list = (paths: string[]) => paths.map((path) => `\t${path}\n`).join("");
+  return { changed, untracked, ...kept };
+}
+
+type WriteObstacles = Awaited<ReturnType<typeof classifyWrites>>;
+
+const listed = (paths: readonly string[]) =>
+  Array.from(new Set(paths), (path) => `\t${path}\n`).join("");
+
+/**
+ * Waffle's own refusal of what only native's merge would remove (see `directoryInTheWay` and
+ * `leadingBlocks`). It runs before the apply changes anything, the `--index` reset, `ORIG_HEAD`
+ * and the untracked restore included, so the refused command leaves every file, the index, the
+ * refs and the stash list as they were.
+ */
+function requireRemovable({ unsafe }: WriteObstacles) {
+  if (!unsafe.length) return;
+  throw new GitFailure(
+    `error: Applying the stash would remove these paths or what they hold, which Waffle does not do:\n${listed(unsafe)}\nAborting\n`,
+    128,
+    true,
+  );
+}
+
+/** Native's refusals of local work its merge would overwrite, with `Aborting`, or nothing. */
+function overwriteRefusals({ changed, untracked, lost, cwd: here }: WriteObstacles) {
   const local = changed.length
-    ? `error: Your local changes to the following files would be overwritten by merge:\n${list(changed)}Please commit your changes or stash them before you merge.\n`
+    ? `error: Your local changes to the following files would be overwritten by merge:\n${listed(changed)}Please commit your changes or stash them before you merge.\n`
     : "";
-  const lost = kept.lost.length
-    ? `error: Updating the following directories would lose untracked files in them:\n${list(kept.lost)}\n`
+  const kept = lost.length
+    ? `error: Updating the following directories would lose untracked files in them:\n${listed(lost)}\n`
     : "";
-  const cwd = kept.cwd.length
-    ? `error: Refusing to remove the current working directory:\n${list(kept.cwd)}\n`
-    : "";
-  const unsafe = kept.unsafe.length
-    ? `error: Applying the stash would remove these paths or what they hold, which Waffle does not do:\n${list(Array.from(new Set(kept.unsafe)))}\n`
+  const cwd = here.length
+    ? `error: Refusing to remove the current working directory:\n${listed(here)}\n`
     : "";
   const loose = untracked.length
-    ? `error: The following untracked working tree files would be overwritten by merge:\n${list(Array.from(new Set(untracked)))}Please move or remove them before you merge.\n`
+    ? `error: The following untracked working tree files would be overwritten by merge:\n${listed(untracked)}Please move or remove them before you merge.\n`
     : "";
-  const messages = `${local}${lost}${cwd}${unsafe}${loose}`;
+  const messages = `${local}${kept}${cwd}${loose}`;
   return messages ? `${messages}Aborting\n` : undefined;
 }
 
@@ -819,9 +844,12 @@ export async function applyStash(context: GitContext, oid: string, restoreIndex:
     stashIndex !== (await writeTree(context, indexed));
   if (ownIndex) requireIndexApplies(indexed, changes);
   else requireBaseIndex(await stagedPaths(context, base, rows, indexed), changes);
+  const obstacles = await classifyWrites(context, rows, writes);
+  requireRemovable(obstacles);
   const refused = ownIndex ? await resetToHead(context, rows) : undefined;
   if (refused) throw await fail(refused);
-  const overwritten = await requireUpToDate(context, rows, writes);
+  // The reset changed the index, which the local-change check reads.
+  const overwritten = overwriteRefusals(ownIndex ? await classifyWrites(context, rows, writes) : obstacles);
   if (overwritten) throw await fail(overwritten);
   const result = await autoMergeTree(context, writes);
   // Native's merge records its result as `AUTO_MERGE` before the index is written, and a ref it
@@ -867,7 +895,7 @@ async function autoMergeTree(context: GitContext, writes: readonly StashChange[]
 /**
  * Check the stash's work tree out at `writes`, as native's merge writes it. Native overwrites an
  * ignored file in the way and replaces a directory, which upstream's checkout refuses, so what
- * `requireUpToDate` allowed there is removed first.
+ * `classifyWrites` allowed there is removed first.
  */
 async function writeWorktree(
   context: GitContext,
@@ -885,7 +913,7 @@ async function writeWorktree(
 }
 
 /**
- * Remove what `requireUpToDate` allowed where the stash writes `path`: an ignored file or link,
+ * Remove what `classifyWrites` allowed where the stash writes `path`: an ignored file or link,
  * or a tree of empty directories, one level at a time with `rmdir`, which fails on anything else.
  * Nothing is reached through a link: every leading directory must be a directory.
  */
