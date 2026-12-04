@@ -572,25 +572,32 @@ test("a failed owner startup returns the image lane it never shared", () => {
   }
 });
 
+function ownerWithFailedStop() {
+  const platform = declareSharedMemoryPlatform({
+    kind: "bounded",
+    budgetBytes: bytes(1024 ** 3),
+    counts: { fixedBuffer: true, sharedMemory: true, privateMemory: true },
+  });
+  const reservations = new SharedMemoryLedger(platform).openRuntime(platform);
+  const worker = new Worker(new URL("./fixtures/owner-harness-worker.ts", import.meta.url));
+  const nativeStop = worker.terminate.bind(worker);
+  const stop = spyOn(worker, "terminate").mockImplementation(() => {
+    throw new Error("owner still running");
+  });
+  const fixture = chargedOwner(() => worker, reservations);
+  const { filesystem } = fixture;
+  const invalid = { ...filesystem, caller: { ...filesystem.caller, rejectClone() {} } };
+  return { ...fixture, worker, nativeStop, stop, invalid };
+}
+
 for (const phase of ["direct", "startup"] as const) {
   for (const delivery of ["rejected", "uncertain"] as const) {
     test(`a ${delivery} ${phase} image send keeps only backing the owner could hold`, async () => {
-      const platform = declareSharedMemoryPlatform({
-        kind: "bounded",
-        budgetBytes: bytes(1024 ** 3),
-        counts: { fixedBuffer: true, sharedMemory: true, privateMemory: true },
-      });
-      const reservations = new SharedMemoryLedger(platform).openRuntime(platform);
-      const worker = new Worker(new URL("./fixtures/owner-harness-worker.ts", import.meta.url));
-      const nativeStop = worker.terminate.bind(worker);
-      const stop = spyOn(worker, "terminate").mockImplementation(() => {
-        throw new Error("owner still running");
-      });
-      const { host, root, filesystem, key } = chargedOwner(() => worker, reservations);
+      const { reservations, worker, nativeStop, stop, host, root, filesystem, key, invalid } =
+        ownerWithFailedStop();
       try {
         if (phase === "direct") host.registerImage(key, root, filesystem);
         const before = reservations.snapshot().reservedBytes;
-        const invalid = { ...filesystem, caller: { ...filesystem.caller, rejectClone() {} } };
         if (delivery === "uncertain") {
           const send = worker.postMessage.bind(worker);
           worker.postMessage = (message: OwnerControlMessage, ...args: unknown[]) => {
@@ -624,19 +631,7 @@ for (const phase of ["direct", "startup"] as const) {
 }
 
 test("a failed startup flush drops later spawn backing it never sent", async () => {
-  const platform = declareSharedMemoryPlatform({
-    kind: "bounded",
-    budgetBytes: bytes(1024 ** 3),
-    counts: { fixedBuffer: true, sharedMemory: true, privateMemory: true },
-  });
-  const reservations = new SharedMemoryLedger(platform).openRuntime(platform);
-  const worker = new Worker(new URL("./fixtures/owner-harness-worker.ts", import.meta.url));
-  const nativeStop = worker.terminate.bind(worker);
-  const stop = spyOn(worker, "terminate").mockImplementation(() => {
-    throw new Error("owner still running");
-  });
-  const { host, root, filesystem, key } = chargedOwner(() => worker, reservations);
-  const invalid = { ...filesystem, caller: { ...filesystem.caller, rejectClone() {} } };
+  const { reservations, nativeStop, stop, host, root, key, invalid } = ownerWithFailedStop();
   const image = host.registerHostImage(key, root, invalid);
   const before = reservations.snapshot().reservedBytes;
   const spawn = () => {
