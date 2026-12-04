@@ -199,7 +199,8 @@ async function worktreeBlob(context: GitContext, filepath: string, autocrlf: unk
     if (!blob) throw new git.Errors.NotFoundError(filepath);
     return { mode: 0o120000, oid: await git.writeBlob({ ...context, blob }) };
   }
-  const blob = await files.read(path, { autocrlf });
+  // Stored, so `core.safecrlf` applies, as for native stash's `update-index`.
+  const blob = await files.read(path, { autocrlf, waffleWrite: true });
   if (!(blob instanceof Uint8Array)) throw new git.Errors.NotFoundError(filepath);
   const mode = stats.mode & 0o111 ? 0o100755 : 0o100644;
   return { mode, oid: await git.writeBlob({ ...context, blob }) };

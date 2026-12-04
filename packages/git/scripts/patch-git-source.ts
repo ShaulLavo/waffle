@@ -696,14 +696,20 @@ const racyHunks: SourceHunk[] = [
         index.insert({ filepath, stats, oid });`,
     patched: `        if (index.entriesMap.get(filepath) !== stage) continue
         index.insert({ filepath, stats, oid });
+        const refreshed = index.entriesMap.get(filepath);
         // Waffle: the walk hashed this file clean, so smudgeRacy keeps its stats.
-        index.entriesMap.get(filepath)._verified = true;`,
+        refreshed._verified = true;
+        // Waffle: like native refresh_cache_ent, a refresh records stats and never changes the
+        // mode; with core.fileMode false the work tree's executable bit would otherwise land.
+        refreshed.mode = stage.mode;`,
   },
   {
     pristine: `                  index.insert({ filepath: entry._fullpath, stats, oid });`,
     patched: `                  index.insert({ filepath: entry._fullpath, stats, oid });
-                  // Waffle: hashed clean just now; see smudgeRacy.
-                  index.entriesMap.get(entry._fullpath)._verified = true;`,
+                  const refreshed = index.entriesMap.get(entry._fullpath);
+                  // Waffle: hashed clean just now; see smudgeRacy. A refresh keeps the mode.
+                  refreshed._verified = true;
+                  refreshed.mode = stage.mode;`,
   },
 ];
 /**
@@ -739,11 +745,26 @@ const checkoutParityHunks: SourceHunk[] = [
       }
     }`,
     patched: `    // Waffle: the command's filesystem converts as native convert_to_git does; see
-    // packages/git/src/git-convert.ts. Without it, content is read as it is.
+    // packages/git/src/git-convert.ts. Without it, content is read as it is. A read whose blob
+    // is stored passes waffleWrite, as native passes INDEX_WRITE_OBJECT, for core.safecrlf.
     const waffleCommand = this._original_unwrapped_fs.waffleCommand;
     if (waffleCommand && typeof options === 'object' && 'autocrlf' in options && typeof buffer !== 'string')
-      buffer = await waffleCommand.toGit(filepath, buffer);`,
+      buffer = await waffleCommand.toGit(filepath, buffer, options.waffleWrite === true);`,
     only: ["index.js", "index.cjs", "models/index.js"],
+  },
+  {
+    // `add` stores the blob it reads, so core.safecrlf applies to it.
+    pristine: `        : await fs.read(join(dir, currentFilepath), { autocrlf });`,
+    patched: `        : await fs.read(join(dir, currentFilepath), { autocrlf, waffleWrite: true });`,
+    only: ["index.js", "index.cjs"],
+  },
+  {
+    // Upstream's config schema reads core.filemode with a stricter boolean than native's, so a
+    // value such as 0 failed every walk. The command parsed it as native does when it started.
+    pristine: `          const filemode = await config.get('core.filemode');`,
+    patched: `          // Waffle: the command's core.fileMode, parsed as native git_config_bool does.
+          const waffleCommand = fs._original_unwrapped_fs?.waffleCommand;
+          const filemode = waffleCommand ? waffleCommand.fileMode : await config.get('core.filemode');`,
   },
   {
     // Native checks the version before the checksum, and skips the checksum when it is all
@@ -832,13 +853,14 @@ const checkoutParityHunks: SourceHunk[] = [
                   }
                 }
                 // Waffle: a forced checkout restores the mode too, as native reset --hard does,
-                // unless core.fileMode is false: then native ignores the executable bit.
-                if (
-                  force &&
-                  fs._original_unwrapped_fs.waffleCommand?.fileMode !== false &&
-                  (await workdir.mode()) !== (await commit.mode())
-                )
-                  return ['update', fullpath, await commit.oid(), await commit.mode(), true]
+                // a change of file type included. With core.fileMode false, native ignores only
+                // the executable bit, the one difference between 100644 and 100755.
+                const workdirMode = await workdir.mode();
+                const commitMode = await commit.mode();
+                const executableOnly = (workdirMode ^ commitMode) === 0o111;
+                const fileMode = fs._original_unwrapped_fs.waffleCommand?.fileMode !== false;
+                if (force && workdirMode !== commitMode && (fileMode || !executableOnly))
+                  return ['update', fullpath, await commit.oid(), commitMode, true]
               } else if (force) {`,
     core: true,
   },

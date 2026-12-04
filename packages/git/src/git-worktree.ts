@@ -1,5 +1,5 @@
 import * as git from "#isomorphic-git";
-import type { GitContext } from "./git-context";
+import { absolute, type GitContext } from "./git-context";
 
 type CheckoutOptions = Omit<Parameters<typeof git.checkout>[0], "fs" | "dir" | "gitdir" | "cache">;
 
@@ -30,7 +30,8 @@ export async function removeEmptiedDirectories(context: GitContext, paths: reado
   const cwd = context.invocation.cwd;
   const deepestFirst = Array.from(parents).sort((left, right) => right.length - left.length);
   for (const parent of deepestFirst) {
-    const directory = `${context.dir}/${parent}`;
+    // By name, so a work tree at the root (`/`) compares as the working directory spells it.
+    const directory = absolute(context.dir, parent);
     if (directory === cwd) continue;
     await context.fs.promises.rmdir(directory).catch(() => undefined);
   }

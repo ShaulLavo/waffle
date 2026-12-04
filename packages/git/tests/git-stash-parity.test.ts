@@ -10,6 +10,7 @@ import {
   readdirSync,
   readFileSync,
   readlinkSync,
+  realpathSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -18,6 +19,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { runGit } from "../src/git-command.ts";
+import type { GitFilesystem } from "../src/git-types.ts";
 import { nodeGitFilesystem } from "../src/node-filesystem.ts";
 import { captureGit } from "./helpers/git-output.ts";
 
@@ -68,12 +70,24 @@ function worktreeEntry(dir: string, path: string): string[] {
   return [`${path} ${(stats.mode & 0o777).toString(8)} ${digest}`];
 }
 
+/**
+ * The line-ending warnings, and the conversion refusal without its `fatal:` or `git:` prefix.
+ * Other messages differ in wording and are not compared.
+ */
+function conversionMessages(stderr: string) {
+  return stderr.split("\n").flatMap((line) => {
+    if (line.startsWith("warning: ")) return [line];
+    return line.includes(" would be replaced by ") ? [line.slice(line.indexOf(": ") + 2)] : [];
+  });
+}
+
 /** What a command left behind, read by native Git and from the work tree. */
-function state(dir: string, exit: number | null) {
+function state(dir: string, exit: number | null, stderr: string) {
   const read = (...args: string[]) =>
     spawnSync("git", args, { cwd: dir, env: environment, encoding: "utf8" }).stdout;
   return {
     exit,
+    messages: conversionMessages(stderr),
     worktree: worktree(dir),
     index: read("ls-files", "--stage"),
     stash: read("rev-parse", "-q", "--verify", "stash@{0}^{tree}"),
@@ -82,13 +96,8 @@ function state(dir: string, exit: number | null) {
   };
 }
 
-async function waffle(dir: string, argv: readonly string[]) {
-  const result = await captureGit((invocation) => runGit(nodeGitFilesystem, invocation), {
-    argv,
-    cwd: dir,
-    env: environment,
-  });
-  return result.status;
+function waffle(dir: string, argv: readonly string[], filesystem = nodeGitFilesystem) {
+  return captureGit((invocation) => runGit(filesystem, invocation), { argv, cwd: dir, env: environment });
 }
 
 interface Case {
@@ -326,6 +335,130 @@ const cases: Record<string, Case> = {
     ignore: "stash",
     argv: ["stash", "push"],
   },
+  ...Object.fromEntries(
+    [["stash", "push"], ["add", "f"]].flatMap((argv) => [
+      [
+        `${argv.join(" ")} with core.safecrlf true refuses a mixed file and writes nothing`,
+        {
+          setup(git: Native, dir: string) {
+            base(git, dir);
+            git("config", "core.autocrlf", "input");
+            git("config", "core.safecrlf", "true");
+            write(dir, "f", "a\r\nb\n");
+          },
+          argv,
+        },
+      ],
+      [
+        `${argv.join(" ")} keeps CRLF in a file whose index blob has CRLF`,
+        {
+          setup(git: Native, dir: string) {
+            base(git, dir, () => write(dir, "f", "old\r\n"));
+            git("config", "core.autocrlf", "input");
+            write(dir, "f", "changed\r\n");
+          },
+          argv,
+        },
+      ],
+    ]),
+  ),
+  "add with core.autocrlf true warns about a file with LF": {
+    setup(git, dir) {
+      base(git, dir);
+      git("config", "core.autocrlf", "true");
+      write(dir, "f", "x\ny\n");
+    },
+    argv: ["add", "f"],
+  },
+  "add -A matches attribute patterns over bytes": {
+    setup(git, dir) {
+      base(git, dir);
+      git("config", "core.autocrlf", "input");
+      write(dir, ".gitattributes", "?.txt -text\nsub/***/f -text\n[a\\-z].c -text\n");
+      for (const path of ["\u00e9.txt", "a.txt", "sub/f", "sub/x/y/f", "-.c", "b.c"]) write(dir, path, "x\r\n");
+    },
+    argv: ["add", "-A"],
+  },
+  ...Object.fromEntries(
+    [["log", "--oneline"], ["add", "-A"]].map((argv) => [
+      `${argv[0]} with a reversed range in .gitattributes`,
+      {
+        setup(git: Native, dir: string) {
+          base(git, dir, () => write(dir, ".gitattributes", "[z-a].txt -text\n"));
+          git("config", "core.autocrlf", "input");
+          write(dir, "m.txt", "x\r\n");
+        },
+        argv,
+      },
+    ]),
+  ),
+  "add -A takes the highest-precedence attribute state": {
+    setup(git, dir) {
+      base(git, dir);
+      git("config", "core.autocrlf", "input");
+      write(
+        dir,
+        ".gitattributes",
+        [
+          "[attr]m1 m2 -text",
+          "[attr]m2 m1",
+          "[attr]keep -text",
+          "p.txt text",
+          "p.txt binary",
+          "p.txt -binary",
+          "q.txt m1",
+          "r.txt keep",
+          "r.txt -keep",
+          "s.txt -text",
+          "",
+        ].join("\n"),
+      );
+      write(dir, "sub/.gitattributes", "s.txt text\n");
+      for (const path of ["p.txt", "q.txt", "r.txt", "sub/s.txt"]) write(dir, path, "x\r\n");
+    },
+    argv: ["add", "-A"],
+  },
+  "add -A warns about the attribute lines native ignores": {
+    setup(git, dir) {
+      base(git, dir);
+      const long = "x".repeat(2100);
+      write(dir, ".gitattributes", `!neg.txt -text\n# ${long}\n${long} -text\n"!q.txt" -text\n`);
+      write(dir, "neg.txt", "x\n");
+    },
+    argv: ["add", "-A"],
+  },
+  "add refuses core.autocrlf set to a bad value before a good one": {
+    setup(git, dir) {
+      base(git, dir);
+      git("config", "core.autocrlf", "bogus");
+      git("config", "--add", "core.autocrlf", "input");
+      write(dir, "f", "x\r\n");
+    },
+    around: { before() {}, after: (dir: string) => dropConfig(dir, "autocrlf") },
+    argv: ["add", "f"],
+  },
+  "stash push with core.fileMode 0": {
+    setup(git, dir) {
+      base(git, dir);
+      git("config", "core.fileMode", "0");
+      chmodSync(join(dir, "f"), 0o755);
+      write(dir, "g", "edited\n");
+    },
+    // As for core.fileMode false, Waffle still records the executable bit in the stash.
+    ignore: "stash",
+    argv: ["stash", "push"],
+  },
+  "stash push with core.fileMode false restores a file a symbolic link replaced": {
+    setup(git, dir) {
+      base(git, dir);
+      git("config", "core.fileMode", "false");
+      rmSync(join(dir, "f"));
+      // The link's blob is the file's, so only the mode tells them apart.
+      symlinkSync("f\n", join(dir, "f"));
+      write(dir, "g", "edited\n");
+    },
+    argv: ["stash", "push"],
+  },
   "checkout writes a symbolic link target that is not UTF-8": {
     setup(git, dir) {
       base(git, dir);
@@ -354,12 +487,12 @@ for (const [name, { setup, argv, cwd = "", around, ignore, skip }] of Object.ent
       cpSync(fixture, theirs, { recursive: true, verbatimSymlinks: true });
       around?.before(ours);
       around?.before(theirs);
-      const status = await waffle(join(ours, cwd), argv);
-      const native = spawnSync("git", argv, { cwd: join(theirs, cwd), env: environment });
+      const result = await waffle(join(ours, cwd), argv);
+      const native = spawnSync("git", argv, { cwd: join(theirs, cwd), env: environment, encoding: "utf8" });
       around?.after(ours);
       around?.after(theirs);
-      const actual = state(ours, status);
-      const expected = state(theirs, native.status);
+      const actual = state(ours, result.status, result.stderr);
+      const expected = state(theirs, native.status, native.stderr);
       if (ignore) delete (actual as Partial<typeof actual>)[ignore];
       if (ignore) delete (expected as Partial<typeof expected>)[ignore];
       assert.deepEqual(actual, expected, `git ${argv.join(" ")}`);
@@ -368,6 +501,54 @@ for (const [name, { setup, argv, cwd = "", around, ignore, skip }] of Object.ent
       rmSync(scratch, { recursive: true, force: true });
     }
   });
+
+/** `nodeGitFilesystem` with `root` as its `/`, as a Waffle filesystem whose work tree is its root. */
+function rooted(root: string): GitFilesystem {
+  const at = (path: string) => `${root}${path === "/" ? "" : path}`;
+  const node = nodeGitFilesystem.promises;
+  return {
+    caller: nodeGitFilesystem.caller,
+    promises: {
+      readFile: (path, encoding) => node.readFile(at(path), encoding),
+      writeFile: (path, data, options) => node.writeFile(at(path), data, options),
+      rename: (from, to) => node.rename(at(from), at(to)),
+      unlink: (path) => node.unlink(at(path)),
+      readdir: (path) => node.readdir(at(path)),
+      mkdir: (path) => node.mkdir(at(path)),
+      rmdir: (path) => node.rmdir(at(path)),
+      stat: (path) => node.stat(at(path)),
+      lstat: (path) => node.lstat(at(path)),
+      readlink: (path) => node.readlink(at(path)),
+      symlink: (target, path) => node.symlink(target, at(path)),
+      async realpath(path) {
+        const real = await node.realpath(at(path));
+        return real === root ? "/" : real.slice(root.length);
+      },
+    },
+  };
+}
+
+test("checkout keeps the directory it runs in when the work tree is the filesystem root", async () => {
+  const scratch = realpathSync(mkdtempSync(join(tmpdir(), "waffle-git-stash-parity-")));
+  try {
+    const git = nativeIn(scratch);
+    git("init", "-q", "-b", "main");
+    base(git, scratch);
+    git("checkout", "-q", "-b", "deep");
+    write(scratch, "d/sub/x", "x\n");
+    git("add", "d");
+    git("commit", "-q", "-m", "deep");
+    const result = await waffle("/d/sub", ["checkout", "main"], rooted(scratch));
+    assert.equal(result.status, 0, result.stderr);
+    assert.deepEqual(worktree(scratch), ["d/", "d/sub/", `f 644 ${sha1("f\n")}`, `g 644 ${sha1("g\n")}`]);
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+function sha1(text: string) {
+  return createHash("sha1").update(text).digest("hex");
+}
 
 /** Remove a `core` key from the repository's config file. */
 function dropConfig(dir: string, key: string) {

@@ -56,7 +56,7 @@ export async function runGit(fs: GitFilesystem, invocation: GitInvocation): Prom
     const dir = await git.findRoot({ fs, filepath: cwd });
     const gitdir = await findGitdir(fs, dir);
     const context = {
-      fs: await commandFilesystem({ fs, dir, gitdir }),
+      fs: await commandFilesystem({ fs, dir, gitdir, warn: (message) => warning(invocation, message) }),
       dir,
       gitdir,
       invocation: { ...invocation, cwd },
@@ -70,6 +70,11 @@ export async function runGit(fs: GitFilesystem, invocation: GitInvocation): Prom
     await invocation.stderr(new TextEncoder().encode(`git: ${message}\n`));
     return error instanceof GitFailure ? error.status : 128;
   }
+}
+
+/** One `warning:` line on the command's stderr, as native `warning()` prints it. */
+async function warning(invocation: GitInvocation, message: string) {
+  await invocation.stderr(new TextEncoder().encode(`warning: ${message}\n`));
 }
 
 /** Upstream gathers errors from parallel writes into one; report a refused name directly. */
