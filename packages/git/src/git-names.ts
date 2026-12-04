@@ -5,24 +5,34 @@ import { GitFailure, type GitContext } from "./git-context";
 import { NOT_UTF8 } from "./git-filesystem";
 
 /**
- * isomorphic-git holds names as strings, so a tree or index name that is not valid UTF-8 cannot
- * be written back unchanged. The patched upstream decoder throws on such a name wherever it is
- * read, but a command may already have refreshed the index, written objects or created a ref by
- * then. A command that reads trees or the index therefore calls this first: it reads the index
- * without refreshing it and walks HEAD's tree and every listed commit's tree, so the command
- * fails before changing anything and names the path from the repository root.
+ * Refuse, before a command changes anything, every name it could not safely write back or
+ * install. A command that reads trees or the index calls this first: it reads the index without
+ * refreshing it and walks HEAD's tree and every listed commit's tree, and it names the path from
+ * the repository root.
+ *
+ * - isomorphic-git holds names as strings, so a name that is not valid UTF-8 cannot be written
+ *   back unchanged. The patched upstream decoder throws on it wherever it is read, but a command
+ *   may already have refreshed the index, written objects or created a ref by then.
+ * - A path inside the Git directory would overwrite or delete metadata if checkout, merge or
+ *   stash installed it. The work-tree walker never lists metadata, so upstream would take such a
+ *   path for a free one. Native `verify_path` refuses a `.git` component (read-cache.c), and so
+ *   does upstream's tree parser, but not its index parser. This also refuses a path inside a
+ *   separate Git directory that lives in the work tree.
  */
-export async function requireUtf8Names(
+export async function requireSafeNames(
   context: GitContext,
   commits: readonly string[] = [],
   { head: readsHead = true } = {},
 ) {
   await listDeep(context, `${context.gitdir}/refs`);
   await list(context, `${context.gitdir}/objects/pack`);
+  const metadata = metadataPath(context);
   try {
     await GitIndexManager.acquire(
       { fs: new FileSystem(context.fs), gitdir: context.gitdir, cache: context.cache },
-      () => undefined,
+      (index) => {
+        for (const { path } of index.entries) requirePath(path, metadata);
+      },
     );
   } catch (error) {
     throw refusal(error, "");
@@ -31,8 +41,21 @@ export async function requireUtf8Names(
   const seen = new Set<string>();
   for (const oid of (head ? [head] : []).concat(commits)) {
     const { commit } = await git.readCommit({ ...context, oid });
-    await requireTree(context, commit.tree, "", seen);
+    await requireTree(context, commit.tree, "", { seen, metadata });
   }
+}
+
+/** The Git directory relative to the work tree, when it lives inside it, else undefined. */
+function metadataPath(context: GitContext) {
+  const prefix = `${context.dir === "/" ? "" : context.dir}/`;
+  return context.gitdir.startsWith(prefix) ? context.gitdir.slice(prefix.length) : undefined;
+}
+
+/** Refuse a path with a `.git` component, in any case, or one inside the Git directory. */
+function requirePath(path: string, metadata: string | undefined) {
+  const dotgit = path.split("/").some((name) => name.toLowerCase() === ".git");
+  const inside = metadata !== undefined && (path === metadata || path.startsWith(`${metadata}/`));
+  if (dotgit || inside) throw new GitFailure(`invalid path '${path}'`, 128);
 }
 
 /**
@@ -65,26 +88,42 @@ async function headCommit(context: GitContext) {
   }
 }
 
-/** Walk each distinct tree once; commits that share subtrees are cheap. */
-async function requireTree(context: GitContext, oid: string, prefix: string, seen: Set<string>) {
-  if (seen.has(oid)) return;
-  seen.add(oid);
+interface TreeWalk {
+  readonly seen: Set<string>;
+  readonly metadata: string | undefined;
+}
+
+/** Walk each distinct tree once at each path; commits that share subtrees are cheap. */
+async function requireTree(context: GitContext, oid: string, prefix: string, walk: TreeWalk) {
+  // The same tree at another path can hold another path's metadata, so the path is in the key.
+  const key = `${prefix}\0${oid}`;
+  if (walk.seen.has(key)) return;
+  walk.seen.add(key);
   let entries: git.TreeEntry[];
   try {
     entries = (await git.readTree({ ...context, oid })).tree;
   } catch (error) {
     throw refusal(error, prefix);
   }
-  for (const entry of entries)
-    if (entry.type === "tree")
-      await requireTree(context, entry.oid, `${prefix}${entry.path}/`, seen);
+  for (const entry of entries) {
+    if (entry.type !== "tree") requirePath(`${prefix}${entry.path}`, walk.metadata);
+    else await requireTree(context, entry.oid, `${prefix}${entry.path}/`, walk);
+  }
 }
 
-/** The patched decoder's error carries the name as shown, with raw bytes spelled `\xNN`. */
+/**
+ * The patched decoder's error carries the name as shown, with raw bytes spelled `\xNN`. Upstream's
+ * tree parser refuses a `.git` entry, in any case or NTFS and HFS+ spelling, as native
+ * `verify_path` does; report it from the repository root like every other refused path.
+ */
 function refusal(error: unknown, prefix: string) {
-  if (!error || typeof error !== "object" || !("code" in error) || error.code !== "EILSEQ")
-    return error;
+  if (!error || typeof error !== "object" || !("code" in error)) return error;
   const data = "data" in error ? error.data : undefined;
+  if (error.code === "UnsafeFilepathError") {
+    const path = data && typeof data === "object" && "filepath" in data ? data.filepath : undefined;
+    return typeof path === "string" ? new GitFailure(`invalid path '${prefix}${path}'`) : error;
+  }
+  if (error.code !== "EILSEQ") return error;
   const path = data && typeof data === "object" && "path" in data ? data.path : undefined;
   if (typeof path !== "string") return error;
   return new GitFailure(`EILSEQ: ${prefix}${path}: ${NOT_UTF8}`, 128);

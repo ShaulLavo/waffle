@@ -130,8 +130,9 @@ for (const [name, gitfile] of [
         return work;
       });
       for (const argv of steps) {
-        if (argv[0] === "stash" && argv[1] === "push")
-          for (const work of [ours!, theirs!]) writeFileSync(join(work, "added"), "dirty\n");
+        const pushing = argv[0] === "stash" && argv[1] === "push";
+        if (pushing)
+          [ours!, theirs!].forEach((work) => writeFileSync(join(work, "added"), "dirty\n"));
         await compare(ours!, theirs!, argv);
       }
     } finally {
@@ -145,7 +146,11 @@ test("a linked worktree and a malformed .git file are refused", async () => {
     const work = fixture(scratch);
     native(work, "worktree", "add", "-q", join(scratch, "linked"), "side");
     const linked = await waffle(join(scratch, "linked"), "status");
-    assert.deepEqual(linked, { status: 129, stdout: "", stderr: "git: linked worktrees are unsupported\n" });
+    assert.deepEqual(linked, {
+      status: 129,
+      stdout: "",
+      stderr: "git: linked worktrees are unsupported\n",
+    });
     writeFileSync(join(work, ".git"), "nonsense\n");
     const malformed = await waffle(work, "status");
     assert.equal(malformed.status, 128);
@@ -182,19 +187,31 @@ test("a .git file is read the way native read_gitfile reads it", async () => {
       "gitdir: \n",
       "gitdir: ../empty\n",
       "gitdir: ../meta/objects\n",
+      "gitdir: ../files\n",
+      "gitdir: ../unsearchable\n",
       "gitdir: ../meta\r\n",
       "gitdir: ../meta",
     ].entries()) {
       const [ours, theirs] = ["ours", "theirs"].map((side) => {
         const root = join(scratch, `${index}`, side);
         mkdirSync(join(root, "empty"), { recursive: true });
+        // `objects` and `refs` are ordinary files, or directories their owner cannot search.
+        for (const [name, make] of [
+          ["files", (path: string) => writeFileSync(path, "")],
+          ["unsearchable", (path: string) => mkdirSync(path, { mode: 0o600 })],
+        ] as const) {
+          mkdirSync(join(root, name));
+          writeFileSync(join(root, name, "HEAD"), "ref: refs/heads/main\n");
+          make(join(root, name, "objects"));
+          make(join(root, name, "refs"));
+        }
         const work = fixture(root);
         writeFileSync(join(work, ".git"), gitfile);
         return work;
       });
       const metadata = (work: string) =>
-        ["HEAD", "packed-refs", "refs/heads/main", "refs/heads/fresh"].map((name) =>
-          spawnSync("cat", [join(work, "../meta", name)], { encoding: "utf8" }).stdout,
+        ["HEAD", "packed-refs", "refs/heads/main", "refs/heads/fresh"].map(
+          (name) => spawnSync("cat", [join(work, "../meta", name)], { encoding: "utf8" }).stdout,
         );
       const label = JSON.stringify(gitfile);
       const expected = spawnSync("git", ["checkout", "-b", "fresh"], {
@@ -224,8 +241,9 @@ function snapshot(root: string, skip: RegExp) {
 
 /**
  * Native Git walks a metadata directory inside its own work tree as untracked content: `add -A`
- * stages it and `stash push -u` unlinks it. Waffle never lists it, so no command writes or
- * deletes it as work-tree content, and naming it is refused like naming `.git`.
+ * stages it and `stash push -u` unlinks it. Waffle never lists it, so no command stages, stashes
+ * or deletes it as work-tree content, and naming it is refused like naming `.git`. Installing a
+ * tracked path over it is refused separately, by the preflight; see the next test.
  */
 test("a metadata directory inside the work tree is never work-tree content", async () => {
   const scratch = mkdtempSync(join(tmpdir(), "waffle-git-separate-"));
@@ -258,6 +276,100 @@ test("a metadata directory inside the work tree is never work-tree content", asy
     assert.equal(native(work, "ls-tree", "-r", "--name-only", "HEAD"), "file\nuntracked\n");
     const named = await waffle(work, "add", "meta/HEAD");
     assert.deepEqual(named, { status: 128, stdout: "", stderr: "git: cannot add Git metadata\n" });
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+/** A branch whose tree is HEAD's plus `path` holding `text`, built with `mktree`, because native
+ * `update-index` refuses to stage a `.git` path. The path's top directory must be new. */
+function plantCommit(work: string, branch: string, path: string, text: string) {
+  const git = (input: string, ...args: string[]) =>
+    execFileSync("git", args, { cwd: work, env: environment, input, encoding: "utf8" }).trim();
+  const names = path.split("/");
+  let entry = `100644 blob ${git(text, "hash-object", "-w", "--stdin")}\t${names.pop()}`;
+  for (const name of names.toReversed())
+    entry = `040000 tree ${git(`${entry}\n`, "mktree")}\t${name}`;
+  const tree = git(`${git("", "ls-tree", "HEAD")}\n${entry}\n`, "mktree");
+  native(work, "branch", branch, git("", "commit-tree", tree, "-p", "HEAD", "-m", branch));
+}
+
+test("no command installs a tracked path over the metadata directory", async () => {
+  const scratch = mkdtempSync(join(tmpdir(), "waffle-git-separate-"));
+  try {
+    const work = join(scratch, "work");
+    const meta = join(work, "meta");
+    native(scratch, "init", "-q", "-b", "main", `--separate-git-dir=${meta}`, work);
+    writeFileSync(join(work, "file"), "base\n");
+    native(work, "add", "file");
+    native(work, "commit", "-q", "-m", "base");
+    plantCommit(work, "evil", "meta/config", "[core]\n\tbare = true\n");
+    plantCommit(work, "dotgit", ".git/config", "evil\n");
+    plantCommit(work, "upper", "sub/.GIT/hooks", "evil\n");
+    const before = snapshot(work, /^$/u);
+    for (const [argv, path] of [
+      [["checkout", "evil"], "meta/config"],
+      [["switch", "evil"], "meta/config"],
+      [["checkout", "-b", "fresh", "evil"], "meta/config"],
+      [["merge", "evil"], "meta/config"],
+      [["merge", "--no-ff", "evil"], "meta/config"],
+      // Upstream's tree parser refuses the `.git` entry itself, so the path ends there.
+      [["checkout", "dotgit"], ".git"],
+      [["merge", "dotgit"], ".git"],
+      [["checkout", "upper"], "sub/.GIT"],
+    ] as const) {
+      const result = await waffle(work, ...argv);
+      const label = `git ${argv.join(" ")}`;
+      assert.deepEqual(
+        result,
+        { status: 128, stdout: "", stderr: `git: invalid path '${path}'\n` },
+        label,
+      );
+      assert.deepEqual(snapshot(work, /^$/u), before, `${label} changed nothing`);
+    }
+    // A path inside the metadata directory staged in the index by plumbing is refused too.
+    const blob = native(work, "rev-parse", "evil:meta/config").trim();
+    native(work, "update-index", "--add", "--cacheinfo", `100644,${blob},meta/config`);
+    for (const argv of [["status"], ["add", "-A"], ["commit", "-m", "x"], ["stash", "push"]]) {
+      const result = await waffle(work, ...argv);
+      assert.equal(result.status, 128, `git ${argv.join(" ")}`);
+      assert.equal(result.stderr, "git: invalid path 'meta/config'\n");
+    }
+    assert.equal(readFileSync(join(meta, "config"), "utf8").includes("bare = true"), false);
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+test("a .git file that names the work tree itself, or a directory above it, is refused", async () => {
+  const scratch = mkdtempSync(join(tmpdir(), "waffle-git-separate-"));
+  try {
+    for (const [index, gitfile] of [undefined, "gitdir: .\n", "gitdir: ..\n"].entries()) {
+      const root = join(scratch, `${index}`);
+      const work = join(root, "work");
+      mkdirSync(work, { recursive: true });
+      // Native lets every metadata file show as untracked here, and `stash push -u` deletes HEAD.
+      const gitdir = gitfile === "gitdir: ..\n" ? root : work;
+      native(root, "init", "-q", "-b", "main", `--separate-git-dir=${gitdir}`, work);
+      if (gitfile !== undefined) writeFileSync(join(work, ".git"), gitfile);
+      writeFileSync(join(work, "file"), "base\n");
+      const before = snapshot(root, /^$/u);
+      const dotgit = join(work, ".git");
+      for (const argv of [
+        ["status", "--porcelain"],
+        ["add", "-A"],
+        ["stash", "push", "-u"],
+        ["checkout", "-b", "fresh"],
+        ["merge", "main"],
+        ["rev-parse", "--show-toplevel"],
+      ]) {
+        const result = await waffle(work, ...argv);
+        const message = `git: gitfile points to the work tree or a directory above it: ${dotgit}\n`;
+        const label = `${gitfile ?? "absolute"}: git ${argv.join(" ")}`;
+        assert.deepEqual(result, { status: 128, stdout: "", stderr: message }, label);
+        assert.deepEqual(snapshot(root, /^$/u), before, `${label} changed nothing`);
+      }
+    }
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }

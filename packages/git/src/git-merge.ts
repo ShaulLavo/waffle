@@ -8,7 +8,7 @@ import {
   options,
   type GitContext,
 } from "./git-context";
-import { requireUtf8Names } from "./git-names";
+import { requireSafeNames } from "./git-names";
 
 export async function clearMerge(context: GitContext) {
   for (const name of ["MERGE_HEAD", "MERGE_MSG"]) {
@@ -23,7 +23,7 @@ export async function gitMerge(context: GitContext, args: readonly string[]) {
   if (parsed.flags.has("--abort")) {
     arity(args, 1);
     if (!merging) throw new GitFailure("no merge to abort");
-    await requireUtf8Names(context);
+    await requireSafeNames(context);
     await git.abortMerge(context);
     return clearMerge(context);
   }
@@ -41,7 +41,7 @@ export async function gitMerge(context: GitContext, args: readonly string[]) {
   const ours = `refs/heads/${branch}`;
   const head = await git.resolveRef({ ...context, ref: ours });
   const bases: string[] = await git.findMergeBase({ ...context, oids: [head, target.commit] });
-  await requireUtf8Names(context, [target.commit].concat(bases));
+  await requireSafeNames(context, [target.commit].concat(bases));
   await clean(context);
   const author = await identity(context, "AUTHOR");
   const committer = await identity(context, "COMMITTER");

@@ -128,18 +128,30 @@ export async function findGitdir(fs: GitFilesystem, dir: string): Promise<string
     throw new GitFailure("linked worktrees are unsupported", 129);
   if (!(await isGitDirectory(fs, gitdir)))
     throw new GitFailure(`gitfile does not point to a valid repository: ${dotgit}`);
+  // Then every work-tree path is metadata: a command could stage, stash away or overwrite HEAD,
+  // config and the object store as if they were files. Native Git does, so refuse the layout.
+  if (dir === gitdir || dir.startsWith(`${gitdir}/`))
+    throw new GitFailure(`gitfile points to the work tree or a directory above it: ${dotgit}`);
   return gitdir;
 }
 
 /**
- * Native `is_git_directory`: `HEAD` is a symbolic ref into `refs/` or an object ID, and `objects`
- * and `refs` exist.
+ * Native `is_git_directory` (setup.c): `HEAD` is a symbolic ref into `refs/` or an object ID, and
+ * `objects` and `refs` pass `access(X_OK)`, so each is a directory its owner may search.
  */
 async function isGitDirectory(fs: GitFilesystem, gitdir: string) {
-  if (!(await exists(fs, `${gitdir}/objects`)) || !(await exists(fs, `${gitdir}/refs`)))
+  if (!(await searchable(fs, `${gitdir}/objects`)) || !(await searchable(fs, `${gitdir}/refs`)))
     return false;
   const head = await text(fs, `${gitdir}/HEAD`).catch(() => "");
   return /^ref:\s*refs\//u.test(head) || /^[0-9a-f]{40}/iu.test(head);
+}
+
+async function searchable(fs: GitFilesystem, path: string) {
+  const mode = await fs.promises.stat(path).then(
+    (stats) => stats.mode,
+    () => 0,
+  );
+  return (mode & 0o170000) === 0o040000 && (mode & 0o100) !== 0;
 }
 
 export async function exists(fs: GitFilesystem, path: string): Promise<boolean> {

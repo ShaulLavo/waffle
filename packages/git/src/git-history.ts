@@ -1,5 +1,5 @@
 import { clearMerge } from "./git-merge";
-import { requireUtf8Names } from "./git-names";
+import { requireSafeNames } from "./git-names";
 import * as git from "isomorphic-git";
 import {
   arity,
@@ -22,7 +22,7 @@ export async function gitCommit(context: GitContext, args: readonly string[]) {
       "commit requires a nonempty -m message; editors and hooks are unsupported",
       129,
     );
-  await requireUtf8Names(context);
+  await requireSafeNames(context);
   const mergeHead = `${context.gitdir}/MERGE_HEAD`;
   const parent = (await exists(context.fs, mergeHead))
     ? [
@@ -155,7 +155,7 @@ export async function gitCheckout(context: GitContext, args: readonly string[]) 
   const name = parsed.paths[0] ?? "HEAD";
   const target =
     created === undefined ? await checkoutTarget(context, name) : await startPoint(context, name);
-  await requireUtf8Names(context, [target.commit]);
+  await requireSafeNames(context, [target.commit]);
   await clean(context);
   if (created !== undefined) return createAndCheckout(context, created, target.ref);
   await git.checkout({ ...context, ref: target.ref });
