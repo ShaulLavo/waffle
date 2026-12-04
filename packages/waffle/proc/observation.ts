@@ -79,16 +79,13 @@ export function admitProcessObservation(
   };
 }
 /**
- * Only the observation's own fields: an admitted association is often a whole worker transport,
- * and a supervisor record that kept it would hand its filesystem lane to every reader.
+ * Only the observation's own fields: a directory association is often a whole worker transport,
+ * and a supervisor record that kept it would hand its filesystem lane to every reader. A
+ * standalone observation is already only that, so it stays the one admitted object.
  */
 function observationOf(transfer: ProcessObservationTransfer): ProcessObservationTransfer {
-  const { pid, lifetime } = transfer;
-  if (transfer.kind === "standalone") {
-    const { domain, source } = transfer;
-    return objectFreeze({ kind: "standalone", pid, lifetime, domain, source });
-  }
-  const { directory, slot } = transfer;
+  if (transfer.kind === "standalone") return transfer;
+  const { pid, lifetime, directory, slot } = transfer;
   const claim = (transfer as BootstrapClaimed).bootstrapClaim;
   const claimed = claim === undefined ? {} : { bootstrapClaim: claim };
   return objectFreeze({ kind: "directory", pid, lifetime, directory, slot, ...claimed });

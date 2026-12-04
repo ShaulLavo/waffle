@@ -1019,7 +1019,8 @@ test("R2 P1 #2: disposal cancels a startup waiting on a busy workspace", async (
   expect(runtime.disposed).toBe(true);
 });
 
-test("R2 P1 #3: a repeated lane detach waits for the lane's active request", async () => {
+/** A connected lane whose kernel side is running a request until `active` opens. */
+async function laneWithActiveRequest() {
   const { fs, fake } = inRealm();
   await fs.ready();
   const identity = fs.createIdentity();
@@ -1029,6 +1030,11 @@ test("R2 P1 #3: a repeated lane detach waits for the lane's active request", asy
   const lanes = Reflect.get(dispatcher, "attached") as Map<number, { activeTask?: Promise<void> }>;
   const active = gate();
   lanes.get(identity.laneId)!.activeTask = active.promise;
+  return { fs, identity, dispatcher, lanes, active };
+}
+
+test("R2 P1 #3: a repeated lane detach waits for the lane's active request", async () => {
+  const { identity, dispatcher, active } = await laneWithActiveRequest();
   const order: string[] = [];
   const revoke = dispatcher.detachLaneSettled(identity.laneId).then(() => order.push("revoke"));
   const quiesce = dispatcher.detachLaneSettled(identity.laneId).then(() => order.push("quiesce"));
@@ -1040,15 +1046,7 @@ test("R2 P1 #3: a repeated lane detach waits for the lane's active request", asy
 });
 
 test("an exit acknowledgement waits for the request running on a lane the exit retired", async () => {
-  const { fs, fake } = inRealm();
-  await fs.ready();
-  const identity = fs.createIdentity();
-  fs.connect(identity);
-  await fs.drain();
-  const dispatcher = Reflect.get(fake.kernel, "dispatcher") as VfsKernelDispatcher;
-  const lanes = Reflect.get(dispatcher, "attached") as Map<number, { activeTask?: Promise<void> }>;
-  const active = gate();
-  lanes.get(identity.laneId)!.activeTask = active.promise;
+  const { fs, identity, lanes, active } = await laneWithActiveRequest();
   const host = Reflect.get(fs, "host") as { exitProcess(pid: number): Promise<void> };
   let acknowledged = false;
   const exit = host.exitProcess(identity.pid).then(() => {
