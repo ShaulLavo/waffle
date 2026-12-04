@@ -31,7 +31,7 @@ and removal backend.
 | Method                     | What it does                                                                                      |
 | -------------------------- | ------------------------------------------------------------------------------------------------- |
 | `create({ name })`         | Records a new workspace in the catalog.                                                           |
-| `list()`, `inspect(id)`    | Read the catalog only. They open no storage.                                                      |
+| `list()`, `inspect(id)`    | Read the catalog only. With `{ liveness: true }` they also report `openElsewhere`.                |
 | `setMetadata(id, data)`    | Replaces the app's metadata on the catalog row, without opening the workspace.                    |
 | `open(id, options)`        | Takes the exclusive lease and returns a session with a `RootedFilesystem`. Honors `onBusy`.       |
 | `requestTakeover(id)`      | Asks the current holder, over the coordination channel, to flush and release.                     |
@@ -43,6 +43,18 @@ and removal backend.
 `{ status: "busy", reason }` with `reason` `"unresponsive"` or `"flush-failed"`. It returns with the
 lease free; call `open` to take it. `remove` needs the optional removal backend and fails with
 `ENOTSUP` without one. An interrupted removal finishes on the next attempt.
+
+## Open elsewhere
+
+`list({ liveness: true })` and `inspect(id, { liveness: true })` add `openElsewhere` to each entry:
+whether another owner holds the workspace's lock right now, such as a runtime in another tab or
+this page's own runtime. Sessions and exports the same workspaces API object holds do not count.
+Only an exclusive hold counts: a takeover's shared probe is not an owner. Waffle reads this with
+`navigator.locks.query()`, and in Chromium a query evicts every page of the origin that holds a
+Web Lock from the back/forward cache. That is why a plain `list()` or `inspect()` never touches
+Web Locks, and an empty catalog or a missing id never queries even when asked. A denied query
+fails with `EACCES`, any other failure with `EIO`. The answer is a snapshot for display: the owner
+may let go a moment later, and `open()` with its `EBUSY` decides who owns the workspace.
 
 ## App metadata
 
@@ -80,6 +92,9 @@ reports that backend once `ready()` resolves. The page starts its OPFS I/O Worke
 catalog is read, so the two load in parallel. It reports that Worker's failure to the kernel, which
 fails startup with `EIO` or ends a running runtime, but only if its disk opened over it. When the
 backend is IndexedDB, the page stops the Worker once the runtime is ready.
+
+`runtime.mounts.list()` returns the kernel's mount table. Once the page detects owner loss or a
+filesystem worker failure, `list()` throws the same error that mount operations reject with.
 
 ```ts
 const { id } = await workspaces.create({ name: "project" });

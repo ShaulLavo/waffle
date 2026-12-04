@@ -41,6 +41,19 @@ bun run size
 - `bun run --cwd packages/waffle format` rewrites files that `bun run format:check` rejects. The formatter covers every page in `docs/`, so run it after editing Markdown.
 - `bun run test:ci` checks which paths trigger which CI jobs.
 
+Prepare the JS inputs, source archives, and locked Cargo crates before running
+`bun run programs:tools` on a fresh checkout.
+
+```sh
+bun run programs:prepare
+bun tools/prepare-program-source-archive-tests.ts
+bun run programs:tools
+```
+
+The archive tests verify the cached files against the package pins and rebuild
+from the extracted archives offline. Set `WAFFLE_UPSTREAM_CACHE` to reuse an
+existing SHA-256-addressed source cache.
+
 ## Run the browser suites
 
 Serve Safari and iOS performance runs over HTTPS or a loopback HTTP origin. Plaintext HTTP

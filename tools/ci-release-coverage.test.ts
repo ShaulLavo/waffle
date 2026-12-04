@@ -93,6 +93,9 @@ test("the program publish job retries from the qualified artifact without buildi
 
 test("program qualification fetches the full locked Cargo graph and prepares JS inputs before gate tests", () => {
   const build = steps(record(programReleaseJobs().release).steps);
+  const fixtures = build.findIndex(
+    (step) => step.uses === "./.github/actions/program-source-archive-fixtures",
+  );
   const fetch = build.findIndex(
     (step) => step.name === "Fetch locked Cargo sources for offline notices",
   );
@@ -104,6 +107,11 @@ test("program qualification fetches the full locked Cargo graph and prepares JS 
     (step) => step.name === "Prepare every family in the closure with its own route",
   );
   expect(fetch).toBeGreaterThanOrEqual(0);
+  expect(fixtures).toBeGreaterThanOrEqual(0);
+  expect(fixtures).toBeLessThan(fetch);
+  expect(record(build[fixtures]?.with)["cache-scope"]).toBe(
+    "release-python-${{ contains(env.FAMILIES, 'python') }}",
+  );
   expect(preflight).toBeGreaterThan(fetch);
   expect(gateTests).toBeGreaterThan(preflight);
   expect(prepare).toBeGreaterThan(gateTests);
