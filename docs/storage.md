@@ -54,6 +54,15 @@ and removal backend.
 lease free; call `open` to take it. `remove` needs the optional removal backend and fails with
 `ENOTSUP` without one. An interrupted removal finishes on the next attempt.
 
+A removal can also stop before it finishes, for example when the page closes while `remove` is
+still `queued`. The catalog keeps the removed id hidden from `list()` and `open`, and its
+`listRecords()` read reports it as `pendingRemovals` beside the records. The next `list()` or
+`create()` finishes those removals in the background, without delaying the call, under the same
+exclusive lock `remove` takes. A workspace another owner holds is left alone until a later sweep.
+Once the sweep holds `id`'s lock, the first `remove(id)` returns that removal's result or failure,
+honoring its own `timeoutMs`, and any other caller fails `EBUSY` until it settles. A sweep refused
+the lock leaves `remove(id)` to try the removal itself, unless its `signal` aborted meanwhile.
+
 ## Consenting to a takeover
 
 An owner can ask to be consulted before it loses its workspace. Pass `onReleaseRequest` in
