@@ -1,6 +1,7 @@
 import { expect, spyOn, test } from "bun:test";
 import { DescriptorTable } from "../core/descriptors.js";
 import { collectDirectoryProcess, confirmDirectoryProcess } from "../proc/directory.js";
+import { captureNativeReturn } from "../proc/observation.js";
 import { claimOutcome, OutcomeCell, readOutcome } from "../proc/outcome.js";
 import { ProcessErrno, ProcessError } from "../proc/types.js";
 import {
@@ -21,39 +22,49 @@ const codec = {
   discard() {},
 };
 
-/** A parent client spawns one child row; the child gets its own client over that transport. */
+/**
+ * A parent with room for exactly one child row, so a successor must reuse that slot. The child
+ * gets its own client; its native return is captured up front, as a broker does at attach.
+ */
 function childClient(postMessage: (message: WorkerProcessMessage) => void = () => {}) {
   const descriptors = new DescriptorTable();
-  let transport: WorkerProcessTransport | undefined;
+  let spawned: WorkerProcessTransport | undefined;
   const parent = new WorkerProcessClient({
-    transport: createWorkerProcessTransport({ capacity: 3 }),
+    transport: createWorkerProcessTransport({ capacity: 2 }),
     descriptors,
     codec,
     postMessage(message) {
-      if (message.operation === "spawn") transport = message.transport;
+      if (message.operation === "spawn") spawned = message.transport;
     },
   });
-  parent.spawn(parent.pid, {
-    executable: "fixture",
-    argv: [],
-    env: {},
-    cwd: "/",
-    job: parent.job,
-    fds: [],
-  });
-  if (!transport) throw new Error("missing child transport");
-  const child = transport;
+  const spawn = (): WorkerProcessTransport => {
+    spawned = undefined;
+    parent.spawn(parent.pid, {
+      executable: "fixture",
+      argv: [],
+      env: {},
+      cwd: "/",
+      job: parent.job,
+      fds: [],
+    });
+    if (!spawned) throw new Error("missing child transport");
+    return spawned;
+  };
+  const transport = spawn();
+  const nativeReturn = captureNativeReturn(transport);
   const client = new WorkerProcessClient({
-    transport: child,
+    transport,
     descriptors: new DescriptorTable(),
     codec,
     postMessage,
   });
   return {
     client,
-    transport: child,
-    state: workerProcessState(child),
+    transport,
+    state: workerProcessState(transport),
     descriptors,
+    spawn,
+    nativeReturn,
   };
 }
 
@@ -64,27 +75,32 @@ function collect(transport: WorkerProcessTransport): void {
 }
 
 /**
- * Collects the child at its `at`-th incarnation check that sees a selected outcome. The first is
- * the selecting claim's own check after its CAS; the next two are completion's first validity read.
+ * Runs `onSelected` at the child's `at`-th incarnation check that sees a selected outcome. The
+ * first is the selecting claim's own check after its CAS; the next two are completion's first
+ * validity read.
  */
-function collectAtSelectedCheck(pid: number, transport: WorkerProcessTransport, at: number) {
+function atSelectedCheck(pid: number, at: number, onSelected: () => void) {
   const original = OutcomeCell.prototype.check;
   let seen = 0;
-  let collecting = false;
-  let collected = false;
+  let running = false;
+  let ran = false;
   const spy = spyOn(OutcomeCell.prototype, "check").mockImplementation(function (
     this: OutcomeCell,
   ) {
     const selected = (Atomics.load(this.cells, 0) & 3n) !== 0n;
-    if (!collecting && !collected && this.pid === pid && selected && ++seen === at) {
-      collecting = true;
-      collect(transport);
-      collecting = false;
-      collected = true;
+    if (!running && !ran && this.pid === pid && selected && ++seen === at) {
+      running = true;
+      onSelected();
+      running = false;
+      ran = true;
     }
     return original.call(this);
   });
-  return { restore: () => spy.mockRestore(), collected: () => collected };
+  return { restore: () => spy.mockRestore(), ran: () => ran };
+}
+
+function exits(messages: readonly WorkerProcessMessage[]) {
+  return messages.filter((message) => message.operation === "exit");
 }
 
 test("finish selects the exit and reports it once", () => {
@@ -96,12 +112,8 @@ test("finish selects the exit and reports it once", () => {
       code: 23,
       status: 23,
     });
-    expect(readOutcome(f.state.signals.outcome)).toEqual({
-      kind: "exited",
-      code: 23,
-      status: 23,
-    });
-    expect(messages.filter((message) => message.operation === "exit")).toHaveLength(1);
+    expect(readOutcome(f.state.signals.outcome)).toEqual({ kind: "exited", code: 23, status: 23 });
+    expect(exits(messages)).toHaveLength(1);
   } finally {
     f.descriptors.dispose();
   }
@@ -121,24 +133,106 @@ test("finish returns an earlier winner instead of its own result", () => {
   }
 });
 
-for (const [at, point] of [
+const points = [
   [1, "inside the selecting claim"],
   [2, "between the claim and completion"],
   [3, "during completion's validity read"],
-] as const)
+] as const;
+
+for (const [at, point] of points) {
   test(`finish returns the selected exit when the parent collects ${point}`, () => {
     const messages: WorkerProcessMessage[] = [];
     const f = childClient((message) => messages.push(message));
-    const injection = collectAtSelectedCheck(f.state.pid, f.transport, at);
+    const injection = atSelectedCheck(f.state.pid, at, () => collect(f.transport));
     try {
       expect(f.client.finish({ kind: "exited", code: 23 })).toEqual({
         kind: "exited",
         code: 23,
         status: 23,
       });
-      expect(injection.collected()).toBe(true);
+      expect(injection.ran()).toBe(true);
       // Nothing is reported for the slot's next occupant.
-      expect(messages.filter((message) => message.operation === "exit")).toEqual([]);
+      expect(exits(messages)).toEqual([]);
+    } finally {
+      injection.restore();
+      f.descriptors.dispose();
+    }
+  });
+
+  test(`exit completes when the parent collects ${point}`, () => {
+    const messages: WorkerProcessMessage[] = [];
+    const f = childClient((message) => messages.push(message));
+    const injection = atSelectedCheck(f.state.pid, at, () => collect(f.transport));
+    try {
+      f.client.exit(23);
+      expect(injection.ran()).toBe(true);
+      expect(exits(messages)).toEqual([]);
+    } finally {
+      injection.restore();
+      f.descriptors.dispose();
+    }
+  });
+
+  test(`defaultSignal completes when the parent collects ${point}`, () => {
+    const messages: WorkerProcessMessage[] = [];
+    const f = childClient((message) => messages.push(message));
+    const injection = atSelectedCheck(f.state.pid, at, () => collect(f.transport));
+    try {
+      f.client.defaultSignal(f.state.pid, 15);
+      expect(injection.ran()).toBe(true);
+      expect(exits(messages)).toEqual([]);
+    } finally {
+      injection.restore();
+      f.descriptors.dispose();
+    }
+  });
+}
+
+test("defaultSignal keeps its selection rules: an ignored default action selects nothing", () => {
+  const messages: WorkerProcessMessage[] = [];
+  const f = childClient((message) => messages.push(message));
+  try {
+    f.client.defaultSignal(f.state.pid, 17);
+    expect(readOutcome(f.state.signals.outcome)).toBeNull();
+    expect(exits(messages)).toEqual([]);
+    f.client.defaultSignal(f.state.pid, 15);
+    expect(readOutcome(f.state.signals.outcome)).toEqual({
+      kind: "signaled",
+      code: 15,
+      status: 143,
+    });
+    expect(exits(messages)).toHaveLength(1);
+  } finally {
+    f.descriptors.dispose();
+  }
+});
+
+/** Collect the child, return its native row, and let a successor exit 42 in the same slot. */
+function recycle(f: ReturnType<typeof childClient>) {
+  collect(f.transport);
+  f.nativeReturn();
+  const successor = f.spawn();
+  const state = workerProcessState(successor);
+  expect(state.slot).toBe(f.state.slot);
+  expect(state.pid).not.toBe(f.state.pid);
+  claimOutcome(state.signals.outcome, { kind: "exited", code: 42 });
+  return successor;
+}
+
+for (const reassigned of [false, true])
+  test(`finish never adopts a successor's exit in the recycled slot (transport reassigned: ${reassigned})`, () => {
+    const messages: WorkerProcessMessage[] = [];
+    const f = childClient((message) => messages.push(message));
+    const injection = atSelectedCheck(f.state.pid, 1, () => {
+      const successor = recycle(f);
+      if (reassigned) f.client.options.transport = successor;
+    });
+    try {
+      expect(() => f.client.finish({ kind: "exited", code: 23 })).toThrow(
+        "process incarnation was collected",
+      );
+      expect(injection.ran()).toBe(true);
+      expect(exits(messages)).toEqual([]);
     } finally {
       injection.restore();
       f.descriptors.dispose();
@@ -153,11 +247,29 @@ test("finish rethrows a completion callback failure even with a collection errno
   try {
     expect(() => f.client.finish({ kind: "exited", code: 1 })).toThrow(failure);
     // The incarnation is still live, so this was never a collection.
-    expect(readOutcome(f.state.signals.outcome)).toEqual({
-      kind: "exited",
-      code: 1,
-      status: 1,
-    });
+    expect(readOutcome(f.state.signals.outcome)).toEqual({ kind: "exited", code: 1, status: 1 });
+  } finally {
+    f.descriptors.dispose();
+  }
+});
+
+test("finish rethrows the exact error of a callback that collects the process and then fails", () => {
+  const failure = new ProcessError(ProcessErrno.SRCH, "callback failed after collection");
+  const holder: { transport?: WorkerProcessTransport } = {};
+  const f = childClient((message) => {
+    if (message.operation !== "exit") return;
+    collect(holder.transport!);
+    throw failure;
+  });
+  holder.transport = f.transport;
+  try {
+    let thrown: unknown;
+    try {
+      f.client.finish({ kind: "exited", code: 1 });
+    } catch (error) {
+      thrown = error;
+    }
+    expect(thrown).toBe(failure);
   } finally {
     f.descriptors.dispose();
   }
@@ -176,6 +288,23 @@ test("finish rethrows a collection error it cannot attribute to this incarnation
     expect(() => f.client.finish({ kind: "exited", code: 1 })).toThrow("injected");
   } finally {
     spy.mockRestore();
+    f.descriptors.dispose();
+  }
+});
+
+test("a call that starts after the incarnation was collected stays an error", () => {
+  const f = childClient();
+  try {
+    claimOutcome(f.state.signals.outcome, { kind: "exited", code: 23 });
+    collect(f.transport);
+    expect(() => f.client.exit(99)).toThrow("process incarnation was collected");
+    expect(() => f.client.finish({ kind: "exited", code: 99 })).toThrow(
+      "process incarnation was collected",
+    );
+    expect(() => f.client.defaultSignal(f.state.pid, 15)).toThrow(
+      "process incarnation was collected",
+    );
+  } finally {
     f.descriptors.dispose();
   }
 });

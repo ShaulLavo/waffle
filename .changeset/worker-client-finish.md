@@ -2,4 +2,4 @@
 "@waffle-os/runtime": patch
 ---
 
-Add `WorkerProcessClient.finish`, which selects a worker process's outcome and completes its bookkeeping even when the parent reaps and collects the incarnation mid-claim, returning the selected exit instead of throwing "process incarnation was collected".
+Worker processes now finish correctly when their parent reaps and collects them mid-exit. `WorkerProcessClient.finish`, `exit` and `defaultSignal` share one completion path that returns the exit this incarnation selected instead of throwing "process incarnation was collected", and never adopts a successor's exit from a recycled slot.

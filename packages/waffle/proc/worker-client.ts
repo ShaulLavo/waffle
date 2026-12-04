@@ -9,12 +9,14 @@ import {
   captureNativeReturn,
   captureProcessObserver,
   type ProcessObservation,
+  type ProcessObservationTransfer,
 } from "./observation.js";
 import { EXEC_COMPLETION_BYTES } from "./exec.js";
 import type { PipePublicationRegistryHandle } from "./pipes.js";
 import { allocateSharedControl } from "../memory/control.ts";
 import {
   arrayAppend,
+  objectFreeze,
   Int32ArrayConstructor,
   isSharedArrayBuffer,
   isInstance,
@@ -367,6 +369,8 @@ export class WorkerProcessClient {
   readonly wake: Int32Array;
   readonly registerRevocation?: (pid: number, hook: () => void) => () => void;
   private readonly identities: ProcessIdentityAllocator;
+  /** This incarnation's observation identity, copied so a later transport reassignment cannot redirect recovery. */
+  private readonly incarnation: ProcessObservationTransfer;
   private readonly initialCwd: string;
   private readonly cgroup: string | undefined;
   private accesses?: Map<number, Int32Array>;
@@ -378,6 +382,14 @@ export class WorkerProcessClient {
     this.job = state.job;
     this.signals = state.signals;
     this.wake = state.wake;
+    const transport = options.transport;
+    this.incarnation = objectFreeze({
+      kind: "directory",
+      directory: transport.directory,
+      slot: transport.slot,
+      pid: transport.pid,
+      lifetime: transport.lifetime,
+    });
     this.identities = new ProcessIdentityAllocator(options.transport.identity);
     this.initialCwd = checkedProcessCwd(options.transport.cwd);
     this.cgroup = checkedCgroup(ownCgroup(options.transport));
@@ -1059,14 +1071,17 @@ export class WorkerProcessClient {
     if (pid !== this.pid)
       throw new ProcessError(ProcessErrno.SRCH, "invalid default signal process");
     checkedSignal(signal);
+    this.complete(() => this.defaultSignalWinner(signal));
+  }
+  /** Null when the signal's default action leaves an unsettled, unkilled process running. */
+  private defaultSignalWinner(signal: number): ProcessExit | null {
     const settled = readOutcome(this.signals.outcome);
     const killed = controlLoad(this.signals.requestedSignal, 0) === 9;
-    if (!settled && !killed && !defaultSignalTerminates(signal)) return;
-    const winner = claimOutcome(this.signals.outcome, {
+    if (!settled && !killed && !defaultSignalTerminates(signal)) return null;
+    return claimOutcome(this.signals.outcome, {
       kind: "signaled",
       code: controlLoad(this.signals.requestedSignal, 0) === 9 ? 9 : signal,
     });
-    this.completeSelectedOutcome(winner);
   }
   /** @internal Bootstrap already authenticated this immutable outcome before bookkeeping. */
   completeSelectedOutcome(winner: ProcessExit): boolean {
@@ -1106,15 +1121,30 @@ export class WorkerProcessClient {
    * failures still propagate, whatever their errno.
    */
   finish(result: Pick<ProcessExit, "kind" | "code">): ProcessExit {
-    let winner: ProcessExit;
+    return this.complete(() => claimOutcome(this.signals.outcome, result));
+  }
+  exit(code: number): void {
+    this.finish({ kind: "exited", code });
+  }
+  /**
+   * The one ordinary completion path behind `finish`, `exit` and `defaultSignal`. Only selection
+   * runs inside the collection recovery; completion callbacks stay outside it.
+   */
+  private complete<T extends ProcessExit | null>(select: () => T): T | ProcessExit {
+    // A call that starts after collection is stale and keeps its error. Only a collection that
+    // lands during this call, after the outcome is published, is recovered.
+    const outcome = this.signals.outcome;
+    const liveAtEntry = !isInstance(outcome, OutcomeCell) || outcome.valid();
+    let winner: T;
     try {
-      winner = claimOutcome(this.signals.outcome, result);
+      winner = select();
     } catch (error) {
+      if (!liveAtEntry) throw error;
       const selected = this.collectedOutcome(error);
       this.retireAccesses();
       return selected;
     }
-    this.completeSelectedOutcome(winner);
+    if (winner) this.completeSelectedOutcome(winner);
     return winner;
   }
   /** The selected exit of this collected incarnation, or the original error when it is not that. */
@@ -1126,24 +1156,12 @@ export class WorkerProcessClient {
     // capturing it only on this path costs ordinary clients nothing.
     let observed: ProcessObservation;
     try {
-      observed = captureProcessObserver(this.options.transport).read();
+      observed = captureProcessObserver(this.incarnation).read();
     } catch {
       throw error;
     }
     if (observed.kind !== "selected") throw error;
     return observed.result;
-  }
-  exit(code: number): void {
-    claimOutcome(this.signals.outcome, { kind: "exited", code });
-    settleDirectoryJobLifetimes(this.options.transport.directory);
-    this.retireAccesses();
-    wakeWorkerProcess(this.options.transport);
-    this.options.postMessage({
-      type: "runtime-proc",
-      operation: "exit",
-      transport: this.options.transport,
-      targets: [this.pid],
-    });
   }
   createPipe(): readonly [Stream, Stream] {
     if (!this.options.createPipe) throw new ProcessError(58, "worker pipe factory is unavailable");
