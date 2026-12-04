@@ -643,7 +643,7 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
       expect(storedCrc).toBe(expected4096Crc);
       expect(storedCrc).not.toBe(wrong4092Crc);
 
-      // Newer CRC-valid envelope with unknown lifecycle state (99) MUST throw UNSUPPORTED_FORMAT, never fall back to slot 0!
+      // Newer CRC-valid envelope with unassigned lifecycle state (99) MUST throw CORRUPT_DISK, never fall back to slot 0!
       const badSlot1 = new Uint8Array(encoded);
       const badView = new DataView(badSlot1.buffer);
       badView.setBigUint64(32, 2n, true); // commitSequence = 2 > 1
@@ -654,7 +654,7 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
       try {
         selectSuperblock(encoded, badSlot1);
       } catch (err) {
-        expect((err as CorruptDiskError).code).toBe("UNSUPPORTED_FORMAT");
+        expect((err as CorruptDiskError).code).toBe("CORRUPT_DISK");
       }
 
       // Corrupt nonempty slots with formatIfEmpty: true MUST throw CORRUPT_DISK, never reformat!

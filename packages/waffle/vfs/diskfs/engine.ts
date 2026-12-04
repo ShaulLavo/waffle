@@ -356,7 +356,6 @@ export class DiskfsDriver implements FilesystemDriver {
     this.assertAdmissible();
     return this.runSerializedCommit(async () => {
       await this.settleBarrier();
-      await this.reads.drain();
       return runBoundedTracingGc(this.gcHost(), options);
     });
   }
@@ -382,7 +381,6 @@ export class DiskfsDriver implements FilesystemDriver {
       barrierInFlight: () => this.barrier !== undefined,
       collect: async (reclaimEmptyExtents) => {
         await this.settleBarrier();
-        await this.reads.drain();
         // Rotating first frees even the last version of a file a full volume must replace.
         this.dirty = true;
         await this.commitInternal();
@@ -1103,10 +1101,11 @@ export class DiskfsDriver implements FilesystemDriver {
       disk: this.disk,
       btree: this.btree,
       allocator: this.allocator,
-      activeSlot: this.activeSlot,
+      activeSlot: () => this.activeSlot,
       workingRoots: this.roots,
       pendingBlocks: this.pendingBlocks,
-      pinnedRevisions: this.revisions.values(),
+      pinnedRevisions: { [Symbol.iterator]: () => this.revisions.values() },
+      drainReads: () => this.reads.drain(),
       readRawBlock: (pbn) => this.readRawBlock(pbn),
       readRawBlockDirect: (pbn) => this.readRawBlockDirectFromDisk(pbn),
       markDirty: () => {
@@ -1288,7 +1287,8 @@ export class DiskfsDriver implements FilesystemDriver {
       this.openOrphanCount = savedOrphanCount;
       this.persistedStageCount = savedStageCount;
       revertPendingBlockUndo(this.pendingBlocks, this.btree, undoNew, undoReplaced);
-      this.inodeCache.clear();
+      // The outermost op's overlay goes with `endOp`; reads never saw it.
+      if (!outermost) this.inodeCache.forgetOpWrites();
       throw err;
     } finally {
       this.opUndoNewPbns = prevUndoNew;

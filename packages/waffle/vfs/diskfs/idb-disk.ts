@@ -19,6 +19,101 @@ interface EpochControlRecord {
   readonly epoch: number;
 }
 
+/** A control-record field for a diagnostic: primitives verbatim, never a value's own code. */
+function describeField(value: unknown): string {
+  if (value === null || (typeof value !== "object" && typeof value !== "function")) {
+    return String(value);
+  }
+  return typeof value === "function" ? "a function" : "an object";
+}
+
+/**
+ * Validates the stored ownership-epoch control record. Only a record whose every stable field is
+ * well formed, whose epoch can still advance, and whose schema is newer than this build is
+ * UNSUPPORTED_FORMAT; anything else is CORRUPT_DISK, so damage is never reported as a format the
+ * caller may discard.
+ */
+export function decodeEpochControl(raw: unknown): EpochControlRecord {
+  if (!isPlainRecord(raw)) {
+    throw new CorruptDiskError("CORRUPT_DISK", "IndexedDB adapter control record is malformed");
+  }
+  const schema = ownField(raw, "schema");
+  const epoch = ownField(raw, "epoch");
+  if (!Number.isSafeInteger(schema) || (schema as number) < ADAPTER_SCHEMA_V1) {
+    throw new CorruptDiskError(
+      "CORRUPT_DISK",
+      `Malformed IndexedDB adapter control schema: ${describeField(schema)}`,
+    );
+  }
+  if (!Number.isSafeInteger(epoch) || (epoch as number) < 1) {
+    throw new CorruptDiskError(
+      "CORRUPT_DISK",
+      `Malformed IndexedDB adapter ownership epoch: ${describeField(epoch)}`,
+    );
+  }
+  if ((epoch as number) >= Number.MAX_SAFE_INTEGER) {
+    throw new CorruptDiskError("CORRUPT_DISK", "IndexedDB adapter ownership epoch is exhausted");
+  }
+  if (schema !== ADAPTER_SCHEMA_V1) {
+    throw new CorruptDiskError(
+      "UNSUPPORTED_FORMAT",
+      `Unknown IndexedDB adapter control schema: ${String(schema)}`,
+    );
+  }
+  return { schema, epoch: epoch as number };
+}
+
+/** A record IndexedDB stored from an object literal: not an array, class instance or primitive. */
+function isPlainRecord(raw: unknown): raw is object {
+  if (typeof raw !== "object" || raw === null) return false;
+  const prototype: unknown = Object.getPrototypeOf(raw);
+  return prototype === Object.prototype || prototype === null;
+}
+
+/** `key` only as the record's own property; nothing inherited stands in for a stored field. */
+function ownField(record: object, key: keyof EpochControlRecord): unknown {
+  return Object.hasOwn(record, key) ? (record as Record<string, unknown>)[key] : undefined;
+}
+
+/**
+ * The epoch the next owner records over `stored`. Only an absent key starts a new volume; any
+ * stored value, `undefined` included, must decode. Every reader of the control record goes
+ * through here, so validation and classification stay in one place.
+ */
+export function nextOwnerEpoch(stored: StoredRecord | undefined): number {
+  if (!stored) return 1;
+  return decodeEpochControl(stored.value).epoch + 1;
+}
+
+/** The next ownership epoch from the stored control record, stored when claiming; else abort. */
+function advanceOwnerEpoch(
+  store: IDBObjectStore,
+  stored: StoredRecord | undefined,
+  create: boolean,
+  claim: boolean,
+  setResult: (epoch: number) => void,
+  abortWith: (err: Error) => void,
+): void {
+  if (!stored && !create) {
+    abortWith(new VfsErrnoError(Errno.ENOENT, "IndexedDB workspace does not exist"));
+    return;
+  }
+  let nextEpoch: number;
+  try {
+    nextEpoch = nextOwnerEpoch(stored);
+  } catch (error) {
+    abortWith(error as Error);
+    return;
+  }
+  if (claim) {
+    store.put({ schema: ADAPTER_SCHEMA_V1, epoch: nextEpoch } satisfies EpochControlRecord, [
+      "ctrl",
+      "epoch",
+    ]);
+  }
+  setResult(nextEpoch);
+}
+
 function abortReason(signal: AbortSignal, fallback: string): Error {
   if (signal.reason instanceof Error) return signal.reason;
   return new VfsErrnoError(Errno.ECANCELED, fallback);
@@ -171,7 +266,11 @@ export class IndexedDbExtentDisk implements ExtentDisk {
 
   private readonly db: IDBDatabase;
   private readonly create: boolean;
-  /** The open's cancellation, which also cancels the claim that completes the open. */
+  /**
+   * The open's cancellation, which also cancels the claim that completes the open. A claim
+   * cancelled before IndexedDB commits rolls back. One cancelled while the commit is landing may
+   * still store its epoch; no session holds that epoch, and the next owner's claim fences it.
+   */
   private readonly openSignal: AbortSignal | undefined;
   /** The epoch this session claimed; 0 until `claimOwnership()`, matching no durable epoch. */
   private ownerEpoch = 0;
@@ -533,29 +632,32 @@ function ownerControl(
     claim ? "readwrite" : "readonly",
     claim ? "strict" : undefined,
     (store, setResult, abortWith) => {
-      const req = store.get(["ctrl", "epoch"]);
-      req.onsuccess = () => {
-        const existing = req.result as EpochControlRecord | undefined;
-        if (existing === undefined && !create) {
-          abortWith(new VfsErrnoError(Errno.ENOENT, "IndexedDB workspace does not exist"));
+      // `getAll` tells an absent key ([]) from a stored `undefined` ([undefined]); `get` cannot.
+      const req = store.getAll(["ctrl", "epoch"]);
+      const slotsReq = store.getAllKeys(IDBKeyRange.bound(["meta", 0], ["meta", 1]));
+      // Requests in one transaction complete in order, so the control row is in by now.
+      slotsReq.onsuccess = () => {
+        const rows = req.result as unknown[];
+        const stored = rows.length > 0 ? { value: rows[0] } : undefined;
+        if (!stored && slotsReq.result.length > 0) {
+          abortWith(lostControlRecord());
           return;
         }
-        if (existing !== undefined && existing.schema !== ADAPTER_SCHEMA_V1) {
-          abortWith(
-            new CorruptDiskError(
-              "UNSUPPORTED_FORMAT",
-              `Unknown IndexedDB adapter control schema: ${String(existing.schema)}`,
-            ),
-          );
-          return;
-        }
-        const nextEpoch = (existing?.epoch ?? 0) + 1;
-        const next: EpochControlRecord = { schema: ADAPTER_SCHEMA_V1, epoch: nextEpoch };
-        if (claim) store.put(next, ["ctrl", "epoch"]);
-        setResult(nextEpoch);
+        advanceOwnerEpoch(store, stored, create, claim, setResult, abortWith);
       };
     },
     signal,
+  );
+}
+
+/**
+ * Superblock slots without a control record: every root publish runs under a claimed epoch, so
+ * the record is gone, and claiming epoch 1 again would let an earlier owner's writes through.
+ */
+function lostControlRecord(): CorruptDiskError {
+  return new CorruptDiskError(
+    "CORRUPT_DISK",
+    "IndexedDB volume has superblock slots but no ownership control record",
   );
 }
 

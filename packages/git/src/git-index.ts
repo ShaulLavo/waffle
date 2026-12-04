@@ -1,6 +1,6 @@
 import { GitIndexManager } from "#isomorphic-git/managers";
 import { FileSystem } from "#isomorphic-git/models";
-import { exists, GitFailure, type GitContext } from "./git-context";
+import { GitFailure, type GitContext } from "./git-context";
 
 /** Read upstream's parsed conflict stages rather than infer them from worktree text. */
 export async function conflictStatus(context: Pick<GitContext, "fs" | "gitdir" | "cache">) {
@@ -52,17 +52,34 @@ export const heldFiles = new (class HeldFiles extends Set<string> {
  * Git command's lock fails this one before it changes anything.
  */
 export async function withIndexLock<T>(context: GitContext, run: () => Promise<T>): Promise<T> {
-  const lock = `${context.gitdir}/index.lock`;
+  return withLockFile(context, `${context.gitdir}/index.lock`, async () => {
+    const hold = { held: true };
+    context.cache.indexLock = hold;
+    try {
+      return await run();
+    } finally {
+      hold.held = false;
+    }
+  });
+}
+
+/**
+ * Hold one lock file, as native `hold_lock_file_for_update` and `rollback_lock_file` do: created
+ * exclusively before `run`, removed after it however it ends, and removed by the CLI's signal
+ * handlers meanwhile. A lock another command holds fails before `run` starts. The lock is given
+ * up before it is removed, so a signal in between never removes another command's new lock.
+ */
+export async function withLockFile<T>(
+  context: GitContext,
+  lock: string,
+  run: () => Promise<T>,
+): Promise<T> {
   await createLock(context, lock);
-  context.cache.heldFiles?.add(lock);
-  const hold = { held: true };
-  context.cache.indexLock = hold;
   try {
     return await run();
   } finally {
-    hold.held = false;
-    await releaseLock(context, lock);
     context.cache.heldFiles?.delete(lock);
+    await releaseLock(context, lock);
   }
 }
 
@@ -82,7 +99,7 @@ async function releaseLock(context: GitContext, lock: string) {
 }
 
 /** A warning that cannot be written is dropped; it never changes the command's result. */
-async function warn(context: GitContext, text: string) {
+export async function warn(context: GitContext, text: string) {
   try {
     await context.invocation.stderr(new TextEncoder().encode(text));
   } catch {
@@ -91,34 +108,21 @@ async function warn(context: GitContext, text: string) {
 }
 
 /**
- * Put `bytes` in place as the index, or remove the index when there are none, under the
- * command's lock: through a temporary file renamed over the index, which keeps the lock held.
+ * Create `path` empty and exclusively, and hold it in the turn the create returns, with nothing
+ * awaited in between, as native's tempfile becomes active once `open` returns. Only a file this
+ * process created is ever held, so a signal never removes another command's file of the same
+ * name. A signal that ends the process between the create and the hold leaves the file behind,
+ * as it can in native.
  */
-export async function replaceIndex(context: GitContext, bytes: Uint8Array | string | undefined) {
-  if (!context.cache.indexLock?.held) throw new Error("replaceIndex needs the command's index lock");
-  const index = `${context.gitdir}/index`;
-  const { promises } = context.fs;
-  if (bytes === undefined) {
-    if (await exists(context.fs, index)) await promises.unlink(index);
-    return;
-  }
-  const temporary = `${index}.waffle-new`;
-  context.cache.heldFiles?.add(temporary);
-  let renamed = false;
-  try {
-    await promises.writeFile(temporary, bytes);
-    await promises.rename(temporary, index);
-    renamed = true;
-  } finally {
-    if (!renamed) await promises.unlink(temporary).catch(() => undefined);
-    context.cache.heldFiles?.delete(temporary);
-  }
+export async function createHeld(context: GitContext, path: string) {
+  await context.fs.promises.writeFile(path, new Uint8Array(), { flag: "wx" });
+  context.cache.heldFiles?.add(path);
 }
 
 /** Create the empty lock exclusively. A failed create is never ours to remove. */
 async function createLock(context: GitContext, lock: string) {
   try {
-    await context.fs.promises.writeFile(lock, new Uint8Array(), { flag: "wx" });
+    await createHeld(context, lock);
   } catch (error) {
     if (!error || typeof error !== "object" || !("code" in error) || error.code !== "EEXIST")
       throw error;
@@ -126,22 +130,4 @@ async function createLock(context: GitContext, lock: string) {
       `Unable to create '${lock}': File exists. Another git process seems to be running in this repository; if not, remove the file and try again.`,
     );
   }
-}
-
-/**
- * Record size 0 for `paths` in the index, as native Git smudges an entry it cannot vouch for:
- * the next reader compares those files by content instead of trusting their stats.
- */
-export async function smudgeEntries(
-  context: GitContext,
-  paths: ReadonlySet<string>,
-) {
-  if (!paths.size) return;
-  await GitIndexManager.acquire(
-    { fs: new FileSystem(context.fs), gitdir: context.gitdir, cache: context.cache },
-    (index) => {
-      for (const entry of index.entriesFlat) if (paths.has(entry.path)) entry.size = 0;
-      index._dirty = true;
-    },
-  );
 }

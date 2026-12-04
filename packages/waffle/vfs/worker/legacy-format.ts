@@ -46,6 +46,20 @@ export function legacyOpfsDirectoryName(workspace: string): string {
   return `bun-wasm-${encoded}`;
 }
 
+/**
+ * Only a missing entry is absent. An entry of the other kind, or one the browser cannot inspect,
+ * is an I/O error: treating it as absent could hide a damaged diskfs volume behind a legacy
+ * refusal, or format beside it.
+ */
+function entryError(name: string, kind: "directory" | "file", err: unknown): Error | undefined {
+  if (!(err instanceof DOMException)) return err instanceof Error ? err : new Error(String(err));
+  if (err.name === "NotFoundError") return undefined;
+  if (err.name === "TypeMismatchError") {
+    return new VfsErrnoError(Errno.EIO, `OPFS entry "${name}" is not a ${kind}`);
+  }
+  return new VfsErrnoError(Errno.EIO, `Cannot inspect OPFS entry "${name}": ${err.name}`);
+}
+
 async function childDirectory(
   parent: ProbeDirectory,
   name: string,
@@ -56,6 +70,8 @@ async function childDirectory(
     return await raceAbort(parent.getDirectoryHandle(name, { create: false }), signal);
   } catch (err) {
     if (signal?.aborted) throw err;
+    const error = entryError(name, "directory", err);
+    if (error) throw error;
     return undefined;
   }
 }
@@ -71,6 +87,8 @@ async function hasFile(
     return true;
   } catch (err) {
     if (signal?.aborted) throw err;
+    const error = entryError(name, "file", err);
+    if (error) throw error;
     return false;
   }
 }
