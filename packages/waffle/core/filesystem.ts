@@ -302,8 +302,6 @@ export interface FileLockSystem {
   ): FileLockConflict | number;
   releaseOfd(handle: FileHandle, ofdId: string, inFlight?: boolean): void;
   releasePosix(handle: FileHandle, pid?: number): void;
-  handoffPosix?(successorOwner: number): void;
-  hasActivePosixLocks?(): boolean;
 }
 
 export interface WatchEvent {

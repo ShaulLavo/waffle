@@ -32,11 +32,11 @@ import {
   createWorkerProcessTransport,
   WorkerProcessClient,
   workerProcessState,
-  type WorkerProcessMessage,
   type WorkerProcessTransport,
 } from "../proc/worker-client.js";
 import { leb, section, text } from "./fixtures/publication-wasm.js";
 import type { DescendantWorkerRequest } from "./fixtures/descendant-real-worker.js";
+import { ownerWorker, spawnableFilesystem } from "./owner-page-helpers.js";
 
 // Use the existing TypeScript Wasm encoder: _start marks actual guest entry; fd_read
 // has a real Wasm call body, so the input assertion goes through the production WASI ABI.
@@ -178,7 +178,9 @@ async function fixture() {
     identities,
     table,
     registry,
-    filesystem: {
+    // The owner Worker stays out of the observed guest Workers.
+    processOwnerWorker: ownerWorker(previousWorker),
+    filesystem: spawnableFilesystem({
       connect(identity) {
         const { client, server } = connectFilesystemIdentity(identity);
         ports.push(client.port, server.port);
@@ -189,7 +191,7 @@ async function fixture() {
       async quiesce() {
         if (holdFence) await fence.promise;
       },
-    },
+    }),
     launch(context) {
       expect(seen.some(({ pid }) => pid === context.pid)).toBe(true);
       launched.push(context.pid);
@@ -282,7 +284,6 @@ async function fixture() {
     }
   }
   async function spawn(parent: WorkerProcessTransport, role: string, job = 0) {
-    let message: WorkerProcessMessage | undefined;
     const unused = (): never => {
       throw new Error("unexpected nonterminal descriptor");
     };
@@ -294,18 +295,14 @@ async function fixture() {
       transport: parent,
       descriptors,
       codec,
-      prepareSpawn: () => ({
-        data: {
-          terminalContext: display.inherit(),
-          terminalInput: input.buffer,
-          filesystem: createFilesystemIdentity(),
-        },
+      processOwner: broker.processOwner(parent.pid),
+      describeSpawn: () => ({
+        data: { terminalContext: display.inherit(), terminalInput: input.buffer },
+        codec,
       }),
-      postMessage(posted) {
-        message = posted;
-      },
+      postMessage() {},
     });
-    const pid = client.spawn(parent.pid, {
+    const pid = await client.spawnAsync(parent.pid, {
       executable: "child",
       argv: [role],
       env: {},
@@ -313,9 +310,8 @@ async function fixture() {
       job,
       fds: [{ parent: 0, child: 0 }],
     });
-    if (message?.operation !== "spawn") throw new Error("missing spawn");
-    const transport = message.transport;
-    await broker.runtimeMessage(message, parent.pid);
+    await broker.admitted(pid);
+    const transport = broker.transportFor(pid)!;
     await (await broker.ready()).start(pid);
     return { pid, transport };
   }

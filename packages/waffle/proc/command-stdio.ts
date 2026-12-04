@@ -4,7 +4,6 @@ import { claimFileOffset, shareFileResource } from "../core/open-file.js";
 import { fsErrno, type VfsConnection } from "../vfs/runtime-bridge.js";
 import { VfsGuestClient } from "../vfs/transport/guest-client.js";
 import { CommandStdioError, type CommandInput, type CommandOutput } from "./command.js";
-import { isKernelFdResource } from "./filesystem-codec.js";
 
 const READ = 1n << 1n;
 const WRITE = 1n << 6n;
@@ -17,7 +16,6 @@ export class CommandStdio {
   readonly stderr: CommandOutput;
   private readonly connection: VfsConnection | undefined;
   private readonly guest: VfsGuestClient | undefined;
-  private readonly importedFds = new Map<number, number>();
   private readonly pending = new Set<Promise<unknown>>();
   private readonly queues = new WeakMap<object, Promise<unknown>>();
 
@@ -121,15 +119,6 @@ export class CommandStdio {
     }
   }
 
-  private async resolveKernelFd(transferHandle: number): Promise<number> {
-    const existing = this.importedFds.get(transferHandle);
-    if (existing !== undefined) return existing;
-    if (!this.guest) throw new CommandStdioError("EBADF", "No filesystem connection");
-    const fd = await this.guest.importFd(BigInt(transferHandle));
-    this.importedFds.set(transferHandle, fd);
-    return fd;
-  }
-
   private async transferAsyncFile(
     resource: Extract<Resource, { kind: "file" }>,
     bytes: Uint8Array,
@@ -170,11 +159,9 @@ export class CommandStdio {
     writing: boolean,
     lease: { readonly append: boolean; readonly position: number; commit(next: number): void },
   ): Promise<number> {
-    // An exec successor's fd already sits in its own kernel table, closed by its process
-    // teardown; a spawned command still imports its transfer token.
-    const kfd = isKernelFdResource(resource)
-      ? resource.handle
-      : await this.resolveKernelFd(resource.handle);
+    // The command's fd already sits in its own kernel table: SPAWN_FDS or exec staging cloned
+    // it there, and the process teardown closes it with the record.
+    const kfd = resource.handle;
     if (writing && lease.append) {
       const appended = await guest.appendFd(kfd, bytes);
       lease.commit(appended.offset);
@@ -210,10 +197,6 @@ export class CommandStdio {
 
   async settle(): Promise<void> {
     while (this.pending.size) await Promise.allSettled(Array.from(this.pending));
-    for (const fd of this.importedFds.values()) {
-      await this.guest?.closeFd(fd).catch(() => {});
-    }
-    this.importedFds.clear();
     this.guest?.close();
   }
 }

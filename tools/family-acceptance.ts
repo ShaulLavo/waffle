@@ -249,7 +249,7 @@ class Session implements FamilyAcceptanceSession {
   private readonly children = new Set<number>();
 
   async spawn(launched: LaunchRequest): Promise<RunningProgram> {
-    const child = this.client.spawn(this.pid, {
+    const child = await this.client.spawnAsync(this.pid, {
       executable: launched.executable,
       argv: launched.argv,
       env: launched.env,
@@ -259,7 +259,7 @@ class Session implements FamilyAcceptanceSession {
     });
     this.children.add(child);
     await this.flush();
-    await this.supervisor.start(child);
+    await this.service.admitted(child);
     return {
       interrupt: () => this.service.kill(child, 2),
       exit: this.supervisor
@@ -391,7 +391,8 @@ async function createSession(
     job: runtime.identities.job(),
     identity: runtime.identities.buffer,
   });
-  transport.data = { filesystem: runtime.filesystem.createIdentity() };
+  const rootFilesystem = runtime.filesystem.createIdentity();
+  transport.data = { filesystem: rootFilesystem };
   const output: Output = { stdout: [], stderr: [] };
   await service.adoptRuntimeRoot(transport, {
     memory: [],
@@ -399,8 +400,9 @@ async function createSession(
   });
   const notices: WorkerProcessMessage[] = [];
   const descriptors = new DescriptorTable();
+  // Redirected files are the root's own descriptors: SPAWN_FDS clones them from its VFS pid.
   const files = redirectFiles
-    ? new FilesystemClient(runtime.filesystem.connect(runtime.filesystem.createIdentity()))
+    ? new FilesystemClient(runtime.filesystem.connect(rootFilesystem))
     : undefined;
   try {
     const pipes = new WorkerPipeHost({
@@ -430,23 +432,17 @@ async function createSession(
       transport,
       descriptors,
       codec: terminalCodec,
-      prepareSpawn: (child) => {
-        pipes.registry.registerProcess(child);
-        const filesystem = runtime.filesystem.createIdentity();
-        const codec =
-          files &&
-          createRuntimeTerminalCodec({
-            descriptors,
-            fallback: pipes.codec(createFilesystemDescriptorCodec(files, filesystem)),
-          });
-        return {
-          data: {
-            filesystem,
-            pipeRegistry: pipes.registry.handle(),
-          },
-          codec,
-        };
-      },
+      processOwner: service.processOwner(transport.pid),
+      ...(files
+        ? {
+            describeSpawn: () => ({
+              codec: createRuntimeTerminalCodec({
+                descriptors,
+                fallback: pipes.codec(createFilesystemDescriptorCodec(files)),
+              }),
+            }),
+          }
+        : {}),
       postMessage: (message) => notices.push(message),
     });
     const supervisor = await service.ready();

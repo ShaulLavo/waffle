@@ -6,17 +6,22 @@ import { createTestVfsIdentity as createFilesystemIdentity } from "./vfs-test-fs
 import {
   isVfsIdentityRevoked as isRevoked,
   revokeVfsIdentity as revokeFilesystem,
+  type VfsIdentity,
 } from "../vfs/runtime-bridge.js";
 import { ProcessIdentityAllocator } from "../proc/identity.js";
 import { PipeEndpoint, PipeErrno } from "../proc/pipes.js";
 import { ExecutableRegistry } from "../proc/registry.js";
 import { ProcessTable } from "../proc/table.js";
+import { readExecCompletion } from "../proc/exec.js";
+import { ProcessErrno } from "../proc/types.js";
 import {
   createWorkerProcessTransport,
   WorkerProcessClient,
   type WorkerProcessMessage,
 } from "../proc/worker-client.js";
 import { WorkerPipeHost } from "../proc/worker-pipes.js";
+import { inProcessOwner, spawnableFilesystem } from "./owner-page-helpers.js";
+import { reserveOwnerChild } from "./owner-harness.js";
 
 const cleanups: (() => void | Promise<void>)[] = [];
 afterEach(async () => {
@@ -24,7 +29,7 @@ afterEach(async () => {
 });
 
 for (const rejection of ["external", "unknown-sender"] as const)
-  test(`rejecting a foreign directory with an admitted PID preserves the legitimate writer (${rejection})`, async () => {
+  test(`rejecting a foreign directory's exec with an admitted PID preserves the legitimate writer (${rejection})`, async () => {
     const identities = new ProcessIdentityAllocator(),
       table = new ProcessTable(identities),
       registry = new ExecutableRegistry();
@@ -43,14 +48,15 @@ for (const rejection of ["external", "unknown-sender"] as const)
       identities,
       table,
       registry,
-      filesystem: {
+      processOwnerWorker: inProcessOwner().source,
+      filesystem: spawnableFilesystem({
         connect() {
           throw new Error("unused");
         },
         revoke: revokeFilesystem,
         reap: revokeFilesystem,
         async quiesce() {},
-      },
+      }),
       launch() {
         return { terminate() {} };
       },
@@ -60,8 +66,7 @@ for (const rejection of ["external", "unknown-sender"] as const)
       job: identities.job(),
       identity: identities.buffer,
     });
-    const rootFilesystem = createFilesystemIdentity(),
-      childFilesystem = createFilesystemIdentity();
+    const rootFilesystem = createFilesystemIdentity();
     root.data = { filesystem: rootFilesystem };
     await broker.adoptRuntimeRoot(root, { memory: [] });
     const host = new WorkerPipeHost({
@@ -74,22 +79,13 @@ for (const rejection of ["external", "unknown-sender"] as const)
     });
     const pair = host.createPipe();
     const reader = pair[0];
-    const fd = descriptors.open(pair[1], 1n, 1n),
-      messages: WorkerProcessMessage[] = [];
+    const fd = descriptors.open(pair[1], 1n, 1n);
     const client = new WorkerProcessClient({
       transport: root,
       descriptors,
       codec: host.codec(),
-      postMessage(message) {
-        messages.push(message);
-      },
-      prepareSpawn: (pid) => {
-        host.registry.registerProcess(pid);
-        return {
-          data: { filesystem: childFilesystem, pipeRegistry: host.registry.handle() },
-          cancel: () => host.registry.collectProcess(pid),
-        };
-      },
+      postMessage() {},
+      processOwner: broker.processOwner(root.pid),
     });
     const request = {
       executable: "fixture",
@@ -99,16 +95,16 @@ for (const rejection of ["external", "unknown-sender"] as const)
       job: -1,
       fds: [{ child: 1, parent: fd }],
     };
-    const pid = client.spawn(client.pid, request);
+    const pid = await client.spawnAsync(client.pid, request);
     descriptors.close(fd);
-    const message = messages.shift()!;
-    await broker.runtimeMessage(message, client.pid);
+    await broker.admitted(pid);
     const supervisor = await broker.ready();
     await supervisor.start(pid);
+    const admitted = broker.transportFor(pid)!;
+    const childFilesystem = (admitted.data as { filesystem: VfsIdentity }).filesystem;
     const writer = supervisor.get(pid)!.image.descriptors.get(1)!.resource as PipeEndpoint;
     const lifetime = new Int32Array(
-      (message.transport.resources[0] as { endpoint: { lifetime: SharedArrayBuffer } }).endpoint
-        .lifetime,
+      (admitted.resources[0] as { endpoint: { lifetime: SharedArrayBuffer } }).endpoint.lifetime,
     );
     expect(reader.tryRead([new Uint8Array(1)])).toBe(-PipeErrno.AGAIN);
 
@@ -124,26 +120,32 @@ for (const rejection of ["external", "unknown-sender"] as const)
       job: foreignIdentities.job(),
       identity: foreignIdentities.buffer,
     });
-    const foreignFilesystem = createFilesystemIdentity(),
-      foreignMessages: WorkerProcessMessage[] = [];
+    // The foreign directory's child reuses the admitted child's PID and claims an exec.
+    const foreignChild = reserveOwnerChild(foreignRoot);
+    expect(foreignChild.pid).toBe(pid);
+    const foreignMessages: WorkerProcessMessage[] = [];
     const foreignClient = new WorkerProcessClient({
-      transport: foreignRoot,
+      transport: foreignChild,
       descriptors: foreignDescriptors,
       codec: host.codec(),
       postMessage(message) {
         foreignMessages.push(message);
       },
-      prepareSpawn: () => ({ data: { filesystem: foreignFilesystem } }),
+      // Exec holds nothing of its own: the page would mint the successor's identity.
+      prepareExec: () => ({}),
+      registerRevocation: () => () => {},
     });
-    const foreignPid = foreignClient.spawn(foreignClient.pid, { ...request, fds: [] });
-    expect(foreignPid).toBe(pid);
+    const completion = foreignClient.exec(pid, { ...request, fds: [] });
     const rejected = foreignMessages.shift()!;
+    expect(rejected.operation).toBe("exec");
     if (rejection === "external") broker.rejectRuntimeMessage(rejected, client.pid);
     else await broker.runtimeMessage(rejected, client.pid + 1000);
+    const deadline = Date.now() + 10_000;
+    while (!readExecCompletion(completion) && Date.now() < deadline) await Bun.sleep(1);
+    expect(readExecCompletion(completion)?.result).toBe(-ProcessErrno.SRCH);
 
     expect(isRevoked(rootFilesystem)).toBe(false);
     expect(isRevoked(childFilesystem)).toBe(false);
-    expect(isRevoked(foreignFilesystem)).toBe(true);
     expect(Atomics.load(lifetime, 0)).toBe(0);
     expect(reader.tryRead([new Uint8Array(1)])).toBe(-PipeErrno.AGAIN);
     expect(writer.tryWrite([new Uint8Array([68])])).toBe(1);

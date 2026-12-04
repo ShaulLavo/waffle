@@ -37,6 +37,7 @@ export const commands = [
       "/writer.js": "fixtures/guest-watch-writer-worker.ts",
       "/vfs-test-fs-worker.ts": "vfs-test-fs-worker.ts",
       "/vfs-kernel.js": "../browser/fs-worker.ts",
+      "/process-owner-worker.js": "../browser/process-owner-worker.ts",
     },
     caseMs: 120_000,
     check(result: unknown) {

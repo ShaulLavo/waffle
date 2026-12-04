@@ -26,7 +26,7 @@ import {
 } from "../../proc/intrinsics.js";
 import { gpuPayloadLayout } from "../display/generated/graphics-layout.js";
 import { PayloadDirectory, terminalErrno } from "./payload.js";
-import { RecordRing } from "./ring.js";
+import { RecordRing, type RingReadResult } from "./ring.js";
 import { LogicalAppend } from "./transport.js";
 import { ProcessError } from "../../core/control/errors.js";
 import { GPU_TERMINAL, GpuResourceError } from "./protocol.js";
@@ -161,7 +161,6 @@ export function createGraphicsGuest(
         if (result > 0) dataViewSetUint32(output, 0, result, true);
         return result > 0 ? 0 : result;
       }
-      if (entry.closed || terminal(entry)) return errno(terminal(entry));
       const remaining = deadline - now();
       if (remaining <= 0) {
         dataViewSetUint32(output, 0, 0, true);
@@ -240,6 +239,12 @@ export function createGraphicsGuest(
     },
   };
 }
+/**
+ * Bytes drained, 0 while the connection is live and has nothing committed, or a negative errno.
+ * Only the reply ring decides the terminal errno: the service terminates the command ring before
+ * it publishes the closed reply, and `readInto` reports terminal only after every committed
+ * reply, including that closed record, has drained.
+ */
 function drainReplies(entry: GuestGpuConnection, destination: Uint8Array): number {
   let written = 0;
   while (written < typedArrayLength(destination)) {
@@ -249,11 +254,14 @@ function drainReplies(entry: GuestGpuConnection, destination: Uint8Array): numbe
       typedArrayLength(destination) - written,
     );
     const result = entry.replies.readInto(output);
-    if (result.kind === "short") return written || -42;
-    if (result.kind !== "record") return written;
+    if (result.kind !== "record") return written || emptyDrain(result);
     written += result.bytes;
   }
   return written || -42;
+}
+function emptyDrain(result: Exclude<RingReadResult, { kind: "record" }>): number {
+  if (result.kind === "short") return -42;
+  return result.kind === "terminal" ? terminalErrno(result.reason) : 0;
 }
 
 function publishTerminal(entry: GuestGpuConnection, reason: number): void {

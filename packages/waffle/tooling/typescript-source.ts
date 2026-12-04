@@ -1,7 +1,9 @@
 import { execFileSync } from "node:child_process";
-import { resolve } from "node:path";
+import { relative, resolve } from "node:path";
 import { readFileSync } from "node:fs";
 import ts from "typescript-api";
+import { createReadOnlyProgram } from "./private-authority-program.ts";
+import { createNativeReferences } from "./private-authority-references.ts";
 
 export interface JavaScriptExceptions {
   readonly generatedOutput?: readonly string[];
@@ -57,32 +59,64 @@ export function fileUrlPathnameLines(source: string, path: string): number[] {
 }
 
 export function liveTransportConstructorLines(source: string, path: string): number[] {
-  if (!runtimeSource.test(path) || dedicatedTransports.has(path)) return [];
-  if (!/\b(?:MessageChannel|BroadcastChannel)\b/.test(source)) return [];
-  const file = ts.createSourceFile(path, source, ts.ScriptTarget.Latest, true);
+  if (!checkTransportSource(source, path)) return [];
+  const file = resolve(path);
+  const program = transportProgram(new Map([[file, source]]));
+  const references = createNativeReferences(program.getTypeChecker(), resolve("packages/waffle"));
+  return scanConstructors(program.getSourceFile(file)!, references);
+}
+
+function checkTransportSource(source: string, path: string): boolean {
+  return runtimeSource.test(path) && !dedicatedTransports.has(path) && /\bnew\b/.test(source);
+}
+
+function transportProgram(sources: ReadonlyMap<string, string>): ts.Program {
+  return createReadOnlyProgram(
+    Array.from(sources.keys()),
+    {
+      types: [],
+      target: ts.ScriptTarget.ES2023,
+      module: ts.ModuleKind.ESNext,
+      moduleResolution: ts.ModuleResolutionKind.Bundler,
+      lib: ["lib.es2023.d.ts", "lib.dom.d.ts"],
+      skipLibCheck: true,
+    },
+    (path) => sources.get(path),
+  );
+}
+
+function scanConstructors(
+  file: ts.SourceFile,
+  references: ReturnType<typeof createNativeReferences>,
+): number[] {
   const lines: number[] = [];
   function visit(node: ts.Node): void {
-    if (ts.isNewExpression(node) && isLiveTransportConstructor(node.expression))
-      lines.push(file.getLineAndCharacterOfPosition(node.getStart(file)).line + 1);
+    if (ts.isNewExpression(node)) {
+      const name = references.globalName(references.reference(node.expression));
+      if (name === "MessageChannel" || name === "BroadcastChannel")
+        lines.push(file.getLineAndCharacterOfPosition(node.getStart(file)).line + 1);
+    }
     ts.forEachChild(node, visit);
   }
   visit(file);
   return lines;
 }
 
-function isLiveTransportConstructor(target: ts.Expression): boolean {
-  while (ts.isParenthesizedExpression(target)) target = target.expression;
-  if (ts.isIdentifier(target)) return transportConstructorNames.has(target.text);
-  if (!ts.isPropertyAccessExpression(target) && !ts.isElementAccessExpression(target)) return false;
-  const receiver = target.expression;
-  if (!ts.isIdentifier(receiver) || !["globalThis", "self", "window"].includes(receiver.text))
-    return false;
-  if (ts.isPropertyAccessExpression(target)) return transportConstructorNames.has(target.name.text);
-  const name = target.argumentExpression;
-  return ts.isStringLiteral(name) && transportConstructorNames.has(name.text);
+function transportFindings(repository: string, sources: ReadonlyMap<string, string>): string[] {
+  if (!sources.size) return [];
+  const program = transportProgram(sources);
+  const references = createNativeReferences(
+    program.getTypeChecker(),
+    resolve(repository, "packages/waffle"),
+  );
+  return Array.from(sources.keys()).flatMap((path) => {
+    const file = program.getSourceFile(path);
+    if (!file) throw new Error(`transport check cannot inspect ${path}`);
+    return scanConstructors(file, references).map(
+      (line) => `${relative(repository, path)}:${line}`,
+    );
+  });
 }
-
-const transportConstructorNames = new Set(["MessageChannel", "BroadcastChannel"]);
 
 function readExisting(path: string): string | undefined {
   try {
@@ -114,16 +148,16 @@ if (import.meta.main) {
   )
     .split("\0")
     .filter(Boolean);
-  const liveTransports: string[] = [];
+  const transports = new Map<string, string>();
   const urlPaths = paths
     .filter((path) => /\.tsx?$/.test(path))
     .flatMap((path) => {
       const source = readExisting(resolve(repository, path));
       if (source === undefined) return [];
-      for (const line of liveTransportConstructorLines(source, path))
-        liveTransports.push(`${path}:${line}`);
+      if (checkTransportSource(source, path)) transports.set(resolve(repository, path), source);
       return fileUrlPathnameLines(source, path).map((line) => `${path}:${line}`);
     });
+  const liveTransports = transportFindings(repository, transports);
   if (liveTransports.length) {
     console.error(`Use captured host transport constructors:\n${liveTransports.join("\n")}`);
     process.exitCode = 1;
