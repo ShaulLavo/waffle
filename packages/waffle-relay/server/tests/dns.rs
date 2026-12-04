@@ -678,6 +678,19 @@ async fn the_open_deadline_wins_over_retries() {
     assert_eq!(relay.admissions.counts().active, 0);
 }
 
+async fn bind_dns_pair() -> (tokio::net::TcpListener, UdpSocket) {
+    for _ in 0..100 {
+        let tcp = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = tcp.local_addr().unwrap();
+        match UdpSocket::bind(address).await {
+            Ok(udp) => return (tcp, udp),
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => continue,
+            Err(error) => panic!("binding DNS fixture UDP socket: {error}"),
+        }
+    }
+    panic!("could not bind a DNS fixture TCP/UDP port pair after 100 attempts");
+}
+
 /// A nameserver whose UDP reply to an A query is truncated after `udp_delay`, and whose TCP reply
 /// to the retry carries `address` after `tcp_delay`. AAAA gets an empty NOERROR reply over UDP.
 /// Returns its address and whether the TCP retry reached it.
@@ -687,9 +700,8 @@ async fn truncating(
     address: IpAddr,
 ) -> (SocketAddr, Arc<std::sync::atomic::AtomicBool>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-    let primary = udp.local_addr().unwrap();
-    let tcp = tokio::net::TcpListener::bind(primary).await.unwrap();
+    let (tcp, udp) = bind_dns_pair().await;
+    let primary = tcp.local_addr().unwrap();
     let retried = Arc::new(std::sync::atomic::AtomicBool::new(false));
     tokio::spawn(async move {
         let mut buffer = [0; 512];

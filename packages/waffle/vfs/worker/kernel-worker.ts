@@ -1,6 +1,6 @@
 import { decodePathBytes } from "../../core/path-bytes.js";
 import { LifetimeLockHolder } from "../../core/lifetime-lock.js";
-import { encodeBytePath } from "../bytes.js";
+import { bytesEqual, concatBytes, encodeBytePath } from "../bytes.js";
 import { DevfsDriver } from "../devfs.js";
 import { DiskfsDriver } from "../diskfs/engine.js";
 import { workspaceDatabaseName } from "../diskfs/workspace-database.js";
@@ -129,14 +129,6 @@ function toHostWatchEvents(
       ch.kind === "create" || ch.kind === "remove" || ch.kind === "rename" ? "rename" : "change",
     name: ch.path && ch.path.byteLength > 0 ? decodePathBytes(ch.path) : null,
   }));
-}
-
-function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
-  if (a.byteLength !== b.byteLength) return false;
-  for (let i = 0; i < a.byteLength; i++) {
-    if (a[i] !== b[i]) return false;
-  }
-  return true;
 }
 
 function hasErrno(err: unknown, errno: number): boolean {
@@ -722,19 +714,15 @@ export class VfsKernelWorkerHost {
         createMountPoint: spec.createMountPoint ?? spec.at !== "/",
       });
     }
-    if (spec.type === "procfs") {
+    if (spec.type === "procfs" || spec.type === "devfs") {
+      const driver =
+        spec.type === "procfs"
+          ? new ProcfsDriver(this.processTable.createProcfsHooks())
+          : new DevfsDriver();
       return this.engine.mount({
         at: spec.at,
-        driver: new ProcfsDriver(this.processTable.createProcfsHooks()),
-        type: "procfs",
-        createMountPoint: spec.createMountPoint ?? true,
-      });
-    }
-    if (spec.type === "devfs") {
-      return this.engine.mount({
-        at: spec.at,
-        driver: new DevfsDriver(),
-        type: "devfs",
+        driver,
+        type: spec.type,
         createMountPoint: spec.createMountPoint ?? true,
       });
     }
@@ -1656,14 +1644,7 @@ function symlinkReferent(link: Uint8Array, target: Uint8Array): Uint8Array {
   let end = link.byteLength;
   while (end > 1 && link[end - 1] === 0x2f) end--;
   const slash = link.lastIndexOf(0x2f, end - 1);
-  return concatBytes(link.subarray(0, slash + 1), target);
-}
-
-function concatBytes(a: Uint8Array, b: Uint8Array): Uint8Array {
-  const out = new Uint8Array(a.byteLength + b.byteLength);
-  out.set(a, 0);
-  out.set(b, a.byteLength);
-  return out;
+  return concatBytes([link.subarray(0, slash + 1), target]);
 }
 
 function ok(
