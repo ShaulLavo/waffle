@@ -574,7 +574,9 @@ test("stash push writes the index only while it holds the lock", async () => {
         if (to === `${root}/.git/index`) writes.push(existsSync(`${root}/.git/index.lock`));
       };
       const failing: GitFilesystem["promises"]["writeFile"] = async (path, data, options) => {
-        if (!failSave || !path.endsWith("/.git/refs/stash")) return writeFile(path, data, options);
+        // The stash's ref is written to `refs/stash.lock`, created empty first, then renamed.
+        const saving = path.endsWith("/.git/refs/stash.lock") && data.length > 0;
+        if (!failSave || !saving) return writeFile(path, data, options);
         failed = true;
         throw Object.assign(new Error(`EIO: ${path}`), { code: "EIO" });
       };

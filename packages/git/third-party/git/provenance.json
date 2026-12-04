@@ -32,6 +32,7 @@
       "Do not walk into untracked directories that checkout cannot change",
       "Do not walk into a submodule's work tree during checkout",
       "Write the index through index.lock, failing on another writer's lock or change, and skip a stat refresh that cannot take it",
+      "Compare an index with an all-zero trailer by the SHA-1 of its bytes before replacing it",
       "Write loose objects to a temporary file renamed into place, claimed by an empty exclusive create with up to 16384 names and held for signal cleanup through writeBlob's cache before its bytes are written",
       "Skip .git entries and the metadata directory in the work-tree walker",
       "Share the tree parser's reserved-name rule as isReservedEntryName, exported from managers",
@@ -50,7 +51,19 @@
       "Read, list and rewrite packed-refs with one byte-level reader following refs/packed-backend.c, exported from the core entry with checkRefnameFormat and GitConfigManager",
       "Refuse packed-refs with EILSEQ when a record's name is not valid UTF-8",
       "Read a config variable with no '=' as boolean true",
-      "Read .git/shallow in native fgets records and refuse one without an object ID"
+      "Read .git/shallow in native fgets records and refuse one without an object ID",
+      "Return a conflicted merge's result tree, conflict markers included, on the MergeConflictError, for native's AUTO_MERGE",
+      "Replace an existing path and keep the target's bytes when writing a symbolic link",
+      "Restore the mode in a forced checkout unless only the executable bit differs and the command's core.fileMode is false",
+      "Read core.fileMode in the work-tree walker from the command's hook, parsed as native does",
+      "Keep an index entry's mode when a stat refresh rewrites it",
+      "Count a file whose size differs from its index entry's nonzero size as changed in the walker, status and checkout, and do not refresh its stats",
+      "Add statusMatrix's sizeChanges option, which lists a file whose size alone changed as unmodified when false",
+      "Add statusMatrix's statChanges option, which lists a file whose stats differ from its index entry outside the racy window as modified",
+      "Make a regular file executable only when its owner may execute it",
+      "Leave CRLF conversion to the command's filesystem hook instead of decoding the bytes as UTF-8",
+      "Check the index version before its checksum, skip an all-zero checksum, and refuse index versions other than 2 and assume-unchanged entries with a plain error",
+      "Refuse a required index extension, such as a split index's link"
     ],
     "licenseSha256": "b916888fb16893c3a1df138543f994b96bb6892d74b6777c3a080d9cd2520c48"
   },

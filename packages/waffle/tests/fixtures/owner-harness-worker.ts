@@ -1,114 +1,47 @@
-import {
-  ProcessOwnerService,
-  type OwnerControlMessage,
-  type OwnerImageMessage,
-} from "../../proc/owner/service.ts";
-import type { OwnerImage } from "../../proc/owner/spawn.ts";
+import { describeFailure, failStart } from "../owner-record.ts";
+import type { OwnerControlMessage } from "../../proc/owner/service.ts";
+import type { OwnerWatchSetup } from "../owner-watch.ts";
 
 /**
- * The production process owner on its own thread, for tests whose guest client spawns with the
- * blocking `spawn`. An `echo` returns after every launch the owner already posted, because each
- * spawn without a kernel call finishes within the turn that claimed it.
+ * The bootstrap of the harness's owner thread, for tests whose guest client spawns with the
+ * blocking `spawn`. It imports nothing that can fail to load: once the harness's `watch` setup
+ * arrives it loads the owner service (`owner-harness-service.ts`), and a failure to load or
+ * start it is written to the shared diagnostic and marks the start failed. The harness waits
+ * for that start before a guest may block on the owner, so a failed start throws its own error
+ * instead of leaving the guest parked. Messages that arrive meanwhile wait for the service.
+ *
+ * An `echo` returns after every launch the owner already posted, because each spawn without a
+ * kernel call finishes within the turn that claimed it.
  */
 declare const self: Worker;
-let spawnProbe: MessagePort | undefined;
-let capturedSpawn: OwnerImageMessage | undefined;
-const releaseSpawn = Promise.withResolvers<void>();
-const service = new ProcessOwnerService(
-  { postMessage: (message) => self.postMessage(message) },
-  (step) => {
-    if (step !== "prepared" || !spawnProbe) return;
-    spawnProbe.postMessage("prepared");
-    return releaseSpawn.promise;
-  },
-);
-let registrationProbe: MessagePort | undefined;
+type HarnessMessage = OwnerControlMessage | OwnerWatchSetup | { type: "echo"; id: number };
+
+let handle: ((message: OwnerControlMessage) => void) | undefined;
+const waiting: HarnessMessage[] = [];
 self.onmessage = (event: MessageEvent) => {
-  const message = event.data as
-    | OwnerControlMessage
-    | { type: "echo"; id: number }
-    | { type: "observe-registration"; port: MessagePort }
-    | { type: "observe-spawn"; port: MessagePort };
-  if (message.type === "observe-registration") {
-    registrationProbe = message.port;
+  const message = event.data as HarnessMessage;
+  if (message.type === "watch") {
+    void start(message);
     return;
   }
-  if (message.type === "observe-spawn") {
-    spawnProbe = message.port;
-    spawnProbe.onmessage = observeSpawn;
-    return;
-  }
-  if (message.type === "echo") {
-    self.postMessage(message);
-    return;
-  }
-  if (spawnProbe && message.type === "spawn") capturedSpawn = message;
-  if (spawnProbe && message.type === "image" && message.port) {
-    message.port.addEventListener("message", (event: MessageEvent<OwnerImageMessage>) => {
-      capturedSpawn = event.data;
-    });
-  }
-  service.handle(message);
-  if (message.type === "image" && registrationProbe) {
-    observeRegistration(message.key, registrationProbe);
-    registrationProbe = undefined;
-  }
+  if (handle) dispatch(handle, message);
+  else waiting.push(message);
 };
 
-function observeSpawn(event: MessageEvent): void {
-  if (event.data === "fault") {
-    self.postMessage({ type: "fault", message: "owner fault injected during spawn" });
+async function start(setup: OwnerWatchSetup): Promise<void> {
+  let serve: (message: OwnerControlMessage) => void;
+  try {
+    const module = (await import(setup.module)) as typeof import("./owner-harness-service.ts");
+    serve = module.serveOwner(setup);
+  } catch (error) {
+    failStart(setup.ready, setup.diagnostic, describeFailure(error));
     return;
   }
-  if (event.data === "release") {
-    capturedSpawn = undefined;
-    releaseSpawn.resolve();
-    return;
-  }
-  const request = capturedSpawn?.request as
-    | {
-        resources: { endpoint: { buffer: SharedArrayBuffer } }[];
-        cells: SharedArrayBuffer[];
-        worker?: { probe?: SharedArrayBuffer };
-      }
-    | undefined;
-  if (!request) throw new Error("No accepted spawn request");
-  if (request.worker?.probe) {
-    spawnProbe?.postMessage({ probe: readShared(request.worker.probe) });
-    return;
-  }
-  spawnProbe?.postMessage({
-    ring: readShared(request.resources[0]!.endpoint.buffer),
-    cell: readShared(request.cells[0]!),
-  });
+  handle = serve;
+  for (const message of waiting.splice(0)) dispatch(serve, message);
 }
 
-function observeRegistration(key: number, port: MessagePort): void {
-  port.onmessage = (event: MessageEvent) => {
-    if (event.data === "fault") {
-      self.postMessage({ type: "fault", message: "owner fault injected after image registration" });
-      return;
-    }
-    const images = Reflect.get(service, "images") as Map<number, OwnerImage>;
-    const image = images.get(key);
-    if (!image) throw new Error("The production image registration is gone");
-    port.postMessage({
-      directory: readShared(image.root.directory),
-      registry: readShared(image.root.pipeRegistry.buffer),
-      ...(image.commandTransfer ? { transfer: readShared(image.commandTransfer) } : {}),
-      ...(image.lane ? { lane: writeLane(image.lane.buffer) } : {}),
-    });
-  };
-  port.postMessage("mapped");
-}
-
-function readShared(buffer: SharedArrayBuffer): number {
-  Atomics.load(new Uint8Array(buffer), 0);
-  return buffer.byteLength;
-}
-
-function writeLane(buffer: SharedArrayBuffer): number {
-  const words = new Int32Array(buffer);
-  Atomics.store(words, 0, 42);
-  return Atomics.load(words, 0);
+function dispatch(serve: (message: OwnerControlMessage) => void, message: HarnessMessage): void {
+  if (message.type === "echo") self.postMessage(message);
+  else if (message.type !== "watch") serve(message);
 }

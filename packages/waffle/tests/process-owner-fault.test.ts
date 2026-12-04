@@ -579,7 +579,7 @@ function ownerWithFailedStop() {
     counts: { fixedBuffer: true, sharedMemory: true, privateMemory: true },
   });
   const reservations = new SharedMemoryLedger(platform).openRuntime(platform);
-  const worker = new Worker(new URL("./fixtures/owner-harness-worker.ts", import.meta.url));
+  const worker = new Worker(new URL("./fixtures/owner-probe-worker.ts", import.meta.url));
   const nativeStop = worker.terminate.bind(worker);
   const stop = spyOn(worker, "terminate").mockImplementation(() => {
     throw new Error("owner still running");
@@ -684,7 +684,7 @@ test("a group member's owner lane stays charged after both sides retire the imag
 
 for (const end of ["disposal", "fault"] as const) {
   test(`an owner that survives ${end} retains its image lanes until it stops`, async () => {
-    const worker = new Worker(new URL("./fixtures/owner-harness-worker.ts", import.meta.url));
+    const worker = new Worker(new URL("./fixtures/owner-probe-worker.ts", import.meta.url));
     const realStop = worker.terminate.bind(worker);
     const stop = spyOn(worker, "terminate").mockImplementation(() => {
       throw new Error("owner still running");

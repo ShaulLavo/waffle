@@ -172,7 +172,7 @@ for (const [kind, ending] of [
     import {createWorkerProcessTransport} from ${url("../proc/worker-client.ts")};
     import {commandTransferBytes} from ${url("../proc/command-transfer.ts")};
     import {collectGarbage} from ${url("./collect-garbage.ts")};
-    const worker=new Worker(new URL(${url("./fixtures/owner-harness-worker.ts")}));
+    const worker=new Worker(new URL(${url("./fixtures/owner-probe-worker.ts")}));
     const {port1,port2}=new MessageChannel();
     const mapped=Promise.withResolvers();
     const accessed=Promise.withResolvers();
@@ -271,7 +271,7 @@ for (const [source, ending] of [
     import {collectGarbage} from ${url("./collect-garbage.ts")};
     import {wasiCat} from ${url("./fixtures/wasi-cat.ts")};
     import {defineProgramPackage,installPrograms} from ${url("../programs/index.ts")};
-    const worker=new Worker(new URL(${url("./fixtures/owner-harness-worker.ts")}));
+    const worker=new Worker(new URL(${url("./fixtures/owner-probe-worker.ts")}));
     const {port1,port2}=new MessageChannel();
     const prepared=Promise.withResolvers();
     const accessed=Promise.withResolvers();
