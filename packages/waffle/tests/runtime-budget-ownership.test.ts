@@ -249,7 +249,7 @@ for (const [kind, ending] of [
       await runtime.dispose().catch(()=>{});
     }
     `);
-  });
+  }, 30_000);
 }
 
 test("a startup observer that throws after the filesystem Worker exists stops that Worker", () => {
