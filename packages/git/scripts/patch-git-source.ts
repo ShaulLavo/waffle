@@ -202,13 +202,14 @@ function readPackedRefs(bytes, path) {
     has: name => packedRefLookup(snapshot, name) !== undefined,
     list: (prefix, includeBroken) => packedRefList(snapshot, prefix, includeBroken),
     // The file without the named records, as native write_with_updates writes it, or null when
-    // none is there. Every kept record is written anew by write_packed_entry: a lowercase object
-    // ID, one space and the name, and its peeled line if it had one. A broken name keeps its
-    // place with a zero object ID and no peeled line.
+    // none is there. As native is_packed_transaction_needed, only the named records are read
+    // until one is found, so a malformed record elsewhere fails only a delete that rewrites the
+    // file. Every kept record is written anew by write_packed_entry: a lowercase object ID, one
+    // space and the name, and its peeled line if it had one. A broken name keeps its place with
+    // a zero object ID and no peeled line.
     without(names) {
-      const records = packedRefList(snapshot, '', true);
-      const kept = records.filter(record => !names.includes(record.name));
-      if (kept.length === records.length) return null
+      if (!names.some(name => packedRefLookup(snapshot, name) !== undefined)) return null
+      const kept = packedRefList(snapshot, '', true).filter(record => !names.includes(record.name));
       const lines = kept.map(record =>
         record.oid + ' ' + record.name + '\n' + (record.peeled ? '^' + record.peeled + '\n' : '')
       );
@@ -660,16 +661,28 @@ function isReservedEntryName(path) {
   },
   {
     pristine: `export { GitConfigManager, GitIgnoreManager, GitIndexManager, GitRefManager, GitRemoteHTTP, GitRemoteManager, GitShallowManager, GitStashManager };`,
-    patched: `export { GitConfigManager, GitIgnoreManager, GitIndexManager, GitRefManager, GitRemoteHTTP, GitRemoteManager, GitShallowManager, GitStashManager, isReservedEntryName, checkRefnameFormat, readPackedRefs };`,
+    patched: `export { GitConfigManager, GitIgnoreManager, GitIndexManager, GitRefManager, GitRemoteHTTP, GitRemoteManager, GitShallowManager, GitStashManager, isReservedEntryName };`,
     only: ["managers/index.js"],
   },
   {
     pristine: `exports.GitStashManager = GitStashManager;`,
     patched: `exports.GitStashManager = GitStashManager;
-exports.isReservedEntryName = isReservedEntryName;
+exports.isReservedEntryName = isReservedEntryName;`,
+    only: ["managers/index.cjs"],
+  },
+  {
+    // Waffle reads packed-refs and checks ref names with the core entry's copy, so the managers
+    // entry's copy, which only its GitRefManager uses, drops out of the bundle.
+    pristine: `writeRef, writeTag, writeTree };`,
+    patched: `writeRef, writeTag, writeTree, checkRefnameFormat, readPackedRefs };`,
+    only: ["index.js"],
+  },
+  {
+    pristine: `exports.version = version;`,
+    patched: `exports.version = version;
 exports.checkRefnameFormat = checkRefnameFormat;
 exports.readPackedRefs = readPackedRefs;`,
-    only: ["managers/index.cjs"],
+    only: ["index.cjs"],
   },
   {
     // statusMatrix checked ignore rules without its resolved gitdir, so upstream looked for

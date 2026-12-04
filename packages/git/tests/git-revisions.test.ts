@@ -208,6 +208,13 @@ interface Recipe {
   commands: readonly (readonly string[] | ((git: Native) => readonly string[]))[];
 }
 
+/** Put a record whose object ID is 40 `z` bytes first in the sorted `packed-refs`. */
+function malformedFirstRecord(dir: string) {
+  const path = join(dir, ".git/packed-refs");
+  const [header, ...records] = readFileSync(path, "utf8").split(/(?<=\n)/u);
+  writeFileSync(path, [header, `${"z".repeat(40)} refs/heads/aaa\n`].concat(records).join(""));
+}
+
 const recipes: Record<string, Recipe> = {
   "a tag named like the current branch": {
     setup(git, dir) {
@@ -721,13 +728,27 @@ const recipes: Record<string, Recipe> = {
   // Native rewrites packed-refs before it removes a loose ref, so a file it cannot read fails
   // the delete with the loose branch kept. (`branch -d` dies earlier in native, when parsing a
   // commit lists `refs/replace/` and reads the record after it; Waffle has no replace refs.)
+  // Native reads the packed record a delete names, and every record only when it rewrites the
+  // file, so a malformed record fails only a delete that rewrites packed-refs.
+  "deleting a packed branch beside an unreadable packed-refs record": {
+    setup(git, dir) {
+      sides(git, dir);
+      git("branch", "drop", "side2");
+      git("pack-refs", "--all");
+      git("update-ref", "refs/heads/drop", "side1");
+      malformedFirstRecord(dir);
+    },
+    commands: [
+      ["branch", "-D", "drop"],
+      ["branch", "-d", "drop"],
+    ],
+  },
   "deleting a loose branch beside an unreadable packed-refs record": {
     setup(git, dir) {
       sides(git, dir);
       git("pack-refs", "--all");
       git("branch", "drop", "side1");
-      const path = join(dir, ".git/packed-refs");
-      writeFileSync(path, `${readFileSync(path, "utf8")}${"z".repeat(40)} refs/tags/zz\n`);
+      malformedFirstRecord(dir);
     },
     commands: [["branch", "-D", "drop"]],
   },

@@ -1,10 +1,6 @@
 import * as git from "#isomorphic-git";
-import {
-  checkRefnameFormat,
-  GitShallowManager,
-  readPackedRefs,
-  type PackedRefs,
-} from "#isomorphic-git/managers";
+import { checkRefnameFormat, readPackedRefs, type PackedRefs } from "#isomorphic-git";
+import { GitShallowManager } from "#isomorphic-git/managers";
 import { FileSystem } from "#isomorphic-git/models";
 import { GitFailure, type GitContext } from "./git-context";
 

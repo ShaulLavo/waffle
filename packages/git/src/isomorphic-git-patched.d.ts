@@ -1,8 +1,8 @@
-// The functions Waffle's patch adds to upstream's `managers` entry; see
-// `scripts/patch-git-source.ts`.
+// The functions Waffle's patch adds to upstream's entries; see `scripts/patch-git-source.ts`.
+import "isomorphic-git";
 import "isomorphic-git/managers";
 
-declare module "isomorphic-git/managers" {
+declare module "isomorphic-git" {
   /** One `packed-refs` record and its byte range in the sorted file. */
   export interface PackedRefRecord {
     readonly name: string;
@@ -24,8 +24,11 @@ declare module "isomorphic-git/managers" {
     without(names: readonly string[]): Uint8Array | null;
   }
   export function readPackedRefs(bytes: Uint8Array | null | undefined, path: string): PackedRefs;
-  /** The tree parser's reserved-name rule, which the patched managers entry exports. */
-  export function isReservedEntryName(name: string): boolean;
   /** Native `check_refname_format` with `REFNAME_ALLOW_ONELEVEL`. */
   export function checkRefnameFormat(name: string): boolean;
+}
+
+declare module "isomorphic-git/managers" {
+  /** The tree parser's reserved-name rule, which the patched managers entry exports. */
+  export function isReservedEntryName(name: string): boolean;
 }
