@@ -265,7 +265,10 @@ async function readBlob(
   autocrlf: unknown,
 ) {
   const path = `${context.dir}/${filepath}`;
-  const blob = stats.isSymbolicLink() ? await files.readlink(path) : await files.read(path, { autocrlf });
+  // Stored, so `core.safecrlf` refuses what it would; `add` already printed the warnings.
+  const blob = stats.isSymbolicLink()
+    ? await files.readlink(path)
+    : await files.read(path, { autocrlf, waffleWrite: "checked" });
   // Read without an encoding, the file comes back as bytes.
   if (!blob || typeof blob === "string") throw new git.Errors.NotFoundError(filepath);
   return blob;
