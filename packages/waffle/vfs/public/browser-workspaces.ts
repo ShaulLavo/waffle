@@ -158,6 +158,17 @@ function probeWorkspaceFree(id: WorkspaceId): Promise<void> {
   );
 }
 
+/**
+ * Fail UNSUPPORTED_FORMAT, before any slot is published, for a volume on a newer control schema,
+ * leaving the row and its tombstone for a build that can read it. Once both slots read DELETED
+ * the database is gone, so there is nothing left to read.
+ */
+async function refuseNewerVolume(id: WorkspaceId, row: CatalogRow): Promise<void> {
+  if (row.slots?.every((slot) => slot === "deleted")) return;
+  const { refuseNewerSchemaRemoval } = await import("../diskfs/idb-disk.js");
+  await refuseNewerSchemaRemoval(workspaceDatabaseName(id));
+}
+
 /** `row`'s workspace after `change`, for a published row; anything else fails ENOENT. */
 function changedInfo(
   id: WorkspaceId,
@@ -434,6 +445,10 @@ export function createBrowserWorkspacesApi(options: BrowserWorkspacesOptions = {
         await release();
         throw new VfsErrnoError(Errno.ENOENT, `Workspace ${id} not found`);
       }
+      await refuseNewerVolume(id, row).catch(async (error: unknown) => {
+        await release();
+        throw error;
+      });
       let slots = row.slots ?? (["active", "active"] as const);
       return {
         volumeId: id,

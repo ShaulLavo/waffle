@@ -10,6 +10,10 @@ import {
 } from "../vfs/diskfs/format.js";
 import { IndexedDbExtentDisk } from "../vfs/diskfs/idb-disk.js";
 import { OpfsExtentDisk } from "../vfs/diskfs/opfs-disk.js";
+import {
+  WORKSPACE_CATALOG_NAME,
+  WORKSPACE_CATALOG_STORE,
+} from "../vfs/diskfs/workspace-catalog.js";
 import { workspaceDatabaseName } from "../vfs/diskfs/workspace-database.js";
 import { Errno, isVfsErrnoError } from "../vfs/errno.js";
 import type { RootedFilesystem } from "../vfs/public/types.js";
@@ -279,6 +283,59 @@ async function seedControlRecord(workspace: string, record: unknown): Promise<vo
 
 function readControlRecord(workspace: string): Promise<unknown> {
   return withDiskStore(workspace, "readonly", (store) => idbRequest(store.get(["ctrl", "epoch"])));
+}
+
+/** Run `body` on a catalog connection, closing it after; the catalog store is made if missing. */
+async function withCatalogStore<T>(
+  mode: IDBTransactionMode,
+  body: (store: IDBObjectStore) => Promise<T>,
+): Promise<T> {
+  const request = indexedDB.open(WORKSPACE_CATALOG_NAME, 1);
+  request.onupgradeneeded = () => request.result.createObjectStore(WORKSPACE_CATALOG_STORE);
+  const db = await idbRequest(request);
+  try {
+    const tx = db.transaction(WORKSPACE_CATALOG_STORE, mode);
+    const done = new Promise<void>((resolve, reject) => {
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error);
+    });
+    const result = await body(tx.objectStore(WORKSPACE_CATALOG_STORE));
+    await done;
+    return result;
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * Run `body` with `workspace` catalogued as a removal a closed page left `deleting`, then drop the
+ * catalog row. The workspace's database itself belongs to the case's storage cleanup.
+ */
+async function withRemovalTombstone(workspace: string, body: () => Promise<void>): Promise<void> {
+  const info = {
+    id: workspace,
+    name: "tombstone",
+    backend: "indexeddb",
+    format: "waffle-diskfs-v1",
+    retention: "unknown",
+    metadata: {},
+    metadataVersion: 1,
+  };
+  const row = { info, state: "active", slots: ["deleting", "deleting"] };
+  await withCatalogStore("readwrite", (store) => idbRequest(store.put(row, workspace)));
+  try {
+    await body();
+  } finally {
+    await withCatalogStore("readwrite", (store) => idbRequest(store.delete(workspace)));
+  }
+}
+
+function catalogSlots(workspace: string): Promise<unknown> {
+  return withCatalogStore("readonly", async (store) => {
+    const row = (await idbRequest(store.get(workspace))) as { slots?: unknown } | undefined;
+    return row?.slots;
+  });
 }
 
 /** Start a runtime on the fixture's volume and check the error its filesystem start reports. */
@@ -685,6 +742,42 @@ const workspaceCases: readonly WorkspaceCase[] = [
     },
   },
   ...controlRecordCases(),
+  {
+    label: "leaves a removal tombstone over a newer control schema for a build that reads it",
+    workspaces: 1,
+    backends: ["indexeddb"],
+    async run(_open, _measure, _workspace, fixture) {
+      const { workspace } = fixture(0);
+      const newer = { schema: 2, epoch: 1 };
+      await seedControlRecord(workspace, newer);
+      await withRemovalTombstone(workspace, async () => {
+        const { createBrowserWorkspacesApi } = await import("../vfs/public/browser-workspaces.js");
+        const api = createBrowserWorkspacesApi({
+          channelName: `waffle-storage-test-${crypto.randomUUID()}`,
+        });
+        await api.list();
+        // `remove` joins the removal the listing's sweep started, or runs its own.
+        const refusal = await api.remove(workspace).then(
+          () => undefined,
+          (error: unknown) => error,
+        );
+        check(
+          (refusal as { code?: unknown } | undefined)?.code === "UNSUPPORTED_FORMAT",
+          `Removing a newer-schema volume reported ${String(refusal)}`,
+        );
+        const stored = (await readControlRecord(workspace)) as typeof newer | undefined;
+        check(
+          stored?.schema === newer.schema && stored.epoch === newer.epoch,
+          "The refused removal deleted or rewrote the newer control record",
+        );
+        const slots = (await catalogSlots(workspace)) as readonly string[] | undefined;
+        check(
+          slots?.[0] === "deleting" && slots[1] === "deleting",
+          `The refused removal changed the tombstone to ${String(slots)}`,
+        );
+      });
+    },
+  },
   {
     label: "reports a stored undefined control record as an I/O error and leaves it in place",
     workspaces: 1,

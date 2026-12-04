@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
+import { CorruptDiskError } from "../vfs/diskfs/format.js";
 import { Errno, VfsErrnoError } from "../vfs/errno.js";
 import type { RootedFilesystem } from "../vfs/public/types.js";
 import {
@@ -952,3 +953,75 @@ test("failed import cleanup and a concurrent sweep delete the draft once and nev
   expect(idb.databases.get(CATALOG)?.row("workspaces", draftId!)).toBeUndefined();
   expect(locks.held(`waffle-diskfs-lock-${draftId}`)).toBe(false);
 });
+
+/** Store `record` as `id`'s disk control record, as a build on another schema would leave it. */
+async function seedDiskControl(id: string, record: unknown): Promise<void> {
+  const db = await settleRequest(indexedDB.open(`waffle-diskfs-${id}`));
+  const tx = db.transaction("disk", "readwrite");
+  tx.objectStore("disk").put(record, ["ctrl", "epoch"]);
+  await new Promise<void>((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onabort = () => reject(tx.error);
+  });
+}
+
+const diskControl = (id: string): unknown =>
+  idb.databases.get(`waffle-diskfs-${id}`)?.row("disk", ["ctrl", "epoch"]);
+
+function expectUnsupportedFormat(error: unknown): void {
+  expect(error).toBeInstanceOf(CorruptDiskError);
+  expect((error as CorruptDiskError).code).toBe("UNSUPPORTED_FORMAT");
+}
+
+test("the sweep leaves a tombstoned volume on a newer control schema for a build that reads it", async () => {
+  const api = createBrowserWorkspacesApi();
+  const { id } = await api.create({ name: "newer" });
+  const newer = { schema: 2, epoch: 1 };
+  await seedDiskControl(id, newer);
+  await interruptRemoval(id, ["deleting", "deleting"]);
+
+  expect(await api.list()).toEqual([]);
+  // Joined to the sweep or on its own, the removal refuses and deletes nothing.
+  expectUnsupportedFormat(await rejection(api.remove(id)));
+  await until(() => !locks.held(`waffle-diskfs-lock-${id}`));
+  expect(idb.databases.has(`waffle-diskfs-${id}`)).toBe(true);
+  expect(diskControl(id)).toEqual(newer);
+  expect(slotsOf(id)).toEqual(["deleting", "deleting"]);
+  expect(locks.held(`waffle-diskfs-lock-${id}`)).toBe(false);
+
+  expect(await api.list()).toEqual([]);
+  expectUnsupportedFormat(await rejection(api.remove(id)));
+  expect(idb.databases.has(`waffle-diskfs-${id}`)).toBe(true);
+  expect(slotsOf(id)).toEqual(["deleting", "deleting"]);
+});
+
+test("remove refuses a workspace on a newer control schema before it tombstones it", async () => {
+  const api = createBrowserWorkspacesApi();
+  const info = await api.create({ name: "newer-active" });
+  await seedDiskControl(info.id, { schema: 2, epoch: 1 });
+
+  expectUnsupportedFormat(await rejection(api.remove(info.id)));
+  expect(await api.inspect(info.id)).toEqual(info);
+  expect(slotsOf(info.id)).toBeUndefined();
+  expect(idb.databases.has(`waffle-diskfs-${info.id}`)).toBe(true);
+  expect(locks.held(`waffle-diskfs-lock-${info.id}`)).toBe(false);
+});
+
+test.each([
+  ["an infinite epoch on a newer schema", { schema: 2, epoch: Infinity }],
+  ["a string schema", { schema: "2", epoch: 1 }],
+  ["an array", [2, 1]],
+  ["a stored undefined", undefined],
+] as const)(
+  "the sweep finishes a volume whose control record is %s, as damage",
+  async (_what, record) => {
+    const api = createBrowserWorkspacesApi();
+    const { id } = await api.create({ name: "malformed" });
+    await seedDiskControl(id, record);
+    await interruptRemoval(id, ["deleting", "deleting"]);
+
+    expect(await api.list()).toEqual([]);
+    await until(() => removalFinished(id));
+    expect(removalFinished(id)).toBe(true);
+  },
+);
