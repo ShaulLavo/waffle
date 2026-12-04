@@ -434,15 +434,20 @@ function withheldFinalization() {
 
 /** Charged lanes on the ledger, attached or not. */
 /**
- * The owner Worker reports a retired image dropped in its own turn, after the image's exit:
- * wait until every stopped image's owner lane has come back before reading the budget.
+ * Every launched image's stop and the owner Worker's drop, which it reports in its own turn,
+ * have both settled: no owner lane is still tracked.
  */
 async function ownerLanesReturned(f: Fixture): Promise<void> {
   const host = Reflect.get(Reflect.get(f.broker, "owners") as object, "host") as object;
-  const lanes = Reflect.get(host, "guestLanes") as Map<number, { guestStopped: boolean }>;
+  const lanes = Reflect.get(host, "guestLanes") as Map<number, unknown>;
+  await until(() => lanes.size === 0, "owner lanes returned");
+}
+
+/** The kernel's release of a lane settles in its own turn: wait for the budget to come back. */
+async function budgetReturns(reservations: RuntimeReservations, baseline: number): Promise<void> {
   await until(
-    () => Array.from(lanes.values()).every((lane) => !lane.guestStopped),
-    "owner lanes returned",
+    () => reservations.snapshot().availableBytes === baseline,
+    "the budget back at its baseline",
   );
 }
 
@@ -456,7 +461,7 @@ test("spawn and exit cycles return every lane at physical stop, with finalizatio
   const f = await fixture(async () => 0, reservations);
   // The filesystem's own root and the fixture's runtime root keep theirs for the runtime's life.
   const roots = chargedLanes(reservations);
-  const steady: number[] = [];
+  const baseline = reservations.snapshot().availableBytes!;
   for (let cycle = 0; cycle < 8; cycle++) {
     const image = await f.source();
     f.supervisor.kill(image.pid, 9);
@@ -465,17 +470,10 @@ test("spawn and exit cycles return every lane at physical stop, with finalizatio
     await f.fs.drain();
     expect(f.alive(image.identity.pid)).toBe(false);
     await ownerLanesReturned(f);
-    steady.push(reservations.snapshot().availableBytes!);
-    console.error(
-      "CYCLE",
-      JSON.stringify(
-        reservations.snapshot().holders.map((h) => [h.label, h.scope, h.state, h.declaredBytes]),
-      ),
-    );
+    // Every byte the cycle charged, lanes, owner lane and grant alike, came back.
+    await budgetReturns(reservations, baseline);
   }
-  // Only the roots' lanes are left, and the budget never ratchets down.
   expect(chargedLanes(reservations)).toBe(roots);
-  expect(new Set(steady).size).toBe(1);
   expect(f.diagnostics).toEqual([]);
 });
 
@@ -484,15 +482,15 @@ for (const outcome of ["attach-refused", "killed-in-clone", "retired"] as const)
     const reservations = withheldFinalization();
     const f = await fixture(async () => 0, reservations);
     const roots = chargedLanes(reservations);
-    const steady: number[] = [];
+    // A rolled-back successor's lane stays as one spare, reused by every later rollback.
+    const spare = outcome === "retired" ? 0 : VFS_LANE_BYTES;
+    const baseline = reservations.snapshot().availableBytes! - spare;
     for (let cycle = 0; cycle < 6; cycle++) {
       expect(f.alive((await execOnce(f, outcome)).pid)).toBe(false);
       await ownerLanesReturned(f);
-      steady.push(reservations.snapshot().availableBytes!);
+      await budgetReturns(reservations, baseline);
     }
-    // The roots' lanes, plus one rolled-back spare kept for reuse.
-    expect(chargedLanes(reservations)).toBe(roots + (outcome === "retired" ? 0 : 1));
-    expect(new Set(steady).size).toBe(1);
+    expect(chargedLanes(reservations)).toBe(roots + (spare ? 1 : 0));
   });
 
 test("a rolled-back successor's lane is capacity an immediate retry uses at the budget limit", async () => {
@@ -1240,6 +1238,35 @@ test("a root's lane, registry and grant handed to its embedder keep their charge
   );
   expect(Array.from(kept).toSorted()).toEqual(["control", "filesystem-root", "pipe-registry"]);
 });
+
+for (const kernel of ["answers late", "fails"] as const)
+  test(`a guest's lane returns only once the kernel released it, when the kernel ${kernel}`, async () => {
+    const reservations = withheldFinalization();
+    const f = await fixture(async () => 0, reservations);
+    const image = await f.source();
+    const charged = chargedLanes(reservations);
+    // The exit acknowledgement only queues the kernel's release: hold it open.
+    const host = Reflect.get(f.fs, "host") as { exitProcess(pid: number): Promise<void> };
+    const exitProcess = host.exitProcess.bind(host);
+    const release = Promise.withResolvers<void>();
+    host.exitProcess = (pid) =>
+      pid === image.identity.pid ? release.promise.then(() => exitProcess(pid)) : exitProcess(pid);
+    image.worker.emit({ type: "exit", code: 0, sleep: "atomics" });
+    await image.exit;
+    // The physical stop finished, owner lane included, but the kernel may still have the lane
+    // attached.
+    await ownerLanesReturned(f);
+    expect(chargedLanes(reservations)).toBe(charged);
+    if (kernel === "answers late") {
+      release.resolve();
+      await until(() => chargedLanes(reservations) === charged - 1, "the lane's refund");
+      return;
+    }
+    // A failed release, with the kernel still running, proves nothing.
+    release.reject(new Error("kernel lost"));
+    await f.fs.drain().catch(() => {});
+    expect(chargedLanes(reservations)).toBe(charged);
+  });
 
 test("a memory group member's lanes are forgotten at its stop, never refunded", async () => {
   const reservations = withheldFinalization();

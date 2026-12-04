@@ -192,7 +192,8 @@ interface ImageHost {
     filesystem: FilesystemIdentity,
   ): { readonly key: number; readonly channel: ProcessOwnerChannel } | undefined;
   retireProcessOwnerImage(key: number): void;
-  processOwnerImageStopped(key: number): void;
+  /** A launched image's guest stopped; `unmapped` false for a memory group member. */
+  processOwnerImageStopped(key: number, unmapped: boolean): void;
   launchState(context: ProcessContext): ImageLaunch;
   nativeReturn(pid: number): (() => void) | undefined;
   takeController(pid: number): ImageControllerBindings;
@@ -1217,7 +1218,8 @@ export class ProcessImages {
         .then(() => {
           child.stopped = true;
           this.options.filesystem.releaseLanes?.(child.filesystem, true);
-          if (child.ownerImage !== undefined) this.host.processOwnerImageStopped(child.ownerImage);
+          if (child.ownerImage !== undefined)
+            this.host.processOwnerImageStopped(child.ownerImage, true);
           if (this.children.get(child.context.pid) === child)
             this.children.delete(child.context.pid);
           this.host.retireController(child.context.pid, child.controller);
@@ -1243,8 +1245,8 @@ export class ProcessImages {
       child.workerImage?.retireAllocation();
       // A group member's stop is no exit proof: its Worker may still map its lanes.
       this.options.filesystem.releaseLanes?.(child.filesystem, !child.group);
-      if (child.ownerImage !== undefined && !child.group)
-        this.host.processOwnerImageStopped(child.ownerImage);
+      if (child.ownerImage !== undefined)
+        this.host.processOwnerImageStopped(child.ownerImage, !child.group);
       if (this.children.get(child.context.pid) === child) this.children.delete(child.context.pid);
       // Its accepted bytes stay with the root; its unused credit returns to other writers.
       child.output?.retire();

@@ -205,6 +205,12 @@ function resolveStorageKind(
   return "memory";
 }
 
+/** A process's charged lanes, and the kernel's release of its pid once one was asked for. */
+interface ChargedLanes {
+  readonly lanes: WeakRef<SharedArrayBuffer>[];
+  kernel?: Promise<void>;
+}
+
 /** The page's OPFS I/O Worker and the channels handed to the kernel. */
 interface PageOpfsIo {
   readonly mount: { readonly opfsPort: MessagePort; readonly opfsControl: MessagePort };
@@ -438,9 +444,10 @@ export class SharedFilesystem {
   private readonly spareLanes: SharedArrayBuffer[] = [];
   /**
    * Ledger lanes by the VFS pid whose Workers they were posted to, held weakly so finalization
-   * stays the backstop. `releaseLanes` returns them once those Workers have physically stopped.
+   * stays the backstop, with the kernel's release of that pid once one was asked for.
+   * `releaseLanes` returns them once those Workers have physically stopped and the kernel let go.
    */
-  private readonly chargedLanes = new Map<number, WeakRef<SharedArrayBuffer>[]>();
+  private readonly chargedLanes = new Map<number, ChargedLanes>();
   private readonly releaseLane: ((sab: SharedArrayBuffer) => void) | undefined;
   private _state: SharedFilesystemState = Object.freeze({ status: "opening" });
   private disposed = false;
@@ -627,27 +634,48 @@ export class SharedFilesystem {
   /** Record a ledger lane under the process whose Workers will hold it. */
   private chargeLane(identity: VfsIdentity): VfsIdentity {
     if (!this.releaseLane) return identity;
-    const lanes = this.chargedLanes.get(identity.pid) ?? [];
-    lanes.push(new WeakRef(identity.sab));
-    this.chargedLanes.set(identity.pid, lanes);
+    const charged = this.chargedLanes.get(identity.pid) ?? { lanes: [] };
+    charged.lanes.push(new WeakRef(identity.sab));
+    this.chargedLanes.set(identity.pid, charged);
     return identity;
   }
 
   /**
+   * Record the kernel's release of `pid`'s lanes. Only its success, or a proven kernel stop,
+   * shows the kernel no longer maps them: a lost kernel's error proves nothing.
+   */
+  private kernelReleasing<T>(pid: number, pending: Promise<T>): Promise<T> {
+    const charged = this.chargedLanes.get(pid);
+    if (charged && !charged.kernel) {
+      charged.kernel = pending.then(() => undefined);
+      charged.kernel.catch(() => {});
+    }
+    return pending;
+  }
+
+  /**
    * Every Worker that held `identity`'s process lanes, primary and thread lanes alike, has
-   * physically stopped, and the filesystem fence already let go of them. Return their charges
-   * now instead of waiting for a finalization callback that may never run. The root lane lives
-   * as long as the runtime; disposal returns it.
+   * physically stopped. Return their charges once the kernel has also let go of them, instead
+   * of waiting for a finalization callback that may never run: when its release of the pid
+   * succeeds, or once it is proven stopped. Otherwise the lanes keep their charges until
+   * disposal or their receipts. The root lane lives as long as the runtime; disposal returns it.
    */
   releaseLanes(identity: Pick<VfsIdentity, "pid">, unmapped = true): void {
     if (identity.pid === this.rootIdentity.pid) return;
-    const lanes = this.chargedLanes.get(identity.pid);
+    const charged = this.chargedLanes.get(identity.pid);
     this.chargedLanes.delete(identity.pid);
-    if (!unmapped) return;
-    for (const lane of lanes ?? []) {
-      const sab = lane.deref();
-      if (sab) this.releaseLane?.(sab);
-    }
+    if (!unmapped || !charged) return;
+    const refund = () => {
+      for (const lane of charged.lanes) {
+        const sab = lane.deref();
+        if (sab) this.releaseLane?.(sab);
+      }
+    };
+    if (this.kernelStopped) return refund();
+    const stopped = () => {
+      if (this.kernelStopped) refund();
+    };
+    void charged.kernel?.then(refund, stopped);
   }
 
   connect(identity: VfsIdentity, _headroom: Headroom | null = null): VfsConnection {
@@ -691,7 +719,9 @@ export class SharedFilesystem {
       this.dropStagedPort(identity.laneId);
       if (!attaching) channel.port1.close();
       // Tracked like a reap, so `drain` joins it; the lane stays ours until the kernel confirms.
-      await this.released(this.track(this.host.exitProcess(identity.pid)));
+      await this.released(
+        this.track(this.kernelReleasing(identity.pid, this.host.exitProcess(identity.pid))),
+      );
       this.lanes.delete(identity.laneId);
       if (unclaimed) this.spareLane(identity);
     };
@@ -786,7 +816,7 @@ export class SharedFilesystem {
   /** Exit a spawned pid the page took over; tracked like a reap, so `drain` joins it. */
   exitSpawned(pid: number): Promise<void> {
     if (this.kernelStopped) return Promise.resolve();
-    return this.released(this.track(this.host.exitProcess(pid)));
+    return this.released(this.track(this.kernelReleasing(pid, this.host.exitProcess(pid))));
   }
 
   /** Give the process owner its own kernel host port; resolves to the port's fence tag. */
@@ -900,7 +930,8 @@ export class SharedFilesystem {
     this.takeSiblings(identity.pid);
     this.lanes.delete(identity.laneId);
     this.dropStagedPort(identity.laneId);
-    void this.track(this.host.exitProcess(identity.pid)).catch(() => {});
+    const exit = this.kernelReleasing(identity.pid, this.host.exitProcess(identity.pid));
+    void this.track(exit).catch(() => {});
   }
 
   /**
@@ -913,11 +944,14 @@ export class SharedFilesystem {
     this.lanes.delete(identity.laneId);
     this.dropStagedPort(identity.laneId);
     if (this.ownershipLost || this._state.status !== "ready") return;
-    await Promise.all(
-      Array.from(siblings, (sibling) => this.released(this.host.detachGuestLane(sibling.laneId))),
-    );
-    await this.released(this.host.detachGuestLane(identity.laneId));
-    await this.released(this.host.exitProcess(identity.pid));
+    const detach = async () => {
+      await Promise.all(
+        Array.from(siblings, (sibling) => this.host.detachGuestLane(sibling.laneId)),
+      );
+      await this.host.detachGuestLane(identity.laneId);
+      await this.host.exitProcess(identity.pid);
+    };
+    await this.released(this.kernelReleasing(identity.pid, detach()));
   }
 
   /** A release the lost or stopped kernel can no longer answer is already complete. */

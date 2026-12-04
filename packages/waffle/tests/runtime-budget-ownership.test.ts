@@ -199,3 +199,57 @@ test("repeated runtime.run commands return their filesystem lanes with finalizat
     await runtime.dispose();
   `);
 });
+
+test("a lane the public process service handed out keeps its charge after the run", () => {
+  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+  runScript(`
+    import assert from "node:assert/strict";
+    const {SharedMemoryLedger,declareSharedMemoryPlatform,bytes}=await import(${url("../memory/reservations.ts")});
+    const platform=declareSharedMemoryPlatform({kind:"bounded",budgetBytes:bytes(64*1024**3),counts:{fixedBuffer:true,sharedMemory:true,privateMemory:true}});
+    const ledger=new SharedMemoryLedger(platform,undefined,()=>({register(){}}));
+    globalThis[Symbol.for("waffle.shared-memory.ledger")]=ledger;
+    const {createRuntime}=await import(${url("../runtime.ts")});
+    let service;
+    const kept=[];
+    const runtime=createRuntime({
+      sharedMemory:platform,
+      onProcessAdmission:(event)=>{
+        const transport=service?.transportFor(event.pid);
+        if (transport) kept.push(transport.data.filesystem.sab);
+      },
+    });
+    service=await runtime.processes();
+    const {defineProgramPackage,installPrograms}=await import(${url("../programs/index.ts")});
+    const {wasiCat}=await import(${url("./fixtures/wasi-cat.ts")});
+    await installPrograms(runtime,[defineProgramPackage({name:"cat",programs:[{path:"/usr/bin/cat",source:async()=>wasiCat()}]})]);
+    await runtime.filesystem.writeFile("/hello","hello");
+    assert.deepEqual((await runtime.run("/usr/bin/cat",["/hello"])).exit,{kind:"exited",code:0,status:0});
+    await new Promise((resolve)=>setTimeout(resolve,50));
+    // The command root's lane and its child's left the runtime: only their receipts return them.
+    assert.ok(kept.length>=2);
+    const values=Reflect.get(ledger,"values");
+    for (const sab of kept) assert.equal(values.get(sab)?.state,"live");
+    await runtime.dispose();
+  `);
+});
+
+test("a command root whose admission fails returns its private lane", () => {
+  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+  runScript(`
+    import assert from "node:assert/strict";
+    const {SharedMemoryLedger,declareSharedMemoryPlatform,bytes}=await import(${url("../memory/reservations.ts")});
+    // Room for a lane, not for the root's process directory.
+    const platform=declareSharedMemoryPlatform({kind:"bounded",budgetBytes:bytes(9_800_000),counts:{fixedBuffer:true,sharedMemory:true,privateMemory:true}});
+    globalThis[Symbol.for("waffle.shared-memory.ledger")]=new SharedMemoryLedger(platform,undefined,()=>({register(){}}));
+    const {createRuntime}=await import(${url("../runtime.ts")});
+    const runtime=createRuntime({sharedMemory:platform});
+    await runtime.filesystem.ready();
+    const lanes=()=>runtime.sharedMemory.snapshot().holders.filter((holder)=>holder.label==="filesystem-root").length;
+    const before=lanes();
+    await assert.rejects(runtime.run("/usr/bin/true",[]));
+    const deadline=Date.now()+2000;
+    while (lanes()!==before&&Date.now()<deadline) await new Promise((resolve)=>setTimeout(resolve,10));
+    assert.equal(lanes(),before);
+    await runtime.dispose();
+  `);
+});

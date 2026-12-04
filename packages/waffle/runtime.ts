@@ -91,6 +91,8 @@ import type {
   AdapterExecution,
 } from "./proc/registry.js";
 import type { ProcessSupervisor } from "./proc/supervisor.js";
+import type { WorkerProcessTransport } from "./proc/worker-client.js";
+import { isSharedBuffer } from "./memory/wait-async.js";
 import type { ProcessContext, ProcessHandle } from "./proc/types.js";
 import type {
   RuntimeStartupObserver,
@@ -489,6 +491,25 @@ function borrow<T extends object>(
     });
   }
   return Object.freeze(projection);
+}
+
+/**
+ * A transport the public process service hands out carries its process's lanes and control
+ * buffers beyond the runtime: none of them may return to the budget before its own receipt.
+ */
+function exposeTransport(
+  transport: WorkerProcessTransport | undefined,
+  expose: (buffer: SharedArrayBuffer) => void,
+): WorkerProcessTransport | undefined {
+  if (!transport) return transport;
+  const data = (transport.data ?? {}) as Record<string, unknown>;
+  const filesystem = (data.filesystem ?? {}) as Record<string, unknown>;
+  for (const value of Object.values(transport).concat(
+    Object.values(data),
+    Object.values(filesystem),
+  ))
+    if (isSharedBuffer(value)) expose(value);
+  return transport;
 }
 
 type PhysicalStop = () => void | Promise<void>;
@@ -1078,11 +1099,19 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
             owner,
             processCapabilities,
             assertLive,
-            new Map([["ready", ready]]),
+            new Map<PropertyKey, unknown>([
+              ["ready", ready],
+              [
+                "transportFor",
+                (pid: number) =>
+                  exposeTransport(owner.transportFor(pid), (buffer) => reservations.expose(buffer)),
+              ],
+            ]),
           );
           commandOwners.set(service, {
             broker: owner,
             identity: () => filesystem.createPrivateIdentity(),
+            release: (identity) => filesystem.releaseLanes(identity, true),
           });
           return service;
         },

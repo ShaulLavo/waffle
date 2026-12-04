@@ -140,10 +140,17 @@ export class ProcessOwnerHost {
     return key;
   }
 
-  /** The guest Worker of a launched image physically stopped. */
-  imageStopped(key: number): void {
+  /**
+   * The guest Worker of a launched image physically stopped. A memory group member's stop is
+   * no exit proof (`unmapped` false): its lane is forgotten and keeps its charge.
+   */
+  imageStopped(key: number, unmapped: boolean): void {
     const entry = this.guestLanes.get(key);
     if (!entry) return;
+    if (!unmapped) {
+      this.guestLanes.delete(key);
+      return;
+    }
     entry.guestStopped = true;
     this.settleLane(key);
   }
