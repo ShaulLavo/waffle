@@ -254,26 +254,65 @@ const VARIABLE_LINE_REGEX = /^([A-Za-z][A-Za-z0-9-]*)(?:[ \\t]*=(.*))?$/s;`,
   {
     // The config reader trimmed each line with `String#trim`, so a value ending in U+2028 or
     // U+2029, such as `branch.tail<U+2029>.merge`, read back without it. Native config.c skips
-    // only Git's ASCII `isspace` around names and values.
-    pristine: `          const trimmedLine = line.trim();`,
-    patched: `          // Waffle: trim only ASCII whitespace, as native Git does.
-          const trimmedLine = line.replace(/^[\\t\\r ]+|[\\t\\r ]+$/g, '');`,
+    // only Git's ASCII `isspace` around names and values. `String#trim` also hid a leading
+    // UTF-8 BOM, which native skips; once the trim was ASCII-only, a BOM before the first
+    // section hid that section, so the BOM is skipped explicitly. The line itself keeps it.
+    pristine: `      ? text.split('\\n').map(line => {
+          let name = null;
+          let value = null;
+
+          const trimmedLine = line.trim();`,
+    patched: `      ? text.split('\\n').map((line, index) => {
+          let name = null;
+          let value = null;
+
+          // Waffle: skip a leading UTF-8 BOM, and trim only ASCII whitespace, as native Git does.
+          const unmarked = index === 0 ? line.replace(/^\\uFEFF/, '') : line;
+          const trimmedLine = unmarked.replace(/^[\\t\\r ]+|[\\t\\r ]+$/g, '');`,
+  },
+  {
+    // The section header's comment used `.`, which stops at U+2028 and U+2029, so a header
+    // such as `[checkout] # a<U+2028>b` was not a header and its variables joined the section
+    // above. Native `get_base_var` reads a header and ignores the rest of the line.
+    pristine: `const SECTION_LINE_REGEX =
+  /^\\[([A-Za-z0-9-.]+)(?:[ \\t]+"((?:[^"\\\\]|\\\\.)*)")?\\][ \\t]*(?:[#;].*)?$/;`,
+    patched: `// Waffle: a comment runs to the end of the line, U+2028 and U+2029 included, as in native Git.
+const SECTION_LINE_REGEX =
+  /^\\[([A-Za-z0-9-.]+)(?:[ \\t]+"((?:[^"\\\\]|\\\\.)*)")?\\][ \\t]*(?:[#;].*)?$/s;`,
+  },
+  {
+    // The value parser dropped a form feed or vertical tab outside quotes as whitespace, so
+    // `guess = true<FF>` read as `true`. Native `parse_value` uses Git's `isspace` (ctype.c),
+    // which is space, tab, CR and LF only, and keeps the byte: the value is not a boolean.
+    pristine: `    if (!inQuotes && /[ \\t\\r\\v\\f]/.test(c)) {`,
+    patched: `    // Waffle: Git's isspace, which excludes \\v and \\f.
+    if (!inQuotes && /[ \\t\\r]/.test(c)) {`,
   },
   {
     // The shallow reader kept each whole line, so a CRLF line or an uppercase ID never matched
     // a commit and ancestry walks crossed the boundary, and any other line was kept silently.
-    // Native `is_repository_shallow` (shallow.c) reads an ID in either case at the start of each
-    // line, ignores the rest, and dies on a line without one.
-    pristine: `      if (text.trim() === '') return oids // empty file
+    // Native `is_repository_shallow` (shallow.c) reads each record with `fgets` into a 1024-byte
+    // buffer, so a longer line is several records. It reads an ID in either case at the start of
+    // each record, ignores the rest, and dies on a record without one.
+    pristine: `      const text = await fs.read(filepath, { encoding: 'utf8' });
+      if (text === null) return oids // no file
+      if (text.trim() === '') return oids // empty file
       text
         .trim()
         .split('\\n')
         .map(oid => oids.add(oid));`,
-    patched: `      if (text === '') return oids // empty file
-      // Waffle: read each line as native Git does, and refuse one without an object ID.
-      for (const line of text.split(/(?<=\\n)/)) {
-        if (!/^[0-9a-fA-F]{40}/.test(line)) throw new Error(\`bad shallow line: \${line}\`)
-        oids.add(line.slice(0, 40).toLowerCase());
+    patched: `      // Waffle: read the bytes as native Git does, with fgets into a 1024-byte buffer: a record
+      // ends after a newline or 1023 bytes, and one without an object ID is refused.
+      const bytes = await fs.read(filepath);
+      if (bytes === null) return oids // no file
+      for (let start = 0; start < bytes.length; ) {
+        const newline = bytes.indexOf(10, start);
+        const end = Math.min(newline === -1 ? bytes.length : newline + 1, start + 1023);
+        const record = bytes.slice(start, end);
+        start = end;
+        const text = record.toString('latin1');
+        if (!/^[0-9a-fA-F]{40}/.test(text)) throw new Error(\`bad shallow line: \${record.toString()}\`)
+        oids.add(text.slice(0, 40).toLowerCase());
       }`,
   },
 ];

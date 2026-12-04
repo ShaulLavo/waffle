@@ -152,10 +152,9 @@ export async function resolveRevision(
 ): Promise<Revision | undefined> {
   // `s`: a ref name may hold U+2028 or U+2029, which `.` would not match.
   const [, base = "", steps = ""] = /^(.+?)((?:[~^]\d*)*)$/su.exec(revision) ?? [];
-  // Native parses `.git/shallow` the first time it reads any commit, so a bad line fails here.
-  const shallow = await shallowCommits(context);
   const named = await baseRevision(context, base === "@" ? "HEAD" : base, steps !== "");
   if (!named || !steps) return named;
+  const shallow = await shallowCommits(context);
   let oid: string | undefined = named.oid;
   for (const [, kind, count] of steps.matchAll(/([~^])(\d*)/gu)) {
     if (oid === undefined) return undefined;
@@ -209,8 +208,9 @@ async function parents(context: GitContext, shallow: ReadonlySet<string>, commit
 /**
  * The boundary commits of a shallow repository, through upstream's reader, which the merge base
  * walk also uses. Patched, it reads `.git/shallow` as native `is_repository_shallow` does and
- * fails the command on a line without an object ID. Native reads the file the first time it
- * parses any commit, so checkout, switch and merge read it before they resolve anything.
+ * fails the command on a record without an object ID. Native reads the file the first time it
+ * parses any commit, so `commitOf` reads it, and `merge`, which native has parse a commit
+ * before it resolves its argument, reads it first.
  */
 export async function shallowCommits(context: GitContext): Promise<ReadonlySet<string>> {
   return GitShallowManager.read({ fs: new FileSystem(context.fs), gitdir: `${context.dir}/.git` });
@@ -219,6 +219,8 @@ export async function shallowCommits(context: GitContext): Promise<ReadonlySet<s
 /** The commit a resolved object names, peeling annotated tags; undefined for a missing
  * object or one that is not a commit. */
 export async function commitOf(context: GitContext, oid: string) {
+  // Native parses `.git/shallow` the first time it parses a commit, so a bad record fails here.
+  await shallowCommits(context);
   try {
     return (await git.readCommit({ ...context, oid })).oid;
   } catch (error) {

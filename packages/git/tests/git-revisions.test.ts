@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -91,6 +91,25 @@ function guessRecipe(...values: string[]): Recipe {
       ["checkout", "feat"],
       ["checkout", "side1"],
       ["switch", "-c", "fresh"],
+    ],
+  };
+}
+
+/** `main` at `base` and `origin/feat` at `side1`, with `before` written ahead of the config
+ * file's text and `after` behind it, raw. */
+function rawConfigRecipe(before: string, after = ""): Recipe {
+  return {
+    setup(git, dir) {
+      sides(git, dir);
+      git("remote", "add", "origin", "https://example.invalid/origin.git");
+      git("update-ref", "refs/remotes/origin/feat", "side1");
+      const path = join(dir, ".git/config");
+      writeFileSync(path, `${before}${readFileSync(path, "utf8")}${after}`);
+    },
+    commands: [
+      ["checkout", "feat"],
+      ["switch", "feat"],
+      ["config", "user.name"],
     ],
   };
 }
@@ -449,6 +468,57 @@ const recipes: Record<string, Recipe> = {
       guessRecipe(...values),
     ]),
   ),
+  // Native skips a UTF-8 BOM at the start of the file, so the first section still counts.
+  "a config file that starts with a BOM before checkout.guess": rawConfigRecipe(
+    "\uFEFF[checkout]\n\tguess = false\n",
+  ),
+  "a config file that starts with a BOM before user.name": rawConfigRecipe(
+    "\uFEFF[user]\n\tname = Bom\n",
+  ),
+  // A section header's comment runs to the end of the line, U+2028 and U+2029 included.
+  ...Object.fromEntries(
+    ["\u2028", "\u2029"].map((separator) => [
+      `a checkout section whose comment holds U+${separator.codePointAt(0)!.toString(16)}`,
+      rawConfigRecipe("", `[checkout] # a${separator}b\n\tguess = false\n`),
+    ]),
+  ),
+  // Git's isspace is space, tab, CR and LF, so a form feed or vertical tab stays in the value.
+  ...Object.fromEntries(
+    ["true\f", "true\v", "\ftrue", "\f1"].map((value) => [
+      `checkout.guess ${JSON.stringify(value)}`,
+      rawConfigRecipe("", `[checkout]\n\tguess = ${value}\n`),
+    ]),
+  ),
+  // Native reads each record with fgets into 1024 bytes, so a longer line is two records.
+  ...Object.fromEntries(
+    [982, 983, 1024].map((length) => [
+      `a shallow line of an object ID and ${length} more bytes`,
+      shallowRecipe((oid) => `${oid}${"z".repeat(length)}\n`),
+    ]),
+  ),
+  // Native reads `.git/shallow` when it first parses a commit, so a name that resolves to
+  // nothing fails as it would without the file, except in merge, which parses HEAD first.
+  "a bad shallow file and names that do or do not resolve": {
+    setup(git, dir) {
+      sides(git, dir);
+      git("remote", "add", "origin", "https://example.invalid/origin.git");
+      git("update-ref", "refs/remotes/origin/feat", "side1");
+      writeFileSync(join(dir, ".git/shallow"), "bad\n");
+    },
+    commands: [
+      ["checkout", "no-such-ref"],
+      ["switch", "no-such-ref"],
+      ["checkout", "-b", "fresh", "no-such-ref"],
+      ["merge", "no-such-ref"],
+      ["checkout", "feat"],
+      ["checkout", "side1"],
+      ["switch", "side1"],
+      ["checkout", "side1~1"],
+      ["checkout", "-b", "fresh", "side1"],
+      ["checkout", "HEAD"],
+      ["merge", "side1"],
+    ],
+  },
   "ancestry steps after a prefix that a commit and its annotated tag share": {
     setup(git, dir) {
       commit(git, dir, "base");
@@ -527,20 +597,23 @@ function state(dir: string) {
   };
 }
 
-/** The exit status, and for `rev-parse`, whose output is the result, stdout too. */
+/** Commands whose output is the result, so the comparison includes stdout. */
+const PRINTS = new Set(["rev-parse", "config"]);
+
+/** The exit status, and for `rev-parse` and `config`, stdout too. */
 async function waffle(dir: string, argv: readonly string[]) {
   const result = await captureGit((invocation) => runGit(nodeGitFilesystem, invocation), {
     argv,
     cwd: dir,
     env: environment,
   });
-  return { exit: result.status, stdout: argv[0] === "rev-parse" ? result.stdout : "" };
+  return { exit: result.status, stdout: PRINTS.has(argv[0]!) ? result.stdout : "" };
 }
 
 function native(dir: string, argv: readonly string[]) {
   const result = spawnSync("git", argv, { cwd: dir, env: environment, encoding: "utf8" });
   if (result.error) throw result.error;
-  return { exit: result.status, stdout: argv[0] === "rev-parse" ? result.stdout : "" };
+  return { exit: result.status, stdout: PRINTS.has(argv[0]!) ? result.stdout : "" };
 }
 
 for (const [name, recipe] of Object.entries(recipes))

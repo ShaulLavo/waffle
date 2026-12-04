@@ -5,7 +5,6 @@ import {
   exactRef,
   matchingRefs,
   resolveRevision,
-  shallowCommits,
   trackingRefs,
 } from "./git-refs";
 import * as git from "isomorphic-git";
@@ -159,7 +158,6 @@ export async function gitCheckout(context: GitContext, args: readonly string[]) 
   const parsed = options(args, [], ["-b"]);
   const guess = await guessEnabled(context);
   await requireNoMerge(context);
-  await shallowCommits(context);
   arity(parsed.paths, parsed.named.has("-b") ? 0 : 1, 1);
   const created = parsed.named.get("-b");
   if (created !== undefined) return createBranch(context, created, parsed.paths[0] ?? "HEAD");
@@ -173,8 +171,11 @@ export async function gitCheckout(context: GitContext, args: readonly string[]) 
  * after the refs are listed and a raw name among them is refused. */
 async function checkoutHead(context: GitContext, name: string) {
   await requireUtf8Names(context);
-  if ((await resolveRevision(context, "HEAD")) === undefined)
+  const head = await resolveRevision(context, "HEAD");
+  if (head === undefined)
     throw new GitFailure(`pathspec '${name}' did not match a local revision`, 1);
+  // Native parses HEAD's commit, and with it `.git/shallow`.
+  await commitOf(context, head.oid);
 }
 
 /** `switch` is checkout restricted to branches: `-c` creates, otherwise the name must be a
@@ -186,7 +187,6 @@ export async function gitSwitch(context: GitContext, args: readonly string[]) {
   arity(parsed.paths, 1, 1);
   const guess = await guessEnabled(context);
   await requireNoMerge(context);
-  await shallowCommits(context);
   return switchTo(context, parsed.paths[0]!, false, guess);
 }
 
