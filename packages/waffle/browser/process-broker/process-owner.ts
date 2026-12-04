@@ -501,10 +501,6 @@ export class ProcessOwnerHost {
       this.options.launch(message.payload);
       return;
     }
-    if (message.type === "root-retired") {
-      this.settleRelease(message.key, true);
-      return;
-    }
     this.enterFault(new ProcessOwnerFault(`process owner faulted: ${message.message}`));
   }
 
