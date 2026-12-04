@@ -369,6 +369,63 @@ test("R3 #3: a fault rejects every pending host spawn before teardown can join i
   expect(await command).toMatchObject({ name: "ProcessOwnerFault" });
 });
 
+test("a released root is proven dropped only by the owner's report, never by its fault", async () => {
+  for (const owner of ["unstarted", "started", "faulted"] as const) {
+    const park = parkAt("prepared");
+    const worker = new InProcessOwnerWorker({ barrier: park.barrier });
+    let started = false;
+    const host = new ProcessOwnerHost({
+      worker: () => {
+        started = true;
+        return worker as unknown as Worker;
+      },
+      allocate: (length) => new SharedArrayBuffer(length),
+      launch() {},
+      fault() {},
+    });
+    const root = createWorkerProcessTransport({ capacity: 4 });
+    root.data = { pipeRegistry: new PipePublicationRegistry().handle() };
+    const filesystem = createTestVfsIdentity();
+    const key = host.registerRoot(root, filesystem);
+    try {
+      if (owner === "unstarted") {
+        // An owner that never ran never saw the root, and a later start must not hand it over.
+        const image = host.registerHostImage(key, root, filesystem);
+        host.retireImage(image);
+        expect(await settles(host.releaseRoot(key), "the root release")).toBe(true);
+        const queued = Reflect.get(host, "queued") as { message: { type: string } }[];
+        expect(
+          queued.filter(({ message }) => message.type === "root" || message.type === "image"),
+        ).toEqual([]);
+        expect(started).toBe(false);
+        continue;
+      }
+      if (owner === "started") {
+        const image = host.registerImage(key, root, filesystem);
+        host.retireImage(image.key);
+        expect(await settles(host.releaseRoot(key), "the root release")).toBe(true);
+        continue;
+      }
+      // A host spawn the owner accepted still writes the root's directory.
+      const image = host.registerHostImage(key, root, filesystem);
+      const client = new WorkerProcessClient({
+        transport: root,
+        descriptors: new DescriptorTable(),
+        codec: noDescriptors,
+        postMessage() {},
+      });
+      void host.spawn(image, client.ownerRequest(root.pid, request)).catch(() => {});
+      await until(() => park.reached.includes("prepared"), "the prepare turn");
+      host.retireImage(image);
+      const released = host.releaseRoot(key);
+      worker.fail();
+      expect(await settles(released, "the root release")).toBe(false);
+    } finally {
+      host.dispose();
+    }
+  }
+});
+
 test("the page's end of a root image port closes when the image retires or the owner stops", async () => {
   for (const stop of ["retire", "dispose", "fault"] as const) {
     const worker = new InProcessOwnerWorker({});

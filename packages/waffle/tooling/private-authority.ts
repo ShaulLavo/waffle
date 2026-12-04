@@ -46,7 +46,7 @@ const trustedModules: Readonly<Record<string, string>> = {
   "browser/gpu/lowering.ts": "Dedicated native descriptor lowering.",
   "browser/gpu/codec.ts": "Service-only schema decoder and encoder.",
   "browser/command-owner.ts":
-    "Page-only mapping from borrowed process service to its command owner.",
+    "Page-only runtime-keyed command-owner channel and trusted Preview 1 launchers.",
   "proc/start-command.ts": "Page-only lazy installed command entry.",
   "proc/command-options.ts": "Page-only validation and snapshot of host command inputs.",
   "browser/run-command.ts": "Page-only command root and I/O ownership.",
