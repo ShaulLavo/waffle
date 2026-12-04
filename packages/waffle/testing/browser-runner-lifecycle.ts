@@ -5,6 +5,7 @@ import { chromium, firefox, webkit, type Browser, type BrowserContext } from "pl
 import { SerializableAggregateError } from "./error-serialization.js";
 import { boundWebKitError } from "./webkit-diagnostics.js";
 import { confirmPlaywrightLaunchExit } from "./playwright-launch-exit.js";
+import { browserLaunchTimeoutMs } from "./browser-timeouts.js";
 import {
   stopBrowserResource,
   type BrowserResourceOwner,
@@ -20,7 +21,7 @@ export const engines = { chromium, firefox, webkit };
 const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
 /** The lifecycle (standalone) or its caller (embedded) owns signals, never Playwright. */
 const PLAYWRIGHT_SIGNALS_OFF = { handleSIGINT: false, handleSIGTERM: false, handleSIGHUP: false };
-const LAUNCH_TIMEOUT_MS = 20_000;
+const EMBEDDED_LAUNCH_TIMEOUT_MS = 20_000;
 function launchFailure(engine: keyof typeof engines, error: unknown): never {
   // Control reports can nest the launch error in JSON before printing it.
   if (engine === "webkit") boundWebKitError(error);
@@ -215,7 +216,8 @@ export class BrowserRunnerLifecycle {
     return {
       ...PLAYWRIGHT_SIGNALS_OFF,
       headless: true,
-      timeout: LAUNCH_TIMEOUT_MS,
+      timeout:
+        this.interruption === "standalone" ? browserLaunchTimeoutMs : EMBEDDED_LAUNCH_TIMEOUT_MS,
       artifactsDir: this.scratch,
       downloadsPath: this.scratch,
       tracesDir: this.scratch,

@@ -3,6 +3,7 @@ export {
   workspaces,
   type BrowserWorkspacesOptions,
 } from "./vfs/public/browser-workspaces.js";
+export { MAX_WORKSPACE_METADATA_BYTES } from "./vfs/public/workspace-metadata.js";
 export {
   createWorkspacesApi,
   type AcquiredVolumeLease,
@@ -13,10 +14,12 @@ export {
 } from "./vfs/public/workspaces.js";
 export type {
   ArchiveLimits,
+  JsonValue,
   OperationId,
   OperationReceipt,
   WorkspaceId,
   WorkspaceInfo,
+  WorkspaceMetadata,
   WorkspaceRemovalResult,
   WorkspaceSession,
   WorkspacesApi,

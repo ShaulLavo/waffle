@@ -84,7 +84,7 @@ async function failedWorker(
     let returned: unknown = "wrong label";
     if (mode === "aggregate-error") {
       returned = await storageCase({ ...request, label: "aggregate-error" });
-    } else if (mode === "worker-timeout") returned = await storageCase(request);
+    } else if (mode === "worker-timeout") returned = await storageCase(request, undefined, 1000);
     validateWorkerLabel(returned, request.label);
   } catch (error) {
     await reporter.send({ kind: "case-end", caseId, status: "fail", error: String(error) });

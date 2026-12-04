@@ -9,6 +9,9 @@ class GitFilesystemError extends Error {
   }
 }
 
+/** Native Git stores any bytes in a name; isomorphic-git, and so Waffle's Git, only UTF-8. */
+export const NOT_UTF8 = "name is not valid UTF-8, and Waffle's Git requires UTF-8 names";
+
 /** Waffle spells each byte that is not valid UTF-8 as one escape, U+DC80..U+DCFF. */
 const rawByte = /[\uDC80-\uDCFF]/u;
 const rawBytes = /[\uDC80-\uDCFF]/gu;
@@ -24,7 +27,7 @@ function gitPath(path: string): string {
     const byte = escape.charCodeAt(0) - 0xdc00;
     return `\\x${byte.toString(16).padStart(2, "0")}`;
   });
-  throw new GitFilesystemError("EILSEQ", shown, "name is not valid UTF-8, so Git cannot store it");
+  throw new GitFilesystemError("EILSEQ", shown, NOT_UTF8);
 }
 
 /** Adapt only the caller's public Waffle filesystem capability, never its owner. */

@@ -1,6 +1,6 @@
 import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import {
   C_THREAD_FIXTURE_RECEIPT,
@@ -10,6 +10,7 @@ import {
   verifyCThreadCompiler,
 } from "./build-c-thread-fixture.ts";
 import { inspectCThreadFixture } from "../tests/c-threads-fixture-inspect.ts";
+import { SubprocessBudget } from "../tests/owned-subprocess.ts";
 
 // Run explicitly with C_THREADS_FIXTURE_PRODUCER_TESTS=1, WASI_SDK_PATH and a private scratch root.
 describe.skipIf(process.env.C_THREADS_FIXTURE_PRODUCER_TESTS !== "1")("stock C producer", () => {
@@ -17,6 +18,9 @@ describe.skipIf(process.env.C_THREADS_FIXTURE_PRODUCER_TESTS !== "1")("stock C p
   let second: string;
   let native: string;
   let admitted = false;
+  // Opt-in, outside the Core job. Each build makes four 120 s compiler launches and the toolchain
+  // check four more; the shares below cover them, and each Bun cap adds headroom on top.
+  const budget = new SubprocessBudget("c-threads-fixture-producer.test.ts", 1_800_000);
   beforeAll(() => {
     const root = process.env.C_THREADS_FIXTURE_TEST_ROOT;
     if (!root) throw new Error("C_THREADS_FIXTURE_TEST_ROOT must name task-owned scratch");
@@ -28,17 +32,19 @@ describe.skipIf(process.env.C_THREADS_FIXTURE_PRODUCER_TESTS !== "1")("stock C p
       if (existsSync(path)) throw new Error(`test output already exists: ${path}`);
     admitted = true;
   });
-  afterAll(() => {
+  afterAll(async () => {
     if (!admitted) return;
-    for (const path of [output, second, native])
-      if (path) rmSync(path, { recursive: true, force: true });
-  });
+    for (const path of [output, second, native]) await budget.removeScratch(path);
+  }, 60_000);
 
-  test("the stock SDK builds deterministic C thread bytes and receipt", () => {
-    buildCThreadFixtureForTest(output);
+  test("the stock SDK builds deterministic C thread bytes and receipt", async () => {
+    const run = budget.child("deterministic builds", 1_080_000);
+    await run.operation(1_080_000, async (signal) => {
+      await buildCThreadFixtureForTest(output, signal);
+      await buildCThreadFixtureForTest(second, signal);
+    });
     const firstWasm = readFileSync(join(output, C_THREAD_FIXTURE_WASM));
     const firstReceipt = readFileSync(join(output, C_THREAD_FIXTURE_RECEIPT));
-    buildCThreadFixtureForTest(second);
     expect(readFileSync(join(second, C_THREAD_FIXTURE_WASM))).toEqual(firstWasm);
     expect(readFileSync(join(second, C_THREAD_FIXTURE_RECEIPT))).toEqual(firstReceipt);
     const inspected = inspectCThreadFixture(new Uint8Array(firstWasm));
@@ -46,9 +52,9 @@ describe.skipIf(process.env.C_THREADS_FIXTURE_PRODUCER_TESTS !== "1")("stock C p
     expect(inspected.hasThreadSpawn).toBe(true);
     expect(inspected.hasThreadStart).toBe(true);
     expect(inspected.fixed32MiBImportCompatible).toBe(true);
-  });
+  }, 1_200_000);
 
-  test("receipt and compiler inventory verification reject tampering", () => {
+  test("receipt and compiler inventory verification reject tampering", async () => {
     const receipt = join(output, C_THREAD_FIXTURE_RECEIPT);
     const original = readFileSync(receipt);
     try {
@@ -57,31 +63,28 @@ describe.skipIf(process.env.C_THREADS_FIXTURE_PRODUCER_TESTS !== "1")("stock C p
     } finally {
       writeFileSync(receipt, original);
     }
-    verifyCThreadCompiler(output);
+    const run = budget.child("toolchain check", 560_000);
+    await run.operation(560_000, (signal) => verifyCThreadCompiler(output, signal));
     expect(existsSync(join(output, C_THREAD_FIXTURE_WASM))).toBe(true);
-  });
+  }, 600_000);
 
   test.skipIf(!process.env.C_THREADS_FIXTURE_HOST_CC)(
     "all fixture assertions run on native pthreads",
-    () => {
+    async () => {
       const cc = process.env.C_THREADS_FIXTURE_HOST_CC;
       if (!cc) throw new Error("explicit host compiler required");
+      const run = budget.child("native pthreads", 90_000);
       const source = fileURLToPath(new URL("../tests/fixtures/threads-c.c", import.meta.url));
-      const built = Bun.spawnSync([cc, "-pthread", "-O2", source, "-o", native], {
-        stdout: "pipe",
-        stderr: "pipe",
-        timeout: 30000,
+      const built = await run.run([cc, "-pthread", "-O2", source, "-o", native], {
+        limitMs: 30_000,
       });
-      expect(built.exitCode, built.stderr.toString()).toBe(0);
+      expect(built.exitCode, built.stderr).toBe(0);
       for (const mode of ["pair", "repeat", "nested"]) {
-        const ran = Bun.spawnSync([native, mode], {
-          stdout: "pipe",
-          stderr: "pipe",
-          timeout: 10000,
-        });
-        expect(ran.exitCode, ran.stderr.toString()).toBe(0);
-        expect(ran.stdout.toString()).toBe("c-threads-ok\n");
+        const ran = await run.run([native, mode], { limitMs: 10_000 });
+        expect(ran.exitCode, ran.stderr).toBe(0);
+        expect(ran.stdout).toBe("c-threads-ok\n");
       }
     },
+    105_000,
   );
 });

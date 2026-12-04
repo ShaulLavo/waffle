@@ -81,6 +81,12 @@ test("smoke and publication use the same manifest digest", () => {
     "subject-digest": "${{ steps.image.outputs.digest }}",
     "push-to-registry": true,
   });
+  // actions/attest reads registry credentials only from $HOME/.docker/config.json, never from
+  // DOCKER_CONFIG, so its HOME must hold the push step's login; the readback stays anonymous.
+  expect(steps[attest]?.env?.HOME).toBe("${{ env.STAGE }}/home");
+  expect(steps[push]?.env?.DOCKER_CONFIG).toBe(`${steps[attest]?.env?.HOME}/.docker`);
+  expect(steps[readback]?.env?.HOME).toBeUndefined();
+  expect(steps[readback]?.env?.DOCKER_CONFIG).toBeUndefined();
   expect(readback).toBeGreaterThan(attest);
   expect(steps[readback]?.env?.DIGEST).toBe("${{ steps.image.outputs.digest }}");
   expect(steps[readback]?.run).toContain(

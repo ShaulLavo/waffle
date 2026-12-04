@@ -28,7 +28,7 @@ export function makeInMemoryWorkspaceEnv() {
   const makeUuid = (n: number): string => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
 
   const catalog: WorkspaceCatalogStore = {
-    async createRecord(name: string): Promise<WorkspaceInfo> {
+    async createRecord(name: string, metadata = {}): Promise<WorkspaceInfo> {
       const id = makeUuid(seq++);
       const info: WorkspaceInfo = {
         id,
@@ -36,6 +36,8 @@ export function makeInMemoryWorkspaceEnv() {
         backend: "opfs",
         format: "waffle-diskfs-v1",
         retention: "persistent",
+        metadata,
+        metadataVersion: 1,
       };
       const disk = new FaultingMemoryDisk();
       const driver = await DiskfsDriver.open(disk, { formatIfEmpty: true, volumeId: id });
@@ -54,6 +56,8 @@ export function makeInMemoryWorkspaceEnv() {
         backend: "opfs",
         format: "waffle-diskfs-v1",
         retention: "persistent",
+        metadata: {},
+        metadataVersion: 1,
       };
       disks.set(id, new FaultingMemoryDisk());
       slotStates.set(id, ["active", "active"]);
@@ -66,6 +70,13 @@ export function makeInMemoryWorkspaceEnv() {
     },
     async getRecord(id: string): Promise<WorkspaceInfo | undefined> {
       return published.get(id);
+    },
+    async updateRecord(id, change): Promise<WorkspaceInfo> {
+      const info = published.get(id);
+      if (!info) throw new VfsErrnoError(Errno.ENOENT, `Workspace ${id} not found`);
+      const next = change(info);
+      published.set(id, next);
+      return next;
     },
     async publishImportedRecord(info: WorkspaceInfo): Promise<void> {
       drafts.delete(info.id);

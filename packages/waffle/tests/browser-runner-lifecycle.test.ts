@@ -5,6 +5,7 @@ import { mkdir, mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { engines, BrowserRunnerLifecycle } from "../testing/browser-runner-lifecycle.ts";
+import { browserLaunchTimeoutMs } from "../testing/browser-timeouts.ts";
 import type { BrowserResourceOwner } from "../testing/process-recycling-browser-runner-control.ts";
 
 function nextTurn(): Promise<void> {
@@ -136,7 +137,7 @@ for (const engine of ["chromium", "firefox", "webkit"] as const) {
           handleSIGTERM: false,
           handleSIGHUP: false,
           headless: true,
-          timeout: 20_000,
+          timeout: browserLaunchTimeoutMs,
           artifactsDir: lifecycle.scratch,
           downloadsPath: lifecycle.scratch,
           tracesDir: lifecycle.scratch,
@@ -302,7 +303,7 @@ for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const)
   });
 
 for (const interruption of ["caller", "standalone"] as const)
-  test(`${interruption} browser launch disables Playwright's own process signal handlers`, async () => {
+  test(`${interruption} browser launch owns its signals and startup timeout`, async () => {
     const lifecycle = new BrowserRunnerLifecycle(600_000, 5000, undefined, interruption);
     const launch = spyOn(engines.chromium, "launchPersistentContext").mockRejectedValue(
       new Error("launch boundary"),
@@ -315,6 +316,7 @@ for (const interruption of ["caller", "standalone"] as const)
         handleSIGINT: false,
         handleSIGTERM: false,
         handleSIGHUP: false,
+        timeout: interruption === "standalone" ? browserLaunchTimeoutMs : 20_000,
       });
     } finally {
       await expect(lifecycle.close()).rejects.toThrow("cleanup failed");

@@ -32,6 +32,7 @@ and removal backend.
 | -------------------------- | ------------------------------------------------------------------------------------------------- |
 | `create({ name })`         | Records a new workspace in the catalog.                                                           |
 | `list()`, `inspect(id)`    | Read the catalog only. They open no storage.                                                      |
+| `setMetadata(id, data)`    | Replaces the app's metadata on the catalog row, without opening the workspace.                    |
 | `open(id, options)`        | Takes the exclusive lease and returns a session with a `RootedFilesystem`. Honors `onBusy`.       |
 | `requestTakeover(id)`      | Asks the current holder, over the coordination channel, to flush and release.                     |
 | `remove(id)`               | Takes exclusive authority, marks the volume deleting, removes its data, then updates the catalog. |
@@ -42,6 +43,27 @@ and removal backend.
 `{ status: "busy", reason }` with `reason` `"unresponsive"` or `"flush-failed"`. It returns with the
 lease free; call `open` to take it. `remove` needs the optional removal backend and fails with
 `ENOTSUP` without one. An interrupted removal finishes on the next attempt.
+
+## App metadata
+
+Each catalog row carries `metadata`, a JSON object the app defines, and `metadataVersion`, which
+starts at 1 and grows with every write. A landing page reads both from `list()` without mounting
+any disk. `create({ name, metadata })` sets the first value and `setMetadata(id, data)` replaces it.
+The last write wins; pass `{ ifVersion }` to write only over the version you read, which otherwise
+fails `ESTALE`. Waffle stores a copy of values JSON carries exactly, read once from plain objects'
+and arrays' own data properties, including JSON parsed in an iframe or worker. `undefined`,
+functions, non-finite numbers, `-0`, sparse arrays, getters, symbol keys, class instances and
+revoked proxies fail `EINVAL`. More than `MAX_WORKSPACE_METADATA_BYTES`
+(4 KiB) of UTF-8 JSON, or nesting deeper than 64 levels, fails `EFBIG`. A write fails `ENOSPC`
+when storage is full and `EIO` on other storage failures. Removing the workspace removes its
+metadata too. A workspace created before metadata existed reads as `{}` at version 1. Archives
+carry the disk, not the catalog row: `import` starts the new workspace at `{}`, so keep any app
+data you need separately.
+
+```ts
+const info = await workspaces.create({ name: "notes", metadata: { title: "Notes" } });
+await workspaces.setMetadata(info.id, { title: "Notes", starred: true }, { ifVersion: 1 });
+```
 
 ## Mounting catalog workspaces
 
