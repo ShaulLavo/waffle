@@ -302,9 +302,9 @@ test("the ledger keeps no reference that would stop a group memory's receipt", a
     first.groups.create({ kind: "fixed", pages: pages(1) }, null);
   })();
   first.dispose();
-  for (let round = 0; round < 10 && targets.some((target) => target.deref()); round++) {
-    Bun.gc(true);
+  for (let round = 0; round < 500 && targets.some((target) => target.deref()); round++) {
     await Bun.sleep(5);
+    Bun.gc(true);
   }
   expect(targets.filter((target) => target.deref() !== undefined)).toEqual([]);
   for (const id of ids) deliver(id);

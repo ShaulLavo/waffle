@@ -227,6 +227,7 @@ export class FakeLocks {
   private readonly queues = new Map<string, (() => void)[]>();
   /** Shared holders per lock name, while their callbacks run. */
   private readonly shared = new Map<string, number>();
+  private readonly onFree = new Map<string, (() => void)[]>();
   request(
     name: string,
     options: {
@@ -278,6 +279,17 @@ export class FakeLocks {
   held(name: string): boolean {
     return this.queues.has(name);
   }
+  /** Requests waiting behind the holder of `name`. */
+  waiting(name: string): number {
+    return this.queues.get(name)?.length ?? 0;
+  }
+  /** Resolves once nobody holds `name`, exclusively or shared: at once when it is free. */
+  whenFree(name: string): Promise<void> {
+    if (!this.queues.has(name) && !this.shared.has(name)) return Promise.resolve();
+    const { promise, resolve } = Promise.withResolvers<void>();
+    this.onFree.set(name, (this.onFree.get(name) ?? []).concat(resolve));
+    return promise;
+  }
   /** Resolves once an exclusive request for `name` waits in its queue behind the holder. */
   whenQueued(name: string): Promise<void> {
     if (this.queues.get(name)?.length) return Promise.resolve();
@@ -308,12 +320,19 @@ export class FakeLocks {
         const left = (this.shared.get(name) ?? 1) - 1;
         if (left > 0) this.shared.set(name, left);
         else this.shared.delete(name);
+        this.notifyIfFree(name);
       });
   }
   private release(name: string): void {
     const next = this.queues.get(name)?.shift();
     if (next) return next();
     this.queues.delete(name);
+    this.notifyIfFree(name);
+  }
+  private notifyIfFree(name: string): void {
+    if (this.queues.has(name) || this.shared.has(name)) return;
+    this.onFree.get(name)?.forEach((notify) => notify());
+    this.onFree.delete(name);
   }
 }
 
