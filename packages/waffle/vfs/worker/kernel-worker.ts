@@ -52,7 +52,7 @@ import {
   rejectLegacyIndexedDbWorkspace,
   rejectLegacyOpfsWorkspace,
 } from "./legacy-format.js";
-import { diskWorkspaceId, lockEligibleDisk } from "./disk-open.js";
+import { diskWorkspaceId, lockEligibleDisk, pageOpfsControl } from "./disk-open.js";
 import { lookupPath, readlinkPath } from "./path-metadata.js";
 import { formatErrorResponse, postPageReply, type HandledRequest } from "./page-replies.js";
 import {
@@ -843,13 +843,15 @@ export class VfsKernelWorkerHost {
     const lost = new AbortController();
     const signal = AbortSignal.any([openSignal, lost.signal]);
     let disk: OpfsDisk | undefined;
-    // A lost I/O Worker fails the disk terminally. A running filesystem is fenced; during startup
-    // the mount, or else `init`, fails with the same `EIO`, as any other mount failure does.
+    let retiring = false;
+    // A lost I/O Worker fails the disk terminally. A running filesystem is fenced, unless the
+    // volume had begun closing; during startup the mount, or else `init`, fails with `EIO`.
     const onLost = () => {
       const error = new VfsErrnoError(Errno.EIO, "OPFS I/O worker failed");
       lost.abort(error);
       disk?.fail(error);
       this.retireIoWorker(io.worker);
+      if (retiring || disk?.closing) return;
       if (this.initialized) {
         this.reportOwnerLost(error.message);
         return;
@@ -860,20 +862,17 @@ export class VfsKernelWorkerHost {
     };
     io.worker?.addEventListener("error", onLost);
     io.worker?.addEventListener("messageerror", onLost);
-    const control = spec.opfsControl;
-    if (control) control.onmessage = onLost;
+    const control = spec.opfsControl && pageOpfsControl(spec.opfsControl, onLost);
     const close = async () => {
+      retiring = true;
       try {
         await disk?.close();
       } finally {
         io.port.close();
-        this.retireIoWorker(io.worker);
         // The next opener acquires the physical metadata lease before it can use the volume.
-        try {
-          control?.postMessage("retire");
-        } finally {
-          control?.close();
-        }
+        this.retireIoWorker(io.worker);
+        await control?.retire(disk?.handlesClosed === true);
+        disk?.releaseHandles();
       }
     };
     try {

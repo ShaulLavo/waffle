@@ -82,6 +82,12 @@ recorded, fails with `ENOENT` straight away under either `onBusy` setting, even 
 removal still holds the lock. A named root outside the catalog is still formatted on first open. A removal that lands while the mount waits for the lock is caught
 by the second check, so the mount never opens a removed workspace.
 
+If the OPFS I/O worker fails to answer a close request within the 1.5-second takeover grace
+period, the kernel retires that volume’s worker, fails its pending I/O, and releases its workspace
+lock. When the page owns that worker, the lock stays held until the page confirms it stopped the
+worker, so the next owner never opens the volume while the old worker still holds its handles.
+The volume's share of the runtime OPFS handle budget stays reserved until the same point.
+
 After a lock handoff, an OPFS successor retries opening the metadata handle for up to three
 seconds while the previous worker shuts down. It must acquire that handle before it can use
 the volume. Initial extent opens have a separate one-second retry window.

@@ -554,6 +554,19 @@ test("a catalog that cannot be read fails EIO, or EACCES where storage is denied
   });
 });
 
+/** Run one scenario of the OPFS backend probe in its own process and parse what it printed. */
+async function runOpfsProbe(scenario: string, timeoutMs: number): Promise<unknown> {
+  const script = fileURLToPath(new URL("./fixtures/opfs-backend-probe.ts", import.meta.url));
+  const probe = Bun.spawn([process.execPath, script, scenario], {
+    stdout: "pipe",
+    stderr: "inherit",
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  const output = await new Response(probe.stdout).text();
+  expect(await probe.exited).toBe(0);
+  return JSON.parse(output);
+}
+
 test("unmount releases an OPFS workspace lock and worker when the disk close rejects", async () => {
   const script = fileURLToPath(new URL("./fixtures/opfs-backend-probe.ts", import.meta.url));
   const probe = Bun.spawn([process.execPath, script, "unmount-close-error"], {
@@ -579,15 +592,97 @@ test.each([
 ] as const)(
   "OPFS close retires its worker and releases the lease: %s",
   async (scenario, expected) => {
-    const script = fileURLToPath(new URL("./fixtures/opfs-backend-probe.ts", import.meta.url));
-    const probe = Bun.spawn([process.execPath, script, scenario], {
-      stdout: "pipe",
-      stderr: "inherit",
-      signal: AbortSignal.timeout(4_000),
+    expect(await runOpfsProbe(scenario, 4_000)).toEqual(expected);
+  },
+);
+
+test.each([
+  ["unmount", Errno.EIO, false],
+  ["dispose", Errno.EIO, false],
+  ["takeover", "flush-failed", true],
+] as const)(
+  "an unanswered OPFS close retires the worker and releases the lease: %s",
+  async (scenario, result, ownerLost) => {
+    expect(await runOpfsProbe(scenario, 7_000)).toEqual({
+      result,
+      heldBefore: true,
+      heldAfter: false,
+      ownerLost,
+      terminateCalls: 1,
     });
-    const output = await new Response(probe.stdout).text();
-    expect(await probe.exited).toBe(0);
-    expect(JSON.parse(output)).toEqual(expected);
+  },
+  8_000,
+);
+
+test("a detached OPFS close timeout preserves an acknowledged write on a healthy workspace", async () => {
+  expect(await runOpfsProbe("detached", 4_000)).toEqual({
+    closed: `${Errno.EIO}: OPFS I/O worker close timed out`,
+    rootHandleReleased: true,
+    write: { durable: false },
+    commitsBeforeClose: 0,
+    committed: true,
+    flushed: "ok",
+    text: "kept",
+    heldBefore: true,
+    heldAfter: false,
+    healthyLeaseHeld: true,
+    healthyWorkerRunning: true,
+    ownerLost: false,
+    terminateCalls: 1,
+  });
+});
+
+test("a workspace lock waits for the page to stop an I/O Worker whose close timed out", async () => {
+  expect(await runOpfsProbe("handoff", 6_000)).toEqual({
+    whileRetireHeld: { events: [], lockHeld: true, unmountSettled: false },
+    result: Errno.EIO,
+    events: ["old worker terminated", "successor granted"],
+    text: "kept",
+    ownerLost: false,
+  });
+});
+
+test.each(["after-deadline", "mid-close", "last-volume"] as const)(
+  "an I/O Worker lost while its volume closes ends only that volume: %s",
+  async (mode) => {
+    expect(await runOpfsProbe(mode, 6_000)).toEqual({
+      // The page's stop after the loss confirms retirement, so the lock is free once it lands.
+      afterLoss: { closeSettled: true, lockHeld: false, ownerLost: false },
+      closed: Errno.EIO,
+      heldAfter: false,
+      ownerLost: false,
+      write: "ok",
+      text: "fresh",
+      terminateCalls: 1,
+    });
+  },
+);
+
+test.each([
+  [
+    "budget-timeout",
+    // The timed-out Worker may still hold every handle until the page retires it.
+    { reserved: 16, mount: Errno.EMFILE },
+    "ok",
+  ],
+  [
+    "budget-lost",
+    // A lost Worker is stopped and confirmed by the page, so its reservation is free.
+    { reserved: 0, mount: "ok" },
+    "mounted",
+  ],
+] as const)(
+  "an unanswered OPFS close keeps its handle reservation until the Worker retires: %s",
+  async (mode, whileRetireHeld, afterRetired) => {
+    expect(await runOpfsProbe(mode, 6_000)).toEqual({
+      beforeClose: Errno.EMFILE,
+      whileRetireHeld,
+      unmounted: Errno.EIO,
+      afterRetired,
+      reserved: 16,
+      text: "fresh",
+      ownerLost: false,
+    });
   },
 );
 
