@@ -1,3 +1,4 @@
+/// <reference path="./isomorphic-git-patched.d.ts" />
 import { clearMerge } from "./git-merge";
 import { warn, withIndexLock } from "./git-index";
 import { requireRefNames, requireSafeNames } from "./git-names";

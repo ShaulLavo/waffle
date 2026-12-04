@@ -1,3 +1,4 @@
+/// <reference path="./isomorphic-git-patched.d.ts" />
 import * as git from "#isomorphic-git";
 import { GitIndexManager, isReservedEntryName } from "#isomorphic-git/managers";
 import { FileSystem } from "#isomorphic-git/models";
