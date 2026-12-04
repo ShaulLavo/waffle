@@ -9,6 +9,7 @@ import {
   type WorkerProcessMessage,
 } from "../proc/worker-client.js";
 import { createWorkerPipeCodec } from "../proc/worker-pipes.js";
+import { runtimeHostEntries } from "./runtime-host-entries.js";
 
 /** Captured before any page swaps `globalThis.Worker`, so its Worker counts skip the owner. */
 const NativeWorker = globalThis.Worker;
@@ -29,9 +30,12 @@ export function createThreadRuntime(
     workers: {
       fs:
         fixture?.workerURL ??
-        (local ? new URL("../browser/fs-worker.ts", import.meta.url) : "/fs-worker.js"),
+        (local ? new URL("../browser/fs-worker.ts", import.meta.url) : `/${runtimeHostEntries.fs}`),
       // Bundled pages load the runner's owner bundle; local runs use its source.
-      processOwner: ownerWorker(NativeWorker, local ? undefined : "/process-owner-worker.js"),
+      processOwner: ownerWorker(
+        NativeWorker,
+        local ? undefined : `/${runtimeHostEntries.processOwner}`,
+      ),
     },
     filesystem: {
       storage: "memory",

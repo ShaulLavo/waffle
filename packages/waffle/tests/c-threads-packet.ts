@@ -3,18 +3,16 @@ import { copyFile, mkdir, readdir, lstat, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { verifiedCThreadFixture } from "../scripts/build-c-thread-fixture.js";
+import { runtimeHostSources } from "./runtime-host-sources.js";
 import { cThreadArtifactSha256, cThreadReceiptSha256 } from "./c-threads-runtime-browser.js";
 
 export const cThreadBrowserSources = {
   "c-positive.js": fileURLToPath(new URL("./c-threads-positive-worker.ts", import.meta.url)),
   "runtime-page.js": fileURLToPath(new URL("./c-threads-runtime-browser.ts", import.meta.url)),
-  "fs-worker.js": fileURLToPath(new URL("../browser/fs-worker.ts", import.meta.url)),
+  ...runtimeHostSources,
   "preview1-worker.js": fileURLToPath(new URL("../browser/preview1-worker.ts", import.meta.url)),
   "thread-service.js": fileURLToPath(new URL("../thread/service-worker.ts", import.meta.url)),
   "thread-guest.js": fileURLToPath(new URL("./c-threads-runtime-guest.ts", import.meta.url)),
-  "process-owner-worker.js": fileURLToPath(
-    new URL("../browser/process-owner-worker.ts", import.meta.url),
-  ),
 };
 export const cThreadSafariRunner = fileURLToPath(
   new URL("./c-threads-safari-runner.ts", import.meta.url),
