@@ -4,6 +4,7 @@ import type { OwnerRoots } from "../browser/process-broker/owner-roots.js";
 import { ProcessOwnerHost } from "../browser/process-broker/process-owner.js";
 import type { SpawnedFilesystem } from "../browser/process-broker/contracts.js";
 import { DescriptorTable } from "../core/descriptors.js";
+import { bytes } from "../memory/reservations.js";
 import { commandTransferBytes } from "../proc/command-transfer.js";
 import { directoryAdmissionVersion } from "../proc/directory.js";
 import { ProcessIdentityAllocator } from "../proc/identity.js";
@@ -18,6 +19,7 @@ import {
   WorkerProcessClient,
   workerProcessState,
 } from "../proc/worker-client.js";
+import { collectGarbage } from "./collect-garbage.js";
 import { testReservations } from "./fixtures/shared-memory-platform.js";
 import {
   emptyModule as executable,
@@ -539,11 +541,12 @@ for (const end of ["disposal", "fault"] as const) {
     const stop = spyOn(worker, "terminate").mockImplementation(() => {
       throw new Error("owner still running");
     });
-    const released: SharedArrayBuffer[] = [];
+    const reservations = testReservations();
     const host = new ProcessOwnerHost({
       worker: () => worker,
-      allocate: (length) => new SharedArrayBuffer(length),
-      release: (lane) => void released.push(lane),
+      allocate: (length) =>
+        reservations.buffer("control", { kind: "fixed-buffer", length: bytes(length) }),
+      release: (lane) => reservations.release("control", lane),
       launch() {},
       fault() {},
     });
@@ -551,8 +554,11 @@ for (const end of ["disposal", "fault"] as const) {
     root.data = { pipeRegistry: new PipePublicationRegistry().handle() };
     const filesystem = createTestVfsIdentity();
     const key = host.registerRoot(root, filesystem);
-    const guest = host.registerImage(key, root, filesystem, true);
-    const member = host.registerImage(key, root, filesystem, true);
+    const guest = host.registerImage(key, root, filesystem, true).key;
+    const member = host.registerImage(key, root, filesystem, true).key;
+    const charged = reservations.snapshot().reservedBytes;
+    const laneBytes = (charged - host.fault.byteLength) / 2;
+    expect(laneBytes).toBeGreaterThan(0);
     const lanes = Reflect.get(host, "guestLanes") as Map<number, unknown>;
     try {
       const ready = Promise.withResolvers<void>();
@@ -563,15 +569,16 @@ for (const end of ["disposal", "fault"] as const) {
       await settles(ready.promise, "owner received the lanes");
       if (end === "fault") host.terminate();
       else host.dispose();
-      host.imageStopped(guest.key, true);
-      host.imageStopped(member.key, false);
-      expect(lanes.has(guest.key)).toBe(true);
-      expect(lanes.has(member.key)).toBe(true);
-      expect(released).toEqual([]);
+      host.imageStopped(guest, true);
+      host.imageStopped(member, false);
+      await collectGarbage();
+      expect(lanes.has(guest)).toBe(true);
+      expect(lanes.has(member)).toBe(true);
+      expect(reservations.snapshot().reservedBytes).toBe(charged);
       stop.mockImplementation(realStop);
       host.dispose();
       expect(lanes.size).toBe(0);
-      expect(released).toEqual([guest.channel.lane]);
+      expect(reservations.snapshot().reservedBytes).toBe(charged - laneBytes);
     } finally {
       stop.mockRestore();
       realStop();
