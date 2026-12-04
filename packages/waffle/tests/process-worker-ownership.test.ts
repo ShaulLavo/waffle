@@ -238,7 +238,7 @@ async function fixture(
     discard: (token) => codec.discard(token),
   });
   cleanups.push(() => owner.dispose());
-  await owner.ready();
+  const channel = await owner.ready();
   const client = (value: WorkerProcessTransport) => {
     const descriptors = new DescriptorTable();
     cleanups.push(() => descriptors.dispose());
@@ -252,7 +252,7 @@ async function fixture(
       revokeProcess(pid) {
         revoked.push(pid);
       },
-      processOwner: owner.channel(value),
+      processOwner: channel(value),
     });
   };
   const root = client(transport);
@@ -268,6 +268,8 @@ async function fixture(
     codec,
     revoked,
     owner,
+    /** Registers a guest image with the threaded owner. */
+    channel,
     /** Settle every committed spawn on the page, then hand the guests' notices to the broker. */
     async flush() {
       await owner.settle();
@@ -889,7 +891,7 @@ test("an admitted independent child survives its parent's exit before lazy activ
 test("replayed and unpublished owner requests claim nothing and cannot replace the first child", async () => {
   const f = await fixture();
   const { fd, counts } = f.source(f.root.options.descriptors);
-  const channel = f.owner.channel(f.transport);
+  const channel = f.channel(f.transport);
   const sent: unknown[] = [];
   const client = new WorkerProcessClient({
     ...f.root.options,

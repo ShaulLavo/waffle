@@ -346,13 +346,13 @@ test("broker admission failures reach a blocked guest through shared storage wit
   // The owner runs on its own thread so the guest keeps its blocking spawn.
   const owner = createOwnerHarness({ broker, root, thread: true });
   try {
-    await owner.ready();
+    const channel = await owner.ready();
     const parent = new WorkerProcessClient({
       transport: root,
       descriptors,
       codec,
       postMessage() {},
-      processOwner: owner.channel(root),
+      processOwner: channel(root),
     });
     const memory = new WebAssembly.Memory({ initial: 1 });
     const abi = new ProcessABI({

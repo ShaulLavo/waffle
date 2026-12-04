@@ -45,11 +45,11 @@ async function ownerSpawns(transport = createWorkerProcessTransport()) {
   const runtimeProcess = standaloneRuntimeProcess(transport);
   const owner = createOwnerCommits(runtimeProcess, { thread: true });
   owners.push(owner);
-  await owner.ready();
+  const channel = await owner.ready();
   return {
     runtimeProcess,
     // The harness channel's port is a real MessagePort.
-    processOwner: owner.channel(runtimeProcess) as ProcessOwnerChannel,
+    processOwner: channel(runtimeProcess) as ProcessOwnerChannel,
     async spawned() {
       await owner.settle();
       const payloads = Array.from(owner.payloads.values());

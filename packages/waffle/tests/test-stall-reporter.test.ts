@@ -1,5 +1,6 @@
 import { afterEach, expect, test } from "bun:test";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -216,19 +217,23 @@ test.skipIf(!linux)(
   60_000,
 );
 
-test.skipIf(!linux)(
-  "a progress file that cannot be read stops the run and retires all of it",
-  async () => {
-    const reported = start("stall-hang.fixture.ts", "300");
-    await until(() => existsSync(reported.ready), "the test to block");
-    const [progress] = readdirSync(reported.temp).filter((name) =>
-      name.startsWith("waffle-test-progress-"),
-    );
-    rmSync(join(reported.temp, progress!, "marks"));
-    expect(await reported.run.exited).toBe(1);
-    expect(await reported.output()).toContain("[test-stall] cannot read the progress marks");
-    expect(reported.marked()).toEqual([]);
-    expect(readdirSync(reported.temp)).toEqual([]);
-  },
-  60_000,
-);
+for (const [loss, lose] of [
+  ["deleted", (marks: string) => rmSync(marks)],
+  ["unreadable", (marks: string) => chmodSync(marks, 0o000)],
+] as const)
+  test.skipIf(!linux)(
+    `a progress file that is ${loss} stops the run and retires all of it`,
+    async () => {
+      const reported = start("stall-hang.fixture.ts", "300");
+      await until(() => existsSync(reported.ready), "the test to block");
+      const [progress] = readdirSync(reported.temp).filter((name) =>
+        name.startsWith("waffle-test-progress-"),
+      );
+      lose(join(reported.temp, progress!, "marks"));
+      expect(await reported.run.exited).toBe(1);
+      expect(await reported.output()).toContain("[test-stall] cannot read the progress marks");
+      expect(reported.marked()).toEqual([]);
+      expect(readdirSync(reported.temp)).toEqual([]);
+    },
+    60_000,
+  );

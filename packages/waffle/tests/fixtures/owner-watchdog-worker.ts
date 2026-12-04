@@ -119,10 +119,12 @@ async function fire(watch: Watch, lane: Lane, now: number): Promise<void> {
   // The verdict and the owner's completion exclude each other on the lane word: cancelling the
   // exact request fails once the owner finished it, and the owner completes only its claim.
   const cancelled = (seen & ~0xffn) | BigInt(CANCELLED);
-  if (Atomics.compareExchange(lane.state, 0, seen, cancelled) !== seen) {
-    // The owner answered the request during the probe.
+  const found = Atomics.compareExchange(lane.state, 0, seen, cancelled);
+  if (found !== seen) {
     watch.firing = false;
-    spare(watch, lane, seen);
+    // Acknowledge only the owner's answer to this request, never a cancellation or a new one.
+    const answered = (seen & ~0xffn) | BigInt(DONE);
+    if (found === answered) spare(watch, lane, found);
     return;
   }
   const progress = watch.progress;

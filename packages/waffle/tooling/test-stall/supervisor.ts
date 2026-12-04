@@ -16,7 +16,16 @@
  * exits 1 as well. A SIGTERM or SIGINT stops the run and exits 143 or
  * 130, whatever else happened. Otherwise it exits with `bun test`'s code.
  */
-import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  closeSync,
+  fstatSync,
+  mkdtempSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { CommandCleanupError, startOwned, type OwnedCommand } from "../../scripts/owned-command.ts";
@@ -96,10 +105,18 @@ function launch(): OwnedCommand {
   }
 }
 
-/** The progress file's size; a file that cannot be read fails the run, which then stops. */
+/**
+ * The progress file's size, read through a descriptor opened for reading, so a file this
+ * supervisor can no longer read (gone, or its permissions changed) fails the run, which stops.
+ */
 function marksSize(): number | undefined {
   try {
-    return statSync(progress).size;
+    const marks = openSync(progress, "r");
+    try {
+      return fstatSync(marks).size;
+    } finally {
+      closeSync(marks);
+    }
   } catch (error) {
     console.error(
       `[test-stall] cannot read the progress marks, stopping the test run: ${String(error)}`,

@@ -47,11 +47,10 @@ async function untilSpared(owner: OwnerHarness, request: number): Promise<void> 
   expect(owner.spared()).toBe(request);
 }
 
-/** A threaded harness whose owner thread started, as every threaded call site awaits. */
-async function started(...args: Parameters<typeof createOwnerCommits>): Promise<OwnerHarness> {
+/** A threaded harness whose owner thread started, with the channels its start grants. */
+async function started(...args: Parameters<typeof createOwnerCommits>) {
   const owner = createOwnerCommits(...args);
-  await owner.ready();
-  return owner;
+  return { owner, channel: await owner.ready() };
 }
 
 function parentClient(root: WorkerProcessTransport, processOwner: WorkerProcessOwner) {
@@ -66,8 +65,8 @@ function parentClient(root: WorkerProcessTransport, processOwner: WorkerProcessO
 
 test("a blocking spawn the owner never receives fails with the watchdog's record", async () => {
   const root = createWorkerProcessTransport({ pid: 1, job: 1, capacity: 3 });
-  const owner = await started(root, { thread: true, hangCap: HANG_CAP });
-  const channel = owner.channel(root);
+  const { owner, channel: open } = await started(root, { thread: true, hangCap: HANG_CAP });
+  const channel = open(root);
   // The request goes to a port nobody reads, as if the owner never received it.
   const lost = new MessageChannel();
   const parent = parentClient(root, { ...channel, port: lost.port1 });
@@ -92,8 +91,8 @@ test("a blocking spawn the owner never receives fails with the watchdog's record
 
 test("the watchdog leaves an answered spawn alone after the cap passes", async () => {
   const root = createWorkerProcessTransport({ pid: 1, job: 1, capacity: 3 });
-  const owner = await started(root, { thread: true, hangCap: HANG_CAP });
-  const channel = owner.channel(root);
+  const { owner, channel: open } = await started(root, { thread: true, hangCap: HANG_CAP });
+  const channel = open(root);
   // An idle lane, two watchdog polls past the cap, is never acknowledged: a stale verdict
   // must not stand in for the request's own.
   await Bun.sleep(HANG_CAP + 2500);
@@ -111,12 +110,12 @@ test("a spawn the owner finishes while the watchdog probes it is never faulted",
   const root = createWorkerProcessTransport({ pid: 1, job: 1, capacity: 3 });
   // The owner holds the claimed spawn until the watchdog probes, then finishes it before it
   // answers: the watchdog decides after the guest already read the child's pid.
-  const owner = await started(root, {
+  const { owner, channel: open } = await started(root, {
     thread: true,
     hangCap: HANG_CAP,
     holdUntilProbe: true,
   });
-  const channel = owner.channel(root);
+  const channel = open(root);
   const parent = parentClient(root, channel);
   const pid = parent.spawn(1, fixtureSpawnRequest());
   expect(pid).toBeGreaterThan(0);
@@ -133,9 +132,9 @@ test("an error that escapes the owner thread fails the harness's teardown with i
   const identity = root.identity;
   // The owner reads a malformed identity buffer; the guest's own transport stays valid.
   root.identity = new SharedArrayBuffer(4);
-  const owner = await started(root, { thread: true });
+  const { owner, channel: open } = await started(root, { thread: true });
   root.identity = identity;
-  const parent = parentClient(root, owner.channel(root));
+  const parent = parentClient(root, open(root));
   let failure: unknown;
   try {
     parent.spawn(1, fixtureSpawnRequest());
@@ -184,12 +183,11 @@ test("a claimed request cancelled before the owner completes it never reads as f
 
 const failing = new URL("./fixtures/owner-harness-failing.ts", import.meta.url);
 
-test("an owner service that fails to load fails the start and every channel with its error", async () => {
+test("an owner service that fails to load fails the start with its error", async () => {
   const root = createWorkerProcessTransport({ pid: 1, job: 1, capacity: 3 });
   const owner = createOwnerCommits(root, { thread: true, ownerModule: failing });
   // Before any guest could block on the owner: the start failure, not a hang.
   await expect(owner.ready()).rejects.toThrow("named owner start failure");
-  expect(() => owner.channel(root)).toThrow("named owner start failure");
   expect(() => owner.dispose()).toThrow("named owner start failure");
 }, 90_000);
 
@@ -197,7 +195,6 @@ test("an owner Worker that fails before its watch setup rejects its start with t
   const root = createWorkerProcessTransport({ pid: 1, job: 1, capacity: 3 });
   const owner = createOwnerCommits(root, { thread: true, ownerWorker: failing });
   await expect(owner.ready()).rejects.toThrow("named owner start failure");
-  expect(() => owner.channel(root)).toThrow("named owner start failure");
   expect(() => owner.dispose()).toThrow("named owner start failure");
 }, 90_000);
 
@@ -205,19 +202,23 @@ test("a channel before the owner thread started refuses at once, and the start s
   const root = createWorkerProcessTransport({ pid: 1, job: 1, capacity: 3 });
   const owner = createOwnerCommits(root, { thread: true, ownerWorker: failing });
   // Blocking here would keep this thread from receiving the Worker's error event.
-  expect(() => owner.channel(root)).toThrow("await the owner harness's ready()");
+  expect(() => owner.channel(root)).toThrow("a threaded owner's channels come from its ready()");
   await expect(owner.ready()).rejects.toThrow("named owner start failure");
   expect(() => owner.dispose()).toThrow("named owner start failure");
 }, 90_000);
 
-test("a channel refuses until this thread awaited the start, even once the owner thread is ready", async () => {
+test("only the start's own result opens a channel, even once the owner thread is ready", async () => {
   const root = createWorkerProcessTransport({ pid: 1, job: 1, capacity: 3 });
   const owner = createOwnerCommits(root, { thread: true });
   // The owner thread answers an echo only after its service started and signalled READY.
   await owner.settle();
-  expect(() => owner.channel(root)).toThrow("await the owner harness's ready()");
-  await owner.ready();
-  expect(owner.channel(root).lane).toBeInstanceOf(SharedArrayBuffer);
+  expect(() => owner.channel(root)).toThrow();
+  // A start nobody awaits opens nothing, however long it has been done.
+  void owner.ready();
+  await owner.settle();
+  expect(() => owner.channel(root)).toThrow();
+  const channel = await owner.ready();
+  expect(channel(root).lane).toBeInstanceOf(SharedArrayBuffer);
   owner.dispose();
 }, 90_000);
 
@@ -255,6 +256,55 @@ test("a lane registered after the watchdog faulted the harness wakes its directo
     const capped = Date.now() + SETTLE_MS;
     while (Atomics.load(wake, 0) === before && Date.now() < capped) await Bun.sleep(20);
     expect(Atomics.load(wake, 0)).not.toBe(before);
+  } finally {
+    watchdog.terminate();
+    probe.port2.close();
+  }
+}, 30_000);
+
+test("a request cancelled while the watchdog probes the owner is never acknowledged as answered", async () => {
+  const watchdog = new Worker(new URL("./fixtures/owner-watchdog-worker.ts", import.meta.url), {
+    type: "module",
+  });
+  const probe = new MessageChannel();
+  const progress = new SharedArrayBuffer(4 * (Object.keys(OWNER_PROGRESS).length + 1));
+  const cells = new Int32Array(progress);
+  const buffer = allocateOwnerLane((length) => new SharedArrayBuffer(length));
+  const state = new BigInt64Array(buffer, 0, 1);
+  const id = new OwnerRequestLane(buffer).publish();
+  const probed = Promise.withResolvers<void>();
+  // The owner's side of the probe: the request is cancelled, never answered, then it replies.
+  probe.port2.onmessage = () => {
+    const pending = (BigInt(id) << 8n) | 1n;
+    Atomics.compareExchange(state, 0, pending, (BigInt(id) << 8n) | 4n);
+    Atomics.add(cells, OWNER_PROGRESS.PROBES, 1);
+    probe.port2.postMessage("alive");
+    probed.resolve();
+  };
+  const watch: OwnerWatchMessage = {
+    type: "watch",
+    id: 1,
+    deadline: HANG_CAP,
+    fault: new SharedArrayBuffer(4),
+    progress,
+    record: new SharedArrayBuffer(64),
+    probe: probe.port1,
+  };
+  const registration: OwnerWatchMessage = {
+    type: "lane",
+    id: 1,
+    lane: buffer,
+    directory: createWorkerProcessTransport({ pid: 1, job: 1 }).directory,
+    label: "cancelled image",
+  };
+  try {
+    watchdog.postMessage(watch, [probe.port1]);
+    watchdog.postMessage(registration);
+    await probed.promise;
+    // Two watchdog polls after the verdict lost to the cancellation: nothing was acknowledged.
+    await Bun.sleep(2500);
+    expect(Atomics.load(cells, OWNER_PROGRESS.SPARED)).toBe(0);
+    expect(Atomics.load(state, 0)).toBe((BigInt(id) << 8n) | 4n);
   } finally {
     watchdog.terminate();
     probe.port2.close();
@@ -306,11 +356,11 @@ test("the watchdog's fault reaches every guest of the harness, in every director
   const first = createWorkerProcessTransport({ pid: 1, job: 1, capacity: 3 });
   const second = createWorkerProcessTransport({ pid: 1, job: 1, capacity: 3 });
   expect(second.directory).not.toBe(first.directory);
-  const owner = await started(first, { thread: true, hangCap: HANG_CAP });
+  const { owner, channel: open } = await started(first, { thread: true, hangCap: HANG_CAP });
   // Both requests go to ports nobody reads. The blocked guest's lane is registered first, so
   // the watchdog's verdict names it; the parked async guest lives in the other directory.
-  const blockedChannel = owner.channel(first);
-  const parkedChannel = owner.channel(second);
+  const blockedChannel = open(first);
+  const parkedChannel = open(second);
   const lost = new MessageChannel();
   const blocked = parentClient(first, { ...blockedChannel, port: lost.port1 });
   const parked = parentClient(second, { ...parkedChannel, port: lost.port2 });

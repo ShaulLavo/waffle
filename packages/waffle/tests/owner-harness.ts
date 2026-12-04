@@ -36,8 +36,9 @@ export interface OwnerHarnessOptions {
   readonly discard?: (token: unknown) => void;
   /**
    * Run the owner on its own Worker thread, so a guest client on this thread can use the
-   * blocking `spawn`; `settle` then waits for every launch it already committed. Await `ready()`
-   * before the first `channel()`. Barrier and kernel options need the in-process owner.
+   * blocking `spawn`; `settle` then waits for every launch it already committed. Its channels
+   * come only from the function `ready()` resolves to. Barrier and kernel options need the
+   * in-process owner.
    */
   readonly thread?: boolean;
   /**
@@ -148,9 +149,7 @@ export function createOwnerHarness(options: OwnerHarnessOptions) {
   });
 
   /** Register `transport` as a guest image; the result goes into its client's options. */
-  function channel(transport: WorkerProcessTransport): WorkerProcessOwner {
-    // A guest may block on the owner only once its thread started; a failed start throws here.
-    owner.watch?.requireStarted();
+  function openChannel(transport: WorkerProcessTransport): WorkerProcessOwner {
     const lane = allocateOwnerLane((length) => new SharedArrayBuffer(length));
     const { port1, port2 } = new MessageChannel();
     ports.push(port1, port2);
@@ -185,7 +184,14 @@ export function createOwnerHarness(options: OwnerHarnessOptions) {
     payloads,
     errors,
     fault,
-    channel,
+    /**
+     * Register `transport` with the in-process owner. A threaded owner's channels come from
+     * `ready()`: a guest may block on that owner only once its thread started.
+     */
+    channel(transport: WorkerProcessTransport): WorkerProcessOwner {
+      if (owner.watch) throw new Error("a threaded owner's channels come from its ready()");
+      return openChannel(transport);
+    },
     /** Retire `owner`'s image, as the page does when its process is revoked. */
     retire(owner: WorkerProcessOwner) {
       send({ type: "retire-image", key: keys.get(owner)! });
@@ -238,12 +244,14 @@ export function createOwnerHarness(options: OwnerHarnessOptions) {
       return owner.watch?.record();
     },
     /**
-     * Resolves once a threaded owner's thread started; rejects with its start failure. A
-     * threaded harness needs it before its first `channel()`: only a thread that is not blocked
-     * receives the owner Worker's error event.
+     * Resolves, once the owner thread started, to the function that registers a guest image
+     * and returns its channel; rejects with the start failure. The wait is asynchronous because
+     * only a thread that is not blocked receives the owner Worker's error event, and the
+     * channel comes only from here, so a start nobody awaited opens nothing.
      */
-    ready(): Promise<void> {
-      return owner.watch?.started(OWNER_START_CAP_MS) ?? Promise.resolve();
+    async ready(): Promise<(transport: WorkerProcessTransport) => WorkerProcessOwner> {
+      await owner.watch?.started(OWNER_START_CAP_MS);
+      return openChannel;
     },
     /** The last request the watchdog judged past the cap and left alone as answered; 0 if none. */
     spared(): number {

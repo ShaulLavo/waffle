@@ -138,7 +138,7 @@ async function spawn(fds: { child: number; parent: number }[]) {
   // The owner runs on its own thread: the guest's ProcessABI spawn blocks this one.
   const owner = createOwnerCommits(parent, { thread: true });
   owners.push(owner);
-  await owner.ready();
+  const channel = await owner.ready();
   let child = 0;
   await launch(
     parent,
@@ -156,7 +156,7 @@ async function spawn(fds: { child: number; parent: number }[]) {
       },
     },
     // The harness channel's port is a real MessagePort.
-    owner.channel(parent) as ProcessOwnerChannel,
+    channel(parent) as ProcessOwnerChannel,
   );
   await owner.settle();
   const transport = owner.transport(child);
