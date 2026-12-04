@@ -34,6 +34,7 @@ export type HostCase = HostWorkerObservation & {
   setTimeout(timeoutMs: number): void;
   script(source: string): Promise<unknown>;
   task(source: string): Promise<void>;
+  /** Return the logical workspace name after its IndexedDB allocation is acknowledged. */
   allocateDatabase(prefix: string): Promise<string>;
   sleep(ms: number): Promise<void>;
 };

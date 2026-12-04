@@ -7,8 +7,7 @@ import {
 } from "@waffle-os/runtime/testing/page-runner";
 import { PlaywrightDriver } from "@waffle-os/runtime/testing/page-runner/playwright";
 import { record } from "../../testing/page-runner/protocol.js";
-/** The kernel Worker stores workspace `<name>` in database `waffle-diskfs-<name>`. */
-const ownedPrefix = "waffle-diskfs-host-storage";
+const ownedPrefix = "host-storage";
 
 export const hostStorageControlModes = [
   "pass",
@@ -154,6 +153,7 @@ async function drive(host: HostCase, mode: string, evidence: ControlEvidence): P
   const reused = await host.allocateDatabase(ownedPrefix);
   check(reused === name, "Allocation changed exact name");
   await host.task(`await window.__storageControl.exercise(${JSON.stringify(reused)});`);
+  const databaseName = `waffle-diskfs-${name}`;
   const actual = await host.script(
     "const s=window.__storageControl; return {constructors:s.constructors,workers:s.workers,opens:s.opens,attempts:s.attempts};",
   );
@@ -165,7 +165,7 @@ async function drive(host: HostCase, mode: string, evidence: ControlEvidence): P
     record(actual) &&
       Array.isArray(actual.opens) &&
       actual.opens.length >= 2 &&
-      actual.opens.every((entry) => entry === name),
+      actual.opens.every((entry) => entry === databaseName),
     "Actual worker open not observed",
   );
   if (mode === "recovered")
@@ -219,7 +219,7 @@ class StorageDriver extends PlaywrightDriver {
   }
 }
 export async function hostStorageControl(
-  engine: "chromium" | "webkit",
+  engine: "chromium" | "firefox" | "webkit",
   mode: string,
   root: string,
 ): Promise<void> {

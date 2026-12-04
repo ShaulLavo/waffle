@@ -40,9 +40,41 @@ and removal backend.
 | `import(stream, { name })` | Builds a new workspace from a `WAFDA001` archive and adds it to the catalog only once it is done. |
 
 `requestTakeover` resolves `{ status: "released", lastCommit }` when the holder let go, or
-`{ status: "busy", reason }` with `reason` `"unresponsive"` or `"flush-failed"`. It returns with the
+`{ status: "busy", reason }` with `reason` `"unresponsive"`, `"flush-failed"` or `"declined"`. It returns with the
 lease free; call `open` to take it. `remove` needs the optional removal backend and fails with
 `ENOTSUP` without one. An interrupted removal finishes on the next attempt.
+
+## Consenting to a takeover
+
+An owner can ask to be consulted before it loses its workspace. Pass `onReleaseRequest` in
+`workspaceOwnership` (for a runtime) or in the `open` options (for a session). When another owner
+calls `requestTakeover`, Waffle calls it while every disk is still open, so the owner can save
+what it needs, for example unsaved drafts, before anything closes. It answers `"release"` to let
+the workspace go or `"decline"` to keep it. A throw, a rejection, or no answer within
+`releaseTimeoutMs` (default 1,000 ms) declines too, and aborts the request's `signal`. A declined
+takeover leaves the owner running and returns `{ status: "busy", reason: "declined" }`; the next
+request asks again. Without a handler, a takeover releases at once. Give `requestTakeover` a
+`timeoutMs` longer than the owner's `releaseTimeoutMs` plus its final flush.
+
+Requests that arrive while the owner is deciding join that decision, so the handler runs once per
+round. A runtime gives up all its workspaces together, so its handler is called once for each
+mounted workspace, in mount order, and one decline keeps them all. From the moment a request
+arrives until the round ends, new mounts fail `EBUSY` without waiting for any workspace; a mount
+already attaching finishes first and is asked about too. `releaseTimeoutMs` covers the whole
+round, and a `"release"` that arrives after it declines. A page
+that only gets the request after that deadline, for example a background tab waking up, declines
+without calling the handler. A runtime whose `ready()` has not resolved is not asked: the takeover
+cancels its startup, commits and releases what it had mounted, and only then fails `ready()`.
+
+```ts
+const runtime = createRuntime({
+  mounts: [{ at: "/", type: "diskfs", workspace: id }],
+  workspaceOwnership: {
+    releaseTimeoutMs: 2_000,
+    onReleaseRequest: async () => ((await saveDraftsToRecovery()) ? "release" : "decline"),
+  },
+});
+```
 
 ## Open elsewhere
 
