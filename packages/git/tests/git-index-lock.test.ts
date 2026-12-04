@@ -392,6 +392,42 @@ test("a stash push whose index restore fails leaves no lock or temporary file be
   }
 });
 
+/**
+ * `stash push` smudges the paths it saved after the snapshot, even when saving fails. That write
+ * runs under the command's one lock like every other, and the lock goes only after it.
+ */
+test("stash push smudges the saved paths while it still holds the index lock", async () => {
+  for (const failSave of [false, true]) {
+    const root = fixture();
+    try {
+      rmSync(join(root, ".git/index.lock"));
+      const { rename, writeFile } = nodeGitFilesystem.promises;
+      const writes: boolean[] = [];
+      let failed = false;
+      const recording = async (from: string, to: string) => {
+        await rename(from, to);
+        if (to === `${root}/.git/index`) writes.push(existsSync(`${root}/.git/index.lock`));
+      };
+      const failing: GitFilesystem["promises"]["writeFile"] = async (path, data, options) => {
+        if (!failSave || !path.endsWith("/.git/refs/stash")) return writeFile(path, data, options);
+        failed = true;
+        throw Object.assign(new Error(`EIO: ${path}`), { code: "EIO" });
+      };
+      const fs = wrapped({ rename: recording, writeFile: failing });
+      const result = await waffle(root, ["stash", "push"], fs);
+      assert.equal(result.status === 0, !failSave, result.stderr);
+      assert.equal(failed, failSave);
+      assert.ok(writes.length > 0);
+      assert.ok(writes.every(Boolean), `index writes with the lock held: ${writes}`);
+      assert.equal(existsSync(join(root, ".git/index.lock")), false);
+      // The smudged entry records size 0, so the next reader hashes `f`.
+      assert.match(native(root, ["ls-files", "--debug", "f"]), /size: 0\t/u);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+});
+
 test("add takes the lock beside the index a .git file names", async () => {
   const scratch = mkdtempSync(join(tmpdir(), "waffle-git-lock-"));
   try {

@@ -95,3 +95,21 @@ async function createLock(context: GitContext, lock: string) {
     );
   }
 }
+
+/**
+ * Record size 0 for `paths` in the index, as native Git smudges an entry it cannot vouch for:
+ * the next reader compares those files by content instead of trusting their stats.
+ */
+export async function smudgeEntries(
+  context: GitContext,
+  paths: ReadonlySet<string>,
+) {
+  if (!paths.size) return;
+  await GitIndexManager.acquire(
+    { fs: new FileSystem(context.fs), gitdir: await indexGitdir(context), cache: context.cache },
+    (index) => {
+      for (const entry of index.entriesFlat) if (paths.has(entry.path)) entry.size = 0;
+      index._dirty = true;
+    },
+  );
+}
