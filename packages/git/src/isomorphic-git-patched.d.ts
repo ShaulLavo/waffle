@@ -34,14 +34,15 @@ declare module "isomorphic-git" {
     ref: string,
   ): Promise<string | undefined>;
   /**
-   * The sorted object IDs a pack index lists, read through the command's pack index cache, or
-   * undefined for an index native `load_idx` refuses. A version 1 index is refused with an error.
+   * The sorted object IDs a pack index lists, read through the command's pack index cache; null
+   * for an index without a regular pack beside it, which native never registers, and undefined
+   * for one native `load_idx` refuses. A version 1 index is refused with an error.
    */
   export function packIndexObjects(
     fs: GitFilesystem,
     cache: object,
     filename: string,
-  ): Promise<readonly string[] | undefined>;
+  ): Promise<readonly string[] | null | undefined>;
   /** Upstream's config reader and writer, which the core entry already bundles. */
   export const GitConfigManager: typeof ConfigManager;
   /**

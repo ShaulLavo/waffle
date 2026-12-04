@@ -987,12 +987,90 @@ const VARIABLE_LINE_REGEX = /^([A-Za-z][A-Za-z0-9-]*)(?:[ \\t]*=(.*))?$/s;`,
   {
     // The section header's comment used `.`, which stops at U+2028 and U+2029, so a header
     // such as `[checkout] # a<U+2028>b` was not a header and its variables joined the section
-    // above. Native `get_base_var` reads a header and ignores the rest of the line.
+    // above. Native `get_base_var` ends a header at its `]`, and `parse_source` then reads the
+    // rest of the line: nothing, a comment, or one variable, as in `[remote "origin"] fetch = x`.
+    // Upstream refused such a line as a header, so the variable was lost and the ones below it
+    // joined the section above.
     pristine: `const SECTION_LINE_REGEX =
   /^\\[([A-Za-z0-9-.]+)(?:[ \\t]+"((?:[^"\\\\]|\\\\.)*)")?\\][ \\t]*(?:[#;].*)?$/;`,
-    patched: `// Waffle: a comment runs to the end of the line, U+2028 and U+2029 included, as in native Git.
+    patched: `// Waffle: the header ends at \`]\`; the rest of the line, U+2028 and U+2029 included, follows.
 const SECTION_LINE_REGEX =
-  /^\\[([A-Za-z0-9-.]+)(?:[ \\t]+"((?:[^"\\\\]|\\\\.)*)")?\\][ \\t]*(?:[#;].*)?$/s;`,
+  /^\\[([A-Za-z0-9-.]+)(?:[ \\t]+"((?:[^"\\\\]|\\\\.)*)")?\\][ \\t]*(.*)$/s;`,
+  },
+  {
+    pristine: `    const [section, subsection] = matches.slice(1);
+    // Like canonical git, drop the backslash of an escaped character
+    return [section, subsection && subsection.replace(/\\\\(.)/g, '$1')]`,
+    patched: `    const [section, subsection, rest] = matches.slice(1);
+    // Waffle: after the header, a comment or one variable, as native parse_source reads it.
+    const ends = /^(?:[#;]|$)/.test(rest);
+    const variable = ends ? null : extractVariableLine(rest);
+    if (!ends && variable === null) return null
+    // Like canonical git, drop the backslash of an escaped character
+    return [section, subsection && subsection.replace(/\\\\(.)/g, '$1'), variable]`,
+  },
+  {
+    pristine: `          if (isSection) {
+            ;[section, subsection] = extractedSection;
+          } else {`,
+    patched: `          if (isSection) {
+            ;[section, subsection] = extractedSection;
+            // Waffle: a variable on the header's line belongs to that section.
+            if (extractedSection[2]) [name, value] = extractedSection[2];
+          } else {`,
+  },
+  {
+    // A header line that also holds a variable is one entry, so writing that variable keeps the
+    // header, removing it leaves the header, and a new variable in its section goes below it.
+    pristine: `      if (configIndex !== -1) {
+        this.parsedConfig.splice(configIndex, 1);
+      }`,
+    patched: `      if (configIndex !== -1) {
+        // Waffle: a header line keeps its header when its variable goes.
+        const config = this.parsedConfig[configIndex];
+        if (config.isSection) {
+          this.parsedConfig[configIndex] = Object.assign({}, config, {
+            name: null,
+            value: null,
+            path: sectionPath,
+            modified: true,
+          });
+        } else {
+          this.parsedConfig.splice(configIndex, 1);
+        }
+      }`,
+  },
+  {
+    pristine: `        const sectionIndex = this.parsedConfig.findIndex(
+          config => config.path === sectionPath
+        );`,
+    patched: `        // Waffle: a header line, whether or not it also holds a variable.
+        const sectionIndex = this.parsedConfig.findIndex(
+          config =>
+            config.isSection &&
+            getPath(config.section, config.subsection, null) === sectionPath
+        );`,
+  },
+  {
+    pristine: `      .map(({ line, section, subsection, name, value, modified = false }) => {
+        if (!modified) {
+          return line
+        }
+        if (name != null && value != null) {
+          return \`\\t\${name} = \${serializeValue(value)}\`
+        }`,
+    patched: `      .map(({ line, isSection, section, subsection, name, value, modified = false }) => {
+        if (!modified) {
+          return line
+        }
+        // Waffle: a header line that also held a variable keeps its header.
+        if (isSection && name != null && value != null) {
+          const header = subsection != null ? \`[\${section} "\${subsection}"]\` : \`[\${section}]\`;
+          return \`\${header}\\n\\t\${name} = \${serializeValue(value)}\`
+        }
+        if (name != null && value != null) {
+          return \`\\t\${name} = \${serializeValue(value)}\`
+        }`,
   },
   {
     // The value parser dropped a form feed or vertical tab outside quotes as whitespace, so
@@ -1159,9 +1237,10 @@ const historyHunks: SourceHunk[] = [
     pristine: `  const idx = await fs.read(filename);
   return GitPackIndex.fromIdx({ idx, getExternalRefDelta })
 }`,
-    patched: `  // Waffle: native add_packed_git takes an index only beside a regular .pack file,
-  // and open_pack_index skips a pack whose index it cannot open, whatever the error.
-  if (!(await isPackFile(fs, filename.replace(/\\.idx$/, '.pack')))) return undefined
+    patched: `  // Waffle: native add_packed_git takes an index only beside a regular .pack file, so
+  // without one there is no pack (null), and open_pack_index skips a pack whose index it
+  // cannot open, whatever the error (undefined).
+  if (!(await isPackFile(fs, filename.replace(/\\.idx$/, '.pack')))) return null
   const idx = await fs.read(filename).catch(() => null);
   // Waffle: native load_idx. A pack whose index fails native's checks is skipped, as native
   // skips it; a valid version 1 index, which upstream cannot parse, is refused rather than
@@ -1201,11 +1280,12 @@ function packIndexVersion(idx) {
   return idx.byteLength >= least && idx.byteLength <= most ? 2 : 0
 }
 
-// Waffle: the sorted object IDs a pack index lists, read through the command's pack index cache,
-// or undefined when native refuses the index.
+// Waffle: the sorted object IDs a pack index lists, read through the command's pack index cache;
+// null when there is no regular pack beside it, so native never registers it, and undefined
+// when native refuses the index of a pack it registered.
 async function packIndexObjects(fs, cache, filename) {
   const p = await readPackIndex({ fs: new FileSystem(fs), cache, filename });
-  return p ? p.hashes : undefined
+  return p ? p.hashes : p
 }`,
   },
   {

@@ -76,12 +76,14 @@ export function gitFilesystem(filesystem: Runtime["filesystem"]): GitFilesystem 
     if (found.kind !== "dir") throw new GitFilesystemError("ENOTDIR", path);
     return found;
   };
+  // Metadata only, as a native stat is: checking a pack or an index entry reads no file bytes.
   const stat = async (path: string): Promise<GitStat> => {
-    const found = await entry(path);
-    const bytes = found.kind === "file" ? await filesystem.readFile(path) : undefined;
+    const found = await filesystem.stat(gitPath(path), { follow: false });
+    if (!found) throw new GitFilesystemError("ENOENT", path);
+    if (found.kind === "symlink") throw new GitFilesystemError("ENOTSUP", path);
     return {
       mode: found.kind === "file" ? 0o100644 : 0o040755,
-      size: bytes?.byteLength ?? 0,
+      size: found.kind === "file" ? found.size : 0,
       ino: found.ino,
       mtimeMs: found.mtime,
       ctimeMs: found.ctime,
