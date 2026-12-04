@@ -11,6 +11,7 @@ struct FrameAllocations;
 thread_local! {
     static COUNTED: Cell<Option<usize>> = const { Cell::new(None) };
     static LIVE: Cell<isize> = const { Cell::new(0) };
+    static LARGEST: Cell<usize> = const { Cell::new(0) };
 }
 
 // SAFETY: every call forwards to the system allocator unchanged; counting touches only a
@@ -40,11 +41,12 @@ unsafe impl GlobalAlloc for FrameAllocations {
 }
 
 fn count(layout: Layout) {
-    if layout.size() < MAX_DATA_BYTES {
-        return;
-    }
     let _ = COUNTED.try_with(|counted| {
         let Some(seen) = counted.get() else { return };
+        LARGEST.set(LARGEST.get().max(layout.size()));
+        if layout.size() < MAX_DATA_BYTES {
+            return;
+        }
         counted.set(Some(seen + 1));
         LIVE.set(LIVE.get() + 1);
     });
@@ -210,13 +212,33 @@ async fn a_download_releases_its_read_buffer_at_the_target_eof() {
         let relay = test_relay();
         let counters = FlowCounters::default();
         let mut client = DownloadClient::default();
+        client.payload.reserve(DOWNLOAD);
         let state = FlowState::new(64 * 1024, 2 * DOWNLOAD as u32);
         let mut pump = Pump::new(&mut client, target, state, &counters, &relay);
+        LIVE.set(0);
+        COUNTED.set(Some(0));
+        // Checked at the step that reports the EOF, before any later poll could release the
+        // buffer instead.
+        let live_at_eof = poll_fn(|cx| {
+            loop {
+                match ready!(pump.poll_step(cx)) {
+                    Step::TargetEof => return Poll::Ready(LIVE.get()),
+                    step => pump.handle(step).unwrap(),
+                }
+            }
+        })
+        .await;
+        COUNTED.set(None);
+
+        // The client dropped every frame, so the read that found the EOF holds the only buffer.
+        assert_eq!(
+            live_at_eof, 0,
+            "frame-sized allocations live at the target EOF"
+        );
+        assert!(pump.pending.is_none());
+        pump.handle(Step::TargetEof).unwrap();
         let finished = |pump: &Pump<'_, DownloadClient>| pump.inbox.state.local_fin;
         poll_fn(|cx| poll_until(&mut pump, cx, finished)).await;
-
-        // The read that found the EOF had a buffer; none is kept after it.
-        assert_eq!(pump.read_buffer.capacity(), 0);
         drop(pump);
         assert!(client.fin);
         assert_eq!(client.payload, sent);
@@ -252,6 +274,34 @@ async fn a_download_out_of_send_credit_releases_its_read_buffer() {
         assert_eq!(live, 0, "frame-sized allocations still live");
         drop(pump);
         assert_eq!(client.payload, sent[..credit]);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_small_send_window_bounds_the_read_buffer() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let sent = download();
+        let (target, _source) = queued_download(&sent).await;
+        let relay = test_relay();
+        let counters = FlowCounters::default();
+        let mut client = DownloadClient::default();
+        client.payload.reserve(DOWNLOAD);
+        // A 16 KiB window: no DATA frame, and so no read buffer, may be larger.
+        let window = 16 * 1024;
+        let state = FlowState::new(64 * 1024, window as u32);
+        let mut pump = Pump::new(&mut client, target, state, &counters, &relay);
+        LARGEST.set(0);
+        COUNTED.set(Some(0));
+        let stalled = |pump: &Pump<'_, DownloadClient>| pump.inbox.state.handed == window as u64;
+        poll_fn(|cx| poll_until(&mut pump, cx, stalled)).await;
+        let largest = LARGEST.get();
+        COUNTED.set(None);
+
+        drop(pump);
+        assert_eq!(client.payload, sent[..window]);
+        assert_eq!(largest, DownloadClient::DATA_PREFIX + window);
     })
     .await
     .unwrap();

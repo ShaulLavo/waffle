@@ -737,8 +737,10 @@ impl<'a, C: Carrier> Pump<'a, C> {
                 }
             }
             // Reclaims the last frame's allocation once the carrier has dropped it; allocates
-            // without zeroing otherwise.
-            self.read_buffer.reserve(C::DATA_PREFIX + MAX_DATA_BYTES);
+            // without zeroing otherwise. No frame exceeds the client's window, so neither does
+            // the buffer.
+            self.read_buffer
+                .reserve(C::DATA_PREFIX + self.frame_capacity());
             self.read_buffer.put_bytes(0, C::DATA_PREFIX);
             let read = self
                 .target
@@ -753,14 +755,16 @@ impl<'a, C: Carrier> Pump<'a, C> {
                     C::seal_data(&mut self.read_buffer);
                     return Poll::Ready(Step::TargetRead(self.read_buffer.split().freeze()));
                 }
-                Err(error) => {
-                    self.read_buffer.clear();
-                    if error.kind() != io::ErrorKind::WouldBlock {
-                        return Poll::Ready(Step::TargetFailed);
-                    }
-                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => self.read_buffer.clear(),
+                Err(_) => return Poll::Ready(Step::TargetFailed),
             }
         }
+    }
+
+    /// The largest DATA payload this stream can send: 64 KiB, or the client's whole send window
+    /// when that is smaller.
+    fn frame_capacity(&self) -> usize {
+        MAX_DATA_BYTES.min(self.inbox.state.send_window as usize)
     }
 
     fn handle(&mut self, step: Step) -> Result<(), End> {
