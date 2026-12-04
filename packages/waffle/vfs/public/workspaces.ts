@@ -20,7 +20,10 @@ import type {
   OperationReceipt,
   WorkspaceId,
   WorkspaceInfo,
+  WorkspaceListing,
   WorkspaceMetadata,
+  WorkspaceReadOptions,
+  WorkspaceReleaseOptions,
   WorkspaceRemovalResult,
   WorkspaceSession,
   WorkspacesApi,
@@ -75,6 +78,11 @@ export interface WorkspaceTakeoverDeps {
 export interface WorkspacesBackendDeps {
   readonly catalog: WorkspaceCatalogStore;
   readonly leaseProvider: VolumeLeaseProvider;
+  /**
+   * The workspaces other owners hold now, read without taking anything. Without it, `list()`
+   * and `inspect()` report every workspace as not open elsewhere.
+   */
+  readonly heldElsewhere?: () => Promise<ReadonlySet<WorkspaceId>>;
   readonly takeover?: WorkspaceTakeoverDeps;
   readonly removalBackend?: TombstoneRemovalBackend;
   readonly restoreMetadata?: (
@@ -86,7 +94,8 @@ export interface WorkspacesBackendDeps {
 
 /**
  * Create the standalone `@waffle-os/runtime/workspaces` API surface (Spec §12).
- * - `list()` and `inspect(id)` are catalog-only and never open disk handles.
+ * - `list()` and `inspect(id)` read the catalog, and who holds each workspace only when asked for
+ *   `liveness`. They never open disk handles or take a lease.
  * - `open(id)` reuses the same engine under the exclusive volume lease and honors `signal`.
  * - `export()` and `import()` dynamically load `../archive/index.js` on demand, release leases
  *   on every failure path, spill paged maps to driver-backed unlinked storage, and clean up
@@ -200,6 +209,9 @@ export function createWorkspacesApi(deps: WorkspacesBackendDeps): WorkspacesApi 
   const cleanupDraftVolume = (draftId: WorkspaceId): Promise<void> =>
     removeDraftVolume(deps, draftId);
 
+  const heldElsewhere = (): Promise<ReadonlySet<WorkspaceId>> =>
+    deps.heldElsewhere?.() ?? Promise.resolve(new Set());
+
   return {
     async create(options: {
       readonly name: string;
@@ -215,14 +227,21 @@ export function createWorkspacesApi(deps: WorkspacesBackendDeps): WorkspacesApi 
       );
     },
 
-    list(): Promise<readonly WorkspaceInfo[]> {
-      return deps.catalog.listRecords();
+    // Lock state is read only when the caller asks, and only once there is a workspace to report
+    // on: a lock query can disturb other pages (Chromium evicts lock holders from the
+    // back/forward cache), so a plain read, an empty catalog and a missing id never ask.
+    async list(options?: WorkspaceReadOptions): Promise<readonly WorkspaceListing[]> {
+      const records = await deps.catalog.listRecords();
+      if (!options?.liveness || records.length === 0) return records;
+      const held = await heldElsewhere();
+      return records.map((info) => ({ ...info, openElsewhere: held.has(info.id) }));
     },
 
-    async inspect(id: WorkspaceId): Promise<WorkspaceInfo> {
+    async inspect(id: WorkspaceId, options?: WorkspaceReadOptions): Promise<WorkspaceListing> {
       const record = await deps.catalog.getRecord(id);
       if (!record) throw new VfsErrnoError(Errno.ENOENT, `Workspace ${id} not found`);
-      return record;
+      if (!options?.liveness) return record;
+      return { ...record, openElsewhere: (await heldElsewhere()).has(id) };
     },
 
     async setMetadata(
@@ -245,7 +264,7 @@ export function createWorkspacesApi(deps: WorkspacesBackendDeps): WorkspacesApi 
 
     async open(
       id: WorkspaceId,
-      options?: {
+      options?: WorkspaceReleaseOptions & {
         readonly writable?: boolean;
         readonly onBusy?: "error" | "wait";
         readonly signal?: AbortSignal;
@@ -275,7 +294,7 @@ export function createWorkspacesApi(deps: WorkspacesBackendDeps): WorkspacesApi 
       options?: { readonly timeoutMs?: number; readonly signal?: AbortSignal },
     ): Promise<
       | { readonly status: "released"; readonly lastCommit: CommitReceipt }
-      | { readonly status: "busy"; readonly reason: "unresponsive" | "flush-failed" }
+      | { readonly status: "busy"; readonly reason: "unresponsive" | "flush-failed" | "declined" }
     > {
       const takeover = deps.takeover;
       if (!takeover) return { status: "busy", reason: "unresponsive" };

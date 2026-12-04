@@ -262,7 +262,7 @@ import { runPageSuite, nativeMain, ownedDatabase, type SuiteAdapter, type Native
 import { isHostedPage, startPage, cleanupStorage, type PageSuite, type HostPageRun } from "@waffle-os/runtime/testing/page-runner/page";
 const adapter: SuiteAdapter<{ databaseName: string }> = {
   suite: "consumer-types",
-  inventory: () => [{ id: "consumer", label: "default", request: run => ({ databaseName: \`consumer-\${run}\` }) }],
+  inventory: () => [{ id: "consumer", label: "default", request: run => ({ databaseName: \`waffle-diskfs-consumer-\${run}\` }) }],
   policy: { listIds: () => ["consumer"], requireResult: true, allocation: ownedDatabase("consumer"), check() {} },
   assets: async ({ scratch, signal }: PreparationContext) => {
     signal.throwIfAborted();

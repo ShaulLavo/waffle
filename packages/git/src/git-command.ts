@@ -51,11 +51,19 @@ export async function runGit(fs: GitFilesystem, invocation: GitInvocation): Prom
     const context = { fs, dir, invocation, cache: {} };
     const status = await dispatch(context, command, args);
     return typeof status === "number" ? status : 0;
-  } catch (error) {
+  } catch (thrown) {
+    const error = unwrap(thrown);
     const message = error instanceof Error ? error.message : String(error);
     await invocation.stderr(new TextEncoder().encode(`git: ${message}\n`));
     return error instanceof GitFailure ? error.status : 128;
   }
+}
+
+/** Upstream gathers errors from parallel writes into one; report a refused name directly. */
+function unwrap(error: unknown) {
+  if (!(error instanceof git.Errors.MultipleGitError)) return error;
+  const errors: unknown[] = error.data.errors;
+  return errors.find((inner) => inner instanceof Error && "code" in inner && inner.code === "EILSEQ") ?? error;
 }
 
 async function dispatch(context: GitContext, command: string, args: readonly string[]) {

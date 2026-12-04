@@ -1,3 +1,4 @@
+import { MessageChannelConstructor } from "../../proc/intrinsics/host.js";
 import { graphicsLaunchRetention } from "./launch-retention.js";
 import {
   createServiceReaders,
@@ -360,7 +361,7 @@ export function createDisplayOwner(checkLive: () => void, options: DisplayOwnerO
       if (new Set(selected).size !== selected.length) throw new Error("Duplicate surface");
       const id = grantId(nextGrant++);
       const revocation = allocateSharedControl(64);
-      const channel = new MessageChannel();
+      const channel = new MessageChannelConstructor();
       let retire!: () => void;
       const retired = new Promise<void>((resolve) => {
         retire = resolve;

@@ -1,3 +1,4 @@
+import { MessageChannelConstructor } from "../proc/intrinsics/host.js";
 import { allocateSharedControl } from "../memory/control.js";
 import type {
   GroupBacking,
@@ -490,7 +491,7 @@ export class MemoryGroupOwner {
       throw new Error("memory group member was already launched");
     const reply =
       this.source?.control(MEMBER_CELL_WORDS * 4) ?? allocateSharedControl(MEMBER_CELL_WORDS * 4);
-    const channel = new MessageChannel();
+    const channel = new MessageChannelConstructor();
     member.port = channel.port1;
     member.reply = new Int32Array(reply);
     member.phase = "launched";

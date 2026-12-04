@@ -356,10 +356,12 @@ export async function workerCapabilityControl(
     },
   );
   const { session, launcher, server, scratch } = result.cleanup;
-  assert(
-    [session, launcher, server, scratch].every((step) => step.status === "confirmed"),
-    `Worker capability browser teardown unconfirmed: ${JSON.stringify(result.cleanup)}`,
-  );
+  if ([session, launcher, server, scratch].some((step) => step.status !== "confirmed")) {
+    const failures = result.failures.filter((failure) => failure.category !== "cleanup");
+    throw new Error(
+      `Worker capability browser teardown unconfirmed: ${JSON.stringify({ failures, cleanup: result.cleanup })}`,
+    );
+  }
   assert(driver, "Worker capability driver did not start");
   if (webKitWorkerVerificationModes.includes(mode))
     return assertVerificationFailure(driver, result);

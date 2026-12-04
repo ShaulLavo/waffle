@@ -41,7 +41,11 @@ function adapter(): SuiteAdapter<{ databaseName: string }> {
     suite: "consumer",
     policy,
     inventory: () => [
-      { id, label: "default", request: (run) => ({ databaseName: `consumer-${run}` }) },
+      {
+        id,
+        label: "default",
+        request: (run) => ({ databaseName: `waffle-diskfs-consumer-${run}` }),
+      },
     ],
     assets: async () => ({}),
     budgets: () => ({ hello: 2000, heartbeat: 2000, case: 3000, group: 4000, run: 10_000 }),
@@ -124,7 +128,10 @@ for (const role of ["list", "case", "finish"] as const) {
     expect(() =>
       send({
         kind: "allocation",
-        entry: { kind: "indexeddb", name: role === "case" ? "consumer-r-1" : "consumer-r" },
+        entry: {
+          kind: "indexeddb",
+          name: role === "case" ? "waffle-diskfs-consumer-r-1" : "waffle-diskfs-consumer-r",
+        },
       }),
     ).toThrow();
     expect(c.ledger).toEqual([]);
@@ -132,10 +139,11 @@ for (const role of ["list", "case", "finish"] as const) {
   });
 }
 for (const entry of [
-  { kind: "indexeddb", name: "consumer-other" },
-  { kind: "indexeddb", name: "consumer-r-suffix" },
-  { kind: "indexeddb", name: "waffle-workspace" },
-  { kind: "opfs-directory", name: "consumer-r" },
+  { kind: "indexeddb", name: "waffle-diskfs-consumer-other" },
+  { kind: "indexeddb", name: "waffle-diskfs-consumer-r-suffix" },
+  { kind: "indexeddb", name: "waffle-diskfs-waffle-workspace" },
+  { kind: "indexeddb", name: "consumer-r" },
+  { kind: "opfs-directory", name: "waffle-diskfs-consumer-r" },
 ] as const) {
   test(`exact policy rejects ${entry.kind} ${entry.name}`, () => {
     expect(() => ownedDatabase("consumer")(entry, [id], "r")).toThrow();
@@ -150,12 +158,12 @@ test("sequential exact-name reuse keeps one ledger entry", () => {
   ];
   const allocations = Array.from({ length: 2 }, (): Body => ({
     kind: "allocation",
-    entry: { kind: "indexeddb", name: "consumer-r" },
+    entry: { kind: "indexeddb", name: "waffle-diskfs-consumer-r" },
   }));
   bodies
     .concat(allocations)
     .forEach((body, seq) => c.receive({ run: "r", doc: "d", seq, ...body }));
-  expect(c.ledger).toEqual([{ kind: "indexeddb", name: "consumer-r" }]);
+  expect(c.ledger).toEqual([{ kind: "indexeddb", name: "waffle-diskfs-consumer-r" }]);
 });
 for (const startedAt of [NaN, Infinity, -Infinity, performance.now() + 1e9]) {
   test(`rejects invalid monotonic start ${startedAt}`, () =>

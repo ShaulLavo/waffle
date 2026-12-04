@@ -439,6 +439,8 @@ describe("canonical publication revocation", () => {
   test("direct-reader handoff revokes an already copied but not consumed read", () => {
     const { controller, reader, writer } = pipe();
     writer.tryWrite([encode.encode("safe")]);
+    const handle = writer.handle();
+    const consumed = pipes.pipeRingOffset(handle) + 16;
     const original = Atomics.compareExchange;
     let inherited: typeof reader | undefined;
     Atomics.compareExchange = ((
@@ -447,7 +449,13 @@ describe("canonical publication revocation", () => {
       expected: bigint,
       replacement: bigint,
     ) => {
-      if (!inherited && array instanceof BigInt64Array && (replacement & 0xffffffffn) === 4n)
+      if (
+        !inherited &&
+        array instanceof BigInt64Array &&
+        array.buffer === handle.buffer &&
+        array.byteOffset === consumed &&
+        (replacement & 0xffffffffn) === 4n
+      )
         inherited = reader.forProcess(4);
       return original(array, index, expected, replacement);
     }) as typeof Atomics.compareExchange;

@@ -3,6 +3,7 @@ export {
   atomicsStore,
   atomicsCompareExchange,
   atomicsAdd,
+  atomicsAnd,
   atomicsExchange,
   atomicsNotify,
   atomicsWait,
@@ -27,6 +28,7 @@ export {
   arrayAppend,
 } from "./intrinsics/core.ts";
 export {
+  MessageChannelConstructor,
   atomicsOr,
   atomicsWaitAsync,
   atomicsWaitAsyncFor,

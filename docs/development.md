@@ -41,6 +41,19 @@ bun run size
 - `bun run --cwd packages/waffle format` rewrites files that `bun run format:check` rejects. The formatter covers every page in `docs/`, so run it after editing Markdown.
 - `bun run test:ci` checks which paths trigger which CI jobs.
 
+Prepare the JS inputs, source archives, and locked Cargo crates before running
+`bun run programs:tools` on a fresh checkout.
+
+```sh
+bun run programs:prepare
+bun tools/prepare-program-source-archive-tests.ts
+bun run programs:tools
+```
+
+The archive tests verify the cached files against the package pins and rebuild
+from the extracted archives offline. Set `WAFFLE_UPSTREAM_CACHE` to reuse an
+existing SHA-256-addressed source cache.
+
 ## Run the browser suites
 
 Serve Safari and iOS performance runs over HTTPS or a loopback HTTP origin. Plaintext HTTP
@@ -59,7 +72,7 @@ bun packages/waffle/testing/storage-browser-runner.ts chromium
 bun run test:browser
 ```
 
-Set `STORAGE_SCRATCH_ROOT` to a scratch directory before you run a storage suite. Each runner removes its own browser profile and processes when it finishes. Other suites take `PROCESS_SCRATCH_ROOT` or `NETWORK_SCRATCH_ROOT`. `bun run test:browser` runs the full suite locally, with Chromium and Firefox first. CI uses two browser jobs. The runtime job runs the Chromium and Firefox batches first, then the remaining serial and isolated checks. The reporter job prepares its bundle once and runs its controls in Chromium and WebKit.
+Set `STORAGE_SCRATCH_ROOT` to a scratch directory before you run a storage suite. Each runner removes its own browser profile and processes when it finishes. Other suites take `PROCESS_SCRATCH_ROOT` or `NETWORK_SCRATCH_ROOT`. `bun run test:browser` runs the full suite locally and in CI. The Chromium and Firefox runtime batches run first, followed by the serial and isolated checks. The matrix prepares the reporter bundle once, then runs reporter controls in Chromium, Firefox, and WebKit.
 
 [Run storage tests on iOS Safari](storage-browser-runner.md) covers the native command and local reporter failure controls. [Run process recycling tests on iOS Safari](process-recycling-browser-runner.md) covers the complete process command and its failure controls.
 

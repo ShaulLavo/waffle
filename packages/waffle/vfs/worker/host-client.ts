@@ -1,4 +1,5 @@
 import { LifetimeWatch, lifetimeLocks } from "../../core/lifetime-lock.js";
+import { MessageChannelConstructor } from "../../proc/intrinsics/host.js";
 import { Errno, VfsErrnoError, type ErrnoCode } from "../errno.js";
 import type {
   MountManager,
@@ -46,6 +47,12 @@ interface PendingRequest {
   readonly onPart: ((value: unknown) => void) | undefined;
 }
 
+class MountTableChangedError extends Error {
+  constructor(readonly original: Error) {
+    super(original.message);
+  }
+}
+
 /**
  * Page-side async client for `VfsKernelWorker` (never blocks UI thread, owns no FS tree).
  */
@@ -66,6 +73,10 @@ export class VfsWorkerHostClient {
   private gate: Promise<void> | undefined;
   /** Called once when the kernel Worker is lost; the client is already fenced by then. */
   onFatal: ((error: Error) => void) | undefined;
+  /** Answers the kernel's release requests: `"release"` or `"decline"` for `workspace`. */
+  onReleaseRequest:
+    | ((workspace: string, expiresAt: number) => Promise<"release" | "decline">)
+    | undefined;
 
   private constructor(worker: Worker, ownsWorker: boolean) {
     this.worker = worker;
@@ -88,7 +99,8 @@ export class VfsWorkerHostClient {
         entry.resolve(msg.result);
         return;
       }
-      entry.reject(decodeWorkerError(msg));
+      const error = decodeWorkerError(msg);
+      entry.reject(msg.mountTableChanged ? new MountTableChangedError(error) : error);
     };
     this.worker.onerror = (event: ErrorEvent) => {
       this.fail(new VfsOwnerLostError(event.message || "VFS Kernel Worker crashed"));
@@ -111,6 +123,7 @@ export class VfsWorkerHostClient {
     if (this.fatal) return;
     this.fatal = error;
     this.exitWatch?.stop();
+    this.mountTable = [];
     this.rejectPending(error);
     const listeners = Array.from(this.watchListeners);
     this.watchListeners.clear();
@@ -125,6 +138,10 @@ export class VfsWorkerHostClient {
   private notify(data: KernelWorkerNotification): void {
     if (data.type === "owner-lost") {
       this.fail(new VfsOwnerLostError(data.message));
+      return;
+    }
+    if (data.type === "release-request") {
+      this.answerRelease(data.workspace, data.expiresAt, data.reply);
       return;
     }
     const listener = this.watchListeners.get(data.watchId);
@@ -151,6 +168,15 @@ export class VfsWorkerHostClient {
     this.exitWatch = watch;
     this.gate = watch.start().then(() => {
       this.gate = undefined;
+    });
+  }
+
+  private answerRelease(workspace: string, expiresAt: number, reply: MessagePort): void {
+    const answer =
+      this.onReleaseRequest?.(workspace, expiresAt) ?? Promise.resolve("decline" as const);
+    void answer.then((value) => {
+      reply.postMessage(value);
+      reply.close();
     });
   }
 
@@ -189,7 +215,7 @@ export class VfsWorkerHostClient {
       )
       .then(
         (init) => {
-          client.mountTable = init.mounts;
+          client.publishMountTable(init.mounts);
           return init.value;
         },
         (err: unknown) => {
@@ -495,9 +521,12 @@ export class VfsWorkerHostClient {
     return this.call({ type: "reconcile", volume, operation }) as Promise<ReconcileResult>;
   }
 
-  /** `MountManager` over the kernel's mount table; `list()` reads the last published table. */
+  /** Page access to the current kernel owner's mount table. */
   readonly mounts: MountManager = {
-    list: () => this.mountTable,
+    list: () => {
+      if (this.fatal) throw this.fatal;
+      return this.mountTable;
+    },
     mount: (spec: MountSpec) => this.mountCall({ type: "mountAdd", spec }),
     bind: (source, at, options) =>
       this.mountCall({
@@ -521,7 +550,7 @@ export class VfsWorkerHostClient {
    */
   createViewPort(grants: RuntimeViewGrants): MessagePort {
     const root = grants.filesystem ? this.handleOf(grants.filesystem.root) : undefined;
-    const channel = new MessageChannel();
+    const channel = new MessageChannelConstructor();
     void this.call(
       {
         type: "viewPort",
@@ -561,20 +590,31 @@ export class VfsWorkerHostClient {
   private async mountCall(body: MountMutation): Promise<MountInfo | void> {
     const mounts = await this.callPaged<MountInfo[]>(body, appendPage).catch(
       async (error: unknown) => {
-        if (error instanceof ReplySendError) await this.refreshMountTable();
-        throw error;
+        if (error instanceof MountTableChangedError || error instanceof ReplySendError) {
+          await this.refreshMountTable();
+        }
+        throw error instanceof MountTableChangedError ? error.original : error;
       },
     );
     const value = body.type === "mountRemove" ? undefined : mounts.shift();
-    this.mountTable = mounts;
+    this.publishMountTable(mounts);
     return value;
+  }
+
+  private publishMountTable(mounts: readonly MountInfo[]): void {
+    if (this.fatal) throw this.fatal;
+    if (!this.disposed) this.mountTable = mounts;
   }
 
   private async refreshMountTable(): Promise<void> {
     try {
-      this.mountTable = await this.callPaged<MountInfo[]>({ type: "mountList" }, appendPage);
+      const mounts = await this.callPaged<MountInfo[]>({ type: "mountList" }, appendPage);
+      this.publishMountTable(mounts);
     } catch {
-      this.fail(new VfsOwnerLostError("Could not reconcile the filesystem worker mount table"));
+      if (this.fatal || this.disposed) return;
+      isolate(() =>
+        this.fail(new VfsOwnerLostError("Could not reconcile the filesystem worker mount table")),
+      );
     }
   }
 

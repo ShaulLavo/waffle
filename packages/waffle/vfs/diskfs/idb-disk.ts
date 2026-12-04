@@ -8,6 +8,7 @@ import {
   type BlockAddress,
 } from "./format.js";
 import { acquireWorkspaceLock } from "./workspace-lock.js";
+import { workspaceDatabaseName } from "./workspace-database.js";
 
 const STORE_NAME = "disk";
 const ADAPTER_SCHEMA_V1 = 1;
@@ -191,7 +192,7 @@ export class IndexedDbExtentDisk implements ExtentDisk {
         "Cannot open read-only IndexedDB volume with create: true",
       );
     }
-    const dbName = options.dbName ?? `waffle-diskfs-${options.workspaceId}`;
+    const dbName = options.dbName ?? workspaceDatabaseName(options.workspaceId);
     let releaseLock = options.heldLockRelease;
     if (!releaseLock && !options.unsafeSkipWebLockForTest) {
       releaseLock = await acquireWorkspaceLock(
