@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import {
   chmodSync,
   cpSync,
@@ -97,6 +97,7 @@ async function compare(
   argv: string[],
   roots: string[],
   stdout = false,
+  after: readonly string[][] = [],
 ) {
   const scratch = mkdtempSync(join(tmpdir(), "waffle-git-ref-delete-"));
   const ours = join(scratch, "waffle");
@@ -112,12 +113,29 @@ async function compare(
     expect(`${label}: ${actual.status}`).toBe(`${label}: ${native.status}`);
     if (stdout) expect(actual.stdout).toBe(native.stdout);
     for (const root of roots) expect(tree(ours, root)).toEqual(tree(theirs, root));
+    expect(packedFile(ours)).toEqual(packedFile(theirs));
+    for (const next of after) {
+      const run = (dir: string) => spawnSync("git", next, { cwd: dir, env: environment }).status;
+      expect(`git ${next.join(" ")}: ${run(ours)}`).toBe(`git ${next.join(" ")}: ${run(theirs)}`);
+    }
     const rev = (dir: string) =>
       spawnSync("git", ["rev-parse", "--verify", "-q", "refs/heads/main"], { cwd: dir }).stdout;
     expect(String(rev(ours))).toBe(String(rev(theirs)));
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
+}
+
+/** `.git/packed-refs` as `lstat` sees it, and any lock or staging file beside it. */
+function packedFile(dir: string) {
+  return readdirSync(join(dir, ".git"))
+    .filter((name) => name.startsWith("packed-refs"))
+    .sort()
+    .map((name) => {
+      const path = join(dir, ".git", name);
+      if (lstatSync(path).isSymbolicLink()) return `${name} -> ${readlinkSync(path).replace(dir, "<dir>")}`;
+      return `${name} ${readFileSync(path).toString("latin1")}`;
+    });
 }
 
 /** `packed-refs` moved to `packed/real` (or along a chain of links) and linked back. */
@@ -212,8 +230,16 @@ for (const links of [
   ["packed-refs > packed/hop", "packed/hop > real"],
 ])
   test(`branch -D through a packed-refs link keeps the link, as native Git does: ${links.join(", ")}`, async () => {
-    await compare(linkedPackedRefs(...links), ["branch", "-D", "keep"], ["packed", "refs"]);
-    await compare(linkedPackedRefs(...links), ["branch", "-D", "drop"], ["packed", "refs"]);
+    const linked = linkedPackedRefs(...links);
+    await compare(linked, ["branch", "-D", "keep"], ["packed", "refs"]);
+    await compare(linked, ["branch", "-D", "drop"], ["packed", "refs"]);
+    // Another command holds the lock on the file the links name: native exits 1, keeps both refs.
+    const held = (dir: string) => {
+      linked(dir);
+      writeFileSync(join(dir, ".git/packed/real.lock"), "");
+    };
+    await compare(held, ["branch", "-D", "drop"], ["packed", "refs"]);
+    await compare(held, ["branch", "-D", "keep"], ["packed", "refs"]);
   });
 
 /** Native removes a deleted ref's reflog, then the reflog directories that emptied. */
@@ -223,7 +249,7 @@ test("branch -D removes the reflog and its emptied directories, as native Git do
     execFileSync("git", ["branch", "nest/kept", "HEAD~1"], { cwd: dir, env: environment });
   };
   await compare(nested, ["branch", "-D", "nest/deep/x"], ["logs", "refs"]);
-  await compare(nested, ["branch", "-D", "drop"], ["logs", "refs"]);
+  await compare(nested, ["branch", "-D", "drop"], ["logs", "refs"], false, [["branch", "drop/sub"]]);
   await compare(
     (dir) => {
       nested(dir);
@@ -237,13 +263,18 @@ test("branch -D removes the reflog and its emptied directories, as native Git do
 /** Native reads a symbolic link whose target is a ref name under `refs/` as a symbolic ref to
  * it (`files_read_raw_ref`), and reads through any other link. */
 for (const [name, target] of [
+  ["drop", "refs/heads/keep"],
+  ["drop", "refs/heads/missing"],
   ["alias", "refs/heads/main"],
   ["dangling", "refs/heads/missing"],
   ["through", "keep"],
   ["unmerged", "drop"],
 ])
-  test(`branch -d of a branch stored as a link to ${target} matches native Git`, async () => {
-    const link = (dir: string) => symlinkSync(target, join(dir, ".git/refs/heads", name));
+  test(`branch -d of a branch ${name} stored as a link to ${target} matches native Git`, async () => {
+    const link = (dir: string) => {
+      rmSync(join(dir, ".git/refs/heads", name!), { force: true });
+      symlinkSync(target!, join(dir, ".git/refs/heads", name!));
+    };
     await compare(link, ["branch", "-d", name], ["refs"]);
     await compare(link, ["rev-parse", `refs/heads/${name}`], ["refs"], true);
   });
@@ -281,3 +312,42 @@ test("packed-refs.new is held before it is created and removed before its lock",
     rmSync(scratch, { recursive: true, force: true });
   }
 });
+
+/**
+ * Native activates a lock or staging file as soon as `open` creates it. The probe creates each
+ * one and then never settles the create, and a signal must still remove it.
+ */
+for (const [suffix, argv] of [
+  [".git/refs/heads/drop.lock", ["branch", "-D", "drop"]],
+  [".git/packed-refs.lock", ["branch", "-D", "drop"]],
+  [".git/packed-refs.new", ["branch", "-D", "drop"]],
+  [".git/index.lock", ["add", "a"]],
+] as const)
+  test(`a signal during the create of ${suffix} removes it`, async () => {
+    for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
+      const scratch = mkdtempSync(join(tmpdir(), "waffle-git-ref-delete-"));
+      try {
+        const dir = join(scratch, "repo");
+        fixture(dir);
+        writeFileSync(join(dir, "a"), "changed\n");
+        const before = refState(dir);
+        const probe = join(import.meta.dirname, "helpers/signal-create-probe.ts");
+        const child = spawn("bun", [probe, suffix].concat(argv), { cwd: dir, env: environment });
+        const exited = new Promise<NodeJS.Signals | null>((resolve) =>
+          child.on("exit", (_, received) => resolve(received)),
+        );
+        await new Promise((resolve, reject) => {
+          child.stdout.once("data", resolve);
+          child.once("exit", () => reject(new Error("the probe ended before it stalled")));
+        });
+        const path = join(scratch, "repo", suffix);
+        expect(existsSync(path)).toBe(true);
+        child.kill(signal);
+        expect(await exited).toBe(signal);
+        expect(`${signal} ${existsSync(path)}`).toBe(`${signal} false`);
+        expect(refState(dir)).toEqual(before);
+      } finally {
+        rmSync(scratch, { recursive: true, force: true });
+      }
+    }
+  });

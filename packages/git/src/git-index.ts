@@ -74,7 +74,6 @@ export async function withLockFile<T>(
   run: () => Promise<T>,
 ): Promise<T> {
   await createLock(context, lock);
-  context.cache.heldFiles?.add(lock);
   try {
     return await run();
   } finally {
@@ -107,10 +106,42 @@ export async function warn(context: GitContext, text: string) {
   }
 }
 
+/**
+ * Create `path` empty and exclusively, held from before the create, so a signal that arrives
+ * while the create is still finishing removes it. Native's tempfile is active as soon as `open`
+ * returns; a filesystem adapter may do more work before its promise settles. A file already
+ * there belongs to another command, so it is refused before it is ever held; only a create that
+ * loses a race with a new holder is refused while held, and it is dropped at once.
+ */
+export async function createHeld(context: GitContext, path: string) {
+  if (await present(context, path))
+    throw Object.assign(new Error(`EEXIST: file already exists, open '${path}'`), { code: "EEXIST" });
+  const held = context.cache.heldFiles;
+  held?.add(path);
+  try {
+    await context.fs.promises.writeFile(path, new Uint8Array(), { flag: "wx" });
+  } catch (error) {
+    held?.delete(path);
+    throw error;
+  }
+}
+
+/** Whether `path` exists as `lstat` sees it, as `O_EXCL` does: a dangling link counts. */
+async function present(context: GitContext, path: string) {
+  try {
+    await context.fs.promises.lstat(path);
+    return true;
+  } catch (error) {
+    if (error && typeof error === "object" && "code" in error && error.code === "ENOENT")
+      return false;
+    throw error;
+  }
+}
+
 /** Create the empty lock exclusively. A failed create is never ours to remove. */
 async function createLock(context: GitContext, lock: string) {
   try {
-    await context.fs.promises.writeFile(lock, new Uint8Array(), { flag: "wx" });
+    await createHeld(context, lock);
   } catch (error) {
     if (!error || typeof error !== "object" || !("code" in error) || error.code !== "EEXIST")
       throw error;

@@ -3,7 +3,7 @@ import { checkRefnameFormat, readPackedRefs, type PackedRefs } from "#isomorphic
 import { GitShallowManager } from "#isomorphic-git/managers";
 import { FileSystem } from "#isomorphic-git/models";
 import { GitFailure, type GitContext } from "./git-context";
-import { warn, withLockFile } from "./git-index";
+import { createHeld, warn, withLockFile } from "./git-index";
 
 /** Native Git's `ref_rev_parse_rules`: the full refs a short name can mean, in priority order. */
 const RULES = [
@@ -177,15 +177,7 @@ async function rewritePackedRefs(context: GitContext, ref: string, path: string)
   if (!rewritten) return;
   const temporary = `${path}.new`;
   const { promises } = context.fs;
-  // The lock guards the staging name, so it is held before it exists, and a signal during the
-  // create still removes it. A create that fails leaves an older file, which is not ours.
-  context.cache.heldFiles?.add(temporary);
-  try {
-    await promises.writeFile(temporary, new Uint8Array(), { flag: "wx" });
-  } catch (error) {
-    context.cache.heldFiles?.delete(temporary);
-    throw error;
-  }
+  await createHeld(context, temporary);
   let renamed = false;
   try {
     await promises.writeFile(temporary, rewritten);
