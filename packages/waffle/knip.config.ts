@@ -101,6 +101,9 @@ export default {
         // Silent filesystem Worker exit (scripts/test-browser.ts). Its runner bundles the page.
         "tests/vfs-silent-exit-browser{,-runner}.ts",
         "tests/fixtures/silent-exit-fs-worker.ts",
+        // The silent-exit runner bundles this page and its busy Worker fixtures by path.
+        "tests/process-owner-exit-browser.ts",
+        "tests/fixtures/{busy-exit-fs,process-owner-exit}-worker.ts",
         // Wasm trap frame symbol diagnostics browser test (scripts/test-browser.ts).
         "tests/interrupt-symbols-browser{,-runner}.ts",
         "tests/fixtures/interrupt-symbols-worker.ts",

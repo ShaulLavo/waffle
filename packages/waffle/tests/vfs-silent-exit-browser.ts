@@ -106,8 +106,7 @@ async function exitDuringStartup(hash: string): Promise<SilentExitReport> {
 
 /**
  * Same-origin code steals the exit lock from a live kernel and keeps it, so the page's waiter is
- * never granted. Accepted: the filesystem fails, as it would on any other stolen lock of the
- * origin; it never hangs or stays `ready`.
+ * never granted. The filesystem fails and disposal reports that its kernel exit is unproven.
  */
 async function guestStealsExitLock(): Promise<SilentExitReport> {
   const fs = openFilesystem();
@@ -122,7 +121,9 @@ async function guestStealsExitLock(): Promise<SilentExitReport> {
   });
   await stolen.promise;
   try {
-    return await report(fs, [await outcome(failure(fs)), await outcome(fs.stat("/"))]);
+    const result = await report(fs, [await outcome(failure(fs)), await outcome(fs.stat("/"))]);
+    if (fs.stopped) throw new Error("A stolen lock cannot prove the kernel stopped");
+    return result;
   } finally {
     giveBack.resolve();
   }

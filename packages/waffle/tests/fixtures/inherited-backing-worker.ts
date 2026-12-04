@@ -42,8 +42,11 @@ self.onmessage = ({ data: request }: MessageEvent<InheritedBackingRequest>) => {
         fds: [],
       });
       Atomics.store(request.markers, 0, pid);
+      if (Atomics.wait(request.markers, 1, 0, 10_000) === "timed-out")
+        throw new Error("Grandchild did not start while the parent was alive");
     } else {
       Atomics.store(request.markers, 1, Atomics.load(new Int32Array(probe), 0));
+      Atomics.notify(request.markers, 1);
       if (Atomics.wait(request.markers, 2, 0, 20_000) === "timed-out")
         throw new Error("Grandchild was never released");
       Atomics.store(request.markers, 3, Atomics.load(new Int32Array(probe), 0));

@@ -1,3 +1,4 @@
+import { holdWorkerExitLock } from "../../core/worker-exit-lock.js";
 import type { CallerContext } from "../../vfs/types.js";
 import { posixToWasiErrno } from "../../vfs/wasi/errno-map.js";
 import { wakeDirectory } from "../directory.js";
@@ -17,6 +18,7 @@ import {
 
 /** Page to owner, on the owner Worker's own channel. */
 export type OwnerControlMessage =
+  | { readonly type: "holdExitLock"; readonly name: string }
   | { readonly type: "kernel"; readonly port: MessagePort }
   /** The VFS kernel Worker is gone: no reply will come on the kernel port. */
   | { readonly type: "kernel-lost" }
@@ -56,6 +58,8 @@ export type OwnerControlMessage =
 
 /** Owner to page. */
 export type OwnerPageMessage =
+  | { readonly type: "exit-lock"; readonly name: string; readonly held: boolean }
+  | { readonly type: "exit-lock-lost"; readonly name: string }
   | { readonly type: "launch"; readonly payload: OwnerLaunchPayload }
   | { readonly type: "spawn-reply"; readonly id: number; readonly result: number }
   | { readonly type: "image-spawn-complete"; readonly key: number; readonly id: number }
@@ -103,6 +107,13 @@ export class ProcessOwnerService {
   handle(message: OwnerControlMessage): void {
     if (this.faulted) return;
     switch (message.type) {
+      case "holdExitLock":
+        holdWorkerExitLock(
+          message.name,
+          (held) => this.page.postMessage({ type: "exit-lock", name: message.name, held }),
+          () => this.page.postMessage({ type: "exit-lock-lost", name: message.name }),
+        );
+        return;
       case "kernel":
         this.kernel = new PortKernel(message.port);
         return;

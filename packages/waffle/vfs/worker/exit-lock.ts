@@ -1,3 +1,4 @@
+import { holdWorkerExitLock } from "../../core/worker-exit-lock.js";
 import {
   KERNEL_EXITED,
   type KernelExitLockMessage,
@@ -31,31 +32,19 @@ export function admitAfterExitLock(
 
   const hold = (name: string) => {
     waiting = [];
-    const locks = (globalThis as { navigator?: { locks?: LockManager } }).navigator?.locks;
-    if (!locks) {
-      send({ type: "exit-lock", name, held: false });
-      admit();
-      return;
-    }
-    const released = Promise.withResolvers<void>();
-    releases.set(name, released.resolve);
-    let held = false;
-    locks
-      .request(name, () => {
-        held = true;
-        send({ type: "exit-lock", name, held: true });
+    const release = holdWorkerExitLock(
+      name,
+      (held) => {
+        if (!held) releases.delete(name);
+        send({ type: "exit-lock", name, held });
         admit();
-        return released.promise;
-      })
-      .catch(() => {
+      },
+      () => {
         releases.delete(name);
-        if (held) {
-          send({ type: "owner-lost", message: KERNEL_EXITED, exitLock: name });
-          return;
-        }
-        send({ type: "exit-lock", name, held: false });
-        admit();
-      });
+        send({ type: "owner-lost", message: KERNEL_EXITED, exitLock: name });
+      },
+    );
+    if (release) releases.set(name, release);
   };
 
   return (event: MessageEvent) => {

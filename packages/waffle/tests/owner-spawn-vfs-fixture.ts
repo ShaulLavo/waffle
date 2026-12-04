@@ -103,6 +103,7 @@ const FILESYSTEM_METHODS = [
   "revoke",
   "reap",
   "quiesce",
+  "releaseLanes",
   "stageSuccessor",
   "attachSpawned",
   "exitSpawned",

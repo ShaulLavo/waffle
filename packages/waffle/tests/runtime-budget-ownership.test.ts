@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
+import wabt from "wabt";
 
 test("rejected construction cannot disable the active bounded platform or its admission", () => {
   const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
@@ -402,11 +403,22 @@ test("a launched child's pipe and lifetime aliases inherit the page's charges", 
   `);
 }, 30_000);
 
-test("a grandchild keeps the page charge after its parent is reaped", () => {
+test("a grandchild keeps the page charge after its parent is reaped", async () => {
   const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
   const worker = JSON.stringify(
     new URL("./fixtures/inherited-backing-worker.ts", import.meta.url).href,
   );
+  const compiler = await wabt();
+  const module = compiler.parseWat(
+    "inherited-backing.wat",
+    '(module (memory (export "memory") 1 1) (func (export "_start")))',
+  );
+  let program: string;
+  try {
+    program = JSON.stringify(Array.from(module.toBinary({}).buffer));
+  } finally {
+    module.destroy();
+  }
   runScript(`
     import assert from "node:assert/strict";
     import {BrowserProcessBroker} from ${url("../browser/process-broker.ts")};
@@ -416,8 +428,6 @@ test("a grandchild keeps the page charge after its parent is reaped", () => {
     import {createWorkerProcessTransport,WorkerProcessClient} from ${url("../proc/worker-client.ts")};
     import {createRuntime} from ${url("../runtime.ts")};
     import {collectGarbage} from ${url("./collect-garbage.ts")};
-    import {wasiCat} from ${url("./fixtures/wasi-cat.ts")};
-
     let broker;
     const markers=new Int32Array(new SharedArrayBuffer(16));
     const platform=declareSharedMemoryPlatform({kind:"bounded",budgetBytes:bytes(8*1024**3),counts:{fixedBuffer:true,sharedMemory:true,privateMemory:true}});
@@ -432,7 +442,7 @@ test("a grandchild keeps the page charge after its parent is reaped", () => {
       runtime.registerAdapter("inheritance-probe",(context,service)=>service.launchWorker(context,{
         worker,request:{module:context.module,args:context.request.argv,env:{},markers},
       }));
-      runtime.registerProgram("/bin/inherit",{source:wasiCat(),adapter:"inheritance-probe"});
+      runtime.registerProgram("/bin/inherit",{source:new Uint8Array(${program}),adapter:"inheritance-probe"});
       await runtime.filesystem.writeFile("/bin/inherit",new Uint8Array());
       const service=await runtime.processes();
       const root=createWorkerProcessTransport({identity:runtime.identities.buffer});

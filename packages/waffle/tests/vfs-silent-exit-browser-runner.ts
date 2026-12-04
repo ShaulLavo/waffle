@@ -21,7 +21,12 @@ const expected: Record<SilentExitCase, SilentExitReport> = {
   exitDuringDispose: { calls: [], status: "", error: "", dispose: EXITED, final: "disposed" },
   exitAtStartup: { calls: [EXITED], ...failedThenDisposed, ...disposedCleanly },
   exitDuringInit: { calls: [EXITED], ...failedThenDisposed, ...disposedCleanly },
-  guestStealsExitLock: { calls: [EXITED, EXITED], ...failedThenDisposed, ...disposedCleanly },
+  guestStealsExitLock: {
+    calls: [EXITED, EXITED],
+    ...failedThenDisposed,
+    dispose: EXITED,
+    final: "disposed",
+  },
   disposeReleasesLocks: {
     calls: ["resolved", released],
     status: "",
@@ -59,6 +64,36 @@ function run(page: Page, name: SilentExitCase): Promise<SilentExitReport> {
   }, name);
 }
 
+async function checkBusyWorkerExits(page: Page): Promise<void> {
+  const reports = await page.evaluate(async () => {
+    const path = "/worker-exit.js";
+    const fixture: typeof import("./process-owner-exit-browser.js") = await import(path);
+    return [
+      await fixture.ownerExit(false),
+      await fixture.ownerExit(true),
+      await fixture.kernelExit(),
+      await fixture.ownerExit(false, false),
+      await fixture.ownerStartupWithQueuedBacking(),
+      fixture.kernelStartupWithoutExitProof(),
+    ];
+  });
+  const cases = [
+    "first owner stop",
+    "owner retry",
+    "kernel stop",
+    "owner without exit proof",
+    "stop before owner admission",
+    "kernel startup without exit proof",
+  ];
+  const failures = reports.flatMap((report, index) =>
+    Object.entries(report)
+      .filter(([, passed]) => !passed)
+      .map(([name]) => `${cases[index]}: ${name}`),
+  );
+  if (failures.length) throw new Error(failures.join("; "));
+  console.log(JSON.stringify({ engine: "chromium", busyWorkerExits: reports }));
+}
+
 await runIsolatedPages({
   label: "vfs-silent-exit-browser",
   scratchRoot: resolve(process.env.STORAGE_SCRATCH_ROOT ?? "/work/tmp"),
@@ -67,6 +102,10 @@ await runIsolatedPages({
   sources: {
     "/tests.js": "vfs-silent-exit-browser.ts",
     "/silent-exit-fs-worker.js": "fixtures/silent-exit-fs-worker.ts",
+    "/worker-exit.js": "process-owner-exit-browser.ts",
+    "/fs-worker.js": "../browser/fs-worker.ts",
+    "/process-owner-worker.ts": "fixtures/process-owner-exit-worker.ts",
+    "/busy-exit-fs-worker.js": "fixtures/busy-exit-fs-worker.ts",
   },
   names: process.argv.length > 2 ? process.argv.slice(2) : Object.keys(engines),
   async evaluate(page) {
@@ -82,6 +121,7 @@ await runIsolatedPages({
         found = found.concat(`${name}: ${JSON.stringify(report)}`);
     }
     if (found.length) throw new Error(`${engine}: ${found.join("; ")}`);
+    if (engine === "chromium") await checkBusyWorkerExits(page);
     if (pageErrors.length) throw new Error(`${engine} page errors: ${pageErrors.join("; ")}`);
     return { engine, cases: Object.keys(expected).length };
   },
