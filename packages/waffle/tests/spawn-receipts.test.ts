@@ -22,6 +22,8 @@ test("a fence never refuses a waiter whose child registered before its receipt s
   const registered = new Set<number>();
   // The receipt's settlement trails registration, as the broker's admission chain does.
   const settling = Promise.withResolvers<void>();
+  // Awaited instead of polled, so a registration that never happens reaches the test timeout.
+  const registration = Promise.withResolvers<void>();
   const errors: unknown[] = [];
   const receipts = new SpawnReceipts({
     filesystem,
@@ -31,6 +33,7 @@ test("a fence never refuses a waiter whose child registered before its receipt s
       await receipt.attached;
       receipt.registered();
       registered.add(transport.pid);
+      registration.resolve();
       // A hook run by the child's launch closes admission before the admission returns.
       open = false;
       await settling.promise;
@@ -58,7 +61,7 @@ test("a fence never refuses a waiter whose child registered before its receipt s
     (error: unknown) => (error as Error).message,
   );
   receipts.receive(payload);
-  while (!registered.has(transport.pid)) await Promise.resolve();
+  await registration.promise;
   const fencing = receipts.fence();
   // A refusal would already have settled by the next task; a join is still waiting.
   await new Promise((resolve) => setTimeout(resolve));
