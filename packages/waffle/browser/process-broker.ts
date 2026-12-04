@@ -631,8 +631,7 @@ export class BrowserProcessBroker {
       this.capturedControllerRevocations.delete(pid);
       this.quiescedControllers.delete(pid);
       this.revokedControllers.delete(pid);
-      const transport = this.rootDirectories.transportFor(pid);
-      this.images.rootRetired(transport, command, this.owners.release(pid));
+      this.images.rootRetired(pid, command, this.owners.release(pid));
       this.rootDirectories.forgetTransport(pid);
       this.terminalOutputs.retire(pid);
       this.rootDirectories.forgetRegistry(pid);

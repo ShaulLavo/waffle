@@ -148,6 +148,7 @@ export type RuntimeFilesystem = Omit<
   | "releaseLanes"
   | "createPrivateIdentity"
   | "exposeProcess"
+  | "handOutLanes"
   | "detachSibling"
   | "beginRuntimeDispose"
   | "drainForDisposal"
@@ -635,10 +636,13 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
    */
   let processesHandedOut =
     processHost !== undefined || preview1Worker !== undefined || processOwnerWorker !== undefined;
-  /** One-way: from here every live and later command root's buffers stay charged. */
+  // Embedder code can reach every process's lanes too: none is refunded before its receipt.
+  if (processesHandedOut) filesystem.handOutLanes();
+  /** One-way: from here every live and later command root's buffers and lanes stay charged. */
   const handOutProcesses = () => {
     if (processesHandedOut) return;
     processesHandedOut = true;
+    filesystem.handOutLanes();
     host?.exposeCommandRoots();
   };
   let commandOwner: CommandOwner | undefined;

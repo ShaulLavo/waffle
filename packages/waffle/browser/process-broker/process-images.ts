@@ -254,11 +254,7 @@ export class ProcessImages {
       readonly hostIdentity: RuntimeHostIdentity | null;
     },
     private readonly host: ImageHost,
-  ) {
-    // A lane handed beyond the runtime must never be refunded, so refunds need exposure.
-    if (options.filesystem.releaseLanes && !options.filesystem.exposeProcess)
-      throw new TypeError("A filesystem that releases lanes must record their exposure");
-  }
+  ) {}
 
   /** `pid`'s admitted transport, handed out: its lanes, and an exec successor's, stay charged. */
   handOut(pid: number): WorkerProcessTransport | undefined {
@@ -299,11 +295,8 @@ export class ProcessImages {
    * have reached them. Until then only weak references wait here, so a proof that never comes
    * leaves them to receipts.
    */
-  rootRetired(
-    root: WorkerProcessTransport | undefined,
-    command: boolean,
-    ownerDropped: Promise<boolean>,
-  ): void {
+  rootRetired(pid: number, command: boolean, ownerDropped: Promise<boolean>): void {
+    const root = this.owners.rootDirectories.transportFor(pid);
     if (!root) return;
     if (!command) {
       this.#directories.forget(workerProcessDirectoryId(root));

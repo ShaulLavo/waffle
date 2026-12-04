@@ -1439,11 +1439,15 @@ test("a lane handed out through the broker's transportFor stays charged after a 
   expect(reservations.ownsBuffer("filesystem-root", kept!.sab)).toBe(true);
 });
 
-test("the broker refuses a filesystem that releases lanes without recording their exposure", async () => {
-  const f = await fixture();
+test("the broker refuses a filesystem that releases lanes without recording their exposure, charging nothing", async () => {
+  const reservations = withheldFinalization();
+  const f = await fixture(async () => 0, reservations);
   const options = Reflect.get(f.broker, "options") as BrowserProcessBrokerOptions;
   const filesystem = { ...options.filesystem, exposeProcess: undefined };
+  const available = reservations.snapshot().availableBytes;
   expect(() => new BrowserProcessBroker({ ...options, filesystem })).toThrow(
     "A filesystem that releases lanes must record their exposure",
   );
+  // Refused before the process owner's fault cell or anything else was allocated.
+  expect(reservations.snapshot().availableBytes).toBe(available);
 });

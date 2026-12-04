@@ -453,8 +453,23 @@ for (const latched of [false, true])
     );
   }, 30_000);
 
-for (const handle of ["transportFor", "networkPathScope", "launchWorker"] as const)
-  test(`a lane the process service's ${handle} handed out keeps its charge after the run`, () => {
+/**
+ * Every hand-out of a process's lanes, through the process service or the exported broker an
+ * injected processHost owns, and through an embedder Worker that records what it is posted.
+ * None pins a lane through `transportFor` itself: the hand-out under test is the only exposure.
+ */
+const laneHandOuts = [
+  ["service", "transportFor"],
+  ["service", "networkPathScope"],
+  ["service", "launchWorker"],
+  ["broker", "transportFor"],
+  ["broker", "networkPathScope"],
+  ["broker", "launchWorker"],
+  ["preview1Worker", "launch"],
+] as const;
+
+for (const [via, handle] of laneHandOuts)
+  test(`a lane handed out through the ${via}'s ${handle} keeps its charge after the run`, () => {
     const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
     runScript(`
       import assert from "node:assert/strict";
@@ -464,24 +479,37 @@ for (const handle of ["transportFor", "networkPathScope", "launchWorker"] as con
       globalThis[Symbol.for("waffle.shared-memory.ledger")]=ledger;
       const {createRuntime}=await import(${url("../runtime.ts")});
       const {commandOwners}=await import(${url("../browser/command-owner.ts")});
-      let service, supervisor, commandBroker;
+      const {BrowserProcessBroker}=await import(${url("../browser/process-broker.ts")});
+      const preview1Url=new URL(${url("../browser/preview1-worker.ts")});
+      let service, supervisor, broker;
       const kept=[];
+      // An embedder Worker: it keeps every lane it is posted, then runs the stock script.
+      const recording=()=>{
+        const worker=new Worker(preview1Url,{type:"module"});
+        const post=worker.postMessage.bind(worker);
+        worker.postMessage=(message,transfer)=>{
+          const sab=message?.runtimeProcess?.data?.filesystem?.sab;
+          if (sab&&!kept.includes(sab)) kept.push(sab);
+          return post(message,transfer);
+        };
+        return worker;
+      };
+      const handOut=()=>"${via}"==="broker"?broker:service;
       const take={
-        transportFor:(pid)=>service.transportFor(pid)?.data.filesystem.sab,
-        networkPathScope:(pid)=>service.networkPathScope(supervisor.get(pid),3).filesystem.sab,
+        transportFor:(pid)=>handOut().transportFor(pid)?.data.filesystem.sab,
+        networkPathScope:(pid)=>handOut().networkPathScope(supervisor.get(pid),3).filesystem.sab,
         launchWorker:()=>undefined,
+        launch:()=>undefined,
       };
-      // An embedder's launcher hands the lanes to its own Worker script.
-      const launcher=(context,processes)=>{
-        const handle=processes.launchWorker(context,{
-          worker:${url("../browser/preview1-worker.ts")},
-          request:{module:context.module,args:context.request.argv,env:context.request.env,interruptible:context.interruptible},
-        });
-        kept.push(commandBroker.transportFor(context.pid).data.filesystem.sab);
-        return handle;
-      };
+      // An embedder's launcher hands the lanes to its own Worker.
+      const launcher=(context,processes)=>("${via}"==="broker"?broker:processes).launchWorker(context,{
+        worker:recording,
+        request:{module:context.module,args:context.request.argv,env:context.request.env,interruptible:context.interruptible},
+      });
       const runtime=createRuntime({
         sharedMemory:platform,
+        ${via === "broker" ? "processHost:(options)=>(broker=new BrowserProcessBroker(options))," : ""}
+        ${via === "preview1Worker" ? "workers:{preview1:recording}," : ""}
         onProcessAdmission:(event)=>{
           try {
             const sab=take.${handle}(event.pid);
@@ -489,9 +517,7 @@ for (const handle of ["transportFor", "networkPathScope", "launchWorker"] as con
           } catch {}
         },
       });
-      service=await runtime.processes();
-      commandBroker=(await commandOwners.get(runtime)()).broker;
-      supervisor=await service.ready();
+      ${via === "preview1Worker" ? "" : "service=await runtime.processes();supervisor=await service.ready();"}
       const {defineProgramPackage,installPrograms}=await import(${url("../programs/index.ts")});
       const {wasiCat}=await import(${url("./fixtures/wasi-cat.ts")});
       const cat=defineProgramPackage({name:"cat",programs:[{path:"/usr/bin/cat",source:async()=>wasiCat()}]});
@@ -506,6 +532,101 @@ for (const handle of ["transportFor", "networkPathScope", "launchWorker"] as con
       await runtime.dispose();
     `);
   });
+
+/** An injected processHost whose filesystem adapter neither refunds through nor exposes lanes. */
+function hookLessHost(adapter: string, body: string): string {
+  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+  return `
+    import assert from "node:assert/strict";
+    const {SharedMemoryLedger,declareSharedMemoryPlatform,bytes}=await import(${url("../memory/reservations.ts")});
+    const platform=declareSharedMemoryPlatform({kind:"bounded",budgetBytes:bytes(64*1024**3),counts:{fixedBuffer:true,sharedMemory:true,privateMemory:true}});
+    const ledger=new SharedMemoryLedger(platform,undefined,()=>({register(){}}));
+    globalThis[Symbol.for("waffle.shared-memory.ledger")]=ledger;
+    const values=Reflect.get(ledger,"values");
+    const {createRuntime}=await import(${url("../runtime.ts")});
+    const {BrowserProcessBroker}=await import(${url("../browser/process-broker.ts")});
+    let broker;
+    const runtime=createRuntime({
+      sharedMemory:platform,
+      processHost:(options)=>{
+        const {releaseLanes,exposeProcess,...filesystem}=options.filesystem;
+        ${adapter}
+        return (broker=new BrowserProcessBroker({...options,filesystem,onError:()=>{}}));
+      },
+    });
+    const service=await runtime.processes();
+    const {defineProgramPackage,installPrograms}=await import(${url("../programs/index.ts")});
+    const {wasiCat}=await import(${url("./fixtures/wasi-cat.ts")});
+    await installPrograms(runtime,[defineProgramPackage({name:"cat",programs:[{path:"/usr/bin/cat",source:async()=>wasiCat()}]})]);
+    await runtime.filesystem.writeFile("/hello","hello");
+    ${body}
+  `;
+}
+
+test("a lane an injected processHost handed out keeps its charge through disposal", () => {
+  runScript(
+    hookLessHost(
+      "",
+      `
+      const kept=[];
+      const stop=setInterval(()=>{
+        for (let pid=1;pid<16;pid++) {
+          const sab=service.transportFor(pid)?.data?.filesystem?.sab;
+          if (sab&&!kept.includes(sab)) kept.push(sab);
+        }
+      },0);
+      assert.deepEqual((await runtime.run("/usr/bin/cat",["/hello"])).exit,{kind:"exited",code:0,status:0});
+      clearInterval(stop);
+      assert.ok(kept.length>=1);
+      await runtime.dispose();
+      // Disposal refunds what it proves unreachable; these lanes left the runtime.
+      const holders=Reflect.get(ledger,"holders");
+      for (const sab of kept) assert.ok(holders.has(values.get(sab)?.id));
+    `,
+    ),
+  );
+}, 30_000);
+
+test("a filesystem adapter that refunds inside its attach rollback cannot refund a handed-out lane", () => {
+  runScript(
+    hookLessHost(
+      `
+        // The adapter skips the spare pool as asked, then refunds the lane on its own.
+        filesystem.attachSpawned=async(template,child)=>{
+          const staged=await options.filesystem.attachSpawned(template,child);
+          return {...staged,rollback:async()=>{
+            await staged.rollback(false);
+            options.reservations.release("filesystem-root",staged.identity.sab);
+          }};
+        };
+      `,
+      `
+      // The page refuses the child after publishing its transport; the embedder takes it.
+      const commands=Reflect.get(broker,"commands");
+      const check=commands.checkAdmission.bind(commands);
+      let served, refused;
+      commands.checkAdmission=(transport)=>{
+        commands.checkAdmission=check;
+        refused=transport.pid;
+        throw new Error("admission refused");
+      };
+      const take=setInterval(()=>{
+        if (refused!==undefined&&!served&&Reflect.get(broker,"transport").get(refused))
+          served=service.transportFor(refused);
+      },0);
+      await runtime.run("/usr/bin/cat",["/hello"]).catch(()=>{});
+      const deadline=Date.now()+5000;
+      while (!served?.data?.filesystem&&Date.now()<deadline) await new Promise((resolve)=>setTimeout(resolve,5));
+      clearInterval(take);
+      await runtime.filesystem.drain();
+      const lane=served?.data?.filesystem?.sab;
+      assert.ok(lane);
+      assert.equal(values.get(lane)?.state,"live");
+      await runtime.dispose();
+    `,
+    ),
+  );
+}, 30_000);
 
 test("an embedder launch that throws keeps the lane it was handed", () => {
   const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
@@ -528,7 +649,7 @@ test("an embedder launch that throws keeps the lane it was handed", () => {
     let lane;
     // The embedder may already have passed the lanes on when its launch fails.
     const launcher=(context,processes)=>{
-      lane=commandBroker.transportFor(context.pid).data.filesystem.sab;
+      lane=Reflect.get(commandBroker,"transport").get(context.pid).data.filesystem.sab;
       return processes.launchWorker(context,{
         worker:()=>{throw new Error("no Worker")},
         request:{module:context.module,args:context.request.argv,env:context.request.env},

@@ -59,7 +59,14 @@ export class SpawnReceipts {
   private readonly settledPids = new Map<number, number>();
   private readonly waiters = new Map<number, Waiter[]>();
 
-  constructor(private readonly host: SpawnReceiptsHost) {}
+  /**
+   * The broker builds this before anything allocates. A lane attached to a transport already
+   * handed out is exposed, never refunded, so a filesystem that refunds lanes must expose them.
+   */
+  constructor(private readonly host: SpawnReceiptsHost) {
+    if (host.filesystem.releaseLanes && !host.filesystem.exposeProcess)
+      throw new TypeError("A filesystem that releases lanes must record their exposure");
+  }
 
   get size(): number {
     return this.received.size;
