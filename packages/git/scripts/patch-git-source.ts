@@ -3,6 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import {
   existsSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   readlinkSync,
   realpathSync,
@@ -11,7 +12,6 @@ import {
   symlinkSync,
   writeFileSync,
 } from "node:fs";
-import { createRequire } from "node:module";
 import { basename, dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -354,74 +354,122 @@ const decodedAbort = "const content = new TextDecoder().decode(entry.content);";
 const binaryAbort = "const content = entry.content;";
 const browserBuffer = "import { Buffer } from 'buffer';\n";
 
-/**
- * The patched copy. The install is only read: Bun's global store shares one copy of each package
- * between every checkout on the machine, so a write into `node_modules` would change Git for
- * every other project. The copy sits in a `node_modules` directory of its own, so bundlers still
- * file its license comments under the package's name.
- */
-export const patchedFiles = ".build/patched/node_modules/isomorphic-git";
-/** The link to the copy that `#isomorphic-git` in `package.json` names. Node refuses an `imports`
- * target with a `node_modules` segment. */
-export const patchedPackage = ".build/isomorphic-git";
+/** Unpatched upstream files the copy needs, with their SHA-256 digests: the manifest (module type,
+ * `sideEffects`, dependencies) and the CommonJS models entry that the `require` condition names. */
+const unchanged = [
+  ["package.json", "a73d5ae691fc61f15c26cb2f16113c5810eb4f6c8446b1cb73994f91c35df326"],
+  ["models/index.cjs", "93373aa065d21950742ac5a6eee28d159cea6407d0a1005a2f188532ffa890f4"],
+];
 
-/** Package files the copy needs unchanged: its manifest (module type, `sideEffects`) and the
- * CommonJS models entry that the `require` condition names. */
-const unchanged = ["package.json", "models/index.cjs"];
+/**
+ * The patched copies, one directory per content digest. The install is only read: Bun's global
+ * store shares one copy of each package between every checkout on the machine, so a write into
+ * `node_modules` would change Git for every other project. Each copy sits at
+ * `<digest>/node_modules/isomorphic-git`, so bundlers still file its license comments under the
+ * package's name.
+ */
+export const patchedCopies = ".build/patched";
+/** The link to the current copy that `#isomorphic-git` in `package.json` names. Node refuses an
+ * `imports` target with a `node_modules` segment. */
+export const patchedPackage = ".build/isomorphic-git";
+const copyPath = "node_modules/isomorphic-git";
 
 /**
  * One bounded upstream correctness patch, applied before bundling or running Git. Reads the
- * package from wherever `root` resolves it and writes the patched files under `<root>/.build`.
- * The copy's own `node_modules` links to the directory that holds the installed package and its
- * dependencies, so those still load from the install.
+ * package from wherever `root` resolves it, builds the patched copy whole under a temporary name,
+ * renames it into place and then repoints the `#isomorphic-git` link with one rename, so readers
+ * see the previous copy or the new one, never a mix. The copy's `node_modules` links each
+ * dependency to where the installed package resolves it.
  */
 export function patchGitSource(root = resolve(import.meta.dirname, "..")) {
   const installed = installedPackage(root);
-  const manifest: unknown = JSON.parse(readFileSync(join(installed, "package.json"), "utf8"));
-  assert.ok(manifest && typeof manifest === "object" && "version" in manifest);
-  assert.equal(manifest.version, "1.44.5");
-  // Check every source before the first write.
-  const files = sources
-    .map(([file, expected]) => {
-      const patched = patchSource(file, readFileSync(join(installed, file), "utf8"), expected);
-      return [file, Buffer.from(patched)] as const;
-    })
-    .concat(unchanged.map((file) => [file, readFileSync(join(installed, file))] as const));
-  const output = resolve(root, patchedFiles);
-  for (const [file, content] of files) writeAtomically(join(output, file), content);
-  linkAtomically(join(output, "node_modules"), dirname(installed));
-  linkAtomically(resolve(root, patchedPackage), relative(resolve(root, ".build"), output));
+  // Check every file before the first write.
+  const files = unchanged
+    .map(
+      ([file, expected]) =>
+        [file, verified(file, readFileSync(join(installed, file)), expected)] as const,
+    )
+    .concat(
+      sources.map(([file, expected]) => {
+        const patched = patchSource(file, readFileSync(join(installed, file), "utf8"), expected);
+        return [file, Buffer.from(patched)] as const;
+      }),
+    );
+  const manifest = JSON.parse(files[0][1].toString("utf8")) as {
+    dependencies: Record<string, string>;
+  };
+  const links = dependencyLinks(installed, root, Object.keys(manifest.dependencies));
+  const copies = resolve(root, patchedCopies);
+  const name = digest(files, links);
+  publishCopy(join(copies, name), files, links);
+  const link = resolve(root, patchedPackage);
+  linkAtomically(link, relative(dirname(link), join(copies, name, copyPath)), copies);
+  removeStaleCopies(copies, name);
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url))
   patchGitSource();
 
-/**
- * The real directory of the isomorphic-git that Node's lookup finds from `root`. Its dependencies
- * are its siblings in the enclosing `node_modules`, as both Bun's isolated and hoisted layouts
- * place them.
- */
+/** The real directory of the isomorphic-git that Node's lookup finds from `root`. */
 export function installedPackage(root: string) {
-  const lookup = createRequire(resolve(root, "package.json")).resolve.paths("isomorphic-git") ?? [];
-  const found = lookup.find((directory) => existsSync(join(directory, "isomorphic-git/package.json")));
-  assert.ok(found, `isomorphic-git is not installed for ${root}`);
-  const directory = realpathSync(join(found, "isomorphic-git"));
-  assert.equal(basename(dirname(directory)), "node_modules", `unexpected install: ${directory}`);
-  assert.ok(
-    !existsSync(join(directory, "node_modules")),
-    `isomorphic-git has nested dependencies, which the patched copy cannot reach: ${directory}`,
-  );
+  const directory = lookup("isomorphic-git", resolve(root));
+  assert.ok(directory, `isomorphic-git is not installed for ${root}`);
   return directory;
+}
+
+/**
+ * The real directory of package `name` as Node's lookup finds it from a module in `from`:
+ * `from/node_modules` first, then each ancestor that is not itself a `node_modules`. This walks
+ * the directories itself because `buffer` names a built-in module.
+ */
+function lookup(name: string, from: string) {
+  for (let directory = from; ; directory = dirname(directory)) {
+    const candidate = join(directory, "node_modules", name);
+    if (basename(directory) !== "node_modules" && existsSync(join(candidate, "package.json")))
+      return realpathSync(candidate);
+    if (dirname(directory) === directory) return undefined;
+  }
+}
+
+/**
+ * Each dependency of the installed package where that package resolves it, nested
+ * `node_modules` first, and `buffer`, which the patch imports, where `root` resolves it: the Git
+ * package declares that dependency.
+ */
+function dependencyLinks(installed: string, root: string, dependencies: readonly string[]) {
+  return dependencies
+    .map((name) => [name, lookup(name, installed)] as const)
+    .concat([["buffer", lookup("buffer", resolve(root))]])
+    .map(([name, target]) => {
+      assert.ok(target, `${name} is not installed for ${installed}`);
+      return [name, target] as const;
+    });
+}
+
+function verified(file: string, content: Buffer, expected: string) {
+  assert.equal(sha256(content), expected, `unrecognized Git source: ${file}`);
+  return content;
+}
+
+function sha256(content: string | Buffer) {
+  return createHash("sha256").update(content).digest("hex");
+}
+
+/** Names a copy by everything in it, so a changed hunk or dependency gets a new directory. */
+function digest(
+  files: readonly (readonly [string, Buffer])[],
+  links: readonly (readonly [string, string])[],
+) {
+  const hash = createHash("sha256");
+  for (const [file, content] of files) hash.update(`${file}\0${sha256(content)}\0`);
+  for (const [name, target] of links) hash.update(`node_modules/${name}\0${target}\0`);
+  return hash.digest("hex").slice(0, 16);
 }
 
 /** Apply every hunk to one upstream file after checking its pristine bytes. */
 function patchSource(file: string, source: string, expected: string) {
   const pristine = pristineSource(file, source);
-  assert.equal(
-    createHash("sha256").update(pristine).digest("hex"),
-    expected,
-    `unrecognized Git source: ${file}`,
-  );
+  verified(file, Buffer.from(pristine), expected);
   assert.equal(pristine.split(original).length, file.startsWith("models/") ? 1 : 2);
   if (file === "index.js" || file === "index.cjs")
     assert.equal(pristine.split(incompleteMerge).length, 2);
@@ -459,26 +507,47 @@ export function pristineSource(file: string, source: string) {
 }
 
 /**
- * Write `content` under a unique temporary name and rename it over `path`, so a reader sees the
- * old file or the new one, never a partial one. Concurrent builds write the same bytes, and an
- * interrupted run leaves at most a stray temporary file that the next run ignores.
+ * Write the copy under a temporary name and rename the finished directory to `directory`. A
+ * concurrent build that published the same digest first wrote the same bytes, so its copy stands.
  */
-function writeAtomically(path: string, content: Buffer) {
-  if (unlessMissing(() => readFileSync(path))?.equals(content)) return;
-  mkdirSync(dirname(path), { recursive: true });
-  const temporary = `${path}.${process.pid}-${randomUUID()}.tmp`;
+function publishCopy(
+  directory: string,
+  files: readonly (readonly [string, Buffer])[],
+  links: readonly (readonly [string, string])[],
+) {
+  if (existsSync(directory)) return;
+  const temporary = `${directory}.tmp-${process.pid}-${randomUUID()}`;
   try {
-    writeFileSync(temporary, content, { flag: "wx" });
-    renameSync(temporary, path);
+    for (const [file, content] of files) {
+      const path = join(temporary, copyPath, file);
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(path, content);
+    }
+    for (const [name, target] of links) {
+      const path = join(temporary, copyPath, "node_modules", name);
+      mkdirSync(dirname(path), { recursive: true });
+      symlinkSync(target, path, "junction");
+    }
+    renameInto(temporary, directory);
   } finally {
-    rmSync(temporary, { force: true });
+    rmSync(temporary, { recursive: true, force: true });
   }
 }
 
-/** Point the link at `path` to `target`, replacing an older link with one rename. */
-function linkAtomically(path: string, target: string) {
+function renameInto(temporary: string, directory: string) {
+  try {
+    renameSync(temporary, directory);
+  } catch (error) {
+    const code = errorCode(error);
+    if ((code !== "EEXIST" && code !== "ENOTEMPTY") || !existsSync(directory)) throw error;
+  }
+}
+
+/** Point the link at `path` to `target`, replacing an older link with one rename. The temporary
+ * link lives in `scratch`, where a killed run's leftover is removed as stale. */
+function linkAtomically(path: string, target: string, scratch: string) {
   if (unlessMissing(() => readlinkSync(path)) === target) return;
-  const temporary = `${path}.${process.pid}-${randomUUID()}.tmp`;
+  const temporary = join(scratch, `link.tmp-${process.pid}-${randomUUID()}`);
   symlinkSync(target, temporary, "junction");
   try {
     renameSync(temporary, path);
@@ -487,12 +556,34 @@ function linkAtomically(path: string, target: string) {
   }
 }
 
+/** Remove copies of other digests, and temporary directories whose build has exited. */
+function removeStaleCopies(copies: string, current: string) {
+  for (const entry of readdirSync(copies)) {
+    const builder = /\.tmp-(\d+)-/.exec(entry)?.[1];
+    if (entry === current || (builder && running(Number(builder)))) continue;
+    rmSync(join(copies, entry), { recursive: true, force: true });
+  }
+}
+
+function running(pid: number) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return errorCode(error) === "EPERM";
+  }
+}
+
 /** `read()`, or `undefined` when the path does not exist yet. */
 function unlessMissing<T>(read: () => T) {
   try {
     return read();
   } catch (error) {
-    if (error instanceof Error && "code" in error && error.code === "ENOENT") return undefined;
+    if (errorCode(error) === "ENOENT") return undefined;
     throw error;
   }
+}
+
+function errorCode(error: unknown) {
+  return error instanceof Error && "code" in error ? error.code : undefined;
 }

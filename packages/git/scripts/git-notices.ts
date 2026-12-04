@@ -2,14 +2,14 @@ import assert from "node:assert/strict";
 import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { Buffer } from "buffer/index.js";
-import { installedPackage, patchedFiles } from "./patch-git-source.ts";
+import { installedPackage, patchedCopies } from "./patch-git-source.ts";
 const inputs: unknown = JSON.parse(await readFile(".build/git-inputs.json", "utf8"));
 assert.ok(Array.isArray(inputs), "Build Git before generating its notices");
 const packages = new Set<string>();
 for (const input of inputs) {
   assert.equal(typeof input, "string");
   // The patched copy carries the installed package's notices.
-  if (input.startsWith(`${patchedFiles}/`)) {
+  if (input.startsWith(`${patchedCopies}/`)) {
     packages.add(installedPackage("."));
     continue;
   }
