@@ -631,11 +631,26 @@ async function restoreFile(context: GitContext, untracked: string, filepath: str
     throw new RestoreFailure(`fatal: cannot create directory at '${blocked}': File exists\n`);
   if (await worktreeEntry(context, filepath)) return `${filepath} already exists, no checkout\n`;
   const { blob } = await git.readBlob({ ...context, oid: untracked, filepath });
+  await createDirectories(context, filepath, directories);
   await new FileSystem(context.fs).write(`${context.dir}/${filepath}`, blob).catch((error: unknown) => {
     throw new RestoreFailure(`error: unable to create file ${filepath}: ${strerror(error)}\n`);
   });
-  for (const directory of leadingDirectories(filepath)) directories.add(directory);
   return "";
+}
+
+/**
+ * Create the leading directories of `path` that `blockingDirectory` found missing, as native's
+ * `create_directories` does: a directory it cannot create stops the restore with
+ * `cannot create directory at '<dir>'` and the error.
+ */
+async function createDirectories(context: GitContext, path: string, directories: Set<string>) {
+  for (const directory of leadingDirectories(path)) {
+    if (directories.has(directory)) continue;
+    await context.fs.promises.mkdir(`${context.dir}/${directory}`).catch((error: unknown) => {
+      throw new RestoreFailure(`fatal: cannot create directory at '${directory}': ${strerror(error)}\n`);
+    });
+    directories.add(directory);
+  }
 }
 
 /** The first leading directory of `path` that is a link or a file, skipping `directories`. */

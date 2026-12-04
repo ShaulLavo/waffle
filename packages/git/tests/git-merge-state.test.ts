@@ -1128,6 +1128,21 @@ function stashWithUntrackedDirectory(dir: string) {
   git("stash", "-q", "-u");
 }
 
+/**
+ * A stash with untracked `d/sub/x` and `z`, then an empty directory `d` that may not be written,
+ * so the restore cannot create `d/sub`.
+ */
+const untrackedBelowReadOnly = then(stashWithStaged, (dir) => {
+  const git = nativeIn(dir);
+  git("stash", "pop", "-q", "--index");
+  mkdirSync(join(dir, "d/sub"), { recursive: true });
+  writeFileSync(join(dir, "d/sub/x"), "x untracked\n");
+  writeFileSync(join(dir, "z"), "z untracked\n");
+  git("stash", "-q", "-u");
+  mkdirSync(join(dir, "d"));
+  chmodSync(join(dir, "d"), 0o555);
+});
+
 /** `stashWithUntrackedDirectory`, then a link to the directory `other`, or a file, where the
  * directory `d` was. */
 function untrackedDirectoryReplaced(link: boolean) {
@@ -1181,6 +1196,7 @@ const applies: [string, (dir: string) => unknown, string[]][] = [
   ["a resolved merge", mergingOverStash, ["stash", "apply", "--index"]],
   ["a resolved merge", mergingOverStash, ["stash", "apply"]],
   ["a link where a directory of untracked files was", untrackedDirectoryReplaced(true), ["stash", "pop"]],
+  ["a directory that may not be written above untracked files", untrackedBelowReadOnly, ["stash", "pop"]],
   ["a link where a directory of untracked files was", untrackedDirectoryReplaced(true), ["stash", "pop", "--index"]],
   ["a link where a directory of untracked files was", untrackedDirectoryReplaced(true), ["stash", "apply"]],
   ["a file where a directory of untracked files was", untrackedDirectoryReplaced(false), ["stash", "pop"]],
