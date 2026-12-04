@@ -12,7 +12,8 @@ import {
   text,
   type GitContext,
 } from "./git-context";
-import { withIndexLock } from "./git-index";
+import { requireMergedIndex, withIndexLock } from "./git-index";
+import { removeBranchState } from "./git-merge";
 import { requireNewPaths, requireSafeNames } from "./git-names";
 
 export async function gitStash(context: GitContext, args: readonly string[]) {
@@ -42,7 +43,10 @@ export async function gitStash(context: GitContext, args: readonly string[]) {
   const refIdx = stashIndex(parsed.paths[1]);
   if (op !== "push" && op !== "clear" && refIdx >= entries.length)
     throw new GitFailure("no stash entry found", 1);
-  if (op === "push") return withIndexLock(context, () => push(context, parsed));
+  // Native maps a failed subcommand to 128, but a push it assumed (`git stash`, `git stash -m x`)
+  // to 1.
+  const failure = parsed.paths[0] === undefined ? 1 : 128;
+  if (op === "push") return withIndexLock(context, () => push(context, parsed, failure));
   if (op === "clear" || op === "drop") {
     await git.stash({ ...context, op, refIdx });
     return;
@@ -89,9 +93,9 @@ async function stashEntries(context: GitContext) {
     });
 }
 
-async function push(context: GitContext, parsed: ReturnType<typeof options>) {
-  if (await exists(context.fs, `${context.gitdir}/MERGE_HEAD`))
-    throw new GitFailure("finish or abort the current merge first", 1);
+async function push(context: GitContext, parsed: ReturnType<typeof options>, failure: number) {
+  // Native refreshes the index first; with a resolved merge the stash is saved as usual.
+  await requireMergedIndex(context, "could not write index", failure);
   await requireSafeNames(context);
   // Upstream's scan writes refreshed stats to the index; the push may still refuse a new path.
   const rows = await git.statusMatrix({ ...context, refresh: false });
@@ -121,6 +125,8 @@ async function push(context: GitContext, parsed: ReturnType<typeof options>) {
   await saveEntry(context, oid, label);
   await git.checkout({ ...context, ref: head, noUpdateHead: true, force: true });
   for (const path of untracked) await context.fs.promises.unlink(`${context.dir}/${path}`);
+  // Native resets with `git reset --hard`, which ends any merge, cherry-pick or revert.
+  await removeBranchState(context, false);
 }
 
 /**
@@ -164,20 +170,16 @@ interface TreeFile {
   readonly oid: string;
 }
 
-/** The index's stage-0 entries. Like `git.commit` from the index, refuse unmerged paths. */
+/** The index's entries. The push refused unmerged ones, holding the index lock. */
 async function indexEntries(context: GitContext) {
   const entries = new Map<string, TreeFile>();
-  const unmerged: string[] = [];
   await GitIndexManager.acquire(
     { fs: new FileSystem(context.fs), gitdir: context.gitdir, cache: context.cache },
     (index) => {
-      for (const entry of index.entriesFlat) {
-        if (entry.flags.stage) unmerged.push(entry.path);
-        else entries.set(entry.path, { mode: entry.mode, oid: entry.oid });
-      }
+      for (const entry of index.entriesFlat)
+        entries.set(entry.path, { mode: entry.mode, oid: entry.oid });
     },
   );
-  if (unmerged.length) throw new git.Errors.UnmergedPathsError(unmerged);
   return entries;
 }
 
@@ -246,6 +248,7 @@ async function apply(context: GitContext, oid: string, restoreIndex: boolean) {
   const [base, index, untracked] = commit.parent;
   if (!base || !index || commit.parent.length > 3) throw new GitFailure("invalid stash commit");
   await requireSafeNames(context, [oid].concat(commit.parent));
+  await requireMergedIndex(context, "could not write index", 128);
   await clean(context);
   if ((await git.resolveRef({ ...context, ref: "HEAD" })) !== base)
     throw new GitFailure("stash apply currently requires its original HEAD", 1);

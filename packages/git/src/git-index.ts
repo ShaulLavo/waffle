@@ -1,6 +1,6 @@
 import { GitIndexManager } from "#isomorphic-git/managers";
 import { FileSystem } from "#isomorphic-git/models";
-import { GitFailure, type GitContext } from "./git-context";
+import { GitFailure, output, type GitContext } from "./git-context";
 
 /** Read upstream's parsed conflict stages rather than infer them from worktree text. */
 export async function conflictStatus(context: Pick<GitContext, "fs" | "gitdir" | "cache">) {
@@ -12,6 +12,17 @@ export async function conflictStatus(context: Pick<GitContext, "fs" | "gitdir" |
     },
   );
   return result;
+}
+
+/**
+ * Refuse an index with unmerged entries, as native `refresh_index` does for checkout and stash:
+ * each unmerged path is named on stdout (`<path>: needs merge`), then the command fails.
+ */
+export async function requireMergedIndex(context: GitContext, message: string, status: number) {
+  const paths = Array.from((await conflictStatus(context)).keys());
+  if (!paths.length) return;
+  await output(context, paths.map((path) => `${path}: needs merge\n`).join(""));
+  throw new GitFailure(message, status);
 }
 
 function addConflict(result: Map<string, string>, entry: unknown) {

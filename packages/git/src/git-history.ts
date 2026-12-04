@@ -1,5 +1,5 @@
-import { clearMerge } from "./git-merge";
-import { withIndexLock } from "./git-index";
+import { removeBranchState, removeMergeState } from "./git-merge";
+import { requireMergedIndex, withIndexLock } from "./git-index";
 import { requireSafeNames } from "./git-names";
 import {
   commitOf,
@@ -12,7 +12,7 @@ import * as git from "#isomorphic-git";
 import {
   arity,
   clean,
-  configBool,
+  configFlag,
   GitFailure,
   identity,
   exists,
@@ -54,7 +54,7 @@ async function commit(context: GitContext, message: string, allowEmpty: boolean)
       disallowEmpty: parent === undefined && !allowEmpty,
       parent,
     });
-    if (parent) await clearMerge(context);
+    if (parent) await removeMergeState(context);
   } catch (error) {
     if (error && typeof error === "object" && "code" in error && error.code === "EmptyCommitError")
       throw new GitFailure("nothing to commit", 1);
@@ -162,13 +162,13 @@ async function requireMerged(context: GitContext, ref: string) {
 export async function gitCheckout(context: GitContext, args: readonly string[]) {
   const parsed = options(args, [], ["-b"]);
   const guess = await guessEnabled(context);
-  await requireNoMerge(context);
   arity(parsed.paths, parsed.named.has("-b") ? 0 : 1, 1);
   const created = parsed.named.get("-b");
-  if (created !== undefined) return createBranch(context, created, parsed.paths[0]);
   const name = parsed.paths[0]!;
-  if (name === "HEAD" || name === "@") return checkoutHead(context, name);
-  return switchTo(context, name, true, guess);
+  if (created !== undefined) await createBranch(context, created, parsed.paths[0], false);
+  else if (name === "HEAD" || name === "@") await checkoutHead(context, name);
+  else await switchTo(context, name, true, guess);
+  await removeBranchState(context, true);
 }
 
 /** Native checks out `HEAD` (and `@`) in place: HEAD stays attached and local changes stay. An
@@ -180,7 +180,10 @@ async function checkoutHead(context: GitContext, name: string) {
   if (head === undefined)
     throw new GitFailure(`pathspec '${name}' did not match a local revision`, 1);
   // Native parses HEAD's commit, and with it `.git/shallow`, holding the index lock.
-  await withIndexLock(context, () => commitOf(context, head.oid));
+  await withIndexLock(context, async () => {
+    await commitOf(context, head.oid);
+    await requireMergedIndex(context, UNRESOLVED, 1);
+  });
 }
 
 /** `switch` is checkout restricted to branches: `-c` creates, otherwise the name must be a
@@ -188,16 +191,31 @@ async function checkoutHead(context: GitContext, name: string) {
 export async function gitSwitch(context: GitContext, args: readonly string[]) {
   const parsed = options(args, [], ["-c", "--create"]);
   const created = parsed.named.get("-c") ?? parsed.named.get("--create");
-  if (created !== undefined) return gitCheckout(context, ["-b", created].concat(parsed.paths));
-  arity(parsed.paths, 1, 1);
   const guess = await guessEnabled(context);
-  await requireNoMerge(context);
-  return switchTo(context, parsed.paths[0]!, false, guess);
+  arity(parsed.paths, created === undefined ? 1 : 0, 1);
+  if (created !== undefined) await createBranch(context, created, parsed.paths[0], true);
+  else await switchTo(context, parsed.paths[0]!, false, guess);
+  await removeBranchState(context, true);
 }
 
-async function requireNoMerge(context: GitContext) {
+/**
+ * Native `die_if_some_operation_in_progress`, which `switch` runs once the name is resolved and
+ * `checkout` never does. It sees a merge when `MERGE_HEAD` passes `stat`, and a cherry-pick or
+ * revert when its head resolves.
+ */
+async function requireNoOperation(context: GitContext) {
   if (await exists(context.fs, `${context.gitdir}/MERGE_HEAD`))
-    throw new GitFailure("finish or abort the current merge first", 1);
+    throw inProgress("merging", "merge");
+  if ((await exactRef(context, "CHERRY_PICK_HEAD")) !== undefined)
+    throw inProgress("cherry-picking", "cherry-pick");
+  if ((await exactRef(context, "REVERT_HEAD")) !== undefined)
+    throw inProgress("reverting", "revert");
+}
+
+function inProgress(operation: string, command: string) {
+  return new GitFailure(
+    `cannot switch branch while ${operation}\nConsider "git ${command} --quit" or "git worktree add".`,
+  );
 }
 
 /**
@@ -208,8 +226,11 @@ async function requireNoMerge(context: GitContext) {
 async function switchTo(context: GitContext, name: string, detach: boolean, guess: boolean) {
   const branch = `refs/heads/${name}`;
   const local = await exactRef(context, branch);
-  if (local !== undefined)
-    return install(context, branch, await requireCommit(context, local, name));
+  if (local !== undefined) {
+    const commit = await requireCommit(context, local, name);
+    if (!detach) await requireNoOperation(context);
+    return install(context, branch, commit);
+  }
   const revision = await resolveRevision(context, name);
   if (revision === undefined) return checkoutGuess(context, name, detach, guess);
   const commit = await requireCommit(context, revision.oid, name);
@@ -220,8 +241,7 @@ async function switchTo(context: GitContext, name: string, detach: boolean, gues
 /** Install a full branch ref, or a commit to detach at, after the preflight. */
 async function install(context: GitContext, ref: string, commit: string) {
   await withIndexLock(context, async () => {
-    await requireSafeNames(context, [commit]);
-    await clean(context);
+    await preflight(context, commit);
     await git.checkout({ ...context, ref });
   });
 }
@@ -229,9 +249,8 @@ async function install(context: GitContext, ref: string, commit: string) {
 /** Native's `checkout.guess`, which checkout and switch read before anything else. Native's
  * config callback parses every entry in order, so any value that is not a boolean fails them
  * all, and the last one wins. */
-async function guessEnabled(context: GitContext) {
-  const values: unknown[] = await git.getConfigAll({ ...context, path: "checkout.guess" });
-  return values.reduce<boolean>((_, value) => configBool("checkout.guess", String(value)), true);
+function guessEnabled(context: GitContext) {
+  return configFlag(context, "checkout.guess", true);
 }
 
 /** Unless `checkout.guess` is false, a name only one remote has becomes a local tracking
@@ -247,9 +266,9 @@ async function checkoutGuess(context: GitContext, name: string, detach: boolean,
     throw new GitFailure(`pathspec '${name}' did not match a local revision`, 1);
   if (tracking === undefined) throw new GitFailure(`invalid reference: ${name}`, 128);
   const commit = await requireCommit(context, tracking.oid, name);
+  if (!detach) await requireNoOperation(context);
   await withIndexLock(context, async () => {
-    await requireSafeNames(context, [commit]);
-    await clean(context);
+    await preflight(context, commit);
     await createAndCheckout(context, name, commit, async () => {
       // Upstream inserts each new key at the top of its section; this leaves native's order.
       await git.setConfig({ ...context, path: `branch.${name}.merge`, value: `refs/heads/${name}` });
@@ -264,7 +283,12 @@ async function checkoutGuess(context: GitContext, name: string, detach: boolean,
  * With no start point, native skips `merge_working_tree`: it creates the branch at HEAD and
  * attaches HEAD to it, and leaves the index and work tree alone, with no index lock.
  */
-async function createBranch(context: GitContext, branch: string, given: string | undefined) {
+async function createBranch(
+  context: GitContext,
+  branch: string,
+  given: string | undefined,
+  switching: boolean,
+) {
   const start = given ?? "HEAD";
   const revision = await resolveRevision(context, start);
   const notCommit = `'${start}' is not a commit and a branch '${branch}' cannot be created from it`;
@@ -273,13 +297,23 @@ async function createBranch(context: GitContext, branch: string, given: string |
   if (refs.length > 1) throw new GitFailure(`ambiguous object name: '${start}'`, 128);
   const commit = await commitOf(context, refs[0]?.oid ?? revision.oid);
   if (commit === undefined) throw new GitFailure(notCommit, 128);
+  if (switching) await requireNoOperation(context);
   if (given === undefined)
     return git.branch({ ...context, ref: branch, object: commit, checkout: true });
   return withIndexLock(context, async () => {
-    await requireSafeNames(context, [commit]);
-    await clean(context);
+    await preflight(context, commit);
     await createAndCheckout(context, branch, commit);
   });
+}
+
+const UNRESOLVED = "you need to resolve your current index first";
+
+/** What native `merge_working_tree` refuses before a two-way checkout, holding the index lock:
+ * a raw name, unmerged entries, then local changes. */
+async function preflight(context: GitContext, commit: string) {
+  await requireSafeNames(context, [commit]);
+  await requireMergedIndex(context, UNRESOLVED, 1);
+  await clean(context);
 }
 
 async function requireCommit(context: GitContext, oid: string, name: string) {
