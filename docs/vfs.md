@@ -31,6 +31,10 @@ Every runtime also mounts tmpfs at `/run`, procfs at `/proc` and devfs at `/dev`
 in one runtime, including a memory root, share a 512 MiB budget. A write past it fails with
 `ENOSPC`.
 
+With `createMountPoint: true`, disk mounts check the path and workspace before creating missing
+directories. Once created, those directories remain if opening or attaching the disk fails, as
+they would after `mkdir -p` followed by a failed mount.
+
 OPFS work runs in a second worker, the OPFS I/O worker, so synchronous access handles never block
 the kernel worker's turn.
 
