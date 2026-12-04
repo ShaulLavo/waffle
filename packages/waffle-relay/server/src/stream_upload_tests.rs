@@ -85,24 +85,31 @@ fn poll_saturated(pump: &mut Pump<'_, UploadClient>, cx: &mut Context<'_>) -> Po
     }
 }
 
+async fn slow_target() -> (TcpStream, TcpStream) {
+    let listener = TcpSocket::new_v4().unwrap();
+    // Set the receive buffer before the handshake so the target stalls without reading.
+    listener.set_recv_buffer_size(4096).unwrap();
+    listener.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let listener = listener.listen(1).unwrap();
+    let target = dial(listener.local_addr().unwrap(), WINDOW).await.unwrap();
+    let (reader, _) = listener.accept().await.unwrap();
+    // Isolate the unsent limit from the size of the kernel's general send buffer.
+    SockRef::from(&target)
+        .set_send_buffer_size(1 << 20)
+        .unwrap();
+    (target, reader)
+}
+
+fn test_relay() -> Relay {
+    let policy = Policy::new(&[3; 32], Vec::new(), None, Limits::default(), Vec::new()).unwrap();
+    Relay::for_tests(policy)
+}
+
 #[tokio::test]
 async fn slow_target_bounds_unsent_upload_and_withholds_credit() {
     tokio::time::timeout(Duration::from_secs(15), async {
-        let listener = TcpSocket::new_v4().unwrap();
-        // Set the receive buffer before the handshake so the target stalls without reading.
-        listener.set_recv_buffer_size(4096).unwrap();
-        listener.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        let listener = listener.listen(1).unwrap();
-        let target = dial(listener.local_addr().unwrap(), WINDOW).await.unwrap();
-        let (mut reader, _) = listener.accept().await.unwrap();
-        // Isolate the unsent limit from the size of the kernel's general send buffer.
-        SockRef::from(&target)
-            .set_send_buffer_size(1 << 20)
-            .unwrap();
-
-        let policy =
-            Policy::new(&[3; 32], Vec::new(), None, Limits::default(), Vec::new()).unwrap();
-        let relay = Relay::for_tests(policy);
+        let (target, mut reader) = slow_target().await;
+        let relay = test_relay();
         let counters = FlowCounters::default();
         let mut client = UploadClient;
         let mut pump = Pump::new(
@@ -125,6 +132,49 @@ async fn slow_target_bounds_unsent_upload_and_withholds_credit() {
         assert_eq!(read.unwrap() as u64, received);
         assert!(contents.iter().all(|&byte| byte == PAYLOAD[0]));
         assert_eq!(counters.credit_handed.load(Ordering::Relaxed), received);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn target_reset_does_not_credit_a_held_upload() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let (target, mut reader) = slow_target().await;
+        let relay = test_relay();
+        let counters = FlowCounters::default();
+        let mut client = UploadClient;
+        let mut pump = Pump::new(
+            &mut client,
+            target,
+            FlowState::new(WINDOW, WINDOW),
+            &counters,
+            &relay,
+        );
+
+        reader.shutdown().await.unwrap();
+        let eof = poll_fn(|cx| pump.poll_target_read(cx)).await;
+        assert!(matches!(eof, Step::TargetEof));
+        pump.handle(eof).unwrap();
+        poll_fn(|cx| poll_saturated(&mut pump, cx)).await;
+        assert!(pump.target_written >= (WINDOW / 4) as usize);
+        let credit_before = pump.inbox.state.credit_handed;
+
+        pump.inbox.fin().unwrap();
+        SockRef::from(&reader)
+            .set_linger(Some(Duration::ZERO))
+            .unwrap();
+        drop(reader);
+        pump.target.writable().await.unwrap();
+
+        // Visit the held write first, then the carrier before the next target write.
+        pump.turn = 2;
+        let end = pump.run().await;
+        assert_eq!(end, TARGET_RESET);
+        assert_eq!(
+            pump.inbox.state.credit_handed, credit_before,
+            "returned upload credit after the target reset"
+        );
     })
     .await
     .unwrap();

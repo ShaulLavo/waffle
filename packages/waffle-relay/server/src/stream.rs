@@ -390,10 +390,12 @@ fn check_target_writable(target: &TcpStream) -> io::Result<()> {
         events: libc::POLLOUT,
         revents: 0,
     };
+    // Linux can report POLLOUT alongside a terminal event after a reset.
+    let terminal = libc::POLLERR | libc::POLLHUP | libc::POLLNVAL;
     // SAFETY: fd points to one initialized pollfd and the borrowed socket keeps its fd live.
     match unsafe { libc::poll(&mut fd, 1, 0) } {
         0 => Err(io::ErrorKind::WouldBlock.into()),
-        1 if fd.revents & libc::POLLOUT != 0 => Ok(()),
+        1 if fd.revents & terminal == 0 && fd.revents & libc::POLLOUT != 0 => Ok(()),
         1 => Err(io::ErrorKind::BrokenPipe.into()),
         _ => Err(io::Error::last_os_error()),
     }
