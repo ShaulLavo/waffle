@@ -6,7 +6,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { fillPayload } from "../support/payload.ts";
 
 export const BLOCK = 1 << 20;
-/** DATA payload size and stamp spacing. Every frame starts on a stamp. */
+/** Maximum DATA payload size and spacing between absolute-offset stamps. */
 export const FRAME = 65536;
 
 export function benchBlock(seed: number): Uint8Array {

@@ -208,17 +208,27 @@ async function upload(carrier: Carrier, seed: number, length: number) {
   let wake = () => {};
   carrier.ws.addEventListener("message", (event) => {
     const bytes = new Uint8Array(event.data as ArrayBuffer);
-    if (bytes[0] === 2) sendCredit += new DataView(bytes.buffer).getUint32(1);
+    if (bytes[0] !== 2) return;
+    sendCredit += new DataView(bytes.buffer).getUint32(1);
     wake();
   });
-  // send() copies the frame out, so one buffer serves every frame.
+  // Generate one stamped block at a time and slice it to fit available credit. The relay may
+  // coalesce a remainder below its credit threshold while waiting for the client to send again.
   const scratch = new Uint8Array(1 + FRAME);
+  let frameBytes = 0;
+  let frameOffset = 0;
   for (let sent = 0; sent < length;) {
-    const size = Math.min(FRAME, length - sent);
-    while (sendCredit < size) await new Promise<void>((resolve) => (wake = resolve));
-    const frame = scratch.subarray(0, 1 + size);
-    benchFrame(block, sent, frame.subarray(1));
-    carrier.ws.send(frame);
+    if (sendCredit === 0) await new Promise<void>((resolve) => (wake = resolve));
+    if (frameOffset === frameBytes) {
+      frameBytes = Math.min(FRAME, length - sent);
+      frameOffset = 0;
+      benchFrame(block, sent, scratch.subarray(1, 1 + frameBytes));
+    }
+    const size = Math.min(sendCredit, frameBytes - frameOffset);
+    // send() copies. The byte before the next payload is either the prefix or already sent.
+    scratch[frameOffset] = 0;
+    carrier.ws.send(scratch.subarray(frameOffset, frameOffset + 1 + size));
+    frameOffset += size;
     sendCredit -= size;
     sent += size;
   }
