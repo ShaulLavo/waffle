@@ -93,6 +93,14 @@ export interface ResolvePolicy {
   readonly followFinal: boolean;
   readonly allowMissingLeaf: boolean;
   readonly createMissingDirsMode?: number;
+  readonly allowMissingPrefix?: boolean;
+  readonly checkDirectoryComponents?: boolean;
+  readonly onCreatedDirectory?: (
+    mount: MountNode,
+    parent: InodeId,
+    name: Uint8Array,
+    inode: InodeId,
+  ) => void;
   readonly confineToMount: boolean;
   readonly rejectDotDotEscape?: boolean;
   readonly allowMagicLinks: boolean;
@@ -385,6 +393,7 @@ export async function createIntermediateDirectory(params: {
   readonly mode: number;
   readonly caller: CallerContext;
   readonly emitMutation: (event: MutationWatchEvent) => Promise<void>;
+  readonly onCreated?: (inode: InodeId) => void;
 }): Promise<{ readonly inode: InodeRecord; readonly entryVersion: string }> {
   validateEntryName(params.name);
   checkInodeAccess(params.caller, params.parent, ACCESS_WRITE | ACCESS_EXEC, params.flags);
@@ -401,6 +410,7 @@ export async function createIntermediateDirectory(params: {
     expectParentRevision: params.parent.dirRevision,
   });
   const created = applied.inode!;
+  params.onCreated?.(created.ino);
   await params.emitMutation({
     mountId: params.mountId,
     driver: params.driver,

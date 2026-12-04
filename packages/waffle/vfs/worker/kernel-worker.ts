@@ -735,6 +735,7 @@ export class VfsKernelWorkerHost {
     let opened: OpenedDisk | undefined;
     let driver: DiskfsDriver | undefined;
     let openingDriver: Promise<DiskfsDriver> | undefined;
+    let rollbackMountPoint: (() => Promise<void>) | undefined;
     const onBootstrapAbort = () => {
       opened?.abort?.(abortError(openSignal, "Diskfs bootstrap cancelled"));
     };
@@ -744,6 +745,8 @@ export class VfsKernelWorkerHost {
         openSignal,
         "Diskfs open cancelled",
       );
+      if (spec.createMountPoint ?? spec.at !== "/")
+        rollbackMountPoint = await this.engine.createMountPoint(spec.at, parsed);
       // The page's OPFS I/O Worker serves only a root whose storage resolved to OPFS.
       if (target.backend !== "opfs") {
         spec.opfsPort?.close();
@@ -793,7 +796,6 @@ export class VfsKernelWorkerHost {
       return info;
     } catch (error) {
       if (!driver && openSignal.aborted) onBootstrapAbort();
-      // A refused or cancelled mount releases the workspace lock now, not at runtime disposal.
       if (driver) await driver.release().catch(() => {});
       else
         void openingDriver?.then(
@@ -802,6 +804,7 @@ export class VfsKernelWorkerHost {
         );
       await opened?.close().catch(() => {});
       releaseLock?.();
+      await rollbackMountPoint?.();
       throw error;
     }
   }
@@ -995,7 +998,7 @@ export class VfsKernelWorkerHost {
         readOnly: spec.readOnly ?? false,
         noexec: spec.noexec ?? false,
         nodev: spec.nodev ?? false,
-        createMountPoint: spec.createMountPoint ?? spec.at !== "/",
+        createMountPoint: false,
       },
       ROOT_CALLER,
       parsed,

@@ -1,8 +1,9 @@
 import { fileURLToPath } from "node:url";
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import { SharedFilesystem } from "../browser/shared-fs.js";
 import { createRuntime, type Runtime } from "../index.js";
 import { WORKSPACE_CATALOG_NAME } from "../vfs/diskfs/workspace-catalog.js";
+import { VfsEngine } from "../vfs/engine.js";
 import { Errno } from "../vfs/errno.js";
 import { createBrowserWorkspacesApi } from "../workspaces.js";
 import {
@@ -48,6 +49,37 @@ const diskMount = (workspace: string, at = "/mnt") =>
   ({ at, type: "diskfs", workspace, createMountPoint: true }) as const;
 
 const volumeName = (id: string): string => `waffle-diskfs-${id}`;
+
+test.each(["unknown", "busy"])(
+  "a failed %s mount leaves no directories after reopen",
+  async (reason) => {
+    withBrowserStorage();
+    const workspaces = createBrowserWorkspacesApi();
+    const { id } = await workspaces.create({ name: "busy target" });
+    const held = reason === "busy" ? await workspaces.open(id) : undefined;
+    if (held) cleanup.push(() => held.close());
+    const openRoot = () =>
+      new SharedFilesystem({
+        storage: "indexeddb",
+        name: "rollback-root",
+        worker: () => new (kernelWorkerClass())() as unknown as Worker,
+      });
+    const fs = openRoot();
+    cleanup.push(() => fs.dispose());
+    await fs.ready();
+    const workspace = reason === "busy" ? id : crypto.randomUUID();
+    expect(
+      await rejection(fs.mounts.mount(diskMount(workspace, "/failed-mount/nested"))),
+    ).toMatchObject({ errno: reason === "busy" ? Errno.EBUSY : Errno.ENOENT });
+    expect(await fs.lookup("/failed-mount")).toBeUndefined();
+    await fs.sync();
+    await fs.dispose();
+    const reopened = openRoot();
+    cleanup.push(() => reopened.dispose());
+    await reopened.ready();
+    expect(await reopened.lookup("/failed-mount")).toBeUndefined();
+  },
+);
 
 test("invalid disk mount paths fail before locking or opening storage", async () => {
   const { idb, locks } = withBrowserStorage();
@@ -194,6 +226,7 @@ interface IndexedDbOverrides {
   readonly databases?: () => Promise<readonly { readonly name: string }[]>;
   /** Opening the catalog fails with this error. */
   readonly catalogOpenFails?: DOMException;
+  readonly volumeOpenFails?: string;
 }
 
 /** Install `idb` behind overrides of the factory's listing and catalog open. */
@@ -212,10 +245,14 @@ function overrideIndexedDb(idb: FakeIndexedDb, overrides: IndexedDbOverrides): v
   const factory = new Proxy(idb, {
     get(target, key) {
       if (key === "databases") return overrides.databases;
-      if (key === "open" && overrides.catalogOpenFails) {
-        const error = overrides.catalogOpenFails;
-        return (name: string) =>
-          name === WORKSPACE_CATALOG_NAME ? failedOpen(error) : target.open(name);
+      if (key === "open" && (overrides.catalogOpenFails || overrides.volumeOpenFails)) {
+        return (name: string) => {
+          if (name === WORKSPACE_CATALOG_NAME && overrides.catalogOpenFails)
+            return failedOpen(overrides.catalogOpenFails);
+          if (name === overrides.volumeOpenFails)
+            return failedOpen(new DOMException("open failed", "UnknownError"));
+          return target.open(name);
+        };
       }
       const value: unknown = Reflect.get(target, key, target);
       return typeof value === "function" ? value.bind(target) : value;
@@ -227,6 +264,53 @@ function overrideIndexedDb(idb: FakeIndexedDb, overrides: IndexedDbOverrides): v
     writable: true,
   });
 }
+
+test("a disk open failure removes only directories created for the mount", async () => {
+  const { idb } = withBrowserStorage();
+  const { id } = await createBrowserWorkspacesApi().create({ name: "open failure" });
+  const openRoot = () =>
+    new SharedFilesystem({
+      storage: "indexeddb",
+      name: "open-failure-root",
+      worker: () => new (kernelWorkerClass())() as unknown as Worker,
+    });
+  const fs = openRoot();
+  cleanup.push(() => fs.dispose());
+  await fs.ready();
+  await fs.mkdirp("/existing");
+  overrideIndexedDb(idb, { volumeOpenFails: volumeName(id) });
+  expect(await rejection(fs.mounts.mount(diskMount(id, "/existing/new/nested")))).toMatchObject({
+    message: "open failed",
+  });
+  expect(await fs.lookup("/existing/new")).toBeUndefined();
+  expect(await fs.lookup("/existing")).toMatchObject({ kind: "dir" });
+  overrideIndexedDb(idb, {});
+  await fs.sync();
+  await fs.dispose();
+  const reopened = openRoot();
+  cleanup.push(() => reopened.dispose());
+  await reopened.ready();
+  expect(await reopened.lookup("/existing/new")).toBeUndefined();
+  expect(await reopened.lookup("/existing")).toMatchObject({ kind: "dir" });
+});
+
+test("an attachment failure removes the directories created for the mount", async () => {
+  withBrowserStorage();
+  const { id } = await createBrowserWorkspacesApi().create({ name: "attach failure" });
+  const runtime = memoryRuntime();
+  await runtime.filesystem.ready();
+  const mount = spyOn(VfsEngine.prototype, "mount").mockRejectedValueOnce(
+    new Error("attach failed"),
+  );
+  try {
+    expect(
+      await rejection(runtime.mounts.mount(diskMount(id, "/attach-failed/nested"))),
+    ).toMatchObject({ message: "attach failed" });
+    expect(await runtime.filesystem.lookup("/attach-failed")).toBeUndefined();
+  } finally {
+    mount.mockRestore();
+  }
+});
 
 /** Expose `indexedDB.databases()` the way browsers do, listing the fake's stored databases. */
 function listDatabases(idb: FakeIndexedDb): void {

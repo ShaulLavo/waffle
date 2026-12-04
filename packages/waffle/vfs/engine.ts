@@ -203,7 +203,18 @@ export class VfsEngine {
           throw new VfsErrnoError(Errno.EBUSY, "Root filesystem is already mounted");
         return;
       }
-      await this.resolveMountPoint(rawPath, parsed, createMountPoint, ROOT_CALLER);
+      const root = this.requireRootMount();
+      const result = await this.resolveUnified(
+        rawPath,
+        {
+          ...this.unconfinedPolicy(root, ROOT_CALLER, true),
+          allowMissingLeaf: false,
+          allowMissingPrefix: createMountPoint,
+          checkDirectoryComponents: createMountPoint,
+        },
+        parsed,
+      );
+      if (result.kind === "existing") this.assertMountPoint(result);
     });
     return parsed;
   }
@@ -223,11 +234,76 @@ export class VfsEngine {
       },
       parsed,
     );
+    this.assertMountPoint(target);
+    return target;
+  }
+
+  private assertMountPoint(target: ExistingTarget): void {
     if (target.inode.kind !== "directory")
       throw new VfsErrnoError(Errno.ENOTDIR, "Mount point must be a directory");
     if (target.mount.children.has(target.inode.ino))
       throw new VfsErrnoError(Errno.EBUSY, "Directory already has a child mount");
-    return target;
+  }
+
+  async createMountPoint(at: BytePath, parsed: ParsedBytePath): Promise<() => Promise<void>> {
+    const created: { mount: MountNode; parent: InodeId; name: Uint8Array; inode: InodeId }[] = [];
+    const rollback = () => this.runSerializedMutation(() => this.rollbackMountDirectories(created));
+    if (parsed.components.length === 0) return rollback;
+    try {
+      await this.runSerializedMutation(async () => {
+        const root = this.requireRootMount();
+        const target = await this.resolveExisting(
+          encodeBytePath(at),
+          {
+            ...this.unconfinedPolicy(root, ROOT_CALLER, true),
+            createMissingDirsMode: 0o755,
+            onCreatedDirectory: (mount, parent, name, inode) =>
+              created.push({ mount, parent, name, inode }),
+          },
+          parsed,
+        );
+        this.assertMountPoint(target);
+      });
+    } catch (error) {
+      await rollback();
+      throw error;
+    }
+    return rollback;
+  }
+
+  private async rollbackMountDirectories(
+    created: { mount: MountNode; parent: InodeId; name: Uint8Array; inode: InodeId }[],
+  ): Promise<void> {
+    for (const item of created.reverse()) {
+      if (item.mount.detached || item.mount.children.has(item.inode)) continue;
+      try {
+        const applied = await item.mount.driver.apply(ROOT_CALLER, {
+          kind: "rmdir",
+          parent: item.parent,
+          name: item.name,
+          expectTargetIno: item.inode,
+        });
+        await this.emitMutationAndInvalidate({
+          mountId: item.mount.id,
+          driver: item.mount.driver,
+          mutation: applied.mutationSeq,
+          kind: "remove",
+          entryKind: "directory",
+          file: applied.inode!.fileIdentity,
+          inode: item.inode,
+          parentInode: item.parent,
+          name: item.name,
+        });
+      } catch (error) {
+        if (!isVfsErrnoError(error)) throw error;
+        if (
+          error.errno !== Errno.ENOENT &&
+          error.errno !== Errno.ENOTEMPTY &&
+          error.errno !== Errno.ESTALE
+        )
+          throw error;
+      }
+    }
   }
 
   /** Create a bind mount referencing an owner-issued directory capability (Spec Section 3.1). */
@@ -1105,13 +1181,14 @@ export class VfsEngine {
             mode: policy.createMissingDirsMode,
             caller: policy.caller,
             emitMutation: (ev) => this.emitMutationAndInvalidate(ev),
+            onCreated: (inode) => policy.onCreatedDirectory?.(curMount, curInode, comp, inode),
           });
           curInode = created.inode.ino;
           curRecord = created.inode;
           curEntryVersion = created.entryVersion;
           continue;
         }
-        if (isLast && policy.allowMissingLeaf) {
+        if (policy.allowMissingPrefix || (isLast && policy.allowMissingLeaf)) {
           validateEntryName(comp);
           return {
             kind: "missing",
@@ -1158,7 +1235,10 @@ export class VfsEngine {
         policy.confineToMount,
         policy.onMountVisit,
       );
-      if (policy.createMissingDirsMode !== undefined && crossed.inode.kind !== "directory") {
+      if (
+        (policy.createMissingDirsMode !== undefined || policy.checkDirectoryComponents) &&
+        crossed.inode.kind !== "directory"
+      ) {
         throw new VfsErrnoError(Errno.EEXIST, "Component exists and is not a directory");
       }
       curMount = crossed.mount;
