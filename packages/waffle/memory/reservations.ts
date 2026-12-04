@@ -351,7 +351,7 @@ export interface RuntimeReservations {
    */
   expose(buffer: SharedArrayBuffer): void;
   /** Keep the original charge through a proven structured-clone handoff. */
-  retainAlias(original: SharedArrayBuffer, alias: SharedArrayBuffer): boolean;
+  retainAlias(original: SharedArrayBuffer, alias: SharedArrayBuffer, exposed: boolean): boolean;
   /**
    * Returns the charge for a buffer this runtime constructed, once nothing it started can reach
    * it any more: its owner dropped it and every Worker it was posted to has physically stopped.
@@ -536,13 +536,14 @@ export class SharedMemoryLedger {
         if (holder?.runtime === runtime) holder.exposed = true;
       },
       release: (label, buffer) => this.releaseLive(buffer, runtime, label),
-      retainAlias: (original, alias) => {
+      retainAlias: (original, alias, exposed) => {
         const holder = this.values.get(original);
         if (holder?.runtime !== runtime || this.holders.get(holder.id) !== holder) return false;
         const existing = this.values.get(alias);
+        if (existing && existing !== holder)
+          throw new TypeError("Shared backing alias belongs to another reservation");
+        if (exposed) holder.exposed = true;
         if (existing === holder) return true;
-        if (existing) throw new TypeError("Shared backing alias belongs to another reservation");
-        holder.exposed = true;
         this.values.set(alias, holder);
         this.registerReceipt(holder, alias);
         return true;

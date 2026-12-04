@@ -92,6 +92,8 @@ export class ProcessOwnerHost {
   private queued: { message: OwnerControlMessage; transfer: Transferable[] }[] = [];
   /** Structured clones share the backing, but the ledger observes the page's wrapper. */
   private readonly ownerBackings = new Map<number | string | symbol, OwnerBacking>();
+  /** Root retirement proof for the command-root refund gate. */
+  private readonly releasing = new Map<number, (dropped: boolean) => void>();
   private readonly launchBackings = new WeakMap<WorkerProcessTransport, LaunchedBacking>();
   private nextKey = 1;
   private faulted?: unknown;
@@ -137,8 +139,26 @@ export class ProcessOwnerHost {
     return key;
   }
 
-  releaseRoot(key: number): void {
-    if (!this.faulted && !this.disposed) this.post({ type: "release-root", key });
+  /** Resolves true when no owner image or turn still holds this root's backing. */
+  releaseRoot(key: number): Promise<boolean> {
+    if (this.faulted || this.disposed) return Promise.resolve(false);
+    if (!this.worker) {
+      this.queued = this.queued.filter(({ message, transfer }) => {
+        if (!namesRoot(message, key)) return true;
+        this.dropUnsent(message, transfer);
+        return false;
+      });
+      return Promise.resolve(true);
+    }
+    const dropped = Promise.withResolvers<boolean>();
+    this.releasing.set(key, dropped.resolve);
+    try {
+      this.post({ type: "release-root", key });
+    } catch (error) {
+      this.settleRelease(key, false);
+      throw error;
+    }
+    return dropped.promise;
   }
 
   /**
@@ -207,6 +227,16 @@ export class ProcessOwnerHost {
     if (!this.faulted && !this.disposed) this.post({ type: "retire-image", key });
   }
 
+  private settleRelease(key: number, dropped: boolean): void {
+    this.releasing.get(key)?.(dropped);
+    this.releasing.delete(key);
+  }
+
+  private rejectReleases(): void {
+    for (const resolve of this.releasing.values()) resolve(false);
+    this.releasing.clear();
+  }
+
   private closeImagePorts(): void {
     for (const port of this.imagePorts.values()) port.close();
     this.imagePorts.clear();
@@ -244,6 +274,7 @@ export class ProcessOwnerHost {
     this.disposed = true;
     this.dropQueued();
     this.tryStopWorker();
+    this.rejectReleases();
     this.closeImagePorts();
     const error = new ProcessError(29, "process owner is disposed");
     for (const request of this.takeRequests()) request.reject(error);
@@ -451,18 +482,27 @@ export class ProcessOwnerHost {
       this.ownerBackings.delete(key);
       return;
     }
-    if (message.type === "root-released" || message.type === "image-retired") {
+    if (message.type === "root-retired") {
+      this.ownerBackings.delete(message.key);
+      this.settleRelease(message.key, true);
+      return;
+    }
+    if (message.type === "image-retired") {
       const hold = this.ownerBackings.get(message.key);
       if (hold && "registration" in hold)
         for (const key of hold.requests ?? []) this.ownerBackings.delete(key);
       this.ownerBackings.delete(message.key);
-      if (message.type === "image-retired") this.settleLane(message.key);
+      this.settleLane(message.key);
       return;
     }
     if (this.faulted || this.disposed) return;
     if (message.type === "launch") {
       this.retainForwardedBacking(message.payload);
       this.options.launch(message.payload);
+      return;
+    }
+    if (message.type === "root-retired") {
+      this.settleRelease(message.key, true);
       return;
     }
     this.enterFault(new ProcessOwnerFault(`process owner faulted: ${message.message}`));
@@ -517,6 +557,7 @@ export class ProcessOwnerHost {
     }
     this.dropQueued();
     this.tryStopWorker();
+    this.rejectReleases();
     this.closeImagePorts();
     Atomics.store(new Int32Array(this.fault), 0, 1);
     // Every guest waiting on a lane rechecks the fault word now.
@@ -533,4 +574,10 @@ export class ProcessOwnerHost {
         : Promise.resolve();
     this.options.fault(error, fence);
   }
+}
+
+/** A queued message that hands the owner `root` or one of its images. */
+function namesRoot(message: OwnerControlMessage, root: number): boolean {
+  if (message.type === "root") return message.key === root;
+  return message.type === "image" && message.root === root;
 }

@@ -78,7 +78,8 @@ export class OwnerRoots {
       allocate: (length) =>
         options.reservations.buffer("control", { kind: "fixed-buffer", length: bytes(length) }),
       release: (buffer) => options.reservations.release("control", buffer),
-      retainAlias: (original, alias) => options.reservations.retainAlias(original, alias),
+      retainAlias: (original, alias) =>
+        options.reservations.retainAlias(original, alias, !options.processesPrivate?.()),
       reportStopFailure: (error) => queueMicrotask(() => broker.report(error)),
       launch: (payload) => this.receipts.receive(payload),
       fault: (error, fence) => this.enterFault(error, fence),
@@ -147,9 +148,10 @@ export class OwnerRoots {
     return this.host.registerImage(root.key, transport, filesystem, true);
   }
 
-  release(pid: number): void {
+  /** Resolves `true` once the process owner proved it dropped the root; see `releaseRoot`. */
+  release(pid: number): Promise<boolean> {
     const root = this.roots.get(pid);
-    if (!root) return;
+    if (!root) return Promise.resolve(false);
     const image = this.images.get(pid);
     this.images.delete(pid);
     this.roots.delete(pid);
@@ -157,15 +159,16 @@ export class OwnerRoots {
     this.receipts.forgetRoot(root.key);
     try {
       if (image) this.host.retireImage(image.key);
-      this.host.releaseRoot(root.key);
+      return this.host.releaseRoot(root.key);
     } catch (error) {
       // Suspension closes registration traffic. The host retains the Worker's backing.
       if (this.host.failed === undefined && !this.broker.suspended()) this.broker.report(error);
+      return Promise.resolve(false);
     }
   }
 
   private releaseAll(): void {
-    for (const pid of this.roots.keys()) this.release(pid);
+    for (const pid of this.roots.keys()) void this.release(pid);
   }
 
   /**

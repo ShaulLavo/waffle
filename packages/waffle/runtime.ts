@@ -1,4 +1,9 @@
-import { commandDisposals, commandOwners } from "./browser/command-owner.js";
+import {
+  commandDisposals,
+  commandOwners,
+  trustedLaunchers,
+  type CommandOwner,
+} from "./browser/command-owner.js";
 import type { WorkerSource } from "./browser/worker/source.js";
 import { snapshotCommand } from "./proc/command-options.js";
 import type { CommandResult, RunningCommand, SpawnCommandOptions } from "./proc/start-command.js";
@@ -177,6 +182,7 @@ export type ProcessService = Omit<
   | "commandSpawn"
   | "retireCommandRoot"
   | "commandRootFailed"
+  | "exposeCommandRoots"
   | "commandPipeHost"
   | "checkCommandCleanup"
   | "stopCommandRoot"
@@ -543,6 +549,10 @@ function sourceTime(): number | undefined {
 
 export function createRuntime(options: RuntimeOptions = {}): Runtime {
   const observeOperations = options.observeOperations === true;
+  // Read once: the hand-out latch and the hand-out itself must see the same embedder code.
+  const { processHost } = options;
+  const preview1Worker = options.workers?.preview1;
+  const processOwnerWorker = options.workers?.processOwner;
   if (owners[ownerKey] !== undefined) throw new Error("A live page runtime already owns this page");
   const token: { display?: Promise<RuntimeDisplayOwner | undefined>; disposal?: Promise<void> } =
     {};
@@ -620,6 +630,21 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
   let disposalPreparation: Promise<() => Promise<void>> | undefined;
   let terminationFence: Promise<void> | undefined;
   let service: ProcessService | undefined;
+  /**
+   * Latched before the process service, or a command root's buffers, reach embedder code:
+   * through `processes()`, an injected host, an embedder Preview 1 or process-owner Worker, a
+   * host adapter, or a guest adapter other than `installPrograms`' own Preview 1 launch.
+   * `runtime.run` borrows the process owner through `commandOwners` and never latches.
+   */
+  let processesHandedOut =
+    processHost !== undefined || preview1Worker !== undefined || processOwnerWorker !== undefined;
+  /** One-way: from here every live and later command root's buffers stay charged. */
+  const handOutProcesses = () => {
+    if (processesHandedOut) return;
+    processesHandedOut = true;
+    host?.exposeCommandRoots();
+  };
+  let commandOwner: CommandOwner | undefined;
   let hostService: HostProcessService | undefined;
   const assertLive = () => {
     if (disposed) throw new Error("Runtime is disposed");
@@ -794,6 +819,147 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
       );
     return promise;
   };
+  const activateProcesses = (): Promise<ProcessService> => {
+    if (disposed) return Promise.reject(new Error("Runtime is disposed"));
+    if (activation) return activation;
+    const pendingHost = Promise.resolve().then(async (): Promise<BrowserProcessBroker> => {
+      await programCollection.awaitStartupSettled();
+      programCollection.assertCoherent();
+      const [activeRegistry, { ProcessTable }] = await Promise.all([
+        getRegistry(),
+        import("./proc/table.js"),
+      ]);
+      const table = new ProcessTable(identities);
+      const hostOptions: BrowserProcessBrokerOptions = {
+        reservations,
+        processesPrivate: () => !processesHandedOut,
+        hostIdentity,
+        filesystem: {
+          connect: (identity, headroom, operations) =>
+            operations
+              ? filesystem.connectObserved(identity, headroom, operations)
+              : filesystem.connect(identity, headroom),
+          connectSibling: (identity, headroom) => filesystem.connectSibling(identity, headroom),
+          detachSibling: (sibling) => filesystem.detachSibling(sibling),
+          revoke: (identity) => filesystem.revoke(identity),
+          reap: (identity) => filesystem.reap(identity),
+          quiesce: (identity) => filesystem.quiesce(identity),
+          releaseLanes: (identity, unmapped) => filesystem.releaseLanes(identity, unmapped),
+          stageSuccessor: (source, keptFds) => filesystem.stageSuccessor(source, keptFds),
+          attachSpawned: (template, child) => filesystem.attachSpawned(template, child),
+          exitSpawned: (pid) => filesystem.exitSpawned(pid),
+          bindSpawnPort: (port, lost) => filesystem.bindSpawnPort(port, lost),
+          fenceSpawnPort: (tag) => filesystem.fenceSpawnPort(tag),
+        },
+        identities,
+        registry: activeRegistry,
+        table,
+        onProcessAdmission: options.onProcessAdmission,
+        observeOperations,
+        notificationWorker: options.workers?.notification,
+        processOwnerWorker,
+        memoryGroups: options.memoryGroups,
+        assertProgramsCoherent: () => programCollection.assertCoherent(),
+        launchCommand: (context, capabilities) =>
+          ownLaunch(async () => {
+            const { runCommand } = await import("./proc/command-runner.js");
+            assertLive();
+            return runCommand(context, capabilities);
+          }),
+        launch: (context) => {
+          assertLive();
+          if (!context.execution) throw new Error(`Unbound adapter: ${context.adapter}`);
+          return context.execution.launch(context);
+        },
+      };
+      const created = await (processHost
+        ? processHost(hostOptions)
+        : import("./browser/process-broker.js").then(
+            ({ BrowserProcessBroker }) => new BrowserProcessBroker(hostOptions),
+          ));
+      host = created;
+      if (observeOperations && !disposed) {
+        await prepareOperationDiagnostics(
+          created,
+          () => disposed,
+          () => {
+            if (host === created) host = undefined;
+          },
+        );
+      }
+      return created;
+    });
+    ownedActivation = pendingHost;
+    const pendingActivation = pendingHost.then(
+      (owner) => {
+        assertLive();
+        const supervisors = new WeakMap<ProcessSupervisor, RuntimeSupervisor>();
+        const ready = async () => {
+          assertLive();
+          const supervisor = await owner.ready();
+          assertLive();
+          let borrowed = supervisors.get(supervisor);
+          if (!borrowed) {
+            borrowed = borrow<RuntimeSupervisor>(supervisor, supervisorCapabilities, assertLive);
+            supervisors.set(supervisor, borrowed);
+          }
+          return borrowed;
+        };
+        const exposeLanes = (transport: WorkerProcessTransport | undefined) => {
+          const lanes = (transport?.data as { filesystem?: { pid: number } } | undefined)
+            ?.filesystem;
+          if (lanes) filesystem.exposeProcess(lanes.pid);
+        };
+        service = borrow<ProcessService>(
+          owner,
+          processCapabilities,
+          assertLive,
+          new Map<PropertyKey, unknown>([
+            ["ready", ready],
+            // A public handle carries the process's lanes beyond the runtime.
+            [
+              "transportFor",
+              (pid: number) => {
+                const transport = owner.transportFor(pid);
+                exposeLanes(transport);
+                return transport;
+              },
+            ],
+            [
+              "launchWorker",
+              (context: ProcessContext, options: WorkerLaunchOptions<RuntimeWorkerRequest>) => {
+                // An embedder's own Worker script receives the lanes and may pass them on;
+                // only the runtime's Preview 1 Worker is known to keep them.
+                if (!options[preview1Launch]) exposeLanes(owner.transportFor(context.pid));
+                return owner.launchWorker(context, options);
+              },
+            ],
+            [
+              "networkPathScope",
+              (context: ProcessContext, directory: number) => {
+                const scope = owner.networkPathScope(context, directory);
+                filesystem.exposeProcess(scope.filesystem.pid);
+                return scope;
+              },
+            ],
+          ]),
+        );
+        commandOwner = {
+          broker: owner,
+          identity: () => filesystem.createPrivateIdentity(),
+        };
+        return service;
+      },
+      (error: unknown) => {
+        if (!host && !disposed && activation === pendingActivation) {
+          activation = undefined;
+        }
+        throw error;
+      },
+    );
+    activation = pendingActivation;
+    return activation;
+  };
   const runtime: Runtime = {
     sharedMemory: Object.freeze({
       snapshot: () => reservations.snapshot(),
@@ -867,10 +1033,13 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
       return host?.operationDiagnostics() ?? { status: "empty" };
     },
     registerAdapter(name, launch) {
+      // Only `installPrograms`' own Preview 1 launcher keeps the service inside the runtime.
+      if (!trustedLaunchers.has(launch)) handOutProcesses();
       return registerAdapter(name, "guest", launch);
     },
     registerHostAdapter(name, launch) {
       assertLive();
+      handOutProcesses();
       if (typeof launch !== "function") throw new TypeError("Host launcher is required");
       return registerAdapter(name, "host", (context) => {
         hostService ??= borrow<HostProcessService>(service!, hostProcessCapabilities, assertLive);
@@ -1022,144 +1191,9 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
       return networkActivation;
     },
     processes() {
-      if (disposed) return Promise.reject(new Error("Runtime is disposed"));
-      if (activation) return activation;
-      const pendingHost = Promise.resolve().then(async (): Promise<BrowserProcessBroker> => {
-        await programCollection.awaitStartupSettled();
-        programCollection.assertCoherent();
-        const [activeRegistry, { ProcessTable }] = await Promise.all([
-          getRegistry(),
-          import("./proc/table.js"),
-        ]);
-        const table = new ProcessTable(identities);
-        const hostOptions: BrowserProcessBrokerOptions = {
-          reservations,
-          hostIdentity,
-          filesystem: {
-            connect: (identity, headroom, operations) =>
-              operations
-                ? filesystem.connectObserved(identity, headroom, operations)
-                : filesystem.connect(identity, headroom),
-            connectSibling: (identity, headroom) => filesystem.connectSibling(identity, headroom),
-            detachSibling: (sibling) => filesystem.detachSibling(sibling),
-            revoke: (identity) => filesystem.revoke(identity),
-            reap: (identity) => filesystem.reap(identity),
-            quiesce: (identity) => filesystem.quiesce(identity),
-            releaseLanes: (identity, unmapped) => filesystem.releaseLanes(identity, unmapped),
-            stageSuccessor: (source, keptFds) => filesystem.stageSuccessor(source, keptFds),
-            attachSpawned: (template, child) => filesystem.attachSpawned(template, child),
-            exitSpawned: (pid) => filesystem.exitSpawned(pid),
-            bindSpawnPort: (port, lost) => filesystem.bindSpawnPort(port, lost),
-            fenceSpawnPort: (tag) => filesystem.fenceSpawnPort(tag),
-          },
-          identities,
-          registry: activeRegistry,
-          table,
-          onProcessAdmission: options.onProcessAdmission,
-          observeOperations,
-          notificationWorker: options.workers?.notification,
-          processOwnerWorker: options.workers?.processOwner,
-          memoryGroups: options.memoryGroups,
-          assertProgramsCoherent: () => programCollection.assertCoherent(),
-          launchCommand: (context, capabilities) =>
-            ownLaunch(async () => {
-              const { runCommand } = await import("./proc/command-runner.js");
-              assertLive();
-              return runCommand(context, capabilities);
-            }),
-          launch: (context) => {
-            assertLive();
-            if (!context.execution) throw new Error(`Unbound adapter: ${context.adapter}`);
-            return context.execution.launch(context);
-          },
-        };
-        const created = await (options.processHost
-          ? options.processHost(hostOptions)
-          : import("./browser/process-broker.js").then(
-              ({ BrowserProcessBroker }) => new BrowserProcessBroker(hostOptions),
-            ));
-        host = created;
-        if (observeOperations && !disposed) {
-          await prepareOperationDiagnostics(
-            created,
-            () => disposed,
-            () => {
-              if (host === created) host = undefined;
-            },
-          );
-        }
-        return created;
-      });
-      ownedActivation = pendingHost;
-      const pendingActivation = pendingHost.then(
-        (owner) => {
-          assertLive();
-          const supervisors = new WeakMap<ProcessSupervisor, RuntimeSupervisor>();
-          const ready = async () => {
-            assertLive();
-            const supervisor = await owner.ready();
-            assertLive();
-            let borrowed = supervisors.get(supervisor);
-            if (!borrowed) {
-              borrowed = borrow<RuntimeSupervisor>(supervisor, supervisorCapabilities, assertLive);
-              supervisors.set(supervisor, borrowed);
-            }
-            return borrowed;
-          };
-          const exposeLanes = (transport: WorkerProcessTransport | undefined) => {
-            const lanes = (transport?.data as { filesystem?: { pid: number } } | undefined)
-              ?.filesystem;
-            if (lanes) filesystem.exposeProcess(lanes.pid);
-          };
-          service = borrow<ProcessService>(
-            owner,
-            processCapabilities,
-            assertLive,
-            new Map<PropertyKey, unknown>([
-              ["ready", ready],
-              // A public handle carries the process's lanes beyond the runtime.
-              [
-                "transportFor",
-                (pid: number) => {
-                  const transport = owner.transportFor(pid);
-                  exposeLanes(transport);
-                  return transport;
-                },
-              ],
-              [
-                "launchWorker",
-                (context: ProcessContext, options: WorkerLaunchOptions<RuntimeWorkerRequest>) => {
-                  // An embedder's own Worker script receives the lanes and may pass them on;
-                  // only the runtime's Preview 1 Worker is known to keep them.
-                  if (!options[preview1Launch]) exposeLanes(owner.transportFor(context.pid));
-                  return owner.launchWorker(context, options);
-                },
-              ],
-              [
-                "networkPathScope",
-                (context: ProcessContext, directory: number) => {
-                  const scope = owner.networkPathScope(context, directory);
-                  filesystem.exposeProcess(scope.filesystem.pid);
-                  return scope;
-                },
-              ],
-            ]),
-          );
-          commandOwners.set(service, {
-            broker: owner,
-            identity: () => filesystem.createPrivateIdentity(),
-          });
-          return service;
-        },
-        (error: unknown) => {
-          if (!host && !disposed && activation === pendingActivation) {
-            activation = undefined;
-          }
-          throw error;
-        },
-      );
-      activation = pendingActivation;
-      return activation;
+      // The service, and every record it reaches, leaves the runtime here.
+      handOutProcesses();
+      return activateProcesses();
     },
     dispose() {
       if (disposal) return disposal;
@@ -1307,8 +1341,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
       return pendingDisposal;
     },
   };
-  if (options.workers?.preview1 !== undefined)
-    preview1Workers.set(runtime, options.workers.preview1);
+  if (preview1Worker !== undefined) preview1Workers.set(runtime, preview1Worker);
   const programCollection = new ProgramCollection(
     runtime,
     {
@@ -1336,6 +1369,11 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
     options.programs,
   );
   programCollection.initialize();
+  // `runtime.run` reaches the process owner here, never through `processes()`.
+  commandOwners.set(runtime, async () => {
+    await activateProcesses();
+    return commandOwner!;
+  });
   return Object.freeze(runtime);
 }
 
