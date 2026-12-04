@@ -273,6 +273,28 @@ relays, filesystem ownership, and the page guard", timed out at 5,000 ms. Bun th
 `evalPageReport` page subprocess (exit 143). The file passed 82 of 82, 3 times out of 3, on
 its own.
 
+Fixed. The page uses about 40 to 55 ms of CPU and waits on nothing; with fault injection it
+never blocks. A cold Bun or Node child that loads Waffle's source costs 50 to 400 ms of CPU, so on
+a contended runner it waits for a core, and Bun's 5 s default or a child limit of 2 to 5 s acts as
+a timing check. `tests/subprocess-caps.ts` now gives each of the 48 test files that start a
+subprocess a 30 s default (`SUBPROCESS_TEST_MS`), and every child limit under 20 s becomes
+`CHILD_LIMIT_MS` (20 s), inside the test's cap, so a hung child is still killed and reported.
+Bun applies the test timeout to synchronous spawns too, so `execFileSync` callers need no
+rewrite. Repro, base 42c55308 and head interleaved, the whole test process tree under
+`systemd-run --user --scope -p CPUQuota=N%`:
+
+- The nine files with tight child limits, at 5%: base failed 20 tests in each of 3 runs, the
+  head 0 in each of 3 (after the orphan fix below).
+- All 48 files, at 10%: base failed 6 and 5 tests in 2 runs, the head 0 and 0.
+
+The `preview1-socket-libc.test.ts` hook already has a 120 s cap on main.
+
+Lead, not yet owned: over a sequential `bun test ./tests` the test process grows from about 42
+to 240 threads and 1.5 to 2.5 GiB. A synchronous in-process test,
+`tests/terminal-read-fds.test.ts` "real WASI fd 0/1/2 reads and readiness share one foreground
+input cursor", ran 29 s late in such a run on 2026-12-05 (PR 921's gate) and passed 7 of 7, 5
+times out of 5, on its own. Stalls of the whole process, not of one subprocess, fit that growth.
+
 ## Asset-load recovery worker wait, 2026-12-03
 
 `packages/waffle/tests/asset-load-recovery-browser-runner.ts:147` failed again in run
@@ -509,9 +531,12 @@ touches the reporter heartbeat.
   reading started, not after a fixed sleep.
 - `tests/page-runner/browser-controls-runner.test.ts`, "a descendant-held stderr pipe cannot block
   final results and outer cleanup": the runner's child exited from `SIGTERM` (143) instead of its
-  own exit code 23, so a cleanup bound fired before the child exited under load.
+  own exit code 23, so a cleanup bound fired before the child exited under load. Fixed: that bound
+  was the outer supervisor's 2 s `WAFFLE_BROWSER_TIMEOUT`, a hang guard that now sits inside the
+  child limit. At a 5% CPU quota it failed 3 of 3 runs before and passes 3 of 3 after.
 - The same file, "leading prepared flags keep each engine report and sidecars separate", hit Bun's
-  5 s default timeout, the same class as "Subprocess tests under Bun's 5 s default" above.
+  5 s default timeout, the same class as "Subprocess tests under Bun's 5 s default" above. Fixed
+  there.
 
 ## GPU completions terminal decision, 2026-12-04
 

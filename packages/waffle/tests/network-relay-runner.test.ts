@@ -1,4 +1,4 @@
-import { expect, spyOn, test } from "bun:test";
+import { expect, setDefaultTimeout, spyOn, test } from "bun:test";
 import { createSocket, Socket as DatagramSocket } from "node:dgram";
 import { mkdtemp, rm } from "node:fs/promises";
 import { createServer, Server, type AddressInfo } from "node:net";
@@ -11,6 +11,9 @@ import { FakeDriver } from "./page-runner/fake-driver.js";
 import { relayId } from "./network-page-contract.js";
 import { createRelayBrowserFixture } from "./network-relay-fixture.js";
 import { requireCertificateRejection, type RelayProbe } from "./network-relay-contract.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 function probe(failures: string[]): RelayProbe {
   return { constructed: 1, ready: 0, streams: 0, fragments: 0, closed: 1, failures };

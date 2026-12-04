@@ -1,7 +1,10 @@
-import { expect, test } from "bun:test";
+import { expect, setDefaultTimeout, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import type { RuntimeOptions } from "../runtime.js";
 import type { SharedMemoryDeclaration, SharedMemorySnapshot } from "../memory/index.js";
+import { CHILD_LIMIT_MS, SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 test("explicit input types accept issued application declarations only", () => {
   // Type control, checked by tsc: default provenance is never an explicit declaration.
@@ -76,7 +79,7 @@ test("only omission selects the default; recovered, null and foreign inputs are 
   `;
   const result = spawnSync(process.execPath, ["--eval", source], {
     encoding: "utf8",
-    timeout: 10_000,
+    timeout: CHILD_LIMIT_MS,
   });
   expect(result.error).toBeUndefined();
   expect(result.stderr).toBe("");

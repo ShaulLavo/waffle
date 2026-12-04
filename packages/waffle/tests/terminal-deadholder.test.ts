@@ -1,7 +1,7 @@
 import { TERMINAL_FINAL_QUIET } from "../proc/terminal-lifetime.js";
 import { captureNativeReturn } from "../proc/observation.ts";
 import { testReservations } from "./fixtures/shared-memory-platform.js";
-import { expect, test } from "bun:test";
+import { expect, setDefaultTimeout, test } from "bun:test";
 import { Worker } from "node:worker_threads";
 import { spawnSync } from "node:child_process";
 import { DescriptorTable } from "../core/descriptors.js";
@@ -35,6 +35,9 @@ import {
   type TerminalResult,
   type TerminalContext,
 } from "../browser/runtime-terminals.js";
+import { CHILD_LIMIT_MS, SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 function must<T>(result: TerminalResult<T>): T {
   if (result.kind === "error") throw new Error(result.code);
@@ -57,7 +60,7 @@ test("prepared terminal lifetime works with Node WebCrypto", () => {
   `;
   const result = spawnSync("node", ["--input-type=module", "-e", script], {
     encoding: "utf8",
-    timeout: 2000,
+    timeout: CHILD_LIMIT_MS,
   });
   expect(result.error).toBeUndefined();
   expect(result.stderr).toBe("");

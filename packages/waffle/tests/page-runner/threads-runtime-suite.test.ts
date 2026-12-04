@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, setDefaultTimeout, test } from "bun:test";
 import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { tmpdir } from "node:os";
@@ -18,6 +18,9 @@ import {
 } from "./threads-runtime-suite.js";
 import { FakeDriver } from "./fake-driver.js";
 import { record } from "../../testing/page-runner/protocol.js";
+import { SUBPROCESS_TEST_MS } from "../subprocess-caps.ts";
+
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const fixtureSha256 = "verified-fixture";
 const ids = runtimeThreadCases.map(threadRuntimeId);

@@ -1,7 +1,10 @@
-import { expect, test } from "bun:test";
+import { expect, setDefaultTimeout, test } from "bun:test";
 import { mkdir, mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { CHILD_LIMIT_MS, SUBPROCESS_TEST_MS } from "../subprocess-caps.ts";
+
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const runner = join(import.meta.dir, "browser-controls-runner.ts");
 
@@ -27,7 +30,7 @@ async function invoke(root: string, args: string[], supervised = false, resultBa
         WAFFLE_BROWSER_PARENT: undefined,
         PAGE_RUNNER_CONTROL_FILTER: "__no_browser_control__",
       },
-      timeout: 4000,
+      timeout: CHILD_LIMIT_MS,
       stdout: "pipe",
       stderr: "pipe",
     },
@@ -107,7 +110,7 @@ async function synthetic(root: string, mode: string) {
       mode === "native-diagnostics"
         ? { ...process.env, DEBUG: "pw:protocol", DEBUG_COLORS: "1" }
         : process.env,
-    timeout: 4000,
+    timeout: CHILD_LIMIT_MS,
     stdout: "pipe",
     stderr: "pipe",
   });
@@ -204,7 +207,7 @@ test("a process spawn exception retains its original identity and a final report
   await temporary(async (root) => {
     const resultPath = join(root, "result.json");
     const child = Bun.spawn([process.execPath, fixture, "supervise", "spawn-failure", resultPath], {
-      timeout: 4000,
+      timeout: CHILD_LIMIT_MS,
       stdout: "pipe",
       stderr: "pipe",
     });
@@ -252,11 +255,12 @@ test.skipIf(process.platform !== "linux")(
         {
           env: {
             ...process.env,
-            WAFFLE_BROWSER_TIMEOUT: "2000",
+            // A hang guard inside the child limit, so the supervisor still retires the orphan.
+            WAFFLE_BROWSER_TIMEOUT: String(CHILD_LIMIT_MS / 2),
             WAFFLE_BROWSER_PARENT: String(process.pid),
             STORAGE_SCRATCH_ROOT: root,
           },
-          timeout: 4000,
+          timeout: CHILD_LIMIT_MS,
           stdout: "pipe",
           stderr: "pipe",
         },
@@ -345,7 +349,7 @@ for (const signal of ["SIGINT", "SIGTERM"])
       const resultPath = join(root, "interrupted.json");
       const mode = `interrupted-${signal}`;
       const child = Bun.spawn([process.execPath, fixture, "supervise", mode, resultPath], {
-        timeout: 4000,
+        timeout: CHILD_LIMIT_MS,
         stdout: "pipe",
         stderr: "pipe",
       });

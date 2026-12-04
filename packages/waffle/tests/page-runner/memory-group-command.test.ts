@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, setDefaultTimeout, test } from "bun:test";
 import { existsSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -8,6 +8,9 @@ import { checkedMemoryGroupControl } from "./memory-group-controls-runner.js";
 import { FakeDriver, type FakeCommand } from "./fake-driver.js";
 import { runPageSuite } from "../../testing/page-runner/suite-host.js";
 import { retireCommandGroup } from "../../scripts/owned-command.js";
+import { SUBPROCESS_TEST_MS } from "../subprocess-caps.ts";
+
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const disposal = "memory group members | guard: A live page runtime already owns this page";
 const ids = memoryGroupAdapter.inventory().map((entry) => entry.id);

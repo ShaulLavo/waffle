@@ -9,9 +9,10 @@ import {
   type TestFilesystemOptions,
 } from "@waffle-os/runtime/testing/filesystem";
 import { VfsKernelWorkerHost } from "../vfs/worker/kernel-worker.ts";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
 
 // Above collectGarbage's 10 s hang cap, so it, not Bun's 5 s default, decides a failure.
-setDefaultTimeout(30_000);
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();

@@ -1,7 +1,10 @@
-import { expect, test } from "bun:test";
+import { expect, setDefaultTimeout, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { CHILD_LIMIT_MS, SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 test("Node resolves every documented Node package entry to prepared JavaScript", () => {
   const root = resolve(import.meta.dir, "..");
@@ -210,7 +213,7 @@ for (const [command, entry] of [
       execFileSync(command, ["--input-type=module", "--eval", script], {
         cwd: resolve(import.meta.dir, ".."),
         stdio: "pipe",
-        timeout: 10000,
+        timeout: CHILD_LIMIT_MS,
       }),
     ).not.toThrow();
   });

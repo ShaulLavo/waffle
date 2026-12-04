@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, setDefaultTimeout, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
@@ -10,6 +10,9 @@ import {
   type RuntimeSafariManifest,
 } from "./threads-runtime-safari-packet.ts";
 import { runtimeSafariCases, runtimeSafariScript } from "./threads-runtime-safari-runner.ts";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const digest = (value: string) => createHash("sha256").update(value).digest("hex");
 async function packetControl(

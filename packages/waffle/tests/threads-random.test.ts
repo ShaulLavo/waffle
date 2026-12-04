@@ -1,5 +1,8 @@
 import { fileURLToPath } from "node:url";
-import { expect, test } from "bun:test";
+import { expect, setDefaultTimeout, test } from "bun:test";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 test("thread random_get copies bounded native random bytes into ordinary and shared guest memory", async () => {
   const child = Bun.spawn(

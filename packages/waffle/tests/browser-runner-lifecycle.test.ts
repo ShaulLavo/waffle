@@ -1,5 +1,5 @@
 import { swiftShaderArgs } from "./gpu-browser-qualification.js";
-import { expect, jest, spyOn, test } from "bun:test";
+import { expect, jest, setDefaultTimeout, spyOn, test } from "bun:test";
 import * as fsPromises from "node:fs/promises";
 import { mkdir, mkdtemp, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -7,6 +7,9 @@ import { resolve } from "node:path";
 import { engines, BrowserRunnerLifecycle } from "../testing/browser-runner-lifecycle.ts";
 import { browserLaunchTimeoutMs } from "../testing/browser-timeouts.ts";
 import type { BrowserResourceOwner } from "../testing/process-recycling-browser-runner-control.ts";
+import { CHILD_LIMIT_MS, SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 function nextTurn(): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, 0));
@@ -113,7 +116,7 @@ test("controller deadline marks interruption before closing owned resources", ()
     const lifecycle = new BrowserRunnerLifecycle(5);
     (lifecycle as unknown as { contexts: Set<unknown> }).contexts.add({ creation: Promise.resolve({ close: async () => console.log("controller-interrupted=" + lifecycle.controllerInterrupted) }), stopped: false });`;
   const result = Bun.spawnSync([process.execPath, "--eval", script], {
-    timeout: 5000,
+    timeout: CHILD_LIMIT_MS,
   });
   expect(result.exitCode).toBe(1);
   expect(result.stdout.toString()).toContain("controller-interrupted=true");
@@ -148,7 +151,7 @@ test.skipIf(process.platform === "win32")(
         },
         stdout: "ignore",
         stderr: "pipe",
-        timeout: 10_000,
+        timeout: CHILD_LIMIT_MS,
       });
       const [exit, stderr] = await Promise.all([child.exited, new Response(child.stderr).text()]);
       expect(await readdir(callerTmp)).toEqual([existingProfile]);

@@ -1,11 +1,14 @@
 import { fileURLToPath } from "node:url";
-import { expect, test } from "bun:test";
+import { expect, setDefaultTimeout, test } from "bun:test";
 import {
   BrowserProcessBroker,
   type BrowserProcessBrokerOptions,
 } from "../browser/process-broker.js";
 import { startCommand } from "../proc/start-command.js";
 import { createRuntime, type Runtime } from "../runtime.js";
+import { CHILD_LIMIT_MS, SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const moduleBytes = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]);
 const fsWorker = new URL("../browser/fs-worker.ts", import.meta.url);
@@ -129,7 +132,7 @@ test("command policies reject unknown values before any process is reserved", as
 
 test("runtime disposal failure rejects the command before broker disposal and cancels stdin", () => {
   const entry = fileURLToPath(new URL("./fixtures/command-disposal.ts", import.meta.url));
-  const attempt = Bun.spawnSync([process.execPath, entry], { timeout: 5000 });
+  const attempt = Bun.spawnSync([process.execPath, entry], { timeout: CHILD_LIMIT_MS });
   expect(attempt.stderr.toString()).toBe("");
   expect(attempt.exitCode).toBe(0);
 });

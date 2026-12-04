@@ -1,5 +1,5 @@
 import { fileURLToPath } from "node:url";
-import { expect, test } from "bun:test";
+import { expect, setDefaultTimeout, test } from "bun:test";
 import { SharedFilesystem } from "../browser/shared-fs.js";
 import { createRuntime } from "../index.js";
 import { WORKSPACE_CATALOG_NAME } from "../vfs/diskfs/workspace-catalog.js";
@@ -13,6 +13,9 @@ import {
 } from "./fixtures/catalog-mount-harness.js";
 import type { FakeIndexedDb } from "./fixtures/fake-browser-storage.js";
 import { kernelWorkerClass } from "./fixtures/runtime-kernel-worker.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const { cleanup, withBrowserStorage, memoryRuntime } = catalogMountHarness();
 

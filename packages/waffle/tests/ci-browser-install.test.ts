@@ -1,10 +1,13 @@
 import { fileURLToPath } from "node:url";
 import { YAML } from "bun";
-import { expect, test } from "bun:test";
+import { expect, setDefaultTimeout, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
+import { CHILD_LIMIT_MS, SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const workflow = readFileSync(
   new URL("../../../.github/workflows/ci.yml", import.meta.url),
@@ -61,7 +64,7 @@ function runArchive(apt: string) {
   return spawnSync("bash", ["-eo", "pipefail", "-c", archiveCommand()], {
     encoding: "utf8",
     env: { ...process.env, APT_FIXTURE: apt },
-    timeout: 5_000,
+    timeout: CHILD_LIMIT_MS,
   });
 }
 
@@ -175,7 +178,7 @@ function resolveCacheKey(osRelease: string, cwd = repositoryRoot) {
         RUNNER_OS: "Linux",
         RUNNER_ARCH: "X64",
       },
-      timeout: 10_000,
+      timeout: CHILD_LIMIT_MS,
     });
     return { ...result, output: readFileSync(output, "utf8") };
   } finally {

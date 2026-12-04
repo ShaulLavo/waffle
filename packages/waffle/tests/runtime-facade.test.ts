@@ -1,5 +1,5 @@
 import { fileURLToPath } from "node:url";
-import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import { afterEach, beforeEach, expect, setDefaultTimeout, spyOn, test } from "bun:test";
 import { collectGarbage } from "./collect-garbage.ts";
 import { posix } from "node:path";
 import { createRuntime, type Runtime, type RuntimeOptions } from "../index.js";
@@ -11,6 +11,9 @@ import { VFS_LANE_BYTES } from "../vfs/runtime-bridge.js";
 import type { ProcessContext } from "../proc/types.js";
 import { kernelWorkerClass, type KernelWorkerFake } from "./fixtures/runtime-kernel-worker.js";
 import { runtimeStopControlPath } from "./fixtures/runtime-stop-control.js";
+import { CHILD_LIMIT_MS, SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const emptyModule = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
 const bytes = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]);
@@ -140,7 +143,12 @@ test("constructor failure releases the owner guard", () => {
 
 /** Runs `script` as an isolated Bun page, asserts a clean exit, and parses its stdout JSON report. */
 async function evalPageReport(script: string): Promise<unknown> {
-  const page = Bun.spawn([process.execPath, "--eval", script], { stdout: "pipe", stderr: "pipe" });
+  const page = Bun.spawn([process.execPath, "--eval", script], {
+    stdout: "pipe",
+    stderr: "pipe",
+    timeout: CHILD_LIMIT_MS,
+    killSignal: "SIGKILL",
+  });
   try {
     const [exitCode, stdout, stderr] = await Promise.all([
       page.exited,
@@ -791,7 +799,7 @@ test("compiled program loaders release their owned source while registration sta
         },
         stdout: "pipe",
         stderr: "pipe",
-        timeout: 4000,
+        timeout: CHILD_LIMIT_MS,
         killSignal: "SIGKILL",
       },
     );
@@ -1490,7 +1498,7 @@ test.each([
   const page = Bun.spawn([process.execPath, runtimeStopControlPath, mode, reason], {
     stdout: "pipe",
     stderr: "pipe",
-    timeout: 3000,
+    timeout: CHILD_LIMIT_MS,
     killSignal: "SIGKILL",
   });
   try {
