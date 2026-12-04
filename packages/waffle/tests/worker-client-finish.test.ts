@@ -8,6 +8,7 @@ import {
   createWorkerProcessTransport,
   WorkerProcessClient,
   workerProcessState,
+  type WorkerProcessClientOptions,
   type WorkerProcessMessage,
   type WorkerProcessTransport,
 } from "../proc/worker-client.js";
@@ -26,7 +27,10 @@ const codec = {
  * A parent with room for exactly one child row, so a successor must reuse that slot. The child
  * gets its own client; its native return is captured up front, as a broker does at attach.
  */
-function childClient(postMessage: (message: WorkerProcessMessage) => void = () => {}) {
+function childClient(
+  postMessage: (message: WorkerProcessMessage) => void = () => {},
+  revokeProcess?: WorkerProcessClientOptions["revokeProcess"],
+) {
   const descriptors = new DescriptorTable();
   let spawned: WorkerProcessTransport | undefined;
   const parent = new WorkerProcessClient({
@@ -57,6 +61,7 @@ function childClient(postMessage: (message: WorkerProcessMessage) => void = () =
     descriptors: new DescriptorTable(),
     codec,
     postMessage,
+    revokeProcess,
   });
   return {
     client,
@@ -99,8 +104,9 @@ function atSelectedCheck(pid: number, at: number, onSelected: () => void) {
   return { restore: () => spy.mockRestore(), ran: () => ran };
 }
 
-function exits(messages: readonly WorkerProcessMessage[]) {
-  return messages.filter((message) => message.operation === "exit");
+type ExitNotice = Extract<WorkerProcessMessage, { targets: number[] }> & { operation: "exit" };
+function exits(messages: readonly WorkerProcessMessage[]): ExitNotice[] {
+  return messages.filter((message): message is ExitNotice => message.operation === "exit");
 }
 
 test("finish selects the exit and reports it once", () => {
@@ -305,6 +311,87 @@ test("a call that starts after the incarnation was collected stays an error", ()
       "process incarnation was collected",
     );
   } finally {
+    f.descriptors.dispose();
+  }
+});
+
+test("a revocation hook that recycles the slot and reassigns the transport cannot redirect the exit notice", () => {
+  const messages: WorkerProcessMessage[] = [];
+  const holder: { f?: ReturnType<typeof childClient>; successor?: WorkerProcessTransport } = {};
+  const f = childClient(
+    (message) => messages.push(message),
+    () => {
+      const fixture = holder.f!;
+      holder.successor = recycle(fixture);
+      fixture.client.options.transport = holder.successor;
+    },
+  );
+  holder.f = f;
+  try {
+    expect(f.client.finish({ kind: "signaled", code: 15 })).toEqual({
+      kind: "signaled",
+      code: 15,
+      status: 143,
+    });
+    expect(holder.successor).toBeDefined();
+    const notices = exits(messages);
+    expect(notices).toHaveLength(1);
+    expect(notices[0]!.transport).toBe(f.transport);
+    expect(notices[0]!.targets).toEqual([f.state.pid]);
+  } finally {
+    f.descriptors.dispose();
+  }
+});
+
+/** Collect the child just before the client's first validity read of `pid`, the completion cutoff. */
+function collectBeforeFirstValidity(pid: number, transport: WorkerProcessTransport) {
+  const original = OutcomeCell.prototype.valid;
+  let done = false;
+  const spy = spyOn(OutcomeCell.prototype, "valid").mockImplementation(function (
+    this: OutcomeCell,
+  ) {
+    if (!done && this.pid === pid) {
+      done = true;
+      collect(transport);
+    }
+    return original.call(this);
+  });
+  return { restore: () => spy.mockRestore(), ran: () => done };
+}
+
+test("the first validity read is the cutoff: collection before it keeps the error despite an earlier SIGKILL winner", () => {
+  const messages: WorkerProcessMessage[] = [];
+  const f = childClient((message) => messages.push(message));
+  claimOutcome(f.state.signals.outcome, { kind: "signaled", code: 9 });
+  const injection = collectBeforeFirstValidity(f.state.pid, f.transport);
+  try {
+    expect(() => f.client.finish({ kind: "exited", code: 0 })).toThrow(
+      "process incarnation was collected",
+    );
+    expect(injection.ran()).toBe(true);
+    expect(exits(messages)).toEqual([]);
+  } finally {
+    injection.restore();
+    f.descriptors.dispose();
+  }
+});
+
+test("the first validity read is the cutoff: collection just after it returns the earlier SIGKILL winner", () => {
+  const messages: WorkerProcessMessage[] = [];
+  const f = childClient((message) => messages.push(message));
+  claimOutcome(f.state.signals.outcome, { kind: "signaled", code: 9 });
+  // With the winner already selected, the first selected check is the claim's initial load.
+  const injection = atSelectedCheck(f.state.pid, 1, () => collect(f.transport));
+  try {
+    expect(f.client.finish({ kind: "exited", code: 0 })).toEqual({
+      kind: "signaled",
+      code: 9,
+      status: 137,
+    });
+    expect(injection.ran()).toBe(true);
+    expect(exits(messages)).toEqual([]);
+  } finally {
+    injection.restore();
     f.descriptors.dispose();
   }
 });

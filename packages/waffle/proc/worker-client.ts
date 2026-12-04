@@ -371,6 +371,10 @@ export class WorkerProcessClient {
   private readonly identities: ProcessIdentityAllocator;
   /** This incarnation's observation identity, copied so a later transport reassignment cannot redirect recovery. */
   private readonly incarnation: ProcessObservationTransfer;
+  /** The transport this client was created for. Completion bookkeeping and its exit notice use
+   * it, never a later `options.transport`, so a callback that reassigns the transport cannot
+   * redirect them to another occupant of the slot. */
+  private readonly ownTransport: WorkerProcessTransport;
   private readonly initialCwd: string;
   private readonly cgroup: string | undefined;
   private accesses?: Map<number, Int32Array>;
@@ -383,6 +387,7 @@ export class WorkerProcessClient {
     this.signals = state.signals;
     this.wake = state.wake;
     const transport = options.transport;
+    this.ownTransport = transport;
     this.incarnation = objectFreeze({
       kind: "directory",
       directory: transport.directory,
@@ -1100,15 +1105,16 @@ export class WorkerProcessClient {
       this.retireAccesses();
       return false;
     }
-    settleDirectoryJobLifetimes(this.options.transport.directory);
+    const transport = this.ownTransport;
+    settleDirectoryJobLifetimes(transport.directory);
     this.retireAccesses();
-    if (winner.kind === "signaled") this.options.revokeProcess?.(this.pid, this.options.transport);
-    wakeWorkerProcess(this.options.transport);
-    settleDirectoryJobLifetimes(this.options.transport.directory);
+    if (winner.kind === "signaled") this.options.revokeProcess?.(this.pid, transport);
+    wakeWorkerProcess(transport);
+    settleDirectoryJobLifetimes(transport.directory);
     this.options.postMessage({
       type: "runtime-proc",
       operation: "exit",
-      transport: this.options.transport,
+      transport,
       targets: [this.pid],
     });
     return true;
@@ -1131,8 +1137,9 @@ export class WorkerProcessClient {
    * runs inside the collection recovery; completion callbacks stay outside it.
    */
   private complete<T extends ProcessExit | null>(select: () => T): T | ProcessExit {
-    // A call that starts after collection is stale and keeps its error. Only a collection that
-    // lands during this call, after the outcome is published, is recovered.
+    // This first atomic validity read is the cutoff. A collection it already observes makes the
+    // call stale: it keeps its original error, even when an earlier winner (such as SIGKILL) was
+    // selected before the call. Only a collection that lands after this read is recovered.
     const outcome = this.signals.outcome;
     const liveAtEntry = !isInstance(outcome, OutcomeCell) || outcome.valid();
     let winner: T;
