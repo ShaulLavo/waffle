@@ -35,6 +35,19 @@ declare module "isomorphic-git" {
   ): Promise<string | undefined>;
   /** Upstream's config reader and writer, which the core entry already bundles. */
   export const GitConfigManager: typeof ConfigManager;
+  /** `sizeChanges: false` lists a file whose size alone changed as unmodified. */
+  export function statusMatrix(args: {
+    fs: FsClient;
+    dir: string;
+    gitdir?: string;
+    ref?: string;
+    filepaths?: string[];
+    filter?: (filepath: string) => boolean;
+    cache?: object;
+    ignored?: boolean;
+    refresh?: boolean;
+    sizeChanges?: boolean;
+  }): Promise<StatusRow[]>;
 }
 
 declare module "isomorphic-git/managers" {

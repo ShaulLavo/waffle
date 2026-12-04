@@ -125,14 +125,18 @@ async function ownStats(fs, filepath, ours) {
   return stats && stats.ino === ours.ino ? stats : null
 }
 
-// Waffle: the index file's trailing SHA-1, which names its contents, or null without an index.
+// Waffle: what names the index file's contents, or null without an index.
 async function indexChecksum(fs, filepath) {
-  const bytes = await fs.read(filepath);
-  return bytes && bytes.length >= 20 ? trailer(bytes) : null
+  return indexIdentity(await fs.read(filepath))
 }
 
-function trailer(bytes) {
-  return Buffer.from(bytes.subarray(bytes.length - 20)).toString('hex')
+// Waffle: an index's trailing SHA-1 names its contents. An index written with index.skipHash
+// has an all-zero trailer, which names nothing: another writer's index, a split index included,
+// can have one too. Such an index is named by the SHA-1 of all its bytes instead.
+async function indexIdentity(bytes) {
+  if (!bytes || bytes.length < 20) return null
+  const tail = Buffer.from(bytes.subarray(bytes.length - 20)).toString('hex');
+  return /^0+$/.test(tail) ? \`bytes:\${await shasum(bytes)}\` : tail
 }`;
 
 const incompleteMerge = `        trees: [TREE({ ref: results.oid })],
@@ -681,7 +685,7 @@ function parseBuffer(buffer) {
         // Update cached stat value
         if (written !== null) {
           theIndexCache.stats.set(filepath, written);
-          (theIndexCache.checksums ??= new Map()).set(filepath, trailer(buffer));
+          (theIndexCache.checksums ??= new Map()).set(filepath, await indexIdentity(buffer));
         }`,
   },
   {
@@ -694,10 +698,7 @@ function parseBuffer(buffer) {
   // cache the GitIndex object so we don't need to re-read it every time.
   cache.map.set(filepath, index);
   // Waffle: the checksum writeIndexLocked compares, as native verify_index does.
-  (cache.checksums ??= new Map()).set(
-    filepath,
-    rawIndexFile && rawIndexFile.length >= 20 ? trailer(rawIndexFile) : null
-  );`,
+  (cache.checksums ??= new Map()).set(filepath, await indexIdentity(rawIndexFile));`,
   },
   {
     pristine: `    await GitIndexManager.acquire({ fs, gitdir, cache }, async index => {
@@ -1166,11 +1167,21 @@ const checkoutParityHunks: SourceHunk[] = [
     }`,
     patched: `    // Waffle: the command's filesystem converts as native convert_to_git does; see
     // packages/git/src/git-convert.ts. Without it, content is read as it is. A read whose blob
-    // is stored passes waffleWrite, as native passes INDEX_WRITE_OBJECT, for core.safecrlf.
+    // is stored passes waffleWrite, as native passes INDEX_WRITE_OBJECT, for core.safecrlf:
+    // true, or 'checked' when the command already printed the path's warnings in native order.
     const waffleCommand = this._original_unwrapped_fs.waffleCommand;
     if (waffleCommand && typeof options === 'object' && 'autocrlf' in options && typeof buffer !== 'string')
-      buffer = await waffleCommand.toGit(filepath, buffer, options.waffleWrite === true);`,
+      buffer = await waffleCommand.toGit(filepath, buffer, options.waffleWrite ?? false);`,
     only: ["index.js", "index.cjs", "models/index.js"],
+  },
+  {
+    // add stores the blob it reads, so core.safecrlf refuses these very bytes, as native's
+    // index_path passes INDEX_WRITE_OBJECT; a file that changed after the command's check is
+    // never stored unchecked. The check already printed the warnings, in native's path order.
+    pristine: `        : await fs.read(join(dir, currentFilepath), { autocrlf });`,
+    patched: `        // Waffle: stored, so core.safecrlf refuses what it would; see git-convert.ts.
+        : await fs.read(join(dir, currentFilepath), { autocrlf, waffleWrite: 'checked' });`,
+    core: true,
   },
   {
     // Upstream's config schema reads core.filemode with a stricter boolean than native's, so a
@@ -1309,8 +1320,21 @@ const checkoutParityHunks: SourceHunk[] = [
         }`,
     patched: `          workdirOid = await workdir.oid();
           // Waffle: a changed size lists the file as modified, as in native status.
-          if (workdir._sizeChanged) workdirOid = 'waffle-size-changed';
+          if (workdir._sizeChanged && sizeChanges) workdirOid = 'waffle-size-changed';
         }`,
+    core: true,
+  },
+  {
+    // `sizeChanges: false` compares converted content alone. Checkout's whole-tree guard uses it,
+    // so a file native would carry across the switch is not refused; the per-path checkout checks
+    // still treat a changed size as a local change.
+    pristine: `  ignored: shouldIgnore = false,
+  refresh = true,
+}) {`,
+    patched: `  ignored: shouldIgnore = false,
+  refresh = true,
+  sizeChanges = true,
+}) {`,
     core: true,
   },
   {

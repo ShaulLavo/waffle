@@ -154,16 +154,19 @@ async function addPaths(context: GitContext, specs: string[], update: boolean, f
     ([filepath, head, , stage]) =>
       selected(filepath, specs) && !(update && head === 0 && stage === 0),
   );
-  const added = chosen.filter(([, , work]) => work !== 0);
+  // Like native `ie_match_stat`, a file whose content matches its index entry is not read again,
+  // so `core.safecrlf` never judges a tracked file this command does not change.
+  const added = chosen.filter(([, , work, stage]) => work !== 0 && work !== stage);
   requireNewPaths(context, added.map(([filepath]) => filepath));
   // Native updates tracked files first (`add_files_to_cache`), then adds new ones (`add_files`).
   const tracked = added.filter(([, , , stage]) => stage !== 0).map(([filepath]) => filepath);
   const fresh = added.filter(([, , , stage]) => stage === 0).map(([filepath]) => filepath);
   await checkConversions(context.fs, tracked.concat(fresh));
-  for (const [filepath, , work] of chosen) {
+  // One upstream `add` stores every path and writes the index once; its read of each file runs
+  // `core.safecrlf` on the bytes it stores, so a refusal writes no index.
+  if (added.length) await git.add({ ...context, filepath: tracked.concat(fresh), force });
+  for (const [filepath, , work] of chosen)
     if (work === 0) await git.remove({ ...context, filepath });
-    else await git.add({ ...context, filepath, force });
-  }
 }
 
 async function requirePath(context: GitContext, spec: string, rows: git.StatusRow[]) {

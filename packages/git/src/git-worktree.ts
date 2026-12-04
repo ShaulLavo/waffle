@@ -1,16 +1,20 @@
 import * as git from "#isomorphic-git";
-import { absolute, type GitContext } from "./git-context";
+import { absolute, GitFailure, type GitContext } from "./git-context";
 
 type CheckoutOptions = Omit<Parameters<typeof git.checkout>[0], "fs" | "dir" | "gitdir" | "cache">;
 
 /**
  * Upstream `checkout`, then remove the directories its deletions left empty, as native
  * `checkout_entry`'s `schedule_dir_for_removal` does. A deletion is a path the index had before
- * and no longer has.
+ * and no longer has. A local change upstream finds in a path it writes is refused as `clean`
+ * refuses one.
  */
 export async function checkoutWorktree(context: GitContext, options: CheckoutOptions) {
   const before = await git.listFiles(context);
-  await git.checkout({ ...context, ...options });
+  await git.checkout({ ...context, ...options }).catch((error: unknown) => {
+    if (!(error instanceof git.Errors.CheckoutConflictError)) throw error;
+    throw new GitFailure(`local changes would be overwritten: ${error.data.filepaths.join(" ")}`, 1);
+  });
   if (options.dryRun) return;
   const after = new Set(await git.listFiles(context));
   await removeEmptiedDirectories(context, before.filter((path) => !after.has(path)));

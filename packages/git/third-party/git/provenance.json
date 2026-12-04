@@ -32,6 +32,7 @@
       "Do not walk into untracked directories that checkout cannot change",
       "Do not walk into a submodule's work tree during checkout",
       "Write the index through index.lock, failing on another writer's lock or change, and skip a stat refresh that cannot take it",
+      "Compare an index with an all-zero trailer by the SHA-1 of its bytes before replacing it",
       "Skip .git entries and the metadata directory in the work-tree walker",
       "Share the tree parser's reserved-name rule as isReservedEntryName, exported from managers",
       "Pass the resolved gitdir to statusMatrix's ignore check",
@@ -55,8 +56,10 @@
       "Read core.fileMode in the work-tree walker from the command's hook, parsed as native does",
       "Keep an index entry's mode when a stat refresh rewrites it",
       "Count a file whose size differs from its index entry's nonzero size as changed in the walker, status and checkout, and do not refresh its stats",
+      "Add statusMatrix's sizeChanges option, which lists a file whose size alone changed as unmodified when false",
       "Make a regular file executable only when its owner may execute it",
       "Leave CRLF conversion to the command's filesystem hook instead of decoding the bytes as UTF-8",
+      "Read the bytes add stores as a write, so the hook refuses what core.safecrlf refuses",
       "Check the index version before its checksum, skip an all-zero checksum, and refuse index versions other than 2 and assume-unchanged entries with a plain error",
       "Refuse a required index extension, such as a split index's link"
     ],

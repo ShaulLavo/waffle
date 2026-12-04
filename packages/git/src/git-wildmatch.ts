@@ -127,7 +127,8 @@ function isGlobSpecial(byte: number) {
 
 /**
  * A bracket at `start` against `byte`: the index of its closing `]` when it matches, else
- * NO_MATCH or ABORT_ALL. A reversed range matches nothing.
+ * NO_MATCH or ABORT_ALL. A reversed range adds no matches, and its first endpoint still matches
+ * as a literal, as in native `dowild`: `[z-a]` matches `z` and not `a`.
  */
 function bracket(
   pattern: Uint8Array,

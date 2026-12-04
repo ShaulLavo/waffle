@@ -1,5 +1,5 @@
 import * as git from "#isomorphic-git";
-import { GitConfigManager } from "#isomorphic-git/managers";
+import { GitConfigManager } from "#isomorphic-git";
 import { FileSystem } from "#isomorphic-git/models";
 import { configBool, GitFailure, type GitContext } from "./git-context";
 import { wildmatch } from "./git-wildmatch";
@@ -9,10 +9,11 @@ import type { GitFilesystem } from "./git-types";
  * What a command's filesystem tells the patched upstream code (see `scripts/patch-git-source.ts`):
  * how to turn a work-tree file's bytes into the blob Git stores, and whether the executable bit
  * counts (`core.fileMode`). `write` is set when the blob is stored, as native passes
- * `INDEX_WRITE_OBJECT`; only then does `core.safecrlf` apply.
+ * `INDEX_WRITE_OBJECT`; only then does `core.safecrlf` apply. `checked` refuses as a write does
+ * but prints no warning: `checkConversions` already printed the path's, in native's order.
  */
 interface GitCommandHooks {
-  toGit(path: string, bytes: Uint8Array, write: boolean): Promise<Uint8Array>;
+  toGit(path: string, bytes: Uint8Array, write: Write): Promise<Uint8Array>;
   readonly fileMode: boolean;
   /** Run `core.safecrlf`'s check for one work-tree file, as storing it would. */
   check(path: string): Promise<void>;
@@ -21,6 +22,8 @@ interface GitCommandHooks {
 }
 
 /** The caller's filesystem as `commandFilesystem` returns it. */
+type Write = boolean | "checked";
+
 type CommandFilesystem = GitFilesystem & { readonly waffleCommand?: GitCommandHooks };
 
 type CommandContext = Pick<GitContext, "fs" | "dir" | "gitdir"> & {
@@ -36,7 +39,7 @@ export async function commandFilesystem(context: CommandContext): Promise<GitFil
   const settings = coreSettings(await configEntries(context));
   const attributes = new Attributes(context);
   const index = new IndexBlobs(context);
-  const convert = async (path: string, bytes: Uint8Array, write: boolean) => {
+  const convert = async (path: string, bytes: Uint8Array, write: Write) => {
     const relative = repositoryPath(context.dir, path);
     const action = crlfAction(await attributes.of(relative), settings);
     return crlfToGit({ path: relative, bytes, action, settings, index, write, warn: context.warn });
@@ -73,12 +76,17 @@ function repositoryPath(dir: string, path: string) {
 
 /**
  * Native `add_files` converts each path in index order and dies at the first `core.safecrlf`
- * refusal, before it writes the index. Checking every path first keeps a refusal from leaving
- * the paths before it staged. Upstream's `add` stores the files without checking them again.
+ * refusal, before it writes the index. Checking every path first prints the warnings in that
+ * order, which upstream's concurrent `add` would not; its stored read refuses again, silently.
  */
 export async function checkConversions(fs: GitFilesystem, paths: readonly string[]) {
   const hooks = (fs as CommandFilesystem).waffleCommand;
   for (const path of paths) await hooks?.check(path);
+}
+
+/** Whether the executable bit counts (`core.fileMode`), as the command started with it. */
+export function trustsExecutableBit(fs: GitFilesystem) {
+  return (fs as CommandFilesystem).waffleCommand?.fileMode !== false;
 }
 
 /** Give the command's conversion the index its preflight read, for `has_crlf_in_index`. */
@@ -89,8 +97,14 @@ export function recordIndex(fs: GitFilesystem, entries: ReadonlyMap<string, stri
 /** Every config assignment in file order, before upstream's schema converts it. */
 async function configEntries(context: Pick<GitContext, "fs" | "gitdir">) {
   const config = await GitConfigManager.get({ fs: new FileSystem(context.fs), gitdir: context.gitdir });
-  const entries: readonly { path?: string; value?: string | null }[] = config.parsedConfig;
+  const entries: readonly ConfigEntry[] = config.parsedConfig;
   return entries;
+}
+
+/** A parsed config line: a key written without `=` has the value `true`, as native's NULL. */
+interface ConfigEntry {
+  readonly path?: string;
+  readonly value?: string | null | true;
 }
 
 type AutoCrlf = boolean | "input";
@@ -106,33 +120,39 @@ interface CoreSettings {
 
 /**
  * Native `git_default_core_config` (environment.c, Git v2.56.0) reads each assignment as the
- * config file lists it, so a bad value fails the command even when a later line replaces it.
- * Upstream records a key written without `=` as "true", as native reads it.
+ * config file lists it, so a bad value fails the command even when a later line replaces it. A
+ * key written without `=` is true for the three booleans, as `git_config_bool` reads NULL, and
+ * leaves `core.eol` unset.
  */
-function coreSettings(entries: readonly { path?: string; value?: string | null }[]): CoreSettings {
+function coreSettings(entries: readonly ConfigEntry[]): CoreSettings {
   const settings: CoreSettings = { autocrlf: false, safecrlf: "warn", eol: undefined, fileMode: true };
   for (const { path, value } of entries) {
     if (value === undefined || value === null) continue;
     if (path === "core.autocrlf") settings.autocrlf = parseAutocrlf(value);
     else if (path === "core.safecrlf") settings.safecrlf = parseSafecrlf(value);
     else if (path === "core.eol") settings.eol = parseEol(value);
-    else if (path === "core.filemode") settings.fileMode = configBool("core.filemode", value);
+    else if (path === "core.filemode") settings.fileMode = bool("core.filemode", value);
   }
   return settings;
 }
 
-function parseAutocrlf(value: string): AutoCrlf {
-  if (value.toLowerCase() === "input") return "input";
-  return configBool("core.autocrlf", value);
+function bool(name: string, value: string | true) {
+  return value === true || configBool(name, value);
 }
 
-function parseSafecrlf(value: string): SafeCrlf {
-  if (value.toLowerCase() === "warn") return "warn";
-  return configBool("core.safecrlf", value) ? "die" : "off";
+function parseAutocrlf(value: string | true): AutoCrlf {
+  if (value !== true && value.toLowerCase() === "input") return "input";
+  return bool("core.autocrlf", value);
+}
+
+function parseSafecrlf(value: string | true): SafeCrlf {
+  if (value !== true && value.toLowerCase() === "warn") return "warn";
+  return bool("core.safecrlf", value) ? "die" : "off";
 }
 
 /** `native` is LF on every platform Waffle runs Git for. */
-function parseEol(value: string): Eol {
+function parseEol(value: string | true): Eol {
+  if (value === true) return undefined;
   const word = value.toLowerCase();
   if (word === "crlf") return "crlf";
   if (word === "lf" || word === "native") return "lf";
@@ -196,7 +216,7 @@ interface Conversion {
   readonly action: CrlfAction;
   readonly settings: CoreSettings;
   readonly index: IndexBlobs;
-  readonly write: boolean;
+  readonly write: Write;
   readonly warn: (message: string) => Promise<void>;
 }
 
@@ -238,10 +258,12 @@ async function checkRoundTrip(conversion: Conversion, stats: TextStats, convert:
   const { path, settings } = conversion;
   if (stats.crlf && !after.crlf) {
     if (settings.safecrlf === "die") throw new GitFailure(`CRLF would be replaced by LF in ${path}`, 128);
-    await conversion.warn(`in the working copy of '${path}', CRLF will be replaced by LF the next time Git touches it`);
+    if (conversion.write === true)
+      await conversion.warn(`in the working copy of '${path}', CRLF will be replaced by LF the next time Git touches it`);
   } else if (stats.loneLf && !after.loneLf) {
     if (settings.safecrlf === "die") throw new GitFailure(`LF would be replaced by CRLF in ${path}`, 128);
-    await conversion.warn(`in the working copy of '${path}', LF will be replaced by CRLF the next time Git touches it`);
+    if (conversion.write === true)
+      await conversion.warn(`in the working copy of '${path}', LF will be replaced by CRLF the next time Git touches it`);
   }
 }
 

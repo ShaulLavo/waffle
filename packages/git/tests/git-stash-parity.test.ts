@@ -13,12 +13,15 @@ import {
   realpathSync,
   rmSync,
   symlinkSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import * as isomorphicGit from "#isomorphic-git";
 import { runGit } from "../src/git-command.ts";
+import { commandFilesystem, recordIndex } from "../src/git-convert.ts";
 import type { GitFilesystem } from "../src/git-types.ts";
 import { nodeGitFilesystem } from "../src/node-filesystem.ts";
 import { captureGit } from "./helpers/git-output.ts";
@@ -108,7 +111,7 @@ interface Case {
   /** Run on each copy just before the command, and undone after it. */
   readonly around?: { readonly before: (dir: string) => void; readonly after: (dir: string) => void };
   /** State that Waffle does not yet match, left out of the comparison. */
-  readonly ignore?: "stash" | "worktree";
+  readonly ignore?: "worktree";
   /** Compare the command's stdout too. */
   readonly stdout?: boolean;
   readonly skip?: boolean;
@@ -439,8 +442,6 @@ const cases: Record<string, Case> = {
       chmodSync(join(dir, "f"), 0o755);
       write(dir, "g", "edited\n");
     },
-    // Waffle still records the executable bit in the stash; that is not this case's subject.
-    ignore: "stash",
     argv: ["stash", "push"],
   },
   ...Object.fromEntries(
@@ -552,8 +553,6 @@ const cases: Record<string, Case> = {
       chmodSync(join(dir, "f"), 0o755);
       write(dir, "g", "edited\n");
     },
-    // As for core.fileMode false, Waffle still records the executable bit in the stash.
-    ignore: "stash",
     argv: ["stash", "push"],
   },
   "stash push with core.fileMode false restores a file a symbolic link replaced": {
@@ -577,6 +576,72 @@ const cases: Record<string, Case> = {
       git("checkout", "-q", "main");
     },
     argv: ["checkout", "raw"],
+  },
+  ...Object.fromEntries(
+    ["filemode", "autocrlf", "safecrlf", "eol"].map((key) => [
+      `status reads a [core] ${key} written without a value`,
+      {
+        setup(git: Native, dir: string) {
+          base(git, dir);
+          writeFileSync(join(dir, ".git/config"), `${readFileSync(join(dir, ".git/config"), "utf8")}[core]\n\t${key}\n`);
+          write(dir, "g", "edited\r\n");
+        },
+        argv: ["status", "--short"],
+        stdout: true,
+      },
+    ]),
+  ),
+  "checkout switches past an unrelated CRLF edit whose converted content matches the index": {
+    setup(git, dir) {
+      write(dir, ".gitattributes", "f text eol=lf\n");
+      base(git, dir);
+      git("checkout", "-q", "-b", "other");
+      write(dir, "g", "other\n");
+      git("commit", "-q", "-am", "other");
+      git("checkout", "-q", "main");
+      write(dir, "f", "f\r\n");
+    },
+    argv: ["checkout", "other"],
+  },
+  "add -A leaves an LF file whose stats match the index alone under core.safecrlf": {
+    setup(git, dir) {
+      base(git, dir);
+      git("config", "core.autocrlf", "true");
+      git("config", "core.safecrlf", "true");
+    },
+    // A copy's stats differ from the index, so native would read `f` again; refresh them, with
+    // times old enough that no entry is racy, before `g` changes.
+    around: {
+      before(dir) {
+        for (const name of ["f", "g"]) utimesSync(join(dir, name), 1_600_000_000, 1_600_000_000);
+        nativeIn(dir)("update-index", "-q", "--refresh");
+        write(dir, "g", "edited\r\n");
+      },
+      after() {},
+    },
+    argv: ["add", "-A"],
+  },
+  "stash push leaves a chmod alone with core.fileMode false under core.safecrlf": {
+    setup(git, dir) {
+      base(git, dir);
+      git("config", "core.fileMode", "false");
+      git("config", "core.autocrlf", "true");
+      git("config", "core.safecrlf", "true");
+      chmodSync(join(dir, "f"), 0o755);
+      write(dir, "g", "edited\r\n");
+    },
+    // Waffle's checkout writes LF where core.autocrlf true writes CRLF (docs/bun-patches.md).
+    ignore: "worktree",
+    argv: ["stash", "push"],
+  },
+  "stash push keeps the indexed mode of an edited file with core.fileMode false": {
+    setup(git, dir) {
+      base(git, dir);
+      git("config", "core.fileMode", "false");
+      write(dir, "f", "edited\n");
+      chmodSync(join(dir, "f"), 0o755);
+    },
+    argv: ["stash", "push"],
   },
 };
 
@@ -768,3 +833,114 @@ function gitFiles(dir: string) {
     .sort()
     .map((name) => `${name} ${createHash("sha1").update(readFileSync(join(dir, ".git", name))).digest("hex")}`);
 }
+
+/** `nodeGitFilesystem`, running `run` once just before the first write to a path `match` picks. */
+function beforeFirstWrite(match: (path: string) => boolean, run: () => void) {
+  const node = nodeGitFilesystem.promises;
+  const writes: string[] = [];
+  let fired = false;
+  const filesystem: GitFilesystem = {
+    caller: nodeGitFilesystem.caller,
+    promises: {
+      ...node,
+      writeFile(path, data, options) {
+        writes.push(path);
+        if (!fired && match(path)) {
+          fired = true;
+          run();
+        }
+        return node.writeFile(path, data, options);
+      },
+    },
+  };
+  return { filesystem, writes };
+}
+
+/** A repository with `f` and `g` committed, for a test that runs in place. */
+function repository() {
+  const dir = mkdtempSync(join(tmpdir(), "waffle-git-stash-parity-"));
+  const git = nativeIn(dir);
+  git("init", "-q", "-b", "main");
+  base(git, dir);
+  return { dir, git };
+}
+
+test("add -A stores only bytes core.safecrlf passed, and writes the index once", async () => {
+  const { dir, git } = repository();
+  try {
+    git("config", "core.autocrlf", "input");
+    git("config", "core.safecrlf", "true");
+    write(dir, "f", "edited\n");
+    write(dir, "g", "checked\n");
+    // The second file turns into mixed line endings once the first blob is being stored.
+    const { filesystem, writes } = beforeFirstWrite(
+      (path) => path.includes("/.git/objects/"),
+      () => write(dir, "g", "mixed\r\nlines\n"),
+    );
+    const result = await waffle(dir, ["add", "-A"], filesystem);
+    const indexWrites = writes.filter((path) => /\/\.git\/index[^/]*$/u.test(path) && !path.endsWith(".lock"));
+    assert.ok(indexWrites.length <= 1, `index written ${indexWrites.length} times`);
+    const staged = spawnSync("git", ["show", ":g"], { cwd: dir, env: environment, encoding: "utf8" });
+    assert.notEqual(staged.stdout, "mixed\nlines\n", "a blob core.safecrlf would refuse was staged");
+    if (result.status === 0) assert.equal(staged.stdout, "checked\n");
+    else assert.equal(staged.stdout, "g\n");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("upstream add refuses under core.safecrlf the bytes it would store, as native add does", async () => {
+  const { dir, git } = repository();
+  try {
+    git("config", "core.autocrlf", "input");
+    git("config", "core.safecrlf", "true");
+    write(dir, "g", "mixed\r\nlines\n");
+    const before = gitFiles(dir);
+    const fs = await commandFilesystem({
+      fs: nodeGitFilesystem,
+      dir,
+      gitdir: join(dir, ".git"),
+      warn: async () => {},
+    });
+    // What the command's preflight records, for `has_crlf_in_index`.
+    recordIndex(fs, new Map([["g", git("rev-parse", ":g").trim()]]));
+    await assert.rejects(isomorphicGit.add({ fs, dir, filepath: ["g"] }), /CRLF would be replaced by LF in g/u);
+    assert.deepEqual(gitFiles(dir), before);
+    const native = spawnSync("git", ["add", "g"], { cwd: dir, env: environment, encoding: "utf8" });
+    assert.equal(native.status, 128);
+    assert.match(native.stderr, /CRLF would be replaced by LF in g/u);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a status refresh never replaces an index another Git wrote with index.skipHash after the read", async () => {
+  const { dir, git } = repository();
+  try {
+    git("config", "index.skipHash", "true");
+    // Rewrite the index from scratch, with index.skipHash's all-zero trailer.
+    rmSync(join(dir, ".git/index"));
+    git("reset", "-q", "--mixed");
+    // A new mtime makes the refresh worth writing.
+    utimesSync(join(dir, "f"), 1_600_000_000, 1_600_000_000);
+    // Another Git stages `n` just before the refresh takes the lock. Its index has an all-zero
+    // trailer too, as a split index can, so only the bytes tell the two apart. (Native Git
+    // 2.56 itself cannot write a split index under index.skipHash.)
+    let installed: string[] = [];
+    const { filesystem } = beforeFirstWrite(
+      (path) => path.endsWith("/.git/index.lock"),
+      () => {
+        write(dir, "n", "n\n");
+        git("add", "n");
+        installed = gitFiles(dir);
+      },
+    );
+    const result = await waffle(dir, ["status", "--short"], filesystem);
+    assert.equal(result.status, 0, result.stderr);
+    assert.ok(installed.length, "the other index was written");
+    assert.deepEqual(gitFiles(dir), installed);
+    assert.match(git("ls-files", "--stage", "n"), /\tn\n$/u);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
