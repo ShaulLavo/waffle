@@ -14,6 +14,8 @@ export class GitFailure extends Error {
 export interface GitContext {
   readonly fs: GitFilesystem;
   readonly dir: string;
+  /** The metadata directory: `<dir>/.git`, or where a `.git` file points. */
+  readonly gitdir: string;
   readonly invocation: GitInvocation;
   /** isomorphic-git's cache for one command, so each packfile is parsed once. */
   readonly cache: object;
@@ -102,6 +104,25 @@ export function selected(path: string, specs: readonly string[]) {
 export async function text(fs: GitFilesystem, path: string): Promise<string> {
   const contents = await fs.promises.readFile(path, "utf8");
   return typeof contents === "string" ? contents : new TextDecoder().decode(contents);
+}
+
+/**
+ * The metadata directory of the work tree at `dir`, as native `read_gitfile` finds it. `.git` is
+ * either that directory or a file holding `gitdir: <path>`, which `git init --separate-git-dir`
+ * writes; a relative path is relative to `dir`. Every metadata path comes from here, and the
+ * context passes it to every upstream call.
+ */
+export async function findGitdir(fs: GitFilesystem, dir: string): Promise<string> {
+  const dotgit = `${dir}/.git`;
+  if (((await fs.promises.stat(dotgit)).mode & 0o170000) === 0o040000) return dotgit;
+  const line = String(await fs.promises.readFile(dotgit, "utf8")).replace(/\s+$/u, "");
+  if (!line.startsWith("gitdir: ")) throw new GitFailure(`invalid gitfile format: ${dotgit}`);
+  const gitdir = absolute(dir, line.slice("gitdir: ".length));
+  // A linked worktree's metadata shares refs and objects through `commondir`, which upstream
+  // does not read; refuse it rather than show an empty repository.
+  if (await exists(fs, `${gitdir}/commondir`))
+    throw new GitFailure("linked worktrees are unsupported", 129);
+  return gitdir;
 }
 
 export async function exists(fs: GitFilesystem, path: string): Promise<boolean> {

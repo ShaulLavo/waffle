@@ -19,7 +19,7 @@ export async function requireUtf8Names(
 ) {
   try {
     await GitIndexManager.acquire(
-      { fs: new FileSystem(context.fs), gitdir: `${context.dir}/.git`, cache: context.cache },
+      { fs: new FileSystem(context.fs), gitdir: context.gitdir, cache: context.cache },
       () => undefined,
     );
   } catch (error) {

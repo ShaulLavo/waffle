@@ -23,7 +23,7 @@ export async function gitCommit(context: GitContext, args: readonly string[]) {
       129,
     );
   await requireUtf8Names(context);
-  const mergeHead = `${context.dir}/.git/MERGE_HEAD`;
+  const mergeHead = `${context.gitdir}/MERGE_HEAD`;
   const parent = (await exists(context.fs, mergeHead))
     ? [
         await git.resolveRef({ ...context, ref: "HEAD" }),
@@ -148,7 +148,7 @@ async function requireMerged(context: GitContext, ref: string) {
 
 export async function gitCheckout(context: GitContext, args: readonly string[]) {
   const parsed = options(args, [], ["-b"]);
-  if (await exists(context.fs, `${context.dir}/.git/MERGE_HEAD`))
+  if (await exists(context.fs, `${context.gitdir}/MERGE_HEAD`))
     throw new GitFailure("finish or abort the current merge first", 1);
   arity(parsed.paths, parsed.named.has("-b") ? 0 : 1, 1);
   const created = parsed.named.get("-b");

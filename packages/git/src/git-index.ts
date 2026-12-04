@@ -3,10 +3,10 @@ import { FileSystem } from "isomorphic-git/models";
 import type { GitContext } from "./git-context";
 
 /** Read upstream's parsed conflict stages rather than infer them from worktree text. */
-export async function conflictStatus(context: Pick<GitContext, "fs" | "dir" | "cache">) {
+export async function conflictStatus(context: Pick<GitContext, "fs" | "gitdir" | "cache">) {
   const result = new Map<string, string>();
   await GitIndexManager.acquire(
-    { fs: new FileSystem(context.fs), gitdir: `${context.dir}/.git`, cache: context.cache },
+    { fs: new FileSystem(context.fs), gitdir: context.gitdir, cache: context.cache },
     (index) => {
       for (const entry of index.entries) addConflict(result, entry);
     },

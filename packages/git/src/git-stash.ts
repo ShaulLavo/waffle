@@ -71,7 +71,7 @@ async function list(context: GitContext, parsed: ReturnType<typeof options>) {
 }
 
 async function stashEntries(context: GitContext) {
-  const path = `${context.dir}/.git/logs/refs/stash`;
+  const path = `${context.gitdir}/logs/refs/stash`;
   if (!(await exists(context.fs, path))) return [];
   return (await text(context.fs, path))
     .trimEnd()
@@ -87,7 +87,7 @@ async function stashEntries(context: GitContext) {
 }
 
 async function push(context: GitContext, parsed: ReturnType<typeof options>) {
-  if (await exists(context.fs, `${context.dir}/.git/MERGE_HEAD`))
+  if (await exists(context.fs, `${context.gitdir}/MERGE_HEAD`))
     throw new GitFailure("finish or abort the current merge first", 1);
   await requireUtf8Names(context);
   const rows = await git.statusMatrix(context);
@@ -123,7 +123,7 @@ async function snapshot(
   untracked: string[],
   message: string,
 ) {
-  const indexPath = `${context.dir}/.git/index`;
+  const indexPath = `${context.gitdir}/index`;
   const original = (await exists(context.fs, indexPath))
     ? await context.fs.promises.readFile(indexPath)
     : undefined;
@@ -176,9 +176,9 @@ async function saveEntry(context: GitContext, oid: string, message: string) {
   const offset = author.timezoneOffset ?? new Date().getTimezoneOffset();
   const zone = `${offset > 0 ? "-" : "+"}${String(Math.floor(Math.abs(offset) / 60)).padStart(2, "0")}${String(Math.abs(offset) % 60).padStart(2, "0")}`;
   const old = (await stashEntries(context))[0]?.oid ?? "0".repeat(40);
-  const path = `${context.dir}/.git/logs/refs/stash`;
+  const path = `${context.gitdir}/logs/refs/stash`;
   const log = (await exists(context.fs, path)) ? await text(context.fs, path) : "";
-  await new FileSystem(context.fs).mkdir(`${context.dir}/.git/logs/refs`);
+  await new FileSystem(context.fs).mkdir(`${context.gitdir}/logs/refs`);
   await context.fs.promises.writeFile(
     path,
     `${log}${old} ${oid} ${author.name} <${author.email}> ${timestamp} ${zone}\t${message}\n`,

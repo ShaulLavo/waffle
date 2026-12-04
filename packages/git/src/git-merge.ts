@@ -12,14 +12,14 @@ import { requireUtf8Names } from "./git-names";
 
 export async function clearMerge(context: GitContext) {
   for (const name of ["MERGE_HEAD", "MERGE_MSG"]) {
-    const path = `${context.dir}/.git/${name}`;
+    const path = `${context.gitdir}/${name}`;
     if (await exists(context.fs, path)) await context.fs.promises.unlink(path);
   }
 }
 
 export async function gitMerge(context: GitContext, args: readonly string[]) {
   const parsed = options(args, ["--ff-only", "--no-ff", "--abort"], ["-m", "--message"]);
-  const merging = await exists(context.fs, `${context.dir}/.git/MERGE_HEAD`);
+  const merging = await exists(context.fs, `${context.gitdir}/MERGE_HEAD`);
   if (parsed.flags.has("--abort")) {
     arity(args, 1);
     if (!merging) throw new GitFailure("no merge to abort");
@@ -63,10 +63,10 @@ export async function gitMerge(context: GitContext, args: readonly string[]) {
     await git.checkout({ ...context, ref: ours });
   } catch (error) {
     if (!(error instanceof git.Errors.MergeConflictError)) throw error;
-    await context.fs.promises.writeFile(`${context.dir}/.git/ORIG_HEAD`, `${head}\n`);
-    await context.fs.promises.writeFile(`${context.dir}/.git/MERGE_HEAD`, `${target.commit}\n`);
+    await context.fs.promises.writeFile(`${context.gitdir}/ORIG_HEAD`, `${head}\n`);
+    await context.fs.promises.writeFile(`${context.gitdir}/MERGE_HEAD`, `${target.commit}\n`);
     await context.fs.promises.writeFile(
-      `${context.dir}/.git/MERGE_MSG`,
+      `${context.gitdir}/MERGE_MSG`,
       `${message ?? `Merge branch '${theirs}'`}\n`,
     );
     throw new GitFailure(error.message, 1);
