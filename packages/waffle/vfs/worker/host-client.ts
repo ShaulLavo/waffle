@@ -57,7 +57,6 @@ class MountTableChangedError extends Error {
  */
 export class VfsWorkerHostClient {
   private readonly worker: Worker;
-  private readonly ownsWorker: boolean;
   private readonly pending = new Map<number, PendingRequest>();
   private readonly watchListeners = new Map<number, (event: HostWatchNotification) => void>();
   /** Page proxies of kernel objects, mapped back to their kernel handle. */
@@ -73,9 +72,8 @@ export class VfsWorkerHostClient {
     | ((workspace: string, expiresAt: number) => Promise<"release" | "decline">)
     | undefined;
 
-  private constructor(worker: Worker, ownsWorker: boolean) {
+  private constructor(worker: Worker) {
     this.worker = worker;
-    this.ownsWorker = ownsWorker;
     this.worker.onmessage = (event: MessageEvent) => {
       const data = event.data as KernelWorkerResponse | KernelWorkerNotification;
       if (typeof data === "object" && data !== null && "type" in data) {
@@ -125,7 +123,6 @@ export class VfsWorkerHostClient {
     for (const [watchId, listener] of listeners) {
       isolate(() => listener({ type: "watch-event", watchId, kind: "closed", events: [] }));
     }
-    if (this.ownsWorker) isolate(() => this.worker.terminate());
     this.onFatal?.(error);
   }
 
@@ -158,21 +155,18 @@ export class VfsWorkerHostClient {
     for (const entry of entries) entry.reject(error);
   }
 
+  /**
+   * Start the kernel in `options.worker`. The caller created that Worker and terminates it; a
+   * bundler only emits a Worker it can see as `new Worker(new URL(...))` where it is created.
+   */
   static create(
     config: KernelWorkerInitConfig,
-    options: { readonly worker?: Worker; readonly workerUrl?: string } = {},
+    options: { readonly worker: Worker },
   ): {
     readonly client: VfsWorkerHostClient;
     readonly ready: Promise<KernelWorkerInitResult["value"]>;
   } {
-    const ownsWorker = !options.worker;
-    const worker =
-      options.worker ??
-      new Worker(options.workerUrl ?? new URL("./kernel-worker.ts", import.meta.url), {
-        type: "module",
-        name: "waffle-vfs-kernel",
-      });
-    const client = new VfsWorkerHostClient(worker, ownsWorker);
+    const client = new VfsWorkerHostClient(options.worker);
     const transfer: Transferable[] = [];
     for (const m of config.mounts) {
       if (m.opfsPort) transfer.push(m.opfsPort);
@@ -184,22 +178,16 @@ export class VfsWorkerHostClient {
         (init, page) => appendPage(init.mounts, page.mounts),
         transfer,
       )
-      .then(
-        (init) => {
-          client.publishMountTable(init.mounts);
-          return init.value;
-        },
-        (err: unknown) => {
-          if (ownsWorker) worker.terminate();
-          throw err;
-        },
-      );
+      .then((init) => {
+        client.publishMountTable(init.mounts);
+        return init.value;
+      });
     return { client, ready };
   }
 
   static async open(
     config: KernelWorkerInitConfig,
-    options: { readonly worker?: Worker; readonly workerUrl?: string } = {},
+    options: { readonly worker: Worker },
   ): Promise<VfsWorkerHostClient> {
     const { client, ready } = VfsWorkerHostClient.create(config, options);
     await ready;
@@ -548,7 +536,6 @@ export class VfsWorkerHostClient {
     try {
       await disposing;
     } finally {
-      if (this.ownsWorker) this.worker.terminate();
       this.rejectPending(disposedError());
     }
   }

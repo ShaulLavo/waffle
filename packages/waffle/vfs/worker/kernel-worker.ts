@@ -766,14 +766,7 @@ export class VfsKernelWorkerHost {
       opened =
         target.backend === "indexeddb"
           ? await this.openIndexedDbDisk(workspace, target.create, spec, openSignal, releaseLock)
-          : await this.openOpfsDisk(
-              workspace,
-              target.create,
-              spec,
-              config,
-              openSignal,
-              releaseLock,
-            );
+          : await this.openOpfsDisk(workspace, target.create, spec, openSignal, releaseLock);
       const disk = opened.disk;
       openSignal.addEventListener("abort", onBootstrapAbort, { once: true });
       try {
@@ -860,14 +853,13 @@ export class VfsKernelWorkerHost {
     workspace: string,
     create: boolean,
     spec: KernelWorkerMountConfig,
-    config: KernelWorkerInitConfig,
     openSignal: AbortSignal,
     releaseLock: (() => void) | undefined,
   ): Promise<OpenedDisk> {
     if (openSignal.aborted) throw abortError(openSignal, "OPFS open cancelled");
     const io: { readonly port: MessagePort; readonly worker?: Worker } = spec.opfsPort
       ? { port: spec.opfsPort }
-      : this.spawnOpfsWorker(config);
+      : this.spawnOpfsWorker();
     const lost = new AbortController();
     const signal = AbortSignal.any([openSignal, lost.signal]);
     let disk: OpfsDisk | undefined;
@@ -927,15 +919,12 @@ export class VfsKernelWorkerHost {
     };
   }
 
-  private spawnOpfsWorker(config: KernelWorkerInitConfig): {
+  private spawnOpfsWorker(): {
     readonly port: MessagePort;
     readonly worker: Worker;
   } {
-    const selfHref =
-      typeof globalThis.location !== "undefined" && globalThis.location?.href
-        ? new URL("#opfs-io", globalThis.location.href).href
-        : new URL("../diskfs/opfs-io-worker.ts", import.meta.url).href;
-    const worker = new Worker(config.opfsIoWorkerUrl ?? selfHref, {
+    // The kernel's own script starts the OPFS I/O engine instead when its URL ends in `#opfs-io`.
+    const worker = new Worker(new URL("#opfs-io", globalThis.location.href), {
       type: "module",
       name: "waffle-opfs-io",
     });

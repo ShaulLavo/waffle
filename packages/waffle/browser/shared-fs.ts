@@ -175,18 +175,29 @@ interface PageOpfsIo {
   stop(): void;
 }
 
-function deriveOpfsWorker(source: WorkerSource | undefined): PageOpfsIo | undefined {
-  let url: URL | undefined;
-  if (typeof source === "string") {
-    url = new URL(source, globalThis.location?.href ?? import.meta.url);
-  } else if (source instanceof URL) {
-    url = new URL(source.href);
-  } else if (source === undefined) {
-    url = new URL("./fs-worker.ts", import.meta.url);
-  }
-  if (!url) return undefined;
+/**
+ * Start the OPFS I/O Worker that matches the filesystem Worker. The default is its own entry,
+ * written as `new Worker(new URL(...))` so a bundler emits it as JavaScript; a bundler drops a
+ * URL hash, and copies a bare `new URL` verbatim, so neither can name the default.
+ */
+function startOpfsIoWorker(source: WorkerSource | undefined): Worker | undefined {
+  if (source === undefined)
+    return new Worker(new URL("./opfs-io-worker.ts", import.meta.url), {
+      type: "module",
+      name: "waffle-opfs-io",
+    });
+  if (typeof source === "function") return undefined;
+  const url =
+    typeof source === "string"
+      ? new URL(source, globalThis.location?.href ?? import.meta.url)
+      : new URL(source.href);
   url.hash = "#opfs-io";
-  let worker: Worker | undefined = new Worker(url, { type: "module", name: "waffle-opfs-io" });
+  return new Worker(url, { type: "module", name: "waffle-opfs-io" });
+}
+
+function deriveOpfsWorker(source: WorkerSource | undefined): PageOpfsIo | undefined {
+  let worker = startOpfsIoWorker(source);
+  if (!worker) return undefined;
   const io = new MessageChannelConstructor();
   worker.postMessage({ type: "attach-port", port: io.port2 }, [io.port2]);
   const control = new MessageChannelConstructor();

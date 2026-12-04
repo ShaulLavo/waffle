@@ -43,7 +43,6 @@ export interface KernelWorkerMountConfig {
 
 export interface KernelWorkerInitConfig {
   readonly mounts: readonly KernelWorkerMountConfig[];
-  readonly opfsIoWorkerUrl?: string;
   readonly onBusy?: "error" | "wait";
   /**
    * With `onBusy: "error"`, how long a busy workspace lock is awaited before failing, so a
