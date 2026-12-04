@@ -1115,20 +1115,37 @@ const mergingOverStash = then(stashWithStaged, (dir) =>
 );
 
 /**
- * `stashWithStaged` stashed with an untracked `d/x` too (`stash -u`), then a link to the
- * directory `other`, or a file, where the directory `d` was.
+ * `stashWithStaged` stashed with untracked `d-early`, `d/x` and `z` too (`stash -u`). Native
+ * restores them in the index's byte order: `d-early` before `d/x`, since `-` sorts before `/`.
  */
+function stashWithUntrackedDirectory(dir: string) {
+  const git = stashWithStaged(dir);
+  git("stash", "pop", "-q", "--index");
+  mkdirSync(join(dir, "d"));
+  writeFileSync(join(dir, "d/x"), "x untracked\n");
+  writeFileSync(join(dir, "d-early"), "early untracked\n");
+  writeFileSync(join(dir, "z"), "z untracked\n");
+  git("stash", "-q", "-u");
+}
+
+/** `stashWithUntrackedDirectory`, then a link to the directory `other`, or a file, where the
+ * directory `d` was. */
 function untrackedDirectoryReplaced(link: boolean) {
-  return (dir: string) => {
-    const git = stashWithStaged(dir);
-    git("stash", "pop", "-q", "--index");
-    mkdirSync(join(dir, "d"));
-    writeFileSync(join(dir, "d/x"), "x untracked\n");
-    git("stash", "-q", "-u");
+  return then(stashWithUntrackedDirectory, (dir) => {
     if (!link) return writeFileSync(join(dir, "d"), "d local\n");
     mkdirSync(join(dir, "other"));
     symlinkSync("other", join(dir, "d"));
-  };
+  });
+}
+
+/** `stashWithUntrackedDirectory`, then something where its untracked `z` goes: a file, a link
+ * to nothing, or an empty directory. */
+function untrackedPathTaken(kind: "file" | "dangling link" | "directory") {
+  return then(stashWithUntrackedDirectory, (dir) => {
+    if (kind === "file") writeFileSync(join(dir, "z"), "z local\n");
+    if (kind === "dangling link") symlinkSync("nowhere", join(dir, "z"));
+    if (kind === "directory") mkdirSync(join(dir, "z"));
+  });
 }
 
 /**
@@ -1167,6 +1184,9 @@ const applies: [string, (dir: string) => unknown, string[]][] = [
   ["a link where a directory of untracked files was", untrackedDirectoryReplaced(true), ["stash", "pop", "--index"]],
   ["a link where a directory of untracked files was", untrackedDirectoryReplaced(true), ["stash", "apply"]],
   ["a file where a directory of untracked files was", untrackedDirectoryReplaced(false), ["stash", "pop"]],
+  ["a file where an untracked file was", untrackedPathTaken("file"), ["stash", "pop"]],
+  ["a dangling link where an untracked file was", untrackedPathTaken("dangling link"), ["stash", "pop"]],
+  ["an empty directory where an untracked file was", untrackedPathTaken("directory"), ["stash", "apply"]],
 ];
 
 for (const [name, setup, argv] of applies)
@@ -1211,22 +1231,62 @@ test("git stash pop --index of untracked files behind a link writes nothing thro
     assert.deepEqual(readdirSync(join(ours, "other")), []);
   }));
 
-/** A link at a path the stash's untracked files hold, even one to nothing, refuses the apply
- * before anything is written, as a file there does: the link's target is never created. */
-test("git stash pop of an untracked file where a dangling link is refuses before writing", () =>
+/** `nodeGitFilesystem` whose `lstat` of `failing` fails with EIO, counting its `lstat` calls. */
+function faultyLstat(failing?: string) {
+  const counted = { calls: 0 };
+  const promises = { ...nodeGitFilesystem.promises };
+  promises.lstat = (path) => {
+    counted.calls++;
+    if (path === failing) return Promise.reject(Object.assign(new Error(`EIO: ${path}`), { code: "EIO" }));
+    return nodeGitFilesystem.promises.lstat(path);
+  };
+  return { counted, filesystem: { ...nodeGitFilesystem, promises } };
+}
+
+/**
+ * An error other than a missing file, reading a leading directory of an untracked file, does
+ * not mean the directory is missing: the pop stops, writes no untracked file and keeps the stash.
+ */
+test("git stash pop stops on an I/O error reading an untracked file's directory", () =>
   inScratch(async (scratch) => {
     const dir = join(scratch, "repo");
     mkdirSync(dir);
-    const git = diverged(dir);
-    writeFileSync(join(dir, "d"), "d untracked\n");
-    git("stash", "-q", "-u");
-    symlinkSync("nowhere", join(dir, "d"));
-    const before = state(dir);
-    const actual = await waffleIn(dir)("stash", "pop");
-    assert.equal(actual.status, 1, actual.stderr);
-    assert.match(actual.stderr, /untracked file 'd' would be overwritten/u);
-    assert.equal(existsSync(join(dir, "nowhere")), false);
-    assert.deepEqual(state(dir), before);
+    stashWithUntrackedDirectory(dir);
+    const { filesystem } = faultyLstat(join(dir, "d"));
+    const actual = await waffleIn(dir, filesystem)("stash", "pop");
+    assert.equal(actual.status, 128, actual.stderr);
+    assert.match(actual.stderr, /EIO/u);
+    assert.equal(existsSync(join(dir, "d")), false);
+    assert.notEqual(state(dir).stash, "");
+  }));
+
+/**
+ * The restore checks each leading directory once, however deep the untracked files sit and
+ * however many share it: one untracked file at each of 32 nested levels below a tracked file.
+ * The `lstat` calls stay linear in the number of files and directories: 168 here, where checking
+ * every leading directory of every file took 1,192.
+ */
+test("git stash pop of deeply nested untracked files checks each directory once", () =>
+  inScratch(async (scratch) => {
+    const depth = 32;
+    const levels = Array.from({ length: depth }, (_, level) => Array(level + 1).fill("a").join("/"));
+    const { ours, theirs } = copies(scratch, (dir) => {
+      const git = diverged(dir);
+      mkdirSync(join(dir, levels.at(-1)!), { recursive: true });
+      writeFileSync(join(dir, levels.at(-1)!, "t"), "tracked\n");
+      git("add", "a");
+      git("commit", "-q", "-m", "deep");
+      for (const level of levels) writeFileSync(join(dir, level, "u"), `${level}\n`);
+      writeFileSync(join(dir, "f"), "f stashed\n");
+      git("stash", "-q", "-u");
+    });
+    const { counted, filesystem } = faultyLstat();
+    const actual = await waffleIn(ours, filesystem)("stash", "pop");
+    const expected = spawnSync("git", ["stash", "pop"], { cwd: theirs, env: environment, encoding: "utf8" });
+    assert.equal(actual.status, expected.status, actual.stderr);
+    assert.deepEqual(state(ours), state(theirs));
+    // The work tree has fewer than 100 entries; each untracked file and directory costs a few.
+    assert.ok(counted.calls <= 4 * (2 * depth + 10), `${counted.calls} lstat calls`);
   }));
 
 type WaffleFiles = ReturnType<typeof createRuntime>["filesystem"];

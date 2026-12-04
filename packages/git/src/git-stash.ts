@@ -12,7 +12,7 @@ import {
 } from "./git-context";
 import { trustsExecutableBit } from "./git-convert";
 import { requireMergedIndex, withIndexLock } from "./git-index";
-import { removeBranchState } from "./git-merge";
+import { byteOrder, errorCode, removeBranchState } from "./git-merge";
 import { requireNewPaths, requireSafeNames } from "./git-names";
 import {
   deleteHeldRef,
@@ -556,25 +556,8 @@ export async function applyStash(context: GitContext, oid: string, restoreIndex:
   const changes = await stashChanges(context, [base, oid, index]);
   const rows = await git.statusMatrix({ ...context, refresh: false });
   const loose = untracked ? await git.listFiles({ ...context, ref: untracked }) : [];
-  for (const path of loose) {
-    // A path behind a link or a file is left to the restore, which fails on it as native's does.
-    if ((await blockingDirectory(context, path)) !== undefined) continue;
-    if (await lexists(context, path))
-      throw new GitFailure(`untracked file '${path}' would be overwritten`, 1);
-  }
-  // Native restores the untracked files after its merge, whether or not the merge failed, with
-  // `checkout-index`. It never writes through a link: it stops at the first file whose leading
-  // directory is a link or a file, and the apply fails with exit 128. Returns that error.
-  const restoreUntracked = async () => {
-    for (const filepath of loose) {
-      const blocked = await blockingDirectory(context, filepath);
-      if (blocked !== undefined)
-        return `fatal: cannot create directory at '${blocked}': File exists\nerror: could not restore untracked files from stash\n`;
-      const { blob } = await git.readBlob({ ...context, oid: untracked, filepath });
-      await new FileSystem(context.fs).write(`${context.dir}/${filepath}`, blob);
-    }
-    return "";
-  };
+  // Native restores the untracked files after its merge, whether or not the merge failed.
+  const restoreUntracked = () => (untracked ? restoreFiles(context, untracked, loose) : "");
   const note = restoreIndex ? "Index was not unstashed.\n" : "";
   const fail = async (message: string) =>
     new GitFailure(`${message}${note}${await restoreUntracked()}`, 128, true);
@@ -608,19 +591,63 @@ export async function applyStash(context: GitContext, oid: string, restoreIndex:
   if (restored) throw new GitFailure(restored, 128, true);
 }
 
-/** The first leading directory of `path` that is a link or a file in the work tree, if any. */
-async function blockingDirectory(context: GitContext, path: string) {
-  for (let end = path.indexOf("/"); end > 0; end = path.indexOf("/", end + 1)) {
-    const stats = await context.fs.promises.lstat(`${context.dir}/${path.slice(0, end)}`).catch(() => undefined);
+/**
+ * Restore the stash's untracked files as native does, with `checkout-index --all` from an index
+ * of the untracked commit: in the index's byte order, and never through a link. A file whose
+ * leading directory is a link or a file stops the restore, after the files before it; anything
+ * already at a file's own path, a dangling link included, is left with `already exists, no
+ * checkout`, and the rest are restored. Either fails the apply with exit 128. Returns native's
+ * messages, or nothing when every file was restored.
+ */
+async function restoreFiles(context: GitContext, untracked: string, loose: string[]) {
+  const failed = "error: could not restore untracked files from stash\n";
+  // Leading directories seen to be directories in this pass, each checked once.
+  const directories = new Set<string>();
+  let kept = "";
+  for (const filepath of loose.sort(byteOrder)) {
+    const blocked = await blockingDirectory(context, filepath, directories);
+    if (blocked !== undefined)
+      return `${kept}fatal: cannot create directory at '${blocked}': File exists\n${failed}`;
+    if (await worktreeEntry(context, filepath)) {
+      kept += `${filepath} already exists, no checkout\n`;
+      continue;
+    }
+    const { blob } = await git.readBlob({ ...context, oid: untracked, filepath });
+    await new FileSystem(context.fs).write(`${context.dir}/${filepath}`, blob);
+    for (const directory of leadingDirectories(filepath)) directories.add(directory);
+  }
+  return kept && `${kept}${failed}`;
+}
+
+/** The first leading directory of `path` that is a link or a file, skipping `directories`. */
+async function blockingDirectory(context: GitContext, path: string, directories: Set<string>) {
+  for (const directory of leadingDirectories(path)) {
+    if (directories.has(directory)) continue;
+    const stats = await worktreeEntry(context, directory);
+    // A missing directory is created with the file, and so is everything below it.
     if (!stats) return undefined;
-    if (!stats.isDirectory()) return path.slice(0, end);
+    if (!stats.isDirectory()) return directory;
+    directories.add(directory);
   }
   return undefined;
 }
 
-/** Whether the work tree has anything at `path`, a dangling link included. */
-async function lexists(context: GitContext, path: string) {
-  return (await context.fs.promises.lstat(`${context.dir}/${path}`).catch(() => undefined)) !== undefined;
+function leadingDirectories(path: string) {
+  const found: string[] = [];
+  for (let end = path.indexOf("/"); end > 0; end = path.indexOf("/", end + 1)) found.push(path.slice(0, end));
+  return found;
+}
+
+/** The work tree's entry at `path`, not followed if it is a link, or nothing when it is missing;
+ * another error, such as EIO, stops the command. */
+async function worktreeEntry(context: GitContext, path: string) {
+  try {
+    return await context.fs.promises.lstat(`${context.dir}/${path}`);
+  } catch (error) {
+    const code = errorCode(error);
+    if (code === "ENOENT" || code === "ENOTDIR") return undefined;
+    throw error;
+  }
 }
 
 /** The index the apply starts from with the stash's work tree at each path it writes. */

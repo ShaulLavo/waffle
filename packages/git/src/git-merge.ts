@@ -233,7 +233,7 @@ function strerror(error: unknown) {
   return text ?? (error instanceof Error ? error.message : String(error));
 }
 
-function errorCode(error: unknown) {
+export function errorCode(error: unknown) {
   return error && typeof error === "object" && "code" in error ? error.code : undefined;
 }
 
@@ -454,7 +454,7 @@ function commented(text: string, comment: string) {
 const encoder = new TextEncoder();
 
 /** Compare two paths by their UTF-8 bytes, as the index orders them. */
-function byteOrder(a: string, b: string) {
+export function byteOrder(a: string, b: string) {
   const left = encoder.encode(a);
   const right = encoder.encode(b);
   const at = left.findIndex((byte, index) => byte !== right[index]);
