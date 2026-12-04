@@ -662,12 +662,14 @@ async function restoreFile(context: GitContext, untracked: string, filepath: str
 /**
  * Create the leading directories of `path` that `blockingDirectory` found missing, as native's
  * `create_directories` does: a directory it cannot create stops the restore with
- * `cannot create directory at '<dir>'` and the error.
+ * `cannot create directory at '<dir>'` and the error. Each goes through upstream's `mkdir`, which
+ * retries the transient ENOENT a backend may report just after the parent was created.
  */
 async function createDirectories(context: GitContext, path: string, directories: Set<string>) {
+  const files = new FileSystem(context.fs);
   for (const directory of leadingDirectories(path)) {
     if (directories.has(directory)) continue;
-    await context.fs.promises.mkdir(`${context.dir}/${directory}`).catch((error: unknown) => {
+    await files.mkdir(`${context.dir}/${directory}`).catch((error: unknown) => {
       throw new RestoreFailure(`fatal: cannot create directory at '${directory}': ${strerror(error)}\n`);
     });
     directories.add(directory);
@@ -693,14 +695,17 @@ function leadingDirectories(path: string) {
   return found;
 }
 
-/** The work tree's entry at `path`, not followed if it is a link, or nothing when it is missing;
- * another error, such as EIO, stops the restore. */
+/**
+ * The work tree's entry at `path`, not followed if it is a link, or nothing when it is missing.
+ * A path below a directory that may not be searched (EACCES) is missing too, as native's check
+ * finds it, so creating it reports the error. Another error, such as EIO, stops the restore.
+ */
 async function worktreeEntry(context: GitContext, path: string) {
   try {
     return await context.fs.promises.lstat(`${context.dir}/${path}`);
   } catch (error) {
     const code = errorCode(error);
-    if (code === "ENOENT" || code === "ENOTDIR") return undefined;
+    if (code === "ENOENT" || code === "ENOTDIR" || code === "EACCES") return undefined;
     throw new RestoreFailure(`error: unable to stat '${path}': ${strerror(error)}\n`);
   }
 }

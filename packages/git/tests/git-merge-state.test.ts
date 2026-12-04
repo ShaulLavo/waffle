@@ -1167,19 +1167,21 @@ function stashWithUntrackedDirectory(dir: string) {
 }
 
 /**
- * A stash with untracked `d/sub/x` and `z`, then an empty directory `d` that may not be written,
- * so the restore cannot create `d/sub`.
+ * A stash with untracked `d/sub/x` and `z`, then an empty directory `d` with `mode`: 0555 may not
+ * be written and 0444 may not be searched either, so the restore cannot create `d/sub`.
  */
-const untrackedBelowReadOnly = then(stashWithStaged, (dir) => {
-  const git = nativeIn(dir);
-  git("stash", "pop", "-q", "--index");
-  mkdirSync(join(dir, "d/sub"), { recursive: true });
-  writeFileSync(join(dir, "d/sub/x"), "x untracked\n");
-  writeFileSync(join(dir, "z"), "z untracked\n");
-  git("stash", "-q", "-u");
-  mkdirSync(join(dir, "d"));
-  chmodSync(join(dir, "d"), 0o555);
-});
+function untrackedBelowDirectory(mode: number) {
+  return then(stashWithStaged, (dir) => {
+    const git = nativeIn(dir);
+    git("stash", "pop", "-q", "--index");
+    mkdirSync(join(dir, "d/sub"), { recursive: true });
+    writeFileSync(join(dir, "d/sub/x"), "x untracked\n");
+    writeFileSync(join(dir, "z"), "z untracked\n");
+    git("stash", "-q", "-u");
+    mkdirSync(join(dir, "d"));
+    chmodSync(join(dir, "d"), mode);
+  });
+}
 
 /** `stashWithUntrackedDirectory`, then a link to the directory `other`, or a file, where the
  * directory `d` was. */
@@ -1235,7 +1237,8 @@ const applies: [string, (dir: string) => unknown, string[]][] = [
   ["a resolved merge", mergingOverStash, ["stash", "apply", "--index"]],
   ["a resolved merge", mergingOverStash, ["stash", "apply"]],
   ["a link where a directory of untracked files was", untrackedDirectoryReplaced(true), ["stash", "pop"]],
-  ["a directory that may not be written above untracked files", untrackedBelowReadOnly, ["stash", "pop"]],
+  ["a directory that may not be written above untracked files", untrackedBelowDirectory(0o555), ["stash", "pop"]],
+  ["a directory that may not be searched above untracked files", untrackedBelowDirectory(0o444), ["stash", "pop"]],
   ["a link where a directory of untracked files was", untrackedDirectoryReplaced(true), ["stash", "pop", "--index"]],
   ["a link where a directory of untracked files was", untrackedDirectoryReplaced(true), ["stash", "apply"]],
   ["a file where a directory of untracked files was", untrackedDirectoryReplaced(false), ["stash", "pop"]],
@@ -1346,6 +1349,29 @@ test("git stash pop prints the refusals before an I/O error in the untracked res
     assert.equal(existsSync(join(ours, "d")), false);
     assert.equal(readFileSync(join(ours, "d-early"), "utf8"), "early local\n");
     assert.notEqual(state(ours).stash, "");
+  }));
+
+/**
+ * A backend may report ENOENT for a directory created just after its parent, until the parent is
+ * visible. The restore's `mkdir` retries that, as every other directory write does, so the pop
+ * restores everything as native Git does.
+ */
+test("git stash pop restores untracked files through a transient ENOENT from mkdir", () =>
+  inScratch(async (scratch) => {
+    const { ours, theirs } = copies(scratch, untrackedBelowDirectory(0o755));
+    const flaky = join(ours, "d/sub");
+    let calls = 0;
+    const promises = { ...nodeGitFilesystem.promises };
+    promises.mkdir = (path) => {
+      if (path !== flaky || calls++ > 0) return nodeGitFilesystem.promises.mkdir(path);
+      return Promise.reject(Object.assign(new Error(`ENOENT: ${path}`), { code: "ENOENT" }));
+    };
+    const actual = await waffleIn(ours, { ...nodeGitFilesystem, promises })("stash", "pop");
+    const expected = spawnSync("git", ["stash", "pop"], { cwd: theirs, env: environment, encoding: "utf8" });
+    assert.equal(calls, 2);
+    assert.equal(actual.status, expected.status, actual.stderr);
+    assert.equal(actual.stderr, expected.stderr);
+    assert.deepEqual(state(ours), state(theirs));
   }));
 
 /**
