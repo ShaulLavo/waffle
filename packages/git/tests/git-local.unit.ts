@@ -168,7 +168,8 @@ test("tracked stash preserves staged and unstaged content and rejects dirty appl
   assert.equal(await fs.readFile(`${root}/story`, "utf8"), "base\n");
   assert.equal((await ok("status", "--porcelain")).stdout, "");
   await fs.writeFile(`${root}/story`, "do not overwrite\n");
-  assert.equal((await command(["stash", "apply"])).status, 1);
+  // Native's merge refuses local changes it would overwrite with exit 128.
+  assert.equal((await command(["stash", "apply"])).status, 128);
   assert.equal(await fs.readFile(`${root}/story`, "utf8"), "do not overwrite\n");
   await fs.writeFile(`${root}/story`, "base\n");
   await ok("stash", "pop", "--index");
@@ -297,15 +298,16 @@ for (const [name, rewrite] of [
 
 /** Every other index-writing command, run on an index whose racy window still covers a same-size
  * edit to `foo`. `side` changes only `bar`, and one stash entry changes `bar`. The commands that
- * need a clean tree find the edit and refuse (exit 1) before they write; `commit` writes and
- * keeps `foo` dirty. None loses the edit. */
+ * need a clean tree find the edit and refuse (exit 1) before they write. `commit`, and the stash
+ * apply, which like native checks only the paths the stash changes, write and keep `foo` dirty.
+ * None loses the edit. */
 for (const [argv, status] of [
   [["checkout", "side"], 1],
   [["switch", "side"], 1],
   [["merge", "side"], 1],
   [["merge", "--no-ff", "side"], 1],
-  [["stash", "apply"], 1],
-  [["stash", "pop"], 1],
+  [["stash", "apply"], 0],
+  [["stash", "pop"], 0],
   [["commit", "--allow-empty", "-m", "empty"], 0],
 ] as const)
   test(`git ${argv.join(" ")} keeps a racily dirty entry dirty or refuses`, async (context) => {
@@ -397,9 +399,10 @@ test("stash push resets a racily dirty file it saved", async (context) => {
  * index, the newer index mtime would let status and a retried push trust the entry's unchanged
  * stats and miss the edit.
  */
-for (const [name, failing] of [
-  ["the stash reflog write", (path: string) => path.endsWith("/.git/logs/refs/stash")],
-  ["an object write", (path: string) => path.includes("/.git/objects/")],
+for (const [name, operation, failing] of [
+  ["the stash reflog write", "writeFile", (path: string) => path.endsWith("/.git/logs/refs/stash.lock")],
+  ["an object write", "writeFile", (path: string) => path.includes("/.git/objects/")],
+  ["the stash ref rename", "rename", (path: string) => path.endsWith("/.git/refs/stash.lock")],
 ] as const)
   test(`a stash push that fails at ${name} keeps a racily dirty file dirty`, async (context) => {
     const root = await fs.mkdtemp(join(tmpdir(), "waffle-git-racy-"));
@@ -408,14 +411,25 @@ for (const [name, failing] of [
     // Every matching write fails while armed: upstream retries a failed write once.
     let armed = false;
     let fired = false;
-    const writeFile: GitFilesystem["promises"]["writeFile"] = async (path, ...rest) => {
-      if (armed && failing(resolve(path))) {
-        fired = true;
-        throw Object.assign(new Error(`EIO: i/o error, write '${path}'`), { code: "EIO" });
-      }
-      return clock.fs.promises.writeFile(path, ...rest);
+    const fail = (path: string) => {
+      if (!armed || !failing(resolve(path))) return;
+      fired = true;
+      throw Object.assign(new Error(`EIO: i/o error, ${operation} '${path}'`), { code: "EIO" });
     };
-    const failingFs: GitFilesystem = { promises: { ...clock.fs.promises, writeFile } };
+    const { promises } = clock.fs;
+    const failingFs: GitFilesystem = {
+      promises: {
+        ...promises,
+        writeFile: async (path, ...rest) => {
+          if (operation === "writeFile") fail(path);
+          return promises.writeFile(path, ...rest);
+        },
+        rename: async (from, to) => {
+          if (operation === "rename") fail(from);
+          return promises.rename(from, to);
+        },
+      },
+    };
     const git = commandOn(root, failingFs);
     await git("init");
     await clock.write(`${root}/foo`, "foo one\n");
@@ -457,7 +471,6 @@ test("stash push -u leaves .git/index alone until the stash is saved", async (co
   const check = async (operation: string, path: string) => {
     if (!watching) return;
     if (original && resolve(path) === index) touched.push(`${operation} .git/index`);
-    if (resolve(path) === resolve(root, ".git/refs/stash")) watching = false;
     if (!path.includes("/.git/objects/")) return;
     const bytes = Buffer.from(await promises.readFile(index).catch(() => "missing"));
     original ??= bytes;
@@ -474,6 +487,12 @@ test("stash push -u leaves .git/index alone until the stash is saved", async (co
       unlink: async (path) => {
         await check("unlink", path);
         return promises.unlink(path);
+      },
+      rename: async (from, to) => {
+        await check("rename", to);
+        await promises.rename(from, to);
+        // The stash is saved once its ref is renamed into place; the reset follows.
+        if (resolve(to) === resolve(root, ".git/refs/stash")) watching = false;
       },
     },
   };

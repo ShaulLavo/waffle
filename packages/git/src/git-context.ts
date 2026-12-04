@@ -1,14 +1,20 @@
 import * as git from "#isomorphic-git";
 import type { GitCaller, GitFilesystem, GitInvocation, GitStat } from "./git-types";
-import { conflictStatus } from "./git-index";
 
 export class GitFailure extends Error {
   constructor(
     message: string,
     readonly status = 128,
+    /** The message is native's whole stderr text, printed as is instead of after `git: `. */
+    readonly verbatim = false,
   ) {
     super(message);
   }
+}
+
+/** Native `die`: `fatal: ` and the message, exit 128. */
+export function fatal(message: string) {
+  return new GitFailure(`fatal: ${message}\n`, 128, true);
 }
 
 export interface GitContext {
@@ -38,6 +44,8 @@ export function options(
   values: readonly string[] = [],
 ) {
   const flags = new Set<string>();
+  /** Every switch in the order given, for options where the last one wins. */
+  const order: string[] = [];
   const named = new Map<string, string>();
   const paths: string[] = [];
   let literal = false;
@@ -53,11 +61,12 @@ export function options(
     }
     if (switches.includes(arg)) {
       flags.add(arg);
+      order.push(arg);
       continue;
     }
     index = readOption(args, index, named, values);
   }
-  return { flags, named, paths };
+  return { flags, order, named, paths };
 }
 
 function readOption(
@@ -275,6 +284,13 @@ const CONFIG_INT =
   /^[\t\n\v\f\r ]*([+-]?)(0[xX][0-9a-fA-F]+|0[bB][01]+|0[0-7]*|[1-9][0-9]*)([kKmMgG]?)$/u;
 const UNITS: Record<string, bigint> = { "": 1n, k: 1024n, m: 1024n ** 2n, g: 1024n ** 3n };
 
+/** A boolean setting as native reads it: every value is parsed, so any value that is not a
+ * boolean fails the command, and the last one wins. */
+export async function configFlag(context: GitContext, path: string, fallback: boolean) {
+  const values: unknown[] = await git.getConfigAll({ ...context, path });
+  return values.reduce<boolean>((_, value) => configBool(path, String(value)), fallback);
+}
+
 /**
  * A boolean config value as native `git_config_bool` reads it: `true`, `yes` and `on` or
  * `false`, `no`, `off` and the empty string in any case, else an `int` with an optional unit,
@@ -284,7 +300,8 @@ export function configBool(name: string, value: string): boolean {
   const word = value.toLowerCase();
   if (["true", "yes", "on"].includes(word)) return true;
   if (["false", "no", "off", ""].includes(word)) return false;
-  const refusal = new GitFailure(`bad boolean config value '${value}' for '${name}'`);
+  // Native names the key as it canonicalizes it: section and key in lowercase.
+  const refusal = fatal(`bad boolean config value '${value}' for '${name.toLowerCase()}'`);
   const match = CONFIG_INT.exec(value);
   if (!match) throw refusal;
   const [, sign = "", digits = "0", unit = ""] = match;
@@ -350,7 +367,6 @@ function timezoneOffset(sign: string, hours: number, minutes: number): number {
  * written. That checkout's own walk refreshes the stats, after every directory has been listed.
  */
 export async function clean(context: GitContext) {
-  if ((await conflictStatus(context)).size) throw new GitFailure("unresolved merge conflicts", 1);
   // A file whose size alone changed is left to checkout's per-path checks, which refuse it only
   // where the command writes it, as native carries it otherwise (see `checkoutWorktree`).
   const rows = await git.statusMatrix({ ...context, refresh: false, sizeChanges: false });
