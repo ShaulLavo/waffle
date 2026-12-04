@@ -57,12 +57,27 @@ for (const runner of ["link", "controls"] as const) {
           stderr: "pipe",
         });
         await assertFailure(child, runner, result);
-        expect(await readdir(scratch)).toEqual([]);
+        await assertScratch(scratch, runner);
       } finally {
         await rm(root, { recursive: true, force: true });
       }
     },
     30_000,
+  );
+}
+
+async function assertScratch(scratch: string, runner: "link" | "controls"): Promise<void> {
+  const entries = await readdir(scratch);
+  if (runner === "link") {
+    expect(entries).toEqual([]);
+    return;
+  }
+  expect(entries).toHaveLength(2);
+  expect(entries.some((entry) => entry.startsWith("w-pr-"))).toBe(true);
+  const browser = entries.find((entry) => entry.startsWith("w-") && !entry.startsWith("w-pr-"));
+  if (!browser) throw new Error("The unconfirmed browser scratch was removed");
+  expect((await readdir(join(scratch, browser))).some((entry) => entry.startsWith("p-"))).toBe(
+    true,
   );
 }
 
@@ -85,7 +100,7 @@ async function assertFailure(
       runner === "link" ? linkFailure(stderr) : await Bun.file(`${result}.controls.json`).text();
     expect(failure.includes("NATIVE_LINE_10 ")).toBe(false);
     expect(stdout.includes("NATIVE_LINE_10 ")).toBe(false);
-    expect(failure.includes("NATIVE_LINE_1 ")).toBe(true);
+    expect(failure.match(/NATIVE_LINE_1 /g)).toEqual(["NATIVE_LINE_1 "]);
     expect(failure.includes("native stdout/stderr truncated")).toBe(true);
     expect(failure.includes("<process did exit: exitCode=42, signal=null>")).toBe(true);
     expect(failure.includes("<launching>")).toBe(true);
@@ -95,6 +110,8 @@ async function assertFailure(
       failure.replace(/\d{100,}/g, "[launcher payload]").slice(-2500),
     ).toBe(true);
     expect(nativeBytes(failure)).toBeLessThanOrEqual(64 * 1024);
+    if (runner === "controls")
+      expect(failure).toContain("Cannot confirm webkit shutdown from process groups");
   } finally {
     if (child.exitCode === null) child.kill();
     await child.exited;

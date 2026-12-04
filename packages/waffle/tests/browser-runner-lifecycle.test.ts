@@ -138,6 +138,7 @@ for (const engine of ["chromium", "firefox", "webkit"] as const) {
           handleSIGHUP: false,
           headless: true,
           timeout: browserLaunchTimeoutMs,
+          artifactsDir: lifecycle.scratch,
           downloadsPath: lifecycle.scratch,
           tracesDir: lifecycle.scratch,
         };
@@ -147,7 +148,7 @@ for (const engine of ["chromium", "firefox", "webkit"] as const) {
         ]);
         if (args) expect(launch.mock.calls[0]?.[1]?.args).not.toBe(args);
       } finally {
-        await lifecycle.close();
+        await expect(lifecycle.close()).rejects.toThrow("cleanup failed");
         launch.mockRestore();
       }
     });
@@ -302,7 +303,7 @@ for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const)
   });
 
 for (const interruption of ["caller", "standalone"] as const)
-  test(`${interruption} browser launch disables Playwright's own process signal handlers`, async () => {
+  test(`${interruption} browser launch owns its signals and startup timeout`, async () => {
     const lifecycle = new BrowserRunnerLifecycle(600_000, 5000, undefined, interruption);
     const launch = spyOn(engines.chromium, "launchPersistentContext").mockRejectedValue(
       new Error("launch boundary"),
@@ -315,9 +316,10 @@ for (const interruption of ["caller", "standalone"] as const)
         handleSIGINT: false,
         handleSIGTERM: false,
         handleSIGHUP: false,
+        timeout: interruption === "standalone" ? browserLaunchTimeoutMs : 20_000,
       });
     } finally {
-      await lifecycle.close();
+      await expect(lifecycle.close()).rejects.toThrow("cleanup failed");
       launch.mockRestore();
     }
   });

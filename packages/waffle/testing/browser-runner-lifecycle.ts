@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import { chromium, firefox, webkit, type Browser, type BrowserContext } from "playwright";
 import { SerializableAggregateError } from "./error-serialization.js";
 import { boundWebKitError } from "./webkit-diagnostics.js";
+import { confirmPlaywrightLaunchExit } from "./playwright-launch-exit.js";
 import { browserLaunchTimeoutMs } from "./browser-timeouts.js";
 import {
   stopBrowserResource,
@@ -20,6 +21,7 @@ export const engines = { chromium, firefox, webkit };
 const SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
 /** The lifecycle (standalone) or its caller (embedded) owns signals, never Playwright. */
 const PLAYWRIGHT_SIGNALS_OFF = { handleSIGINT: false, handleSIGTERM: false, handleSIGHUP: false };
+const EMBEDDED_LAUNCH_TIMEOUT_MS = 20_000;
 function launchFailure(engine: keyof typeof engines, error: unknown): never {
   // Control reports can nest the launch error in JSON before printing it.
   if (engine === "webkit") boundWebKitError(error);
@@ -113,7 +115,7 @@ export class BrowserRunnerLifecycle {
   }
   constructor(
     timeoutMs = 600_000,
-    private cleanupTimeoutMs = 5000,
+    private cleanupTimeoutMs = 10_000,
     private observeBrowserClose?: ResourceCloseObserver,
     private readonly interruption: "standalone" | "caller" = "standalone",
   ) {
@@ -167,6 +169,7 @@ export class BrowserRunnerLifecycle {
     if (keepExistingTmp && (await this.hasShortTmpDir())) return;
     if (Buffer.byteLength(await realpath(this.scratch), "utf8") > 48)
       throw new Error("Use a data-drive scratch root short enough for a <=48-byte browser TMPDIR");
+    this.assertLive();
     this.previousTmp = process.env.TMPDIR;
     this.ownedTmp = true;
     process.env.TMPDIR = this.scratch;
@@ -209,18 +212,34 @@ export class BrowserRunnerLifecycle {
     });
     return `http://127.0.0.1:${this.server.port}`;
   }
+  private launchOptions() {
+    return {
+      ...PLAYWRIGHT_SIGNALS_OFF,
+      headless: true,
+      timeout:
+        this.interruption === "standalone" ? browserLaunchTimeoutMs : EMBEDDED_LAUNCH_TIMEOUT_MS,
+      artifactsDir: this.scratch,
+      downloadsPath: this.scratch,
+      tracesDir: this.scratch,
+    };
+  }
+  private failedLaunchConfirmation(name: keyof typeof engines) {
+    return (error: unknown, deadline: number) =>
+      confirmPlaywrightLaunchExit(
+        name,
+        error,
+        deadline,
+        // The embedded host reports the original launch failure through start().
+        this.interruption === "standalone" ? { cause: error } : undefined,
+      );
+  }
   async launch(name: keyof typeof engines): Promise<Browser> {
     this.assertLive();
     const owner: Owner<Browser> = {
+      confirmFailedLaunch: this.failedLaunchConfirmation(name),
       observeClose: this.observeBrowserClose,
       creation: engines[name]
-        .launch({
-          ...PLAYWRIGHT_SIGNALS_OFF,
-          headless: true,
-          timeout: browserLaunchTimeoutMs,
-          downloadsPath: this.scratch,
-          tracesDir: this.scratch,
-        })
+        .launch(this.launchOptions())
         .catch((error: unknown) => launchFailure(name, error)),
       stopped: false,
     };
@@ -236,14 +255,11 @@ export class BrowserRunnerLifecycle {
   ): Promise<BrowserContext> {
     this.assertLive();
     const owner: Owner<BrowserContext> = {
+      confirmFailedLaunch: this.failedLaunchConfirmation(name),
       creation: engines[name]
         .launchPersistentContext(profile, {
+          ...this.launchOptions(),
           ...(args === undefined ? {} : { args: Array.from(args) }),
-          ...PLAYWRIGHT_SIGNALS_OFF,
-          headless: true,
-          timeout: browserLaunchTimeoutMs,
-          downloadsPath: this.scratch,
-          tracesDir: this.scratch,
         })
         .catch((error: unknown) => launchFailure(name, error)),
       stopped: false,

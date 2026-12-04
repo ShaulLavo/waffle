@@ -47,6 +47,7 @@ async function runClosedWorkerRound(
       (globalThis as unknown as PageHandle).__waffleWorkspaceDelete.createAndOpenWorker(label),
     `closed-worker-${round}`,
   );
+  await expectOpenElsewhere(deleter, id, true);
   await owner.close();
 
   await deleter.evaluate(
@@ -57,6 +58,7 @@ async function runClosedWorkerRound(
       ),
     [id],
   );
+  await expectOpenElsewhere(deleter, id, false);
 
   const outcome = await deleter.evaluate(
     (targetId) =>
@@ -83,6 +85,19 @@ async function runClosedWorkerRound(
     assert(!settled.lockHeldAfterSettled, "Lock stayed held after queued removal settled");
   }
   await verifyRemovedStaysRemoved(deleter, id);
+}
+
+/** Another page's view of whether a workspace is open, through `list()` and `inspect()`. */
+async function expectOpenElsewhere(page: Page, id: string, open: boolean): Promise<void> {
+  const seen = await page.evaluate(
+    (targetId) =>
+      (globalThis as unknown as PageHandle).__waffleWorkspaceDelete.openElsewhere(targetId),
+    id,
+  );
+  assert(
+    seen.listed === open && seen.inspected === open,
+    `Expected openElsewhere ${open} for ${id}, saw ${JSON.stringify(seen)}`,
+  );
 }
 
 /** A stale route to a removed workspace fails to mount instead of formatting an empty one. */
@@ -201,7 +216,7 @@ async function runBrowser(
     );
   } finally {
     await closeBrowserContext(lifecycle, context, Boolean(profile));
-    if (profile) await lifecycle.removeDirectory(profile);
+    if (profile && context) await lifecycle.removeDirectory(profile);
     await lifecycle.closeBrowser(browser);
     if (previousTmp === undefined) delete process.env.TMPDIR;
     else process.env.TMPDIR = previousTmp;
