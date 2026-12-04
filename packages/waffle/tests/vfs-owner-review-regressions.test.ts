@@ -36,6 +36,7 @@ import { createBrowserWorkspacesApi } from "../workspaces.js";
 import { ProcessOwnerHost } from "../browser/process-broker/process-owner.js";
 import { PipePublicationRegistry } from "../proc/pipes.js";
 import { createWorkerProcessTransport } from "../proc/worker-client.js";
+import { InProcessOwnerWorker } from "./owner-page-helpers.js";
 import { testReservations } from "./fixtures/shared-memory-platform.js";
 import { installFakeBrowserStorage } from "./fixtures/fake-browser-storage.js";
 import {
@@ -392,6 +393,70 @@ test("the fence returns the owner's lane: the kernel forgets it and a late reque
   expect((Reflect.get(fs, "authorityLanes") as Map<number, unknown>).size).toBe(0);
 });
 
+/** A kernel Worker that answers only `init`, refusing it when the test says so. */
+function refusingKernel() {
+  const posted: KernelWorkerRequest[] = [];
+  let terminated = false;
+  const worker = {
+    onmessage: null as ((event: MessageEvent) => void) | null,
+    onerror: null,
+    addEventListener() {},
+    terminate() {
+      terminated = true;
+    },
+    postMessage(message: KernelWorkerRequest) {
+      posted.push(message);
+    },
+  };
+  const refuseInit = () => {
+    const init = posted.find((message) => message.type === "init")!;
+    worker.onmessage?.(
+      new MessageEvent("message", { data: { id: init.id, ok: false, message: "refused" } }),
+    );
+  };
+  return { worker, posted, refuseInit, terminated: () => terminated };
+}
+
+for (const when of ["outstanding", "after"] as const)
+  test(`an owner lane admission sent ${when === "outstanding" ? "before" : "after"} a refused filesystem startup settles`, async () => {
+    const kernel = refusingKernel();
+    const fs = new SharedFilesystem({
+      storage: "memory",
+      worker: () => kernel.worker as unknown as Worker,
+    });
+    let told = 0;
+    const open = () => fs.openSpawnLane(() => told++);
+    const early = when === "outstanding" ? open() : undefined;
+    kernel.refuseInit();
+    await rejection(fs.ready());
+    expect(kernel.terminated()).toBe(true);
+    const lane = early ?? open();
+    expect(told).toBe(1);
+    // The admission settles as refused: the lane reads lost, and the fence and disposal finish.
+    expect(await settlesWithin(fs.fenceSpawnLane(lane.laneId))).toBe(true);
+    expect(laneWords(lane)).toEqual({ epoch: 0, state: LaneState.OWNER_LOST });
+    expect((Reflect.get(fs, "authorityLanes") as Map<number, unknown>).size).toBe(0);
+    expect(await settlesWithin(fs.dispose())).toBe(true);
+    expect(told).toBe(1);
+  });
+
+/** A ready filesystem charging its lanes to its own ledger; `charges` counts the lanes held. */
+async function ledgerRealm() {
+  const reservations = testReservations();
+  const Kernel = kernelWorkerClass();
+  const fake = new Kernel() as FakeWorker;
+  const fs = new SharedFilesystem(
+    { storage: "memory", worker: () => fake as unknown as Worker },
+    undefined,
+    reservations,
+  );
+  cleanup.push(() => fs.dispose());
+  await fs.ready();
+  const charges = () =>
+    reservations.snapshot().holders.filter((holder) => holder.label === "filesystem-root").length;
+  return { fs, fake, charges };
+}
+
 /** A process-owner Worker that keeps nothing it is sent, so a fenced lane can be collected. */
 function forgetfulOwnerWorker() {
   const worker = {
@@ -405,18 +470,7 @@ function forgetfulOwnerWorker() {
 
 for (const stop of ["dispose", "fault"] as const) {
   test(`an owner ${stop} returns its authority lane and charge, and the embedder keeps its filesystem`, async () => {
-    const reservations = testReservations();
-    const Kernel = kernelWorkerClass();
-    const fake = new Kernel() as FakeWorker;
-    const fs = new SharedFilesystem(
-      { storage: "memory", worker: () => fake as unknown as Worker },
-      undefined,
-      reservations,
-    );
-    cleanup.push(() => fs.dispose());
-    await fs.ready();
-    const charges = () =>
-      reservations.snapshot().holders.filter((holder) => holder.label === "filesystem-root").length;
+    const { fs, fake, charges } = await ledgerRealm();
     const worker = forgetfulOwnerWorker();
     let fenced: Promise<void> | undefined;
     const host = new ProcessOwnerHost({
@@ -458,6 +512,44 @@ for (const stop of ["dispose", "fault"] as const) {
     expect(await fs.readText("/after-owner")).toBe("kept");
   });
 }
+
+test("a refused owner lane admission frees the lane on both sides while the owner keeps serving", async () => {
+  const { fs, fake, charges } = await ledgerRealm();
+  // An admitted lane's id is handed out again below, so the owner's admission is refused.
+  const taken = fs.openSpawnLane(() => {});
+  await until(() => laneCount(fake) === 1, "the first lane's admission");
+  // A real owner service in this realm: it keeps whatever its boot messages hand it.
+  const worker = new InProcessOwnerWorker();
+  const host = new ProcessOwnerHost({
+    worker: () => worker as unknown as Worker,
+    kernel: {
+      open: (stopped) => fs.openSpawnLane(stopped),
+      fence: (laneId) => fs.fenceSpawnLane(laneId),
+    },
+    allocate: (length) => new SharedArrayBuffer(length),
+    launch() {},
+    fault() {},
+  });
+  cleanup.push(() => host.dispose());
+  const root = createWorkerProcessTransport({ capacity: 4 });
+  root.data = { pipeRegistry: new PipePublicationRegistry().handle() };
+  const identity = fs.createIdentity();
+  Atomics.store(new Int32Array(Reflect.get(fs, "allocator") as SharedArrayBuffer), 0, taken.laneId);
+  const before = charges();
+  host.registerImage(host.registerRoot(root, identity), root, identity);
+  expect(charges()).toBe(before + 1);
+  await until(() => Reflect.get(worker.service, "kernelStopped") === true, "the stop proof");
+  for (let round = 0; round < 500 && charges() > before; round++) {
+    Bun.gc(true);
+    await Bun.sleep(5);
+  }
+  expect(charges()).toBe(before);
+  // Still running: the refusal is not an owner fault.
+  expect(host.failed).toBeUndefined();
+  // Both stay reachable through the collection: the admitted lane and the root's identity.
+  expect(taken.laneId).toBeGreaterThan(0);
+  expect(identity.laneId).toBeGreaterThan(0);
+});
 
 const OPFS_LOST_PROBE = `
 const { OpfsExtentDisk } = await import(process.argv[1]);

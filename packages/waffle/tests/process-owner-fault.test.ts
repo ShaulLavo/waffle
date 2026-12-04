@@ -8,6 +8,7 @@ import { commandTransferBytes } from "../proc/command-transfer.js";
 import { directoryAdmissionVersion, idleDirectoryAdmission } from "../proc/directory.js";
 import { ProcessIdentityAllocator } from "../proc/identity.js";
 import { readOutcome } from "../proc/outcome.js";
+import type { OwnerControlMessage } from "../proc/owner/service.js";
 import type { OwnerSpawnRequest, OwnerSpawnStep } from "../proc/owner/spawn.js";
 import { PipePublicationRegistry } from "../proc/pipes.js";
 import { ExecutableRegistry } from "../proc/registry.js";
@@ -448,5 +449,44 @@ test("R4 #3: a root refused during the fault fence leaves no host directory behi
   expect(() => host.registerRoot(root(2), filesystem)).toThrow("process owner was terminated");
   // Only the root registered before the fault is woken by it and released after teardown.
   expect((Reflect.get(host, "roots") as Map<number, unknown>).size).toBe(1);
+  host.dispose();
+});
+
+test("a stop proof the page fails to send faults the owner instead of leaving it waiting", async () => {
+  const worker = new InProcessOwnerWorker();
+  const post = worker.postMessage.bind(worker);
+  worker.postMessage = (message: OwnerControlMessage) => {
+    if (message.type === "kernel-stopped") throw new Error("send refused");
+    post(message);
+  };
+  let stopped: (() => void) | undefined;
+  let fences = 0;
+  let faults = 0;
+  const host = new ProcessOwnerHost({
+    worker: () => worker as unknown as Worker,
+    kernel: {
+      open(onStopped) {
+        stopped = onStopped;
+        return { laneId: 7, sab: new SharedArrayBuffer(LANE_TOTAL_BYTES), ownerEpoch: 1 };
+      },
+      async fence() {
+        fences++;
+      },
+    },
+    allocate: (length) => new SharedArrayBuffer(length),
+    launch() {},
+    fault() {
+      faults++;
+    },
+  });
+  const root = createWorkerProcessTransport({ capacity: 4 });
+  root.data = { pipeRegistry: new PipePublicationRegistry().handle() };
+  const filesystem = createTestVfsIdentity();
+  host.registerImage(host.registerRoot(root, filesystem), root, filesystem);
+  expect(stopped).toBeDefined();
+  stopped!();
+  expect(host.failed).toMatchObject({ name: "ProcessOwnerFault" });
+  expect(faults).toBe(1);
+  expect(fences).toBe(1);
   host.dispose();
 });

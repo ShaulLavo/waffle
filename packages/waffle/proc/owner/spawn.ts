@@ -314,6 +314,9 @@ function prepare(image: OwnerImage, raw: unknown, stamp: DirectoryStampUnit): Pr
   };
 }
 
+/** The largest fd a SPAWN_FDS frame can carry. */
+const MAX_WIRE_FD = 0x7fff_ffff;
+
 interface Retained {
   readonly pipeRefs: { close(): void }[];
   readonly kernelFds: number[];
@@ -337,6 +340,9 @@ function retainResources(
   for (let index = 0; index < request.resources.length; index++) {
     const token = request.resources[index];
     if (isFilesystemKernelFdToken(token)) {
+      // SPAWN_FDS carries int32 fds: a larger number would wrap into some other descriptor.
+      if (token.kernelFd > MAX_WIRE_FD)
+        throw fail(ProcessErrno.BADF, "filesystem descriptor is out of range");
       into.kernelFds.push(token.kernelFd);
       into.kernelResources.push(index);
       into.resources.push(token);

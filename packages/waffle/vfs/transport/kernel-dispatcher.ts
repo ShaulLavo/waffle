@@ -340,12 +340,15 @@ export class VfsKernelDispatcher {
     this.startDoorbell(state);
   }
 
-  /** A request published before the attach is served now; otherwise the doorbell is armed. */
+  /**
+   * A request published before the attach is served now; otherwise the doorbell is armed. An
+   * arm that finds the doorbell already rung (a publication between the state read and the arm)
+   * drains instead, as a re-arm does.
+   */
   private startDoorbell(state: AttachedLaneState): void {
-    if (Atomics.load(state.view.ctrl, WORD_STATE) === LaneState.REQUEST_READY) {
+    const published = Atomics.load(state.view.ctrl, WORD_STATE) === LaneState.REQUEST_READY;
+    if (published || (this.waitsAsync(state) && !this.armWaitAsyncDoorbell(state))) {
       queueMicrotask(() => this.onDoorbell(state));
-    } else if (this.waitsAsync(state)) {
-      this.armWaitAsyncDoorbell(state);
     }
   }
 

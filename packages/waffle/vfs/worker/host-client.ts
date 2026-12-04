@@ -131,6 +131,18 @@ export class VfsWorkerHostClient {
     this.onFatal?.(error);
   }
 
+  /**
+   * The page stopped the kernel Worker without a loss (a startup failure, or disposal): reject
+   * every pending and later request, since no reply can come, and report nothing. Idempotent.
+   */
+  stopped(error: Error): void {
+    // A disposed client already refuses every request; its own disposal settles the rest.
+    if (this.fatal || this.disposed) return;
+    this.fatal = error;
+    this.stopExitWatch();
+    this.rejectPending(error);
+  }
+
   private notify(data: KernelWorkerNotification): void {
     if (data.type === "exit-lock") {
       this.armExitWatch(data.name, data.held);

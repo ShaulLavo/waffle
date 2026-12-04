@@ -39,7 +39,7 @@ const REPLY_RECHECK_MS = 250;
 /** Int32 word where the lane's 64 KiB payload starts, after the 4 KiB control header. */
 const PAYLOAD_WORD = 1024;
 /**
- * Test barriers; production passes none. `publishing` sits between the last epoch check and the
+ * Test barriers; production passes none. `publishing` sits between the state read and the
  * publication CAS, `waiting` before each reply park, and `held` marks an exit that waits for the
  * kernel stop.
  */
@@ -56,7 +56,7 @@ export class KernelLaneLost extends ProcessError {
 }
 
 type Reply =
-  | { readonly kind: "done"; readonly errno: number; readonly count: number }
+  | { readonly kind: "done"; readonly errno: number; readonly fds: number[] }
   | { readonly kind: "lost"; readonly published: boolean };
 
 /**
@@ -64,11 +64,12 @@ type Reply =
  * doorbell and sequence-before-state reply wait, without a port. Calls run one at a time. The
  * lane's epoch word is a durable loss latch: the page clears it before it marks the lane lost.
  * Loss settles clones at once; an exit stays pending until `stopped`, the page's proof that the
- * kernel Worker and every record it owned are gone.
+ * kernel Worker and every record it owned are gone. `stopped` also drops the lane's views, so a
+ * lane the page gave up on, such as one whose admission was refused, is not kept alive here.
  */
 export class LaneKernel implements OwnerKernel {
-  private readonly ctrl: Int32Array;
-  private readonly words: Int32Array;
+  /** The whole lane: control words, then the payload. Dropped once the kernel is stopped. */
+  private ctrl: Int32Array | undefined;
   private tail: Promise<unknown> = PromiseConstructor.resolve();
   private incarnation = 0;
   private lost = false;
@@ -84,8 +85,7 @@ export class LaneKernel implements OwnerKernel {
     /** Tests raise it above their hang cap, so no outcome depends on the backstop. */
     private readonly recheckMs = REPLY_RECHECK_MS,
   ) {
-    this.words = new Int32ArrayConstructor(sab);
-    this.ctrl = this.words;
+    this.ctrl = new Int32ArrayConstructor(sab);
   }
 
   spawnFds(parentPid: number, childPid: number, fds: readonly number[]): Promise<number[]> {
@@ -93,7 +93,7 @@ export class LaneKernel implements OwnerKernel {
       const reply = await this.call(VfsOpcode.SPAWN_FDS, parentPid, childPid, fds);
       if (reply.kind === "lost") throw new KernelLaneLost(reply.published);
       if (reply.errno !== 0) throw kernelError(reply.errno, "SPAWN_FDS failed");
-      return Array.from(this.words.subarray(PAYLOAD_WORD, PAYLOAD_WORD + reply.count));
+      return reply.fds;
     });
   }
 
@@ -111,6 +111,7 @@ export class LaneKernel implements OwnerKernel {
   /** The page stopped the kernel Worker: every record is gone, so held exits resolve. */
   stopped(): void {
     this.lost = true;
+    this.ctrl = undefined;
     this.resolveStop();
   }
 
@@ -125,7 +126,8 @@ export class LaneKernel implements OwnerKernel {
   }
 
   private isLost(): boolean {
-    if (atomicsLoad(this.ctrl, WORD_OWNER_EPOCH) !== this.epoch) this.lost = true;
+    const ctrl = this.ctrl;
+    if (!ctrl || atomicsLoad(ctrl, WORD_OWNER_EPOCH) !== this.epoch) this.lost = true;
     return this.lost;
   }
 
@@ -135,16 +137,17 @@ export class LaneKernel implements OwnerKernel {
     arg1: number,
     fds: readonly number[],
   ): Promise<Reply> {
-    if (this.isLost()) return { kind: "lost", published: false };
-    const inc = ++this.incarnation;
-    this.frame(inc, opcode, arg0, arg1, fds);
-    if (this.isLost()) return { kind: "lost", published: false };
-    await this.barrier?.("publishing");
     const ctrl = this.ctrl;
+    if (!ctrl || this.isLost()) return { kind: "lost", published: false };
+    const inc = ++this.incarnation;
+    frame(ctrl, inc, opcode, arg0, arg1, fds);
+    if (this.isLost()) return { kind: "lost", published: false };
     const state = atomicsLoad(ctrl, WORD_STATE);
-    // Never a plain store: a lost lane already holds OWNER_LOST, and the CAS cannot undo it.
     if (state !== LaneState.IDLE && state !== LaneState.DONE)
       return { kind: "lost", published: false };
+    await this.barrier?.("publishing");
+    // Never a plain store: a loss after the read above already wrote OWNER_LOST, and the CAS
+    // cannot undo it.
     if (atomicsCompareExchange(ctrl, WORD_STATE, state, LaneState.REQUEST_READY) !== state)
       return { kind: "lost", published: false };
     if (this.isLost()) return { kind: "lost", published: true };
@@ -157,27 +160,11 @@ export class LaneKernel implements OwnerKernel {
       ) === DoorbellState.IDLE
     )
       atomicsNotify(ctrl, WORD_DOORBELL_STATE, 1);
-    return this.reply(inc);
-  }
-
-  private frame(inc: number, opcode: number, arg0: number, arg1: number, fds: readonly number[]) {
-    const ctrl = this.ctrl;
-    this.words.set(fds, PAYLOAD_WORD);
-    atomicsStore(ctrl, WORD_OPCODE, opcode);
-    atomicsStore(ctrl, WORD_ARG0_LO, arg0);
-    atomicsStore(ctrl, WORD_ARG0_HI, arg0 < 0 ? -1 : 0);
-    atomicsStore(ctrl, WORD_ARG1_LO, arg1);
-    atomicsStore(ctrl, WORD_ARG1_HI, arg1 < 0 ? -1 : 0);
-    atomicsStore(ctrl, WORD_FRAME_LEN, fds.length * 4);
-    atomicsStore(ctrl, WORD_AUX_LEN, 0);
-    atomicsStore(ctrl, WORD_CANCEL, 0);
-    atomicsStore(ctrl, WORD_GUEST_FRAME_SEQ, 0);
-    atomicsStore(ctrl, WORD_REQUEST_INCARNATION, inc);
+    return this.reply(ctrl, inc);
   }
 
   /** Sequence before state, then the epoch: a reply or a loss after the read changes the sequence. */
-  private async reply(inc: number): Promise<Reply> {
-    const ctrl = this.ctrl;
+  private async reply(ctrl: Int32Array, inc: number): Promise<Reply> {
     while (true) {
       const seq = atomicsLoad(ctrl, WORD_WAIT_SEQ);
       const state = atomicsLoad(ctrl, WORD_STATE);
@@ -185,7 +172,12 @@ export class LaneKernel implements OwnerKernel {
         // A reply read under a cleared epoch belongs to a lost kernel.
         const errno = atomicsLoad(ctrl, WORD_ERRNO);
         if (this.isLost() || errno === ERRNO_OWNER_LOST) return { kind: "lost", published: true };
-        return { kind: "done", errno, count: atomicsLoad(ctrl, WORD_RES_LO) };
+        const count = atomicsLoad(ctrl, WORD_RES_LO);
+        return {
+          kind: "done",
+          errno,
+          fds: Array.from(ctrl.subarray(PAYLOAD_WORD, PAYLOAD_WORD + count)),
+        };
       }
       if (state === LaneState.OWNER_LOST || this.isLost()) return { kind: "lost", published: true };
       await this.barrier?.("waiting");
@@ -193,6 +185,27 @@ export class LaneKernel implements OwnerKernel {
       if (wait.async) await wait.value;
     }
   }
+}
+
+function frame(
+  ctrl: Int32Array,
+  inc: number,
+  opcode: number,
+  arg0: number,
+  arg1: number,
+  fds: readonly number[],
+): void {
+  ctrl.set(fds, PAYLOAD_WORD);
+  atomicsStore(ctrl, WORD_OPCODE, opcode);
+  atomicsStore(ctrl, WORD_ARG0_LO, arg0);
+  atomicsStore(ctrl, WORD_ARG0_HI, arg0 < 0 ? -1 : 0);
+  atomicsStore(ctrl, WORD_ARG1_LO, arg1);
+  atomicsStore(ctrl, WORD_ARG1_HI, arg1 < 0 ? -1 : 0);
+  atomicsStore(ctrl, WORD_FRAME_LEN, fds.length * 4);
+  atomicsStore(ctrl, WORD_AUX_LEN, 0);
+  atomicsStore(ctrl, WORD_CANCEL, 0);
+  atomicsStore(ctrl, WORD_GUEST_FRAME_SEQ, 0);
+  atomicsStore(ctrl, WORD_REQUEST_INCARNATION, inc);
 }
 
 /** ESRCH maps to SRCH: a source record that is gone means the spawning process is gone. */

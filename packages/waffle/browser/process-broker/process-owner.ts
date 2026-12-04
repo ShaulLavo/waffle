@@ -245,17 +245,30 @@ export class ProcessOwnerHost {
       throw this.faulted;
     }
     this.kernelLane = lane.laneId;
-    worker.postMessage({
-      type: "kernel",
-      lane: lane.sab,
-      epoch: lane.ownerEpoch,
-    } satisfies OwnerControlMessage);
+    const message: OwnerControlMessage = { type: "kernel", lane: lane.sab, epoch: lane.ownerEpoch };
+    if (!this.sendKernel(worker, message)) throw this.faulted;
   }
 
   /** No record the lane cloned can still be live: the owner may settle the exits it holds. */
   private kernelStopped(): void {
     if (this.faulted || this.disposed || !this.worker) return;
-    this.worker.postMessage({ type: "kernel-stopped" } satisfies OwnerControlMessage);
+    this.sendKernel(this.worker, { type: "kernel-stopped" });
+  }
+
+  /**
+   * The owner waits on what these messages carry, so a send that fails is an owner fault: the
+   * page then tears the process layer down instead of leaving the owner waiting.
+   */
+  private sendKernel(worker: Worker, message: OwnerControlMessage): boolean {
+    try {
+      worker.postMessage(message);
+      return true;
+    } catch (error) {
+      this.enterFault(
+        new ProcessOwnerFault(`process owner kernel message failed: ${String(error)}`),
+      );
+      return false;
+    }
   }
 
   private message(message: OwnerPageMessage): void {

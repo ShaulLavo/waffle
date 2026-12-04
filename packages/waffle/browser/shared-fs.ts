@@ -896,6 +896,8 @@ export class SharedFilesystem {
     this.workersStopped = true;
     this.opfsIo?.stop();
     this.kernelWorker.terminate();
+    // No reply can come now: a request in flight, such as an authority lane's admission, settles.
+    this.host.stopped(this.fatal ?? new VfsOwnerLostError("filesystem kernel stopped"));
     const listeners = Array.from(this.stopListeners);
     this.stopListeners.clear();
     for (const listener of listeners) runStopListener(listener);

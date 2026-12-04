@@ -47,7 +47,10 @@ async function until(check: () => boolean): Promise<void> {
 }
 
 /** The production dispatcher serving one authority lane; `served` lists what reached `serve`. */
-function authority(serve: (request: AuthorityRequest) => Promise<unknown> = async () => []) {
+function authority(
+  serve: (request: AuthorityRequest) => Promise<unknown> = async () => [],
+  beforeAttach?: (dispatcher: VfsKernelDispatcher, ctrl: Int32Array) => void,
+) {
   const supervisor = new LaneSupervisor();
   const dispatcher = new VfsKernelDispatcher(new VfsEngine(), supervisor);
   cleanup.push(() => dispatcher.close());
@@ -55,6 +58,7 @@ function authority(serve: (request: AuthorityRequest) => Promise<unknown> = asyn
   const ctrl = new Int32Array(sab);
   Atomics.store(ctrl, WORD_OWNER_EPOCH, supervisor.ownerEpoch);
   const served: AuthorityRequest[] = [];
+  beforeAttach?.(dispatcher, ctrl);
   const admitted = supervisor.registerExternalLane(LANE, sab);
   dispatcher.attachAuthorityLane(admitted.view, (request) => {
     served.push(request);
@@ -82,6 +86,32 @@ function publishExit(ctrl: Int32Array, pid: number, incarnation: number): void {
   );
   if (doorbell === DoorbellState.IDLE) Atomics.notify(ctrl, WORD_DOORBELL_STATE, 1);
 }
+
+/** Run `publish` once, inside the dispatcher's next doorbell arm and before its waiter exists. */
+function publishInNextArm(dispatcher: VfsKernelDispatcher, publish: () => void) {
+  const arm = Reflect.get(dispatcher, "armWaitAsyncDoorbell") as (state: unknown) => boolean;
+  const pending = { fired: false };
+  Reflect.set(dispatcher, "armWaitAsyncDoorbell", (state: unknown) => {
+    if (!pending.fired) {
+      pending.fired = true;
+      publish();
+    }
+    return arm.call(dispatcher, state);
+  });
+  return pending;
+}
+
+test("a request published while the attach arms the first doorbell is served", async () => {
+  // The owner holds the lane before the kernel admits it: it can publish after the attach read
+  // the state as IDLE and before the first waiter exists.
+  let injected: { fired: boolean } | undefined;
+  const lane = authority(undefined, (dispatcher, ctrl) => {
+    injected = publishInNextArm(dispatcher, () => publishExit(ctrl, 3, 500));
+  });
+  await until(() => Atomics.load(lane.ctrl, WORD_REPLY_INCARNATION) === 500);
+  expect(injected?.fired).toBe(true);
+  expect(lane.served).toEqual([{ type: "exitProcess", pid: 3 }]);
+});
 
 test("a request published between the doorbell's idle CAS and its re-arm is served", async () => {
   const lane = authority();
@@ -163,17 +193,24 @@ test("loss under a parked owner rejects its clone as published", async () => {
   expect((error as KernelLaneLost).published).toBe(true);
 });
 
-test("loss between the owner's last epoch check and its CAS publishes nothing", async () => {
+test("loss between the owner's state read and its CAS publishes nothing, nor anything queued", async () => {
   const lane = authority();
   const owner = lane.owner((step) => {
     if (step === "publishing") wakeVfsLaneLost({ sab: lane.sab });
   });
-  const error = await owner.spawnFds(10, 11, [3]).then(
+  const first = owner.spawnFds(10, 11, [3]).then(
     () => undefined,
     (thrown: unknown) => thrown,
   );
-  expect(error).toBeInstanceOf(KernelLaneLost);
-  expect((error as KernelLaneLost).published).toBe(false);
+  // Queued behind the first call's turn: it must not publish over the lost lane either.
+  const queued = owner.spawnFds(10, 12, [4]).then(
+    () => undefined,
+    (thrown: unknown) => thrown,
+  );
+  for (const error of [await first, await queued]) {
+    expect(error).toBeInstanceOf(KernelLaneLost);
+    expect((error as KernelLaneLost).published).toBe(false);
+  }
   // The CAS refused: the lane still reads lost, so no kernel can take the frame.
   expect(Atomics.load(lane.ctrl, WORD_STATE)).toBe(LaneState.OWNER_LOST);
   expect(lane.served).toEqual([]);

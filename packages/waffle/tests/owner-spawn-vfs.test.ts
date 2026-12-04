@@ -9,6 +9,7 @@ import { workerProcessState, type WorkerProcessTransport } from "../proc/worker-
 import { Errno, VfsErrnoError } from "../vfs/errno.js";
 import type { KernelWorkerRequest } from "../vfs/worker/protocol.js";
 import {
+  ALL_RIGHTS,
   guestRequest,
   ownerVfsFixture,
   until,
@@ -385,4 +386,32 @@ test("R2 #3: a refused attach whose kernel exit fails keeps the clone a cleanup 
     f.processTable.exitProcess = exit;
     f.hooks.onRequest = undefined;
   }
+});
+
+test("a descriptor number SPAWN_FDS cannot carry is refused as BADF before any clone", async () => {
+  const f = await fixture();
+  await f.fs.writeFile("/data", "abc");
+  const parent = await f.source();
+  const fd = await f.inherit(parent, 5, "/data");
+  const ofd = f.processTable.requireProcess(parent.identity.pid).fds.require(fd).ofd;
+  const refs = ofd.refCount;
+  // Narrowed to int32 this number is exactly `fd`: an occupied slot, but not the one named.
+  parent.descriptors.openAt(6, { kind: "directory", handle: 2 ** 32 + fd }, ALL_RIGHTS, ALL_RIGHTS);
+  const calls = f.spawnCalls();
+  const children: number[] = [];
+  f.hooks.onRequest = (req) => {
+    if (req.type === "spawnFds") children.push(req.childPid);
+  };
+  const refused = await parent.client
+    .spawnAsync(parent.pid, guestRequest({ fds: [{ parent: 6, child: 3 }] }))
+    .then(
+      () => 0,
+      (error: { errno?: number }) => error.errno,
+    );
+  expect(refused).toBe(ProcessErrno.BADF);
+  expect(children).toEqual([]);
+  expect(f.spawnCalls()).toEqual(calls);
+  expect(ofd.refCount).toBe(refs);
+  expect(await f.retire(parent)).toMatchObject({ kind: "signaled", code: 9 });
+  expect(f.diagnostics).toEqual([]);
 });
