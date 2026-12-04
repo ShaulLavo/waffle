@@ -4,7 +4,7 @@ import { expect, test } from "bun:test";
 import { mkdtemp, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { FakeDriver, type FakeMode } from "./fake-driver.js";
-import { runStorage } from "../../testing/page-runner/storage-host.js";
+import { runStorage, storageInventory } from "../../testing/page-runner/storage-host.js";
 import { probeDocument } from "../../testing/page-runner/suite-host.js";
 import { Collector } from "../../testing/page-runner/collector.js";
 import { storageBudgets } from "../../testing/page-runner/protocol.js";
@@ -40,9 +40,11 @@ async function control(mode: FakeMode, filtered = true) {
 test("host keeps filtered full inventory distinct and tolerates unowned service survival", async () => {
   const { result } = await control("pass");
   expect(result.exit).toBe(4);
-  expect(result.required).toHaveLength(8);
-  expect(result.selected).toHaveLength(1);
-  expect(result.omitted).toHaveLength(result.required.length - result.selected.length);
+  const required = storageInventory().map(({ id }) => id);
+  const selected = "indexeddb: IndexedDB diskfs commit survives a full kernel Worker restart";
+  expect(result.required).toEqual(required);
+  expect(result.selected).toEqual([selected]);
+  expect(result.omitted).toEqual(required.filter((id) => id !== selected));
   expect(result.cleanup.serviceDisposition).toContain("never signalled");
 });
 for (const mode of [

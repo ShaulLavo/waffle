@@ -3,6 +3,23 @@ import { acquireWorkspaceLock, hasWebLocks } from "../diskfs/workspace-lock.js";
 import { Errno, VfsErrnoError } from "../errno.js";
 import type { KernelWorkerInitConfig, KernelWorkerMountConfig } from "./protocol.js";
 
+const MAX_WORKSPACE_ID_BYTES = 1024;
+const workspaceIdEncoder = new TextEncoder();
+
+export function diskWorkspaceId(spec: KernelWorkerMountConfig): string {
+  const id = spec.workspace ?? "waffle-workspace";
+  if (
+    id.length > MAX_WORKSPACE_ID_BYTES ||
+    workspaceIdEncoder.encode(id).byteLength > MAX_WORKSPACE_ID_BYTES
+  ) {
+    throw new VfsErrnoError(
+      Errno.ENAMETOOLONG,
+      `Workspace ID exceeds ${MAX_WORKSPACE_ID_BYTES} UTF-8 bytes`,
+    );
+  }
+  return id;
+}
+
 /** Where a diskfs mount's volume lives, and whether the mount may format it. */
 interface DiskTarget {
   readonly backend: "opfs" | "indexeddb";
