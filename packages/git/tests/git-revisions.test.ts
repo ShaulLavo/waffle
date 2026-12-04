@@ -191,6 +191,25 @@ const recipes: Record<string, Recipe> = {
       ["branch", "-D", "side1"],
     ],
   },
+  // Upstream's delete expanded a missing `refs/heads/<name>` and removed whatever it found.
+  "deleting a branch whose exact ref is missing": {
+    setup(git, dir) {
+      sides(git, dir);
+      git("branch", "drop", "side1");
+      git("tag", "refs/heads/refs/heads/side1", "side1");
+      git("branch", "refs/heads/refs/heads/drop", "side2");
+      git("update-ref", "refs/remotes/refs/heads/refs/heads/main", "side2");
+    },
+    commands: [
+      ["branch", "-d", "refs/heads/side1"],
+      ["branch", "-D", "refs/heads/side1"],
+      ["branch", "-D", "refs/heads/drop"],
+      ["branch", "-d", "refs/heads/drop"],
+      ["branch", "-D", "drop"],
+      ["branch", "-D", "refs/heads/main"],
+      ["branch", "-d", "refs/heads/main"],
+    ],
+  },
   "a tag named like the current branch": {
     setup(git, dir) {
       commit(git, dir, "base");

@@ -146,14 +146,17 @@ export async function gitBranch(context: GitContext, args: readonly string[]) {
   // Native deletes `refs/heads/<name>` for any name: a tag of the same name is not the branch,
   // and `refs/heads/x` names the branch `refs/heads/refs/heads/x`. Upstream would look the
   // short name up, and keep a name that already starts with `refs/heads/` as the full ref.
+  // Upstream's delete also expands a missing ref, which would find `refs/tags/<branch>` and
+  // the like, so only an exact ref that exists reaches it.
   const branch = `refs/heads/${ref}`;
-  if (!parsed.flags.has("-D")) await requireMerged(context, branch, ref);
+  const ancestor = await exactRef(context, branch);
+  if (ancestor === undefined) throw new GitFailure(`branch '${ref}' not found`, 1);
+  if (!parsed.flags.has("-D")) await requireMerged(context, ancestor, ref);
   await git.deleteBranch({ ...context, ref: branch });
 }
 
-async function requireMerged(context: GitContext, branch: string, name: string) {
+async function requireMerged(context: GitContext, ancestor: string, name: string) {
   const oid = await git.resolveRef({ ...context, ref: "HEAD" });
-  const ancestor = await git.resolveRef({ ...context, ref: branch });
   if (oid === ancestor || (await git.isDescendent({ ...context, oid, ancestor }))) return;
   throw new GitFailure(`branch '${name}' is not fully merged`, 1);
 }
