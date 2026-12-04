@@ -1,6 +1,8 @@
+import * as git from "#isomorphic-git";
 import { GitIndexManager } from "#isomorphic-git/managers";
 import { FileSystem } from "#isomorphic-git/models";
 import { GitFailure, type GitContext } from "./git-context";
+import type { GitStat } from "./git-types";
 
 /** Read upstream's parsed conflict stages rather than infer them from worktree text. */
 export async function conflictStatus(context: Pick<GitContext, "fs" | "gitdir" | "cache">) {
@@ -130,4 +132,136 @@ async function createLock(context: GitContext, lock: string) {
       `Unable to create '${lock}': File exists. Another git process seems to be running in this repository; if not, remove the file and try again.`,
     );
   }
+}
+
+/**
+ * How many files `stagePaths` holds between the start of their read and their blob write: up to
+ * `STAGE_FILES` files whose sizes sum to at most `STAGE_BYTES`, and a larger file alone. Storing
+ * a file holds several copies of its bytes (read, framed, hashed and compressed), so the bound is
+ * on bytes; many small files still overlap their filesystem waits. The sizes are the ones `lstat`
+ * reported before each read, so the bound is an estimate: a file that grows before it is read
+ * can take the total past it. It bounds blob staging only: the status scan before it reads files
+ * with upstream's own concurrency.
+ */
+const STAGE_FILES = 16;
+const STAGE_BYTES = 4 << 20;
+
+/**
+ * Stage `tracked`, then `created`, from the work tree and remove `removed` from the index in one
+ * index write, as native `add` does: every file is read and stored before the index changes, and
+ * the tracked files before `add_files` reports anything, so a file that
+ * cannot be read fails the command with the index unchanged. Upstream's `add` and `remove`
+ * each read and rewrite the whole index, and its `add` reads every file at once. A removal
+ * deletes only that exact entry: upstream's `delete` of a path with no entry removes every
+ * entry below it, which unstaged a directory that replaced a deleted file.
+ */
+export async function stagePaths(
+  context: GitContext,
+  { tracked, created, removed }: StagedPaths,
+  /** Runs once the tracked files are stored, before any new file is read. */
+  beforeCreated: () => Promise<void>,
+) {
+  if (!tracked.length && !created.length && !removed.length) return beforeCreated();
+  const files = new FileSystem(context.fs);
+  const autocrlf = await git.getConfig({ ...context, path: "core.autocrlf" });
+  await GitIndexManager.acquire(
+    { fs: files, gitdir: context.gitdir, cache: context.cache },
+    async (index) => {
+      const stored = await storeBlobs(context, files, tracked, autocrlf);
+      await beforeCreated();
+      for (const blob of stored.concat(await storeBlobs(context, files, created, autocrlf)))
+        index.insert(blob);
+      for (const filepath of removed) if (index.has({ filepath })) index.delete({ filepath });
+    },
+  );
+}
+
+/** What `add` stages: changed tracked files, then new ones, and the paths it removes. */
+interface StagedPaths {
+  readonly tracked: readonly string[];
+  readonly created: readonly string[];
+  readonly removed: readonly string[];
+}
+
+interface StoredBlob {
+  readonly filepath: string;
+  readonly stats: GitStat;
+  readonly oid: string;
+}
+
+/**
+ * Store every path within the `STAGE_FILES` and `STAGE_BYTES` bound. Files are read
+ * concurrently, but their blobs are written one at a time in staging order, as native `add`
+ * writes them, so a failure leaves no blob of a later path and one command writes each object
+ * once: a later file with the same content finds it written. The first failure in staging order,
+ * of a `lstat`, a read or a blob write, stops new work and is thrown once the work already
+ * started settles, so no blob is written after the command gives up its lock.
+ */
+async function storeBlobs(
+  context: GitContext,
+  files: FileSystem,
+  paths: readonly string[],
+  autocrlf: unknown,
+) {
+  const stored: StoredBlob[] = [];
+  const running = new Set<Promise<void>>();
+  let bytes = 0;
+  let failure: { error: unknown; at: number } | undefined;
+  const fail = (error: unknown, at: number) => {
+    if (!failure || at < failure.at) failure = { error, at };
+  };
+  let written: Promise<void> = Promise.resolve();
+  for (const [at, filepath] of paths.entries()) {
+    const stats = await workTreeStats(context, files, filepath).catch((error: unknown) => fail(error, at));
+    if (!stats) break;
+    while (running.size >= STAGE_FILES || (running.size && bytes + stats.size > STAGE_BYTES))
+      await Promise.race(running);
+    if (failure) break;
+    bytes += stats.size;
+    const read = readBlob(context, files, filepath, stats, autocrlf);
+    const previous = written;
+    const write = async () => {
+      const blob = await read;
+      await previous;
+      // A failure earlier in staging order means native never reaches this file.
+      if (failure && failure.at < at) return;
+      stored.push({ filepath, stats, oid: await git.writeBlob({ ...context, blob }) });
+    };
+    const job: Promise<void> = write()
+      .catch((error: unknown) => fail(error, at))
+      .finally(() => {
+        bytes -= stats.size;
+        running.delete(job);
+      });
+    written = job;
+    running.add(job);
+  }
+  await Promise.all(running);
+  if (failure) throw failure.error;
+  return stored;
+}
+
+async function workTreeStats(context: GitContext, files: FileSystem, filepath: string) {
+  const stats = await files.lstat(`${context.dir}/${filepath}`);
+  if (!stats) throw new git.Errors.NotFoundError(filepath);
+  return stats;
+}
+
+/**
+ * The bytes of one work-tree file, or a symbolic link's target, as upstream `addToIndex`
+ * (isomorphic-git 1.44.5, `src/commands/add.js`) reads them for its blob: through
+ * `FileSystem#read` with `core.autocrlf`, or `readlink`.
+ */
+async function readBlob(
+  context: GitContext,
+  files: FileSystem,
+  filepath: string,
+  stats: GitStat,
+  autocrlf: unknown,
+) {
+  const path = `${context.dir}/${filepath}`;
+  const blob = stats.isSymbolicLink() ? await files.readlink(path) : await files.read(path, { autocrlf });
+  // Read without an encoding, the file comes back as bytes.
+  if (!blob || typeof blob === "string") throw new git.Errors.NotFoundError(filepath);
+  return blob;
 }
