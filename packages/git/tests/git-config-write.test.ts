@@ -92,3 +92,27 @@ test("checkout that guesses a tracking branch ends a config without a final newl
     const path = join(dir, ".git/config");
     writeFileSync(path, readFileSync(path, "utf8").replace(/\n$/, ""));
   }));
+
+/** A config whose last line, `line`, has no final newline, after branch `x`'s section. */
+function unterminated(line: string) {
+  return (dir: string) => {
+    track(dir);
+    appendFileSync(join(dir, ".git/config"), line);
+  };
+}
+
+/** Native rewrites only the lines it changes, so an unchanged last line keeps its bytes. */
+for (const [label, line] of [
+  ["a header line holding a variable", "[user] name = Old"],
+  ["a variable line", "[user]\n\tname = Old"],
+  ["a comment", "[user]\n\tname = Old\n# end"],
+] as const)
+  test(`branch -D keeps ${label} that ends the config without a newline`, () =>
+    compare(["branch", "-D", "x"], unterminated(line)));
+
+/** A changed last line, or one a new section follows, ends with LF as native writes it. */
+test("config replacing a last line without a newline ends it with one", () =>
+  compare(["config", "user.name", "New"], unterminated("[user]\n\tname = Old")));
+
+test("config adding a section after a last line without a newline ends that line", () =>
+  compare(["config", "user.name", "New"], unterminated("[core]\n\tbare = false")));

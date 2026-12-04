@@ -996,16 +996,35 @@ const VARIABLE_LINE_REGEX = /^([A-Za-z][A-Za-z0-9-]*)(?:[ \\t]*=(.*))?$/s;`,
       ? text.replace(/\\n$/, '').split('\\n').map((line, index) => {`,
   },
   {
-    pristine: `        return \`[\${section}]\`
-      })
+    // Anchored on the end of toString alone, so it applies whatever the hunks above write for a
+    // section header. A last line the file did not end with LF keeps its bytes while it stays
+    // the last line and unchanged, as native rewrites only the lines it changes.
+    pristine: `      })
       .join('\\n')
   }`,
-    patched: `        return \`[\${section}]\`
+    patched: `      })
+      // Waffle: end every line with LF, as native Git writes it, except an unchanged last line
+      // that had none.
+      .map((line, index, lines) => {
+        const entry = this.parsedConfig[index];
+        const kept = index === lines.length - 1 && entry.unterminated && !entry.modified;
+        return kept ? line : line + '\\n'
       })
-      // Waffle: end the last line with LF too, as native Git writes every line.
-      .map(line => line + '\\n')
       .join('')
   }`,
+  },
+  {
+    pristine: `      : [];
+  }
+
+  static from(text) {`,
+    patched: `      : [];
+    // Waffle: a last line the file did not end with LF; see toString.
+    const last = this.parsedConfig[this.parsedConfig.length - 1];
+    if (last && !text.endsWith('\\n')) last.unterminated = true;
+  }
+
+  static from(text) {`,
   },
   {
     // The section header's comment used `.`, which stops at U+2028 and U+2029, so a header
