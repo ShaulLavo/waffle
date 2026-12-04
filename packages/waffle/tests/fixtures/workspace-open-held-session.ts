@@ -30,7 +30,9 @@ mock.module(sessionURL, async () => {
 const { createBrowserWorkspacesApi } = await import("../../workspaces.js");
 const api = createBrowserWorkspacesApi();
 const { id } = await api.create({ name: "held" });
+const lockName = `waffle-diskfs-lock-${id}`;
 const disksBefore = storage.idb.opened.length;
+const lockRequestsBefore = storage.locks.requested.length;
 
 const controller = new AbortController();
 const opening = api.open(id, { signal: controller.signal }).then(
@@ -42,23 +44,25 @@ const opening = api.open(id, { signal: controller.signal }).then(
 );
 await loadStarted.promise;
 controller.abort();
+// A cap on hangs only: the fixed open settles in the same turn as the abort.
 const hangCap = new Promise<string>((resolve) => setTimeout(resolve, HANG_CAP_MS, "pending"));
 const whileHeld = await Promise.race([opening, hangCap]);
 
 releaseLoad.resolve();
 const settled = await opening;
-// Give a late lease acquisition every chance to start before looking for it.
-for (let turn = 0; turn < 5; turn++) await new Promise((resolve) => setTimeout(resolve, 10));
-const lockName = `waffle-diskfs-lock-${id}`;
-const held = (await navigator.locks.query()).held ?? [];
+// Barrier: this import settles after open()'s own import of the chunk, whose continuation either
+// discards the late chunk, ending the open, or goes on to request a lease.
+await import(sessionURL);
 
 console.log(
   JSON.stringify({
     whileHeld,
     settled,
     disksOpenedAfterAbort: storage.idb.opened.length - disksBefore,
+    leaseRequestsAfterAbort: storage.locks.requested
+      .slice(lockRequestsBefore)
+      .filter((name) => name === lockName).length,
     sessionsOpened,
-    lockHeld: held.some((lock) => lock.name === lockName),
   }),
 );
 storage.restore();

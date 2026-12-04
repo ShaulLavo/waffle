@@ -12,7 +12,7 @@ test("a cold open aborted while its session chunk loads rejects at once and take
     whileHeld: "EINTR",
     settled: "EINTR",
     disksOpenedAfterAbort: 0,
+    leaseRequestsAfterAbort: 0,
     sessionsOpened: 0,
-    lockHeld: false,
   });
 }, 30_000);
