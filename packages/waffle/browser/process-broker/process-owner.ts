@@ -309,7 +309,7 @@ export class ProcessOwnerHost {
       if (buffers.length === 0) return forward(message, args);
       const requestKey = imageSpawnKey(key, message.id);
       if (this.ownerBackings.has(requestKey))
-        throw new ProcessError(ProcessErrno.BUSY, "process owner request already sent");
+        throw new ProcessError(ProcessErrno.AGAIN, "process owner request already sent");
       (image.requests ??= new Set()).add(requestKey);
       this.ownerBackings.set(requestKey, { buffers });
       try {
