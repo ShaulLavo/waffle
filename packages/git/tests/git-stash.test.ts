@@ -45,8 +45,8 @@ function write(dir: string, path: string, contents: string) {
 }
 
 /** Staged and unstaged edits, deletions both ways, a mode change, a tracked symbolic link,
- * a staged new file edited again, and untracked files and a symbolic link at the top and in a
- * new directory. */
+ * a staged new file edited again, a staged new symbolic link, and untracked files and a
+ * symbolic link at the top and in a new directory. */
 function dirty(git: Native, dir: string) {
   for (const path of ["a.txt", "dir/b.txt", "dir/sub/c.txt", "gone.txt", "staged-gone.txt"])
     write(dir, path, `${path}\n`);
@@ -68,6 +68,20 @@ function dirty(git: Native, dir: string) {
   write(dir, "top.txt", "untracked\n");
   write(dir, "u/v/w.txt", "untracked deep\n");
   symlinkSync("dir/b.txt", join(dir, "u/link"));
+  symlinkSync("a.txt", join(dir, "fresh"));
+  git("add", "fresh");
+}
+
+/**
+ * Symbolic links whose targets are raw bytes: one not valid UTF-8, one holding a backslash. A
+ * staged link retargeted in the work tree and two untracked links. `cpSync` reads targets as
+ * strings, so each copy gets these after copying.
+ */
+function rawTargets(dir: string) {
+  rmSync(join(dir, "fresh"));
+  symlinkSync(Buffer.from("lost\xff", "latin1"), join(dir, "fresh"));
+  symlinkSync(Buffer.from("lost\xff", "latin1"), join(dir, "u/raw"));
+  symlinkSync("back\\slash", join(dir, "u/back"));
 }
 
 /** The stash's work-tree, index and untracked trees, and the index the push left behind. */
@@ -99,6 +113,8 @@ for (const [name, config] of [
       const theirs = join(scratch, "native");
       cpSync(fixture, ours, { recursive: true, verbatimSymlinks: true });
       cpSync(fixture, theirs, { recursive: true, verbatimSymlinks: true });
+      rawTargets(ours);
+      rawTargets(theirs);
       const pushed = await captureGit((invocation) => runGit(nodeGitFilesystem, invocation), {
         argv: ["stash", "push", "-u"],
         cwd: ours,

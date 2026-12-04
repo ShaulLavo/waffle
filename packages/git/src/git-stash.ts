@@ -178,16 +178,20 @@ async function indexEntries(context: GitContext) {
   return entries;
 }
 
-/** Store a work-tree file as `git add` would: its bytes, or a symbolic link's target, with
- * `core.autocrlf` applied, and the mode upstream's `normalizeMode` gives its stats. */
+/** Store a work-tree file as native `git add` would: its bytes with `core.autocrlf` applied,
+ * and the mode upstream's `normalizeMode` gives its stats, or a symbolic link's target. */
 async function worktreeBlob(context: GitContext, filepath: string, autocrlf: unknown) {
   const path = `${context.dir}/${filepath}`;
   const stats = await context.fs.promises.lstat(path);
+  const files = new FileSystem(context.fs);
   if (stats.isSymbolicLink()) {
-    const blob = new TextEncoder().encode(await context.fs.promises.readlink(path));
+    // The target's bytes, as native stores them: a target that is not valid UTF-8 must not be
+    // decoded, and a backslash is part of a POSIX target, not a separator to rewrite.
+    const blob = await files.readlink(path);
+    if (!blob) throw new git.Errors.NotFoundError(filepath);
     return { mode: 0o120000, oid: await git.writeBlob({ ...context, blob }) };
   }
-  const blob = await new FileSystem(context.fs).read(path, { autocrlf });
+  const blob = await files.read(path, { autocrlf });
   if (!(blob instanceof Uint8Array)) throw new git.Errors.NotFoundError(filepath);
   const mode = stats.mode & 0o111 ? 0o100755 : 0o100644;
   return { mode, oid: await git.writeBlob({ ...context, blob }) };
