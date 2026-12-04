@@ -48,7 +48,7 @@ import type { KernelWorkerRequest } from "../vfs/worker/protocol.js";
 import { hookKernelRequests, kernelWorkerClass } from "./fixtures/runtime-kernel-worker.js";
 import { testReservations } from "./fixtures/shared-memory-platform.js";
 import { attachOwner, ownerWorker } from "./owner-page-helpers.js";
-import { collectUntil } from "./collect-garbage.js";
+import { COLLECTION_TEST_TIMEOUT_MS, collectUntil } from "./collect-garbage.js";
 
 // One memory page with a declared maximum, so a bounded ledger can admit the image.
 const moduleBytes = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 5, 4, 1, 1, 1, 1]);
@@ -752,66 +752,74 @@ test("a source killed while its successor's attach is held finishes retiring onl
   expect(f.pageLanes()).toBe(0);
 });
 
-test("disposal empties the spare lanes, and a rollback that settles later does not refill them", async () => {
-  const f = await fixture();
-  const { image, descriptors } = await keptSource(f);
-  const claim = f.processTable.claimSpawned;
-  f.processTable.claimSpawned = () => {
-    throw new VfsErrnoError(Errno.ESRCH, "attach refused for the test");
-  };
-  const refused = f.exec(image, descriptors, request("cmd", [{ parent: 5, child: 1 }]));
-  await refused.admitted;
-  await until(() => readExecCompletion(refused.completion) !== null, "exec completion");
-  const spares = () => Reflect.get(f.fs, "spareLanes") as SharedArrayBuffer[];
-  expect(spares()).toHaveLength(1);
-  const spare = new WeakRef(spares()[0]!);
-  // A second refusal whose kernel exit is held until disposal has begun.
-  const held = Promise.withResolvers<void>();
-  cleanup.push(() => held.resolve());
-  let successor = 0;
-  let exitHeld = false;
-  f.hooks.onRequest = (req) => {
-    if (req.type === "spawnFds") successor = req.childPid;
-    if (req.type !== "exitProcess" || req.pid !== successor) return;
-    exitHeld = true;
-    return held.promise;
-  };
-  const late = f.exec(image, descriptors, request("cmd", [{ parent: 5, child: 1 }]));
-  await until(() => exitHeld, "held rollback exit");
-  f.processTable.claimSpawned = claim;
-  const disposed = f.fs.dispose();
-  expect(spares()).toHaveLength(0);
-  held.resolve();
-  await late.admitted;
-  await disposed;
-  expect(spares()).toHaveLength(0);
-  f.hooks.onRequest = undefined;
-  await collectUntil(() => spare.deref() === undefined, "collection of the released spare lane");
-  // The facade is still reachable; the spare's buffer is not.
-  expect(f.fs).toBeDefined();
-  expect(spare.deref()).toBeUndefined();
-});
+test(
+  "disposal empties the spare lanes, and a rollback that settles later does not refill them",
+  async () => {
+    const f = await fixture();
+    const { image, descriptors } = await keptSource(f);
+    const claim = f.processTable.claimSpawned;
+    f.processTable.claimSpawned = () => {
+      throw new VfsErrnoError(Errno.ESRCH, "attach refused for the test");
+    };
+    const refused = f.exec(image, descriptors, request("cmd", [{ parent: 5, child: 1 }]));
+    await refused.admitted;
+    await until(() => readExecCompletion(refused.completion) !== null, "exec completion");
+    const spares = () => Reflect.get(f.fs, "spareLanes") as SharedArrayBuffer[];
+    expect(spares()).toHaveLength(1);
+    const spare = new WeakRef(spares()[0]!);
+    // A second refusal whose kernel exit is held until disposal has begun.
+    const held = Promise.withResolvers<void>();
+    cleanup.push(() => held.resolve());
+    let successor = 0;
+    let exitHeld = false;
+    f.hooks.onRequest = (req) => {
+      if (req.type === "spawnFds") successor = req.childPid;
+      if (req.type !== "exitProcess" || req.pid !== successor) return;
+      exitHeld = true;
+      return held.promise;
+    };
+    const late = f.exec(image, descriptors, request("cmd", [{ parent: 5, child: 1 }]));
+    await until(() => exitHeld, "held rollback exit");
+    f.processTable.claimSpawned = claim;
+    const disposed = f.fs.dispose();
+    expect(spares()).toHaveLength(0);
+    held.resolve();
+    await late.admitted;
+    await disposed;
+    expect(spares()).toHaveLength(0);
+    f.hooks.onRequest = undefined;
+    await collectUntil(() => spare.deref() === undefined, "collection of the released spare lane");
+    // The facade is still reachable; the spare's buffer is not.
+    expect(f.fs).toBeDefined();
+    expect(spare.deref()).toBeUndefined();
+  },
+  COLLECTION_TEST_TIMEOUT_MS,
+);
 
-test("disposal releases an idle spare lane", async () => {
-  const f = await fixture();
-  const { image, descriptors } = await keptSource(f);
-  const claim = f.processTable.claimSpawned;
-  f.processTable.claimSpawned = () => {
-    throw new VfsErrnoError(Errno.ESRCH, "attach refused for the test");
-  };
-  const refused = f.exec(image, descriptors, request("cmd", [{ parent: 5, child: 1 }]));
-  await refused.admitted;
-  f.processTable.claimSpawned = claim;
-  const spares = () => Reflect.get(f.fs, "spareLanes") as SharedArrayBuffer[];
-  expect(spares()).toHaveLength(1);
-  const spare = new WeakRef(spares()[0]!);
-  await f.fs.dispose();
-  expect(spares()).toHaveLength(0);
-  await collectUntil(() => spare.deref() === undefined, "collection of the released spare lane");
-  // The facade is still reachable; the idle spare's buffer is not.
-  expect(f.fs).toBeDefined();
-  expect(spare.deref()).toBeUndefined();
-});
+test(
+  "disposal releases an idle spare lane",
+  async () => {
+    const f = await fixture();
+    const { image, descriptors } = await keptSource(f);
+    const claim = f.processTable.claimSpawned;
+    f.processTable.claimSpawned = () => {
+      throw new VfsErrnoError(Errno.ESRCH, "attach refused for the test");
+    };
+    const refused = f.exec(image, descriptors, request("cmd", [{ parent: 5, child: 1 }]));
+    await refused.admitted;
+    f.processTable.claimSpawned = claim;
+    const spares = () => Reflect.get(f.fs, "spareLanes") as SharedArrayBuffer[];
+    expect(spares()).toHaveLength(1);
+    const spare = new WeakRef(spares()[0]!);
+    await f.fs.dispose();
+    expect(spares()).toHaveLength(0);
+    await collectUntil(() => spare.deref() === undefined, "collection of the released spare lane");
+    // The facade is still reachable; the idle spare's buffer is not.
+    expect(f.fs).toBeDefined();
+    expect(spare.deref()).toBeUndefined();
+  },
+  COLLECTION_TEST_TIMEOUT_MS,
+);
 
 /**
  * Two exec requests from one source image: the first is held in executable resolution, after

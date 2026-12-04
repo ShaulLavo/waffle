@@ -28,7 +28,7 @@ import { startFailure } from "../proc/start-failure.js";
 import { ProcessError } from "../core/control/errors.js";
 import { MemoryGroups } from "../group/state.js";
 import { GroupOp } from "../group/protocol.js";
-import { collectUntil } from "./collect-garbage.js";
+import { COLLECTION_TEST_TIMEOUT_MS, collectUntil } from "./collect-garbage.js";
 const counts = { fixedBuffer: true, sharedMemory: true, privateMemory: true };
 /** A group memory's current buffer, as `MemoryGroupHandle.buffer()` hands it out. */
 function sharedBuffer(memory: WebAssembly.Memory): SharedArrayBuffer {
@@ -293,30 +293,34 @@ function createGroupMemories(runtime: RuntimeReservations): void {
   runtime.groups.create({ kind: "fixed", pages: pages(1) }, null);
 }
 
-test("the ledger keeps no reference that would stop a group memory's receipt", async () => {
-  const platform = bounded(PAGE_BYTES * 4);
-  const targets: WeakRef<object>[] = [];
-  const ids: number[] = [];
-  let deliver: (id: number) => void = () => {};
-  const ledger = new SharedMemoryLedger(platform, allocations, (receive) => {
-    deliver = receive;
-    return {
-      register(target, id) {
-        targets.push(new WeakRef(target));
-        ids.push(id);
-      },
-    };
-  });
-  const first = ledger.openRuntime(platform);
-  createGroupMemories(first);
-  first.dispose();
-  await collectUntil(
-    () => targets.every((target) => target.deref() === undefined),
-    "collection of every group memory the disposed runtime created",
-  );
-  for (const id of ids) deliver(id);
-  expect(ledger.openRuntime(platform).snapshot().reservedBytes).toBe(0);
-});
+test(
+  "the ledger keeps no reference that would stop a group memory's receipt",
+  async () => {
+    const platform = bounded(PAGE_BYTES * 4);
+    const targets: WeakRef<object>[] = [];
+    const ids: number[] = [];
+    let deliver: (id: number) => void = () => {};
+    const ledger = new SharedMemoryLedger(platform, allocations, (receive) => {
+      deliver = receive;
+      return {
+        register(target, id) {
+          targets.push(new WeakRef(target));
+          ids.push(id);
+        },
+      };
+    });
+    const first = ledger.openRuntime(platform);
+    createGroupMemories(first);
+    first.dispose();
+    await collectUntil(
+      () => targets.every((target) => target.deref() === undefined),
+      "collection of every group memory the disposed runtime created",
+    );
+    for (const id of ids) deliver(id);
+    expect(ledger.openRuntime(platform).snapshot().reservedBytes).toBe(0);
+  },
+  COLLECTION_TEST_TIMEOUT_MS,
+);
 
 for (const pending of ["refunded", "exposed"] as const)
   test(`a native refusal while ${pending} backing awaits collection still learns a cap that counts it`, () => {

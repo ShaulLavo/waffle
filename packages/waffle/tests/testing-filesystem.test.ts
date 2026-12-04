@@ -8,7 +8,7 @@ import {
   type TestFilesystemOptions,
 } from "@waffle-os/runtime/testing/filesystem";
 import { VfsKernelWorkerHost } from "../vfs/worker/kernel-worker.ts";
-import { collectUntil } from "./collect-garbage.js";
+import { COLLECTION_TEST_TIMEOUT_MS, collectUntil } from "./collect-garbage.js";
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -237,18 +237,22 @@ async function withKernelRef<T>(create: () => Promise<T>): Promise<[T, WeakRef<o
 }
 
 for (const storage of ["memory", "disk"] as const) {
-  test(`a disposed ${storage} fixture the caller still holds frees its kernel`, async () => {
-    const [fs, kernel] = await withKernelRef(() => createTestFilesystem({ storage }));
-    const root = await fs.root("/");
-    const file = await root.open("big", { access: "write", create: true });
-    await file.write(new Uint8Array(4 * 1024 * 1024));
-    await fs.dispose();
+  test(
+    `a disposed ${storage} fixture the caller still holds frees its kernel`,
+    async () => {
+      const [fs, kernel] = await withKernelRef(() => createTestFilesystem({ storage }));
+      const root = await fs.root("/");
+      const file = await root.open("big", { access: "write", create: true });
+      await file.write(new Uint8Array(4 * 1024 * 1024));
+      await fs.dispose();
 
-    await collectUntil(() => kernel.deref() === undefined, "collection of the disposed kernel");
-    // The fixture and its handles stay reachable, and refuse calls as before.
-    expect(await errnoOf(root.stat("."))).toBe(EBADF);
-    expect(await errnoOf(fs.sync())).toBe(EBADF);
-  });
+      await collectUntil(() => kernel.deref() === undefined, "collection of the disposed kernel");
+      // The fixture and its handles stay reachable, and refuse calls as before.
+      expect(await errnoOf(root.stat("."))).toBe(EBADF);
+      expect(await errnoOf(fs.sync())).toBe(EBADF);
+    },
+    COLLECTION_TEST_TIMEOUT_MS,
+  );
 }
 
 test("Node runs the test filesystem through the prepared package export", () => {
