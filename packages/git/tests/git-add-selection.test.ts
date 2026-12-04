@@ -46,9 +46,10 @@ function listed(stderr: string) {
 
 /**
  * Run `argv` through native Git and Waffle on two copies of one fixture, and compare the exit
- * status, the output, the listed ignored paths, the index, and what native `status` then reports.
+ * status, the output, the listed ignored paths, the index, and what native `status` then reports;
+ * with `errors`, the whole of stderr too, Waffle's `git: ` read as native's `fatal: `.
  */
-async function compare(fixture: (root: string) => void, argv: readonly string[]) {
+async function compare(fixture: (root: string) => void, argv: readonly string[], errors = false) {
   const run = async (engine: "native" | "waffle") => {
     const root = mkdtempSync(join(tmpdir(), "waffle-git-add-selection-"));
     try {
@@ -66,6 +67,7 @@ async function compare(fixture: (root: string) => void, argv: readonly string[])
         status: result.status,
         stdout: result.stdout,
         listed: listed(result.stderr),
+        stderr: errors ? result.stderr.replace(/^git: /gm, "fatal: ") : undefined,
         index: native(root, ["ls-files", "--stage"]),
         worktree: native(root, ["status", "--porcelain", "--untracked-files=all"]),
       };
@@ -243,3 +245,103 @@ for (const argv of [
 ])
   test(`git ${argv.join(" ")} lists the ignored directory above an operand as native Git does`, () =>
     compare(trackedUnderIgnored, argv));
+
+/**
+ * Ignore rules match names case-sensitively unless `core.ignoreCase` is true, and native's
+ * default is false, so `!A/` in `e/.gitignore` does not re-include `e/a/` from a root `a/`.
+ */
+for (const [label, setting] of [
+  ["unset", undefined],
+  ["false", "false"],
+  ["true", "on"],
+] as const) {
+  const fixture = (root: string) => {
+    if (setting !== undefined) native(root, ["config", "core.ignoreCase", setting]);
+    put(root, { ".gitignore": "a/\n", "e/.gitignore": "!A/\n", "e/a/leaf": "leaf\n" });
+  };
+  for (const argv of [
+    ["add", "-A"],
+    ["add", "e"],
+    ["add", "e/a/leaf"],
+    ["status", "--porcelain", "--untracked-files=all"],
+  ])
+    test(`git ${argv.join(" ")} with core.ignoreCase ${label} matches native Git`, () =>
+      compare(fixture, argv));
+}
+
+/** Native reads `core.ignoreCase` when it starts, so a bad value fails the command. */
+test("a bad core.ignoreCase fails git add as native Git does", async () => {
+  const run = async (engine: "native" | "waffle") => {
+    const root = mkdtempSync(join(tmpdir(), "waffle-git-add-selection-"));
+    try {
+      native(root, ["init", "-q", "-b", "main"]);
+      native(root, ["config", "core.ignoreCase", "bogus"]);
+      put(root, { f: "f\n" });
+      const argv = ["add", "f"];
+      const result =
+        engine === "native"
+          ? spawnSync("git", argv, { cwd: root, env: environment, encoding: "utf8" })
+          : await captureGit((invocation) => runGit(nodeGitFilesystem, invocation), {
+              argv,
+              cwd: root,
+              env: environment,
+            });
+      const index = spawnSync("git", ["ls-files", "--stage"], { cwd: root, env: environment });
+      const { status, stdout } = result;
+      const stderr = result.stderr.replace(/^git: /gm, "fatal: ");
+      return { status, stdout, stderr, index: index.stdout.toString() };
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  };
+  assert.deepEqual(await run("waffle"), await run("native"));
+});
+
+/**
+ * The scan tests a directory with its trailing '/', as native `treat_directory` does, so
+ * `!allowed/` in `cache/.gitignore` keeps `cache/allowed` that a root `/cache/**` excludes,
+ * and the scan and the operand check agree. A nested `.git` directory is still skipped.
+ */
+function directoryOnlyNegation(root: string) {
+  put(root, {
+    ".gitignore": "/cache/**\n",
+    "cache/.gitignore": "!allowed/\n!allowed/**\n",
+    "cache/allowed/x": "x\n",
+    "cache/other/y": "y\n",
+    "sub/.git/f": "f\n",
+    "sub/g": "g\n",
+  });
+}
+
+for (const argv of [
+  ["add", "cache/allowed/x"],
+  ["add", "cache"],
+  ["add", "-A"],
+  ["add", "."],
+  ["add", "cache/other/y"],
+  ["status", "--porcelain", "--untracked-files=all"],
+])
+  test(`git ${argv.join(" ")} keeps a directory a directory-only pattern re-includes`, () =>
+    compare(directoryOnlyNegation, argv, true));
+
+/**
+ * `add -u` first dies at the first operand that matches nothing and does not exist, in order,
+ * then reports every operand no index entry matches, existing or not, and exits 128 with the
+ * index unchanged.
+ */
+function trackedAndUntracked(root: string) {
+  put(root, { tracked: "t\n" });
+  native(root, ["add", "tracked"]);
+  put(root, { tracked: "t2\n", existing: "e\n", other: "o\n" });
+}
+
+for (const argv of [
+  ["add", "-u", "existing", "missing"],
+  ["add", "-u", "missing", "existing"],
+  ["add", "-u", "existing", "other"],
+  ["add", "-u", "tracked", "existing", "existing"],
+  ["add", "-u", "tracked"],
+  ["add", "existing", "missing"],
+])
+  test(`git ${argv.join(" ")} checks its operands in native Git's order`, () =>
+    compare(trackedAndUntracked, argv, true));

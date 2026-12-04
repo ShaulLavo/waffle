@@ -183,7 +183,7 @@ async function addPaths(context: GitContext, specs: string[], update: boolean, f
   // Without -u, native's directory scan also matches operands, but a file only HEAD has and
   // the work tree lacks is in neither; with -u only the index matches.
   const scanned = rows.filter(([, , work, stage]) => stage !== 0 || work !== 0);
-  for (const spec of specs) await requireOperand(context, spec, update ? indexed : scanned, update);
+  await requireOperands(context, specs, update ? indexed : scanned, update);
   const collect = !force && !update;
   const ignored = collect ? await ignoredUntracked(context, rows) : new Set<string>();
   const refused = collect ? await ignoredEntries(context, specs, rows, ignored) : [];
@@ -213,19 +213,27 @@ async function addPaths(context: GitContext, specs: string[], update: boolean, f
 }
 
 /**
- * Native `cmd_add`'s operand checks: one that nothing matches and that does not exist dies
- * first; with `-u`, one that no index entry matches dies next, even if it exists.
+ * Native `cmd_add`'s operand checks. First, in order, an operand that nothing matches and that
+ * does not exist dies. Then, with `-u`, `report_path_error` prints an error for each operand no
+ * index entry matches, existing or not, and the command exits 128 before writing the index.
  */
-async function requireOperand(
+async function requireOperands(
   context: GitContext,
-  spec: string,
+  specs: readonly string[],
   matches: readonly git.StatusRow[],
   update: boolean,
 ) {
-  if (spec === "." || matches.some(([path]) => selected(path, [spec]))) return;
-  if (!(await entry(context, spec)))
-    throw new GitFailure(`pathspec '${spec}' did not match any files`);
-  if (update) throw new GitFailure(`pathspec '${spec}' did not match any file(s) known to git`);
+  const unmatched = specs.filter(
+    (spec) => spec !== "." && !matches.some(([path]) => selected(path, [spec])),
+  );
+  for (const spec of unmatched)
+    if (!(await entry(context, spec)))
+      throw new GitFailure(`pathspec '${spec}' did not match any files`);
+  if (!update || unmatched.length === 0) return;
+  const errors = unmatched.map(
+    (spec) => `error: pathspec '${spec}' did not match any file(s) known to git\n`,
+  );
+  throw new GitFailure(errors.join(""), 128, true);
 }
 
 /** Native `add_files`' list of ignored operands, printed before it stages the others. */
