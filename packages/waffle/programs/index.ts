@@ -7,6 +7,7 @@ import { fetchWasm } from "./download.js";
 import type { HostCommandDefinition } from "../proc/command.js";
 import type { RegisteredCommand } from "../proc/registry.js";
 import type { ProcessHandle } from "../proc/types.js";
+import { trustedLaunchers } from "../browser/command-owner.js";
 import { programLauncher } from "./preview1.js";
 
 /** One program package: its WASI programs and the absolute paths they are installed at. */
@@ -382,6 +383,8 @@ function registerAdapters(
     if (group.has(argv0)) continue;
     const name = `waffle:programs:${install}:${serial++}`;
     const launcher = trackedLauncher(launch, argv0, installed.activity, hook);
+    // Waffle's own Preview 1 launch never hands the process service to embedder code.
+    if (options.launcher === undefined && hook === undefined) trustedLaunchers.add(launcher);
     installed.leases.push(installed.runtime.registerAdapter(name, launcher));
     group.set(argv0, name);
   }

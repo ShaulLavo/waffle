@@ -275,24 +275,19 @@ export class ProcessImages {
    * then only weak references wait here, so a proof that never comes leaves them to receipts.
    */
   rootRetired(
-    root: WorkerProcessTransport,
+    root: WorkerProcessTransport | undefined,
     command: boolean,
     ownerDropped: Promise<boolean>,
   ): void {
+    if (!root) return;
     if (!command) {
       this.#directories.forget(workerProcessDirectoryId(root));
       return;
     }
-    const registry = (root.data as { pipeRegistry?: { buffer: SharedArrayBuffer } } | undefined)
-      ?.pipeRegistry?.buffer;
-    const buffers = [
-      { label: "control", buffer: root.directory },
-      { label: "control", buffer: root.commandTransfer },
-      { label: "pipe-registry", buffer: registry },
-    ] as const;
-    const held = buffers.flatMap(({ label, buffer }) =>
-      buffer ? [{ label, buffer: new WeakRef(buffer) }] : [],
-    );
+    const held = Array.from(commandRootBuffers(root), ({ label, buffer }) => ({
+      label,
+      buffer: new WeakRef(buffer),
+    }));
     const unmapped = this.#directories.unmapped(workerProcessDirectoryId(root));
     void Promise.all([ownerDropped, unmapped]).then(([dropped, stopped]) => {
       if (!dropped || !stopped || !this.options.processesPrivate?.()) return;
@@ -301,6 +296,11 @@ export class ProcessImages {
         if (backing) this.options.reservations.release(label, backing);
       }
     });
+  }
+
+  /** Embedder code may reach `root`'s buffers: they keep their charges until their receipts. */
+  exposeCommandRoot(root: WorkerProcessTransport): void {
+    for (const { buffer } of commandRootBuffers(root)) this.options.reservations.expose(buffer);
   }
 
   /** `pid`'s admitted transport was replaced or dropped. */
@@ -1389,4 +1389,14 @@ export class ProcessImages {
       this.host.report(error);
     }
   }
+}
+
+/** A command root's own buffers: its process directory, exec transfer buffer and pipe registry. */
+function* commandRootBuffers(
+  root: WorkerProcessTransport,
+): Iterable<{ readonly label: "control" | "pipe-registry"; readonly buffer: SharedArrayBuffer }> {
+  yield { label: "control", buffer: root.directory };
+  if (root.commandTransfer) yield { label: "control", buffer: root.commandTransfer };
+  const data = root.data as { pipeRegistry?: { buffer: SharedArrayBuffer } } | undefined;
+  if (data?.pipeRegistry) yield { label: "pipe-registry", buffer: data.pipeRegistry.buffer };
 }

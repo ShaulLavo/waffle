@@ -167,11 +167,11 @@ class Command {
   private async run(): Promise<ProcessExit | null> {
     if (this.runtime.disposed) return this.disposed();
     if (this.stopped.aborted) return null;
-    const service = await Promise.race([this.runtime.processes(), this.abortSetup.promise]);
+    const channel = commandOwners.get(this.runtime);
+    if (!channel) throw new Error("Runtime has no command owner");
+    const owner = await Promise.race([channel(), this.abortSetup.promise]);
     if (this.runtime.disposed) return this.disposed();
-    if (!service || this.stopped.aborted) return null;
-    const owner = commandOwners.get(service);
-    if (!owner) throw new Error("Process service has no command owner");
+    if (!owner || this.stopped.aborted) return null;
     await Promise.race([owner.broker.ready(), this.abortSetup.promise]);
     if (this.runtime.disposed) return this.disposed();
     if (this.stopped.aborted) return null;
