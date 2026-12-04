@@ -1,5 +1,5 @@
-import { GitIndexManager } from "isomorphic-git/managers";
-import { FileSystem } from "isomorphic-git/models";
+import { GitIndexManager } from "#isomorphic-git/managers";
+import { FileSystem } from "#isomorphic-git/models";
 import type { GitContext } from "./git-context";
 
 /** Read upstream's parsed conflict stages rather than infer them from worktree text. */

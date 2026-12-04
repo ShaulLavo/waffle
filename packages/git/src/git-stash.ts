@@ -1,5 +1,5 @@
-import * as git from "isomorphic-git";
-import { FileSystem } from "isomorphic-git/models";
+import * as git from "#isomorphic-git";
+import { FileSystem } from "#isomorphic-git/models";
 import {
   arity,
   clean,

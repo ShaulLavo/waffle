@@ -40,6 +40,7 @@ import { Errno, VfsErrnoError } from "../vfs/errno.js";
 import { CanonicalOfd } from "../vfs/kernel/ofd.js";
 import type { KernelProcessTable } from "../vfs/kernel/process-table.js";
 import { VfsGuestClient } from "../vfs/transport/guest-client.js";
+import type { VfsKernelDispatcher } from "../vfs/transport/kernel-dispatcher.js";
 import type { LaneSupervisor } from "../vfs/transport/supervisor.js";
 import { ROOT_CALLER } from "../vfs/types.js";
 import { VFS_LANE_BYTES, type VfsIdentity } from "../vfs/runtime-bridge.js";
@@ -216,8 +217,14 @@ async function fixture(
         unknown
       >
     ).size;
-  const charges = () =>
-    reservations.snapshot().holders.filter((holder) => holder.label === "filesystem-root").length;
+  /** Lanes the kernel dispatcher still holds an attachment record for. */
+  const dispatcherLanes = () =>
+    (
+      Reflect.get(Reflect.get(kernel, "dispatcher") as VfsKernelDispatcher, "attached") as Map<
+        number,
+        unknown
+      >
+    ).size;
 
   /** Spawn and start one guest source image; returns its process client. */
   async function source() {
@@ -307,7 +314,8 @@ async function fixture(
     workers,
     diagnostics,
     lanes,
-    charges,
+    dispatcherLanes,
+    reservations,
     source,
     exec,
     openKernelFile,
@@ -316,6 +324,7 @@ async function fixture(
     pageLanes: () =>
       (Reflect.get(fs, "lanes") as Map<number, unknown>).size +
       (Reflect.get(fs, "stagedPorts") as Map<number, unknown>).size,
+    spareLanes: () => Reflect.get(fs, "spareLanes") as readonly SharedArrayBuffer[],
     alive: (pid: number) => processTable.getProcess(pid) !== undefined,
   };
 }
@@ -340,20 +349,21 @@ type Fixture = Awaited<ReturnType<typeof fixture>>;
 type Outcome = "attach-refused" | "killed-in-clone" | "retired";
 
 /**
- * One exec of a fresh source that keeps a file, into `cmd`, ending in `outcome`. Resolves to the
- * successor's VFS pid after the source exited, its parent waited and the filesystem drained.
+ * One exec of a fresh source that keeps a file, into `cmd`, ending in `outcome`. Returns the
+ * successor's attach request after the source exited, its parent waited and the filesystem drained.
  */
-async function execOnce(f: Fixture, outcome: Outcome): Promise<number> {
+async function execOnce(f: Fixture, outcome: Outcome) {
+  const spare = f.spareLanes()[0];
   const image = await f.source();
+  if (spare) expect(image.identity.sab).toBe(spare);
   const fd = await f.openKernelFile(image.identity.pid, "/kept");
   const descriptors = new DescriptorTable();
   descriptors.openAt(5, { kind: "file", handle: fd, offset: 0, append: true }, ALL_RIGHTS, 0n);
-  let successor = 0;
+  let successor: Extract<KernelWorkerRequest, { type: "attachSpawnedLane" }> | undefined;
   f.hooks.onRequest = (req) => {
-    if (req.type !== "spawnFds") return;
-    successor = req.childPid;
+    if (req.type === "attachSpawnedLane") successor = req;
     // A kill while the clone is in flight: the clone and attach still land, then roll back.
-    if (outcome === "killed-in-clone") f.supervisor.kill(image.pid, 9);
+    if (req.type === "spawnFds" && outcome === "killed-in-clone") f.supervisor.kill(image.pid, 9);
   };
   const claim = f.processTable.claimSpawned;
   if (outcome === "attach-refused")
@@ -377,37 +387,36 @@ async function execOnce(f: Fixture, outcome: Outcome): Promise<number> {
   await image.exit;
   descriptors.dispose();
   await f.fs.drain();
+  expect(f.alive(image.identity.pid)).toBe(false);
+  if (!successor) throw new Error("exec did not attach a successor lane");
   return successor;
+}
+
+async function expectExecReleased(f: Fixture, outcome: Outcome): Promise<void> {
+  const successor = await execOnce(f, outcome);
+  expect(f.alive(successor.pid)).toBe(false);
+  expect(f.pageLanes()).toBe(0);
+  expect(f.lanes()).toBe(0);
+  expect(f.dispatcherLanes()).toBe(0);
+  expect(f.diagnostics).toEqual([]);
+  // Finalization receipts can lag behind teardown. Check the facade's live pool directly.
+  const spares = f.spareLanes();
+  expect(spares).toHaveLength(outcome === "retired" ? 0 : 1);
+  if (outcome === "retired") return;
+  expect(spares[0]).toBe(successor.sab);
+  expect(f.reservations.ownsBuffer("filesystem-root", successor.sab)).toBe(true);
 }
 
 for (const outcome of ["attach-refused", "killed-in-clone", "retired"] as const)
   test(`the successor's lane and record are released when its exec is ${outcome}`, async () => {
-    const f = await fixture();
-    const charges = f.charges();
-    const successor = await execOnce(f, outcome);
-    expect(successor).toBeGreaterThan(0);
-    expect(f.alive(successor)).toBe(false);
-    // Nothing on the page or in the kernel still reaches the successor's lane.
-    expect(f.pageLanes()).toBe(0);
-    expect(f.lanes()).toBe(0);
-    expect(f.diagnostics).toEqual([]);
-    // Only the root's lane stays charged, plus one rolled-back lane the facade keeps to reuse.
-    const bound = charges + (outcome === "retired" ? 0 : 1);
-    await collect(() => f.charges() <= bound);
-    expect(f.charges()).toBeLessThanOrEqual(bound);
+    await expectExecReleased(await fixture(), outcome);
   });
 
-test("repeated execs return every successor's lane charge to the runtime ledger", async () => {
+test("repeated execs retire every successor and reuse rolled-back lanes", async () => {
   const f = await fixture();
-  const charges = f.charges();
   const cycles = ["attach-refused", "killed-in-clone", "retired"] as const;
   for (let round = 0; round < 8; round++)
-    for (const outcome of cycles) expect(f.alive(await execOnce(f, outcome))).toBe(false);
-  // 24 execs stage 24 successor lanes and 24 source lanes; a leak in any path would keep 8+.
-  await collect(() => f.charges() <= charges + 2);
-  expect(f.charges()).toBeLessThanOrEqual(charges + 2);
-  expect(f.lanes()).toBe(0);
-  expect(f.pageLanes()).toBe(0);
+    for (const outcome of cycles) await expectExecReleased(f, outcome);
 });
 
 test("a rolled-back successor's lane is capacity an immediate retry uses at the budget limit", async () => {
@@ -452,6 +461,7 @@ test("a rolled-back successor's lane is capacity an immediate retry uses at the 
   descriptors.dispose();
   await f.fs.drain();
   expect(f.lanes()).toBe(0);
+  expect(f.dispatcherLanes()).toBe(0);
   expect(f.diagnostics).toEqual([]);
   expect(filler.byteLength).toBe(available - VFS_LANE_BYTES);
 });
@@ -500,6 +510,7 @@ test("a failed exec reports its result only after the successor's kernel exit se
   descriptors.dispose();
   await f.fs.drain();
   expect(f.lanes()).toBe(0);
+  expect(f.dispatcherLanes()).toBe(0);
   expect(f.pageLanes()).toBe(0);
   expect(f.diagnostics).toEqual([]);
 });
@@ -566,6 +577,7 @@ for (const refusal of refusals)
     descriptors.dispose();
     await f.fs.drain();
     expect(f.lanes()).toBe(0);
+    expect(f.dispatcherLanes()).toBe(0);
     expect(f.diagnostics).toEqual([]);
   });
 
@@ -594,6 +606,7 @@ test("an exec description naming an unknown resource is refused before any clone
   descriptors.dispose();
   await f.fs.drain();
   expect(f.lanes()).toBe(0);
+  expect(f.dispatcherLanes()).toBe(0);
   expect(f.diagnostics).toEqual([]);
 });
 
@@ -640,6 +653,7 @@ test("a host-command successor appends to an inherited file through its own lane
   expect(watch.attaches).toEqual(["attachSpawnedLane"]);
   expect(f.alive(watch.successor())).toBe(false);
   expect(f.lanes()).toBe(0);
+  expect(f.dispatcherLanes()).toBe(0);
   expect(f.pageLanes()).toBe(0);
   expect(f.diagnostics).toEqual([]);
 });
@@ -700,6 +714,7 @@ test("stopping a host-command successor during a pending stdin read releases its
   await f.fs.drain();
   expect(f.alive(watch.successor())).toBe(false);
   expect(f.lanes()).toBe(0);
+  expect(f.dispatcherLanes()).toBe(0);
   expect(f.pageLanes()).toBe(0);
   expect(await f.readFile("/out")).toBe("zero\none\n");
   expect(watch.attaches).toEqual(["attachSpawnedLane"]);
@@ -744,6 +759,7 @@ test("a source killed while its successor's attach is held finishes retiring onl
   descriptors.dispose();
   await f.fs.drain();
   expect(f.lanes()).toBe(0);
+  expect(f.dispatcherLanes()).toBe(0);
   expect(f.pageLanes()).toBe(0);
 });
 
@@ -900,6 +916,7 @@ test("a second exec from an image whose first exec is resolving is refused befor
   await f.fs.drain();
   expect(f.alive(run.successors[0]!)).toBe(false);
   expect(f.lanes()).toBe(0);
+  expect(f.dispatcherLanes()).toBe(0);
   expect(f.pageLanes()).toBe(0);
   expect(f.diagnostics).toEqual([]);
 });
@@ -924,6 +941,7 @@ test("a source killed while its first exec resolves retires after every staged h
   run.descriptors.dispose();
   await f.fs.drain();
   expect(f.lanes()).toBe(0);
+  expect(f.dispatcherLanes()).toBe(0);
   expect(f.pageLanes()).toBe(0);
 });
 
