@@ -711,19 +711,15 @@ export class VfsKernelWorkerHost {
         createMountPoint: spec.createMountPoint ?? spec.at !== "/",
       });
     }
-    if (spec.type === "procfs") {
+    if (spec.type === "procfs" || spec.type === "devfs") {
+      const driver =
+        spec.type === "procfs"
+          ? new ProcfsDriver(this.processTable.createProcfsHooks())
+          : new DevfsDriver();
       return this.engine.mount({
         at: spec.at,
-        driver: new ProcfsDriver(this.processTable.createProcfsHooks()),
-        type: "procfs",
-        createMountPoint: spec.createMountPoint ?? true,
-      });
-    }
-    if (spec.type === "devfs") {
-      return this.engine.mount({
-        at: spec.at,
-        driver: new DevfsDriver(),
-        type: "devfs",
+        driver,
+        type: spec.type,
         createMountPoint: spec.createMountPoint ?? true,
       });
     }
