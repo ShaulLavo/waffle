@@ -1,5 +1,6 @@
 import { ControlRun } from "./control-run.js";
-import { join } from "node:path";
+import { existsSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { withStorageCleanup } from "../../testing/storage-allocation.js";
 import { runControlProcess } from "./browser-controls-runner.js";
 import { checkControl } from "./browser-controls-suite.js";
@@ -45,6 +46,28 @@ async function forwardedSignal(): Promise<void> {
   await received;
 }
 
+function alive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * A test checkpoint: the control waits, as a loaded host would stall it, until the owning test
+ * releases it, the test's scratch is gone, or the test process itself is gone. It can never
+ * outlive its test.
+ */
+async function stallCheckpoint(resultPath: string): Promise<void> {
+  const owner = Number(process.env.BROWSER_CONTROLS_STALL_OWNER ?? 0);
+  if (!Number.isSafeInteger(owner) || owner <= 0) return;
+  await Bun.write(`${resultPath}.stalled-pid`, String(process.pid));
+  const release = `${resultPath}.stall-release`;
+  while (!existsSync(release) && existsSync(dirname(release)) && alive(owner)) await Bun.sleep(10);
+}
+
 const [mode, argument, resultPath] = process.argv.slice(2);
 if (!mode || !resultPath) throw new Error("Expected mode and result path");
 
@@ -56,12 +79,7 @@ if (mode === "supervise") {
       : [process.execPath, join(import.meta.dir, "browser-controls-process-fixture.ts"), argument];
   process.exitCode = await runControlProcess(command, resultPath);
 } else {
-  // A test checkpoint: the control process stops itself, as a loaded host would stall it, and
-  // the test resumes it.
-  if (process.env.BROWSER_CONTROLS_STALL === "1") {
-    await Bun.write(`${resultPath}.stalled-pid`, String(process.pid));
-    process.kill(process.pid, "SIGSTOP");
-  }
+  await stallCheckpoint(resultPath);
   const controls = new ControlRun();
   const results = { path: resultPath, run: controls };
   if (mode === "inherited") process.exitCode = 23;

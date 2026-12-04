@@ -1,5 +1,5 @@
-import { expect, setDefaultTimeout, test } from "bun:test";
-import { readFileSync } from "node:fs";
+import { afterEach, expect, setDefaultTimeout, test } from "bun:test";
+import { existsSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -21,7 +21,7 @@ setDefaultTimeout(120_000);
 function testEnv(extra: Record<string, string | undefined> = {}) {
   return {
     ...process.env,
-    BROWSER_CONTROLS_STALL: undefined,
+    BROWSER_CONTROLS_STALL_OWNER: undefined,
     WAFFLE_BROWSER_TIMEOUT: undefined,
     ...extra,
   };
@@ -121,53 +121,45 @@ test.skipIf(process.platform !== "linux")(
 
 const fixture = join(import.meta.dir, "browser-controls-process-fixture.ts");
 
-/** The control process's pid once it has recorded its stall checkpoint. */
-function recordedStall(resultPath: string): number | undefined {
+/** Releases a control waiting at its stall checkpoint. Idempotent; scratch may be gone. */
+function releaseStall(resultPath: string): void {
   try {
-    const pid = Number(readFileSync(`${resultPath}.controls.json.stalled-pid`, "utf8"));
-    return Number.isSafeInteger(pid) && pid > 0 ? pid : undefined;
+    writeFileSync(`${resultPath}.controls.json.stall-release`, "");
   } catch {
-    return undefined;
+    // Without its scratch directory the control releases itself.
   }
 }
 
-function isStopped(pid: number): boolean {
-  try {
-    return readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1]?.[0] === "T";
-  } catch {
-    return false;
-  }
-}
-
-/** Sends `signal`; a control that has already gone was reaped by its supervisor, not lost. */
-function signalControl(pid: number, signal: NodeJS.Signals): void {
-  try {
-    process.kill(pid, signal);
-  } catch (error) {
-    if (!(error instanceof Error) || !("code" in error) || error.code !== "ESRCH") throw error;
-  }
-}
+/** Stalls a test has not released yet; `afterEach` releases them even after a Bun timeout. */
+const unreleased = new Set<string>();
+afterEach(() => {
+  for (const resultPath of unreleased) releaseStall(resultPath);
+  unreleased.clear();
+});
 
 /**
  * Owns one control-process stall: holds the control at its checkpoint for `ms`, as a loaded host
- * would stall it, then resumes it. `dispose` runs on every exit path before the test stops its
- * own child, and kills a control still stopped there, which would ignore SIGTERM. Linux only: it
- * reads procfs. Without a stall it does nothing.
+ * would stall it, then releases it. The control waits on this test, not on a signal, so it can
+ * never outlive it: `dispose` releases it on every exit path, `afterEach` after a timeout, and
+ * the control releases itself once the test process or its scratch is gone.
  */
 function ownStall(resultPath: string, ms: number) {
   let disposed = false;
+  if (ms > 0) unreleased.add(resultPath);
+  const release = () => {
+    releaseStall(resultPath);
+    unreleased.delete(resultPath);
+  };
   const hold = async () => {
     if (ms <= 0) return;
     const start = performance.now();
-    let pid = recordedStall(resultPath);
-    while (pid === undefined || !isStopped(pid)) {
+    while (!existsSync(`${resultPath}.controls.json.stalled-pid`)) {
       if (disposed) return;
       if (performance.now() - start > childCapMs) throw new Error("Control process never stalled");
       await Bun.sleep(5);
-      pid = recordedStall(resultPath);
     }
     await Bun.sleep(ms);
-    signalControl(pid, "SIGCONT");
+    release();
   };
   const held = hold();
   held.catch(() => {});
@@ -175,14 +167,13 @@ function ownStall(resultPath: string, ms: number) {
     held,
     dispose() {
       disposed = true;
-      const pid = recordedStall(resultPath);
-      if (pid !== undefined && isStopped(pid)) signalControl(pid, "SIGKILL");
+      if (ms > 0) release();
     },
   };
 }
 
 function stallEnv(stallMs: number): Record<string, string> {
-  return stallMs > 0 ? { BROWSER_CONTROLS_STALL: "1" } : {};
+  return stallMs > 0 ? { BROWSER_CONTROLS_STALL_OWNER: String(process.pid) } : {};
 }
 
 async function synthetic(root: string, mode: string, stallMs = 0) {
@@ -274,16 +265,13 @@ for (const [mode, expected] of [
 }
 
 // A loaded host can stall the control process for seconds; its outcome must still be reported.
-test.skipIf(process.platform !== "linux")(
-  "a control process stalled past four seconds still reports its passing outcome",
-  () =>
-    temporary(async (root) => {
-      const { code, summary } = await synthetic(root, "pass", 5_000);
-      expect(code).toBe(0);
-      expect(summary.process).toEqual({ kind: "exited", exitCode: 0, signalCode: null });
-      expect(summary.controls).toEqual([{ engine: "synthetic", control: "pass", status: "pass" }]);
-    }),
-);
+test("a control process stalled past four seconds still reports its passing outcome", () =>
+  temporary(async (root) => {
+    const { code, summary } = await synthetic(root, "pass", 5_000);
+    expect(code).toBe(0);
+    expect(summary.process).toEqual({ kind: "exited", exitCode: 0, signalCode: null });
+    expect(summary.controls).toEqual([{ engine: "synthetic", control: "pass", status: "pass" }]);
+  }));
 
 test("failed control verdict and its original error remain blocking", async () => {
   await temporary(async (root) => {
