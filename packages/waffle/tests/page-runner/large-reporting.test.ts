@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, setDefaultTimeout, test } from "bun:test";
 import { once } from "node:events";
 import { createServer } from "node:http";
 import { dispatchReports } from "../../testing/page-runner/collector-fetch.js";
@@ -15,6 +15,10 @@ import type {
 } from "../../testing/page-runner/framework-types.js";
 import { largeAssertion } from "./fixtures/large-assertion.js";
 
+// Above the fixture's 10 s report budget, so the budget, not the runner, decides a failure.
+setDefaultTimeout(15_000);
+/** For a test whose outcome is the budget's own rejection: nothing is acknowledged, so be quick. */
+const refusedBudgetMs = 500;
 type Body = { token: string } & (
   | { kind: "hello"; role: string; url: string }
   | { kind: "event"; event: FrameworkEvent }
@@ -31,6 +35,12 @@ async function fixture(
   delivery: (response: Response, init: RequestInit) => Promise<Response> = async (response) =>
     response,
   cleanup: () => void = () => {},
+  /**
+   * The whole report's delivery budget. A large report is dozens of sequential chunk round
+   * trips under one deadline, so a budget much below the production 10 s fails a loaded host
+   * that is still acknowledging every chunk.
+   */
+  retryMs = 10_000,
 ) {
   const expected: ExpectedCase[] = Array.from({ length: 3 }, (_, index) => ({
     file: "original.test.ts",
@@ -58,7 +68,7 @@ async function fixture(
         bodies.push(String(init.body));
         return delivery(await fetch(`http://127.0.0.1:${address.port}${url}`, init), init);
       },
-      500,
+      retryMs,
       { token: document.token, role: document.kind },
     );
     const active = reporter;
@@ -188,6 +198,8 @@ test("malformed intermediate ACKs fail closed and reject queued later real event
       await response.arrayBuffer();
       return Response.json({ ackedThrough: 99 });
     },
+    () => {},
+    refusedBudgetMs,
   );
 });
 
@@ -237,39 +249,46 @@ test("retirement waits for the complete large event ACK and rejects requests aft
 });
 
 test("HTTP chunk sequence failure cancels collection instead of accepting a later event", () =>
-  fixture(async ({ collector, reporter, document, send }) => {
-    await send({ kind: "task-started", id: "0" });
-    const identity = {
-      run: collector.run,
-      doc: reporter.observation.doc,
-      seq: 3,
-      token: document.token,
-    };
-    const encoded = JSON.stringify({
-      ...identity,
-      kind: "event",
-      event: { kind: "case-settled", updates: [settled("0", [largeAssertion()])] },
-    });
-    const bytes = new TextEncoder().encode(encoded).byteLength;
-    const first = await reporter.post("/report", {
-      method: "POST",
-      body: reportChunk(encoded, identity, bytes, 0),
-    });
-    expect(await first.json()).toEqual({ ackedThrough: 2, offset: reportChunkLength });
-    const gap = await reporter.post("/report", {
-      method: "POST",
-      body: reportChunk(encoded, identity, bytes, 2 * reportChunkLength),
-    });
-    expect(gap.status).toBe(409);
-    await gap.arrayBuffer();
-    expect(collector.failures.some((failure) => failure.detail.includes("offset gap"))).toBe(true);
-    await expect(send({ kind: "task-started", id: "1" })).rejects.toThrow();
-    expect(reporter.observation.pending).toBe(0);
-    expect(reporter.observation.ackedThrough).toBe(2);
-    expect(collector.cases[0]?.outcome).toBeNull();
-    expect(collector.cases[1]?.started).toBe(false);
-    expect(document.messages).toHaveLength(3);
-  }));
+  fixture(
+    async ({ collector, reporter, document, send }) => {
+      await send({ kind: "task-started", id: "0" });
+      const identity = {
+        run: collector.run,
+        doc: reporter.observation.doc,
+        seq: 3,
+        token: document.token,
+      };
+      const encoded = JSON.stringify({
+        ...identity,
+        kind: "event",
+        event: { kind: "case-settled", updates: [settled("0", [largeAssertion()])] },
+      });
+      const bytes = new TextEncoder().encode(encoded).byteLength;
+      const first = await reporter.post("/report", {
+        method: "POST",
+        body: reportChunk(encoded, identity, bytes, 0),
+      });
+      expect(await first.json()).toEqual({ ackedThrough: 2, offset: reportChunkLength });
+      const gap = await reporter.post("/report", {
+        method: "POST",
+        body: reportChunk(encoded, identity, bytes, 2 * reportChunkLength),
+      });
+      expect(gap.status).toBe(409);
+      await gap.arrayBuffer();
+      expect(collector.failures.some((failure) => failure.detail.includes("offset gap"))).toBe(
+        true,
+      );
+      await expect(send({ kind: "task-started", id: "1" })).rejects.toThrow();
+      expect(reporter.observation.pending).toBe(0);
+      expect(reporter.observation.ackedThrough).toBe(2);
+      expect(collector.cases[0]?.outcome).toBeNull();
+      expect(collector.cases[1]?.started).toBe(false);
+      expect(document.messages).toHaveLength(3);
+    },
+    undefined,
+    undefined,
+    refusedBudgetMs,
+  ));
 
 test("collector response observation sees the complete source event, never transport chunks", () =>
   fixture(async ({ collector, reporter, document, send }) => {
