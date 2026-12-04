@@ -107,8 +107,12 @@ export function encodeRootRecord(record: RootRecord): Uint8Array {
   return page;
 }
 
-/** Decode and verify a 4 KiB root record against the superblock's PhysicalRef. */
-export function decodeRootRecord(page: Uint8Array, expected: PhysicalRef): RootRecord {
+/**
+ * Verify the parts of a root record every format keeps: its 4 KiB length, its checksum against
+ * the page and the superblock's reference, and a positive incarnation matching the reference.
+ * Runs before format support is decided, so a damaged root never reads as a newer format.
+ */
+export function verifyRootEnvelope(page: Uint8Array, expected: PhysicalRef): void {
   if (page.byteLength !== BLOCK_SIZE) {
     throw new CorruptDiskError("CORRUPT_DISK", "Root record page is not 4 KiB");
   }
@@ -118,25 +122,34 @@ export function decodeRootRecord(page: Uint8Array, expected: PhysicalRef): RootR
   if (storedCrc !== actualCrc || actualCrc !== expected.crc >>> 0) {
     throw new CorruptDiskError("CORRUPT_DISK", "Root record CRC mismatch");
   }
-  if (view.getUint32(0, true) !== ROOT_RECORD_MAGIC) {
-    throw new CorruptDiskError("CORRUPT_DISK", "Invalid root record magic");
-  }
-  // The magic, CRC, version and incarnation form the envelope every root record version keeps.
-  const incarnation = view.getBigUint64(8, true);
   // Root allocations start at a positive incarnation.
+  const incarnation = view.getBigUint64(8, true);
   if (incarnation === 0n || expected.incarnation === 0n) {
     throw new CorruptDiskError("CORRUPT_DISK", "Root record incarnation is zero");
   }
   if (incarnation !== expected.incarnation) {
     throw new CorruptDiskError("CORRUPT_DISK", "Root record incarnation mismatch");
   }
+}
+
+/**
+ * Decode and verify a 4 KiB version 1 root record against the superblock's PhysicalRef. Only a
+ * supported superblock leads here, so any other root record version is damage.
+ */
+export function decodeRootRecord(page: Uint8Array, expected: PhysicalRef): RootRecord {
+  verifyRootEnvelope(page, expected);
+  const view = new DataView(page.buffer, page.byteOffset, page.byteLength);
+  if (view.getUint32(0, true) !== ROOT_RECORD_MAGIC) {
+    throw new CorruptDiskError("CORRUPT_DISK", "Invalid root record magic");
+  }
   const version = view.getUint32(4, true);
-  if (version === 0) {
-    throw new CorruptDiskError("CORRUPT_DISK", "Root record version 0 is reserved");
-  }
   if (version !== ROOT_RECORD_VERSION) {
-    throw new CorruptDiskError("UNSUPPORTED_FORMAT", `Unsupported root record version ${version}`);
+    throw new CorruptDiskError(
+      "CORRUPT_DISK",
+      `Root record version ${version} under a version ${ROOT_RECORD_VERSION} superblock`,
+    );
   }
+  const incarnation = expected.incarnation;
 
   let pos = 64;
   const inodes = readRef(view, pos);

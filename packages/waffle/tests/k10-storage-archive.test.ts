@@ -141,12 +141,33 @@ describe("IndexedDB control schema reaches the page as UNSUPPORTED_FORMAT only w
     });
   });
 
-  test("a new volume starts at epoch 1 and the last safe epoch cannot advance", () => {
+  test("only an absent key starts a new volume, and the last safe epoch cannot advance", () => {
     expect(nextOwnerEpoch(undefined)).toBe(1);
-    expect(nextOwnerEpoch({ schema: 1, epoch: 41 })).toBe(42);
-    expect(() => nextOwnerEpoch({ schema: 1, epoch: Number.MAX_SAFE_INTEGER })).toThrow(
+    expect(nextOwnerEpoch({ value: { schema: 1, epoch: 41 } })).toBe(42);
+    expect(() => nextOwnerEpoch({ value: { schema: 1, epoch: Number.MAX_SAFE_INTEGER } })).toThrow(
       "IndexedDB adapter ownership epoch is exhausted",
     );
+  });
+
+  test("a stored undefined control value is a corrupt disk (EIO), never a new volume", () => {
+    expect(controlReply(undefined)).toEqual({
+      id: 1,
+      ok: false,
+      errno: Errno.EIO,
+      message: "IndexedDB adapter control record is malformed",
+    });
+    expect(() => nextOwnerEpoch({ value: undefined })).toThrow(
+      "IndexedDB adapter control record is malformed",
+    );
+  });
+
+  test("an exhausted epoch is a corrupt disk (EIO) even under a future schema", () => {
+    expect(controlReply({ schema: 2, epoch: Number.MAX_SAFE_INTEGER })).toEqual({
+      id: 1,
+      ok: false,
+      errno: Errno.EIO,
+      message: "IndexedDB adapter ownership epoch is exhausted",
+    });
   });
 
   test("the current schema decodes", () => {

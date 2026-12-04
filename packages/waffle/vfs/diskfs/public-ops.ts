@@ -43,7 +43,12 @@ import {
   encodeFileBlockPrefix,
   encodeU64Key,
 } from "./keys.js";
-import { createEmptyRoots, decodeRootRecord, type RootRecord } from "./root-record.js";
+import {
+  createEmptyRoots,
+  decodeRootRecord,
+  verifyRootEnvelope,
+  type RootRecord,
+} from "./root-record.js";
 import {
   cleanupFileStage,
   encodeOpIdKey,
@@ -163,6 +168,10 @@ export async function bootstrapDiskfsVolume(
   const selection = selectSuperblock(slot0, slot1, options.expectedUuid);
   const { envelope, activeSlot, forcedReadOnly } = selection;
   if (envelope.lifecycle !== LifecycleState.ACTIVE) {
+    // A newer format's volume is never reported as one this build may finish deleting.
+    if (selection.unsupported) {
+      throw new CorruptDiskError("UNSUPPORTED_FORMAT", selection.unsupported);
+    }
     throw new CorruptDiskError("DELETED_WORKSPACE", "Volume is deleting or deleted");
   }
   const effectiveReadOnly = Boolean(disk.readOnly || options.readOnly || forcedReadOnly);
@@ -172,6 +181,11 @@ export async function bootstrapDiskfsVolume(
   } catch (err) {
     if (err instanceof CorruptDiskError) throw err;
     throw new CorruptDiskError("CORRUPT_DISK", `Missing root record block: ${String(err)}`);
+  }
+  verifyRootEnvelope(rootPage, envelope.rootRef);
+  // Only a volume whose superblocks and root envelope verify may read as a newer format.
+  if (selection.unsupported) {
+    throw new CorruptDiskError("UNSUPPORTED_FORMAT", selection.unsupported);
   }
   const rootRecord = decodeRootRecord(rootPage, envelope.rootRef);
   if (rootRecord.highWaterMark !== envelope.highWaterMark) {

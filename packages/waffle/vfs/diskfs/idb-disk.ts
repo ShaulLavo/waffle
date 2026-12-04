@@ -5,6 +5,7 @@ import {
   BLOCKS_PER_EXTENT,
   CorruptDiskError,
   decodeSuperblockSlot,
+  isAllZeroBytes,
   type BlockAddress,
 } from "./format.js";
 import { acquireWorkspaceLock } from "./workspace-lock.js";
@@ -28,8 +29,9 @@ function describeField(value: unknown): string {
 
 /**
  * Validates the stored ownership-epoch control record. Only a record whose every stable field is
- * well formed and whose schema is newer than this build is UNSUPPORTED_FORMAT; anything malformed
- * is CORRUPT_DISK, so damage is never reported as a format the caller may discard.
+ * well formed, whose epoch can still advance, and whose schema is newer than this build is
+ * UNSUPPORTED_FORMAT; anything else is CORRUPT_DISK, so damage is never reported as a format the
+ * caller may discard.
  */
 export function decodeEpochControl(raw: unknown): EpochControlRecord {
   if (!isPlainRecord(raw)) {
@@ -48,6 +50,9 @@ export function decodeEpochControl(raw: unknown): EpochControlRecord {
       "CORRUPT_DISK",
       `Malformed IndexedDB adapter ownership epoch: ${describeField(epoch)}`,
     );
+  }
+  if ((epoch as number) >= Number.MAX_SAFE_INTEGER) {
+    throw new CorruptDiskError("CORRUPT_DISK", "IndexedDB adapter ownership epoch is exhausted");
   }
   if (schema !== ADAPTER_SCHEMA_V1) {
     throw new CorruptDiskError(
@@ -70,35 +75,36 @@ function ownField(record: object, key: keyof EpochControlRecord): unknown {
   return Object.hasOwn(record, key) ? (record as Record<string, unknown>)[key] : undefined;
 }
 
+/** The stored control record, or undefined when the key is absent (a new volume). */
+interface StoredControl {
+  readonly value: unknown;
+}
+
 /**
- * The epoch the next owner records over `raw`, the stored control record or undefined for a new
- * volume. Every reader of the control record goes through here, so validation, classification
- * and the overflow guard stay in one place.
+ * The epoch the next owner records over `stored`. Only an absent key starts a new volume; any
+ * stored value, `undefined` included, must decode. Every reader of the control record goes
+ * through here, so validation and classification stay in one place.
  */
-export function nextOwnerEpoch(raw: unknown): number {
-  const previous = raw === undefined ? 0 : decodeEpochControl(raw).epoch;
-  const next = previous + 1;
-  if (!Number.isSafeInteger(next)) {
-    throw new CorruptDiskError("CORRUPT_DISK", "IndexedDB adapter ownership epoch is exhausted");
-  }
-  return next;
+export function nextOwnerEpoch(stored: StoredControl | undefined): number {
+  if (!stored) return 1;
+  return decodeEpochControl(stored.value).epoch + 1;
 }
 
 /** Fence the ownership epoch from the stored control record, or abort the transaction. */
 function advanceOwnerEpoch(
   store: IDBObjectStore,
-  raw: unknown,
+  stored: StoredControl | undefined,
   create: boolean,
   setResult: (epoch: number) => void,
   abortWith: (err: Error) => void,
 ): void {
-  if (raw === undefined && !create) {
+  if (!stored && !create) {
     abortWith(new VfsErrnoError(Errno.ENOENT, "IndexedDB workspace does not exist"));
     return;
   }
   let nextEpoch: number;
   try {
-    nextEpoch = nextOwnerEpoch(raw);
+    nextEpoch = nextOwnerEpoch(stored);
   } catch (error) {
     abortWith(error as Error);
     return;
@@ -108,6 +114,24 @@ function advanceOwnerEpoch(
     "epoch",
   ]);
   setResult(nextEpoch);
+}
+
+/**
+ * Copy a stored meta record into a 4 KiB slot buffer. An absent record reads as an empty slot;
+ * any other value that is not exactly one CRC-checkable 4 KiB slot reads as an all-ones slot,
+ * which never passes the superblock CRC, so a padded or truncated record is never trusted.
+ */
+export function copyMetaSlot(stored: unknown, into: Uint8Array): void {
+  if (stored === undefined) {
+    into.fill(0);
+    return;
+  }
+  const bytes = toBytesOrUndefined(stored);
+  if (!bytes || bytes.byteLength !== BLOCK_SIZE || isAllZeroBytes(bytes)) {
+    into.fill(0xff);
+    return;
+  }
+  into.set(bytes);
 }
 
 function abortReason(signal: AbortSignal, fallback: string): Error {
@@ -469,22 +493,11 @@ export class IndexedDbExtentDisk implements ExtentDisk {
     if (into.byteLength !== BLOCK_SIZE) {
       throw new VfsErrnoError(Errno.EINVAL, "Meta buffer must be 4 KiB");
     }
-    const val = await runTx<Uint8Array | ArrayBuffer | undefined>(
-      this.db,
-      "readonly",
-      undefined,
-      (store, setResult) => {
-        const req = store.get(["meta", slot]);
-        req.onsuccess = () => setResult(req.result as Uint8Array | ArrayBuffer | undefined);
-      },
-    );
-    if (!val) {
-      into.fill(0);
-      return;
-    }
-    const bytes = val instanceof Uint8Array ? val : new Uint8Array(val);
-    into.fill(0);
-    into.set(bytes.subarray(0, Math.min(BLOCK_SIZE, bytes.byteLength)), 0);
+    const stored = await runTx<unknown>(this.db, "readonly", undefined, (store, setResult) => {
+      const req = store.get(["meta", slot]);
+      req.onsuccess = () => setResult(req.result as unknown);
+    });
+    copyMetaSlot(stored, into);
   }
 
   async publishRoot(
@@ -583,9 +596,13 @@ function fenceOwnerEpoch(db: IDBDatabase, create: boolean, signal?: AbortSignal)
     "readwrite",
     "strict",
     (store, setResult, abortWith) => {
-      const req = store.get(["ctrl", "epoch"]);
-      req.onsuccess = () =>
-        advanceOwnerEpoch(store, req.result as unknown, create, setResult, abortWith);
+      // `getAll` tells an absent key ([]) from a stored `undefined` ([undefined]); `get` cannot.
+      const req = store.getAll(["ctrl", "epoch"]);
+      req.onsuccess = () => {
+        const rows = req.result as unknown[];
+        const stored = rows.length > 0 ? { value: rows[0] } : undefined;
+        advanceOwnerEpoch(store, stored, create, setResult, abortWith);
+      };
     },
     signal,
   );

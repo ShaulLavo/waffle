@@ -1,12 +1,8 @@
 import { SharedFilesystem } from "../browser/shared-fs.js";
 import type { ExtentDisk } from "../vfs/diskfs/disk.js";
-import {
-  EXTENT_SIZE,
-  FORMAT_MAJOR_V1,
-  LifecycleState,
-  SUPERBLOCK_HEADER_LENGTH,
-  encodeSuperblockSlot,
-} from "../vfs/diskfs/format.js";
+import { crc32 } from "../vfs/diskfs/crc32.js";
+import { DiskfsDriver } from "../vfs/diskfs/engine.js";
+import { FORMAT_MAJOR_V1, selectSuperblock } from "../vfs/diskfs/format.js";
 import { IndexedDbExtentDisk } from "../vfs/diskfs/idb-disk.js";
 import { OpfsExtentDisk } from "../vfs/diskfs/opfs-disk.js";
 import { workspaceDatabaseName } from "../vfs/diskfs/workspace-database.js";
@@ -94,36 +90,14 @@ interface WorkspaceFixture {
 
 const FUTURE_FORMAT = FORMAT_MAJOR_V1 + 1;
 
-async function publishSuperblock(disk: ExtentDisk, majorVersion: number): Promise<void> {
-  try {
-    const slot = encodeSuperblockSlot({
-      majorVersion,
-      headerLength: SUPERBLOCK_HEADER_LENGTH,
-      uuid: crypto.getRandomValues(new Uint8Array(16)),
-      commitSequence: 1n,
-      rootRef: { pbn: 1n, incarnation: 1n, crc: 0 },
-      blockSize: BLOCK_SIZE,
-      extentSize: EXTENT_SIZE,
-      compatFeatures: 0,
-      highWaterMark: 2n,
-      roCompatFeatures: 0,
-      incompatFeatures: 0,
-      lifecycle: LifecycleState.ACTIVE,
-    });
-    await disk.publishRoot(0n, 0, slot);
-  } finally {
-    await disk.close();
-  }
-}
-
-/** Publish a CRC-valid superblock that names `majorVersion` over the fixture's volume. */
-async function seedSuperblock(fixture: WorkspaceFixture, majorVersion: number): Promise<void> {
+/** Open the fixture's volume through its backend's disk adapter and hand it to `use`. */
+async function withFixtureDisk(
+  fixture: WorkspaceFixture,
+  use: (disk: ExtentDisk) => Promise<void>,
+): Promise<void> {
   const { backend, workspace, filesystemWorkerURL } = fixture;
   if (backend === "indexeddb") {
-    await publishSuperblock(
-      await IndexedDbExtentDisk.open({ workspaceId: workspace }),
-      majorVersion,
-    );
+    await use(await IndexedDbExtentDisk.open({ workspaceId: workspace }));
     return;
   }
   const url = new URL(filesystemWorkerURL, location.href);
@@ -132,14 +106,45 @@ async function seedSuperblock(fixture: WorkspaceFixture, majorVersion: number): 
   const { port1, port2 } = new MessageChannel();
   try {
     worker.postMessage({ type: "attach-port", port: port2 }, [port2]);
-    const disk = await OpfsExtentDisk.open({ port: port1, dirName: workspace, incarnation: 1 });
-    await publishSuperblock(disk, majorVersion);
+    await use(await OpfsExtentDisk.open({ port: port1, dirName: workspace, incarnation: 1 }));
   } finally {
     port1.close();
     port2.close();
     worker.terminate();
   }
 }
+
+/**
+ * Format a real version 1 volume, then publish a newer copy of its active superblock with `edit`
+ * applied and the slot CRC recomputed. The root record and every other v1 structure stay intact.
+ */
+async function seedSuperblock(
+  fixture: WorkspaceFixture,
+  edit: (view: DataView) => void,
+): Promise<void> {
+  await withFixtureDisk(fixture, async (disk) => {
+    await (await DiskfsDriver.open(disk, { formatIfEmpty: true })).release();
+  });
+  await withFixtureDisk(fixture, async (disk) => {
+    try {
+      const slots = [new Uint8Array(BLOCK_SIZE), new Uint8Array(BLOCK_SIZE)] as const;
+      await disk.readMeta(0, slots[0]);
+      await disk.readMeta(1, slots[1]);
+      const { activeSlot, envelope } = selectSuperblock(slots[0], slots[1]);
+      const slot = new Uint8Array(slots[activeSlot]);
+      const view = new DataView(slot.buffer);
+      view.setBigUint64(32, envelope.commitSequence + 1n, true);
+      edit(view);
+      view.setUint32(BLOCK_SIZE - 4, 0, true);
+      view.setUint32(BLOCK_SIZE - 4, crc32(slot, 0, BLOCK_SIZE), true);
+      await disk.publishRoot(envelope.commitSequence, activeSlot === 0 ? 1 : 0, slot);
+    } finally {
+      await disk.close();
+    }
+  });
+}
+
+const majorVersion = (major: number) => (view: DataView) => view.setUint32(8, major, true);
 
 function idbRequest<T>(request: IDBRequest<T>): Promise<T> {
   return new Promise<T>((resolve, reject) => {
@@ -480,7 +485,7 @@ const workspaceCases: readonly WorkspaceCase[] = [
     workspaces: 1,
     async run(_open, _measure, fixture) {
       const disk = fixture(0);
-      await seedSuperblock(disk, FUTURE_FORMAT);
+      await seedSuperblock(disk, majorVersion(FUTURE_FORMAT));
       await expectStartupError(
         disk,
         expectUnsupported(`Unsupported diskfs major version: ${FUTURE_FORMAT}`),
@@ -492,11 +497,67 @@ const workspaceCases: readonly WorkspaceCase[] = [
     workspaces: 1,
     async run(_open, _measure, fixture) {
       const disk = fixture(0);
-      await seedSuperblock(disk, 0);
+      await seedSuperblock(disk, majorVersion(0));
       await expectStartupError(disk, expectCorrupt("Superblock major version 0 is reserved"));
     },
   },
+  {
+    label: "reports a future diskfs format with a damaged v1 invariant as an I/O error",
+    workspaces: 1,
+    async run(_open, _measure, fixture) {
+      const disk = fixture(0);
+      await seedSuperblock(disk, (view) => {
+        majorVersion(FUTURE_FORMAT)(view);
+        view.setUint32(12, 128, true);
+        view.setUint8(100, 1);
+      });
+      await expectStartupError(disk, expectCorrupt("Superblock header length is 128, not 96"));
+    },
+  },
+  {
+    label: "treats a future diskfs meta record of the wrong length as torn, never as a format",
+    workspaces: 1,
+    backends: ["indexeddb"],
+    async run(open, _measure, fixture) {
+      const disk = fixture(0);
+      await seedSuperblock(disk, majorVersion(FUTURE_FORMAT));
+      // Lengthen the newer slot's record by one byte: its first 4 KiB still checksum.
+      await withDiskStore(disk.workspace, "readwrite", async (store) => {
+        for (const slot of [0, 1]) {
+          const stored = (await idbRequest(store.get(["meta", slot]))) as Uint8Array;
+          const view = new DataView(stored.buffer, stored.byteOffset, stored.byteLength);
+          if (view.getUint32(8, true) !== FUTURE_FORMAT) continue;
+          await idbRequest(store.put(Uint8Array.from([...stored, 0]), ["meta", slot]));
+        }
+      });
+      // The torn newer slot falls back to the intact version 1 slot.
+      const filesystem = await open(0);
+      try {
+        check((await filesystem.stat("/"))?.kind === "dir", "The v1 root did not mount");
+      } finally {
+        await filesystem.dispose();
+      }
+    },
+  },
   ...controlRecordCases(),
+  {
+    label: "reports a stored undefined control record as an I/O error and leaves it in place",
+    workspaces: 1,
+    backends: ["indexeddb"],
+    async run(_open, _measure, fixture) {
+      const disk = fixture(0);
+      await seedControlRecord(disk.workspace, undefined);
+      await expectStartupError(
+        disk,
+        expectCorrupt("IndexedDB adapter control record is malformed"),
+      );
+      const present = await withDiskStore(disk.workspace, "readonly", (store) =>
+        idbRequest(store.count(["ctrl", "epoch"])),
+      );
+      const stored = await readControlRecord(disk.workspace);
+      check(present === 1 && stored === undefined, "The refused open rewrote the control record");
+    },
+  },
   {
     label: "refuses to advance an exhausted ownership epoch and leaves the record as it was",
     workspaces: 1,
