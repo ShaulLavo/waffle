@@ -212,8 +212,10 @@ class Command {
       if (!adopted) {
         this.runtime.filesystem.revoke(filesystem);
         this.runtime.filesystem.reap(filesystem);
+        throw error;
       }
-      if (!adopted || !leader) throw error;
+      // The adopted root holds registrations, so a failure before or after the leader still
+      // stops, joins and retires it; the command reports the failure once that has settled.
       this.failIO(error);
     } finally {
       try {
