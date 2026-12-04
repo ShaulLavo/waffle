@@ -84,6 +84,8 @@ function realWorker(options: SharedFilesystemOptions = {}): SharedFilesystem {
 
 type FakeWorker = KernelWorkerFake & {
   onerror: ((event: ErrorEvent) => void) | null;
+  postMessage(message: KernelWorkerRequest): void;
+  terminate(): void;
 };
 
 function inRealm(options: SharedFilesystemOptions = {}) {
