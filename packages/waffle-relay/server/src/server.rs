@@ -194,7 +194,14 @@ where
         diagnostics: diagnostics_address.map(Endpoint::from),
         webtransport: quic.as_ref().map(|listener| listener.address.into()),
     });
-    logger.emit(Event::Budget(budget(&relay.policy, quic.is_some())));
+    let session_idle_timeout_ms = config
+        .webtransport
+        .as_ref()
+        .map(|config| config.session_idle_timeout_ms);
+    logger.emit(Event::Budget(budget(
+        &relay.policy,
+        session_idle_timeout_ms,
+    )));
     let quic = quic.map(|listener| listener.start(&relay, logger));
     if let Some(minted) = &config.dev_token {
         eprintln!(
@@ -269,7 +276,8 @@ const SHUTDOWN_CODE: u32 = 4;
 ///   handshake and CONNECT request, the connection receive window (which also bounds what streams
 ///   opened before authentication can hold), the send window and both datagram buffers. A
 ///   WebTransport stream adds its fixed read buffer.
-pub fn budget(policy: &Policy, webtransport: bool) -> Budget {
+pub fn budget(policy: &Policy, session_idle_timeout_ms: Option<u32>) -> Budget {
+    let webtransport = session_idle_timeout_ms.is_some();
     let window = policy.limits.window_bytes;
     let streams = u64::from(policy.limits.max_connections);
     let leases = streams + (SPARE_LEASES + DIAGNOSTICS_LEASES) as u64;
@@ -305,6 +313,7 @@ pub fn budget(policy: &Policy, webtransport: bool) -> Budget {
         log_event_bytes: LOG_EVENT_BYTES,
         quic_leases,
         quic_lease_bytes,
+        session_idle_timeout_ms,
         total_bytes: leases * pre_auth_bytes
             + streams * stream_bytes
             + dns_lookups * DNS_LOOKUP_BYTES
@@ -500,7 +509,8 @@ mod tests {
     #[test]
     fn budget_sums_every_phase() {
         let policy = Policy::new(&[7; 32], vec![], None, Limits::default(), vec![]).unwrap();
-        let budget = budget(&policy, true);
+        let budget = budget(&policy, Some(2000));
+        assert_eq!(budget.session_idle_timeout_ms, Some(2000));
         assert_eq!(budget.leases, 64 + 12);
         assert_eq!(budget.dns_lookups, 128);
         assert_eq!(budget.quic_leases, 72);
@@ -512,7 +522,7 @@ mod tests {
                 + budget.log_events * budget.log_event_bytes
                 + budget.quic_leases * budget.quic_lease_bytes
         );
-        assert_eq!(super::budget(&policy, false).quic_leases, 0);
+        assert_eq!(super::budget(&policy, None).quic_leases, 0);
     }
 
     /// An open burst larger than the standard library's backlog of 128 connects without anyone
