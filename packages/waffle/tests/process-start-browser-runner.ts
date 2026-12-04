@@ -62,6 +62,7 @@ await runIsolatedPages({
     "/tests.js": "process-start-browser.ts",
     "/worker.js": "fixtures/process-start-worker.ts",
     "/fs-worker.js": "../browser/fs-worker.ts",
+    "/notification-worker.js": "../browser/notification-worker.ts",
   },
   route(path, headers) {
     if (path === "/release-held") {
@@ -79,6 +80,7 @@ await runIsolatedPages({
     const report = await page.evaluate(async () => {
       const path = "/tests.js";
       const fixture: typeof import("./process-start-browser.js") = await import(path);
+      await fixture.hostTransportUsesNativeChannels();
       return fixture.processStarts();
     });
     const engine = page.context().browser()?.browserType().name();

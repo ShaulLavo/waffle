@@ -52,6 +52,14 @@ function rejection(promise: Promise<unknown>): Promise<unknown> {
   );
 }
 
+function mountListOutcome(fs: SharedFilesystem): unknown {
+  try {
+    return fs.mounts.list();
+  } catch (error) {
+    return error;
+  }
+}
+
 function realWorker(options: SharedFilesystemOptions = {}): SharedFilesystem {
   const fs = new SharedFilesystem({
     storage: "memory",
@@ -591,7 +599,7 @@ test("P2 #2: host paths resolve `..` after following symlinks", async () => {
 
 // Sol Round 2.
 
-/** Fake IndexedDB, Web Locks and BroadcastChannel for this test, shared by the kernel realm. */
+/** Fake storage and observe the kernel's takeover channels in this realm. */
 function withBrowserStorage() {
   const storage = installFakeBrowserStorage();
   cleanup.push(() => storage.restore());
@@ -647,6 +655,302 @@ test("R2 P1 #1: a visible write survives an immediate unmount", async () => {
   await runtime.mounts.mount(diskMount(workspace, "/again"));
   expect(await runtime.filesystem.readText("/again/file")).toBe("kept");
 });
+
+test("a disk close failure rejects unmount and clears the page mount table", async () => {
+  withBrowserStorage();
+  const workspace = await issuedWorkspace("unmount-close-fails");
+  const spec = diskMount(workspace, "/mnt");
+  const { fs, mounted } = await workspaceFilesystem([{ at: "/", type: "tmpfs" }, spec]);
+  const mount = fs.mounts.list().find(({ volume }) => volume === `diskfs:${workspace}`)!;
+  await fs.writeFile("/mnt/kept.txt", "kept");
+
+  const disk = mounted[0]!;
+  mounted[0] = {
+    ...disk,
+    closeDisk: async () => {
+      await disk.closeDisk();
+      throw new VfsErrnoError(Errno.EIO, "disk close failed");
+    },
+  };
+
+  const failed = await rejection(fs.mounts.unmount(mount.id));
+  expect(failed).toMatchObject({ errno: Errno.EIO, message: "disk close failed" });
+  expect(fs.mounts.list()).not.toContainEqual(mount);
+
+  const reopened = await fs.mounts.mount(spec);
+  expect(reopened.id).not.toBe(mount.id);
+  expect(await fs.readText("/mnt/kept.txt")).toBe("kept");
+});
+
+test("a busy unmount keeps the mount in the page table", async () => {
+  const fs = realWorker();
+  const mount = await fs.mounts.mount({ at: "/mnt", type: "tmpfs", createMountPoint: true });
+  const root = await fs.root("/mnt");
+  try {
+    expect(await rejection(fs.mounts.unmount(mount.id))).toMatchObject({ errno: Errno.EBUSY });
+    expect(fs.mounts.list()).toContainEqual(mount);
+  } finally {
+    await root.close();
+  }
+});
+
+test("a replacement mounted while the removed disk closes survives the refresh", async () => {
+  withBrowserStorage();
+  const workspace = await issuedWorkspace("unmount-replaced");
+  const spec = diskMount(workspace, "/mnt");
+  const { fs, mounted } = await workspaceFilesystem([{ at: "/", type: "tmpfs" }, spec]);
+  const mount = fs.mounts.list().find(({ volume }) => volume === `diskfs:${workspace}`)!;
+  const closing = gate();
+  const reportFailure = gate();
+  const disk = mounted[0]!;
+  mounted[0] = {
+    ...disk,
+    closeDisk: async () => {
+      await disk.closeDisk();
+      closing.open();
+      await reportFailure.promise;
+      throw new VfsErrnoError(Errno.EIO, "old disk close failed");
+    },
+  };
+
+  const removing = rejection(fs.mounts.unmount(mount.id));
+  try {
+    await closing.promise;
+    const replacement = await fs.mounts.mount(spec);
+    reportFailure.open();
+    expect(await removing).toMatchObject({ errno: Errno.EIO, message: "old disk close failed" });
+    expect(fs.mounts.list()).toContainEqual(replacement);
+    expect(fs.mounts.list()).not.toContainEqual(mount);
+  } finally {
+    reportFailure.open();
+    await removing;
+  }
+});
+
+test("reported worker death rejects a pending unmount and invalidates the mount table", async () => {
+  withBrowserStorage();
+  const workspace = await issuedWorkspace("unmount-worker-died");
+  const spec = diskMount(workspace, "/mnt");
+  const { fs, fake, mounted } = await workspaceFilesystem([{ at: "/", type: "tmpfs" }, spec]);
+  const snapshot = fs.mounts.list();
+  const mount = snapshot.find(({ volume }) => volume === `diskfs:${workspace}`)!;
+  const closing = gate();
+  const finishClose = gate();
+  const disk = mounted[0]!;
+  mounted[0] = {
+    ...disk,
+    closeDisk: async () => {
+      closing.open();
+      await finishClose.promise;
+      await disk.closeDisk();
+    },
+  };
+
+  const removing = rejection(fs.mounts.unmount(mount.id));
+  try {
+    await closing.promise;
+    fake.onerror?.({ message: "kernel worker stopped" } as ErrorEvent);
+    const lost = fs.host.failure;
+    expect(lost).toBeInstanceOf(VfsOwnerLostError);
+    expect(await removing).toBe(lost);
+    expect(mountListOutcome(fs)).toBe(lost);
+    expect(await rejection(fs.mounts.unmount(mount.id))).toBe(lost);
+  } finally {
+    finishClose.open();
+    await fake.kernel.dispose();
+  }
+});
+
+test("a refused unmount leaves the worker running until takeover finishes", async () => {
+  withBrowserStorage();
+  const workspaces = createBrowserWorkspacesApi();
+  const workspace = await issuedWorkspace("unmount-during-takeover");
+  const retiring = await issuedWorkspace("close-during-takeover");
+  let stopped = 0;
+  const { fs, fake, mounted } = await workspaceFilesystem(
+    [{ at: "/", type: "tmpfs" }, diskMount(workspace, "/mnt"), diskMount(retiring, "/old")],
+    {},
+    { onStop: () => stopped++ },
+  );
+  const mount = fs.mounts.list().find(({ volume }) => volume === `diskfs:${workspace}`)!;
+  const oldMount = fs.mounts.list().find(({ volume }) => volume === `diskfs:${retiring}`)!;
+  const closing = gate();
+  const reportFailure = gate();
+  const disk = mounted[1]!;
+  mounted[1] = {
+    ...disk,
+    closeDisk: async () => {
+      await disk.closeDisk();
+      closing.open();
+      await reportFailure.promise;
+      throw new VfsErrnoError(Errno.EIO, "old disk close failed");
+    },
+  };
+  const finishCommit = gate();
+  const driver = mounted[0]!.driver;
+  const sync = driver.sync.bind(driver);
+  driver.sync = async (through) => {
+    if (responderOf(fake.kernel).takenOver) await finishCommit.promise;
+    return sync(through);
+  };
+  const removing = rejection(fs.mounts.unmount(oldMount.id));
+  await closing.promise;
+  const takeover = workspaces.requestTakeover(workspace, { timeoutMs: 2_000 });
+  try {
+    await until(() => responderOf(fake.kernel).takenOver, "the takeover to begin");
+    fs.onOwnershipLost = () => {
+      throw new Error("unexpected early ownership loss");
+    };
+    expect(await rejection(fs.mounts.unmount(mount.id))).toMatchObject({
+      errno: Errno.EIO,
+      message: "Workspace was taken over",
+    });
+    expect(stopped).toBe(0);
+    reportFailure.open();
+    expect(await removing).toMatchObject({ errno: Errno.EIO, message: "old disk close failed" });
+    expect(fs.mounts.list()).not.toContainEqual(oldMount);
+    expect(stopped).toBe(0);
+  } finally {
+    delete fs.onOwnershipLost;
+    reportFailure.open();
+    finishCommit.open();
+    await takeover;
+  }
+  expect(await takeover).toMatchObject({ status: "released" });
+  expect(stopped).toBe(1);
+});
+
+test.each(["before", "after"] as const)(
+  "owner loss invalidates a delayed refresh delivered %s the notice",
+  async (order) => {
+    withBrowserStorage();
+    const workspaces = createBrowserWorkspacesApi();
+    const slow = await issuedWorkspace("slow-close");
+    const moving = await issuedWorkspace("moving-to-successor");
+    const retiring = await issuedWorkspace("failed-unmount");
+    let stopped = 0;
+    const { fs, fake, mounted } = await workspaceFilesystem(
+      [
+        { at: "/", type: "tmpfs" },
+        diskMount(slow, "/slow"),
+        diskMount(moving, "/moving"),
+        diskMount(retiring, "/retiring"),
+      ],
+      {},
+      { onStop: () => stopped++ },
+    );
+    const snapshot = fs.mounts.list();
+    const oldMount = snapshot.find(({ volume }) => volume === `diskfs:${retiring}`)!;
+    const closing = gate();
+    const reportFailure = gate();
+    const oldDisk = mounted[2]!;
+    mounted[2] = {
+      ...oldDisk,
+      closeDisk: async () => {
+        await oldDisk.closeDisk();
+        closing.open();
+        await reportFailure.promise;
+        throw new VfsErrnoError(Errno.EIO, "retiring disk close failed");
+      },
+    };
+    const slowClosing = gate();
+    const finishTakeover = gate();
+    const slowDisk = mounted[0]!;
+    mounted[0] = {
+      ...slowDisk,
+      closeDisk: async () => {
+        slowClosing.open();
+        await finishTakeover.promise;
+        await slowDisk.closeDisk();
+      },
+    };
+    const finishCommit = gate();
+    const movingDriver = mounted[1]!.driver;
+    const sync = movingDriver.sync.bind(movingDriver);
+    movingDriver.sync = async (through) => {
+      if (responderOf(fake.kernel).takenOver) await finishCommit.promise;
+      return sync(through);
+    };
+    const loss = gate();
+    fs.onOwnershipLost = loss.open;
+    const refreshPosted = gate();
+    let refreshId: number | undefined;
+    let heldReply: MessageEvent | undefined;
+    const handleRequest = fake.kernel.handleRequest.bind(fake.kernel);
+    fake.kernel.handleRequest = (req, ...rest) => {
+      if (req.type === "mountList") refreshId = req.id;
+      return handleRequest(req, ...rest);
+    };
+    const receive = fake.onmessage!;
+    const deliverRefresh = () => {
+      const reply = heldReply;
+      heldReply = undefined;
+      if (reply) receive(reply);
+    };
+    fake.onmessage = (event) => {
+      if (refreshId !== undefined && event.data.id === refreshId) {
+        heldReply = event;
+        refreshPosted.open();
+        return;
+      }
+      receive(event);
+    };
+
+    const removing = rejection(fs.mounts.unmount(oldMount.id));
+    let takeover: ReturnType<typeof workspaces.requestTakeover> | undefined;
+    try {
+      await Promise.race([
+        closing.promise,
+        removing.then((error) => {
+          throw error;
+        }),
+      ]);
+      takeover = workspaces.requestTakeover(moving, { timeoutMs: 2_000 });
+      await until(() => responderOf(fake.kernel).takenOver, "the takeover to begin");
+      reportFailure.open();
+      await refreshPosted.promise;
+      expect(heldReply?.data).toMatchObject({ ok: true });
+      finishCommit.open();
+      await slowClosing.promise;
+      const successor = inRealm().fs;
+      try {
+        const mountedBySuccessor = await successor.mounts.mount(diskMount(moving, "/moving"));
+        expect(mountedBySuccessor.volume).toBe(`diskfs:${moving}`);
+
+        if (order === "before") {
+          deliverRefresh();
+          await removing;
+          expect(fs.mounts.list()).not.toContainEqual(oldMount);
+        }
+        expect(stopped).toBe(0);
+      } finally {
+        await successor.dispose();
+      }
+      finishTakeover.open();
+      if (!(await settlesWithin(loss.promise)))
+        throw new Error("Timed out waiting for owner-loss notice");
+      const lost = fs.host.failure;
+      expect(lost).toBeInstanceOf(VfsOwnerLostError);
+      expect(mountListOutcome(fs)).toBe(lost);
+      if (order === "after") deliverRefresh();
+      expect(await removing).toMatchObject({
+        errno: Errno.EIO,
+        message: "retiring disk close failed",
+      });
+      expect(mountListOutcome(fs)).toBe(lost);
+      expect(Reflect.get(fs.host, "mountTable")).toEqual([]);
+    } finally {
+      fake.onmessage = receive;
+      deliverRefresh();
+      reportFailure.open();
+      finishCommit.open();
+      finishTakeover.open();
+      await takeover;
+    }
+    expect(await takeover).toMatchObject({ status: "released" });
+    expect(stopped).toBe(1);
+  },
+);
 
 test("R2 P1 #1: a detached disk serves open files until the last one closes", async () => {
   withBrowserStorage();

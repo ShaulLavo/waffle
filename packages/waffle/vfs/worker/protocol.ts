@@ -330,6 +330,8 @@ export type KernelWorkerResponse =
       readonly ok: false;
       readonly errno?: number;
       readonly code?: string;
+      /** The requested unmount removed a mount before reporting its error. */
+      readonly mountTableChanged?: true;
       readonly message: string;
     };
 
