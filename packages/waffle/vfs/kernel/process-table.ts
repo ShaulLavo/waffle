@@ -158,7 +158,7 @@ export class KernelProcessTable {
     this.assertPidAvailable(childPid);
     const table = parent.fds.cloneSelected(childPid, fds);
     const child = this.createProcess(
-      { pid: childPid, ppid: parentPid, caller: parent.caller },
+      { pid: childPid, ppid: parentPid, caller: parent.caller, ...this.membership(parent) },
       table,
     );
     child.staged = true;
@@ -182,9 +182,23 @@ export class KernelProcessTable {
       throw new VfsErrnoError(Errno.ESRCH, `No such process ${pid}`);
     }
     this.assertUnusedPid(pid);
-    const created = this.createProcess({ pid, ppid, caller });
+    const parent = this.processes.get(ppid);
+    const created = this.createProcess({ pid, ppid, caller, ...this.membership(parent) });
     created.staged = true;
     return created;
+  }
+
+  /**
+   * A spawned child joins its parent's process group and session, as a fork child does. The
+   * spawn linearized while the parent was a member, so an exited parent's record still names
+   * them; the terminal is whichever one the session holds now.
+   */
+  private membership(
+    parent: KernelProcessState | undefined,
+  ): Pick<CreateProcessOptions, "pgid" | "sid" | "cttyPtyId"> {
+    if (!parent) return {};
+    const cttyPtyId = parent.alive ? parent.cttyPtyId : this.sessionCtty.get(parent.sid);
+    return { pgid: parent.pgid, sid: parent.sid, cttyPtyId };
   }
 
   /** Make a live staged record visible. A record that already exited stays gone. */
