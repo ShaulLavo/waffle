@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import assert from "node:assert/strict";
 import { mock } from "bun:test";
 const { instantiate: original } = await import("../browser/net/network.buffer.js");
@@ -5,7 +6,7 @@ import type { BufferExports } from "../browser/net/network.buffer.js";
 
 let entries = 0,
   factories = 0;
-mock.module(new URL("../browser/net/network.buffer.js", import.meta.url).pathname, () => ({
+mock.module(fileURLToPath(new URL("../browser/net/network.buffer.js", import.meta.url)), () => ({
   instantiate(imports: Parameters<typeof original>[0]): BufferExports {
     factories++;
     return new Proxy(original(imports), {

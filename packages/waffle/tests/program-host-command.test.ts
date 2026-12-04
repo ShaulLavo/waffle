@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { createRuntime, type HostCommand, type Runtime } from "../index.js";
 import { defineProgramPackage } from "../programs/index.js";
@@ -612,7 +613,7 @@ test("SIGCHLD is ignored and disposal waits for both callbacks and preparation",
 
 test("failed physical I/O cleanup retains disposal debt and the page guard", async () => {
   const child = Bun.spawn(
-    [process.execPath, new URL("./program-host-command-debt.ts", import.meta.url).pathname],
+    [process.execPath, fileURLToPath(new URL("./program-host-command-debt.ts", import.meta.url))],
     { stdout: "pipe", stderr: "pipe" },
   );
   const [stdout, stderr, code] = await Promise.all([
@@ -627,7 +628,7 @@ test("failed physical I/O cleanup retains disposal debt and the page guard", asy
 
 test("the page entry keeps command execution and stdio in lazy import chunks", async () => {
   const built = await Bun.build({
-    entrypoints: [new URL("../runtime.ts", import.meta.url).pathname],
+    entrypoints: [fileURLToPath(new URL("../runtime.ts", import.meta.url))],
     target: "browser",
     format: "esm",
     splitting: true,

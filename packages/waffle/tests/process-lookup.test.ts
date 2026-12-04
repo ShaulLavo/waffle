@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import { afterEach, beforeAll, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { runInNewContext } from "node:vm";
@@ -10,7 +11,7 @@ type LoadHook = (view: BigInt64Array, index: number, value: bigint) => void;
 let bundle: string;
 const cleanups: (() => void)[] = [];
 const baseline = process.env.LOOKUP_BASELINE_REVISION;
-const root = new URL("../../../", import.meta.url).pathname;
+const root = fileURLToPath(new URL("../../../", import.meta.url));
 
 async function instrument({ path }: { path: string }) {
   const contents =
@@ -35,7 +36,7 @@ function setup(build: PluginBuilder) {
 
 beforeAll(async () => {
   const build = await Bun.build({
-    entrypoints: [new URL("./fixtures/process-lookup.ts", import.meta.url).pathname],
+    entrypoints: [fileURLToPath(new URL("./fixtures/process-lookup.ts", import.meta.url))],
     target: "browser",
     format: "cjs",
     plugins: [{ name: "lookup-construction-controls", setup }],

@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import { expect, test } from "bun:test";
 import { execFileSync, spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
@@ -18,7 +19,7 @@ for (const mode of ["default", "bounded", "unbounded"])
   test(`prepared package-root ${mode} startup uses one issuance authority and rejects foreign objects`, () => {
     const result = spawnSync(
       process.execPath,
-      [new URL("./fixtures/prepared-runtime-control.ts", import.meta.url).pathname, mode],
+      [fileURLToPath(new URL("./fixtures/prepared-runtime-control.ts", import.meta.url)), mode],
       { cwd: root, encoding: "utf8", timeout: 10000 },
     );
     expect(result.stderr).toBe("");
