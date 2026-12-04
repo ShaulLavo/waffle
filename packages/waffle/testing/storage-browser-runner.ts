@@ -19,6 +19,7 @@ import {
   NavigationDiagnostics,
   runStoragePage,
 } from "./storage-navigation-diagnostics.js";
+import { forwardBrowserLog } from "./webkit-diagnostics.js";
 
 function storageCases(listed: TestList) {
   return (["indexeddb", "opfs"] as const).flatMap((backend) =>
@@ -149,6 +150,16 @@ async function runBrowsers(names: readonly string[]): Promise<void> {
   const repeat = storageRepeat(process.env.STORAGE_TEST_REPEAT);
   const timeout = storageRunBudget(names.length || 1, process.env.STORAGE_TEST_FILTER, repeat);
   lifecycle = new BrowserRunnerLifecycle(timeout);
+  // Each case keeps the browser's native output and exit reports for its failure report. WebKit
+  // runs every case in its own browser process, whose crash output lands here.
+  const restoreBrowserLog = forwardBrowserLog((line) => activeDiagnostics?.browserLog(line));
+  try {
+    await runBrowsersLogged(names);
+  } finally {
+    restoreBrowserLog();
+  }
+}
+async function runBrowsersLogged(names: readonly string[]): Promise<void> {
   await withStorageTeardown(
     async () => {
       await lifecycle.init();

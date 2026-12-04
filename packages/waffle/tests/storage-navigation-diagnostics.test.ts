@@ -31,6 +31,29 @@ test("navigation capture stays bounded and labels construction without claiming 
   );
 });
 
+test("a case keeps the newest browser log bytes and reports them after its events", () => {
+  const diagnostics = new NavigationDiagnostics();
+  expect(diagnostics.report("webkit indexeddb: quiet case")).not.toContain("Browser log");
+  diagnostics.record("case start");
+  diagnostics.browserLog("pw:browser [pid=7][err] \x1b[33mFIRST\x1b[0m");
+  const payload = "x".repeat(1024);
+  for (let index = 0; index < 70; index++)
+    diagnostics.browserLog(`pw:browser [pid=7][err] ${payload}`);
+  diagnostics.browserLog("pw:browser [pid=7][err] WebProcess CRASHED");
+  diagnostics.browserLog("pw:browser [pid=7] <process did exit: exitCode=null, signal=SIGKILL>");
+
+  const report = diagnostics.report("webkit indexeddb: labelled case");
+
+  expect(report).not.toContain("FIRST");
+  expect(report).toMatch(/\n\d+ earlier browser log line\(s\) dropped\n/);
+  expect(report).toContain("[pid=7][err] WebProcess CRASHED");
+  expect(report).toContain("<process did exit: exitCode=null, signal=SIGKILL>");
+  expect(report).not.toContain("\x1b[");
+  expect(report.indexOf("case start")).toBeLessThan(report.indexOf("Browser log (pw:browser)"));
+  const kept = report.slice(report.indexOf("Browser log (pw:browser)"));
+  expect(Buffer.byteLength(kept)).toBeLessThan(66 * 1024);
+});
+
 function navigationFixture() {
   type NavigationPage = Parameters<typeof runStoragePage>[0]["page"];
   const page = {
@@ -223,7 +246,7 @@ test("a page that crashes under the case reports it before the listeners are rem
   expect(removedBeforeReport).toBe(0);
   const diagnostic = report.mock.calls[0]?.[0] ?? "";
   expect(diagnostic).toContain("case start");
-  expect(diagnostic).toContain("page crash");
+  expect(diagnostic).toMatch(/page crash \(host free memory \d+ of \d+ MiB\)/);
   expect(diagnostic.indexOf("case start")).toBeLessThan(diagnostic.indexOf("page crash"));
   expectListenersRemoved(fixture);
 });
