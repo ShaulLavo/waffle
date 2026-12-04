@@ -6,6 +6,7 @@ export const atomicsLoad = Atomics.load;
 export const atomicsStore = Atomics.store;
 export const atomicsCompareExchange = Atomics.compareExchange;
 export const atomicsAdd = Atomics.add;
+export const atomicsAnd = Atomics.and;
 export const atomicsExchange = Atomics.exchange;
 export const atomicsNotify = Atomics.notify;
 export const atomicsWait = Atomics.wait;
