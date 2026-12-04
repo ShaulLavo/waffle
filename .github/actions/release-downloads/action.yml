@@ -5,7 +5,7 @@ runs:
   steps:
     - shell: bash
       run: echo "CI_RELEASE_CACHE=$RUNNER_TEMP/github-release-assets" >> "$GITHUB_ENV"
-    - uses: actions/cache/restore@v4
+    - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
       with:
         path: ${{ runner.temp }}/github-release-assets
         key: release-assets-v2-${{ runner.os }}-${{ runner.arch }}-${{ github.job }}-restore

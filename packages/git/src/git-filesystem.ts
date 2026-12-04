@@ -3,16 +3,34 @@ import type { GitFilesystem, GitStat } from "./git-types";
 
 class GitFilesystemError extends Error {
   readonly code: string;
-  constructor(code: string, path: string) {
-    super(`${code}: ${path}`);
+  constructor(code: string, path: string, detail?: string) {
+    super(detail ? `${code}: ${path}: ${detail}` : `${code}: ${path}`);
     this.code = code;
   }
+}
+
+/** Waffle spells each byte that is not valid UTF-8 as one escape, U+DC80..U+DCFF. */
+const rawByte = /[\uDC80-\uDCFF]/u;
+const rawBytes = /[\uDC80-\uDCFF]/gu;
+
+/**
+ * isomorphic-git stores pathnames as UTF-8 text and would turn a raw byte into U+FFFD, staging
+ * the file under another name. Refuse such a name before Git sees it, and print each raw byte
+ * as `\xNN` so the message names the real file.
+ */
+function gitPath(path: string): string {
+  if (!rawByte.test(path)) return path;
+  const shown = path.replace(rawBytes, (escape) => {
+    const byte = escape.charCodeAt(0) - 0xdc00;
+    return `\\x${byte.toString(16).padStart(2, "0")}`;
+  });
+  throw new GitFilesystemError("EILSEQ", shown, "name is not valid UTF-8, so Git cannot store it");
 }
 
 /** Adapt only the caller's public Waffle filesystem capability, never its owner. */
 export function gitFilesystem(filesystem: Runtime["filesystem"]): GitFilesystem {
   const entry = async (path: string) => {
-    const found = await filesystem.lookup(path);
+    const found = await filesystem.lookup(gitPath(path));
     if (!found) throw new GitFilesystemError("ENOENT", path);
     if (found.kind === "symlink") throw new GitFilesystemError("ENOTSUP", path);
     return found;
@@ -50,7 +68,7 @@ export function gitFilesystem(filesystem: Runtime["filesystem"]): GitFilesystem 
         return format ? new TextDecoder().decode(bytes) : bytes;
       },
       async writeFile(path, data) {
-        const existing = await filesystem.lookup(path);
+        const existing = await filesystem.lookup(gitPath(path));
         if (existing && existing.kind !== "file") throw new GitFilesystemError("ENOTSUP", path);
         await directory(path.slice(0, path.lastIndexOf("/")) || "/");
         await filesystem.writeFile(path, data);
@@ -61,10 +79,14 @@ export function gitFilesystem(filesystem: Runtime["filesystem"]): GitFilesystem 
         await filesystem.remove(path);
       },
       async readdir(path) {
-        return Array.from((await directory(path)).children.keys());
+        const base = path.endsWith("/") ? path : `${path}/`;
+        return Array.from((await directory(path)).children.keys(), (name) => {
+          gitPath(`${base}${name}`);
+          return name;
+        });
       },
       async mkdir(path) {
-        if (await filesystem.lookup(path)) throw new GitFilesystemError("EEXIST", path);
+        if (await filesystem.lookup(gitPath(path))) throw new GitFilesystemError("EEXIST", path);
         await directory(path.slice(0, path.lastIndexOf("/")) || "/");
         await filesystem.mkdirp(path);
       },

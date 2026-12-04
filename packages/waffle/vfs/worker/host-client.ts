@@ -20,16 +20,17 @@ import type {
 import {
   UnsupportedFormatError,
   type AdmittedGuestLane,
+  type Entry,
   type HostResolvedPath,
   type HostWatchNotification,
   type KernelWorkerInitConfig,
+  type KernelWorkerInitResult,
   type KernelWorkerNotification,
   type KernelWorkerRequest,
   type KernelWorkerResponse,
   type MountTableResult,
   type RemoteObjectRef,
   type RemoteValue,
-  type SerializedDirectoryEntry,
 } from "./protocol.js";
 
 interface PendingRequest {
@@ -123,7 +124,10 @@ export class VfsWorkerHostClient {
   static create(
     config: KernelWorkerInitConfig,
     options: { readonly worker?: Worker; readonly workerUrl?: string } = {},
-  ): { readonly client: VfsWorkerHostClient; readonly ready: Promise<void> } {
+  ): {
+    readonly client: VfsWorkerHostClient;
+    readonly ready: Promise<KernelWorkerInitResult["value"]>;
+  } {
     const ownsWorker = !options.worker;
     const worker =
       options.worker ??
@@ -135,10 +139,13 @@ export class VfsWorkerHostClient {
     const transfer: Transferable[] = [];
     for (const m of config.mounts) {
       if (m.opfsPort) transfer.push(m.opfsPort);
+      if (m.opfsLost) transfer.push(m.opfsLost);
     }
     const ready = client.call({ type: "init", config }, transfer).then(
-      (mounts) => {
-        client.mountTable = mounts as readonly MountInfo[];
+      (result) => {
+        const init = result as KernelWorkerInitResult;
+        client.mountTable = init.mounts;
+        return init.value;
       },
       (err: unknown) => {
         if (ownsWorker) worker.terminate();
@@ -298,8 +305,8 @@ export class VfsWorkerHostClient {
     return this.call({ type: "rename", from, to }) as Promise<void>;
   }
 
-  readdir(path: string): Promise<readonly SerializedDirectoryEntry[]> {
-    return this.call({ type: "readdir", path }) as Promise<readonly SerializedDirectoryEntry[]>;
+  lookup(path: string): Promise<Entry | undefined> {
+    return this.call({ type: "lookup", path }) as Promise<Entry | undefined>;
   }
 
   listFiles(path: string): Promise<readonly string[]> {

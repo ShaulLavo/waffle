@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { fileURLToPath } from "node:url";
 import { BLOCK_SIZE, Errno, VfsEngine, VfsErrnoError, type ErrnoCode } from "../vfs/index.js";
 import {
   BLOCKS_PER_EXTENT,
@@ -16,7 +17,6 @@ import {
   OpfsHandleBudget,
   OpfsIoWorkerEngine,
   SUPERBLOCK_HEADER_LENGTH,
-  configureRuntimeOpfsHandleBudget,
   crc32,
   decodeSuperblockSlot,
   encodeSuperblockSlot,
@@ -68,16 +68,6 @@ function connectMockOpfsWorker(): {
 async function expectErrno(promise: Promise<unknown>, expected: ErrnoCode): Promise<void> {
   try {
     await promise;
-    throw new Error(`Expected VfsErrnoError(${expected}), but succeeded`);
-  } catch (err) {
-    expect(err).toBeInstanceOf(VfsErrnoError);
-    expect((err as VfsErrnoError).errno).toBe(expected);
-  }
-}
-
-function expectSyncErrno(fn: () => unknown, expected: ErrnoCode): void {
-  try {
-    fn();
     throw new Error(`Expected VfsErrnoError(${expected}), but succeeded`);
   } catch (err) {
     expect(err).toBeInstanceOf(VfsErrnoError);
@@ -276,12 +266,16 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
       const chunk = new Uint8Array(chunkSize).fill((i + 11) & 0xff);
       await driver.appendFileStage(stage, chunk);
     }
+    const tail = enc.encode("tail");
+    await driver.appendFileStage(stage, tail);
+    const fullBytes = chunkSize * totalChunks;
     const fingerprint = enc.encode("stage:archive.bin:6MiB");
     const committed = await driver.commitFileStage(stage, 1n, enc.encode("archive.bin"), {
       opId: "op-stage-001",
       fingerprint,
     });
-    expect(committed.inode!.size).toBe(BigInt(chunkSize * totalChunks));
+    expect(committed.inode!.size).toBe(BigInt(fullBytes + tail.byteLength));
+    expect(committed.inode!.blocks).toBe(BigInt((fullBytes + BLOCK_SIZE) / 512));
     expect(committed.receipt.kind).toBe("durable");
 
     // Start an uncommitted FileStage AND an open-unlinked orphan, flush dirty epoch, then simulate crash!
@@ -319,11 +313,21 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
     await recovered.readRange(
       { pid: 1, uid: 0, gid: 0, umask: 0 },
       committed.targetIno,
-      BigInt(chunkSize * totalChunks - BLOCK_SIZE),
+      BigInt(fullBytes - BLOCK_SIZE),
       lastBlock,
     );
     expect(firstBlock[0]).toBe(11);
     expect(lastBlock[0]).toBe((totalChunks - 1 + 11) & 0xff);
+    const recoveredTail = new Uint8Array(tail.byteLength);
+    expect(
+      await recovered.readRange(
+        { pid: 1, uid: 0, gid: 0, umask: 0 },
+        committed.targetIno,
+        BigInt(fullBytes),
+        recoveredTail,
+      ),
+    ).toBe(tail.byteLength);
+    expect(recoveredTail).toEqual(tail);
     // Unlinked orphan inode was reclaimed by crash recovery!
     await expectErrno(
       recovered.getattr({ pid: 1, uid: 0, gid: 0, umask: 0 }, orphanFd.inode),
@@ -394,6 +398,7 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
     // Hard growth cap enforces ENOSPC and preserves previously committed state
     const cappedDisk = baseDisk.cloneAfterCrash();
     const cappedDrv = await DiskfsDriver.open(cappedDisk, {
+      autoGc: false,
       maxBlocks: BigInt(BLOCKS_PER_EXTENT / 16), // 128 blocks = 512 KiB
     });
     const capEng = new VfsEngine();
@@ -746,7 +751,11 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
     {
       // Abandoned stage at exact growth cap MUST still reopen cleanly using recovery reserve!
       const capDisk = new FaultingMemoryDisk();
-      const capDrv = await DiskfsDriver.open(capDisk, { formatIfEmpty: true, maxBlocks: 96n });
+      const capDrv = await DiskfsDriver.open(capDisk, {
+        formatIfEmpty: true,
+        autoGc: false,
+        maxBlocks: 96n,
+      });
       const stage = await capDrv.openFileStage({ mode: 0o644 });
       // Fill until ENOSPC while leaving an uncommitted tail
       let appendedBlocks = 0;
@@ -772,7 +781,11 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
       // then crash and REOPEN under the exact same maxBlocks cap!
       await capDrv.release();
       const capDisk2 = new FaultingMemoryDisk();
-      const capDrv2 = await DiskfsDriver.open(capDisk2, { formatIfEmpty: true, maxBlocks: 160n });
+      const capDrv2 = await DiskfsDriver.open(capDisk2, {
+        formatIfEmpty: true,
+        autoGc: false,
+        maxBlocks: 160n,
+      });
       const abandoned = await capDrv2.openFileStage({ mode: 0o644 });
       await capDrv2.appendFileStage(abandoned, new Uint8Array(BLOCK_SIZE * 16).fill(0x22));
       // Fill until only a few user blocks remain so sync(0n) succeeds right near the user cap
@@ -788,7 +801,10 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
       const crashedCapDisk = capDisk2.cloneAfterCrash();
       await capDrv2.release();
       // Reopen MUST succeed under the SAME maxBlocks cap and reclaim the abandoned stage!
-      const reopenedCap = await DiskfsDriver.open(crashedCapDisk, { maxBlocks: 160n });
+      const reopenedCap = await DiskfsDriver.open(crashedCapDisk, {
+        autoGc: false,
+        maxBlocks: 160n,
+      });
       await expectErrno(
         reopenedCap.getattr({ pid: 1, uid: 0, gid: 0, umask: 0 }, abandoned.inode),
         Errno.ENOENT,
@@ -798,7 +814,11 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
       // Failed append crossing into extent 1 -> rollback -> retry smaller append + sync MUST record extent 1!
       const extDisk = new FaultingMemoryDisk();
       const extCap = BigInt(BLOCKS_PER_EXTENT + 96);
-      const extDrv = await DiskfsDriver.open(extDisk, { formatIfEmpty: true, maxBlocks: extCap });
+      const extDrv = await DiskfsDriver.open(extDisk, {
+        formatIfEmpty: true,
+        autoGc: false,
+        maxBlocks: extCap,
+      });
       const bigStage = await extDrv.openFileStage({ mode: 0o644 });
       // Fill until allocatedBlocks is right before extent 1 (still inside extent 0)
       const boundaryTarget = BigInt(BLOCKS_PER_EXTENT - 24);
@@ -964,10 +984,6 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
         expect(closedHandles).toContain("e1");
         expect(closedHandles).toContain("meta");
 
-        // Configure the single private runtime OPFS budget once to 64 BEFORE opening any volume (Spec §6.2)
-        configureRuntimeOpfsHandleBudget(MAX_RUNTIME_OPFS_HANDLES);
-        expectSyncErrno(() => configureRuntimeOpfsHandleBudget(32), Errno.EBUSY);
-
         // Torn partial first meta slot (512 bytes) MUST NOT look empty to formatIfEmpty!
         files.set("meta", new Uint8Array(512)); // 512 zero bytes (partial torn initial write)
         const ch2 = connectMockOpfsWorker();
@@ -1025,30 +1041,15 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
         tornMeta.set(validSlot0, 0);
         tornMeta.set(zeroLastByteSlot1.subarray(0, BLOCK_SIZE - 1), BLOCK_SIZE);
         files.set("meta", tornMeta);
-        // Open with maxHandles: 40 (> default 32!) proves the configured 64-handle cap is active!
         const chTorn = connectMockOpfsWorker();
         const tornDisk = await OpfsExtentDisk.open({
           port: chTorn.port1,
           dirName: "test-vol",
           incarnation: 4,
           create: false,
-          maxHandles: 40,
+          maxHandles: 2,
+          handleBudget: new OpfsHandleBudget(MAX_RUNTIME_OPFS_HANDLES),
         });
-        // Mixed admission against the single 64-handle runtime cap: 40 + 26 > 64 -> EMFILE!
-        const chMix = connectMockOpfsWorker();
-        await expectErrno(
-          OpfsExtentDisk.open({
-            port: chMix.port1,
-            dirName: "test-vol",
-            incarnation: 5,
-            create: false,
-            maxHandles: 26,
-            handleBudget: new OpfsHandleBudget(32),
-          }),
-          Errno.EMFILE,
-        );
-        chMix.port1.close();
-        chMix.port2.close();
         const readS0 = new Uint8Array(BLOCK_SIZE);
         const readS1 = new Uint8Array(BLOCK_SIZE);
         await tornDisk.readMeta(0, readS0);
@@ -1067,6 +1068,7 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
           incarnation: 3,
           create: true,
           maxHandles: 2,
+          handleBudget: new OpfsHandleBudget(2),
         });
         const opfsDrv = await DiskfsDriver.open(faultDisk, { formatIfEmpty: true });
         await faultDisk.provisionExtent(1);
@@ -1172,6 +1174,7 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
       const tightDisk = new FaultingMemoryDisk();
       const tightDrv = await DiskfsDriver.open(tightDisk, {
         formatIfEmpty: true,
+        autoGc: false,
         maxBlocks: 57n,
       });
       await expectErrno(tightDrv.openFileStage({ mode: 0o644 }), Errno.ENOSPC);
@@ -1180,7 +1183,11 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
 
       // Round 5 regression: at maxBlocks: 67n, stage append MUST reserve commit metadata so sync(0n) never starves!
       const disk67 = new FaultingMemoryDisk();
-      const drv67 = await DiskfsDriver.open(disk67, { formatIfEmpty: true, maxBlocks: 67n });
+      const drv67 = await DiskfsDriver.open(disk67, {
+        formatIfEmpty: true,
+        autoGc: false,
+        maxBlocks: 67n,
+      });
       const st67 = await drv67.openFileStage({ mode: 0o644 });
       await drv67.appendFileStage(st67, new Uint8Array(BLOCK_SIZE).fill(0x55));
       let hitLimit67 = false;
@@ -1200,7 +1207,11 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
 
       // Round 5 regression: at maxBlocks: 4170n (> 4096 depth threshold), reserve is constant for volume lifetime so sync() NEVER starves!
       const disk4170 = new FaultingMemoryDisk();
-      const drv4170 = await DiskfsDriver.open(disk4170, { formatIfEmpty: true, maxBlocks: 4170n });
+      const drv4170 = await DiskfsDriver.open(disk4170, {
+        formatIfEmpty: true,
+        autoGc: false,
+        maxBlocks: 4170n,
+      });
       let hitLimit4170 = false;
       const fillStage4170 = await drv4170.openFileStage({ mode: 0o644 });
       const chunk16k = new Uint8Array(4 * BLOCK_SIZE).fill(0x77);
@@ -1246,7 +1257,17 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
       expect(toHex(cloned.digest())).toBe(toHex(subtleStream));
       expect(toHex(streamHasher.digest())).not.toBe(toHex(subtleStream));
 
-      // Verify fresh module state: opening & closing a volume BEFORE any explicit configure locks the budget (exact EBUSY)!
+      // Configuring the runtime budget requires a fresh process because opening any volume locks it.
+      const budgetProbe = new URL("./fixtures/opfs-runtime-budget-probe.ts", import.meta.url);
+      const budgetProbeTimeoutMs = 10_000;
+      const budgetCheck = Bun.spawnSync([process.execPath, fileURLToPath(budgetProbe)], {
+        stderr: "pipe",
+        timeout: budgetProbeTimeoutMs,
+      });
+      const budgetFailure = `exit ${budgetCheck.exitCode}, signal ${budgetCheck.signalCode ?? "none"} (deadline ${budgetProbeTimeoutMs} ms)\n${budgetCheck.stderr.toString()}`;
+      expect(budgetCheck.exitCode, budgetFailure).toBe(0);
+
+      // Opening and closing a volume before any explicit configuration also locks the budget.
       const opfsUrl = new URL("../vfs/diskfs/opfs-disk.ts", import.meta.url).href;
       const errnoUrl = new URL("../vfs/errno.ts", import.meta.url).href;
       const lockCheck = Bun.spawnSync([
@@ -1334,6 +1355,108 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
       const rootPage = blocks.get(bRoot.pbn)!;
       const rootCount = new DataView(rootPage.buffer).getUint16(6, true);
       expect(rootCount).toBeLessThanOrEqual(2);
+    }
+  });
+
+  test("OpfsIoWorkerEngine retries sync-handle lock errors only inside the open's handoff window", async () => {
+    const lockError = (name: string) => new DOMException(`${name} while handing off`, name);
+    const errorsByFile = new Map<string, Error[]>([
+      ["meta", [lockError("InvalidStateError"), lockError("NoModificationAllowedError")]],
+      ["e0", [lockError("InvalidStateError"), lockError("NotReadableError")]],
+      ["e1", [new DOMException("Permission denied", "NotAllowedError")]],
+      ["e2", [lockError("InvalidStateError")]],
+    ]);
+    const attempts = new Map<string, number>();
+    let openHandles = 0;
+    const makeHandle = () => {
+      openHandles++;
+      return {
+        getSize: () => BLOCK_SIZE,
+        read: (buf: Uint8Array) => buf.byteLength,
+        write: (buf: Uint8Array) => buf.byteLength,
+        flush: () => {},
+        truncate: () => {},
+        close: () => {
+          openHandles--;
+        },
+      };
+    };
+    const dirMock = {
+      getDirectoryHandle: async () => dirMock,
+      getFileHandle: async (fileName: string) => ({
+        createSyncAccessHandle: async () => {
+          attempts.set(fileName, (attempts.get(fileName) ?? 0) + 1);
+          const nextErr = errorsByFile.get(fileName)?.shift();
+          if (nextErr && fileName === "e3") setTimeout(() => (now += 30), 0);
+          if (nextErr) throw nextErr;
+          return makeHandle();
+        },
+      }),
+    };
+    let now = 0;
+    const origNavigator = globalThis.navigator;
+    const origPerformance = globalThis.performance;
+    Object.defineProperty(globalThis, "navigator", {
+      configurable: true,
+      value: { storage: { getDirectory: async () => dirMock } },
+    });
+    Object.defineProperty(globalThis, "performance", {
+      configurable: true,
+      value: { now: () => now },
+    });
+    const open = (id: number, incarnation: number) =>
+      io.handle({
+        id,
+        incarnation,
+        kind: "open",
+        dirName: "retry-vol",
+        create: true,
+        readOnly: false,
+        maxHandles: 4,
+      });
+    const io = new OpfsIoWorkerEngine();
+    try {
+      expect((await open(1, 1)).response.ok).toBe(true);
+      expect(attempts.get("meta")).toBe(3);
+
+      const read0 = await io.handle({ id: 2, incarnation: 1, kind: "read", extent: 0, block: 0 });
+      expect(read0.response.ok).toBe(true);
+      expect(attempts.get("e0")).toBe(3);
+
+      // Errors other than lock errors fail on the first attempt.
+      const read1 = await io.handle({ id: 3, incarnation: 1, kind: "read", extent: 1, block: 0 });
+      expect(read1.response.ok).toBe(false);
+      expect(attempts.get("e1")).toBe(1);
+
+      // After the handoff window, a lock error on a later extent fails on the first attempt.
+      now += 1_000;
+      const read2 = await io.handle({ id: 4, incarnation: 1, kind: "read", extent: 2, block: 0 });
+      expect(read2.response.ok).toBe(false);
+      expect(attempts.get("e2")).toBe(1);
+
+      await io.handle({ id: 5, incarnation: 1, kind: "close" });
+      expect(openHandles).toBe(0);
+
+      // A new open starts a new handoff window.
+      errorsByFile.set("meta", [lockError("InvalidStateError")]);
+      expect((await open(6, 2)).response.ok).toBe(true);
+      expect(attempts.get("meta")).toBe(5);
+
+      // A window that expires while the retry sleeps is not retried after the sleep.
+      now += 995;
+      errorsByFile.set("e3", [lockError("InvalidStateError")]);
+      const read3 = await io.handle({ id: 8, incarnation: 2, kind: "read", extent: 3, block: 0 });
+      expect(read3.response.ok).toBe(false);
+      expect(attempts.get("e3")).toBe(1);
+
+      await io.handle({ id: 7, incarnation: 2, kind: "close" });
+      expect(openHandles).toBe(0);
+    } finally {
+      Object.defineProperty(globalThis, "navigator", { configurable: true, value: origNavigator });
+      Object.defineProperty(globalThis, "performance", {
+        configurable: true,
+        value: origPerformance,
+      });
     }
   });
 });

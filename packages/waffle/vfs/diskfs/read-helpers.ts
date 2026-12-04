@@ -1,3 +1,4 @@
+import { Errno, VfsErrnoError } from "../errno.js";
 import { clampDirPageLimit } from "../bytes.js";
 import {
   BLOCK_SIZE,
@@ -31,7 +32,7 @@ import {
   encodeReverseLinkPrefix,
   encodeU64Key,
 } from "./keys.js";
-import { nowNs, reclaimDetachedSubtreeIfDir } from "./public-ops.js";
+import { assertValidFileRange, nowNs, reclaimDetachedSubtreeIfDir } from "./public-ops.js";
 import type { DiskfsRoots } from "./root-record.js";
 import type { DiskfsStageHost } from "./stages.js";
 
@@ -162,7 +163,6 @@ export async function readDiskDataBlock(
 async function prefetchDiskBlocks(
   host: DiskReadHelperHost,
   pbns: readonly bigint[],
-  pinnedPending: ReadonlyMap<bigint, Uint8Array> | undefined,
 ): Promise<Map<bigint, Uint8Array> | undefined> {
   if (!host.disk.readBatch || pbns.length < 2) return undefined;
   const missingPbns: bigint[] = [];
@@ -170,9 +170,7 @@ async function prefetchDiskBlocks(
   for (const pbn of pbns) {
     if (seen.has(pbn)) continue;
     seen.add(pbn);
-    if (pinnedPending?.has(pbn) || host.pendingBlocks.has(pbn) || host.dataCache.has(pbn)) {
-      continue;
-    }
+    if (host.pendingBlocks.has(pbn) || host.dataCache.has(pbn)) continue;
     missingPbns.push(pbn);
   }
   if (missingPbns.length < 2) return undefined;
@@ -194,14 +192,36 @@ async function prefetchDiskBlocks(
   return local;
 }
 
-export async function readDiskPagedRange(
+/** Read `[offset, offset + into.length)` of a regular file, clipped to its size. */
+export async function readDiskFileRange(
+  host: DiskReadHelperHost,
+  node: DiskInode,
+  fileBlocksRoot: PhysicalRef,
+  offset: bigint,
+  into: Uint8Array,
+): Promise<number> {
+  if (node.kind === "directory") throw new VfsErrnoError(Errno.EISDIR, "Is a directory");
+  if (offset < 0n) throw new VfsErrnoError(Errno.EINVAL, "Negative read offset");
+  if (into.byteLength === 0 || offset >= node.size) return 0;
+  const available = node.size - offset;
+  const toRead = available < BigInt(into.byteLength) ? Number(available) : into.byteLength;
+  assertValidFileRange(offset, BigInt(toRead));
+  if (node.inlineData !== undefined) {
+    const start = Number(offset);
+    into.set(node.inlineData.subarray(start, start + toRead), 0);
+    return toRead;
+  }
+  await readDiskPagedRange(host, node.ino, fileBlocksRoot, offset, into, toRead);
+  return toRead;
+}
+
+async function readDiskPagedRange(
   host: DiskReadHelperHost,
   ino: InodeId,
   fileBlocksRoot: PhysicalRef,
   offset: bigint,
   into: Uint8Array,
   length: number,
-  pinnedPending: ReadonlyMap<bigint, Uint8Array> | undefined,
 ): Promise<void> {
   const startPage = offset / BLOCK_SIZE_BIG;
   const endPage = (offset + BigInt(length) - 1n) / BLOCK_SIZE_BIG;
@@ -209,7 +229,7 @@ export async function readDiskPagedRange(
     const pageOff = Number(offset % BLOCK_SIZE_BIG);
     const rawRef = await host.btree.getRaw(fileBlocksRoot, encodeFileBlockKey(ino, startPage));
     if (rawRef) {
-      const block = await readDiskDataBlock(host, decodeFileBlock(rawRef).ref, pinnedPending);
+      const block = await readDiskDataBlock(host, decodeFileBlock(rawRef).ref);
       into.set(block.subarray(pageOff, pageOff + length), 0);
     } else {
       into.fill(0, 0, length);
@@ -230,7 +250,7 @@ export async function readDiskPagedRange(
     pageRefs.set(idx, ref);
     pbnsToPrefetch.push(ref.pbn);
   }
-  const prefetched = await prefetchDiskBlocks(host, pbnsToPrefetch, pinnedPending);
+  const prefetched = await prefetchDiskBlocks(host, pbnsToPrefetch);
 
   let written = 0;
   let pos = offset;
@@ -248,7 +268,7 @@ export async function readDiskPagedRange(
     const fastBlock = prefetched?.get(ref.pbn);
     const block = fastBlock
       ? (verifyDataBlock(fastBlock, ref), fastBlock)
-      : await readDiskDataBlock(host, ref, pinnedPending);
+      : await readDiskDataBlock(host, ref);
     into.set(block.subarray(pageOff, pageOff + chunk), written);
     written += chunk;
     pos += BigInt(chunk);
@@ -286,7 +306,6 @@ export async function warmDiskMetadataTrees(
     await prefetchDiskBlocks(
       host,
       batchRefs.map((r) => r.pbn),
-      undefined,
     );
     if (remaining <= 0) break;
     frontier = await collectNextMetadataFrontier(host.btree, batchRefs, remaining);
@@ -304,7 +323,8 @@ export interface DiskDirEntryHost {
   requireInode(ino: InodeId): Promise<DiskInode>;
   hasActiveRevision(ino: InodeId): boolean;
   stageHost(): DiskfsStageHost;
-  incrementOpenOrphanCount(): void;
+  /** Count a newly recorded open orphan; reclaim it if its last pin went away meanwhile. */
+  recordOpenOrphan(ino: InodeId): void;
 }
 
 export async function attachDiskDirEntry(
@@ -373,7 +393,7 @@ export async function detachDiskDirEntry(
     orphanKey,
     encodeOrphan({ ownerEpoch: host.ownerEpoch }),
   );
-  if (!alreadyOrphan) host.incrementOpenOrphanCount();
+  if (!alreadyOrphan) host.recordOpenOrphan(child.ino);
   return child;
 }
 

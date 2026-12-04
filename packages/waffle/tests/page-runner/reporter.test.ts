@@ -184,11 +184,11 @@ test("heartbeat holds one physical parse after abort and reports one sticky fail
       const body: unknown = JSON.parse(String(init.body));
       if (record(body)) failures.push(body.failure);
       const response = Response.json({ kind: "cancelled" });
-      const parse = response.json.bind(response);
-      response.json = async () => {
+      const read = response.text.bind(response);
+      response.text = async () => {
         entered.resolve();
         await gate.promise;
-        return parse();
+        return read();
       };
       return response;
     });
@@ -219,11 +219,11 @@ for (const phase of ["fetch", "parse"] as const) {
         }
         const response = Response.json({ kind: "live", retire: false });
         if (phase === "fetch") return response;
-        const parse = response.json.bind(response);
-        response.json = async () => {
+        const read = response.text.bind(response);
+        response.text = async () => {
           entered.resolve();
           await release.promise;
-          return parse();
+          return read();
         };
         return response;
       });

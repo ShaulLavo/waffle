@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { posix } from "node:path";
 import { createRuntime, type Runtime, type RuntimeOptions } from "../index.js";
@@ -187,7 +188,7 @@ test("filesystem connection setup failure never leaves an unowned worker", () =>
   expect(create().disposed).toBe(false);
 });
 
-test("kernel Worker constructor failure stops the OPFS I/O Worker and closes its untransferred port", () => {
+test("kernel Worker constructor failure stops the OPFS I/O Worker and closes its untransferred ports", () => {
   const original = globalThis.Worker;
   const tracked = trackClosedPorts();
   const transferred: MessagePort[] = [];
@@ -209,8 +210,9 @@ test("kernel Worker constructor failure stops the OPFS I/O Worker and closes its
     expect(constructed).toBe(2);
     expect(events).toEqual(["opfs-io:stop"]);
     expect(transferred).toHaveLength(1);
-    // Only the page's end stays untransferred; the I/O Worker received the other.
-    expect(tracked.closed.size).toBe(1);
+    // The I/O channel's page end and both ends of the failure channel close; the I/O Worker
+    // received the other I/O end.
+    expect(tracked.closed.size).toBe(3);
     expect(tracked.closed.has(transferred[0]!)).toBe(false);
   } finally {
     tracked.restore();
@@ -1415,7 +1417,7 @@ test("a rejected retained-consumer fence fails closed even without process activ
 
 test("facade initial browser graph keeps process services and interrupt compilation lazy", async () => {
   const result = await Bun.build({
-    entrypoints: [new URL("../index.ts", import.meta.url).pathname],
+    entrypoints: [fileURLToPath(new URL("../index.ts", import.meta.url))],
     target: "browser",
     splitting: true,
     metafile: true,

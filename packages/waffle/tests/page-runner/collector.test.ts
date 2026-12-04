@@ -1,6 +1,7 @@
 import { storagePolicy, listIds } from "../../testing/page-runner/storage-policy.js";
 import { expect, test } from "bun:test";
 import { Collector } from "../../testing/page-runner/collector.js";
+import { reportingDetailLimit } from "../../testing/page-runner/report-control.js";
 import {
   exactInventory,
   parseMessage,
@@ -47,8 +48,8 @@ function passed() {
 }
 test("inventory comes from both factories and preserves all required cases under filtering", () => {
   const inventory = storageInventory();
-  expect(inventory.filter((item) => item.backend === "indexeddb")).toHaveLength(2);
-  expect(inventory.filter((item) => item.backend === "opfs")).toHaveLength(2);
+  expect(inventory.filter((item) => item.backend === "indexeddb")).toHaveLength(3);
+  expect(inventory.filter((item) => item.backend === "opfs")).toHaveLength(4);
   expect(() =>
     exactInventory(
       inventory.map((item) => item.id),
@@ -166,7 +167,13 @@ test("an old report cannot enter the next group and old heartbeats cannot extend
     "root",
   );
   f.clock(5000);
-  f.collector.heartbeat({ run: "run", doc: "document", kind: "heartbeat", failure: null });
+  f.collector.heartbeat({
+    run: "run",
+    doc: "document",
+    kind: "heartbeat",
+    failure: null,
+    detail: null,
+  });
   expect(next.heartbeatAt).toBe(0);
   expect(() => f.send({ kind: "error", message: "after cutoff" })).toThrow("cutoff");
   expect(f.collector.failures).toHaveLength(0);
@@ -187,16 +194,28 @@ test("fake monotonic clock separates live-heartbeat case deadline and reporting 
   const f = fixture(),
     budgets = { ...storageBudgets, run: 300_000 };
   f.send({ kind: "case-start", caseId: first });
-  f.clock(59_000);
-  f.collector.heartbeat({ run: "run", doc: "document", kind: "heartbeat", failure: null });
+  f.clock(budgets.case - 1_000);
+  f.collector.heartbeat({
+    run: "run",
+    doc: "document",
+    kind: "heartbeat",
+    failure: null,
+    detail: null,
+  });
   expect(f.collector.deadline(budgets, 0)).toBeNull();
-  f.clock(60_000);
+  f.clock(budgets.case);
   expect(f.collector.deadline(budgets, 0)).toBe("case-hang");
   const terminal = passed();
   terminal.clock(10_000);
   expect(terminal.collector.deadline(budgets, 0)).toBe("heartbeat-lost");
-  terminal.clock(90_000);
-  terminal.collector.heartbeat({ run: "run", doc: "document", kind: "heartbeat", failure: null });
+  terminal.clock(budgets.group);
+  terminal.collector.heartbeat({
+    run: "run",
+    doc: "document",
+    kind: "heartbeat",
+    failure: null,
+    detail: null,
+  });
   expect(terminal.collector.deadline(budgets, 0)).toBe("group-timeout");
   terminal.clock(300_000);
   expect(terminal.collector.deadline(budgets, 0)).toBe("run-timeout");
@@ -426,4 +445,32 @@ test("pre-start host admission remains bounded by the startup clock", () => {
     ),
   ).toBe("no-case-ready");
   expect(f.collector.outcomes.host?.status).toBe("pending");
+});
+const heartbeatDetail = "Collector heartbeat failed after 10004 ms: TimeoutError: signal timed out";
+test("a page reporting failure keeps the page's own reason next to its category", () => {
+  const f = fixture();
+  f.collector.heartbeat({
+    run: "run",
+    doc: "document",
+    kind: "heartbeat",
+    failure: "cancelled",
+    detail: heartbeatDetail,
+  });
+  expect(f.collector.failures.map(({ category, detail }) => [category, detail])).toEqual([
+    ["page-reporting", `cancelled: ${heartbeatDetail}`],
+  ]);
+});
+test("a heartbeat without a bounded failure detail is refused", () => {
+  for (const detail of [undefined, 7, "x".repeat(reportingDetailLimit + 1)]) {
+    const f = fixture();
+    expect(() =>
+      f.collector.heartbeat({
+        run: "run",
+        doc: "document",
+        kind: "heartbeat",
+        failure: null,
+        detail,
+      }),
+    ).toThrow("Unbound heartbeat");
+  }
 });

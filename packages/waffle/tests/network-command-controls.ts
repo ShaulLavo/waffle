@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
@@ -22,7 +23,7 @@ export async function networkCommandControls(): Promise<void> {
         async assets(context) {
           const assets = await inputs.network(context);
           const build = await Bun.build({
-            entrypoints: [new URL("./network-control-page.ts", import.meta.url).pathname],
+            entrypoints: [fileURLToPath(new URL("./network-control-page.ts", import.meta.url))],
             target: "browser",
           });
           if (!build.success || !build.outputs[0]) throw new AggregateError(build.logs);

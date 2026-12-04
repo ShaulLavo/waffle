@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import { admitProcessObservation } from "../proc/observation.ts";
 import { expect, test } from "bun:test";
 import { pages } from "../memory/reservations.js";
@@ -26,7 +27,7 @@ test("source declaration chooses native initial size and one compatible full cei
 for (const selected of ["join", "child-exit", "kill-start", "cpu", "wait32", "wait64"]) {
   test(`real Runtime ${selected} exits and retires its service and guest aliases`, async () => {
     const process = Bun.spawn(
-      ["bun", new URL("./threads-runtime-control.ts", import.meta.url).pathname, selected],
+      ["bun", fileURLToPath(new URL("./threads-runtime-control.ts", import.meta.url)), selected],
       { stdout: "pipe", stderr: "pipe" },
     );
     try {
@@ -128,7 +129,11 @@ test("actual guest realm replacements cannot observe immutable argument bytes or
 
 test("Runtime browser runner refuses a missing opt-in artifact without compiling one", async () => {
   const child = Bun.spawn(
-    ["bun", new URL("./threads-runtime-browser-runner.ts", import.meta.url).pathname, "chromium"],
+    [
+      "bun",
+      fileURLToPath(new URL("./threads-runtime-browser-runner.ts", import.meta.url)),
+      "chromium",
+    ],
     { env: { ...process.env, THREAD_FIXTURE_DIR: "" }, stdout: "pipe", stderr: "pipe" },
   );
   try {

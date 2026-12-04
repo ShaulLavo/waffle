@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import { expect, test } from "bun:test";
 import { OWNED_CLEANUP_MS } from "../scripts/owned-command.ts";
 import { SubprocessBudget } from "./owned-subprocess.ts";
@@ -12,7 +13,7 @@ const budget = new SubprocessBudget("network-growth.test.ts", 12 * 60_000);
 const CAP_SLACK_MS = 5_000;
 
 async function control(script: string, args: readonly string[], limitMs: number) {
-  const path = new URL(script, import.meta.url).pathname;
+  const path = fileURLToPath(new URL(script, import.meta.url));
   const ran = await budget
     .child(args.join(" "), limitMs + OWNED_CLEANUP_MS)
     .run([process.execPath, path].concat(args), { limitMs });

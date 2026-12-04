@@ -29,7 +29,6 @@ import {
   retireDocument,
   writeResult,
 } from "../../testing/page-runner/suite-host.js";
-import { storageBudgets } from "../../testing/page-runner/protocol.js";
 import { bounded } from "../../testing/page-runner/driver.js";
 import { storageWorker } from "../../testing/page-runner/storage-worker.js";
 import { withStorageCleanup } from "../../testing/storage-allocation.js";
@@ -89,7 +88,7 @@ async function reporterControl(
           : "",
     },
     budgets: workerTimeout
-      ? { ...storageBudgets, run: 120_000 }
+      ? { hello: 20_000, heartbeat: 10_000, case: 20_000, group: 30_000, run: 45_000 }
       : { hello: 4000, heartbeat: 1800, case: 3000, group: 5000, run: 25_000 },
   });
   const { session, launcher, server, scratch } = result.cleanup;

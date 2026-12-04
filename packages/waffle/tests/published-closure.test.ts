@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import { expect, test } from "bun:test";
 import { OWNED_CLEANUP_MS } from "../scripts/owned-command.ts";
 import { SubprocessBudget } from "./owned-subprocess.ts";
@@ -21,7 +22,7 @@ const budget = new SubprocessBudget("published-closure.test.ts", 3 * SCAN_SHARE_
 const CAP_SLACK_MS = 5_000;
 /** A test that may be the first to need the package listing. */
 const LISTING_CAP_MS = SCAN_SHARE_MS + CAP_SLACK_MS;
-const scanner = new URL("./published-closure-scan.ts", import.meta.url).pathname;
+const scanner = fileURLToPath(new URL("./published-closure-scan.ts", import.meta.url));
 
 async function inChild<T>(mode: string, stdin?: string): Promise<T> {
   const ran = await budget

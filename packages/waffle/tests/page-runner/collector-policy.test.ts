@@ -195,7 +195,13 @@ for (const command of commands) {
     f.send({ kind: "case-start", caseId: f.id });
     for (const now of [budgets.case - 1, budgets.case]) {
       f.clock(now);
-      f.collector.heartbeat({ run: "run", doc: "doc", kind: "heartbeat", failure: null });
+      f.collector.heartbeat({
+        run: "run",
+        doc: "doc",
+        kind: "heartbeat",
+        failure: null,
+        detail: null,
+      });
       expect(f.collector.deadline(budgets, 0)).toBe(now === budgets.case ? "case-hang" : null);
     }
   });
@@ -204,11 +210,11 @@ test("storage keeps the case/group and selected-count absolute budgets", () => {
   expect(storageAdapter.budgets(61)).toEqual({
     hello: 20_000,
     heartbeat: 10_000,
-    case: 60_000,
-    group: 90_000,
-    run: 63 * 90_000 + 120_000,
+    case: 210_000,
+    group: 240_000,
+    run: 63 * 240_000 + 120_000,
   });
-  expect(storageAdapter.budgets(1).run).toBe(390_000);
+  expect(storageAdapter.budgets(1).run).toBe(840_000);
 });
 test("collector result bound counts UTF-8 rather than character count", () => {
   const f = fixture();

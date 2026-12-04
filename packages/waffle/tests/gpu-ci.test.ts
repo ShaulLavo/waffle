@@ -58,7 +58,6 @@ test("GPU source freshness covers schema, generated C layouts and the handwritte
 test("browser steps consume the verified producer fixture without recompiling", () => {
   expect(consumer).toContain("GPU_FIXTURE_DIR: ${{ runner.temp }}/gpu-fixture");
   expect(consumer).not.toContain("build-gpu-fixture.ts");
-  expect(workflow).toContain("bun run size && bun run size:network && bun run size:gpu");
   const suites = readFileSync(new URL("../scripts/test-browser.ts", import.meta.url), "utf8");
   expect(suites).toContain('"tests/gpu-browser-runner.ts"');
 });

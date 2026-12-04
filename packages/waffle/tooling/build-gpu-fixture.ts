@@ -10,7 +10,12 @@ import {
 } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
 import { generate } from "./gpu-stream.ts";
-import { CommandCleanupError, runOwned, startOwned } from "../scripts/owned-command.ts";
+import {
+  CommandCleanupError,
+  confirmsRetirement,
+  runOwned,
+  startOwned,
+} from "../scripts/owned-command.ts";
 
 const packageRoot = resolve(import.meta.dir, "..");
 const repositoryRoot = resolve(packageRoot, "../..");
@@ -184,7 +189,8 @@ export async function buildGpuFixture(directory: string, signal?: AbortSignal): 
   await generate(packageRoot, true, { signal });
   const outdir = await outputDirectory(directory, signal);
   const scratch = mkdtempSync(join(outdir, ".gpu-build-"));
-  let safeToRemove = true;
+  // A nested builder leaves staging to the owner that retires the whole group.
+  let safeToRemove = confirmsRetirement();
   try {
     const configuration = contract(packageRoot);
     for (const name of fixtures) {

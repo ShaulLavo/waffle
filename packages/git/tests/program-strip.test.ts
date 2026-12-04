@@ -11,6 +11,7 @@ import assert from "node:assert/strict";
 import { readFileSync, realpathSync } from "node:fs";
 import { registerHooks, stripTypeScriptTypes } from "node:module";
 import { resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 
 registerHooks({
   load(url, context, nextLoad) {
@@ -43,7 +44,7 @@ assert.equal(source.packageIdentity(preparedFamily), source.packageIdentity(fami
 assert.equal(source.packageIdentity(preparedFamily.pick("mixed")), source.packageIdentity(family));
 const preparedOnly = prepared.defineProgramPackage(definition);
 assert.equal(source.packageIdentity(preparedOnly.pick("mixed")), definition);
-assert.equal(GIT_CLI_URL.pathname, resolve("node_modules/@waffle-os/git/dist/git-cli.js"));
+assert.equal(fileURLToPath(GIT_CLI_URL), resolve("node_modules/@waffle-os/git/dist/git-cli.js"));
 `;
 
 test("installed Git program export imports with Node's strip-only TypeScript loader", async (context) => {
