@@ -3,7 +3,7 @@ import { captureNativeReturn } from "../proc/observation.js";
 import { standaloneRuntimeProcess } from "./fixtures/standalone-runtime-process.js";
 import { controlLoad, controlStore } from "../proc/control.js";
 import { compileInterruptible } from "../interrupt/loader.js";
-import { expect, spyOn, test } from "bun:test";
+import { afterEach, expect, spyOn, test } from "bun:test";
 import {
   bootstrap,
   RuntimeWorkerSignal,
@@ -17,15 +17,9 @@ import {
   revokeVfsIdentity as revokeFilesystem,
 } from "../vfs/runtime-bridge.js";
 import { collectDirectoryJob, confirmDirectoryProcess } from "../proc/directory.js";
-import { DescriptorTable } from "../core/descriptors.js";
 import { shareFileResource } from "../core/open-file.js";
 import { claimOutcome, outcomeWord, readOutcome } from "../proc/outcome.js";
-import {
-  createWorkerProcessTransport,
-  WorkerProcessClient,
-  workerProcessState,
-  type WorkerProcessMessage,
-} from "../proc/worker-client.js";
+import { createWorkerProcessTransport, workerProcessState } from "../proc/worker-client.js";
 import {
   createSignalState,
   requestSignal,
@@ -35,6 +29,34 @@ import {
   takeSignal,
 } from "../proc/signals.js";
 import { preview1CommandModule as module } from "./fixtures/preview1-command.js";
+import type { ProcessOwnerChannel } from "../browser/process-broker/process-owner.js";
+import { createOwnerCommits, reserveOwnerChild, type OwnerHarness } from "./owner-harness.js";
+
+const owners: OwnerHarness[] = [];
+afterEach(() => {
+  for (const owner of owners.splice(0)) owner.dispose();
+});
+
+/**
+ * A guest's real ProcessABI spawns, committed by the process owner on its own thread (the
+ * guest blocks this one) and held there; `spawned` reads the one child's launch transport.
+ */
+function ownerSpawns(transport = createWorkerProcessTransport()) {
+  const runtimeProcess = standaloneRuntimeProcess(transport);
+  const owner = createOwnerCommits(runtimeProcess, { thread: true });
+  owners.push(owner);
+  return {
+    runtimeProcess,
+    // The harness channel's port is a real MessagePort.
+    processOwner: owner.channel(runtimeProcess) as ProcessOwnerChannel,
+    async spawned() {
+      await owner.settle();
+      const payloads = Array.from(owner.payloads.values());
+      expect(payloads).toHaveLength(1);
+      return payloads[0]!.transport;
+    },
+  };
+}
 
 test("injected worker executor observes live descriptors, then acknowledgement follows filesystem release", async () => {
   const connection = createFilesystemConnection();
@@ -177,6 +199,7 @@ async function fixture(
   options: {
     isolated?: boolean;
     runtimeProcess?: RuntimeWorkerRequest["runtimeProcess"];
+    processOwner?: RuntimeWorkerRequest["processOwner"];
     module?: WebAssembly.Module;
     interruptible?: boolean;
     env?: Record<string, string>;
@@ -194,6 +217,7 @@ async function fixture(
         env: options.env ?? {},
         filesystem: connection.client,
         runtimeProcess: standaloneRuntimeProcess(options.runtimeProcess),
+        ...(options.processOwner ? { processOwner: options.processOwner } : {}),
         interruptible: options.interruptible,
       },
       {
@@ -425,40 +449,17 @@ for (const isolated of [true, false])
 
 test("a delayed terminated Worker releases its filesystem without completing its replacement", async () => {
   const root = createWorkerProcessTransport({ capacity: 2 });
-  const descriptors = new DescriptorTable(),
-    notices: WorkerProcessMessage[] = [];
-  const owner = new WorkerProcessClient({
-    transport: root,
-    descriptors,
-    codec: {
-      export() {
-        throw new Error("unused");
-      },
-      import() {
-        throw new Error("unused");
-      },
-      discard() {},
-    },
-    postMessage(message) {
-      notices.push(message);
-    },
-  });
-  const request = { executable: "fixture", argv: [], env: {}, cwd: "/", job: -1, fds: [] };
-  const first = owner.spawn(owner.pid, request);
-  const old = notices.find((message) => message.operation === "spawn")!;
-  if (old.operation !== "spawn") throw new Error("missing spawn fixture");
-  const state = workerProcessState(old.transport);
-  standaloneRuntimeProcess(old.transport);
-  const returned = captureNativeReturn(old.transport);
+  // The owner's commit turn reserves each child row, as a spawn does.
+  const old = standaloneRuntimeProcess(reserveOwnerChild(root));
+  const state = workerProcessState(old);
+  const returned = captureNativeReturn(old);
   claimOutcome(state.signals.outcome, { kind: "exited", code: 23 });
-  confirmDirectoryProcess(old.transport);
+  confirmDirectoryProcess(old);
   collectDirectoryJob(root.directory, state.jobSlot, state.job);
   returned();
-  const replacement = owner.spawn(owner.pid, request);
-  const latest = notices.at(-1)!;
-  if (latest.operation !== "spawn") throw new Error("missing replacement fixture");
-  const current = workerProcessState(latest.transport);
-  expect(replacement).not.toBe(first);
+  const latest = reserveOwnerChild(root);
+  const current = workerProcessState(latest);
+  expect(latest.pid).not.toBe(old.pid);
   expect(current.slot).toBe(state.slot);
   const connection = createFilesystemConnection(),
     messages: RuntimeWorkerMessage[] = [],
@@ -474,7 +475,7 @@ test("a delayed terminated Worker releases its filesystem without completing its
           args: [],
           env: {},
           filesystem: connection.client,
-          runtimeProcess: old.transport,
+          runtimeProcess: old,
         },
         {
           setup() {
@@ -512,69 +513,43 @@ test("a delayed terminated Worker releases its filesystem without completing its
     expect(controlLoad(current.jobPending)).toBe(1);
   } finally {
     dispose.mockRestore();
-    descriptors.dispose();
     connection.client.port.close();
     connection.server.port.close();
   }
 });
 
 test("termination during Worker bindings releases owned descriptors without completing a successor", async () => {
-  const root = createWorkerProcessTransport({ capacity: 2 }),
-    descriptors = new DescriptorTable();
-  const notices: WorkerProcessMessage[] = [];
-  const client = new WorkerProcessClient({
-    transport: root,
-    descriptors,
-    codec: {
-      export() {
-        throw new Error("unused");
-      },
-      import() {
-        throw new Error("unused");
-      },
-      discard() {},
-    },
-    postMessage(message) {
-      notices.push(message);
-    },
-  });
-  const request = { executable: "fixture", argv: [], env: {}, cwd: "/", job: -1, fds: [] };
-  client.spawn(client.pid, request);
-  const notice = notices[0]!;
-  if (notice.operation !== "spawn") throw new Error("missing spawn fixture");
-  const state = workerProcessState(notice.transport);
-  const returned = captureNativeReturn(notice.transport);
+  const root = createWorkerProcessTransport({ capacity: 2 });
+  // The owner's commit turn reserves each child row, as a spawn does.
+  const child = reserveOwnerChild(root);
+  const state = workerProcessState(child);
+  const returned = captureNativeReturn(child);
   let replacement: ReturnType<typeof workerProcessState> | undefined,
     ran = false;
-  try {
-    const result = await fixture(
-      {
-        beforeBindings() {
-          claimOutcome(state.signals.outcome, { kind: "exited", code: 23 });
-          confirmDirectoryProcess(notice.transport);
-          collectDirectoryJob(root.directory, state.jobSlot, state.job);
-          returned();
-          client.spawn(client.pid, request);
-          replacement = workerProcessState(notices.at(-1)!.transport);
-        },
-        run() {
-          ran = true;
-          return 0;
-        },
+  const result = await fixture(
+    {
+      beforeBindings() {
+        claimOutcome(state.signals.outcome, { kind: "exited", code: 23 });
+        confirmDirectoryProcess(child);
+        collectDirectoryJob(root.directory, state.jobSlot, state.job);
+        returned();
+        replacement = workerProcessState(reserveOwnerChild(root));
       },
-      { runtimeProcess: notice.transport },
-    );
-    expect(ran).toBe(false);
-    expect(result.order).toEqual(["descriptor release", "filesystem release"]);
-    expect(
-      result.messages.filter((message) => message.type === "error" || message.type === "exit"),
-    ).toEqual([]);
-    expect(replacement?.slot).toBe(state.slot);
-    expect(readOutcome(replacement!.signals.outcome)).toBeNull();
-    expect(controlLoad(replacement!.confirmed)).toBe(0);
-  } finally {
-    descriptors.dispose();
-  }
+      run() {
+        ran = true;
+        return 0;
+      },
+    },
+    { runtimeProcess: child },
+  );
+  expect(ran).toBe(false);
+  expect(result.order).toEqual(["descriptor release", "filesystem release"]);
+  expect(
+    result.messages.filter((message) => message.type === "error" || message.type === "exit"),
+  ).toEqual([]);
+  expect(replacement?.slot).toBe(state.slot);
+  expect(readOutcome(replacement!.signals.outcome)).toBeNull();
+  expect(controlLoad(replacement!.confirmed)).toBe(0);
 });
 
 test("generic runtime process adopts the shared signal winner and releases descriptors before exit acknowledgement", async () => {
@@ -1108,10 +1083,11 @@ function extensionModule(): WebAssembly.Module {
 }
 
 test("executor hooks link extra namespaces after setup and before instantiation, preserving reserved spawn authority", async () => {
-  const runtimeProcess = createWorkerProcessTransport();
+  const owner = ownerSpawns();
+  const { runtimeProcess, processOwner } = owner;
   const order: string[] = [];
   const metadata = new SharedArrayBuffer(8);
-  const result = await fixture(
+  await fixture(
     {
       setup() {
         order.push("setup");
@@ -1152,7 +1128,7 @@ test("executor hooks link extra namespaces after setup and before instantiation,
         return 0;
       },
     },
-    { runtimeProcess, module: extensionModule() },
+    { runtimeProcess, processOwner, module: extensionModule() },
   );
   expect(order).toEqual([
     "setup",
@@ -1163,14 +1139,11 @@ test("executor hooks link extra namespaces after setup and before instantiation,
     "run",
     "spawnData",
   ]);
-  const spawn = result.messages.find(
-    (message) => message.type === "runtime-proc" && message.operation === "spawn",
-  );
-  expect(spawn).toBeDefined();
-  if (spawn?.type !== "runtime-proc" || spawn.operation !== "spawn") throw new Error("no spawn");
-  expect(spawn.transport.data).toMatchObject({ metadata });
-  expect((spawn.transport.data as Record<string, unknown>).filesystem).toBeObject();
-  expect((spawn.transport.data as Record<string, unknown>).pipeRegistry).toBeObject();
+  const data = (await owner.spawned()).data as Record<string, unknown>;
+  expect(data).toMatchObject({ metadata });
+  // Reserved keys are the runtime's: the owner sets the root's pipe registry, and the page
+  // replaces `filesystem` with the identity it attaches at receipt.
+  expect(data.pipeRegistry).toEqual((runtimeProcess.data as Record<string, unknown>).pipeRegistry);
 });
 
 function armingRequest(
@@ -1784,7 +1757,8 @@ function spawnWithFds(
 
 for (const moved of [false, true])
   test(`default terminal provenance survives beforeBindings relocation (stdio-slot=${moved})`, async () => {
-    const result = await fixture(
+    const owner = ownerSpawns();
+    await fixture(
       {
         namespaces: () => ({ guest_extension: { value: () => 0 } }),
         beforeBindings({ wasi }) {
@@ -1797,19 +1771,19 @@ for (const moved of [false, true])
           return 0;
         },
       },
-      { module: extensionModule(), runtimeProcess: createWorkerProcessTransport() },
+      {
+        module: extensionModule(),
+        runtimeProcess: owner.runtimeProcess,
+        processOwner: owner.processOwner,
+      },
     );
-    const spawn = result.messages.find(
-      (message) => message.type === "runtime-proc" && message.operation === "spawn",
-    );
-    if (spawn?.type !== "runtime-proc" || spawn.operation !== "spawn")
-      throw new Error("missing spawn");
-    expect(spawn.transport.resources).toEqual([{ kind: "web-terminal", target: 1 }]);
+    expect((await owner.spawned()).resources).toEqual([{ kind: "web-terminal", target: 1 }]);
   });
 
 test("terminal provenance outranks a real resolved PipeEndpoint when spawning the next generation", async () => {
   const { PipeController } = await import("../proc/pipes.js");
-  const runtimeProcess = createWorkerProcessTransport(),
+  const owner = ownerSpawns();
+  const runtimeProcess = owner.runtimeProcess,
     pipe = new PipeController({ relay: "manual" });
   const pid = workerProcessState(runtimeProcess).pid,
     reader = pipe.retain(pid, "read"),
@@ -1817,7 +1791,7 @@ test("terminal provenance outranks a real resolved PipeEndpoint when spawning th
   runtimeProcess.resources.push({ kind: "web-terminal", target: 1 });
   runtimeProcess.bindings.push({ fd: 1, reference: 0, rightsBase: 1n << 6n, rightsInheriting: 0n });
   try {
-    const result = await fixture(
+    await fixture(
       {
         namespaces: () => ({ guest_extension: { value: () => 0 } }),
         resolveTerminal: () => writer,
@@ -1826,14 +1800,9 @@ test("terminal provenance outranks a real resolved PipeEndpoint when spawning th
           return 0;
         },
       },
-      { module: extensionModule(), runtimeProcess },
+      { module: extensionModule(), runtimeProcess, processOwner: owner.processOwner },
     );
-    const spawn = result.messages.find(
-      (message) => message.type === "runtime-proc" && message.operation === "spawn",
-    );
-    if (spawn?.type !== "runtime-proc" || spawn.operation !== "spawn")
-      throw new Error("missing spawn");
-    expect(spawn.transport.resources).toEqual([{ kind: "web-terminal", target: 1 }]);
+    expect((await owner.spawned()).resources).toEqual([{ kind: "web-terminal", target: 1 }]);
     expect(reader.tryRead([new Uint8Array(1)])).toBe(0);
   } finally {
     writer.close();
@@ -2032,7 +2001,7 @@ for (const winner of [
 ] as const) {
   test(`generic default action preserves existing ${winner.kind} ${winner.code} without signal unwind`, async () => {
     const { WasiExit } = await import("../core/index.js");
-    const { waitStatus } = await import("../proc/wait-status.js");
+    const { waitStatus } = await import("../proc/outcome.js");
     const runtimeProcess = createWorkerProcessTransport(),
       state = workerProcessState(runtimeProcess);
     let signalCalls = 0;
@@ -2432,38 +2401,14 @@ for (const action of [
     const lease = must(authority.acquire({ group, expected: null }));
     const planned = must(authority.planMember({ group, parent: parent.member }));
     const later = must(authority.planMember({ group, parent: parent.member }));
-    const descriptors = new DescriptorTable();
-    let child: import("../proc/worker-client.js").WorkerProcessTransport | undefined;
-    const client = new WorkerProcessClient({
-      transport: root,
-      descriptors,
-      codec: {
-        export() {
-          throw Error("no descriptors");
-        },
-        import() {
-          throw Error("no descriptors");
-        },
-        discard() {},
-      },
-      postMessage(message) {
-        if (message.operation === "spawn") child = message.transport;
-      },
-    });
-    const pid = client.spawn(root.pid, {
-      executable: "entry",
-      argv: [],
-      env: {},
-      cwd: "/",
-      job: 0,
-      fds: [],
-    });
+    // The owner's commit turn reserves the child row in its own job, as a spawn does.
+    const child = reserveOwnerChild(root, { job: 0 });
+    const pid = child.pid;
     const effects = new SharedArrayBuffer(32),
       cells = new Int32Array(effects);
     let worker: import("node:worker_threads").Worker | undefined;
     const received: unknown[] = [];
     try {
-      if (!child) throw Error("no actual child transport");
       worker = new Worker(terminalStartupWorker(), {
         eval: true,
         workerData: {
@@ -2521,7 +2466,6 @@ for (const action of [
     } finally {
       display.close("disposed");
       if (worker) await worker.terminate();
-      descriptors.dispose();
     }
   });
 

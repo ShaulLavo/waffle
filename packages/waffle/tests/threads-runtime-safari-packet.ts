@@ -3,12 +3,13 @@ import { createHash } from "node:crypto";
 import { copyFile, mkdir, readdir, lstat, rm } from "node:fs/promises";
 import { join, relative, resolve } from "node:path";
 import { verifiedThreadFixture } from "../scripts/build-thread-fixture.js";
+import { runtimeHostRoutes } from "./runtime-host-sources.js";
 
 declare const THREAD_RUNTIME_PACKET_IDENTITY: RuntimePacketIdentity | undefined;
 
 export const runtimeSafariSources = {
   "/runtime-page.js": fileURLToPath(new URL("./threads-runtime-browser.ts", import.meta.url)),
-  "/fs-worker.js": fileURLToPath(new URL("../browser/fs-worker.ts", import.meta.url)),
+  ...runtimeHostRoutes,
   "/preview1-worker.js": fileURLToPath(new URL("../browser/preview1-worker.ts", import.meta.url)),
   "/thread-barrier.js": fileURLToPath(
     new URL("./threads-runtime-service-barrier.ts", import.meta.url),

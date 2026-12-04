@@ -36,6 +36,23 @@ export interface ProcessImage {
   readonly revocations: Set<() => void>;
 }
 
+/**
+ * Join one exec cleanup into the record's retirement. A failure is sticky: a later exec, whether
+ * it succeeds or is refused, cannot replace an earlier cleanup that failed, so retirement
+ * reports it the same way whatever the source did after it.
+ */
+export function retainReplacementCleanup(record: ProcessRecord, cleanup: Promise<void>): void {
+  const earlier = record.replacementCleanup;
+  const joined = earlier ? Promise.allSettled([earlier, cleanup]).then(throwFirstFailure) : cleanup;
+  // Retirement joins it; until then the failure has already gone to the error report.
+  joined.catch(() => {});
+  record.replacementCleanup = joined;
+}
+
+function throwFirstFailure(results: readonly PromiseSettledResult<void>[]): void {
+  for (const result of results) if (result.status === "rejected") throw result.reason;
+}
+
 export function createProcessImage(
   generation: number,
   cwd: string,

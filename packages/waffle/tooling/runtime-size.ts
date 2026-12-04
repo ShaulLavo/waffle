@@ -204,17 +204,13 @@ export async function runtimeSize(root = PACKAGE_ROOT): Promise<{
   ] = await Promise.all([
     bundle(resolve(root, "core/index.ts")),
     bundle(resolve(root, "vfs/wasi/adapter.ts")),
-    bundle(resolve(root, "vfs/diskfs/opfs-io-worker.ts")),
+    // The OPFS I/O Worker entry a page starts when it passes no filesystem Worker.
+    bundle(resolve(root, "browser/opfs-io-worker.ts")),
     bundle(resolve(root, KERNEL_WORKER)),
     splitGraph([KERNEL_WORKER], root),
     bundle(resolve(root, "browser/shared-fs.ts")),
     splitGraph(
-      [
-        KERNEL_WORKER,
-        "browser/shared-fs.ts",
-        "vfs/wasi/adapter.ts",
-        "vfs/diskfs/opfs-io-worker.ts",
-      ],
+      [KERNEL_WORKER, "browser/shared-fs.ts", "vfs/wasi/adapter.ts", "browser/opfs-io-worker.ts"],
       root,
     ),
     bundle(resolve(root, "proc/index.ts")),

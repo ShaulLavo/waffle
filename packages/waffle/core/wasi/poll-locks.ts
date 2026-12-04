@@ -184,8 +184,7 @@ export function releasePosixHandle(state: WasiState, resource: Resource): void {
   if (resource.kind !== "file" && resource.kind !== "directory") return;
   const tracked = state.posixLockedHandles?.delete(resource.handle) === true;
   const locks = state.opts.fs.locks;
-  if (!locks) return;
-  if (!tracked && !locks.hasActivePosixLocks?.()) return;
+  if (!locks || !tracked) return;
   locks.releasePosix(resource.handle, state.opts.pid ?? 1);
 }
 
