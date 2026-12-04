@@ -5,9 +5,16 @@ export type RemovalLifecycleState = "active" | "deleting" | "deleted";
 
 export type RemovalSlotStates = readonly [RemovalLifecycleState, RemovalLifecycleState];
 
+/**
+ * Whether both indexed slots read DELETED, the only proof a removal finished. A stored array
+ * missing a slot never qualifies, whatever the slots it does hold.
+ */
+export const removalFinished = (slots: RemovalSlotStates): boolean =>
+  slots[0] === "deleted" && slots[1] === "deleted";
+
 /** Whether a removal started on these slots and has not yet published DELETED in both. */
 export const removalPending = (slots: RemovalSlotStates): boolean =>
-  slots.some((slot) => slot !== "active") && slots.some((slot) => slot !== "deleted");
+  (slots[0] !== "active" || slots[1] !== "active") && !removalFinished(slots);
 
 /**
  * Storage-backend handle for two-slot tombstoned workspace removal (Spec Section 9.3).
@@ -70,11 +77,12 @@ async function finishRemoval(
   },
 ): Promise<RemovalResult> {
   try {
-    const [slot0, slot1] = await session.readLifecycleSlots();
-    if (slot0 === "deleted" && slot1 === "deleted") {
+    const slots = await session.readLifecycleSlots();
+    if (removalFinished(slots)) {
       await options.catalog?.markDeleted?.(volumeId);
       return { volumeId, state: "deleted", removedExtents: 0, resumedFromDeleting: false };
     }
+    const [slot0, slot1] = slots;
     const resumedFromDeleting = slot0 !== "active" || slot1 !== "active";
 
     // Step 3: Ensure BOTH slots are durably non-active before touching any extent.

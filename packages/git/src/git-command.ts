@@ -19,7 +19,8 @@ import { gitDiff } from "./git-diff";
 import { gitMerge } from "./git-merge";
 import { requireNewPaths, requireSafeNames } from "./git-names";
 import { gitStash } from "./git-stash";
-import { conflictStatus, heldFiles, withIndexLock } from "./git-index";
+import { checkConversions, commandFilesystem } from "./git-convert";
+import { conflictStatus, heldFiles, stagePaths, withIndexLock } from "./git-index";
 import { gitRevParse } from "./git-revision";
 
 export async function runGit(fs: GitFilesystem, invocation: GitInvocation): Promise<number> {
@@ -53,10 +54,11 @@ export async function runGit(fs: GitFilesystem, invocation: GitInvocation): Prom
     // Work-tree paths are compared by name, so every command sees one canonical spelling.
     const cwd = await workingDirectory(fs, invocation.cwd);
     const dir = await git.findRoot({ fs, filepath: cwd });
+    const gitdir = await findGitdir(fs, dir);
     const context = {
-      fs,
+      fs: await commandFilesystem({ fs, dir, gitdir, warn: (message) => warning(invocation, message) }),
       dir,
-      gitdir: await findGitdir(fs, dir),
+      gitdir,
       invocation: { ...invocation, cwd },
       cache: { heldFiles },
     };
@@ -65,9 +67,15 @@ export async function runGit(fs: GitFilesystem, invocation: GitInvocation): Prom
   } catch (thrown) {
     const error = unwrap(thrown);
     const message = error instanceof Error ? error.message : String(error);
-    await invocation.stderr(new TextEncoder().encode(`git: ${message}\n`));
+    const text = error instanceof GitFailure && error.verbatim ? message : `git: ${message}\n`;
+    await invocation.stderr(new TextEncoder().encode(text));
     return error instanceof GitFailure ? error.status : 128;
   }
+}
+
+/** One `warning:` line on the command's stderr, as native `warning()` prints it. */
+async function warning(invocation: GitInvocation, message: string) {
+  await invocation.stderr(new TextEncoder().encode(`warning: ${message}\n`));
 }
 
 /** Upstream gathers errors from parallel writes into one; report a refused name directly. */
@@ -132,36 +140,137 @@ async function gitAdd(context: GitContext, args: readonly string[]) {
   for (const path of paths) {
     const spec = await pathspec(context, path);
     await requireNoLeadingSymlink(context, spec, path);
+    await requireDirectoryOperand(context, spec, path);
     specs.push(spec);
   }
   const force = flags.has("-f") || flags.has("--force");
   return withIndexLock(context, () => addPaths(context, specs, update, force));
 }
 
-async function addPaths(context: GitContext, specs: string[], update: boolean, force: boolean) {
-  await requireSafeNames(context);
-  // Upstream's scan writes refreshed stats to the index; `add` may still refuse a new path.
-  const rows = await git.statusMatrix({ ...context, ignored: force, refresh: false });
-  for (const spec of specs) await requirePath(context, spec, rows);
-  const chosen = rows.filter(
-    ([filepath, head, , stage]) =>
-      selected(filepath, specs) && !(update && head === 0 && stage === 0),
-  );
-  requireNewPaths(
-    context,
-    chosen.filter(([, , work]) => work !== 0).map(([filepath]) => filepath),
-  );
-  for (const [filepath, , work] of chosen) {
-    if (work === 0) await git.remove({ ...context, filepath });
-    else await git.add({ ...context, filepath, force });
-  }
+/**
+ * Native matches an operand that ends in `/` only as a directory: a work-tree directory, or one
+ * the index has entries under. Any other such operand matches nothing and exits 128 before
+ * anything is staged, and a symbolic link is one the operand reaches beyond.
+ */
+async function requireDirectoryOperand(context: GitContext, spec: string, path: string) {
+  if (!path.endsWith("/") || spec === ".") return;
+  const stats = await context.fs.promises.lstat(`${context.dir}/${spec}`).catch(() => undefined);
+  if (stats?.isDirectory()) return;
+  if (stats?.isSymbolicLink())
+    throw new GitFailure(`pathspec '${path}' is beyond a symbolic link`);
+  const prefix = `${spec}/`;
+  if ((await git.listFiles(context)).some((file) => file.startsWith(prefix))) return;
+  throw new GitFailure(`pathspec '${path}' did not match any files`);
 }
 
-async function requirePath(context: GitContext, spec: string, rows: git.StatusRow[]) {
-  if (spec === "." || rows.some(([path]) => selected(path, [spec]))) return;
-  if (await git.isIgnored({ ...context, filepath: spec }))
-    throw new GitFailure(`'${spec}' is ignored`, 1);
+/**
+ * Native `cmd_add`: an operand that matches nothing exits 128 before anything is staged, and an
+ * ignored one is listed, the rest staged, and the command exits 1 once staging succeeded; a
+ * staging failure after the list still exits 128.
+ */
+async function addPaths(context: GitContext, specs: string[], update: boolean, force: boolean) {
+  await requireSafeNames(context);
+  // Upstream's scan writes refreshed stats to the index; `add` may still refuse a new path. Like
+  // native `ie_match_stat`, a file whose stats match its stage-0 entry outside the racy window is
+  // not read again, so `core.safecrlf` never judges it; changed stats list it as modified.
+  const rows = await git.statusMatrix({
+    ...context,
+    ignored: force,
+    refresh: false,
+    statChanges: true,
+  });
+  const ignored = force ? new Set<string>() : await ignoredUntracked(context, rows);
+  const refused: string[] = [];
+  for (const spec of specs) if (await ignoredOperand(context, spec, rows, ignored)) refused.push(spec);
+  const chosen = rows.filter(
+    ([filepath, head, , stage]) =>
+      !ignored.has(filepath) &&
+      selected(filepath, specs) &&
+      !(update && head === 0 && stage === 0),
+  );
+  // An unmerged path has no stage-0 entry to match, so adding it always resolves it.
+  const unmerged = await conflictStatus(context);
+  const added = chosen.filter(
+    ([filepath, , work, stage]) => work !== 0 && (work !== stage || unmerged.has(filepath)),
+  );
+  // Native `add_files_to_cache` stores changed tracked files before `add_files` lists the
+  // ignored operands and adds new files; each phase goes in full-path byte order, and
+  // `core.safecrlf` judges each file as its phase reaches it.
+  const paths = (rows: git.StatusRow[]) => rows.map(([filepath]) => filepath).sort(byteOrder);
+  const tracked = paths(added.filter(([, , , stage]) => stage !== 0));
+  const created = paths(added.filter(([, , , stage]) => stage === 0));
+  const removed = chosen.filter(([, , work]) => work === 0).map(([filepath]) => filepath);
+  requireNewPaths(context, tracked.concat(created));
+  await checkConversions(context.fs, tracked);
+  const beforeCreated = async () => {
+    if (refused.length) await listIgnored(context, refused);
+    await checkConversions(context.fs, created);
+  };
+  await stagePaths(context, { tracked, created, removed }, beforeCreated);
+  return refused.length ? 1 : 0;
+}
+
+/** Native `add_files`' list of ignored operands, printed before it stages the others. */
+async function listIgnored(context: GitContext, paths: readonly string[]) {
+  // Native's list is a sorted directory listing, so a path named twice appears once.
+  const listed = Array.from(new Set(paths)).sort(byteOrder);
+  const text = ["The following paths are ignored by one of your .gitignore files:"]
+    .concat(listed, [
+      "hint: Use -f if you really want to add them.",
+      'hint: Disable this message with "git config set advice.addIgnoredFile false"',
+      "",
+    ])
+    .join("\n");
+  await context.invocation.stderr(new TextEncoder().encode(text));
+}
+
+const encoder = new TextEncoder();
+
+/** Compare two names by their UTF-8 bytes, as native's `strcmp` orders them. */
+function byteOrder(a: string, b: string) {
+  const left = encoder.encode(a);
+  const right = encoder.encode(b);
+  const at = left.findIndex((byte, index) => byte !== right[index]);
+  if (at >= 0 && at < right.length) return left[at]! - right[at]!;
+  return left.length - right.length;
+}
+
+/**
+ * Native `add` sees a file that HEAD has but the index does not as untracked, so an ignore rule
+ * skips it, as after `git rm --cached` of a file `.gitignore` now names; `-f` adds it. The scan
+ * reports untracked ignored files only with `-f`, so these are the only rows to check.
+ */
+async function ignoredUntracked(context: GitContext, rows: git.StatusRow[]) {
+  const ignored = new Set<string>();
+  for (const [filepath, head, work, stage] of rows)
+    if (head !== 0 && stage === 0 && work !== 0 && (await git.isIgnored({ ...context, filepath })))
+      ignored.add(filepath);
+  return ignored;
+}
+
+/**
+ * Whether an operand names only ignored paths; one that names nothing exits 128. Native lists an
+ * ignored operand only when the path exists (`file_exists` in `cmd_add`), so a missing one fails
+ * the whole command before anything is staged, even when an ignore rule matches it.
+ */
+async function ignoredOperand(
+  context: GitContext,
+  spec: string,
+  rows: git.StatusRow[],
+  ignored: ReadonlySet<string>,
+) {
+  if (ignored.has(spec)) return true;
+  if (spec === "." || rows.some(([path]) => selected(path, [spec]))) return false;
+  if ((await present(context, spec)) && (await git.isIgnored({ ...context, filepath: spec })))
+    return true;
   throw new GitFailure(`pathspec '${spec}' did not match any files`);
+}
+
+async function present(context: GitContext, spec: string) {
+  return context.fs.promises.lstat(`${context.dir}/${spec}`).then(
+    () => true,
+    () => false,
+  );
 }
 
 async function gitStatus(context: GitContext, args: readonly string[]) {

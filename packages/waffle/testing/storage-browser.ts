@@ -4,12 +4,18 @@ import type { ExtentDisk } from "../vfs/diskfs/disk.js";
 import { DiskfsDriver } from "../vfs/diskfs/engine.js";
 import {
   FORMAT_MAJOR_V1,
+  LifecycleState,
   decodeSuperblockSlot,
   encodeSuperblockSlot,
   selectSuperblock,
+  unpackPbn,
 } from "../vfs/diskfs/format.js";
 import { IndexedDbExtentDisk } from "../vfs/diskfs/idb-disk.js";
 import { OpfsExtentDisk } from "../vfs/diskfs/opfs-disk.js";
+import {
+  WORKSPACE_CATALOG_NAME,
+  WORKSPACE_CATALOG_STORE,
+} from "../vfs/diskfs/workspace-catalog.js";
 import { workspaceDatabaseName } from "../vfs/diskfs/workspace-database.js";
 import { Errno, isVfsErrnoError } from "../vfs/errno.js";
 import type { RootedFilesystem } from "../vfs/public/types.js";
@@ -163,6 +169,38 @@ function sameRecord(left: StoredRecord | undefined, right: StoredRecord | undefi
   return sameValue(left.value, right.value);
 }
 
+/** The newest superblock slot of a closed volume, and the slot key it is stored under. */
+async function newestSlot(workspace: string) {
+  const slots = await readDiskRecords(workspace, META_KEYS);
+  const envelopes = slots.flatMap((slot, i) => {
+    const bytes = slot?.value;
+    const envelope = bytes instanceof Uint8Array ? decodeSuperblockSlot(bytes) : undefined;
+    return envelope ? [{ envelope, slot: i }] : [];
+  });
+  return envelopes.reduce((a, b) =>
+    b.envelope.commitSequence > a.envelope.commitSequence ? b : a,
+  );
+}
+
+/** The key of the root block the newest superblock slot of a closed volume points at. */
+async function activeRootKey(workspace: string): Promise<IDBValidKey> {
+  const { envelope } = await newestSlot(workspace);
+  const { extent, block } = unpackPbn(envelope.rootRef.pbn);
+  return ["block", extent, block];
+}
+
+/** Supersede a closed volume's newest slot with a valid DELETING one in the other slot. */
+async function seedDeletingSlot(workspace: string): Promise<void> {
+  const { envelope, slot } = await newestSlot(workspace);
+  const deleting = encodeSuperblockSlot({
+    ...envelope,
+    commitSequence: envelope.commitSequence + 1n,
+    lifecycle: LifecycleState.DELETING,
+    rootRef: { pbn: 0n, incarnation: 0n, crc: 0 },
+  });
+  await writeDiskRecords(workspace, [[META_KEYS[1 - slot]!, deleting]]);
+}
+
 /** Mount workspace 0, expect the mount to be refused, and expect `keys` to hold what they held. */
 async function expectRefusedUnchanged(
   open: OpenWorkspace,
@@ -280,6 +318,59 @@ async function seedControlRecord(workspace: string, record: unknown): Promise<vo
 
 function readControlRecord(workspace: string): Promise<unknown> {
   return withDiskStore(workspace, "readonly", (store) => idbRequest(store.get(["ctrl", "epoch"])));
+}
+
+/** Run `body` on a catalog connection, closing it after; the catalog store is made if missing. */
+async function withCatalogStore<T>(
+  mode: IDBTransactionMode,
+  body: (store: IDBObjectStore) => Promise<T>,
+): Promise<T> {
+  const request = indexedDB.open(WORKSPACE_CATALOG_NAME, 1);
+  request.onupgradeneeded = () => request.result.createObjectStore(WORKSPACE_CATALOG_STORE);
+  const db = await idbRequest(request);
+  try {
+    const tx = db.transaction(WORKSPACE_CATALOG_STORE, mode);
+    const done = new Promise<void>((resolve, reject) => {
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error);
+    });
+    const result = await body(tx.objectStore(WORKSPACE_CATALOG_STORE));
+    await done;
+    return result;
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * Run `body` with `workspace` catalogued as a removal a closed page left `deleting`, then drop the
+ * catalog row. The workspace's database itself belongs to the case's storage cleanup.
+ */
+async function withRemovalTombstone(workspace: string, body: () => Promise<void>): Promise<void> {
+  const info = {
+    id: workspace,
+    name: "tombstone",
+    backend: "indexeddb",
+    format: "waffle-diskfs-v1",
+    retention: "unknown",
+    metadata: {},
+    metadataVersion: 1,
+  };
+  const row = { info, state: "active", slots: ["deleting", "deleting"] };
+  await withCatalogStore("readwrite", (store) => idbRequest(store.put(row, workspace)));
+  try {
+    await body();
+  } finally {
+    await withCatalogStore("readwrite", (store) => idbRequest(store.delete(workspace)));
+  }
+}
+
+function catalogSlots(workspace: string): Promise<unknown> {
+  return withCatalogStore("readonly", async (store) => {
+    const row = (await idbRequest(store.get(workspace))) as { slots?: unknown } | undefined;
+    return row?.slots;
+  });
 }
 
 /** Start a runtime on the fixture's volume and check the error its filesystem start reports. */
@@ -625,6 +716,126 @@ function controlRecordCases(): readonly WorkspaceCase[] {
   }));
 }
 
+/**
+ * Rewrite a closed volume's active root as root record version 2 under its version 1 superblock,
+ * with the root checksum and the superblock's copy of it recomputed.
+ */
+async function seedRootVersion2(workspace: string, rootKey: IDBValidKey): Promise<void> {
+  const { envelope, slot } = await newestSlot(workspace);
+  const [stored] = await readDiskRecords(workspace, [rootKey]);
+  check(stored?.value instanceof Uint8Array, "The active root block is missing");
+  const root = new Uint8Array(stored.value);
+  const view = new DataView(root.buffer);
+  view.setUint32(4, 2, true);
+  const crc = crc32(root, 0, BLOCK_SIZE - 4);
+  view.setUint32(BLOCK_SIZE - 4, crc, true);
+  const superblock = encodeSuperblockSlot({ ...envelope, rootRef: { ...envelope.rootRef, crc } });
+  await writeDiskRecords(workspace, [
+    [rootKey, root],
+    [META_KEYS[slot]!, superblock],
+  ]);
+}
+
+type Damage = (workspace: string, rootKey: IDBValidKey) => Promise<void>;
+
+/** Move the newest superblock to `["meta", 0, "stray"]`, which no slot read takes. */
+async function seedStraySuperblock(workspace: string): Promise<void> {
+  const { slot } = await newestSlot(workspace);
+  const [stored] = await readDiskRecords(workspace, [META_KEYS[slot]!]);
+  await writeDiskRecords(workspace, [[["meta", 0, "stray"], stored!.value]], META_KEYS);
+}
+
+/** Leave only that stray superblock: every other record, the blocks included, is gone. */
+async function seedLoneStraySuperblock(workspace: string): Promise<void> {
+  await seedStraySuperblock(workspace);
+  const db = await openDiskDatabase(workspace);
+  const keys = await new Promise<IDBValidKey[]>((resolve, reject) => {
+    const req = db.transaction("disk", "readonly").objectStore("disk").getAllKeys();
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  }).finally(() => db.close());
+  const stray = JSON.stringify(["meta", 0, "stray"]);
+  await writeDiskRecords(
+    workspace,
+    [],
+    keys.filter((key) => JSON.stringify(key) !== stray),
+  );
+}
+
+const SLOTLESS_BLOCKS = "IndexedDB volume has blocks but no superblock slots";
+const RECORD_WITHOUT_CONTROL =
+  "IndexedDB volume has a record but no ownership control record or superblock slots";
+
+/**
+ * Damage a mount must report as an I/O error, never as a newer format or an empty volume. Each
+ * applies to a written, closed volume, under a future control schema or with no control record.
+ */
+function controlRecordDamageCases(): readonly WorkspaceCase[] {
+  const future = { schema: 2, epoch: 1 };
+  const table: readonly (readonly [string, Damage, string, typeof future | undefined])[] = [
+    [
+      "a missing root block",
+      (name, root) => writeDiskRecords(name, [], [root]),
+      "Missing root record block",
+      future,
+    ],
+    [
+      "blocks without superblock slots",
+      (name) => writeDiskRecords(name, [], META_KEYS),
+      SLOTLESS_BLOCKS,
+      future,
+    ],
+    [
+      "a stray key between the superblock slots",
+      (name) => writeDiskRecords(name, [[["meta", 0.5], new Uint8Array(BLOCK_SIZE)]], META_KEYS),
+      SLOTLESS_BLOCKS,
+      future,
+    ],
+    ["a superblock at a key extending slot 0", seedStraySuperblock, SLOTLESS_BLOCKS, future],
+    [
+      "a root of another version",
+      seedRootVersion2,
+      "Root record version 2 under a version 1 superblock",
+      future,
+    ],
+    [
+      "a superblock at a key extending slot 0",
+      seedStraySuperblock,
+      RECORD_WITHOUT_CONTROL,
+      undefined,
+    ],
+    [
+      "a lone superblock at a key extending slot 0",
+      seedLoneStraySuperblock,
+      RECORD_WITHOUT_CONTROL,
+      undefined,
+    ],
+  ];
+  return table.map(([what, damage, message, control]) => ({
+    label: control
+      ? `reports a future control schema over ${what} as an I/O error`
+      : `reports ${what} without a control record as an I/O error, never formatting`,
+    workspaces: 1,
+    backends: ["indexeddb"],
+    async run(open, _physical, workspace) {
+      const first = await open(0);
+      await first.writeFile("/kept.txt", "kept");
+      await first.dispose();
+      const name = workspace(0);
+      const root = await activeRootKey(name);
+      await damage(name, root);
+      if (control) await writeDiskRecords(name, [[EPOCH_KEY, control]]);
+      else await writeDiskRecords(name, [], [EPOCH_KEY]);
+      await expectRefusedUnchanged(
+        open,
+        name,
+        [EPOCH_KEY, ...META_KEYS, root],
+        expectCorrupt(message),
+      );
+    },
+  }));
+}
+
 /** The names in an OPFS directory, sorted, with a trailing slash on directories. */
 async function entryNames(dir: FileSystemDirectoryHandle): Promise<string[]> {
   const names: string[] = [];
@@ -634,9 +845,30 @@ async function entryNames(dir: FileSystemDirectoryHandle): Promise<string[]> {
   return names.sort();
 }
 
-const workspaceCases: readonly WorkspaceCase[] = [
-  {
-    label: "reports a diskfs meta entry of the wrong kind beside a legacy layout as an I/O error",
+type VolumeDamage = (volume: FileSystemDirectoryHandle) => Promise<unknown>;
+
+/**
+ * Damage to an OPFS diskfs volume that the legacy probe must report as an I/O error, never as a
+ * missing volume: each case leaves the extents and seeds a legacy `metadata` directory beside it.
+ */
+function legacyProbeDamageCases(): readonly WorkspaceCase[] {
+  const table: readonly (readonly [string, VolumeDamage, (name: string) => string])[] = [
+    [
+      "a diskfs meta entry of the wrong kind",
+      async (volume) => {
+        await volume.removeEntry("meta");
+        await volume.getDirectoryHandle("meta", { create: true });
+      },
+      () => 'OPFS entry "meta" is not a file',
+    ],
+    [
+      "diskfs extents without their meta file",
+      (volume) => volume.removeEntry("meta"),
+      (name) => `OPFS diskfs volume "${name}" has extent files but no "meta" file`,
+    ],
+  ];
+  return table.map(([what, damage, message]) => ({
+    label: `reports ${what} beside a legacy layout as an I/O error`,
     workspaces: 1,
     backends: ["opfs"],
     async run(open, _physical, workspace) {
@@ -646,9 +878,7 @@ const workspaceCases: readonly WorkspaceCase[] = [
       const name = workspace(0);
       const volume = await opfsVolumeDirectory(name);
       check(volume, `No OPFS volume for ${name}`);
-      // The volume's `meta` lease becomes a directory; its extents stay.
-      await volume.removeEntry("meta");
-      await volume.getDirectoryHandle("meta", { create: true });
+      await damage(volume);
       const legacyName = legacyOpfsDirectoryName(name);
       try {
         const root = await navigator.storage.getDirectory();
@@ -659,15 +889,19 @@ const workspaceCases: readonly WorkspaceCase[] = [
           (filesystem) => filesystem.dispose().then(() => undefined),
           (error: unknown) => error,
         );
-        check(refused !== undefined, "A volume with a directory for meta mounted");
-        expectCorrupt('OPFS entry "meta" is not a file')(refused);
+        check(refused !== undefined, `A volume with ${what} mounted`);
+        expectCorrupt(message(name))(refused);
         const after = await entryNames(volume);
         check(after.join() === before.join(), `The refusal changed the volume: ${after.join()}`);
       } finally {
         await removeOpfsDirectoryEntry(legacyName);
       }
     },
-  },
+  }));
+}
+
+const workspaceCases: readonly WorkspaceCase[] = [
+  ...legacyProbeDamageCases(),
   {
     label: "reports UNSUPPORTED_FORMAT when opening a future diskfs format",
     workspaces: 1,
@@ -728,6 +962,43 @@ const workspaceCases: readonly WorkspaceCase[] = [
     },
   },
   ...controlRecordCases(),
+  ...controlRecordDamageCases(),
+  {
+    label: "leaves a removal tombstone over a newer control schema for a build that reads it",
+    workspaces: 1,
+    backends: ["indexeddb"],
+    async run(_open, _measure, _workspace, fixture) {
+      const { workspace } = fixture(0);
+      const newer = { schema: 2, epoch: 1 };
+      await seedControlRecord(workspace, newer);
+      await withRemovalTombstone(workspace, async () => {
+        const { createBrowserWorkspacesApi } = await import("../vfs/public/browser-workspaces.js");
+        const api = createBrowserWorkspacesApi({
+          channelName: `waffle-storage-test-${crypto.randomUUID()}`,
+        });
+        await api.list();
+        // `remove` joins the removal the listing's sweep started, or runs its own.
+        const refusal = await api.remove(workspace).then(
+          () => undefined,
+          (error: unknown) => error,
+        );
+        check(
+          (refusal as { code?: unknown } | undefined)?.code === "UNSUPPORTED_FORMAT",
+          `Removing a newer-schema volume reported ${String(refusal)}`,
+        );
+        const stored = (await readControlRecord(workspace)) as typeof newer | undefined;
+        check(
+          stored?.schema === newer.schema && stored.epoch === newer.epoch,
+          "The refused removal deleted or rewrote the newer control record",
+        );
+        const slots = (await catalogSlots(workspace)) as readonly string[] | undefined;
+        check(
+          slots?.[0] === "deleting" && slots[1] === "deleting",
+          `The refused removal changed the tombstone to ${String(slots)}`,
+        );
+      });
+    },
+  },
   {
     label: "reports a stored undefined control record as an I/O error and leaves it in place",
     workspaces: 1,
@@ -834,6 +1105,23 @@ const workspaceCases: readonly WorkspaceCase[] = [
       check(future.length > 0, "The volume has no superblock to rewrite");
       await writeDiskRecords(name, future);
       await expectRefusedUnchanged(open, name, [EPOCH_KEY, ...META_KEYS]);
+    },
+  },
+  {
+    label: "reports a deleting volume under a future control schema as UNSUPPORTED_FORMAT",
+    workspaces: 1,
+    backends: ["indexeddb"],
+    async run(open, _physical, workspace) {
+      await (await open(0)).dispose();
+      const name = workspace(0);
+      await seedDeletingSlot(name);
+      await writeDiskRecords(name, [[EPOCH_KEY, { schema: 2, epoch: 1 }]]);
+      await expectRefusedUnchanged(
+        open,
+        name,
+        [EPOCH_KEY, ...META_KEYS],
+        expectUnsupported("Unknown IndexedDB adapter control schema: 2"),
+      );
     },
   },
   {

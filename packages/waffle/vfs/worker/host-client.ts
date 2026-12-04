@@ -615,22 +615,40 @@ export class VfsWorkerHostClient {
    */
   createViewPort(grants: RuntimeViewGrants): MessagePort {
     const root = grants.filesystem ? this.handleOf(grants.filesystem.root) : undefined;
-    const channel = new MessageChannelConstructor();
+    // The caller's end stays answerable here: the kernel answers once, on its own channel, and
+    // that answer is relayed. A request that fails unanswered is refused on the caller's end.
+    const view = new MessageChannelConstructor();
+    const kernel = new MessageChannelConstructor();
+    let answered = false;
+    const answer = (message: unknown, transfer: Transferable[] = []): void => {
+      if (answered) return;
+      answered = true;
+      kernel.port2.close();
+      view.port1.postMessage(message, transfer);
+      view.port1.close();
+    };
+    kernel.port2.onmessage = (event: MessageEvent) => {
+      const fsPort = (event.data as { readonly fsPort?: MessagePort } | null)?.fsPort;
+      answer(event.data, fsPort ? [fsPort] : []);
+    };
     void this.call(
       {
         type: "viewPort",
-        port: channel.port1,
+        port: kernel.port1,
         writable: grants.filesystem?.writable ?? false,
         terminals: Array.from(grants.terminals ?? [], (t) => ({ id: t.id })),
         surfaces: Array.from(grants.surfaces ?? [], (s) => ({ id: s.id })),
         ...(root !== undefined ? { root } : {}),
       },
-      [channel.port1],
+      [kernel.port1],
     ).catch((error: unknown) => {
-      // The worker delivers the grant or refusal on the view channel itself.
-      if (!(error instanceof ReplySendError)) channel.port2.close();
+      // A lost success reply still means the worker answered on the view channel; a lost
+      // refusal reply means it never did.
+      if (error instanceof ReplySendError && error.succeeded) return;
+      const message = error instanceof Error ? error.message : String(error);
+      answer({ kind: "view-error", message });
     });
-    return channel.port2;
+    return view.port2;
   }
 
   /**

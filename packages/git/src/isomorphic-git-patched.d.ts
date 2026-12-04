@@ -33,8 +33,37 @@ declare module "isomorphic-git" {
     gitdir: string,
     ref: string,
   ): Promise<string | undefined>;
+  /**
+   * The sorted object IDs a pack index lists, read through the command's pack index cache; null
+   * for an index without a regular pack beside it, which native never registers, and undefined
+   * for one native `load_idx` refuses. A version 1 index is refused with an error whose
+   * `code` is `UnsupportedPackIndex`.
+   */
+  export function packIndexObjects(
+    fs: GitFilesystem,
+    cache: object,
+    filename: string,
+  ): Promise<readonly string[] | null | undefined>;
   /** Upstream's config reader and writer, which the core entry already bundles. */
   export const GitConfigManager: typeof ConfigManager;
+  /**
+   * `sizeChanges: false` lists a file whose size alone changed as unmodified. `statChanges: true`
+   * lists a file whose stats differ from its index entry outside the racy window as modified,
+   * whatever its content hashes to.
+   */
+  export function statusMatrix(args: {
+    fs: FsClient;
+    dir: string;
+    gitdir?: string;
+    ref?: string;
+    filepaths?: string[];
+    filter?: (filepath: string) => boolean;
+    cache?: object;
+    ignored?: boolean;
+    refresh?: boolean;
+    sizeChanges?: boolean;
+    statChanges?: boolean;
+  }): Promise<StatusRow[]>;
 }
 
 declare module "isomorphic-git/managers" {

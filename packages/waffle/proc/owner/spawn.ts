@@ -36,6 +36,7 @@ import { retainChildToken } from "../worker-pipes.js";
 import { MAX_SPAWN_FDS } from "../../vfs/transport/lane-layout.js";
 import { KernelLaneLost } from "./kernel-lane.js";
 import type { OwnerLaneView } from "./lane.js";
+import type { ForwardedSpawnBacking } from "./backing.js";
 
 /** One process directory the page adopted, with the shared allocators its spawns draw from. */
 export interface OwnerRoot {
@@ -87,6 +88,8 @@ export interface OwnerSpawnRequest {
 
 /** Everything the page needs to register or reject the child. It owns the stamp unit. */
 export interface OwnerLaunchPayload {
+  readonly forwardedBacking?: ForwardedSpawnBacking;
+  readonly sourceImage?: number;
   readonly root: number;
   readonly transport: WorkerProcessTransport;
   readonly request: SpawnRequest;
@@ -181,6 +184,7 @@ export async function serveSpawn(
   // The child is published; from here on its outcome, not a refusal, reports any failure.
   host.launch({
     root: image.root.key,
+    sourceImage: image.key,
     transport,
     request: prepared.request,
     vfsPid: prepared.vfsPid,

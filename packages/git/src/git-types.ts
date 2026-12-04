@@ -20,6 +20,11 @@ export interface GitStat {
   readonly ino: number;
   readonly mtimeMs: number;
   readonly ctimeMs: number;
+  /** Exact times, which upstream prefers to the millisecond doubles when given. */
+  readonly mtimeSeconds?: number;
+  readonly mtimeNanoseconds?: number;
+  readonly ctimeSeconds?: number;
+  readonly ctimeNanoseconds?: number;
   readonly uid: number;
   readonly gid: number;
   readonly dev: number;
@@ -52,7 +57,8 @@ export interface GitFilesystem {
     stat(path: string): Promise<GitStat>;
     lstat(path: string): Promise<GitStat>;
     readlink(path: string): Promise<string>;
-    symlink(target: string, path: string): Promise<void>;
+    /** The target is bytes when it comes from a blob: a POSIX link target need not be UTF-8. */
+    symlink(target: string | Uint8Array, path: string): Promise<void>;
     /** The canonical absolute path, symbolic links resolved, as POSIX `realpath`. */
     realpath(path: string): Promise<string>;
   };

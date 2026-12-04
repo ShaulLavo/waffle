@@ -1,6 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { KernelLaneLost, LaneKernel, type KernelLaneStep } from "../proc/owner/kernel-lane.js";
 import { wakeVfsLaneLost } from "../vfs/runtime-bridge.js";
+import { collectGarbage } from "./collect-garbage.js";
 import { VfsEngine } from "../vfs/engine.js";
 import type { AuthorityRequest } from "../vfs/transport/authority-lane.js";
 import { VfsKernelDispatcher } from "../vfs/transport/kernel-dispatcher.js";
@@ -260,4 +261,15 @@ test("the owner's release waits for a parked clone to drop its view of the lane"
   await owner.stopped().then(() => order.push("released"));
   await spawned;
   expect(order).toEqual(["clone lost, published true", "released"]);
+});
+
+test("a stopped lane keeps no view of its buffer while the owner still holds the lane", async () => {
+  // The owner keeps its LaneKernel after the stop; only the lane's own view could pin the buffer.
+  const held = (() => {
+    const sab = new SharedArrayBuffer(LANE_TOTAL_BYTES);
+    return { kernel: new LaneKernel(sab, 1, undefined, NO_RECHECK), buffer: new WeakRef(sab) };
+  })();
+  await held.kernel.stopped();
+  expect(await collectGarbage(() => held.buffer.deref() === undefined, 3_000)).toBe(true);
+  expect(held.kernel).toBeInstanceOf(LaneKernel);
 });

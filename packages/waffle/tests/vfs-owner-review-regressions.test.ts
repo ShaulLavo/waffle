@@ -763,10 +763,10 @@ for (const first of ["dispose", "fault"] as const)
     for (let turn = 0; turn < 10; turn++) await Promise.resolve();
     authorityLane(fs);
     expect(charges()).toBe(before + 1);
-    const reported: unknown[] = [];
-    await owner.retryStop((error) => reported.push(error));
+    expect(owner.stopFailure).toMatchObject({ error: { message: "terminate failed" } });
+    owner.retryStop();
     expect(attempts).toBe(2);
-    expect(reported).toMatchObject([{ message: "terminate failed" }]);
+    expect(owner.stopFailure).toBeUndefined();
     await until(() => authorityLaneCount(fs) === 0, "the lane's retirement");
     expect(charges()).toBe(before);
     await fs.dispose();
@@ -3438,4 +3438,19 @@ test("OPFS disposal cancels hung legacy probe, hung bootstrap, and cancelled han
   await healthyAfterBootCancel.close();
   verifyChannel.port1.close();
   verifyChannel.port2.close();
+});
+
+test("a lane admission still in flight settles when the page stops the kernel itself", async () => {
+  const { fs, fake } = await ledgerRealm();
+  // The kernel took the lane, but this page stops it before the reply: no reply can come now.
+  dropReplies(fake, "attachAuthorityLane");
+  const lane = fs.openSpawnLane(() => {});
+  await until(() => laneCount(fake) === 1, "the kernel's admission of the owner's lane");
+  const { admission } = authorityLane(fs);
+  // Disposal that stops waiting on the kernel (#911) stops it directly, without its dispose reply.
+  (Reflect.get(fs, "stopKernel") as () => void).call(fs);
+  expect(await settlesWithin(admission)).toBe(true);
+  expect(await settlesWithin(fs.fenceSpawnLane(lane.laneId))).toBe(true);
+  fs.releaseSpawnLane(lane.laneId);
+  expect(authorityLaneCount(fs)).toBe(0);
 });
