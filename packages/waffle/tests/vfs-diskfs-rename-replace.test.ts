@@ -285,47 +285,59 @@ describe("diskfs reads racing a replacement", () => {
     HANG_CAP_MS,
   );
 
-  test(
-    "a lookup that starts after a page rewrite and before its root is published sees a whole tree",
-    async () => {
-      const driver = await openDiskfs();
-      const root = await mountRoot(driver);
-      // The first create leaves the directory's entry page pending, so the next rewrites it.
-      await writeBytes(root, "a", enc.encode("a"));
-      const aIno = (await root.stat("a")).ino;
-      const rootIno = (await root.stat(".")).ino;
+  for (const outcome of ["publishes", "rolls back"] as const) {
+    test(
+      `a lookup that starts after a page rewrite sees a whole tree when the op ${outcome}`,
+      async () => {
+        const driver = await openDiskfs();
+        const root = await mountRoot(driver);
+        // The first create leaves the directory's entry page pending, so the next rewrites it.
+        await writeBytes(root, "a", enc.encode("a"));
+        const aIno = (await root.stat("a")).ino;
+        const rootIno = (await root.stat(".")).ino;
 
-      const inner = internals(driver);
-      let rewrites = 0;
-      const rewrite = inner.updatePendingNodeInPlace.bind(driver);
-      inner.updatePendingNodeInPlace = (...args) => {
-        rewrites++;
-        return rewrite(...args);
-      };
-      const put = inner.btree.put.bind(inner.btree);
-      const held = gate();
-      let armed = true;
-      inner.btree.put = async (tree, key, value) => {
-        const entries = tree === inner.roots.dirEntries;
-        const before = rewrites;
-        const next = await put(tree, key, value);
-        if (armed && entries && rewrites > before) {
+        const inner = internals(driver);
+        let rewrites = 0;
+        const rewrite = inner.updatePendingNodeInPlace.bind(driver);
+        inner.updatePendingNodeInPlace = (...args) => {
+          rewrites++;
+          return rewrite(...args);
+        };
+        // Park the op after it rewrites the entry page and before it publishes the new root.
+        const put = inner.btree.put.bind(inner.btree);
+        const held = gate();
+        let armed = true;
+        inner.btree.put = async (tree, key, value) => {
+          const entries = tree === inner.roots.dirEntries;
+          const before = rewrites;
+          const next = await put(tree, key, value);
+          if (!armed || !entries || rewrites === before) return next;
           armed = false;
           await held.pause();
-        }
-        return next;
-      };
+          if (outcome === "rolls back") throw new VfsErrnoError(Errno.EIO, "injected fault");
+          return next;
+        };
 
-      const create = writeBytes(root, "b", enc.encode("b"));
-      await held.reached;
-      const lookup = driver.lookup(ROOT_CALLER, rootIno, enc.encode("a"));
-      held.release();
-      await create;
-      expect((await lookup)?.inode.ino).toBe(aIno);
-      expect(dec.decode((await root.readFile("b")).bytes)).toBe("b");
-    },
-    HANG_CAP_MS,
-  );
+        const create = writeBytes(root, "b", enc.encode("b")).then(
+          () => "created",
+          (err: unknown) => errorLabel(err),
+        );
+        await held.reached;
+        const lookup = driver.lookup(ROOT_CALLER, rootIno, enc.encode("a"));
+        held.release();
+        expect((await lookup)?.inode.ino).toBe(aIno);
+        if (outcome === "publishes") {
+          expect(await create).toBe("created");
+          expect(dec.decode((await root.readFile("b")).bytes)).toBe("b");
+          return;
+        }
+        expect(await create).toBe(`errno ${Errno.EIO}: injected fault`);
+        await expect(root.stat("b")).rejects.toMatchObject({ errno: Errno.ENOENT });
+        expect(dec.decode((await root.readFile("a")).bytes)).toBe("a");
+      },
+      HANG_CAP_MS,
+    );
+  }
 
   test(
     "an open that races the old file's reclamation returns an fd on the new file",
