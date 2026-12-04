@@ -1,4 +1,5 @@
 import { createRuntime, type ProcessService, type RuntimeSupervisor } from "../runtime.js";
+import { ownerWorker } from "./owner-page-helpers.js";
 import { DescriptorTable } from "../core/descriptors.js";
 import {
   createWorkerProcessTransport,
@@ -92,7 +93,11 @@ async function harness() {
     }
   };
   const runtime = createRuntime({
-    workers: { fs: "/fs-worker.js" },
+    // The owner Worker uses the native constructor, so `created` counts guests only.
+    workers: {
+      fs: "/fs-worker.js",
+      processOwner: ownerWorker(NativeWorker, "/process-owner-worker.js"),
+    },
     filesystem: { storage: "memory" },
     memoryGroups: { members: 4, budgetBytes: 256 * 1024 * 1024, stackBytes: 64 * 1024 },
   });
@@ -151,7 +156,6 @@ async function harness() {
     descriptors,
     codec: { export: unused, import: unused, discard: unused },
     postMessage: (message) => notices.push(message),
-    prepareSpawn: () => ({ data: { filesystem: runtime.filesystem.createIdentity() } }),
   });
   const service: ProcessService = await runtime.processes();
   const flush = async () => {
@@ -159,10 +163,11 @@ async function harness() {
   };
   await runtime.filesystem.writeFile("/member", source);
   await service.adoptRuntimeRoot(root, { memory: [] });
+  client.options.processOwner = service.processOwner(root.pid);
   const supervisor: RuntimeSupervisor = await service.ready();
   await runtime.filesystem.mkdirp("/tmp");
   const launch = async (role: string, cwd = "/", worker?: unknown): Promise<number> => {
-    const pid = client.spawn(root.pid, {
+    const pid = await client.spawnAsync(root.pid, {
       executable: "/member",
       argv: [role],
       env: {},
@@ -172,6 +177,7 @@ async function harness() {
       ...(worker === undefined ? {} : { worker: worker as Record<string, unknown> }),
     });
     await flush();
+    await service.admitted(pid).catch(() => {});
     await supervisor.start(pid).catch(() => {});
     return pid;
   };

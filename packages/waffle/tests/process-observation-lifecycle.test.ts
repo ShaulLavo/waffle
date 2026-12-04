@@ -22,8 +22,9 @@ import {
   createWorkerProcessTransport,
   WorkerProcessClient,
   workerProcessState,
-  type WorkerProcessMessage,
 } from "../proc/worker-client.ts";
+import type { OwnerPageMessage } from "../proc/owner/service.ts";
+import { inProcessOwner, spawnableFilesystem } from "./owner-page-helpers.ts";
 import { OutcomeCell, readOutcome } from "../proc/outcome.ts";
 import { testReservations } from "../tests/fixtures/shared-memory-platform.ts";
 
@@ -104,15 +105,18 @@ for (const mode of [
       adapter: "fixture",
       interruptible: true,
     });
+    // The in-process owner stays out of the swapped Worker constructor's counts.
+    const owner = inProcessOwner();
     const broker = new BrowserProcessBroker({
       reservations: testReservations(),
       identities,
       table,
       registry,
+      processOwnerWorker: owner.source,
       onError(error) {
         errors.push(String(error));
       },
-      filesystem: {
+      filesystem: spawnableFilesystem({
         connect(identity) {
           const connection = connectFilesystemIdentity(identity);
           ports.push(connection.client.port, connection.server.port);
@@ -121,7 +125,7 @@ for (const mode of [
         revoke: revokeFilesystem,
         reap: reapFilesystem,
         quiesce: waitForFilesystemQuiescence,
-      },
+      }),
       launch(context) {
         return broker.launchWorker<
           RuntimeWorkerRequest & { gate: SharedArrayBuffer; boundary: "initial" | "runtime" }
@@ -147,26 +151,23 @@ for (const mode of [
     });
     root.data = { filesystem: createFilesystemIdentity() };
     const descriptors = new DescriptorTable();
-    const messages: WorkerProcessMessage[] = [];
-    const parent = new WorkerProcessClient({
-      transport: root,
-      descriptors,
-      codec: {
-        export() {
-          throw new Error("no descriptor export");
+    let parent!: WorkerProcessClient;
+    const client = () =>
+      new WorkerProcessClient({
+        transport: root,
+        descriptors,
+        codec: {
+          export() {
+            throw new Error("no descriptor export");
+          },
+          import() {
+            throw new Error("no descriptor import");
+          },
+          discard() {},
         },
-        import() {
-          throw new Error("no descriptor import");
-        },
-        discard() {},
-      },
-      postMessage(message) {
-        messages.push(message);
-      },
-      prepareSpawn() {
-        return { data: { filesystem: createFilesystemIdentity() } };
-      },
-    });
+        postMessage() {},
+        processOwner: broker.processOwner(root.pid),
+      });
     const release = (index: number) => {
       Atomics.store(gate, index, 1);
       Atomics.notify(gate, index);
@@ -175,7 +176,8 @@ for (const mode of [
     try {
       globalThis.Worker = DelayedStopWorker;
       await broker.adoptRuntimeRoot(root, { memory: [] });
-      const pid = parent.spawn(parent.pid, {
+      parent = client();
+      const pid = await parent.spawnAsync(parent.pid, {
         executable: "fixture",
         argv: [],
         env: {},
@@ -183,7 +185,7 @@ for (const mode of [
         job: -1,
         fds: [],
       });
-      for (const message of messages) await broker.runtimeMessage(message, parent.pid);
+      await broker.admitted(pid);
       const supervisor = await broker.ready();
       await supervisor.start(pid);
       const transport = broker.transportFor(pid);
@@ -216,7 +218,9 @@ for (const mode of [
       let successorBytes: Uint8Array | undefined;
       let successor: ReturnType<typeof workerProcessState> | undefined;
       if (mode === "kill-wait" || expired || acquisition) {
-        const nextPid = parent.spawn(parent.pid, {
+        // The successor's row is committed; its launch payload stays in flight.
+        owner.workers[0]!.hold();
+        const nextPid = await parent.spawnAsync(parent.pid, {
           executable: "fixture",
           argv: [],
           env: {},
@@ -224,11 +228,12 @@ for (const mode of [
           job: parent.job,
           fds: [],
         });
-        const next = messages.find(
-          (message) => message.operation === "spawn" && message.transport.pid === nextPid,
+        const held = (owner.workers[0] as unknown as { held?: OwnerPageMessage[] }).held ?? [];
+        const next = held.find(
+          (message) => message.type === "launch" && message.payload.transport.pid === nextPid,
         );
-        if (!next || next.operation !== "spawn") throw new Error("missing successor");
-        successor = workerProcessState(next.transport);
+        if (next?.type !== "launch") throw new Error("missing successor");
+        successor = workerProcessState(next.payload.transport);
         if (expired) expect(successor.slot).toBe(state.slot);
         else expect(successor.slot).not.toBe(state.slot);
         expect(successor.pid).not.toBe(pid);

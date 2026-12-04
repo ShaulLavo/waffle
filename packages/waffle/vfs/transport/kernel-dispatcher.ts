@@ -352,23 +352,6 @@ export class VfsKernelDispatcher {
     }
   }
 
-  discardExportedFd(transferId: bigint): Promise<void> {
-    return this.wasiExt.discardFd(transferId);
-  }
-
-  readExportedFd(transferId: bigint, offset: bigint, length: number): Promise<Uint8Array> {
-    return this.wasiExt.readExportedFd(transferId, offset, length);
-  }
-
-  writeExportedFd(
-    transferId: bigint,
-    offset: bigint,
-    bytes: Uint8Array,
-    append: boolean,
-  ): Promise<{ readonly written: number; readonly offset: bigint }> {
-    return this.wasiExt.writeExportedFd(transferId, offset, bytes, append);
-  }
-
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;

@@ -14,9 +14,10 @@ import { VfsWorkerHostClient } from "../../vfs/worker/host-client.js";
 import { createBrowserWorkspacesApi } from "../../workspaces.js";
 import { installFakeBrowserStorage } from "./fake-browser-storage.js";
 import { FakeOpfsDirectory } from "./fake-opfs.js";
-import { kernelWorkerClass } from "./runtime-kernel-worker.js";
+import { kernelWorkerClass, useKernelWorkerLocation } from "./runtime-kernel-worker.js";
 
 const { locks } = installFakeBrowserStorage();
+useKernelWorkerLocation();
 const opfsRoot = new FakeOpfsDirectory();
 /** While set, `getDirectory()` records its caller's entry and never answers. */
 let directoryHang: { entered: boolean } | undefined;

@@ -63,14 +63,14 @@ export async function openAsync() {
   });
   root.data = { filesystem: runtime.filesystem.createIdentity() };
   rootPid = root.pid;
+  await service.adoptRuntimeRoot(root, { memory: [], stop: () => descriptors.dispose() });
   client = new WorkerProcessClient({
     transport: root,
     descriptors,
     codec: createWorkerPipeCodec(),
     postMessage: (message) => notices.push(message),
-    prepareSpawn: () => ({ data: { filesystem: readyRuntime().filesystem.createIdentity() } }),
+    processOwner: service.processOwner(root.pid),
   });
-  await service.adoptRuntimeRoot(root, { memory: [], stop: () => descriptors.dispose() });
   await runtime.display();
 }
 function readyRuntime(): Runtime {
@@ -81,11 +81,10 @@ function readyRuntime(): Runtime {
 export async function launchAsync(args: string[] = [], slot = 0) {
   if (runs.has(slot)) throw new Error("Async slot still owned");
   const runtime = readyRuntime(),
-    service = await runtime.processes(),
-    supervisor = await service.ready();
+    service = await runtime.processes();
   const { input, output } = gpuFixturePipes(descriptors, rootPid);
   grant = (await runtime.display()).grant({ surfaces: [], gpu: true });
-  const pid = client.spawn(rootPid, {
+  const pid = await client.spawnAsync(rootPid, {
     executable: "/bin/async",
     argv: ["async"].concat(args),
     env: {},
@@ -99,7 +98,7 @@ export async function launchAsync(args: string[] = [], slot = 0) {
   });
   runs.set(slot, { pid, input, output, grant, text: "" });
   while (notices.length) await service.runtimeMessage(notices.shift()!, rootPid);
-  await supervisor.start(pid);
+  await service.admitted(pid);
   return { pid };
 }
 function run(slot: number): Run {

@@ -63,6 +63,7 @@ await runIsolatedPages({
     "/host-transport.js": "host-transport-browser.ts",
     "/worker.js": "fixtures/process-start-worker.ts",
     "/fs-worker.js": "../browser/fs-worker.ts",
+    "/process-owner-worker.js": "../browser/process-owner-worker.ts",
     "/notification-worker.js": "../browser/notification-worker.ts",
   },
   route(path, headers) {

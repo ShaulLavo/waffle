@@ -132,7 +132,9 @@ test("a rejected duplicate adoption preserves the admitted root's bootstrap and 
 });
 
 test("group reply refusal aborts the unlaunched member while retaining its pooled backing charge", async () => {
-  const budget = controlQuota + 8 + registryBytes + 2 * 65_536 + 16_400;
+  // `ownerFault`: the process owner's fault word, charged for the broker's life.
+  const ownerFault = 4;
+  const budget = controlQuota + 8 + ownerFault + registryBytes + 2 * 65_536 + 16_400;
   const f = fixture(budget);
   try {
     await f.broker.adoptRuntimeRoot(f.root, { memory: [], stop() {} });

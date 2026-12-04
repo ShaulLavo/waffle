@@ -1,14 +1,24 @@
 import { parentPort, workerData } from "node:worker_threads";
 import { DescriptorTable } from "../../core/descriptors.js";
-import { TestVfs, createTestVfsIdentity } from "../vfs-test-fs.js";
+import { TestVfs } from "../vfs-test-fs.js";
 import { ProcessABI, ProcessSignalExit } from "../../proc/abi.js";
-import { WorkerProcessClient, type WorkerProcessTransport } from "../../proc/worker-client.js";
+import {
+  WorkerProcessClient,
+  type WorkerProcessOwner,
+  type WorkerProcessTransport,
+} from "../../proc/worker-client.js";
 import { controlLoad } from "../../proc/control.js";
 import { SIGNAL_PENDING } from "../../proc/signals.js";
 
 // A shell-shaped runtime root: it handles TERM, opts one background job into
 // caller-fatal cleanup, leaves a sibling detached, then makes one CLEANUP wait.
-const data: { transport: WorkerProcessTransport; gate: Int32Array; fatal: boolean } = workerData;
+// `processOwner` is the root image's process-owner channel; the driver transfers its port.
+const data: {
+  transport: WorkerProcessTransport;
+  processOwner: WorkerProcessOwner;
+  gate: Int32Array;
+  fatal: boolean;
+} = workerData;
 const descriptors = new DescriptorTable();
 const client = new WorkerProcessClient({
   transport: data.transport,
@@ -23,7 +33,7 @@ const client = new WorkerProcessClient({
     discard() {},
   },
   postMessage: (message) => parentPort!.postMessage(message),
-  prepareSpawn: () => ({ data: { filesystem: createTestVfsIdentity() } }),
+  processOwner: data.processOwner,
 });
 const fs = new TestVfs();
 const memory = new WebAssembly.Memory({ initial: 1 });

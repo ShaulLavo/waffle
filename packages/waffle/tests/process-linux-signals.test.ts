@@ -295,7 +295,7 @@ for (const winner of [
 ] as const)
   test(`ABI explicit default preserves existing ${winner.kind} ${winner.code}`, async () => {
     const { WasiExit } = await import("../core");
-    const { waitStatus } = await import("../proc/wait-status");
+    const { waitStatus } = await import("../proc/outcome");
     const f = fixture();
     try {
       const selected = claimOutcome(f.record.outcome, winner);
