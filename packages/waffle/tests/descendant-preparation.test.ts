@@ -273,6 +273,23 @@ test("a real descendant preparation defers terminal futex sealing and retries on
   }
 });
 
+test("descendant preparation clones its claims through the captured native", async () => {
+  const f = fixture({ launch: (context) => void context.started() });
+  const t = await shellTerminal(f);
+  const metadata = { value: "child claim" };
+  const originalClone = globalThis.structuredClone;
+  globalThis.structuredClone = () => {
+    throw new Error("replacement structuredClone used by descendant preparation");
+  };
+  try {
+    await f.spawn(t.root, { metadata });
+    expect(t.seen[0]?.data.metadata).toEqual(metadata);
+    expect(t.seen[0]?.data.metadata).not.toBe(metadata);
+  } finally {
+    globalThis.structuredClone = originalClone;
+  }
+});
+
 test("a same-job grandchild admitted by the root reads its inherited terminal", async () => {
   const f = fixture({ launch: (context) => void context.started() });
   const t = await shellTerminal(f);

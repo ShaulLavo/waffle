@@ -146,8 +146,8 @@ jobs:
           version=$(jq -er .version "$receipt")
           [[ "$version" =~ ^[0-9]+[.][0-9]+[.][0-9]+$ ]]
           tag="@waffle-os/relay@$version"
-          git fetch origin "refs/tags/$tag:refs/tags/$tag"
-          test "$(git rev-parse "refs/tags/$tag^{commit}")" = "$(git rev-parse HEAD)"
+          git fetch --no-tags origin "refs/tags/$tag"
+          test "$(git rev-parse "FETCH_HEAD^{commit}")" = "$(git rev-parse HEAD)"
           test "$(jq -er .sourceCommit "$receipt")" = "$(git rev-parse HEAD)"
           release=$(gh release view "$tag" --json databaseId,isDraft)
           id=$(jq -er 'select(.isDraft == false) | .databaseId' <<< "$release")
