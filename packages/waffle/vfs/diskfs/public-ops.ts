@@ -36,6 +36,7 @@ import {
 import {
   KeyTag,
   decodeDirEntryName,
+  decodeFileBlockPage,
   encodeDirEntryKey,
   encodeDirEntryPrefix,
   encodeFileBlockKey,
@@ -470,19 +471,12 @@ async function rekeyStageBlocks(
   let afterKey: Uint8Array | undefined;
   while (true) {
     const batch = await host.btree.scanPrefix(host.roots.fileBlocks, stagePrefix, afterKey, 128);
-    for (const entry of batch) {
-      const pageIdx = new DataView(entry.key.buffer, entry.key.byteOffset + 9, 8).getBigUint64(
-        0,
-        false,
-      );
-      const fb = decodeFileBlock(entry.value);
-      host.roots.fileBlocks = await host.btree.put(
-        host.roots.fileBlocks,
-        encodeFileBlockKey(targetIno, pageIdx),
-        encodeFileBlock(fb),
-      );
-      copiedBlocks++;
-    }
+    const rekeyed = batch.map(({ key, value }) => ({
+      key: encodeFileBlockKey(targetIno, decodeFileBlockPage(key)),
+      value: encodeFileBlock(decodeFileBlock(value)),
+    }));
+    host.roots.fileBlocks = await host.btree.putSortedBatch(host.roots.fileBlocks, rekeyed);
+    copiedBlocks += BigInt(batch.length);
     if (batch.length < 128) break;
     afterKey = batch[batch.length - 1]!.key;
   }
