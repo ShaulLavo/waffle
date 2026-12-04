@@ -10,6 +10,7 @@ import { VFS_LANE_BYTES } from "../vfs/runtime-bridge.js";
 import type { ProcessContext } from "../proc/types.js";
 import { kernelWorkerClass, type KernelWorkerFake } from "./fixtures/runtime-kernel-worker.js";
 import { runtimeStopControlPath } from "./fixtures/runtime-stop-control.js";
+import { collectUntil } from "./collect-garbage.js";
 
 const emptyModule = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
 const bytes = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]);
@@ -844,13 +845,7 @@ test("compiled program loaders release their owned source while registration sta
   expect(owned!.deref()?.byteLength).toBe(source.byteLength);
   await runtime.processes();
   const first = await registry!.resolve("/snapshot");
-  let released = false;
-  for (let round = 0; round < 20 && !released; round++) {
-    await Bun.sleep(5);
-    Bun.gc(true);
-    released = owned!.deref() === undefined;
-  }
-  expect(released).toBe(true);
+  await collectUntil(() => owned!.deref() === undefined, "collection of the registered source");
   expect((await registry!.resolve("/snapshot")).module).toBe(first.module);
   const executable = await registry!.check("/snapshot");
   if ("command" in executable) throw new Error("Expected a compiled program loader");

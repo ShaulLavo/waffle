@@ -48,6 +48,7 @@ import type { KernelWorkerRequest } from "../vfs/worker/protocol.js";
 import { hookKernelRequests, kernelWorkerClass } from "./fixtures/runtime-kernel-worker.js";
 import { testReservations } from "./fixtures/shared-memory-platform.js";
 import { attachOwner, ownerWorker } from "./owner-page-helpers.js";
+import { collectUntil } from "./collect-garbage.js";
 
 // One memory page with a declared maximum, so a bounded ledger can admit the image.
 const moduleBytes = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 5, 4, 1, 1, 1, 1]);
@@ -331,18 +332,6 @@ async function fixture(
 
 function request(executable: string, fds: ExecRequest["fds"] = []): ExecRequest {
   return { executable, argv: [executable], env: {}, cwd: "/", fds };
-}
-
-/**
- * Collect until `settled` holds; receipts for unreachable lanes arrive asynchronously, later
- * when other suites share the heap. Resolves either way; the caller asserts the outcome.
- */
-async function collect(settled: () => boolean = () => true): Promise<void> {
-  const deadline = performance.now() + 10_000;
-  for (let round = 0; round < 5 || (!settled() && performance.now() < deadline); round++) {
-    Bun.gc(true);
-    await Bun.sleep(5);
-  }
 }
 
 type Fixture = Awaited<ReturnType<typeof fixture>>;
@@ -797,7 +786,7 @@ test("disposal empties the spare lanes, and a rollback that settles later does n
   await disposed;
   expect(spares()).toHaveLength(0);
   f.hooks.onRequest = undefined;
-  await collect(() => spare.deref() === undefined);
+  await collectUntil(() => spare.deref() === undefined, "collection of the released spare lane");
   // The facade is still reachable; the spare's buffer is not.
   expect(f.fs).toBeDefined();
   expect(spare.deref()).toBeUndefined();
@@ -818,7 +807,7 @@ test("disposal releases an idle spare lane", async () => {
   const spare = new WeakRef(spares()[0]!);
   await f.fs.dispose();
   expect(spares()).toHaveLength(0);
-  await collect(() => spare.deref() === undefined);
+  await collectUntil(() => spare.deref() === undefined, "collection of the released spare lane");
   // The facade is still reachable; the idle spare's buffer is not.
   expect(f.fs).toBeDefined();
   expect(spare.deref()).toBeUndefined();

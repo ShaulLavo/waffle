@@ -16,6 +16,7 @@ import {
   PAGE_BYTES,
   type ReservationAllocator,
   type ProcessPlan,
+  type RuntimeReservations,
 } from "../memory/reservations.js";
 import { defaultSharedMemoryPlatform, validateDeclaration } from "../memory/platform.js";
 import {
@@ -27,6 +28,7 @@ import { startFailure } from "../proc/start-failure.js";
 import { ProcessError } from "../core/control/errors.js";
 import { MemoryGroups } from "../group/state.js";
 import { GroupOp } from "../group/protocol.js";
+import { collectUntil } from "./collect-garbage.js";
 const counts = { fixedBuffer: true, sharedMemory: true, privateMemory: true };
 /** A group memory's current buffer, as `MemoryGroupHandle.buffer()` hands it out. */
 function sharedBuffer(memory: WebAssembly.Memory): SharedArrayBuffer {
@@ -280,6 +282,17 @@ test("a group with an unproven member exit keeps its backing and every posted bu
   promise();
 });
 
+/**
+ * One exposed and retired growable group memory and one live fixed one. Their references stay in
+ * this frame, so none is left on the caller's stack when it collects.
+ */
+function createGroupMemories(runtime: RuntimeReservations): void {
+  const exposed = runtime.groups.create({ kind: "growable", maximumPages: pages(2) }, null);
+  runtime.groups.expose(exposed, sharedBuffer(exposed.memory));
+  runtime.groups.retire(exposed, true);
+  runtime.groups.create({ kind: "fixed", pages: pages(1) }, null);
+}
+
 test("the ledger keeps no reference that would stop a group memory's receipt", async () => {
   const platform = bounded(PAGE_BYTES * 4);
   const targets: WeakRef<object>[] = [];
@@ -295,18 +308,12 @@ test("the ledger keeps no reference that would stop a group memory's receipt", a
     };
   });
   const first = ledger.openRuntime(platform);
-  (() => {
-    const exposed = first.groups.create({ kind: "growable", maximumPages: pages(2) }, null);
-    first.groups.expose(exposed, sharedBuffer(exposed.memory));
-    first.groups.retire(exposed, true);
-    first.groups.create({ kind: "fixed", pages: pages(1) }, null);
-  })();
+  createGroupMemories(first);
   first.dispose();
-  for (let round = 0; round < 10 && targets.some((target) => target.deref()); round++) {
-    Bun.gc(true);
-    await Bun.sleep(5);
-  }
-  expect(targets.filter((target) => target.deref() !== undefined)).toEqual([]);
+  await collectUntil(
+    () => targets.every((target) => target.deref() === undefined),
+    "collection of every group memory the disposed runtime created",
+  );
   for (const id of ids) deliver(id);
   expect(ledger.openRuntime(platform).snapshot().reservedBytes).toBe(0);
 });
