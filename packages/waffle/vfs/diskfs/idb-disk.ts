@@ -18,6 +18,37 @@ interface EpochControlRecord {
   readonly epoch: number;
 }
 
+/**
+ * Validates the stored ownership-epoch control record. Only a well-formed schema number this
+ * build does not know is UNSUPPORTED_FORMAT; a missing or malformed record is CORRUPT_DISK, so
+ * damage is never reported as a format the caller may discard and start over from.
+ */
+export function decodeEpochControl(raw: unknown): EpochControlRecord {
+  if (typeof raw !== "object" || raw === null) {
+    throw new CorruptDiskError("CORRUPT_DISK", "IndexedDB adapter control record is malformed");
+  }
+  const { schema, epoch } = raw as Partial<Record<keyof EpochControlRecord, unknown>>;
+  if (!Number.isSafeInteger(schema) || (schema as number) < ADAPTER_SCHEMA_V1) {
+    throw new CorruptDiskError(
+      "CORRUPT_DISK",
+      `Malformed IndexedDB adapter control schema: ${String(schema)}`,
+    );
+  }
+  if (schema !== ADAPTER_SCHEMA_V1) {
+    throw new CorruptDiskError(
+      "UNSUPPORTED_FORMAT",
+      `Unknown IndexedDB adapter control schema: ${String(schema)}`,
+    );
+  }
+  if (!Number.isSafeInteger(epoch) || (epoch as number) < 1) {
+    throw new CorruptDiskError(
+      "CORRUPT_DISK",
+      `Malformed IndexedDB adapter ownership epoch: ${String(epoch)}`,
+    );
+  }
+  return { schema, epoch: epoch as number };
+}
+
 function abortReason(signal: AbortSignal, fallback: string): Error {
   if (signal.reason instanceof Error) return signal.reason;
   return new VfsErrnoError(Errno.ECANCELED, fallback);
@@ -493,21 +524,19 @@ function fenceOwnerEpoch(db: IDBDatabase, create: boolean, signal?: AbortSignal)
     (store, setResult, abortWith) => {
       const req = store.get(["ctrl", "epoch"]);
       req.onsuccess = () => {
-        const existing = req.result as EpochControlRecord | undefined;
-        if (existing === undefined && !create) {
+        const raw: unknown = req.result;
+        if (raw === undefined && !create) {
           abortWith(new VfsErrnoError(Errno.ENOENT, "IndexedDB workspace does not exist"));
           return;
         }
-        if (existing !== undefined && existing.schema !== ADAPTER_SCHEMA_V1) {
-          abortWith(
-            new CorruptDiskError(
-              "UNSUPPORTED_FORMAT",
-              `Unknown IndexedDB adapter control schema: ${String(existing.schema)}`,
-            ),
-          );
+        let previousEpoch = 0;
+        try {
+          if (raw !== undefined) previousEpoch = decodeEpochControl(raw).epoch;
+        } catch (error) {
+          abortWith(error as Error);
           return;
         }
-        const nextEpoch = (existing?.epoch ?? 0) + 1;
+        const nextEpoch = previousEpoch + 1;
         store.put({ schema: ADAPTER_SCHEMA_V1, epoch: nextEpoch } satisfies EpochControlRecord, [
           "ctrl",
           "epoch",

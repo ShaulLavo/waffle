@@ -10,6 +10,7 @@ import {
 import { IndexedDbExtentDisk } from "../vfs/diskfs/idb-disk.js";
 import { OpfsExtentDisk } from "../vfs/diskfs/opfs-disk.js";
 import { workspaceDatabaseName } from "../vfs/diskfs/workspace-database.js";
+import { Errno, isVfsErrnoError } from "../vfs/errno.js";
 import { VfsError } from "../vfs/runtime-bridge.js";
 import { BLOCK_SIZE } from "../vfs/types.js";
 import {
@@ -141,6 +142,74 @@ function idbRequest<T>(request: IDBRequest<T>): Promise<T> {
     request.onsuccess = () => resolve(request.result);
     request.onerror = () => reject(request.error);
   });
+}
+
+/** Replace the IndexedDB adapter's ownership-epoch control record of a formatted volume. */
+async function seedControlRecord(workspace: string, record: unknown): Promise<void> {
+  await (await IndexedDbExtentDisk.open({ workspaceId: workspace })).close();
+  const db = await idbRequest(indexedDB.open(workspaceDatabaseName(workspace)));
+  try {
+    const tx = db.transaction("disk", "readwrite");
+    tx.objectStore("disk").put(record, ["ctrl", "epoch"]);
+    await new Promise<void>((resolve, reject) => {
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error);
+    });
+  } finally {
+    db.close();
+  }
+}
+
+/** Start a runtime on the fixture's volume and check the error its filesystem start reports. */
+async function expectStartupError(
+  fixture: WorkspaceFixture,
+  inspect: (error: unknown) => void,
+): Promise<void> {
+  const { createRuntime } = await import("../runtime.js");
+  const runtime = createRuntime({
+    filesystem: { storage: fixture.backend, name: fixture.workspace },
+    workers: { fs: fixture.filesystemWorkerURL },
+  });
+  let startupError: unknown;
+  try {
+    startupError = await runtime.filesystem.ready().then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+    check(startupError !== undefined, "Filesystem started on a volume it must refuse");
+    inspect(startupError);
+  } finally {
+    // Disposal reports the startup error that prevented the filesystem drain.
+    await runtime.dispose().catch((error: unknown) => {
+      if (startupError === undefined || error !== startupError) throw error;
+    });
+  }
+}
+
+/** Damage stays a retryable I/O error: callers offer deletion only for UNSUPPORTED_FORMAT. */
+function expectCorruptControl(message: string): (error: unknown) => void {
+  return (error) => {
+    check(
+      !(error instanceof VfsError),
+      `Expected an I/O error, got VfsError ${(error as VfsError).code}`,
+    );
+    check(
+      isVfsErrnoError(error) && error.errno === Errno.EIO,
+      `Expected EIO, got ${String(error)}`,
+    );
+    check(error.message === message, `Wrong corrupt-control reason: ${error.message}`);
+  };
+}
+
+function expectUnsupportedControl(message: string): (error: unknown) => void {
+  return (error) => {
+    check(
+      error instanceof VfsError && error.code === "UNSUPPORTED_FORMAT",
+      `Expected VfsError UNSUPPORTED_FORMAT, got ${String(error)}`,
+    );
+    check(error.message === message, `Wrong unsupported-format reason: ${error.message}`);
+  };
 }
 
 /** Bytes a closed diskfs volume occupies: its IndexedDB block records or its OPFS files. */
@@ -344,31 +413,55 @@ const workspaceCases: readonly WorkspaceCase[] = [
     async run(_open, _measure, fixture) {
       const disk = fixture(0);
       await seedUnsupportedDisk(disk);
-      const { createRuntime } = await import("../runtime.js");
-      const runtime = createRuntime({
-        filesystem: { storage: disk.backend, name: disk.workspace },
-        workers: { fs: disk.filesystemWorkerURL },
+      await expectStartupError(disk, (error) => {
+        check(
+          error instanceof VfsError && error.code === "UNSUPPORTED_FORMAT",
+          `Expected VfsError UNSUPPORTED_FORMAT, got ${String(error)}`,
+        );
+        check(
+          error.message === `Unsupported diskfs major version: ${FUTURE_FORMAT}`,
+          `Wrong unsupported-format reason: ${error.message}`,
+        );
       });
-      let startupError: unknown;
-      try {
-        startupError = await runtime.filesystem.ready().then(
-          () => undefined,
-          (error: unknown) => error,
-        );
-        check(
-          startupError instanceof VfsError && startupError.code === "UNSUPPORTED_FORMAT",
-          `Expected VfsError UNSUPPORTED_FORMAT, got ${String(startupError)}`,
-        );
-        check(
-          startupError.message === `Unsupported diskfs major version: ${FUTURE_FORMAT}`,
-          `Wrong unsupported-format reason: ${startupError.message}`,
-        );
-      } finally {
-        // Disposal reports the startup error that prevented the filesystem drain.
-        await runtime.dispose().catch((error: unknown) => {
-          if (startupError === undefined || error !== startupError) throw error;
-        });
-      }
+    },
+  },
+  {
+    label: "reports a control record without a schema as an I/O error, never UNSUPPORTED_FORMAT",
+    workspaces: 1,
+    backends: ["indexeddb"],
+    async run(_open, _measure, fixture) {
+      const disk = fixture(0);
+      await seedControlRecord(disk.workspace, { epoch: 1 });
+      await expectStartupError(
+        disk,
+        expectCorruptControl("Malformed IndexedDB adapter control schema: undefined"),
+      );
+    },
+  },
+  {
+    label: "reports a non-numeric control schema as an I/O error, never UNSUPPORTED_FORMAT",
+    workspaces: 1,
+    backends: ["indexeddb"],
+    async run(_open, _measure, fixture) {
+      const disk = fixture(0);
+      await seedControlRecord(disk.workspace, { schema: "1", epoch: 1 });
+      await expectStartupError(
+        disk,
+        expectCorruptControl("Malformed IndexedDB adapter control schema: 1"),
+      );
+    },
+  },
+  {
+    label: "reports a future control schema as UNSUPPORTED_FORMAT",
+    workspaces: 1,
+    backends: ["indexeddb"],
+    async run(_open, _measure, fixture) {
+      const disk = fixture(0);
+      await seedControlRecord(disk.workspace, { schema: 2, epoch: 1 });
+      await expectStartupError(
+        disk,
+        expectUnsupportedControl("Unknown IndexedDB adapter control schema: 2"),
+      );
     },
   },
   {

@@ -17,6 +17,7 @@ import {
 } from "../vfs/archive/format.js";
 import { Sha256Hasher } from "../vfs/diskfs/crc32.js";
 import { CorruptDiskError } from "../vfs/diskfs/format.js";
+import { decodeEpochControl } from "../vfs/diskfs/idb-disk.js";
 import { Errno } from "../vfs/errno.js";
 import {
   legacyOpfsDirectoryName,
@@ -60,6 +61,53 @@ test("worker replies distinguish unsupported disk formats from corrupt disks", (
     ok: false,
     errno: Errno.EIO,
     message: corrupt.message,
+  });
+});
+
+function controlReply(record: unknown): ReturnType<typeof formatErrorResponse> {
+  try {
+    decodeEpochControl(record);
+  } catch (error) {
+    return formatErrorResponse(1, error);
+  }
+  throw new Error("control record was accepted");
+}
+
+describe("IndexedDB control schema reaches the page as UNSUPPORTED_FORMAT only when well formed", () => {
+  test.each([
+    ["missing schema", { epoch: 1 }, "Malformed IndexedDB adapter control schema: undefined"],
+    [
+      "non-numeric schema",
+      { schema: "1", epoch: 1 },
+      "Malformed IndexedDB adapter control schema: 1",
+    ],
+    [
+      "fractional schema",
+      { schema: 1.5, epoch: 1 },
+      "Malformed IndexedDB adapter control schema: 1.5",
+    ],
+    [
+      "non-positive schema",
+      { schema: 0, epoch: 1 },
+      "Malformed IndexedDB adapter control schema: 0",
+    ],
+    ["non-object record", 7, "IndexedDB adapter control record is malformed"],
+    ["missing epoch", { schema: 1 }, "Malformed IndexedDB adapter ownership epoch: undefined"],
+  ])("%s is a corrupt disk (EIO)", (_label, record, message) => {
+    expect(controlReply(record)).toEqual({ id: 1, ok: false, errno: Errno.EIO, message });
+  });
+
+  test("a future schema is UNSUPPORTED_FORMAT", () => {
+    expect(controlReply({ schema: 2, epoch: 1 })).toEqual({
+      id: 1,
+      ok: false,
+      code: "UNSUPPORTED_FORMAT",
+      message: "Unknown IndexedDB adapter control schema: 2",
+    });
+  });
+
+  test("the current schema decodes", () => {
+    expect(decodeEpochControl({ schema: 1, epoch: 3 })).toEqual({ schema: 1, epoch: 3 });
   });
 });
 
