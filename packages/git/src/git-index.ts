@@ -66,7 +66,8 @@ export async function withIndexLock<T>(context: GitContext, run: () => Promise<T
 /**
  * Hold one lock file, as native `hold_lock_file_for_update` and `rollback_lock_file` do: created
  * exclusively before `run`, removed after it however it ends, and removed by the CLI's signal
- * handlers meanwhile. A lock another command holds fails before `run` starts.
+ * handlers meanwhile. A lock another command holds fails before `run` starts. The lock is given
+ * up before it is removed, so a signal in between never removes another command's new lock.
  */
 export async function withLockFile<T>(
   context: GitContext,
@@ -77,8 +78,8 @@ export async function withLockFile<T>(
   try {
     return await run();
   } finally {
-    await releaseLock(context, lock);
     context.cache.heldFiles?.delete(lock);
+    await releaseLock(context, lock);
   }
 }
 
@@ -107,35 +108,15 @@ export async function warn(context: GitContext, text: string) {
 }
 
 /**
- * Create `path` empty and exclusively, held from before the create, so a signal that arrives
- * while the create is still finishing removes it. Native's tempfile is active as soon as `open`
- * returns; a filesystem adapter may do more work before its promise settles. A file already
- * there belongs to another command, so it is refused before it is ever held; only a create that
- * loses a race with a new holder is refused while held, and it is dropped at once.
+ * Create `path` empty and exclusively, and hold it in the turn the create returns, with nothing
+ * awaited in between, as native's tempfile becomes active once `open` returns. Only a file this
+ * process created is ever held, so a signal never removes another command's file of the same
+ * name. A signal that ends the process between the create and the hold leaves the file behind,
+ * as it can in native.
  */
 export async function createHeld(context: GitContext, path: string) {
-  if (await present(context, path))
-    throw Object.assign(new Error(`EEXIST: file already exists, open '${path}'`), { code: "EEXIST" });
-  const held = context.cache.heldFiles;
-  held?.add(path);
-  try {
-    await context.fs.promises.writeFile(path, new Uint8Array(), { flag: "wx" });
-  } catch (error) {
-    held?.delete(path);
-    throw error;
-  }
-}
-
-/** Whether `path` exists as `lstat` sees it, as `O_EXCL` does: a dangling link counts. */
-async function present(context: GitContext, path: string) {
-  try {
-    await context.fs.promises.lstat(path);
-    return true;
-  } catch (error) {
-    if (error && typeof error === "object" && "code" in error && error.code === "ENOENT")
-      return false;
-    throw error;
-  }
+  await context.fs.promises.writeFile(path, new Uint8Array(), { flag: "wx" });
+  context.cache.heldFiles?.add(path);
 }
 
 /** Create the empty lock exclusively. A failed create is never ours to remove. */

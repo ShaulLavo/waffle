@@ -269,6 +269,10 @@ for (const [name, target] of [
   ["dangling", "refs/heads/missing"],
   ["through", "keep"],
   ["unmerged", "drop"],
+  // A dangling link that is not a ref name is a broken loose ref, which hides the packed one.
+  ["drop", "missing"],
+  ["keep", "missing"],
+  ["keep", "../keep-dir"],
 ])
   test(`branch -d of a branch ${name} stored as a link to ${target} matches native Git`, async () => {
     const link = (dir: string) => {
@@ -276,31 +280,97 @@ for (const [name, target] of [
       symlinkSync(target!, join(dir, ".git/refs/heads", name!));
     };
     await compare(link, ["branch", "-d", name], ["refs"]);
+    await compare(link, ["branch", "-D", name], ["refs"]);
     await compare(link, ["rev-parse", `refs/heads/${name}`], ["refs"], true);
   });
 
-/** The staging file is held from before its create, and a signal removes it before the lock
- * that guards its name. */
-test("packed-refs.new is held before it is created and removed before its lock", async () => {
+/** Native stages `packed-refs.new` before it removes the reflog, so a staging file it cannot
+ * create fails the delete with the reflog kept. */
+test("branch -D that cannot stage packed-refs keeps the reflog, as native Git does", async () => {
+  const blocked = (dir: string) => writeFileSync(join(dir, ".git/packed-refs.new"), "someone else's\n");
+  for (const name of ["drop", "keep"]) await compare(blocked, ["branch", "-D", name], ["logs", "refs"]);
+});
+
+/** Native `unlink_or_warn` treats a missing reflog as removed, so its empty directories go. */
+test("branch -D with a missing reflog removes its emptied reflog directories, as native Git does", async () => {
+  const missing = (dir: string) => {
+    execFileSync("git", ["branch", "nest/deep/x", "HEAD~1"], { cwd: dir, env: environment });
+    rmSync(join(dir, ".git/logs/refs/heads/nest/deep/x"));
+  };
+  await compare(missing, ["branch", "-D", "nest/deep/x"], ["logs", "refs"]);
+});
+
+/** Native merges the sorted records with the sorted deletions, so one delete removes one of two
+ * identical records. */
+test("branch -D of a branch packed twice leaves one record, as native Git does", async () => {
+  const twice = (dir: string) => {
+    const path = join(dir, ".git/packed-refs");
+    const lines = readFileSync(path, "latin1").split("\n");
+    const record = lines.findIndex((line) => line.endsWith(" refs/heads/keep"));
+    lines.splice(record, 0, lines[record]!);
+    writeFileSync(path, lines.join("\n"), "latin1");
+  };
+  await compare(twice, ["branch", "-D", "keep"], ["refs"]);
+});
+
+/**
+ * `alias` is a link whose literal target is `refs/heads/drop`, which native reads as a symbolic
+ * ref to `drop`, while the path it names on disk is a branch literally called `refs/heads/drop`.
+ * Checkout must install the commit native does, in HEAD, the index and the work tree.
+ */
+test("checkout of a branch stored as a link installs the commit native Git does", async () => {
+  const scratch = mkdtempSync(join(tmpdir(), "waffle-git-ref-delete-"));
+  try {
+    const setup = (dir: string) => {
+      fixture(dir);
+      execFileSync("git", ["branch", "refs/heads/drop", "HEAD~1"], { cwd: dir, env: environment });
+      symlinkSync("refs/heads/drop", join(dir, ".git/refs/heads/alias"));
+    };
+    const ours = join(scratch, "waffle");
+    const theirs = join(scratch, "native");
+    setup(ours);
+    setup(theirs);
+    const result = await waffle(ours, nodeGitFilesystem, ["checkout", "alias"]);
+    const native = spawnSync("git", ["checkout", "alias"], { cwd: theirs, env: environment });
+    const state = (dir: string, status: number | null) => {
+      const read = (...args: string[]) => spawnSync("git", args, { cwd: dir, env: environment }).stdout.toString();
+      const files = readdirSync(dir).filter((name) => name !== ".git").sort();
+      return {
+        status,
+        head: read("rev-parse", "HEAD"),
+        branch: read("symbolic-ref", "-q", "HEAD"),
+        index: read("ls-files", "--stage"),
+        files: files.map((name) => `${name} ${readFileSync(join(dir, name), "utf8")}`),
+      };
+    };
+    expect(state(ours, result.status)).toEqual(state(theirs, native.status));
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+/** The staging file is held once its exclusive create returns, never before, and a signal
+ * removes it before the lock that guards its name. */
+test("packed-refs.new is held once it is created and removed before its lock", async () => {
   const scratch = mkdtempSync(join(tmpdir(), "waffle-git-ref-delete-"));
   try {
     const dir = join(scratch, "repo");
     fixture(dir);
     const { promises } = nodeGitFilesystem;
-    const heldAtCreate: boolean[] = [];
+    const writes: string[] = [];
     const watched: GitFilesystem = {
       ...nodeGitFilesystem,
       promises: {
         ...promises,
         async writeFile(path, data, options) {
-          if (path.endsWith("/packed-refs.new") && options?.flag === "wx")
-            heldAtCreate.push(heldFiles.has(path) && heldFiles.has(`${dir}/.git/packed-refs.lock`));
+          if (path.endsWith("/packed-refs.new"))
+            writes.push(`${options?.flag ?? "w"} ${heldFiles.has(path)} ${heldFiles.has(`${dir}/.git/packed-refs.lock`)}`);
           return promises.writeFile(path, data, options);
         },
       },
     };
     expect((await waffle(dir, watched, ["branch", "-D", "keep"])).status).toBe(0);
-    expect(heldAtCreate).toEqual([true]);
+    expect(writes).toEqual(["wx false true", "w true true"]);
     expect(Array.from(heldFiles)).toEqual([]);
     heldFiles.add("/lock");
     heldFiles.add("/lock-guarded.new");
@@ -313,17 +383,42 @@ test("packed-refs.new is held before it is created and removed before its lock",
   }
 });
 
-/**
- * Native activates a lock or staging file as soon as `open` creates it. The probe creates each
- * one and then never settles the create, and a signal must still remove it.
- */
-for (const [suffix, argv] of [
+const signalCases = [
   [".git/refs/heads/drop.lock", ["branch", "-D", "drop"]],
   [".git/packed-refs.lock", ["branch", "-D", "drop"]],
   [".git/packed-refs.new", ["branch", "-D", "drop"]],
   [".git/index.lock", ["add", "a"]],
-] as const)
-  test(`a signal during the create of ${suffix} removes it`, async () => {
+] as const;
+
+/** Run the probe until it stalls, then end it with `signal` once `meanwhile` has run. */
+async function signalProbe(
+  dir: string,
+  mode: "created" | "before",
+  suffix: string,
+  argv: readonly string[],
+  signal: NodeJS.Signals,
+  meanwhile = () => {},
+) {
+  const probe = join(import.meta.dirname, "helpers/signal-create-probe.ts");
+  const child = spawn("bun", [probe, mode, suffix].concat(argv), { cwd: dir, env: environment });
+  const exited = new Promise<NodeJS.Signals | null>((resolve) =>
+    child.on("exit", (_, received) => resolve(received)),
+  );
+  await new Promise((resolve, reject) => {
+    child.stdout.once("data", resolve);
+    child.once("exit", () => reject(new Error("the probe ended before it stalled")));
+  });
+  meanwhile();
+  child.kill(signal);
+  expect(await exited).toBe(signal);
+}
+
+/**
+ * Native activates a lock or staging file once `open` returns. The probe lets the create return
+ * and stalls the next filesystem call, and a signal must remove the file.
+ */
+for (const [suffix, argv] of signalCases)
+  test(`a signal after the create of ${suffix} removes it`, async () => {
     for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
       const scratch = mkdtempSync(join(tmpdir(), "waffle-git-ref-delete-"));
       try {
@@ -331,23 +426,31 @@ for (const [suffix, argv] of [
         fixture(dir);
         writeFileSync(join(dir, "a"), "changed\n");
         const before = refState(dir);
-        const probe = join(import.meta.dirname, "helpers/signal-create-probe.ts");
-        const child = spawn("bun", [probe, suffix].concat(argv), { cwd: dir, env: environment });
-        const exited = new Promise<NodeJS.Signals | null>((resolve) =>
-          child.on("exit", (_, received) => resolve(received)),
-        );
-        await new Promise((resolve, reject) => {
-          child.stdout.once("data", resolve);
-          child.once("exit", () => reject(new Error("the probe ended before it stalled")));
-        });
-        const path = join(scratch, "repo", suffix);
-        expect(existsSync(path)).toBe(true);
-        child.kill(signal);
-        expect(await exited).toBe(signal);
+        const path = join(dir, suffix);
+        await signalProbe(dir, "created", suffix, argv, signal, () => expect(existsSync(path)).toBe(true));
         expect(`${signal} ${existsSync(path)}`).toBe(`${signal} false`);
         expect(refState(dir)).toEqual(before);
       } finally {
         rmSync(scratch, { recursive: true, force: true });
       }
+    }
+  });
+
+/**
+ * A file is ours only once our exclusive create returns. The probe stalls before its create,
+ * another command creates the file meanwhile, and a signal must leave that command's file alone.
+ */
+for (const [suffix, argv] of signalCases)
+  test(`a signal before the create of ${suffix} leaves another command's file`, async () => {
+    const scratch = mkdtempSync(join(tmpdir(), "waffle-git-ref-delete-"));
+    try {
+      const dir = join(scratch, "repo");
+      fixture(dir);
+      writeFileSync(join(dir, "a"), "changed\n");
+      const path = join(dir, suffix);
+      await signalProbe(dir, "before", suffix, argv, "SIGTERM", () => writeFileSync(path, "theirs\n"));
+      expect(existsSync(path) ? readFileSync(path, "utf8") : "removed").toBe("theirs\n");
+    } finally {
+      rmSync(scratch, { recursive: true, force: true });
     }
   });

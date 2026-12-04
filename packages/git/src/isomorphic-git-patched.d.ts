@@ -26,6 +26,13 @@ declare module "isomorphic-git" {
   export function readPackedRefs(bytes: Uint8Array | null | undefined, path: string): PackedRefs;
   /** Native `check_refname_format` with `REFNAME_ALLOW_ONELEVEL`. */
   export function checkRefnameFormat(name: string): boolean;
+  /** Native `files_read_raw_ref`: a loose ref's contents, `undefined` when packed-refs decides,
+   * or `""` for a broken one. */
+  export function readLooseRef(
+    promises: GitFilesystem["promises"],
+    gitdir: string,
+    ref: string,
+  ): Promise<string | undefined>;
   /** Upstream's config reader and writer, which the core entry already bundles. */
   export const GitConfigManager: typeof ConfigManager;
 }

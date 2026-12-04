@@ -91,25 +91,29 @@ async function writeIndexLocked(fs, filepath, checksum, bytes, cache, gentle) {
     const ours = await fs.lstat(lock);
     await promises.rename(lock, filepath);
     renamed = true;
+    // Released in the turn the rename returns: the name is free for another command now.
+    cache.heldFiles?.delete(lock);
     return ownStats(fs, filepath, ours)
   } finally {
-    if (!renamed) await promises.unlink(lock).catch(() => {});
+    // Given up before it is removed, so a signal in between never removes another command's.
     cache.heldFiles?.delete(lock);
+    if (!renamed) await promises.unlink(lock).catch(() => {});
   }
 }
 
 // Waffle: under the command's lock, replace the index through a temporary file and keep the lock.
 async function replaceIndexHeld(fs, promises, filepath, bytes, cache) {
   const temporary = \`\${filepath}.waffle-new\`;
-  cache.heldFiles?.add(temporary);
   let renamed = false;
   try {
+    // The index lock guards this name, so it is held from the turn the write returns.
     await promises.writeFile(temporary, bytes);
+    cache.heldFiles?.add(temporary);
     await promises.rename(temporary, filepath);
     renamed = true;
   } finally {
-    if (!renamed) await promises.unlink(temporary).catch(() => {});
     cache.heldFiles?.delete(temporary);
+    if (!renamed) await promises.unlink(temporary).catch(() => {});
   }
   return fs.lstat(filepath)
 }
@@ -235,6 +239,39 @@ function looseRefTarget(contents) {
   return oid ? oid[0].toLowerCase() : text
 }
 
+// Waffle: native files_read_raw_ref (refs/files-backend.c, Git v2.56.0), the one loose ref
+// reader for upstream's resolve and Waffle's own lookups, on the raw filesystem's promises.
+// Returns the contents without trailing ASCII whitespace, or undefined when packed-refs decides:
+// nothing at the path, or a directory there. A symbolic link whose target is a ref name under
+// refs/ is a symbolic ref to that name, and any other link is read through. A link that cannot
+// be read, or a path below a file, is a broken ref, '', which never falls back to packed-refs.
+async function readLooseRef(promises, gitdir, ref) {
+  const path = gitdir + '/' + ref;
+  let stats;
+  try {
+    stats = await promises.lstat(path);
+  } catch (error) {
+    if (error && error.code === 'ENOENT') return undefined
+    if (error && error.code === 'ENOTDIR') return ''
+    throw error
+  }
+  if (stats.isDirectory()) return undefined
+  const link = stats.isSymbolicLink();
+  if (link) {
+    const target = String(await promises.readlink(path));
+    if (target.startsWith('refs/') && checkRefnameFormat(target)) return 'ref: ' + target
+  }
+  try {
+    return String(await promises.readFile(path, 'utf8')).replace(/[\t\n\r ]+$/, '')
+  } catch (error) {
+    const code = error && error.code;
+    // A file removed since lstat: native looks again and finds nothing there.
+    if (!link && code === 'ENOENT') return undefined
+    if (link && (code === 'ENOENT' || code === 'ENOTDIR' || code === 'EISDIR' || code === 'ELOOP')) return ''
+    throw error
+  }
+}
+
 // Waffle: native check_refname_format with REFNAME_ALLOW_ONELEVEL (refs.c).
 function checkRefnameFormat(name) {
   return (
@@ -279,10 +316,12 @@ function readPackedRefs(bytes, path) {
     // until one is found, so a malformed record elsewhere fails only a delete that rewrites the
     // file. Every kept record is written anew by write_packed_entry: a lowercase object ID, one
     // space and the name, and its peeled line if it had one. A broken name keeps its place with
-    // a zero object ID and no peeled line.
+    // a zero object ID and no peeled line. As native merges the sorted records with the sorted
+    // deletions, each name removes one record: of two identical records, one stays.
     without(names) {
       if (!names.some(name => packedRefLookup(snapshot, name) !== undefined)) return null
-      const kept = packedRefList(snapshot, '', true).filter(record => !names.includes(record.name));
+      const pending = new Set(names);
+      const kept = packedRefList(snapshot, '', true).filter(record => !pending.delete(record.name));
       const lines = kept.map(record =>
         record.oid + ' ' + record.name + '\n' + (record.peeled ? '^' + record.peeled + '\n' : '')
       );
@@ -771,7 +810,7 @@ exports.isReservedEntryName = isReservedEntryName;`,
     // Waffle reads packed-refs, checks ref names and edits config with the core entry's copies,
     // so the managers entry's copies, which only its GitRefManager uses, drop out of the bundle.
     pristine: `writeRef, writeTag, writeTree };`,
-    patched: `writeRef, writeTag, writeTree, GitConfigManager, checkRefnameFormat, readPackedRefs };`,
+    patched: `writeRef, writeTag, writeTree, GitConfigManager, checkRefnameFormat, readLooseRef, readPackedRefs };`,
     only: ["index.js"],
   },
   {
@@ -779,6 +818,7 @@ exports.isReservedEntryName = isReservedEntryName;`,
     patched: `exports.version = version;
 exports.GitConfigManager = GitConfigManager;
 exports.checkRefnameFormat = checkRefnameFormat;
+exports.readLooseRef = readLooseRef;
 exports.readPackedRefs = readPackedRefs;`,
     only: ["index.cjs"],
   },
@@ -913,6 +953,15 @@ const VARIABLE_LINE_REGEX = /^([A-Za-z][A-Za-z0-9-]*)(?:[ \\t]*=(.*))?$/s;`,
           fs,
           gitdir,
           ref: target,`,
+  },
+  {
+    // Upstream read a loose ref through any symbolic link and fell back to packed-refs whenever
+    // the read failed, so a link-form symbolic ref resolved to whatever its literal path named,
+    // and a dangling link let the packed record show through. See readLooseRef.
+    pristine: `          (await fs.read(\`\${gitdir}/\${ref}\`, { encoding: 'utf8' })) ||
+          packedMap.get(ref)`,
+    patched: `          (await readLooseRef(fs._original_unwrapped_fs.promises ?? fs._original_unwrapped_fs, gitdir, ref)) ??
+          packedMap.get(ref)`,
   },
   {
     // The config reader trimmed each line with `String#trim`, so a value ending in U+2028 or
