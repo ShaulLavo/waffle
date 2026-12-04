@@ -62,6 +62,8 @@ async function run() {
     onStartupStage: (stage, detail) => stages.push([stage, detail]),
   });
   const ready = await failure(runtime.filesystem.ready());
+  // Read before disposal: readiness and the failed stage must both settle before dispose runs.
+  const [lastStage, stageDetail] = stages.at(-1) ?? [];
   const disposal = await failure(runtime.dispose());
   let guardHeld = false;
   try {
@@ -71,9 +73,8 @@ async function run() {
   }
   return {
     readyErrno: (ready as { errno?: unknown } | undefined)?.errno === Errno.ENOENT,
-    failedStageErrno:
-      (stages.at(-1)?.[1] as { errno?: unknown } | undefined)?.errno === Errno.ENOENT,
-    lastStage: stages.at(-1)?.[0],
+    failedStageErrno: (stageDetail as { errno?: unknown } | undefined)?.errno === Errno.ENOENT,
+    lastStage,
     disposalIsStopFailure: disposal === stuck,
     stops,
     shutdownRequested: requests.includes("dispose"),
