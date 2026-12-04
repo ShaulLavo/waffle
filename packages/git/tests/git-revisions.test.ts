@@ -1,7 +1,17 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -708,6 +718,66 @@ const recipes: Record<string, Recipe> = {
       Buffer.from(text.replace(/^.*\n/u, "")),
     ]),
   ),
+  // Native rewrites packed-refs before it removes a loose ref, so a file it cannot read fails
+  // the delete with the loose branch kept. (`branch -d` dies earlier in native, when parsing a
+  // commit lists `refs/replace/` and reads the record after it; Waffle has no replace refs.)
+  "deleting a loose branch beside an unreadable packed-refs record": {
+    setup(git, dir) {
+      sides(git, dir);
+      git("pack-refs", "--all");
+      git("branch", "drop", "side1");
+      const path = join(dir, ".git/packed-refs");
+      writeFileSync(path, `${readFileSync(path, "utf8")}${"z".repeat(40)} refs/tags/zz\n`);
+    },
+    commands: [["branch", "-D", "drop"]],
+  },
+  "deleting a symbolic branch": {
+    setup(git, dir) {
+      sides(git, dir);
+      looseRef(dir, "refs/heads/drop", "ref: refs/heads/missing\n");
+      looseRef(dir, "refs/heads/alias", "ref: refs/heads/side2\n");
+    },
+    commands: [
+      ["branch", "-D", "drop"],
+      ["branch", "-d", "drop"],
+      ["branch", "-d", "alias"],
+    ],
+  },
+  // Native copies the header as a C string, so its traits end at a NUL: this file is unsorted.
+  "packed-refs whose sorted trait follows a NUL": packedRecipe(
+    (text) => {
+      const records = text.replace(/^.*\n/u, "");
+      return `# pack-refs with: ignored\0 sorted \n${records.slice(0, 40)} refs/heads/zz\n${records}`;
+    },
+    [["rev-parse", "zz"], ["checkout", "zz"], ["branch", "-D", "zz"], ["branch", "-D", "side2"]],
+  ),
+  "packed-refs with no space after the header's colon": packedRecipe((text) =>
+    text.replace("# pack-refs with: ", "# pack-refs with:"),
+  ),
+  // Native writes every kept record anew: a lowercase object ID, a space, a zero object ID and
+  // no peeled line for a broken name, and a tag's peeled line.
+  "deleting from packed-refs that native writes differently": {
+    setup(git, dir) {
+      sides(git, dir);
+      git("tag", "-a", "-m", "annotated", "annotated", "side1");
+      git("pack-refs", "--all");
+      const path = join(dir, ".git/packed-refs");
+      const text = readFileSync(path, "utf8");
+      const oid = git("rev-parse", "side1").trim();
+      const broken = `${oid.toUpperCase()} refs/heads/keep..bad\n^${oid}\n`;
+      writeFileSync(
+        path,
+        text
+          .replace(`${oid} refs/heads/side1\n`, `${oid.toUpperCase()}\trefs/heads/side1\n`)
+          .replace(/(.* refs\/heads\/main\n)/u, `${broken}$1`),
+      );
+    },
+    commands: [
+      ["branch", "-D", "side2"],
+      ["rev-parse", "side1"],
+      ["rev-parse", "annotated"],
+    ],
+  },
   "checkout.defaultRemote choosing among remotes that have a branch": {
     setup(git, dir) {
       sides(git, dir);
@@ -791,7 +861,21 @@ function state(dir: string) {
     refs: read("for-each-ref", "--format=%(refname) %(objectname) %(symref)"),
     config: read("config", "--get-regexp", "^branch\\."),
     worktree: read("status", "--porcelain", "--untracked-files=all"),
+    // Read directly, since `for-each-ref` fails on a packed-refs file native cannot read.
+    loose: looseRefs(dir),
+    packed: existsSync(join(dir, ".git/packed-refs"))
+      ? readFileSync(join(dir, ".git/packed-refs")).toString("latin1")
+      : undefined,
   };
+}
+
+/** Every loose ref file under `.git/refs` with its bytes. */
+function looseRefs(dir: string) {
+  const root = join(dir, ".git/refs");
+  return readdirSync(root, { recursive: true, encoding: "utf8" })
+    .filter((path) => statSync(join(root, path)).isFile())
+    .sort()
+    .map((path) => `${path} ${readFileSync(join(root, path)).toString("latin1")}`);
 }
 
 /** Commands whose output is the result, so the comparison includes stdout. */

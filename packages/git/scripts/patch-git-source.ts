@@ -187,14 +187,18 @@ function readPackedRefs(bytes, path) {
     get: name => packedRefLookup(snapshot, name),
     has: name => packedRefLookup(snapshot, name) !== undefined,
     list: (prefix, includeBroken) => packedRefList(snapshot, prefix, includeBroken),
-    // The file without the named records, as native writes it, or null when none is there.
+    // The file without the named records, as native write_with_updates writes it, or null when
+    // none is there. Every kept record is written anew by write_packed_entry: a lowercase object
+    // ID, one space and the name, and its peeled line if it had one. A broken name keeps its
+    // place with a zero object ID and no peeled line.
     without(names) {
       const records = packedRefList(snapshot, '', true);
       const kept = records.filter(record => !names.includes(record.name));
       if (kept.length === records.length) return null
-      const header = new TextEncoder().encode('# pack-refs with: peeled fully-peeled sorted \n');
-      const parts = [header].concat(kept.map(record => snapshot.bytes.subarray(record.start, record.end)));
-      return Buffer.concat(parts)
+      const lines = kept.map(record =>
+        record.oid + ' ' + record.name + '\n' + (record.peeled ? '^' + record.peeled + '\n' : '')
+      );
+      return new TextEncoder().encode('# pack-refs with: peeled fully-peeled sorted \n' + lines.join(''))
     },
   }
 }
@@ -206,9 +210,11 @@ function packedRefsSnapshot(bytes, path) {
   if (bytes[0] === 0x23) {
     const eol = bytes.indexOf(0x0a);
     if (eol === -1) throw packedRefsLineError(bytes, 0, path)
-    const header = asciiAt(bytes, 0, eol);
-    if (!header.startsWith('# pack-refs with:')) throw packedRefsLineError(bytes, 0, path)
-    sorted = header.slice('# pack-refs with:'.length).split(' ').includes('sorted');
+    // Native copies the line as a C string, so its traits end at a NUL.
+    const nul = bytes.subarray(0, eol).indexOf(0);
+    const header = asciiAt(bytes, 0, nul === -1 ? eol : nul);
+    if (!header.startsWith('# pack-refs with: ')) throw packedRefsLineError(bytes, 0, path)
+    sorted = header.slice('# pack-refs with: '.length).split(' ').includes('sorted');
     snapshot.start = eol + 1;
   }
   // verify_buffer_safe: the last record ends in LF and is long enough to hold an object ID.
@@ -346,12 +352,14 @@ function packedRefRecord(bytes, pos, path) {
   const name = decodePackedName(raw, path);
   const broken = !checkRefnameFormat(name);
   if (broken && !refnameIsSafe(name)) throw new Error('packed refname is dangerous: ' + name)
-  const record = { name, oid: oid.toLowerCase(), peeled: undefined, broken, start: pos, end: eol + 1 };
+  // Native clears a broken record's object ID and suppresses its peeled line.
+  const value = broken ? '0'.repeat(40) : oid.toLowerCase();
+  const record = { name, oid: value, peeled: undefined, broken, start: pos, end: eol + 1 };
   if (bytes[record.end] !== 0x5e) return record
   const peeled = asciiAt(bytes, record.end + 1, 40);
   if (!/^[0-9a-fA-F]{40}$/.test(peeled) || bytes[record.end + 41] !== 0x0a)
     throw packedRefsLineError(bytes, record.end, path)
-  record.peeled = peeled.toLowerCase();
+  if (!broken) record.peeled = peeled.toLowerCase();
   record.end += 42;
   return record
 }
@@ -416,8 +424,12 @@ function parseBuffer(buffer) {
   },
   {
     // packed-refs was read as lossy UTF-8 and parsed loosely, so a raw byte in a packed name
-    // became U+FFFD, and deleting another packed branch wrote that name back changed.
-    pristine: `    let text = await acquireLock('packed-refs', async () =>
+    // became U+FFFD, and deleting another packed branch wrote that name back changed. The loose
+    // refs went first, so a packed-refs file that failed to parse lost them anyway.
+    pristine: `    // Delete regular ref
+    await Promise.all(refs.map(ref => fs.rm(join(gitdir, ref))));
+    // Delete any packed ref
+    let text = await acquireLock('packed-refs', async () =>
       fs.read(\`\${gitdir}/packed-refs\`, { encoding: 'utf8' })
     );
     const packed = GitPackedRefs.from(text);
@@ -433,12 +445,15 @@ function parseBuffer(buffer) {
         fs.write(\`\${gitdir}/packed-refs\`, text, { encoding: 'utf8' })
       );
     }`,
-    patched: `    // Waffle: rewrite the file as native Git does; see readPackedRefs.
+    patched: `    // Waffle: rewrite packed-refs as native Git does (see readPackedRefs), and only then remove
+    // the loose refs. Native files_transaction_prepare rewrites packed-refs before any loose ref
+    // is removed, so a packed-refs file it cannot read fails the delete with every ref kept.
     const packedPath = \`\${gitdir}/packed-refs\`;
     await acquireLock('packed-refs', async () => {
       const rewritten = readPackedRefs(await fs.read(packedPath), packedPath).without(refs);
       if (rewritten) await fs.write(packedPath, rewritten);
-    });`,
+    });
+    await Promise.all(refs.map(ref => fs.rm(join(gitdir, ref))));`,
   },
   {
     pristine: `  static async packedRefs({ fs, gitdir }) {

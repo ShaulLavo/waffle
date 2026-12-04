@@ -65,6 +65,20 @@ export async function exactRef(context: GitContext, ref: string) {
 }
 
 /**
+ * How `ref` itself is stored, read as native `refs_resolve_ref_unsafe` reads it with
+ * `RESOLVE_REF_NO_RECURSE`: "symbolic" for a loose `ref:` file, whatever its target,
+ * "direct" for an object ID, loose or packed, and undefined when there is no such ref or its
+ * loose file holds neither.
+ */
+export async function ownRef(context: GitContext, ref: string) {
+  if (!isRefName(ref)) return undefined;
+  const loose = await looseRef(context, ref);
+  if (loose === undefined) return (await packedRefs(context)).has(ref) ? "direct" : undefined;
+  if (loose.startsWith("ref:")) return "symbolic";
+  return LOOSE_OID.test(loose) ? "direct" : undefined;
+}
+
+/**
  * `.git/packed-refs`, read by the same functions as upstream's patched ref manager, which follow
  * native `refs/packed-backend.c`. A malformed header or end of file, or a name that is not valid
  * UTF-8, fails the command with exit 128.

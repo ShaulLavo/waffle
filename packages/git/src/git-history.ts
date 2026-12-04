@@ -4,6 +4,7 @@ import {
   commitOf,
   exactRef,
   matchingRefs,
+  ownRef,
   resolveRevision,
   trackingRefs,
 } from "./git-refs";
@@ -147,9 +148,11 @@ export async function gitBranch(context: GitContext, args: readonly string[]) {
     return git.branch({ ...context, ref, object: commit });
   }
   if (ref === current) throw new GitFailure("cannot delete the checked out branch", 1);
-  if ((await exactRef(context, `refs/heads/${ref}`)) === undefined)
-    throw new GitFailure(`branch '${ref}' not found`, 1);
-  if (!parsed.flags.has("-D")) await requireMerged(context, ref);
+  // Native reads the branch without following it: a symbolic branch whose target is missing
+  // still exists, and is deleted without a merge check.
+  const stored = await ownRef(context, `refs/heads/${ref}`);
+  if (stored === undefined) throw new GitFailure(`branch '${ref}' not found`, 1);
+  if (stored === "direct" && !parsed.flags.has("-D")) await requireMerged(context, ref);
   await git.deleteBranch({ ...context, ref });
 }
 
