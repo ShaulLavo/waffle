@@ -193,20 +193,9 @@ Each passed on rerun with no code change, and none touches the code those PRs ch
   core (slowest 9.1 s), all passed. If it recurs, capture the runtime's completion and pin
   state for the held original operation when the cap fires.
 - `tests/page-runner/gpu-async-controls-runner.ts --ci chromium webkit` failed with
-  `host-body-failure` on main ecf82eee, run 45003278103 attempt 1; attempt 2 passed.
-  This is an outcome mismatch, not a timeout: the body failed with `Wrong negative C
-  assertion: --corrupt-range` (`tests/gpu-async-command.ts:129`). The compiled guest
-  (`tests/fixtures/gpu/async.c`) must print exactly one failure line,
-  `GPU_ASYNC_FAIL stage=completion-correlation`, after the corrupt writeback when the service's
-  closed reply arrives. The assertion also fails if that line is missing or repeated, and CI
-  kept neither the guest text nor the retained results, so what the guest printed is unknown.
-  One candidate is a completions errno arriving before the closed reply (stage `completions`),
-  which would resemble the terminal-ordering race fixed in PR 498. Not reproduced on the PC (2026-11-23) with a
-  local `build-gpu-fixture.ts` build: 100 Chromium runs, 4 at once, all passed, and 60 runs,
-  4 at once on 2 CPU cores, had no `--corrupt-range` mismatch. One of those 60 failed in
-  teardown instead, with `Process browser resource closure did not settle during teardown`
-  after the command passed: the 5 s close cap in the same family as canonical-ownership above.
-  If the mismatch recurs, print the guest's `GPU_ASYNC_FAIL` line in the error.
+  `host-body-failure` on main ecf82eee, run 45003278103 attempt 1, with `Wrong negative C
+  assertion: --corrupt-range`. It recurred for `--malformed-map` in run 47312742410, and the
+  cause is now found and fixed: see "GPU completions terminal decision" below.
 
 ## Known cleanup limit
 
@@ -507,3 +496,21 @@ touches the reporter heartbeat.
   own exit code 23, so a cleanup bound fired before the child exited under load.
 - The same file, "leading prepared flags keep each engine report and sidecars separate", hit Bun's
   5 s default timeout, the same class as "Subprocess tests under Bun's 5 s default" above.
+
+## GPU completions terminal decision, 2026-12-04
+
+`tests/page-runner/gpu-async-controls-runner.ts --ci chromium webkit` failed on PR 887 head
+395aff35, run 47312742410, with `Wrong negative C assertion: --malformed-map`. The same
+mismatch hit `--corrupt-range` in run 45003278103. Both controls expect the compiled guest to
+read the service's closed reply and fail at `completion-correlation`.
+
+Cause: the guest's `runtime_gpu.completions` drained the reply ring, found it empty, then
+checked the **command** ring's terminal word and returned `EPIPE`. On a protocol error the
+service terminates the command ring first, then publishes the closed reply, then terminates
+the reply ring. When the service ran between the guest's empty drain and that check, the
+guest returned `EPIPE` before the closed reply, so the C fixture failed at stage
+`completions`. The fix takes the terminal decision from the reply ring alone:
+`RecordRing.readInto` reads the head and terminal reason in one atomic snapshot and reports
+terminal only after every committed reply has drained. Two deterministic tests in
+`tests/gpu-integration.test.ts` fail on main and pass with the fix.
+
