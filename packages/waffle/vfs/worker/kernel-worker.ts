@@ -1,5 +1,5 @@
 import { decodePathBytes } from "../../core/path-bytes.js";
-import { holdLifetimeLock } from "../../core/lifetime-lock.js";
+import { LifetimeLockHolder } from "../../core/lifetime-lock.js";
 import { encodeBytePath } from "../bytes.js";
 import { DevfsDriver } from "../devfs.js";
 import { DiskfsDriver } from "../diskfs/engine.js";
@@ -165,6 +165,8 @@ export class VfsKernelWorkerHost {
    * lock, at startup or in a later `mounts.mount`, so disposal never joins one.
    */
   private readonly lifetime = new AbortController();
+  /** The exit lock pair the page watches this Worker through (core/lifetime-lock.ts). */
+  private readonly exitLocks = new LifetimeLockHolder();
   /** Aborted when a takeover starts; renewed when that takeover fails and the runtime stays. */
   private takeoverLockWaits = new AbortController();
   private takeover: WorkspaceTakeover | undefined;
@@ -264,6 +266,13 @@ export class VfsKernelWorkerHost {
 
   private async dispatchRequest(req: KernelWorkerRequest, port: number): Promise<HandledRequest> {
     this.spawns.admit(port, req.type);
+    // The pair is taken synchronously on receipt. Nothing else runs until it is held, so the
+    // page is watching before this Worker does anything else.
+    if (req.type === "holdExitLock") {
+      await this.exitLocks.hold({ exit: req.exit, anchor: req.anchor });
+      return ok(req.id);
+    }
+    if (this.exitLocks.arming) await this.exitLocks.arming;
     if (req.type === "init") {
       this.initPromise = this.init(req.config);
       await this.initPromise;
@@ -272,12 +281,6 @@ export class VfsKernelWorkerHost {
         mounts: this.engine.listMounts(),
       };
       return { response: { id: req.id, ok: true, result } };
-    }
-    if (req.type === "holdExitLock") {
-      if (!(await holdLifetimeLock(req.name))) {
-        throw new VfsErrnoError(Errno.EBUSY, "VFS Kernel Worker exit lock is already held");
-      }
-      return ok(req.id);
     }
     if (req.type === "dispose") {
       await this.dispose();

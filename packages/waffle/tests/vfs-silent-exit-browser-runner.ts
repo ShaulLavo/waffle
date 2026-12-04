@@ -1,35 +1,38 @@
 import { resolve } from "node:path";
 import type { Page } from "playwright";
 import { engines, runIsolatedPages } from "./isolated-page-runner.js";
-import type { SilentExitReport } from "./vfs-silent-exit-browser.js";
+import type { SilentExitCase, SilentExitReport } from "./vfs-silent-exit-browser.js";
 
 // A kernel filesystem Worker that calls self.close() fires no error event. The page learns of
-// the exit from the Worker's lifetime Web Lock (core/lifetime-lock.ts): pending requests reject,
-// the filesystem leaves `ready`, and dispose() settles instead of waiting forever.
-type Case = "exitWhileRequestsPend" | "exitDuringDispose";
+// the exit from the Worker's lifetime locks (core/lifetime-lock.ts): pending calls reject with
+// the exit, the filesystem fails, and dispose() settles. A same-origin guest that steals or holds
+// those locks must cause at most a re-check, never a false failure.
+const EXITED = "rejected: VFS Kernel Worker exited";
+const failedThenDisposed = { status: "failed", error: "VFS Kernel Worker exited" };
+const disposedCleanly = { dispose: "resolved", final: "disposed" };
+const afterAttack = ["touched", "rearmed", "resolved", "ready", EXITED];
 
-async function run(page: Page, name: Case): Promise<SilentExitReport> {
+const expected: Record<SilentExitCase, SilentExitReport> = {
+  exitWhileRequestsPend: { calls: [EXITED, EXITED], ...failedThenDisposed, ...disposedCleanly },
+  // A disposal the Worker never answered rejects with the exit: its flush is unproven.
+  exitDuringDispose: { calls: [], status: "", error: "", dispose: EXITED, final: "disposed" },
+  exitDuringStartup: { calls: [EXITED], ...failedThenDisposed, ...disposedCleanly },
+  guestStealsExitLock: { calls: afterAttack, ...failedThenDisposed, ...disposedCleanly },
+  guestHoldsExitLock: {
+    calls: ["resolved", "ready"].concat(afterAttack),
+    ...failedThenDisposed,
+    ...disposedCleanly,
+  },
+  guestStealsAnchor: { calls: afterAttack, ...failedThenDisposed, ...disposedCleanly },
+  guestStealsBoth: { calls: afterAttack, ...failedThenDisposed, ...disposedCleanly },
+};
+
+function run(page: Page, name: SilentExitCase): Promise<SilentExitReport> {
   return page.evaluate(async (name) => {
     const path = "/tests.js";
     const fixture: typeof import("./vfs-silent-exit-browser.js") = await import(path);
-    return fixture[name]();
+    return fixture.silentExitCase(name);
   }, name);
-}
-
-function failures(name: Case, report: SilentExitReport): string[] {
-  const found: string[] = [];
-  for (const [index, pending] of report.pending.entries()) {
-    if (!pending.startsWith("rejected")) found.push(`request ${index} ${pending}`);
-  }
-  if (name === "exitWhileRequestsPend") {
-    if (report.statusAfterExit !== "failed") found.push(`status ${report.statusAfterExit}`);
-    if (report.dispose !== "resolved") found.push(`dispose ${report.dispose}`);
-  }
-  // A disposal the Worker never answered rejects with the loss: its flush is unproven.
-  if (name === "exitDuringDispose" && !report.dispose.startsWith("rejected"))
-    found.push(`dispose ${report.dispose}`);
-  if (report.statusAfterDispose !== "disposed") found.push(`final ${report.statusAfterDispose}`);
-  return found.map((failure) => `${name}: ${failure}`);
 }
 
 await runIsolatedPages({
@@ -40,17 +43,19 @@ await runIsolatedPages({
   sources: {
     "/tests.js": "vfs-silent-exit-browser.ts",
     "/silent-exit-fs-worker.js": "fixtures/silent-exit-fs-worker.ts",
+    "/lock-attacker-worker.js": "fixtures/lock-attacker-worker.ts",
   },
   names: process.argv.length > 2 ? process.argv.slice(2) : Object.keys(engines),
   async evaluate(page) {
     const engine = page.context().browser()?.browserType().name();
     let found: string[] = [];
-    for (const name of ["exitWhileRequestsPend", "exitDuringDispose"] as const) {
+    for (const name of Object.keys(expected) as SilentExitCase[]) {
       const report = await run(page, name);
       console.log(JSON.stringify({ engine, case: name, ...report }));
-      found = found.concat(failures(name, report));
+      if (JSON.stringify(report) !== JSON.stringify(expected[name]))
+        found = found.concat(`${name}: ${JSON.stringify(report)}`);
     }
     if (found.length) throw new Error(`${engine}: ${found.join("; ")}`);
-    return { engine, cases: 2 };
+    return { engine, cases: Object.keys(expected).length };
   },
 });
