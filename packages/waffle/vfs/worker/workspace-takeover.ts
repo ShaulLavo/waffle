@@ -1,3 +1,4 @@
+import { MessageChannelConstructor } from "../../proc/intrinsics/host.js";
 import type { DiskfsDriver } from "../diskfs/engine.js";
 import { Errno, VfsErrnoError } from "../errno.js";
 import {
@@ -280,7 +281,7 @@ function askReleaseOf(
   workspace: string,
   expiresAt: number,
 ): Promise<void> {
-  const { port1: answers, port2: reply } = new MessageChannel();
+  const { port1: answers, port2: reply } = new MessageChannelConstructor();
   const answered = Promise.withResolvers<unknown>();
   answers.onmessage = (event: MessageEvent) =>
     answered.resolve(Date.now() < expiresAt ? event.data : "decline");
