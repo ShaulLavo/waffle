@@ -28,6 +28,7 @@ import type { VfsEngine } from "../vfs/engine.js";
 import { Errno, VfsErrnoError, type ErrnoCode } from "../vfs/errno.js";
 import { TakeoverCoordinator } from "../vfs/ownership/index.js";
 import { createWorkspacesApi } from "../vfs/public/workspaces.js";
+import { createBrowserWorkspacesApi } from "../workspaces.js";
 import { TmpfsBudget, TmpfsDriver } from "../vfs/tmpfs.js";
 import { ROOT_CALLER, type CommitReceipt, type MountInfo } from "../vfs/types.js";
 import { installFakeBrowserStorage } from "./fixtures/fake-browser-storage.js";
@@ -91,20 +92,42 @@ interface KernelRuntime extends AsyncDisposable {
   readonly runtime: Runtime;
   /** Mount a diskfs volume on `disk` straight into the kernel, keeping the disk for crash images. */
   mountDisk(at: string, disk: FaultingMemoryDisk, volumeId: string): Promise<MountInfo>;
+  /** Issue a catalog workspace named `name`, the only kind of workspace a runtime mount opens. */
+  issue(name: string): Promise<string>;
+  /** The id issued for `name`, by `issue` or for a diskfs startup mount naming it. */
+  id(name: string): string;
 }
 
 /**
- * A page runtime whose kernel Worker host runs in this realm over in-realm browser storage, so
- * workspace mounts persist in the fake IndexedDB across runtimes until the storage is restored.
+ * A production runtime over the in-realm kernel worker; workspace mounts get fake browser storage.
+ * Each diskfs startup mount names a workspace the helper issues in the catalog first.
  */
-/** A production runtime over the in-realm kernel worker; workspace mounts get fake browser storage. */
 async function kernelRuntime(
   options: Pick<RuntimeOptions, "mounts" | "filesystemBudget"> = {},
 ): Promise<KernelRuntime> {
   const storage = installFakeBrowserStorage();
+  const catalog = createBrowserWorkspacesApi();
+  const ids = new Map<string, string>();
+  const issue = async (name: string): Promise<string> => {
+    const { id } = await catalog.create({ name });
+    ids.set(name, id);
+    return id;
+  };
+  const mounts = await Promise.all(
+    (options.mounts ?? []).map(async (spec) =>
+      spec.type === "diskfs" ? { ...spec, workspace: await issue(spec.workspace) } : spec,
+    ),
+  ).catch((error: unknown) => {
+    storage.restore();
+    throw error;
+  });
   const Kernel = kernelWorkerClass();
   const fake = new Kernel();
-  const runtime = createRuntime({ ...options, workers: { fs: () => fake as unknown as Worker } });
+  const runtime = createRuntime({
+    ...options,
+    ...(options.mounts ? { mounts } : {}),
+    workers: { fs: () => fake as unknown as Worker },
+  });
   const dispose = () => runtime.dispose().finally(() => storage.restore());
   try {
     await runtime.filesystem.ready();
@@ -118,6 +141,12 @@ async function kernelRuntime(
     async mountDisk(at, disk, volumeId) {
       const driver = await DiskfsDriver.open(disk, { formatIfEmpty: true, volumeId });
       return engine.mount({ at, driver, type: "diskfs", createMountPoint: true });
+    },
+    issue,
+    id(name) {
+      const id = ids.get(name);
+      if (!id) throw new Error(`No workspace issued for ${name}`);
+      return id;
     },
     [Symbol.asyncDispose]: dispose,
   };
@@ -1482,7 +1511,8 @@ describe("VFS Phase 1 Public API & Streaming Workspace Archive v1", () => {
     });
     const rtStack = kernel.runtime;
     {
-      const mB = await rtStack.mounts.mount({ type: "diskfs", workspace: "vol-b", at: "/ws" });
+      const volB = await kernel.issue("vol-b");
+      const mB = await rtStack.mounts.mount({ type: "diskfs", workspace: volB, at: "/ws" });
       const bRoot = await rtStack.filesystem.root("/ws");
       const stB = await bRoot.stageFile();
       await stB.write(enc.encode("from-b"));
@@ -1494,15 +1524,15 @@ describe("VFS Phase 1 Public API & Streaming Workspace Archive v1", () => {
       });
       await bRoot.sync();
       await bRoot.close();
-      const recA = await rtStack.filesystem.reconcile("diskfs:vol-a", "only-b");
+      const recA = await rtStack.filesystem.reconcile(`diskfs:${kernel.id("vol-a")}`, "only-b");
       expect(recA.status).toBe("not-committed");
-      const recB = await rtStack.filesystem.reconcile("diskfs:vol-b", "only-b");
+      const recB = await rtStack.filesystem.reconcile(`diskfs:${volB}`, "only-b");
       expect(recB.status).toBe("committed");
-      if (recB.status === "committed") expect(recB.receipt.volume).toBe("diskfs:vol-b");
+      if (recB.status === "committed") expect(recB.receipt.volume).toBe(`diskfs:${volB}`);
 
       // After final unmount of vol-b, uncached reconcile must return unknown/unavailable (never EIO)!
       await rtStack.mounts.unmount(mB.id);
-      const afterUnmount = await rtStack.filesystem.reconcile("diskfs:vol-b", "only-b");
+      const afterUnmount = await rtStack.filesystem.reconcile(`diskfs:${volB}`, "only-b");
       expect(afterUnmount).toEqual({ status: "unknown", reason: "unavailable" });
     }
   });

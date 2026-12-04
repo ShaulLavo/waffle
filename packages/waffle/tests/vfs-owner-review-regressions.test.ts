@@ -297,8 +297,6 @@ test("R1 #3: a kernel Worker crash reaches the process owner's bound spawn port"
   await fs.dispose();
 });
 
-// Opening an OPFS disk locks the process-wide OPFS handle budget, which vfs-diskfs-1a configures
-// before its first open, so this probe runs in its own process.
 const OPFS_LOST_PROBE = `
 const { OpfsExtentDisk } = await import(process.argv[1]);
 const settle = (promise) => promise.then(() => "resolved", (error) => error.errno);
@@ -647,14 +645,20 @@ async function eventually<T>(attempt: () => Promise<T>, tries = 50): Promise<T> 
 const diskMount = (workspace: string, at: string) =>
   ({ at, type: "diskfs", workspace, createMountPoint: true }) as const;
 
+/** Issue a workspace through the catalog: runtime mounts accept only catalog ids. */
+async function issuedWorkspace(name: string): Promise<string> {
+  return (await createBrowserWorkspacesApi().create({ name })).id;
+}
+
 test("R2 P1 #1: a visible write survives an immediate unmount", async () => {
   withBrowserStorage();
   const runtime = runtimeWith(new (kernelWorkerClass())());
   await runtime.filesystem.ready();
-  const mounted = await runtime.mounts.mount(diskMount("unmount-ws", "/mnt"));
+  const workspace = await issuedWorkspace("unmount-ws");
+  const mounted = await runtime.mounts.mount(diskMount(workspace, "/mnt"));
   await runtime.filesystem.writeFile("/mnt/file", "kept");
   await runtime.mounts.unmount(mounted.id);
-  await runtime.mounts.mount(diskMount("unmount-ws", "/again"));
+  await runtime.mounts.mount(diskMount(workspace, "/again"));
   expect(await runtime.filesystem.readText("/again/file")).toBe("kept");
 });
 
@@ -662,7 +666,8 @@ test("R2 P1 #1: a detached disk serves open files until the last one closes", as
   withBrowserStorage();
   const runtime = runtimeWith(new (kernelWorkerClass())());
   await runtime.filesystem.ready();
-  const mounted = await runtime.mounts.mount(diskMount("detach-ws", "/mnt"));
+  const workspace = await issuedWorkspace("detach-ws");
+  const mounted = await runtime.mounts.mount(diskMount(workspace, "/mnt"));
   await runtime.filesystem.writeFile("/mnt/file", "held");
   const root = await runtime.filesystem.root("/mnt");
   const file = await root.open("file", { access: "read" });
@@ -671,11 +676,11 @@ test("R2 P1 #1: a detached disk serves open files until the last one closes", as
   expect(await file.read(into, { offset: 0n })).toBe(4);
   expect(new TextDecoder().decode(into)).toBe("held");
   // The detached volume still holds its disk, and with it the workspace lock.
-  const busy = await rejection(runtime.mounts.mount(diskMount("detach-ws", "/again")));
+  const busy = await rejection(runtime.mounts.mount(diskMount(workspace, "/again")));
   expect(busy).toMatchObject({ errno: Errno.EBUSY });
   await file.close();
   await root.close();
-  await eventually(() => runtime.mounts.mount(diskMount("detach-ws", "/again")));
+  await eventually(() => runtime.mounts.mount(diskMount(workspace, "/again")));
   expect(await runtime.filesystem.readText("/again/file")).toBe("held");
 });
 
@@ -763,40 +768,54 @@ const KERNEL_OPFS_LOST_PROBE = `
 const [sharedFsModule, fixtureModule] = process.argv.slice(1);
 const { SharedFilesystem } = await import(sharedFsModule);
 const { kernelWorkerClass } = await import(fixtureModule);
+const fixtures = "file://" + fixtureModule;
+const { attachOpfsIoWorkerPort } = await import(new URL("../../vfs/diskfs/opfs-io-worker.ts", fixtures).href);
+const { FakeOpfsDirectory } = await import(new URL("./fake-opfs.ts", fixtures).href);
+const opfsRoot = new FakeOpfsDirectory();
+Object.defineProperty(globalThis, "navigator", {
+  configurable: true,
+  value: { ...globalThis.navigator, storage: { getDirectory: async () => opfsRoot } },
+});
 const spawned = [];
+/** Kernel-created OPFS I/O Workers; one built with \`serve\` answers its port in this realm. */
 globalThis.Worker = class {
+  static serve = false;
   listeners = new Map();
   terminated = false;
   constructor() { spawned.push(this); }
   addEventListener(type, listener) { this.listeners.set(type, (this.listeners.get(type) ?? []).concat(listener)); }
   removeEventListener() {}
-  postMessage() {}
+  postMessage(message) { if (globalThis.Worker.serve && message?.port) attachOpfsIoWorkerPort(message.port); }
   terminate() { this.terminated = true; }
+  fail() { for (const listener of this.listeners.get("error") ?? []) listener(new Event("error")); }
 };
-const errorName = (error) => error.constructor.name;
+const outcome = (error) => error.errno ?? error.constructor.name;
 const Kernel = kernelWorkerClass();
-const fs = new SharedFilesystem({
-  storage: "opfs",
-  mounts: [{ at: "/", type: "tmpfs", rootMode: 0o755 }],
-  worker: () => new Kernel(),
-});
-await fs.ready();
-let lost = 0;
-fs.onOwnershipLost = () => lost++;
-const mounting = fs.mounts
-  .mount({ at: "/disk", type: "diskfs", workspace: "lost", createMountPoint: true })
-  .then(() => "mounted", errorName);
-while (spawned.length === 0) await new Promise((resolve) => setTimeout(resolve, 1));
-for (const listener of spawned[0].listeners.get("error") ?? []) listener(new Event("error"));
-const mount = await mounting;
-const later = await fs.stat("/").then(() => "resolved", errorName);
-const terminated = spawned[0].terminated;
-await fs.dispose();
-console.log(JSON.stringify({ mount, later, lost, ownershipLost: fs.ownershipLost, terminated }));
+async function probe(name, afterReady) {
+  globalThis.Worker.serve = afterReady;
+  let lost = 0;
+  const fs = new SharedFilesystem({ storage: "opfs", name, worker: () => new Kernel() });
+  fs.onOwnershipLost = () => lost++;
+  const mounting = fs.ready().then(() => "mounted", outcome);
+  while (spawned.length === 0) await new Promise((resolve) => setTimeout(resolve, 1));
+  const io = spawned.pop();
+  if (afterReady) await mounting;
+  io.fail();
+  const mount = await mounting;
+  const deadline = Date.now() + 1000;
+  while (afterReady && !fs.ownershipLost && Date.now() < deadline) await new Promise((r) => setTimeout(r, 5));
+  const later = await fs.stat("/").then(() => "resolved", outcome);
+  const seen = { mount, later, lost, ownershipLost: fs.ownershipLost, terminated: io.terminated };
+  await fs.dispose().catch(() => {});
+  return seen;
+}
+const startup = await probe("lost-at-startup", false);
+const running = await probe("lost-while-running", true);
+console.log(JSON.stringify({ startup, running }));
 process.exit(0);
 `;
 
-test("R2 P1 #4: a lost kernel-created OPFS worker fences the page runtime", async () => {
+test("R2 P1 #4: a lost kernel-created OPFS worker fails startup with EIO, and fences a running runtime", async () => {
   const sharedFs = new URL("../browser/shared-fs.ts", import.meta.url).pathname;
   const fixture = new URL("./fixtures/runtime-kernel-worker.ts", import.meta.url).pathname;
   const probe = Bun.spawn([process.execPath, "-e", KERNEL_OPFS_LOST_PROBE, sharedFs, fixture], {
@@ -806,11 +825,21 @@ test("R2 P1 #4: a lost kernel-created OPFS worker fences the page runtime", asyn
   const output = await new Response(probe.stdout).text();
   expect(await probe.exited).toBe(0);
   expect(JSON.parse(output)).toEqual({
-    mount: "VfsOwnerLostError",
-    later: "VfsOwnerLostError",
-    lost: 1,
-    ownershipLost: true,
-    terminated: true,
+    // Either way the kernel stops the lost I/O Worker; at startup it does so before init answers.
+    startup: {
+      mount: Errno.EIO,
+      later: Errno.EIO,
+      lost: 0,
+      ownershipLost: false,
+      terminated: true,
+    },
+    running: {
+      mount: "mounted",
+      later: "VfsOwnerLostError",
+      lost: 1,
+      ownershipLost: true,
+      terminated: true,
+    },
   });
 });
 
@@ -836,10 +865,11 @@ test("R2 P1 #7: a refused disk mount releases the workspace lock", async () => {
   withBrowserStorage();
   const runtime = runtimeWith(new (kernelWorkerClass())());
   await runtime.filesystem.ready();
-  const missing = { ...diskMount("refused-ws", "/missing/sub"), createMountPoint: false };
+  const workspace = await issuedWorkspace("refused-ws");
+  const missing = { ...diskMount(workspace, "/missing/sub"), createMountPoint: false };
   const refused = await rejection(runtime.mounts.mount(missing));
   expect(refused).toMatchObject({ errno: Errno.ENOENT });
-  const mounted = await runtime.mounts.mount(diskMount("refused-ws", "/mnt"));
+  const mounted = await runtime.mounts.mount(diskMount(workspace, "/mnt"));
   expect(mounted.type).toBe("diskfs");
 });
 
@@ -898,17 +928,18 @@ function workspaceRuntime(
 
 test("R2 P1 #8: reloadGraceMs waits for a reloading owner, then fails busy", async () => {
   const { locks } = withBrowserStorage();
+  const workspace = await issuedWorkspace("reload-ws");
   const unloading = gate();
-  void locks.request("waffle-diskfs-lock-reload-ws", {}, () => unloading.promise);
-  const reloaded = workspaceRuntime("reload-ws", { onBusy: "error", reloadGraceMs: 2_000 });
+  void locks.request(`waffle-diskfs-lock-${workspace}`, {}, () => unloading.promise);
+  const reloaded = workspaceRuntime(workspace, { onBusy: "error", reloadGraceMs: 2_000 });
   await Bun.sleep(20);
   unloading.open();
   await reloaded.filesystem.ready();
   await reloaded.dispose();
   const holder = gate();
-  void locks.request("waffle-diskfs-lock-reload-ws", {}, () => holder.promise);
+  void locks.request(`waffle-diskfs-lock-${workspace}`, {}, () => holder.promise);
   cleanup.push(() => holder.open());
-  const refused = workspaceRuntime("reload-ws", { onBusy: "error", reloadGraceMs: 30 });
+  const refused = workspaceRuntime(workspace, { onBusy: "error", reloadGraceMs: 30 });
   expect(await rejection(refused.filesystem.ready())).toMatchObject({ code: "WORKSPACE_BUSY" });
 });
 
@@ -1105,7 +1136,8 @@ test("R3 P1 #5: a normal unmount does not wait on a detached bind's open file", 
   withBrowserStorage();
   const runtime = runtimeWith(new (kernelWorkerClass())());
   await runtime.filesystem.ready();
-  const mounted = await runtime.mounts.mount(diskMount("bind-ws", "/m"));
+  const workspace = await issuedWorkspace("bind-ws");
+  const mounted = await runtime.mounts.mount(diskMount(workspace, "/m"));
   await runtime.filesystem.writeFile("/m/file", "bound");
   await runtime.filesystem.mkdirp("/b");
   const source = await runtime.filesystem.root("/m");
@@ -1120,11 +1152,11 @@ test("R3 P1 #5: a normal unmount does not wait on a detached bind's open file", 
   expect(await file.read(into, { offset: 0n })).toBe(5);
   expect(new TextDecoder().decode(into)).toBe("bound");
   // The open file still holds the disk, and with it the workspace lock.
-  const busy = await rejection(runtime.mounts.mount(diskMount("bind-ws", "/again")));
+  const busy = await rejection(runtime.mounts.mount(diskMount(workspace, "/again")));
   expect(busy).toMatchObject({ errno: Errno.EBUSY });
   await file.close();
   await viaBind.close();
-  await eventually(() => runtime.mounts.mount(diskMount("bind-ws", "/again")));
+  await eventually(() => runtime.mounts.mount(diskMount(workspace, "/again")));
   expect(await runtime.filesystem.readText("/again/file")).toBe("bound");
 });
 
@@ -1685,8 +1717,11 @@ test("R6 P1 #2: a mount that finishes during disposal starts no takeover respond
   cleanup.push(() => fs.dispose());
   await fs.ready();
   const kernel = fake.kernel;
+  const workspace = await issuedWorkspace("disposing-mount-ws");
+  // The issuing catalog keeps its own takeover channel open.
+  const catalogChannels = channels.get(WORKSPACE_TAKEOVER_CHANNEL)?.size ?? 0;
   const held = holdAttach(kernel);
-  const mounting = fs.mounts.mount(diskMount("disposing-mount-ws", "/late"));
+  const mounting = fs.mounts.mount(diskMount(workspace, "/late"));
   await held.attaching;
   // The page drains before it disposes; the kernel's own disposal must hold without that.
   const disposed = kernel.dispose();
@@ -1694,7 +1729,7 @@ test("R6 P1 #2: a mount that finishes during disposal starts no takeover respond
   expect(await settlesWithin(disposed)).toBe(true);
   expect(await settlesWithin(mounting)).toBe(true);
   expect(responderOf(kernel)).toBeUndefined();
-  expect(channels.get(WORKSPACE_TAKEOVER_CHANNEL)?.size ?? 0).toBe(0);
+  expect(channels.get(WORKSPACE_TAKEOVER_CHANNEL)?.size ?? 0).toBe(catalogChannels);
 });
 
 test("R6 P2 #2: a driver whose root publication faulted leaves no release receipt", async () => {
@@ -2379,25 +2414,33 @@ test("reloadGraceMs does not misreport a post-lock IndexedDB failure as EBUSY", 
 });
 
 test("OPFS disposal cancels hung legacy probe, hung bootstrap, and cancelled handshakes without leaking handles", async () => {
-  withBrowserStorage();
+  const probeStorage = withBrowserStorage();
   const origStorage = navigator.storage;
   const hungDir = new Promise<FileSystemDirectoryHandle>(() => {});
+  let probeEntered = false;
   Object.defineProperty(navigator, "storage", {
     configurable: true,
-    value: { getDirectory: () => hungDir },
+    value: {
+      getDirectory: () => {
+        probeEntered = true;
+        return hungDir;
+      },
+    },
   });
   cleanup.push(() => {
     Object.defineProperty(navigator, "storage", { configurable: true, value: origStorage });
   });
   const Kernel = kernelWorkerClass();
+  // A named root outside the catalog reaches the OPFS legacy probe under its workspace lock.
   const probeStalled = createRuntime({
-    mounts: [{ at: "/", type: "diskfs", workspace: "opfs-probe-hang" }],
-    filesystem: { storage: "opfs" },
+    filesystem: { storage: "opfs", name: "opfs-probe-hang" },
     workers: { fs: () => new Kernel() as unknown as Worker },
   });
   cleanup.push(() => probeStalled.dispose());
-  await Bun.sleep(15);
+  await until(() => probeEntered, "the OPFS legacy probe to call getDirectory()");
+  expect(probeStorage.locks.held("waffle-diskfs-lock-opfs-probe-hang")).toBe(true);
   expect(await settlesWithin(probeStalled.dispose())).toBe(true);
+  expect(probeStorage.locks.held("waffle-diskfs-lock-opfs-probe-hang")).toBe(false);
 
   // Restore clean storage probe, then cancel two hung OPFS handshakes and confirm a third open succeeds.
   Object.defineProperty(navigator, "storage", { configurable: true, value: undefined });

@@ -221,6 +221,8 @@ fn config_errors_exit_before_binding() {
     let scratch = Scratch::new("config-errors");
     let busy = TcpListener::bind("127.0.0.1:0").unwrap();
     let busy_port = busy.local_addr().unwrap().port();
+    let busy_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let busy_udp_port = busy_udp.local_addr().unwrap().port();
     let cases: Vec<ConfigCase> = vec![
         (
             Box::new(|c| c["extra"] = json!(1)),
@@ -301,10 +303,11 @@ fn config_errors_exit_before_binding() {
             "unknown field at line 1",
         ),
         (
-            Box::new(|c| {
-                c["tcp"]["webtransport"] = json!({ "bind": { "host": "127.0.0.1", "port": 4433 } })
+            Box::new(move |c| {
+                c["tcp"]["webtransport"] =
+                    json!({ "bind": { "host": "127.0.0.1", "port": busy_udp_port } })
             }),
-            "WebTransport carrier is not in this build",
+            "(UDP)",
         ),
         (
             Box::new(|c| {
@@ -324,6 +327,7 @@ fn config_errors_exit_before_binding() {
         );
     }
     drop(busy);
+    drop(busy_udp);
 }
 
 #[test]
