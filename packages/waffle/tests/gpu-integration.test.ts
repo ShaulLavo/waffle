@@ -164,20 +164,30 @@ test("a blocked guest drains the malformed map's closed reply before EPIPE", () 
   expect(rig.invoke("append", 1, 64, map.byteLength)).toBe(0);
 
   const read = RecordRing.prototype.readInto;
+  let replayed: string | undefined;
   const interleave = spyOn(RecordRing.prototype, "readInto").mockImplementationOnce(function (
     this: RecordRing,
     output: Uint8Array,
   ) {
     const snapshot = read.call(this, output);
-    // Run replay between the guest's empty reply snapshot and its terminal decision.
-    service.slice();
+    // Run replay to terminal between the guest's empty reply snapshot and its terminal decision.
+    // A frozen clock keeps a descheduled slice from yielding before it publishes closed.
+    const budget = { bytes: 1024 * 1024, milliseconds: 1, now: () => 0 };
+    for (let slices = 0; slices < 16 && service.state.kind !== "terminal"; slices++)
+      service.slice(budget);
+    replayed = service.state.kind;
     return snapshot;
   });
+  let status: number;
   try {
-    expect(rig.invoke("completions", 1, 64, 64, 10_000_000_000n, 4)).toBe(0);
+    // The deadline only bounds a failure; a terminal replay has already published closed.
+    status = rig.invoke("completions", 1, 64, 64, 1_000_000_000n, 4);
   } finally {
     interleave.mockRestore();
   }
+  expect(replayed).toBe("terminal");
+  expect(replies.terminal()?.reason).toBe(GPU_TERMINAL.protocol);
+  expect(status).toBe(0);
   const closed = completionBytes("closed", 0, 0, { reason: GPU_TERMINAL.protocol }, 4096);
   expect(new DataView(rig.memory.buffer).getUint32(4, true)).toBe(closed.byteLength);
   expect(new Uint8Array(rig.memory.buffer, 64, closed.byteLength)).toEqual(Uint8Array.from(closed));
