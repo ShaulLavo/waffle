@@ -11,10 +11,17 @@ import {
   text,
   type GitContext,
 } from "./git-context";
-import { createLock, requireMergedIndex, withIndexLock } from "./git-index";
+import { requireMergedIndex, withIndexLock } from "./git-index";
 import { removeBranchState } from "./git-merge";
 import { requireNewPaths, requireSafeNames } from "./git-names";
-import { exactRef, writePseudoref } from "./git-refs";
+import {
+  deleteRef,
+  exactRef,
+  recordOrigHead,
+  RefLockFailure,
+  withRefLock,
+  writePseudoref,
+} from "./git-refs";
 
 export async function gitStash(context: GitContext, args: readonly string[]) {
   const parsed = options(
@@ -39,28 +46,41 @@ export async function gitStash(context: GitContext, args: readonly string[]) {
   if (!["push", "apply", "pop", "drop", "clear"].includes(op))
     throw new GitFailure(`unsupported stash operation '${op}'`, 129);
   arity(parsed.paths, 0, op === "push" || op === "clear" ? 1 : 2);
-  const entries = await stashEntries(context);
-  const refIdx = stashIndex(parsed.paths[1]);
-  if (op !== "push" && op !== "clear" && refIdx >= entries.length)
-    throw new GitFailure("no stash entry found", 1);
   // Native maps a failed subcommand to 128, but a push it assumed (`git stash`, `git stash -m x`)
   // to 1.
   const failure = parsed.paths[0] === undefined ? 1 : 128;
   if (op === "push") return withIndexLock(context, () => push(context, parsed, failure));
-  if (op === "clear" || op === "drop") {
-    await git.stash({ ...context, op, refIdx });
-    return;
-  }
+  if (op === "clear") return clearStash(context);
+  const selected = selector(parsed.paths[1]);
+  if (op === "drop") return dropStash(context, selected);
   return withIndexLock(context, async () => {
-    const applied = applyStash(context, entries[refIdx].oid, parsed.flags.has("--index"));
+    const oid = (await stashEntries(context))[selected.index]?.oid;
+    if (oid === undefined) throw noEntry();
+    const applied = applyStash(context, oid, parsed.flags.has("--index"));
     if (op === "apply") return applied;
     // Native `pop` keeps the entry when the apply fails, and says so on stdout.
     await applied.catch(async (error: unknown) => {
       await output(context, "The stash entry is kept in case you need it again.\n");
       throw error;
     });
-    await git.stash({ ...context, op: "drop", refIdx });
+    await dropStash(context, selected, oid);
   });
+}
+
+/** A stash entry as the command named it: its position, and the revision native's messages
+ * show, `refs/stash@{<n>}` unless the user wrote `stash@{<n>}`. */
+interface Selected {
+  readonly index: number;
+  readonly revision: string;
+}
+
+function selector(value?: string): Selected {
+  const index = stashIndex(value);
+  return { index, revision: value?.startsWith("stash@") ? value : `refs/stash@{${index}}` };
+}
+
+function noEntry() {
+  return new GitFailure("no stash entry found", 1);
 }
 
 function stashIndex(value?: string) {
@@ -85,18 +105,26 @@ async function list(context: GitContext, parsed: ReturnType<typeof options>) {
 }
 
 async function stashEntries(context: GitContext) {
-  const path = `${context.gitdir}/logs/refs/stash`;
-  if (!(await exists(context.fs, path))) return [];
-  return (await text(context.fs, path))
-    .split("\n")
-    .reverse()
-    .filter(Boolean)
-    .map((line) => {
-      const oid = line.split(" ")[1];
-      if (!/^[a-f0-9]{40}$/.test(oid) || !line.includes("\t"))
-        throw new GitFailure("invalid stash reflog");
-      return { oid, message: line.slice(line.indexOf("\t") + 1) };
-    });
+  return (await stashLog(context)).toReversed().map((line) => {
+    const oid = line.split(" ")[1];
+    if (!/^[a-f0-9]{40}$/.test(oid) || !line.includes("\t"))
+      throw new GitFailure("invalid stash reflog");
+    return { oid, message: line.slice(line.indexOf("\t") + 1, -1) };
+  });
+}
+
+const STASH_LOG = "logs/refs/stash";
+const NULL_OID = "0".repeat(40);
+
+/** The stash reflog's lines, oldest first, each with its line feed; none when it is missing or
+ * an empty directory stands in its place. */
+async function stashLog(context: GitContext) {
+  const path = `${context.gitdir}/${STASH_LOG}`;
+  const stats = await context.fs.promises.lstat(path).catch(() => undefined);
+  if (!stats || stats.isDirectory()) return [];
+  return Array.from((await text(context.fs, path)).matchAll(/[^\n]+\n?/gu), ([line]) =>
+    line.endsWith("\n") ? line : `${line}\n`,
+  );
 }
 
 async function push(context: GitContext, parsed: ReturnType<typeof options>, failure: number) {
@@ -128,12 +156,17 @@ async function push(context: GitContext, parsed: ReturnType<typeof options>, fai
   // The snapshot only reads `.git/index`, so a failed push leaves it, and every entry's racy
   // window, exactly as it was.
   const oid = await snapshot(context, head, tracked, untracked, label);
-  await saveStash(context, oid, label);
+  try {
+    await saveStash(context, oid, label);
+  } catch {
+    // Native `do_store_stash` reports its own error quietly; the push says only this.
+    throw new GitFailure("Cannot save the current status\n", failure, true);
+  }
   await git.checkout({ ...context, ref: head, noUpdateHead: true, force: true });
   for (const path of untracked) await context.fs.promises.unlink(`${context.dir}/${path}`);
   // Native resets with `git reset --hard`, which records where HEAD was and ends any merge,
   // cherry-pick or revert.
-  await writePseudoref(context, "ORIG_HEAD", head);
+  await recordOrigHead(context, head);
   await removeBranchState(context, false);
 }
 
@@ -235,25 +268,47 @@ function treeEntry(path: string, { mode, oid }: TreeFile): git.TreeEntry {
   return { mode: mode.toString(8), path, oid, type };
 }
 
-/**
- * The paths the stash changes: where its base, work-tree and index commits do not all hold the
- * same blob. Applied onto its base, the stash touches only these.
- */
-async function stashPaths(context: GitContext, commits: readonly string[]) {
-  const paths: string[] = await git.walk({
-    ...context,
-    trees: commits.map((ref) => git.TREE({ ref })),
-    map: async (filepath, entries) => {
-      const oids = await Promise.all(entries.map((entry) => blobOid(entry)));
-      return oids.every((oid) => oid === oids[0]) ? undefined : filepath;
-    },
-  });
-  return paths;
+/** A path's entry in each of the stash's base, work-tree and index commits. */
+interface StashChange {
+  readonly path: string;
+  readonly base?: TreeFile;
+  readonly work?: TreeFile;
+  readonly index?: TreeFile;
 }
 
-async function blobOid(entry: git.WalkerEntry | null) {
+/**
+ * The paths the stash changes: where its base, work-tree and index commits do not all hold the
+ * same file, by mode as well as blob, so a mode change is one. A subtree all three share is
+ * skipped whole. Applied onto its base, the stash touches only these.
+ */
+async function stashChanges(context: GitContext, commits: readonly string[]) {
+  const changes: StashChange[] = await git.walk({
+    ...context,
+    trees: commits.map((ref) => git.TREE({ ref })),
+    map: async (path, entries) => {
+      if (path !== "." && (await sharedTree(entries))) return null;
+      const [base, work, index] = await Promise.all(entries.map(treeFile));
+      if (sameFile(base, work) && sameFile(base, index)) return undefined;
+      return { path, base, work, index };
+    },
+  });
+  return changes;
+}
+
+async function sharedTree(entries: readonly (git.WalkerEntry | null)[]) {
+  const oids = await Promise.all(
+    entries.map(async (entry) => (entry && (await entry.type()) === "tree" ? entry.oid() : null)),
+  );
+  return oids[0] !== null && oids.every((oid) => oid === oids[0]);
+}
+
+async function treeFile(entry: git.WalkerEntry | null): Promise<TreeFile | undefined> {
   if (!entry || (await entry.type()) === "tree") return undefined;
-  return entry.oid();
+  return { mode: await entry.mode(), oid: await entry.oid() };
+}
+
+function sameFile(a?: TreeFile, b?: TreeFile) {
+  return a?.mode === b?.mode && a?.oid === b?.oid;
 }
 
 /**
@@ -261,9 +316,8 @@ async function blobOid(entry: git.WalkerEntry | null) {
  * and only a change, or an untracked file, at a path the stash changes refuses it. Waffle
  * applies the stash onto its own base, where that merge is the stash itself.
  */
-async function requireUntouched(context: GitContext, changed: readonly string[]) {
+function requireUntouched(rows: readonly git.StatusRow[], changed: readonly string[]) {
   const paths = new Set(changed);
-  const rows = await git.statusMatrix({ ...context, refresh: false });
   const touched = rows.filter(
     ([path, head, work, stage]) => paths.has(path) && (head !== work || head !== stage),
   );
@@ -271,43 +325,134 @@ async function requireUntouched(context: GitContext, changed: readonly string[])
 }
 
 /**
+ * Native `stash apply --index` restores a stash's own index by resetting the index to HEAD
+ * first, so its merge then refuses every staged path. Waffle refuses with native's message and
+ * exit status before it changes anything, where native has already unstaged those paths.
+ */
+function requireUnstaged(rows: readonly git.StatusRow[]) {
+  const staged = rows.filter(([, head, , stage]) => head !== stage).map(([path]) => path);
+  if (!staged.length) return;
+  throw new GitFailure(
+    `error: Your local changes to the following files would be overwritten by merge:\n  ${staged.join(" ")}\nIndex was not unstashed.\n`,
+    128,
+    true,
+  );
+}
+
+async function treeOf(context: GitContext, commit: string) {
+  return (await git.readCommit({ ...context, oid: commit })).commit.tree;
+}
+
+/** Native's error for a stash reflog it cannot rewrite, which `drop` and `pop` print last. */
+function notDropped(revision: string, error: unknown) {
+  if (!(error instanceof RefLockFailure)) return error;
+  return new GitFailure(
+    `error: ${error.text}\nerror: ${revision}: Could not drop stash entry\n`,
+    128,
+    true,
+  );
+}
+
+/**
  * Native `do_store_stash`: push `oid` onto `refs/stash` with `message` in its reflog, as one
- * ref update under `refs/stash.lock`. The previous value is read under the lock, so another
- * command's stash is never dropped from the reflog, and another command's lock fails this one.
- * The reflog records the committer, as every native reflog does.
+ * ref update under `refs/stash.lock`, which `drop` and `clear` take too. Under the lock, a
+ * directory of empty directories in the ref's place is removed, as native `lock_raw_ref` does,
+ * the previous value is read, and the reflog is rewritten with the new line through its own
+ * lock file, so a failed write leaves it whole. The ref is renamed into place last. The reflog
+ * records the committer, as every native reflog does.
  */
 export async function saveStash(context: GitContext, oid: string, message: string) {
   const committer = await identity(context, "COMMITTER");
   const timestamp = committer.timestamp ?? Math.floor(Date.now() / 1000);
   const offset = committer.timezoneOffset ?? new Date().getTimezoneOffset();
   const zone = `${offset > 0 ? "-" : "+"}${String(Math.floor(Math.abs(offset) / 60)).padStart(2, "0")}${String(Math.abs(offset) % 60).padStart(2, "0")}`;
-  const ref = `${context.gitdir}/refs/stash`;
-  const lock = `${ref}.lock`;
-  await createLock(context, lock);
-  let renamed = false;
-  try {
-    const old = (await exactRef(context, "refs/stash")) ?? "0".repeat(40);
-    await context.fs.promises.writeFile(lock, `${oid}\n`);
-    const who = `${committer.name} <${committer.email}> ${timestamp} ${zone}`;
-    await appendStashLog(context, `${old} ${oid} ${who}\t${message}\n`);
-    await context.fs.promises.rename(lock, ref);
-    renamed = true;
-  } finally {
-    context.cache.heldFiles?.delete(lock);
-    if (!renamed) await context.fs.promises.unlink(lock).catch(() => undefined);
-  }
+  const who = `${committer.name} <${committer.email}> ${timestamp} ${zone}`;
+  await withRefLock(context, "refs/stash", async (lock) => {
+    await clearRefDirectory(context, `${context.gitdir}/refs/stash`);
+    const old = (await exactRef(context, "refs/stash")) ?? NULL_OID;
+    const log = await stashLog(context);
+    await writeStashLog(context, log.concat(`${old} ${oid} ${who}\t${message}\n`));
+    await lock.commit(`${oid}\n`);
+  });
 }
 
-/** Append to the stash's reflog. Native `log_ref_setup` replaces an empty directory there. */
-async function appendStashLog(context: GitContext, line: string) {
-  const path = `${context.gitdir}/logs/refs/stash`;
+/**
+ * Native `lock_raw_ref` replaces a directory in a ref's place when it holds only empty
+ * directories, and refuses one that holds anything else.
+ */
+async function clearRefDirectory(context: GitContext, path: string) {
+  const stats = await context.fs.promises.lstat(path).catch(() => undefined);
+  if (!stats?.isDirectory()) return;
+  if (await removeEmptyTree(context, path)) return;
+  throw new GitFailure(
+    `there is a non-empty directory '${path}' blocking reference 'refs/stash'`,
+  );
+}
+
+/** Remove a tree of empty directories; whether it was one. */
+async function removeEmptyTree(context: GitContext, path: string): Promise<boolean> {
+  for (const name of await context.fs.promises.readdir(path)) {
+    const child = `${path}/${name}`;
+    if (!(await context.fs.promises.lstat(child)).isDirectory()) return false;
+    if (!(await removeEmptyTree(context, child))) return false;
+  }
+  await context.fs.promises.rmdir(path);
+  return true;
+}
+
+/**
+ * Replace the stash reflog with `lines`, written in full to `logs/refs/stash.lock` and renamed
+ * over it, as native's reflog expiry writes it. Native `log_ref_setup` replaces an empty
+ * directory there.
+ */
+async function writeStashLog(context: GitContext, lines: readonly string[]) {
+  const path = `${context.gitdir}/${STASH_LOG}`;
   const stats = await context.fs.promises.lstat(path).catch(() => undefined);
   if (stats?.isDirectory()) await context.fs.promises.rmdir(path);
-  const log = stats && !stats.isDirectory() ? await text(context.fs, path) : "";
   await new FileSystem(context.fs).mkdir(`${context.gitdir}/logs/refs`);
-  await context.fs.promises.writeFile(path, `${log}${line}`);
+  await withRefLock(context, STASH_LOG, (lock) => lock.commit(lines.join("")), path);
 }
 
+/**
+ * Native `stash drop`, which `reflog_delete` runs under `refs/stash.lock`: the entry is chosen
+ * and checked under the lock, so it is the one another command's stash left in place, and
+ * `pop` drops only the entry it applied. The remaining lines are chained as native's
+ * `EXPIRE_REFLOGS_REWRITE` chains them, each line's old value the new value before it, and
+ * `refs/stash` moves to the newest. Dropping the last entry clears the stash, as native does.
+ */
+async function dropStash(context: GitContext, selected: Selected, applied?: string) {
+  const emptied = await withRefLock(context, "refs/stash", async (lock) => {
+    const lines = await stashLog(context);
+    const at = lines.length - 1 - selected.index;
+    const dropped = lines[at];
+    if (dropped === undefined) throw noEntry();
+    if (applied !== undefined && dropped.split(" ")[1] !== applied)
+      throw new GitFailure(`error: ${selected.revision}: Could not drop stash entry\n`, 128, true);
+    const kept = lines.filter((_, line) => line !== at);
+    const chained = kept.map(
+      (line, index) => `${index ? kept[index - 1]!.split(" ")[1] : NULL_OID}${line.slice(40)}`,
+    );
+    await writeStashLog(context, chained);
+    const newest = kept.at(-1)?.split(" ")[1];
+    if (newest !== undefined) await lock.commit(`${newest}\n`);
+    return newest === undefined;
+  }).catch((error: unknown) => {
+    throw notDropped(selected.revision, error);
+  });
+  if (emptied) await clearStash(context);
+}
+
+/** Native `stash clear`: delete `refs/stash` and its reflog under `refs/stash.lock`. */
+function clearStash(context: GitContext) {
+  return deleteRef(context, "refs/stash");
+}
+
+/**
+ * Apply the stash `oid` onto its own base. Only the paths the stash changes are written, so the
+ * rest of the index and work tree, staged work included, stay as they were. Each of those
+ * paths is staged as native `unstage_changes_unless_new` leaves it: as its base had it, or, new
+ * in the stash, added; with `--index`, as the stash's index had it.
+ */
 export async function applyStash(context: GitContext, oid: string, restoreIndex: boolean) {
   const { commit } = await git.readCommit({ ...context, oid });
   const [base, index, untracked] = commit.parent;
@@ -316,22 +461,66 @@ export async function applyStash(context: GitContext, oid: string, restoreIndex:
   await requireMergedIndex(context, "could not write index", 128);
   if ((await git.resolveRef({ ...context, ref: "HEAD" })) !== base)
     throw new GitFailure("stash apply currently requires its original HEAD", 1);
-  const changed = await stashPaths(context, [base, oid, index]);
-  await requireUntouched(context, changed);
+  const changes = await stashChanges(context, [base, oid, index]);
+  const filepaths = changes.map(({ path }) => path);
+  const rows = await git.statusMatrix({ ...context, refresh: false });
+  requireUntouched(rows, filepaths);
+  if (restoreIndex && (await treeOf(context, index)) !== (await treeOf(context, base)))
+    requireUnstaged(rows);
   const loose = untracked ? await git.listFiles({ ...context, ref: untracked }) : [];
   for (const path of loose) {
     if (await exists(context.fs, `${context.dir}/${path}`))
       throw new GitFailure(`untracked file '${path}' would be overwritten`, 1);
   }
-  await git.checkout({ ...context, ref: oid, noUpdateHead: true, dryRun: true });
-  await git.checkout({ ...context, ref: oid, noUpdateHead: true });
-  const ref = restoreIndex ? index : base;
-  for (const filepath of changed) await git.resetIndex({ ...context, filepath, ref });
+  // The checkout analyzes every path before it writes one, and refuses a conflict first.
+  if (filepaths.length)
+    await git.checkout({ ...context, ref: oid, noUpdateHead: true, filepaths });
+  const merged = await restage(context, changes, restoreIndex);
   for (const filepath of loose) {
     const { blob } = await git.readBlob({ ...context, oid: untracked, filepath });
     await new FileSystem(context.fs).write(`${context.dir}/${filepath}`, blob);
   }
-  // Native's merge records its result as `AUTO_MERGE`. Applied onto its own base, the stash's
-  // work-tree commit is that result.
-  await writePseudoref(context, "AUTO_MERGE", commit.tree);
+  // Native's merge records its result as `AUTO_MERGE`: the index the apply started from, with
+  // the stash's work tree at each path it changes.
+  await writePseudoref(context, "AUTO_MERGE", await writeTree(context, merged));
+}
+
+/** An index entry's stats when the work tree does not hold its file: status hashes the file. */
+const NO_STATS = {
+  ctimeSeconds: 0,
+  ctimeNanoseconds: 0,
+  mtimeSeconds: 0,
+  mtimeNanoseconds: 0,
+  dev: 0,
+  ino: 0,
+  uid: 0,
+  gid: 0,
+  size: 0,
+};
+
+/**
+ * The checkout staged each changed path's work-tree file; stage what native leaves instead.
+ * Returns the entries as the checkout left them, which are native's merge result.
+ */
+async function restage(
+  context: GitContext,
+  changes: readonly StashChange[],
+  restoreIndex: boolean,
+) {
+  const files = new FileSystem(context.fs);
+  const merged = new Map<string, TreeFile>();
+  await GitIndexManager.acquire(
+    { fs: files, gitdir: context.gitdir, cache: context.cache },
+    (staged) => {
+      for (const { path, mode, oid } of staged.entriesFlat) merged.set(path, { mode, oid });
+      for (const { path, base, work, index } of changes) {
+        const entry = restoreIndex ? index : (base ?? work);
+        if (sameFile(entry, work)) continue;
+        staged.delete({ filepath: path });
+        if (!entry) continue;
+        staged.insert({ filepath: path, oid: entry.oid, stats: { ...NO_STATS, mode: entry.mode } });
+      }
+    },
+  );
+  return merged;
 }

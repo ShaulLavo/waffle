@@ -13,15 +13,43 @@ import {
 import { conflictStatus, withIndexLock } from "./git-index";
 import { requireSafeNames } from "./git-names";
 import { applyStash, saveStash } from "./git-stash";
-import { commitOf, exactRef, resolveRevision, shallowCommits, writePseudoref } from "./git-refs";
+import {
+  commitOf,
+  deletePseudoref,
+  exactRef,
+  lockRef,
+  recordOrigHead,
+  RefLockFailure,
+  resolveRevision,
+  shallowCommits,
+  withRefLock,
+  writePseudoref,
+  type RefLock,
+} from "./git-refs";
 
 /**
  * Native `remove_merge_branch_state` (branch.c). `AUTO_MERGE` is a pseudoref, a file in the Git
  * directory. A `MERGE_AUTOSTASH` that `merge --autostash` left is saved to the stash list.
  */
 export async function removeMergeState(context: GitContext, saveAutostash = true) {
-  await removeFiles(context, ["MERGE_HEAD", "MERGE_RR", "MERGE_MSG", "MERGE_MODE", "AUTO_MERGE"]);
+  await removeFiles(context, ["MERGE_HEAD", "MERGE_RR", "MERGE_MSG", "MERGE_MODE"]);
+  await deleteAutoMerge(context);
   if (saveAutostash) await autostash(context, false);
+}
+
+/**
+ * Native deletes `AUTO_MERGE` as a ref, under its lock, whether or not it exists. A lock another
+ * command holds is reported and the command goes on.
+ */
+async function deleteAutoMerge(context: GitContext) {
+  const path = `${context.gitdir}/AUTO_MERGE`;
+  try {
+    const unlink = () => context.fs.promises.unlink(path).catch(() => undefined);
+    await withRefLock(context, "AUTO_MERGE", unlink);
+  } catch (error) {
+    if (!(error instanceof RefLockFailure)) throw error;
+    await stderr(context, `error: ${error.text}\n`);
+  }
 }
 
 /**
@@ -67,20 +95,22 @@ async function sequencerCleanup(context: GitContext, verbose: boolean) {
     if ((await removeFile(context, name)) && verbose)
       await warn(context, `cancelling a ${operation} in progress`);
   }
-  await removeFiles(context, ["AUTO_MERGE"]);
+  await deleteAutoMerge(context);
   if (concluded && (await lastPick(context)))
     await removeTree(context.fs, `${context.gitdir}/sequencer`);
 }
 
 /**
- * Native `have_finished_the_last_pick`: the todo list holds at most one line. A list it cannot
- * open is reported and read as not the last pick, so the commit or checkout that already
- * happened still succeeds.
+ * Native `have_finished_the_last_pick`: the todo list holds at most one line. A missing list is
+ * not the last pick. Any other list it cannot open is reported and read as not the last pick
+ * either, so the commit or checkout that already happened still succeeds.
  */
 async function lastPick(context: GitContext) {
-  const todo = await readTodo(context).catch(async (error: unknown) => {
-    const path = shownPath(context, `${context.gitdir}/sequencer/todo`);
-    await stderr(context, `error: unable to open '${path}': ${strerror(error)}\n`);
+  const path = `${context.gitdir}/sequencer/todo`;
+  const todo = await text(context.fs, path).catch(async (error: unknown) => {
+    if (errorCode(error) === "ENOENT") return undefined;
+    const shown = shownPath(context, path);
+    await stderr(context, `error: unable to open '${shown}': ${strerror(error)}\n`);
     return undefined;
   });
   if (todo === undefined) return false;
@@ -113,29 +143,43 @@ async function removeTree(fs: GitContext["fs"], path: string): Promise<void> {
  */
 async function autostash(context: GitContext, apply: boolean) {
   const oid = await exactRef(context, AUTOSTASH);
-  if (oid === undefined) return;
-  await applyOrSave(context, oid, apply);
-  await removeFiles(context, [AUTOSTASH]);
+  if (oid !== undefined) await applyOrSave(context, oid, apply);
 }
 
 const AUTOSTASH = "MERGE_AUTOSTASH";
 
-/** Native `apply_save_autostash_oid`. Its messages go to stderr; the stash's own output does not
- * reach the user. */
+/**
+ * Native `apply_save_autostash_oid`. Its messages go to stderr; the stash's own output does not
+ * reach the user. Once the stash is applied or saved, `MERGE_AUTOSTASH` is removed if it still
+ * names it. A stash that could not be saved is reported, as native reports it, and the command
+ * goes on; unlike native, which already deleted the ref, Waffle keeps `MERGE_AUTOSTASH`, so the
+ * changes stay reachable.
+ */
 async function applyOrSave(context: GitContext, oid: string, apply: boolean) {
+  if (!(await applyOrStore(context, oid, apply))) return;
+  await deletePseudoref(context, AUTOSTASH, oid);
+}
+
+/** Whether the stash was applied or saved. */
+async function applyOrStore(context: GitContext, oid: string, apply: boolean) {
   if (apply && (await quietly(context, (quiet) => applyStash(quiet, oid, false)))) {
     await stderr(context, "Applied autostash.\n");
-    return;
+    return true;
   }
-  await saveStash(context, oid, "autostash");
+  // Native runs `stash store` as a child and sees only whether it failed.
+  if (!(await quietly(context, (quiet) => saveStash(quiet, oid, "autostash")))) {
+    await stderr(context, `error: cannot store ${oid}\n`);
+    return false;
+  }
   if (apply) {
     await stderr(context, "error: could not apply autostash; your changes are safe in the stash\n");
-    return;
+    return true;
   }
   await stderr(
     context,
     'Autostash exists; creating a new stash entry.\nYour changes are safe in the stash.\nYou can run "git stash pop" or "git stash drop" at any time.\n',
   );
+  return true;
 }
 
 /** Run `step` with its output discarded, as native's `stash apply` child runs; whether it
@@ -222,8 +266,12 @@ export async function gitMerge(context: GitContext, args: readonly string[]) {
   const bases: string[] = await git.findMergeBase({ ...context, oids: [head, target.commit] });
   await requireSafeNames(context, [target.commit].concat(bases));
   // Like native, a merge that is already up to date leaves the index alone and needs no lock.
-  if (bases.includes(target.commit)) return recordHead(context, head);
-  const merge = { parsed, target, ours, head };
+  // Every merge that succeeds ends with native `remove_merge_branch_state`.
+  if (bases.includes(target.commit)) {
+    await recordHead(context, head);
+    return removeMergeState(context);
+  }
+  const merge = { parsed, target, ours, head, ancestor: bases.includes(head) };
   return withIndexLock(context, () => mergeCommit(context, merge));
 }
 
@@ -245,9 +293,11 @@ interface Merge {
   readonly target: { readonly ref: string; readonly commit: string };
   readonly ours: string;
   readonly head: string;
+  /** Whether HEAD is a merge base, so the merge can fast-forward. */
+  readonly ancestor: boolean;
 }
 
-async function mergeCommit(context: GitContext, { parsed, target, ours, head }: Merge) {
+async function mergeCommit(context: GitContext, { parsed, target, ours, head, ancestor }: Merge) {
   const theirs = parsed.paths[0];
   await clean(context);
   const author = await identity(context, "AUTHOR");
@@ -268,13 +318,21 @@ async function mergeCommit(context: GitContext, { parsed, target, ours, head }: 
   // The checkout preflight prevents an untracked file from being overwritten.
   await git.checkout({ ...context, ref: target.commit, dryRun: true, noUpdateHead: true });
   await recordHead(context, head);
+  // Native merge-ort records every merge it makes, clean or not, as `AUTO_MERGE`, and a lock it
+  // cannot take fails the strategy before the result is kept. Waffle takes the lock before it
+  // writes anything, so that failure leaves the index and work tree as they were.
+  const fastForwards = ancestor && fastForward !== "--no-ff";
+  const autoMerge =
+    fastForwards || fastForward === "--ff-only" ? undefined : await lockAutoMerge(context);
   try {
     await git.merge({ ...merge, abortOnConflict: false });
     await git.checkout({ ...context, ref: ours });
+    await autoMerge?.release();
+    await removeMergeState(context);
   } catch (error) {
     if (error instanceof git.Errors.FastForwardError) throw await notFastForward(context);
-    if (!(error instanceof git.Errors.MergeConflictError)) throw error;
-    await writeMergeState(context, {
+    if (!(error instanceof git.Errors.MergeConflictError) || !autoMerge) throw error;
+    await writeMergeState(context, autoMerge, {
       commit: target.commit,
       message: message ?? `Merge branch '${theirs}'`,
       noFastForward: fastForward === "--no-ff",
@@ -283,6 +341,22 @@ async function mergeCommit(context: GitContext, { parsed, target, ours, head }: 
       tree: (error.data as typeof error.data & { readonly tree: string }).tree,
     });
     throw new GitFailure(error.message, 1);
+  } finally {
+    await autoMerge?.release();
+  }
+}
+
+/** `AUTO_MERGE`'s lock, or native's exit 2 when another command holds it. */
+async function lockAutoMerge(context: GitContext) {
+  try {
+    return await lockRef(context, "AUTO_MERGE");
+  } catch (error) {
+    if (!(error instanceof RefLockFailure)) throw error;
+    throw new GitFailure(
+      `error: update_ref failed for ref 'AUTO_MERGE': ${error.text}\nMerge with strategy ort failed.\n`,
+      2,
+      true,
+    );
   }
 }
 
@@ -301,6 +375,7 @@ async function notFastForward(context: GitContext) {
  */
 async function writeMergeState(
   context: GitContext,
+  autoMerge: RefLock,
   state: {
     readonly commit: string;
     readonly message: string;
@@ -311,21 +386,41 @@ async function writeMergeState(
 ) {
   const write = (name: string, value: string) =>
     context.fs.promises.writeFile(`${context.gitdir}/${name}`, value);
-  const listed = state.conflicts.toSorted(byteOrder).map((path) => commented(`\t${path}`));
-  await writePseudoref(context, "AUTO_MERGE", state.tree);
+  const comment = await commentString(context);
+  const listed = state.conflicts
+    .toSorted(byteOrder)
+    .map((path) => commented(`\t${path}`, comment))
+    .join("");
+  await autoMerge.update(state.tree);
   await write("MERGE_HEAD", `${state.commit}\n`);
   await write("MERGE_MODE", state.noFastForward ? "no-ff" : "");
-  await write("MERGE_MSG", `${state.message}\n\n# Conflicts:\n${listed.join("")}`);
+  await write("MERGE_MSG", `${state.message}\n\n${commented("Conflicts:", comment)}${listed}`);
 }
 
 /**
- * Native `strbuf_add_commented_lines`: `#` before each line, and a space before a line that is
- * neither empty nor starts with a tab.
+ * Native's `comment_line_str`: `core.commentString` or `core.commentChar`, `#` when neither is
+ * set, and `#` for `auto`, which only `commit` resolves to another character.
  */
-function commented(text: string) {
+async function commentString(context: GitContext) {
+  const values = await Promise.all(
+    ["core.commentChar", "core.commentString"].map(
+      async (path): Promise<unknown[]> => git.getConfigAll({ ...context, path }),
+    ),
+  );
+  const value = values.flat().map(String).at(-1);
+  return value === undefined || value === "" || value.toLowerCase() === "auto" ? "#" : value;
+}
+
+/**
+ * Native `strbuf_add_commented_lines`: `comment` before each line, and a space before a line
+ * that is neither empty nor starts with a tab.
+ */
+function commented(text: string, comment: string) {
   return text
     .split("\n")
-    .map((line) => (line === "" || line.startsWith("\t") ? `#${line}\n` : `# ${line}\n`))
+    .map((line) =>
+      line === "" || line.startsWith("\t") ? `${comment}${line}\n` : `${comment} ${line}\n`,
+    )
     .join("");
 }
 
@@ -344,7 +439,8 @@ function byteOrder(a: string, b: string) {
  * Native `merge --abort`: take the autostash aside, `reset --merge`, which ends the merge and
  * any cherry-pick or revert and removes `SQUASH_MSG`, then apply the autostash. Native deletes
  * `MERGE_AUTOSTASH` first; Waffle keeps it until the stash is applied or saved, so a failure on
- * the way never leaves the autostash unreachable.
+ * the way never leaves the autostash unreachable, and then removes it only while it still
+ * names that stash.
  */
 async function abortMerge(context: GitContext, args: readonly string[]) {
   arity(args, 1);
@@ -354,13 +450,10 @@ async function abortMerge(context: GitContext, args: readonly string[]) {
     await requireSafeNames(context);
     const stash = await exactRef(context, AUTOSTASH);
     await git.abortMerge(context);
-    // `reset --merge` records where HEAD was, as every reset does.
-    const head = await git.resolveRef({ ...context, ref: "HEAD" });
-    await writePseudoref(context, "ORIG_HEAD", head);
+    // `reset --merge` records where HEAD was, as every reset does, and only reports a lock.
+    await recordOrigHead(context, await git.resolveRef({ ...context, ref: "HEAD" }));
     await removeBranchState(context, false, false);
-    if (stash === undefined) return;
-    await applyOrSave(context, stash, true);
-    await removeFiles(context, [AUTOSTASH]);
+    if (stash !== undefined) await applyOrSave(context, stash, true);
   });
 }
 

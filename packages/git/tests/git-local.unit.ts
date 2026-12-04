@@ -396,9 +396,10 @@ test("stash push resets a racily dirty file it saved", async (context) => {
  * index, the newer index mtime would let status and a retried push trust the entry's unchanged
  * stats and miss the edit.
  */
-for (const [name, failing] of [
-  ["the stash reflog write", (path: string) => path.endsWith("/.git/logs/refs/stash")],
-  ["an object write", (path: string) => path.includes("/.git/objects/")],
+for (const [name, operation, failing] of [
+  ["the stash reflog write", "writeFile", (path: string) => path.endsWith("/.git/logs/refs/stash.lock")],
+  ["an object write", "writeFile", (path: string) => path.includes("/.git/objects/")],
+  ["the stash ref rename", "rename", (path: string) => path.endsWith("/.git/refs/stash.lock")],
 ] as const)
   test(`a stash push that fails at ${name} keeps a racily dirty file dirty`, async (context) => {
     const root = await fs.mkdtemp(join(tmpdir(), "waffle-git-racy-"));
@@ -407,14 +408,25 @@ for (const [name, failing] of [
     // Every matching write fails while armed: upstream retries a failed write once.
     let armed = false;
     let fired = false;
-    const writeFile: GitFilesystem["promises"]["writeFile"] = async (path, ...rest) => {
-      if (armed && failing(resolve(path))) {
-        fired = true;
-        throw Object.assign(new Error(`EIO: i/o error, write '${path}'`), { code: "EIO" });
-      }
-      return clock.fs.promises.writeFile(path, ...rest);
+    const fail = (path: string) => {
+      if (!armed || !failing(resolve(path))) return;
+      fired = true;
+      throw Object.assign(new Error(`EIO: i/o error, ${operation} '${path}'`), { code: "EIO" });
     };
-    const failingFs: GitFilesystem = { promises: { ...clock.fs.promises, writeFile } };
+    const { promises } = clock.fs;
+    const failingFs: GitFilesystem = {
+      promises: {
+        ...promises,
+        writeFile: async (path, ...rest) => {
+          if (operation === "writeFile") fail(path);
+          return promises.writeFile(path, ...rest);
+        },
+        rename: async (from, to) => {
+          if (operation === "rename") fail(from);
+          return promises.rename(from, to);
+        },
+      },
+    };
     const git = commandOn(root, failingFs);
     await git("init");
     await clock.write(`${root}/foo`, "foo one\n");
@@ -456,8 +468,6 @@ test("stash push -u leaves .git/index alone until the stash is saved", async (co
   const check = async (operation: string, path: string) => {
     if (!watching) return;
     if (original && resolve(path) === index) touched.push(`${operation} .git/index`);
-    // The stash ref is written to its lock, then renamed into place.
-    if (resolve(path) === resolve(root, ".git/refs/stash.lock")) watching = false;
     if (!path.includes("/.git/objects/")) return;
     const bytes = Buffer.from(await promises.readFile(index).catch(() => "missing"));
     original ??= bytes;
@@ -474,6 +484,12 @@ test("stash push -u leaves .git/index alone until the stash is saved", async (co
       unlink: async (path) => {
         await check("unlink", path);
         return promises.unlink(path);
+      },
+      rename: async (from, to) => {
+        await check("rename", to);
+        await promises.rename(from, to);
+        // The stash is saved once its ref is renamed into place; the reset follows.
+        if (resolve(to) === resolve(root, ".git/refs/stash")) watching = false;
       },
     },
   };

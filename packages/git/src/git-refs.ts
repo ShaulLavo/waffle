@@ -4,7 +4,7 @@ import { checkRefnameFormat, readLooseRef, readPackedRefs, type PackedRefs } fro
 import { GitShallowManager } from "#isomorphic-git/managers";
 import { FileSystem } from "#isomorphic-git/models";
 import { GitFailure, type GitContext } from "./git-context";
-import { createHeld, createLock, warn, withLockFile } from "./git-index";
+import { createHeld, warn, withLockFile } from "./git-index";
 
 /** Native Git's `ref_rev_parse_rules`: the full refs a short name can mean, in priority order. */
 const RULES = [
@@ -467,33 +467,126 @@ function mapRefspec(spec: string, ref: string) {
 }
 
 /**
- * Native `refs_update_ref` for a pseudoref such as `ORIG_HEAD` or `AUTO_MERGE`: the value goes to
- * `<name>.lock`, created exclusively, which is renamed over the name. A symbolic link there is
- * replaced, never written through, and another command's lock fails the update. Like native
- * `lock_ref_for_update`, a name that already holds the value, read through a link, is left alone.
+ * A ref update that another command's lock refused. `text` is native's message without its
+ * `error: ` or `fatal: ` prefix. Thrown, it ends the command as native `die` does; a step that
+ * native only reports prints it as an error instead.
  */
-export async function writePseudoref(context: GitContext, name: string, value: string) {
-  const path = `${context.gitdir}/${name}`;
-  const lock = `${path}.lock`;
-  await createLock(context, lock);
-  let renamed = false;
-  try {
-    if ((await currentValue(context, path)) === value) return;
-    await context.fs.promises.writeFile(lock, `${value}\n`);
-    await context.fs.promises.rename(lock, path);
-    renamed = true;
-  } finally {
-    context.cache.heldFiles?.delete(lock);
-    if (!renamed) await context.fs.promises.unlink(lock).catch(() => undefined);
+export class RefLockFailure extends GitFailure {
+  constructor(readonly text: string) {
+    super(`fatal: ${text}\n`, 128, true);
   }
 }
 
-/** A pseudoref's stored value, read through a link, or nothing when it cannot be read. */
-async function currentValue(context: GitContext, path: string) {
+/** A loose ref file held under its lock, as native `lock_ref_for_update` holds it. */
+export interface RefLock {
+  /** Store `value` unless the ref already holds it, read through a link, as native
+   * `lock_ref_for_update` skips an update to the value a ref has. */
+  update(value: string): Promise<void>;
+  /** Write `contents` to the lock and rename it over the ref, as native `commit_ref` does. */
+  commit(contents: string): Promise<void>;
+  /** Remove the lock unless it was committed. */
+  release(): Promise<void>;
+}
+
+/**
+ * Take `<path>.lock`, created exclusively, for the ref `name` stored at `path`. The value is
+ * renamed into place, so a symbolic link at `path` is replaced, never written through. Another
+ * command's lock fails with native's `cannot lock ref` message and is never removed.
+ */
+export async function lockRef(
+  context: GitContext,
+  name: string,
+  path = `${context.gitdir}/${name}`,
+): Promise<RefLock> {
+  const lock = `${path}.lock`;
   try {
-    const text = await context.fs.promises.readFile(path, "utf8");
-    return String(text).trim();
-  } catch {
-    return undefined;
+    await createHeld(context, lock);
+  } catch (error) {
+    if (errorCode(error) !== "EEXIST") throw error;
+    throw new RefLockFailure(
+      `cannot lock ref '${name}': Unable to create '${lock}': File exists.\n\nAnother git process seems to be running in this repository, or the lock file may be stale`,
+    );
   }
+  let held = true;
+  const give = () => {
+    held = false;
+    context.cache.heldFiles?.delete(lock);
+  };
+  const commit = async (contents: string) => {
+    await context.fs.promises.writeFile(lock, contents);
+    await context.fs.promises.rename(lock, path);
+    give();
+  };
+  return {
+    commit,
+    async update(value) {
+      if ((await currentValue(path)) !== value) await commit(`${value}\n`);
+    },
+    async release() {
+      if (!held) return;
+      give();
+      await context.fs.promises.unlink(lock).catch(() => undefined);
+    },
+  };
+
+  async function currentValue(file: string) {
+    try {
+      return String(await context.fs.promises.readFile(file, "utf8")).trim();
+    } catch {
+      return undefined;
+    }
+  }
+}
+
+/** Run `step` holding `name`'s lock, which is released however `step` ends. */
+export async function withRefLock<T>(
+  context: GitContext,
+  name: string,
+  step: (lock: RefLock) => Promise<T>,
+  path?: string,
+): Promise<T> {
+  const lock = await lockRef(context, name, path);
+  try {
+    return await step(lock);
+  } finally {
+    await lock.release();
+  }
+}
+
+/**
+ * Native `refs_update_ref` with `REF_NO_DEREF` for a pseudoref such as `ORIG_HEAD` or
+ * `AUTO_MERGE`. A lock another command holds fails the update with native's `update_ref failed`
+ * message.
+ */
+export async function writePseudoref(context: GitContext, name: string, value: string) {
+  try {
+    await withRefLock(context, name, (lock) => lock.update(value));
+  } catch (error) {
+    if (!(error instanceof RefLockFailure)) throw error;
+    throw new RefLockFailure(`update_ref failed for ref '${name}': ${error.text}`);
+  }
+}
+
+/**
+ * Native `reset` records where HEAD was as `ORIG_HEAD` and only reports a ref it cannot lock:
+ * the reset stands, and so does the command it is part of.
+ */
+export async function recordOrigHead(context: GitContext, head: string) {
+  try {
+    await writePseudoref(context, "ORIG_HEAD", head);
+  } catch (error) {
+    if (!(error instanceof RefLockFailure)) throw error;
+    await warn(context, `error: ${error.text}\n`);
+  }
+}
+
+/**
+ * Native `refs_delete_ref` with an expected old value: under `<name>.lock`, remove `name` only
+ * while it still holds `oid`, so a value another command stored since stays.
+ */
+export async function deletePseudoref(context: GitContext, name: string, oid: string) {
+  const path = `${context.gitdir}/${name}`;
+  await withRefLock(context, name, async () => {
+    if ((await exactRef(context, name)) === oid) await unlinkIfPresent(context, path);
+  });
 }
