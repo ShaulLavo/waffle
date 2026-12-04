@@ -9,6 +9,7 @@ import {
   type GitContext,
 } from "./git-context";
 import { requireUtf8Names } from "./git-names";
+import { commitOf, resolveRevision, shallowCommits } from "./git-refs";
 
 export async function clearMerge(context: GitContext) {
   for (const name of ["MERGE_HEAD", "MERGE_MSG"]) {
@@ -31,10 +32,10 @@ export async function gitMerge(context: GitContext, args: readonly string[]) {
   if (merging) throw new GitFailure("finish or abort the current merge first", 1);
   if (parsed.flags.has("--ff-only") && parsed.flags.has("--no-ff"))
     throw new GitFailure("incompatible merge flags", 129);
+  await shallowCommits(context);
   const theirs = parsed.paths[0];
-  // Resolve each side once and pass only these values on. A bare name could resolve
-  // differently later: upstream checkout falls back to a remote-tracking branch, writing a
-  // branch and config even in a dry run, and a tag named like the current branch wins over it.
+  // Resolve each side once and pass only these values on. Upstream's own lookup differs from
+  // native Git's, and a tag named like the current branch would win over the branch.
   const target = await mergeTarget(context, theirs);
   const branch = await git.currentBranch(context);
   if (!branch) throw new GitFailure("merging in detached HEAD is unsupported", 129);
@@ -74,18 +75,16 @@ export async function gitMerge(context: GitContext, args: readonly string[]) {
 }
 
 /**
- * Resolve the merge target once, as upstream merge does: expand the name to a full ref, then
- * resolve and peel it. The full ref keeps upstream's branch labels; the commit is what the
- * preflight, merge bases and dry run use. Upstream checkout would instead fall back to a
- * remote-tracking branch for an unknown name, writing a branch and config even in a dry run.
+ * Resolve the merge target once, as native `get_merge_parent` does, and peel it to a commit.
+ * Upstream merge gets the full ref when the name is one, so its labels stay the branch name,
+ * and the commit otherwise (`HEAD~1`, an object ID or a prefix of one). The commit is what the
+ * preflight, merge bases and dry run use.
  */
 async function mergeTarget(context: GitContext, theirs: string) {
-  let ref: string;
-  try {
-    ref = await git.expandRef({ ...context, ref: theirs });
-  } catch {
-    throw new GitFailure(`merge: ${theirs} - not something we can merge`, 1);
-  }
-  const oid = await git.resolveRef({ ...context, ref });
-  return { ref, commit: (await git.readCommit({ ...context, oid })).oid };
+  const unknown = new GitFailure(`merge: ${theirs} - not something we can merge`, 1);
+  const revision = await resolveRevision(context, theirs);
+  if (revision === undefined) throw unknown;
+  const commit = await commitOf(context, revision.oid);
+  if (commit === undefined) throw unknown;
+  return { ref: revision.ref ?? commit, commit };
 }
