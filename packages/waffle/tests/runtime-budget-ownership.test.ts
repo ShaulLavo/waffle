@@ -155,6 +155,71 @@ for (const { stopFailures, fenceFails } of [
   });
 }
 
+test("a faulted process owner keeps the adopted root lane charged until it stops", () => {
+  const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
+  runScript(`
+    import assert from "node:assert/strict";
+    import {createRuntime} from ${url("../runtime.ts")};
+    import {BrowserProcessBroker} from ${url("../browser/process-broker.ts")};
+    import {declareSharedMemoryPlatform,bytes} from ${url("../memory/index.ts")};
+    import {createWorkerProcessTransport} from ${url("../proc/worker-client.ts")};
+    import {collectGarbage} from ${url("./collect-garbage.ts")};
+    const worker=new Worker(new URL(${url("./fixtures/owner-harness-worker.ts")}));
+    const {port1,port2}=new MessageChannel();
+    const mapped=Promise.withResolvers();
+    const written=Promise.withResolvers();
+    port1.onmessage=({data})=>{
+      if(data==="mapped")mapped.resolve();
+      else written.resolve(data);
+    };
+    worker.postMessage({type:"observe-image-lane",port:port2},[port2]);
+    let attempts=0;
+    worker.terminate=()=>{
+      if(++attempts<=2)throw new Error("owner still running");
+      Worker.prototype.terminate.call(worker);
+    };
+    let broker;
+    const runtime=createRuntime({
+      sharedMemory:declareSharedMemoryPlatform({kind:"bounded",budgetBytes:bytes(1024**3),counts:{fixedBuffer:true,sharedMemory:true,privateMemory:true}}),
+      processHost:(options)=>(broker=new BrowserProcessBroker({...options,onError(){}})),
+      workers:{processOwner:()=>worker},
+    });
+    try {
+      await runtime.filesystem.ready();
+      const service=await runtime.processes();
+      const root=createWorkerProcessTransport({identity:runtime.identities.buffer});
+      root.data={filesystem:runtime.filesystem.createIdentity()};
+      await service.adoptRuntimeRoot(root,{memory:[]});
+      const ledger=globalThis[Symbol.for("waffle.shared-memory.ledger")];
+      const values=Reflect.get(ledger,"values");
+      const holders=Reflect.get(ledger,"holders");
+      function registerLane() {
+        return values.get(service.processOwner(root.pid).lane).id;
+      }
+      const lane=registerLane();
+      assert.equal(holders.get(lane).chargedBytes,16);
+      await mapped.promise;
+      port1.postMessage("fault");
+      await broker.processFaultSettled();
+      assert.equal(attempts,2);
+      await collectGarbage();
+      port1.postMessage("write");
+      assert.equal(await written.promise,42);
+      assert.equal(holders.get(lane)?.chargedBytes,16);
+      assert.throws(()=>createRuntime(),/live page runtime/);
+
+      await runtime.dispose();
+      assert.equal(attempts,3);
+      assert.ok(await collectGarbage(()=>!holders.has(lane)));
+      await createRuntime().dispose();
+    } finally {
+      port1.close();
+      Worker.prototype.terminate.call(worker);
+      await runtime.dispose().catch(()=>{});
+    }
+  `);
+});
+
 test("a startup observer that throws after the filesystem Worker exists stops that Worker", () => {
   const url = (path: string) => JSON.stringify(new URL(path, import.meta.url).href);
   runScript(`

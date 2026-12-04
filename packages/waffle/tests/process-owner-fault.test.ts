@@ -501,6 +501,30 @@ test("R4 #3: a root refused during the fault fence leaves no host directory behi
   host.dispose();
 });
 
+test("a failed owner startup returns the image lane it never shared", () => {
+  const reservations = testReservations();
+  const host = new ProcessOwnerHost({
+    worker() {
+      throw new Error("owner creation failed");
+    },
+    allocate: (length) =>
+      reservations.buffer("control", { kind: "fixed-buffer", length: bytes(length) }),
+    release: (lane) => reservations.release("control", lane),
+    launch() {},
+    fault() {},
+  });
+  const root = createWorkerProcessTransport({ capacity: 4 });
+  root.data = { pipeRegistry: new PipePublicationRegistry().handle() };
+  const filesystem = createTestVfsIdentity();
+  const key = host.registerRoot(root, filesystem);
+  try {
+    expect(() => host.registerImage(key, root, filesystem, true)).toThrow("owner creation failed");
+    expect(reservations.snapshot().reservedBytes).toBe(host.fault.byteLength);
+  } finally {
+    host.dispose();
+  }
+});
+
 test("a group member's owner lane stays charged after both sides retire the image", async () => {
   const worker = new InProcessOwnerWorker({});
   const released: SharedArrayBuffer[] = [];

@@ -72,8 +72,9 @@ export class ProcessOwnerHost {
    */
   private readonly imagePorts = new Map<number, MessagePort>();
   /**
-   * A launched guest image's lane, mapped by its guest's Worker and the owner Worker. It is
-   * released once the guest physically stopped and the owner reported the image dropped.
+   * Keep every image lane alive while the owner Worker can still map it. An adopted root's
+   * exposed lane waits for collection after the owner drops it. A launched guest's lane can
+   * be refunded directly once both sides have let go.
    */
   private readonly guestLanes = new Map<
     number,
@@ -132,11 +133,20 @@ export class ProcessOwnerHost {
   ): { readonly key: number; readonly channel: ProcessOwnerChannel } {
     const key = this.nextKey++;
     const lane = allocateOwnerLane(this.options.allocate);
-    if (launched) this.guestLanes.set(key, { lane, guest: "running", ownerDropped: false });
     const { port1, port2 } = new MessageChannelConstructor();
     this.post({ ...this.image(key, root, transport, filesystem), lane, port: port2 }, [port2]);
+    this.guestLanes.set(key, {
+      lane,
+      guest: launched ? "running" : "unproven",
+      ownerDropped: false,
+    });
     this.imagePorts.set(key, port1);
-    this.start();
+    try {
+      this.start();
+    } catch (error) {
+      this.imageStopped(key, true);
+      throw error;
+    }
     return { key, channel: { port: port1, lane, fault: this.fault } };
   }
 
@@ -228,10 +238,10 @@ export class ProcessOwnerHost {
   }
 
   private tryStopWorker(): void {
-    if (!this.worker || this.stopping) return;
+    if (this.stopping) return;
     this.stopping = true;
     try {
-      this.worker.terminate();
+      this.worker?.terminate();
     } catch (error) {
       this.terminationFailure = { error };
       this.options.reportStopFailure?.(error);
