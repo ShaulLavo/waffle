@@ -3,7 +3,7 @@ import { abbrevSetting, abbreviator } from "./git-abbrev";
 import { clearMerge } from "./git-merge";
 import { warn, withIndexLock } from "./git-index";
 import { requireRefNames, requireSafeNames } from "./git-names";
-import { logFormat, renderLog } from "./git-log-format";
+import { logFormat, logOutputEncoding, renderLog } from "./git-log-format";
 import {
   checkFetchRefspecs,
   commitOf,
@@ -80,7 +80,8 @@ export async function gitLog(context: GitContext, args: readonly string[]) {
     ["--format", "--pretty", "-n", "--max-count"],
   );
   arity(parsed.paths, 0, 1);
-  const format = logFormat(args);
+  const format = await logFormat(context, args);
+  const encoding = await logOutputEncoding(context);
   const count = Number(
     parsed.named.get("-n") ?? parsed.named.get("--max-count") ?? Number.MAX_SAFE_INTEGER,
   );
@@ -91,7 +92,7 @@ export async function gitLog(context: GitContext, args: readonly string[]) {
     ? await firstParent(context, ref, count)
     : await git.log({ ...context, ref, depth: count });
   if (format === "medium") return output(context, commits.map(medium).join("\n"));
-  const bytes = await renderLog(context, commits, format);
+  const bytes = await renderLog(context, commits, format, encoding);
   if (bytes.length > 0) await context.invocation.stdout(bytes);
 }
 

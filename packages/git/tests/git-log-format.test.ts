@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test, type TestContext } from "node:test";
@@ -85,10 +85,78 @@ for (const argv of [
   test(`git ${argv.join(" ")} prints what native Git prints`, async () =>
     assert.deepEqual(await waffle(argv), native(argv)));
 
-/** Native prints `%an` and the like, and fails on bare text; Waffle refuses both before output. */
-for (const format of ["%an", "100%", "hello", "oneline"])
+/** Native prints `%an` and the like; Waffle refuses a placeholder it does not render. */
+for (const format of ["%an", "100%"])
   test(`git log --format=${format} is refused`, async () =>
     assert.deepEqual(await waffle(["log", `--format=${format}`]), { status: 129, stdout: "" }));
+
+/**
+ * Bare text names a format, matched as native `find_commit_format` does: a case-insensitive
+ * prefix, the shortest name winning. An unknown name exits 128, even before a valid layout.
+ */
+for (const argv of [
+  ["log", "--format=oneline"],
+  ["log", "--pretty=ONE"],
+  ["log", "--pretty=o"],
+  ["log", "--oneline", "--pretty=oneline"],
+  ["log", "--format=hello"],
+  ["log", "--pretty=bogus", "--pretty=%H"],
+  ["log", "--pretty=%H", "--pretty=bogus"],
+])
+  test(`git ${argv.join(" ")} matches native Git`, async () =>
+    assert.deepEqual(await waffle(argv), native(argv)));
+
+/** `m` names `medium`, the shortest of `medium` and `mboxrd` and the earlier on the tie. */
+for (const name of ["m", "MED"])
+  test(`git log --pretty=${name} prints native's medium layout`, async (context) => {
+    const { dir, native } = scratch(context);
+    commitBytes(native, Buffer.from("one\n\nbody\n"));
+    const { waffle, native: expected } = await both(dir, ["log", `--pretty=${name}`]);
+    assert.deepEqual(waffle, expected);
+  });
+
+/** A built-in format Waffle does not render is refused, not printed as another. */
+for (const name of ["full", "f", "raw", "reference"])
+  test(`git log --pretty=${name} is refused`, async () =>
+    assert.deepEqual(await waffle(["log", `--pretty=${name}`]), { status: 129, stdout: "" }));
+
+/**
+ * `pretty.<name>` aliases join the lookup after the built-in formats: one naming a format, one
+ * naming another alias, a short one that wins the prefix `o` over `oneline`, one named like a
+ * built-in format, which is ignored, and a loop, which exits 128.
+ */
+for (const [label, argv] of [
+  ["a user format", ["log", "--pretty=my"]],
+  ["an alias of an alias", ["log", "--pretty=al"]],
+  ["a short alias that wins a prefix", ["log", "--pretty=o"]],
+  ["a format: alias", ["log", "--pretty=on"]],
+  ["an alias named like a built-in format", ["log", "--pretty=medium", "-n", "1"]],
+  ["an alias loop", ["log", "--pretty=loop"]],
+] as const)
+  test(`git log with ${label} matches native Git`, async (context) => {
+    const { dir, native } = scratch(context);
+    commitBytes(native, Buffer.from("one\n"));
+    native(["config", "pretty.my", "%h|%s"]);
+    native(["config", "pretty.on", "format:ON %s"]);
+    native(["config", "pretty.al", "my"]);
+    native(["config", "pretty.loop", "loop2"]);
+    native(["config", "pretty.loop2", "loop"]);
+    native(["config", "pretty.medium", "%s"]);
+    const { waffle, native: expected } = await both(dir, argv);
+    assert.deepEqual(waffle, expected);
+  });
+
+/** A `pretty.<name>` without a value ends the command when a named format is looked up. */
+test("git log --pretty=<name> with a valueless pretty alias exits 128", async (context) => {
+  const { dir, native } = scratch(context);
+  commitBytes(native, Buffer.from("one\n"));
+  appendFileSync(join(dir, ".git/config"), "[pretty]\n\tbare\n");
+  const named = await both(dir, ["log", "--pretty=oneline"]);
+  assert.deepEqual(named.waffle, named.native);
+  assert.equal(named.waffle.status, 128);
+  const user = await both(dir, ["log", "--format=%s"]);
+  assert.deepEqual(user.waffle, user.native);
+});
 
 /** A new repository, removed when the test ends, and a native Git runner in it. */
 function scratch(context: TestContext) {
@@ -137,7 +205,6 @@ for (const [name, message, encoding, config] of [
   ["an interior CR", Buffer.from("a\rb  \r\nmore\n"), undefined, []],
   ["bytes that are not UTF-8", Buffer.from([0x63, 0xe9, 0xff, 0x0a]), undefined, []],
   ["an ISO-8859-1 commit", Buffer.from([0x63, 0x61, 0x66, 0xe9, 0x80, 0x0a]), "ISO-8859-1", []],
-  ["a Shift_JIS commit", Buffer.from([0x93, 0xfa, 0x96, 0x7b, 0x0a]), "Shift_JIS", []],
   [
     "an ISO-8859-1 commit with UTF-8 output",
     Buffer.from([0xe9, 0x0a]),
@@ -151,6 +218,65 @@ for (const [name, message, encoding, config] of [
     commitBytes(native, message, encoding);
     const { waffle, native: expected } = await both(dir, ["log", "--format=%s"]);
     assert.deepEqual(waffle, expected);
+  });
+
+/**
+ * glibc's names for ISO-8859-1, which native converts from byte for byte, 0x80 to 0x9F included,
+ * where WHATWG's Windows-1252 would not.
+ */
+const LATIN1 = ["latin1", "LATIN1", "ISO-IR-100", "l1", "8859_1", "IBM819", "iso_8859-1:1987"];
+for (const encoding of LATIN1)
+  test(`git log --format=%s converts a commit in ${encoding} like native Git`, async (context) => {
+    const { dir, native } = scratch(context);
+    commitBytes(native, Buffer.from([0x63, 0xe9, 0x80, 0x9f, 0x0a, 0x0a, 0xff, 0x0a]), encoding);
+    const { waffle, native: expected } = await both(dir, ["log", "--format=%s"]);
+    assert.deepEqual(waffle, expected);
+  });
+
+/** Native converts from any encoding iconv has; Waffle refuses one it cannot convert. */
+for (const encoding of ["Shift_JIS", "windows-1252", "UTF-16", "no-such-encoding"])
+  test(`git log --format=%s refuses a commit in ${encoding}`, async (context) => {
+    const { dir, native } = scratch(context);
+    commitBytes(native, Buffer.from([0x93, 0xfa, 0x0a]), encoding);
+    const { waffle } = await both(dir, ["log", "--format=%s"]);
+    assert.deepEqual(waffle, { status: 128, stdout: "" });
+  });
+
+/** A commit object written byte for byte, which `commit` would not write. */
+function rawCommit(native: ReturnType<typeof scratch>["native"], object: Buffer) {
+  const oid = native(["hash-object", "-t", "commit", "--literally", "-w", "--stdin"], object);
+  native(["update-ref", "HEAD", oid.toString().trim()]);
+}
+
+const TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+const PEOPLE = "author A <a@x> 1700000000 +0000\ncommitter A <a@x> 1700000000 +0000\n";
+
+/**
+ * Native reads the commit buffer as a C string: a NUL ends the subject, and one before the
+ * `encoding` header hides it, so the message is not converted.
+ */
+for (const [label, object] of [
+  ["a NUL in the subject", `tree ${TREE}\n${PEOPLE}\nab\0cd\nmore\n`],
+  ["a NUL before the encoding header", `tree ${TREE}\n${PEOPLE}x\0y\nencoding l1\n\n\xe9\n`],
+  ["a NUL after a Latin-1 subject", `tree ${TREE}\n${PEOPLE}encoding l1\n\n\xe9\0\xe8\n`],
+  ["a NUL that starts a header line", `tree ${TREE}\n${PEOPLE}\0x\n\nsubject\n`],
+  ["an encoding header after an empty line", `tree ${TREE}\n${PEOPLE}\nencoding latin1\n\xe9\n`],
+] as const)
+  test(`git log --format=%s with ${label} matches native Git`, async (context) => {
+    const { dir, native } = scratch(context);
+    rawCommit(native, Buffer.from(object, "latin1"));
+    const { waffle, native: expected } = await both(dir, ["log", "--format=%s"]);
+    assert.deepEqual(waffle, expected);
+  });
+
+/** UTF-8 output is checked for every layout, `medium` included. */
+for (const format of ["medium", "%H"])
+  test(`git log --pretty=${format} with another output encoding is refused`, async (context) => {
+    const { dir, native } = scratch(context);
+    native(["config", "i18n.commitEncoding", "ISO-8859-1"]);
+    commitBytes(native, Buffer.from("subject\n"));
+    const { waffle } = await both(dir, ["log", `--pretty=${format}`]);
+    assert.deepEqual(waffle, { status: 129, stdout: "" });
   });
 
 /** Native converts to another output encoding; Waffle writes only UTF-8 and refuses first. */
@@ -191,6 +317,7 @@ for (const argv of [
 function countingObjects() {
   const listed = new Map<string, number>();
   const read = new Map<string, number>();
+  const loose = new Map<string, number>();
   const count = (map: Map<string, number>, path: string) => map.set(path, (map.get(path) ?? 0) + 1);
   const fs: GitFilesystem = {
     promises: {
@@ -201,12 +328,16 @@ function countingObjects() {
       },
       readFile: (path, ...rest) => {
         if (String(path).endsWith(".idx")) count(read, path);
+        if (LOOSE.test(String(path))) count(loose, path);
         return nodeGitFilesystem.promises.readFile(path, ...rest);
       },
     },
   };
-  return { fs, listed, read };
+  return { fs, listed, read, loose };
 }
+
+/** A loose object file. */
+const LOOSE = /\/objects\/[0-9a-f]{2}\/[0-9a-f]{38}$/u;
 
 /** A loose object fan-out directory. */
 const FANOUT = /\/objects\/[0-9a-f]{2}$/u;
@@ -252,6 +383,19 @@ test("git log --format=%H %s lists no loose object directory", async (context) =
   const { waffle, native: expected } = await both(dir, ["log", "--format=%H %s"], fs);
   assert.deepEqual(waffle, expected);
   assert.deepEqual(Array.from(listed.keys()).filter((path) => FANOUT.test(path)), []);
+});
+
+/** `%s` comes from the bytes the walk read: however often it appears, no object is read again. */
+test("git log --format=%s%s%s reads no object the walk did not", async (context) => {
+  const dir = history(context);
+  const plain = countingObjects();
+  const subjects = countingObjects();
+  const full = await both(dir, ["log", "--format=%H"], plain.fs);
+  assert.deepEqual(full.waffle, full.native);
+  const repeated = await both(dir, ["log", "--format=%s%s%s"], subjects.fs);
+  assert.deepEqual(repeated.waffle, repeated.native);
+  assert.ok(plain.loose.size > 0, "the walk read no loose object");
+  assert.deepEqual(subjects.loose, plain.loose);
 });
 
 /** A packed history with a file in `objects/pack` whose name is not UTF-8. */

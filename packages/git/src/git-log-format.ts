@@ -1,114 +1,254 @@
 import * as git from "#isomorphic-git";
-import { abbrevSetting, abbreviator, type AbbrevLength } from "./git-abbrev";
+import { abbrevSetting, abbreviator } from "./git-abbrev";
 import { GitFailure, type GitContext } from "./git-context";
+import { badConfigVariable, configLines, type ConfigLine } from "./git-refs";
 
-/** A `--format` layout: literal byte runs and the placeholders `%H`, `%h` and `%s`. */
+/**
+ * A compiled `--format` layout: literal bytes and the placeholders `%H`, `%h` and `%s`, encoded
+ * once for the whole log.
+ */
 export interface LogFormat {
-  readonly parts: readonly (string | Placeholder)[];
+  readonly parts: readonly (Uint8Array | Key)[];
+  readonly keys: ReadonlySet<Key>;
   /** `tformat:` ends every entry with a newline; `format:` puts one between entries. */
   readonly terminator: boolean;
 }
 
-interface Placeholder {
-  readonly key: "H" | "h" | "s";
+type Key = "H" | "h" | "s";
+
+/** What one `--pretty` or `--format` value names, before Waffle decides it can render it. */
+type Layout =
+  | { readonly kind: "user"; readonly text: string; readonly terminator: boolean }
+  | { readonly kind: "builtin"; readonly name: string };
+
+/** A named format: one of native's built-in ones or a `pretty.<name>` alias. */
+interface NamedFormat {
+  readonly name: string;
+  readonly layout: Layout | { readonly kind: "alias"; readonly target: string };
+}
+
+const MEDIUM: Layout = { kind: "builtin", name: "medium" };
+const ONELINE: Layout = { kind: "builtin", name: "oneline" };
+
+/** Native's built-in formats, in `setup_commit_formats` order (`pretty.c`, Git v2.56.0). */
+const BUILTIN_FORMATS: readonly NamedFormat[] = [
+  "raw",
+  "medium",
+  "short",
+  "email",
+  "mboxrd",
+  "fuller",
+  "full",
+  "oneline",
+]
+  .map((name): NamedFormat => ({ name, layout: { kind: "builtin", name } }))
+  .concat({
+    name: "reference",
+    layout: { kind: "user", text: "%C(auto)%h (%s, %ad)", terminator: true },
+  });
+
+/**
+ * The layout `git log` prints with, as native's option parser reaches it: each `--pretty` and
+ * `--format` value goes through `get_commit_format` in order, so an invalid one exits 128 even
+ * when a later one is valid, and the last one wins. `--oneline` is the `oneline` format with
+ * abbreviated object IDs. Waffle renders `medium`, and formats made of `%H`, `%h`, `%s`, `%n`
+ * and `%%`; any other layout it reaches is refused with exit 129.
+ */
+export async function logFormat(
+  context: GitContext,
+  args: readonly string[],
+): Promise<LogFormat | "medium"> {
+  let layout = MEDIUM;
+  let abbrevCommit = false;
+  let named: Promise<readonly NamedFormat[]> | undefined;
+  const formats = () => (named ??= namedFormats(context));
+  for (let index = 0; index < args.length && args[index] !== "--"; index++) {
+    const arg = args[index]!;
+    if (arg === "--oneline") {
+      layout = ONELINE;
+      abbrevCommit = true;
+      continue;
+    }
+    const value = layoutValue(args, index);
+    if (value === undefined) {
+      if (arg === "-n" || arg === "--max-count") index++;
+      continue;
+    }
+    if (arg === "--format" || arg === "--pretty") index++;
+    layout = await commitFormat(value, formats);
+  }
+  return compile(layout, abbrevCommit);
+}
+
+function layoutValue(args: readonly string[], index: number) {
+  const arg = args[index]!;
+  if (arg === "--format" || arg === "--pretty") return args[index + 1];
+  if (arg.startsWith("--format=") || arg.startsWith("--pretty=")) return arg.slice(9);
+  return undefined;
+}
+
+/** Native `get_commit_format` for one value. */
+async function commitFormat(value: string, formats: () => Promise<readonly NamedFormat[]>) {
+  if (value.startsWith("format:")) return user(value.slice(7), false);
+  if (value.startsWith("tformat:")) return user(value.slice(8), true);
+  if (value === "" || value.includes("%")) return user(value, true);
+  return findFormat(await formats(), value, value, 0);
+}
+
+function user(text: string, terminator: boolean): Layout {
+  return { kind: "user", text, terminator };
 }
 
 /**
- * The layout the last of `--oneline`, `--format` and `--pretty` names, as native's option parser
- * keeps the last one: `medium`, or format text. `--oneline` is `tformat:%h %s`.
+ * Native `find_commit_format_recursive`: the format whose name starts with `sought`, ignoring
+ * case, the shortest such name winning and the earlier one on a tie; an alias is followed,
+ * at most as many times as there are formats.
  */
-export function logFormat(args: readonly string[]): LogFormat | "medium" {
-  const spec = lastLayout(args);
-  if (spec === undefined || spec === "medium") return "medium";
-  const terminator = !spec.startsWith("format:");
-  const text = spec.replace(/^t?format:/u, "");
-  // Bare text names a format unless it is empty or holds a `%`; only `medium` is supported.
-  const named = text === spec && text !== "" && !text.includes("%");
-  if (named || !SUPPORTED_FORMAT.test(text)) throw new GitFailure("unsupported log format", 129);
-  return { parts: formatParts(text), terminator };
+function findFormat(
+  formats: readonly NamedFormat[],
+  sought: string,
+  original: string,
+  redirections: number,
+): Layout {
+  if (redirections >= formats.length)
+    throw new GitFailure(
+      `invalid --pretty format: '${original}' references an alias which points to itself`,
+      128,
+    );
+  const prefix = sought.toLowerCase();
+  let found: NamedFormat | undefined;
+  for (const format of formats) {
+    if (!format.name.toLowerCase().startsWith(prefix)) continue;
+    if (!found || found.name.length > format.name.length) found = format;
+  }
+  if (!found) throw new GitFailure(`invalid --pretty format: ${original}`, 128);
+  const { layout } = found;
+  if (layout.kind !== "alias") return layout;
+  return findFormat(formats, layout.target, original, redirections + 1);
 }
 
-function lastLayout(args: readonly string[]) {
-  let layout: string | undefined;
-  for (let index = 0; index < args.length && args[index] !== "--"; index++) {
-    const arg = args[index]!;
-    if (arg === "--oneline") layout = "tformat:%h %s";
-    else if (arg === "--format" || arg === "--pretty") layout = args[++index];
-    else if (arg.startsWith("--format=") || arg.startsWith("--pretty=")) layout = arg.slice(9);
-    else if (arg === "-n" || arg === "--max-count") index++;
+/**
+ * The built-in formats, then each `pretty.<name>` in config order, as native
+ * `git_pretty_formats_config` adds them: a name a built-in format has is ignored, a repeated
+ * name keeps its place and takes the later value, and a value without `=` ends the command.
+ */
+async function namedFormats(context: GitContext): Promise<readonly NamedFormat[]> {
+  const formats = BUILTIN_FORMATS.slice();
+  for (const entry of await configLines(context)) {
+    const name = prettyName(entry);
+    if (name === undefined || BUILTIN_FORMATS.some((format) => format.name === name)) continue;
+    const key = `pretty.${name}`;
+    if (typeof entry.value !== "string")
+      await badConfigVariable(context, key, entry.line, `missing value for '${key}'`);
+    const format = { name, layout: aliasLayout(String(entry.value)) };
+    const at = formats.findIndex((existing) => existing.name === name);
+    if (at < 0) formats.push(format);
+    else formats[at] = format;
   }
-  return layout;
+  return formats;
+}
+
+/** The name a `pretty.*` key gives, as native's canonical key spells it after `pretty.`. */
+function prettyName({ section, subsection, name }: ConfigLine) {
+  const lower = section?.toLowerCase();
+  if (name === null || lower === undefined) return undefined;
+  const variable = name.toLowerCase();
+  if (typeof subsection === "string")
+    return lower === "pretty" ? `${subsection}.${variable}` : undefined;
+  if (lower === "pretty") return variable;
+  return lower.startsWith("pretty.") ? `${lower.slice(7)}.${variable}` : undefined;
+}
+
+function aliasLayout(value: string): NamedFormat["layout"] {
+  if (value.startsWith("format:")) return user(value.slice(7), false);
+  if (value.startsWith("tformat:")) return user(value.slice(8), true);
+  if (value.includes("%")) return user(value, true);
+  return { kind: "alias", target: value };
 }
 
 /** A format whose every `%` starts a supported placeholder; any other is refused. */
 const SUPPORTED_FORMAT = /^(?:[^%]|%[Hhsn%])*$/su;
 const PLACEHOLDER = /%([Hhsn%])/gu;
+const encoder = new TextEncoder();
 
-function formatParts(text: string) {
-  const parts: (string | Placeholder)[] = [];
+/** The layout as Waffle renders it, or a refusal of one it cannot. */
+function compile(layout: Layout, abbrevCommit: boolean): LogFormat | "medium" {
+  if (layout.kind === "builtin" && layout.name === "medium" && !abbrevCommit) return "medium";
+  if (layout.kind === "builtin" && layout.name === "oneline")
+    return compileText(`${abbrevCommit ? "%h" : "%H"} %s`, true);
+  if (layout.kind === "user" && SUPPORTED_FORMAT.test(layout.text))
+    return compileText(layout.text, layout.terminator);
+  throw new GitFailure("unsupported log format", 129);
+}
+
+function compileText(text: string, terminator: boolean): LogFormat {
+  const parts: (Uint8Array | Key)[] = [];
   let literal = "";
   let at = 0;
   for (const match of text.matchAll(PLACEHOLDER)) {
     literal += text.slice(at, match.index);
     at = match.index + 2;
     const key = match[1]!;
-    if (key === "n" || key === "%") literal += key === "n" ? "\n" : "%";
-    else {
-      parts.push(literal, { key: key as Placeholder["key"] });
-      literal = "";
+    if (key === "n" || key === "%") {
+      literal += key === "n" ? "\n" : "%";
+      continue;
     }
+    parts.push(encoder.encode(literal), key as Key);
+    literal = "";
   }
-  parts.push(literal + text.slice(at));
-  return parts;
+  parts.push(encoder.encode(literal + text.slice(at)));
+  const keys = new Set(parts.filter((part): part is Key => typeof part === "string"));
+  return { parts, keys, terminator };
 }
 
-const encoder = new TextEncoder();
+/** A commit as the walk read it, with its object's bytes (see `commitBytesHunks`). */
+type WalkedCommit = { readonly oid: string };
 
 /**
- * The entries `format` gives for `commits`, as bytes. `%h` abbreviates with `core.abbrev`
- * through one lookup per command, made only when the format uses it. `%s` is the subject's own
- * bytes, re-encoded to UTF-8 only when the commit names another encoding, as native
- * `repo_logmsg_reencode` does.
+ * The entries `format` gives for `commits`, as bytes. Each placeholder is worked out once per
+ * entry. `%h` abbreviates with `core.abbrev` through one lookup per command. `%s` comes from
+ * the commit bytes the walk read, converted to `output` (see `logOutputEncoding`).
  */
 export async function renderLog(
   context: GitContext,
-  commits: readonly { readonly oid: string }[],
+  commits: readonly WalkedCommit[],
   format: LogFormat,
+  output: string,
 ) {
-  const keys = new Set(format.parts.map((part) => (typeof part === "string" ? "" : part.key)));
-  const abbreviate = keys.has("h") ? abbreviator(context) : undefined;
-  const minimum: AbbrevLength = abbreviate ? await abbrevSetting(context) : 40;
-  if (keys.has("s")) await requireUtf8Output(context);
+  const abbreviate = format.keys.has("h") ? abbreviator(context) : undefined;
+  const minimum = abbreviate ? await abbrevSetting(context) : 40;
   const entries: Uint8Array[] = [];
-  for (const { oid } of commits) {
-    const values = {
-      H: () => encoder.encode(oid),
-      h: async () => encoder.encode(await abbreviate!(oid, minimum)),
-      s: async () => subject(await message(context, oid)),
+  for (const commit of commits) {
+    const fields = {
+      H: () => encoder.encode(commit.oid),
+      h: async () => encoder.encode(await abbreviate!(commit.oid, minimum)),
+      s: () => subject(logMessage(commit, output)),
     };
-    const chunks = await Promise.all(
-      format.parts.map((part) =>
-        typeof part === "string" ? encoder.encode(part) : values[part.key](),
-      ),
+    const values = new Map<Key, Uint8Array>();
+    for (const key of format.keys) values.set(key, await fields[key]());
+    const chunks = format.parts.map((part) =>
+      typeof part === "string" ? values.get(part)! : part,
     );
     entries.push(concat(chunks));
   }
   if (!format.terminator) return joinBytes(entries, encoder.encode("\n"));
   // Native ends each entry with a newline only when the format can print something.
-  const empty = format.parts.length === 1 && format.parts[0] === "";
+  const empty = format.parts.length === 1 && format.parts[0]!.length === 0;
   if (empty) return new Uint8Array();
   return concat(entries.flatMap((entry) => [entry, encoder.encode("\n")]));
 }
 
 /**
  * Native re-encodes log output to `i18n.logOutputEncoding`, else `i18n.commitEncoding`, else
- * UTF-8. Waffle writes UTF-8 only, and refuses another output encoding.
+ * UTF-8; an empty name turns conversion off. Waffle writes UTF-8 only, and refuses another output
+ * encoding before `log` prints anything, whatever the layout.
  */
-async function requireUtf8Output(context: GitContext) {
+export async function logOutputEncoding(context: GitContext) {
   const configured =
     (await git.getConfig({ ...context, path: "i18n.logOutputEncoding" })) ??
     (await git.getConfig({ ...context, path: "i18n.commitEncoding" }));
-  if (configured === undefined || isUtf8(String(configured))) return;
+  const name = configured === undefined ? "UTF-8" : String(configured);
+  if (name === "" || isUtf8(name)) return name;
   throw new GitFailure("Waffle writes log output only in UTF-8", 129);
 }
 
@@ -117,44 +257,72 @@ function isUtf8(name: string) {
   return /^utf-?8$/iu.test(name);
 }
 
+/** Native `same_encoding`. */
+function sameEncoding(left: string, right: string) {
+  if (isUtf8(left) && isUtf8(right)) return true;
+  return left.toLowerCase() === right.toLowerCase();
+}
+
 /**
- * A commit's message bytes, in UTF-8 when its `encoding` header names an encoding the message
- * decodes from; otherwise its own bytes, as native keeps them when `iconv` fails.
+ * The names glibc's `iconv` gives ISO-8859-1, which native Git on Linux converts with. WHATWG
+ * `TextDecoder` reads most of them as Windows-1252, which differs in 0x80 to 0x9F.
  */
-async function message(context: GitContext, oid: string) {
-  const { object } = await git.readObject({ ...context, oid, format: "content" });
-  const bytes = object as Uint8Array;
-  const end = indexOfBlankLine(bytes);
-  if (end < 0) return new Uint8Array();
-  const body = bytes.subarray(end + 2);
-  const encoding = headerValue(bytes.subarray(0, end + 1), "encoding");
-  if (encoding === undefined || isUtf8(encoding)) return body;
-  return reencode(body, encoding) ?? body;
+const LATIN1_NAMES = new Set([
+  "8859_1",
+  "cp819",
+  "csisolatin1",
+  "ibm819",
+  "iso-8859-1",
+  "iso-ir-100",
+  "iso8859-1",
+  "iso88591",
+  "iso_8859-1",
+  "iso_8859-1:1987",
+  "l1",
+  "latin1",
+  "osf00010001",
+]);
+
+/**
+ * The commit buffer native `repo_logmsg_reencode` gives the formatter. It finds the `encoding`
+ * header in the buffer as a C string, up to the first NUL. When that names another encoding than
+ * the output's, the C string is converted whole, so the result ends at that NUL; otherwise the
+ * buffer is used as it is. Waffle converts only from ISO-8859-1, and refuses any other encoding
+ * with exit 128 rather than print bytes native would have converted.
+ */
+function logMessage(commit: WalkedCommit, output: string) {
+  const bytes = (commit as { readonly bytes?: Uint8Array }).bytes;
+  if (!bytes) throw new Error(`the walk did not keep the bytes of commit ${commit.oid}`);
+  if (output === "") return bytes;
+  const string = cString(bytes);
+  const encoding = headerValue(string, "encoding") ?? "UTF-8";
+  if (sameEncoding(encoding, output)) return bytes;
+  if (LATIN1_NAMES.has(encoding.toLowerCase())) return encoder.encode(latin1(string));
+  throw new GitFailure(
+    `Waffle cannot convert commit ${commit.oid} from encoding '${encoding}' to UTF-8`,
+    128,
+  );
 }
 
-function indexOfBlankLine(bytes: Uint8Array) {
-  for (let at = bytes.indexOf(10); at >= 0 && at + 1 < bytes.length; at = bytes.indexOf(10, at + 1))
-    if (bytes[at + 1] === 10) return at;
-  return -1;
-}
-
-/** The value of the first header line named `name`, read as Latin-1 so no byte is lost. */
-function headerValue(header: Uint8Array, name: string) {
-  const text = latin1(header);
-  const line = text.split("\n").find((entry) => entry.startsWith(`${name} `));
-  return line?.slice(name.length + 1);
-}
-
-/** Labels `iconv` reads as ISO-8859-1, which WHATWG `TextDecoder` reads as Windows-1252. */
-const LATIN1 = /^(?:iso[-_]?8859-1|latin-?1|l1)$/iu;
-
-function reencode(bytes: Uint8Array, encoding: string) {
-  if (LATIN1.test(encoding)) return encoder.encode(latin1(bytes));
-  try {
-    return encoder.encode(new TextDecoder(encoding, { fatal: true }).decode(bytes));
-  } catch {
-    return undefined;
+/**
+ * Native `find_header_mem`: the value of the first header line `<name> <value>` before the
+ * first empty line.
+ */
+function headerValue(buffer: Uint8Array, name: string) {
+  const key = encoder.encode(`${name} `);
+  for (let line = 0; line < buffer.length; ) {
+    const newline = buffer.indexOf(10, line);
+    const end = newline < 0 ? buffer.length : newline;
+    if (end === line) return undefined;
+    if (end - line > key.length - 1 && startsWith(buffer, line, key))
+      return latin1(buffer.subarray(line + key.length, end));
+    line = end + 1;
   }
+  return undefined;
+}
+
+function startsWith(buffer: Uint8Array, at: number, prefix: Uint8Array) {
+  return prefix.every((byte, index) => buffer[at + index] === byte);
 }
 
 function latin1(bytes: Uint8Array) {
@@ -163,16 +331,24 @@ function latin1(bytes: Uint8Array) {
   return text;
 }
 
+/** The bytes before the first NUL, as C reads a string. */
+function cString(bytes: Uint8Array) {
+  const nul = bytes.indexOf(0);
+  return nul < 0 ? bytes : bytes.subarray(0, nul);
+}
+
 /** Git's `isspace`: space, tab, LF and CR. */
 function isSpace(byte: number) {
   return byte === 32 || byte === 9 || byte === 10 || byte === 13;
 }
 
 /**
- * Native `format_subject` after `skip_blank_lines`: the lines up to the next blank line, each
- * without trailing whitespace, joined by a space, as bytes.
+ * Native `parse_commit_header`, `skip_blank_lines` and `format_subject`: after the first empty
+ * line, skip blank lines, then the lines up to the next blank line, each without trailing
+ * whitespace, joined by a space. `get_one_line` stops at a NUL, so the subject ends there.
  */
-function subject(message: Uint8Array) {
+function subject(buffer: Uint8Array) {
+  const message = cString(buffer.subarray(messageStart(buffer)));
   const lines: Uint8Array[] = [];
   for (let start = 0; start < message.length; ) {
     const newline = message.indexOf(10, start);
@@ -183,6 +359,21 @@ function subject(message: Uint8Array) {
     else if (lines.length > 0) break;
   }
   return joinBytes(lines, encoder.encode(" "));
+}
+
+/**
+ * Native `parse_commit_header`'s message offset: the first empty line. A header line ends at a
+ * newline or a NUL, and the scan goes on past the NUL; a NUL where a line starts ends it.
+ */
+function messageStart(buffer: Uint8Array) {
+  let line = 0;
+  while (line < buffer.length && buffer[line] !== 0) {
+    let end = line;
+    while (end < buffer.length && buffer[end] !== 0 && buffer[end] !== 10) end++;
+    if (end === line) return line;
+    line = end + 1;
+  }
+  return Math.min(line, buffer.length);
 }
 
 function trimEnd(line: Uint8Array) {
