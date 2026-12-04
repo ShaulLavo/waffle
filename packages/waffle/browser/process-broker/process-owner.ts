@@ -1,7 +1,7 @@
 import { wakeDirectory } from "../../proc/directory.js";
 import { MessageChannelConstructor } from "../../proc/intrinsics/host.js";
 import { allocateOwnerLane } from "../../proc/owner/lane.js";
-import { sharedSpawnBacking, type OwnerSpawnSource } from "../../proc/owner/backing.js";
+import { sharedSpawnBacking } from "../../proc/owner/backing.js";
 import type {
   OwnerControlMessage,
   OwnerImageMessage,
