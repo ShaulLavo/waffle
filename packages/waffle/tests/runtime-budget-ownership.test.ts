@@ -111,6 +111,8 @@ for (const { stopFailures, fenceFails } of [
       runtime.onDispose(()=>events.push("hook"));
       let disposal=runtime.dispose();
       assert.equal(runtime.dispose(),disposal);
+      await disposal.catch(()=>{});
+      assert.equal(attempts,2);
       for (;;) {
         const reported=await disposal.catch((error)=>error);
         assert.equal(readOutcome(workerProcessState(root).signals.outcome)?.code,9);
