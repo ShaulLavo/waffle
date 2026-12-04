@@ -373,12 +373,15 @@ test("a stash push whose index restore fails leaves no lock or temporary file be
   const root = fixture();
   try {
     rmSync(join(root, ".git/index.lock"));
-    const original = readFileSync(join(root, ".git/index"));
     const { rename } = nodeGitFilesystem.promises;
-    // The restore is the rename that would put the saved index bytes back.
+    // The restore is the first rename that puts back an index this command already replaced.
+    const replaced: Buffer[] = [];
     const failing = async (from: string, to: string) => {
-      if (to.endsWith("/.git/index") && readFileSync(from).equals(original))
+      if (!to.endsWith("/.git/index")) return rename(from, to);
+      const bytes = readFileSync(from);
+      if (replaced.some((earlier) => earlier.equals(bytes)))
         throw Object.assign(new Error(`EIO: ${to}`), { code: "EIO" });
+      if (existsSync(to)) replaced.push(readFileSync(to));
       return rename(from, to);
     };
     const result = await waffle(root, ["stash", "push"], wrapped({ rename: failing }));

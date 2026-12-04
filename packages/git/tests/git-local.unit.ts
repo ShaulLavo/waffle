@@ -461,8 +461,10 @@ test("a just-written index is read once per command, not once per file", async (
   await git("add", "-A");
   reads = 0;
   assert.equal((await git("status", "--porcelain")).split("\n").length, 51);
-  // The preflight, the conflict scan and the status walk each read it once at most.
-  assert.ok(reads <= 3, `status read the index ${reads} times`);
+  // The preflight, the conflict scan and the status walk each read it once at most, and the
+  // walk's stat refresh reads it once more before its write, to compare its checksum as native
+  // verify_index does.
+  assert.ok(reads <= 4, `status read the index ${reads} times`);
 });
 
 test("status keeps conflict stages once the index is older than the conflicted file", async (context) => {
