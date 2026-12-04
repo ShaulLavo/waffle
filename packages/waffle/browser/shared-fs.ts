@@ -25,10 +25,12 @@ import {
   createIdentityAllocator,
   createOwnerStatesBuffer,
   createProcessVfsIdentity,
+  createSpawnedVfsIdentity,
   createSiblingVfsIdentity,
   fsErrno,
   getVfsDescriptor,
   isVfsIdentityRevoked,
+  isVfsTemplateRevoked,
   reapVfsIdentity,
   revokeVfsIdentity,
   waitForVfsQuiescence,
@@ -61,8 +63,8 @@ import type {
   KernelWorkerMountConfig,
 } from "../vfs/worker/protocol.js";
 import type { OperationBinding } from "./operations/protocol.js";
-import { ExecRollbackError } from "./exec-rollback.js";
-import type { StagedSuccessor } from "./process-broker/contracts.js";
+import { RollbackError } from "./rollback-error.js";
+import type { SpawnedFilesystem, StagedSuccessor } from "./process-broker/contracts.js";
 import { createModuleWorker, type WorkerSource } from "./worker/source.js";
 
 export interface StatOptions {
@@ -341,6 +343,8 @@ export class SharedFilesystem {
   /** Spec §12 mount manager over the kernel Worker's namespace. */
   readonly mounts: MountManager;
   ownershipLost = false;
+  /** Owner kernel ports to tell when the kernel Worker is lost. */
+  private readonly spawnPortLosses = new Set<() => void>();
   onOwnershipLost?: () => void;
   onStateChange?: SharedFilesystemStateObserver;
 
@@ -545,7 +549,7 @@ export class SharedFilesystem {
     if (this.disposed || isVfsIdentityRevoked(source)) {
       throw new FilesystemError(11, "Filesystem is revoked or disposed");
     }
-    const identity = createProcessVfsIdentity(source, source.posixOwner, this.allocateLane);
+    const identity = createProcessVfsIdentity(source, this.allocateLane);
     const channel = new MessageChannelConstructor();
     this.lanes.set(identity.laneId, identity);
     this.stagedPorts.set(identity.laneId, channel.port2);
@@ -584,10 +588,95 @@ export class SharedFilesystem {
         ? new FilesystemError(fsErrno(error), error.message)
         : error;
       await rollback().catch((cleanup: unknown) => {
-        throw new ExecRollbackError(refusal, cleanup);
+        throw new RollbackError(refusal, cleanup);
       });
       throw refusal;
     }
+  }
+
+  /**
+   * Page receipt of a spawned child: mint its identity around the VFS pid the process owner
+   * issued, with a lane from this page's reservation, and attach it. `cloned` adopts the
+   * record SPAWN_FDS left pending; otherwise the kernel creates it from `parentCaller`. A
+   * failure releases the lane and exits the pid before it rejects, or rejects with
+   * `RollbackError` when that exit failed.
+   */
+  async attachSpawned(template: VfsIdentity, child: SpawnedFilesystem): Promise<StagedSuccessor> {
+    let identity: VfsIdentity;
+    try {
+      if (this.disposed || isVfsTemplateRevoked(template))
+        throw new FilesystemError(11, "Filesystem is revoked or disposed");
+      identity = createSpawnedVfsIdentity(
+        template,
+        child.pid,
+        child.parentCaller,
+        this.allocateLane,
+      );
+    } catch (error) {
+      await this.exitSpawned(child.pid).catch((cleanup: unknown) => {
+        throw new RollbackError(error, cleanup);
+      });
+      throw error;
+    }
+    const channel = new MessageChannelConstructor();
+    this.lanes.set(identity.laneId, identity);
+    this.stagedPorts.set(identity.laneId, channel.port2);
+    let attaching = false;
+    const rollback = async () => {
+      revokeVfsIdentity(identity);
+      const unclaimed = this.stagedPorts.has(identity.laneId);
+      this.dropStagedPort(identity.laneId);
+      if (!attaching) channel.port1.close();
+      await this.exitSpawned(identity.pid);
+      this.lanes.delete(identity.laneId);
+      if (unclaimed) this.spareLane(identity.sab);
+    };
+    try {
+      attaching = true;
+      await this.host.attachSpawnedLane(
+        identity.laneId,
+        identity.pid,
+        identity.sab,
+        channel.port1,
+        child.cloned ? "adopt" : "create",
+        child.parentPid,
+        child.parentCaller,
+      );
+      if (this.ownershipLost) wakeVfsLaneLost(identity);
+      const publish = () => void this.track(this.host.publishProcess(identity.pid)).catch(() => {});
+      return { identity, kernelFds: [], publish, rollback };
+    } catch (error) {
+      const refusal = isVfsErrnoError(error)
+        ? new FilesystemError(fsErrno(error), error.message)
+        : error;
+      await rollback().catch((cleanup: unknown) => {
+        throw new RollbackError(refusal, cleanup);
+      });
+      throw refusal;
+    }
+  }
+
+  /** Exit a spawned pid the page took over; tracked like a reap, so `drain` joins it. */
+  exitSpawned(pid: number): Promise<void> {
+    if (this.workersStopped) return Promise.resolve();
+    return this.released(this.track(this.host.exitProcess(pid)));
+  }
+
+  /** Give the process owner its own kernel host port; resolves to the port's fence tag. */
+  bindSpawnPort(port: MessagePort, lost: () => void): Promise<number> {
+    return this.admit(async () => {
+      const tag = await this.host.bindSpawnPort(port);
+      // A loss during the bind already ran; the owner's port must still hear of it.
+      if (this.ownershipLost) lost();
+      else this.spawnPortLosses.add(lost);
+      return tag;
+    });
+  }
+
+  /** Refuse the owner port's later requests, join its admitted ones and reap its pending records. */
+  fenceSpawnPort(tag: number): Promise<void> {
+    if (this.workersStopped) return Promise.resolve();
+    return this.released(this.track(this.host.fenceSpawnPort(tag)));
   }
 
   /**
@@ -708,10 +797,6 @@ export class SharedFilesystem {
     }
   }
 
-  discardFd(transferId: bigint): void {
-    void this.host.discardFd(transferId).catch(() => {});
-  }
-
   /**
    * Seal admission and cancel every workspace lock the kernel waits on, at startup or in an
    * admitted `mounts.mount`, so the drain that follows never joins a wait that only disposal
@@ -785,6 +870,9 @@ export class SharedFilesystem {
     }
     this.stopWatches();
     this.stopWorkers();
+    // The process owner waits on its own kernel port, which no lane wake reaches.
+    for (const lost of Array.from(this.spawnPortLosses)) notifyLost(lost);
+    this.spawnPortLosses.clear();
     if (!this.disposed) this.transitionState({ status: "failed", error });
     this.onOwnershipLost?.();
   }
@@ -1211,5 +1299,14 @@ export class SharedFilesystem {
   private transitionState(next: SharedFilesystemState): void {
     this._state = Object.freeze(next);
     void this.onStateChange?.(this._state);
+  }
+}
+
+/** A loss listener's throw must not stop the rest of the loss handling. */
+function notifyLost(lost: () => void): void {
+  try {
+    lost();
+  } catch {
+    // The listener's owner reports its own failure.
   }
 }

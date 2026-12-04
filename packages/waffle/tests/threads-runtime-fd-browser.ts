@@ -4,7 +4,7 @@ import { encodePathBytes } from "../core/path-bytes.js";
 import { RIGHTS_ALL } from "../core/rights.js";
 import {
   createFilesystemDescriptorCodec,
-  type FilesystemDescriptorToken,
+  type FilesystemKernelFdToken,
 } from "../proc/filesystem-codec.js";
 import type { WorkerDescriptorCodec } from "../proc/worker-client.js";
 import { VfsRuntimeClient, type VfsIdentity } from "../vfs/runtime-bridge.js";
@@ -30,14 +30,23 @@ type FsEvent =
   | { kind: "fd-held"; operation: string; args: unknown[] }
   | { kind: "fd-released" | "fd-armed" };
 
+/** The page holds raw kernel fds as handles: setup opened them asynchronously. */
+function exportKernelFd(descriptor: Descriptor, files: VfsRuntimeClient): FilesystemKernelFdToken {
+  const resource = descriptor.resource;
+  check(resource.kind === "file", "descriptor file resource");
+  return {
+    kind: "filesystem",
+    resource: "file",
+    kernelFd: resource.handle,
+    offset: shareFileResource(resource, files.connection),
+  };
+}
+
 export class RuntimeDescriptorCase {
   readonly host: NonNullable<Parameters<typeof createThreadRuntime>[2]>;
   private readonly events: (FdServiceEvent | FsEvent | ThreadServiceEvent)[] = [];
   private filesystemWorker: Worker | undefined;
   private files: VfsRuntimeClient | undefined;
-  // The page main thread may not Atomics.wait, so setup exports each descriptor asynchronously
-  // ahead of the spawn and the codec hands out these tokens instead of a synchronous EXPORT_FD.
-  private readonly exported = new Map<number, bigint>();
   private readonly closing: Promise<void>[] = [];
   private connect: ((identity: VfsIdentity) => VfsRuntimeClient) | undefined;
   private released = false;
@@ -89,8 +98,8 @@ export class RuntimeDescriptorCase {
       [4, "original"],
       [5, "replacement"],
     ] as const) {
+      // The root's raw kernel fd is the descriptor handle; the owner clones it at spawn.
       const handle = await client.open(encodePathBytes(`/${name}`), { access: "readwrite" });
-      this.exported.set(handle, await client.exportFd(handle));
       descriptors.openAt(
         fd,
         { kind: "file", handle, offset: 0, append: false },
@@ -101,35 +110,15 @@ export class RuntimeDescriptorCase {
     }
   }
 
-  codec(target: VfsIdentity): WorkerDescriptorCodec {
+  /** Describes the root's own kernel fds; the process owner clones them into the child. */
+  codec(): WorkerDescriptorCodec {
     const files = this.files;
     check(files, "descriptor filesystem client");
-    const discardTransfer = (transferId: bigint) =>
-      void files.client.discardFd(transferId).catch(() => {});
-    const base = createFilesystemDescriptorCodec(files.connection, target, discardTransfer);
+    const base = createFilesystemDescriptorCodec(files);
     return {
-      export: (descriptor) => this.exportPrepared(descriptor, files, target),
+      export: (descriptor) => exportKernelFd(descriptor, files),
       import: base.import,
       discard: base.discard,
-    };
-  }
-
-  private exportPrepared(
-    descriptor: Descriptor,
-    files: VfsRuntimeClient,
-    target: VfsIdentity,
-  ): FilesystemDescriptorToken {
-    const resource = descriptor.resource;
-    check(resource.kind === "file", "descriptor file resource");
-    const transferId = this.exported.get(resource.handle);
-    check(transferId !== undefined, `prepared export for descriptor handle ${resource.handle}`);
-    this.exported.delete(resource.handle);
-    return {
-      kind: "filesystem",
-      resource: "file",
-      transferId,
-      targetOwner: target.owner,
-      offset: shareFileResource(resource, files.connection),
     };
   }
 
@@ -148,10 +137,6 @@ export class RuntimeDescriptorCase {
   dispose(): void {
     const files = this.files;
     if (!files) return;
-    for (const transferId of this.exported.values()) {
-      this.closing.push(files.client.discardFd(transferId).catch(() => {}));
-    }
-    this.exported.clear();
     void Promise.all(this.closing).then(() => files.dispose());
   }
 

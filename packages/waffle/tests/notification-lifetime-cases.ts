@@ -28,6 +28,7 @@ import {
 import { DescriptorTable } from "../core/descriptors.js";
 import type { NotificationRuntimeRequest } from "./fixtures/notification-runtime-worker.js";
 import { processContextGuest } from "./fixtures/process-context-guest.js";
+import { attachOwner, ownerWorker, spawnableFilesystem } from "./owner-page-helpers.js";
 
 function check(value: unknown, message: string): asserts value {
   if (!value) throw new Error(message);
@@ -107,6 +108,15 @@ export async function bootstrapNotificationCase(
     host.dispose();
   }
 }
+
+/**
+ * The process owner, built with the Worker constructor this module saw at load, so the
+ * termination control's Worker counts skip it. Pages load the runner's owner bundle.
+ */
+const processOwnerWorker = ownerWorker(
+  globalThis.Worker,
+  typeof document === "undefined" ? undefined : new URL("/process-owner-worker.js", location.href),
+);
 
 function controlTermination(helperUrl: string, fail: boolean) {
   const NativeWorker = globalThis.Worker;
@@ -207,7 +217,8 @@ export async function brokerNotificationCase(
     identities,
     table: new ProcessTable(identities),
     registry,
-    filesystem: {
+    processOwnerWorker,
+    filesystem: spawnableFilesystem({
       connect(identity) {
         const connection = createTestVfsConnection(identity);
         connections.push(connection);
@@ -216,7 +227,7 @@ export async function brokerNotificationCase(
       revoke: revokeVfsIdentity,
       reap: reapVfsIdentity,
       quiesce: waitForVfsQuiescence,
-    },
+    }),
     launch(context) {
       return broker.launchWorker<NotificationRuntimeRequest>(context, {
         worker: workerUrl,
@@ -251,11 +262,11 @@ export async function brokerNotificationCase(
       discard() {},
     },
     postMessage: (message) => messages.push(message),
-    prepareSpawn: () => ({ data: { filesystem: createTestVfsIdentity() } }),
   });
   try {
     await broker.adoptRuntimeRoot(transport, { memory: [] });
-    const pid = client.spawn(client.pid, {
+    attachOwner(broker, client);
+    const pid = await client.spawnAsync(client.pid, {
       executable: "notification",
       argv: [],
       env: {},
@@ -264,6 +275,7 @@ export async function brokerNotificationCase(
       fds: [],
     });
     for (const message of messages) await broker.runtimeMessage(message, client.pid);
+    await broker.admitted(pid);
     await (await broker.ready()).start(pid);
     const parked = await notices.wait("notification-parked");
     check(

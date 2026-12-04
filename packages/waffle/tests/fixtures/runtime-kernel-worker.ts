@@ -73,3 +73,21 @@ export function kernelWorkerClass(options: KernelWorkerFakeOptions = {}) {
     }
   };
 }
+
+/** Hooks run before every request the kernel host serves. */
+export interface KernelRequestHooks {
+  /** Runs first, in arrival order; a returned promise holds the request. */
+  onRequest?: (req: KernelWorkerRequest) => void | Promise<void>;
+}
+
+/** Route every request `kernel` serves through the returned hooks first. */
+export function hookKernelRequests(kernel: VfsKernelWorkerHost): KernelRequestHooks {
+  const hooks: KernelRequestHooks = {};
+  const handle = kernel.handleRequest.bind(kernel);
+  // Forward every argument: a bound spawn port replies through `deliver`.
+  kernel.handleRequest = async (req, port, deliver) => {
+    await hooks.onRequest?.(req);
+    return handle(req, port, deliver);
+  };
+  return hooks;
+}

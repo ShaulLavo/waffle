@@ -38,6 +38,13 @@ import {
   directorySlots,
   reserveDirectoryProcess,
 } from "../../dist/proc/directory.js";
+import { allocateOwnerLane } from "../../dist/proc/owner/lane.js";
+import { ProcessOwnerService } from "../../dist/proc/owner/service.js";
+import { PipePublicationRegistry } from "../../dist/proc/pipe/registry.js";
+import { SpawnReceipts } from "../../dist/browser/process-broker/spawn-receipts.js";
+// Type-only: Node strips these, so the untyped dist modules above keep their source types.
+import type { SpawnReceiptsHost } from "../../browser/process-broker/spawn-receipts.js";
+import type { OwnerPageMessage } from "../../proc/owner/service.js";
 
 // All executable fixtures stay TypeScript; Node 24+ strips their types. Public
 // package imports select prepared dist modules, just as a Node consumer does.
@@ -276,6 +283,78 @@ async function stale(mode: "process" | "job"): Promise<void> {
   }
 }
 
+/**
+ * The production process owner and page receipt in this thread, for a Node consumer of the
+ * generic broker: the root spawns through the owner and the broker admits what it commits.
+ */
+function nodeOwner(root: WorkerProcessTransport, broker: () => WorkerProcessBroker) {
+  const caller = { pid: 1, uid: 0, gid: 0, umask: 0o022 };
+  const errors: unknown[] = [];
+  const filesystem = {
+    attachSpawned: async (_template: unknown, child: { pid: number }) => ({
+      identity: { pid: child.pid, caller },
+      kernelFds: [],
+      publish() {},
+      rollback: async () => {},
+    }),
+    exitSpawned: async () => {},
+  };
+  const host: SpawnReceiptsHost = {
+    filesystem: filesystem as never,
+    template: () => ({ pid: 1, caller }) as never,
+    open: () => true,
+    admit: (transport, request, receipt) => broker().admitSpawned(transport, request, receipt),
+    executableName: (_parent, executable) => executable,
+    remembers: (parentPid) => parentPid === root.pid,
+    registered: (pid) => broker().get(pid) !== undefined,
+    discard() {},
+    report: (error) => errors.push(error),
+  };
+  const receipts = new SpawnReceipts(host);
+  const service = new ProcessOwnerService({
+    postMessage(message: OwnerPageMessage) {
+      if (message.type === "launch") receipts.receive(message.payload);
+      if (message.type === "fault") errors.push(new Error(message.message));
+    },
+  });
+  const pipeRegistry = new PipePublicationRegistry().handle();
+  root.data = { ...(root.data as object | undefined), pipeRegistry };
+  const vfsAllocator = new SharedArrayBuffer(8);
+  Atomics.store(new Int32Array(vfsAllocator), 1, 1000);
+  service.handle({
+    type: "root",
+    key: 1,
+    directory: root.directory,
+    identity: root.identity,
+    pipeRegistry,
+    vfsAllocator,
+  });
+  const lane = allocateOwnerLane((length) => new SharedArrayBuffer(length));
+  const { port1, port2 } = new MessageChannel();
+  service.handle({
+    type: "image",
+    key: 2,
+    root: 1,
+    directory: root.directory,
+    slot: root.slot,
+    pid: root.pid,
+    generation: root.generation,
+    vfsPid: 999,
+    caller,
+    lane,
+    port: port2 as never,
+  });
+  return {
+    errors,
+    channel: { port: port1, lane, fault: new SharedArrayBuffer(4) },
+    admitted: (pid: number) => receipts.admitted(pid),
+    close() {
+      port1.close();
+      port2.close();
+    },
+  };
+}
+
 async function broker(): Promise<void> {
   const transport = createWorkerProcessTransport({ pid: 11, job: 31, capacity: 2 });
   const state = workerProcessState(transport);
@@ -310,11 +389,13 @@ async function broker(): Promise<void> {
     },
     quiesce: () => guest?.close(),
   });
+  const owner = nodeOwner(transport, () => processes!);
   const client = new WorkerProcessClient({
     transport,
     descriptors,
     codec,
     postMessage: (message) => notices.port1.postMessage(message),
+    processOwner: owner.channel,
   });
   let pendingNotice:
     | {
@@ -353,7 +434,7 @@ async function broker(): Promise<void> {
     });
     processes = new WorkerProcessBroker({ supervisor: async () => supervisor, codec });
     processes.adoptRoot(transport);
-    const pid = client.spawn(state.pid, {
+    const pid = await client.spawnAsync(state.pid, {
       executable: "clone-fixture",
       argv: [],
       env: {},
@@ -362,7 +443,7 @@ async function broker(): Promise<void> {
       fds: [],
     });
     assert.equal(client.wait(state.pid, pid), null);
-    await processes.handle(await nextNotice(), state.pid);
+    await owner.admitted(pid);
     await supervisor.start(pid);
     assert.ok(guest, "broker must launch a real Node worker");
     assert.deepEqual(await guest.next(), { phase: "live" });
@@ -389,6 +470,7 @@ async function broker(): Promise<void> {
     await processes.handle(await nextNotice(), state.pid);
     assert.equal(supervisor.get(pid), undefined);
     assert.equal(processes.get(pid), undefined);
+    assert.deepEqual(owner.errors, []);
   } finally {
     clearTimeout(quiescentTimer);
     stopQuiescent?.();
@@ -396,6 +478,7 @@ async function broker(): Promise<void> {
     processes?.dispose();
     supervisor.dispose();
     descriptors.dispose();
+    owner.close();
     notices.port1.close();
     notices.port2.close();
     await guest?.close();

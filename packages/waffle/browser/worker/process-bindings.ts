@@ -1,11 +1,6 @@
 import type { Wasi, Stream } from "../../core/index.js";
 import type { ProcessABI } from "../../proc/abi.js";
-import {
-  VFS_LANE_BYTES,
-  revokeVfsIdentity as revokeFilesystem,
-  type VfsRuntimeClient as FilesystemClient,
-  type createProcessVfsIdentity as createProcessFilesystemIdentity,
-} from "../../vfs/runtime-bridge.js";
+import type { VfsRuntimeClient as FilesystemClient } from "../../vfs/runtime-bridge.js";
 import {
   arrayAppend,
   listenAbort,
@@ -18,6 +13,7 @@ import { ExecutableFormatError } from "../../proc/start-failure.js";
 import type {
   WorkerProcessClientOptions,
   WorkerProcessMessage,
+  WorkerProcessOwner,
   WorkerProcessTransport,
   workerProcessPipeRegistry,
 } from "../../proc/worker-client.js";
@@ -48,12 +44,12 @@ interface ProcessBindingOptions {
   checkIoActive(): void;
   onExecCommit(handoff: ExecDescriptorHandoff): void;
   onThreadSpawn(): void;
+  processOwner?: WorkerProcessOwner;
 }
 
 interface ProcessBindingModules {
   WorkerPipeHost: typeof WorkerPipeHost;
   createFilesystemDescriptorCodec: typeof createFilesystemDescriptorCodec;
-  createProcessFilesystemIdentity: typeof createProcessFilesystemIdentity;
   createRuntimeTerminalCodec: typeof createRuntimeTerminalCodec;
   workerProcessPipeRegistry: typeof workerProcessPipeRegistry;
 }
@@ -67,12 +63,9 @@ export function processBindingOptions(
   const {
     WorkerPipeHost,
     createFilesystemDescriptorCodec,
-    createProcessFilesystemIdentity,
     createRuntimeTerminalCodec,
     workerProcessPipeRegistry,
   } = modules;
-  // Child lanes come out of this process's admitted control grant, never an uncharged buffer.
-  const allocateLane = () => options.allocateShared(VFS_LANE_BYTES);
   const pipes = new WorkerPipeHost({
     allocateShared: options.allocateShared,
     transport,
@@ -99,46 +92,19 @@ export function processBindingOptions(
     };
   };
 
-  const prepareSpawn: NonNullable<WorkerProcessClientOptions["prepareSpawn"]> = (
-    pid,
-    cleanupFailed,
-    processKind,
-  ) => {
+  // Spawn describes its descriptors like exec: the process owner retains the child's pipe
+  // ends, SPAWN_FDS clones its kernel fds and the page attaches its filesystem.
+  const describeSpawn: NonNullable<WorkerProcessClientOptions["describeSpawn"]> = (processKind) => {
     checkActive();
-    let filesystem: ReturnType<typeof createProcessFilesystemIdentity> | undefined;
-    let enrolled = false;
-    const cancel = () => {
-      releaseTransferFilesystem(filesystem);
-      if (enrolled) pipes.registry.collectProcess(pid);
+    const data = executor.spawnData?.();
+    checkActive();
+    return {
+      ...(data === undefined ? {} : { data }),
+      codec: createRuntimeTerminalCodec({
+        fallback: pipes.codec(createFilesystemDescriptorCodec(fs)),
+      }),
+      ...(processKind === "thread" ? { spawned: () => options.onThreadSpawn() } : {}),
     };
-    try {
-      const data = executor.spawnData?.();
-      checkActive();
-      pipes.registry.registerProcess(pid);
-      enrolled = true;
-      const threadSpawn = processKind === "thread";
-      const posixOwner = threadSpawn
-        ? (fs.connection.posixOwner ?? fs.connection.owner)
-        : undefined;
-      filesystem = createProcessFilesystemIdentity(fs.connection, posixOwner, allocateLane);
-      const childOwner = filesystem.owner;
-      return {
-        cancel,
-        commit: threadSpawn
-          ? () => {
-              options.onThreadSpawn();
-              if (fs.locks.hasActivePosixLocks?.()) fs.locks.handoffPosix?.(childOwner);
-            }
-          : undefined,
-        data: { ...data, filesystem, pipeRegistry: pipes.registry.handle() },
-        codec: createRuntimeTerminalCodec({
-          fallback: pipes.codec(createFilesystemDescriptorCodec(fs, filesystem)),
-        }),
-      };
-    } catch (error) {
-      rollbackTransfer(cancel, cleanupFailed);
-      throw error;
-    }
   };
 
   return {
@@ -173,27 +139,9 @@ export function processBindingOptions(
       return () => unlistenAbort(cancellation.signal, hook);
     },
     prepareExec,
-    beginSpawnTransfer: () => fs.beginTransfer(),
-    prepareSpawn,
+    describeSpawn,
+    ...(options.processOwner ? { processOwner: options.processOwner } : {}),
   };
-}
-
-function releaseTransferFilesystem(
-  filesystem: ReturnType<typeof createProcessFilesystemIdentity> | undefined,
-): void {
-  if (!filesystem) return;
-  revokeFilesystem(filesystem);
-}
-
-function rollbackTransfer(
-  cancel: () => void,
-  cleanupFailed: ((error: unknown) => void) | undefined,
-) {
-  try {
-    cancel();
-  } catch (cleanup) {
-    cleanupFailed?.(cleanup);
-  }
 }
 
 function transferStdio(stream: Stream | undefined, discarded: Stream[]): Stream | undefined {

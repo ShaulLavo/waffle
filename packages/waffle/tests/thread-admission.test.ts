@@ -24,15 +24,14 @@ test("directory denial precedes Worker acquisition while an owned child retireme
     const jobDenied = await f.spawn().catch((error: unknown) => error);
     expect(jobDenied).toBeInstanceOf(ProcessError);
     if (!(jobDenied instanceof ProcessError)) throw new Error("missing job refusal");
+    // The owner's refusal crosses its lane as an errno alone.
     expect(jobDenied.errno).toBe(ProcessErrno.AGAIN);
-    expect(jobDenied.message).toBe("job directory is full");
     const denied = await f
       .spawn(f.parent, { joinJob: f.parent.job })
       .catch((error: unknown) => error);
     expect(denied).toBeInstanceOf(ProcessError);
     if (!(denied instanceof ProcessError)) throw new Error("missing directory refusal");
     expect(denied.errno).toBe(ProcessErrno.AGAIN);
-    expect(denied.message).toBe("process directory is full");
     expect(f.attempts()).toBe(attempts);
     expect(readOutcome(f.supervisor.get(sibling.pid)!.outcome)).toBeNull();
     expect(f.supervisor.get(owner.pid)?.result).toBeNull();

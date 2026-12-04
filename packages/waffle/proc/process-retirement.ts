@@ -4,7 +4,12 @@ import { claimOutcome, readOutcome, startStatus } from "./outcome.js";
 import type { CommandPrograms } from "./registry.js";
 import { requestSignal } from "./signals.js";
 import { describeStartError } from "./start-diagnostic.ts";
-import type { ProcessJob, ProcessRecord, ProcessTable } from "./table.js";
+import {
+  retainReplacementCleanup,
+  type ProcessJob,
+  type ProcessRecord,
+  type ProcessTable,
+} from "./table.js";
 import {
   ProcessErrno,
   ProcessError,
@@ -317,8 +322,9 @@ export class ProcessRetirement {
     if (winner.kind === "signaled" && winner.code === Signal.SIGKILL) this.publishKill(record);
     record.revoked = true;
     if (record.replacement) {
-      record.replacementCleanup = record.replacement.cancel();
-      void record.replacementCleanup.catch((error) => this.host.report(error));
+      const cancelled = record.replacement.cancel();
+      retainReplacementCleanup(record, cancelled);
+      void cancelled.catch((error) => this.host.report(error));
     }
     let owned: Promise<void> | undefined;
     let fenceFailed = false;

@@ -10,7 +10,6 @@ export interface ProcessAdmissionEvent {
   /** Opaque shared-directory identity, present for transport-backed events. Never a buffer. */
   readonly directory?: string;
   readonly stage:
-    | "received"
     | "queued"
     | "reserved"
     | "bound"
@@ -21,22 +20,15 @@ export interface ProcessAdmissionEvent {
     | "rejected"
     | "dropped";
   readonly reason?:
-    | "unknown-sender"
-    | "wrong-sender"
-    | "sender-signaled"
-    | "sender-revoked"
     | "broker-disposed"
-    | "duplicate-process"
     | "stale-image"
     | "unknown-parent"
-    | "directory-mismatch"
     | "admission-failed"
     | "activation-failed"
     | "reservation-failed"
     | "binding-failed"
+    | "attach-failed"
     | "start-failed"
-    | "external-rejection"
-    | "already-registered"
     | "preselected-exit"
     | "preselected-signal"
     | "preselected-start-failed";
