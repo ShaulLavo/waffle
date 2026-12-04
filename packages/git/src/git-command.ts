@@ -19,6 +19,7 @@ import { gitDiff } from "./git-diff";
 import { gitMerge } from "./git-merge";
 import { requireNewPaths, requireSafeNames } from "./git-names";
 import { gitStash } from "./git-stash";
+import { commandFilesystem } from "./git-convert";
 import { conflictStatus, heldFiles, withIndexLock } from "./git-index";
 import { gitRevParse } from "./git-revision";
 
@@ -53,10 +54,11 @@ export async function runGit(fs: GitFilesystem, invocation: GitInvocation): Prom
     // Work-tree paths are compared by name, so every command sees one canonical spelling.
     const cwd = await workingDirectory(fs, invocation.cwd);
     const dir = await git.findRoot({ fs, filepath: cwd });
+    const gitdir = await findGitdir(fs, dir);
     const context = {
-      fs,
+      fs: await commandFilesystem({ fs, dir, gitdir }),
       dir,
-      gitdir: await findGitdir(fs, dir),
+      gitdir,
       invocation: { ...invocation, cwd },
       cache: { heldFiles },
     };

@@ -44,10 +44,10 @@
       "Read loose refs with native's ASCII whitespace rules and an optional space after ref:",
       "Read .git/shallow in native fgets records and refuse one without an object ID",
       "Replace an existing path and keep the target's bytes when writing a symbolic link",
-      "Restore the mode in a forced checkout",
-      "Remove the directories a checkout's deletions left empty",
-      "Convert CRLF for core.autocrlf input and every true spelling",
-      "Refuse index versions other than 2 and assume-unchanged entries with a plain error"
+      "Restore the mode in a forced checkout unless the command's core.fileMode is false",
+      "Leave CRLF conversion to the command's filesystem hook instead of decoding the bytes as UTF-8",
+      "Check the index version before its checksum, skip an all-zero checksum, and refuse index versions other than 2 and assume-unchanged entries with a plain error",
+      "Refuse a required index extension, such as a split index's link"
     ],
     "licenseSha256": "b916888fb16893c3a1df138543f994b96bb6892d74b6777c3a080d9cd2520c48"
   },

@@ -1,3 +1,4 @@
+import { checkoutWorktree } from "./git-worktree";
 import { clearMerge } from "./git-merge";
 import { withIndexLock } from "./git-index";
 import { requireSafeNames } from "./git-names";
@@ -222,7 +223,7 @@ async function install(context: GitContext, ref: string, commit: string) {
   await withIndexLock(context, async () => {
     await requireSafeNames(context, [commit]);
     await clean(context);
-    await git.checkout({ ...context, ref });
+    await checkoutWorktree(context, { ref });
   });
 }
 
@@ -299,5 +300,5 @@ async function createAndCheckout(
   await git.checkout({ ...context, ref: commit, dryRun: true });
   await git.branch({ ...context, ref: branch, object: commit });
   await configure?.();
-  await git.checkout({ ...context, ref: `refs/heads/${branch}` });
+  await checkoutWorktree(context, { ref: `refs/heads/${branch}` });
 }

@@ -726,25 +726,86 @@ const checkoutParityHunks: SourceHunk[] = [
     only: ["index.js", "index.cjs", "models/index.js"],
   },
   {
-    // Upstream converted only for the exact string 'true'; native converts for input too, and
-    // for every spelling git_config_bool reads as true.
-    pristine: `    if (options.autocrlf === 'true') {`,
-    patched: `    // Waffle: core.autocrlf input, or true as git_config_bool reads it (true, yes, on, or a
-    // nonzero integer, in any case), turns CRLF into LF on the way into Git.
-    const autocrlf = String(options.autocrlf).toLowerCase();
-    const autocrlfNumber = /^[+-]?[0-9]+$/.test(autocrlf) ? Number(autocrlf) : 0;
-    if (autocrlf === 'input' || ['true', 'yes', 'on'].includes(autocrlf) || autocrlfNumber !== 0) {`,
+    // Upstream converted CRLF only for core.autocrlf 'true', decoding the bytes as UTF-8 (which
+    // stripped a BOM) and ignoring .gitattributes. Native decides per path from its attributes
+    // and core.autocrlf, and never converts content it calls binary (convert.c crlf_to_git).
+    pristine: `    if (options.autocrlf === 'true') {
+      try {
+        buffer = new TextDecoder('utf8', { fatal: true }).decode(buffer);
+        buffer = buffer.replace(/\\r\\n/g, '\\n');
+        buffer = new TextEncoder().encode(buffer);
+      } catch (error) {
+        // non utf8 file
+      }
+    }`,
+    patched: `    // Waffle: the command's filesystem converts as native convert_to_git does; see
+    // packages/git/src/git-convert.ts. Without it, content is read as it is.
+    const waffleCommand = this._original_unwrapped_fs.waffleCommand;
+    if (waffleCommand && typeof options === 'object' && 'autocrlf' in options && typeof buffer !== 'string')
+      buffer = await waffleCommand.toGit(filepath, buffer);`,
     only: ["index.js", "index.cjs", "models/index.js"],
   },
   {
-    pristine: `      throw new InternalError(\`Unsupported dircache version: \${version}\`)`,
-    patched: `      // Waffle: name the index this parser cannot read instead of reporting an internal error.
+    // Native checks the version before the checksum, and skips the checksum when it is all
+    // zeros, as index.skipHash and feature.manyFiles write it (read-cache.c verify_hdr).
+    pristine: `    // Verify shasum after we ensured that the file has a magic number
+    const shaComputed = await shasum(buffer.slice(0, -20));
+    const shaClaimed = buffer.slice(-20).toString('hex');
+    if (shaClaimed !== shaComputed) {
+      throw new InternalError(
+        \`Invalid checksum in GitIndex buffer: expected \${shaClaimed} but saw \${shaComputed}\`
+      )
+    }
+
+    const version = reader.readUInt32BE();
+    if (version !== 2) {
+      throw new InternalError(\`Unsupported dircache version: \${version}\`)
+    }`,
+    patched: `    const version = reader.readUInt32BE();
+    if (version !== 2) {
+      // Waffle: name the index this parser cannot read instead of reporting an internal error.
       // Native writes version 3 for intent-to-add and skip-worktree entries, which sparse
       // checkouts use, and version 4 when index.version or feature.manyFiles asks for it.
       throw new Error(
         \`index version \${version} is not supported: Waffle's Git reads version 2, without \` +
           'intent-to-add, skip-worktree or sparse entries'
-      )`,
+      )
+    }
+
+    // Verify shasum after we ensured that the file has a magic number
+    // Waffle: an all-zero checksum is not verified, as in native verify_hdr.
+    const shaComputed = await shasum(buffer.slice(0, -20));
+    const shaClaimed = buffer.slice(-20).toString('hex');
+    if (shaClaimed !== '0'.repeat(40) && shaClaimed !== shaComputed) {
+      throw new InternalError(
+        \`Invalid checksum in GitIndex buffer: expected \${shaClaimed} but saw \${shaComputed}\`
+      )
+    }`,
+  },
+  {
+    // Upstream stopped after the entries. Native refuses an extension whose signature does not
+    // start with A-Z, which a reader must understand: a split index ('link') keeps most entries
+    // in a shared file, and a sparse index ('sdir') keeps directories as entries, so dropping
+    // either on the next write would lose entries (read-cache.c read_index_extension).
+    pristine: `      i++;
+    }
+    return index
+  }`,
+    patched: `      i++;
+    }
+    // Waffle: refuse an extension a reader must understand.
+    while (reader.tell() + 8 <= buffer.length - 20) {
+      const signature = reader.toString('latin1', 4);
+      const size = reader.readUInt32BE();
+      if (signature[0] < 'A' || signature[0] > 'Z')
+        throw new Error(
+          \`index uses the \${signature} extension, which Waffle's Git does not support\` +
+            (signature === 'link' ? '; turn it off with git update-index --no-split-index' : '')
+        )
+      reader.seek(reader.tell() + size);
+    }
+    return index
+  }`,
   },
   {
     // Native leaves an assume-unchanged entry's file alone: status and stash ignore its edits.
@@ -770,44 +831,15 @@ const checkoutParityHunks: SourceHunk[] = [
                     return ['conflict', fullpath]
                   }
                 }
-                // Waffle: a forced checkout restores the mode too, as native reset --hard does.
-                if (force && (await workdir.mode()) !== (await commit.mode()))
+                // Waffle: a forced checkout restores the mode too, as native reset --hard does,
+                // unless core.fileMode is false: then native ignores the executable bit.
+                if (
+                  force &&
+                  fs._original_unwrapped_fs.waffleCommand?.fileMode !== false &&
+                  (await workdir.mode()) !== (await commit.mode())
+                )
                   return ['update', fullpath, await commit.oid(), await commit.mode(), true]
               } else if (force) {`,
-    core: true,
-  },
-  {
-    // A checkout that deleted every file in a directory left the empty directory behind.
-    pristine: `            throw new MultipleGitError(rejections)
-          }
-        }
-      );
-    }
-
-    if (onPostCheckout) {`,
-    patched: `            throw new MultipleGitError(rejections)
-          }
-        }
-      );
-    }
-
-    // Waffle: remove the directories the deletions left empty, deepest first, as native
-    // checkout's schedule_dir_for_removal does. A directory that still holds anything stays.
-    const emptied = new Set();
-    for (const [method, fullpath] of ops) {
-      if (method !== 'delete') continue
-      for (let end = fullpath.lastIndexOf('/'); end > 0; end = fullpath.lastIndexOf('/', end - 1))
-        emptied.add(fullpath.slice(0, end));
-    }
-    for (const parent of Array.from(emptied).sort((a, b) => b.length - a.length)) {
-      try {
-        await fs.rmdir(\`\${dir}/\${parent}\`);
-      } catch (err) {
-        if (!['ENOTEMPTY', 'EEXIST', 'ENOTDIR'].includes(err.code)) throw err
-      }
-    }
-
-    if (onPostCheckout) {`,
     core: true,
   },
 ];

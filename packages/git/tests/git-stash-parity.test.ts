@@ -93,7 +93,16 @@ async function waffle(dir: string, argv: readonly string[]) {
 interface Case {
   readonly setup: (git: Native, dir: string) => void;
   readonly argv: readonly string[];
+  /** Where the command runs, relative to the work tree. */
+  readonly cwd?: string;
+  /** Run on each copy just before the command, and undone after it. */
+  readonly around?: { readonly before: (dir: string) => void; readonly after: (dir: string) => void };
+  /** State that Waffle does not yet match, left out of the comparison. */
+  readonly ignore?: "stash";
+  readonly skip?: boolean;
 }
+
+const asRoot = process.getuid?.() === 0;
 
 /** `f` and `g` committed, plus whatever `extra` adds before the commit. */
 function base(git: Native, dir: string, extra = () => {}) {
@@ -165,6 +174,141 @@ const cases: Record<string, Case> = {
     },
     argv: ["checkout", "main"],
   },
+  "stash push with core.autocrlf input keeps a binary file's CRLF": {
+    setup(git, dir) {
+      base(git, dir, () => write(dir, "bin", "old\0\n"));
+      git("config", "core.autocrlf", "input");
+      write(dir, "bin", "new\0\r\n");
+    },
+    argv: ["stash", "push"],
+  },
+  "stash push with core.autocrlf input keeps a byte order mark and a -text file's CRLF": {
+    setup(git, dir) {
+      base(git, dir, () => {
+        write(dir, ".gitattributes", "*.dat -text\n");
+        write(dir, "raw.dat", "old\n");
+        write(dir, "bom.txt", "old\n");
+      });
+      git("config", "core.autocrlf", "input");
+      write(dir, "raw.dat", "x\r\ny\r\n");
+      write(dir, "bom.txt", "\ufeffx\r\ny\r\n");
+    },
+    argv: ["stash", "push"],
+  },
+  "add -A converts line endings by attribute": {
+    setup(git, dir) {
+      base(git, dir);
+      git("config", "core.autocrlf", "input");
+      write(
+        dir,
+        ".gitattributes",
+        [
+          "[attr]keep -text",
+          "*.bin binary",
+          "*.dat text",
+          "/top.md -text",
+          "deep/**/*.md -text",
+          '"sp ace.txt" -text',
+          "k.txt keep",
+          "x/ -text",
+          "!neg.txt -text",
+          "",
+        ].join("\n"),
+      );
+      write(dir, ".git/info/attributes", "info.txt -text\n");
+      write(dir, "sub/.gitattributes", "*.txt -text\nre.txt text\n");
+      const crlf = "x\r\ny\r\n";
+      for (const path of ["plain.txt", "a.bin", "top.md", "inner/top.md", "deep/a/b/c.md"])
+        write(dir, path, crlf);
+      for (const path of ["sp ace.txt", "k.txt", "info.txt", "sub/c.txt", "sub/re.txt", "neg.txt"])
+        write(dir, path, crlf);
+      write(dir, "x/y.txt", crlf);
+      write(dir, "forced.dat", "x\0\r\ny\r\n");
+      write(dir, "nul.txt", "x\0\r\ny\r\n");
+      write(dir, "lone.txt", "x\ry\r\n");
+      write(dir, "control.txt", "\x01\x02\x03\r\n");
+      write(dir, "eof.txt", "x\r\n\x1a");
+    },
+    argv: ["add", "-A"],
+  },
+  "add -A converts for text=auto without core.autocrlf": {
+    setup(git, dir) {
+      base(git, dir);
+      write(dir, ".gitattributes", "* text=auto\n*.lf eol=lf\n*.raw -text eol=lf\n");
+      write(dir, "a.txt", "x\r\ny\r\n");
+      write(dir, "b.lf", "x\0\r\n");
+      write(dir, "c.raw", "x\r\n");
+    },
+    argv: ["add", "-A"],
+  },
+  ...Object.fromEntries(
+    ["0x1", "1k", "bad", "008", "2147483648"].map((value) => [
+      `add with core.autocrlf ${value}`,
+      {
+        setup(git: Native, dir: string) {
+          base(git, dir);
+          git("config", "core.autocrlf", value);
+          write(dir, "f", "x\r\ny\r\n");
+        },
+        // Native's own state reads would refuse the value too, so it goes once the command ran.
+        around: { before() {}, after: (dir: string) => dropConfig(dir, "autocrlf") },
+        argv: ["add", "f"],
+      },
+    ]),
+  ),
+  "add reads an index written with index.skipHash": {
+    setup(git, dir) {
+      git("config", "index.skipHash", "true");
+      base(git, dir);
+      write(dir, "f", "edited\n");
+    },
+    argv: ["add", "f"],
+  },
+  "checkout keeps a directory it may not change": {
+    setup(git, dir) {
+      base(git, dir);
+      git("checkout", "-q", "-b", "deep");
+      write(dir, "d/sub/x", "x\n");
+      git("add", "d");
+      git("commit", "-q", "-m", "deep");
+    },
+    around: {
+      before: (dir) => chmodSync(join(dir, "d"), 0o555),
+      after: (dir) => chmodSync(join(dir, "d"), 0o755),
+    },
+    argv: ["checkout", "main"],
+    skip: asRoot,
+  },
+  "checkout keeps the directory it runs in": {
+    setup(git, dir) {
+      base(git, dir);
+      git("checkout", "-q", "-b", "deep");
+      write(dir, "d/sub/x", "x\n");
+      git("add", "d");
+      git("commit", "-q", "-m", "deep");
+    },
+    cwd: "d/sub",
+    argv: ["checkout", "main"],
+  },
+  "stash push -u keeps the directory it runs in": {
+    setup(git, dir) {
+      base(git, dir);
+      write(dir, "d/sub/u", "u\n");
+    },
+    cwd: "d/sub",
+    argv: ["stash", "push", "-u"],
+  },
+  "stash push with core.fileMode false keeps the executable bit": {
+    setup(git, dir) {
+      base(git, dir);
+      git("config", "core.fileMode", "false");
+      chmodSync(join(dir, "f"), 0o755);
+      write(dir, "g", "edited\n");
+    },
+    // Waffle still records the executable bit in the stash; that is not this case's subject.
+    ignore: "stash",
+    argv: ["stash", "push"],
+  },
   "checkout writes a symbolic link target that is not UTF-8": {
     setup(git, dir) {
       base(git, dir);
@@ -178,53 +322,110 @@ const cases: Record<string, Case> = {
   },
 };
 
-for (const [name, { setup, argv }] of Object.entries(cases))
-  test(`${name}, as native Git does`, async () => {
+for (const [name, { setup, argv, cwd = "", around, ignore, skip }] of Object.entries(cases))
+  test(`${name}, as native Git does`, { skip }, async () => {
     const scratch = mkdtempSync(join(tmpdir(), "waffle-git-stash-parity-"));
+    const ours = join(scratch, "waffle");
+    const theirs = join(scratch, "native");
     try {
       const fixture = join(scratch, "fixture");
       mkdirSync(fixture);
       const git = nativeIn(fixture);
       git("init", "-q", "-b", "main");
       setup(git, fixture);
-      const ours = join(scratch, "waffle");
-      const theirs = join(scratch, "native");
       cpSync(fixture, ours, { recursive: true, verbatimSymlinks: true });
       cpSync(fixture, theirs, { recursive: true, verbatimSymlinks: true });
-      const actual = state(ours, await waffle(ours, argv));
-      const native = spawnSync("git", argv, { cwd: theirs, env: environment });
-      assert.deepEqual(actual, state(theirs, native.status), `git ${argv.join(" ")}`);
+      around?.before(ours);
+      around?.before(theirs);
+      const status = await waffle(join(ours, cwd), argv);
+      const native = spawnSync("git", argv, { cwd: join(theirs, cwd), env: environment });
+      around?.after(ours);
+      around?.after(theirs);
+      const actual = state(ours, status);
+      const expected = state(theirs, native.status);
+      if (ignore) delete (actual as Partial<typeof actual>)[ignore];
+      if (ignore) delete (expected as Partial<typeof expected>)[ignore];
+      assert.deepEqual(actual, expected, `git ${argv.join(" ")}`);
     } finally {
+      for (const dir of around ? [ours, theirs] : []) chmodSafely(dir, around!.after);
       rmSync(scratch, { recursive: true, force: true });
     }
   });
 
-/** Index entries Waffle cannot compare as native does are refused before any write. */
-for (const [name, flag, expected] of [
-  ["skip-worktree", "--skip-worktree", "index version 3 is not supported"],
-  ["assume-unchanged", "--assume-unchanged", "assume-unchanged index entries are not supported"],
+/** Remove a `core` key from the repository's config file. */
+function dropConfig(dir: string, key: string) {
+  const path = join(dir, ".git/config");
+  const lines = readFileSync(path, "utf8").split("\n");
+  writeFileSync(path, lines.filter((line) => !new RegExp(`^\\s*${key}\\s*=`, "iu").test(line)).join("\n"));
+}
+
+/** Undo a case's change to a copy that may not exist, so the scratch directory can go. */
+function chmodSafely(dir: string, after: (dir: string) => void) {
+  try {
+    after(dir);
+  } catch {
+    // The copy was never made, or is already restored.
+  }
+}
+
+/** Indexes Waffle cannot read or compare as native does are refused before any write. */
+for (const [name, prepare, expected] of [
+  ["skip-worktree entries", (git: Native) => git("update-index", "--skip-worktree", "g"), "index version 3 is not supported"],
+  [
+    "assume-unchanged entries",
+    (git: Native) => git("update-index", "--assume-unchanged", "g"),
+    "assume-unchanged index entries are not supported",
+  ],
+  [
+    "a split index",
+    (git: Native, dir: string) => {
+      git("update-index", "--split-index");
+      git("status", "--short");
+      write(dir, "h", "h\n");
+      git("add", "h");
+    },
+    "index uses the link extension, which Waffle's Git does not support",
+  ],
+  [
+    "feature.manyFiles",
+    (git: Native, dir: string) => {
+      git("config", "feature.manyFiles", "true");
+      // Rewrite the index from scratch: version 4 with an all-zero checksum.
+      rmSync(join(dir, ".git/index"));
+      git("reset", "-q", "--mixed");
+    },
+    "index version 4 is not supported",
+  ],
 ] as const)
-  test(`stash push refuses an index with ${name} entries and changes nothing`, async () => {
-    const dir = mkdtempSync(join(tmpdir(), "waffle-git-stash-parity-"));
-    try {
-      const git = nativeIn(dir);
-      git("init", "-q", "-b", "main");
-      base(git, dir);
-      git("update-index", flag, "g");
-      write(dir, "f", "edited\n");
-      const before = { files: worktree(dir), index: readFileSync(join(dir, ".git/index")) };
-      const result = await captureGit((invocation) => runGit(nodeGitFilesystem, invocation), {
-        argv: ["stash", "push"],
-        cwd: dir,
-        env: environment,
-      });
-      assert.equal(result.status, 128);
-      assert.match(result.stderr, new RegExp(`^git: ${expected}`));
-      const after = { files: worktree(dir), index: readFileSync(join(dir, ".git/index")) };
-      assert.deepEqual(after, before);
-      const stash = spawnSync("git", ["rev-parse", "-q", "--verify", "refs/stash"], { cwd: dir });
-      assert.equal(stash.status, 1);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
+  for (const argv of [["stash", "push"], ["status", "--short"]])
+    test(`${argv.join(" ")} refuses an index with ${name} and changes nothing`, async () => {
+      const dir = mkdtempSync(join(tmpdir(), "waffle-git-stash-parity-"));
+      try {
+        const git = nativeIn(dir);
+        git("init", "-q", "-b", "main");
+        base(git, dir);
+        prepare(git, dir);
+        write(dir, "f", "edited\n");
+        const before = { files: worktree(dir), git: gitFiles(dir) };
+        const result = await captureGit((invocation) => runGit(nodeGitFilesystem, invocation), {
+          argv,
+          cwd: dir,
+          env: environment,
+        });
+        assert.equal(result.status, 128);
+        assert.match(result.stderr, new RegExp(`^git: ${expected}`));
+        assert.deepEqual({ files: worktree(dir), git: gitFiles(dir) }, before);
+        const stash = spawnSync("git", ["rev-parse", "-q", "--verify", "refs/stash"], { cwd: dir });
+        assert.equal(stash.status, 1);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+/** The index and every shared index file, by name and bytes. */
+function gitFiles(dir: string) {
+  return readdirSync(join(dir, ".git"))
+    .filter((name) => name === "index" || name.startsWith("sharedindex."))
+    .sort()
+    .map((name) => `${name} ${createHash("sha1").update(readFileSync(join(dir, ".git", name))).digest("hex")}`);
+}
