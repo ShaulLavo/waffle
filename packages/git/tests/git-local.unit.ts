@@ -391,9 +391,9 @@ test("stash push resets a racily dirty file it saved", async (context) => {
 });
 
 /**
- * A stash push that fails after its snapshot restored the index bytes must still leave the
- * racily dirty file dirty: the restore gave the index a newer mtime, so without the smudge,
- * status and a retried push would trust the entry's unchanged stats and miss the edit.
+ * A stash push that fails partway must leave the racily dirty file dirty: had it rewritten the
+ * index, the newer index mtime would let status and a retried push trust the entry's unchanged
+ * stats and miss the edit.
  */
 for (const [name, failing] of [
   ["the stash reflog write", (path: string) => path.endsWith("/.git/logs/refs/stash")],
@@ -437,6 +437,62 @@ for (const [name, failing] of [
     await git("stash", "pop");
     assert.equal(await fs.readFile(`${root}/foo`, "utf8"), "foo two\n");
   });
+
+/**
+ * Native `git stash push` builds its commits in a temporary index file, so `.git/index` keeps
+ * its bytes while the stash is written: another command reading it meanwhile, or a push that
+ * stops partway, never sees it emptied or rewritten. Only the reset after the save writes it.
+ */
+test("stash push -u leaves .git/index alone until the stash is saved", async (context) => {
+  const root = await fs.mkdtemp(join(tmpdir(), "waffle-git-stash-"));
+  context.after(() => fs.rm(root, { recursive: true, force: true }));
+  const index = resolve(root, ".git/index");
+  const { promises } = filesystem;
+  let watching = false;
+  let original: Uint8Array | string = "";
+  const touched: string[] = [];
+  const check = async (operation: string, path: string) => {
+    if (!watching) return;
+    if (resolve(path) === index) touched.push(`${operation} .git/index`);
+    if (resolve(path) === resolve(root, ".git/refs/stash")) watching = false;
+    if (!path.includes("/.git/objects/")) return;
+    const bytes = await promises.readFile(index).catch(() => "missing");
+    if (!Buffer.from(bytes).equals(Buffer.from(original)))
+      touched.push(`.git/index changed before writing ${path.slice(root.length + 1)}`);
+  };
+  const watched: GitFilesystem = {
+    promises: {
+      ...promises,
+      writeFile: async (path, data) => {
+        await check("write", path);
+        return promises.writeFile(path, data);
+      },
+      unlink: async (path) => {
+        await check("unlink", path);
+        return promises.unlink(path);
+      },
+    },
+  };
+  const git = commandOn(root, watched);
+  await git("init");
+  await fs.writeFile(`${root}/kept`, "one\n");
+  await fs.mkdir(`${root}/dir`);
+  await fs.writeFile(`${root}/dir/staged`, "one\n");
+  await git("add", "kept", "dir/staged");
+  await git("commit", "-m", "base");
+  await fs.writeFile(`${root}/kept`, "two\n");
+  await fs.writeFile(`${root}/dir/staged`, "two\n");
+  await git("add", "dir/staged");
+  await fs.writeFile(`${root}/untracked`, "new\n");
+  original = await promises.readFile(index);
+  watching = true;
+  await git("stash", "push", "-u");
+  assert.equal(watching, false, "the stash ref was written");
+  assert.deepEqual(touched, []);
+  assert.equal(await git("status", "--porcelain"), "");
+  await git("stash", "pop", "--index");
+  assert.equal(await git("status", "--porcelain"), "M  dir/staged\n M kept\n?? untracked\n");
+});
 
 test("a just-written index is read once per command, not once per file", async (context) => {
   const root = await fs.mkdtemp(join(tmpdir(), "waffle-git-racy-"));
