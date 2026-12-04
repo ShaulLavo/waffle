@@ -85,7 +85,9 @@ const example = "new MessageChannel()";`;
   expect(liveTransportConstructorLines(source, "packages/waffle/tests/host.ts")).toEqual([]);
 }, 60_000);
 
-// A hang cap, not a timing: it starts Node and Bun cold.
+// A hang cap, not a timing: it starts Node and Bun cold. Each runtime is killed after
+// `childLimitMs`, so both fit inside the test's cap and `finally` still removes the fixture.
+const childLimitMs = 12_000;
 test("installed bootstrap lookup runs under Node and Bun from a spaced path", async () => {
   const { mkdtemp, mkdir, rm, writeFile } = await import("node:fs/promises");
   const { tmpdir } = await import("node:os");
@@ -111,9 +113,12 @@ test("installed bootstrap lookup runs under Node and Bun from a spaced path", as
       `export function createFrameworkHost() { return { mount() {}, async run(fn) { await fn(() => {}); }, instrumentDocument() { return '<head><script>window.__waffleFrameworkConfiguration=' + ${JSON.stringify(bootstrap)}; } }; }`,
     );
     await writeFile(join(dir, "bootstrap-lookup.mjs"), bootstrapLookupScript);
-    // Asynchronous, so the test timeout can still fire if a runtime hangs.
     for (const runtime of ["node", "bun"])
-      await promisify(execFile)(runtime, ["bootstrap-lookup.mjs"], { cwd: dir });
+      await promisify(execFile)(runtime, ["bootstrap-lookup.mjs"], {
+        cwd: dir,
+        timeout: childLimitMs,
+        killSignal: "SIGKILL",
+      });
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
