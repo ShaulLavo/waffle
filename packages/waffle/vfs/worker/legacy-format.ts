@@ -109,11 +109,15 @@ function isExtentFile([name, entry]: readonly [string, ProbeEntry]): boolean {
   return entry.kind === "file" && id !== undefined && Number(id) <= MAX_DISKFS_EXTENT;
 }
 
-/** Whether `volume` holds an extent file. Every read of the listing races `signal`. */
+/**
+ * Whether `volume` holds an extent file. The signal is checked before each read of the listing,
+ * so a cancelled probe starts no further read, and a read already in flight races it.
+ */
 async function hasExtentFile(volume: ProbeDirectory, signal?: AbortSignal): Promise<boolean> {
   const entries = volume.entries()[Symbol.asyncIterator]();
   try {
     for (;;) {
+      if (signal?.aborted) throw abortError(signal);
       const next = await raceAbort(entries.next(), signal);
       if (next.done) return false;
       if (isExtentFile(next.value)) return true;

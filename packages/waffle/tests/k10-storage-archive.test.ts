@@ -405,11 +405,11 @@ describe("K10 legacy fs/ storage is refused with UNSUPPORTED_FORMAT, never migra
 
   test("cancelling the probe while it lists the volume rejects at once", async () => {
     const { root, volume } = metaLessVolume();
-    let pulled = false;
+    const { promise: pulled, resolve: pull } = Promise.withResolvers<"pulled">();
     volume.entries = () => ({
       [Symbol.asyncIterator]: () => ({
         next: () => {
-          pulled = true;
+          pull("pulled");
           return new Promise<never>(() => {});
         },
       }),
@@ -417,9 +417,34 @@ describe("K10 legacy fs/ storage is refused with UNSUPPORTED_FORMAT, never migra
     const controller = new AbortController();
     const reason = new Error("mount cancelled");
     const probe = rejection(rejectLegacyOpfsWorkspace("ws", root, controller.signal));
-    while (!pulled) await Promise.resolve();
+    // A probe that settles without reading the listing fails here instead of hanging.
+    expect(await Promise.race([pulled, probe.then(() => "settled")])).toBe("pulled");
     controller.abort(reason);
     expect(await probe).toBe(reason);
+  });
+
+  test("a probe cancelled between listing reads starts no further read", async () => {
+    const { root, volume } = metaLessVolume();
+    const controller = new AbortController();
+    const reason = new Error("mount cancelled");
+    // The scan reads the entry's kind after its read resolves and before it asks for the next.
+    const entry: ProbeEntry = {
+      get kind(): ProbeEntry["kind"] {
+        controller.abort(reason);
+        return "file";
+      },
+    };
+    let pulls = 0;
+    volume.entries = () => ({
+      [Symbol.asyncIterator]: () => ({
+        next: async () => {
+          pulls++;
+          return { value: ["notes", entry] as const, done: false };
+        },
+      }),
+    });
+    expect(await rejection(rejectLegacyOpfsWorkspace("ws", root, controller.signal))).toBe(reason);
+    expect(pulls).toBe(1);
   });
 
   test("a legacy IndexedDB workspace is refused without upgrading or creating databases", async () => {
