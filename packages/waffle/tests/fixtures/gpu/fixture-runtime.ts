@@ -5,6 +5,10 @@ import { bytes, declareSharedMemoryPlatform } from "../../../memory/index.js";
 import type { DescriptorTable } from "../../../core/descriptors.js";
 import { RIGHTS_ALL } from "../../../core/rights.js";
 import { PipeController } from "../../../proc/pipes.js";
+import { ownerWorker } from "../../owner-page-helpers.js";
+
+/** Captured before any page swaps `globalThis.Worker`, so its Worker counts skip the owner. */
+const processOwner = ownerWorker(globalThis.Worker, "/process-owner-worker.js");
 
 export function createGpuFixtureRuntime(
   grant: () => GraphicsGrant | undefined,
@@ -16,7 +20,7 @@ export function createGpuFixtureRuntime(
       budgetBytes: bytes(3 * 1024 ** 3),
       counts: { fixedBuffer: true, sharedMemory: true, privateMemory: false },
     }),
-    workers: { fs: "/fs-worker.js" },
+    workers: { fs: "/fs-worker.js", processOwner },
     filesystem: { storage: "memory" },
     processHost: (options) => new BrowserProcessBroker({ ...options, onError }),
   });

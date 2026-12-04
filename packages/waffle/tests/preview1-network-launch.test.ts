@@ -1,10 +1,5 @@
 import { connectTestVfsIdentity, createTestVfsIdentity } from "./vfs-test-fs.js";
-import {
-  createProcessVfsIdentity,
-  reapVfsIdentity,
-  revokeVfsIdentity,
-  waitForVfsQuiescence,
-} from "../vfs/runtime-bridge.js";
+import { reapVfsIdentity, revokeVfsIdentity, waitForVfsQuiescence } from "../vfs/runtime-bridge.js";
 import { expect, test } from "bun:test";
 import { Worker as NodeWorker } from "node:worker_threads";
 import { BrowserProcessBroker } from "../browser/process-broker.js";
@@ -18,11 +13,8 @@ import { SharedMemoryLedger, declareSharedMemoryPlatform, bytes } from "../memor
 import { ProcessIdentityAllocator } from "../proc/identity.js";
 import { ExecutableRegistry } from "../proc/registry.js";
 import { ProcessTable } from "../proc/table.js";
-import {
-  createWorkerProcessTransport,
-  WorkerProcessClient,
-  type WorkerProcessMessage,
-} from "../proc/worker-client.js";
+import { createWorkerProcessTransport, WorkerProcessClient } from "../proc/worker-client.js";
+import { inProcessOwner, spawnableFilesystem } from "./owner-page-helpers.js";
 import type { RuntimeWorkerRequest, RuntimeWorkerMessage } from "../browser/worker.js";
 import { nodeWorkerTransfers } from "./fixtures/node-worker-transfers.js";
 import { socketModule, scriptedSocket } from "./preview1-socket-support.js";
@@ -122,7 +114,9 @@ for (const failure of [false, "post", "link", "host-call", "budget"] as const)
       table,
       registry,
       onError: (error) => diagnostics.push(error),
-      filesystem: {
+      // The owner stays out of the swapped Worker constructor's counts.
+      processOwnerWorker: inProcessOwner().source,
+      filesystem: spawnableFilesystem({
         connect(identity) {
           const lane = connectTestVfsIdentity(identity);
           lanes.push(lane);
@@ -131,7 +125,7 @@ for (const failure of [false, "post", "link", "host-call", "budget"] as const)
         revoke: revokeVfsIdentity,
         reap: reapVfsIdentity,
         quiesce: waitForVfsQuiescence,
-      },
+      }),
       launch: (context) =>
         broker.launchWorker(context, {
           worker: "generic",
@@ -160,25 +154,25 @@ for (const failure of [false, "post", "link", "host-call", "budget"] as const)
       RIGHTS_ALL,
       0n,
     );
-    const notices: WorkerProcessMessage[] = [];
     const unavailable = (): never => {
       throw Error("fixture has no descriptor transfers");
     };
-    const parent = new WorkerProcessClient({
-      transport: root,
+    const codec = createRuntimeTerminalCodec({
       descriptors,
-      codec: createRuntimeTerminalCodec({
-        descriptors,
-        fallback: { export: unavailable, import: unavailable, discard: unavailable },
-      }),
-      prepareSpawn: () => ({ data: { filesystem: createProcessVfsIdentity(rootFilesystem) } }),
-      postMessage: (message) => notices.push(message),
+      fallback: { export: unavailable, import: unavailable, discard: unavailable },
     });
     globalThis.Worker = EmbeddingWorker as unknown as typeof Worker;
     try {
       await broker.adoptRuntimeRoot(root, { memory: [], output: (_fd, data) => output.push(data) });
+      const parent = new WorkerProcessClient({
+        transport: root,
+        descriptors,
+        codec,
+        processOwner: broker.processOwner(root.pid),
+        postMessage() {},
+      });
       const service = await broker.ready();
-      const pid = parent.spawn(parent.pid, {
+      const pid = await parent.spawnAsync(parent.pid, {
         executable: "socket",
         argv: [],
         env: {},
@@ -186,7 +180,7 @@ for (const failure of [false, "post", "link", "host-call", "budget"] as const)
         job: -1,
         fds: [{ parent: 1, child: 1 }],
       });
-      for (const message of notices) await broker.runtimeMessage(message, root.pid);
+      await broker.admitted(pid);
       await service.start(pid);
       const result = await service.waitForExit(root.pid, pid);
       expect(result).toMatchObject(

@@ -413,6 +413,9 @@ async function main() {
     routes["/fs-worker.js"] = await browserBundle(
       fileURLToPath(new URL("../browser/fs-worker.ts", import.meta.url)),
     );
+    routes["/process-owner-worker.js"] = await browserBundle(
+      fileURLToPath(new URL("../browser/process-owner-worker.ts", import.meta.url)),
+    );
     routes["/triangle.wasm"] = new Blob([verifiedGpuFixture(resolve(fixture, ".."))], {
       type: "application/wasm",
     });

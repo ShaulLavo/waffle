@@ -17,6 +17,7 @@ export async function asyncRoutes(wasm: Uint8Array<ArrayBuffer>, signal?: AbortS
     ["/gpu-guest.js", "./fixtures/gpu/integration-guest.ts"],
     ["/gpu/service-worker.ts", "./fixtures/gpu/integration-service-worker.ts"],
     ["/fs-worker.js", "../browser/fs-worker.ts"],
+    ["/process-owner-worker.js", "../browser/process-owner-worker.ts"],
     ["/gpu-async-operations.js", "./page-runner/gpu-async-operations.ts"],
   ]) {
     signal?.throwIfAborted();

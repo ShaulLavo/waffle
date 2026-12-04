@@ -38,7 +38,7 @@ async function until<T>(read: () => T | undefined, label: string): Promise<T> {
 /** @browserEntry Runs one normal, one held and one failed worker start and reports their states. */
 export async function processStarts(): Promise<ProcessStartReport> {
   const runtime = createRuntime({
-    workers: { fs: "/fs-worker.js" },
+    workers: { fs: "/fs-worker.js", processOwner: "/process-owner-worker.js" },
     filesystem: { storage: "memory" },
   });
   const memories = new Map<number, WebAssembly.Memory>();
@@ -73,7 +73,7 @@ export async function processStarts(): Promise<ProcessStartReport> {
   const module = await WebAssembly.compile(source);
   for (const adapter of ["normal", "held", "missing"])
     runtime.registerProgram(`/${adapter}`, { adapter, module, cooperative: true });
-  const { root, client: initialClient, descriptors, notices } = pageRootClient(runtime);
+  const { root, connect, descriptors, notices } = pageRootClient(runtime);
   const service = await runtime.processes();
   const flush = async () => {
     while (notices.length) await service.runtimeMessage(notices.shift()!, root.pid);
@@ -89,6 +89,7 @@ export async function processStarts(): Promise<ProcessStartReport> {
     for (const adapter of ["normal", "held", "missing"])
       await runtime.filesystem.writeFile(`/${adapter}`, source);
     await service.adoptRuntimeRoot(root, { memory: [] });
+    const initialClient = connect(service);
     const pipes = new WorkerPipeHost({
       transport: root,
       postMessage: initialClient.options.postMessage,
@@ -111,15 +112,10 @@ export async function processStarts(): Promise<ProcessStartReport> {
     const client = new WorkerProcessClient({
       ...initialClient.options,
       codec: createRuntimeTerminalCodec({ descriptors, fallback: pipes.codec() }),
-      prepareSpawn: (pid) => {
-        const filesystem = runtime.filesystem.createIdentity();
-        pipes.registry.registerProcess(pid);
-        return { data: { filesystem }, cancel: () => pipes.registry.collectProcess(pid) };
-      },
     });
     const supervisor = await service.ready();
     const spawn = async (executable: string) => {
-      const pid = client.spawn(root.pid, {
+      const pid = await client.spawnAsync(root.pid, {
         executable,
         argv: [executable],
         env: {},
@@ -134,6 +130,7 @@ export async function processStarts(): Promise<ProcessStartReport> {
             : [],
       });
       await flush();
+      await service.admitted(pid);
       await supervisor.start(pid);
       return pid;
     };

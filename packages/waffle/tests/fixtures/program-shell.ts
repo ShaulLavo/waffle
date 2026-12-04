@@ -41,13 +41,17 @@ export async function createProgramShell(runtime: Runtime, tables: DescriptorTab
   descriptors.openAt(1, terminal, 64n, 0n);
   descriptors.inherit(2, descriptors.get(1)!);
   const codec = createRuntimeTerminalCodec({ descriptors, fallback: createWorkerPipeCodec() });
-  const client = new WorkerProcessClient({
-    transport,
-    descriptors,
-    codec,
-    prepareSpawn: () => ({ data: { filesystem: runtime.filesystem.createIdentity() } }),
-    postMessage: (message) => notices.push(message),
-  });
+  // Built at the first spawn: registering the root's owner image starts the owner Worker,
+  // and metadata-only queries must start none.
+  let ownerClient: WorkerProcessClient | undefined;
+  const client = () =>
+    (ownerClient ??= new WorkerProcessClient({
+      transport,
+      descriptors,
+      codec,
+      processOwner: service.processOwner(transport.pid),
+      postMessage: (message) => notices.push(message),
+    }));
   const supervisor: RuntimeSupervisor = await service.ready();
   const pid = transport.pid;
   return {
@@ -67,14 +71,22 @@ export async function createProgramShell(runtime: Runtime, tables: DescriptorTab
         { parent: 2, child: 2 },
       ],
     ) {
-      const child = client.spawn(pid, { executable, argv, env, cwd: "/", job: -1, fds });
+      const child = await client().spawnAsync(pid, {
+        executable,
+        argv,
+        env,
+        cwd: "/",
+        job: -1,
+        fds,
+      });
       while (notices.length) await service.runtimeMessage(notices.shift()!, pid);
+      await service.admitted(child);
       await supervisor.start(child);
       return {
         pid: child,
         kill: () => service.kill(child, 9),
         exit: supervisor.waitForExit(pid, child).then(async (exit) => {
-          client.wait(pid, child);
+          client().wait(pid, child);
           while (notices.length) await service.runtimeMessage(notices.shift()!, pid);
           return exit;
         }),

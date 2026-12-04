@@ -1,5 +1,6 @@
 import { createRuntime, type RuntimeSupervisor } from "../runtime.js";
 import { pageRootClient } from "./fixtures/page-root-client.js";
+import type { WorkerProcessClient } from "../proc/worker-client.js";
 
 export interface FastExitOptions {
   readonly runs: number;
@@ -25,27 +26,37 @@ interface FastExitReport {
  */
 export async function fastExits(options: FastExitOptions): Promise<FastExitReport> {
   const runtime = createRuntime({
-    workers: { fs: "/fs-worker.js", notification: "/notification-worker.js" },
+    workers: {
+      fs: "/fs-worker.js",
+      notification: "/notification-worker.js",
+      processOwner: "/process-owner-worker.js",
+    },
     filesystem: { storage: "memory" },
   });
-  runtime.registerAdapter("fast-exit", (context, service) =>
-    service.launchWorker(context, {
+  let supervisor: RuntimeSupervisor | undefined;
+  runtime.registerAdapter("fast-exit", (context, service) => {
+    const handle = service.launchWorker(context, {
       worker: "/worker.js",
       request: { module: context.module, args: context.request.argv, env: {} },
-    }),
-  );
+    });
+    // The page starts a child when it receives the owner's launch payload, so the signal goes
+    // out as the Worker is created, before it can handle its bootstrap.
+    if (options.signal) void supervisor?.kill(context.pid, options.signal);
+    return handle;
+  });
   const source = exitModule();
   const module = await WebAssembly.compile(source);
   runtime.registerProgram("/exit", { adapter: "fast-exit", module, cooperative: true });
-  const { root, client, descriptors, notices } = pageRootClient(runtime);
+  const { root, connect, descriptors, notices } = pageRootClient(runtime);
+  let client!: WorkerProcessClient;
   const service = await runtime.processes();
   const flush = async () => {
     while (notices.length) await service.runtimeMessage(notices.shift()!, root.pid);
   };
   const codes: Record<string, number> = {};
   const one = async (supervisor: RuntimeSupervisor, pid: number) => {
+    await service.admitted(pid);
     await supervisor.start(pid);
-    if (options.signal) void supervisor.kill(pid, options.signal);
     const result = await supervisor.waitForExit(root.pid, pid);
     codes[result.code] = (codes[result.code] ?? 0) + 1;
     client.wait(root.pid, pid);
@@ -60,21 +71,24 @@ export async function fastExits(options: FastExitOptions): Promise<FastExitRepor
   try {
     await runtime.filesystem.writeFile("/exit", source);
     await service.adoptRuntimeRoot(root, { memory: [] });
-    const supervisor = await service.ready();
+    client = connect(service);
+    supervisor = await service.ready();
     for (let done = 0; done < options.runs; done += options.concurrency) {
       const batch = Math.min(options.concurrency, options.runs - done);
-      const pids = Array.from({ length: batch }, () =>
-        client.spawn(root.pid, {
-          executable: "/exit",
-          argv: ["exit"],
-          env: {},
-          cwd: "/",
-          job: -1,
-          fds: [],
-        }),
+      const pids = await Promise.all(
+        Array.from({ length: batch }, () =>
+          client.spawnAsync(root.pid, {
+            executable: "/exit",
+            argv: ["exit"],
+            env: {},
+            cwd: "/",
+            job: -1,
+            fds: [],
+          }),
+        ),
       );
       await flush();
-      await Promise.all(pids.map((pid) => one(supervisor, pid)));
+      await Promise.all(pids.map((pid) => one(supervisor!, pid)));
       await flush();
     }
   } finally {

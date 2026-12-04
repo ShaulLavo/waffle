@@ -72,15 +72,15 @@ export async function open() {
   const rootPid = transport.pid;
   transport.data = { filesystem: runtime.filesystem.createIdentity() };
   const notices: WorkerProcessMessage[] = [];
+  const service = await runtime.processes();
+  await service.adoptRuntimeRoot(transport, { memory: [], stop: () => descriptors.dispose() });
   const client = new WorkerProcessClient({
     transport,
     descriptors,
     codec: createWorkerPipeCodec(),
     postMessage: (message) => notices.push(message),
-    prepareSpawn: () => ({ data: { filesystem: runtime.filesystem.createIdentity() } }),
+    processOwner: service.processOwner(rootPid),
   });
-  const service = await runtime.processes();
-  await service.adoptRuntimeRoot(transport, { memory: [], stop: () => descriptors.dispose() });
   const supervisor = await service.ready();
 
   async function launch(name: string, mode = "resize") {
@@ -90,7 +90,7 @@ export async function open() {
     const ownedGrant =
       name === "peer" ? undefined : display.grant({ surfaces: [surface], gpu: false });
     grant = ownedGrant;
-    const pid = client.spawn(rootPid, {
+    const pid = await client.spawnAsync(rootPid, {
       executable: `/bin/${name}`,
       argv: [name, String(surface.id), mode],
       env: {},
@@ -104,7 +104,7 @@ export async function open() {
     });
     while (notices.length) await service.runtimeMessage(notices.shift()!, rootPid);
     const index = guests.length;
-    await supervisor.start(pid);
+    await service.admitted(pid);
     if (guests.length !== index + 1) throw new Error(`Missing fixture worker for ${name}`);
     const worker = guests[index]!;
     let text = "";
