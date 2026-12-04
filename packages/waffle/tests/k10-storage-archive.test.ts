@@ -16,6 +16,8 @@ import {
   type ArchiveMetadata,
 } from "../vfs/archive/format.js";
 import { Sha256Hasher } from "../vfs/diskfs/crc32.js";
+import { CorruptDiskError } from "../vfs/diskfs/format.js";
+import { Errno } from "../vfs/errno.js";
 import {
   legacyOpfsDirectoryName,
   rejectLegacyIndexedDbWorkspace,
@@ -23,6 +25,7 @@ import {
   type ProbeDatabaseFactory,
   type ProbeDirectory,
 } from "../vfs/worker/legacy-format.js";
+import { formatErrorResponse } from "../vfs/worker/page-replies.js";
 import { UnsupportedFormatError } from "../vfs/worker/protocol.js";
 import { memoryWorkspaces } from "./fixtures/workspace-memory.js";
 
@@ -41,6 +44,24 @@ function expectUnsupported(error: unknown): void {
   expect(error).toBeInstanceOf(UnsupportedFormatError);
   expect((error as UnsupportedFormatError).code).toBe("UNSUPPORTED_FORMAT");
 }
+
+test("worker replies distinguish unsupported disk formats from corrupt disks", () => {
+  const unsupported = new CorruptDiskError("UNSUPPORTED_FORMAT", "Unsupported diskfs version");
+  expect(formatErrorResponse(1, unsupported)).toEqual({
+    id: 1,
+    ok: false,
+    code: "UNSUPPORTED_FORMAT",
+    message: unsupported.message,
+  });
+
+  const corrupt = new CorruptDiskError("CORRUPT_DISK", "Invalid superblock");
+  expect(formatErrorResponse(2, corrupt)).toEqual({
+    id: 2,
+    ok: false,
+    errno: Errno.EIO,
+    message: corrupt.message,
+  });
+});
 
 /* ---- Read-only fakes of the browser storage the legacy probe inspects. ---- */
 

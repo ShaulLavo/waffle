@@ -1,6 +1,17 @@
 import { SharedFilesystem } from "../browser/shared-fs.js";
+import type { ExtentDisk } from "../vfs/diskfs/disk.js";
+import {
+  EXTENT_SIZE,
+  FORMAT_MAJOR_V1,
+  LifecycleState,
+  SUPERBLOCK_HEADER_LENGTH,
+  encodeSuperblockSlot,
+} from "../vfs/diskfs/format.js";
+import { IndexedDbExtentDisk } from "../vfs/diskfs/idb-disk.js";
+import { OpfsExtentDisk } from "../vfs/diskfs/opfs-disk.js";
 import { workspaceDatabaseName } from "../vfs/diskfs/workspace-database.js";
 import { VfsError } from "../vfs/runtime-bridge.js";
+import { BLOCK_SIZE } from "../vfs/types.js";
 import {
   opfsVolumeDirectory,
   removeOpfsDirectoryEntry,
@@ -23,7 +34,11 @@ interface WorkspaceCase {
   readonly workspaces: number;
   /** Backends the case applies to; every backend when absent. */
   readonly backends?: readonly Backend[];
-  run(open: OpenWorkspace, physicalBytes: (index: number) => Promise<number>): Promise<void>;
+  run(
+    open: OpenWorkspace,
+    physicalBytes: (index: number) => Promise<number>,
+    fixture: (index: number) => WorkspaceFixture,
+  ): Promise<void>;
 }
 
 /**
@@ -70,7 +85,56 @@ function workspaceStorage(
   return { workspace, entry: { kind: "opfs-directory", name: workspace } };
 }
 
-const BLOCK_BYTES = 4096;
+interface WorkspaceFixture {
+  readonly backend: Backend;
+  readonly workspace: string;
+  readonly filesystemWorkerURL: string | URL;
+}
+
+const FUTURE_FORMAT = FORMAT_MAJOR_V1 + 1;
+
+async function publishFutureSuperblock(disk: ExtentDisk): Promise<void> {
+  try {
+    const slot = encodeSuperblockSlot({
+      majorVersion: FUTURE_FORMAT,
+      headerLength: SUPERBLOCK_HEADER_LENGTH,
+      uuid: crypto.getRandomValues(new Uint8Array(16)),
+      commitSequence: 1n,
+      rootRef: { pbn: 1n, incarnation: 1n, crc: 0 },
+      blockSize: BLOCK_SIZE,
+      extentSize: EXTENT_SIZE,
+      compatFeatures: 0,
+      highWaterMark: 2n,
+      roCompatFeatures: 0,
+      incompatFeatures: 0,
+      lifecycle: LifecycleState.ACTIVE,
+    });
+    await disk.publishRoot(0n, 0, slot);
+  } finally {
+    await disk.close();
+  }
+}
+
+async function seedUnsupportedDisk(fixture: WorkspaceFixture): Promise<void> {
+  const { backend, workspace, filesystemWorkerURL } = fixture;
+  if (backend === "indexeddb") {
+    await publishFutureSuperblock(await IndexedDbExtentDisk.open({ workspaceId: workspace }));
+    return;
+  }
+  const url = new URL(filesystemWorkerURL, location.href);
+  url.hash = "#opfs-io";
+  const worker = new Worker(url, { type: "module" });
+  const { port1, port2 } = new MessageChannel();
+  try {
+    worker.postMessage({ type: "attach-port", port: port2 }, [port2]);
+    const disk = await OpfsExtentDisk.open({ port: port1, dirName: workspace, incarnation: 1 });
+    await publishFutureSuperblock(disk);
+  } finally {
+    port1.close();
+    port2.close();
+    worker.terminate();
+  }
+}
 
 function idbRequest<T>(request: IDBRequest<T>): Promise<T> {
   return new Promise<T>((resolve, reject) => {
@@ -87,7 +151,7 @@ async function physicalBytes(backend: Backend, workspace: string): Promise<numbe
     try {
       const store = db.transaction("disk", "readonly").objectStore("disk");
       const blocks = await idbRequest(store.count(IDBKeyRange.bound(["block"], ["block", []])));
-      return blocks * BLOCK_BYTES;
+      return blocks * BLOCK_SIZE;
     } finally {
       db.close();
     }
@@ -275,6 +339,39 @@ const workspaceCases: readonly WorkspaceCase[] = [
     },
   },
   {
+    label: "reports UNSUPPORTED_FORMAT when opening a future diskfs format",
+    workspaces: 1,
+    async run(_open, _measure, fixture) {
+      const disk = fixture(0);
+      await seedUnsupportedDisk(disk);
+      const { createRuntime } = await import("../runtime.js");
+      const runtime = createRuntime({
+        filesystem: { storage: disk.backend, name: disk.workspace },
+        workers: { fs: disk.filesystemWorkerURL },
+      });
+      let startupError: unknown;
+      try {
+        startupError = await runtime.filesystem.ready().then(
+          () => undefined,
+          (error: unknown) => error,
+        );
+        check(
+          startupError instanceof VfsError && startupError.code === "UNSUPPORTED_FORMAT",
+          `Expected VfsError UNSUPPORTED_FORMAT, got ${String(startupError)}`,
+        );
+        check(
+          startupError.message === `Unsupported diskfs major version: ${FUTURE_FORMAT}`,
+          `Wrong unsupported-format reason: ${startupError.message}`,
+        );
+      } finally {
+        // Disposal reports the startup error that prevented the filesystem drain.
+        await runtime.dispose().catch((error: unknown) => {
+          if (startupError === undefined || error !== startupError) throw error;
+        });
+      }
+    },
+  },
+  {
     label: "independent workspaces never observe each other's files",
     workspaces: 2,
     async run(open) {
@@ -453,8 +550,13 @@ function backendCases(
         return filesystem;
       };
       const measure = (index: number) => physicalBytes(backend, workspace(index));
+      const fixture = (index: number): WorkspaceFixture => ({
+        backend,
+        workspace: workspace(index),
+        filesystemWorkerURL,
+      });
       await withStorageCleanup(
-        () => run(open, measure),
+        () => run(open, measure, fixture),
         async () => {
           for (const filesystem of opened) await filesystem.dispose().catch(() => {});
           for (const url of workerURLs) URL.revokeObjectURL(url);
