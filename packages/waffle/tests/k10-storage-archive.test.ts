@@ -18,7 +18,7 @@ import {
 import { Sha256Hasher } from "../vfs/diskfs/crc32.js";
 import { CorruptDiskError } from "../vfs/diskfs/format.js";
 import { decodeEpochControl, nextOwnerEpoch } from "../vfs/diskfs/idb-disk.js";
-import { Errno } from "../vfs/errno.js";
+import { Errno, VfsErrnoError } from "../vfs/errno.js";
 import {
   legacyOpfsDirectoryName,
   rejectLegacyIndexedDbWorkspace,
@@ -305,6 +305,32 @@ describe("K10 legacy fs/ storage is refused with UNSUPPORTED_FORMAT, never migra
     const stray = new FakeDirectory();
     stray.directory(legacyOpfsDirectoryName("ws")).directory("data");
     await rejectLegacyOpfsWorkspace("ws", stray);
+  });
+
+  test("an OPFS entry of the wrong kind is an I/O error, never an absent volume", async () => {
+    const expectEio = (error: unknown, message: string) => {
+      expect(error).toBeInstanceOf(VfsErrnoError);
+      expect((error as VfsErrnoError).errno).toBe(Errno.EIO);
+      expect((error as Error).message).toBe(message);
+    };
+    // A volume whose `meta` lease became a directory keeps its extents beside a legacy layout.
+    const root = new FakeDirectory();
+    seedLegacyOpfs(root, "ws");
+    const volume = root.directory("waffle-disks").directory("ws");
+    volume.directory("meta");
+    volume.file("extent-0", "blocks");
+    const before = root.snapshot();
+    const meta = await rejection(rejectLegacyOpfsWorkspace("ws", root));
+    expectEio(meta, 'OPFS entry "meta" is not a file');
+    expect(root.snapshot()).toEqual(before);
+    // The same holds for the directories on the way to it.
+    const disks = new FakeDirectory();
+    seedLegacyOpfs(disks, "ws");
+    disks.file("waffle-disks", "");
+    expectEio(
+      await rejection(rejectLegacyOpfsWorkspace("ws", disks)),
+      'OPFS entry "waffle-disks" is not a directory',
+    );
   });
 
   test("a legacy IndexedDB workspace is refused without upgrading or creating databases", async () => {
