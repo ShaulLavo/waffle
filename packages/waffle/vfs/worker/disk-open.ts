@@ -32,7 +32,7 @@ interface DiskTarget {
  * only while the row is published: `workspaces.create` alone formats one. A removed or unknown
  * catalog id fails ENOENT. Only a named root volume outside the catalog is formatted on mount.
  */
-export async function diskTarget(
+async function diskTarget(
   workspace: string,
   spec: KernelWorkerMountConfig,
 ): Promise<DiskTarget> {
@@ -77,7 +77,7 @@ export async function lockEligibleDisk(
  * "error"` with a reload grace waits that long for a reloading page's owner to let go, then fails
  * busy. Scoped strictly to lock acquisition so post-lock storage errors are never `EBUSY`.
  */
-export async function lockWorkspaceDisk(
+async function lockWorkspaceDisk(
   workspace: string,
   config: KernelWorkerInitConfig,
   cancelled: AbortSignal,
