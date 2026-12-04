@@ -26,6 +26,11 @@ function storageCases(listed: TestList) {
     listed[backend].map((label) => ({ backend, label })),
   );
 }
+/**
+ * WebKit writes its process and memory-pressure release log to stderr, which each case keeps:
+ * a WebContent process WebKit terminates, for exceeding its memory limit for one, says why there.
+ */
+const webkitReleaseLog = { WEBKIT_DEBUG: "Process,MemoryPressure", WEBKIT_DEBUG_OUTPUT: "stderr" };
 let lifecycle: BrowserRunnerLifecycle;
 let origin = "",
   activeDiagnostics: NavigationDiagnostics | undefined,
@@ -41,7 +46,7 @@ async function inWorker<T>(
   try {
     if (persistent) {
       profile = await lifecycle.directory(lifecycle.scratch, "webkit-storage-profile-");
-      context = await lifecycle.persistent("webkit", profile);
+      context = await lifecycle.persistent("webkit", profile, undefined, webkitReleaseLog);
     } else context = await browser.newContext();
     const page = await context.newPage();
     const caseName =
