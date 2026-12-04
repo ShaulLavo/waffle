@@ -3,6 +3,7 @@ import { FileSystem } from "isomorphic-git/models";
 import {
   arity,
   clean,
+  dryCheckout,
   exists,
   GitFailure,
   identity,
@@ -110,6 +111,8 @@ async function push(context: GitContext, parsed: ReturnType<typeof options>) {
     : `WIP on ${branch}: ${head.slice(0, 7)} ${subject}`;
   // The snapshot rewrites or removes `.git/index` behind upstream's back, and upstream's index
   // cache treats a removed index as unchanged, so it runs on a cache of its own.
+  // The final forced checkout lists what it restores; read it before the snapshot writes.
+  await dryCheckout(context, { ref: head, noUpdateHead: true, force: true });
   const oid = await snapshot({ ...context, cache: {} }, head, tracked, untracked, label);
   await saveEntry(context, oid, label);
   await git.checkout({ ...context, ref: head, noUpdateHead: true, force: true });
@@ -191,6 +194,7 @@ async function apply(context: GitContext, oid: string, restoreIndex: boolean) {
   const [base, index, untracked] = commit.parent;
   if (!base || !index || commit.parent.length > 3) throw new GitFailure("invalid stash commit");
   await requireUtf8Names(context, [oid].concat(commit.parent));
+  const conflict = await dryCheckout(context, { ref: oid, noUpdateHead: true });
   await clean(context);
   if ((await git.resolveRef({ ...context, ref: "HEAD" })) !== base)
     throw new GitFailure("stash apply currently requires its original HEAD", 1);
@@ -199,7 +203,7 @@ async function apply(context: GitContext, oid: string, restoreIndex: boolean) {
     if (await exists(context.fs, `${context.dir}/${path}`))
       throw new GitFailure(`untracked file '${path}' would be overwritten`, 1);
   }
-  await git.checkout({ ...context, ref: oid, noUpdateHead: true, dryRun: true });
+  if (conflict) throw conflict;
   await git.checkout({ ...context, ref: oid, noUpdateHead: true });
   const ref = restoreIndex ? index : base;
   const paths = new Set(

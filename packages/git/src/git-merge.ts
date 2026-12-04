@@ -2,6 +2,7 @@ import * as git from "isomorphic-git";
 import {
   arity,
   clean,
+  dryCheckout,
   exists,
   GitFailure,
   identity,
@@ -42,7 +43,11 @@ export async function gitMerge(context: GitContext, args: readonly string[]) {
   const head = await git.resolveRef({ ...context, ref: ours });
   const bases: string[] = await git.findMergeBase({ ...context, oids: [head, target.commit] });
   await requireUtf8Names(context, [target.commit].concat(bases));
+  // The dry run reads what the merge will install, before `clean` refreshes the index; its
+  // conflict means an untracked file would be overwritten.
+  const conflict = await dryCheckout(context, { ref: target.commit, noUpdateHead: true });
   await clean(context);
+  if (conflict) throw conflict;
   const author = await identity(context, "AUTHOR");
   const committer = await identity(context, "COMMITTER");
   const message = parsed.named.get("-m") ?? parsed.named.get("--message");
@@ -56,8 +61,6 @@ export async function gitMerge(context: GitContext, args: readonly string[]) {
     fastForwardOnly: parsed.flags.has("--ff-only"),
     message,
   };
-  // The checkout preflight prevents an untracked file from being overwritten.
-  await git.checkout({ ...context, ref: target.commit, dryRun: true, noUpdateHead: true });
   try {
     await git.merge({ ...merge, abortOnConflict: false });
     await git.checkout({ ...context, ref: ours });

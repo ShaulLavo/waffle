@@ -7,10 +7,14 @@ const strict = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 /**
  * Node and Bun decode directory entries lossily, so a raw byte would reach Git as U+FFFD and
- * stage the file under another name, or stage a real U+FFFD file in its place. Read the names
- * as bytes and refuse one that is not valid UTF-8, as the Waffle filesystem adapter does.
+ * stage the file under another name, or stage a real U+FFFD file in its place. On POSIX, where
+ * names are bytes, read them as bytes and refuse one that is not valid UTF-8, as the Waffle
+ * filesystem adapter does. Windows names are UTF-16, which libuv returns as WTF-8; an unpaired
+ * surrogate is not a raw byte, so Windows keeps the plain listing.
  */
-async function readdir(path: string) {
+const readdir = process.platform === "win32" ? fs.readdir : readdirBytes;
+
+async function readdirBytes(path: string) {
   const base = path.endsWith("/") ? path : `${path}/`;
   return Array.from(await fs.readdir(path, { encoding: "buffer" }), (name) => {
     try {
@@ -49,7 +53,7 @@ export const nodeGitFilesystem: GitFilesystem = {
     },
     writeFile: fs.writeFile,
     unlink: fs.unlink,
-    readdir,
+    readdir: (path) => readdir(path),
     async mkdir(path) {
       await fs.mkdir(path);
     },

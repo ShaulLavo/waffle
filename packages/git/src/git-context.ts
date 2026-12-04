@@ -154,6 +154,25 @@ function timezoneOffset(sign: string, hours: number, minutes: number): number {
   return Object.is(offset, -0) ? 0 : offset;
 }
 
+/**
+ * Run upstream's dry run of a checkout before the command's first write. It reads every
+ * directory and object the real checkout will, so a name that is not valid UTF-8 is refused
+ * while nothing has changed; `clean` would otherwise refresh the index first. A conflict is
+ * returned, not thrown, so the caller reports it in its usual order.
+ */
+export async function dryCheckout(
+  context: GitContext,
+  options: Omit<Parameters<typeof git.checkout>[0], keyof GitContext | "dryRun">,
+) {
+  try {
+    await git.checkout({ ...context, ...options, dryRun: true });
+    return undefined;
+  } catch (error) {
+    if (error instanceof git.Errors.CheckoutConflictError) return error;
+    throw error;
+  }
+}
+
 export async function clean(context: GitContext) {
   if ((await conflictStatus(context)).size) throw new GitFailure("unresolved merge conflicts", 1);
   const rows = await git.statusMatrix(context);

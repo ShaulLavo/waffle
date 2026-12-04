@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import {
-  lstatSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
+  renameSync,
   rmSync,
+  statSync,
+  symlinkSync,
   utimesSync,
   writeFileSync,
 } from "node:fs";
@@ -632,7 +634,7 @@ test("a native branch with a literal U+FFFD, a leading BOM and plain names check
 function hostSnapshot(directory: Buffer, result = new Map<string, string>()) {
   for (const name of readdirSync(directory, { encoding: "buffer" })) {
     const path = Buffer.concat([directory, Buffer.from("/"), name]);
-    if (lstatSync(path).isDirectory()) hostSnapshot(path, result);
+    if (statSync(path).isDirectory()) hostSnapshot(path, result);
     else result.set(path.toString("hex"), readFileSync(path).toString("hex"));
   }
   return result;
@@ -709,4 +711,139 @@ test("the host CLI stages literal U+FFFD and BOM names under their own bytes", a
     assert.equal(native(["status", "--porcelain"]).toString(), "");
     native(["fsck", "--strict"]);
   });
+});
+
+/** Build a native fixture, then require each command, through both host runners, to refuse
+ * the raw name with exit 128 and leave every byte of the repository, `.git` included, as is. */
+async function expectHostRefusals(
+  build: (host: string, native: Native) => void,
+  shown: string,
+  commands: readonly (readonly string[])[],
+) {
+  await withNativeRepository(async (host, native) => {
+    build(host, native);
+    const before = hostSnapshot(Buffer.from(host));
+    for (const [index, run] of hostRuns(host).entries())
+      for (const argv of commands) {
+        const label = `${index ? "bundled" : "backend"}: git ${argv.join(" ")}`;
+        const result = await run(argv);
+        assert.equal(result.stderr, notUtf8(`${host}/${shown}`), label);
+        assert.equal(result.status, 128, label);
+        assert.deepEqual(hostSnapshot(Buffer.from(host)), before, label);
+      }
+  });
+}
+
+/** `main` ignores `ignored`; `other` adds `o`, and with `tracksIgnored`, `ignored/keep` too.
+ * The worktree holds `ignored/nested/raw\xff`, and stale stats make `clean` refresh the index. */
+function ignoredFixture(tracksIgnored: boolean) {
+  return (host: string, native: Native) => {
+    writeFileSync(join(host, ".gitignore"), "ignored\n");
+    native(["add", ".gitignore"]);
+    commitBase(host, native);
+    native(["checkout", "-q", "-b", "other"]);
+    writeFileSync(join(host, "o"), "o\n");
+    if (tracksIgnored) {
+      mkdirSync(join(host, "ignored"));
+      writeFileSync(join(host, "ignored/keep"), "keep\n");
+    }
+    native(["add", "-f", "-A"]);
+    native(["commit", "-q", "-m", "other"]);
+    native(["checkout", "-q", "main"]);
+    mkdirSync(join(host, "ignored/nested"), { recursive: true });
+    writeHostRaw(join(host, "ignored/nested"), Uint8Array.of(0x72, 0x61, 0x77, 0xff), "raw\n");
+    staleStats(host, ["base", ".gitignore"]);
+  };
+}
+
+test("the host CLI refuses before any write when the target lists an ignored raw name", async () => {
+  await expectHostRefusals(ignoredFixture(true), "ignored/nested/raw\\xff", [
+    ["checkout", "other"],
+    ["switch", "other"],
+    ["checkout", "-b", "fresh", "other"],
+    ["merge", "other"],
+  ]);
+});
+
+test("checkout, merge and stash leave an ignored raw name they do not need alone", async () => {
+  const raw = Buffer.concat([Buffer.from("ignored/nested/raw"), Buffer.of(0xff)]);
+  for (const argv of [["checkout", "other"], ["merge", "other"], ["stash", "push"]])
+    for (const index of [0, 1])
+      await withNativeRepository(async (host, native) => {
+        ignoredFixture(false)(host, native);
+        writeFileSync(join(host, "base"), "changed\n");
+        if (argv[0] !== "stash") native(["checkout", "-q", "--", "base"]);
+        const label = `${index ? "bundled" : "backend"}: git ${argv.join(" ")}`;
+        const result = await hostRuns(host)[index]!(argv);
+        assert.equal(result.stderr, "", label);
+        assert.equal(result.status, 0, label);
+        assert.equal(readFileSync(Buffer.concat([Buffer.from(`${host}/`), raw])).toString(), "raw\n");
+      });
+});
+
+test("the host CLI refuses a raw ref name instead of listing no refs", async () => {
+  await expectHostRefusals(
+    (host, native) => {
+      commitBase(host, native);
+      native(["checkout", "-q", "-b", "topic"]);
+      writeFileSync(join(host, "t"), "t\n");
+      native(["add", "t"]);
+      native(["commit", "-q", "-m", "topic"]);
+      native(["checkout", "-q", "main"]);
+      native(["tag", "topic", "main"]);
+      writeHostRaw(join(host, ".git/refs/heads"), Uint8Array.of(0x72, 0x61, 0x77, 0xff), oid(native, ["rev-parse", "HEAD"]));
+      staleStats(host, ["base"]);
+    },
+    ".git/refs/heads/raw\\xff",
+    [["branch"], ["checkout", "topic"], ["switch", "topic"], ["merge", "topic"], ["status"]],
+  );
+});
+
+/**
+ * Every commit and tree the commands walk is loose, but the blob `other` installs as `o`, and
+ * the commit `side` that `MERGE_HEAD` names, are only in a pack, so upstream lists the pack
+ * directory late: after checkout has removed `base`, after `-b` has written the branch, after a
+ * fast-forward has moved `main`, after commit has written its tree, or after stash has saved
+ * the changed `base`. The pack directory is a symlink, and it also holds a raw name.
+ */
+function packFixture(merging: boolean) {
+  return (host: string, native: Native) => {
+    commitBase(host, native);
+    native(["checkout", "-q", "-b", "other"]);
+    native(["rm", "-q", "base"]);
+    writeFileSync(join(host, "o"), "kept\n");
+    native(["add", "o"]);
+    native(["commit", "-q", "-m", "other"]);
+    native(["checkout", "-q", "-b", "side", "main"]);
+    writeFileSync(join(host, "s"), "s\n");
+    native(["add", "s"]);
+    native(["commit", "-q", "-m", "side"]);
+    native(["checkout", "-q", "main"]);
+    const packed = `${oid(native, ["rev-parse", "other:o"])}\n${oid(native, ["rev-parse", "side"])}\n`;
+    execFileSync("git", ["-C", host, "pack-objects", "-q", ".git/objects/pack/pack"], {
+      input: packed,
+    });
+    native(["prune-packed"]);
+    const packs = join(host, "..", "packs");
+    renameSync(join(host, ".git/objects/pack"), packs);
+    symlinkSync(packs, join(host, ".git/objects/pack"));
+    writeHostRaw(packs, Uint8Array.of(0x72, 0x61, 0x77, 0xff), "raw\n");
+    if (merging) {
+      writeFileSync(join(host, ".git/MERGE_HEAD"), `${oid(native, ["rev-parse", "side"])}\n`);
+      writeFileSync(join(host, "n"), "new\n");
+      native(["add", "n"]);
+    } else writeFileSync(join(host, "base"), "changed\n");
+    staleStats(host, ["base"]);
+  };
+}
+
+test("the host CLI refuses a raw name beside the packs before any write", async () => {
+  const shown = ".git/objects/pack/raw\\xff";
+  await expectHostRefusals(packFixture(false), shown, [
+    ["checkout", "other"],
+    ["checkout", "-b", "fresh", "other"],
+    ["merge", "other"],
+    ["stash", "push"],
+  ]);
+  await expectHostRefusals(packFixture(true), shown, [["commit", "-m", "merged"]]);
 });

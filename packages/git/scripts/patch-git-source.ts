@@ -68,9 +68,11 @@ const completeAbortRemoval = `          if (entry.type === 'remove') {
  * U+FFFD and is written back as `ef bf bd`. These hunks make the decode strict, so no read can
  * ever rewrite a name. The error carries the name as shown, for `src/git-names.ts`, whose
  * preflight reads every tree and index first and names the path from the repository root.
- * The injected source avoids `${`, so `String.raw` keeps it verbatim.
+ * The injected source avoids `${`, so `String.raw` keeps it verbatim. The last two hunks keep
+ * a raw name in a directory listing from being lost or read late: listing refs passes the
+ * refusal on, and checkout no longer walks untracked directories it cannot change.
  */
-const rawPathHunks = [
+const rawPathHunks: SourceHunk[] = [
   {
     pristine: "function parseBuffer(buffer) {\n",
     patched: String.raw`// Waffle: refuse tree and index names that are not valid UTF-8. A lossy decode
@@ -123,7 +125,45 @@ function parseBuffer(buffer) {
     pristine: "      entry.path = reader.toString('utf8', pathlength);",
     patched: "      entry.path = decodeGitPath(reader.slice(pathlength));",
   },
+  {
+    // Listing refs swallowed every error, so a raw ref name made the list empty.
+    pristine: `      files = files.map(x => x.replace(\`\${gitdir}/\${filepath}/\`, ''));
+    } catch (err) {
+      files = [];`,
+    patched: `      files = files.map(x => x.replace(\`\${gitdir}/\${filepath}/\`, ''));
+    } catch (err) {
+      // Waffle: a name that is not valid UTF-8 is an error, not an empty ref list.
+      if (err.code === 'EILSEQ') throw err
+      files = [];`,
+  },
+  {
+    // Checkout descended into untracked directories it cannot change, reading them late.
+    pristine: `            return ['delete', fullpath]
+          }
+          return
+        // New entries`,
+    patched: `            return ['delete', fullpath]
+          }
+          // Waffle: nothing under a directory that neither the commit nor the index has can
+          // change, so do not walk into it.
+          return filepaths ? undefined : null
+        // New entries`,
+    core: true,
+  },
 ];
+
+/** One upstream edit. `core` hunks exist only in the main entry, not in `managers`. */
+interface SourceHunk {
+  readonly pristine: string;
+  readonly patched: string;
+  readonly core?: boolean;
+}
+
+/** How often a hunk's pristine text appears in a file: once where it applies, else never. */
+function hunkCount(file: string, hunk: SourceHunk) {
+  if (file.startsWith("models/")) return 0;
+  return hunk.core && file.startsWith("managers/") ? 0 : 1;
+}
 
 const sources = [
   ["index.js", "e4b1c6d807e8d7a8889385061f9d7b06e9f147c4da3f8393f98eb99f470e100e"],
@@ -169,8 +209,8 @@ export function patchGitSource(root = resolve(import.meta.dirname, "..")) {
     assert.equal(pristine.split(original).length, file.startsWith("models/") ? 1 : 2);
     if (file === "index.js" || file === "index.cjs")
       assert.equal(pristine.split(incompleteMerge).length, 2);
-    for (const { pristine: hunk } of rawPathHunks)
-      assert.equal(pristine.split(hunk).length, file.startsWith("models/") ? 1 : 2);
+    for (const hunk of rawPathHunks)
+      assert.equal(pristine.split(hunk.pristine).length, hunkCount(file, hunk) + 1);
     const patched =
       (file.endsWith(".js") ? browserBuffer : "") +
       rawPathHunks
