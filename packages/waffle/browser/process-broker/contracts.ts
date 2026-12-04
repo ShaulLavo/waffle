@@ -52,10 +52,13 @@ export interface ProcessFilesystem {
   /**
    * Mint an exec successor's identity, clone the kept kernel fds into its staged record and
    * attach its lane. A rejection has already undone every step, or rejects with
-   * `ExecRollbackError` when that undo failed.
+   * `RollbackError` when that undo failed.
    */
   stageSuccessor?(source: FilesystemIdentity, keptFds: readonly number[]): Promise<StagedSuccessor>;
-  /** Page receipt: attach a spawned child's lane. A rejection has exited the pid. */
+  /**
+   * Page receipt: attach a spawned child's lane. A rejection has exited the pid, or rejects
+   * with `RollbackError` when that exit failed.
+   */
   attachSpawned?(template: FilesystemIdentity, child: SpawnedFilesystem): Promise<StagedSuccessor>;
   /** Exit a spawned pid that never attached. */
   exitSpawned?(pid: number): Promise<void>;

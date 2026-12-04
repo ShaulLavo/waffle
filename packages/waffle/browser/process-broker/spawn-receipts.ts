@@ -4,6 +4,7 @@ import { ProcessErrno, ProcessError, type SpawnRequest } from "../../proc/types.
 import type { SpawnReceipt } from "../../proc/worker-broker.js";
 import { workerProcessState, type WorkerProcessTransport } from "../../proc/worker-client.js";
 import type { VfsIdentity as FilesystemIdentity } from "../../vfs/runtime-bridge.js";
+import { RollbackError } from "../rollback-error.js";
 import type { ProcessFilesystem, StagedSuccessor } from "./contracts.js";
 
 export interface SpawnReceiptsHost {
@@ -127,21 +128,33 @@ export class SpawnReceipts {
     const { payload } = entry;
     let staged: StagedSuccessor | undefined;
     let registered = false;
-    const attached = this.attach(payload).then((filesystem) => {
-      staged = filesystem;
-      payload.transport.data = {
-        ...(payload.transport.data as object | undefined),
-        filesystem: filesystem.identity,
-      };
-    });
+    // A refused attach whose own undo failed: the refusal is the child's start failure, and
+    // the undo failure stays this receipt's cleanup failure.
+    let failedUndo: { readonly error: unknown } | undefined;
+    const attached = this.attach(payload).then(
+      (filesystem) => {
+        staged = filesystem;
+        payload.transport.data = {
+          ...(payload.transport.data as object | undefined),
+          filesystem: filesystem.identity,
+        };
+      },
+      (error: unknown) => {
+        if (!(error instanceof RollbackError)) throw error;
+        failedUndo = { error: error.cleanup };
+        throw error.refusal;
+      },
+    );
     // The admission or the cleanup below joins it; nothing else may observe its rejection.
     attached.catch(() => {});
-    // One undo per receipt. A failed attach already undid itself.
+    // One undo per receipt. A failed attach already undid itself, or failed to.
     let undo: Promise<void> | undefined;
     const rollback = () =>
       (undo ??= attached.then(
         () => (registered ? undefined : staged!.rollback()),
-        () => {},
+        () => {
+          if (failedUndo) throw failedUndo.error;
+        },
       ));
     const parentPid = workerProcessState(payload.transport).parentPid;
     const request = {
@@ -175,9 +188,14 @@ export class SpawnReceipts {
   private async attach(payload: OwnerLaunchPayload): Promise<StagedSuccessor> {
     const template = this.host.template(payload.root);
     const filesystem = this.host.filesystem;
+    const closed = new ProcessError(ProcessErrno.SRCH, "process admission is closed");
     if (!this.host.open() || !template || !filesystem.attachSpawned) {
-      await this.exit(payload.vfsPid);
-      throw new ProcessError(ProcessErrno.SRCH, "process admission is closed");
+      try {
+        await filesystem.exitSpawned?.(payload.vfsPid);
+      } catch (cleanup) {
+        throw new RollbackError(closed, cleanup);
+      }
+      throw closed;
     }
     const staged = await filesystem.attachSpawned(template, {
       pid: payload.vfsPid,
@@ -186,8 +204,10 @@ export class SpawnReceipts {
       parentCaller: payload.parentCaller,
     });
     if (this.host.open()) return staged;
-    await staged.rollback();
-    throw new ProcessError(ProcessErrno.SRCH, "process admission is closed");
+    await staged.rollback().catch((cleanup: unknown) => {
+      throw new RollbackError(closed, cleanup);
+    });
+    throw closed;
   }
 
   /** A payload the page never admits: drop its pipe holds and its kernel record. */

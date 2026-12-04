@@ -426,7 +426,7 @@ test("the leader can exit while an independent child's real retirement fences re
 });
 
 /** A host spawn refused at page admission while its filesystem attach is still held. */
-async function refusedWhileAttaching(spawned: SpawnableHooks = {}) {
+async function refusedWhileAttaching(spawned: SpawnableHooks = {}, refusal?: Error) {
   const held = Promise.withResolvers<void>();
   const exited: number[] = [];
   let rejected = false;
@@ -434,7 +434,10 @@ async function refusedWhileAttaching(spawned: SpawnableHooks = {}) {
     spawned: {
       ...spawned,
       exited,
-      attach: () => held.promise,
+      attach: async () => {
+        await held.promise;
+        if (refusal) throw refusal;
+      },
     },
     admission: (event) => {
       if (event.stage === "rejected") rejected = true;
@@ -482,6 +485,32 @@ test("R1 #4: a refused child's failed filesystem rollback stays a command cleanu
     release();
     await until(() => f.diagnostics.includes(fail));
     expect(controlLoad(workerProcessState(child.transport).confirmed)).toBe(0);
+    expect(() => f.broker.checkCommandCleanup(f.root, true)).toThrow("transfer cleanup failed");
+    expect(f.calls).toEqual([]);
+  } finally {
+    release();
+    await f.close();
+  }
+});
+
+test("R2 #3: a refused attach whose exit fails stays a cleanup failure and never confirms", async () => {
+  const refusal = new Error("spawned attach refused");
+  const fail = new Error("spawned attach exit failed");
+  const { f, child, release } = await refusedWhileAttaching(
+    {
+      exit: () => {
+        throw fail;
+      },
+    },
+    refusal,
+  );
+  try {
+    release();
+    await until(() => f.diagnostics.includes(fail));
+    // The stop's kill is the outcome; the failed exit still holds the kernel record.
+    const state = workerProcessState(child.transport);
+    expect(readOutcome(state.signals.outcome)).toMatchObject({ kind: "signaled", code: 9 });
+    expect(controlLoad(state.confirmed)).toBe(0);
     expect(() => f.broker.checkCommandCleanup(f.root, true)).toThrow("transfer cleanup failed");
     expect(f.calls).toEqual([]);
   } finally {

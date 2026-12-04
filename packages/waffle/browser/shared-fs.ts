@@ -59,7 +59,7 @@ import type {
   KernelWorkerMountConfig,
 } from "../vfs/worker/protocol.js";
 import type { OperationBinding } from "./operations/protocol.js";
-import { ExecRollbackError } from "./exec-rollback.js";
+import { RollbackError } from "./rollback-error.js";
 import type { SpawnedFilesystem, StagedSuccessor } from "./process-broker/contracts.js";
 import { createModuleWorker, type WorkerSource } from "./worker/source.js";
 
@@ -560,7 +560,7 @@ export class SharedFilesystem {
         ? new FilesystemError(fsErrno(error), error.message)
         : error;
       await rollback().catch((cleanup: unknown) => {
-        throw new ExecRollbackError(refusal, cleanup);
+        throw new RollbackError(refusal, cleanup);
       });
       throw refusal;
     }
@@ -570,7 +570,8 @@ export class SharedFilesystem {
    * Page receipt of a spawned child: mint its identity around the VFS pid the process owner
    * issued, with a lane from this page's reservation, and attach it. `cloned` adopts the
    * record SPAWN_FDS left pending; otherwise the kernel creates it from `parentCaller`. A
-   * failure releases the lane and exits the pid before it rejects.
+   * failure releases the lane and exits the pid before it rejects, or rejects with
+   * `RollbackError` when that exit failed.
    */
   async attachSpawned(template: VfsIdentity, child: SpawnedFilesystem): Promise<StagedSuccessor> {
     let identity: VfsIdentity;
@@ -584,7 +585,9 @@ export class SharedFilesystem {
         this.allocateLane,
       );
     } catch (error) {
-      await this.exitSpawned(child.pid);
+      await this.exitSpawned(child.pid).catch((cleanup: unknown) => {
+        throw new RollbackError(error, cleanup);
+      });
       throw error;
     }
     const channel = new MessageChannel();
@@ -615,8 +618,13 @@ export class SharedFilesystem {
       const publish = () => void this.track(this.host.publishProcess(identity.pid)).catch(() => {});
       return { identity, kernelFds: [], publish, rollback };
     } catch (error) {
-      await rollback();
-      throw isVfsErrnoError(error) ? new FilesystemError(fsErrno(error), error.message) : error;
+      const refusal = isVfsErrnoError(error)
+        ? new FilesystemError(fsErrno(error), error.message)
+        : error;
+      await rollback().catch((cleanup: unknown) => {
+        throw new RollbackError(refusal, cleanup);
+      });
+      throw refusal;
     }
   }
 

@@ -1,4 +1,5 @@
 import type { BrowserProcessBroker } from "../browser/process-broker.js";
+import { RollbackError } from "../browser/rollback-error.js";
 import type {
   ProcessFilesystem,
   SpawnedFilesystem,
@@ -68,6 +69,8 @@ export interface SpawnableHooks {
   readonly exited?: number[];
   /** Runs as an attached child's rollback finishes; a throw is the rollback's failure. */
   rollback?(child: SpawnedFilesystem): void | Promise<void>;
+  /** Runs as a refused attach exits its pid; a throw is that exit's failure. */
+  exit?(child: SpawnedFilesystem): void | Promise<void>;
 }
 
 /**
@@ -85,6 +88,12 @@ export function spawnableFilesystem<T extends ProcessFilesystem>(
         await hooks.attach?.(child);
       } catch (error) {
         exited?.push(child.pid);
+        // The real filesystem's contract: a failed exit keeps the refusal and the cleanup apart.
+        try {
+          await hooks.exit?.(child);
+        } catch (cleanup) {
+          throw new RollbackError(error, cleanup);
+        }
         throw error;
       }
       const identity = createSpawnedVfsIdentity(template, child.pid, child.parentCaller);

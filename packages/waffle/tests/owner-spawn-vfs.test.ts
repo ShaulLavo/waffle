@@ -1,9 +1,12 @@
 import { afterEach, expect, test } from "bun:test";
 import type { HostCommand } from "../proc/command.js";
+import { controlLoad } from "../proc/control.js";
 import { directoryAdmissionVersion, directorySlots } from "../proc/directory.js";
+import { readOutcome } from "../proc/outcome.js";
 import type { OwnerSpawnStep } from "../proc/owner/spawn.js";
 import { ProcessErrno } from "../proc/types.js";
-import type { WorkerProcessTransport } from "../proc/worker-client.js";
+import { workerProcessState, type WorkerProcessTransport } from "../proc/worker-client.js";
+import { Errno, VfsErrnoError } from "../vfs/errno.js";
 import type { KernelWorkerRequest } from "../vfs/worker/protocol.js";
 import {
   guestRequest,
@@ -334,4 +337,38 @@ test("R1 #5: a live descendant still spawns after the directory's template root 
   await stopOrphan(f, child);
   await stopOrphan(f, parent);
   expect(f.diagnostics).toEqual([]);
+});
+
+test("R2 #3: a refused attach whose kernel exit fails keeps the clone a cleanup failure", async () => {
+  const f = await fixture();
+  await f.fs.writeFile("/data", "abc");
+  const parent = await f.source();
+  await f.inherit(parent, 5, "/data");
+  const children = clonedChildren(f);
+  const claim = f.processTable.claimSpawned;
+  const exit = f.processTable.exitProcess;
+  f.processTable.claimSpawned = () => {
+    throw new VfsErrnoError(Errno.ESRCH, "attach refused for the test");
+  };
+  f.processTable.exitProcess = (pid) =>
+    children.includes(pid)
+      ? Promise.reject(new Error("injected exit failure"))
+      : exit.call(f.processTable, pid);
+  try {
+    const pid = await parent.client.spawnAsync(
+      parent.pid,
+      guestRequest({ fds: [{ parent: 5, child: 3 }] }),
+    );
+    await until(() => String(f.diagnostics).includes("injected exit failure"), "cleanup report");
+    const state = workerProcessState(f.owner.workers[0]!.payloads.get(pid)!.transport);
+    await until(() => readOutcome(state.signals.outcome) !== null, "the start failure");
+    // The clone outlived its rollback, so the refused child may never become waitable.
+    expect(f.alive(children[0]!)).toBe(true);
+    await f.flush();
+    expect(controlLoad(state.confirmed)).toBe(0);
+  } finally {
+    f.processTable.claimSpawned = claim;
+    f.processTable.exitProcess = exit;
+    f.hooks.onRequest = undefined;
+  }
 });
