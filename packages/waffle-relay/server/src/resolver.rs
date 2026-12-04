@@ -1,8 +1,8 @@
 //! The resolver contract.
 //!
 //! - A and AAAA are looked up together, under one deadline for the whole resolution of an open. A
-//!   reply that holds only a CNAME is followed with another question for its target, at most
-//!   eight times, under the same deadline.
+//!   reply can contain up to eight CNAME hops. If the final name has no address of the queried
+//!   type, the resolver can ask up to eight follow-up questions under the same deadline.
 //! - "No records" (NXDOMAIN or NODATA) is an empty family. Any other outcome in either family
 //!   (a server failure, a refusal, the resolver's own timeout, a malformed reply, or a reply that
 //!   is not NOERROR) fails closed as `dns-failed`. Both families empty is a DNS denial.
@@ -32,7 +32,6 @@ use futures_util::StreamExt;
 use hickory_resolver::config::{
     ConnectionConfig, NameServerConfig, ProtocolConfig, ResolverConfig, ResolverOpts,
 };
-use hickory_resolver::net::runtime::TokioRuntimeProvider;
 use hickory_resolver::net::udp::UdpClientStream;
 use hickory_resolver::net::xfer::{DnsExchange, DnsHandle};
 use hickory_resolver::net::{DnsError, NetError};
@@ -152,7 +151,7 @@ pub struct SystemResolver {
     hosts: Hosts,
 }
 
-/// hickory's limit on the CNAME hops it follows.
+/// The limit on CNAME hops within one reply and on follow-up questions per family.
 const MAX_CHAIN: usize = 8;
 
 impl SystemResolver {
@@ -201,13 +200,13 @@ impl SystemResolver {
 }
 
 /// One nameserver over UDP, with TCP for truncated replies. Its negative answers are trusted, as
-/// the system resolver trusts them.
+/// the system resolver trusts them. IPv4-mapped addresses use IPv4 sockets and error reporting.
 fn config(server: SocketAddr) -> NameServerConfig {
     let mut udp = ConnectionConfig::udp();
     udp.port = server.port();
     let mut tcp = ConnectionConfig::tcp();
     tcp.port = server.port();
-    NameServerConfig::new(server.ip(), true, vec![udp, tcp])
+    NameServerConfig::new(server.ip().to_canonical(), true, vec![udp, tcp])
 }
 
 /// hickory's options for one exchange: `timeout` for each connection and request, no retries,
@@ -237,15 +236,15 @@ fn system_servers(config: &ResolverConfig) -> Vec<SocketAddr> {
         .collect()
 }
 
-/// hickory's tokio connections, except that a UDP query is sent once rather than retransmitted
-/// within its timeout: resolv.conf(5) counts every query as an attempt.
+/// Hickory's TCP exchange and a UDP exchange that sends each query once. On Linux, a UDP socket
+/// reports a port refusal that quotes the sent question, so the attempt can fail promptly.
 #[derive(Clone, Default)]
-pub struct OneQuery(TokioRuntimeProvider);
+struct OneQuery(ResolverRuntime);
 
 impl ConnectionProvider for OneQuery {
-    type Conn = DnsExchange<TokioRuntimeProvider>;
+    type Conn = DnsExchange<ResolverRuntime>;
     type FutureConn = Pin<Box<dyn Future<Output = Result<Self::Conn, NetError>> + Send + 'static>>;
-    type RuntimeProvider = TokioRuntimeProvider;
+    type RuntimeProvider = ResolverRuntime;
 
     fn new_connection(
         &self,
@@ -265,8 +264,471 @@ impl ConnectionProvider for OneQuery {
         Ok(Box::pin(async move { Ok(builder.exchange()) }))
     }
 
-    fn runtime_provider(&self) -> &TokioRuntimeProvider {
+    fn runtime_provider(&self) -> &ResolverRuntime {
         &self.0
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+use hickory_resolver::net::runtime::TokioRuntimeProvider as ResolverRuntime;
+#[cfg(target_os = "linux")]
+use linux_udp::ResolverRuntime;
+
+#[cfg(target_os = "linux")]
+mod linux_udp {
+    use std::io;
+    use std::net::SocketAddr;
+    use std::os::fd::AsRawFd;
+    use std::sync::OnceLock;
+    use std::task::{Context, Poll, ready};
+    use std::time::Duration;
+
+    use futures_util::future::BoxFuture;
+    use hickory_resolver::net::runtime::{DnsUdpSocket, RuntimeProvider, TokioRuntimeProvider};
+    use tokio::io::Interest;
+    use tokio::net::UdpSocket;
+
+    #[derive(Clone, Default)]
+    pub(super) struct ResolverRuntime(TokioRuntimeProvider);
+
+    impl RuntimeProvider for ResolverRuntime {
+        type Handle = <TokioRuntimeProvider as RuntimeProvider>::Handle;
+        type Timer = <TokioRuntimeProvider as RuntimeProvider>::Timer;
+        type Tcp = <TokioRuntimeProvider as RuntimeProvider>::Tcp;
+        type Udp = ResolverUdpSocket;
+
+        fn create_handle(&self) -> Self::Handle {
+            self.0.create_handle()
+        }
+
+        fn connect_tcp(
+            &self,
+            server: SocketAddr,
+            bind: Option<SocketAddr>,
+            timeout: Option<Duration>,
+        ) -> BoxFuture<'static, io::Result<Self::Tcp>> {
+            self.0.connect_tcp(server, bind, timeout)
+        }
+
+        fn bind_udp(
+            &self,
+            local: SocketAddr,
+            server: SocketAddr,
+        ) -> BoxFuture<'static, io::Result<Self::Udp>> {
+            let socket = self.0.bind_udp(local, server);
+            Box::pin(async move {
+                let socket = socket.await?;
+                let (level, option) = error_option(server);
+                socket_option(&socket, level, option, 1)?;
+                Ok(ResolverUdpSocket {
+                    socket,
+                    server,
+                    question: OnceLock::new(),
+                })
+            })
+        }
+    }
+
+    fn error_option(server: SocketAddr) -> (libc::c_int, libc::c_int) {
+        if server.is_ipv4() {
+            return (libc::IPPROTO_IP, libc::IP_RECVERR);
+        }
+        (libc::IPPROTO_IPV6, libc::IPV6_RECVERR)
+    }
+
+    fn socket_option(
+        socket: &UdpSocket,
+        level: libc::c_int,
+        option: libc::c_int,
+        value: libc::c_int,
+    ) -> io::Result<()> {
+        // SAFETY: the socket owns a live fd and value is a valid int of the supplied size.
+        let result = unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                level,
+                option,
+                std::ptr::from_ref(&value).cast(),
+                size_of_val(&value) as libc::socklen_t,
+            )
+        };
+        if result == -1 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    pub(super) struct ResolverUdpSocket {
+        socket: UdpSocket,
+        server: SocketAddr,
+        // Hickory allocates one socket per UDP send. Keep the exact datagram for its error quote.
+        question: OnceLock<Box<[u8]>>,
+    }
+
+    impl ResolverUdpSocket {
+        fn check_error(&self, buffer: &mut [u8]) -> io::Result<()> {
+            let error = self.socket.try_io(Interest::ERROR, || {
+                recv_udp_error(&self.socket, self.server, buffer)
+            });
+            let Ok(error) = error else {
+                return Ok(());
+            };
+            let Some(question) = self.question.get() else {
+                return Ok(());
+            };
+            if error.matches_refusal(self.server, question, buffer) {
+                return Err(io::ErrorKind::ConnectionRefused.into());
+            }
+            Ok(())
+        }
+
+        async fn receive(&self, buffer: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+            loop {
+                let ready = self
+                    .socket
+                    .ready(Interest::READABLE | Interest::ERROR)
+                    .await?;
+                tokio::task::consume_budget().await;
+                if ready.is_error() {
+                    self.check_error(buffer)?;
+                }
+                if let Ok(reply) = self.socket.try_recv_from(buffer) {
+                    return Ok(reply);
+                }
+            }
+        }
+    }
+
+    impl DnsUdpSocket for ResolverUdpSocket {
+        type Time = <UdpSocket as DnsUdpSocket>::Time;
+
+        fn poll_recv_from(
+            &self,
+            cx: &mut Context<'_>,
+            buffer: &mut [u8],
+        ) -> Poll<io::Result<(usize, SocketAddr)>> {
+            loop {
+                self.check_error(buffer)?;
+                let received = ready!(DnsUdpSocket::poll_recv_from(&self.socket, cx, buffer));
+                if received.is_ok() {
+                    return Poll::Ready(received);
+                }
+            }
+        }
+
+        // Tokio's poll_recv_from only wakes for read readiness. This path also waits on ERR.
+        fn recv_from<'socket, 'buffer, 'future>(
+            &'socket self,
+            buffer: &'buffer mut [u8],
+        ) -> BoxFuture<'future, io::Result<(usize, SocketAddr)>>
+        where
+            'socket: 'future,
+            'buffer: 'future,
+            Self: 'future,
+        {
+            Box::pin(self.receive(buffer))
+        }
+
+        fn poll_send_to(
+            &self,
+            cx: &mut Context<'_>,
+            buffer: &[u8],
+            target: SocketAddr,
+        ) -> Poll<io::Result<usize>> {
+            let sent = ready!(DnsUdpSocket::poll_send_to(&self.socket, cx, buffer, target));
+            let Err(error) = sent else {
+                let _ = self.question.set(buffer.into());
+                return Poll::Ready(sent);
+            };
+            // sendto can consume an old asynchronous error before sending the question.
+            // Drain that notification and retry the send. A synchronous send error still
+            // ends the attempt because no question is outstanding.
+            let queued = recv_udp_error(&self.socket, self.server, &mut []);
+            if queued.is_ok_and(|queued| queued.is_icmp()) {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            Poll::Ready(Err(error))
+        }
+    }
+
+    struct UdpError {
+        extended: Option<libc::sock_extended_err>,
+        destination: Option<SocketAddr>,
+        quote_len: Option<usize>,
+    }
+
+    impl UdpError {
+        fn is_icmp(&self) -> bool {
+            self.extended.is_some_and(|error| {
+                matches!(
+                    error.ee_origin,
+                    libc::SO_EE_ORIGIN_ICMP | libc::SO_EE_ORIGIN_ICMP6
+                )
+            })
+        }
+
+        fn matches_refusal(&self, server: SocketAddr, question: &[u8], buffer: &[u8]) -> bool {
+            let Some(error) = self.extended else {
+                return false;
+            };
+            const IPV4_PORT_UNREACHABLE: (u8, u8, u8) = (libc::SO_EE_ORIGIN_ICMP, 3, 3);
+            const IPV6_PORT_UNREACHABLE: (u8, u8, u8) = (libc::SO_EE_ORIGIN_ICMP6, 1, 4);
+            let port_unreachable = if server.is_ipv4() {
+                IPV4_PORT_UNREACHABLE
+            } else {
+                IPV6_PORT_UNREACHABLE
+            };
+            error.ee_errno == libc::ECONNREFUSED as u32
+                && (error.ee_origin, error.ee_type, error.ee_code) == port_unreachable
+                && self.destination == Some(server)
+                && self.quote_len.and_then(|len| buffer.get(..len)) == Some(question)
+        }
+    }
+
+    #[repr(C)]
+    struct ErrorControl {
+        header: libc::cmsghdr,
+        error: libc::sock_extended_err,
+        offender: libc::sockaddr_storage,
+    }
+
+    const _: () =
+        assert!(std::mem::offset_of!(ErrorControl, error) == unsafe { libc::CMSG_LEN(0) } as usize);
+
+    fn recv_udp_error(
+        socket: &UdpSocket,
+        server: SocketAddr,
+        buffer: &mut [u8],
+    ) -> io::Result<UdpError> {
+        // SAFETY: all fields of the control buffer accept zero initialization.
+        let mut control: ErrorControl = unsafe { std::mem::zeroed() };
+        let mut iovec = libc::iovec {
+            iov_base: buffer.as_mut_ptr().cast(),
+            iov_len: buffer.len(),
+        };
+        // SAFETY: msghdr consists of integers and raw pointers. Zero is valid for both.
+        let mut message: libc::msghdr = unsafe { std::mem::zeroed() };
+        message.msg_iov = &mut iovec;
+        message.msg_iovlen = 1;
+        message.msg_control = std::ptr::from_mut(&mut control).cast();
+        message.msg_controllen = size_of_val(&control) as _;
+        // SAFETY: try_init supplies storage and its length. The other pointers in message refer
+        // to live writable buffers of the specified lengths for the duration of recvmsg.
+        let (len, destination) = unsafe {
+            socket2::SockAddr::try_init(|address, address_len| {
+                message.msg_name = address.cast();
+                message.msg_namelen = *address_len;
+                let len = usize::try_from(libc::recvmsg(
+                    socket.as_raw_fd(),
+                    &mut message,
+                    libc::MSG_ERRQUEUE | libc::MSG_DONTWAIT,
+                ))
+                .map_err(|_| io::Error::last_os_error())?;
+                *address_len = message.msg_namelen;
+                Ok(len)
+            })
+        }?;
+        // This socket requests only RECVERR control messages. A truncated control message, or an
+        // error that lacks the entire outbound question, cannot end the attempt.
+        let min_control = std::mem::offset_of!(ErrorControl, error) + size_of_val(&control.error);
+        let has_error = message.msg_flags & libc::MSG_CTRUNC == 0
+            && message.msg_controllen >= min_control as _
+            && control.header.cmsg_len >= min_control as _
+            && (control.header.cmsg_level, control.header.cmsg_type) == error_option(server);
+        Ok(UdpError {
+            extended: has_error.then_some(control.error),
+            destination: destination.as_socket(),
+            quote_len: (message.msg_flags & libc::MSG_TRUNC == 0).then_some(len),
+        })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use hickory_resolver::proto::op::{Message, OpCode, Query};
+        use hickory_resolver::proto::rr::{Name, RData, Record, RecordType};
+        use tokio::io::Interest;
+        use tokio::time::timeout;
+
+        async fn client(server: SocketAddr) -> ResolverUdpSocket {
+            ResolverRuntime::default()
+                .bind_udp("127.0.0.1:0".parse().unwrap(), server)
+                .await
+                .unwrap()
+        }
+
+        fn question(name: &str) -> Message {
+            let mut question = Message::query();
+            question.metadata.id = 12;
+            question.add_query(Query::query(Name::from_ascii(name).unwrap(), RecordType::A));
+            question
+        }
+
+        #[test]
+        fn only_a_port_refusal_with_a_full_matching_quote_ends_the_attempt() {
+            let server: SocketAddr = "127.0.0.1:53".parse().unwrap();
+            let question = question("current.relay.test.").to_vec().unwrap();
+            let refused = libc::sock_extended_err {
+                ee_errno: libc::ECONNREFUSED as u32,
+                ee_origin: libc::SO_EE_ORIGIN_ICMP,
+                ee_type: 3,
+                ee_code: 3,
+                ee_pad: 0,
+                ee_info: 0,
+                ee_data: 0,
+            };
+            let mut error = UdpError {
+                extended: Some(refused),
+                destination: Some(server),
+                quote_len: Some(question.len()),
+            };
+            assert!(error.matches_refusal(server, &question, &question));
+
+            for errno in [libc::EHOSTUNREACH, libc::EMSGSIZE] {
+                error.extended = Some(libc::sock_extended_err {
+                    ee_errno: errno as u32,
+                    ..refused
+                });
+                assert!(!error.matches_refusal(server, &question, &question));
+            }
+            error.extended = Some(refused);
+            error.destination = Some("127.0.0.1:54".parse().unwrap());
+            assert!(!error.matches_refusal(server, &question, &question));
+
+            error.destination = Some(server);
+            error.quote_len = Some(question.len() - 1);
+            assert!(!error.matches_refusal(server, &question, &question));
+            error.quote_len = None;
+            assert!(!error.matches_refusal(server, &question, &question));
+        }
+
+        async fn send_question(
+            client: &ResolverUdpSocket,
+            server: &UdpSocket,
+            question: &Message,
+        ) -> SocketAddr {
+            let payload = question.to_vec().unwrap();
+            let target = server.local_addr().unwrap();
+            assert_eq!(
+                client.send_to(&payload, target).await.unwrap(),
+                payload.len()
+            );
+            let mut buffer = [0; 512];
+            let (len, peer) = timeout(Duration::from_secs(5), server.recv_from(&mut buffer))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&buffer[..len], payload);
+            peer
+        }
+
+        async fn accepts_reply_after_error(
+            client: &ResolverUdpSocket,
+            server: &UdpSocket,
+            peer: SocketAddr,
+            question: Message,
+        ) {
+            use hickory_resolver::proto::rr::rdata::A;
+
+            let mut buffer = [0; 512];
+            let mut reply = Message::response(question.metadata.id, OpCode::Query);
+            reply.add_answer(Record::from_rdata(
+                question.queries[0].name().clone(),
+                60,
+                RData::A(A("8.8.8.8".parse().unwrap())),
+            ));
+            reply.add_queries(question.queries);
+            let reply = reply.to_vec().unwrap();
+            {
+                let mut receive = client.recv_from(&mut buffer);
+                assert!(futures_util::poll!(&mut receive).is_pending());
+                // The notification was consumed before the reply was sent.
+                assert_eq!(
+                    recv_udp_error(&client.socket, server.local_addr().unwrap(), &mut [])
+                        .err()
+                        .map(|error| error.kind()),
+                    Some(io::ErrorKind::WouldBlock),
+                );
+                server.send_to(&reply, peer).await.unwrap();
+                assert_eq!(
+                    timeout(Duration::from_secs(5), receive)
+                        .await
+                        .unwrap()
+                        .unwrap(),
+                    (reply.len(), server.local_addr().unwrap()),
+                );
+            }
+            assert_eq!(&buffer[..reply.len()], reply);
+        }
+
+        async fn wait_for_error(client: &ResolverUdpSocket) {
+            timeout(Duration::from_secs(5), client.socket.ready(Interest::ERROR))
+                .await
+                .expect("the kernel reported the UDP error")
+                .unwrap();
+        }
+
+        #[tokio::test]
+        async fn a_stale_refusal_for_the_same_nameserver_does_not_hide_the_reply() {
+            let guard = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let target = SocketAddr::from(([127, 0, 0, 2], guard.local_addr().unwrap().port()));
+            let server = UdpSocket::bind(target).await.unwrap();
+            let client = client(target).await;
+            let current = question("current.relay.test.");
+            let peer = send_question(&client, &server, &current).await;
+
+            drop(server);
+            // The old question shares both endpoints, size, and transaction ID with the current one.
+            let old = question("earlier.relay.test.").to_vec().unwrap();
+            client.socket.send_to(&old, target).await.unwrap();
+            wait_for_error(&client).await;
+            let server = UdpSocket::bind(target).await.unwrap();
+            accepts_reply_after_error(&client, &server, peer, current).await;
+        }
+
+        #[tokio::test]
+        async fn a_stale_refusal_does_not_prevent_sending_the_question() {
+            let guard = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let target = SocketAddr::from(([127, 0, 0, 2], guard.local_addr().unwrap().port()));
+            let client = client(target).await;
+            let old = question("old.relay.test.").to_vec().unwrap();
+            client.socket.send_to(&old, target).await.unwrap();
+            wait_for_error(&client).await;
+
+            let server = UdpSocket::bind(target).await.unwrap();
+            send_question(&client, &server, &question("current.relay.test.")).await;
+        }
+
+        #[tokio::test]
+        async fn a_queued_non_refusal_does_not_hide_the_reply() {
+            let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let target = server.local_addr().unwrap();
+            let client = client(target).await;
+            let current = question("current.relay.test.");
+            let peer = send_question(&client, &server, &current).await;
+
+            socket_option(
+                &client.socket,
+                libc::IPPROTO_IP,
+                libc::IP_MTU_DISCOVER,
+                libc::IP_PMTUDISC_DO,
+            )
+            .unwrap();
+            // One byte above the IPv4 UDP maximum produces a local EMSGSIZE on the error queue.
+            let too_large = vec![0; 65_508];
+            assert_eq!(
+                client
+                    .socket
+                    .send_to(&too_large, target)
+                    .await
+                    .unwrap_err()
+                    .raw_os_error(),
+                Some(libc::EMSGSIZE),
+            );
+            wait_for_error(&client).await;
+            accepts_reply_after_error(&client, &server, peer, current).await;
+        }
     }
 }
 
@@ -292,7 +754,7 @@ impl Resolve for SystemResolver {
         };
         let query = Query::query(name.clone(), record_type);
         if let Some(lookup) = self.hosts.lookup_static_host(&query) {
-            return Answer::Complete(addresses(lookup.answers(), record_type));
+            return Answer::Complete(addresses(lookup.answers(), &name, record_type));
         }
         let mut question = name;
         for _ in 0..=MAX_CHAIN {
@@ -345,38 +807,35 @@ impl SystemResolver {
     }
 }
 
-/// A NOERROR reply's addresses of `record_type`; failing those, the CNAME chain it holds for the
-/// question; failing that, no records.
+/// A NOERROR reply can answer for the final name, or send the resolver there for another question.
 fn decide(response: &DnsResponse, question: &Name, record_type: RecordType) -> Step {
     let code = response.metadata.response_code;
     if code != ResponseCode::NoError {
         return coded(code);
     }
-    let found = addresses(&response.answers, record_type);
-    if !found.is_empty() {
-        return Step::Done(Answer::Complete(found));
+    let Some(owner) = chain_end(&response.answers, question) else {
+        return Step::Done(Answer::Incomplete);
+    };
+    let found = addresses(&response.answers, owner, record_type);
+    if found.is_empty() && owner != question {
+        return Step::Alias(owner.clone());
     }
-    match chain_end(&response.answers, question) {
-        Some(target) => Step::Alias(target),
-        None => Step::Done(Answer::Complete(Vec::new())),
-    }
+    Step::Done(Answer::Complete(found))
 }
 
-/// Where the CNAME records for `question` lead, when there are any. Each record is followed at
-/// most once, so a loop ends.
-fn chain_end(records: &[Record], question: &Name) -> Option<Name> {
-    let mut name = question.clone();
-    for _ in 0..records.len() {
+/// Returns the last name reached, or None if the reply requires more than MAX_CHAIN hops.
+fn chain_end<'a>(records: &'a [Record], mut name: &'a Name) -> Option<&'a Name> {
+    for _ in 0..=MAX_CHAIN {
         let next = records.iter().find_map(|record| match &record.data {
-            RData::CNAME(target) if record.name == name => Some(target.0.clone()),
+            RData::CNAME(target) if &record.name == name => Some(&target.0),
             _ => None,
         });
         let Some(target) = next else {
-            break;
+            return Some(name);
         };
         name = target;
     }
-    (name != *question).then_some(name)
+    None
 }
 
 fn failed(error: &NetError) -> Step {
@@ -395,11 +854,10 @@ fn coded(code: ResponseCode) -> Step {
     }
 }
 
-/// The addresses of the queried type; the CNAMEs of the chain are skipped.
-fn addresses(records: &[Record], record_type: RecordType) -> Vec<IpAddr> {
+fn addresses(records: &[Record], owner: &Name, record_type: RecordType) -> Vec<IpAddr> {
     records
         .iter()
-        .filter(|record| record.record_type() == record_type)
+        .filter(|record| &record.name == owner && record.record_type() == record_type)
         .filter_map(|record| record.data.ip_addr())
         .collect()
 }

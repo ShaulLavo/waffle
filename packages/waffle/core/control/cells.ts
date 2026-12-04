@@ -1,4 +1,5 @@
 import { ProcessErrno, ProcessError } from "./errors.ts";
+import { requireBootstrapClaim, type BootstrapClaimed } from "./bootstrap-claim.ts";
 import {
   isInstance,
   atomicsCompareExchange,
@@ -25,7 +26,7 @@ export interface CellValidity {
   byteOffset: number;
   id: number;
 }
-export interface TaggedCellsTransfer {
+export interface TaggedCellsTransfer extends BootstrapClaimed {
   type: "tagged-cells";
   buffer: SharedArrayBuffer;
   byteOffset: number;
@@ -127,6 +128,7 @@ export function serializeTaggedCells(cells: TaggedCells): TaggedCellsTransfer {
   };
 }
 export function reviveTaggedCells(source: TaggedCellsTransfer): TaggedCells {
+  requireBootstrapClaim(source);
   if (
     source.type !== "tagged-cells" ||
     !Number.isInteger(source.byteOffset) ||

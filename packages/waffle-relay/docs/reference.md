@@ -201,9 +201,12 @@ accepts port 0. The first line on stdout is the ready event with the bound ports
   "event": "ready",
   "listen": { "host": "127.0.0.1", "port": 41234 },
   "diagnostics": { "host": "127.0.0.1", "port": 41235 },
+  "webtransport": { "host": "127.0.0.1", "port": 41236 },
   "time": "…"
 }
 ```
+
+`webtransport` appears only with `tcp.webtransport`.
 
 A startup failure prints one line to stderr and exits 1, before any listener binds. Error text
 names known fields and entry positions (such as `tcp.destinations[2]`), never values or unknown
@@ -211,18 +214,22 @@ key names, so a misplaced secret is not echoed. An unknown key is reported by li
 
 **Resolution.** The Node server called `getaddrinfo`. The native server asks the system nameservers
 (or `tcp.resolver`) for A and AAAA together and reads the hosts file. It appends no search domain,
-because grant keys are exact names, and caches nothing between opens. A reply that holds only a CNAME
-is followed with a query for its target, and each family uses the addresses of its own record type
-from a NOERROR reply. "No records"
-(NXDOMAIN or NODATA) is an empty family. Any other outcome in either family (SERVFAIL, REFUSED, the
-resolver's own timeout, a malformed reply or another response code) fails the open with
+because grant keys are exact names, and caches nothing between opens. Each family uses addresses of
+its requested type owned by the final name in a NOERROR reply. The resolver follows up to eight
+CNAME hops within a reply. If a CNAME chain ends at a name with no address of the requested type,
+the resolver queries that name separately, with up to eight follow-up questions per family.
+Exceeding either limit fails resolution. "No records" (NXDOMAIN or NODATA) is an empty family.
+Any other outcome in either family (SERVFAIL, REFUSED, the resolver's own timeout, a malformed reply
+or another response code) fails the open with
 `dns-failed`, even when the other family answered, and so does an empty answer in both families.
 After the hosts file, the resolver asks the nameservers one at a time, in order. Each attempt sends
 one query to each nameserver and waits up to `timeout` for it, and moves to the next nameserver only
-after a failure: no reply in time, SERVFAIL, NOTIMP or REFUSED. NXDOMAIN is an answer. Each question,
-the name and then each CNAME target, is asked on its own: one query to one nameserver gets one
-`timeout`, which also covers the TCP retry after a truncated reply, and a question that runs out of
-it goes to the next nameserver. With the
+after a failure. On Linux, a UDP port refusal that quotes the complete outgoing DNS question
+and its destination ends that attempt immediately. Other UDP error notifications leave the
+resolver waiting for a reply within the question's timeout. NXDOMAIN is an answer.
+Each question, the name and then each CNAME target, is asked on its own. One query to one nameserver
+gets one `timeout`, which also covers the TCP retry after a truncated reply. A question that runs
+out of time goes to the next nameserver. With the
 system configuration, `timeout` (capped at 30 seconds), `attempts` (capped at 5) and `edns0` come
 from `resolv.conf`, as resolv.conf(5) defines them; `tcp.resolver` uses 5 seconds and 2 attempts. The whole resolution also
 runs under the open's `connectTimeoutMs` budget: a lookup still unfinished when the budget runs out,
@@ -241,7 +248,8 @@ and each connection serves one request.
 
 **Health and diagnostics.** `GET /healthz` and `GET /readyz` behave as above. `GET /diagnostics` on
 the diagnostics listener returns the conformance contract's shape: `ready`, `activeStreams`,
-`activeSessions` (0 until the WebTransport carrier lands), `activeLeases` and per-flow `flows`. The server
+`activeSessions` (live WebTransport sessions), `activeLeases` (connection leases on both carriers)
+and per-flow `flows`. The server
 takes accepts from the two listeners in turn, so a relay listener that is always ready cannot starve
 diagnostics. Once shutdown starts, a connection accepted in the same instant is not served.
 
@@ -257,13 +265,70 @@ with `EHOSTUNREACH` or `ENETUNREACH` is `target-unreachable`. A refused open's r
 close 4001; a refused upgrade (origin or limit) closes with 1000 after its reply.
 
 **Issuer and discovery.** `POST /v1/tcp/token` and `POST /v1/tcp/session` behave as described in
-[TCP tokens and issuer](#tcp-tokens-and-issuer). Discovery returns `{ v: 1, webtransport: null }`
-until the WebTransport carrier lands.
+[TCP tokens and issuer](#tcp-tokens-and-issuer). Without `tcp.webtransport`, discovery returns
+`{ v: 1, webtransport: null }`.
+
+**WebTransport.** With `tcp.webtransport` (the same fields as the Node CLI), a QUIC endpoint binds
+the configured UDP address before the TCP listener, and a busy port is a startup error. Without
+`advertisedUrl` the URL is derived from the bound loopback address and port.
+
+- *Connections.* quinn queues at most 144 connection attempts of up to 64 KiB each. The relay takes
+  a lease from its own pool of 72 (64 sessions plus 8) when quinn hands an attempt over, before the
+  handshake, and refuses the attempt when the pool is empty. The lease is held until the connection
+  and its streams are gone, including a session close still waiting for its peer (at most three
+  round trips).
+- *Request.* The handshake, HTTP/3 SETTINGS and CONNECT request finish within `headerTimeoutMs`.
+  The request's raw `:path` must be exactly `/v1/tcp/wt`, byte for byte, and the request must carry
+  exactly one Origin header naming an allowed Origin; otherwise it is answered 403. While not ready,
+  or with 64 sessions live, it is answered 503.
+- *Sessions.* A session must hand a success reply on one of its streams within 10 seconds, or it is
+  closed with application code 3 and reason `authentication-timeout`, however busy it is. The first
+  success reply ends that deadline for the session. A client may have 64 bidirectional streams
+  open beside the CONNECT stream, and 8 unidirectional ones; quinn returns stream credit in
+  batches, once 9 streams have closed. Each bidirectional stream takes a
+  global admission when it arrives, so WebSocket and WebTransport streams share `maxConnections`. A
+  stream that finds every admission taken is reset and stopped with code 3 and logged as `denied`
+  with reason `limit`. Unidirectional streams are stopped with code 3; datagrams are discarded,
+  including one naming another session. After authentication a session lasts until the client
+  closes it or its connection is lost (30 seconds without an answer to the relay's keep-alives); a
+  session with no streams is not closed. Firefox 157 keeps a closed page's session open until the
+  browser exits.
+- *Streams.* The open header must arrive within `headerTimeoutMs`, or the stream is reset with code
+  3 (`header-timeout`). A graceful close sends the transport FIN after both logical FINs, then waits
+  up to five seconds for the client's transport FIN and its acknowledgement of everything sent;
+  otherwise the stream is reset with code 3 (`drain-expired`). A reset or STOP_SENDING from the
+  client during that wait ends it at once. A refusal is the whole open-error
+  reply, the transport FIN, the client's acknowledgement of both, then STOP_SENDING(1). If that has
+  not finished within five seconds, both directions are reset and stopped with code 1; the session
+  and its other streams continue. A RESET_STREAM or STOP_SENDING from the client ends the stream at
+  once, even while the target is silent, and is logged as `carrier-loss` without a `resetCode`.
+- *Certificates.* A generated certificate (P-256, 13 days, no SANs) is replaced at its rotation time
+  (`rotationMs`, default seven days), after the wall clock moves backwards, or within an hour of
+  expiry. The listener and discovery switch to the new certificate together. quinn applies it to new
+  connections only, so live sessions keep working, while a new session pinned to the old hash fails
+  its handshake. A replacement that cannot be built is never presented or advertised; the rotation
+  is retried a minute later. Operator certificate files must be valid now, match the advertised
+  hostname and match their key. A warning is logged a week before expiry; at expiry the endpoint
+  stops accepting connections, discovery returns null, live sessions continue, and the files must
+  be replaced and the relay restarted.
+  Each change is a `webtransport-endpoint` log event with `result` (`started`, `rotated`,
+  `rotation-failed`, `certificate-soon-expiring` or `certificate-expired`), the certificate's
+  `certificateSha256` and `notAfter`, and `manualActionRequired`.
+- *Discovery.* `{ v: 1, webtransport: { url, certificateHashes: [{ algorithm: "sha-256", value }] } }`
+  for a generated certificate, `{ v: 1, webtransport: { url } }` for operator files, and
+  `webtransport: null` outside the certificate's validity or, for a pinned certificate, within an
+  hour of its expiry.
+- *Shutdown.* Each WebTransport stream is reset with code 4, then its session is closed with code 4.
+  When the five-second grace ends, streams still open are reset at once, and their sessions are
+  closed with code 4 too. A closing session keeps its slot and lease while the close reaches its
+  client. The relay waits up to five more seconds for those closes, then closes the endpoint with
+  the same code 4 for any connection still open.
 
 **Logs.** Events are JSON lines on stdout, written through a queue of 1,024 events. When the queue
 is full, events are dropped and the next line is a `log-dropped` event with the count. The line
 after `ready` is a `budget` event: the count cap and per-unit byte figure of each phase (connection
-leases, admitted streams, DNS lookups and the log queue) and their sum, the application's worst
+leases, QUIC connection leases with `tcp.webtransport`, admitted streams, DNS lookups and the log
+queue) and their sum, the application's worst
 case. Each admitted stream logs one `open` when its reply is handed to the carrier and one `close`
 after cleanup, with `reason` (`fin`, `target-reset`, `idle-timeout`, `drain-expired`, `shutdown`,
 `protocol`, `header-timeout` or `carrier-loss`) and `resetCode` for 4001 to 4004. A refused open,
@@ -286,4 +351,3 @@ it onto a distroless nonroot base; both bases are pinned by digest. The image ru
 `serve --config /etc/waffle-relay/relay.json` as uid 65532, so a mounted secret file must be owned
 by that uid with mode 0600, or the secret comes from `WAFFLE_RELAY_TOKEN_SECRET`.
 
-This build refuses a config with `tcp.webtransport`.

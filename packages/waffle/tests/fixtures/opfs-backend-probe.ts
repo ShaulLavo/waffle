@@ -1,0 +1,189 @@
+/**
+ * Opens named OPFS roots through the page's OPFS I/O Worker: one whose name is an IndexedDB
+ * catalog workspace, and one OPFS-only. Each opens twice, once with the I/O Worker failing as soon
+ * as the page watches it (before the kernel has read the catalog), once with it failing after a
+ * write. A third OPFS-only root fails its I/O Worker while the kernel's legacy probe waits in
+ * `getDirectory()`. Prints what the runtime saw as JSON. Opening an OPFS disk reserves the process-wide
+ * OPFS handle budget, so the regression runs this in its own Bun process.
+ */
+import { SharedFilesystem } from "../../browser/shared-fs.js";
+import { attachOpfsIoWorkerPort } from "../../vfs/diskfs/opfs-io-worker.js";
+import { createBrowserWorkspacesApi } from "../../workspaces.js";
+import { installFakeBrowserStorage } from "./fake-browser-storage.js";
+import { FakeOpfsDirectory } from "./fake-opfs.js";
+import { kernelWorkerClass } from "./runtime-kernel-worker.js";
+
+const { locks } = installFakeBrowserStorage();
+const opfsRoot = new FakeOpfsDirectory();
+/** While set, `getDirectory()` records its caller's entry and never answers. */
+let directoryHang: { entered: boolean } | undefined;
+Object.defineProperty(globalThis, "navigator", {
+  configurable: true,
+  value: {
+    locks,
+    storage: {
+      getDirectory: async () => {
+        if (!directoryHang) return opfsRoot;
+        directoryHang.entered = true;
+        return new Promise<never>(() => {});
+      },
+    },
+  },
+});
+
+const Kernel = kernelWorkerClass();
+
+/** The page's OPFS I/O Worker served in this realm; any other Worker is the in-realm kernel. */
+class PageWorker {
+  static readonly io: PageWorker[] = [];
+  /** Fail each I/O Worker as soon as anything listens for its errors. */
+  static failEarly = false;
+  terminated = false;
+  readonly listeners = new Map<string, Set<(event: Event) => void>>();
+  constructor(_url: URL | string, options?: WorkerOptions) {
+    if (options?.name !== "waffle-opfs-io") return new Kernel() as unknown as PageWorker;
+    PageWorker.io.push(this);
+  }
+  addEventListener(type: string, listener: (event: Event) => void): void {
+    const listeners = this.listeners.get(type) ?? new Set();
+    listeners.add(listener);
+    this.listeners.set(type, listeners);
+    if (type === "error" && PageWorker.failEarly) queueMicrotask(() => this.fail());
+  }
+  removeEventListener(type: string, listener: (event: Event) => void): void {
+    this.listeners.get(type)?.delete(listener);
+  }
+  postMessage(message: { readonly type?: string; readonly port?: MessagePort }): void {
+    if (message.type === "attach-port" && message.port) attachOpfsIoWorkerPort(message.port);
+  }
+  terminate(): void {
+    this.terminated = true;
+  }
+  fail(): void {
+    for (const listener of this.listeners.get("error") ?? []) listener(new Event("error"));
+  }
+}
+Object.defineProperty(globalThis, "Worker", { configurable: true, value: PageWorker });
+
+/** "ok", the failure's errno, or the failure's class when it carries none. */
+const outcome = (pending: Promise<unknown>) =>
+  pending.then(
+    () => "ok",
+    (error: unknown) => (error as { errno?: string }).errno ?? (error as Error).constructor.name,
+  );
+
+/** Open `name` as a named OPFS root, write, and fail its I/O Worker before or after readiness. */
+async function probe(name: string, failEarly: boolean) {
+  PageWorker.failEarly = failEarly;
+  const fs = new SharedFilesystem({ storage: "opfs", name, worker: "./kernel-worker.js" });
+  const io = PageWorker.io.at(-1)!;
+  const ready = await outcome(fs.ready());
+  const stoppedAtReady = io.terminated;
+  const storage = fs.vfs.storage;
+  if (ready === "ok") await fs.writeFile("/kept.txt", name);
+  io.fail();
+  // A Worker still in use reports to the kernel over its own port, which then reports the loss.
+  const deadline = Date.now() + (stoppedAtReady ? 0 : 1_000);
+  while (!fs.ownershipLost && Date.now() < deadline) await Bun.sleep(5);
+  const writeAfter = await outcome(fs.writeFile("/after.txt", "after"));
+  const seen = { ready, storage, stoppedAtReady, ownershipLost: fs.ownershipLost, writeAfter };
+  await fs.dispose().catch(() => {});
+  return seen;
+}
+
+/** Wait up to `ms` for `pending` to settle; "pending" when it did not. */
+const settled = (pending: Promise<string>, ms: number) =>
+  Promise.race([pending, Bun.sleep(ms).then(() => "pending")]);
+
+/**
+ * Fail the I/O Worker while the kernel's legacy OPFS probe waits in `getDirectory()`, and report
+ * how startup settles and whether the workspace lock is still held, without disposing.
+ */
+async function probeMidLegacyCheck(name: string) {
+  PageWorker.failEarly = false;
+  const hang = { entered: false };
+  directoryHang = hang;
+  const fs = new SharedFilesystem({ storage: "opfs", name, worker: "./kernel-worker.js" });
+  const io = PageWorker.io.at(-1)!;
+  const ready = outcome(fs.ready());
+  const deadline = Date.now() + 2_000;
+  while (!hang.entered && Date.now() < deadline) await Bun.sleep(5);
+  const lock = `waffle-diskfs-lock-${name}`;
+  const lockHeldInProbe = locks.held(lock);
+  io.fail();
+  const readyOutcome = await settled(ready, 1_000);
+  // The kernel unwinds the cancelled mount on its own; nothing here disposes it.
+  const released = Date.now() + 1_000;
+  while (locks.held(lock) && Date.now() < released) await Bun.sleep(5);
+  const seen = {
+    entered: hang.entered,
+    lockHeldInProbe,
+    ready: readyOutcome,
+    lockHeldAfter: locks.held(lock),
+  };
+  directoryHang = undefined;
+  await fs.dispose().catch(() => {});
+  return seen;
+}
+
+/**
+ * Start a kernel whose OPFS root has mounted while a second startup mount waits on a lock another
+ * owner holds, fail the root's I/O Worker, and report how `init` settles and whether the root's
+ * lease is still held.
+ */
+async function probeLostWhileStartupWaits() {
+  PageWorker.failEarly = false;
+  const busy = "startup-busy-ws";
+  let letGo = () => {};
+  void locks.request(
+    `waffle-diskfs-lock-${busy}`,
+    { mode: "exclusive" },
+    () => new Promise<void>((resolve) => (letGo = resolve)),
+  );
+  const kernel = new Kernel();
+  const init = kernel.kernel.handleRequest({
+    id: 1,
+    type: "init",
+    config: {
+      onBusy: "wait",
+      mounts: [
+        { at: "/", type: "diskfs", workspace: "startup-root-ws", backend: "opfs" },
+        {
+          at: "/busy",
+          type: "diskfs",
+          workspace: busy,
+          backend: "indexeddb",
+          createMountPoint: true,
+        },
+      ],
+    },
+  });
+  const deadline = Date.now() + 2_000;
+  const waiting = () => locks.requested.filter((name) => name.endsWith(busy)).length >= 2;
+  while (!waiting() && Date.now() < deadline) await Bun.sleep(5);
+  PageWorker.io.at(-1)!.fail();
+  const settled = await Promise.race([
+    init.then(({ response }) => (response.ok ? "ok" : (response.errno ?? response.message))),
+    Bun.sleep(1_000).then(() => "pending"),
+  ]);
+  const released = Date.now() + 1_000;
+  while (locks.held("waffle-diskfs-lock-startup-root-ws") && Date.now() < released) {
+    await Bun.sleep(5);
+  }
+  const seen = { settled, rootLeaseHeld: locks.held("waffle-diskfs-lock-startup-root-ws") };
+  letGo();
+  await kernel.kernel.handleRequest({ id: 2, type: "dispose" }).catch(() => {});
+  return seen;
+}
+
+const { id } = await createBrowserWorkspacesApi().create({ name: "on IndexedDB" });
+const result = {
+  indexedDbEarly: await probe(id, true),
+  indexedDbLate: await probe(id, false),
+  opfsEarly: await probe("opfs-early-ws", true),
+  opfsLate: await probe("opfs-late-ws", false),
+  opfsMidProbe: await probeMidLegacyCheck("opfs-mid-probe-ws"),
+  opfsLostWhileStartupWaits: await probeLostWhileStartupWaits(),
+};
+console.log(JSON.stringify(result));
+process.exit(0);

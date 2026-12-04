@@ -39,7 +39,7 @@ export default {
         "tooling/fixtures/page-runner-error-consumer.ts",
         "tests/network-{failure,growth,resource}-control.ts",
         // Launched in a separate Bun process: OPFS handles reserve a process-wide budget.
-        "tests/fixtures/opfs-takeover-probe.ts",
+        "tests/fixtures/opfs-{runtime-budget,takeover}-probe.ts",
         // tests/runtime-size.test.ts bundles this split-build fixture by path.
         "tests/fixtures/size-flows/entry.ts",
         // Bundled and launched in a separate Node --expose-gc process.

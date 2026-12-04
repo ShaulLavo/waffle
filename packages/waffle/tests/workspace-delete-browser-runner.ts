@@ -39,17 +39,13 @@ async function runClosedWorkerRound(
   context: BrowserContext,
   deleter: Page,
   origin: string,
-  catalogName: string,
   round: number,
 ): Promise<void> {
   const owner = await openReadyPage(context, origin);
   const id = await owner.evaluate(
-    ([catalog, label]) =>
-      (globalThis as unknown as PageHandle).__waffleWorkspaceDelete.createAndOpenWorker(
-        catalog!,
-        label!,
-      ),
-    [catalogName, `closed-worker-${round}`],
+    (label) =>
+      (globalThis as unknown as PageHandle).__waffleWorkspaceDelete.createAndOpenWorker(label),
+    `closed-worker-${round}`,
   );
   await owner.close();
 
@@ -63,40 +59,51 @@ async function runClosedWorkerRound(
   );
 
   const outcome = await deleter.evaluate(
-    ([catalog, targetId]) =>
+    (targetId) =>
       (globalThis as unknown as PageHandle).__waffleWorkspaceDelete.removeAndInspect(
-        catalog!,
-        targetId!,
+        targetId,
         500,
         false,
       ),
-    [catalogName, id],
+    id,
   );
   assert(
     outcome.status === "deleted" || outcome.status === "queued",
     `Unexpected remove status: ${outcome.status}`,
   );
   assert(!outcome.listedAfterRemove, "Deleted workspace remained visible in list()");
-  if (outcome.status !== "queued") return;
-  // Firefox can finish the closed-page deletion right after returning `queued`, so only assert
-  // final settlement here; deterministic lock-held/EBUSY checks live in the dangling-IDB case.
-  const settled = await deleter.evaluate(
-    ([targetId]) =>
-      (globalThis as unknown as PageHandle).__waffleWorkspaceDelete.awaitQueuedSettled(targetId!),
-    [id],
+  if (outcome.status === "queued") {
+    // Firefox can finish the closed-page deletion right after returning `queued`, so only assert
+    // final settlement here; deterministic lock-held/EBUSY checks live in the dangling-IDB case.
+    const settled = await deleter.evaluate(
+      (targetId) =>
+        (globalThis as unknown as PageHandle).__waffleWorkspaceDelete.awaitQueuedSettled(targetId),
+      id,
+    );
+    assert(!settled.lockHeldAfterSettled, "Lock stayed held after queued removal settled");
+  }
+  await verifyRemovedStaysRemoved(deleter, id);
+}
+
+/** A stale route to a removed workspace fails to mount instead of formatting an empty one. */
+async function verifyRemovedStaysRemoved(page: Page, id: string): Promise<void> {
+  const stale = await page.evaluate(
+    (targetId) =>
+      (globalThis as unknown as PageHandle).__waffleWorkspaceDelete.mountRemoved(targetId),
+    id,
   );
-  assert(!settled.lockHeldAfterSettled, "Lock stayed held after queued removal settled");
+  assert(stale.errno === Errno.ENOENT, `Expected ENOENT mounting a removed id, got ${stale.errno}`);
+  assert(!stale.recreated, "Mounting a removed workspace recreated its storage");
 }
 
 async function verifyClosedPageWorkerDelete(
   context: BrowserContext,
   origin: string,
-  catalogName: string,
 ): Promise<void> {
   const deleter = await openReadyPage(context, origin);
   try {
     for (let round = 0; round < 3; round++) {
-      await runClosedWorkerRound(context, deleter, origin, catalogName, round);
+      await runClosedWorkerRound(context, deleter, origin, round);
     }
   } finally {
     await deleter.close();
@@ -106,29 +113,24 @@ async function verifyClosedPageWorkerDelete(
 async function verifyDanglingIdbConnectionQueuesAndSettles(
   context: BrowserContext,
   origin: string,
-  catalogName: string,
 ): Promise<void> {
   const holder = await openReadyPage(context, origin);
   const deleter = await openReadyPage(context, origin);
   try {
-    const id = await holder.evaluate(
-      ([catalog]) =>
-        (globalThis as unknown as PageHandle).__waffleWorkspaceDelete.createAndHoldDanglingIdb(
-          catalog!,
-          "dangling-idb",
-        ),
-      [catalogName],
+    const id = await holder.evaluate(() =>
+      (globalThis as unknown as PageHandle).__waffleWorkspaceDelete.createAndHoldDanglingIdb(
+        "dangling-idb",
+      ),
     );
 
     const outcome = await deleter.evaluate(
-      ([catalog, targetId]) =>
+      (targetId) =>
         (globalThis as unknown as PageHandle).__waffleWorkspaceDelete.removeAndInspect(
-          catalog!,
-          targetId!,
+          targetId,
           250,
           true,
         ),
-      [catalogName, id],
+      id,
     );
     assert(outcome.status === "queued", `Expected queued status, got ${outcome.status}`);
     assert(outcome.lockHeldImmediately, "Queued removal dropped the exclusive workspace lock");
@@ -150,6 +152,7 @@ async function verifyDanglingIdbConnectionQueuesAndSettles(
       [id],
     );
     assert(!settled.lockHeldAfterSettled, "Workspace lock stayed held after delete settled");
+    await verifyRemovedStaysRemoved(deleter, id);
   } finally {
     await holder.close();
     await deleter.close();
@@ -191,9 +194,8 @@ async function runBrowser(
     } else {
       context = await browser.newContext();
     }
-    const catalogName = `waffle-delete-conformance-${crypto.randomUUID()}`;
-    await verifyClosedPageWorkerDelete(context, origin, catalogName);
-    await verifyDanglingIdbConnectionQueuesAndSettles(context, origin, catalogName);
+    await verifyClosedPageWorkerDelete(context, origin);
+    await verifyDanglingIdbConnectionQueuesAndSettles(context, origin);
     console.log(
       `PASS ${engine} ${browser.version()}: closed-page worker delete & dangling-IDB queued delete`,
     );
