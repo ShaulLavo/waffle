@@ -1,5 +1,6 @@
 import { clearMerge } from "./git-merge";
-import { requireUtf8Names } from "./git-names";
+import { withIndexLock } from "./git-index";
+import { requireSafeNames } from "./git-names";
 import {
   commitOf,
   exactRef,
@@ -7,7 +8,7 @@ import {
   resolveRevision,
   trackingRefs,
 } from "./git-refs";
-import * as git from "isomorphic-git";
+import * as git from "#isomorphic-git";
 import {
   arity,
   clean,
@@ -30,8 +31,12 @@ export async function gitCommit(context: GitContext, args: readonly string[]) {
       "commit requires a nonempty -m message; editors and hooks are unsupported",
       129,
     );
-  await requireUtf8Names(context);
-  const mergeHead = `${context.dir}/.git/MERGE_HEAD`;
+  return withIndexLock(context, () => commit(context, message, parsed.flags.has("--allow-empty")));
+}
+
+async function commit(context: GitContext, message: string, allowEmpty: boolean) {
+  await requireSafeNames(context);
+  const mergeHead = `${context.gitdir}/MERGE_HEAD`;
   const parent = (await exists(context.fs, mergeHead))
     ? [
         await git.resolveRef({ ...context, ref: "HEAD" }),
@@ -46,7 +51,7 @@ export async function gitCommit(context: GitContext, args: readonly string[]) {
       message,
       author,
       committer,
-      disallowEmpty: parent === undefined && !parsed.flags.has("--allow-empty"),
+      disallowEmpty: parent === undefined && !allowEmpty,
       parent,
     });
     if (parent) await clearMerge(context);
@@ -160,7 +165,7 @@ export async function gitCheckout(context: GitContext, args: readonly string[]) 
   await requireNoMerge(context);
   arity(parsed.paths, parsed.named.has("-b") ? 0 : 1, 1);
   const created = parsed.named.get("-b");
-  if (created !== undefined) return createBranch(context, created, parsed.paths[0] ?? "HEAD");
+  if (created !== undefined) return createBranch(context, created, parsed.paths[0]);
   const name = parsed.paths[0]!;
   if (name === "HEAD" || name === "@") return checkoutHead(context, name);
   return switchTo(context, name, true, guess);
@@ -170,12 +175,12 @@ export async function gitCheckout(context: GitContext, args: readonly string[]) 
  * unborn HEAD names nothing, so like native the name falls through to an unmatched pathspec,
  * after the refs are listed and a raw name among them is refused. */
 async function checkoutHead(context: GitContext, name: string) {
-  await requireUtf8Names(context);
+  await requireSafeNames(context);
   const head = await resolveRevision(context, "HEAD");
   if (head === undefined)
     throw new GitFailure(`pathspec '${name}' did not match a local revision`, 1);
-  // Native parses HEAD's commit, and with it `.git/shallow`.
-  await commitOf(context, head.oid);
+  // Native parses HEAD's commit, and with it `.git/shallow`, holding the index lock.
+  await withIndexLock(context, () => commitOf(context, head.oid));
 }
 
 /** `switch` is checkout restricted to branches: `-c` creates, otherwise the name must be a
@@ -191,7 +196,7 @@ export async function gitSwitch(context: GitContext, args: readonly string[]) {
 }
 
 async function requireNoMerge(context: GitContext) {
-  if (await exists(context.fs, `${context.dir}/.git/MERGE_HEAD`))
+  if (await exists(context.fs, `${context.gitdir}/MERGE_HEAD`))
     throw new GitFailure("finish or abort the current merge first", 1);
 }
 
@@ -214,9 +219,11 @@ async function switchTo(context: GitContext, name: string, detach: boolean, gues
 
 /** Install a full branch ref, or a commit to detach at, after the preflight. */
 async function install(context: GitContext, ref: string, commit: string) {
-  await requireUtf8Names(context, [commit]);
-  await clean(context);
-  await git.checkout({ ...context, ref });
+  await withIndexLock(context, async () => {
+    await requireSafeNames(context, [commit]);
+    await clean(context);
+    await git.checkout({ ...context, ref });
+  });
 }
 
 /** Native's `checkout.guess`, which checkout and switch read before anything else. Native's
@@ -240,20 +247,25 @@ async function checkoutGuess(context: GitContext, name: string, detach: boolean,
     throw new GitFailure(`pathspec '${name}' did not match a local revision`, 1);
   if (tracking === undefined) throw new GitFailure(`invalid reference: ${name}`, 128);
   const commit = await requireCommit(context, tracking.oid, name);
-  await requireUtf8Names(context, [commit]);
-  await clean(context);
-  await createAndCheckout(context, name, commit, async () => {
-    // Upstream inserts each new key at the top of its section; this leaves native's order.
-    await git.setConfig({ ...context, path: `branch.${name}.merge`, value: `refs/heads/${name}` });
-    await git.setConfig({ ...context, path: `branch.${name}.remote`, value: tracking.remote });
+  await withIndexLock(context, async () => {
+    await requireSafeNames(context, [commit]);
+    await clean(context);
+    await createAndCheckout(context, name, commit, async () => {
+      // Upstream inserts each new key at the top of its section; this leaves native's order.
+      await git.setConfig({ ...context, path: `branch.${name}.merge`, value: `refs/heads/${name}` });
+      await git.setConfig({ ...context, path: `branch.${name}.remote`, value: tracking.remote });
+    });
   });
 }
 
 /**
  * A `-b`/`-c` start point resolves as native `create_branch` does: as a revision, and when it
  * also names refs, the one ref it names. Native refuses a start point that names several refs.
+ * With no start point, native skips `merge_working_tree`: it creates the branch at HEAD and
+ * attaches HEAD to it, and leaves the index and work tree alone, with no index lock.
  */
-async function createBranch(context: GitContext, branch: string, start: string) {
+async function createBranch(context: GitContext, branch: string, given: string | undefined) {
+  const start = given ?? "HEAD";
   const revision = await resolveRevision(context, start);
   const notCommit = `'${start}' is not a commit and a branch '${branch}' cannot be created from it`;
   if (revision === undefined) throw new GitFailure(notCommit, 128);
@@ -261,9 +273,13 @@ async function createBranch(context: GitContext, branch: string, start: string) 
   if (refs.length > 1) throw new GitFailure(`ambiguous object name: '${start}'`, 128);
   const commit = await commitOf(context, refs[0]?.oid ?? revision.oid);
   if (commit === undefined) throw new GitFailure(notCommit, 128);
-  await requireUtf8Names(context, [commit]);
-  await clean(context);
-  await createAndCheckout(context, branch, commit);
+  if (given === undefined)
+    return git.branch({ ...context, ref: branch, object: commit, checkout: true });
+  return withIndexLock(context, async () => {
+    await requireSafeNames(context, [commit]);
+    await clean(context);
+    await createAndCheckout(context, branch, commit);
+  });
 }
 
 async function requireCommit(context: GitContext, oid: string, name: string) {

@@ -15,6 +15,8 @@ import {
   type WorkerProcessMessage,
 } from "../proc/worker-client.js";
 import { TestVfs } from "./vfs-test-fs.js";
+import { createOwnerHarness } from "./owner-harness.js";
+import { OwnerRequestLane } from "../proc/owner/lane.js";
 
 const cleanups: (() => void | Promise<void>)[] = [];
 afterEach(async () => {
@@ -209,11 +211,14 @@ test("worker-spawned descendants carry the cgroup through transport, broker admi
   });
   broker.adoptRoot(transport);
   cleanups.push(() => broker.dispose());
+  const owner = createOwnerHarness({ broker, root: transport });
+  cleanups.push(() => owner.dispose());
   const root = new WorkerProcessClient({
     transport,
     descriptors,
     codec,
     postMessage: post,
+    processOwner: owner.channel(transport),
   });
   const spec = (job: number, cgroup?: string): SpawnRequest => ({
     executable: "fixture",
@@ -225,10 +230,9 @@ test("worker-spawned descendants carry the cgroup through transport, broker admi
     ...(cgroup === undefined ? {} : { cgroup }),
   });
   async function admit(client: WorkerProcessClient, request: SpawnRequest) {
-    const pid = client.spawn(client.pid, request);
-    const notice = messages.shift()!;
-    if (notice.operation !== "spawn") throw new Error("expected spawn notice");
-    await broker.handle(notice, client.pid);
+    const pid = await client.spawnAsync(client.pid, request);
+    await owner.admitted(pid);
+    const notice = owner.payloads.get(pid)!;
     await f.supervisor.start(pid);
     const child = new WorkerProcessClient({
       transport: notice.transport,
@@ -237,6 +241,7 @@ test("worker-spawned descendants carry the cgroup through transport, broker admi
       postMessage: post,
       prepareExec: () => ({}),
       registerRevocation: () => () => {},
+      processOwner: owner.channel(notice.transport),
     });
     return { pid, notice, child };
   }
@@ -245,13 +250,14 @@ test("worker-spawned descendants carry the cgroup through transport, broker admi
   const background = await admit(grandchild.child, spec(-1));
   for (const { pid, notice } of [leader, grandchild, background]) {
     expect(notice.transport.cgroup).toBe("submission-1");
-    if (notice.operation === "spawn") expect(notice.request.cgroup).toBe("submission-1");
+    expect(notice.request.cgroup).toBe("submission-1");
     expect(f.launched.get(pid)!.cgroup).toBe("submission-1");
   }
-  expectErrno(
-    () => grandchild.child.spawn(grandchild.pid, spec(0, "elsewhere")),
-    ProcessErrno.PERM,
-  );
+  const committed = owner.payloads.size;
+  await expect(
+    grandchild.child.spawnAsync(grandchild.pid, spec(0, "elsewhere")),
+  ).rejects.toMatchObject({ errno: ProcessErrno.PERM });
+  expect(owner.payloads.size).toBe(committed);
   expect(messages).toHaveLength(0);
   grandchild.child.exec(grandchild.pid, {
     executable: "fixture",
@@ -263,11 +269,17 @@ test("worker-spawned descendants carry the cgroup through transport, broker admi
   const exec = messages.shift()!;
   expect(exec.operation).toBe("exec");
   if (exec.operation === "exec") expect(exec.transport.cgroup).toBe("submission-1");
-  const forged = root.spawn(root.pid, spec(-1));
-  const notice = messages.shift()!;
-  if (notice.operation !== "spawn") throw new Error("expected spawn notice");
-  await expect(
-    broker.handle({ ...notice, request: { ...notice.request, cgroup: "forged" } }, root.pid),
-  ).rejects.toThrow(/cgroup/);
-  expect(f.supervisor.get(forged)).toBeUndefined();
+  // A guest that bypasses its client and posts a forged cgroup is refused in the owner's turn P.
+  const channel = owner.channel(grandchild.notice.transport);
+  const lane = new OwnerRequestLane(channel.lane);
+  const id = lane.publish();
+  channel.port.postMessage({
+    id,
+    request: { ...grandchild.child.ownerRequest(grandchild.pid, spec(0)), cgroup: "forged" },
+  });
+  const deadline = Date.now() + 10_000;
+  while (lane.result(id) === undefined && Date.now() < deadline)
+    await new Promise((resolve) => setTimeout(resolve, 1));
+  expect(lane.result(id)).toBe(-ProcessErrno.PERM);
+  expect(owner.payloads.size).toBe(committed);
 });

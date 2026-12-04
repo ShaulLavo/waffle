@@ -8,7 +8,8 @@ import {
   unpackPbn,
   type BlockAddress,
 } from "../vfs/diskfs/format.js";
-import { copyMetaSlot } from "../vfs/diskfs/idb-disk.js";
+import { metaSlotImage } from "../vfs/diskfs/idb-disk.js";
+import { bootstrapDiskfsVolume } from "../vfs/diskfs/public-ops.js";
 import { createEmptyRoots, decodeRootRecord, encodeRootRecord } from "../vfs/diskfs/root-record.js";
 import { BLOCK_SIZE } from "../vfs/types.js";
 
@@ -101,6 +102,24 @@ async function classify(image: Image): Promise<string> {
   return "accepted";
 }
 
+/**
+ * Classify the image the way mount does before it loads any tree: superblock selection and the
+ * root record. Tree pages a newer incompatible feature may lay out differently stay out of it.
+ */
+async function bootstrapOutcome(image: Image): Promise<string> {
+  const disk = base.cloneAfterCrash({ readOnly: true });
+  disk.overwriteDurableMeta(0, image.slot0);
+  disk.overwriteDurableMeta(1, image.slot1);
+  disk.overwriteDurableBlock(rootAddress, image.root);
+  try {
+    await bootstrapDiskfsVolume(disk, {});
+  } catch (error) {
+    if (!(error instanceof CorruptDiskError)) throw error;
+    return `${error.code}: ${error.message}`;
+  }
+  return "accepted";
+}
+
 const isUnsupported = (outcome: string) => outcome.startsWith("UNSUPPORTED_FORMAT");
 const isClassifierByte = (offset: number) =>
   (offset >= MAJOR && offset < MAJOR + 4) || (offset >= INCOMPAT && offset < INCOMPAT + 4);
@@ -171,6 +190,32 @@ describe("volume format classification", () => {
     expect(await classify(image)).toBe("CORRUPT_DISK: Root record incarnation mismatch");
   });
 
+  test("an incompatible feature never hides a version 1 root with nextIno 0", async () => {
+    const image = withRoot(
+      (root) => new DataView(root.buffer).setBigUint64(16, 0n, true),
+      withSlot(unknownIncompat),
+    );
+    expect(await classify(image)).toStartWith("CORRUPT_DISK: ");
+  });
+
+  test("a newer major version never hides a highWaterMark the version 1 root disagrees with", async () => {
+    const image = withSlot((bytes, view) => {
+      futureMajor(bytes, view);
+      view.setBigUint64(72, view.getBigUint64(72, true) + 1n, true);
+    });
+    expect(await classify(image)).toBe(
+      "CORRUPT_DISK: Superblock highWaterMark does not match root record",
+    );
+  });
+
+  test("a newer major version over a root in another layout is UNSUPPORTED_FORMAT", async () => {
+    const image = withRoot(
+      (root) => new DataView(root.buffer).setUint32(4, 2, true),
+      withSlot(futureMajor),
+    );
+    expect(await classify(image)).toBe("UNSUPPORTED_FORMAT: Unsupported diskfs major version: 2");
+  });
+
   test("a newer major version over a deleting volume is UNSUPPORTED_FORMAT", async () => {
     const image = withSlot((bytes, view) => {
       futureMajor(bytes, view);
@@ -194,27 +239,25 @@ describe("volume format classification", () => {
 
 /*
  * Flip every byte of the active slot and of the root record of an intact image, resealing every
- * checksum so each flip reaches the semantic checks. Only a flip of the major version or the
- * incompatible features may read as a newer format, and the same flip on top of any other damage
- * must not.
+ * checksum so each flip reaches the semantic checks, and classify each image as mount does
+ * before it loads any tree. Only a flip of the major version or the incompatible features may
+ * read as a newer format, and the same flip on top of any other damage must not.
  */
 describe("single-byte damage never reads as a newer format", () => {
-  // Past the root envelope a newer format may lay its root out differently, so a body mismatch
-  // under a newer superblock is no evidence of damage.
-  const ROOT_BODY_MISMATCH = "CORRUPT_DISK: Superblock highWaterMark does not match root record";
-
   test("every superblock byte", async () => {
     const failures: string[] = [];
     for (let offset = 0; offset < CRC_OFFSET; offset++) {
-      const single = await classify(withSlot(flip(offset)));
+      const single = await bootstrapOutcome(withSlot(flip(offset)));
       if (isClassifierByte(offset)) {
         if (!isUnsupported(single)) failures.push(`${offset}: ${single}`);
         continue;
       }
       if (isUnsupported(single)) failures.push(`${offset}: ${single}`);
-      const newerOk = single === "accepted" || single === ROOT_BODY_MISMATCH;
+      // The root still declares version 1, so it gets every version 1 check under any
+      // superblock: a newer format is reported exactly when the flip alone would mount.
+      const newerOk = single === "accepted";
       for (const newer of [futureMajor, unknownIncompat]) {
-        const combined = await classify(
+        const combined = await bootstrapOutcome(
           withSlot((bytes, view) => {
             newer(bytes, view);
             flip(offset)(bytes);
@@ -231,12 +274,15 @@ describe("single-byte damage never reads as a newer format", () => {
   test("every root record byte", async () => {
     const failures: string[] = [];
     for (let offset = 0; offset < CRC_OFFSET; offset++) {
-      const single = await classify(withRoot(flip(offset)));
+      const single = await bootstrapOutcome(withRoot(flip(offset)));
       if (isUnsupported(single)) failures.push(`${offset}: ${single}`);
-      // The root envelope is checked before format support, under any superblock.
-      if (offset < 8 || offset >= 16) continue;
-      const combined = await classify(withRoot(flip(offset), withSlot(unknownIncompat)));
-      if (isUnsupported(combined)) failures.push(`${offset} with incompat: ${combined}`);
+      // Under a newer superblock, a root that still declares version 1 is checked in full; a
+      // flip of its magic or version makes it another layout, which this build cannot judge.
+      if (offset < 8) continue;
+      const combined = await bootstrapOutcome(withRoot(flip(offset), withSlot(unknownIncompat)));
+      if (isUnsupported(combined) !== (single === "accepted")) {
+        failures.push(`${offset} with incompat: ${combined} (alone: ${single})`);
+      }
     }
     expect(failures).toEqual([]);
   }, 120_000);
@@ -247,7 +293,7 @@ describe("single-byte damage never reads as a newer format", () => {
     for (let offset = 0; offset < BLOCK_SIZE; offset++) {
       const root = new Uint8Array(image.root);
       flip(offset)(root);
-      const outcome = await classify({ ...image, root });
+      const outcome = await bootstrapOutcome({ ...image, root });
       if (outcome !== "CORRUPT_DISK: Root record CRC mismatch")
         failures.push(`${offset}: ${outcome}`);
     }
@@ -294,7 +340,7 @@ describe("root record decoding", () => {
   });
 });
 
-describe("IndexedDB meta record length", () => {
+describe("IndexedDB meta records", () => {
   /** A valid slot whose CRC ends in a zero byte, so zero padding would restore it. */
   function slotEndingInZero(): Uint8Array {
     const slot = activeSlot === 0 ? intact.slot0 : intact.slot1;
@@ -306,15 +352,11 @@ describe("IndexedDB meta record length", () => {
   }
 
   test("an exact 4 KiB record is the slot", () => {
-    const into = new Uint8Array(BLOCK_SIZE);
-    copyMetaSlot(intact.slot0, into);
-    expect(into).toEqual(new Uint8Array(intact.slot0));
+    expect(metaSlotImage({ value: intact.slot0 })).toEqual(new Uint8Array(intact.slot0));
   });
 
-  test("an absent record is an empty slot", () => {
-    const into = new Uint8Array(BLOCK_SIZE).fill(7);
-    copyMetaSlot(undefined, into);
-    expect(into).toEqual(new Uint8Array(BLOCK_SIZE));
+  test("only an absent key is an empty slot", () => {
+    expect(metaSlotImage(undefined)).toEqual(new Uint8Array(BLOCK_SIZE));
   });
 
   test.each([
@@ -325,12 +367,25 @@ describe("IndexedDB meta record length", () => {
     ],
     ["a record that is not bytes", () => "WAFFLEFS"],
     ["an all-zero record", () => new Uint8Array(BLOCK_SIZE)],
-  ])("%s never reads as a valid slot", (_label, stored) => {
+    ["a stored undefined", () => undefined],
+  ])("%s reads as torn, never as a valid or empty slot", (_label, stored) => {
     const slot = slotEndingInZero();
     expect(decodeSuperblockSlot(slot)).toBeDefined();
-    const into = new Uint8Array(BLOCK_SIZE);
-    copyMetaSlot(stored(slot), into);
-    expect(decodeSuperblockSlot(into)).toBeUndefined();
-    expect(into).not.toEqual(new Uint8Array(BLOCK_SIZE));
+    const image = metaSlotImage({ value: stored(slot) });
+    expect(decodeSuperblockSlot(image)).toBeUndefined();
+    expect(image).not.toEqual(new Uint8Array(BLOCK_SIZE));
+  });
+
+  test("a stored undefined slot beside an absent one is CORRUPT_DISK, never a fresh volume", async () => {
+    const disk = new FaultingMemoryDisk();
+    disk.overwriteDurableMeta(0, metaSlotImage({ value: undefined }));
+    let outcome = "accepted";
+    try {
+      await DiskfsDriver.open(disk, { formatIfEmpty: true });
+    } catch (error) {
+      outcome = `${(error as CorruptDiskError).code}`;
+    }
+    expect(outcome).toBe("CORRUPT_DISK");
+    expect(disk.publishCount).toBe(0);
   });
 });

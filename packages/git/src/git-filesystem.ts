@@ -35,6 +35,34 @@ export function rawNameError(shown: string): Error {
   return new GitFilesystemError("EILSEQ", shown, NOT_UTF8);
 }
 
+/** WASI's `EEXIST`, which the Waffle filesystem reports for an exclusive create. */
+const WASI_EEXIST = 20;
+
+function errno(error: unknown) {
+  return error && typeof error === "object" && "errno" in error ? error.errno : undefined;
+}
+
+/** Linux's `MAXSYMLINKS`: how many symbolic links one path resolution may follow. */
+const MAXSYMLINKS = 40;
+
+/**
+ * POSIX `realpath`. The kernel walks the path, resolving every intermediate symbolic link, and
+ * reports a final one with its target; that target is resolved against the link's directory in
+ * turn, as many times as Linux allows.
+ */
+async function realpath(filesystem: Runtime["filesystem"], path: string): Promise<string> {
+  let current = path;
+  for (let hops = 0; hops <= MAXSYMLINKS; hops++) {
+    const resolved = await filesystem.resolvePath(gitPath(current));
+    if (!resolved) throw new GitFilesystemError("ENOENT", path);
+    if (resolved.kind !== "symlink") return resolved.path;
+    const parent = resolved.path.slice(0, resolved.path.lastIndexOf("/")) || "/";
+    const { target } = resolved;
+    current = target.startsWith("/") ? target : `${parent === "/" ? "" : parent}/${target}`;
+  }
+  throw new GitFilesystemError("ELOOP", path);
+}
+
 /** Adapt only the caller's public Waffle filesystem capability, never its owner. */
 export function gitFilesystem(filesystem: Runtime["filesystem"]): GitFilesystem {
   const entry = async (path: string) => {
@@ -75,11 +103,23 @@ export function gitFilesystem(filesystem: Runtime["filesystem"]): GitFilesystem 
         const format = typeof encoding === "string" ? encoding : encoding?.encoding;
         return format ? new TextDecoder().decode(bytes) : bytes;
       },
-      async writeFile(path, data) {
+      async writeFile(path, data, options) {
         const existing = await filesystem.lookup(gitPath(path));
+        if (existing && options?.flag === "wx") throw new GitFilesystemError("EEXIST", path);
         if (existing && existing.kind !== "file") throw new GitFilesystemError("ENOTSUP", path);
         await directory(path.slice(0, path.lastIndexOf("/")) || "/");
-        await filesystem.writeFile(path, data);
+        try {
+          await filesystem.writeFile(path, data, { exclusive: options?.flag === "wx" });
+        } catch (error) {
+          if (errno(error) === WASI_EEXIST) throw new GitFilesystemError("EEXIST", path);
+          throw error;
+        }
+      },
+      async rename(from, to) {
+        const found = await entry(from);
+        if (found.kind !== "file") throw new GitFilesystemError("EISDIR", from);
+        await directory(to.slice(0, to.lastIndexOf("/")) || "/");
+        await filesystem.move(from, gitPath(to));
       },
       async unlink(path) {
         const found = await entry(path);
@@ -110,6 +150,7 @@ export function gitFilesystem(filesystem: Runtime["filesystem"]): GitFilesystem 
       async symlink(_target, path) {
         throw new GitFilesystemError("ENOTSUP", path);
       },
+      realpath: (path) => realpath(filesystem, path),
     },
   };
 }

@@ -223,18 +223,16 @@ async function root() {
   });
   root.data = { filesystem: runtime!.filesystem.createIdentity() };
   rootPid = root.pid;
+  await service.adoptRuntimeRoot(root, {
+    memory: [],
+    stop: () => descriptors.dispose(),
+  });
   client = new WorkerProcessClient({
     transport: root,
     descriptors,
     codec: createWorkerPipeCodec(),
     postMessage: (message) => notices.push(message),
-    prepareSpawn: () => ({
-      data: { filesystem: runtime!.filesystem.createIdentity() },
-    }),
-  });
-  await service.adoptRuntimeRoot(root, {
-    memory: [],
-    stop: () => descriptors.dispose(),
+    processOwner: service.processOwner(root.pid),
   });
   return service;
 }
@@ -248,8 +246,7 @@ export async function launchTriangle(
   surfaceSlot = slot,
   suppliedGrant?: GraphicsGrant,
 ) {
-  const service = await root(),
-    supervisor = await service.ready();
+  const service = await root();
   const previous = runs.get(slot);
   previous?.input.close();
   previous?.output.close();
@@ -266,7 +263,7 @@ export async function launchTriangle(
   const imports: unknown[] = [];
   importEvents.set(authorityToken, imports);
   ownAuthority.set(authorityToken, []);
-  const pid = client.spawn(rootPid, {
+  const pid = await client.spawnAsync(rootPid, {
     executable: `/bin/${program}`,
     argv: Array.of<string>(program).concat(args),
     env: {
@@ -296,7 +293,7 @@ export async function launchTriangle(
     imports,
   });
   while (notices.length) await service.runtimeMessage(notices.shift()!, rootPid);
-  await supervisor.start(pid);
+  await service.admitted(pid);
   return { pid };
 }
 /** @browserEntry */

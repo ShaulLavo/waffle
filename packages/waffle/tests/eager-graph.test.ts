@@ -5,8 +5,9 @@ const root = resolve(import.meta.dir, "..");
 
 // Modules that a split browser build loads before any dynamic import runs.
 async function eagerInputs(entry: string): Promise<Set<string>> {
+  const entryPath = resolve(root, entry);
   const built = await Bun.build({
-    entrypoints: [resolve(root, entry)],
+    entrypoints: [entryPath],
     target: "browser",
     format: "esm",
     splitting: true,
@@ -15,7 +16,10 @@ async function eagerInputs(entry: string): Promise<Set<string>> {
   expect(built.success).toBe(true);
   if (!built.metafile) throw new Error(`missing metadata for ${entry}`);
   const outputs = built.metafile.outputs;
-  const start = Object.keys(outputs).find((key) => outputs[key]?.entryPoint !== undefined);
+  const start = Object.keys(outputs).find((key) => {
+    const source = outputs[key]?.entryPoint;
+    return source !== undefined && resolve(source) === entryPath;
+  });
   if (start === undefined) throw new Error(`missing entry output for ${entry}`);
   const seen = new Set<string>();
   const queue = [start];
@@ -64,9 +68,10 @@ test("the filesystem worker itself still loads every filesystem-worker module", 
 test("workspace administration is independent of runtime and keeps storage engines lazy", async () => {
   const entry = "workspaces.ts";
   const eager = await eagerInputs(entry);
-  // The workspaces API runs its engine in the page over injected disks. Concrete storage
-  // backends, archives and the kernel Worker transport stay out of its eager graph.
+  // Catalog operations only need metadata and storage coordination.
   for (const path of [
+    "vfs/engine.ts",
+    "vfs/diskfs/engine.ts",
     "vfs/diskfs/idb-disk.ts",
     "vfs/diskfs/opfs-disk.ts",
     "vfs/archive/index.ts",

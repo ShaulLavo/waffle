@@ -2,11 +2,8 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { createRuntime, type ProcessService, type Runtime } from "../index.js";
 import { type RuntimeProcessContext } from "../adapter/host.js";
 import { DescriptorTable } from "../core/descriptors.js";
-import {
-  createWorkerProcessTransport,
-  WorkerProcessClient,
-  type WorkerProcessMessage,
-} from "../proc/worker-client.js";
+import { createWorkerProcessTransport, WorkerProcessClient } from "../proc/worker-client.js";
+import type { VfsIdentity } from "../vfs/runtime-bridge.js";
 import { createWorkerPipeCodec } from "../proc/worker-pipes.js";
 
 const emptyModule = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
@@ -35,22 +32,29 @@ async function spawnFromRoot(executable: string) {
   });
   transport.data = { filesystem: runtime.filesystem.createIdentity() };
   await service.adoptRuntimeRoot(transport, { memory: [], output: () => {} });
-  const notices: WorkerProcessMessage[] = [];
   const descriptors = new DescriptorTable();
   tables.push(descriptors);
-  const childFilesystem = runtime.filesystem.createIdentity();
   const client = new WorkerProcessClient({
     transport,
     descriptors,
     codec: createWorkerPipeCodec(),
-    prepareSpawn: () => ({ data: { filesystem: childFilesystem } }),
-    postMessage: (message) => notices.push(message),
+    processOwner: service.processOwner(transport.pid),
+    postMessage() {},
   });
   const supervisor = await service.ready();
-  const pid = transport.pid;
-  const child = client.spawn(pid, { executable, argv: [], env: {}, cwd: "/", job: -1, fds: [] });
-  while (notices.length) await service.runtimeMessage(notices.shift()!, pid);
+  const child = await client.spawnAsync(transport.pid, {
+    executable,
+    argv: [],
+    env: {},
+    cwd: "/",
+    job: -1,
+    fds: [],
+  });
+  await service.admitted(child);
   await supervisor.start(child);
+  // The page mints the child's filesystem identity when it receives the launch.
+  const childFilesystem = (service.transportFor(child)!.data as { filesystem: VfsIdentity })
+    .filesystem;
   return { service, supervisor, childFilesystem };
 }
 

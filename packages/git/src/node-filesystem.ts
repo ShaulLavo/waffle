@@ -1,7 +1,7 @@
 import * as fs from "node:fs/promises";
 // Node runs this module directly in tests, so the import names its file.
 import { rawNameError } from "./git-filesystem.ts";
-import type { GitFilesystem } from "./git-types";
+import type { GitCaller, GitFilesystem } from "./git-types";
 
 const strict = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
@@ -43,15 +43,22 @@ function showRaw(bytes: Uint8Array) {
   return shown;
 }
 
+/** The process's user and groups, where the platform has them. */
+const caller: GitCaller | undefined = process.getuid
+  ? { uid: process.getuid(), gid: process.getgid!(), groups: process.getgroups?.() ?? [] }
+  : undefined;
+
 /** Node-compatible promise FS. Under a Waffle interpreter (Bun) this is the shared Waffle filesystem. */
 export const nodeGitFilesystem: GitFilesystem = {
+  caller,
   promises: {
     async readFile(path, encoding) {
       const bytes = await fs.readFile(path);
       const format = typeof encoding === "string" ? encoding : encoding?.encoding;
       return format ? bytes.toString("utf8") : bytes;
     },
-    writeFile: fs.writeFile,
+    writeFile: (path, data, options) => fs.writeFile(path, data, options),
+    rename: fs.rename,
     unlink: fs.unlink,
     readdir: (path) => readdir(path),
     async mkdir(path) {
@@ -62,5 +69,6 @@ export const nodeGitFilesystem: GitFilesystem = {
     lstat: fs.lstat,
     readlink: fs.readlink,
     symlink: fs.symlink,
+    realpath: (path) => fs.realpath(path),
   },
 };

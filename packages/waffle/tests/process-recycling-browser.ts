@@ -72,8 +72,10 @@ import {
   workerProcessState,
   type WorkerDescriptorCodec,
   type WorkerProcessMessage,
+  type WorkerProcessOwner,
   type WorkerProcessTransport,
 } from "../proc/worker-client.js";
+import { createOwnerHarness, type OwnerHarness } from "./owner-harness.js";
 
 type Command =
   | { operation: "spawn"; job?: number }
@@ -91,7 +93,7 @@ type Command =
     }
   | { operation: "exit"; code: number };
 type Request = { id: number } & (
-  | { operation: "init"; transport: WorkerProcessTransport }
+  | { operation: "init"; transport: WorkerProcessTransport; processOwner?: WorkerProcessOwner }
   | Command
 );
 type Failure = { name: string; message: string; errno?: number; stack?: string };
@@ -186,6 +188,7 @@ export function installProcessTestWorker(): void {
           postMessage(message) {
             send(message);
           },
+          ...(request.processOwner ? { processOwner: request.processOwner } : {}),
         });
         client.installBindings();
         captured = workerProcessState(request.transport);
@@ -616,7 +619,8 @@ export class ProcessWorker {
       this.stop(error);
     }
   }
-  async start(): Promise<void> {
+  /** `processOwner` is the image's owner channel; its port moves into the Worker. */
+  async start(processOwner?: WorkerProcessOwner): Promise<void> {
     this.worker = this.createWorker();
     this.worker.onmessage = (
       event: MessageEvent<Response | WorkerProcessMessage | WorkerFatal>,
@@ -646,17 +650,20 @@ export class ProcessWorker {
     };
     this.worker.onmessageerror = () =>
       this.fail(new Error("Process Worker response could not be decoded"));
-    const result = await this.request<{ isolated: boolean; shared: boolean }>({
-      operation: "init",
-      transport: this.transport,
-    });
+    const result = await this.request<{ isolated: boolean; shared: boolean }>(
+      { operation: "init", transport: this.transport, ...(processOwner ? { processOwner } : {}) },
+      processOwner ? [processOwner.port as MessagePort] : [],
+    );
     assert(
       result.isolated && result.shared,
       "Worker must have real cross-origin-isolated shared memory",
     );
   }
   request<T = unknown>(
-    command: Command | { operation: "init"; transport: WorkerProcessTransport },
+    command:
+      | Command
+      | { operation: "init"; transport: WorkerProcessTransport; processOwner?: WorkerProcessOwner },
+    transfer: Transferable[] = [],
   ): Promise<T> {
     const id = ++this.sequence;
     return new Promise<T>((resolve, reject) => {
@@ -670,7 +677,7 @@ export class ProcessWorker {
       }, 10_000);
       this.pending.set(id, { resolve: (value) => resolve(value as T), reject, timer });
       try {
-        this.worker.postMessage({ ...command, id });
+        this.worker.postMessage({ ...command, id }, transfer);
       } catch (error) {
         this.pending.delete(id);
         clearTimeout(timer);
@@ -727,6 +734,8 @@ class ProcessFixture {
     onError: (error) => this.errors.push(error),
   });
   private admissions: Promise<void>[] = [];
+  /** The production process owner and page receipt, on this page's thread. */
+  private owner?: OwnerHarness;
   async start(): Promise<void> {
     this.registry.register("fixture", {
       adapter: "fixture",
@@ -741,6 +750,7 @@ class ProcessFixture {
       ...state.signals,
     });
     this.broker.adoptRoot(this.root);
+    this.owner = createOwnerHarness({ broker: this.broker, root: this.root });
     await this.worker(this.root);
   }
   private async worker(transport: WorkerProcessTransport): Promise<ProcessWorker> {
@@ -757,7 +767,7 @@ class ProcessFixture {
       (error) => this.errors.push(error),
     );
     this.workers.set(pid, worker); // Own Worker and all its RPC timers before allocation.
-    await worker.start();
+    await worker.start(this.owner!.channel(transport));
     return worker;
   }
   async flush(): Promise<void> {
@@ -777,6 +787,7 @@ class ProcessFixture {
   }
   async spawn(parent = this.pid, job = -1): Promise<number> {
     const pid = await this.call<number>(parent, { operation: "spawn", job });
+    await this.owner!.admitted(pid);
     await this.supervisor.start(pid);
     assert(this.workers.has(pid), `Spawn ${pid} did not launch a real Worker`);
     return pid;
@@ -812,6 +823,7 @@ class ProcessFixture {
       await this.flush();
     } finally {
       try {
+        this.owner?.dispose();
         this.broker.dispose();
       } finally {
         this.disposeSupervisor();
@@ -1347,10 +1359,7 @@ const cases: BrowserCase[] = quietFailureCases.concat(
           exited(5),
           "old job collection",
         );
-        const delayed = f.notices.filter(
-          (notice) =>
-            notice.message.operation !== "spawn" || notice.message.transport.pid === oldPid,
-        );
+        const delayed = f.notices.slice();
         delayed.push({
           sender: oldPid,
           message: {

@@ -84,3 +84,33 @@ async function acquireDiskLock(
     throw new VfsErrnoError(Errno.EBUSY, "Workspace is open in another owner");
   }
 }
+
+/** The kernel's end of the page's OPFS I/O Worker control channel. */
+export interface PageOpfsControl {
+  /**
+   * Ask the page to stop its I/O Worker. A Worker that never confirmed its handles closed may
+   * still hold one, so that retirement settles only once the page confirms the stop, and the
+   * workspace lock stays held until then. A page that is gone took this kernel Worker, and the
+   * lock, with it.
+   */
+  retire(handlesClosed: boolean): Promise<void>;
+}
+
+/** Report "lost" from the page as Worker loss and remember the page's "retired" confirmation. */
+export function pageOpfsControl(port: MessagePort, onLost: () => void): PageOpfsControl {
+  const stopped = Promise.withResolvers<void>();
+  port.onmessage = (event: MessageEvent<unknown>) => {
+    if (event.data === "retired") stopped.resolve();
+    else onLost();
+  };
+  return {
+    async retire(handlesClosed) {
+      try {
+        port.postMessage("retire");
+        if (!handlesClosed) await stopped.promise;
+      } finally {
+        port.close();
+      }
+    },
+  };
+}

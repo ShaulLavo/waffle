@@ -43,7 +43,6 @@ export interface KernelWorkerMountConfig {
 
 export interface KernelWorkerInitConfig {
   readonly mounts: readonly KernelWorkerMountConfig[];
-  readonly opfsIoWorkerUrl?: string;
   readonly onBusy?: "error" | "wait";
   /**
    * With `onBusy: "error"`, how long a busy workspace lock is awaited before failing, so a
@@ -92,6 +91,19 @@ export interface AdmittedGuestLane {
   readonly ownerEpoch: number;
   readonly caller: CallerContext;
 }
+
+/**
+ * The kernel Worker's exit lock (exit-lock.ts): `holdExitLock` is answered with an `exit-lock`
+ * notification once the Worker holds `name` for its life; `releaseExitLock` lets it go when the
+ * page disposes a Worker it keeps. Both name the lock, as every reply does, so a page sharing a
+ * Worker with an earlier client acts only on its own lock.
+ */
+/** The loss the page reports when the kernel Worker's exit lock is gone: exited or taken. */
+export const KERNEL_EXITED = "VFS Kernel Worker exited";
+
+export type KernelExitLockMessage =
+  | { readonly type: "holdExitLock"; readonly name: string }
+  | { readonly type: "releaseExitLock"; readonly name: string };
 
 export type KernelWorkerRequest =
   | { readonly id: number; readonly type: "init"; readonly config: KernelWorkerInitConfig }
@@ -187,22 +199,6 @@ export type KernelWorkerRequest =
       readonly recursive?: boolean;
     }
   | { readonly id: number; readonly type: "watchClose"; readonly watchId: number }
-  | { readonly id: number; readonly type: "discardFd"; readonly transferId: bigint }
-  | {
-      readonly id: number;
-      readonly type: "readExportedFd";
-      readonly transferId: bigint;
-      readonly offset: bigint;
-      readonly length: number;
-    }
-  | {
-      readonly id: number;
-      readonly type: "writeExportedFd";
-      readonly transferId: bigint;
-      readonly offset: bigint;
-      readonly bytes: Uint8Array;
-      readonly append: boolean;
-    }
   | { readonly id: number; readonly type: "bindSocketPath"; readonly path: string }
   | { readonly id: number; readonly type: "connectSocketPath"; readonly path: string }
   | {
@@ -317,6 +313,15 @@ export interface HostWatchNotification {
 interface HostOwnerLostNotification {
   readonly type: "owner-lost";
   readonly message: string;
+  /** Set when the loss is the named exit lock being taken from the Worker. */
+  readonly exitLock?: string;
+}
+
+/** The Worker holds exit lock `name` for its life, or (`held: false`) could not take it. */
+interface HostExitLockNotification {
+  readonly type: "exit-lock";
+  readonly name: string;
+  readonly held: boolean;
 }
 
 /**
@@ -337,6 +342,7 @@ interface HostReleaseRequestNotification {
 export type KernelWorkerNotification =
   | HostWatchNotification
   | HostOwnerLostNotification
+  | HostExitLockNotification
   | HostReleaseRequestNotification;
 
 /** Posts one notification to the page, moving `transfer` with it. */

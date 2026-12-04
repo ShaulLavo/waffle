@@ -22,6 +22,7 @@ import {
 import { createWorkerPipeCodec } from "../../proc/worker-pipes.js";
 import { execCallerGuest } from "./exec-guest.js";
 import { installExecNodeWorkers } from "./exec-node-host.js";
+import { attachOwner, ownerWorker, spawnableFilesystem } from "../owner-page-helpers.js";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -158,6 +159,8 @@ function seedIntegrationFiles(
 export async function runCommandCwdIntegration(
   options: CommandCwdRunOptions,
 ): Promise<CommandCwdRunResult> {
+  // The process owner runs as a Web Worker; guests run on the installed Node workers.
+  const owner = ownerWorker(globalThis.Worker);
   const restoreWorkers = installExecNodeWorkers();
   const platform = declareSharedMemoryPlatform({ kind: "unbounded" });
   const reservations = new SharedMemoryLedger(platform).openRuntime(platform);
@@ -184,7 +187,8 @@ export async function runCommandCwdIntegration(
     table,
     registry,
     onError: (error) => errors.push(error),
-    filesystem: {
+    processOwnerWorker: owner,
+    filesystem: spawnableFilesystem({
       connect(identity) {
         const connected = staged.get(identity.laneId) ?? connectTestVfsIdentity(identity);
         staged.delete(identity.laneId);
@@ -199,7 +203,7 @@ export async function runCommandCwdIntegration(
       revoke: revokeVfsIdentity,
       reap: revokeVfsIdentity,
       async quiesce() {},
-    },
+    }),
     launch: (context) =>
       broker.launchWorker(context, {
         worker: workerUrl,
@@ -219,7 +223,6 @@ export async function runCommandCwdIntegration(
     descriptors,
     codec: createRuntimeTerminalCodec({ descriptors, fallback: createWorkerPipeCodec() }),
     postMessage: (message) => notices.push(message),
-    prepareSpawn: () => ({ data: { filesystem: createTestVfsIdentity(rootFs) } }),
   });
 
   try {
@@ -252,8 +255,10 @@ export async function runCommandCwdIntegration(
             job: -1,
             fds: initialFds,
           };
-    const pid = client.spawn(rootTransport.pid, initialRequest);
+    attachOwner(broker, client);
+    const pid = await client.spawnAsync(rootTransport.pid, initialRequest);
     while (notices.length > 0) await broker.runtimeMessage(notices.shift()!, rootTransport.pid);
+    await broker.admitted(pid);
     await supervisor.start(pid);
     const record = table.require(pid);
     const result = await bounded(supervisor.waitForExit(rootTransport.pid, pid));

@@ -132,6 +132,14 @@ export function verifyRootEnvelope(page: Uint8Array, expected: PhysicalRef): voi
   }
 }
 
+/** Whether a root record page still names itself a version 1 root ("WFRT", version 1). */
+export function declaresVersion1Root(page: Uint8Array): boolean {
+  const view = new DataView(page.buffer, page.byteOffset, page.byteLength);
+  return (
+    view.getUint32(0, true) === ROOT_RECORD_MAGIC && view.getUint32(4, true) === ROOT_RECORD_VERSION
+  );
+}
+
 /**
  * Decode and verify a 4 KiB version 1 root record against the superblock's PhysicalRef. Only a
  * supported superblock leads here, so any other root record version is damage.

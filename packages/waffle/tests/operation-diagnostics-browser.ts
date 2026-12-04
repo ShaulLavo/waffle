@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { existsSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { gzipSync } from "node:zlib";
@@ -47,7 +48,11 @@ async function bundle(root: string, audit = false) {
       join(root, "tests/fixtures/operation-page.ts"),
       join(root, "tests/fixtures/operation-fs-worker.ts"),
       join(root, "browser/preview1-worker.ts"),
-    ].concat(audit ? [join(root, "tests/fixtures/operation-observer-worker.ts")] : []),
+      join(root, "browser/process-owner-worker.ts"),
+    ]
+      .concat(audit ? [join(root, "tests/fixtures/operation-observer-worker.ts")] : [])
+      // A --baseline tree from before the process owner has no owner Worker to bundle.
+      .filter((entry) => existsSync(entry)),
     format: "esm",
     target: "browser",
     splitting: true,
