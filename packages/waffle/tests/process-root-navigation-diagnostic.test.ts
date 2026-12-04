@@ -32,7 +32,7 @@ import {
   rootHTML,
   sha256,
 } from "./process-root-navigation-diagnostic.ts";
-import { holdAtCheckpoint, whenRecorded, whenStopped } from "./fixtures/navigation-wire-child.ts";
+import { holdAtCheckpoint, whenStopped } from "./fixtures/navigation-wire-child.ts";
 
 const receipt = { navigationId: "page-1-target", clientPort: 34567, serverPort: 43037 };
 const request = `GET / HTTP/1.1\r\nx-waffle-navigation-id: ${receipt.navigationId}\r\n\r\n`;
@@ -351,25 +351,58 @@ function spawnCollector(
 interface CollectorControl {
   readonly interrupt?: boolean;
   readonly breakSink?: boolean;
-  /** Hold the collector this long before it acknowledges, once the child waits for it. */
-  readonly pauseMs?: number;
-  /** Keep the child's output pipes open this long once the collector is draining them. */
-  readonly lingerMs?: number;
+  /**
+   * Hold the collector before it acknowledges until the child reports it has waited this long
+   * without an acknowledgement.
+   */
+  readonly admissionPastMs?: number;
+  /**
+   * Keep the child's output pipes open until the collector reports its drain has been pending
+   * this long.
+   */
+  readonly drainPastMs?: number;
 }
 
-/** Releases the fixture's held writer `ms` after the collector starts draining its output. */
-async function releaseWriter(evidence: string, ms: number): Promise<void> {
-  await whenRecorded(join(evidence, "collector-draining.json"));
-  await Bun.sleep(ms);
+/** Polls until one of `outcomes` holds, and names it. */
+async function firstOutcome<K extends string>(outcomes: Record<K, () => boolean>): Promise<K> {
+  const names = Object.keys(outcomes) as K[];
+  const start = performance.now();
+  while (performance.now() - start < 40_000) {
+    const name = names.find((candidate) => outcomes[candidate]());
+    if (name) return name;
+    await Bun.sleep(5);
+  }
+  throw new Error(`None of ${names.join(", ")} within 40 s`);
+}
+
+const recorded = (path: string) => () => existsSync(path);
+
+/** Resolves once the child reports it waited past its cutoff for the acknowledgement. */
+async function admissionOverdue(evidence: string): Promise<void> {
+  const outcome = await firstOutcome({
+    overdue: recorded(join(evidence, "admission-overdue.json")),
+    failed: recorded(join(evidence, "preflight-error.json")),
+  });
+  if (outcome === "failed")
+    throw new Error(readFileSync(join(evidence, "preflight-error.json"), "utf8"));
+}
+
+/** Releases the held writer only once the collector's drain has been pending past the cutoff. */
+async function releaseWriterPastDrain(collector: Bun.Subprocess, evidence: string): Promise<void> {
+  const outcome = await firstOutcome({
+    overdue: recorded(join(evidence, "drain-overdue.json")),
+    exited: () => collector.exitCode !== null || collector.signalCode !== null,
+  });
   const { pid } = JSON.parse(readFileSync(join(evidence, "writer.json"), "utf8"));
   killIfAlive(pid);
+  if (outcome === "exited") throw new Error("Collector ended its drain before the held writer");
 }
 
 async function collectorControl({
   interrupt = false,
   breakSink = false,
-  pauseMs = 0,
-  lingerMs = 0,
+  admissionPastMs = 0,
+  drainPastMs = 0,
 }: CollectorControl = {}): Promise<void> {
   const root = mkdtempSync(
     join(process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(), "waffle-root-collector-"),
@@ -384,18 +417,17 @@ async function collectorControl({
     if (breakSink) mkdirSync(join(evidence, "stdout.bin"));
     child = spawnCollector(scratch, evidence, {
       ROOT_COLLECTION_MODE: interrupt ? "wait" : "complete",
-      ROOT_COLLECTION_HOLD_WRITER: lingerMs > 0 ? "1" : "0",
-      ROOT_COLLECTOR_HOLD: pauseMs > 0 ? "1" : "0",
+      ROOT_COLLECTION_HOLD_WRITER: drainPastMs > 0 ? "1" : "0",
+      ROOT_DRAIN_OVERDUE_MS: String(drainPastMs),
+      ROOT_COLLECTOR_HOLD: admissionPastMs > 0 ? "1" : "0",
+      ROOT_ADMISSION_OVERDUE_MS: String(admissionPastMs),
     });
     const output = new Response(child.stdout).text();
     const errors = new Response(child.stderr).text();
-    if (pauseMs > 0)
-      await holdAtCheckpoint(
-        child.pid,
-        pauseMs,
-        whenRecorded(join(evidence, "admission-waiting.json")),
-      );
-    const writer = lingerMs > 0 ? releaseWriter(evidence, lingerMs) : undefined;
+    const collector = child;
+    if (admissionPastMs > 0)
+      await holdAtCheckpoint(collector.pid, () => admissionOverdue(evidence));
+    const writer = drainPastMs > 0 ? releaseWriterPastDrain(collector, evidence) : undefined;
     if (!breakSink) {
       await waitForReady(join(evidence, "fixture-ready.json"), child, errors);
       const owner = JSON.parse(readFileSync(join(evidence, "collector-owner.json"), "utf8"));
@@ -474,7 +506,8 @@ test(
 );
 test.if(process.platform === "linux")(
   "collector admission waits out a collector stalled past five seconds before its acknowledgement",
-  () => collectorControl({ pauseMs: 6_000 }),
+  // The child confirms it waited past the earlier 5 s admission cutoff.
+  () => collectorControl({ admissionPastMs: 6_000 }),
   60_000,
 );
 const strace = process.env.ROOT_COLLECTION_STRACE ?? "/usr/bin/strace";
@@ -506,17 +539,20 @@ async function collectorDies(wrapper: string): Promise<"receipt" | "killed"> {
   const child = spawnCollector(scratch, evidence, {
     ROOT_COLLECTION_MODE: "complete",
     ROOT_COLLECTOR_HOLD: "1",
+    // Confirms on the child's first poll that it waits for the acknowledgement.
+    ROOT_ADMISSION_OVERDUE_MS: "1",
     ROOT_COLLECTION_WRAPPER: wrapper,
     ROOT_COLLECTION_STRACE: strace,
   });
   try {
     await whenStopped(child.pid);
-    await whenRecorded(join(evidence, "admission-waiting.json"));
+    await admissionOverdue(evidence);
     const { pid } = JSON.parse(readFileSync(join(evidence, "collection-pid.json"), "utf8"));
     child.kill("SIGKILL");
     await child.exited;
     const start = performance.now();
-    while (!ended(pid) && performance.now() - start < 40_000) await Bun.sleep(20);
+    // Below the preflight's own 30 s cap: a child that waits it out fails here.
+    while (!ended(pid) && performance.now() - start < 20_000) await Bun.sleep(20);
     expect(ended(pid)).toBe(true);
     const failure = join(evidence, "preflight-error.json");
     if (!(await Bun.file(failure).exists())) return "killed";
@@ -557,7 +593,8 @@ test(
 );
 test.if(process.platform === "linux")(
   "collector drains output a stalled writer holds open past the child's exit",
-  () => collectorControl({ lingerMs: 3_000 }),
+  // The collector confirms its drain outlived the earlier 2 s deadline.
+  () => collectorControl({ drainPastMs: 3_000 }),
   60_000,
 );
 

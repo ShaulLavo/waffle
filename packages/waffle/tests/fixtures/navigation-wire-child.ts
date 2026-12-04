@@ -8,6 +8,25 @@ export const captureDiagnostics = "synthetic capture warning\nlistening on lo, s
 export const captureTail =
   "synthetic capture error\n2 packets captured\n0 packets dropped by kernel\n";
 
+/**
+ * Records `path` once, the first time a wait is still pending `variable` milliseconds in: the
+ * wait has outlived that cutoff. Inert when `variable` is unset.
+ */
+function overdue(
+  diagnostic: typeof import("../process-root-navigation-diagnostic.ts"),
+  variable: string,
+  path: string,
+): ((elapsedMs: number) => void) | undefined {
+  const cutoff = Number(process.env[variable] ?? 0);
+  if (cutoff <= 0) return undefined;
+  let recorded = false;
+  return (elapsedMs) => {
+    if (recorded || elapsedMs < cutoff) return;
+    recorded = true;
+    diagnostic.durableJSON(path, { elapsedMs });
+  };
+}
+
 /** Stops this process at a test checkpoint when `variable` is set; the test resumes it. */
 function checkpoint(variable: string): void {
   if (process.env[variable] === "1") process.kill(process.pid, "SIGSTOP");
@@ -22,28 +41,14 @@ export async function whenStopped(pid: number): Promise<void> {
   }
 }
 
-/** Resolves once a fixture checkpoint has recorded `path`. */
-export async function whenRecorded(path: string): Promise<void> {
-  const start = performance.now();
-  while (!(await Bun.file(path).exists())) {
-    if (performance.now() - start > 30_000) throw new Error(`${path} was never recorded`);
-    await Bun.sleep(5);
-  }
-}
-
-/**
- * Holds `pid` at its checkpoint for `ms`, as a storage or scheduler stall would, then resumes it.
- * The stall starts only once `entered` settles, so it always lands inside the wait it targets.
- */
+/** Holds `pid` at its checkpoint, as a storage or scheduler stall would, until `release` settles. */
 export async function holdAtCheckpoint(
   pid: number,
-  ms: number,
-  entered: Promise<void> = Promise.resolve(),
+  release: () => Promise<unknown>,
 ): Promise<void> {
   await whenStopped(pid);
   try {
-    await entered;
-    await Bun.sleep(ms);
+    await release();
   } finally {
     process.kill(pid, "SIGCONT");
   }
@@ -140,7 +145,7 @@ async function runCollection(): Promise<void> {
   if (held) diagnostic.durableJSON(`${root}/collection-pid.json`, { pid: process.pid });
   try {
     await diagnostic.collectionPreflight(root, {
-      waiting: () => held && diagnostic.durableJSON(`${root}/admission-waiting.json`, {}),
+      pending: overdue(diagnostic, "ROOT_ADMISSION_OVERDUE_MS", `${root}/admission-overdue.json`),
     });
   } catch (error) {
     diagnostic.durableJSON(`${root}/preflight-error.json`, { message: String(error) });
@@ -205,9 +210,7 @@ async function runCollector(): Promise<void> {
   const diagnostic: typeof import("../process-root-navigation-diagnostic.ts") = await import(path);
   process.exitCode = await diagnostic.collectChild(wrapped(diagnostic, root), root, {
     beforeAcknowledge: () => checkpoint("ROOT_COLLECTOR_HOLD"),
-    draining: () =>
-      process.env.ROOT_COLLECTION_HOLD_WRITER === "1" &&
-      diagnostic.durableJSON(`${root}/collector-draining.json`, {}),
+    drainPending: overdue(diagnostic, "ROOT_DRAIN_OVERDUE_MS", `${root}/drain-overdue.json`),
   });
 }
 

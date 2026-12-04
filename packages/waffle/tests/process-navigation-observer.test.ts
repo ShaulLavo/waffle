@@ -374,7 +374,7 @@ async function strictAdmission(pauseMs = 0): Promise<void> {
     // The stall lands inside the deadline, as a loaded machine's would.
     const [status] = await Promise.all([
       deadline(child.exited),
-      pauseMs > 0 ? holdAtCheckpoint(child.pid, pauseMs) : undefined,
+      pauseMs > 0 ? holdAtCheckpoint(child.pid, () => Bun.sleep(pauseMs)) : undefined,
     ]);
     expect(status).toBe(24);
     expect(await output).toContain("PROCESS_NAVIGATION_CAPTURE_OWNER");

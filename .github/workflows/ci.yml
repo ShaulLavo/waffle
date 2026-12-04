@@ -720,6 +720,10 @@ jobs:
       - run: bun run relay:check
       - name: Prepare pinned ledger-free allocation reference
         run: bun packages/waffle/tooling/prepare-allocation-reference.ts
+      - uses: ./.github/actions/ubuntu-main-archive
+      # The root collector's death tests trace their child as production does.
+      - name: Install strace
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends strace
       - run: bun run test --parallel=2 && bun run test:ci
       - run: bun run pack
       - uses: actions/upload-artifact@v4

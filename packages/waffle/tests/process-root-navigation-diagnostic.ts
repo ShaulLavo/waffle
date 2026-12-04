@@ -384,14 +384,14 @@ async function deadline<T>(operation: Promise<T>, milliseconds: number, label: s
 export interface CollectionCheckpoints {
   /** Runs once the probe is durable, before the collector acknowledges it. */
   readonly beforeAcknowledge?: () => void;
-  /** Runs once the child exited, as the collector starts draining its output. */
-  readonly draining?: () => void;
+  /** Runs on each drain poll that finds the output still open, with the drain's age. */
+  readonly drainPending?: (elapsedMs: number) => void;
 }
 
 /** Test checkpoint in the collection child's preflight. */
 export interface PreflightCheckpoints {
-  /** Runs once the child waits for the collector's acknowledgement. */
-  readonly waiting?: () => void;
+  /** Runs on each poll that finds no acknowledgement yet, with the wait's age. */
+  readonly pending?: (elapsedMs: number) => void;
 }
 
 /** The root child's command under strace, as the collector runs it. */
@@ -451,8 +451,7 @@ export async function collectChild(
       600_000,
       "Original runner overall deadline exceeded",
     );
-    checkpoints.draining?.();
-    await drainStreams(streams, progress);
+    await drainStreams(streams, progress, checkpoints.drainPending);
   } catch (error) {
     failures.fail(error);
   } finally {
@@ -574,7 +573,11 @@ interface StreamProgress {
  * long as output keeps becoming durable. The idle limit catches a descendant that holds the pipes
  * without writing, the overall cap one that never stops; both stay below the tests' caps.
  */
-async function drainStreams(streams: Promise<unknown>, progress: StreamProgress): Promise<void> {
+async function drainStreams(
+  streams: Promise<unknown>,
+  progress: StreamProgress,
+  pending?: (elapsedMs: number) => void,
+): Promise<void> {
   const start = performance.now();
   progress.at = Math.max(progress.at, start);
   let settled = false;
@@ -586,6 +589,7 @@ async function drainStreams(streams: Promise<unknown>, progress: StreamProgress)
     const now = performance.now();
     if (now - progress.at > 15_000) throw new Error("Collector stream drain failed: output idle");
     if (now - start > 30_000) throw new Error("Collector stream drain failed: output never ended");
+    pending?.(now - start);
     await Promise.race([done, Bun.sleep(100)]).catch(() => {});
   }
   await streams;
@@ -667,11 +671,11 @@ async function waitForCollection(
   const collector = collectorExit();
   const start = performance.now();
   try {
-    checkpoints.waiting?.();
     while (!(await ack.exists())) {
       if (collector.exited()) throw new Error("Collector exited before acknowledging");
-      if (performance.now() - start >= 30_000)
-        throw new Error("Durable collection preflight failed");
+      const elapsed = performance.now() - start;
+      if (elapsed >= 30_000) throw new Error("Durable collection preflight failed");
+      checkpoints.pending?.(elapsed);
       await Bun.sleep(20);
     }
   } finally {
