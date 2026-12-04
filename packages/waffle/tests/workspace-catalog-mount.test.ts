@@ -13,6 +13,7 @@ import {
 import { kernelWorkerClass } from "./fixtures/runtime-kernel-worker.js";
 import type { MountSpec } from "../vfs/public/types.js";
 import type { KernelWorkerRequest } from "../vfs/worker/protocol.js";
+import { postPageReply } from "../vfs/worker/page-replies.js";
 
 const cleanup: (() => unknown)[] = [];
 afterEach(async () => {
@@ -323,9 +324,12 @@ function releaseRetainedPage(): void {
 test("a failed startup whose kernel stop fails reports ENOENT and keeps the page on dispose", async () => {
   withBrowserStorage();
   const { mounts } = await secondMountFails();
+  const stuck = new Error("terminate failed");
+  let stops = 0;
   const Kernel = kernelWorkerClass({
     onStop: () => {
-      throw new Error("terminate failed");
+      stops++;
+      throw stuck;
     },
   });
   const stages: [string, unknown][] = [];
@@ -338,8 +342,10 @@ test("a failed startup whose kernel stop fails reports ENOENT and keeps the page
   // The open error reaches both readiness channels, not the stop failure.
   expect(await rejection(runtime.filesystem.ready())).toMatchObject({ errno: Errno.ENOENT });
   expect(stages.at(-1)).toMatchObject(["failed", { errno: Errno.ENOENT }]);
-  // An unstopped kernel is a new teardown failure: disposal rejects and keeps the page.
-  expect(await rejection(runtime.dispose())).toBeInstanceOf(Error);
+  // An unstopped kernel is a new teardown failure: disposal retries the stop, then rejects with
+  // exactly that failure and keeps the page.
+  expect(await rejection(runtime.dispose())).toBe(stuck);
+  expect(stops).toBe(2);
   expect(() => createRuntime({ filesystem: { storage: "memory" } })).toThrow(
     "A live page runtime already owns this page",
   );
@@ -399,11 +405,12 @@ test("a mount queued in the kernel when startup fails rejects, and dispose settl
   withBrowserStorage();
   const { mounts, removed } = await secondMountFails();
   const Kernel = kernelWorkerClass();
+  const held: (() => void)[] = [];
   // The kernel never answers the queued mount: startup fails and the Worker stops first.
   class HoldingKernel extends Kernel {
     override postMessage(message: KernelWorkerRequest): void {
-      if (message.type === "mountAdd") return;
-      super.postMessage(message);
+      if (message.type !== "mountAdd") return super.postMessage(message);
+      held.push(() => super.postMessage(message));
     }
   }
   const fs = new SharedFilesystem({
@@ -411,6 +418,10 @@ test("a mount queued in the kernel when startup fails rejects, and dispose settl
     worker: () => new HoldingKernel() as unknown as Worker,
   });
   cleanup.push(() => fs.dispose());
+  // Runs first: a disposal still joining the held mount settles once it is answered.
+  cleanup.push(() => {
+    for (const release of held.splice(0)) release();
+  });
   const queued = rejection(fs.mounts.mount(diskMount(removed, "/late")));
   expect(await rejection(fs.ready())).toMatchObject({ errno: Errno.ENOENT });
   const hung = Symbol("hung");
@@ -418,6 +429,51 @@ test("a mount queued in the kernel when startup fails rejects, and dispose settl
     Promise.race([pending, Bun.sleep(5_000).then(() => hung)]);
   expect(await settled(queued)).toMatchObject({ errno: Errno.ENOENT });
   expect(await settled(fs.dispose().then(() => "disposed"))).toBe("disposed");
+});
+
+test("a started kernel whose ready reply was lost keeps answering, and dispose closes it", async () => {
+  withBrowserStorage();
+  const workspaces = createBrowserWorkspacesApi();
+  const root = await workspaces.create({ name: "root" });
+  const late = await workspaces.create({ name: "late" });
+  const Kernel = kernelWorkerClass();
+  let stops = 0;
+  const requests: string[] = [];
+  // The kernel starts, but the reply carrying that cannot be sent; the first terminate throws.
+  class LostReadyKernel extends Kernel {
+    override postMessage(message: KernelWorkerRequest): void {
+      requests.push(message.type);
+      if (message.type !== "init") return super.postMessage(message);
+      void this.kernel.handleRequest(message).then((handled) =>
+        postPageReply(
+          (reply) => {
+            if (reply.id === message.id && reply.ok) throw new DOMException("lost", "DataCloneError");
+            queueMicrotask(() => this.onmessage?.(new MessageEvent("message", { data: reply })));
+          },
+          message,
+          handled,
+        ),
+      );
+    }
+    override terminate(): void {
+      stops++;
+      if (stops === 1) throw new Error("terminate failed once");
+      super.terminate();
+    }
+  }
+  const fs = new SharedFilesystem({
+    mounts: [{ at: "/", type: "diskfs", workspace: root.id }],
+    worker: () => new LostReadyKernel() as unknown as Worker,
+  });
+  cleanup.push(() => fs.dispose());
+  const mounted = fs.mounts.mount(diskMount(late.id));
+  expect(await rejection(fs.ready())).toMatchObject({ errno: Errno.EIO, succeeded: true });
+  // The running kernel's answer to the queued mount still reaches the page.
+  expect(await mounted).toMatchObject({ type: "diskfs", volume: `diskfs:${late.id}` });
+  await fs.dispose();
+  // Disposal closed the started kernel gracefully, then stopped its Worker.
+  expect(requests).toContain("dispose");
+  expect(stops).toBe(2);
 });
 
 test("a named root reusing a removed catalog id fails ENOENT instead of formatting", async () => {

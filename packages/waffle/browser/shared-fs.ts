@@ -57,10 +57,11 @@ import type {
 import { consentToRelease, releaseTimeout } from "../vfs/ownership/takeover.js";
 import { VfsOwnerLostError } from "../vfs/transport/lane-layout.js";
 import { VfsWorkerHostClient } from "../vfs/worker/host-client.js";
-import type {
-  Entry,
-  HostWatchNotification,
-  KernelWorkerMountConfig,
+import {
+  ReplySendError,
+  type Entry,
+  type HostWatchNotification,
+  type KernelWorkerMountConfig,
 } from "../vfs/worker/protocol.js";
 import type { OperationBinding } from "./operations/protocol.js";
 import { RollbackError } from "./rollback-error.js";
@@ -445,10 +446,11 @@ export class SharedFilesystem {
   /** The kernel Worker is terminated: nothing it would answer can arrive. */
   private kernelStopped = false;
   /**
-   * The kernel refused startup, and `ready()` reported it. The host client is fenced with it, so
-   * nothing the kernel was asked can still settle. Not proof that the kernel Worker stopped.
+   * Startup failed with a kernel that cannot answer: it refused startup, or it is stopped. The host
+   * client is fenced with the startup error, so nothing the kernel was asked can still settle.
+   * Not proof that the kernel Worker stopped.
    */
-  private startupFailed = false;
+  private startupFenced = false;
   private fatal: Error | undefined;
   private disposal: Promise<void> | undefined;
 
@@ -543,12 +545,7 @@ export class SharedFilesystem {
         const mapped = normalizeError(abandoned ?? err, this.vfs.implementation);
         this.fatal = mapped;
         // A disposal in flight is awaiting the kernel's answer; it stops the Workers itself.
-        if (!this.disposed) {
-          this.startupFailed = true;
-          // Requests already posted to the kernel would wait for an answer that never comes.
-          client.fence(mapped);
-          attemptStop(() => this.stopWorkers());
-        }
+        if (!this.disposed) this.failStartup(client, err, mapped);
         if (this._state.status !== "disposed")
           this.transitionState({ status: "failed", error: mapped });
         onStartupStage?.("failed", mapped);
@@ -557,6 +554,20 @@ export class SharedFilesystem {
     );
     this.readyPromise.catch(() => {});
     if (ownership?.signal) this.abandonStartupOn(ownership.signal);
+  }
+
+  /**
+   * Stop the Workers of a failed startup. A kernel that refused startup, or that stopped, never
+   * answers the requests already posted to it, so they reject with the startup error. A kernel
+   * that started but whose ready reply was lost, and that could not be stopped, stays open:
+   * disposal joins and closes it gracefully, then retries the stop.
+   */
+  private failStartup(client: VfsWorkerHostClient, cause: unknown, mapped: Error): void {
+    attemptStop(() => this.stopWorkers());
+    const started = cause instanceof ReplySendError && cause.succeeded;
+    if (started && !this.kernelStopped) return;
+    this.startupFenced = true;
+    client.fence(mapped);
   }
 
   /** A startup step after the Workers exist: a throw stops them before it escapes. */
@@ -949,7 +960,7 @@ export class SharedFilesystem {
     await this.joinAdmitted();
     // A failed startup or a lost owner fenced the client; the final stop terminates the Worker.
     if (abandoned) await abandoned;
-    else if (!this.kernelStopped && !this.startupFailed) await this.host.dispose();
+    else if (!this.kernelStopped && !this.startupFenced) await this.host.dispose();
   }
 
   /**
@@ -1267,7 +1278,7 @@ export class SharedFilesystem {
   async drainForDisposal(): Promise<void> {
     await this.readyPromise.catch(() => {});
     await this.joinAdmitted();
-    if (this.startupFailed || this.ownershipLost) return;
+    if (this.startupFenced || this.ownershipLost) return;
     try {
       await this.host.drain();
     } catch (error) {
