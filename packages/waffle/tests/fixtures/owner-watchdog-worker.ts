@@ -13,6 +13,7 @@ import { OWNER_PROGRESS, type OwnerWatchMessage } from "../owner-watch.ts";
 declare const self: Worker;
 
 const PHASES = ["none", "PENDING", "CLAIMED", "DONE", "CANCELLED"];
+const DONE = 3;
 const CANCELLED = 4;
 const POLL_MS = 1000;
 const PROBE_MS = 5000;
@@ -33,7 +34,7 @@ interface Lane {
   readonly label: string;
   seen: bigint;
   since: number;
-  /** The watchdog already acknowledged this state as finished past the cap. */
+  /** The watchdog already acknowledged this lane's answered request. */
   spared: boolean;
 }
 
@@ -87,8 +88,8 @@ function scan(): void {
 }
 
 /**
- * A lane whose request stayed PENDING or CLAIMED, unchanged, for the whole cap. A lane that
- * sat in any other state for the cap is acknowledged once as spared.
+ * A lane whose request stayed PENDING or CLAIMED, unchanged, for the whole cap. A request that
+ * sat answered (DONE) for the cap is acknowledged once as spared; an idle lane never is.
  */
 function stalled(watch: Watch, lane: Lane, now: number): boolean {
   const state = Atomics.load(lane.state, 0);
@@ -101,13 +102,14 @@ function stalled(watch: Watch, lane: Lane, now: number): boolean {
   if (now - lane.since < watch.deadline) return false;
   const phase = Number(state & 0xffn);
   if (phase === 1 || phase === 2) return true;
-  if (!lane.spared) spare(watch, lane);
+  if (phase === DONE && !lane.spared) spare(watch, lane, state);
   return false;
 }
 
-function spare(watch: Watch, lane: Lane): void {
+/** Acknowledge that the request in lane word `word` was answered: publish its id. */
+function spare(watch: Watch, lane: Lane, word: bigint): void {
   lane.spared = true;
-  Atomics.add(watch.progress, OWNER_PROGRESS.SPARED, 1);
+  Atomics.store(watch.progress, OWNER_PROGRESS.SPARED, Number(word >> 8n));
 }
 
 async function fire(watch: Watch, lane: Lane, now: number): Promise<void> {
@@ -118,8 +120,9 @@ async function fire(watch: Watch, lane: Lane, now: number): Promise<void> {
   // exact request fails once the owner finished it, and the owner completes only its claim.
   const cancelled = (seen & ~0xffn) | BigInt(CANCELLED);
   if (Atomics.compareExchange(lane.state, 0, seen, cancelled) !== seen) {
+    // The owner answered the request during the probe.
     watch.firing = false;
-    spare(watch, lane);
+    spare(watch, lane, seen);
     return;
   }
   const progress = watch.progress;

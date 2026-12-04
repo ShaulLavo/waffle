@@ -21,8 +21,8 @@ export const OWNER_PROGRESS = Object.freeze({
   /** Watchdog probes the owner answered. */
   PROBES: 3,
   /**
-   * The watchdog's acknowledgement: lanes it judged after the cap passed and left alone,
-   * because the request had finished or the owner finished it during the verdict.
+   * The watchdog's acknowledgement: the id of the last request it judged after the cap passed
+   * and left alone, because the owner had answered it, before or during the verdict.
    */
   SPARED: 4,
 });
@@ -104,14 +104,14 @@ export interface OwnerWatch {
    */
   ownerFailed(error: string): void;
   /**
-   * Before a guest may block on the owner: throws unless the owner thread started. Its start
-   * is awaited with `started`, never here, because a blocked thread cannot receive the owner
-   * Worker's error event.
+   * Before a guest may block on the owner: throws unless this thread awaited `started` and it
+   * resolved. The start is awaited there, never here, because a blocked thread cannot receive
+   * the owner Worker's error event.
    */
   requireStarted(): void;
   /** Resolves once the owner thread started; rejects with its start failure, or after `cap` ms. */
   started(cap: number): Promise<void>;
-  /** How many times the watchdog judged a lane past the cap and left it alone. */
+  /** The last request the watchdog judged past the cap and left alone as answered; 0 if none. */
   spared(): number;
   close(): void;
 }
@@ -140,6 +140,8 @@ export function watchOwner(fault: SharedArrayBuffer, options: OwnerWatchOptions 
   };
   worker.postMessage(watch, [port1]);
   let open = true;
+  /** This thread awaited the owner thread's start, and it succeeded. */
+  let awaited = false;
   return {
     setup: {
       type: "watch",
@@ -161,14 +163,14 @@ export function watchOwner(fault: SharedArrayBuffer, options: OwnerWatchOptions 
       else publishOnce(diagnostic, error);
     },
     requireStarted() {
-      const state = Atomics.load(start, 0);
-      if (state === OWNER_START.READY) return;
-      if (state === OWNER_START.FAILED) throw new Error(readRecord(diagnostic));
+      if (awaited) return;
+      if (Atomics.load(start, 0) === OWNER_START.FAILED) throw new Error(readRecord(diagnostic));
       throw new Error("await the owner harness's ready() before its first channel()");
     },
     async started(cap) {
       await waitAsync(start, 0, OWNER_START.PENDING, cap).value;
       if (Atomics.load(start, 0) !== OWNER_START.READY) throw failure(cap);
+      awaited = true;
     },
     spared: () => Atomics.load(new Int32Array(progress), OWNER_PROGRESS.SPARED),
     close() {

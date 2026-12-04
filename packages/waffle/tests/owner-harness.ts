@@ -231,7 +231,7 @@ export function createOwnerHarness(options: OwnerHarnessOptions) {
     ready(): Promise<void> {
       return owner.watch?.started(OWNER_START_CAP_MS) ?? Promise.resolve();
     },
-    /** How many times the watchdog judged a lane past the cap and left it alone. */
+    /** The last request the watchdog judged past the cap and left alone as answered; 0 if none. */
     spared(): number {
       return owner.watch?.spared() ?? 0;
     },

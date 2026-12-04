@@ -12,7 +12,8 @@
  * file in flight at once, then every thread's state and native stack, collected under one
  * deadline that a signal or the run's end cuts short, and stops the run whether or not
  * collection succeeded; it exits 1. The stack tools run as owned commands too, so none outlives
- * the supervisor or holds its output open. A SIGTERM or SIGINT stops the run and exits 143 or
+ * the supervisor or holds its output open. A progress file it cannot read stops the run and
+ * exits 1 as well. A SIGTERM or SIGINT stops the run and exits 143 or
  * 130, whatever else happened. Otherwise it exits with `bun test`'s code.
  */
 import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -61,7 +62,8 @@ const timer = setInterval(() => {
   if (stop.signal.aborted) return;
   if (!reporterAlive()) return fail();
   if (failed) return;
-  const size = statSync(progress).size;
+  const size = marksSize();
+  if (size === undefined) return fail();
   const now = performance.now();
   if (size !== seen) {
     seen = size;
@@ -91,6 +93,18 @@ function launch(): OwnedCommand {
   } catch (error) {
     rmSync(scratch, { recursive: true, force: true });
     throw error;
+  }
+}
+
+/** The progress file's size; a file that cannot be read fails the run, which then stops. */
+function marksSize(): number | undefined {
+  try {
+    return statSync(progress).size;
+  } catch (error) {
+    console.error(
+      `[test-stall] cannot read the progress marks, stopping the test run: ${String(error)}`,
+    );
+    return undefined;
   }
 }
 
@@ -138,14 +152,14 @@ function reporterAlive(): boolean {
 }
 
 function parentOf(pid: number): number {
-  const stat = readProc(`/proc/${pid}/stat`);
+  const stat = readText(`/proc/${pid}/stat`);
   return Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]);
 }
 
 /** Each test process's last mark: a test in flight, or between tests of a file. */
 function inFlight(): string[] {
   const last = new Map<string, { sign: string; at: number; file: string }>();
-  for (const line of readFileSync(progress, "utf8").split("\n")) {
+  for (const line of readText(progress).split("\n")) {
     const [sign, pid, at, ...file] = line.split(" ");
     if (sign && pid) last.set(pid, { sign, at: Number(at), file: file.join(" ") });
   }
@@ -171,7 +185,7 @@ async function processTree(root: number, signal: AbortSignal): Promise<number[]>
 
 function procChildren(pid: number): string {
   return procTasks(pid)
-    .map((task) => readProc(`/proc/${pid}/task/${task}/children`))
+    .map((task) => readText(`/proc/${pid}/task/${task}/children`))
     .join(" ");
 }
 
@@ -215,16 +229,16 @@ async function capture(command: string[], signal: AbortSignal): Promise<string |
 }
 
 function commandLine(pid: number): string {
-  return readProc(`/proc/${pid}/cmdline`).replaceAll("\0", " ").trim();
+  return readText(`/proc/${pid}/cmdline`).replaceAll("\0", " ").trim();
 }
 
 function procThreads(pid: number): string {
   return procTasks(pid)
     .map((task) => {
-      const stat = readProc(`/proc/${pid}/task/${task}/stat`);
+      const stat = readText(`/proc/${pid}/task/${task}/stat`);
       const name = stat.slice(stat.indexOf("(") + 1, stat.lastIndexOf(")"));
       const state = stat.slice(stat.lastIndexOf(")") + 2).split(" ")[0];
-      const wchan = readProc(`/proc/${pid}/task/${task}/wchan`);
+      const wchan = readText(`/proc/${pid}/task/${task}/wchan`);
       return `  ${task} ${name} state=${state} wchan=${wchan}`;
     })
     .join("\n");
@@ -238,7 +252,7 @@ function procTasks(pid: number): string[] {
   }
 }
 
-function readProc(path: string): string {
+function readText(path: string): string {
   try {
     return readFileSync(path, "utf8");
   } catch {

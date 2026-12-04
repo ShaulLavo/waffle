@@ -31,11 +31,20 @@ const codec = {
   discard() {},
 };
 
-/** Wait, up to the hang cap, until the watchdog judged a lane past the cap and left it alone. */
-async function untilSpared(owner: OwnerHarness): Promise<void> {
+/** The id of the request in a lane's state word. */
+function requestOf(owner: WorkerProcessOwner): number {
+  return Number(Atomics.load(new BigInt64Array(owner.lane, 0, 1), 0) >> 8n);
+}
+
+/**
+ * Wait, up to the hang cap, for the watchdog's verdict on `request`: judged past the cap and
+ * left alone as answered.
+ */
+async function untilSpared(owner: OwnerHarness, request: number): Promise<void> {
+  expect(request).toBeGreaterThan(0);
   const capped = Date.now() + SETTLE_MS;
-  while (!owner.spared() && Date.now() < capped) await Bun.sleep(20);
-  expect(owner.spared()).toBeGreaterThan(0);
+  while (owner.spared() !== request && Date.now() < capped) await Bun.sleep(20);
+  expect(owner.spared()).toBe(request);
 }
 
 /** A threaded harness whose owner thread started, as every threaded call site awaits. */
@@ -84,11 +93,16 @@ test("a blocking spawn the owner never receives fails with the watchdog's record
 test("the watchdog leaves an answered spawn alone after the cap passes", async () => {
   const root = createWorkerProcessTransport({ pid: 1, job: 1, capacity: 3 });
   const owner = await started(root, { thread: true, hangCap: HANG_CAP });
-  const parent = parentClient(root, owner.channel(root));
+  const channel = owner.channel(root);
+  // An idle lane, two watchdog polls past the cap, is never acknowledged: a stale verdict
+  // must not stand in for the request's own.
+  await Bun.sleep(HANG_CAP + 2500);
+  expect(owner.spared()).toBe(0);
+  const parent = parentClient(root, channel);
   const pid = parent.spawn(1, fixtureSpawnRequest());
   expect(pid).toBeGreaterThan(0);
-  // The watchdog acknowledges the finished lane once the cap passed: never a hang.
-  await untilSpared(owner);
+  // The watchdog acknowledges this answered request once the cap passed: never a hang.
+  await untilSpared(owner, requestOf(channel));
   expect(owner.hang()).toBeUndefined();
   owner.dispose();
 }, 30_000);
@@ -102,12 +116,13 @@ test("a spawn the owner finishes while the watchdog probes it is never faulted",
     hangCap: HANG_CAP,
     holdUntilProbe: true,
   });
-  const parent = parentClient(root, owner.channel(root));
+  const channel = owner.channel(root);
+  const parent = parentClient(root, channel);
   const pid = parent.spawn(1, fixtureSpawnRequest());
   expect(pid).toBeGreaterThan(0);
-  // The verdict lost to the owner's completion; once the watchdog acknowledges that, it must
-  // not have recorded a hang or faulted.
-  await untilSpared(owner);
+  // The verdict lost to the owner's completion; once the watchdog acknowledges this request,
+  // it must not have recorded a hang or faulted.
+  await untilSpared(owner, requestOf(channel));
   expect(owner.hang()).toBeUndefined();
   expect(Atomics.load(new Int32Array(owner.fault), 0)).toBe(0);
   owner.dispose();
@@ -195,6 +210,17 @@ test("a channel before the owner thread started refuses at once, and the start s
   expect(() => owner.dispose()).toThrow("named owner start failure");
 }, 90_000);
 
+test("a channel refuses until this thread awaited the start, even once the owner thread is ready", async () => {
+  const root = createWorkerProcessTransport({ pid: 1, job: 1, capacity: 3 });
+  const owner = createOwnerCommits(root, { thread: true });
+  // The owner thread answers an echo only after its service started and signalled READY.
+  await owner.settle();
+  expect(() => owner.channel(root)).toThrow("await the owner harness's ready()");
+  await owner.ready();
+  expect(owner.channel(root).lane).toBeInstanceOf(SharedArrayBuffer);
+  owner.dispose();
+}, 90_000);
+
 test("a lane registered after the watchdog faulted the harness wakes its directory at once", async () => {
   const watchdog = new Worker(new URL("./fixtures/owner-watchdog-worker.ts", import.meta.url), {
     type: "module",
@@ -235,32 +261,35 @@ test("a lane registered after the watchdog faulted the harness wakes its directo
   }
 }, 30_000);
 
-test("racing writers publish one whole first error, and only its writer reports the win", async () => {
+test("racing writers publish one whole first error, visible whole from its first glimpse, and only its writer reports the win", async () => {
   const rounds = 500;
   const records = Array.from({ length: rounds }, () => new SharedArrayBuffer(4096));
   const arrivals = new SharedArrayBuffer(4 * rounds);
   // Different lengths and bytes, so an overwrite or a torn copy cannot pass for either.
   const texts = ["a".repeat(4000), "b".repeat(100)];
   const wins = texts.map(() => new SharedArrayBuffer(4 * rounds));
-  const writers = texts.map(
-    () =>
-      new Worker(new URL("./fixtures/record-writer-worker.ts", import.meta.url), {
-        type: "module",
-      }),
+  // What a reader saw the moment each record's length appeared, while the writers ran: 1 for
+  // a whole text, 2 for anything else.
+  const glimpses = new SharedArrayBuffer(4 * rounds);
+  const race = (message: object) => {
+    const worker = new Worker(new URL("./fixtures/record-writer-worker.ts", import.meta.url), {
+      type: "module",
+    });
+    const done = new Promise((resolve) => {
+      worker.onmessage = resolve;
+    });
+    worker.postMessage(message);
+    return { worker, done };
+  };
+  const threads = [race({ records, arrivals, texts, glimpses })].concat(
+    texts.map((text, index) => race({ records, arrivals, won: wins[index], text })),
   );
   try {
-    await Promise.all(
-      writers.map(
-        (writer, index) =>
-          new Promise((resolve) => {
-            writer.onmessage = resolve;
-            writer.postMessage({ records, arrivals, won: wins[index], text: texts[index] });
-          }),
-      ),
-    );
+    await Promise.all(threads.map((thread) => thread.done));
   } finally {
-    for (const writer of writers) writer.terminate();
+    for (const thread of threads) thread.worker.terminate();
   }
+  expect(Array.from(new Int32Array(glimpses)).filter((glimpse) => glimpse !== 1)).toEqual([]);
   const won = wins.map((cells) => new Int32Array(cells));
   const wrong = records.flatMap((record, round) => {
     const winners = won.flatMap((cells, index) => (cells[round] ? [index] : []));
