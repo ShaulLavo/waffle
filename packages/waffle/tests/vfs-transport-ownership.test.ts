@@ -165,6 +165,31 @@ function createInMemoryCoordinationBus(): () => CoordinationChannel {
   };
 }
 
+test("a guest filesystem request rings the native port with no atomic waiter", async () => {
+  const engine = new VfsEngine();
+  await engine.mount({ at: "/", driver: new TmpfsDriver({ budget: engine.tmpfsBudget }) });
+  const supervisor = new LaneSupervisor({ maxLanes: 1, ownerEpoch: 7 });
+  const dispatcher = new VfsKernelDispatcher(engine, supervisor, { useWaitAsyncDoorbell: false });
+  const { guest, laneId } = attachGuest(supervisor, dispatcher, ROOT_CALLER);
+  const { postMessage, close } = MessagePort.prototype;
+  MessagePort.prototype.postMessage = () => {
+    throw new Error("replacement MessagePort.postMessage used by the VFS doorbell");
+  };
+  try {
+    await guest.mkdir("/doorbell", 0o755);
+    expect((await guest.stat("/doorbell")).kind).toBe("directory");
+    MessagePort.prototype.close = () => {
+      throw new Error("replacement MessagePort.close used by the VFS client");
+    };
+    guest.close();
+  } finally {
+    MessagePort.prototype.postMessage = postMessage;
+    MessagePort.prototype.close = close;
+    guest.close();
+    dispatcher.detachLane(laneId);
+  }
+});
+
 describe("VFS Phase 1 Transport & Ownership", () => {
   test("68 KiB lane budget, coalesced doorbell, multi-frame >64 KiB readv/writev, and fused readFile", async () => {
     const engine = new VfsEngine();
@@ -1292,16 +1317,13 @@ describe("VFS Phase 1 Transport & Ownership", () => {
       // VfsGuestClient multi-frame read cancel gated deterministically right after frame 1 ACK -> STRICT 64 KiB prefix == OFD cursor!
       const cancelLane = sup.admitLane();
       const cancelCh = new MessageChannel();
-      disp.attachLane(cancelLane.view, cancelCh.port1, { caller: pid99 });
       let cancelArmed = false;
-      const origPost = cancelCh.port2.postMessage.bind(cancelCh.port2);
-      cancelCh.port2.postMessage = ((msg: unknown) => {
-        if (cancelArmed && Atomics.load(cancelLane.view.ctrl, WORD_GUEST_FRAME_SEQ) === 1) {
-          cancelArmed = false;
-          Atomics.store(cancelLane.view.ctrl, WORD_CANCEL, 1);
-        }
-        origPost(msg);
-      }) as typeof cancelCh.port2.postMessage;
+      cancelCh.port1.addEventListener("message", () => {
+        if (!cancelArmed || Atomics.load(cancelLane.view.ctrl, WORD_GUEST_FRAME_SEQ) !== 1) return;
+        cancelArmed = false;
+        Atomics.store(cancelLane.view.ctrl, WORD_CANCEL, 1);
+      });
+      disp.attachLane(cancelLane.view, cancelCh.port1, { caller: pid99 });
       const gCancel = new VfsGuestClient({
         laneId: cancelLane.view.laneId,
         sab: cancelLane.view.sab,

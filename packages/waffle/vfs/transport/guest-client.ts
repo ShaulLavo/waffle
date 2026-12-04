@@ -1,4 +1,9 @@
-import { atomicsWaitAsync, atomicsWaitAsyncFor } from "../../proc/intrinsics/host.js";
+import {
+  atomicsWaitAsync,
+  atomicsWaitAsyncFor,
+  closePort,
+  postPortMessage,
+} from "../../proc/intrinsics/host.js";
 import { concatBytes, encodeBytePath } from "../bytes.js";
 import { Errno, VfsErrnoError, type ErrnoCode } from "../errno.js";
 import type { BytePath, CallerContext, DirectoryEntry, EntryVersion, PathStat } from "../types.js";
@@ -212,7 +217,7 @@ export class VfsGuestClient {
 
   close(): void {
     this.statCache.clear();
-    this.port.close();
+    closePort(this.port);
   }
 
   // ---- Synchronous Worker-Thread Entrypoints (real Atomics.wait) ----
@@ -1258,11 +1263,8 @@ export class VfsGuestClient {
       DoorbellState.IDLE,
       DoorbellState.SCHEDULED,
     );
-    if (prev === DoorbellState.IDLE) {
-      if (Atomics.notify(this.view.ctrl, WORD_DOORBELL_STATE, 1) === 0) {
-        this.port.postMessage(0);
-      }
-    }
+    if (prev !== DoorbellState.IDLE) return;
+    if (Atomics.notify(this.view.ctrl, WORD_DOORBELL_STATE, 1) === 0) postPortMessage(this.port, 0);
   }
 
   private waitForNonActiveSync(): number {

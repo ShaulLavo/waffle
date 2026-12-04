@@ -2661,6 +2661,7 @@ dependencies = [
  "hickory-resolver",
  "hmac",
  "http-body-util",
+ "httparse",
  "hyper",
  "hyper-util",
  "libc",

@@ -71,6 +71,12 @@ transport and terminal lifetime helpers, and
 `core/descriptors.ts`. New `proc/*.ts` implementations must be classified as
 checked or trusted; they do not silently escape an old file list.
 
+The guest's VFS doorbell posts through a captured port method when there is no
+atomic waiter. The kernel-side OPFS listener runs in the dedicated VFS kernel
+Worker and receives messages from the separate OPFS I/O Worker. The default
+module Worker launcher runs in the trusted embedding realm and uses that realm's
+Worker constructor.
+
 The TypeScript source check also rejects direct construction through the live
 `MessageChannel` and `BroadcastChannel` globals in runtime code. The dedicated
 VFS, GPU and preview service workers run in their own realms and are exempt.
