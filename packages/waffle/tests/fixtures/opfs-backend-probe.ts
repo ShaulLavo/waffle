@@ -7,7 +7,10 @@
  * OPFS handle budget, so the regression runs this in its own Bun process.
  */
 import { SharedFilesystem } from "../../browser/shared-fs.js";
+import type { ExtentDisk } from "../../vfs/diskfs/disk.js";
 import { attachOpfsIoWorkerPort } from "../../vfs/diskfs/opfs-io-worker.js";
+import { Errno, VfsErrnoError } from "../../vfs/errno.js";
+import { VfsWorkerHostClient } from "../../vfs/worker/host-client.js";
 import { createBrowserWorkspacesApi } from "../../workspaces.js";
 import { installFakeBrowserStorage } from "./fake-browser-storage.js";
 import { FakeOpfsDirectory } from "./fake-opfs.js";
@@ -174,6 +177,50 @@ async function probeLostWhileStartupWaits() {
   letGo();
   await kernel.kernel.handleRequest({ id: 2, type: "dispose" }).catch(() => {});
   return seen;
+}
+
+async function probeUnmountCloseError() {
+  const workspace = "opfs-unmount-close-failure";
+  const lock = `waffle-diskfs-lock-${workspace}`;
+  const fake = new Kernel();
+  const { client, ready } = VfsWorkerHostClient.create(
+    {
+      mounts: [
+        { at: "/", type: "tmpfs" },
+        { at: "/mnt", type: "diskfs", backend: "opfs", workspace, createMountPoint: true },
+      ],
+    },
+    { worker: fake as unknown as Worker },
+  );
+  try {
+    await ready;
+    const mount = client.mounts.list().find(({ volume }) => volume === `diskfs:${workspace}`)!;
+    const [mounted] = Reflect.get(fake.kernel, "mountedDisks") as { driver: object }[];
+    const disk = Reflect.get(mounted!.driver, "disk") as ExtentDisk;
+    const close = disk.close.bind(disk);
+    disk.close = async () => {
+      disk.close = close;
+      await close();
+      throw new VfsErrnoError(Errno.EIO, "OPFS disk close failed");
+    };
+    const heldBefore = locks.held(lock);
+    const result = await outcome(client.mounts.unmount(mount.id));
+    return {
+      heldBefore,
+      result,
+      listed: client.mounts.list().some(({ id }) => id === mount.id),
+      heldAfter: locks.held(lock),
+      workerStopped: PageWorker.io[0]?.terminated,
+      disposed: await outcome(client.dispose()),
+    };
+  } finally {
+    await client.dispose().catch(() => {});
+  }
+}
+
+if (process.argv[2] === "unmount-close-error") {
+  console.log(JSON.stringify(await probeUnmountCloseError()));
+  process.exit(0);
 }
 
 const { id } = await createBrowserWorkspacesApi().create({ name: "on IndexedDB" });

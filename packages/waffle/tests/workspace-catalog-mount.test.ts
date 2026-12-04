@@ -309,6 +309,24 @@ test("a catalog that cannot be read fails EIO, or EACCES where storage is denied
   });
 });
 
+test("unmount releases an OPFS workspace lock and worker when the disk close rejects", async () => {
+  const script = fileURLToPath(new URL("./fixtures/opfs-backend-probe.ts", import.meta.url));
+  const probe = Bun.spawn([process.execPath, script, "unmount-close-error"], {
+    stdout: "pipe",
+    stderr: "inherit",
+  });
+  const output = await new Response(probe.stdout).text();
+  expect(await probe.exited).toBe(0);
+  expect(JSON.parse(output)).toEqual({
+    heldBefore: true,
+    result: Errno.EIO,
+    listed: false,
+    heldAfter: false,
+    workerStopped: true,
+    disposed: "ok",
+  });
+});
+
 test("an OPFS worker failure, early, mid-probe or late, ends only a root whose disk uses that worker", async () => {
   const script = fileURLToPath(new URL("./fixtures/opfs-backend-probe.ts", import.meta.url));
   const probe = Bun.spawn([process.execPath, script], { stdout: "pipe", stderr: "inherit" });
