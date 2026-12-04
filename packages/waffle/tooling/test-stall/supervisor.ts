@@ -1,5 +1,5 @@
 /**
- * The supervisor behind `test-stall-reporter.ts`. It runs `bun test` as an owned command
+ * The supervisor behind `reporter.ts`. It runs `bun test` as an owned command
  * (`scripts/owned-command.ts`): its own process group and, on Linux, every process that carries
  * the command's owner token, so a child a test starts through a shell is retired too. Everything
  * it started is retired before it exits, after a pass, a failure, a stall, a signal, or the
@@ -15,10 +15,10 @@
 import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
-import { CommandCleanupError, startOwned } from "../scripts/owned-command.ts";
+import { CommandCleanupError, startOwned } from "../../scripts/owned-command.ts";
 
-const PACKAGE = join(import.meta.dir, "..");
-const PRELOAD = join(import.meta.dir, "test-progress-preload.ts");
+const PACKAGE = join(import.meta.dir, "..", "..");
+const PRELOAD = join(import.meta.dir, "progress-preload.ts");
 const POLL_MS = 1000;
 /** The longest timer the runtime keeps; the run has no deadline of its own. */
 const NO_DEADLINE_MS = 2 ** 31 - 1;
@@ -28,7 +28,7 @@ const stallMs = Number(process.env.WAFFLE_TEST_STALL_SECONDS ?? 300) * 1000;
 if (!(stallMs > 0)) throw new Error("WAFFLE_TEST_STALL_SECONDS must be a positive number");
 const reporter = Number(process.env.WAFFLE_TEST_REPORTER);
 if (!Number.isInteger(reporter) || reporter <= 0)
-  throw new Error("Run tooling/test-stall-reporter.ts, which starts this supervisor");
+  throw new Error("Run tooling/test-stall/reporter.ts, which starts this supervisor");
 const scratch = mkdtempSync(join(tmpdir(), "waffle-test-progress-"));
 const progress = join(scratch, "marks");
 writeFileSync(progress, "");

@@ -534,7 +534,7 @@ What this PR adds, as diagnostics rather than a fix:
   images it registered, how many requests reached its image ports, uncaught owner errors, and
   whether its thread still answers a probe. The owner thread also faults the harness on an
   escaped error or a `fault` message, as the page does in production.
-- CI runs the package tests through `tooling/test-stall-reporter.ts`. When no test starts or
+- CI runs the package tests through `tooling/test-stall/reporter.ts`. When no test starts or
   ends for 300 s it prints the files in flight per test process and every thread's state and
   native stack, then fails the step. Its supervisor runs `bun test` as an owned command and
   retires everything the run started, including after a signal or the reporter's SIGKILL.

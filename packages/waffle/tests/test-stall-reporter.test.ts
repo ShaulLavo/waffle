@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync }
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-const reporter = join(import.meta.dir, "..", "tooling", "test-stall-reporter.ts");
+const reporter = join(import.meta.dir, "..", "tooling", "test-stall", "reporter.ts");
 const linux = process.platform === "linux";
 /** Hang caps for a run to end or retire; the run itself takes about a second. */
 const SETTLE_MS = 30_000;

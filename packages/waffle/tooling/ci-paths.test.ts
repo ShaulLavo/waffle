@@ -22,7 +22,7 @@ const browserJob = record(jobs.browser);
 const gate = record(jobs.gate);
 const relayServer = record(jobs["relay-server"]);
 const packageTestsCommand =
-  "bun packages/waffle/tooling/test-stall-reporter.ts ./tests --parallel=2 && bun run test:ci";
+  "bun packages/waffle/tooling/test-stall/reporter.ts ./tests --parallel=2 && bun run test:ci";
 if (!Array.isArray(core.steps)) throw new Error("expected core steps");
 if (!Array.isArray(browserJob.steps)) throw new Error("expected browser steps");
 if (!Array.isArray(gate.steps)) throw new Error("expected gate steps");

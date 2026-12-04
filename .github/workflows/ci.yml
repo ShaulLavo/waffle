@@ -721,7 +721,7 @@ jobs:
       - name: Prepare pinned ledger-free allocation reference
         run: bun packages/waffle/tooling/prepare-allocation-reference.ts
       # A stalled run fails with its files in flight and thread stacks instead of hanging the job.
-      - run: bun packages/waffle/tooling/test-stall-reporter.ts ./tests --parallel=2 && bun run test:ci
+      - run: bun packages/waffle/tooling/test-stall/reporter.ts ./tests --parallel=2 && bun run test:ci
       - run: bun run pack
       - uses: actions/upload-artifact@v4
         with:
