@@ -26,7 +26,12 @@ export interface FileChangeSummary {
 export interface FunctionMatch {
   before: FunctionEntry;
   after: FunctionEntry;
-  evidence: "unique-name-and-unchanged-start-line";
+  /**
+   * `unchanged-declaration-line`: same kind and name at the declaration line the diff maps across.
+   * `only-remaining-candidate`: the declaration line changed or moved, and this was the only
+   * unpaired function of that kind and name under the matched parent on either side.
+   */
+  evidence: "unchanged-declaration-line" | "only-remaining-candidate";
 }
 
 export type UnmatchedReason =
@@ -35,8 +40,7 @@ export type UnmatchedReason =
   | "deleted-file"
   | "anonymous"
   | "ambiguous-name"
-  | "ambiguous-parent"
-  | "changed-declaration"
+  | "unmatched-parent"
   | "no-counterpart"
   | "no-line-map";
 
@@ -117,12 +121,8 @@ function unchangedLine(line: number, hunks: readonly DiffHunk[]): number | undef
 
 type FunctionIndex = Map<string, FunctionEntry[]>;
 
-function identity(entry: FunctionEntry): string {
-  return JSON.stringify(entry.ancestors.concat(entry).map(({ name, kind }) => [kind, name]));
-}
-
 function indexFunctions(
-  entries: FunctionEntry[],
+  entries: readonly FunctionEntry[],
   key: (entry: FunctionEntry) => string,
 ): FunctionIndex {
   const index: FunctionIndex = new Map();
@@ -139,94 +139,196 @@ function isAnonymous(name: string): boolean {
   return name === "" || (name.startsWith("<") && name.endsWith(">"));
 }
 
-function identityReason(
-  entry: FunctionEntry,
-  own: FunctionIndex,
-  other: FunctionIndex,
-): UnmatchedReason | undefined {
-  if (isAnonymous(entry.name)) return "anonymous";
-  if (entry.ancestors.some((ancestor) => isAnonymous(ancestor.name))) return "ambiguous-parent";
-  const key = identity(entry);
-  if ((own.get(key)?.length ?? 0) > 1 || (other.get(key)?.length ?? 0) > 1) return "ambiguous-name";
-  if (!other.has(key)) return "no-counterpart";
-  return undefined;
+function nameKey(entry: FunctionEntry, line?: number): string {
+  return JSON.stringify([entry.kind, entry.name, line]);
 }
 
-function parentsMatched(
-  before: FunctionEntry,
-  after: FunctionEntry,
-  matches: Map<string, FunctionMatch>,
-): boolean {
-  const chain: Array<[string, string]> = [];
-  for (const [index, ancestor] of before.ancestors.entries()) {
-    chain.push([ancestor.kind, ancestor.name]);
-    const match = matches.get(JSON.stringify(chain));
-    if (match?.before.line !== ancestor.line || match.after.line !== after.ancestors[index]?.line) {
-      return false;
+type Parents = Map<FunctionEntry, FunctionEntry | undefined>;
+
+/** flattenFunctions emits each file depth-first with parents before children. */
+function parentsOf(entries: readonly FunctionEntry[]): Parents {
+  const parents: Parents = new Map();
+  const open: FunctionEntry[] = [];
+  for (const entry of entries) {
+    const depth = entry.ancestors.length;
+    if (depth > open.length) throw new Error("Function entries are not in parent-first order");
+    open.length = depth;
+    parents.set(entry, open[depth - 1]);
+    open.push(entry);
+  }
+  return parents;
+}
+
+type Siblings = Map<FunctionEntry | undefined, FunctionIndex>;
+
+/** Children of each parent (undefined for top level), grouped by kind and name. */
+function siblingsOf(entries: readonly FunctionEntry[], parents: Parents): Siblings {
+  const children = new Map<FunctionEntry | undefined, FunctionEntry[]>();
+  for (const entry of entries) {
+    const parent = parents.get(entry);
+    const existing = children.get(parent);
+    if (existing) existing.push(entry);
+    else children.set(parent, [entry]);
+  }
+  return new Map(
+    Array.from(children, ([parent, group]) => [
+      parent,
+      indexFunctions(group, (entry) => nameKey(entry)),
+    ]),
+  );
+}
+
+class Pairing {
+  readonly forward = new Map<FunctionEntry, FunctionMatch>();
+  readonly backward = new Map<FunctionEntry, FunctionEntry>();
+
+  pair(before: FunctionEntry, after: FunctionEntry, evidence: FunctionMatch["evidence"]): void {
+    this.forward.set(before, { before, after, evidence });
+    this.backward.set(after, before);
+  }
+
+  has(entry: FunctionEntry): boolean {
+    return this.forward.has(entry) || this.backward.has(entry);
+  }
+}
+
+/**
+ * An unchanged line holds the same text, so functions of the same kind and name that start there
+ * are the same functions, paired in source order. Parents need not match: wrapping or renaming an
+ * enclosing function does not move the declaration.
+ */
+function pairAnchored(
+  before: readonly FunctionEntry[],
+  after: readonly FunctionEntry[],
+  hunks: readonly DiffHunk[],
+  pairing: Pairing,
+): void {
+  const current = indexFunctions(after, (entry) => nameKey(entry, entry.line));
+  const mapped = new Map<FunctionEntry, number>();
+  for (const entry of before) {
+    const line = unchangedLine(entry.line, hunks);
+    if (line !== undefined) mapped.set(entry, line);
+  }
+  const base = indexFunctions(Array.from(mapped.keys()), (entry) =>
+    nameKey(entry, mapped.get(entry)),
+  );
+  for (const [key, group] of base) {
+    const counterparts = current.get(key);
+    if (counterparts?.length !== group.length) continue;
+    group.forEach((entry, index) =>
+      pairing.pair(entry, counterparts[index]!, "unchanged-declaration-line"),
+    );
+  }
+}
+
+function remaining(
+  entries: readonly FunctionEntry[] | undefined,
+  pairing: Pairing,
+): FunctionEntry[] {
+  return (entries ?? []).filter((entry) => !pairing.has(entry));
+}
+
+interface Side {
+  parents: Parents;
+  siblings: Siblings;
+}
+
+function side(entries: readonly FunctionEntry[]): Side {
+  const parents = parentsOf(entries);
+  return { parents, siblings: siblingsOf(entries, parents) };
+}
+
+/**
+ * Pair a moved or re-declared function with the only unpaired function of the same kind and name
+ * under the matched parent, when it is also the only one left on its own side.
+ */
+function pairRemaining(
+  before: readonly FunctionEntry[],
+  base: Side,
+  current: Side,
+  pairing: Pairing,
+): void {
+  for (const entry of before) {
+    if (pairing.has(entry)) continue;
+    const parent = base.parents.get(entry);
+    const counterpart = parent && pairing.forward.get(parent)?.after;
+    if (parent && !counterpart) continue;
+    const key = nameKey(entry);
+    const rivals = remaining(base.siblings.get(parent)?.get(key), pairing);
+    const candidates = remaining(current.siblings.get(counterpart)?.get(key), pairing);
+    if (rivals.length === 1 && candidates.length === 1) {
+      pairing.pair(entry, candidates[0]!, "only-remaining-candidate");
     }
   }
-  return true;
 }
 
-function anchorReason(
+function unmatchedReason(
   entry: FunctionEntry,
-  counterpart: FunctionEntry | undefined,
-  hunks: readonly DiffHunk[] | undefined,
-  matches: Map<string, FunctionMatch>,
-): UnmatchedReason | undefined {
-  if (!counterpart) return undefined;
-  if (!parentsMatched(entry, counterpart, matches)) return "ambiguous-parent";
-  if (hunks === undefined) return "no-line-map";
-  if (unchangedLine(entry.line, hunks) !== counterpart.line) return "changed-declaration";
-  return undefined;
+  own: Side,
+  other: Side,
+  counterpartOf: (entry: FunctionEntry) => FunctionEntry | undefined,
+  pairing: Pairing,
+): UnmatchedReason {
+  const parent = own.parents.get(entry);
+  const counterpart = parent && counterpartOf(parent);
+  if (parent && !counterpart) return "unmatched-parent";
+  const candidates = remaining(other.siblings.get(counterpart)?.get(nameKey(entry)), pairing);
+  if (candidates.length === 0) return "no-counterpart";
+  return isAnonymous(entry.name) ? "anonymous" : "ambiguous-name";
+}
+
+/**
+ * Without a line map nothing pairs; a function of the same kind and name on the other side is
+ * unanchored, not absent.
+ */
+function reportWithoutLineMap(
+  before: readonly FunctionEntry[],
+  after: readonly FunctionEntry[],
+  summary: ChangeSummary,
+): void {
+  const baseNames = new Set(before.map((entry) => nameKey(entry)));
+  const currentNames = new Set(after.map((entry) => nameKey(entry)));
+  const reason = (entry: FunctionEntry, other: ReadonlySet<string>): UnmatchedReason =>
+    other.has(nameKey(entry)) ? "no-line-map" : "no-counterpart";
+  for (const entry of before) summary.baseOnly.push({ entry, reason: reason(entry, currentNames) });
+  for (const entry of after) summary.currentOnly.push({ entry, reason: reason(entry, baseNames) });
 }
 
 function compareModifiedFile(
-  before: FunctionEntry[],
-  after: FunctionEntry[],
-  hunks: DiffHunk[] | undefined,
+  before: readonly FunctionEntry[],
+  after: readonly FunctionEntry[],
+  hunks: readonly DiffHunk[] | undefined,
   summary: ChangeSummary,
 ): void {
-  const baseIndex = indexFunctions(before, identity);
-  const currentIndex = indexFunctions(after, identity);
-  const matches = new Map<string, FunctionMatch>();
-  const reasons = new Map<string, UnmatchedReason>();
+  if (hunks === undefined) {
+    reportWithoutLineMap(before, after, summary);
+    return;
+  }
+  const base = side(before);
+  const current = side(after);
+  const pairing = new Pairing();
+  pairAnchored(before, after, hunks, pairing);
+  pairRemaining(before, base, current, pairing);
 
-  // flattenFunctions visits parents first, so a child cannot outlive a failed parent match.
+  const forward = (entry: FunctionEntry) => pairing.forward.get(entry)?.after;
+  const backward = (entry: FunctionEntry) => pairing.backward.get(entry);
   for (const entry of before) {
-    const key = identity(entry);
-    const counterpart = currentIndex.get(key)?.[0];
-    const reason =
-      identityReason(entry, baseIndex, currentIndex) ??
-      anchorReason(entry, counterpart, hunks, matches);
-    if (reason) {
-      reasons.set(key, reason);
+    const match = pairing.forward.get(entry);
+    if (match) {
+      summary.matched.push(match);
       continue;
     }
-    if (!counterpart) continue;
-    matches.set(key, {
-      before: entry,
-      after: counterpart,
-      evidence: "unique-name-and-unchanged-start-line",
+    summary.baseOnly.push({
+      entry,
+      reason: unmatchedReason(entry, base, current, forward, pairing),
     });
   }
-
-  summary.matched.push(...matches.values());
-  for (const entry of before) {
-    const key = identity(entry);
-    if (!matches.has(key)) {
-      summary.baseOnly.push({ entry, reason: reasons.get(key) ?? "no-counterpart" });
-    }
-  }
   for (const entry of after) {
-    const key = identity(entry);
-    if (!matches.has(key)) {
-      summary.currentOnly.push({
-        entry,
-        reason:
-          reasons.get(key) ?? identityReason(entry, currentIndex, baseIndex) ?? "no-counterpart",
-      });
-    }
+    if (pairing.backward.has(entry)) continue;
+    summary.currentOnly.push({
+      entry,
+      reason: unmatchedReason(entry, current, base, backward, pairing),
+    });
   }
 }
 

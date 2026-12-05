@@ -279,7 +279,7 @@ test("CLI leads with a 3 to 25 regression hidden below unchanged maximum, P95 an
     expect(comparison.changes.matched[0]).toMatchObject({
       before: { name: "hiddenRegression", cognitive: 3, cyclomatic: 4 },
       after: { name: "hiddenRegression", cognitive: 25, cyclomatic: 26 },
-      evidence: "unique-name-and-unchanged-start-line",
+      evidence: "unchanged-declaration-line",
     });
     expect(comparison.changes.currentOnly).toEqual([]);
     expect(comparison.changes.baseOnly).toEqual([]);

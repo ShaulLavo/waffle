@@ -100,8 +100,8 @@ function matchedFunctions(lines: string[], comparison: Comparison, limit: number
   const entries = comparison.changes.matched.toSorted(compareMatches);
   lines.push(`### Matched functions (${entries.length})`);
   const rows = entries.map(
-    ({ before, after }) =>
-      `| ${functionName(after)} | ${escapeCell(after.kind)} | ${context(after)} | ${location(before, comparison.sources, "base")} | ${location(after, comparison.sources)} | ${scoreChange(before.cognitive, after.cognitive)} | ${scoreChange(before.cyclomatic, after.cyclomatic)} |`,
+    ({ before, after, evidence }) =>
+      `| ${functionName(after)} | ${escapeCell(after.kind)} | ${context(after)} | ${location(before, comparison.sources, "base")} | ${location(after, comparison.sources)} | ${scoreChange(before.cognitive, after.cognitive)} | ${scoreChange(before.cyclomatic, after.cyclomatic)} | ${evidence} |`,
   );
   table(
     lines,
@@ -113,6 +113,7 @@ function matchedFunctions(lines: string[], comparison: Comparison, limit: number
       "Current source",
       "Cognitive",
       "Cyclomatic",
+      "Matched by",
     ],
     rows,
     limit,
@@ -152,7 +153,7 @@ function changedFunctions(lines: string[], comparison: Comparison, limit: number
     "",
     "This includes unchanged functions in changed files. cccc supplies start lines, not body ranges; the report does not claim exact changed-body attribution.",
     "",
-    "Deltas require a unique named function and named function-ancestor chain, with unchanged declaration lines mapped through the diff. Anonymous, ambiguous or unanchored definitions remain separate; file moves are represented as additions and deletions. Missing counterparts are never scored as zero.",
+    "A pair is a function of the same kind and name whose declaration line the diff leaves unchanged, or, when the declaration changed, the only unpaired function of that kind and name under the matched parent on both sides. Ambiguous candidates remain separate; file moves are represented as additions and deletions. Missing counterparts are never scored as zero.",
     "",
     sources.currentRevision
       ? `Current source: commit \`${sources.currentRevision}\`. Base source: merge base \`${sources.baseRevision}\`.`

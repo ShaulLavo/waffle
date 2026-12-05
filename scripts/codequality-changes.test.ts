@@ -95,9 +95,9 @@ test("a local 3-to-25 increase is included with unchanged-score neighbors in the
     ["edited", 3, 25],
     ["neighbor", 1, 1],
   ]);
-  expect(
-    summary.matched.every((match) => match.evidence === "unique-name-and-unchanged-start-line"),
-  ).toBe(true);
+  expect(summary.matched.every((match) => match.evidence === "unchanged-declaration-line")).toBe(
+    true,
+  );
   expect(summary.currentOnly).toEqual([]);
   expect(summary.baseOnly).toEqual([]);
 });
@@ -120,45 +120,229 @@ test("multiple insertions and deletions map later declarations without relying o
   expect(summary.matched.map(({ after }) => after.name)).toEqual(["start", "middle", "end"]);
 });
 
-test("changed signatures and unexplained line moves remain unmatched without zero-valued counterparts", () => {
+test("a changed or moved declaration pairs with the only remaining same-named candidate", () => {
   const base = report(file("src/main.ts", [fn("signature", 2, 3), fn("moved", 10, 4)]));
   const current = report(file("src/main.ts", [fn("signature", 2, 25), fn("moved", 11, 5)]));
   const summary = summarizeChanges(base, current, changed("@@ -2 +2 @@"));
-  expect(summary.matched).toEqual([]);
   expect(
-    summary.baseOnly.map(({ entry, reason }) => [entry.name, entry.cognitive, reason]),
+    summary.matched.map(({ before, after, evidence }) => [
+      before.name,
+      before.cognitive,
+      after.cognitive,
+      evidence,
+    ]),
   ).toEqual([
-    ["signature", 3, "changed-declaration"],
-    ["moved", 4, "changed-declaration"],
+    ["signature", 3, 25, "only-remaining-candidate"],
+    ["moved", 4, 5, "only-remaining-candidate"],
   ]);
-  expect(
-    summary.currentOnly.map(({ entry, reason }) => [entry.name, entry.cognitive, reason]),
-  ).toEqual([
-    ["signature", 25, "changed-declaration"],
-    ["moved", 5, "changed-declaration"],
-  ]);
+  expect(summary.baseOnly).toEqual([]);
+  expect(summary.currentOnly).toEqual([]);
 });
 
-test("duplicate method names on either side stay ambiguous even when their lines coincide", () => {
+test("repeated names in one scope pair by declaration line: constructors and overloads", () => {
+  const ctor = (line: number, cognitive = 1) =>
+    fn("constructor", line, cognitive, { kind: "constructor" });
   const base = report(
     file("src/main.ts", [
-      fn("run", 2, 3, { kind: "method" }),
+      fn("over", 1),
+      fn("over", 2),
+      fn("over", 3, 4),
+      ctor(10, 2),
+      ctor(20, 3),
+      ctor(30, 4),
+    ]),
+  );
+  // Two lines inserted above the second class; its constructor body grew.
+  const current = report(
+    file("src/main.ts", [
+      fn("over", 1),
+      fn("over", 2),
+      fn("over", 3, 6),
+      ctor(10, 2),
+      ctor(22, 9),
+      ctor(32, 4),
+    ]),
+  );
+  const summary = summarizeChanges(base, current, changed("@@ -15,0 +16,2 @@\n@@ -24 +26 @@"));
+  expect(
+    summary.matched.map(({ before, after, evidence }) => [
+      before.name,
+      before.line,
+      after.line,
+      after.cognitive,
+      evidence,
+    ]),
+  ).toEqual([
+    ["over", 1, 1, 1, "unchanged-declaration-line"],
+    ["over", 2, 2, 1, "unchanged-declaration-line"],
+    ["over", 3, 3, 6, "unchanged-declaration-line"],
+    ["constructor", 10, 10, 2, "unchanged-declaration-line"],
+    ["constructor", 20, 22, 9, "unchanged-declaration-line"],
+    ["constructor", 30, 32, 4, "unchanged-declaration-line"],
+  ]);
+  expect(summary.baseOnly.concat(summary.currentOnly)).toEqual([]);
+});
+
+test("repeated names whose declarations changed stay ambiguous instead of guessing", () => {
+  const base = report(
+    file("src/main.ts", [
+      fn("over", 1, 1),
+      fn("over", 2, 2),
+      fn("over", 3, 3),
+      fn("run", 10, 3, { kind: "method" }),
       fn("run", 20, 7, { kind: "method" }),
     ]),
   );
-  const current = report(file("src/main.ts", [fn("run", 2, 25, { kind: "method" })]));
-  for (const [before, after] of [
-    [base, current],
-    [current, base],
-  ] as const) {
-    const summary = summarizeChanges(before, after, changed(""));
-    expect(summary.matched).toEqual([]);
-    expect(summary.baseOnly.concat(summary.currentOnly).map(({ reason }) => reason)).toEqual([
-      "ambiguous-name",
-      "ambiguous-name",
-      "ambiguous-name",
+  const current = report(
+    file("src/main.ts", [
+      fn("over", 1, 1),
+      fn("over", 2, 5),
+      fn("over", 3, 6),
+      fn("run", 10, 25, { kind: "method" }),
+    ]),
+  );
+  const summary = summarizeChanges(base, current, changed("@@ -2,2 +2,2 @@\n@@ -10 +10 @@"));
+  expect(summary.matched.map(({ before }) => [before.name, before.line])).toEqual([["over", 1]]);
+  expect(summary.baseOnly.map(({ entry, reason }) => [entry.name, entry.line, reason])).toEqual([
+    ["over", 2, "ambiguous-name"],
+    ["over", 3, "ambiguous-name"],
+    ["run", 10, "ambiguous-name"],
+    ["run", 20, "ambiguous-name"],
+  ]);
+  expect(summary.currentOnly.map(({ entry, reason }) => [entry.name, entry.line, reason])).toEqual([
+    ["over", 2, "ambiguous-name"],
+    ["over", 3, "ambiguous-name"],
+    ["run", 10, "ambiguous-name"],
+  ]);
+});
+
+test("same-named object-literal members under one parent pair by declaration line", () => {
+  const getter = (line: number, cognitive = 1) => fn("get", line, cognitive, { kind: "arrow" });
+  const base = report(
+    file("src/main.ts", [fn("borrow", 1, 1, { children: [getter(5), getter(12, 2)] })]),
+  );
+  const current = report(
+    file("src/main.ts", [fn("borrow", 1, 1, { children: [getter(6), getter(13, 4)] })]),
+  );
+  const summary = summarizeChanges(base, current, changed("@@ -3,0 +4 @@"));
+  expect(
+    summary.matched.map(({ before, after }) => [before.name, before.line, after.line]),
+  ).toEqual([
+    ["borrow", 1, 1],
+    ["get", 5, 6],
+    ["get", 12, 13],
+  ]);
+  expect(summary.baseOnly.concat(summary.currentOnly)).toEqual([]);
+});
+
+test("anonymous callbacks, including several on one line, pair in source order", () => {
+  const arrow = (line: number, cognitive = 0, children?: FunctionReport[]) =>
+    fn("<anonymous>", line, cognitive, { kind: "arrow", children });
+  const base = report(
+    file("src/main.ts", [
+      fn("chain", 1, 1, { children: [arrow(2, 1), arrow(2, 2)] }),
+      arrow(10, 0, [arrow(11)]),
+    ]),
+  );
+  const current = report(
+    file("src/main.ts", [
+      fn("chain", 1, 1, { children: [arrow(2, 1), arrow(2, 2)] }),
+      arrow(12, 0, [arrow(13, 5)]),
+    ]),
+  );
+  const summary = summarizeChanges(base, current, changed("@@ -5,0 +6,2 @@"));
+  expect(
+    summary.matched.map(({ before, after }) => [before.line, after.line, after.cognitive]),
+  ).toEqual([
+    [1, 1, 1],
+    [2, 2, 1],
+    [2, 2, 2],
+    [10, 12, 0],
+    [11, 13, 5],
+  ]);
+  expect(summary.baseOnly.concat(summary.currentOnly)).toEqual([]);
+});
+
+test("named functions nested in anonymous callbacks pair through their unchanged lines", () => {
+  for (const name of ["<anonymous>", "<closure>"]) {
+    const base = report(
+      file("src/main.ts", [
+        fn(name, 1, 1, {
+          kind: "arrow",
+          children: [fn("terminate", 3, 1, { kind: "method" }), fn("connect", 6)],
+        }),
+      ]),
+    );
+    const current = report(
+      file("src/main.ts", [
+        fn(name, 1, 1, {
+          kind: "arrow",
+          children: [fn("terminate", 3, 4, { kind: "method" }), fn("connect", 6)],
+        }),
+      ]),
+    );
+    const summary = summarizeChanges(base, current, changed("@@ -4 +4 @@"));
+    expect(summary.matched.map(({ after }) => [after.name, after.cognitive])).toEqual([
+      [name, 1],
+      ["terminate", 4],
+      ["connect", 1],
     ]);
+    expect(summary.baseOnly.concat(summary.currentOnly)).toEqual([]);
   }
+});
+
+test("a changed declaration still anchors its children, including an anonymous wrapper", () => {
+  const base = report(
+    file("src/main.ts", [
+      fn("scriptLaunch", 1, 2, {
+        children: [fn("<anonymous>", 6, 0, { kind: "arrow", children: [fn("fallback", 7)] })],
+      }),
+    ]),
+  );
+  const current = report(
+    file("src/main.ts", [
+      fn("scriptLaunch", 1, 1, {
+        children: [fn("<anonymous>", 9, 0, { kind: "arrow", children: [fn("fallback", 10)] })],
+      }),
+    ]),
+  );
+  const summary = summarizeChanges(base, current, changed("@@ -1 +1,4 @@"));
+  expect(
+    summary.matched.map(({ before, after, evidence }) => [before.name, after.line, evidence]),
+  ).toEqual([
+    ["scriptLaunch", 1, "only-remaining-candidate"],
+    ["<anonymous>", 9, "unchanged-declaration-line"],
+    ["fallback", 10, "unchanged-declaration-line"],
+  ]);
+  expect(summary.baseOnly.concat(summary.currentOnly)).toEqual([]);
+});
+
+test("anonymous callbacks whose declarations changed pair only when a single candidate remains", () => {
+  const arrow = (line: number, cognitive = 0) =>
+    fn("<anonymous>", line, cognitive, { kind: "arrow" });
+  const base = report(
+    file("src/main.ts", [fn("run", 1, 1, { children: [arrow(2, 1), arrow(3, 2)] })]),
+  );
+  const single = report(
+    file("src/main.ts", [fn("run", 1, 1, { children: [arrow(2, 4), arrow(3, 2)] })]),
+  );
+  const one = summarizeChanges(base, single, changed("@@ -2 +2 @@"));
+  expect(one.matched.map(({ after, evidence }) => [after.line, evidence])).toEqual([
+    [1, "unchanged-declaration-line"],
+    [2, "only-remaining-candidate"],
+    [3, "unchanged-declaration-line"],
+  ]);
+  const both = report(
+    file("src/main.ts", [fn("run", 1, 1, { children: [arrow(2, 4), arrow(3, 5)] })]),
+  );
+  const two = summarizeChanges(base, both, changed("@@ -2,2 +2,2 @@"));
+  expect(two.matched.map(({ after }) => after.name)).toEqual(["run"]);
+  expect(two.baseOnly.concat(two.currentOnly).map(({ reason }) => reason)).toEqual([
+    "anonymous",
+    "anonymous",
+    "anonymous",
+    "anonymous",
+  ]);
 });
 
 test("distinct matched function parents disambiguate repeated child names", () => {
@@ -183,34 +367,23 @@ test("distinct matched function parents disambiguate repeated child names", () =
   ]);
 });
 
-test("anonymous functions and their named descendants never acquire confident deltas", () => {
-  for (const name of ["<anonymous>", "<closure>"]) {
-    const base = report(file("src/main.ts", [fn(name, 1, 1, { children: [fn("child", 3)] })]));
-    const current = structuredClone(base);
-    const summary = summarizeChanges(base, current, changed(""));
-    expect(summary.matched).toEqual([]);
-    expect(summary.baseOnly.map(({ reason }) => reason)).toEqual(["anonymous", "ambiguous-parent"]);
-    expect(summary.currentOnly.map(({ reason }) => reason)).toEqual([
-      "anonymous",
-      "ambiguous-parent",
-    ]);
-  }
-});
-
-test("children need every parent to match even when their own declaration lines survive", () => {
+test("children of a removed or added function report the unmatched parent", () => {
   const base = report(
     file("src/main.ts", [
-      fn("parent", 1, 1, {
-        children: [fn("child", 3, 1, { children: [fn("grandchild", 5)] })],
-      }),
+      fn("removed", 1, 1, { children: [fn("child", 3, 1, { children: [fn("grandchild", 5)] })] }),
     ]),
   );
-  const summary = summarizeChanges(base, structuredClone(base), changed("@@ -1 +1 @@"));
+  const current = report(file("src/main.ts", [fn("added", 1, 1, { children: [fn("helper", 3)] })]));
+  const summary = summarizeChanges(base, current, changed("@@ -1,5 +1,3 @@"));
   expect(summary.matched).toEqual([]);
-  expect(summary.currentOnly.map(({ reason }) => reason)).toEqual([
-    "changed-declaration",
-    "ambiguous-parent",
-    "ambiguous-parent",
+  expect(summary.baseOnly.map(({ entry, reason }) => [entry.name, reason])).toEqual([
+    ["removed", "no-counterpart"],
+    ["child", "unmatched-parent"],
+    ["grandchild", "unmatched-parent"],
+  ]);
+  expect(summary.currentOnly.map(({ entry, reason }) => [entry.name, reason])).toEqual([
+    ["added", "no-counterpart"],
+    ["helper", "unmatched-parent"],
   ]);
 });
 
@@ -303,7 +476,7 @@ test("every function in changed files is covered once per side without modifying
   expect(coveredAfter).toHaveLength(flattenFunctions(current).length);
   expect(new Set(coveredBefore).size).toBe(coveredBefore.length);
   expect(new Set(coveredAfter).size).toBe(coveredAfter.length);
-  expect(summary.matched).toHaveLength(1);
+  expect(summary.matched.map(({ after }) => after.name)).toEqual(["same", "<anonymous>"]);
   expect(JSON.stringify({ base, current })).toBe(original);
   expect(() =>
     summarizeChanges(base, current, [

@@ -97,13 +97,22 @@ from the same measurements, without running the analyzer again. `--json` also
 retains complete data regardless of the Markdown preview size. The top twenty
 repository hotspots remain a bounded background view.
 
-Matching is deliberately conservative. A pair needs the same file path, a unique
-named function with the same kind and ancestor chain, an unchanged declaration
-line mapped through the Git diff, and matched parents. Anonymous functions,
-ambiguous names and changed declaration lines remain unmatched. File renames are
+Matching runs in two passes within one file path. First, each base function is
+mapped through the Git diff: when its declaration line is unchanged, it pairs with
+the current function of the same kind and name that starts on the mapped line
+(`unchanged-declaration-line`). Several functions of the same kind and name on one
+unchanged line pair in source order. This anchors anonymous callbacks, repeated
+names such as class constructors, and functions nested in anonymous callbacks,
+because an unchanged line holds the same text. Second, a function whose
+declaration line changed or moved pairs with the only unpaired function of the
+same kind and name under its matched parent, when that candidate is also unique on
+the base side (`only-remaining-candidate`). Anything else stays unmatched with a
+reason: `no-counterpart` (no candidate remains), `ambiguous-name` or `anonymous`
+(several candidates remain), or `unmatched-parent` (its enclosing function has no
+pair). File renames are
 shown as additions and deletions. Type changes, and files removed from the index
 but recreated in the working tree, are reported as `replaced` and stay unmatched.
-Movement, extraction and stable symbol identity are not inferred. cccc does not report complete function source ranges, so the
+Extraction and stable symbol identity are not inferred. cccc does not report complete function source ranges, so the
 section includes all functions in a changed file, including functions whose bodies
 did not change. It does not claim that every listed function was edited.
 The analyzer also omits enclosing class, impl and receiver identities; a matched
