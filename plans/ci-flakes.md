@@ -197,49 +197,64 @@ Each passed on rerun with no code change, and none touches the code those PRs ch
   assertion: --corrupt-range`. It recurred for `--malformed-map` in run 47312742410, and the
   cause is now found and fixed: see "GPU completions terminal decision" below.
 
-## WebKit IndexedDB page crash, 2026-12-04
+## WebKit IndexedDB page crash, 2026-12-04 (fixed)
 
 Run 47418842800 (job 145341688090, PR 941 at fd9340c9), browser matrix,
 `testing/storage-browser-runner.ts webkit`: "IndexedDB independent workspaces never observe each
 other's files" failed when the WebKit page crashed (`page crash` in the case diagnostics, right
 after it loaded `/fs-worker.js`), then `evaluate: Target page, context or browser has been
-closed`. The other 20 IndexedDB and 12 OPFS WebKit cases passed. PR 941 changes no storage or
-browser code, and this job passed at its four earlier heads, including d92d8773 with the same
-production change.
+closed`. Run 47517414591 (job 145665943193) failed the same way in "IndexedDB reports a future
+control schema over a superblock at a key extending slot 0 as an I/O error".
 
-Reproduced on the PC, 2026-12-04, Linux WebKit 2370, with `stress-ng` loading all 28 cores and
-`STORAGE_TEST_FILTER="IndexedDB independent workspaces"`: 1 failure in 33, 1 in 43 and 1 in 80
-runs. 120 runs with extra kernel tracing passed. Every failure has the same shape:
+**Cause.** WebKit bug 316265, fixed upstream in 324808@main (2026-10-27) but not in any Playwright
+WebKit build yet: Playwright's newest roll is based on WebKit from 2026-09-17. WebKit delivers a
+Worker's IndexedDB replies on the main thread. For a commit, the old
+`IDBConnectionProxy::didCommitTransaction` takes the Worker's transaction into a local reference,
+posts `didCommit` to the Worker, and only then drops that reference. The storage cases run the
+filesystem in a dedicated Worker, so the kernel Worker is nested and its owner terminates it from
+a worker thread as soon as the kernel answers `dispose`, or a failed `init`. Under CPU load the
+main thread can still be between that post and that release when the kernel has seen `complete`,
+closed the volume, replied, and been torn down. The main thread then drops the last reference and
+destroys a Worker-owned `EventTarget`, and `EventListenerMap`'s thread-affinity `RELEASE_ASSERT`
+aborts WebContent. The main-thread stack in the core dump: `abort` ← `WTFCrashWithInfo` ←
+`EventListenerMap::releaseAssertOrSetThreadUID` ← `EventTarget::~EventTarget` ←
+`IDBTransaction::~IDBTransaction` ← `IDBConnectionToServer::didCommitTransaction` ←
+`WebIDBConnectionToServer` IPC. Playwright's `libWPEWebKit` is stripped, so the frames were named
+from the file and function strings each `WTFCrashWithInfo` call passes, and from
+`IDBConnectionProxy`'s member offsets. WebKit reports the crash only after the core dump is
+written, 85 to 190 s later with the large Wasm reservations, so the page looks hung until then.
 
-- The case opens workspace 0, writes, disposes it, opens workspace 1, stats, writes, then calls
-  `dispose()`. At that moment the WebContent process aborts: SIGABRT with `si_code` SI_TKILL,
-  on its main thread, inside a task dispatched from its GLib main loop. The core dump
-  timestamps match the second `dispose()` to the second in both traced failures.
-- WebKit reports the crash (`WebProcessProxy::processDidTerminateOrFailedToLaunch:
-  reason=Crash`) only once systemd-coredump has written the core, 85 to 190 s later on the PC,
-  because the process reserves large Wasm memories. Until then the page looks hung. CI's 30 s
-  gap is likely the same delay. It is not a Waffle hang, not the 180 s case timeout, and not
-  memory: the host had over 13 GiB free and WebKit logged no memory-limit termination.
-- Playwright's WebKit is stripped, so the aborting frame has no name yet.
+**Fix.** Before the kernel sends the reply that lets its owner stop it (`dispose`, or a failed
+`init`), it waits for one main-thread round trip (`vfs/worker/main-thread-grace.ts`,
+`navigator.locks.query()`, which WebKit answers through the main thread). The main thread runs
+one task at a time, so every IndexedDB reply the kernel has already observed has then finished
+its delivery there, the same guarantee as an RCU grace period. The workspace catalog read now
+settles on its transaction's `complete`, so its commit is observed too.
+`tests/kernel-main-thread-grace.test.ts` holds that both replies wait for the round trip.
 
-The storage runner now keeps each case's `pw:browser` log in its failure report: WebKit's
-stderr, with `WEBKIT_DEBUG=Process,MemoryPressure` sent there, and the browser's exit. It also
-records the host's free memory at a page crash. Aborting a case's WebContent processes on
-purpose shows the `reason=Crash` lines in that report.
+**Evidence.** WebKit 2370 with the runner, WebKit and `stress-ng --cpu 8` pinned to 4 CPUs:
 
-Next step: find what in the second `dispose()` makes WebKit abort. It asks the kernel to
-dispose, which syncs and closes the IndexedDB volume and releases the workspace Web Lock, and
-then the page terminates the kernel Worker. Bisect by skipping or reordering those steps under
-the same load, and compare the core dump's time with each step. Naming the WebKit frame needs a WebKit build with
-symbols. If the abort is WebKit's, record it in `/work/reports/upstream-bugs/README.md` and
-keep Waffle's order of operations away from it. Reproduce with, from the repository root:
+- Before (main with the per-case browser log): "IndexedDB independent workspaces never observe
+  each other's files" crashed 4 times in 200 runs, every time with the stack above. The five
+  "reports a future control schema over ..." cases passed 375 runs (75 each); that family
+  crashed once in CI but did not reproduce here.
+- After: "independent workspaces" passed 600 of 600 runs, and the five failed-open cases passed
+  750 of 750 (150 each). No WebContent process aborted.
+
+Each storage case keeps its `pw:browser` log in its failure report: WebKit's stderr, with
+`WEBKIT_DEBUG=Process,MemoryPressure`, and the browser's exit. A page crash also records the host's
+free memory. Reproduce with, from the repository root:
 
 ```sh
-stress-ng --cpu 0 --cpu-load 100 &
-STORAGE_TEST_FILTER="IndexedDB independent workspaces" STORAGE_TEST_REPEAT=80 \
+stress-ng --cpu 8 --taskset 0-3 &
+taskset -c 0-3 env STORAGE_TEST_FILTER="IndexedDB independent workspaces" STORAGE_TEST_REPEAT=200 \
   bun packages/waffle/testing/storage-browser-runner.ts webkit
 kill %1
 ```
+
+Not covered: an IndexedDB request the kernel stopped waiting for (a cancelled open) can still
+be answered while its Worker is torn down. That needs a disposal during an abandoned startup
+racing a reply, and it ends once Playwright ships a WebKit with 324808@main.
 
 ## Known cleanup limit
 
