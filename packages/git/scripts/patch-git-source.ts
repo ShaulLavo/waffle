@@ -885,24 +885,26 @@ class GitWalkerFs {
     return new this.ConstructEntry(filepath)
   }
 
-  // Waffle: the rows without those of staged files missing from a directory whose lookup by
-  // name failed: each is looked up again, and one that fails for another reason than a missing
-  // file (upstream's lstat gives null for ENOENT and ENOTDIR, native's \`is_missing_file_error\`)
-  // is reported, \`perror\` style, through the command's hook and loses its row, as native's
-  // \`run_diff_files\` reports it and moves on. Other files skipped the lookup, so this runs
-  // only after the walk. Native reports in index order, by bytes, where the walk puts \`D/f\`
-  // before \`D.note/f\`.
-  async _dropUnreadable(rows) {
+  // Waffle: the rows, after each staged file missing from a directory whose lookup by name
+  // failed is looked up again. One that fails for another reason than a missing file (upstream's
+  // lstat gives null for ENOENT and ENOTDIR, native's \`is_missing_file_error\`) has no work-tree
+  // side, as native's \`run_diff_files\` reports it and moves on: its row keeps its staged change,
+  // with the work tree taken as matching the index, and an unchanged one is dropped. \`report\`,
+  // or else the command's hook, which prints \`perror\` style, is told each failure in index
+  // order, by bytes, where the walk puts \`D/f\` before \`D.note/f\`. Other files skipped the
+  // lookup, so this runs only after the walk.
+  async _dropUnreadable(rows, report = (path, error) => this._hooks.unreadable(path, error)) {
     if (!this._unsearchable.size) return rows
     const kept = [];
     const unreadable = [];
     for (const row of rows) {
       const error = await this._unreadable(row);
       if (error) unreadable.push([row[0], error]);
-      else kept.push(row);
+      if (!error) kept.push(row);
+      else if (row[3] !== 1) kept.push([row[0], row[1], 2, 2]);
     }
     unreadable.sort(([left], [right]) => compareStrings(left, right));
-    for (const [filepath, error] of unreadable) await this._hooks.unreadable(filepath, error);
+    for (const [filepath, error] of unreadable) await report(filepath, error);
     return kept
   }
 
@@ -1108,7 +1110,7 @@ class GitWalkerFs {
     err.caller = 'git.statusMatrix';`,
     patched: `    });
     // Waffle: see GitWalkerFs#_dropUnreadable.
-    return await workdirWalk.walker._dropUnreadable(rows)
+    return await workdirWalk.walker._dropUnreadable(rows, unreadable)
   } catch (err) {
     err.caller = 'git.statusMatrix';`,
     core: true,
@@ -3002,6 +3004,9 @@ const checkoutParityHunks: SourceHunk[] = [
   // Waffle: list a repository inside the work tree as one untracked entry, \`sub/\`, as
   // native lists untracked entries; see GitWalkerFs#readdir.
   nested = false,
+  // Waffle: told each file a lookup by name could not lstat, in place of the command's hook;
+  // see GitWalkerFs#_dropUnreadable.
+  unreadable,
 }) {`,
     core: true,
   },

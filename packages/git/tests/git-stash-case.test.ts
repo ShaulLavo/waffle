@@ -1093,6 +1093,130 @@ test("git status over deleted files in an unsearchable directory matches native"
   }
 });
 
+/** A repository whose `D` can be listed but not searched, after `setup` ran in it. */
+interface Unsearchable {
+  readonly name: string;
+  readonly setup: (dir: string, git: Git) => void;
+  readonly argv: string[];
+  readonly expected: [number, string, string];
+  /** `git diff --cached --name-status` afterwards; the failing pushes leave the index alone. */
+  readonly index: string;
+}
+
+interface Run {
+  readonly status: number | null;
+  readonly stdout: string;
+  readonly stderr: string;
+}
+
+const denied = (...paths: string[]) => paths.map((path) => `${path}: Permission denied\n`).join("");
+const cannotProcess = (path: string) =>
+  `error: lstat("${path}"): Permission denied\nfatal: Unable to process path ${path}\n` +
+  "Cannot save the current worktree state\n";
+
+/** `D/a` edited and `D/new` added, both staged, then removed with `D/f`. */
+function stagedInUnsearchable(dir: string, git: Git) {
+  write(dir, { "D/a": "a\n", "D/f": "f\n" });
+  git("add", "D");
+  git("commit", "-q", "-m", "d");
+  write(dir, { "D/a": "a2\n", "D/new": "new\n" });
+  git("add", "D");
+  for (const path of ["D/a", "D/new", "D/f"]) rmSync(join(dir, path));
+}
+
+/** `D/f` and `D/g` removed, and `x` edited but not staged. */
+function editedBesideUnsearchable(dir: string, git: Git) {
+  write(dir, { "D/f": "f\n", "D/g": "g\n", x: "x\n" });
+  git("add", "D", "x");
+  git("commit", "-q", "-m", "d");
+  write(dir, { x: "x2\n" });
+  for (const path of ["D/f", "D/g"]) rmSync(join(dir, path));
+}
+
+const stagedIndex = "M\tD/a\nA\tD/new\n";
+const unsearchables: Unsearchable[] = [
+  {
+    name: "status keeps staged files",
+    setup: stagedInUnsearchable,
+    argv: ["status", "--porcelain", "--untracked-files=all"],
+    expected: [0, "M  D/a\nA  D/new\n", denied("D/a", "D/f", "D/new")],
+    index: stagedIndex,
+  },
+  {
+    name: "stash push with staged files fails quietly",
+    setup: stagedInUnsearchable,
+    argv: ["stash", "push"],
+    expected: [128, "", cannotProcess("D/a")],
+    index: stagedIndex,
+  },
+  {
+    name: "stash with staged files fails quietly",
+    setup: stagedInUnsearchable,
+    argv: ["stash"],
+    expected: [1, "", cannotProcess("D/a")],
+    index: stagedIndex,
+  },
+  {
+    name: "stash push with an unstaged edit fails",
+    setup: editedBesideUnsearchable,
+    argv: ["stash", "push"],
+    expected: [128, "", denied("D/f", "D/g") + denied("D/f", "D/g") + cannotProcess("D/f")],
+    index: "",
+  },
+];
+
+/**
+ * Native looks up each tracked file the listing lacks by name; one in a directory that can be
+ * listed but not searched has no work-tree side, so `status` keeps only its staged change and
+ * `stash push` refuses before saving anything. Its quiet check of the index against HEAD comes
+ * first, so with staged changes it fails without the `perror` lines.
+ */
+for (const { name, setup, argv, expected, index } of unsearchables)
+  test(`git ${name} when D cannot be searched, as native`, {
+    skip: process.getuid?.() === 0,
+  }, async () => {
+    const scratch = mkdtempSync(join(tmpdir(), "waffle-git-unsearchable-"));
+    const repository = (who: string) => {
+      const dir = join(scratch, who);
+      mkdirSync(dir);
+      const git = nativeIn(dir);
+      git("init", "-q", "-b", "main");
+      setup(dir, git);
+      chmodSync(join(dir, "D"), 0o444);
+      return { dir, git };
+    };
+    const outcome = (dir: string, git: Git, run: Run) => {
+      chmodSync(join(dir, "D"), 0o755);
+      const stashed = spawnSync("git", ["rev-parse", "-q", "--verify", "refs/stash"], {
+        cwd: dir,
+        env: environment,
+      }).status;
+      const cached = git("diff", "--cached", "--name-status");
+      return [run.status, run.stdout, run.stderr, cached, stashed];
+    };
+    try {
+      const native = repository("native");
+      const nativeRun = spawnSync("git", argv, {
+        cwd: native.dir,
+        env: environment,
+        encoding: "utf8",
+      });
+      const wanted = [...expected, index, 1];
+      assert.deepEqual(outcome(native.dir, native.git, nativeRun), wanted);
+      const ours = repository("waffle");
+      const actual = await captureGit((invocation) => runGit(nodeGitFilesystem, invocation), {
+        argv,
+        cwd: ours.dir,
+        env: environment,
+      });
+      assert.deepEqual(outcome(ours.dir, ours.git, actual), wanted);
+    } finally {
+      for (const who of ["native", "waffle"])
+        if (existsSync(join(scratch, who, "D"))) chmodSync(join(scratch, who, "D"), 0o755);
+      rmSync(scratch, { recursive: true, force: true });
+    }
+  });
+
 interface RoundTrip {
   readonly name: string;
   readonly setup: (dir: string, git: Git) => void;

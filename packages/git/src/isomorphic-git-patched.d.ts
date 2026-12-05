@@ -53,7 +53,9 @@ declare module "isomorphic-git" {
    * index entry as modified: a change of file type always, the executable bit only with
    * `core.fileMode`. `nested: true` lists a repository inside the work tree that the index has
    * nothing under as one untracked row, `sub/`, as native lists untracked entries, and lists only
-   * what HEAD has inside it; every other row stays exact.
+   * what HEAD has inside it; every other row stays exact. `unreadable` is told, in index order,
+   * each tracked file missing from the listing that `lstat` fails on for another reason than its
+   * absence, in place of the command printing it; its row keeps only its staged change.
    */
   export function statusMatrix(args: {
     fs: FsClient;
@@ -69,6 +71,7 @@ declare module "isomorphic-git" {
     statChanges?: boolean;
     modeChanges?: boolean;
     nested?: boolean;
+    unreadable?: (filepath: string, error: unknown) => void | Promise<void>;
   }): Promise<StatusRow[]>;
 }
 

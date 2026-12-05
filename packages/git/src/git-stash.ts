@@ -137,11 +137,13 @@ async function push(context: GitContext, parsed: ReturnType<typeof options>, fai
   await requireSafeNames(context);
   // Upstream's scan writes refreshed stats to the index; the push may still refuse a new path.
   // A work-tree mode that differs from the index lists the file as modified, from the same stats.
+  const unreadable: Unreadable[] = [];
   const rows = await git.statusMatrix({
     ...context,
     refresh: false,
     modeChanges: true,
     nested: true,
+    unreadable: (path, error) => void unreadable.push([path, error]),
   });
   const includeUntracked = parsed.flags.has("-u") || parsed.flags.has("--include-untracked");
   const untracked = includeUntracked
@@ -155,7 +157,15 @@ async function push(context: GitContext, parsed: ReturnType<typeof options>, fai
   requireNewPaths(context, files);
   const tracked = rows.filter(([, head, , stage]) => head !== 0 || stage !== 0);
   const head = await git.resolveRef({ ...context, ref: "HEAD" });
+  // Native checks the index against HEAD before the work tree, and only that check is quiet.
+  if (unreadable.length && (await stagesChanges(context, head)))
+    throw cannotProcess(unreadable, failure);
+  await warnUnreadable(context, unreadable);
   if (!untracked.length && (await unchanged(context, head, tracked))) return;
+  if (unreadable.length) {
+    await warnUnreadable(context, unreadable);
+    throw cannotProcess(unreadable, failure);
+  }
   const saved = includeUntracked ? rows : tracked;
   await requireSameKindsInWorktree(context, saved.filter((row) => row.some((status) => status !== 1)));
   const branch = (await git.currentBranch(context)) ?? "(no branch)";
@@ -276,6 +286,41 @@ async function indexEntries(context: GitContext) {
     },
   );
   return entries;
+}
+
+/** A tracked path that `lstat` failed on for another reason than its absence, with the error. */
+type Unreadable = readonly [path: string, error: unknown];
+
+/**
+ * Native `stash push` reports tracked files that `lstat` failed on `perror` style while it
+ * checks the work tree for changes (`check_changes_tracked_files`), which it skips when the index
+ * differs from HEAD, and again while it saves the work tree.
+ */
+async function warnUnreadable(context: GitContext, unreadable: readonly Unreadable[]) {
+  if (!unreadable.length) return;
+  await warn(context, unreadable.map(([path, error]) => `${path}: ${strerror(error)}\n`).join(""));
+}
+
+/** Native's `update-index` failure on the first tracked file `lstat` failed on. */
+function cannotProcess(unreadable: readonly Unreadable[], failure: number) {
+  const [path, error] = unreadable[0]!;
+  return new GitFailure(
+    `error: lstat("${path}"): ${strerror(error)}\nfatal: Unable to process path ${path}\n` +
+      "Cannot save the current worktree state\n",
+    failure,
+    true,
+  );
+}
+
+/** Whether the index differs from HEAD's tree in any path, oid or mode. */
+async function stagesChanges(context: GitContext, head: string) {
+  const staged = await indexEntries(context);
+  const committed = await treeFiles(context, head);
+  if (staged.size !== committed.size) return true;
+  return Array.from(staged).some(([path, { mode, oid }]) => {
+    const file = committed.get(path);
+    return file?.mode !== mode || file.oid !== oid;
+  });
 }
 
 /**
