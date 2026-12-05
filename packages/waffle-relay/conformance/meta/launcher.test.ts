@@ -106,3 +106,14 @@ test("a helper holding the output pipes past the server's exit fails the stop wi
     if (existsSync(pidFile)) process.kill(Number(readFileSync(pidFile, "utf8")), "SIGKILL");
   }
 }, 60_000);
+
+test("a binary without execute permission fails startup with its cause and releases its scratch", async () => {
+  const unexecutable = join(scratch, "server-0644");
+  writeFileSync(unexecutable, readFileSync(binary), { mode: 0o644 });
+  const result = (await probe("exit", "SIGTERM", { WAFFLE_RELAY_SERVER_BIN: unexecutable })) as {
+    launchError?: string;
+  };
+  expect(result.launchError).toContain(`server failed to start ${unexecutable}`);
+  expect(result.launchError).toContain("EACCES");
+  expect(readdirSync(scratch).filter((name) => name.startsWith("relay-conformance-"))).toEqual([]);
+}, 60_000);

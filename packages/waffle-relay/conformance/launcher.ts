@@ -179,7 +179,7 @@ function attach(
   origin: string,
   secret: string,
   issuerCredential: string | undefined,
-  plan: Pick<SpawnPlan, "cleanup" | "signal" | "status" | "measurementPid">,
+  plan: Pick<SpawnPlan, "command" | "cleanup" | "signal" | "status" | "measurementPid">,
 ): Promise<RunningServer> {
   const pid = child.pid ?? 0;
   const cleanup = plan.cleanup ?? (() => {});
@@ -195,9 +195,20 @@ function attach(
   // The server process's own exit, and the end of its output: `close` fires once every pipe it
   // shared has closed, so a stopped server's log is complete. A process it started can hold the
   // pipes past its exit, so the two are waited for, and bounded, apart.
-  const exited = new Promise<ExitStatus>((resolve) =>
-    child.once("exit", (code, signal) => resolve(status({ code, signal }))),
-  );
+  const exit = Promise.withResolvers<ExitStatus>();
+  const exited = exit.promise;
+  child.once("exit", (code, signal) => exit.resolve(status({ code, signal })));
+  // A process that never started (a missing or non-executable binary) emits `error` and `close`,
+  // never `exit`: startup fails with the cause, and the stop that follows finds it already ended.
+  // A later `error` (a failed signal delivery) is kept with the server's stderr.
+  child.on("error", (error) => {
+    if (child.pid !== undefined) {
+      err += `${error.message}\n`;
+      return;
+    }
+    readyLine.reject(new Error(`server failed to start ${plan.command}: ${error.message}`));
+    exit.resolve({ code: null, signal: null });
+  });
   const drained = new Promise<true>((resolve) => child.once("close", () => resolve(true)));
   void exited.then((status) =>
     readyLine.reject(
