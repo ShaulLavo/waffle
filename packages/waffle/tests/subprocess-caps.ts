@@ -1,7 +1,7 @@
 /**
- * Hang caps for tests that start a subprocess. A cold Bun or Node start that loads Waffle's
- * source costs about 50 to 400 ms of CPU and waits on nothing, but on a contended CI runner it can
- * wait seconds for a core. Bun's 5 s default test timeout, or a child limit of a few seconds, then
+ * Hang caps for tests that start a subprocess, or a Worker that loads Waffle's source. A cold Bun or
+ * Node start that loads that source costs about 50 to 400 ms of CPU and waits on nothing, but on a
+ * contended CI runner it can wait seconds for a core. Bun's 5 s default test timeout, or a child limit of a few seconds, then
  * acts as a timing assertion. These caps only catch hangs, and a test's cap covers every child it
  * runs: a hung child always hits its own limit first, so the test still reports what the child
  * printed and runs its cleanup. A real hang takes longer to show, up to the test's cap.
