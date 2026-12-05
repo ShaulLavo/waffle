@@ -64,6 +64,21 @@ primitives programs need.
   `docs/architecture.md`. Keep those paths. Before moving any doc, run
   `grep -rn "docs/" --include='*.ts' --include='*.astro' .`.
 
+## Maintainable code
+
+- Read `docs/quality.md` and the bad/good examples in `docs/maintainable-code.md`
+  before changing code. Run `bun run codequality` before and after the change;
+  inspect the affected functions and explain material score changes.
+- Use `bun run codequality --base origin/main` for branch feedback. Review functions
+  in changed files first, including unmatched and removed entries; project averages
+  and lower scores do not establish improved behavior or design.
+- Keep behavior, ownership, error handling and hot-path costs intact. Guard clauses
+  and early returns are valid. Extract helpers when they name a useful operation;
+  do not scatter branches into tiny helpers or hide work to lower a score.
+- The scorecard reports complexity; existing Oxlint and unknot rules remain hard
+  gates. Do not weaken rules, exclude owned code, or add baseline allowances to make
+  a report look better. Treat analyzer errors and missing or empty results as failed checks.
+
 ## Verify
 
 Run from the exclusive worktree:

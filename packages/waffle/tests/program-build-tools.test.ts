@@ -34,8 +34,9 @@ mkdirSync(sdk, { recursive: true });
 writeFileSync(resolve(sdk, "VERSION"), "34.0\\nwasi-libc: 2e6fb9d8ee0c\\n");
 writeFileSync(resolve(waffle, "patches/wasi-libc/preopen-scan.patch"), "selected patch");
 writeFileSync(resolve(waffle, "patches/wasi-libc/command-cwd-startup.patch"), "selected cwd patch");
+writeFileSync(resolve(waffle, "patches/wasi-libc/process-descriptors.patch"), "selected process patch");
 writeFileSync(resolve(waffle, "scripts/build-wasi-libc.sh"),
-  'set -eu\\nmkdir -p "$1/lib/wasm32-wasip1"\\nprintf fixture > "$1/lib/wasm32-wasip1/libc.a"\\nprintf startup > "$1/lib/wasm32-wasip1/waffle-command-cwd.o"\\n');
+  'set -eu\\nmkdir -p "$1/lib/wasm32-wasip1"\\nprintf fixture > "$1/lib/wasm32-wasip1/libc.a"\\nprintf startup > "$1/lib/wasm32-wasip1/waffle-command-cwd.o"\\nprintf process > "$1/lib/wasm32-wasip1/waffle-process.o"\\n');
 const recipe: WasiBuildRecipe = {
   root, waffle, env: { ...process.env, WASI_SDK_PATH: sdk, RUSTFLAGS: "discard" },
 };
@@ -47,6 +48,7 @@ assert.equal(config.identity, createHash("sha256").update(sdk)
   .update(readFileSync(config.builder))
   .update(readFileSync(resolve(waffle, "patches/wasi-libc/preopen-scan.patch")))
   .update(readFileSync(resolve(waffle, "patches/wasi-libc/command-cwd-startup.patch")))
+  .update(readFileSync(resolve(waffle, "patches/wasi-libc/process-descriptors.patch")))
   .digest("hex"));
 assert.equal(existsSync(config.sysroot), false);
 assert.equal(wasiCargoEnvironment(recipe, "target").RUSTFLAGS, undefined);
@@ -163,6 +165,7 @@ test(
         "scripts/build-wasi-libc.sh",
         "patches/wasi-libc/preopen-scan.patch",
         "patches/wasi-libc/command-cwd-startup.patch",
+        "patches/wasi-libc/process-descriptors.patch",
       ])
         assert.deepEqual(
           readFileSync(join(installed, file)),
