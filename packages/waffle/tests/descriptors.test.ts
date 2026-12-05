@@ -236,29 +236,78 @@ test("a failed excluded allocation leaves the cursor on the lowest free descript
   expect(table.dupFrom(source, 0, false)).toBe(1);
   expect(table.dup(source)).toBe(2);
 });
-test("accessor inputs read as absent even when Object.prototype has a value", () => {
-  const calls: string[] = [];
-  const input = { rightsBase: 7n, rightsInheriting: 3n };
-  for (const key of ["preopen", "cloexec"])
-    Object.defineProperty(input, key, {
-      enumerable: true,
-      get() {
-        calls.push(key);
-        return key === "preopen" ? "/" : true;
-      },
+// Each inherited value would turn one attribute on if it were read from the prototype chain:
+// "/" for preopen and true for close-on-exec.
+for (const inherited of ["/", true])
+  test(`accessor inputs read as absent when Object.prototype.value is ${inherited}`, () => {
+    const calls: string[] = [];
+    const input = { rightsBase: 7n, rightsInheriting: 3n };
+    for (const key of ["preopen", "cloexec"])
+      Object.defineProperty(input, key, {
+        enumerable: true,
+        get() {
+          calls.push(key);
+          return key === "preopen" ? "/" : true;
+        },
+      });
+    Object.defineProperty(Object.prototype, "value", {
+      configurable: true,
+      writable: true,
+      value: inherited,
     });
-  Object.defineProperty(Object.prototype, "value", {
-    configurable: true,
-    writable: true,
-    value: "/",
+    try {
+      const table = new DescriptorTable();
+      const fd = table.add(pipeDescription(), input);
+      expect(table.closeOnExec(fd)).toBe(false);
+      expect(Object.getOwnPropertyDescriptor(table.get(fd)!, "preopen")?.value).toBeUndefined();
+    } finally {
+      delete (Object.prototype as Record<string, unknown>).value;
+    }
+    expect(calls).toEqual([]);
   });
-  try {
-    const table = new DescriptorTable();
-    const fd = table.add(pipeDescription(), input);
-    expect(table.closeOnExec(fd)).toBe(false);
-    expect(Object.getOwnPropertyDescriptor(table.get(fd)!, "preopen")?.value).toBeUndefined();
-  } finally {
-    delete (Object.prototype as Record<string, unknown>).value;
+test("a rights getter never runs, so it cannot change the table during an insertion", () => {
+  const table = new DescriptorTable();
+  const source = table.add(pipeDescription(), rights);
+  table.add(pipeDescription(), rights);
+  let calls = 0;
+  const input = { rightsInheriting: 3n } as { rightsBase: bigint; rightsInheriting: bigint };
+  Object.defineProperty(input, "rightsBase", {
+    enumerable: true,
+    get() {
+      calls++;
+      table.close(0);
+      return 7n;
+    },
+  });
+  expect(() => table.add(pipeDescription(), input)).toThrow(TypeError);
+  expect(calls).toBe(0);
+  expect(table.get(0)).toBeDefined();
+  expect(table.dupFrom(source, 0, false)).toBe(2);
+});
+test("a close during an insertion keeps the cursor rewind to the freed descriptor", () => {
+  const table = new DescriptorTable();
+  table.add(pipeDescription(), rights);
+  const other = table.add(pipeDescription(), rights);
+  // Retaining is the one step of an insertion that runs code outside the table.
+  class ClosingDescription extends OpenDescription {
+    override retain(): void {
+      table.close(0);
+      super.retain();
+    }
   }
-  expect(calls).toEqual([]);
+  const closing = new ClosingDescription({
+    kind: "pipe",
+    read() {
+      return 0;
+    },
+    write() {
+      return 0;
+    },
+    readiness() {
+      return { readable: false, writable: false, hangup: true };
+    },
+  });
+  expect(table.add(closing, rights)).toBe(2);
+  expect(table.get(0)).toBeUndefined();
+  expect(table.dupFrom(other, 0, false)).toBe(0);
 });

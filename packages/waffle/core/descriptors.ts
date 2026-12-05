@@ -118,6 +118,27 @@ function ownValue(object: object, key: string): unknown {
   if (property === undefined || !objectHasOwn(property, "value")) return undefined;
   return property.value;
 }
+/** A binding's attributes, read once from caller input before the table changes. */
+interface BindingAttributes {
+  readonly rightsBase: bigint;
+  readonly rightsInheriting: bigint;
+  readonly preopen: string | undefined;
+  readonly cloexec: boolean;
+}
+/** Reads every attribute as own data, so no caller code runs while a binding is inserted. */
+function bindingAttributes(rights: DescriptorRights): BindingAttributes {
+  const rightsBase = ownValue(rights, "rightsBase");
+  const rightsInheriting = ownValue(rights, "rightsInheriting");
+  if (typeof rightsBase !== "bigint" || typeof rightsInheriting !== "bigint")
+    throw new TypeError("descriptor rights must be own bigint data");
+  const preopen = ownValue(rights, "preopen");
+  return {
+    rightsBase,
+    rightsInheriting,
+    preopen: typeof preopen === "string" ? preopen : undefined,
+    cloexec: ownValue(rights, "cloexec") === true,
+  };
+}
 /** Successful runtime_proc fd results must also be nonnegative WASM i32 values. */
 export const MAX_DESCRIPTOR = 0x7fffffff;
 export class DescriptorTable {
@@ -186,6 +207,7 @@ export class DescriptorTable {
     }
   }
   add(description: OpenDescription, rights: DescriptorRights, excluded?: number): number {
+    const attributes = bindingAttributes(rights);
     const reserved =
       excluded !== undefined &&
       excluded >= 0 &&
@@ -196,14 +218,17 @@ export class DescriptorTable {
         : 0;
     if (mapSize(this.entries) > MAX_DESCRIPTOR - reserved)
       throw new RangeError("descriptor table is full");
-    let fd = this.next;
+    const start = this.next;
+    let fd = start;
     let skipped: number | undefined;
     while (mapHas(this.entries, fd) || fd === excluded) {
       if (!mapHas(this.entries, fd)) skipped = fd;
       fd = fd === MAX_DESCRIPTOR ? 0 : fd + 1;
     }
-    this.addAt(fd, description, rights);
+    this.#insert(fd, description, attributes);
     // The cursor moves only once the binding exists, so a failed insertion leaves it in place.
+    // A close during insertion has already lowered it to the freed slot; keep that rewind.
+    if (this.next < start) return fd;
     // An excluded slot stays free for later calls, so the cursor stays on the lowest free one.
     const following = fd === MAX_DESCRIPTOR ? 0 : fd + 1;
     this.next = skipped !== undefined && skipped < fd ? skipped : following;
@@ -211,26 +236,27 @@ export class DescriptorTable {
   }
   /** Add a descriptor at an exact number without replacing an existing entry. */
   addAt(fd: number, description: OpenDescription, rights: DescriptorRights): number {
+    return this.#insert(fd, description, bindingAttributes(rights));
+  }
+  #insert(fd: number, description: OpenDescription, attributes: BindingAttributes): number {
     if (!Number.isInteger(fd) || fd < 0 || fd > MAX_DESCRIPTOR)
       throw new RangeError("invalid descriptor number");
     if (mapHas(this.entries, fd)) throw new Error(`descriptor ${fd} is already open`);
     if (mapSize(this.entries) > MAX_DESCRIPTOR) throw new RangeError("descriptor table is full");
     description.retain();
-    this.#bind(fd, description, rights);
+    this.#bind(fd, description, attributes);
     return fd;
   }
-  /** The one place a binding is constructed. The caller has already retained `description`. */
-  #bind(fd: number, description: OpenDescription, rights: DescriptorRights): void {
-    // Every field is own data from construction, and optional inputs are read only as own data,
-    // so no inherited accessor runs with a binding or its attributes in hand.
-    const preopen = ownValue(rights, "preopen");
+  /** The one place a binding is constructed. The caller has already retained `description`, and
+   * `attributes` were read as own data, so every binding field is own data from construction. */
+  #bind(fd: number, description: OpenDescription, attributes: BindingAttributes): void {
     const binding: Binding = {
       description,
       resource: description.resource,
-      rightsBase: rights.rightsBase,
-      rightsInheriting: rights.rightsInheriting,
-      preopen: typeof preopen === "string" ? preopen : undefined,
-      cloexec: ownValue(rights, "cloexec") === true,
+      rightsBase: attributes.rightsBase,
+      rightsInheriting: attributes.rightsInheriting,
+      preopen: attributes.preopen,
+      cloexec: attributes.cloexec,
     };
     mapSet(this.entries, fd, binding);
     if (fd === this.next) this.next = fd === MAX_DESCRIPTOR ? 0 : fd + 1;
@@ -293,6 +319,7 @@ export class DescriptorTable {
     this.#bind(target, entry.description, {
       rightsBase: entry.rightsBase,
       rightsInheriting: entry.rightsInheriting,
+      preopen: undefined,
       cloexec,
     });
     if (replaced) this.#releaseReplaced(replaced);
@@ -325,21 +352,25 @@ export class DescriptorTable {
   inherit(fd: number, source: Descriptor): void {
     if (!Number.isInteger(fd) || fd < 0 || fd > MAX_DESCRIPTOR)
       throw new RangeError("invalid descriptor number");
+    const { rightsBase, rightsInheriting } = bindingAttributes(source);
     source.description.retain();
     this.close(fd);
     this.#bind(fd, source.description, {
-      rightsBase: source.rightsBase,
-      rightsInheriting: source.rightsInheriting,
+      rightsBase,
+      rightsInheriting,
+      preopen: undefined,
+      cloexec: false,
     });
   }
   /** Restore a complete descriptor binding, including preopen metadata, after a failed transaction. */
   restore(fd: number, source: Descriptor): void {
     if (!Number.isInteger(fd) || fd < 0 || fd > MAX_DESCRIPTOR)
       throw new RangeError("invalid descriptor number");
+    // A source this table handed out carries its own flag; any other source restores unflagged.
+    const attributes = bindingAttributes(source);
     source.description.retain();
     this.close(fd);
-    // A source this table handed out carries its own flag; any other source restores unflagged.
-    this.#bind(fd, source.description, source);
+    this.#bind(fd, source.description, attributes);
   }
   close(fd: number): boolean {
     const entry = mapGet(this.entries, fd);
