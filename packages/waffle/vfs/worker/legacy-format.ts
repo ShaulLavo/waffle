@@ -109,14 +109,20 @@ function isExtentFile([name, entry]: readonly [string, ProbeEntry]): boolean {
   return entry.kind === "file" && id !== undefined && Number(id) <= MAX_DISKFS_EXTENT;
 }
 
-/** Whether `volume` holds an extent file. Every read of the listing races `signal`. */
+/**
+ * Whether `volume` holds an extent file. The signal is checked before the listing starts and
+ * before each further read, so a cancelled probe starts no read, and a read in flight races it.
+ */
 async function hasExtentFile(volume: ProbeDirectory, signal?: AbortSignal): Promise<boolean> {
+  // Chromium starts reading the directory as soon as the iterator is created.
+  if (signal?.aborted) throw abortError(signal);
   const entries = volume.entries()[Symbol.asyncIterator]();
   try {
     for (;;) {
       const next = await raceAbort(entries.next(), signal);
       if (next.done) return false;
       if (isExtentFile(next.value)) return true;
+      if (signal?.aborted) throw abortError(signal);
     }
   } catch (err) {
     if (signal?.aborted || !(err instanceof DOMException)) throw err;
