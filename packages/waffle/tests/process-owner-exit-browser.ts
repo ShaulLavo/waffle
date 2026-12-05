@@ -2,6 +2,7 @@ import { commandOwners, releaseCommandRoot } from "../browser/command-owner.js";
 import type { OwnerRoots } from "../browser/process-broker/owner-roots.js";
 import { ProcessOwnerHost } from "../browser/process-broker/process-owner.js";
 import type { ProcessImages } from "../browser/process-broker/process-images.js";
+import type { RootDirectories } from "../browser/process-broker/root-directories.js";
 import { FilesystemStartupStopError, SharedFilesystem } from "../browser/shared-fs.js";
 import { allocateSharedControl } from "../memory/control.js";
 import { bytes, declareSharedMemoryPlatform, SharedMemoryLedger } from "../memory/reservations.js";
@@ -83,6 +84,17 @@ export async function ownerExit({
   const command = await commandOwners.get(runtime)!();
   const host = (Reflect.get(command.broker, "owners") as OwnerRoots).host;
   const images = Reflect.get(command.broker, "images") as ProcessImages;
+  const { rootDirectories } = Reflect.get(images, "owners") as { rootDirectories: RootDirectories };
+  // These roots never entered the broker's root table: show each to the one retirement lookup.
+  const retire = (retired: WorkerProcessTransport, dropped: Promise<boolean>) => {
+    const transportFor = rootDirectories.transportFor;
+    rootDirectories.transportFor = (pid) => (pid === retired.pid ? retired : undefined);
+    try {
+      images.rootRetired(retired.pid, true, dropped);
+    } finally {
+      rootDirectories.transportFor = transportFor;
+    }
+  };
   const filesystem = command.identity();
   // Finish the kernel's own lock handshake before exercising an owner without Web Locks.
   await runtime.filesystem.ready();
@@ -96,6 +108,7 @@ export async function ownerExit({
   };
   const root = transport();
   const late = transport();
+  if (root.pid === late.pid) throw new Error("The fixture needs two distinct root pids");
   const words = new Int32Array(root.directory, root.directory.byteLength - 8);
   try {
     const key = host.registerRoot(root, filesystem);
@@ -127,7 +140,7 @@ export async function ownerExit({
     worker.postMessage({ type: "spin", key });
     await until(() => Atomics.load(words, 0) !== 0, "The owner did not start writing");
     const early = host.releaseRoot(key);
-    images.rootRetired(root, true, early);
+    retire(root, early);
     releaseCommandRoot(root);
     if (lane) host.imageStopped(lane.key, true);
     host.dispose();
@@ -136,7 +149,7 @@ export async function ownerExit({
       host.retryStop();
     }
     const delayed = host.releaseRoot(lateKey);
-    images.rootRetired(late, true, delayed);
+    retire(late, delayed);
     releaseCommandRoot(late);
     if (hint) await hint.steal();
     if (lateRefund) await runtime.dispose();
