@@ -843,6 +843,25 @@ exports.packIndexObjects = packIndexObjects;`,
     core: true,
   },
   {
+    // node-ignore matches without case by default, so an exclude `N` ignored an untracked `n`
+    // whatever `core.ignoreCase` said. Native matches exclude patterns without case only with
+    // `core.ignoreCase` (dir.c, `WM_CASEFOLD` when `ignore_case`).
+    pristine: `    let ignoredStatus = false;
+    for (const [index, p] of pairs.entries()) {
+      const file = await fs.read(p.gitignore, 'utf8');
+      const ign = ignore();`,
+    patched: `    let ignoredStatus = false;
+    // Waffle: patterns match without case only with core.ignoreCase, as in native Git. The
+    // command parsed it as native does when it started.
+    const waffleCommand = fs._original_unwrapped_fs?.waffleCommand;
+    const ignorecase = waffleCommand
+      ? waffleCommand.ignoreCase
+      : (await (await GitConfigManager.get({ fs, gitdir })).get('core.ignorecase')) === true;
+    for (const [index, p] of pairs.entries()) {
+      const file = await fs.read(p.gitignore, 'utf8');
+      const ign = ignore({ ignorecase });`,
+  },
+  {
     // Writing a config section did not escape its subsection, so a branch named `a"b` wrote
     // `[branch "a"b"]`, which native Git cannot parse. The reader already unescapes `\x`.
     // Every header Waffle writes goes through \`sectionHeader\`.
@@ -2277,11 +2296,41 @@ const checkoutParityHunks: SourceHunk[] = [
   }`,
     patched: `  async writelink(filename, buffer) {
     // Waffle: replace what is there, as native checkout unlinks before it writes, and keep the
-    // target's bytes: a POSIX target need not be UTF-8.
+    // target's bytes: a POSIX target need not be UTF-8. With core.symlinks false the link is
+    // written as a regular file holding its target, as native's checkout writes it.
     await this.rm(filename);
+    if (this._original_unwrapped_fs?.waffleCommand?.symlinks === false) return this.write(filename, buffer)
     return this._symlink(buffer, filename)
   }`,
     only: ["index.js", "index.cjs", "models/index.js"],
+  },
+  {
+    // With core.symlinks false, \`writelink\` writes a link as a regular file, whose stats would
+    // stage it as one. Native stages the tree's link mode, as ce_mode_from_stat keeps it.
+    pristine: `                // Submodules are present in the git index but use a unique mode different from trees
+                if (method === 'mkdir-index') {`,
+    patched: `                // Waffle: a link stays a link in the index, also when written as a file.
+                if (mode === 0o120000) {
+                  stats.mode = 0o120000;
+                }
+                // Submodules are present in the git index but use a unique mode different from trees
+                if (method === 'mkdir-index') {`,
+    core: true,
+  },
+  {
+    pristine: `  const stats = await fs.lstat(filepath);
+  if (mode === 0o100755) {
+    stats.mode = 0o755;
+  }`,
+    patched: `  const stats = await fs.lstat(filepath);
+  if (mode === 0o100755) {
+    stats.mode = 0o755;
+  }
+  // Waffle: a link stays a link in the index, also when written as a file.
+  if (mode === 0o120000) {
+    stats.mode = 0o120000;
+  }`,
+    core: true,
   },
   {
     // Upstream converted CRLF only for core.autocrlf 'true', decoding the bytes as UTF-8 (which
@@ -2446,6 +2495,21 @@ const checkoutParityHunks: SourceHunk[] = [
           // Waffle: \`statChanges\` lists a file whose stats changed as modified, as native
           // \`add\` re-reads it, whatever its content hashes to.
           if (workdir._statChanged && statChanges) workdirOid = 'waffle-stat-changed';
+          // Waffle: \`modeChanges\` lists a file whose mode differs from its index entry as
+          // modified, as native ie_match_stat does, from the stats the walk already read: a change
+          // of file type always, the executable bit only with core.fileMode. With core.symlinks
+          // false a regular file where the index has a link is that link (ce_mode_from_stat).
+          if (modeChanges && stageType === 'blob') {
+            const workdirMode = await workdir.mode();
+            const stageMode = await stage.mode();
+            const executableOnly = (workdirMode ^ stageMode) === 0o111;
+            const hooks = fs._original_unwrapped_fs?.waffleCommand;
+            const fileMode = hooks?.fileMode !== false;
+            const linkAsFile =
+              hooks?.symlinks === false && stageMode === 0o120000 && (workdirMode & 0o170000) === 0o100000;
+            if (workdirMode !== stageMode && !linkAsFile && (fileMode || !executableOnly))
+              workdirOid = 'waffle-mode-changed';
+          }
         }`,
     core: true,
   },
@@ -2460,6 +2524,7 @@ const checkoutParityHunks: SourceHunk[] = [
   refresh = true,
   sizeChanges = true,
   statChanges = false,
+  modeChanges = false,
 }) {`,
     core: true,
   },

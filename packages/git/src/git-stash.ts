@@ -10,7 +10,7 @@ import {
   text,
   type GitContext,
 } from "./git-context";
-import { trustsExecutableBit } from "./git-convert";
+import { ignoresCase, trustsExecutableBit, trustsSymlinks } from "./git-convert";
 import { requireMergedIndex, withIndexLock } from "./git-index";
 import { byteOrder, errorCode, removeBranchState, strerror } from "./git-merge";
 import { requireNewPaths, requireSafeNames } from "./git-names";
@@ -23,6 +23,7 @@ import {
   RefLockFailure,
   withRefLock,
 } from "./git-refs";
+import type { GitStat } from "./git-types";
 import { checkoutWorktree, removeEmptiedDirectories } from "./git-worktree";
 
 export async function gitStash(context: GitContext, args: readonly string[]) {
@@ -134,7 +135,8 @@ async function push(context: GitContext, parsed: ReturnType<typeof options>, fai
   await requireMergedIndex(context, "could not write index", failure);
   await requireSafeNames(context);
   // Upstream's scan writes refreshed stats to the index; the push may still refuse a new path.
-  const rows = await git.statusMatrix({ ...context, refresh: false });
+  // A work-tree mode that differs from the index lists the file as modified, from the same stats.
+  const rows = await git.statusMatrix({ ...context, refresh: false, modeChanges: true });
   const includeUntracked = parsed.flags.has("-u") || parsed.flags.has("--include-untracked");
   const untracked = includeUntracked
     ? rows.filter(([, head, , stage]) => head === 0 && stage === 0).map(([path]) => path)
@@ -143,12 +145,10 @@ async function push(context: GitContext, parsed: ReturnType<typeof options>, fai
   // files, so the stash loses it. Refuse instead, before saving anything.
   requireNewPaths(context, untracked);
   const tracked = rows.filter(([, head, , stage]) => head !== 0 || stage !== 0);
-  if (
-    !untracked.length &&
-    !tracked.some(([, head, work, stage]) => head !== work || head !== stage)
-  )
-    return;
   const head = await git.resolveRef({ ...context, ref: "HEAD" });
+  if (!untracked.length && (await unchanged(context, head, tracked))) return;
+  const saved = includeUntracked ? rows : tracked;
+  await requireSameKindsInWorktree(context, saved.filter((row) => row.some((status) => status !== 1)));
   const branch = (await git.currentBranch(context)) ?? "(no branch)";
   const message = parsed.named.get("-m") ?? parsed.named.get("--message");
   const subject = (await git.readCommit({ ...context, oid: head })).commit.message.split("\n")[0];
@@ -194,14 +194,14 @@ async function snapshot(
     git.commit({ ...context, parent, tree, message, author, committer, noUpdateBranch: true });
   const staged = await indexEntries(context);
   const index = await commit([head], await writeTree(context, staged), "index on stash base");
-  const work = new Map(staged);
+  const work: Map<string, TreeFile> = new Map(staged);
   for (const [filepath, inHead, status, stage] of tracked) {
     // Native lists the work tree's changes with `diff-index HEAD` and stores only those
     // (builtin/stash.c stash_working_tree), so a file the index and work tree keep as HEAD has
     // it keeps its staged blob and is not converted again. `diff-index` also skips a path missing
     // from both HEAD and the work tree, so a staged new file deleted since keeps its staged blob.
     if (status === 0 && inHead !== 0) work.delete(filepath);
-    else if (status !== 0 && !(await untouched(context, filepath, [inHead, status, stage], staged)))
+    else if (status !== 0 && !untouched([inHead, status, stage]))
       work.set(filepath, await worktreeBlob(context, filepath, staged.get(filepath)));
   }
   const parent = [head, index];
@@ -219,30 +219,85 @@ interface TreeFile {
   readonly oid: string;
 }
 
+/** An index entry, with the size its cached stat data records (0 after `read-tree`). */
+interface IndexFile extends TreeFile {
+  readonly size: number;
+}
+
 /** The index's entries. The push refused unmerged ones, holding the index lock. */
 async function indexEntries(context: GitContext) {
-  const entries = new Map<string, TreeFile>();
+  const entries = new Map<string, IndexFile>();
   await GitIndexManager.acquire(
     { fs: new FileSystem(context.fs), gitdir: context.gitdir, cache: context.cache },
     (index) => {
       for (const entry of index.entriesFlat)
-        entries.set(entry.path, { mode: entry.mode, oid: entry.oid });
+        entries.set(entry.path, { mode: entry.mode, oid: entry.oid, size: entry.size });
     },
   );
   return entries;
 }
 
-/** Whether the index and the work tree both hold HEAD's content and mode for a path. */
-async function untouched(
-  context: GitContext,
-  filepath: string,
-  [head, work, stage]: readonly number[],
-  staged: ReadonlyMap<string, TreeFile>,
-) {
-  if (head !== 1 || work !== 1 || stage !== 1) return false;
-  const stats = await context.fs.promises.lstat(`${context.dir}/${filepath}`);
-  const entry = staged.get(filepath);
-  return entry?.mode === worktreeMode(context, stats, entry);
+/**
+ * Whether no tracked path has changed, its mode included: native `stash push` saves a stash for
+ * a mode change alone, staged or not (`git diff-index HEAD`). With `core.fileMode` false a
+ * work-tree chmod is no change, but a mode already staged still is.
+ */
+async function unchanged(context: GitContext, head: string, tracked: readonly git.StatusRow[]) {
+  // A change of content or of work-tree mode settles it without reading HEAD's tree.
+  if (tracked.some(([, ...status]) => !untouched(status))) return false;
+  const staged = await indexEntries(context);
+  const committed = await treeFiles(context, head);
+  return tracked.every(([filepath]) => staged.get(filepath)?.mode === committed.get(filepath)?.mode);
+}
+
+/**
+ * Refuse a stash push that replaces a file with a directory or a directory with a file. Native
+ * saves it, but upstream's reset to HEAD cannot replace one with the other: it fails partway,
+ * after the stash is saved. Only `changed` rows, the paths the stash saves and the reset
+ * rewrites, can clash: a path that is a file in HEAD, the index or the saved untracked files
+ * and a directory of another; a tracked path status lists as deleted because the work tree has
+ * a directory there, even an empty one or one of ignored files; or a path HEAD has whose
+ * directory is now a file or a link. Refused before anything is written.
+ */
+async function requireSameKindsInWorktree(context: GitContext, changed: readonly git.StatusRow[]) {
+  const paths = changed.map(([path]) => path);
+  const holding = directories(paths);
+  const replaced = paths.find((path) => holding.has(path));
+  if (replaced !== undefined) throw kindsChanged(replaced);
+  const deleted = changed.filter(([, , work]) => work === 0);
+  const stat = (path: string) =>
+    context.fs.promises.lstat(`${context.dir}/${path}`).catch(() => undefined);
+  for (const [path] of deleted) if ((await stat(path))?.isDirectory()) throw kindsChanged(path);
+  // The reset writes HEAD's files again; a staged new file is only taken out of the index.
+  const committed = deleted.filter(([, head]) => head === 1).map(([path]) => path);
+  for (const path of directories(committed)) {
+    const stats = await stat(path);
+    if (stats && !stats.isDirectory()) throw kindsChanged(path);
+  }
+}
+
+function kindsChanged(path: string) {
+  return new GitFailure(
+    `stash cannot replace a file with a directory or a directory with a file: '${path}'`,
+    1,
+  );
+}
+
+/** Every directory that holds one of `paths`. */
+function directories(paths: readonly string[]) {
+  const found = new Set<string>();
+  for (const path of paths)
+    for (let end = path.indexOf("/"); end > 0; end = path.indexOf("/", end + 1))
+      found.add(path.slice(0, end));
+  return found;
+}
+
+/**
+ * Whether the index and the work tree both hold HEAD's content, and the work tree the index's
+ * mode. `push` reads status with `modeChanges`, so a mode change lists the file as modified.
+ */
+function untouched([head, work, stage]: readonly number[]) {
+  return head === 1 && work === 1 && stage === 1;
 }
 
 /**
@@ -257,6 +312,9 @@ function worktreeMode(
   staged: TreeFile | undefined,
 ) {
   if (stats.isSymbolicLink()) return 0o120000;
+  // Native `ce_mode_from_stat`: with `core.symlinks` false a file where the index has a link is
+  // that link.
+  if (!trustsSymlinks(context.fs) && staged?.mode === 0o120000) return 0o120000;
   if (!trustsExecutableBit(context.fs)) return regular(staged) ? staged.mode : 0o100644;
   return stats.mode & 0o100 ? 0o100755 : 0o100644;
 }
@@ -272,6 +330,21 @@ async function worktreeBlob(
   filepath: string,
   staged: TreeFile | undefined,
 ) {
+  const { mode, blob } = await worktreeContent(context, filepath, staged, true);
+  return { mode, oid: await git.writeBlob({ ...context, blob }) };
+}
+
+/**
+ * The bytes and mode a work-tree file is stored as. The blob is to be stored when `stored` is
+ * set, so `core.safecrlf` applies, as for native stash's `update-index`; a comparison, as
+ * native's index refresh makes, checks nothing.
+ */
+async function worktreeContent(
+  context: GitContext,
+  filepath: string,
+  staged: TreeFile | undefined,
+  stored: boolean,
+) {
   const path = `${context.dir}/${filepath}`;
   const stats = await context.fs.promises.lstat(path);
   const files = new FileSystem(context.fs);
@@ -280,14 +353,13 @@ async function worktreeBlob(
     // decoded, and a backslash is part of a POSIX target, not a separator to rewrite.
     const blob = await files.readlink(path);
     if (!blob) throw new git.Errors.NotFoundError(filepath);
-    return { mode: 0o120000, oid: await git.writeBlob({ ...context, blob }) };
+    return { mode: 0o120000, blob };
   }
-  // The `autocrlf` key marks a work-tree read, which the command's filesystem converts. The blob
-  // is stored, so `core.safecrlf` applies, as for native stash's `update-index`.
-  const blob = await files.read(path, { autocrlf: undefined, waffleWrite: true });
+  // The `autocrlf` key marks a work-tree read, which the command's filesystem converts.
+  const read = stored ? { autocrlf: undefined, waffleWrite: true } : { autocrlf: undefined };
+  const blob = await files.read(path, read);
   if (!(blob instanceof Uint8Array)) throw new git.Errors.NotFoundError(filepath);
-  const mode = worktreeMode(context, stats, staged);
-  return { mode, oid: await git.writeBlob({ ...context, blob }) };
+  return { mode: worktreeMode(context, stats, staged), blob };
 }
 
 /** Write the nested trees for flat paths, as `git.commit` writes them from an index. */
@@ -325,24 +397,36 @@ interface StashChange {
 
 /**
  * The paths the stash changes: where its base, work-tree and index commits do not all hold the
- * same file, by mode as well as blob, so a mode change is one. A subtree all three share is
- * skipped whole. Applied onto its base, the stash touches only these.
+ * same file, by mode as well as blob, so a mode change is one; and the files of its untracked
+ * commit, if any. A subtree the first three share and the untracked commit lacks is skipped
+ * whole. Applied onto its base, the stash touches only these.
+ *
+ * A path that is a file in one of the commits and a directory in another is refused: native
+ * replaces one with the other, which upstream's checkout cannot. It fails partway, before a
+ * popped stash is dropped. Refused before anything is written.
  */
 async function stashChanges(context: GitContext, commits: readonly string[]) {
+  const loose: LooseFile[] = [];
   const changes: StashChange[] = await git.walk({
     ...context,
     trees: commits.map((ref) => git.TREE({ ref })),
     map: async (path, entries) => {
-      if (path !== "." && (await sharedTree(entries))) return null;
-      const [base, work, index] = await Promise.all(entries.map(treeFile));
+      const types = await Promise.all(entries.map((entry) => entry?.type()));
+      if (types.includes("tree") && types.some((type) => type && type !== "tree"))
+        throw kindsChanged(path);
+      if (path !== "." && !entries[3] && (await sharedTree(entries))) return null;
+      if (types[3] && types[3] !== "tree")
+        loose.push({ path, mode: await entries[3]!.mode(), oid: await entries[3]!.oid() });
+      const [base, work, index] = await Promise.all(entries.slice(0, 3).map(treeFile));
       if (sameFile(base, work) && sameFile(base, index)) return undefined;
       return { path, base, work, index };
     },
   });
-  return changes;
+  return { changes, loose };
 }
 
 async function sharedTree(entries: readonly (git.WalkerEntry | null)[]) {
+  // The untracked commit has no entry here when this is called.
   const oids = await Promise.all(
     entries.map(async (entry) => (entry && (await entry.type()) === "tree" ? entry.oid() : null)),
   );
@@ -361,43 +445,389 @@ function sameFile(a?: TreeFile, b?: TreeFile) {
 /**
  * Native `stash apply` merges the stash into the index it starts from. Waffle applies it onto
  * its own base, so a path the stash changes that is staged differently would need a real merge:
- * that is refused instead.
+ * that is refused instead, before anything is written.
  */
-function requireBaseIndex(rows: readonly git.StatusRow[], changed: readonly StashChange[]) {
-  const paths = new Set(changed.map(({ path }) => path));
-  if (rows.some(([path, head, , stage]) => paths.has(path) && head !== stage))
+function requireBaseIndex(staged: readonly string[], changed: readonly StashChange[]) {
+  const paths = changed.map(({ path }) => path);
+  // So would an index entry inside a directory where the stash writes a file, or a file where it
+  // writes inside a directory: native's merge records a file/directory conflict for either.
+  const changing = new Set(paths.concat(Array.from(directories(paths))));
+  const holding = directories(staged);
+  if (staged.some((path) => changing.has(path)) || paths.some((path) => holding.has(path)))
     throw new GitFailure("local changes would be overwritten", 1);
 }
 
 /**
- * Native's merge refuses to overwrite local work at a path it writes, as `unpack-trees.c`
- * `verify_uptodate` and `verify_absent` check it, with exit 128: a tracked file whose content
- * or mode differs from the index, and an untracked file that is not ignored. A missing tracked
- * file is written again, and an ignored one is overwritten. The index matches HEAD at `writes`.
+ * The paths whose index entry differs from HEAD's. Upstream's status lists no gitlink, so the
+ * index's gitlinks are compared with HEAD's entries here.
  */
-async function requireUpToDate(
+async function stagedPaths(
+  context: GitContext,
+  head: string,
+  rows: readonly git.StatusRow[],
+  indexed: ReadonlyMap<string, TreeFile>,
+) {
+  const staged = rows.filter(([, inHead, , stage]) => inHead !== stage).map(([path]) => path);
+  const links = Array.from(indexed).filter(([, { mode }]) => mode === GITLINK);
+  if (!links.length) return staged;
+  const committed = await treeFiles(context, head, links.map(([path]) => path));
+  const moved = links.filter(([path, entry]) => !sameFile(committed.get(path), entry));
+  return staged.concat(moved.map(([path]) => path));
+}
+
+/**
+ * Native `stash apply --index` first applies the stash's index changes with `git apply --cached`,
+ * which cannot add a file where the index has a directory, or the reverse: it fails with exit
+ * 128 before anything changes, naming the first such file.
+ */
+function requireIndexApplies(indexed: ReadonlyMap<string, TreeFile>, changed: readonly StashChange[]) {
+  const current = new Set(indexed.keys());
+  const holding = directories(Array.from(current));
+  const clashes = (path: string) =>
+    holding.has(path) || Array.from(directories([path])).some((above) => current.has(above));
+  const added = changed.filter(({ base, index }) => index && !sameFile(base, index));
+  const clash = added.find(({ path }) => clashes(path))?.path;
+  if (clash === undefined) return;
+  throw new GitFailure(
+    `error: '${clash}' appears as both a file and as a directory\nerror: unable to add cache entry for ${clash}\nerror: conflicts in index. Try without --index.\n`,
+    128,
+    true,
+  );
+}
+
+/**
+ * What is in the way of the paths the merge writes. Native's merge refuses to overwrite local
+ * work, as `unpack-trees.c` `verify_uptodate` and `verify_absent` check it, with exit 128: a
+ * tracked file whose content or mode differs from the index, and an untracked file that is not
+ * ignored. A missing tracked file is written again, and an ignored one is overwritten. `unsafe`
+ * holds what Waffle refuses to remove where native would. The index matches HEAD at `writes`.
+ */
+async function classifyWrites(
   context: GitContext,
   rows: readonly git.StatusRow[],
   writes: readonly StashChange[],
 ) {
-  const status = new Map(rows.map((row) => [row[0], row]));
+  const rowsByName = new Map(rows.map((row) => [row[0], row]));
+  const status = (path: string) => rowsByName.get(path);
+  // Native's merge refuses a directory holding a file status lists as untracked.
+  const holding = directories(
+    rows.filter(([, head, work, stage]) => head === 0 && stage === 0 && work !== 0).map(([path]) => path),
+  );
   const staged = await indexEntries(context);
-  const changed: string[] = [];
-  const untracked: string[] = [];
-  for (const { path } of writes) {
-    const [, head, work] = status.get(path) ?? [path, 0, 0, 0];
-    if (head === 0 && work !== 0) untracked.push(path);
-    else if (head !== 0 && (work === 2 || (await modeChanged(context, path, staged.get(path)))))
-      changed.push(path);
+  const local = { context, status, staged };
+  const found = {
+    changed: [] as string[],
+    untracked: [] as string[],
+    lost: [] as string[],
+    cwd: [] as string[],
+    unsafe: [] as string[],
+    aliased: [] as string[],
+  };
+  const here = once(() => worktreeCwd(context));
+  const leading = leadingBlocks(local);
+  for (const { path, work: stashed } of writes) {
+    const [, head, work] = status(path) ?? [path, 0, 0, 0];
+    const blocked = await leading(path);
+    if (blocked?.found === "unsafe") found.unsafe.push(blocked.dir);
+    else if (blocked) found.untracked.push(blocked.dir);
+    else if (head === 0 && work !== 0) found.untracked.push(path);
+    else if (work === 0) {
+      const reason = await unlistedWrite(local, path, head !== 0, stashed, holding, here);
+      if (reason) found[reason].push(path);
+    } else if (work === 2 || (await modeChanged(context, path, staged.get(path))))
+      found.changed.push(path);
   }
-  const list = (paths: string[]) => paths.map((path) => `\t${path}\n`).join("");
+  return found;
+}
+
+/** `classifyWrites` for a path status does not list as present (see `unlisted`). */
+async function unlistedWrite(
+  local: LocalWork,
+  path: string,
+  tracked: boolean,
+  stashed: TreeFile | undefined,
+  holding: ReadonlySet<string>,
+  here: () => Promise<string | undefined>,
+) {
+  const found = await unlisted(local, path, tracked);
+  // Native's `verify_uptodate` finds a directory where a tracked file was changed, whatever it
+  // holds and whatever `core.fileMode` says.
+  if (found === "replaced") return stashed ? "changed" : replacedDeletion(local, path, holding, here);
+  if (typeof found !== "object") return found;
+  if (!stashed) return undefined;
+  return directoryInTheWay(local.context, path, found, stashed, holding, here);
+}
+
+/**
+ * A directory where a tracked file was, which the stash deletes. Native's `deleted_entry` checks
+ * it with `verify_absent_if_directory` before `verify_uptodate`: a directory whose own name is
+ * excluded goes on to the change; otherwise `verify_clean_subdirectory` refuses one holding
+ * untracked files or a Git repository (`lost`), then the directory the command runs in when its
+ * name is the index's (`cwd`).
+ */
+async function replacedDeletion(
+  local: LocalWork,
+  path: string,
+  holding: ReadonlySet<string>,
+  here: () => Promise<string | undefined>,
+) {
+  const { context } = local;
+  // Tested as the directory it is, so a directory-only pattern such as `n/` matches.
+  if (await git.isIgnored({ ...context, filepath: `${path}/` })) return "changed";
+  const stored = await storedPath(context, path);
+  if (holding.has(stored) || (await heldIn(context, stored)) === "repository") return "lost";
+  // Native compares the index name with its working directory as stored, not folded.
+  return (await here()) === path ? "cwd" : "changed";
+}
+
+/** What `classifyWrites` reads of the local work: the status rows, by exact name, and the index. */
+interface LocalWork {
+  readonly context: GitContext;
+  readonly status: (path: string) => git.StatusRow | undefined;
+  readonly staged: ReadonlyMap<string, IndexFile>;
+}
+
+/**
+ * What native's merge makes of a path status does not list as present, from what `lstat` finds
+ * there: native decides on that, so the filesystem's own lookup settles which names alias, on a
+ * case-insensitive filesystem or in an ext4 directory with `+F`, in the path's last name or any
+ * directory above it, whatever `core.ignoreCase` says. Status lists every other file, so what
+ * `lstat` finds is ignored, a directory, or stored under another name (`N` for `n`, `D/n` for
+ * `d/n`, `Ä` for `ä`).
+ *
+ * - Nothing: undefined, and the path is written.
+ * - A directory: `replaced` where a tracked file was (status never lists a gitlink), else its
+ *   stored name, for `directoryInTheWay`.
+ * - A tracked path's file: `changed` unless it holds the index entry (`verify_uptodate` after
+ *   native's refresh), else `aliased`, to be removed before the checkout writes the path, as
+ *   `checkout_entry` unlinks what it finds.
+ * - An untracked path's file: native's `check_ok_to_remove`. With `core.ignoreCase`, the file of
+ *   an index entry named but for ASCII case that still holds that entry may go (`icase_exists`),
+ *   and so may an ignored one; anything else is `untracked`.
+ */
+async function unlisted(local: LocalWork, path: string, tracked: boolean) {
+  const { context, staged } = local;
+  const stats = await lstatIfThere(context, path);
+  if (!stats) return undefined;
+  if (tracked && stats.isDirectory()) return "replaced";
+  if (stats.isDirectory()) return { stored: await storedPath(context, path) };
+  if (tracked) return (await holdsEntry(context, path, stats, staged.get(path))) ? "aliased" : "changed";
+  if (ignoresCase(context.fs) && (await caseAliasOfIndex(local, path, stats))) return undefined;
+  return (await git.isIgnored({ ...context, filepath: path })) ? undefined : "untracked";
+}
+
+/**
+ * Whether `stats`, found at `path`, are the work-tree file of an index entry named as `path` but
+ * for ASCII case, as native's `index_file_exists` with `icase` finds it, and the file still holds
+ * that entry. Native compares the file with the one such entry its name hash yields first, the
+ * last in index order; Waffle requires it to hold every entry `lstat` finds as the same file, so
+ * it never removes a file another of them still differs from.
+ */
+async function caseAliasOfIndex(local: LocalWork, path: string, stats: GitStat) {
+  const { context, staged } = local;
+  const folded = asciiLower(path);
+  const named = Array.from(staged.keys()).filter((name) => name !== path && asciiLower(name) === folded);
+  let found = false;
+  for (const name of named) {
+    if (!sameInode(await lstatIfThere(context, name), stats)) continue;
+    if (!(await holdsEntry(context, name, stats, staged.get(name)))) return false;
+    found = true;
+  }
+  return found;
+}
+
+function asciiLower(path: string) {
+  return path.replace(/[A-Z]/gu, (letter) => letter.toLowerCase());
+}
+
+function sameInode(found: GitStat | undefined, stats: GitStat) {
+  return found?.ino === stats.ino && found.dev === stats.dev;
+}
+
+/**
+ * Whether the work-tree file `stats` describes, read as `path`, holds `entry`, as native's
+ * `ie_modified` decides after its index refresh: a different type or mode is a change, and so is
+ * a size other than the one the entry's stat data records (unless that is 0, as after
+ * `read-tree`), whatever the converted content; only then are the converted bytes compared.
+ */
+async function holdsEntry(context: GitContext, path: string, stats: GitStat, entry: IndexFile | undefined) {
+  if (!entry || worktreeMode(context, stats, entry) !== entry.mode) return false;
+  if (entry.size !== 0 && stats.size !== entry.size) return false;
+  const { blob } = await worktreeContent(context, path, entry, false);
+  return (await git.hashBlob({ object: blob })).oid === entry.oid;
+}
+
+/**
+ * The name the entry `lstat` finds at `path` is stored under, each directory and the last name
+ * as the filesystem keeps it: on one that folds names, the entry of each directory that is the
+ * same file as the name looked up.
+ */
+async function storedPath(context: GitContext, path: string) {
+  let stored = "";
+  for (const name of path.split("/")) {
+    const names = await context.fs.promises.readdir(stored ? `${context.dir}/${stored}` : context.dir);
+    const prefix = stored ? `${stored}/` : "";
+    const stats = names.includes(name) ? undefined : await lstatIfThere(context, `${prefix}${name}`);
+    const other = stats && (await sameFileIn(context, prefix, names, stats));
+    stored = `${prefix}${other ?? name}`;
+  }
+  return stored;
+}
+
+/** The entry of `names`, below `prefix`, that is the file `stats` describe. */
+async function sameFileIn(context: GitContext, prefix: string, names: readonly string[], stats: GitStat) {
+  for (const name of names) if (sameInode(await lstatIfThere(context, `${prefix}${name}`), stats)) return name;
+  return undefined;
+}
+
+type WriteObstacles = Awaited<ReturnType<typeof classifyWrites>>;
+
+const listed = (paths: readonly string[]) =>
+  Array.from(new Set(paths), (path) => `\t${path}\n`).join("");
+
+/**
+ * Waffle's own refusal of what only native's merge would remove (see `directoryInTheWay` and
+ * `leadingBlocks`). It runs before the apply changes anything, the `--index` reset, `ORIG_HEAD`
+ * and the untracked restore included, so the refused command leaves every file, the index, the
+ * refs and the stash list as they were.
+ */
+function requireRemovable({ unsafe }: WriteObstacles) {
+  if (!unsafe.length) return;
+  throw new GitFailure(
+    `error: Applying the stash would remove these paths or what they hold, which Waffle does not do:\n${listed(unsafe)}\nAborting\n`,
+    128,
+    true,
+  );
+}
+
+/** Native's refusals of local work its merge would overwrite, with `Aborting`, or nothing. */
+function overwriteRefusals({ changed, untracked, lost, cwd: here }: WriteObstacles) {
   const local = changed.length
-    ? `error: Your local changes to the following files would be overwritten by merge:\n${list(changed)}Please commit your changes or stash them before you merge.\n`
+    ? `error: Your local changes to the following files would be overwritten by merge:\n${listed(changed)}Please commit your changes or stash them before you merge.\n`
+    : "";
+  const kept = lost.length
+    ? `error: Updating the following directories would lose untracked files in them:\n${listed(lost)}\n`
+    : "";
+  const cwd = here.length
+    ? `error: Refusing to remove the current working directory:\n${listed(here)}\n`
     : "";
   const loose = untracked.length
-    ? `error: The following untracked working tree files would be overwritten by merge:\n${list(untracked)}Please move or remove them before you merge.\n`
+    ? `error: The following untracked working tree files would be overwritten by merge:\n${listed(untracked)}Please move or remove them before you merge.\n`
     : "";
-  return local || loose ? `${local}${loose}Aborting\n` : undefined;
+  const messages = `${local}${kept}${cwd}${loose}`;
+  return messages ? `${messages}Aborting\n` : undefined;
+}
+
+/**
+ * Native's checkout writes no path through a link or a file where one of its leading directories
+ * should be (`has_symlink_leading_path`), but removes that link or file. An untracked one refuses
+ * the merge as untracked work it would overwrite, named by its own path. Waffle refuses any other,
+ * an ignored one included, where native removes it. Each leading directory is read once.
+ */
+function leadingBlocks(local: LocalWork) {
+  const seen = new Map<string, Promise<Leading>>();
+  const verdict = (dir: string) => {
+    let known = seen.get(dir);
+    if (!known) seen.set(dir, (known = leadingVerdict(local, dir)));
+    return known;
+  };
+  return async (path: string) => {
+    for (let end = path.indexOf("/"); end > 0; end = path.indexOf("/", end + 1)) {
+      const dir = path.slice(0, end);
+      const found = await verdict(dir);
+      if (found === "absent") return undefined;
+      if (found !== "directory") return { found, dir };
+    }
+    return undefined;
+  };
+}
+
+type Leading = "absent" | "directory" | "untracked" | "unsafe";
+
+/**
+ * What is at a leading directory of a path the stash writes. A file status lists as untracked
+ * there, or one `lstat` finds under another name that native's `check_ok_to_remove` keeps (see
+ * `unlisted`), refuses the merge as untracked work; Waffle refuses to remove any other.
+ */
+async function leadingVerdict(local: LocalWork, dir: string): Promise<Leading> {
+  const stats = await lstatIfThere(local.context, dir);
+  if (!stats) return "absent";
+  if (stats.isDirectory()) return "directory";
+  const [, head, work] = local.status(dir) ?? [dir, 0, 0, 0];
+  if (head === 0 && work !== 0) return "untracked";
+  if (work !== 0) return "unsafe";
+  return (await unlisted(local, dir, head !== 0)) === "untracked" ? "untracked" : "unsafe";
+}
+
+/** The work-tree entry at `path`, not followed; only a missing one is undefined. */
+async function lstatIfThere(context: GitContext, path: string) {
+  try {
+    return await context.fs.promises.lstat(`${context.dir}/${path}`);
+  } catch (error) {
+    if (errorCode(error) === "ENOENT" || errorCode(error) === "ENOTDIR") return undefined;
+    throw error;
+  }
+}
+
+/**
+ * Native `verify_clean_subdirectory` for a directory where the stash writes a file. It would lose
+ * an untracked file in it, which status lists, or a Git repository at any depth, which status
+ * skips (`read_directory` lists a nested repository as untracked); and it is never the
+ * directory the command runs in.
+ *
+ * Native's merge removes any other directory with everything in it, and keeps the directory
+ * where it writes a gitlink with everything in it. Waffle removes only a tree of empty
+ * directories, and refuses one holding anything else, such as ignored files or links, or holding
+ * the directory the command runs in.
+ */
+async function directoryInTheWay(
+  context: GitContext,
+  path: string,
+  { stored }: { readonly stored: string },
+  stashed: TreeFile,
+  holding: ReadonlySet<string>,
+  here: () => Promise<string | undefined>,
+) {
+  const gitlink = stashed.mode === GITLINK;
+  if (holding.has(stored) && !gitlink) return "lost";
+  const held = await heldIn(context, stored);
+  if (held === "repository" && !gitlink) return "lost";
+  const cwd = await here();
+  if (cwd === stored && !gitlink) return "cwd";
+  const inside = cwd === stored || cwd?.startsWith(`${stored}/`);
+  return held === "empty" && !inside ? undefined : "unsafe";
+}
+
+const GITLINK = 0o160000;
+
+/**
+ * What the directory `path` holds at any depth: a `.git` entry, else any file or link, else
+ * only directories.
+ */
+async function heldIn(context: GitContext, path: string): Promise<"repository" | "files" | "empty"> {
+  let held: "files" | "empty" = "empty";
+  for (const name of await context.fs.promises.readdir(`${context.dir}/${path}`)) {
+    if (name === ".git") return "repository";
+    const stats = await context.fs.promises.lstat(`${context.dir}/${path}/${name}`);
+    const inner = stats.isDirectory() ? await heldIn(context, `${path}/${name}`) : "files";
+    if (inner === "repository") return inner;
+    if (inner === "files") held = "files";
+  }
+  return held;
+}
+
+/** The command's working directory within the work tree, as native's `original_cwd`. */
+async function worktreeCwd(context: GitContext) {
+  const cwd = await context.fs.promises.realpath(context.invocation.cwd).catch(() => undefined);
+  const root = await context.fs.promises.realpath(context.dir);
+  const prefix = root.endsWith("/") ? root : `${root}/`;
+  return cwd?.startsWith(prefix) ? cwd.slice(prefix.length) : undefined;
+}
+
+/** `make`, run at most once. */
+function once<T>(make: () => Promise<T>) {
+  let made: Promise<T> | undefined;
+  return () => (made ??= make());
 }
 
 /** Whether a tracked file in the work tree has another mode than its index entry. */
@@ -433,18 +863,19 @@ async function resetToHead(context: GitContext, rows: readonly git.StatusRow[]) 
   return `error: Your local changes to the following files would be overwritten by merge:\n  ${staged.join(" ")}\n`;
 }
 
-/** The files `commit` has at `paths`, by path. */
-async function treeFiles(context: GitContext, commit: string, paths: readonly string[]) {
-  const wanted = new Set(paths);
+/** The files `commit` has, by path: all of them, or only those at `paths`. */
+async function treeFiles(context: GitContext, commit: string, paths?: readonly string[]) {
+  const wanted = paths && new Set(paths);
+  const holding = paths && directories(paths);
   const files = new Map<string, TreeFile>();
   await git.walk({
     ...context,
     trees: [git.TREE({ ref: commit })],
     map: async (path, [entry]) => {
       if (path === "." || !entry) return true;
-      if ((await entry.type()) === "tree")
-        return paths.some((wantedPath) => wantedPath.startsWith(`${path}/`)) ? true : null;
-      if (wanted.has(path)) files.set(path, { mode: await entry.mode(), oid: await entry.oid() });
+      if ((await entry.type()) === "tree") return !holding || holding.has(path) ? true : null;
+      if (!wanted || wanted.has(path))
+        files.set(path, { mode: await entry.mode(), oid: await entry.oid() });
       return true;
     },
   });
@@ -553,52 +984,62 @@ export async function applyStash(context: GitContext, oid: string, restoreIndex:
   await requireMergedIndex(context, "could not write index", 128);
   if ((await git.resolveRef({ ...context, ref: "HEAD" })) !== base)
     throw new GitFailure("stash apply currently requires its original HEAD", 1);
-  const changes = await stashChanges(context, [base, oid, index]);
+  const stashed = [base, oid, index].concat(untracked ? [untracked] : []);
+  const { changes, loose } = await stashChanges(context, stashed);
   const rows = await git.statusMatrix({ ...context, refresh: false });
-  const loose = untracked ? await git.listFiles({ ...context, ref: untracked }) : [];
   // Native restores the untracked files after its merge, whether or not the merge failed.
-  const restoreUntracked = () => (untracked ? restoreFiles(context, untracked, loose) : "");
+  const restoreUntracked = () => restoreFiles(context, loose);
+  // The merge writes only the paths whose work-tree file the stash changes.
+  const writes = changes.filter(({ base: before, work }) => !sameFile(before, work));
   const note = restoreIndex ? "Index was not unstashed.\n" : "";
   const fail = async (message: string) =>
     new GitFailure(`${message}${note}${await restoreUntracked()}`, 128, true);
   const stashIndex = await treeOf(context, index);
   // Native restores the stash's own index only when it differs from its base and from the index
   // the apply starts from.
+  const indexed = await indexEntries(context);
   const ownIndex =
     restoreIndex &&
     stashIndex !== (await treeOf(context, base)) &&
-    stashIndex !== (await writeTree(context, await indexEntries(context)));
-  if (!ownIndex) requireBaseIndex(rows, changes);
+    stashIndex !== (await writeTree(context, indexed));
+  if (ownIndex) requireIndexApplies(indexed, changes);
+  else requireBaseIndex(await stagedPaths(context, base, rows, indexed), changes);
+  const obstacles = await classifyWrites(context, rows, writes);
+  requireRemovable(obstacles);
   const refused = ownIndex ? await resetToHead(context, rows) : undefined;
   if (refused) throw await fail(refused);
-  // The merge writes only the paths whose work-tree file the stash changes.
-  const writes = changes.filter(({ base: before, work }) => !sameFile(before, work));
   // Native's `merge_ort_nonrecursive` stops when the stash's work-tree tree is its base's: it
   // prints "Already up to date." and neither records `AUTO_MERGE` nor writes a path. The trees
   // are compared by ID, so one that differs only by an empty subtree, which no path shows, still
   // goes through the merge.
   if ((await treeOf(context, oid)) === (await treeOf(context, base)))
     await output(context, "Already up to date.\n");
-  else await mergeWorktree(context, oid, rows, writes, fail);
+  else {
+    // The reset changed the index, which the local-change check reads.
+    const current = ownIndex ? await classifyWrites(context, rows, writes) : obstacles;
+    await mergeWorktree(context, oid, rows, writes, current, fail);
+  }
   await restage(context, changes, restoreIndex);
   const restored = await restoreUntracked();
   if (restored) throw new GitFailure(restored, 128, true);
 }
 
 /**
- * Native's merge of the stash's work tree at `writes`: refuse local work it would overwrite,
- * record `AUTO_MERGE`, then write the paths. `fail` restores the untracked files and returns the
- * apply's error.
+ * Native's merge of the stash's work tree at `writes`: refuse local work it would overwrite
+ * (`obstacles`, with native's messages), record `AUTO_MERGE`, then write the paths. `fail`
+ * restores the untracked files and returns the apply's error.
  */
 async function mergeWorktree(
   context: GitContext,
   oid: string,
   rows: readonly git.StatusRow[],
   writes: readonly StashChange[],
+  obstacles: WriteObstacles,
   fail: (message: string) => Promise<GitFailure>,
 ) {
-  const overwritten = await requireUpToDate(context, rows, writes);
+  const overwritten = overwriteRefusals(obstacles);
   if (overwritten) throw await fail(overwritten);
+  const { aliased } = obstacles;
   const result = await autoMergeTree(context, writes);
   // Native's merge records its result as `AUTO_MERGE` before the index is written, and a ref it
   // cannot update fails the apply with the index rolled back, the merged work tree kept.
@@ -606,10 +1047,10 @@ async function mergeWorktree(
     await withRefLock(context, "AUTO_MERGE", (lock) => lock.update(result));
   } catch (error) {
     if (!(error instanceof RefLockFailure)) throw error;
-    await keepIndex(context, () => writeWorktree(context, oid, writes, rows));
+    await keepIndex(context, () => writeWorktree(context, oid, writes, rows, aliased));
     throw await fail(`error: update_ref failed for ref 'AUTO_MERGE': ${error.text}\n`);
   }
-  await writeWorktree(context, oid, writes, rows);
+  await writeWorktree(context, oid, writes, rows, aliased);
 }
 
 /**
@@ -619,15 +1060,17 @@ async function mergeWorktree(
  * already at a file's own path, a dangling link included, is left with `already exists, no
  * checkout`, and the rest are restored. Either fails the apply with exit 128. An error reading
  * or writing the work tree, such as EIO, stops the restore after the messages collected before
- * it. Returns native's messages, or nothing when every file was restored.
+ * it. Each file keeps its mode: an executable stays executable and a link is a link, or with
+ * `core.symlinks` false a regular file holding its target. Returns native's messages, or nothing
+ * when every file was restored.
  */
-async function restoreFiles(context: GitContext, untracked: string, loose: string[]) {
+async function restoreFiles(context: GitContext, loose: LooseFile[]) {
   const failed = "error: could not restore untracked files from stash\n";
   // Leading directories seen to be directories in this pass, each checked once.
   const directories = new Set<string>();
   let kept = "";
-  for (const filepath of loose.sort(byteOrder)) {
-    const outcome = await restoreFile(context, untracked, filepath, directories).catch(stopped);
+  for (const file of loose.sort((a, b) => byteOrder(a.path, b.path))) {
+    const outcome = await restoreFile(context, file, directories).catch(stopped);
     if (outcome instanceof RestoreFailure) return `${kept}${outcome.message}${failed}`;
     if (outcome) kept += outcome;
   }
@@ -646,20 +1089,34 @@ function stopped(error: unknown) {
  * Restore one untracked file. Returns the line for a file already there; throws a
  * `RestoreFailure` for a blocked leading directory or a work-tree error.
  */
-async function restoreFile(context: GitContext, untracked: string, filepath: string, directories: Set<string>) {
-  const blocked = await blockingDirectory(context, filepath, directories);
+async function restoreFile(context: GitContext, file: LooseFile, directories: Set<string>) {
+  const { path } = file;
+  const blocked = await blockingDirectory(context, path, directories);
   if (blocked !== undefined)
     throw new RestoreFailure(`fatal: cannot create directory at '${blocked}': File exists\n`);
-  if (await worktreeEntry(context, filepath)) return `${filepath} already exists, no checkout\n`;
-  const { blob } = await git.readBlob({ ...context, oid: untracked, filepath });
-  await createDirectories(context, filepath, directories);
-  // Created exclusively, as native's `checkout-index` opens it: a file that appeared after the
-  // check, or one the check could not see, is never overwritten.
-  const exclusive = { flag: "wx" };
-  await new FileSystem(context.fs).write(`${context.dir}/${filepath}`, blob, exclusive).catch((error: unknown) => {
-    throw new RestoreFailure(`error: unable to create file ${filepath}: ${strerror(error)}\n`);
+  if (await worktreeEntry(context, path)) return `${path} already exists, no checkout\n`;
+  await createDirectories(context, path, directories);
+  await createFile(context, file).catch((error: unknown) => {
+    throw new RestoreFailure(`error: unable to create file ${path}: ${strerror(error)}\n`);
   });
   return "";
+}
+
+type LooseFile = TreeFile & { readonly path: string };
+
+/**
+ * Create a restored file exclusively, as native's `checkout-index` opens it, so a file that
+ * appeared after the check, or one the check could not see, is never overwritten. It is written
+ * as upstream's checkout writes it: a link as a link, its target's bytes kept, and an executable
+ * with its executable bit, which the creating write sets. With `core.symlinks` false a link is a
+ * regular file holding its target, as native's checkout writes it.
+ */
+async function createFile(context: GitContext, { path, mode, oid }: LooseFile) {
+  const { blob } = await git.readBlob({ ...context, oid });
+  const full = `${context.dir}/${path}`;
+  if (mode === 0o120000 && trustsSymlinks(context.fs)) return context.fs.promises.symlink(blob, full);
+  const exclusive = mode === 0o100755 ? { flag: "wx", mode: 0o777 } : { flag: "wx" };
+  return new FileSystem(context.fs).write(full, blob, exclusive);
 }
 
 /**
@@ -715,7 +1172,7 @@ async function worktreeEntry(context: GitContext, path: string) {
 
 /** The index the apply starts from with the stash's work tree at each path it writes. */
 async function autoMergeTree(context: GitContext, writes: readonly StashChange[]) {
-  const files = await indexEntries(context);
+  const files: Map<string, TreeFile> = await indexEntries(context);
   for (const { path, work } of writes) {
     if (work) files.set(path, work);
     else files.delete(path);
@@ -725,21 +1182,53 @@ async function autoMergeTree(context: GitContext, writes: readonly StashChange[]
 
 /**
  * Check the stash's work tree out at `writes`, as native's merge writes it. Native overwrites an
- * ignored file in the way, which upstream's checkout refuses, so one is removed first.
+ * ignored file in the way and replaces a directory, which upstream's checkout refuses, so what
+ * `classifyWrites` allowed there is removed first.
  */
 async function writeWorktree(
   context: GitContext,
   oid: string,
   writes: readonly StashChange[],
   rows: readonly git.StatusRow[],
+  aliased: readonly string[],
 ) {
   if (!writes.length) return;
   const listed = new Set(rows.map(([path]) => path));
   const files = new FileSystem(context.fs);
-  for (const { path } of writes) if (!listed.has(path)) await files.rm(`${context.dir}/${path}`);
+  for (const { path } of writes) if (!listed.has(path)) await clearPath(context, files, path);
+  for (const path of aliased) await clearPath(context, files, path);
   const filepaths = writes.map(({ path }) => path);
   // The checkout analyzes every path before it writes one, and refuses a conflict first.
   await checkoutWorktree(context, { ref: oid, noUpdateHead: true, filepaths });
+}
+
+/**
+ * Remove what `classifyWrites` allowed where the stash writes `path`: an ignored file or link,
+ * or a tree of empty directories, one level at a time with `rmdir`, which fails on anything else.
+ * A tracked path's file `lstat` finds under another name (`aliased`, see `unlisted`) goes too,
+ * as native's `checkout_entry` unlinks what it finds, so the new file has the stash's name.
+ * Nothing is reached through a link: every leading directory must be a directory.
+ */
+async function clearPath(context: GitContext, files: FileSystem, path: string) {
+  for (const dir of directories([path])) {
+    const stats = await lstatIfThere(context, dir);
+    if (!stats) return;
+    if (!stats.isDirectory()) throw new GitFailure(`'${dir}' is no longer a directory`, 128);
+  }
+  const full = `${context.dir}/${path}`;
+  const stats = await lstatIfThere(context, path);
+  if (!stats) return;
+  if (!stats.isDirectory()) return files.rm(full);
+  await removeEmptyDirectories(context.fs, full);
+}
+
+/** Remove the directory `path` and the directories in it, each with `rmdir`. */
+async function removeEmptyDirectories(fs: GitContext["fs"], path: string): Promise<void> {
+  for (const name of await fs.promises.readdir(path)) {
+    const inner = `${path}/${name}`;
+    if ((await fs.promises.lstat(inner)).isDirectory()) await removeEmptyDirectories(fs, inner);
+  }
+  await fs.promises.rmdir(path);
 }
 
 /** Run `step`, then put back every index entry it changed, as native rolls back its lock. */

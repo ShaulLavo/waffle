@@ -727,6 +727,65 @@ const cases: Record<string, Case> = {
     },
     argv: ["stash", "push"],
   },
+  "stash push saves a change of mode alone": {
+    setup(git, dir) {
+      base(git, dir);
+      chmodSync(join(dir, "f"), 0o755);
+    },
+    argv: ["stash", "push"],
+  },
+  "stash push saves nothing for a change of mode alone with core.fileMode false": {
+    setup(git, dir) {
+      base(git, dir);
+      git("config", "core.fileMode", "false");
+      chmodSync(join(dir, "f"), 0o755);
+    },
+    argv: ["stash", "push"],
+  },
+  "stash pop leaves a stashed change of mode alone unstaged": {
+    setup(git, dir) {
+      base(git, dir);
+      chmodSync(join(dir, "f"), 0o755);
+      git("stash", "-q");
+    },
+    argv: ["stash", "pop"],
+  },
+  "stash push saves a staged change of mode alone": {
+    setup(git, dir) {
+      base(git, dir);
+      chmodSync(join(dir, "f"), 0o755);
+      git("add", "f");
+    },
+    argv: ["stash", "push"],
+  },
+  "stash push saves a staged change of mode alone after core.fileMode is turned off": {
+    setup(git, dir) {
+      base(git, dir);
+      chmodSync(join(dir, "f"), 0o755);
+      git("add", "f");
+      git("config", "core.fileMode", "false");
+    },
+    argv: ["stash", "push"],
+  },
+  "stash push without -u saves a staged new file whose directory is now an untracked file": {
+    setup(git, dir) {
+      base(git, dir);
+      write(dir, "d/x", "x\n");
+      git("add", "d/x");
+      rmSync(join(dir, "d"), { recursive: true });
+      write(dir, "d", "untracked\n");
+    },
+    argv: ["stash", "push"],
+  },
+  "stash pop --index restores a staged change of mode alone": {
+    setup(git, dir) {
+      base(git, dir);
+      chmodSync(join(dir, "f"), 0o755);
+      git("add", "f");
+      git("stash", "-q");
+    },
+    argv: ["stash", "pop", "--index"],
+  },
 };
 
 for (const [name, { setup, argv, cwd = "", around, ignore, skip, stdout }] of Object.entries(cases))
@@ -757,6 +816,139 @@ for (const [name, { setup, argv, cwd = "", around, ignore, skip, stdout }] of Ob
     } finally {
       for (const dir of around ? [ours, theirs] : []) chmodSafely(dir, around!.after);
       rmSync(scratch, { recursive: true, force: true });
+    }
+  });
+
+/** `nodeGitFilesystem` counting its `lstat` calls. */
+function countingLstat() {
+  const counted = { calls: 0 };
+  const promises = { ...nodeGitFilesystem.promises };
+  promises.lstat = (path) => {
+    counted.calls++;
+    return nodeGitFilesystem.promises.lstat(path);
+  };
+  return { counted, filesystem: { ...nodeGitFilesystem, promises } };
+}
+
+/**
+ * A clean `stash push` stats each work-tree file once, in the status scan that also finds a mode
+ * change: it takes no more `lstat` calls than `git status`, whose scan is the same, beyond a few
+ * for the repository itself.
+ */
+test("stash push with nothing to save stats the work tree once", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "waffle-git-stash-parity-"));
+  try {
+    const git = nativeIn(dir);
+    git("init", "-q", "-b", "main");
+    for (let file = 0; file < 120; file++) write(dir, `d${file % 6}/f${file}`, `${file}\n`);
+    git("add", "-A");
+    git("commit", "-q", "-m", "base");
+    const status = countingLstat();
+    assert.equal((await waffle(dir, ["status", "--porcelain"], status.filesystem)).status, 0);
+    const push = countingLstat();
+    const result = await waffle(dir, ["stash", "push"], push.filesystem);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(git("stash", "list"), "");
+    assert.ok(push.counted.calls <= status.counted.calls + 8, `${push.counted.calls} > ${status.counted.calls} + 8`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+/** `f` and `d/x` committed, then `d` replaced by a staged file holding bytes found nowhere else. */
+function directoryToFile(git: Native, dir: string) {
+  write(dir, "d/x", "x\n");
+  base(git, dir);
+  git("rm", "-r", "-q", "d");
+  write(dir, "d", "unique\n");
+  git("add", "d");
+}
+
+/** `f` committed, then replaced by a staged directory holding `f/y`. */
+function fileToDirectory(git: Native, dir: string) {
+  base(git, dir);
+  git("rm", "-q", "f");
+  write(dir, "f/y", "y\n");
+  git("add", "f");
+}
+
+/** `f` and `a` committed, `f` replaced by an empty directory and `a` edited. */
+function emptyDirectoryForFile(git: Native, dir: string) {
+  base(git, dir, () => write(dir, "a", "a\n"));
+  rmSync(join(dir, "f"));
+  mkdirSync(join(dir, "f"));
+  write(dir, "a", "edited\n");
+}
+
+/** `emptyDirectoryForFile` with only an ignored file in the directory. */
+function ignoredDirectoryForFile(git: Native, dir: string) {
+  emptyDirectoryForFile(git, dir);
+  write(dir, "f/ignored", "ignored\n");
+  write(dir, ".git/info/exclude", "f/ignored\n");
+}
+
+/**
+ * A new `d/x` staged, then `d` replaced by an untracked file and `f` edited, stashed by native
+ * `stash push -u`: the index tree has `d/x`, the untracked tree has `d`, and HEAD has neither.
+ */
+function stagedDirectoryForUntrackedFile(git: Native, dir: string) {
+  base(git, dir);
+  write(dir, "d/x", "x\n");
+  git("add", "d/x");
+  rmSync(join(dir, "d"), { recursive: true });
+  write(dir, "d", "untracked\n");
+  write(dir, "f", "edited\n");
+  git("stash", "-q", "-u");
+}
+
+/** A new `d` staged, then replaced by an empty directory, and `f` edited. */
+function stagedFileToEmptyDirectory(git: Native, dir: string) {
+  base(git, dir);
+  write(dir, "d", "d\n");
+  git("add", "d");
+  rmSync(join(dir, "d"));
+  mkdirSync(join(dir, "d"));
+  write(dir, "f", "edited\n");
+}
+
+/** `setup`, then stashed by native Git. */
+function stashed(setup: (git: Native, dir: string) => void) {
+  return (git: Native, dir: string) => {
+    setup(git, dir);
+    git("stash", "-q");
+  };
+}
+
+/**
+ * Native replaces a directory with a file, or a file with a directory, when it saves or applies
+ * a stash. Upstream's checkout cannot, so Waffle refuses before it writes anything: the work
+ * tree, the index and the stash list stay, and a popped entry is kept.
+ */
+for (const [name, setup, argv] of [
+  ["a directory replaced by a file", directoryToFile, ["stash", "push"]],
+  ["a file replaced by a directory", fileToDirectory, ["stash", "push"]],
+  ["a stashed directory replaced by a file", stashed(directoryToFile), ["stash", "pop"]],
+  ["a stashed directory replaced by a file", stashed(directoryToFile), ["stash", "apply", "--index"]],
+  ["a stashed file replaced by a directory", stashed(fileToDirectory), ["stash", "pop"]],
+  ["a file replaced by an empty directory", emptyDirectoryForFile, ["stash", "push"]],
+  ["a file replaced by a directory of ignored files", ignoredDirectoryForFile, ["stash", "push"]],
+  ["a staged directory replaced by an untracked file", stagedDirectoryForUntrackedFile, ["stash", "pop", "--index"]],
+  ["a staged new file replaced by an empty directory", stagedFileToEmptyDirectory, ["stash", "push"]],
+] as const)
+  test(`git ${argv.join(" ")} of ${name} is refused before anything changes`, async () => {
+    const dir = mkdtempSync(join(tmpdir(), "waffle-git-stash-parity-"));
+    try {
+      const git = nativeIn(dir);
+      git("init", "-q", "-b", "main");
+      setup(git, dir);
+      const read = () => ({ ...state(dir, null, ""), stashes: git("stash", "list") });
+      const before = read();
+      const result = await waffle(dir, argv);
+      assert.equal(result.status, 1, result.stderr);
+      assert.match(result.stderr, /stash cannot replace a file with a directory or a directory with a file: '[df]'/u);
+      assert.deepEqual(read(), before);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 
@@ -799,6 +991,35 @@ test("checkout keeps the directory it runs in when the work tree is the filesyst
     const result = await waffle("/d/sub", ["checkout", "main"], rooted(scratch));
     assert.equal(result.status, 0, result.stderr);
     assert.deepEqual(worktree(scratch), ["d/", "d/sub/", `f 644 ${sha1("f\n")}`, `g 644 ${sha1("g\n")}`]);
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
+/**
+ * Native's merge refuses to replace the directory the command runs in. With the work tree at `/`
+ * that directory is still found below it, and kept.
+ */
+test("stash pop keeps the directory it runs in when the work tree is the filesystem root", async () => {
+  const scratch = realpathSync(mkdtempSync(join(tmpdir(), "waffle-git-stash-parity-")));
+  try {
+    const fixture = join(scratch, "fixture");
+    mkdirSync(fixture);
+    const git = nativeIn(fixture);
+    git("init", "-q", "-b", "main");
+    base(git, fixture);
+    write(fixture, "n", "n stashed\n");
+    git("add", "n");
+    git("stash", "-q");
+    mkdirSync(join(fixture, "n"));
+    const ours = join(scratch, "waffle");
+    const theirs = join(scratch, "native");
+    cpSync(fixture, ours, { recursive: true });
+    cpSync(fixture, theirs, { recursive: true });
+    const result = await waffle("/n", ["stash", "pop"], rooted(ours));
+    const native = spawnSync("git", ["stash", "pop"], { cwd: join(theirs, "n"), env: environment, encoding: "utf8" });
+    assert.equal(result.stderr, native.stderr);
+    assert.deepEqual(state(ours, result.status, result.stderr), state(theirs, native.status, native.stderr));
   } finally {
     rmSync(scratch, { recursive: true, force: true });
   }
