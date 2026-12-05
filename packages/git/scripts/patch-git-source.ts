@@ -759,29 +759,41 @@ function parseBuffer(buffer) {
     if ((await entry.type()) !== 'tree') return null
     const filepath = entry._fullpath;
 `,
-    patched: `  // Waffle: the directories the index has entries under, and its gitlinks, whose submodule
-  // work tree the walk lists as before, read once per walk.
-  async _indexDirectories() {
+    patched: `  // Waffle: the index's gitlinks and the directories it has entries under, a gitlink's
+  // included, read once per walk, with core.ignoreCase.
+  async _index() {
     const { fs, gitdir, cache } = this;
-    this._directories ??= GitIndexManager.acquire({ fs, gitdir, cache }, async index => {
+    this._indexed ??= GitIndexManager.acquire({ fs, gitdir, cache }, async index => {
+      const gitlinks = new Set();
       const directories = new Set();
       for (const [path, entry] of index.entriesMap) {
-        if (entry.mode === 0o160000) directories.add(path);
+        if (entry.mode === 0o160000) {
+          gitlinks.add(path);
+          directories.add(path);
+        }
         let end = path.lastIndexOf('/');
         while (end > 0 && !directories.has(path.slice(0, end))) {
           directories.add(path.slice(0, end));
           end = path.lastIndexOf('/', end - 1);
         }
       }
-      return directories
+      const config = await GitConfigManager.get({ fs, gitdir });
+      return { gitlinks, directories, ignoreCase: await config.get('core.ignorecase') }
     });
-    return this._directories
+    return this._indexed
+  }
+
+  // Waffle: whether a listing has .git, under any case with core.ignoreCase.
+  async _listsGit(names) {
+    if (names.includes('.git')) return true
+    if (!(await this._index()).ignoreCase) return false
+    return names.some(name => name.toLowerCase() === '.git')
   }
 
   // Waffle: mark a directory that holds a repository of its own and the index has nothing under.
   async _nestedEntry(entry, hooks) {
     const filepath = entry._fullpath;
-    if ((await this._indexDirectories()).has(filepath)) return
+    if ((await this._index()).directories.has(filepath)) return
     if (!(await hooks.nestedRepository(join(this.dir, filepath)))) return
     entry._nested = true;
     this.nested.add(filepath);
@@ -794,8 +806,10 @@ function parseBuffer(buffer) {
     const parent = filepath.includes('/') ? filepath.slice(0, filepath.lastIndexOf('/')) : '.';
     if (this.nested?.has(parent)) entry._inside = true;
     if ((await entry.type()) !== 'tree') return null
-    // Waffle: native treat_directory. A directory the index has nothing under and no gitlink
-    // for that holds a repository of its own (the nestedRepository hook) is one untracked entry.
+    // Waffle: native treat_directory. A directory the index has a gitlink for is that one
+    // entry, whose files are never listed; one the index has nothing under that holds a
+    // repository of its own (the nestedRepository hook) is one untracked entry.
+    const gitlink = this.nested && (await this._index()).gitlinks.has(filepath);
     const hooks = this.fs._original_unwrapped_fs?.waffleCommand;
     if (entry._inside) this.nested.add(filepath);
 `,
@@ -808,9 +822,12 @@ function parseBuffer(buffer) {
 `,
     patched: `    const names = await fs.readdir(join(dir, filepath));
     if (names === null) return null
-    // Waffle: see the treat_directory note above.
-    const candidate = this.nested && !entry._inside && filepath !== '.' && names.includes('.git');
-    if (candidate && hooks) await this._nestedEntry(entry, hooks);
+    // Waffle: see the treat_directory note above. A gitlink's directory is still read, as
+    // checkout's walk reads it, so stash push refuses a name it cannot read before it writes.
+    if (gitlink) return []
+    // Native stats \`.git\`, which a case-insensitive filesystem finds under any case.
+    const candidate = this.nested && !entry._inside && filepath !== '.' && hooks;
+    if (candidate && (await this._listsGit(names))) await this._nestedEntry(entry, hooks);
 `,
   },
   {

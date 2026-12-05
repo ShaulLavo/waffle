@@ -355,13 +355,10 @@ async function gitStatus(context: GitContext, args: readonly string[]) {
   const exact = directoryOperands(parsed.paths, specs);
   await requireSafeNames(context);
   const rows = await git.statusMatrix({ ...context, nested: true });
-  await output(
-    context,
-    porcelain(
-      rows.filter(([path]) => selectedRow(path, specs, exact)),
-      await conflictStatus(context),
-    ),
-  );
+  // Native sorts by full name in bytes, a repository's with its slash: `sub.z` before `sub/`.
+  const selected = rows.filter(([path]) => selectedRow(path, specs, exact));
+  const sorted = selected.sort(([left], [right]) => byteOrder(left, right));
+  await output(context, porcelain(sorted, await conflictStatus(context)));
 }
 
 async function gitConfig(context: GitContext, args: readonly string[]) {

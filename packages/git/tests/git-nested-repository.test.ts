@@ -8,6 +8,7 @@ import {
   readdirSync,
   readFileSync,
   readlinkSync,
+  renameSync,
   symlinkSync,
   chmodSync,
   rmSync,
@@ -18,6 +19,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { runGit } from "../src/git-command.ts";
 import { nodeGitFilesystem } from "../src/node-filesystem.ts";
+import { caseInsensitive } from "./helpers/case-insensitive-filesystem.ts";
 import { captureGit } from "./helpers/git-output.ts";
 
 // A directory holding a repository of its own is one untracked entry, `sub/`, that no command
@@ -115,6 +117,22 @@ function ignoredFiles(git: Native, dir: string) {
   committed(git, "sub");
 }
 
+/**
+ * `sub` is a detached linked work tree of `up` whose HEAD names `refs/worktree/a`, which names
+ * `refs/worktree/b`, which names the shared branch `side`, packed into `up` or loose there.
+ */
+function linkedChain(git: Native, dir: string, packed: boolean) {
+  const upstream = join(dir, "..", "up");
+  committed(git, upstream);
+  git("-C", upstream, "branch", "side");
+  if (packed) git("-C", upstream, "pack-refs", "--all");
+  git("-C", upstream, "worktree", "add", "-q", "--detach", join(dir, "sub"));
+  git("-C", "sub", "symbolic-ref", "refs/worktree/b", "refs/heads/side");
+  git("-C", "sub", "symbolic-ref", "refs/worktree/a", "refs/worktree/b");
+  git("-C", "sub", "symbolic-ref", "HEAD", "refs/worktree/a");
+  base(git);
+}
+
 /** HEAD and the index have a file `sub`, which a nested repository replaced. */
 function replacedFile(git: Native, dir: string) {
   write(dir, "sub", "s\n");
@@ -164,7 +182,8 @@ interface Case {
   readonly argv: readonly string[];
   /**
    * Leave the messages out: Waffle's `stash push` does not print native's `Saved working
-   * directory` line yet (`stdout`), and its checkout refuses with its own words (`messages`).
+   * directory` or `No local changes` lines yet (`stdout`), its checkout refuses with its own
+   * words, and its reset does not warn that a gitlink's directory stays (`messages`).
    */
   readonly stdout?: false;
   readonly messages?: false;
@@ -586,6 +605,102 @@ const cases: readonly Case[] = [
     },
     argv: status,
   },
+  {
+    name: "stash push -u leaves the files of a repository staged as a gitlink",
+    setup: (git, dir) => (base(git), nested(git, dir), git("add", "-A"), write(dir, "y", "y\n")),
+    argv: ["stash", "push", "-u"],
+    messages: false,
+  },
+  {
+    name: "stash push -u with only a staged gitlink saves nothing",
+    setup: (git, dir) => (base(git), nested(git, dir), git("add", "-A")),
+    argv: ["stash", "push", "-u"],
+    stdout: false,
+  },
+  {
+    name: "add -A keeps a staged gitlink as one entry",
+    setup: (git, dir) => {
+      base(git);
+      nested(git, dir);
+      git("add", "-A");
+      write(dir, "sub/v", "v\n");
+    },
+    argv: ["add", "-A"],
+  },
+  {
+    name: "add stages a linked work tree whose own ref names a shared branch",
+    setup: (git, dir) => linkedChain(git, dir, false),
+    argv: ["add", "-A"],
+  },
+  {
+    name: "add stages a linked work tree whose own ref names a packed branch",
+    setup: (git, dir) => linkedChain(git, dir, true),
+    argv: ["add", "-A"],
+  },
+  {
+    name: "status sorts a nested repository by its name with the slash",
+    setup: (git, dir) => (nested(git, dir), write(dir, "sub.z", "z\n"), write(dir, "sub0", "0\n")),
+    argv: status,
+  },
 ];
 
 for (const item of cases) test(item.name, { skip: item.skip }, () => compare(item));
+
+/**
+ * With `core.ignoreCase`, a case-insensitive filesystem finds a nested repository's `.git` under
+ * the name `.GIT`. Native Git 2.56's results, recorded on an ext4 casefold directory: `?? sub/`,
+ * a gitlink to `sub`'s HEAD, and a stash that leaves `sub` as it was.
+ */
+async function caseInsensitiveRepository(argv: readonly string[]) {
+  const root = mkdtempSync(join(tmpdir(), "waffle-git-nested-case-"));
+  const dir = join(root, "repo");
+  mkdirSync(dir);
+  const git = nativeIn(dir);
+  git("init", "-q", "-b", "main");
+  git("config", "core.ignorecase", "true");
+  base(git);
+  committed(git, "sub");
+  renameSync(join(dir, "sub/.git"), join(dir, "sub/.GIT"));
+  write(dir, "sub/t", "t\n");
+  write(dir, "y", "y\n");
+  const run = await captureGit((invocation) => runGit(caseInsensitive(dir), invocation), {
+    argv,
+    cwd: dir,
+    env: environment,
+  });
+  return { root, dir, git, run };
+}
+
+test("status finds a nested repository's .GIT with core.ignoreCase", async () => {
+  const { root, run } = await caseInsensitiveRepository(status);
+  try {
+    assert.equal(run.stdout, "?? sub/\n?? y\n");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("add -A stages a nested repository's .GIT as a gitlink with core.ignoreCase", async () => {
+  const { root, git, run } = await caseInsensitiveRepository(["add", "-A"]);
+  try {
+    assert.equal(run.status, 0);
+    assert.equal(
+      git("ls-files", "--stage"),
+      "160000 a6ec5a0462712bab8149e51bb001872a0b14ef11 0\tsub\n" +
+        "100644 975fbec8256d3e8a3797e7a3611380f27c49f4ac 0\ty\n",
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("stash push -u leaves a nested repository's .GIT with core.ignoreCase", async () => {
+  const { root, dir, git, run } = await caseInsensitiveRepository(["stash", "push", "-u"]);
+  try {
+    assert.equal(run.status, 0);
+    assert.equal(git("ls-tree", "-r", "--name-only", "stash@{0}^3"), "y\n");
+    assert.deepEqual(readdirSync(join(dir, "sub")).sort(), [".GIT", "t"]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
