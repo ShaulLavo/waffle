@@ -1,11 +1,18 @@
 import { dirname, isAbsolute } from "node:path";
 import { mkdir } from "node:fs/promises";
-import { SafariDriver } from "./safari-driver.js";
+import { SafariDriver, type SafariHost } from "./safari-driver.js";
 import { runPageSuite, writeResult, type RunOptions, type SuiteAdapter } from "./suite-host.js";
 export type NativeOptions = Pick<
   RunOptions,
   "filter" | "startedAt" | "port" | "signal" | "scratchRoot"
->;
+> & {
+  /** Defaults to `process.platform`. */
+  platform?: NodeJS.Platform;
+  /** Defaults to `IOS_UDID`. */
+  udid?: string;
+  /** Stand-ins for the driver's launcher, deadlines and clock. */
+  host?: Partial<SafariHost>;
+};
 export async function nativeMain<R>(
   adapter: SuiteAdapter<R>,
   args: string[],
@@ -28,9 +35,9 @@ async function runNative<R>(
   resultPath: string,
   options: NativeOptions,
 ): Promise<number> {
-  const udid = process.env.IOS_UDID;
+  const { platform = process.platform, udid = process.env.IOS_UDID, host, ...run } = options;
   if (
-    process.platform !== "darwin" ||
+    platform !== "darwin" ||
     !udid ||
     !/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/i.test(udid)
   ) {
@@ -45,16 +52,13 @@ async function runNative<R>(
   const result = await runPageSuite(
     adapter,
     (scratch, observeFailure) =>
-      new SafariDriver(
-        udid,
-        scratch,
-        observeFailure,
-        process.env.WAFFLE_SAFARI_INSPECTOR_ENDPOINT,
-        `${resultPath}.safaridriver.log`,
-      ),
+      new SafariDriver(udid, scratch, observeFailure, {
+        ...host,
+        driverLogPath: `${resultPath}.safaridriver.log`,
+      }),
     {
       resultPath,
-      ...options,
+      ...run,
     },
   );
   console.log(`${adapter.suite} result: ${resultPath}, exit ${result.exit}`);

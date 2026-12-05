@@ -1,4 +1,4 @@
-import { expect, spyOn, test } from "bun:test";
+import { expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -31,21 +31,22 @@ for (const safari of [true, false]) {
       await release.promise;
       signal.throwIfAborted();
     };
-    const realTimeout = AbortSignal.timeout;
     const setupDeadline = new AbortController();
-    const timeout = spyOn(AbortSignal, "timeout").mockImplementation((ms) =>
-      ms === 20_000 ? setupDeadline.signal : realTimeout(ms),
-    );
+    const bounds: number[] = [];
     const pending = runPageSuite(adapter, () => driver, {
       scratchRoot: root,
       resultPath: join(root, "result.json"),
       port: "ephemeral",
+      timeout(ms) {
+        bounds.push(ms);
+        return ms === 20_000 ? setupDeadline.signal : AbortSignal.timeout(ms);
+      },
     });
     try {
       const signal = await entered.promise;
       setupDeadline.abort(new DOMException("Old startup allowance exhausted", "TimeoutError"));
       expect(signal.aborted).toBe(!safari);
-      expect(timeout.mock.calls[0]).toEqual([safari ? 55_000 : 20_000]);
+      expect(bounds[0]).toBe(safari ? 55_000 : 20_000);
       release.resolve();
       const result = await pending;
       expect(result.exit).toBe(safari ? 0 : 2);
@@ -56,7 +57,6 @@ for (const safari of [true, false]) {
     } finally {
       release.resolve();
       await pending;
-      timeout.mockRestore();
       await rm(root, { recursive: true, force: true });
     }
   });

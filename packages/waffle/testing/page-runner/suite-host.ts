@@ -299,6 +299,8 @@ export type RunOptions = {
   cleanupTimeoutMs?: number;
   startedAt?: number;
   port?: number | "ephemeral";
+  /** The deadline factory for driver startup and cleanup documents; defaults to `AbortSignal.timeout`. */
+  timeout?: (ms: number) => AbortSignal;
 };
 type FirstCommandFailure = NativeCommandFailure & {
   readonly hostNow: number;
@@ -493,6 +495,7 @@ export async function runPageSuite<R>(
   options: RunOptions,
 ): Promise<SuiteResult> {
   const { started, port, page } = runConfiguration(adapter, options);
+  const timeout = options.timeout ?? ((ms: number) => AbortSignal.timeout(ms));
   const controller = new AbortController();
   let expire = () => {};
   const watchdog = setInterval(() => expire(), 25);
@@ -630,7 +633,7 @@ export async function runPageSuite<R>(
     item: SuiteCase<R> | null,
     cleanupOnly = false,
   ): Promise<void> {
-    const operationSignal = cleanupOnly ? AbortSignal.timeout(15_000) : signal;
+    const operationSignal = cleanupOnly ? timeout(15_000) : signal;
     let priorFailures = cleanupOnly ? collector.failures.length : 0;
     if (!driver || !fixture || driver.uncertain)
       throw new Error("Driver unavailable or command completion uncertain");
@@ -856,7 +859,7 @@ export async function runPageSuite<R>(
     checkExecution();
     const startupTimeoutMs = driver.startupTimeoutMs ?? 20_000;
     await bounded(
-      driver.start(AbortSignal.any([signal, AbortSignal.timeout(startupTimeoutMs)])),
+      driver.start(AbortSignal.any([signal, timeout(startupTimeoutMs)])),
       startupTimeoutMs,
       "driver startup",
     );

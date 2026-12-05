@@ -10,18 +10,14 @@ test("native CLI rejects relative result paths before allocating anything", asyn
 });
 test("native precondition and result write failures have distinct exits without native operations", async () => {
   const root = await mkdtemp(join(process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(), "pr-native-cli-"));
-  const previous = process.env.IOS_UDID;
-  delete process.env.IOS_UDID;
+  const noSimulator = { udid: "" };
   try {
     const resultPath = join(root, "result.json");
-    expect(await nativeMain(storageAdapter, ["--result", resultPath])).toBe(3);
+    expect(await nativeMain(storageAdapter, ["--result", resultPath], noSimulator)).toBe(3);
     expect((await Bun.file(resultPath).json()).exit).toBe(3);
-    expect(
-      await nativeMain(storageAdapter, ["--result", join(resultPath, "cannot-create.json")]),
-    ).toBe(2);
+    const unwritable = join(resultPath, "cannot-create.json");
+    expect(await nativeMain(storageAdapter, ["--result", unwritable], noSimulator)).toBe(2);
   } finally {
-    if (previous === undefined) delete process.env.IOS_UDID;
-    else process.env.IOS_UDID = previous;
     await rm(root, { recursive: true, force: true });
   }
 });
