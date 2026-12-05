@@ -93,14 +93,6 @@
     "repository": "https://github.com/feross/buffer"
   },
   "licenseExceptions": {
-    "clean-git-ref": {
-      "version": "2.0.1",
-      "revision": "bf3c8afc8032bcdc6a53634c18b601dc6df478fb",
-      "basis": "Published package.json declares Apache-2.0 and author Eli White; the npm archive/upstream tree omit a license file",
-      "license": "Apache-2.0.txt",
-      "source": "https://www.apache.org/licenses/LICENSE-2.0.txt",
-      "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
-    },
     "diff3": {
       "version": "0.0.3",
       "revision": "4223f1d38a04a68d4f888f37e6b9ccd9ef201995",

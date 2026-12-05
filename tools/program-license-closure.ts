@@ -5,6 +5,7 @@ import { dirname, posix, relative, resolve, sep } from "node:path";
 import { cargoLicenseFiles, readCargoMetadata, selectedCargoPackages } from "./program-notices.ts";
 import {
   assertCategoryPermitted,
+  assertGpl2OnlyCompatible,
   combineEffectiveSpdx,
   evaluateSpdxExpression,
   normalizeUpstreamLicenseLabel,
@@ -1244,15 +1245,11 @@ export function resolveFamilyNpmPackages(
   const expanded = new Set<string>();
   const queue: { readonly fromDir: string; readonly name: string }[] = [];
 
+  // A bundle's inputs list every package it contains, so a bundled package's own
+  // dependencies count only when they were bundled too or the manifest installs them.
   for (const dir of bundledNpmDirectories(sourceRoot)) {
     const record = readNpmPackageRecord(dir, packageName);
-    const key = `${record.name}@${record.version}`;
-    resolved.set(key, record);
-    if (expanded.has(key)) continue;
-    expanded.add(key);
-    for (const child of directExternalDeps(record.manifest, workspaceNames)) {
-      queue.push({ fromDir: dir, name: child });
-    }
+    resolved.set(`${record.name}@${record.version}`, record);
   }
   for (const name of directExternalDeps(manifest, workspaceNames)) {
     queue.push({ fromDir: sourceRoot, name });
@@ -1409,6 +1406,7 @@ export function collectPackageSpdxClosure(options: CollectSpdxOptions): PackageS
     ? "copyleft"
     : "permissive";
   assertCategoryPermitted(category, policy, options.packageName);
+  assertGpl2OnlyCompatible(components, options.packageName);
   if (options.inBaseClosure) {
     assert.equal(
       category,
@@ -1508,6 +1506,7 @@ export function verifyPackedSpdxClosure(
   );
   assert.equal(spdx.category, category, `${packageName}: package license category differs`);
   assertCategoryPermitted(category, policy, packageName);
+  assertGpl2OnlyCompatible(spdx.components, packageName);
   if (inBaseClosure) {
     assert.equal(
       category,

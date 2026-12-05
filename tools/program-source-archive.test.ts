@@ -286,7 +286,7 @@ describe("content-addressed corresponding source archive", () => {
     ).toThrow(/corresponding source has no build inputs/);
   });
 
-  test("real git corresponding-source archive packs all 56 npm dependency archives and rejects spoofed nested tarballs", () => {
+  test("real git corresponding-source archive packs all 40 bundled npm dependency archives and rejects spoofed nested tarballs", () => {
     const gitDir = resolve(repository, "packages/git");
     const packed = resolve(scratch, "git-source-packed");
     mkdirSync(packed, { recursive: true });
@@ -332,7 +332,7 @@ describe("content-addressed corresponding source archive", () => {
       },
     );
     const npmArchives = verified.dependencyArchives.filter((item) => item.ecosystem === "npm");
-    expect(npmArchives.length).toBe(56);
+    expect(npmArchives.length).toBe(40);
 
     // Negative gate: replacing a nested npm .tar.gz with spoofed package.json and recomputing all outer hashes fails closed.
     const entries = readDeterministicTarGz(readFileSync(archivePath));

@@ -148,10 +148,8 @@ describe("artifact-level SPDX license closure", () => {
     const packed = resolve(scratch, "grep-packed");
     mkdirSync(resolve(packed, "licenses"), { recursive: true });
     cpSync(resolve(grepDir, "LICENSE"), resolve(packed, "LICENSE"));
-    cpSync(
-      resolve(grepDir, "licenses/LICENSE.freebsd-grep"),
-      resolve(packed, "licenses/LICENSE.freebsd-grep"),
-    );
+    for (const name of ["LICENSE.freebsd-grep", "wasi-libc-fts-musl-fts-COPYING.txt"])
+      cpSync(resolve(grepDir, "licenses", name), resolve(packed, "licenses", name));
     const closure = collectPackageSpdxClosure({
       repoRoot: repository,
       packageName: "@waffle-os/grep",
@@ -163,7 +161,8 @@ describe("artifact-level SPDX license closure", () => {
       inBaseClosure: true,
       allowCopyleftFamilies: new Set(),
     });
-    expect(closure.selectedBranches).toEqual(["BSD-2-Clause", "MIT"]);
+    // grep links wasi-libc's fts, which is BSD-3-Clause.
+    expect(closure.selectedBranches).toEqual(["BSD-2-Clause", "BSD-3-Clause", "MIT"]);
     writeFileSync(resolve(packed, "licenses/LICENSE.freebsd-grep"), "tampered\n");
     expect(() =>
       verifyPackedSpdxClosure(packed, "@waffle-os/grep", closure, [], true, new Set(), "grep"),
@@ -227,7 +226,7 @@ describe("artifact-level SPDX license closure", () => {
     ).toThrow(/Standalone Cargo manifest.*missing its Cargo\.lock/);
   });
 
-  test("real git package resolves full bundled and transitive npm closure and expands overlapping direct children", () => {
+  test("real git package resolves exactly its bundled npm closure and expands overlapping direct children", () => {
     const gitDir = resolve(repository, "packages/git");
     const packed = resolve(scratch, "git-packed");
     mkdirSync(packed, { recursive: true });
@@ -245,15 +244,16 @@ describe("artifact-level SPDX license closure", () => {
       allowCopyleftFamilies: new Set(["git"]),
     });
     const npmDeps = closure.components.filter((c) => c.role === "npm-dependency");
-    expect(npmDeps.length).toBe(56);
+    expect(npmDeps.length).toBe(40);
     expect(npmDeps.some((c) => c.name === "pako" && c.effectiveSpdx === "MIT AND Zlib")).toBe(true);
     expect(
       npmDeps.some((c) => c.name === "sha.js" && c.effectiveSpdx === "BSD-3-Clause AND MIT"),
     ).toBe(true);
-    expect(npmDeps.some((c) => c.name === "simple-get")).toBe(true);
-    expect(npmDeps.some((c) => c.name === "readable-stream")).toBe(true);
+    // isomorphic-git depends on these, but the bundles leave them out or replace them.
+    for (const name of ["simple-get", "readable-stream", "clean-git-ref", "crc-32"])
+      expect(npmDeps.some((c) => c.name === name)).toBe(false);
     expect(closure.category).toBe("copyleft");
-    expect(closure.effectiveSpdx).toContain("GPL-2.0-only");
+    expect(closure.effectiveSpdx).toBe("BSD-3-Clause AND GPL-2.0-only AND ISC AND MIT AND Zlib");
     verifyPackedSpdxClosure(packed, "@waffle-os/git", closure, [], false, new Set(["git"]), "git");
 
     // Pre-seeded bundled entries must still expand overlapping direct dependencies.
@@ -325,6 +325,41 @@ describe("artifact-level SPDX license closure", () => {
         allowCopyleftFamilies: new Set(),
       }),
     ).toThrow(/missing npm dependency manifest for nonexistent-waffle-dep-xyz/);
+  });
+
+  test("a GPL-2.0-only closure refuses a bundled Apache-2.0 dependency", () => {
+    const root = resolve(scratch, "gpl2-apache");
+    mkdirSync(resolve(root, ".build"), { recursive: true });
+    mkdirSync(resolve(root, "node_modules/apache-dep"), { recursive: true });
+    cpSync(resolve(repository, "packages/git/LICENSE"), resolve(root, "LICENSE"));
+    cpSync(
+      resolve(repository, "packages/waffle/LICENSES/Apache-2.0.txt"),
+      resolve(root, "node_modules/apache-dep/LICENSE"),
+    );
+    writeFileSync(
+      resolve(root, "node_modules/apache-dep/package.json"),
+      JSON.stringify({ name: "apache-dep", version: "1.0.0", license: "Apache-2.0" }),
+    );
+    writeFileSync(
+      resolve(root, ".build/fixture-inputs.json"),
+      JSON.stringify(["node_modules/apache-dep/index.js"]),
+    );
+    const collect = (license: string) =>
+      collectPackageSpdxClosure({
+        repoRoot: root,
+        packageName: "@waffle-os/gpl2-apache",
+        packageDirectory: "gpl2-apache",
+        sourceRoot: root,
+        packedRoot: root,
+        manifest: { name: "@waffle-os/gpl2-apache", version: "0.0.0", license },
+        artifacts: [],
+        inBaseClosure: false,
+        allowCopyleftFamilies: new Set(["gpl2-apache"]),
+      });
+    expect(() => collect("GPL-2.0-only")).toThrow(
+      /GPL-2\.0-only cannot be combined with apache-dep \(Apache-2\.0\)/,
+    );
+    expect(collect("GPL-2.0-or-later").selectedBranches).toEqual(["Apache-2.0", "GPL-2.0-or-later"]);
   });
 
   test("real jq package resolves upstream license by exact SHA-256, permits ICU, and includes bundled oniguruma", () => {

@@ -43,8 +43,6 @@ console.log(
 );
 
 async function embeddedNotices(directory: string, packageName: string) {
-  if (packageName === "clean-git-ref")
-    return `\n## clean-git-ref 2.0.1, Eli White, Apache-2.0\n\n${await readFile("third-party/git/Apache-2.0.txt", "utf8")}\n`;
   assert.equal(packageName, "diff3", `No license found: ${packageName}`);
   let output = "";
   for (const file of ["diff3.js", "onp.js"]) {

@@ -261,6 +261,7 @@ jobs:
               - "packages/base/**"
               - "packages/python/**"
               - "packages/git/**"
+              - "docs/bun-patches.md"
               - "packages/tar/**"
             diffutils:
               - ".github/workflows/ci.yml"
