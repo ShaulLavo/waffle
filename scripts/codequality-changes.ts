@@ -75,7 +75,8 @@ export function parseDiffHunks(text: string): DiffHunk[] {
   let delta = 0;
   for (const line of text.split(/\r?\n/)) {
     if (!line.startsWith("@@")) continue;
-    const match = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?: .*)?$/.exec(line);
+    // The section heading after the closing @@ is source text and may hold any character.
+    const match = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?: |$)/.exec(line);
     if (!match) throw new Error("Invalid diff hunk header");
     const hunk: DiffHunk = {
       oldStart: hunkNumber(match[1], 0),

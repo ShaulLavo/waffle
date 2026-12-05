@@ -61,6 +61,10 @@ test("diff headers retain insertions, deletions, omitted counts and accumulated 
     { oldStart: 10, oldCount: 2, newStart: 12, newCount: 0 },
   ]);
   expect(parseDiffHunks("old mode 100644\nnew mode 100755\n")).toEqual([]);
+  // Git copies the enclosing line as a section heading, including JS line separators.
+  expect(parseDiffHunks("@@ -3 +3,2 @@ /** a\u2028b */ function run() {")).toEqual([
+    { oldStart: 3, oldCount: 1, newStart: 3, newCount: 2 },
+  ]);
 });
 
 test("malformed, unsafe and inconsistent diff ranges cannot become trusted line maps", () => {
@@ -149,7 +153,7 @@ test("duplicate method names on either side stay ambiguous even when their lines
   ] as const) {
     const summary = summarizeChanges(before, after, changed(""));
     expect(summary.matched).toEqual([]);
-    expect([...summary.baseOnly, ...summary.currentOnly].map(({ reason }) => reason)).toEqual([
+    expect(summary.baseOnly.concat(summary.currentOnly).map(({ reason }) => reason)).toEqual([
       "ambiguous-name",
       "ambiguous-name",
       "ambiguous-name",
@@ -289,14 +293,12 @@ test("every function in changed files is covered once per side without modifying
   const current = report(file(path, [fn("same", 1, 3), fn("added", 5), fn("<anonymous>", 8)]));
   const original = JSON.stringify({ base, current });
   const summary = summarizeChanges(base, current, [{ path, status: "modified", hunks: [] }]);
-  const coveredBefore = [
-    ...summary.matched.map(({ before }) => before),
-    ...summary.baseOnly.map(({ entry }) => entry),
-  ];
-  const coveredAfter = [
-    ...summary.matched.map(({ after }) => after),
-    ...summary.currentOnly.map(({ entry }) => entry),
-  ];
+  const coveredBefore = summary.matched
+    .map(({ before }) => before)
+    .concat(summary.baseOnly.map(({ entry }) => entry));
+  const coveredAfter = summary.matched
+    .map(({ after }) => after)
+    .concat(summary.currentOnly.map(({ entry }) => entry));
   expect(coveredBefore).toHaveLength(flattenFunctions(base).length);
   expect(coveredAfter).toHaveLength(flattenFunctions(current).length);
   expect(new Set(coveredBefore).size).toBe(coveredBefore.length);

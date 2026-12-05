@@ -26,7 +26,9 @@ async function command(binary: string, args: string[], cwd: string, signal = sto
 
 async function analyzer() {
   const selected = process.env.CCCC || "cccc";
-  const binary = /[/\\]/.test(selected) ? resolve(selected) : selected;
+  // Resolve once so the base scan, which runs in another directory, uses the verified binary.
+  const found = /[/\\]/.test(selected) ? selected : (Bun.which(selected) ?? selected);
+  const binary = resolve(found);
   try {
     const result = await command(binary, ["--version"], process.cwd());
     if (result.stdout.trim() !== `cccc ${version}`) {
@@ -95,6 +97,13 @@ async function compare(binary: string, root: string, config: string, mergeBase: 
   return report;
 }
 
+/** The base checkout always covers the whole repository, so the current scan must too. */
+async function requireWorktreeRoot(git: (args: string[]) => Promise<string>, root: string) {
+  const top = (await git(["rev-parse", "--show-toplevel"])).trim();
+  if ((await realpath(top)) === (await realpath(root))) return;
+  throw new Error(`--base requires --root to be the repository root (${top})`);
+}
+
 async function saveReports(directory: string, json: string, markdown: string): Promise<void> {
   await mkdir(directory, { recursive: true });
   await writeFile(join(directory, "codequality.json"), json + "\n");
@@ -126,6 +135,7 @@ async function main() {
   const binary = await analyzer();
   const git = async (args: string[]) =>
     (await command("git", ["--no-pager"].concat(args), root)).stdout;
+  if (values.base) await requireWorktreeRoot(git, root);
   const metadata = values.base ? await readGitComparison(git, values.base) : undefined;
   const current = await scan(binary, root, config);
   let comparison: Comparison | undefined;

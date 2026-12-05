@@ -582,6 +582,29 @@ test("CLI rejects a missing base without changing the repository or publishing c
   });
 });
 
+test("CLI rejects a comparison rooted below the repository so both scans share one scope", () => {
+  fixture((root) => {
+    mkdirSync(join(root, "src"));
+    writeFileSync(join(root, "src", "cccc.toml"), configuration);
+    writeFileSync(join(root, "src", "example.ts"), simpleSource);
+    const base = commitFixture(root);
+    const before = repositoryState(root);
+
+    const result = Bun.spawnSync({
+      cmd: [process.execPath, cli, "--root", join(root, "src"), "--base", base, "--json"],
+      cwd: root,
+      env: Object.assign({}, process.env, { CCCC: analyzer, TMPDIR: join(root, "temporary") }),
+      stdout: "pipe",
+      stderr: "pipe",
+      timeout: 10_000,
+    });
+    expect(result.exitCode).not.toBe(0);
+    expect(result.stdout.toString()).toBe("");
+    expect(result.stderr.toString()).toContain("--base requires --root to be the repository root");
+    expect(repositoryState(root)).toEqual(before);
+  });
+});
+
 test("CLI cleans comparison worktrees when the historical source cannot be parsed", () => {
   fixture((root) => {
     writeFileSync(join(root, "example.ts"), "export function broken(: {\n");
