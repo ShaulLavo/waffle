@@ -163,11 +163,10 @@ async function push(context: GitContext, parsed: ReturnType<typeof options>, fai
   const label = message
     ? `On ${branch}: ${message}`
     : `WIP on ${branch}: ${head.slice(0, 7)} ${subject}`;
-  for (const path of untracked)
-    if (path.endsWith("/")) await warn(context, `Ignoring path ${path}\n`);
   // The snapshot only reads `.git/index`, so a failed push leaves it, and every entry's racy
   // window, exactly as it was.
-  const oid = await snapshot(context, head, tracked, includeUntracked ? files : undefined, label);
+  const savedUntracked = includeUntracked ? untracked : undefined;
+  const oid = await snapshot(context, head, tracked, savedUntracked, label, failure);
   try {
     await saveStash(context, oid, label);
   } catch {
@@ -194,9 +193,14 @@ async function snapshot(
   context: GitContext,
   head: string,
   tracked: git.StatusRow[],
-  /** The untracked files to save, with `-u`; even none give the stash its third parent. */
+  /**
+   * The untracked rows, with `-u`; even none give the stash its third parent. A repository's
+   * row, `sub/`, is only reported, as native's `update-index` ignores it.
+   */
   untracked: readonly string[] | undefined,
   message: string,
+  /** The exit status of a refusal: 1 for bare `git stash`, 128 for `git stash push`. */
+  failure: number,
 ) {
   const author = await identity(context, "AUTHOR");
   const committer = await identity(context, "COMMITTER");
@@ -204,25 +208,38 @@ async function snapshot(
     git.commit({ ...context, parent, tree, message, author, committer, noUpdateBranch: true });
   const staged = await indexEntries(context);
   const index = await commit([head], await writeTree(context, staged), "index on stash base");
+  const parent = [head, index];
+  // Native saves the untracked files first, then adds the tracked ones in index order. Its
+  // `update-index` takes the untracked paths in order, so a refusal before `sub/` stops it
+  // without the `Ignoring path` line, and a warning comes first.
+  if (untracked) {
+    const files = new Map<string, TreeFile>();
+    for (const filepath of untracked.toSorted(byteOrder)) {
+      if (filepath.endsWith("/")) {
+        await warn(context, `Ignoring path ${filepath}\n`);
+        continue;
+      }
+      const refused = "Cannot save the untracked files";
+      files.set(filepath, await savedBlob(context, filepath, undefined, refused, failure));
+    }
+    parent.push(await commit([], await writeTree(context, files), "untracked files on stash base"));
+  }
   const work: Map<string, TreeFile> = new Map(staged);
   let held: Set<string> | undefined;
-  for (const [filepath, inHead, status, stage] of tracked) {
+  for (const [filepath, inHead, status, stage] of tracked.sort(([a], [b]) => byteOrder(a, b))) {
     // Native lists the work tree's changes with `diff-index HEAD` and stores only those
     // (builtin/stash.c stash_working_tree), so a file the index and work tree keep as HEAD has
     // it keeps its staged blob and is not converted again. `diff-index` also skips a path missing
     // from both HEAD and the work tree, so a staged new file deleted since keeps its staged blob.
     if (status === 0 && inHead !== 0) work.delete(filepath);
     else if (status !== 0 && !untouched([inHead, status, stage])) {
-      if (!work.has(filepath)) requireNoClash(work, (held ??= directories(work.keys())), filepath);
-      work.set(filepath, await worktreeBlob(context, filepath, staged.get(filepath)));
+      // Native converts the file, which `core.safecrlf` may refuse or warn about, then adds it.
+      const refused = "Cannot save the current worktree state";
+      const blob = await savedBlob(context, filepath, staged.get(filepath), refused, failure);
+      const holding = !work.has(filepath) && (held ??= directories(work.keys()));
+      if (holding) requireNoClash(work, holding, filepath, failure);
+      work.set(filepath, blob);
     }
-  }
-  const parent = [head, index];
-  if (untracked) {
-    const files = new Map<string, TreeFile>();
-    for (const filepath of untracked)
-      files.set(filepath, await worktreeBlob(context, filepath, undefined));
-    parent.push(await commit([], await writeTree(context, files), "untracked files on stash base"));
   }
   return commit(parent, await writeTree(context, work), message);
 }
@@ -293,16 +310,23 @@ async function requireSameKindsInWorktree(context: GitContext, changed: readonly
  * Native builds the work-tree commit by adding each changed path to a copy of the index, which
  * refuses a path that is a file in one and a directory in the other (`add_index_entry_with_check`
  * in `read-cache.c`), such as HEAD's `sub/t` beside a staged gitlink `sub`. The push stops there,
- * before it writes the stash's commits or `refs/stash`. `held` holds every directory of `work`.
+ * with the index commit, and with `-u` the untracked commit, already written and unreachable, as
+ * native's, but before it changes a ref, the index or the work tree. `held` holds every directory
+ * of `work`. Bare `git stash` exits 1 and `git stash push` 128, as native's do.
  */
-function requireNoClash(work: ReadonlyMap<string, TreeFile>, held: Set<string>, path: string) {
+function requireNoClash(
+  work: ReadonlyMap<string, TreeFile>,
+  held: Set<string>,
+  path: string,
+  failure: number,
+) {
   const leading = directories([path]);
   if (held.has(path) || Array.from(leading).some((dir) => work.has(dir)))
     throw new GitFailure(
       `error: '${path}' appears as both a file and as a directory\n` +
         `error: ${path}: cannot add to the index - missing --add option?\n` +
         `fatal: Unable to process path ${path}\nCannot save the current worktree state\n`,
-      128,
+      failure,
       true,
     );
   for (const dir of leading) held.add(dir);
@@ -353,6 +377,25 @@ function worktreeMode(
 
 function regular(file: TreeFile | undefined): file is TreeFile {
   return file?.mode === 0o100644 || file?.mode === 0o100755;
+}
+
+/**
+ * `worktreeBlob` for a stash commit, whose conversion native runs in `update-index`: its
+ * refusal, such as `core.safecrlf`'s, dies there, and the push adds `refused`, its own line.
+ */
+async function savedBlob(
+  context: GitContext,
+  filepath: string,
+  staged: TreeFile | undefined,
+  refused: string,
+  failure: number,
+) {
+  try {
+    return await worktreeBlob(context, filepath, staged);
+  } catch (error) {
+    if (!(error instanceof GitFailure) || error.verbatim) throw error;
+    throw new GitFailure(`fatal: ${error.message}\n${refused}\n`, failure, true);
+  }
 }
 
 /** Store a work-tree file as native `git add` would: its converted bytes and its index mode (see

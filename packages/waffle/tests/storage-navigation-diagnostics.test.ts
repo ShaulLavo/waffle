@@ -1,4 +1,4 @@
-import { expect, mock, test } from "bun:test";
+import { expect, mock, setDefaultTimeout, test } from "bun:test";
 import { resolve } from "node:path";
 import type { Browser, BrowserContext, Page } from "playwright";
 import { BrowserRunnerLifecycle } from "../testing/browser-runner-lifecycle.ts";
@@ -10,6 +10,9 @@ import {
   storageNavigationResponse,
   type NavigationServerEvent,
 } from "../testing/storage-navigation-diagnostics.ts";
+import { CHILD_LIMIT_MS, SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 test("navigation capture stays bounded and labels construction without claiming delivery", () => {
   const diagnostics = new NavigationDiagnostics();
@@ -460,7 +463,7 @@ test("throwing error observers leave real route errors to Bun", () => {
       await lifecycle.close();
     }`;
 
-  const result = Bun.spawnSync([process.execPath, "--eval", script], { timeout: 5000 });
+  const result = Bun.spawnSync([process.execPath, "--eval", script], { timeout: CHILD_LIMIT_MS });
 
   expect(result.stdout.toString()).toBe('{"status":500}\n');
   expect(result.stderr.toString()).toContain("real route failure");

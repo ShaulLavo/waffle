@@ -1,5 +1,5 @@
 import { fileURLToPath } from "node:url";
-import { expect, test } from "bun:test";
+import { expect, setDefaultTimeout, test } from "bun:test";
 import { cp, copyFile, mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -8,6 +8,9 @@ import { execFileSync } from "node:child_process";
 import { buildNetwork, verifyNetwork, NETWORK_ASSETS } from "../tooling/build-network";
 import { buildFrameworkBootstrap, buildNodeModules, rewriteNodeImports } from "../build";
 import { assertWasiLibcBuildInputs } from "../tooling/package-inputs";
+import { SUBPROCESS_TEST_MS, testCap } from "./subprocess-caps.ts";
+
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 test("Node emission rewrites import syntax, never matching strings, comments or regexes", async () => {
   const root = await mkdtemp(
@@ -205,23 +208,27 @@ test("artifact verification rejects changed bytes and stale input without compil
   }
 });
 
-test("generated network artifacts stay ignored and untracked", () => {
-  const root = fileURLToPath(new URL("../", import.meta.url));
-  const paths = [
-    "browser/net/network.wasm",
-    "browser/net/network.input-hash",
-    "browser/net/network.sha256",
-    "browser/net/network.buffer.js",
-    "browser/net/network.buffer.sha256",
-    "browser/net/network.growth.json",
-  ];
-  expect(
-    execFileSync("git", ["check-ignore"].concat(paths), { cwd: root, encoding: "utf8" })
-      .trim()
-      .split("\n"),
-  ).toEqual(paths);
-  expect(execFileSync("git", ["ls-files", "*.wasm"], { cwd: root, encoding: "utf8" })).toBe("");
-});
+test(
+  "generated network artifacts stay ignored and untracked",
+  () => {
+    const root = fileURLToPath(new URL("../", import.meta.url));
+    const paths = [
+      "browser/net/network.wasm",
+      "browser/net/network.input-hash",
+      "browser/net/network.sha256",
+      "browser/net/network.buffer.js",
+      "browser/net/network.buffer.sha256",
+      "browser/net/network.growth.json",
+    ];
+    expect(
+      execFileSync("git", ["check-ignore"].concat(paths), { cwd: root, encoding: "utf8" })
+        .trim()
+        .split("\n"),
+    ).toEqual(paths);
+    expect(execFileSync("git", ["ls-files", "*.wasm"], { cwd: root, encoding: "utf8" })).toBe("");
+  },
+  testCap(2),
+);
 
 test("CI preparation fails rather than launching Cargo for a missing artifact", async () => {
   const root = await networkFixture();

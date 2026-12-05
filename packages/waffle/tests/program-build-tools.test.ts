@@ -1,10 +1,13 @@
-import { test } from "bun:test";
+import { setDefaultTimeout, test } from "bun:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { packageProgramTools, programToolSources } from "../tooling/program-tools-package";
+import { SUBPROCESS_TEST_MS, testCap } from "./subprocess-caps.ts";
+
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const packageRoot = resolve(import.meta.dir, "..");
 const repository = resolve(packageRoot, "../..");
@@ -138,97 +141,106 @@ function checkWorkspacePrepare(scratch: string, installed: string): void {
   }
 }
 
-test("packed build tools work without the repository in Node, Bun and a typed consumer", () => {
-  const scratch = mkdtempSync(join(tmpdir(), "waffle-build-tools-"));
-  try {
-    const installed = join(scratch, "node_modules/@waffle-os/runtime");
-    mkdirSync(installed, { recursive: true });
-    const archive = join(scratch, "waffle.tgz");
-    execFileSync("bun", ["pm", "pack", "--ignore-scripts", "--filename", archive], {
-      cwd: packageRoot,
-      stdio: "pipe",
-    });
-    execFileSync("tar", ["-xzf", archive, "--strip-components=1", "-C", installed]);
-    for (const file of programToolSources) {
-      const original = readFileSync(join(repository, "tools", file));
-      assert.deepEqual(readFileSync(join(installed, "tooling/program", file)), original);
-      assert.deepEqual(readFileSync(join(installed, "dist/tooling/program", file)), original);
-    }
-    for (const file of [
-      "scripts/build-wasi-libc.sh",
-      "patches/wasi-libc/preopen-scan.patch",
-      "patches/wasi-libc/command-cwd-startup.patch",
-    ])
-      assert.deepEqual(readFileSync(join(installed, file)), readFileSync(join(packageRoot, file)));
-    execFileSync(process.execPath, [join(installed, "prepare.ts")], {
-      cwd: installed,
-      env: { ...process.env, CARGO: "/bin/false", WAFFLE_NETWORK_PREBUILT: "1" },
-      stdio: "pipe",
-    });
-    writeFileSync(join(scratch, "package.json"), '{"type":"module","private":true}\n');
-    writeFileSync(join(scratch, "consumer.ts"), consumer);
-    const provenance = JSON.parse(
-      readFileSync(join(installed, "tooling/program/program-transformer.json"), "utf8"),
-    );
-    assert.equal(
-      provenance.commit,
-      execFileSync("git", ["rev-parse", "HEAD"], { cwd: repository, encoding: "utf8" }).trim(),
-    );
-    // A consumer repository must not become the transformer's provenance.
-    execFileSync("git", ["init", "--quiet"], { cwd: scratch });
-    execFileSync(
-      "git",
-      [
-        "-c",
-        "user.name=fixture",
-        "-c",
-        "user.email=fixture@example.invalid",
-        "commit",
-        "--allow-empty",
-        "--quiet",
-        "-m",
-        "consumer",
-      ],
-      { cwd: scratch },
-    );
-    checkWorkspacePrepare(scratch, installed);
-    for (const runtime of ["node", "bun"]) {
-      execFileSync(runtime, ["consumer.ts"], {
-        cwd: scratch,
-        env: {
-          ...process.env,
-          RUNTIME: runtime,
-          TRANSFORMER_COMMIT: provenance.commit,
-          EXPECTED_ENTRY_SUFFIX:
-            runtime === "node"
-              ? "/dist/tooling/program/program-build-tools.js"
-              : "/tooling/program/program-build-tools.ts",
-        },
+test(
+  "packed build tools work without the repository in Node, Bun and a typed consumer",
+  () => {
+    const scratch = mkdtempSync(join(tmpdir(), "waffle-build-tools-"));
+    try {
+      const installed = join(scratch, "node_modules/@waffle-os/runtime");
+      mkdirSync(installed, { recursive: true });
+      const archive = join(scratch, "waffle.tgz");
+      execFileSync("bun", ["pm", "pack", "--ignore-scripts", "--filename", archive], {
+        cwd: packageRoot,
         stdio: "pipe",
       });
+      execFileSync("tar", ["-xzf", archive, "--strip-components=1", "-C", installed]);
+      for (const file of programToolSources) {
+        const original = readFileSync(join(repository, "tools", file));
+        assert.deepEqual(readFileSync(join(installed, "tooling/program", file)), original);
+        assert.deepEqual(readFileSync(join(installed, "dist/tooling/program", file)), original);
+      }
+      for (const file of [
+        "scripts/build-wasi-libc.sh",
+        "patches/wasi-libc/preopen-scan.patch",
+        "patches/wasi-libc/command-cwd-startup.patch",
+      ])
+        assert.deepEqual(
+          readFileSync(join(installed, file)),
+          readFileSync(join(packageRoot, file)),
+        );
+      execFileSync(process.execPath, [join(installed, "prepare.ts")], {
+        cwd: installed,
+        env: { ...process.env, CARGO: "/bin/false", WAFFLE_NETWORK_PREBUILT: "1" },
+        stdio: "pipe",
+      });
+      writeFileSync(join(scratch, "package.json"), '{"type":"module","private":true}\n');
+      writeFileSync(join(scratch, "consumer.ts"), consumer);
+      const provenance = JSON.parse(
+        readFileSync(join(installed, "tooling/program/program-transformer.json"), "utf8"),
+      );
+      assert.equal(
+        provenance.commit,
+        execFileSync("git", ["rev-parse", "HEAD"], { cwd: repository, encoding: "utf8" }).trim(),
+      );
+      // A consumer repository must not become the transformer's provenance.
+      execFileSync("git", ["init", "--quiet"], { cwd: scratch });
+      execFileSync(
+        "git",
+        [
+          "-c",
+          "user.name=fixture",
+          "-c",
+          "user.email=fixture@example.invalid",
+          "commit",
+          "--allow-empty",
+          "--quiet",
+          "-m",
+          "consumer",
+        ],
+        { cwd: scratch },
+      );
+      checkWorkspacePrepare(scratch, installed);
+      for (const runtime of ["node", "bun"]) {
+        execFileSync(runtime, ["consumer.ts"], {
+          cwd: scratch,
+          env: {
+            ...process.env,
+            RUNTIME: runtime,
+            TRANSFORMER_COMMIT: provenance.commit,
+            EXPECTED_ENTRY_SUFFIX:
+              runtime === "node"
+                ? "/dist/tooling/program/program-build-tools.js"
+                : "/tooling/program/program-build-tools.ts",
+          },
+          stdio: "pipe",
+        });
+      }
+      writeFileSync(
+        join(scratch, "tsconfig.json"),
+        JSON.stringify({
+          compilerOptions: {
+            target: "ESNext",
+            module: "NodeNext",
+            moduleResolution: "NodeNext",
+            noEmit: true,
+            strict: true,
+            skipLibCheck: true,
+            allowImportingTsExtensions: true,
+            types: ["bun"],
+            typeRoots: [join(packageRoot, "node_modules/@types")],
+          },
+          files: ["consumer.ts"],
+        }),
+      );
+      execFileSync(join(packageRoot, "node_modules/.bin/tsc"), ["-p", scratch], {
+        stdio: "inherit",
+      });
+    } finally {
+      rmSync(scratch, { recursive: true, force: true });
     }
-    writeFileSync(
-      join(scratch, "tsconfig.json"),
-      JSON.stringify({
-        compilerOptions: {
-          target: "ESNext",
-          module: "NodeNext",
-          moduleResolution: "NodeNext",
-          noEmit: true,
-          strict: true,
-          skipLibCheck: true,
-          allowImportingTsExtensions: true,
-          types: ["bun"],
-          typeRoots: [join(packageRoot, "node_modules/@types")],
-        },
-        files: ["consumer.ts"],
-      }),
-    );
-    execFileSync(join(packageRoot, "node_modules/.bin/tsc"), ["-p", scratch], { stdio: "inherit" });
-  } finally {
-    rmSync(scratch, { recursive: true, force: true });
-  }
-}, 30_000);
+  },
+  testCap(11),
+);
 
 test.each(["consumer", "waffle-monorepo"])(
   "workspace-shaped consumers preserve packaged tools (%s)",
@@ -274,4 +286,5 @@ test.each(["consumer", "waffle-monorepo"])(
       rmSync(scratch, { recursive: true, force: true });
     }
   },
+  testCap(3),
 );

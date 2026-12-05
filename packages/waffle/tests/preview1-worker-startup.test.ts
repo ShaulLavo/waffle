@@ -1,9 +1,12 @@
-import { expect, test } from "bun:test";
+import { expect, setDefaultTimeout, test } from "bun:test";
 import { execFile } from "node:child_process";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
+import { CHILD_LIMIT_MS, SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const execute = promisify(execFile);
 const marker = "preview1 bootstrap failure";
@@ -45,7 +48,7 @@ async function observeFailure(stage: Stage): Promise<unknown> {
     const result = await execute(
       "node",
       ["--input-type=module", "--eval", host, join(directory, "entry.js")],
-      { timeout: 4_000 },
+      { timeout: CHILD_LIMIT_MS },
     );
     return JSON.parse(result.stdout);
   } finally {
