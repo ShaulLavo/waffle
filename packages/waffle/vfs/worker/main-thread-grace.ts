@@ -14,23 +14,26 @@ const MAIN_THREAD_GRACE_MS = 1_000;
  * returned. WebKit answers a Worker's `navigator.locks.query()` through the main thread; in other
  * engines it is one cheap round trip.
  *
- * Resolves `true` only for that answer. A scope without Web Locks, a rejected query, or one still
- * unanswered after `timeoutMs` resolves `false`: the caller goes on with no ordering guarantee,
- * so a stuck lock manager never holds up disposal.
+ * Resolves `true` only for that answer. A scope without Web Locks, a query that throws or
+ * rejects, or one still unanswered after `timeoutMs` resolves `false`: the caller goes on with no
+ * ordering guarantee, so a stuck lock manager never holds up disposal.
  */
 export async function mainThreadGrace(timeoutMs = MAIN_THREAD_GRACE_MS): Promise<boolean> {
   const locks = (globalThis as { navigator?: { locks?: Partial<LockManager> } }).navigator?.locks;
   if (typeof locks?.query !== "function") return false;
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const expired = new Promise<false>((resolve) => {
-    timer = setTimeout(() => resolve(false), timeoutMs);
-  });
-  const answered = locks.query().then(
-    () => true,
-    () => false,
-  );
   try {
+    const answered = locks.query().then(
+      () => true,
+      () => false,
+    );
+    const expired = new Promise<false>((resolve) => {
+      timer = setTimeout(() => resolve(false), timeoutMs);
+    });
     return await Promise.race([answered, expired]);
+  } catch {
+    // A query that throws synchronously falls back like one that rejects.
+    return false;
   } finally {
     clearTimeout(timer);
   }

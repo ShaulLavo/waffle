@@ -10,10 +10,41 @@ afterEach(() => {
   for (const restore of restores.splice(0).reverse()) restore();
 });
 
+interface HookableRequest {
+  onsuccess: (() => void) | null;
+}
+
+interface HookableStore {
+  get(key: unknown): HookableRequest;
+}
+
 interface HookableTransaction {
   error: DOMException | null;
   abort(): void;
-  objectStore(name: string): { get(key: unknown): { onsuccess: (() => void) | null } };
+  objectStore(name: string): HookableStore;
+}
+
+/** Abort `tx` once `request` has succeeded, leaving no error on the transaction. */
+function abortOnSuccess(tx: HookableTransaction, request: HookableRequest): void {
+  request.onsuccess = () => {
+    tx.abort();
+    Object.defineProperty(tx, "error", { configurable: true, get: () => null, set: () => {} });
+  };
+}
+
+/** Make every `get` on `tx` abort the transaction once it has succeeded. */
+function abortAfterGet(tx: HookableTransaction): void {
+  const objectStore = tx.objectStore.bind(tx);
+  tx.objectStore = (name) => {
+    const store = objectStore(name);
+    const get = store.get.bind(store);
+    store.get = (key) => {
+      const request = get(key);
+      abortOnSuccess(tx, request);
+      return request;
+    };
+    return store;
+  };
 }
 
 test("a catalog read settles on its transaction: an abort after the read succeeded rejects", async () => {
@@ -25,29 +56,11 @@ test("a catalog read settles on its transaction: an abort after the read succeed
     state: "active",
   });
 
-  // Abort the next catalog transaction once its read has succeeded, with no error recorded.
   const catalog = storage.idb.databases.get(WORKSPACE_CATALOG_NAME)!;
   const transaction = catalog.transaction.bind(catalog);
   catalog.transaction = (name: string) => {
     const tx = transaction(name) as unknown as HookableTransaction;
-    const objectStore = tx.objectStore.bind(tx);
-    tx.objectStore = (store) => {
-      const opened = objectStore(store);
-      const get = opened.get.bind(opened);
-      opened.get = (key) => {
-        const request = get(key);
-        request.onsuccess = () => {
-          tx.abort();
-          Object.defineProperty(tx, "error", {
-            configurable: true,
-            get: () => null,
-            set: () => {},
-          });
-        };
-        return request;
-      };
-      return opened;
-    };
+    abortAfterGet(tx);
     return tx as never;
   };
 

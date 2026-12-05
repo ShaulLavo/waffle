@@ -114,6 +114,48 @@ test("a query that never answers delays a dispose reply by the bound, unordered"
   expect(log).toEqual(["query", "reply dispose"]);
 }, 30_000);
 
+/** Timers armed and not yet cleared while the test runs. */
+function armedTimers(): Set<unknown> {
+  const armed = new Set<unknown>();
+  const { setTimeout: set, clearTimeout: clear } = globalThis;
+  globalThis.setTimeout = ((...args: Parameters<typeof setTimeout>) => {
+    const timer = set(...args);
+    armed.add(timer);
+    return timer;
+  }) as typeof setTimeout;
+  globalThis.clearTimeout = ((timer?: Parameters<typeof clearTimeout>[0]) => {
+    armed.delete(timer);
+    clear(timer);
+  }) as typeof clearTimeout;
+  restores.push(() => {
+    globalThis.setTimeout = set;
+    globalThis.clearTimeout = clear;
+  });
+  return armed;
+}
+
+test("a query that throws synchronously still lets dispose reply, with no timer left", async () => {
+  const log: string[] = [];
+  installNavigator({
+    locks: {
+      query: () => {
+        log.push("query");
+        throw new Error("lock manager gone");
+      },
+    },
+  });
+  const armed = armedTimers();
+  expect(await mainThreadGrace()).toBe(false);
+  expect(armed.size).toBe(0);
+
+  const host = new VfsKernelWorkerHost();
+  const dispose = deliveredReply(host, { id: 1, type: "dispose" }, log);
+  await dispose.done;
+  expect(dispose.reply()).toEqual({ id: 1, ok: true });
+  expect(log).toEqual(["query", "query", "reply dispose"]);
+  expect(armed.size).toBe(0);
+}, 30_000);
+
 test("the grace reports whether the main thread answered", async () => {
   installNavigator({});
   expect(await mainThreadGrace()).toBe(false);

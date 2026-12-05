@@ -236,12 +236,11 @@ export class VfsKernelWorkerHost {
     const task = response.then(async (handled) => {
       // The page stops this Worker on a failed init: a takeover that cancelled startup commits,
       // closes and replies first.
-      if (req.type === "init" && !handled.response.ok) await this.takeover?.settled();
+      const failedInit = req.type === "init" && !handled.response.ok;
+      if (failedInit) await this.takeover?.settled();
       // This reply lets the owner stop this Worker: let the main thread finish delivering every
       // storage reply already observed first.
-      if (req.type === "dispose" || (req.type === "init" && !handled.response.ok)) {
-        await mainThreadGrace();
-      }
+      if (failedInit || req.type === "dispose") await mainThreadGrace();
       if (deliver) await deliver(handled);
       else if (handled.settle) await handled.settle(true);
       return handled;
