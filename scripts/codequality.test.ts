@@ -579,6 +579,11 @@ test("CLI rejects a missing base without changing the repository or publishing c
     expect(result.stdout).toBe("");
     expect(result.stderr).toContain("missing-quality-base");
     expect(repositoryState(root)).toEqual(before);
+
+    const empty = runCli(root, ["--base", "", "--json"]);
+    expect(empty.exitCode).not.toBe(0);
+    expect(empty.stdout).toBe("");
+    expect(empty.stderr).toContain("--base requires a Git revision");
   });
 });
 

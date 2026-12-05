@@ -11,6 +11,7 @@ import { parseReport, type Report } from "./codequality-report.ts";
 
 const execute = promisify(execFile);
 const version = "1.9.1";
+const installHint = `Code quality requires cccc ${version} on PATH (or CCCC). Install with: cargo install cccc-cli --version ${version} --locked`;
 const stopped = new AbortController();
 const stop = () => stopped.abort();
 
@@ -27,7 +28,10 @@ async function command(binary: string, args: string[], cwd: string, signal = sto
 async function analyzer() {
   const selected = process.env.CCCC || "cccc";
   // Resolve once so the base scan, which runs in another directory, uses the verified binary.
-  const found = /[/\\]/.test(selected) ? selected : (Bun.which(selected) ?? selected);
+  const found = /[/\\]/.test(selected) ? selected : Bun.which(selected);
+  if (!found) {
+    throw new Error(installHint);
+  }
   const binary = resolve(found);
   try {
     const result = await command(binary, ["--version"], process.cwd());
@@ -35,10 +39,7 @@ async function analyzer() {
       throw new Error(`Expected cccc ${version}; received ${result.stdout.trim()}`);
     }
   } catch (cause) {
-    throw new Error(
-      `Code quality requires cccc ${version} on PATH (or CCCC). Install with: cargo install cccc-cli --version ${version} --locked`,
-      { cause },
-    );
+    throw new Error(installHint, { cause });
   }
   return binary;
 }
@@ -99,7 +100,7 @@ async function compare(binary: string, root: string, config: string, mergeBase: 
 
 /** The base checkout always covers the whole repository, so the current scan must too. */
 async function requireWorktreeRoot(git: (args: string[]) => Promise<string>, root: string) {
-  const top = (await git(["rev-parse", "--show-toplevel"])).trim();
+  const top = (await git(["rev-parse", "--show-toplevel"])).replace(/\n$/, "");
   if ((await realpath(top)) === (await realpath(root))) return;
   throw new Error(`--base requires --root to be the repository root (${top})`);
 }
@@ -135,6 +136,7 @@ async function main() {
   const binary = await analyzer();
   const git = async (args: string[]) =>
     (await command("git", ["--no-pager"].concat(args), root)).stdout;
+  if (values.base === "") throw new Error("--base requires a Git revision");
   if (values.base) await requireWorktreeRoot(git, root);
   const metadata = values.base ? await readGitComparison(git, values.base) : undefined;
   const current = await scan(binary, root, config);
