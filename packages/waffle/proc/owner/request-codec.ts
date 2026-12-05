@@ -205,7 +205,13 @@ class Reader {
 /** Define, never assign: an own `__proto__` key is a valid name. */
 function defineOwn(target: Record<string, unknown>, key: string, value: unknown): void {
   // A null-prototype descriptor: an inherited `get` or `set` can never join it.
-  const descriptor = { __proto__: null, value, enumerable: true, writable: true, configurable: true };
+  const descriptor = {
+    __proto__: null,
+    value,
+    enumerable: true,
+    writable: true,
+    configurable: true,
+  };
   objectDefineProperty(target, key, descriptor as PropertyDescriptor);
 }
 
@@ -445,7 +451,8 @@ export function decodeOwnerRequest(bytes: Uint8Array): OwnerRequestBody {
     flags & FLAG_JOB_LIFETIME ? readEnum(reader, "independent", "caller-fatal") : undefined;
   const fds: { child: number; parent: number }[] = [];
   const fdc = reader.count(8);
-  for (let index = 0; index < fdc; index++) arrayAppend(fds, { child: reader.i32(), parent: reader.i32() });
+  for (let index = 0; index < fdc; index++)
+    arrayAppend(fds, { child: reader.i32(), parent: reader.i32() });
   const worker = flags & FLAG_WORKER ? readValue(reader, 0) : undefined;
   if (flags & FLAG_WORKER && !isPlainObject(worker)) throw unsupported();
   const cgroup = flags & FLAG_CGROUP ? reader.string() : undefined;

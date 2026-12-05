@@ -78,7 +78,8 @@ const strictUtf8Decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: tru
 export function decodeUtf8Strict(bytes: Uint8Array): string {
   return apply(utf8DecodeMethod, strictUtf8Decoder, [bytes]);
 }
-const stringIsWellFormedMethod = (String.prototype as unknown as { isWellFormed(): boolean }).isWellFormed;
+const stringIsWellFormedMethod = (String.prototype as unknown as { isWellFormed(): boolean })
+  .isWellFormed;
 /** False for a string holding a lone surrogate, which has no UTF-8 encoding. */
 export function stringIsWellFormed(value: string): boolean {
   return apply(stringIsWellFormedMethod, value, noArguments);

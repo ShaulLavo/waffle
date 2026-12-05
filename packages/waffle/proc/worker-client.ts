@@ -714,7 +714,13 @@ export class WorkerProcessClient {
     const plan = this.ownerRequest(parentPid, request, description);
     return { owner, turns, description, plan, body: encodeOwnerRequest(plan.request) };
   }
-  private publishSpawn({ owner, turns, description, plan, body }: DescribedSpawn): OwnerSpawnTicket {
+  private publishSpawn({
+    owner,
+    turns,
+    description,
+    plan,
+    body,
+  }: DescribedSpawn): OwnerSpawnTicket {
     if (ownerFaulted(owner.fault)) throw new ProcessError(29, "process owner has faulted");
     const admission = workerProcessState(this.options.transport).imageAdmission;
     this.checkImage(admission);

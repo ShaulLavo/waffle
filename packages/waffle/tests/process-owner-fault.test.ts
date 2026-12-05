@@ -490,7 +490,8 @@ test("R3 #3: a fault rejects every pending host spawn before teardown can join i
   const host: ProcessOwnerHost = new ProcessOwnerHost({
     worker: () => worker as unknown as Worker,
     allocate: (length) => new SharedArrayBuffer(length),
-    allocateGrowable: (initial, maximum) => new SharedArrayBuffer(initial, { maxByteLength: maximum }),
+    allocateGrowable: (initial, maximum) =>
+      new SharedArrayBuffer(initial, { maxByteLength: maximum }),
     launch() {
       throw new Error("a parked spawn launched");
     },
@@ -516,10 +517,12 @@ test("R3 #3: a fault rejects every pending host spawn before teardown can join i
     postMessage() {},
   });
   // A host command waits on its spawn reply, as `runCommand` does.
-  command = host.hostSpawn(image.key, () => hostClientSpawn(client, image.channel)).then(
-    () => "spawned",
-    (error: unknown) => error,
-  );
+  command = host
+    .hostSpawn(image.key, () => hostClientSpawn(client, image.channel))
+    .then(
+      () => "spawned",
+      (error: unknown) => error,
+    );
   await until(() => park.reached.includes("prepared"), "the prepare turn");
   worker.fail();
   expect(teardown).toBeDefined();
@@ -538,7 +541,8 @@ test("a released root is proven dropped only by the owner's report, never by its
         return worker as unknown as Worker;
       },
       allocate: (length) => new SharedArrayBuffer(length),
-      allocateGrowable: (initial, maximum) => new SharedArrayBuffer(initial, { maxByteLength: maximum }),
+      allocateGrowable: (initial, maximum) =>
+        new SharedArrayBuffer(initial, { maxByteLength: maximum }),
       launch() {},
       fault() {},
     });
@@ -573,9 +577,7 @@ test("a released root is proven dropped only by the owner's report, never by its
         codec: noDescriptors,
         postMessage() {},
       });
-      void host
-        .hostSpawn(image.key, () => hostClientSpawn(client, image.channel))
-        .catch(() => {});
+      void host.hostSpawn(image.key, () => hostClientSpawn(client, image.channel)).catch(() => {});
       await until(() => park.reached.includes("prepared"), "the prepare turn");
       host.retireImage(image.key);
       const released = host.releaseRoot(key);
@@ -593,7 +595,8 @@ test("a root image's page-held attachment port closes when the image retires or 
     const host: ProcessOwnerHost = new ProcessOwnerHost({
       worker: () => worker as unknown as Worker,
       allocate: (length) => new SharedArrayBuffer(length),
-      allocateGrowable: (initial, maximum) => new SharedArrayBuffer(initial, { maxByteLength: maximum }),
+      allocateGrowable: (initial, maximum) =>
+        new SharedArrayBuffer(initial, { maxByteLength: maximum }),
       launch() {},
       fault() {},
     });
@@ -621,7 +624,8 @@ test("R4 #3: a root refused during the fault fence leaves no host directory behi
   const host = new ProcessOwnerHost({
     worker: () => new InProcessOwnerWorker() as unknown as Worker,
     allocate: (length) => new SharedArrayBuffer(length),
-    allocateGrowable: (initial, maximum) => new SharedArrayBuffer(initial, { maxByteLength: maximum }),
+    allocateGrowable: (initial, maximum) =>
+      new SharedArrayBuffer(initial, { maxByteLength: maximum }),
     launch() {},
     // The kernel fence stays pending: a root can still reach registration in this window.
     fault() {},
@@ -665,7 +669,8 @@ test("a stop proof sent inside the lane's opening that fails faults the owner be
       },
     },
     allocate: (length) => new SharedArrayBuffer(length),
-    allocateGrowable: (initial, maximum) => new SharedArrayBuffer(initial, { maxByteLength: maximum }),
+    allocateGrowable: (initial, maximum) =>
+      new SharedArrayBuffer(initial, { maxByteLength: maximum }),
     launch() {},
     fault() {
       faults++;
@@ -709,7 +714,8 @@ test("a stop proof the page fails to send faults the owner instead of leaving it
       },
     },
     allocate: (length) => new SharedArrayBuffer(length),
-    allocateGrowable: (initial, maximum) => new SharedArrayBuffer(initial, { maxByteLength: maximum }),
+    allocateGrowable: (initial, maximum) =>
+      new SharedArrayBuffer(initial, { maxByteLength: maximum }),
     launch() {},
     fault() {
       faults++;
@@ -747,7 +753,8 @@ function laneOwnerWithFailedStop(epoch: unknown = 1) {
       release: (laneId) => void released.push(laneId),
     },
     allocate: (length) => new SharedArrayBuffer(length),
-    allocateGrowable: (initial, maximum) => new SharedArrayBuffer(initial, { maxByteLength: maximum }),
+    allocateGrowable: (initial, maximum) =>
+      new SharedArrayBuffer(initial, { maxByteLength: maximum }),
     launch() {},
     fault() {},
   });
@@ -843,9 +850,13 @@ test("an image keeps its root backing until an accepted host spawn settles", asy
     host.retireImage(image.key);
     const dropped = host.releaseRoot(key);
     // Retirement rejects the accepted spawn's waiter at once, and refuses a later one.
-    await expect(settles(pending, "retired image spawn")).rejects.toThrow("command image has retired");
+    await expect(settles(pending, "retired image spawn")).rejects.toThrow(
+      "command image has retired",
+    );
     const refused = host.hostSpawn(image.key, () => hostClientSpawn(client, image.channel));
-    await expect(settles(refused, "spawn after retirement")).rejects.toThrow("command image has retired");
+    await expect(settles(refused, "spawn after retirement")).rejects.toThrow(
+      "command image has retired",
+    );
     // A round trip lets any premature retirement receipt arrive on this thread.
     await new Promise((resolve) => setTimeout(resolve, 10));
     expect(rootBacking).toBeDefined();
@@ -944,7 +955,8 @@ test("a group member's owner lane stays charged after both sides retire the imag
   const host = new ProcessOwnerHost({
     worker: () => worker as unknown as Worker,
     allocate: (length) => new SharedArrayBuffer(length),
-    allocateGrowable: (initial, maximum) => new SharedArrayBuffer(initial, { maxByteLength: maximum }),
+    allocateGrowable: (initial, maximum) =>
+      new SharedArrayBuffer(initial, { maxByteLength: maximum }),
     release: (buffer) => void released.push(buffer),
     launch() {},
     fault() {},

@@ -38,10 +38,7 @@ import {
   directorySlots,
   reserveDirectoryProcess,
 } from "../../dist/proc/directory.js";
-import {
-  allocateOwnerRequestArea,
-  OWNER_DOORBELL_BYTES,
-} from "../../dist/proc/owner/lane.js";
+import { allocateOwnerRequestArea, OWNER_DOORBELL_BYTES } from "../../dist/proc/owner/lane.js";
 import { ProcessOwnerService } from "../../dist/proc/owner/service.js";
 import { PipePublicationRegistry } from "../../dist/proc/pipe/registry.js";
 import { SpawnReceipts } from "../../dist/browser/process-broker/spawn-receipts.js";

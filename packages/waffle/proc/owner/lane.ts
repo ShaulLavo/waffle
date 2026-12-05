@@ -78,7 +78,10 @@ export function allocateOwnerRequestArea(
 }
 
 function checkedArea(area: OwnerRequestArea): void {
-  if (!isSharedArrayBuffer(area?.lane) || sharedArrayBufferByteLength(area.lane) !== OWNER_LANE_BYTES)
+  if (
+    !isSharedArrayBuffer(area?.lane) ||
+    sharedArrayBufferByteLength(area.lane) !== OWNER_LANE_BYTES
+  )
     throw new TypeError("invalid owner request lane");
   if (
     !isSharedArrayBuffer(area.body) ||
@@ -88,7 +91,10 @@ function checkedArea(area: OwnerRequestArea): void {
 }
 
 function checkedDoorbell(doorbell: SharedArrayBuffer): Int32Array {
-  if (!isSharedArrayBuffer(doorbell) || sharedArrayBufferByteLength(doorbell) !== OWNER_DOORBELL_BYTES)
+  if (
+    !isSharedArrayBuffer(doorbell) ||
+    sharedArrayBufferByteLength(doorbell) !== OWNER_DOORBELL_BYTES
+  )
     throw new TypeError("invalid owner doorbell");
   return new Int32ArrayConstructor(doorbell);
 }
@@ -209,7 +215,9 @@ export class OwnerLaneView {
     const id = this.pending();
     if (id === undefined) return undefined;
     const pending = packed(id, OwnerLanePhase.PENDING);
-    if (atomicsCompareExchange(this.state, 0, pending, packed(id, OwnerLanePhase.CLAIMED)) !== pending)
+    if (
+      atomicsCompareExchange(this.state, 0, pending, packed(id, OwnerLanePhase.CLAIMED)) !== pending
+    )
       return undefined;
     const length = atomicsLoad(this.words, LENGTH);
     const region = this.area.body;

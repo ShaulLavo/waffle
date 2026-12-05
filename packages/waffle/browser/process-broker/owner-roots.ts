@@ -229,8 +229,7 @@ export class OwnerRoots {
   /** A command root's own image channel; its pipe notices go on its attachment port. */
   commandChannel(pid: number): HostOwnerChannel {
     const image = this.images.get(pid);
-    if (!image)
-      throw new ProcessError(ProcessErrno.SRCH, "command root is not admitted");
+    if (!image) throw new ProcessError(ProcessErrno.SRCH, "command root is not admitted");
     return image.channel;
   }
 

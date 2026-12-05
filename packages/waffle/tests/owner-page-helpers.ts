@@ -188,7 +188,10 @@ export function publishRaw(
     testLanes.set(channel.lane, lane);
   }
   const port = ownerAttachmentPort(channel);
-  const id = lane.publish(bytes, attachment ? (next) => port.postAttach(next, attachment) : undefined);
+  const id = lane.publish(
+    bytes,
+    attachment ? (next) => port.postAttach(next, attachment) : undefined,
+  );
   return { lane, id };
 }
 

@@ -153,9 +153,7 @@ describe("owner request codec", () => {
       expect(errno(() => encodeOwnerRequest(body({ fds: fds as never })))).toBe(ProcessErrno.INVAL);
     expect(
       errno(() =>
-        encodeOwnerRequest(
-          body({ resources: [{ kind: "vfs", resource: "file", kernelFd: -1 }] }),
-        ),
+        encodeOwnerRequest(body({ resources: [{ kind: "vfs", resource: "file", kernelFd: -1 }] })),
       ),
     ).toBe(ProcessErrno.INVAL);
     expect(encodeOwnerRequest(body({ fds: [{ child: -1, parent: 0x7fff_ffff }] }))).toBeDefined();
@@ -166,7 +164,9 @@ describe("owner request codec", () => {
     const exact = encodeOwnerRequest(body({ argv: ["x".repeat(OWNER_BODY_MAX_BYTES - base)] }));
     expect(exact.byteLength).toBe(OWNER_BODY_MAX_BYTES);
     expect(
-      errno(() => encodeOwnerRequest(body({ argv: ["x".repeat(OWNER_BODY_MAX_BYTES - base + 1)] }))),
+      errno(() =>
+        encodeOwnerRequest(body({ argv: ["x".repeat(OWNER_BODY_MAX_BYTES - base + 1)] })),
+      ),
     ).toBe(ProcessErrno.TOOBIG);
   });
 });
@@ -263,7 +263,11 @@ describe("owner doorbell", () => {
     );
     const image = () => {
       const shared = allocateOwnerRequestArea();
-      return { shared, guest: new OwnerRequestLane(shared, doorbell), owner: new OwnerLaneView(shared) };
+      return {
+        shared,
+        guest: new OwnerRequestLane(shared, doorbell),
+        owner: new OwnerLaneView(shared),
+      };
     };
     const servedCount = async (count: number) => {
       const deadline = Date.now() + HANG_MS;
