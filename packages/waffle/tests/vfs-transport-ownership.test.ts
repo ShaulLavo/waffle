@@ -1,6 +1,7 @@
 import {
   activeScratchBytes,
   closeProcess,
+  laneCancelHookCount,
   openFdCount,
   setProcessCaller,
 } from "./fixtures/dispatcher-probes.js";
@@ -189,6 +190,49 @@ test("a guest filesystem request rings the native port with no atomic waiter", a
     dispatcher.detachLane(laneId);
   }
 });
+
+for (const useWaitAsyncDoorbell of [true, false]) {
+  const doorbell = useWaitAsyncDoorbell ? "an atomic waiter" : "the port";
+  test(`re-attaching a lane retires its previous attachment (doorbell: ${doorbell})`, async () => {
+    const engine = new VfsEngine();
+    await engine.mount({ at: "/", driver: new TmpfsDriver({ budget: engine.tmpfsBudget }) });
+    const supervisor = new LaneSupervisor({ maxLanes: 1, ownerEpoch: 3 });
+    const dispatcher = new VfsKernelDispatcher(engine, supervisor, { useWaitAsyncDoorbell });
+    const { guest, laneId, ctrl } = attachGuest(supervisor, dispatcher, ROOT_CALLER);
+    await guest.mkdir("/first", 0o755);
+    await guest.stat("/first");
+    // Let the attachment re-arm its doorbell waiter after the last reply.
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    const lane = supervisor.registerExternalLane(laneId, ctrl.buffer as SharedArrayBuffer);
+    const first = Reflect.get(guest, "port") as MessagePort;
+    const ch = new MessageChannel();
+    dispatcher.attachLane(lane.view, ch.port1, { caller: ROOT_CALLER });
+    const next = new VfsGuestClient({
+      laneId,
+      sab: lane.view.sab,
+      doorbellPort: ch.port2,
+      ownerEpoch: lane.ownerEpoch,
+      caller: ROOT_CALLER,
+    });
+    try {
+      expect(laneCancelHookCount(dispatcher, ROOT_CALLER.pid, laneId)).toBe(1);
+      // The new client's first request carries incarnation 1, below the old attachment's last.
+      expect((await next.stat("/first")).kind).toBe("directory");
+      await next.mkdir("/second", 0o755);
+      expect((await next.stat("/second")).kind).toBe("directory");
+      // The retired port no longer reaches the dispatcher.
+      first.postMessage(0);
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      expect(Atomics.load(lane.view.ctrl, WORD_STATE)).toBe(LaneState.IDLE);
+    } finally {
+      next.close();
+      guest.close();
+      dispatcher.detachLane(laneId);
+    }
+    expect(laneCancelHookCount(dispatcher, ROOT_CALLER.pid, laneId)).toBe(0);
+  });
+}
 
 describe("VFS Phase 1 Transport & Ownership", () => {
   test("68 KiB lane budget, coalesced doorbell, multi-frame >64 KiB readv/writev, and fused readFile", async () => {

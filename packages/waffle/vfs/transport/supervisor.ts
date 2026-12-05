@@ -95,7 +95,8 @@ export class LaneSupervisor {
     if (this.terminated) {
       throw new VfsErrnoError(Errno.EIO, "Owner epoch has terminated");
     }
-    if (this.lanes.size >= this.maxLanes) {
+    // Registering a lane id again re-attaches the same lane, so it takes no new budget slot.
+    if (!this.lanes.has(laneId) && this.lanes.size >= this.maxLanes) {
       throw new VfsErrnoError(Errno.ENOMEM, `RPC lane budget exhausted (${this.maxLanes} lanes)`);
     }
     if (laneId >= this.nextLaneId) this.nextLaneId = laneId + 1;
