@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { resolve } from "node:path";
 import { threadBrowserModes, type ThreadBrowserMode } from "./threads-browser-contract.ts";
+import { portArgument } from "./runner-port.ts";
 
 function object(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value))
@@ -140,9 +141,9 @@ export async function runThreadsSafari(
 if (import.meta.main) {
   const directory = process.argv[2];
   const driver = process.argv[3];
-  const port = Number(process.argv[4]);
-  if (!directory || !driver || !Number.isInteger(port) || port < 0 || port > 65535)
+  if (!directory || !driver)
     throw new Error("usage: runner.mjs PACKET DRIVER_URL PORT (0 picks a free one)");
+  const port = portArgument(process.argv[4], "PORT");
   console.log(
     JSON.stringify(
       await runThreadsSafari(resolve(directory), driver, port, threadBrowserModes(process.argv[5])),

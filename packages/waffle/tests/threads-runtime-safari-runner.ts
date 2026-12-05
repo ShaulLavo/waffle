@@ -2,6 +2,7 @@ import { open, mkdir } from "node:fs/promises";
 import { resolve, join } from "node:path";
 import { assertRuntimeSafariPacket } from "./threads-runtime-safari-packet.js";
 import { runtimeThreadCases, type RuntimeThreadCase } from "./threads-runtime-cases.js";
+import { portArgument } from "./runner-port.js";
 
 export const runtimeSafariCases = runtimeThreadCases;
 type RuntimeCase = RuntimeThreadCase;
@@ -256,7 +257,7 @@ if (import.meta.main) {
   await runThreadsRuntimeSafari({
     directory: resolve(directory),
     driver,
-    port: Number(port),
+    port: portArgument(port, "PORT"),
     output: resolve(output),
     selected,
   });
