@@ -29,6 +29,55 @@ export function findHandwrittenJavaScript(
   return paths.filter((path) => javascriptPath.test(path) && !allowed.has(path));
 }
 
+/**
+ * The process owner's spawn transport is shared memory end to end (Addendum C R5 §5). These
+ * identifiers named the per-spawn message path it replaced and must not come back.
+ */
+export const DELETED_OWNER_TRANSPORT = [
+  "processOwner.port",
+  "bindSpawnPort",
+  "fenceSpawnPort",
+  "spawnPortLosses",
+  "SPAWN_PORT_REQUESTS",
+  "bindKernel",
+  "fenceKernel",
+] as const;
+/** Files that may still name a deleted identifier, each with its reason. Starts empty. */
+const deletedOwnerTransportAllowlist: Readonly<Record<string, string>> = {
+  "packages/waffle/tooling/typescript-source.ts": "Declares the deleted identifiers.",
+  "packages/waffle/tooling/typescript-source.test.ts": "Tests the deleted-identifier check.",
+};
+
+/** `path:line identifier` for every deleted owner-transport identifier outside the allowlist. */
+export function deletedOwnerTransportLines(
+  source: string,
+  path: string,
+  allowlist: Readonly<Record<string, string>> = deletedOwnerTransportAllowlist,
+): string[] {
+  if (allowlist[path] !== undefined) return [];
+  const lines = source.split("\n");
+  return lines.flatMap((line, index) =>
+    DELETED_OWNER_TRANSPORT.filter((name) => wordIncludes(line, name)).map(
+      (name) => `${path}:${index + 1} ${name}`,
+    ),
+  );
+}
+
+function wordIncludes(line: string, name: string): boolean {
+  let at = line.indexOf(name);
+  while (at >= 0) {
+    const before = line[at - 1];
+    const after = line[at + name.length];
+    if (!isIdentifierPart(before) && !isIdentifierPart(after)) return true;
+    at = line.indexOf(name, at + 1);
+  }
+  return false;
+}
+
+function isIdentifierPart(char: string | undefined): boolean {
+  return char !== undefined && /[\w$]/.test(char);
+}
+
 export function fileUrlPathnameLines(source: string, path: string): number[] {
   const file = ts.createSourceFile(path, source, ts.ScriptTarget.Latest, true);
   const lines: number[] = [];
@@ -149,17 +198,25 @@ if (import.meta.main) {
     .split("\0")
     .filter(Boolean);
   const transports = new Map<string, string>();
+  const deletedTransport: string[] = [];
   const urlPaths = paths
     .filter((path) => /\.tsx?$/.test(path))
     .flatMap((path) => {
       const source = readExisting(resolve(repository, path));
       if (source === undefined) return [];
       if (checkTransportSource(source, path)) transports.set(resolve(repository, path), source);
+      deletedTransport.push(...deletedOwnerTransportLines(source, path));
       return fileUrlPathnameLines(source, path).map((line) => `${path}:${line}`);
     });
   const liveTransports = transportFindings(repository, transports);
   if (liveTransports.length) {
     console.error(`Use captured host transport constructors:\n${liveTransports.join("\n")}`);
+    process.exitCode = 1;
+  }
+  if (deletedTransport.length) {
+    console.error(
+      `The process owner's spawn transport is shared memory; these name its deleted message path:\n${deletedTransport.join("\n")}`,
+    );
     process.exitCode = 1;
   }
   if (urlPaths.length) {
