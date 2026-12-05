@@ -9,10 +9,11 @@ import {
 
 // /proc, and `ps`, which reads it, must describe the same processes as the process owner's rows.
 // Today /proc renders the filesystem kernel's own process table with its own pid space, so the
-// child the owner calls pid 4 with parent 2 is pid 6 with parent 4 in /proc. The test is known to
-// fail until /proc renders from the owner's rows (`procfs-from-owner` in
-// docs/architecture/owners.md). `test.failing` fails as soon as both agree, so that change must
-// turn it into a plain `test`.
+// child the owner calls pid 4 with parent 2 is listed by /proc as pid 6 with parent 4. This test
+// pins that disagreement: every lookup must succeed and both sides must report exactly today's
+// values. When /proc renders from the owner's rows (`procfs-from-owner` in
+// docs/architecture/owners.md), the test must open `/proc/<owner pid>/status` and require it to
+// equal the owner's row.
 setDefaultTimeout(30_000);
 
 const decoder = new TextDecoder();
@@ -37,17 +38,16 @@ function ownerRows(f: OwnerVfsFixture) {
   }));
 }
 
-test.failing(
-  "/proc reports the process owner's pid and parent after the parent exits",
-  async () => {
-    const f = await ownerVfsFixture();
-    fixtures.push(f);
-    const parent = await f.source();
-    const observer = await f.source();
-    const child = await f.image(await parent.client.spawnAsync(parent.pid, guestRequest({})));
-    await f.retire(parent);
-    const owner = ownerRows(f).find((row) => row.pid === child.client.processIdentity.pid);
-    expect(owner).toBeDefined();
-    expect(await procStatus(observer, child.identity.pid)).toEqual(owner!);
-  },
-);
+test("/proc and the process owner disagree on a child after its parent exits", async () => {
+  const f = await ownerVfsFixture();
+  fixtures.push(f);
+  const parent = await f.source();
+  const observer = await f.source();
+  const child = await f.image(await parent.client.spawnAsync(parent.pid, guestRequest({})));
+  await f.retire(parent);
+  const owner = ownerRows(f).find((row) => row.pid === child.client.processIdentity.pid);
+  expect(owner).toEqual({ pid: 4, parent: 2 });
+  // The filesystem kernel's pid for the same child is the only /proc path that exists today.
+  expect(child.identity.pid).toBe(6);
+  expect(await procStatus(observer, child.identity.pid)).toEqual({ pid: 6, parent: 4 });
+});

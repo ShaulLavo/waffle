@@ -38,7 +38,7 @@ that lists the party. An owner's own files may always import each other.
 the pattern, as candidates for a second store, but never fails on them. A second store can always
 be spelled differently; the gates are the caller rule, which keeps the owner's state types inside
 the owner and its callers, and conformance tests that read every production path from the owner's
-rows, such as `tests/procfs-owner-rows.test.ts`.
+rows, such as `tests/procfs-owner-rows.test.ts`, which today pins the disagreement it will remove.
 
 | Concept                                        | Owner                                                                                                        | Callers                                                                                               | State                               | Change                |
 | ---------------------------------------------- | ------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------- | ----------------------------------- | --------------------- |
@@ -142,8 +142,9 @@ whole module when `Names` is empty. A row goes with the change that retires its 
 
 Disallowed owner imports the check reports today. Each row goes with its change; a row that no
 longer occurs fails the check until it is removed.
-`tests/procfs-owner-rows.test.ts` is the conformance test for the process table: it is known to fail
-until `procfs-from-owner` makes `/proc` render the owner's rows.
+`tests/procfs-owner-rows.test.ts` is the conformance test for the process table. Until
+`procfs-from-owner` makes `/proc` render the owner's rows, it pins today's disagreement between
+`/proc` and the owner; that change turns it into a test that the two agree.
 
 | Violation                                           | Change              |
 | --------------------------------------------------- | ------------------- |

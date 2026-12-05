@@ -109,6 +109,7 @@ try {
     "no files",
   );
   await ownershipProbes();
+  await gitBaseProbes();
 } finally {
   await rm(kernelSeed, { force: true });
   await rm(nestedSeed, { recursive: true, force: true });
@@ -156,6 +157,21 @@ async function retiredImportProbes(): Promise<void> {
     "retired module through a literal dynamic import",
     ["check:owners"],
     `${seed}:1 loads KernelProcessTable from vfs/kernel/process-table.ts`,
+  );
+  await writeFile(kernelSeed, 'export const probe = () => import("../../pr\\u006fc/stub.js");\n');
+  await mustFail(
+    "retired module through an escaped dynamic import literal",
+    ["check:owners"],
+    `${seed}:1 loads proc/stub.ts`,
+  );
+  await writeFile(
+    kernelSeed,
+    'export type Probe = import("../kernel/index.js").KernelProcessTable;\n',
+  );
+  await mustFail(
+    "retired name through an inline import type",
+    ["check:owners"],
+    `${seed}:1 loads KernelProcessTable from vfs/kernel/index.ts`,
   );
   await rm(kernelSeed);
   await mkdir(nestedSeed);
@@ -222,6 +238,12 @@ async function ownershipProbes(): Promise<void> {
     ownersCheck(recorded, realMap),
     `known violations may only shrink; added: ${seed} imports proc/table.ts`,
   );
+  await writeFile(kernelSeed, 'export type Probe = import("../../proc/table.js").ProcessTable;\n');
+  await mustFail(
+    "owner import through an inline import type",
+    ["check:owners"],
+    `${seed}:1 imports proc/table.ts`,
+  );
   await writeFile(kernelSeed, "export class QualityProbeProcessTable {}\n");
   await mustPass(
     "a state name outside its owner is advisory",
@@ -244,5 +266,67 @@ async function ownershipProbes(): Promise<void> {
     "known violation that no longer occurs",
     ownersCheck(fixed),
     "known violation no longer occurs; remove its row: proc/abi.ts imports proc/table.ts",
+  );
+}
+
+function git(args: string[], env: Record<string, string> = {}): string {
+  const result = Bun.spawnSync(["git"].concat(args), {
+    cwd: repository,
+    env: { ...process.env, ...env },
+  });
+  if (result.exitCode !== 0) throw new Error(`git ${args.join(" ")}: ${result.stderr.toString()}`);
+  return result.stdout.toString().trim();
+}
+
+/** An unreferenced commit of HEAD's tree with `owners.md` replaced; never touches a ref. */
+function commitWithMap(source: string): string {
+  const env = { GIT_INDEX_FILE: join(directory, "index") };
+  const blob = Bun.spawnSync(["git", "hash-object", "-w", "--stdin"], {
+    cwd: repository,
+    stdin: new TextEncoder().encode(source),
+  });
+  git(["read-tree", "HEAD"], env);
+  const path = "docs/architecture/owners.md";
+  git(["update-index", "--cacheinfo", `100644,${blob.stdout.toString().trim()},${path}`], env);
+  const tree = git(["write-tree"], env);
+  return git(["commit-tree", tree, "-p", "HEAD", "-m", "quality probe"]);
+}
+
+/** The comparison base read through Git, the path the gate takes without `--base-map`. */
+async function gitBaseProbes(): Promise<void> {
+  await mustFail(
+    "a comparison base ref that does not exist",
+    ["check:owners", "--base-ref", "refs/quality-probe/missing"],
+    "comparison base refs/quality-probe/missing is not a commit",
+  );
+  // An exemptions row with one cell instead of three.
+  const broken = await readFile(
+    await seededMap({ "Retired import exemptions": "| `proc/abi.ts` |" }),
+    "utf8",
+  );
+  await mustFail(
+    "a comparison base map that does not parse",
+    ["check:owners", "--base-ref", commitWithMap(broken)],
+    "does not parse",
+  );
+  const first = git(["rev-list", "--max-parents=0", "HEAD"]).split("\n")[0]!;
+  await mustPass("a comparison base from before the map existed", [
+    "check:owners",
+    "--base-ref",
+    first,
+  ]);
+  const recorded = await seededMap({
+    "Known violations": "| `proc/abi.ts imports proc/table.ts` | `tty-owner` |",
+  });
+  await mustFail(
+    "a known violation added against the Git comparison base",
+    [
+      "check:owners",
+      "--map",
+      recorded,
+      "--base-ref",
+      commitWithMap(await readFile(realMap, "utf8")),
+    ],
+    "known violations may only shrink; added: proc/abi.ts imports proc/table.ts",
   );
 }

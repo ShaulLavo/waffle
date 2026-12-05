@@ -23,10 +23,11 @@ pull request merge base.
   are forbidden so a misspelled local parameter cannot silently read a worker/window name.
 - `check:owners` checks [the owners map](architecture/owners.md) against production imports,
   each resolved to a file, so path spellings, re-exports, namespace and side-effect imports and
-  literal dynamic `import()` all count. Owner paths must exist; owner modules may be imported
+  literal dynamic `import()` (with its literal decoded) and inline `import("…").Type` all count. Owner paths must exist; owner modules may be imported
   only by their allowed callers; a retired import may be loaded only where an exemption names
   that importer, entry and name, and every exemption must still match a load. Known violations
-  and exemptions may only shrink against the pull request merge base. A declaration outside the
+  and exemptions may only shrink against the pull request merge base. A base commit without the map
+  is the bootstrap; a missing base ref or a base map that fails to read or parse fails the check. A declaration outside the
   owner that matches a concept's state pattern is printed as advisory and never fails.
 - `format:check` runs pinned Oxfmt across owned supported formats, including Astro.
   `bun run format` applies the same configuration.
@@ -112,10 +113,13 @@ failures for lint, handwritten JavaScript, accidental browser-global `name` refe
 formatting, strict TypeScript, checked JavaScript test inputs, site types, unused files,
 unused exports in test entries, exact clones, structural clones and empty duplicate scans,
 and for the owners check: a retired import through another path spelling, a literal dynamic
-import and a nested `runtime.ts`; a second retired name from an importer with an exemption for
+import, an escaped dynamic import literal, an inline import type and a nested `runtime.ts`; an owner
+import through an inline import type; a missing comparison base ref, an unparseable base map and a
+known violation added against the Git comparison base; a second retired name from an importer with an exemption for
 one; an exemption or a known violation added in the same change as its import; a disallowed
 owner import; a missing owner path; a stale exemption; and a fixed known violation. An existing
-exemption, an already recorded violation and an advisory state name must pass. It checks diagnostic evidence as well as exit status, so a
+exemption, an already recorded violation, an advisory state name and a comparison base from before
+the map existed must pass. It checks diagnostic evidence as well as exit status, so a
 missing tool or an unrelated failure cannot satisfy a probe. Child timeouts and
 interrupt signals reach cleanup. Each command owns a process group, and cleanup
 retires descendants even after their command leader exits. `finally` removes every

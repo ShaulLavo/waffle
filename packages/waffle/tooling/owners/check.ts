@@ -1,14 +1,17 @@
 // Checks docs/architecture/owners.md against the code. Every import below is resolved to a file
-// first, so any spelling of a path, a re-export, a namespace import, a side-effect import or a
-// literal dynamic import counts.
+// first, so any spelling of a path, a re-export, a namespace import, a side-effect import, a
+// literal dynamic import or an inline `import("…").Type` counts.
 // - Every owner path exists, and every change the map names is defined.
 // - Every production import of an owner module comes from an allowed caller.
 // - No production file loads a retired import unless an exemption names that importer, entry and
 //   name; every exemption still matches a load, and every listed name is retired.
 // - Allowances only shrink: no known violation or exemption may be added relative to the
-//   comparison base (see scripts/quality-duplicates.ts), except in a table the base lacks.
+//   comparison base (see scripts/quality-duplicates.ts), except in a table the base lacks. A base
+//   commit with no map is the bootstrap; a missing ref or a base map that fails to read or parse
+//   fails the check.
 // State-name patterns are advisory: a match outside the owner is reported and never fails.
-// Usage: bun tooling/owners/check.ts [--map <owners.md>] [--base-map <owners.md>] [--no-baseline]
+// Usage: bun tooling/owners/check.ts [--map <owners.md>] [--base-map <owners.md> | --base-ref <ref>]
+//   [--no-baseline]
 import { parseSync } from "oxc-parser";
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
@@ -77,6 +80,41 @@ type ImportName = { readonly kind: string; readonly name?: string | null };
 const loaded = (importName: ImportName) =>
   importName.kind === "Name" && importName.name ? importName.name : "*";
 
+type AstNode = { readonly type: string; readonly start: number; readonly [key: string]: unknown };
+
+const isAstNode = (value: unknown): value is AstNode =>
+  typeof value === "object" && value !== null && typeof (value as AstNode).type === "string";
+
+/** Every `import()` expression and inline `import("…").Type` in the program. */
+function importNodes(program: unknown): AstNode[] {
+  const found: AstNode[] = [];
+  const stack: unknown[] = [program];
+  while (stack.length) {
+    const value = stack.pop();
+    if (Array.isArray(value)) stack.push(...value);
+    if (!isAstNode(value)) continue;
+    if (value.type === "ImportExpression" || value.type === "TSImportType") found.push(value);
+    stack.push(...Object.values(value));
+  }
+  return found;
+}
+
+/** The decoded specifier of a string literal or a template literal without substitutions. */
+function literalValue(node: unknown): string | undefined {
+  if (!isAstNode(node)) return undefined;
+  if (node.type === "Literal" && typeof node.value === "string") return node.value;
+  if (node.type !== "TemplateLiteral" || (node.expressions as unknown[]).length) return undefined;
+  const [quasi] = node.quasis as { value: { cooked: string | null } }[];
+  return quasi?.value.cooked ?? undefined;
+}
+
+/** The name `import("…").Name.Inner` takes from its module: the qualifier's leftmost part. */
+function qualifierName(node: unknown): string {
+  let current = node;
+  while (isAstNode(current) && current.type === "TSQualifiedName") current = current.left;
+  return isAstNode(current) && current.type === "Identifier" ? String(current.name) : "*";
+}
+
 function importEdges(path: string, source: string, parsed: Parsed): ImportEdge[] {
   const edges: ImportEdge[] = [];
   const add = (specifier: string, start: number, names: readonly string[]) => {
@@ -91,10 +129,11 @@ function importEdges(path: string, source: string, parsed: Parsed): ImportEdge[]
     for (const entry of item.entries)
       if (entry.moduleRequest)
         add(entry.moduleRequest.value, item.start, [loaded(entry.importName)]);
-  for (const item of parsed.module.dynamicImports) {
-    const text = source.slice(item.moduleRequest.start, item.moduleRequest.end);
-    const literal = /^["'`]([^"'`$]+)["'`]$/.exec(text);
-    if (literal) add(literal[1]!, item.start, ["*"]);
+  // Computed specifiers are not analyzed.
+  for (const node of importNodes(parsed.program)) {
+    const specifier = literalValue(node.source);
+    const names = node.type === "TSImportType" ? [qualifierName(node.qualifier)] : ["*"];
+    if (specifier) add(specifier, node.start, names);
   }
   return edges;
 }
@@ -247,27 +286,46 @@ function baselineFailures(violations: ReadonlyMap<string, string>): string[] {
     .concat(fixed.map((key) => `known violation no longer occurs; remove its row: ${key}`));
 }
 
-/** The comparison base's map, or undefined when the base has none yet. */
+function git(repository: string, args: readonly string[]): string {
+  return execFileSync("git", args, {
+    cwd: repository,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+}
+
+/**
+ * The comparison base's map. Undefined only when the base commit exists and has no map yet; a
+ * missing ref, an unreadable map or one that does not parse throws.
+ */
 function baseMap(): OwnersMap | undefined {
   const explicit = option("--base-map");
   if (explicit) return readOwners(explicit);
   const repository = join(packageRoot, "../..");
-  const ref = resolveBaseRef(repository, process.env);
+  const ref = option("--base-ref") ?? resolveBaseRef(repository, process.env);
+  let commit: string;
   try {
-    const source = execFileSync("git", ["show", `${ref}:${ownersRepositoryPath}`], {
-      cwd: repository,
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
-    });
-    return parseOwners(source);
+    commit = git(repository, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]).trim();
   } catch {
-    return undefined;
+    throw new Error(`comparison base ${ref} is not a commit`);
+  }
+  if (!git(repository, ["ls-tree", commit, "--", ownersRepositoryPath]).trim()) return undefined;
+  const source = git(repository, ["show", `${commit}:${ownersRepositoryPath}`]);
+  try {
+    return parseOwners(source);
+  } catch (error) {
+    throw new Error(`owners map at comparison base ${ref} does not parse: ${String(error)}`);
   }
 }
 
 /** Allowances may only shrink: nothing may be added to a table the base already has. */
 function growthFailures(): string[] {
-  const base = baseMap();
+  let base: OwnersMap | undefined;
+  try {
+    base = baseMap();
+  } catch (error) {
+    return [error instanceof Error ? error.message : String(error)];
+  }
   if (!base) return [];
   const known = new Set(base.violations.map((entry) => entry.violation));
   const addedViolations = map.violations
