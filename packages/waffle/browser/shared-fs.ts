@@ -477,6 +477,8 @@ export class SharedFilesystem {
   /** The kernel's exit proof, once its stop is requested; it alone finishes the stop. */
   private kernelExit?: Promise<void>;
   private readonly kernelStopRequested = Promise.withResolvers<void>();
+  /** The promise callers share while waiting on each disposal; see `boundedByKernelExit`. */
+  private readonly boundedWaits = new WeakMap<Promise<unknown>, Promise<unknown>>();
   private readonly kernelRetirement = Promise.withResolvers<void>();
   /**
    * The kernel refused startup. The host client is fenced with the startup error: nothing the
@@ -1076,10 +1078,13 @@ export class SharedFilesystem {
 
   /**
    * `pending`, or a rejection once the kernel's exit has been unproven for `KERNEL_EXIT_WAIT_MS`
-   * since the later of its stop request and this call. Charges, the page guard and the wait
-   * itself stay as they are: only this caller stops waiting.
+   * since the later of its stop request and the first call. Charges, the page guard and the wait
+   * itself stay as they are: only the callers stop waiting. Calls share one promise until that
+   * rejection; a call after it waits again with a fresh bound.
    */
   boundedByKernelExit<T>(pending: Promise<T>): Promise<T> {
+    const shared = this.boundedWaits.get(pending);
+    if (shared) return shared as Promise<T>;
     const overdue = Promise.withResolvers<never>();
     void this.kernelStopRequested.promise.then(() => {
       const exit = this.kernelExit;
@@ -1091,7 +1096,12 @@ export class SharedFilesystem {
       const clear = () => clearTimeout(timer);
       exit.then(clear, clear);
     });
-    return Promise.race([pending, overdue.promise]);
+    const bounded = Promise.race([pending, overdue.promise]);
+    this.boundedWaits.set(pending, bounded);
+    overdue.promise.catch(() => {
+      if (this.boundedWaits.get(pending) === bounded) this.boundedWaits.delete(pending);
+    });
+    return bounded;
   }
 
   private async performDispose(): Promise<void> {
