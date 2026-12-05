@@ -17,6 +17,18 @@ export async function conflictStatus(context: Pick<GitContext, "fs" | "gitdir" |
   return result;
 }
 
+/** The index's gitlinks: the directories that are submodules' work trees. */
+export async function indexGitlinks(context: Pick<GitContext, "fs" | "gitdir" | "cache">) {
+  const gitlinks = new Set<string>();
+  await GitIndexManager.acquire(
+    { fs: new FileSystem(context.fs), gitdir: context.gitdir, cache: context.cache },
+    (index) => {
+      for (const entry of index.entriesFlat) if (entry.mode === 0o160000) gitlinks.add(entry.path);
+    },
+  );
+  return gitlinks;
+}
+
 /**
  * Refuse an index with unmerged entries, as native `refresh_index` does for checkout and stash:
  * each unmerged path is named on stdout (`<path>: needs merge`), then the command fails.

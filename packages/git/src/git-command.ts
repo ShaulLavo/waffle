@@ -27,6 +27,7 @@ import {
   conflictStatus,
   gitlink,
   heldFiles,
+  indexGitlinks,
   stagePaths,
   warn,
   withIndexLock,
@@ -217,7 +218,7 @@ async function addPaths(
   // `core.safecrlf` judges each file as its phase reaches it.
   const paths = (rows: git.StatusRow[]) => rows.map(([filepath]) => filepath).sort(byteOrder);
   const tracked = paths(added.filter(([, , , stage]) => stage !== 0));
-  const created = paths(added.filter(([, , , stage]) => stage === 0));
+  const created = paths(await untrackedRows(context, rows, added));
   const removed = chosen.filter(([, , work]) => work === 0).map(([filepath]) => filepath);
   // An embedded repository is a new path `sub/`, whose name is `sub`.
   requireNewPaths(context, tracked.concat(created.map((path) => path.replace(/\/$/u, ""))));
@@ -250,6 +251,31 @@ async function addCreated(context: GitContext, created: readonly string[]) {
     gitlinks.push(entry);
   }
   return gitlinks;
+}
+
+/**
+ * The rows without an index entry that native `add` stages: the untracked files its walk finds.
+ * That walk never enters a gitlink's directory or a repository's (`sub/`), so HEAD's file there,
+ * which the work tree still has, is not staged; native's `add_files_to_cache` takes only index
+ * entries.
+ */
+async function untrackedRows(
+  context: GitContext,
+  rows: readonly git.StatusRow[],
+  added: readonly git.StatusRow[],
+) {
+  const created = added.filter(([, , , stage]) => stage === 0);
+  if (!created.some(([path, head]) => head !== 0 && path.includes("/"))) return created;
+  const repositories = await indexGitlinks(context);
+  for (const [path] of rows) if (path.endsWith("/")) repositories.add(path.slice(0, -1));
+  return created.filter(([path, head]) => head === 0 || !insideAny(path, repositories));
+}
+
+/** Whether a leading directory of `path` is in `directories`. */
+function insideAny(path: string, directories: ReadonlySet<string>) {
+  for (let end = path.indexOf("/"); end > 0; end = path.indexOf("/", end + 1))
+    if (directories.has(path.slice(0, end))) return true;
+  return false;
 }
 
 const unborn = (path: string) =>

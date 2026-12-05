@@ -46,7 +46,9 @@ type CommandContext = Pick<GitContext, "fs" | "dir" | "gitdir"> & {
  * starts, so a value it cannot parse fails the command before it writes.
  */
 export async function commandFilesystem(context: CommandContext): Promise<GitFilesystem> {
-  const settings = coreSettings(await configEntries(context));
+  const entries = await configEntries(context);
+  const settings = coreSettings(entries);
+  let ignoreCase: boolean | undefined;
   const attributes = new Attributes(context);
   const index = new IndexBlobs(context);
   const convert = async (path: string, bytes: Uint8Array, write: Write) => {
@@ -57,7 +59,11 @@ export async function commandFilesystem(context: CommandContext): Promise<GitFil
   const waffleCommand: GitCommandHooks = {
     fileMode: settings.fileMode,
     symlinks: settings.symlinks,
-    ignoreCase: settings.ignoreCase,
+    // Read when a walk first asks, so a command that never walks the work tree, such as
+    // `config`, does not refuse a value it cannot parse.
+    get ignoreCase() {
+      return (ignoreCase ??= ignoreCaseSetting(entries));
+    },
     index,
     toGit: convert,
     nestedRepository: (path) => nestedRepository(context.fs, path, context.gitdir),
@@ -135,7 +141,6 @@ interface CoreSettings {
   eol: Eol;
   fileMode: boolean;
   symlinks: boolean;
-  ignoreCase: boolean;
 }
 
 /**
@@ -145,14 +150,7 @@ interface CoreSettings {
  * leaves `core.eol` unset.
  */
 function coreSettings(entries: readonly ConfigEntry[]): CoreSettings {
-  const settings: CoreSettings = {
-    autocrlf: false,
-    safecrlf: "warn",
-    eol: undefined,
-    fileMode: true,
-    symlinks: true,
-    ignoreCase: false,
-  };
+  const settings: CoreSettings = { autocrlf: false, safecrlf: "warn", eol: undefined, fileMode: true, symlinks: true };
   for (const { path, value } of entries) {
     if (value === undefined || value === null) continue;
     if (path === "core.autocrlf") settings.autocrlf = parseAutocrlf(value);
@@ -160,9 +158,18 @@ function coreSettings(entries: readonly ConfigEntry[]): CoreSettings {
     else if (path === "core.eol") settings.eol = parseEol(value);
     else if (path === "core.filemode") settings.fileMode = bool("core.filemode", value);
     else if (path === "core.symlinks") settings.symlinks = bool("core.symlinks", value);
-    else if (path === "core.ignorecase") settings.ignoreCase = bool("core.ignorecase", value);
   }
   return settings;
+}
+
+/** `core.ignoreCase` as `coreSettings` reads the others: a bad value fails even if replaced. */
+function ignoreCaseSetting(entries: readonly ConfigEntry[]) {
+  let ignoreCase = false;
+  for (const { path, value } of entries) {
+    if (path !== "core.ignorecase" || value === undefined || value === null) continue;
+    ignoreCase = bool("core.ignorecase", value);
+  }
+  return ignoreCase;
 }
 
 function bool(name: string, value: string | true) {

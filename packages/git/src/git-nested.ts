@@ -48,9 +48,12 @@ function symbolicTarget(head: string) {
   return checkRefnameFormat(target) ? target : undefined;
 }
 
-/** Native `parse_loose_ref_contents`: an object ID ends the contents or a whitespace follows. */
+/**
+ * Native `parse_loose_ref_contents`: an object ID followed by nothing, a NUL, which ends the C
+ * string native reads, or Git's `isspace` (space, tab, LF or CR).
+ */
 function looseObjectId(contents: string) {
-  const match = /^([0-9a-fA-F]{40})(?:[\t\n\v\f\r ]|$)/u.exec(contents);
+  const match = /^([0-9a-fA-F]{40})(?:[\t\n\r \0]|$)/u.exec(contents);
   return match?.[1]!.toLowerCase();
 }
 

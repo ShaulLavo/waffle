@@ -142,6 +142,49 @@ function replacedFile(git: Native, dir: string) {
   committed(git, "sub");
 }
 
+/** Native Git without its output, for setup steps that warn. */
+function quietly(dir: string, ...args: string[]) {
+  execFileSync("git", args, { cwd: dir, env: environment, stdio: "ignore" });
+}
+
+/**
+ * HEAD has `sub/t`, which `git rm` removed; `sub` is now a repository staged as a gitlink, whose
+ * own `t` is edited. Native's stash refuses it: its work-tree index would hold `sub` as both.
+ */
+function gitlinkOverFile(git: Native, dir: string) {
+  write(dir, "sub/t", "t\n");
+  git("add", "sub/t");
+  git("commit", "-q", "-m", "t");
+  git("rm", "-q", "sub/t");
+  nested(git, dir);
+  quietly(dir, "add", "-A");
+  write(dir, "sub/t", "edited\n");
+}
+
+/**
+ * With `core.ignoreCase`, the index has a gitlink `ä` and the work tree an untracked `Ä/new.txt`,
+ * which native tells apart: its index lookups fold ASCII letters only.
+ */
+function unicodeGitlink(git: Native, dir: string) {
+  git("config", "core.ignorecase", "true");
+  base(git);
+  committed(git, "ä");
+  quietly(dir, "add", "ä");
+  write(dir, "Ä/new.txt", "n\n");
+}
+
+/** A nested repository whose loose branch has a NUL and more bytes after its object ID. */
+function nulAfterObjectId(git: Native, dir: string) {
+  committed(git, "sub");
+  const ref = join(dir, "sub/.git/refs/heads/main");
+  writeFileSync(ref, `${readFileSync(ref, "utf8").trim()}\0junk\n`);
+}
+
+const ignoringCase = (setup: Case["setup"]): Case["setup"] => (git, dir) => {
+  git("config", "core.ignorecase", "true");
+  setup(git, dir);
+};
+
 /**
  * Every work-tree entry with its bytes' digest. Inside a `.git` only the entry itself is listed:
  * a nested repository's own metadata holds stat data that differs between the two copies.
@@ -679,6 +722,52 @@ const cases: readonly Case[] = [
     setup: (git, dir) => (nested(git, dir), write(dir, "sub.z", "z\n"), write(dir, "sub0", "0\n")),
     argv: status,
   },
+  {
+    name: "add -A keeps a gitlink staged over a removed file",
+    setup: gitlinkOverFile,
+    argv: ["add", "-A"],
+  },
+  {
+    name: "add -A keeps a gitlink staged over a removed file with core.ignoreCase",
+    setup: ignoringCase(gitlinkOverFile),
+    argv: ["add", "-A"],
+  },
+  {
+    name: "stash push refuses a gitlink staged over a removed file before it saves",
+    setup: gitlinkOverFile,
+    argv: ["stash", "push"],
+  },
+  {
+    name: "stash push refuses a gitlink staged over a removed file with core.ignoreCase",
+    setup: ignoringCase(gitlinkOverFile),
+    argv: ["stash", "push"],
+  },
+  {
+    name: "add -A stages a directory a gitlink matches only with non-ASCII letters folded",
+    setup: unicodeGitlink,
+    argv: ["add", "-A"],
+  },
+  {
+    name: "stash push -u saves a directory a gitlink matches only with non-ASCII letters folded",
+    setup: unicodeGitlink,
+    argv: ["stash", "push", "-u"],
+    messages: false,
+  },
+  {
+    name: "config sets a value beside an invalid core.ignoreCase",
+    setup: (git) => git("config", "core.ignorecase", "wat"),
+    argv: ["config", "user.name", "N"],
+  },
+  {
+    name: "status refuses an invalid core.ignoreCase",
+    setup: (git, dir) => (git("config", "core.ignorecase", "wat"), write(dir, "y", "y\n")),
+    argv: status,
+  },
+  {
+    name: "add stages a nested HEAD whose loose branch has a NUL after its object ID",
+    setup: nulAfterObjectId,
+    argv: ["add", "-A"],
+  },
 ];
 
 for (const item of cases) test(item.name, { skip: item.skip }, () => compare(item));
@@ -821,3 +910,145 @@ for (const repository of [true, false]) {
     }
   });
 }
+
+test("status lists a directory a gitlink matches only with non-ASCII letters folded", async () => {
+  const root = mkdtempSync(join(tmpdir(), "waffle-git-nested-"));
+  try {
+    const dir = join(root, "repo");
+    mkdirSync(dir);
+    const git = nativeIn(dir);
+    git("init", "-q", "-b", "main");
+    unicodeGitlink(git, dir);
+    // Waffle does not quote a name as `core.quotePath` asks yet.
+    git("config", "core.quotePath", "false");
+    const run = await captureGit((invocation) => runGit(nodeGitFilesystem, invocation), {
+      argv: status,
+      cwd: dir,
+      env: environment,
+    });
+    // Native's first line is the staged gitlink's, which Waffle does not print for any staged
+    // gitlink yet.
+    assert.equal(git(...status), "A  ä\n?? Ä/new.txt\n");
+    assert.equal(run.stdout, "?? Ä/new.txt\n");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+/** Runs `argv` through Waffle on `setup`'s repository as a case-insensitive filesystem shows it. */
+async function caseInsensitiveRun(setup: Case["setup"], argv: readonly string[]) {
+  const root = mkdtempSync(join(tmpdir(), "waffle-git-nested-case-"));
+  const dir = join(root, "repo");
+  mkdirSync(dir);
+  const git = nativeIn(dir);
+  git("init", "-q", "-b", "main");
+  setup(git, dir);
+  const run = await captureGit((invocation) => runGit(caseInsensitive(dir), invocation), {
+    argv,
+    cwd: dir,
+    env: environment,
+  });
+  return { root, dir, git, run };
+}
+
+// Native Git 2.56's results for `gitlinkOverFile` on an ext4 casefold directory match its
+// results on a case-sensitive one: `add -A` keeps the gitlink and `stash push` saves nothing.
+const gitlinkStage = "160000 c88f9d9c74b99796fa834df7bb96af4d4e31d1b9 0\tsub\n";
+
+test("add -A keeps a gitlink over a removed file on a case-insensitive filesystem", async () => {
+  const setup = ignoringCase(gitlinkOverFile);
+  const { root, git, run } = await caseInsensitiveRun(setup, ["add", "-A"]);
+  try {
+    assert.equal(run.status, 0);
+    assert.equal(git("ls-files", "--stage"), gitlinkStage);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("stash push refuses a gitlink over a removed file case-insensitively", async () => {
+  const { root, git, run } = await caseInsensitiveRun(ignoringCase(gitlinkOverFile), [
+    "stash",
+    "push",
+  ]);
+  try {
+    assert.equal(run.status, 128);
+    assert.equal(
+      run.stderr,
+      "error: 'sub/t' appears as both a file and as a directory\n" +
+        "error: sub/t: cannot add to the index - missing --add option?\n" +
+        "fatal: Unable to process path sub/t\n" +
+        "Cannot save the current worktree state\n",
+    );
+    assert.equal(git("for-each-ref", "refs/stash"), "");
+    assert.equal(git("ls-files", "--stage"), gitlinkStage);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+/**
+ * With `core.ignoreCase`, the gitlink `ä` is staged, then its directory renamed `Ä`, which a
+ * casefold directory finds under either name. Native Git 2.56's results there: status lists
+ * `Ä/` as a repository of its own, `add -A` stages it beside `ä`, and `stash push -u` saves
+ * `ä`'s gitlink and the untracked `y`, leaving `Ä` where it is.
+ */
+function renamedUnicodeGitlink(git: Native, dir: string) {
+  git("config", "core.ignorecase", "true");
+  base(git);
+  committed(git, "ä");
+  quietly(dir, "add", "ä");
+  renameSync(join(dir, "ä"), join(dir, "Ä"));
+  write(dir, "y", "y\n");
+}
+
+const emptyCommit = "a6ec5a0462712bab8149e51bb001872a0b14ef11";
+
+test("status lists a gitlink's directory renamed to a non-ASCII letter's other case", async () => {
+  const quoteless: Case["setup"] = (git, dir) => {
+    renamedUnicodeGitlink(git, dir);
+    git("config", "core.quotePath", "false");
+  };
+  const { root, run } = await caseInsensitiveRun(quoteless, status);
+  try {
+    assert.equal(run.status, 0);
+    // Native also prints the staged gitlink's line, `A  ä`, first.
+    assert.equal(run.stdout, "?? y\n?? Ä/\n");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("add -A stages a gitlink's directory renamed to a non-ASCII letter's other case", async () => {
+  const { root, git, run } = await caseInsensitiveRun(renamedUnicodeGitlink, ["add", "-A"]);
+  try {
+    assert.equal(run.status, 0);
+    assert.equal(
+      git("ls-files", "--stage"),
+      "100644 975fbec8256d3e8a3797e7a3611380f27c49f4ac 0\ty\n" +
+        `160000 ${emptyCommit} 0\t"\\303\\204"\n` +
+        `160000 ${emptyCommit} 0\t"\\303\\244"\n`,
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("stash push -u saves a gitlink renamed to a non-ASCII letter's other case", async () => {
+  const { root, dir, git, run } = await caseInsensitiveRun(renamedUnicodeGitlink, [
+    "stash",
+    "push",
+    "-u",
+  ]);
+  try {
+    assert.equal(run.status, 0);
+    const gitlink = `160000 commit ${emptyCommit}\t"\\303\\244"\n`;
+    assert.equal(git("ls-tree", "-r", "stash@{0}"), gitlink);
+    assert.equal(git("ls-tree", "-r", "stash@{0}^2"), gitlink);
+    assert.equal(git("ls-tree", "-r", "--name-only", "stash@{0}^3"), "y\n");
+    assert.deepEqual(readdirSync(dir).sort(), [".git", "Ä"]);
+    assert.deepEqual(readdirSync(join(dir, "Ä")), [".git"]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

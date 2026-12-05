@@ -746,6 +746,20 @@ function parseBuffer(buffer) {
       return new GitWalkerFs({ fs, dir, gitdir, cache, refresh, nested })`,
   },
   {
+    pristine: `class GitWalkerFs {
+`,
+    patched: `// Waffle: add the directories of \`path\` up to \`end\` and above it, stopping at one
+// already there, whose own leading directories then are too.
+function addDirectories(directories, path, end) {
+  for (; end > 0 && !directories.has(path.slice(0, end)); end = path.lastIndexOf('/', end - 1)) {
+    directories.add(path.slice(0, end));
+  }
+}
+
+class GitWalkerFs {
+`,
+  },
+  {
     pristine: `  constructor({ fs, dir, gitdir, cache, refresh = true }) {
     this.fs = fs;`,
     patched: `  constructor({ fs, dir, gitdir, cache, refresh = true, nested = false }) {
@@ -753,6 +767,9 @@ function parseBuffer(buffer) {
     // the directories inside such repositories that the walk entered, once there are any.
     this.nested = nested ? new Set() : undefined;
     this._enclosed = false;
+    // The command's hooks, and core.ignoreCase once the root is read; see _treatDirectory.
+    this._hooks = nested ? fs._original_unwrapped_fs?.waffleCommand : undefined;
+    this._folds = false;
     this.fs = fs;`,
   },
   {
@@ -774,8 +791,9 @@ function parseBuffer(buffer) {
     const filepath = entry._fullpath;
 `,
     patched: `  // Waffle: the index's gitlinks and the directories it has entries under, a gitlink's
-  // included, read once per walk, lowercased with core.ignoreCase. Only a directory that lists
-  // .git, or any directory with core.ignoreCase, needs them.
+  // included, read once per walk. With core.ignoreCase, names compare with ASCII letters
+  // folded, as native's index lookups fold them (\`fspathcmp\`), and no other letter. Only a
+  // directory that lists .git, or any directory with core.ignoreCase, needs them.
   _index(fold) {
     this._indexed ??= this._readIndex(fold);
     return this._indexed
@@ -783,37 +801,32 @@ function parseBuffer(buffer) {
 
   _readIndex(fold) {
     const { fs, gitdir, cache } = this;
+    const key = fold ? path => path.replace(/[A-Z]+/g, upper => upper.toLowerCase()) : path => path;
     return GitIndexManager.acquire({ fs, gitdir, cache }, async index => {
       const gitlinks = new Set();
       const directories = new Set();
       for (const [name, entry] of index.entriesMap) {
-        const path = fold ? name.toLowerCase() : name;
-        if (entry.mode === 0o160000) {
-          gitlinks.add(path);
-          directories.add(path);
-        }
-        let end = path.lastIndexOf('/');
-        while (end > 0 && !directories.has(path.slice(0, end))) {
-          directories.add(path.slice(0, end));
-          end = path.lastIndexOf('/', end - 1);
-        }
+        const path = key(name);
+        const gitlink = entry.mode === 0o160000;
+        if (gitlink) gitlinks.add(path);
+        addDirectories(directories, path, gitlink ? path.length : path.lastIndexOf('/'));
       }
-      return { gitlinks, directories, key: fold ? path => path.toLowerCase() : path => path }
+      return { gitlinks, directories, key }
     })
   }
 
-  // Waffle: whether a listing has .git, under any case with core.ignoreCase.
+  // Waffle: whether a listing has .git, under any ASCII case with core.ignoreCase.
   _listsGit(names, fold) {
     if (names.includes('.git')) return true
-    return fold && names.some(name => name.length === 4 && name.toLowerCase() === '.git')
+    return fold && names.some(name => /^\.[gG][iI][tT]$/.test(name))
   }
 
   // Waffle: mark a directory that holds a repository of its own and the index has nothing under.
-  async _nestedEntry(entry, hooks) {
+  async _nestedEntry(entry) {
     const filepath = entry._fullpath;
-    const { directories, key } = await this._index(hooks.ignoreCase);
+    const { directories, key } = await this._index(this._folds);
     if (directories.has(key(filepath))) return
-    if (!(await hooks.nestedRepository(join(this.dir, filepath)))) return
+    if (!(await this._hooks.nestedRepository(join(this.dir, filepath)))) return
     entry._nested = true;
     this._enclose(filepath);
   }
@@ -825,24 +838,58 @@ function parseBuffer(buffer) {
     this._enclosed = true;
   }
 
-  async readdir(entry) {
+  // Waffle: native treat_directory. A directory the index has a gitlink for is that one entry,
+  // whose files are listed only where HEAD has them: statusMatrix marks it from the staged
+  // entry, and with core.ignoreCase a spelling the index does not have is found here. One the
+  // index has nothing under that holds a repository of its own (the nestedRepository hook) is
+  // one untracked entry. Native stats \`.git\`, which a case-insensitive filesystem finds under
+  // any case. This and the methods it calls stay out of readdir, which every entry runs, so
+  // the JIT compiles less for each walk.
+  async _treatDirectory(entry, names) {
     const filepath = entry._fullpath;
-    // Waffle: an entry inside a repository the work tree holds or under a gitlink, which
-    // statusMatrix lists only where HEAD has it.
-    const slash = this._enclosed ? filepath.lastIndexOf('/') : 0;
-    if (slash > 0 && this.nested.has(filepath.slice(0, slash))) entry._inside = true;
-    if ((await entry.type()) !== 'tree') return null
-    // Waffle: native treat_directory. A directory the index has a gitlink for is that one
-    // entry, whose files are listed only where HEAD has them: statusMatrix marks it from the
-    // staged entry, and with core.ignoreCase a spelling the index does not have is found here.
-    // One the index has nothing under that holds a repository of its own (the
-    // nestedRepository hook) is one untracked entry.
-    if (entry._inside) this._enclose(filepath);
-    const hooks = this.fs._original_unwrapped_fs?.waffleCommand;
-    if (this.nested && filepath !== '.' && hooks?.ignoreCase) {
-      const { gitlinks, key } = await this._index(true);
-      if (gitlinks.has(key(filepath))) this._enclose(filepath);
+    // The root reads core.ignoreCase, so a bad value fails the walk as native's config read
+    // fails the command, whatever the work tree holds. Not the constructor: the other walkers'
+    // reads have started by then, and a throw there would leave them unawaited.
+    if (filepath === '.') {
+      this._folds = !!this._hooks?.ignoreCase;
+      return
     }
+    if (entry._inside) return this._enclose(filepath)
+    if (!this._hooks) return
+    if (this._folds) {
+      const { gitlinks, key } = await this._index(true);
+      if (gitlinks.has(key(filepath))) return this._enclose(filepath)
+    }
+    if (this._listsGit(names, this._folds)) await this._nestedEntry(entry);
+  }
+
+  // Waffle: an entry inside a repository the work tree holds or under a gitlink, which
+  // statusMatrix lists only where HEAD has it.
+  _markInside(entry) {
+    const filepath = entry._fullpath;
+    const slash = filepath.lastIndexOf('/');
+    if (slash > 0 && this.nested.has(filepath.slice(0, slash))) entry._inside = true;
+  }
+
+  // Waffle: statusMatrix's row for a repository inside the work tree, and whether it stands
+  // alone: none where the index has a gitlink, or where ignore rules hide it as they hide an
+  // untracked directory, whatever HEAD has under it. Beside a file HEAD or the index has at its
+  // path, that file keeps its own row. Kept out of statusMatrix's map, which every entry runs.
+  async _nestedRow(filepath, head, stage, ignored) {
+    if (stage && (await stage.type()) === 'commit') return undefined
+    const { fs, dir, gitdir } = this;
+    const path = \`\${filepath}/\`;
+    if (!ignored && (await GitIgnoreManager.isIgnored({ fs, dir, gitdir, filepath: path }))) {
+      return undefined
+    }
+    return { row: [path, 0, 2, 0], alone: !stage && (!head || (await head.type()) !== 'blob') }
+  }
+
+  async readdir(entry) {
+    // Waffle: see _markInside.
+    if (this._enclosed) this._markInside(entry);
+    if ((await entry.type()) !== 'tree') return null
+    const filepath = entry._fullpath;
 `,
   },
   {
@@ -853,10 +900,9 @@ function parseBuffer(buffer) {
 `,
     patched: `    const names = await fs.readdir(join(dir, filepath));
     if (names === null) return null
-    // Waffle: see the treat_directory note above. Native stats \`.git\`, which a
-    // case-insensitive filesystem finds under any case.
-    const candidate = this.nested && !entry._inside && filepath !== '.' && hooks;
-    if (candidate && this._listsGit(names, hooks.ignoreCase)) await this._nestedEntry(entry, hooks);
+    // Waffle: see _treatDirectory, which only these directories need.
+    const treat = filepath === '.' || entry._inside || this._folds || names.includes('.git');
+    if (this.nested && treat) await this._treatDirectory(entry, names);
 `,
   },
   {
@@ -893,23 +939,10 @@ function parseBuffer(buffer) {
           if (!filter(filepath)) return
         }
 
-        // Waffle: a repository inside the work tree; see GitWalkerFs#readdir. Ignore rules hide
-        // its row as they hide an untracked directory, whatever HEAD has under it.
-        let nested;
-        if (workdir && workdir._nested) {
-          const stagedLink = stage && (await stage.type()) === 'commit';
-          const ignored =
-            stagedLink ||
-            (!shouldIgnore &&
-              (await GitIgnoreManager.isIgnored({
-                fs,
-                dir,
-                gitdir: updatedGitdir,
-                filepath: \`\${filepath}/\`,
-              })));
-          if (!ignored) nested = [\`\${filepath}/\`, 0, 2, 0];
-          if (nested && !stage && (!head || (await head.type()) !== 'blob')) return nested
-        }
+        // Waffle: a repository inside the work tree; see GitWalkerFs#_nestedRow.
+        const walker = workdir?._nested && workdir._walker;
+        const nested = walker && (await walker._nestedRow(filepath, head, stage, shouldIgnore));
+        if (nested && nested.alone) return nested.row
 
         const [headType, workdirType, stageType] = await Promise.all([`,
     core: true,
@@ -929,7 +962,7 @@ function parseBuffer(buffer) {
         return [filepath, ...result]`,
     patched: `        result.shift(); // remove leading undefined entry
         // Waffle: a file HEAD or the index has where a repository now is keeps its own row.
-        if (nested) return [[filepath, ...result], nested]
+        if (nested) return [[filepath, ...result], nested.row]
         return [filepath, ...result]`,
     core: true,
   },
