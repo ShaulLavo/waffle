@@ -9,7 +9,7 @@ import { kernelWorkerClass } from "./runtime-kernel-worker.js";
 
 /**
  * A refused startup, or with `construction` a refused runtime construction, whose kernel Worker
- * never stops. Its runtime keeps the page, and with it the realm's shared-control allocator, for
+ * never stops. `construction-retry` is a refused construction whose retried stop succeeds. Its runtime keeps the page, and with it the realm's shared-control allocator, for
  * the rest of the process, so it runs as its own Bun page.
  */
 export const keptPageStartupPath = import.meta.filename;
@@ -85,8 +85,12 @@ async function run() {
   };
 }
 
-/** The embedder's `programs.onDemand` getter throws after the kernel Worker started. */
-async function construct() {
+/**
+ * The embedder's `programs.onDemand` getter throws after the kernel Worker started, and the first
+ * stop throws. With `stopFailsAgain`, every stop does and the page stays kept; otherwise the retried
+ * stop succeeds, and the page must be freed for a successor.
+ */
+async function construct(stopFailsAgain: boolean) {
   const stuck = new Error("terminate failed");
   const failure = new Error("programs unavailable");
   let stops = 0;
@@ -94,7 +98,7 @@ async function construct() {
   const Kernel = kernelWorkerClass({
     onStop: () => {
       if (++stops === 2) retried.resolve();
-      throw stuck;
+      if (stops === 1 || stopFailsAgain) throw stuck;
     },
   });
   const shutdown = Promise.withResolvers<void>();
@@ -132,11 +136,28 @@ async function construct() {
   // hangs until the test's cap.
   await shutdown.promise;
   await retried.promise;
-  return { stopFailure, carriesBoth, guardHeld, shutdownRequested: true, stops };
+  const report = { stopFailure, carriesBoth, guardHeld, shutdownRequested: true, stops };
+  if (stopFailsAgain) return report;
+  return { ...report, successor: await successorAfterRelease() };
 }
 
+/** The page is freed, so a successor runtime starts; a page never freed hangs until the test's cap. */
+async function successorAfterRelease(): Promise<boolean> {
+  while (Reflect.get(globalThis, Symbol.for("waffle.runtime.owner")) !== undefined)
+    await Bun.sleep(1);
+  const successor = createRuntime({ filesystem: { storage: "memory" } });
+  await successor.filesystem.ready();
+  await successor.dispose();
+  return true;
+}
+
+const modes: Record<string, () => Promise<unknown>> = {
+  construction: () => construct(true),
+  "construction-retry": () => construct(false),
+};
+
 if (import.meta.main) {
-  console.log(JSON.stringify(process.argv[2] === "construction" ? await construct() : await run()));
+  console.log(JSON.stringify(await (modes[process.argv[2] ?? ""] ?? run)()));
   // The kept page's unstopped Worker never lets the event loop drain.
   process.exit(0);
 }

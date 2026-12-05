@@ -559,34 +559,18 @@ test.each(Object.entries(throwingAfterStart))(
 );
 
 test("a runtime whose construction fails and whose stop succeeds on retry frees the page", async () => {
-  let stops = 0;
-  const stopped = Promise.withResolvers<void>();
-  const Kernel = kernelWorkerClass({
-    onStop: () => {
-      if (++stops === 1) throw new Error("terminate failed once");
-      stopped.resolve();
-    },
+  // A regression keeps the page and its allocator: it runs in its own process, as a kept page does.
+  expect(await keptPage("construction-retry")).toEqual({
+    stopFailure: true,
+    carriesBoth: true,
+    // Until the filesystem's disposal retries the stop, the Worker may still map its lanes.
+    guardHeld: true,
+    shutdownRequested: true,
+    stops: 2,
+    // The retry proved it stopped: the runtime returned its charges and freed the page.
+    successor: true,
   });
-  const failure = new Error("programs unavailable");
-  expect(() =>
-    createRuntime({
-      filesystem: { storage: "memory" },
-      workers: { fs: () => new Kernel() as unknown as Worker },
-      ...throwingAfterStart["a programs option"](failure),
-    }),
-  ).toThrow(FilesystemStartupStopError);
-  // The Worker may still map its lanes until the filesystem's disposal retries the stop.
-  expect(Reflect.get(globalThis, pageOwner)).toBeDefined();
-  await stopped.promise;
-  // The retry proved it stopped: the runtime returns its charges and frees the page.
-  while (Reflect.get(globalThis, pageOwner) !== undefined) await Bun.sleep(1);
-  expect(stops).toBe(2);
-  const next = createRuntime({
-    filesystem: { storage: "memory" },
-    workers: { fs: () => new Kernel() as unknown as Worker },
-  });
-  cleanup.push(() => next.dispose());
-}, 30_000);
+}, 40_000);
 
 test("a runtime whose construction fails and whose filesystem cannot stop keeps the page", async () => {
   expect(await keptPage("construction")).toEqual({
