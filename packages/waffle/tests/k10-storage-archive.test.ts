@@ -405,11 +405,11 @@ describe("K10 legacy fs/ storage is refused with UNSUPPORTED_FORMAT, never migra
 
   test("cancelling the probe while it lists the volume rejects at once", async () => {
     const { root, volume } = metaLessVolume();
-    let pulled = false;
+    const { promise: pulled, resolve: pull } = Promise.withResolvers<"pulled">();
     volume.entries = () => ({
       [Symbol.asyncIterator]: () => ({
         next: () => {
-          pulled = true;
+          pull("pulled");
           return new Promise<never>(() => {});
         },
       }),
@@ -417,9 +417,60 @@ describe("K10 legacy fs/ storage is refused with UNSUPPORTED_FORMAT, never migra
     const controller = new AbortController();
     const reason = new Error("mount cancelled");
     const probe = rejection(rejectLegacyOpfsWorkspace("ws", root, controller.signal));
-    while (!pulled) await Promise.resolve();
+    // A probe that settles without reading the listing fails here instead of hanging.
+    expect(await Promise.race([pulled, probe.then(() => "settled")])).toBe("pulled");
     controller.abort(reason);
     expect(await probe).toBe(reason);
+  });
+
+  test("a probe cancelled between listing reads starts no further read", async () => {
+    const { root, volume } = metaLessVolume();
+    const controller = new AbortController();
+    const reason = new Error("mount cancelled");
+    // The scan reads the entry's kind after its read resolves and before it asks for the next.
+    const entry: ProbeEntry = {
+      get kind(): ProbeEntry["kind"] {
+        controller.abort(reason);
+        return "file";
+      },
+    };
+    let pulls = 0;
+    // A second read ends the listing, so a scan that ignores the abort settles at once.
+    volume.entries = () => ({
+      [Symbol.asyncIterator]: () => ({
+        next: async () => {
+          pulls++;
+          if (pulls > 1) return { value: undefined, done: true };
+          return { value: ["notes", entry] as const, done: false };
+        },
+      }),
+    });
+    expect(await rejection(rejectLegacyOpfsWorkspace("ws", root, controller.signal))).toBe(reason);
+    expect(pulls).toBe(1);
+  });
+
+  test("a probe cancelled after its meta lookup never starts the listing", async () => {
+    const { root, volume } = metaLessVolume();
+    const controller = new AbortController();
+    const reason = new Error("mount cancelled");
+    // The probe reads the lookup error's name once it has checked the signal, so this cancels
+    // after the check and before the scan begins.
+    class CancellingNotFound extends DOMException {
+      override get name(): string {
+        controller.abort(reason);
+        return "NotFoundError";
+      }
+    }
+    volume.getFileHandle = async () => {
+      throw new CancellingNotFound("meta");
+    };
+    let listings = 0;
+    volume.entries = () => {
+      listings++;
+      return (async function* () {})();
+    };
+    expect(await rejection(rejectLegacyOpfsWorkspace("ws", root, controller.signal))).toBe(reason);
+    expect(listings).toBe(0);
   });
 
   test("a legacy IndexedDB workspace is refused without upgrading or creating databases", async () => {
