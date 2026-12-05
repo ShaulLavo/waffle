@@ -215,9 +215,12 @@ test("dispose after a failed startup still reports a new teardown failure", asyn
   expect(await rejection(runtime.dispose())).toBe(teardown);
 });
 
-test("a refused startup whose kernel cannot stop is shut down, unlocked, and keeps the page", async () => {
-  // A kept page keeps its realm's shared-control allocator, so this page runs in its own process.
-  const page = Bun.spawn([process.execPath, keptPageStartupPath], {
+/**
+ * Run a kept-page case of `kept-page-startup.ts` and return its report. A kept page keeps its
+ * realm's shared-control allocator, so each one runs in its own process.
+ */
+async function keptPage(...args: string[]): Promise<unknown> {
+  const page = Bun.spawn([process.execPath, keptPageStartupPath].concat(args), {
     stdout: "pipe",
     stderr: "pipe",
     timeout: 30_000,
@@ -229,7 +232,11 @@ test("a refused startup whose kernel cannot stop is shut down, unlocked, and kee
     new Response(page.stderr).text(),
   ]);
   expect({ exitCode, stderr }).toEqual({ exitCode: 0, stderr: "" });
-  expect(JSON.parse(stdout)).toEqual({
+  return JSON.parse(stdout);
+}
+
+test("a refused startup whose kernel cannot stop is shut down, unlocked, and keeps the page", async () => {
+  expect(await keptPage()).toEqual({
     // The open error reaches both readiness channels, not the stop failure.
     readyErrno: true,
     failedStageErrno: true,
@@ -535,20 +542,7 @@ test("a runtime whose construction fails after its filesystem started stops it a
 });
 
 test("a runtime whose construction fails and whose filesystem cannot stop keeps the page", async () => {
-  // A kept page keeps its realm's shared-control allocator, so this page runs in its own process.
-  const page = Bun.spawn([process.execPath, keptPageStartupPath, "construction"], {
-    stdout: "pipe",
-    stderr: "pipe",
-    timeout: 30_000,
-    killSignal: "SIGKILL",
-  });
-  const [exitCode, stdout, stderr] = await Promise.all([
-    page.exited,
-    new Response(page.stdout).text(),
-    new Response(page.stderr).text(),
-  ]);
-  expect({ exitCode, stderr }).toEqual({ exitCode: 0, stderr: "" });
-  expect(JSON.parse(stdout)).toEqual({
+  expect(await keptPage("construction")).toEqual({
     // The construction failure and the stop failure both reach the embedder.
     stopFailure: true,
     carriesBoth: true,
