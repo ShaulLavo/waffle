@@ -14,7 +14,7 @@ The fix applies the stash's index patch to each such index blob as `apply --cach
 
 ## Make `git diff` use xdiff's hunks
 
-Status: Approved (2026-12-05), next after [PR 998](https://github.com/ShaulLavo/waffle/pull/998). Owner: Git stash lane (Claude).
+Status: Paused: real Git on Waffle (see /work/reports/real-git-on-waffle/AUDIT.md).
 
 `git diff` (`packages/git/src/git-diff.ts`) builds its hunks with jsdiff's `structuredPatch`. Where a diff has several equally short forms, such as an edit among repeated lines, jsdiff picks other lines as changed and as context than native's xdiff does, so the output differs from native Git's. PR 998 ports xdiff to `src/git-xdiff.ts` for `stash apply --index`.
 
@@ -22,6 +22,6 @@ The fix moves `git diff` onto `git-xdiff.ts` and its hunk grouping, shares that 
 
 ## Print `apply --cached`'s whitespace warnings in `stash apply --index`
 
-Status: Approved (2026-12-05), after the `git diff` entry above. Owner: Git stash lane (Claude).
+Status: Paused: real Git on Waffle (see /work/reports/real-git-on-waffle/AUDIT.md).
 
 Native's `apply --cached`, run by `stash apply --index`, warns about each added line with a `core.whitespace` error (by default `blank-at-eol`, `space-before-tab` and `blank-at-eof`): `<stdin>:<line>: trailing whitespace.`, the line itself, and at the end `warning: <n> line(s) add(s) whitespace errors.`. `<line>` counts lines of the whole `diff-tree --binary` patch, headers included. Waffle prints none of these. The fix numbers the patch's lines as native writes them and prints the warnings in native's order, whether or not the patch then applies. Parity rows: a stash whose index adds a line with trailing whitespace, and one that adds a blank line at the end of the file.
