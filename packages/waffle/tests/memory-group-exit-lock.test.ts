@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeEach, expect, setDefaultTimeout, test } from "bun:test";
+import { afterAll, afterEach, beforeEach, expect, setDefaultTimeout, spyOn, test } from "bun:test";
 import {
   SharedMemoryLedger,
   bytes,
@@ -15,7 +15,7 @@ import {
   WAIT_EPOCH,
   type MemoryGroupMemberRequest,
 } from "../group/protocol.js";
-import { RECHECK_MS } from "../group/lifetime.js";
+import { LifetimeAnchors } from "../group/lifetime.js";
 import { holdMemberLifetime } from "../group/member.js";
 import { MemoryGroups, type MemberLease, type MemoryGroupOwner } from "../group/state.js";
 import { FakeLocks } from "./fixtures/fake-locks.js";
@@ -28,32 +28,34 @@ beforeEach(() => {
   locks = new FakeLocks();
   Object.defineProperty(globalThis.navigator, "locks", { value: locks, configurable: true });
 });
-afterEach(async () => {
-  // Some cases end with a member whose exit was never proven, and the owner re-checks it every
-  // RECHECK_MS for as long as it waits. Its agents exit now, so every proof lands and no owner timer
-  // outlives the case.
-  locks.exitOthers();
-  await until(
-    () => !locks.names("page").some((name) => name.includes("-exit-")),
-    "every owner exit wait in this case settles",
-  );
-  Reflect.deleteProperty(globalThis.navigator, "locks");
+/**
+ * Exit waits the owner started in this case. Each one re-checks its proof every `RECHECK_MS` until
+ * it ends, proven or found unprovable, and its timer would otherwise outlive the case.
+ */
+const exitWaits = new Set<LifetimeAnchors>();
+const awaitExit = LifetimeAnchors.prototype.awaitExit;
+const awaitExitSpy = spyOn(LifetimeAnchors.prototype, "awaitExit").mockImplementation(function (
+  this: LifetimeAnchors,
+  ...args: Parameters<LifetimeAnchors["awaitExit"]>
+) {
+  exitWaits.add(this);
+  return awaitExit.apply(this, args);
 });
-// The next test file may replace `setTimeout`, as the page-runner reporter tests do. No owner timer
-// from this file may still be scheduling then.
-afterAll(async () => {
-  const scheduled: string[] = [];
-  const schedule = globalThis.setTimeout;
-  globalThis.setTimeout = ((handler: () => void, ms?: number) => {
-    scheduled.push(new Error("timer scheduled after the last test").stack ?? "");
-    return schedule(handler, ms);
-  }) as typeof setTimeout;
-  try {
-    await Bun.sleep(RECHECK_MS + 500);
-  } finally {
-    globalThis.setTimeout = schedule;
-  }
-  expect(scheduled).toEqual([]);
+afterAll(() => awaitExitSpy.mockRestore());
+
+/** Exit waits that have not ended. Private on purpose: the owner exposes no recheck state. */
+const pendingExitWaits = () => Array.from(exitWaits).filter((wait) => !Reflect.get(wait, "over"));
+
+/** Every other client exits, as at the end of a case, and each exit wait this case started ends. */
+async function settleExitWaits(): Promise<void> {
+  locks.exitOthers();
+  await until(() => !pendingExitWaits().length, "every exit wait in this case ends");
+  exitWaits.clear();
+}
+
+afterEach(async () => {
+  await settleExitWaits();
+  Reflect.deleteProperty(globalThis.navigator, "locks");
 });
 
 /** Settles microtasks and timers until `done`; the cap only catches a hang. */
@@ -672,12 +674,36 @@ test("a group whose last member stops busy returns its fixed backing once the ex
 
 test("a group whose last member never proves its exit keeps reporting its held backing", async () => {
   const { groups, retired } = fixedSource();
-  const { only } = await soleMember(groups);
-  only.stopRequested();
-  only.stopped();
-  await rechecks();
-  expect(groups.snapshot()).toMatchObject([{ ...draining, exitFailures: 0 }]);
-  expect(retired).toEqual([]);
+  const { only, agent } = await soleMember(groups);
+  try {
+    only.stopRequested();
+    only.stopped();
+    await rechecks();
+    expect(groups.snapshot()).toMatchObject([{ ...draining, exitFailures: 0 }]);
+    expect(retired).toEqual([]);
+  } finally {
+    // The owner re-checks until the exit is proven, so the case ends only once it is.
+    locks.exit(agent);
+    await until(() => retired.length === 1, "the backing retires with the exit's proof");
+  }
+});
+
+test("teardown waits out an exit whose owner lost the exit lock it held", async () => {
+  const { owner, join, op, stop } = group();
+  const busy = await join();
+  op(busy.lease, GroupOp.GROW, 1);
+  const { exit } = busy.request.lifetime!;
+  stop(busy.lease);
+  // A guest takes the exit lock from the agent and lets it go, so the owner is granted it.
+  steal(exit);
+  await until(() => locks.holder(exit) === "page", "the owner holds the exit lock");
+  // A second guest takes it from the owner, which then holds no exit lock but still waits.
+  steal(exit);
+  await until(() => locks.holder(exit) === undefined, "the owner lost the exit lock");
+  expect(exiting(owner)).toBe(1);
+  await settleExitWaits();
+  expect(pendingExitWaits()).toEqual([]);
+  expect(exiting(owner)).toBe(0);
 });
 
 test("a refused exit-lock request is counted and keeps its pages withheld", async () => {
