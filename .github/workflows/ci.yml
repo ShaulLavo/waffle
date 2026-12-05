@@ -1870,7 +1870,7 @@ jobs:
           if-no-files-found: error
           retention-days: 7
       - uses: ./.github/actions/save-release-downloads
-        if: always() && env.CI_RELEASE_CACHE_INITIAL != ''
+        if: success() && env.CI_RELEASE_CACHE_INITIAL != ''
 
   relay-server:
     name: Native relay server
