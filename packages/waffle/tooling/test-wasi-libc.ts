@@ -77,6 +77,9 @@ function assertCompleted(result: OwnedResult): void {
   assert.equal(result.stopped, false, `stopped before completion\n${result.stderr}`);
   assert.equal(result.exitCode, 0, result.stderr);
 }
+// C fixtures built natively and as Waffle commands; both must print fixtures/<name>.expected.
+const nativeComparedFixtures = ["libc-posix-wiring"] as const;
+
 const preopenVariants = [
   ["patched", false],
   ["patched", true],
@@ -166,6 +169,7 @@ async function buildFixtures(): Promise<void> {
   ]);
   await buildProcessFixtures(sysroot);
   await proveCommandStaging(sysroot, commandCwdObject);
+  await buildNativeComparedFixtures(sysroot, commandCwdObject);
   // Reactor control linked against the same patched sysroot must not pull runtime_proc.cwd.
   await run([
     join(sdk, "bin/clang"),
@@ -251,8 +255,58 @@ async function runProcessFixtures(): Promise<void> {
   ]);
   assertCompleted(control);
   assert.equal(control.stdout, "open: 1\nF_GETFD: 1\nF_SETFD: 0\nF_DUPFD: -1 EINVAL\n");
+}
+
+async function buildNativeComparedFixtures(sysroot: string, commandCwdObject: string) {
+  for (const name of nativeComparedFixtures) {
+    const source = join(repo, `tests/fixtures/${name}.c`);
+    await run([
+      join(sdk, "bin/clang"),
+      "--target=wasm32-wasip1",
+      `--sysroot=${sysroot}`,
+      "-O2",
+      "-Wall",
+      "-Werror",
+      "-Wl,--max-memory=268435456",
+      source,
+      commandCwdObject,
+      "-o",
+      join(root, `${name}.wasm`),
+    ]);
+    await run([
+      process.env.CC ?? "cc",
+      "-O2",
+      "-Wall",
+      "-Werror",
+      source,
+      "-o",
+      join(root, `${name}-native`),
+    ]);
+  }
+}
+
+/** Native Linux is the oracle: real Waffle Workers in every engine must print the same bytes.
+ * The process fixture's native run is checked by runProcessFixtures, which retires its forks. */
+async function runNativeComparedFixtures(): Promise<void> {
+  for (const name of nativeComparedFixtures) {
+    const expected = readFileSync(join(repo, `tests/fixtures/${name}.expected`), "utf8");
+    const cwd = mkdtempSync(join(root, `${name}-native-`));
+    const native = spawnSync(join(fixtures, `${name}-native`), {
+      cwd,
+      encoding: "utf8",
+      timeout: 60_000,
+    });
+    assert.ifError(native.error);
+    assert.equal(native.status, 0, native.stderr);
+    assert.equal(native.stderr, "");
+    assert.equal(native.stdout, expected);
+  }
   await run(
-    ["bun", join(repo, "tests/libc-process-browser-runner.ts"), "chromium", "firefox", "webkit"],
+    ["bun", join(repo, "tests/libc-fixture-browser-runner.ts")].concat(
+      ["--fixture", "libc-process"],
+      nativeComparedFixtures.flatMap((name) => ["--fixture", name]),
+      ["chromium", "firefox", "webkit"],
+    ),
     { ...process.env, WAFFLE_LIBC_FIXTURES: fixtures, WASI_LIBC_SCRATCH_ROOT: scratch },
   );
 }
@@ -354,6 +408,7 @@ const fixtureNames = [
   "libc-process-native",
   "libc-cloexec-stock.wasm",
 ];
+].concat(nativeComparedFixtures.flatMap((name) => [`${name}.wasm`, `${name}-native`]));
 try {
   verifyWasiCommandStartupInventory(monorepoRoot);
   if (fixtures === root) await buildFixtures();
@@ -371,6 +426,10 @@ try {
         wasmPath: join(fixtures, "command-cwd-rust-opt.wasm"),
       },
       { routeId: "waffle-reactor-cwd-control", wasmPath: join(fixtures, "reactor-cwd.wasm") },
+      {
+        routeId: "waffle-libc-posix-wiring-fixture",
+        wasmPath: join(fixtures, "libc-posix-wiring.wasm"),
+      },
       { routeId: "waffle-preview1-socket-guest", wasmPath: join(fixtures, "socket.wasm") },
       {
         routeId: "waffle-libc-cloexec-stock-control",
@@ -425,6 +484,7 @@ try {
     runCommandHarnessProof(join(fixtures, guest), root, "/workspace/深", undefined);
     runCommandHarnessProof(join(fixtures, guest), root, "/workspace/深", "/forged");
   }
+  await runNativeComparedFixtures();
   if (cache && fixtures === root) {
     mkdirSync(cache);
     for (const name of fixtureNames) copyFileSync(join(root, name), join(cache, name));

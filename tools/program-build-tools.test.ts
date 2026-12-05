@@ -5,6 +5,9 @@ import { test } from "node:test";
 import {
   wasiBuildConfiguration,
   wasiBuildEnvironment,
+  wasiLibcPatchPaths,
+  wasiSjljCompileFlags,
+  wasiSjljLinkFlags,
   type WasiBuildRecipe,
 } from "./program-build-tools.ts";
 
@@ -18,9 +21,7 @@ function fixture(run: (root: string, recipe: WasiBuildRecipe) => void) {
       writeFileSync(resolve(root, path), contents);
     };
     put("sdk/VERSION", "34.0\nwasi-libc: 2e6fb9d8ee0c\n");
-    put("waffle/patches/wasi-libc/preopen-scan.patch", "fixture scanner patch");
-    put("waffle/patches/wasi-libc/command-cwd-startup.patch", "fixture command cwd patch");
-    put("waffle/patches/wasi-libc/process-descriptors.patch", "fixture process patch");
+    for (const patch of wasiLibcPatchPaths) put(`waffle/${patch}`, `fixture ${patch}`);
     put(
       "waffle/scripts/build-wasi-libc.sh",
       `#!/bin/bash
@@ -71,7 +72,12 @@ test("final Rust link uses patched WASI sysroot, clang target, no bundled libc, 
     assert.equal(result.RUSTFLAGS, undefined);
     assert.equal(result.CARGO_TARGET_WASM32_WASIP1_RUSTFLAGS, undefined);
     assert.equal(result.CC_wasm32_wasip1, result.CARGO_TARGET_WASM32_WASIP1_LINKER);
-    assert.equal(result.CFLAGS_wasm32_wasip1, `--target=wasm32-wasip1 --sysroot=${config.sysroot}`);
+    assert.equal(
+      result.CFLAGS_wasm32_wasip1,
+      `--target=wasm32-wasip1 --sysroot=${config.sysroot} ` +
+        "-mllvm -wasm-enable-sjlj -mllvm -wasm-use-legacy-eh=false",
+    );
+    assert.deepEqual(config.cFlags, [...wasiSjljCompileFlags]);
     wasiBuildEnvironment(recipe, ".build/another-guest");
     assert.equal(readFileSync(resolve(root, "builds"), "utf8"), "build\n");
     assert.match(
@@ -83,27 +89,19 @@ test("final Rust link uses patched WASI sysroot, clang target, no bundled libc, 
 
 test("changing any pinned libc patch builds a fresh output instead of accepting stale libc", () => {
   fixture((root, recipe) => {
-    const original = wasiBuildConfiguration(recipe);
+    let previous = wasiBuildConfiguration(recipe);
     wasiBuildEnvironment(recipe, ".build/guest");
-    writeFileSync(resolve(root, "waffle/patches/wasi-libc/preopen-scan.patch"), "changed scanner");
-    const changedScanner = wasiBuildConfiguration(recipe);
-    assert.notEqual(original.sysroot, changedScanner.sysroot);
-    wasiBuildEnvironment(recipe, ".build/guest");
-    writeFileSync(
-      resolve(root, "waffle/patches/wasi-libc/command-cwd-startup.patch"),
-      "changed startup",
+    for (const patch of wasiLibcPatchPaths) {
+      writeFileSync(resolve(root, "waffle", patch), `changed ${patch}`);
+      const changed = wasiBuildConfiguration(recipe);
+      assert.notEqual(previous.sysroot, changed.sysroot, patch);
+      wasiBuildEnvironment(recipe, ".build/guest");
+      previous = changed;
+    }
+    assert.equal(
+      readFileSync(resolve(root, "builds"), "utf8"),
+      "build\n".repeat(wasiLibcPatchPaths.length + 1),
     );
-    const changedStartup = wasiBuildConfiguration(recipe);
-    assert.notEqual(changedScanner.sysroot, changedStartup.sysroot);
-    wasiBuildEnvironment(recipe, ".build/guest");
-    writeFileSync(
-      resolve(root, "waffle/patches/wasi-libc/process-descriptors.patch"),
-      "changed process surface",
-    );
-    const changedProcess = wasiBuildConfiguration(recipe);
-    assert.notEqual(changedStartup.sysroot, changedProcess.sysroot);
-    wasiBuildEnvironment(recipe, ".build/guest");
-    assert.equal(readFileSync(resolve(root, "builds"), "utf8"), "build\nbuild\nbuild\nbuild\n");
   });
 });
 
@@ -112,8 +110,8 @@ test("opting into shared command-cwd startup appends waffle-command-cwd.o to C a
     const stock = wasiBuildConfiguration(recipe);
     const shared = wasiBuildConfiguration(recipe, { commandCwd: true });
     assert.equal(stock.sysroot, shared.sysroot);
-    assert.deepEqual(stock.cLinkFlags, []);
-    assert.deepEqual(shared.cLinkFlags, [shared.commandCwdObject]);
+    assert.deepEqual(stock.cLinkFlags, [...wasiSjljLinkFlags]);
+    assert.deepEqual(shared.cLinkFlags, [shared.commandCwdObject].concat(wasiSjljLinkFlags));
     assert.ok(!stock.rustflags.includes(`link-arg=${stock.commandCwdObject}`));
     assert.ok(shared.rustflags.includes(`link-arg=${shared.commandCwdObject}`));
     const env = wasiBuildEnvironment(recipe, ".build/guest", { commandCwd: true });

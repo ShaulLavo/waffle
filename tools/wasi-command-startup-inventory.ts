@@ -114,6 +114,17 @@ export const WASI_COMMAND_STARTUP_INVENTORY: readonly WasiCommandStartupRoute[] 
     note: "Final-link C command proof linked against patched sysroot + waffle-command-cwd.o.",
   },
   {
+    id: "waffle-libc-posix-wiring-fixture",
+    packageName: "waffle",
+    producer: "c-command",
+    commands: ["libc-posix-wiring"],
+    buildRoute: "packages/waffle/tooling/test-wasi-libc.ts",
+    status: "shared-crt",
+    linkedAdmission: "waffle-command-cwd.o",
+    sourceFiles: ["packages/waffle/tests/fixtures/libc-posix-wiring.c"],
+    note: "Linux-compatible libc fixture compared with native output on Waffle Workers.",
+  },
+  {
     id: "waffle-proof-rust-command-cwd",
     packageName: "waffle",
     producer: "rust-command",

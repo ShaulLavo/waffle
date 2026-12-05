@@ -628,11 +628,10 @@ describe("content-addressed corresponding source archive", () => {
     expect(inputPaths.has("packages/waffle/patches/wasi-libc/command-cwd-startup.patch")).toBe(
       true,
     );
-    expect(manifest.toolchain.wasiSdk?.commandCwdPatchSha256).toMatch(/^[a-f0-9]{64}$/);
-    expect(inputPaths.has("packages/waffle/patches/wasi-libc/process-descriptors.patch")).toBe(
-      true,
-    );
-    expect(manifest.toolchain.wasiSdk?.processDescriptorsPatchSha256).toMatch(/^[a-f0-9]{64}$/);
+    expect(inputPaths.has("packages/waffle/patches/wasi-libc/posix-wiring.patch")).toBe(true);
+    expect(
+      manifest.toolchain.wasiSdk?.patches["patches/wasi-libc/command-cwd-startup.patch"],
+    ).toMatch(/^[a-f0-9]{64}$/);
     expect(
       manifest.licenseFiles.some((item) => item.path === "licenses/clear/LICENSE.ncurses"),
     ).toBe(true);
@@ -673,7 +672,7 @@ describe("content-addressed corresponding source archive", () => {
       ),
     ).toThrow(/missing Cargo workspace member packages\/findutils\/Cargo\.toml/);
 
-    // Negative gate: tampering manifest.toolchain.wasiSdk.commandCwdPatchSha256 fails closed even with recomputed hashes.
+    // Negative gate: tampering a libc patch hash in manifest.toolchain.wasiSdk fails closed even with recomputed hashes.
     const tamperedSdkEntries = readDeterministicTarGz(readFileSync(archivePath));
     const tamperedSdkManifest: CorrespondingSourceManifest = {
       ...manifest,
@@ -681,7 +680,10 @@ describe("content-addressed corresponding source archive", () => {
         ...manifest.toolchain,
         wasiSdk: {
           ...manifest.toolchain.wasiSdk!,
-          commandCwdPatchSha256: "0".repeat(64),
+          patches: {
+            ...manifest.toolchain.wasiSdk!.patches,
+            "patches/wasi-libc/command-cwd-startup.patch": "0".repeat(64),
+          },
         },
       },
     };
@@ -707,7 +709,7 @@ describe("content-addressed corresponding source archive", () => {
         artifacts,
         spdx,
       ),
-    ).toThrow(/wasiSdk\.commandCwdPatchSha256 differs from archived command-cwd-startup\.patch/);
+    ).toThrow(/wasiSdk\.patches differs from archived patches\/wasi-libc\/command-cwd-startup\.patch/);
 
     // Prove offline root-workspace Cargo metadata succeeds with an empty CARGO_HOME.
     const emptyCargoHome = resolve(scratch, "coreutils-empty-cargo");

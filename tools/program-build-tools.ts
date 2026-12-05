@@ -71,6 +71,26 @@ export const wasiLibcBuildInputs = [
   "patches/wasi-libc/preopen-scan.patch",
   "patches/wasi-libc/command-cwd-startup.patch",
   "patches/wasi-libc/process-descriptors.patch",
+  "patches/wasi-libc/posix-wiring.patch",
+] as const;
+
+/**
+ * setjmp/longjmp as Wasm exceptions in the exnref encoding, the only one Waffle's rewriter
+ * accepts. wasi-sdk's `-wasm-enable-sjlj` alone emits legacy exception handling, which Waffle
+ * refuses at load with ENOEXEC.
+ */
+export const wasiSjljCompileFlags = [
+  "-mllvm",
+  "-wasm-enable-sjlj",
+  "-mllvm",
+  "-wasm-use-legacy-eh=false",
+] as const;
+
+/** The same backend options for code that LTO generates at link time, and libc's setjmp. */
+export const wasiSjljLinkFlags = [
+  "-Wl,-mllvm,-wasm-enable-sjlj",
+  "-Wl,-mllvm,-wasm-use-legacy-eh=false",
+  "-lsetjmp",
 ] as const;
 
 export const wasiLibcPatchPaths = wasiLibcBuildInputs.slice(1);
@@ -96,7 +116,8 @@ export function wasiBuildConfiguration(recipe: WasiBuildRecipe, options: WasiBui
   const sysroot = resolve(directory, "sysroot");
   const linker = resolve(sdk, "bin/clang");
   const commandCwdObject = resolve(sysroot, "lib", wasiTarget, "waffle-command-cwd.o");
-  const cLinkFlags = options.commandCwd ? [commandCwdObject] : [];
+  const cFlags: readonly string[] = wasiSjljCompileFlags;
+  const cLinkFlags = (options.commandCwd ? [commandCwdObject] : []).concat(wasiSjljLinkFlags);
   const rustflags = [
     "-C",
     "link-self-contained=no",
@@ -118,6 +139,7 @@ export function wasiBuildConfiguration(recipe: WasiBuildRecipe, options: WasiBui
     sysroot,
     linker,
     commandCwdObject,
+    cFlags,
     cLinkFlags,
     rustflags,
     identity,
@@ -209,7 +231,9 @@ export function wasiCargoEnvironment(
     // archived-source callers must receive exactly the same final link recipe.
     CARGO_ENCODED_RUSTFLAGS: config.rustflags.join("\x1f"),
     CC_wasm32_wasip1: config.linker,
-    CFLAGS_wasm32_wasip1: `--target=${wasiTarget} --sysroot=${config.sysroot}`,
+    CFLAGS_wasm32_wasip1: [`--target=${wasiTarget}`, `--sysroot=${config.sysroot}`]
+      .concat(config.cFlags)
+      .join(" "),
   };
   delete result.RUSTFLAGS;
   delete result.CARGO_TARGET_WASM32_WASIP1_RUSTFLAGS;
