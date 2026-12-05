@@ -1,4 +1,10 @@
-import { atomicsLoad, atomicsWaitAsyncFor, Int32ArrayConstructor } from "../intrinsics.ts";
+import {
+  atomicsLoad,
+  atomicsWaitAsync,
+  cancelInterval,
+  Int32ArrayConstructor,
+  scheduleInterval,
+} from "../intrinsics.ts";
 import { OWNER_DOORBELL_BYTES, type OwnerLaneView, type OwnerRequestCopy } from "./lane.ts";
 
 /** The backstop for a lost WebKit wake; no protocol step relies on it. */
@@ -21,6 +27,11 @@ export type DoorbellStep = "scanned";
  * sequence, so the wait returns at once and the loop scans again: no publication is missed.
  * Each claimed request is served as an independent task, so one request's fence or kernel wait
  * never delays the scan or another image.
+ *
+ * The wait is an untimed native `Atomics.waitAsync` raced with one interval tick that lives as
+ * long as the loop. A timed wait costs WebKit a native timer and a host backstop timer on every
+ * wake; the tick is the backstop for a lost WebKit wake at no per-wake cost. While the sequence
+ * stays put across ticks the loop keeps its one native waiter instead of adding another.
  */
 export class OwnerDoorbell {
   readonly stats: DoorbellStats = { scans: 0, backstopFinds: 0 };
@@ -28,6 +39,9 @@ export class OwnerDoorbell {
   private readonly lanes = new Map<number, OwnerLaneView>();
   private running = false;
   private stopped = false;
+  private tick = Promise.withResolvers<"tick">();
+  private interval: ReturnType<typeof scheduleInterval> | undefined;
+  private waiter: { readonly observed: number; readonly settled: Promise<unknown> } | undefined;
 
   constructor(
     doorbell: SharedArrayBuffer,
@@ -52,11 +66,19 @@ export class OwnerDoorbell {
 
   stop(): void {
     this.stopped = true;
+    if (this.interval !== undefined) cancelInterval(this.interval);
+    this.interval = undefined;
+    this.tick.resolve("tick");
   }
 
   private start(): void {
     if (this.running || this.stopped) return;
     this.running = true;
+    this.interval = scheduleInterval(() => {
+      const tick = this.tick;
+      this.tick = Promise.withResolvers<"tick">();
+      tick.resolve("tick");
+    }, this.recheckMs);
     void this.loop();
   }
 
@@ -68,12 +90,25 @@ export class OwnerDoorbell {
       if (backstop && found) this.stats.backstopFinds++;
       await this.barrier?.("scanned");
       if (this.stopped) return;
-      const armed = performance.now();
-      const wait = atomicsWaitAsyncFor(this.seq, 0, observed, this.recheckMs);
-      if (wait.async) await wait.value;
-      // A wake that arrives only at the recheck deadline came from the backstop timer.
-      backstop = performance.now() - armed >= this.recheckMs;
+      const woke = await Promise.race([this.wake(observed), this.tick.promise]);
+      backstop = woke === "tick";
     }
+  }
+
+  /** Settles once the sequence moved past `observed`; reuses a waiter still armed on it. */
+  private wake(observed: number): Promise<unknown> {
+    if (this.waiter?.observed === observed) return this.waiter.settled;
+    const wait = atomicsWaitAsync(this.seq, 0, observed);
+    if (!wait.async) {
+      this.waiter = undefined;
+      return Promise.resolve(wait.value);
+    }
+    const settled = wait.value.then((value) => {
+      if (this.waiter?.settled === settled) this.waiter = undefined;
+      return value;
+    });
+    this.waiter = { observed, settled };
+    return settled;
   }
 
   /** Claim every pending request; true when any was found. */

@@ -318,6 +318,31 @@ describe("owner doorbell", () => {
     h.scanner.stop();
   });
 
+  test("idle backstop ticks keep one native waiter on the doorbell", async () => {
+    const h = harness(5);
+    const a = h.image();
+    h.scanner.add(1, a.owner);
+    // Many ticks pass with the sequence unchanged.
+    const deadline = Date.now() + HANG_MS;
+    while (h.scanner.stats.scans < 10 && Date.now() < deadline) await Bun.sleep(5);
+    expect(h.scanner.stats.scans).toBeGreaterThanOrEqual(10);
+    // A notify wakes every waiter armed on the doorbell: only the scanner's one.
+    expect(Atomics.notify(new Int32Array(h.doorbell), 0)).toBe(1);
+    h.scanner.stop();
+  });
+
+  test("a stopped doorbell scans no more", async () => {
+    const h = harness(5);
+    const a = h.image();
+    h.scanner.add(1, a.owner);
+    await Bun.sleep(20);
+    h.scanner.stop();
+    await Bun.sleep(1);
+    const scans = h.scanner.stats.scans;
+    await Bun.sleep(40);
+    expect(h.scanner.stats.scans).toBe(scans);
+  });
+
   test("a publication before registration is served when the image registers", async () => {
     const h = harness(HANG_MS * 10);
     const a = h.image();
