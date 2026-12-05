@@ -50,10 +50,16 @@ async function forwardedSignal(): Promise<void> {
  * A test checkpoint: the control waits, as a loaded host would stall it, until its test closes
  * the write end of the stall pipe. Only the test holds that end, so the kernel closes it when the
  * test releases it, exits or dies, reaped or not, and the control can never outlive its test.
+ *
+ * With `BROWSER_CONTROLS_STALL_LINGER_MS`, the control is also slow to stop: it ignores SIGTERM
+ * and keeps running that long after its stall ends.
  */
 async function stallCheckpoint(resultPath: string): Promise<void> {
   const pipe = process.env.BROWSER_CONTROLS_STALL_FIFO;
   if (!pipe) return;
+  const lingerMs = Number(process.env.BROWSER_CONTROLS_STALL_LINGER_MS ?? 0);
+  const ignore = () => {};
+  if (lingerMs > 0) process.on("SIGTERM", ignore);
   const fd = openSync(pipe, constants.O_RDONLY | constants.O_NONBLOCK);
   try {
     await Bun.write(`${resultPath}.stalled-pid`, String(process.pid));
@@ -62,6 +68,9 @@ async function stallCheckpoint(resultPath: string): Promise<void> {
   } finally {
     closeSync(fd);
   }
+  if (lingerMs <= 0) return;
+  await Bun.sleep(lingerMs);
+  process.off("SIGTERM", ignore);
 }
 
 /** Reads what the pipe holds: 0 at end of file, -1 while a writer holds it open. */
