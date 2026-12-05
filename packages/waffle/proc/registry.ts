@@ -2,11 +2,14 @@ import { ExecutableFormatError } from "./start-failure.js";
 import { dirname, normalize } from "../core/path.js";
 import type { HostCommand, HostCommandDefinition } from "./command.js";
 import type { ProcessContext, ProcessHandle } from "./types.js";
+import { threadModuleDeclaration } from "../memory/declarations.js";
 
 /** Page-owned registration, captured with the program, never decoded from guest metadata. */
 export interface AdapterExecution {
   readonly kind: "guest" | "host";
   readonly launch: (context: ProcessContext) => ProcessHandle | Promise<ProcessHandle>;
+  /** The launcher has no thread worker route, so admission refuses threaded images. */
+  readonly refusesThreads?: true;
 }
 
 /** Metadata admission is separate from bounded script-prefix reads; neither owns a filesystem. */
@@ -228,6 +231,10 @@ export class ExecutableRegistry {
     }
     admitted.onLoad?.({ kind: "loaded" });
     assertActive();
+    if (entry.execution?.refusesThreads && threadModuleDeclaration(module))
+      throw new ExecutableFormatError(
+        `${name} is a threaded Preview 1 program; the default launcher cannot start threads`,
+      );
     return {
       kind: "module",
       module,

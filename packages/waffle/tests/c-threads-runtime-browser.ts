@@ -1,6 +1,7 @@
 import { DescriptorTable } from "../core/descriptors.js";
 import { RIGHTS_ALL } from "../core/rights.js";
 import { inspectThreadSource } from "../memory/declarations.js";
+import { defineProgramPackage, installPrograms } from "../programs/index.js";
 import { adoptPipeRuntimeRoot, createThreadRuntime } from "./threads-runtime-host.js";
 import type { SharedMemorySnapshot } from "../memory/reservations.js";
 import { PipeController } from "../proc/pipes.js";
@@ -202,6 +203,20 @@ export async function runCThreadsRuntime(
   const descriptors = new DescriptorTable();
   const pipe = new PipeController({ relay: "manual" });
   try {
+    // Waffle's default Preview 1 launcher has no thread workers: admission refuses the image.
+    const installation = await installPrograms(runtime, [
+      defineProgramPackage({
+        name: "c-threads-default",
+        programs: [{ path: "/bin/c-threads-default", source: async () => source }],
+      }),
+    ]);
+    const defaultRoute = (
+      await bounded(
+        runtime.spawn("/bin/c-threads-default", ["c-threads", selected]).result,
+        "C default launcher refusal deadline",
+      )
+    ).exit;
+    await installation.dispose();
     runtime.registerAdapter("c-threads", (context, service) =>
       service.launchWorker(context, {
         worker: local
@@ -259,6 +274,8 @@ export async function runCThreadsRuntime(
     const expectedChildren = selected === "repeat" ? 16 : 2;
     const debt = cThreadControlDebt(snapshot, expectedChildren);
     const passed =
+      defaultRoute.kind === "start-failed" &&
+      defaultRoute.error === "ENOEXEC" &&
       exit.kind === "exited" &&
       exit.code === 0 &&
       output === "c-threads-ok\n" &&
@@ -288,7 +305,9 @@ export async function runCThreadsRuntime(
       workers.stopped === workers.workers &&
       runtime.disposed &&
       debt.passed &&
-      errors.length === 0 &&
+      // The refused spawn's start failure is the broker's only diagnostic.
+      errors.length === 1 &&
+      errors[0]!.endsWith("the default launcher cannot start threads") &&
       control.documentNonce === documentIdentity.nonce &&
       control.url === (globalThis.location?.href ?? "Bun");
     return {
@@ -301,6 +320,7 @@ export async function runCThreadsRuntime(
       documentURL: globalThis.location?.href ?? "Bun",
       artifactSha256: digest,
       sourceAdmission: sourceAdmission(source),
+      defaultRoute,
       exit,
       output,
       expectedChildren,

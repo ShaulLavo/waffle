@@ -65,6 +65,7 @@ console.log(installation.executables);
 - Two programs in one call claiming the same path throw `ProgramConflictError` before changing any files.
 - An already-registered path or a colliding non-marker file fails the call, rolls back every registration and marker created by that call, and runs package `dispose` hooks. Matching markers left on persistent storage by an earlier page load are reused cleanly.
 - A fetch, `source()`, or compile failure fails only that execution (`EIO` for failed fetch, `ENOEXEC` for invalid Wasm). Later runs retry cleanly.
+- The built-in `preview1` launcher has no thread workers. A program that imports `wasi:thread-spawn` loads and compiles, then fails each execution with `ENOEXEC` before any Worker starts.
 
 ## Uninstall
 

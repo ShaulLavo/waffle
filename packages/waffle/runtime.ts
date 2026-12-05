@@ -816,6 +816,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
     name: string,
     kind: AdapterExecution["kind"],
     launch: GuestLauncher,
+    refusesThreads = false,
   ): (() => void) => {
     assertLive();
     if (!name || typeof launch !== "function")
@@ -827,6 +828,7 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
         ownLaunch(() =>
           launch({ ...context, identity: createProcessIdentity(context, hostIdentity) }, service!),
         ),
+      ...(refusesThreads ? { refusesThreads: true as const } : {}),
     });
     adapters.set(name, execution);
     let registered = true;
@@ -1053,8 +1055,10 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
     },
     registerAdapter(name, launch) {
       // Only `installPrograms`' own Preview 1 launcher keeps the service inside the runtime.
-      if (!trustedLaunchers.has(launch)) handOutProcesses();
-      return registerAdapter(name, "guest", launch);
+      // It supplies no thread workers, so its images are admitted only without threads.
+      const trusted = trustedLaunchers.has(launch);
+      if (!trusted) handOutProcesses();
+      return registerAdapter(name, "guest", launch, trusted);
     },
     registerHostAdapter(name, launch) {
       assertLive();
