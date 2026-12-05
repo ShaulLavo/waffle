@@ -13,7 +13,7 @@ IOS_UDID=<simulator-udid> bun packages/waffle/testing/storage-browser-runner.ts 
 The runner checks the returned Safari, iOS, Simulator, and device capabilities before
 using the session. It runs the IndexedDB and OPFS diskfs cases, each through its own VFS
 kernel Worker. Each case runs in a dedicated Worker in a fresh document. The Worker
-timeout remains 45 seconds.
+timeout is 180 seconds.
 
 Read the result outside the disposable scratch directory. The result includes the
 required and selected cases, outcomes, document retirement cutoffs, exact storage
@@ -53,13 +53,14 @@ To run the page reporter's local failure and real-storage controls from the Waff
 checkout, use the cached Playwright engines:
 
 ```sh
-bun packages/waffle/tests/page-runner/browser-controls-runner.ts chromium webkit --result /absolute/controls.json
+bun packages/waffle/tests/page-runner/browser-controls-runner.ts chromium firefox webkit --result /absolute/controls.json
 ```
 
 These controls test reporting failures, the original Worker timeout, document death,
-and exact-name cleanup without deleting foreign-prefix storage. They do not count
-as an iOS storage-suite run. The standard browser matrix and CI run these controls
-on Chromium and WebKit. Unit and fake-driver controls run under `bun run test`.
+and exact-name cleanup without deleting foreign-prefix storage. The standard browser
+matrix and CI run the reporter controls in Chromium and WebKit. Firefox runs the
+key-press and named-workspace cleanup controls. Unit and fake-driver controls run
+under `bun run test`. The iOS storage suite uses the native runner above.
 
 ## Peer documents
 
@@ -103,9 +104,12 @@ An adapter's `assets({ scratch, signal })` prepares its complete same-origin ass
 the owned scratch directory. The callback settles only after its producer has stopped.
 Unconfirmed producers retain scratch. File blobs retain their MIME types. `page.path` and
 `page.script` select local document and module paths; reserved reporting routes take precedence.
-Keep `requireResult: true` in a result-bearing consumer policy. `ownedDatabase(prefix)` accepts
-only IndexedDB with the exact name `${prefix}-${run}` during a running case. Await allocation
-before opening it, reuse that name sequentially, and finish with exact-ledger cleanup.
+Keep `requireResult: true` in a result-bearing consumer policy. During a running case,
+`ownedDatabase(prefix)` accepts only the IndexedDB entry named
+`waffle-diskfs-${prefix}-${run}`. Report that physical database name and await the
+allocation ACK before opening the runtime with the logical filesystem name
+`${prefix}-${run}`. Reuse the workspace sequentially and call `cleanupStorage(ledger)`
+at finish.
 
 Pass a finite same-process `performance.now()` value as `startedAt` to include earlier setup
 in the absolute budget. An explicit `port` is validated and probed before preparation, then
@@ -126,7 +130,8 @@ work. `host.sleep(ms)`, `host.signal`, and `host.remainingMs()` share the origin
 setup/body deadline. Task completion uses ordered reports, not a long WebDriver
 request. Scripts return complete values up to the 4 MiB WebDriver response limit.
 
-`await host.allocateDatabase("prompt-costs")` returns exactly `prompt-costs-${run}`.
+`await host.allocateDatabase("prompt-costs")` records `waffle-diskfs-prompt-costs-${run}`
+in the ledger and returns the logical filesystem name `prompt-costs-${run}`.
 The adapter must select `allocation: ownedDatabase("prompt-costs")`. Prefixes must
 be nonempty and at most 900 characters. The bound page awaits its allocation ACK
 and reports task completion before the host returns. Allocation shares the task

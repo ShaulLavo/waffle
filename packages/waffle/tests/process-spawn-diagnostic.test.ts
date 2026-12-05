@@ -19,9 +19,9 @@ import {
   createWorkerProcessTransport,
   WorkerProcessClient,
   workerProcessState,
-  type WorkerProcessMessage,
 } from "../proc/worker-client.ts";
 import { WorkerProcessBroker } from "../proc/worker-broker.ts";
+import { createOwnerHarness } from "./owner-harness.js";
 import { spawnDiagnosticGuest, spawnDiagnosticSource } from "./fixtures/spawn-diagnostic-guest.ts";
 import { InterruptModuleCache } from "../interrupt/loader.ts";
 import { isolatedProcess } from "./fixtures/isolated-process.ts";
@@ -326,8 +326,7 @@ test("diagnostic state belongs to each caller even when they share one superviso
 
 test("broker admission failures reach a blocked guest through shared storage without retention", async () => {
   const root = createWorkerProcessTransport({ pid: 1, job: 1, capacity: 3 });
-  const descriptors = new DescriptorTable(),
-    notices: WorkerProcessMessage[] = [];
+  const descriptors = new DescriptorTable();
   const codec = {
     export() {
       throw new Error("unused");
@@ -337,12 +336,6 @@ test("broker admission failures reach a blocked guest through shared storage wit
     },
     discard() {},
   };
-  const parent = new WorkerProcessClient({
-    transport: root,
-    descriptors,
-    codec,
-    postMessage: (message) => notices.push(message),
-  });
   const broker = new WorkerProcessBroker({
     codec,
     supervisor: async () => {
@@ -350,22 +343,34 @@ test("broker admission failures reach a blocked guest through shared storage wit
     },
   });
   broker.adoptRoot(root);
-  const memory = new WebAssembly.Memory({ initial: 1 });
-  const abi = new ProcessABI({
-    processIdentity: parent.processIdentity,
-    memory,
-    pid: parent.pid,
-    service: parent,
-    descriptors,
-    signals: parent.signals,
-    fs: testFilesystem(),
-  });
-  const guest = spawnDiagnosticGuest(abi, memory);
-  new Uint8Array(memory.buffer).set(bytes, 128);
+  // The owner runs on its own thread so the guest keeps its blocking spawn.
+  const owner = createOwnerHarness({ broker, root, thread: true });
   try {
+    const channel = await owner.ready();
+    const parent = new WorkerProcessClient({
+      transport: root,
+      descriptors,
+      codec,
+      postMessage() {},
+      processOwner: channel(root),
+    });
+    const memory = new WebAssembly.Memory({ initial: 1 });
+    const abi = new ProcessABI({
+      processIdentity: parent.processIdentity,
+      memory,
+      pid: parent.pid,
+      service: parent,
+      descriptors,
+      signals: parent.signals,
+      wake: parent.wake,
+      fs: testFilesystem(),
+    });
+    const guest = spawnDiagnosticGuest(abi, memory);
+    new Uint8Array(memory.buffer).set(bytes, 128);
     const pid = guest.spawn(128, bytes.length);
-    const capturedOutcome = workerProcessState(notices[0]!.transport).signals.outcome;
-    await expect(broker.handle(notices[0]!, parent.pid)).rejects.toThrow("broker activation");
+    // The page receipt fails admission: broker activation rejects.
+    await owner.settle();
+    const capturedOutcome = workerProcessState(owner.transport(pid)).signals.outcome;
     expect(abi.imports.start_status!(pid)).toBe(29);
     expect(read(guest, memory, pid)).toContain("Caused by: TypeError: original import");
     const sibling = createWorkerProcessTransport({ pid: 99, job: 99 });
@@ -374,18 +379,51 @@ test("broker admission failures reach a blocked guest through shared storage wit
     expect(guest.spawn_error(pid, 0, 0)).toBe(-12);
     expect(() => readStartDiagnostic(capturedOutcome)).toThrow("collected");
     expect(parent.waitJob(parent.pid, 2)).toMatchObject({ kind: "start-failed", error: "EIO" });
+    // The replacement reuses the collected slot; the page has not received it yet.
+    owner.hold();
     const replacement = parent.spawn(parent.pid, request);
     expect(() =>
       claimOutcome(capturedOutcome, { kind: "start-failed", code: 5 }, undefined, "stale secret"),
     ).toThrow("collected");
     expect(read(guest, memory, replacement)).toBe("");
+    owner.deliver();
+    await owner.settle();
     claimOutcome(parent.signals.outcome, { kind: "exited", code: 0 });
     expect(guest.spawn_error(0, 0, 0)).toBe(-71);
   } finally {
-    await broker.dispose();
-    descriptors.dispose();
+    // Every step runs; the owner's diagnostic throw must not skip the broker or descriptors.
+    await teardown([() => owner.dispose(), () => broker.dispose(), () => descriptors.dispose()]);
   }
 });
+
+test("teardown runs every step after one throws, then throws what failed", async () => {
+  const ran: string[] = [];
+  const failure = new Error("owner watchdog: hung");
+  const steps = [
+    () => {
+      ran.push("owner");
+      throw failure;
+    },
+    async () => ran.push("broker"),
+    () => ran.push("descriptors"),
+  ];
+  await expect(teardown(steps)).rejects.toBe(failure);
+  expect(ran).toEqual(["owner", "broker", "descriptors"]);
+});
+
+/** Run every step, then throw what failed. */
+async function teardown(steps: readonly (() => unknown)[]): Promise<void> {
+  const failures: unknown[] = [];
+  for (const step of steps) {
+    try {
+      await step();
+    } catch (error) {
+      failures.push(error);
+    }
+  }
+  if (failures.length === 1) throw failures[0];
+  if (failures.length) throw new AggregateError(failures, "teardown failed");
+}
 
 const testFilesystems: TestVfs[] = [];
 function testFilesystem(): TestVfs {

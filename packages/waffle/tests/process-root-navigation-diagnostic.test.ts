@@ -1,5 +1,6 @@
+import { fileURLToPath } from "node:url";
 import { expect, test } from "bun:test";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import {
@@ -31,6 +32,7 @@ import {
   rootHTML,
   sha256,
 } from "./process-root-navigation-diagnostic.ts";
+import { holdAtCheckpoint, whenStopped } from "./fixtures/navigation-wire-child.ts";
 
 const receipt = { navigationId: "page-1-target", clientPort: 34567, serverPort: 43037 };
 const request = `GET / HTTP/1.1\r\nx-waffle-navigation-id: ${receipt.navigationId}\r\n\r\n`;
@@ -262,7 +264,7 @@ test("source provenance accepts the frozen historical reference and rejects wron
     expect(readFileSync(runner)).toHaveLength(14_361);
     expect(() => assertSourceProvenance(lockfile, runner)).not.toThrow();
     // A live diagnostic run checks the actual root lockfile, which has moved on since approval.
-    const current = new URL("../../../bun.lock", import.meta.url).pathname;
+    const current = fileURLToPath(new URL("../../../bun.lock", import.meta.url));
     expect(() => assertSourceProvenance(current, runner)).toThrow("Lockfile");
     const wrongLockfile = join(root, "bun.lock");
     writeFileSync(wrongLockfile, `${readFileSync(lockfile, "utf8")}\n`);
@@ -283,21 +285,26 @@ function killIfAlive(pid: number): void {
   }
 }
 
+/**
+ * One budget for every wait a collector test makes before its outcome: far above healthy startup
+ * under full-suite load (a 5 s limit failed there), and 20 s below the tests' 60 s cap, so the
+ * caller's finally block always has time to stop and join the owned processes and remove scratch.
+ */
+const budgetMs = 40_000;
+const budget = () => performance.now() + budgetMs;
+
 async function waitForReady(
   path: string,
   child: Bun.Subprocess,
   errors: Promise<string>,
+  until: number,
 ): Promise<void> {
-  // Readiness is the fixture's file or its exit. The cap only catches a hung fixture: it is far
-  // above healthy startup under full-suite load (a 5 s limit failed there) and below the test's
-  // own cap, so the caller's finally block still stops and joins the owned processes.
-  const start = performance.now();
+  // Readiness is the fixture's file or its exit.
   while (!(await Bun.file(path).exists())) {
     if (child.exitCode !== null && !(await Bun.file(path).exists())) {
       throw new Error(`Collector fixture exited before admission: ${await errors}`);
     }
-    if (performance.now() - start > 40_000)
-      throw new Error("Synthetic collector readiness timeout");
+    if (performance.now() > until) throw new Error("Synthetic collector readiness timeout");
     await Bun.sleep(10);
   }
 }
@@ -316,48 +323,141 @@ function recordedCollectionPid(evidence: string): number | undefined {
   return typeof owner.pid === "number" ? owner.pid : undefined;
 }
 
-async function collectorControl(interrupt: boolean, breakSink = false): Promise<void> {
+/** The synthetic collector, whose collection child runs the real preflight. */
+function spawnCollector(
+  scratch: string,
+  evidence: string,
+  env: Record<string, string>,
+): Bun.Subprocess<"ignore", "pipe", "pipe"> {
+  return Bun.spawn(
+    [
+      process.execPath,
+      fileURLToPath(new URL("./fixtures/navigation-wire-child.ts", import.meta.url)),
+      "--collector",
+    ],
+    {
+      env: {
+        ...process.env,
+        TMPDIR: scratch,
+        ROOT_NAVIGATION_EVIDENCE: evidence,
+        ROOT_DIAGNOSTIC_PATH: fileURLToPath(
+          new URL("./process-root-navigation-diagnostic.ts", import.meta.url),
+        ),
+        ...env,
+      },
+      stdin: "ignore",
+      stdout: "pipe",
+      stderr: "pipe",
+      detached: true,
+    },
+  );
+}
+
+interface CollectorControl {
+  readonly interrupt?: boolean;
+  readonly breakSink?: boolean;
+  /**
+   * Hold the collector before it acknowledges until the child reports it has waited this long
+   * without an acknowledgement.
+   */
+  readonly admissionPastMs?: number;
+  /**
+   * Keep the child's output pipes open until the collector reports its drain has been pending
+   * this long.
+   */
+  readonly drainPastMs?: number;
+}
+
+/** Polls until one of `outcomes` holds, and names it. */
+async function firstOutcome<K extends string>(
+  outcomes: Record<K, () => boolean>,
+  until: number,
+): Promise<K> {
+  const names = Object.keys(outcomes) as K[];
+  while (performance.now() <= until) {
+    const name = names.find((candidate) => outcomes[candidate]());
+    if (name) return name;
+    await Bun.sleep(5);
+  }
+  throw new Error(`None of ${names.join(", ")} within the test's budget`);
+}
+
+const recorded = (path: string) => () => existsSync(path);
+
+/** Resolves once the child reports it waited past its cutoff for the acknowledgement. */
+async function admissionOverdue(evidence: string, until: number): Promise<void> {
+  const outcome = await firstOutcome(
+    {
+      overdue: recorded(join(evidence, "admission-overdue.json")),
+      failed: recorded(join(evidence, "preflight-error.json")),
+    },
+    until,
+  );
+  if (outcome === "failed")
+    throw new Error(readFileSync(join(evidence, "preflight-error.json"), "utf8"));
+}
+
+/** Releases the held writer only once the collector's drain has been pending past the cutoff. */
+async function releaseWriterPastDrain(
+  collector: Bun.Subprocess,
+  evidence: string,
+  until: number,
+): Promise<void> {
+  const outcome = await firstOutcome(
+    {
+      exited: () => collector.exitCode !== null || collector.signalCode !== null,
+      overdue: recorded(join(evidence, "drain-overdue.json")),
+    },
+    until,
+  );
+  // A collector that ended early may never have reached the writer; teardown stops its group.
+  if (outcome === "exited") throw new Error("Collector ended before its drain outlived the cutoff");
+  const { pid } = JSON.parse(readFileSync(join(evidence, "writer.json"), "utf8"));
+  killIfAlive(pid);
+}
+
+async function collectorControl({
+  interrupt = false,
+  breakSink = false,
+  admissionPastMs = 0,
+  drainPastMs = 0,
+}: CollectorControl = {}): Promise<void> {
   const root = mkdtempSync(
     join(process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(), "waffle-root-collector-"),
   );
   const evidence = join(root, "evidence");
+  const until = budget();
   let child: Bun.Subprocess<"ignore", "pipe", "pipe"> | undefined;
   let capturedPid: number | undefined;
+  let writer: Promise<void> | undefined;
   try {
     const scratch = join(root, "scratch");
     mkdirSync(evidence);
     mkdirSync(scratch);
     if (breakSink) mkdirSync(join(evidence, "stdout.bin"));
-    child = Bun.spawn(
-      [
-        process.execPath,
-        new URL("./fixtures/navigation-wire-child.ts", import.meta.url).pathname,
-        "--collector",
-      ],
-      {
-        env: {
-          ...process.env,
-          TMPDIR: scratch,
-          ROOT_NAVIGATION_EVIDENCE: evidence,
-          ROOT_DIAGNOSTIC_PATH: new URL("./process-root-navigation-diagnostic.ts", import.meta.url)
-            .pathname,
-          ROOT_COLLECTION_MODE: interrupt ? "wait" : "complete",
-        },
-        stdin: "ignore",
-        stdout: "pipe",
-        stderr: "pipe",
-        detached: true,
-      },
-    );
+    child = spawnCollector(scratch, evidence, {
+      ROOT_COLLECTION_MODE: interrupt ? "wait" : "complete",
+      ROOT_COLLECTION_HOLD_WRITER: drainPastMs > 0 ? "1" : "0",
+      ROOT_DRAIN_OVERDUE_MS: String(drainPastMs),
+      ROOT_COLLECTOR_HOLD: admissionPastMs > 0 ? "1" : "0",
+      ROOT_ADMISSION_OVERDUE_MS: String(admissionPastMs),
+    });
     const output = new Response(child.stdout).text();
     const errors = new Response(child.stderr).text();
+    const collector = child;
+    // Joined from the start: teardown awaits it, so it never rejects unobserved.
+    writer = drainPastMs > 0 ? releaseWriterPastDrain(collector, evidence, until) : undefined;
+    writer?.catch(() => {});
+    if (admissionPastMs > 0)
+      await holdAtCheckpoint(collector.pid, () => admissionOverdue(evidence, until), until);
     if (!breakSink) {
-      await waitForReady(join(evidence, "fixture-ready.json"), child, errors);
+      await waitForReady(join(evidence, "fixture-ready.json"), child, errors, until);
       const owner = JSON.parse(readFileSync(join(evidence, "collector-owner.json"), "utf8"));
       capturedPid = owner.pid;
       if (interrupt) child.kill("SIGTERM");
     }
     const status = await child.exited;
+    await writer;
     const stderr = await errors;
     expect(await output).toBe("");
     if (breakSink) {
@@ -392,6 +492,7 @@ async function collectorControl(interrupt: boolean, breakSink = false): Promise<
       );
   } finally {
     await stopCollector(child, evidence, capturedPid);
+    await writer?.catch(() => {});
     rmSync(root, { recursive: true, force: true });
   }
 }
@@ -418,17 +519,107 @@ async function stopCollector(
 
 test(
   "collector retains exact bytes, primary failure and cleanup across normal completion",
-  () => collectorControl(false),
+  () => collectorControl(),
   60_000,
 );
 test(
   "collector drains owned child cleanup after interruption and retains primary failure",
-  () => collectorControl(true),
+  () => collectorControl({ interrupt: true }),
   60_000,
 );
+test.if(process.platform === "linux")(
+  "collector admission waits out a collector stalled past five seconds before its acknowledgement",
+  // The child confirms it waited past the earlier 5 s admission cutoff.
+  () => collectorControl({ admissionPastMs: 6_000 }),
+  60_000,
+);
+const strace = process.env.ROOT_COLLECTION_STRACE ?? "/usr/bin/strace";
+const hasStrace = process.platform === "linux" && existsSync(strace);
+
+/** Whether `pid` has ended: gone, or a zombie its parent has not reaped yet. */
+function ended(pid: number): boolean {
+  try {
+    const state = readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1]?.[0];
+    return state === "Z" || state === "X";
+  } catch {
+    return true;
+  }
+}
+
+/**
+ * Kills the collector before it acknowledges the probe, with `wrapper` as the collection child's
+ * parent, and reports how the child ended: its lifeline receipt, or killed by its tracer. Either
+ * way the child must end, never wait out the preflight's 30 s cap.
+ */
+async function collectorDies(wrapper: string): Promise<"receipt" | "killed"> {
+  const root = mkdtempSync(
+    join(process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(), "waffle-root-collector-"),
+  );
+  const evidence = join(root, "evidence");
+  const scratch = join(root, "scratch");
+  mkdirSync(evidence);
+  mkdirSync(scratch);
+  const until = budget();
+  const child = spawnCollector(scratch, evidence, {
+    ROOT_COLLECTION_MODE: "complete",
+    ROOT_COLLECTOR_HOLD: "1",
+    // Confirms on the child's first poll that it waits for the acknowledgement.
+    ROOT_ADMISSION_OVERDUE_MS: "1",
+    ROOT_COLLECTION_WRAPPER: wrapper,
+    ROOT_COLLECTION_STRACE: strace,
+  });
+  try {
+    await whenStopped(child.pid, until);
+    await admissionOverdue(evidence, until);
+    const { pid } = JSON.parse(readFileSync(join(evidence, "collection-pid.json"), "utf8"));
+    child.kill("SIGKILL");
+    await child.exited;
+    const start = performance.now();
+    // Below the preflight's own 30 s cap: a child that waits it out fails here.
+    const end = Math.min(start + 20_000, until);
+    while (!ended(pid) && performance.now() < end) await Bun.sleep(20);
+    expect(ended(pid)).toBe(true);
+    const failure = join(evidence, "preflight-error.json");
+    if (!(await Bun.file(failure).exists())) return "killed";
+    expect(JSON.parse(readFileSync(failure, "utf8"))).toEqual({
+      message: "Error: Collector exited before acknowledging",
+    });
+    return "receipt";
+  } finally {
+    await stopCollector(child, evidence, undefined);
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+// The real root child runs under strace, so its parent is the tracer, not the collector.
+test.if(process.platform === "linux")(
+  "collection preflight ends when its collector dies behind a wrapper before acknowledging",
+  async () => expect(await collectorDies("sh")).toBe("receipt"),
+  60_000,
+);
+test.if(hasStrace)(
+  "collection preflight ends through strace's lifeline when its collector dies before acknowledging",
+  async () => expect(await collectorDies("strace-file")).toBe("receipt"),
+  60_000,
+);
+// With the root child's own flags, strace's trace goes to the dead collector's pipe. The tracee
+// then ends by whichever comes first: its lifeline, or strace's --kill-on-exit once its next
+// trace write hits the closed pipe. Both end the root child; nothing is left to collect evidence.
+test.if(hasStrace)(
+  "a root child traced as in production ends when its collector dies before acknowledging",
+  async () => expect(["receipt", "killed"]).toContain(await collectorDies("strace")),
+  60_000,
+);
+
 test(
   "collector rejects an unwritable durable sink before spawning its fixture",
-  () => collectorControl(false, true),
+  () => collectorControl({ breakSink: true }),
+  60_000,
+);
+test.if(process.platform === "linux")(
+  "collector drains output a stalled writer holds open past the child's exit",
+  // The collector confirms its drain outlived the earlier 2 s deadline.
+  () => collectorControl({ drainPastMs: 3_000 }),
   60_000,
 );
 

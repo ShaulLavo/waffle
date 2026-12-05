@@ -1,11 +1,16 @@
+import { commandRootReleased } from "../command-owner.js";
 import { checkGuestImage } from "./guest-admission.js";
 import { filesystemIdentity } from "./descriptor-transport.js";
+import { HeldLanes } from "./held-lanes.js";
+import { MappedDirectories } from "./mapped-directories.js";
+import { initializeBootstrapClaim } from "../../core/control/bootstrap-claim.ts";
 import { WorkerStartError } from "../../proc/start-diagnostic.ts";
 import { requireGroupPlan } from "../../link/issuance.js";
 import { bindGraphicsLaunch } from "../display/launch-retention.js";
 import type { GraphicsGrant } from "../display/protocol.js";
 import { allocateSharedControl } from "../../memory/control.js";
 import {
+  bytes,
   type Headroom,
   type Ticket,
   type ProcessGuestPlan,
@@ -29,6 +34,7 @@ import {
   type ProcessStartState,
 } from "../process-start.js";
 import { createNotificationBridge, type NotificationBridge } from "../notification-relay.js";
+import type { ProcessOwnerChannel } from "./process-owner.js";
 import { type RuntimeHostIdentity } from "../process-context.js";
 import { type MemberLease } from "../../group/state.js";
 import { WorkerExecutableAccess } from "../../proc/worker-access.js";
@@ -54,7 +60,6 @@ import {
 } from "../../proc/types.js";
 import { readOutcome, startStatus, serializeOutcome } from "../../proc/outcome.js";
 import { WorkerProcessBroker } from "../../proc/worker-broker.js";
-import { type ProcessAdmissionEvent } from "../../proc/admission.js";
 import {
   workerProcessDirectoryId,
   workerProcessState,
@@ -67,6 +72,7 @@ import { type TerminalOutputReader } from "../terminal-output.js";
 import type { RuntimeWorkerRequest, RuntimeWorkerMessage } from "../worker.js";
 import { preview1Launch } from "../../programs/preview1.js";
 import type { OperationOwner } from "../operations/owner.js";
+import type { OperationDiagnostics } from "../operations/types.js";
 import type { GuestOperationBinding } from "../operations/protocol.js";
 
 import {
@@ -80,12 +86,15 @@ import type {
   BrowserProcessBrokerOptions,
   MemoryGroupLaunch,
   ProcessController,
+  StagedSuccessor,
   WorkerLaunchOptions,
   WorkerMemoryObservation,
 } from "./contracts.js";
 
 interface RuntimeChild {
   readonly generation: number;
+  /** The launch's executable alias, applied to this image's spawns at page receipt. */
+  readonly executableName?: (name: string) => string;
   operationCapture?: number;
   readonly transport: WorkerProcessTransport;
   readonly launch: ImageLaunch;
@@ -128,11 +137,26 @@ interface RuntimeChild {
   wake?(): void;
   output?: TerminalOutputReader;
   group?: MemberLease;
+  /** The process-owner image key of its owner lane, released after its physical stop. */
+  ownerImage?: number;
   ticket?: Ticket;
 }
 
 /** Page-owned process admission and descriptor transport. Guest adapter policy is injected. */
 const originalGraphicsGrants = new WeakMap<GraphicsGrant, GraphicsGrant>();
+
+/** Bind the graphics launch to the ticket's retained controls; a failure aborts the ticket. */
+function retainGraphicsControls(ticket: Ticket, graphics: GraphicsGrant): void {
+  try {
+    const retention = ticket.retainControlsForGraphics();
+    bindGraphicsLaunch(graphics, retention);
+    const original = originalGraphicsGrants.get(graphics);
+    if (original) bindGraphicsLaunch(original, retention);
+  } catch (error) {
+    ticket.abort();
+    throw error;
+  }
+}
 
 function workerGuestPlan(options: WorkerLaunchOptions): ProcessGuestPlan {
   const memories = moduleMemoryDeclarations(options.request.module);
@@ -166,6 +190,14 @@ export interface ImageControllerBindings {
 
 interface ImageHost {
   suspended(): boolean;
+  /** Register this image with the process owner; undefined when its root has no owner. */
+  processOwnerImage(
+    transport: WorkerProcessTransport,
+    filesystem: FilesystemIdentity,
+  ): { readonly key: number; readonly channel: ProcessOwnerChannel } | undefined;
+  retireProcessOwnerImage(key: number): void;
+  /** A launched image's guest stopped; `unmapped` false for a memory group member. */
+  processOwnerImageStopped(key: number, unmapped: boolean): void;
   launchState(context: ProcessContext): ImageLaunch;
   nativeReturn(pid: number): (() => void) | undefined;
   takeController(pid: number): ImageControllerBindings;
@@ -189,22 +221,27 @@ interface ImageHost {
   watch(): void;
   report(error: unknown): void;
   runtimeMessage(message: WorkerProcessMessage, pid: number): Promise<void>;
-  rejectRuntimeMessage(
-    message: WorkerProcessMessage,
-    pid: number,
-    reason: ProcessAdmissionEvent["reason"],
-  ): void;
+  rejectRuntimeMessage(message: WorkerProcessMessage, pid: number): void;
 }
 
 /** Owns each incarnation from local acquisition through its exact physical stop. */
 export class ProcessImages {
   private readonly children = new Map<number, RuntimeChild>();
   readonly #imageStops = new Map<number, Promise<void>>();
+  #operations?: OperationOwner;
+  #operationsUnavailable = false;
 
   constructor(
     private readonly options: Pick<
       BrowserProcessBrokerOptions,
-      "table" | "filesystem" | "registry" | "reservations" | "memoryGroups" | "notificationWorker"
+      | "table"
+      | "filesystem"
+      | "registry"
+      | "reservations"
+      | "memoryGroups"
+      | "notificationWorker"
+      | "observeOperations"
+      | "processesPrivate"
     >,
     private readonly owners: {
       readonly transport: WorkerProcessBroker;
@@ -219,8 +256,113 @@ export class ProcessImages {
     private readonly host: ImageHost,
   ) {}
 
+  /** Transports `handOut` gave away: a lane attached to one later has left the runtime too. */
+  readonly #handedOut = new WeakSet<WorkerProcessTransport>();
+
+  /** `pid`'s admitted transport, handed out: its lanes, and an exec successor's, stay charged. */
+  handOut(pid: number): WorkerProcessTransport | undefined {
+    const transport = this.owners.transport.get(pid);
+    if (!transport) return undefined;
+    this.#handedOut.add(transport);
+    const lanes = (transport.data as { filesystem?: { pid: number } } | undefined)?.filesystem;
+    if (lanes) this.options.filesystem.exposeProcess?.(lanes.pid);
+    return transport;
+  }
+
+  /** True once `transportFor` handed `transport` out. */
+  handedOut(transport: WorkerProcessTransport): boolean {
+    return this.#handedOut.has(transport);
+  }
+
+  readonly #heldLanes = new HeldLanes(
+    (pid) =>
+      (this.owners.transport.get(pid)?.data as { filesystem?: { pid: number } } | undefined)
+        ?.filesystem?.pid,
+    (identity, unmapped) => this.options.filesystem.releaseLanes?.(identity, unmapped),
+  );
+
+  /** Every Worker that held a process's lanes stopped; see `HeldLanes`. */
+  lanesStopped(pid: number, identity: FilesystemIdentity, unmapped: boolean): void {
+    this.#heldLanes.stopped(pid, identity, unmapped);
+  }
+
+  /**
+   * Undo a refused child's attach. A lane its admitted transport still serves may be handed out
+   * through `transportFor`, so it never joins the spare pool: it returns once that transport goes.
+   */
+  async rollbackSpawn(pid: number, staged: StagedSuccessor): Promise<void> {
+    const served = this.#heldLanes.serves(pid, staged.identity);
+    await staged.rollback(!served);
+    if (served) this.lanesStopped(pid, staged.identity, true);
+  }
+
+  readonly #directories = new MappedDirectories();
+
+  /**
+   * A retired root. A command root's process directory, exec transfer buffer and pipe registry:
+   * `runtime.run` minted them, so they return once the process owner dropped the root, every
+   * image of its tree physically stopped, run-command let go of it, and no embedder code could
+   * have reached them. Until then only weak references wait here, so a proof that never comes
+   * leaves them to receipts.
+   */
+  rootRetired(pid: number, command: boolean, ownerDropped: Promise<boolean>): void {
+    const root = this.owners.rootDirectories.transportFor(pid);
+    if (!root) return;
+    if (!command) {
+      this.#directories.forget(workerProcessDirectoryId(root));
+      return;
+    }
+    const held = Array.from(commandRootBuffers(root), ({ label, buffer }) => ({
+      label,
+      buffer: new WeakRef(buffer),
+    }));
+    const unmapped = this.#directories.unmapped(workerProcessDirectoryId(root));
+    void Promise.all([ownerDropped, unmapped, commandRootReleased(root)]).then(
+      ([dropped, stopped]) => {
+        if (!dropped || !stopped || !this.options.processesPrivate?.()) return;
+        for (const { label, buffer } of held) {
+          const backing = buffer.deref();
+          if (backing) this.options.reservations.release(label, backing);
+        }
+      },
+    );
+  }
+
+  /** Embedder code may reach `root`'s buffers: they keep their charges until their receipts. */
+  exposeCommandRoot(root: WorkerProcessTransport): void {
+    for (const { buffer } of commandRootBuffers(root)) this.options.reservations.expose(buffer);
+  }
+
+  /** `pid`'s admitted transport was replaced or dropped. */
+  transportChanged(pid: number): void {
+    this.#heldLanes.transportChanged(pid);
+  }
+
+  /**
+   * A page-hosted process's filesystem fence. No Worker of this runtime holds its lanes: once
+   * the kernel let go of them, they return. An embedder's lanes are exposed and wait for receipts.
+   */
+  pageFilesystemFence(
+    pid: number,
+    controller: ProcessController | undefined,
+  ): Promise<void> | undefined {
+    const transport = this.owners.transport.get(pid);
+    if (!transport) return;
+    const filesystem = filesystemIdentity(transport);
+    // An adapter acknowledgement covers only its own identity, not another transport.
+    if (controller?.filesystem && filesystem.sections === controller.filesystem.sections) return;
+    const stopped = () => this.lanesStopped(pid, filesystem, true);
+    return this.options.filesystem.quiesce(filesystem).then(stopped);
+  }
+
   has(pid: number): boolean {
     return this.children.has(pid);
+  }
+
+  /** A spawn's executable as the parent image's launch names it. */
+  executableName(parentPid: number, executable: string): string {
+    const name = this.children.get(parentPid)?.executableName;
+    return name ? name(executable) : executable;
   }
 
   get size(): number {
@@ -485,10 +627,38 @@ export class ProcessImages {
       create: this.options.reservations.sizing.groupShape(this.options.memoryGroups?.maximumPages),
     };
   }
+  async prepareOperationDiagnostics(): Promise<void> {
+    try {
+      const { OperationOwner } = await import("../operations/owner.js");
+      this.#operations = new OperationOwner(
+        (length) =>
+          this.options.reservations.buffer("control", {
+            kind: "fixed-buffer",
+            length: bytes(length),
+          }),
+        ({ pid, generation, captureId }) => this.ownsOperation(pid, generation, captureId),
+      );
+    } catch {
+      this.#operationsUnavailable = true;
+    }
+  }
+
+  operationDiagnostics(): OperationDiagnostics {
+    if (!this.options.observeOperations) return { status: "disabled" };
+    try {
+      return (
+        this.#operations?.snapshot() ?? {
+          status: this.#operationsUnavailable ? "unavailable" : "empty",
+        }
+      );
+    } catch {
+      return { status: "unavailable" };
+    }
+  }
+
   launchWorker<T extends RuntimeWorkerRequest>(
     context: ProcessContext,
     options: WorkerLaunchOptions<T>,
-    diagnostics: OperationOwner | undefined,
   ): ProcessHandle {
     const graphicsOwner = options.graphics;
     let graphicsReleased = false;
@@ -533,7 +703,7 @@ export class ProcessImages {
       return this.launchOwnedWorker(
         context,
         { ...options, network, graphics },
-        options[preview1Launch] === true ? diagnostics : undefined,
+        options[preview1Launch] === true ? this.#operations : undefined,
       );
     } catch (error) {
       if (
@@ -604,6 +774,7 @@ export class ProcessImages {
     };
     this.captureImageState(child);
     this.children.set(context.pid, child);
+    this.#directories.mapped(child.identity.directory, child);
     context.registerRevocation(() => {
       this.options.filesystem.revoke(filesystem);
       void child.threads
@@ -667,17 +838,7 @@ export class ProcessImages {
     }
     const state = workerProcessState(transport);
     const ticket = this.options.reservations.admit(this.workerPlan(context, options));
-    if (options.graphics) {
-      try {
-        const retention = ticket.retainControlsForGraphics();
-        bindGraphicsLaunch(options.graphics, retention);
-        const original = originalGraphicsGrants.get(options.graphics);
-        if (original) bindGraphicsLaunch(original, retention);
-      } catch (error) {
-        ticket.abort();
-        throw error;
-      }
-    }
+    if (options.graphics) retainGraphicsControls(ticket, options.graphics);
     let memory: BigInt64Array<SharedArrayBuffer>;
     let claim: Int32Array<SharedArrayBuffer>;
     try {
@@ -685,6 +846,7 @@ export class ProcessImages {
       Atomics.store(memory, 0, -1n);
       // The image's bootstrap claim word; see core/control/bootstrap-claim.
       claim = new Int32Array(allocateSharedControl(4));
+      initializeBootstrapClaim(claim);
     } catch (error) {
       ticket.abort();
       throw error;
@@ -693,7 +855,7 @@ export class ProcessImages {
     // Record cleanup ownership before either connection or Worker construction can throw.
     const launch = this.host.launchState(context);
     const start = launch.pending?.start ?? processStartRecord(context);
-    const workerImage = new WorkerImage(start, memory, claim, context);
+    const workerImage = new WorkerImage(start, memory, claim, context, this.owners.pipes);
     const child: RuntimeChild = {
       generation: context.generation,
       transport,
@@ -719,9 +881,11 @@ export class ProcessImages {
       network: options.network,
       graphics: options.graphics,
       wake: options.wake,
+      ...(options.executableName ? { executableName: options.executableName } : {}),
     };
     this.captureImageState(child);
     this.children.set(context.pid, child);
+    this.#directories.mapped(child.identity.directory, child);
     const operations = this.captureOperations(child, options, diagnostics);
     context.registerRevocation(() => this.disposeNetwork(child));
     let connection: FilesystemConnection | undefined;
@@ -775,8 +939,10 @@ export class ProcessImages {
       connection?.port.close();
       throw error;
     }
+    const processOwner = this.registerOwnerImage(child, transport, filesystem);
     const request = {
       ...options.request,
+      ...(processOwner ? { processOwner } : {}),
       hostIdentity: this.owners.hostIdentity,
       memoryObservation: memory.buffer,
       controlGrant: ticket.control,
@@ -802,10 +968,23 @@ export class ProcessImages {
         child.failed = true;
         this.disposeNotifications(child);
         request.filesystem.port.close();
+        processOwner?.port.close();
         this.disposeNetwork(child);
       },
     });
     return { terminate: () => this.stopWorker(child) };
+  }
+  /** The image's own owner port: closed to new claims once the image is revoked. */
+  private registerOwnerImage(
+    child: RuntimeChild,
+    transport: WorkerProcessTransport,
+    filesystem: FilesystemIdentity,
+  ): ProcessOwnerChannel | undefined {
+    const owner = this.host.processOwnerImage(transport, filesystem);
+    if (!owner) return undefined;
+    child.ownerImage = owner.key;
+    child.context.registerRevocation(() => this.host.retireProcessOwnerImage(owner.key));
+    return owner.channel;
   }
   private childMessage<T extends RuntimeWorkerRequest>(
     child: RuntimeChild,
@@ -883,11 +1062,7 @@ export class ProcessImages {
     if (workerProcessDirectoryId(data.transport) !== workerProcessDirectoryId(child.transport))
       return;
     if (senderRevoked(selected, filesystemRevoked)) {
-      this.host.rejectRuntimeMessage(
-        data,
-        child.context.pid,
-        selected?.kind === "signaled" ? "sender-signaled" : "sender-revoked",
-      );
+      this.host.rejectRuntimeMessage(data, child.context.pid);
       return;
     }
     const message = this.executableMessage(data, options.executableName);
@@ -935,11 +1110,6 @@ export class ProcessImages {
     name?: (executable: string) => string,
   ): WorkerProcessMessage {
     if (!name) return message;
-    if (message.operation === "spawn")
-      return {
-        ...message,
-        request: { ...message.request, executable: name(message.request.executable) },
-      };
     if (message.operation === "exec")
       return {
         ...message,
@@ -1153,6 +1323,10 @@ export class ProcessImages {
         .then((owner) => (owner ? owner.stop() : this.stopUnstartedThread(child)))
         .then(() => {
           child.stopped = true;
+          this.lanesStopped(child.context.pid, child.filesystem, true);
+          this.#directories.stopped(child.identity.directory, child, true);
+          if (child.ownerImage !== undefined)
+            this.host.processOwnerImageStopped(child.ownerImage, true);
           if (this.children.get(child.context.pid) === child)
             this.children.delete(child.context.pid);
           this.host.retireController(child.context.pid, child.controller);
@@ -1176,6 +1350,11 @@ export class ProcessImages {
       if (child.replacementAcknowledged) this.options.filesystem.reap(child.filesystem);
       child.group?.stopped();
       child.workerImage?.retireAllocation();
+      // A group member's stop is no exit proof: its Worker may still map its lanes.
+      this.lanesStopped(child.context.pid, child.filesystem, !child.group);
+      this.#directories.stopped(child.identity.directory, child, !child.group);
+      if (child.ownerImage !== undefined)
+        this.host.processOwnerImageStopped(child.ownerImage, !child.group);
       if (this.children.get(child.context.pid) === child) this.children.delete(child.context.pid);
       // Its accepted bytes stay with the root; its unused credit returns to other writers.
       child.output?.retire();
@@ -1240,4 +1419,14 @@ export class ProcessImages {
       this.host.report(error);
     }
   }
+}
+
+/** A command root's own buffers: its process directory, exec transfer buffer and pipe registry. */
+function* commandRootBuffers(
+  root: WorkerProcessTransport,
+): Iterable<{ readonly label: "control" | "pipe-registry"; readonly buffer: SharedArrayBuffer }> {
+  yield { label: "control", buffer: root.directory };
+  if (root.commandTransfer) yield { label: "control", buffer: root.commandTransfer };
+  const data = root.data as { pipeRegistry?: { buffer: SharedArrayBuffer } } | undefined;
+  if (data?.pipeRegistry) yield { label: "pipe-registry", buffer: data.pipeRegistry.buffer };
 }

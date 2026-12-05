@@ -12,6 +12,14 @@ import {
   type RuntimeReservations,
 } from "../memory/reservations.js";
 import { testReservations } from "./fixtures/shared-memory-platform.js";
+import { CONTROL_GRANT_STATE_BYTES } from "../memory/control.js";
+import {
+  attachOwner,
+  onlyAdoptedRootLane,
+  ownerWorker,
+  spawnableFilesystem,
+  spawnFromRoot,
+} from "./owner-page-helpers.js";
 import { nodeWorkerTransfers } from "./fixtures/node-worker-transfers.js";
 import { expect, test } from "bun:test";
 import { Worker as NodeWorker } from "node:worker_threads";
@@ -122,7 +130,8 @@ async function fixture(
     table,
     registry,
     onError: (error) => errors.push(error),
-    filesystem: {
+    processOwnerWorker: ownerWorker(previousWorker),
+    filesystem: spawnableFilesystem({
       connect(identity) {
         const connection = connectTestVfsIdentity(identity);
         connections.push(connection);
@@ -131,7 +140,7 @@ async function fixture(
       revoke: revokeVfsIdentity,
       reap: reapVfsIdentity,
       quiesce: waitForVfsQuiescence,
-    },
+    }),
     launch: (context) => {
       const gate = launchGate?.();
       return gate ? gate.then(() => launch(context)) : launch(context);
@@ -163,7 +172,6 @@ async function fixture(
     postMessage: (message) => {
       notices.push(message);
     },
-    prepareSpawn: () => ({ data: { filesystem: createTestVfsIdentity(rootFilesystem) } }),
   });
   const dispose = async () => {
     try {
@@ -178,20 +186,13 @@ async function fixture(
   globalThis.Worker = EmbeddingWorker as unknown as typeof Worker;
   try {
     await broker.adoptRuntimeRoot(root, { memory: [], retired: rootRetired });
+    attachOwner(broker, parent);
     const supervisor = await broker.ready();
     let handled = 0;
     const spawn = async () => {
-      const pid = parent.spawn(parent.pid, {
-        executable: "fixture",
-        argv: [],
-        env: {},
-        cwd: "/",
-        job: -1,
-        fds: [],
-      });
+      const pid = await spawnFromRoot(broker, parent);
       for (; handled < notices.length; handled++)
         await broker.runtimeMessage(notices[handled]!, parent.pid);
-      await supervisor.start(pid);
       return pid;
     };
     const pid = await spawn();
@@ -414,9 +415,20 @@ test("bounded declarations run the real guest and keep its reservation until phy
     await f.supervisor.waitForExit(f.root.pid, f.pid);
     expect(reservations.snapshot().reservedBytes).toBe(before);
     stopped.resolve();
-    await until(() => f.broker.workerMemory().length === 0);
+    // The owner Worker reports the image dropped in its own turn, which may come after the
+    // physical stop: wait for both before reading the exact bytes.
+    await until(
+      () => f.broker.workerMemory().length === 0 && onlyAdoptedRootLane(f.broker, f.root.pid),
+    );
+    // The physical stop also returns the process's control grant state and its 16-byte
+    // process-owner lane, which went only to its stopped Workers.
     expect(reservations.snapshot().reservedBytes).toBe(
-      before - 8 * 65_536 - 64 * 1024 * 1024 + reservations.snapshot().debtBytes,
+      before -
+        8 * 65_536 -
+        64 * 1024 * 1024 -
+        CONTROL_GRANT_STATE_BYTES -
+        16 +
+        reservations.snapshot().debtBytes,
     );
     expect(f.errors).toEqual([]);
   } finally {

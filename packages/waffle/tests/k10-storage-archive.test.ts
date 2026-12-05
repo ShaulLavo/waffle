@@ -16,13 +16,18 @@ import {
   type ArchiveMetadata,
 } from "../vfs/archive/format.js";
 import { Sha256Hasher } from "../vfs/diskfs/crc32.js";
+import { CorruptDiskError } from "../vfs/diskfs/format.js";
+import { decodeEpochControl, nextOwnerEpoch } from "../vfs/diskfs/idb-disk.js";
+import { Errno, VfsErrnoError } from "../vfs/errno.js";
 import {
   legacyOpfsDirectoryName,
   rejectLegacyIndexedDbWorkspace,
   rejectLegacyOpfsWorkspace,
   type ProbeDatabaseFactory,
   type ProbeDirectory,
+  type ProbeEntry,
 } from "../vfs/worker/legacy-format.js";
+import { formatErrorResponse } from "../vfs/worker/page-replies.js";
 import { UnsupportedFormatError } from "../vfs/worker/protocol.js";
 import { memoryWorkspaces } from "./fixtures/workspace-memory.js";
 
@@ -41,6 +46,135 @@ function expectUnsupported(error: unknown): void {
   expect(error).toBeInstanceOf(UnsupportedFormatError);
   expect((error as UnsupportedFormatError).code).toBe("UNSUPPORTED_FORMAT");
 }
+
+test("worker replies distinguish unsupported disk formats from corrupt disks", () => {
+  const unsupported = new CorruptDiskError("UNSUPPORTED_FORMAT", "Unsupported diskfs version");
+  expect(formatErrorResponse(1, unsupported)).toEqual({
+    id: 1,
+    ok: false,
+    code: "UNSUPPORTED_FORMAT",
+    message: unsupported.message,
+  });
+
+  const corrupt = new CorruptDiskError("CORRUPT_DISK", "Invalid superblock");
+  expect(formatErrorResponse(2, corrupt)).toEqual({
+    id: 2,
+    ok: false,
+    errno: Errno.EIO,
+    message: corrupt.message,
+  });
+});
+
+function controlReply(record: unknown): ReturnType<typeof formatErrorResponse> {
+  try {
+    decodeEpochControl(record);
+  } catch (error) {
+    return formatErrorResponse(1, error);
+  }
+  throw new Error("control record was accepted");
+}
+
+describe("IndexedDB control schema reaches the page as UNSUPPORTED_FORMAT only when well formed", () => {
+  test.each([
+    ["missing schema", { epoch: 1 }, "Malformed IndexedDB adapter control schema: undefined"],
+    [
+      "non-numeric schema",
+      { schema: "1", epoch: 1 },
+      "Malformed IndexedDB adapter control schema: 1",
+    ],
+    [
+      "fractional schema",
+      { schema: 1.5, epoch: 1 },
+      "Malformed IndexedDB adapter control schema: 1.5",
+    ],
+    [
+      "non-positive schema",
+      { schema: 0, epoch: 1 },
+      "Malformed IndexedDB adapter control schema: 0",
+    ],
+    ["non-object record", 7, "IndexedDB adapter control record is malformed"],
+    ["missing epoch", { schema: 1 }, "Malformed IndexedDB adapter ownership epoch: undefined"],
+    [
+      "future schema without an epoch",
+      { schema: 2 },
+      "Malformed IndexedDB adapter ownership epoch: undefined",
+    ],
+    [
+      "future schema with an infinite epoch",
+      { schema: 2, epoch: Infinity },
+      "Malformed IndexedDB adapter ownership epoch: Infinity",
+    ],
+    [
+      "schema object whose conversion throws",
+      { schema: { toString: 1 }, epoch: 1 },
+      "Malformed IndexedDB adapter control schema: an object",
+    ],
+    [
+      "array holding the record's fields",
+      Object.assign([], { schema: 2, epoch: 1 }),
+      "IndexedDB adapter control record is malformed",
+    ],
+    [
+      "record whose fields are inherited",
+      Object.create({ schema: 2, epoch: 1 }) as object,
+      "IndexedDB adapter control record is malformed",
+    ],
+    [
+      "null-prototype record without an own schema",
+      Object.assign(Object.create(null) as object, { epoch: 1 }),
+      "Malformed IndexedDB adapter control schema: undefined",
+    ],
+    [
+      "epoch object whose conversion throws",
+      { schema: 1, epoch: { toString: 1 } },
+      "Malformed IndexedDB adapter ownership epoch: an object",
+    ],
+  ])("%s is a corrupt disk (EIO)", (_label, record, message) => {
+    expect(controlReply(record)).toEqual({ id: 1, ok: false, errno: Errno.EIO, message });
+  });
+
+  test("a future schema is UNSUPPORTED_FORMAT", () => {
+    expect(controlReply({ schema: 2, epoch: 1 })).toEqual({
+      id: 1,
+      ok: false,
+      code: "UNSUPPORTED_FORMAT",
+      message: "Unknown IndexedDB adapter control schema: 2",
+    });
+  });
+
+  test("only an absent key starts a new volume, and the last safe epoch cannot advance", () => {
+    expect(nextOwnerEpoch(undefined)).toBe(1);
+    expect(nextOwnerEpoch({ value: { schema: 1, epoch: 41 } })).toBe(42);
+    expect(() => nextOwnerEpoch({ value: { schema: 1, epoch: Number.MAX_SAFE_INTEGER } })).toThrow(
+      "IndexedDB adapter ownership epoch is exhausted",
+    );
+  });
+
+  test("a stored undefined control value is a corrupt disk (EIO), never a new volume", () => {
+    expect(controlReply(undefined)).toEqual({
+      id: 1,
+      ok: false,
+      errno: Errno.EIO,
+      message: "IndexedDB adapter control record is malformed",
+    });
+    expect(() => nextOwnerEpoch({ value: undefined })).toThrow(
+      "IndexedDB adapter control record is malformed",
+    );
+  });
+
+  test("an exhausted epoch is a corrupt disk (EIO) even under a future schema", () => {
+    expect(controlReply({ schema: 2, epoch: Number.MAX_SAFE_INTEGER })).toEqual({
+      id: 1,
+      ok: false,
+      errno: Errno.EIO,
+      message: "IndexedDB adapter ownership epoch is exhausted",
+    });
+  });
+
+  test("the current schema decodes", () => {
+    expect(decodeEpochControl({ schema: 1, epoch: 3 })).toEqual({ schema: 1, epoch: 3 });
+  });
+});
 
 /* ---- Read-only fakes of the browser storage the legacy probe inspects. ---- */
 
@@ -69,6 +203,12 @@ class FakeDirectory implements ProbeDirectory {
     const child = this.children.get(name);
     if (child instanceof Uint8Array) return child;
     throw new DOMException(name, child ? "TypeMismatchError" : "NotFoundError");
+  }
+
+  async *entries(): AsyncIterable<readonly [string, ProbeEntry]> {
+    for (const [name, child] of this.children) {
+      yield [name, { kind: child instanceof FakeDirectory ? "directory" : "file" }];
+    }
   }
 
   /** Stable listing of every path and file byte, to prove the probe changed nothing. */
@@ -172,6 +312,165 @@ describe("K10 legacy fs/ storage is refused with UNSUPPORTED_FORMAT, never migra
     const stray = new FakeDirectory();
     stray.directory(legacyOpfsDirectoryName("ws")).directory("data");
     await rejectLegacyOpfsWorkspace("ws", stray);
+  });
+
+  test("an OPFS entry of the wrong kind is an I/O error, never an absent volume", async () => {
+    const expectEio = (error: unknown, message: string) => {
+      expect(error).toBeInstanceOf(VfsErrnoError);
+      expect((error as VfsErrnoError).errno).toBe(Errno.EIO);
+      expect((error as Error).message).toBe(message);
+    };
+    // A volume whose `meta` lease became a directory keeps its extents beside a legacy layout.
+    const root = new FakeDirectory();
+    seedLegacyOpfs(root, "ws");
+    const volume = root.directory("waffle-disks").directory("ws");
+    volume.directory("meta");
+    volume.file("extent-0", "blocks");
+    const before = root.snapshot();
+    const meta = await rejection(rejectLegacyOpfsWorkspace("ws", root));
+    expectEio(meta, 'OPFS entry "meta" is not a file');
+    expect(root.snapshot()).toEqual(before);
+    // The same holds for the directories on the way to it.
+    const disks = new FakeDirectory();
+    seedLegacyOpfs(disks, "ws");
+    disks.file("waffle-disks", "");
+    expectEio(
+      await rejection(rejectLegacyOpfsWorkspace("ws", disks)),
+      'OPFS entry "waffle-disks" is not a directory',
+    );
+  });
+
+  /** A legacy layout beside a diskfs volume directory for "ws" that holds no `meta`. */
+  function metaLessVolume(): { readonly root: FakeDirectory; readonly volume: FakeDirectory } {
+    const root = new FakeDirectory();
+    seedLegacyOpfs(root, "ws");
+    return { root, volume: root.directory("waffle-disks").directory("ws") };
+  }
+
+  function expectMetaLessExtents(error: unknown): void {
+    expect(error).toBeInstanceOf(VfsErrnoError);
+    expect((error as VfsErrnoError).errno).toBe(Errno.EIO);
+    expect((error as Error).message).toBe(
+      'OPFS diskfs volume "ws" has extent files but no "meta" file',
+    );
+  }
+
+  test("diskfs extents without their meta file are an I/O error, never an absent volume", async () => {
+    // Beside a legacy layout the lost lease must not read as a legacy workspace.
+    const { root, volume } = metaLessVolume();
+    volume.file("e0", "blocks");
+    const before = root.snapshot();
+    expectMetaLessExtents(await rejection(rejectLegacyOpfsWorkspace("ws", root)));
+    expect(root.snapshot()).toEqual(before);
+    // Alone, it must not read as a new volume to format beside the extents.
+    const alone = new FakeDirectory();
+    alone.directory("waffle-disks").directory("ws").file("e12", "blocks");
+    expectMetaLessExtents(await rejection(rejectLegacyOpfsWorkspace("ws", alone)));
+    // The largest extent ID diskfs writes counts too.
+    const largest = metaLessVolume();
+    largest.volume.file("e4294967295", "blocks");
+    expectMetaLessExtents(await rejection(rejectLegacyOpfsWorkspace("ws", largest.root)));
+  });
+
+  test("only files named as diskfs extents count as extents", async () => {
+    const ignored: readonly (readonly [string, (volume: FakeDirectory) => void])[] = [
+      ["an empty volume directory", () => {}],
+      ["a non-extent file", (volume) => volume.file("metadata", "")],
+      ["a temporary file", (volume) => volume.file("e0.tmp", "")],
+      ["a directory named as an extent", (volume) => volume.directory("e0")],
+      ["a zero-padded extent ID", (volume) => volume.file("e00", "")],
+      ["an extent ID past 32 bits", (volume) => volume.file("e4294967296", "")],
+    ];
+    const misread: string[] = [];
+    for (const [label, seed] of ignored) {
+      const { root, volume } = metaLessVolume();
+      seed(volume);
+      const error = await rejection(rejectLegacyOpfsWorkspace("ws", root));
+      if (!(error instanceof UnsupportedFormatError)) misread.push(`${label}: ${String(error)}`);
+    }
+    expect(misread).toEqual([]);
+  });
+
+  test("a meta file written while the extents are listed is a volume, never damage", async () => {
+    // Where Web Locks are missing, another opener creates `meta`, then its first extent.
+    const { root, volume } = metaLessVolume();
+    volume.file("e0", "blocks");
+    const listing = volume.entries.bind(volume);
+    volume.entries = async function* () {
+      volume.file("meta", "");
+      yield* listing();
+    };
+    await rejectLegacyOpfsWorkspace("ws", root);
+  });
+
+  test("cancelling the probe while it lists the volume rejects at once", async () => {
+    const { root, volume } = metaLessVolume();
+    const { promise: pulled, resolve: pull } = Promise.withResolvers<"pulled">();
+    volume.entries = () => ({
+      [Symbol.asyncIterator]: () => ({
+        next: () => {
+          pull("pulled");
+          return new Promise<never>(() => {});
+        },
+      }),
+    });
+    const controller = new AbortController();
+    const reason = new Error("mount cancelled");
+    const probe = rejection(rejectLegacyOpfsWorkspace("ws", root, controller.signal));
+    // A probe that settles without reading the listing fails here instead of hanging.
+    expect(await Promise.race([pulled, probe.then(() => "settled")])).toBe("pulled");
+    controller.abort(reason);
+    expect(await probe).toBe(reason);
+  });
+
+  test("a probe cancelled between listing reads starts no further read", async () => {
+    const { root, volume } = metaLessVolume();
+    const controller = new AbortController();
+    const reason = new Error("mount cancelled");
+    // The scan reads the entry's kind after its read resolves and before it asks for the next.
+    const entry: ProbeEntry = {
+      get kind(): ProbeEntry["kind"] {
+        controller.abort(reason);
+        return "file";
+      },
+    };
+    let pulls = 0;
+    // A second read ends the listing, so a scan that ignores the abort settles at once.
+    volume.entries = () => ({
+      [Symbol.asyncIterator]: () => ({
+        next: async () => {
+          pulls++;
+          if (pulls > 1) return { value: undefined, done: true };
+          return { value: ["notes", entry] as const, done: false };
+        },
+      }),
+    });
+    expect(await rejection(rejectLegacyOpfsWorkspace("ws", root, controller.signal))).toBe(reason);
+    expect(pulls).toBe(1);
+  });
+
+  test("a probe cancelled after its meta lookup never starts the listing", async () => {
+    const { root, volume } = metaLessVolume();
+    const controller = new AbortController();
+    const reason = new Error("mount cancelled");
+    // The probe reads the lookup error's name once it has checked the signal, so this cancels
+    // after the check and before the scan begins.
+    class CancellingNotFound extends DOMException {
+      override get name(): string {
+        controller.abort(reason);
+        return "NotFoundError";
+      }
+    }
+    volume.getFileHandle = async () => {
+      throw new CancellingNotFound("meta");
+    };
+    let listings = 0;
+    volume.entries = () => {
+      listings++;
+      return (async function* () {})();
+    };
+    expect(await rejection(rejectLegacyOpfsWorkspace("ws", root, controller.signal))).toBe(reason);
+    expect(listings).toBe(0);
   });
 
   test("a legacy IndexedDB workspace is refused without upgrading or creating databases", async () => {

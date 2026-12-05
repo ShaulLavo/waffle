@@ -17,6 +17,16 @@ await runtime.filesystem.ready();
 such as `VfsError` code `WORKSPACE_BUSY` or `UNSUPPORTED_FORMAT`. `runtime.filesystem.state.status`
 moves through `"opening"`, `"ready"`, `"failed"` and `"disposed"`.
 
+If the kernel worker stops by an uncaught error or a silent `self.close()`, pending and later calls
+reject, the status becomes `"failed"`, and `dispose()` still completes. The page learns of a silent
+exit from a Web Lock the worker holds for its whole life. The watch starts when the worker's answer
+that it holds the lock reaches the page: an answer the worker sent before it stopped still counts,
+so only a worker whose answer never arrives goes undetected, and a script that fails to load still
+reports an error. Other code on the origin can steal that lock, which fails the filesystem the same
+way; it cannot let a second kernel write to the workspace while the first one runs. Code that
+steals the lock can also hide a later silent exit, since the worker reports the theft only while it
+runs; the workspace lease, which the worker holds until it really ends, keeps the data safe.
+
 `flush()` syncs the root. `writeFileDurable()` writes and syncs one file. `runtime.dispose()` stops
 the processes, retires the guest lanes, closes the volumes and releases the lease, so the next
 owner can open the workspace.
@@ -31,7 +41,8 @@ and removal backend.
 | Method                     | What it does                                                                                      |
 | -------------------------- | ------------------------------------------------------------------------------------------------- |
 | `create({ name })`         | Records a new workspace in the catalog.                                                           |
-| `list()`, `inspect(id)`    | Read the catalog only. They open no storage.                                                      |
+| `list()`, `inspect(id)`    | Read the catalog only. With `{ liveness: true }` they also report `openElsewhere`.                |
+| `setMetadata(id, data)`    | Replaces the app's metadata on the catalog row, without opening the workspace.                    |
 | `open(id, options)`        | Takes the exclusive lease and returns a session with a `RootedFilesystem`. Honors `onBusy`.       |
 | `requestTakeover(id)`      | Asks the current holder, over the coordination channel, to flush and release.                     |
 | `remove(id)`               | Takes exclusive authority, marks the volume deleting, removes its data, then updates the catalog. |
@@ -39,9 +50,90 @@ and removal backend.
 | `import(stream, { name })` | Builds a new workspace from a `WAFDA001` archive and adds it to the catalog only once it is done. |
 
 `requestTakeover` resolves `{ status: "released", lastCommit }` when the holder let go, or
-`{ status: "busy", reason }` with `reason` `"unresponsive"` or `"flush-failed"`. It returns with the
+`{ status: "busy", reason }` with `reason` `"unresponsive"`, `"flush-failed"` or `"declined"`. It returns with the
 lease free; call `open` to take it. `remove` needs the optional removal backend and fails with
 `ENOTSUP` without one. An interrupted removal finishes on the next attempt.
+
+A removal can also stop before it finishes, for example when the page closes while `remove` is
+still `queued`. The catalog keeps the removed id hidden from `list()` and `open`, and its
+`listRecords()` read reports it as `pendingRemovals` beside the records. The next `list()` or
+`create()` finishes those removals in the background, without delaying the call, under the same
+exclusive lock `remove` takes. A workspace another owner holds is left alone until a later sweep.
+Once the sweep holds `id`'s lock, the first `remove(id)` returns that removal's result or failure,
+honoring its own `timeoutMs`, and any other caller fails `EBUSY` until it settles. A sweep refused
+the lock leaves `remove(id)` to try the removal itself, unless its `signal` aborted meanwhile.
+
+`remove` and the sweep never delete a volume that a newer Waffle wrote. Under the lock, a browser
+workspace whose IndexedDB control record names a newer schema fails with `UNSUPPORTED_FORMAT`
+before anything changes, and its tombstone stays pending for a build that can read it. The control
+record alone decides: lost superblock slots or a missing root under a newer schema still refuse,
+even though opening that volume reports `CORRUPT_DISK`. A malformed control record counts as damage
+to a version 1 volume, as it does when opening one, so the removal goes ahead.
+
+## Consenting to a takeover
+
+An owner can ask to be consulted before it loses its workspace. Pass `onReleaseRequest` in
+`workspaceOwnership` (for a runtime) or in the `open` options (for a session). When another owner
+calls `requestTakeover`, Waffle calls it while every disk is still open, so the owner can save
+what it needs, for example unsaved drafts, before anything closes. It answers `"release"` to let
+the workspace go or `"decline"` to keep it. A throw, a rejection, or no answer within
+`releaseTimeoutMs` (default 1,000 ms) declines too, and aborts the request's `signal`. A declined
+takeover leaves the owner running and returns `{ status: "busy", reason: "declined" }`; the next
+request asks again. Without a handler, a takeover releases at once. Give `requestTakeover` a
+`timeoutMs` longer than the owner's `releaseTimeoutMs` plus its final flush.
+
+Requests that arrive while the owner is deciding join that decision, so the handler runs once per
+round. A runtime gives up all its workspaces together, so its handler is called once for each
+mounted workspace, in mount order, and one decline keeps them all. From the moment a request
+arrives until the round ends, new mounts fail `EBUSY` without waiting for any workspace; a mount
+already attaching finishes first and is asked about too. `releaseTimeoutMs` covers the whole
+round, and a `"release"` that arrives after it declines. A page
+that only gets the request after that deadline, for example a background tab waking up, declines
+without calling the handler. A runtime whose `ready()` has not resolved is not asked: the takeover
+cancels its startup, commits and releases what it had mounted, and only then fails `ready()`.
+
+```ts
+const runtime = createRuntime({
+  mounts: [{ at: "/", type: "diskfs", workspace: id }],
+  workspaceOwnership: {
+    releaseTimeoutMs: 2_000,
+    onReleaseRequest: async () => ((await saveDraftsToRecovery()) ? "release" : "decline"),
+  },
+});
+```
+
+## Open elsewhere
+
+`list({ liveness: true })` and `inspect(id, { liveness: true })` add `openElsewhere` to each entry:
+whether another owner holds the workspace's lock right now, such as a runtime in another tab or
+this page's own runtime. Sessions and exports the same workspaces API object holds do not count.
+Only an exclusive hold counts: a takeover's shared probe is not an owner. Waffle reads this with
+`navigator.locks.query()`, and in Chromium a query evicts every page of the origin that holds a
+Web Lock from the back/forward cache. That is why a plain `list()` or `inspect()` never touches
+Web Locks, and an empty catalog or a missing id never queries even when asked. A denied query
+fails with `EACCES`, any other failure with `EIO`. The answer is a snapshot for display: the owner
+may let go a moment later, and `open()` with its `EBUSY` decides who owns the workspace.
+
+## App metadata
+
+Each catalog row carries `metadata`, a JSON object the app defines, and `metadataVersion`, which
+starts at 1 and grows with every write. A landing page reads both from `list()` without mounting
+any disk. `create({ name, metadata })` sets the first value and `setMetadata(id, data)` replaces it.
+The last write wins; pass `{ ifVersion }` to write only over the version you read, which otherwise
+fails `ESTALE`. Waffle stores a copy of values JSON carries exactly, read once from plain objects'
+and arrays' own data properties, including JSON parsed in an iframe or worker. `undefined`,
+functions, non-finite numbers, `-0`, sparse arrays, getters, symbol keys, class instances and
+revoked proxies fail `EINVAL`. More than `MAX_WORKSPACE_METADATA_BYTES`
+(4 KiB) of UTF-8 JSON, or nesting deeper than 64 levels, fails `EFBIG`. A write fails `ENOSPC`
+when storage is full and `EIO` on other storage failures. Removing the workspace removes its
+metadata too. A workspace created before metadata existed reads as `{}` at version 1. Archives
+carry the disk, not the catalog row: `import` starts the new workspace at `{}`, so keep any app
+data you need separately.
+
+```ts
+const info = await workspaces.create({ name: "notes", metadata: { title: "Notes" } });
+await workspaces.setMetadata(info.id, { title: "Notes", starred: true }, { ifVersion: 1 });
+```
 
 ## Mounting catalog workspaces
 
@@ -58,6 +150,9 @@ reports that backend once `ready()` resolves. The page starts its OPFS I/O Worke
 catalog is read, so the two load in parallel. It reports that Worker's failure to the kernel, which
 fails startup with `EIO` or ends a running runtime, but only if its disk opened over it. When the
 backend is IndexedDB, the page stops the Worker once the runtime is ready.
+
+`runtime.mounts.list()` returns the kernel's mount table. Once the page detects owner loss or a
+filesystem worker failure, `list()` throws the same error that mount operations reject with.
 
 ```ts
 const { id } = await workspaces.create({ name: "project" });

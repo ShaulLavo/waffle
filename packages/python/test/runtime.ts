@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import assert from "node:assert/strict";
 import { createRuntime } from "@waffle-os/runtime";
 import { serveTestFiles } from "./assets-server.ts";
@@ -6,7 +7,7 @@ import { installNodeWorkers, liveNodeWorkers, stopNodeWorkers } from "./node-wor
 
 // The public Node root locates this package's generated Node worker modules.
 const nodeRoot = new URL(".", import.meta.resolve("@waffle-os/runtime"));
-const server = await serveTestFiles(new URL("..", import.meta.url).pathname);
+const server = await serveTestFiles(fileURLToPath(new URL("..", import.meta.url)));
 installNodeWorkers();
 const runtime = createRuntime({
   workers: { fs: new URL("browser/fs-worker.js", nodeRoot) },

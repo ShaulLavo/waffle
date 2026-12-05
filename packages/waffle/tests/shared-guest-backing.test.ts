@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import { afterEach, expect, test } from "bun:test";
 import { Worker } from "node:worker_threads";
 import {
@@ -79,7 +80,7 @@ function guest(backing: SharedGuestBacking, tid: number): SharedGuestAlias {
 }
 const workerSource = `
 const { parentPort } = require("node:worker_threads");
-const { FilesystemSection } = require(${JSON.stringify(new URL("../core/filesystem-section.ts", import.meta.url).pathname)});
+const { FilesystemSection } = require(${JSON.stringify(fileURLToPath(new URL("../core/filesystem-section.ts", import.meta.url)))});
 let memory;
 let section;
 parentPort.on("message", message => {
@@ -175,9 +176,8 @@ test("L1 native initial 17 grows to 512 under one 32 MiB charge and initial-firs
   ).toMatchObject({ declaredBytes: heapBytes, grownBytes: heapBytes });
   expect(() => initialWorker.running.stopped()).toThrow("physical stop");
   await initial.stop(initialWorker.lifecycle);
-  expect(runtime.snapshot().reservedBytes).toBe(
-    heapBytes + 2 * workerBytes + CONTROL_GRANT_STATE_BYTES,
-  );
+  // Its control grant state went only to the stopped Worker, so the stop returns it too.
+  expect(runtime.snapshot().reservedBytes).toBe(heapBytes + 2 * workerBytes);
   expect(runtime.snapshot().sharedGuests[0]?.aliases.transferred).toBe(2);
   backing.seal(exit);
   await child.stop(childWorker.lifecycle);
@@ -270,7 +270,8 @@ test("L3 kill before transfer cancels reserved admission, never a launched possi
   initial.abortBeforeTransfer();
   await backing.fence({ kind: "no-agent" });
   expect(backing.retire().kind).toBe("awaiting-collection");
-  expect(runtime.snapshot().reservedBytes).toBe(heapBytes + CONTROL_GRANT_STATE_BYTES);
+  // The aborted ticket never posted its control grant state, so its charge returned too.
+  expect(runtime.snapshot().reservedBytes).toBe(heapBytes);
 });
 
 test("L3 uncertain transfer cannot abort, repeated failure retains only one heap holder", async () => {

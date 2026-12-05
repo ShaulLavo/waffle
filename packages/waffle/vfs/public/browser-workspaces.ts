@@ -1,26 +1,43 @@
-import { DiskfsDriver } from "../diskfs/engine.js";
+import type { DiskfsDriver } from "../diskfs/engine.js";
 import {
   WORKSPACE_CATALOG_NAME,
   WORKSPACE_CATALOG_STORE,
+  catalogFailure,
+  isPendingRemoval,
   isVisibleRow,
+  rowInfo,
   type CatalogRow,
 } from "../diskfs/workspace-catalog.js";
-import { workspaceLockName } from "../diskfs/workspace-lock.js";
+import { workspaceDatabaseName } from "../diskfs/workspace-database.js";
+import { heldWorkspaceLocks, workspaceLockName } from "../diskfs/workspace-lock.js";
 import { Errno, VfsErrnoError } from "../errno.js";
-import type {
-  RemoveExtentContext,
-  RemovalSlotStates,
-  TombstoneRemovalBackend,
+import {
+  removalFinished,
+  type RemoveExtentContext,
+  type RemovalSlotStates,
+  type TombstoneRemovalBackend,
 } from "../ownership/removal.js";
 import {
   TakeoverCoordinator,
+  type CoordinationChannel,
   WORKSPACE_TAKEOVER_CHANNEL,
   broadcastCoordination,
+  consentToRelease,
+  releaseTimeout,
 } from "../ownership/takeover.js";
-import { DEFAULT_GUEST_GID, DEFAULT_GUEST_UID } from "../types.js";
-import type { WorkspaceId, WorkspaceInfo, WorkspaceSession, WorkspacesApi } from "./types.js";
+import type {
+  WorkspaceId,
+  WorkspaceInfo,
+  WorkspaceMetadata,
+  WorkspaceReleaseHandler,
+  WorkspaceSession,
+  WorkspacesApi,
+} from "./types.js";
 import {
+  closeAbandonedSession,
   createWorkspacesApi,
+  startOpen,
+  type WorkspaceOpenOptions,
   type VolumeLeaseProvider,
   type WorkspaceCatalogStore,
 } from "./workspaces.js";
@@ -37,8 +54,6 @@ export interface BrowserWorkspacesOptions {
   readonly deleteTimeoutMs?: number;
 }
 
-const diskName = (id: WorkspaceId): string => `waffle-diskfs-${id}`;
-
 function settle<T>(request: IDBRequest<T>): Promise<T> {
   return new Promise((resolve, reject) => {
     request.onsuccess = () => resolve(request.result);
@@ -46,7 +61,8 @@ function settle<T>(request: IDBRequest<T>): Promise<T> {
   });
 }
 
-function openCatalogDatabase(): Promise<IDBDatabase> {
+/** Async, so an `indexedDB.open` that throws synchronously rejects like any other failure. */
+async function openCatalogDatabase(): Promise<IDBDatabase> {
   const request = indexedDB.open(WORKSPACE_CATALOG_NAME, 1);
   request.onupgradeneeded = () => request.result.createObjectStore(WORKSPACE_CATALOG_STORE);
   return settle(request);
@@ -101,18 +117,26 @@ async function retention(): Promise<WorkspaceInfo["retention"]> {
   return persisted ? "persistent" : "best-effort";
 }
 
-/** Take the workspace's exclusive Web Lock without waiting; the IndexedDB disk uses the same name. */
-function tryLockWorkspace(id: WorkspaceId): Promise<() => Promise<void>> {
+/**
+ * Take the workspace's exclusive Web Lock, failing EBUSY at once unless `wait`; the IndexedDB disk
+ * uses the same name. `onLocked` runs inside the lock's callback, before the caller can do
+ * anything under it.
+ */
+function lockWorkspace(
+  id: WorkspaceId,
+  options: { readonly wait: boolean; readonly onLocked?: () => void },
+): Promise<() => Promise<void>> {
   const acquired = Promise.withResolvers<() => Promise<void>>();
   const released = Promise.withResolvers<void>();
   const done = navigator.locks.request(
     workspaceLockName(id),
-    { mode: "exclusive", ifAvailable: true },
+    { mode: "exclusive", ifAvailable: !options.wait },
     (lock) => {
       if (!lock) {
         acquired.reject(new VfsErrnoError(Errno.EBUSY, `Workspace ${id} is open`));
         return;
       }
+      options.onLocked?.();
       acquired.resolve(() => {
         released.resolve();
         return done.then(() => undefined);
@@ -135,29 +159,55 @@ function probeWorkspaceFree(id: WorkspaceId): Promise<void> {
   );
 }
 
-async function openDriver(
+/** Whether `row`'s removal published DELETED in both slots, so its database is gone. */
+const rowRemovalFinished = (row: CatalogRow): boolean =>
+  row.slots !== undefined && removalFinished(row.slots);
+
+/**
+ * Fail UNSUPPORTED_FORMAT, before any slot is published, for a volume on a newer control schema,
+ * leaving the row and its tombstone for a build that can read it. Once both slots read DELETED
+ * the database is gone, so there is nothing left to read.
+ */
+async function refuseNewerVolume(id: WorkspaceId, row: CatalogRow): Promise<void> {
+  if (rowRemovalFinished(row)) return;
+  const { refuseNewerSchemaRemoval } = await import("./browser-workspace-disk.js");
+  await refuseNewerSchemaRemoval(workspaceDatabaseName(id));
+}
+
+/** `row`'s workspace after `change`, for a published row; anything else fails ENOENT. */
+function changedInfo(
   id: WorkspaceId,
-  options: { readonly create: boolean; readonly readOnly: boolean; readonly wait: boolean },
-): Promise<DiskfsDriver> {
-  const { IndexedDbExtentDisk } = await import("../diskfs/idb-disk.js");
-  const disk = await IndexedDbExtentDisk.open({
-    workspaceId: id,
-    create: options.create,
-    readOnly: options.readOnly,
-    onBusy: options.wait ? "wait" : "error",
+  row: CatalogRow | undefined,
+  change: (info: WorkspaceInfo) => WorkspaceInfo,
+): WorkspaceInfo {
+  if (!isVisibleRow(row)) throw new VfsErrnoError(Errno.ENOENT, `Workspace ${id} not found`);
+  return change(rowInfo(row));
+}
+
+/** Read, change and write one row in a single transaction; a failed change writes nothing. */
+function updateRow(
+  db: IDBDatabase,
+  id: WorkspaceId,
+  change: (info: WorkspaceInfo) => WorkspaceInfo,
+): Promise<WorkspaceInfo> {
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(WORKSPACE_CATALOG_STORE, "readwrite", { durability: "strict" });
+    const store = tx.objectStore(WORKSPACE_CATALOG_STORE);
+    const read = store.get(id) as IDBRequest<CatalogRow | undefined>;
+    let next: WorkspaceInfo | undefined;
+    let failure: unknown;
+    read.onsuccess = () => {
+      try {
+        next = changedInfo(id, read.result, change);
+        store.put({ ...read.result!, info: next }, id);
+      } catch (error) {
+        failure = error;
+        tx.abort();
+      }
+    };
+    tx.oncomplete = () => resolve(next!);
+    tx.onabort = () => reject(failure ?? tx.error ?? "Catalog write aborted");
   });
-  try {
-    return await DiskfsDriver.open(disk, {
-      volumeId: id,
-      readOnly: options.readOnly,
-      formatIfEmpty: options.create,
-      uid: DEFAULT_GUEST_UID,
-      gid: DEFAULT_GUEST_GID,
-    });
-  } catch (error) {
-    await disk.close();
-    throw error;
-  }
 }
 
 /** IndexedDB catalog: `list()` and `inspect()` read only these rows, never a disk or a lock. */
@@ -166,42 +216,75 @@ function createCatalog(deleteTimeoutMs: number): WorkspaceCatalogStore & {
   put(row: CatalogRow): Promise<void>;
 } {
   let database: Promise<IDBDatabase> | undefined;
+  const connect = (): Promise<IDBDatabase> =>
+    (database ??= openCatalogDatabase().catch((error: unknown) => {
+      database = undefined;
+      throw error;
+    }));
   const transact = async <T>(
     mode: IDBTransactionMode,
     body: (store: IDBObjectStore) => IDBRequest<T>,
   ): Promise<T> => {
-    database ??= openCatalogDatabase().catch((error: unknown) => {
-      database = undefined;
-      throw error;
-    });
-    const db = await database;
-    return new Promise((resolve, reject) => {
-      const tx = db.transaction(WORKSPACE_CATALOG_STORE, mode, { durability: "strict" });
-      const request = body(tx.objectStore(WORKSPACE_CATALOG_STORE));
-      tx.oncomplete = () => resolve(request.result);
-      tx.onabort = () => reject(tx.error ?? new VfsErrnoError(Errno.EIO, "Catalog write aborted"));
-    });
+    // One errno boundary for the connection and the transaction alike.
+    try {
+      const db = await connect();
+      return await new Promise<T>((resolve, reject) => {
+        const tx = db.transaction(WORKSPACE_CATALOG_STORE, mode, { durability: "strict" });
+        const request = body(tx.objectStore(WORKSPACE_CATALOG_STORE));
+        tx.oncomplete = () => resolve(request.result);
+        tx.onabort = () => reject(tx.error ?? "Catalog write aborted");
+      });
+    } catch (error) {
+      throw catalogFailure(error);
+    }
   };
   const get = (id: WorkspaceId): Promise<CatalogRow | undefined> =>
     transact("readonly", (store) => store.get(id) as IDBRequest<CatalogRow | undefined>);
   const put = async (row: CatalogRow): Promise<void> => {
     await transact("readwrite", (store) => store.put(row, row.info.id));
   };
+  /**
+   * Delete a draft's storage, then its row, under the workspace lock and from a row read there,
+   * so a removal sweep finishing the same draft can never write the row back once it is gone. A
+   * volume on a newer control schema fails UNSUPPORTED_FORMAT first, keeping its storage and row.
+   */
   const deleteDraftRecord = async (id: WorkspaceId): Promise<void> => {
-    await transact("readwrite", (store) => store.delete(id));
-    await deleteDatabaseBounded(diskName(id), deleteTimeoutMs);
+    const release = await lockWorkspace(id, { wait: true });
+    try {
+      const row = await get(id);
+      if (!row) return;
+      await refuseNewerVolume(id, row);
+      if (!rowRemovalFinished(row)) {
+        await deleteDatabaseBounded(workspaceDatabaseName(id), deleteTimeoutMs);
+      }
+      await transact("readwrite", (store) => store.delete(id));
+    } finally {
+      await release();
+    }
   };
-  const issue = async (workspaceName: string, state: CatalogRow["state"]) => {
+  const issue = async (
+    workspaceName: string,
+    state: CatalogRow["state"],
+    metadata: WorkspaceMetadata,
+  ) => {
     const info: WorkspaceInfo = {
       id: crypto.randomUUID(),
       name: workspaceName,
       backend: "indexeddb",
       format: "waffle-diskfs-v1",
       retention: await retention(),
+      metadata,
+      metadataVersion: 1,
     };
     await put({ info, state: "draft" });
     try {
-      await (await openDriver(info.id, { create: true, readOnly: false, wait: false })).release();
+      const { openWorkspaceDisk } = await import("./browser-workspace-disk.js");
+      const driver = await openWorkspaceDisk(info.id, {
+        create: true,
+        readOnly: false,
+        wait: false,
+      });
+      await driver.release();
     } catch (error) {
       await deleteDraftRecord(info.id).catch(() => undefined);
       throw error;
@@ -213,39 +296,84 @@ function createCatalog(deleteTimeoutMs: number): WorkspaceCatalogStore & {
     get,
     put,
     deleteDraftRecord,
-    createRecord: (workspaceName) => issue(workspaceName, "active"),
-    createDraftRecord: (workspaceName) => issue(workspaceName, "draft"),
+    createRecord: (workspaceName, metadata) => issue(workspaceName, "active", metadata),
+    createDraftRecord: (workspaceName) => issue(workspaceName, "draft", {}),
+    async updateRecord(id, change) {
+      try {
+        return await updateRow(await connect(), id, change);
+      } catch (error) {
+        throw catalogFailure(error);
+      }
+    },
     async listRecords() {
       const rows = await transact(
         "readonly",
         (store) => store.getAll() as IDBRequest<CatalogRow[]>,
       );
-      return rows.filter(isVisibleRow).map((row) => row.info);
+      return {
+        records: rows.filter(isVisibleRow).map(rowInfo),
+        pendingRemovals: rows.filter(isPendingRemoval).map((row) => row.info.id),
+      };
     },
     async getRecord(id) {
       const row = await get(id);
-      return isVisibleRow(row) ? row.info : undefined;
+      return isVisibleRow(row) ? rowInfo(row) : undefined;
     },
     publishImportedRecord: (info) => put({ info, state: "active" }),
   };
 }
 
+/** The session's release handler and its checked timeout, resolved once when it opens. */
+interface SessionRelease {
+  readonly handler: WorkspaceReleaseHandler | undefined;
+  readonly timeoutMs: number;
+}
+
 /**
- * Answer takeover requests for an open session by closing it and reporting the commit its
- * release left durable. A release that left none declines the takeover. The channel stays open
- * until every joined request's reply is posted on it.
+ * Answer takeover requests for an open session: ask its release handler first, one round at a time, while the session
+ * is still open, then close it and report the commit its release left durable. A declined
+ * request keeps the session open; it and a release that left no commit reply busy. The channel
+ * stays open until every joined request's reply is posted on it.
  */
 function serveTakeover(
   name: string,
   session: WorkspaceSession,
   driver: DiskfsDriver,
+  release: SessionRelease,
 ): WorkspaceSession {
   const channel = broadcastCoordination(name);
   if (!channel) return session;
+  try {
+    return serveOnChannel(channel, session, driver, release);
+  } catch (error) {
+    // Setup failed after the channel opened; the caller closes the session.
+    channel.close();
+    throw error;
+  }
+}
+
+function serveOnChannel(
+  channel: CoordinationChannel,
+  session: WorkspaceSession,
+  driver: DiskfsDriver,
+  release: SessionRelease,
+): WorkspaceSession {
   const coordinator = new TakeoverCoordinator(channel);
+  const { handler, timeoutMs } = release;
   let closing: Promise<void> | undefined;
   let closed = false;
   let retiring: Promise<void> | undefined;
+  let consenting: Promise<void> | undefined;
+  // Concurrent requests join the round in flight. A declined round is forgotten so a later
+  // request asks again; a released one stays settled while the session closes.
+  const consent = (): Promise<void> => {
+    if (!handler || closing) return Promise.resolve();
+    consenting ??= consentToRelease(handler, session.volume, timeoutMs).catch((error: unknown) => {
+      consenting = undefined;
+      throw error;
+    });
+    return consenting;
+  };
   const closeSession = (): Promise<void> =>
     (closing ??= session.close().finally(() => {
       closed = true;
@@ -262,6 +390,7 @@ function serveTakeover(
     ownerId: crypto.randomUUID(),
     ownsVolume: (volume) => volume === session.volume && !closed,
     drainAndRelease: async () => {
+      await consent();
       void retireChannel();
       await closeSession();
       const receipt = driver.releaseReceipt;
@@ -291,8 +420,14 @@ export function createBrowserWorkspacesApi(options: BrowserWorkspacesOptions = {
   const leased = new Map<WorkspaceId, DiskfsDriver>();
 
   const leaseProvider: VolumeLeaseProvider = {
-    async acquire(id, { tryOnly, readOnly }) {
-      const driver = await openDriver(id, { create: false, readOnly, wait: !tryOnly });
+    async acquire(id, { tryOnly, readOnly, signal }) {
+      const { openWorkspaceDisk } = await import("./browser-workspace-disk.js");
+      const driver = await openWorkspaceDisk(id, {
+        create: false,
+        readOnly,
+        wait: !tryOnly,
+        ...(signal ? { signal } : {}),
+      });
       leased.set(id, driver);
       return {
         volumeId: id,
@@ -307,8 +442,8 @@ export function createBrowserWorkspacesApi(options: BrowserWorkspacesOptions = {
   };
 
   const removalBackend: TombstoneRemovalBackend = {
-    async openExclusiveExisting(id) {
-      const release = await tryLockWorkspace(id);
+    async openExclusiveExisting(id, onLocked) {
+      const release = await lockWorkspace(id, { wait: false, ...(onLocked ? { onLocked } : {}) });
       const row = await catalog.get(id).catch(async (error: unknown) => {
         await release();
         throw error;
@@ -317,18 +452,24 @@ export function createBrowserWorkspacesApi(options: BrowserWorkspacesOptions = {
         await release();
         throw new VfsErrnoError(Errno.ENOENT, `Workspace ${id} not found`);
       }
+      await refuseNewerVolume(id, row).catch(async (error: unknown) => {
+        await release();
+        throw error;
+      });
       let slots = row.slots ?? (["active", "active"] as const);
       return {
         volumeId: id,
         readLifecycleSlots: async () => slots,
         async publishLifecycleSlot(slot, state) {
           const next: RemovalSlotStates = slot === 0 ? [state, slots[1]] : [slots[0], state];
-          await catalog.put({ info: row.info, state: row.state, slots: next });
+          // A tombstone keeps the id, never the app's metadata.
+          const info = { ...row.info, metadata: {} };
+          await catalog.put({ info, state: row.state, slots: next });
           slots = next;
         },
         listExtentIds: async () => [0],
         removeExtent: (_extentId, context) =>
-          deleteDatabase(diskName(id), {
+          deleteDatabase(workspaceDatabaseName(id), {
             ...(context?.onBlocked ? { onBlocked: context.onBlocked } : {}),
             timeoutMs: context?.timeoutMs ?? deleteTimeoutMs,
           }),
@@ -338,35 +479,70 @@ export function createBrowserWorkspacesApi(options: BrowserWorkspacesOptions = {
   };
 
   const coordinationChannel = broadcastCoordination(channelName);
+  /** Held by some owner, minus the leases this API object holds itself. */
+  const heldElsewhere = async (): Promise<ReadonlySet<WorkspaceId>> => {
+    const held = await heldWorkspaceLocks();
+    return new Set(Array.from(held).filter((id) => !leased.has(id)));
+  };
+
+  /** Open through the core API and answer takeover requests; `settleOpen` owns settlement. */
+  const openServed = async (
+    id: WorkspaceId,
+    options: WorkspaceOpenOptions,
+  ): Promise<WorkspaceSession> => {
+    // Takeover settings are read and checked before the open holds anything.
+    const release = { handler: options.onReleaseRequest, timeoutMs: releaseTimeout(options) };
+    const session = await api.open(id, options);
+    try {
+      // The session holds the workspace's exclusive lease, so the leased driver is its own.
+      return serveTakeover(channelName, session, leased.get(id)!, release);
+    } catch (error) {
+      closeAbandonedSession(session);
+      throw error;
+    }
+  };
+
   const api = createWorkspacesApi({
     catalog,
     leaseProvider,
     removalBackend,
+    heldElsewhere,
     ...(coordinationChannel
       ? { takeover: { channel: coordinationChannel, probeFree: probeWorkspaceFree } }
       : {}),
   });
   return {
     ...api,
-    open: async (id, openOptions) => {
-      const session = await api.open(id, openOptions);
-      // The session holds the workspace's exclusive lease, so the leased driver is its own.
-      return serveTakeover(channelName, session, leased.get(id)!);
-    },
+    open: (id, openOptions) => startOpen(openOptions, (options) => openServed(id, options)),
   };
 }
 
 let defaultApi: WorkspacesApi | undefined;
+
+/**
+ * Call `use` on the page's API, built on first use. A failure to build it (a `BroadcastChannel`
+ * the page cannot construct, say) rejects the returned promise rather than throwing.
+ */
 const browserApi = (): WorkspacesApi => (defaultApi ??= createBrowserWorkspacesApi());
+
+function withBrowserApi<T>(use: (api: WorkspacesApi) => Promise<T>): Promise<T> {
+  try {
+    return use(browserApi());
+  } catch (error) {
+    return Promise.reject(error as Error);
+  }
+}
 
 /** The page's workspaces. Nothing touches IndexedDB, locks or channels until the first call. */
 export const workspaces: WorkspacesApi = {
-  create: (options) => browserApi().create(options),
-  list: () => browserApi().list(),
-  inspect: (id) => browserApi().inspect(id),
-  open: (id, options) => browserApi().open(id, options),
-  requestTakeover: (id, options) => browserApi().requestTakeover(id, options),
-  remove: (id, options) => browserApi().remove(id, options),
+  create: (options) => withBrowserApi((api) => api.create(options)),
+  list: (options) => withBrowserApi((api) => api.list(options)),
+  inspect: (id, options) => withBrowserApi((api) => api.inspect(id, options)),
+  setMetadata: (id, metadata, options) =>
+    withBrowserApi((api) => api.setMetadata(id, metadata, options)),
+  open: (id, options) => withBrowserApi((api) => api.open(id, options)),
+  requestTakeover: (id, options) => withBrowserApi((api) => api.requestTakeover(id, options)),
+  remove: (id, options) => withBrowserApi((api) => api.remove(id, options)),
   export: (id, options) => browserApi().export(id, options),
-  import: (source, options) => browserApi().import(source, options),
+  import: (source, options) => withBrowserApi((api) => api.import(source, options)),
 };

@@ -365,7 +365,7 @@ row(
 
 row(
   "g1.ws.carrier-loss",
-  "abrupt client loss: target torn down, admission released, no graceful close",
+  "abrupt client loss (TCP closed, no close frame): target torn down, admission released, logged as carrier-loss",
   async (context) => {
     const destination = await target(silent);
     const server = await launch({ destinations: [destination.destination(HOST)] });
@@ -373,11 +373,13 @@ row(
     context.carrier(stream.carrier);
     await destination.waitAccepted(1);
     await server.until((value) => value.activeStreams === 1, 5000, "stream admitted");
+    // Destroys the TCP socket without a WebSocket close frame.
     stream.terminate();
     await expectClean(server, [destination]);
     await server.untilLog((logs) => logs.some((entry) => entry.event === "close"));
-    const close = server.logs.find((entry) => entry.event === "close");
-    expect(close && "reason" in close && close.reason).not.toBe("fin");
+    expect(server.logs.filter((entry) => entry.event === "close")).toEqual([
+      expect.objectContaining({ reason: "carrier-loss", carrier: "websocket" }),
+    ]);
     await server.stop();
   },
 );
@@ -499,9 +501,18 @@ row(
     const threshold = Math.ceil(window / 4);
     const step = 65536;
     let sent = 0;
+    let released = 0;
     const send = async (bytes: number) => {
       await stream.write(payload(seed, bytes, sent));
       sent += bytes;
+    };
+    const release = async (bytes: number) => {
+      // A write can hold credit after the target has read some of it. Limit each read
+      // to the payload actually left at this target, independent of the relay's ledger.
+      const unread = Math.min(bytes, sent - released);
+      if (unread === 0) return;
+      await hold.release(unread);
+      released += unread;
     };
     // The relay's upload state once nothing is in flight: bytes queued for the target, credit it
     // has handed over (all of it received here), and consumed bytes it still withholds.
@@ -527,7 +538,7 @@ row(
     while (stream.sendCredit > 0 || sent - state.credited !== window) {
       const bytes = Math.min(stream.sendCredit, step);
       if (bytes > 0) await send(bytes);
-      else await hold.release(1);
+      else await release(1);
       state = await settle();
     }
     // 2. The target drains the queue and frees room, so each small message the client sends next
@@ -535,14 +546,14 @@ row(
     // credit climbs in 8 KiB steps and must be handed over as soon as it reaches the quarter
     // window, never held past it.
     while (state.queued > 0) {
-      await hold.release(window);
+      await release(window);
       state = await settle();
     }
     const before = stream.creditFrames.length;
     const small = 8192;
     while (stream.creditFrames.length === before) {
       expect(state.pending).toBeLessThan(threshold);
-      if (state.queued > 0) await hold.release(window);
+      if (state.queued > 0) await release(window);
       else await send(small);
       state = await settle();
     }
@@ -558,7 +569,7 @@ row(
     const margin = 16384;
     while (state.queued === 0 || state.pending + state.queued >= threshold - margin) {
       if (state.queued === 0) await send(Math.min(stream.sendCredit, small));
-      else await hold.release(4096);
+      else await release(4096);
       state = await settle();
     }
     const atFin = { ...state, frames: stream.creditFrames.length };

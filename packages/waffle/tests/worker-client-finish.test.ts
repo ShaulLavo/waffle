@@ -1,6 +1,11 @@
 import { expect, spyOn, test } from "bun:test";
 import { DescriptorTable } from "../core/descriptors.js";
-import { collectDirectoryProcess, confirmDirectoryProcess } from "../proc/directory.js";
+import {
+  collectDirectoryProcess,
+  confirmDirectoryProcess,
+  reserveDirectoryProcess,
+} from "../proc/directory.js";
+import { ProcessIdentityAllocator } from "../proc/identity.js";
 import { captureNativeReturn } from "../proc/observation.js";
 import { claimOutcome, OutcomeCell, readOutcome } from "../proc/outcome.js";
 import { ProcessErrno, ProcessError } from "../proc/types.js";
@@ -25,40 +30,37 @@ const codec = {
 
 /**
  * A parent with room for exactly one child row, so a successor must reuse that slot. The child
- * gets its own client; its native return is captured up front, as a broker does at attach.
+ * joins the parent's job and gets its own client; its native return is captured up front, as
+ * the process owner does when it reserves a child.
  */
 function childClient(
   postMessage: (message: WorkerProcessMessage) => void = () => {},
   revokeProcess?: WorkerProcessClientOptions["revokeProcess"],
 ) {
   const descriptors = new DescriptorTable();
-  let spawned: WorkerProcessTransport | undefined;
-  const parent = new WorkerProcessClient({
-    transport: createWorkerProcessTransport({ capacity: 2 }),
-    descriptors,
-    codec,
-    postMessage(message) {
-      if (message.operation === "spawn") spawned = message.transport;
-    },
+  const root = createWorkerProcessTransport({ capacity: 2 });
+  const parent = workerProcessState(root);
+  const identities = new ProcessIdentityAllocator(root.identity);
+  const spawn = (): WorkerProcessTransport => ({
+    ...reserveDirectoryProcess(
+      root,
+      identities.pid(),
+      parent.pid,
+      parent.job,
+      parent.pid,
+      parent.jobSlot,
+    ),
+    generation: 1,
+    identity: root.identity,
+    bindings: [],
+    resources: [],
+    cwd: "/",
   });
-  const spawn = (): WorkerProcessTransport => {
-    spawned = undefined;
-    parent.spawn(parent.pid, {
-      executable: "fixture",
-      argv: [],
-      env: {},
-      cwd: "/",
-      job: parent.job,
-      fds: [],
-    });
-    if (!spawned) throw new Error("missing child transport");
-    return spawned;
-  };
   const transport = spawn();
   const nativeReturn = captureNativeReturn(transport);
   const client = new WorkerProcessClient({
     transport,
-    descriptors: new DescriptorTable(),
+    descriptors,
     codec,
     postMessage,
     revokeProcess,
@@ -104,7 +106,9 @@ function atSelectedCheck(pid: number, at: number, onSelected: () => void) {
   return { restore: () => spy.mockRestore(), ran: () => ran };
 }
 
-type ExitNotice = Extract<WorkerProcessMessage, { targets: number[] }> & { operation: "exit" };
+type ExitNotice = Extract<WorkerProcessMessage, { targets: number[] }> & {
+  operation: "exit";
+};
 function exits(messages: readonly WorkerProcessMessage[]): ExitNotice[] {
   return messages.filter((message): message is ExitNotice => message.operation === "exit");
 }
@@ -118,7 +122,11 @@ test("finish selects the exit and reports it once", () => {
       code: 23,
       status: 23,
     });
-    expect(readOutcome(f.state.signals.outcome)).toEqual({ kind: "exited", code: 23, status: 23 });
+    expect(readOutcome(f.state.signals.outcome)).toEqual({
+      kind: "exited",
+      code: 23,
+      status: 23,
+    });
     expect(exits(messages)).toHaveLength(1);
   } finally {
     f.descriptors.dispose();
@@ -253,7 +261,11 @@ test("finish rethrows a completion callback failure even with a collection errno
   try {
     expect(() => f.client.finish({ kind: "exited", code: 1 })).toThrow(failure);
     // The incarnation is still live, so this was never a collection.
-    expect(readOutcome(f.state.signals.outcome)).toEqual({ kind: "exited", code: 1, status: 1 });
+    expect(readOutcome(f.state.signals.outcome)).toEqual({
+      kind: "exited",
+      code: 1,
+      status: 1,
+    });
   } finally {
     f.descriptors.dispose();
   }
@@ -317,7 +329,10 @@ test("a call that starts after the incarnation was collected stays an error", ()
 
 test("a revocation hook that recycles the slot and reassigns the transport cannot redirect the exit notice", () => {
   const messages: WorkerProcessMessage[] = [];
-  const holder: { f?: ReturnType<typeof childClient>; successor?: WorkerProcessTransport } = {};
+  const holder: {
+    f?: ReturnType<typeof childClient>;
+    successor?: WorkerProcessTransport;
+  } = {};
   const f = childClient(
     (message) => messages.push(message),
     () => {

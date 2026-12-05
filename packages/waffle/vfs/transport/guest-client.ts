@@ -1,4 +1,9 @@
-import { atomicsWaitAsync, atomicsWaitAsyncFor } from "../../proc/intrinsics/host.js";
+import {
+  atomicsWaitAsync,
+  atomicsWaitAsyncFor,
+  closePort,
+  postPortMessage,
+} from "../../proc/intrinsics/host.js";
 import { concatBytes, encodeBytePath } from "../bytes.js";
 import { Errno, VfsErrnoError, type ErrnoCode } from "../errno.js";
 import type { BytePath, CallerContext, DirectoryEntry, EntryVersion, PathStat } from "../types.js";
@@ -212,7 +217,7 @@ export class VfsGuestClient {
 
   close(): void {
     this.statCache.clear();
-    this.port.close();
+    closePort(this.port);
   }
 
   // ---- Synchronous Worker-Thread Entrypoints (real Atomics.wait) ----
@@ -385,23 +390,6 @@ export class VfsGuestClient {
 
   async closeFd(fd: number): Promise<void> {
     this.unwrapSimple(await this.runSimpleAsync(VfsOpcode.CLOSE, 0, BigInt(fd), 0n, 0n, EMPTY));
-  }
-
-  /** Async `EXPORT_FD`: a transfer token that holds its own reference to `fd`'s open description. */
-  async exportFd(fd: number): Promise<bigint> {
-    const res = await this.runSimpleAsync(VfsOpcode.EXPORT_FD, 0, BigInt(fd), 0n, 0n, EMPTY);
-    return this.unwrapSimple(res).res;
-  }
-
-  async discardFd(transferId: bigint): Promise<void> {
-    this.unwrapSimple(
-      await this.runSimpleAsync(VfsOpcode.DISCARD_FD, 0, transferId, 0n, 0n, EMPTY),
-    );
-  }
-
-  async importFd(transferId: bigint): Promise<number> {
-    const res = await this.runSimpleAsync(VfsOpcode.IMPORT_FD, 0, transferId, 0n, 0n, EMPTY);
-    return Number(this.unwrapSimple(res).res);
   }
 
   async appendFd(fd: number, data: Uint8Array): Promise<AppendResult> {
@@ -1258,11 +1246,8 @@ export class VfsGuestClient {
       DoorbellState.IDLE,
       DoorbellState.SCHEDULED,
     );
-    if (prev === DoorbellState.IDLE) {
-      if (Atomics.notify(this.view.ctrl, WORD_DOORBELL_STATE, 1) === 0) {
-        this.port.postMessage(0);
-      }
-    }
+    if (prev !== DoorbellState.IDLE) return;
+    if (Atomics.notify(this.view.ctrl, WORD_DOORBELL_STATE, 1) === 0) postPortMessage(this.port, 0);
   }
 
   private waitForNonActiveSync(): number {

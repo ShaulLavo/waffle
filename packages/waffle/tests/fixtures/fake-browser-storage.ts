@@ -1,7 +1,7 @@
 /**
  * In-realm stand-ins for the browser storage a workspace needs: IndexedDB (transactions run one
- * at a time and roll back on abort), Web Locks (with `ifAvailable` and abortable waits) and
- * BroadcastChannel. `installFakeBrowserStorage` replaces the globals until `restore`.
+ * at a time and roll back on abort) and Web Locks (with `ifAvailable` and abortable waits).
+ * The fixture records native BroadcastChannel subscriptions and closes any left at teardown.
  */
 type Key = number | string | readonly Key[];
 interface Entry {
@@ -64,7 +64,9 @@ class FakeStore {
   get(key: Key): FakeRequest {
     return this.tx.request(() => structuredClone(this.data.get(JSON.stringify(key))?.value));
   }
-  getAll(range?: FakeKeyRange): FakeRequest {
+  getAll(query?: Key | FakeKeyRange): FakeRequest {
+    const range =
+      query === undefined || query instanceof FakeKeyRange ? query : new FakeKeyRange(query, query);
     return this.tx.request(() => this.matching(range).map((entry) => structuredClone(entry.value)));
   }
   getAllKeys(range?: FakeKeyRange): FakeRequest {
@@ -217,7 +219,15 @@ export class FakeIndexedDb {
 
 export class FakeLocks {
   readonly requested: string[] = [];
+  /** Names of queued exclusive requests their signal abandoned before they were granted. */
+  readonly abandoned: string[] = [];
+  private readonly queueWatchers = new Map<string, (() => void)[]>();
+  /** How many times `query()` ran. */
+  queries = 0;
   private readonly queues = new Map<string, (() => void)[]>();
+  /** Shared holders per lock name, while their callbacks run. */
+  private readonly shared = new Map<string, number>();
+  private readonly onFree = new Map<string, (() => void)[]>();
   request(
     name: string,
     options: {
@@ -230,9 +240,12 @@ export class FakeLocks {
     this.requested.push(name);
     const waiters = this.queues.get(name);
     if (options.mode === "shared" && options.ifAvailable) {
-      return Promise.resolve().then(() => callback(waiters ? null : { name }));
+      if (waiters) return Promise.resolve().then(() => callback(null));
+      return this.holdShared(name, callback);
     }
-    if (waiters && options.ifAvailable) return Promise.resolve().then(() => callback(null));
+    if ((waiters || this.shared.has(name)) && options.ifAvailable) {
+      return Promise.resolve().then(() => callback(null));
+    }
     if (options.signal?.aborted) return Promise.reject(options.signal.reason);
     return new Promise((resolve, reject) => {
       const grant = (): void => {
@@ -246,12 +259,17 @@ export class FakeLocks {
       const abandon = (): void => {
         const queue = this.queues.get(name) ?? [];
         const index = queue.indexOf(grant);
-        if (index >= 0) queue.splice(index, 1);
+        if (index >= 0) {
+          queue.splice(index, 1);
+          this.abandoned.push(name);
+        }
         reject(options.signal?.reason);
       };
       if (waiters) {
         options.signal?.addEventListener("abort", abandon, { once: true });
         waiters.push(grant);
+        for (const notify of this.queueWatchers.get(name) ?? []) notify();
+        this.queueWatchers.delete(name);
         return;
       }
       this.queues.set(name, []);
@@ -261,48 +279,96 @@ export class FakeLocks {
   held(name: string): boolean {
     return this.queues.has(name);
   }
+  /** Requests waiting behind the holder of `name`. */
+  waiting(name: string): number {
+    return this.queues.get(name)?.length ?? 0;
+  }
+  /** Resolves once nobody holds `name`, exclusively or shared: at once when it is free. */
+  whenFree(name: string): Promise<void> {
+    if (!this.queues.has(name) && !this.shared.has(name)) return Promise.resolve();
+    const { promise, resolve } = Promise.withResolvers<void>();
+    this.onFree.set(name, (this.onFree.get(name) ?? []).concat(resolve));
+    return promise;
+  }
+  /** Resolves once an exclusive request for `name` waits in its queue behind the holder. */
+  whenQueued(name: string): Promise<void> {
+    if (this.queues.get(name)?.length) return Promise.resolve();
+    const queued = Promise.withResolvers<void>();
+    this.queueWatchers.set(name, (this.queueWatchers.get(name) ?? []).concat(queued.resolve));
+    return queued.promise;
+  }
+  /** Like `LockManager.query`: each held lock with its mode. */
+  async query(): Promise<{
+    readonly held: readonly { readonly name: string; readonly mode: LockMode }[];
+  }> {
+    this.queries += 1;
+    const held = (mode: LockMode) => (name: string) => ({ name, mode });
+    return {
+      held: Array.from(this.queues.keys(), held("exclusive")).concat(
+        Array.from(this.shared.keys(), held("shared")),
+      ),
+    };
+  }
+  private holdShared(
+    name: string,
+    callback: (lock: { readonly name: string }) => unknown,
+  ): Promise<unknown> {
+    this.shared.set(name, (this.shared.get(name) ?? 0) + 1);
+    return Promise.resolve()
+      .then(() => callback({ name }))
+      .finally(() => {
+        const left = (this.shared.get(name) ?? 1) - 1;
+        if (left > 0) this.shared.set(name, left);
+        else this.shared.delete(name);
+        this.notifyIfFree(name);
+      });
+  }
   private release(name: string): void {
     const next = this.queues.get(name)?.shift();
     if (next) return next();
     this.queues.delete(name);
+    this.notifyIfFree(name);
+  }
+  private notifyIfFree(name: string): void {
+    if (this.queues.has(name) || this.shared.has(name)) return;
+    this.onFree.get(name)?.forEach((notify) => notify());
+    this.onFree.delete(name);
   }
 }
 
-const channels = new Map<string, Set<FakeBroadcastChannel>>();
-
-class FakeBroadcastChannel {
-  private readonly listeners = new Set<(event: { readonly data: unknown }) => void>();
-  constructor(readonly name: string) {
-    const peers = channels.get(name) ?? new Set();
+function observeChannels() {
+  const channels = new Map<string, Set<BroadcastChannel>>();
+  const prototype = BroadcastChannel.prototype;
+  const { addEventListener, close } = prototype;
+  const ownAdd = Object.getOwnPropertyDescriptor(prototype, "addEventListener");
+  prototype.addEventListener = function (
+    this: BroadcastChannel,
+    type: string,
+    listener: EventListenerOrEventListenerObject,
+    options?: boolean | AddEventListenerOptions,
+  ) {
+    addEventListener.call(this, type, listener, options);
+    if (type !== "message") return;
+    const peers = channels.get(this.name) ?? new Set();
     peers.add(this);
-    channels.set(name, peers);
-  }
-  /** Like a browser's, a closed channel refuses to post. */
-  postMessage(data: unknown): void {
-    if (!channels.get(this.name)?.has(this)) {
-      throw new DOMException("BroadcastChannel is closed", "InvalidStateError");
-    }
-    const peers = Array.from(channels.get(this.name) ?? []).filter((peer) => peer !== this);
-    setTimeout(() => {
-      for (const peer of peers) peer.deliver(structuredClone(data));
-    }, 0);
-  }
-  addEventListener(_type: string, listener: (event: { readonly data: unknown }) => void): void {
-    this.listeners.add(listener);
-  }
-  removeEventListener(_type: string, listener: (event: { readonly data: unknown }) => void): void {
-    this.listeners.delete(listener);
-  }
-  close(): void {
+    channels.set(this.name, peers);
+  };
+  prototype.close = function (this: BroadcastChannel) {
+    close.call(this);
     channels.get(this.name)?.delete(this);
-  }
-  private deliver(data: unknown): void {
-    if (!channels.get(this.name)?.has(this)) return;
-    for (const listener of this.listeners) listener({ data });
-  }
+  };
+  return {
+    channels,
+    restore() {
+      if (ownAdd) Object.defineProperty(prototype, "addEventListener", ownAdd);
+      else Reflect.deleteProperty(prototype, "addEventListener");
+      prototype.close = close;
+      for (const peers of channels.values()) for (const peer of peers) close.call(peer);
+    },
+  };
 }
 
-const globals = ["indexedDB", "IDBKeyRange", "BroadcastChannel", "navigator"] as const;
+const globals = ["indexedDB", "IDBKeyRange", "navigator"] as const;
 
 function install(name: string, value: unknown): void {
   Object.defineProperty(globalThis, name, { value, configurable: true, writable: true });
@@ -311,7 +377,7 @@ function install(name: string, value: unknown): void {
 export interface FakeBrowserStorage {
   readonly idb: FakeIndexedDb;
   readonly locks: FakeLocks;
-  /** Open BroadcastChannels by name. */
+  /** Open BroadcastChannels with a message subscription, by name. */
   readonly channels: ReadonlyMap<string, ReadonlySet<unknown>>;
   setPersisted(persisted: boolean | undefined): void;
   restore(): void;
@@ -323,10 +389,9 @@ export function installFakeBrowserStorage(): FakeBrowserStorage {
   );
   const idb = new FakeIndexedDb();
   const locks = new FakeLocks();
-  channels.clear();
+  const { channels, restore: restoreChannels } = observeChannels();
   install("indexedDB", idb);
   install("IDBKeyRange", FakeKeyRange);
-  install("BroadcastChannel", FakeBroadcastChannel);
   const setPersisted = (persisted: boolean | undefined): void => {
     const storage = persisted === undefined ? undefined : { persisted: async () => persisted };
     install("navigator", { locks, storage });
@@ -338,6 +403,7 @@ export function installFakeBrowserStorage(): FakeBrowserStorage {
     channels,
     setPersisted,
     restore() {
+      restoreChannels();
       for (const [name, descriptor] of saved) {
         if (descriptor) Object.defineProperty(globalThis, name, descriptor);
         else Reflect.deleteProperty(globalThis, name);

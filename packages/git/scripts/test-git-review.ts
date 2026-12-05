@@ -14,7 +14,6 @@ import {
   mixedConflictExpected,
   indexOnlyStash,
   indexOnlyStashExpected,
-  indexOnlyStashNativeExpected,
   refusedCreateKeepsRefs,
   refusedCreateKeepsRefsExpected,
   switchPrefersBranch,
@@ -70,12 +69,7 @@ function check(
 
 for (const engine of ["native Git", "backend"]) {
   check(engine, "mixed conflict keeps clean merged entries", mixedConflict, mixedConflictExpected);
-  check(
-    engine,
-    "stash restores an index-only addition",
-    indexOnlyStash,
-    engine === "native Git" ? indexOnlyStashNativeExpected : indexOnlyStashExpected,
-  );
+  check(engine, "stash restores an index-only addition", indexOnlyStash, indexOnlyStashExpected);
   check(engine, "switch binds a branch over a same-named tag", switchPrefersBranch, switchPrefersBranchExpected);
   check(engine, "refused switch -c writes no branch", refusedCreateKeepsRefs, refusedCreateKeepsRefsExpected);
 }

@@ -1,3 +1,4 @@
+import { MessageChannelConstructor } from "../../proc/intrinsics/host.js";
 import { Errno, VfsErrnoError, type ErrnoCode } from "../errno.js";
 import type {
   MountManager,
@@ -18,6 +19,8 @@ import type {
   VolumeId,
 } from "../types.js";
 import {
+  REPLY_SEND_FAILED,
+  ReplySendError,
   UnsupportedFormatError,
   type AdmittedGuestLane,
   type Entry,
@@ -26,16 +29,29 @@ import {
   type KernelWorkerInitConfig,
   type KernelWorkerInitResult,
   type KernelWorkerNotification,
+  KERNEL_EXITED,
+  type KernelExitLockMessage,
   type KernelWorkerRequest,
   type KernelWorkerResponse,
-  type MountTableResult,
   type RemoteObjectRef,
   type RemoteValue,
 } from "./protocol.js";
 
+type MountMutation = DistributiveOmit<
+  Extract<KernelWorkerRequest, { type: "mountAdd" | "mountBind" | "mountRemove" }>,
+  "id"
+>;
+
 interface PendingRequest {
   readonly resolve: (value: unknown) => void;
   readonly reject: (err: Error) => void;
+  readonly onPart: ((value: unknown) => void) | undefined;
+}
+
+class MountTableChangedError extends Error {
+  constructor(readonly original: Error) {
+    super(original.message);
+  }
 }
 
 /**
@@ -43,7 +59,6 @@ interface PendingRequest {
  */
 export class VfsWorkerHostClient {
   private readonly worker: Worker;
-  private readonly ownsWorker: boolean;
   private readonly pending = new Map<number, PendingRequest>();
   private readonly watchListeners = new Map<number, (event: HostWatchNotification) => void>();
   /** Page proxies of kernel objects, mapped back to their kernel handle. */
@@ -51,13 +66,22 @@ export class VfsWorkerHostClient {
   private nextId = 1;
   private disposed = false;
   private fatal: Error | undefined;
+  /** The Worker is lost: not even its shutdown can be asked for. */
+  private lost = false;
+  /** Fenced by its owner: only the shutdown request still reaches a Worker that may be live. */
+  private fenced = false;
   private mountTable: readonly MountInfo[] = [];
+  /** The Worker's exit lock this page watches, and the withdrawal of its wait. */
+  private exitWatch: { readonly name: string; readonly withdraw: AbortController } | undefined;
   /** Called once when the kernel Worker is lost; the client is already fenced by then. */
   onFatal: ((error: Error) => void) | undefined;
+  /** Answers the kernel's release requests: `"release"` or `"decline"` for `workspace`. */
+  onReleaseRequest:
+    | ((workspace: string, expiresAt: number) => Promise<"release" | "decline">)
+    | undefined;
 
-  private constructor(worker: Worker, ownsWorker: boolean) {
+  private constructor(worker: Worker) {
     this.worker = worker;
-    this.ownsWorker = ownsWorker;
     this.worker.onmessage = (event: MessageEvent) => {
       const data = event.data as KernelWorkerResponse | KernelWorkerNotification;
       if (typeof data === "object" && data !== null && "type" in data) {
@@ -67,12 +91,17 @@ export class VfsWorkerHostClient {
       const msg = data;
       const entry = this.pending.get(msg.id);
       if (!entry) return;
+      if (msg.ok && msg.more) {
+        entry.onPart?.(msg.result);
+        return;
+      }
       this.pending.delete(msg.id);
       if (msg.ok) {
         entry.resolve(msg.result);
         return;
       }
-      entry.reject(decodeWorkerError(msg));
+      const error = decodeWorkerError(msg);
+      entry.reject(msg.mountTableChanged ? new MountTableChangedError(error) : error);
     };
     this.worker.onerror = (event: ErrorEvent) => {
       this.fail(new VfsOwnerLostError(event.message || "VFS Kernel Worker crashed"));
@@ -92,27 +121,111 @@ export class VfsWorkerHostClient {
    * and report the loss once. Idempotent.
    */
   fail(error: Error): void {
-    if (this.fatal) return;
-    this.fatal = error;
-    this.rejectPending(error);
-    const listeners = Array.from(this.watchListeners);
-    this.watchListeners.clear();
-    // A throwing watch callback must not skip the remaining watches or the loss report.
-    for (const [watchId, listener] of listeners) {
-      isolate(() => listener({ type: "watch-event", watchId, kind: "closed", events: [] }));
-    }
-    if (this.ownsWorker) isolate(() => this.worker.terminate());
+    if (this.lost) return;
+    this.lost = true;
+    this.fenced = false;
+    this.stopExitWatch();
+    this.close(error);
     this.onFatal?.(error);
   }
 
+  /**
+   * The owner's fence after a refused startup: reject every pending and later request with
+   * `error` and end every watch, but still admit the shutdown request, since the Worker may live
+   * on. The exit watch stays armed until the owner stops the Worker or disposes it. No loss is
+   * reported. Idempotent.
+   */
+  fence(error: Error): void {
+    if (this.fatal) return;
+    this.fenced = true;
+    this.close(error);
+  }
+
+  private close(error: Error): void {
+    this.fatal ??= error;
+    this.mountTable = [];
+    this.rejectPending(error);
+    const listeners = Array.from(this.watchListeners);
+    this.watchListeners.clear();
+    // A throwing watch callback must not skip the remaining watches or the caller's loss report.
+    for (const [watchId, listener] of listeners) {
+      isolate(() => listener({ type: "watch-event", watchId, kind: "closed", events: [] }));
+    }
+  }
+
   private notify(data: KernelWorkerNotification): void {
+    if (data.type === "exit-lock") {
+      this.armExitWatch(data.name, data.held);
+      return;
+    }
     if (data.type === "owner-lost") {
+      // An earlier client's exit lock on a shared Worker is not this page's loss.
+      if (data.exitLock !== undefined && data.exitLock !== this.exitWatch?.name) return;
       this.fail(new VfsOwnerLostError(data.message));
+      return;
+    }
+    if (data.type === "release-request") {
+      this.answerRelease(data.workspace, data.expiresAt, data.reply);
       return;
     }
     const listener = this.watchListeners.get(data.watchId);
     if (data.kind === "closed") this.watchListeners.delete(data.watchId);
     if (listener) isolate(() => listener(data));
+  }
+
+  /**
+   * Watch for a silent exit (`self.close()` or any stop without an error event, which `onerror`
+   * misses). The Worker holds the exit lock for its life and admits nothing before it, so this
+   * page's request is granted once the Worker is gone. Same-origin code can also steal the lock;
+   * the Worker then reports `owner-lost`, which fails the filesystem: a denial of service it could
+   * cause through any of the origin's locks, which never lets a successor write while this Worker
+   * lives (the workspace lease stays held). Bun has no Web Locks: no watch.
+   *
+   * The watch begins when this page receives the Worker's answer; an answer sent before the
+   * Worker stopped still arms it. A Worker whose answer never arrives (it stopped before taking
+   * the lock, or before posting the answer) goes unreported here; a script that fails to load
+   * still reaches `onerror`. Code that takes the lock and keeps it can also hide a later silent
+   * exit, which the workspace lease keeps from becoming a data race.
+   */
+  private watchExit(): void {
+    const locks = (globalThis as { navigator?: { locks?: LockManager } }).navigator?.locks;
+    if (!locks) return;
+    const name = `waffle-vfs-kernel-exit-${crypto.randomUUID()}`;
+    this.exitWatch = { name, withdraw: new AbortController() };
+    // Sent before `init`; the Worker answers with an `exit-lock` notification naming it.
+    const hold: KernelExitLockMessage = { type: "holdExitLock", name };
+    this.worker.postMessage(hold);
+  }
+
+  /** Wait on the named lock, if it is this page's; a refusal (no Web Locks) leaves `onerror`. */
+  private armExitWatch(name: string, held: boolean): void {
+    const watch = this.exitWatch;
+    const locks = (globalThis as { navigator?: { locks?: LockManager } }).navigator?.locks;
+    if (!held || !locks || watch?.name !== name) return;
+    const exited = () => {
+      // A grant racing a withdrawal is not a loss: the owner already stopped the Worker.
+      if (this.exitWatch === watch) this.fail(new VfsOwnerLostError(KERNEL_EXITED));
+    };
+    void locks.request(name, { signal: watch.withdraw.signal }, exited).catch(() => {});
+  }
+
+  /** Withdraw the page's wait, and let the Worker drop its lock (its owner may keep it running). */
+  stopExitWatch(): void {
+    const watch = this.exitWatch;
+    if (!watch) return;
+    watch.withdraw.abort();
+    this.exitWatch = undefined;
+    const release: KernelExitLockMessage = { type: "releaseExitLock", name: watch.name };
+    isolate(() => this.worker.postMessage(release));
+  }
+
+  private answerRelease(workspace: string, expiresAt: number, reply: MessagePort): void {
+    const answer =
+      this.onReleaseRequest?.(workspace, expiresAt) ?? Promise.resolve("decline" as const);
+    void answer.then((value) => {
+      reply.postMessage(value);
+      reply.close();
+    });
   }
 
   private rejectPending(error: Error): void {
@@ -121,45 +234,65 @@ export class VfsWorkerHostClient {
     for (const entry of entries) entry.reject(error);
   }
 
+  /**
+   * Start the kernel in `options.worker`. The caller created that Worker and terminates it; a
+   * bundler only emits a Worker it can see as `new Worker(new URL(...))` where it is created.
+   * A failed startup withdraws the exit watch, so the caller may keep the Worker and start it
+   * again.
+   */
   static create(
     config: KernelWorkerInitConfig,
-    options: { readonly worker?: Worker; readonly workerUrl?: string } = {},
-  ): {
-    readonly client: VfsWorkerHostClient;
-    readonly ready: Promise<KernelWorkerInitResult["value"]>;
-  } {
-    const ownsWorker = !options.worker;
-    const worker =
-      options.worker ??
-      new Worker(options.workerUrl ?? new URL("./kernel-worker.ts", import.meta.url), {
-        type: "module",
-        name: "waffle-vfs-kernel",
-      });
-    const client = new VfsWorkerHostClient(worker, ownsWorker);
+    options: { readonly worker: Worker },
+  ): StartedKernelClient {
+    return VfsWorkerHostClient.start(config, options.worker, false);
+  }
+
+  /**
+   * `create` for the filesystem facade, which owns the Worker's whole life: a failed startup keeps
+   * the exit watch, since the kernel may still run, and the facade withdraws it once it stopped or
+   * disposed the Worker. No `create` or `open` option reaches this.
+   */
+  static createForOwner(config: KernelWorkerInitConfig, worker: Worker): StartedKernelClient {
+    return VfsWorkerHostClient.start(config, worker, true);
+  }
+
+  private static start(
+    config: KernelWorkerInitConfig,
+    worker: Worker,
+    retainExitWatch: boolean,
+  ): StartedKernelClient {
+    const client = new VfsWorkerHostClient(worker);
+    client.watchExit();
     const transfer: Transferable[] = [];
     for (const m of config.mounts) {
       if (m.opfsPort) transfer.push(m.opfsPort);
-      if (m.opfsLost) transfer.push(m.opfsLost);
+      if (m.opfsControl) transfer.push(m.opfsControl);
     }
-    const ready = client.call({ type: "init", config }, transfer).then(
-      (result) => {
-        const init = result as KernelWorkerInitResult;
-        client.mountTable = init.mounts;
-        return init.value;
-      },
-      (err: unknown) => {
-        if (ownsWorker) worker.terminate();
-        throw err;
-      },
-    );
+    const ready = client
+      .callPaged<KernelWorkerInitResult & { mounts: MountInfo[] }>(
+        { type: "init", config },
+        (init, page) => appendPage(init.mounts, page.mounts),
+        transfer,
+      )
+      .then(
+        (init) => {
+          client.publishMountTable(init.mounts);
+          return init.value;
+        },
+        (err: unknown) => {
+          // A failed startup is not a loss to report; the Worker's owner stops it.
+          if (!retainExitWatch) client.stopExitWatch();
+          throw err;
+        },
+      );
     return { client, ready };
   }
 
   static async open(
     config: KernelWorkerInitConfig,
-    options: { readonly worker?: Worker; readonly workerUrl?: string } = {},
+    options: { readonly worker: Worker },
   ): Promise<VfsWorkerHostClient> {
-    const { client, ready } = VfsWorkerHostClient.create(config, options);
+    const { client, ready } = VfsWorkerHostClient.create(config, { worker: options.worker });
     await ready;
     return client;
   }
@@ -306,11 +439,14 @@ export class VfsWorkerHostClient {
   }
 
   lookup(path: string): Promise<Entry | undefined> {
-    return this.call({ type: "lookup", path }) as Promise<Entry | undefined>;
+    return this.callPaged<Entry | undefined>({ type: "lookup", path }, (entry, page) => {
+      if (entry?.kind !== "dir" || page?.kind !== "dir") return;
+      for (const [name, child] of page.children) entry.children.set(name, child);
+    });
   }
 
   listFiles(path: string): Promise<readonly string[]> {
-    return this.call({ type: "listFiles", path }) as Promise<readonly string[]>;
+    return this.callPaged<string[]>({ type: "listFiles", path }, appendPage);
   }
 
   readlink(path: string): Promise<string> {
@@ -339,29 +475,6 @@ export class VfsWorkerHostClient {
         await this.call({ type: "watchClose", watchId });
       },
     };
-  }
-
-  discardFd(transferId: bigint): Promise<void> {
-    return this.call({ type: "discardFd", transferId }) as Promise<void>;
-  }
-
-  readExportedFd(transferId: bigint, offset: bigint, length: number): Promise<Uint8Array> {
-    return this.call({ type: "readExportedFd", transferId, offset, length }) as Promise<Uint8Array>;
-  }
-
-  writeExportedFd(
-    transferId: bigint,
-    offset: bigint,
-    bytes: Uint8Array,
-    append: boolean,
-  ): Promise<{ readonly written: number; readonly offset: bigint }> {
-    return this.call({
-      type: "writeExportedFd",
-      transferId,
-      offset,
-      bytes,
-      append,
-    }) as Promise<{ readonly written: number; readonly offset: bigint }>;
   }
 
   bindSocketPath(path: string): Promise<number> {
@@ -419,7 +532,7 @@ export class VfsWorkerHostClient {
   }
 
   sync(): Promise<readonly SyncResult[]> {
-    return this.call({ type: "sync" }) as Promise<readonly SyncResult[]>;
+    return this.callPaged<SyncResult[]>({ type: "sync" }, appendPage);
   }
 
   /** Cancel every workspace lock the kernel waits on, so a disposal drain cannot join one. */
@@ -445,9 +558,12 @@ export class VfsWorkerHostClient {
     return this.call({ type: "reconcile", volume, operation }) as Promise<ReconcileResult>;
   }
 
-  /** `MountManager` over the kernel's mount table; `list()` reads the last published table. */
+  /** Page access to the current kernel owner's mount table. */
   readonly mounts: MountManager = {
-    list: () => this.mountTable,
+    list: () => {
+      if (this.fatal) throw this.fatal;
+      return this.mountTable;
+    },
     mount: (spec: MountSpec) => this.mountCall({ type: "mountAdd", spec }),
     bind: (source, at, options) =>
       this.mountCall({
@@ -471,19 +587,40 @@ export class VfsWorkerHostClient {
    */
   createViewPort(grants: RuntimeViewGrants): MessagePort {
     const root = grants.filesystem ? this.handleOf(grants.filesystem.root) : undefined;
-    const channel = new MessageChannel();
+    // The caller's end stays answerable here: the kernel answers once, on its own channel, and
+    // that answer is relayed. A request that fails unanswered is refused on the caller's end.
+    const view = new MessageChannelConstructor();
+    const kernel = new MessageChannelConstructor();
+    let answered = false;
+    const answer = (message: unknown, transfer: Transferable[] = []): void => {
+      if (answered) return;
+      answered = true;
+      kernel.port2.close();
+      view.port1.postMessage(message, transfer);
+      view.port1.close();
+    };
+    kernel.port2.onmessage = (event: MessageEvent) => {
+      const fsPort = (event.data as { readonly fsPort?: MessagePort } | null)?.fsPort;
+      answer(event.data, fsPort ? [fsPort] : []);
+    };
     void this.call(
       {
         type: "viewPort",
-        port: channel.port1,
+        port: kernel.port1,
         writable: grants.filesystem?.writable ?? false,
         terminals: Array.from(grants.terminals ?? [], (t) => ({ id: t.id })),
         surfaces: Array.from(grants.surfaces ?? [], (s) => ({ id: s.id })),
         ...(root !== undefined ? { root } : {}),
       },
-      [channel.port1],
-    ).catch(() => channel.port2.close());
-    return channel.port2;
+      [kernel.port1],
+    ).catch((error: unknown) => {
+      // A lost success reply still means the worker answered on the view channel; a lost
+      // refusal reply means it never did.
+      if (error instanceof ReplySendError && error.succeeded) return;
+      const message = error instanceof Error ? error.message : String(error);
+      answer({ kind: "view-error", message });
+    });
+    return view.port2;
   }
 
   /**
@@ -497,15 +634,42 @@ export class VfsWorkerHostClient {
     try {
       await disposing;
     } finally {
-      if (this.ownsWorker) this.worker.terminate();
+      this.stopExitWatch();
       this.rejectPending(disposedError());
     }
   }
 
-  private async mountCall(body: DistributiveOmit<KernelWorkerRequest, "id">): Promise<MountInfo> {
-    const result = (await this.call(body)) as MountTableResult<MountInfo>;
-    this.mountTable = result.mounts;
-    return result.value;
+  private mountCall(body: Exclude<MountMutation, { type: "mountRemove" }>): Promise<MountInfo>;
+  private mountCall(body: Extract<MountMutation, { type: "mountRemove" }>): Promise<void>;
+  private async mountCall(body: MountMutation): Promise<MountInfo | void> {
+    const mounts = await this.callPaged<MountInfo[]>(body, appendPage).catch(
+      async (error: unknown) => {
+        if (error instanceof MountTableChangedError || error instanceof ReplySendError) {
+          await this.refreshMountTable();
+        }
+        throw error instanceof MountTableChangedError ? error.original : error;
+      },
+    );
+    const value = body.type === "mountRemove" ? undefined : mounts.shift();
+    this.publishMountTable(mounts);
+    return value;
+  }
+
+  private publishMountTable(mounts: readonly MountInfo[]): void {
+    if (this.fatal) throw this.fatal;
+    if (!this.disposed) this.mountTable = mounts;
+  }
+
+  private async refreshMountTable(): Promise<void> {
+    try {
+      const mounts = await this.callPaged<MountInfo[]>({ type: "mountList" }, appendPage);
+      this.publishMountTable(mounts);
+    } catch {
+      if (this.fatal || this.disposed) return;
+      isolate(() =>
+        this.fail(new VfsOwnerLostError("Could not reconcile the filesystem worker mount table")),
+      );
+    }
   }
 
   private handleOf(value: unknown): number {
@@ -611,18 +775,43 @@ export class VfsWorkerHostClient {
     return this.revive(value);
   }
 
+  private async callPaged<T>(
+    body: DistributiveOmit<KernelWorkerRequest, "id">,
+    append: (result: T, page: T) => void,
+    transfer: Transferable[] = [],
+  ): Promise<T> {
+    let result: T | undefined;
+    const last = (await this.call(body, transfer, (value) => {
+      const page = value as T;
+      if (result !== undefined) {
+        append(result, page);
+        return;
+      }
+      result = page;
+    })) as T;
+    if (result === undefined) return last;
+    append(result, last);
+    return result;
+  }
+
   private call(
     body: DistributiveOmit<KernelWorkerRequest, "id">,
     transfer: Transferable[] = [],
+    onPart?: PendingRequest["onPart"],
   ): Promise<unknown> {
-    if (this.fatal) return Promise.reject(this.fatal);
+    if (this.fatal && !(this.fenced && body.type === "dispose")) return Promise.reject(this.fatal);
     if (this.disposed) return Promise.reject(disposedError());
     const id = this.nextId++;
     return new Promise((resolve, reject) => {
-      this.pending.set(id, { resolve, reject });
+      this.pending.set(id, { resolve, reject, onPart });
       this.worker.postMessage({ ...body, id }, transfer);
     });
   }
+}
+
+interface StartedKernelClient {
+  readonly client: VfsWorkerHostClient;
+  readonly ready: Promise<KernelWorkerInitResult["value"]>;
 }
 
 type DistributiveOmit<T, K extends keyof T> = T extends unknown ? Omit<T, K> : never;
@@ -642,8 +831,14 @@ function isolate(callback: () => void): void {
 
 function decodeWorkerError(msg: Extract<KernelWorkerResponse, { readonly ok: false }>): Error {
   if (msg.code === "UNSUPPORTED_FORMAT") return new UnsupportedFormatError(msg.message);
+  if (msg.code === REPLY_SEND_FAILED)
+    return new ReplySendError(msg.message, msg.succeeded === true);
   if (msg.errno !== undefined) return new VfsErrnoError(msg.errno as ErrnoCode, msg.message);
   return new Error(msg.message);
+}
+
+function appendPage<T>(entries: T[], page: readonly T[]): void {
+  for (const entry of page) entries.push(entry);
 }
 
 /** Copy only the options a caller set, so absent keys never cross the Worker boundary. */

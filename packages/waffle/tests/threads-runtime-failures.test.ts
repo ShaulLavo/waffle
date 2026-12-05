@@ -1,8 +1,13 @@
+import { fileURLToPath } from "node:url";
 import { expect, test } from "bun:test";
 
 async function failureCase(selected: string) {
   const child = Bun.spawn(
-    ["bun", new URL("./threads-runtime-failure-control.ts", import.meta.url).pathname, selected],
+    [
+      "bun",
+      fileURLToPath(new URL("./threads-runtime-failure-control.ts", import.meta.url)),
+      selected,
+    ],
     { stdout: "pipe", stderr: "pipe" },
   );
   try {

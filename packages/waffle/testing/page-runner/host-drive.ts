@@ -1,3 +1,4 @@
+import { workspaceDatabaseName } from "../../vfs/diskfs/workspace-database.js";
 import { bindDiagnostics, type Facts, type Purpose } from "./stall-diagnostics.js";
 import type { AssetOwner } from "./asset-owner.js";
 import { bounded, type Driver, type DriverPressControl, type DriverObservation } from "./driver.js";
@@ -446,12 +447,13 @@ try {
   private async allocateDatabase(prefix: string): Promise<string> {
     this.checkBody();
     if (!prefix || prefix.length > 900) throw new Error("Invalid database prefix");
-    const name = `${prefix}-${this.collector.run}`;
+    const workspace = `${prefix}-${this.collector.run}`;
+    const name = workspaceDatabaseName(workspace);
     await this.task(
       (operation) => `h.allocateDatabase(${JSON.stringify(operation)}, ${JSON.stringify(name)});`,
     );
     this.checkBody();
-    return name;
+    return workspace;
   }
   private async task(command: (operation: string) => string, state = this.state): Promise<void> {
     const until = this.operationDeadline();

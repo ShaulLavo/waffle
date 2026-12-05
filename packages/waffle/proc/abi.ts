@@ -39,9 +39,8 @@ import { FilesystemError, type FileSystem } from "../core/filesystem.js";
 import { withFileOffset } from "../core/open-file.js";
 import { PipeController, type PipeEndpoint } from "./pipes.js";
 import { PtyEndpoint, allocatePtyGeometry, validatePtyDimensions } from "./pty.js";
-import { readOutcome } from "./outcome.js";
+import { readOutcome, waitStatus } from "./outcome.js";
 import { WasiExit } from "../core/wasi.js";
-import { waitStatus } from "./wait-status.js";
 import { spawnError, startFailureErrno } from "./start-failure.js";
 import { describeStartError, diagnosticBytes } from "./start-diagnostic.ts";
 import {
@@ -70,6 +69,14 @@ import {
   type ExecRequest,
 } from "./types.js";
 
+/** One outstanding owner spawn. */
+export interface OwnerSpawnTicket {
+  /** The child pid once the owner answered; throws its refusal, or EIO once the owner faulted. */
+  poll(): number | undefined;
+  /** Withdraw a request the owner has not claimed; a claimed one finishes on its own. */
+  cancel(): void;
+}
+
 /** Synchronous control plane. Implementations reserve/retain before returning from spawn;
  * module loading and guest startup happen elsewhere, never on this import's stack. */
 export interface ProcessService {
@@ -77,6 +84,11 @@ export interface ProcessService {
   readonly wake?: Int32Array;
   cwd(pid: number): string;
   spawn(parentPid: number, request: SpawnRequest): number;
+  /**
+   * A spawn served by the process owner: publish the request and return its ticket. The
+   * caller waits on its process wake, so a fatal signal stops the wait at once.
+   */
+  requestSpawn?(parentPid: number, request: SpawnRequest): OwnerSpawnTicket;
   exec?(pid: number, request: ExecRequest): SharedArrayBuffer;
   /** Consume one safely exited child; null means it is still pending. */
   wait(parentPid: number, pid: number): ProcessExit | null;
@@ -255,17 +267,7 @@ export class ProcessABI {
         this.result(() => options.service.accessTake?.(options.pid, request!) ?? -NOSYS),
       access_cancel: (request) =>
         this.result(() => options.service.accessCancel?.(options.pid, request!) ?? -NOSYS),
-      spawn: (ptr, length) =>
-        this.result(() => {
-          this.spawnFailure = "";
-          try {
-            return options.service.spawn(options.pid, this.spawnRequest(ptr!, length!));
-          } catch (error) {
-            const normalized = spawnError(error);
-            this.spawnFailure = describeStartError(error);
-            throw normalized;
-          }
-        }),
+      spawn: (ptr, length) => this.result(() => this.spawn(ptr!, length!)),
       spawn_error: (pid, ptr, capacity) =>
         this.result(() => this.spawnDiagnostic(pid!, ptr!, capacity!)),
       exec: (ptr, length) => this.result(() => this.exec(ptr!, length!)),
@@ -533,6 +535,52 @@ export class ProcessABI {
       this.checkFatal();
       this.spawnFailure = describeStartError(error);
       throw spawnError(error);
+    }
+  }
+  private spawn(ptr: number, length: number): number {
+    this.spawnFailure = "";
+    try {
+      const request = this.spawnRequest(ptr, length);
+      if (!this.options.service.requestSpawn)
+        return this.options.service.spawn(this.options.pid, request);
+      return this.ownerSpawn(request);
+    } catch (error) {
+      // spawnError rethrows an unwind; it reads hostile throws without trapping.
+      const normalized = spawnError(error);
+      this.spawnFailure = describeStartError(error);
+      throw normalized;
+    }
+  }
+  /** The guest has nothing to unwind: a fatal signal withdraws or abandons the request. */
+  private ownerSpawn(request: SpawnRequest): number {
+    const service = this.options.service;
+    const wake = this.options.wake;
+    if (!wake) throw new ProcessError(ProcessErrno.NOTSUP, "owner spawn requires a process wake");
+    const unregister = service.registerRevocation?.(this.options.pid, () => {
+      atomicsAdd(wake, 0, 1);
+      atomicsNotify(wake, 0);
+    });
+    try {
+      const ticket = service.requestSpawn!(this.options.pid, request);
+      try {
+        return this.waitSpawn(ticket, wake);
+      } catch (error) {
+        if (error instanceof ExecutionUnwind) ticket.cancel();
+        throw error;
+      }
+    } finally {
+      unregister?.();
+    }
+  }
+  private waitSpawn(ticket: OwnerSpawnTicket, wake: Int32Array): number {
+    for (;;) {
+      const sequence = controlLoad(wake, 0);
+      this.checkFatal();
+      const result = ticket.poll();
+      if (result !== undefined) return result;
+      assertTerminalWaitAllowed();
+      if (this.options.wait) this.options.wait(Infinity, wake, sequence);
+      else controlWait(wake, 0, sequence);
     }
   }
   private waitExec(completion: SharedArrayBuffer, wake: Int32Array): number {

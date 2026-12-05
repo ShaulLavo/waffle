@@ -18,9 +18,13 @@ import {
   workerProcessState,
   type WorkerProcessTransport,
 } from "../proc/worker-client.js";
+import type { ProcessOwnerChannel } from "../browser/process-broker/process-owner.js";
+import { createOwnerCommits, type OwnerHarness } from "./owner-harness.js";
 const filesystems: MemFS[] = [];
+const owners: OwnerHarness[] = [];
 afterEach(() => {
   for (const fs of filesystems.splice(0)) fs.close();
+  for (const owner of owners.splice(0)) owner.dispose();
 });
 function testFilesystem(): MemFS {
   const fs = new MemFS();
@@ -91,7 +95,11 @@ function guest(instance: WebAssembly.Instance) {
   return { memory, call, view };
 }
 
-async function launch(transport: WorkerProcessTransport, hooks: Partial<WorkerExecutor> = {}) {
+async function launch(
+  transport: WorkerProcessTransport,
+  hooks: Partial<WorkerExecutor> = {},
+  processOwner?: ProcessOwnerChannel,
+) {
   const conn = createFilesystemConnection();
   const messages: RuntimeWorkerMessage[] = [];
   try {
@@ -103,6 +111,7 @@ async function launch(transport: WorkerProcessTransport, hooks: Partial<WorkerEx
         env: {},
         filesystem: conn.client,
         runtimeProcess: standaloneRuntimeProcess(transport),
+        ...(processOwner ? { processOwner } : {}),
       },
       {
         ...preview1Executor,
@@ -123,25 +132,36 @@ async function launch(transport: WorkerProcessTransport, hooks: Partial<WorkerEx
   }
 }
 
+/** A real ProcessABI spawn through the process owner; returns the child's launch transport. */
 async function spawn(fds: { child: number; parent: number }[]) {
-  const parent = createWorkerProcessTransport();
-  const messages = await launch(parent, {
-    instantiated({ process, instance }) {
-      const e = guest(instance);
-      expect([0, 1, 2, 3].map((i) => e.call("inherited", i))).toEqual([0, 1, 2, -44]);
-      const request = new TextEncoder().encode(
-        JSON.stringify({ executable: "/probe", argv: [], env: {}, cwd: "/", job: -1, fds }),
-      );
-      new Uint8Array(e.memory.buffer, 2048, request.length).set(request);
-      if (!process) throw Error("missing ProcessABI");
-      expect(process.imports.spawn!(2048, request.length)).toBeGreaterThan(0);
+  const parent = standaloneRuntimeProcess(createWorkerProcessTransport());
+  // The owner runs on its own thread: the guest's ProcessABI spawn blocks this one.
+  const owner = createOwnerCommits(parent, { thread: true });
+  owners.push(owner);
+  const channel = await owner.ready();
+  let child = 0;
+  await launch(
+    parent,
+    {
+      instantiated({ process, instance }) {
+        const e = guest(instance);
+        expect([0, 1, 2, 3].map((i) => e.call("inherited", i))).toEqual([0, 1, 2, -44]);
+        const request = new TextEncoder().encode(
+          JSON.stringify({ executable: "/probe", argv: [], env: {}, cwd: "/", job: -1, fds }),
+        );
+        new Uint8Array(e.memory.buffer, 2048, request.length).set(request);
+        if (!process) throw Error("missing ProcessABI");
+        child = process.imports.spawn!(2048, request.length);
+        expect(child).toBeGreaterThan(0);
+      },
     },
-  });
-  const message = messages.find((m) => m.type === "runtime-proc" && m.operation === "spawn");
-  if (message?.type !== "runtime-proc" || message.operation !== "spawn")
-    throw Error("no actual ProcessABI child spawn");
-  expect(workerProcessState(message.transport).parentPid).toBe(parent.pid);
-  return message.transport;
+    // The harness channel's port is a real MessagePort.
+    channel(parent) as ProcessOwnerChannel,
+  );
+  await owner.settle();
+  const transport = owner.transport(child);
+  expect(workerProcessState(transport).parentPid).toBe(parent.pid);
+  return transport;
 }
 
 for (let closedMask = 0; closedMask < 8; closedMask++) {

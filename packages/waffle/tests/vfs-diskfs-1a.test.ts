@@ -266,12 +266,16 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
       const chunk = new Uint8Array(chunkSize).fill((i + 11) & 0xff);
       await driver.appendFileStage(stage, chunk);
     }
+    const tail = enc.encode("tail");
+    await driver.appendFileStage(stage, tail);
+    const fullBytes = chunkSize * totalChunks;
     const fingerprint = enc.encode("stage:archive.bin:6MiB");
     const committed = await driver.commitFileStage(stage, 1n, enc.encode("archive.bin"), {
       opId: "op-stage-001",
       fingerprint,
     });
-    expect(committed.inode!.size).toBe(BigInt(chunkSize * totalChunks));
+    expect(committed.inode!.size).toBe(BigInt(fullBytes + tail.byteLength));
+    expect(committed.inode!.blocks).toBe(BigInt((fullBytes + BLOCK_SIZE) / 512));
     expect(committed.receipt.kind).toBe("durable");
 
     // Start an uncommitted FileStage AND an open-unlinked orphan, flush dirty epoch, then simulate crash!
@@ -309,11 +313,21 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
     await recovered.readRange(
       { pid: 1, uid: 0, gid: 0, umask: 0 },
       committed.targetIno,
-      BigInt(chunkSize * totalChunks - BLOCK_SIZE),
+      BigInt(fullBytes - BLOCK_SIZE),
       lastBlock,
     );
     expect(firstBlock[0]).toBe(11);
     expect(lastBlock[0]).toBe((totalChunks - 1 + 11) & 0xff);
+    const recoveredTail = new Uint8Array(tail.byteLength);
+    expect(
+      await recovered.readRange(
+        { pid: 1, uid: 0, gid: 0, umask: 0 },
+        committed.targetIno,
+        BigInt(fullBytes),
+        recoveredTail,
+      ),
+    ).toBe(tail.byteLength);
+    expect(recoveredTail).toEqual(tail);
     // Unlinked orphan inode was reclaimed by crash recovery!
     await expectErrno(
       recovered.getattr({ pid: 1, uid: 0, gid: 0, umask: 0 }, orphanFd.inode),
@@ -629,7 +643,7 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
       expect(storedCrc).toBe(expected4096Crc);
       expect(storedCrc).not.toBe(wrong4092Crc);
 
-      // Newer CRC-valid envelope with unknown lifecycle state (99) MUST throw UNSUPPORTED_FORMAT, never fall back to slot 0!
+      // Newer CRC-valid envelope with unassigned lifecycle state (99) MUST throw CORRUPT_DISK, never fall back to slot 0!
       const badSlot1 = new Uint8Array(encoded);
       const badView = new DataView(badSlot1.buffer);
       badView.setBigUint64(32, 2n, true); // commitSequence = 2 > 1
@@ -640,7 +654,7 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
       try {
         selectSuperblock(encoded, badSlot1);
       } catch (err) {
-        expect((err as CorruptDiskError).code).toBe("UNSUPPORTED_FORMAT");
+        expect((err as CorruptDiskError).code).toBe("CORRUPT_DISK");
       }
 
       // Corrupt nonempty slots with formatIfEmpty: true MUST throw CORRUPT_DISK, never reformat!
@@ -1354,6 +1368,8 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
     ]);
     const attempts = new Map<string, number>();
     let openHandles = 0;
+    let exhaustMetaWindow = false;
+    let closedMetaFile: DOMException | undefined;
     const makeHandle = () => {
       openHandles++;
       return {
@@ -1370,10 +1386,15 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
     const dirMock = {
       getDirectoryHandle: async () => dirMock,
       getFileHandle: async (fileName: string) => ({
+        getFile: async () => {
+          if (fileName === "meta" && closedMetaFile) throw closedMetaFile;
+          return new File([], fileName);
+        },
         createSyncAccessHandle: async () => {
           attempts.set(fileName, (attempts.get(fileName) ?? 0) + 1);
           const nextErr = errorsByFile.get(fileName)?.shift();
           if (nextErr && fileName === "e3") setTimeout(() => (now += 30), 0);
+          if (nextErr && fileName === "meta" && exhaustMetaWindow) now += 3_000;
           if (nextErr) throw nextErr;
           return makeHandle();
         },
@@ -1437,6 +1458,28 @@ describe("Diskfs Storage 1A: format, CoW B+tree, cold paging, FileStage, receipt
 
       await io.handle({ id: 7, incarnation: 2, kind: "close" });
       expect(openHandles).toBe(0);
+
+      exhaustMetaWindow = true;
+      errorsByFile.set("meta", [lockError("InvalidStateError")]);
+      expect((await open(9, 3)).response).toMatchObject({
+        ok: false,
+        code: "EBUSY",
+        message: expect.stringMatching(/retry/i),
+      });
+      closedMetaFile = new DOMException("Handle is closed", "InvalidStateError");
+      errorsByFile.set("meta", [closedMetaFile]);
+      expect((await open(10, 3)).response).toMatchObject({
+        ok: false,
+        code: "EIO",
+        message: "Handle is closed",
+      });
+
+      errorsByFile.set("meta", [new DOMException("Permission denied", "NotAllowedError")]);
+      expect((await open(11, 3)).response).toMatchObject({
+        ok: false,
+        code: "EIO",
+        message: "Permission denied",
+      });
     } finally {
       Object.defineProperty(globalThis, "navigator", { configurable: true, value: origNavigator });
       Object.defineProperty(globalThis, "performance", {

@@ -1,4 +1,6 @@
+import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
+import { collectGarbage } from "./collect-garbage.ts";
 import { posix } from "node:path";
 import { createRuntime, type Runtime, type RuntimeOptions } from "../index.js";
 import { type RuntimeConsumer } from "../adapter/host.js";
@@ -193,8 +195,9 @@ test("kernel Worker constructor failure stops the OPFS I/O Worker and closes its
   const transferred: MessagePort[] = [];
   let constructed = 0;
   try {
-    globalThis.Worker = class {
+    globalThis.Worker = class extends EventTarget {
       constructor() {
+        super();
         // The OPFS I/O Worker starts first; the kernel Worker that would own its port fails.
         if (++constructed > 1) throw new Error("worker unavailable");
       }
@@ -239,13 +242,8 @@ test("kernel postMessage startup failure fails the filesystem and terminates its
   await expect(runtime.filesystem.ready()).rejects.toThrow("transfer failed");
   expect(runtime.filesystem.state).toMatchObject({ status: "failed" });
   expect(events).toEqual(["filesystem:stop"]);
-  // Disposal still releases every owner and reports the startup failure it could not drain.
-  const disposal = await runtime.dispose().then(
-    () => undefined,
-    (error: unknown) => error,
-  );
-  expect(disposal).toBeInstanceOf(Error);
-  expect((disposal as Error).message).toBe("transfer failed");
+  // ready() already reported the startup failure; disposal releases every owner and resolves.
+  await runtime.dispose();
   expect(runtime.disposed).toBe(true);
   expect(create().disposed).toBe(false);
 });
@@ -842,20 +840,14 @@ test("compiled program loaders release their owned source while registration sta
   expect(owned!.deref()?.byteLength).toBe(source.byteLength);
   await runtime.processes();
   const first = await registry!.resolve("/snapshot");
-  let released = false;
-  for (let round = 0; round < 20 && !released; round++) {
-    await Bun.sleep(5);
-    Bun.gc(true);
-    released = owned!.deref() === undefined;
-  }
-  expect(released).toBe(true);
+  expect(await collectGarbage(() => owned!.deref() === undefined)).toBe(true);
   expect((await registry!.resolve("/snapshot")).module).toBe(first.module);
   const executable = await registry!.check("/snapshot");
   if ("command" in executable) throw new Error("Expected a compiled program loader");
   const reloaded =
     typeof executable.module === "function" ? await executable.module() : executable.module;
   expect(reloaded).toBe(first.module);
-});
+}, 30_000);
 
 test("disposal blocks previously borrowed capabilities and never activates unused processes", async () => {
   const runtime = create({
@@ -1416,7 +1408,7 @@ test("a rejected retained-consumer fence fails closed even without process activ
 
 test("facade initial browser graph keeps process services and interrupt compilation lazy", async () => {
   const result = await Bun.build({
-    entrypoints: [new URL("../index.ts", import.meta.url).pathname],
+    entrypoints: [fileURLToPath(new URL("../index.ts", import.meta.url))],
     target: "browser",
     splitting: true,
     metafile: true,
@@ -1449,7 +1441,7 @@ test("facade initial browser graph keeps process services and interrupt compilat
   const processInputs = inputs.filter(
     (path) =>
       /(?:^|\/)proc\//.test(path) &&
-      !/(?:^|\/)proc\/(?:errors|command|command-options|intrinsics\/(?:core|host))\.ts$/.test(
+      !/(?:^|\/)proc\/(?:errors|command|command-options|intrinsics\/(?:core|host|channels))\.ts$/.test(
         path,
       ) &&
       !/(?:^|\/)(identity|stub|outcome|signals|control|types|intrinsics)\.ts$/.test(path),

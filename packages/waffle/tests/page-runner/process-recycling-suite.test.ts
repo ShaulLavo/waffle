@@ -146,6 +146,8 @@ test("page-owned producers match every desktop bundle and Worker IIFE", async ()
     "/tests.js": "process-recycling-browser.ts",
     "/cell-worker.js": "fixtures/browser-cell-clone.ts",
     "/cell-fs-worker.js": "../browser/fs-worker.ts",
+    "/process-owner-worker.js": "../browser/process-owner-worker.ts",
+    "/process-owner-worker.ts": "../browser/process-owner-worker.ts",
     "/startup-diagnostic-worker.js": "fixtures/startup-diagnostic-worker.ts",
     "/start-failure-quiet-worker.js": "fixtures/start-failure-quiet-worker.ts",
     "/child-diagnostic-worker.js": "child-diagnostic-worker.ts",
@@ -179,7 +181,7 @@ test("the desktop body and options stay pinned after lazy imports", async () => 
   // Pin the desktop route inventory and options, including the exec fixture.
   const body = source.slice(source.indexOf("// Run from the repository"));
   expect(createHash("sha256").update(body).digest("hex")).toBe(
-    "45685e19cbe81110fbee1edca779e65f9ce0e2e805f10d082f20c6ffa4d418ef",
+    "7a1a59298644650394ae39b64ec289b0cfd10c980a2f240639586ac8dc866068",
   );
 });
 

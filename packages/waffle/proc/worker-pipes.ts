@@ -131,6 +131,40 @@ export function retainSuccessorToken(
   return { kind: "pipe", endpoint: endpoint.handle() };
 }
 
+/**
+ * Spawn, in the process owner: give the child `pid` its own reference to the parent's pipe or
+ * PTY end that `token` describes. The description borrows the parent's reference; only the
+ * child's new reference is returned, with its token, for the owner to close on rollback.
+ * Returns `undefined` for a non-pipe token.
+ */
+export function retainChildToken(
+  token: unknown,
+  parentPid: number,
+  pid: number,
+  options: Pick<PipeOptions, "allocateShared">,
+):
+  | {
+      readonly endpoint: PipeEndpoint | PtyEndpoint;
+      readonly token: WorkerPipeDescriptorToken | WorkerPtyDescriptorToken;
+    }
+  | undefined {
+  if (isWorkerPtyDescriptorToken(token)) {
+    if (token.read.pid !== parentPid || token.write.pid !== parentPid)
+      throw new TypeError("pty descriptor belongs to another process");
+    if (token.role !== "master" && token.role !== "slave")
+      throw new TypeError("invalid pty endpoint role");
+    const read = attachPipeEndpoint(token.read, options);
+    const write = attachPipeEndpoint(token.write, options);
+    const endpoint = new PtyEndpoint(token.role, read, write, token.geometry).forProcess(pid);
+    return { endpoint, token: { kind: "pty", ...endpoint.handle() } };
+  }
+  if (!isWorkerPipeDescriptorToken(token)) return undefined;
+  if (token.endpoint.pid !== parentPid)
+    throw new TypeError("pipe descriptor belongs to another process");
+  const endpoint = attachPipeEndpoint(token.endpoint, options).forProcess(pid);
+  return { endpoint, token: { kind: "pipe", endpoint: endpoint.handle() } };
+}
+
 interface WorkerPipeHostBaseOptions {
   transport: WorkerProcessTransport;
   postMessage(message: WorkerProcessMessage): void;
@@ -173,6 +207,7 @@ export class WorkerPipeHost {
       ...this.options.pipe,
       registry: this.registry,
       allocateShared: this.options.allocateShared,
+      bootstrapClaim: this.options.transport.bootstrapClaim,
       relay: "manual",
     });
     let reader: PipeEndpoint | undefined, writer: PipeEndpoint | undefined;
@@ -281,6 +316,10 @@ export class WorkerPipeBroker {
       controller.pumpRelay();
       this.retire(id, controller);
     }
+  }
+  recoverReservations(owner: number): void {
+    if (owner === 0) return;
+    for (const controller of this.controllers.values()) controller.recoverReservations(owner);
   }
   private retire(id: string, controller: PipeController): void {
     // EOF is not terminal: readers may still drain committed bytes, and inherited child

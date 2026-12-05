@@ -34,6 +34,8 @@ export interface SpawnPlan {
   readonly signal?: (name: NodeJS.Signals) => void;
   /** Maps the wrapper's exit to the server's own. */
   readonly status?: (exit: ExitStatus) => ExitStatus;
+  /** Resolves the server's host PID when the spawned process is a wrapper. */
+  readonly measurementPid?: () => number;
 }
 
 export interface ExitStatus {
@@ -55,8 +57,8 @@ export interface ServerSpec {
     readonly ttlSeconds: number;
     readonly destinations: readonly { host: string; port: number }[];
   };
-  /** Enables the WebTransport listener; `rotationMs` shortens certificate rotation for the rotation row. */
-  readonly webtransport?: boolean | { readonly rotationMs: number };
+  /** Enables the WebTransport listener, with optional overrides for browser rows. */
+  readonly webtransport?: boolean | Omit<NonNullable<ServerConfig["tcp"]["webtransport"]>, "bind">;
   /** Overrides the generated secret (vectors and mismatch rows). */
   readonly tokenSecret?: string;
 }
@@ -72,8 +74,10 @@ const DRAIN_MS = 5_000;
 
 export interface RunningServer {
   readonly kind: ServerKind;
-  /** The server process (the bench reads its CPU time). */
+  /** The spawned process, which may be a wrapper. */
   readonly pid: number;
+  /** The server process to sample for CPU and RSS. Call after readiness. */
+  measurementPid(): number;
   readonly origin: string;
   readonly secret: string;
   readonly issuerCredential: string | undefined;
@@ -157,9 +161,7 @@ export async function launchWith(spec: ServerSpec, launcher: Launcher): Promise<
         ? {
             webtransport: {
               bind: { host: "127.0.0.1", port: 0 },
-              ...(typeof spec.webtransport === "object"
-                ? { rotationMs: spec.webtransport.rotationMs }
-                : {}),
+              ...(typeof spec.webtransport === "object" ? spec.webtransport : {}),
             },
           }
         : {}),
@@ -189,8 +191,9 @@ function attach(
   origin: string,
   secret: string,
   issuerCredential: string | undefined,
-  plan: Pick<SpawnPlan, "cleanup" | "signal" | "status">,
+  plan: Pick<SpawnPlan, "cleanup" | "signal" | "status" | "measurementPid">,
 ): Promise<RunningServer> {
+  const pid = child.pid ?? 0;
   const cleanup = plan.cleanup ?? (() => {});
   const deliver = plan.signal ?? ((name: NodeJS.Signals) => void child.kill(name));
   const logs: LogEvent[] = [];
@@ -233,7 +236,12 @@ function attach(
       if (!value || typeof value !== "object") continue;
       const event = (value as { event?: unknown }).event;
       if (event === "ready") readyLine.resolve(value as ReadyLine);
-      else if (event === "open" || event === "close" || event === "denied")
+      else if (
+        event === "open" ||
+        event === "close" ||
+        event === "denied" ||
+        event === "session-idle"
+      )
         logs.push(value as LogEvent);
     }
   });
@@ -248,7 +256,8 @@ function attach(
     secret,
     issuerCredential,
     endpoint: "",
-    pid: child.pid ?? 0,
+    pid,
+    measurementPid: plan.measurementPid ?? (() => pid),
     ready: undefined as unknown as ReadyLine,
     logs,
     stdout: () => out,

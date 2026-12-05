@@ -93,6 +93,9 @@ test("the program publish job retries from the qualified artifact without buildi
 
 test("program qualification fetches the full locked Cargo graph and prepares JS inputs before gate tests", () => {
   const build = steps(record(programReleaseJobs().release).steps);
+  const fixtures = build.findIndex(
+    (step) => step.uses === "./.github/actions/program-source-archive-fixtures",
+  );
   const fetch = build.findIndex(
     (step) => step.name === "Fetch locked Cargo sources for offline notices",
   );
@@ -104,6 +107,11 @@ test("program qualification fetches the full locked Cargo graph and prepares JS 
     (step) => step.name === "Prepare every family in the closure with its own route",
   );
   expect(fetch).toBeGreaterThanOrEqual(0);
+  expect(fixtures).toBeGreaterThanOrEqual(0);
+  expect(fixtures).toBeLessThan(fetch);
+  expect(record(build[fixtures]?.with)["cache-scope"]).toBe(
+    "release-python-${{ contains(env.FAMILIES, 'python') }}",
+  );
   expect(preflight).toBeGreaterThan(fetch);
   expect(gateTests).toBeGreaterThan(preflight);
   expect(prepare).toBeGreaterThan(gateTests);
@@ -534,7 +542,7 @@ const safeActions = new Set([
   "changesets/action/publish",
   "dorny/paths-filter",
   "dtolnay/rust-toolchain",
-  "docker/login-action",
+  "actions/attest",
 ]);
 
 test("new remote CI actions must be audited for implicit release downloads", () => {
@@ -596,8 +604,8 @@ test("release cache saves an asset inventory only when new complete assets arriv
   const action = record(
     YAML.parse(readFileSync(join(root, ".github/actions/release-downloads/action.yml"), "utf8")),
   );
-  const cache = steps(record(action.runs).steps).find(
-    (step) => step.uses === "actions/cache/restore@v4",
+  const cache = steps(record(action.runs).steps).find((step) =>
+    String(step.uses).startsWith("actions/cache/restore@"),
   );
   const inputs = record(cache?.with);
   expect(inputs.path).toBe("${{ runner.temp }}/github-release-assets");
@@ -608,8 +616,8 @@ test("release cache saves an asset inventory only when new complete assets arriv
       readFileSync(join(root, ".github/actions/save-release-downloads/action.yml"), "utf8"),
     ),
   );
-  const save = steps(record(saved.runs).steps).find(
-    (step) => step.uses === "actions/cache/save@v4",
+  const save = steps(record(saved.runs).steps).find((step) =>
+    String(step.uses).startsWith("actions/cache/save@"),
   );
   expect(save?.if).toBe("steps.inventory.outputs.changed == 'true'");
   expect(String(record(save?.with).key)).toContain("${{ steps.inventory.outputs.inventory }}");
@@ -618,7 +626,7 @@ test("release cache saves an asset inventory only when new complete assets arriv
 
 test("indirect native and package downloads enter the shared transport", () => {
   for (const path of [
-    "packages/waffle-relay/scripts/prepare-relay-image.ts",
+    "packages/waffle-relay/scripts/stage-server.ts",
     "packages/waffle-relay/scripts/install-check.ts",
     "packages/jq/scripts/build-jq.ts",
     "scripts/program-release.ts",

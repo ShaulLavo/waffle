@@ -127,6 +127,7 @@ fn wait(mut call: impl FnMut() -> i32) -> i32 {
 }
 #[test]
 fn compiled_module_binds_dual_stack_and_round_trips_real_bytes() {
+    let _ports = support::lock_listener_ports();
     let mut guest = Guest::new();
     let listener = guest.call("tcp_listen_default", 0);
     assert!(listener > 0);
@@ -162,6 +163,7 @@ fn compiled_module_binds_dual_stack_and_round_trips_real_bytes() {
 }
 #[test]
 fn compiled_module_dials_and_disposes_its_resources() {
+    let _ports = support::lock_listener_ports();
     let mut guest = Guest::new();
     let listener = guest.call("tcp_listen_default", 0) as u32;
     let local = guest.address(listener, false);
@@ -183,6 +185,7 @@ fn compiled_module_dials_and_disposes_its_resources() {
 #[cfg(unix)]
 #[test]
 fn host_readiness_drives_accept_connect_and_data_without_sleep_polling() {
+    let _ports = support::lock_listener_ports();
     let mut guest = Guest::new();
     let listener = guest.call("tcp_listen_default", 0) as u32;
     let address = SocketAddr::new(
@@ -270,6 +273,7 @@ fn compiled_module_ipv4_fallback_without_ipv6() {
         compiled_module_binds_dual_stack_and_round_trips_real_bytes();
         return;
     }
+    let _ports = support::lock_listener_ports();
     let mut child = std::process::Command::new(std::env::current_exe().unwrap());
     child
         .args(["--exact", "compiled_module_ipv4_fallback_without_ipv6"])
@@ -283,6 +287,7 @@ fn compiled_module_ipv4_fallback_without_ipv6() {
 #[cfg(unix)]
 #[test]
 fn graceful_close_drains_admitted_output_and_unread_input_before_eof() {
+    let _ports = support::lock_listener_ports();
     let mut guest = Guest::new();
     let listener = guest.call("tcp_listen_default", 0) as u32;
     let address = SocketAddr::new(
@@ -352,12 +357,11 @@ fn accept_ready(guest: &mut Guest, listener: u32) -> u32 {
 #[test]
 fn wait_many_does_not_hide_ready_connection_behind_idle_connection() {
     use waffle_tcp::native::Readiness;
+    let _ports = support::lock_listener_ports();
     let mut guest = Guest::new();
     let listener = guest.call("tcp_listen_default", 0) as u32;
-    let address = SocketAddr::new(
-        Ipv4Addr::LOCALHOST.into(),
-        guest.address(listener, false).port(),
-    );
+    let local = guest.address(listener, false);
+    let address = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), local.port());
     let _idle_peer = TcpStream::connect(address).unwrap();
     let idle = accept_ready(&mut guest, listener);
     let mut ready_peer = TcpStream::connect(address).unwrap();
@@ -379,10 +383,7 @@ fn wait_many_does_not_hide_ready_connection_behind_idle_connection() {
     assert_eq!(guest.io("tcp_read", active, 1), 1);
     assert_eq!(guest.buffer()[0], b'B');
     assert_eq!(guest.call("tcp_close", listener), 0);
-    guest.buffer()[..ADDRESS_SIZE].copy_from_slice(&encode_address(SocketAddr::new(
-        std::net::Ipv6Addr::UNSPECIFIED.into(),
-        address.port(),
-    )));
+    guest.buffer()[..ADDRESS_SIZE].copy_from_slice(&encode_address(local));
     let rebound = guest.zero("tcp_listen");
     assert!(
         rebound > 0,
@@ -405,6 +406,7 @@ fn wait_many_does_not_hide_ready_connection_behind_idle_connection() {
 #[cfg(unix)]
 #[test]
 fn listener_graceful_close_accepts_pending_peer_and_requires_eof_not_reset() {
+    let _ports = support::lock_listener_ports();
     let mut guest = Guest::new();
     let listener = guest.call("tcp_listen_default", 0) as u32;
     let address = SocketAddr::new(
@@ -561,6 +563,7 @@ fn receive_status(events: &std::sync::mpsc::Receiver<u32>, expected: u32) {
 #[cfg(unix)]
 #[test]
 fn actor_drains_without_repeat_write_reports_flushed_then_joins_on_control_wake() {
+    let _ports = support::lock_listener_ports();
     let mut guest = Guest::new();
     let listener = guest.call("tcp_listen_default", 0) as u32;
     let address = SocketAddr::new(

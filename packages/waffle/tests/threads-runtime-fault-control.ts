@@ -240,7 +240,7 @@ try {
     runtime,
     descriptors,
   );
-  const pid = client.spawn(root.pid, {
+  const pid = await client.spawnAsync(root.pid, {
     executable: "/fault",
     argv: ["fault"],
     env: {},
@@ -249,6 +249,7 @@ try {
     fds: [],
   });
   while (notices.length) await service.runtimeMessage(notices.shift()!, root.pid);
+  await service.admitted(pid);
   await supervisor.start(pid);
   await bounded(observed("fixture-held"), "canonical service section");
   assert.ok(connection);

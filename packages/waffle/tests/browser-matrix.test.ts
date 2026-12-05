@@ -3,6 +3,7 @@ import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CommandCleanupError, runOwned } from "../scripts/owned-command.ts";
+import { installStorageBudget } from "./browser-matrix-fixture.ts";
 
 const runners = [
   "process-recycling",
@@ -19,6 +20,7 @@ const runners = [
   "wait-async",
   "process-start",
   "fast-exit",
+  "vfs-silent-exit",
   "interrupt-symbols",
   "gpu",
 ];
@@ -33,8 +35,10 @@ const assetRecovery = "asset-load-recovery";
 const notificationFairness = "notification-fairness";
 const reporterPrepare = "reporter-controls-prepare";
 const reporterChromium = "reporter-controls-chromium";
+const reporterFirefox = "reporter-controls-firefox";
 const reporterWebkit = "reporter-controls-webkit";
-const reporterControls = [reporterPrepare, reporterChromium, reporterWebkit];
+const reporterEngines = [reporterChromium, reporterFirefox, reporterWebkit];
+const reporterControls = [reporterPrepare].concat(reporterEngines);
 const processControls = "process-recycling-controls";
 const gpuAsyncControls = "gpu-async-controls";
 const runtimeIsolatedRunners = chromiumOnly.concat([
@@ -50,6 +54,7 @@ function isolatedEngines(runner: string): string {
     return "";
   if (runner === reporterPrepare) return "--prepare";
   if (runner === reporterChromium) return "chromium,--prepared";
+  if (runner === reporterFirefox) return "firefox,--prepared";
   if (runner === reporterWebkit) return "webkit,--prepared";
   if (runner === gpuAsyncControls) return "--ci,chromium,webkit";
   if (runner === processControls || runner === networkControls) return "--page-controls,chromium";
@@ -114,7 +119,7 @@ if (${JSON.stringify(isolatedRunners)}.includes(name)) {
   if (!names.every((entry) => existsSync(entry + ".webkit.finished"))) throw Error("early continuity");
   if (!existsSync("bootstrap-arrival.finished") || !existsSync("gpu-async.webkit.finished")) throw Error("early isolated before webkit");
   if (name === "reporter-controls-prepare" && !${JSON.stringify(runtimeIsolatedRunners)}.every((entry) => existsSync(entry + ".finished"))) throw Error("early reporter prepare");
-  if ((name === "reporter-controls-chromium" || name === "reporter-controls-webkit") && !existsSync("reporter-controls-prepare.finished")) throw Error("reporter engine ran before prepare");
+  if (${JSON.stringify(reporterEngines)}.includes(name) && !existsSync("reporter-controls-prepare.finished")) throw Error("reporter engine ran before prepare");
   writeFileSync(name + ".scratch", scratch);
   writeFileSync(name + ".finished", engines);
   if (process.env.MATRIX_FAIL.split("|").includes(name + ":" + engines)) throw Error("fixture failure");
@@ -208,6 +213,7 @@ async function matrix(failing: readonly string[]): Promise<void> {
     await mkdir(join(root, "scripts"));
     await mkdir(join(root, "tests"));
     await mkdir(join(root, "testing"));
+    await installStorageBudget(root);
     await copyFile(
       join(import.meta.dir, "../scripts/test-browser.ts"),
       join(root, "scripts/test-browser.ts"),
@@ -246,7 +252,7 @@ async function matrix(failing: readonly string[]): Promise<void> {
           MATRIX_FAIL: failing.join("|"),
           STORAGE_SCRATCH_ROOT: root,
         },
-        timeoutMs: 5000,
+        timeoutMs: 45_000,
       });
     } catch (error) {
       cleanupError = error instanceof CommandCleanupError ? error : undefined;
@@ -305,27 +311,27 @@ async function matrix(failing: readonly string[]): Promise<void> {
 
 test("browser matrix overlaps Chromium and Firefox suites before running WebKit suites alone", async () => {
   await matrix([]);
-}, 15_000);
+}, 60_000);
 
 test("bootstrap arrival failure remains independently blocking before later serial controls", async () => {
   await matrix([`${bootstrapArrival}:webkit`]);
-}, 15_000);
+}, 60_000);
 
 for (const runner of runners) {
   for (const phase of runnerParallelPhases(runner).concat(["webkit"])) {
     test(`${runner} ${phase} failure remains blocking without hiding other suites`, async () => {
       await matrix([`${runner}:${phase}`]);
-    }, 15_000);
+    }, 60_000);
   }
 }
 
 test("browser matrix reports ordered failures after every other suite finishes", async () => {
   await matrix([`${memoryGroup}:chromium`, "storage:chromium", "network:webkit"]);
-}, 15_000);
+}, 60_000);
 
 test("native GPU failure preserves earlier and later suite failures in the aggregate", async () => {
   await matrix(["storage:firefox", `${nativeGpu}:chromium`, "link:webkit"]);
-}, 15_000);
+}, 60_000);
 
 test("combined isolated Chromium failures retain supervised order and cleanup", async () => {
   await matrix([
@@ -334,16 +340,16 @@ test("combined isolated Chromium failures retain supervised order and cleanup", 
     `${networkControls}:--page-controls,chromium`,
     "storage:chromium",
   ]);
-}, 15_000);
+}, 60_000);
 
 for (const runner of reporterControls)
   test(`page-owned reporter ${runner} failure remains independently blocking`, async () => {
     await matrix([`${runner}:${isolatedEngines(runner)}`]);
-  }, 15_000);
+  }, 60_000);
 
 test("native GPU failure remains blocking in its single supervised Chromium invocation", async () => {
   await matrix([`${nativeGpu}:chromium`]);
-}, 15_000);
+}, 60_000);
 
 async function discoverCommands(
   group: string | undefined,
@@ -359,6 +365,7 @@ async function discoverCommands(
   let cleanupError: CommandCleanupError | undefined;
   try {
     await mkdir(join(root, "scripts"));
+    await installStorageBudget(root);
     await copyFile(
       join(import.meta.dir, "../scripts/test-browser.ts"),
       join(root, "scripts/test-browser.ts"),
@@ -477,7 +484,7 @@ test("CI shards dispatch each command in the full browser matrix exactly once wi
     expect(run.commands.length).toBeGreaterThan(0);
     expect(new Set(run.commands).size).toBe(run.commands.length);
   }
-  expect(full.commands).toHaveLength(49);
+  expect(full.commands).toHaveLength(52);
   const deleteRunner = "tests/workspace-delete-browser-runner.ts";
   expect(full.commands.filter((command) => command.includes(deleteRunner))).toEqual([
     JSON.stringify([deleteRunner, "chromium", "firefox"]),

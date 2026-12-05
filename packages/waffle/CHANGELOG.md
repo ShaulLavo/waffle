@@ -1,5 +1,33 @@
 # @waffle-os/runtime
 
+## 0.0.174
+
+### Patch Changes
+
+- b23ddfa: Keep filesystem forks and runtime host transports working after an embedding application replaces browser globals such as `MessageChannel`.
+- e3fc537: Large directory lookups and recursive file listings now arrive in smaller messages and still return the complete listing. If the filesystem worker cannot send a reply, the request rejects with an error.
+- 9b2f7b0: The browser runner checks for the bundled Firefox executable before starting a non-persistent launch. A missing installation now reports the install command without leaving a temporary profile in the caller's directory.
+- 2fa6bc5: The Playwright page runner waits for pending launches and removes browser profiles and artifacts after shutdown is confirmed. If a launch hangs or the runner cannot confirm process exit within the cleanup deadline, it reports unconfirmed cleanup and retains the scratch directory for the supervisor.
+- 355dca0: Page-runner cleanup now deletes the IndexedDB database created by a named filesystem. When reporting an allocation directly, pass the physical `waffle-diskfs-${prefix}-${run}` name to match `ownedDatabase(prefix)`. Host-driven cases still receive the logical filesystem name from `host.allocateDatabase(prefix)`.
+- 6fe58f7: Finish an in-flight pipe slot reservation before stopping its Worker so surviving writers receive the hangup when the last reader exits.
+- `mounts.list()` shows an unmount's removal even when the disk close afterwards fails, and clears the page's mount table once owner loss or worker failure is latched (#882).
+- a1c2d39: Require the Worker bootstrap claim when decoding inherited filesystem identities, virtual machine-ID files, and tagged outcome diagnostics.
+- Workspace catalog rows can hold a small app-defined JSON object (up to 4 KiB, optionally conditional on the version the caller read), so a landing page can list workspaces with their titles or icons without mounting a disk (#808).
+- `workspaces.list({ liveness: true })` and `inspect()` with the same option report `openElsewhere`: whether another page, tab or runtime has the workspace open (#810).
+- The page that owns a workspace is asked before another tab takes it over. `workspaceOwnership.onReleaseRequest` and `releaseTimeoutMs` (and the same options on `workspaces.open`) let it save its work and answer `"release"` or `"decline"`; a decline, a failed checkpoint or a timeout keeps the workspace and reports `busy` with reason `"declined"` (#811).
+
+## 0.0.173
+
+### Patch Changes
+
+- 3217c6b: diskfs now reclaims space automatically. A writable volume collects garbage once its storage has grown past the live data by a share of that data. It collects during quiet periods, or immediately when writes never pause, so workspace storage follows what the workspace holds instead of growing with every byte ever written.
+- f516642: Match the virtual `/etc/machine-id` using the exact path bytes, including through symlinks.
+- 1c9d1b1: A program with many filesystem watches open, such as a dev server watching a large project, now collects changes with one kernel call per saved file instead of one call per open watch. With 1,500 directory watches and three saved files, `watch_next` used to make 1,500 kernel calls; it now makes one.
+- 253536e: Page filesystem methods now keep every file name exactly. A name that starts with U+FEFF, or holds bytes that are not valid UTF-8, used to lose that detail on its way to the page, so `link` and `﻿link` (or raw `0xff` and a literal `�`) showed up under one key in `lookup()` and `listFiles()`, and a lookup of that key could return the other file. Invalid bytes now appear as escapes `\uDC80` to `\uDCFF`, the same spelling the WASI layer uses, and any listed name can be passed back to `lookup()`, `readFile()`, `move()` or `remove()`. Recursive `remove()` of a directory holding such a name no longer fails. Ordinary UTF-8 names are unchanged.
+- 17306a8: On WebKit, opening a workspace right after another tab closes it now retries OPFS lock errors for up to one second, while the closing tab's sync handles are released. After that second, a lock error fails on the first attempt instead of being retried.
+- 3e939e8: `lookup()` on a directory now gives each listed child its own modification and change time. Before, every child reported the directory's times, so a listing and a direct `lookup()` of the same file could disagree.
+- c22c5ca: Preparing from source no longer hangs for five minutes when the registry stops sending the pinned network translator: the stalled download is dropped after about ten seconds and retried. An explicit `BUN_CONFIG_HTTP_IDLE_TIMEOUT` still applies.
+
 ## 0.0.172
 
 ### Patch Changes

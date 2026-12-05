@@ -11,20 +11,31 @@
 //! streams: how input frames arrive, how a reply and a frame are written, and the bytes in front of
 //! a DATA payload. Everything the ledger proves lives here once.
 //!
-//! Bounds: the target is read only with send credit, into one buffer of at most 64 KiB; at most one
-//! outbound frame is in the carrier's write path, and the next is queued only after it flushed;
-//! the upload store holds at most the server's receive window, enforced on receipt.
+//! Bounds: the target is read only with send credit, at most 64 KiB per DATA frame; at most one read
+//! frame waits for the carrier and at most one outbound frame is in the carrier's write path, and
+//! the next is queued only after it flushed; the upload store holds at most the server's receive
+//! window, enforced on receipt.
+//!
+//! The target is read into one per-stream buffer that each DATA frame is split from. Once the
+//! carrier drops a frame, the next read reuses its allocation, so a busy download neither
+//! allocates nor zeroes memory per frame. The buffer is released whenever the target has nothing to
+//! read, so an idle stream holds none.
 
 use std::future::{Future, poll_fn};
 use std::io::{self, IoSlice};
 use std::net::SocketAddr;
+#[cfg(target_os = "linux")]
+use std::os::fd::AsRawFd;
 use std::pin::Pin;
 use std::sync::atomic::Ordering;
 use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use bytes::{BufMut, Bytes, BytesMut};
 use socket2::{SockRef, TcpKeepalive};
 use tokio::io::AsyncWrite;
+#[cfg(target_os = "linux")]
+use tokio::io::Interest;
 use tokio::net::TcpStream;
 use tokio::time::Sleep;
 use tokio_util::sync::WaitForCancellationFutureOwned;
@@ -111,8 +122,10 @@ pub trait Carrier {
     /// Queues the open reply's JSON text.
     fn start_reply(&mut self, reply: String) -> Result<(), End>;
 
-    /// Queues one encoded frame: CREDIT, FIN, or a DATA frame sealed by [`Self::seal_data`].
-    fn start_frame(&mut self, frame: Vec<u8>) -> Result<(), End>;
+    /// Queues one encoded frame: CREDIT, FIN, or a DATA frame sealed by [`Self::seal_data`]. The
+    /// carrier drops the frame once it has copied or written it, which frees a DATA frame's
+    /// allocation for the stream's next target read.
+    fn start_frame(&mut self, frame: Bytes) -> Result<(), End>;
 
     /// Writes out what was queued.
     fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), End>>;
@@ -322,9 +335,12 @@ async fn admit_and_dial(
         authorized.subject.clone(),
         Some(authorized.destination.clone()),
     ));
-    let target = within(|| authorized.remaining(), dial(authorized.peer))
-        .await
-        .ok_or(TcpErrorCode::TargetTimeout)??;
+    let target = within(
+        || authorized.remaining(),
+        dial(authorized.peer, relay.policy.limits.window_bytes),
+    )
+    .await
+    .ok_or(TcpErrorCode::TargetTimeout)??;
     Ok((authorized, target))
 }
 
@@ -340,15 +356,58 @@ pub async fn within<T>(
     remaining().map(|_| done)
 }
 
-/// Dials the one admitted numeric peer with `TCP_NODELAY` and keepalive after 60 seconds.
-async fn dial(peer: SocketAddr) -> Result<TcpStream, TcpErrorCode> {
+/// Dials the one admitted numeric peer and configures its target socket.
+async fn dial(peer: SocketAddr, receive_window: u32) -> Result<TcpStream, TcpErrorCode> {
     let target = TcpStream::connect(peer)
         .await
         .map_err(|error| TcpErrorCode::from_dial(&error))?;
     let _ = target.set_nodelay(true);
     let keepalive = TcpKeepalive::new().with_time(Duration::from_secs(60));
-    let _ = SockRef::from(&target).set_tcp_keepalive(&keepalive);
+    let socket = SockRef::from(&target);
+    let _ = socket.set_tcp_keepalive(&keepalive);
+    #[cfg(target_os = "linux")]
+    socket
+        .set_tcp_notsent_lowat(receive_window / 2)
+        .map_err(|error| TcpErrorCode::from_dial(&error))?;
+    #[cfg(not(target_os = "linux"))]
+    let _ = receive_window;
     Ok(target)
+}
+
+#[cfg(target_os = "linux")]
+fn poll_target_writable(target: &TcpStream, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+    loop {
+        ready!(target.poll_write_ready(cx))?;
+        // Tokio keeps a writable event cached after a successful write. Check the current
+        // socket state before returning credit. A full queue arms the kernel's next wakeup,
+        // and WouldBlock clears the cached Tokio event.
+        match target.try_io(Interest::WRITABLE, || check_target_writable(target)) {
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                ) => {}
+            result => return Poll::Ready(result),
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn check_target_writable(target: &TcpStream) -> io::Result<()> {
+    let mut fd = libc::pollfd {
+        fd: target.as_raw_fd(),
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    // Linux can report POLLOUT alongside a terminal event after a reset.
+    let terminal = libc::POLLERR | libc::POLLHUP | libc::POLLNVAL;
+    // SAFETY: fd points to one initialized pollfd and the borrowed socket keeps its fd live.
+    match unsafe { libc::poll(&mut fd, 1, 0) } {
+        0 => Err(io::ErrorKind::WouldBlock.into()),
+        1 if fd.revents & terminal == 0 && fd.revents & libc::POLLOUT != 0 => Ok(()),
+        1 => Err(io::ErrorKind::BrokenPipe.into()),
+        _ => Err(io::Error::last_os_error()),
+    }
 }
 
 fn unix_seconds() -> i64 {
@@ -459,7 +518,7 @@ enum Step {
     CarrierFailed(End),
     TargetWrote(usize),
     UploadShut,
-    TargetRead(Vec<u8>),
+    TargetRead(Bytes),
     TargetEof,
     TargetFailed,
     Idle,
@@ -473,8 +532,13 @@ pub struct Pump<'a, C: Carrier> {
     carrier: &'a mut C,
     target: TcpStream,
     pub inbox: Inbox,
+    // Bytes already written at the head of the upload store, still holding receive credit.
+    target_written: usize,
     /// A sealed DATA frame read from the target and not yet handed to the carrier.
-    pending: Option<Vec<u8>>,
+    pending: Option<Bytes>,
+    /// What the next target read fills: empty while the target is quiet, otherwise one DATA frame's
+    /// capacity, shared with the last frame split from it until the carrier drops that frame.
+    read_buffer: BytesMut,
     flushing: bool,
     target_eof: bool,
     upload_shut: bool,
@@ -501,7 +565,9 @@ impl<'a, C: Carrier> Pump<'a, C> {
             carrier,
             target,
             inbox: Inbox::new(state),
+            target_written: 0,
             pending: None,
+            read_buffer: BytesMut::new(),
             flushing: false,
             target_eof: false,
             upload_shut: false,
@@ -591,11 +657,11 @@ impl<'a, C: Carrier> Pump<'a, C> {
     }
 
     /// Takes the next frame and records its handoff in the ledger.
-    fn take_frame(&mut self) -> Vec<u8> {
+    fn take_frame(&mut self) -> Bytes {
         let credit = self.inbox.state.due_credit();
         if credit > 0 {
             self.inbox.state.hand_credit(credit);
-            return protocol::credit_frame(credit).to_vec();
+            return Bytes::copy_from_slice(&protocol::credit_frame(credit));
         }
         if let Some(frame) = self.pending.take() {
             self.inbox.state.hand_data(frame.len() - C::DATA_PREFIX);
@@ -604,11 +670,14 @@ impl<'a, C: Carrier> Pump<'a, C> {
         }
         self.inbox.state.local_fin = true;
         self.start_drain();
-        FIN_FRAME.to_vec()
+        Bytes::from_static(&FIN_FRAME)
     }
 
     /// Writes queued upload bytes, then half-closes the target after the client's FIN.
     fn poll_target_write(&mut self, cx: &mut Context<'_>) -> Poll<Step> {
+        if self.target_written > 0 {
+            return self.poll_written(cx, self.target_written);
+        }
         if self.inbox.upload.len == 0 {
             if !self.inbox.state.remote_fin || self.upload_shut {
                 return Poll::Pending;
@@ -623,37 +692,79 @@ impl<'a, C: Carrier> Pump<'a, C> {
             let (first, second) = self.inbox.upload.slices();
             let slices = [IoSlice::new(first), IoSlice::new(second)];
             match self.target.try_write_vectored(&slices) {
-                Ok(written) => return Poll::Ready(Step::TargetWrote(written)),
+                Ok(written) => return self.poll_written(cx, written),
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
                 Err(_) => return Poll::Ready(Step::TargetFailed),
             }
         }
     }
 
+    fn poll_written(&mut self, _cx: &mut Context<'_>, written: usize) -> Poll<Step> {
+        #[cfg(target_os = "linux")]
+        match poll_target_writable(&self.target, _cx) {
+            Poll::Pending => {
+                self.target_written = written;
+                return Poll::Pending;
+            }
+            Poll::Ready(Err(_)) => return Poll::Ready(Step::TargetFailed),
+            Poll::Ready(Ok(())) => {}
+        }
+        self.target_written = 0;
+        Poll::Ready(Step::TargetWrote(written))
+    }
+
     /// Reads from the target only with send credit, at most the credit and 64 KiB, and only when
     /// no read is waiting for the carrier.
     fn poll_target_read(&mut self, cx: &mut Context<'_>) -> Poll<Step> {
         let credit = self.inbox.state.send_credit();
-        if self.target_eof || self.pending.is_some() || self.inbox.state.local_fin || credit == 0 {
+        if self.pending.is_some() {
+            return Poll::Pending;
+        }
+        if self.target_eof || self.inbox.state.local_fin || credit == 0 {
+            // No read can follow until credit returns: a stalled stream keeps no read buffer.
+            self.read_buffer = BytesMut::new();
             return Poll::Pending;
         }
         let limit = credit.min(MAX_DATA_BYTES as u64) as usize;
         loop {
-            if ready!(self.target.poll_read_ready(cx)).is_err() {
-                return Poll::Ready(Step::TargetFailed);
-            }
-            let mut frame = vec![0; C::DATA_PREFIX + limit];
-            match self.target.try_read(&mut frame[C::DATA_PREFIX..]) {
-                Ok(0) => return Poll::Ready(Step::TargetEof),
-                Ok(read) => {
-                    frame.truncate(C::DATA_PREFIX + read);
-                    C::seal_data(&mut frame);
-                    return Poll::Ready(Step::TargetRead(frame));
+            match self.target.poll_read_ready(cx) {
+                Poll::Ready(Ok(())) => {}
+                Poll::Ready(Err(_)) => return Poll::Ready(Step::TargetFailed),
+                Poll::Pending => {
+                    // Nothing to read: an idle stream keeps no read buffer.
+                    self.read_buffer = BytesMut::new();
+                    return Poll::Pending;
                 }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+            }
+            // Reclaims the last frame's allocation once the carrier has dropped it; allocates
+            // without zeroing otherwise. No frame exceeds the client's window, so neither does
+            // the buffer.
+            self.read_buffer
+                .reserve(C::DATA_PREFIX + self.frame_capacity());
+            self.read_buffer.put_bytes(0, C::DATA_PREFIX);
+            let read = self
+                .target
+                .try_read_buf(&mut (&mut self.read_buffer).limit(limit));
+            match read {
+                Ok(0) => {
+                    // The target sends nothing more: the stream needs no read buffer.
+                    self.read_buffer = BytesMut::new();
+                    return Poll::Ready(Step::TargetEof);
+                }
+                Ok(_) => {
+                    C::seal_data(&mut self.read_buffer);
+                    return Poll::Ready(Step::TargetRead(self.read_buffer.split().freeze()));
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => self.read_buffer.clear(),
                 Err(_) => return Poll::Ready(Step::TargetFailed),
             }
         }
+    }
+
+    /// The largest DATA payload this stream can send: 64 KiB, or the client's whole send window
+    /// when that is smaller.
+    fn frame_capacity(&self) -> usize {
+        MAX_DATA_BYTES.min(self.inbox.state.send_window as usize)
     }
 
     fn handle(&mut self, step: Step) -> Result<(), End> {
@@ -744,6 +855,14 @@ fn poll_timer(timer: &mut Option<Pin<Box<Sleep>>>, cx: &mut Context<'_>) -> bool
         .as_mut()
         .is_some_and(|sleep| sleep.as_mut().poll(cx).is_ready())
 }
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "stream_upload_tests.rs"]
+mod upload_tests;
+
+#[cfg(test)]
+#[path = "stream_download_tests.rs"]
+mod download_tests;
 
 #[cfg(test)]
 mod tests {

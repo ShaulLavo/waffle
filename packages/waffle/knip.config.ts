@@ -11,8 +11,6 @@ const publicIssues = Object.fromEntries(
 
 export default {
   includeEntryExports: true,
-  // The schema fixture compiles the generated C header with the host toolchain.
-  ignoreBinaries: ["cc"],
   ignoreIssues: {
     ...publicIssues,
     // Generated factory declaration pairs with ignored JS; both tsc modes check its consumers.
@@ -27,6 +25,8 @@ export default {
     "tests/fixtures/size-flows/entry.ts": ["exports"],
     // The CLI runner also exports its entry for aggregate consumers.
     "tests/gpu-async-browser-runner.ts": ["exports"],
+    // The spawn-latency page calls this export through its served module path.
+    "tests/fixtures/spawn-latency.ts": ["exports"],
   },
   tags: ["-@browserEntry", "-@compileFixture", "-@public"],
   workspaces: {
@@ -39,6 +39,9 @@ export default {
         "tooling/network-source-smoke.ts",
         "tooling/artifact-sizes.ts",
         "tooling/fixtures/page-runner-error-consumer.ts",
+        // CI runs the package tests through the stall reporter, which preloads the progress marks.
+        "tooling/test-stall/{reporter,supervisor,progress-preload}.ts",
+        "tooling/fixtures/stall-{hang,owner,pass,release}.fixture.ts",
         "tests/network-{failure,growth,resource}-control.ts",
         // Launched in a separate Bun process: OPFS handles reserve a process-wide budget.
         "tests/fixtures/opfs-{runtime-budget,takeover}-probe.ts",
@@ -49,6 +52,8 @@ export default {
         "tests/fixtures/exec-{browser-worker,node-control}.ts",
         // Pre-import native getter control and the separate shared-memory growing Worker.
         "tests/fixtures/stable-memory-{reader,grow-worker}.ts",
+        // The spawn-latency gate's CLI; it bundles its page fixture by path.
+        "tests/spawn-latency-benchmark.ts",
         "tests/page-runner/*-page.ts",
         // The Console control runner bundles these Worker scripts by path.
         "tests/page-runner/console-controls.ts",
@@ -67,6 +72,8 @@ export default {
         "tests/page-runner/key-press-controls-native.ts",
         "tests/page-runner/browser-controls-suite.ts",
         "tests/page-runner/browser-controls-process-fixture.ts",
+        // browser-controls-runner.test.ts runs this as a nested `bun test` by path.
+        "tests/page-runner/browser-controls-stall-timeout-fixture.ts",
         "tests/page-runner/asset-hold-controls.ts",
         "testing/page-runner/framework-bootstrap-main.ts",
         "tests/page-runner/framework-controls/installed.ts",
@@ -80,6 +87,7 @@ export default {
         // Gap 1 regression test (scripts/test-browser.ts). Its runner bundles the page and worker.
         "tests/running-member-reuse-browser{,-runner}.ts",
         "tests/fixtures/running-member-worker.ts",
+        "tests/fixtures/lock-attacker-worker.ts",
         // pipe-relay-inflight-readiness.test.ts starts these Workers through a fixtures URL.
         "tests/fixtures/pipe-{scan,supervisor}-worker.ts",
         // Broker stop order test (scripts/test-browser.ts). Its runner bundles page and worker.
@@ -93,6 +101,9 @@ export default {
         // Guests that end right after start (scripts/test-browser.ts). Its runner bundles the page.
         "tests/fast-exit-browser{,-runner}.ts",
         "tests/fixtures/fast-exit-worker.ts",
+        // Silent filesystem Worker exit (scripts/test-browser.ts). Its runner bundles the page.
+        "tests/vfs-silent-exit-browser{,-runner}.ts",
+        "tests/fixtures/silent-exit-fs-worker.ts",
         // Wasm trap frame symbol diagnostics browser test (scripts/test-browser.ts).
         "tests/interrupt-symbols-browser{,-runner}.ts",
         "tests/fixtures/interrupt-symbols-worker.ts",

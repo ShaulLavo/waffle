@@ -5,7 +5,7 @@ import * as fs from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test, type TestContext } from "node:test";
-import * as git from "isomorphic-git";
+import * as git from "#isomorphic-git";
 import { runGit } from "../dist/git-command.js";
 import { nodeGitFilesystem as filesystem } from "../src/node-filesystem.ts";
 import type { GitFilesystem } from "../src/git-types.ts";
@@ -17,6 +17,11 @@ const environment = {
   TZ: "UTC",
   GIT_CONFIG_NOSYSTEM: "1",
   GIT_CONFIG_GLOBAL: "/dev/null",
+  // Native `commit` starts a detached `git maintenance run --auto`, which creates and removes
+  // `objects/maintenance.lock` while the test compares the repository's bytes.
+  GIT_CONFIG_COUNT: "1",
+  GIT_CONFIG_KEY_0: "maintenance.auto",
+  GIT_CONFIG_VALUE_0: "false",
   GIT_DISCOVERY_ACROSS_FILESYSTEM: "1",
   GIT_AUTHOR_NAME: "Revision test",
   GIT_AUTHOR_EMAIL: "revision@example.invalid",
@@ -196,17 +201,15 @@ test("rev-parse resolves packed refs, annotated tags and detached or unborn HEAD
   await compare(root, ["--is-inside-work-tree"]);
 });
 
-test("rev-parse short honors numeric or no core.abbrev without running configuration", async (context) => {
+test("rev-parse short honors core.abbrev without running configuration", async (context) => {
   const { root } = await repository(context);
-  for (const value of ["10", "no"]) {
+  for (const value of ["10", "no", "auto", "41"]) {
     await git.setConfig({ fs: filesystem, dir: root, path: "core.abbrev", value });
     const before = await snapshot(root);
     await compare(root, ["--short", "HEAD"]);
     await compare(root, ["--short=8", "HEAD"]);
     assert.deepEqual(await snapshot(root), before);
   }
-  await git.setConfig({ fs: filesystem, dir: root, path: "core.abbrev", value: "auto" });
-  assert.equal((await query(root, ["--short", "HEAD"])).status, 129);
 });
 
 function collidingBlobs() {

@@ -5,6 +5,7 @@ type ResourceCloseEvent =
 export type ResourceCloseObserver = { record(event: ResourceCloseEvent): void; errors: unknown[] };
 export type BrowserResourceOwner = {
   creation: Promise<{ close(): Promise<void> }>;
+  confirmFailedLaunch?: (error: unknown, deadline: number) => Promise<void>;
   stopped: boolean;
   observeClose?: ResourceCloseObserver;
   stopping?: Promise<void>;
@@ -35,10 +36,9 @@ function notifyClose(observer: ResourceCloseObserver, event: ResourceCloseEvent)
   }
 }
 function closeResource(
-  resource: Awaited<BrowserResourceOwner["creation"]> | undefined,
+  resource: Awaited<BrowserResourceOwner["creation"]>,
   observer?: ResourceCloseObserver,
-): Promise<void> | undefined {
-  if (!resource) return;
+): Promise<void> {
   if (!observer) return resource.close();
   notifyClose(observer, { kind: "started", resource });
   try {
@@ -54,26 +54,31 @@ function closeResource(
   }
 }
 
-/** Context creation can itself stall. Keep ownership until closure is confirmed;
- * the caller must still close its browser when this bounded attempt fails. */
+/** Keep ownership until closure is confirmed, including for late launch results. */
 export function stopBrowserResource<T extends BrowserResourceOwner>(
   owners: Set<T>,
   owner: T,
   timeoutMs = 10_000,
 ): Promise<void> {
   return (owner.stopping ??= (async () => {
+    const deadline = performance.now() + timeoutMs;
     // Keep a late creation attached to its teardown even after the bounded caller
     // has returned. A timed-out launch must not later create an unowned browser.
     const creation = owner.creation.catch(() => undefined);
-    const closure = creation.then(async (resource) => {
-      await closeResource(resource, owner.observeClose);
+    const confirm = owner.confirmFailedLaunch;
+    const retirement = confirm
+      ? owner.creation.catch((error: unknown) => confirm(error, deadline))
+      : creation;
+    const closure = retirement.then(async (resource) => {
+      if (resource) await closeResource(resource, owner.observeClose);
       owner.stopped = true;
       owners.delete(owner);
     });
     // Observe closure immediately: creation can settle before its own deadline.
     void closure.catch(() => {});
     await bounded(creation, timeoutMs, "resource creation");
-    await bounded(closure, timeoutMs, "resource closure");
+    const remaining = confirm ? Math.max(0, deadline - performance.now()) : timeoutMs;
+    await bounded(closure, remaining, "resource closure");
   })());
 }
 

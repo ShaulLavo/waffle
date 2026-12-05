@@ -195,28 +195,14 @@ Removal is `systemctl --user disable --now waffle-relay.service`, removal of the
 
 For reproducible package checks, build the relay, set `WAFFLE_PACKAGE_ARCHIVE` to the matching prepared Waffle archive, and run `bun run --cwd packages/waffle-relay test:install`. This verifies clean npm and Bun installs, optional-native loading, native checksum equality and actual executable startup. Server behaviour is checked by the conformance suite in `conformance/` (see its README). `test:conformance` runs the loopback rows and is part of `relay:check`. `test:conformance:webtransport` runs the WebTransport rows in the pinned Playwright Chromium (`RELAY_ENGINE=firefox` selects Firefox) and needs the native addon prebuild. Use the host's heavy runner for the browser rows.
 
-## Publish the public WebSocket checkpoint image
+## Publish the native relay image
 
-The `Waffle relay image` workflow builds a linux/amd64 image from the two checksum-pinned
-0.0.109 public release archives. The Node base image is pinned by platform manifest digest.
-It installs no optional native peers and runs the actual image's health, authenticated
-WS-only discovery, denial and TCP lifecycle fixtures before publication.
+Dispatch `relay-image.yml` on main in `ShaulLavo/waffle`. The workflow builds the Linux x86-64
+musl image, runs WebSocket and forced WebTransport smoke rows, and pushes the tested OCI archive
+by digest to `ghcr.io/shaullavo/waffle-relay`. GitHub attests that digest and an anonymous pull
+checks it. The run summary and receipt artifact give the image reference to use for staging.
 
-Pull requests build and qualify without package write permission. After review and merge,
-dispatch `relay-image.yml` on main. Only its separate publish job receives `packages: write`
-through the normal workflow token. That job loads the qualified image rather than rebuilding
-it, checks the saved image identity, and pushes only `ghcr.io/shaullavo/waffle-relay`.
-
-The package must allow anonymous pulls. The workflow uses an empty Docker credential directory
-to pull the published digest, verifies its raw manifest hash and checks that its config digest
-matches the qualified image. A private package or a denied push fails publication acceptance.
-The receipt artifact records the actual registry manifest, source commit and image config.
-Do not substitute an earlier local image digest for this workflow's resulting digest.
-
-The embedded configuration is only a narrow checkpoint. It accepts the exact demo Origin
-`https://waffle-network.sprockt.dev`, allows exactly one TCP destination,
-`example.com` port 80, has no HTTP destinations, and disables the network
-issuer and native WebTransport. Every connection still needs a valid, unexpired token. Inject
-`WAFFLE_RELAY_TOKEN_SECRET` through the deployment's protected secret binding. A healthy
-deployment is not proof of outside TCP, a complete demo, a Bun query, or physical-device
-acceptance.
+Mount a relay config at `/etc/waffle-relay/relay.json` and use the protected deployment binding for
+`WAFFLE_RELAY_TOKEN_SECRET`. See the [native server configuration](reference.md#native-server).
+Before switching the public checkpoint, record its current config and the running image digest so
+you can redeploy it if the smoke checks fail.

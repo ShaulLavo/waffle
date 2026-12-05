@@ -10,7 +10,7 @@ import {
   type InodeRecord,
   type VolumeId,
 } from "../types.js";
-import type { CowBTree } from "./btree.js";
+import type { BTreeEntry, CowBTree } from "./btree.js";
 import {
   INLINE_DATA_MAX_BYTES,
   decodeDirEntry,
@@ -34,6 +34,7 @@ import {
   encodeFileBlockKey,
   encodeU64Key,
 } from "./keys.js";
+import type { DiskDirEntryOps } from "./read-helpers.js";
 import type { DiskfsRoots } from "./root-record.js";
 
 const BLOCK_SIZE_BIG = BigInt(BLOCK_SIZE);
@@ -68,7 +69,7 @@ export interface StageCommitOptions {
   readonly linkChainTag?: string;
 }
 
-export interface DiskfsStageHost {
+export interface DiskfsStageHost extends DiskDirEntryOps {
   readonly volumeId: VolumeId;
   readonly btree: CowBTree;
   readonly roots: DiskfsRoots;
@@ -89,11 +90,9 @@ export interface DiskfsStageHost {
   requireInode(ino: InodeId): Promise<DiskInode>;
   requireDirectory(ino: InodeId): Promise<DiskInode>;
   putInode(node: DiskInode): Promise<void>;
-  attachEntry(parent: DiskInode, name: Uint8Array, child: DiskInode): Promise<bigint>;
-  detachEntry(parent: DiskInode, name: Uint8Array, targetIno: InodeId): Promise<DiskInode>;
-  isInodePinned(ino: InodeId): boolean;
-  beginReclaimingDir(ino: InodeId): boolean;
-  endReclaimingDir(ino: InodeId): void;
+  /** Claim an unpinned inode for reclamation; `tryRetainOpen` fails on it while claimed. */
+  beginReclaiming(ino: InodeId): boolean;
+  endReclaiming(ino: InodeId): void;
   deleteInodeAndBlocks(ino: InodeId): Promise<void>;
   allocateDataBlock(bytes: Uint8Array): Promise<PhysicalRef>;
   flushPendingBlocksToDiskOnly(): Promise<void>;
@@ -230,6 +229,7 @@ async function appendToFileStage(
   }
   const end = stage.size + BigInt(chunk.byteLength);
   if (end > MAX_FILE_SIZE) throw new VfsErrnoError(Errno.EFBIG, "File offset exceeds maximum size");
+  const pages: BTreeEntry[] = [];
   let srcOff = 0;
   while (srcOff < chunk.byteLength) {
     const space = BLOCK_SIZE - stage.tailUsed;
@@ -240,10 +240,19 @@ async function appendToFileStage(
     stage.tailUsed += take;
     srcOff += take;
     stage.size += BigInt(take);
-    if (stage.tailUsed === BLOCK_SIZE) {
-      await flushFullStageBlock(host, stage);
-    }
+    if (stage.tailUsed !== BLOCK_SIZE) continue;
+    const pageIdx = (stage.size - BLOCK_SIZE_BIG) / BLOCK_SIZE_BIG;
+    const ref = await host.allocateDataBlock(new Uint8Array(stage.tail));
+    pages.push({ key: encodeFileBlockKey(stage.inode, pageIdx), value: encodeFileBlock({ ref }) });
+    stage.tailUsed = 0;
+    stage.dirtyBlocksSinceFlush++;
+    if (stage.dirtyBlocksSinceFlush < STAGE_FLUSH_THRESHOLD_BLOCKS) continue;
+    await putStagePages(host, stage.inode, pages);
+    pages.length = 0;
+    await host.flushPendingBlocksToDiskOnly();
+    stage.dirtyBlocksSinceFlush = 0;
   }
+  await putStagePages(host, stage.inode, pages);
   if (chunk.byteLength > 0) stage.dirtySinceCommit = true;
 }
 
@@ -270,15 +279,18 @@ export async function appendToFileStageAtomically(
   }
 }
 
-async function flushFullStageBlock(host: DiskfsStageHost, stage: FileStageHandle): Promise<void> {
-  const pageIdx = (stage.size - BLOCK_SIZE_BIG) / BLOCK_SIZE_BIG;
-  await writeStageDataBlock(host, stage, pageIdx, new Uint8Array(stage.tail));
-  stage.tailUsed = 0;
-  stage.dirtyBlocksSinceFlush++;
-  if (stage.dirtyBlocksSinceFlush >= STAGE_FLUSH_THRESHOLD_BLOCKS) {
-    await host.flushPendingBlocksToDiskOnly();
-    stage.dirtyBlocksSinceFlush = 0;
-  }
+/** Record file-block references and inode accounting before the stage spills to disk. */
+async function putStagePages(
+  host: DiskfsStageHost,
+  ino: InodeId,
+  pages: readonly BTreeEntry[],
+): Promise<void> {
+  if (pages.length === 0) return;
+  host.roots.fileBlocks = await host.btree.putSortedBatch(host.roots.fileBlocks, pages);
+  const node = await host.requireInode(ino);
+  node.blocks += BigInt(pages.length * (BLOCK_SIZE / 512));
+  await host.putInode(node);
+  host.markDirty();
 }
 
 /**
@@ -365,7 +377,12 @@ async function applyStageCommitMutations(
       const pageIdx = (stage.size - BigInt(stage.tailUsed)) / BLOCK_SIZE_BIG;
       const block = new Uint8Array(BLOCK_SIZE);
       block.set(stage.tail.subarray(0, stage.tailUsed), 0);
-      await writeStageDataBlock(host, stage, pageIdx, block);
+      const ref = await host.allocateDataBlock(block);
+      host.roots.fileBlocks = await host.btree.put(
+        host.roots.fileBlocks,
+        encodeFileBlockKey(stage.inode, pageIdx),
+        encodeFileBlock({ ref }),
+      );
       node.blocks += BigInt(BLOCK_SIZE / 512);
     }
   } else if (stage.size === 0n) {
@@ -382,11 +399,10 @@ async function applyStageCommitMutations(
   node.metadataVersion++;
   node.verifiedDigest = stage.contentHash.digest();
 
-  if (existingRaw) {
-    await host.detachEntry(parent, name, decodeDirEntry(existingRaw).targetIno);
-  }
   await host.putInode(node);
-  const entrySeq = await host.attachEntry(parent, name, node);
+  const entrySeq = existingRaw
+    ? (await host.replaceEntry(parent, name, decodeDirEntry(existingRaw).targetIno, node)).entrySeq
+    : await host.attachEntry(parent, name, node);
   host.roots.stages = await host.btree.delete(
     host.roots.stages,
     encodeU64Key(KeyTag.STAGE, stage.stageId),
@@ -556,24 +572,6 @@ export async function sweepRecoveryTrees(
     cleaned = true;
   }
   return { cleaned, remainingOrphans, remainingStages };
-}
-
-async function writeStageDataBlock(
-  host: DiskfsStageHost,
-  stage: FileStageHandle,
-  pageIdx: bigint,
-  block: Uint8Array,
-): Promise<void> {
-  const ref = await host.allocateDataBlock(block);
-  host.roots.fileBlocks = await host.btree.put(
-    host.roots.fileBlocks,
-    encodeFileBlockKey(stage.inode, pageIdx),
-    encodeFileBlock({ ref }),
-  );
-  const node = await host.requireInode(stage.inode);
-  node.blocks += BigInt(BLOCK_SIZE / 512);
-  await host.putInode(node);
-  host.markDirty();
 }
 
 export async function recordOperationReceipt(

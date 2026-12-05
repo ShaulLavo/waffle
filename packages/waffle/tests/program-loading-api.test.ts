@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 import { afterEach, expect, spyOn, test } from "bun:test";
 import { createRuntime, type Runtime, type RuntimeOptions } from "../index.js";
@@ -10,7 +11,7 @@ import {
 } from "../programs/index.js";
 import { DescriptorTable } from "../core/descriptors.js";
 import { createProgramShell } from "./fixtures/program-shell.js";
-import { waitStatus } from "../proc/wait-status.js";
+import { waitStatus } from "../proc/outcome.js";
 import { wasiCat } from "./fixtures/wasi-cat.js";
 import { SharedFilesystem } from "../browser/shared-fs.js";
 
@@ -420,7 +421,7 @@ test("the actual prepared runtime executes through its default prepared preview1
   // A prepared runtime owns its own fresh page graph, not this source suite's page ledger.
   const result = spawnSync(
     process.execPath,
-    [new URL("./fixtures/prepared-program-loading-control.ts", import.meta.url).pathname],
+    [fileURLToPath(new URL("./fixtures/prepared-program-loading-control.ts", import.meta.url))],
     { encoding: "utf8", timeout: 10000 },
   );
   expect(result.stderr).toBe("");
@@ -652,7 +653,7 @@ test("S8: failed activity.fence preserves installed leases and skips package dis
   // Failed physical stop intentionally retains page ownership; isolate in a fresh child process.
   const result = spawnSync(
     process.execPath,
-    [new URL("./fixtures/program-fence-failure-control.ts", import.meta.url).pathname],
+    [fileURLToPath(new URL("./fixtures/program-fence-failure-control.ts", import.meta.url))],
     { encoding: "utf8", timeout: 10000 },
   );
   expect(result.status).toBe(0);

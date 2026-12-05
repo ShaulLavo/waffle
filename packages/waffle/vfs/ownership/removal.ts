@@ -6,6 +6,17 @@ export type RemovalLifecycleState = "active" | "deleting" | "deleted";
 export type RemovalSlotStates = readonly [RemovalLifecycleState, RemovalLifecycleState];
 
 /**
+ * Whether both indexed slots read DELETED, the only proof a removal finished. A stored array
+ * missing a slot never qualifies, whatever the slots it does hold.
+ */
+export const removalFinished = (slots: RemovalSlotStates): boolean =>
+  slots[0] === "deleted" && slots[1] === "deleted";
+
+/** Whether a removal started on these slots and has not yet published DELETED in both. */
+export const removalPending = (slots: RemovalSlotStates): boolean =>
+  (slots[0] !== "active" || slots[1] !== "active") && !removalFinished(slots);
+
+/**
  * Storage-backend handle for two-slot tombstoned workspace removal (Spec Section 9.3).
  * Implemented by both OPFS and IndexedDB volume backends without coupling to diskfs internals.
  */
@@ -13,8 +24,9 @@ export interface TombstoneRemovalBackend {
   /**
    * Open an issued workspace with `create: false` and acquire exclusive physical authority.
    * Rejects with ENOENT if missing (never reformats) or EBUSY if currently mounted/locked.
+   * Calls `onLocked` as soon as it holds exclusive authority, before any other I/O.
    */
-  openExclusiveExisting(volumeId: VolumeId): Promise<TombstoneVolumeSession>;
+  openExclusiveExisting(volumeId: VolumeId, onLocked?: () => void): Promise<TombstoneVolumeSession>;
 }
 
 export interface RemoveExtentContext {
@@ -65,11 +77,12 @@ async function finishRemoval(
   },
 ): Promise<RemovalResult> {
   try {
-    const [slot0, slot1] = await session.readLifecycleSlots();
-    if (slot0 === "deleted" && slot1 === "deleted") {
+    const slots = await session.readLifecycleSlots();
+    if (removalFinished(slots)) {
       await options.catalog?.markDeleted?.(volumeId);
       return { volumeId, state: "deleted", removedExtents: 0, resumedFromDeleting: false };
     }
+    const [slot0, slot1] = slots;
     const resumedFromDeleting = slot0 !== "active" || slot1 !== "active";
 
     // Step 3: Ensure BOTH slots are durably non-active before touching any extent.
@@ -120,6 +133,8 @@ export async function removeWorkspaceTombstoned(
     readonly isMountedInRuntime?: (volumeId: VolumeId) => boolean;
     readonly catalog?: WorkspaceCatalogSink;
     readonly timeoutMs?: number;
+    /** Called once the backend holds exclusive authority, before it reads anything. */
+    readonly onLocked?: () => void;
   } = {},
 ): Promise<RemovalResult> {
   if (options.isMountedInRuntime?.(volumeId)) {
@@ -128,7 +143,7 @@ export async function removeWorkspaceTombstoned(
       `Workspace ${volumeId} is currently mounted; detach before removing`,
     );
   }
-  const session = await backend.openExclusiveExisting(volumeId);
+  const session = await backend.openExclusiveExisting(volumeId, options.onLocked);
   const outcome = Promise.withResolvers<RemovalResult>();
   const deferred = Promise.withResolvers<void>();
   let queued = false;

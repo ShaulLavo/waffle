@@ -1,9 +1,11 @@
 import { fixtureSpawnRequest as request } from "./fixtures/spawn-request.ts";
-import { afterEach, expect, spyOn, test } from "bun:test";
+import { afterEach, expect, setDefaultTimeout, spyOn, test } from "bun:test";
+import { collectGarbage } from "./collect-garbage.ts";
 import { Worker } from "node:worker_threads";
 import { DescriptorTable, type Stream } from "../core/descriptors.js";
-import { connectTestVfsIdentity, createTestVfsConnection } from "./vfs-test-fs.js";
-import { createProcessVfsIdentity, VfsRuntimeClient } from "../vfs/runtime-bridge.js";
+import { createTestVfsConnection, stageTestVfsSuccessor } from "./vfs-test-fs.js";
+import { VfsRuntimeClient } from "../vfs/runtime-bridge.js";
+import { createOwnerHarness } from "./owner-harness.js";
 
 import type { PipeEndpointHandle, PipePublicationRegistryHandle } from "../proc/pipes.js";
 type PipeController = import("../proc/pipes.js").PipeController;
@@ -15,6 +17,9 @@ type WorkerPipeHost = import("../proc/worker-pipes.js").WorkerPipeHost;
 import type { ProcessContext } from "../proc/types.js";
 type ProcessError = import("../proc/types.js").ProcessError;
 import { isolatedProcess } from "./fixtures/isolated-process.js";
+
+// Above collectGarbage's 10 s hang cap, so it, not Bun's 5 s default, decides a failure.
+setDefaultTimeout(30_000);
 
 const isolated = await isolatedProcess();
 const Atomics = isolated.atomics;
@@ -125,6 +130,7 @@ function processFixture(cellsPerProcess = 32, processCapacity = 16) {
     onPipe: (handle) => pair.broker.attach(handle as PipeEndpointHandle),
     pumpPipes: () => pair.broker.pump(),
   });
+  pair.transport.data = { pipeRegistry: pair.registry.handle() };
   processes.adoptRoot(pair.transport);
   const tables: DescriptorTable[] = [];
   cleanups.push(() => {
@@ -132,6 +138,8 @@ function processFixture(cellsPerProcess = 32, processCapacity = 16) {
     processes.dispose();
     supervisor.dispose();
   });
+  const owner = createOwnerHarness({ broker: processes, root: pair.transport });
+  cleanups.push(() => owner.dispose());
   function client(transport: WorkerProcessTransport, host: WorkerPipeHost) {
     const descriptors = new DescriptorTable();
     tables.push(descriptors);
@@ -142,13 +150,7 @@ function processFixture(cellsPerProcess = 32, processCapacity = 16) {
       createPipe: () => host.createPipe(),
       revokeProcess: (pid) => host.revokeProcess(pid),
       postMessage: (message) => pair.messages.push(structuredClone(message)),
-      prepareSpawn: (pid) => {
-        host.registry.registerProcess(pid);
-        return {
-          data: { pipeRegistry: host.registry.handle() },
-          cancel: () => host.registry.collectProcess(pid),
-        };
-      },
+      processOwner: owner.channel(transport),
     });
   }
   const root = client(pair.transport, pair.host);
@@ -158,6 +160,12 @@ function processFixture(cellsPerProcess = 32, processCapacity = 16) {
     processes,
     supervisor,
     root,
+    /** Spawn from the root through the owner and wait for the page to admit the child. */
+    async spawn(spec: ReturnType<typeof request>) {
+      const pid = await root.spawnAsync(1, spec);
+      await owner.admitted(pid);
+      return pid;
+    },
     child(pid: number) {
       const transport = structuredClone(processes.get(pid)!);
       const data = transport.data as { pipeRegistry: PipePublicationRegistryHandle };
@@ -474,9 +482,7 @@ async function runChildPipeTransfers(
 
 test("a real child worker repeatedly creates and transfers pipes beyond one registry page", async () => {
   const f = processFixture(128);
-  const pid = f.root.spawn(1, request());
-  await f.flush();
-  await f.supervisor.start(pid);
+  const pid = await f.spawn(request());
   await runChildPipeTransfers(f, pid, 40);
 });
 
@@ -486,10 +492,8 @@ test("sixteen distinct child workers each use IPC and return their registry cell
   const baseline = f.registry.cellsInUse;
   const pids = new Set<number>();
   for (let child = 0; child < 16; child++) {
-    const pid = f.root.spawn(1, request());
+    const pid = await f.spawn(request());
     pids.add(pid);
-    await f.flush();
-    await f.supervisor.start(pid);
     // Three pipes per child exceed 32 total pipelines as well as the tiny shared hint.
     // Workers are serial so every iteration owns and joins only one actual child thread.
     await runChildPipeTransfers(f, pid, 3);
@@ -554,7 +558,9 @@ function rootRuntime(
     quiesce: (pid) => registry.collectProcess(pid),
     onError: (error) => diagnostics.push(error),
   });
+  transport.data = { pipeRegistry: registry.handle() };
   processes.adoptRoot(transport);
+  const owner = createOwnerHarness({ broker: processes, root: transport });
   const descriptors = new DescriptorTable();
   const postMessage = (message: WorkerProcessMessage) => messages.push(structuredClone(message));
   const host = new WorkerPipeHost({ transport, registry, postMessage, pipe });
@@ -564,18 +570,13 @@ function rootRuntime(
     codec: host.codec(),
     postMessage,
     createPipe: () => host.createPipe(),
-    prepareSpawn: (pid) => {
-      registry.registerProcess(pid);
-      return {
-        data: { pipeRegistry: registry.handle() },
-        cancel: () => registry.collectProcess(pid),
-      };
-    },
+    processOwner: owner.channel(transport),
   });
   const flush = async () => {
     while (messages.length) await processes.handle(messages.shift()!);
   };
   cleanups.push(() => {
+    owner.dispose();
     descriptors.dispose();
     processes.dispose();
     supervisor.dispose();
@@ -593,6 +594,12 @@ function rootRuntime(
     descriptors,
     root,
     flush,
+    /** Spawn from the root through the owner and wait for the page to admit the child. */
+    async spawn(spec: ReturnType<typeof request>) {
+      const pid = await root.spawnAsync(rootState.pid, spec);
+      await owner.admitted(pid);
+      return pid;
+    },
     diagnostics,
     terminated: () => terminated,
     /** The child's own side of an admitted process, from its cloned worker transport. */
@@ -624,10 +631,8 @@ test("3001 pipe-backed spawn/waitJob cycles recycle a two-slot runtime and root 
   const directoryBytes = transport.directory.byteLength;
   let stale: PipeEndpoint | undefined;
   async function recycleChild(iteration: number): Promise<void> {
-    const pid = root.spawn(rootState.pid, request()),
-      job = root.jobOf(pid);
-    await flush();
-    await supervisor.start(pid);
+    const pid = await f.spawn(request());
+    const job = root.jobOf(pid);
     const { descriptors: childDescriptors, client: child } = f.child(pid);
     try {
       const [reader, writer] = child.createPipe();
@@ -694,13 +699,9 @@ async function churnChild(
     throw new Error("pipe factory returned a non-pipe stream");
   const writerFd = f.descriptors.open(writer, 3n, 3n);
   const job = f.rootState.job;
-  const pid = f.root.spawn(
-    f.rootState.pid,
-    request({ job, fds: [{ child: 1, parent: writerFd }] }),
-  );
+  const pid = await f.spawn(request({ job, fds: [{ child: 1, parent: writerFd }] }));
   f.descriptors.close(writerFd);
   await f.flush();
-  await f.supervisor.start(pid);
   const admitted = f.processes.get(pid)!;
   expect(admitted.resources.length).toBeGreaterThan(0);
   for (const token of admitted.resources) held.tokens.push(new WeakRef(token as object));
@@ -715,12 +716,11 @@ async function churnChild(
   await f.flush();
   return { pid, reader };
 }
-async function liveAfterGc(refs: readonly WeakRef<object>[]): Promise<number> {
-  await Bun.sleep(0);
-  Bun.gc(true);
-  await Bun.sleep(0);
-  Bun.gc(true);
-  return refs.filter((ref) => ref.deref() !== undefined).length;
+/** How many of `refs` stay live once at most `allowed` do, or the collection hang cap passes. */
+async function liveAfterGc(refs: readonly WeakRef<object>[], allowed: number): Promise<number> {
+  const live = () => refs.filter((ref) => ref.deref() !== undefined).length;
+  await collectGarbage(() => live() <= allowed);
+  return live();
 }
 
 // Chromium holds about 4,096 pipe-sized shared buffers per page. Every child of a long-lived
@@ -740,8 +740,8 @@ test("a long-lived root's reaped children release their records and pipe buffers
     expect(f.pipes.size).toBe(0);
   }
   // A conservative stack scan may pin the last few; everything older must be gone.
-  expect(await liveAfterGc(held.records)).toBeLessThanOrEqual(8);
-  expect(await liveAfterGc(held.tokens)).toBeLessThanOrEqual(8);
+  expect(await liveAfterGc(held.records, 8)).toBeLessThanOrEqual(8);
+  expect(await liveAfterGc(held.tokens, 8)).toBeLessThanOrEqual(8);
   expect(f.diagnostics).toEqual([]);
   f.supervisor.exit(f.rootState.pid, 0);
   f.processes.releaseRoot(f.rootState.pid);
@@ -764,7 +764,7 @@ test("an unwaited zombie keeps its exit status but not its transferred pipe buff
     expect(f.supervisor.get(pid)?.retirement?.kind).toBe("complete");
     zombies.push(pid);
   }
-  expect(await liveAfterGc(held.tokens)).toBeLessThanOrEqual(4);
+  expect(await liveAfterGc(held.tokens, 4)).toBeLessThanOrEqual(4);
   // Zombie semantics: each child stays waitable with its status until the parent collects it.
   for (const [index, pid] of zombies.entries()) {
     expect(f.root.childExited(f.rootState.pid, pid)).toBe(true);
@@ -779,10 +779,9 @@ test("authorized worker kill freezes publication before parent-visible completio
   const f = processFixture();
   const [reader, writer] = f.host.createPipe();
   const fd = f.root.options.descriptors.open(writer, 127n, 63n);
-  const pid = f.root.spawn(1, request({ fds: [{ child: 17, parent: fd }] }));
+  const pid = await f.spawn(request({ fds: [{ child: 17, parent: fd }] }));
   f.root.options.descriptors.close(fd);
   await f.flush();
-  await f.supervisor.start(pid);
   const { guest } = f.child(pid);
   const inherited = guest.options.descriptors.get(17)!.resource as PipeEndpoint;
   expect(inherited.tryWrite([encoder.encode("good")])).toBe(4);
@@ -812,9 +811,7 @@ test("authorized worker kill freezes publication before parent-visible completio
 
 test("a parent kill freezes descendant-created pipes not yet known to the broker", async () => {
   const f = processFixture();
-  const pid = f.root.spawn(1, request());
-  await f.flush();
-  await f.supervisor.start(pid);
+  const pid = await f.spawn(request());
   const { host } = f.child(pid);
   const [reader, writer] = host.createPipe();
   expect(f.broker.size).toBe(0);
@@ -857,16 +854,21 @@ test("pipe codec composes actual filesystem transfers without stealing file owne
   const [reader, writer] = f.host.createPipe();
   const pipeFd = parent.open(writer, 127n, 63n);
   cleanups.push(() => reader.close());
-  const identity = createProcessVfsIdentity(filesystem.connection);
-  const exporter = f.host.codec(createFilesystemDescriptorCodec(filesystem, identity));
+  const exporter = f.host.codec(createFilesystemDescriptorCodec(filesystem));
   f.registry.registerProcess(2);
-  const file = exporter.export(parent.get(fileFd)!, 2),
+  const file = exporter.export(parent.get(fileFd)!, 2) as { kernelFd: number },
     pipe = exporter.export(parent.get(pipeFd)!, 2);
   expect(isWorkerPipeDescriptorToken(file)).toBe(false);
   expect(isWorkerPipeDescriptorToken(pipe)).toBe(true);
+  // The owner's SPAWN_FDS clones the described kernel fd; the child sees only the clone.
+  const { staged, connection: targetConnection } = await stageTestVfsSuccessor(
+    filesystem.connection,
+    [file.kernelFd],
+  );
+  staged.publish();
+  const cloned = { ...file, kernelFd: staged.kernelFds[0]! };
   parent.close(fileFd);
   parent.close(pipeFd);
-  const targetConnection = connectTestVfsIdentity(identity);
   const childFilesystem = new VfsRuntimeClient(targetConnection.client);
   cleanups.push(() => {
     childFilesystem.dispose();
@@ -875,7 +877,7 @@ test("pipe codec composes actual filesystem transfers without stealing file owne
   const target = new DescriptorTable();
   cleanups.push(() => target.dispose());
   const importer = f.broker.codec(createFilesystemDescriptorCodec(childFilesystem));
-  target.add(importer.import(structuredClone(file), 2), {
+  target.add(importer.import(structuredClone(cloned), 2), {
     rightsBase: 127n,
     rightsInheriting: 63n,
   });

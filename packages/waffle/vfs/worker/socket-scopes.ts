@@ -261,6 +261,18 @@ export class SocketScopeRegistry {
     }
   }
 
+  async discardBinding(scopeId: number, bindingId: number): Promise<void> {
+    const bindings = this.scopes.get(scopeId)?.bindings;
+    const entry = bindings?.get(bindingId);
+    if (!bindings || !entry) return;
+    bindings.delete(bindingId);
+    try {
+      await unlinkSocketEntry(entry.parentRoot, entry.leaf, entry.ino);
+    } finally {
+      await entry.parentRoot.close();
+    }
+  }
+
   async closeScope(scopeId: number): Promise<void> {
     const scope = this.scopes.get(scopeId);
     if (!scope) return;

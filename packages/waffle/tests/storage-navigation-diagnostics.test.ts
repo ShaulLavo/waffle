@@ -2,6 +2,7 @@ import { expect, mock, test } from "bun:test";
 import { resolve } from "node:path";
 import type { Browser, BrowserContext, Page } from "playwright";
 import { BrowserRunnerLifecycle } from "../testing/browser-runner-lifecycle.ts";
+import { browserNavigationTimeoutMs } from "../testing/browser-timeouts.ts";
 import {
   NavigationDiagnostics,
   navigationServerError,
@@ -183,7 +184,9 @@ test("successful navigation preserves the target and stays silent", async () => 
     report,
   });
 
-  expect(fixture.page.goto).toHaveBeenCalledWith("http://127.0.0.1:33049/");
+  expect(fixture.page.goto).toHaveBeenCalledWith("http://127.0.0.1:33049/", {
+    timeout: browserNavigationTimeoutMs,
+  });
   expect(report).not.toHaveBeenCalled();
   expectListenersRemoved(fixture);
 });

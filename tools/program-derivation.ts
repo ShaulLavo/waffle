@@ -32,7 +32,7 @@ export function transformationProvenance() {
   const packaged = new URL("./program-transformer.json", import.meta.url);
   if (
     existsSync(packaged) ||
-    new URL(".", import.meta.url).pathname.endsWith("/tooling/program/")
+    new URL(".", import.meta.url).href.endsWith("/tooling/program/")
   ) {
     const provenance = record(JSON.parse(readFileSync(packaged, "utf8")));
     assert.ok(typeof provenance.commit === "string");

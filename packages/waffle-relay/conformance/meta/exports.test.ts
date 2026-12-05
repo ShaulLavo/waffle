@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 // The kept-export check: names that survive the cutover stay importable through the package's own
 // export map, under Bun (source) and Node (built dist).
 import { expect, test } from "bun:test";
@@ -26,7 +27,7 @@ test("kept exports resolve under Node from the built package", () => {
       `if (typeof (await import(${JSON.stringify(specifier)}))[${JSON.stringify(name)}] !== "function") throw new Error(${JSON.stringify(`${specifier} ${name}`)});`,
   ).join("\n");
   execFileSync("node", ["--input-type=module", "-e", script], {
-    cwd: new URL("../..", import.meta.url).pathname,
+    cwd: fileURLToPath(new URL("../..", import.meta.url)),
     stdio: "pipe",
   });
 });

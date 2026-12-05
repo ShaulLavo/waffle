@@ -961,6 +961,29 @@ function loadPackageReceiptBytes(
   return { fileBytes, hasTrackedCargoToml };
 }
 
+async function downloadVerifiedUpstream(
+  payload: RequiredUpstreamPayload,
+  candidates: readonly string[],
+  download: typeof releaseDownload,
+  signal: AbortSignal | undefined,
+): Promise<Uint8Array> {
+  const failures: unknown[] = [];
+  for (const url of candidates) {
+    try {
+      const response = await download(url, { signal });
+      if (!response.ok) await response.body?.cancel();
+      assert.ok(response.ok, `Upstream download failed (${response.status}): ${url}`);
+      const bytes = new Uint8Array(await response.arrayBuffer());
+      assert.equal(sha256(bytes), payload.sha256, `Upstream SHA-256 mismatch for ${url}`);
+      return bytes;
+    } catch (error) {
+      if (signal?.aborted || candidates.length === 1) throw error;
+      failures.push(error);
+    }
+  }
+  throw new AggregateError(failures, `Unable to stage verified upstream payload ${payload.name}`);
+}
+
 /**
  * Ensures every pinned external upstream payload declared by a family is present locally and
  * hash-verified before building its corresponding-source archive.
@@ -970,7 +993,12 @@ export async function ensurePinnedUpstreamPayloads(
   sourceCommit: string,
   sourceDirectory: string,
   existingInputs: readonly UpstreamPayloadInput[] = [],
-  options: { readonly cacheDir?: string; readonly signal?: AbortSignal } = {},
+  options: {
+    readonly cacheDir?: string;
+    readonly signal?: AbortSignal;
+    readonly download?: typeof releaseDownload | false;
+    readonly mirrors?: ReadonlyMap<string, readonly string[]>;
+  } = {},
 ): Promise<UpstreamPayloadInput[]> {
   const { fileBytes, hasTrackedCargoToml } = loadPackageReceiptBytes(
     repoRoot,
@@ -1001,11 +1029,17 @@ export async function ensurePinnedUpstreamPayloads(
       });
       continue;
     }
+    assert.ok(
+      options.download !== false,
+      `Missing verified upstream payload ${req.name} (${req.sha256}). Run bun tools/prepare-program-source-archive-tests.ts to populate the cache.`,
+    );
     assert.ok(req.url, `Missing local upstream payload ${req.name} (${req.sha256}) with no URL`);
-    const response = await releaseDownload(req.url, { signal: options.signal });
-    assert.ok(response.ok, `Upstream download failed (${response.status}): ${req.url}`);
-    const bytes = new Uint8Array(await response.arrayBuffer());
-    assert.equal(sha256(bytes), req.sha256, `Upstream SHA-256 mismatch for ${req.name}`);
+    const bytes = await downloadVerifiedUpstream(
+      req,
+      options.mirrors?.get(req.url) ?? [req.url],
+      options.download ?? releaseDownload,
+      options.signal,
+    );
     mkdirSync(primaryCache, { recursive: true });
     const destination = resolve(primaryCache, req.sha256);
     const temporary = `${destination}.${process.pid}.tmp`;
