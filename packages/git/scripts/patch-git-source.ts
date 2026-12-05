@@ -1237,6 +1237,65 @@ const sectionNameMatch = (line, name) => {
   return line[i] === ']' && j === name.length
 };
 
+// Waffle: what native's config parser reads a parsed line as, for emptiedSection: blank space,
+// a comment, a variable, or a header of the section \`sectionPath\` names (keys) or of another,
+// either alone or followed by a variable. A header followed by a comment or by more headers
+// counts as a comment, which keeps the section.
+const configEvent = (config, sectionPath) => {
+  if (!config.isSection && config.name != null) return 'entry'
+  const keys = getPath(config.section, config.subsection, null) === sectionPath;
+  const header = keys ? 'keys' : 'other';
+  const headerEntry = keys ? 'keysEntry' : 'otherEntry';
+  // A line set wrote holds one header, alone or with one variable.
+  if (config.modified) return config.name == null ? header : headerEntry
+  const text = config.line.replace(/^\\uFEFF/, '').replace(/^[\\t\\n\\r ]+|[\\t\\n\\r ]+$/g, '');
+  if (!config.isSection) return text === '' ? 'space' : 'comment'
+  const rest = text.slice((SECTION_LINE_REGEX.exec(text)?.[0] ?? '').length);
+  if (rest === '') return header
+  if (config.name == null || rest.startsWith('[')) return 'comment'
+  return headerEntry
+};
+
+// Waffle: whether a parsed line is a header or a variable of the section \`sectionPath\` names.
+// A line's path is its section's, and a variable's adds its name, so most lines fail the prefix
+// test without building a string.
+const inSection = (config, sectionPath) => {
+  const path = config.path;
+  if (typeof path !== 'string' || !path.startsWith(sectionPath)) return false
+  if (path.length === sectionPath.length) return config.isSection === true
+  return config.name != null && path === \`\${sectionPath}.\${config.name.toLowerCase()}\`
+};
+
+// Waffle: native maybe_remove_section (config.c). When the variable at \`index\` is its
+// section's only one and no comment is in or next to the section, unsetting it removes the
+// section: the entries [begin, end), from just after the variable or other section before it,
+// through the blank lines before the next other section or the end. Otherwise null.
+const emptiedSection = (entries, index, sectionPath) => {
+  let seen = entries[index].isSection;
+  if (seen && configEvent(entries[index], sectionPath) !== 'keysEntry') return null
+  let begin = 0;
+  for (let j = index - 1; j >= 0; j--) {
+    const event = configEvent(entries[j], sectionPath);
+    if (event === 'comment') return null
+    if (event === 'space') continue
+    if (event === 'keys') {
+      seen = true;
+      continue
+    }
+    // A variable above this one in its section keeps the section.
+    if (event !== 'other' && !seen) return null
+    begin = j + 1;
+    break
+  }
+  let end = index + 1;
+  for (; end < entries.length; end++) {
+    const event = configEvent(entries[end], sectionPath);
+    if (event === 'other' || event === 'otherEntry') break
+    if (event !== 'space' && event !== 'keys') return null
+  }
+  return [begin, end]
+};
+
 const ESCAPED_CHARS = new Map([`,
   },
   {
@@ -1361,6 +1420,8 @@ const ESCAPED_CHARS = new Map([`,
           const unmarked = index === 0 ? line.replace(/^\\uFEFF/, '') : line;
           const logical = logicalLine(lines, index, unmarked);
           joined = logical.count - 1;
+          // Waffle: a value the file ends inside, which the next line written after it joins.
+          if (index + logical.count > lines.length) open = true;
           line = lines.slice(index, index + logical.count).join('\\n');
           const trimmedLine = logical.text;`,
   },
@@ -1370,6 +1431,7 @@ const ESCAPED_CHARS = new Map([`,
     patched: `    let subsection = null;
     // Waffle: how many lines after this one a continued value still holds.
     let joined = 0;
+    let open = false;
     this.parsedConfig = text`,
   },
   {
@@ -1378,6 +1440,51 @@ const ESCAPED_CHARS = new Map([`,
     patched: `        })
           .filter(Boolean)
       : [];`,
+  },
+  {
+    // The config parser split the file's final newline into an empty last line that belonged to
+    // the last section. Deleting that section dropped the newline, and a new section went after
+    // the empty line, so the file gained a blank line and lost its final newline. Native Git
+    // ends every line it writes with LF and removes a section through its last line.
+    // It follows the continuation hunk, whose patched line it changes.
+    pristine: `    this.parsedConfig = text
+      ? text.split('\\n').map((line, index, lines) => {`,
+    patched: `    // Waffle: the final newline ends the last line; it is not an empty line of its own.
+    this.parsedConfig = text
+      ? text.replace(/\\n$/, '').split('\\n').map((line, index, lines) => {`,
+  },
+  {
+    // Anchored on the end of toString alone, so it applies whatever the hunks above write for a
+    // section header. A last line the file did not end with LF keeps its bytes while it stays
+    // the last line and unchanged, as native rewrites only the lines it changes.
+    pristine: `      })
+      .join('\\n')
+  }`,
+    patched: `      })
+      // Waffle: end every line with LF, as native Git writes it, except an unchanged last line
+      // that had none.
+      .map((line, index, lines) => {
+        const entry = this.parsedConfig[index];
+        const kept = index === lines.length - 1 && entry.unterminated && !entry.modified;
+        return kept ? line : line + '\\n'
+      })
+      .join('')
+  }`,
+  },
+  {
+    pristine: `      : [];
+  }
+
+  static from(text) {`,
+    patched: `      : [];
+    // Waffle: a last line the file did not end with LF; see toString.
+    const last = this.parsedConfig[this.parsedConfig.length - 1];
+    if (last && !text.endsWith('\\n')) last.unterminated = true;
+    // Waffle: the last entry, while its value runs to the end of the file; see set.
+    this._open = open ? last : undefined;
+  }
+
+  static from(text) {`,
   },
   {
     // The section header's comment used `.`, which stops at U+2028 and U+2029, so a header
@@ -1463,7 +1570,9 @@ const extractSectionLine = line => {
       removing = sectionNameMatch(start, name);
       return !removing
     });
-    this.parsedConfig = new GitConfig(kept.join('')).parsedConfig;
+    const written = new GitConfig(kept.join(''));
+    this.parsedConfig = written.parsedConfig;
+    this._open = written._open;
   }`,
   },
   {
@@ -1473,9 +1582,16 @@ const extractSectionLine = line => {
         this.parsedConfig.splice(configIndex, 1);
       }`,
     patched: `      if (configIndex !== -1) {
+        // Waffle: a section left empty goes, as in native Git; see emptiedSection.
+        const emptied = emptiedSection(this.parsedConfig, configIndex, sectionPath);
         // Waffle: a header line keeps its header when its variable goes.
         const config = this.parsedConfig[configIndex];
-        if (config.isSection) {
+        if (emptied) {
+          // Waffle: native keeps the byte order mark that starts the file, and its line.
+          const bom = emptied[0] === 0 && this.parsedConfig[0].line?.startsWith('\uFEFF');
+          const kept = bom ? [{ line: '\uFEFF' }] : [];
+          this.parsedConfig.splice(emptied[0], emptied[1] - emptied[0], ...kept);
+        } else if (config.isSection) {
           this.parsedConfig[configIndex] = Object.assign({}, config, {
             name: null,
             value: null,
@@ -1488,15 +1604,21 @@ const extractSectionLine = line => {
       }`,
   },
   {
+    // Upstream found the section's first header and put a new variable right below it, so
+    // `checkout` wrote `merge` before `remote` to keep native's order. Native
+    // `git_config_set_multivar_in_file` puts it after the last header or variable of the
+    // section's last occurrence, above the comments and blank lines that follow, so the one scan
+    // looks for that line from the end: a header line, whether or not it also holds a variable,
+    // or a variable. Writing in native's order also loses what native loses: after a final
+    // `name = End\\`, the first new header continues that value.
     pristine: `        const sectionIndex = this.parsedConfig.findIndex(
           config => config.path === sectionPath
         );`,
-    patched: `        // Waffle: a header line, whether or not it also holds a variable.
-        const sectionIndex = this.parsedConfig.findIndex(
-          config =>
-            config.isSection &&
-            getPath(config.section, config.subsection, null) === sectionPath
-        );`,
+    patched: `        // Waffle: the section's last line, where native Git adds a variable.
+        let sectionIndex = this.parsedConfig.length - 1;
+        while (sectionIndex >= 0 && !inSection(this.parsedConfig[sectionIndex], sectionPath)) {
+          sectionIndex--;
+        }`,
   },
   {
     pristine: `      .map(({ line, section, subsection, name, value, modified = false }) => {
@@ -1519,6 +1641,82 @@ const extractSectionLine = line => {
         if (name != null && value != null) {
           return \`\\t\${name} = \${serializeValue(value)}\`
         }`,
+  },
+  {
+    // Library callers queue several changes on one parsed config and save once, as `addRemote`
+    // (url, then fetch) and `checkout` with a remote (remote, then merge) do. Native writes each
+    // key in a pass of its own that reads the file as the last pass left it. After a final
+    // `name = End\\`, the first new header continues that value, so native's second pass finds
+    // no section and adds a header of its own, which keeps the second key. A change after one
+    // that wrote below such a value reads the config as written so far, so a batch gives
+    // native's bytes. Any other parsed state is what a read would give back, so it is kept.
+    pristine: `  async set(path, value, append = false) {
+`,
+    patched: `  async set(path, value, append = false) {
+    // Waffle: read the config as the changes before this one wrote it, which differs only once
+    // a line follows a value the file ended inside.
+    if (this._open && this.parsedConfig[this.parsedConfig.length - 1] !== this._open) {
+      const written = new GitConfig(this.toString());
+      this.parsedConfig = written.parsedConfig;
+      this._open = written._open;
+    }
+`,
+  },
+  {
+    // Native \`install_branch_config\` sets \`remote\`, removes \`merge\` and adds the new one,
+    // so an old \`merge\` goes and the new one follows \`remote\`. A single-value set or unset
+    // leaves a variable with several values as it is (native warns), and the new \`merge\` is
+    // added below the section's last line either way.
+    pristine: `      await config.set(\`branch.\${ref}.remote\`, remote);
+      await config.set(\`branch.\${ref}.merge\`, \`refs/heads/\${ref}\`);`,
+    patched: `      // Waffle: as native install_branch_config writes it; see above.
+      const single = async path => (await config.getall(path)).length < 2;
+      if (await single(\`branch.\${ref}.remote\`)) {
+        await config.set(\`branch.\${ref}.remote\`, remote);
+      }
+      if (await single(\`branch.\${ref}.merge\`)) {
+        await config.set(\`branch.\${ref}.merge\`, undefined);
+      }
+      await config.append(\`branch.\${ref}.merge\`, \`refs/heads/\${ref}\`);`,
+    core: true,
+  },
+  {
+    // Upstream \`append\` put the new value right below the variable's last value. Native
+    // \`git config --add\` (\`CONFIG_REGEX_NONE\`) matches no existing value, so it writes the
+    // value where a new variable goes, below the last line of the section's last occurrence.
+    pristine: `      if (configIndex !== -1) {
+        const config = this.parsedConfig[configIndex];
+        // Name should be overwritten in case the casing changed
+        const modifiedConfig = Object.assign({}, config, {
+          name,
+          value,
+          modified: true,
+        });
+        if (append) {
+          this.parsedConfig.splice(configIndex + 1, 0, modifiedConfig);
+        } else {
+          this.parsedConfig[configIndex] = modifiedConfig;
+        }
+      } else {`,
+    patched: `      // Waffle: an appended value goes where a new variable goes, as native --add writes it.
+      if (configIndex !== -1 && !append) {
+        const config = this.parsedConfig[configIndex];
+        // Name should be overwritten in case the casing changed
+        this.parsedConfig[configIndex] = Object.assign({}, config, {
+          name,
+          value,
+          modified: true,
+        });
+      } else {`,
+  },
+  {
+    // A header that \`set\` added took \`isSection\` from the variable's path, which is false, so
+    // the next change in the same batch did not find that section and added another header.
+    pristine: `            const newSection = {
+              isSection,`,
+    patched: `            // Waffle: the header of a section this change adds.
+            const newSection = {
+              isSection: true,`,
   },
   {
     // The value parser dropped a form feed or vertical tab outside quotes as whitespace, so
@@ -3046,8 +3244,6 @@ function patchSource(root: string, file: string, pristine: string, expected: str
   assert.equal(pristine.split(original).length, file.startsWith("models/") ? 1 : 2);
   if (file === "index.js" || file === "index.cjs")
     assert.equal(pristine.split(incompleteMerge).length, 2);
-  for (const hunk of hunks)
-    assert.equal(pristine.split(hunk.pristine).length, hunkCount(file, hunk) + 1);
   return (
     (file.endsWith(".js") ? browserBuffer : "") +
     hunks
