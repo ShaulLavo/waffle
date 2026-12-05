@@ -150,6 +150,7 @@ export type RuntimeFilesystem = Omit<
   | "abandon"
   | "handOutLanes"
   | "detachSibling"
+  | "beginShutdown"
   | "beginRuntimeDispose"
   | "drainForDisposal"
   | "stopWatches"

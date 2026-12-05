@@ -53,6 +53,23 @@ function deadlineRuntime(onDispose?: (dispose: () => Promise<void>) => Promise<v
   });
 }
 
+/** A memory runtime over a healthy kernel that records its shutdown request and its stop. */
+function recordedRuntime() {
+  const events: string[] = [];
+  const Kernel = kernelWorkerClass({ onStop: () => events.push("stop") });
+  class Recording extends Kernel {
+    override postMessage(message: KernelWorkerRequest): void {
+      if (message.type === "dispose") events.push("shutdown");
+      super.postMessage(message);
+    }
+  }
+  const runtime = createRuntime({
+    filesystem: { storage: "memory", shutdownTimeoutMs: DEADLINE_MS },
+    workers: { fs: () => new Recording() as unknown as Worker },
+  });
+  return { runtime, events };
+}
+
 /** Outlive the deadline: a deadline left armed would fail the kernel by now. */
 const pastDeadline = () => Bun.sleep(DEADLINE_MS * 3);
 
@@ -138,18 +155,7 @@ test("the longest timer delay is a valid shutdownTimeoutMs", async () => {
 });
 
 test("an onDispose hook slower than the deadline never spends the healthy kernel's time", async () => {
-  const events: string[] = [];
-  const Kernel = kernelWorkerClass({ onStop: () => events.push("stop") });
-  class Recording extends Kernel {
-    override postMessage(message: KernelWorkerRequest): void {
-      if (message.type === "dispose") events.push("shutdown");
-      super.postMessage(message);
-    }
-  }
-  const runtime = createRuntime({
-    filesystem: { storage: "memory", shutdownTimeoutMs: DEADLINE_MS },
-    workers: { fs: () => new Recording() as unknown as Worker },
-  });
+  const { runtime, events } = recordedRuntime();
   await runtime.filesystem.ready();
   runtime.onDispose(async () => {
     await pastDeadline();
@@ -162,18 +168,7 @@ test("an onDispose hook slower than the deadline never spends the healthy kernel
 });
 
 test("a filesystem section open past the deadline never stops the healthy kernel", async () => {
-  const events: string[] = [];
-  const Kernel = kernelWorkerClass({ onStop: () => events.push("stop") });
-  class Recording extends Kernel {
-    override postMessage(message: KernelWorkerRequest): void {
-      if (message.type === "dispose") events.push("shutdown");
-      super.postMessage(message);
-    }
-  }
-  const runtime = createRuntime({
-    filesystem: { storage: "memory", shutdownTimeoutMs: DEADLINE_MS },
-    workers: { fs: () => new Recording() as unknown as Worker },
-  });
+  const { runtime, events } = recordedRuntime();
   await runtime.filesystem.ready();
   const identity = runtime.filesystem.createIdentity();
   const section = new FilesystemSection(identity);

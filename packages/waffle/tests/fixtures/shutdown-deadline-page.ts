@@ -4,6 +4,7 @@ import { ProcessSupervisor } from "../../proc/supervisor.js";
 import type { VfsIdentity } from "../../vfs/runtime-bridge.js";
 import { VfsOwnerLostError } from "../../vfs/transport/lane-layout.js";
 import type { KernelWorkerRequest } from "../../vfs/worker/protocol.js";
+import { startApp } from "./app-launch.js";
 import { successorAfterRelease } from "./kept-page-startup.js";
 import { kernelWorkerClass } from "./runtime-kernel-worker.js";
 
@@ -193,9 +194,10 @@ async function disposedReport(runtime: Runtime, heldAtStop: () => boolean | unde
  */
 async function fence() {
   let heldAtStop: boolean | undefined;
-  let lane: VfsIdentity | undefined;
+  // Minted once the runtime is ready; the kernel and the fence read it later.
+  const lane: { identity?: VfsIdentity } = {};
   const kernel = silentKernel(
-    (message) => message.type === "detachLane" && message.laneId === lane?.laneId,
+    (message) => message.type === "detachLane" && message.laneId === lane.identity?.laneId,
     () => {
       heldAtStop ??= pageHeld();
     },
@@ -206,7 +208,7 @@ async function fence() {
     workers: { fs: kernel.worker },
     processHost: processHost((options) => ({
       suspend: () => {
-        release ??= options.filesystem.quiesce(lane!);
+        release ??= options.filesystem.quiesce(lane.identity!);
       },
       quiesce: async () => {
         await release;
@@ -214,7 +216,7 @@ async function fence() {
     })),
   });
   await runtime.filesystem.ready();
-  lane = runtime.filesystem.createIdentity();
+  lane.identity = runtime.filesystem.createIdentity();
   await runtime.processes();
   const report = await disposedReport(runtime, () => heldAtStop);
   return { ...report, dropped: kernel.dropped };
@@ -238,29 +240,14 @@ async function launch() {
   await runtime.filesystem.ready();
   const launching = Promise.withResolvers<void>();
   let statFailure: unknown;
-  runtime.registerAdapter("test", async () => {
+  const { starting } = await startApp(runtime, async () => {
     launching.resolve();
     await runtime.filesystem.stat("/").catch((failure: unknown) => {
       statFailure = failure;
     });
     return { terminate() {} };
   });
-  runtime.registerProgram("/app", {
-    adapter: "test",
-    module: new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])),
-    cooperative: true,
-  });
-  const supervisor = await (await runtime.processes()).ready();
-  const root = supervisor.createRoot();
-  const child = supervisor.reserveSpawn(root, {
-    executable: "/app",
-    argv: [],
-    env: {},
-    cwd: "/",
-    job: 0,
-    fds: [],
-  });
-  void supervisor.start(child).catch(() => {});
+  void starting.catch(() => {});
   await launching.promise;
   const report = await disposedReport(runtime, () => heldAtStop);
   return { ...report, stat: lossReport(statFailure), dropped: kernel.dropped };
