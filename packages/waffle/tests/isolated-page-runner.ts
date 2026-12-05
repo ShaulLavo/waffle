@@ -44,6 +44,7 @@ export interface IsolatedPageRun {
   /** Parent of the disposable mkdtemp browser TMPDIR. */
   readonly scratchRoot: string;
   readonly scratchPrefix: string;
+  /** 0 lets the system pick a free port; the run logs the one it got. */
   readonly port: number;
   /** Served path to source module, bundled for the browser relative to the tests directory. */
   readonly sources: Readonly<Record<string, string>>;
@@ -103,7 +104,6 @@ export async function runIsolatedPages(run: IsolatedPageRun): Promise<void> {
       JSON.stringify({
         resources: run.label,
         scratch,
-        port: run.port,
         entries: run.entries ?? Object.keys(run.sources),
       }),
     );
@@ -126,6 +126,7 @@ export async function runIsolatedPages(run: IsolatedPageRun): Promise<void> {
         return new Response(script ?? "Not found", { status: script ? 200 : 404, headers });
       },
     });
+    console.log(JSON.stringify({ serving: run.label, port: server.port }));
     for (const name of run.names) {
       if (!Object.hasOwn(engines, name)) throw Error(`Unknown browser ${name}`);
       await inPage(run, name as Engine, server.url.href, scratch, browsers, contexts);
