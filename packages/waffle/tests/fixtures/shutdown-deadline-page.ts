@@ -100,7 +100,46 @@ async function construction() {
   };
 }
 
+/**
+ * A kernel that never answers a page `stat`, and whose every terminate throws. The deadline fails
+ * the pending call with the kernel's loss, and disposal reports that loss beside the stop failure
+ * while the page stays reserved.
+ */
+async function unstoppable() {
+  const stuck = new Error("terminate failed");
+  let stops = 0;
+  const kernel = silentKernel("stat", () => {
+    stops++;
+    throw stuck;
+  });
+  const runtime = createRuntime({
+    filesystem: { storage: "memory", shutdownTimeoutMs: SHUTDOWN_TIMEOUT_MS },
+    workers: { fs: kernel.worker },
+  });
+  await runtime.filesystem.ready();
+  const pending = runtime.filesystem.stat("/").then(
+    () => undefined,
+    (failure: unknown) => failure,
+  );
+  const error = await runtime.dispose().then(
+    () => undefined,
+    (failure: unknown) => failure,
+  );
+  const errors = error instanceof AggregateError ? error.errors : [];
+  return {
+    pending: lossReport(await pending),
+    aggregate: error instanceof AggregateError,
+    reserved: error instanceof Error && /the page stays reserved/.test(error.message),
+    loss: lossReport(errors[0]),
+    stopFailure: errors[1] === stuck,
+    stopsTried: stops >= 2,
+    guardHeld: pageHeld(),
+    dropped: kernel.dropped,
+  };
+}
+
 const modes: Record<string, () => Promise<unknown>> = {
+  unstoppable,
   dispose: () => dispose("dispose"),
   drain: () => dispose("drain"),
   quiesce: () => dispose("detachLane"),

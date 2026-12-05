@@ -83,9 +83,11 @@ request asks again. Without a handler, a takeover releases at once. Give `reques
 `timeoutMs` longer than the owner's `releaseTimeoutMs` plus its final flush.
 
 Disposing a runtime gives its filesystem kernel `filesystem.shutdownTimeoutMs` (default 10,000 ms)
-to finish, final flush included. A kernel still running then is terminated, which releases its
-workspace locks, and `dispose()` rejects saying writes it had not synced may be lost. Raise it for a
-workspace whose final flush takes longer.
+for each step that waits on it, final flush included; the runtime's own cleanup between those steps
+does not count. A kernel still running then is stopped, which releases its workspace locks, and
+`dispose()` rejects saying writes it had not synced may be lost. Raise it for a workspace whose
+final flush takes longer. Both timeouts take a number of milliseconds from 0 to 2,147,483,647, the
+longest delay a timer honors; anything else, `null` included, fails `EINVAL`.
 
 Requests that arrive while the owner is deciding join that decision, so the handler runs once per
 round. A runtime gives up all its workspaces together, so its handler is called once for each

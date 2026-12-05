@@ -189,14 +189,25 @@ test("a workspaces.open session asks its release handler too", async () => {
   await reopened.close();
 });
 
-test("a negative or non-finite releaseTimeoutMs fails EINVAL", async () => {
+// A timer fires a delay above 2^31 - 1 ms at once: such a wait is refused, not shortened.
+test.each([-1, Number.NaN, Number.POSITIVE_INFINITY, 2 ** 31, null, "1000"])(
+  "releaseTimeoutMs %p fails EINVAL",
+  async (releaseTimeoutMs) => {
+    const api = createBrowserWorkspacesApi();
+    const { id } = await api.create({ name: "invalid" });
+    const refused = await api.open(id, { releaseTimeoutMs: releaseTimeoutMs as number }).then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+    expect(refused).toMatchObject({ errno: Errno.EINVAL });
+  },
+);
+
+test("the longest timer delay is a valid releaseTimeoutMs", async () => {
   const api = createBrowserWorkspacesApi();
-  const { id } = await api.create({ name: "invalid" });
-  const refused = await api.open(id, { releaseTimeoutMs: -1 }).then(
-    () => undefined,
-    (error: unknown) => error,
-  );
-  expect(refused).toMatchObject({ errno: Errno.EINVAL });
+  const { id } = await api.create({ name: "longest" });
+  const session = await api.open(id, { releaseTimeoutMs: 2 ** 31 - 1 });
+  await session.close();
 });
 
 /** Resolves once owners have acknowledged `count` distinct takeover requests. */

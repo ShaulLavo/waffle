@@ -4,7 +4,7 @@ import { FilesystemError, type FileHandle, type WatchBatch } from "../core/files
 import { decodePathBytes } from "../core/path-bytes.js";
 import { allocateSharedControl } from "../memory/control.js";
 import { bytes, type Headroom, type RuntimeReservations } from "../memory/reservations.js";
-import { Errno, VfsErrnoError, isVfsErrnoError } from "../vfs/errno.js";
+import { Errno, isVfsErrnoError } from "../vfs/errno.js";
 import type {
   FilesystemRuntimeOptions,
   MountManager,
@@ -54,7 +54,7 @@ import type {
   PathStat as VfsPathStat,
   VolumeId,
 } from "../vfs/types.js";
-import { consentToRelease, releaseTimeout } from "../vfs/ownership/takeover.js";
+import { consentToRelease, releaseTimeout, timeoutOption } from "../vfs/ownership/takeover.js";
 import { VfsOwnerLostError } from "../vfs/transport/lane-layout.js";
 import { VfsWorkerHostClient } from "../vfs/worker/host-client.js";
 import {
@@ -132,8 +132,9 @@ export interface SharedFilesystemOptions {
   /** Aggregate memory budget shared by every tmpfs mount. */
   readonly filesystemBudget?: FilesystemRuntimeOptions["filesystemBudget"];
   /**
-   * How long disposal waits for the kernel to finish its shutdown, final sync included, before it
-   * terminates the kernel Worker (default 10,000 ms). Writes the kernel had not synced may be lost.
+   * How long each disposal step that waits on the kernel, final sync included, may take before the
+   * kernel Worker is stopped (default 10,000 ms, at most 2,147,483,647). Writes the kernel had not
+   * synced may be lost.
    */
   readonly shutdownTimeoutMs?: number;
 }
@@ -156,13 +157,6 @@ const textDecoder = new TextDecoder();
 
 /** Docker's `stop` default: a graceful stop gets this long before the forced one. */
 const DEFAULT_SHUTDOWN_TIMEOUT_MS = 10_000;
-
-/** `options.shutdownTimeoutMs`, defaulted and checked: a negative or non-finite one fails EINVAL. */
-function shutdownTimeout(options: SharedFilesystemOptions): number {
-  const timeoutMs = options.shutdownTimeoutMs ?? DEFAULT_SHUTDOWN_TIMEOUT_MS;
-  if (Number.isFinite(timeoutMs) && timeoutMs >= 0) return timeoutMs;
-  throw new VfsErrnoError(Errno.EINVAL, "shutdownTimeoutMs must be a non-negative finite number");
-}
 
 const defaultFilesystemWorker = (): Worker =>
   new Worker(new URL("./fs-worker.ts", import.meta.url), { type: "module", name: "waffle-fs" });
@@ -492,8 +486,9 @@ export class SharedFilesystem {
   private fatal: Error | undefined;
   private disposal: Promise<void> | undefined;
   private readonly shutdownTimeoutMs: number;
-  /** Armed when disposal begins; cleared once the kernel stopped or disposal finished. */
+  /** Armed while a disposal step waits on the kernel; cleared once none does or it stopped. */
   private shutdownDeadline: ReturnType<typeof setTimeout> | undefined;
+  private kernelWaits = 0;
   /** The kernel ran past its shutdown deadline and was failed: disposal reports this. */
   private shutdownExpired: VfsOwnerLostError | undefined;
 
@@ -507,7 +502,11 @@ export class SharedFilesystem {
     const onBusy = ownership?.onBusy ?? options.onBusy;
     const releaseHandler = ownership?.onReleaseRequest;
     const releaseTimeoutMs = releaseTimeout(ownership);
-    this.shutdownTimeoutMs = shutdownTimeout(options);
+    this.shutdownTimeoutMs = timeoutOption(
+      "shutdownTimeoutMs",
+      options.shutdownTimeoutMs,
+      DEFAULT_SHUTDOWN_TIMEOUT_MS,
+    );
     // Read once, before any Worker exists: a getter that throws then owns nothing to stop.
     const ownershipSignal = ownership?.signal;
     this.reservations = reservations;
@@ -1038,7 +1037,13 @@ export class SharedFilesystem {
    * Revoke, join admitted filesystem sections, then release the kernel lane and process. A
    * kernel that never started or is gone has nothing to release; any other failure rejects.
    */
-  async quiesce(identity: VfsIdentity): Promise<void> {
+  quiesce(identity: VfsIdentity): Promise<void> {
+    // Once disposal sealed the filesystem, a lane's release is part of the kernel's shutdown.
+    if (this.sealed) return this.shutdownWait(() => this.quiesceLane(identity));
+    return this.quiesceLane(identity);
+  }
+
+  private async quiesceLane(identity: VfsIdentity): Promise<void> {
     const siblings = this.takeSiblings(identity.pid);
     await waitForVfsQuiescence(identity);
     this.lanes.delete(identity.laneId);
@@ -1071,22 +1076,12 @@ export class SharedFilesystem {
    * ends. The cancel is answered at once, ahead of the drain.
    */
   beginRuntimeDispose(): void {
-    this.armShutdownDeadline();
     this.sealed = true;
     Atomics.store(new Int32Array(this.rootRevocation), 0, 1);
     this.stopWatches();
     if (!this.kernelStopped && !this.ownershipLost) {
       void this.host.cancelLockWaits().catch(() => {});
     }
-  }
-
-  /**
-   * The runtime's disposal settled. One that kept this filesystem, because something it could not
-   * prove stopped may still use it, keeps the kernel as well: the shutdown deadline ends here, and
-   * a retried disposal arms it again.
-   */
-  endRuntimeDispose(): void {
-    this.clearShutdownDeadline();
   }
 
   stopWatches(): void {
@@ -1124,12 +1119,13 @@ export class SharedFilesystem {
     this.exposedPids.clear();
     try {
       this.beginRuntimeDispose();
-      await this.kernelAnswer(this.disposeKernel());
+      await this.shutdownWait(() => this.kernelAnswer(this.disposeKernel()));
     } finally {
       try {
         this.stopWorkers();
+      } catch (stop) {
+        throw this.unstoppedAfterDeadline(stop);
       } finally {
-        this.clearShutdownDeadline();
         // A disposal that stopped waiting on the kernel leaves no one to settle its startup.
         this.abandonStartup(new Error("Filesystem was disposed before its startup settled"));
         this.transitionState({ status: "disposed" });
@@ -1140,20 +1136,41 @@ export class SharedFilesystem {
   }
 
   /**
-   * Give the kernel `shutdownTimeoutMs` to finish, from the moment disposal begins. A kernel still
-   * running then is failed as lost: every wait on it rejects, its lanes wake, and its Workers are
-   * terminated. A terminate that throws still keeps the page, as any failed stop does.
+   * Run one disposal step that waits on the kernel under `shutdownTimeoutMs`. Steps that overlap
+   * share one deadline, armed when the first starts and cleared when the last settles, so the
+   * runtime's own cleanup between them, such as consumer stops and `onDispose` hooks, never spends
+   * the kernel's time. A kernel still running at the deadline is failed as lost: every wait on it
+   * rejects with that loss, its lanes wake, and its Workers are stopped.
    */
+  private async shutdownWait<T>(step: () => Promise<T>): Promise<T> {
+    this.kernelWaits++;
+    this.armShutdownDeadline();
+    try {
+      return await step();
+    } finally {
+      if (--this.kernelWaits === 0) this.clearShutdownDeadline();
+    }
+  }
+
   private armShutdownDeadline(): void {
     if (this.shutdownDeadline !== undefined || this.kernelStopped || this.ownershipLost) return;
     this.shutdownDeadline = setTimeout(() => {
       this.shutdownDeadline = undefined;
       this.shutdownExpired = new VfsOwnerLostError(
-        `VFS kernel did not finish its shutdown within ${this.shutdownTimeoutMs} ms and was ` +
-          "terminated; writes it had not synced may be lost",
+        `VFS kernel did not finish its shutdown within ${this.shutdownTimeoutMs} ms, so the page ` +
+          "stops it; writes it had not synced may be lost",
       );
       this.host.fail(this.shutdownExpired);
     }, this.shutdownTimeoutMs);
+  }
+
+  /** A stop that failed after the deadline reports the kernel's loss beside its own failure. */
+  private unstoppedAfterDeadline(stop: unknown): unknown {
+    if (!this.shutdownExpired) return stop;
+    return new AggregateError(
+      [this.shutdownExpired, stop],
+      "VFS kernel missed its shutdown deadline and could not be stopped; the page stays reserved",
+    );
   }
 
   private clearShutdownDeadline(): void {
@@ -1486,7 +1503,11 @@ export class SharedFilesystem {
    * `ready()`, and a lost owner by the state change, so neither is reported again. A kernel that
    * failed startup or was lost has nothing left to join; one still running is joined.
    */
-  async drainForDisposal(): Promise<void> {
+  drainForDisposal(): Promise<void> {
+    return this.shutdownWait(() => this.drainKernel());
+  }
+
+  private async drainKernel(): Promise<void> {
     await this.readyPromise.catch(() => {});
     await this.joinAdmitted();
     if (this.startupFenced || this.ownershipLost) return;

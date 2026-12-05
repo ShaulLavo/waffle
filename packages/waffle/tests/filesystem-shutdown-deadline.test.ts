@@ -1,6 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { createRuntime } from "../index.js";
 import { Errno } from "../vfs/errno.js";
+import type { KernelWorkerRequest } from "../vfs/worker/protocol.js";
 import { pageReport } from "./fixtures/page-process.js";
 import { kernelWorkerClass } from "./fixtures/runtime-kernel-worker.js";
 import { shutdownDeadlinePagePath } from "./fixtures/shutdown-deadline-page.js";
@@ -58,7 +59,8 @@ test("a disposal whose kernel answers in time clears its deadline and never repo
   const runtime = deadlineRuntime();
   await runtime.filesystem.ready();
   await runtime.dispose();
-  expect(deadlines.armed).toHaveLength(1);
+  // Each step that waits on the kernel arms it: the drain, the root lane's release, the shutdown.
+  expect(deadlines.armed.length).toBeGreaterThan(0);
   expect(deadlines.pending()).toEqual([]);
   await pastDeadline();
   expect(runtime.filesystem.state.status).toBe("disposed");
@@ -105,9 +107,11 @@ test("a construction rolled back after the kernel started leaves no deadline arm
   expect(Reflect.get(globalThis, ownerKey)).toBeUndefined();
 });
 
-test.each([-1, Number.NaN, Number.POSITIVE_INFINITY])(
+// A timer fires a delay above 2^31 - 1 ms at once: such a wait is refused, not shortened.
+test.each([-1, Number.NaN, Number.POSITIVE_INFINITY, 2 ** 31, null, "1000"])(
   "shutdownTimeoutMs %p fails EINVAL before any Worker starts",
-  (shutdownTimeoutMs) => {
+  (value) => {
+    const shutdownTimeoutMs = value as number;
     let started = 0;
     const Kernel = kernelWorkerClass({ onStart: () => started++ });
     expect(() =>
@@ -120,6 +124,40 @@ test.each([-1, Number.NaN, Number.POSITIVE_INFINITY])(
     expect(Reflect.get(globalThis, ownerKey)).toBeUndefined();
   },
 );
+
+test("the longest timer delay is a valid shutdownTimeoutMs", async () => {
+  const Kernel = kernelWorkerClass();
+  const runtime = createRuntime({
+    filesystem: { storage: "memory", shutdownTimeoutMs: 2 ** 31 - 1 },
+    workers: { fs: () => new Kernel() as unknown as Worker },
+  });
+  await runtime.filesystem.ready();
+  await runtime.dispose();
+});
+
+test("an onDispose hook slower than the deadline never spends the healthy kernel's time", async () => {
+  const events: string[] = [];
+  const Kernel = kernelWorkerClass({ onStop: () => events.push("stop") });
+  class Recording extends Kernel {
+    override postMessage(message: KernelWorkerRequest): void {
+      if (message.type === "dispose") events.push("shutdown");
+      super.postMessage(message);
+    }
+  }
+  const runtime = createRuntime({
+    filesystem: { storage: "memory", shutdownTimeoutMs: DEADLINE_MS },
+    workers: { fs: () => new Recording() as unknown as Worker },
+  });
+  await runtime.filesystem.ready();
+  runtime.onDispose(async () => {
+    await pastDeadline();
+    events.push("hook");
+  });
+  // The kernel answers every request: disposal succeeds with no loss after the slow hook.
+  await runtime.dispose();
+  expect(events).toEqual(["hook", "shutdown", "stop"]);
+  expect(runtime.filesystem.state.status).toBe("disposed");
+});
 
 // Without the deadline each of these waits on the kernel for good and keeps the page.
 test.each([
@@ -142,6 +180,21 @@ test.each([
   },
   30_000,
 );
+
+test("a kernel past its deadline that cannot be stopped fails pending calls with its loss and keeps the page", async () => {
+  expect(await pageReport(shutdownDeadlinePagePath, "unstoppable")).toEqual({
+    // The pending call hears the kernel's loss, never that the kernel is stopped or disposed.
+    pending: { ownerLost: true, mayBeLost: true },
+    // Disposal reports the loss and the stop failure together, and that the page stays reserved.
+    aggregate: true,
+    reserved: true,
+    loss: { ownerLost: true, mayBeLost: true },
+    stopFailure: true,
+    stopsTried: true,
+    guardHeld: true,
+    dropped: ["stat"],
+  });
+}, 30_000);
 
 test("a rolled-back construction whose kernel never answers retries its stop at the deadline", async () => {
   expect(await pageReport(shutdownDeadlinePagePath, "construction")).toEqual({
