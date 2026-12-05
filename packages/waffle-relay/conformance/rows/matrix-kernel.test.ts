@@ -3,7 +3,7 @@
 // trial at the target, and the errno table is asserted, not logged.
 import { expect } from "bun:test";
 import { NetNamespace } from "../../../waffle/browser/net/helper.js";
-import { networkPeer } from "../../../waffle/tests/network-worker-peer.js";
+import { networkPeers, type NetworkPeer } from "../../../waffle/tests/network-worker-peer.js";
 import { createRelayConnect } from "../../src/tcp-client.ts";
 import { createNodeWebSocket } from "../../src/node-websocket.ts";
 import { launch, type RunningServer } from "../launcher.ts";
@@ -25,10 +25,12 @@ import {
 } from "../support/targets.ts";
 import { mint } from "../support/token.ts";
 
+const networkPeer = networkPeers();
+
 const HOST = "relay.conformance.test";
 const AGAIN = -2;
 const many = { maxConnections: 256, maxConnectionsPerSubject: 128, attemptsPerMinute: 100_000 };
-type Peer = ReturnType<typeof networkPeer>;
+type Peer = NetworkPeer;
 
 async function guest(
   server: RunningServer,

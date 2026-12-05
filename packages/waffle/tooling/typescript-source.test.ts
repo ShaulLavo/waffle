@@ -4,6 +4,7 @@ import {
   fileUrlPathnameLines,
   findHandwrittenJavaScript,
   liveTransportConstructorLines,
+  moduleTestHookLines,
 } from "./typescript-source.ts";
 
 test("rejects handwritten JavaScript in source, provenance, and fixture directories", () => {
@@ -40,6 +41,37 @@ test("ignores TypeScript sources and declarations", () => {
       "docs/architecture.md",
     ]),
   ).toEqual([]);
+});
+
+test("rejects bun:test hooks a test helper registers as it loads", () => {
+  const source = `import { afterEach as after, beforeAll, onTestFinished } from "bun:test";
+after(() => {});
+if (process.env.X) beforeAll(() => {});
+export function harness() {
+  after(() => {});
+  onTestFinished(() => {});
+}
+export const peer = () => onTestFinished(() => {});`;
+  expect(moduleTestHookLines(source, "packages/waffle/tests/helper.ts")).toEqual([2, 3]);
+});
+
+test("allows load-time hooks in test files, preloads and non-bun:test callees", () => {
+  const testFile = `import { afterEach, test } from "bun:test";
+afterEach(() => {});
+test("runs", () => {});`;
+  const preload = `import { afterEach } from "bun:test";
+afterEach(() => {});`;
+  const unrelated = `import { test } from "bun:test";
+const afterEach = (run: () => void) => run();
+afterEach(() => {});`;
+  expect(moduleTestHookLines(testFile, "packages/gh/tests/program-runtime.ts")).toEqual([]);
+  expect(
+    moduleTestHookLines(preload, "packages/waffle/tooling/test-stall/progress-preload.ts"),
+  ).toEqual([]);
+  expect(moduleTestHookLines(unrelated, "packages/waffle/tests/helper.ts")).toEqual([]);
+  expect(moduleTestHookLines(preload, "packages/waffle-relay/conformance/rows.test.ts")).toEqual(
+    [],
+  );
 });
 
 test("rejects direct module URL pathname expressions, including multiline syntax", () => {

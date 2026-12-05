@@ -9,13 +9,27 @@ import type { RuntimeNetwork } from "../browser/net/runtime.js";
 import { createRing } from "../browser/net/ring.js";
 import type { NetworkCommand, NetworkWorkerMessage } from "./network-browser-worker.js";
 
-const teardown = new Set<() => void>();
-afterEach(() => {
-  for (const close of teardown) close();
-});
+type PeerNamespace = NetNamespace | Pick<RuntimeNetwork, "createHelper">;
 
-export function networkPeer(
-  namespace: NetNamespace | Pick<RuntimeNetwork, "createHelper">,
+/**
+ * Network Worker peers for one test file. Call once at the top of the file: every peer's Worker
+ * and helper close after each test. Bun loads this module once per process, so a hook registered
+ * as it loads would run only in the first test file that imports it.
+ */
+export function networkPeers() {
+  const teardown = new Set<() => void>();
+  afterEach(() => {
+    for (const close of teardown) close();
+  });
+  return (namespace: PeerNamespace, hooks?: NetHelperHooks, connect?: NetConnect) =>
+    networkPeer(teardown, namespace, hooks, connect);
+}
+
+export type NetworkPeer = ReturnType<typeof networkPeer>;
+
+function networkPeer(
+  teardown: Set<() => void>,
+  namespace: PeerNamespace,
   hooks: NetHelperHooks = {},
   connect?: NetConnect,
 ) {

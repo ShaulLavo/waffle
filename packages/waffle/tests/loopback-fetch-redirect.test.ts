@@ -5,10 +5,12 @@ import {
   encode,
   handle,
   head,
-  pair,
+  loopbackFetchPairs,
   type Peer,
   response,
 } from "./loopback-fetch-fixture.js";
+
+const pair = loopbackFetchPairs();
 
 /** The error record the guest reads for a failed fetch handle. */
 async function guestError(client: Peer, id: number): Promise<unknown> {

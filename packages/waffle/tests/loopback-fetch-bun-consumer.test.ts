@@ -2,7 +2,16 @@ import { expect, test } from "bun:test";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { gzipSync } from "node:zlib";
-import { body, decode, encode, handle, head, pair } from "./loopback-fetch-fixture.js";
+import {
+  body,
+  decode,
+  encode,
+  handle,
+  head,
+  loopbackFetchPairs,
+} from "./loopback-fetch-fixture.js";
+
+const pair = loopbackFetchPairs();
 
 const consumerRoot = process.env.BUN_WASM_SOURCE;
 const consumerTest = consumerRoot ? test : test.skip;
