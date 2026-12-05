@@ -13,6 +13,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { waitForPidFile } from "./pid-file.ts";
 import { installStorageBudget } from "./browser-matrix-fixture.ts";
+import { testCap } from "./subprocess-caps.ts";
 
 const realTest =
   process.platform === "linux" && process.env.WAFFLE_REAL_BROWSER_CLEANUP === "1"
@@ -36,6 +37,21 @@ function parentAndGroup(pid: number): { parent: number; group: number; state: st
 }
 /** The suite's bound on closing its stopped Chromium's contexts and browser. */
 const contextClosureMs = 10_000;
+/**
+ * The supervisor's cleanup grace for the killed-owner case, injected into its copy of the launcher.
+ * A killed suite has nothing to wait for, so this grace must never expire; it is shorter than the
+ * launcher limit, so a supervisor that waited it out is seen in its log, not only as a hang.
+ */
+const killedOwnerGraceMs = 10_000;
+/** The launcher's own limit: Chromium start, the suite's closure bound and the supervisor's reap. */
+const launcherLimitMs = 45_000;
+const graceExpired = "cleanup grace; killing it";
+
+/** SIGKILLs every process group the launcher's tree may still hold. */
+function killTree(groups: readonly (number | undefined)[]): void {
+  for (const group of groups) if (group !== undefined) signal(-group, "SIGKILL");
+}
+
 for (const forced of [false, true])
   realTest(
     `stopped real Chromium cleanup ${forced ? "survives killed owner" : "waits for bounded context closure"}`,
@@ -44,14 +60,21 @@ for (const forced of [false, true])
       mkdirSync(join(root, "scripts"));
       mkdirSync(join(root, "tests"));
       mkdirSync(join(root, "testing"));
+      mkdirSync(join(root, "supervisor"));
       await installStorageBudget(root);
-      for (const file of [
-        "test-browser.ts",
-        "browser-command.ts",
-        "browser-supervisor.ts",
-        "owned-command.ts",
-      ])
+      for (const file of ["test-browser.ts", "browser-supervisor.ts", "owned-command.ts"])
         copyFileSync(resolve(import.meta.dir, "../scripts", file), join(root, "scripts", file));
+      const command = readFileSync(
+        resolve(import.meta.dir, "../scripts/browser-command.ts"),
+        "utf8",
+      );
+      const grace = forced ? String(killedOwnerGraceMs) : "65000";
+      if (!command.includes('"65000"'))
+        throw Error("browser-command.ts no longer passes a 65000 ms grace");
+      writeFileSync(
+        join(root, "scripts/browser-command.ts"),
+        command.replace('"65000"', `"${grace}"`),
+      );
       for (const runner of ["storage-lock", "process-recycling"])
         writeFileSync(
           join(root, "tests", `${runner}-browser-runner.ts`),
@@ -71,6 +94,7 @@ import {chromium} from ${JSON.stringify(dependencies)};
 import {closeBrowserResources} from ${JSON.stringify(control)};
 // The launcher runs this suite once per engine; only the Chromium copy owns the probe files.
 if (!process.argv.includes("chromium")) process.exit(0);
+writeFileSync(process.env.PROBE + "/shm", process.env.WAFFLE_BROWSER_SHM_ROOT ?? "");
 const contexts = new Set(), browsers = new Set();
 const owner = {creation: chromium.launch({headless:true}), stopped:false}; browsers.add(owner);
 let cleaning;
@@ -83,33 +107,49 @@ writeFileSync(process.env.PROBE + "/ready", String(process.pid));
 setInterval(() => {}, 1000);
 `,
       );
-      let group: number | undefined;
+      // The supervisor's scratch lands under this test's root, so teardown owns it.
       const launcher = Bun.spawn([process.execPath, "scripts/test-browser.ts"], {
         cwd: root,
-        env: { ...process.env, PROBE: root },
+        env: {
+          ...process.env,
+          PROBE: root,
+          STORAGE_SCRATCH_ROOT: join(root, "supervisor"),
+          PROCESS_SCRATCH_ROOT: undefined,
+        },
         detached: true,
         stdout: "ignore",
-        stderr: "inherit",
+        stderr: "pipe",
       });
-      const result = launcher.exited;
+      const stderr = new Response(launcher.stderr).text();
+      const groups: (number | undefined)[] = [launcher.pid];
+      let group: number | undefined;
+      // Owned teardown before Bun's cap: a launcher past its limit loses its whole tree here.
+      let overran = false;
+      const limit = setTimeout(() => {
+        overran = true;
+        killTree(groups);
+      }, launcherLimitMs);
       try {
         const suitePid = await waitForPidFile(join(root, "ready"), 15_000);
+        groups.push(suitePid, parentAndGroup(suitePid)?.parent);
         const browser = readdirSync("/proc")
           .map(Number)
           .filter(Number.isFinite)
           .find((pid) => parentAndGroup(pid)?.parent === suitePid);
         if (!browser) throw Error("missing owned Chromium child");
         group = parentAndGroup(browser)!.group;
+        groups.push(group);
         signal(-group, "SIGSTOP");
         if (forced) signal(suitePid, "SIGKILL");
         launcher.kill("SIGTERM");
-        expect(await result).not.toBe(0);
+        const code = await launcher.exited;
+        if (overran) throw Error(`launcher outlived its ${launcherLimitMs} ms limit`);
+        expect(code).not.toBe(0);
         // Order, not elapsed time. A live suite writes `cleaned` from its own SIGTERM cleanup, after
         // its bounded context closure, and the launcher returns only after that. A killed suite runs
-        // no cleanup. Its launcher must not wait for it: the supervisor's shutdown grace (65 s) is
-        // longer than this test's cap, so a launcher that waited for its killed owner fails here as
-        // a hang.
+        // no cleanup, and its supervisor reaps it without waiting out its cleanup grace.
         expect(existsSync(join(root, "cleaned"))).toBe(!forced);
+        expect(await stderr).not.toContain(graceExpired);
         const survivors = readdirSync("/proc")
           .map(Number)
           .filter(Number.isFinite)
@@ -119,11 +159,15 @@ setInterval(() => {}, 1000);
           });
         expect(survivors).toEqual([]);
       } finally {
-        launcher.kill("SIGTERM");
+        // Only a launcher still running owns its groups' ids; after its exit they may be reused.
+        if (launcher.exitCode === null && launcher.signalCode === null) killTree(groups);
         if (group !== undefined) signal(-group, "SIGKILL");
-        await result;
+        await launcher.exited;
+        clearTimeout(limit);
+        const shm = existsSync(join(root, "shm")) ? readFileSync(join(root, "shm"), "utf8") : "";
+        if (shm.startsWith("/dev/shm/wb-")) rmSync(shm, { recursive: true, force: true });
         rmSync(root, { recursive: true, force: true });
       }
     },
-    30_000,
+    testCap(1, launcherLimitMs),
   );

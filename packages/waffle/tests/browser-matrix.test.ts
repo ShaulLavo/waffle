@@ -364,6 +364,16 @@ test("native GPU failure remains blocking in its single supervised Chromium invo
   await matrix([`${nativeGpu}:chromium`]);
 });
 
+/** A discovery run stopped at its deadline, with the report its entry wrote first, if any. */
+class DiscoveryTimeout extends Error {
+  constructor(
+    limitMs: number,
+    readonly report: unknown,
+  ) {
+    super(`scripts/matrix-entry.ts hung past its ${limitMs} ms limit`);
+  }
+}
+
 async function discoverCommands(
   group: string | undefined,
   failingRunner?: string,
@@ -422,8 +432,13 @@ export async function runBrowserSuite(command) {
     });
     // A run stopped at its deadline may already have written the report a failing run writes, so
     // a timeout is never read as the command's own failure.
-    if (result.timedOut)
-      throw new Error(`scripts/matrix-entry.ts hung past its ${limitMs} ms limit`);
+    if (result.timedOut) {
+      const report = Bun.file(join(root, "failures.json"));
+      throw new DiscoveryTimeout(
+        limitMs,
+        (await report.exists()) ? await report.json() : undefined,
+      );
+    }
     const log = Bun.file(join(root, "commands.jsonl"));
     const commands = (await log.exists()) ? (await log.text()).trimEnd().split("\n") : [];
     const peakFile = Bun.file(join(root, "peak-concurrency.txt"));
@@ -564,9 +579,15 @@ test("discovery rejects an entry that hangs after writing the expected failure r
     { MATRIX_STALL_AFTER_REPORT: "1" },
     STALLED_ENTRY_LIMIT_MS,
   );
-  await expect(stalled).rejects.toThrow(
-    `scripts/matrix-entry.ts hung past its ${STALLED_ENTRY_LIMIT_MS} ms limit`,
+  const error = await stalled.then(
+    () => undefined,
+    (reason: unknown) => reason,
   );
+  expect(error).toBeInstanceOf(DiscoveryTimeout);
+  // The timeout proves the fix only once the entry wrote the report a failing run writes.
+  expect((error as DiscoveryTimeout).report).toEqual([
+    "Error: Unknown WAFFLE_BROWSER_GROUP: unknown",
+  ]);
 });
 
 for (const group of ["parallel", "serial"] as const)
