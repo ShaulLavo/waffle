@@ -32,7 +32,7 @@ import {
 import { snapshotHostIdentity, type RuntimeHostIdentity } from "./process-context.js";
 import { type MemoryGroupHandle, type MemoryGroupSnapshot } from "../group/state.js";
 import { WorkerExecutableAccess } from "../proc/worker-access.js";
-import { directoryProcesses, findDirectoryProcess } from "../proc/directory.js";
+import { directoryProcesses } from "../proc/directory.js";
 import { isRevoked } from "../core/filesystem-section.js";
 import type { VfsIdentity as FilesystemIdentity } from "../vfs/runtime-bridge.js";
 
@@ -188,14 +188,8 @@ export class BrowserProcessBroker {
       // each of those writes at 4 ms.
       relayYield: yieldTask,
       forward: {
-        register: (rootPid, pipe) =>
-          this.forwardPipe(rootPid, (root) => {
-            this.owners.host.pipeRegistered(root, pipe);
-          }),
-        retire: (rootPid, id) =>
-          this.forwardPipe(rootPid, (root) => {
-            this.owners.host.pipeRetired(root, id);
-          }),
+        register: (rootPid, pipe) => this.owners.pipeRegistered(rootPid, pipe),
+        retire: (rootPid, id) => this.owners.pipeRetired(rootPid, id),
       },
     });
     void this.retirementGate.promise.catch(() => {});
@@ -211,7 +205,7 @@ export class BrowserProcessBroker {
       releasePipe: (reservation) => this.pipes.release(reservation),
       settlePorts: (key) => this.images.settleOwnerPorts(key),
       pipeRegistry: (rootPid) => this.rootDirectories.registryFor(rootPid),
-      knownPid: (rootPid, pid) => this.knownPid(rootPid, pid),
+      knownPid: (rootPid, pid) => this.rootDirectories.knows(rootPid, pid),
       admit: (transport, request, receipt) =>
         this.transport.admitSpawned(transport, request, receipt).finally(() => {
           this.retireRoots();
@@ -728,23 +722,8 @@ export class BrowserProcessBroker {
   /** A command root's pipe host. Its pipes announce on its image's attachment port. */
   commandPipeHost(transport: WorkerProcessTransport): WorkerPipeHost {
     const registry = this.rootDirectories.registryFor(transport.pid);
-    return this.commands.pipeHost(
-      transport,
-      registry,
-      this.owners.commandPipeNotice(transport.pid),
-      this.options,
-    );
-  }
-  /** A root, or a process with a published row in root `rootPid`'s directory. */
-  private knownPid(rootPid: number, pid: number): boolean {
-    if (this.rootDirectories.hasRoot(pid)) return true;
-    const root = this.rootDirectories.transportFor(rootPid);
-    return root !== undefined && findDirectoryProcess(root, pid) !== undefined;
-  }
-  /** A canonical attach under a root the owner serves reaches its directory. */
-  private forwardPipe(rootPid: number, post: (root: number) => void): void {
-    const root = this.owners.rootKey(rootPid);
-    if (root !== undefined) post(root);
+    const notice = this.owners.commandPipeNotice(transport.pid);
+    return this.commands.pipeHost(transport, registry, notice, this.options);
   }
   stopCommandRoot(root: WorkerProcessTransport): void {
     this.commands.stop(root, (pid, directory) => this.revokeRuntimeProcess(pid, directory));

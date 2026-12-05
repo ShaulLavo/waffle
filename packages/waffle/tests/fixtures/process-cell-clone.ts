@@ -307,7 +307,14 @@ function nodeOwner(root: WorkerProcessTransport, broker: () => WorkerProcessBrok
     executableName: (_parent, executable) => executable,
     remembers: (parentPid) => parentPid === root.pid,
     registered: (pid) => broker().get(pid) !== undefined,
-    discard() {},
+    // The fixture's spawns name no descriptors, so no payload carries an attachment or a pipe.
+    join: async () => undefined,
+    bindPipe: () => {
+      throw new Error("the clone fixture spawns no pipes");
+    },
+    releasePipe: () => {
+      throw new Error("the clone fixture spawns no pipes");
+    },
     report: (error) => errors.push(error),
   };
   const receipts = new SpawnReceipts(host);

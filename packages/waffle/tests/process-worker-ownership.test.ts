@@ -235,7 +235,6 @@ async function fixture(
     broker,
     root: transport,
     thread: true,
-    discard: (token) => codec.discard(token),
   });
   cleanups.push(() => owner.dispose());
   const channel = await owner.ready();

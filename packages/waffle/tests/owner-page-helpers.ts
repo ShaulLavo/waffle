@@ -452,3 +452,12 @@ export function announcePipe(
 ): void {
   ownerAttachmentPort(broker.processOwner(rootPid)).postPipe(endpoint.handle());
 }
+
+/** The pipe-notice options of a process owner host whose test serves no pipe notices. */
+export const pipeFreeOwnerHost = {
+  attachPipe: () => "rejected" as const,
+  rootLive: () => false,
+  report(error: unknown): void {
+    throw error;
+  },
+};

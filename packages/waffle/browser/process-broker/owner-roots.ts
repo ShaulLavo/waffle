@@ -4,6 +4,7 @@ import type {
   PipeEndpointHandle,
   PipePublicationRegistry,
   PipeReservation,
+  PipeSharedHandle,
 } from "../../proc/pipes.js";
 import { ProcessErrno, ProcessError, type SpawnRequest } from "../../proc/types.js";
 import type { SpawnReceipt } from "../../proc/worker-broker.js";
@@ -134,6 +135,17 @@ export class OwnerRoots {
   /** The owner's key for the adopted root `rootPid`, if the owner serves it. */
   rootKey(rootPid: number): number | undefined {
     return this.roots.get(rootPid)?.key;
+  }
+
+  /** A canonical attach under a root the owner serves reaches that root's directory. */
+  pipeRegistered(rootPid: number, pipe: PipeSharedHandle): void {
+    const root = this.rootKey(rootPid);
+    if (root !== undefined) this.host.pipeRegistered(root, pipe);
+  }
+
+  pipeRetired(rootPid: number, id: string): void {
+    const root = this.rootKey(rootPid);
+    if (root !== undefined) this.host.pipeRetired(root, id);
   }
 
   private attachPipe(handle: unknown, rootPid: number): PipeNoticeDisposition {

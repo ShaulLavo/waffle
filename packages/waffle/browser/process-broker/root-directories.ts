@@ -5,7 +5,12 @@ import { isNativeInt32Array } from "../../memory/wait-async.js";
 import type { MemoryDeclaration } from "../../memory/declarations.js";
 import { bytes, type LaunchedTicket, type Ticket } from "../../memory/reservations.js";
 import { controlLoad, controlStore, TaggedCells, type ControlCells } from "../../proc/control.js";
-import { directoryGroups, directoryProcesses, isCollectedProcess } from "../../proc/directory.js";
+import {
+  directoryGroups,
+  directoryProcesses,
+  findDirectoryProcess,
+  isCollectedProcess,
+} from "../../proc/directory.js";
 import {
   admitProcessObservation,
   type ProcessObservationTransfer,
@@ -126,6 +131,13 @@ export class RootDirectories {
 
   hasRoot(pid: number): boolean {
     return this.#roots.has(pid) || this.#reservedRoots.has(pid);
+  }
+
+  /** A root, or a process with a published row in root `rootPid`'s directory. */
+  knows(rootPid: number, pid: number): boolean {
+    if (this.hasRoot(pid)) return true;
+    const root = this.#roots.get(rootPid);
+    return root !== undefined && findDirectoryProcess(root, pid) !== undefined;
   }
 
   hasAllocation(pid: number): boolean {
