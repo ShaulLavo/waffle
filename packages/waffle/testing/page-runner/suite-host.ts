@@ -11,7 +11,7 @@ import type { ServiceWorkerEntry } from "../storage-allocation.js";
 import { writeResult } from "./result-file.js";
 export { writeResult } from "./result-file.js";
 import { readReportBody, dispatchReports } from "./collector-fetch.js";
-import { HostDrive } from "./host-drive.js";
+import { HostDrive, type Every } from "./host-drive.js";
 import { HostConsumers } from "./owned-consumers.js";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { join } from "node:path";
@@ -304,8 +304,19 @@ export type RunOptions = {
 export type SuiteHost = {
   /** The deadline factory for driver startup and cleanup documents. */
   readonly timeout: (ms: number) => AbortSignal;
+  /** The run watchdog's and host case monitor's poll. */
+  readonly every: Every;
+  /** The wait between a document's state polls. */
+  readonly pause: (ms: number) => Promise<void>;
 };
-const processSuiteHost: SuiteHost = { timeout: (ms) => AbortSignal.timeout(ms) };
+const processSuiteHost: SuiteHost = {
+  timeout: (ms) => AbortSignal.timeout(ms),
+  every: (ms, tick) => {
+    const interval = setInterval(tick, ms);
+    return () => clearInterval(interval);
+  },
+  pause: (ms) => Bun.sleep(ms),
+};
 type FirstCommandFailure = NativeCommandFailure & {
   readonly hostNow: number;
   readonly lastHeartbeatAgeMs: number | null;
@@ -509,17 +520,17 @@ export async function runPageSuiteWith<R>(
   adapter: SuiteAdapter<R>,
   factory: DriverFactory,
   options: RunOptions,
-  { timeout }: SuiteHost,
+  { timeout, every, pause }: SuiteHost,
 ): Promise<SuiteResult> {
   const { started, port, page } = runConfiguration(adapter, options);
   const controller = new AbortController();
   let expire = () => {};
-  const watchdog = setInterval(() => expire(), 25);
+  const stopWatchdog = every(25, () => expire());
   let selection: ReturnType<typeof selectCases<R>>;
   try {
     selection = selectCases(adapter, options);
   } catch (error) {
-    clearInterval(watchdog);
+    stopWatchdog();
     throw error;
   }
   const { required, selectedCases, selected, run, collector, budgets } = selection;
@@ -753,7 +764,7 @@ export async function runPageSuiteWith<R>(
             },
             fixture.assetOwner,
             observation,
-            runExpiry,
+            runExpiry && { expire: runExpiry, every },
           )
         : undefined;
       if (host) hostCases.push(host);
@@ -767,7 +778,7 @@ export async function runPageSuiteWith<R>(
           budgets,
           started,
           operationSignal,
-          { expireRun: runExpiry },
+          { pause, expireRun: runExpiry },
         );
         await host.admit();
         await host.drive(item.drive);
@@ -782,7 +793,7 @@ export async function runPageSuiteWith<R>(
         budgets,
         cleanupOnly ? performance.now() : started,
         teardown.signal,
-        { priorFailures, resultDeadline: teardown.deadline, expireRun: runExpiry },
+        { pause, priorFailures, resultDeadline: teardown.deadline, expireRun: runExpiry },
       );
       if (host?.uncontainedPageWork()) throw new Error("Uncontained page task or teardown");
       if (collector.reply(false, state).kind === "cancelled")
@@ -796,7 +807,7 @@ export async function runPageSuiteWith<R>(
         budgets,
         cleanupOnly ? performance.now() : started,
         teardown.signal,
-        { priorFailures, resultDeadline: teardown.deadline, expireRun: runExpiry },
+        { pause, priorFailures, resultDeadline: teardown.deadline, expireRun: runExpiry },
       );
       await retireDocument(state, collector, documentDriver, teardown.signal, priorFailures);
       operationSignal.throwIfAborted();
@@ -921,7 +932,7 @@ export async function runPageSuiteWith<R>(
     };
   } finally {
     checkDeadline();
-    clearInterval(watchdog);
+    stopWatchdog();
     await stop();
     process.removeListener("SIGINT", interrupted);
     process.removeListener("SIGTERM", interrupted);
@@ -1034,6 +1045,7 @@ function overdueCategory(category: string, overdue: string): string {
   return overdue === "case-hang" || overdue === "result-timeout" ? overdue : "report-lost";
 }
 type AwaitLimits = {
+  pause: (ms: number) => Promise<void>;
   priorFailures?: number;
   resultDeadline?: number;
   /** Ends the run at its absolute deadline; `signal` must abort with it. Absent for cleanup. */
@@ -1047,7 +1059,7 @@ async function awaitState(
   budgets: Budgets,
   started: number,
   signal: AbortSignal,
-  { priorFailures = 0, resultDeadline, expireRun }: AwaitLimits = {},
+  { pause, priorFailures = 0, resultDeadline, expireRun }: AwaitLimits,
 ): Promise<void> {
   for (;;) {
     signal.throwIfAborted();
@@ -1066,7 +1078,7 @@ async function awaitState(
       throw new Error(overdue);
     }
     if (collector.failures.length > priorFailures) throw new Error("Collector has sticky failure");
-    await Bun.sleep(25);
+    await pause(25);
   }
 }
 export async function probeDocument(

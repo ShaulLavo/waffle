@@ -20,6 +20,18 @@ import type { Collector, DocumentState, PeerTransition } from "./collector.js";
 type ScriptMode = "host" | "body" | "peer-admission";
 class ExpressionFailure extends Error {}
 class ObservationFailure extends Error {}
+/** Calls `tick` every `ms` until the returned stop is called. */
+export type Every = (ms: number, tick: () => void) => () => void;
+const everyInterval: Every = (ms, tick) => {
+  const interval = setInterval(tick, ms);
+  return () => clearInterval(interval);
+};
+/** The run that owns a host case. */
+export type HostRun = {
+  /** Ends the run at its absolute deadline, aborting the case's signal. */
+  readonly expire: () => void;
+  readonly every: Every;
+};
 function scriptPhases(mode: ScriptMode): string[] {
   if (mode === "body") return ["driving"];
   if (mode === "peer-admission") return ["admitting", "driving"];
@@ -82,8 +94,8 @@ export class HostDrive {
     private readonly configurePeer?: (state: DocumentState, lookupToken: string) => void,
     private readonly assets?: AssetOwner,
     private readonly observation?: DriverObservation,
-    /** Ends the run at its absolute deadline, aborting `signal`. */
-    private readonly expireRun?: () => void,
+    /** The run that owns this case: its absolute deadline and its poll. */
+    private readonly run?: HostRun,
   ) {
     this.body.signal.addEventListener("abort", () => this.beginTeardown(), { once: true });
     void observation?.failure.then((error) => this.fault(new ObservationFailure(error.message)));
@@ -639,10 +651,10 @@ try {
     const priorFailures = this.collector.failures.length;
     const stop = () => this.body.abort(this.signal.reason);
     this.signal.addEventListener("abort", stop, { once: true });
-    const monitor = setInterval(() => {
+    const stopMonitor = (this.run?.every ?? everyInterval)(25, () => {
       const overdue = this.collector.deadline(this.budgets, this.started);
       // The run deadline is the run's to record; its abort stops the body.
-      if (overdue === "run-timeout" && this.expireRun) return this.expireRun();
+      if (overdue === "run-timeout" && this.run) return this.run.expire();
       if (overdue && !this.livenessProbe) {
         const state = this.collector.overdueDocument(this.budgets) ?? this.state;
         this.collector.fail(overdue, "Host case infrastructure deadline", state);
@@ -655,7 +667,7 @@ try {
         this.body.abort(new Error(overdue ?? "Sticky host failure"));
       if (performance.now() >= this.deadline)
         this.body.abort(new Error("Host setup/body timed out"));
-    }, 25);
+    });
     let verdict: HostVerdict;
     try {
       this.infrastructure();
@@ -736,7 +748,7 @@ try {
       };
       verdict = { status: "fail", error: formatHostError(message) };
     } finally {
-      clearInterval(monitor);
+      stopMonitor();
       this.signal.removeEventListener("abort", stop);
       this.revoke();
     }
