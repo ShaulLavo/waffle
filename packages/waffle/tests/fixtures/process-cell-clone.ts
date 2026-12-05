@@ -569,7 +569,7 @@ async function runWorker(): Promise<void> {
           waiting = resolve;
         }));
       if (command.command === "exit") {
-        client!.exit(23);
+        client!.exit({ kind: "exited", code: 23 });
         return;
       }
       if (command.command === "terminal") {

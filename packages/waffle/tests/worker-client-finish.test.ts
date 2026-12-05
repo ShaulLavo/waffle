@@ -311,7 +311,7 @@ test("a call after collection returns the selected outcome until native return, 
   try {
     claimOutcome(f.state.signals.outcome, { kind: "exited", code: 23 });
     collect(f.transport);
-    const selected = { kind: "exited", code: 23, status: 23 };
+    const selected = { kind: "exited", code: 23, status: 23 } as const;
     expect(f.client.exit({ kind: "exited", code: 99 })).toEqual(selected);
     f.client.defaultSignal(f.state.pid, 15);
     expect(exits(messages)).toEqual([]);
