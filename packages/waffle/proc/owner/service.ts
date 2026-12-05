@@ -11,6 +11,7 @@ import { ProcessErrno, ProcessError } from "../types.js";
 import { requestNeedsAttachment } from "./attachment.js";
 import { LaneKernel, type KernelLaneStep } from "./kernel-lane.js";
 import { OwnerDoorbell } from "./doorbell.js";
+import { WakeTick } from "./wake.js";
 import { OwnerLaneView, type OwnerRequestCopy } from "./lane.js";
 import { decodeOwnerRequest } from "./request-codec.js";
 import { OwnerPipeDirectory } from "./pipe-directory.js";
@@ -23,6 +24,9 @@ import {
   type OwnerRoot,
   type OwnerSpawnStep,
 } from "./spawn.js";
+
+/** Backstop for a lost WebKit wake on the owner's doorbell and kernel reply waits. */
+const OWNER_RECHECK_MS = 250;
 
 /** Page to owner, on the owner Worker's own channel. */
 export type OwnerControlMessage =
@@ -117,6 +121,8 @@ export class ProcessOwnerService {
   private readonly fence: NamedPipeFence;
   private kernel?: LaneKernel;
   private doorbell?: OwnerDoorbell;
+  /** One backstop tick for the owner's doorbell and kernel reply waits. */
+  private readonly tick = new WakeTick(OWNER_RECHECK_MS);
   /** The stop can arrive before the lane when the kernel was already stopped at its opening. */
   private kernelStopped = false;
   private faulted = false;
@@ -137,18 +143,21 @@ export class ProcessOwnerService {
   /** The realm is ending (a test's in-process owner): stop scanning lanes. */
   stop(): void {
     this.doorbell?.stop();
+    this.tick.stop();
   }
 
   handle(message: OwnerControlMessage): void {
     if (this.faulted) return;
     switch (message.type) {
       case "doorbell":
-        this.doorbell ??= new OwnerDoorbell(message.doorbell, (key, request) =>
-          this.serve(key, request),
+        this.doorbell ??= new OwnerDoorbell(
+          message.doorbell,
+          (key, request) => this.serve(key, request),
+          this.tick,
         );
         return;
       case "kernel":
-        this.kernel = new LaneKernel(message.lane, message.epoch, this.kernelBarrier);
+        this.kernel = new LaneKernel(message.lane, message.epoch, this.kernelBarrier, this.tick);
         if (this.kernelStopped) this.releaseKernel(this.kernel);
         return;
       case "kernel-stopped":
@@ -334,6 +343,7 @@ export class ProcessOwnerService {
     } catch (error) {
       this.faulted = true;
       this.doorbell?.stop();
+      this.tick.stop();
       this.fence.changed();
       this.reportFault(error);
       throw error;
@@ -350,6 +360,7 @@ export class ProcessOwnerService {
         // The page would keep the lane until it stops this owner: report that as the fault it is.
         this.faulted = true;
         this.doorbell?.stop();
+        this.tick.stop();
         this.reportFault(error);
       }
     });

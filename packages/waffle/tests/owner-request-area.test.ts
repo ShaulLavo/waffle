@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { OwnerDoorbell, type DoorbellStep } from "../proc/owner/doorbell.ts";
+import { WakeTick } from "../proc/owner/wake.ts";
 import {
   allocateOwnerRequestArea,
   OWNER_BODY_INITIAL_BYTES,
@@ -258,7 +259,7 @@ describe("owner doorbell", () => {
         served.push({ key, id: request.id });
         for (const wake of waiters.splice(0)) wake();
       },
-      recheckMs,
+      new WakeTick(recheckMs),
       barrier,
     );
     const image = () => {
@@ -329,6 +330,21 @@ describe("owner doorbell", () => {
     // A notify wakes every waiter armed on the doorbell: only the scanner's one.
     expect(Atomics.notify(new Int32Array(h.doorbell), 0)).toBe(1);
     h.scanner.stop();
+  });
+
+  test("the backstop tick cancels its interval once nothing waits on it", async () => {
+    const tick = new WakeTick(5);
+    await tick.next();
+    await tick.next();
+    expect(Reflect.get(tick, "interval")).toBeDefined();
+    // No one asks for the next tick: one idle tick later the interval is gone.
+    const deadline = Date.now() + HANG_MS;
+    while (Reflect.get(tick, "interval") !== undefined && Date.now() < deadline) await Bun.sleep(5);
+    expect(Reflect.get(tick, "interval")).toBeUndefined();
+    // A later wait starts it again.
+    await tick.next();
+    tick.stop();
+    expect(Reflect.get(tick, "interval")).toBeUndefined();
   });
 
   test("a stopped doorbell scans no more", async () => {
