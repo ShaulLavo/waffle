@@ -85,6 +85,7 @@ test("actual lifecycle accepts the runner's physical scratch", async () => {
           "observed.json",
           "owner-data",
           "scripts",
+          "testing",
           "tests",
         ]);
       } finally {
