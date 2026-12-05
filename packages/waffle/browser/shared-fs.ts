@@ -842,6 +842,11 @@ export class SharedFilesystem {
     void charged.kernel?.then(refund, stopped);
   }
 
+  /**
+   * Connect a guest client to `identity`'s lane. Connecting the same identity again replaces
+   * the previous connection, so its caller must have dropped the previous client first: the
+   * two would share one lane, and a request the old client still had parked never settles.
+   */
   connect(identity: VfsIdentity, _headroom: Headroom | null = null): VfsConnection {
     if (this.disposed || isVfsIdentityRevoked(identity)) {
       throw new FilesystemError(11, "Filesystem is revoked or disposed");
