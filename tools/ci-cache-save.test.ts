@@ -16,6 +16,12 @@ const canonicalFiles = new Set([
   ".github/actions/save-release-downloads/action.yml",
 ]);
 const releaseCacheName = /github-release-assets|\bCI_RELEASE_CACHE\b/;
+// Save conditions are matched against these exact forms instead of being evaluated, so any
+// operator that could let a save run after failure (||, !, always(), failure(), cancelled())
+// is rejected.
+const releaseSaveCondition = "success() && env.CI_RELEASE_CACHE_INITIAL != ''";
+const inventorySaveCondition = "steps.inventory.outputs.changed == 'true'";
+const comparison = /^[A-Za-z_][\w.-]* (?:==|!=) '[^']*'$/;
 
 type Step = Record<string, unknown>;
 type Source = { path: string; document: unknown };
@@ -42,9 +48,21 @@ function saveIdentity(step: Step): string {
   return String(inputs.path);
 }
 
+function condition(step: Step): string {
+  return typeof step.if === "string" ? step.if.trim() : "";
+}
+
+/** `success()` alone, or `success()` followed only by `&&`-joined plain comparisons. */
 function isSuccessGated(step: Step): boolean {
-  const condition = typeof step.if === "string" ? step.if.trim() : "";
-  return condition === "success()" || condition.startsWith("success() && ");
+  const text = condition(step);
+  if (uses(step) === saveAction) return text === releaseSaveCondition;
+  const [first, ...rest] = text.split(" && ");
+  return first === "success()" && rest.every((part) => comparison.test(part));
+}
+
+function envFindings(path: string, where: string, env: unknown): string[] {
+  if (canonicalFiles.has(path) || !releaseCacheName.test(JSON.stringify(env ?? {}))) return [];
+  return [`${where} env: only the release-downloads actions may name the release cache`];
 }
 
 function stepText(step: Step): string {
@@ -62,8 +80,19 @@ function releaseCacheFindings(path: string, where: string, list: Step[]): string
   );
 }
 
+function canonicalFindings(path: string, list: Step[]): string[] {
+  const writers = list.filter((step) => /^actions\/cache(?:\/save)?@/.test(uses(step)));
+  if (path !== ".github/actions/save-release-downloads/action.yml")
+    return writers.length === 0 ? [] : [`${path}: the restore action may not write a cache`];
+  const [only, ...extra] = writers;
+  if (!only || extra.length > 0) return [`${path}: must save the release cache exactly once`];
+  if (uses(only).startsWith("actions/cache/save@") && condition(only) === inventorySaveCondition)
+    return [];
+  return [`${path}: its save must be actions/cache/save gated on ${inventorySaveCondition}`];
+}
+
 function compositeFindings(path: string, list: Step[]): string[] {
-  if (canonicalFiles.has(path)) return [];
+  if (canonicalFiles.has(path)) return canonicalFindings(path, list);
   return list.flatMap((step, index) => {
     if (isSave(step)) return [`${path} step ${index + 1}: composite actions may not save a cache`];
     if (step.with && isRecord(step.with) && step.with["save-always"])
@@ -104,12 +133,17 @@ function cacheSaveFindings(sources: readonly Source[]): string[] {
       return compositeFindings(path, list).concat(releaseCacheFindings(path, path, list));
     }
     const jobs = isRecord(document.jobs) ? document.jobs : {};
-    return Object.entries(jobs).flatMap(([name, job]) => {
-      const list = isRecord(job) ? stepsOf(job.steps) : [];
-      return jobFindings(`${path} job ${name}`, list).concat(
-        releaseCacheFindings(path, `${path} job ${name}`, list),
-      );
-    });
+    const workflowEnv = envFindings(path, path, document.env);
+    return workflowEnv.concat(
+      Object.entries(jobs).flatMap(([name, job]) => {
+        const where = `${path} job ${name}`;
+        const body = isRecord(job) ? job : {};
+        const list = stepsOf(body.steps);
+        return envFindings(path, where, body.env)
+          .concat(jobFindings(where, list))
+          .concat(releaseCacheFindings(path, where, list));
+      }),
+    );
   });
 }
 
@@ -247,4 +281,76 @@ test("only the release transport and cache inventory read the release cache dire
     .split("\n")
     .filter((file) => file && !file.endsWith(".test.ts"));
   expect(files.toSorted()).toEqual(["tools/ci-release-cache.ts", "tools/ci-release-download.ts"]);
+});
+
+test("a save condition that can also hold after failure is rejected", () => {
+  const conditions = [
+    "success() || failure()",
+    "!cancelled()",
+    "success() && steps.tool.outputs.cache-hit != 'true' || always()",
+    "success() && !failure()",
+  ];
+  for (const condition of conditions)
+    expect(cacheSaveFindings(workflow([gate, { ...toolSave, if: condition }])), condition).toEqual([
+      ".github/workflows/fixture.yml job job step 2: cache save is not gated on success()",
+    ]);
+  expect(
+    cacheSaveFindings(
+      workflow([
+        { uses: restoreAction },
+        gate,
+        { ...releaseSave, if: `${releaseSave.if} || failure()` },
+      ]),
+    ),
+  ).toEqual([".github/workflows/fixture.yml job job step 3: cache save is not gated on success()"]);
+});
+
+test("the release-downloads actions save the cache exactly once, after the inventory check", () => {
+  const save = (condition: string) => ({
+    uses: "actions/cache/save@v4",
+    if: condition,
+    with: { path: "${{ runner.temp }}/github-release-assets" },
+  });
+  const composite = (path: string, steps: Step[]) => ({
+    path: `.github/actions/${path}/action.yml`,
+    document: { runs: { using: "composite", steps } },
+  });
+  const inventory = "steps.inventory.outputs.changed == 'true'";
+  expect(
+    cacheSaveFindings([
+      composite("save-release-downloads", [save(inventory)]),
+      composite("release-downloads", [{ uses: "actions/cache/restore@v4" }]),
+    ]),
+  ).toEqual([]);
+  expect(
+    cacheSaveFindings([
+      composite("save-release-downloads", [save(inventory), save(inventory)]),
+      composite("release-downloads", [save(inventory)]),
+    ]),
+  ).toEqual([
+    ".github/actions/save-release-downloads/action.yml: must save the release cache exactly once",
+    ".github/actions/release-downloads/action.yml: the restore action may not write a cache",
+  ]);
+  expect(
+    cacheSaveFindings([composite("save-release-downloads", [save(`always() || ${inventory}`)])]),
+  ).toEqual([
+    `.github/actions/save-release-downloads/action.yml: its save must be actions/cache/save gated on ${inventory}`,
+  ]);
+});
+
+test("workflow and job env may not name the release cache", () => {
+  expect(
+    cacheSaveFindings([
+      {
+        path: ".github/workflows/fixture.yml",
+        document: {
+          env: { CACHE: "${{ runner.temp }}/github-release-assets" },
+          jobs: { job: { env: { CI_RELEASE_CACHE: "/tmp/assets" }, steps: [gate] } },
+        },
+      },
+    ]),
+  ).toEqual([
+    ".github/workflows/fixture.yml env: only the release-downloads actions may name the release cache",
+    ".github/workflows/fixture.yml job job env: only the release-downloads actions may name the release cache",
+  ]);
 });
