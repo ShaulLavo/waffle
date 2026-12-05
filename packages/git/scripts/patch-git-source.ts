@@ -739,11 +739,15 @@ function parseBuffer(buffer) {
   Object.defineProperty(o, GitWalkSymbol, {
     value: function ({ fs, dir, gitdir, cache }) {
       return new GitWalkerFs({ fs, dir, gitdir, cache, refresh })`,
-    patched: `function WORKDIR({ refresh = true, nested = false } = {}) {
+    patched: `function WORKDIR({ refresh = true, nested = false, held } = {}) {
   const o = Object.create(null);
   Object.defineProperty(o, GitWalkSymbol, {
     value: function ({ fs, dir, gitdir, cache }) {
-      return new GitWalkerFs({ fs, dir, gitdir, cache, refresh, nested })`,
+      // Waffle: \`held\` keeps the walker, which statusMatrix asks for a staged file its
+      // listing lacks; see _byName.
+      const walker = new GitWalkerFs({ fs, dir, gitdir, cache, refresh, nested });
+      if (held) held.walker = walker;
+      return walker`,
   },
   {
     pristine: `class GitWalkerFs {
@@ -753,21 +757,6 @@ function parseBuffer(buffer) {
 function addDirectories(directories, path, end) {
   for (; end > 0 && !directories.has(path.slice(0, end)); end = path.lastIndexOf('/', end - 1)) {
     directories.add(path.slice(0, end));
-  }
-}
-
-// Waffle: record each component of \`name\`, an index path with an ASCII capital, and of its
-// leading directories under its folded directory, as that directory's spelling of the folded
-// component, or null where the index spells it two ways. \`path\` is \`name\` folded.
-function addSpellings(levels, name, path) {
-  for (let end = name.length; end > 0; end = name.lastIndexOf('/', end - 1)) {
-    const start = name.lastIndexOf('/', end - 1) + 1;
-    const parent = path.slice(0, Math.max(start - 1, 0));
-    const level = levels.get(parent) ?? new Map();
-    levels.set(parent, level);
-    const known = level.get(path.slice(start, end));
-    if (known === name.slice(start, end)) return
-    level.set(path.slice(start, end), known === undefined ? name.slice(start, end) : null);
   }
 }
 
@@ -820,50 +809,50 @@ class GitWalkerFs {
     return GitIndexManager.acquire({ fs, gitdir, cache }, async index => {
       const gitlinks = new Set();
       const directories = new Set();
-      // With core.ignoreCase, by folded directory, the index's spellings of names with an ASCII
-      // capital there; see _spell. A directory without one costs its listing nothing.
-      const levels = fold ? new Map() : undefined;
+      // With core.ignoreCase, the index's files by folded path; see _aliasesIndex.
+      const files = fold ? new Set() : undefined;
       for (const [name, entry] of index.entriesMap) {
         const path = key(name);
         const gitlink = entry.mode === 0o160000;
         if (gitlink) gitlinks.add(path);
+        else if (files) files.add(path);
         addDirectories(directories, path, gitlink ? path.length : path.lastIndexOf('/'));
-        if (levels && /[A-Z]/.test(name)) addSpellings(levels, name, path);
       }
-      return { gitlinks, directories, key, levels, entries: index.entriesMap }
+      return { gitlinks, directories, key, files }
     })
   }
 
-  // Waffle: with core.ignoreCase, a listed name the index spells with other ASCII case, whose
-  // spelling the filesystem finds as the same file, is listed as the index spells it. Native
-  // lstats an index entry by its own name, which a case-insensitive filesystem finds under the
-  // listed one, and its untracked walk skips a name the index has in any ASCII case
-  // (\`index_file_exists\` and \`directory_exists_in_index\` with \`ignore_case\`). Upstream merged
-  // the walks by exact name, so \`N\` stored as \`n\` showed deleted beside an untracked \`n\`.
-  async _spell(filepath, names) {
-    const { levels, key, entries } = await this._index(true);
-    const level = levels.get(filepath === '.' ? '' : key(filepath));
-    if (!level) return names
-    const prefix = filepath === '.' ? '' : \`\${filepath}/\`;
-    let spelled;
-    for (const [at, name] of names.entries()) {
-      // A name the index has exactly keeps it, even beside another spelling.
-      const spelling = level.get(key(name));
-      if (!spelling || spelling === name || entries.has(prefix + name)) continue
-      if (names.includes(spelling) || !(await this._sameFile(prefix, name, spelling))) continue
-      spelled ??= names.slice();
-      spelled[at] = spelling;
+  // Waffle: the work-tree entry of a staged file the listing lacks, as native lstats an index
+  // entry by its own name (\`refresh_cache_ent\`), which a case-insensitive filesystem finds
+  // under the name it stores: HEAD's \`N\` stored as \`n\`, or a file under \`D/\` stored in
+  // \`d/\`. Like native, a leading directory that is missing or a symbolic link is checked
+  // first, so the lookup never goes through a link.
+  async _byName(filepath) {
+    const { fs, dir } = this;
+    for (let end = filepath.indexOf('/'); end > 0; end = filepath.indexOf('/', end + 1)) {
+      if (!(await this._leadsTo(filepath.slice(0, end)))) return null
     }
-    return spelled ? spelled.sort(compareStrings) : names
+    if (!(await fs.lstat(join(dir, filepath)))) return null
+    return new this.ConstructEntry(filepath)
   }
 
-  async _sameFile(prefix, name, spelling) {
-    const { fs, dir } = this;
-    const [listed, indexed] = await Promise.all([
-      fs.lstat(join(dir, prefix + name)),
-      fs.lstat(join(dir, prefix + spelling)),
-    ]);
-    return !!listed && !!indexed && listed.ino === indexed.ino && listed.dev === indexed.dev
+  // Waffle: whether \`path\` is a directory, not a link to one, cached for the walk.
+  _leadsTo(path) {
+    this._leading ??= new Map();
+    let found = this._leading.get(path);
+    if (found) return found
+    found = this.fs.lstat(join(this.dir, path)).then(stats => !!stats && stats.isDirectory());
+    this._leading.set(path, found);
+    return found
+  }
+
+  // Waffle: with core.ignoreCase, whether an untracked file is an index entry's under other
+  // ASCII case, which native's untracked walk skips (\`index_file_exists\` with \`ignore_case\`);
+  // the entry's own row finds the file through _byName.
+  async _aliasesIndex(entry) {
+    const { files, key } = await this._index(true);
+    if (!files.has(key(entry._fullpath))) return false
+    return (await entry.type()) !== 'tree'
   }
 
   // Waffle: whether a listing has .git, under any ASCII case with core.ignoreCase.
@@ -949,19 +938,29 @@ class GitWalkerFs {
     pristine: `    const names = await fs.readdir(join(dir, filepath));
     if (names === null) return null
 `,
-    patched: `    let names = await fs.readdir(join(dir, filepath));
+    patched: `    const names = await fs.readdir(join(dir, filepath));
     if (names === null) return null
     // Waffle: see _treatDirectory, which only these directories need.
     const treat = filepath === '.' || entry._inside || this._folds || names.includes('.git');
     if (this.nested && treat) await this._treatDirectory(entry, names);
-    // Waffle: see _spell.
-    if (this._folds) names = await this._spell(filepath, names);
 `,
   },
   {
-    pristine: `      trees: [TREE({ ref }), WORKDIR({ refresh }), STAGE()],
+    pristine: `    return await _walk({
+      fs,
+      cache,
+      dir,
+      gitdir: updatedGitdir,
+      trees: [TREE({ ref }), WORKDIR({ refresh }), STAGE()],
       map: async function (filepath, [head, workdir, stage]) {`,
-    patched: `      trees: [TREE({ ref }), WORKDIR({ refresh, nested }), STAGE()],
+    patched: `    // Waffle: the work-tree walker, which map asks for a staged file it did not list.
+    const workdirWalk = {};
+    return await _walk({
+      fs,
+      cache,
+      dir,
+      gitdir: updatedGitdir,
+      trees: [TREE({ ref }), WORKDIR({ refresh, nested, held: workdirWalk }), STAGE()],
       // Waffle: map may give two rows, a tracked path's and the repository's now at it, as an
       // array of rows rather than one row, which starts with its path.
       reduce: async (parent, children) => {
@@ -973,7 +972,11 @@ class GitWalkerFs {
       },
       map: async function (filepath, [head, workdir, stage]) {
         // Waffle: inside a repository the work tree holds, only what HEAD has is listed.
-        if (!head && !stage && workdir?._inside) return null`,
+        if (!head && !stage && workdir?._inside) return null
+        // Waffle: with core.ignoreCase, an index entry's file listed under another ASCII case;
+        // see GitWalkerFs#_aliasesIndex.
+        const folds = !head && !stage && workdir?._walker._folds;
+        if (folds && (await workdir._walker._aliasesIndex(workdir))) return null`,
     core: true,
   },
   {
@@ -997,7 +1000,7 @@ class GitWalkerFs {
         const nested = walker && (await walker._nestedRow(filepath, head, stage, shouldIgnore));
         if (nested && nested.alone) return nested.row
 
-        const [headType, workdirType, stageType] = await Promise.all([`,
+        let [headType, workdirType, stageType] = await Promise.all([`,
     core: true,
   },
   {
@@ -1005,7 +1008,12 @@ class GitWalkerFs {
     // walk never enters one, the walk lists only what HEAD has under it, as under a repository
     // the index has nothing under. Its own row and HEAD's rows are as before.
     pristine: `        const isBlob = [headType, workdirType, stageType].includes('blob');`,
-    patched: `        // Waffle: a staged gitlink; see GitWalkerFs#readdir.
+    patched: `        // Waffle: a staged file the work-tree listing lacks; see GitWalkerFs#_byName.
+        if (!workdir && stageType === 'blob') {
+          workdir = await workdirWalk.walker._byName(filepath);
+          workdirType = workdir ? await workdir.type() : undefined;
+        }
+        // Waffle: a staged gitlink; see GitWalkerFs#readdir.
         if (stageType === 'commit' && workdir) workdir._walker._enclose(filepath);
         const isBlob = [headType, workdirType, stageType].includes('blob');`,
     core: true,
@@ -2598,6 +2606,28 @@ const fileDirectoryHunks: SourceHunk[] = [
  * index entries Waffle refuses instead of misreading.
  */
 const checkoutParityHunks: SourceHunk[] = [
+  {
+    // Native checkout_entry unlinks the old file before it writes the new one, so a hard link to
+    // it keeps its bytes, and a case-insensitive filesystem stores the name the index spells.
+    // Upstream wrote over the file in place unless its mode changed.
+    pristine: `                  if (chmod) {
+                    // Note: the mode option of fs.write only works when creating files,
+                    // not updating them. Since the \`fs\` plugin doesn't expose \`chmod\` this
+                    // is our only option.
+                    await fs.rm(filepath);
+                  }`,
+    patched: `                  // Waffle: unlink first, as native checkout_entry does, whatever the mode.
+                  await fs.rm(filepath);`,
+    core: true,
+  },
+  {
+    pristine: `    if (chmod) {
+      await fs.rm(filepath);
+    }`,
+    patched: `    // Waffle: unlink first, as native checkout_entry does, whatever the mode.
+    await fs.rm(filepath);`,
+    core: true,
+  },
   {
     // Upstream decoded the target as UTF-8 and called symlink over whatever was there, so a
     // retargeted link failed with EEXIST and a raw target was written changed.

@@ -801,13 +801,13 @@ async function leadingVerdict(local: LocalWork, dir: string): Promise<Leading> {
 /**
  * Whether `lstat` finds `path` by its own name, as native's `update-index` looks for it, though
  * the work-tree walk listed it as gone: a case-insensitive filesystem finds HEAD's `N` stored
- * as `n`. A path beyond a symbolic link stays gone; native refuses it there.
+ * as `n`. Each leading directory is checked first, so the lookup never goes through a symbolic
+ * link; native refuses a path beyond one.
  */
 async function foundByName(context: GitContext, path: string) {
-  if (!(await lstatIfThere(context, path))) return false;
   for (let end = path.indexOf("/"); end > 0; end = path.indexOf("/", end + 1))
-    if ((await lstatIfThere(context, path.slice(0, end)))?.isSymbolicLink()) return false;
-  return true;
+    if (!(await lstatIfThere(context, path.slice(0, end)))?.isDirectory()) return false;
+  return (await lstatIfThere(context, path)) !== undefined;
 }
 
 async function lstatIfThere(context: GitContext, path: string) {

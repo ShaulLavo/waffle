@@ -3,8 +3,10 @@ import { execFileSync } from "node:child_process";
 import {
   chmodSync,
   cpSync,
+  linkSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   rmSync,
   symlinkSync,
   unlinkSync,
@@ -127,3 +129,43 @@ for (const [name, config] of [
       rmSync(scratch, { recursive: true, force: true });
     }
   });
+
+/**
+ * Native's reset unlinks a file before it writes HEAD's (`checkout_entry`), so an ignored hard
+ * link to the edited file keeps the edit. Waffle wrote HEAD's bytes over the file in place, into
+ * the link too.
+ */
+/** A repository at `scratch/who` with `f` edited and an ignored hard link `keep` to it. */
+function hardLinked(scratch: string, who: string) {
+  const dir = join(scratch, who);
+  mkdirSync(dir);
+  const git = nativeIn(dir);
+  git("init", "-q", "-b", "main");
+  write(dir, "f", "f\n");
+  git("add", "f");
+  git("commit", "-q", "-m", "base");
+  write(dir, "f", "f\nedited\n");
+  linkSync(join(dir, "f"), join(dir, "keep"));
+  write(dir, ".git/info/exclude", "keep\n");
+  return dir;
+}
+
+test("stash push leaves an ignored hard link to an edited file holding the edit", async () => {
+  const scratch = mkdtempSync(join(tmpdir(), "waffle-git-stash-"));
+  const both = (dir: string) => ["f", "keep"].map((name) => readFileSync(join(dir, name), "utf8"));
+  try {
+    const native = hardLinked(scratch, "native");
+    nativeIn(native)("stash", "push", "-q");
+    assert.deepEqual(both(native), ["f\n", "f\nedited\n"]);
+    const ours = hardLinked(scratch, "waffle");
+    const run = await captureGit((invocation) => runGit(nodeGitFilesystem, invocation), {
+      argv: ["stash", "push"],
+      cwd: ours,
+      env: environment,
+    });
+    assert.equal(run.status, 0, run.stderr);
+    assert.deepEqual(both(ours), both(native));
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});

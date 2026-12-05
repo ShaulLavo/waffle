@@ -828,22 +828,22 @@ interface PushCase {
   readonly setup: (dir: string, git: Git) => void;
   /** What `status --porcelain` prints first. */
   readonly status: string;
-  /** The work tree's files after `stash push`, by stored name folded to lower case. */
+  /** The work tree's files after `stash push`, by stored name. */
   readonly files: Record<string, string>;
   readonly index: string[];
   /** `git diff --name-status` from HEAD to the stash's work-tree commit, or no stash. */
   readonly work?: string;
-  /** The untracked commit's files after `stash push -u`, when it saves any. */
-  readonly untracked?: string[];
 }
 
-/** Commit `N`, then rename it to `n`, which a folding filesystem stores as the same file. */
-const renameN = (dir: string, git: Git) => {
-  write(dir, { N: "n\n" });
-  git("add", "N");
+/** Commit `from`, then rename it to `to`, which a folding filesystem stores as the same file. */
+const renameCommitted = (from: string, to: string) => (dir: string, git: Git) => {
+  write(dir, { [from]: "n\n" });
+  git("add", from);
   git("commit", "-q", "-m", "n");
-  renameCase(dir, "N", "n");
+  renameCase(dir, from, to);
 };
+
+const renameN = renameCommitted("N", "n");
 
 const pushCases: PushCase[] = [
   {
@@ -853,7 +853,7 @@ const pushCases: PushCase[] = [
       write(dir, { n: "n\nedited\n" });
     },
     status: " M N\n",
-    files: { f: "f\n", n: "n\n" },
+    files: { N: "n\n", f: "f\n" },
     index: ["N", "f"],
     work: "M\tN\n",
   },
@@ -880,53 +880,56 @@ const pushCases: PushCase[] = [
   },
 ];
 
+/** A repository on the folding wrapper whose `main` holds `f`, prepared by `setup`. */
+function foldingRepository(ignoreCase: boolean, setup: (dir: string, git: Git) => void) {
+  const dir = mkdtempSync(join(tmpdir(), "waffle-git-stash-case-"));
+  const git = nativeIn(dir);
+  git("init", "-q", "-b", "main");
+  git("config", "core.ignorecase", String(ignoreCase));
+  write(dir, { f: "f\n" });
+  git("add", "f");
+  git("commit", "-q", "-m", "base");
+  setup(dir, git);
+  const fs = caseFolding(dir, everywhere);
+  const run = (argv: string[], at = "") =>
+    captureGit((invocation) => runGit(fs, invocation), {
+      argv,
+      cwd: join(dir, at),
+      env: environment,
+    });
+  return { dir, git, run };
+}
+
+const indexOf = (git: Git) => git("ls-files", "-z").split("\0").filter(Boolean);
+
 /**
  * Native lstats each index entry by its own name, which a folding directory finds under the
  * name it stores, and its untracked walk skips a name the index has under other ASCII case, so a
  * case-only rename is a tracked file. Waffle listed the stored name, so `status` showed `D N` and
  * `?? n`, `stash push` saved a deletion instead of the edit, and `stash push -u` saved `n` as
- * untracked and then unlinked it after its reset had restored `N` there. Native removes untracked
- * files before its reset; Waffle's reset writes over the stored `n` where native's unlinks it and
- * creates `N`, so the files compare by folded name.
+ * untracked and then unlinked it after its reset had restored `N` there. Like native, the reset
+ * unlinks the stored `n` and creates `N`.
  */
 for (const { name, setup, ...expected } of pushCases)
   for (const argv of [["status", "--porcelain"], ["stash", "push"], ["stash", "push", "-u"]])
     test(`git ${argv.join(" ")} over ${name} matches native on a folding filesystem`, async (t) => {
       if (!hostKeepsCase)
         return t.skip("the temporary directory folds names, which the wrapper models");
-      const dir = mkdtempSync(join(tmpdir(), "waffle-git-stash-case-"));
+      const { dir, git, run } = foldingRepository(true, setup);
       try {
-        const git = nativeIn(dir);
-        git("init", "-q", "-b", "main");
-        git("config", "core.ignorecase", "true");
-        write(dir, { f: "f\n" });
-        git("add", "f");
-        git("commit", "-q", "-m", "base");
-        setup(dir, git);
         const before = filesIn(dir);
-        const fs = caseFolding(dir, everywhere);
-        const actual = await captureGit((invocation) => runGit(fs, invocation), {
-          argv,
-          cwd: dir,
-          env: environment,
-        });
+        const actual = await run(argv);
         assert.deepEqual([actual.status, actual.stderr], [0, ""]);
         if (argv[0] === "status") {
           assert.equal(actual.stdout, expected.status);
           assert.deepEqual(filesIn(dir), before);
           return;
         }
-        const folded = Object.fromEntries(
-          Object.entries(filesIn(dir)).map(([path, bytes]) => [path.toLowerCase(), bytes]),
-        );
-        assert.deepEqual(folded, expected.files);
-        assert.deepEqual(git("ls-files", "-z").split("\0").filter(Boolean), expected.index);
+        assert.deepEqual(filesIn(dir), expected.files);
+        assert.deepEqual(indexOf(git), expected.index);
         if (expected.work === undefined) return assert.equal(git("stash", "list"), "");
         assert.equal(git("diff", "--name-status", "HEAD", "stash@{0}"), expected.work);
-        const saved = argv.includes("-u")
-          ? git("ls-tree", "-r", "--name-only", "stash@{0}^3")
-          : "";
-        assert.equal(saved, (expected.untracked ?? []).map((path) => `${path}\n`).join(""));
+        if (argv.includes("-u")) assert.equal(git("ls-tree", "-r", "stash@{0}^3"), "");
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }
@@ -938,9 +941,8 @@ for (const { name, setup, ...expected } of pushCases)
  * work-tree commit; `-u` also saves `n`, removes it, then resets and writes `N`. Waffle's
  * work-tree commit deleted `N`, and with `-u` it removed `n` after its reset had written `N`
  * there, so the work tree lost the tracked file. With `core.ignoreCase` false, which `git init`
- * never sets on such a directory, native still finds the edited `N` that way, where Waffle
- * saved a deletion and its reset wrote over the edit. Its `status` still lists `D N` and `?? n`
- * there, which native's lstat by name does not.
+ * never sets on such a directory, native still finds the edited `N` that way and lists `n` as
+ * untracked too, where Waffle saved a deletion and its reset wrote over the edit.
  */
 const foundByName = [
   {
@@ -950,6 +952,7 @@ const foundByName = [
       renameN(dir, git);
       git("rm", "-q", "--cached", "N");
     },
+    status: "D  N\n?? n\n",
     work: "",
     index: "D\tN\n",
   },
@@ -960,37 +963,25 @@ const foundByName = [
       renameN(dir, git);
       write(dir, { n: "n\nedited\n" });
     },
+    status: " M N\n?? n\n",
     work: "M\tN\n",
     index: "",
   },
 ];
 
-for (const { name, ignoreCase, setup, work, index } of foundByName)
+for (const { name, ignoreCase, setup, status, work, index } of foundByName)
   for (const argv of [["stash", "push"], ["stash", "push", "-u"]])
     test(`git ${argv.join(" ")} over ${name} saves what native does`, async (t) => {
       if (!hostKeepsCase)
         return t.skip("the temporary directory folds names, which the wrapper models");
-      const dir = mkdtempSync(join(tmpdir(), "waffle-git-stash-case-"));
+      const { dir, git, run } = foldingRepository(ignoreCase, setup);
       try {
-        const git = nativeIn(dir);
-        git("init", "-q", "-b", "main");
-        git("config", "core.ignorecase", String(ignoreCase));
-        write(dir, { f: "f\n" });
-        git("add", "f");
-        git("commit", "-q", "-m", "base");
-        setup(dir, git);
-        const fs = caseFolding(dir, everywhere);
-        const actual = await captureGit((invocation) => runGit(fs, invocation), {
-          argv,
-          cwd: dir,
-          env: environment,
-        });
+        const listed = await run(["status", "--porcelain"]);
+        assert.deepEqual([listed.status, listed.stdout, listed.stderr], [0, status, ""]);
+        const actual = await run(argv);
         assert.deepEqual([actual.status, actual.stderr], [0, ""]);
-        const folded = Object.fromEntries(
-          Object.entries(filesIn(dir)).map(([path, bytes]) => [path.toLowerCase(), bytes]),
-        );
-        assert.deepEqual(folded, { f: "f\n", n: "n\n" });
-        assert.deepEqual(git("ls-files", "-z").split("\0").filter(Boolean), ["N", "f"]);
+        assert.deepEqual(filesIn(dir), { N: "n\n", f: "f\n" });
+        assert.deepEqual(indexOf(git), ["N", "f"]);
         assert.equal(git("diff", "--name-status", "HEAD", "stash@{0}"), work);
         assert.equal(git("diff", "--name-status", "HEAD", "stash@{0}^2"), index);
         if (argv.includes("-u"))
@@ -999,3 +990,124 @@ for (const { name, ignoreCase, setup, work, index } of foundByName)
         rmSync(dir, { recursive: true, force: true });
       }
     });
+
+interface RoundTrip {
+  readonly name: string;
+  readonly setup: (dir: string, git: Git) => void;
+  /** What `status --porcelain` prints before the push and after the pop. */
+  readonly status: string;
+  /** The work tree's files after `stash push -u`, by stored name. */
+  readonly pushed: Record<string, string>;
+  readonly index: string[];
+  /** `git diff --name-status` from HEAD to the stash's work-tree commit. */
+  readonly work: string;
+  /** The work tree's files after `stash pop`, by stored name. */
+  readonly popped: Record<string, string>;
+}
+
+const roundTrips: RoundTrip[] = [
+  {
+    name: "a tracked n stored as N and edited",
+    setup: (dir, git) => {
+      renameCommitted("n", "N")(dir, git);
+      write(dir, { N: "n\nedited\n" });
+    },
+    status: " M n\n",
+    pushed: { f: "f\n", n: "n\n" },
+    index: ["f", "n"],
+    work: "M\tn\n",
+    popped: { f: "f\n", n: "n\nedited\n" },
+  },
+  {
+    name: "a tracked N stored as n and edited",
+    setup: (dir, git) => {
+      renameN(dir, git);
+      write(dir, { n: "n\nedited\n" });
+    },
+    status: " M N\n",
+    pushed: { N: "n\n", f: "f\n" },
+    index: ["N", "f"],
+    work: "M\tN\n",
+    popped: { N: "n\nedited\n", f: "f\n" },
+  },
+  {
+    name: "an edited d/b beside D/a, both stored in d",
+    setup: (dir, git) => {
+      write(dir, { "d/a": "a\n", "d/b": "b\n" });
+      const a = git("hash-object", "-w", "d/a").trim();
+      const b = git("hash-object", "-w", "d/b").trim();
+      git("update-index", "--add", "--cacheinfo", `100644,${a},D/a`);
+      git("update-index", "--add", "--cacheinfo", `100644,${b},d/b`);
+      git("commit", "-q", "-m", "d");
+      write(dir, { "d/b": "b\nedited\n" });
+    },
+    status: " M d/b\n",
+    pushed: { "d/a": "a\n", "d/b": "b\n", f: "f\n" },
+    index: ["D/a", "d/b", "f"],
+    work: "M\td/b\n",
+    popped: { "d/a": "a\n", "d/b": "b\nedited\n", f: "f\n" },
+  },
+];
+
+/**
+ * A case-only rename survives `stash push -u` and `stash pop` as it does in native Git 2.56 on
+ * ext4 casefold: the index's spelling finds the file whichever way the case changed, and a
+ * directory the index spells two ways keeps both. Waffle respelled a listed name, or a whole
+ * directory, to the index's, which missed a lower-case index name and turned `d/b` under a
+ * respelled `D` into an untracked `D/b`, so the pop refused and kept the stash.
+ */
+for (const { name, setup, ...expected } of roundTrips)
+  test(`git stash push -u and pop over ${name} match native on a folding filesystem`, async (t) => {
+    if (!hostKeepsCase)
+      return t.skip("the temporary directory folds names, which the wrapper models");
+    const { dir, git, run } = foldingRepository(true, setup);
+    try {
+      const before = await run(["status", "--porcelain"]);
+      assert.deepEqual([before.status, before.stdout, before.stderr], [0, expected.status, ""]);
+      const pushed = await run(["stash", "push", "-u"]);
+      assert.deepEqual([pushed.status, pushed.stderr], [0, ""]);
+      assert.deepEqual(filesIn(dir), expected.pushed);
+      assert.deepEqual(indexOf(git), expected.index);
+      assert.equal(git("diff", "--name-status", "HEAD", "stash@{0}"), expected.work);
+      assert.equal(git("ls-tree", "-r", "stash@{0}^3"), "");
+      const popped = await run(["stash", "pop"]);
+      assert.deepEqual([popped.status, popped.stderr], [0, ""]);
+      assert.deepEqual(filesIn(dir), expected.popped);
+      assert.equal(git("stash", "list"), "");
+      const after = await run(["status", "--porcelain"]);
+      assert.deepEqual([after.status, after.stdout, after.stderr], [0, expected.status, ""]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+/**
+ * Run from `d`, which a folding directory finds for HEAD's `D`, `stash push -u` saves the
+ * untracked `d/loose` and keeps the working directory, as native does: its cleanup removes
+ * only directories that are not the working directory, whatever name reaches them. Waffle
+ * protected it only by spelling, so it removed `d` and its reset created a new one, and the
+ * shell's working directory was gone.
+ */
+test("git stash push -u run from a directory stored as d for HEAD's D keeps it", async (t) => {
+  if (!hostKeepsCase)
+    return t.skip("the temporary directory folds names, which the wrapper models");
+  const { dir, git, run } = foldingRepository(true, (dir, git) => {
+    write(dir, { "D/x": "x\n" });
+    git("add", "D");
+    git("commit", "-q", "-m", "d");
+    renameCase(dir, "D", "d");
+    rmSync(join(dir, "d/x"));
+    write(dir, { "d/loose": "l\n" });
+  });
+  try {
+    const inode = lstatSync(join(dir, "d")).ino;
+    const pushed = await run(["stash", "push", "-u"], "d");
+    assert.deepEqual([pushed.status, pushed.stderr], [0, ""]);
+    assert.equal(lstatSync(join(dir, "d")).ino, inode);
+    assert.deepEqual(filesIn(dir), { "d/x": "x\n", f: "f\n" });
+    assert.deepEqual(indexOf(git), ["D/x", "f"]);
+    assert.equal(git("ls-tree", "-r", "--name-only", "stash@{0}^3"), "d/loose\n");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
