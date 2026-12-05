@@ -64,6 +64,19 @@ interface KnownViolation {
   readonly change: string;
 }
 
+export interface OperationSet {
+  readonly operations: string;
+  /** The declaring file and the opcode object, message union or import module it declares. */
+  readonly declared: string;
+  readonly declaredSymbol: string;
+  /** Sender files or globs; for opcodes, the client file followed by its class in `senderSymbol`. */
+  readonly senders: readonly string[];
+  readonly senderSymbol: string;
+  readonly handlers: readonly string[];
+  /** For guest imports, the names the handler tables are bound to. */
+  readonly handlerSymbols: readonly string[];
+}
+
 export interface OwnersMap {
   readonly parties: ReadonlyMap<string, readonly string[]>;
   readonly owners: readonly OwnerRow[];
@@ -71,6 +84,9 @@ export interface OwnersMap {
   readonly retired: readonly RetiredImport[];
   readonly exemptions: readonly Exemption[];
   readonly violations: readonly KnownViolation[];
+  readonly operations: readonly OperationSet[];
+  /** Undefined only in a map that predates the operation-set check, such as an older base. */
+  readonly operationViolations: readonly KnownViolation[] | undefined;
 }
 
 /** Splits a Markdown table row on unescaped pipes. */
@@ -100,14 +116,51 @@ function sections(markdown: string): Map<string, string[][]> {
   return tables;
 }
 
-function table(tables: Map<string, string[][]>, heading: string, columns: number): string[][] {
+function optionalTable(
+  tables: Map<string, string[][]>,
+  heading: string,
+  columns: number,
+): string[][] | undefined {
   const rows = tables.get(heading);
-  if (!rows) throw new Error(`owners map: missing section "## ${heading}"`);
+  if (!rows) return undefined;
   const malformed = rows.find((row) => row.length !== columns);
   if (malformed)
     throw new Error(`owners map: "${heading}" row has ${malformed.length} cells: ${malformed}`);
   return rows;
 }
+
+function table(tables: Map<string, string[][]>, heading: string, columns: number): string[][] {
+  const rows = optionalTable(tables, heading, columns);
+  if (!rows) throw new Error(`owners map: missing section "## ${heading}"`);
+  return rows;
+}
+
+const isPath = (token: string) => token.includes("/") || /\.(ts|md)$/.test(token);
+
+/** Splits a cell into its path tokens and its one symbol token. */
+function pathsAndSymbol(cell: string): [string[], string] {
+  const tokens = ticks(cell);
+  return [tokens.filter(isPath), tokens.find((token) => !isPath(token)) ?? ""];
+}
+
+function operationSet([name, declared, senders, handlers]: string[]): OperationSet {
+  const [declaredPaths, declaredSymbol] = pathsAndSymbol(declared!);
+  const [senderPaths, senderSymbol] = pathsAndSymbol(senders!);
+  return {
+    operations: name!.replaceAll("`", ""),
+    declared: declaredPaths[0] ?? "",
+    declaredSymbol,
+    senders: senderPaths,
+    senderSymbol,
+    handlers: ticks(handlers!).filter(isPath),
+    handlerSymbols: ticks(handlers!).filter((token) => !isPath(token)),
+  };
+}
+
+const knownViolation = ([violation, change]: string[]): KnownViolation => ({
+  violation: violation!.replaceAll("`", ""),
+  change: ticks(change!)[0] ?? "",
+});
 
 const isPattern = (token: string) => token.startsWith("/") && token.endsWith("/");
 
@@ -140,11 +193,19 @@ export function parseOwners(markdown: string): OwnersMap {
       names: ticks(names!),
     }),
   );
-  const violations = table(tables, "Known violations", 2).map(([violation, change]) => ({
-    violation: violation!.replaceAll("`", ""),
-    change: ticks(change!)[0] ?? "",
-  }));
-  return { parties, owners, changes, retired, exemptions, violations };
+  const violations = table(tables, "Known violations", 2).map(knownViolation);
+  const operations = (optionalTable(tables, "Operation sets", 4) ?? []).map(operationSet);
+  const operationViolations = optionalTable(tables, "Operation violations", 2)?.map(knownViolation);
+  return {
+    parties,
+    owners,
+    changes,
+    retired,
+    exemptions,
+    violations,
+    operations,
+    operationViolations,
+  };
 }
 
 export function readOwners(path = ownersPath): OwnersMap {

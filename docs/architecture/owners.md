@@ -7,8 +7,9 @@ transport token are separate concepts, each with one owner.
 `bun run quality` reads this file. `tooling/owners/check.ts` resolves every production import to a
 file and fails when an owner path is missing, when an owner module is imported by a file outside its
 allowed callers, when a production file loads a retired import without an exemption for that exact
-importer, entry and name, when an exemption or known violation no longer matches the code, or when a
-change adds a known violation or an exemption. Change this file and the code in the same pull
+importer, entry and name, when a transport in "Operation sets" has an operation without both a handler and a sender, when an
+exemption or known violation no longer matches the code, or when a change adds a known violation,
+an operation violation or an exemption. Change this file and the code in the same pull
 request.
 
 Paths are relative to `packages/waffle/`. A path ending in `/` names a directory. Production files
@@ -138,6 +139,25 @@ whole module when `Names` is empty. A row goes with the change that retires its 
 | `proc/index.ts`                      | `proc/stub.ts`                |                                                                                                                   |
 | `adapter/node.ts`                    | `proc/node-wasi.ts`           |                                                                                                                   |
 
+## Operation sets
+
+Each transport's declared operations, senders and handlers must match both ways: every declared
+operation has a handler, every handler has a production sender, and every sender has a handler.
+For opcodes, a sender passes the opcode to a method of the sender class from a method production
+reaches, or from production code through a value of that class. For messages, a sender is an
+object literal with that `type` in a sender file. For guest imports, the declaring document's index
+and the handler table must match, and every import a guest source here declares needs a handler;
+guests outside this repository may call any listed import.
+
+| Operations             | Declared                                      | Senders                                                                                                | Handlers                                                              |
+| ---------------------- | --------------------------------------------- | ------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------- |
+| VFS requests           | `vfs/transport/lane-layout.ts` `VfsOpcode`    | `vfs/transport/guest-client.ts` `VfsGuestClient`                                                       | `vfs/transport/kernel-dispatcher.ts`, `vfs/transport/kernel-ops-*.ts` |
+| Owner control messages | `proc/owner/service.ts` `OwnerControlMessage` | `browser/process-broker/**`, `proc/**`                                                                 | `proc/owner/service.ts`                                               |
+| Owner page messages    | `proc/owner/service.ts` `OwnerPageMessage`    | `proc/owner/**`                                                                                        | `browser/process-broker/**`                                           |
+| `runtime_proc` imports | `../../docs/host-abi.md` `runtime_proc`       | `patches/`, `../program-support/`, `../process-consumer/`, `../tar/`, `../coreutils/`, `../findutils/` | `proc/abi.ts`, `browser/worker.ts` `imports`, `processImports`        |
+| `runtime_fs` imports   | `../../docs/host-abi.md` `runtime_fs`         | `patches/`, `../program-support/`, `../process-consumer/`, `../tar/`, `../coreutils/`, `../findutils/` | `core/wasi.ts` `filesystem`                                           |
+| `runtime_shm` imports  | `../../docs/host-abi.md` `runtime_shm`        | `patches/`, `../program-support/`, `../process-consumer/`, `../tar/`, `../coreutils/`, `../findutils/` | `group/member.ts` `imports`                                           |
+
 ## Known violations
 
 Disallowed owner imports the check reports today. Each row goes with its change; a row that no
@@ -150,3 +170,52 @@ longer occurs fails the check until it is removed.
 | --------------------------------------------------- | ------------------- |
 | `vfs/kernel/process-table.ts imports vfs/procfs.ts` | `procfs-from-owner` |
 | `vfs/kernel/pty.ts imports vfs/devfs.ts`            | `tty-owner`         |
+
+## Operation violations
+
+What the operation-set check reports today. Like known violations, a row that no longer occurs
+fails the check until it is removed, and no change may add one. Two kinds of row have no change:
+`VfsOpcode.POLL` serves the filesystem kernel's readiness, which no change removes yet, and the page
+handles `OwnerPageMessage.fault` in the final statement after narrowing, which the check does not
+read as a handler.
+
+| Violation                                            | Change                |
+| ---------------------------------------------------- | --------------------- |
+| `OwnerPageMessage.fault has no handler`              |                       |
+| `OwnerPageMessage.fault is sent without a handler`   |                       |
+| `VfsOpcode.CHDIR has no production sender`           | `kernel-descriptors`  |
+| `VfsOpcode.CHMOD has no production sender`           | `kernel-descriptors`  |
+| `VfsOpcode.DUP has no production sender`             | `kernel-descriptors`  |
+| `VfsOpcode.DUP2 has no production sender`            | `kernel-descriptors`  |
+| `VfsOpcode.FCNTL_FD has no production sender`        | `kernel-descriptors`  |
+| `VfsOpcode.GETCWD has no production sender`          | `kernel-descriptors`  |
+| `VfsOpcode.LINK has no production sender`            | `kernel-descriptors`  |
+| `VfsOpcode.MKDIR has no production sender`           | `kernel-descriptors`  |
+| `VfsOpcode.PIPE has no production sender`            | `retire-test-engines` |
+| `VfsOpcode.POLL has no production sender`            |                       |
+| `VfsOpcode.PTY_IOCTL has no production sender`       | `tty-owner`           |
+| `VfsOpcode.READDIR has no production sender`         | `kernel-descriptors`  |
+| `VfsOpcode.READLINK has no production sender`        | `kernel-descriptors`  |
+| `VfsOpcode.READ_FILE_FUSED has no production sender` | `kernel-descriptors`  |
+| `VfsOpcode.RENAME has no production sender`          | `kernel-descriptors`  |
+| `VfsOpcode.RMDIR has no production sender`           | `kernel-descriptors`  |
+| `VfsOpcode.SEEK has no production sender`            | `kernel-descriptors`  |
+| `VfsOpcode.SET_TIMES has no production sender`       | `kernel-descriptors`  |
+| `VfsOpcode.SOCK_ACCEPT has no production sender`     | `retire-test-engines` |
+| `VfsOpcode.SOCK_BIND has no production sender`       | `retire-test-engines` |
+| `VfsOpcode.SOCK_CONNECT has no production sender`    | `retire-test-engines` |
+| `VfsOpcode.SOCK_CREATE has no production sender`     | `retire-test-engines` |
+| `VfsOpcode.SOCK_LISTEN has no production sender`     | `retire-test-engines` |
+| `VfsOpcode.SOCK_PAIR has no production sender`       | `retire-test-engines` |
+| `VfsOpcode.SOCK_RECV has no production sender`       | `retire-test-engines` |
+| `VfsOpcode.SOCK_SEND has no production sender`       | `retire-test-engines` |
+| `VfsOpcode.SOCK_SHUTDOWN has no production sender`   | `retire-test-engines` |
+| `VfsOpcode.STAT has no production sender`            | `kernel-descriptors`  |
+| `VfsOpcode.SYMLINK has no production sender`         | `kernel-descriptors`  |
+| `VfsOpcode.TRUNCATE has no production sender`        | `kernel-descriptors`  |
+| `VfsOpcode.UNLINK has no production sender`          | `kernel-descriptors`  |
+| `runtime_proc.default_signal has two handlers`       | `signal-delivery`     |
+| `runtime_proc.fd_kind has two handlers`              | `kernel-descriptors`  |
+| `runtime_proc.fd_reopen has two handlers`            | `kernel-descriptors`  |
+| `runtime_proc.interrupted has two handlers`          | `signal-delivery`     |
+| `runtime_proc.signal has two handlers`               | `signal-delivery`     |
