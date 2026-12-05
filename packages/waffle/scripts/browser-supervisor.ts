@@ -1,5 +1,13 @@
 import { dlopen, FFIType } from "bun:ffi";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+  statSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -27,6 +35,65 @@ function parentOf(pid: number): number {
     return -1;
   }
 }
+/** The kernel's start time for `pid` (stat field 22), which a reused pid does not share. */
+function startTimeOf(pid: number): string | undefined {
+  try {
+    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+    return stat.slice(stat.lastIndexOf(")") + 2).split(" ")[19];
+  } catch {
+    return undefined;
+  }
+}
+
+const SHM = "/dev/shm";
+const SHM_ROOT_VARIABLE = "WAFFLE_BROWSER_SHM_ROOT";
+/** `wb-<creator pid>-<creator start time>-`: a supervisor's shared scratch names its creator. */
+const SHM_NAME = /^wb-(\d+)-(\d+)-/;
+
+/** Every shared scratch a running process received from its supervisor. */
+function shmRootsInUse(): Set<string> {
+  const roots = new Set<string>();
+  const prefix = `${SHM_ROOT_VARIABLE}=`;
+  for (const pid of readdirSync("/proc").filter((entry) => /^\d+$/.test(entry))) {
+    let environ: string;
+    try {
+      environ = readFileSync(`/proc/${pid}/environ`, "latin1");
+    } catch {
+      continue;
+    }
+    const entry = environ.split("\0").find((each) => each.startsWith(prefix));
+    if (entry) roots.add(entry.slice(prefix.length));
+  }
+  return roots;
+}
+
+/**
+ * A supervisor killed outright (an owner's SIGKILL under load, the OOM killer) never reaches its
+ * cleanup, and nothing else knows its /dev/shm scratch. Each supervisor start reclaims ours whose
+ * creator is gone and that no process still uses, so a kill cannot leak tmpfs for good.
+ */
+function reclaimOrphanedShm(): void {
+  const uid = process.getuid?.();
+  const orphans = readdirSync(SHM).filter((name) => {
+    const creator = SHM_NAME.exec(name);
+    return creator !== null && startTimeOf(Number(creator[1])) !== creator[2];
+  });
+  if (!orphans.length) return;
+  const inUse = shmRootsInUse();
+  for (const path of orphans.map((name) => join(SHM, name))) {
+    if (inUse.has(path) || ownerOf(path) !== uid) continue;
+    rmSync(path, { recursive: true, force: true });
+  }
+}
+
+function ownerOf(path: string): number | undefined {
+  try {
+    return statSync(path).uid;
+  } catch {
+    return undefined;
+  }
+}
+
 function taskChildren(tid: string): string {
   try {
     return readFileSync(`/proc/self/task/${tid}/children`, "utf8").trim();
@@ -119,7 +186,8 @@ async function supervise(command: string[], graceMs: number): Promise<number> {
   let poll: ReturnType<typeof setInterval> | undefined;
   try {
     scratch = mkdtempSync(join(root, "wb-"));
-    shm = mkdtempSync("/dev/shm/wb-");
+    reclaimOrphanedShm();
+    shm = mkdtempSync(join(SHM, `wb-${process.pid}-${startTimeOf(process.pid)}-`));
     // Keep the dispatcher's short browser TMPDIR separate from our owned scratch.
     const dispatcherTmp =
       process.env.TMPDIR &&
