@@ -31,7 +31,6 @@ import {
   verifyWasiGuest,
   wasiBuildConfiguration,
   wasiSysrootCommand,
-  wasiTarget,
   type WasiBuildRecipe,
 } from "../../../tools/program-build-tools.ts";
 import { verifyLinkedInventoryArtifacts } from "../../../tools/wasi-command-startup-inventory.ts";
@@ -56,11 +55,17 @@ export function pythonHostRunnerTemplate(
   return `${nodeExecutable} --disable-warning=ExperimentalWarning ${harness} --cwd / --argv0 {ARGV0} --dir /={CHECKOUT} --`;
 }
 
+/** The shared recipe's C toolchain: the sysroot and its compile and link flags. */
+export interface PythonToolchain {
+  readonly sdk: string;
+  readonly sysroot: string;
+  readonly cFlags: readonly string[];
+  readonly cLinkFlags: readonly string[];
+}
+
 export function pythonBuildRecipe(
-  sdk: string,
-  sysroot: string,
+  { sdk, sysroot, cFlags, cLinkFlags }: PythonToolchain,
   env: NodeJS.ProcessEnv = process.env,
-  cLinkFlags: readonly string[] = [resolve(sysroot, "lib", wasiTarget, "waffle-command-cwd.o")],
 ) {
   const nativeEnv: NodeJS.ProcessEnv = {
     ...env,
@@ -73,7 +78,7 @@ export function pythonBuildRecipe(
   const flags = `--target=wasm32-wasip1 --sysroot=${sysroot}`;
   const hostEnv: NodeJS.ProcessEnv = {
     ...nativeEnv,
-    CFLAGS: `${flags} ${programCOptimizationFlags.join(" ")}`,
+    CFLAGS: [flags].concat(programCOptimizationFlags, cFlags).join(" "),
     CPPFLAGS: flags,
     LDFLAGS: [flags]
       .concat(programCOptimizationFlags, ["-Wl,--max-memory=268435456"], cLinkFlags)
@@ -605,7 +610,7 @@ async function runPythonBuild(output: string, work: string) {
   ]) {
     assert.ok(existsSync(resolve(config.sysroot, "lib/wasm32-wasip1", library)), library);
   }
-  const recipe = pythonBuildRecipe(config.sdk, config.sysroot, env, config.cLinkFlags);
+  const recipe = pythonBuildRecipe(config, env);
   for (const step of recipe) {
     execFileSync("python3", ["-X", "cpu_count=2", "Platforms/WASI"].concat(step.args), {
       cwd: source,
@@ -631,7 +636,7 @@ async function runPythonBuild(output: string, work: string) {
 async function qualifyPythonArtifact(output: string, work: string, nativeOracle: unknown = null) {
   auditWaffleSource(repositoryRoot);
   const config = wasiBuildConfiguration(familyRecipe, { commandCwd: true });
-  const recipe = pythonBuildRecipe(config.sdk, config.sysroot, process.env, config.cLinkFlags);
+  const recipe = pythonBuildRecipe(config, process.env);
   const wasmPath = resolve(output, "python.wasm");
   verifyWasiGuest(wasmPath, { sdk: config.sdk, commandCwd: "shared" });
   verifyLinkedInventoryArtifacts([{ routeId: pythonStartupRouteId, wasmPath }], {

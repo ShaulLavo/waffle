@@ -207,7 +207,7 @@ function buildWasi(
       "-Wl,--max-memory=268435456",
       "-o",
       guest,
-    ].concat(sourceFiles, config.cLinkFlags),
+    ].concat(config.cFlags, sourceFiles, config.cLinkFlags),
     { cwd: source },
   );
   verifier(guest, { sdk: config.sdk, commandCwd: "shared" });

@@ -146,7 +146,8 @@ export function jqCompilerFlags(
   buildDir: string,
   sysroot: string,
   sdk: string,
-  cLinkFlags: readonly string[] = [],
+  cFlags: readonly string[],
+  cLinkFlags: readonly string[],
 ): { readonly cflags: string; readonly ldflags: string } {
   const targetFlags = `--target=${wasiTarget} --sysroot=${sysroot}`;
   const depthDefines = jqDepthMacros.map((macro) => `-D${macro}=${jqWasiDepthLimit}`);
@@ -157,7 +158,7 @@ export function jqCompilerFlags(
     `-ffile-prefix-map=${sdk}=wasi-sdk`,
   ];
   const cflags = [targetFlags, "-Oz", "-D_WASI_EMULATED_SIGNAL"]
-    .concat(depthDefines, prefixMaps)
+    .concat(cFlags, depthDefines, prefixMaps)
     .join(" ");
   const ldflags = [
     targetFlags,
@@ -189,6 +190,7 @@ export async function buildJq(options: JqBuildOptions = {}): Promise<string> {
     buildDir,
     config.sysroot,
     config.sdk,
+    config.cFlags,
     config.cLinkFlags,
   );
   const env: NodeJS.ProcessEnv = {

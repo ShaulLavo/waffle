@@ -83,6 +83,7 @@ test("obsolete Rust clear producer is removed and clear uses the common wasi-lib
   assert.match(builder, /verifyWasiGuest/);
   assert.match(builder, /commandCwd:\s*true/);
   assert.match(builder, /config\.cLinkFlags/);
+  assert.match(builder, /\.concat\(config\.cFlags\)/);
   assert.match(builder, /commandCwd:\s*"shared"/);
   assert.doesNotMatch(builder, /runtime_proc|set_current_dir/);
   assert.doesNotMatch(builder, /rmSync\(root\b/);

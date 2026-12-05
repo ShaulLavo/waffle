@@ -37,9 +37,9 @@ test("WASI adaptation is an explicit patch", () => {
 
 test("WASI build retains real setjmp and uses the shared verifier before name stripping", () => {
   const build = readFileSync(resolve(root, "scripts/build-awk.ts"), "utf8");
-  for (const flag of ["-wasm-enable-sjlj", "-wasm-use-legacy-eh=false", "-lsetjmp"])
-    assert.ok(build.includes(flag), flag);
   assert.ok(build.includes("wasiBuildConfiguration(familyRecipe, { commandCwd: true })"));
+  // The shared recipe's compile and link flags carry exnref setjmp and libsetjmp.
+  assert.ok(build.includes("config.cFlags"));
   assert.ok(build.includes("config.cLinkFlags"));
   assert.ok(build.includes('verifyWasiGuest(guest, { sdk: config.sdk, commandCwd: "shared" })'));
   assert.ok(

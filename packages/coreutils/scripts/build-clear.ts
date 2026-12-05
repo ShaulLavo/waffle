@@ -474,7 +474,16 @@ export async function buildClear(options: ClearBuildOptions = {}): Promise<strin
       AR: resolve(config.sdk, "bin/llvm-ar"),
       RANLIB: resolve(config.sdk, "bin/llvm-ranlib"),
       NM: resolve(config.sdk, "bin/llvm-nm"),
-      CFLAGS: `${targetFlags} -I${compatDirectory} -Oz -D_WASI_EMULATED_SIGNAL -D_WASI_EMULATED_GETPID -ffile-prefix-map=${source}=ncurses-6.6`,
+      CFLAGS: [
+        targetFlags,
+        `-I${compatDirectory}`,
+        "-Oz",
+        "-D_WASI_EMULATED_SIGNAL",
+        "-D_WASI_EMULATED_GETPID",
+        `-ffile-prefix-map=${source}=ncurses-6.6`,
+      ]
+        .concat(config.cFlags)
+        .join(" "),
       CPPFLAGS: `-I${compatDirectory}`,
       LDFLAGS: ldflags,
       MAKEFLAGS: "",

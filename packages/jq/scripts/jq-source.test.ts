@@ -3,9 +3,11 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { test } from "node:test";
-import type {
-  WasiBuildOptions,
-  WasiGuestVerification,
+import {
+  wasiSjljCompileFlags,
+  wasiSjljLinkFlags,
+  type WasiBuildOptions,
+  type WasiGuestVerification,
 } from "../../../tools/program-build-tools.ts";
 import {
   jqConfigureArgs,
@@ -111,7 +113,8 @@ test("build recipe compiles upstream jq with shared K2 command-cwd startup and b
         sysroot: "/sysroot",
         linker: "/sdk/bin/clang",
         commandCwdObject,
-        cLinkFlags: options?.commandCwd ? [commandCwdObject] : [],
+        cFlags: wasiSjljCompileFlags,
+        cLinkFlags: (options?.commandCwd ? [commandCwdObject] : []).concat(wasiSjljLinkFlags),
         rustflags: [],
         identity: "test",
       };
@@ -145,6 +148,8 @@ test("build recipe compiles upstream jq with shared K2 command-cwd startup and b
   assert.ok(ldflags.includes(`-Wl,-z,stack-size=${jqWasiStackSizeBytes}`));
   assert.ok(ldflags.includes("-lwasi-emulated-signal"));
   assert.ok(ldflags.includes(`-Wl,${commandCwdObject}`));
+  assert.ok(cflags.includes(wasiSjljCompileFlags.join(" ")));
+  assert.ok(ldflags.includes(wasiSjljLinkFlags.join(" ")));
   const make = invocations[1];
   assert.ok(make);
   assert.equal(make.command, "make");

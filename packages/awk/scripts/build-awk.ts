@@ -97,15 +97,11 @@ function buildWasi(source: string): string {
       "--target=wasm32-wasip1",
       `--sysroot=${config.sysroot}`,
       "-Oz",
-      "-mllvm",
-      "-wasm-enable-sjlj",
-      "-mllvm",
-      "-wasm-use-legacy-eh=false",
       `-ffile-prefix-map=${source}=onetrue-awk`,
       "-Wl,--max-memory=268435456",
       "-o",
       guest,
-    ].concat(files, config.cLinkFlags, ["-lsetjmp", "-lm"]),
+    ].concat(config.cFlags, files, config.cLinkFlags, ["-lm"]),
     source,
   );
   verifyWasiGuest(guest, { sdk: config.sdk, commandCwd: "shared" });

@@ -33,7 +33,7 @@
   },
   "nativeOracle": "The native executable is compiled from the same prepared source tree and patch; it is never the host awk implementation.",
   "qualification": "programs:awk runs the pinned native oracle, Node WASI command-harness comparison (tools/program-wasi-command.ts), and enabled real Waffle runtime acceptance before actual package archive readback. Runtime qualification applies to the merged source used by the run, not an older published runtime.",
-  "exceptionHandling": "-mllvm -wasm-enable-sjlj -mllvm -wasm-use-legacy-eh=false and exact shared sysroot libsetjmp.a",
+  "exceptionHandling": "the shared recipe's exnref setjmp flags (-mllvm -wasm-enable-sjlj -mllvm -wasm-use-legacy-eh=false) and exact shared sysroot libsetjmp.a",
   "finalization": "Shared stageProgram runs pinned Binaryen optimization, validates the named guest, strips names, and stages derivation and compression receipts.",
   "optimizationPolicy": "waffle-program-size-v2"
 }

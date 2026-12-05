@@ -1,7 +1,7 @@
 import { createRuntime } from "../runtime.js";
 import type { ProcessExit } from "../proc/types.js";
 
-export interface LibcProcessReport {
+export interface LibcFixtureReport {
   readonly stdout: string;
   readonly stderr: string;
   readonly exit: ProcessExit | null;
@@ -10,10 +10,10 @@ export interface LibcProcessReport {
 const decoder = new TextDecoder();
 
 /**
- * @browserEntry Runs the libc process fixture as an installed command on real Preview 1
- * Workers. The fixture spawns, execs and waits for copies of itself.
+ * @browserEntry Runs a libc C fixture as an installed command on real Preview 1 Workers, from
+ * the root directory of an in-memory filesystem.
  */
-export async function runLibcProcess(source: Uint8Array): Promise<LibcProcessReport> {
+export async function runLibcFixture(name: string, source: Uint8Array): Promise<LibcFixtureReport> {
   const runtime = createRuntime({
     workers: {
       fs: "/fs-worker.js",
@@ -23,7 +23,7 @@ export async function runLibcProcess(source: Uint8Array): Promise<LibcProcessRep
     filesystem: { storage: "memory" },
   });
   try {
-    runtime.registerAdapter("libc-process", (context, service) =>
+    runtime.registerAdapter("libc-fixture", (context, service) =>
       service.launchWorker(context, {
         worker: "/preview1-worker.js",
         request: {
@@ -34,10 +34,11 @@ export async function runLibcProcess(source: Uint8Array): Promise<LibcProcessRep
         },
       }),
     );
-    await runtime.filesystem.writeFile("/libc-process", source);
-    runtime.registerProgram("/libc-process", { adapter: "libc-process", source });
-    // A hang cap only; the fixture finishes in well under a second.
-    const result = await runtime.run("/libc-process", [], { deadlineMs: 60_000 });
+    const path = `/${name}`;
+    await runtime.filesystem.writeFile(path, source);
+    runtime.registerProgram(path, { adapter: "libc-fixture", source });
+    // A hang cap only; each fixture finishes in well under a second.
+    const result = await runtime.run(path, [], { deadlineMs: 60_000 });
     return {
       stdout: decoder.decode(result.stdout.bytes),
       stderr: decoder.decode(result.stderr.bytes),

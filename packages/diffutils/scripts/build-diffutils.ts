@@ -115,7 +115,15 @@ export async function buildDiffutils(options: DiffutilsBuildOptions = {}) {
   const env = {
     ...inherited,
     CC: config.linker,
-    CFLAGS: `${targetFlags} -Oz -D_WASI_EMULATED_MMAN -D_WASI_EMULATED_SIGNAL -D_WASI_EMULATED_PROCESS_CLOCKS`,
+    CFLAGS: [
+      targetFlags,
+      "-Oz",
+      "-D_WASI_EMULATED_MMAN",
+      "-D_WASI_EMULATED_SIGNAL",
+      "-D_WASI_EMULATED_PROCESS_CLOCKS",
+    ]
+      .concat(config.cFlags)
+      .join(" "),
     LDFLAGS: ldFlags,
   };
   mkdirSync(buildDirectory, { recursive: true });
