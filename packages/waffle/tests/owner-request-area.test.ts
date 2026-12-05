@@ -316,7 +316,30 @@ describe("owner doorbell", () => {
     Atomics.store(state, 0, (1n << 8n) | 1n);
     await h.servedCount(1);
     expect(h.served).toEqual([{ key: 1, id: 1 }]);
+    // The tick, not a notify, found it.
+    expect(h.scanner.stats.backstopFinds).toBe(1);
     h.scanner.stop();
+  });
+
+  test("an armed doorbell takes one interval's ticks while idle and no timer per wake", () => {
+    const fixture = new URL("./fixtures/doorbell-timers.ts", import.meta.url).pathname;
+    const run = Bun.spawnSync(["bun", fixture], {
+      stdout: "pipe",
+      stderr: "pipe",
+      timeout: HANG_MS,
+    });
+    expect(run.stderr.toString()).toBe("");
+    const report = JSON.parse(run.stdout.toString()) as {
+      served: number;
+      idleTicks: number;
+      idleMaxTicks: number;
+      intervals: number;
+      timeouts: number;
+    };
+    expect(report.served).toBe(50);
+    expect(report.idleTicks).toBeLessThanOrEqual(report.idleMaxTicks);
+    expect(report.intervals).toBe(1);
+    expect(report.timeouts).toBe(0);
   });
 
   test("idle backstop ticks keep one native waiter on the doorbell", async () => {
