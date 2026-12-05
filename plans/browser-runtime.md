@@ -48,8 +48,8 @@ stable duplicate-bundle ownership guard last.
 
 ### A filesystem disposal whose kernel never answers
 
-Status: Idea. Owner: Waffle runtime track. Found in review of the construction-cleanup PR
-(2026-12-05).
+Status: Approved, a known bug with its own fix PR. Owner: the construction-cleanup lane, after
+#990. Found in review of #990 (2026-12-05).
 
 `SharedFilesystem` disposal waits for the kernel's answer to its shutdown request before it
 stops the Workers (`performDispose` and `kernelAnswer` in `browser/shared-fs.ts`). A kernel that
@@ -58,7 +58,8 @@ before it is never retried and the runtime keeps its charges and page guard. Thi
 `runtime.dispose()` after a failed startup and a runtime construction that could not stop its
 filesystem Worker. Ownership must not be released before the stop is proven, so the fix is a
 lost-reply deadline after which disposal terminates and retries the stop anyway, not an earlier
-release. Decide the deadline with the kernel's own takeover and shutdown deadlines.
+release. It covers `runtime.dispose()` and construction rollback alike. Decide the deadline with
+the kernel's own takeover and shutdown deadlines.
 
 ### Codec-construction failure ownership
 
