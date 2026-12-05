@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { CommandCleanupError, runOwned } from "../scripts/owned-command.ts";
 import { installStorageBudget } from "./browser-matrix-fixture.ts";
-import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+import { SUBPROCESS_TEST_MS, testCap } from "./subprocess-caps.ts";
 
 setDefaultTimeout(SUBPROCESS_TEST_MS);
 
@@ -209,6 +209,10 @@ try {
 }
 `;
 
+/** The matrix command's own limit; tests around it take `MATRIX_TEST_MS`. */
+const MATRIX_LIMIT_MS = 45_000;
+const MATRIX_TEST_MS = testCap(1, MATRIX_LIMIT_MS);
+
 async function matrix(failing: readonly string[]): Promise<void> {
   const root = await mkdtemp(join(tmpdir(), "waffle-browser-matrix-"));
   let cleanupError: CommandCleanupError | undefined;
@@ -255,7 +259,7 @@ async function matrix(failing: readonly string[]): Promise<void> {
           MATRIX_FAIL: failing.join("|"),
           STORAGE_SCRATCH_ROOT: root,
         },
-        timeoutMs: 45_000,
+        timeoutMs: MATRIX_LIMIT_MS,
       });
     } catch (error) {
       cleanupError = error instanceof CommandCleanupError ? error : undefined;
@@ -312,47 +316,79 @@ async function matrix(failing: readonly string[]): Promise<void> {
   }
 }
 
-test("browser matrix overlaps Chromium and Firefox suites before running WebKit suites alone", async () => {
-  await matrix([]);
-}, 60_000);
+test(
+  "browser matrix overlaps Chromium and Firefox suites before running WebKit suites alone",
+  async () => {
+    await matrix([]);
+  },
+  MATRIX_TEST_MS,
+);
 
-test("bootstrap arrival failure remains independently blocking before later serial controls", async () => {
-  await matrix([`${bootstrapArrival}:webkit`]);
-}, 60_000);
+test(
+  "bootstrap arrival failure remains independently blocking before later serial controls",
+  async () => {
+    await matrix([`${bootstrapArrival}:webkit`]);
+  },
+  MATRIX_TEST_MS,
+);
 
 for (const runner of runners) {
   for (const phase of runnerParallelPhases(runner).concat(["webkit"])) {
-    test(`${runner} ${phase} failure remains blocking without hiding other suites`, async () => {
-      await matrix([`${runner}:${phase}`]);
-    }, 60_000);
+    test(
+      `${runner} ${phase} failure remains blocking without hiding other suites`,
+      async () => {
+        await matrix([`${runner}:${phase}`]);
+      },
+      MATRIX_TEST_MS,
+    );
   }
 }
 
-test("browser matrix reports ordered failures after every other suite finishes", async () => {
-  await matrix([`${memoryGroup}:chromium`, "storage:chromium", "network:webkit"]);
-}, 60_000);
+test(
+  "browser matrix reports ordered failures after every other suite finishes",
+  async () => {
+    await matrix([`${memoryGroup}:chromium`, "storage:chromium", "network:webkit"]);
+  },
+  MATRIX_TEST_MS,
+);
 
-test("native GPU failure preserves earlier and later suite failures in the aggregate", async () => {
-  await matrix(["storage:firefox", `${nativeGpu}:chromium`, "link:webkit"]);
-}, 60_000);
+test(
+  "native GPU failure preserves earlier and later suite failures in the aggregate",
+  async () => {
+    await matrix(["storage:firefox", `${nativeGpu}:chromium`, "link:webkit"]);
+  },
+  MATRIX_TEST_MS,
+);
 
-test("combined isolated Chromium failures retain supervised order and cleanup", async () => {
-  await matrix([
-    `${memoryGroup}:chromium`,
-    "network:webkit",
-    `${networkControls}:--page-controls,chromium`,
-    "storage:chromium",
-  ]);
-}, 60_000);
+test(
+  "combined isolated Chromium failures retain supervised order and cleanup",
+  async () => {
+    await matrix([
+      `${memoryGroup}:chromium`,
+      "network:webkit",
+      `${networkControls}:--page-controls,chromium`,
+      "storage:chromium",
+    ]);
+  },
+  MATRIX_TEST_MS,
+);
 
 for (const runner of reporterControls)
-  test(`page-owned reporter ${runner} failure remains independently blocking`, async () => {
-    await matrix([`${runner}:${isolatedEngines(runner)}`]);
-  }, 60_000);
+  test(
+    `page-owned reporter ${runner} failure remains independently blocking`,
+    async () => {
+      await matrix([`${runner}:${isolatedEngines(runner)}`]);
+    },
+    MATRIX_TEST_MS,
+  );
 
-test("native GPU failure remains blocking in its single supervised Chromium invocation", async () => {
-  await matrix([`${nativeGpu}:chromium`]);
-}, 60_000);
+test(
+  "native GPU failure remains blocking in its single supervised Chromium invocation",
+  async () => {
+    await matrix([`${nativeGpu}:chromium`]);
+  },
+  MATRIX_TEST_MS,
+);
 
 async function discoverCommands(
   group: string | undefined,
@@ -551,64 +587,104 @@ for (const group of ["parallel", "serial"] as const)
 
 test("native GPU error exits the designated CI group nonzero", () =>
   nativeDiscovery("parallel", "gpu-native"));
-test("draw-heavy GPU work runs in its own batch without changing engine groups", async () => {
-  await matrix([]);
-}, 15_000);
+test(
+  "draw-heavy GPU work runs in its own batch without changing engine groups",
+  async () => {
+    await matrix([]);
+  },
+  MATRIX_TEST_MS,
+);
 
-test("process page controls fail separately after reporter controls without repeating the original desktop campaign", async () => {
-  await matrix([`${processControls}:--page-controls,chromium`]);
-}, 15_000);
+test(
+  "process page controls fail separately after reporter controls without repeating the original desktop campaign",
+  async () => {
+    await matrix([`${processControls}:--page-controls,chromium`]);
+  },
+  MATRIX_TEST_MS,
+);
 
-test("both process modes retain their independent failures in normal discovery order", async () => {
-  await matrix(["process-recycling:chromium", `${processControls}:--page-controls,chromium`]);
-}, 15_000);
+test(
+  "both process modes retain their independent failures in normal discovery order",
+  async () => {
+    await matrix(["process-recycling:chromium", `${processControls}:--page-controls,chromium`]);
+  },
+  MATRIX_TEST_MS,
+);
 
 for (const engines of ["chromium,firefox", "webkit"])
   test(
     `compiled async ${engines} failure blocks without overlapping native controls`,
     () => matrix([`${asyncGpu}:${engines}`]),
-    15_000,
+    MATRIX_TEST_MS,
   );
 
 for (const group of ["parallel", "serial"] as const)
   test(`compiled async error exits the ${group} CI group nonzero`, () =>
     nativeDiscovery(group, "gpu-async"));
 
-test("page-owned GPU async controls are a separate blocking supervised CI command", async () => {
-  await matrix([`${gpuAsyncControls}:--ci,chromium,webkit`]);
-}, 15_000);
+test(
+  "page-owned GPU async controls are a separate blocking supervised CI command",
+  async () => {
+    await matrix([`${gpuAsyncControls}:--ci,chromium,webkit`]);
+  },
+  MATRIX_TEST_MS,
+);
 
-test("stock and page-owned GPU async failures remain independently blocking", async () => {
-  await matrix([`${asyncGpu}:chromium,firefox`, `${gpuAsyncControls}:--ci,chromium,webkit`]);
-}, 15_000);
+test(
+  "stock and page-owned GPU async failures remain independently blocking",
+  async () => {
+    await matrix([`${asyncGpu}:chromium,firefox`, `${gpuAsyncControls}:--ci,chromium,webkit`]);
+  },
+  MATRIX_TEST_MS,
+);
 
 test("page-owned GPU async controls fail the serial CI group", () =>
   nativeDiscovery("serial", "gpu-async-controls"));
 
-test("notification stock command runs once with its original empty engine arguments", async () => {
-  await matrix([]);
-}, 15_000);
+test(
+  "notification stock command runs once with its original empty engine arguments",
+  async () => {
+    await matrix([]);
+  },
+  MATRIX_TEST_MS,
+);
 
-test("notification stock command failure remains blocking after the other commands", async () => {
-  await matrix([`${notification}:`]);
-}, 15_000);
+test(
+  "notification stock command failure remains blocking after the other commands",
+  async () => {
+    await matrix([`${notification}:`]);
+  },
+  MATRIX_TEST_MS,
+);
 
 test("notification failure exits only its designated serial CI group nonzero", () =>
   nativeDiscovery("serial", "notification"));
 
-test("asset recovery failure remains blocking in its single serial invocation", async () => {
-  await matrix([`${assetRecovery}:`]);
-}, 30_000);
+test(
+  "asset recovery failure remains blocking in its single serial invocation",
+  async () => {
+    await matrix([`${assetRecovery}:`]);
+  },
+  MATRIX_TEST_MS,
+);
 
 test("asset recovery failure exits its designated serial CI group nonzero", () =>
   nativeDiscovery("serial", "asset-load-recovery"));
 
-test("notification fairness failure remains blocking in its single serial invocation", async () => {
-  await matrix([`${notificationFairness}:`]);
-}, 30_000);
+test(
+  "notification fairness failure remains blocking in its single serial invocation",
+  async () => {
+    await matrix([`${notificationFairness}:`]);
+  },
+  MATRIX_TEST_MS,
+);
 
 test("notification fairness failure exits its designated serial CI group nonzero", () =>
   nativeDiscovery("serial", "notification-fairness"));
-test("network controls fail independently without repeating the complete positive matrix", async () => {
-  await matrix([`${networkControls}:--page-controls,chromium`]);
-}, 15_000);
+test(
+  "network controls fail independently without repeating the complete positive matrix",
+  async () => {
+    await matrix([`${networkControls}:--page-controls,chromium`]);
+  },
+  MATRIX_TEST_MS,
+);

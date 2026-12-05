@@ -5,7 +5,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
-import { CHILD_LIMIT_MS, SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+import { CHILD_LIMIT_MS, SUBPROCESS_TEST_MS, testCap } from "./subprocess-caps.ts";
 
 setDefaultTimeout(SUBPROCESS_TEST_MS);
 
@@ -96,14 +96,18 @@ test("apt moves regional archive mirrors to the main archive and keeps security 
   });
 });
 
-test("apt archive rewrite is idempotent", () => {
-  withApt({ "apt-mirrors.txt": mirrors, "sources.list.d/ubuntu.sources": sources }, (apt) => {
-    expect(runArchive(apt).status).toBe(0);
-    expect(runArchive(apt).status).toBe(0);
-    for (const [name, contents] of Object.entries(rewritten))
-      expect(readFileSync(join(apt, name), "utf8")).toBe(contents);
-  });
-});
+test(
+  "apt archive rewrite is idempotent",
+  () => {
+    withApt({ "apt-mirrors.txt": mirrors, "sources.list.d/ubuntu.sources": sources }, (apt) => {
+      expect(runArchive(apt).status).toBe(0);
+      expect(runArchive(apt).status).toBe(0);
+      for (const [name, contents] of Object.entries(rewritten))
+        expect(readFileSync(join(apt, name), "utf8")).toBe(contents);
+    });
+  },
+  testCap(2),
+);
 
 test("apt archive rewrite reports when no archive host is configured", () => {
   withApt({}, (apt) => {
@@ -222,15 +226,19 @@ test("Playwright cache key comes from the resolved browser revisions and OS rele
   expect(workflow).not.toContain("hashFiles('node_modules/playwright-core/browsers.json')");
 });
 
-test("Playwright cache key separates OS generations for the same browser revisions", () => {
-  const noble = resolveCacheKey('ID=ubuntu\nVERSION_ID="24.04"\n');
-  const resolute = resolveCacheKey('ID=ubuntu\nVERSION_ID="26.04"\n');
-  expect(noble.status).toBe(0);
-  expect(resolute.status).toBe(0);
-  const hash = installedBrowsersHash();
-  expect(noble.output).toBe(`key=Linux-X64-ubuntu24.04-playwright-v1-${hash}\n`);
-  expect(resolute.output).toBe(`key=Linux-X64-ubuntu26.04-playwright-v1-${hash}\n`);
-});
+test(
+  "Playwright cache key separates OS generations for the same browser revisions",
+  () => {
+    const noble = resolveCacheKey('ID=ubuntu\nVERSION_ID="24.04"\n');
+    const resolute = resolveCacheKey('ID=ubuntu\nVERSION_ID="26.04"\n');
+    expect(noble.status).toBe(0);
+    expect(resolute.status).toBe(0);
+    const hash = installedBrowsersHash();
+    expect(noble.output).toBe(`key=Linux-X64-ubuntu24.04-playwright-v1-${hash}\n`);
+    expect(resolute.output).toBe(`key=Linux-X64-ubuntu26.04-playwright-v1-${hash}\n`);
+  },
+  testCap(2),
+);
 
 test("Playwright cache key fails closed without a resolvable Playwright install", () => {
   const directory = mkdtempSync(join(tmpdir(), "waffle-ci-playwright-empty-"));

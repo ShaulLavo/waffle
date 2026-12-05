@@ -9,7 +9,7 @@ import {
   type TestFilesystemOptions,
 } from "@waffle-os/runtime/testing/filesystem";
 import { VfsKernelWorkerHost } from "../vfs/worker/kernel-worker.ts";
-import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+import { SUBPROCESS_TEST_MS, testCap } from "./subprocess-caps.ts";
 
 // Above collectGarbage's 10 s hang cap, so it, not Bun's 5 s default, decides a failure.
 setDefaultTimeout(SUBPROCESS_TEST_MS);
@@ -255,8 +255,10 @@ for (const storage of ["memory", "disk"] as const) {
   });
 }
 
-test("Node runs the test filesystem through the prepared package export", () => {
-  const script = `
+test(
+  "Node runs the test filesystem through the prepared package export",
+  () => {
+    const script = `
     import assert from "node:assert/strict";
     import { createTestFilesystem } from "@waffle-os/runtime/testing/filesystem";
     const fs = await createTestFilesystem({ storage: "disk" });
@@ -266,14 +268,16 @@ test("Node runs the test filesystem through the prepared package export", () => 
     assert.equal((await root.stat("dir")).kind, "directory");
     await fs.dispose();
   `;
-  expect(() =>
-    execFileSync("node", ["--input-type=module", "--eval", script], {
-      cwd: resolve(import.meta.dir, ".."),
-      stdio: "pipe",
-      timeout: 60_000,
-    }),
-  ).not.toThrow();
-});
+    expect(() =>
+      execFileSync("node", ["--input-type=module", "--eval", script], {
+        cwd: resolve(import.meta.dir, ".."),
+        stdio: "pipe",
+        timeout: 60_000,
+      }),
+    ).not.toThrow();
+  },
+  testCap(1, 60_000),
+);
 
 test("the runtime and kernel Worker bundles never include the test filesystem", async () => {
   const root = resolve(import.meta.dir, "..");

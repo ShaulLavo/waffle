@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { CHILD_LIMIT_MS, SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
 
 const fixture = fileURLToPath(new URL("./fixtures/process-cell-clone.ts", import.meta.url));
 
@@ -30,10 +31,10 @@ for (const [mode, description] of [
         cwd: fileURLToPath(new URL("..", import.meta.url)),
         encoding: "utf8",
         stdio: "pipe",
-        timeout: 10_000,
+        timeout: CHILD_LIMIT_MS,
       });
       expect(output.trim()).toBe(`ok ${mode}`);
     },
-    15_000,
+    SUBPROCESS_TEST_MS,
   );
 }

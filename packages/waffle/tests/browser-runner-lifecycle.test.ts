@@ -162,7 +162,7 @@ test.skipIf(process.platform === "win32")(
       await rm(root, { recursive: true, force: true });
     }
   },
-  15_000,
+  SUBPROCESS_TEST_MS,
 );
 
 for (const engine of ["chromium", "firefox", "webkit"] as const) {

@@ -18,7 +18,7 @@ import {
 } from "./threads-runtime-suite.js";
 import { FakeDriver } from "./fake-driver.js";
 import { record } from "../../testing/page-runner/protocol.js";
-import { SUBPROCESS_TEST_MS } from "../subprocess-caps.ts";
+import { SUBPROCESS_TEST_MS, testCap } from "../subprocess-caps.ts";
 
 setDefaultTimeout(SUBPROCESS_TEST_MS);
 
@@ -204,44 +204,51 @@ for (const mode of ["pass", "assertion", "driver-lost", "cleanup-fails"] as cons
   });
 }
 
-test("native CLI parses before Playwright or producer and records exact platform precondition", async () => {
-  const root = await mkdtemp(
-    join(process.env.PROCESS_SCRATCH_ROOT ?? process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(), "wtc-"),
-  );
-  async function invoke(args: string[]) {
-    const child = Bun.spawn(
-      [
-        process.execPath,
-        resolve(import.meta.dir, "../threads-runtime-browser-runner.ts"),
-        "ios-safari",
-      ].concat(args),
-      {
-        env: { ...process.env, IOS_UDID: "", THREAD_FIXTURE_DIR: "", PROCESS_SCRATCH_ROOT: root },
-        stdout: "pipe",
-        stderr: "pipe",
-      },
+test(
+  "native CLI parses before Playwright or producer and records exact platform precondition",
+  async () => {
+    const root = await mkdtemp(
+      join(
+        process.env.PROCESS_SCRATCH_ROOT ?? process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(),
+        "wtc-",
+      ),
     );
-    try {
-      const errors = await new Response(child.stderr).text();
-      await new Response(child.stdout).text();
-      return { exit: await child.exited, errors };
-    } finally {
-      if (child.exitCode === null) child.kill();
-      await child.exited;
+    async function invoke(args: string[]) {
+      const child = Bun.spawn(
+        [
+          process.execPath,
+          resolve(import.meta.dir, "../threads-runtime-browser-runner.ts"),
+          "ios-safari",
+        ].concat(args),
+        {
+          env: { ...process.env, IOS_UDID: "", THREAD_FIXTURE_DIR: "", PROCESS_SCRATCH_ROOT: root },
+          stdout: "pipe",
+          stderr: "pipe",
+        },
+      );
+      try {
+        const errors = await new Response(child.stderr).text();
+        await new Response(child.stdout).text();
+        return { exit: await child.exited, errors };
+      } finally {
+        if (child.exitCode === null) child.kill();
+        await child.exited;
+      }
     }
-  }
-  try {
-    const path = join(root, "result.json");
-    expect((await invoke(["--result", path])).exit).toBe(3);
-    expect(await Bun.file(path).json()).toEqual({
-      suite: "threads-runtime",
-      exit: 3,
-      precondition: "Darwin and exact IOS_UDID required; no native resources allocated",
-    });
-    expect((await invoke(["--case", "pair", "--result", path])).exit).toBe(3);
-    expect((await invoke(["--result", join(path, "bad.json")])).exit).toBe(2);
-    expect(await readdir(root)).toEqual(["result.json"]);
-  } finally {
-    await rm(root, { recursive: true, force: true });
-  }
-});
+    try {
+      const path = join(root, "result.json");
+      expect((await invoke(["--result", path])).exit).toBe(3);
+      expect(await Bun.file(path).json()).toEqual({
+        suite: "threads-runtime",
+        exit: 3,
+        precondition: "Darwin and exact IOS_UDID required; no native resources allocated",
+      });
+      expect((await invoke(["--case", "pair", "--result", path])).exit).toBe(3);
+      expect((await invoke(["--result", join(path, "bad.json")])).exit).toBe(2);
+      expect(await readdir(root)).toEqual(["result.json"]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+  testCap(4),
+);

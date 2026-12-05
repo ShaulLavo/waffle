@@ -13,7 +13,7 @@ import {
 } from "./fixtures/catalog-mount-harness.js";
 import type { FakeIndexedDb } from "./fixtures/fake-browser-storage.js";
 import { kernelWorkerClass } from "./fixtures/runtime-kernel-worker.js";
-import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+import { CHILD_LIMIT_MS, SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
 
 setDefaultTimeout(SUBPROCESS_TEST_MS);
 
@@ -525,12 +525,12 @@ test("a catalog that cannot be read fails EIO, or EACCES where storage is denied
 });
 
 /** Run one scenario of the OPFS backend probe in its own process and parse what it printed. */
-async function runOpfsProbe(scenario: string, timeoutMs: number): Promise<unknown> {
+async function runOpfsProbe(scenario: string): Promise<unknown> {
   const script = fileURLToPath(new URL("./fixtures/opfs-backend-probe.ts", import.meta.url));
   const probe = Bun.spawn([process.execPath, script, scenario], {
     stdout: "pipe",
     stderr: "inherit",
-    signal: AbortSignal.timeout(timeoutMs),
+    signal: AbortSignal.timeout(CHILD_LIMIT_MS),
   });
   const output = await new Response(probe.stdout).text();
   expect(await probe.exited).toBe(0);
@@ -562,7 +562,7 @@ test.each([
 ] as const)(
   "OPFS close retires its worker and releases the lease: %s",
   async (scenario, expected) => {
-    expect(await runOpfsProbe(scenario, 4_000)).toEqual(expected);
+    expect(await runOpfsProbe(scenario)).toEqual(expected);
   },
 );
 
@@ -573,7 +573,7 @@ test.each([
 ] as const)(
   "an unanswered OPFS close retires the worker and releases the lease: %s",
   async (scenario, result, ownerLost) => {
-    expect(await runOpfsProbe(scenario, 7_000)).toEqual({
+    expect(await runOpfsProbe(scenario)).toEqual({
       result,
       heldBefore: true,
       heldAfter: false,
@@ -581,11 +581,11 @@ test.each([
       terminateCalls: 1,
     });
   },
-  8_000,
+  SUBPROCESS_TEST_MS,
 );
 
 test("a detached OPFS close timeout preserves an acknowledged write on a healthy workspace", async () => {
-  expect(await runOpfsProbe("detached", 4_000)).toEqual({
+  expect(await runOpfsProbe("detached")).toEqual({
     closed: `${Errno.EIO}: OPFS I/O worker close timed out`,
     rootHandleReleased: true,
     write: { durable: false },
@@ -603,7 +603,7 @@ test("a detached OPFS close timeout preserves an acknowledged write on a healthy
 });
 
 test("a workspace lock waits for the page to stop an I/O Worker whose close timed out", async () => {
-  expect(await runOpfsProbe("handoff", 6_000)).toEqual({
+  expect(await runOpfsProbe("handoff")).toEqual({
     whileRetireHeld: { events: [], lockHeld: true, unmountSettled: false },
     result: Errno.EIO,
     events: ["old worker terminated", "successor granted"],
@@ -615,7 +615,7 @@ test("a workspace lock waits for the page to stop an I/O Worker whose close time
 test.each(["after-deadline", "mid-close", "last-volume"] as const)(
   "an I/O Worker lost while its volume closes ends only that volume: %s",
   async (mode) => {
-    expect(await runOpfsProbe(mode, 6_000)).toEqual({
+    expect(await runOpfsProbe(mode)).toEqual({
       // The page's stop after the loss confirms retirement, so the lock is free once it lands.
       afterLoss: { closeSettled: true, lockHeld: false, ownerLost: false },
       closed: Errno.EIO,
@@ -644,7 +644,7 @@ test.each([
 ] as const)(
   "an unanswered OPFS close keeps its handle reservation until the Worker retires: %s",
   async (mode, whileRetireHeld, afterRetired) => {
-    expect(await runOpfsProbe(mode, 6_000)).toEqual({
+    expect(await runOpfsProbe(mode)).toEqual({
       beforeClose: Errno.EMFILE,
       whileRetireHeld,
       unmounted: Errno.EIO,

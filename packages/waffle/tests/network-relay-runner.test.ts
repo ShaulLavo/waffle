@@ -11,7 +11,7 @@ import { FakeDriver } from "./page-runner/fake-driver.js";
 import { relayId } from "./network-page-contract.js";
 import { createRelayBrowserFixture } from "./network-relay-fixture.js";
 import { requireCertificateRejection, type RelayProbe } from "./network-relay-contract.js";
-import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+import { CHILD_LIMIT_MS, SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
 
 setDefaultTimeout(SUBPROCESS_TEST_MS);
 
@@ -54,7 +54,7 @@ for (const resource of ["browser", "fixture"])
       ],
       { stdout: "pipe", stderr: "pipe" },
     );
-    const timer = setTimeout(() => child.kill("SIGKILL"), 5000);
+    const timer = setTimeout(() => child.kill("SIGKILL"), CHILD_LIMIT_MS);
     try {
       const reader = child.stdout.getReader();
       expect(new TextDecoder().decode((await reader.read()).value)).toBe("ready\n");
