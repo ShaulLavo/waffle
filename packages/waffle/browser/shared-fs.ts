@@ -461,7 +461,10 @@ export class SharedFilesystem {
    * lane. From then on every lane, live or later, keeps its charge until its receipt.
    */
   private lanesHandedOut = false;
-  /** The embedder supplied the kernel Worker: every lane posted to it leaves the runtime. */
+  /**
+   * The embedder supplied the kernel Worker through the runtime's `workers.fs`: every lane posted
+   * to it leaves the runtime. A `worker` source alone does not say so; tests serve our own kernel.
+   */
   private readonly embedderKernel: boolean;
   private readonly releaseLane: ((sab: SharedArrayBuffer) => void) | undefined;
   private _state: SharedFilesystemState = Object.freeze({ status: "opening" });
@@ -483,6 +486,7 @@ export class SharedFilesystem {
     options: SharedFilesystemOptions = {},
     onStartupStage?: RuntimeStartupObserver,
     reservations?: RuntimeReservations,
+    embedderKernel = false,
   ) {
     const storage = resolveStorageKind(options.storage, options.mounts);
     const ownership = options.workspaceOwnership;
@@ -502,7 +506,7 @@ export class SharedFilesystem {
       ? (sab) => reservations.release("filesystem-root", sab)
       : undefined;
     this.machineId = machineIdFor(options.machineId, storage);
-    this.embedderKernel = options.worker !== undefined;
+    this.embedderKernel = embedderKernel;
     this.onStateChange = options.onStateChange;
     this.descriptor = getVfsDescriptor(storage);
     const workspace = options.name ?? "waffle-workspace";

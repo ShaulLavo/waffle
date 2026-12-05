@@ -653,12 +653,6 @@ function commandRootScript(handOut: keyof typeof handOuts, body: string): string
     const directories=()=>runtime.sharedMemory.snapshot().holders.filter((holder)=>holder.label==="pipe-registry"||(holder.label==="control"&&Number(holder.declaredBytes)>1024**2)).length;
     const broker=(await commandOwners.get(runtime)()).broker;
     const owner=Reflect.get(Reflect.get(broker,"owners"),"host");
-    // Each command root's exec transfer, recorded as the runtime adopts the root.
-    const ledger=globalThis[Symbol.for("waffle.shared-memory.ledger")];
-    const transfers=[];
-    const adoptCommandRoot=broker.adoptCommandRoot.bind(broker);
-    broker.adoptCommandRoot=(root,...rest)=>(transfers.push(root.commandTransfer),adoptCommandRoot(root,...rest));
-    const chargedTransfers=()=>transfers.filter((sab)=>Reflect.get(ledger,"holders").has(Reflect.get(ledger,"values").get(sab)?.id)).length;
     const handedOut=()=>!Reflect.get(broker,"options").processesPrivate?.();
     // The owner's root-retired reply and every image's stop arrive in turns of their own.
     const settled=async()=>{
@@ -688,6 +682,12 @@ for (const handOut of Object.keys(handOuts) as (keyof typeof handOuts)[])
       commandRootScript(
         handOut,
         `
+        // Each command root's exec transfer, recorded as the runtime adopts the root.
+        const ledger=globalThis[Symbol.for("waffle.shared-memory.ledger")];
+        const transfers=[];
+        const adoptCommandRoot=broker.adoptCommandRoot.bind(broker);
+        broker.adoptCommandRoot=(root,...rest)=>(transfers.push(root.commandTransfer),adoptCommandRoot(root,...rest));
+        const charged=(sab)=>Reflect.get(ledger,"holders").has(Reflect.get(ledger,"values").get(sab)?.id);
         const before=directories();
         for (let cycle=0;cycle<4;cycle++) {
           assert.deepEqual((await runtime.run("/usr/bin/cat",["/hello"])).exit,{kind:"exited",code:0,status:0});
@@ -698,7 +698,7 @@ for (const handOut of Object.keys(handOuts) as (keyof typeof handOuts)[])
         assert.equal(directories(),before+${handsNothingOut.has(handOut) ? 0 : 8});
         // Each root's exec transfer returns with its directory, or stays with it.
         assert.equal(transfers.length,4);
-        assert.equal(chargedTransfers(),${handsNothingOut.has(handOut) ? 0 : 4});
+        assert.equal(transfers.filter(charged).length,${handsNothingOut.has(handOut) ? 0 : 4});
       `,
       ),
     );

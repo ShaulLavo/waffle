@@ -594,7 +594,12 @@ export function createRuntime(options: RuntimeOptions = {}): Runtime {
       ...(options.workspaceOwnership ? { workspaceOwnership: options.workspaceOwnership } : {}),
       worker: filesystemWorker,
     };
-    filesystem = new SharedFilesystem(settings, options.onStartupStage, reservations);
+    filesystem = new SharedFilesystem(
+      settings,
+      options.onStartupStage,
+      reservations,
+      filesystemWorker !== undefined,
+    );
   } catch (error) {
     // As in a failed disposal, Workers that did not stop keep the charges and this page's guard.
     if (error instanceof FilesystemStartupStopError) throw error;
