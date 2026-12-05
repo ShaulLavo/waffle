@@ -1,8 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import { compileThreadGuest } from "../thread/guest-module.ts";
-import { claimOutcome, markStarted, processOutcome, readOutcome } from "../proc/outcome.ts";
+import {
+  claimOutcome,
+  markStarted,
+  OutcomeCell,
+  processOutcome,
+  readOutcome,
+} from "../proc/outcome.ts";
 import { readWaitRegistration } from "../interrupt/wait.ts";
-import { OutcomeCell } from "../proc/outcome.ts";
 import { checkProcessObservation, captureProcessObserver } from "../proc/observation.ts";
 import { guestFixture } from "./threads-guest-fixture.ts";
 import { guestModule, i32, call, store, notify, wait32, wait64 } from "./threads-guest-module.ts";
@@ -300,7 +305,10 @@ test("a directory-backed guest observes and claims through captured intrinsics a
     expect(new Int32Array(fixture.memory.buffer)[16]).toBe(99);
     expect(readOutcome(fixture.outcome)).toMatchObject({ kind: "exited", code: 0 });
     expect(guest.events).toContainEqual(
-      expect.objectContaining({ kind: "process-terminal", winner: expect.objectContaining({ kind: "exited", code: 0 }) }),
+      expect.objectContaining({
+        kind: "process-terminal",
+        winner: expect.objectContaining({ kind: "exited", code: 0 }),
+      }),
     );
     expect(checkProcessObservation(captureProcessObserver(fixture.observation))).toMatchObject({
       kind: "exited",

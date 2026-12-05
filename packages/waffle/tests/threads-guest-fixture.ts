@@ -1,10 +1,11 @@
-import { admitProcessObservation } from "../proc/observation.ts";
+import { admitProcessObservation, type ProcessObservationTransfer } from "../proc/observation.ts";
 import {
   claimOutcome,
   outcomeWord,
   readOutcome,
   serializeOutcome,
   processOutcome,
+  type OutcomeWord,
 } from "../proc/outcome.ts";
 import {
   createThreadLaneOwner,
@@ -19,8 +20,6 @@ import type { CallKey } from "../thread/protocol.ts";
 import type { GuestEntry } from "../thread/entry.ts";
 import { serviceFixture } from "./threads-service-fixture.ts";
 import { createWorkerProcessTransport, workerProcessState } from "../proc/worker-client.ts";
-import type { ProcessObservationTransfer } from "../proc/observation.ts";
-import type { OutcomeWord } from "../proc/outcome.ts";
 
 type GuestLogEvent =
   | Exclude<GuestFixtureEvent, { kind: "wait-registered" }>
@@ -64,7 +63,13 @@ function processRecord(source: "standalone" | "directory"): {
   const root = createWorkerProcessTransport({ pid: 1, capacity: 2 });
   const outcome = workerProcessState(root).signals.outcome;
   const { directory, slot, pid, lifetime } = root;
-  const observed: ProcessObservationTransfer = { kind: "directory", directory, slot, pid, lifetime };
+  const observed: ProcessObservationTransfer = {
+    kind: "directory",
+    directory,
+    slot,
+    pid,
+    lifetime,
+  };
   return { outcome, observation: admitProcessObservation(1, outcome, observed) };
 }
 
