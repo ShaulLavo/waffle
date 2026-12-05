@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import {
   chmodSync,
   cpSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
+  readFileSync,
   rmSync,
   symlinkSync,
   unlinkSync,
@@ -127,3 +129,102 @@ for (const [name, config] of [
       rmSync(scratch, { recursive: true, force: true });
     }
   });
+
+/** Native Git without its output, for setup steps that warn. */
+function quietly(dir: string, ...args: string[]) {
+  execFileSync("git", args, { cwd: dir, env: environment, stdio: "ignore" });
+}
+
+/** HEAD has `sub/t`, which `git rm --cached` removed from the index. */
+function headOnlyFile(git: Native, dir: string, cached: boolean) {
+  write(dir, "sub/t", "t\n");
+  git("add", "sub/t");
+  git("commit", "-q", "-m", "t");
+  git("rm", "-q", ...(cached ? ["--cached"] : []), "sub/t");
+}
+
+/**
+ * Setups where `sub` is a repository staged as a gitlink and HEAD's `sub/t` is in the work tree
+ * inside it, so native's work-tree index would hold `sub` and `sub/t`. Native Git 2.56 refuses
+ * the stash before it writes anything.
+ */
+const gitlinkClashes: readonly (readonly [string, (git: Native, dir: string) => void])[] = [
+  [
+    "HEAD's file left by rm --cached",
+    (git, dir) => {
+      headOnlyFile(git, dir, true);
+      git("init", "-q", "-b", "main", "sub");
+      git("-C", "sub", "commit", "-q", "--allow-empty", "-m", "nested");
+      quietly(dir, "add", "sub");
+    },
+  ],
+  [
+    "HEAD's file the nested repository tracks and edits",
+    (git, dir) => {
+      headOnlyFile(git, dir, false);
+      git("init", "-q", "-b", "main", "sub");
+      write(dir, "sub/t", "t\n");
+      git("-C", "sub", "add", "t");
+      git("-C", "sub", "commit", "-q", "-m", "nested");
+      quietly(dir, "add", "sub");
+      write(dir, "sub/t", "edited\n");
+    },
+  ],
+];
+
+/** Every work-tree file with its bytes, outside the outer and nested metadata. */
+function files(dir: string) {
+  return readdirSync(dir, { recursive: true })
+    .map(String)
+    .filter((path) => !path.split("/").includes(".git"))
+    .toSorted()
+    .map((path) => {
+      try {
+        return `${path} ${readFileSync(join(dir, path), "latin1")}`;
+      } catch {
+        return `${path}/`;
+      }
+    });
+}
+
+function refusal(dir: string, run: { status: number | null; stdout: string; stderr: string }) {
+  const read = (...args: string[]) =>
+    spawnSync("git", args, { cwd: dir, env: environment, encoding: "utf8" }).stdout;
+  return {
+    status: run.status,
+    stdout: run.stdout,
+    stderr: run.stderr,
+    stash: read("for-each-ref", "refs/stash", "refs/heads"),
+    index: read("ls-files", "--stage"),
+    files: files(dir),
+  };
+}
+
+for (const [name, setup] of gitlinkClashes)
+  for (const argv of [["stash", "push"], ["stash", "push", "-u"]])
+    test(`${argv.join(" ")} refuses a staged gitlink over ${name}`, async () => {
+      const scratch = mkdtempSync(join(tmpdir(), "waffle-git-stash-"));
+      try {
+        const results = [];
+        for (const who of ["native", "waffle"]) {
+          const dir = join(scratch, who);
+          mkdirSync(dir);
+          const git = nativeIn(dir);
+          git("init", "-q", "-b", "main");
+          setup(git, dir);
+          const run =
+            who === "native"
+              ? spawnSync("git", argv, { cwd: dir, env: environment, encoding: "utf8" })
+              : await captureGit((invocation) => runGit(nodeGitFilesystem, invocation), {
+                  argv,
+                  cwd: dir,
+                  env: environment,
+                });
+          results.push(refusal(dir, run));
+        }
+        assert.equal(results[0]!.status, 128);
+        assert.deepEqual(results[1], results[0]);
+      } finally {
+        rmSync(scratch, { recursive: true, force: true });
+      }
+    });

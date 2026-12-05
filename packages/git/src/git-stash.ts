@@ -195,14 +195,17 @@ async function snapshot(
   const staged = await indexEntries(context);
   const index = await commit([head], await writeTree(context, staged), "index on stash base");
   const work: Map<string, TreeFile> = new Map(staged);
+  let held: Set<string> | undefined;
   for (const [filepath, inHead, status, stage] of tracked) {
     // Native lists the work tree's changes with `diff-index HEAD` and stores only those
     // (builtin/stash.c stash_working_tree), so a file the index and work tree keep as HEAD has
     // it keeps its staged blob and is not converted again. `diff-index` also skips a path missing
     // from both HEAD and the work tree, so a staged new file deleted since keeps its staged blob.
     if (status === 0 && inHead !== 0) work.delete(filepath);
-    else if (status !== 0 && !untouched([inHead, status, stage]))
+    else if (status !== 0 && !untouched([inHead, status, stage])) {
+      if (!work.has(filepath)) requireNoClash(work, (held ??= directories(work.keys())), filepath);
       work.set(filepath, await worktreeBlob(context, filepath, staged.get(filepath)));
+    }
   }
   const parent = [head, index];
   if (untracked) {
@@ -276,6 +279,25 @@ async function requireSameKindsInWorktree(context: GitContext, changed: readonly
   }
 }
 
+/**
+ * Native builds the work-tree commit by adding each changed path to a copy of the index, which
+ * refuses a path that is a file in one and a directory in the other (`add_index_entry_with_check`
+ * in `read-cache.c`), such as HEAD's `sub/t` beside a staged gitlink `sub`. The push stops there,
+ * before it writes the stash's commits or `refs/stash`. `held` holds every directory of `work`.
+ */
+function requireNoClash(work: ReadonlyMap<string, TreeFile>, held: Set<string>, path: string) {
+  const leading = directories([path]);
+  if (held.has(path) || Array.from(leading).some((dir) => work.has(dir)))
+    throw new GitFailure(
+      `error: '${path}' appears as both a file and as a directory\n` +
+        `error: ${path}: cannot add to the index - missing --add option?\n` +
+        `fatal: Unable to process path ${path}\nCannot save the current worktree state\n`,
+      128,
+      true,
+    );
+  for (const dir of leading) held.add(dir);
+}
+
 function kindsChanged(path: string) {
   return new GitFailure(
     `stash cannot replace a file with a directory or a directory with a file: '${path}'`,
@@ -284,7 +306,7 @@ function kindsChanged(path: string) {
 }
 
 /** Every directory that holds one of `paths`. */
-function directories(paths: readonly string[]) {
+function directories(paths: Iterable<string>) {
   const found = new Set<string>();
   for (const path of paths)
     for (let end = path.indexOf("/"); end > 0; end = path.indexOf("/", end + 1))
