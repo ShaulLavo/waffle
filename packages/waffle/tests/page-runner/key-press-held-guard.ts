@@ -14,17 +14,23 @@ export type HeldGuardMode = (typeof heldGuardModes)[number];
 /** The hosted press whose pre-dispatch guard reply is held: ArrowUp on the primary control. */
 const HELD_PRESS = 1;
 
+/** Thrown by the page while the cancelled press's guard reply is held; the host fails the case. */
+const CANCEL_MARKER = "HELD_GUARD_CANCEL";
+
 /**
  * Holds the reply of the first Page evaluation after the selected hosted press starts, which is
  * that press's pre-dispatch guard. The page has already run the guard; only its answer waits.
- * `release` lets the answer go after the driver's probe bound and before the operation deadline;
- * `cancel` lets it go only once the owning operation has aborted.
+ * `release` lets the answer go after the driver's probe bound and before the operation deadline.
+ * `cancel` makes the page report an error, which aborts the owning operation long before its
+ * deadline, and lets the answer go once that abort is observed.
  */
 class HeldGuardDriver extends OriginalKeyDriver {
   private readonly wrapped = new WeakSet<Page>();
   private presses = 0;
-  private gate: (() => Promise<void>) | undefined;
+  private gate: ((page: Page) => Promise<void>) | undefined;
   held = 0;
+  /** How the driver's script call for the held guard settled. */
+  guardReply: "fulfilled" | "rejected" | undefined;
   sends = 0;
   heldPressSends = 0;
   releasedAfterAbort: boolean | undefined;
@@ -46,7 +52,7 @@ class HeldGuardDriver extends OriginalKeyDriver {
 
   override press(key: HostKey, control: DriverPressControl): Promise<void> {
     const held = this.presses++ === HELD_PRESS;
-    if (held) this.gate = () => this.release(control.signal);
+    if (held) this.gate = (page) => this.release(page, control.signal);
     return super.press(key, {
       signal: control.signal,
       dispatch: (send) =>
@@ -67,14 +73,32 @@ class HeldGuardDriver extends OriginalKeyDriver {
       this.gate = undefined;
       if (!gate) return value;
       this.held++;
-      await gate();
+      await gate(page);
       return value;
     });
   }
 
-  private release(signal: AbortSignal): Promise<void> {
+  override async script(source: string, signal: AbortSignal, until?: number): Promise<unknown> {
+    const before = this.held;
+    try {
+      const value = await super.script(source, signal, until);
+      if (this.held > before) this.guardReply = "fulfilled";
+      return value;
+    } catch (error) {
+      if (this.held > before) this.guardReply = "rejected";
+      throw error;
+    }
+  }
+
+  private async release(page: Page, signal: AbortSignal): Promise<void> {
     if (this.mode === "release")
       return new Promise((resolve) => setTimeout(resolve, scriptProbeLimitMs + 1000));
+    // The gate is already taken, so this evaluation is not held.
+    await page.evaluate((marker) => {
+      setTimeout(() => {
+        throw new Error(marker);
+      });
+    }, CANCEL_MARKER);
     return new Promise((resolve) => {
       const done = () => {
         this.releasedAfterAbort = signal.aborted;
@@ -105,16 +129,11 @@ async function cancelledPress(host: HostCase): Promise<unknown> {
 }
 
 function cancelAdapter() {
-  const base = keyPressAdapter();
   return {
-    ...base,
+    ...keyPressAdapter(),
     inventory: () => [
       { id: keyControlId, label: "held guard cancel", request: () => null, drive: cancelledPress },
     ],
-    budgets: (selected: number) => ({
-      ...base.budgets(selected),
-      operation: scriptProbeLimitMs + 2000,
-    }),
   };
 }
 
@@ -126,14 +145,18 @@ function releaseFailure(driver: HeldGuardDriver, result: Awaited<ReturnType<type
   if (result.exit !== 0 || !result.runComplete) return "late guard reply failed the run";
   if (driver.held !== 1) return `held ${driver.held} guard replies`;
   if (driver.heldPressSends !== 1) return `held press sent ${driver.heldPressSends} key pairs`;
+  if (driver.guardReply !== "fulfilled") return `held guard reply ${driver.guardReply}`;
   if (!cleanupConfirmed(result.cleanup)) return "cleanup was not confirmed";
   return undefined;
 }
 
 function cancelFailure(driver: HeldGuardDriver, result: Awaited<ReturnType<typeof runPageSuite>>) {
   if (result.exit === 0) return "cancelled press passed";
+  if (!result.failures.some((failure) => failure.detail.includes(CANCEL_MARKER)))
+    return "the page error did not fail the case";
   if (driver.held !== 1) return `held ${driver.held} guard replies`;
   if (driver.releasedAfterAbort !== true) return "guard reply was not held until abort";
+  if (driver.guardReply !== "fulfilled") return `held guard reply ${driver.guardReply}`;
   if (driver.heldPressSends !== 0) return `cancelled press sent ${driver.heldPressSends} key pairs`;
   if (driver.sends !== HELD_PRESS) return `sent ${driver.sends} key pairs before the held press`;
   if (record(result.cleanup.session) && result.cleanup.session.status !== "confirmed")
@@ -167,6 +190,7 @@ export async function keyPressHeldGuardControl(
     sends: driver.sends,
     heldPressSends: driver.heldPressSends,
     releasedAfterAbort: driver.releasedAfterAbort,
+    guardReply: driver.guardReply,
     exit: result.exit,
     failures: result.failures,
     cleanup: result.cleanup,

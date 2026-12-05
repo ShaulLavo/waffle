@@ -340,8 +340,8 @@ test("callback and command registration survives synchronous throw", async () =>
   expect(await consumers.join(30)).toBe(true);
 });
 
-function unitDrive(limits: Budgets = budgets) {
-  const c = new Collector("r", ["host"], ["host"], { listIds: () => ["host"], check() {} });
+function unitDrive(limits: Budgets = budgets, now = () => performance.now()) {
+  const c = new Collector("r", ["host"], ["host"], { listIds: () => ["host"], check() {} }, now);
   const state = c.expect(
     { id: "host", role: "case", caseIds: ["host"], execution: "host" },
     "token",
@@ -1587,8 +1587,11 @@ test(
   }),
 );
 
-function keyUnit(limits: Budgets = { ...budgets, case: 500, teardown: 30 }) {
-  const f = unitDrive(limits);
+function keyUnit(
+  limits: Budgets = { ...budgets, case: 500, teardown: 30 },
+  now = () => performance.now(),
+) {
+  const f = unitDrive(limits, now);
   f.d.config = { run: "r", token: "token", caseId: "host", role: "case", execution: "host" };
   f.d.currentURL = "http://fixture/";
   f.d.currentDoc = "doc";
@@ -1615,6 +1618,59 @@ async function keyBody(
   try {
     await f.host.drive(callback);
   } catch {}
+}
+/** Admits a peer document that has not said hello, as `openPeer` does before navigation. */
+function silentPeer(f: ReturnType<typeof keyUnit>) {
+  const transition = f.c.prepareTransition(f.state, "create", performance.now() + 15_000);
+  f.send({ kind: "transition-ready", transitionId: transition.id });
+  f.c.executeTransition(transition, f.state.messages.length - 1);
+  const target = transition.target;
+  if (!target) throw new Error("Missing peer target");
+  f.c.expectPeer(f.state, target.peer, 0, target.token, target.url, "peer-handle", transition);
+  return target.peer;
+}
+for (const expiry of ["no-hello", "run-timeout"] as const) {
+  test(`a command that sees ${expiry} before the monitor records it once, attributed exactly`, async () => {
+    let skew = 0;
+    const limits = {
+      ...budgets,
+      hello: 1000,
+      heartbeat: 60_000,
+      case: 5000,
+      teardown: 30,
+      caseDocument: 60_000,
+      group: 60_000,
+      run: expiry === "run-timeout" ? 2000 : 60_000,
+    };
+    const f = keyUnit(limits, () => performance.now() + skew);
+    let peer = "";
+    await keyBody(f, async (host) => {
+      peer = silentPeer(f);
+      // Both the peer's hello and, for run-timeout, the run expire at this one clock reading. The
+      // command checks before the 25 ms monitor can run.
+      skew = expiry === "run-timeout" ? 3000 : 1500;
+      await host.script("window.effects.push(1)");
+      return true;
+    });
+    const expected =
+      expiry === "no-hello"
+        ? {
+            group: "host",
+            category: "no-hello",
+            detail: "Host case infrastructure deadline",
+            document: { doc: null, peer, generation: 0, handle: "peer-handle" },
+          }
+        : { group: "host", category: "run-timeout", detail: "Host case infrastructure deadline" };
+    expect(f.c.failures[0]).toEqual(expected);
+    // The fake driver has no peer window, so peer cleanup adds its own unrelated failure; only a
+    // generic command fault repeating this deadline is a duplicate.
+    const repeated = f.c.failures.filter(
+      (failure) => failure.category === "host-command" && failure.detail.includes(expiry),
+    );
+    expect(repeated).toEqual([]);
+    expect(f.d.effects).toEqual([]);
+    expect(await f.consumers.join(100)).toBe(true);
+  });
 }
 for (const key of ["Home", "ArrowUp", "ArrowRight", "Enter"] as const) {
   test(`host press ${key} uses the existing queue and guarded script afterward`, async () => {

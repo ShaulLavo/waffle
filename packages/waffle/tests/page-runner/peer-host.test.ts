@@ -67,6 +67,28 @@ for (const action of ["create", "close", "reload"] as const) {
     );
   });
 }
+test("every guarded peer command carries its owning deadline through create, reload and close", async () => {
+  const driver = new PeerDriverFixture();
+  const unbounded: string[] = [];
+  const script = driver.script.bind(driver);
+  driver.script = (source: string, _signal?: AbortSignal, until?: number) => {
+    // A guard without its owning deadline falls back to the driver's short probe bound.
+    if (source.startsWith("const identity = ") && !Number.isFinite(until))
+      unbounded.push(source.includes("t=h.transition") ? "transition guard" : "command guard");
+    return script(source);
+  };
+  await fixture(
+    driver,
+    async (host) => {
+      const peer = await host.openPeer();
+      const successor = await peer.reload();
+      await successor.close();
+      return true;
+    },
+    (result) => expect(result.exit).toBe(0),
+  );
+  expect(unbounded).toEqual([]);
+});
 for (const fault of [
   "close-present",
   "close-wrong",

@@ -20,6 +20,8 @@ import type { Collector, DocumentState, PeerTransition } from "./collector.js";
 type ScriptMode = "host" | "body" | "peer-admission";
 class ExpressionFailure extends Error {}
 class ObservationFailure extends Error {}
+/** A missed deadline this host already recorded against its own document or the run. */
+class RecordedDeadline extends ObservationFailure {}
 function scriptPhases(mode: ScriptMode): string[] {
   if (mode === "body") return ["driving"];
   if (mode === "peer-admission") return ["admitting", "driving"];
@@ -161,26 +163,28 @@ export class HostDrive {
     }
   }
   /**
-   * Returns the first missed document deadline. While the body runs, the first sighting records it
-   * against the overdue document, whether the monitor or a command check sees it first, so the
-   * verdict names that document instead of a host command failure on the case document.
+   * Returns the first missed deadline. While the body runs, the first sighting records it, against
+   * the document that missed it or against this case for a run timeout, whether the monitor or a
+   * command check sees it first.
    */
   private overdue(): string | null {
-    const overdue = this.collector.deadline(this.budgets, this.started);
-    if (!overdue || !this.monitoring || this.livenessProbe) return overdue;
-    const state = this.collector.overdueDocument(this.budgets) ?? this.state;
-    this.collector.fail(overdue, "Host case infrastructure deadline", state);
-    this.body.abort(new Error(overdue));
-    this.livenessProbe = this.probe(state).then((category) => {
-      if (category !== "responsive") this.collector.fail(category, overdue, state);
+    const overdue = this.collector.overdue(this.budgets, this.started);
+    if (!overdue || !this.monitoring || this.livenessProbe) return overdue?.category ?? null;
+    const { category } = overdue;
+    const state = overdue.state ?? this.state;
+    this.collector.fail(category, "Host case infrastructure deadline", state);
+    this.body.abort(new Error(category));
+    this.livenessProbe = this.probe(state).then((result) => {
+      if (result !== "responsive") this.collector.fail(result, category, state);
     });
-    return overdue;
+    return category;
   }
   private infrastructure(recovery = false): void {
     if (this.closed) throw new Error("Host command owner stopped");
     if (!recovery) this.signal.throwIfAborted();
     if (!recovery) {
       const overdue = this.overdue();
+      if (overdue && this.monitoring) throw new RecordedDeadline(overdue);
       if (overdue) throw new ObservationFailure(overdue);
       if (this.collector.failures.length) throw new ObservationFailure("Sticky host failure");
     }
@@ -441,7 +445,8 @@ try {
   }
   private fault(error: unknown, state = this.state): void {
     this.collector.diagnostics.freeze("host-command-failure");
-    if (!this.uncertain && !this.closed && this.state.cutoff === null)
+    const recorded = error instanceof RecordedDeadline;
+    if (!recorded && !this.uncertain && !this.closed && this.state.cutoff === null)
       this.collector.fail("host-command", String(error), state);
     this.uncertain ||=
       !(error instanceof ObservationFailure) &&
@@ -977,6 +982,7 @@ return t && t.id === ${JSON.stringify(transition.id)} && t.acknowledgedThrough =
               transition.source,
             ),
             signal,
+            until,
           );
           this.infrastructure(cleanup);
           if (!cleanup) this.checkBody();

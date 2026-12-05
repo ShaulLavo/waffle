@@ -301,8 +301,8 @@ class PeerControlDriver extends PlaywrightDriver {
   ) {
     super(engine, scratch);
   }
-  override async script(source: string, signal: AbortSignal): Promise<unknown> {
-    const result = await super.script(source, signal);
+  override async script(source: string, signal: AbortSignal, until?: number): Promise<unknown> {
+    const result = await super.script(source, signal, until);
     if (this.mode === "peer-unexpected-close" && source.includes("window.__triggerClose = true;"))
       await super.closeWindow(signal);
     return result;
