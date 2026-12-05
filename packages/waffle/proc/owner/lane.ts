@@ -100,7 +100,7 @@ function checkedDoorbell(doorbell: SharedArrayBuffer): Int32Array {
 }
 
 /** Bump the owner's sequence and wake it, once per publication. */
-export function ringOwnerDoorbell(doorbell: Int32Array): void {
+function ringOwnerDoorbell(doorbell: Int32Array): void {
   atomicsAdd(doorbell, 0, 1);
   atomicsNotify(doorbell, 0);
 }

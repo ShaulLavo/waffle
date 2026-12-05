@@ -196,7 +196,7 @@ export function publishRaw(
 }
 
 /** Publish an already described (possibly forged) plan for `client` and wait for its result. */
-export async function publishPlan(
+async function publishPlan(
   client: WorkerProcessClient,
   plan: OwnerSpawnPlan,
 ): Promise<number> {

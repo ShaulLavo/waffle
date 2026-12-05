@@ -23,7 +23,7 @@ import type { OwnerLaunchPayload } from "../../proc/owner/spawn.js";
 import type { SpawnAttachment } from "../../proc/owner/attachment.js";
 
 /** A page-hosted image's owner channel: its request area, the doorbell and the fault word. */
-export type HostOwnerChannel = ProcessOwnerChannel;
+type HostOwnerChannel = ProcessOwnerChannel;
 /** A command root's host spawn, published on its image's owner channel. */
 export type HostSpawn = (owner: HostOwnerChannel) => Promise<number>;
 

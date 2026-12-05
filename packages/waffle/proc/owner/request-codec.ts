@@ -37,7 +37,7 @@ import { OWNER_BODY_MAX_BYTES } from "./lane.ts";
  * its items; optional fields are announced by bits in the leading flags word.
  */
 
-export interface OwnerWireBinding {
+interface OwnerWireBinding {
   readonly fd: number;
   readonly reference: number;
   readonly rightsBase: bigint;

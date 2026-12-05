@@ -2,7 +2,7 @@ import { atomicsLoad, atomicsWaitAsyncFor, Int32ArrayConstructor } from "../intr
 import { OWNER_DOORBELL_BYTES, type OwnerLaneView, type OwnerRequestCopy } from "./lane.ts";
 
 /** The backstop for a lost WebKit wake; no protocol step relies on it. */
-export const DOORBELL_RECHECK_MS = 250;
+const DOORBELL_RECHECK_MS = 250;
 
 export interface DoorbellStats {
   /** Full scans of every registered lane. */
