@@ -393,7 +393,7 @@ for (const origin of ["first-import", "after-binding"] as const)
         for (const message of messages) if (message.type === "phase") f.worker.emit(message);
         const terminal = messages.find((message) => message.type === "error")!;
         expect(terminal).toMatchObject({ type: "error", code: 126 });
-        f.child.exit(126);
+        f.child.exit({ kind: "exited", code: 126 });
         expect(readOutcome(f.state.signals.outcome)).toEqual(expectedFailure);
         expect(f.supervisor.wait(f.parent.pid, f.pid)).toBeNull();
         const exitNotice = exits[0] ?? f.childNotices[0]!;

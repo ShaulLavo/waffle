@@ -283,7 +283,7 @@ for (const death of ["exit", "signal", "dispose"] as const)
       pending = f.deliver();
       await gate.started;
       if (death === "exit") {
-        f.client.exit(0);
+        f.client.exit({ kind: "exited", code: 0 });
         await f.broker.rootExit(f.client.pid, 0);
       } else if (death === "signal") {
         f.client.defaultSignal(f.client.pid, 9);
