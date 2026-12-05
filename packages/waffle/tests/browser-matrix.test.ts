@@ -236,7 +236,7 @@ async function matrix(failing: readonly string[]): Promise<void> {
       join(import.meta.dir, "../scripts/owned-command.ts"),
       join(root, "scripts/owned-command.ts"),
     );
-    for (const name of ["browser-command.ts", "browser-supervisor.ts", "browser-shm.ts"])
+    for (const name of ["browser-command.ts", "browser-supervisor.ts"])
       await copyFile(join(import.meta.dir, "../scripts", name), join(root, "scripts", name));
     await writeFile(join(root, "scripts/matrix-entry.ts"), matrixEntry);
     for (const runner of runners

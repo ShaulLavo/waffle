@@ -74,8 +74,6 @@ export default {
         "tests/page-runner/browser-controls-process-fixture.ts",
         // browser-controls-runner.test.ts runs this as a nested `bun test` by path.
         "tests/page-runner/browser-controls-stall-timeout-fixture.ts",
-        // browser-supervisor-shm.test.ts runs this by path inside a private PID namespace.
-        "tests/fixtures/shm-reclaim-scenario.ts",
         // reporter.test.ts runs this in its own process by path.
         "tests/page-runner/reporter-intrinsics-fixture.ts",
         "tests/page-runner/asset-hold-controls.ts",

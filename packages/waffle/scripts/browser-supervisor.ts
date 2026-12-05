@@ -2,7 +2,6 @@ import { dlopen, FFIType } from "bun:ffi";
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { procHost, reclaimOrphanedShm, shmPrefix } from "./browser-shm.ts";
 
 const PR_SET_CHILD_SUBREAPER = 36;
 const WNOHANG = 1;
@@ -120,8 +119,7 @@ async function supervise(command: string[], graceMs: number): Promise<number> {
   let poll: ReturnType<typeof setInterval> | undefined;
   try {
     scratch = mkdtempSync(join(root, "wb-"));
-    reclaimOrphanedShm(procHost);
-    shm = mkdtempSync(shmPrefix());
+    shm = mkdtempSync("/dev/shm/wb-");
     // Keep the dispatcher's short browser TMPDIR separate from our owned scratch.
     const dispatcherTmp =
       process.env.TMPDIR &&

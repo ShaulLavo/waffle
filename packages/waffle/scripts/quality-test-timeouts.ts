@@ -8,15 +8,18 @@ import { resolveBaseRef } from "./quality-duplicates.ts";
 
 /**
  * A test that starts a subprocess or a Worker runs under a cap above Bun's 5 s default: under that
- * default, a cold child start on a loaded machine fails as if it hung. A file passes with a
- * `setDefaultTimeout` cap, or with a cap on every test that starts children; starts outside a
- * test (hooks, top-level code) need the file cap.
+ * default, a cold child start on a loaded machine fails as if it hung. The cap is the one Bun
+ * applies: a test's own `timeout` (a number, or an options object, spreads included) wins;
+ * otherwise a top-level test gets the last `setDefaultTimeout` above it, and a test inside a
+ * `describe` body, which Bun runs after the module's top level, gets the module's last one.
+ * Starts outside a test (hooks, top-level code) need a file cap in effect.
  *
- * What starts children: `Bun.spawn`, `Bun.spawnSync`, `Bun.$`, `new Worker`, any value imported
- * from `node:child_process`, `node:worker_threads` or Playwright, and any binding a helper module
- * under `tests/`, `testing/`, `scripts/` or `tooling/` exports that reaches one of those, followed
- * through imports. Not enforced: Workers that runtime source (`browser/`, `proc/`, …) starts on a
- * test's behalf, and helpers reached through a dynamic `import()`.
+ * What starts children: `Bun.spawn`, `Bun.spawnSync`, `Bun.$` (also imported from `bun`),
+ * `new Worker`, any value imported from `node:child_process`, `node:worker_threads` or Playwright,
+ * and any binding a helper module under `tests/`, `testing/`, `scripts/` or `tooling/` exports
+ * that reaches one of those, followed through imports, re-exports and `export *`. Not enforced:
+ * Workers that runtime source (`browser/`, `proc/`, …) starts on a test's behalf, and helpers
+ * reached through a dynamic `import()`.
  */
 export const BUN_DEFAULT_TIMEOUT_MS = 5000;
 const launcherPackages = new Set([
@@ -28,6 +31,8 @@ const launcherPackages = new Set([
   "playwright-core",
   "@playwright/test",
 ]);
+/** What `bun` exports that starts a child. */
+const bunLaunchers = new Set(["spawn", "spawnSync", "$"]);
 const followedRoots = /^(tests|testing|scripts|tooling)\//;
 const sourceFile = /\.[cm]?[jt]sx?$/;
 const capsModule = "tests/subprocess-caps.ts";
@@ -46,6 +51,8 @@ interface Module {
   readonly declarations: Map<string, Node>;
   /** Exported name to local name, or to another module's binding for a re-export. */
   readonly exports: Map<string, string | Binding>;
+  /** Modules re-exported whole by `export * from`. */
+  readonly stars: string[];
 }
 /** Reads a package-relative module's source, or undefined when it does not exist. */
 export type Reader = (path: string) => string | undefined;
@@ -121,6 +128,12 @@ function exportsOf(module: Module, statement: Node, source?: string): void {
     exports.set("default", local);
     return;
   }
+  if (statement.type === "ExportAllDeclaration" && source) {
+    const as = name(statement.exported);
+    if (as === undefined) module.stars.push(source);
+    else exports.set(as, { source, imported: "*" });
+    return;
+  }
   if (statement.type !== "ExportNamedDeclaration") return;
   const declared = statement.declaration;
   if (isNode(declared)) {
@@ -144,6 +157,7 @@ function parseModule(path: string, text: string, read: Reader): Module {
     imports: new Map(),
     declarations: new Map(),
     exports: new Map(),
+    stars: [],
   };
   for (const statement of (program as unknown as { body: Node[] }).body) {
     const source = name(statement.source);
@@ -174,6 +188,7 @@ function addImports(module: Module, statement: Node, source: string): void {
 export class Launchers {
   private readonly modules = new Map<string, Module | undefined>();
   private readonly launching = new Map<string, boolean>();
+  private readonly following = new Set<string>();
 
   constructor(private readonly read: Reader) {}
 
@@ -189,12 +204,28 @@ export class Launchers {
   /** Whether an imported binding starts children. */
   imported(binding: Binding): boolean {
     if (launcherPackages.has(binding.source)) return true;
-    const target = this.module(binding.source);
+    if (binding.source === "bun") return bunLaunchers.has(binding.imported);
+    const key = `${binding.source}#${binding.imported}`;
+    // In progress: an `export *` cycle adds nothing.
+    if (this.following.has(key)) return false;
+    this.following.add(key);
+    try {
+      return this.exported(binding);
+    } finally {
+      this.following.delete(key);
+    }
+  }
+
+  private exported({ source, imported }: Binding): boolean {
+    const target = this.module(source);
     if (!target) return false;
-    if (binding.imported === "*")
-      return Array.from(target.declarations.keys()).some((local) => this.local(target, local));
-    const exported = target.exports.get(binding.imported);
-    if (exported === undefined) return false;
+    const stars = () => target.stars.some((star) => this.imported({ source: star, imported }));
+    if (imported === "*")
+      return (
+        Array.from(target.declarations.keys()).some((local) => this.local(target, local)) || stars()
+      );
+    const exported = target.exports.get(imported);
+    if (exported === undefined) return stars();
     if (typeof exported !== "string") return this.imported(exported);
     return this.local(target, exported);
   }
@@ -227,14 +258,23 @@ export class Launchers {
   private starts(module: Module, node: Node, parent: Node | undefined): boolean {
     if (node.type === "NewExpression" && name(node.callee) === "Worker")
       return !module.imports.has("Worker") && !module.declarations.has("Worker");
-    if (node.type === "MemberExpression" && name(node.object) === "Bun")
-      return ["spawn", "spawnSync", "$"].includes(name(node.property) ?? "");
+    if (node.type === "MemberExpression" && bunObject(module, node.object))
+      return bunLaunchers.has(name(node.property) ?? "");
     if (!isReference(node, parent)) return false;
     const binding = name(node)!;
     if (module.imports.has(binding) || module.declarations.has(binding))
       return this.local(module, binding);
     return false;
   }
+}
+
+/** The global `Bun`, or a namespace or default import of `bun`. */
+function bunObject(module: Module, node: unknown): boolean {
+  const object = name(node);
+  if (object === undefined) return false;
+  const imported = module.imports.get(object);
+  if (imported) return imported.source === "bun" && ["*", "default"].includes(imported.imported);
+  return object === "Bun" && !module.declarations.has(object);
 }
 
 /** Parameter values while evaluating a local cap helper's body. */
@@ -277,9 +317,16 @@ function importedValue(launchers: Launchers, binding: Binding, depth: number): n
     return typeof value === "number" ? value : undefined;
   }
   const target = launchers.module(binding.source);
-  const local = target?.exports.get(binding.imported);
-  if (!target || typeof local !== "string") return undefined;
-  return evaluate(launchers, target, target.declarations.get(local), depth + 1);
+  if (!target || depth > maxDepth) return undefined;
+  const local = target.exports.get(binding.imported);
+  if (typeof local === "string")
+    return evaluate(launchers, target, target.declarations.get(local), depth + 1);
+  if (local !== undefined) return undefined;
+  for (const source of target.stars) {
+    const value = importedValue(launchers, { source, imported: binding.imported }, depth + 1);
+    if (value !== undefined) return value;
+  }
+  return undefined;
 }
 
 /** Sums and products: both keep a lower bound, since caps are never negative. */
@@ -327,6 +374,7 @@ function capCall(launchers: Launchers, module: Module, node: Node, depth: number
 }
 
 const testNames = new Set(["test", "it"]);
+const describeNames = new Set(["describe"]);
 
 function isTestCallee(node: unknown, aliases: ReadonlySet<string>): boolean {
   if (!isNode(node)) return false;
@@ -338,11 +386,14 @@ function isTestCallee(node: unknown, aliases: ReadonlySet<string>): boolean {
   return false;
 }
 
-/** `test`, `it`, and top-level constants that only choose between them (`linux ? test : test.skip`). */
-function testAliases(module: Module): Set<string> {
+/**
+ * Local names for bun:test's `names`, and top-level constants that only choose between them
+ * (`linux ? test : test.skip`).
+ */
+function aliasesOf(module: Module, names: ReadonlySet<string>): Set<string> {
   const aliases = new Set(
     Array.from(module.imports)
-      .filter(([, binding]) => binding.source === "bun:test" && testNames.has(binding.imported))
+      .filter(([, binding]) => binding.source === "bun:test" && names.has(binding.imported))
       .map(([local]) => local),
   );
   for (const [declared, init] of module.declarations)
@@ -350,10 +401,93 @@ function testAliases(module: Module): Set<string> {
   return aliases;
 }
 
-function timeoutOf(arg: unknown): unknown {
-  if (!isNode(arg) || arg.type !== "ObjectExpression") return arg;
-  const property = (arg.properties as Node[]).find((each) => name(each.key) === "timeout");
-  return property?.value;
+/** Stands for a `timeout` this check cannot resolve, such as a spread of a computed object. */
+const unfollowable: Node = { type: "Unfollowable" };
+
+/** The object literal `node` is or names in this module, else undefined. */
+function objectLiteral(module: Module, node: unknown, depth = 0): Node | undefined {
+  if (!isNode(node) || depth > maxDepth) return undefined;
+  if ("expression" in node && /^(TS|Parenthesized)/.test(node.type))
+    return objectLiteral(module, node.expression, depth + 1);
+  if (node.type === "ObjectExpression") return node;
+  if (node.type !== "Identifier" || module.imports.has(name(node)!)) return undefined;
+  return objectLiteral(module, module.declarations.get(name(node)!), depth + 1);
+}
+
+/**
+ * A test's own timeout as Bun reads it: the number argument, or the options object's last
+ * `timeout`, spreads included. Undefined when the test sets none and the file cap applies.
+ */
+function timeoutOf(module: Module, arg: unknown, depth = 0): unknown {
+  if (!isNode(arg)) return undefined;
+  if (depth > maxDepth) return unfollowable;
+  const options = objectLiteral(module, arg);
+  if (!options) return arg;
+  let timeout: unknown;
+  for (const property of options.properties as Node[]) {
+    if (property.type !== "SpreadElement") {
+      if (!property.computed && name(property.key) === "timeout") timeout = property.value;
+      continue;
+    }
+    const spread = objectLiteral(module, property.argument);
+    timeout = spread ? (timeoutOf(module, spread, depth + 1) ?? timeout) : unfollowable;
+  }
+  return timeout;
+}
+
+/** A test or hook registration and when Bun runs it. */
+interface Registration {
+  readonly node: Node;
+  /** Index of the top-level statement it is in. */
+  readonly index: number;
+  /** Inside a `describe` body, which Bun runs after the module's top level. */
+  readonly deferred: boolean;
+}
+
+function testCalls(module: Module, tests: ReadonlySet<string>, describes: ReadonlySet<string>) {
+  const out: Registration[] = [];
+  (module.program.body as Node[]).forEach((statement, index) => {
+    const visit = (node: Node, deferred: boolean): void => {
+      const call = node.type === "CallExpression";
+      if (call && isTestCallee(node.callee, tests)) out.push({ node, index, deferred });
+      const defers = call && isTestCallee(node.callee, describes);
+      for (const child of childNodes(node))
+        visit(child, deferred || (defers && functionLike.test(child.type)));
+    };
+    visit(statement, false);
+  });
+  return out;
+}
+
+/** Top-level `setDefaultTimeout` calls in order, each with its value when it is a cap. */
+interface FileCaps {
+  /**
+   * The file cap a registration gets: null when none is in effect, undefined for one this check
+   * cannot follow.
+   */
+  at(registration: Pick<Registration, "index" | "deferred">): number | null | undefined;
+  /** Whether a cap above Bun's default comes later at the top level. */
+  later(index: number): boolean;
+}
+
+function fileCaps(module: Module, cap: (node: unknown) => number | undefined): FileCaps {
+  const calls: { readonly index: number; readonly value: number | undefined }[] = [];
+  (module.program.body as Node[]).forEach((statement, index) => {
+    const call = statement.type === "ExpressionStatement" ? statement.expression : undefined;
+    if (!isNode(call) || call.type !== "CallExpression") return;
+    const binding = module.imports.get(name(call.callee) ?? "");
+    if (binding?.source !== "bun:test" || binding.imported !== "setDefaultTimeout") return;
+    calls.push({ index, value: cap((call.arguments as Node[])[0] ?? { type: "Missing" }) });
+  });
+  const above = (value: number | undefined) =>
+    value !== undefined && value > BUN_DEFAULT_TIMEOUT_MS;
+  return {
+    at({ index, deferred }) {
+      const before = calls.filter((call) => deferred || call.index < index);
+      return before.length ? before.at(-1)!.value : null;
+    },
+    later: (index) => calls.some((call) => call.index > index && above(call.value)),
+  };
 }
 
 /** Why a test file's caps fall short; empty when they cover every child start. */
@@ -361,47 +495,61 @@ export function findings(launchers: Launchers, path: string): string[] {
   const module = launchers.module(path);
   if (!module) return [];
   const out: string[] = [];
-  const cap = (what: string, node: unknown): boolean => {
+  const cap = (what: string, node: unknown): number | undefined => {
     const value = evaluate(launchers, module, node);
     if (value === undefined) out.push(`${what} is not a constant this check can follow`);
     else if (value <= BUN_DEFAULT_TIMEOUT_MS)
       out.push(`${what} is ${value} ms, not above Bun's ${BUN_DEFAULT_TIMEOUT_MS} ms default`);
-    return value !== undefined && value > BUN_DEFAULT_TIMEOUT_MS;
+    return value;
   };
-  const fileCap = fileTimeout(module);
-  const capped = fileCap !== undefined && cap("the file cap", fileCap);
-  const aliases = testAliases(module);
+  const caps = fileCaps(module, (node) => cap("the file cap", node));
   const tests = new Set<Node>();
-  walk(module.program, (node) => {
-    if (node.type !== "CallExpression" || !isTestCallee(node.callee, aliases)) return false;
-    const args = node.arguments as Node[];
-    if (args.length < 2 || !launchers.startsIn(module, args[1]!)) return false;
+  for (const registration of testCalls(
+    module,
+    aliasesOf(module, testNames),
+    aliasesOf(module, describeNames),
+  )) {
+    const args = registration.node.arguments as Node[];
+    if (args.length < 2 || !launchers.startsIn(module, args[1]!)) continue;
     tests.add(args[1]!);
-    const timeout = timeoutOf(args[2]);
     const label = `test ${JSON.stringify(name(args[0]) ?? "…")}`;
+    const timeout = timeoutOf(module, args[2]);
     if (timeout !== undefined) cap(`${label}'s cap`, timeout);
-    else if (!capped) out.push(`${label} starts children under Bun's default; add a cap`);
-    return false;
-  });
-  if (!capped && fileCap === undefined && startsOutsideTests(launchers, module, tests))
-    out.push("code outside a test starts children; add setDefaultTimeout from subprocess-caps");
-  return out;
-}
-
-function fileTimeout(module: Module): unknown {
-  for (const statement of module.program.body as Node[]) {
-    const call = statement.type === "ExpressionStatement" ? statement.expression : undefined;
-    if (!isNode(call) || call.type !== "CallExpression") continue;
-    const binding = module.imports.get(name(call.callee) ?? "");
-    if (binding?.source === "bun:test" && binding.imported === "setDefaultTimeout")
-      return (call.arguments as Node[])[0] ?? { type: "Missing" };
+    else uncovered(label, registration);
   }
-  return undefined;
+  // A file cap in effect that falls short is already reported; hooks and load-time code only
+  // need one in effect.
+  const outside = startsOutsideTests(launchers, module, tests);
+  if (outside && caps.at(outside) === null)
+    out.push(
+      caps.later(outside.index)
+        ? "code outside a test starts children before setDefaultTimeout; move the cap above it"
+        : "code outside a test starts children; add setDefaultTimeout from subprocess-caps",
+    );
+  return out;
+
+  function uncovered(label: string, registration: Registration): void {
+    const value = caps.at(registration);
+    if (typeof value === "number" && value > BUN_DEFAULT_TIMEOUT_MS) return;
+    if (value === null && caps.later(registration.index))
+      out.push(
+        `${label} is registered before setDefaultTimeout, under Bun's default; move the cap above it`,
+      );
+    else out.push(`${label} starts children under Bun's default; add a cap`);
+  }
 }
 
-/** Hooks and top-level code that runs at load: everything but test bodies and functions. */
-function startsOutsideTests(launchers: Launchers, module: Module, tests: ReadonlySet<Node>) {
-  return (module.program.body as Node[]).some((statement) => {
+/**
+ * The first top-level statement whose code outside test bodies (hooks, load-time code) starts
+ * children, or undefined.
+ */
+function startsOutsideTests(
+  launchers: Launchers,
+  module: Module,
+  tests: ReadonlySet<Node>,
+): Registration | undefined {
+  const body = module.program.body as Node[];
+  const index = body.findIndex((statement) => {
     const target = statement.type.startsWith("Export") ? statement.declaration : statement;
     if (!isNode(target) || /^(Import|TS|Function|Class)/.test(target.type)) return false;
     const scanned =
@@ -412,6 +560,7 @@ function startsOutsideTests(launchers: Launchers, module: Module, tests: Readonl
         : [withoutTests(target, tests)];
     return scanned.some((node) => launchers.startsIn(module, node));
   });
+  return index < 0 ? undefined : { node: body[index]!, index, deferred: false };
 }
 
 const functionLike = /Function|Class/;
