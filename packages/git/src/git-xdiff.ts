@@ -1,3 +1,16 @@
+/*
+ * Adapted from Git v2.56.0 (a018953) xdiff, LibXDiff by Davide Libenzi.
+ * Copyright (C) 2003 Davide Libenzi. TypeScript adaptation Copyright (C) 2026 Shaul Lavo.
+ *
+ * This file is free software; you can redistribute it and/or modify it under the terms of the
+ * GNU Lesser General Public License as published by the Free Software Foundation; either
+ * version 2.1 of the License, or (at your option) any later version. It is distributed in the
+ * hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU Lesser General Public
+ * License, in third-party/git/LGPL-2.1.txt, for more details. Unlike the rest of this package,
+ * which is MIT, this file is under the LGPL.
+ */
+
 /**
  * Git's default line diff, ported from xdiff (Git v2.56.0, a018953): `xprepare.c` classifies the
  * lines and sets aside those that cannot match, `xdiffi.c` runs Myers' divide and conquer with
