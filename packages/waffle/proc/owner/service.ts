@@ -96,6 +96,8 @@ export type OwnerPageMessage =
    * can still touch the root's buffers.
    */
   | { readonly type: "root-retired"; readonly key: number }
+  /** The owner dropped its view of a retired pipe; the page's hold on its buffers may end. */
+  | { readonly type: "pipe-retired"; readonly root: number; readonly id: string }
   | { readonly type: "fault"; readonly message: string }
   /** After `kernel-stopped`: the owner holds no view of its lane, so the page may free it. */
   | { readonly type: "kernel-released" };
@@ -182,10 +184,15 @@ export class ProcessOwnerService {
         this.roots.get(message.root)?.pipeDirectory.register(message.pipe);
         this.fence.changed();
         return;
-      case "pipe-retire":
-        this.roots.get(message.root)?.pipeDirectory.retire(message.id);
-        this.fence.changed();
+      case "pipe-retire": {
+        const directory = this.roots.get(message.root)?.pipeDirectory;
+        directory?.retire(message.id);
+        if (directory) this.fence.retired(directory, message.id);
+        else this.fence.changed();
+        if (!this.faulted)
+          this.page.postMessage({ type: "pipe-retired", root: message.root, id: message.id });
         return;
+      }
       case "pipe-notice":
         this.noticeReceived(message.image, message.seq);
         return;

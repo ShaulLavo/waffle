@@ -14,8 +14,11 @@ async function until(condition: () => boolean): Promise<void> {
   }
 }
 
-/** An owner host over the in-process owner, recording each image-settled the page receives. */
-function setup() {
+/**
+ * An owner host over the in-process owner, recording each image-settled the page receives.
+ * The image is runtime-launched, or page-held when `launched` is false.
+ */
+function setup(launched = true) {
   const worker = new InProcessOwnerWorker();
   const settled: number[] = [];
   const host = new ProcessOwnerHost({
@@ -33,7 +36,7 @@ function setup() {
   const root = createWorkerProcessTransport({ capacity: 4 });
   root.data = { pipeRegistry: new PipePublicationRegistry().handle() };
   const filesystem = createTestVfsIdentity();
-  const image = host.registerImage(host.registerRoot(root, filesystem), root, filesystem, true);
+  const image = host.registerImage(host.registerRoot(root, filesystem), root, filesystem, launched);
   const lanes = Reflect.get(host, "lanes") as Map<number, unknown>;
   /** Retire the image as a process stop does: image-settled reaches the page first. */
   async function retire() {
@@ -78,5 +81,39 @@ test("a stop with nothing outstanding costs no wait", async () => {
   host.imageStopped(image.key, true);
   await until(() => !host.joins.has(image.key));
   expect(lanes.has(image.key)).toBe(false);
+  host.dispose();
+});
+
+test("a page-held image's attachment that fails to post leaves no send record", () => {
+  const { host, image } = setup(false);
+  const sent: Map<number, { attachments: Map<number, unknown> }> = Reflect.get(host, "pageSent");
+  const cell = new SharedArrayBuffer(4);
+  // A function does not clone: the port refuses the message, so nothing was sent.
+  const unclonable = { entries: [], data: { cell, call: () => {} } };
+  expect(() =>
+    image.channel.attachments.postMessage({ type: "attach", id: 1, attachment: unclonable }),
+  ).toThrow();
+  expect(sent.get(image.key)?.attachments.size).toBe(0);
+  host.dispose();
+});
+
+test("a page-held image's unresolved send records go with its join", async () => {
+  const { host, image, retire } = setup(false);
+  const sent: Map<number, { attachments: Map<number, unknown> }> = Reflect.get(host, "pageSent");
+  const port = image.channel.attachments;
+  // A malformed id breaks the join, which then discards the next attachment unaliased.
+  port.postMessage({ type: "attach", id: 0, attachment: { entries: [] } });
+  const cell = new SharedArrayBuffer(4);
+  port.postMessage({ type: "attach", id: 1, attachment: { entries: [], data: { cell } } });
+  // A violated join still dispatches pipe notices: this one marks the port's progress.
+  port.postMessage({ type: "pipe", handle: null });
+  await until(() => Reflect.get(host.joins, "joins").get(image.key)?.dispatched === 1);
+  expect(sent.get(image.key)?.attachments.size).toBe(1);
+  await retire();
+  host.imageStopped(image.key, true);
+  await until(() => !host.joins.has(image.key));
+  // The owner is alive; the image's records are gone with its join.
+  expect(host.failed).toBeUndefined();
+  expect(sent.has(image.key)).toBe(false);
   host.dispose();
 });

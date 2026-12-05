@@ -1,6 +1,7 @@
 import { afterEach, expect, test } from "bun:test";
 import { DescriptorTable } from "../core/descriptors.js";
-import { controlStore } from "../proc/control.js";
+import { controlLoad, controlStore } from "../proc/control.js";
+import type { ProcessFilesystem, StagedSuccessor } from "../browser/process-broker/contracts.js";
 import { directoryAdmissionVersion, directorySlots } from "../proc/directory.js";
 import { ProcessIdentityAllocator } from "../proc/identity.js";
 import { claimOutcome, readOutcome } from "../proc/outcome.js";
@@ -73,7 +74,7 @@ async function publish(
 
 type Event = (f: ReturnType<typeof fixture>) => void;
 
-function fixture() {
+function fixture(options: { attachSpawned?: ProcessFilesystem["attachSpawned"] } = {}) {
   const identities = new ProcessIdentityAllocator();
   const root = createWorkerProcessTransport({ identity: identities.buffer, capacity: 8 });
   const registry = new ExecutableRegistry();
@@ -133,6 +134,7 @@ function fixture() {
     exitSpawned: async (pid) => {
       pageExited.push(pid);
     },
+    ...(options.attachSpawned ? { attachSpawned: options.attachSpawned } : {}),
   });
   const handle = (root.data as { pipeRegistry: PipePublicationRegistryHandle }).pipeRegistry;
   const pipeRegistry = attachPipePublicationRegistry(handle);
@@ -508,4 +510,65 @@ test("an image's attachment still in flight never holds another image's child ou
   await until(() => admitted, "the unrelated child's admission");
   expect(inFlight.length).toBeGreaterThan(0);
   for (const message of inFlight) post(message);
+});
+
+/** A spawned child's page attach, held for the first child until `release`. */
+function heldAttach(rollback: () => Promise<void> = async () => {}) {
+  const gate = Promise.withResolvers<void>();
+  const attaching: number[] = [];
+  const rolledBack: number[] = [];
+  const attachSpawned = async (_template: unknown, child: { pid: number }) => {
+    attaching.push(child.pid);
+    if (attaching.length === 1) await gate.promise;
+    return {
+      identity: { pid: child.pid } as never,
+      kernelFds: [],
+      publish() {},
+      async rollback() {
+        await rollback();
+        rolledBack.push(child.pid);
+      },
+    } satisfies StagedSuccessor;
+  };
+  return { attachSpawned, attaching, rolledBack, release: () => gate.resolve() };
+}
+
+test("a child's filesystem attach still pending never holds another image's child out of admission", async () => {
+  const held = heldAttach();
+  const f = fixture({ attachSpawned: held.attachSpawned });
+  const first = f.spawn();
+  await until(() => held.attaching.length === 1, "the first child's attach");
+  // The root's own image spawns a child while the first attach is held.
+  const other = await f.client.spawnAsync(f.root.pid, request);
+  let admitted = false;
+  void f.owner.admitted(other).then(() => (admitted = true));
+  await until(() => admitted, "the unrelated child's admission");
+  expect(f.launched.map((context) => context.pid)).toEqual([other]);
+  held.release();
+  await first;
+});
+
+test("a refused child's attach rollback runs off the shared admission queue", async () => {
+  const undo = Promise.withResolvers<void>();
+  const held = heldAttach(() => undo.promise);
+  const f = fixture({ attachSpawned: held.attachSpawned });
+  // The spawning image breaks its attachment protocol: its child is refused after attaching.
+  const port = f.spawnChannel.attachments;
+  port.postMessage = (
+    (post) => (message: Parameters<typeof post>[0]) =>
+      post(message.type === "attach" ? { ...message, id: 0 } : message)
+  )(port.postMessage.bind(port));
+  held.release();
+  const first = await f.spawn();
+  await until(() => held.attaching.length === 1, "the refused child's attach");
+  // Its rollback is held; another image's child still admits.
+  const other = await f.client.spawnAsync(f.root.pid, request);
+  let admitted = false;
+  void f.owner.admitted(other).then(() => (admitted = true));
+  await until(() => admitted, "the unrelated child's admission");
+  expect(held.rolledBack).toEqual([]);
+  // The refused child confirms only once its rollback finished.
+  expect(controlLoad(workerProcessState(f.owner.transport(first.pid)).confirmed)).toBe(0);
+  undo.resolve();
+  await until(() => held.rolledBack.length === 1, "the refused child's rollback");
 });

@@ -32,6 +32,8 @@ export interface AttachmentJoinsHost {
   released?(image: number): void;
   /** An attachment arrived on the port; the page-side sender's originals can be aliased. */
   received?(image: number, id: number, attachment: SpawnAttachment): void;
+  /** Pipe notice `seq` arrived on the port; the page-side sender's originals can be aliased. */
+  receivedPipe?(image: number, seq: number, handle: unknown): void;
   report(error: unknown): void;
   readonly lossMs?: number;
 }
@@ -157,6 +159,11 @@ export class AttachmentJoins {
 
   private pipe(join: Join, handle: unknown): void {
     const seq = ++join.dispatched;
+    try {
+      this.host.receivedPipe?.(join.key, seq, handle);
+    } catch (error) {
+      this.host.report(error);
+    }
     let disposition: PipeNoticeDisposition = "rejected";
     try {
       if (this.host.rootLive(join.rootPid))
@@ -200,10 +207,12 @@ export class AttachmentJoins {
     return promise;
   }
 
-  /** The owner refused request `id`: its attachment, if it arrives, is discarded. */
+  /** The owner refused request `id`: its attachment, stored or still to arrive, is discarded. */
   refused(key: number, id: number): void {
     const join = this.joins.get(key);
-    if (join) this.disposed(join, id);
+    if (!join) return;
+    this.disposed(join, id);
+    join.stored.delete(id);
   }
 
   private disposed(join: Join, id: number): void {
@@ -236,8 +245,8 @@ export class AttachmentJoins {
 
   private violate(join: Join): void {
     join.state = "violated";
-    // Nothing more is joined, so a drain has nothing left to wait for.
-    this.endDrain(join);
+    // No attachment is joined any more; a drain still waits for the counted pipe notices.
+    this.drained(join);
     const error = violation(join.key);
     const waiting = Array.from(join.waiting.values());
     join.waiting.clear();
@@ -294,7 +303,7 @@ export class AttachmentJoins {
    */
   drain(key: number, capMs: number): Promise<void> | undefined {
     const join = this.joins.get(key);
-    if (!join || join.state === "violated" || capMs <= 0) return undefined;
+    if (!join || capMs <= 0) return undefined;
     const target = this.counted(join);
     if (arrived(join, target)) return undefined;
     this.endDrain(join);
@@ -311,7 +320,7 @@ export class AttachmentJoins {
    */
   terminated(key: number): void {
     const join = this.joins.get(key);
-    if (!join || join.state === "violated") return;
+    if (!join) return;
     const target = this.counted(join);
     if (arrived(join, target)) return;
     join.abandoned = target;
@@ -341,9 +350,13 @@ export class AttachmentJoins {
   }
 }
 
-/** Every message counted by `target` has been dispatched on the port. */
+/**
+ * Every message counted by `target` has been dispatched on the port. A violated join joins no
+ * attachment, so only its pipe notices are waited for.
+ */
 function arrived(join: Join, target: DrainTarget): boolean {
-  return join.portThrough >= target.attached && join.dispatched >= target.announced;
+  const attachments = join.state === "violated" || join.portThrough >= target.attached;
+  return attachments && join.dispatched >= target.announced;
 }
 
 function lost(): ProcessError {

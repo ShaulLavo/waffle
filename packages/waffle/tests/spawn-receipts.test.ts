@@ -6,7 +6,7 @@ import { createWorkerProcessTransport } from "../proc/worker-client.js";
 import type { SpawnReceipt } from "../proc/worker-broker.js";
 import { revokeVfsIdentity } from "../vfs/runtime-bridge.js";
 import { guestRequest, spawnableFilesystem } from "./owner-page-helpers.js";
-import type { PipeEndpointHandle, PipeReservation } from "../proc/pipes.js";
+import { PipeController, type PipeReservation } from "../proc/pipes.js";
 import { createTestVfsIdentity } from "./vfs-test-fs.js";
 
 test("a fence never refuses a waiter whose child registered before its receipt settled", async () => {
@@ -89,6 +89,10 @@ test("a pipe end whose bind throws is released with the rest of the receipt", as
     { kind: "pipe", reservation: second },
   ];
   const released: PipeReservation[] = [];
+  const reports: unknown[] = [];
+  // The first end binds to a real endpoint, which the failed bind of the second must close.
+  const pipe = new PipeController({ relay: "manual" });
+  const bound = pipe.retain(pid, "write").handle();
   const receipts = new SpawnReceipts({
     filesystem: {
       attachSpawned: async () => ({
@@ -116,10 +120,10 @@ test("a pipe end whose bind throws is released with the rest of the receipt", as
     bindPipe: (reservation) => {
       // The second end's lifetime charge fails.
       if (reservation === second) throw new RangeError("shared memory budget exhausted");
-      return {} as PipeEndpointHandle;
+      return bound;
     },
     releasePipe: (reservation) => void released.push(reservation),
-    report: () => {},
+    report: (error) => void reports.push(error),
   });
   receipts.receive({
     root: 1,
@@ -138,5 +142,9 @@ test("a pipe end whose bind throws is released with the rest of the receipt", as
   const deadline = performance.now() + 2000;
   while (receipts.size > 0 && performance.now() < deadline) await Bun.sleep(1);
   expect(receipts.size).toBe(0);
-  expect(released).toContain(second);
+  // Both halves of the cleanup: the bound end closed, the raw reservation released.
+  expect(new Int32Array(bound.lifetime)[0]).toBe(1);
+  expect(released).toEqual([second]);
+  expect(reports).toEqual([]);
+  pipe.dispose();
 });

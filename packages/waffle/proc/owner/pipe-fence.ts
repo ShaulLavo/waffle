@@ -3,6 +3,7 @@ import { atomicsLoad, atomicsWaitAsyncFor, Int32ArrayConstructor } from "../intr
 import { readOutcome } from "../outcome.js";
 import { ProcessErrno, ProcessError } from "../types.js";
 import type { OwnerLaneView } from "./lane.js";
+import type { OwnerPipeDirectory } from "./pipe-directory.js";
 import type { OwnerImage } from "./spawn.js";
 
 /** The owner faulted while a request waited: the turn ends with no disposition at all. */
@@ -51,8 +52,20 @@ export interface NamedPipeFenceHost {
  */
 export class NamedPipeFence {
   private signal = Promise.withResolvers<void>();
+  /** The waits in progress. Only these learn of a retirement; nothing outlives its wait. */
+  private readonly active = new Set<ActiveWait>();
 
   constructor(private readonly host: NamedPipeFenceHost) {}
+
+  /**
+   * Pipe `id` of `directory` retired. A wait that names it can never see it registered again,
+   * whatever its image still has in flight, so it refuses on its next check.
+   */
+  retired(directory: OwnerPipeDirectory, id: string): void {
+    for (const wait of this.active)
+      if (wait.directory === directory && wait.names.includes(id)) wait.retired = true;
+    this.changed();
+  }
 
   /** A forward arrived, an image retired or the owner faulted: every waiter checks again. */
   changed(): void {
@@ -70,12 +83,22 @@ export class NamedPipeFence {
     if (received === undefined)
       throw new ProcessError(ProcessErrno.SRCH, "spawning image has retired");
     if (received >= announced) throw missing();
+    const wait: ActiveWait = { directory: image.root.pipeDirectory, names, retired: false };
+    this.active.add(wait);
+    try {
+      await this.waitFor(image, wait, announced);
+    } finally {
+      this.active.delete(wait);
+    }
+  }
+
+  private async waitFor(image: OwnerImage, wait: ActiveWait, announced: number): Promise<void> {
     const wake = new Int32ArrayConstructor(image.handle.directory, 4, 1);
     for (;;) {
       // Sample before every terminal check, so one published after it fails the arm.
       const sample = atomicsLoad(wake, 0);
       const changed = this.signal.promise;
-      if (this.terminal(image, names, announced)) return;
+      if (this.terminal(image, wait, announced)) return;
       await Promise.race([
         atomicsWaitAsyncFor(wake, 0, sample, this.host.recheckMs ?? FENCE_RECHECK_MS).value,
         changed,
@@ -84,14 +107,15 @@ export class NamedPipeFence {
   }
 
   /** True to proceed; throws on any other terminal; false to keep waiting. */
-  private terminal(image: OwnerImage, names: readonly string[], announced: number): boolean {
+  private terminal(image: OwnerImage, wait: ActiveWait, announced: number): boolean {
     if (this.host.faulted()) throw new OwnerFaulted("process owner faulted");
     const received = this.host.received(image.key);
     if (image.retired || received === undefined)
       throw new ProcessError(ProcessErrno.SRCH, "spawning image has retired");
     if (readOutcome(directoryState(image.handle).signals.outcome))
       throw new ProcessError(ProcessErrno.SRCH, "process has exited");
-    if (this.registered(image, names)) return true;
+    if (wait.retired) throw missing();
+    if (this.registered(image, wait.names)) return true;
     // A named pipe still missing once every counted notice was dispatched was rejected,
     // never registered, or registered and retired again.
     if (received >= announced) throw missing();
@@ -102,6 +126,13 @@ export class NamedPipeFence {
     for (const name of names) if (!image.root.pipeDirectory.lookup(name)) return false;
     return true;
   }
+}
+
+interface ActiveWait {
+  readonly directory: OwnerPipeDirectory;
+  readonly names: readonly string[];
+  /** A pipe it names retired while it waited. */
+  retired: boolean;
 }
 
 function missing(): ProcessError {

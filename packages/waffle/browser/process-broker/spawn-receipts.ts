@@ -188,10 +188,9 @@ export class SpawnReceipts {
           if (failedUndo) throw failedUndo.error;
         },
       ));
-    // The attachment join settles before the receipt enters the broker's shared admission
-    // queue, so that queue never waits on one image's attachment. The admission still waits
-    // on the filesystem attach inside its turn, where a stopped command can refuse the child
-    // first. The receipt stays received meanwhile: a fault or disposal refuses the join.
+    // The admission waits on the attachment join and the filesystem attach together, off the
+    // broker's shared queue: one image's attachment or attach never holds another's child.
+    // A stopped command refuses the child before either settles; its cleanup joins the attach.
     const joined = this.host.join(payload);
     joined.catch(() => {});
     const ready = Promise.allSettled([joined, attached]).then(([attachment, filesystem]) => {
@@ -211,7 +210,6 @@ export class SpawnReceipts {
       executable: this.host.executableName(parentPid, payload.request.executable),
     };
     try {
-      await Promise.allSettled([joined]);
       await this.host.admit(payload.transport, request, {
         attached: ready,
         open: () => this.host.open(),

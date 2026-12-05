@@ -1,7 +1,7 @@
 import { wakeDirectory } from "../../proc/directory.js";
 import { MessageChannelConstructor } from "../../proc/intrinsics/host.js";
 import { allocateOwnerLane, OwnerLaneView } from "../../proc/owner/lane.js";
-import type { SpawnAttachment } from "../../proc/owner/attachment.js";
+import type { AttachmentPortMessage, SpawnAttachment } from "../../proc/owner/attachment.js";
 import { sharedSpawnBacking } from "../../proc/owner/backing.js";
 import type {
   OwnerControlMessage,
@@ -92,6 +92,18 @@ type OwnerBacking = RegistrationBacking | SpawnBacking;
 /** The authority lane's hold: the owner maps it until its stop or its `kernel-released`. */
 const KERNEL_LANE = Symbol("kernel lane");
 
+/** The originals a page-held attachment port sent: attachments by id, notices by sequence. */
+interface PageSent {
+  readonly attachments: Map<number, SharedArrayBuffer[]>;
+  readonly pipes: Map<number, SharedArrayBuffer[]>;
+  pipesPosted: number;
+}
+
+function record(sent: Map<number, SharedArrayBuffer[]>, index: number, value: unknown): void {
+  const buffers = Array.from(sharedSpawnBacking(value));
+  if (buffers.length) sent.set(index, buffers);
+}
+
 function imageSpawnKey(image: number, id: number): string {
   return `${image}:${id}`;
 }
@@ -118,6 +130,11 @@ export class ProcessOwnerHost {
   private queued: { message: OwnerControlMessage; transfer: Transferable[] }[] = [];
   /** Structured clones share the backing, but the ledger observes the page's wrapper. */
   private readonly ownerBackings = new Map<number | string | symbol, OwnerBacking>();
+  /**
+   * Each registered pipe's page-side buffers, by root and pipe id, while the owner's directory
+   * may still map them: until its `pipe-retired`, its root's `root-retired`, or a proven stop.
+   */
+  private readonly ownerPipes = new Map<number, Map<string, SharedArrayBuffer[]>>();
   /** Root retirement proof for the command-root refund gate. */
   private readonly releasing = new Map<number, (dropped: boolean) => void>();
   private readonly launchBackings = new WeakMap<WorkerProcessTransport, LaunchedBacking>();
@@ -144,8 +161,8 @@ export class ProcessOwnerHost {
   private readonly hostAttachments = new Map<number, SpawnAttachment>();
   /** Every guest image's lane, read by its attachment join. */
   private readonly lanes = new Map<number, OwnerLaneView>();
-  /** Attachments a page-held port sent, by `image:id`, for the ledger to alias. */
-  private readonly sentAttachments = new Map<string, SharedArrayBuffer[]>();
+  /** What each page-held image's attachment port sent, for the ledger to alias on receipt. */
+  private readonly pageSent = new Map<number, PageSent>();
   /** Every guest image's attachment join; see AttachmentJoins. */
   readonly joins: AttachmentJoins;
 
@@ -160,15 +177,31 @@ export class ProcessOwnerHost {
       published: (key) => this.lanes.get(key)?.published() ?? 0,
       settlePorts: (key) => options.settlePorts?.(key),
       // The lane outlives image-settled: the stop drain and the join release read its counts.
-      released: (key) => this.lanes.delete(key),
-      received: (key, id, attachment) => this.aliasAttachment(key, id, attachment),
+      released: (key) => {
+        this.lanes.delete(key);
+        this.pageSent.delete(key);
+      },
+      received: (key, id, attachment) =>
+        this.alias(this.pageSent.get(key)?.attachments, id, attachment),
+      receivedPipe: (key, seq, handle) => this.alias(this.pageSent.get(key)?.pipes, seq, handle),
       report: (error) => options.report(error),
     });
   }
 
   /** The canonical attach point created a controller: mirror it to the owner's directory. */
   pipeRegistered(root: number, pipe: PipeSharedHandle): void {
-    this.postQuietly({ type: "pipe-register", root, pipe });
+    if (!this.postQuietly({ type: "pipe-register", root, pipe })) return;
+    const buffers = Array.from(sharedSpawnBacking(pipe));
+    if (buffers.length === 0) return;
+    const pipes = this.ownerPipes.get(root) ?? new Map<string, SharedArrayBuffer[]>();
+    this.ownerPipes.set(root, pipes);
+    pipes.set(pipe.id, buffers);
+  }
+
+  private dropOwnerPipe(root: number, id: string): void {
+    const pipes = this.ownerPipes.get(root);
+    pipes?.delete(id);
+    if (pipes?.size === 0) this.ownerPipes.delete(root);
   }
 
   pipeRetired(root: number, id: string): void {
@@ -179,13 +212,18 @@ export class ProcessOwnerHost {
     this.postQuietly({ type: "pipe-notice", image, seq, disposition });
   }
 
-  /** A forward to an owner that is gone has no reader: its fault teardown owns the rest. */
-  private postQuietly(message: OwnerControlMessage): void {
-    if (this.faulted || this.disposed) return;
+  /**
+   * A forward to an owner that is gone has no reader: its fault teardown owns the rest. True
+   * when the message was sent or queued for the owner's start.
+   */
+  private postQuietly(message: OwnerControlMessage): boolean {
+    if (this.faulted || this.disposed) return false;
     try {
       this.post(message);
+      return true;
     } catch (error) {
       if (!this.faulted && !this.disposed) this.options.report(error);
+      return false;
     }
   }
 
@@ -435,6 +473,7 @@ export class ProcessOwnerHost {
     // Main's owner-stop proof until #972 replaces it with an acknowledgement or a real exit.
     this.releaseKernelLane();
     this.ownerBackings.clear();
+    this.ownerPipes.clear();
     for (const key of this.guestLanes.keys()) this.settleLane(key);
   }
 
@@ -495,36 +534,39 @@ export class ProcessOwnerHost {
   private releaseJoins(error: unknown): void {
     this.joins.releaseAll(error);
     this.hostAttachments.clear();
-    this.sentAttachments.clear();
+    this.pageSent.clear();
     this.lanes.clear();
   }
 
   /**
-   * A page-held attachment port clones page-charged cells on the way to the join: record
-   * the originals so the join can alias each clone to the charge it shares.
+   * A page-held attachment port clones page-charged cells on the way to the join: record the
+   * originals of each attachment and pipe notice the port actually sent, so the join can alias
+   * each clone to the charge it shares. A post that throws sent nothing and records nothing.
    */
   private trackPageAttachmentPort(key: number, port: MessagePort): void {
     const send = nativePortPost ?? port.postMessage;
-    port.postMessage = (message: unknown, ...args: unknown[]) => {
-      const attach = message as { type?: unknown; id?: unknown; attachment?: unknown } | null;
-      if (attach?.type === "attach" && Number.isSafeInteger(attach.id)) {
-        const buffers = Array.from(sharedSpawnBacking(attach.attachment));
-        if (buffers.length)
-          this.sentAttachments.set(imageSpawnKey(key, attach.id as number), buffers);
-      }
-      return Reflect.apply(send, port, Array.of<unknown>(message).concat(args));
+    const sent: PageSent = { attachments: new Map(), pipes: new Map(), pipesPosted: 0 };
+    this.pageSent.set(key, sent);
+    port.postMessage = (message: AttachmentPortMessage, ...args: unknown[]) => {
+      Reflect.apply(send, port, Array.of<unknown>(message).concat(args));
+      if (message?.type === "pipe") record(sent.pipes, ++sent.pipesPosted, message.handle);
+      if (message?.type === "attach" && Number.isSafeInteger(message.id))
+        record(sent.attachments, message.id, message.attachment);
     };
   }
 
-  private aliasAttachment(key: number, id: number, attachment: SpawnAttachment): void {
-    const sentKey = imageSpawnKey(key, id);
-    const originals = this.sentAttachments.get(sentKey);
+  private alias(
+    sent: Map<number, SharedArrayBuffer[]> | undefined,
+    index: number,
+    received: unknown,
+  ): void {
+    const originals = sent?.get(index);
     if (!originals) return;
-    this.sentAttachments.delete(sentKey);
-    const aliases = Array.from(sharedSpawnBacking(attachment));
-    for (let index = 0; index < originals.length; index++) {
-      const alias = aliases[index];
-      if (alias) this.options.retainAlias?.(originals[index]!, alias);
+    sent!.delete(index);
+    const aliases = Array.from(sharedSpawnBacking(received));
+    for (let at = 0; at < originals.length; at++) {
+      const alias = aliases[at];
+      if (alias) this.options.retainAlias?.(originals[at]!, alias);
     }
   }
 
@@ -565,6 +607,7 @@ export class ProcessOwnerHost {
   private dropUnsent(message: OwnerControlMessage, transfer: readonly Transferable[]): void {
     if (message.type === "root" || message.type === "image") this.ownerBackings.delete(message.key);
     if (message.type === "spawn") this.ownerBackings.delete(message.id);
+    if (message.type === "pipe-register") this.dropOwnerPipe(message.root, message.pipe.id);
     // An owner that never received its lane never mapped it.
     if (message.type === "kernel") this.releaseKernelLane();
     for (const item of transfer) if (item instanceof MessagePort) item.close();
@@ -655,8 +698,13 @@ export class ProcessOwnerHost {
       request?.resolve(message.result);
       return;
     }
+    if (message.type === "pipe-retired") {
+      this.dropOwnerPipe(message.root, message.id);
+      return;
+    }
     if (message.type === "root-retired") {
       this.ownerBackings.delete(message.key);
+      this.ownerPipes.delete(message.key);
       this.settleRelease(message.key, true);
       return;
     }

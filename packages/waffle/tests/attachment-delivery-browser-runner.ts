@@ -37,6 +37,10 @@ await runIsolatedPages({
         found.push(`${mode}: only ${report.refused} of ${runs} refused`);
       if (mode === "delivered" && report.delivered !== runs)
         found.push(`${mode}: only ${report.delivered} of ${runs} delivered`);
+      // Delivery control: a drain that refused every launch would otherwise pass these modes.
+      // A refusal is still a valid outcome once the cap runs out, as it may under heavy load.
+      if ((mode === "blocked" || mode === "spinning") && report.delivered * 2 <= runs)
+        found.push(`${mode}: only ${report.delivered} of ${runs} delivered`);
     }
     if (found.length) throw new Error(`${engine}: ${found.join("; ")}`);
     return { engine, runs };

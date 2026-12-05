@@ -58,10 +58,16 @@ import {
   type WorkerProcessTransport,
 } from "../proc/worker-client.js";
 import { WorkerPipeHost, type WorkerPipeBroker } from "../proc/worker-pipes.js";
-import { bytes } from "../memory/reservations.js";
-import { PipePublicationRegistry, type PipeEndpointHandle } from "../proc/pipes.js";
+import { bytes, SharedMemoryLedger } from "../memory/reservations.js";
+import {
+  PipePublicationRegistry,
+  type PipeEndpoint,
+  type PipeEndpointHandle,
+} from "../proc/pipes.js";
+import { collectGarbage } from "./collect-garbage.js";
 import { OwnerRequestLane } from "../proc/owner/lane.js";
-import { testReservations } from "./fixtures/shared-memory-platform.js";
+import { createSharedControlAllocator } from "../memory/control.js";
+import { testReservations, testSharedMemory } from "./fixtures/shared-memory-platform.js";
 import { attachOwner, ownerWorker, spawnableFilesystem } from "./owner-page-helpers.js";
 import type { OwnerPageMessage } from "../proc/owner/service.js";
 import type { OwnerLaunchPayload } from "../proc/owner/spawn.js";
@@ -134,6 +140,10 @@ async function fixture(
     wrap?: (
       handle: import("../proc/types.js").ProcessHandle,
     ) => import("../proc/types.js").ProcessHandle;
+    /** The runtime's reservations, from a ledger the test inspects. */
+    reservations?: ReturnType<typeof testReservations>;
+    /** The root's own pipes are charged to its control grant, as a runtime root's are. */
+    chargeRootPipes?: boolean;
   } = {},
 ) {
   const previous = globalThis.Worker;
@@ -189,7 +199,7 @@ async function fixture(
       },
     }),
   });
-  const reservations = testReservations();
+  const reservations = options.reservations ?? testReservations();
   const broker = new BrowserProcessBroker({
     identities,
     table,
@@ -299,10 +309,17 @@ async function fixture(
   function client(transport: WorkerProcessTransport, processOwner = ownerChannel(transport)) {
     const fds = new DescriptorTable();
     descriptors.push(fds);
+    const charged = options.chargeRootPipes && transport === root;
+    const rootAllocator = () =>
+      createSharedControlAllocator(broker.rootControlGrant(root.pid), (buffer) =>
+        broker.rootControlAllocated(root.pid, buffer),
+      );
     const host = new WorkerPipeHost({
       transport,
       registry: rootHost.registry,
-      notice: pipeNotice(processOwner),
+      ...(charged ? { allocateShared: (length: number) => rootAllocator()(length) } : {}),
+      // A page-held client gets its owner channel once attached.
+      notice: (handle) => pipeNotice(processOwner ?? service.options.processOwner)(handle),
     });
     const service = new WorkerProcessClient({
       transport,
@@ -2564,6 +2581,85 @@ test("a stopped image's counted attachment that never arrives is refused at once
     expect(f.diagnostics.filter((error) => String(error).includes("attachment port lost"))).toEqual(
       [],
     );
+  } finally {
+    await f.close();
+  }
+});
+
+/** Whether the owner host's page side still holds pipe `id` for the owner's directory. */
+function ownerHoldsPipe(f: Awaited<ReturnType<typeof fixture>>, id: string): boolean {
+  const owners: { readonly host: ProcessOwnerHost } = Reflect.get(f.broker, "owners");
+  const holds: Map<number, Map<string, unknown>> = Reflect.get(owners.host, "ownerPipes");
+  return Array.from(holds.values()).some((pipes) => pipes.has(id));
+}
+
+/** A charged root pipe whose both ends a guest child inherits; the parent drops its own. */
+async function childOwnedPipe(
+  f: Awaited<ReturnType<typeof fixture>>,
+  values: WeakMap<object, { readonly id: number }>,
+) {
+  const [reader, writer] = f.parent.host.createPipe();
+  const original = writer.handle().buffer;
+  const charge = values.get(original)?.id;
+  const read = f.parent.fds.open(reader, 0n, 0n);
+  const write = f.parent.fds.open(writer, 0n, 0n);
+  // Asynchronous: the owner waits on this page to dispatch the pipe's notice.
+  const pid = await f.parent.service.spawnAsync(f.root.pid, {
+    ...request({ cwd: "/" }),
+    job: -1,
+    fds: [
+      { parent: read, child: 0 },
+      { parent: write, child: 1 },
+    ],
+  });
+  await f.broker.admitted(pid);
+  f.parent.fds.close(read);
+  f.parent.fds.close(write);
+  const worker = f.workers.find((candidate) => candidate.request.runtimeProcess?.pid === pid)!;
+  const transport = worker.request.runtimeProcess!;
+  const ends = transport.resources as { endpoint: PipeEndpointHandle }[];
+  return { id: writer.handle().id, charge, original: new WeakRef(original), ends, transport };
+}
+
+test("a page-held image's pipe stays charged while its child maps it after the parent drops it", async () => {
+  const ledger = new SharedMemoryLedger(testSharedMemory);
+  const values: WeakMap<object, { readonly id: number }> = Reflect.get(ledger, "values");
+  const holders: Map<number, unknown> = Reflect.get(ledger, "holders");
+  const f = await fixture({
+    reservations: ledger.openRuntime(testSharedMemory),
+    chargeRootPipes: true,
+  });
+  try {
+    const pipe = await childOwnedPipe(f, values);
+    expect(pipe.charge).toBeNumber();
+    // The child's ring came through the attachment port as a clone of the page's original.
+    for (const { endpoint } of pipe.ends) {
+      expect(endpoint.buffer).not.toBe(pipe.original.deref());
+      expect(values.get(endpoint.buffer)?.id).toBe(pipe.charge!);
+    }
+    // The owner's directory maps the pipe too: the page holds it for the owner.
+    expect(ownerHoldsPipe(f, pipe.id)).toBe(true);
+    expect(await collectGarbage(() => pipe.original.deref() === undefined)).toBe(true);
+    expect(holders.has(pipe.charge!)).toBe(true);
+    // The child, importing its descriptors as its guest would, still writes and reads.
+    const child = f.client(pipe.transport);
+    const reader = child.fds.get(0)!.resource as PipeEndpoint;
+    const writer = child.fds.get(1)!.resource as PipeEndpoint;
+    expect(writer.tryWrite([new TextEncoder().encode("live")])).toBe(4);
+    const bytes = new Uint8Array(4);
+    const admission: { pump(): void } = Reflect.get(f.broker, "transport");
+    let read = 0;
+    await until(() => {
+      admission.pump();
+      read = reader.tryRead([bytes]);
+      return read !== -ProcessErrno.AGAIN;
+    });
+    expect(read).toBe(4);
+    expect(new TextDecoder().decode(bytes)).toBe("live");
+    // Once the child closes it, the pipe retires and the owner's hold ends.
+    child.fds.close(0);
+    child.fds.close(1);
+    await until(() => !ownerHoldsPipe(f, pipe.id));
   } finally {
     await f.close();
   }

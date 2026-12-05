@@ -120,6 +120,15 @@ test("a withdrawn request leaves nothing stored and moves the port on", async ()
   expect(Reflect.get(f.joins, "joins").get(7).stored.size).toBe(0);
 });
 
+test("an attachment refused after it arrived is dropped at once, with no later request", async () => {
+  const f = joinFixture();
+  f.state.published = 1;
+  f.post({ type: "attach", id: 1, attachment: attachment("refused") });
+  await until(() => Reflect.get(f.joins, "joins").get(7).stored.size === 1, "the stored attach");
+  f.joins.refused(7, 1);
+  expect(Reflect.get(f.joins, "joins").get(7).stored.size).toBe(0);
+});
+
 for (const [name, first, second, published] of [
   ["outside the publication window", 3, undefined, 1],
   ["out of order", 2, 1, 2],
@@ -326,7 +335,7 @@ test("a drain that runs out refuses the missing ids at once, without the loss ba
   expect(f.reports).toEqual([]);
 });
 
-test("a protocol violation ends a running drain at once", async () => {
+test("a protocol violation ends a drain that waits only for attachments", async () => {
   const f = joinFixture();
   Object.assign(f.state, { attached: 1, published: 1 });
   const draining = f.joins.drain(7, 60_000)!;
@@ -335,6 +344,34 @@ test("a protocol violation ends a running drain at once", async () => {
   await draining;
   expect(join7(f).state).not.toBe("open");
   expect(join7(f).drain).toBeUndefined();
+});
+
+test("a violated join's drain still waits for its counted pipe notice and ends on its delivery", async () => {
+  const f = joinFixture();
+  Object.assign(f.state, { attached: 1, announced: 1, published: 1 });
+  const draining = f.joins.drain(7, 60_000)!;
+  f.post({ type: "attach", id: 0, attachment: attachment("malformed") });
+  await until(() => join7(f).state === "violated", "the violation");
+  // No attachment is joined any more, but the counted notice still is.
+  expect(join7(f).drain).toBeDefined();
+  f.post({ type: "pipe", handle: { id: "p" } });
+  await draining;
+  expect(f.forwarded).toEqual([[7, 1, "accepted"]]);
+});
+
+test("a violated join whose counted notice never arrives releases at its stop, not at the backstop", async () => {
+  const f = joinFixture();
+  Object.assign(f.state, { attached: 1, announced: 1, published: 1 });
+  f.post({ type: "attach", id: 0, attachment: attachment("malformed") });
+  await until(() => join7(f).state === "violated", "the violation");
+  const draining = f.joins.drain(7, 5);
+  expect(draining).toBeInstanceOf(Promise);
+  await draining;
+  f.joins.terminated(7);
+  f.joins.ownerSettled(7);
+  f.joins.stopSettled(7);
+  expect(f.joins.has(7)).toBe(false);
+  expect(f.reports).toEqual([]);
 });
 
 /** An owner image on a real directory row, with its own lane and root pipe directory. */
@@ -363,7 +400,20 @@ function fenceFixture() {
     pipe.dispose();
   });
   const register = () => pipeDirectory.register(pipeSharedHandle(end.handle()));
+  /** Another registered pipe of the same root. */
+  const other = () => {
+    const second = new PipeController({ relay: "manual" });
+    const secondEnd = second.retain(transport.pid, "read");
+    cleanups.push(() => {
+      secondEnd.close();
+      second.dispose();
+    });
+    pipeDirectory.register(pipeSharedHandle(secondEnd.handle()));
+    return secondEnd.handle().id;
+  };
   return {
+    other,
+    pipeDirectory,
     transport,
     guest,
     view: new OwnerLaneView(lane),
@@ -394,6 +444,29 @@ test("a request from an image whose retirement the page processed is refused as 
   await expect(f.fence.wait(f.image, f.view, [f.id])).rejects.toMatchObject({
     errno: ProcessErrno.SRCH,
   });
+});
+
+test("a named pipe retired during the wait refuses it, while another name is still held", async () => {
+  const f = fenceFixture();
+  const retiring = f.other();
+  // `f.id` is still in flight: the image counted a notice the page has not dispatched.
+  f.guest.announce();
+  let settled = false;
+  const waiting = f.fence.wait(f.image, f.view, [retiring, f.id]).then(
+    () => "proceed",
+    (error: unknown) => error,
+  );
+  void waiting.then(() => (settled = true));
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  // An unrelated retirement leaves the wait alone.
+  f.fence.retired(f.pipeDirectory, "unrelated");
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  expect(settled).toBe(false);
+  f.pipeDirectory.retire(retiring);
+  f.fence.retired(f.pipeDirectory, retiring);
+  expect(await waiting).toMatchObject({ errno: ProcessErrno.BADF });
+  // The wait is over: the fence keeps nothing for it.
+  expect(Reflect.get(f.fence, "active").size).toBe(0);
 });
 
 for (const terminal of ["registered", "rejected", "fault", "retired", "exit"] as const) {
@@ -470,6 +543,38 @@ test("the pipe directory stays bounded across 10,000 created and closed pipes", 
   }
   // A sweep drops every closed entry once the directory doubled since the last one.
   expect(directory.size).toBeLessThan(64);
+});
+
+test("the pipe directory's sweep threshold follows a live peak down at the next sweep", () => {
+  const directory = new OwnerPipeDirectory();
+  const pipes: { close(): void }[] = [];
+  const register = (open: boolean) => {
+    const pipe = new PipeController({ relay: "manual" });
+    const reader = pipe.retain(1, "read");
+    directory.register(pipeSharedHandle(reader.handle()));
+    pipes.push({ close: () => (reader.close(), pipe.dispose()) });
+    if (!open) pipes.pop()!.close();
+    return reader.handle().id;
+  };
+  // A peak of 100 live pipes: the sweep at 64 finds none closed, so the mark is 128.
+  const live = Array.from({ length: 100 }, () => register(true));
+  for (const id of live.slice(10)) directory.retire(id);
+  expect(directory.size).toBe(10);
+  // Closed pipes whose retire forwards are still in flight build up to the high-water mark.
+  let peak = 0;
+  for (let index = 0; index < 200; index++) {
+    register(false);
+    peak = Math.max(peak, directory.size);
+  }
+  expect(peak).toBe(127);
+  // That sweep left the 10 live pipes and lowered the mark to 64.
+  peak = 0;
+  for (let index = 0; index < 200; index++) {
+    register(false);
+    peak = Math.max(peak, directory.size);
+  }
+  expect(peak).toBe(63);
+  for (const pipe of pipes) pipe.close();
 });
 
 test("the first registration of a pipe id wins", () => {

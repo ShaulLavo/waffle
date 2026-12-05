@@ -12,7 +12,12 @@ import { ProcessIdentityAllocator } from "../proc/identity.js";
 import { readOutcome } from "../proc/outcome.js";
 import type { OwnerControlMessage } from "../proc/owner/service.js";
 import type { OwnerSpawnStep } from "../proc/owner/spawn.js";
-import { PipePublicationRegistry } from "../proc/pipes.js";
+import {
+  PipeController,
+  PipePublicationRegistry,
+  pipeSharedHandle,
+  type PipeSharedHandle,
+} from "../proc/pipes.js";
 import { ExecutableRegistry } from "../proc/registry.js";
 import { ProcessTable } from "../proc/table.js";
 import type { ProcessContext } from "../proc/types.js";
@@ -406,34 +411,51 @@ test("a fault while a receipt waits between attach and registration rolls the at
 });
 
 test("R1 #2: a receipt that attached before the fault refuses when its admission turn comes", async () => {
-  let release!: () => void;
-  const gate = new Promise<void>((resolve) => (release = resolve));
+  const attachGate = Promise.withResolvers<void>();
+  const queueGate = Promise.withResolvers<void>();
   const attaching: number[] = [];
   const attached: number[] = [];
   const f = await fixture({
     attach: async (child) => {
       attaching.push(child.pid);
-      // The first child's attach holds the shared admission queue; the second's finishes.
-      if (attaching.length === 1) await gate;
+      // The first child's attach is held, outside the shared admission queue.
+      if (attaching.length === 1) await attachGate.promise;
       attached.push(child.pid);
     },
   });
+  // Another child's first turn holds the queue on the supervisor's activation.
+  const admission: { ready(): Promise<unknown> } = Reflect.get(f.broker, "transport");
+  const ready = admission.ready.bind(admission);
+  let holding = false;
+  let held = 0;
+  const activation = spyOn(admission, "ready").mockImplementation(async () => {
+    if (holding) {
+      held++;
+      await queueGate.promise;
+    }
+    return ready();
+  });
   try {
-    await f.spawn();
+    const first = await f.spawn();
+    const payload = f.worker().payloads.get(first)!;
     await until(() => attaching.length === 1, "the first attach");
-    const second = await f.spawn();
-    const payload = f.worker().payloads.get(second)!;
-    await until(() => attached.includes(payload.vfsPid), "the second attach");
+    holding = true;
+    await f.spawn();
+    await until(() => held === 1, "the second child's turn holding the queue");
+    attachGate.resolve();
+    await until(() => attached.includes(payload.vfsPid), "the first attach");
     f.worker().fail();
-    release();
+    queueGate.resolve();
     const receipts = (Reflect.get(f.broker, "owners") as OwnerRoots).receipts;
     await until(() => receipts.size === 0, "both receipts");
     await until(() => f.diagnostics.length > 0, "the embedder's fault report");
-    // The page saw the fault before the second child's turn: it rolls back, never launches.
+    // The page saw the fault before the first child's registration turn: it rolls back.
     expect(f.launched).toEqual([]);
     expect(f.exited).toContain(payload.vfsPid);
   } finally {
-    release();
+    attachGate.resolve();
+    queueGate.resolve();
+    activation.mockRestore();
     await f.close();
   }
 });
@@ -743,8 +765,36 @@ function laneOwnerWithFailedStop(epoch: unknown = 1) {
   const filesystem = createTestVfsIdentity();
   const key = host.registerRoot(root, filesystem);
   const register = () => host.registerImage(key, root, filesystem);
-  return { worker, nativeStop, stop, released, host, register };
+  return { worker, nativeStop, stop, released, host, register, key };
 }
+
+/** Whether the page still holds pipe `id`'s buffers for the owner's directory. */
+function holdsOwnerPipe(host: ProcessOwnerHost, id: string): boolean {
+  const holds: Map<number, Map<string, unknown>> = Reflect.get(host, "ownerPipes");
+  return Array.from(holds.values()).some((pipes) => pipes.has(id));
+}
+
+const registeredPipe = (id: string) =>
+  ({ id, buffer: new SharedArrayBuffer(64) }) as unknown as PipeSharedHandle;
+
+test("a registered pipe stays held for the owner through a failed stop, until one succeeds", () => {
+  const { nativeStop, stop, host, register, key } = laneOwnerWithFailedStop();
+  try {
+    register();
+    host.pipeRegistered(key, registeredPipe("held"));
+    expect(holdsOwnerPipe(host, "held")).toBe(true);
+    host.dispose();
+    expect(stop).toHaveBeenCalledTimes(1);
+    // The owner may still map the pipe.
+    expect(holdsOwnerPipe(host, "held")).toBe(true);
+    stop.mockRestore();
+    host.retryStop();
+    expect(holdsOwnerPipe(host, "held")).toBe(false);
+  } finally {
+    stop.mockRestore();
+    nativeStop();
+  }
+});
 
 test("an authority lane the owner never received is released though its stop fails", () => {
   // The native send refuses to clone the lane message, so the owner never mapped the lane.
@@ -780,6 +830,25 @@ test("a kernel-released that races a failed stop still releases the authority la
   } finally {
     stop.mockRestore();
     nativeStop();
+  }
+});
+
+test("a retired pipe's hold ends once the owner reports it dropped the pipe", async () => {
+  const worker = new InProcessOwnerWorker();
+  const { host, key, root, filesystem } = chargedOwner(() => worker as unknown as Worker);
+  const pipes = [new PipeController({ relay: "manual" }), new PipeController({ relay: "manual" })];
+  const [retired, live] = pipes.map((pipe) => pipe.retain(root.pid, "read"));
+  try {
+    host.registerImage(key, root, filesystem);
+    host.pipeRegistered(key, pipeSharedHandle(retired!.handle()));
+    host.pipeRegistered(key, pipeSharedHandle(live!.handle()));
+    host.pipeRetired(key, retired!.handle().id);
+    await until(() => !holdsOwnerPipe(host, retired!.handle().id), "the owner's pipe-retired");
+    expect(holdsOwnerPipe(host, live!.handle().id)).toBe(true);
+  } finally {
+    host.dispose();
+    for (const end of [retired, live]) end!.close();
+    for (const pipe of pipes) pipe.dispose();
   }
 });
 
