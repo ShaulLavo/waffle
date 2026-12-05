@@ -42,7 +42,10 @@ this package in place of each: its Apache-2.0 dependencies clean-git-ref and crc
 from ZenFS under LGPL-3.0-or-later (src/git-path.ts). The bundles contain none of
 their code. The corresponding-source archive of a release holds isomorphic-git's
 unmodified entry files, which the build reads and which still carry that copy and
-those imports. Notices for the npm packages the bundles contain follow this notice
+those imports. For that copy, the archive carries the texts of LGPL-3.0 and of
+GPL-3.0, whose terms LGPL-3.0 adds to, in licenses/source/, copied unchanged from
+gnu.org; source-licenses/ in this package's directory of the Waffle repository holds
+the same files. Notices for the npm packages the bundles contain follow this notice
 in dist/git.NOTICES.txt.
 
 Adapted Git source

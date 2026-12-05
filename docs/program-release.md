@@ -73,14 +73,18 @@ The command:
    directories (such as `prepared/packages/coreutils/.sources/checksums.tar.gz`), local patches,
    shared build and locale tools (`tools/program-locales/**`, `tools/program-*.ts`,
    `build-wasi-libc.sh`), toolchain identities, locked dependency files, `cargo vendor`-normalized
-   external Cargo crate tarballs, bundled and transitive npm dependency tarballs, pinned external
-   upstream source archives or file sets declared by `sources.lock.json`, `build-recipe.json`, or
-   `provenance/*.source.json`, linked license texts, and bound produced artifact hashes. Readback
-   verification checks every file digest, opens every nested dependency and prepared `.tar.gz` to
-   bind its package identity, seal, and checksums, binds prepared `Cargo.lock` files against pinned
-   upstream archives, enforces workspace-member and pinned upstream payload completeness (refusing
-   manifest-only archives even with recomputed hashes), and checks tracked git-tree contents when a
-   repo root is available before writing the manifest.
+   external Cargo crate tarballs, bundled and transitive npm dependency tarballs (of a bundled
+   package, only its `package.json` files, licence files and the files its bundles read), pinned
+   external upstream source archives or file sets declared by `sources.lock.json`,
+   `build-recipe.json`, or `provenance/*.source.json`, linked license texts, the extra licence texts
+   a package's `source-licenses.json` lists under `licenses/source/`, and bound produced artifact
+   hashes. Readback verification checks every file digest, opens every nested dependency and
+   prepared `.tar.gz` to bind its package identity, seal, and checksums, binds prepared `Cargo.lock`
+   files against pinned upstream archives, enforces workspace-member and pinned upstream payload
+   completeness (refusing manifest-only archives even with recomputed hashes), refuses an
+   `SPDX-License-Identifier` or `@license` marker in an archived npm script whose licence has no
+   text in the archive, and checks tracked git-tree contents when a repo root is available before
+   writing the manifest.
 8. Writes the package tarballs, corresponding-source tarballs, `program-release.json` using schema
    `waffle-program-release/3`, `SHA256SUMS`, and `SOURCE-SHA256SUMS` into `OUT/assets`.
 

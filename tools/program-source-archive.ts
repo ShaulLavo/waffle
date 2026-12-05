@@ -24,13 +24,16 @@ import {
   cargoManifestLocalSourceRefsFromText,
   detectPreparedCargoWorkspacesFromTexts,
   extractNpmSpdx,
+  licenseMarkers,
   resolveFamilyCargoGraphs,
   resolveSourceNpmPackages,
+  SCRIPT_FILE,
   type LocalSourceReference,
   type PackageSpdxClosure,
   type ResolvedCargoManifest,
   type SpdxComponentRecord,
 } from "./program-license-closure.ts";
+import { evaluateSpdxExpression } from "./program-spdx.ts";
 import {
   programOptimizationEnvironment,
   programOptimizationFlags,
@@ -162,11 +165,19 @@ export interface CorrespondingSourceManifest {
   readonly preparedFiles?: FileDigestRecord[];
   readonly preparedArchives?: FileDigestRecord[];
   readonly licenseFiles: FileDigestRecord[];
+  readonly sourceLicenseTexts?: SourceLicenseRecord[];
   readonly dependencyArchives: DependencyArchiveRecord[];
   readonly cargoVendorConfig: FileDigestRecord | null;
   readonly transformerReceipt: FileDigestRecord | null;
   readonly upstreamPayloads: UpstreamPayloadRecord[];
   readonly artifacts: FileDigestRecord[];
+}
+
+/** A licence text the archived sources need beyond the closure's, from `source-licenses.json`. */
+export interface SourceLicenseRecord extends FileDigestRecord {
+  /** The SPDX identifiers the text covers. */
+  readonly spdx: string[];
+  readonly sourceUrl: string;
 }
 
 export interface CorrespondingSourceReceipt {
@@ -1601,6 +1612,78 @@ function buildTransformerReceiptEntry(
   };
 }
 
+/**
+ * The licence texts that `source-licenses.json` in the package lists, which the archive carries
+ * under `licenses/source/`. An upstream file the build reads can hold code copied under a licence
+ * that none of the shipped files does, such as isomorphic-git's copy of ZenFS's `path.join`.
+ */
+function collectSourceLicenseTexts(
+  options: BuildCorrespondingSourceOptions,
+  fileBytes: ReadonlyMap<string, Buffer>,
+): { readonly records: SourceLicenseRecord[]; readonly entries: TarEntry[] } {
+  const list = fileBytes.get(`${options.sourceDirectory}/source-licenses.json`);
+  if (!list) return { records: [], entries: [] };
+  const parsed: unknown = JSON.parse(list.toString("utf8"));
+  assert.ok(
+    isRecord(parsed) && Array.isArray(parsed.texts),
+    `${options.packageName}: source-licenses.json needs a texts list`,
+  );
+  const records: SourceLicenseRecord[] = [];
+  const entries: TarEntry[] = [];
+  for (const text of parsed.texts as unknown[]) {
+    assert.ok(
+      isRecord(text) &&
+        typeof text.path === "string" &&
+        typeof text.sha256 === "string" &&
+        typeof text.sourceUrl === "string" &&
+        Array.isArray(text.spdx) &&
+        text.spdx.every((id) => typeof id === "string"),
+      `${options.packageName}: invalid source-licenses.json entry`,
+    );
+    const bytes = fileBytes.get(`${options.sourceDirectory}/${text.path}`);
+    assert.ok(bytes, `${options.packageName}: source licence ${text.path} is not tracked`);
+    assert.equal(sha256(bytes), text.sha256, `${options.packageName}: ${text.path} SHA-256 differs`);
+    const path = `licenses/source/${basename(text.path)}`;
+    records.push({
+      path,
+      bytes: bytes.length,
+      sha256: text.sha256,
+      spdx: text.spdx as string[],
+      sourceUrl: text.sourceUrl,
+    });
+    entries.push({ path, bytes, mode: 0o644 });
+  }
+  return { records, entries };
+}
+
+/**
+ * Refuse an archive whose npm sources carry a licence marker that neither the closure nor a
+ * source licence text covers, so the archive holds the text of every licence its sources name.
+ */
+function assertArchivedMarkersCovered(
+  entries: ReadonlyMap<string, Buffer>,
+  manifest: CorrespondingSourceManifest,
+  spdx: PackageSpdxClosure,
+  packageName: string,
+): void {
+  const covered = new Set(
+    spdx.selectedBranches.concat((manifest.sourceLicenseTexts ?? []).flatMap((text) => text.spdx)),
+  );
+  for (const dep of manifest.dependencyArchives) {
+    if (dep.ecosystem !== "npm") continue;
+    const files = readDeterministicTarGz(entries.get(dep.path)!, `${packageName} ${dep.path}`);
+    for (const [path, bytes] of files) {
+      if (!SCRIPT_FILE.test(path)) continue;
+      for (const expression of licenseMarkers(bytes.toString("utf8"))) {
+        const context = `${packageName}: ${dep.path} ${path} carries code marked ${expression}`;
+        const branches = evaluateSpdxExpression(expression, "copyleft-opt-in", context);
+        const missing = branches.selectedBranches.filter((branch) => !covered.has(branch));
+        assert.equal(missing.length, 0, `${context}, and the archive has no licence text for it`);
+      }
+    }
+  }
+}
+
 export function buildCorrespondingSourceArchive(
   options: BuildCorrespondingSourceOptions,
 ): CorrespondingSourceReceipt {
@@ -1664,6 +1747,9 @@ export function buildCorrespondingSourceArchive(
     tarEntries.push({ path: archivePath, bytes, mode: 0o644 });
   }
 
+  const sourceLicenses = collectSourceLicenseTexts(options, fileBytes);
+  tarEntries.push(...sourceLicenses.entries);
+
   const cargoDeps = collectCargoDependencyArchives(options);
   const prepared = collectPreparedProducerSources(options, cargoDeps.manifests, allTracked);
   const npmDeps = collectNpmDependencyArchives(options);
@@ -1718,6 +1804,7 @@ export function buildCorrespondingSourceArchive(
       ? { preparedArchives: prepared.preparedArchives }
       : {}),
     licenseFiles,
+    ...(sourceLicenses.records.length > 0 ? { sourceLicenseTexts: sourceLicenses.records } : {}),
     dependencyArchives,
     cargoVendorConfig: cargoDeps.vendorConfig?.record ?? null,
     transformerReceipt: transformer?.record ?? null,
@@ -2730,7 +2817,7 @@ function verifyParsedCorrespondingSource(
   for (const patch of manifest.patches) {
     assertTarEntryRecord(entries, `repo/${patch.path}`, patch, `${packageName} patch`);
   }
-  for (const license of manifest.licenseFiles) {
+  for (const license of manifest.licenseFiles.concat(manifest.sourceLicenseTexts ?? [])) {
     assertTarEntryRecord(entries, license.path, license, `${packageName} license`);
     accounted.add(license.path);
   }
@@ -2771,6 +2858,7 @@ function verifyParsedCorrespondingSource(
   assertBuildInputCompleteness(entries, manifest, packageName, sortedExpected);
   assertPreparedProducerCompleteness(entries, manifest, packageName, sortedExpected);
   assertLicenseAndDependencyCompleteness(entries, manifest, packageName, expectedSpdx);
+  assertArchivedMarkersCovered(entries, manifest, expectedSpdx ?? manifest.spdx, packageName);
   if (verifyContext) {
     assertGitTreeCompleteness(entries, manifest, receipt, packageName, verifyContext);
   }

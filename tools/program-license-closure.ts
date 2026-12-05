@@ -1425,7 +1425,13 @@ function collectWasiLibcComponent(
 /** `SPDX-License-Identifier:` lines and `@license` tags, which code copied into a script keeps. */
 const LICENSE_MARKER =
   /(?:SPDX-License-Identifier:|@license)[ \t]+([(A-Za-z0-9.+-][A-Za-z0-9.+()-]*(?:[ \t]+(?:AND|OR|WITH)[ \t]+[A-Za-z0-9.+()-]+)*)/g;
-const SCRIPT_FILE = /\.[cm]?js$/;
+/** Script files, whose copied code keeps its licence markers. */
+export const SCRIPT_FILE = /\.[cm]?js$/;
+
+/** The SPDX expressions of the licence markers in `text`. */
+export function licenseMarkers(text: string): string[] {
+  return Array.from(text.matchAll(LICENSE_MARKER), (match) => match[1]!);
+}
 
 export interface EmbeddedLicenseMarker {
   /** The shipped script, relative to the packed root. */
@@ -1448,10 +1454,7 @@ export function embeddedLicenseMarkers(packedRoot: string, rel = ""): EmbeddedLi
         return embeddedLicenseMarkers(packedRoot, path);
       if (!entry.isFile() || !SCRIPT_FILE.test(entry.name)) return [];
       const text = readFileSync(resolve(packedRoot, path), "utf8");
-      return Array.from(text.matchAll(LICENSE_MARKER), (match) => ({
-        path,
-        expression: match[1]!,
-      }));
+      return Array.from(licenseMarkers(text), (expression) => ({ path, expression }));
     });
 }
 

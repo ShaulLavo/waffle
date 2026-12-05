@@ -421,6 +421,48 @@ describe("content-addressed corresponding source archive", () => {
     expect(() =>
       verifyCorrespondingSourceBytes(forgedOuter, "@waffle-os/git", forgedReceipt, artifacts, spdx),
     ).toThrow(/nested npm name mismatch/);
+
+    // The archived isomorphic-git entry files still carry ZenFS's LGPL-3.0-or-later path.join,
+    // so the archive carries LGPL-3.0's and GPL-3.0's texts, and refuses to verify without them.
+    expect(
+      (verified.sourceLicenseTexts ?? []).map(({ path, sha256, spdx: ids }) => [path, sha256, ids]),
+    ).toEqual([
+      [
+        "licenses/source/LGPL-3.0.txt",
+        "e3a994d82e644b03a792a930f574002658412f62407f5fee083f2555c5f23118",
+        ["LGPL-3.0-only", "LGPL-3.0-or-later"],
+      ],
+      [
+        "licenses/source/GPL-3.0.txt",
+        "3972dc9744f6499f0f9b2dbf76696f2ae7ad8af9b23dde66d6af86c9dfb36986",
+        ["GPL-3.0-only", "GPL-3.0-or-later"],
+      ],
+    ]);
+    const unlicensed = readDeterministicTarGz(readFileSync(archivePath));
+    for (const text of verified.sourceLicenseTexts ?? []) unlicensed.delete(text.path);
+    const { sourceLicenseTexts: _dropped, ...withoutTexts } = verified;
+    const unlicensedManifest = Buffer.from(`${JSON.stringify(withoutTexts, null, 2)}\n`);
+    unlicensed.set("source-manifest.json", unlicensedManifest);
+    const unlicensedOuter = createDeterministicTarGz(
+      Array.from(unlicensed, ([path, bytes]) => ({ path, bytes, mode: 0o644 })),
+    );
+    const unlicensedSha = sha256(unlicensedOuter);
+    const unlicensedReceipt: CorrespondingSourceReceipt = {
+      ...receipt,
+      filename: sourceArchiveFilename("@waffle-os/git", unlicensedSha),
+      bytes: unlicensedOuter.length,
+      sha256: unlicensedSha,
+      manifestSha256: sha256(unlicensedManifest),
+    };
+    expect(() =>
+      verifyCorrespondingSourceBytes(
+        unlicensedOuter,
+        "@waffle-os/git",
+        unlicensedReceipt,
+        artifacts,
+        spdx,
+      ),
+    ).toThrow(/carries code marked LGPL-3\.0-or-later, and the archive has no licence text for it/);
   }, 60_000);
 
   test("real sed corresponding-source archive retains locales and vendored Cargo crates and rejects spoofed nested crates", () => {
