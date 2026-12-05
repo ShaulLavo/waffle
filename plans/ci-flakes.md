@@ -612,10 +612,9 @@ in flight and its main thread in a futex wait.
 ## Native relay start with every released UDP port taken, 2026-12-05
 
 `packages/waffle/tests/network-relay-runner.test.ts`, "the native relay starts when every released
-UDP port is taken, and frees its socket", timed out at Bun's 5,000 ms default during the full
-`bun run test` gate for PR 995 under the PC heavy runner. Bun then printed `killed 1 dangling
-process`, and the relay never logged its `webtransport-endpoint` serving line. The host load
-average had been near 170 minutes earlier.
+UDP port is taken, and frees its socket", timed out at Bun's 5,000 ms default during a full
+`bun run test` on a host whose load average had been near 170 minutes earlier. Bun then printed
+`killed 1 dangling process`, and the relay never logged its `webtransport-endpoint` serving line.
 
 Fixed. The relay runs in the test's own process, so its only child during start was the `openssl
 req` that `createCertificate` spawned for each rotating certificate; that child was still alive
@@ -630,20 +629,24 @@ The flake did not reproduce on main: 3 instrumented full suites passed, with `op
 `packages/waffle-relay/tests/webtransport-certificate.test.ts` creates a certificate with `PATH`
 naming only an empty directory; on main it fails with `Executable not found in $PATH: "openssl"`.
 
-## Network growth `buffer` control in the light runner class, 2026-12-05
+## Network growth `buffer` control under a 2 GiB memory limit, 2026-12-05
 
 `packages/waffle/tests/network-growth.test.ts`, "buffer all 136 slabs preserve fragmented full
-queues and reuse", fails every time in the heavy runner's `light` class and passes in `suite` and
-in the full `bun run test` gate. Its owned child exits 137 after 4 to 14 s, and the job's cgroup
-records `oom_kill 1`.
+queues and reuse", fails whenever the test process tree is limited to 2 GiB with no swap, and
+passes with 8 GiB and in an unlimited full `bun run test`. The control grows to 8,730 pages (about
+546 MiB of guest memory) and needs more than 2 GiB in total.
 
 ```sh
-bun /work/heavy-runner/current/run.js --host local --class light growth-light -- \
-  bash -c 'cd packages/waffle && bun test tests/network-growth.test.ts -t "buffer all 136"'
+cd packages/waffle
+systemd-run --user --scope -p MemoryMax=2G -p MemorySwapMax=0 -p OOMPolicy=kill \
+  bun test tests/network-growth.test.ts -t "buffer all 136"
 ```
 
-The `light` class caps a job at 2,048 MiB with no swap; `suite` allows 8,192 MiB. The control grows
-to 8,730 pages (about 546 MiB of guest memory) and needs more than the light ceiling in total. It
-failed 10 of 10 paired with `network-relay-runner.test.ts` and 1 of 1 alone, so it is not a test
-order effect. Next step: measure the control's peak RSS, then either make the control fit a
-stated budget or record that this file needs the `suite` class; the test's assertions stay.
+With this command the kernel kills the whole scope and the command exits 137. When the 2 GiB
+limit applied to a job tree around the test, the owned child alone was killed instead: it exited
+137 after 4 to 14 s and the cgroup recorded `oom_kill 1`, in 11 of 11 runs, 10 of them together
+with `network-relay-runner.test.ts` and 1 alone, so it is not a test order effect. Without
+`OOMPolicy=kill` the run either lost the whole scope or stalled under reclaim until killed. With
+`MemoryMax=8G` the test passes. Next step:
+measure the control's peak RSS, then make the control fit a stated budget or document the memory
+the file needs; the test's assertions stay.

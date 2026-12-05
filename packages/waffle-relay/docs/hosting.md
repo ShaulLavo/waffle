@@ -180,7 +180,7 @@ HTTPS authority and `/v1/tcp/wt` path returned to browsers. A wildcard or non-lo
 set it explicitly. The relay does not rewrite this URL when a host publishes the container UDP
 socket.
 
-The [systemd user unit](private-pc.service) pins the Node executable and joins normal shutdown. Adjust its executable path to the reviewed installed Node version. Linger is already enabled on the approved PC. Verify it rather than changing it. Create the private scratch directory before starting the unit.
+The [systemd user unit](private-pc.service) pins the Node executable and joins normal shutdown. Adjust its executable path to the reviewed installed Node version. Linger is already enabled on the approved PC. Verify it rather than changing it.
 
 D1 must record the versioned install, private Mesh route, service, exact native checksums, allowlist and secret-file ownership without recording secrets. Its acceptance checks are:
 
