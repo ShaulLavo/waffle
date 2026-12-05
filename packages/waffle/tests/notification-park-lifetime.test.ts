@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import { createNotificationBridge } from "../browser/notification-relay.js";
 import { NotificationWaitScope } from "../browser/notification-wait.js";
 import { VfsRuntimeClient } from "../vfs/runtime-bridge.js";
@@ -8,6 +8,10 @@ import {
   notificationRetiredParkCase,
   notificationRevokeParkCase,
 } from "./notification-race-cases.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const relayUrl = new URL("../browser/notification-worker.ts", import.meta.url).href;
 const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));

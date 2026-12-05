@@ -1,6 +1,10 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, test, setDefaultTimeout } from "bun:test";
 import { Wasi } from "../core/wasi.js";
 import { TestVfs as MemFS } from "./vfs-test-fs.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const allRights = (1n << 29n) - 1n;
 const encoder = new TextEncoder();

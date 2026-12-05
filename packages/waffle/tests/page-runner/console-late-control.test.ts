@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import { BrowserObservation } from "../../testing/page-runner/browser-observation.js";
 import type { DriverObservationBinding } from "../../testing/page-runner/driver.js";
 import type { FixtureRequest } from "../../testing/page-runner/fixture-owner.js";
@@ -12,6 +12,10 @@ import {
   lateConsoleModes,
 } from "./console-late-control.js";
 import type { SuiteAdapter } from "../../testing/page-runner/suite-host.js";
+import { SUBPROCESS_TEST_MS } from "../subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const origin = "http://localhost:1234";
 const base: SuiteAdapter<{ mode: string; marker: string }> = {

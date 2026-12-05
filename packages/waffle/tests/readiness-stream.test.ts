@@ -1,6 +1,6 @@
 import { controlLoad, controlWait, controlStore } from "../proc/control.js";
 
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, test, setDefaultTimeout } from "bun:test";
 import { Worker } from "node:worker_threads";
 import { Wasi, type WasiOptions } from "../core/wasi.js";
 import type { Readiness, Stream } from "../core/descriptors.js";
@@ -14,6 +14,10 @@ import {
   takeSignal,
 } from "../proc/signals.js";
 import { outcomeWord } from "../proc/outcome.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const ALL = (1n << 29n) - 1n;
 const cleanups: (() => void)[] = [];

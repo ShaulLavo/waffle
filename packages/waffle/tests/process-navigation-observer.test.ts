@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import {
   mkdtempSync,
   mkdirSync,
@@ -17,9 +17,15 @@ import {
   holdAtCheckpoint,
   wireText,
 } from "./fixtures/navigation-wire-child.ts";
+import { CAPTURE_PHASES, CAPTURE_PHASE_MS } from "./process-navigation-observer.ts";
+import { testCap, SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const fixture = fileURLToPath(new URL("./fixtures/navigation-wire-child.ts", import.meta.url));
 const source = fileURLToPath(new URL("./process-navigation-observer.ts", import.meta.url));
+const caps = fileURLToPath(new URL("./subprocess-caps.ts", import.meta.url));
 const printedWire = wireText.replace(/\r/g, "\\r").replace(/\n/g, "\\n");
 
 async function readOutput(
@@ -54,11 +60,12 @@ function collect(directory: string): string[] {
 }
 
 /**
- * A hang cap, not a speed check: the observer bounds each of its own phases (5 s startup, 2 s per
- * shutdown step) and fsyncs every snapshot, so a loaded machine legitimately takes many seconds.
+ * A hang cap, not a speed check: the observer bounds each of its own phases with the shared child
+ * limit and fsyncs every snapshot, so a loaded machine legitimately takes many seconds. A controlled
+ * child outlives the observer's longest run of phases, so the observer reports a hang first.
  */
-const childCapMs = 60_000;
-const testCapMs = 90_000;
+const childCapMs = testCap(CAPTURE_PHASES, CAPTURE_PHASE_MS);
+const testCapMs = testCap(1, childCapMs);
 
 async function deadline<T>(operation: Promise<T>): Promise<T> {
   const limit = Promise.withResolvers<never>();
@@ -110,10 +117,13 @@ function writeObserver(scratch: string, breakPreflightSink = false): string {
   const text = readFileSync(source, "utf8");
   expect(text.split(readChunk)).toHaveLength(2);
   expect(text.split('"/usr/bin/tcpdump",')).toHaveLength(2);
+  expect(text.split('"./subprocess-caps.ts"')).toHaveLength(2);
   writeFileSync(
     observer,
     text
       .replace('"/usr/bin/tcpdump",', replacement)
+      // The copy lives in scratch, away from the caps it imports.
+      .replace('"./subprocess-caps.ts"', JSON.stringify(caps))
       .replace(readChunk, checkpoint)
       .replace(
         'this.persist("capture-spawned");',

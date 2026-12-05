@@ -1,7 +1,11 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, test, setDefaultTimeout } from "bun:test";
 import { createWatchTestScope, writeThrough } from "./fixtures/watch-kernel.js";
 import { OVERFLOW, guestWatches, settleWatches } from "./fixtures/watch-vfs.js";
 import type { TestVfs } from "./vfs-test-fs.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const empty = new Uint8Array();
 const scope = createWatchTestScope();

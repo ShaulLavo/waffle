@@ -1,7 +1,11 @@
 import { fileURLToPath } from "node:url";
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import { OWNED_CLEANUP_MS } from "../scripts/owned-command.ts";
 import { SubprocessBudget } from "./owned-subprocess.ts";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 // Each control runs in an owned child process whose limit is only a hang guard; speed is not
 // what it checks. Under stress-ng the slowest runs took 88 s (wasm) and 293 s (buffer, about 16 s

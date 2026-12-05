@@ -1,5 +1,5 @@
 import { serviceAccess } from "./fixtures/gpu/service-access.js";
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test, setDefaultTimeout } from "bun:test";
 import { GPU_LIMITS, GPU_TERMINAL, ServiceCredit } from "../browser/gpu/protocol.ts";
 import { GpuConnection } from "../browser/gpu/scheduler.ts";
 import { RecordRing } from "../browser/gpu/ring.ts";
@@ -17,6 +17,10 @@ import {
   send,
   workerRequest,
 } from "./fixtures/gpu/core-fixture.ts";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 function write(ring: RecordRing, bytes: Uint8Array): void {
   const acquired = ring.tryAcquireWriter();

@@ -1,9 +1,13 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, test, setDefaultTimeout } from "bun:test";
 import { notificationParker } from "./fixtures/notification-park.js";
 import {
   createNotificationBridge,
   type NotificationBridge,
 } from "../browser/notification-relay.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const relayUrl = new URL("../browser/notification-worker.ts", import.meta.url).href;
 

@@ -1,9 +1,13 @@
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import { EventEmitter } from "node:events";
 import { FrameworkQueue } from "../../testing/page-runner/framework-queue.js";
 import { HostConsumers } from "../../testing/page-runner/owned-consumers.js";
 import { SafariDriver } from "../../testing/page-runner/safari-driver.js";
 import type { CommandFailure } from "../../testing/page-runner/framework-types.js";
+import { SUBPROCESS_TEST_MS } from "../subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 function observedThenable(read: () => unknown): object {
   return new Proxy({}, { get: (_target, key) => (key === "then" ? read() : undefined) });

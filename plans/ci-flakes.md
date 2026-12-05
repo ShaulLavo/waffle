@@ -608,3 +608,42 @@ at MessagePort delivery to a freshly started owner Worker; CLAIMED points inside
 `serveSpawn`; a dead owner points at the Worker itself. A lane that went DONE never trips the
 watchdog: if the client missed its wake, the stall reporter fires instead, with the test file
 in flight and its main thread in a futex wait.
+
+## Load timeouts left after the subprocess-cap audit
+
+Status: Approved follow-up.
+
+Every `tests/` file that starts a subprocess or Worker now sets `setDefaultTimeout(SUBPROCESS_TEST_MS)`, and `check:test-timeouts` requires a cap above Bun's 5 s default on each test that starts one. Package suite runs under heavy CPU load (load average near 210) showed failures this does not cover:
+
+- **Heavy in-process work on Bun's 5 s default.** These files start no children: `worker-memory-bootstrap`, `vite-plugin` (Vite's in-process build), `page-runner/framework-reporting` and `shared-reservation-coverage`. The last one also overran its own 60 s cap while it parsed the whole source tree. Decide per file whether a shared in-process cap fits, or whether the work should shrink.
+- **Fixed internal deadlines.** These runs failed on a deadline inside the test or its fixture, not on Bun's default:
+  - `runtime-budget-ownership`: 20 s child limits.
+  - `browser-runner-lifecycle`: profile removal and a SIGINT exit.
+  - `test-stall-reporter`: SIGTERM and stall runs.
+  - `program-build-tools`: the packed build tools in three runtimes, about 230 s.
+  - `browser-controls-discovery`, `network-relay-runner` and `network-failure`.
+
+  Each needs the same treatment `process-navigation-observer` got: a deadline that bounds a hang moves to the shared child limit, and a deadline under test stays.
+- **What the check cannot see.** `check:test-timeouts` follows starts through the test helpers under `tests/`, `testing/`, `scripts/` and `tooling/`, but not Workers that runtime source (`browser/`, `proc/`, …) starts on a test's behalf, or helpers reached through a dynamic `import()`. It also covers `tests/` only, not the `scripts/` and `tooling/` tests that `quality` runs.
+
+## Browser supervisor `/dev/shm` scratch after SIGKILL
+
+Status: Idea.
+
+`scripts/browser-supervisor.ts` makes a `wb-XXXXXX` directory under `/dev/shm`, passes it to the suite as `WAFFLE_BROWSER_SHM_ROOT`, and removes it when the suite's process tree is gone. A supervisor killed with SIGKILL (by the deadline of the command that started it, or by the OOM killer) never reaches that cleanup, so its directory stays. The leaked directories are empty once the suite exits, so they cost a directory entry each, not memory.
+
+A reclaim on supervisor start was tried and withdrawn. It removed an orphan whose creator (named by pid and start time) was gone and that no process had received in its environment. It could not prove that a directory was unused:
+
+- With `/proc` mounted `hidepid=2`, a live suite of the same user is missing from the process list. The next supervisor removed a non-dumpable live suite's directory and its contents. Repeating the scan does not help: an incomplete list stays incomplete.
+- A non-dumpable process's environment cannot be read (EACCES). Treating every such newer process as a possible holder is safe but depends on the process list being complete.
+- Without `/proc`, reading the PID namespace threw instead of skipping reclaim.
+- Inside a PID namespace, creators outside it look dead.
+- The macOS entry point does not run the Linux supervisor.
+
+Any future cleanup has to prove a directory is unused, for example a lock the suite tree holds open for as long as it lives (`flock` on a file inside the directory, inherited by the suite), or a directory created inside the scratch of the command that starts the supervisor, so the cleanup that follows a SIGKILL removes it too.
+
+## Playwright temporary directories after a real Chromium run
+
+Status: Approved. Fix in its own PR after the subprocess-cap audit.
+
+`tests/browser-command-real.test.ts`'s real Chromium cleanup cases pass, but with a short shared `TMPDIR` they leave Playwright profile and artifact directories behind. The same run on the merge base leaves them too, so this predates the audit. Find which process creates them outside the supervised scratch, make the supervisor's scratch the `TMPDIR` for it, and add an assertion that the shared `TMPDIR` is unchanged after the run.

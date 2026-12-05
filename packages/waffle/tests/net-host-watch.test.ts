@@ -1,10 +1,14 @@
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import { NetHost } from "../browser/net/host.js";
 import { RingWriter, createRing } from "../browser/net/ring.js";
 import { Kind } from "../browser/net/protocol.js";
 import type { NotificationWaitSet } from "../browser/notification-wait.js";
 import type { GuestWatchReadiness } from "../core/guest-watch.js";
 import { guestWatches, longQueue } from "./fixtures/watch-vfs.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 /** A single-thread stand-in for the armed set: one sequence word plus the filesystem counter. */
 function waitSet(cells: Int32Array, onWait: (count: number, deadline: number) => void = () => {}) {

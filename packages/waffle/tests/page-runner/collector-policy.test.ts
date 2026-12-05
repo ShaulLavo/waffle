@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import {
   Collector,
   type CollectorPolicy,
@@ -8,6 +8,10 @@ import { commandAdapter, commands } from "./command-suites.js";
 import { storageAdapter } from "../../testing/page-runner/storage-host.js";
 import { storagePolicy } from "../../testing/page-runner/storage-policy.js";
 import { resultByteLimit, type Body } from "../../testing/page-runner/protocol.js";
+import { SUBPROCESS_TEST_MS } from "../subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 function fixture(policy = commandAdapter("guest-watch").policy, role: Group["role"] = "case") {
   let now = 0,

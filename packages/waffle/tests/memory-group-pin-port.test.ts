@@ -1,6 +1,10 @@
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import { GroupOp, PAGE_BYTES } from "../group/protocol.js";
 import { MemoryGroups } from "../group/state.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 function worker() {
   const worker = new Worker(new URL("./fixtures/memory-group-abi-worker.ts", import.meta.url).href);

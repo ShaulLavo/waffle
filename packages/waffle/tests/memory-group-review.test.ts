@@ -1,7 +1,7 @@
 import { groupLinkProgram } from "./fixtures/group-link-program.js";
 import { pieCore } from "./fixtures/memory-group-pie.js";
 import { testReservations } from "./fixtures/shared-memory-platform.js";
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import { createGroupMember } from "../group/member.js";
 import { GroupOp, PAGE_BYTES, MEMBER_CELL_WORDS } from "../group/protocol.js";
 import { MemoryGroups } from "../group/state.js";
@@ -13,6 +13,10 @@ import { ProcessTable } from "../proc/table.js";
 import { ExecutableRegistry } from "../proc/registry.js";
 import { createWorkerProcessTransport } from "../proc/worker-client.js";
 import { createTestVfsIdentity as createFilesystemIdentity } from "./vfs-test-fs.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 // Regressions for the PR207 review: budget bypass, wake-one starvation, failed output spans
 // and settled root leases. The probes follow the reviewer's retained cases.

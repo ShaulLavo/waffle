@@ -1,5 +1,5 @@
 import { storagePolicy } from "../../testing/page-runner/storage-policy.js";
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import {
   associateListener,
   nativeCapabilities,
@@ -10,6 +10,10 @@ import {
 import { parseSession } from "../../testing/page-runner/driver.js";
 import { Collector } from "../../testing/page-runner/collector.js";
 import { probeDocument } from "../../testing/page-runner/suite-host.js";
+import { SUBPROCESS_TEST_MS } from "../subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 const udid = "10128D70-92A7-4626-9CE5-1537CF27BE84";
 const capabilities = {
   browserName: "Safari",

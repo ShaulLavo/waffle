@@ -1,5 +1,5 @@
 import { testReservations } from "./fixtures/shared-memory-platform.js";
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import {
   bootstrap,
   type RuntimeWorkerMessage,
@@ -28,6 +28,10 @@ import {
 import { readOutcome } from "../proc/outcome.js";
 import { failFirstWorkerImport } from "./first-worker-import.js";
 import { inProcessOwner, spawnableFilesystem } from "./owner-page-helpers.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const expectedFailure = { kind: "start-failed", code: 5, error: "EIO", status: null } as const;
 type Shape = "valid" | "missing-start" | "invalid-start" | "missing-memory" | "invalid-memory";

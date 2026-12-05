@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, test, setDefaultTimeout } from "bun:test";
 import { DescriptorTable } from "../core/descriptors";
 import { TestVfs, createTestVfsIdentity as createFilesystemIdentity } from "./vfs-test-fs.js";
 import { BrowserProcessBroker, type ProcessFilesystem } from "../browser/process-broker";
@@ -35,6 +35,10 @@ import { reserveOwnerChild } from "./owner-harness.js";
 import { spawnableFilesystem } from "./owner-page-helpers.js";
 import type { ProcessOwnerHost } from "../browser/process-broker/process-owner.js";
 import type { VfsIdentity } from "../vfs/runtime-bridge.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const spawnRequest = (job = 0, overrides: Partial<SpawnRequest> = {}): SpawnRequest => ({
   executable: "fixture",

@@ -1,10 +1,14 @@
 import { standaloneRuntimeProcess } from "./fixtures/standalone-runtime-process.js";
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, test, setDefaultTimeout } from "bun:test";
 import {
   createProcessIdentity,
   snapshotHostIdentity,
   type RuntimeProcessIdentity,
 } from "../browser/process-context.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 test("host identity is explicit and snapshotted without Unix defaults", () => {
   expect(snapshotHostIdentity(undefined)).toBeNull();

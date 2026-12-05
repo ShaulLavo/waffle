@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import { createTestVfsConnection } from "./vfs-test-fs.js";
 import { CompletionOwner } from "../browser/gpu/completions.js";
 import { RecordRing } from "../browser/gpu/ring.js";
@@ -12,6 +12,10 @@ import type {
   CleanupMetrics,
 } from "./fixtures/gpu/bootstrap-cleanup-worker.js";
 import { serviceAccess } from "./fixtures/gpu/service-access.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 function release(barrier: Int32Array, index: number) {
   Atomics.store(barrier, index, 1);

@@ -1,6 +1,10 @@
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import { resolve } from "node:path";
 import { build } from "vite";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 // Vite copies a file named by a bare `new URL("<path>", import.meta.url)` into the build verbatim,
 // or inlines it as a data URL in library mode. Only `new Worker(new URL(...), {...})` becomes a

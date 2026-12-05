@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import { Worker } from "node:worker_threads";
 import { guardedStream } from "../browser/guarded-stream.js";
 import { PipeController } from "../proc/pipes.js";
@@ -7,6 +7,10 @@ import { ProcessSupervisor } from "../proc/supervisor.js";
 import { createWorkerPipeCodec } from "../proc/worker-pipes.js";
 import { fixtureSpawnRequest } from "./fixtures/spawn-request.js";
 import { nonblockGuest } from "./fixtures/wasi-nonblock.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 function inheritedResult(worker: Worker): Promise<unknown> {
   return new Promise((resolve, reject) => {

@@ -1,13 +1,17 @@
 import { createWorkerProcessTransport, workerProcessState } from "../proc/worker-client.js";
 import { reserveDirectoryProcess } from "../proc/directory.js";
 import { controlLoad } from "../proc/control.js";
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import { ProcessABI } from "../proc/abi.js";
 import { ProcessSupervisor } from "../proc/supervisor.js";
 import { ExecutableRegistry } from "../proc/registry.js";
 import { DescriptorTable } from "../core/descriptors.js";
 import { TestVfs as MemFS } from "./vfs-test-fs.js";
 import type { SpawnRequest } from "../proc/types.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const request = (job = 0): SpawnRequest => ({
   executable: "controlled",

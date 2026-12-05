@@ -1,5 +1,5 @@
 import { captureNativeReturn } from "../proc/observation.ts";
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import { DescriptorTable } from "../core/descriptors.js";
 import { Wasi } from "../core/wasi.js";
 import { TestVfs as MemFS } from "./vfs-test-fs.js";
@@ -8,6 +8,10 @@ import type { ProcessService } from "../proc/abi.js";
 import type { ProcessContext } from "../proc/types.js";
 import { createOwnerCommits } from "./owner-harness.js";
 import { isolatedProcess } from "./fixtures/isolated-process.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const isolated = await isolatedProcess();
 const Atomics = isolated.atomics;

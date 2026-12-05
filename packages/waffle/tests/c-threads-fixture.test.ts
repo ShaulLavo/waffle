@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import { fileURLToPath } from "node:url";
 import {
   existsSync,
@@ -21,6 +21,10 @@ import {
 } from "../scripts/build-c-thread-fixture.ts";
 import { inspectCThreadFixture } from "./c-threads-fixture-inspect.ts";
 import { SubprocessBudget } from "./owned-subprocess.ts";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const scratchRoot =
   process.env.C_THREADS_SCRATCH_ROOT || (existsSync("/work/tmp") ? "/work/tmp" : tmpdir());

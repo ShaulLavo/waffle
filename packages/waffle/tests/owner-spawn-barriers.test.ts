@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, test, setDefaultTimeout } from "bun:test";
 import { DescriptorTable } from "../core/descriptors.js";
 import { controlStore } from "../proc/control.js";
 import { directoryAdmissionVersion, directorySlots } from "../proc/directory.js";
@@ -23,6 +23,10 @@ import {
 } from "../proc/worker-client.js";
 import { WorkerPipeHost } from "../proc/worker-pipes.js";
 import { createOwnerHarness } from "./owner-harness.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const module = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
 const WRITE = 1n << 6n;

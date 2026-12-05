@@ -1,4 +1,4 @@
-import { expect, spyOn, test } from "bun:test";
+import { expect, spyOn, test, setDefaultTimeout } from "bun:test";
 import { FencedCommandReader } from "../browser/gpu/command-reader.js";
 import { ConnectionAccess } from "../browser/gpu/access.js";
 import { CompletionOwner } from "../browser/gpu/completions.js";
@@ -9,6 +9,10 @@ import { LogicalReader } from "../browser/gpu/transport.js";
 import { GPU_TERMINAL, ServiceCredit } from "../browser/gpu/protocol.js";
 import { serviceAccess } from "./fixtures/gpu/service-access.js";
 import { ring, words } from "./fixtures/gpu/core-fixture.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 for (const reason of Object.values(GPU_TERMINAL))
   test(`retired logical reader retains observed terminal ${reason} without querying old transport`, () => {

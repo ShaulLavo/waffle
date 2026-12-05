@@ -9,6 +9,7 @@ import {
 } from "node:fs";
 import { isAbsolute, join, relative, sep } from "node:path";
 import type { Browser, BrowserContext, Frame, Page, Request as BrowserRequest } from "playwright";
+import { CHILD_LIMIT_MS } from "./subprocess-caps.ts";
 
 type NavigationIdentity = {
   engine: string;
@@ -60,6 +61,15 @@ function diagnosticLog(label: string, value: unknown): void {
 function navigationId(value: string | null | undefined): string | null {
   return value && /^page-[0-9]+-target$/.test(value) ? value : null;
 }
+
+/**
+ * Every phase the observer bounds waits on its capture child or that child's pipes: startup, wire
+ * preflight, each shutdown step. A loaded machine can delay any of them for seconds, so each gets
+ * the shared child limit, which only catches hangs.
+ */
+export const CAPTURE_PHASE_MS = CHILD_LIMIT_MS;
+/** The longest run of bounded phases: startup, preflight, SIGINT and SIGKILL exits, and readers. */
+export const CAPTURE_PHASES = 7;
 
 async function bounded<T>(operation: Promise<T>, milliseconds: number, phase: string): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -215,7 +225,7 @@ class NavigationCapture {
     this.persist("capture-spawned");
     this.ownReader(this.child.stdout, "stdout");
     this.ownReader(this.child.stderr, "stderr");
-    await bounded(this.readiness.promise, 5000, "startup");
+    await bounded(this.readiness.promise, CAPTURE_PHASE_MS, "startup");
     if (this.stopping || this.child.exitCode !== null)
       throw new Error("Navigation capture stopped before browser launch");
   }
@@ -305,7 +315,7 @@ class NavigationCapture {
   async waitFor(
     check: (state: ReturnType<NavigationCapture["snapshot"]>) => boolean,
   ): Promise<void> {
-    await bounded(this.until(check), 5000, "wire preflight");
+    await bounded(this.until(check), CAPTURE_PHASE_MS, "wire preflight");
     this.assertReady();
   }
 
@@ -353,19 +363,19 @@ class NavigationCapture {
 
   private async waitForExit(child: Bun.Subprocess<"ignore", "pipe", "pipe">): Promise<void> {
     try {
-      const status = await bounded(child.exited, 2000, "SIGINT exit");
+      const status = await bounded(child.exited, CAPTURE_PHASE_MS, "SIGINT exit");
       if (status !== 0) this.failure("exit", new Error(`Capture exit status ${status}`));
     } catch (error) {
       this.failure("SIGINT shutdown", error);
       observe(() => child.kill("SIGKILL"));
-      await bounded(child.exited, 2000, "SIGKILL exit");
+      await bounded(child.exited, CAPTURE_PHASE_MS, "SIGKILL exit");
     }
   }
 
   private async joinReaders(): Promise<void> {
     const completions = Promise.all(this.readers.map(({ completion }) => completion));
     try {
-      await bounded(completions, 2000, "output readers");
+      await bounded(completions, CAPTURE_PHASE_MS, "output readers");
     } catch (error) {
       this.failure("output shutdown", error);
       await this.cancelReaders();
@@ -377,7 +387,11 @@ class NavigationCapture {
   private async cancelReaders(): Promise<void> {
     try {
       const cancellations = this.readers.map(({ reader }) => reader.cancel());
-      const results = await bounded(Promise.allSettled(cancellations), 2000, "reader cancellation");
+      const results = await bounded(
+        Promise.allSettled(cancellations),
+        CAPTURE_PHASE_MS,
+        "reader cancellation",
+      );
       const rejected = results.filter((result) => result.status === "rejected");
       for (const result of rejected) this.failure("cancellation", result.reason);
     } catch (error) {
@@ -385,7 +399,7 @@ class NavigationCapture {
     }
     await bounded(
       Promise.all(this.readers.map(({ completion }) => completion)),
-      2000,
+      CAPTURE_PHASE_MS,
       "cancelled readers",
     );
   }

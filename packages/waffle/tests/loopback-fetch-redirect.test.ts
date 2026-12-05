@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import {
   body,
   decode,
@@ -9,6 +9,10 @@ import {
   type Peer,
   response,
 } from "./loopback-fetch-fixture.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 /** The error record the guest reads for a failed fetch handle. */
 async function guestError(client: Peer, id: number): Promise<unknown> {

@@ -1,4 +1,4 @@
-import { afterAll, describe, expect, test } from "bun:test";
+import { afterAll, describe, expect, test, setDefaultTimeout } from "bun:test";
 import {
   cpSync,
   mkdirSync,
@@ -13,6 +13,10 @@ import { dirname, join, resolve } from "node:path";
 import { GPU_ASYNC_FIXTURE_WASM, verifiedGpuAsyncFixture } from "../tooling/build-gpu-fixture.js";
 import { AsyncProtocolHost, type AsyncReplyFault } from "./fixtures/gpu/async-host.js";
 import expected from "./fixtures/gpu/async-expected.json";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const root = resolve(import.meta.dir, "..");
 const scratch = mkdtempSync(join(process.env.GPU_SCRATCH_ROOT ?? tmpdir(), "waffle-g2-c-"));

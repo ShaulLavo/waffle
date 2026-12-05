@@ -1,7 +1,11 @@
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import * as production from "../proc/pipes.js";
 import { PipeRealm } from "./fixtures/pipe-interleave.ts";
 import { workerMessage } from "./fixtures/worker-message.ts";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 // Registry cells are reused once their last hold drops. These tests pin down the one rule that
 // makes reuse safe: nothing that can still act on a cell (a paused operation, a retained

@@ -1,5 +1,5 @@
 import { FixtureProtocolHost, type ReplyFault } from "./gpu-fixture-host.js";
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, test, setDefaultTimeout } from "bun:test";
 import {
   chmodSync,
   cpSync,
@@ -23,6 +23,10 @@ import { gpuStream } from "../browser/gpu/generated/tables.ts";
 import { encodeGpuCommand } from "../tooling/gpu-stream-layout.ts";
 import expected from "./fixtures/gpu/expected.json";
 import { SubprocessBudget } from "./owned-subprocess.ts";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const packageRoot = resolve(import.meta.dir, "..");
 const scratchRoot = process.env.GPU_SCRATCH_ROOT ?? tmpdir();

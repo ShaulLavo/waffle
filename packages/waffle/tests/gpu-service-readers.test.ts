@@ -1,8 +1,12 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, test, setDefaultTimeout } from "bun:test";
 import { createServiceReaders, attachServiceAccess } from "../browser/display/service-readers.js";
 import { FencedCommandReader } from "../browser/gpu/command-reader.js";
 import { RecordRing } from "../browser/gpu/ring.js";
 import { words } from "./fixtures/gpu/core-fixture.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const cleanup: (() => unknown)[] = [];
 afterEach(async () => {

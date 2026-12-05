@@ -1,5 +1,5 @@
 import { captureNativeReturn } from "../proc/observation.ts";
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import { Worker } from "node:worker_threads";
 import { DescriptorTable, type Stream } from "../core/descriptors.js";
 import { TestVfs as MemFS } from "./vfs-test-fs.js";
@@ -30,6 +30,10 @@ import {
   type TerminalResult,
   type TerminalTurn,
 } from "../browser/runtime-terminals.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 function must<T>(result: TerminalResult<T>): T {
   if (result.kind === "error") throw new Error(result.code);

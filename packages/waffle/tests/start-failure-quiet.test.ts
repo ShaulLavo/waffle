@@ -1,5 +1,9 @@
-import { test } from "bun:test";
+import { test, setDefaultTimeout } from "bun:test";
 import { browserQuietStartFailure, hostRootStartFailure } from "./start-failure-quiet-browser.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const worker = new URL("./fixtures/start-failure-quiet-worker.ts", import.meta.url).href;
 for (const sink of ["pipe", "terminal"] as const) {

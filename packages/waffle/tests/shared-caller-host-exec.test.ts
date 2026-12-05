@@ -1,6 +1,10 @@
 import { fileURLToPath } from "node:url";
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import { sharedCallerExec, type SharedExecMode } from "./fixtures/shared-caller-exec.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 for (const mode of ["forbidden", "throw", "reject"])
   test(`public host ${mode} failure retains its own accepted local consumer`, async () => {

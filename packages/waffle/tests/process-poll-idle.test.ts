@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import { once } from "node:events";
 import { Worker } from "node:worker_threads";
 import { controlLoad } from "../proc/control.js";
@@ -17,6 +17,10 @@ import {
   type WorkerProcessTransport,
 } from "../proc/worker-client.js";
 import { createOwnerCommits, createOwnerHarness, type OwnerHarness } from "./owner-harness.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const ALL = (1n << 29n) - 1n;
 const INPUT = 256;

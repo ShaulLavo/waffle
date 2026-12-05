@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, test, setDefaultTimeout } from "bun:test";
 import { SharedFilesystem } from "../browser/shared-fs.js";
 import { DiskfsDriver } from "../vfs/diskfs/engine.js";
 import { FaultingMemoryDisk } from "../vfs/diskfs/disk.js";
@@ -16,6 +16,10 @@ import { LaneSupervisor, VfsGuestClient, VfsKernelDispatcher } from "../vfs/tran
 import { LANE_PAYLOAD_BYTES } from "../vfs/transport/lane-layout.js";
 import type { CallerContext } from "../vfs/types.js";
 import { atomicHost } from "./fixtures/wasi-atomic-host";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const cleanups: (() => unknown)[] = [];
 afterEach(async () => {

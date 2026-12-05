@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test, setDefaultTimeout } from "bun:test";
 import { resolve } from "node:path";
 import { runInNewContext } from "node:vm";
 import { Int32Array as UnlistedView } from "./fixtures/intrinsics.ts";
@@ -10,6 +10,10 @@ import {
   payloadExceptions,
   scanAuthorityProject,
 } from "../tooling/private-authority.ts";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const root = resolve(import.meta.dir, "..");
 const fixture = "tests/fixtures/private-authority-cases.ts";

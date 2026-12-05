@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, test, setDefaultTimeout } from "bun:test";
 import { openInode } from "../core/fd-reopen.js";
 import { DescriptorTable } from "../core/descriptors.js";
 import { type FileStat, type FileSystem } from "../core/filesystem.js";
@@ -7,6 +7,10 @@ import { Wasi } from "../core/wasi.js";
 import { TestVfs as MemFS } from "./vfs-test-fs.js";
 import { withStrictDecoder } from "./fixtures/buffer-boundaries.js";
 import { countingFs, createPathOpenHost } from "./fixtures/wasi-path-open-host.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const O_CREAT = 1;
 const O_DIRECTORY = 2;

@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve, relative } from "node:path";
@@ -6,7 +6,10 @@ import { pathToFileURL } from "node:url";
 import { spawnSync } from "node:child_process";
 import { runExecIntegration, type ExecIntegrationMode } from "./fixtures/exec-integration.js";
 import { installExecNodeWorkers } from "./fixtures/exec-node-host.js";
-import { CHILD_LIMIT_MS, testCap } from "./subprocess-caps.ts";
+import { CHILD_LIMIT_MS, testCap, SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const modes: ExecIntegrationMode[] = [
   "replace",

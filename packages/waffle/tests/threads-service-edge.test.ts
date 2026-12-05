@@ -1,5 +1,9 @@
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import { serviceFixture } from "./threads-service-fixture.ts";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 function nextTurn(): Promise<"pending"> {
   return new Promise((resolve) => setImmediate(() => resolve("pending")));

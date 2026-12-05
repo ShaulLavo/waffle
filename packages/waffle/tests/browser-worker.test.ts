@@ -3,7 +3,7 @@ import { captureNativeReturn } from "../proc/observation.js";
 import { standaloneRuntimeProcess } from "./fixtures/standalone-runtime-process.js";
 import { controlLoad, controlStore } from "../proc/control.js";
 import { compileInterruptible } from "../interrupt/loader.js";
-import { afterEach, expect, spyOn, test } from "bun:test";
+import { afterEach, expect, spyOn, test, setDefaultTimeout } from "bun:test";
 import {
   bootstrap,
   RuntimeWorkerSignal,
@@ -31,6 +31,10 @@ import {
 import { preview1CommandModule as module } from "./fixtures/preview1-command.js";
 import type { ProcessOwnerChannel } from "../browser/process-broker/process-owner.js";
 import { createOwnerCommits, reserveOwnerChild, type OwnerHarness } from "./owner-harness.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const owners: OwnerHarness[] = [];
 afterEach(() => {

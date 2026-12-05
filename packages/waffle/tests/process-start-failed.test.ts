@@ -1,23 +1,20 @@
 import { standaloneRuntimeProcess } from "./fixtures/standalone-runtime-process.js";
 import { readOutcome, claimOutcome, outcomeWord, serializeOutcome } from "../proc/outcome.js";
-import { afterEach, expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import { ProcessABI } from "../proc/abi.js";
 import { ExecutableRegistry } from "../proc/registry.js";
 import { ProcessSupervisor } from "../proc/supervisor.js";
 
-import { TestVfs, createTestVfsPair } from "./vfs-test-fs.js";
+import { createTestVfsPair } from "./vfs-test-fs.js";
 import { normalize } from "../core/path.js";
 import { ProcessError } from "../proc/types.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+import { closedAfterEachTest } from "./fixtures/test-filesystems.ts";
 
-const filesystems: TestVfs[] = [];
-afterEach(() => {
-  for (const fs of filesystems.splice(0)) fs.close();
-});
-function testFilesystem(): TestVfs {
-  const fs = new TestVfs();
-  filesystems.push(fs);
-  return fs;
-}
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
+
+const testFilesystem = closedAfterEachTest();
 
 const module = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]));
 const failures = [

@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
@@ -9,6 +9,10 @@ import {
   type TraceCheckpoint,
   type TraceSettlement,
 } from "../../testing/page-runner/framework.js";
+import { SUBPROCESS_TEST_MS } from "../subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 test("an armed but unadmitted public host never waits for a hypothetical producer or restarts cleanup accounting", async () => {
   const priorRoot = process.env.STORAGE_SCRATCH_ROOT;

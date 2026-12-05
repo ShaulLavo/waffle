@@ -1,4 +1,4 @@
-import { expect, spyOn, test } from "bun:test";
+import { expect, spyOn, test, setDefaultTimeout } from "bun:test";
 import { bootstrap, RuntimeWorkerSignal } from "../browser/worker.js";
 import { DescriptorTable } from "../core/descriptors.js";
 import { WasiExit } from "../core/index.js";
@@ -17,6 +17,10 @@ import {
 import { standaloneRuntimeProcess } from "./fixtures/standalone-runtime-process.js";
 import { preview1CommandModule as module } from "./fixtures/preview1-command.js";
 import { reserveOwnerChild } from "./owner-harness.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 function childFixture() {
   const descriptors = new DescriptorTable();

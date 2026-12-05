@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test, setDefaultTimeout } from "bun:test";
 import { createRuntime, type Runtime } from "../index.js";
 import { DescriptorTable, type Stream } from "../core/descriptors.js";
 import {
@@ -23,6 +23,10 @@ import {
   type WorkerProcessMessage,
 } from "../proc/worker-client.js";
 import { wasiWrite, writePattern } from "./fixtures/wasi-write.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 // The Shell #168 case: one 400000-byte write into Shell's 262144-byte terminal ring.
 const SIZE = 400000;

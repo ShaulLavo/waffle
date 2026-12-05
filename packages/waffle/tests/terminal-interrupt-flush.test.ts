@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import { once } from "node:events";
 import { Worker } from "node:worker_threads";
 import {
@@ -27,6 +27,10 @@ import type {
   TerminalModeRequest,
   TerminalModeWorkerData,
 } from "./fixtures/terminal-mode-worker.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 function must<T>(result: TerminalResult<T>): T {
   if (result.kind === "error") throw Error(result.code);

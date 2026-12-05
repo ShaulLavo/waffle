@@ -1,9 +1,13 @@
 // Generic networking regressions moved with the transport, HTTP framing and handle services.
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import { ResponseParser, type ResponseHead, serializeRequest } from "../browser/net/http1";
 import { MAX_RECORD } from "../browser/net/protocol";
 import { CAPACITY, RingReader, RingWriter, createRing } from "../browser/net/ring";
 import { TestVfs as MemFS } from "./vfs-test-fs.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const encode = (s: string) => new TextEncoder().encode(s);
 const decode = (b: Uint8Array) => new TextDecoder().decode(b);

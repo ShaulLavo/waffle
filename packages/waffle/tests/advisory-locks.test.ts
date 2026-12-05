@@ -1,6 +1,6 @@
 import { closeProcess } from "./fixtures/dispatcher-probes.js";
 import { mountDefaultEphemeral } from "./fixtures/ephemeral-mounts.js";
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test, setDefaultTimeout } from "bun:test";
 import { SharedFilesystem } from "../browser/shared-fs.js";
 import { Wasi } from "../core/index.js";
 import {
@@ -28,6 +28,10 @@ import { VfsRuntimeClient, type VfsConnection, type VfsIdentity } from "../vfs/r
 import { LaneSupervisor, VfsGuestClient, VfsKernelDispatcher } from "../vfs/transport/index.js";
 import type { CallerContext, LockRequest } from "../vfs/types.js";
 import { guestFunction, guestModule } from "./fixtures/publication-wasm.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 // WASI errno values returned by runtime_fs.fd_flock / fd_lock.
 const EAGAIN = 6;

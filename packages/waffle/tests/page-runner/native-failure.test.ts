@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import { mkdtemp, readdir, rm, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
@@ -15,6 +15,10 @@ import {
 } from "../../testing/page-runner/suite-host.js";
 import { record } from "../../testing/page-runner/protocol.js";
 import type { CommandFailure } from "../../testing/page-runner/framework-types.js";
+import { SUBPROCESS_TEST_MS } from "../subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const udid = "10128D70-92A7-4626-9CE5-1537CF27BE84";
 const secret = "PRIVATE_PAYLOAD_CANARY";

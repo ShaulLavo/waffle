@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, test, setDefaultTimeout } from "bun:test";
 import { createRuntimeNetwork } from "../browser/net/runtime.js";
 import { socketGuest } from "./preview1-socket-support.js";
 import { createRing } from "../browser/net/ring.js";
@@ -17,6 +17,10 @@ import {
 import { TestVfs } from "./vfs-test-fs.js";
 import { createOwnerHarness } from "./owner-harness.js";
 import { OwnerRequestLane } from "../proc/owner/lane.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const cleanups: (() => void | Promise<void>)[] = [];
 afterEach(async () => {

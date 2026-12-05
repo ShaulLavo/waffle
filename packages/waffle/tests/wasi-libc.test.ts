@@ -1,5 +1,5 @@
 import { standaloneRuntimeProcess } from "./fixtures/standalone-runtime-process.js";
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test, setDefaultTimeout } from "bun:test";
 import { join } from "node:path";
 import { Wasi } from "../core/wasi.ts";
 import { RIGHTS_SET_MODE } from "../core/rights.ts";
@@ -18,6 +18,10 @@ import { ProcessSupervisor } from "../proc/supervisor.ts";
 import { ExecutableRegistry } from "../proc/registry.ts";
 import { pipeWriteRights } from "./fixtures/pipe-filestat-guest.ts";
 import { runCommandCwdIntegration } from "./fixtures/command-cwd-integration.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const VFS_BACKEND_KINDS = ["tmpfs", "diskfs"] as const;
 

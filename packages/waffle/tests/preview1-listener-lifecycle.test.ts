@@ -1,8 +1,12 @@
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import { NetHelper, NetNamespace } from "../browser/net/helper.js";
 import { createRuntimeNetwork, type RuntimeNetwork } from "../browser/net/runtime.js";
 import { networkPeer } from "./network-worker-peer.js";
 import { socketGuest, uint, type SocketGuest } from "./preview1-socket-support.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 test("a Preview 1 listener appears in the runtime snapshot until its owner closes", async () => {
   const owner = await createRuntimeNetwork(() => {});

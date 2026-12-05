@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import { createConnection, createServer, type Socket } from "node:net";
 import { NetHelper, NetNamespace, type NetConnect } from "../browser/net/helper.js";
 import { NetConnectError, type NetOutboundStream } from "../browser/net/outbound.js";
@@ -6,6 +6,10 @@ import { NetHost } from "../browser/net/host.js";
 import { CAPACITY, createRing, RingReader, RingWriter } from "../browser/net/ring.js";
 import { Kind, MAX_RECORD } from "../browser/net/protocol.js";
 import { networkPeer } from "./network-worker-peer.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const WINDOW = 1 << 20;
 const EMPTY = new Uint8Array();

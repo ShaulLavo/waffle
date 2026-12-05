@@ -8,7 +8,7 @@ import {
   confirmDirectoryProcess,
   findDirectoryJob,
 } from "../proc/directory.js";
-import { afterEach, expect, spyOn, test } from "bun:test";
+import { afterEach, expect, spyOn, test, setDefaultTimeout } from "bun:test";
 import {
   BrowserProcessBroker,
   type ProcessController,
@@ -53,6 +53,10 @@ import {
 import { PipeEndpoint, PipeErrno, PipePublicationRegistry } from "../proc/pipes.js";
 import { claimBootstrap } from "../core/control/bootstrap-claim.ts";
 import { WorkerPipeHost, type WorkerPipeBroker } from "../proc/worker-pipes.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 function chargedRegistry(
   reservations: RuntimeReservations,

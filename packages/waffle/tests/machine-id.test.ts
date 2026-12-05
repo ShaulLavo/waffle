@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test, setDefaultTimeout } from "bun:test";
 import { Wasi } from "../core/wasi";
 import { MACHINE_ID_FILE_SIZE, MACHINE_ID_INO } from "../core/devices";
 import {
@@ -15,6 +15,10 @@ import type { WorkerDescriptorCodec } from "../proc/worker-client";
 import { VfsRuntimeClient } from "../vfs/runtime-bridge";
 import { guestModule } from "./fixtures/publication-wasm";
 import { TestVfs } from "./vfs-test-fs";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 type WasiCall = (...args: (number | bigint)[]) => number;
 

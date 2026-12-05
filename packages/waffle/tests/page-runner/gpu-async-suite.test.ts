@@ -1,4 +1,4 @@
-import { afterAll, expect, test } from "bun:test";
+import { afterAll, expect, test, setDefaultTimeout } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -9,6 +9,10 @@ import { FakeDriver } from "./fake-driver.js";
 import { checkGpuAsyncResult, driveGpuAsync, gpuAsyncAdapter } from "./gpu-async-suite.js";
 import { gpuAsyncId } from "./gpu-async-request.js";
 import { runGpuAsyncControls } from "./gpu-async-controls-runner.js";
+import { SUBPROCESS_TEST_MS } from "../subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const root = await mkdtemp(join(process.env.GPU_SCRATCH_ROOT ?? tmpdir(), "waffle-ga-unit-"));
 afterAll(() => rm(root, { recursive: true, force: true }));

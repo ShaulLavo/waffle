@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import { createRuntimeNetwork } from "../browser/net/runtime.js";
 import { createPreview1Network } from "../browser/preview1-network.js";
 import { networkPeer } from "./network-worker-peer.js";
@@ -10,6 +10,10 @@ import {
   uint,
   type SocketGuest,
 } from "./preview1-socket-support.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const binding = (port = 32161, host = "127.0.0.1", fd = 3) => ({
   fd,

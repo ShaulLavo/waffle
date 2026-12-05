@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, test, setDefaultTimeout } from "bun:test";
 import wabt from "wabt";
 import { BrowserProcessBroker } from "../browser/process-broker.js";
 import type { OwnerRoots } from "../browser/process-broker/owner-roots.js";
@@ -8,6 +8,10 @@ import { readOutcome } from "../proc/outcome.js";
 import { ProcessErrno, ProcessError } from "../proc/types.js";
 import { createRuntime } from "../runtime.js";
 import { inProcessOwner } from "./owner-page-helpers.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 // The public command path: `runtime.run` adopts a command root, spawns its leader through the
 // process owner, and retires the root once the command settles, whatever the outcome.

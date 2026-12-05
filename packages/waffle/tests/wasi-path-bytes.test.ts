@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import type { FileSystem } from "../core/filesystem.js";
 import {
   RIGHT_FD_FILESTAT_GET,
@@ -8,6 +8,10 @@ import {
 import { Wasi } from "../core/wasi.js";
 import { TestVfs } from "./vfs-test-fs.js";
 import { guestFunction, guestModule } from "./fixtures/publication-wasm.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const ROOT = 3;
 const PATH = 128;

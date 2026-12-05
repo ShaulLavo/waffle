@@ -2,7 +2,7 @@ import { fixtureSpawnRequest as request } from "./fixtures/spawn-request.ts";
 
 import { TestVfs as MemFS } from "./vfs-test-fs.js";
 
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, test, setDefaultTimeout } from "bun:test";
 import {
   DescriptorTable,
   OpenDescription,
@@ -10,6 +10,10 @@ import {
   type Resource,
   type Stream,
 } from "../core/descriptors.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 type ProcessSupervisor = import("../proc/supervisor.js").ProcessSupervisor;
 

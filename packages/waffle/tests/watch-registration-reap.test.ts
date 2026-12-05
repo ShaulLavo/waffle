@@ -1,8 +1,12 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, test, setDefaultTimeout } from "bun:test";
 import { SharedFilesystem } from "../browser/shared-fs.js";
 import { revokeVfsIdentity } from "../vfs/runtime-bridge.js";
 import { createWatchKernel, writeThrough, type WatchKernel } from "./fixtures/watch-kernel.js";
 import type { WatchGuestBatch } from "./fixtures/watch-kernel-guest.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const cleanup: (() => void | Promise<void>)[] = [];
 afterEach(async () => {
@@ -60,7 +64,7 @@ for (const phase of ["resolution", "subscription"] as const) {
     expect(k.subscriptions()).toBe(1);
     await live.call({ op: "close", id: Number(opened.ok && opened.value) });
     expect(k.subscriptions()).toBe(0);
-  }, 5000);
+  });
 }
 
 test("disposing the page filesystem stops a pending page watch", async () => {

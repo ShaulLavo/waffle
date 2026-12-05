@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test, setDefaultTimeout } from "bun:test";
 import { Wasi } from "../core/wasi";
 import { RIGHT_FD_SEEK, RIGHT_FD_TELL } from "../core/rights";
 import { TestVfs } from "./vfs-test-fs.js";
@@ -12,6 +12,10 @@ import { createWorkerProcessTransport, type WorkerProcessMessage } from "../proc
 import { WorkerPipeBroker, WorkerPipeHost } from "../proc/worker-pipes";
 import { createRuntimeTerminalCodec } from "../browser/runtime-terminals";
 import { guestModule } from "./fixtures/publication-wasm";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();

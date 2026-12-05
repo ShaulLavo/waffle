@@ -1,9 +1,13 @@
 import { fileURLToPath } from "node:url";
-import { afterEach, beforeAll, expect, test } from "bun:test";
+import { afterEach, beforeAll, expect, test, setDefaultTimeout } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { runInNewContext } from "node:vm";
 import type { PluginBuilder } from "bun";
 import type * as Provider from "./fixtures/process-lookup.ts";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 type Provider = typeof Provider;
 type Counts = Record<string, number>;

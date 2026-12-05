@@ -1,4 +1,4 @@
-import { afterEach, expect, spyOn, test } from "bun:test";
+import { afterEach, expect, spyOn, test, setDefaultTimeout } from "bun:test";
 import { base, basePackages } from "../../base/src/index.js";
 import { createPythonPackage } from "../../python/src/index.js";
 import { createGitPackage } from "../../git/src/program.js";
@@ -7,6 +7,10 @@ import type { ProgramPackage } from "../programs/index.js";
 import { DescriptorTable } from "../core/descriptors.js";
 import { createProgramShell } from "./fixtures/program-shell.js";
 import { wasiCat } from "./fixtures/wasi-cat.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 let runtime: Runtime | undefined;
 let tables: DescriptorTable[] = [];

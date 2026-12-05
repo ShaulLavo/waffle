@@ -1,10 +1,14 @@
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import {
   installClientWorker,
   ProcessWorker,
   processBrowserCases,
   type ProcessWorkerBootstrapHost,
 } from "./process-recycling-browser.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 test("process browser suite retains process, bootstrap and pipe intrinsic authority regressions", () => {
   const labels = processBrowserCases().filter((label) => label.startsWith("intrinsics:"));

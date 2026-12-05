@@ -1,4 +1,4 @@
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, test, setDefaultTimeout } from "bun:test";
 import { createRuntime, type Runtime } from "../runtime.js";
 import { defineProgramPackage } from "../programs/catalog.js";
 import type { ProgramPackage } from "../programs/index.js";
@@ -10,6 +10,10 @@ import {
 } from "../proc/command.js";
 import { ProcessError } from "../proc/types.js";
 import { commandShell } from "./program-host-command-fixture.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 let runtime: Runtime | undefined;
 let cleanup: Array<() => void | Promise<void>> = [];

@@ -1,7 +1,7 @@
 import { testReservations } from "./fixtures/shared-memory-platform.js";
 import { startFixtureChild } from "./fixtures/browser-process-child.js";
 import { spawnableFilesystem } from "./owner-page-helpers.js";
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import { BrowserProcessBroker } from "../browser/process-broker.js";
 import { DescriptorTable } from "../core/descriptors.js";
 import {
@@ -21,6 +21,10 @@ import {
 import { WorkerPipeHost } from "../proc/worker-pipes.js";
 import { controlLoad } from "../proc/control.js";
 import type { ProcessContext } from "../proc/types.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 // A hang cap only. The worker stays blocked in a host call that SIGKILL does not wake, so the
 // broker waits its bounded 1 s for the guest to unwind before terminate().

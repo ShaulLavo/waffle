@@ -1,6 +1,6 @@
 import { closeProcess, openFdCount } from "./fixtures/dispatcher-probes.js";
 import { mountDefaultEphemeral } from "./fixtures/ephemeral-mounts.js";
-import { describe, expect, test } from "bun:test";
+import { describe, expect, test, setDefaultTimeout } from "bun:test";
 import { DevfsDriver } from "../vfs/devfs.js";
 import { VfsEngine } from "../vfs/engine.js";
 import { Errno, VfsErrnoError, type ErrnoCode } from "../vfs/errno.js";
@@ -30,6 +30,10 @@ import {
   VfsKernelDispatcher,
 } from "../vfs/transport/index.js";
 import type { CallerContext } from "../vfs/types.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();

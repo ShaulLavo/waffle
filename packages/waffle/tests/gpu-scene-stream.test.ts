@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -7,6 +7,10 @@ import { decodeCall, WireReader } from "../browser/gpu/codec.ts";
 import { gpuStream } from "../browser/gpu/generated/tables.ts";
 import { encodeGpuCommand, encodeGpuStruct } from "../tooling/gpu-stream-layout.ts";
 import expected from "./fixtures/gpu/scene-expected.json";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 for (const vector of expected.vectors) {
   test(`independent G1 bytes: ${vector.name}`, () => {

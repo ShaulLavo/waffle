@@ -1,5 +1,9 @@
-import { test } from "bun:test";
+import { test, setDefaultTimeout } from "bun:test";
 import { browserStartupDiagnostic } from "./startup-diagnostic-browser.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 test(
   "real bootstrap startup failure reports once to host after ordered acknowledgement",

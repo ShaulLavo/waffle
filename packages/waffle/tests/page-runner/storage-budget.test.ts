@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import { storageInventory } from "../../testing/page-runner/storage-host.js";
 import { storageWorkerTimeoutMs } from "../../testing/page-runner/storage-worker.js";
 import {
@@ -12,6 +12,10 @@ import {
   storageRunBudget,
   storageSupervisorBudget,
 } from "../../testing/storage-run-budget.js";
+import { SUBPROCESS_TEST_MS } from "../subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 test("storage deadlines cover every selected case and repeat plus setup and cleanup", () => {
   expect(storageCaseDeadlineMs).toBe(

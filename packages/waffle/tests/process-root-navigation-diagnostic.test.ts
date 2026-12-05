@@ -1,5 +1,5 @@
 import { fileURLToPath } from "node:url";
-import { expect, test } from "bun:test";
+import { expect, setDefaultTimeout, test } from "bun:test";
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -33,6 +33,11 @@ import {
   sha256,
 } from "./process-root-navigation-diagnostic.ts";
 import { holdAtCheckpoint, whenStopped } from "./fixtures/navigation-wire-child.ts";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Collector tests start children, and the durable-evidence tests fsync; under IO load either can
+// outlast Bun's 5 s default without hanging.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const receipt = { navigationId: "page-1-target", clientPort: 34567, serverPort: 43037 };
 const request = `GET / HTTP/1.1\r\nx-waffle-navigation-id: ${receipt.navigationId}\r\n\r\n`;
@@ -658,7 +663,7 @@ test("collector forwards capture environment set immediately before spawn", asyn
     delete process.env.ROOT_NAVIGATION_DYNAMIC_CAPTURE;
     rmSync(root, { recursive: true, force: true });
   }
-}, 15000);
+});
 
 test("durable evidence refuses accidental overwrite", () => {
   const root = mkdtempSync(join(process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(), "waffle-root-json-"));
@@ -822,20 +827,13 @@ test("R66 failed and cancel-stalled readers are bounded and release locks", asyn
       },
     },
   ];
-  let settled = false;
-  const operation = finishStreams(
-    Promise.reject(new Error("reader read rejected")),
-    readers,
-    errors,
-  ).then(() => {
-    settled = true;
-  });
-  await Promise.race([operation, Bun.sleep(4500)]);
-  expect(settled).toBe(true);
+  // The second reader's cancel never settles, so finishing at all proves each release is bounded;
+  // without the bound this hangs to the test's cap.
+  await finishStreams(Promise.reject(new Error("reader read rejected")), readers, errors);
   expect(released).toBe(2);
   expect(errors.cleanupErrors.join("\n")).toContain("reader read rejected");
   expect(errors.cleanupErrors.join("\n")).toContain("reader cancel rejected");
-}, 6000);
+});
 
 test("R66 failed journal cannot abort later owned cleanup releases", async () => {
   const state = sampleState();

@@ -1,6 +1,10 @@
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import { createThreadLaneOwner, THREAD_LANE_BYTES } from "../thread/lane.ts";
 import { serviceFixture } from "./threads-service-fixture.ts";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 for (const invalid of ["repeat", "gap", "overlap", "malformed"] as const) {
   test(`owner retires ${invalid} calls without a second dispatch`, async () => {

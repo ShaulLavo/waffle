@@ -1,10 +1,14 @@
-import { describe, expect, spyOn, test } from "bun:test";
+import { describe, expect, spyOn, test, setDefaultTimeout } from "bun:test";
 import { FilesystemError, PROBE_PATH_LIMIT } from "../core/filesystem.js";
 import { RIGHT_PATH_FILESTAT_GET } from "../core/rights.js";
 import { Wasi } from "../core/wasi.js";
 import { TestVfs as MemFS } from "./vfs-test-fs.js";
 import { guestFunction, guestModule } from "./fixtures/publication-wasm.js";
 import { link, runtimeFsGuest } from "./fixtures/runtime-fs-guest.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const VFS_BACKEND_KINDS = ["tmpfs", "diskfs"] as const;
 

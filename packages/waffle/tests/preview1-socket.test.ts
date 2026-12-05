@@ -1,4 +1,4 @@
-import { expect, test } from "bun:test";
+import { expect, test, setDefaultTimeout } from "bun:test";
 import { createConnection, createServer, type Socket } from "node:net";
 import {
   NetConnectError,
@@ -15,6 +15,10 @@ import {
   uint,
   type SocketGuest,
 } from "./preview1-socket-support.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+// Starts subprocesses or Workers that load Waffle's source: see subprocess-caps.ts.
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 async function iovec(guest: SocketGuest, data: Uint8Array, capacity = data.length) {
   await guest.write(0, words(128, capacity));
