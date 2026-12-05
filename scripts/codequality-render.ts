@@ -100,8 +100,8 @@ function matchedFunctions(lines: string[], comparison: Comparison, limit: number
   const entries = comparison.changes.matched.toSorted(compareMatches);
   lines.push(`### Matched functions (${entries.length})`);
   const rows = entries.map(
-    ({ before, after, evidence, withinHunkMatch }) =>
-      `| ${functionName(after)} | ${escapeCell(after.kind)} | ${context(after)} | ${location(before, comparison.sources, "base")} | ${location(after, comparison.sources)} | ${scoreChange(before.cognitive, after.cognitive)} | ${scoreChange(before.cyclomatic, after.cyclomatic)} | ${evidence}${withinHunkMatch ? " (enclosing pair by hunk)" : ""} |`,
+    ({ before, after }) =>
+      `| ${functionName(after)} | ${escapeCell(after.kind)} | ${context(after)} | ${location(before, comparison.sources, "base")} | ${location(after, comparison.sources)} | ${scoreChange(before.cognitive, after.cognitive)} | ${scoreChange(before.cyclomatic, after.cyclomatic)} |`,
   );
   table(
     lines,
@@ -113,7 +113,6 @@ function matchedFunctions(lines: string[], comparison: Comparison, limit: number
       "Current source",
       "Cognitive",
       "Cyclomatic",
-      "Matched by",
     ],
     rows,
     limit,
@@ -153,7 +152,7 @@ function changedFunctions(lines: string[], comparison: Comparison, limit: number
     "",
     "This includes unchanged functions in changed files. cccc supplies start lines, not body ranges; the report does not claim exact changed-body attribution.",
     "",
-    "A pair is a function of the same kind and name under matched parents, declared on a line the diff leaves unchanged or, when both declarations sit in the same changed hunk, the only such function there on each side (never a method or constructor, whose class cccc omits). Ambiguous candidates remain separate; file moves are represented as additions and deletions. Missing counterparts are never scored as zero.",
+    "A pair is a function of the same kind and name under matched parents, declared on a line the diff leaves unchanged. Changed declarations remain separate because cccc omits the class or object that owns a member; ambiguous candidates and functions nested in unmatched ones also remain separate. File moves are represented as additions and deletions. Missing counterparts are never scored as zero.",
     "",
     sources.currentRevision
       ? `Current source: commit \`${sources.currentRevision}\`. Base source: merge base \`${sources.baseRevision}\`.`

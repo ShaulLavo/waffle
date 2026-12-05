@@ -99,27 +99,28 @@ repository hotspots remain a bounded background view.
 
 Matching walks each changed file from the top level down. Functions are compared
 only with functions of the same kind and name under the parent they already
-matched (or at the top level), and each is placed by its declaration line:
+matched (or at the top level). A function declared on a line the Git diff leaves
+unchanged pairs with the function declared on the mapped line
+(`unchanged-declaration-line`). An unchanged line holds the same text, so this
+anchors anonymous callbacks and repeated names such as class constructors and
+overloads. Several on one line pair in source order, only when both sides have the
+same number.
 
-- On a line the Git diff leaves unchanged, it pairs with the function declared on
-  the mapped line (`unchanged-declaration-line`). An unchanged line holds the same
-  text, so this anchors anonymous callbacks and repeated names such as class
-  constructors and overloads. Several on one line pair in source order, only when
-  both sides have the same number.
-- Inside a changed hunk, it pairs only when it and its counterpart are the only
-  function of that kind and name in that hunk on each side (`same-diff-hunk`), as
-  when a signature is edited in place. A function removed in one hunk never pairs
-  with one added in another. Methods, constructors, getters and setters never pair
-  this way, because cccc omits the class, object or impl that owns them.
+A declaration inside a changed hunk is never paired, even with a lone same-named
+function in the same hunk. cccc omits the class, object or impl that owns a member
+and reports class and object fields as plain arrows or functions, so an edited
+signature cannot be told apart from a removal in one class and an addition in the
+next. Such rows carry `changed-declaration`, and their nested functions
+`unmatched-parent`. Other unmatched rows carry `no-counterpart` (nothing of that
+kind and name in the same place on the other side), `ambiguous-name` or
+`anonymous` (unequal counts on one unchanged line), or `no-line-map` (a same-named
+function exists but the file has no line map).
 
-A pair nested inside a `same-diff-hunk` pair is marked "enclosing pair by hunk" in
-the matched table, since its parent's continuity rests on that weaker evidence.
+For the same reason, a member whose declaration line Git keeps unchanged while
+the surrounding class lines are rewritten, moving it to another class, still pairs
+by that line.
 
-Anything else stays unmatched with a reason: `no-counterpart` (nothing of that kind
-and name in the same place on the other side), `ambiguous-name` or `anonymous`
-(several candidates in the same place), `unmatched-parent` (its enclosing function
-has no pair), or `no-line-map` (a same-named function exists but the file has no
-line map). File renames are shown as additions and deletions. Type changes, and files removed from the index
+File renames are shown as additions and deletions. Type changes, and files removed from the index
 but recreated in the working tree, are reported as `replaced` and stay unmatched.
 Extraction and stable symbol identity are not inferred. cccc does not report complete function source ranges, so the
 section includes all functions in a changed file, including functions whose bodies

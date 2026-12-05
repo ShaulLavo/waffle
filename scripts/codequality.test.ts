@@ -532,12 +532,12 @@ test("CLI keeps real additions and removals apart when Git preserves only a decl
       ["scopes.ts", "parent", 1, 1],
     ]);
     expect(rows(changes.baseOnly)).toEqual([
-      ["adjacent.ts", "constructor", 3, "ambiguous-name"],
+      ["adjacent.ts", "constructor", 3, "changed-declaration"],
       ["classes.ts", "constructor", 2, "no-counterpart"],
       ["scopes.ts", "evaluate", 2, "no-counterpart"],
     ]);
     expect(rows(changes.currentOnly)).toEqual([
-      ["adjacent.ts", "constructor", 4, "ambiguous-name"],
+      ["adjacent.ts", "constructor", 4, "changed-declaration"],
       ["classes.ts", "constructor", 8, "no-counterpart"],
       ["scopes.ts", "sibling", 2, "no-counterpart"],
       ["scopes.ts", "evaluate", 3, "unmatched-parent"],

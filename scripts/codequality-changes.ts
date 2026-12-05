@@ -26,15 +26,8 @@ export interface FileChangeSummary {
 export interface FunctionMatch {
   before: FunctionEntry;
   after: FunctionEntry;
-  /**
-   * `unchanged-declaration-line`: same kind and name under matched parents, declared on a line the
-   * diff leaves unchanged. `same-diff-hunk`: both declarations sit in the same changed hunk under
-   * matched parents, and each is the only function of that kind and name there. Members never pair
-   * by hunk because cccc omits the class or impl that owns them.
-   */
-  evidence: "unchanged-declaration-line" | "same-diff-hunk";
-  /** An enclosing pair matched by `same-diff-hunk`, so this pair inherits that weaker evidence. */
-  withinHunkMatch: boolean;
+  /** Same kind and name under matched parents, declared on a line the diff leaves unchanged. */
+  evidence: "unchanged-declaration-line";
 }
 
 export type UnmatchedReason =
@@ -43,6 +36,7 @@ export type UnmatchedReason =
   | "deleted-file"
   | "anonymous"
   | "ambiguous-name"
+  | "changed-declaration"
   | "unmatched-parent"
   | "no-counterpart"
   | "no-line-map";
@@ -203,37 +197,33 @@ function childrenOf(entries: readonly FunctionEntry[]): Children {
   return children;
 }
 
-interface Place {
-  key: string;
-  evidence: FunctionMatch["evidence"];
-}
-
 /**
  * Where a declaration sits relative to the diff: on an unchanged line (keyed by its current line
  * number), or inside a changed hunk.
  */
-/** cccc reports these without their owning class, object or impl, so a hunk cannot vouch for them. */
-const unownedMembers = new Set(["method", "constructor", "getter", "setter"]);
-
-function place(line: number | undefined, hunk: number | undefined): Place {
-  if (line !== undefined) return { key: `line:${line}`, evidence: "unchanged-declaration-line" };
-  return { key: `hunk:${hunk}`, evidence: "same-diff-hunk" };
+function place(line: number | undefined, hunk: number | undefined): string {
+  return line === undefined ? `hunk:${hunk}` : `line:${line}`;
 }
 
 interface Bucket {
   base: FunctionEntry[];
   current: FunctionEntry[];
-  evidence: FunctionMatch["evidence"];
+  changed: boolean;
 }
 
 /**
- * An unchanged line holds the same text, so its functions pair in source order. A changed hunk
- * pairs only a lone function on each side, and never an unowned member.
+ * Why a bucket's functions did not pair. A same-kind, same-name function in the same changed hunk
+ * is reported, not paired: cccc omits the class, object or impl that owns a member, so a changed
+ * declaration cannot be told apart from a removal in one owner and an addition in another.
  */
-function pairs({ base, current, evidence }: Bucket): boolean {
-  if (evidence === "unchanged-declaration-line") return base.length === current.length;
-  if (unownedMembers.has(base[0]?.kind ?? "")) return false;
-  return base.length === 1 && current.length === 1;
+function unmatchedReason(
+  entry: FunctionEntry,
+  others: readonly FunctionEntry[],
+  changed: boolean,
+): UnmatchedReason {
+  if (others.length === 0) return "no-counterpart";
+  if (changed) return "changed-declaration";
+  return isAnonymous(entry.name) ? "anonymous" : "ambiguous-name";
 }
 
 class FileMatcher {
@@ -253,15 +243,11 @@ class FileMatcher {
   }
 
   /** Match siblings under an already-matched pair of parents, then descend into each pair. */
-  matchChildren(
-    baseParent?: FunctionEntry,
-    currentParent?: FunctionEntry,
-    withinHunk = false,
-  ): void {
+  matchChildren(baseParent?: FunctionEntry, currentParent?: FunctionEntry): void {
     const buckets = new Map<string, Bucket>();
-    const bucket = (entry: FunctionEntry, { key, evidence }: Place) => {
+    const bucket = (entry: FunctionEntry, key: string) => {
       const id = JSON.stringify([entry.kind, entry.name, key]);
-      const found = buckets.get(id) ?? { base: [], current: [], evidence };
+      const found = buckets.get(id) ?? { base: [], current: [], changed: key.startsWith("hunk:") };
       buckets.set(id, found);
       return found;
     };
@@ -273,28 +259,24 @@ class FileMatcher {
       const hunk = this.lines.hunk(entry.line, "current");
       bucket(entry, place(hunk === undefined ? entry.line : undefined, hunk)).current.push(entry);
     }
-    for (const found of buckets.values()) this.settle(found, withinHunk);
+    for (const found of buckets.values()) this.settle(found);
   }
 
-  private settle({ base, current, evidence }: Bucket, withinHunk: boolean): void {
-    if (pairs({ base, current, evidence })) {
-      base.forEach((before, index) =>
-        this.pair({ before, after: current[index]!, evidence, withinHunkMatch: withinHunk }),
-      );
+  /** An unchanged line holds the same text, so its functions pair in source order. */
+  private settle({ base, current, changed }: Bucket): void {
+    if (!changed && base.length === current.length) {
+      base.forEach((before, index) => this.pair(before, current[index]!));
       return;
     }
-    const reason = (entry: FunctionEntry, others: readonly FunctionEntry[]): UnmatchedReason => {
-      if (others.length === 0) return "no-counterpart";
-      return isAnonymous(entry.name) ? "anonymous" : "ambiguous-name";
-    };
-    for (const entry of base) this.unmatchedBase(entry, reason(entry, current));
-    for (const entry of current) this.unmatchedCurrent(entry, reason(entry, base));
+    for (const entry of base) this.unmatchedBase(entry, unmatchedReason(entry, current, changed));
+    for (const entry of current) {
+      this.unmatchedCurrent(entry, unmatchedReason(entry, base, changed));
+    }
   }
 
-  private pair(match: FunctionMatch): void {
-    this.matched.push(match);
-    const withinHunk = match.withinHunkMatch || match.evidence === "same-diff-hunk";
-    this.matchChildren(match.before, match.after, withinHunk);
+  private pair(before: FunctionEntry, after: FunctionEntry): void {
+    this.matched.push({ before, after, evidence: "unchanged-declaration-line" });
+    this.matchChildren(before, after);
   }
 
   private unmatchedBase(entry: FunctionEntry, reason: UnmatchedReason): void {
