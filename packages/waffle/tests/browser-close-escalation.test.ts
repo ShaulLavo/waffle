@@ -92,7 +92,7 @@ ${idle};`;
   }
 }
 
-const never = (): Promise<void> => new Promise<void>(() => {});
+const never = <T = void>(): Promise<T> => new Promise<T>(() => {});
 function hungOwner(processes?: BrowserProcessTree): BrowserResourceOwner {
   return { creation: Promise.resolve({ close: never }), processes, stopped: false };
 }
@@ -200,7 +200,7 @@ describe("browser close escalation", () => {
   linuxTest(
     "a listing that never finishes does not hold back the kill",
     async () => {
-      const fake = new FakeBrowser(root, new ListingHook(never as () => Promise<string>));
+      const fake = new FakeBrowser(root, new ListingHook(never<string>));
       try {
         const helper = await fake.ready();
         const owner = hungOwner(fake.tree);
