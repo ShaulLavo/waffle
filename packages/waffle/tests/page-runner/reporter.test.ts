@@ -89,8 +89,7 @@ test("heartbeat is independent of a blocked report and permits only one request 
   }
 });
 
-// Patching the intrinsics would leak into every reporter built meanwhile, so the check runs alone.
-test("report retry and retirement use pre-fixture dependencies while instrumentation remains active", async () => {
+async function intrinsicsFixtureRetires(): Promise<void> {
   const child = Bun.spawn(
     [process.execPath, join(import.meta.dir, "reporter-intrinsics-fixture.ts")],
     {
@@ -105,7 +104,14 @@ test("report retry and retirement use pre-fixture dependencies while instrumenta
     new Response(child.stderr).text(),
   ]);
   expect({ exit, stdout, stderr }).toEqual({ exit: 0, stdout: "retired 3 0\n", stderr: "" });
-});
+}
+// Patching the intrinsics would leak into every reporter built meanwhile, so the check runs alone.
+// The test outlives the child's cap, so the cap reaps a stalled child before Bun abandons the test.
+test(
+  "report retry and retirement use pre-fixture dependencies while instrumentation remains active",
+  intrinsicsFixtureRetires,
+  fixtureCapMs * 2,
+);
 test("ordinary retirement stops on collector cancellation and rejects old boolean commands", async () => {
   for (const command of [{ kind: "cancelled" }, true]) {
     let polls = 0;
@@ -152,41 +158,49 @@ test("heartbeat holds one physical parse after abort and reports one sticky fail
   }
 });
 
-for (const phase of ["fetch", "parse"] as const) {
-  test(`reporter stop joins physical heartbeat ${phase} after cancellation`, async () => {
-    const entered = Promise.withResolvers<void>();
-    const release = Promise.withResolvers<void>();
-    const reporter = reporterFor("run", async () => {
-      if (phase === "fetch") {
-        entered.resolve();
-        await release.promise;
-      }
-      const response = Response.json({ kind: "live", retire: false });
-      if (phase === "fetch") return response;
-      const read = response.text.bind(response);
-      response.text = async () => {
-        entered.resolve();
-        await release.promise;
-        return read();
-      };
-      return response;
-    });
-    reporter.startHeartbeat(1);
-    let stopped = false;
-    try {
-      await entered.promise;
-      reporter.cancelDelivery("CPU cancellation");
-      const stopping = Promise.resolve(reporter.stop()).then(() => {
-        stopped = true;
-      });
-      await Bun.sleep(0);
-      expect(stopped).toBe(false);
-      release.resolve();
-      await stopping;
-      expect(stopped).toBe(true);
-    } finally {
-      release.resolve();
-      await reporter.stop();
-    }
-  });
+type HeartbeatPhase = "fetch" | "parse";
+/** Answers a heartbeat, holding `phase` until `release` settles and signalling `entered` first. */
+async function heldHeartbeat(
+  phase: HeartbeatPhase,
+  entered: PromiseWithResolvers<void>,
+  release: Promise<void>,
+): Promise<Response> {
+  if (phase === "fetch") {
+    entered.resolve();
+    await release;
+    return Response.json({ kind: "live", retire: false });
+  }
+  const response = Response.json({ kind: "live", retire: false });
+  const read = response.text.bind(response);
+  response.text = async () => {
+    entered.resolve();
+    await release;
+    return read();
+  };
+  return response;
 }
+async function stopJoinsHeartbeat(phase: HeartbeatPhase): Promise<void> {
+  const entered = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const reporter = reporterFor("run", () => heldHeartbeat(phase, entered, release.promise));
+  reporter.startHeartbeat(1);
+  let stopped = false;
+  try {
+    await entered.promise;
+    reporter.cancelDelivery("CPU cancellation");
+    const stopping = Promise.resolve(reporter.stop()).then(() => {
+      stopped = true;
+    });
+    await Bun.sleep(0);
+    expect(stopped).toBe(false);
+    release.resolve();
+    await stopping;
+    expect(stopped).toBe(true);
+  } finally {
+    release.resolve();
+    await reporter.stop();
+  }
+}
+for (const phase of ["fetch", "parse"] as const)
+  test(`reporter stop joins physical heartbeat ${phase} after cancellation`, () =>
+    stopJoinsHeartbeat(phase));

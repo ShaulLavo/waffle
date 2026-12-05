@@ -5,7 +5,12 @@ import { join } from "node:path";
 import { FakeDriver } from "./fake-driver.js";
 import { SafariDriver } from "../../testing/page-runner/safari-driver.js";
 import type { Driver } from "../../testing/page-runner/driver.js";
-import { runPageSuite, type SuiteAdapter } from "../../testing/page-runner/suite-host.js";
+import {
+  runPageSuite,
+  runPageSuiteWith,
+  type RunOptions,
+  type SuiteAdapter,
+} from "../../testing/page-runner/suite-host.js";
 
 const adapter: SuiteAdapter<object> = {
   suite: "startup-control",
@@ -33,10 +38,12 @@ for (const safari of [true, false]) {
     };
     const setupDeadline = new AbortController();
     const bounds: number[] = [];
-    const pending = runPageSuite(adapter, () => driver, {
+    const options: RunOptions = {
       scratchRoot: root,
       resultPath: join(root, "result.json"),
       port: "ephemeral",
+    };
+    const pending = runPageSuiteWith(adapter, () => driver, options, {
       timeout(ms) {
         bounds.push(ms);
         return ms === 20_000 ? setupDeadline.signal : AbortSignal.timeout(ms);

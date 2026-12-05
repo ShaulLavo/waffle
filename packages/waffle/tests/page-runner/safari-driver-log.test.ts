@@ -4,7 +4,7 @@ import { fstatSync } from "node:fs";
 import { chmod, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { nativeMain } from "../../testing/page-runner/native.js";
+import { nativeEntry } from "../../testing/page-runner/native.js";
 import { SafariDriver } from "../../testing/page-runner/safari-driver.js";
 import { runPageSuite, type SuiteAdapter } from "../../testing/page-runner/suite-host.js";
 
@@ -91,13 +91,12 @@ function nativeControl(
   scratchRoot: string,
   boundary: ReturnType<typeof launcherBoundary>,
 ): Promise<number> {
-  return nativeMain(adapter, ["--result", resultPath], {
-    scratchRoot,
-    port: "ephemeral",
-    platform: "darwin",
-    udid,
-    host: { launch: boundary.launch },
-  });
+  return nativeEntry(
+    adapter,
+    ["--result", resultPath],
+    { scratchRoot, port: "ephemeral" },
+    { platform: "darwin", udid, safari: { launch: boundary.launch } },
+  );
 }
 
 function launcherOutputSurvives(startDelayMs: number): Promise<void> {

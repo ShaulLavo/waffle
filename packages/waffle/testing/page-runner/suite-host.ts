@@ -299,9 +299,13 @@ export type RunOptions = {
   cleanupTimeoutMs?: number;
   startedAt?: number;
   port?: number | "ephemeral";
-  /** The deadline factory for driver startup and cleanup documents; defaults to `AbortSignal.timeout`. */
-  timeout?: (ms: number) => AbortSignal;
 };
+/** The process facilities the suite host uses. Tests pass stand-ins through `runPageSuiteWith`. */
+export type SuiteHost = {
+  /** The deadline factory for driver startup and cleanup documents. */
+  readonly timeout: (ms: number) => AbortSignal;
+};
+const processSuiteHost: SuiteHost = { timeout: (ms) => AbortSignal.timeout(ms) };
 type FirstCommandFailure = NativeCommandFailure & {
   readonly hostNow: number;
   readonly lastHeartbeatAgeMs: number | null;
@@ -487,15 +491,27 @@ function runConfiguration<R>(adapter: SuiteAdapter<R>, options: RunOptions) {
     (!Number.isFinite(adapter.resultWaitMs) || adapter.resultWaitMs <= 0)
   )
     throw new Error("resultWaitMs must be positive and finite");
-  const timeout = options.timeout ?? ((ms: number) => AbortSignal.timeout(ms));
-  return { started, port, page, timeout };
+  return { started, port, page };
 }
-export async function runPageSuite<R>(
+type DriverFactory = (
+  scratch: string,
+  observeFailure: (facts: NativeCommandFailure) => void,
+) => Driver;
+export function runPageSuite<R>(
   adapter: SuiteAdapter<R>,
-  factory: (scratch: string, observeFailure: (facts: NativeCommandFailure) => void) => Driver,
+  factory: DriverFactory,
   options: RunOptions,
 ): Promise<SuiteResult> {
-  const { started, port, page, timeout } = runConfiguration(adapter, options);
+  return runPageSuiteWith(adapter, factory, options, processSuiteHost);
+}
+/** `runPageSuite` with explicit process facilities. Internal: the package entry exports only `runPageSuite`. */
+export async function runPageSuiteWith<R>(
+  adapter: SuiteAdapter<R>,
+  factory: DriverFactory,
+  options: RunOptions,
+  { timeout }: SuiteHost,
+): Promise<SuiteResult> {
+  const { started, port, page } = runConfiguration(adapter, options);
   const controller = new AbortController();
   let expire = () => {};
   const watchdog = setInterval(() => expire(), 25);
