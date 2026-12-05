@@ -13,8 +13,15 @@ export interface ExtentWriteBatchItem {
   readonly bytes: Uint8Array;
 }
 
-/** Picks the root block from the two superblock slot images; undefined reads no root. */
-export type SelectVolumeRoot = (slot0: Uint8Array, slot1: Uint8Array) => BlockAddress | undefined;
+/**
+ * Picks the root block from the two superblock slot images; undefined reads no root.
+ * `unsupportedFormat` is the snapshot's `VolumeHead.unsupportedFormat`.
+ */
+export type SelectVolumeRoot = (
+  slot0: Uint8Array,
+  slot1: Uint8Array,
+  unsupportedFormat: string | undefined,
+) => BlockAddress | undefined;
 
 /** Both superblock slots and the root block they select, as one consistent snapshot. */
 export interface VolumeHead {
@@ -22,6 +29,22 @@ export interface VolumeHead {
   readonly slot1: Uint8Array;
   /** Present exactly when the selector returned an address. */
   readonly root?: Uint8Array;
+  /**
+   * Why the backend's own storage format, read in the same snapshot, is newer than this build;
+   * absent when it is supported. Diskfs reports it only after the superblock and root pass every
+   * check a version 1 reader can make, so damage is never reported as a newer format.
+   */
+  readonly unsupportedFormat?: string;
+}
+
+/**
+ * `claimOwnership` found the backend's own format changed since diskfs last read the volume head,
+ * so the volume it would claim was never validated. Diskfs validates and claims again once.
+ */
+export class VolumeChangedError extends VfsErrnoError {
+  constructor(message: string) {
+    super(Errno.ESTALE, message);
+  }
 }
 
 /**
@@ -37,7 +60,9 @@ export interface ExtentDisk {
    * Fence out every earlier owner before this one writes. Diskfs calls it once the superblock and
    * root record validate, so those refusals change nothing, then reloads the volume under the
    * fence; allocator setup and crash recovery run after it, so their refusals follow the fence.
-   * A backend whose open already excludes every other writer makes it a no-op.
+   * A backend whose open already excludes every other writer makes it a no-op. It rejects with
+   * `VolumeChangedError`, storing nothing, when the backend's own format changed since the last
+   * `readVolumeHead`.
    */
   claimOwnership(): Promise<void>;
   /**
@@ -88,7 +113,6 @@ export interface DiskFaultConfig {
 export class FaultingMemoryDisk implements ExtentDisk {
   readonly backend = "memory" as const;
   readonly readOnly: boolean;
-
   private readonly durableExtents = new Map<number, Map<number, Uint8Array>>();
   private readonly pendingExtents = new Map<number, Map<number, Uint8Array>>();
   private readonly provisionedDurable = new Set<number>();
@@ -324,6 +348,15 @@ export class FaultingMemoryDisk implements ExtentDisk {
   /** Replace a durable meta slot directly for feature-mask / lifecycle fault tests. */
   overwriteDurableMeta(slot: 0 | 1, bytes: Uint8Array): void {
     this.durableMeta[slot] = new Uint8Array(bytes);
+  }
+
+  /** Replace a durable block directly for root-record fault tests. */
+  overwriteDurableBlock(address: BlockAddress, bytes: Uint8Array): void {
+    const blocks = this.durableExtents.get(address.extent);
+    if (!blocks?.has(address.block)) {
+      throw new Error(`No durable block at e${address.extent}:${address.block}`);
+    }
+    blocks.set(address.block, new Uint8Array(bytes));
   }
 
   /** Drop all unflushed writes and return a fresh reopenable view over the durable disk image. */

@@ -1,5 +1,5 @@
 import { fileURLToPath } from "node:url";
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, setDefaultTimeout, test } from "bun:test";
 import { SharedFilesystem, type SharedFilesystemOptions } from "../browser/shared-fs.js";
 import {
   connectRuntimeView,
@@ -35,6 +35,9 @@ import {
   type KernelWorkerFake,
   type KernelWorkerFakeOptions,
 } from "./fixtures/runtime-kernel-worker.js";
+import { SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 const encode = (text: string) => new TextEncoder().encode(text);
 const cleanup: (() => unknown)[] = [];
@@ -1002,12 +1005,13 @@ test("R2 P1 #2: an idle rooted watch never blocks drain or disposal", async () =
 
 test("R2 P1 #2: disposal cancels a startup waiting on a busy workspace", async () => {
   const { locks } = withBrowserStorage();
+  const workspace = await issuedWorkspace("busy-ws");
   const holder = gate();
-  void locks.request("waffle-diskfs-lock-busy-ws", {}, () => holder.promise);
+  void locks.request(`waffle-diskfs-lock-${workspace}`, {}, () => holder.promise);
   cleanup.push(() => holder.open());
   const Kernel = kernelWorkerClass();
   const runtime = createRuntime({
-    mounts: [{ at: "/", type: "diskfs", workspace: "busy-ws" }],
+    mounts: [{ at: "/", type: "diskfs", workspace }],
     workspaceOwnership: { onBusy: "wait" },
     workers: { fs: () => new Kernel() as unknown as Worker },
   });
@@ -1018,7 +1022,8 @@ test("R2 P1 #2: disposal cancels a startup waiting on a busy workspace", async (
   expect(runtime.disposed).toBe(true);
 });
 
-test("R2 P1 #3: a repeated lane detach waits for the lane's active request", async () => {
+/** A connected lane whose kernel side is running a request until `active` opens. */
+async function laneWithActiveRequest() {
   const { fs, fake } = inRealm();
   await fs.ready();
   const identity = fs.createIdentity();
@@ -1028,6 +1033,11 @@ test("R2 P1 #3: a repeated lane detach waits for the lane's active request", asy
   const lanes = Reflect.get(dispatcher, "attached") as Map<number, { activeTask?: Promise<void> }>;
   const active = gate();
   lanes.get(identity.laneId)!.activeTask = active.promise;
+  return { fs, fake, identity, dispatcher, lanes, active };
+}
+
+test("R2 P1 #3: a repeated lane detach waits for the lane's active request", async () => {
+  const { identity, dispatcher, active } = await laneWithActiveRequest();
   const order: string[] = [];
   const revoke = dispatcher.detachLaneSettled(identity.laneId).then(() => order.push("revoke"));
   const quiesce = dispatcher.detachLaneSettled(identity.laneId).then(() => order.push("quiesce"));
@@ -1037,6 +1047,43 @@ test("R2 P1 #3: a repeated lane detach waits for the lane's active request", asy
   await Promise.all([revoke, quiesce]);
   expect(order).toEqual(["revoke", "quiesce"]);
 });
+
+/** Settles once the kernel's own exit of `pid` settled, before the page hears of it. */
+function kernelExitSettled(processTable: KernelProcessTable, pid: number): Promise<unknown> {
+  const exitProcess = processTable.exitProcess.bind(processTable);
+  const settled = Promise.withResolvers<void>();
+  processTable.exitProcess = (target) => {
+    const exit = exitProcess(target);
+    if (target === pid) void exit.then(settled.resolve, settled.resolve);
+    return exit;
+  };
+  return settled.promise;
+}
+
+for (const detached of ["the exit retired", "a revoke detached first"] as const)
+  test(`an exit acknowledgement waits for the request running on a lane ${detached}`, async () => {
+    const { fs, fake, identity, lanes, active } = await laneWithActiveRequest();
+    const processTable = Reflect.get(fake.kernel, "processTable") as KernelProcessTable;
+    if (detached === "a revoke detached first") {
+      fs.revoke(identity);
+      await until(() => !lanes.has(identity.laneId), "the revoke's detach");
+    }
+    const host = Reflect.get(fs, "host") as { exitProcess(pid: number): Promise<void> };
+    const kernelExit = kernelExitSettled(processTable, identity.pid);
+    let acknowledged = false;
+    const exit = host.exitProcess(identity.pid).then(() => {
+      acknowledged = true;
+    });
+    // The kernel finished its own exit, and an acknowledgement would have crossed by now.
+    await kernelExit;
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    // The request may still write the lane: the page must not take the lane back yet.
+    expect(lanes.has(identity.laneId)).toBe(false);
+    expect(acknowledged).toBe(false);
+    active.open();
+    await exit;
+    expect(acknowledged).toBe(true);
+  });
 
 test("R2 P1 #3: quiesce reports a kernel release failure", async () => {
   const { fs, fake } = inRealm();
@@ -1252,11 +1299,12 @@ test("R2 P1 #8: reloadGraceMs waits for a reloading owner, then fails busy", asy
 
 test("R2 P1 #8: an aborted ownership signal abandons a waiting startup", async () => {
   const { locks } = withBrowserStorage();
+  const workspace = await issuedWorkspace("abandon-ws");
   const holder = gate();
-  void locks.request("waffle-diskfs-lock-abandon-ws", {}, () => holder.promise);
+  void locks.request(`waffle-diskfs-lock-${workspace}`, {}, () => holder.promise);
   cleanup.push(() => holder.open());
   const abandon = new AbortController();
-  const runtime = workspaceRuntime("abandon-ws", { onBusy: "wait", signal: abandon.signal });
+  const runtime = workspaceRuntime(workspace, { onBusy: "wait", signal: abandon.signal });
   await Bun.sleep(20);
   abandon.abort(new Error("page left"));
   expect(String(await rejection(runtime.filesystem.ready()))).toContain("page left");
@@ -1319,8 +1367,10 @@ async function readFromSession(
 
 test("R3 P1 #1: disposal cancels a dynamic mount waiting on a busy workspace", async () => {
   const { locks } = withBrowserStorage();
+  const workspace = await issuedWorkspace("busy-mount-ws");
+  const lockName = `waffle-diskfs-lock-${workspace}`;
   const holder = gate();
-  void locks.request("waffle-diskfs-lock-busy-mount-ws", {}, () => holder.promise);
+  void locks.request(lockName, {}, () => holder.promise);
   cleanup.push(() => holder.open());
   const Kernel = kernelWorkerClass();
   const runtime = createRuntime({
@@ -1330,13 +1380,14 @@ test("R3 P1 #1: disposal cancels a dynamic mount waiting on a busy workspace", a
   });
   cleanup.push(() => runtime.dispose());
   await runtime.filesystem.ready();
-  const mounting = rejection(runtime.mounts.mount(diskMount("busy-mount-ws", "/busy")));
-  await Bun.sleep(20);
-  expect(locks.held("waffle-diskfs-lock-busy-mount-ws")).toBe(true);
+  const mounting = rejection(runtime.mounts.mount(diskMount(workspace, "/busy")));
+  // Cancel only once the mount's own lock request waits behind the holder.
+  expect(await settlesWithin(locks.whenQueued(lockName))).toBe(true);
   expect(await settlesWithin(runtime.dispose())).toBe(true);
   expect(runtime.disposed).toBe(true);
   expect(await settlesWithin(mounting)).toBe(true);
   expect(await mounting).toMatchObject({ errno: Errno.ECANCELED });
+  expect(locks.abandoned).toEqual([lockName]);
 });
 
 test("R3 P1 #2: once takeover begins, no guest lane or RuntimeView write reaches the commit", async () => {
@@ -1591,8 +1642,10 @@ test("R4 P1 #1: takeover unwinds a mount waiting on a lock and a guest blocked i
   const { locks } = withBrowserStorage();
   const workspaces = createBrowserWorkspacesApi();
   const workspace = await workspaces.create({ name: "blocked" });
+  const elsewhere = await issuedWorkspace("elsewhere-ws");
+  const elsewhereLock = `waffle-diskfs-lock-${elsewhere}`;
   const holder = gate();
-  void locks.request("waffle-diskfs-lock-elsewhere-ws", {}, () => holder.promise);
+  void locks.request(elsewhereLock, {}, () => holder.promise);
   cleanup.push(() => holder.open());
   const { fs } = await workspaceFilesystem([{ at: "/", type: "diskfs", workspace: workspace.id }], {
     workspaceOwnership: { onBusy: "wait" },
@@ -1603,14 +1656,15 @@ test("R4 P1 #1: takeover unwinds a mount waiting on a lock and a guest blocked i
   const contended = await waiting.open("/lock", { access: "readwrite" });
   await holding.flock(held, "exclusive");
   const blocked = rejection(waiting.flock(contended, "exclusive"));
-  const mounting = rejection(fs.mounts.mount(diskMount("elsewhere-ws", "/elsewhere")));
-  await Bun.sleep(20);
-  expect(locks.held("waffle-diskfs-lock-elsewhere-ws")).toBe(true);
+  const mounting = rejection(fs.mounts.mount(diskMount(elsewhere, "/elsewhere")));
+  // Take over only once the mount's own lock request waits behind the holder.
+  expect(await settlesWithin(locks.whenQueued(elsewhereLock))).toBe(true);
   const takeover = workspaces.requestTakeover(workspace.id, { timeoutMs: 1_000 });
   expect(await takeover).toMatchObject({ status: "released", lastCommit: { kind: "durable" } });
   expect(fs.ownershipLost).toBe(true);
   expect(await settlesWithin(mounting)).toBe(true);
   expect(await mounting).toMatchObject({ errno: Errno.ECANCELED });
+  expect(locks.abandoned).toEqual([elsewhereLock]);
   expect(await settlesWithin(blocked)).toBe(true);
   expect(await readFromSession(workspaces, workspace.id, "lock")).toBe("");
 });
@@ -1957,19 +2011,19 @@ test("R5 P2 #1: a detached volume released before takeover hands over its final 
 
 // Sol Round 6.
 
-type AttachDiskfs = (spec: unknown, driver: DiskfsDriver) => Promise<unknown>;
+type AttachDiskfs = (spec: unknown, driver: DiskfsDriver, parsed: unknown) => Promise<unknown>;
 
 /** Hold the kernel's next diskfs mount after it took its workspace lock, before it attaches. */
 function holdAttach(kernel: object, onAttach: (driver: DiskfsDriver) => void = () => {}) {
   const attach = Reflect.get(kernel, "attachDiskfs") as AttachDiskfs;
   const attaching = gate();
   const resume = gate();
-  Reflect.set(kernel, "attachDiskfs", async (spec: unknown, driver: DiskfsDriver) => {
+  Reflect.set(kernel, "attachDiskfs", async (...args: Parameters<AttachDiskfs>) => {
     Reflect.deleteProperty(kernel, "attachDiskfs");
     attaching.open();
     await resume.promise;
-    onAttach(driver);
-    return attach.call(kernel, spec, driver);
+    onAttach(args[1]);
+    return attach.apply(kernel, args);
   });
   cleanup.push(() => resume.open());
   return { attaching: attaching.promise, resume: resume.open };

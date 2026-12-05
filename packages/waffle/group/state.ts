@@ -7,6 +7,7 @@ import type {
   ReservationSizing,
 } from "../memory/reservations.js";
 import { ProcessErrno, ProcessError } from "../core/control/errors.js";
+import { LifetimeAnchors, lifetimeLocks } from "./lifetime.js";
 import { RangeAllocator } from "./ranges.js";
 import {
   GroupErrno,
@@ -22,6 +23,7 @@ import {
   WATCH_HEADER_WORDS,
   WATCH_SLOT_WORDS,
   controlBytes,
+  type GroupLifetimeMessage,
   type GroupRequestMessage,
   type MemoryGroupMemberRequest,
 } from "./protocol.js";
@@ -140,9 +142,12 @@ export interface MemoryGroupSnapshot {
   readonly bypassed: boolean;
   /** Committed pages on the free list, reusable by later members and regions. */
   readonly freeBytes: number;
-  /** Released incarnations whose thread exit is not proven yet (see `exitLock`). */
+  /** Released incarnations whose thread exit is not proven yet (see `lifetime`). */
   readonly exiting: number;
-  /** Of those, the ones whose lock request the browser rejected: never proven, never freed. */
+  /**
+   * Of those, the ones that can never be proven, so are never freed: the browser rejected a lock
+   * request, or another same-origin agent stole the incarnation's anchor lock.
+   */
   readonly exitFailures: number;
   /**
    * Bytes withheld until exits are proven. A live group counts the member chunks of `exiting`
@@ -158,15 +163,6 @@ export interface MemoryGroupSnapshot {
    * snapshot until its backing is retired.
    */
   readonly ended: boolean;
-}
-
-/**
- * Web Locks prove that a terminated agent's thread exited. Bun has none. The owner and its
- * member workers must share one LockManager (same origin); a member worker from another origin
- * would let the owner's request succeed at once.
- */
-function exitLocks(): LockManager | undefined {
-  return (globalThis as { navigator?: { locks?: LockManager } }).navigator?.locks;
 }
 
 type Phase = "reserved" | "launched" | "released" | "retained";
@@ -185,16 +181,13 @@ interface Member {
   reply?: Int32Array;
   stopRequested: boolean;
   waitsClosed: boolean;
-  /** Held by the launched agent until its thread exits; see MemoryGroupMemberRequest. */
-  exitLock?: string;
-  /** The agent sent a request, so it took its exit lock first (browser/worker.ts). */
-  started?: boolean;
+  /** Proves the launched agent's thread exited; see MemoryGroupMemberRequest. */
+  lifetime?: LifetimeAnchors;
 }
 /** A released incarnation whose agent may still be running guest code on what it held. */
 interface Exit {
   readonly chunks: Chunk[];
   readonly regions: Region[];
-  readonly started: boolean;
 }
 interface Arena {
   readonly page: number;
@@ -274,6 +267,14 @@ export interface MemberLease {
 const SMALL_REGION = 32 * 1024;
 const UNIT = 16;
 
+function lifetimeReport(data: unknown): data is GroupLifetimeMessage {
+  return (
+    typeof data === "object" &&
+    data !== null &&
+    typeof (data as Partial<GroupLifetimeMessage>).lifetime === "string"
+  );
+}
+
 /** Backing a region occupies: its whole chunk, or its units inside an arena page. */
 function regionBytes(region: Region): number {
   return region.chunk ? region.chunk.pages * PAGE_BYTES : region.units * UNIT;
@@ -296,6 +297,11 @@ export class MemoryGroupOwner {
   private readonly retiredWaits: Int32Array[] = [];
   /** Unproven exits. They outlive group end: the backing is retired once they drain. */
   private readonly exits = new Set<Exit>();
+  /**
+   * False once a member was released without an exit proof (parked in a closed wait, or no lock
+   * manager). Its pages may be reused, but its Worker may still map the backing.
+   */
+  private unmapProven = true;
   private quarantinedPages = 0;
   /** Memory of regions whose handle died while an exiting incarnation still held them. */
   private quarantinedRegionBytes = 0;
@@ -340,10 +346,11 @@ export class MemoryGroupOwner {
     this.memory = memory;
     const buffer = (): SharedArrayBuffer => {
       if (this.ended) throw new ProcessError(ProcessErrno.SRCH, "memory group has ended");
-      if (backing) backing.exposed = true;
       const current = memory.buffer;
       if (!(current instanceof SharedArrayBuffer))
         throw new TypeError("group memory is not shared");
+      // This wrapper leaves the runtime here; its own receipt keeps the backing charged.
+      if (backing) source?.expose(backing, current);
       return current;
     };
     this.handle = Object.freeze({ id, buffer });
@@ -503,9 +510,11 @@ export class MemoryGroupOwner {
     member.port = channel.port1;
     member.reply = new Int32Array(reply);
     member.phase = "launched";
-    if (exitLocks()) member.exitLock = `waffle-group-exit-${crypto.randomUUID()}`;
-    channel.port1.onmessage = ({ data }: MessageEvent<GroupRequestMessage>) =>
-      this.answer(member, data);
+    const locks = lifetimeLocks();
+    if (locks) member.lifetime = new LifetimeAnchors(locks, `waffle-group-${crypto.randomUUID()}`);
+    channel.port1.onmessage = ({
+      data,
+    }: MessageEvent<GroupRequestMessage | GroupLifetimeMessage>) => this.answer(member, data);
     const request: MemoryGroupMemberRequest = {
       memory: this.memory,
       control: this.control,
@@ -515,7 +524,7 @@ export class MemoryGroupOwner {
       watches: this.policy.watches,
       parallelism: this.policy.parallelism,
       stackBytes: this.policy.stackBytes,
-      exitLock: member.exitLock,
+      lifetime: member.lifetime?.arm,
     };
     return { request, transfer: [channel.port2] };
   }
@@ -525,9 +534,12 @@ export class MemoryGroupOwner {
     return this.members[member.index] === member && member.phase === "launched";
   }
 
-  private answer(member: Member, data: GroupRequestMessage): void {
+  private answer(member: Member, data: GroupRequestMessage | GroupLifetimeMessage): void {
     if (!this.receives(member) || !member.reply) return;
-    member.started = true;
+    if (lifetimeReport(data)) {
+      member.lifetime?.identify(data.lifetime);
+      return;
+    }
     if (
       typeof data !== "object" ||
       data === null ||
@@ -901,18 +913,20 @@ export class MemoryGroupOwner {
     // terminate() returning does not stop the thread: it can still be parked in futex_wait on
     // a cell in the pages released below. Close its record first, without a wake, so a notify
     // from the member that reuses those pages makes it throw instead of resuming guest code
-    // on a stack it would then share.
+    // on a stack it would then share. An agent that has not started yet reads it once its lifetime
+    // locks are queued and refuses to run (holdMemberLifetime), so the exit proof below never
+    // misses an agent that queued after the owner's snapshot.
     if (member.reply) Atomics.store(member.reply, WAIT_CLOSED, 1);
     this.settleStopping();
     if (member.reply && !member.waitsClosed) this.retiredWaits.push(member.reply);
     // terminate() returning does not stop guest code either: Chromium runs a busy guest for
     // about 2 s more and WebKit may never stop one that makes no host call. Whatever this
-    // incarnation could address stays off the free list until its exit lock proves the thread
-    // exited (plans/group-futex-retirement.md, gap 1). A member parked in futex_wait needs no
-    // proof: see parkedAndClosed.
+    // incarnation could address stays off the free list until its lifetime locks prove the
+    // thread exited (plans/group-futex-retirement.md, gap 1). A member parked in futex_wait needs
+    // no proof: see parkedAndClosed.
     const exit: Exit | undefined =
-      member.exitLock && !this.parkedAndClosed(member.reply!)
-        ? { chunks: [], regions: [], started: !!member.started }
+      member.lifetime && !this.parkedAndClosed(member.reply!)
+        ? { chunks: [], regions: [] }
         : undefined;
     // Pins whose delivery this member owned have no remaining consumer.
     for (const pin of Array.from(this.pins.values())) {
@@ -934,7 +948,12 @@ export class MemoryGroupOwner {
       else this.free.give(chunk.page, chunk.pages);
     }
     member.chunks.length = 0;
-    if (exit) this.awaitExit(member.exitLock!, exit);
+    if (exit) this.awaitExit(member.lifetime!, exit);
+    else {
+      member.lifetime?.release();
+      // Only a launched member's Worker ever mapped the backing; an aborted reservation had none.
+      if (member.reply) this.unmapProven = false;
+    }
     this.clearWatches(member.index);
     member.port?.close();
     member.port = undefined;
@@ -959,37 +978,28 @@ export class MemoryGroupOwner {
   }
 
   /**
-   * The agent took this lock before guest code and holds it until its thread exits, so the
-   * grant is the proof. The request outlives group end: the backing waits for it.
+   * The agent queued on the anchors and took the exit lock before guest code, and keeps them
+   * until its thread exits. The exit lock's grant is only a hint, since any same-origin agent can
+   * steal it; the anchors prove the exit (group/lifetime.ts). The wait outlives group end:
+   * the backing waits for it.
    */
-  private awaitExit(name: string, exit: Exit): void {
+  private awaitExit(lifetime: LifetimeAnchors, exit: Exit): void {
     this.exits.add(exit);
     for (const chunk of exit.chunks) this.quarantinedPages += chunk.pages;
-    let granted = false;
-    exitLocks()!
-      .request(name, () => {
-        granted = true;
-        return this.exited(exit);
-      })
-      .catch(() => {
-        // The lock manager refused: no proof will come, so the pages and the backing stay
-        // withheld for the page's life. The snapshot counts it in `exitFailures`. A throw
-        // from a granted callback is not a refusal: that exit was already proven.
-        if (!granted) this.exitFailures++;
-      });
+    lifetime.awaitExit(
+      () => this.exited(exit),
+      () => {
+        // No proof will come, so the pages and the backing stay withheld for the page's life.
+        this.exitFailures++;
+      },
+    );
   }
 
-  /**
-   * An agent that sent a request held the lock and has exited, so the lock is released at once.
-   * One that never did may not have taken it yet: the owner keeps the lock for the page's life,
-   * and that agent refuses to start (rare: a launch stopped before its worker ran).
-   */
-  private exited(exit: Exit): Promise<never> | undefined {
-    if (!this.exits.delete(exit)) return undefined;
+  private exited(exit: Exit): void {
+    if (!this.exits.delete(exit)) return;
     for (const chunk of exit.chunks) this.quarantinedPages -= chunk.pages;
     if (!this.ended) this.reuse(exit);
     else if (!this.exits.size) this.retire();
-    return exit.started ? undefined : new Promise<never>(() => {});
   }
 
   private reuse(exit: Exit): void {
@@ -1010,7 +1020,7 @@ export class MemoryGroupOwner {
 
   /** Pooled backing goes to another group, so it waits until every exit is proven. */
   private retire(): void {
-    if (this.backing) this.source?.retire(this.backing);
+    if (this.backing) this.source?.retire(this.backing, this.unmapProven);
     this.onRetired(this);
   }
 
@@ -1080,7 +1090,8 @@ export class MemoryGroups {
         terminalAdmission,
       );
     } catch (error) {
-      if (backing) this.memories?.retire(backing);
+      // No member ever received it.
+      if (backing) this.memories?.retire(backing, true);
       throw error;
     }
     this.groups.set(id, group);

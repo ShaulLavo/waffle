@@ -1,14 +1,20 @@
 import * as git from "#isomorphic-git";
 import type { GitCaller, GitFilesystem, GitInvocation, GitStat } from "./git-types";
-import { conflictStatus } from "./git-index";
 
 export class GitFailure extends Error {
   constructor(
     message: string,
     readonly status = 128,
+    /** The message is native's whole stderr text, printed as is instead of after `git: `. */
+    readonly verbatim = false,
   ) {
     super(message);
   }
+}
+
+/** Native `die`: `fatal: ` and the message, exit 128. */
+export function fatal(message: string) {
+  return new GitFailure(`fatal: ${message}\n`, 128, true);
 }
 
 export interface GitContext {
@@ -38,6 +44,8 @@ export function options(
   values: readonly string[] = [],
 ) {
   const flags = new Set<string>();
+  /** Every switch in the order given, for options where the last one wins. */
+  const order: string[] = [];
   const named = new Map<string, string>();
   const paths: string[] = [];
   let literal = false;
@@ -53,11 +61,12 @@ export function options(
     }
     if (switches.includes(arg)) {
       flags.add(arg);
+      order.push(arg);
       continue;
     }
     index = readOption(args, index, named, values);
   }
-  return { flags, named, paths };
+  return { flags, order, named, paths };
 }
 
 function readOption(
@@ -192,6 +201,22 @@ export function selected(path: string, specs: readonly string[]) {
   );
 }
 
+/**
+ * Whether the pathspecs select a status row. Native `treat_directory` skips an embedded
+ * repository's row (`sub/`) when its best match is a pathspec leading into it (`sub/t`), which
+ * ranks above `sub` or `.`; only an operand written as `sub/`, in `exact`, names it exactly.
+ */
+export function selectedRow(path: string, specs: readonly string[], exact: ReadonlySet<string>) {
+  if (!path.endsWith("/") || exact.has(path)) return selected(path, specs);
+  return selected(path, specs) && !specs.some((spec) => spec.startsWith(path));
+}
+
+/** The operands written as a directory, `sub/` or `sub/.`, as `selectedRow` takes them. */
+export function directoryOperands(paths: readonly string[], specs: readonly string[]) {
+  const named = specs.filter((_, at) => /\/\.?$/u.test(paths[at]!));
+  return new Set(named.map((spec) => `${spec}/`));
+}
+
 export async function text(fs: GitFilesystem, path: string): Promise<string> {
   const contents = await fs.promises.readFile(path, "utf8");
   return typeof contents === "string" ? contents : new TextDecoder().decode(contents);
@@ -249,7 +274,8 @@ async function isGitDirectory(fs: GitFilesystem, gitdir: string) {
   return /^ref:\s*refs\//u.test(head) || /^[0-9a-f]{40}/iu.test(head);
 }
 
-async function searchable(fs: GitFilesystem, path: string) {
+/** Native `access(path, X_OK)` on a directory: whether the caller may search it. */
+export async function searchable(fs: GitFilesystem, path: string) {
   const stats = await fs.promises.stat(path).catch(() => undefined);
   if (!stats || (stats.mode & 0o170000) !== 0o040000) return false;
   return mayExecute(stats, fs.caller);
@@ -275,6 +301,13 @@ const CONFIG_INT =
   /^[\t\n\v\f\r ]*([+-]?)(0[xX][0-9a-fA-F]+|0[bB][01]+|0[0-7]*|[1-9][0-9]*)([kKmMgG]?)$/u;
 const UNITS: Record<string, bigint> = { "": 1n, k: 1024n, m: 1024n ** 2n, g: 1024n ** 3n };
 
+/** A boolean setting as native reads it: every value is parsed, so any value that is not a
+ * boolean fails the command, and the last one wins. */
+export async function configFlag(context: GitContext, path: string, fallback: boolean) {
+  const values: unknown[] = await git.getConfigAll({ ...context, path });
+  return values.reduce<boolean>((_, value) => configBool(path, String(value)), fallback);
+}
+
 /**
  * A boolean config value as native `git_config_bool` reads it: `true`, `yes` and `on` or
  * `false`, `no`, `off` and the empty string in any case, else an `int` with an optional unit,
@@ -284,7 +317,8 @@ export function configBool(name: string, value: string): boolean {
   const word = value.toLowerCase();
   if (["true", "yes", "on"].includes(word)) return true;
   if (["false", "no", "off", ""].includes(word)) return false;
-  const refusal = new GitFailure(`bad boolean config value '${value}' for '${name}'`);
+  // Native names the key as it canonicalizes it: section and key in lowercase.
+  const refusal = fatal(`bad boolean config value '${value}' for '${name.toLowerCase()}'`);
   const match = CONFIG_INT.exec(value);
   if (!match) throw refusal;
   const [, sign = "", digits = "0", unit = ""] = match;
@@ -292,6 +326,24 @@ export function configBool(name: string, value: string): boolean {
   const number = (sign === "-" ? -magnitude : magnitude) * UNITS[unit.toLowerCase()]!;
   if (number < -(2n ** 31n) || number >= 2n ** 31n) throw refusal;
   return number !== 0n;
+}
+
+/**
+ * Native `advise_if_enabled` (advice.c): the `hint:` lines for `advice.<key>`. A false
+ * `advice.<key>` or `GIT_ADVICE` turns them off, and the line saying how to turn them off is
+ * shown only while the key is unset.
+ */
+export async function advice(context: GitContext, key: string, text: string) {
+  const value: unknown = await git.getConfig({ ...context, path: `advice.${key}` });
+  if (value !== undefined && !configBool(`advice.${key}`, String(value))) return "";
+  const global = context.invocation.env?.GIT_ADVICE;
+  if (global !== undefined && !configBool("GIT_ADVICE", global)) return "";
+  const off = `\nDisable this message with "git config set advice.${key} false"`;
+  const lines = value === undefined ? text + off : text;
+  return lines
+    .split("\n")
+    .map((line) => (line ? `hint: ${line}\n` : "hint:\n"))
+    .join("");
 }
 
 export async function exists(fs: GitFilesystem, path: string): Promise<boolean> {
@@ -350,8 +402,9 @@ function timezoneOffset(sign: string, hours: number, minutes: number): number {
  * written. That checkout's own walk refreshes the stats, after every directory has been listed.
  */
 export async function clean(context: GitContext) {
-  if ((await conflictStatus(context)).size) throw new GitFailure("unresolved merge conflicts", 1);
-  const rows = await git.statusMatrix({ ...context, refresh: false });
+  // A file whose size alone changed is left to checkout's per-path checks, which refuse it only
+  // where the command writes it, as native carries it otherwise (see `checkoutWorktree`).
+  const rows = await git.statusMatrix({ ...context, refresh: false, sizeChanges: false });
   if (
     rows.some(
       ([, head, work, stage]) => (head !== 0 || stage !== 0) && (head !== work || head !== stage),
@@ -360,11 +413,19 @@ export async function clean(context: GitContext) {
     throw new GitFailure("local changes would be overwritten", 1);
 }
 
-function statusLine([path, head, work, stage]: git.StatusRow): string {
+/** A row's porcelain line; `typeChanged` marks a work-tree file a repository replaced. */
+function statusLine([path, head, work, stage]: git.StatusRow, typeChanged = false): string {
   if (head === 0 && stage === 0) return work === 0 ? "" : `?? ${quote(path)}\n`;
   const index = stage === head ? " " : stage === 0 ? "D" : head === 0 ? "A" : "M";
-  const working = work === stage ? " " : work === 0 ? "D" : "M";
+  const working = workingColumn(work, stage, typeChanged);
   return index === " " && working === " " ? "" : `${index}${working} ${quote(path)}\n`;
+}
+
+/** Native compares the work tree with index entries only, so a path with none has no change. */
+function workingColumn(work: number, stage: number, typeChanged: boolean) {
+  if (typeChanged) return "T";
+  if (stage === 0 || work === stage) return " ";
+  return work === 0 ? "D" : "M";
 }
 
 export function porcelain(
@@ -372,13 +433,31 @@ export function porcelain(
   conflicts: ReadonlyMap<string, string> = new Map(),
 ) {
   const tracked = rows.filter(([, head, , stage]) => head !== 0 || stage !== 0);
-  const untracked = rows.filter(([, head, , stage]) => head === 0 && stage === 0);
+  const changedType = replacedFiles(rows, tracked);
+  const replaced = (path: string) => path.endsWith("/") && changedType.has(path.slice(0, -1));
+  const untracked = rows.filter(
+    ([path, head, , stage]) => head === 0 && stage === 0 && !replaced(path),
+  );
   return tracked
     .concat(untracked)
     .map((row) =>
-      conflicts.has(row[0]) ? `${conflicts.get(row[0])} ${quote(row[0])}\n` : statusLine(row),
+      conflicts.has(row[0])
+        ? `${conflicts.get(row[0])} ${quote(row[0])}\n`
+        : statusLine(row, changedType.has(row[0])),
     )
     .join("");
+}
+
+/**
+ * The files a repository replaced: a repository at a path the index has a file for is that file
+ * changed in type, and native `index_name_is_other` keeps it out of the untracked list.
+ */
+function replacedFiles(rows: readonly git.StatusRow[], tracked: readonly git.StatusRow[]) {
+  const repositories = rows.filter(([path]) => path.endsWith("/"));
+  if (!repositories.length) return new Set<string>();
+  const indexed = new Set(tracked.filter(([, , , stage]) => stage !== 0).map(([path]) => path));
+  const names = repositories.map(([path]) => path.slice(0, -1));
+  return new Set(names.filter((name) => indexed.has(name)));
 }
 
 function quote(path: string): string {

@@ -39,6 +39,9 @@ export default {
         "tooling/network-source-smoke.ts",
         "tooling/artifact-sizes.ts",
         "tooling/fixtures/page-runner-error-consumer.ts",
+        // CI runs the package tests through the stall reporter, which preloads the progress marks.
+        "tooling/test-stall/{reporter,supervisor,progress-preload}.ts",
+        "tooling/fixtures/stall-{hang,owner,pass,release}.fixture.ts",
         "tests/network-{failure,growth,resource}-control.ts",
         // Launched in a separate Bun process: OPFS handles reserve a process-wide budget.
         "tests/fixtures/opfs-{runtime-budget,takeover}-probe.ts",
@@ -69,6 +72,10 @@ export default {
         "tests/page-runner/key-press-controls-native.ts",
         "tests/page-runner/browser-controls-suite.ts",
         "tests/page-runner/browser-controls-process-fixture.ts",
+        // browser-controls-runner.test.ts runs this as a nested `bun test` by path.
+        "tests/page-runner/browser-controls-stall-timeout-fixture.ts",
+        // reporter.test.ts runs this in its own process by path.
+        "tests/page-runner/reporter-intrinsics-fixture.ts",
         "tests/page-runner/asset-hold-controls.ts",
         "testing/page-runner/framework-bootstrap-main.ts",
         "tests/page-runner/framework-controls/installed.ts",
@@ -82,6 +89,7 @@ export default {
         // Gap 1 regression test (scripts/test-browser.ts). Its runner bundles the page and worker.
         "tests/running-member-reuse-browser{,-runner}.ts",
         "tests/fixtures/running-member-worker.ts",
+        "tests/fixtures/lock-attacker-worker.ts",
         // pipe-relay-inflight-readiness.test.ts starts these Workers through a fixtures URL.
         "tests/fixtures/pipe-{scan,supervisor}-worker.ts",
         // Broker stop order test (scripts/test-browser.ts). Its runner bundles page and worker.

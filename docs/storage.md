@@ -54,6 +54,22 @@ and removal backend.
 lease free; call `open` to take it. `remove` needs the optional removal backend and fails with
 `ENOTSUP` without one. An interrupted removal finishes on the next attempt.
 
+A removal can also stop before it finishes, for example when the page closes while `remove` is
+still `queued`. The catalog keeps the removed id hidden from `list()` and `open`, and its
+`listRecords()` read reports it as `pendingRemovals` beside the records. The next `list()` or
+`create()` finishes those removals in the background, without delaying the call, under the same
+exclusive lock `remove` takes. A workspace another owner holds is left alone until a later sweep.
+Once the sweep holds `id`'s lock, the first `remove(id)` returns that removal's result or failure,
+honoring its own `timeoutMs`, and any other caller fails `EBUSY` until it settles. A sweep refused
+the lock leaves `remove(id)` to try the removal itself, unless its `signal` aborted meanwhile.
+
+`remove` and the sweep never delete a volume that a newer Waffle wrote. Under the lock, a browser
+workspace whose IndexedDB control record names a newer schema fails with `UNSUPPORTED_FORMAT`
+before anything changes, and its tombstone stays pending for a build that can read it. The control
+record alone decides: lost superblock slots or a missing root under a newer schema still refuse,
+even though opening that volume reports `CORRUPT_DISK`. A malformed control record counts as damage
+to a version 1 volume, as it does when opening one, so the removal goes ahead.
+
 ## Consenting to a takeover
 
 An owner can ask to be consulted before it loses its workspace. Pass `onReleaseRequest` in

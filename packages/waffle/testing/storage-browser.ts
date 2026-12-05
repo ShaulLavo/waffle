@@ -1,12 +1,27 @@
 import { SharedFilesystem } from "../browser/shared-fs.js";
+import { crc32 } from "../vfs/diskfs/crc32.js";
+import type { ExtentDisk } from "../vfs/diskfs/disk.js";
+import { DiskfsDriver } from "../vfs/diskfs/engine.js";
 import {
   FORMAT_MAJOR_V1,
+  LifecycleState,
   decodeSuperblockSlot,
   encodeSuperblockSlot,
+  selectSuperblock,
+  unpackPbn,
 } from "../vfs/diskfs/format.js";
+import { IndexedDbExtentDisk } from "../vfs/diskfs/idb-disk.js";
+import { OpfsExtentDisk } from "../vfs/diskfs/opfs-disk.js";
+import {
+  WORKSPACE_CATALOG_NAME,
+  WORKSPACE_CATALOG_STORE,
+} from "../vfs/diskfs/workspace-catalog.js";
 import { workspaceDatabaseName } from "../vfs/diskfs/workspace-database.js";
+import { Errno, isVfsErrnoError } from "../vfs/errno.js";
 import type { RootedFilesystem } from "../vfs/public/types.js";
 import { VfsError } from "../vfs/runtime-bridge.js";
+import { BLOCK_SIZE } from "../vfs/types.js";
+import { legacyOpfsDirectoryName } from "../vfs/worker/legacy-format.js";
 import { applyDiskRecords, type DiskRecord } from "./indexeddb-disk-records.js";
 import {
   opfsVolumeDirectory,
@@ -34,6 +49,7 @@ interface WorkspaceCase {
     open: OpenWorkspace,
     physicalBytes: (index: number) => Promise<number>,
     workspace: (index: number) => string,
+    fixture: (index: number) => WorkspaceFixture,
   ): Promise<void>;
 }
 
@@ -153,11 +169,44 @@ function sameRecord(left: StoredRecord | undefined, right: StoredRecord | undefi
   return sameValue(left.value, right.value);
 }
 
+/** The newest superblock slot of a closed volume, and the slot key it is stored under. */
+async function newestSlot(workspace: string) {
+  const slots = await readDiskRecords(workspace, META_KEYS);
+  const envelopes = slots.flatMap((slot, i) => {
+    const bytes = slot?.value;
+    const envelope = bytes instanceof Uint8Array ? decodeSuperblockSlot(bytes) : undefined;
+    return envelope ? [{ envelope, slot: i }] : [];
+  });
+  return envelopes.reduce((a, b) =>
+    b.envelope.commitSequence > a.envelope.commitSequence ? b : a,
+  );
+}
+
+/** The key of the root block the newest superblock slot of a closed volume points at. */
+async function activeRootKey(workspace: string): Promise<IDBValidKey> {
+  const { envelope } = await newestSlot(workspace);
+  const { extent, block } = unpackPbn(envelope.rootRef.pbn);
+  return ["block", extent, block];
+}
+
+/** Supersede a closed volume's newest slot with a valid DELETING one in the other slot. */
+async function seedDeletingSlot(workspace: string): Promise<void> {
+  const { envelope, slot } = await newestSlot(workspace);
+  const deleting = encodeSuperblockSlot({
+    ...envelope,
+    commitSequence: envelope.commitSequence + 1n,
+    lifecycle: LifecycleState.DELETING,
+    rootRef: { pbn: 0n, incarnation: 0n, crc: 0 },
+  });
+  await writeDiskRecords(workspace, [[META_KEYS[1 - slot]!, deleting]]);
+}
+
 /** Mount workspace 0, expect the mount to be refused, and expect `keys` to hold what they held. */
 async function expectRefusedUnchanged(
   open: OpenWorkspace,
   workspace: string,
   keys: readonly IDBValidKey[],
+  inspect?: (error: unknown) => void,
 ): Promise<void> {
   const before = await readDiskRecords(workspace, keys);
   const opened: unknown = await open(0).then(
@@ -165,10 +214,214 @@ async function expectRefusedUnchanged(
     (reason: unknown) => reason,
   );
   check(opened instanceof Error, `Expected the mount to be refused, got ${String(opened)}`);
+  inspect?.(opened);
   const after = await readDiskRecords(workspace, keys);
   keys.forEach((key, i) => {
     check(sameRecord(before[i], after[i]), `Refused mount changed ${JSON.stringify(key)}`);
   });
+}
+
+interface WorkspaceFixture {
+  readonly backend: Backend;
+  readonly workspace: string;
+  readonly filesystemWorkerURL: string | URL;
+}
+
+const FUTURE_FORMAT = FORMAT_MAJOR_V1 + 1;
+
+/** Open the fixture's volume through its backend's disk adapter and hand it to `use`. */
+async function withFixtureDisk(
+  fixture: WorkspaceFixture,
+  use: (disk: ExtentDisk) => Promise<void>,
+): Promise<void> {
+  const { backend, workspace, filesystemWorkerURL } = fixture;
+  if (backend === "indexeddb") {
+    await use(await IndexedDbExtentDisk.open({ workspaceId: workspace }));
+    return;
+  }
+  const url = new URL(filesystemWorkerURL, location.href);
+  url.hash = "#opfs-io";
+  const worker = new Worker(url, { type: "module" });
+  const { port1, port2 } = new MessageChannel();
+  try {
+    worker.postMessage({ type: "attach-port", port: port2 }, [port2]);
+    await use(await OpfsExtentDisk.open({ port: port1, dirName: workspace, incarnation: 1 }));
+  } finally {
+    port1.close();
+    port2.close();
+    worker.terminate();
+  }
+}
+
+/**
+ * Format a real version 1 volume, then publish a newer copy of its active superblock with `edit`
+ * applied and the slot CRC recomputed. The root record and every other v1 structure stay intact.
+ */
+async function seedSuperblock(
+  fixture: WorkspaceFixture,
+  edit: (view: DataView) => void,
+): Promise<void> {
+  await withFixtureDisk(fixture, async (disk) => {
+    await (await DiskfsDriver.open(disk, { formatIfEmpty: true })).release();
+  });
+  await withFixtureDisk(fixture, async (disk) => {
+    try {
+      const slots = [new Uint8Array(BLOCK_SIZE), new Uint8Array(BLOCK_SIZE)] as const;
+      await disk.readMeta(0, slots[0]);
+      await disk.readMeta(1, slots[1]);
+      const { activeSlot, envelope } = selectSuperblock(slots[0], slots[1]);
+      const slot = new Uint8Array(slots[activeSlot]);
+      const view = new DataView(slot.buffer);
+      view.setBigUint64(32, envelope.commitSequence + 1n, true);
+      edit(view);
+      view.setUint32(BLOCK_SIZE - 4, 0, true);
+      view.setUint32(BLOCK_SIZE - 4, crc32(slot, 0, BLOCK_SIZE), true);
+      await disk.claimOwnership();
+      await disk.publishRoot(envelope.commitSequence, activeSlot === 0 ? 1 : 0, slot);
+    } finally {
+      await disk.close();
+    }
+  });
+}
+
+const majorVersion = (major: number) => (view: DataView) => view.setUint32(8, major, true);
+
+/** Run one transaction on a volume's IndexedDB store and return what `body` read. */
+async function withDiskStore<T>(
+  workspace: string,
+  mode: IDBTransactionMode,
+  body: (store: IDBObjectStore) => Promise<T>,
+): Promise<T> {
+  const db = await idbRequest(indexedDB.open(workspaceDatabaseName(workspace)));
+  try {
+    const tx = db.transaction("disk", mode);
+    const done = new Promise<void>((resolve, reject) => {
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error);
+    });
+    const result = await body(tx.objectStore("disk"));
+    await done;
+    return result;
+  } finally {
+    db.close();
+  }
+}
+
+/** Replace the IndexedDB adapter's ownership-epoch control record of a formatted volume. */
+async function seedControlRecord(workspace: string, record: unknown): Promise<void> {
+  await (await IndexedDbExtentDisk.open({ workspaceId: workspace })).close();
+  await withDiskStore(workspace, "readwrite", (store) =>
+    idbRequest(store.put(record, ["ctrl", "epoch"])),
+  );
+}
+
+function readControlRecord(workspace: string): Promise<unknown> {
+  return withDiskStore(workspace, "readonly", (store) => idbRequest(store.get(["ctrl", "epoch"])));
+}
+
+/** Run `body` on a catalog connection, closing it after; the catalog store is made if missing. */
+async function withCatalogStore<T>(
+  mode: IDBTransactionMode,
+  body: (store: IDBObjectStore) => Promise<T>,
+): Promise<T> {
+  const request = indexedDB.open(WORKSPACE_CATALOG_NAME, 1);
+  request.onupgradeneeded = () => request.result.createObjectStore(WORKSPACE_CATALOG_STORE);
+  const db = await idbRequest(request);
+  try {
+    const tx = db.transaction(WORKSPACE_CATALOG_STORE, mode);
+    const done = new Promise<void>((resolve, reject) => {
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error);
+    });
+    const result = await body(tx.objectStore(WORKSPACE_CATALOG_STORE));
+    await done;
+    return result;
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * Run `body` with `workspace` catalogued as a removal a closed page left `deleting`, then drop the
+ * catalog row. The workspace's database itself belongs to the case's storage cleanup.
+ */
+async function withRemovalTombstone(workspace: string, body: () => Promise<void>): Promise<void> {
+  const info = {
+    id: workspace,
+    name: "tombstone",
+    backend: "indexeddb",
+    format: "waffle-diskfs-v1",
+    retention: "unknown",
+    metadata: {},
+    metadataVersion: 1,
+  };
+  const row = { info, state: "active", slots: ["deleting", "deleting"] };
+  await withCatalogStore("readwrite", (store) => idbRequest(store.put(row, workspace)));
+  try {
+    await body();
+  } finally {
+    await withCatalogStore("readwrite", (store) => idbRequest(store.delete(workspace)));
+  }
+}
+
+function catalogSlots(workspace: string): Promise<unknown> {
+  return withCatalogStore("readonly", async (store) => {
+    const row = (await idbRequest(store.get(workspace))) as { slots?: unknown } | undefined;
+    return row?.slots;
+  });
+}
+
+/** Start a runtime on the fixture's volume and check the error its filesystem start reports. */
+async function expectStartupError(
+  fixture: WorkspaceFixture,
+  inspect: (error: unknown) => void,
+): Promise<void> {
+  const { createRuntime } = await import("../runtime.js");
+  const runtime = createRuntime({
+    filesystem: { storage: fixture.backend, name: fixture.workspace },
+    workers: { fs: fixture.filesystemWorkerURL },
+  });
+  let startupError: unknown;
+  try {
+    startupError = await runtime.filesystem.ready().then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+    check(startupError !== undefined, "Filesystem started on a volume it must refuse");
+    inspect(startupError);
+  } finally {
+    // Disposal reports the startup error that prevented the filesystem drain.
+    await runtime.dispose().catch((error: unknown) => {
+      if (startupError === undefined || error !== startupError) throw error;
+    });
+  }
+}
+
+/** Damage stays a retryable I/O error: callers offer deletion only for UNSUPPORTED_FORMAT. */
+function expectCorrupt(message: string): (error: unknown) => void {
+  return (error) => {
+    check(
+      !(error instanceof VfsError),
+      `Expected an I/O error, got VfsError ${(error as VfsError).code}`,
+    );
+    check(
+      isVfsErrnoError(error) && error.errno === Errno.EIO,
+      `Expected EIO, got ${String(error)}`,
+    );
+    check(error.message === message, `Wrong corrupt-disk reason: ${error.message}`);
+  };
+}
+
+function expectUnsupported(message: string): (error: unknown) => void {
+  return (error) => {
+    check(
+      error instanceof VfsError && error.code === "UNSUPPORTED_FORMAT",
+      `Expected VfsError UNSUPPORTED_FORMAT, got ${String(error)}`,
+    );
+    check(error.message === message, `Wrong unsupported-format reason: ${error.message}`);
+  };
 }
 
 /** Bytes a closed diskfs volume occupies: its IndexedDB block records or its OPFS files. */
@@ -416,7 +669,373 @@ async function raceReplacements(filesystem: SharedFilesystem): Promise<void> {
   );
 }
 
+/** IndexedDB control records: only a well-formed future schema reports UNSUPPORTED_FORMAT. */
+function controlRecordCases(): readonly WorkspaceCase[] {
+  const corrupt = "an I/O error, never UNSUPPORTED_FORMAT";
+  const table: readonly [string, unknown, (error: unknown) => void][] = [
+    [
+      `a control record without a schema as ${corrupt}`,
+      { epoch: 1 },
+      expectCorrupt("Malformed IndexedDB adapter control schema: undefined"),
+    ],
+    [
+      `a non-numeric control schema as ${corrupt}`,
+      { schema: "1", epoch: 1 },
+      expectCorrupt("Malformed IndexedDB adapter control schema: 1"),
+    ],
+    [
+      `a future control schema without an epoch as ${corrupt}`,
+      { schema: 2 },
+      expectCorrupt("Malformed IndexedDB adapter ownership epoch: undefined"),
+    ],
+    [
+      `a future control schema with an infinite epoch as ${corrupt}`,
+      { schema: 2, epoch: Infinity },
+      expectCorrupt("Malformed IndexedDB adapter ownership epoch: Infinity"),
+    ],
+    [
+      `an array control record as ${corrupt}`,
+      Object.assign([], { schema: 2, epoch: 1 }),
+      expectCorrupt("IndexedDB adapter control record is malformed"),
+    ],
+    [
+      "a future control schema as UNSUPPORTED_FORMAT",
+      { schema: 2, epoch: 1 },
+      expectUnsupported("Unknown IndexedDB adapter control schema: 2"),
+    ],
+  ];
+  return table.map(([what, record, inspect]) => ({
+    label: `reports ${what}`,
+    workspaces: 1,
+    backends: ["indexeddb"],
+    async run(_open, _measure, _workspace, fixture) {
+      const disk = fixture(0);
+      await seedControlRecord(disk.workspace, record);
+      await expectStartupError(disk, inspect);
+    },
+  }));
+}
+
+/**
+ * Rewrite a closed volume's active root as root record version 2 under its version 1 superblock,
+ * with the root checksum and the superblock's copy of it recomputed.
+ */
+async function seedRootVersion2(workspace: string, rootKey: IDBValidKey): Promise<void> {
+  const { envelope, slot } = await newestSlot(workspace);
+  const [stored] = await readDiskRecords(workspace, [rootKey]);
+  check(stored?.value instanceof Uint8Array, "The active root block is missing");
+  const root = new Uint8Array(stored.value);
+  const view = new DataView(root.buffer);
+  view.setUint32(4, 2, true);
+  const crc = crc32(root, 0, BLOCK_SIZE - 4);
+  view.setUint32(BLOCK_SIZE - 4, crc, true);
+  const superblock = encodeSuperblockSlot({ ...envelope, rootRef: { ...envelope.rootRef, crc } });
+  await writeDiskRecords(workspace, [
+    [rootKey, root],
+    [META_KEYS[slot]!, superblock],
+  ]);
+}
+
+type Damage = (workspace: string, rootKey: IDBValidKey) => Promise<void>;
+
+/** Move the newest superblock to `["meta", 0, "stray"]`, which no slot read takes. */
+async function seedStraySuperblock(workspace: string): Promise<void> {
+  const { slot } = await newestSlot(workspace);
+  const [stored] = await readDiskRecords(workspace, [META_KEYS[slot]!]);
+  await writeDiskRecords(workspace, [[["meta", 0, "stray"], stored!.value]], META_KEYS);
+}
+
+/** Leave only that stray superblock: every other record, the blocks included, is gone. */
+async function seedLoneStraySuperblock(workspace: string): Promise<void> {
+  await seedStraySuperblock(workspace);
+  const db = await openDiskDatabase(workspace);
+  const keys = await new Promise<IDBValidKey[]>((resolve, reject) => {
+    const req = db.transaction("disk", "readonly").objectStore("disk").getAllKeys();
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  }).finally(() => db.close());
+  const stray = JSON.stringify(["meta", 0, "stray"]);
+  await writeDiskRecords(
+    workspace,
+    [],
+    keys.filter((key) => JSON.stringify(key) !== stray),
+  );
+}
+
+const SLOTLESS_BLOCKS = "IndexedDB volume has blocks but no superblock slots";
+const RECORD_WITHOUT_CONTROL =
+  "IndexedDB volume has a record but no ownership control record or superblock slots";
+
+/**
+ * Damage a mount must report as an I/O error, never as a newer format or an empty volume. Each
+ * applies to a written, closed volume, under a future control schema or with no control record.
+ */
+function controlRecordDamageCases(): readonly WorkspaceCase[] {
+  const future = { schema: 2, epoch: 1 };
+  const table: readonly (readonly [string, Damage, string, typeof future | undefined])[] = [
+    [
+      "a missing root block",
+      (name, root) => writeDiskRecords(name, [], [root]),
+      "Missing root record block",
+      future,
+    ],
+    [
+      "blocks without superblock slots",
+      (name) => writeDiskRecords(name, [], META_KEYS),
+      SLOTLESS_BLOCKS,
+      future,
+    ],
+    [
+      "a stray key between the superblock slots",
+      (name) => writeDiskRecords(name, [[["meta", 0.5], new Uint8Array(BLOCK_SIZE)]], META_KEYS),
+      SLOTLESS_BLOCKS,
+      future,
+    ],
+    ["a superblock at a key extending slot 0", seedStraySuperblock, SLOTLESS_BLOCKS, future],
+    [
+      "a root of another version",
+      seedRootVersion2,
+      "Root record version 2 under a version 1 superblock",
+      future,
+    ],
+    [
+      "a superblock at a key extending slot 0",
+      seedStraySuperblock,
+      RECORD_WITHOUT_CONTROL,
+      undefined,
+    ],
+    [
+      "a lone superblock at a key extending slot 0",
+      seedLoneStraySuperblock,
+      RECORD_WITHOUT_CONTROL,
+      undefined,
+    ],
+  ];
+  return table.map(([what, damage, message, control]) => ({
+    label: control
+      ? `reports a future control schema over ${what} as an I/O error`
+      : `reports ${what} without a control record as an I/O error, never formatting`,
+    workspaces: 1,
+    backends: ["indexeddb"],
+    async run(open, _physical, workspace) {
+      const first = await open(0);
+      await first.writeFile("/kept.txt", "kept");
+      await first.dispose();
+      const name = workspace(0);
+      const root = await activeRootKey(name);
+      await damage(name, root);
+      if (control) await writeDiskRecords(name, [[EPOCH_KEY, control]]);
+      else await writeDiskRecords(name, [], [EPOCH_KEY]);
+      await expectRefusedUnchanged(
+        open,
+        name,
+        [EPOCH_KEY, ...META_KEYS, root],
+        expectCorrupt(message),
+      );
+    },
+  }));
+}
+
+/** The names in an OPFS directory, sorted, with a trailing slash on directories. */
+async function entryNames(dir: FileSystemDirectoryHandle): Promise<string[]> {
+  const names: string[] = [];
+  for await (const [name, handle] of dir as unknown as AsyncIterable<[string, FileSystemHandle]>) {
+    names.push(handle.kind === "directory" ? `${name}/` : name);
+  }
+  return names.sort();
+}
+
+type VolumeDamage = (volume: FileSystemDirectoryHandle) => Promise<unknown>;
+
+/**
+ * Damage to an OPFS diskfs volume that the legacy probe must report as an I/O error, never as a
+ * missing volume: each case leaves the extents and seeds a legacy `metadata` directory beside it.
+ */
+function legacyProbeDamageCases(): readonly WorkspaceCase[] {
+  const table: readonly (readonly [string, VolumeDamage, (name: string) => string])[] = [
+    [
+      "a diskfs meta entry of the wrong kind",
+      async (volume) => {
+        await volume.removeEntry("meta");
+        await volume.getDirectoryHandle("meta", { create: true });
+      },
+      () => 'OPFS entry "meta" is not a file',
+    ],
+    [
+      "diskfs extents without their meta file",
+      (volume) => volume.removeEntry("meta"),
+      (name) => `OPFS diskfs volume "${name}" has extent files but no "meta" file`,
+    ],
+  ];
+  return table.map(([what, damage, message]) => ({
+    label: `reports ${what} beside a legacy layout as an I/O error`,
+    workspaces: 1,
+    backends: ["opfs"],
+    async run(open, _physical, workspace) {
+      const first = await open(0);
+      await first.writeFile("/kept.txt", "kept");
+      await first.dispose();
+      const name = workspace(0);
+      const volume = await opfsVolumeDirectory(name);
+      check(volume, `No OPFS volume for ${name}`);
+      await damage(volume);
+      const legacyName = legacyOpfsDirectoryName(name);
+      try {
+        const root = await navigator.storage.getDirectory();
+        const legacy = await root.getDirectoryHandle(legacyName, { create: true });
+        await legacy.getDirectoryHandle("metadata", { create: true });
+        const before = await entryNames(volume);
+        const refused: unknown = await open(0).then(
+          (filesystem) => filesystem.dispose().then(() => undefined),
+          (error: unknown) => error,
+        );
+        check(refused !== undefined, `A volume with ${what} mounted`);
+        expectCorrupt(message(name))(refused);
+        const after = await entryNames(volume);
+        check(after.join() === before.join(), `The refusal changed the volume: ${after.join()}`);
+      } finally {
+        await removeOpfsDirectoryEntry(legacyName);
+      }
+    },
+  }));
+}
+
 const workspaceCases: readonly WorkspaceCase[] = [
+  ...legacyProbeDamageCases(),
+  {
+    label: "reports UNSUPPORTED_FORMAT when opening a future diskfs format",
+    workspaces: 1,
+    async run(_open, _measure, _workspace, fixture) {
+      const disk = fixture(0);
+      await seedSuperblock(disk, majorVersion(FUTURE_FORMAT));
+      await expectStartupError(
+        disk,
+        expectUnsupported(`Unsupported diskfs major version: ${FUTURE_FORMAT}`),
+      );
+    },
+  },
+  {
+    label: "reports a reserved diskfs major version as an I/O error, never UNSUPPORTED_FORMAT",
+    workspaces: 1,
+    async run(_open, _measure, _workspace, fixture) {
+      const disk = fixture(0);
+      await seedSuperblock(disk, majorVersion(0));
+      await expectStartupError(disk, expectCorrupt("Superblock major version 0 is reserved"));
+    },
+  },
+  {
+    label: "reports a future diskfs format with a damaged v1 invariant as an I/O error",
+    workspaces: 1,
+    async run(_open, _measure, _workspace, fixture) {
+      const disk = fixture(0);
+      await seedSuperblock(disk, (view) => {
+        majorVersion(FUTURE_FORMAT)(view);
+        view.setUint32(12, 128, true);
+        view.setUint8(100, 1);
+      });
+      await expectStartupError(disk, expectCorrupt("Superblock header length is 128, not 96"));
+    },
+  },
+  {
+    label: "treats a future diskfs meta record of the wrong length as torn, never as a format",
+    workspaces: 1,
+    backends: ["indexeddb"],
+    async run(open, _measure, _workspace, fixture) {
+      const disk = fixture(0);
+      await seedSuperblock(disk, majorVersion(FUTURE_FORMAT));
+      // Lengthen the newer slot's record by one byte: its first 4 KiB still checksum.
+      await withDiskStore(disk.workspace, "readwrite", async (store) => {
+        for (const slot of [0, 1]) {
+          const stored = (await idbRequest(store.get(["meta", slot]))) as Uint8Array;
+          const view = new DataView(stored.buffer, stored.byteOffset, stored.byteLength);
+          if (view.getUint32(8, true) !== FUTURE_FORMAT) continue;
+          await idbRequest(store.put(Uint8Array.from([...stored, 0]), ["meta", slot]));
+        }
+      });
+      // The torn newer slot falls back to the intact version 1 slot.
+      const filesystem = await open(0);
+      try {
+        check((await filesystem.stat("/"))?.kind === "dir", "The v1 root did not mount");
+      } finally {
+        await filesystem.dispose();
+      }
+    },
+  },
+  ...controlRecordCases(),
+  ...controlRecordDamageCases(),
+  {
+    label: "leaves a removal tombstone over a newer control schema for a build that reads it",
+    workspaces: 1,
+    backends: ["indexeddb"],
+    async run(_open, _measure, _workspace, fixture) {
+      const { workspace } = fixture(0);
+      const newer = { schema: 2, epoch: 1 };
+      await seedControlRecord(workspace, newer);
+      await withRemovalTombstone(workspace, async () => {
+        const { createBrowserWorkspacesApi } = await import("../vfs/public/browser-workspaces.js");
+        const api = createBrowserWorkspacesApi({
+          channelName: `waffle-storage-test-${crypto.randomUUID()}`,
+        });
+        await api.list();
+        // `remove` joins the removal the listing's sweep started, or runs its own.
+        const refusal = await api.remove(workspace).then(
+          () => undefined,
+          (error: unknown) => error,
+        );
+        check(
+          (refusal as { code?: unknown } | undefined)?.code === "UNSUPPORTED_FORMAT",
+          `Removing a newer-schema volume reported ${String(refusal)}`,
+        );
+        const stored = (await readControlRecord(workspace)) as typeof newer | undefined;
+        check(
+          stored?.schema === newer.schema && stored.epoch === newer.epoch,
+          "The refused removal deleted or rewrote the newer control record",
+        );
+        const slots = (await catalogSlots(workspace)) as readonly string[] | undefined;
+        check(
+          slots?.[0] === "deleting" && slots[1] === "deleting",
+          `The refused removal changed the tombstone to ${String(slots)}`,
+        );
+      });
+    },
+  },
+  {
+    label: "reports a stored undefined control record as an I/O error and leaves it in place",
+    workspaces: 1,
+    backends: ["indexeddb"],
+    async run(_open, _measure, _workspace, fixture) {
+      const disk = fixture(0);
+      await seedControlRecord(disk.workspace, undefined);
+      await expectStartupError(
+        disk,
+        expectCorrupt("IndexedDB adapter control record is malformed"),
+      );
+      const present = await withDiskStore(disk.workspace, "readonly", (store) =>
+        idbRequest(store.count(["ctrl", "epoch"])),
+      );
+      const stored = await readControlRecord(disk.workspace);
+      check(present === 1 && stored === undefined, "The refused open rewrote the control record");
+    },
+  },
+  {
+    label: "refuses to advance an exhausted ownership epoch and leaves the record as it was",
+    workspaces: 1,
+    backends: ["indexeddb"],
+    async run(_open, _measure, _workspace, fixture) {
+      const disk = fixture(0);
+      const record = { schema: 1, epoch: Number.MAX_SAFE_INTEGER };
+      await seedControlRecord(disk.workspace, record);
+      await expectStartupError(
+        disk,
+        expectCorrupt("IndexedDB adapter ownership epoch is exhausted"),
+      );
+      const stored = (await readControlRecord(disk.workspace)) as typeof record;
+      check(
+        stored.schema === record.schema && stored.epoch === record.epoch,
+        `The refused open rewrote the control record: ${JSON.stringify(stored)}`,
+      );
+    },
+  },
   {
     label: "refuses a damaged superblock slot instead of reformatting",
     workspaces: 1,
@@ -431,6 +1050,24 @@ const workspaceCases: readonly WorkspaceCase[] = [
     },
   },
   {
+    label: "refuses a volume whose control record is gone instead of restarting its epoch",
+    workspaces: 1,
+    backends: ["indexeddb"],
+    async run(open, _physical, workspace) {
+      const first = await open(0);
+      await first.writeFile("/kept.txt", "kept");
+      await first.dispose();
+      const name = workspace(0);
+      await writeDiskRecords(name, [], [EPOCH_KEY]);
+      await expectRefusedUnchanged(
+        open,
+        name,
+        [EPOCH_KEY, ...META_KEYS],
+        expectCorrupt("IndexedDB volume has superblock slots but no ownership control record"),
+      );
+    },
+  },
+  {
     label: "refuses a superblock slot that stores undefined instead of reformatting",
     workspaces: 1,
     backends: ["indexeddb"],
@@ -440,7 +1077,12 @@ const workspaceCases: readonly WorkspaceCase[] = [
       await first.dispose();
       const name = workspace(0);
       await writeDiskRecords(name, [[META_KEYS[0]!, undefined]], [META_KEYS[1]!]);
-      await expectRefusedUnchanged(open, name, [EPOCH_KEY, ...META_KEYS]);
+      await expectRefusedUnchanged(
+        open,
+        name,
+        [EPOCH_KEY, ...META_KEYS],
+        expectCorrupt("Both superblock slots are invalid or torn"),
+      );
     },
   },
   {
@@ -463,6 +1105,23 @@ const workspaceCases: readonly WorkspaceCase[] = [
       check(future.length > 0, "The volume has no superblock to rewrite");
       await writeDiskRecords(name, future);
       await expectRefusedUnchanged(open, name, [EPOCH_KEY, ...META_KEYS]);
+    },
+  },
+  {
+    label: "reports a deleting volume under a future control schema as UNSUPPORTED_FORMAT",
+    workspaces: 1,
+    backends: ["indexeddb"],
+    async run(open, _physical, workspace) {
+      await (await open(0)).dispose();
+      const name = workspace(0);
+      await seedDeletingSlot(name);
+      await writeDiskRecords(name, [[EPOCH_KEY, { schema: 2, epoch: 1 }]]);
+      await expectRefusedUnchanged(
+        open,
+        name,
+        [EPOCH_KEY, ...META_KEYS],
+        expectUnsupported("Unknown IndexedDB adapter control schema: 2"),
+      );
     },
   },
   {
@@ -711,8 +1370,13 @@ function backendCases(
         return filesystem;
       };
       const measure = (index: number) => physicalBytes(backend, workspace(index));
+      const fixture = (index: number): WorkspaceFixture => ({
+        backend,
+        workspace: workspace(index),
+        filesystemWorkerURL,
+      });
       await withStorageCleanup(
-        () => run(open, measure, workspace),
+        () => run(open, measure, workspace, fixture),
         async () => {
           for (const filesystem of opened) await filesystem.dispose().catch(() => {});
           for (const url of workerURLs) URL.revokeObjectURL(url);

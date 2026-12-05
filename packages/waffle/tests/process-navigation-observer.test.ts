@@ -11,7 +11,12 @@ import {
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
-import { captureDiagnostics, captureTail, wireText } from "./fixtures/navigation-wire-child.ts";
+import {
+  captureDiagnostics,
+  captureTail,
+  holdAtCheckpoint,
+  wireText,
+} from "./fixtures/navigation-wire-child.ts";
 
 const fixture = fileURLToPath(new URL("./fixtures/navigation-wire-child.ts", import.meta.url));
 const source = fileURLToPath(new URL("./process-navigation-observer.ts", import.meta.url));
@@ -48,11 +53,18 @@ function collect(directory: string): string[] {
     .map((path) => readFileSync(join(directory, path), "utf8"));
 }
 
+/**
+ * A hang cap, not a speed check: the observer bounds each of its own phases (5 s startup, 2 s per
+ * shutdown step) and fsyncs every snapshot, so a loaded machine legitimately takes many seconds.
+ */
+const childCapMs = 60_000;
+const testCapMs = 90_000;
+
 async function deadline<T>(operation: Promise<T>): Promise<T> {
   const limit = Promise.withResolvers<never>();
   const timer = setTimeout(
     () => limit.reject(new Error("Controlled child deadline exceeded")),
-    10000,
+    childCapMs,
   );
   try {
     return await Promise.race([operation, limit.promise]);
@@ -243,30 +255,30 @@ async function controlledInterruption(
 test(
   "collects exact wire/error/counter evidence before interrupted scratch cleanup without replacing primary failure",
   () => controlledInterruption("SIGTERM"),
-  15000,
+  testCapMs,
 );
 test(
   "retains a bounded durable wire checkpoint when the observer is killed before cleanup",
   () => controlledInterruption("SIGKILL"),
-  15000,
+  testCapMs,
 );
 
 test(
   "bounds durable snapshots and accounts for evicted wire bytes",
   () => controlledInterruption("SIGTERM", true),
-  15000,
+  testCapMs,
 );
 
 test(
   "retains consumed streams without waiting for failure or stop emission",
   () => controlledInterruption("SIGKILL", false, true),
-  15000,
+  testCapMs,
 );
 
 test(
   "preserves primary failure and cleanup when later snapshot persistence fails",
   () => controlledInterruption("SIGTERM", false, false, true),
-  15000,
+  testCapMs,
 );
 
 async function assertSetup(
@@ -303,30 +315,35 @@ async function assertSetup(
   }
 }
 
-test("rejects missing, relative and disposable evidence paths before capture, while disabled capture stays inert", async () => {
-  const root = mkdtempSync(
-    join(process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(), "waffle-wire-retention-"),
-  );
-  try {
-    const scratch = join(root, "scratch");
-    mkdirSync(scratch);
-    const observer = writeObserver(scratch);
-    const unsafe = join(scratch, "evidence");
-    mkdirSync(unsafe);
-    const alias = join(root, "alias");
-    symlinkSync(unsafe, alias);
-    await assertSetup(observer, scratch, "", "absolute task-owned");
-    await assertSetup(observer, scratch, "relative", "absolute task-owned");
-    await assertSetup(observer, scratch, scratch, "outside disposable TMPDIR");
-    await assertSetup(observer, scratch, alias, "outside disposable TMPDIR");
-    await assertSetup(observer, scratch, "", undefined, "0");
-    expect(readdirSync(unsafe)).toEqual([]);
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
-}, 15000);
+test(
+  "rejects missing, relative and disposable evidence paths before capture, while disabled capture stays inert",
+  async () => {
+    const root = mkdtempSync(
+      join(process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(), "waffle-wire-retention-"),
+    );
+    try {
+      const scratch = join(root, "scratch");
+      mkdirSync(scratch);
+      const observer = writeObserver(scratch);
+      const unsafe = join(scratch, "evidence");
+      mkdirSync(unsafe);
+      const alias = join(root, "alias");
+      symlinkSync(unsafe, alias);
+      await assertSetup(observer, scratch, "", "absolute task-owned");
+      await assertSetup(observer, scratch, "relative", "absolute task-owned");
+      await assertSetup(observer, scratch, scratch, "outside disposable TMPDIR");
+      await assertSetup(observer, scratch, alias, "outside disposable TMPDIR");
+      await assertSetup(observer, scratch, "", undefined, "0");
+      expect(readdirSync(unsafe)).toEqual([]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  },
+  testCapMs,
+);
 
-test("strict capture admission rejects a lost durable sink before any navigation", async () => {
+/** Strict admission's setup child, held for `pauseMs` at its checkpoint once its capture started. */
+async function strictAdmission(pauseMs = 0): Promise<void> {
   const root = mkdtempSync(
     join(process.env.STORAGE_SCRATCH_ROOT ?? tmpdir(), "waffle-wire-preflight-"),
   );
@@ -345,6 +362,7 @@ test("strict capture admission rejects a lost durable sink before any navigation
         PROCESS_NAVIGATION_WIRE_DIR: evidence,
         OBSERVER_PATH: observer,
         WIRE_STRICT: "1",
+        WIRE_SETUP_HOLD: pauseMs > 0 ? "1" : "0",
       },
       stdin: "ignore",
       stdout: "pipe",
@@ -353,7 +371,12 @@ test("strict capture admission rejects a lost durable sink before any navigation
     });
     const output = new Response(child.stdout).text();
     const errors = new Response(child.stderr).text();
-    expect(await deadline(child.exited)).toBe(24);
+    // The stall lands inside the deadline, as a loaded machine's would.
+    const [status] = await Promise.all([
+      deadline(child.exited),
+      pauseMs > 0 ? holdAtCheckpoint(child.pid, () => Bun.sleep(pauseMs)) : undefined,
+    ]);
+    expect(status).toBe(24);
     expect(await output).toContain("PROCESS_NAVIGATION_CAPTURE_OWNER");
     expect(await errors).toContain("durable sink");
   } finally {
@@ -361,4 +384,16 @@ test("strict capture admission rejects a lost durable sink before any navigation
     if (child) await child.exited;
     rmSync(root, { recursive: true, force: true });
   }
-}, 15000);
+}
+
+test(
+  "strict capture admission rejects a lost durable sink before any navigation",
+  () => strictAdmission(),
+  testCapMs,
+);
+
+test.if(process.platform === "linux")(
+  "strict capture admission waits out a setup child stalled past ten seconds",
+  () => strictAdmission(11_000),
+  testCapMs,
+);

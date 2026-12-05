@@ -24,7 +24,7 @@ import {
   type DiskInode,
 } from "./codec.js";
 import { Sha256Hasher } from "./crc32.js";
-import type { ExtentDisk, ExtentWriteBatchItem } from "./disk.js";
+import { VolumeChangedError, type ExtentDisk, type ExtentWriteBatchItem } from "./disk.js";
 import {
   CorruptDiskError,
   FORMAT_MAJOR_V1,
@@ -32,6 +32,7 @@ import {
   isAllZeroBytes,
   selectSuperblock,
   unpackPbn,
+  type SuperblockEnvelope,
 } from "./format.js";
 import {
   KeyTag,
@@ -43,7 +44,13 @@ import {
   encodeFileBlockPrefix,
   encodeU64Key,
 } from "./keys.js";
-import { createEmptyRoots, decodeRootRecord, type RootRecord } from "./root-record.js";
+import {
+  createEmptyRoots,
+  declaresVersion1Root,
+  decodeRootRecord,
+  verifyRootEnvelope,
+  type RootRecord,
+} from "./root-record.js";
 import {
   cleanupFileStage,
   encodeOpIdKey,
@@ -95,34 +102,53 @@ interface BootstrapOptions {
   readonly gid?: number;
 }
 
+/**
+ * Validate the volume, then claim the disk, so a refused volume is left as it was. A claim that
+ * finds the backend's format changed since the validation validates and claims once more, under
+ * the same workspace lock; a second change, or cancellation, rejects.
+ */
+export async function validateAndClaimDiskfsVolume(
+  disk: ExtentDisk,
+  options: BootstrapOptions,
+): Promise<void> {
+  await bootstrapDiskfsVolume(disk, options);
+  try {
+    await disk.claimOwnership();
+    return;
+  } catch (error) {
+    if (!(error instanceof VolumeChangedError)) throw error;
+  }
+  await bootstrapDiskfsVolume(disk, options);
+  await disk.claimOwnership();
+}
+
 /** Validate and load existing diskfs superblock + root record, or prepare fresh volume state. */
 export async function bootstrapDiskfsVolume(
   disk: ExtentDisk,
   options: BootstrapOptions,
 ): Promise<VolumeBootstrapResult> {
-  // One snapshot of both slots and the root they select, validated before the root is read.
-  const head = await disk.readVolumeHead((slot0, slot1) => {
+  // One snapshot of the backend's format, both slots and the root they select, validated before
+  // the root is read.
+  const head = await disk.readVolumeHead((slot0, slot1, unsupportedFormat) => {
     if (isAllZeroBytes(slot0) && isAllZeroBytes(slot1)) return undefined;
-    const { envelope } = selectSuperblock(slot0, slot1, options.expectedUuid);
+    const { envelope, unsupported } = selectSuperblock(slot0, slot1, options.expectedUuid);
     if (envelope.lifecycle !== LifecycleState.ACTIVE) {
+      // A newer format's volume is never reported as one this build may finish deleting.
+      const newer = unsupported ?? unsupportedFormat;
+      if (newer) throw new CorruptDiskError("UNSUPPORTED_FORMAT", newer);
       throw new CorruptDiskError("DELETED_WORKSPACE", "Volume is deleting or deleted");
     }
     return unpackPbn(envelope.rootRef.pbn);
   });
-  if (!head.root) return freshVolume(disk, options);
+  if (!head.root) return freshVolume(disk, options, head.unsupportedFormat);
 
-  const { envelope, activeSlot, forcedReadOnly } = selectSuperblock(
-    head.slot0,
-    head.slot1,
-    options.expectedUuid,
-  );
+  const selection = selectSuperblock(head.slot0, head.slot1, options.expectedUuid);
+  const { envelope, activeSlot, forcedReadOnly } = selection;
   const effectiveReadOnly = Boolean(disk.readOnly || options.readOnly || forcedReadOnly);
-  const rootRecord = decodeRootRecord(head.root, envelope.rootRef);
-  if (rootRecord.highWaterMark !== envelope.highWaterMark) {
-    throw new CorruptDiskError(
-      "CORRUPT_DISK",
-      "Superblock highWaterMark does not match root record",
-    );
+  // The root is checked against the superblock's own format; the backend's comes after.
+  const rootRecord = classifiedRootRecord(head.root, envelope, selection.unsupported);
+  if (head.unsupportedFormat) {
+    throw new CorruptDiskError("UNSUPPORTED_FORMAT", head.unsupportedFormat);
   }
   return {
     fresh: false,
@@ -134,14 +160,50 @@ export async function bootstrapDiskfsVolume(
   };
 }
 
-/** State for formatting a volume whose superblock slots are both empty. */
-function freshVolume(disk: ExtentDisk, options: BootstrapOptions): VolumeBootstrapResult {
+/**
+ * Decode the active root record, reporting UNSUPPORTED_FORMAT (`unsupported`, from a newer
+ * major version or unknown incompatible feature) only for a volume a version 1 reader finds
+ * intact. The root's checksum and incarnation verify first under any superblock. A root that
+ * still declares itself version 1 must then decode in full and match the superblock's
+ * high-water mark, so damage there never reads as a newer format; only a root in another
+ * layout is opaque to this build.
+ */
+function classifiedRootRecord(
+  page: Uint8Array,
+  envelope: SuperblockEnvelope,
+  unsupported: string | undefined,
+): RootRecord {
+  verifyRootEnvelope(page, envelope.rootRef);
+  if (unsupported && !declaresVersion1Root(page)) {
+    throw new CorruptDiskError("UNSUPPORTED_FORMAT", unsupported);
+  }
+  const rootRecord = decodeRootRecord(page, envelope.rootRef);
+  if (rootRecord.highWaterMark !== envelope.highWaterMark) {
+    throw new CorruptDiskError(
+      "CORRUPT_DISK",
+      "Superblock highWaterMark does not match root record",
+    );
+  }
+  if (unsupported) throw new CorruptDiskError("UNSUPPORTED_FORMAT", unsupported);
+  return rootRecord;
+}
+
+/**
+ * State for formatting a volume whose superblock slots are both empty. A backend storage format
+ * newer than this build (`unsupportedFormat`) is refused once formatting is otherwise allowed.
+ */
+function freshVolume(
+  disk: ExtentDisk,
+  options: BootstrapOptions,
+  unsupportedFormat: string | undefined,
+): VolumeBootstrapResult {
   if (!options.formatIfEmpty) {
     throw new CorruptDiskError("CORRUPT_DISK", "No valid superblock found");
   }
   if (disk.readOnly || options.readOnly) {
     throw new VfsErrnoError(Errno.EROFS, "Cannot format a read-only disk");
   }
+  if (unsupportedFormat) throw new CorruptDiskError("UNSUPPORTED_FORMAT", unsupportedFormat);
   const now = nowNs();
   return {
     fresh: true,

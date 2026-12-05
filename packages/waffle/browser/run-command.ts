@@ -2,7 +2,12 @@ import { allocateSharedControl } from "../memory/control.js";
 import { commandTransferBytes } from "../proc/command-transfer.js";
 import { DescriptorTable, type Stream } from "../core/descriptors.js";
 import type { Runtime } from "../runtime.js";
-import { commandDisposals, commandOwners } from "./command-owner.js";
+import {
+  commandDisposals,
+  commandOwners,
+  releaseCommandRoot,
+  type CommandOwner,
+} from "./command-owner.js";
 import { controlLoad } from "../proc/control.js";
 import { directoryJob, findDirectoryProcess } from "../proc/directory.js";
 import type { PipeEndpoint } from "../proc/pipes.js";
@@ -156,6 +161,9 @@ class Command {
       this.leader.resolve(undefined);
       this.stopped.removeEventListener("abort", this.stop);
       this.disposeSignal.removeEventListener("abort", this.dispose);
+      // Nothing here reaches the root any more: no stop, wake or output drain.
+      if (this.root) releaseCommandRoot(this.root);
+      this.root = undefined;
     }
   }
 
@@ -167,18 +175,18 @@ class Command {
   private async run(): Promise<ProcessExit | null> {
     if (this.runtime.disposed) return this.disposed();
     if (this.stopped.aborted) return null;
-    const service = await Promise.race([this.runtime.processes(), this.abortSetup.promise]);
+    const channel = commandOwners.get(this.runtime);
+    if (!channel) throw new Error("Runtime has no command owner");
+    const owner = await Promise.race([channel(), this.abortSetup.promise]);
     if (this.runtime.disposed) return this.disposed();
-    if (!service || this.stopped.aborted) return null;
-    const owner = commandOwners.get(service);
-    if (!owner) throw new Error("Process service has no command owner");
-    await Promise.race([owner.ready(), this.abortSetup.promise]);
+    if (!owner || this.stopped.aborted) return null;
+    await Promise.race([owner.broker.ready(), this.abortSetup.promise]);
     if (this.runtime.disposed) return this.disposed();
     if (this.stopped.aborted) return null;
     return this.runInRoot(owner);
   }
 
-  private async runInRoot(owner: BrowserProcessBroker): Promise<ProcessExit | null> {
+  private async runInRoot({ broker: owner, identity }: CommandOwner): Promise<ProcessExit | null> {
     const transport = createWorkerProcessTransport({
       identity: this.runtime.identities.buffer,
       foreground: false,
@@ -187,7 +195,7 @@ class Command {
       ...transport,
       commandTransfer: allocateSharedControl(commandTransferBytes(transport.directory)),
     };
-    const filesystem = this.runtime.filesystem.createIdentity();
+    const filesystem = identity();
     this.owner = owner;
     this.root = root;
     let adopted = false;
@@ -212,6 +220,8 @@ class Command {
       if (!adopted) {
         this.runtime.filesystem.revoke(filesystem);
         this.runtime.filesystem.reap(filesystem);
+        // The kernel's release of the reaped pid fences any attachment the adoption made.
+        owner.commandRootFailed(root.pid, filesystem);
         throw error;
       }
       // The adopted root holds registrations, so a failure before or after the leader still

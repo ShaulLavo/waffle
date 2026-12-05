@@ -1,9 +1,12 @@
-import { expect, spyOn, test } from "bun:test";
+import { expect, setDefaultTimeout, spyOn, test } from "bun:test";
 import {
   BrowserObservation,
   WorkerCloseUnconfirmed,
 } from "../../testing/page-runner/browser-observation.js";
 import { HostConsumers } from "../../testing/page-runner/owned-consumers.js";
+import { SUBPROCESS_TEST_MS } from "../subprocess-caps.ts";
+
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 function fixture(cleanup: () => Promise<void> = async () => {}) {
   const consumers = new HostConsumers();

@@ -47,7 +47,7 @@ import {
 } from "../proc/types.js";
 import { type SignalTransport } from "../proc/signals.js";
 import { claimOutcome, readOutcome } from "../proc/outcome.js";
-import { WorkerProcessBroker } from "../proc/worker-broker.js";
+import { attemptEach, throwFailures, WorkerProcessBroker } from "../proc/worker-broker.js";
 import {
   captureTerminalLifetime,
   type TerminalProcessLifetime,
@@ -198,6 +198,8 @@ export class BrowserProcessBroker {
       registered: (pid) => this.transport.get(pid) !== undefined,
       executableName: (parentPid, executable) => this.images.executableName(parentPid, executable),
       discard: (token) => this.descriptors.discard().discard(token),
+      rollbackSpawn: (pid, staged) => this.images.rollbackSpawn(pid, staged),
+      handedOut: (transport) => this.images.handedOut(transport),
       admit: (transport, request, receipt) =>
         this.transport.admitSpawned(transport, request, receipt).finally(() => {
           this.retireRoots();
@@ -209,6 +211,7 @@ export class BrowserProcessBroker {
     const staging = new ExecStaging(options.filesystem, this.pipes, this.descriptors);
     this.transport = new WorkerProcessBroker({
       supervisor: () => this.ready(),
+      onTransportChanged: (pid) => this.images.transportChanged(pid),
       codec: (transport) => this.descriptors.forProcess(transport),
       discard: (token) => this.descriptors.discard().discard(token),
       onPipe: (handle) =>
@@ -300,6 +303,7 @@ export class BrowserProcessBroker {
         suspended: () => this.suspended,
         processOwnerImage: (transport, filesystem) => this.owners.image(transport, filesystem),
         retireProcessOwnerImage: (key) => this.owners.host.retireImage(key),
+        processOwnerImageStopped: (key, unmapped) => this.owners.host.imageStopped(key, unmapped),
         launchState: (context) => this.launchState(context),
         nativeReturn: (pid) => this.nativeLaunchReturns.get(pid),
         takeController: (pid) => this.takeImageController(pid),
@@ -618,7 +622,7 @@ export class BrowserProcessBroker {
       if (root && !this.options.table.job(root.job)?.members.size)
         this.options.table.removeJob(root.job);
       this.rootDirectories.forgetCompleted(pid);
-      this.commands.delete(pid);
+      const command = this.commands.delete(pid);
       this.rootDirectories.forgetReservation(pid);
       this.preparations.removeRoot(pid);
       this.commandLaunch.remove(pid);
@@ -628,7 +632,7 @@ export class BrowserProcessBroker {
       this.capturedControllerRevocations.delete(pid);
       this.quiescedControllers.delete(pid);
       this.revokedControllers.delete(pid);
-      this.owners.release(pid);
+      this.images.rootRetired(pid, command, this.owners.release(pid));
       this.rootDirectories.forgetTransport(pid);
       this.terminalOutputs.retire(pid);
       this.rootDirectories.forgetRegistry(pid);
@@ -675,6 +679,7 @@ export class BrowserProcessBroker {
     this.commands.register(transport, options, programs, this.options);
     try {
       await this.adoptRuntimeRoot(transport, options);
+      if (!this.options.processesPrivate?.()) this.images.exposeCommandRoot(transport);
       this.owners.registerCommandImage(transport);
     } catch (error) {
       if (!this.rootDirectories.transportFor(transport.pid)) this.commands.delete(transport.pid);
@@ -740,11 +745,24 @@ export class BrowserProcessBroker {
   processFaultSettled(): Promise<unknown> {
     return this.owners.faultSettled();
   }
+  /** Embedder code may now reach every live command root: their buffers keep their charges. */
+  exposeCommandRoots(): void {
+    for (const root of this.commands.roots()) this.images.exposeCommandRoot(root);
+  }
+  /**
+   * A command root whose adoption failed never ran: its lanes return once the kernel let go and
+   * no admitted transport names them, since a partial adoption may have left its transport.
+   */
+  commandRootFailed(pid: number, filesystem: FilesystemIdentity): void {
+    this.images.lanesStopped(pid, filesystem, true);
+  }
   async retireCommandRoot(root: WorkerProcessTransport): Promise<void> {
     const owner = this.observationOwners.get(root.pid);
     await this.quiesceProcess(root.pid);
     await this.rootExit(root.pid, 0);
     this.rootStopped(root.pid);
+    // A command root runs in this page: once the kernel let go, nothing else holds its lanes.
+    this.images.lanesStopped(root.pid, filesystemIdentity(root), true);
     await owner?.join();
     this.pipes.pump();
   }
@@ -940,8 +958,9 @@ export class BrowserProcessBroker {
   rejectRuntimeMessage(message: WorkerProcessMessage, senderPid?: number): void {
     this.admission.rejectRuntimeMessage(message, senderPid);
   }
+  /** `pid`'s admitted transport. Its caller may pass its lanes on: they keep their charges. */
   transportFor(pid: number): WorkerProcessTransport | undefined {
-    return this.transport.get(pid);
+    return this.images.handOut(pid);
   }
   /** Legacy handle ABIs have no job waiter; release their empty, unshared completion metadata. */
   releaseLegacyJob(job: number): void {
@@ -1128,19 +1147,10 @@ export class BrowserProcessBroker {
     if (adapter) pending.push(adapter);
     if (controller?.filesystem && !controller.acknowledged?.())
       pending.push(this.options.filesystem.quiesce(controller.filesystem));
-    if (this.images.has(pid)) {
-      const filesystem = this.images.filesystemFence(pid);
-      if (filesystem) pending.push(filesystem);
-    } else {
-      const transport = this.transport.get(pid);
-      if (transport) {
-        const filesystem = filesystemIdentity(transport);
-        // An adapter acknowledgement covers only its own identity, not another transport.
-        if (!controller?.filesystem || filesystem.sections !== controller.filesystem.sections) {
-          pending.push(this.options.filesystem.quiesce(filesystem));
-        }
-      }
-    }
+    const filesystem = this.images.has(pid)
+      ? this.images.filesystemFence(pid)
+      : this.images.pageFilesystemFence(pid, controller);
+    if (filesystem) pending.push(filesystem);
     const transport = this.transport.get(pid);
     if (transport && this.commands.contains(transport))
       return Promise.all(pending).then(() => this.commands.joinExec(transport));
@@ -1357,7 +1367,7 @@ export class BrowserProcessBroker {
     }, 4);
   }
   suspend(): void {
-    if (this.suspended) return;
+    if (this.suspended) return this.owners.host.retryStop();
     this.suspended = true;
     this.owners.host.dispose();
     this.preparations.cancel();
@@ -1395,8 +1405,9 @@ export class BrowserProcessBroker {
       } catch (error) {
         this.fences.set(pid, Promise.reject(error));
       }
-    this.transport.dispose();
-    this.supervisor?.dispose();
+    // Both run whatever the other throws; disposal reports every failure after its full teardown.
+    const steps = [() => this.transport.dispose(), () => this.supervisor?.dispose()];
+    throwFailures(attemptEach(steps), "Process broker suspension failed");
   }
   async quiesce(): Promise<void> {
     await this.transport.settled();
@@ -1467,89 +1478,80 @@ export class BrowserProcessBroker {
       }
     }
   }
+  get ownerStopFailure() {
+    return this.owners.host.stopFailure;
+  }
   dispose(): Promise<void> {
-    if (this.disposing) return this.disposing;
-    let resolve!: () => void, reject!: (error: unknown) => void;
-    const disposal = (this.disposing = new Promise<void>((accept, fail) => {
-      resolve = accept;
-      reject = fail;
-    }));
-    // Revocation callbacks may synchronously dispose their owner again.
-    try {
-      this.suspend();
-    } catch (error) {
-      reject(error);
-      return disposal;
-    }
-    void (async () => {
-      if (this.activation) {
-        try {
-          await this.activation;
-        } catch (error) {
-          this.report(error);
-        }
-        this.supervisor?.dispose();
-      }
-      await Promise.allSettled(this.diagnostics.drains());
-      await Promise.all(this.preparations.settlements());
-      await this.owners.receipts.fence();
-      await this.quiesce();
-      // A controller stop may release a physical handle, but cannot consume authority
-      // before a pending launcher acquires it. Then settle both stops before retirement.
-      await Promise.all(
-        Array.from(this.pendingLaunches?.values() ?? [], (launch) => launch.acquired).concat(
-          this.images.launches().map((launch) => launch.pending?.acquired ?? Promise.resolve()),
-        ),
-      );
-      const physicalHandles = this.supervisor?.retireFencedProcesses();
-      // Suspension freezes every owned pipe cursor; the filesystem fence above is still
-      // mandatory. Attempt and settle every physical stop even if another consumer fails.
-      const failedControllers = new Set<ProcessController>();
-      const stops = this.images.stopAll().concat(
-        Array.from(this.controllers, ([pid, controller]) =>
-          this.stopDisposalController(pid, controller, failedControllers),
-        ),
-        Array.from(this.retainedRootStops, ([pid, controller]) =>
-          this.stopDisposalController(pid, controller, failedControllers),
-        ),
-        Array.from(this.controllerStops?.values() ?? [], (stopping) => stopping.pending),
-        Array.from(this.pendingLaunches?.values() ?? [], (launch) => launch.settled).concat(
-          this.images.launches().map((launch) => launch.pending?.settled ?? Promise.resolve()),
-        ),
-      );
-      if (physicalHandles) stops.push(physicalHandles);
-      const errors: unknown[] = [];
-      for (const result of await Promise.allSettled(stops))
-        if (result.status === "rejected") errors.push(result.reason);
+    // OwnerRoots publishes the shared disposal promise before running synchronous revocations.
+    return this.owners.dispose(() => (this.disposing ??= this.disposeProcesses()));
+  }
+  private async disposeProcesses(): Promise<void> {
+    const errors = attemptEach([() => this.suspended || this.suspend()]);
+    if (this.activation) {
       try {
-        this.pipes.dispose();
+        await this.activation;
       } catch (error) {
-        errors.push(error);
+        this.report(error);
       }
-      for (const pid of Array.from(this.images.stops())) {
-        try {
-          await this.finalizeProcess(pid);
-        } catch (error) {
-          if (!errors.includes(error)) errors.push(error);
-        }
+      this.supervisor?.dispose();
+    }
+    await Promise.allSettled(this.diagnostics.drains());
+    await Promise.all(this.preparations.settlements());
+    await this.owners.receipts.fence();
+    await this.quiesce();
+    // A controller stop may release a physical handle, but cannot consume authority
+    // before a pending launcher acquires it. Then settle both stops before retirement.
+    await Promise.all(
+      Array.from(this.pendingLaunches?.values() ?? [], (launch) => launch.acquired).concat(
+        this.images.launches().map((launch) => launch.pending?.acquired ?? Promise.resolve()),
+      ),
+    );
+    const physicalHandles = this.supervisor?.retireFencedProcesses();
+    // Suspension freezes every owned pipe cursor; the filesystem fence above is still
+    // mandatory. Attempt and settle every physical stop even if another consumer fails.
+    const failedControllers = new Set<ProcessController>();
+    const stops = this.images.stopAll().concat(
+      Array.from(this.controllers, ([pid, controller]) =>
+        this.stopDisposalController(pid, controller, failedControllers),
+      ),
+      Array.from(this.retainedRootStops, ([pid, controller]) =>
+        this.stopDisposalController(pid, controller, failedControllers),
+      ),
+      Array.from(this.controllerStops?.values() ?? [], (stopping) => stopping.pending),
+      Array.from(this.pendingLaunches?.values() ?? [], (launch) => launch.settled).concat(
+        this.images.launches().map((launch) => launch.pending?.settled ?? Promise.resolve()),
+      ),
+    );
+    if (physicalHandles) stops.push(physicalHandles);
+    for (const result of await Promise.allSettled(stops))
+      if (result.status === "rejected") errors.push(result.reason);
+    try {
+      this.pipes.dispose();
+    } catch (error) {
+      errors.push(error);
+    }
+    for (const pid of Array.from(this.images.stops())) {
+      try {
+        await this.finalizeProcess(pid);
+      } catch (error) {
+        if (!errors.includes(error)) errors.push(error);
       }
-      for (const owner of Array.from(this.observationOwners.values())) {
-        const failures = await owner.stopAll();
-        for (const failure of failures) if (!errors.includes(failure)) errors.push(failure);
-      }
-      this.retireDisposedControllers(failedControllers, errors);
-      const unsettled = this.membership.unsettled();
-      if (unsettled)
-        errors.push(new Error(`${unsettled} memory group members have no proven physical stop`));
-      if (errors.length) {
-        const failure = new AggregateError(errors, "Process broker cleanup failed");
-        this.retirementGate.reject(failure);
-        throw failure;
-      }
-      this.retirementGate.resolve();
-      this.clearDisposedState();
-    })().then(resolve, reject);
-    return disposal;
+    }
+    for (const owner of Array.from(this.observationOwners.values())) {
+      const failures = await owner.stopAll();
+      for (const failure of failures) if (!errors.includes(failure)) errors.push(failure);
+    }
+    this.retireDisposedControllers(failedControllers, errors);
+    const unsettled = this.membership.unsettled();
+    if (unsettled)
+      errors.push(new Error(`${unsettled} memory group members have no proven physical stop`));
+    if (errors.length) {
+      const failure = new AggregateError(errors, "Process broker cleanup failed");
+      this.retirementGate.reject(failure);
+      throw failure;
+    }
+    this.retirementGate.resolve();
+    this.clearDisposedState();
   }
   private clearDisposedState(): void {
     this.rootDirectories.clear();

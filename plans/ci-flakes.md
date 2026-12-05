@@ -197,6 +197,16 @@ Each passed on rerun with no code change, and none touches the code those PRs ch
   assertion: --corrupt-range`. It recurred for `--malformed-map` in run 47312742410, and the
   cause is now found and fixed: see "GPU completions terminal decision" below.
 
+## WebKit IndexedDB page crash, 2026-12-04
+
+Run 47418842800 (job 145341688090, PR 941 at fd9340c9), browser matrix,
+`testing/storage-browser-runner.ts webkit`: "IndexedDB independent workspaces never observe each
+other's files" failed when the WebKit page crashed (`page crash` in the case diagnostics, right
+after it loaded `/fs-worker.js`), then `evaluate: Target page, context or browser has been
+closed`. The other 20 IndexedDB and 12 OPFS WebKit cases passed. PR 941 changes no storage or
+browser code, and this job passed at its four earlier heads, including d92d8773 with the same
+production change. No owner yet; the next occurrence needs WebKit stderr from the runner.
+
 ## Known cleanup limit
 
 `tests/process-root-navigation-diagnostic.test.ts` collector tests: after the 40 s readiness
@@ -256,6 +266,36 @@ prepared Node package exports", 5,013 ms) and the `beforeAll` hook of
 `WAFFLE_LIBC_FIXTURES` is unset. Both ran inside 41 network test files run together under the
 heavy runner, and both passed 3 of 3 when run on their own (about 1 s). Neither checks a duration.
 Next step: give each subprocess a generous explicit hang cap instead of the 5 s default.
+
+Again on 2026-12-04, during the full `bun run test` gate for PR 941 under the heavy runner:
+`packages/waffle/tests/runtime-facade.test.ts`, "a rejected disposal fence retains consumers,
+relays, filesystem ownership, and the page guard", timed out at 5,000 ms. Bun then killed its
+`evalPageReport` page subprocess (exit 143). The file passed 82 of 82, 3 times out of 3, on
+its own.
+
+Fixed. The page uses about 40 to 55 ms of CPU and waits on nothing; with fault injection it
+never blocks. A cold Bun or Node child that loads Waffle's source costs 50 to 400 ms of CPU, so on
+a contended runner it waits for a core, and Bun's 5 s default or a child limit of 2 to 5 s acts as
+a timing check. `tests/subprocess-caps.ts` now gives each of the 48 test files that start a
+subprocess a 30 s default (`SUBPROCESS_TEST_MS`), and every child limit under 20 s becomes
+`CHILD_LIMIT_MS` (20 s), inside the test's cap, so a hung child is still killed and reported.
+Bun applies the test timeout to synchronous spawns too, so `execFileSync` callers need no
+rewrite. Repro, base 42c55308 and head interleaved, the whole test process tree under
+`systemd-run --user --scope -p CPUQuota=N%`:
+
+- The nine files with tight child limits, at 5%: base failed 20 tests in each of 3 runs, the
+  head 0 in each of 3 (after the orphan fix below).
+- All 48 files, at 10%: base failed 6 and 5 tests in 2 runs, the head 0 and 0.
+
+The `preview1-socket-libc.test.ts` hook already has a 120 s cap on main.
+
+Lead, owned by PR 980: over a sequential `bun test ./tests` the test process grows from about 42
+to 240 threads and 1.5 to 2.5 GiB. A synchronous in-process test,
+`tests/terminal-read-fds.test.ts` "real WASI fd 0/1/2 reads and readiness share one foreground
+input cursor", ran 29 s late in such a run on 2026-12-05 (PR 921's gate) and passed 7 of 7, 5
+times out of 5, on its own. Stalls of the whole process, not of one subprocess, fit that growth.
+PR 980 found the thread and descriptor growth: three shared fixtures registered `afterEach` as
+they loaded, so only the first test file that imported each one tore down its Workers.
 
 ## Asset-load recovery worker wait, 2026-12-03
 
@@ -493,9 +533,12 @@ touches the reporter heartbeat.
   reading started, not after a fixed sleep.
 - `tests/page-runner/browser-controls-runner.test.ts`, "a descendant-held stderr pipe cannot block
   final results and outer cleanup": the runner's child exited from `SIGTERM` (143) instead of its
-  own exit code 23, so a cleanup bound fired before the child exited under load.
+  own exit code 23, so a cleanup bound fired before the child exited under load. Fixed: that bound
+  was the outer supervisor's 2 s `WAFFLE_BROWSER_TIMEOUT`, a hang guard that now sits inside the
+  child limit. At a 5% CPU quota it failed 3 of 3 runs before and passes 3 of 3 after.
 - The same file, "leading prepared flags keep each engine report and sidecars separate", hit Bun's
-  5 s default timeout, the same class as "Subprocess tests under Bun's 5 s default" above.
+  5 s default timeout, the same class as "Subprocess tests under Bun's 5 s default" above. Fixed
+  there.
 
 ## GPU completions terminal decision, 2026-12-04
 
@@ -514,3 +557,54 @@ guest returned `EPIPE` before the closed reply, so the C fixture failed at stage
 terminal only after every committed reply has drained. Two deterministic tests in
 `tests/gpu-integration.test.ts` fail on main and pass with the fix.
 
+
+## Package job hangs in `inherited-fd-review.test.ts`, 2026-12-04
+
+Since PR 872 (12:33Z) the core job's `bun run test --parallel=2` step hung about twice in
+roughly 32 completed runs, until the 35-minute job timeout. Run 47339409556 (386c727b) and
+run 47343448441 (PR 921 head d3aa994e) stopped after 17 and 24 of the file's 26 results; the
+worker had run the same files before it in both. Each stop came right after a passing test,
+before the next test's first blocking `spawn` through the threaded owner harness
+(`tests/owner-harness.ts`, `thread: true`). That spawn parks the test thread in an untimed
+`atomicsWait` until the owner thread answers on the lane, and Bun's per-test timeout cannot
+interrupt a synchronous wait. PR 921 did not cause it: 386c727b predates it.
+
+What this PR adds, as diagnostics rather than a fix:
+
+- The threaded owner harness has a watchdog thread. A lane request that stays PENDING or
+  CLAIMED for 60 s fails the spawn with EIO, and the harness's `dispose` throws a record:
+  the phase (PENDING: the owner never claimed it; CLAIMED: it is stuck serving it), how many
+  images it registered, how many requests reached its image ports, uncaught owner errors, and
+  whether its thread still answers a probe. The owner thread also faults the harness on an
+  escaped error or a `fault` message, as the page does in production.
+- CI runs the package tests through `tooling/test-stall/reporter.ts`. When no test starts or
+  ends for 300 s it prints the files in flight per test process and every thread's state and
+  native stack, then fails the step. Its supervisor runs `bun test` as an owned command and
+  retires everything the run started, including after a signal or the reporter's SIGKILL.
+- The watchdog's verdict and the owner's completion exclude each other: it cancels the exact
+  request with a compare-and-swap after its probe, and `OwnerLaneView.complete` publishes only
+  from the exact claimed word, so a spawn that finished is never reported as hung.
+
+Ruled out so far:
+
+- PR 932's change touched only `SpawnReceipts`, which a blocking spawn does not wait on.
+- A lost wakeup: the owner completes the lane before it increments and notifies the wake word.
+- A message posted on the image port while the port is still in transit to a fresh owner
+  Worker, with the sender then blocked: 1,000 rounds idle and 6,000 rounds on two cores with
+  CPU and disk load, no loss.
+- No local reproduction: the full suite at `--parallel=2` (also pinned to two cores), the file
+  alone 2,600 times and 3,900 times on one loaded core. With the watchdog in place: six full
+  suites through the stall reporter on four pinned cores at `--parallel=2`, with the chromium
+  storage matrix and disk churn competing on the same cores, and the hung CI worker's exact
+  128-file sequence ten times in one isolated worker on three loaded cores. No hang, and the
+  watchdog never fired on a spawn that was making progress.
+- The owner thread cannot fault a blocked guest in the harness on its own: before this PR, an
+  owner error or `fault` message went to the page, which shares the blocked thread. That gap
+  now closes (see above), so a hang that recurs with an owner error fails at once with EIO.
+
+Still open: the cause. Next time CI hangs, the failure carries the watchdog record or the
+stall report; start there. A PENDING record with no request delivered and a live owner points
+at MessagePort delivery to a freshly started owner Worker; CLAIMED points inside
+`serveSpawn`; a dead owner points at the Worker itself. A lane that went DONE never trips the
+watchdog: if the client missed its wake, the stall reporter fires instead, with the test file
+in flight and its main thread in a futex wait.

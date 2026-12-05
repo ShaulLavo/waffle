@@ -201,17 +201,15 @@ test("rev-parse resolves packed refs, annotated tags and detached or unborn HEAD
   await compare(root, ["--is-inside-work-tree"]);
 });
 
-test("rev-parse short honors numeric or no core.abbrev without running configuration", async (context) => {
+test("rev-parse short honors core.abbrev without running configuration", async (context) => {
   const { root } = await repository(context);
-  for (const value of ["10", "no"]) {
+  for (const value of ["10", "no", "auto", "41"]) {
     await git.setConfig({ fs: filesystem, dir: root, path: "core.abbrev", value });
     const before = await snapshot(root);
     await compare(root, ["--short", "HEAD"]);
     await compare(root, ["--short=8", "HEAD"]);
     assert.deepEqual(await snapshot(root), before);
   }
-  await git.setConfig({ fs: filesystem, dir: root, path: "core.abbrev", value: "auto" });
-  assert.equal((await query(root, ["--short", "HEAD"])).status, 129);
 });
 
 function collidingBlobs() {

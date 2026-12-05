@@ -1,5 +1,5 @@
 import { fileURLToPath } from "node:url";
-import { expect, test } from "bun:test";
+import { expect, setDefaultTimeout, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { runInNewContext } from "node:vm";
 import {
@@ -8,6 +8,9 @@ import {
   reviveTaggedCells,
   serializeTaggedCells,
 } from "../proc/control.ts";
+import { CHILD_LIMIT_MS, SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 test("tagged operands preserve signed values and full-width compare-exchange", () => {
   const cells = new BigInt64Array(new SharedArrayBuffer(8));
@@ -160,7 +163,7 @@ for (const timeout of [1, 25]) {
     const result = execFileSync(process.execPath, ["--eval", script], {
       encoding: "utf8",
       stdio: "pipe",
-      timeout: 2_000,
+      timeout: CHILD_LIMIT_MS,
     });
     expect(result.trim()).toBe("timed-out");
   });

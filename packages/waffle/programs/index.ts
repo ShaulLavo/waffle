@@ -7,6 +7,7 @@ import { fetchWasm } from "./download.js";
 import type { HostCommandDefinition } from "../proc/command.js";
 import type { RegisteredCommand } from "../proc/registry.js";
 import type { ProcessHandle } from "../proc/types.js";
+import { trustedLaunchers } from "../browser/command-owner.js";
 import { programLauncher } from "./preview1.js";
 
 /** One program package: its WASI programs and the absolute paths they are installed at. */
@@ -191,14 +192,16 @@ let installs = 0;
 export async function installPrograms(
   runtime: Runtime,
   packages: readonly ProgramPackage[],
-  options: InstallProgramsOptions = {},
+  given: InstallProgramsOptions = {},
 ): Promise<ProgramInstallation> {
   if (runtime.disposed) throw new Error("Runtime is disposed");
+  // Read each option once: the launcher installed is the one the trust decision saw.
+  const { signal, launcher, onLoad, launchInterpreter } = given;
+  const options: InstallProgramsOptions = { signal, launcher, onLoad, launchInterpreter };
   const activity = new Activity();
   const admission = new AbortController();
   const entries = programEntries(packages, activity, { ...options, signal: admission.signal });
   const installed: Installed = { runtime, packages, activity, admission, leases: [], created: [] };
-  const signal = options.signal;
   if (signal?.aborted) throw new Error("Program installation was cancelled");
   if (signal) {
     const close = () => {
@@ -369,8 +372,8 @@ function registerAdapters(
   entries: readonly Entry[],
   options: InstallProgramsOptions,
 ) {
-  const launch =
-    options.launcher === undefined ? programLauncher(installed.runtime) : options.launcher;
+  const custom = options.launcher;
+  const launch = custom === undefined ? programLauncher(installed.runtime) : custom;
   if (typeof launch !== "function") throw new TypeError("Program launcher is required");
   const install = ++installs;
   const adapters = new Map<ProgramLaunch | undefined, Map<string | undefined, string>>();
@@ -382,6 +385,8 @@ function registerAdapters(
     if (group.has(argv0)) continue;
     const name = `waffle:programs:${install}:${serial++}`;
     const launcher = trackedLauncher(launch, argv0, installed.activity, hook);
+    // Waffle's own Preview 1 launch never hands the process service to embedder code.
+    if (custom === undefined && hook === undefined) trustedLaunchers.add(launcher);
     installed.leases.push(installed.runtime.registerAdapter(name, launcher));
     group.set(argv0, name);
   }

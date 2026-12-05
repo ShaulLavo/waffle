@@ -1,5 +1,6 @@
 import { fixtureSpawnRequest as request } from "./fixtures/spawn-request.ts";
-import { afterEach, expect, spyOn, test } from "bun:test";
+import { afterEach, expect, setDefaultTimeout, spyOn, test } from "bun:test";
+import { collectGarbage } from "./collect-garbage.ts";
 import { Worker } from "node:worker_threads";
 import { DescriptorTable, type Stream } from "../core/descriptors.js";
 import { createTestVfsConnection, stageTestVfsSuccessor } from "./vfs-test-fs.js";
@@ -16,6 +17,9 @@ type WorkerPipeHost = import("../proc/worker-pipes.js").WorkerPipeHost;
 import type { ProcessContext } from "../proc/types.js";
 type ProcessError = import("../proc/types.js").ProcessError;
 import { isolatedProcess } from "./fixtures/isolated-process.js";
+
+// Above collectGarbage's 10 s hang cap, so it, not Bun's 5 s default, decides a failure.
+setDefaultTimeout(30_000);
 
 const isolated = await isolatedProcess();
 const Atomics = isolated.atomics;
@@ -712,12 +716,11 @@ async function churnChild(
   await f.flush();
   return { pid, reader };
 }
-async function liveAfterGc(refs: readonly WeakRef<object>[]): Promise<number> {
-  await Bun.sleep(0);
-  Bun.gc(true);
-  await Bun.sleep(0);
-  Bun.gc(true);
-  return refs.filter((ref) => ref.deref() !== undefined).length;
+/** How many of `refs` stay live once at most `allowed` do, or the collection hang cap passes. */
+async function liveAfterGc(refs: readonly WeakRef<object>[], allowed: number): Promise<number> {
+  const live = () => refs.filter((ref) => ref.deref() !== undefined).length;
+  await collectGarbage(() => live() <= allowed);
+  return live();
 }
 
 // Chromium holds about 4,096 pipe-sized shared buffers per page. Every child of a long-lived
@@ -737,8 +740,8 @@ test("a long-lived root's reaped children release their records and pipe buffers
     expect(f.pipes.size).toBe(0);
   }
   // A conservative stack scan may pin the last few; everything older must be gone.
-  expect(await liveAfterGc(held.records)).toBeLessThanOrEqual(8);
-  expect(await liveAfterGc(held.tokens)).toBeLessThanOrEqual(8);
+  expect(await liveAfterGc(held.records, 8)).toBeLessThanOrEqual(8);
+  expect(await liveAfterGc(held.tokens, 8)).toBeLessThanOrEqual(8);
   expect(f.diagnostics).toEqual([]);
   f.supervisor.exit(f.rootState.pid, 0);
   f.processes.releaseRoot(f.rootState.pid);
@@ -761,7 +764,7 @@ test("an unwaited zombie keeps its exit status but not its transferred pipe buff
     expect(f.supervisor.get(pid)?.retirement?.kind).toBe("complete");
     zombies.push(pid);
   }
-  expect(await liveAfterGc(held.tokens)).toBeLessThanOrEqual(4);
+  expect(await liveAfterGc(held.tokens, 4)).toBeLessThanOrEqual(4);
   // Zombie semantics: each child stays waitable with its status until the parent collects it.
   for (const [index, pid] of zombies.entries()) {
     expect(f.root.childExited(f.rootState.pid, pid)).toBe(true);

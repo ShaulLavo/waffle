@@ -73,9 +73,29 @@ function observeSharedOutcome(
   if (signal) supervisor.observeSignal(pid, signal);
 }
 
+/** Run every teardown step whatever the others throw, and return what they threw, in order. */
+export function attemptEach(steps: readonly (() => unknown)[]): unknown[] {
+  const failures: unknown[] = [];
+  for (const step of steps)
+    try {
+      step();
+    } catch (error) {
+      failures.push(error);
+    }
+  return failures;
+}
+
+/** Throw a single failure as it is, and several as one AggregateError. */
+export function throwFailures(failures: readonly unknown[], message: string): void {
+  if (failures.length > 1) throw new AggregateError(failures, message);
+  if (failures.length) throw failures[0];
+}
+
 export interface WorkerProcessBrokerOptions {
   /** Reuse the host's supervisor and executable registry, including its legacy Bun children. */
   supervisor(): Promise<ProcessSupervisor>;
+  /** The admitted transport for `pid` was replaced or dropped, such as when it was reaped. */
+  onTransportChanged?(pid: number): void;
   codec: WorkerDescriptorCodec | ((transport: WorkerProcessTransport) => WorkerDescriptorCodec);
   /** Releases transferred lifetimes even if constructing the importing codec fails. */
   discard?(token: unknown): void;
@@ -216,7 +236,7 @@ export class WorkerProcessBroker {
     const existing = this.get(state.pid);
     if (existing && workerProcessDirectoryId(existing) !== workerProcessDirectoryId(transport))
       throw new TypeError("process identity is already registered");
-    this.transports.set(state.pid, transport);
+    this.setTransport(state.pid, transport);
     this.directories.set(workerProcessDirectoryId(transport), transport);
   }
   /** Drop one completed root directory only after all descendant consumers and jobs retire. */
@@ -246,13 +266,21 @@ export class WorkerProcessBroker {
       collectDirectoryJob(root.directory, ownJob.group.slot, state.job);
     for (const [member, transport] of this.transports) {
       if (workerProcessDirectoryId(transport) !== directory) continue;
-      this.transports.delete(member);
+      this.dropTransport(member);
       this.failedCleanup.delete(member);
     }
     this.directories.delete(directory);
   }
   get(pid: number): WorkerProcessTransport | undefined {
     return this.transports.get(pid);
+  }
+  private setTransport(pid: number, transport: WorkerProcessTransport): void {
+    this.transports.set(pid, transport);
+    this.options.onTransportChanged?.(pid);
+  }
+  private dropTransport(pid: number): void {
+    if (!this.transports.delete(pid)) return;
+    this.options.onTransportChanged?.(pid);
   }
   getIdentity(pid: number, directory?: string): WorkerProcessTransport | undefined {
     const existing = this.get(pid);
@@ -278,7 +306,7 @@ export class WorkerProcessBroker {
       collectDirectoryJob(shared.root.directory, shared.group.slot, job);
     for (const [pid, transport] of this.transports) {
       if (this.transportJob(pid, transport, job) !== job) continue;
-      this.transports.delete(pid);
+      this.dropTransport(pid);
       this.failedCleanup.delete(pid);
     }
   }
@@ -358,7 +386,7 @@ export class WorkerProcessBroker {
               throw error;
             if (error.errno === ProcessErrno.AGAIN) return;
           }
-          this.transports.delete(record.pid);
+          this.dropTransport(record.pid);
           this.failedCleanup.delete(record.pid);
         });
         const stopReap = supervisor.onJobReap((job) => this.reapTransports(job));
@@ -387,7 +415,7 @@ export class WorkerProcessBroker {
     } catch (error) {
       if (!isCollectedProcess(error)) throw error;
     }
-    this.transports.delete(pid);
+    this.dropTransport(pid);
     this.failedCleanup.delete(pid);
   }
   /**
@@ -635,7 +663,7 @@ export class WorkerProcessBroker {
             transport.generation,
           );
           this.accesses.revoke(transport.pid, workerProcessDirectoryId(transport));
-          this.transports.set(transport.pid, transport);
+          this.setTransport(transport.pid, transport);
           this.confirmExec(transport);
         },
         discard: (staged) =>
@@ -689,7 +717,7 @@ export class WorkerProcessBroker {
       }
       codec = this.codec(transport);
       // Transferred endpoints belong to this child, not the parent's mutable or reaped table.
-      this.transports.set(state.pid, transport);
+      this.setTransport(state.pid, transport);
       reason = "reservation-failed";
       supervisor.reserveAdmittedSpawn(
         state.parentPid,
@@ -781,7 +809,7 @@ export class WorkerProcessBroker {
         if (!isCollectedProcess(error)) throw error;
         if (record?.result) supervisor.table.remove(pid);
         if (!record || record.result) {
-          this.transports.delete(pid);
+          this.dropTransport(pid);
           this.failedCleanup.delete(pid);
         }
       }
@@ -929,7 +957,7 @@ export class WorkerProcessBroker {
         this.throwCleanupErrors(errors, "Spawn transfer cleanup failed");
       return;
     }
-    this.transports.set(state.pid, transport);
+    this.setTransport(state.pid, transport);
     this.failedCleanup.add(state.pid);
     claimOutcome(state.signals.outcome, startFailure(error), undefined, describeStartError(error));
     const errors = (await this.rollbackAttach(receipt)).concat(
@@ -952,7 +980,7 @@ export class WorkerProcessBroker {
     }
     cleanup.fenced = true;
     if (!cleanup.resourcesReleased) return;
-    this.transports.delete(state.pid);
+    this.dropTransport(state.pid);
     this.failedCleanup.delete(state.pid);
     this.rejectedCleanup.delete(state.pid);
     confirmRejectedProcess(transport, cleanup);
@@ -1029,7 +1057,8 @@ export class WorkerProcessBroker {
         if (!(error instanceof ProcessError)) throw error;
       }
     }
-    this.pump();
+    // A listener that throws while the pump drops a transport still leaves the rest of disposal.
+    const failures = attemptEach([() => this.pump()]);
     for (const [pid, transport] of this.transports) {
       if (transport.resources.length === 0) {
         wakeWorkerProcess(transport);
@@ -1047,11 +1076,16 @@ export class WorkerProcessBroker {
     }
     this.rejectedCleanup.clear();
     this.execOwners.clear();
-    this.transports.clear();
+    // Through dropTransport, as a reap does, so every holder of a transport's lanes hears it. A
+    // listener that throws still leaves every transport dropped and the broker unsubscribed.
+    const dropped = attemptEach(
+      Array.from(this.transports.keys(), (pid) => () => this.dropTransport(pid)),
+    );
     this.directories.clear();
     this.failedCleanup.clear();
     this.stopListening?.();
     this.stopListening = undefined;
+    throwFailures(failures.concat(dropped), "Process transport listeners failed during disposal");
   }
   private trace(
     transport: WorkerProcessTransport,

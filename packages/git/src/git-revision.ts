@@ -9,7 +9,9 @@ import {
   workingDirectory,
   type GitContext,
 } from "./git-context";
+import { abbrevSetting, abbreviator } from "./git-abbrev";
 import { abbreviatedObject, isRefName, matchingRefs } from "./git-refs";
+import { requireRefNames } from "./git-names";
 import type { GitFilesystem, GitInvocation } from "./git-types";
 
 type LocationQuery = "--show-toplevel" | "--show-prefix" | "--is-inside-work-tree";
@@ -42,11 +44,12 @@ export async function gitRevParse(
     await output(context, locationValue(location, dir, cwd, inside));
   }
   if (query.verify && query.refs.length !== 1) return fatal(invocation, "Needed a single revision");
-  const minimum = query.short === "default" ? await defaultShort(context) : query.short;
+  const minimum = query.short === "default" ? await abbrevSetting(context) : query.short;
+  const abbreviate = abbreviator(context);
   for (const ref of query.refs) {
     const oid = await resolveRevision(context, ref);
     if (oid === null) return missingRevision(context, query, ref);
-    const value = minimum === null ? oid : await shorten(context, oid, minimum);
+    const value = minimum === null ? oid : await abbreviate(oid, minimum);
     await output(context, `${value}\n`);
   }
   return 0;
@@ -98,15 +101,6 @@ function shortLength(arg: string): number | "default" {
   return Math.max(4, Math.min(40, Number(value)));
 }
 
-async function defaultShort(context: GitContext): Promise<number> {
-  const value: unknown = await git.getConfig({ ...context, path: "core.abbrev" });
-  if (value === undefined) return 7;
-  if (value === "no") return 40;
-  if (typeof value === "string" && /^\d+$/.test(value) && Number(value) >= 4 && Number(value) <= 40)
-    return Number(value);
-  throw new GitFailure("rev-parse supports only numeric core.abbrev (4..40) or no", 129);
-}
-
 /** `rev-parse` accepts plain names only, not `~`, `^` or other revision syntax. */
 function validateRevision(ref: string) {
   if (!isRefName(ref)) throw new GitFailure(`unsupported revision syntax '${ref}'`, 129);
@@ -122,30 +116,12 @@ function locationValue(location: LocationQuery, dir: string, cwd: string, inside
 /** Native's lookup, except that a name abbreviating several refs is refused, not warned about. */
 async function resolveRevision(context: GitContext, ref: string): Promise<string | null> {
   if (/^[0-9a-fA-F]{40}$/.test(ref)) return ref.toLowerCase();
-  // Listing refs refuses a ref whose name is not valid UTF-8 before any lookup reads around it.
-  await git.listRefs({ ...context, filepath: "refs" });
+  // Refuse a ref whose name is not valid UTF-8, loose or packed, before any lookup reads around it.
+  await requireRefNames(context);
   const matches = await matchingRefs(context, ref);
   if (matches.length > 1)
     throw new GitFailure(`ambiguous ref '${ref}'; use its full ref name`, 129);
   return matches[0]?.oid ?? (await abbreviatedObject(context, ref)) ?? null;
-}
-
-async function shorten(context: GitContext, oid: string, minimum: number): Promise<string> {
-  for (let length = minimum; length < 40; length++) {
-    const prefix = oid.slice(0, length);
-    if (await isUniquePrefix(context, oid, prefix)) return prefix;
-  }
-  return oid;
-}
-
-async function isUniquePrefix(context: GitContext, oid: string, prefix: string): Promise<boolean> {
-  try {
-    return (await git.expandOid({ ...context, oid: prefix })) === oid;
-  } catch (error) {
-    if (error instanceof git.Errors.NotFoundError) return true;
-    if (error instanceof git.Errors.AmbiguousError) return false;
-    throw error;
-  }
 }
 
 async function missingRevision(context: GitContext, query: RevisionQuery, ref: string) {

@@ -551,7 +551,11 @@ row(
     const reasons = server.logs
       .filter((entry) => entry.event === "close")
       .map((entry) => ("reason" in entry ? entry.reason : ""));
-    expect(reasons).not.toContain("fin");
+    context.evidence("closeReasons", reasons);
+    // Where the session dies with the page, every stream is lost with it. Firefox keeps the
+    // session and ends its streams in-band, which the native server logs as a protocol error.
+    if (sessionOutlivesPage) expect(reasons).not.toContain("fin");
+    else expect(reasons).toEqual(["carrier-loss", "carrier-loss"]);
     if (assertSessionIdle) {
       await server.untilLog(
         (logs) => logs.some((entry) => entry.event === "session-idle"),

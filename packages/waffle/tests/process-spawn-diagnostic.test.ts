@@ -345,27 +345,28 @@ test("broker admission failures reach a blocked guest through shared storage wit
   broker.adoptRoot(root);
   // The owner runs on its own thread so the guest keeps its blocking spawn.
   const owner = createOwnerHarness({ broker, root, thread: true });
-  const parent = new WorkerProcessClient({
-    transport: root,
-    descriptors,
-    codec,
-    postMessage() {},
-    processOwner: owner.channel(root),
-  });
-  const memory = new WebAssembly.Memory({ initial: 1 });
-  const abi = new ProcessABI({
-    processIdentity: parent.processIdentity,
-    memory,
-    pid: parent.pid,
-    service: parent,
-    descriptors,
-    signals: parent.signals,
-    wake: parent.wake,
-    fs: testFilesystem(),
-  });
-  const guest = spawnDiagnosticGuest(abi, memory);
-  new Uint8Array(memory.buffer).set(bytes, 128);
   try {
+    const channel = await owner.ready();
+    const parent = new WorkerProcessClient({
+      transport: root,
+      descriptors,
+      codec,
+      postMessage() {},
+      processOwner: channel(root),
+    });
+    const memory = new WebAssembly.Memory({ initial: 1 });
+    const abi = new ProcessABI({
+      processIdentity: parent.processIdentity,
+      memory,
+      pid: parent.pid,
+      service: parent,
+      descriptors,
+      signals: parent.signals,
+      wake: parent.wake,
+      fs: testFilesystem(),
+    });
+    const guest = spawnDiagnosticGuest(abi, memory);
+    new Uint8Array(memory.buffer).set(bytes, 128);
     const pid = guest.spawn(128, bytes.length);
     // The page receipt fails admission: broker activation rejects.
     await owner.settle();
@@ -390,11 +391,39 @@ test("broker admission failures reach a blocked guest through shared storage wit
     claimOutcome(parent.signals.outcome, { kind: "exited", code: 0 });
     expect(guest.spawn_error(0, 0, 0)).toBe(-71);
   } finally {
-    owner.dispose();
-    await broker.dispose();
-    descriptors.dispose();
+    // Every step runs; the owner's diagnostic throw must not skip the broker or descriptors.
+    await teardown([() => owner.dispose(), () => broker.dispose(), () => descriptors.dispose()]);
   }
 });
+
+test("teardown runs every step after one throws, then throws what failed", async () => {
+  const ran: string[] = [];
+  const failure = new Error("owner watchdog: hung");
+  const steps = [
+    () => {
+      ran.push("owner");
+      throw failure;
+    },
+    async () => ran.push("broker"),
+    () => ran.push("descriptors"),
+  ];
+  await expect(teardown(steps)).rejects.toBe(failure);
+  expect(ran).toEqual(["owner", "broker", "descriptors"]);
+});
+
+/** Run every step, then throw what failed. */
+async function teardown(steps: readonly (() => unknown)[]): Promise<void> {
+  const failures: unknown[] = [];
+  for (const step of steps) {
+    try {
+      await step();
+    } catch (error) {
+      failures.push(error);
+    }
+  }
+  if (failures.length === 1) throw failures[0];
+  if (failures.length) throw new AggregateError(failures, "teardown failed");
+}
 
 const testFilesystems: TestVfs[] = [];
 function testFilesystem(): TestVfs {

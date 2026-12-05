@@ -35,8 +35,11 @@ export interface StagedSuccessor {
   readonly kernelFds: readonly number[];
   /** Exec committed: the successor's record becomes visible. */
   publish(): void;
-  /** Exec failed before its commit: exit the staged record and drop its lane. */
-  rollback(): Promise<void>;
+  /**
+   * Exec or spawn failed before its commit: exit the staged record and drop its lane. A lane no
+   * Worker claimed joins the spare pool unless `spare` is false.
+   */
+  rollback(spare?: boolean): Promise<void>;
 }
 /** What the page knows of a spawned child's filesystem when the process owner hands it over. */
 export interface SpawnedFilesystem {
@@ -63,6 +66,11 @@ export interface ProcessFilesystem {
   /** Exit a spawned pid that never attached. */
   exitSpawned?(pid: number): Promise<void>;
   /**
+   * `pid`'s lanes may have left the runtime: they keep their charges until their receipts.
+   * Required with `releaseLanes`; the broker refuses a filesystem that refunds without it.
+   */
+  exposeProcess?(pid: number): void;
+  /**
    * Bind the process owner's own kernel port. `lost` runs once if the kernel Worker is lost
    * after the bind, so the owner can settle a request the kernel will never answer.
    */
@@ -78,6 +86,13 @@ export interface ProcessFilesystem {
   revoke(identity: FilesystemIdentity): void;
   reap(identity: FilesystemIdentity): void;
   quiesce(identity: FilesystemIdentity): Promise<void>;
+  /**
+   * Every Worker that held the process's lanes has physically stopped. Called once per process,
+   * after its fence and its ticket's physical stop. With `unmapped` false (a memory group
+   * member, whose stop is no exit proof) the lanes are only forgotten, and keep their charges
+   * until disposal or their receipts.
+   */
+  releaseLanes?(identity: FilesystemIdentity, unmapped: boolean): void;
   sweep?(): void;
 }
 export interface ProcessController {
@@ -98,6 +113,11 @@ export interface ProcessController {
 }
 export interface BrowserProcessBrokerOptions {
   readonly reservations: RuntimeReservations;
+  /**
+   * True while no embedder code could have reached a process directory through the public
+   * process service. A retired command root's directory and transfer buffer return only then.
+   */
+  processesPrivate?: () => boolean;
   hostIdentity?: RuntimeHostIdentity | null;
   filesystem: ProcessFilesystem;
   /** Injectable lazy supervisor module loader; pipe-only roots never invoke it. */

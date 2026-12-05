@@ -1,5 +1,5 @@
 import { fileURLToPath } from "node:url";
-import { afterEach, expect, test } from "bun:test";
+import { afterEach, expect, setDefaultTimeout, test } from "bun:test";
 import { Worker } from "node:worker_threads";
 import {
   bytes,
@@ -25,6 +25,15 @@ import {
 } from "../vfs/runtime-bridge.js";
 import { FilesystemSection } from "../core/filesystem-section.js";
 import { createTestIdentity } from "./fixtures/vfs-test-identity.js";
+import { CHILD_LIMIT_MS, testCap } from "./subprocess-caps.ts";
+
+/**
+ * Each owned backing Worker compiles `core/filesystem-section.ts` as it starts, which a loaded host
+ * can stretch to seconds. Every reply it owes gets `CHILD_LIMIT_MS`, and a test covers the most
+ * replies any test here waits for in turn: L1 launches three Workers and idles each before its stop.
+ */
+const WORKER_REPLIES = 6;
+setDefaultTimeout(testCap(WORKER_REPLIES));
 
 const owner = { directory: "ledger-test-directory", pid: 1, generation: 1 };
 const thread = { ...owner, tid: 1 };
@@ -102,7 +111,10 @@ parentPort.on("message", message => {
 `;
 function message(worker: Worker): Promise<unknown> {
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => finish(new Error("Owned backing Worker deadline")), 5000);
+    const timer = setTimeout(
+      () => finish(new Error("Owned backing Worker deadline")),
+      CHILD_LIMIT_MS,
+    );
     const cleanup = () => {
       clearTimeout(timer);
       worker.off("message", receive);
@@ -176,9 +188,8 @@ test("L1 native initial 17 grows to 512 under one 32 MiB charge and initial-firs
   ).toMatchObject({ declaredBytes: heapBytes, grownBytes: heapBytes });
   expect(() => initialWorker.running.stopped()).toThrow("physical stop");
   await initial.stop(initialWorker.lifecycle);
-  expect(runtime.snapshot().reservedBytes).toBe(
-    heapBytes + 2 * workerBytes + CONTROL_GRANT_STATE_BYTES,
-  );
+  // Its control grant state went only to the stopped Worker, so the stop returns it too.
+  expect(runtime.snapshot().reservedBytes).toBe(heapBytes + 2 * workerBytes);
   expect(runtime.snapshot().sharedGuests[0]?.aliases.transferred).toBe(2);
   backing.seal(exit);
   await child.stop(childWorker.lifecycle);
@@ -271,7 +282,8 @@ test("L3 kill before transfer cancels reserved admission, never a launched possi
   initial.abortBeforeTransfer();
   await backing.fence({ kind: "no-agent" });
   expect(backing.retire().kind).toBe("awaiting-collection");
-  expect(runtime.snapshot().reservedBytes).toBe(heapBytes + CONTROL_GRANT_STATE_BYTES);
+  // The aborted ticket never posted its control grant state, so its charge returned too.
+  expect(runtime.snapshot().reservedBytes).toBe(heapBytes);
 });
 
 test("L3 uncertain transfer cannot abort, repeated failure retains only one heap holder", async () => {
