@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, setDefaultTimeout, test } from "bun:test";
 import {
   SharedMemoryLedger,
   bytes,
@@ -8,111 +8,155 @@ import {
   type SharedMemoryPlatform,
   type WasmPages,
 } from "../memory/reservations.js";
-import { GroupErrno, GroupOp, PAGE_BYTES, WAIT_EPOCH } from "../group/protocol.js";
-import { MemoryGroups, type MemberLease } from "../group/state.js";
+import {
+  GroupErrno,
+  GroupOp,
+  PAGE_BYTES,
+  WAIT_EPOCH,
+  type MemoryGroupMemberRequest,
+} from "../group/protocol.js";
+import { holdMemberLifetime } from "../group/member.js";
+import { MemoryGroups, type MemberLease, type MemoryGroupOwner } from "../group/state.js";
+import { FakeLocks } from "./fixtures/fake-locks.js";
 
-// Plan group-futex-retirement, gap 1. Bun has no Web Locks, so these tests install a manual
-// lock manager and check the owner's bookkeeping; the browser regression test
-// (tests/running-member-reuse-browser-runner.ts) checks real threads.
-interface Pending {
-  readonly callback: (lock: Lock | null) => unknown;
-  readonly resolve: (value: unknown) => void;
-  readonly reject: (reason: unknown) => void;
-}
-
-class ManualLocks {
-  readonly pending = new Map<string, Pending>();
-  request(name: string, callback: (lock: Lock | null) => unknown) {
-    return new Promise((resolve, reject) => this.pending.set(name, { callback, resolve, reject }));
-  }
-  /** The lock manager fails the owner's request: no proof can ever come. */
-  async refuse(name: string): Promise<void> {
-    const entry = this.pending.get(name);
-    if (!entry) throw new Error(`no pending request for ${name}`);
-    this.pending.delete(name);
-    entry.reject(new DOMException("refused", "InvalidStateError"));
-    await Promise.resolve();
-  }
-  /** The agent's thread exited: the owner's request is granted. Returns what it holds. */
-  grant(name: string): unknown {
-    const entry = this.pending.get(name);
-    if (!entry) throw new Error(`no pending request for ${name}`);
-    this.pending.delete(name);
-    const held = entry.callback({ name, mode: "exclusive" } as Lock);
-    entry.resolve(held);
-    return held;
-  }
-}
-
-let locks: ManualLocks;
+// Plan group-futex-retirement, gap 1. Bun has no Web Locks, so these tests install an in-memory
+// lock manager and check the owner's bookkeeping and its exit proof; the browser regression
+// tests (tests/running-member-reuse-browser-runner.ts) check real threads and a real guest.
+let locks: FakeLocks;
 beforeEach(() => {
-  locks = new ManualLocks();
+  locks = new FakeLocks();
   Object.defineProperty(globalThis.navigator, "locks", { value: locks, configurable: true });
 });
 afterEach(() => {
   Reflect.deleteProperty(globalThis.navigator, "locks");
 });
 
+/** Settles microtasks and timers until `done`; the cap only catches a hang. */
+async function until(done: () => boolean, what: string, capMs = 8_000): Promise<void> {
+  const cap = Date.now() + capMs;
+  while (!done()) {
+    if (Date.now() > cap) throw new Error(`timed out waiting until ${what}`);
+    await Bun.sleep(1);
+  }
+}
+
+/** Lets the owner act on a hint. */
+const settle = () => Bun.sleep(50);
+/** Longer than the owner's backstop re-check (2 s), so it re-read the proof at least once. */
+const rechecks = () => Bun.sleep(2_200);
+// Several cases wait out the backstop; these are hang caps, not durations.
+setDefaultTimeout(20_000);
+
+let clients = 0;
+/**
+ * The member's Worker takes its lifetime locks before guest code, as browser/worker.ts does,
+ * and reports its lock client id on its port.
+ */
+async function startAgent(request: MemoryGroupMemberRequest): Promise<string> {
+  const client = `agent-${++clients}`;
+  await locks.as(client, () => holdMemberLifetime(request));
+  return client;
+}
+
+/** Private on purpose: whether the owner received the member's client id report. */
+function identified(owner: MemoryGroupOwner, lease: MemberLease): boolean {
+  const member = (Reflect.get(owner, "members") as unknown[])[lease.index];
+  const lifetime = member && Reflect.get(member, "lifetime");
+  return lifetime !== undefined && Reflect.get(lifetime, "agent") !== undefined;
+}
+
+/** A same-origin guest that read a name from `query()`: steals it, and keeps it if asked. */
+function steal(name: string, keep = false): () => void {
+  const kept = Promise.withResolvers<void>();
+  const take = () => locks.request(name, { steal: true }, () => (keep ? kept.promise : undefined));
+  void locks.as("guest", take).catch(() => {});
+  return () => kept.resolve();
+}
+
+const exiting = (owner: MemoryGroupOwner) => owner.snapshot().exiting;
+
 function group() {
   const groups = new MemoryGroups({ stackBytes: 64 * 1024, maximumPages: 16 });
-  const anchor = groups.admit(1, "d", "new");
-  anchor.launch().request.port.close();
-  const owner = groups.owner(anchor.group)!;
+  const leader = groups.admit(1, "d", "new");
+  leader.launch().request.port.close();
+  const owner = groups.owner(leader.group)!;
   let pid = 2;
-  const join = (keepPort = false) => {
-    const lease = groups.admit(pid++, "d", anchor.group);
+  /**
+   * Admits and launches a member whose agent runs, so it holds its lifetime locks. `report`
+   * false closes the port first, so the owner never learns the agent's client id.
+   */
+  const join = async (report = true) => {
+    const lease = groups.admit(pid++, "d", leader.group);
     const { request } = lease.launch();
-    if (!keepPort) request.port.close();
-    return { lease, request };
+    if (!report) request.port.close();
+    const agent = await startAgent(request);
+    if (report) await until(() => identified(owner, lease), "the owner has the client id");
+    request.port.close();
+    return { lease, request, agent };
   };
   const op = (lease: MemberLease, code: number, a = 0, b = 0) => owner.request(lease, code, a, b);
   const stop = (lease: MemberLease) => {
     lease.stopRequested();
     lease.stopped();
   };
-  const end = () => stop(anchor);
-  return { groups, owner, join, op, stop, end };
+  /** Stops a member and lets its thread exit, as a terminated idle Worker does. */
+  const retire = async (member: { lease: MemberLease; agent: string }) => {
+    stop(member.lease);
+    locks.exit(member.agent);
+    await until(() => exiting(owner) === 0, "the member's exit is proven");
+  };
+  const end = () => stop(leader);
+  return { groups, owner, join, op, stop, retire, end };
 }
 
-test("a busy member's chunk is withheld until its exit lock is granted", () => {
-  const { owner, join, op, stop, end } = group();
-  const busy = join(),
-    keeper = join();
-  expect(busy.request.exitLock).toMatch(/^waffle-group-exit-/);
-  expect(keeper.request.exitLock).not.toBe(busy.request.exitLock);
+test("a busy member's chunk is withheld until its thread exits", async () => {
+  const { owner, join, op, stop, retire, end } = group();
+  const busy = await join(),
+    keeper = await join();
+  const { exit, anchors } = busy.request.lifetime!;
+  const prefix = /^(waffle-group-[\da-f-]{36})-exit-[\da-f-]{36}$/.exec(exit)?.[1];
+  expect(prefix).toBeDefined();
+  expect(anchors).toHaveLength(2);
+  for (const anchor of anchors) expect(anchor.startsWith(`${prefix}-anchor-`)).toBe(true);
+  expect(keeper.request.lifetime!.exit.startsWith(prefix!)).toBe(false);
   const [page] = op(busy.lease, GroupOp.GROW, 2);
   stop(busy.lease);
   expect(owner.snapshot()).toMatchObject({ exiting: 1, quarantinedBytes: 2 * PAGE_BYTES });
-  expect(locks.pending.has(busy.request.exitLock!)).toBe(true);
+  await settle();
   expect(op(keeper.lease, GroupOp.GROW, 2)[0]).not.toBe(page);
-  locks.grant(busy.request.exitLock!);
-  expect(owner.snapshot()).toMatchObject({ exiting: 0, quarantinedBytes: 0 });
+  locks.exit(busy.agent);
+  await until(() => exiting(owner) === 0, "the busy member's exit is proven");
+  expect(owner.snapshot()).toMatchObject({ exiting: 0, quarantinedBytes: 0, exitFailures: 0 });
   expect(op(keeper.lease, GroupOp.GROW, 2)[0]).toBe(page!);
-  stop(keeper.lease);
-  locks.grant(keeper.request.exitLock!);
+  await retire(keeper);
   end();
 });
 
-test("a member parked in a closed futex wait is reused at once, with no lock request", () => {
-  const { owner, join, op, stop, end } = group();
-  const sleeper = join(),
-    keeper = join();
+test("a member parked in a closed futex wait is reused at once, with no exit-lock request", async () => {
+  const { owner, join, op, stop, retire, end } = group();
+  const sleeper = await join(),
+    keeper = await join();
+  const { exit, anchors } = sleeper.request.lifetime!;
   const [page] = op(sleeper.lease, GroupOp.GROW, 1);
   // The member's published wait record: odd epoch, as group/member.ts writes before parking.
   Atomics.store(new Int32Array(sleeper.request.reply), WAIT_EPOCH, 1);
   stop(sleeper.lease);
   expect(owner.snapshot()).toMatchObject({ exiting: 0, quarantinedBytes: 0 });
-  expect(locks.pending.has(sleeper.request.exitLock!)).toBe(false);
+  expect(locks.queued(exit)).toEqual([]);
   expect(op(keeper.lease, GroupOp.GROW, 1)[0]).toBe(page!);
-  stop(keeper.lease);
-  locks.grant(keeper.request.exitLock!);
+  // The owner let go of the anchors, so the parked agent's queued requests were granted.
+  await until(
+    () => anchors.every((anchor) => locks.holder(anchor) === sleeper.agent),
+    "the parked agent holds the anchors",
+  );
+  await retire(keeper);
   end();
 });
 
-test("a region an exiting member held keeps its memory after its last live holder leaves", () => {
-  const { owner, join, op, stop, end } = group();
-  const busy = join(),
-    keeper = join();
+test("a region an exiting member held keeps its memory after its last live holder leaves", async () => {
+  const { owner, join, op, stop, retire, end } = group();
+  const busy = await join(),
+    keeper = await join();
   const [, handle] = op(busy.lease, GroupOp.CREATE, 2 * PAGE_BYTES, PAGE_BYTES);
   expect(op(keeper.lease, GroupOp.ATTACH, handle!)[0]).toBe(0);
   stop(busy.lease);
@@ -124,21 +168,21 @@ test("a region an exiting member held keeps its memory after its last live holde
     quarantinedBytes: 2 * PAGE_BYTES,
   });
   const free = owner.snapshot().freeBytes;
-  locks.grant(busy.request.exitLock!);
+  locks.exit(busy.agent);
+  await until(() => exiting(owner) === 0, "the busy member's exit is proven");
   expect(owner.snapshot()).toMatchObject({ regions: 0, exiting: 0, quarantinedBytes: 0 });
   expect(owner.snapshot().freeBytes).toBe(free + 2 * PAGE_BYTES);
-  stop(keeper.lease);
-  locks.grant(keeper.request.exitLock!);
+  await retire(keeper);
   end();
 });
 
 // bun-wasm PR 900: a live member re-attached the stopped member's last-held region by its
 // handle while the exit was unproven, gaining memory a still-running thread could write and a
 // hold the stop should have ended. Before PR 548 the region was freed at release (BADF).
-test("a region whose last holder is an exiting member cannot be attached again", () => {
-  const { owner, join, op, stop, end } = group();
-  const busy = join(),
-    keeper = join();
+test("a region whose last holder is an exiting member cannot be attached again", async () => {
+  const { owner, join, op, stop, retire, end } = group();
+  const busy = await join(),
+    keeper = await join();
   const [, handle] = op(busy.lease, GroupOp.CREATE, 2 * PAGE_BYTES, PAGE_BYTES);
   const holds = owner.snapshot().holds;
   stop(busy.lease);
@@ -152,37 +196,37 @@ test("a region whose last holder is an exiting member cannot be attached again",
   expect(owner.snapshot()).toMatchObject({ holds: holds - 1, regions: 0 });
   // Its memory still comes back only with the proof, and only once.
   const free = owner.snapshot().freeBytes;
-  locks.grant(busy.request.exitLock!);
+  locks.exit(busy.agent);
+  await until(() => exiting(owner) === 0, "the busy member's exit is proven");
   expect(owner.snapshot()).toMatchObject({ quarantinedBytes: 0, freeBytes: free + 2 * PAGE_BYTES });
   expect(op(keeper.lease, GroupOp.ATTACH, handle!)[0]).toBe(-GroupErrno.BADF);
-  stop(keeper.lease);
-  locks.grant(keeper.request.exitLock!);
+  await retire(keeper);
   end();
 });
 
-test("a small region's arena page returns only with its exiting holder's proof", () => {
-  const { owner, join, op, stop, end } = group();
-  const busy = join(),
-    keeper = join();
+test("a small region's arena page returns only with its exiting holder's proof", async () => {
+  const { owner, join, op, stop, retire, end } = group();
+  const busy = await join(),
+    keeper = await join();
   const [, handle] = op(busy.lease, GroupOp.CREATE, 64, 16);
   const free = owner.snapshot().freeBytes;
   stop(busy.lease);
   expect(owner.snapshot()).toMatchObject({ regions: 0, exiting: 1, quarantinedBytes: 64 });
   expect(op(keeper.lease, GroupOp.ATTACH, handle!)[0]).toBe(-GroupErrno.BADF);
   expect(owner.snapshot().freeBytes).toBe(free);
-  locks.grant(busy.request.exitLock!);
+  locks.exit(busy.agent);
+  await until(() => exiting(owner) === 0, "the busy member's exit is proven");
   // The arena held only this region, so its page goes back to the free list.
   expect(owner.snapshot()).toMatchObject({ quarantinedBytes: 0, freeBytes: free + PAGE_BYTES });
-  stop(keeper.lease);
-  locks.grant(keeper.request.exitLock!);
+  await retire(keeper);
   end();
 });
 
-test("a region held by two exiting members returns only with the second proof", () => {
-  const { owner, join, op, stop, end } = group();
-  const first = join(),
-    second = join(),
-    keeper = join();
+test("a region held by two exiting members returns only with the second proof", async () => {
+  const { owner, join, op, stop, retire, end } = group();
+  const first = await join(),
+    second = await join(),
+    keeper = await join();
   const [, handle] = op(first.lease, GroupOp.CREATE, 2 * PAGE_BYTES, PAGE_BYTES);
   expect(op(second.lease, GroupOp.ATTACH, handle!)[0]).toBe(0);
   stop(first.lease);
@@ -195,22 +239,336 @@ test("a region held by two exiting members returns only with the second proof", 
     quarantinedBytes: 2 * PAGE_BYTES,
   });
   const free = owner.snapshot().freeBytes;
-  locks.grant(first.request.exitLock!);
+  locks.exit(first.agent);
+  await until(() => exiting(owner) === 1, "the first member's exit is proven");
+  expect(owner.snapshot()).toMatchObject({ quarantinedBytes: 2 * PAGE_BYTES, freeBytes: free });
+  locks.exit(second.agent);
+  await until(() => exiting(owner) === 0, "the second member's exit is proven");
+  expect(owner.snapshot()).toMatchObject({ quarantinedBytes: 0, freeBytes: free + 2 * PAGE_BYTES });
+  expect(op(keeper.lease, GroupOp.ATTACH, handle!)[0]).toBe(-GroupErrno.BADF);
+  await retire(keeper);
+  end();
+});
+
+test("a guest that steals the exit lock from a running member cannot free its pages", async () => {
+  const { owner, join, op, stop, retire, end } = group();
+  const busy = await join(),
+    keeper = await join();
+  const { exit } = busy.request.lifetime!;
+  const [page] = op(busy.lease, GroupOp.GROW, 2);
+  steal(exit);
+  stop(busy.lease);
+  // The owner was granted the exit lock: a hint, which its anchors do not confirm.
+  await until(() => locks.holder(exit) === "page", "the owner holds the stolen exit lock");
+  await rechecks();
+  expect(owner.snapshot()).toMatchObject({ exiting: 1, quarantinedBytes: 2 * PAGE_BYTES });
+  expect(op(keeper.lease, GroupOp.GROW, 2)[0]).not.toBe(page);
+  // A steal after the stop is the same hint.
+  steal(exit);
+  await settle();
+  expect(owner.snapshot()).toMatchObject({ exiting: 1, exitFailures: 0 });
+  // The backstop proves the real exit, though no hint follows it.
+  locks.exit(busy.agent);
+  await until(() => exiting(owner) === 0, "the busy member's real exit is proven");
+  expect(op(keeper.lease, GroupOp.GROW, 2)[0]).toBe(page!);
+  await retire(keeper);
+  end();
+});
+
+test("a guest that keeps the exit lock delays a member's reuse but never causes it", async () => {
+  const { owner, join, op, stop, retire, end } = group();
+  const busy = await join(),
+    alive = await join(),
+    keeper = await join();
+  const [busyPage] = op(busy.lease, GroupOp.GROW, 1);
+  const [alivePage] = op(alive.lease, GroupOp.GROW, 1);
+  steal(busy.request.lifetime!.exit, true);
+  const letAliveGo = steal(alive.request.lifetime!.exit, true);
+  stop(busy.lease);
+  stop(alive.lease);
+  // Releasing the lock of a member whose thread still runs proves nothing.
+  letAliveGo();
+  await rechecks();
+  expect(owner.snapshot()).toMatchObject({ exiting: 2, quarantinedBytes: 2 * PAGE_BYTES });
+  // The busy member's thread exits while the guest still holds its exit lock: no hint, but
+  // the backstop re-reads the proof.
+  locks.exit(busy.agent);
+  await until(() => exiting(owner) === 1, "the exited member is proven by the backstop");
+  expect(op(keeper.lease, GroupOp.GROW, 1)[0]).toBe(busyPage!);
+  expect(op(keeper.lease, GroupOp.GROW, 1)[0]).not.toBe(alivePage);
+  locks.exit(alive.agent);
+  await until(() => exiting(owner) === 0, "the other member's real exit is proven");
+  await retire(keeper);
+  end();
+});
+
+test("one stolen anchor leaves the other to prove the exit", async () => {
+  const { owner, join, op, stop, retire, end } = group();
+  const busy = await join(),
+    keeper = await join();
+  const { exit, anchors } = busy.request.lifetime!;
+  const [page] = op(busy.lease, GroupOp.GROW, 1);
+  // The member's request on the stolen anchor is granted once the guest lets go.
+  steal(anchors[0]!);
+  await until(() => locks.holder(anchors[0]!) === busy.agent, "the member holds that anchor");
+  steal(exit);
+  stop(busy.lease);
+  await settle();
+  expect(owner.snapshot()).toMatchObject({ exiting: 1, exitFailures: 0 });
+  locks.exit(busy.agent);
+  await until(() => exiting(owner) === 0, "the other anchor proves the exit");
+  expect(op(keeper.lease, GroupOp.GROW, 1)[0]).toBe(page!);
+  await retire(keeper);
+  end();
+});
+
+test("stolen anchors leave the exit unprovable, so its pages are never reused", async () => {
+  const { owner, join, op, stop } = group();
+  const busy = await join(),
+    keeper = await join();
+  const { exit, anchors } = busy.request.lifetime!;
+  const [page] = op(busy.lease, GroupOp.GROW, 2);
+  // The guest takes each anchor and lets go: the member's queued requests are granted, so a
+  // drained anchor no longer means anything. It then steals the exit lock too.
+  for (const anchor of anchors) steal(anchor);
+  await until(
+    () => anchors.every((anchor) => locks.holder(anchor) === busy.agent),
+    "the member holds both anchors",
+  );
+  steal(exit);
+  stop(busy.lease);
+  await until(() => owner.snapshot().exitFailures === 1, "the exit is counted unprovable");
+  // Even the member's real exit cannot be told apart now.
+  locks.exit(busy.agent);
+  await rechecks();
   expect(owner.snapshot()).toMatchObject({
     exiting: 1,
+    exitFailures: 1,
     quarantinedBytes: 2 * PAGE_BYTES,
-    freeBytes: free,
   });
-  locks.grant(second.request.exitLock!);
-  expect(owner.snapshot()).toMatchObject({
-    exiting: 0,
-    quarantinedBytes: 0,
-    freeBytes: free + 2 * PAGE_BYTES,
-  });
-  expect(op(keeper.lease, GroupOp.ATTACH, handle!)[0]).toBe(-GroupErrno.BADF);
+  expect(op(keeper.lease, GroupOp.GROW, 2)[0]).not.toBe(page);
   stop(keeper.lease);
-  locks.grant(keeper.request.exitLock!);
+  locks.exit(keeper.agent);
+  await until(() => exiting(owner) === 1, "the keeper's exit is proven");
+});
+
+/** A guest queues a plain request on each of the member's anchors; returns how to withdraw. */
+function queueOnAnchors(request: MemoryGroupMemberRequest): AbortController {
+  const withdraw = new AbortController();
+  for (const anchor of request.lifetime!.anchors) {
+    const queue = () => locks.request(anchor, { signal: withdraw.signal }, () => {});
+    void locks.as("guest", queue).catch(() => {});
+  }
+  return withdraw;
+}
+
+test("requests other clients queue on the anchors do not delay the proof", async () => {
+  const { owner, join, op, stop, retire, end } = group();
+  const busy = await join(),
+    keeper = await join();
+  const [page] = op(busy.lease, GroupOp.GROW, 1);
+  const withdraw = queueOnAnchors(busy.request);
+  stop(busy.lease);
+  locks.exit(busy.agent);
+  await until(() => exiting(owner) === 0, "the exit is proven");
+  expect(op(keeper.lease, GroupOp.GROW, 1)[0]).toBe(page!);
+  withdraw.abort();
+  await retire(keeper);
   end();
+});
+
+test("before the client id report, any queued request delays the proof", async () => {
+  const { owner, join, op, stop, retire, end } = group();
+  const busy = await join(false),
+    keeper = await join();
+  const [page] = op(busy.lease, GroupOp.GROW, 1);
+  const withdraw = queueOnAnchors(busy.request);
+  stop(busy.lease);
+  locks.exit(busy.agent);
+  await Bun.sleep(150);
+  expect(exiting(owner)).toBe(1);
+  withdraw.abort();
+  await until(() => exiting(owner) === 0, "the exit is proven once the queues drain");
+  expect(op(keeper.lease, GroupOp.GROW, 1)[0]).toBe(page!);
+  await retire(keeper);
+  end();
+});
+
+test("an incarnation retired before its Worker ran never runs, though its exit lock is free", async () => {
+  const { groups, owner } = group();
+  const quiet = groups.admit(10, "d", owner.handle);
+  const { request } = quiet.launch();
+  request.port.close();
+  const { exit, anchors } = request.lifetime!;
+  // Nothing is queued on its anchors, so its exit is proven at once and the owner lets go of
+  // every lock. A guest can take and drop the exit lock as it likes.
+  quiet.stopRequested();
+  quiet.stopped();
+  await until(() => exiting(owner) === 0, "the quiet member is proven");
+  for (const name of anchors.concat(exit)) expect(locks.holder(name)).toBeUndefined();
+  steal(exit);
+  await settle();
+  expect(locks.holder(exit)).toBeUndefined();
+  // Its Worker, arriving late, takes every lock, reads the closed cell and refuses to run.
+  const late = locks.as("late", () => holdMemberLifetime(request));
+  await expect(late).rejects.toThrow("memory group member was already retired");
+  await until(() => locks.entries("late") === 0, "the late agent lets go of every lock");
+});
+
+test("a proof checks only anchors held both before and after its snapshot", async () => {
+  const { owner, join, op, stop, retire, end } = group();
+  const busy = await join(),
+    keeper = await join();
+  const { exit, anchors } = busy.request.lifetime!;
+  const [page] = op(busy.lease, GroupOp.GROW, 1);
+  stop(busy.lease);
+  // While the owner's query is in flight, a guest steals an anchor and lets go, so the live
+  // member's queued request on it is granted before the snapshot is taken.
+  locks.beforeSnapshot = async () => {
+    steal(anchors[0]!);
+    await until(() => locks.holder(anchors[0]!) === busy.agent, "the member holds that anchor");
+  };
+  steal(exit);
+  await until(() => locks.beforeSnapshot === undefined, "the owner checked its proof");
+  await settle();
+  expect(owner.snapshot()).toMatchObject({ exiting: 1, exitFailures: 0 });
+  expect(op(keeper.lease, GroupOp.GROW, 1)[0]).not.toBe(page);
+  locks.exit(busy.agent);
+  await until(() => exiting(owner) === 0, "the other anchor proves the real exit");
+  expect(op(keeper.lease, GroupOp.GROW, 1)[0]).toBe(page!);
+  await retire(keeper);
+  end();
+});
+
+test("anchors the owner could not take leave the member's pages withheld", async () => {
+  const { owner, groups, op, stop } = group();
+  locks.refuse = (name) => name.includes("-anchor-");
+  const lease = groups.admit(10, "d", owner.handle);
+  const { request } = lease.launch();
+  locks.refuse = () => false;
+  request.port.close();
+  // The arm went out with the launch; the member still runs, but nothing can prove its exit.
+  const agent = await startAgent(request);
+  const [page] = op(lease, GroupOp.GROW, 1);
+  stop(lease);
+  expect(owner.snapshot()).toMatchObject({ exiting: 1, exitFailures: 1 });
+  locks.exit(agent);
+  await rechecks();
+  expect(owner.snapshot()).toMatchObject({ exiting: 1, quarantinedBytes: PAGE_BYTES });
+  expect(page).toBeGreaterThan(0);
+});
+
+test("an exit whose anchors are stolen before it is proven is never reused", async () => {
+  const { owner, join, op, stop } = group();
+  const busy = await join(),
+    keeper = await join();
+  const { exit, anchors } = busy.request.lifetime!;
+  const [page] = op(busy.lease, GroupOp.GROW, 1);
+  // A guest keeps the exit lock, so only the backstop could prove the exit.
+  steal(exit, true);
+  stop(busy.lease);
+  locks.exit(busy.agent);
+  // The thread is gone, but the guest takes both anchors before the backstop runs.
+  for (const anchor of anchors) steal(anchor);
+  await until(() => owner.snapshot().exitFailures === 1, "the exit is counted unprovable");
+  await rechecks();
+  expect(owner.snapshot()).toMatchObject({ exiting: 1, quarantinedBytes: PAGE_BYTES });
+  expect(op(keeper.lease, GroupOp.GROW, 1)[0]).not.toBe(page);
+});
+
+test("repeated forged hints keep the owner's lock state and checks bounded", async () => {
+  const { owner, join, stop, retire, end } = group();
+  const busy = await join(),
+    keeper = await join();
+  const { exit } = busy.request.lifetime!;
+  const queries = locks.queries;
+  stop(busy.lease);
+  const page = locks.entries("page");
+  for (let round = 0; round < 50; round++) {
+    steal(exit);
+    await Bun.sleep(1);
+  }
+  await settle();
+  // The owner holds or requests at most its two anchors and the exit lock per member.
+  expect(locks.entries("page")).toBeLessThanOrEqual(page);
+  await rechecks();
+  // One check for the first grant, which the owner then keeps until the next steal, and one
+  // backstop timer however many hints came. Each check is one query, and the window since the
+  // stop is longer than the backstop, so the backstop ran.
+  expect(locks.queries - queries).toBeGreaterThanOrEqual(2);
+  expect(locks.queries - queries).toBeLessThanOrEqual(3);
+  expect(exiting(owner)).toBe(1);
+  locks.exit(busy.agent);
+  await until(() => exiting(owner) === 0, "the real exit is proven");
+  await retire(keeper);
+  end();
+  // The leader never ran, so its own proof needs one query.
+  await until(() => owner.snapshot().ended && exiting(owner) === 0, "the leader is proven");
+  const done = locks.queries;
+  await rechecks();
+  expect(locks.queries).toBe(done);
+  expect(locks.entries("page")).toBe(0);
+});
+
+test("a worker whose anchor request the lock manager refuses never runs", async () => {
+  const { groups, owner, op, stop } = group();
+  const lease = groups.admit(10, "d", owner.handle);
+  const { request } = lease.launch();
+  request.port.close();
+  const { anchors } = request.lifetime!;
+  // The owner holds both anchors; the manager refuses the worker's request on one of them.
+  locks.refuse = (name) => name === anchors[0];
+  const start = locks.as("refused", () => holdMemberLifetime(request));
+  await expect(start).rejects.toThrow("refused a lifetime anchor request");
+  locks.refuse = () => false;
+  await until(() => locks.entries("refused") === 0, "the worker lets go of every lock");
+  // It never ran guest code, so the owner may reuse at once what the member was given.
+  const [page] = op(lease, GroupOp.GROW, 1);
+  stop(lease);
+  await until(() => exiting(owner) === 0, "the exit is proven");
+  expect(page).toBeGreaterThan(0);
+});
+
+test("a rejected proof query is retried by the backstop", async () => {
+  const { owner, join, op, stop, retire, end } = group();
+  const busy = await join(),
+    keeper = await join();
+  const [page] = op(busy.lease, GroupOp.GROW, 1);
+  // A guest keeps the exit lock, so only the backstop checks; its first query is rejected.
+  steal(busy.request.lifetime!.exit, true);
+  stop(busy.lease);
+  locks.exit(busy.agent);
+  locks.queryFailures = 1;
+  await until(() => exiting(owner) === 0, "the second backstop check proves the exit", 12_000);
+  expect(owner.snapshot()).toMatchObject({ exitFailures: 0, quarantinedBytes: 0 });
+  expect(op(keeper.lease, GroupOp.GROW, 1)[0]).toBe(page!);
+  await retire(keeper);
+  end();
+});
+
+test("proof queries that keep failing count the exit unprovable and keep its pages", async () => {
+  const { owner, join, op, stop } = group();
+  const busy = await join(),
+    keeper = await join();
+  const [page] = op(busy.lease, GroupOp.GROW, 1);
+  steal(busy.request.lifetime!.exit, true);
+  stop(busy.lease);
+  locks.exit(busy.agent);
+  locks.queryFailures = Infinity;
+  // Only the backstop checks, one query each; the exit counts on exactly the third rejection.
+  const queries = locks.queries;
+  for (const rejected of [1, 2]) {
+    await until(() => locks.queries - queries === rejected, `rejection ${rejected}`, 6_000);
+    await settle();
+    expect(owner.snapshot().exitFailures).toBe(0);
+  }
+  await until(() => locks.queries - queries === 3, "the third rejection", 6_000);
+  await settle();
+  expect(owner.snapshot().exitFailures).toBe(1);
+  locks.queryFailures = 0;
+  await rechecks();
+  expect(owner.snapshot()).toMatchObject({ exiting: 1, quarantinedBytes: PAGE_BYTES });
+  expect(op(keeper.lease, GroupOp.GROW, 1)[0]).not.toBe(page);
 });
 
 /** A bounded-mode source: one fixed backing, recording what is retired and how. */
@@ -251,52 +609,62 @@ const draining = {
   freeBytes: 0,
 };
 
-test("the last exit proof releases a drained group without any snapshot() call", () => {
-  const { groups, retired } = fixedSource();
+/** The group's only member, launched and running. */
+async function soleMember(groups: MemoryGroups) {
   const only = groups.admit(1, "d", "new");
   const { request } = only.launch();
   request.port.close();
+  return { only, agent: await startAgent(request) };
+}
+
+test("the last exit proof releases a drained group without any snapshot() call", async () => {
+  const { groups, retired } = fixedSource();
+  const { only, agent } = await soleMember(groups);
   only.stopRequested();
   only.stopped();
   // Private on purpose: production may never call snapshot(), so nothing may depend on it.
   const held = Reflect.get(groups, "draining") as Set<unknown>;
   expect(held.size).toBe(1);
-  locks.grant(request.exitLock!);
-  expect(held.size).toBe(0);
+  locks.exit(agent);
+  await until(() => held.size === 0, "the drained group is released");
   expect(retired).toEqual([{ exposed: false }]);
 });
 
-test("a group whose last member stops busy returns its fixed backing once the exit is proven", () => {
+test("a group whose last member stops busy returns its fixed backing once the exit is proven", async () => {
   const { groups, retired } = fixedSource();
-  const only = groups.admit(1, "d", "new");
-  const { request } = only.launch();
-  request.port.close();
+  const { only, agent } = await soleMember(groups);
   expect(groups.owner(only.group)!.request(only, GroupOp.GROW, 1)[0]).toBeGreaterThan(0);
   only.stopRequested();
   only.stopped();
   expect(groups.snapshot()).toMatchObject([draining]);
+  await settle();
   expect(retired).toEqual([]);
-  locks.grant(request.exitLock!);
+  locks.exit(agent);
+  await until(() => retired.length === 1, "the fixed backing is retired");
   expect(retired).toEqual([{ exposed: false }]);
   expect(groups.snapshot()).toEqual([]);
 });
 
-test("a group whose last member never proves its exit keeps reporting its held backing", () => {
+test("a group whose last member never proves its exit keeps reporting its held backing", async () => {
   const { groups, retired } = fixedSource();
-  const only = groups.admit(1, "d", "new");
-  only.launch().request.port.close();
+  const { only } = await soleMember(groups);
   only.stopRequested();
   only.stopped();
+  await rechecks();
   expect(groups.snapshot()).toMatchObject([{ ...draining, exitFailures: 0 }]);
   expect(retired).toEqual([]);
 });
 
 test("a refused exit-lock request is counted and keeps its pages withheld", async () => {
   const { owner, join, op, stop } = group();
-  const busy = join();
+  const busy = await join();
   op(busy.lease, GroupOp.GROW, 1);
+  const { exit } = busy.request.lifetime!;
+  locks.refuse = (name) => name === exit;
   stop(busy.lease);
-  await locks.refuse(busy.request.exitLock!);
+  await until(() => owner.snapshot().exitFailures === 1, "the refusal is counted");
+  locks.exit(busy.agent);
+  await settle();
   expect(owner.snapshot()).toMatchObject({
     exiting: 1,
     exitFailures: 1,
@@ -304,35 +672,26 @@ test("a refused exit-lock request is counted and keeps its pages withheld", asyn
   });
 });
 
-test("a granted exit lock is released at once only when the agent provably took it", async () => {
-  const { join, stop, end } = group();
-  const quiet = join(),
-    started = join(true);
-  // The agent's first request: browser/worker.ts sends none before taking its exit lock.
-  started.request.port.postMessage({ seq: 1, op: GroupOp.GROW, args: [1, 0, 0, 0] });
-  const reply = new Int32Array(started.request.reply);
-  while (Atomics.load(reply, 0) !== 1) await Bun.sleep(1);
-  started.request.port.close();
-  stop(quiet.lease);
-  stop(started.lease);
-  // No request arrived from `quiet`: it may not have taken its lock yet, so the owner keeps it.
-  expect(locks.grant(quiet.request.exitLock!)).toBeInstanceOf(Promise);
-  expect(locks.grant(started.request.exitLock!)).toBeUndefined();
-  end();
-});
-
-test("without a lock manager the owner issues no exit lock and reuses at stop", () => {
+test("without a lock manager the owner issues no lifetime locks and reuses at stop", () => {
   Reflect.deleteProperty(globalThis.navigator, "locks");
-  const { owner, join, op, stop, end } = group();
-  const busy = join(),
-    keeper = join();
-  expect(busy.request.exitLock).toBeUndefined();
-  const [page] = op(busy.lease, GroupOp.GROW, 1);
-  stop(busy.lease);
+  const groups = new MemoryGroups({ stackBytes: 64 * 1024, maximumPages: 16 });
+  const leader = groups.admit(1, "d", "new");
+  leader.launch().request.port.close();
+  const owner = groups.owner(leader.group)!;
+  const join = (pid: number) => {
+    const lease = groups.admit(pid, "d", leader.group);
+    const { request } = lease.launch();
+    request.port.close();
+    return { lease, request };
+  };
+  const busy = join(2),
+    keeper = join(3);
+  expect(busy.request.lifetime).toBeUndefined();
+  const [page] = owner.request(busy.lease, GroupOp.GROW, 1);
+  busy.lease.stopRequested();
+  busy.lease.stopped();
   expect(owner.snapshot()).toMatchObject({ exiting: 0, quarantinedBytes: 0 });
-  expect(op(keeper.lease, GroupOp.GROW, 1)[0]).toBe(page!);
-  stop(keeper.lease);
-  end();
+  expect(owner.request(keeper.lease, GroupOp.GROW, 1)[0]).toBe(page!);
 });
 
 const counts = { fixedBuffer: true, sharedMemory: true, privateMemory: true };
@@ -380,7 +739,19 @@ function ledgerGroups(platform: SharedMemoryPlatform = boundedPlatform) {
       .holders.map((holder) => holder.label)
       .filter((label) => label !== "control")
       .toSorted();
-  return { runtime, groups, collect, groupCharges, charges };
+  /** Launches a member whose agent holds its lifetime locks, then closes its port. */
+  const launch = async (lease: MemberLease) => {
+    const { request } = lease.launch();
+    const agent = await startAgent(request);
+    request.port.close();
+    return { request, agent };
+  };
+  /** Lets a stopped member's thread exit and waits until no group is left draining. */
+  const proveExit = async (agent: string) => {
+    locks.exit(agent);
+    await until(() => groups.snapshot().length === 0, "the member's exit is proven");
+  };
+  return { runtime, groups, collect, groupCharges, charges, launch, proveExit };
 }
 
 test("a reservation aborted before launch leaves its group's backing and the runtime refundable", () => {
@@ -411,69 +782,65 @@ test("a group whose member stop failed keeps every lane and arena charged throug
 });
 
 for (const proven of [true, false])
-  test(`disposal ${proven ? "returns" : "keeps"} an idle group's backing when its member ${proven ? "proved" : "never proved"} its exit`, () => {
-    const { runtime, groups, groupCharges } = ledgerGroups();
+  test(`disposal ${proven ? "returns" : "keeps"} an idle group's backing when its member ${proven ? "proved" : "never proved"} its exit`, async () => {
+    const { runtime, groups, groupCharges, launch, proveExit } = ledgerGroups();
     const only = groups.admit(1, "d", "new");
-    const { request } = only.launch();
-    request.port.close();
+    const { request, agent } = await launch(only);
     // Parked in a closed wait: its pages are reusable, but its Worker may still map them.
     if (!proven) Atomics.store(new Int32Array(request.reply), WAIT_EPOCH, 1);
     only.stopRequested();
     only.stopped();
-    if (proven) locks.grant(request.exitLock!);
+    if (proven) await proveExit(agent);
     expect(groups.snapshot()).toEqual([]);
     runtime.dispose();
     expect(groupCharges()).toEqual(proven ? [] : ["awaiting-collection"]);
   });
 
-test("a pooled backing a parked member mapped stays unrefundable after a later group proves its exits", () => {
-  const { runtime, groups, groupCharges } = ledgerGroups();
+test("a pooled backing a parked member mapped stays unrefundable after a later group proves its exits", async () => {
+  const { runtime, groups, groupCharges, launch, proveExit } = ledgerGroups();
   const parked = groups.admit(1, "d", "new");
-  const first = parked.launch().request;
-  first.port.close();
+  const first = (await launch(parked)).request;
   Atomics.store(new Int32Array(first.reply), WAIT_EPOCH, 1);
   parked.stopRequested();
   parked.stopped();
   const later = groups.admit(2, "d", "new");
-  const second = later.launch().request;
-  second.port.close();
-  expect(second.memory).toBe(first.memory);
+  const second = await launch(later);
+  expect(second.request.memory).toBe(first.memory);
   later.stopRequested();
   later.stopped();
-  locks.grant(second.exitLock!);
+  await proveExit(second.agent);
   runtime.dispose();
   expect(groupCharges()).toEqual(["awaiting-collection"]);
 });
 
-test("a buffer handed out by a draining group keeps its charge after the memory is collected", () => {
-  const { runtime, groups, collect, groupCharges } = ledgerGroups();
+test("a buffer handed out by a draining group keeps its charge after the memory is collected", async () => {
+  const { runtime, groups, collect, groupCharges, launch, proveExit } = ledgerGroups();
   const only = groups.admit(1, "d", "new");
-  const { request } = only.launch();
-  request.port.close();
+  const { request, agent } = await launch(only);
   const handed = only.group.buffer();
   only.stopRequested();
   only.stopped();
   // Draining: the exit is unproven when the runtime goes away.
   runtime.dispose();
-  locks.grant(request.exitLock!);
+  await proveExit(agent);
   collect(request.memory);
   expect(groupCharges()).toEqual(["awaiting-collection"]);
   collect(handed);
   expect(groupCharges()).toEqual([]);
 });
 
-test("a growable group's pre-growth buffer keeps its charge after the grown one is collected", () => {
-  const { runtime, groups, collect, groupCharges } = ledgerGroups(unboundedPlatform);
+test("a growable group's pre-growth buffer keeps its charge after the grown one is collected", async () => {
+  const { runtime, groups, collect, groupCharges, launch, proveExit } =
+    ledgerGroups(unboundedPlatform);
   const only = groups.admit(1, "d", "new");
-  const { request } = only.launch();
-  request.port.close();
+  const { request, agent } = await launch(only);
   const before = only.group.buffer();
   expect(groups.owner(only.group)!.request(only, GroupOp.GROW, 4)[0]).toBeGreaterThan(0);
   const after = only.group.buffer();
   expect(after).not.toBe(before);
   only.stopRequested();
   only.stopped();
-  locks.grant(request.exitLock!);
+  await proveExit(agent);
   runtime.dispose();
   collect(request.memory);
   collect(after);

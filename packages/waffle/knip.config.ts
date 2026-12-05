@@ -85,6 +85,7 @@ export default {
         // Gap 1 regression test (scripts/test-browser.ts). Its runner bundles the page and worker.
         "tests/running-member-reuse-browser{,-runner}.ts",
         "tests/fixtures/running-member-worker.ts",
+        "tests/fixtures/lock-attacker-worker.ts",
         // pipe-relay-inflight-readiness.test.ts starts these Workers through a fixtures URL.
         "tests/fixtures/pipe-{scan,supervisor}-worker.ts",
         // Broker stop order test (scripts/test-browser.ts). Its runner bundles page and worker.

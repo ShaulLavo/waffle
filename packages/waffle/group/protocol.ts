@@ -1,5 +1,7 @@
 /** Wire constants shared by the page-side group owner and each member's worker. */
 
+import type { LifetimeArm } from "./lifetime.js";
+
 export const PAGE_BYTES = 65536;
 /** The wasm32 address space: 4 GiB. */
 export const MAX_GROUP_PAGES = 65536;
@@ -33,6 +35,11 @@ export interface GroupRequestMessage {
   readonly seq: number;
   readonly op: number;
   readonly args: readonly [number, number, number, number];
+}
+
+/** The member's first message, before any request: its own lock client id. */
+export interface GroupLifetimeMessage {
+  readonly lifetime: string;
 }
 
 /** Reply cells: [seq, status, r0..r6]. The owner stores results before publishing seq. */
@@ -75,9 +82,11 @@ export interface MemoryGroupMemberRequest {
   /** Bytes of private stack carved for a PIE image. */
   readonly stackBytes: number;
   /**
-   * Web Lock this incarnation's agent holds from before guest code until its thread exits.
-   * The owner returns the member's pages only once it acquires the lock itself. Absent where
-   * the owner has no Web Locks API (Bun), which keeps release at the stop receipt.
+   * Web Locks this incarnation's agent holds from before guest code until its thread exits: it
+   * queues on the owner-held anchors and holds the exit lock, then reports its lock client id
+   * (`GroupLifetimeMessage`). The owner returns the member's pages only once the anchors prove
+   * the exit (group/lifetime.ts, `LifetimeAnchors`). Absent where the owner has no Web Locks
+   * API (Bun), which keeps release at the stop receipt.
    */
-  readonly exitLock?: string;
+  readonly lifetime?: LifetimeArm;
 }
