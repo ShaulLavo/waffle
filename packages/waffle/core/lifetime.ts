@@ -273,5 +273,7 @@ export class LifetimeAnchors {
     this.recheck = setTimeout(() => {
       void this.check().then(() => this.scheduleRecheck());
     }, RECHECK_MS);
+    // A re-check alone never keeps a host process such as Node alive.
+    (this.recheck as { unref?: () => void }).unref?.();
   }
 }
