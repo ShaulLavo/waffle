@@ -40,6 +40,7 @@ import {
   inProcessOwner,
   noDescriptors,
   spawnableFilesystem,
+  pipeFreeOwnerHost,
 } from "./owner-page-helpers.js";
 import { createTestVfsIdentity } from "./vfs-test-fs.js";
 
@@ -481,6 +482,7 @@ test("R3 #3: a fault rejects every pending host spawn before teardown can join i
   let command: Promise<unknown> = Promise.resolve();
   let teardown: Promise<void> | undefined;
   const host: ProcessOwnerHost = new ProcessOwnerHost({
+    ...pipeFreeOwnerHost,
     worker: () => worker as unknown as Worker,
     allocate: (length) => new SharedArrayBuffer(length),
     launch() {
@@ -520,6 +522,7 @@ test("a released root is proven dropped only by the owner's report, never by its
     const worker = new InProcessOwnerWorker({ barrier: park.barrier });
     let started = false;
     const host = new ProcessOwnerHost({
+      ...pipeFreeOwnerHost,
       worker: () => {
         started = true;
         return worker as unknown as Worker;
@@ -575,6 +578,7 @@ test("the page's end of a root image port closes when the image retires or the o
   for (const stop of ["retire", "dispose", "fault"] as const) {
     const worker = new InProcessOwnerWorker({});
     const host: ProcessOwnerHost = new ProcessOwnerHost({
+      ...pipeFreeOwnerHost,
       worker: () => worker as unknown as Worker,
       allocate: (length) => new SharedArrayBuffer(length),
       launch() {},
@@ -602,6 +606,7 @@ test("the page's end of a root image port closes when the image retires or the o
 
 test("R4 #3: a root refused during the fault fence leaves no host directory behind", () => {
   const host = new ProcessOwnerHost({
+    ...pipeFreeOwnerHost,
     worker: () => new InProcessOwnerWorker() as unknown as Worker,
     allocate: (length) => new SharedArrayBuffer(length),
     launch() {},
@@ -634,6 +639,7 @@ test("a stop proof sent inside the lane's opening that fails faults the owner be
   const fenced: number[] = [];
   let faults = 0;
   const host = new ProcessOwnerHost({
+    ...pipeFreeOwnerHost,
     worker: () => worker as unknown as Worker,
     kernel: {
       // A kernel already stopped runs the callback inside `open`.
@@ -678,6 +684,7 @@ test("a stop proof the page fails to send faults the owner instead of leaving it
   let fences = 0;
   let faults = 0;
   const host = new ProcessOwnerHost({
+    ...pipeFreeOwnerHost,
     worker: () => worker as unknown as Worker,
     kernel: {
       open(onStopped) {
@@ -716,6 +723,7 @@ function laneOwnerWithFailedStop(epoch: unknown = 1) {
   });
   const released: number[] = [];
   const host = new ProcessOwnerHost({
+    ...pipeFreeOwnerHost,
     worker: () => worker,
     kernel: {
       open: () => ({
@@ -777,6 +785,7 @@ test("a kernel-released that races a failed stop still releases the authority la
 
 function chargedOwner(worker: () => Worker, reservations = testReservations()) {
   const host = new ProcessOwnerHost({
+    ...pipeFreeOwnerHost,
     worker,
     allocate: (length) =>
       reservations.buffer("control", { kind: "fixed-buffer", length: bytes(length) }),
@@ -908,13 +917,16 @@ for (const phase of ["direct", "startup"] as const) {
   }
 }
 
-test("a failed startup flush drops later spawn backing it never sent", async () => {
+test("a failed startup flush drops a later host spawn's attachment it never served", async () => {
   const { reservations, nativeStop, stop, host, root, key, invalid } = ownerWithFailedStop();
   const image = host.registerHostImage(key, root, invalid);
   const before = reservations.snapshot().reservedBytes;
   const spawn = () => {
     const cell = reservations.buffer("control", { kind: "fixed-buffer", length: bytes(4) });
-    return host.spawn(image, { ...request, bindings: [], resources: [], cells: [cell] });
+    return host.spawn(image, {
+      request: { ...request, bindings: [], resources: [], launchData: true },
+      attachment: { entries: [], data: { cell } },
+    });
   };
   try {
     await expect(spawn()).rejects.toMatchObject({ name: "ProcessOwnerFault" });
@@ -931,6 +943,7 @@ test("a group member's owner lane stays charged after both sides retire the imag
   const worker = new InProcessOwnerWorker({});
   const released: SharedArrayBuffer[] = [];
   const host = new ProcessOwnerHost({
+    ...pipeFreeOwnerHost,
     worker: () => worker as unknown as Worker,
     allocate: (length) => new SharedArrayBuffer(length),
     release: (buffer) => void released.push(buffer),

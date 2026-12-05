@@ -207,6 +207,7 @@ function fakeOwner(post: () => void): WorkerProcessOwner {
     port: { postMessage: post },
     lane: allocateOwnerLane((length) => new SharedArrayBuffer(length)),
     fault: new SharedArrayBuffer(4),
+    attachments: { postMessage: post },
   };
 }
 
