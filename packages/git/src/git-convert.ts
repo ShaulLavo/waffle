@@ -29,6 +29,11 @@ interface GitCommandHooks {
    * which the status walk lists as one untracked entry and never enters.
    */
   nestedRepository(path: string): Promise<boolean>;
+  /**
+   * Report a tracked path the status walk could not lstat for a reason other than its absence,
+   * as native's `run_diff_files` calls `perror` and lists no change for it.
+   */
+  unreadable(path: string, error: unknown): Promise<void>;
 }
 
 /** The caller's filesystem as `commandFilesystem` returns it. */
@@ -39,6 +44,8 @@ type CommandFilesystem = GitFilesystem & { readonly waffleCommand?: GitCommandHo
 type CommandContext = Pick<GitContext, "fs" | "dir" | "gitdir"> & {
   /** Prints one `warning:` line, as native `warning()` does. */
   readonly warn: (message: string) => Promise<void>;
+  /** Prints `path: <strerror>`, as native `perror` does. */
+  readonly unreadable: (path: string, error: unknown) => Promise<void>;
 };
 
 /**
@@ -67,6 +74,7 @@ export async function commandFilesystem(context: CommandContext): Promise<GitFil
     index,
     toGit: convert,
     nestedRepository: (path) => nestedRepository(context.fs, path, context.gitdir),
+    unreadable: context.unreadable,
     async check(path) {
       if (settings.safecrlf === "off") return;
       const absolute = `${context.dir === "/" ? "" : context.dir}/${path}`;

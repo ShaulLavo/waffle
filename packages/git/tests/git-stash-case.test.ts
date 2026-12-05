@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import {
+  chmodSync,
   cpSync,
   existsSync,
   lstatSync,
@@ -990,6 +991,99 @@ for (const { name, ignoreCase, setup, status, work, index } of foundByName)
         rmSync(dir, { recursive: true, force: true });
       }
     });
+
+const renameD = (dir: string, git: Git) => {
+  write(dir, { "D/a": "a\n" });
+  git("add", "D");
+  git("commit", "-q", "-m", "d");
+  renameCase(dir, "D", "d");
+  write(dir, { "d/a": "a\nedited\n" });
+};
+
+const edited = (from: string, to: string) => (dir: string, git: Git) => {
+  renameCommitted(from, to)(dir, git);
+  write(dir, { [to]: "n\nedited\n" });
+};
+
+/**
+ * With `core.ignoreCase`, native `add` matches an operand against index names exactly, so the
+ * work tree's spelling of a case-only rename stages nothing, and it exists, so `add` exits 0;
+ * the index's spelling stages the edit. Waffle refused the stored spelling with `pathspec 'n'
+ * did not match any files`, since the status walk drops it as the index entry's alias. The
+ * staged paths are native Git 2.56's on ext4 casefold.
+ */
+type CaseOperand = readonly [string, (dir: string, git: Git) => void, string, string];
+
+const caseOperands: readonly CaseOperand[] = [
+  ["N stored as n", edited("N", "n"), "n", ""],
+  ["N stored as n", edited("N", "n"), "N", "N\n"],
+  ["n stored as N", edited("n", "N"), "N", ""],
+  ["n stored as N", edited("n", "N"), "n", "n\n"],
+  ["D/a stored as d/a", renameD, "d/a", ""],
+  ["D/a stored as d/a", renameD, "d", ""],
+  ["D/a stored as d/a", renameD, "D/a", "D/a\n"],
+  ["D/a stored as d/a", renameD, "D", "D/a\n"],
+];
+
+for (const [name, setup, operand, staged] of caseOperands)
+  test(`git add -- ${operand} over ${name} stages what native does`, async (t) => {
+    if (!hostKeepsCase)
+      return t.skip("the temporary directory folds names, which the wrapper models");
+    const { dir, git, run } = foldingRepository(true, setup);
+    try {
+      const added = await run(["add", "--", operand]);
+      assert.deepEqual([added.status, added.stdout, added.stderr], [0, "", ""]);
+      assert.equal(git("diff", "--cached", "--name-only"), staged);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+/**
+ * Native lstats a tracked file the listing lacks by its own name, and an error other than a
+ * missing file, here a directory that can be listed but not searched, prints `perror`'s line
+ * and lists no row for it, while a file deleted from a searchable directory stays deleted.
+ * Waffle's lookup by name failed the whole command.
+ */
+test("git status over deleted files in an unsearchable directory matches native", {
+  skip: process.getuid?.() === 0,
+}, async () => {
+  const scratch = mkdtempSync(join(tmpdir(), "waffle-git-status-search-"));
+  const repository = (who: string) => {
+    const dir = join(scratch, who);
+    mkdirSync(dir);
+    const git = nativeIn(dir);
+    git("init", "-q", "-b", "main");
+    write(dir, { "D/f": "f\n", "D/g": "g\n", "D/h": "h\n", "E/f": "f\n", "E/g": "g\n" });
+    git("add", "D", "E");
+    git("commit", "-q", "-m", "d");
+    for (const path of ["D/f", "D/g", "D/h", "E/g"]) rmSync(join(dir, path));
+    chmodSync(join(dir, "D"), 0o444);
+    return dir;
+  };
+  const argv = ["status", "--porcelain", "--untracked-files=all"];
+  try {
+    const native = spawnSync("git", argv, {
+      cwd: repository("native"),
+      env: environment,
+      encoding: "utf8",
+    });
+    const denied = ["f", "g", "h"].map((name) => `D/${name}: Permission denied\n`).join("");
+    const expected = [0, " D E/g\n", denied];
+    assert.deepEqual([native.status, native.stdout, native.stderr], expected);
+    const ours = repository("waffle");
+    const actual = await captureGit((invocation) => runGit(nodeGitFilesystem, invocation), {
+      argv,
+      cwd: ours,
+      env: environment,
+    });
+    assert.deepEqual([actual.status, actual.stdout, actual.stderr], expected);
+  } finally {
+    for (const who of ["native", "waffle"])
+      if (existsSync(join(scratch, who, "D"))) chmodSync(join(scratch, who, "D"), 0o755);
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
 
 interface RoundTrip {
   readonly name: string;

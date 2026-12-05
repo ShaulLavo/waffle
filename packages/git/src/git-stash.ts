@@ -3,6 +3,7 @@ import { GitIndexManager } from "#isomorphic-git/managers";
 import { FileSystem } from "#isomorphic-git/models";
 import {
   arity,
+  asciiLower,
   GitFailure,
   identity,
   options,
@@ -166,7 +167,8 @@ async function push(context: GitContext, parsed: ReturnType<typeof options>, fai
   // The snapshot only reads `.git/index`, so a failed push leaves it, and every entry's racy
   // window, exactly as it was.
   const savedUntracked = includeUntracked ? untracked : undefined;
-  const oid = await snapshot(context, head, tracked, savedUntracked, label, failure);
+  const listed = listedUnderOtherCase(rows);
+  const oid = await snapshot(context, head, tracked, listed, savedUntracked, label, failure);
   try {
     await saveStash(context, oid, label);
   } catch {
@@ -196,6 +198,8 @@ async function snapshot(
   context: GitContext,
   head: string,
   tracked: git.StatusRow[],
+  /** Whether the walk listed a path that may be this one under other case; see `foundByName`. */
+  listed: (path: string) => boolean,
   /**
    * The untracked rows, with `-u`; even none give the stash its third parent. A repository's
    * row, `sub/`, is only reported, as native's `update-index` ignores it.
@@ -236,7 +240,8 @@ async function snapshot(
     // from both HEAD and the work tree, so a staged new file deleted since keeps its staged blob.
     // Native's `update-index` reads each path by name, which a case-insensitive filesystem
     // finds under the name it stores, such as HEAD's `N` stored as an untracked `n`.
-    const gone = status === 0 && !(inHead !== 0 && (await foundByName(context, filepath)));
+    const alias = inHead !== 0 && listed(filepath);
+    const gone = status === 0 && !(alias && (await foundByName(context, filepath)));
     if (gone && inHead !== 0) work.delete(filepath);
     else if (!gone && !untouched([inHead, status, stage])) {
       // Native converts the file, which `core.safecrlf` may refuse or warn about, then adds it.
@@ -783,10 +788,6 @@ async function caseAliasOfIndex(local: LocalWork, path: string, stats: GitStat) 
   return found;
 }
 
-function asciiLower(path: string) {
-  return path.replace(/[A-Z]/gu, (letter) => letter.toLowerCase());
-}
-
 function sameInode(found: GitStat | undefined, stats: GitStat) {
   return found?.ino === stats.ino && found.dev === stats.dev;
 }
@@ -904,6 +905,20 @@ async function leadingVerdict(local: LocalWork, dir: string): Promise<Leading> {
   if (head === 0 && work !== 0) return "untracked";
   if (work !== 0) return "unsafe";
   return (await unlisted(local, dir, head !== 0)) === "untracked" ? "untracked" : "unsafe";
+}
+
+/**
+ * Whether the walk listed a work-tree path other than `path` that matches it without case, the
+ * only way `foundByName` can find a path the walk listed as gone. A deleted file costs no lstat.
+ * The rows are folded once, when a deletion first asks.
+ */
+function listedUnderOtherCase(rows: readonly git.StatusRow[]) {
+  let folded: Set<string> | undefined;
+  const fold = (path: string) => path.toLowerCase();
+  return (path: string) => {
+    folded ??= new Set(rows.filter(([, , work]) => work !== 0).map(([listed]) => fold(listed)));
+    return folded.has(fold(path));
+  };
 }
 
 /**
