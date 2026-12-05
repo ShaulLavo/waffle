@@ -4,13 +4,17 @@ export async function runNetworkBrowser(names: readonly string[] = ["chromium"])
   const exit = await completeNetworkCommand(networkTargets(names), { startedAt });
   if (exit !== 0) throw new Error(`Complete network command failed with exit ${exit}`);
 }
+function desktop(target: string): target is "chromium" | "firefox" | "webkit" {
+  if (target === "ios-safari") throw new Error("Network page controls run on desktop engines");
+  return true;
+}
 if (import.meta.main) {
   const startedAt = performance.now();
   const { nativeNetworkCommand, completeNetworkCommand, networkTargets } =
     await import("./network-command.js");
   if (process.argv[2] === "--page-controls") {
     const { networkCommandControls } = await import("./network-command-controls.js");
-    await networkCommandControls();
+    await networkCommandControls(networkTargets(process.argv.slice(3)).filter(desktop));
   } else if (process.argv[2] === "ios-safari")
     process.exitCode = await nativeNetworkCommand(process.argv.slice(3), startedAt);
   else
