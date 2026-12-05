@@ -125,8 +125,11 @@ export class ProcessRetirement {
           ProcessErrno.NOTSUP,
           "external root has no supervised physical-stop handle",
         );
+      // The first failed stop decides the errno, as before; its error rides along as the cause.
       if (record.retirement?.kind === "failed")
-        throw new ProcessError(29, "process physical retirement failed");
+        throw new ProcessError(29, "process physical retirement failed", {
+          cause: record.retirement.error,
+        });
       if (!record.retirement) complete = false;
     }
     return complete;
