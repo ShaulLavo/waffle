@@ -209,27 +209,30 @@ production change.
 
 Reproduced on the PC, 2026-12-04, Linux WebKit 2370, with `stress-ng` loading all 28 cores and
 `STORAGE_TEST_FILTER="IndexedDB independent workspaces"`: 1 failure in 33, 1 in 43 and 1 in 80
-runs. 120 runs with extra kernel tracing (below) passed. Every failure has the same shape:
+runs. 120 runs with extra kernel tracing passed. Every failure has the same shape:
 
 - The case opens workspace 0, writes, disposes it, opens workspace 1, stats, writes, then calls
-  `dispose()`. The page sends the kernel its dispose request and never gets the answer.
-- 30 to 176 s later the WebContent process aborts: SIGABRT with `si_code` SI_TKILL, and WebKit
-  logs `WebProcessProxy::processDidTerminateOrFailedToLaunch: reason=Crash`. That is the
-  `page crash`. The 180 s case timeout had not fired, the host had over 15 GiB free, and WebKit
-  logged no memory-limit termination.
-- A core dump of the stripped `libWPEWebKit` shows the abort on the WebContent main thread,
-  inside a task dispatched from its GLib main loop. Naming the frame needs a WebKit build with
-  symbols.
+  `dispose()`. At that moment the WebContent process aborts: SIGABRT with `si_code` SI_TKILL,
+  on its main thread, inside a task dispatched from its GLib main loop. The core dump
+  timestamps match the second `dispose()` to the second in both traced failures.
+- WebKit reports the crash (`WebProcessProxy::processDidTerminateOrFailedToLaunch:
+  reason=Crash`) only once systemd-coredump has written the core, 85 to 190 s later on the PC,
+  because the process reserves large Wasm memories. Until then the page looks hung. CI's 30 s
+  gap is likely the same delay. It is not a Waffle hang, not the 180 s case timeout, and not
+  memory: the host had over 13 GiB free and WebKit logged no memory-limit termination.
+- Playwright's WebKit is stripped, so the aborting frame has no name yet.
 
 The storage runner now keeps each case's `pw:browser` log in its failure report: WebKit's
 stderr, with `WEBKIT_DEBUG=Process,MemoryPressure` sent there, and the browser's exit. It also
-records the host's free memory at a page crash.
+records the host's free memory at a page crash. Aborting a case's WebContent processes on
+purpose shows the `reason=Crash` lines in that report.
 
-Next step: find which kernel dispose step stalls. A nested Worker's console does not reach
-Playwright, but a `BroadcastChannel` the case Worker logs does. Trace the kernel's `dispose()`
-steps that way under the same load, and keep each trace so it costs as little time as
-possible: the first traced run did not fail in 120 cases. Then decide whether the stall is a
-Waffle wait or a WebKit bug. Reproduce with, from the repository root:
+Next step: find what in the second `dispose()` makes WebKit abort. It asks the kernel to
+dispose, which syncs and closes the IndexedDB volume and releases the workspace Web Lock, and
+then the page terminates the kernel Worker. Bisect by skipping or reordering those steps under
+the same load, and compare the core dump's time with each step. Naming the WebKit frame needs a WebKit build with
+symbols. If the abort is WebKit's, record it in `/work/reports/upstream-bugs/README.md` and
+keep Waffle's order of operations away from it. Reproduce with, from the repository root:
 
 ```sh
 stress-ng --cpu 0 --cpu-load 100 &
