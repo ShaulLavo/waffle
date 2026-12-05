@@ -1482,7 +1482,9 @@ export class SharedFilesystem {
   async drainForDisposal(): Promise<void> {
     await this.readyPromise.catch(() => {});
     await this.joinAdmitted();
-    if (this.startupFenced || this.ownershipLost) return;
+    // A filesystem already disposing, as an aborted startup's does, drains in that disposal; the
+    // runtime's `dispose()` joins it.
+    if (this.startupFenced || this.ownershipLost || this.disposal) return;
     try {
       await this.host.drain();
     } catch (error) {
