@@ -63,7 +63,9 @@ test("URL credentials, queries and fragments in causes are never printed", () =>
     expect(text).not.toContain(secret);
 });
 
-test("the console report is one call whose first line is the plain report", () => {
+// Chromium and WebKit render console.error(heading, error) as this same first line; Firefox renders
+// it as `${heading} Error`, so there the one-string report's first line also names the error.
+test("the console report is one call whose first line is the heading, then the error's name and message", () => {
   const spy = spyOn(console, "error").mockImplementation(() => {});
   try {
     const error = new ProcessError(29, "process physical retirement failed", {
@@ -104,4 +106,62 @@ test("a report keeps its console call when a cause cannot be read", () => {
   } finally {
     spy.mockRestore();
   }
+});
+
+for (const [url, shown] of [
+  [
+    "https://agent:pa@ss@host.example/a?sig=s1#f1",
+    "https://[redacted]@host.example/a?[redacted]#[redacted]",
+  ],
+  ["//agent:pass@cdn.example/x.wasm?sig=s2", "//[redacted]@cdn.example/x.wasm?[redacted]"],
+  ["/v1/stop?token=s3", "/v1/stop?[redacted]"],
+  ["/v1/stop#s4", "/v1/stop#[redacted]"],
+  ["stop?token=s5", "stop?[redacted]"],
+  ["../stop?token=s6#f6", "../stop?[redacted]#[redacted]"],
+  ["https://host.example/plain", "https://host.example/plain"],
+  ["issue #3", "issue #3"],
+  ["failed?", "failed?"],
+] as const)
+  test(`a cause naming ${url} shows ${shown}`, () => {
+    const cause = new Error(`stop ${url} refused`);
+    expect(describeErrorCauses(new Error("retirement failed", { cause }))).toBe(
+      `  caused by Error: stop ${shown} refused`,
+    );
+  });
+
+for (const [part, secret] of [
+  ["https://agent:hun", "hunter2"],
+  ["https://host.example/stop?token=tok", "tok3n"],
+] as const)
+  test(`a URL cut by the length cap inside its ${secret === "hunter2" ? "userinfo" : "query"} still shows no secret`, () => {
+    // "Error: " plus the filler ends exactly where `part` would be cut at 512 characters.
+    const filler = "x".repeat(512 - "Error: ".length - " ".length - part.length);
+    const url = "https://agent:hunter2@host.example/stop?token=tok3n#frag";
+    const cause = new Error(`${filler} ${url}`);
+    const text = describeErrorCauses(new Error("retirement failed", { cause }));
+    expect(text).toContain("more characters)");
+    for (const leaked of [secret, secret.slice(0, 3), "hunter2", "tok3n", "frag"])
+      expect(text).not.toContain(leaked);
+  });
+
+test("an unreadable aggregate member is shown as such and the rest are still listed", () => {
+  const revoked = Proxy.revocable({}, {});
+  revoked.revoke();
+  const aggregate = new AggregateError([], "cleanup failed");
+  const members: unknown[] = [new Error("first"), 0, revoked.proxy, aggregate, new Error("last")];
+  Object.defineProperty(members, 1, {
+    get() {
+      throw new Error("getter");
+    },
+  });
+  Object.defineProperty(aggregate, "errors", { value: members });
+  expect(describeErrorCauses(aggregate)).toBe(
+    [
+      "  - Error: first",
+      "  - <unreadable>",
+      "  - [object without a string form]",
+      "  - AggregateError: cleanup failed",
+      "  - Error: last",
+    ].join("\n"),
+  );
 });
