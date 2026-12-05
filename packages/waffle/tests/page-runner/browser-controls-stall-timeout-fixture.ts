@@ -9,6 +9,14 @@ const capMs = 30_000;
 setDefaultTimeout(60_000);
 const directory = process.env.STALL_TIMEOUT_DIRECTORY ?? "";
 const startDelayMs = Number(process.env.STALL_TIMEOUT_START_DELAY_MS ?? 0);
+/** Bun times the stalled test out before a delayed start opens its stall. */
+const beforeStallMs = 1_500;
+/**
+ * Without a start delay, Bun must time the test out after its control reaches the stall
+ * checkpoint. A loaded host can take seconds to start the control, so the timeout is a child
+ * limit, not a guess at how long the start takes; the body holds the stall until then.
+ */
+const afterStallMs = 20_000;
 const resultPath = join(directory, "result.json");
 const fixture = join(import.meta.dir, "browser-controls-process-fixture.ts");
 
@@ -48,10 +56,10 @@ test.serial(
       stderr: "ignore",
     });
     session.track(child);
-    await session.hold(resultPath, 5_000, child.exited);
+    await session.hold(resultPath, capMs, child.exited);
     await child.exited;
   }),
-  1_500,
+  startDelayMs > 0 ? beforeStallMs : afterStallMs,
 );
 
 test.serial("the next test", async () => {
@@ -62,7 +70,7 @@ test.serial("the next test", async () => {
     openStallWriters: openStallWriters(),
   };
   // Outlast the timed-out body's start delay, then check it started nothing.
-  await Bun.sleep(Math.max(0, startDelayMs - 1_500) + 500);
+  await Bun.sleep(Math.max(0, startDelayMs - beforeStallMs) + 500);
   await Bun.write(
     join(directory, "next-test.json"),
     JSON.stringify({

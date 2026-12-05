@@ -1,6 +1,9 @@
-import { expect, test } from "bun:test";
+import { expect, setDefaultTimeout, test } from "bun:test";
 import { execFileSync } from "node:child_process";
 import { resolve } from "node:path";
+import { CHILD_LIMIT_MS, SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
+
+setDefaultTimeout(SUBPROCESS_TEST_MS);
 
 test("native Bun embedders use lookup through prepared Node package exports", () => {
   const script = `
@@ -26,7 +29,7 @@ test("native Bun embedders use lookup through prepared Node package exports", ()
     execFileSync(process.execPath, ["--eval", script], {
       cwd: resolve(import.meta.dir, ".."),
       encoding: "utf8",
-      timeout: 10000,
+      timeout: CHILD_LIMIT_MS,
     }),
   ).toContain("prepared Node lookup");
 });

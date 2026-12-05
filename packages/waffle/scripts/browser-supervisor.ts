@@ -94,6 +94,7 @@ function monitorSuite(
   const started = Date.now();
   const budget = Number(process.env.WAFFLE_BROWSER_TIMEOUT ?? 600_000);
   let forwarded = false;
+  let expired = false;
   return setInterval(() => {
     if (parentOf(process.pid) !== parent) requestStop(stopped, "its launcher exited");
     if (Date.now() - started >= budget) requestStop(stopped, `its ${budget} ms deadline passed`);
@@ -106,7 +107,12 @@ function monitorSuite(
       );
       signalSuite(pid, "SIGTERM");
     }
-    if (Date.now() - stopped.at >= graceMs) signalSuite(pid, "SIGKILL");
+    if (Date.now() - stopped.at < graceMs) return;
+    if (!expired) {
+      expired = true;
+      console.error(`Browser suite outlived its ${graceMs} ms cleanup grace; killing it`);
+    }
+    signalSuite(pid, "SIGKILL");
   }, 20);
 }
 

@@ -300,6 +300,12 @@ export type RunOptions = {
   startedAt?: number;
   port?: number | "ephemeral";
 };
+/** The process facilities the suite host uses. Tests pass stand-ins through `runPageSuiteWith`. */
+export type SuiteHost = {
+  /** The deadline factory for driver startup and cleanup documents. */
+  readonly timeout: (ms: number) => AbortSignal;
+};
+const processSuiteHost: SuiteHost = { timeout: (ms) => AbortSignal.timeout(ms) };
 type FirstCommandFailure = NativeCommandFailure & {
   readonly hostNow: number;
   readonly lastHeartbeatAgeMs: number | null;
@@ -487,10 +493,23 @@ function runConfiguration<R>(adapter: SuiteAdapter<R>, options: RunOptions) {
     throw new Error("resultWaitMs must be positive and finite");
   return { started, port, page };
 }
-export async function runPageSuite<R>(
+type DriverFactory = (
+  scratch: string,
+  observeFailure: (facts: NativeCommandFailure) => void,
+) => Driver;
+export function runPageSuite<R>(
   adapter: SuiteAdapter<R>,
-  factory: (scratch: string, observeFailure: (facts: NativeCommandFailure) => void) => Driver,
+  factory: DriverFactory,
   options: RunOptions,
+): Promise<SuiteResult> {
+  return runPageSuiteWith(adapter, factory, options, processSuiteHost);
+}
+/** `runPageSuite` with explicit process facilities. Internal: the package entry exports only `runPageSuite`. */
+export async function runPageSuiteWith<R>(
+  adapter: SuiteAdapter<R>,
+  factory: DriverFactory,
+  options: RunOptions,
+  { timeout }: SuiteHost,
 ): Promise<SuiteResult> {
   const { started, port, page } = runConfiguration(adapter, options);
   const controller = new AbortController();
@@ -630,7 +649,7 @@ export async function runPageSuite<R>(
     item: SuiteCase<R> | null,
     cleanupOnly = false,
   ): Promise<void> {
-    const operationSignal = cleanupOnly ? AbortSignal.timeout(15_000) : signal;
+    const operationSignal = cleanupOnly ? timeout(15_000) : signal;
     let priorFailures = cleanupOnly ? collector.failures.length : 0;
     if (!driver || !fixture || driver.uncertain)
       throw new Error("Driver unavailable or command completion uncertain");
@@ -856,7 +875,7 @@ export async function runPageSuite<R>(
     checkExecution();
     const startupTimeoutMs = driver.startupTimeoutMs ?? 20_000;
     await bounded(
-      driver.start(AbortSignal.any([signal, AbortSignal.timeout(startupTimeoutMs)])),
+      driver.start(AbortSignal.any([signal, timeout(startupTimeoutMs)])),
       startupTimeoutMs,
       "driver startup",
     );
