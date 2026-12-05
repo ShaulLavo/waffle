@@ -101,16 +101,14 @@ setInterval(() => {}, 1000);
         if (!browser) throw Error("missing owned Chromium child");
         group = parentAndGroup(browser)!.group;
         signal(-group, "SIGSTOP");
-        const start = Date.now();
         if (forced) signal(suitePid, "SIGKILL");
         launcher.kill("SIGTERM");
         expect(await result).not.toBe(0);
-        const elapsed = Date.now() - start;
-        console.log(`real Chromium interruption: ${elapsed}ms, group ${group}`);
-        // A live suite waits out its bounded context closure; a killed one has nothing to wait
-        // for, so the launcher returns before that bound instead of sitting it out.
-        if (forced) expect(elapsed).toBeLessThan(contextClosureMs);
-        else expect(elapsed).toBeGreaterThan(contextClosureMs - 1_000);
+        // Order, not elapsed time. A live suite writes `cleaned` from its own SIGTERM cleanup, after
+        // its bounded context closure, and the launcher returns only after that. A killed suite runs
+        // no cleanup. Its launcher must not wait for it: the supervisor's shutdown grace (65 s) is
+        // longer than this test's cap, so a launcher that waited for its killed owner fails here as
+        // a hang.
         expect(existsSync(join(root, "cleaned"))).toBe(!forced);
         const survivors = readdirSync("/proc")
           .map(Number)

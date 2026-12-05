@@ -2,7 +2,7 @@ import { expect, setDefaultTimeout, test } from "bun:test";
 import { copyFile, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { CommandCleanupError, runOwned } from "../scripts/owned-command.ts";
+import { CommandCleanupError, runOwned, startOwned } from "../scripts/owned-command.ts";
 import { installStorageBudget } from "./browser-matrix-fixture.ts";
 import { testCap } from "./subprocess-caps.ts";
 
@@ -211,6 +211,11 @@ try {
   throw error;
 } finally {
   writeFileSync("failures.json", JSON.stringify(failures));
+  // A run that hangs after its report is written, as Sol's round-3 repro stalls it.
+  if (process.env.MATRIX_STALL_AFTER_REPORT === "1") {
+    setInterval(() => {}, 1000);
+    await new Promise(() => {});
+  }
 }
 `;
 
@@ -363,6 +368,7 @@ async function discoverCommands(
   group: string | undefined,
   failingRunner?: string,
   extraEnv?: Record<string, string | undefined>,
+  limitMs = MATRIX_LIMIT_MS,
 ): Promise<{
   commands: string[];
   failures: unknown;
@@ -399,24 +405,25 @@ export async function runBrowserSuite(command) {
 }
 `,
     );
-    let failure: unknown;
-    try {
-      await runOwned([process.execPath, "scripts/matrix-entry.ts"], {
-        cwd: root,
-        env: {
-          ...process.env,
-          STORAGE_TEST_PORT: undefined,
-          WAFFLE_BROWSER_GROUP: group,
-          MATRIX_FAIL: failingRunner ?? "",
-          ...extraEnv,
-        },
-        timeoutMs: MATRIX_LIMIT_MS,
-      });
-    } catch (error) {
-      cleanupError = error instanceof CommandCleanupError ? error : undefined;
-      failure = error;
-    }
-    expect(cleanupError).toBeUndefined();
+    const entry = startOwned([process.execPath, "scripts/matrix-entry.ts"], {
+      cwd: root,
+      env: {
+        ...process.env,
+        STORAGE_TEST_PORT: undefined,
+        WAFFLE_BROWSER_GROUP: group,
+        MATRIX_FAIL: failingRunner ?? "",
+        ...extraEnv,
+      },
+      timeoutMs: limitMs,
+    });
+    const result = await entry.result.catch((error: unknown) => {
+      if (error instanceof CommandCleanupError) cleanupError = error;
+      throw error;
+    });
+    // A run stopped at its deadline may already have written the report a failing run writes, so
+    // a timeout is never read as the command's own failure.
+    if (result.timedOut)
+      throw new Error(`scripts/matrix-entry.ts hung past its ${limitMs} ms limit`);
     const log = Bun.file(join(root, "commands.jsonl"));
     const commands = (await log.exists()) ? (await log.text()).trimEnd().split("\n") : [];
     const peakFile = Bun.file(join(root, "peak-concurrency.txt"));
@@ -425,7 +432,7 @@ export async function runBrowserSuite(command) {
     return {
       commands,
       failures,
-      failed: failure instanceof Error,
+      failed: result.exitCode !== 0,
       peakConcurrency,
     };
   } finally {
@@ -545,6 +552,21 @@ test("an unknown CI shard fails before dispatch", async () => {
   expect(result.failed).toBe(true);
   expect(result.commands).toEqual([]);
   expect(result.failures).toEqual(["Error: Unknown WAFFLE_BROWSER_GROUP: unknown"]);
+});
+
+/** The deliberate deadline for a stand-in entry that never exits; it bounds a hang, not a speed. */
+const STALLED_ENTRY_LIMIT_MS = 2_000;
+
+test("discovery rejects an entry that hangs after writing the expected failure report", async () => {
+  const stalled = discoverCommands(
+    "unknown",
+    undefined,
+    { MATRIX_STALL_AFTER_REPORT: "1" },
+    STALLED_ENTRY_LIMIT_MS,
+  );
+  await expect(stalled).rejects.toThrow(
+    `scripts/matrix-entry.ts hung past its ${STALLED_ENTRY_LIMIT_MS} ms limit`,
+  );
 });
 
 for (const group of ["parallel", "serial"] as const)
