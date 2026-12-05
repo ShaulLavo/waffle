@@ -7,13 +7,14 @@ import { dirname, join, resolve } from "node:path";
 import { nativeMain } from "../../testing/page-runner/native.js";
 import { SafariDriver } from "../../testing/page-runner/safari-driver.js";
 import { runPageSuite, type SuiteAdapter } from "../../testing/page-runner/suite-host.js";
+import { testCap } from "../subprocess-caps.ts";
 
 /**
  * Hang caps, not speed checks: the stand-in launcher is a Bun process, which a loaded host can take
- * seconds to start.
+ * seconds to start. Each test starts at most one launcher.
  */
 const launcherCapMs = 30_000;
-setDefaultTimeout(60_000);
+setDefaultTimeout(testCap(1, launcherCapMs));
 
 // Every test here replaces process-wide state: the `child_process.spawn` spy, `process.platform`
 // and `IOS_UDID`. They stay serial, so `bun test --concurrent` cannot run one inside another's.

@@ -1,5 +1,6 @@
 import { fileURLToPath } from "node:url";
 import { expect, test } from "bun:test";
+import { CHILD_LIMIT_MS, SUBPROCESS_TEST_MS } from "./subprocess-caps.ts";
 
 const fixture = new URL("./programs-install-termination-debt.ts", import.meta.url);
 const scenarios = [
@@ -28,7 +29,7 @@ async function runChild(scenario: string) {
   };
   process.once("SIGINT", interrupt);
   process.once("SIGTERM", interrupt);
-  const deadline = setTimeout(stop, 5_000);
+  const deadline = setTimeout(stop, CHILD_LIMIT_MS);
   try {
     const code = await child.exited;
     return { code, stdout: await stdout, stderr: await stderr };
@@ -44,9 +45,13 @@ async function runChild(scenario: string) {
 }
 
 for (const scenario of scenarios) {
-  test(`package physical termination ${scenario}`, async () => {
-    const result = await runChild(scenario);
-    expect(result.code, result.stderr).toBe(0);
-    expect(result.stdout).toBe(`termination debt ${scenario} passed\n`);
-  }, 10_000);
+  test(
+    `package physical termination ${scenario}`,
+    async () => {
+      const result = await runChild(scenario);
+      expect(result.code, result.stderr).toBe(0);
+      expect(result.stdout).toBe(`termination debt ${scenario} passed\n`);
+    },
+    SUBPROCESS_TEST_MS,
+  );
 }
