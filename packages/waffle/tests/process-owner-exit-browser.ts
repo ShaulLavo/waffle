@@ -5,12 +5,7 @@ import type { ProcessImages } from "../browser/process-broker/process-images.js"
 import type { RootDirectories } from "../browser/process-broker/root-directories.js";
 import { FilesystemStartupStopError, SharedFilesystem } from "../browser/shared-fs.js";
 import { allocateSharedControl } from "../memory/control.js";
-import {
-  bytes,
-  declareSharedMemoryPlatform,
-  SharedMemoryLedger,
-  type SharedMemoryPlatform,
-} from "../memory/reservations.js";
+import { bytes, declareSharedMemoryPlatform, SharedMemoryLedger } from "../memory/reservations.js";
 import { commandTransferBytes } from "../proc/command-transfer.js";
 import { PipePublicationRegistry } from "../proc/pipes.js";
 import { ProcessErrno, ProcessError } from "../proc/types.js";
@@ -81,7 +76,11 @@ function observeExitHint(prefix: string) {
  * itself: the fixture runs the real kernel, so its lanes went only to the runtime's own Worker.
  * An embedder's `workers.fs` hands every lane out (#982); `embedder` keeps that rule.
  */
-function runtimeWithKernel(worker: Worker, platform: SharedMemoryPlatform, embedder = false) {
+function runtimeWithKernel(
+  worker: Worker,
+  platform: ReturnType<typeof boundedLedger>["platform"],
+  embedder = false,
+) {
   const options = { sharedMemory: platform, workers: { fs: () => worker } };
   if (embedder) return createRuntime(options);
   const handOut = SharedFilesystem.prototype.handOutLanes;
