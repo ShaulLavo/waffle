@@ -197,8 +197,9 @@ test.serial("SafariDriver rejects a missing destination parent before launch", (
       expect(boundary.spawn).not.toHaveBeenCalled();
       expect((await driver.stop()).launcher.status).toBe("not-created");
     } finally {
-      await driver.stop();
+      // Restore the process-wide spy first, so a failing stop cannot leak it into later tests.
       boundary.spawn.mockRestore();
+      await driver.stop();
     }
   }),
 );

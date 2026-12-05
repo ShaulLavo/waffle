@@ -126,7 +126,12 @@ test("a checkpoint that outlives releaseTimeoutMs declines and sees its signal a
     status: "busy",
     reason: "declined",
   });
-  expect(seen?.signal.aborted).toBe(true);
+  // The kernel's deadline declines, and the page aborts the checkpoint on its own timer for the
+  // same instant: the requester may hear "declined" first. The checkpoint still sees its abort.
+  const signal = seen!.signal;
+  if (!signal.aborted)
+    await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }));
+  expect(signal.aborted).toBe(true);
   await expectStillOwned(owner);
 });
 

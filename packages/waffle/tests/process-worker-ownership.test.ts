@@ -303,7 +303,7 @@ test("worker spawn synchronously retains arbitrary bindings across lazy activati
   child.installBindings();
   expect(child.options.descriptors.get(19)!.rightsBase).toBe(127n);
   expect(child.options.descriptors.get(19)!.description.references).toBe(1);
-  child.exit(7);
+  child.exit({ kind: "exited", code: 7 });
   expect(f.root.wait(1, pid)).toBeNull();
   await f.flush();
   expect(f.root.wait(1, pid)).toEqual({ kind: "exited", code: 7, status: 7 });
@@ -456,7 +456,7 @@ test("duplicate inherited bindings share one exported lifetime and one child des
   expect(counts[0]).toBe(1);
   table.close(77);
   expect(counts[0]).toBe(0);
-  child.exit(0);
+  child.exit({ kind: "exited", code: 0 });
   await f.flush();
   expect(counts[1]).toBe(2);
 });
@@ -753,7 +753,7 @@ test("handled and ignored signals preserve resource authority and share the disp
   expect(f.revoked).toEqual([]);
   await f.flush();
   expect(f.root.wait(1, pid)).toBeNull();
-  child.exit(23);
+  child.exit({ kind: "exited", code: 23 });
   await f.flush();
   expect(f.root.wait(1, pid)?.code).toBe(23);
 });
@@ -930,7 +930,7 @@ test("an ordinary exit with a signal-shaped code remains ordinary after a late k
   await f.flush();
   await f.supervisor.start(pid);
   const child = f.client(f.broker.get(pid)!);
-  child.exit(143);
+  child.exit({ kind: "exited", code: 143 });
   await f.flush();
   f.root.kill(pid, 9);
   await f.flush();
@@ -946,13 +946,13 @@ test("worker job wait requires confirmed descendants and retains the directly-re
   const descendantPid = leader.spawn(leaderPid, request({ job: leader.job }));
   await f.flush();
   const descendant = f.client(f.broker.get(descendantPid)!);
-  leader.exit(23);
+  leader.exit({ kind: "exited", code: 23 });
   expect(f.root.jobEmpty(1, leader.job)).toBe(false);
   expect(f.root.waitJob(1, leader.job)).toBeNull();
   await f.flush();
   expect(f.supervisor.reap(1, leaderPid)?.code).toBe(23);
   expect(f.root.jobEmpty(1, leader.job)).toBe(false);
-  descendant.exit(7);
+  descendant.exit({ kind: "exited", code: 7 });
   expect(f.root.waitJob(1, leader.job)).toBeNull();
   await f.flush();
   expect(f.root.jobEmpty(1, leader.job)).toBe(true);
@@ -974,7 +974,7 @@ test("pump skips a shared job collected after listing and before its lifetime lo
   const pid = f.root.spawn(1, request());
   await f.flush();
   const child = f.client(f.broker.get(pid)!);
-  child.exit(0);
+  child.exit({ kind: "exited", code: 0 });
   await f.flush();
   expect(f.root.jobEmpty(1, child.job)).toBe(true);
   expect(f.supervisor.job(child.job)).toBeDefined();
@@ -1007,7 +1007,7 @@ test("worker process and job completion both await the host-work fence", async (
   const pid = f.root.spawn(1, request());
   await f.flush();
   const child = f.client(f.broker.get(pid)!);
-  child.exit(0);
+  child.exit({ kind: "exited", code: 0 });
   await f.flush();
   const state = workerProcessState(f.broker.get(pid)!);
   expect(f.root.wait(1, pid)).toBeNull();
@@ -1066,7 +1066,7 @@ test("worker job wait has retained owner ancestry and rejects siblings and unkno
   const memberPid = owner.spawn(ownerPid, request());
   await f.flush();
   const member = f.client(f.broker.get(memberPid)!);
-  owner.exit(0);
+  owner.exit({ kind: "exited", code: 0 });
   await f.flush();
   expect(f.root.waitJob(1, owner.job)?.status).toBe(0);
   await f.flush();
@@ -1076,7 +1076,7 @@ test("worker job wait has retained owner ancestry and rejects siblings and unkno
   expectErrno(() => sibling.waitJob(siblingPid, member.job), 63);
   expectErrno(() => f.root.waitJob(siblingPid, member.job), 63);
   expectErrno(() => f.root.waitJob(1, 999999), 71);
-  member.exit(0);
+  member.exit({ kind: "exited", code: 0 });
   await f.flush();
   expect(f.root.waitJob(1, member.job)?.status).toBe(0);
   await f.flush();
@@ -1091,11 +1091,11 @@ test("queued worker reap notices retain authority after their caller is itself r
   const childPid = owner.spawn(ownerPid, request());
   await f.flush();
   const child = f.client(f.broker.get(childPid)!);
-  child.exit(8);
+  child.exit({ kind: "exited", code: 8 });
   await f.flush();
   expect(owner.waitJob(ownerPid, child.job)?.status).toBe(8);
   const delayed = f.messages.shift()!;
-  owner.exit(0);
+  owner.exit({ kind: "exited", code: 0 });
   await f.flush();
   expect(f.root.waitJob(1, owner.job)?.status).toBe(0);
   await f.flush();
@@ -1113,8 +1113,8 @@ test("reaping one job keeps another directly reaped process collectable by its o
   await f.flush();
   const reaped = f.client(f.broker.get(reapedPid)!),
     claimed = f.client(f.broker.get(claimedPid)!);
-  reaped.exit(0);
-  claimed.exit(0);
+  reaped.exit({ kind: "exited", code: 0 });
+  claimed.exit({ kind: "exited", code: 0 });
   await f.flush();
   // The process notice is handled while the other job's guest claim is still unacknowledged.
   expect(f.root.wait(1, reapedPid)?.status).toBe(0);
@@ -1134,7 +1134,7 @@ test("accepted separate-job spawns keep their descriptors after the parent job i
   f.owner.hold();
   const childPid = owner.spawn(ownerPid, request({ job: -1, fds: [{ child: 19, parent: fd }] }));
   owner.options.descriptors.close(fd);
-  owner.exit(0);
+  owner.exit({ kind: "exited", code: 0 });
   await f.flush();
   expect(f.root.waitJob(1, owner.job)?.status).toBe(0);
   await f.flush();
@@ -1146,7 +1146,7 @@ test("accepted separate-job spawns keep their descriptors after the parent job i
   expect(f.contexts.get(childPid)!.descriptors.get(19)!.resource.kind).toBe("directory");
   expect(counts[0]).toBe(1);
   const child = f.client(f.broker.get(childPid)!);
-  child.exit(0);
+  child.exit({ kind: "exited", code: 0 });
   await f.flush();
   expect(f.root.waitJob(1, child.job)?.status).toBe(0);
   await f.flush();
@@ -1158,7 +1158,7 @@ test("worker job membership cannot reopen safely completed or reaped jobs", asyn
   const pid = f.root.spawn(1, request());
   await f.flush();
   const child = f.client(f.broker.get(pid)!);
-  child.exit(0);
+  child.exit({ kind: "exited", code: 0 });
   // Selected outcomes alone do not seal a job: cleanup is still pending.
   f.owner.hold();
   const joined = f.root.spawn(1, request({ job: child.job }));
@@ -1170,7 +1170,7 @@ test("worker job membership cannot reopen safely completed or reaped jobs", asyn
   await f.flush();
   const member = f.client(f.broker.get(joined)!);
   expect(f.root.jobEmpty(1, child.job)).toBe(false);
-  member.exit(0);
+  member.exit({ kind: "exited", code: 0 });
   await f.flush();
   expectErrno(() => f.root.spawn(1, request({ job: child.job })), 12);
   expect(f.root.waitJob(1, child.job)?.status).toBe(0);
@@ -1208,7 +1208,7 @@ test("failed leader imports retain host leader identity and outcome for queued j
   expect(f.root.jobEmpty(1, job)).toBe(false);
   await f.flush();
   const joined = f.client(f.broker.get(joinedPid)!);
-  joined.exit(7);
+  joined.exit({ kind: "exited", code: 7 });
   await f.flush();
   expect(f.root.waitJob(1, job)).toMatchObject({
     kind: "start-failed",
@@ -1224,7 +1224,7 @@ test("guest job claims exclude host consumers until the broker acknowledges them
   const pid = f.root.spawn(1, request());
   await f.flush();
   const child = f.client(f.broker.get(pid)!);
-  child.exit(8);
+  child.exit({ kind: "exited", code: 8 });
   await f.flush();
   expect(f.root.waitJob(1, child.job)?.status).toBe(8);
   expectErrno(() => f.supervisor.waitJob(1, child.job), 12);
@@ -1250,7 +1250,7 @@ test("guest claims racing after host readiness win before host metadata is consu
   const pid = f.root.spawn(1, request());
   await f.flush();
   const child = f.client(f.broker.get(pid)!);
-  child.exit(8);
+  child.exit({ kind: "exited", code: 8 });
   await f.flush();
   let status: number | null | undefined;
   race = () => {
@@ -1268,7 +1268,7 @@ test("host job reap tombstones worker-visible processes synchronously", async ()
   const pid = f.root.spawn(1, request());
   await f.flush();
   const child = f.client(f.broker.get(pid)!);
-  child.exit(0);
+  child.exit({ kind: "exited", code: 0 });
   await f.flush();
   f.supervisor.registerJobReapClaim(() => {
     // This hook runs after the broker claim but before host metadata deletion.
@@ -1327,14 +1327,14 @@ test("shared job leader, owner and foreground survive reordered successful admis
     });
     expect(f.supervisor.canWaitJob(ownerPid, job)).toBe(true);
     const member = f.client(f.broker.get(memberPid)!);
-    member.exit(19);
+    member.exit({ kind: "exited", code: 19 });
     await f.flush();
     expect(f.supervisor.waitJob(ownerPid, job)).toBeNull();
     expect(f.supervisor.job(job)?.leaderResult).toBeNull();
     f.owner.deliver();
     await f.owner.admitted(leaderPid);
     const leader = f.client(f.broker.get(leaderPid)!);
-    leader.exit(4);
+    leader.exit({ kind: "exited", code: 4 });
     await f.flush();
     expect(f.supervisor.waitJob(ownerPid, job)).toEqual({ kind: "exited", code: 4, status: 4 });
     expectErrno(() => f.root.waitJob(1, job), 12);
@@ -2435,7 +2435,7 @@ for (const completion of ["exit", "kill"] as const) {
     await f.flush();
     const grandchild = f.client(f.broker.get(grandchildPid)!);
     expect(abi.imports.wait!(leaderPid, 64)).toBe(-6);
-    leader.exit(23);
+    leader.exit({ kind: "exited", code: 23 });
     await f.flush();
     // Exactly bash-web's order: collect direct children first, then wait on their group.
     expect(abi.imports.wait!(leaderPid, 64)).toBe(0);
@@ -2447,7 +2447,7 @@ for (const completion of ["exit", "kill"] as const) {
     for (let repeat = 0; repeat < 3; repeat++) expect(abi.imports.wait_job!(job, 1, 80)).toBe(-6);
     // The orphan remains controllable even though its original parent's slot is gone.
     if (completion === "kill") f.root.kill(grandchildPid, 9);
-    else grandchild.exit(7);
+    else grandchild.exit({ kind: "exited", code: 7 });
     await f.flush();
     expect(abi.imports.wait_job!(job, 1, 80)).toBe(0);
     expect(view.getInt32(84, true)).toBe(23);

@@ -270,7 +270,7 @@ for (const [selected, reason] of [
         codec: f.host.codec(),
         postMessage() {},
       });
-      client.exit(0);
+      client.exit({ kind: "exited", code: 0 });
     }
     await child.deliver();
     await f.broker.admitted(child.pid);

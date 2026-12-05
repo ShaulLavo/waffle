@@ -1134,7 +1134,7 @@ async function closeOwnedJobWithCollection(
     await f.s.start(childPid);
   }
   if (state === "exited") {
-    f.client(notice.transport).exit(0);
+    f.client(notice.transport).exit({ kind: "exited", code: 0 });
     while (f.messages.length) await f.broker.handle(f.messages.shift()!);
     await hangCap(f.s.waitForExit(ownerPid, childPid), errors);
   }

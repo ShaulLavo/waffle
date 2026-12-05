@@ -254,7 +254,7 @@ test("queued ordinary exit remains ordinary and uncollectible until acknowledgem
   try {
     const child = await f.spawn(f.shell, 0);
     f.acknowledgements.set(child.pid, false);
-    child.client.exit(23);
+    child.client.exit({ kind: "exited", code: 23 });
     expect(readOutcome(child.state.signals.outcome)).toMatchObject({ kind: "exited", code: 23 });
     await f.broker.killJob(child.state.job, 2);
     await f.drain();
@@ -295,13 +295,13 @@ test("retained raw controls reproduce exact error after legitimate wait; observa
       ProcessError,
     );
     expect(() => workerProcessState(child.transport)).toThrow(ProcessError);
-    expect(() => child.client.exit(99)).toThrow(ProcessError);
+    expect(() => child.client.exit({ kind: "exited", code: 99 })).toThrow(ProcessError);
     expect(observer.read().kind).toBe("terminated");
     const successor = await f.spawn(f.shell, 0);
     expect(successor.state.slot).toBe(child.state.slot);
     expect(readOutcome(successor.state.signals.outcome)).toBeNull();
     expect(stale).toThrow(ProcessError);
-    expect(() => child.client.exit(99)).toThrow(ProcessError);
+    expect(() => child.client.exit({ kind: "exited", code: 99 })).toThrow(ProcessError);
     expect(() => claimOutcome(context.outcome, { kind: "signaled", code: 2 })).toThrow(
       ProcessError,
     );
@@ -348,7 +348,8 @@ async function bootstrapCollection(
     expect(f.acknowledgements.get(child.pid)).toBe(false);
     expect(f.shell.wait(f.shell.pid, child.pid)).toMatchObject(selected);
     expect(observer.read()).toMatchObject({ kind: "selected", result: selected });
-    expect(() => child.client.exit(99)).toThrow(ProcessError);
+    // Native stop is still held, so a late report recovers the selected outcome, not its own.
+    expect(child.client.exit({ kind: "exited", code: 99 })).toMatchObject(selected);
   };
   const executor: WorkerExecutor = {
     setup({ fs }) {
@@ -410,7 +411,7 @@ async function bootstrapCollection(
     const successor = await f.spawn(f.shell, 0);
     expect(successor.state.slot).not.toBe(child.state.slot);
     expect(readOutcome(successor.state.signals.outcome)).toBeNull();
-    expect(() => child.client.exit(99)).toThrow(ProcessError);
+    expect(child.client.exit({ kind: "exited", code: 99 })).toMatchObject(selected);
     expect(readOutcome(successor.state.signals.outcome)).toBeNull();
     return messages;
   } finally {
