@@ -669,8 +669,7 @@ test("an abort that arrives while disposal calls the kernel joins that disposal"
     override postMessage(message: KernelWorkerRequest): void {
       if (message.type === "init") return;
       super.postMessage(message);
-      if (message.type === "endParkedWaits")
-        controller.abort(new Error("aborted during disposal"));
+      if (message.type === "endParkedWaits") controller.abort(new Error("aborted during disposal"));
     }
     override terminate(): void {
       stops++;
