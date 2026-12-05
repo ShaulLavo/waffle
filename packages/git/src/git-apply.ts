@@ -1,4 +1,4 @@
-import { diffArrays } from "diff";
+import { diffLines, type Change } from "./git-xdiff";
 
 /** A file's bytes and object ID, as `git apply --cached` reads them from the index. */
 export interface Blob {
@@ -9,32 +9,33 @@ export interface Blob {
 /**
  * Native `git apply --cached`'s verdict on the patch `git diff-tree --binary` makes from `before`
  * to `after` (undefined for a deletion), applied to `current`, the index's content at `path`.
+ * `binary` is what the path's `diff` attribute declares, undefined to look at the bytes.
  * Returns native's errors, ending with `<path>: patch does not apply`, or "" when it applies.
  *
- * Git 2.56.0 `apply.c`: a binary patch, made where either side holds a NUL in its first 8000
- * bytes (`buffer_is_binary`), applies only to the very blob it was made from (`apply_binary`).
- * A text patch's hunks, three lines of context each, apply in order with no fuzz: `find_pos`
- * tries each hunk's whole preimage at its line, then one line after, one before, and so on, on
- * lines no earlier hunk wrote, and a hunk starting at the first line, or with no trailing
- * context, matches only there (`match_fragment`). A deletion must leave nothing (`apply_data`).
- * The hunks come from jsdiff's Myers diff, not xdiff's, so where a diff has several equally short
- * forms, such as an edit among repeated lines, the context may differ from native's.
+ * Git 2.56.0: `diff-tree` writes a binary patch where the attribute says so, or where either side
+ * holds a NUL in its first 8000 bytes (`diff_filespec_is_binary`), and `apply.c` applies it only
+ * to the very blob it was made from (`apply_binary`). A text patch's hunks are xdiff's, three
+ * lines of context each (`git-xdiff.ts`), and apply in order with no fuzz: `find_pos` tries each
+ * hunk's whole preimage at its line, then one line after, one before, and so on, on lines no
+ * earlier hunk wrote, and a hunk starting at the first line, or with no trailing context, matches
+ * only there (`match_fragment`). A deletion must leave nothing (`apply_data`).
  */
-export function cachedPatchFailure(path: string, before: Blob, after: Blob | undefined, current: Blob) {
-  const reason = applyFailure(path, before, after, current);
+export function cachedPatchFailure(path: string, before: Blob, after: Blob | undefined, current: Blob, binary?: boolean) {
+  const reason = applyFailure(path, before, after, current, binary);
   return reason && `${reason}error: ${path}: patch does not apply\n`;
 }
 
-function applyFailure(path: string, before: Blob, after: Blob | undefined, current: Blob) {
-  if (binary(before.bytes) || (after !== undefined && binary(after.bytes))) {
+function applyFailure(path: string, before: Blob, after: Blob | undefined, current: Blob, declared?: boolean) {
+  if (declared ?? (holdsNul(before.bytes) || (after !== undefined && holdsNul(after.bytes)))) {
     if (current.oid === before.oid) return "";
     return `error: the patch applies to '${path}' (${current.oid}), which does not match the current contents.\n`;
   }
-  const image: ImageLine[] = lines(current.bytes).map((text) => ({ text, patched: false }));
+  let image: ImageLine[] = lines(current.bytes).map((text) => ({ text, patched: false }));
   for (const hunk of hunks(lines(before.bytes), after ? lines(after.bytes) : [])) {
     const at = findPosition(image, hunk);
     if (at < 0) return `error: patch failed: ${path}:${hunk.oldPos}\n`;
-    image.splice(at, hunk.pre.length, ...hunk.post.map((text) => ({ text, patched: true })));
+    const written = hunk.post.map((text) => ({ text, patched: true }));
+    image = image.slice(0, at).concat(written, image.slice(at + hunk.pre.length));
   }
   if (!after && image.length) return "error: removal patch leaves file contents\n";
   return "";
@@ -58,7 +59,8 @@ interface Hunk {
 const CONTEXT = 3;
 const BINARY_PROBE = 8000;
 
-function binary(bytes: Uint8Array) {
+/** `buffer_is_binary`. */
+function holdsNul(bytes: Uint8Array) {
   return bytes.subarray(0, BINARY_PROBE).includes(0);
 }
 
@@ -70,62 +72,31 @@ function lines(bytes: Uint8Array) {
   return text.match(/[^\n]*\n|[^\n]+$/gu) ?? [];
 }
 
-/** A run of removed and added lines: old lines `[oldStart, oldEnd)` become new lines `[newStart, newEnd)`. */
-interface Region {
-  oldStart: number;
-  oldEnd: number;
-  newStart: number;
-  newEnd: number;
-}
-
-/** The unified diff's hunks, as xdiff groups them: changes at most twice the context apart share one. */
+/** The unified diff's hunks, as `xdl_emit_diff` groups them: changes at most twice the context apart share one. */
 function hunks(old: readonly string[], next: readonly string[]) {
-  const groups: Region[][] = [];
-  for (const region of regions(old, next)) {
+  const groups: Change[][] = [];
+  for (const change of diffLines(old, next)) {
     const group = groups.at(-1);
     const last = group?.at(-1);
-    if (group && last && region.oldStart - last.oldEnd <= 2 * CONTEXT) group.push(region);
-    else groups.push([region]);
+    if (group && last && change.i1 - (last.i1 + last.chg1) <= 2 * CONTEXT) group.push(change);
+    else groups.push([change]);
   }
   return groups.map((group) => hunk(old, next, group[0]!, group.at(-1)!));
 }
 
-function hunk(old: readonly string[], next: readonly string[], first: Region, last: Region): Hunk {
-  const oldFrom = Math.max(0, first.oldStart - CONTEXT);
-  const newFrom = first.newStart - (first.oldStart - oldFrom);
-  const oldTo = Math.min(old.length, last.oldEnd + CONTEXT);
-  const newTo = last.newEnd + (oldTo - last.oldEnd);
-  const pre = old.slice(oldFrom, oldTo);
-  const post = next.slice(newFrom, newTo);
+function hunk(old: readonly string[], next: readonly string[], first: Change, last: Change): Hunk {
+  const oldFrom = Math.max(0, first.i1 - CONTEXT);
+  const newFrom = Math.max(0, first.i2 - CONTEXT);
+  const trailing = Math.min(CONTEXT, old.length - (last.i1 + last.chg1), next.length - (last.i2 + last.chg2));
+  const pre = old.slice(oldFrom, last.i1 + last.chg1 + trailing);
+  const post = next.slice(newFrom, last.i2 + last.chg2 + trailing);
   return {
     pre,
     post,
     oldPos: pre.length ? oldFrom + 1 : oldFrom,
     newPos: post.length ? newFrom + 1 : newFrom,
-    trailing: oldTo - last.oldEnd,
+    trailing,
   };
-}
-
-function regions(old: readonly string[], next: readonly string[]) {
-  const found: Region[] = [];
-  let oldAt = 0;
-  let newAt = 0;
-  for (const { value, added, removed } of diffArrays(Array.from(old), Array.from(next))) {
-    if (!added && !removed) {
-      oldAt += value.length;
-      newAt += value.length;
-      continue;
-    }
-    const open = found.at(-1);
-    const region = open && open.oldEnd === oldAt && open.newEnd === newAt ? open : undefined;
-    const current = region ?? { oldStart: oldAt, oldEnd: oldAt, newStart: newAt, newEnd: newAt };
-    if (!region) found.push(current);
-    if (removed) oldAt += value.length;
-    else newAt += value.length;
-    current.oldEnd = oldAt;
-    current.newEnd = newAt;
-  }
-  return found;
 }
 
 /** Where native's `find_pos` places `hunk` in `image`, or -1. */

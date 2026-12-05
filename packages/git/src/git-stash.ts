@@ -11,7 +11,7 @@ import {
   text,
   type GitContext,
 } from "./git-context";
-import { ignoresCase, trustsExecutableBit, trustsSymlinks } from "./git-convert";
+import { declaresBinary, ignoresCase, trustsExecutableBit, trustsSymlinks } from "./git-convert";
 import { requireMergedIndex, warn, withIndexLock } from "./git-index";
 import { byteOrder, errorCode, removeBranchState, strerror } from "./git-merge";
 import { requireNewPaths, requireSafeNames } from "./git-names";
@@ -606,8 +606,10 @@ async function patchFailure(context: GitContext, { path, base, index }: StashCha
   const after = index && kind(index.mode) === kind(base.mode) ? index : undefined;
   if (after?.oid === base.oid) return "";
   const read = (file: TreeFile) => indexContent(context, file);
-  const [before, changed, current] = await Promise.all([read(base), after && read(after), read(staged)]);
-  return cachedPatchFailure(path, before, changed, current);
+  // A gitlink's patch is text whatever its attributes say.
+  const binary = base.mode === GITLINK ? false : declaresBinary(context.fs, path);
+  const [before, changed, current, declared] = await Promise.all([read(base), after && read(after), read(staged), binary]);
+  return cachedPatchFailure(path, before, changed, current, declared);
 }
 
 async function indexContent(context: GitContext, { mode, oid }: TreeFile): Promise<Blob> {

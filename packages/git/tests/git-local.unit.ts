@@ -178,6 +178,30 @@ test("tracked stash preserves staged and unstaged content and rejects dirty appl
   assert.equal((await ok("stash", "list")).stdout, "");
 });
 
+// Node's stack holds fewer call arguments than Bun's, so a hunk this long once overflowed here only.
+test("stash pop --index checks a 150,000-line hunk against the index", async (context) => {
+  const { root, command, ok } = await repository(context);
+  const numbered = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, at) => `${from + at}\n`);
+  const base = numbered(1, 20);
+  await ok("init");
+  await fs.writeFile(`${root}/f`, base.join(""));
+  await ok("add", "f");
+  await ok("commit", "-m", "base");
+  const inserted = Array.from({ length: 150_000 }, (_, at) => `n${at}\n`);
+  await fs.writeFile(`${root}/f`, base.slice(0, 10).concat(inserted, base.slice(10)).join(""));
+  await ok("add", "f");
+  await ok("stash", "push");
+  const staged = base.with(17, "eighteen\n").join("");
+  await fs.writeFile(`${root}/f`, staged);
+  await ok("add", "f");
+  const result = await command(["stash", "pop", "--index"]);
+  // The patch applies over the staged edit, so the pop goes on to native's merge refusal.
+  assert.equal(result.stderr, "error: Your local changes to the following files would be overwritten by merge:\n  f\nIndex was not unstashed.\n");
+  assert.equal(result.status, 128);
+  assert.equal(await fs.readFile(`${root}/f`, "utf8"), staged);
+  assert.equal((await ok("stash", "list")).stdout.split("\n").length, 2);
+});
+
 test("unsupported remote and stash flags preserve repository files", async (context) => {
   const { root, command } = await repository(context);
   await command(["init"]);

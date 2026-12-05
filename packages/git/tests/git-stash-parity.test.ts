@@ -186,6 +186,11 @@ function numbered(edits: Readonly<Record<number, string>>) {
   return Array.from({ length: 20 }, (_, at) => `${edits[at + 1] ?? at + 1}\n`).join("");
 }
 
+/** Each word on a line of its own. */
+function lines(words: readonly string[]) {
+  return words.map((word) => `${word}\n`).join("");
+}
+
 const cases: Record<string, Case> = {
   "status lists a CRLF edit whose converted content matches the index": {
     setup: crlfEdit,
@@ -377,6 +382,38 @@ const cases: Record<string, Case> = {
   "stash pop --index refuses a staged binary file the stash's index changed from another": {
     setup(git, dir) {
       stagedOverIndexPatch(git, dir, "a\0c", "a\0d", "a\0b");
+    },
+    argv: ["stash", "pop", "--index"],
+  },
+  // Among repeated lines, the hunk's context is where xdiff's Myers and its sliding place the change.
+  "stash pop --index refuses an edit among repeated lines whose context a staged edit changed": {
+    setup(git, dir) {
+      const committed = ["p", "q", "r"].concat(Array<string>(8).fill("x"), ["s", "t", "u", "v"]);
+      const edit = (line: number, word: string) => lines(committed.with(line - 1, word));
+      stagedOverIndexPatch(git, dir, edit(4, "NEW"), edit(7, "STAGED"), lines(committed));
+    },
+    argv: ["stash", "pop", "--index"],
+  },
+  "stash pop --index applies an edit among repeated lines past a staged edit outside its context": {
+    setup(git, dir) {
+      const committed = ["p", "q", "r", "x", "x", "x", "y", "s", "t", "u", "v"];
+      const edit = (line: number, word: string) => lines(committed.with(line - 1, word));
+      stagedOverIndexPatch(git, dir, edit(4, "NEW"), edit(8, "STAGED"), lines(committed));
+    },
+    argv: ["stash", "pop", "--index"],
+  },
+  "stash pop --index refuses a text file the diff attribute makes binary": {
+    setup(git, dir) {
+      write(dir, ".gitattributes", "f -diff\n");
+      stagedOverIndexPatch(git, dir, numbered({ 5: "five" }), numbered({ 17: "seventeen" }), numbered({}));
+    },
+    argv: ["stash", "pop", "--index"],
+  },
+  "stash pop --index applies a text patch to a file with a NUL that the diff attribute makes text": {
+    setup(git, dir) {
+      write(dir, ".gitattributes", "f diff\n");
+      const nul = { 11: "z\0z" };
+      stagedOverIndexPatch(git, dir, numbered({ ...nul, 3: "three" }), numbered({ ...nul, 17: "seventeen" }), numbered(nul));
     },
     argv: ["stash", "pop", "--index"],
   },
