@@ -1,6 +1,7 @@
 import * as git from "#isomorphic-git";
 import { GitIndexManager } from "#isomorphic-git/managers";
 import { FileSystem } from "#isomorphic-git/models";
+import { cachedPatchFailure, type Blob } from "./git-apply";
 import {
   arity,
   GitFailure,
@@ -547,15 +548,23 @@ async function stagedEntries(context: GitContext, head: string): Promise<Staged[
  * path's index entry first and reports every refusal: a path the stash's index changes or deletes
  * must be in the index with the type its base had (`check_preimage`), and one it adds must not be
  * (`check_to_create`). A type change is a deletion then an addition, so only the first applies.
- * A mode that differs within the type is only warned of. Then the result cannot add a file where
- * the index has a directory, or the reverse, naming the first such file. Returns the warnings.
+ * A mode that differs within the type is only warned of. A path whose index holds other content
+ * than the stash's base must take the stash's patch (`apply_data`, see `cachedPatchFailure`).
+ * Then the result cannot add a file where the index has a directory, or the reverse, naming the
+ * first such file. Returns the warnings.
  */
-function requireIndexApplies(indexed: ReadonlyMap<string, TreeFile>, changed: readonly StashChange[]) {
+async function requireIndexApplies(
+  context: GitContext,
+  indexed: ReadonlyMap<string, TreeFile>,
+  changed: readonly StashChange[],
+) {
   // Native's patch lists the paths in the index's byte order, `d.b` before `d/a`.
   const patched = changed
     .filter(({ base, index }) => !sameFile(base, index))
     .sort((a, b) => byteOrder(a.path, b.path));
-  const checks = patched.map((change) => cachedCheck(change, indexed.get(change.path)));
+  const checks = await Promise.all(
+    patched.map((change) => cachedCheck(context, change, indexed.get(change.path))),
+  );
   const messages = checks.map(({ message }) => message).join("");
   if (checks.some(({ refused }) => refused))
     throw new GitFailure(`${messages}${INDEX_CONFLICTS}`, 128, true);
@@ -575,14 +584,35 @@ function requireIndexApplies(indexed: ReadonlyMap<string, TreeFile>, changed: re
 const INDEX_CONFLICTS = "error: conflicts in index. Try without --index.\n";
 
 /** Native `apply --cached`'s check of one path the stash's index changes against its index entry. */
-function cachedCheck({ path, base }: StashChange, staged: TreeFile | undefined) {
+async function cachedCheck(context: GitContext, change: StashChange, staged: TreeFile | undefined) {
+  const { path, base } = change;
   const refusal = (reason: string) => ({ refused: true, message: `error: ${path}: ${reason}\n` });
   if (!base) return staged ? refusal("already exists in index") : { refused: false, message: "" };
   if (!staged) return refusal("does not exist in index");
   if (kind(staged.mode) !== kind(base.mode)) return refusal("wrong type");
-  const message =
+  const warning =
     staged.mode === base.mode ? "" : `warning: ${path} has type ${octal(staged.mode)}, expected ${octal(base.mode)}\n`;
-  return { refused: false, message };
+  const failure = await patchFailure(context, change, staged);
+  return { refused: failure !== "", message: `${warning}${failure}` };
+}
+
+/**
+ * Whether the stash's index patch at `change` applies to the index's `staged` content. A patch
+ * applies to the content it was made from, and one that changes only the mode has no hunk. A type
+ * change is a deletion, then an addition. A gitlink's content is its `Subproject commit` line.
+ */
+async function patchFailure(context: GitContext, { path, base, index }: StashChange, staged: TreeFile) {
+  if (!base || staged.oid === base.oid) return "";
+  const after = index && kind(index.mode) === kind(base.mode) ? index : undefined;
+  if (after?.oid === base.oid) return "";
+  const read = (file: TreeFile) => indexContent(context, file);
+  const [before, changed, current] = await Promise.all([read(base), after && read(after), read(staged)]);
+  return cachedPatchFailure(path, before, changed, current);
+}
+
+async function indexContent(context: GitContext, { mode, oid }: TreeFile): Promise<Blob> {
+  if (mode === GITLINK) return { oid, bytes: new TextEncoder().encode(`Subproject commit ${oid}\n`) };
+  return { oid, bytes: (await git.readBlob({ ...context, oid })).blob };
 }
 
 function kind(mode: number) {
@@ -1127,7 +1157,7 @@ export async function applyStash(context: GitContext, oid: string, restoreIndex:
     restoreIndex &&
     stashIndex !== (await treeOf(context, base)) &&
     stashIndex !== (await writeTree(context, indexed));
-  const warnings = ownIndex ? requireIndexApplies(indexed, changes) : "";
+  const warnings = ownIndex ? await requireIndexApplies(context, indexed, changes) : "";
   if (warnings) await warn(context, warnings);
   // A staged change of only a path's mode is no conflict: `mergeModes` merges it.
   if (!ownIndex) requireBaseIndex(await stagedPaths(context, base, rows, indexed, changes), changes);
