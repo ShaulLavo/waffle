@@ -227,7 +227,12 @@ function allocate(
   const table = slotTable(directory, job);
   for (let slot = 0; slot < table.capacity; slot++) {
     if (!job) helpProcessCollection(directory, slot, slotToken(table, slot));
-    const claimed = atomicsCompareExchange(table.words, slot * table.stride, 0n, packedControl(id, 2));
+    const claimed = atomicsCompareExchange(
+      table.words,
+      slot * table.stride,
+      0n,
+      packedControl(id, 2),
+    );
     if (claimed === 0n) return { slot, raw: row(directory, slot, job) };
   }
   throw new ProcessError(
