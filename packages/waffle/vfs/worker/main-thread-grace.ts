@@ -1,5 +1,5 @@
 /** How long a kernel's last reply waits for the main thread before going out unordered. */
-export const MAIN_THREAD_GRACE_MS = 1_000;
+const MAIN_THREAD_GRACE_MS = 1_000;
 
 /**
  * Wait for the page's main thread to answer a request queued after this call. When it answers,
