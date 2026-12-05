@@ -286,8 +286,11 @@ export type KernelWorkerRequest =
       readonly terminals: readonly { readonly id: string }[];
       readonly surfaces: readonly { readonly id: string }[];
     }
-  /** Answered at once, never joined: cancels every waiting workspace lock before a drain. */
-  | { readonly id: number; readonly type: "cancelLockWaits" }
+  /**
+   * Never joined: ends every wait that only another owner or a change could end, workspace lock
+   * waits and parked watch reads, then answers. Disposal sends it first.
+   */
+  | { readonly id: number; readonly type: "endParkedWaits" }
   | { readonly id: number; readonly type: "dispose" };
 
 /**
