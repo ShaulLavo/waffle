@@ -46,10 +46,11 @@
     "clean:patched": "node scripts/patch-git-source.ts clean",
     "notices": "node scripts/git-notices.ts",
     "typecheck": "tsc --noEmit",
-    "test:unit": "node scripts/test-git-local.ts && node --test scripts/test-git-review.ts tests/git-rev-parse.test.ts && bun test --timeout 60000 ./tests/git-raw-names.test.ts ./tests/git-revisions.test.ts ./tests/git-ref-delete.test.ts ./tests/git-branch-delete.test.ts ./tests/git-separate-gitdir.test.ts ./tests/git-index-lock.test.ts ./tests/git-merge-state.test.ts ./tests/git-stash.test.ts ./tests/git-stash-parity.test.ts ./tests/git-stash-case.test.ts ./tests/git-log-format.test.ts ./tests/git-add-file-directory.test.ts ./tests/git-nested-repository.test.ts ./tests/git-config-write.test.ts",
+    "test:unit": "node scripts/test-git-local.ts && node --test scripts/test-git-review.ts tests/git-rev-parse.test.ts && bun test --timeout 60000 ./tests/git-installation.test.ts ./tests/git-raw-names.test.ts ./tests/git-revisions.test.ts ./tests/git-ref-delete.test.ts ./tests/git-branch-delete.test.ts ./tests/git-separate-gitdir.test.ts ./tests/git-index-lock.test.ts ./tests/git-merge-state.test.ts ./tests/git-stash.test.ts ./tests/git-stash-parity.test.ts ./tests/git-stash-case.test.ts ./tests/git-log-format.test.ts ./tests/git-add-file-directory.test.ts ./tests/git-nested-repository.test.ts ./tests/git-config-write.test.ts",
     "test:browser": "bun scripts/test-git-six-browser.ts",
     "test:browser:lookup": "bun scripts/test-git-six-browser.ts lookup",
     "test:browser:dispose": "bun scripts/test-git-six-browser.ts dispose",
+    "test:browser:api": "bun scripts/test-git-six-browser.ts api",
     "pack": "bun ../../tools/waffle-family-metadata.ts --package . && node ../../tools/program-package.ts pack",
     "prepack": "bun ../../tools/waffle-family-metadata.ts --package . && node ../../tools/program-package.ts check",
     "prepare:package": "node scripts/build-git.ts && node scripts/git-notices.ts"
