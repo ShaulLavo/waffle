@@ -562,7 +562,8 @@ async function unlistedWrite(
  * A directory where a tracked file was, which the stash deletes. Native's `deleted_entry` checks
  * it with `verify_absent_if_directory` before `verify_uptodate`: a directory whose own name is
  * excluded goes on to the change; otherwise `verify_clean_subdirectory` refuses one holding
- * untracked files or a Git repository (`lost`), then the directory the command runs in (`cwd`).
+ * untracked files or a Git repository (`lost`), then the directory the command runs in when its
+ * name is the index's (`cwd`).
  */
 async function replacedDeletion(
   local: LocalWork,
@@ -571,10 +572,12 @@ async function replacedDeletion(
   here: () => Promise<string | undefined>,
 ) {
   const { context } = local;
-  if (await git.isIgnored({ ...context, filepath: path })) return "changed";
+  // Tested as the directory it is, so a directory-only pattern such as `n/` matches.
+  if (await git.isIgnored({ ...context, filepath: `${path}/` })) return "changed";
   const stored = await storedPath(context, path);
   if (holding.has(stored) || (await heldIn(context, stored)) === "repository") return "lost";
-  return (await here()) === stored ? "cwd" : "changed";
+  // Native compares the index name with its working directory as stored, not folded.
+  return (await here()) === path ? "cwd" : "changed";
 }
 
 /** What `classifyWrites` reads of the local work: the status rows, by exact name, and the index. */

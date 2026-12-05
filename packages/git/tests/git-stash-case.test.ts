@@ -157,6 +157,8 @@ interface Case {
   readonly kept: boolean;
   /** Whether `AUTO_MERGE` is left, when the case checks it. */
   readonly autoMerge?: boolean;
+  /** Where the command runs, by stored name; the work tree is `""`. */
+  readonly at?: string;
 }
 
 const addN = (dir: string, git: Git) => {
@@ -211,6 +213,26 @@ const directoryForN = (dir: string, git: Git, name: string) => {
 };
 
 const cases: Case[] = [
+  {
+    name: "a directory N where a tracked n was, which the stash deletes, run from N",
+    setup: (dir, git) => {
+      write(dir, { n: "n\n" });
+      git("add", "n");
+      git("commit", "-q", "-m", "n");
+      git("rm", "-q", "n");
+      git("stash", "-q");
+      rmSync(join(dir, "n"));
+      mkdirSync(join(dir, "N"));
+    },
+    at: "N",
+    status: 128,
+    // Native compares its working directory, `N` as stored, with the index name `n`.
+    stderr: localChanges("n"),
+    files: { f: "f\n" },
+    index: ["f", "n"],
+    kept: true,
+    autoMerge: false,
+  },
   {
     name: "a directory N/x where a tracked n was, which the stash deletes",
     setup: (dir, git) => {
@@ -554,6 +576,7 @@ for (const {
   ignoreCase = true,
   setup,
   argv = ["stash", "pop"],
+  at = "",
   ...expected
 } of cases)
   test(`git ${argv.join(" ")} over ${name} matches native on a folding filesystem`, async (t) => {
@@ -571,7 +594,7 @@ for (const {
       const stashes = git("stash", "list");
       const actual = await captureGit((invocation) => runGit(caseFolding(dir, folds), invocation), {
         argv,
-        cwd: dir,
+        cwd: join(dir, at),
         env: environment,
       });
       assert.deepEqual([actual.status, actual.stderr], [expected.status, expected.stderr]);
@@ -709,6 +732,24 @@ const deletedVariants = [
     make: (dir: string) => mkdirSync(join(dir, "n")),
     at: "n",
     stderr: "error: Refusing to remove the current working directory:\n\tn\n\nAborting\n",
+  },
+  {
+    name: "holding a Git repository, excluded by n/",
+    make: (dir: string) => {
+      nativeIn(dir)("init", "-q", "n/r");
+      write(dir, { ".git/info/exclude": "n/\n" });
+    },
+    at: "",
+    stderr: localChanges("n"),
+  },
+  {
+    name: "that the command runs in, excluded by n/",
+    make: (dir: string) => {
+      mkdirSync(join(dir, "n"));
+      write(dir, { ".git/info/exclude": "n/\n" });
+    },
+    at: "n",
+    stderr: localChanges("n"),
   },
 ];
 
