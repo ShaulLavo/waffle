@@ -23,7 +23,8 @@ jobs:
   core:
     name: Core and programs
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    # Hang cap, not a speed target: the full program suite takes up to ~35 minutes with warm caches.
+    timeout-minutes: 60
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     steps:
       - uses: actions/checkout@v4
